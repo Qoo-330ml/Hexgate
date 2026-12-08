@@ -1,0 +1,586 @@
+package database
+
+import (
+	"time"
+)
+
+type File struct {
+	ID         string    `gorm:"primaryKey;column:fid" json:"fid"`
+	CID        string    `gorm:"column:cid;index:idx_files_cid" json:"cid"`
+	Name       string    `gorm:"column:name;index:idx_files_name" json:"name"`
+	Path       string    `gorm:"column:path;uniqueIndex:idx_files_path" json:"path"`
+	Size       int64     `gorm:"column:size" json:"size"`
+	PickCode   string    `gorm:"column:pick_code;index:idx_files_pick_code" json:"pick_code"`
+	Sha1       string    `gorm:"column:sha1;index:idx_files_sha1" json:"sha1"`
+	IsDir      int       `gorm:"column:is_dir" json:"is_dir"`
+	Type       int       `gorm:"column:type" json:"type"`
+	ModTime    int64     `gorm:"column:mod_time" json:"mod_time"`
+	CreateTime int64     `gorm:"column:create_time" json:"create_time"`
+	ThumbURL   string    `gorm:"column:thumb_url" json:"thumb_url"`
+	CreatedAt  time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt  time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (File) TableName() string { return "files" }
+
+type RemoteDirCache struct {
+	ID         uint      `gorm:"primaryKey" json:"id"`
+	DriverName string    `gorm:"uniqueIndex:idx_remote_dir_cache_driver_path;size:128" json:"driver_name"`
+	DriverType string    `gorm:"size:32" json:"driver_type"`
+	Path       string    `gorm:"uniqueIndex:idx_remote_dir_cache_driver_path;size:1024" json:"path"`
+	FolderID   string    `gorm:"size:128" json:"folder_id"`
+	UpdatedAt  time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (RemoteDirCache) TableName() string { return "remote_dir_cache" }
+
+type RemoteFolderCache struct {
+	ID         uint      `gorm:"primaryKey" json:"id"`
+	DriverName string    `gorm:"uniqueIndex:idx_remote_folder_cache_driver_path;index:idx_remote_folder_cache_parent;size:128" json:"driver_name"`
+	DriverType string    `gorm:"size:32" json:"driver_type"`
+	ParentPath string    `gorm:"index:idx_remote_folder_cache_parent;size:1024" json:"parent_path"`
+	Path       string    `gorm:"uniqueIndex:idx_remote_folder_cache_driver_path;size:1024" json:"path"`
+	FolderID   string    `gorm:"size:128" json:"folder_id"`
+	Name       string    `gorm:"size:512" json:"name"`
+	UpdatedAt  time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (RemoteFolderCache) TableName() string { return "remote_folder_cache" }
+
+type RemoteFileDirCache struct {
+	ID         uint      `gorm:"primaryKey" json:"id"`
+	DriverName string    `gorm:"uniqueIndex:idx_remote_file_dir_cache_driver_path;size:128" json:"driver_name"`
+	Path       string    `gorm:"uniqueIndex:idx_remote_file_dir_cache_driver_path;size:1024" json:"path"`
+	FolderID   string    `gorm:"size:128" json:"folder_id"`
+	UpdatedAt  time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (RemoteFileDirCache) TableName() string { return "remote_file_dir_cache" }
+
+type RemoteFileCache struct {
+	ID         uint      `gorm:"primaryKey" json:"id"`
+	DriverName string    `gorm:"uniqueIndex:idx_remote_file_cache_driver_path;index:idx_remote_file_cache_parent;size:128" json:"driver_name"`
+	ParentPath string    `gorm:"index:idx_remote_file_cache_parent;size:1024" json:"parent_path"`
+	Path       string    `gorm:"uniqueIndex:idx_remote_file_cache_driver_path;size:1024" json:"path"`
+	FileID     string    `gorm:"size:128" json:"file_id"`
+	ParentID   string    `gorm:"size:128" json:"parent_id"`
+	Name       string    `gorm:"size:512" json:"name"`
+	IsDir      bool      `json:"is_dir"`
+	Size       int64     `json:"size"`
+	ModifiedAt int64     `json:"modified_at"`
+	PickCode   string    `gorm:"size:128" json:"pick_code"`
+	SHA1       string    `gorm:"size:64" json:"sha1"`
+	UpdatedAt  time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (RemoteFileCache) TableName() string { return "remote_file_cache" }
+
+type PathPickCode struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	Path      string    `gorm:"uniqueIndex:idx_path_pickcode_path;size:1024" json:"path"`
+	PickCode  string    `gorm:"index:idx_path_pickcode_pickcode;size:64" json:"pick_code"`
+	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (PathPickCode) TableName() string { return "path_pickcode" }
+
+type EmbyPathCache struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	ItemID    string    `gorm:"uniqueIndex:idx_emby_path_item_id;size:64" json:"item_id"`
+	Path115   string    `gorm:"column:path_115;size:1024" json:"path_115"`
+	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (EmbyPathCache) TableName() string { return "emby_path_cache" }
+
+type EmbyShadowEpisode struct {
+	ID                uint       `gorm:"primaryKey" json:"id"`
+	ItemID            string     `gorm:"uniqueIndex:idx_emby_shadow_episode_item;size:64" json:"item_id"`
+	SeriesID          string     `gorm:"index:idx_emby_shadow_episode_series;size:64" json:"series_id"`
+	SeriesName        string     `gorm:"size:512" json:"series_name"`
+	TMDBID            int        `gorm:"index:idx_emby_shadow_episode_tmdb;uniqueIndex:idx_emby_shadow_episode_unique" json:"tmdb_id"`
+	SeasonNumber      int        `gorm:"uniqueIndex:idx_emby_shadow_episode_unique" json:"season_number"`
+	EpisodeNumber     int        `gorm:"uniqueIndex:idx_emby_shadow_episode_unique" json:"episode_number"`
+	Path              string     `gorm:"size:1024" json:"path"`
+	EmbyDateCreated   *time.Time `json:"emby_date_created"`
+	EmbyDateLastSaved *time.Time `json:"emby_date_last_saved"`
+	SeenAt            time.Time  `gorm:"index:idx_emby_shadow_episode_seen" json:"seen_at"`
+	CreatedAt         time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt         time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (EmbyShadowEpisode) TableName() string { return "emby_shadow_episodes" }
+
+type EmbyShadowSyncState struct {
+	ID         uint       `gorm:"primaryKey" json:"id"`
+	Name       string     `gorm:"uniqueIndex:idx_emby_shadow_sync_state_name;size:64" json:"name"`
+	LastSynced *time.Time `json:"last_synced"`
+	UpdatedAt  time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+	CreatedAt  time.Time  `gorm:"autoCreateTime" json:"created_at"`
+}
+
+func (EmbyShadowSyncState) TableName() string { return "emby_shadow_sync_state" }
+
+type TransferLog struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	Path      string    `gorm:"index:idx_transfer_logs_path;size:1024" json:"path"`
+	Src       string    `gorm:"size:1024" json:"src"`
+	Dst       string    `gorm:"size:1024" json:"dst"`
+	Status    string    `gorm:"index:idx_transfer_logs_status;size:32" json:"status"`
+	Size      int64     `json:"size"`
+	CreatedAt time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (TransferLog) TableName() string { return "transfer_logs" }
+
+type ShareTransferSnapshot struct {
+	ID            uint      `gorm:"primaryKey" json:"id"`
+	PipelineJobID uint      `gorm:"index:idx_share_transfer_snapshots_pipeline" json:"pipeline_job_id"`
+	ShareCode     string    `gorm:"index:idx_share_transfer_snapshots_lookup;size:128" json:"share_code"`
+	ReceiveCode   string    `gorm:"size:128" json:"receive_code"`
+	SavePath      string    `gorm:"index:idx_share_transfer_snapshots_lookup;size:1024" json:"save_path"`
+	TaskIndex     int       `gorm:"index:idx_share_transfer_snapshots_task" json:"task_index"`
+	TopLevelJSON  string    `gorm:"type:text" json:"top_level_json"`
+	FilesJSON     string    `gorm:"type:text" json:"files_json"`
+	Status        string    `gorm:"index:idx_share_transfer_snapshots_status;size:32" json:"status"`
+	SkippedCount  int       `json:"skipped_count"`
+	PendingCount  int       `json:"pending_count"`
+	CreatedAt     time.Time `gorm:"autoCreateTime;index:idx_share_transfer_snapshots_created" json:"created_at"`
+	UpdatedAt     time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (ShareTransferSnapshot) TableName() string { return "share_transfer_snapshots" }
+
+type ShareTransferOriginalName struct {
+	ID             uint      `gorm:"primaryKey" json:"id"`
+	OriginalName   string    `gorm:"size:512" json:"original_name"`
+	NormalizedName string    `gorm:"uniqueIndex:idx_share_transfer_original_names_normalized;size:512" json:"normalized_name"`
+	OriginalPath   string    `gorm:"size:1024" json:"original_path"`
+	ShareCode      string    `gorm:"index:idx_share_transfer_original_names_share;size:128" json:"share_code"`
+	SavePath       string    `gorm:"size:1024" json:"save_path"`
+	CreatedAt      time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt      time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (ShareTransferOriginalName) TableName() string { return "share_transfer_original_names" }
+
+type OrganizerRecord struct {
+	ID             uint      `gorm:"primaryKey" json:"id"`
+	PipelineJobID  uint      `gorm:"index:idx_organizer_records_pipeline" json:"pipeline_job_id"`
+	TaskIndex      int       `gorm:"index:idx_organizer_records_task" json:"task_index"`
+	TaskName       string    `gorm:"size:128" json:"task_name"`
+	MediaType      string    `gorm:"index:idx_organizer_records_media_type;size:16" json:"media_type"`
+	Status         string    `gorm:"index:idx_organizer_records_status;size:32" json:"status"`
+	OriginalName   string    `gorm:"size:512" json:"original_name"`
+	OriginalPath   string    `gorm:"index:idx_organizer_records_original_path;size:1024" json:"original_path"`
+	CurrentPath    string    `gorm:"index:idx_organizer_records_current_path;size:1024" json:"current_path"`
+	RemoteFileID   string    `gorm:"size:32" json:"remote_file_id"`
+	PickCode       string    `gorm:"size:64" json:"pick_code"`
+	SHA1           string    `gorm:"size:64" json:"sha1"`
+	FileSize       int64     `json:"file_size"`
+	TargetName     string    `gorm:"size:512" json:"target_name"`
+	TargetPath     string    `gorm:"size:1024" json:"target_path"`
+	TMDBID         int       `gorm:"index:idx_organizer_records_tmdb_id" json:"tmdb_id"`
+	TMDBTitle      string    `gorm:"size:512" json:"tmdb_title"`
+	TMDBYear       int       `json:"tmdb_year"`
+	Season         int       `json:"season"`
+	Episode        int       `json:"episode"`
+	Quality        string    `gorm:"size:64" json:"quality"`
+	Source         string    `gorm:"size:64" json:"source"`
+	VideoCodec     string    `gorm:"size:64" json:"video_codec"`
+	Message        string    `gorm:"size:1024" json:"message"`
+	ManualOverride bool      `gorm:"index:idx_organizer_records_manual" json:"manual_override"`
+	CreatedAt      time.Time `gorm:"autoCreateTime;index:idx_organizer_records_created" json:"created_at"`
+	UpdatedAt      time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (OrganizerRecord) TableName() string { return "organizer_records" }
+
+const (
+	MediaPipelineStageTransfer  = "transfer"
+	MediaPipelineStageOrganize  = "organize"
+	MediaPipelineStageSTRM      = "strm"
+	MediaPipelineStageCompleted = "completed"
+
+	MediaPipelineStatusPending     = "pending"
+	MediaPipelineStatusRunning     = "running"
+	MediaPipelineStatusSucceeded   = "succeeded"
+	MediaPipelineStatusFailed      = "failed"
+	MediaPipelineStatusNeedsReview = "needs_review"
+)
+
+// MediaPipelineJob is the durable source of truth for one transfer-to-STRM flow.
+// Identity fields are immutable after creation for locked jobs.
+type MediaPipelineJob struct {
+	ID                  uint       `gorm:"primaryKey" json:"id"`
+	CorrelationID       string     `gorm:"uniqueIndex:idx_media_pipeline_jobs_correlation;size:64" json:"correlation_id"`
+	IdentityMode        string     `gorm:"size:16" json:"identity_mode"`
+	Origin              string     `gorm:"size:32" json:"origin"`
+	SubscriptionID      uint       `gorm:"index:idx_media_pipeline_jobs_subscription" json:"subscription_id"`
+	MediaRequestID      uint       `gorm:"index:idx_media_pipeline_jobs_media_request" json:"media_request_id"`
+	MediaType           string     `gorm:"index:idx_media_pipeline_jobs_media;size:16" json:"media_type"`
+	TMDBID              int        `gorm:"index:idx_media_pipeline_jobs_media" json:"tmdb_id"`
+	CanonicalTitle      string     `gorm:"size:512" json:"canonical_title"`
+	OriginalTitle       string     `gorm:"size:512" json:"original_title"`
+	MediaYear           int        `json:"media_year"`
+	SeasonNumber        *int       `json:"season_number"`
+	StartEpisodeNumber  int        `json:"start_episode_number"`
+	TotalEpisodeCount   int        `json:"total_episode_count"`
+	OrganizerTaskIndex  int        `json:"organizer_task_index"`
+	STRMTaskIndexesJSON string     `gorm:"type:text" json:"strm_task_indexes_json"`
+	AutoOrganize        bool       `json:"auto_organize"`
+	AutoGenerateSTRM    bool       `json:"auto_generate_strm"`
+	SnapshotID          uint       `gorm:"index:idx_media_pipeline_jobs_snapshot" json:"snapshot_id"`
+	Stage               string     `gorm:"index:idx_media_pipeline_jobs_state;size:32" json:"stage"`
+	Status              string     `gorm:"index:idx_media_pipeline_jobs_state;size:32" json:"status"`
+	ErrorCode           string     `gorm:"size:64" json:"error_code"`
+	ErrorMessage        string     `gorm:"type:text" json:"error_message"`
+	Attempts            int        `json:"attempts"`
+	LastAttemptAt       *time.Time `json:"last_attempt_at"`
+	CreatedAt           time.Time  `gorm:"autoCreateTime;index:idx_media_pipeline_jobs_created" json:"created_at"`
+	UpdatedAt           time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (MediaPipelineJob) TableName() string { return "media_pipeline_jobs" }
+
+type UploadRecord struct {
+	ID         uint      `gorm:"primaryKey" json:"id"`
+	TaskName   string    `gorm:"index:idx_upload_records_task;size:128" json:"task_name"`
+	FileName   string    `gorm:"size:512" json:"file_name"`
+	FilePath   string    `gorm:"size:1024" json:"file_path"`
+	RemotePath string    `gorm:"size:1024" json:"remote_path"`
+	FileSize   int64     `json:"file_size"`
+	Sha1       string    `gorm:"size:64" json:"sha1"`
+	Status     string    `gorm:"index:idx_upload_records_status;size:32" json:"status"`
+	UploadType string    `gorm:"size:32" json:"upload_type"`
+	Message    string    `gorm:"size:512" json:"message"`
+	CreatedAt  time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt  time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (UploadRecord) TableName() string { return "upload_records" }
+
+type SystemLog struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	Level     string    `gorm:"index:idx_system_logs_level;index:idx_system_logs_level_created,priority:1;size:16" json:"level"`
+	Category  string    `gorm:"index:idx_system_logs_category;index:idx_system_logs_category_created,priority:1;size:64" json:"category"`
+	Message   string    `gorm:"type:text" json:"message"`
+	Metadata  string    `gorm:"type:text" json:"metadata"`
+	CreatedAt time.Time `gorm:"autoCreateTime;index:idx_system_logs_created;index:idx_system_logs_level_created,priority:2;index:idx_system_logs_category_created,priority:2" json:"created_at"`
+}
+
+func (SystemLog) TableName() string { return "system_logs" }
+
+type EmbyRiskEvent struct {
+	ID           uint      `gorm:"primaryKey" json:"id"`
+	RuleType     string    `gorm:"index:idx_emby_risk_events_rule;size:64" json:"rule_type"`
+	Action       string    `gorm:"index:idx_emby_risk_events_action;size:32" json:"action"`
+	Result       string    `gorm:"index:idx_emby_risk_events_result;size:32" json:"result"`
+	EmbyUserID   string    `gorm:"index:idx_emby_risk_events_user;size:128" json:"emby_user_id"`
+	EmbyUserName string    `gorm:"size:128" json:"emby_user_name"`
+	SessionID    string    `gorm:"size:128" json:"session_id"`
+	ItemID       string    `gorm:"size:128" json:"item_id"`
+	Media        string    `gorm:"size:512" json:"media"`
+	Source       string    `gorm:"size:1024" json:"source"`
+	Driver       string    `gorm:"size:128" json:"driver"`
+	IP           string    `gorm:"size:64" json:"ip"`
+	Network      string    `gorm:"size:128" json:"network"`
+	Location     string    `gorm:"size:256" json:"location"`
+	Client       string    `gorm:"size:128" json:"client"`
+	Device       string    `gorm:"size:128" json:"device"`
+	ActiveCount  int       `json:"active_count"`
+	Threshold    int       `json:"threshold"`
+	Message      string    `gorm:"type:text" json:"message"`
+	Details      string    `gorm:"type:text" json:"details"`
+	CreatedAt    time.Time `gorm:"autoCreateTime;index:idx_emby_risk_events_created" json:"created_at"`
+}
+
+func (EmbyRiskEvent) TableName() string { return "emby_risk_events" }
+
+type EmbyPlaybackSession struct {
+	ID                  uint       `gorm:"primaryKey" json:"id"`
+	SessionID           string     `gorm:"index:idx_emby_playback_sessions_session;size:128" json:"session_id"`
+	EmbyUserID          string     `gorm:"index:idx_emby_playback_sessions_user;size:128" json:"emby_user_id"`
+	EmbyUserName        string     `gorm:"size:128" json:"emby_user_name"`
+	ItemID              string     `gorm:"index:idx_emby_playback_sessions_item;size:128" json:"item_id"`
+	Media               string     `gorm:"size:512" json:"media"`
+	Source              string     `gorm:"size:1024" json:"source"`
+	Driver              string     `gorm:"size:128" json:"driver"`
+	IP                  string     `gorm:"size:64" json:"ip"`
+	Network             string     `gorm:"index:idx_emby_playback_sessions_network;size:128" json:"network"`
+	Location            string     `gorm:"size:256" json:"location"`
+	Client              string     `gorm:"size:128" json:"client"`
+	Device              string     `gorm:"size:128" json:"device"`
+	StartedAt           time.Time  `gorm:"index:idx_emby_playback_sessions_started" json:"started_at"`
+	EndedAt             *time.Time `gorm:"index:idx_emby_playback_sessions_ended" json:"ended_at,omitempty"`
+	DurationSeconds     int64      `json:"duration_seconds"`
+	LastProgressPercent float64    `json:"last_progress_percent"`
+	CreatedAt           time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt           time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (EmbyPlaybackSession) TableName() string { return "emby_playback_sessions" }
+
+type EmbyClientCandidateIgnore struct {
+	ID        string    `gorm:"primaryKey;size:40" json:"id"`
+	Client    string    `gorm:"size:128" json:"client"`
+	Device    string    `gorm:"size:128" json:"device"`
+	CreatedAt time.Time `gorm:"autoCreateTime" json:"created_at"`
+}
+
+func (EmbyClientCandidateIgnore) TableName() string { return "emby_client_candidate_ignores" }
+
+type StrmTaskRecord struct {
+	ID             uint       `gorm:"primaryKey" json:"id"`
+	TaskName       string     `gorm:"index:idx_strm_task_records_task;size:128" json:"task_name"`
+	Status         string     `gorm:"index:idx_strm_task_records_status;size:32" json:"status"`
+	TotalFiles     int        `json:"total_files"`
+	ProcessedFiles int        `json:"processed_files"`
+	ErrorMessage   string     `gorm:"size:1024" json:"error_message"`
+	StartedAt      *time.Time `json:"started_at"`
+	CompletedAt    *time.Time `json:"completed_at"`
+	CreatedAt      time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt      time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (StrmTaskRecord) TableName() string { return "strm_task_records" }
+
+type ApiRequestLog struct {
+	ID           uint      `gorm:"primaryKey" json:"id"`
+	EventType    string    `gorm:"index:idx_api_request_logs_event_type;size:64" json:"event_type"`
+	Category     string    `gorm:"index:idx_api_request_logs_category;size:32" json:"category"`
+	Method       string    `gorm:"size:16" json:"method"`
+	URL          string    `gorm:"size:512" json:"url"`
+	StatusCode   int       `json:"status_code"`
+	DriverType   string    `gorm:"index:idx_api_request_logs_driver_type;size:16" json:"driver_type"`
+	AccountName  string    `gorm:"index:idx_api_request_logs_account;size:128" json:"account_name"`
+	Duration     int64     `json:"duration"`
+	IsSuccess    bool      `gorm:"index:idx_api_request_logs_success" json:"is_success"`
+	ErrorMsg     string    `gorm:"size:512" json:"error_msg"`
+	RequestSize  int64     `json:"request_size"`
+	ResponseSize int64     `json:"response_size"`
+	ClientIP     string    `gorm:"size:64" json:"client_ip"`
+	Extra        string    `gorm:"type:text" json:"extra"`
+	CreatedAt    time.Time `gorm:"autoCreateTime;index:idx_api_request_logs_created" json:"created_at"`
+}
+
+func (ApiRequestLog) TableName() string { return "api_request_logs" }
+
+type IPLocationCache struct {
+	IP         string     `gorm:"primaryKey;size:64" json:"ip"`
+	Provider   string     `gorm:"size:64" json:"provider"`
+	Location   string     `gorm:"size:256" json:"location"`
+	District   string     `gorm:"size:128" json:"district"`
+	Street     string     `gorm:"size:256" json:"street"`
+	ISP        string     `gorm:"size:128" json:"isp"`
+	Latitude   *float64   `json:"latitude"`
+	Longitude  *float64   `json:"longitude"`
+	Formatted  string     `gorm:"size:512" json:"formatted"`
+	UploadedAt *time.Time `gorm:"index" json:"uploaded_at"`
+	ExpiresAt  time.Time  `gorm:"index" json:"expires_at"`
+	CreatedAt  time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt  time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (IPLocationCache) TableName() string { return "ip_location_cache" }
+
+type EmbyUserAccount struct {
+	ID                uint       `gorm:"primaryKey" json:"id"`
+	EmbyUserID        string     `gorm:"uniqueIndex:idx_emby_user_accounts_emby_user_id;size:128" json:"emby_user_id"`
+	EmbyUserName      string     `gorm:"size:128" json:"emby_user_name"`
+	DisplayName       string     `gorm:"size:128" json:"display_name"`
+	Email             string     `gorm:"size:254" json:"email"`
+	AvatarURL         string     `gorm:"size:2048" json:"avatar_url"`
+	Theme             string     `gorm:"size:16" json:"theme"`
+	UITheme           string     `gorm:"size:32" json:"ui_theme"`
+	Role              string     `gorm:"size:32;default:user" json:"role"`
+	Enabled           bool       `gorm:"default:true" json:"enabled"`
+	ExpiresAt         *time.Time `gorm:"index" json:"expires_at,omitempty"`
+	NeverExpires      bool       `gorm:"default:false" json:"never_expires"`
+	IPThreshold       int        `gorm:"default:0" json:"ip_threshold"`
+	Granules          int64      `gorm:"default:0" json:"granules"`
+	InviteQuota       int        `gorm:"default:0" json:"invite_quota"`
+	InviterEmbyUserID string     `gorm:"index;size:128" json:"inviter_emby_user_id"`
+	LastCheckinDate   string     `gorm:"size:10" json:"last_checkin_date"`
+	CheckinStreak     int        `gorm:"default:0" json:"checkin_streak"`
+	Cookie            string     `gorm:"type:text" json:"-"`
+	AccountName       string     `gorm:"size:128" json:"account_name"`
+	AccountUserID     string     `gorm:"size:128" json:"account_user_id"`
+	AccountUserName   string     `gorm:"size:128" json:"account_user_name"`
+	BoundAt           *time.Time `json:"bound_at"`
+	LastLoginAt       *time.Time `json:"last_login_at"`
+	CreatedAt         time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt         time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (EmbyUserAccount) TableName() string { return "emby_user_accounts" }
+
+type EmbyUserBanState struct {
+	EmbyUserID   string     `gorm:"primaryKey;size:128" json:"emby_user_id"`
+	EmbyUserName string     `gorm:"size:128" json:"emby_user_name"`
+	Reason       string     `gorm:"size:64;index" json:"reason"`
+	Active       bool       `gorm:"index;default:true" json:"active"`
+	Message      string     `gorm:"type:text" json:"message"`
+	CreatedAt    time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt    time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+	ClearedAt    *time.Time `json:"cleared_at,omitempty"`
+}
+
+func (EmbyUserBanState) TableName() string { return "emby_user_ban_states" }
+
+type EmbyPlaybackOrder struct {
+	OrderID         string     `gorm:"primaryKey;size:64" json:"order_id"`
+	EmbyUserID      string     `gorm:"index;size:128" json:"emby_user_id"`
+	EmbyUserName    string     `gorm:"size:128" json:"emby_user_name"`
+	OrderType       string     `gorm:"index;size:32" json:"order_type"`
+	PlanKey         string     `gorm:"size:32" json:"plan_key"`
+	PlanName        string     `gorm:"size:64" json:"plan_name"`
+	DurationDays    int        `json:"duration_days"`
+	AmountCents     int        `json:"amount_cents"`
+	PayType         string     `gorm:"size:32" json:"pay_type"`
+	Provider        string     `gorm:"size:32" json:"provider"`
+	ProviderOrderID string     `gorm:"size:128" json:"provider_order_id"`
+	Status          string     `gorm:"index;size:32" json:"status"`
+	PayURL          string     `gorm:"type:text" json:"pay_url,omitempty"`
+	QRCode          string     `gorm:"type:text" json:"qr_code,omitempty"`
+	NotifyRaw       string     `gorm:"type:text" json:"notify_raw,omitempty"`
+	LastError       string     `gorm:"type:text" json:"last_error,omitempty"`
+	CreatedAt       time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt       time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+	PaidAt          *time.Time `json:"paid_at,omitempty"`
+	ExpiresAt       time.Time  `gorm:"index" json:"expires_at"`
+}
+
+func (EmbyPlaybackOrder) TableName() string { return "emby_playback_orders" }
+
+type EmbyUserGroup struct {
+	ID        string    `gorm:"primaryKey;size:64" json:"id"`
+	Name      string    `gorm:"size:128;uniqueIndex:idx_emby_user_groups_name" json:"name"`
+	CreatedAt time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (EmbyUserGroup) TableName() string { return "emby_user_groups" }
+
+type EmbyUserGroupMember struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	GroupID   string    `gorm:"uniqueIndex:idx_emby_user_group_members_group_user;size:64" json:"group_id"`
+	UserID    string    `gorm:"uniqueIndex:idx_emby_user_group_members_group_user;index:idx_emby_user_group_members_user;size:128" json:"user_id"`
+	CreatedAt time.Time `gorm:"autoCreateTime" json:"created_at"`
+}
+
+func (EmbyUserGroupMember) TableName() string { return "emby_user_group_members" }
+
+type EmbyInvite struct {
+	Code              string     `gorm:"primaryKey;size:32" json:"code"`
+	ExpiresAt         time.Time  `gorm:"index:idx_emby_invites_expires" json:"expires_at"`
+	MaxUses           int        `json:"max_uses"`
+	UsedCount         int        `json:"used_count"`
+	GroupID           string     `gorm:"size:64" json:"group_id"`
+	AccountExpiryDate *time.Time `json:"account_expiry_date,omitempty"`
+	InviterEmbyUserID string     `gorm:"index;size:128" json:"inviter_emby_user_id"`
+	InviteeEmbyUserID string     `gorm:"index;size:128" json:"invitee_emby_user_id"`
+	CostGranules      int64      `json:"cost_granules"`
+	IsActive          bool       `gorm:"default:true" json:"is_active"`
+	CreatedBy         string     `gorm:"size:128" json:"created_by"`
+	CreatedAt         time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt         time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+	UsedAt            *time.Time `json:"used_at"`
+}
+
+func (EmbyInvite) TableName() string { return "emby_invites" }
+
+type WalletTransaction struct {
+	ID             string    `gorm:"primaryKey;size:64" json:"id"`
+	EmbyUserID     string    `gorm:"index;size:128" json:"emby_user_id"`
+	EmbyUserName   string    `gorm:"size:128" json:"emby_user_name"`
+	AmountGranules int64     `json:"amount_granules"`
+	BalanceAfter   int64     `json:"balance_after"`
+	Type           string    `gorm:"index;size:32" json:"type"`
+	RelatedType    string    `gorm:"size:32" json:"related_type"`
+	RelatedID      string    `gorm:"index;size:128" json:"related_id"`
+	Note           string    `gorm:"type:text" json:"note"`
+	Operator       string    `gorm:"size:128" json:"operator"`
+	CreatedAt      time.Time `gorm:"autoCreateTime;index" json:"created_at"`
+}
+
+func (WalletTransaction) TableName() string { return "wallet_transactions" }
+
+type ShopProduct struct {
+	ID            string     `gorm:"primaryKey;size:64" json:"id"`
+	Name          string     `gorm:"size:128" json:"name"`
+	Description   string     `gorm:"type:text" json:"description"`
+	ProductType   string     `gorm:"index;size:32" json:"product_type"`
+	PriceGranules int64      `json:"price_granules"`
+	DurationDays  int        `json:"duration_days"`
+	Enabled       bool       `gorm:"index;default:true" json:"enabled"`
+	SortOrder     int        `gorm:"index" json:"sort_order"`
+	Stock         int        `json:"stock"`
+	Sold          int        `json:"sold"`
+	CreatedAt     time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt     time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+	DeletedAt     *time.Time `gorm:"index" json:"deleted_at,omitempty"`
+}
+
+func (ShopProduct) TableName() string { return "shop_products" }
+
+type ShopOrder struct {
+	OrderID       string     `gorm:"primaryKey;size:64" json:"order_id"`
+	EmbyUserID    string     `gorm:"index;size:128" json:"emby_user_id"`
+	EmbyUserName  string     `gorm:"size:128" json:"emby_user_name"`
+	ProductID     string     `gorm:"index;size:64" json:"product_id"`
+	ProductName   string     `gorm:"size:128" json:"product_name"`
+	ProductType   string     `gorm:"index;size:32" json:"product_type"`
+	PriceGranules int64      `json:"price_granules"`
+	DurationDays  int        `json:"duration_days"`
+	Status        string     `gorm:"index;size:32" json:"status"`
+	GrantResult   string     `gorm:"type:text" json:"grant_result"`
+	CreatedAt     time.Time  `gorm:"autoCreateTime;index" json:"created_at"`
+	UpdatedAt     time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+	PaidAt        *time.Time `json:"paid_at,omitempty"`
+}
+
+func (ShopOrder) TableName() string { return "shop_orders" }
+
+type CheckinRecord struct {
+	ID             uint      `gorm:"primaryKey" json:"id"`
+	EmbyUserID     string    `gorm:"uniqueIndex:idx_checkin_user_date;size:128" json:"emby_user_id"`
+	EmbyUserName   string    `gorm:"size:128" json:"emby_user_name"`
+	CheckinDate    string    `gorm:"uniqueIndex:idx_checkin_user_date;index;size:10" json:"checkin_date"`
+	RewardGranules int64     `json:"reward_granules"`
+	Streak         int       `json:"streak"`
+	CreatedAt      time.Time `gorm:"autoCreateTime" json:"created_at"`
+}
+
+func (CheckinRecord) TableName() string { return "checkin_records" }
+
+type WalletTopupOrder struct {
+	OrderID         string     `gorm:"primaryKey;size:64" json:"order_id"`
+	EmbyUserID      string     `gorm:"index;size:128" json:"emby_user_id"`
+	EmbyUserName    string     `gorm:"size:128" json:"emby_user_name"`
+	Granules        int64      `json:"granules"`
+	AmountCents     int        `json:"amount_cents"`
+	PayType         string     `gorm:"size:32" json:"pay_type"`
+	Provider        string     `gorm:"size:32" json:"provider"`
+	ProviderOrderID string     `gorm:"size:128" json:"provider_order_id"`
+	Status          string     `gorm:"index;size:32" json:"status"`
+	PayURL          string     `gorm:"type:text" json:"pay_url,omitempty"`
+	QRCode          string     `gorm:"type:text" json:"qr_code,omitempty"`
+	NotifyRaw       string     `gorm:"type:text" json:"notify_raw,omitempty"`
+	LastError       string     `gorm:"type:text" json:"last_error,omitempty"`
+	CreatedAt       time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt       time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+	PaidAt          *time.Time `json:"paid_at,omitempty"`
+	ExpiresAt       time.Time  `gorm:"index" json:"expires_at"`
+}
+
+func (WalletTopupOrder) TableName() string { return "wallet_topup_orders" }
+
+type EconomySetting struct {
+	Key       string    `gorm:"primaryKey;size:64" json:"key"`
+	Value     string    `gorm:"type:text" json:"value"`
+	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (EconomySetting) TableName() string { return "economy_settings" }

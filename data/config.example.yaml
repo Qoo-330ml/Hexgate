@@ -1,0 +1,239 @@
+# ============================================
+# Hexgate — 115 网盘 → Emby 播放管理平台 配置文件
+# ============================================
+# 首次使用：
+#   直接启动容器，系统会自动从此模板创建 config.yaml
+#   然后通过网页管理面板填写配置（无需手动编辑此文件）
+#   管理面板: http://你的IP:2084
+#   默认账号: admin / admin123
+#
+# 目录说明：
+#   data/     — 配置文件、数据库、缓存与日志（Caddyfile 自动生成于此）
+#   strm/     — 生成的 strm 文件（容器内路径 /strm）
+#   media/    — 本地媒体目录（容器内路径 /media）
+
+cookies:
+  cache_ttl: 1800
+  sticky_ttl: 14400
+  qps: 0.8
+  download_qps: 1
+  sign_in_enabled: true
+  # 小号转存播放：on 开启，off 关闭
+  transfer_mode: "off"
+  instant_transfer_dir: "/Hexgate"
+  coplay_copy_enabled: false
+  coplay_copy_dir: "同播复制缓存"
+  coplay_session_ttl: 14400
+  main_cookies:
+    - name: ""
+      enabled: true
+      cookie: ""
+
+  guest_cookies: []
+
+open_platform:
+  client_id: "100195135"
+  accounts:
+    - name: ""
+      enabled: true
+      refresh_token: ""
+      access_token: ""
+
+system:
+  host: ""
+  public_host: ""
+  proxy: ""
+  # 外部接口统一 API Key，用于 Emby Webhook 和分享转存公开接口
+  webhook_api_key: ""
+
+emby:
+  url: ""
+  api_key: ""
+  # 附加 Emby 仅用于 Caddy 播放反代。启用后默认按顺序使用 2077-2082 端口；也可手动指定 port。
+  additional_servers:
+    # - name: "副 Emby"
+    #   enabled: false
+    #   url: "http://192.168.1.51:8096"
+    #   api_key: ""
+    #   port: 2077
+  # Docker 路径映射：Hexgate 容器内 STRM 路径 -> Emby 容器内看到的 STRM 路径
+  hexgate_strm_path: "/strm"
+  emby_strm_path: "/strm"
+  # 播放预热：详情页/PlaybackInfo 捕捉到媒体后提前获取 115 CDN，剧集播放接近结束时预热下一集
+  playback_preheat_enabled: true
+  # 接收 Emby 删除事件并删除本地 .strm；如开启 delete_remote_115_enabled，会同步删除 115 源文件
+  delete_sync_enabled: false
+  delete_remote_115_enabled: false
+  # 接收 Emby Webhook 行为事件并发送到 Hexgate 通知中心
+  event_notify_enabled: false
+  event_notify_events:
+    - "playback.start"
+    - "playback.pause"
+    - "playback.resume"
+    - "playback.stop"
+    - "library.new"
+    - "library.deleted"
+    - "library.scan"
+
+emby_monitor:
+  # 监控 Emby 正在播放的会话，检测同账号多 IP/网段并发并禁用对应用户
+  enabled: false
+  check_interval: 10
+  alert_threshold: 2
+  # 风控命中后的处置：audit 仅记录，stop_session 停止当前播放，disable_user 禁用 Emby 用户
+  risk_action: "disable_user"
+  whitelist:
+    - "admin"
+  ipv6_prefix_length: 64
+  concurrent_stream:
+    enabled: false
+    max_streams: 1
+    risk_action: "stop_session"
+    cooldown_seconds: 60
+  client_control:
+    enabled: false
+    risk_action: "audit"
+    cooldown_seconds: 300
+    rules:
+      # - name: "第三方播放器审计"
+      #   enabled: true
+      #   match: ["infuse", "vidhub", "kodi", "vlc"]
+
+ip_location:
+  # 默认使用内置 Go 版 IP138(ipshudi) 查询；开启后使用 hiofd 本地库解析
+  use_geocache: false
+  timeout: 10
+  cache_ttl: 86400
+
+strm:
+  strm_exts:
+    - ".mkv"
+    - ".mp4"
+    - ".avi"
+    - ".mov"
+    - ".wmv"
+    - ".webm"
+    - ".m4v"
+    - ".ts"
+    - ".m2ts"
+    - ".iso"
+    - ".mp3"
+    - ".flac"
+    - ".wav"
+    - ".aac"
+    - ".ogg"
+    - ".wma"
+    - ".m4a"
+    - ".ape"
+    - ".opus"
+    - ".alac"
+    - ".dsf"
+    - ".dff"
+  metadata_exts:
+    - ".ass"
+    - ".srt"
+    - ".ssa"
+    - ".sub"
+    - ".idx"
+    - ".vtt"
+    - ".nfo"
+    - ".jpg"
+    - ".jpeg"
+    - ".png"
+  tasks: []
+  # 每个 STRM 任务可设置 redirect_port；主 Emby 默认 2083，附加 Emby 填对应 302 端口（如 2077）
+  api_delay_ms: 2000
+  cache_file: "/data/.strm_cache.json"
+
+organizer:
+  tmdb_api_key: ""
+  language: "zh-CN"
+  region: "CN"
+  share_transfer:
+    enabled: false
+    save_path: ""
+    auto_organize: false
+    auto_generate_strm: false
+  # 识别整理任务列表，每个任务可配置 task_type: cloud（云端整理）或 local（本地整理）
+  tasks: []
+
+# 电影二级分类策略，按顺序匹配；分类名同时也是目录名
+movie:
+  动画电影:
+    # 匹配 genre_ids 内容类型，16 是动漫
+    genre_ids: "16"
+  华语电影:
+    # 匹配原始语种
+    original_language: "zh,cn,bo,za"
+  # 未匹配以上条件时，分类为外语电影
+  外语电影:
+
+# 剧集二级分类策略，按顺序匹配；分类名同时也是目录名
+tv:
+  国漫:
+    genre_ids: "16"
+    # CN 中国大陆，TW 中国台湾，HK 中国香港
+    origin_country: "CN,TW,HK"
+  日番:
+    genre_ids: "16"
+    origin_country: "JP"
+  纪录片:
+    genre_ids: "99"
+  儿童:
+    genre_ids: "10762"
+  综艺:
+    genre_ids: "10764,10767"
+  国产剧:
+    origin_country: "CN,TW,HK"
+  欧美剧:
+    origin_country: "US,FR,GB,DE,ES,IT,NL,PT,RU,UK"
+  日韩剧:
+    origin_country: "JP,KP,KR,TH,IN,SG"
+  # 未匹配以上分类，则命名为未分类
+  未分类:
+
+upload:
+  tasks: []
+
+file_manager:
+  # Web 文件管理器仅能访问以下本地目录
+  local_roots:
+    - name: "媒体目录"
+      path: "/media"
+    - name: "STRM目录"
+      path: "/strm"
+
+admin:
+  user: "admin"
+  password: "admin123"
+
+profile:
+  display_name: "admin"
+  email: ""
+  avatar_url: "/avater.jpg"
+  theme: "dark"
+  ui_theme: "default"
+
+notification:
+  enabled: false
+  type: "all"
+  email:
+    enabled: false
+    host: ""
+    port: "587"
+    username: ""
+    password: ""
+    from: ""
+  events:
+    - "playback"
+    - "strm"
+    - "organizer"
+    - "upload"
+    - "account"
+    - "emby"
+    - "system"
+  barks: []
+  webhooks: []
+  serverchans: []
+  wechat_work_apps: []
+

@@ -1,0 +1,173 @@
+@import "tailwindcss";
+
+/* =========================================================
+   Hexgate Design System — Linear / Vercel Monochrome Linear
+   Light Mode (Crisp Architectural Paper) & Dark Mode (Obsidian)
+   ========================================================= */
+@theme {
+  --color-background: #ffffff;
+  --color-foreground: #09090b;
+  --color-card: #ffffff;
+  --color-card-foreground: #09090b;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #09090b;
+  --color-primary: #09090b;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #f4f4f5;
+  --color-secondary-foreground: #18181b;
+  --color-muted: #f4f4f5;
+  --color-muted-foreground: #686875;
+  --color-accent: #f4f4f5;
+  --color-accent-foreground: #09090b;
+  --color-destructive: #dc2626;
+  --color-destructive-foreground: #ffffff;
+  --color-success: #16a34a;
+  --color-success-foreground: #ffffff;
+  --color-info: #2563eb;
+  --color-info-foreground: #ffffff;
+  --color-warning: #ca8a04;
+  --color-warning-foreground: #ffffff;
+  --color-border: rgba(9, 9, 11, 0.1);
+  --color-input: rgba(9, 9, 11, 0.14);
+  --color-ring: rgba(9, 9, 11, 0.28);
+  --color-sidebar: #fafafa;
+  --color-surface: #ffffff;
+  --color-surface-hover: #f6f6f8;
+  --color-surface-active: #ededf0;
+  --radius: 0.375rem;
+}
+
+:root {
+  --hg-grid-line: rgba(9, 9, 11, 0.045);
+  --hg-hairline: rgba(9, 9, 11, 0.09);
+  --hg-hairline-strong: rgba(9, 9, 11, 0.18);
+  --hg-heat-0: #f4f4f5;
+  --hg-heat-1: #d4d4d8;
+  --hg-heat-2: #a1a1aa;
+  --hg-heat-3: #52525b;
+  --hg-heat-4: #18181b;
+  color-scheme: light;
+}
+
+.dark {
+  --color-background: #08080a;
+  --color-foreground: #f4f4f6;
+  --color-card: #0c0c10;
+  --color-card-foreground: #f4f4f6;
+  --color-popover: #111116;
+  --color-popover-foreground: #f4f4f6;
+  --color-primary: #f4f4f6;
+  --color-primary-foreground: #09090b;
+  --color-secondary: #15151b;
+  --color-secondary-foreground: #e4e4e7;
+  --color-muted: #141419;
+  --color-muted-foreground: #8b8b98;
+  --color-accent: #191920;
+  --color-accent-foreground: #f4f4f6;
+  --color-destructive: #ef4444;
+  --color-destructive-foreground: #ffffff;
+  --color-success: #22c55e;
+  --color-success-foreground: #052e16;
+  --color-info: #3b82f6;
+  --color-info-foreground: #ffffff;
+  --color-warning: #eab308;
+  --color-warning-foreground: #09090b;
+  --color-border: rgba(255, 255, 255, 0.09);
+  --color-input: rgba(255, 255, 255, 0.13);
+  --color-ring: rgba(255, 255, 255, 0.28);
+  --color-sidebar: #0b0b0e;
+  --color-surface: #0f0f13;
+  --color-surface-hover: #15151b;
+  --color-surface-active: #1c1c24;
+  --hg-grid-line: rgba(255, 255, 255, 0.035);
+  --hg-hairline: rgba(255, 255, 255, 0.085);
+  --hg-hairline-strong: rgba(255, 255, 255, 0.18);
+  --hg-heat-0: #141418;
+  --hg-heat-1: #24242d;
+  --hg-heat-2: #3d3d4b;
+  --hg-heat-3: #6c6c80;
+  --hg-heat-4: #e4e4ec;
+  color-scheme: dark;
+}
+
+@layer base {
+  * {
+    border-color: var(--color-border);
+  }
+
+  html {
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  code, pre, kbd, .font-mono {
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  ::selection {
+    background-color: var(--color-primary);
+    color: var(--color-primary-foreground);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Crisp Architectural 1px Background Grid (Login / Empty Stage) */
+.hg-architect-grid {
+  background-color: var(--color-background);
+  background-image:
+    linear-gradient(to right, var(--hg-grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--hg-grid-line) 1px, transparent 1px);
+  background-size: 48px 48px;
+}
+
+/* Hairline 1px Matrix Grid (KPI Strips / Plugin Grids) */
+.hg-grid-matrix {
+  display: grid;
+  gap: 1px;
+  background-color: var(--hg-hairline);
+  border: 1px solid var(--hg-hairline);
+}
+
+.hg-grid-matrix > * {
+  background-color: var(--color-background);
+}
+
+/* Subtle Thin Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--hg-hairline-strong);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-muted-foreground);
+}
+
+/* Native Plugin Container inherits tokens cleanly */
+.native-plugin-surface {
+  border: 1px solid var(--hg-hairline);
+  background: var(--color-card);
+  border-radius: 6px;
+}

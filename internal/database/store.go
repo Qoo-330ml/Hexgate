@@ -1,0 +1,498 @@
+package database
+
+import (
+	"fmt"
+	"sync/atomic"
+	"time"
+
+	"go.uber.org/zap"
+	"gorm.io/gorm"
+)
+
+type Store struct {
+	DB                 *gorm.DB
+	Files              *FileStore
+	RemoteFolders      *RemoteFolderCacheStore
+	RemoteFiles        *RemoteFileCacheStore
+	PathPickCodes      *PathPickCodeStore
+	EmbyPathCaches     *EmbyPathCacheStore
+	EmbyShadowEpisodes *EmbyShadowEpisodeStore
+	TransferLogs       *TransferLogStore
+	ShareTransfers     *ShareTransferSnapshotStore
+	OrganizerRecords   *OrganizerRecordStore
+	MediaPipelineJobs  *MediaPipelineJobStore
+	UploadRecords      *UploadRecordStore
+	SystemLogs         *SystemLogStore
+	StrmTaskRecords    *StrmTaskRecordStore
+	ApiRequestLogs     *ApiRequestLogStore
+	IPLocationCaches   *IPLocationCacheStore
+	EmbyUserAccounts   *EmbyUserAccountStore
+	EmbyUserGroups     *EmbyUserGroupStore
+	EmbyInvites        *EmbyInviteStore
+	logger             *zap.SugaredLogger
+	debug115Mode       atomic.Bool
+	systemLogHook      func(level, category, message string, metadata any)
+}
+
+func (s *Store) SetDebug115Mode(enabled bool) {
+	s.debug115Mode.Store(enabled)
+}
+
+func (s *Store) IsDebug115Mode() bool {
+	return s.debug115Mode.Load()
+}
+
+func (s *Store) SetSystemLogHook(hook func(level, category, message string, metadata any)) {
+	s.systemLogHook = hook
+}
+
+var globalStore *Store
+
+func InitStore(cfg Config, logger *zap.SugaredLogger) (*Store, error) {
+	db, err := Init(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("init database failed: %w", err)
+	}
+
+	if err := RunMigrations(db, logger); err != nil {
+		return nil, fmt.Errorf("run migrations failed: %w", err)
+	}
+
+	s := &Store{
+		DB:                 db,
+		Files:              NewFileStore(),
+		RemoteFolders:      NewRemoteFolderCacheStore(),
+		RemoteFiles:        NewRemoteFileCacheStore(),
+		PathPickCodes:      NewPathPickCodeStore(),
+		EmbyPathCaches:     NewEmbyPathCacheStore(),
+		EmbyShadowEpisodes: NewEmbyShadowEpisodeStore(),
+		TransferLogs:       NewTransferLogStore(),
+		ShareTransfers:     NewShareTransferSnapshotStore(),
+		OrganizerRecords:   NewOrganizerRecordStore(),
+		MediaPipelineJobs:  NewMediaPipelineJobStore(),
+		UploadRecords:      NewUploadRecordStore(),
+		SystemLogs:         NewSystemLogStore(),
+		StrmTaskRecords:    NewStrmTaskRecordStore(),
+		ApiRequestLogs:     NewApiRequestLogStore(),
+		IPLocationCaches:   NewIPLocationCacheStore(),
+		EmbyUserAccounts:   NewEmbyUserAccountStore(),
+		EmbyUserGroups:     NewEmbyUserGroupStore(),
+		EmbyInvites:        NewEmbyInviteStore(),
+		logger:             logger,
+	}
+
+	globalStore = s
+	return s, nil
+}
+
+func GetStore() *Store {
+	return globalStore
+}
+
+func (s *Store) Close() error {
+	return Close()
+}
+
+func (s *Store) GetPickCodeByPath(path string) (string, error) {
+	if s.DB == nil {
+		return "", fmt.Errorf("database not initialized")
+	}
+
+	pickCode, err := s.PathPickCodes.Get(s.DB, path)
+	if err == nil && pickCode != "" {
+		return pickCode, nil
+	}
+
+	file, err := s.Files.GetByPath(s.DB, path)
+	if err == nil && file.PickCode != "" {
+		_ = s.PathPickCodes.Set(s.DB, path, file.PickCode)
+		return file.PickCode, nil
+	}
+
+	return "", gorm.ErrRecordNotFound
+}
+
+func (s *Store) SetPathPickCode(path, pickCode string) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.PathPickCodes.Set(s.DB, path, pickCode)
+}
+
+func (s *Store) GetEmbyPath(itemID string) (string, error) {
+	if s.DB == nil {
+		return "", fmt.Errorf("database not initialized")
+	}
+	return s.EmbyPathCaches.Get(s.DB, itemID)
+}
+
+func (s *Store) SetEmbyPath(itemID, path115 string) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.EmbyPathCaches.Set(s.DB, itemID, path115)
+}
+
+func (s *Store) SaveFile(f *File) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.Files.Create(s.DB, f)
+}
+
+func (s *Store) SaveFiles(files []File) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.Files.BatchCreate(s.DB, files)
+}
+
+func (s *Store) LogSystem(level, category, message string, metadata ...any) {
+	if s.DB == nil {
+		return
+	}
+	var meta any
+	if len(metadata) > 0 {
+		meta = metadata[0]
+	}
+	if err := s.SystemLogs.Create(s.DB, level, category, message, meta); err != nil {
+		if s.logger != nil {
+			s.logger.Warnf("failed to write system log: %v", err)
+		}
+	}
+	if s.systemLogHook != nil {
+		s.systemLogHook(level, category, message, meta)
+	}
+}
+
+func (s *Store) LogTransfer(path, src, dst, status string, size int64) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.TransferLogs.Create(s.DB, &TransferLog{
+		Path:   path,
+		Src:    src,
+		Dst:    dst,
+		Status: status,
+		Size:   size,
+	})
+}
+
+func (s *Store) CreateShareTransferSnapshot(snapshot *ShareTransferSnapshot) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.ShareTransfers.Create(s.DB, snapshot)
+}
+
+func (s *Store) GetShareTransferSnapshot(id uint) (*ShareTransferSnapshot, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.ShareTransfers.Get(s.DB, id)
+}
+
+func (s *Store) LatestPendingShareTransferSnapshot(savePath string, taskIndex int) (*ShareTransferSnapshot, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.ShareTransfers.LatestPending(s.DB, savePath, taskIndex)
+}
+
+func (s *Store) ListPendingShareTransferSnapshots(savePath string, taskIndex int) ([]ShareTransferSnapshot, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.ShareTransfers.ListPending(s.DB, savePath, taskIndex)
+}
+
+func (s *Store) FindPendingShareTransferSnapshot(id uint, savePath string, taskIndex int) (*ShareTransferSnapshot, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.ShareTransfers.FindPending(s.DB, id, savePath, taskIndex)
+}
+
+func (s *Store) LatestCompletedShareTransferSnapshot(shareCode, savePath string, beforeID uint) (*ShareTransferSnapshot, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.ShareTransfers.LatestCompletedBefore(s.DB, shareCode, savePath, beforeID)
+}
+
+func (s *Store) CompleteShareTransferSnapshot(id uint, filesJSON string, skippedCount, pendingCount int) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.ShareTransfers.Complete(s.DB, id, filesJSON, skippedCount, pendingCount)
+}
+
+func (s *Store) PrepareShareTransferSnapshot(id uint, filesJSON string, skippedCount, pendingCount int) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.ShareTransfers.Prepare(s.DB, id, filesJSON, skippedCount, pendingCount)
+}
+
+func (s *Store) ExistingShareTransferOriginalNames(names []string) (map[string]bool, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.ShareTransfers.ExistingOriginalNames(s.DB, names)
+}
+
+func (s *Store) BatchRecordShareTransferOriginalNames(records []ShareTransferOriginalName) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.ShareTransfers.BatchRecordOriginalNames(s.DB, records)
+}
+
+func (s *Store) CreateOrganizerRecord(record *OrganizerRecord) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.OrganizerRecords.Create(s.DB, record)
+}
+
+func (s *Store) CreateMediaPipelineJob(job *MediaPipelineJob) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.MediaPipelineJobs.Create(s.DB, job)
+}
+
+func (s *Store) GetMediaPipelineJob(id uint) (*MediaPipelineJob, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.MediaPipelineJobs.Get(s.DB, id)
+}
+
+func (s *Store) UpdateMediaPipelineJob(id uint, values map[string]any) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.MediaPipelineJobs.Update(s.DB, id, values)
+}
+
+func (s *Store) ListRecoverableMediaPipelineJobs() ([]MediaPipelineJob, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.MediaPipelineJobs.ListRecoverable(s.DB)
+}
+
+func (s *Store) MarkInterruptedMediaPipelineTransfersNeedsReview() error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.MediaPipelineJobs.MarkInterruptedTransfersNeedsReview(s.DB)
+}
+
+func (s *Store) GetOrganizerRecord(id uint) (*OrganizerRecord, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.OrganizerRecords.Get(s.DB, id)
+}
+
+func (s *Store) LatestSuccessOrganizerRecordByOriginalPaths(taskIndex int, originalPaths []string) (*OrganizerRecord, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.OrganizerRecords.LatestSuccessByOriginalPaths(s.DB, taskIndex, originalPaths)
+}
+
+func (s *Store) ListSuccessfulOrganizerRecordsByTask(taskIndex int) ([]OrganizerRecord, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.OrganizerRecords.ListSuccessfulByTask(s.DB, taskIndex)
+}
+
+func (s *Store) ListSuccessfulOrganizerRecordsByPipeline(pipelineJobID uint) ([]OrganizerRecord, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.OrganizerRecords.ListSuccessfulByPipeline(s.DB, pipelineJobID)
+}
+
+func (s *Store) ListOrganizerRecords(q OrganizerRecordQuery) ([]OrganizerRecord, int64, error) {
+	if s.DB == nil {
+		return nil, 0, fmt.Errorf("database not initialized")
+	}
+	return s.OrganizerRecords.List(s.DB, q)
+}
+
+func (s *Store) UpdateOrganizerRecord(id uint, values map[string]any) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.OrganizerRecords.Update(s.DB, id, values)
+}
+
+func (s *Store) RecordUpload(taskName, fileName, filePath, remotePath string, fileSize int64, sha1, status, uploadType, message string) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.UploadRecords.Create(s.DB, &UploadRecord{
+		TaskName:   taskName,
+		FileName:   fileName,
+		FilePath:   filePath,
+		RemotePath: remotePath,
+		FileSize:   fileSize,
+		Sha1:       sha1,
+		Status:     status,
+		UploadType: uploadType,
+		Message:    message,
+	})
+}
+
+func (s *Store) CreateStrmTask(taskName string, totalFiles int) (*StrmTaskRecord, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	now := time.Now()
+	r := &StrmTaskRecord{
+		TaskName:       taskName,
+		Status:         "running",
+		TotalFiles:     totalFiles,
+		ProcessedFiles: 0,
+		StartedAt:      &now,
+	}
+	if err := s.StrmTaskRecords.Create(s.DB, r); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (s *Store) UpdateStrmTask(id uint, status string, processed int, errMsg string) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.StrmTaskRecords.UpdateStatus(s.DB, id, status, processed, errMsg)
+}
+
+func (s *Store) LoadPathPickCodeCache() (map[string]string, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	entries, err := s.PathPickCodes.ListAll(s.DB)
+	if err != nil {
+		return nil, err
+	}
+	m := make(map[string]string, len(entries))
+	for _, e := range entries {
+		m[e.Path] = e.PickCode
+	}
+	return m, nil
+}
+
+func (s *Store) BatchLoadPathPickCodes(entries []PathPickCode) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.PathPickCodes.BatchSet(s.DB, entries)
+}
+
+func (s *Store) LogApiRequest(eventType, category, method, reqURL, driverType, accountName string, statusCode int, duration int64, isSuccess bool, errMsg string, clientIP string, extra any) {
+	if s.DB == nil {
+		return
+	}
+	if err := s.ApiRequestLogs.Record(s.DB, eventType, category, method, reqURL, driverType, accountName, statusCode, duration, isSuccess, errMsg, clientIP, extra); err != nil {
+		if s.logger != nil {
+			s.logger.Warnf("failed to write api request log: %v", err)
+		}
+	}
+}
+
+func (s *Store) GetValidIPLocationCache(ip string, now time.Time) (*IPLocationCache, error) {
+	if s.DB == nil {
+		return nil, gorm.ErrInvalidDB
+	}
+	return s.IPLocationCaches.GetValid(s.DB, ip, now)
+}
+
+func (s *Store) SaveIPLocationCache(cache *IPLocationCache) error {
+	if s.DB == nil {
+		return gorm.ErrInvalidDB
+	}
+	return s.IPLocationCaches.Upsert(s.DB, cache)
+}
+
+func (s *Store) MarkIPLocationUploaded(ip string, uploadedAt time.Time) error {
+	if s.DB == nil {
+		return gorm.ErrInvalidDB
+	}
+	return s.IPLocationCaches.MarkUploaded(s.DB, ip, uploadedAt)
+}
+
+func (s *Store) QueryApiRequestLogs(q ApiRequestLogQuery) ([]ApiRequestLog, int64, error) {
+	if s.DB == nil {
+		return nil, 0, fmt.Errorf("database not initialized")
+	}
+	return s.ApiRequestLogs.List(s.DB, q)
+}
+
+func (s *Store) GetApiRequestStatsByEventType(startTime, endTime string) ([]ApiRequestLogStats, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.ApiRequestLogs.StatsByEventType(s.DB, startTime, endTime)
+}
+
+func (s *Store) GetApiRequestCountByEventType(startTime, endTime string) (map[string]int64, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.ApiRequestLogs.CountByEventType(s.DB, startTime, endTime)
+}
+
+func (s *Store) GetApiRequestCountByCategory(startTime, endTime string) (map[string]int64, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.ApiRequestLogs.CountByCategory(s.DB, startTime, endTime)
+}
+
+func (s *Store) GetApiRequestCountByAccount(startTime, endTime string) (map[string]int64, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.ApiRequestLogs.CountByAccount(s.DB, startTime, endTime)
+}
+
+func (s *Store) GetApiRequestHourlyCount(startTime, endTime string) ([]ApiRequestLogHourlyCount, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.ApiRequestLogs.HourlyCount(s.DB, startTime, endTime)
+}
+
+func (s *Store) RunCleanup() error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+
+	days30 := 30
+	days90 := 90
+
+	if n, err := s.SystemLogs.DeleteOlderThan(s.DB, days30); err == nil && s.logger != nil {
+		s.logger.Infof("cleaned %d system logs older than 30 days", n)
+	}
+	if n, err := s.TransferLogs.DeleteOlderThan(s.DB, days90); err == nil && s.logger != nil {
+		s.logger.Infof("cleaned %d transfer logs older than 90 days", n)
+	}
+	if n, err := s.UploadRecords.DeleteOlderThan(s.DB, days90); err == nil && s.logger != nil {
+		s.logger.Infof("cleaned %d upload records older than 90 days", n)
+	}
+	if n, err := s.StrmTaskRecords.DeleteOlderThan(s.DB, days90); err == nil && s.logger != nil {
+		s.logger.Infof("cleaned %d strm task records older than 90 days", n)
+	}
+	if n, err := s.ApiRequestLogs.DeleteOlderThan(s.DB, days30); err == nil && s.logger != nil {
+		s.logger.Infof("cleaned %d api request logs older than 30 days", n)
+	}
+
+	return nil
+}

@@ -1,0 +1,122 @@
+package database
+
+import (
+	"errors"
+
+	"gorm.io/gorm"
+)
+
+type UploadRecordStore struct{}
+
+func NewUploadRecordStore() *UploadRecordStore { return &UploadRecordStore{} }
+
+type UploadRecordQuery struct {
+	TaskName      string
+	Status        string
+	ExcludeStatus string
+	Page          int
+	Limit         int
+}
+
+func (s *UploadRecordStore) Create(db *gorm.DB, r *UploadRecord) error {
+	return db.Create(r).Error
+}
+
+func (s *UploadRecordStore) BatchCreate(db *gorm.DB, records []UploadRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	return db.CreateInBatches(records, 100).Error
+}
+
+func (s *UploadRecordStore) UpdateStatus(db *gorm.DB, id uint, status, message string) error {
+	return db.Model(&UploadRecord{}).Where("id = ?", id).Updates(map[string]any{
+		"status":  status,
+		"message": message,
+	}).Error
+}
+
+func (s *UploadRecordStore) Get(db *gorm.DB, id uint) (*UploadRecord, error) {
+	var r UploadRecord
+	if err := db.Where("id = ?", id).First(&r).Error; err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (s *UploadRecordStore) List(db *gorm.DB, q UploadRecordQuery) ([]UploadRecord, int64, error) {
+	var records []UploadRecord
+	var total int64
+
+	tx := db.Model(&UploadRecord{})
+	if q.TaskName != "" {
+		tx = tx.Where("task_name = ?", q.TaskName)
+	}
+	if q.Status != "" {
+		tx = tx.Where("status = ?", q.Status)
+	}
+	if q.ExcludeStatus != "" {
+		tx = tx.Where("status <> ?", q.ExcludeStatus)
+	}
+
+	if err := tx.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	page := q.Page
+	if page < 1 {
+		page = 1
+	}
+	limit := q.Limit
+	if limit < 1 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	offset := (page - 1) * limit
+
+	if err := tx.Order("created_at DESC").Offset(offset).Limit(limit).Find(&records).Error; err != nil {
+		return nil, 0, err
+	}
+	return records, total, nil
+}
+
+func (s *UploadRecordStore) GetByTaskAndPath(db *gorm.DB, taskName, filePath string) (*UploadRecord, error) {
+	var r UploadRecord
+	if err := db.Where("task_name = ? AND file_path = ?", taskName, filePath).First(&r).Error; err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (s *UploadRecordStore) GetLatestReusable(db *gorm.DB, taskName, filePath string, fileSize int64) (*UploadRecord, error) {
+	var r UploadRecord
+	err := db.Where("task_name = ? AND file_path = ? AND file_size = ? AND status = ? AND sha1 <> ?",
+		taskName, filePath, fileSize, "uploaded", "",
+	).Order("created_at DESC").First(&r).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (s *UploadRecordStore) DeleteOlderThan(db *gorm.DB, days int) (int64, error) {
+	interval := days * 24
+	result := db.Exec("DELETE FROM upload_records WHERE created_at < datetime('now', ? || ' hours')", -interval)
+	return result.RowsAffected, result.Error
+}
+
+func (s *UploadRecordStore) DeleteByStatus(db *gorm.DB, status string) (int64, error) {
+	tx := db.Model(&UploadRecord{})
+	if status != "" {
+		tx = tx.Where("status = ?", status)
+	} else {
+		tx = tx.Session(&gorm.Session{AllowGlobalUpdate: true})
+	}
+	result := tx.Delete(&UploadRecord{})
+	return result.RowsAffected, result.Error
+}

@@ -1,0 +1,402 @@
+package upload
+
+import (
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+	"go.uber.org/zap"
+
+	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+)
+
+type Watcher struct {
+	configPath string
+	logger     *zap.SugaredLogger
+	uploader   *Uploader
+
+	mu      sync.Mutex
+	fw      *fsnotify.Watcher
+	running bool
+	stopCh  chan struct{}
+
+	pending  map[int]time.Time
+	debounce time.Duration
+	coalesce time.Duration
+	canRun   func() bool
+}
+
+func NewWatcher(configPath string, logger *zap.SugaredLogger, uploader *Uploader) *Watcher {
+	return &Watcher{
+		configPath: configPath,
+		logger:     logger,
+		uploader:   uploader,
+		pending:    make(map[int]time.Time),
+		debounce:   5 * time.Second,
+		coalesce:   10 * time.Second,
+	}
+}
+
+func (w *Watcher) SetCanRun(canRun func() bool) {
+	w.mu.Lock()
+	w.canRun = canRun
+	w.mu.Unlock()
+}
+
+func (w *Watcher) SetStore(store interface {
+	LogSystem(level, category, message string)
+}) {
+}
+
+func (w *Watcher) Start() error {
+	w.mu.Lock()
+
+	if w.running {
+		w.mu.Unlock()
+		return nil
+	}
+
+	fw, err := fsnotify.NewWatcher()
+	if err != nil {
+		w.mu.Unlock()
+		return err
+	}
+	w.fw = fw
+	w.stopCh = make(chan struct{})
+	w.running = true
+
+	go w.eventLoop()
+	go w.dispatchLoop()
+	w.mu.Unlock()
+
+	if err := w.addWatchPaths(); err != nil {
+		w.logger.Warnf("添加监控路径时部分失败: %v", err)
+	}
+
+	w.logger.Infof("文件监控已启动")
+	return nil
+}
+
+func (w *Watcher) Stop() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if !w.running {
+		return
+	}
+
+	close(w.stopCh)
+	if w.fw != nil {
+		w.fw.Close()
+	}
+	w.running = false
+	w.logger.Infof("文件监控已停止")
+}
+
+func (w *Watcher) IsRunning() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.running
+}
+
+func (w *Watcher) Reload() {
+	w.mu.Lock()
+	if !w.running {
+		w.mu.Unlock()
+		return
+	}
+	w.mu.Unlock()
+
+	if err := w.addWatchPaths(); err != nil {
+		w.logger.Warnf("重新加载监控路径失败: %v", err)
+	}
+}
+
+func (w *Watcher) addWatchPaths() error {
+	cfg, err := gcfg.Load(w.configPath)
+	if err != nil {
+		return err
+	}
+
+	if w.fw == nil {
+		return nil
+	}
+
+	desiredPaths := make(map[string]bool)
+	if !w.allowed() {
+		w.logger.Infof("文件监控当前不可用或需要会员，暂停目录监听")
+	} else {
+		for _, task := range cfg.Upload.Tasks {
+			if !task.Enabled || !task.Watch || task.LocalPath == "" {
+				continue
+			}
+			localPath := task.LocalPath
+			info, err := os.Stat(localPath)
+			if err != nil {
+				w.logger.Warnf("监控路径不存在，跳过: %s (%v)", localPath, err)
+				continue
+			}
+			if !info.IsDir() {
+				w.logger.Warnf("监控路径不是目录，跳过: %s", localPath)
+				continue
+			}
+			filepath.Walk(localPath, func(path string, info os.FileInfo, err error) error {
+				if err != nil || info == nil || !info.IsDir() {
+					return nil
+				}
+				desiredPaths[path] = true
+				return nil
+			})
+		}
+	}
+
+	existingPaths := make(map[string]bool)
+	for _, name := range w.fw.WatchList() {
+		existingPaths[name] = true
+	}
+
+	for path := range existingPaths {
+		if desiredPaths[path] {
+			continue
+		}
+		if err := w.fw.Remove(path); err != nil {
+			w.logger.Warnf("移除监控路径失败: %s (%v)", path, err)
+		} else {
+			w.logger.Infof("已移除监控目录: %s", path)
+		}
+	}
+
+	for path := range desiredPaths {
+		if existingPaths[path] {
+			continue
+		}
+		if err := w.fw.Add(path); err != nil {
+			w.logger.Warnf("添加监控路径失败: %s (%v)", path, err)
+			continue
+		}
+		w.logger.Infof("已监控目录: %s", path)
+	}
+
+	w.mu.Lock()
+	for idx := range w.pending {
+		if !w.taskIndexStillWatchable(cfg, idx) {
+			delete(w.pending, idx)
+		}
+	}
+	w.mu.Unlock()
+
+	return nil
+}
+
+func (w *Watcher) taskIndexStillWatchable(cfg *gcfg.Config, idx int) bool {
+	if idx < 0 || idx >= len(cfg.Upload.Tasks) {
+		return false
+	}
+	task := cfg.Upload.Tasks[idx]
+	if !task.Enabled || !task.Watch || task.LocalPath == "" {
+		return false
+	}
+	info, err := os.Stat(task.LocalPath)
+	return err == nil && info.IsDir()
+}
+
+func (w *Watcher) findTaskIndex(localPath string) int {
+	cfg, err := gcfg.Load(w.configPath)
+	if err != nil {
+		return -1
+	}
+
+	for i, task := range cfg.Upload.Tasks {
+		if !task.Enabled || !task.Watch || task.LocalPath == "" {
+			continue
+		}
+
+		absLocal, _ := filepath.Abs(task.LocalPath)
+		absPath, _ := filepath.Abs(localPath)
+
+		if absPath == absLocal || isSubPath(absLocal, absPath) {
+			return i
+		}
+	}
+
+	return -1
+}
+
+func isSubPath(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return len(rel) > 0 && rel[0:1] != "." && rel[0:1] != "/"
+}
+
+func (w *Watcher) eventLoop() {
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		case event, ok := <-w.fw.Events:
+			if !ok {
+				return
+			}
+			w.handleEvent(event)
+		case err, ok := <-w.fw.Errors:
+			if !ok {
+				return
+			}
+			w.logger.Warnf("文件监控错误: %v", err)
+		}
+	}
+}
+
+func (w *Watcher) handleEvent(event fsnotify.Event) {
+	if event.Has(fsnotify.Create) {
+		info, err := os.Stat(event.Name)
+		if err != nil {
+			return
+		}
+
+		if info.IsDir() {
+			w.watchDirectoryTree(event.Name)
+			w.queueTaskForPath(event.Name)
+			w.logger.Infof("检测到新目录: %s", event.Name)
+			return
+		}
+
+		taskIdx := w.findTaskIndex(event.Name)
+		if taskIdx < 0 {
+			return
+		}
+
+		w.logger.Infof("检测到新文件: %s (任务 #%d)", event.Name, taskIdx)
+		w.mu.Lock()
+		w.pending[taskIdx] = time.Now()
+		w.mu.Unlock()
+	}
+
+	if event.Has(fsnotify.Write) {
+		info, err := os.Stat(event.Name)
+		if err != nil || info.IsDir() {
+			return
+		}
+
+		taskIdx := w.findTaskIndex(event.Name)
+		if taskIdx < 0 {
+			return
+		}
+
+		w.mu.Lock()
+		w.pending[taskIdx] = time.Now()
+		w.mu.Unlock()
+	}
+
+	if event.Has(fsnotify.Rename) || event.Has(fsnotify.Remove) {
+		w.mu.Lock()
+		if w.fw != nil {
+			w.fw.Remove(event.Name)
+		}
+		w.mu.Unlock()
+	}
+}
+
+func (w *Watcher) watchDirectoryTree(root string) {
+	w.mu.Lock()
+	fw := w.fw
+	w.mu.Unlock()
+	if fw == nil {
+		return
+	}
+
+	existing := make(map[string]bool)
+	for _, path := range fw.WatchList() {
+		existing[path] = true
+	}
+	if err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info == nil || !info.IsDir() || existing[path] {
+			return nil
+		}
+		if err := fw.Add(path); err != nil {
+			w.logger.Warnf("添加新目录监听失败: %s (%v)", path, err)
+			return nil
+		}
+		existing[path] = true
+		return nil
+	}); err != nil {
+		w.logger.Warnf("扫描新目录监听树失败: %s (%v)", root, err)
+	}
+}
+
+func (w *Watcher) queueTaskForPath(path string) {
+	taskIdx := w.findTaskIndex(path)
+	if taskIdx < 0 {
+		return
+	}
+
+	w.mu.Lock()
+	w.pending[taskIdx] = time.Now()
+	w.mu.Unlock()
+}
+
+func (w *Watcher) dispatchLoop() {
+	ticker := time.NewTicker(w.debounce)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		case <-ticker.C:
+			w.dispatchPending()
+		}
+	}
+}
+
+func (w *Watcher) dispatchPending() {
+	if !w.allowed() {
+		w.mu.Lock()
+		hadPending := len(w.pending) > 0
+		for idx := range w.pending {
+			delete(w.pending, idx)
+		}
+		w.mu.Unlock()
+		if hadPending {
+			w.logger.Infof("文件监控当前不可用或需要会员，跳过自动触发")
+		}
+		return
+	}
+
+	w.mu.Lock()
+	now := time.Now()
+	var toRun []int
+	for idx, t := range w.pending {
+		if now.Sub(t) >= w.coalesce {
+			toRun = append(toRun, idx)
+			delete(w.pending, idx)
+		}
+	}
+	w.mu.Unlock()
+
+	for _, idx := range toRun {
+		if w.uploader.IsRunning(idx) {
+			w.logger.Infof("任务 #%d 正在运行中，跳过本次自动触发", idx)
+			w.mu.Lock()
+			w.pending[idx] = time.Now()
+			w.mu.Unlock()
+			continue
+		}
+
+		w.logger.Infof("文件监控触发上传任务 #%d", idx)
+		if err := w.uploader.RunTask(idx); err != nil {
+			w.logger.Warnf("自动触发上传任务 #%d 失败: %v", idx, err)
+		}
+	}
+}
+
+func (w *Watcher) allowed() bool {
+	w.mu.Lock()
+	canRun := w.canRun
+	w.mu.Unlock()
+	return canRun == nil || canRun()
+}

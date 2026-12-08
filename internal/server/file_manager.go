@@ -1,0 +1,1676 @@
+package server
+
+import (
+	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/Qoo-330ml/Hexgate/internal/database"
+	"github.com/Qoo-330ml/Hexgate/internal/driver115"
+	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
+	"github.com/Qoo-330ml/Hexgate/internal/filemanager"
+	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/httpx"
+	"github.com/Qoo-330ml/Hexgate/internal/organizer"
+)
+
+type managedFile struct {
+	ID         string `json:"id,omitempty"`
+	Name       string `json:"name"`
+	Path       string `json:"path"`
+	ParentID   string `json:"parent_id,omitempty"`
+	IsDir      bool   `json:"is_dir"`
+	Size       int64  `json:"size"`
+	ModifiedAt int64  `json:"modified_at"`
+	PickCode   string `json:"pick_code,omitempty"`
+	SHA1       string `json:"sha1,omitempty"`
+}
+
+type fileOperationRequest struct {
+	Source           string                    `json:"source"`
+	Target           string                    `json:"target"`
+	Root             string                    `json:"root"`
+	SourceRoot       string                    `json:"source_root"`
+	TargetRoot       string                    `json:"target_root"`
+	DriverName       string                    `json:"driver_name"`
+	Path             string                    `json:"path"`
+	Paths            []string                  `json:"paths"`
+	IDs              []string                  `json:"ids"`
+	Name             string                    `json:"name"`
+	Destination      string                    `json:"destination"`
+	SourceDriverName string                    `json:"source_driver_name"`
+	TargetDriverName string                    `json:"target_driver_name"`
+	SourceIDs        []string                  `json:"source_ids"`
+	SourcePath       string                    `json:"source_path"`
+	SourceItems      []rapidTransferSourceItem `json:"source_items"`
+	TaskIndex        int                       `json:"task_index"`
+}
+
+type rapidTransferSourceItem struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Path  string `json:"path"`
+	IsDir bool   `json:"is_dir"`
+}
+
+type rapidTransferSourceFile struct {
+	File          models.File
+	RelativeDir   string
+	DirectoryOnly bool
+}
+
+type rapidTransferTaskStatus struct {
+	Running     bool       `json:"running"`
+	SourceName  string     `json:"source_name,omitempty"`
+	TargetName  string     `json:"target_name,omitempty"`
+	Total       int        `json:"total"`
+	Processed   int        `json:"processed"`
+	Transferred int        `json:"transferred"`
+	Existed     int        `json:"existed"`
+	Failed      int        `json:"failed"`
+	Message     string     `json:"message,omitempty"`
+	StartedAt   *time.Time `json:"started_at,omitempty"`
+	EndedAt     *time.Time `json:"ended_at,omitempty"`
+}
+
+type crossAccountCopyResult struct {
+	File    *models.File
+	Existed bool
+	Method  string
+}
+
+type bridgeCopyResult struct {
+	Downloaded int      `json:"downloaded,omitempty"`
+	Uploaded   int      `json:"uploaded,omitempty"`
+	Rapid      int      `json:"rapid,omitempty"`
+	Normal     int      `json:"normal,omitempty"`
+	Existed    int      `json:"existed,omitempty"`
+	Failed     int      `json:"failed,omitempty"`
+	Failures   []string `json:"failures"`
+}
+
+var rapidTransferTask = struct {
+	sync.Mutex
+	cancel context.CancelFunc
+	status rapidTransferTaskStatus
+}{}
+
+type managed115Account struct {
+	ID    string
+	Name  string
+	Role  string
+	Entry gcfg.CookieEntry
+}
+
+func getFileManagerRoots(c *gin.Context) {
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	localRoots := make([]gin.H, 0, len(cfg.FileManager.LocalRoots))
+	for _, root := range cfg.FileManager.LocalRoots {
+		localRoots = append(localRoots, gin.H{"name": root.Name})
+	}
+	accounts := make([]gin.H, 0)
+	for _, account := range managed115Accounts(cfg) {
+		accounts = append(accounts, gin.H{"id": account.ID, "name": account.Name, "role": account.Role})
+	}
+	c.JSON(http.StatusOK, gin.H{"local_roots": localRoots, "accounts_115": accounts})
+}
+
+func listManagedFiles(c *gin.Context) {
+	source := c.Param("source")
+	switch source {
+	case "local":
+		listLocalManagedFiles(c)
+	case "115":
+		list115ManagedFiles(c)
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "未知的文件来源"})
+	}
+}
+
+func listLocalManagedFiles(c *gin.Context) {
+	service, err := newLocalFileService()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	entries, err := service.List(c.Query("root"), c.Query("path"), c.Query("query"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	files := make([]managedFile, 0, len(entries))
+	for _, entry := range entries {
+		files = append(files, managedFile{
+			Name: entry.Name, Path: entry.Path, IsDir: entry.IsDir,
+			Size: entry.Size, ModifiedAt: entry.ModifiedAt,
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"files": files})
+}
+
+func list115ManagedFiles(c *gin.Context) {
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	account := findManaged115Account(cfg, c.Query("driver_name"))
+	if account == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "没有可用的 115 Cookie 账号"})
+		return
+	}
+	currentPath := clean115ManagedPath(c.Query("path"))
+	query := strings.TrimSpace(c.Query("query"))
+	refresh := c.Query("refresh") == "1" || strings.EqualFold(c.Query("refresh"), "true")
+	if !refresh {
+		if files, updatedAt, ok := loadManaged115FileCache(account.ID, currentPath, query); ok {
+			c.JSON(http.StatusOK, gin.H{"files": files, "cached": true, "updated_at": updatedAt})
+			return
+		}
+	}
+
+	drv, _, err := managed115Driver(c.Query("driver_name"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	current, err := resolve115ManagedFolderForList(c.Request.Context(), drv, account.ID, currentPath)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	entries, err := drv.ListFiles(c.Request.Context(), current.ID)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	allFiles := make([]managedFile, 0, len(entries))
+	for _, entry := range entries {
+		path := entry.Name
+		if currentPath != "" {
+			path = currentPath + "/" + entry.Name
+		}
+		allFiles = append(allFiles, managedFile{
+			ID: entry.ID, Name: entry.Name, Path: path, ParentID: current.ID,
+			IsDir: entry.IsDir(), Size: entry.Size, ModifiedAt: entry.ModTime,
+			PickCode: entry.PickCode, SHA1: entry.Sha1,
+		})
+	}
+	sortManagedFiles(allFiles)
+	saveManaged115FileCache(account.ID, currentPath, current.ID, allFiles)
+	files := filterManagedFiles(allFiles, query)
+	c.JSON(http.StatusOK, gin.H{"files": files, "current_id": current.ID, "cached": false})
+}
+
+func loadManaged115FileCache(driverName, path, query string) ([]managedFile, any, bool) {
+	if store == nil || store.DB == nil || store.RemoteFiles == nil {
+		return nil, nil, false
+	}
+	dir, err := store.RemoteFiles.GetDir(store.DB, driverName, path)
+	if err != nil {
+		return nil, nil, false
+	}
+	entries, err := store.RemoteFiles.ListChildren(store.DB, driverName, path)
+	if err != nil {
+		return nil, nil, false
+	}
+	files := make([]managedFile, 0, len(entries))
+	for _, entry := range entries {
+		files = append(files, managedFile{
+			ID: entry.FileID, Name: entry.Name, Path: entry.Path, ParentID: entry.ParentID,
+			IsDir: entry.IsDir, Size: entry.Size, ModifiedAt: entry.ModifiedAt,
+			PickCode: entry.PickCode, SHA1: entry.SHA1,
+		})
+	}
+	return filterManagedFiles(files, query), dir.UpdatedAt, true
+}
+
+func saveManaged115FileCache(driverName, path, folderID string, files []managedFile) {
+	if store == nil || store.DB == nil || store.RemoteFiles == nil {
+		return
+	}
+	entries := make([]database.RemoteFileCache, 0, len(files))
+	for _, file := range files {
+		entries = append(entries, database.RemoteFileCache{
+			DriverName: driverName, ParentPath: path, Path: file.Path,
+			FileID: file.ID, ParentID: file.ParentID, Name: file.Name, IsDir: file.IsDir,
+			Size: file.Size, ModifiedAt: file.ModifiedAt, PickCode: file.PickCode, SHA1: file.SHA1,
+		})
+	}
+	if err := store.RemoteFiles.ReplaceChildren(store.DB, database.RemoteFileDirCache{
+		DriverName: driverName, Path: path, FolderID: folderID,
+	}, entries); err != nil {
+		store.LogSystem("warn", "file", fmt.Sprintf("保存 115 文件列表缓存失败: %v", err))
+	}
+}
+
+func filterManagedFiles(files []managedFile, query string) []managedFile {
+	query = strings.ToLower(strings.TrimSpace(query))
+	if query == "" {
+		return files
+	}
+	filtered := make([]managedFile, 0)
+	for _, file := range files {
+		if strings.Contains(strings.ToLower(file.Name), query) {
+			filtered = append(filtered, file)
+		}
+	}
+	return filtered
+}
+
+func sortManagedFiles(files []managedFile) {
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].IsDir != files[j].IsDir {
+			return files[i].IsDir
+		}
+		return strings.ToLower(files[i].Name) < strings.ToLower(files[j].Name)
+	})
+}
+
+func makeManagedDir(c *gin.Context) {
+	var req fileOperationRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+	source, ok := managedFileSource(c)
+	if !ok {
+		return
+	}
+	if source == "local" {
+		service, err := newLocalFileService()
+		if err == nil {
+			err = service.MakeDir(req.Root, req.Path, req.Name)
+		}
+		respondFileOperation(c, "新建目录", err)
+		return
+	}
+	drv, _, err := managed115Driver(req.DriverName)
+	if err == nil {
+		var folder *models.File
+		folder, err = resolve115ManagedFolder(c.Request.Context(), drv, req.Path)
+		if err == nil {
+			_, err = drv.MakeDir(c.Request.Context(), folder.ID, req.Name)
+		}
+	}
+	respondFileOperation(c, "新建目录", err)
+}
+
+func renameManagedFile(c *gin.Context) {
+	var req fileOperationRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+	source, ok := managedFileSource(c)
+	if !ok {
+		return
+	}
+	if source == "local" {
+		service, err := newLocalFileService()
+		if err == nil {
+			err = service.Rename(req.Root, req.Path, req.Name)
+		}
+		respondFileOperation(c, "重命名", err)
+		return
+	}
+	drv, _, err := managed115Driver(req.DriverName)
+	if err == nil {
+		id := firstID(req)
+		if id == "" {
+			err = fmt.Errorf("未选择文件")
+		} else {
+			err = drv.Rename(c.Request.Context(), id, req.Name)
+		}
+	}
+	respondFileOperation(c, "重命名", err)
+}
+
+func deleteManagedFiles(c *gin.Context) {
+	var req fileOperationRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+	source, ok := managedFileSource(c)
+	if !ok {
+		return
+	}
+	if source == "local" {
+		service, err := newLocalFileService()
+		if err == nil {
+			err = service.Delete(req.Root, req.Paths)
+		}
+		respondFileOperation(c, "删除", err)
+		return
+	}
+	drv, _, err := managed115Driver(req.DriverName)
+	if err == nil {
+		if len(req.IDs) == 0 {
+			err = fmt.Errorf("未选择文件")
+		} else {
+			err = drv.Delete(c.Request.Context(), req.IDs...)
+		}
+	}
+	respondFileOperation(c, "删除", err)
+}
+
+func transferManagedFiles(c *gin.Context) {
+	var req fileOperationRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+	move := c.Param("operation") == "move"
+	source, ok := managedFileSource(c)
+	if !ok {
+		return
+	}
+	if source == "local" {
+		service, err := newLocalFileService()
+		if err == nil && move {
+			err = service.Move(req.Root, req.Paths, req.Destination)
+		} else if err == nil {
+			err = service.Copy(req.Root, req.Paths, req.Destination)
+		}
+		respondFileOperation(c, c.Param("operation"), err)
+		return
+	}
+	drv, _, err := managed115Driver(req.DriverName)
+	if err == nil && len(req.IDs) == 0 {
+		err = fmt.Errorf("未选择文件")
+	}
+	if err == nil {
+		var folder *models.File
+		folder, err = resolve115ManagedFolder(c.Request.Context(), drv, req.Destination)
+		if err == nil && move {
+			err = drv.Move(c.Request.Context(), folder.ID, req.IDs...)
+		} else if err == nil {
+			err = drv.Copy(c.Request.Context(), folder.ID, req.IDs...)
+		}
+	}
+	respondFileOperation(c, c.Param("operation"), err)
+}
+
+func bridgeCopyManagedFiles(c *gin.Context) {
+	var req fileOperationRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+	req.Source = strings.TrimSpace(req.Source)
+	req.Target = strings.TrimSpace(req.Target)
+	if req.Source == req.Target {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "跨来源复制需要选择不同来源"})
+		return
+	}
+
+	var result bridgeCopyResult
+	var err error
+	switch {
+	case req.Source == "115" && req.Target == "local":
+		result, err = copy115ToLocal(c.Request.Context(), req)
+	case req.Source == "local" && req.Target == "115":
+		result, err = copyLocalTo115(c.Request.Context(), req)
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "暂不支持该跨来源复制方向"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "failures": result.Failures})
+		return
+	}
+	store.LogSystem("info", "file", fmt.Sprintf("文件管理跨来源复制完成 | %s -> %s | 成功=%d | 已存在=%d | 失败=%d", req.Source, req.Target, result.Downloaded+result.Uploaded, result.Existed, result.Failed))
+	message := "跨来源复制完成"
+	if result.Failed > 0 {
+		message = fmt.Sprintf("跨来源复制完成，失败 %d 个", result.Failed)
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"message":    message,
+		"downloaded": result.Downloaded,
+		"uploaded":   result.Uploaded,
+		"rapid":      result.Rapid,
+		"normal":     result.Normal,
+		"existed":    result.Existed,
+		"failed":     result.Failed,
+		"failures":   result.Failures,
+	})
+}
+
+func organizeManagedFiles(c *gin.Context) {
+	var req fileOperationRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+	if orgService == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "识别整理服务未初始化"})
+		return
+	}
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if req.TaskIndex < 0 || req.TaskIndex >= len(cfg.Organizer.Tasks) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的整理任务"})
+		return
+	}
+	task := cfg.Organizer.Tasks[req.TaskIndex]
+	source := strings.TrimSpace(req.Source)
+	if source == "" {
+		source = strings.TrimSpace(req.Target)
+	}
+	if source != "local" && source != "115" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "未知的文件来源"})
+		return
+	}
+	if source == "local" && task.TaskType != "local" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请选择本地整理任务"})
+		return
+	}
+	if source == "115" && task.TaskType == "local" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请选择云端整理任务"})
+		return
+	}
+	files, err := manualOrganizerFiles(c.Request.Context(), source, req, task)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	result, err := orgService.RunManualTaskWithResult(c.Request.Context(), req.TaskIndex, files)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	store.LogSystem("info", "organizer", fmt.Sprintf("文件管理手动识别整理完成 | 任务=%s | 选择=%d", task.Name, len(files)))
+	if task.AutoGenerateStrm && !task.DryRun && len(result.StrmPaths) > 0 {
+		go runOrganizerAutoStrm(req.TaskIndex, result)
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "识别整理完成", "strm_paths": result.StrmPaths})
+}
+
+func manualOrganizerFiles(ctx context.Context, source string, req fileOperationRequest, task gcfg.OrganizerTask) ([]organizer.ManualFile, error) {
+	if source == "local" {
+		if len(req.Paths) == 0 {
+			return nil, fmt.Errorf("未选择文件")
+		}
+		service, err := newLocalFileService()
+		if err != nil {
+			return nil, err
+		}
+		rootName := firstFileManagerNonEmpty(req.SourceRoot, req.Root)
+		files := make([]organizer.ManualFile, 0, len(req.Paths))
+		for _, path := range req.Paths {
+			localPath, err := service.ResolveItemPath(rootName, path)
+			if err != nil {
+				return nil, err
+			}
+			info, err := os.Stat(localPath)
+			if err != nil {
+				return nil, err
+			}
+			files = append(files, organizer.ManualFile{Name: info.Name(), Path: localPath, IsDir: info.IsDir(), Size: info.Size()})
+		}
+		return files, nil
+	}
+
+	drv, _, err := managed115Driver(firstFileManagerNonEmpty(task.DriverName, req.SourceDriverName, req.DriverName))
+	if err != nil {
+		return nil, err
+	}
+	items, err := managed115SourceItems(ctx, drv, req)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, fmt.Errorf("未选择文件")
+	}
+	files := make([]organizer.ManualFile, 0, len(items))
+	for _, item := range items {
+		file, err := drv.GetFileInfo(ctx, item.ID)
+		if err != nil {
+			if item.Path == "" {
+				return nil, fmt.Errorf("读取源文件失败: %w", err)
+			}
+			file, err = drv.GetFileByPathFresh(ctx, item.Path)
+			if err != nil {
+				return nil, fmt.Errorf("读取源文件失败: %w", err)
+			}
+		}
+		name := firstFileManagerNonEmpty(item.Name, file.Name)
+		path := clean115ManagedPath(item.Path)
+		if path == "" {
+			path = clean115ManagedPath(file.Path)
+		}
+		if path == "" {
+			path = name
+		}
+		fileID := firstFileManagerNonEmpty(item.ID, file.ID)
+		files = append(files, organizer.ManualFile{ID: fileID, Name: name, Path: path, IsDir: item.IsDir || file.IsDir(), Size: file.Size})
+		if item.IsDir || file.IsDir() {
+			entries, err := drv.ExportDirTreeEntries(ctx, fileID, path, 5*time.Minute)
+			if err != nil {
+				return nil, fmt.Errorf("读取源目录失败: %w", err)
+			}
+			for _, entry := range entries {
+				entryPath := clean115ManagedPath(entry.Path)
+				if entryPath == "" {
+					entryPath = clean115ManagedPath(path + "/" + entry.Name)
+				}
+				files = append(files, organizer.ManualFile{ID: entry.ID, Name: entry.Name, Path: entryPath, IsDir: entry.IsDir(), Size: entry.Size})
+			}
+		}
+	}
+	return files, nil
+}
+
+func copy115ToLocal(ctx context.Context, req fileOperationRequest) (bridgeCopyResult, error) {
+	var result bridgeCopyResult
+	if len(req.SourceIDs) == 0 && len(req.SourceItems) == 0 {
+		return result, fmt.Errorf("未选择源文件")
+	}
+	drv, _, err := managed115Driver(firstFileManagerNonEmpty(req.SourceDriverName, req.DriverName))
+	if err != nil {
+		return result, err
+	}
+	service, err := newLocalFileService()
+	if err != nil {
+		return result, err
+	}
+	targetDir, err := service.ResolveDir(firstFileManagerNonEmpty(req.TargetRoot, req.Root), req.Destination)
+	if err != nil {
+		return result, err
+	}
+	items, err := managed115SourceItems(ctx, drv, req)
+	if err != nil {
+		return result, err
+	}
+	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		if item.IsDir {
+			downloaded, err := download115Folder(ctx, drv, item, targetDir)
+			if err != nil {
+				result.Failed++
+				result.Failures = append(result.Failures, fmt.Sprintf("%s: %v", item.Name, err))
+			} else {
+				result.Downloaded += downloaded
+			}
+			continue
+		}
+		file, err := drv.GetFileInfo(ctx, item.ID)
+		if err != nil {
+			result.Failed++
+			result.Failures = append(result.Failures, fmt.Sprintf("%s: %v", item.Name, err))
+			continue
+		}
+		file.Path = item.Path
+		if err := download115File(ctx, drv, file, filepath.Join(targetDir, file.Name)); err != nil {
+			result.Failed++
+			result.Failures = append(result.Failures, fmt.Sprintf("%s: %v", item.Name, err))
+			continue
+		}
+		result.Downloaded++
+	}
+	if result.Downloaded == 0 && result.Failed > 0 {
+		return result, fmt.Errorf("下载失败")
+	}
+	return result, nil
+}
+
+func copyLocalTo115(ctx context.Context, req fileOperationRequest) (bridgeCopyResult, error) {
+	var result bridgeCopyResult
+	if len(req.Paths) == 0 {
+		return result, fmt.Errorf("未选择源文件")
+	}
+	service, err := newLocalFileService()
+	if err != nil {
+		return result, err
+	}
+	drv, _, err := managed115Driver(firstFileManagerNonEmpty(req.TargetDriverName, req.DriverName))
+	if err != nil {
+		return result, err
+	}
+	basePath := clean115ManagedPath(req.Destination)
+	baseDir, err := resolve115ManagedFolder(ctx, drv, basePath)
+	if err != nil {
+		return result, err
+	}
+	targetDirs := map[string]*models.File{basePath: baseDir}
+	targetChildren := map[string][]models.File{}
+	for _, sourcePath := range req.Paths {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		localPath, err := service.ResolveItemPath(firstFileManagerNonEmpty(req.SourceRoot, req.Root), sourcePath)
+		if err != nil {
+			result.Failed++
+			result.Failures = append(result.Failures, fmt.Sprintf("%s: %v", sourcePath, err))
+			continue
+		}
+		info, err := os.Lstat(localPath)
+		if err != nil {
+			result.Failed++
+			result.Failures = append(result.Failures, fmt.Sprintf("%s: %v", sourcePath, err))
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			result.Failed++
+			result.Failures = append(result.Failures, fmt.Sprintf("%s: 不支持上传软链接", sourcePath))
+			continue
+		}
+		if info.IsDir() {
+			if err := uploadLocalFolder(ctx, drv, localPath, info.Name(), basePath, targetDirs, targetChildren, &result); err != nil {
+				result.Failed++
+				result.Failures = append(result.Failures, fmt.Sprintf("%s: %v", sourcePath, err))
+			}
+			continue
+		}
+		if err := uploadLocalFile(ctx, drv, localPath, basePath, targetDirs, targetChildren, &result); err != nil {
+			result.Failed++
+			result.Failures = append(result.Failures, fmt.Sprintf("%s: %v", sourcePath, err))
+		}
+	}
+	if result.Uploaded+result.Existed == 0 && result.Failed > 0 {
+		return result, fmt.Errorf("上传失败")
+	}
+	return result, nil
+}
+
+func managed115SourceItems(ctx context.Context, drv *driver115.Driver115, req fileOperationRequest) ([]rapidTransferSourceItem, error) {
+	if len(req.SourceItems) > 0 {
+		return req.SourceItems, nil
+	}
+	items := make([]rapidTransferSourceItem, 0, len(req.SourceIDs))
+	for _, id := range req.SourceIDs {
+		file, err := drv.GetFileInfo(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("读取源文件失败: %w", err)
+		}
+		items = append(items, rapidTransferSourceItem{ID: file.ID, Name: file.Name, Path: file.Path, IsDir: file.IsDir()})
+	}
+	return items, nil
+}
+
+func download115Folder(ctx context.Context, drv *driver115.Driver115, item rapidTransferSourceItem, targetDir string) (int, error) {
+	root, err := drv.GetFileInfo(ctx, item.ID)
+	if err != nil {
+		return 0, fmt.Errorf("读取源文件夹失败: %w", err)
+	}
+	if root.PickCode == "" {
+		return 0, fmt.Errorf("源文件夹缺少 PickCode")
+	}
+	folderRoot := filepath.Join(targetDir, item.Name)
+	if err := os.Mkdir(folderRoot, 0o755); err != nil {
+		return 0, err
+	}
+	parent := clean115ManagedPath(filepath.Dir(clean115ManagedPath(item.Path)))
+	if parent == "." {
+		parent = ""
+	}
+	downloaded := 0
+	err = drv.WalkDownloadDirEntries(ctx, root.PickCode, item.ID, clean115ManagedPath(item.Path), func(file models.File) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		relative := strings.TrimPrefix(clean115ManagedPath(file.Path), strings.Trim(parent+"/", "/")+"/")
+		if relative == "" || relative == "." || relative == item.Name {
+			return nil
+		}
+		localPath := filepath.Join(targetDir, filepath.FromSlash(relative))
+		if file.IsDir() {
+			return os.Mkdir(localPath, 0o755)
+		}
+		if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+			return err
+		}
+		if err := download115File(ctx, drv, &file, localPath); err != nil {
+			return err
+		}
+		downloaded++
+		return nil
+	})
+	return downloaded, err
+}
+
+func download115File(ctx context.Context, drv *driver115.Driver115, file *models.File, targetPath string) error {
+	if file == nil || file.IsDir() {
+		return fmt.Errorf("源文件无效")
+	}
+	if file.PickCode == "" {
+		return fmt.Errorf("源文件缺少 PickCode")
+	}
+	// 整目录下载属于后台批量任务：标记为低优先级，避免与播放取链抢 115 限速队列。
+	info, err := drv.DownloadInfo(driver115.WithBackgroundPriority(ctx), file.PickCode)
+	if err != nil {
+		return err
+	}
+	if info == nil || info.URL == "" {
+		return fmt.Errorf("下载地址为空")
+	}
+	return download115URLToFile(ctx, info, targetPath)
+}
+
+// download115URLToFile 把 115 CDN 下载地址的内容整份写到 targetPath。
+// 抽成独立函数便于测试；大文件传输走 httpx.Streaming()：不设整体超时
+// （避免长传输被 60s 打断），由 ctx 与共享 transport 的响应头超时兜底。
+func download115URLToFile(ctx context.Context, info *models.DownloadInfo, targetPath string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.URL, nil)
+	if err != nil {
+		return err
+	}
+	for _, key := range []string{"User-Agent", "Cookie", "Referer"} {
+		if value := info.Header.Get(key); value != "" {
+			req.Header.Set(key, value)
+		}
+	}
+	resp, err := httpx.Streaming().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("下载返回状态码 %d", resp.StatusCode)
+	}
+	out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	if _, err := io.Copy(out, resp.Body); err != nil {
+		return err
+	}
+	return out.Sync()
+}
+
+func uploadLocalFolder(ctx context.Context, drv *driver115.Driver115, localRoot, rootName, basePath string, targetDirs map[string]*models.File, targetChildren map[string][]models.File, result *bridgeCopyResult) error {
+	rootRemotePath := clean115ManagedPath(strings.Trim(basePath+"/"+rootName, "/"))
+	if _, err := ensureRapidTransferTargetDir(ctx, drv, basePath, rootRemotePath, targetDirs, targetChildren); err != nil {
+		return err
+	}
+	return filepath.WalkDir(localRoot, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if path == localRoot {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("不支持上传软链接: %s", path)
+		}
+		rel, err := filepath.Rel(localRoot, path)
+		if err != nil {
+			return err
+		}
+		remoteDir := rootRemotePath
+		if entry.IsDir() {
+			_, err = ensureRapidTransferTargetDir(ctx, drv, basePath, clean115ManagedPath(strings.Trim(rootRemotePath+"/"+filepath.ToSlash(rel), "/")), targetDirs, targetChildren)
+			return err
+		}
+		if parent := filepath.ToSlash(filepath.Dir(rel)); parent != "." {
+			remoteDir = clean115ManagedPath(strings.Trim(rootRemotePath+"/"+parent, "/"))
+		}
+		if err := uploadLocalFile(ctx, drv, path, remoteDir, targetDirs, targetChildren, result); err != nil {
+			result.Failed++
+			result.Failures = append(result.Failures, fmt.Sprintf("%s: %v", filepath.ToSlash(rel), err))
+		}
+		return nil
+	})
+}
+
+func uploadLocalFile(ctx context.Context, drv *driver115.Driver115, localPath, targetPath string, targetDirs map[string]*models.File, targetChildren map[string][]models.File, result *bridgeCopyResult) error {
+	targetDir, err := ensureRapidTransferTargetDir(ctx, drv, "", clean115ManagedPath(targetPath), targetDirs, targetChildren)
+	if err != nil {
+		return err
+	}
+	children, ok := targetChildren[clean115ManagedPath(targetPath)]
+	if !ok {
+		children, err = drv.ListFiles(ctx, targetDir.ID)
+		if err != nil {
+			return fmt.Errorf("检查目标目录失败: %w", err)
+		}
+		targetChildren[clean115ManagedPath(targetPath)] = children
+	}
+	name := filepath.Base(localPath)
+	localSHA1, size, err := localFileSHA1(localPath)
+	if err != nil {
+		return err
+	}
+	for _, child := range children {
+		if child.Name != name {
+			continue
+		}
+		if !child.IsDir() && strings.EqualFold(child.Sha1, localSHA1) {
+			result.Existed++
+			return nil
+		}
+		return fmt.Errorf("目标目录已存在同名项目: %s", name)
+	}
+	uploadResult, ok, err := drv.TryRapidUpload(ctx, targetDir.ID, localPath)
+	if err != nil {
+		return fmt.Errorf("秒传失败: %w", err)
+	}
+	if !ok {
+		uploadResult, err = drv.UploadFile(ctx, targetDir.ID, localPath)
+		if err != nil {
+			return err
+		}
+	}
+	result.Uploaded++
+	if uploadResult != nil && uploadResult.IsRapid {
+		result.Rapid++
+	} else {
+		result.Normal++
+	}
+	targetChildren[clean115ManagedPath(targetPath)] = append(targetChildren[clean115ManagedPath(targetPath)], models.File{Name: name, Size: size, Sha1: localSHA1})
+	return nil
+}
+
+func localFileSHA1(path string) (string, int64, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return "", 0, err
+	}
+	hash := sha1.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", 0, err
+	}
+	return strings.ToUpper(hex.EncodeToString(hash.Sum(nil))), info.Size(), nil
+}
+
+func firstFileManagerNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func newLocalFileService() (*filemanager.LocalService, error) {
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		return nil, err
+	}
+	roots := make([]filemanager.Root, 0, len(cfg.FileManager.LocalRoots))
+	for _, root := range cfg.FileManager.LocalRoots {
+		roots = append(roots, filemanager.Root{Name: root.Name, Path: root.Path})
+	}
+	return filemanager.NewLocalService(roots)
+}
+
+func managed115Driver(name string) (*driver115.Driver115, string, error) {
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		return nil, "", err
+	}
+	account := findManaged115Account(cfg, name)
+	if account == nil {
+		return nil, "", fmt.Errorf("没有可用的 115 Cookie 账号")
+	}
+	drv := &driver115.Driver115{}
+	drv.SetAccountName(account.Name)
+	drv.SetQPS(cfg.Cookies.QPS)
+	drv.InitClients(account.Entry.Cookie)
+	if err := drv.LoginCheck(); err != nil {
+		return nil, "", fmt.Errorf("115 登录失败: %w", err)
+	}
+	return drv, account.Name, nil
+}
+
+func findManaged115Account(cfg *gcfg.Config, name string) *managed115Account {
+	if strings.TrimSpace(name) == "" {
+		entry := cfg.FirstActiveCookie()
+		if entry == nil || strings.TrimSpace(entry.Cookie) == "" {
+			return nil
+		}
+		name := strings.TrimSpace(entry.Name)
+		if name == "" {
+			name = "管理员账号 #1"
+		}
+		return &managed115Account{
+			ID:    "cookie:0",
+			Name:  name,
+			Role:  "admin",
+			Entry: *entry,
+		}
+	}
+	for _, candidate := range managed115Accounts(cfg) {
+		if candidate.ID == name || candidate.Name == name {
+			cp := candidate
+			return &cp
+		}
+	}
+	return nil
+}
+
+func managed115Accounts(cfg *gcfg.Config) []managed115Account {
+	admins := cfg.ActiveCookies()
+	all := cfg.ActiveAllCookies()
+	accounts := make([]managed115Account, 0, len(all))
+	for i, entry := range all {
+		role := "guest"
+		roleLabel := "访客账号"
+		roleIndex := i - len(admins) + 1
+		if i < len(admins) {
+			role = "admin"
+			roleLabel = "管理员账号"
+			roleIndex = i + 1
+		}
+		name := strings.TrimSpace(entry.Name)
+		if name == "" {
+			name = roleLabel + " #" + strconv.Itoa(roleIndex)
+		}
+		accounts = append(accounts, managed115Account{
+			ID:    "cookie:" + strconv.Itoa(i),
+			Name:  name,
+			Role:  role,
+			Entry: entry,
+		})
+	}
+	return accounts
+}
+
+func rapidTransferManagedFiles(c *gin.Context) {
+	var req fileOperationRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+	if req.SourceDriverName == "" || req.TargetDriverName == "" || req.SourceDriverName == req.TargetDriverName {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请选择不同的源账号和目标账号"})
+		return
+	}
+	if len(req.SourceIDs) == 0 && len(req.SourceItems) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "未选择源文件"})
+		return
+	}
+	if rapidTransferRequestHasFolder(req) {
+		startRapidTransferTask(c, req)
+		return
+	}
+	source, sourceName, err := managed115Driver(req.SourceDriverName)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	target, targetName, err := managed115Driver(req.TargetDriverName)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	targetDirs := map[string]*models.File{}
+	targetChildren := map[string][]models.File{}
+	basePath := clean115ManagedPath(req.Destination)
+	baseDir, err := resolve115ManagedFolder(c.Request.Context(), target, basePath)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("读取目标目录失败: %v", err)})
+		return
+	}
+	targetDirs[basePath] = baseDir
+	if transferred, existed, err := tryChatBatchCopyRequest(c.Request.Context(), source, target, req, baseDir); err == nil {
+		store.LogSystem("info", "file", fmt.Sprintf("跨账号复制完成 | %s -> %s | 聊天批量转存=%d | 已存在=%d", sourceName, targetName, transferred, existed))
+		c.JSON(http.StatusOK, gin.H{
+			"message":     fmt.Sprintf("跨账号复制完成：聊天批量转存 %d，已存在 %d", transferred, existed),
+			"transferred": transferred,
+			"existed":     existed,
+			"failures":    []string{},
+		})
+		return
+	}
+
+	sourceFiles, containsFolder, err := collectRapidTransferSourceFiles(c.Request.Context(), source, req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	transferred := 0
+	existed := 0
+	rapidTransferred := 0
+	failures := make([]string, 0)
+	totalFiles := 0
+	for _, sourceFile := range sourceFiles {
+		if !sourceFile.DirectoryOnly {
+			totalFiles++
+		}
+	}
+	processedFiles := 0
+	for _, sourceFile := range sourceFiles {
+		targetPath := clean115ManagedPath(strings.Trim(basePath+"/"+sourceFile.RelativeDir, "/"))
+		targetDir, dirErr := ensureRapidTransferTargetDir(c.Request.Context(), target, basePath, targetPath, targetDirs, targetChildren)
+		if dirErr != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", sourceFile.File.Path, dirErr))
+			continue
+		}
+		if sourceFile.DirectoryOnly {
+			continue
+		}
+		processedFiles++
+		children, ok := targetChildren[targetPath]
+		if !ok {
+			children, dirErr = target.ListFiles(c.Request.Context(), targetDir.ID)
+			if dirErr != nil {
+				failures = append(failures, fmt.Sprintf("%s: 检查目标目录失败: %v", sourceFile.File.Path, dirErr))
+				continue
+			}
+			targetChildren[targetPath] = children
+		}
+		result, transferErr := crossAccountCopyFile(c.Request.Context(), source, target, &sourceFile.File, targetDir, children)
+		if transferErr != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", sourceFile.File.Path, transferErr))
+		} else if result.Existed {
+			existed++
+		} else {
+			transferred++
+			if result.Method == "rapid" {
+				rapidTransferred++
+			}
+			targetChildren[targetPath] = append(targetChildren[targetPath], *result.File)
+		}
+		if shouldPauseRapidTransfer(containsFolder, processedFiles, totalFiles) {
+			select {
+			case <-c.Request.Context().Done():
+				c.JSON(http.StatusRequestTimeout, gin.H{"error": "秒传已取消"})
+				return
+			case <-time.After(5 * time.Second):
+			}
+		}
+	}
+	store.LogSystem("info", "file", fmt.Sprintf("跨账号复制完成 | %s -> %s | 秒传回退=%d | 已存在=%d | 失败=%d", sourceName, targetName, rapidTransferred, existed, len(failures)))
+	status := http.StatusOK
+	if transferred+existed == 0 {
+		status = http.StatusBadRequest
+	}
+	c.JSON(status, gin.H{
+		"message":     fmt.Sprintf("跨账号复制完成：秒传回退 %d，已存在 %d，失败 %d", rapidTransferred, existed, len(failures)),
+		"transferred": transferred,
+		"existed":     existed,
+		"failures":    failures,
+	})
+}
+
+func rapidTransferRequestHasFolder(req fileOperationRequest) bool {
+	for _, item := range req.SourceItems {
+		if item.IsDir {
+			return true
+		}
+	}
+	return false
+}
+
+func getRapidTransferTaskStatus(c *gin.Context) {
+	rapidTransferTask.Lock()
+	status := rapidTransferTask.status
+	rapidTransferTask.Unlock()
+	c.JSON(http.StatusOK, status)
+}
+
+func cancelRapidTransferTask(c *gin.Context) {
+	rapidTransferTask.Lock()
+	cancel := rapidTransferTask.cancel
+	running := rapidTransferTask.status.Running
+	rapidTransferTask.Unlock()
+	if !running || cancel == nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "没有跨账号秒传任务正在运行"})
+		return
+	}
+	cancel()
+	c.JSON(http.StatusOK, gin.H{"message": "停止请求已发送"})
+}
+
+func startRapidTransferTask(c *gin.Context, req fileOperationRequest) {
+	rapidTransferTask.Lock()
+	if rapidTransferTask.status.Running {
+		rapidTransferTask.Unlock()
+		c.JSON(http.StatusConflict, gin.H{"error": "已有跨账号秒传任务正在运行"})
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	now := time.Now()
+	rapidTransferTask.cancel = cancel
+	rapidTransferTask.status = rapidTransferTaskStatus{Running: true, Message: "任务已启动", StartedAt: &now}
+	rapidTransferTask.Unlock()
+
+	go runRapidTransferTask(ctx, req)
+	c.JSON(http.StatusOK, gin.H{"message": "跨账号复制任务已启动，可在页面查看进度"})
+}
+
+func runRapidTransferTask(ctx context.Context, req fileOperationRequest) {
+	source, sourceName, err := managed115Driver(req.SourceDriverName)
+	if err != nil {
+		finishRapidTransferTask("启动源账号失败: " + err.Error())
+		return
+	}
+	target, targetName, err := managed115Driver(req.TargetDriverName)
+	if err != nil {
+		finishRapidTransferTask("启动目标账号失败: " + err.Error())
+		return
+	}
+	rapidTransferTask.Lock()
+	rapidTransferTask.status.SourceName = sourceName
+	rapidTransferTask.status.TargetName = targetName
+	rapidTransferTask.Unlock()
+
+	basePath := clean115ManagedPath(req.Destination)
+	baseDir, err := resolve115ManagedFolder(ctx, target, basePath)
+	if err != nil {
+		finishRapidTransferTask("读取目标目录失败: " + err.Error())
+		return
+	}
+	if transferred, existed, err := tryChatBatchCopyRequest(ctx, source, target, req, baseDir); err == nil {
+		rapidTransferTask.Lock()
+		rapidTransferTask.status.Total = transferred + existed
+		rapidTransferTask.status.Processed = transferred + existed
+		rapidTransferTask.status.Transferred = transferred
+		rapidTransferTask.status.Existed = existed
+		rapidTransferTask.Unlock()
+		finishRapidTransferTask("任务完成：聊天批量转存")
+		return
+	} else {
+		rapidTransferTask.Lock()
+		rapidTransferTask.status.Message = "聊天批量转存失败，使用秒传回退: " + err.Error()
+		rapidTransferTask.Unlock()
+	}
+	targetDirs := map[string]*models.File{basePath: baseDir}
+	targetChildren := map[string][]models.File{}
+	for _, item := range req.SourceItems {
+		if err := ctx.Err(); err != nil {
+			finishRapidTransferTask("任务已取消")
+			return
+		}
+		if !item.IsDir {
+			sourceFiles, _, err := collectRapidTransferSourceFiles(ctx, source, fileOperationRequest{SourcePath: req.SourcePath, SourceItems: []rapidTransferSourceItem{item}})
+			if err != nil {
+				incrementRapidTransferFailure(err.Error())
+				continue
+			}
+			for _, sourceFile := range sourceFiles {
+				transferRapidSourceFile(ctx, source, target, sourceFile, basePath, targetDirs, targetChildren)
+			}
+			continue
+		}
+		if err := transferRapidFolderStreaming(ctx, source, target, item, basePath, targetDirs, targetChildren); err != nil {
+			if ctx.Err() != nil {
+				finishRapidTransferTask("任务已取消")
+				return
+			}
+			incrementRapidTransferFailure(err.Error())
+		}
+	}
+	finishRapidTransferTask("任务完成")
+}
+
+func transferRapidFolderStreaming(ctx context.Context, source, target *driver115.Driver115, item rapidTransferSourceItem, basePath string, targetDirs map[string]*models.File, targetChildren map[string][]models.File) error {
+	root, err := source.GetFileInfo(ctx, item.ID)
+	if err != nil {
+		return fmt.Errorf("读取源文件夹失败: %w", err)
+	}
+	if root.PickCode == "" {
+		return fmt.Errorf("源文件夹缺少 PickCode: %s", item.Name)
+	}
+	parent := clean115ManagedPath(filepath.Dir(clean115ManagedPath(item.Path)))
+	if parent == "." {
+		parent = ""
+	}
+	rootMarker := rapidTransferSourceFile{File: models.File{Name: item.Name, Path: item.Path, IsDirFlag: 1}, RelativeDir: item.Name, DirectoryOnly: true}
+	if err := transferRapidSourceFile(ctx, source, target, rootMarker, basePath, targetDirs, targetChildren); err != nil {
+		return err
+	}
+	return source.WalkDownloadDirEntries(ctx, root.PickCode, item.ID, clean115ManagedPath(item.Path), func(file models.File) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		relativePath := strings.TrimPrefix(clean115ManagedPath(file.Path), strings.Trim(parent+"/", "/")+"/")
+		relativeDir := clean115ManagedPath(filepath.Dir(relativePath))
+		if relativeDir == "." {
+			relativeDir = ""
+		}
+		sourceFile := rapidTransferSourceFile{File: file, RelativeDir: relativeDir, DirectoryOnly: file.IsDir()}
+		if file.IsDir() {
+			sourceFile.RelativeDir = clean115ManagedPath(relativePath)
+		}
+		return transferRapidSourceFile(ctx, source, target, sourceFile, basePath, targetDirs, targetChildren)
+	})
+}
+
+func transferRapidSourceFile(ctx context.Context, source, target *driver115.Driver115, sourceFile rapidTransferSourceFile, basePath string, targetDirs map[string]*models.File, targetChildren map[string][]models.File) error {
+	targetPath := clean115ManagedPath(strings.Trim(basePath+"/"+sourceFile.RelativeDir, "/"))
+	targetDir, err := ensureRapidTransferTargetDir(ctx, target, basePath, targetPath, targetDirs, targetChildren)
+	if err != nil {
+		incrementRapidTransferFailure(fmt.Sprintf("%s: %v", sourceFile.File.Path, err))
+		return nil
+	}
+	if sourceFile.DirectoryOnly {
+		return nil
+	}
+	children, ok := targetChildren[targetPath]
+	if !ok {
+		children, err = target.ListFiles(ctx, targetDir.ID)
+		if err != nil {
+			incrementRapidTransferFailure(fmt.Sprintf("%s: 检查目标目录失败: %v", sourceFile.File.Path, err))
+			return nil
+		}
+		targetChildren[targetPath] = children
+	}
+	result, err := crossAccountCopyFile(ctx, source, target, &sourceFile.File, targetDir, children)
+	rapidTransferTask.Lock()
+	rapidTransferTask.status.Total++
+	rapidTransferTask.status.Processed++
+	if err != nil {
+		rapidTransferTask.status.Failed++
+		rapidTransferTask.status.Message = fmt.Sprintf("%s: %v", sourceFile.File.Path, err)
+	} else if result.Existed {
+		rapidTransferTask.status.Existed++
+	} else {
+		rapidTransferTask.status.Transferred++
+		targetChildren[targetPath] = append(targetChildren[targetPath], *result.File)
+	}
+	processed := rapidTransferTask.status.Processed
+	rapidTransferTask.Unlock()
+	if processed%10 == 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return nil
+}
+
+func crossAccountCopyFile(ctx context.Context, source, target *driver115.Driver115, sourceFile, targetDir *models.File, targetChildren []models.File) (*crossAccountCopyResult, error) {
+	if sourceFile == nil || sourceFile.IsDir() {
+		return nil, fmt.Errorf("跨账号秒传回退暂不支持直接复制目录文件项")
+	}
+	if targetDir == nil || !targetDir.IsDir() {
+		return nil, fmt.Errorf("目标路径不是目录")
+	}
+	if existing, err := findMatchingTargetFile(sourceFile, targetChildren); existing != nil || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		return &crossAccountCopyResult{File: existing, Existed: true, Method: "exists"}, nil
+	}
+
+	rapid, err := filemanager.RapidTransferFile(ctx, source, target, sourceFile, targetDir, targetChildren, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &crossAccountCopyResult{
+		File:    rapid.File,
+		Existed: rapid.Existed,
+		Method:  "rapid",
+	}, nil
+}
+
+func tryChatBatchCopyRequest(ctx context.Context, source, target *driver115.Driver115, req fileOperationRequest, targetDir *models.File) (int, int, error) {
+	entries, err := collectChatBatchSourceFiles(ctx, source, req)
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(entries) == 0 {
+		return 0, 0, fmt.Errorf("没有可批量转存的文件")
+	}
+	children, err := target.ListFiles(ctx, targetDir.ID)
+	if err != nil {
+		return 0, 0, fmt.Errorf("检查目标目录失败: %w", err)
+	}
+	pending := make([]models.File, 0, len(entries))
+	existed := 0
+	for i := range entries {
+		if entries[i].IsDir() {
+			pending = append(pending, entries[i])
+			continue
+		}
+		existing, err := findMatchingTargetFile(&entries[i], children)
+		if err != nil {
+			return 0, 0, err
+		}
+		if existing != nil {
+			existed++
+			continue
+		}
+		pending = append(pending, entries[i])
+	}
+	if len(pending) == 0 {
+		return 0, existed, nil
+	}
+	transferred := 0
+	for _, batch := range splitChatBatchEntries(pending) {
+		if err := chatCopyBatch(ctx, source, target, batch, targetDir.ID); err != nil {
+			return transferred, existed, err
+		}
+		transferred += len(batch)
+	}
+	return transferred, existed, nil
+}
+
+func collectChatBatchSourceFiles(ctx context.Context, source *driver115.Driver115, req fileOperationRequest) ([]models.File, error) {
+	if len(req.SourceItems) == 0 {
+		files := make([]models.File, 0, len(req.SourceIDs))
+		for _, id := range req.SourceIDs {
+			file, err := source.GetFileInfo(ctx, id)
+			if err != nil {
+				return nil, fmt.Errorf("读取源文件失败: %w", err)
+			}
+			files = append(files, *file)
+		}
+		return files, nil
+	}
+	files := make([]models.File, 0, len(req.SourceItems))
+	for _, item := range req.SourceItems {
+		file, err := source.GetFileInfo(ctx, item.ID)
+		if err != nil {
+			return nil, fmt.Errorf("读取源文件失败: %w", err)
+		}
+		if file.Name == "" {
+			file.Name = item.Name
+		}
+		file.Path = item.Path
+		if item.IsDir {
+			file.IsDirFlag = 1
+		}
+		files = append(files, *file)
+	}
+	return files, nil
+}
+
+func splitChatBatchEntries(entries []models.File) [][]models.File {
+	const maxNodes = 115
+	const maxFolders = 50
+	var result [][]models.File
+	var batch []models.File
+	folders := 0
+	flush := func() {
+		if len(batch) > 0 {
+			result = append(result, batch)
+			batch = nil
+			folders = 0
+		}
+	}
+	for _, entry := range entries {
+		isDir := entry.IsDir()
+		if len(batch) > 0 && (len(batch) >= maxNodes || (isDir && folders >= maxFolders)) {
+			flush()
+		}
+		batch = append(batch, entry)
+		if isDir {
+			folders++
+		}
+	}
+	flush()
+	return result
+}
+
+func chatCopyBatch(ctx context.Context, source, target *driver115.Driver115, files []models.File, targetDirID string) error {
+	send, err := source.SendChatFiles(ctx, target.GetUserID(), files)
+	if err != nil {
+		return err
+	}
+	snapIDs := send.SnapIDs
+	if historySnapIDs, historyErr := target.ChatFileSnapIDs(ctx, source.GetUserID(), send.MID); len(historySnapIDs) > 0 {
+		snapIDs = historySnapIDs
+	} else if len(snapIDs) == 0 {
+		if historyErr != nil {
+			return historyErr
+		}
+		return fmt.Errorf("聊天消息缺少 snap_ids")
+	}
+	return target.ReceiveChatFiles(ctx, source.GetUserID(), send.MID, snapIDs, targetDirID)
+}
+
+func findMatchingTargetFile(sourceFile *models.File, targetChildren []models.File) (*models.File, error) {
+	for i := range targetChildren {
+		if targetChildren[i].Name != sourceFile.Name {
+			continue
+		}
+		if !targetChildren[i].IsDir() && strings.EqualFold(targetChildren[i].Sha1, sourceFile.Sha1) {
+			return &targetChildren[i], nil
+		}
+		return nil, fmt.Errorf("目标目录已存在同名项目: %s", sourceFile.Name)
+	}
+	return nil, nil
+}
+
+func incrementRapidTransferFailure(message string) {
+	rapidTransferTask.Lock()
+	rapidTransferTask.status.Failed++
+	rapidTransferTask.status.Message = message
+	rapidTransferTask.Unlock()
+}
+
+func finishRapidTransferTask(message string) {
+	now := time.Now()
+	rapidTransferTask.Lock()
+	rapidTransferTask.status.Running = false
+	rapidTransferTask.status.Message = message
+	rapidTransferTask.status.EndedAt = &now
+	rapidTransferTask.cancel = nil
+	rapidTransferTask.Unlock()
+}
+
+func shouldPauseRapidTransfer(containsFolder bool, processed, total int) bool {
+	return containsFolder && processed > 0 && processed%10 == 0 && processed < total
+}
+
+func collectRapidTransferSourceFiles(ctx context.Context, source *driver115.Driver115, req fileOperationRequest) ([]rapidTransferSourceFile, bool, error) {
+	if len(req.SourceItems) == 0 {
+		files := make([]rapidTransferSourceFile, 0, len(req.SourceIDs))
+		for _, id := range req.SourceIDs {
+			file, err := source.GetFileInfo(ctx, id)
+			if err != nil {
+				return nil, false, fmt.Errorf("读取源文件失败: %w", err)
+			}
+			files = append(files, rapidTransferSourceFile{File: *file})
+		}
+		return files, false, nil
+	}
+
+	selectedFiles := make(map[string]rapidTransferSourceItem)
+	containsFolder := false
+	for _, item := range req.SourceItems {
+		if item.IsDir {
+			containsFolder = true
+			continue
+		}
+		selectedFiles[item.ID] = item
+	}
+
+	result := make([]rapidTransferSourceFile, 0, len(req.SourceItems))
+	if len(selectedFiles) > 0 {
+		sourceDir, err := resolve115ManagedFolder(ctx, source, req.SourcePath)
+		if err != nil {
+			return nil, containsFolder, fmt.Errorf("读取源目录失败: %w", err)
+		}
+		files, err := source.ListFiles(ctx, sourceDir.ID)
+		if err != nil {
+			return nil, containsFolder, fmt.Errorf("批量读取源文件失败: %w", err)
+		}
+		for _, file := range files {
+			item, ok := selectedFiles[file.ID]
+			if !ok {
+				continue
+			}
+			file.Path = item.Path
+			result = append(result, rapidTransferSourceFile{File: file})
+			delete(selectedFiles, file.ID)
+		}
+		if len(selectedFiles) > 0 {
+			return nil, containsFolder, fmt.Errorf("有 %d 个选中文件未能从源目录批量读取", len(selectedFiles))
+		}
+	}
+
+	for _, item := range req.SourceItems {
+		if !item.IsDir {
+			continue
+		}
+		result = append(result, rapidTransferSourceFile{
+			File:          models.File{Name: item.Name, Path: item.Path, IsDirFlag: 1},
+			RelativeDir:   item.Name,
+			DirectoryOnly: true,
+		})
+		files, err := source.ExportDirTreeEntries(ctx, item.ID, clean115ManagedPath(item.Path), 5*time.Minute)
+		if err != nil {
+			return nil, true, fmt.Errorf("批量读取文件夹 %s 失败: %w", item.Name, err)
+		}
+		parent := clean115ManagedPath(filepath.Dir(clean115ManagedPath(item.Path)))
+		if parent == "." {
+			parent = ""
+		}
+		for _, file := range files {
+			if file.IsDir() {
+				relativeDir := strings.TrimPrefix(clean115ManagedPath(file.Path), strings.Trim(parent+"/", "/")+"/")
+				result = append(result, rapidTransferSourceFile{
+					File:          file,
+					RelativeDir:   clean115ManagedPath(relativeDir),
+					DirectoryOnly: true,
+				})
+				continue
+			}
+			relativePath := strings.TrimPrefix(clean115ManagedPath(file.Path), strings.Trim(parent+"/", "/")+"/")
+			relativeDir := clean115ManagedPath(filepath.Dir(relativePath))
+			if relativeDir == "." {
+				relativeDir = ""
+			}
+			result = append(result, rapidTransferSourceFile{File: file, RelativeDir: relativeDir})
+		}
+	}
+	return result, containsFolder, nil
+}
+
+func ensureRapidTransferTargetDir(ctx context.Context, target *driver115.Driver115, basePath, targetPath string, dirs map[string]*models.File, children map[string][]models.File) (*models.File, error) {
+	if dir := dirs[targetPath]; dir != nil {
+		return dir, nil
+	}
+	currentPath := basePath
+	current := dirs[basePath]
+	relative := strings.Trim(strings.TrimPrefix(targetPath, basePath), "/")
+	for _, name := range strings.Split(relative, "/") {
+		if name == "" {
+			continue
+		}
+		nextPath := clean115ManagedPath(strings.Trim(currentPath+"/"+name, "/"))
+		if dir := dirs[nextPath]; dir != nil {
+			currentPath, current = nextPath, dir
+			continue
+		}
+		list, ok := children[currentPath]
+		if !ok {
+			var err error
+			list, err = target.ListFiles(ctx, current.ID)
+			if err != nil {
+				return nil, err
+			}
+			children[currentPath] = list
+		}
+		var next *models.File
+		for i := range list {
+			if list[i].Name == name && list[i].IsDir() {
+				next = &list[i]
+				break
+			}
+		}
+		if next == nil {
+			created, err := target.MakeDir(ctx, current.ID, name)
+			if err != nil {
+				return nil, fmt.Errorf("创建目标目录 %s 失败: %w", nextPath, err)
+			}
+			next = created
+			children[currentPath] = append(children[currentPath], *created)
+		}
+		dirs[nextPath] = next
+		currentPath, current = nextPath, next
+	}
+	return current, nil
+}
+
+func resolve115ManagedFolder(ctx context.Context, drv *driver115.Driver115, path string) (*models.File, error) {
+	path = clean115ManagedPath(path)
+	if path == "" {
+		return &models.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
+	}
+	file, err := drv.GetFileByPathFresh(ctx, path)
+	if err != nil {
+		return nil, fmt.Errorf("目录不存在: %w", err)
+	}
+	if !file.IsDir() {
+		return nil, fmt.Errorf("当前路径不是目录")
+	}
+	return file, nil
+}
+
+func resolve115ManagedFolderForList(ctx context.Context, drv *driver115.Driver115, driverName, path string) (*models.File, error) {
+	path = clean115ManagedPath(path)
+	if path == "" {
+		return &models.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
+	}
+	if store != nil && store.DB != nil && store.RemoteFiles != nil {
+		if dir, err := store.RemoteFiles.GetDir(store.DB, driverName, path); err == nil && dir.FolderID != "" {
+			return &models.File{ID: dir.FolderID, IsDirFlag: 1, Name: filepath.Base(path)}, nil
+		}
+		if file, err := store.RemoteFiles.GetByPath(store.DB, driverName, path); err == nil && file.FileID != "" && file.IsDir {
+			return &models.File{ID: file.FileID, IsDirFlag: 1, Name: file.Name}, nil
+		}
+	}
+	return resolve115ManagedFolder(ctx, drv, path)
+}
+
+func clean115ManagedPath(path string) string {
+	return strings.Trim(filepath.ToSlash(filepath.Clean("/"+strings.TrimSpace(path))), "/")
+}
+
+func firstID(req fileOperationRequest) string {
+	if len(req.IDs) > 0 {
+		return req.IDs[0]
+	}
+	return ""
+}
+
+func managedFileSource(c *gin.Context) (string, bool) {
+	source := c.Param("source")
+	if source != "local" && source != "115" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "未知的文件来源"})
+		return "", false
+	}
+	return source, true
+}
+
+func respondFileOperation(c *gin.Context, action string, err error) {
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	store.LogSystem("info", "file", fmt.Sprintf("文件管理%s完成", action))
+	c.JSON(http.StatusOK, gin.H{"message": action + "完成"})
+}

@@ -1,0 +1,135 @@
+package server
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
+
+	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+)
+
+const (
+	roleAdmin = "admin"
+	roleUser  = "user"
+)
+
+type sessionClaims struct {
+	User       string `json:"user"`
+	Role       string `json:"role"`
+	EmbyUserID string `json:"emby_user_id,omitempty"`
+	jwt.RegisteredClaims
+}
+
+func authMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		authHeader := c.GetHeader("Authorization")
+		if authHeader == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "未授权"})
+			return
+		}
+		tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
+		claims := &sessionClaims{}
+		token, err := jwt.ParseWithClaims(tokenStr, claims, func(token *jwt.Token) (interface{}, error) {
+			if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
+				return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
+			}
+			return jwtSecret, nil
+		})
+		if err != nil || !token.Valid {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "未授权"})
+			return
+		}
+		if claims.Role == "" {
+			claims.Role = roleAdmin
+		}
+		if claims.Role != roleAdmin {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "仅管理员可访问"})
+			return
+		}
+		c.Set("session", claims)
+		c.Next()
+	}
+}
+
+func adminOnlyMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		claims, ok := currentSession(c)
+		if !ok || claims.Role != roleAdmin {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "仅管理员可访问"})
+			return
+		}
+		c.Next()
+	}
+}
+
+func currentSession(c *gin.Context) (*sessionClaims, bool) {
+	value, ok := c.Get("session")
+	if !ok {
+		return nil, false
+	}
+	claims, ok := value.(*sessionClaims)
+	return claims, ok
+}
+
+func login(c *gin.Context) {
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+
+	user := req.Username
+
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "加载配置失败"})
+		return
+	}
+
+	if user != cfg.Admin.User || req.Password != cfg.Admin.Password {
+		if store != nil {
+			store.LogSystem("warn", "auth", fmt.Sprintf("管理员登录失败 (user=%s)", user))
+		}
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "用户名或密码错误"})
+		return
+	}
+	if store != nil {
+		store.LogSystem("success", "auth", fmt.Sprintf("管理员 %s 登录成功", user))
+	}
+
+	expiresAt := time.Now().Add(7 * 24 * time.Hour)
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, sessionClaims{
+		User: user,
+		Role: roleAdmin,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(expiresAt),
+		},
+	})
+	tokenStr, err := token.SignedString(jwtSecret)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "生成令牌失败"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"token": tokenStr, "user": user, "role": roleAdmin})
+}
+
+func sessionInfo(c *gin.Context) {
+	claims, ok := currentSession(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "未授权"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"user":         claims.User,
+		"role":         claims.Role,
+		"emby_user_id": claims.EmbyUserID,
+	})
+}

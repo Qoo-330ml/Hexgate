@@ -1,0 +1,228 @@
+/**
+ * 「用户活跃」面板（播放历史明细 + 疑似共享账号）。
+ *
+ * 拆分自 `PlaybackMonitor.tsx`：接管 historyFilters / playbackSessions /
+ * showSuspectedSharedRows 三个 state，suspectedSharedRows / suspectedSharedUserIDs 派生值，
+ * 以及 loadPlaybackSessions（GET /api/emby/playback-sessions，参数与原来完全一致）。
+ *
+ * 请求时机与拆分前一致：
+ * - 挂载即拉一次、筛选条件变化再拉一次（原 useEffect 依赖 loadPlaybackSessions）；
+ * - 页面 15s 轮询在「用户活跃」子页时通过 handle.refresh() 调到这里，间隔/restartKey/enabled
+ *   条件仍在页面侧不变。
+ * - 面板由页面常驻挂载、用 visible 控制显隐，因此切走子页再回来时筛选条件与已取回的记录
+ *   不会丢失（与原页面 state 行为一致）。
+ */
+import { useCallback, useEffect, useImperativeHandle, useMemo, useState, type Ref } from "react"
+import { Activity, History, Search, Shield, Users } from "lucide-react"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Card, CardContent, CardHeader } from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
+import { apiFetch } from "@/lib/utils"
+import { playbackPanelClass } from "./constants"
+import { durationLabel, intervalsOverlap, playbackInterval, toLocalDateTime, userDisplayName } from "./format"
+import { EmptyState, PlaybackUserAvatar, StatCard } from "./shared"
+import type { EmbyUserAccount, PlaybackSessionRecord } from "./types"
+
+export type ActivityPanelHandle = {
+  /** 重新拉取播放历史（页面轮询用，等价于原 loadPlaybackSessions） */
+  refresh: () => Promise<void> | undefined
+}
+
+type ActivityPanelProps = {
+  /** 与原实现一致：面板常驻挂载，仅控制显隐 */
+  visible: boolean
+  embyUsers: EmbyUserAccount[]
+  ref?: Ref<ActivityPanelHandle>
+}
+
+export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanelProps) {
+  const [historyFilters, setHistoryFilters] = useState({ user: "", media: "", client: "", ip: "", from: "" })
+  const [playbackSessions, setPlaybackSessions] = useState<PlaybackSessionRecord[]>([])
+  const [showSuspectedSharedRows, setShowSuspectedSharedRows] = useState(false)
+
+  const embyUsersByID = useMemo(() => new Map(embyUsers.map(user => [user.emby_user_id, user])), [embyUsers])
+
+  const suspectedSharedRows = useMemo(() => {
+    const byUser = new Map<string, PlaybackSessionRecord[]>()
+    playbackSessions.forEach(record => {
+      if (!record.emby_user_id || !record.network || !playbackInterval(record)) return
+      byUser.set(record.emby_user_id, [...(byUser.get(record.emby_user_id) || []), record])
+    })
+
+    const rows: { userID: string; userName: string; networks: Set<string>; locations: Set<string>; sessions: number }[] = []
+    byUser.forEach((records, userID) => {
+      const networks = new Set<string>()
+      const locations = new Set<string>()
+      const evidenceRecordIDs = new Set<number>()
+
+      for (let i = 0; i < records.length; i += 1) {
+        const a = records[i]
+        const aInterval = playbackInterval(a)
+        if (!aInterval) continue
+        for (let j = i + 1; j < records.length; j += 1) {
+          const b = records[j]
+          if (a.network === b.network) continue
+          const bInterval = playbackInterval(b)
+          if (!bInterval || !intervalsOverlap(aInterval, bInterval)) continue
+          networks.add(a.network)
+          networks.add(b.network)
+          if (a.location) locations.add(a.location)
+          if (b.location) locations.add(b.location)
+          evidenceRecordIDs.add(a.id)
+          evidenceRecordIDs.add(b.id)
+        }
+      }
+
+      if (networks.size > 1) {
+        const first = records[0]
+        rows.push({
+          userID,
+          userName: userDisplayName(embyUsersByID.get(userID) || {
+            emby_user_id: userID,
+            emby_user_name: first.emby_user_name,
+          }),
+          networks,
+          locations,
+          sessions: evidenceRecordIDs.size,
+        })
+      }
+    })
+    return rows.sort((a, b) => b.networks.size - a.networks.size)
+  }, [playbackSessions])
+  const suspectedSharedUserIDs = useMemo(() => new Set(suspectedSharedRows.map(row => row.userID)), [suspectedSharedRows])
+
+  const loadPlaybackSessions = useCallback(() => {
+    const params = new URLSearchParams({ page_size: "50" })
+    Object.entries(historyFilters).forEach(([key, value]) => {
+      if (value.trim()) params.set(key, value.trim())
+    })
+    return apiFetch(`/api/emby/playback-sessions?${params.toString()}`).then(r => r.json()).then(data => {
+      setPlaybackSessions(data.data || [])
+    }).catch(() => undefined)
+  }, [historyFilters])
+
+  useEffect(() => {
+    loadPlaybackSessions()
+  }, [loadPlaybackSessions])
+
+  useImperativeHandle(ref, () => ({ refresh: loadPlaybackSessions }))
+
+  if (!visible) return null
+
+  return (
+    <div className="space-y-5">
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+        <StatCard icon={Users} label="独立用户" value={new Set(playbackSessions.map(item => item.emby_user_id).filter(Boolean)).size} variant="teal" />
+        <StatCard icon={Activity} label="历史记录" value={playbackSessions.length} variant="success" />
+        <button type="button" className="text-left" onClick={() => setShowSuspectedSharedRows(prev => !prev)}>
+          <StatCard icon={Shield} label="疑似共享账号" value={suspectedSharedRows.length} hint={showSuspectedSharedRows ? "点击收起" : "点击查看"} variant="warning" />
+        </button>
+      </div>
+      {showSuspectedSharedRows && suspectedSharedRows.length > 0 && (
+        <div className="grid gap-3 lg:grid-cols-2">
+          {suspectedSharedRows.map(row => (
+            <div key={row.userID} className="rounded-lg border border-warning/35 bg-warning/10 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-semibold text-foreground" title={row.userName}>{row.userName}</div>
+                  <div className="mt-1 text-xs text-muted-foreground">{row.sessions} 条重叠播放记录 · {Array.from(row.locations).join("、") || "未知归属地"}</div>
+                </div>
+                <Badge variant="warning">{row.networks.size} 个网络</Badge>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2">
+                {Array.from(row.networks).map(network => <Badge key={`${row.userID}-${network}`} variant="outline">{network}</Badge>)}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      <Card className={playbackPanelClass}>
+        <CardHeader>
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div>
+              <h3 className="text-base font-semibold">历史记录明细</h3>
+              <p className="mt-1 text-xs text-muted-foreground">按播放历史查看用户、媒体、客户端和网络来源。</p>
+            </div>
+            <Button variant="outline" size="sm" onClick={loadPlaybackSessions}><Search className="h-4 w-4" />筛选</Button>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="grid gap-3 md:grid-cols-5">
+            <Input value={historyFilters.user} onChange={e => setHistoryFilters(prev => ({ ...prev, user: e.target.value }))} placeholder="筛选用户" />
+            <Input value={historyFilters.media} onChange={e => setHistoryFilters(prev => ({ ...prev, media: e.target.value }))} placeholder="搜索影片/剧集" />
+            <Input value={historyFilters.client} onChange={e => setHistoryFilters(prev => ({ ...prev, client: e.target.value }))} placeholder="客户端" />
+            <Input value={historyFilters.ip} onChange={e => setHistoryFilters(prev => ({ ...prev, ip: e.target.value }))} placeholder="IP / 网段" />
+            <Input type="date" value={historyFilters.from} onChange={e => setHistoryFilters(prev => ({ ...prev, from: e.target.value }))} />
+          </div>
+          {playbackSessions.length === 0 ? <EmptyState icon={History} text="暂无播放历史" /> : (
+            <div className="overflow-x-auto rounded-lg border border-border/60">
+              <div className="min-w-[940px]">
+                <div className="grid grid-cols-[minmax(10.5rem,1.1fr)_minmax(13rem,1.25fr)_minmax(10.5rem,1fr)_minmax(8.5rem,.85fr)_minmax(8.5rem,.85fr)_minmax(7.5rem,.75fr)] gap-3 bg-muted/45 px-3 py-2 text-xs font-medium text-muted-foreground">
+                  <div>用户</div>
+                  <div>媒体</div>
+                  <div>进度</div>
+                  <div>设备</div>
+                  <div>IP</div>
+                  <div>会话状态</div>
+                </div>
+              {playbackSessions.map(record => {
+                const user = embyUsersByID.get(record.emby_user_id)
+                const userName = user
+                  ? userDisplayName(user)
+                  : record.emby_user_name && record.emby_user_name !== record.emby_user_id
+                    ? record.emby_user_name
+                    : "未知用户"
+                const suspected = suspectedSharedUserIDs.has(record.emby_user_id)
+                const progress = Math.min(100, Math.max(0, Math.round(record.last_progress_percent || 0)))
+                const ended = Boolean(record.ended_at)
+                return (
+                  <div key={record.id} className="grid grid-cols-[minmax(10.5rem,1.1fr)_minmax(13rem,1.25fr)_minmax(10.5rem,1fr)_minmax(8.5rem,.85fr)_minmax(8.5rem,.85fr)_minmax(7.5rem,.75fr)] items-center gap-3 border-t border-border/60 px-3 py-3 transition-colors hover:bg-background/55">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <PlaybackUserAvatar userName={userName} avatarURL={user?.avatar_url} />
+                      <div className="min-w-0">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="truncate text-sm font-medium text-foreground" title={userName}>{userName}</span>
+                          {suspected && <Badge variant="warning" className="shrink-0">疑似共享</Badge>}
+                        </div>
+                        <div className="mt-1 truncate text-xs text-muted-foreground">开始于 {toLocalDateTime(record.started_at)}</div>
+                      </div>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="truncate text-sm font-medium text-foreground" title={record.media}>{record.media || "-"}</div>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <div className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted">
+                          <div className="h-full rounded-full bg-primary transition-[width]" style={{ width: `${progress}%` }} />
+                        </div>
+                        <span className="w-9 text-right text-xs font-medium text-muted-foreground">{progress}%</span>
+                      </div>
+                      <div className="mt-1 text-xs text-muted-foreground">播放时长 {durationLabel(record.duration_seconds)}</div>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="truncate text-sm text-foreground" title={record.device || record.client}>{record.device || "未知设备"}</div>
+                      <div className="mt-1 truncate text-xs text-muted-foreground" title={record.client}>{record.client || "未知客户端"}</div>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-sm text-foreground">
+                        <span className={`h-2 w-2 rounded-full ${record.network ? "bg-success" : "bg-muted-foreground/50"}`} />
+                        <span className="truncate" title={record.network || record.ip}>{record.network || record.ip || "未知网络"}</span>
+                      </div>
+                      <div className="mt-1 truncate text-xs text-muted-foreground" title={record.location}>{record.location || "未知归属地"}</div>
+                    </div>
+                    <div className="min-w-0">
+                      <Badge variant={ended ? "outline" : "success"}>{ended ? "已结束" : "记录中"}</Badge>
+                      <div className="mt-1 truncate text-xs text-muted-foreground">{toLocalDateTime(record.ended_at || record.started_at)}</div>
+                    </div>
+                  </div>
+                )
+              })}
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  )
+}

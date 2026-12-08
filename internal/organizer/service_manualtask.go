@@ -1,0 +1,187 @@
+package organizer
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
+	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+)
+
+type ManualReorganizeRequest struct {
+	MediaType string `json:"media_type"`
+	TMDBID    int    `json:"tmdb_id"`
+	Season    int    `json:"season"`
+	Episode   int    `json:"episode"`
+}
+
+type ManualFile struct {
+	Name  string `json:"name"`
+	Path  string `json:"path"`
+	ID    string `json:"id,omitempty"`
+	IsDir bool   `json:"is_dir"`
+	Size  int64  `json:"size,omitempty"`
+}
+
+// RunManualTaskAsync runs an organizer task against only the supplied files.
+// It shares the same running guard and after-run hook as RunTaskAsync, while
+// avoiding a full source-directory scan for event-driven callers.
+func (s *Service) RunManualTaskAsync(index int, files []ManualFile) error {
+	if len(files) == 0 {
+		return fmt.Errorf("未选择来源文件")
+	}
+	filesCopy := append([]ManualFile(nil), files...)
+	return s.runAsync(index, func(ctx context.Context) (RunResult, error) {
+		return s.RunManualTaskWithResult(ctx, index, filesCopy)
+	})
+}
+
+func (s *Service) RunManualTaskWithResult(ctx context.Context, index int, files []ManualFile) (RunResult, error) {
+	startTime := time.Now()
+	cfg, err := gcfg.Load(s.configPath)
+	if err != nil {
+		return RunResult{}, err
+	}
+	if index < 0 || index >= len(cfg.Organizer.Tasks) {
+		return RunResult{}, fmt.Errorf("无效的任务索引: %d", index)
+	}
+	if len(files) == 0 {
+		return RunResult{}, fmt.Errorf("未选择来源文件")
+	}
+	task := cfg.Organizer.Tasks[index]
+	if !task.Enabled {
+		return RunResult{}, fmt.Errorf("任务未启用: %s", task.Name)
+	}
+	if task.MovieDestPath == "" && task.TVDestPath == "" {
+		return RunResult{}, fmt.Errorf("任务 %s 至少需要配置一个目标目录", task.Name)
+	}
+	if task.TaskType == "local" {
+		return s.runManualLocalTask(ctx, cfg, index, task, files, startTime)
+	}
+
+	drv, err := s.buildDualDriverForTask(cfg, index)
+	if err != nil {
+		return RunResult{}, err
+	}
+	tmdb := NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
+	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
+		s.log("warn", "TMDB 代理配置无效，已忽略: %v", err)
+	}
+	mediaExts := cfg.Strm.MediaExtMap()
+	pathCache := newOrganizerPathCache(drv)
+	if !task.DryRun {
+		if task.MovieDestPath != "" {
+			if _, err := pathCache.ensureDir(ctx, task.MovieDestPath); err != nil {
+				return RunResult{}, fmt.Errorf("准备电影目标目录失败: %w", err)
+			}
+		}
+		if task.TVDestPath != "" {
+			if _, err := pathCache.ensureDir(ctx, task.TVDestPath); err != nil {
+				return RunResult{}, fmt.Errorf("准备剧集目标目录失败: %w", err)
+			}
+		}
+	}
+
+	root := buildManualTree(files, mediaExts)
+	for _, file := range files {
+		if file.ID == "" {
+			continue
+		}
+		pathCache.cacheFile(cleanRemotePath(file.Path), &models.File{
+			ID:        file.ID,
+			Name:      file.Name,
+			Path:      cleanRemotePath(file.Path),
+			Size:      file.Size,
+			IsDirFlag: boolToInt(file.IsDir),
+		})
+	}
+	s.log("info", "开始手动识别整理任务 #%d (%s): 已选择 %d 个项目", index, task.Name, len(files))
+	plan, stats := s.planFromTree(ctx, tmdb, index, task, mediaExts, root, task.MovieDestPath, task.TVDestPath, cfg.Movie, cfg.TV, nil)
+	plannedRenames, plannedMoves := plan.ActionCounts()
+	if task.DryRun {
+		elapsed := time.Since(startTime).Round(time.Millisecond)
+		s.log("success", "手动识别整理任务 #%d (%s) dry-run 完成 | 共处理=%d | 计划动作=%d | 计划重命名=%d | 计划移动=%d | 未处理=%d | 跳过=%d | 失败=%d | 耗时=%s", index, task.Name, stats.processed, len(plan.Actions), plannedRenames, plannedMoves, stats.unprocessed(), stats.skipped, stats.failed, elapsed)
+		return RunResult{}, nil
+	}
+	strmEntries, err := s.executePlan(ctx, drv, plan, &stats, pathCache)
+	if err != nil {
+		return RunResult{}, err
+	}
+	elapsed := time.Since(startTime).Round(time.Millisecond)
+	s.log("success", "手动识别整理任务 #%d (%s) 完成 | 共处理=%d | 重命名=%d | 移动=%d | 未处理=%d | 跳过=%d | 失败=%d | 耗时=%s", index, task.Name, stats.processed, stats.renamed, stats.moved, stats.unprocessed(), stats.skipped, stats.failed, elapsed)
+	return RunResult{StrmPaths: strmPathsFromEntries(strmEntries), StrmEntries: strmEntries}, nil
+}
+
+func buildManualTree(files []ManualFile, mediaExts map[string]bool) *treeNode {
+	root := &treeNode{Name: "手动选择", Path: "", IsDir: true}
+	nodeByPath := map[string]*treeNode{"": root}
+	for _, item := range files {
+		clean := cleanRemotePath(item.Path)
+		if clean == "" {
+			clean = cleanRemotePath(item.Name)
+		}
+		parts := strings.Split(clean, "/")
+		parent := root
+		current := ""
+		for i, part := range parts {
+			if part == "" || part == "." {
+				continue
+			}
+			current = strings.Trim(current+"/"+part, "/")
+			node := nodeByPath[current]
+			if node == nil {
+				node = &treeNode{Name: part, Path: current, Parent: parent}
+				parent.Children = append(parent.Children, node)
+				nodeByPath[current] = node
+			}
+			if i < len(parts)-1 {
+				node.IsDir = true
+			}
+			parent = node
+		}
+		if parent != nil && parent != root {
+			parent.Name = firstManualNonEmpty(item.Name, parent.Name)
+			parent.Path = clean
+			parent.IsDir = item.IsDir || len(parent.Children) > 0 || !isVideoFile(parent.Name, mediaExts)
+		}
+	}
+	for _, node := range nodeByPath {
+		if len(node.Children) > 0 {
+			node.IsDir = true
+		}
+	}
+	return root
+}
+
+func boolToInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+func firstManualNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// resolveManualEpisode 把手动填写的季集号合并进解析结果。
+// 季号留空（0）时，若文件名显式写了 S00，则保留特典季；其余仍回退第 1 季。
+func resolveManualEpisode(parsed ParsedName, fileName string, req ManualReorganizeRequest) ParsedName {
+	parsed.Episode = req.Episode
+	if req.Season > 0 {
+		parsed.Season = req.Season
+		return parsed
+	}
+	if parsed.Season == 0 && hasExplicitSeasonMarker(fileName) {
+		return parsed
+	}
+	parsed.Season = 1
+	return parsed
+}

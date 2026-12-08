@@ -1,0 +1,147 @@
+package organizer
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/Qoo-330ml/Hexgate/internal/database"
+	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
+	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+)
+
+const failedRecordFileName = "organizer_failed_records.txt"
+
+func (s *Service) createOrganizerRecord(taskIndex int, task gcfg.OrganizerTask, mediaType, originalName, originalPath string, parsed ParsedName, match *TMDBMatch, targetName, targetPath, status, message string) uint {
+	return s.createPipelineOrganizerRecord(taskIndex, task, mediaType, originalName, originalPath, parsed, match, targetName, targetPath, status, message, 0)
+}
+
+func (s *Service) createPipelineOrganizerRecord(taskIndex int, task gcfg.OrganizerTask, mediaType, originalName, originalPath string, parsed ParsedName, match *TMDBMatch, targetName, targetPath, status, message string, pipelineJobID uint) uint {
+	if status == "failed" {
+		s.recordOrganizerFailure("failed", originalName, originalPath, message)
+	}
+	if s.store == nil {
+		return 0
+	}
+	cleanPath := cleanRemotePath
+	if task.TaskType == "local" {
+		cleanPath = localRecordPath
+	}
+	record := &database.OrganizerRecord{
+		TaskIndex:    taskIndex,
+		TaskName:     task.Name,
+		MediaType:    mediaType,
+		Status:       status,
+		OriginalName: originalName,
+		OriginalPath: cleanPath(originalPath),
+		CurrentPath:  cleanPath(originalPath),
+		TargetName:   targetName,
+		TargetPath:   cleanPath(targetPath),
+		Season:       parsed.Season,
+		Episode:      parsed.Episode,
+		Quality:      parsed.Quality,
+		Source:       parsed.Source,
+		VideoCodec:   parsed.VideoCodec,
+		Message:      message,
+	}
+	record.PipelineJobID = pipelineJobID
+	if match != nil {
+		record.TMDBID = match.ID
+		record.TMDBTitle = match.Title
+		record.TMDBYear = match.Year
+	}
+	if err := s.store.CreateOrganizerRecord(record); err != nil {
+		s.log("warn", "写入整理记录失败 [%s]: %v", originalName, err)
+		return 0
+	}
+	return record.ID
+}
+
+func (s *Service) updateOrganizerRecord(id uint, values map[string]any) {
+	if s.store == nil || id == 0 {
+		return
+	}
+	if status, ok := values["status"].(string); ok && status == "failed" {
+		if record, err := s.store.GetOrganizerRecord(id); err == nil {
+			message, _ := values["message"].(string)
+			s.recordOrganizerFailure("failed", record.OriginalName, record.OriginalPath, message)
+		}
+	}
+	if err := s.store.UpdateOrganizerRecord(id, values); err != nil {
+		s.log("warn", "更新整理记录失败 #%d: %v", id, err)
+	}
+}
+
+func (s *Service) updateOrganizerRecordIdentity(id uint, file *models.File) {
+	values := organizerRecordIdentityValues(file)
+	if len(values) == 0 {
+		return
+	}
+	s.updateOrganizerRecord(id, values)
+}
+
+func organizerRecordIdentityValues(file *models.File) map[string]any {
+	if file == nil || file.ID == "" || file.IsDir() {
+		return nil
+	}
+	values := map[string]any{"remote_file_id": file.ID}
+	if file.PickCode != "" {
+		values["pick_code"] = file.PickCode
+	}
+	if file.Sha1 != "" {
+		values["sha1"] = file.Sha1
+	}
+	if file.Size > 0 {
+		values["file_size"] = file.Size
+	}
+	return values
+}
+
+func (s *Service) FailedRecordPath() string {
+	baseDir := filepath.Dir(s.configPath)
+	if baseDir == "." || baseDir == "" {
+		baseDir = "data"
+	}
+	return filepath.Join(baseDir, failedRecordFileName)
+}
+
+func (s *Service) recordOrganizerFailure(kind, originalName, originalPath, message string) {
+	originalName = strings.TrimSpace(originalName)
+	if originalName == "" {
+		originalName = filepath.Base(strings.TrimSpace(originalPath))
+	}
+	if originalName == "." || originalName == string(filepath.Separator) {
+		originalName = strings.TrimSpace(originalPath)
+	}
+	if originalName == "" {
+		return
+	}
+	path := s.FailedRecordPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		s.log("warn", "创建整理失败记录目录失败: %v", err)
+		return
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		s.log("warn", "打开整理失败记录文件失败: %v", err)
+		return
+	}
+	defer file.Close()
+	line := strings.Join([]string{
+		time.Now().Format(time.RFC3339),
+		sanitizeFailedRecordField(kind),
+		sanitizeFailedRecordField(originalName),
+		sanitizeFailedRecordField(originalPath),
+		sanitizeFailedRecordField(message),
+	}, "\t") + "\n"
+	if _, err := file.WriteString(line); err != nil {
+		s.log("warn", "写入整理失败记录失败: %v", err)
+	}
+}
+
+func sanitizeFailedRecordField(value string) string {
+	value = strings.ReplaceAll(value, "\r", " ")
+	value = strings.ReplaceAll(value, "\n", " ")
+	return strings.ReplaceAll(value, "\t", " ")
+}

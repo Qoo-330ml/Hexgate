@@ -1,0 +1,375 @@
+import { memo, useCallback, useEffect, useRef, useState } from "react"
+import { Cpu, HardDrive, MemoryStick, Network } from "lucide-react"
+import { Skeleton } from "@/components/ui/skeleton"
+import { formatSize } from "@/lib/config"
+import { usePolling } from "@/lib/usePolling"
+import { apiFetch } from "@/lib/utils"
+import {
+  loadDashboardResourceSelection,
+  sanitizeDashboardResourceSelection,
+  saveDashboardResourceSelection,
+  totalNetworkInterface,
+} from "@/pages/dashboardData"
+
+interface CPUStats {
+  usage: number
+  cores: number
+}
+
+interface MemStats {
+  total: number
+  used: number
+  used_percent: number
+  available: number
+}
+
+interface DiskStats {
+  total: number
+  used: number
+  used_percent: number
+  free: number
+  mount_point: string
+  paths?: DiskPathOption[]
+}
+
+interface DiskPathOption {
+  kind: string
+  label: string
+  path: string
+}
+
+interface NetworkInterfaceStats {
+  name: string
+  bytes_sent: number
+  bytes_recv: number
+}
+
+interface NetworkStats {
+  bytes_sent: number
+  bytes_recv: number
+  interface_name?: string
+  interfaces?: NetworkInterfaceStats[]
+  sampled_at?: number
+}
+
+interface SystemStats {
+  cpu: CPUStats
+  mem: MemStats
+  disk: DiskStats
+  network?: NetworkStats
+}
+
+interface NetworkSample {
+  time: number
+  down: number
+  up: number
+}
+
+const networkHistoryLimit = 15
+const systemPollIntervalMs = 5000
+
+function formatRate(bytesPerSecond: number): string {
+  const bytes = Math.round(bytesPerSecond)
+  if (bytes <= 0) return "0 B/s"
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"]
+  const i = Math.floor(Math.log(bytes) / Math.log(1024))
+  return `${Math.round(bytes / Math.pow(1024, i))} ${units[i]}/s`
+}
+
+function barColorClass(percent: number): string {
+  if (percent >= 90) return "bg-destructive"
+  if (percent >= 75) return "bg-warning"
+  return "bg-foreground"
+}
+
+const NetworkSparkline = memo(function NetworkSparkline({ samples }: { samples: NetworkSample[] }) {
+  const width = 160
+  const height = 28
+  const pad = 2
+  const maxValue = Math.max(1, ...samples.flatMap(s => [s.down, s.up]))
+
+  const pointsFor = (key: "down" | "up") => {
+    if (samples.length === 0) return ""
+    if (samples.length === 1) {
+      const y = height - pad - (samples[0][key] / maxValue) * (height - pad * 2)
+      return `${pad},${y} ${width - pad},${y}`
+    }
+    return samples
+      .map((s, idx) => {
+        const x = pad + (idx / (samples.length - 1)) * (width - pad * 2)
+        const y = height - pad - (s[key] / maxValue) * (height - pad * 2)
+        return `${x},${y}`
+      })
+      .join(" ")
+  }
+
+  return (
+    <svg viewBox={`0 0 ${width} ${height}`} className="h-7 w-full overflow-visible">
+      <line x1={pad} y1={height - pad} x2={width - pad} y2={height - pad} className="stroke-border" strokeWidth="1" />
+      <polyline points={pointsFor("down")} fill="none" className="stroke-foreground" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+      <polyline points={pointsFor("up")} fill="none" className="stroke-muted-foreground" strokeWidth="1.25" strokeDasharray="2 2" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+})
+
+export const SystemResourceCards = memo(function SystemResourceCards() {
+  const [initialResourceSelection] = useState(loadDashboardResourceSelection)
+  const [systemStats, setSystemStats] = useState<SystemStats | null>(null)
+  const [networkHistory, setNetworkHistory] = useState<NetworkSample[]>([])
+  const previousNetworkRef = useRef<NetworkStats | null>(null)
+  const [selectedNetworkInterface, setSelectedNetworkInterface] = useState(initialResourceSelection.networkInterface || totalNetworkInterface)
+  const [selectedDiskPath, setSelectedDiskPath] = useState(initialResourceSelection.diskPath || "")
+  const [systemLoading, setSystemLoading] = useState(true)
+  const [pickingDisk, setPickingDisk] = useState(false)
+  const [pickingNet, setPickingNet] = useState(false)
+
+  useEffect(() => {
+    saveDashboardResourceSelection({ diskPath: selectedDiskPath, networkInterface: selectedNetworkInterface })
+  }, [selectedDiskPath, selectedNetworkInterface])
+
+  const applySystemStats = useCallback((data: SystemStats) => {
+    const sampledAt = Date.now()
+    const selection = sanitizeDashboardResourceSelection(
+      { diskPath: selectedDiskPath, networkInterface: selectedNetworkInterface },
+      {
+        diskPaths: data.disk.paths?.map(item => item.path),
+        networkInterfaces: data.network?.interfaces?.map(item => item.name),
+      },
+    )
+    if (selection.diskPath !== selectedDiskPath) setSelectedDiskPath(selection.diskPath)
+    if (selection.networkInterface !== selectedNetworkInterface) setSelectedNetworkInterface(selection.networkInterface)
+
+    const selectedCounter = selection.networkInterface === totalNetworkInterface
+      ? data.network
+      : data.network?.interfaces?.find(item => item.name === selection.networkInterface)
+    const nextNetwork = data.network && selectedCounter
+      ? {
+          ...data.network,
+          bytes_sent: selectedCounter.bytes_sent,
+          bytes_recv: selectedCounter.bytes_recv,
+          interface_name: selection.networkInterface,
+          sampled_at: sampledAt,
+        }
+      : data.network
+        ? { ...data.network, interface_name: totalNetworkInterface, sampled_at: sampledAt }
+        : undefined
+    const next = nextNetwork ? { ...data, network: nextNetwork } : data
+
+    const prevNetwork = previousNetworkRef.current
+    if (prevNetwork && next.network) {
+      if (prevNetwork.interface_name === next.network.interface_name) {
+        const elapsedSeconds = Math.max((sampledAt - (prevNetwork.sampled_at || sampledAt)) / 1000, 1)
+        const down = Math.round(Math.max((next.network.bytes_recv - prevNetwork.bytes_recv) / elapsedSeconds, 0))
+        const up = Math.round(Math.max((next.network.bytes_sent - prevNetwork.bytes_sent) / elapsedSeconds, 0))
+        setNetworkHistory(history => [...history, { time: sampledAt, down, up }].slice(-networkHistoryLimit))
+      } else {
+        setNetworkHistory([{ time: sampledAt, down: 0, up: 0 }])
+      }
+    } else if (next.network) {
+      setNetworkHistory(history => history.length ? history : [{ time: sampledAt, down: 0, up: 0 }])
+    }
+    if (next.network) {
+      previousNetworkRef.current = {
+        interface_name: next.network.interface_name,
+        bytes_recv: next.network.bytes_recv,
+        bytes_sent: next.network.bytes_sent,
+        sampled_at: next.network.sampled_at,
+      }
+    }
+
+    setSystemStats(next)
+  }, [selectedDiskPath, selectedNetworkInterface])
+
+  const fetchSystemStats = useCallback(async (signal: AbortSignal) => {
+    const params = new URLSearchParams({ scope: "system" })
+    if (selectedDiskPath) params.set("disk_path", selectedDiskPath)
+    try {
+      const res = await apiFetch(`/api/dashboard/overview?${params.toString()}`, { signal })
+      const data = await res.json()
+      if (data.system_stats) applySystemStats(data.system_stats)
+    } catch {
+      // keep previous snapshot
+    } finally {
+      setSystemLoading(false)
+    }
+  }, [applySystemStats, selectedDiskPath])
+
+  usePolling(fetchSystemStats, systemPollIntervalMs, {
+    restartKey: `${selectedDiskPath}\u0000${selectedNetworkInterface}`,
+  })
+
+  const diskPaths = systemStats?.disk.paths?.length
+    ? systemStats.disk.paths
+    : systemStats?.disk.mount_point
+      ? [{ kind: "current", label: "当前路径", path: systemStats.disk.mount_point }]
+      : []
+
+  const interfaceOptions = [
+    { name: totalNetworkInterface, label: "全部接口" },
+    ...(systemStats?.network?.interfaces || []).map(item => ({ name: item.name, label: item.name })),
+  ]
+  const latestNet = networkHistory[networkHistory.length - 1]
+  const selectedNetLabel = selectedNetworkInterface === totalNetworkInterface ? "全部接口" : selectedNetworkInterface
+
+  return (
+    <div className="hg-grid-matrix grid-cols-1 overflow-hidden rounded-md sm:grid-cols-2 lg:grid-cols-4">
+      {/* CPU */}
+      <div className="flex flex-col justify-between gap-2.5 p-4 transition-colors hover:bg-[var(--color-surface-hover)]">
+        <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+          <span className="flex items-center gap-1.5"><Cpu className="h-3.5 w-3.5" />CPU 负载</span>
+          <span className="font-mono">{systemStats ? `${systemStats.cpu.cores}C` : "-"}</span>
+        </div>
+        {systemLoading ? (
+          <Skeleton className="h-6 w-20" />
+        ) : (
+          <>
+            <div className="font-mono text-xl font-semibold tracking-tight text-foreground tabular-nums">
+              {systemStats ? `${systemStats.cpu.usage.toFixed(1)}%` : "-"}
+            </div>
+            <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className={`h-full transition-all ${barColorClass(systemStats?.cpu.usage ?? 0)}`}
+                style={{ width: `${Math.min(100, systemStats?.cpu.usage ?? 0)}%` }}
+              />
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Memory */}
+      <div className="flex flex-col justify-between gap-2.5 p-4 transition-colors hover:bg-[var(--color-surface-hover)]">
+        <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+          <span className="flex items-center gap-1.5"><MemoryStick className="h-3.5 w-3.5" />内存使用</span>
+          <span className="font-mono tabular-nums">{systemStats ? `${systemStats.mem.used_percent.toFixed(0)}%` : "-"}</span>
+        </div>
+        {systemLoading ? (
+          <Skeleton className="h-6 w-24" />
+        ) : (
+          <>
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="font-mono text-xl font-semibold tracking-tight text-foreground tabular-nums">
+                {systemStats ? formatSize(systemStats.mem.used) : "-"}
+              </span>
+              <span className="truncate font-mono text-[11px] text-muted-foreground">
+                / {systemStats ? formatSize(systemStats.mem.total) : "-"}
+              </span>
+            </div>
+            <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className={`h-full transition-all ${barColorClass(systemStats?.mem.used_percent ?? 0)}`}
+                style={{ width: `${Math.min(100, systemStats?.mem.used_percent ?? 0)}%` }}
+              />
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Disk */}
+      <div className="flex flex-col justify-between gap-2.5 p-4 transition-colors hover:bg-[var(--color-surface-hover)]">
+        <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+          <span className="flex items-center gap-1.5"><HardDrive className="h-3.5 w-3.5" />存储空间</span>
+          {diskPaths.length > 1 ? (
+            <button
+              type="button"
+              onClick={() => setPickingDisk(v => !v)}
+              className="truncate rounded border border-border px-1.5 py-px font-mono text-[10px] text-muted-foreground hover:text-foreground"
+            >
+              {pickingDisk ? "完成" : (systemStats?.disk.mount_point || "切换")}
+            </button>
+          ) : (
+            <span className="truncate font-mono text-[10px]">{systemStats?.disk.mount_point || "-"}</span>
+          )}
+        </div>
+        {systemLoading ? (
+          <Skeleton className="h-6 w-24" />
+        ) : pickingDisk ? (
+          <div className="max-h-14 space-y-1 overflow-y-auto">
+            {diskPaths.map(item => (
+              <button
+                key={item.path}
+                type="button"
+                onClick={() => {
+                  setSelectedDiskPath(item.path)
+                  setPickingDisk(false)
+                }}
+                className={`block w-full truncate rounded px-2 py-1 text-left font-mono text-[11px] ${
+                  item.path === (selectedDiskPath || systemStats?.disk.mount_point)
+                    ? "bg-primary text-primary-foreground"
+                    : "bg-muted text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {item.path}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <>
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="font-mono text-xl font-semibold tracking-tight text-foreground tabular-nums">
+                {systemStats ? formatSize(systemStats.disk.used) : "-"}
+              </span>
+              <span className="truncate font-mono text-[11px] text-muted-foreground">
+                / {systemStats ? formatSize(systemStats.disk.total) : "-"} ({systemStats ? `${systemStats.disk.used_percent.toFixed(0)}%` : "-"})
+              </span>
+            </div>
+            <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className={`h-full transition-all ${barColorClass(systemStats?.disk.used_percent ?? 0)}`}
+                style={{ width: `${Math.min(100, systemStats?.disk.used_percent ?? 0)}%` }}
+              />
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Network */}
+      <div className="flex flex-col justify-between gap-2 p-4 transition-colors hover:bg-[var(--color-surface-hover)]">
+        <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+          <span className="flex items-center gap-1.5"><Network className="h-3.5 w-3.5" />网络吞吐</span>
+          <button
+            type="button"
+            onClick={() => setPickingNet(v => !v)}
+            className="truncate rounded border border-border px-1.5 py-px font-mono text-[10px] text-muted-foreground hover:text-foreground"
+            title={selectedNetLabel}
+          >
+            {pickingNet ? "完成" : selectedNetLabel}
+          </button>
+        </div>
+        {systemLoading ? (
+          <Skeleton className="h-8 w-full" />
+        ) : pickingNet ? (
+          <div className="grid max-h-14 grid-cols-2 gap-1 overflow-y-auto">
+            {interfaceOptions.map(item => (
+              <button
+                key={item.name}
+                type="button"
+                onClick={() => {
+                  setSelectedNetworkInterface(item.name)
+                  setNetworkHistory([])
+                  setPickingNet(false)
+                }}
+                className={`truncate rounded px-1.5 py-1 text-left font-mono text-[10.5px] ${
+                  item.name === selectedNetworkInterface
+                    ? "bg-primary text-primary-foreground"
+                    : "bg-muted text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <div className="flex items-end justify-between gap-3">
+            <div className="space-y-0.5 font-mono text-[11px] tabular-nums">
+              <div className="font-medium text-foreground">↓ {formatRate(latestNet?.down ?? 0)}</div>
+              <div className="text-muted-foreground">↑ {formatRate(latestNet?.up ?? 0)}</div>
+            </div>
+            <div className="min-w-0 flex-1">
+              <NetworkSparkline samples={networkHistory} />
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+})
