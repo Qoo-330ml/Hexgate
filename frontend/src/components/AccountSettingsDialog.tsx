@@ -71,6 +71,7 @@ export default function AccountSettingsDialog({
   const [profile, setProfile] = useState<ProfileData>(defaultProfile)
   const [admin, setAdmin] = useState<AdminData>(defaultAdmin)
   const [loading, setLoading] = useState(false)
+  const [loaded, setLoaded] = useState(false)
   const [message, setMessage] = useState<{ type: "success" | "error"; text: string } | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -84,13 +85,17 @@ export default function AccountSettingsDialog({
     const res = await apiFetch("/api/profile", {
       method: "PUT",
       body: JSON.stringify({
-        display_name: payload.profile.display_name.trim() || "admin",
-        email: payload.profile.email.trim(),
-        avatar_url: payload.profile.avatar_url,
-        theme: payload.profile.theme,
-        ui_theme: "default",
-        admin_user: payload.admin.user.trim() || "admin",
-        admin_password: payload.admin.password,
+        data: {
+          display_name: payload.profile.display_name.trim() || "admin",
+          email: payload.profile.email.trim(),
+          avatar_url: payload.profile.avatar_url,
+          theme: payload.profile.theme,
+          ui_theme: "default",
+        },
+        admin: {
+          user: payload.admin.user.trim() || "admin",
+          password: payload.admin.password,
+        },
       }),
     })
     const data = await res.json().catch(() => ({}))
@@ -103,22 +108,30 @@ export default function AccountSettingsDialog({
 
   const [seedTick, setSeedTick] = useState(0)
   const autoSaveStatus = useAutoSave(savePayload, persistProfile, {
-    enabled: open && !loading,
+    enabled: open && loaded && !loading,
     delay: 500,
     resetKey: seedTick,
     onError: err => setMessage({ type: "error", text: getErrorMessage(err, "保存失败") }),
   })
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setLoaded(false)
+      return
+    }
     let active = true
     setLoading(true)
+    setLoaded(false)
     setMessage(null)
     apiFetch("/api/profile")
-      .then(r => r.json())
+      .then(async r => {
+        const data = await r.json().catch(() => ({}))
+        if (!r.ok || !data?.data) throw new Error(data?.error || "加载资料失败")
+        return data
+      })
       .then(data => {
         if (!active) return
-        const nextProfile = mergeProfile(data?.data)
+        const nextProfile = mergeProfile(data.data)
         const nextAdmin: AdminData = {
           user: data?.admin?.user || defaultAdmin.user,
           password: data?.admin?.password || "",
@@ -126,6 +139,7 @@ export default function AccountSettingsDialog({
         setProfile(nextProfile)
         setAdmin(nextAdmin)
         setSeedTick(t => t + 1)
+        setLoaded(true)
       })
       .catch(err => {
         if (active) setMessage({ type: "error", text: getErrorMessage(err, "加载资料失败") })

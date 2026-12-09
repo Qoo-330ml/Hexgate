@@ -29,18 +29,30 @@ export default function OrganizerPage() {
   const [reorganizeTarget, setReorganizeTarget] = useState<{ record: OrganizerRecord; records: OrganizerRecord[] } | null>(null)
   const strmTasks = useMemo(() => Array.isArray(config?.strm?.tasks) ? config.strm.tasks : noStrmTasks, [config])
 
-  useEffect(() => {
-    apiFetch("/api/config").then(r => r.json()).then(data => {
-      const raw = normalizeOrganizerConfig(data.data)
-      setConfig(raw)
-      setShareTransferDraft(raw.organizer.share_transfer)
-      setLoaded(true)
-    })
-  }, [])
-
   const showMsg = useCallback((type: "success" | "error", text: string) => {
     toast({ text, variant: type })
   }, [toast])
+
+  useEffect(() => {
+    let active = true
+    apiFetch("/api/config")
+      .then(async r => {
+        const data = await r.json().catch(() => ({}))
+        if (!r.ok || !data?.data) throw new Error(data?.error || "加载整理配置失败")
+        return data
+      })
+      .then(data => {
+        if (!active) return
+        const raw = normalizeOrganizerConfig(data.data)
+        setConfig(raw)
+        setShareTransferDraft(raw.organizer.share_transfer)
+        setLoaded(true)
+      })
+      .catch(err => {
+        if (active) showMsg("error", getErrorMessage(err, "加载整理配置失败"))
+      })
+    return () => { active = false }
+  }, [showMsg])
 
   const fetchRecords = useCallback(async () => {
     setRecordsLoading(true)

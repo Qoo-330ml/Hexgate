@@ -91,11 +91,11 @@ func upsertPluginInstanceHandler(c *gin.Context) {
 				if !strings.EqualFold(cur.ID, req.ID) {
 					replacedOldID = cur.ID
 				}
-				// Preserve existing secrets on partial updates when omitted for the same endpoint.
-				if req.Password == "" && strings.TrimSpace(req.BaseURL) == strings.TrimSpace(cur.BaseURL) && cur.Password != "" {
+				// Preserve existing secrets on partial updates when omitted.
+				if req.Password == "" && cur.Password != "" {
 					req.Password = cur.Password
 				}
-				if req.Token == "" && strings.TrimSpace(req.BaseURL) == strings.TrimSpace(cur.BaseURL) && cur.Token != "" {
+				if req.Token == "" && cur.Token != "" {
 					req.Token = cur.Token
 				}
 				*cur = req

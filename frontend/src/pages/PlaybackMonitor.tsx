@@ -32,10 +32,19 @@ export default function PlaybackMonitorPage() {
     setConfig(prev => updateConfigByPath(prev, path, value))
   }, [])
 
-  const loadConfig = useCallback(() => apiFetch("/api/config").then(r => r.json()).then(data => {
-    if (data.data) setConfig(mergeDefaults(data.data))
-    setLoaded(true)
-  }), [])
+  const loadConfig = useCallback(() => apiFetch("/api/config")
+    .then(async r => {
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok || !data?.data) throw new Error(data?.error || "加载播放风控配置失败")
+      return data
+    })
+    .then(data => {
+      setConfig(mergeDefaults(data.data))
+      setLoaded(true)
+    })
+    .catch(err => {
+      showMsg("error", getErrorMessage(err, "加载播放风控配置失败"))
+    }), [showMsg])
 
   const loadEmbyUsers = useCallback(() => apiFetch("/api/users/emby").then(r => r.json()).then(data => {
     setEmbyUsers((data.data || []).filter((user: EmbyUserAccount) => (user.emby_user_id || "").trim()))

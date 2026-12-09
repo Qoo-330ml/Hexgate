@@ -58,6 +58,7 @@ export interface PluginHostPolicy {
 export interface PluginInstance {
   id: string
   name: string
+  category?: string
   type: string
   enabled: boolean
   base_url?: string
@@ -393,9 +394,26 @@ export function normalizePluginType(raw?: string): string {
   return normalized === "alist" ? "openlist" : normalized
 }
 
+const NON_STORAGE_PLUGIN_TYPES = new Set([
+  "pansou",
+  "tg",
+  "http",
+  "torznab",
+  "pt",
+  "qbittorrent",
+  "transmission",
+])
+
+export function isStoragePluginInstance(inst: Pick<PluginInstance, "category" | "type">): boolean {
+  const cat = (inst.category ?? "").trim().toLowerCase()
+  if (cat) return cat === "storage"
+  const t = normalizePluginType(inst.type)
+  return !NON_STORAGE_PLUGIN_TYPES.has(t)
+}
+
 export function pluginInstancesToStorages(instances: PluginInstance[]): StorageEntry[] {
   return instances
-    .filter(inst => normalizePluginType(inst.type) !== "115")
+    .filter(inst => isStoragePluginInstance(inst) && normalizePluginType(inst.type) !== "115")
     .map(inst => ({
       name: (inst.name ?? "").trim(),
       type: normalizePluginType(inst.type) || "webdav",
@@ -895,8 +913,9 @@ export function hasActive115Cookie(config: { cookies?: { main_cookies?: Array<Pi
   ))
 }
 
-function isPluginInstanceActive(entry: Pick<PluginInstance, "enabled" | "name" | "type" | "base_url">): boolean {
+function isPluginInstanceActive(entry: Pick<PluginInstance, "enabled" | "name" | "category" | "type" | "base_url">): boolean {
   if (!entry.enabled || !(entry.name ?? "").trim()) return false
+  if (!isStoragePluginInstance(entry)) return false
   const t = normalizePluginType(entry.type)
   if (!t || t === "115") return false
   if (t === "webdav" || t === "openlist") {
@@ -907,11 +926,11 @@ function isPluginInstanceActive(entry: Pick<PluginInstance, "enabled" | "name" |
 
 export function hasActiveStorage(config: {
   storages?: Array<Pick<StorageEntry, "enabled" | "name" | "base_url">>
-  plugins?: { instances?: Array<Pick<PluginInstance, "enabled" | "name" | "type" | "base_url">> }
+  plugins?: { instances?: Array<Pick<PluginInstance, "enabled" | "name" | "category" | "type" | "base_url">> }
 }): boolean {
-  const instances = config.plugins?.instances ?? []
-  if (instances.length > 0) {
-    return instances.some(isPluginInstanceActive)
+  const storageInstances = (config.plugins?.instances ?? []).filter(isStoragePluginInstance)
+  if (storageInstances.length > 0) {
+    return storageInstances.some(isPluginInstanceActive)
   }
   return (config.storages ?? []).some(entry => (
     entry.enabled &&
@@ -923,7 +942,7 @@ export function hasActiveStorage(config: {
 export function hasActiveCloudStorage(config: {
   cookies?: { main_cookies?: Array<Pick<CookieEntry, "enabled" | "cookie">> }
   storages?: Array<Pick<StorageEntry, "enabled" | "name" | "base_url">>
-  plugins?: { instances?: Array<Pick<PluginInstance, "enabled" | "name" | "type" | "base_url">> }
+  plugins?: { instances?: Array<Pick<PluginInstance, "enabled" | "name" | "category" | "type" | "base_url">> }
 }): boolean {
   return hasActive115Cookie(config) || hasActiveStorage(config)
 }
@@ -937,7 +956,7 @@ export interface CloudDriverOption {
 export function listCloudDriverOptions(config: {
   cookies?: { main_cookies?: Array<{ name?: string; enabled: boolean; cookie: string }> }
   storages?: Array<Pick<StorageEntry, "name" | "type" | "enabled" | "base_url">>
-  plugins?: { instances?: Array<Pick<PluginInstance, "name" | "type" | "enabled" | "base_url">> }
+  plugins?: { instances?: Array<Pick<PluginInstance, "name" | "category" | "type" | "enabled" | "base_url">> }
 }): CloudDriverOption[] {
   const options: CloudDriverOption[] = []
   ;(config.cookies?.main_cookies ?? []).forEach((entry, index) => {
@@ -949,9 +968,9 @@ export function listCloudDriverOptions(config: {
       kind: "115",
     })
   })
-  const instances = config.plugins?.instances ?? []
-  if (instances.length > 0) {
-    instances.forEach(entry => {
+  const storageInstances = (config.plugins?.instances ?? []).filter(isStoragePluginInstance)
+  if (storageInstances.length > 0) {
+    storageInstances.forEach(entry => {
       if (!isPluginInstanceActive(entry)) return
       const kind = normalizePluginType(entry.type) || "webdav"
       const displayKind = kind === "openlist" ? "OpenList" : kind === "webdav" ? "WebDAV" : kind.toUpperCase()

@@ -10,8 +10,8 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { SegmentedControl } from "@/components/ui/segmented-control"
 import { useToast } from "@/lib/toast"
 import { apiFetch, copyText } from "@/lib/utils"
-import { Loader2, Send, Plus, Trash2, X, Check, Copy, DatabaseZap, Pencil, Download } from "lucide-react"
-import { type AdditionalEmbyServerConfig, type BarkNotification, type ConfigData, type ConfigValue, type EmailNotification, type ServerChanNotification, type WeChatWorkAppNotification, type WebhookNotification, defaultBarkNotification, defaultConfig, defaultEmailNotification, defaultServerChanNotification, defaultWeChatWorkAppNotification, defaultWebhookNotification, formatSize, getErrorMessage, mergeDefaults, updateConfigByPath } from "@/lib/config"
+import { Loader2, Send, Plus, Trash2, X, Check, Copy, DatabaseZap, Pencil } from "lucide-react"
+import { type AdditionalEmbyServerConfig, type BarkNotification, type ConfigData, type ConfigValue, type EmailNotification, type ServerChanNotification, type WeChatWorkAppNotification, type WebhookNotification, defaultBarkNotification, defaultConfig, defaultEmailNotification, defaultServerChanNotification, defaultWeChatWorkAppNotification, defaultWebhookNotification, getErrorMessage, mergeDefaults, updateConfigByPath } from "@/lib/config"
 import { useAutoSave } from "@/lib/autoSave"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
 
@@ -29,13 +29,6 @@ type ProxyTestResult = {
   latency: number
   status_code?: number
   error?: string
-}
-
-type BrowserInstallStatus = {
-  installed: boolean
-  version: string
-  path?: string
-  size_bytes?: number
 }
 
 const notificationEventOptions = [
@@ -195,28 +188,32 @@ function ConfigContent() {
   const [detectingHost, setDetectingHost] = useState(false)
   const [testingProxy, setTestingProxy] = useState(false)
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null)
-  const [browserStatus, setBrowserStatus] = useState<BrowserInstallStatus | null>(null)
-  const [installingBrowser, setInstallingBrowser] = useState(false)
   const [embyWebhookCopied, setEmbyWebhookCopied] = useState(false)
   const [syncingEmbyShadow, setSyncingEmbyShadow] = useState(false)
   const [activeTab, setActiveTab] = useState<ConfigTab>("system")
 
-  useEffect(() => {
-    apiFetch("/api/config").then(r => r.json()).then(data => {
-      if (data.data) {
-        setConfig(mergeDefaults(data.data))
-      }
-      setLoaded(true)
-    })
-    apiFetch("/api/config/browser/status")
-      .then(r => r.json())
-      .then(data => setBrowserStatus(data.data ?? null))
-      .catch(() => setBrowserStatus(null))
-  }, [])
-
   const showMsg = useCallback((type: "success" | "error", text: string) => {
     toast({ text, variant: type })
   }, [toast])
+
+  useEffect(() => {
+    let active = true
+    apiFetch("/api/config")
+      .then(async r => {
+        const data = await r.json().catch(() => ({}))
+        if (!r.ok || !data?.data) throw new Error(data?.error || "加载系统配置失败")
+        return data
+      })
+      .then(data => {
+        if (!active) return
+        setConfig(mergeDefaults(data.data))
+        setLoaded(true)
+      })
+      .catch(err => {
+        if (active) showMsg("error", getErrorMessage(err, "加载系统配置失败"))
+      })
+    return () => { active = false }
+  }, [showMsg])
 
   const persistConfig = async (nextConfig: ConfigData) => {
     const res = await apiFetch("/api/config", {
@@ -232,21 +229,6 @@ function ConfigContent() {
     enabled: loaded,
     onError: err => showMsg("error", getErrorMessage(err)),
   })
-
-  const installBrowser = async () => {
-    setInstallingBrowser(true)
-    try {
-      const res = await apiFetch("/api/config/browser/install", { method: "POST" })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.error || "浏览器安装失败")
-      setBrowserStatus(data.data ?? null)
-      showMsg("success", data.message || "浏览器安装完成")
-    } catch (err: unknown) {
-      showMsg("error", getErrorMessage(err, "浏览器安装失败"))
-    } finally {
-      setInstallingBrowser(false)
-    }
-  }
 
   const updateConfig = (path: string[], value: ConfigValue) => {
     setConfig(prev => updateConfigByPath(prev, path, value))
@@ -594,36 +576,6 @@ function ConfigContent() {
                     </div>
                   </div>
                 )}
-              </div>
-              <div className="space-y-2 sm:col-span-2">
-                <Label>仿真浏览器</Label>
-                <div className="flex flex-col gap-2 rounded-md border bg-background/35 px-3 py-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="text-xs text-muted-foreground">
-                    {browserStatus?.installed ? (
-                      <>
-                        <div className="font-medium text-success">已安装 CloakBrowser {browserStatus.version}</div>
-                        <div className="mt-1">
-                          占用空间约 {formatSize(browserStatus.size_bytes || 0)}，用于自动通过人机验证。
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <div className="font-medium text-foreground">尚未安装</div>
-                        <div className="mt-1">
-                          搜索时遇到人机验证自动调用。下载约 200MB，安装后约占用 650MB，并使用上方已保存的系统代理。
-                        </div>
-                      </>
-                    )}
-                  </div>
-                  {!browserStatus?.installed && (
-                    <Button type="button" variant="outline" size="xs" onClick={installBrowser} disabled={installingBrowser} className="shrink-0">
-                      {installingBrowser
-                        ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
-                        : <Download className="mr-1 h-3.5 w-3.5" />}
-                      {installingBrowser ? "正在下载安装" : "下载浏览器"}
-                    </Button>
-                  )}
-                </div>
               </div>
               <div className="space-y-2 sm:col-span-2">
                 <Label htmlFor="system_webhook_key">外部接口 API Key</Label>

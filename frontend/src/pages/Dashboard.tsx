@@ -240,9 +240,13 @@ export default function DashboardPage() {
   const [runningScheduledTaskID, setRunningScheduledTaskID] = useState<number | null>(null)
 
   const fetchDashboardOverview = useCallback(() => {
-    apiFetch("/api/dashboard/overview?scope=panels")
-      .then(r => r.json())
+    return apiFetch("/api/dashboard/overview?scope=panels")
+      .then(async r => {
+        if (!r.ok) return null
+        return r.json()
+      })
       .then(data => {
+        if (!data) return
         setStatus(data.status || null)
         setEmbyStats(data.emby_stats || { available: false, movies: 0, series: 0, users: 0, seven_days_added: 0 })
         setEmbyMonitor(data.emby_monitor || { enabled: false, running: false, emby_configured: false, sessions: [] })

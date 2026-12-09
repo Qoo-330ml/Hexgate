@@ -192,6 +192,10 @@ export default function LogsPage() {
   const atLiveEdgeRef = useRef(true)
   const sortOrderRef = useRef<LogSortOrder>(sortOrder)
   const logsFetchInFlightRef = useRef(false)
+  const pendingRefetchRef = useRef(false)
+  const fetchLogsRef = useRef<() => Promise<void>>(() => Promise.resolve())
+  const totalsSeqRef = useRef(0)
+  const navSeqRef = useRef(0)
   const latestLogIdRef = useRef(0)
   const needsFullFetchRef = useRef(true)
   const requestSeqRef = useRef(0)
@@ -296,10 +300,12 @@ export default function LogsPage() {
   )
 
   const fetchLogTotals = useCallback(async () => {
+    const seq = ++totalsSeqRef.current
     const params = buildLogParams(true)
     try {
       const res = await apiFetch(`/api/logs?${params}`)
       const data: LogResponse = await res.json()
+      if (seq !== totalsSeqRef.current) return
       setTotal(data.total || 0)
       setTotalPages(data.total_pages || 1)
       if (data.level_counts) {
@@ -373,8 +379,12 @@ export default function LogsPage() {
     if (paused) return
     if (page > 1) return
     if (typeof document !== "undefined" && document.hidden) return
-    if (logsFetchInFlightRef.current) return
+    if (logsFetchInFlightRef.current) {
+      pendingRefetchRef.current = true
+      return
+    }
     logsFetchInFlightRef.current = true
+    pendingRefetchRef.current = false
 
     const requestKey = logFilterKey(levelFilter, categoryFilter, search, page, paused, searchDays)
     const seq = ++requestSeqRef.current
@@ -419,6 +429,10 @@ export default function LogsPage() {
       // ignore transient polling errors
     } finally {
       logsFetchInFlightRef.current = false
+      if (pendingRefetchRef.current) {
+        pendingRefetchRef.current = false
+        setTimeout(() => { void fetchLogsRef.current() }, 0)
+      }
     }
   }, [
     buildLogParams,
@@ -434,9 +448,14 @@ export default function LogsPage() {
     applyIncrementalEntries,
   ])
 
+  useEffect(() => {
+    fetchLogsRef.current = fetchLogs
+  }, [fetchLogs])
+
   const navigateToPage = useCallback(
     async (newPage: number) => {
       if (newPage < 1) return
+      const seq = ++navSeqRef.current
       setPage(newPage)
       setExpandedKey(null)
       setPendingEntries([])
@@ -454,6 +473,7 @@ export default function LogsPage() {
       try {
         const res = await apiFetch(`/api/logs?${params}`)
         const data: LogResponse = await res.json()
+        if (seq !== navSeqRef.current) return
         const nextEntries = data.entries || []
         setEntries(prev => (sameLogEntries(prev, nextEntries) ? prev : nextEntries))
         setTotal(data.total || 0)
@@ -508,11 +528,9 @@ export default function LogsPage() {
   }, [fetchLogTotals])
 
   useEffect(() => {
-    setPage(prev => {
-      if (prev <= 1) return prev
-      setPaused(false)
-      return 1
-    })
+    navSeqRef.current += 1
+    setPage(1)
+    setPaused(false)
   }, [levelFilter, categoryFilter, search, searchDays])
 
   useEffect(() => {

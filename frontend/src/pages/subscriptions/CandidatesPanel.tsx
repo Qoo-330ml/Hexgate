@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { DownloadCloud, Plus, RefreshCw, Rss } from "lucide-react"
 import { apiFetch } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
@@ -29,22 +29,28 @@ export default function CandidatesPanel({ onDispatched }: Props) {
   const [ingCode, setIngCode] = useState("")
   const [ingTMDB, setIngTMDB] = useState("")
   const [ingSubmitting, setIngSubmitting] = useState(false)
+  const reqSeqRef = useRef(0)
 
   const loadCandidates = useCallback(async () => {
+    const seq = ++reqSeqRef.current
     setLoading(true)
     try {
       const res = await apiFetch(`/api/subscriptions/candidates?limit=80&q=${encodeURIComponent(query.trim())}`)
       const data = await res.json()
+      if (seq !== reqSeqRef.current) return
+      if (!res.ok) throw new Error(data.error || "加载候选池失败")
       setCandidates(data.candidates || [])
     } catch (err) {
+      if (seq !== reqSeqRef.current) return
       toast({ variant: "error", text: getErrorMessage(err, "加载候选池失败") })
     } finally {
-      setLoading(false)
+      if (seq === reqSeqRef.current) setLoading(false)
     }
   }, [query, toast])
 
   useEffect(() => {
-    void loadCandidates()
+    const timer = setTimeout(() => { void loadCandidates() }, 200)
+    return () => clearTimeout(timer)
   }, [loadCandidates])
 
   const handlePollFeeds = async () => {

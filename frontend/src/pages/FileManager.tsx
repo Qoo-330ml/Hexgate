@@ -12,7 +12,6 @@ import {
   Eye,
   Loader2,
   Move,
-  MoreHorizontal,
   Pencil,
   ClipboardPaste,
   RefreshCw,
@@ -147,6 +146,7 @@ export default function FileManagerPage() {
   const [selectedOrganizerTask, setSelectedOrganizerTask] = useState("")
   const [organizing, setOrganizing] = useState(false)
   const [loading, setLoading] = useState(true)
+  const loadFilesSeqRef = useRef(0)
   const [cacheState, setCacheState] = useState<{ cached: boolean; updatedAt?: string } | null>(null)
   const [rapidStatus, setRapidStatus] = useState<RapidTransferStatus | null>(null)
   const [uploadMonitorOpen, setUploadMonitorOpen] = useState(false)
@@ -179,8 +179,13 @@ export default function FileManagerPage() {
           type: "115" as StorageKind,
         }))
     setRoots({ ...data, cloud_storages: cloudList })
-    setRoot(current => current || data.local_roots?.[0]?.name || "")
-    setDriverName(current => current || cloudList?.[0]?.id || "")
+    const firstLocal = data.local_roots?.[0]?.name || ""
+    const firstCloud = cloudList?.[0]?.id || ""
+    setRoot(current => current || firstLocal)
+    setDriverName(current => current || firstCloud)
+    if (!firstLocal && !firstCloud) {
+      setLoading(false)
+    }
   }, [])
 
   const cloudStorages = useMemo<CloudStorageRoot[]>(() => {
@@ -207,8 +212,17 @@ export default function FileManagerPage() {
   }, [])
 
   const loadFiles = useCallback(async (refresh = false) => {
-    if (source === "local" && !root) return
-    if (source === "cloud" && !driverName) return
+    if (source === "local" && !root) {
+      setFiles([])
+      setLoading(false)
+      return
+    }
+    if (source === "cloud" && !driverName) {
+      setFiles([])
+      setLoading(false)
+      return
+    }
+    const seq = ++loadFilesSeqRef.current
     setLoading(true)
     try {
       const params = new URLSearchParams({ path, query })
@@ -219,15 +233,17 @@ export default function FileManagerPage() {
       }
       const res = await apiFetch(`/api/files/${source}/list?${params}`)
       const data = await res.json()
+      if (seq !== loadFilesSeqRef.current) return
       if (!res.ok) throw new Error(data.error)
       setFiles(data.files || [])
       setCacheState(source === "cloud" ? { cached: Boolean(data.cached), updatedAt: data.updated_at } : null)
       setSelected(new Set())
     } catch (err: unknown) {
+      if (seq !== loadFilesSeqRef.current) return
       alert(getErrorMessage(err, "读取目录失败"))
       setFiles([])
     } finally {
-      setLoading(false)
+      if (seq === loadFilesSeqRef.current) setLoading(false)
     }
   }, [driverName, path, query, root, source])
 
@@ -587,6 +603,8 @@ export default function FileManagerPage() {
     setSource(next)
     setPath("")
     setQuery("")
+    setFiles([])
+    setCacheState(null)
     setSelected(new Set())
   }
 
@@ -822,9 +840,6 @@ export default function FileManagerPage() {
                 共享到 HexPool
               </Button>
             )}
-            <Button variant="outline" size="xs" className="bg-card hover:bg-[var(--color-surface-hover)]">
-              <MoreHorizontal className="h-3.5 w-3.5" />更多
-            </Button>
             <Button variant="destructive" size="xs" disabled={!selectedFiles.length} onClick={remove}><Trash2 className="h-3.5 w-3.5" />删除</Button>
             {selectedFiles.length > 0 && <span className="self-center text-xs text-muted-foreground">已选择 {selectedFiles.length} 项</span>}
             {clipboard && (

@@ -113,7 +113,7 @@ export default function StoragePoolSection({ instances, embyUsers, onChange, onN
     let active = true
     ;(async () => {
       try {
-        const res = await apiFetch("/api/plugins")
+        const res = await apiFetch("/api/plugins?category=storage")
         const data = await res.json()
         if (active && res.ok && Array.isArray(data.plugins)) {
           setDescriptors(data.plugins)
@@ -181,6 +181,7 @@ export default function StoragePoolSection({ instances, embyUsers, onChange, onN
     const next: PluginInstance = {
       id: `${normType}-${baseName}`,
       name: baseName,
+      category: "storage",
       type: normType,
       enabled: true,
       base_url: "",

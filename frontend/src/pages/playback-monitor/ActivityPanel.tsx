@@ -12,7 +12,7 @@
  * - 面板由页面常驻挂载、用 visible 控制显隐，因此切走子页再回来时筛选条件与已取回的记录
  *   不会丢失（与原页面 state 行为一致）。
  */
-import { useCallback, useEffect, useImperativeHandle, useMemo, useState, type Ref } from "react"
+import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from "react"
 import { Activity, History, Search, Shield, Users } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -89,22 +89,27 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
       }
     })
     return rows.sort((a, b) => b.networks.size - a.networks.size)
-  }, [playbackSessions])
+  }, [embyUsersByID, playbackSessions])
   const suspectedSharedUserIDs = useMemo(() => new Set(suspectedSharedRows.map(row => row.userID)), [suspectedSharedRows])
+  const reqSeqRef = useRef(0)
 
   const loadPlaybackSessions = useCallback(() => {
+    const seq = ++reqSeqRef.current
     const params = new URLSearchParams({ page_size: "50" })
     Object.entries(historyFilters).forEach(([key, value]) => {
       if (value.trim()) params.set(key, value.trim())
     })
     return apiFetch(`/api/emby/playback-sessions?${params.toString()}`).then(r => r.json()).then(data => {
+      if (seq !== reqSeqRef.current) return
       setPlaybackSessions(data.data || [])
     }).catch(() => undefined)
   }, [historyFilters])
 
   useEffect(() => {
-    loadPlaybackSessions()
-  }, [loadPlaybackSessions])
+    if (!visible) return
+    const timer = setTimeout(() => { void loadPlaybackSessions() }, 150)
+    return () => clearTimeout(timer)
+  }, [loadPlaybackSessions, visible])
 
   useImperativeHandle(ref, () => ({ refresh: loadPlaybackSessions }))
 

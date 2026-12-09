@@ -173,6 +173,45 @@ export default function ClientsPanel({ config, clientCandidates, setClientCandid
             </Card>
           )
         })}
+        {clientRules
+          .map((rule, index) => ({ rule, index }))
+          .filter(({ rule }) => !clientPresets.some(preset => preset.name === rule.name))
+          .map(({ rule, index }) => (
+            <Card key={`custom-${rule.name}-${index}`} className={playbackPanelClass}>
+              <CardHeader>
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-sm font-semibold">{rule.name || "自定义"}</h3>
+                      <Badge variant={rule.enabled ? "success" : "outline"}>{rule.enabled ? "已启用" : "未启用"}</Badge>
+                    </div>
+                    <p className="mt-1 text-xs text-muted-foreground">自定义客户端风控规则组</p>
+                  </div>
+                  <Switch checked={rule.enabled} onCheckedChange={v => {
+                    updateClientRules(clientRules.map((item, i) => i === index ? { ...item, enabled: v } : item))
+                  }} />
+                </div>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <Input
+                  value={rule.match.join(", ")}
+                  onChange={e => setClientRuleKeywords(index, splitKeywords(e.target.value))}
+                  placeholder="多个关键词用逗号分隔"
+                />
+                <div className="flex flex-wrap gap-2">
+                  {rule.match.map(keyword => (
+                    <button key={keyword} type="button" onClick={() => setClientRuleKeywords(index, rule.match.filter(item => item !== keyword))} className="inline-flex h-7 items-center gap-1 rounded-md border border-border/70 bg-background/50 px-2 text-xs">
+                      {keyword}<X className="h-3 w-3" />
+                    </button>
+                  ))}
+                  {rule.match.length === 0 && <span className="text-xs text-muted-foreground">暂未配置关键词</span>}
+                </div>
+                <div className="flex justify-end">
+                  <Button size="xs" variant="outline" onClick={() => updateClientRules(clientRules.filter((_, i) => i !== index))}>删除规则组</Button>
+                </div>
+              </CardContent>
+            </Card>
+          ))}
       </div>
 
       <Card className={playbackPanelClass}>

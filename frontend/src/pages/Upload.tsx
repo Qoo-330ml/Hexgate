@@ -114,11 +114,13 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
 
   const handleRunTask = async (index: number) => {
     try {
-      await apiFetch(`/api/tasks/upload/${index}/run`, { method: "POST" })
+      const res = await apiFetch(`/api/tasks/upload/${index}/run`, { method: "POST" })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.error || "启动上传任务失败")
       fetchTasks()
       fetchProgress()
-    } catch {
-      // Ignore transient run failures; task state is refreshed by polling.
+    } catch (err: unknown) {
+      alert(getErrorMessage(err, "启动上传任务失败"))
     }
   }
 
@@ -181,13 +183,17 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
     }
   }
 
-  const allRecords = useMemo(() => {
-    const inProgress: UploadRecord[] = []
+  const inProgressRecords = useMemo(() => {
+    if (statusFilter && statusFilter !== "uploading" && statusFilter !== "pending" && statusFilter !== "canceled") {
+      return []
+    }
+    const list: UploadRecord[] = []
     for (const progress of Object.values(progressMap)) {
       if (progress.files) {
         progress.files.forEach((file, fi) => {
           if (file.status === "uploading" || file.status === "pending" || file.status === "canceled") {
-            inProgress.push({
+            if (statusFilter && file.status !== statusFilter) return
+            list.push({
               id: stableNegativeId(`${progress.task_name}:${file.rel_path}:${fi}`),
               task_name: progress.task_name,
               file_name: file.rel_path.split("/").pop() || file.rel_path,
@@ -204,15 +210,16 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
         })
       }
     }
-    const combined = [...inProgress, ...records]
+    return list
+  }, [progressMap, statusFilter])
+
+  const allRecords = useMemo(() => {
+    const combined = recordsPage === 1 ? [...inProgressRecords, ...records] : [...records]
     combined.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
     return combined
-  }, [progressMap, records])
+  }, [inProgressRecords, records, recordsPage])
 
-  const allRecordsTotal = recordsTotal + Object.values(progressMap).reduce((acc, p) => {
-    if (!p.files) return acc
-    return acc + p.files.filter(f => f.status === "uploading" || f.status === "pending" || f.status === "canceled").length
-  }, 0)
+  const allRecordsTotal = recordsTotal + inProgressRecords.length
 
   if (loading) {
     return (

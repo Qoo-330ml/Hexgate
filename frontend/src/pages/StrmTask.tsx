@@ -91,19 +91,34 @@ export default function StrmTaskPage() {
   const folderBrowseDisabledReason = hasActiveCloudStorage(config) ? "" : "未配置可用的 115 Cookie 账号或 WebDAV / OpenList 存储，无法浏览云端目录；你仍可手动输入路径。"
   const driverOptions = listCloudDriverOptions(config)
 
-  useEffect(() => {
-    apiFetch("/api/config").then(r => r.json()).then(data => {
-      if (data.data) {
-        setConfig(normalizeStrmTasks(mergeDefaults(data.data)))
-      }
-      setLoaded(true)
-    })
-  }, [])
+  const showMsg = useCallback((type: "success" | "error", text: string) => {
+    toast({ text, variant: type })
+  }, [toast])
 
   useEffect(() => {
+    let active = true
+    apiFetch("/api/config")
+      .then(async r => {
+        const data = await r.json().catch(() => ({}))
+        if (!r.ok || !data?.data) throw new Error(data?.error || "加载 STRM 配置失败")
+        return data
+      })
+      .then(data => {
+        if (!active) return
+        setConfig(normalizeStrmTasks(mergeDefaults(data.data)))
+        setLoaded(true)
+      })
+      .catch(err => {
+        if (active) showMsg("error", getErrorMessage(err, "加载 STRM 配置失败"))
+      })
+    return () => { active = false }
+  }, [showMsg])
+
+  useEffect(() => {
+    if (!loaded) return
     apiFetch("/api/tasks/strm/check").then(r => r.json()).then(data => {
       setStrmMissing(data.missing || [])
-    })
+    }).catch(() => undefined)
   }, [loaded])
 
   useEffect(() => {
@@ -112,7 +127,7 @@ export default function StrmTaskPage() {
       if (!data.running) {
         setSingleTaskRunning(null)
       }
-    })
+    }).catch(() => undefined)
   }, [polling])
 
   usePolling(() => setPolling(p => p + 1), 2000, {
@@ -120,10 +135,6 @@ export default function StrmTaskPage() {
     // 原实现首个 tick 在 2s 后；状态首拉由上面的 /api/tasks/strm/status effect 负责
     immediate: false,
   })
-
-  const showMsg = useCallback((type: "success" | "error", text: string) => {
-    toast({ text, variant: type })
-  }, [toast])
 
   const persistConfig = async (nextConfig: ConfigData) => {
     const res = await apiFetch("/api/config", {

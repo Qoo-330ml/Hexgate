@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import {
   CheckCircle2,
   ChevronRight,
@@ -231,20 +231,23 @@ export default function HexPoolPage() {
   const [logs, setLogs] = useState<TransferLog[]>([])
   const [logFilter, setLogFilter] = useState<"" | "assist" | "receive">("")
   const [logsLoading, setLogsLoading] = useState(false)
+  const poolSeqRef = useRef(0)
 
-  const loadStatus = useCallback(async () => {
+  const loadStatus = useCallback(async (syncConfig = true) => {
     try {
       const res = await apiFetch("/api/hexpool/status")
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || "加载状态失败")
       setStatus(data.status)
-      const merged: HexPoolConfig = {
-        ...defaultConfig,
-        ...(data.config || {}),
-        publish_dirs: Array.isArray(data.config?.publish_dirs) ? data.config.publish_dirs : [],
+      if (syncConfig) {
+        const merged: HexPoolConfig = {
+          ...defaultConfig,
+          ...(data.config || {}),
+          publish_dirs: Array.isArray(data.config?.publish_dirs) ? data.config.publish_dirs : [],
+        }
+        setCfg(merged)
+        setPublishDirsText((merged.publish_dirs || []).join("\n"))
       }
-      setCfg(merged)
-      setPublishDirsText((merged.publish_dirs || []).join("\n"))
     } catch (e) {
       showToast("加载 HexPool 状态失败", String(e), "error")
     }
@@ -263,6 +266,7 @@ export default function HexPoolPage() {
   }, [])
 
   const loadPool = useCallback(async () => {
+    const seq = ++poolSeqRef.current
     setPoolLoading(true)
     try {
       const params = new URLSearchParams()
@@ -272,13 +276,15 @@ export default function HexPoolPage() {
       params.set("page_size", "40")
       const res = await apiFetch(`/api/hexpool/browse?${params.toString()}`)
       const data = await res.json()
+      if (seq !== poolSeqRef.current) return
       if (!res.ok) throw new Error(data.error || "检索失败")
       setPoolItems(Array.isArray(data.items) ? data.items : [])
       setPoolTotal(Number(data.total || 0))
     } catch (e) {
+      if (seq !== poolSeqRef.current) return
       showToast("检索资源池失败", String(e), "error")
     } finally {
-      setPoolLoading(false)
+      if (seq === poolSeqRef.current) setPoolLoading(false)
     }
   }, [onlineOnly, poolQuery, poolTMDB, showToast])
 
@@ -317,9 +323,12 @@ export default function HexPoolPage() {
   }, [loadStatus, loadAccounts])
 
   useEffect(() => {
-    if (tab === "pool" && status?.enabled && cfg.pool_url) loadPool()
-    if (tab === "shares") loadShares()
-    if (tab === "logs") loadLogs()
+    if (tab === "pool" && status?.enabled && cfg.pool_url) {
+      const timer = setTimeout(() => { void loadPool() }, 200)
+      return () => clearTimeout(timer)
+    }
+    if (tab === "shares") void loadShares()
+    if (tab === "logs") void loadLogs()
   }, [tab, status?.enabled, cfg.pool_url, loadPool, loadShares, loadLogs])
 
   const handleSaveConfig = async () => {
@@ -534,7 +543,7 @@ export default function HexPoolPage() {
         `扫描 ${data.summary?.scanned ?? 0} 个视频，本地白名单 ${data.summary?.local_enabled ?? 0} 条，上报网关 ${data.summary?.upserted ?? 0} 条${prunePart}`,
         "success"
       )
-      await Promise.all([loadShares(), loadStatus()])
+      await Promise.all([loadShares(), loadStatus(false)])
     } catch (e) {
       showToast("同步共享失败", String(e), "error")
     } finally {
@@ -550,7 +559,7 @@ export default function HexPoolPage() {
         body: JSON.stringify({ enabled }),
       })
       if (!res.ok) throw new Error("更新失败")
-      await Promise.all([loadShares(), loadStatus()])
+      await Promise.all([loadShares(), loadStatus(false)])
     } catch (e) {
       showToast("操作失败", String(e), "error")
     }
@@ -561,7 +570,7 @@ export default function HexPoolPage() {
       const res = await apiFetch(`/api/hexpool/published/${item.id}`, { method: "DELETE" })
       if (!res.ok) throw new Error("下架失败")
       showToast("已从本地白名单与网关下架", item.file_name, "success")
-      await Promise.all([loadShares(), loadStatus()])
+      await Promise.all([loadShares(), loadStatus(false)])
     } catch (e) {
       showToast("下架失败", String(e), "error")
     }
@@ -615,7 +624,7 @@ export default function HexPoolPage() {
             {status?.ws_connected ? <Wifi className="h-3.5 w-3.5" /> : <WifiOff className="h-3.5 w-3.5" />}
             {status?.ws_connected ? "WS 网关在线" : status?.enabled ? "未连接网关" : "未启用"}
           </Badge>
-          <Button variant="outline" size="sm" onClick={loadStatus}>
+          <Button variant="outline" size="sm" onClick={() => void loadStatus(true)}>
             <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
             刷新状态
           </Button>

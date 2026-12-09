@@ -86,7 +86,10 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
     const vals: Record<string, string | number | boolean> = {}
     for (const f of plug?.manifest.config_schema?.fields || []) {
       if (f.key === "base_url") vals[f.key] = inst.base_url || ""
-      else if (f.key === "token") vals[f.key] = ""
+      else if (f.key === "token" || f.key === "password") vals[f.key] = ""
+      else if (f.key === "username") vals[f.key] = inst.username || ""
+      else if (f.key === "root_path") vals[f.key] = inst.root_path || ""
+      else if (f.key === "stream_mode") vals[f.key] = inst.stream_mode || ""
       else if (f.key === "insecure_tls") vals[f.key] = Boolean(inst.insecure_tls)
       else {
         const raw = inst.extra?.[f.key]

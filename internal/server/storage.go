@@ -105,6 +105,7 @@ func listConfiguredStorages(c *gin.Context) {
 		return
 	}
 	type storageSummary struct {
+		ID          string `json:"id"`
 		Name        string `json:"name"`
 		Type        string `json:"type"`
 		Enabled     bool   `json:"enabled"`
@@ -113,16 +114,74 @@ func listConfiguredStorages(c *gin.Context) {
 		StreamMode  string `json:"stream_mode,omitempty"`
 		InsecureTLS bool   `json:"insecure_tls,omitempty"`
 	}
-	items := make([]storageSummary, 0, len(cfg.Storages))
+	items := make([]storageSummary, 0, len(cfg.Plugins.Instances)+len(cfg.Storages)+len(cfg.Cookies.MainCookies))
+	seen := make(map[string]struct{})
+	addItem := func(item storageSummary) {
+		key := strings.ToLower(strings.TrimSpace(item.ID))
+		if key == "" {
+			key = strings.ToLower(strings.TrimSpace(item.Name))
+		}
+		if key == "" {
+			return
+		}
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		if nameKey := strings.ToLower(strings.TrimSpace(item.Name)); nameKey != "" {
+			seen[nameKey] = struct{}{}
+		}
+		items = append(items, item)
+	}
+	for _, inst := range cfg.Plugins.Instances {
+		if inst.NormalizedCategory() != "storage" {
+			continue
+		}
+		id := strings.TrimSpace(inst.ID)
+		name := strings.TrimSpace(inst.Name)
+		if id == "" {
+			id = name
+		}
+		if name == "" {
+			name = id
+		}
+		addItem(storageSummary{
+			ID:          id,
+			Name:        name,
+			Type:        inst.Type,
+			Enabled:     inst.Enabled,
+			BaseURL:     inst.BaseURL,
+			RootPath:    inst.RootPath,
+			StreamMode:  inst.StreamMode,
+			InsecureTLS: inst.InsecureTLS,
+		})
+	}
 	for _, s := range cfg.Storages {
-		items = append(items, storageSummary{
-			Name:        s.Name,
+		name := strings.TrimSpace(s.Name)
+		addItem(storageSummary{
+			ID:          name,
+			Name:        name,
 			Type:        s.Type,
 			Enabled:     s.Enabled,
 			BaseURL:     s.BaseURL,
 			RootPath:    s.RootPath,
 			StreamMode:  s.StreamMode,
 			InsecureTLS: s.InsecureTLS,
+		})
+	}
+	for idx, mc := range cfg.Cookies.MainCookies {
+		if !mc.Enabled || strings.TrimSpace(mc.Cookie) == "" || strings.Contains(mc.Cookie, "请填写") {
+			continue
+		}
+		name := strings.TrimSpace(mc.Name)
+		if name == "" {
+			name = fmt.Sprintf("cookie#%d", idx+1)
+		}
+		addItem(storageSummary{
+			ID:      name,
+			Name:    name,
+			Type:    "115",
+			Enabled: true,
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"storages": items})

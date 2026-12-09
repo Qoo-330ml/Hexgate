@@ -344,9 +344,11 @@ export type PluginInstance = {
   type: string
   enabled: boolean
   base_url?: string
+  root_path?: string
   username?: string
   password?: string
   token?: string
+  stream_mode?: string
   insecure_tls?: boolean
   extra?: Record<string, unknown>
   host_policy?: {

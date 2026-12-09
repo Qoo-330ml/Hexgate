@@ -285,8 +285,9 @@ export default function UserListPage() {
           method: "PUT",
           body: JSON.stringify(payload),
         })
+        const computedExpired = !payload.never_expires && Boolean(payload.expires_at) && new Date(payload.expires_at).getTime() < Date.now()
         setDetailUser(cur =>
-          cur ? { ...cur, expires_at: payload.expires_at || undefined, never_expires: payload.never_expires, is_expired: false } : cur
+          cur ? { ...cur, expires_at: payload.expires_at || undefined, never_expires: payload.never_expires, is_expired: computedExpired } : cur
         )
         if (clear) {
           setDetailExpiry("")
@@ -617,7 +618,9 @@ export default function UserListPage() {
                               `/api/users/emby/groups/${encodeURIComponent(group.id)}/members`,
                               { method: "POST", body: JSON.stringify({ user_id: userID }) },
                               "成员已添加"
-                            )
+                            ).then(() => {
+                              setGroupMember(p => ({ ...p, [group.id]: "" }))
+                            })
                           }
                         }}
                       >
@@ -672,8 +675,8 @@ export default function UserListPage() {
                   播放记录
                 </Button>
               </div>
-              <Badge variant={detailUser.is_disabled ? "destructive" : detailUser.is_expired ? "warning" : "success"}>
-                {detailUser.is_disabled ? "已封号" : detailUser.is_expired ? "已到期" : "正常"}
+              <Badge variant={detailUser.is_disabled ? "destructive" : detailUser.is_expired && !detailUser.never_expires ? "warning" : "success"}>
+                {detailUser.is_disabled ? "已封号" : detailUser.is_expired && !detailUser.never_expires ? "已到期" : "正常"}
               </Badge>
             </div>
 

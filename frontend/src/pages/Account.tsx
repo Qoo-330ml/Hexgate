@@ -10,6 +10,7 @@ import {
   type CookieEntry,
   type PluginInstance,
   getErrorMessage,
+  isStoragePluginInstance,
   mergeDefaults,
   pluginInstancesToStorages,
   updateConfigByPath,
@@ -63,8 +64,15 @@ export default function AccountPage() {
   }, [])
 
   useEffect(() => {
-    apiFetch("/api/config").then(r => r.json()).then(data => {
-      if (data.data) {
+    let active = true
+    apiFetch("/api/config")
+      .then(async r => {
+        const data = await r.json().catch(() => ({}))
+        if (!r.ok || !data?.data) throw new Error(data?.error || "加载存储池配置失败")
+        return data
+      })
+      .then(data => {
+        if (!active) return
         const merged = mergeDefaults(data.data)
         setConfig(merged)
         const cached = loadAccountInfoCache()
@@ -79,11 +87,14 @@ export default function AccountPage() {
           })
         })
         setCookieAccountInfos(visible)
-      }
-      setLoaded(true)
-    })
+        setLoaded(true)
+      })
+      .catch(err => {
+        if (active) showMsg("error", getErrorMessage(err, "加载存储池配置失败"))
+      })
     loadEmbyUsers()
-  }, [loadEmbyUsers])
+    return () => { active = false }
+  }, [loadEmbyUsers, showMsg])
 
   const persistConfig = async (nextConfig: ConfigData) => {
     const res = await apiFetch("/api/config", {
@@ -146,10 +157,12 @@ export default function AccountPage() {
 
   const handleCookieReady = async (target: CookieTarget, cookie: string, appName: string, accountName?: string) => {
     const { type, index } = target
-    const nextConfig = structuredClone(config)
-    const entry = nextConfig.cookies[type][index]
-    entry.cookie = cookie
-    entry.name = formatScannedCookieName(accountName, appName) || appName
+    const initialEntry = config.cookies[type][index]
+    const provisionalEntry: CookieEntry = {
+      ...(initialEntry || defaultCookieEntry),
+      cookie,
+      name: formatScannedCookieName(accountName, appName) || appName,
+    }
     const cacheKey = getCookieInfoKey(type, index)
     setCookieAccountInfos(prev => {
       const next = { ...prev }
@@ -157,12 +170,15 @@ export default function AccountPage() {
       saveAccountInfoCache(next)
       return next
     })
-    const info = await fetchCookieAccountInfo(type, index, true, cookie, entry)
-    const scannedName = formatScannedCookieName(info?.user_name || accountName, appName)
-    if (scannedName) {
-      entry.name = scannedName
-    }
-    setConfig(nextConfig)
+    const info = await fetchCookieAccountInfo(type, index, true, cookie, provisionalEntry)
+    const scannedName = formatScannedCookieName(info?.user_name || accountName, appName) || provisionalEntry.name
+    setConfig(prev => {
+      if (index < 0 || index >= prev.cookies[type].length) return prev
+      const next = structuredClone(prev)
+      next.cookies[type][index].cookie = cookie
+      next.cookies[type][index].name = scannedName
+      return next
+    })
     showMsg("success", "Cookie 扫码登录成功，已加入自动保存队列")
   }
 
@@ -260,15 +276,19 @@ export default function AccountPage() {
     })
   }, [])
 
-  const updatePluginInstances = useCallback((nextInstances: PluginInstance[]) => {
-    setConfig(prev => ({
-      ...prev,
-      plugins: {
-        ...prev.plugins,
-        instances: nextInstances,
-      },
-      storages: pluginInstancesToStorages(nextInstances),
-    }))
+  const updatePluginInstances = useCallback((nextStorageInstances: PluginInstance[]) => {
+    setConfig(prev => {
+      const preservedOther = (prev.plugins?.instances ?? []).filter(inst => !isStoragePluginInstance(inst))
+      const merged = [...preservedOther, ...nextStorageInstances]
+      return {
+        ...prev,
+        plugins: {
+          ...prev.plugins,
+          instances: merged,
+        },
+        storages: pluginInstancesToStorages(merged),
+      }
+    })
   }, [])
 
   const renderCookieEntry = (type: CookieType, entry: CookieEntry, index: number) => {
@@ -305,7 +325,8 @@ export default function AccountPage() {
 
   const mainCount = config.cookies.main_cookies.filter(c => c.enabled && c.cookie).length
   const guestCount = config.cookies.guest_cookies.filter(c => c.enabled && c.cookie).length
-  const pluginCount = (config.plugins?.instances ?? []).filter(inst => {
+  const storagePluginInstances = (config.plugins?.instances ?? []).filter(isStoragePluginInstance)
+  const pluginCount = storagePluginInstances.filter(inst => {
     if (!inst.enabled || !inst.name.trim()) return false
     if (inst.type === "webdav" || inst.type === "openlist") return Boolean(inst.base_url?.trim())
     return true
@@ -382,7 +403,7 @@ export default function AccountPage() {
           </>
         ) : (
           <StoragePoolSection
-            instances={config.plugins.instances}
+            instances={storagePluginInstances}
             embyUsers={embyUsers}
             onChange={updatePluginInstances}
             onNotify={showMsg}

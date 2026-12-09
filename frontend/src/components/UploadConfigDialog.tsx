@@ -16,7 +16,7 @@ import {
   DialogDescription,
   DialogFooter,
 } from "@/components/ui/dialog"
-import { type ConfigData, type ConfigValue, defaultConfig, getErrorMessage, hasActiveCloudStorage, listCloudDriverOptions, mergeDefaults, updateConfigByPath } from "@/lib/config"
+import { type ConfigData, type ConfigValue, defaultConfig, getErrorMessage, hasActiveCloudStorage, isStoragePluginInstance, listCloudDriverOptions, mergeDefaults, updateConfigByPath } from "@/lib/config"
 import RemoteFolderPicker from "@/components/RemoteFolderPicker"
 import { useAutoSave } from "@/lib/autoSave"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
@@ -75,6 +75,7 @@ export default function UploadConfigDialog({ open, onOpenChange, onSaved }: Uplo
   const [config, setConfig] = useState<ConfigData>(defaultConfig)
   const [message, setMessage] = useState<{ type: "success" | "error"; text: string } | null>(null)
   const [loaded, setLoaded] = useState(false)
+  const [seedTick, setSeedTick] = useState(0)
   const folderBrowseDisabledReason = hasActiveCloudStorage(config) ? "" : "未配置可用的 115 Cookie 或 WebDAV / OpenList 云存储，无法浏览云端目录；你仍可手动输入路径。"
   const driverOptions = listCloudDriverOptions(config)
   const customStorageNames = new Set([
@@ -82,26 +83,40 @@ export default function UploadConfigDialog({ open, onOpenChange, onSaved }: Uplo
       .map(s => s.name?.trim())
       .filter((name): name is string => Boolean(name)),
     ...(config.plugins?.instances ?? [])
-      .filter(inst => inst.type !== "115")
+      .filter(inst => isStoragePluginInstance(inst) && inst.type !== "115")
       .map(inst => inst.name?.trim())
       .filter((name): name is string => Boolean(name)),
   ])
-
-  useEffect(() => {
-    if (open && !loaded) {
-      apiFetch("/api/config").then(r => r.json()).then(data => {
-        if (data.data) {
-          setConfig(mergeDefaults(data.data))
-        }
-        setLoaded(true)
-      })
-    }
-  }, [open, loaded])
 
   const showMsg = useCallback((type: "success" | "error", text: string) => {
     setMessage({ type, text })
     setTimeout(() => setMessage(null), 5000)
   }, [])
+
+  useEffect(() => {
+    if (!open) {
+      setLoaded(false)
+      return
+    }
+    let active = true
+    setLoaded(false)
+    apiFetch("/api/config")
+      .then(async r => {
+        const data = await r.json().catch(() => ({}))
+        if (!r.ok || !data?.data) throw new Error(data?.error || "加载上传配置失败")
+        return data
+      })
+      .then(data => {
+        if (!active) return
+        setConfig(mergeDefaults(data.data))
+        setSeedTick(t => t + 1)
+        setLoaded(true)
+      })
+      .catch(err => {
+        if (active) showMsg("error", getErrorMessage(err, "加载上传配置失败"))
+      })
+    return () => { active = false }
+  }, [open, showMsg])
 
   const persistConfig = async (nextConfig: ConfigData) => {
     const res = await apiFetch("/api/config", {
@@ -116,6 +131,7 @@ export default function UploadConfigDialog({ open, onOpenChange, onSaved }: Uplo
 
   const autoSaveStatus = useAutoSave(config, persistConfig, {
     enabled: open && loaded,
+    resetKey: seedTick,
     onError: err => showMsg("error", getErrorMessage(err)),
   })
 
