@@ -1,6 +1,7 @@
 package plugins
 
 import (
+	"context"
 	"net/http"
 	neturl "net/url"
 	"strings"
@@ -52,6 +53,33 @@ func (r *Redir302) findStorageEntry(name string) *driverEntry {
 		}
 	}
 	return nil
+}
+
+func hasNonUAStreamHeaders(hdr http.Header) bool {
+	for k := range hdr {
+		if !strings.EqualFold(k, "User-Agent") {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Redir302) resolveStoragePlaybackStream(ctx context.Context, storageName, filePath, clientIP, userAgent string) (directURL, fileName, trace, storageType, resolvedName string) {
+	entry := r.findStorageEntry(storageName)
+	if entry == nil || entry.dualDriver == nil {
+		return "", "", "storage_missing", "", ""
+	}
+	res, err := entry.dualDriver.ResolveStream(ctx, filePath, userAgent)
+	storageType = string(entry.dualDriver.Kind())
+	if err != nil || res == nil || strings.TrimSpace(res.URL) == "" {
+		return "", "", "storage_resolve_failed", storageType, entry.name
+	}
+	sourceKey := playbackSourceKey(storageName + ":" + filePath)
+	r.markPlaybackLease(entry.name, sourceKey, clientIP, userAgent)
+	if res.Mode == vfs.StreamModeRedirect && !hasNonUAStreamHeaders(res.Header) {
+		return res.URL, res.FileName, storageType, storageType, entry.name
+	}
+	return "", res.FileName, "storage_proxy", storageType, entry.name
 }
 
 func (r *Redir302) serveStorageStream(w http.ResponseWriter, req *http.Request, next caddyhttp.Handler, storageName, filePath, clientIP, userAgent string) error {

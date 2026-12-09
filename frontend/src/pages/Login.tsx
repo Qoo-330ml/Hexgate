@@ -66,7 +66,7 @@ export default function LoginPage() {
             </span>
           </div>
           <p className="mt-2 text-xs text-muted-foreground">
-            115 网盘 · Emby 302 播放与媒体管理控制台
+            多网盘存储 · Emby 302 播放与媒体管理控制台
           </p>
         </div>
 

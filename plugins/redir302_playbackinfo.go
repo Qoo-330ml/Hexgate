@@ -137,7 +137,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 								zap.String("trace", trace),
 								zap.Bool("pipelined", usedPipeline))
 						}
-					} else if r.PlaybackPreheat && !usedPipeline {
+					} else if r.PlaybackPreheat && !usedPipeline && trace != "storage_proxy" {
 						r.prewarmEmbyRedirectURL(itemID, source115, selected, clientIP, userAgent, personalGuest)
 					}
 				}
@@ -197,6 +197,34 @@ func (r *Redir302) prewarmEmbyRedirectURL(itemID string, source115 string, selec
 }
 
 func (r *Redir302) runPrewarmEmbyRedirectURL(ctx context.Context, itemID string, source115 string, selected *driverEntry, clientIP string, userAgent string, personalGuest *guestEntry) {
+	if storageName, storagePath, ok := embyStorageFromCacheValue(source115); ok {
+		directURL, _, trace, storageType, resolvedName := r.resolveStoragePlaybackStream(ctx, storageName, storagePath, clientIP, userAgent)
+		if trace == "storage_missing" || trace == "storage_resolve_failed" {
+			if r.logger != nil {
+				r.logger.Warn("prewarm Emby storage failed",
+					zap.String("item_id", itemID),
+					zap.String("storage", storageName),
+					zap.String("path", storagePath),
+					zap.String("trace", trace))
+			}
+			return
+		}
+		if resolvedName == "" {
+			resolvedName = storageName
+		}
+		r.logPlaybackEvent("Emby prepare", source115, clientIP, resolvedName, storageType, resolvedName)
+		if r.logger != nil {
+			r.logger.Info("prewarm Emby storage",
+				zap.String("item_id", itemID),
+				zap.String("storage", storageName),
+				zap.String("path", storagePath),
+				zap.String("trace", trace),
+				zap.Bool("direct_url", directURL != ""),
+				zap.String("driver_type", storageType))
+		}
+		return
+	}
+
 	driverName := entryName(selected)
 	if r.shouldUseInstantTransfer() && selected != nil {
 		targetGuests := r.instantTransferTargetGuests(personalGuest)
@@ -250,6 +278,10 @@ func (r *Redir302) runPrewarmEmbyRedirectURL(ctx context.Context, itemID string,
 }
 
 func (r *Redir302) resolvePlaybackInfoDirectURL(ctx context.Context, source115 string, selected *driverEntry, clientIP string, userAgent string, preferredGuest *guestEntry, forceRefresh bool) (string, string, string) {
+	if storageName, storagePath, ok := embyStorageFromCacheValue(source115); ok {
+		directURL, fileName, trace, _, _ := r.resolveStoragePlaybackStream(ctx, storageName, storagePath, clientIP, userAgent)
+		return directURL, fileName, trace
+	}
 	sourceKey := playbackSourceKey(source115)
 	if r.shouldUseInstantTransfer() && selected != nil {
 		targetGuests := r.instantTransferTargetGuests(preferredGuest)

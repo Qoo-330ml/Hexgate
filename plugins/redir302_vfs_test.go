@@ -1,6 +1,7 @@
 package plugins
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -151,5 +152,112 @@ func TestRedir302ServeStorageOpenListRedirectsCleanly(t *testing.T) {
 	}
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "https://cdn.example.com/signed/Movie.mkv" {
 		t.Fatalf("expected 302 to OpenList raw_url, got code=%d location=%q", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
+func TestResolvePlaybackInfoDirectURLAndPrewarmForStorage(t *testing.T) {
+	openHits := 0
+	openSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		openHits++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 200,
+			"data": map[string]any{
+				"name":    "Movie.mkv",
+				"size":    4096,
+				"is_dir":  false,
+				"raw_url": "https://cdn.example.com/signed/Movie.mkv",
+			},
+		})
+	}))
+	defer openSrv.Close()
+
+	openDD, err := dualdriver.NewStorageDualDriver(gcfg.StorageEntry{
+		Name:    "quark-ol",
+		Type:    "openlist",
+		Enabled: true,
+		BaseURL: openSrv.URL,
+		Token:   "tok",
+	})
+	if err != nil {
+		t.Fatalf("NewStorageDualDriver(openlist) failed: %v", err)
+	}
+
+	davSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PROPFIND" {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/Show.mkv</D:href>
+    <D:propstat><D:prop><D:getcontentlength>10</D:getcontentlength><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+</D:multistatus>`)
+			return
+		}
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
+	defer davSrv.Close()
+
+	davDD, err := dualdriver.NewStorageDualDriver(gcfg.StorageEntry{
+		Name:     "dav-cloud",
+		Type:     "webdav",
+		Enabled:  true,
+		BaseURL:  davSrv.URL + "/dav",
+		Username: "alice",
+		Password: "secret",
+	})
+	if err != nil {
+		t.Fatalf("NewStorageDualDriver(webdav) failed: %v", err)
+	}
+
+	r := &Redir302{
+		logger:           zap.NewNop(),
+		StandardSTRMHost: "127.0.0.1:2083",
+		storageEntries: []*driverEntry{
+			{dualDriver: openDD, name: "quark-ol", configName: "quark-ol"},
+			{dualDriver: davDD, name: "dav-cloud", configName: "dav-cloud"},
+		},
+	}
+
+	directURL, fileName, trace := r.resolvePlaybackInfoDirectURL(
+		context.Background(),
+		embyStorageCacheValue("quark-ol", "/Movie.mkv"),
+		nil,
+		"127.0.0.1",
+		"Infuse/8",
+		nil,
+		false,
+	)
+	if directURL != "https://cdn.example.com/signed/Movie.mkv" || fileName != "Movie.mkv" || trace != "openlist" {
+		t.Fatalf("unexpected openlist direct URL result: url=%q file=%q trace=%q", directURL, fileName, trace)
+	}
+
+	proxyURL, proxyFile, proxyTrace := r.resolvePlaybackInfoDirectURL(
+		context.Background(),
+		embyStorageCacheValue("dav-cloud", "/Show.mkv"),
+		nil,
+		"127.0.0.1",
+		"Infuse/8",
+		nil,
+		false,
+	)
+	if proxyURL != "" || proxyFile != "Show.mkv" || proxyTrace != "storage_proxy" {
+		t.Fatalf("expected webdav proxy mode to preserve STRM URL, got url=%q file=%q trace=%q", proxyURL, proxyFile, proxyTrace)
+	}
+
+	beforeHits := openHits
+	r.runPrewarmEmbyRedirectURL(
+		context.Background(),
+		"item-openlist-1",
+		embyStorageCacheValue("quark-ol", "/Movie.mkv"),
+		nil,
+		"127.0.0.1",
+		"Infuse/8",
+		nil,
+	)
+	if openHits != beforeHits+1 {
+		t.Fatalf("expected prewarm to hit OpenList storage directly once, delta=%d", openHits-beforeHits)
 	}
 }

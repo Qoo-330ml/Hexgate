@@ -94,7 +94,12 @@ func cdnsourceFromSTRMFile(path string, cfg *gcfg.Config) string {
 		// 只接受单行 STRM，多行内容不是标准 Hexgate 输出。
 		return ""
 	}
-	return extractServer115SourceFromString(content, standardSTRMHostForServer(cfg.System.Host))
+	source := extractServer115SourceFromString(content, standardSTRMHostForServer(cfg.System.Host))
+	if _, _, isStorage := embyServerStorageFromCacheValue(source); isStorage {
+		// WebDAV / OpenList 不走 115 CDN 直链缓存，跳过缓存失效请求。
+		return ""
+	}
+	return source
 }
 
 // claimCDNSelfHeal 对同一源做节流，返回 true 表示本次可以执行失效。

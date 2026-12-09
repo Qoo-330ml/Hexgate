@@ -710,7 +710,7 @@ function ConfigContent() {
               </label>
               <label className="flex items-center gap-2 text-sm">
                 <Switch checked={config.emby.delete_remote_115_enabled} onCheckedChange={v => updateConfig(["emby", "delete_remote_115_enabled"], v)} />
-                同步删除 115 源文件
+                同步删除远端网盘源文件
               </label>
               <label className="flex items-center gap-2 text-sm">
                 <Switch checked={config.emby.event_notify_enabled} onCheckedChange={v => updateConfig(["emby", "event_notify_enabled"], v)} />

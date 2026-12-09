@@ -12,7 +12,7 @@ export default function AboutPage() {
           </div>
           <div>
             <h1 className="text-lg font-semibold tracking-tight text-foreground">关于 Hexgate</h1>
-            <p className="mt-0.5 text-xs text-muted-foreground">115 网盘 → Emby 302 播放与媒体管理平台</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">多网盘存储 → Emby 302 播放与媒体管理平台</p>
           </div>
         </div>
         <Badge variant="outline" className="px-2.5 py-1 font-mono text-xs">

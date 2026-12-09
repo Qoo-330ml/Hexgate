@@ -302,7 +302,7 @@ export default function DashboardPage() {
         <div>
           <h1 className="text-lg font-semibold tracking-tight text-foreground">控制台总览</h1>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            115 双驱动直连播放与 Emby 媒体管线实时状态
+            多存储直连播放与 Emby 媒体管线实时状态
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -388,7 +388,7 @@ export default function DashboardPage() {
                       <th className="px-4 py-2 font-medium">用户 / 设备</th>
                       <th className="px-3 py-2 font-medium">播放内容</th>
                       <th className="w-28 px-3 py-2 font-medium">进度</th>
-                      <th className="px-3 py-2 font-medium">115 驱动</th>
+                      <th className="px-3 py-2 font-medium">存储 / 驱动</th>
                       <th className="px-4 py-2 font-medium">IP / 归属地</th>
                     </tr>
                   </thead>

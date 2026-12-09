@@ -56,7 +56,7 @@ func cleanupGeneratedStrm(outputRoot string, expectedPaths []string, excludedRoo
 	}
 	if existingCount > 0 && len(expected)*100 < existingCount*minStrmCleanupCoveragePercent {
 		return 0, fmt.Errorf(
-			"%w: 115 返回 %d 个预期 STRM，但输出目录已有 %d 个（低于 %d%% 覆盖率）",
+			"%w: 远端存储返回 %d 个预期 STRM，但输出目录已有 %d 个（低于 %d%% 覆盖率）",
 			errUnsafeStrmCleanup,
 			len(expected),
 			existingCount,

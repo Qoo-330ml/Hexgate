@@ -19,6 +19,38 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 )
 
+type configuredAccountInfo struct {
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+	Type    string `json:"type"`
+}
+
+func buildConfiguredAccounts(cfg *gcfg.Config) []configuredAccountInfo {
+	if cfg == nil {
+		return nil
+	}
+	var accounts []configuredAccountInfo
+	for _, c := range cfg.ActiveCookies() {
+		accounts = append(accounts, configuredAccountInfo{
+			Name:    c.Name,
+			Enabled: c.Enabled,
+			Type:    "cookie",
+		})
+	}
+	for _, s := range cfg.ActiveStorages() {
+		storageType := strings.ToLower(strings.TrimSpace(s.Type))
+		if storageType == "" {
+			storageType = "storage"
+		}
+		accounts = append(accounts, configuredAccountInfo{
+			Name:    s.Name,
+			Enabled: s.Enabled,
+			Type:    storageType,
+		})
+	}
+	return accounts
+}
+
 func getAccounts(c *gin.Context) {
 	cfg, err := gcfg.Load(configPath)
 	if err != nil {
@@ -26,18 +58,7 @@ func getAccounts(c *gin.Context) {
 		return
 	}
 
-	type AccountInfo struct {
-		Name    string `json:"name"`
-		Enabled bool   `json:"enabled"`
-		Type    string `json:"type"`
-	}
-
-	var accounts []AccountInfo
-	for _, c := range cfg.ActiveCookies() {
-		accounts = append(accounts, AccountInfo{Name: c.Name, Enabled: c.Enabled, Type: "cookie"})
-	}
-
-	c.JSON(http.StatusOK, gin.H{"accounts": accounts})
+	c.JSON(http.StatusOK, gin.H{"accounts": buildConfiguredAccounts(cfg)})
 }
 
 func getStatus(c *gin.Context) {

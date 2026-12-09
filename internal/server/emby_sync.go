@@ -658,23 +658,61 @@ func extractServer115SourceFromString(raw, standardHost string) string {
 	if standardHost == "" || !strings.EqualFold(u.Host, standardHost) {
 		return ""
 	}
-	if path := u.Query().Get("path"); path != "" {
+	q := u.Query()
+	if storage := strings.TrimSpace(q.Get("storage")); storage != "" {
+		if path := strings.TrimSpace(q.Get("path")); path != "" {
+			return embyServerStorageCacheValue(storage, path)
+		}
+	}
+	if path := q.Get("path"); path != "" {
 		return path
 	}
-	if pickCode := strings.TrimSpace(u.Query().Get("pickcode")); pickCode != "" {
+	if pickCode := strings.TrimSpace(q.Get("pickcode")); pickCode != "" {
 		return "pickcode:" + pickCode
 	}
 	return ""
 }
 
-func requestCaddyPreheat(ctx context.Context, cfg *gcfg.Config, source, userID string) error {
+const embyServerStorageCachePrefix = "storage:"
+
+func embyServerStorageCacheValue(storageName, storagePath string) string {
+	name := strings.TrimSpace(storageName)
+	path := strings.TrimSpace(storagePath)
+	if name == "" || path == "" {
+		return ""
+	}
+	return embyServerStorageCachePrefix + url.QueryEscape(name) + "\x00" + path
+}
+
+func embyServerStorageFromCacheValue(value string) (storageName, storagePath string, ok bool) {
+	rest, matched := strings.CutPrefix(value, embyServerStorageCachePrefix)
+	if !matched {
+		return "", "", false
+	}
+	encodedName, path, found := strings.Cut(rest, "\x00")
+	if !found || encodedName == "" || path == "" {
+		return "", "", false
+	}
+	name, err := url.QueryUnescape(encodedName)
+	if err != nil || strings.TrimSpace(name) == "" {
+		return "", "", false
+	}
+	return name, path, true
+}
+
+func buildCaddyPreheatURL(cfg *gcfg.Config, source, userID string) (url.URL, string, bool, error) {
 	host := standardSTRMHostForServer(cfg.System.Host)
 	if host == "" {
-		return fmt.Errorf("system.host is empty")
+		return url.URL{}, "", false, fmt.Errorf("system.host is empty")
 	}
 	u := url.URL{Scheme: "http", Host: "127.0.0.1:2083", Path: "/strm/api/302"}
 	q := u.Query()
-	if strings.HasPrefix(source, "pickcode:") {
+	isStorage := false
+	if storageName, storagePath, ok := embyServerStorageFromCacheValue(source); ok {
+		q.Set("storage", storageName)
+		q.Set("path", storagePath)
+		isStorage = true
+	} else if strings.HasPrefix(source, "pickcode:") {
 		q.Set("pickcode", strings.TrimPrefix(source, "pickcode:"))
 	} else {
 		q.Set("path", source)
@@ -683,6 +721,14 @@ func requestCaddyPreheat(ctx context.Context, cfg *gcfg.Config, source, userID s
 		q.Set("UserId", userID)
 	}
 	u.RawQuery = q.Encode()
+	return u, host, isStorage, nil
+}
+
+func requestCaddyPreheat(ctx context.Context, cfg *gcfg.Config, source, userID string) error {
+	u, host, isStorage, err := buildCaddyPreheatURL(cfg, source, userID)
+	if err != nil {
+		return err
+	}
 	client := &http.Client{
 		Timeout: 20 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -694,11 +740,20 @@ func requestCaddyPreheat(ctx context.Context, cfg *gcfg.Config, source, userID s
 		return err
 	}
 	req.Host = host
+	if isStorage {
+		req.Header.Set("Range", "bytes=0-0")
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	if isStorage {
+		if resp.StatusCode != http.StatusFound && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+			return fmt.Errorf("Caddy preheat HTTP %d", resp.StatusCode)
+		}
+		return nil
+	}
 	if resp.StatusCode != http.StatusFound {
 		return fmt.Errorf("Caddy preheat HTTP %d", resp.StatusCode)
 	}
@@ -1781,7 +1836,7 @@ type embyDeleteResult struct {
 func handleEmbyDeletedPath(ctx context.Context, cfg *gcfg.Config, hexgatePath string) (embyDeleteResult, error) {
 	result := embyDeleteResult{HexgatePath: hexgatePath}
 	if strings.EqualFold(filepath.Ext(hexgatePath), ".strm") {
-		remotePath, _ := remotePathFromStrmFile(hexgatePath)
+		storageName, remotePath, _ := remoteSourceFromStrmFile(hexgatePath)
 		result.Remote115Path = remotePath
 		if err := os.Remove(hexgatePath); err == nil || os.IsNotExist(err) {
 			result.LocalDeleted = true
@@ -1789,63 +1844,69 @@ func handleEmbyDeletedPath(ctx context.Context, cfg *gcfg.Config, hexgatePath st
 			return result, fmt.Errorf("删除本地 STRM 失败: %w", err)
 		}
 		if cfg.Emby.DeleteRemote115Enabled && remotePath != "" {
-			if cfg.Emby.DelayedDeleteEnabled {
-				task := findStrmTaskForLocalPath(cfg, hexgatePath)
-				driverName := ""
-				if task != nil {
+			driverName := storageName
+			if driverName == "" {
+				if task := findStrmTaskForLocalPath(cfg, hexgatePath); task != nil {
 					driverName = task.DriverName
 				}
+			}
+			if cfg.Emby.DelayedDeleteEnabled {
 				drv, err := buildDeleteDualDriver(cfg, driverName)
 				if err != nil {
 					return result, err
 				}
 				file, err := drv.GetFileByPath(ctx, remotePath)
 				if err != nil {
-					return result, fmt.Errorf("定位 115 文件失败: %w", err)
+					return result, fmt.Errorf("定位远端文件失败: %w", err)
 				}
 				if _, err := enqueuePendingRemoteDeletion(ctx, cfg, "emby_sync", driverName, file.ID, remotePath, hexgatePath, file.Size, "Emby 删除联动（延迟回收保护）"); err != nil {
 					return result, err
 				}
 				result.RemoteQueued = true
-				store.LogSystem("info", "emby", fmt.Sprintf("Emby 删除已入延迟回收队列 | STRM=%s | 115=%s | file_id=%s", hexgatePath, remotePath, file.ID))
+				if store != nil {
+					store.LogSystem("info", "emby", fmt.Sprintf("Emby 删除已入延迟回收队列 | STRM=%s | 驱动=%s | 路径=%s | file_id=%s", hexgatePath, firstNonEmpty(driverName, "default"), remotePath, file.ID))
+				}
 				return result, nil
 			}
-			if err := deleteRemote115Path(ctx, cfg, hexgatePath, remotePath); err != nil {
+			if err := deleteRemote115Path(ctx, cfg, driverName, remotePath); err != nil {
 				return result, err
 			}
 			result.RemoteDeleted = true
 		}
-		store.LogSystem("success", "emby", fmt.Sprintf("Emby 删除同步完成 | STRM=%s | 115=%s | 删除115=%t", hexgatePath, remotePath, result.RemoteDeleted))
+		if store != nil {
+			store.LogSystem("success", "emby", fmt.Sprintf("Emby 删除同步完成 | STRM=%s | 路径=%s | 删除远端=%t", hexgatePath, remotePath, result.RemoteDeleted))
+		}
 	}
 	return result, nil
 }
 
-func remotePathFromStrmFile(path string) (string, error) {
+func remoteSourceFromStrmFile(path string) (string, string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	raw := strings.TrimSpace(string(data))
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	return strings.TrimLeft(u.Query().Get("path"), "/"), nil
+	q := u.Query()
+	return strings.TrimSpace(q.Get("storage")), strings.TrimLeft(q.Get("path"), "/"), nil
 }
 
-func deleteRemote115Path(ctx context.Context, cfg *gcfg.Config, strmPath, remotePath string) error {
-	task := findStrmTaskForLocalPath(cfg, strmPath)
-	driverName := ""
-	if task != nil {
-		driverName = task.DriverName
-	}
+func remotePathFromStrmFile(path string) (string, error) {
+	_, remotePath, err := remoteSourceFromStrmFile(path)
+	return remotePath, err
+}
+
+func deleteRemote115Path(ctx context.Context, cfg *gcfg.Config, driverName, remotePath string) error {
 	drv, err := buildDeleteDualDriver(cfg, driverName)
 	if err != nil {
 		return err
 	}
 	file, err := drv.GetFileByPath(ctx, remotePath)
 	if err != nil {
-		return fmt.Errorf("定位 115 文件失败: %w", err)
+		return fmt.Errorf("定位远端文件失败: %w", err)
 	}
 	return drv.Delete(ctx, file.ID)
 }
@@ -1864,22 +1925,49 @@ func findStrmTaskForLocalPath(cfg *gcfg.Config, localPath string) *gcfg.StrmTask
 }
 
 func buildDeleteDualDriver(cfg *gcfg.Config, driverName string) (*dualdriver.DualDriver, error) {
-	ref := cfg.FindDualDriverByName(driverName)
-	if ref == nil {
-		return nil, fmt.Errorf("没有配置有效的驱动")
+	if cfg == nil {
+		return nil, fmt.Errorf("配置不能为空")
 	}
-	var cookieDrv *driver115.Driver115
-	if ref.Cookie != nil {
+	trimmed := strings.TrimSpace(driverName)
+	if trimmed != "" {
+		if storage := cfg.FindStorageByName(trimmed); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), trimmed) {
+			dd, err := dualdriver.NewStorageDualDriver(*storage)
+			if err != nil {
+				return nil, fmt.Errorf("初始化存储驱动失败 [%s]: %w", trimmed, err)
+			}
+			if err := dd.LoginCheck(); err != nil {
+				return nil, fmt.Errorf("网盘连接检查失败 [%s]: %w", trimmed, err)
+			}
+			return dd, nil
+		}
+	}
+
+	ref := cfg.FindDualDriverByName(trimmed)
+	if ref != nil && ref.Cookie != nil {
 		d := &driver115.Driver115{}
 		d.SetAccountName(ref.Cookie.Name)
 		d.FromJSON([]byte(`{"cookie":"` + ref.Cookie.Cookie + `"}`))
 		if err := d.LoginCheck(); err != nil {
 			return nil, fmt.Errorf("Cookie 登录失败: %w", err)
 		}
-		cookieDrv = d
+		return dualdriver.NewDualDriver(d), nil
 	}
-	if cookieDrv == nil {
-		return nil, fmt.Errorf("没有配置有效的 Cookie 驱动")
+
+	if trimmed == "" {
+		if storage := cfg.FindStorageByName(""); storage != nil {
+			dd, err := dualdriver.NewStorageDualDriver(*storage)
+			if err != nil {
+				return nil, fmt.Errorf("初始化默认存储驱动失败 [%s]: %w", storage.Name, err)
+			}
+			if err := dd.LoginCheck(); err != nil {
+				return nil, fmt.Errorf("默认网盘连接检查失败 [%s]: %w", storage.Name, err)
+			}
+			return dd, nil
+		}
 	}
-	return dualdriver.NewDualDriver(cookieDrv), nil
+
+	if trimmed != "" {
+		return nil, fmt.Errorf("指定的网盘驱动不可用: %s", trimmed)
+	}
+	return nil, fmt.Errorf("没有配置有效的网盘驱动")
 }

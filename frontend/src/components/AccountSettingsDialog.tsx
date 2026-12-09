@@ -310,7 +310,7 @@ export default function AccountSettingsDialog({
                 <div className="flex items-center justify-between border-b border-border pb-3">
                   <div>
                     <div className="text-sm font-semibold text-foreground">Hexgate</div>
-                    <div className="text-xs text-muted-foreground">115 网盘 → Emby 302 播放与媒体管理平台</div>
+                    <div className="text-xs text-muted-foreground">多网盘存储 → Emby 302 播放与媒体管理平台</div>
                   </div>
                   <span className="rounded border border-border bg-muted px-2 py-0.5 font-mono text-xs text-foreground">
                     v{CURRENT_VERSION}
