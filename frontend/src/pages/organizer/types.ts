@@ -9,6 +9,7 @@ export interface OrganizerTask {
   enabled: boolean
   task_type: string
   local_mode: string
+  driver_name?: string
   metadata: LocalMetadataConfig
   source_path: string
   movie_dest_path: string
@@ -95,6 +96,12 @@ export interface OrganizerConfig {
       cookie: string
     }>
   }
+  storages?: Array<{
+    name: string
+    type: "webdav" | "openlist"
+    enabled: boolean
+    base_url: string
+  }>
   system?: {
     public_host?: string
     webhook_api_key?: string

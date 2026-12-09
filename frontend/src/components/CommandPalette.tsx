@@ -54,7 +54,7 @@ export default function CommandPalette({ open, onOpenChange, onOpenSettings }: C
     return [
       { id: "nav-home", label: "控制台首页", group: "导航", icon: LayoutDashboard, keywords: "dashboard overview", run: go("/") },
       { id: "nav-monitor", label: "Emby 播放监控", group: "导航", icon: Activity, keywords: "monitor risk emby", run: go("/monitor") },
-      { id: "nav-account", label: "115 号池管理", group: "导航", icon: HardDrive, keywords: "115 cookie open pool", run: go("/account") },
+      { id: "nav-account", label: "存储池管理", group: "导航", icon: HardDrive, keywords: "storage webdav openlist alist 115 cookie open pool", run: go("/account") },
       { id: "nav-strm", label: "STRM 任务", group: "导航", icon: Play, keywords: "strm task", run: go("/playback/strm") },
       { id: "nav-organizer", label: "识别整理", group: "导航", icon: FolderSync, keywords: "organizer tmdb rename", run: go("/files/organizer") },
       { id: "nav-files", label: "文件管理", group: "导航", icon: FolderOpen, keywords: "files cloud local", run: go("/files") },

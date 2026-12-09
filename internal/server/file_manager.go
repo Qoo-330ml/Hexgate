@@ -128,15 +128,19 @@ func getFileManagerRoots(c *gin.Context) {
 	for _, account := range managed115Accounts(cfg) {
 		accounts = append(accounts, gin.H{"id": account.ID, "name": account.Name, "role": account.Role})
 	}
-	c.JSON(http.StatusOK, gin.H{"local_roots": localRoots, "accounts_115": accounts})
+	c.JSON(http.StatusOK, gin.H{
+		"local_roots":    localRoots,
+		"accounts_115":   accounts,
+		"cloud_storages": managedCloudStorages(cfg),
+	})
 }
 
 func listManagedFiles(c *gin.Context) {
 	source := c.Param("source")
-	switch source {
-	case "local":
+	switch {
+	case isLocalManagedSource(source):
 		listLocalManagedFiles(c)
-	case "115":
+	case isValidManagedSource(source):
 		list115ManagedFiles(c)
 	default:
 		c.JSON(http.StatusBadRequest, gin.H{"error": "未知的文件来源"})
@@ -165,37 +169,27 @@ func listLocalManagedFiles(c *gin.Context) {
 }
 
 func list115ManagedFiles(c *gin.Context) {
-	cfg, err := gcfg.Load(configPath)
+	remote, err := resolveManagedCloudDriver(c.Query("driver_name"))
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	account := findManaged115Account(cfg, c.Query("driver_name"))
-	if account == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "没有可用的 115 Cookie 账号"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	currentPath := clean115ManagedPath(c.Query("path"))
 	query := strings.TrimSpace(c.Query("query"))
 	refresh := c.Query("refresh") == "1" || strings.EqualFold(c.Query("refresh"), "true")
 	if !refresh {
-		if files, updatedAt, ok := loadManaged115FileCache(account.ID, currentPath, query); ok {
-			c.JSON(http.StatusOK, gin.H{"files": files, "cached": true, "updated_at": updatedAt})
+		if files, updatedAt, ok := loadManaged115FileCache(remote.CacheKey, currentPath, query); ok {
+			c.JSON(http.StatusOK, gin.H{"files": files, "cached": true, "updated_at": updatedAt, "storage_type": remote.Type})
 			return
 		}
 	}
 
-	drv, _, err := managed115Driver(c.Query("driver_name"))
+	current, err := resolveManagedCloudFolderForList(c.Request.Context(), remote.Driver, remote.CacheKey, currentPath)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	current, err := resolve115ManagedFolderForList(c.Request.Context(), drv, account.ID, currentPath)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	entries, err := drv.ListFiles(c.Request.Context(), current.ID)
+	entries, err := remote.Driver.ListFiles(c.Request.Context(), current.ID)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
@@ -213,9 +207,9 @@ func list115ManagedFiles(c *gin.Context) {
 		})
 	}
 	sortManagedFiles(allFiles)
-	saveManaged115FileCache(account.ID, currentPath, current.ID, allFiles)
+	saveManaged115FileCache(remote.CacheKey, currentPath, current.ID, allFiles)
 	files := filterManagedFiles(allFiles, query)
-	c.JSON(http.StatusOK, gin.H{"files": files, "current_id": current.ID, "cached": false})
+	c.JSON(http.StatusOK, gin.H{"files": files, "current_id": current.ID, "cached": false, "storage_type": remote.Type})
 }
 
 func loadManaged115FileCache(driverName, path, query string) ([]managedFile, any, bool) {
@@ -301,12 +295,12 @@ func makeManagedDir(c *gin.Context) {
 		respondFileOperation(c, "新建目录", err)
 		return
 	}
-	drv, _, err := managed115Driver(req.DriverName)
+	remote, err := resolveManagedCloudDriver(req.DriverName)
 	if err == nil {
 		var folder *models.File
-		folder, err = resolve115ManagedFolder(c.Request.Context(), drv, req.Path)
+		folder, err = resolveManagedCloudFolder(c.Request.Context(), remote.Driver, req.Path)
 		if err == nil {
-			_, err = drv.MakeDir(c.Request.Context(), folder.ID, req.Name)
+			_, err = remote.Driver.MakeDir(c.Request.Context(), folder.ID, req.Name)
 		}
 	}
 	respondFileOperation(c, "新建目录", err)
@@ -330,13 +324,16 @@ func renameManagedFile(c *gin.Context) {
 		respondFileOperation(c, "重命名", err)
 		return
 	}
-	drv, _, err := managed115Driver(req.DriverName)
+	remote, err := resolveManagedCloudDriver(req.DriverName)
 	if err == nil {
 		id := firstID(req)
+		if id == "" && !remote.Is115() && clean115ManagedPath(req.Path) != "" {
+			id = "/" + clean115ManagedPath(req.Path)
+		}
 		if id == "" {
 			err = fmt.Errorf("未选择文件")
 		} else {
-			err = drv.Rename(c.Request.Context(), id, req.Name)
+			err = remote.Driver.Rename(c.Request.Context(), id, req.Name)
 		}
 	}
 	respondFileOperation(c, "重命名", err)
@@ -360,12 +357,13 @@ func deleteManagedFiles(c *gin.Context) {
 		respondFileOperation(c, "删除", err)
 		return
 	}
-	drv, _, err := managed115Driver(req.DriverName)
+	remote, err := resolveManagedCloudDriver(req.DriverName)
 	if err == nil {
-		if len(req.IDs) == 0 {
+		refs := managedTargetRefs(req, remote.Is115())
+		if len(refs) == 0 {
 			err = fmt.Errorf("未选择文件")
 		} else {
-			err = drv.Delete(c.Request.Context(), req.IDs...)
+			err = remote.Driver.Delete(c.Request.Context(), refs...)
 		}
 	}
 	respondFileOperation(c, "删除", err)
@@ -392,17 +390,21 @@ func transferManagedFiles(c *gin.Context) {
 		respondFileOperation(c, c.Param("operation"), err)
 		return
 	}
-	drv, _, err := managed115Driver(req.DriverName)
-	if err == nil && len(req.IDs) == 0 {
-		err = fmt.Errorf("未选择文件")
+	remote, err := resolveManagedCloudDriver(req.DriverName)
+	refs := []string(nil)
+	if err == nil {
+		refs = managedTargetRefs(req, remote.Is115())
+		if len(refs) == 0 {
+			err = fmt.Errorf("未选择文件")
+		}
 	}
 	if err == nil {
 		var folder *models.File
-		folder, err = resolve115ManagedFolder(c.Request.Context(), drv, req.Destination)
+		folder, err = resolveManagedCloudFolder(c.Request.Context(), remote.Driver, req.Destination)
 		if err == nil && move {
-			err = drv.Move(c.Request.Context(), folder.ID, req.IDs...)
+			err = remote.Driver.Move(c.Request.Context(), folder.ID, refs...)
 		} else if err == nil {
-			err = drv.Copy(c.Request.Context(), folder.ID, req.IDs...)
+			err = remote.Driver.Copy(c.Request.Context(), folder.ID, refs...)
 		}
 	}
 	respondFileOperation(c, c.Param("operation"), err)
@@ -416,27 +418,59 @@ func bridgeCopyManagedFiles(c *gin.Context) {
 	}
 	req.Source = strings.TrimSpace(req.Source)
 	req.Target = strings.TrimSpace(req.Target)
-	if req.Source == req.Target {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "跨来源复制需要选择不同来源"})
+	if !isValidManagedSource(req.Source) || !isValidManagedSource(req.Target) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "未知的文件来源"})
+		return
+	}
+	if isLocalManagedSource(req.Source) && isLocalManagedSource(req.Target) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "本地同来源复制请直接粘贴"})
 		return
 	}
 
 	var result bridgeCopyResult
 	var err error
+	srcLocal := isLocalManagedSource(req.Source)
+	dstLocal := isLocalManagedSource(req.Target)
 	switch {
-	case req.Source == "115" && req.Target == "local":
-		result, err = copy115ToLocal(c.Request.Context(), req)
-	case req.Source == "local" && req.Target == "115":
-		result, err = copyLocalTo115(c.Request.Context(), req)
+	case !srcLocal && dstLocal:
+		remote, resolveErr := resolveManagedCloudDriver(firstFileManagerNonEmpty(req.SourceDriverName, req.DriverName))
+		if resolveErr != nil {
+			err = resolveErr
+		} else if remote.Is115() {
+			result, err = copy115ToLocal(c.Request.Context(), req)
+		} else {
+			result, err = copyVFSToLocal(c.Request.Context(), remote, req)
+		}
+	case srcLocal && !dstLocal:
+		remote, resolveErr := resolveManagedCloudDriver(firstFileManagerNonEmpty(req.TargetDriverName, req.DriverName))
+		if resolveErr != nil {
+			err = resolveErr
+		} else if remote.Is115() {
+			result, err = copyLocalTo115(c.Request.Context(), req)
+		} else {
+			result, err = copyLocalToVFS(c.Request.Context(), remote, req)
+		}
 	default:
-		c.JSON(http.StatusBadRequest, gin.H{"error": "暂不支持该跨来源复制方向"})
-		return
+		srcRemote, srcErr := resolveManagedCloudDriver(firstFileManagerNonEmpty(req.SourceDriverName, req.DriverName))
+		dstRemote, dstErr := resolveManagedCloudDriver(firstFileManagerNonEmpty(req.TargetDriverName, req.DriverName))
+		switch {
+		case srcErr != nil:
+			err = srcErr
+		case dstErr != nil:
+			err = dstErr
+		case srcRemote.CacheKey == dstRemote.CacheKey:
+			err = fmt.Errorf("同一存储内复制请直接粘贴")
+		default:
+			result, err = copyCloudToCloud(c.Request.Context(), srcRemote, dstRemote, req)
+		}
 	}
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "failures": result.Failures})
 		return
 	}
-	store.LogSystem("info", "file", fmt.Sprintf("文件管理跨来源复制完成 | %s -> %s | 成功=%d | 已存在=%d | 失败=%d", req.Source, req.Target, result.Downloaded+result.Uploaded, result.Existed, result.Failed))
+	if store != nil {
+		store.LogSystem("info", "file", fmt.Sprintf("文件管理跨来源复制完成 | %s -> %s | 成功=%d | 已存在=%d | 失败=%d", req.Source, req.Target, result.Downloaded+result.Uploaded, result.Existed, result.Failed))
+	}
 	message := "跨来源复制完成"
 	if result.Failed > 0 {
 		message = fmt.Sprintf("跨来源复制完成，失败 %d 个", result.Failed)
@@ -477,7 +511,7 @@ func organizeManagedFiles(c *gin.Context) {
 	if source == "" {
 		source = strings.TrimSpace(req.Target)
 	}
-	if source != "local" && source != "115" {
+	if !isValidManagedSource(source) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "未知的文件来源"})
 		return
 	}
@@ -485,7 +519,7 @@ func organizeManagedFiles(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请选择本地整理任务"})
 		return
 	}
-	if source == "115" && task.TaskType == "local" {
+	if source != "local" && task.TaskType == "local" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请选择云端整理任务"})
 		return
 	}
@@ -531,11 +565,11 @@ func manualOrganizerFiles(ctx context.Context, source string, req fileOperationR
 		return files, nil
 	}
 
-	drv, _, err := managed115Driver(firstFileManagerNonEmpty(task.DriverName, req.SourceDriverName, req.DriverName))
+	remote, err := resolveManagedCloudDriver(firstFileManagerNonEmpty(req.SourceDriverName, req.DriverName, task.DriverName))
 	if err != nil {
 		return nil, err
 	}
-	items, err := managed115SourceItems(ctx, drv, req)
+	items, err := managedCloudSourceItems(ctx, remote.Driver, req)
 	if err != nil {
 		return nil, err
 	}
@@ -544,12 +578,16 @@ func manualOrganizerFiles(ctx context.Context, source string, req fileOperationR
 	}
 	files := make([]organizer.ManualFile, 0, len(items))
 	for _, item := range items {
-		file, err := drv.GetFileInfo(ctx, item.ID)
+		file, err := remote.Driver.GetFileInfo(ctx, item.ID)
 		if err != nil {
 			if item.Path == "" {
 				return nil, fmt.Errorf("读取源文件失败: %w", err)
 			}
-			file, err = drv.GetFileByPathFresh(ctx, item.Path)
+			lookup := item.Path
+			if !remote.Is115() {
+				lookup = "/" + clean115ManagedPath(item.Path)
+			}
+			file, err = getManagedFileByPathFresh(ctx, remote.Driver, lookup)
 			if err != nil {
 				return nil, fmt.Errorf("读取源文件失败: %w", err)
 			}
@@ -565,7 +603,7 @@ func manualOrganizerFiles(ctx context.Context, source string, req fileOperationR
 		fileID := firstFileManagerNonEmpty(item.ID, file.ID)
 		files = append(files, organizer.ManualFile{ID: fileID, Name: name, Path: path, IsDir: item.IsDir || file.IsDir(), Size: file.Size})
 		if item.IsDir || file.IsDir() {
-			entries, err := drv.ExportDirTreeEntries(ctx, fileID, path, 5*time.Minute)
+			entries, err := remote.Driver.ExportDirTreeEntries(ctx, fileID, path, 5*time.Minute)
 			if err != nil {
 				return nil, fmt.Errorf("读取源目录失败: %w", err)
 			}
@@ -1658,10 +1696,13 @@ func firstID(req fileOperationRequest) string {
 }
 
 func managedFileSource(c *gin.Context) (string, bool) {
-	source := c.Param("source")
-	if source != "local" && source != "115" {
+	source := strings.ToLower(strings.TrimSpace(c.Param("source")))
+	if !isValidManagedSource(source) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "未知的文件来源"})
 		return "", false
+	}
+	if source == "local" {
+		return "local", true
 	}
 	return source, true
 }
@@ -1671,6 +1712,8 @@ func respondFileOperation(c *gin.Context, action string, err error) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	store.LogSystem("info", "file", fmt.Sprintf("文件管理%s完成", action))
+	if store != nil {
+		store.LogSystem("info", "file", fmt.Sprintf("文件管理%s完成", action))
+	}
 	c.JSON(http.StatusOK, gin.H{"message": action + "完成"})
 }

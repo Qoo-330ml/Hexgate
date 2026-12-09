@@ -4,7 +4,8 @@ import { Button } from "@/components/ui/button"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { useToast } from "@/lib/toast"
 import { apiFetch } from "@/lib/utils"
-import { type ConfigData, type ConfigValue, type CookieEntry, getErrorMessage, mergeDefaults, updateConfigByPath } from "@/lib/config"
+import { type ConfigData, type ConfigValue, type CookieEntry, type StorageEntry, getErrorMessage, mergeDefaults, updateConfigByPath } from "@/lib/config"
+import { SegmentedControl } from "@/components/ui/segmented-control"
 import type { AccountInfoData } from "@/features/account/types"
 import { useAutoSave } from "@/lib/autoSave"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
@@ -29,6 +30,7 @@ import CookieEntryRow from "./account/CookieEntryRow"
 import CookieSectionHeader from "./account/CookieSectionHeader"
 import QrScanModal, { type QrScanModalHandle } from "./account/QrScanModal"
 import CredentialsDialog, { type CredentialsDialogHandle } from "./account/CredentialsDialog"
+import StoragePoolSection from "./account/StoragePoolSection"
 
 export default function AccountPage() {
   const [config, setConfig] = useState<ConfigData>(defaultConfigLocal)
@@ -39,6 +41,7 @@ export default function AccountPage() {
   const [loadingCookieInfo, setLoadingCookieInfo] = useState<Record<string, boolean>>({})
   const credentialsRef = useRef<CredentialsDialogHandle>(null)
   const [embyUsers, setEmbyUsers] = useState<EmbyUserAccount[]>([])
+  const [activePoolTab, setActivePoolTab] = useState<"115" | "storages">("115")
 
   const showMsg = useCallback((type: "success" | "error", text: string) => {
     toast({ text, variant: type })
@@ -248,6 +251,13 @@ export default function AccountPage() {
     })
   }, [])
 
+  const updateStorages = useCallback((nextStorages: StorageEntry[]) => {
+    setConfig(prev => ({
+      ...prev,
+      storages: nextStorages,
+    }))
+  }, [])
+
   const renderCookieEntry = (type: CookieType, entry: CookieEntry, index: number) => {
     const cacheKey = getCookieInfoKey(type, index)
     return (
@@ -282,62 +292,84 @@ export default function AccountPage() {
 
   const mainCount = config.cookies.main_cookies.filter(c => c.enabled && c.cookie).length
   const guestCount = config.cookies.guest_cookies.filter(c => c.enabled && c.cookie).length
+  const storageCount = config.storages.filter(s => s.enabled && s.name && s.base_url).length
 
   return (
     <TooltipProvider>
       <div className="space-y-6">
         <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4">
           <div>
-            <h1 className="text-lg font-semibold tracking-tight text-foreground">115 号池管理</h1>
+            <h1 className="text-lg font-semibold tracking-tight text-foreground">存储池管理</h1>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              管理员主驱动（Cookie / Open OAuth）与小号即时转存号池调度
+              统一管理 115 主驱/号池（Cookie / Open OAuth）与通用云存储（WebDAV / OpenList）
             </p>
           </div>
           <div className="flex items-center gap-3">
             <AutoSaveStatus status={autoSaveStatus} />
             <span className="rounded border border-border bg-card px-2 py-1 font-mono text-[11px] text-muted-foreground tabular-nums">
-              主号 {mainCount} · 小号 {guestCount}
+              115 主号 {mainCount} · 小号 {guestCount} · 云存储 {storageCount}
             </span>
           </div>
         </div>
 
-        <section className="space-y-3">
-          <CookieSectionHeader
-            type="main_cookies"
-            title="管理员主账号"
-            addLabel="添加"
-            onAdd={addCookie}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <SegmentedControl
+            value={activePoolTab}
+            options={[
+              { value: "115", label: `115 网盘号池 (${mainCount + guestCount})` },
+              { value: "storages", label: `WebDAV / OpenList (${storageCount})` },
+            ]}
+            onChange={v => setActivePoolTab(v as "115" | "storages")}
           />
-          {config.cookies.main_cookies[0] ? (
-            renderCookieEntry("main_cookies", config.cookies.main_cookies[0], 0)
-          ) : (
-            <div className="space-y-2 rounded-md border border-dashed border-border bg-card/40 p-6 text-center">
-              <p className="text-xs text-muted-foreground">尚未配置管理员 115 Cookie</p>
-              <Button variant="outline" size="xs" onClick={() => addCookie("main_cookies")}>
-                <Plus className="h-3.5 w-3.5" />
-                添加 Cookie
-              </Button>
-            </div>
-          )}
-        </section>
+        </div>
 
-        <section className="space-y-3">
-          <CookieSectionHeader
-            type="guest_cookies"
-            title="访客转存号池"
-            addLabel="添加小号"
-            onAdd={addCookie}
+        {activePoolTab === "115" ? (
+          <>
+            <section className="space-y-3">
+              <CookieSectionHeader
+                type="main_cookies"
+                title="管理员主账号"
+                addLabel="添加"
+                onAdd={addCookie}
+              />
+              {config.cookies.main_cookies[0] ? (
+                renderCookieEntry("main_cookies", config.cookies.main_cookies[0], 0)
+              ) : (
+                <div className="space-y-2 rounded-md border border-dashed border-border bg-card/40 p-6 text-center">
+                  <p className="text-xs text-muted-foreground">尚未配置管理员 115 Cookie</p>
+                  <Button variant="outline" size="xs" onClick={() => addCookie("main_cookies")}>
+                    <Plus className="h-3.5 w-3.5" />
+                    添加 Cookie
+                  </Button>
+                </div>
+              )}
+            </section>
+
+            <section className="space-y-3">
+              <CookieSectionHeader
+                type="guest_cookies"
+                title="访客转存号池"
+                addLabel="添加小号"
+                onAdd={addCookie}
+              />
+              {config.cookies.guest_cookies.length === 0 ? (
+                <div className="rounded-md border border-dashed border-border bg-card/40 px-4 py-6 text-center text-xs text-muted-foreground">
+                  暂未配置访客小号
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {config.cookies.guest_cookies.map((entry, i) => renderCookieEntry("guest_cookies", entry, i))}
+                </div>
+              )}
+            </section>
+          </>
+        ) : (
+          <StoragePoolSection
+            storages={config.storages}
+            onChange={updateStorages}
+            onNotify={showMsg}
           />
-          {config.cookies.guest_cookies.length === 0 ? (
-            <div className="rounded-md border border-dashed border-border bg-card/40 px-4 py-6 text-center text-xs text-muted-foreground">
-              暂未配置访客小号
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {config.cookies.guest_cookies.map((entry, i) => renderCookieEntry("guest_cookies", entry, i))}
-            </div>
-          )}
-        </section>
+        )}
 
         <QrScanModal ref={qrScanRef} onCookieReady={handleCookieReady} />
         <CredentialsDialog

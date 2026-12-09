@@ -34,6 +34,7 @@ export function normalizeOrganizerConfig(data: unknown): OrganizerConfig {
           },
           task_type: typeof task.task_type === "string" && (task.task_type === "cloud" || task.task_type === "local") ? task.task_type : "cloud",
           local_mode: typeof task.local_mode === "string" && (task.local_mode === "move" || task.local_mode === "hardlink" || task.local_mode === "copy") ? task.local_mode : "copy",
+          driver_name: typeof task.driver_name === "string" ? task.driver_name : "",
           auto_generate_strm: Boolean(task.auto_generate_strm),
           strm_task_index: typeof task.strm_task_index === "number" ? task.strm_task_index : -1,
           movie_naming_fields: Array.isArray(task.movie_naming_fields) ? task.movie_naming_fields.filter((field): field is string => typeof field === "string") : [],

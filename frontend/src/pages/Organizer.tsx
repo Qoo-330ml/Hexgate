@@ -3,7 +3,7 @@ import { Button } from "@/components/ui/button"
 import { useToast } from "@/lib/toast"
 import { apiFetch } from "@/lib/utils"
 import { Plus } from "lucide-react"
-import { getErrorMessage, hasActive115Cookie } from "@/lib/config"
+import { getErrorMessage, hasActive115Cookie, hasActiveCloudStorage, listCloudDriverOptions } from "@/lib/config"
 import { useAutoSave } from "@/lib/autoSave"
 import { usePolling } from "@/lib/usePolling"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
@@ -190,7 +190,9 @@ export default function OrganizerPage() {
   const encodedKey = webhookKey ? encodeURIComponent(webhookKey) : "<外部接口 API Key>"
   const publicHost = normalizePublicHost(config.system?.public_host ?? "")
   const apiPath = `${publicHost || ""}/api/share-transfer?key=${encodedKey}&link=<分享链接>`
-  const folderBrowseDisabledReason = hasActive115Cookie(config) ? "" : "未配置可用的 115 Cookie 账号，无法浏览云端目录；你仍可手动输入路径。"
+  const folderBrowseDisabledReason = hasActiveCloudStorage(config) ? "" : "未配置可用的 115 Cookie 账号或 WebDAV / OpenList 存储，无法浏览云端目录；你仍可手动输入路径。"
+  const shareFolderBrowseDisabledReason = hasActive115Cookie(config) ? "" : "未配置可用的 115 Cookie 账号，无法浏览目录；你仍可手动输入路径。"
+  const driverOptions = listCloudDriverOptions(config)
 
   return (
     <div className="space-y-6">
@@ -203,7 +205,7 @@ export default function OrganizerPage() {
             shareTransfer={shareTransfer}
             onUpdateShareTransfer={updateShareTransfer}
             apiPath={apiPath}
-            folderBrowseDisabledReason={folderBrowseDisabledReason}
+            folderBrowseDisabledReason={shareFolderBrowseDisabledReason}
             showMsg={showMsg}
           />
           <Button size="xs" variant="outline" onClick={addTask} className="bg-card hover:bg-[var(--color-surface-hover)]"><Plus className="mr-2 h-3.5 w-3.5" />新增任务</Button>
@@ -217,6 +219,7 @@ export default function OrganizerPage() {
             key={i}
             index={i}
             task={task}
+            driverOptions={driverOptions}
             strmTasks={strmTasks}
             folderBrowseDisabledReason={folderBrowseDisabledReason}
             running={running}

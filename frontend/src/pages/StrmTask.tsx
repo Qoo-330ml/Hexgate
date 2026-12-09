@@ -12,7 +12,7 @@ import { apiFetch } from "@/lib/utils"
 import { Play, Pencil, Plus, Trash2, AlertTriangle, Square, Clock } from "lucide-react"
 import SchedulePicker from "@/components/SchedulePicker"
 import RemoteFolderPicker from "@/components/RemoteFolderPicker"
-import { type ConfigData, type ConfigValue, type StrmTask, defaultConfig, getErrorMessage, hasActive115Cookie, mergeDefaults, updateConfigByPath } from "@/lib/config"
+import { type ConfigData, type ConfigValue, type StrmTask, defaultConfig, getErrorMessage, hasActiveCloudStorage, listCloudDriverOptions, mergeDefaults, updateConfigByPath } from "@/lib/config"
 import { useAutoSave } from "@/lib/autoSave"
 import { usePolling } from "@/lib/usePolling"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
@@ -21,6 +21,7 @@ const defaultStrmTask: StrmTask = {
   name: "",
   enabled: true,
   path: "",
+  driver_name: "",
   schedule: false,
   cron_expr: "0 */6 * * *",
   mode: "skip",
@@ -35,13 +36,13 @@ function sanitizeConfig(config: ConfigData): ConfigData {
   const sanitized = structuredClone(config)
   sanitized.strm.tasks = sanitized.strm.tasks
     .filter((t: StrmTask) => t.name || t.path)
-    .map((t: StrmTask) => ({ ...t, strm_format: "pickcode" }))
+    .map((t: StrmTask) => ({ ...t, strm_format: t.strm_format || "pickcode" }))
   return sanitized
 }
 
 function normalizeStrmTasks(config: ConfigData): ConfigData {
   const normalized = structuredClone(config)
-  normalized.strm.tasks = normalized.strm.tasks.map((t: StrmTask) => ({ ...t, strm_format: "pickcode" }))
+  normalized.strm.tasks = normalized.strm.tasks.map((t: StrmTask) => ({ ...t, strm_format: t.strm_format || "pickcode", driver_name: t.driver_name ?? "" }))
   return normalized
 }
 
@@ -87,7 +88,8 @@ export default function StrmTaskPage() {
   const [polling, setPolling] = useState(0)
   const [loaded, setLoaded] = useState(false)
   const [strmMissing, setStrmMissing] = useState<string[]>([])
-  const folderBrowseDisabledReason = hasActive115Cookie(config) ? "" : "未配置可用的 115 Cookie 账号，无法浏览云端目录；你仍可手动输入路径。"
+  const folderBrowseDisabledReason = hasActiveCloudStorage(config) ? "" : "未配置可用的 115 Cookie 账号或 WebDAV / OpenList 存储，无法浏览云端目录；你仍可手动输入路径。"
+  const driverOptions = listCloudDriverOptions(config)
 
   useEffect(() => {
     apiFetch("/api/config").then(r => r.json()).then(data => {
@@ -234,7 +236,7 @@ export default function StrmTaskPage() {
               <li key={i}>{m}</li>
             ))}
           </ul>
-          <p className="mt-1.5 text-xs opacity-80">请前往「系统设置」或「账号管理」完成以上配置后重试</p>
+          <p className="mt-1.5 text-xs opacity-80">请前往「系统设置」或「存储池管理」完成以上配置后重试</p>
         </AlertBanner>
       )}
 
@@ -309,10 +311,31 @@ export default function StrmTaskPage() {
                     </Select>
                   </div>
                   <div className="space-y-1.5">
-                    <Label className="text-xs">115路径</Label>
+                    <Label className="text-xs">云存储源</Label>
+                    <Select
+                      value={task.driver_name?.trim() ? task.driver_name : "__default__"}
+                      onValueChange={v => updateTask(i, "driver_name", v === "__default__" ? "" : v)}
+                    >
+                      <SelectTrigger>
+                        <SelectValue placeholder="自动（默认存储）" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="__default__">自动（优先 115，否则默认云存储）</SelectItem>
+                        {driverOptions.map(opt => (
+                          <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
+                        ))}
+                        {task.driver_name?.trim() && !driverOptions.some(opt => opt.value === task.driver_name) && (
+                          <SelectItem value={task.driver_name}>{task.driver_name}（未匹配到已启用配置）</SelectItem>
+                        )}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">云端路径</Label>
                     <RemoteFolderPicker
                       value={task.path}
-                      placeholder="从 115 根目录选择"
+                      driverName={task.driver_name || ""}
+                      placeholder="从云端根目录选择"
                       browseDisabledReason={folderBrowseDisabledReason}
                       onChange={path => updateTask(i, "path", path)}
                     />

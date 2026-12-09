@@ -36,7 +36,18 @@ import { usePolling } from "@/lib/usePolling"
 
 const UploadContent = lazy(() => import("@/pages/Upload").then(mod => ({ default: mod.UploadContent })))
 
-type Source = "local" | "115"
+type Source = "local" | "cloud"
+
+type StorageKind = "115" | "webdav" | "openlist"
+
+type CloudStorageRoot = {
+  id: string
+  name: string
+  driver_name?: string
+  type: StorageKind
+  role?: "admin" | "guest"
+  base_url?: string
+}
 
 type ManagedFile = {
   id?: string
@@ -49,8 +60,9 @@ type ManagedFile = {
 
 type ClipboardState =
   | {
-      source: "115"
+      source: "cloud"
       driverName: string
+      storageType: StorageKind
       accountName: string
       sourcePath: string
       files: { id: string; name: string; path: string; is_dir: boolean }[]
@@ -66,6 +78,7 @@ type ClipboardState =
 type RootResponse = {
   local_roots: { name: string }[]
   accounts_115: { id: string; name: string; role: "admin" | "guest" }[]
+  cloud_storages?: CloudStorageRoot[]
 }
 
 type OrganizerTask = {
@@ -156,10 +169,33 @@ export default function FileManagerPage() {
     const res = await apiFetch("/api/files/roots")
     const data = await res.json()
     if (!res.ok) throw new Error(data.error)
-    setRoots(data)
+    const cloudList: CloudStorageRoot[] = Array.isArray(data.cloud_storages)
+      ? data.cloud_storages
+      : (data.accounts_115 || []).map((acc: { id: string; name: string; role: "admin" | "guest" }) => ({
+          id: acc.id,
+          name: acc.name,
+          role: acc.role,
+          type: "115" as StorageKind,
+        }))
+    setRoots({ ...data, cloud_storages: cloudList })
     setRoot(current => current || data.local_roots?.[0]?.name || "")
-    setDriverName(current => current || data.accounts_115?.[0]?.id || "")
+    setDriverName(current => current || cloudList?.[0]?.id || "")
   }, [])
+
+  const cloudStorages = useMemo<CloudStorageRoot[]>(() => {
+    if (roots.cloud_storages && roots.cloud_storages.length > 0) return roots.cloud_storages
+    return (roots.accounts_115 || []).map(acc => ({
+      id: acc.id,
+      name: acc.name,
+      role: acc.role,
+      type: "115",
+    }))
+  }, [roots])
+
+  const activeCloudStorage = useMemo(
+    () => cloudStorages.find(item => item.id === driverName),
+    [cloudStorages, driverName],
+  )
 
   const loadOrganizerTasks = useCallback(async () => {
     const res = await apiFetch("/api/config")
@@ -171,7 +207,7 @@ export default function FileManagerPage() {
 
   const loadFiles = useCallback(async (refresh = false) => {
     if (source === "local" && !root) return
-    if (source === "115" && !driverName) return
+    if (source === "cloud" && !driverName) return
     setLoading(true)
     try {
       const params = new URLSearchParams({ path, query })
@@ -184,7 +220,7 @@ export default function FileManagerPage() {
       const data = await res.json()
       if (!res.ok) throw new Error(data.error)
       setFiles(data.files || [])
-      setCacheState(source === "115" ? { cached: Boolean(data.cached), updatedAt: data.updated_at } : null)
+      setCacheState(source === "cloud" ? { cached: Boolean(data.cached), updatedAt: data.updated_at } : null)
       setSelected(new Set())
     } catch (err: unknown) {
       alert(getErrorMessage(err, "读取目录失败"))
@@ -256,7 +292,7 @@ export default function FileManagerPage() {
       const data = await res.json()
       if (!res.ok) throw new Error(data.error)
       finishOperation(operationID, "success", data.message || "操作完成")
-      await loadFiles(source === "115")
+      await loadFiles(source === "cloud")
     } catch (err: unknown) {
       const message = getErrorMessage(err, fallback)
       finishOperation(operationID, "error", message)
@@ -279,18 +315,25 @@ export default function FileManagerPage() {
 
   const transfer = (operation: "move" | "copy") => {
     if (selectedFiles.length === 0) return
-    if (source === "115" && operation === "copy") {
-      const copyable = selectedFiles.filter(file => file.id)
-      if (copyable.length !== selectedFiles.length) {
+    if (source === "cloud" && operation === "copy") {
+      const storageType: StorageKind = activeCloudStorage?.type || "115"
+      const copyable = selectedFiles.map(file => ({
+        id: file.id || (storageType !== "115" ? `/${file.path.replace(/^\/+/, "")}` : ""),
+        name: file.name,
+        path: file.path,
+        is_dir: file.is_dir,
+      }))
+      if (copyable.some(file => !file.id)) {
         alert("部分项目缺少文件 ID，无法复制")
         return
       }
       setClipboard({
-        source: "115",
+        source: "cloud",
         driverName,
-        accountName: roots.accounts_115.find(account => account.id === driverName)?.name || driverName,
+        storageType,
+        accountName: activeCloudStorage?.name || driverName,
         sourcePath: path,
-        files: copyable.map(file => ({ id: file.id as string, name: file.name, path: file.path, is_dir: file.is_dir })),
+        files: copyable,
       })
       setSelected(new Set())
       return
@@ -312,7 +355,7 @@ export default function FileManagerPage() {
   }
 
   const rapidPaste = async () => {
-    if (!clipboard || clipboard.source !== "115" || clipboard.driverName === driverName) return
+    if (!clipboard || clipboard.source !== "cloud" || clipboard.driverName === driverName) return
     const operationID = startOperation("跨账号复制", `${clipboard.files.length} 项执行中`)
     setPasting(true)
     try {
@@ -345,14 +388,18 @@ export default function FileManagerPage() {
   const bridgePaste = async () => {
     if (!clipboard) return
     const target = source
-    if (clipboard.source === target) return
-    const title = clipboard.source === "115" ? "下载到本地" : "上传到 115"
+    if (clipboard.source === target && !(clipboard.source === "cloud" && clipboard.driverName !== driverName)) return
+    const title = clipboard.source === "cloud" && target === "local"
+      ? "下载到本地"
+      : clipboard.source === "local" && target === "cloud"
+        ? `上传到 ${activeCloudStorage?.name || "云端"}`
+        : "跨云端复制"
     const operationID = startOperation(title, `${clipboard.files.length} 项执行中`)
     setPasting(true)
     try {
-      const body = clipboard.source === "115"
+      const body = clipboard.source === "cloud" && target === "local"
         ? {
-            source: "115",
+            source: "cloud",
             target: "local",
             source_driver_name: clipboard.driverName,
             target_root: root,
@@ -361,22 +408,33 @@ export default function FileManagerPage() {
             source_items: clipboard.files,
             destination: path,
           }
-        : {
-            source: "local",
-            target: "115",
-            source_root: clipboard.root,
-            target_driver_name: driverName,
-            paths: clipboard.files.map(file => file.path),
-            destination: path,
-          }
+        : clipboard.source === "local" && target === "cloud"
+          ? {
+              source: "local",
+              target: "cloud",
+              source_root: clipboard.root,
+              target_driver_name: driverName,
+              paths: clipboard.files.map(file => file.path),
+              destination: path,
+            }
+          : {
+              source: "cloud",
+              target: "cloud",
+              source_driver_name: clipboard.source === "cloud" ? clipboard.driverName : "",
+              target_driver_name: driverName,
+              source_path: clipboard.sourcePath,
+              source_ids: clipboard.source === "cloud" ? clipboard.files.map(file => file.id) : [],
+              source_items: clipboard.source === "cloud" ? clipboard.files : [],
+              destination: path,
+            }
       const res = await apiFetch("/api/files/bridge-copy", { method: "POST", body: JSON.stringify(body) })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || data.failures?.join("\n"))
-      const detail = clipboard.source === "115"
+      const detail = clipboard.source === "cloud" && target === "local"
         ? `已下载 ${data.downloaded || 0} 个，失败 ${data.failed || 0} 个`
         : `已上传 ${data.uploaded || 0} 个，秒传 ${data.rapid || 0} 个，普通上传 ${data.normal || 0} 个，已存在 ${data.existed || 0} 个，失败 ${data.failed || 0} 个`
       finishOperation(operationID, data.failed ? "error" : "success", detail)
-      await loadFiles(source === "115")
+      await loadFiles(source === "cloud")
     } catch (err: unknown) {
       const message = getErrorMessage(err, `${title}失败`)
       finishOperation(operationID, "error", message)
@@ -392,16 +450,21 @@ export default function FileManagerPage() {
       await bridgePaste()
       return
     }
-    if (source === "115") {
-      if (clipboard.source !== "115") return
+    if (source === "cloud") {
+      if (clipboard.source !== "cloud") return
       if (clipboard.driverName !== driverName) {
-        await rapidPaste()
+        const targetType = activeCloudStorage?.type || "115"
+        if (clipboard.storageType === "115" && targetType === "115") {
+          await rapidPaste()
+        } else {
+          await bridgePaste()
+        }
         return
       }
       const operationID = startOperation("粘贴文件", `${clipboard.files.length} 项执行中`)
       setPasting(true)
       try {
-        const res = await apiFetch("/api/files/115/copy", {
+        const res = await apiFetch("/api/files/cloud/copy", {
           method: "POST",
           body: JSON.stringify({
             driver_name: driverName,
@@ -499,7 +562,7 @@ export default function FileManagerPage() {
       finishOperation(operationID, "success", `${task?.name || `整理任务 #${taskIndex + 1}`} 完成`)
       setOrganizeDialogOpen(false)
       setSelected(new Set())
-      await loadFiles(source === "115")
+      await loadFiles(source === "cloud")
     } catch (err: unknown) {
       const message = getErrorMessage(err, "识别整理失败")
       finishOperation(operationID, "error", message)
@@ -539,7 +602,7 @@ export default function FileManagerPage() {
     setUploadMonitorOpen(true)
   }
 
-  const canPaste = Boolean(clipboard && ((source === "local" && root) || (source === "115" && driverName)))
+  const canPaste = Boolean(clipboard && ((source === "local" && root) || (source === "cloud" && driverName)))
   const runningOperations = operations.filter(item => item.state === "running").length
 
   const handleFloatingPointerDown = (event: React.PointerEvent<HTMLButtonElement>) => {
@@ -604,14 +667,14 @@ export default function FileManagerPage() {
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h2 className="text-lg font-semibold tracking-tight text-foreground">文件管理</h2>
-          <p className="text-xs text-muted-foreground">管理允许访问的本地目录和 115 Cookie 账号文件</p>
+          <p className="text-xs text-muted-foreground">管理允许访问的本地目录与云端存储（115 / WebDAV / OpenList）文件</p>
         </div>
         <div className="flex items-center gap-2">
           <Button variant="outline" size="xs" onClick={openUploadMonitor} className="bg-card hover:bg-[var(--color-surface-hover)]">
             <Eye className="h-3.5 w-3.5" />
             文件监控
           </Button>
-          <Button variant="outline" size="xs" onClick={() => loadFiles(source === "115")} className="bg-card hover:bg-[var(--color-surface-hover)]">
+          <Button variant="outline" size="xs" onClick={() => loadFiles(source === "cloud")} className="bg-card hover:bg-[var(--color-surface-hover)]">
             <RefreshCw className="h-3.5 w-3.5" />刷新当前文件夹
           </Button>
         </div>
@@ -655,10 +718,10 @@ export default function FileManagerPage() {
         <Button size="xs" variant={source === "local" ? "default" : "outline"} onClick={() => switchSource("local")} className={source === "local" ? undefined : "bg-card hover:bg-[var(--color-surface-hover)]"}>
           <HardDrive className="h-3.5 w-3.5" />本地文件
         </Button>
-        <Button size="xs" variant={source === "115" ? "default" : "outline"} onClick={() => switchSource("115")} className={source === "115" ? undefined : "bg-card hover:bg-[var(--color-surface-hover)]"}>
-          <Cloud className="h-3.5 w-3.5" />115 网盘
+        <Button size="xs" variant={source === "cloud" ? "default" : "outline"} onClick={() => switchSource("cloud")} className={source === "cloud" ? undefined : "bg-card hover:bg-[var(--color-surface-hover)]"}>
+          <Cloud className="h-3.5 w-3.5" />云端存储
         </Button>
-        <div className="w-44">
+        <div className="w-56">
           {source === "local" ? (
             <Select value={root} onValueChange={value => { setRoot(value); setPath("") }}>
               <SelectTrigger><SelectValue placeholder="选择本地目录" /></SelectTrigger>
@@ -666,11 +729,11 @@ export default function FileManagerPage() {
             </Select>
           ) : (
             <Select value={driverName} onValueChange={value => { setDriverName(value); setPath("") }}>
-              <SelectTrigger><SelectValue placeholder="选择 115 账号" /></SelectTrigger>
+              <SelectTrigger><SelectValue placeholder="选择云端存储" /></SelectTrigger>
               <SelectContent>
-                {roots.accounts_115.map(account => (
-                  <SelectItem key={account.id} value={account.id}>
-                    {account.name}（{account.role === "admin" ? "管理员" : "访客"}）
+                {cloudStorages.map(storage => (
+                  <SelectItem key={storage.id} value={storage.id}>
+                    {storage.name}（{storage.type === "115" ? `115 · ${storage.role === "admin" ? "管理员" : "访客"}` : storage.type === "openlist" ? "OpenList" : "WebDAV"}）
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -693,9 +756,9 @@ export default function FileManagerPage() {
               </button>
             ))}
           </div>
-          {source === "115" && cacheState && (
+          {source === "cloud" && cacheState && (
             <p className="text-xs text-muted-foreground">
-              {cacheState.cached ? "当前列表来自缓存" : "当前列表已从 115 刷新并重新缓存"}
+              {cacheState.cached ? "当前列表来自缓存" : "当前列表已从云端刷新并重新缓存"}
               {cacheState.updatedAt ? ` · 缓存时间 ${new Date(cacheState.updatedAt).toLocaleString()}` : ""}
             </p>
           )}
@@ -721,7 +784,7 @@ export default function FileManagerPage() {
             {selectedFiles.length > 0 && <span className="self-center text-xs text-muted-foreground">已选择 {selectedFiles.length} 项</span>}
             {clipboard && (
               <span className="self-center text-xs text-muted-foreground">
-                已从 {clipboard.source === "115" ? clipboard.accountName : clipboard.rootName} 复制 {clipboard.files.length} 个文件
+                已从 {clipboard.source === "cloud" ? clipboard.accountName : clipboard.rootName} 复制 {clipboard.files.length} 个文件
               </span>
             )}
           </div>

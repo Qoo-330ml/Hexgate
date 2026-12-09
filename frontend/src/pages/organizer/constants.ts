@@ -12,6 +12,7 @@ export const defaultTask: OrganizerTask = {
   enabled: true,
   task_type: "cloud",
   local_mode: "copy",
+  driver_name: "",
   metadata: {
     enabled: false,
     nfo: true,

@@ -33,7 +33,7 @@ function crumbsFor(path: string) {
 
 export default function RemoteFolderPicker({
   value,
-  placeholder = "从根目录选择",
+  placeholder = "从云端根目录选择",
   driverName = "",
   disabled = false,
   browseDisabledReason = "",
@@ -140,7 +140,7 @@ export default function RemoteFolderPicker({
         <Input
           value={value}
           onChange={e => onChange(e.target.value)}
-          placeholder={browseDisabledReason ? "可手动输入 115 路径" : placeholder}
+          placeholder={browseDisabledReason ? "可手动输入云端路径" : placeholder}
           disabled={disabled}
           className="border-none bg-transparent shadow-none h-8 text-xs focus-visible:ring-0 focus-visible:ring-offset-0"
         />
@@ -148,8 +148,8 @@ export default function RemoteFolderPicker({
           type="button"
           disabled={browseDisabled}
           onClick={handleOpen}
-          aria-label={browseDisabledReason || "浏览 115 目录"}
-          title={browseDisabledReason || "浏览 115 目录"}
+          aria-label={browseDisabledReason || "浏览云端目录"}
+          title={browseDisabledReason || "浏览云端目录"}
           className="flex h-8 w-8 shrink-0 items-center justify-center text-xs transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50 rounded-r-lg"
         >
           <Folder className="h-3.5 w-3.5 text-muted-foreground" />

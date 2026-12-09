@@ -29,14 +29,32 @@ export interface Open115Entry {
   token_obtained_at: number
 }
 
+export type StorageType = "webdav" | "openlist"
+export type StorageStreamMode = "" | "auto" | "redirect" | "proxy"
+
+export interface StorageEntry {
+  name: string
+  type: StorageType
+  enabled: boolean
+  base_url: string
+  root_path: string
+  username: string
+  password: string
+  token: string
+  stream_mode: StorageStreamMode
+  insecure_tls: boolean
+}
+
 export interface StrmTask {
   name: string
   enabled: boolean
   path: string
+  driver_name?: string
   schedule: boolean
   cron_expr: string
   mode: string
   output_dir: string
+  strip_prefix?: number
   strm_format: string
   media_type: string
   redirect_port: number
@@ -114,7 +132,7 @@ export interface ProfileData {
 export type ThemeMode = "system" | "light" | "dark"
 export type UiTheme = "default"
 
-export type ConfigValue = string | number | boolean | string[] | CookieEntry[] | Open115Entry[] | StrmTask[] | UploadTask[] | FileManagerRoot[] | BarkNotification[] | WebhookNotification[] | ServerChanNotification[] | WeChatWorkAppNotification[] | EmailNotification | unknown[]
+export type ConfigValue = string | number | boolean | string[] | CookieEntry[] | Open115Entry[] | StorageEntry[] | StrmTask[] | UploadTask[] | FileManagerRoot[] | BarkNotification[] | WebhookNotification[] | ServerChanNotification[] | WeChatWorkAppNotification[] | EmailNotification | unknown[]
 
 type OrganizerTaskConfig = Record<string, unknown>
 type ConfigInput = Partial<ConfigData> & {
@@ -181,6 +199,7 @@ export interface ConfigData {
     redirect_uri: string
     accounts: Open115Entry[]
   }
+  storages: StorageEntry[]
   system: {
     host: string
     public_host: string
@@ -266,10 +285,24 @@ const defaultOpen115Entry: Open115Entry = {
   token_obtained_at: 0,
 }
 
+export const defaultStorageEntry: StorageEntry = {
+  name: "",
+  type: "webdav",
+  enabled: true,
+  base_url: "",
+  root_path: "/",
+  username: "",
+  password: "",
+  token: "",
+  stream_mode: "auto",
+  insecure_tls: false,
+}
+
 const defaultStrmTask: StrmTask = {
   name: "",
   enabled: true,
   path: "",
+  driver_name: "",
   schedule: false,
   cron_expr: "0 */6 * * *",
   mode: "skip",
@@ -356,6 +389,7 @@ export const defaultConfig: ConfigData = {
     redirect_uri: "",
     accounts: [],
   },
+  storages: [],
   system: {
     host: "",
     public_host: "",
@@ -480,6 +514,13 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       redirect_uri: data?.open_platform?.redirect_uri ?? "",
       accounts: data.open_platform?.accounts?.map(e => ({ ...defaultOpen115Entry, ...e })) ?? [],
     },
+    storages: Array.isArray(data?.storages)
+      ? data.storages.map(s => ({
+          ...defaultStorageEntry,
+          ...s,
+          type: s?.type === "openlist" ? "openlist" : "webdav",
+        }))
+      : [],
     system: {
       host: data?.system?.host ?? defaultConfig.system.host,
       public_host: data?.system?.public_host ?? defaultConfig.system.public_host,
@@ -530,9 +571,11 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
           name: task.name ?? defaultStrmTask.name,
           enabled: task.enabled ?? defaultStrmTask.enabled,
           path: task.path ?? defaultStrmTask.path,
+          driver_name: task.driver_name ?? "",
           schedule: task.schedule ?? defaultStrmTask.schedule,
           mode: task.mode ?? defaultStrmTask.mode,
           output_dir: task.output_dir ?? defaultStrmTask.output_dir,
+          strip_prefix: task.strip_prefix ?? 0,
           download_metadata: task.download_metadata ?? defaultStrmTask.download_metadata,
           strm_format: task?.strm_format || "pickcode",
           media_type: task?.media_type || "auto",
@@ -667,6 +710,53 @@ export function hasActive115Cookie(config: { cookies?: { main_cookies?: Array<Pi
     entry.cookie.trim() !== "" &&
     !entry.cookie.includes("请填写")
   ))
+}
+
+export function hasActiveStorage(config: { storages?: Array<Pick<StorageEntry, "enabled" | "name" | "base_url">> }): boolean {
+  return (config.storages ?? []).some(entry => (
+    entry.enabled &&
+    entry.name.trim() !== "" &&
+    entry.base_url.trim() !== ""
+  ))
+}
+
+export function hasActiveCloudStorage(config: {
+  cookies?: { main_cookies?: Array<Pick<CookieEntry, "enabled" | "cookie">> }
+  storages?: Array<Pick<StorageEntry, "enabled" | "name" | "base_url">>
+}): boolean {
+  return hasActive115Cookie(config) || hasActiveStorage(config)
+}
+
+export interface CloudDriverOption {
+  value: string
+  label: string
+  kind: "115" | StorageType
+}
+
+export function listCloudDriverOptions(config: {
+  cookies?: { main_cookies?: Array<{ name?: string; enabled: boolean; cookie: string }> }
+  storages?: Array<Pick<StorageEntry, "name" | "type" | "enabled" | "base_url">>
+}): CloudDriverOption[] {
+  const options: CloudDriverOption[] = []
+  ;(config.cookies?.main_cookies ?? []).forEach((entry, index) => {
+    if (!entry.enabled || entry.cookie.trim() === "" || entry.cookie.includes("请填写")) return
+    const name = entry.name?.trim() || `cookie#${index + 1}`
+    options.push({
+      value: name,
+      label: `${name}（115 Cookie）`,
+      kind: "115",
+    })
+  })
+  ;(config.storages ?? []).forEach(entry => {
+    if (!entry.enabled || entry.name.trim() === "" || entry.base_url.trim() === "") return
+    const kind: StorageType = entry.type === "openlist" ? "openlist" : "webdav"
+    options.push({
+      value: entry.name.trim(),
+      label: `${entry.name.trim()}（${kind === "openlist" ? "OpenList" : "WebDAV"}）`,
+      kind,
+    })
+  })
+  return options
 }
 
 export function formatSize(bytes: number): string {
