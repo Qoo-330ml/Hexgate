@@ -303,6 +303,9 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
                                 秒传
                               </Badge>
                             )}
+                            {task.driver_name?.trim() && (
+                              <Badge variant="outline">{task.driver_name.trim()}</Badge>
+                            )}
                             {task.generate_strm && task.enabled && (
                               <Badge variant="blue">STRM</Badge>
                             )}

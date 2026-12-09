@@ -457,6 +457,7 @@ type UploadTask struct {
 	LocalPath     string `yaml:"local_path" json:"local_path"`
 	RemotePath    string `yaml:"remote_path" json:"remote_path"`
 	ConflictMode  string `yaml:"conflict_mode" json:"conflict_mode"`
+	DriverName    string `yaml:"driver_name" json:"driver_name"`
 	CookieName    string `yaml:"cookie_name" json:"cookie_name"`
 	Watch         bool   `yaml:"watch" json:"watch"`
 	RapidUpload   bool   `yaml:"rapid_upload" json:"rapid_upload"`

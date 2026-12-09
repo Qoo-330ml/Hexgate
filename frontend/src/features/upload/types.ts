@@ -5,6 +5,8 @@ export interface UploadTask {
   local_path: string
   remote_path: string
   conflict_mode: string
+  driver_name?: string
+  cookie_name?: string
   watch: boolean
   rapid_upload: boolean
   generate_strm: boolean

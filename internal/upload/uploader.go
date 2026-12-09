@@ -23,6 +23,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 type UploadDriver interface {
@@ -47,6 +48,15 @@ type uploadStrmGenerateDriver interface {
 
 type dirTreeExporter interface {
 	ExportDirTree(ctx context.Context, dirID string, timeout time.Duration) ([]string, error)
+}
+
+type rapidUploadCapability interface {
+	SupportsRapidUpload() bool
+}
+
+type uploadDriverStorageMeta interface {
+	Kind() vfs.Kind
+	GetAccountName() string
 }
 
 type FileStatus string
@@ -235,23 +245,19 @@ func (u *Uploader) getDriverForTask(taskIndex int) (UploadDriver, error) {
 		return nil, fmt.Errorf("加载配置失败: %w", err)
 	}
 
-	var cookieDrv *driver115.Driver115
-	var openDrv *driver115open.Driver115Open
+	var requested string
+	if taskIndex >= 0 && taskIndex < len(cfg.Upload.Tasks) {
+		task := cfg.Upload.Tasks[taskIndex]
+		requested = strings.TrimSpace(task.DriverName)
+		if requested == "" {
+			requested = strings.TrimSpace(task.CookieName)
+		}
+	}
 
 	activeCookies := cfg.ActiveCookies()
 	activeOpenAccounts := cfg.ActiveOpen115Accounts()
-	totalDrivers := len(activeCookies) + len(activeOpenAccounts)
-	if totalDrivers == 0 {
-		return nil, fmt.Errorf("没有可用的 Cookie 或 115 开放平台账号")
-	}
-	driverIndex := taskIndex
-	if driverIndex < 0 {
-		driverIndex = 0
-	}
-	driverIndex %= totalDrivers
 
-	if driverIndex < len(activeCookies) {
-		active := activeCookies[driverIndex]
+	buildCookieDriver := func(active gcfg.CookieEntry) (UploadDriver, error) {
 		d := &driver115.Driver115{}
 		d.SetAccountName(active.Name)
 		jsonData, _ := json.Marshal(map[string]string{"cookie": active.Cookie})
@@ -261,44 +267,85 @@ func (u *Uploader) getDriverForTask(taskIndex int) (UploadDriver, error) {
 		if err := d.LoginCheck(); err != nil {
 			return nil, fmt.Errorf("115 登录失败: %w", err)
 		}
-		cookieDrv = d
-	} else {
-		acc := activeOpenAccounts[driverIndex-len(activeCookies)]
-		clientID := cfg.Open115.ClientID
-		if clientID == "" {
-			clientID = "100195135"
-		}
-		d := driver115open.NewDriver115OpenWithExpiry(clientID, acc.RefreshToken, acc.AccessToken, acc.ExpiresIn, acc.TokenObtainedAt)
-		d.SetAccountName(acc.Name)
-		d.SetOnTokenRefresh(func(accessToken, refreshToken string) {
-			saveErr := gcfg.Update(u.configPath, func(saveCfg *gcfg.Config) error {
-				for i := range saveCfg.Open115.Accounts {
-					if saveCfg.Open115.Accounts[i].Name != acc.Name {
-						continue
-					}
-					saveCfg.Open115.Accounts[i].AccessToken = accessToken
-					if refreshToken != "" {
-						saveCfg.Open115.Accounts[i].RefreshToken = refreshToken
-					}
-					if expiresIn := d.GetExpiresIn(); expiresIn > 0 {
-						saveCfg.Open115.Accounts[i].ExpiresIn = expiresIn
-						saveCfg.Open115.Accounts[i].TokenObtainedAt = time.Now().Unix()
-					}
-					break
-				}
-				return nil
-			})
-			if saveErr != nil {
-				u.logger.Warnf("保存 115Open token 到配置文件失败: %v", saveErr)
-			}
-		})
-		if err := d.LoginCheck(); err != nil {
-			return nil, fmt.Errorf("115 开放平台登录失败: %w", err)
-		}
-		openDrv = d
+		dd := dualdriver.NewDualDriver(d, nil)
+		dd.SetQPS(cfg.Cookies.QPS)
+		return dd, nil
 	}
 
-	dd := dualdriver.NewDualDriver(cookieDrv, openDrv)
+	buildStorageDriver := func(storage gcfg.StorageEntry) (UploadDriver, error) {
+		dd, err := dualdriver.NewStorageDualDriver(storage)
+		if err != nil {
+			return nil, fmt.Errorf("初始化网盘存储失败 [%s]: %w", storage.Name, err)
+		}
+		if err := dd.LoginCheck(); err != nil {
+			return nil, fmt.Errorf("网盘存储连接检查失败 [%s]: %w", storage.Name, err)
+		}
+		return dd, nil
+	}
+
+	if requested != "" {
+		if storage := cfg.FindStorageByName(requested); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), requested) {
+			return buildStorageDriver(*storage)
+		}
+		for _, active := range activeCookies {
+			if strings.EqualFold(strings.TrimSpace(active.Name), requested) {
+				return buildCookieDriver(active)
+			}
+		}
+		return nil, fmt.Errorf("上传任务指定的网盘驱动不可用: %s", requested)
+	}
+
+	totalDrivers := len(activeCookies) + len(activeOpenAccounts)
+	if totalDrivers == 0 {
+		if storage := cfg.FindStorageByName(""); storage != nil {
+			return buildStorageDriver(*storage)
+		}
+		return nil, fmt.Errorf("没有可用的 115 账号或 WebDAV/OpenList 网盘存储")
+	}
+	driverIndex := taskIndex
+	if driverIndex < 0 {
+		driverIndex = 0
+	}
+	driverIndex %= totalDrivers
+
+	if driverIndex < len(activeCookies) {
+		return buildCookieDriver(activeCookies[driverIndex])
+	}
+
+	acc := activeOpenAccounts[driverIndex-len(activeCookies)]
+	clientID := cfg.Open115.ClientID
+	if clientID == "" {
+		clientID = "100195135"
+	}
+	d := driver115open.NewDriver115OpenWithExpiry(clientID, acc.RefreshToken, acc.AccessToken, acc.ExpiresIn, acc.TokenObtainedAt)
+	d.SetAccountName(acc.Name)
+	d.SetOnTokenRefresh(func(accessToken, refreshToken string) {
+		saveErr := gcfg.Update(u.configPath, func(saveCfg *gcfg.Config) error {
+			for i := range saveCfg.Open115.Accounts {
+				if saveCfg.Open115.Accounts[i].Name != acc.Name {
+					continue
+				}
+				saveCfg.Open115.Accounts[i].AccessToken = accessToken
+				if refreshToken != "" {
+					saveCfg.Open115.Accounts[i].RefreshToken = refreshToken
+				}
+				if expiresIn := d.GetExpiresIn(); expiresIn > 0 {
+					saveCfg.Open115.Accounts[i].ExpiresIn = expiresIn
+					saveCfg.Open115.Accounts[i].TokenObtainedAt = time.Now().Unix()
+				}
+				break
+			}
+			return nil
+		})
+		if saveErr != nil {
+			u.logger.Warnf("保存 115Open token 到配置文件失败: %v", saveErr)
+		}
+	})
+	if err := d.LoginCheck(); err != nil {
+		return nil, fmt.Errorf("115 开放平台登录失败: %w", err)
+	}
+
+	dd := dualdriver.NewDualDriver(nil, d)
 	dd.SetQPS(cfg.Cookies.QPS)
 	return dd, nil
 }
@@ -482,6 +529,10 @@ func (u *Uploader) listRemoteFiles(ctx context.Context, d UploadDriver, dirID st
 
 func (u *Uploader) buildRemotePathIndex(ctx context.Context, d UploadDriver, rootRemotePath, rootDirID string) (*remotePathIndex, error) {
 	idx := newRemotePathIndex(rootRemotePath, rootDirID)
+	_, storageType := driverStorageMeta(d)
+	if isCustomVFSStorage(storageType) {
+		return idx, nil
+	}
 	exporter, ok := d.(dirTreeExporter)
 	if !ok {
 		return idx, nil
@@ -576,6 +627,13 @@ func (u *Uploader) saveUploadManifest(localPath string, m *uploadManifest) {
 }
 
 func uploadManifestKey(task gcfg.UploadTask, relPath string) string {
+	driverKey := strings.TrimSpace(task.DriverName)
+	if driverKey == "" {
+		driverKey = strings.TrimSpace(task.CookieName)
+	}
+	if driverKey != "" {
+		return strings.Join([]string{task.Name, driverKey, normalizeRemotePath(task.RemotePath), filepath.ToSlash(relPath)}, "|")
+	}
 	return strings.Join([]string{task.Name, normalizeRemotePath(task.RemotePath), filepath.ToSlash(relPath)}, "|")
 }
 
@@ -617,7 +675,7 @@ func (u *Uploader) rememberUploadedFile(m *uploadManifest, task gcfg.UploadTask,
 	}
 }
 
-func (u *Uploader) skipFileFromUploadManifest(ctx context.Context, taskIndex, fileIndex int, task gcfg.UploadTask, lf FileEntry, sha1Value string) {
+func (u *Uploader) skipFileFromUploadManifest(ctx context.Context, drv UploadDriver, taskIndex, fileIndex int, task gcfg.UploadTask, lf FileEntry, sha1Value string) {
 	u.updateFileProgress(taskIndex, fileIndex, StatusSkipped, "已有本地上传缓存(SHA1匹配)")
 	u.mu.Lock()
 	progress := u.progress[taskIndex]
@@ -627,7 +685,7 @@ func (u *Uploader) skipFileFromUploadManifest(ctx context.Context, taskIndex, fi
 	}
 	u.mu.Unlock()
 	u.logger.Infof("[%s] 跳过(本地上传缓存): %s", task.Name, lf.RelPath)
-	u.generateStrmIfNeeded(ctx, nil, task, lf.RelPath, "", filepath.Base(lf.RelPath), "")
+	u.generateStrmIfNeeded(ctx, drv, task, lf.RelPath, "", filepath.Base(lf.RelPath), "")
 }
 
 func (u *Uploader) scanLocalFiles(localPath string) ([]FileEntry, error) {
@@ -662,12 +720,12 @@ func (u *Uploader) scanLocalFiles(localPath string) ([]FileEntry, error) {
 	return entries, err
 }
 
-func (u *Uploader) pendingFilesAfterUploadHistory(ctx context.Context, taskIndex int, task gcfg.UploadTask, localFiles []FileEntry, manifest *uploadManifest) []indexedFile {
+func (u *Uploader) pendingFilesAfterUploadHistory(ctx context.Context, drv UploadDriver, taskIndex int, task gcfg.UploadTask, localFiles []FileEntry, manifest *uploadManifest) []indexedFile {
 	pending := make([]indexedFile, 0, len(localFiles))
 	if u.store == nil || u.store.DB == nil || u.store.UploadRecords == nil {
 		for i, lf := range localFiles {
 			if sha1Value, ok := u.cachedFileSHA1(manifest, task, lf); ok {
-				u.skipFileFromUploadManifest(ctx, taskIndex, i, task, lf, sha1Value)
+				u.skipFileFromUploadManifest(ctx, drv, taskIndex, i, task, lf, sha1Value)
 				continue
 			}
 			pending = append(pending, indexedFile{Index: i, File: lf})
@@ -681,7 +739,7 @@ func (u *Uploader) pendingFilesAfterUploadHistory(ctx context.Context, taskIndex
 		}
 
 		if sha1Value, ok := u.cachedFileSHA1(manifest, task, lf); ok {
-			u.skipFileFromUploadManifest(ctx, taskIndex, i, task, lf, sha1Value)
+			u.skipFileFromUploadManifest(ctx, drv, taskIndex, i, task, lf, sha1Value)
 			continue
 		}
 
@@ -717,7 +775,7 @@ func (u *Uploader) pendingFilesAfterUploadHistory(ctx context.Context, taskIndex
 		}
 		u.mu.Unlock()
 		u.logger.Infof("[%s] 跳过(历史上传记录): %s", task.Name, lf.RelPath)
-		u.generateStrmIfNeeded(ctx, nil, task, lf.RelPath, "", filepath.Base(lf.RelPath), "")
+		u.generateStrmIfNeeded(ctx, drv, task, lf.RelPath, "", filepath.Base(lf.RelPath), "")
 	}
 
 	return pending
@@ -936,7 +994,7 @@ func (u *Uploader) executeTask(ctx context.Context, taskIndex int, task gcfg.Upl
 	manifest := u.loadUploadManifest(task.LocalPath)
 	defer u.saveUploadManifest(task.LocalPath, manifest)
 
-	pendingFiles := u.pendingFilesAfterUploadHistory(ctx, taskIndex, task, localFiles, manifest)
+	pendingFiles := u.pendingFilesAfterUploadHistory(ctx, d, taskIndex, task, localFiles, manifest)
 	if len(pendingFiles) == 0 {
 		u.logger.Infof("[%s] 本地文件均已有成功上传记录，无需检查远程目录", task.Name)
 		return
@@ -1165,7 +1223,7 @@ func (u *Uploader) processFile(ctx context.Context, d UploadDriver, taskIndex in
 	fileName := filepath.Base(lf.RelPath)
 
 	if rf, exists := remoteFiles[fileName]; exists {
-		if rf.Sha1 == localSHA1 {
+		if rf.Sha1 != "" && strings.EqualFold(rf.Sha1, localSHA1) {
 			u.updateFileProgress(taskIndex, fileIndex, StatusSkipped, "远程已存在相同文件(SHA1匹配)")
 			u.mu.Lock()
 			progress.Files[fileIndex].RemoteSHA1 = rf.Sha1
@@ -1205,7 +1263,7 @@ func (u *Uploader) processFile(ctx context.Context, d UploadDriver, taskIndex in
 	targetDirID := dirID
 
 	var uploadResult *models.UploadResult
-	if task.RapidUpload {
+	if task.RapidUpload && supportsRapidUpload(d) {
 		uploadResult, err = u.tryRapidUploadWithCooldowns(ctx, d, taskIndex, fileIndex, task.Name, lf, targetDirID)
 		if err != nil {
 			u.updateFileProgress(taskIndex, fileIndex, StatusFailed, fmt.Sprintf("秒传失败: %v", err))
@@ -1338,15 +1396,17 @@ func (u *Uploader) generateStrmIfNeeded(ctx context.Context, drv UploadDriver, t
 		return
 	}
 	remotePath := uploadRemoteFilePath(task.RemotePath, relPath)
-	matches := matchingUploadStrmTasks(cfg, remotePath)
+	storageName, storageType := driverStorageMeta(drv)
+	matches := matchingUploadStrmTasksForDriver(cfg, remotePath, task, storageName, storageType)
 	if len(matches) == 0 {
 		u.logger.Warnf("[%s] 上传后的远程路径未匹配任何启用的 STRM 任务，跳过生成: %s", task.Name, remotePath)
 		return
 	}
 
 	for _, match := range matches {
+		resolvedName, resolvedType := resolveUploadStrmTargetStorage(cfg, match.Task, storageName, storageType)
 		taskPickCode := pickCode
-		if strmTaskUsesPickCode(match.Task) && taskPickCode == "" {
+		if !isCustomVFSStorage(resolvedType) && strmTaskUsesPickCode(match.Task) && taskPickCode == "" && targetDirID != "" {
 			resolved, err := resolveUploadedPickCode(ctx, drv, targetDirID, fileName)
 			if err != nil {
 				u.logger.Warnf("[%s] 获取上传文件 pickCode 失败，跳过 STRM 任务 #%d (%s): %v", task.Name, match.Index, match.Task.Name, err)
@@ -1354,7 +1414,7 @@ func (u *Uploader) generateStrmIfNeeded(ctx context.Context, drv UploadDriver, t
 			}
 			taskPickCode = resolved
 		}
-		if err := writeUploadStrmWithTask(cfg, match.Task, remotePath, task.Name, cfg.RedirectHost(), taskPickCode, u.logger); err != nil {
+		if err := writeUploadStrmWithStorage(cfg, match.Task, remotePath, task.Name, cfg.RedirectHostForPort(match.Task.RedirectPort), taskPickCode, resolvedName, resolvedType, u.logger); err != nil {
 			u.logger.Warnf("[%s] 生成 STRM 失败，任务 #%d (%s): %v", task.Name, match.Index, match.Task.Name, err)
 		}
 	}
@@ -1382,12 +1442,13 @@ func (u *Uploader) generateStrmForNormalUploads(ctx context.Context, drv UploadD
 	}
 
 	mediaExts := cfg.Strm.MediaExtMap()
+	storageName, storageType := driverStorageMeta(drv)
 	matched := make(map[int]uploadStrmTaskMatch)
 	for _, candidate := range candidates {
 		if !mediaExts[strings.ToLower(filepath.Ext(candidate.RemotePath))] {
 			continue
 		}
-		for _, match := range matchingUploadStrmTasks(cfg, candidate.RemotePath) {
+		for _, match := range matchingUploadStrmTasksForDriver(cfg, candidate.RemotePath, task, storageName, storageType) {
 			matched[match.Index] = match
 		}
 	}
@@ -1413,7 +1474,8 @@ func (u *Uploader) generateStrmForNormalUploads(ctx context.Context, drv UploadD
 	u.logger.Infof("[%s] 普通上传文件 %d 个，达到阈值 %d，改用 STRM 任务批量生成", task.Name, len(candidates), normalUploadStrmFullGenerationThreshold)
 	for _, index := range indexes {
 		match := matched[index]
-		if err := u.runMatchedStrmTask(ctx, genDrv, cfg, match.Task, task.Name, index); err != nil {
+		resolvedName, resolvedType := resolveUploadStrmTargetStorage(cfg, match.Task, storageName, storageType)
+		if err := u.runMatchedStrmTask(ctx, genDrv, cfg, match.Task, task.Name, index, resolvedName, resolvedType); err != nil {
 			u.logger.Warnf("[%s] 批量生成 STRM 任务 #%d (%s) 失败: %v", task.Name, index, match.Task.Name, err)
 		}
 	}
@@ -1448,7 +1510,7 @@ func (u *Uploader) shouldDeferNormalUploadPickCode(task gcfg.UploadTask, pending
 	return false
 }
 
-func (u *Uploader) runMatchedStrmTask(ctx context.Context, drv uploadStrmGenerateDriver, cfg *gcfg.Config, task gcfg.StrmTask, uploadTaskName string, taskIndex int) error {
+func (u *Uploader) runMatchedStrmTask(ctx context.Context, drv uploadStrmGenerateDriver, cfg *gcfg.Config, task gcfg.StrmTask, uploadTaskName string, taskIndex int, storageName, storageType string) error {
 	outputDir := task.OutputDir
 	if outputDir == "" {
 		outputDir = cfg.Strm.OutputDir
@@ -1463,10 +1525,12 @@ func (u *Uploader) runMatchedStrmTask(ctx context.Context, drv uploadStrmGenerat
 		OutputDir:        task.OutputDir,
 		StripPrefix:      task.StripPrefix,
 		StrmFormat:       task.StrmFormat,
+		StorageName:      storageName,
+		StorageType:      storageType,
 		DownloadMetadata: task.DownloadMetadata,
 	}
 	genCfg := strm.GenConfig{
-		RedirectHost:   cfg.RedirectHost(),
+		RedirectHost:   cfg.RedirectHostForPort(task.RedirectPort),
 		APIDelayMs:     cfg.Strm.APIDelayMs,
 		MediaExtMap:    cfg.Strm.MediaExtMap(),
 		MetadataExtMap: cfg.Strm.MetadataExtMap(),
@@ -1545,6 +1609,10 @@ func uploadRemoteFilePath(remoteRoot, relPath string) string {
 }
 
 func writeUploadStrmWithTask(cfg *gcfg.Config, task gcfg.StrmTask, remotePath, uploadTaskName, redirectHost, pickCode string, logger *zap.SugaredLogger) error {
+	return writeUploadStrmWithStorage(cfg, task, remotePath, uploadTaskName, redirectHost, pickCode, "", "", logger)
+}
+
+func writeUploadStrmWithStorage(cfg *gcfg.Config, task gcfg.StrmTask, remotePath, uploadTaskName, redirectHost, pickCode, storageName, storageType string, logger *zap.SugaredLogger) error {
 	cleanRoot := normalizeRemotePath(task.Path)
 	if cleanRoot == "" {
 		return fmt.Errorf("所选 STRM 任务缺少来源路径")
@@ -1568,15 +1636,20 @@ func writeUploadStrmWithTask(cfg *gcfg.Config, task gcfg.StrmTask, remotePath, u
 			logger.Infof("[%s] "+format, append([]interface{}{uploadTaskName}, args...)...)
 		}
 	}
-	preferPickCode := strmTaskUsesPickCode(task)
-	if preferPickCode && pickCode == "" {
+	isCustomStorage := isCustomVFSStorage(storageType)
+	preferPickCode := !isCustomStorage && strmTaskUsesPickCode(task)
+	entry := strm.MediaEntry{Path: remotePath, PickCode: pickCode}
+	if isCustomStorage {
+		entry.StorageName = strings.TrimSpace(storageName)
+		entry.PickCode = ""
+	} else if preferPickCode && pickCode == "" {
 		return fmt.Errorf("所选 STRM 任务为 pickcode 形式，但上传文件缺少 pickCode")
 	}
 	created, skipped, overwritten, failed, _ := strm.WriteStrmFilesDetailed(
 		redirectHost,
 		mode,
 		task.StripPrefix,
-		[]strm.MediaEntry{{Path: remotePath, PickCode: pickCode}},
+		[]strm.MediaEntry{entry},
 		outputDir,
 		cleanRoot,
 		preferPickCode,
@@ -1589,6 +1662,67 @@ func writeUploadStrmWithTask(cfg *gcfg.Config, task gcfg.StrmTask, remotePath, u
 		logger.Infof("[%s] 已按 STRM 任务生成 STRM: %s (新建=%d, 跳过=%d, 覆盖=%d)", uploadTaskName, remotePath, created, skipped, overwritten)
 	}
 	return nil
+}
+
+func driverStorageMeta(d UploadDriver) (storageName, storageType string) {
+	meta, ok := d.(uploadDriverStorageMeta)
+	if !ok || meta == nil {
+		return "", ""
+	}
+	return strings.TrimSpace(meta.GetAccountName()), strings.ToLower(strings.TrimSpace(string(meta.Kind())))
+}
+
+func isCustomVFSStorage(storageType string) bool {
+	t := strings.ToLower(strings.TrimSpace(storageType))
+	return t != "" && t != string(vfs.Kind115)
+}
+
+func supportsRapidUpload(d UploadDriver) bool {
+	capDrv, ok := d.(rapidUploadCapability)
+	if !ok || capDrv == nil {
+		return true
+	}
+	return capDrv.SupportsRapidUpload()
+}
+
+func resolveUploadStrmTargetStorage(cfg *gcfg.Config, strmTask gcfg.StrmTask, fallbackName, fallbackType string) (string, string) {
+	req := strings.TrimSpace(strmTask.DriverName)
+	if req != "" && cfg != nil {
+		if storage := cfg.FindStorageByName(req); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), req) {
+			return strings.TrimSpace(storage.Name), strings.ToLower(strings.TrimSpace(storage.Type))
+		}
+		return req, string(vfs.Kind115)
+	}
+	if strings.TrimSpace(fallbackName) != "" || strings.TrimSpace(fallbackType) != "" {
+		return strings.TrimSpace(fallbackName), strings.ToLower(strings.TrimSpace(fallbackType))
+	}
+	return "", ""
+}
+
+func matchingUploadStrmTasksForDriver(cfg *gcfg.Config, remotePath string, uploadTask gcfg.UploadTask, storageName, storageType string) []uploadStrmTaskMatch {
+	allMatches := matchingUploadStrmTasks(cfg, remotePath)
+	if len(allMatches) == 0 {
+		return nil
+	}
+	uploadReq := strings.TrimSpace(storageName)
+	if uploadReq == "" {
+		uploadReq = strings.TrimSpace(uploadTask.DriverName)
+	}
+	if uploadReq == "" {
+		uploadReq = strings.TrimSpace(uploadTask.CookieName)
+	}
+	if uploadReq == "" && !isCustomVFSStorage(storageType) {
+		return allMatches
+	}
+	filtered := make([]uploadStrmTaskMatch, 0, len(allMatches))
+	for _, match := range allMatches {
+		strmReq := strings.TrimSpace(match.Task.DriverName)
+		if strmReq != "" && uploadReq != "" && !strings.EqualFold(strmReq, uploadReq) {
+			continue
+		}
+		filtered = append(filtered, match)
+	}
+	return filtered
 }
 
 func isRemotePathWithin(path, root string) bool {

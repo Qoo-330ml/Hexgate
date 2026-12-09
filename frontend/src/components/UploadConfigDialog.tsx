@@ -16,7 +16,7 @@ import {
   DialogDescription,
   DialogFooter,
 } from "@/components/ui/dialog"
-import { type ConfigData, type ConfigValue, defaultConfig, getErrorMessage, hasActive115Cookie, mergeDefaults, updateConfigByPath } from "@/lib/config"
+import { type ConfigData, type ConfigValue, defaultConfig, getErrorMessage, hasActiveCloudStorage, listCloudDriverOptions, mergeDefaults, updateConfigByPath } from "@/lib/config"
 import RemoteFolderPicker from "@/components/RemoteFolderPicker"
 import { useAutoSave } from "@/lib/autoSave"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
@@ -75,7 +75,13 @@ export default function UploadConfigDialog({ open, onOpenChange, onSaved }: Uplo
   const [config, setConfig] = useState<ConfigData>(defaultConfig)
   const [message, setMessage] = useState<{ type: "success" | "error"; text: string } | null>(null)
   const [loaded, setLoaded] = useState(false)
-  const folderBrowseDisabledReason = hasActive115Cookie(config) ? "" : "未配置可用的 115 Cookie 账号，无法浏览云端目录；你仍可手动输入路径。"
+  const folderBrowseDisabledReason = hasActiveCloudStorage(config) ? "" : "未配置可用的 115 Cookie 或 WebDAV / OpenList 云存储，无法浏览云端目录；你仍可手动输入路径。"
+  const driverOptions = listCloudDriverOptions(config)
+  const customStorageNames = new Set(
+    (config.storages ?? [])
+      .map(s => s.name?.trim())
+      .filter((name): name is string => Boolean(name))
+  )
 
   useEffect(() => {
     if (open && !loaded) {
@@ -139,6 +145,7 @@ export default function UploadConfigDialog({ open, onOpenChange, onSaved }: Uplo
                 local_path: "",
                 remote_path: "",
                 conflict_mode: "skip",
+                driver_name: "",
                 watch: true,
                 rapid_upload: true,
                 generate_strm: false,
@@ -149,7 +156,10 @@ export default function UploadConfigDialog({ open, onOpenChange, onSaved }: Uplo
               <Plus className="h-3.5 w-3.5" />添加
             </Button>
           </div>
-          {config.upload.tasks.map((task, i) => (
+          {config.upload.tasks.map((task, i) => {
+            const selectedDriver = task.driver_name?.trim() ?? ""
+            const isCustomStorage = selectedDriver !== "" && customStorageNames.has(selectedDriver)
+            return (
             <Card key={i} className="bg-card">
               <CardContent className="pt-4 space-y-3">
                 <div className="flex items-center justify-between">
@@ -184,16 +194,22 @@ export default function UploadConfigDialog({ open, onOpenChange, onSaved }: Uplo
                       />
                       <span className="text-xs text-muted-foreground whitespace-nowrap">自动监控</span>
                     </label>
-                    <label className="flex items-center gap-1.5 cursor-pointer">
+                    <label
+                      className={`flex items-center gap-1.5 ${isCustomStorage ? "cursor-not-allowed opacity-50" : "cursor-pointer"}`}
+                      title={isCustomStorage ? "WebDAV / OpenList 不支持 115 秒传，将自动使用普通上传" : "优先尝试 115 秒传"}
+                    >
                       <Switch
-                        checked={task.rapid_upload}
+                        checked={!isCustomStorage && task.rapid_upload}
+                        disabled={isCustomStorage}
                         onCheckedChange={(v) => {
                           const tasks = [...config.upload.tasks]
                           tasks[i] = { ...tasks[i], rapid_upload: v }
                           updateConfig(["upload", "tasks"], tasks)
                         }}
                       />
-                      <span className="text-xs text-muted-foreground whitespace-nowrap">秒传</span>
+                      <span className="text-xs text-muted-foreground whitespace-nowrap">
+                        {isCustomStorage ? "秒传(仅115)" : "秒传"}
+                      </span>
                     </label>
                     <label className="flex items-center gap-1.5 cursor-pointer">
                       <Switch
@@ -232,10 +248,35 @@ export default function UploadConfigDialog({ open, onOpenChange, onSaved }: Uplo
                     />
                   </div>
                   <div className="space-y-1">
-                    <Label className="text-xs">115 远程路径</Label>
+                    <Label className="text-xs">云存储源</Label>
+                    <Select
+                      value={selectedDriver || "__default__"}
+                      onValueChange={v => {
+                        const tasks = [...config.upload.tasks]
+                        tasks[i] = { ...tasks[i], driver_name: v === "__default__" ? "" : v }
+                        updateConfig(["upload", "tasks"], tasks)
+                      }}
+                    >
+                      <SelectTrigger>
+                        <SelectValue placeholder="自动（默认存储）" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="__default__">自动（优先 115，否则默认云存储）</SelectItem>
+                        {driverOptions.map(opt => (
+                          <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
+                        ))}
+                        {selectedDriver && !driverOptions.some(opt => opt.value === selectedDriver) && (
+                          <SelectItem value={selectedDriver}>{selectedDriver}（未匹配到已启用配置）</SelectItem>
+                        )}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs">云端远程路径</Label>
                     <RemoteFolderPicker
                       value={task.remote_path}
-                      placeholder="从 115 根目录选择"
+                      driverName={selectedDriver}
+                      placeholder="从云端根目录选择"
                       browseDisabledReason={folderBrowseDisabledReason}
                       onChange={remotePath => {
                         const tasks = [...config.upload.tasks]
@@ -287,7 +328,8 @@ export default function UploadConfigDialog({ open, onOpenChange, onSaved }: Uplo
                 </div>
               </CardContent>
             </Card>
-          ))}
+            )
+          })}
           {config.upload.tasks.length === 0 && (
             <p className="text-sm text-muted-foreground text-center py-4">暂无上传任务，点击上方「添加」按钮创建</p>
           )}

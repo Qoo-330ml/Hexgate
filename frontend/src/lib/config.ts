@@ -67,6 +67,7 @@ export interface UploadTask {
   local_path: string
   remote_path: string
   conflict_mode: string
+  driver_name?: string
   watch: boolean
   rapid_upload: boolean
   generate_strm: boolean
@@ -319,6 +320,7 @@ const defaultUploadTask: UploadTask = {
   local_path: "",
   remote_path: "",
   conflict_mode: "skip",
+  driver_name: "",
   watch: true,
   rapid_upload: true,
   generate_strm: false,

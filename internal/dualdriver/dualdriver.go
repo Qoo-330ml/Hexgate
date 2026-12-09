@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/driver115"
@@ -455,25 +457,58 @@ func (d *DualDriver) DownloadInfoWithUA(ctx context.Context, pickCode string, ua
 	return nil, fmt.Errorf("cookie 驱动不可用")
 }
 
+func (d *DualDriver) SupportsRapidUpload() bool {
+	return d != nil && d.cookieDriver != nil
+}
+
 func (d *DualDriver) UploadFile(ctx context.Context, dirID, localPath string) (*models.UploadResult, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.UploadFile(ctx, dirID, localPath)
 	}
-	return d.cookieDriver.UploadFile(ctx, dirID, localPath)
+	if d.vfsDriver == nil {
+		return nil, fmt.Errorf("存储驱动不可用")
+	}
+	f, err := os.Open(localPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("不能直接上传目录: %s", localPath)
+	}
+	fileName := filepath.Base(localPath)
+	if err := d.UploadReader(ctx, dirID, fileName, info.Size(), f); err != nil {
+		return nil, err
+	}
+	return &models.UploadResult{
+		Success:  true,
+		FileName: fileName,
+		FileSize: info.Size(),
+		IsRapid:  false,
+	}, nil
 }
 
 func (d *DualDriver) UploadFileWithoutPickCode(ctx context.Context, dirID, localPath string) (*models.UploadResult, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.UploadFileWithoutPickCode(ctx, dirID, localPath)
 	}
-	return d.cookieDriver.UploadFileWithoutPickCode(ctx, dirID, localPath)
+	return d.UploadFile(ctx, dirID, localPath)
 }
 
 func (d *DualDriver) TryRapidUpload(ctx context.Context, dirID, localPath string) (*models.UploadResult, bool, error) {
-	if d.cookieDriver == nil {
-		return nil, false, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.TryRapidUpload(ctx, dirID, localPath)
 	}
-	return d.cookieDriver.TryRapidUpload(ctx, dirID, localPath)
+	if d.vfsDriver != nil {
+		// 非 115 VFS 存储不支持秒传，直接回落到普通上传。
+		return nil, false, nil
+	}
+	return nil, false, fmt.Errorf("存储驱动不可用")
 }
 
 func (d *DualDriver) UploadReader(ctx context.Context, dirID, fileName string, fileSize int64, reader io.ReadSeeker) error {

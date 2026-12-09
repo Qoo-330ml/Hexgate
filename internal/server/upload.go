@@ -25,6 +25,7 @@ func getUploadTasks(c *gin.Context) {
 		LocalPath     string `json:"local_path"`
 		RemotePath    string `json:"remote_path"`
 		ConflictMode  string `json:"conflict_mode"`
+		DriverName    string `json:"driver_name"`
 		CookieName    string `json:"cookie_name"`
 		Watch         bool   `json:"watch"`
 		RapidUpload   bool   `json:"rapid_upload"`
@@ -42,6 +43,7 @@ func getUploadTasks(c *gin.Context) {
 			LocalPath:     t.LocalPath,
 			RemotePath:    t.RemotePath,
 			ConflictMode:  t.ConflictMode,
+			DriverName:    t.DriverName,
 			CookieName:    t.CookieName,
 			Watch:         t.Watch,
 			RapidUpload:   t.RapidUpload,
