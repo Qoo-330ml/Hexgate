@@ -149,3 +149,84 @@ func TestWebDAVDriverOperationsAndUDSPlugin(t *testing.T) {
 		t.Fatalf("unexpected stream URL: %q", res.URL)
 	}
 }
+
+func TestWebDAVMultiPropstatAndDirDelete(t *testing.T) {
+	var deletedPaths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PROPFIND":
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusMultiStatus)
+			if r.URL.Path == "/dav/OldDir" || r.URL.Path == "/dav/OldDir/" {
+				_, _ = io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/OldDir/</D:href>
+    <D:propstat><D:prop><D:displayname>OldDir</D:displayname></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+    <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/Ghost.mkv</D:href>
+    <D:propstat><D:prop><D:getcontentlength/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>
+  </D:response>
+</D:multistatus>`)
+				return
+			}
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/Split.mkv</D:href>
+    <D:propstat><D:prop><D:displayname>Split.mkv</D:displayname></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+    <D:propstat><D:prop><D:getcontentlength>4096</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+    <D:propstat><D:prop><D:getetag/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>
+  </D:response>
+</D:multistatus>`)
+		case http.MethodDelete:
+			deletedPaths = append(deletedPaths, r.URL.Path)
+			if r.URL.Path == "/dav/OldDir/" {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.WriteHeader(http.StatusConflict)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	drv, err := NewDriver(Config{
+		Name:    "dav-multi",
+		BaseURL: srv.URL + "/dav",
+	})
+	if err != nil {
+		t.Fatalf("NewDriver error: %v", err)
+	}
+	ctx := context.Background()
+
+	entry, err := drv.StatByPath(ctx, "/Split.mkv")
+	if err != nil {
+		t.Fatalf("StatByPath error: %v", err)
+	}
+	if entry.Size != 4096 || entry.Name != "Split.mkv" {
+		t.Fatalf("expected merged propstats (size=4096, name=Split.mkv), got %+v", entry)
+	}
+
+	entries, err := drv.propfind(ctx, "/OldDir", "1")
+	if err != nil {
+		t.Fatalf("propfind error: %v", err)
+	}
+	if len(entries) != 1 || !entries[0].IsDir {
+		t.Fatalf("expected 404-only Ghost.mkv skipped and OldDir dir parsed, got %+v", entries)
+	}
+
+	if err := drv.Delete(ctx, "/OldDir"); err != nil {
+		t.Fatalf("Delete directory error: %v", err)
+	}
+	if len(deletedPaths) == 0 || deletedPaths[len(deletedPaths)-1] != "/dav/OldDir/" {
+		t.Fatalf("expected trailing-slash DELETE for directory, got %+v", deletedPaths)
+	}
+
+	if err := drv.UploadStream(ctx, "/", "../bad.txt", 1, bytes.NewReader([]byte("x"))); err == nil {
+		t.Fatalf("expected error for traversal upload filename")
+	}
+}

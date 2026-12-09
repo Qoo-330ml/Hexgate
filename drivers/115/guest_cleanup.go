@@ -66,10 +66,12 @@ func (p *Plugin115) cleanGuestAccountBySpace(ctx context.Context, guest *poolGue
 		}
 		batch := fileIDs[start:end]
 		if err := guest.driver.Delete(ctx, batch...); err != nil {
+			p.purgeDownloadCachesForAccount(guest.name)
 			return err
 		}
 		p.state.DeleteGuestFilesByIDs(guest.name, batch)
 	}
+	p.purgeDownloadCachesForAccount(guest.name)
 	return nil
 }
 

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Qoo-330ml/Hexgate/drivers/115/internal/httpx"
 	hash "github.com/Qoo-330ml/Hexgate/drivers/115/internal/p115/crypto"
 	cipher "github.com/Qoo-330ml/Hexgate/drivers/115/internal/p115/crypto/ec115"
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
@@ -261,9 +262,10 @@ func (c *Pan115Client) rapidUpload(fileSize int64, fileName, dirID, preID, fileI
 	}
 
 	userID := strconv.FormatInt(c.UserID, 10)
+	curAppVer := GetAppVer()
 	form := url.Values{}
 	form.Set("appid", "0")
-	form.Set("appversion", appVer)
+	form.Set("appversion", curAppVer)
 	form.Set("userid", userID)
 	form.Set("filename", fileName)
 	form.Set("filesize", fileSizeStr)
@@ -276,7 +278,8 @@ func (c *Pan115Client) rapidUpload(fileSize int64, fileName, dirID, preID, fileI
 	if len(initialSign) >= 2 {
 		signKey, signVal = initialSign[0], initialSign[1]
 	}
-	for retry := true; retry; {
+	const maxRapidAttempts = 5
+	for attempt := 0; attempt < maxRapidAttempts; attempt++ {
 		t := NowMilli()
 
 		if encodedToken, err = ecdhCipher.EncodeToken(t.ToInt64()); err != nil {
@@ -307,29 +310,37 @@ func (c *Pan115Client) rapidUpload(fileSize int64, fileName, dirID, preID, fileI
 			return nil, err
 		}
 		data := resp.RawBody()
-		defer data.Close()
-		if bodyBytes, err = io.ReadAll(data); err != nil {
+		if data == nil {
+			return nil, ErrUnexpected
+		}
+		bodyBytes, err = httpx.ReadAllLimited(data, httpx.MaxResponseBytes)
+		_ = data.Close()
+		if err != nil {
 			return nil, err
 		}
 		if decrypted, err = ecdhCipher.Decrypt(bodyBytes); err != nil {
 			return nil, err
 		}
+		result = UploadInitResp{}
 		if err = CheckErr(json.Unmarshal(decrypted, &result), &result, resp); err != nil {
 			return nil, err
 		}
+		result.SHA1 = fileID
 		if result.Status == 7 {
 			if r == nil {
 				return &result, &RapidUploadRangeRequiredError{SignKey: result.SignKey, SignCheck: result.SignCheck}
+			}
+			if attempt == maxRapidAttempts-1 {
+				return nil, fmt.Errorf("rapid upload exceeded max signature challenge retries")
 			}
 			// Update signKey & signVal
 			signKey = result.SignKey
 			if signVal, err = c.UploadDigestRange(r, result.SignCheck); err != nil {
 				return nil, fmt.Errorf("calculate upload sign range %q failed: %w", result.SignCheck, err)
 			}
-		} else {
-			retry = false
+			continue
 		}
-		result.SHA1 = fileID
+		break
 	}
 
 	return &result, nil
@@ -339,14 +350,22 @@ const (
 	md5Salt = "Qclm8MGWUv59TnrR0XPg"
 )
 
-var appVer = "30.5.1"
+var (
+	appVerMu sync.RWMutex
+	appVer   = "30.5.1"
+)
 
 func SetAppVer(ver string) {
+	appVerMu.Lock()
 	appVer = ver
+	appVerMu.Unlock()
 }
 
 func GetAppVer() string {
-	return appVer
+	appVerMu.RLock()
+	v := appVer
+	appVerMu.RUnlock()
+	return v
 }
 
 func (c *Pan115Client) UploadDigestRange(r io.ReadSeeker, rangeSpec string) (result string, err error) {
@@ -388,7 +407,7 @@ func (c *Pan115Client) GenerateSignature(fileID, target string) string {
 func (c *Pan115Client) GenerateToken(fileID, preID, timeStamp, fileSize, signKey, signVal string) string {
 	userID := strconv.FormatInt(c.UserID, 10)
 	userIDMd5 := md5.Sum([]byte(userID))
-	tokenMd5 := md5.Sum([]byte(md5Salt + fileID + fileSize + signKey + signVal + userID + timeStamp + hex.EncodeToString(userIDMd5[:]) + appVer))
+	tokenMd5 := md5.Sum([]byte(md5Salt + fileID + fileSize + signKey + signVal + userID + timeStamp + hex.EncodeToString(userIDMd5[:]) + GetAppVer()))
 	return hex.EncodeToString(tokenMd5[:])
 }
 

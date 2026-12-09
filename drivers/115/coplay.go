@@ -20,6 +20,8 @@ type coPlaySession struct {
 	PickCode  string
 	FileName  string
 	ExpiresAt time.Time
+	readyCh   chan struct{}
+	initErr   error
 }
 
 type coPlayCopyExpiry struct {
@@ -141,6 +143,26 @@ func (p *Plugin115) assignCoPlaySession(ctx context.Context, entry *poolDriverEn
 	p.coPlayMu.Lock()
 	if existing, ok := p.coPlaySessions[sessionKey]; ok && now.Before(existing.ExpiresAt) &&
 		(entryName == "" || existing.EntryName == "" || existing.EntryName == entryName) {
+		if existing.readyCh != nil {
+			readyCh := existing.readyCh
+			p.coPlayMu.Unlock()
+			select {
+			case <-readyCh:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			p.coPlayMu.Lock()
+			if existing.initErr != nil {
+				err := existing.initErr
+				p.coPlayMu.Unlock()
+				return nil, err
+			}
+			existing.ExpiresAt = time.Now().Add(time.Duration(ttl) * time.Second)
+			cp := *existing
+			cp.readyCh = nil
+			p.coPlayMu.Unlock()
+			return &cp, nil
+		}
 		existing.ExpiresAt = now.Add(time.Duration(ttl) * time.Second)
 		cp := *existing
 		p.coPlayMu.Unlock()
@@ -177,26 +199,40 @@ func (p *Plugin115) assignCoPlaySession(ctx context.Context, entry *poolDriverEn
 		p.coPlayMu.Unlock()
 		return &cp, nil
 	}
-	p.coPlayMu.Unlock()
 
-	clonePath, cloneFile, err := p.ensureCoPlayCopy(ctx, entry, path115, slot, source)
-	if err != nil {
-		return nil, err
-	}
-
-	p.coPlayMu.Lock()
-	session := &coPlaySession{
+	// Reserve the slot before unlocking so concurrent clients for the same path receive distinct slots.
+	reserved := &coPlaySession{
 		Path:      path115,
 		ClientIP:  clientIP,
 		EntryName: entryName,
 		Slot:      slot,
-		ClonePath: clonePath,
-		PickCode:  cloneFile.PickCode,
-		FileName:  cloneFile.Name,
-		ExpiresAt: time.Now().Add(time.Duration(ttl) * time.Second),
+		ExpiresAt: now.Add(time.Duration(ttl) * time.Second),
+		readyCh:   make(chan struct{}),
 	}
-	p.coPlaySessions[sessionKey] = session
-	cp := *session
+	p.coPlaySessions[sessionKey] = reserved
+	p.coPlayMu.Unlock()
+
+	clonePath, cloneFile, err := p.ensureCoPlayCopy(ctx, entry, path115, slot, source)
+	if err != nil {
+		p.coPlayMu.Lock()
+		reserved.initErr = err
+		if p.coPlaySessions[sessionKey] == reserved {
+			delete(p.coPlaySessions, sessionKey)
+		}
+		close(reserved.readyCh)
+		p.coPlayMu.Unlock()
+		return nil, err
+	}
+
+	p.coPlayMu.Lock()
+	reserved.ClonePath = clonePath
+	reserved.PickCode = cloneFile.PickCode
+	reserved.FileName = cloneFile.Name
+	reserved.ExpiresAt = time.Now().Add(time.Duration(ttl) * time.Second)
+	ch := reserved.readyCh
+	reserved.readyCh = nil
+	close(ch)
+	cp := *reserved
 	p.coPlayMu.Unlock()
 	return &cp, nil
 }

@@ -146,3 +146,86 @@ func TestOpenListDriverLoginResolveAndUDSPlugin(t *testing.T) {
 		t.Fatalf("expected StreamModeProxy when custom Referer header required, got %s", res.Mode)
 	}
 }
+
+func TestOpenListHeaderStringAndUpstreamUAProxy(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch body["path"] {
+		case "/plain.mkv":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"data": map[string]any{
+					"name":    "plain.mkv",
+					"size":    100,
+					"is_dir":  false,
+					"raw_url": "https://cdn.example/plain.mkv",
+					"header":  "",
+				},
+			})
+		case "/readme-dir":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"data": map[string]any{
+					"name":   "readme-dir",
+					"is_dir": true,
+					"header": "# Directory Readme",
+				},
+			})
+		case "/ua-only.mkv":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"data": map[string]any{
+					"name":    "ua-only.mkv",
+					"size":    200,
+					"is_dir":  false,
+					"raw_url": "https://cdn.example/ua-only.mkv",
+					"header": map[string]string{
+						"User-Agent": "SpecialCDN/2.0",
+					},
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 404, "message": "not found"})
+		}
+	}))
+	defer srv.Close()
+
+	drv, err := NewDriver(Config{
+		Name:    "ol-test",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewDriver error: %v", err)
+	}
+	ctx := context.Background()
+
+	res, err := drv.ResolveStream(ctx, "/plain.mkv", "Emby/4.8")
+	if err != nil {
+		t.Fatalf("ResolveStream with empty string header failed: %v", err)
+	}
+	if res.Mode != vfsplugin.StreamModeRedirect {
+		t.Fatalf("expected redirect mode for string header, got %s", res.Mode)
+	}
+
+	dirEntry, err := drv.StatByPath(ctx, "/readme-dir")
+	if err != nil || !dirEntry.IsDir {
+		t.Fatalf("StatByPath with markdown string header failed: %v %+v", err, dirEntry)
+	}
+
+	uaRes, err := drv.ResolveStream(ctx, "/ua-only.mkv", "Emby/4.8")
+	if err != nil {
+		t.Fatalf("ResolveStream with upstream UA failed: %v", err)
+	}
+	if uaRes.Mode != vfsplugin.StreamModeProxy {
+		t.Fatalf("expected StreamModeProxy when upstream sets custom User-Agent, got %s", uaRes.Mode)
+	}
+	if uaRes.Header.Get("User-Agent") != "SpecialCDN/2.0" {
+		t.Fatalf("unexpected UA: %q", uaRes.Header.Get("User-Agent"))
+	}
+
+	if err := drv.UploadStream(ctx, "/", "../escape.txt", 1, bytes.NewReader([]byte("x"))); err == nil {
+		t.Fatalf("expected error for traversal upload filename")
+	}
+}

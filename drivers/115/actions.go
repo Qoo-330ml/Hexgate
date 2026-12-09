@@ -634,11 +634,11 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 		shareCode := paramString(params, "share_code")
 		receiveCode := paramString(params, "receive_code")
 		if shareCode == "" || receiveCode == "" {
-			var err error
-			shareCode, receiveCode, err = parse115ShareLink(link)
+			parsedShare, parsedRecv, err := parse115ShareLinkWithFallback(link, shareCode, receiveCode)
 			if err != nil {
 				return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "%s", err.Error())
 			}
+			shareCode, receiveCode = parsedShare, parsedRecv
 		}
 		maxDepth := paramInt(params, "max_depth")
 		if maxDepth <= 0 {
@@ -667,11 +667,11 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 		shareCode := paramString(params, "share_code")
 		receiveCode := paramString(params, "receive_code")
 		if shareCode == "" || receiveCode == "" {
-			var err error
-			shareCode, receiveCode, err = parse115ShareLink(link)
+			parsedShare, parsedRecv, err := parse115ShareLinkWithFallback(link, shareCode, receiveCode)
 			if err != nil {
 				return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "%s", err.Error())
 			}
+			shareCode, receiveCode = parsedShare, parsedRecv
 		}
 		savePath := clean115Path(paramString(params, "save_path"))
 		dstDir, err := ensure115Dir(ctx, i.driver, savePath)
@@ -1004,33 +1004,51 @@ func resolveCookieAccountName(cookieStr, fallback string) string {
 	return accountName
 }
 
-func parse115ShareLink(raw string) (string, string, error) {
+func parse115ShareLinkWithFallback(raw, fallbackShareCode, fallbackReceiveCode string) (string, string, error) {
+	shareCode := strings.TrimSpace(fallbackShareCode)
+	receiveCode := strings.TrimSpace(fallbackReceiveCode)
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
+		if shareCode != "" && receiveCode != "" {
+			return shareCode, receiveCode, nil
+		}
 		return "", "", fmt.Errorf("缺少分享链接")
 	}
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
+	normalized := raw
+	if !strings.Contains(normalized, "://") {
+		normalized = "https://" + normalized
 	}
-	u, err := neturl.Parse(raw)
+	u, err := neturl.Parse(normalized)
 	if err == nil {
 		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 		for i, part := range parts {
 			if part == "s" && i+1 < len(parts) {
-				shareCode := strings.TrimSpace(parts[i+1])
-				receiveCode := parse115ReceiveCode(raw, u)
-				if shareCode != "" && receiveCode != "" {
-					return shareCode, receiveCode, nil
+				if parsedShare := strings.TrimSpace(parts[i+1]); parsedShare != "" && shareCode == "" {
+					shareCode = parsedShare
 				}
+				if parsedRecv := parse115ReceiveCode(normalized, u); parsedRecv != "" && receiveCode == "" {
+					receiveCode = parsedRecv
+				}
+				break
 			}
 		}
 	}
-	if shareMatch := shareTransferShareCodeRE.FindStringSubmatch(raw); len(shareMatch) == 2 {
-		if receiveCode := parse115ReceiveCode(raw, nil); receiveCode != "" {
-			return shareMatch[1], receiveCode, nil
+	if shareCode == "" {
+		if shareMatch := shareTransferShareCodeRE.FindStringSubmatch(normalized); len(shareMatch) == 2 {
+			shareCode = strings.TrimSpace(shareMatch[1])
 		}
 	}
+	if receiveCode == "" {
+		receiveCode = parse115ReceiveCode(normalized, u)
+	}
+	if shareCode != "" && receiveCode != "" {
+		return shareCode, receiveCode, nil
+	}
 	return "", "", fmt.Errorf("无法解析 115 分享链接，请确认链接包含分享码和提取码")
+}
+
+func parse115ShareLink(raw string) (string, string, error) {
+	return parse115ShareLinkWithFallback(raw, "", "")
 }
 
 func parse115ReceiveCode(raw string, parsed *neturl.URL) string {
@@ -1128,15 +1146,36 @@ func getRootShareSnapWithRetry(ctx context.Context, drv *p115.Driver115, shareCo
 	return nil, nil, lastErr
 }
 
+func getShareSnapAllPages(drv *p115.Driver115, shareCode, receiveCode, dirID string) (*sdkdriver.ShareSnapResp, error) {
+	const pageLimit = 1000
+	const maxTotalEntries = 10000
+	snap, err := drv.GetShareSnap(shareCode, receiveCode, dirID, sdkdriver.QueryLimit(pageLimit), sdkdriver.QueryOffset(0))
+	if err != nil {
+		return nil, err
+	}
+	if snap == nil || snap.Data.Count <= len(snap.Data.List) || len(snap.Data.List) == 0 {
+		return snap, nil
+	}
+	for offset := len(snap.Data.List); offset < snap.Data.Count && len(snap.Data.List) < maxTotalEntries; {
+		nextSnap, nextErr := drv.GetShareSnap(shareCode, receiveCode, dirID, sdkdriver.QueryLimit(pageLimit), sdkdriver.QueryOffset(offset))
+		if nextErr != nil || nextSnap == nil || len(nextSnap.Data.List) == 0 {
+			break
+		}
+		snap.Data.List = append(snap.Data.List, nextSnap.Data.List...)
+		offset += len(nextSnap.Data.List)
+	}
+	return snap, nil
+}
+
 func getRootShareSnap(drv *p115.Driver115, shareCode, receiveCode string) (*sdkdriver.ShareSnapResp, error) {
-	snap, err := drv.GetShareSnap(shareCode, receiveCode, "0", sdkdriver.QueryLimit(1000))
+	snap, err := getShareSnapAllPages(drv, shareCode, receiveCode, "0")
 	if err != nil {
 		return nil, err
 	}
 	if len(extractShareFileIDs(snap)) > 0 || len(snap.Data.List) > 0 {
 		return snap, nil
 	}
-	emptyCIDSnap, emptyCIDErr := drv.GetShareSnap(shareCode, receiveCode, "", sdkdriver.QueryLimit(1000))
+	emptyCIDSnap, emptyCIDErr := getShareSnapAllPages(drv, shareCode, receiveCode, "")
 	if emptyCIDErr != nil {
 		return snap, nil
 	}
@@ -1305,7 +1344,7 @@ func list115ShareFilesRecursive(ctx context.Context, drv *p115.Driver115, shareC
 		cur := queue[0]
 		queue = queue[1:]
 		visitedDirs++
-		snap, subErr := drv.GetShareSnap(shareCode, receiveCode, cur.cid, sdkdriver.QueryLimit(1000))
+		snap, subErr := getShareSnapAllPages(drv, shareCode, receiveCode, cur.cid)
 		if subErr != nil {
 			continue
 		}

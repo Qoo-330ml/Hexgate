@@ -250,6 +250,10 @@ func (d *Driver115) chatHistory(ctx context.Context, contactID, path string, lim
 }
 
 func (d *Driver115) chatForm(ctx context.Context, method, endpoint string, form neturl.Values) (map[string]any, error) {
+	if err := d.waitDirectAPILimit(ctx); err != nil {
+		return nil, fmt.Errorf("聊天接口限速等待失败: %w", err)
+	}
+	cookie, _ := d.currentCookieAndAccount()
 	var body io.Reader
 	if form != nil && method != http.MethodGet {
 		body = strings.NewReader(form.Encode())
@@ -258,7 +262,7 @@ func (d *Driver115) chatForm(ctx context.Context, method, endpoint string, form 
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Cookie", d.cookie)
+	req.Header.Set("Cookie", cookie)
 	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Origin", "https://115.com")
@@ -266,7 +270,7 @@ func (d *Driver115) chatForm(ctx context.Context, method, endpoint string, form 
 	if body != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	resp, err := httpx.Default().Do(req)
+	resp, err := d.directHTTPClient(false).Do(req)
 	if err != nil {
 		return nil, err
 	}

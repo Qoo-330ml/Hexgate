@@ -434,7 +434,9 @@ func newInstance115Open(plugin *Plugin115, cfg vfsplugin.InstanceConfig) (vfsplu
 
 	stateKey := openTokenStateKey(cfg)
 	if plugin != nil && plugin.state != nil && stateKey != "" {
-		if saved, ok := plugin.state.GetOpenToken(stateKey); ok && saved.TokenObtainedAt >= obtainedAt {
+		if saved, ok := plugin.state.GetOpenToken(stateKey); ok && saved.RefreshToken != "" &&
+			((obtainedAt > 0 && saved.TokenObtainedAt >= obtainedAt) ||
+				(obtainedAt == 0 && (refreshToken == "" || saved.RefreshToken == refreshToken))) {
 			refreshToken = saved.RefreshToken
 			if saved.AccessToken != "" {
 				accessToken = saved.AccessToken

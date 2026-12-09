@@ -703,6 +703,27 @@ func (p *Plugin115) disableRuntimeCookieByAccount(accountName, reason string) {
 	if removed {
 		p.driverEntries = next
 	}
+	nextGuests := make([]*poolGuestEntry, 0, len(p.guestEntries))
+	guestRemoved := false
+	for _, g := range p.guestEntries {
+		if g != nil && (g.name == accountName || g.configName == accountName) {
+			guestRemoved = true
+			p.recordDisabledLocked(firstNonEmptyString(g.instanceID, g.name))
+			continue
+		}
+		nextGuests = append(nextGuests, g)
+	}
+	if guestRemoved {
+		p.guestEntries = nextGuests
+		removed = true
+	}
+	for userKey, g := range p.personalGuests {
+		if g != nil && (g.name == accountName || g.configName == accountName) {
+			delete(p.personalGuests, userKey)
+			p.recordDisabledLocked(firstNonEmptyString(g.instanceID, g.name))
+			removed = true
+		}
+	}
 	p.poolMu.Unlock()
 	if removed {
 		if p.logger != nil {
@@ -1243,17 +1264,23 @@ func (p *Plugin115) purgeDownloadCachesForPath(path string) int {
 	if path == "" {
 		return 0
 	}
-	removed := p.purgeDownloadCachesByKeyMatch(func(cacheKey string) bool {
-		if cacheKey == path {
-			return true
-		}
-		if !strings.HasPrefix(cacheKey, path+"|") {
+	cleanTarget := clean115Path(path)
+	matchesTarget := func(cacheKey, target string) bool {
+		if target == "" {
 			return false
 		}
-		rest := cacheKey[len(path)+1:]
+		if cacheKey == target {
+			return true
+		}
+		if !strings.HasPrefix(cacheKey, target+"|") {
+			return false
+		}
+		rest := cacheKey[len(target)+1:]
 		return strings.HasPrefix(rest, "ua=") || strings.HasPrefix(rest, "ip=")
+	}
+	removed := p.purgeDownloadCachesByKeyMatch(func(cacheKey string) bool {
+		return matchesTarget(cacheKey, path) || (cleanTarget != path && matchesTarget(cacheKey, cleanTarget))
 	})
-	cleanTarget := clean115Path(path)
 	p.instantRedirectCache.Range(func(key, _ any) bool {
 		cacheKey, ok := key.(string)
 		if ok && strings.HasPrefix(cacheKey, "instant|"+cleanTarget+"|") {

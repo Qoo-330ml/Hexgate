@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -71,6 +72,11 @@ func (info *DownloadInfo) getWithLimit(ctx context.Context, maxBytes int64) (io.
 		return nil, ErrUnexpected
 	}
 	defer raw.Close()
+
+	if statusCode := resp.StatusCode(); statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices {
+		_, _ = io.Copy(io.Discard, io.LimitReader(raw, 64<<10))
+		return nil, fmt.Errorf("download failed with HTTP %d", statusCode)
+	}
 
 	data, err := httpx.ReadAllLimited(raw, maxBytes)
 	if err != nil {

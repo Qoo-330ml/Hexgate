@@ -478,15 +478,16 @@ func (d *Driver115Open) refreshAccessToken(ctx context.Context) error {
 	d.refreshMu.Lock()
 	defer d.refreshMu.Unlock()
 
-	if !d.lastRefreshTime.IsZero() && time.Since(d.lastRefreshTime) < 30*time.Second {
-		log.Infof("115open token refresh skipped: last refresh was %v ago, min interval 30s (account=%s)", time.Since(d.lastRefreshTime).Round(time.Second), d.accountName)
-		return nil
-	}
-
 	d.mu.RLock()
+	lastRefresh := d.lastRefreshTime
 	rt := d.refreshToken
 	cid := d.clientID
 	d.mu.RUnlock()
+
+	if !lastRefresh.IsZero() && time.Since(lastRefresh) < 30*time.Second {
+		log.Infof("115open token refresh skipped: last refresh was %v ago, min interval 30s (account=%s)", time.Since(lastRefresh).Round(time.Second), d.accountName)
+		return nil
+	}
 
 	if rt == "" {
 		log.Errorf("115open token refresh failed: refresh_token is empty (account=%s)", d.accountName)
@@ -536,6 +537,11 @@ func (d *Driver115Open) refreshAccessToken(ctx context.Context) error {
 		log.Warnf("115open token refresh failed: code=%d, msg=%s (account=%s)", result.Code, result.GetMsg(), d.accountName)
 		return fmt.Errorf("refresh token failed: code=%d, msg=%s", result.Code, result.GetMsg())
 	}
+	if strings.TrimSpace(result.Data.AccessToken) == "" {
+		logOpenAPIEvent("POST", apiRefreshToken, resp.StatusCode, time.Since(start), false, "empty access_token in refresh response", d.accountName)
+		log.Warnf("115open token refresh returned empty access_token (account=%s)", d.accountName)
+		return fmt.Errorf("refresh token failed: empty access_token")
+	}
 
 	logOpenAPIEvent("POST", apiRefreshToken, resp.StatusCode, time.Since(start), true, "", d.accountName)
 	log.Infof("115open token refresh success, expires_in=%d (account=%s)", result.Data.ExpiresIn, d.accountName)
@@ -544,14 +550,15 @@ func (d *Driver115Open) refreshAccessToken(ctx context.Context) error {
 	d.accessToken = result.Data.AccessToken
 	d.expiresIn = result.Data.ExpiresIn
 	d.tokenObtainedAt = time.Now().Unix()
-	if result.Data.RefreshToken != "" {
+	if strings.TrimSpace(result.Data.RefreshToken) != "" {
 		d.refreshToken = result.Data.RefreshToken
 	}
+	effectiveRT := d.refreshToken
 	d.lastRefreshTime = time.Now()
 	d.mu.Unlock()
 
 	if d.onTokenRefresh != nil {
-		d.onTokenRefresh(result.Data.AccessToken, result.Data.RefreshToken)
+		d.onTokenRefresh(result.Data.AccessToken, effectiveRT)
 	}
 
 	return nil

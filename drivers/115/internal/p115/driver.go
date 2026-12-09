@@ -48,24 +48,48 @@ func init() {
 
 func SetLogger(l *zap.SugaredLogger) { log = l }
 
-func (d *Driver115) SetAccountName(name string) { d.accountName = name }
+func (d *Driver115) SetAccountName(name string) {
+	d.mu.Lock()
+	d.accountName = name
+	d.mu.Unlock()
+}
 
-func (d *Driver115) SetProxy(proxy string) { d.proxy = proxy }
-
-func (d *Driver115) GetAccountName() string { return d.accountName }
-
-func (d *Driver115) GetUserID() string { return d.userID }
-
-func (d *Driver115) GetUserName() string { return d.userName }
-
-// Close releases idle connections held by the underlying SDK HTTP transport.
-func (d *Driver115) Close() error {
-	if d == nil {
-		return nil
+func (d *Driver115) SetProxy(proxy string) {
+	d.mu.Lock()
+	if d.proxy != proxy {
+		if d.proxyTr != nil {
+			d.proxyTr.CloseIdleConnections()
+			d.proxyTr = nil
+			d.proxyHTTP = nil
+			d.proxyStream = nil
+		}
+		d.proxy = proxy
 	}
+	d.mu.Unlock()
+}
+
+func (d *Driver115) GetAccountName() string {
 	d.mu.RLock()
-	cli := d.client
+	v := d.accountName
 	d.mu.RUnlock()
+	return v
+}
+
+func (d *Driver115) GetUserID() string {
+	d.mu.RLock()
+	v := d.userID
+	d.mu.RUnlock()
+	return v
+}
+
+func (d *Driver115) GetUserName() string {
+	d.mu.RLock()
+	v := d.userName
+	d.mu.RUnlock()
+	return v
+}
+
+func closeSDKClientIdle(cli *sdkdriver.Pan115Client) {
 	if cli != nil && cli.Client != nil {
 		if hc := cli.Client.GetClient(); hc != nil {
 			if tr, ok := hc.Transport.(*http.Transport); ok && tr != nil {
@@ -73,7 +97,90 @@ func (d *Driver115) Close() error {
 			}
 		}
 	}
+}
+
+// Close releases idle connections held by the underlying SDK and direct HTTP transports.
+func (d *Driver115) Close() error {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	cli := d.client
+	proxyTr := d.proxyTr
+	d.proxyTr = nil
+	d.proxyHTTP = nil
+	d.proxyStream = nil
+	d.mu.Unlock()
+	closeSDKClientIdle(cli)
+	if proxyTr != nil {
+		proxyTr.CloseIdleConnections()
+	}
 	return nil
+}
+
+func (d *Driver115) directHTTPClient(streaming bool) *http.Client {
+	d.mu.RLock()
+	proxy := strings.TrimSpace(d.proxy)
+	if proxy == "" {
+		d.mu.RUnlock()
+		if streaming {
+			return httpx.Streaming()
+		}
+		return httpx.Default()
+	}
+	if streaming && d.proxyStream != nil {
+		cli := d.proxyStream
+		d.mu.RUnlock()
+		return cli
+	}
+	if !streaming && d.proxyHTTP != nil {
+		cli := d.proxyHTTP
+		d.mu.RUnlock()
+		return cli
+	}
+	d.mu.RUnlock()
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	proxy = strings.TrimSpace(d.proxy)
+	if proxy == "" {
+		if streaming {
+			return httpx.Streaming()
+		}
+		return httpx.Default()
+	}
+	if d.proxyTr == nil {
+		hc := sdkHTTPClient(proxy)
+		tr, _ := hc.Transport.(*http.Transport)
+		if tr != nil {
+			tr.ResponseHeaderTimeout = 30 * time.Second
+		}
+		d.proxyTr = tr
+		d.proxyHTTP = &http.Client{Transport: hc.Transport, Timeout: httpx.DefaultTimeout}
+		d.proxyStream = &http.Client{Transport: hc.Transport}
+	}
+	if streaming {
+		return d.proxyStream
+	}
+	return d.proxyHTTP
+}
+
+func (d *Driver115) waitDirectAPILimit(ctx context.Context) error {
+	d.mu.RLock()
+	limiter := d.apiLimiter
+	d.mu.RUnlock()
+	if limiter == nil {
+		return nil
+	}
+	return limiter.Wait(ctx)
+}
+
+func (d *Driver115) currentCookieAndAccount() (string, string) {
+	d.mu.RLock()
+	cookie := d.cookie
+	account := d.accountName
+	d.mu.RUnlock()
+	return cookie, account
 }
 
 func (d *Driver115) invalidateDirCache() {
@@ -92,6 +199,9 @@ type Driver115 struct {
 	userAgent   string
 	accountName string
 	proxy       string
+	proxyTr     *http.Transport
+	proxyHTTP   *http.Client
+	proxyStream *http.Client
 	apiLimiter  *priorityLimiter
 	// androidHealth 是 Android 取链接口的按账号熔断状态，只保护降级策略，不影响其他接口。
 	androidHealth androidAPIHealth
@@ -101,23 +211,29 @@ type Driver115 struct {
 
 func (d *Driver115) SetQPS(qps float64) {
 	if qps <= 0 {
+		d.mu.Lock()
 		d.apiLimiter = nil
+		d.mu.Unlock()
 		return
 	}
-	accountName := strings.TrimSpace(d.accountName)
+	accountName := strings.TrimSpace(d.GetAccountName())
 	if accountName == "" {
+		d.mu.Lock()
 		d.apiLimiter = newPriorityLimiter(rate.NewLimiter(rate.Limit(qps), 1))
+		d.mu.Unlock()
 		return
 	}
 	key := accountName + "|" + strconv.FormatFloat(qps, 'f', -1, 64)
 	sharedAPILimiters.Lock()
-	defer sharedAPILimiters.Unlock()
 	limiter := sharedAPILimiters.items[key]
 	if limiter == nil {
 		limiter = newPriorityLimiter(rate.NewLimiter(rate.Limit(qps), 1))
 		sharedAPILimiters.items[key] = limiter
 	}
+	sharedAPILimiters.Unlock()
+	d.mu.Lock()
 	d.apiLimiter = limiter
+	d.mu.Unlock()
 }
 
 type Driver115Mgr struct {
@@ -198,62 +314,93 @@ func (m *Driver115Mgr) DelDriver(uid string) {
 }
 
 func (d *Driver115) LoginCheck() error {
+	d.mu.RLock()
+	cookie := d.cookie
+	proxy := d.proxy
+	accountName := d.accountName
+	d.mu.RUnlock()
+
 	var cr sdkdriver.Credential
-	if err := cr.FromCookie(d.cookie); err != nil {
+	if err := cr.FromCookie(cookie); err != nil {
 		return fmt.Errorf("cookie parse failed: %w", err)
 	}
 
 	// WithClient 必须放在 UA 之前：WithClient 会替换 resty client，先设的 UA 头会丢。
 	opts := []sdkdriver.Option{
-		sdkdriver.WithClient(sdkHTTPClient(d.proxy)),
+		sdkdriver.WithClient(sdkHTTPClient(proxy)),
 		sdkdriver.UA(sdkdriver.UA115Disk),
 	}
-	d.client = sdkdriver.New(opts...).ImportCredential(&cr)
+	cli := sdkdriver.New(opts...).ImportCredential(&cr)
 
-	cookieMap := parseCookieString(d.cookie)
+	cookieMap := parseCookieString(cookie)
 	if len(cookieMap) > 0 {
-		d.client.ImportCookies(cookieMap, sdkdriver.CookieDomain115)
+		cli.ImportCookies(cookieMap, sdkdriver.CookieDomain115)
 	}
 
-	d.client.Client.SetHeader("Referer", "https://115.com/")
+	cli.Client.SetHeader("Referer", "https://115.com/")
 
-	attachRestyMiddleware(d.client, d.accountName)
+	attachRestyMiddleware(cli, accountName)
 
-	if err := d.client.CookieCheck(); err != nil {
+	if err := cli.CookieCheck(); err != nil {
+		closeSDKClientIdle(cli)
 		return fmt.Errorf("cookie check failed: %w", err)
 	}
 
-	d.userID = cr.UID
-	userInfo, err := d.client.GetUser()
-	if err == nil {
-		d.userName = userInfo.UserName
+	userName := ""
+	if userInfo, err := cli.GetUser(); err == nil {
+		userName = userInfo.UserName
 	}
 
-	d.fetchLatestAppVer()
+	appVer := fetchLatestAppVerForClient(cli)
 
-	log.Infof("115 login check done, user=%s, appVer=%s", d.userName, d.appVer)
+	d.mu.Lock()
+	oldCli := d.client
+	d.client = cli
+	d.userID = cr.UID
+	if userName != "" {
+		d.userName = userName
+	}
+	d.appVer = appVer
+	finalUserName := d.userName
+	d.mu.Unlock()
+	if oldCli != nil && oldCli != cli {
+		closeSDKClientIdle(oldCli)
+	}
+
+	log.Infof("115 login check done, user=%s, appVer=%s", finalUserName, appVer)
 	return nil
 }
 
-func (d *Driver115) fetchLatestAppVer() {
-	versions, err := d.client.GetAppVersion()
+func fetchLatestAppVerForClient(cli *sdkdriver.Pan115Client) string {
+	versions, err := cli.GetAppVersion()
 	if err != nil {
 		log.Warnf("获取115最新版本失败: %v, 使用默认版本", err)
 		sdkdriver.SetAppVer("30.5.1")
-		d.appVer = "30.5.1"
-		return
+		return "30.5.1"
 	}
 	for _, v := range versions {
 		if v.AppName == "android" {
 			sdkdriver.SetAppVer(v.Version)
-			d.appVer = v.Version
-			d.client.SetUserAgent("Mozilla/5.0 115disk/" + v.Version)
-			log.Infof("获取115最新版本: %s (android)", d.appVer)
-			return
+			cli.SetUserAgent("Mozilla/5.0 115disk/" + v.Version)
+			log.Infof("获取115最新版本: %s (android)", v.Version)
+			return v.Version
 		}
 	}
 	sdkdriver.SetAppVer("30.5.1")
-	d.appVer = "30.5.1"
+	return "30.5.1"
+}
+
+func (d *Driver115) fetchLatestAppVer() {
+	d.mu.RLock()
+	cli := d.client
+	d.mu.RUnlock()
+	if cli == nil {
+		return
+	}
+	ver := fetchLatestAppVerForClient(cli)
+	d.mu.Lock()
+	d.appVer = ver
+	d.mu.Unlock()
 }
 
 func sdkFileToModel(f sdkdriver.File) models.File {
@@ -288,24 +435,30 @@ func (d *Driver115) getSDKClientForDownload(ctx context.Context) (*sdkdriver.Pan
 }
 
 func (d *Driver115) getSDKClientWithPriority(ctx context.Context, priority bool) (*sdkdriver.Pan115Client, error) {
-	if d.client == nil {
+	d.mu.RLock()
+	cli := d.client
+	accountName := d.accountName
+	limiter := d.apiLimiter
+	d.mu.RUnlock()
+
+	if cli == nil {
 		return nil, errors.New("sdk client not initialized")
 	}
-	if err := getOrCreateAccountBudget(d.accountName).acquire(priority); err != nil {
+	if err := getOrCreateAccountBudget(accountName).acquire(priority); err != nil {
 		return nil, err
 	}
-	if d.apiLimiter != nil {
+	if limiter != nil {
 		var err error
 		if priority {
-			err = d.apiLimiter.WaitPriority(ctx)
+			err = limiter.WaitPriority(ctx)
 		} else {
-			err = d.apiLimiter.Wait(ctx)
+			err = limiter.Wait(ctx)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("API 限速等待失败: %w", err)
 		}
 	}
-	return d.client, nil
+	return cli, nil
 }
 
 func (d *Driver115) getSDKClientBG() (*sdkdriver.Pan115Client, error) {
@@ -369,7 +522,7 @@ func (d *Driver115) ListFilesSearch(ctx context.Context, dirID, searchValue stri
 }
 
 func (d *Driver115) ExportDirTree(ctx context.Context, dirID string, timeout time.Duration) ([]string, error) {
-	exportID, err := d.httpExportDir(dirID)
+	exportID, err := d.httpExportDir(ctx, dirID)
 	if err != nil {
 		return nil, fmt.Errorf("触发目录树导出失败: %w", err)
 	}
@@ -390,7 +543,7 @@ func (d *Driver115) ExportDirTree(ctx context.Context, dirID string, timeout tim
 		case <-timer.C:
 		}
 
-		result, err := d.httpGetExportDirStatus(exportID)
+		result, err := d.httpGetExportDirStatus(ctx, exportID)
 		if err != nil {
 			log.Warnf("查询导出状态失败: %v, 继续等待...", err)
 			continue
@@ -487,7 +640,7 @@ func (d *Driver115) readExportDirTreeData(ctx context.Context, pickCode string, 
 		return nil, fmt.Errorf("下载目录树文件失败: %w", sdkErr)
 	}
 	log.Warnf("SDK下载目录树文件失败, trying HTTP: %v", sdkErr)
-	downloadURL, err := d.getDownloadURLHTTP(pickCode)
+	downloadURL, err := d.getDownloadURLHTTP(ctx, pickCode)
 	if err != nil {
 		return nil, fmt.Errorf("获取目录树下载链接失败: %w", err)
 	}
@@ -719,7 +872,7 @@ func (d *Driver115) ListFilesByDirPickCode(ctx context.Context, dirPickCode stri
 	return result, nil
 }
 
-func (d *Driver115) httpExportDir(fileID string) (int, error) {
+func (d *Driver115) httpExportDir(ctx context.Context, fileID string) (int, error) {
 	form := neturl.Values{}
 	form.Set("file_ids", fileID)
 	form.Set("target", "U_0_0")
@@ -729,21 +882,26 @@ func (d *Driver115) httpExportDir(fileID string) (int, error) {
 		"http://web.api.115.com/files/export_dir",
 	}
 
+	cookie, accountName := d.currentCookieAndAccount()
+	httpClient := d.directHTTPClient(false)
 	var lastErr error
 	for _, endpoint := range endpoints {
+		if err := d.waitDirectAPILimit(ctx); err != nil {
+			return 0, fmt.Errorf("export_dir rate limit wait failed: %w", err)
+		}
 		start := time.Now()
-		req, err := http.NewRequest("POST", endpoint, strings.NewReader(form.Encode()))
+		req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(form.Encode()))
 		if err != nil {
 			return 0, err
 		}
-		req.Header.Set("Cookie", d.cookie)
+		req.Header.Set("Cookie", cookie)
 		req.Header.Set("User-Agent", "Mozilla/5.0 115disk/30.5.1")
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.Header.Set("Accept", "application/json")
 
-		resp, err := httpx.Default().Do(req)
+		resp, err := httpClient.Do(req)
 		if err != nil {
-			logDirectHTTPEvent("export_dir", "export", "POST", endpoint, 0, time.Since(start), false, err.Error(), d.accountName)
+			logDirectHTTPEvent("export_dir", "export", "POST", endpoint, 0, time.Since(start), false, err.Error(), accountName)
 			lastErr = err
 			continue
 		}
@@ -983,18 +1141,22 @@ func (d *Driver115) walkDownloadDirPages(ctx context.Context, endpoint, pickCode
 		q.Set("per_page", "5000")
 		u.RawQuery = q.Encode()
 
+		if err := d.waitDirectAPILimit(ctx); err != nil {
+			return fmt.Errorf("down dir rate limit wait failed: %w", err)
+		}
+		cookie, accountName := d.currentCookieAndAccount()
 		start := time.Now()
 		req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
 		if err != nil {
 			return err
 		}
-		req.Header.Set("Cookie", d.cookie)
+		req.Header.Set("Cookie", cookie)
 		req.Header.Set("User-Agent", "Mozilla/5.0 115Browser/27.0.5.7")
 		req.Header.Set("Accept", "application/json")
 
-		resp, err := httpx.Default().Do(req)
+		resp, err := d.directHTTPClient(false).Do(req)
 		if err != nil {
-			logDirectHTTPEvent("download_content", "download", "GET", endpoint, 0, time.Since(start), false, err.Error(), d.accountName)
+			logDirectHTTPEvent("download_content", "download", "GET", endpoint, 0, time.Since(start), false, err.Error(), accountName)
 			return err
 		}
 		body, readErr := httpx.ReadAllLimited(resp.Body, httpx.MaxResponseBytes)
@@ -1105,11 +1267,10 @@ func (d *Driver115) skimFiles(ctx context.Context, ids []string) (map[string]ski
 			continue
 		}
 		seen[id] = struct{}{}
-		if d.apiLimiter != nil {
-			if err := d.apiLimiter.Wait(ctx); err != nil {
-				return nil, fmt.Errorf("files/file rate limit wait failed for file_id=%s: %w", id, err)
-			}
+		if err := d.waitDirectAPILimit(ctx); err != nil {
+			return nil, fmt.Errorf("files/file rate limit wait failed for file_id=%s: %w", id, err)
 		}
+		cookie, accountName := d.currentCookieAndAccount()
 
 		form := neturl.Values{}
 		form.Set("file_id", id)
@@ -1118,14 +1279,14 @@ func (d *Driver115) skimFiles(ctx context.Context, ids []string) (map[string]ski
 		if err != nil {
 			return nil, fmt.Errorf("files/file request failed for file_id=%s: %w", id, err)
 		}
-		req.Header.Set("Cookie", d.cookie)
+		req.Header.Set("Cookie", cookie)
 		req.Header.Set("User-Agent", "Mozilla/5.0 115Browser/27.0.5.7")
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.Header.Set("Accept", "application/json")
 
-		resp, err := httpx.Default().Do(req)
+		resp, err := d.directHTTPClient(false).Do(req)
 		if err != nil {
-			logDirectHTTPEvent("file_info", "file", "POST", endpoint, 0, time.Since(startedAt), false, err.Error(), d.accountName)
+			logDirectHTTPEvent("file_info", "file", "POST", endpoint, 0, time.Since(startedAt), false, err.Error(), accountName)
 			return nil, fmt.Errorf("files/file request failed for file_id=%s: %w", id, err)
 		}
 		body, readErr := httpx.ReadAllLimited(resp.Body, httpx.MaxResponseBytes)
@@ -1277,26 +1438,31 @@ type exportDirResult struct {
 	PickCode string
 }
 
-func (d *Driver115) httpGetExportDirStatus(exportID int) (*exportDirResult, error) {
+func (d *Driver115) httpGetExportDirStatus(ctx context.Context, exportID int) (*exportDirResult, error) {
 	endpoints := []string{
 		fmt.Sprintf("https://webapi.115.com/files/export_dir?export_id=%d", exportID),
 		fmt.Sprintf("http://web.api.115.com/files/export_dir?export_id=%d", exportID),
 	}
 
+	cookie, accountName := d.currentCookieAndAccount()
+	httpClient := d.directHTTPClient(false)
 	var lastErr error
 	for _, url := range endpoints {
+		if err := d.waitDirectAPILimit(ctx); err != nil {
+			return nil, fmt.Errorf("export_dir status rate limit wait failed: %w", err)
+		}
 		start := time.Now()
-		req, err := http.NewRequest("GET", url, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Cookie", d.cookie)
+		req.Header.Set("Cookie", cookie)
 		req.Header.Set("User-Agent", "Mozilla/5.0 115disk/30.5.1")
 		req.Header.Set("Accept", "application/json")
 
-		resp, err := httpx.Default().Do(req)
+		resp, err := httpClient.Do(req)
 		if err != nil {
-			logDirectHTTPEvent("export_status", "export", "GET", url, 0, time.Since(start), false, err.Error(), d.accountName)
+			logDirectHTTPEvent("export_status", "export", "GET", url, 0, time.Since(start), false, err.Error(), accountName)
 			lastErr = err
 			continue
 		}
@@ -1386,7 +1552,11 @@ func skipExportDirTreeHTTPFallback(ctx context.Context, err error) bool {
 // getDownloadURLHTTP 是目录树导出 SDK 下载失败后的唯一回退：直接走 Chrome 接口取链。
 // 调用前 SDK 路径（openExportDirTreeSDK）已经取过一次链，这里不再重复走 SDK 取链，
 // 避免同一次导出对 115 多发一次相同的 downurl 请求。仅后台导出使用。
-func (d *Driver115) getDownloadURLHTTP(pickCode string) (string, error) {
+func (d *Driver115) getDownloadURLHTTP(ctx context.Context, pickCode string) (string, error) {
+	if err := d.waitDirectAPILimit(ctx); err != nil {
+		return "", fmt.Errorf("download url rate limit wait failed: %w", err)
+	}
+	cookie, accountName := d.currentCookieAndAccount()
 	start := time.Now()
 	key := generateKey115()
 	params, _ := json.Marshal(map[string]string{"pickcode": pickCode})
@@ -1397,17 +1567,17 @@ func (d *Driver115) getDownloadURLHTTP(pickCode string) (string, error) {
 	body := strings.NewReader(form.Encode())
 
 	url := fmt.Sprintf("https://proapi.115.com/app/chrome/downurl?t=%d", time.Now().Unix())
-	req, err := http.NewRequest("POST", url, body)
+	req, err := http.NewRequestWithContext(ctx, "POST", url, body)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Cookie", d.cookie)
+	req.Header.Set("Cookie", cookie)
 	req.Header.Set("User-Agent", "Mozilla/5.0 115disk/30.5.1")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, err := httpx.Default().Do(req)
+	resp, err := d.directHTTPClient(false).Do(req)
 	if err != nil {
-		logDirectHTTPEvent("download_url", "download", "POST", url, 0, time.Since(start), false, err.Error(), d.accountName)
+		logDirectHTTPEvent("download_url", "download", "POST", url, 0, time.Since(start), false, err.Error(), accountName)
 		return "", err
 	}
 	defer resp.Body.Close()
@@ -1453,28 +1623,36 @@ func (d *Driver115) getDownloadURLHTTP(pickCode string) (string, error) {
 // 大文件传输不受 60s 整体超时限制，因此用 streaming client，body 传输时长由 ctx 的 deadline 约束；
 // maxBytes 为读取上限（生产调用传 httpx.MaxFileDownloadBytes，抽成参数便于测试超限分支）。
 func (d *Driver115) httpDownloadFileContent(ctx context.Context, downloadURL string, maxBytes int64) ([]byte, error) {
+	cookie, accountName := d.currentCookieAndAccount()
 	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, "GET", downloadURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Cookie", d.cookie)
+	req.Header.Set("Cookie", cookie)
 	req.Header.Set("User-Agent", "Mozilla/5.0 115disk/30.5.1")
 
-	resp, err := httpx.Streaming().Do(req)
+	resp, err := d.directHTTPClient(true).Do(req)
 	if err != nil {
-		logDirectHTTPEvent("download_content", "download", "GET", downloadURL, 0, time.Since(start), false, err.Error(), d.accountName)
+		logDirectHTTPEvent("download_content", "download", "GET", downloadURL, 0, time.Since(start), false, err.Error(), accountName)
 		return nil, err
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		errMsg := fmt.Sprintf("HTTP %d", resp.StatusCode)
+		logDirectHTTPEvent("download_content", "download", "GET", downloadURL, resp.StatusCode, time.Since(start), false, errMsg, accountName)
+		return nil, fmt.Errorf("download file content failed: %s", errMsg)
+	}
+
 	data, readErr := httpx.ReadAllLimited(resp.Body, maxBytes)
-	success := resp.StatusCode == 200 && readErr == nil
+	success := readErr == nil
 	errMsg := ""
 	if readErr != nil {
 		errMsg = readErr.Error()
 	}
-	logDirectHTTPEvent("download_content", "download", "GET", downloadURL, resp.StatusCode, time.Since(start), success, errMsg, d.accountName)
+	logDirectHTTPEvent("download_content", "download", "GET", downloadURL, resp.StatusCode, time.Since(start), success, errMsg, accountName)
 	if readErr != nil {
 		return nil, fmt.Errorf("download file content read failed: %w", readErr)
 	}
@@ -1821,27 +1999,42 @@ func (d *Driver115) getFileByPath(ctx context.Context, targetPath string, useCac
 	}
 
 	files, listErr := d.ListFilesSearch(ctx, parentID, fileName)
-	if listErr != nil {
-		return nil, fmt.Errorf("file lookup failed: %w", listErr)
-	}
-	var fallback *models.File
-	for i := range files {
-		f := files[i]
-		if f.Name != fileName {
-			continue
+	if listErr == nil {
+		var fallback *models.File
+		for i := range files {
+			f := files[i]
+			if f.Name != fileName {
+				continue
+			}
+			if f.CID == parentID || (parentID == "0" && (f.CID == "" || f.CID == "0")) {
+				f.Path = cleanPath
+				return &f, nil
+			}
+			if fallback == nil && f.CID == "" {
+				cp := f
+				cp.Path = cleanPath
+				fallback = &cp
+			}
 		}
-		if f.CID == parentID || (parentID == "0" && (f.CID == "" || f.CID == "0")) {
+		if fallback != nil {
+			return fallback, nil
+		}
+	}
+	// Search index can lag behind recent uploads or split punctuation-heavy filenames;
+	// fall back to direct parent directory listing before reporting not found.
+	dirFiles, dirErr := d.ListFiles(ctx, parentID)
+	if dirErr != nil {
+		if listErr != nil {
+			return nil, fmt.Errorf("file lookup failed: %w", listErr)
+		}
+		return nil, fmt.Errorf("file lookup fallback failed: %w", dirErr)
+	}
+	for i := range dirFiles {
+		f := dirFiles[i]
+		if f.Name == fileName {
 			f.Path = cleanPath
 			return &f, nil
 		}
-		if fallback == nil && f.CID == "" {
-			cp := f
-			cp.Path = cleanPath
-			fallback = &cp
-		}
-	}
-	if fallback != nil {
-		return fallback, nil
 	}
 	return nil, fmt.Errorf("file not found: %s", targetPath)
 }
@@ -2281,7 +2474,11 @@ func (d *Driver115) GetSpaceInfo(ctx context.Context) (*SpaceInfoResponse, error
 }
 
 func (d *Driver115) InitClients(cookie string) {
+	d.mu.Lock()
 	d.cookie = cookie
+	proxy := d.proxy
+	accountName := d.accountName
+	d.mu.Unlock()
 
 	var cr sdkdriver.Credential
 	if err := cr.FromCookie(cookie); err != nil {
@@ -2289,26 +2486,35 @@ func (d *Driver115) InitClients(cookie string) {
 		return
 	}
 
-	opts := []sdkdriver.Option{sdkdriver.UA(sdkdriver.UA115Disk)}
-	if d.proxy != "" {
-		opts = append(opts, sdkdriver.WithProxy(d.proxy))
+	opts := []sdkdriver.Option{
+		sdkdriver.WithClient(sdkHTTPClient(proxy)),
+		sdkdriver.UA(sdkdriver.UA115Disk),
 	}
-	d.client = sdkdriver.New(opts...).ImportCredential(&cr)
-	d.userID = cr.UID
+	cli := sdkdriver.New(opts...).ImportCredential(&cr)
 
 	cookieMap := parseCookieString(cookie)
 	if len(cookieMap) > 0 {
-		d.client.ImportCookies(cookieMap, sdkdriver.CookieDomain115)
+		cli.ImportCookies(cookieMap, sdkdriver.CookieDomain115)
 	}
 
-	d.client.Client.SetHeader("Referer", "https://115.com/")
+	cli.Client.SetHeader("Referer", "https://115.com/")
 
-	attachRestyMiddleware(d.client, d.accountName)
+	attachRestyMiddleware(cli, accountName)
 
 	// 成功更换凭据后重置 Android 取链熔断：旧 cookie 造成的失败（失效/风控等）不应继续影响新凭据。
 	d.androidHealth.reset()
 
-	d.fetchLatestAppVer()
+	appVer := fetchLatestAppVerForClient(cli)
+
+	d.mu.Lock()
+	oldCli := d.client
+	d.client = cli
+	d.userID = cr.UID
+	d.appVer = appVer
+	d.mu.Unlock()
+	if oldCli != nil && oldCli != cli {
+		closeSDKClientIdle(oldCli)
+	}
 }
 
 // sdkHTTPClient 是 115 SDK 共用的 HTTP client：

@@ -76,10 +76,17 @@ func (c *Pan115Client) ListWithLimit(dirID string, limit int64, opts ...ListOpti
 			return nil, err
 		}
 		apiTry = 0
+		if len(result.Files) == 0 {
+			break
+		}
 		for _, fileInfo := range result.Files {
 			files = append(files, *(&File{}).from(&fileInfo))
 		}
-		offset = int64(result.Offset) + limit
+		nextOffset := int64(result.Offset) + limit
+		if nextOffset <= offset {
+			nextOffset = offset + int64(len(result.Files))
+		}
+		offset = nextOffset
 		if offset >= int64(result.Count) {
 			break
 		}

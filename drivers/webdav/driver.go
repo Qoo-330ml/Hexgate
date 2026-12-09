@@ -300,21 +300,39 @@ func (w *Driver) Delete(ctx context.Context, refs ...string) error {
 		if target == "/" {
 			return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "拒绝删除根目录")
 		}
-		req, err := w.newRequest(ctx, http.MethodDelete, w.remoteURL(target, false), nil)
+		isDir := false
+		if stat, err := w.StatByPath(ctx, target); err == nil && stat != nil && stat.IsDir {
+			isDir = true
+		}
+		statusCode, err := w.deleteOnce(ctx, target, isDir)
 		if err != nil {
 			return err
 		}
-		resp, err := w.client.Do(req)
-		if err != nil {
-			return err
+		if !isDir && (statusCode == http.StatusConflict || statusCode == http.StatusMovedPermanently || statusCode == http.StatusMethodNotAllowed) {
+			statusCode, err = w.deleteOnce(ctx, target, true)
+			if err != nil {
+				return err
+			}
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNotFound {
-			return mapWebDAVStatusError("删除", target, resp.StatusCode)
+		if statusCode != http.StatusOK && statusCode != http.StatusNoContent && statusCode != http.StatusAccepted && statusCode != http.StatusNotFound {
+			return mapWebDAVStatusError("删除", target, statusCode)
 		}
 	}
 	return nil
+}
+
+func (w *Driver) deleteOnce(ctx context.Context, target string, trailingSlash bool) (int, error) {
+	req, err := w.newRequest(ctx, http.MethodDelete, w.remoteURL(target, trailingSlash), nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
+	return resp.StatusCode, nil
 }
 
 func (w *Driver) ResolveStream(ctx context.Context, ref, userAgent string) (*vfsplugin.StreamResolution, error) {
@@ -352,7 +370,11 @@ func (w *Driver) ResolveStream(ctx context.Context, ref, userAgent string) (*vfs
 }
 
 func (w *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, fileSize int64, reader io.Reader) error {
-	dstPath := vfsplugin.JoinPath(vfsplugin.ResolveRefAsPath(dstDirRef), fileName)
+	cleanName := strings.TrimSpace(fileName)
+	if cleanName == "" || cleanName == "." || cleanName == ".." || strings.ContainsAny(cleanName, "/\\") {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "无效的上传文件名: %s", fileName)
+	}
+	dstPath := vfsplugin.JoinPath(vfsplugin.ResolveRefAsPath(dstDirRef), cleanName)
 	req, err := w.newRequest(ctx, http.MethodPut, w.remoteURL(dstPath, false), reader)
 	if err != nil {
 		return err
@@ -536,19 +558,35 @@ func (w *Driver) parsePropfind(raw []byte) ([]vfsplugin.Entry, error) {
 		if p == "" {
 			continue
 		}
-		var prop *davProp
+		var merged davProp
+		hasOK := false
 		for i := range r.Propstats {
-			if r.Propstats[i].Status == "" || strings.Contains(r.Propstats[i].Status, "200") {
-				prop = &r.Propstats[i].Prop
-				break
+			st := strings.TrimSpace(r.Propstats[i].Status)
+			if st != "" && !strings.Contains(st, " 200") && !strings.HasPrefix(st, "200") {
+				continue
+			}
+			hasOK = true
+			pItem := r.Propstats[i].Prop
+			if merged.DisplayName == "" && strings.TrimSpace(pItem.DisplayName) != "" {
+				merged.DisplayName = pItem.DisplayName
+			}
+			if merged.GetContentLength == "" && strings.TrimSpace(pItem.GetContentLength) != "" {
+				merged.GetContentLength = pItem.GetContentLength
+			}
+			if merged.GetLastModified == "" && strings.TrimSpace(pItem.GetLastModified) != "" {
+				merged.GetLastModified = pItem.GetLastModified
+			}
+			if merged.GetETag == "" && strings.TrimSpace(pItem.GetETag) != "" {
+				merged.GetETag = pItem.GetETag
+			}
+			if merged.ResourceType.Collection == nil && pItem.ResourceType.Collection != nil {
+				merged.ResourceType.Collection = pItem.ResourceType.Collection
 			}
 		}
-		if prop == nil && len(r.Propstats) > 0 {
-			prop = &r.Propstats[0].Prop
-		}
-		if prop == nil {
+		if !hasOK {
 			continue
 		}
+		prop := &merged
 		isDir := prop.ResourceType.Collection != nil || strings.HasSuffix(strings.TrimSpace(r.Href), "/")
 		var size int64
 		if !isDir && strings.TrimSpace(prop.GetContentLength) != "" {

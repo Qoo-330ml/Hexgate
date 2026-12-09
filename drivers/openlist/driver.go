@@ -148,6 +148,31 @@ type openListResp[T any] struct {
 	Data    T      `json:"data"`
 }
 
+type openListHeader map[string]string
+
+func (h *openListHeader) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*h = nil
+		return nil
+	}
+	// Real OpenList/AList v3 returns `"header": ""` (or directory HEADER.md text) as a JSON string.
+	if trimmed[0] == '"' {
+		var ignored string
+		if err := json.Unmarshal(trimmed, &ignored); err != nil {
+			return err
+		}
+		*h = nil
+		return nil
+	}
+	var m map[string]string
+	if err := json.Unmarshal(trimmed, &m); err != nil {
+		return err
+	}
+	*h = m
+	return nil
+}
+
 type openListItem struct {
 	Name     string            `json:"name"`
 	Size     int64             `json:"size"`
@@ -158,7 +183,7 @@ type openListItem struct {
 	Thumb    string            `json:"thumb"`
 	RawURL   string            `json:"raw_url"`
 	Provider string            `json:"provider"`
-	Header   map[string]string `json:"header"`
+	Header   openListHeader    `json:"header"`
 	HashInfo map[string]string `json:"hash_info"`
 }
 
@@ -335,9 +360,13 @@ func (o *Driver) ResolveStream(ctx context.Context, ref, userAgent string) (*vfs
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "目标不是文件: %s", rel)
 	}
 	hdr := make(http.Header)
+	upstreamSetUA := false
 	for k, v := range item.Header {
 		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
 			hdr.Set(k, v)
+			if strings.EqualFold(strings.TrimSpace(k), "User-Agent") {
+				upstreamSetUA = true
+			}
 		}
 	}
 	if ua := strings.TrimSpace(userAgent); ua != "" && hdr.Get("User-Agent") == "" {
@@ -361,7 +390,7 @@ func (o *Driver) ResolveStream(ctx context.Context, ref, userAgent string) (*vfs
 			mode = vfsplugin.StreamModeRedirect
 		}
 	} else if mode == "" {
-		if len(hdr) > 0 && hasNonUAHeaders(hdr) {
+		if upstreamSetUA || (len(hdr) > 0 && hasNonUAHeaders(hdr)) {
 			mode = vfsplugin.StreamModeProxy
 		} else {
 			mode = vfsplugin.StreamModeRedirect
@@ -437,7 +466,11 @@ func (o *Driver) Search(ctx context.Context, keyword, dirRef string) ([]vfsplugi
 }
 
 func (o *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, fileSize int64, reader io.Reader) error {
-	target := vfsplugin.JoinPath(vfsplugin.ResolveRefAsPath(dstDirRef), fileName)
+	cleanName := strings.TrimSpace(fileName)
+	if cleanName == "" || cleanName == "." || cleanName == ".." || strings.ContainsAny(cleanName, "/\\") {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "无效的上传文件名: %s", fileName)
+	}
+	target := vfsplugin.JoinPath(vfsplugin.ResolveRefAsPath(dstDirRef), cleanName)
 	token, err := o.ensureToken(ctx)
 	if err != nil {
 		return err
