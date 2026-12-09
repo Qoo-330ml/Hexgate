@@ -97,9 +97,18 @@ func getHexPoolStatusHandler(c *gin.Context) {
 	}
 	mgr := getHexPoolManager()
 	st := mgr.Status()
+	accounts := make([]gin.H, 0)
+	for _, acc := range managed115Accounts(cfg) {
+		accounts = append(accounts, gin.H{
+			"id":   acc.ID,
+			"name": acc.Name,
+			"role": acc.Role,
+		})
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"status": st,
-		"config": cfg.HexPool,
+		"status":       st,
+		"config":       cfg.HexPool,
+		"accounts_115": accounts,
 	})
 }
 
@@ -315,7 +324,28 @@ func postHexPoolRegisterHandler(c *gin.Context) {
 }
 
 func postHexPoolPublishSyncHandler(c *gin.Context) {
-	summary, err := getHexPoolManager().SyncPublished(c.Request.Context())
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Minute)
+	defer cancel()
+	summary, err := getHexPoolManager().SyncPublished(ctx)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error(), "summary": summary})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"summary": summary})
+}
+
+func postHexPoolPublishPathsHandler(c *gin.Context) {
+	var req struct {
+		DriverName string   `json:"driver_name"`
+		Paths      []string `json:"paths"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Minute)
+	defer cancel()
+	summary, err := getHexPoolManager().PublishPaths(ctx, req.DriverName, req.Paths)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error(), "summary": summary})
 		return

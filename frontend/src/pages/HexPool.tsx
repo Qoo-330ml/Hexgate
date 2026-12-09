@@ -1,17 +1,24 @@
 import { useCallback, useEffect, useState } from "react"
 import {
   CheckCircle2,
+  ChevronRight,
   CloudDownload,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  History,
+  Home,
+  KeyRound,
+  Loader2,
   RefreshCw,
   Search,
   Share2,
   Shield,
   Trash2,
+  UserPlus,
   Wifi,
   WifiOff,
-  History,
-  KeyRound,
-  UserPlus,
+  X,
 } from "lucide-react"
 import { apiFetch, cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
@@ -19,6 +26,7 @@ import { Input } from "@/components/ui/input"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { Switch } from "@/components/ui/switch"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { useToast } from "@/lib/toast"
 
 type HexPoolTab = "pool" | "shares" | "config" | "logs"
@@ -197,6 +205,11 @@ export default function HexPoolPage() {
   const [shares, setShares] = useState<PublishedFile[]>([])
   const [sharesLoading, setSharesLoading] = useState(false)
   const [syncing, setSyncing] = useState(false)
+  const [dirPickerOpen, setDirPickerOpen] = useState(false)
+  const [dirPickerPath, setDirPickerPath] = useState("")
+  const [dirPickerItems, setDirPickerItems] = useState<{ id?: string; name: string; path: string; is_dir: boolean; size?: number }[]>([])
+  const [dirPickerLoading, setDirPickerLoading] = useState(false)
+  const [publishingDir, setPublishingDir] = useState(false)
 
   // Logs tab
   const [logs, setLogs] = useState<TransferLog[]>([])
@@ -389,15 +402,118 @@ export default function HexPoolPage() {
     }
   }
 
-  const handleSyncPublish = async () => {
+  const resolve115DriverID = useCallback(
+    (nameOrId: string) => {
+      const target = (nameOrId || "").trim()
+      if (!target) return accounts115[0]?.id || "cookie:0"
+      const matched = accounts115.find(a => a.id === target || a.name === target)
+      return matched ? matched.id : accounts115[0]?.id || "cookie:0"
+    },
+    [accounts115]
+  )
+
+  const loadDirPicker = useCallback(
+    async (targetPath: string, refresh = false) => {
+      setDirPickerLoading(true)
+      try {
+        const params = new URLSearchParams()
+        params.set("driver_name", resolve115DriverID(cfg.publish_driver))
+        if (targetPath) params.set("path", targetPath)
+        if (refresh) params.set("refresh", "1")
+        const res = await apiFetch(`/api/files/cloud/list?${params.toString()}`)
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.error || "读取 115 目录失败")
+        const list = Array.isArray(data.files) ? data.files : []
+        setDirPickerItems(list)
+        setDirPickerPath(targetPath)
+      } catch (e) {
+        showToast("读取 115 目录失败", String(e), "error")
+      } finally {
+        setDirPickerLoading(false)
+      }
+    },
+    [cfg.publish_driver, resolve115DriverID, showToast]
+  )
+
+  const openDirPicker = () => {
+    setDirPickerOpen(true)
+    void loadDirPicker("")
+  }
+
+  const parsedPublishDirs = publishDirsText
+    .split(/\r?\n/)
+    .map(s => s.trim())
+    .filter(Boolean)
+
+  const addPublishDir = (dirPath: string) => {
+    const clean = dirPath.trim()
+    if (!clean) return
+    const next = Array.from(new Set([...parsedPublishDirs, clean]))
+    setPublishDirsText(next.join("\n"))
+    setCfg(prev => ({ ...prev, publish_mode: "dirs", publish_dirs: next }))
+    showToast("已加入共享目录列表", clean, "success")
+  }
+
+  const removePublishDir = (dirPath: string) => {
+    const next = parsedPublishDirs.filter(d => d !== dirPath)
+    setPublishDirsText(next.join("\n"))
+    setCfg(prev => ({ ...prev, publish_dirs: next }))
+  }
+
+  const handlePublishCurrentPickerDir = async (targetPath: string) => {
+    const clean = targetPath.trim()
+    if (!clean) {
+      showToast("请选择子目录", "请先进入一个具体影视目录再共享（避免扫描整个网盘根目录）", "error")
+      return
+    }
+    setPublishingDir(true)
+    try {
+      const res = await apiFetch("/api/hexpool/publish/paths", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          driver_name: cfg.publish_driver || accounts115[0]?.name || "",
+          paths: [clean],
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "扫描共享失败")
+      showToast(
+        "目录共享完成",
+        `在 ${clean} 发现 ${data.summary?.scanned ?? 0} 个视频，已上报网关 ${data.summary?.upserted ?? 0} 条`,
+        "success"
+      )
+      setDirPickerOpen(false)
+      await Promise.all([loadShares(), loadStatus()])
+    } catch (e) {
+      showToast("目录共享失败", String(e), "error")
+    } finally {
+      setPublishingDir(false)
+    }
+  }
+
+  const handleSyncPublish = async (saveFirst = false) => {
     setSyncing(true)
     try {
+      if (saveFirst) {
+        const dirs = publishDirsText
+          .split(/\r?\n/)
+          .map(s => s.trim())
+          .filter(Boolean)
+        const saveRes = await apiFetch("/api/hexpool/config", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...cfg, publish_dirs: dirs }),
+        })
+        const saveData = await saveRes.json()
+        if (!saveRes.ok) throw new Error(saveData.error || "保存共享设置失败")
+      }
       const res = await apiFetch("/api/hexpool/publish/sync", { method: "POST" })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || "同步失败")
       showToast(
         "共享索引同步完成",
-        `扫描 ${data.summary?.scanned ?? 0} 条，本地有效 ${data.summary?.local_enabled ?? 0} 条，上报网关 ${data.summary?.upserted ?? 0} 条`,
+        `扫描 ${data.summary?.scanned ?? 0} 个视频，本地白名单 ${data.summary?.local_enabled ?? 0} 条，上报网关 ${data.summary?.upserted ?? 0} 条`,
         "success"
       )
       await Promise.all([loadShares(), loadStatus()])
@@ -658,15 +774,101 @@ export default function HexPoolPage() {
                   源节点仅对下表已启用的本地白名单文件提供 status=7 Range 算签，PickCode 永远留在本地。
                 </CardDescription>
               </div>
-              <div className="flex items-center gap-2">
-                <Button size="sm" onClick={handleSyncPublish} disabled={syncing}>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button size="sm" variant="outline" onClick={openDirPicker}>
+                  <FolderOpen className="mr-1.5 h-3.5 w-3.5" />
+                  浏览 115 目录选择
+                </Button>
+                <Button size="sm" onClick={() => handleSyncPublish(true)} disabled={syncing}>
                   <RefreshCw className={cn("mr-1.5 h-3.5 w-3.5", syncing && "animate-spin")} />
-                  {syncing ? "扫描并同步中..." : "立即扫描并同步到网关"}
+                  {syncing ? "扫描并同步中..." : "保存并立即扫描同步"}
                 </Button>
               </div>
             </div>
           </CardHeader>
-          <CardContent className="space-y-3">
+          <CardContent className="space-y-4">
+            <div className="rounded-lg border border-border bg-muted/20 p-3.5 space-y-3 text-xs">
+              <div className="grid gap-3 md:grid-cols-2">
+                <div className="space-y-1">
+                  <label className="text-muted-foreground">共享来源模式</label>
+                  <select
+                    value={cfg.publish_mode}
+                    onChange={e => setCfg(prev => ({ ...prev, publish_mode: e.target.value as HexPoolConfig["publish_mode"] }))}
+                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                  >
+                    <option value="dirs">按指定 115 目录实时扫描（已有片库推荐）</option>
+                    <option value="organizer">已整理影片自动上报（需先走整理器）</option>
+                    <option value="manual">仅手动共享（在文件管理逐个选择）</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-muted-foreground">共享使用的 115 账号</label>
+                  <select
+                    value={cfg.publish_driver}
+                    onChange={e => setCfg(prev => ({ ...prev, publish_driver: e.target.value }))}
+                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                  >
+                    <option value="">默认主 115 账号</option>
+                    {accounts115.map(a => (
+                      <option key={a.id} value={a.name}>{a.name} ({a.role})</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {cfg.publish_mode === "dirs" && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-muted-foreground">要扫描共享的 115 目录（会自动递归过滤视频文件并识别片名/集数）</span>
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 text-primary hover:underline"
+                      onClick={openDirPicker}
+                    >
+                      <FolderPlus className="h-3.5 w-3.5" /> 从 115 网盘添加目录
+                    </button>
+                  </div>
+                  {parsedPublishDirs.length === 0 ? (
+                    <div className="rounded-md border border-dashed border-border px-3 py-2 text-muted-foreground">
+                      尚未选择目录。点击右上角「浏览 115 目录选择」勾选你的影视文件夹（如 <span className="font-mono">video/每日更新</span>），也可以直接在「文件管理」选中单个文件夹或电影点「共享到 HexPool」。
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5">
+                      {parsedPublishDirs.map(dir => (
+                        <span
+                          key={dir}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs"
+                        >
+                          <Folder className="h-3.5 w-3.5 text-amber-500" />
+                          {dir}
+                          <button
+                            type="button"
+                            className="text-muted-foreground hover:text-destructive"
+                            onClick={() => removePublishDir(dir)}
+                            title="移除该目录"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {cfg.publish_mode === "organizer" && (
+                <p className="text-muted-foreground">
+                  当前模式仅上报通过 Hexgate 整理器整理入库的影片；如果你的 115 片库原本就已整理好，请直接切换到上方「按指定 115 目录实时扫描」。
+                </p>
+              )}
+
+              {cfg.publish_mode === "manual" && (
+                <p className="text-muted-foreground">
+                  手动模式不会批量扫描目录。前往左侧「文件管理 → 云端存储（115）」，选中任意电影或文件夹点击「共享到 HexPool」即可精确加入下方白名单。
+                </p>
+              )}
+            </div>
+
             <div className="overflow-x-auto rounded-md border border-border">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-border bg-muted/40 text-muted-foreground">
@@ -827,8 +1029,8 @@ export default function HexPoolPage() {
                     onChange={e => setCfg(prev => ({ ...prev, publish_mode: e.target.value as HexPoolConfig["publish_mode"] }))}
                     className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
                   >
-                    <option value="organizer">已整理影片自动上报 (推荐)</option>
-                    <option value="dirs">按指定网盘目录上报</option>
+                    <option value="dirs">按指定 115 目录实时扫描（已有片库推荐）</option>
+                    <option value="organizer">已整理影片自动上报</option>
                     <option value="manual">仅手动白名单上报</option>
                   </select>
                 </div>
@@ -848,7 +1050,16 @@ export default function HexPoolPage() {
               </div>
 
               <div className="space-y-1">
-                <label className="text-muted-foreground">允许共享目录前缀白名单（每行一个，留空不限）</label>
+                <div className="flex items-center justify-between">
+                  <label className="text-muted-foreground">允许共享目录前缀白名单（每行一个，留空不限）</label>
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1 text-primary hover:underline"
+                    onClick={openDirPicker}
+                  >
+                    <FolderOpen className="h-3 w-3" /> 浏览 115 目录
+                  </button>
+                </div>
                 <textarea
                   rows={2}
                   value={publishDirsText}
@@ -1023,6 +1234,124 @@ export default function HexPoolPage() {
           </CardContent>
         </Card>
       )}
+      {/* 115 Directory Picker Dialog */}
+      <Dialog open={dirPickerOpen} onOpenChange={setDirPickerOpen}>
+        <DialogContent className="max-w-xl">
+          <DialogHeader>
+            <DialogTitle>选择要共享的 115 目录</DialogTitle>
+            <DialogDescription>
+              点击文件夹进入下级；可将目录加入长期同步列表，或直接点击「立即扫描此目录并共享」。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-2.5 py-1.5">
+              <div className="flex flex-wrap items-center gap-1 font-mono">
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-accent"
+                  onClick={() => loadDirPicker("")}
+                >
+                  <Home className="h-3.5 w-3.5" /> 根目录
+                </button>
+                {dirPickerPath
+                  .split("/")
+                  .filter(Boolean)
+                  .map((seg, idx, arr) => {
+                    const segPath = arr.slice(0, idx + 1).join("/")
+                    return (
+                      <button
+                        key={segPath}
+                        type="button"
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-accent"
+                        onClick={() => loadDirPicker(segPath)}
+                      >
+                        <ChevronRight className="h-3 w-3 text-muted-foreground" />
+                        {seg}
+                      </button>
+                    )
+                  })}
+              </div>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => loadDirPicker(dirPickerPath, true)}
+                disabled={dirPickerLoading}
+              >
+                <RefreshCw className={cn("h-3.5 w-3.5", dirPickerLoading && "animate-spin")} />
+              </Button>
+            </div>
+
+            <div className="max-h-72 overflow-y-auto rounded-md border border-border divide-y divide-border">
+              {dirPickerLoading ? (
+                <div className="flex items-center justify-center py-8 text-muted-foreground">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" /> 读取 115 目录中...
+                </div>
+              ) : dirPickerItems.filter(it => it.is_dir).length === 0 ? (
+                <div className="py-8 text-center text-muted-foreground">
+                  当前目录下没有子文件夹（可直接点击下方按钮选择或扫描当前目录）
+                </div>
+              ) : (
+                dirPickerItems
+                  .filter(it => it.is_dir)
+                  .map(dir => (
+                    <div
+                      key={dir.id || dir.path}
+                      className="flex items-center justify-between gap-2 px-3 py-2 hover:bg-muted/30"
+                    >
+                      <button
+                        type="button"
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left hover:text-primary"
+                        onClick={() => loadDirPicker(dir.path)}
+                      >
+                        <Folder className="h-4 w-4 shrink-0 text-amber-500" />
+                        <span className="truncate font-medium">{dir.name}</span>
+                      </button>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          onClick={() => addPublishDir(dir.path)}
+                        >
+                          加入列表
+                        </Button>
+                        <Button
+                          size="xs"
+                          disabled={publishingDir}
+                          onClick={() => handlePublishCurrentPickerDir(dir.path)}
+                        >
+                          立即共享
+                        </Button>
+                      </div>
+                    </div>
+                  ))
+              )}
+            </div>
+          </div>
+          <DialogFooter className="flex-wrap gap-2 sm:justify-between">
+            <div className="text-xs text-muted-foreground">
+              当前路径：<span className="font-mono text-foreground">{dirPickerPath || "/"}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              {dirPickerPath && (
+                <>
+                  <Button size="sm" variant="outline" onClick={() => addPublishDir(dirPickerPath)}>
+                    将当前目录加入列表
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={publishingDir}
+                    onClick={() => handlePublishCurrentPickerDir(dirPickerPath)}
+                  >
+                    {publishingDir ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Share2 className="mr-1.5 h-3.5 w-3.5" />}
+                    立即扫描当前目录并共享
+                  </Button>
+                </>
+              )}
+              <Button size="sm" variant="ghost" onClick={() => setDirPickerOpen(false)}>关闭</Button>
+            </div>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

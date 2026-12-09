@@ -567,6 +567,65 @@ type PublishSyncSummary struct {
 	Skipped      int `json:"skipped"`
 }
 
+func (m *Manager) loadED2KMap() map[string]string {
+	ed2kBySHA1 := map[string]string{}
+	if m.store == nil || m.store.DB == nil {
+		return ed2kBySHA1
+	}
+	var uploadRows []database.UploadRecord
+	_ = m.store.DB.Select("sha1, ed2k").Where("sha1 <> '' AND ed2k <> ''").Find(&uploadRows).Error
+	for _, ur := range uploadRows {
+		if s, err := hexpoolproto.ValidateSHA1(ur.Sha1); err == nil && strings.TrimSpace(ur.ED2K) != "" {
+			ed2kBySHA1[s] = strings.TrimSpace(ur.ED2K)
+		}
+	}
+	return ed2kBySHA1
+}
+
+func (m *Manager) pushEnabledToGateway(ctx context.Context, cfg gcfg.HexPoolConfig, summary *PublishSyncSummary) error {
+	enabledList, err := m.store.HexPool.ListAllEnabledPublished(m.store.DB)
+	if err != nil {
+		return err
+	}
+	summary.LocalEnabled = len(enabledList)
+
+	// Push enabled items to gateway in chunks of <= 200 (never sending PickCode!).
+	if cfg.Enabled && strings.TrimSpace(cfg.PoolURL) != "" && strings.TrimSpace(cfg.NodeToken) != "" && len(enabledList) > 0 {
+		gw := m.GatewayClient()
+		for i := 0; i < len(enabledList); i += hexpoolproto.MaxBatchSize {
+			end := i + hexpoolproto.MaxBatchSize
+			if end > len(enabledList) {
+				end = len(enabledList)
+			}
+			batch := make([]hexpoolproto.ResourceMetadata, 0, end-i)
+			for _, p := range enabledList[i:end] {
+				batch = append(batch, hexpoolproto.ResourceMetadata{
+					SHA1:       p.SHA1,
+					FileSize:   p.FileSize,
+					FileName:   p.FileName,
+					MediaType:  p.MediaType,
+					TMDBID:     p.TMDBID,
+					TMDBTitle:  p.TMDBTitle,
+					TMDBYear:   p.TMDBYear,
+					Season:     p.Season,
+					Episode:    p.Episode,
+					Quality:    p.Quality,
+					Source:     p.Source,
+					VideoCodec: p.VideoCodec,
+					ED2K:       p.ED2K,
+				})
+			}
+			res, err := gw.BatchUpsert(ctx, batch)
+			if err != nil {
+				return err
+			}
+			summary.Upserted += res.Upserted
+			summary.Skipped += res.Skipped
+		}
+	}
+	return nil
+}
+
 func (m *Manager) SyncPublished(ctx context.Context) (*PublishSyncSummary, error) {
 	if m.store == nil || m.store.DB == nil || m.store.HexPool == nil {
 		return nil, fmt.Errorf("store unavailable")
@@ -579,15 +638,7 @@ func (m *Manager) SyncPublished(ctx context.Context) (*PublishSyncSummary, error
 	mode := cfg.EffectivePublishMode()
 	summary := &PublishSyncSummary{}
 
-	// Load ED2K lookup table from UploadRecords by SHA1.
-	ed2kBySHA1 := map[string]string{}
-	var uploadRows []database.UploadRecord
-	_ = m.store.DB.Select("sha1, ed2k").Where("sha1 <> '' AND ed2k <> ''").Find(&uploadRows).Error
-	for _, ur := range uploadRows {
-		if s, err := hexpoolproto.ValidateSHA1(ur.Sha1); err == nil && strings.TrimSpace(ur.ED2K) != "" {
-			ed2kBySHA1[s] = strings.TrimSpace(ur.ED2K)
-		}
-	}
+	ed2kBySHA1 := m.loadED2KMap()
 
 	now := time.Now().UTC()
 	switch mode {
@@ -633,78 +684,72 @@ func (m *Manager) SyncPublished(ctx context.Context) (*PublishSyncSummary, error
 		}
 
 	case "dirs":
-		var files []database.RemoteFileCache
-		tx := m.store.DB.Where("is_dir = ? AND sha1 <> '' AND pick_code <> '' AND size > 0", false)
-		if strings.TrimSpace(cfg.PublishDriver) != "" {
-			tx = tx.Where("driver_name = ?", strings.TrimSpace(cfg.PublishDriver))
+		validDirs := make([]string, 0, len(cfg.PublishDirs))
+		for _, d := range cfg.PublishDirs {
+			if trimmed := strings.TrimSpace(d); trimmed != "" {
+				validDirs = append(validDirs, trimmed)
+			}
 		}
-		if err := tx.Find(&files).Error; err != nil {
-			return nil, err
+		if len(validDirs) == 0 {
+			return nil, fmt.Errorf("请先添加至少一个要共享的 115 目录，或在文件管理中直接选择文件/目录共享")
 		}
-		for _, rf := range files {
-			if len(cfg.PublishDirs) > 0 && !matchesAnyDirPrefix(rf.Path, cfg.PublishDirs) {
-				continue
+		liveScanned := false
+		if m.driverProvider != nil {
+			if drv, resolvedName, err := m.driverProvider(strings.TrimSpace(cfg.PublishDriver)); err == nil && drv != nil {
+				liveScanned = true
+				for _, dirPath := range validDirs {
+					if serr := m.scan115PathRecursive(ctx, drv, resolvedName, dirPath, ed2kBySHA1, now, summary); serr != nil {
+						return summary, serr
+					}
+				}
+			} else if err != nil {
+				return summary, fmt.Errorf("获取 115 驱动失败: %w", err)
 			}
-			shaNorm, err := hexpoolproto.ValidateSHA1(rf.SHA1)
-			if err != nil {
-				continue
+		}
+		// Fallback to RemoteFileCache when driverProvider is nil (e.g., offline unit test)
+		if !liveScanned {
+			var files []database.RemoteFileCache
+			tx := m.store.DB.Where("is_dir = ? AND sha1 <> '' AND pick_code <> '' AND size > 0", false)
+			if err := tx.Find(&files).Error; err != nil {
+				return nil, err
 			}
-			item := &database.HexPoolPublishedFile{
-				DriverName:  firstNonEmpty(rf.DriverName, cfg.PublishDriver),
-				SHA1:        shaNorm,
-				FileSize:    rf.Size,
-				FileName:    rf.Name,
-				FilePath:    rf.Path,
-				PickCode:    strings.TrimSpace(rf.PickCode),
-				ED2K:        ed2kBySHA1[shaNorm],
-				PublishedAt: now,
-				Enabled:     true,
-			}
-			if err := m.store.HexPool.UpsertPublished(m.store.DB, item); err == nil {
-				summary.Scanned++
+			for _, rf := range files {
+				if !isShareableVideoFile(rf.Name) || !matchesAnyDirPrefix(rf.Path, validDirs) {
+					continue
+				}
+				shaNorm, err := hexpoolproto.ValidateSHA1(rf.SHA1)
+				if err != nil {
+					continue
+				}
+				meta := inferVideoMetaFromPath(rf.Path, rf.Name)
+				item := &database.HexPoolPublishedFile{
+					DriverName:  firstNonEmpty(cfg.PublishDriver, rf.DriverName),
+					SHA1:        shaNorm,
+					FileSize:    rf.Size,
+					FileName:    rf.Name,
+					FilePath:    rf.Path,
+					PickCode:    strings.TrimSpace(rf.PickCode),
+					ED2K:        ed2kBySHA1[shaNorm],
+					MediaType:   meta.MediaType,
+					TMDBTitle:   meta.Title,
+					TMDBYear:    meta.Year,
+					Season:      meta.Season,
+					Episode:     meta.Episode,
+					Quality:     meta.Quality,
+					Source:      meta.Source,
+					VideoCodec:  meta.VideoCodec,
+					PublishedAt: now,
+					Enabled:     true,
+				}
+				if err := m.store.HexPool.UpsertPublished(m.store.DB, item); err == nil {
+					summary.Scanned++
+				}
 			}
 		}
 	}
 
-	enabledList, err := m.store.HexPool.ListAllEnabledPublished(m.store.DB)
-	if err != nil {
-		return nil, err
-	}
-	summary.LocalEnabled = len(enabledList)
-
-	// Push enabled items to gateway in chunks of <= 200 (never sending PickCode!).
-	if cfg.Enabled && strings.TrimSpace(cfg.PoolURL) != "" && strings.TrimSpace(cfg.NodeToken) != "" && len(enabledList) > 0 {
-		gw := m.GatewayClient()
-		for i := 0; i < len(enabledList); i += hexpoolproto.MaxBatchSize {
-			end := i + hexpoolproto.MaxBatchSize
-			if end > len(enabledList) {
-				end = len(enabledList)
-			}
-			batch := make([]hexpoolproto.ResourceMetadata, 0, end-i)
-			for _, p := range enabledList[i:end] {
-				batch = append(batch, hexpoolproto.ResourceMetadata{
-					SHA1:       p.SHA1,
-					FileSize:   p.FileSize,
-					FileName:   p.FileName,
-					MediaType:  p.MediaType,
-					TMDBID:     p.TMDBID,
-					TMDBTitle:  p.TMDBTitle,
-					TMDBYear:   p.TMDBYear,
-					Season:     p.Season,
-					Episode:    p.Episode,
-					Quality:    p.Quality,
-					Source:     p.Source,
-					VideoCodec: p.VideoCodec,
-					ED2K:       p.ED2K,
-				})
-			}
-			res, err := gw.BatchUpsert(ctx, batch)
-			if err != nil {
-				return summary, err
-			}
-			summary.Upserted += res.Upserted
-			summary.Skipped += res.Skipped
-		}
+	if err := m.pushEnabledToGateway(ctx, cfg, summary); err != nil {
+		return summary, err
 	}
 	return summary, nil
 }

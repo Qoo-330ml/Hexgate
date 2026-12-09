@@ -1,0 +1,351 @@
+package hexpool
+
+import (
+	"context"
+	"fmt"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Qoo-330ml/Hexgate/internal/database"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
+	"github.com/Qoo-330ml/Hexgate/pkg/hexpoolproto"
+)
+
+const (
+	maxScanDepth      = 12
+	maxScanVideoFiles = 2000
+)
+
+var (
+	videoExtensions = map[string]struct{}{
+		".mkv":  {},
+		".mp4":  {},
+		".ts":   {},
+		".m2ts": {},
+		".avi":  {},
+		".mov":  {},
+		".iso":  {},
+		".rmvb": {},
+		".flv":  {},
+		".wmv":  {},
+		".webm": {},
+		".m4v":  {},
+		".mpg":  {},
+		".mpeg": {},
+	}
+	reSeasonEpisode = regexp.MustCompile(`(?i)\bS(\d{1,2})\s*[.\-_ ]?E(\d{1,4})\b`)
+	reEpisodeOnly   = regexp.MustCompile(`(?i)(?:\bEP?(\d{1,3})\b|第\s*(\d{1,3})\s*[集话話])`)
+	reSeasonDir     = regexp.MustCompile(`(?i)(?:\bSeason\s*(\d{1,2})\b|\bS(\d{1,2})\b|第\s*(\d{1,2})\s*季)`)
+	reYear          = regexp.MustCompile(`(?:^|[\s.(\[_-])((?:19|20)\d{2})(?:$|[\s.)\]_-])`)
+	reQuality       = regexp.MustCompile(`(?i)\b(2160p|4k|uhd|1080p|1080i|720p|480p)\b`)
+	reSource        = regexp.MustCompile(`(?i)\b(remux|blu-?ray|bdrip|web-?dl|webrip|hdtv|dvdrip)\b`)
+	reCodec         = regexp.MustCompile(`(?i)\b(hevc|h\.?265|x265|h\.?264|avc|x264|av1)\b`)
+	reCleanSuffix   = regexp.MustCompile(`(?i)(?:\bS\d{1,2}E\d{1,4}\b|\bEP?\d{1,3}\b|\b(?:2160p|4k|uhd|1080p|720p|remux|blu-?ray|web-?dl|webrip|hevc|x265|h\.?265|x264|h\.?264|avc|hdr\d*|dv|ddp[\d.]*|aac|dts|atmos)\b).*$`)
+)
+
+func normalizeDirPath(p string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	if s == "" {
+		return ""
+	}
+	if !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	s = path.Clean(s)
+	return s
+}
+
+func isShareableVideoFile(name string) bool {
+	ext := strings.ToLower(strings.TrimSpace(filepath.Ext(name)))
+	_, ok := videoExtensions[ext]
+	return ok
+}
+
+type inferredVideoMeta struct {
+	MediaType  string
+	Title      string
+	Year       int
+	Season     int
+	Episode    int
+	Quality    string
+	Source     string
+	VideoCodec string
+}
+
+func inferVideoMetaFromPath(filePath, fileName string) inferredVideoMeta {
+	base := strings.TrimSuffix(strings.TrimSpace(fileName), filepath.Ext(fileName))
+	meta := inferredVideoMeta{
+		MediaType: "movie",
+	}
+
+	if m := reSeasonEpisode.FindStringSubmatch(base); len(m) == 3 {
+		meta.MediaType = "tv"
+		meta.Season, _ = strconv.Atoi(m[1])
+		meta.Episode, _ = strconv.Atoi(m[2])
+	} else if m := reEpisodeOnly.FindStringSubmatch(base); len(m) == 3 {
+		meta.MediaType = "tv"
+		epStr := firstNonEmpty(m[1], m[2])
+		meta.Episode, _ = strconv.Atoi(epStr)
+		meta.Season = 1
+	}
+
+	// Infer season from parent folder if needed
+	cleanDir := path.Dir(normalizeDirPath(filePath))
+	parentName := path.Base(cleanDir)
+	grandParentName := path.Base(path.Dir(cleanDir))
+	if m := reSeasonDir.FindStringSubmatch(parentName); len(m) == 4 {
+		meta.MediaType = "tv"
+		if meta.Season == 0 {
+			sStr := firstNonEmpty(m[1], m[2], m[3])
+			meta.Season, _ = strconv.Atoi(sStr)
+		}
+	}
+
+	if m := reQuality.FindStringSubmatch(base); len(m) == 2 {
+		q := strings.ToUpper(m[1])
+		if q == "UHD" {
+			q = "4K"
+		}
+		meta.Quality = q
+	}
+	if m := reSource.FindStringSubmatch(base); len(m) == 2 {
+		meta.Source = strings.ToUpper(m[1])
+	}
+	if m := reCodec.FindStringSubmatch(base); len(m) == 2 {
+		c := strings.ToUpper(strings.ReplaceAll(m[1], ".", ""))
+		switch c {
+		case "H265", "X265":
+			c = "HEVC"
+		case "H264", "X264", "AVC":
+			c = "H264"
+		}
+		meta.VideoCodec = c
+	}
+
+	// Pick year from filename, fallback to parent/grandparent directory
+	for _, cand := range []string{base, parentName, grandParentName} {
+		if m := reYear.FindStringSubmatch(cand); len(m) == 2 {
+			y, _ := strconv.Atoi(m[1])
+			if y >= 1900 && y <= 2099 {
+				meta.Year = y
+				break
+			}
+		}
+	}
+
+	// Clean title from filename; fallback to parent/grandparent dir when filename is e.g. "S01E01"
+	titleCand := cleanTitleToken(base)
+	if len([]rune(titleCand)) < 2 {
+		if reSeasonDir.MatchString(parentName) && grandParentName != "" && grandParentName != "." && grandParentName != "/" {
+			titleCand = cleanTitleToken(grandParentName)
+		} else if parentName != "" && parentName != "." && parentName != "/" {
+			titleCand = cleanTitleToken(parentName)
+		}
+	}
+	if titleCand == "" {
+		titleCand = base
+	}
+	meta.Title = titleCand
+	return meta
+}
+
+func cleanTitleToken(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = reCleanSuffix.ReplaceAllString(s, "")
+	if idx := reYear.FindStringIndex(s); idx != nil && idx[0] > 0 {
+		s = s[:idx[0]]
+	}
+	s = strings.NewReplacer(".", " ", "_", " ", "[", " ", "]", " ", "(", " ", ")", " ").Replace(s)
+	s = strings.Join(strings.Fields(s), " ")
+	return strings.Trim(s, "- ")
+}
+
+type scanQueueItem struct {
+	cid   string
+	path  string
+	depth int
+}
+
+// scan115PathRecursive scans a single 115 file or directory (recursively up to maxScanDepth)
+// using BackgroundPriority and upserts discovered video files into local HexPoolPublishedFile allowlist.
+func (m *Manager) scan115PathRecursive(
+	ctx context.Context,
+	drv RapidDriver,
+	resolvedDriverName string,
+	targetPath string,
+	ed2kBySHA1 map[string]string,
+	now time.Time,
+	summary *PublishSyncSummary,
+) error {
+	cleanPath := normalizeDirPath(targetPath)
+	if cleanPath == "" {
+		return fmt.Errorf("共享路径不能为空")
+	}
+	bgCtx := vfs.WithBackgroundPriority(ctx)
+
+	entry, err := drv.GetFileByPathFresh(bgCtx, cleanPath)
+	if err != nil {
+		// Retry without leading slash in case driver expects relative path
+		trimmed := strings.TrimPrefix(cleanPath, "/")
+		if trimmed != "" && trimmed != cleanPath {
+			if e2, err2 := drv.GetFileByPathFresh(bgCtx, trimmed); err2 == nil {
+				entry = e2
+				err = nil
+			}
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("定位 115 路径 %s 失败: %w", cleanPath, err)
+	}
+	if entry == nil {
+		return fmt.Errorf("115 路径 %s 不存在", cleanPath)
+	}
+
+	upsertFile := func(f vfs.File, fullPath string) {
+		if f.IsDir() || !isShareableVideoFile(f.Name) {
+			summary.Skipped++
+			return
+		}
+		if f.Size <= 0 || strings.TrimSpace(f.PickCode) == "" {
+			summary.Skipped++
+			return
+		}
+		shaNorm, serr := hexpoolproto.ValidateSHA1(f.Sha1)
+		if serr != nil {
+			summary.Skipped++
+			return
+		}
+		meta := inferVideoMetaFromPath(fullPath, f.Name)
+		item := &database.HexPoolPublishedFile{
+			DriverName:  resolvedDriverName,
+			SHA1:        shaNorm,
+			FileSize:    f.Size,
+			FileName:    f.Name,
+			FilePath:    fullPath,
+			PickCode:    strings.TrimSpace(f.PickCode),
+			ED2K:        ed2kBySHA1[shaNorm],
+			MediaType:   meta.MediaType,
+			TMDBTitle:   meta.Title,
+			TMDBYear:    meta.Year,
+			Season:      meta.Season,
+			Episode:     meta.Episode,
+			Quality:     meta.Quality,
+			Source:      meta.Source,
+			VideoCodec:  meta.VideoCodec,
+			PublishedAt: now,
+			Enabled:     true,
+		}
+		if uerr := m.store.HexPool.UpsertPublished(m.store.DB, item); uerr == nil {
+			summary.Scanned++
+		} else {
+			summary.Skipped++
+		}
+	}
+
+	if !entry.IsDir() {
+		upsertFile(*entry, cleanPath)
+		return nil
+	}
+
+	rootCID := strings.TrimSpace(entry.ID)
+	if rootCID == "" {
+		rootCID = strings.TrimSpace(entry.CID)
+	}
+	if rootCID == "" {
+		return fmt.Errorf("目录 %s 缺少有效目录 ID", cleanPath)
+	}
+
+	visited := map[string]struct{}{rootCID: {}}
+	queue := []scanQueueItem{{cid: rootCID, path: cleanPath, depth: 0}}
+
+	for len(queue) > 0 && summary.Scanned < maxScanVideoFiles {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		cur := queue[0]
+		queue = queue[1:]
+
+		list, lerr := drv.ListFiles(bgCtx, cur.cid)
+		if lerr != nil {
+			return fmt.Errorf("列举 115 目录 %s 失败: %w", cur.path, lerr)
+		}
+		for _, child := range list {
+			childPath := path.Join(cur.path, child.Name)
+			if child.IsDir() {
+				if cur.depth < maxScanDepth {
+					childCID := strings.TrimSpace(child.ID)
+					if childCID != "" {
+						if _, seen := visited[childCID]; !seen {
+							visited[childCID] = struct{}{}
+							queue = append(queue, scanQueueItem{
+								cid:   childCID,
+								path:  childPath,
+								depth: cur.depth + 1,
+							})
+						}
+					}
+				}
+				continue
+			}
+			upsertFile(child, childPath)
+			if summary.Scanned >= maxScanVideoFiles {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// PublishPaths scans one or more explicit 115 file/directory paths, adds discovered
+// videos to the local HexPoolPublishedFile allowlist, and immediately syncs them to the gateway.
+func (m *Manager) PublishPaths(ctx context.Context, driverName string, paths []string) (*PublishSyncSummary, error) {
+	if m.store == nil || m.store.DB == nil || m.store.HexPool == nil {
+		return nil, fmt.Errorf("store unavailable")
+	}
+	if m.driverProvider == nil {
+		return nil, fmt.Errorf("driver provider unavailable")
+	}
+	cleanPaths := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			cleanPaths = append(cleanPaths, trimmed)
+		}
+	}
+	if len(cleanPaths) == 0 {
+		return nil, fmt.Errorf("请至少指定一个 115 文件或目录路径")
+	}
+
+	cfg := m.currentConfig()
+	targetDriver := strings.TrimSpace(driverName)
+	if targetDriver == "" {
+		targetDriver = strings.TrimSpace(cfg.PublishDriver)
+	}
+	drv, resolvedName, err := m.driverProvider(targetDriver)
+	if err != nil || drv == nil {
+		return nil, fmt.Errorf("获取 115 驱动失败: %w", err)
+	}
+
+	ed2kBySHA1 := m.loadED2KMap()
+	summary := &PublishSyncSummary{}
+	now := time.Now().UTC()
+
+	for _, p := range cleanPaths {
+		if serr := m.scan115PathRecursive(ctx, drv, resolvedName, p, ed2kBySHA1, now, summary); serr != nil {
+			return summary, serr
+		}
+	}
+
+	if err := m.pushEnabledToGateway(ctx, cfg, summary); err != nil {
+		return summary, err
+	}
+	return summary, nil
+}

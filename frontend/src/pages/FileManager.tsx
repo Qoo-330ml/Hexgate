@@ -17,6 +17,7 @@ import {
   ClipboardPaste,
   RefreshCw,
   Search,
+  Share2,
   Sparkles,
   Trash2,
   X,
@@ -654,6 +655,37 @@ export default function FileManagerPage() {
     floatingDragRef.current = null
   }
 
+  const is115Cloud = source === "cloud" && (activeCloudStorage?.type || "115") === "115"
+  const [sharingHexPool, setSharingHexPool] = useState(false)
+
+  const shareToHexPool = async (targets: ManagedFile[]) => {
+    if (!is115Cloud || targets.length === 0) return
+    const label = targets.length === 1 ? targets[0].name : `${targets.length} 个项目`
+    const opID = startOperation("共享到 HexPool", `正在扫描 ${label}...`)
+    setSharingHexPool(true)
+    try {
+      const res = await apiFetch("/api/hexpool/publish/paths", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          driver_name: activeCloudStorage?.name || driverName,
+          paths: targets.map(f => f.path),
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "共享到 HexPool 失败")
+      const scanned = data.summary?.scanned ?? 0
+      const upserted = data.summary?.upserted ?? 0
+      finishOperation(opID, "success", `${label}：扫描 ${scanned} 个视频，已上报网关 ${upserted} 条`)
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, "共享到 HexPool 失败")
+      finishOperation(opID, "error", msg)
+      alert(msg)
+    } finally {
+      setSharingHexPool(false)
+    }
+  }
+
   const toggleOperationMonitor = () => {
     if (suppressFloatingClickRef.current) {
       suppressFloatingClickRef.current = false
@@ -777,6 +809,19 @@ export default function FileManagerPage() {
             <Button variant="outline" size="xs" disabled={!selectedFiles.length} onClick={openOrganizeDialog} className="bg-card hover:bg-[var(--color-surface-hover)]">
               <Sparkles className="h-3.5 w-3.5" />识别整理
             </Button>
+            {is115Cloud && (
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={!selectedFiles.length || sharingHexPool}
+                onClick={() => shareToHexPool(selectedFiles)}
+                className="bg-card hover:bg-[var(--color-surface-hover)]"
+                title="将选中的 115 视频文件或目录加入 HexPool 共享白名单并上报网关"
+              >
+                {sharingHexPool ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Share2 className="h-3.5 w-3.5" />}
+                共享到 HexPool
+              </Button>
+            )}
             <Button variant="outline" size="xs" className="bg-card hover:bg-[var(--color-surface-hover)]">
               <MoreHorizontal className="h-3.5 w-3.5" />更多
             </Button>
@@ -802,6 +847,7 @@ export default function FileManagerPage() {
                     <TableHeaderCell className="text-left">名称</TableHeaderCell>
                     <TableHeaderCell className="text-right">大小</TableHeaderCell>
                     <TableHeaderCell className="text-right">修改时间</TableHeaderCell>
+                    {is115Cloud && <TableHeaderCell className="w-24 text-right">协作共享</TableHeaderCell>}
                   </TableRow>
                 </TableHead>
                 <tbody>
@@ -816,6 +862,19 @@ export default function FileManagerPage() {
                       </TableCell>
                       <TableCell className="text-right text-xs text-muted-foreground">{file.is_dir ? "-" : formatSize(file.size)}</TableCell>
                       <TableCell className="text-right text-xs text-muted-foreground">{file.modified_at ? new Date(file.modified_at * 1000).toLocaleString() : "-"}</TableCell>
+                      {is115Cloud && (
+                        <TableCell className="text-right">
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            disabled={sharingHexPool}
+                            onClick={() => shareToHexPool([file])}
+                            title={file.is_dir ? "递归扫描该目录下所有视频并共享到 HexPool" : "共享该文件到 HexPool"}
+                          >
+                            <Share2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </TableCell>
+                      )}
                     </TableRow>
                   ))}
                 </tbody>

@@ -63,6 +63,7 @@ type fakeRapidDriver struct {
 	offlineAddedURLs []string
 	bgPrioritySeen   bool
 	dirs             map[string]*vfs.File
+	children         map[string][]vfs.File
 }
 
 func newFakeRapidDriver(cdnURL string) *fakeRapidDriver {
@@ -72,6 +73,7 @@ func newFakeRapidDriver(cdnURL string) *fakeRapidDriver {
 			"/":           {ID: "0", Name: "/", IsDirFlag: 1},
 			"/HexPool收件箱": {ID: "dir_rx", Name: "HexPool收件箱", IsDirFlag: 1},
 		},
+		children: map[string][]vfs.File{},
 	}
 }
 
@@ -79,17 +81,25 @@ func (f *fakeRapidDriver) GetFileInfo(_ context.Context, fileID string) (*vfs.Fi
 	return &vfs.File{ID: fileID, Name: "sample.mkv", Size: 524288}, nil
 }
 
-func (f *fakeRapidDriver) GetFileByPathFresh(_ context.Context, p string) (*vfs.File, error) {
+func (f *fakeRapidDriver) GetFileByPathFresh(ctx context.Context, p string) (*vfs.File, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if vfs.IsBackgroundPriority(ctx) {
+		f.bgPrioritySeen = true
+	}
 	if d, ok := f.dirs[p]; ok {
 		return d, nil
 	}
 	return nil, fmt.Errorf("not found")
 }
 
-func (f *fakeRapidDriver) ListFiles(_ context.Context, _ string) ([]vfs.File, error) {
-	return nil, nil
+func (f *fakeRapidDriver) ListFiles(ctx context.Context, cid string) ([]vfs.File, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if vfs.IsBackgroundPriority(ctx) {
+		f.bgPrioritySeen = true
+	}
+	return f.children[cid], nil
 }
 
 func (f *fakeRapidDriver) MakeDir(_ context.Context, parentID, dirName string) (*vfs.File, error) {

@@ -184,6 +184,7 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	hp.POST("/apply/status", postHexPoolApplyStatusHandler)
 	hp.POST("/register", postHexPoolRegisterHandler)
 	hp.POST("/publish/sync", postHexPoolPublishSyncHandler)
+	hp.POST("/publish/paths", postHexPoolPublishPathsHandler)
 	hp.GET("/published", listHexPoolPublishedHandler)
 	hp.PUT("/published/:id", toggleHexPoolPublishedHandler)
 	hp.DELETE("/published/:id", deleteHexPoolPublishedHandler)
