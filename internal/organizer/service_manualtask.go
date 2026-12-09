@@ -18,10 +18,10 @@ type ManualReorganizeRequest struct {
 }
 
 type ManualFile struct {
-	Name  string `json:"name"`
-	Path  string `json:"path"`
-	ID    string `json:"id,omitempty"`
-	IsDir bool   `json:"is_dir"`
+	Name     string `json:"name"`
+	Path     string `json:"path"`
+	ID       string `json:"id,omitempty"`
+	IsDir    bool   `json:"is_dir"`
 	Size     int64  `json:"size,omitempty"`
 	PickCode string `json:"pick_code,omitempty"`
 	Sha1     string `json:"sha1,omitempty"`

@@ -29,15 +29,15 @@ import (
 )
 
 type Options struct {
-	DBPath             string
-	AdminToken         string
-	AdminUsername      string
-	AdminPassword      string
-	ResetAdminPassword bool
-	LoginMaxFailures   int
-	LoginWindow        time.Duration
-	PerHolderTimeout   time.Duration
-	TotalChallengeTime time.Duration
+	DBPath                string
+	AdminToken            string
+	AdminUsername         string
+	AdminPassword         string
+	ResetAdminPassword    bool
+	LoginMaxFailures      int
+	LoginWindow           time.Duration
+	PerHolderTimeout      time.Duration
+	TotalChallengeTime    time.Duration
 	ChallengeCooldown     time.Duration
 	WebhookHTTPClient     *http.Client
 	AllowPrivateCallbacks bool
