@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
@@ -241,11 +243,9 @@ func startPluginAuthFlowHandler(c *gin.Context) {
 	}
 
 	var req vfsplugin.AuthStartRequest
-	if c.Request.ContentLength > 0 {
-		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
-			return
-		}
+	if err := bindOptionalJSON(c, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
 	}
 
 	client, err := pluginhost.Default().EnsureClient(c.Request.Context(), pluginID)
@@ -293,11 +293,9 @@ func executePluginActionHandler(c *gin.Context) {
 	}
 
 	var req vfsplugin.ActionRequest
-	if c.Request.ContentLength > 0 {
-		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
-			return
-		}
+	if err := bindOptionalJSON(c, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
 	}
 
 	cfg, err := gcfg.Load(configPath)
@@ -346,11 +344,9 @@ func executePluginLevelActionHandler(c *gin.Context) {
 		return
 	}
 	var req vfsplugin.ActionRequest
-	if c.Request.ContentLength > 0 {
-		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
-			return
-		}
+	if err := bindOptionalJSON(c, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
 	}
 	client, err := pluginhost.Default().EnsureClient(c.Request.Context(), pluginID)
 	if err != nil {
@@ -363,6 +359,16 @@ func executePluginLevelActionHandler(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, resp)
+}
+
+func bindOptionalJSON(c *gin.Context, dst any) error {
+	if c == nil || c.Request == nil || c.Request.Body == nil {
+		return nil
+	}
+	if err := c.ShouldBindJSON(dst); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
 }
 
 func diagnosePluginInstanceHandler(c *gin.Context) {

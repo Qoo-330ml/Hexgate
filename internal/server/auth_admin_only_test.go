@@ -83,3 +83,38 @@ func TestAuthMiddlewareRejectsViewerToken(t *testing.T) {
 		t.Fatalf("expected 403 for viewer token, got %d (%s)", rec.Code, rec.Body.String())
 	}
 }
+
+func TestAuthMiddlewareRejectsEmptyRoleAndPersistsRandomJWTSecret(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("JWT_SECRET", "")
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	s1 := loadOrCreateJWTSecret(cfgPath, nil)
+	s2 := loadOrCreateJWTSecret(cfgPath, nil)
+	if string(s1) == "hexgate_jwt_secret_key" || len(s1) < 32 {
+		t.Fatalf("expected strong random persisted JWT secret, got len=%d", len(s1))
+	}
+	if string(s1) != string(s2) {
+		t.Fatalf("expected persisted JWT secret to stay stable across restarts")
+	}
+
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, sessionClaims{
+		User: "admin",
+		Role: "",
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		},
+	})
+	tokenStr, err := token.SignedString(jwtSecret)
+	if err != nil {
+		t.Fatalf("sign token: %v", err)
+	}
+	r := gin.New()
+	r.GET("/api/session", authMiddleware(), sessionInfo)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/session", nil)
+	req.Header.Set("Authorization", "Bearer "+tokenStr)
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for empty role token, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}

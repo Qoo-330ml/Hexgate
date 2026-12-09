@@ -46,6 +46,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     -o /out/hexpool ./cmd/hexpool/
 
 RUN --mount=type=cache,target=/root/.cache/go-build \
+    set -e; \
     mkdir -p /out/drivers /out/sources /out/downloaders && \
     for drv in webdav openlist 115; do \
         (cd "drivers/${drv}" && GOWORK=off go mod download && \
@@ -90,7 +91,7 @@ RUN mkdir -p /data /data/plugins/drivers /data/plugins/sources /data/plugins/dow
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
-EXPOSE 2083 2084 2019
+EXPOSE 2083 2084
 
 VOLUME ["/data", "/strm", "/media"]
 

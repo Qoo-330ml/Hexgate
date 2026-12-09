@@ -138,12 +138,21 @@ func (q *postShareTransferQueue) run() {
 		q.active = true
 		q.mu.Unlock()
 
-		q.runner(job)
+		q.runJobSafely(job)
 
 		q.mu.Lock()
 		q.active = false
 		q.mu.Unlock()
 	}
+}
+
+func (q *postShareTransferQueue) runJobSafely(job postShareTransferJob) {
+	defer func() {
+		if r := recover(); r != nil && logger != nil {
+			logger.Errorf("分享转存后置队列任务 panic 已捕获: %v", r)
+		}
+	}()
+	q.runner(job)
 }
 
 func (q *postShareTransferQueue) markReady(key string) {

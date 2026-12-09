@@ -217,12 +217,13 @@ start: stop build
 	@if [ ! -f $(CONFIG_FILE) ]; then \
 		echo "从模板创建 config.yaml"; \
 		cp $(PROJECT_ROOT)/data/config.example.yaml $(CONFIG_FILE); \
-		sed -i '' 's|output_dir: "/strm/|output_dir: "$(PROJECT_ROOT)/strm/|g' $(CONFIG_FILE); \
-		sed -i '' 's|output_dir: /strm/|output_dir: $(PROJECT_ROOT)/strm/|g' $(CONFIG_FILE); \
-		sed -i '' 's|cache_file: "/data/.strm_cache.json"|cache_file: "$(PROJECT_ROOT)/data/.strm_cache.json"|g' $(CONFIG_FILE); \
-		sed -i '' 's|cache_file: /data/.strm_cache.json|cache_file: $(PROJECT_ROOT)/data/.strm_cache.json|g' $(CONFIG_FILE); \
-		sed -i '' 's|local_path: "/media"|local_path: "$(PROJECT_ROOT)/media"|g' $(CONFIG_FILE); \
-		sed -i '' 's|local_path: /media|local_path: $(PROJECT_ROOT)/media|g' $(CONFIG_FILE); \
+		sed -i.bak 's|output_dir: "/strm/|output_dir: "$(PROJECT_ROOT)/strm/|g' $(CONFIG_FILE); \
+		sed -i.bak 's|output_dir: /strm/|output_dir: $(PROJECT_ROOT)/strm/|g' $(CONFIG_FILE); \
+		sed -i.bak 's|cache_file: "/data/.strm_cache.json"|cache_file: "$(PROJECT_ROOT)/data/.strm_cache.json"|g' $(CONFIG_FILE); \
+		sed -i.bak 's|cache_file: /data/.strm_cache.json|cache_file: $(PROJECT_ROOT)/data/.strm_cache.json|g' $(CONFIG_FILE); \
+		sed -i.bak 's|local_path: "/media"|local_path: "$(PROJECT_ROOT)/media"|g' $(CONFIG_FILE); \
+		sed -i.bak 's|local_path: /media|local_path: $(PROJECT_ROOT)/media|g' $(CONFIG_FILE); \
+		rm -f $(CONFIG_FILE).bak; \
 		echo "配置已初始化，请填写账号密码等配置后重新启动"; \
 		exit 1; \
 	fi
@@ -252,12 +253,13 @@ start-no-build: stop
 	@if [ ! -f $(CONFIG_FILE) ]; then \
 		echo "从模板创建 config.yaml"; \
 		cp $(PROJECT_ROOT)/data/config.example.yaml $(CONFIG_FILE); \
-		sed -i '' 's|output_dir: "/strm/|output_dir: "$(PROJECT_ROOT)/strm/|g' $(CONFIG_FILE); \
-		sed -i '' 's|output_dir: /strm/|output_dir: $(PROJECT_ROOT)/strm/|g' $(CONFIG_FILE); \
-		sed -i '' 's|cache_file: "/data/.strm_cache.json"|cache_file: "$(PROJECT_ROOT)/data/.strm_cache.json"|g' $(CONFIG_FILE); \
-		sed -i '' 's|cache_file: /data/.strm_cache.json|cache_file: $(PROJECT_ROOT)/data/.strm_cache.json|g' $(CONFIG_FILE); \
-		sed -i '' 's|local_path: "/media"|local_path: "$(PROJECT_ROOT)/media"|g' $(CONFIG_FILE); \
-		sed -i '' 's|local_path: /media|local_path: $(PROJECT_ROOT)/media|g' $(CONFIG_FILE); \
+		sed -i.bak 's|output_dir: "/strm/|output_dir: "$(PROJECT_ROOT)/strm/|g' $(CONFIG_FILE); \
+		sed -i.bak 's|output_dir: /strm/|output_dir: $(PROJECT_ROOT)/strm/|g' $(CONFIG_FILE); \
+		sed -i.bak 's|cache_file: "/data/.strm_cache.json"|cache_file: "$(PROJECT_ROOT)/data/.strm_cache.json"|g' $(CONFIG_FILE); \
+		sed -i.bak 's|cache_file: /data/.strm_cache.json|cache_file: $(PROJECT_ROOT)/data/.strm_cache.json|g' $(CONFIG_FILE); \
+		sed -i.bak 's|local_path: "/media"|local_path: "$(PROJECT_ROOT)/media"|g' $(CONFIG_FILE); \
+		sed -i.bak 's|local_path: /media|local_path: $(PROJECT_ROOT)/media|g' $(CONFIG_FILE); \
+		rm -f $(CONFIG_FILE).bak; \
 		echo "配置已初始化，请填写账号密码等配置后重新启动"; \
 		exit 1; \
 	fi
@@ -318,8 +320,8 @@ stop:
 # 清理构建文件
 clean:
 	@echo "=== 清理构建文件 ==="
-	rm -f $(CADDY_BIN) $(SERVER_BIN)
-	rm -rf $(DRIVER_DIR) $(SOURCE_DIR) frontend/dist $(PROJECT_ROOT)/dist
+	rm -f $(CADDY_BIN) $(SERVER_BIN) $(HEXPOOL_BIN)
+	rm -rf $(DRIVER_DIR) $(SOURCE_DIR) $(DOWNLOADER_DIR) frontend/dist $(PROJECT_ROOT)/dist
 
 # 帮助信息
 help:

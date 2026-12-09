@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"net/http"
 	"strings"
@@ -42,9 +43,6 @@ func authMiddleware() gin.HandlerFunc {
 		if err != nil || !token.Valid {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "未授权"})
 			return
-		}
-		if claims.Role == "" {
-			claims.Role = roleAdmin
 		}
 		if claims.Role != roleAdmin {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "仅管理员可访问"})
@@ -93,7 +91,9 @@ func login(c *gin.Context) {
 		return
 	}
 
-	if user != cfg.Admin.User || req.Password != cfg.Admin.Password {
+	userMatch := subtle.ConstantTimeCompare([]byte(user), []byte(cfg.Admin.User)) == 1
+	passMatch := subtle.ConstantTimeCompare([]byte(req.Password), []byte(cfg.Admin.Password)) == 1
+	if !userMatch || !passMatch {
 		if store != nil {
 			store.LogSystem("warn", "auth", fmt.Sprintf("管理员登录失败 (user=%s)", user))
 		}

@@ -52,9 +52,14 @@ func receiveWeChatWorkCallback(c *gin.Context) {
 		return
 	}
 
-	body, err := io.ReadAll(c.Request.Body)
+	const maxWeChatWorkCallbackBodyBytes = 2 << 20
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxWeChatWorkCallbackBodyBytes+1))
 	if err != nil {
 		c.String(http.StatusBadRequest, "read body failed")
+		return
+	}
+	if len(body) > maxWeChatWorkCallbackBodyBytes {
+		c.String(http.StatusRequestEntityTooLarge, "request body too large")
 		return
 	}
 	var encrypted wechatWorkEncryptedMessage

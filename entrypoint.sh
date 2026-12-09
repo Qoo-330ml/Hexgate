@@ -48,10 +48,16 @@ else
 fi
 
 echo "🌐 启动管理后台 API 服务 (端口 2084)..."
-# nohup 防止 Debian dash 在 exec 时发送 SIGHUP 杀死后台进程；
-# 通过 HEXGATE_LOG_FILE 让 hexgate-server 同时写入容器 stdout（docker logs 可见）和带自动轮转的 server.log。
-HEXGATE_LOG_FILE="${HEXGATE_LOG_FILE:-${LOG_DIR}/server.log}" nohup /usr/local/bin/hexgate-server &
+# 显式传递 CONFIG_PATH 与 HEXGATE_LOG_FILE，并由 PID 1 转发 SIGTERM/SIGINT 以保障双方优雅退出。
+CONFIG_PATH="$CONFIG_FILE" HEXGATE_LOG_FILE="${HEXGATE_LOG_FILE:-${LOG_DIR}/server.log}" /usr/local/bin/hexgate-server &
+SERVER_PID=$!
 sleep 2
+
+if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "❌ 管理后台 API 服务启动失败"
+    wait "$SERVER_PID" || true
+    exit 1
+fi
 
 echo ""
 echo "=========================================="
@@ -62,4 +68,27 @@ echo "=========================================="
 echo ""
 
 echo "🚀 启动 Caddy..."
-exec "$@"
+if [ "$1" = "caddy" ] && [ "$2" = "run" ] && [ "$3" = "--config" ] && [ "$4" = "/data/Caddyfile" ] && [ "$CADDYFILE" != "/data/Caddyfile" ]; then
+    shift 4
+    set -- caddy run --config "$CADDYFILE" "$@"
+fi
+"$@" &
+CADDY_PID=$!
+
+shutdown_services() {
+    echo "🛑 收到退出信号，正在优雅关闭 Caddy 与管理服务..."
+    kill -TERM "$CADDY_PID" "$SERVER_PID" 2>/dev/null || true
+    wait "$CADDY_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+    exit 0
+}
+trap shutdown_services TERM INT
+
+while kill -0 "$SERVER_PID" 2>/dev/null && kill -0 "$CADDY_PID" 2>/dev/null; do
+    sleep 1
+done
+
+kill -TERM "$CADDY_PID" "$SERVER_PID" 2>/dev/null || true
+wait "$CADDY_PID" 2>/dev/null || true
+wait "$SERVER_PID" 2>/dev/null || true
+exit 1

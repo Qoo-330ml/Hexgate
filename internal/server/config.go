@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -87,7 +88,15 @@ func putConfig(c *gin.Context) {
 	go afterConfigSaved(req.Data)
 }
 
+var afterConfigSavedMu sync.Mutex
+
 func afterConfigSaved(cfg gcfg.Config) {
+	afterConfigSavedMu.Lock()
+	defer afterConfigSavedMu.Unlock()
+
+	if locationService != nil {
+		locationService.UpdateConfig(cfg.IPLocation)
+	}
 	reconcilePluginInstances(context.Background(), cfg)
 	if cfg.Cookies.DailyBudget > 0 {
 		names := make([]string, 0, len(cfg.ActiveAllCookies()))

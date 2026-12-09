@@ -8,7 +8,6 @@ services:
     ports:
       - "2083:2083" # 视频流端口（Emby 媒体源指向此端口）
       - "2084:2084" # 管理面板端口，默认账号 admin / admin123
-      - "2019:2019" # Caddy 管理端口
     volumes:
       - ./data:/data
       - ./strm:/strm

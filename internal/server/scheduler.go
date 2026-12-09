@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -93,7 +94,12 @@ func runScheduledTaskNow(id cron.EntryID) bool {
 	return true
 }
 
+var cronSchedulerReloadMu sync.Mutex
+
 func reloadCronScheduler() {
+	cronSchedulerReloadMu.Lock()
+	defer cronSchedulerReloadMu.Unlock()
+
 	if cronScheduler == nil {
 		return
 	}

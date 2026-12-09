@@ -76,7 +76,8 @@ func frontendFilePath(root string, requestPath string) (string, bool) {
 	if err != nil || rel == "." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || rel == ".." {
 		return "", false
 	}
-	if _, err := os.Stat(filePath); err != nil {
+	info, err := os.Stat(filePath)
+	if err != nil || info.IsDir() {
 		return "", false
 	}
 	return filePath, true
@@ -103,14 +104,15 @@ func serveFrontendIndex(c *gin.Context) {
 }
 
 func serveUploadedAvatar(c *gin.Context) {
-	filename := c.Param("filename")
-	if strings.Contains(filename, "..") || strings.Contains(filename, "/") || strings.Contains(filename, "\\") {
+	filename := strings.TrimSpace(c.Param("filename"))
+	if filename == "" || filename == "." || strings.Contains(filename, "..") || strings.Contains(filename, "/") || strings.Contains(filename, "\\") {
 		c.Status(http.StatusNotFound)
 		return
 	}
 	avatarDir := filepath.Join(filepath.Dir(configPath), "avatars")
 	filePath := filepath.Join(avatarDir, filename)
-	if _, err := os.Stat(filePath); err != nil {
+	info, err := os.Stat(filePath)
+	if err != nil || info.IsDir() {
 		c.Status(http.StatusNotFound)
 		return
 	}

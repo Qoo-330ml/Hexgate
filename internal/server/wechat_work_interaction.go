@@ -498,6 +498,15 @@ func duplicateWeChatWorkMessage(msg wechatWorkInboundMessage) bool {
 	if _, ok := wechatWorkInteractionState.Seen[key]; ok {
 		return true
 	}
+	const maxWeChatWorkSeenEntries = 10000
+	if len(wechatWorkInteractionState.Seen) >= maxWeChatWorkSeenEntries {
+		for k := range wechatWorkInteractionState.Seen {
+			delete(wechatWorkInteractionState.Seen, k)
+			if len(wechatWorkInteractionState.Seen) < maxWeChatWorkSeenEntries/2 {
+				break
+			}
+		}
+	}
 	wechatWorkInteractionState.Seen[key] = now.Add(10 * time.Minute)
 	return false
 }

@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -36,7 +39,7 @@ var (
 	configPathDefault  = "/data/config.yaml"
 	configPath         = configPathDefault
 	serverPort         = 2084
-	jwtSecret          = []byte("hexgate_jwt_secret_key")
+	jwtSecret          = generateRandomJWTSecret()
 	logger             *zap.SugaredLogger
 	store              *database.Store
 	uploader           *upload.Uploader
@@ -76,7 +79,7 @@ func Run(opts Options) {
 
 	logger.Infof("Hexgate v%s (build: %s, commit: %s)", opts.Version, opts.BuildTime, opts.CommitHash)
 
-	if p := os.Getenv("CONFIG_PATH"); p != "" {
+	if p := firstNonEmptyEnv("CONFIG_PATH", "HEXGATE_CONFIG", "CADDY_CONFIG"); p != "" {
 		configPath = p
 	}
 	if p := os.Getenv("SERVER_PORT"); p != "" {
@@ -84,9 +87,7 @@ func Run(opts Options) {
 			serverPort = v
 		}
 	}
-	if s := os.Getenv("JWT_SECRET"); s != "" {
-		jwtSecret = []byte(s)
-	}
+	jwtSecret = loadOrCreateJWTSecret(configPath, logger)
 
 	config, err = gcfg.Load(configPath)
 	if err != nil {
@@ -193,4 +194,41 @@ func Run(opts Options) {
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Fatalf("服务器启动失败: %v", err)
 	}
+}
+
+func firstNonEmptyEnv(keys ...string) string {
+	for _, key := range keys {
+		if val := strings.TrimSpace(os.Getenv(key)); val != "" {
+			return val
+		}
+	}
+	return ""
+}
+
+func generateRandomJWTSecret() []byte {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		// Fallback to high-resolution timestamp entropy only if crypto/rand fails.
+		return []byte(fmt.Sprintf("%d-%d", time.Now().UnixNano(), os.Getpid()))
+	}
+	return []byte(hex.EncodeToString(buf))
+}
+
+func loadOrCreateJWTSecret(cfgPath string, log *zap.SugaredLogger) []byte {
+	if s := strings.TrimSpace(os.Getenv("JWT_SECRET")); s != "" {
+		return []byte(s)
+	}
+	secretPath := filepath.Join(filepath.Dir(cfgPath), ".jwt_secret")
+	if raw, err := os.ReadFile(secretPath); err == nil {
+		if trimmed := strings.TrimSpace(string(raw)); len(trimmed) >= 32 {
+			return []byte(trimmed)
+		}
+	}
+	secret := generateRandomJWTSecret()
+	if err := os.MkdirAll(filepath.Dir(secretPath), 0755); err == nil {
+		if writeErr := os.WriteFile(secretPath, append(append([]byte{}, secret...), '\n'), 0600); writeErr != nil && log != nil {
+			log.Warnf("持久化随机 JWT 密钥失败，将仅使用本次运行内存密钥: %v", writeErr)
+		}
+	}
+	return secret
 }

@@ -42,9 +42,9 @@ func EnsureCaddyfile(opts CaddyfileOptions) error {
 	caddyfileContent := fmt.Sprintf(`# 此文件由 hexgate-server 自动创建，一般无需手动修改
 # redir302 会通过 config_file 读取 config.yaml，并按 emby.url 反代到 Emby
 {
-	admin :2019
+	admin localhost:2019
 	log {
-		output file %s/caddy.log {
+		output file %s {
 			roll_size 20mb
 			roll_keep 5
 			roll_keep_for 168h
@@ -59,7 +59,7 @@ func EnsureCaddyfile(opts CaddyfileOptions) error {
 
 :2083 {
 	log {
-		output file %s/access.log {
+		output file %s {
 			roll_size 20mb
 			roll_keep 5
 			roll_keep_for 168h
@@ -76,11 +76,11 @@ func EnsureCaddyfile(opts CaddyfileOptions) error {
 			}
 		}
 		redir302 {
-			config_file "%s"
+			config_file %s
 		}
 	}
 }
-`, logDir, logDir, configAbs)
+`, strconv.Quote(filepath.Join(logDir, "caddy.log")), strconv.Quote(filepath.Join(logDir, "access.log")), strconv.Quote(configAbs))
 	caddyfileContent += additionalEmbyCaddyfileBlocks(configAbs, logDir)
 
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {
@@ -121,7 +121,7 @@ func additionalEmbyCaddyfileBlocks(configPath, logDir string) string {
 			continue
 		}
 		usedPorts[port] = true
-		name := strings.TrimSpace(server.Name)
+		name := strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ").Replace(server.Name))
 		if name == "" {
 			name = fmt.Sprintf("additional-%d", i+1)
 		}

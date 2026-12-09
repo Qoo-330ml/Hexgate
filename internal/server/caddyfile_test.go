@@ -31,10 +31,13 @@ func TestEnsureCaddyfileWritesCaddyRuntimeLog(t *testing.T) {
 	}
 	content := string(body)
 
-	if !strings.Contains(content, "output file "+logDir+"/caddy.log") {
+	if !strings.Contains(content, "admin localhost:2019") {
+		t.Fatalf("expected caddy admin bound to localhost:2019, got:\n%s", content)
+	}
+	if !strings.Contains(content, `output file "`+filepath.Join(logDir, "caddy.log")+`"`) {
 		t.Fatalf("expected caddy runtime log output, got:\n%s", content)
 	}
-	if !strings.Contains(content, "output file "+logDir+"/access.log") {
+	if !strings.Contains(content, `output file "`+filepath.Join(logDir, "access.log")+`"`) {
 		t.Fatalf("expected access log output, got:\n%s", content)
 	}
 	for _, want := range []string{"roll_size 20mb", "roll_keep 5", "format console", "time_format wall", "time_local"} {

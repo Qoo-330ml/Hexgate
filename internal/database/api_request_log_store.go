@@ -176,7 +176,7 @@ type ApiRequestLogStats struct {
 func (s *ApiRequestLogStore) StatsByEventType(db *gorm.DB, startTime, endTime string) ([]ApiRequestLogStats, error) {
 	var stats []ApiRequestLogStats
 	tx := db.Model(&ApiRequestLog{}).
-		Select("event_type, category, count(*) as total_count, sum(case when is_success = 1 then 1 else 0 end) as success_count, sum(case when is_success = 0 then 1 else 0 end) as fail_count, avg(duration) as avg_duration, max(duration) as max_duration, min(duration) as min_duration").
+		Select("event_type, category, count(*) as total_count, sum(case when is_success = 1 then 1 else 0 end) as success_count, sum(case when is_success = 0 then 1 else 0 end) as fail_count, coalesce(cast(round(avg(duration)) as integer), 0) as avg_duration, coalesce(max(duration), 0) as max_duration, coalesce(min(duration), 0) as min_duration").
 		Group("event_type, category")
 	if startTime != "" {
 		tx = tx.Where("created_at >= ?", startTime)
