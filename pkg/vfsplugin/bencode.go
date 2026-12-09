@@ -93,12 +93,20 @@ func ParseTorrentMeta(raw []byte) (*TorrentMeta, error) {
 			}
 			for _, seg := range rawPath {
 				if sb, ok := seg.([]byte); ok && len(sb) > 0 {
-					segs = append(segs, string(sb))
+					s := strings.TrimSpace(string(sb))
+					if s == "" || s == "." || s == ".." || strings.ContainsAny(s, `/\`) {
+						continue
+					}
+					segs = append(segs, s)
 				}
 			}
 			relPath := path.Join(segs...)
-			if meta.Name != "" && relPath != "" {
-				relPath = path.Join(meta.Name, relPath)
+			safeName := strings.TrimSpace(meta.Name)
+			if safeName == "." || safeName == ".." || strings.ContainsAny(safeName, `/\`) {
+				safeName = ""
+			}
+			if safeName != "" && relPath != "" {
+				relPath = path.Join(safeName, relPath)
 			}
 			files = append(files, TorrentFileInfo{
 				Index: idx,

@@ -755,6 +755,14 @@ func (b *serverDeliveryBackend) EnqueueUpgradeDeletion(ctx context.Context, req 
 				fileID = strings.TrimSpace(entry.ID)
 				sizeBytes = entry.Size
 			}
+			// Guard against recycling the exact same physical file (same FileID) when paths only differ by formatting/alias.
+			if newPath := strings.TrimSpace(req.NewRemotePath); newPath != "" && fileID != "" {
+				if newEntry, nErr := statter.StatByPath(vfs.WithBackgroundPriority(ctx), newPath); nErr == nil && newEntry != nil {
+					if strings.TrimSpace(newEntry.ID) != "" && strings.TrimSpace(newEntry.ID) == fileID {
+						return 0, fmt.Errorf("新旧文件为同一物理对象(id=%s)，跳过回收以保护唯一正本", fileID)
+					}
+				}
+			}
 		}
 	}
 
@@ -824,7 +832,10 @@ type subscriptionWorker struct {
 	stopped chan struct{}
 }
 
-var subWorker *subscriptionWorker
+var (
+	subWorker          *subscriptionWorker
+	subscriptionTickMu sync.Mutex
+)
 
 func startSubscriptionWorker() {
 	if subWorker != nil {
@@ -890,51 +901,58 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 				continue
 			}
 
-			if now.Sub(lastOfflineChk) >= 2*time.Minute {
-				lastOfflineChk = now
-				_, _, _ = svc.PollCloudOfflineAttempts(ctx)
+			if !subscriptionTickMu.TryLock() {
+				continue
 			}
-			if orgRep, oErr := svc.PollOrganizingWanted(ctx); oErr == nil && orgRep != nil && (orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 || orgRep.Reverted > 0) {
-				if orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 {
-					store.LogSystem("success", "subscription", fmt.Sprintf("订阅入库验证完成：新入库 %d 单元，无痛洗版回收旧文件 %d 个（已入延迟回收站）",
-						orgRep.Fulfilled, orgRep.UpgradesRecycled))
+			func() {
+				defer subscriptionTickMu.Unlock()
+				_ = svc.RecoverStuckDeliveries(ctx)
+				if now.Sub(lastOfflineChk) >= 2*time.Minute {
+					lastOfflineChk = now
+					_, _, _ = svc.PollCloudOfflineAttempts(ctx)
 				}
-				if orgRep.Reverted > 0 {
-					store.LogSystem("warn", "subscription", fmt.Sprintf("订阅整理回退 %d 单元（洗版失败已无损保留原版本）", orgRep.Reverted))
-				}
-			}
-			if ptRep, ptErr := svc.PollPTAttempts(ctx); ptErr == nil && ptRep != nil && (ptRep.StagedUploaded > 0 || ptRep.TrialPromoted > 0 || ptRep.LandingBraked > 0) {
-				if ptRep.LandingBraked > 0 {
-					store.LogSystem("error", "subscription", fmt.Sprintf("PT 下载落点刹车触发（%d 处挂载不可见），已暂停自动换源以保护流量", ptRep.LandingBraked))
-				} else {
-					store.LogSystem("info", "subscription", fmt.Sprintf("PT 队列巡检：入云 %d、试用晋升 %d、保种清理 %d",
-						ptRep.StagedUploaded, ptRep.TrialPromoted, ptRep.SeedCleaned))
-				}
-			}
-			if now.Sub(lastFeedPoll) >= feedEvery {
-				lastFeedPoll = now
-				if sum, fErr := svc.PollAllSourceFeeds(ctx); fErr == nil && sum != nil && sum.Dispatched > 0 {
-					store.LogSystem("info", "subscription", fmt.Sprintf("被动 Feed 拉取入池 %d 条，自动命中投递 %d 单元", sum.Upserted, sum.Dispatched))
-				}
-			}
-			if now.Sub(lastShareWatch) >= shareEvery {
-				lastShareWatch = now
-				if rep, sErr := svc.RunPinnedShareWatch(ctx, 0); sErr == nil && rep != nil && rep.TransferredUnits > 0 {
-					store.LogSystem("info", "subscription", fmt.Sprintf("固定分享增量追更完成，秒存 %d 单元（自动换链 %d 条）", rep.TransferredUnits, rep.RelinkedShares))
-				}
-			}
-			if now.Sub(lastActiveTick) >= searchEvery {
-				lastActiveTick = now
-				if reps, aErr := svc.RunActiveSearchTick(ctx); aErr == nil && len(reps) > 0 {
-					total := 0
-					for _, r := range reps {
-						total += r.DispatchedUnits
+				if orgRep, oErr := svc.PollOrganizingWanted(ctx); oErr == nil && orgRep != nil && (orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 || orgRep.Reverted > 0) {
+					if orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 {
+						store.LogSystem("success", "subscription", fmt.Sprintf("订阅入库验证完成：新入库 %d 单元，无痛洗版回收旧文件 %d 个（已入延迟回收站）",
+							orgRep.Fulfilled, orgRep.UpgradesRecycled))
 					}
-					if total > 0 {
-						store.LogSystem("info", "subscription", fmt.Sprintf("主动补漏搜索 %d 部作品，成功投递 %d 单元", len(reps), total))
+					if orgRep.Reverted > 0 {
+						store.LogSystem("warn", "subscription", fmt.Sprintf("订阅整理回退 %d 单元（洗版失败已无损保留原版本）", orgRep.Reverted))
 					}
 				}
-			}
+				if ptRep, ptErr := svc.PollPTAttempts(ctx); ptErr == nil && ptRep != nil && (ptRep.StagedUploaded > 0 || ptRep.TrialPromoted > 0 || ptRep.LandingBraked > 0) {
+					if ptRep.LandingBraked > 0 {
+						store.LogSystem("error", "subscription", fmt.Sprintf("PT 下载落点刹车触发（%d 处挂载不可见），已暂停自动换源以保护流量", ptRep.LandingBraked))
+					} else {
+						store.LogSystem("info", "subscription", fmt.Sprintf("PT 队列巡检：入云 %d、试用晋升 %d、保种清理 %d",
+							ptRep.StagedUploaded, ptRep.TrialPromoted, ptRep.SeedCleaned))
+					}
+				}
+				if now.Sub(lastFeedPoll) >= feedEvery {
+					lastFeedPoll = now
+					if sum, fErr := svc.PollAllSourceFeeds(ctx); fErr == nil && sum != nil && sum.Dispatched > 0 {
+						store.LogSystem("info", "subscription", fmt.Sprintf("被动 Feed 拉取入池 %d 条，自动命中投递 %d 单元", sum.Upserted, sum.Dispatched))
+					}
+				}
+				if now.Sub(lastShareWatch) >= shareEvery {
+					lastShareWatch = now
+					if rep, sErr := svc.RunPinnedShareWatch(ctx, 0); sErr == nil && rep != nil && rep.TransferredUnits > 0 {
+						store.LogSystem("info", "subscription", fmt.Sprintf("固定分享增量追更完成，秒存 %d 单元（自动换链 %d 条）", rep.TransferredUnits, rep.RelinkedShares))
+					}
+				}
+				if now.Sub(lastActiveTick) >= searchEvery {
+					lastActiveTick = now
+					if reps, aErr := svc.RunActiveSearchTick(ctx); aErr == nil && len(reps) > 0 {
+						total := 0
+						for _, r := range reps {
+							total += r.DispatchedUnits
+						}
+						if total > 0 {
+							store.LogSystem("info", "subscription", fmt.Sprintf("主动补漏搜索 %d 部作品，成功投递 %d 单元", len(reps), total))
+						}
+					}
+				}
+			}()
 		}
 	}
 }

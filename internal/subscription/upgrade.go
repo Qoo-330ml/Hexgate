@@ -66,16 +66,17 @@ func (s *Service) PollOrganizingWanted(ctx context.Context) (*OrganizingPollRepo
 
 			var deletionID uint
 			if sel != nil && sel.UpgradePending && strings.TrimSpace(sel.UpgradeFromFilePath) != "" &&
-				!strings.EqualFold(strings.TrimSpace(sel.UpgradeFromFilePath), strings.TrimSpace(newPath)) {
+				!sameNormalizedCloudPath(sel.UpgradeFromFilePath, newPath) {
 				storageID := strings.TrimSpace(sel.UpgradeFromStorageID)
 				if storageID == "" {
 					storageID = w.CurrentStorageID
 				}
 				reason := formatUpgradeDeletionReason(sel)
 				delID, dErr := upgrader.EnqueueUpgradeDeletion(ctx, UpgradeDeletionRequest{
-					StorageID:  storageID,
-					RemotePath: sel.UpgradeFromFilePath,
-					Reason:     reason,
+					StorageID:     storageID,
+					RemotePath:    sel.UpgradeFromFilePath,
+					NewRemotePath: newPath,
+					Reason:        reason,
 				})
 				if dErr != nil {
 					rep.Warnings = append(rep.Warnings, fmt.Sprintf("洗版旧文件入延迟回收站失败(%s): %v", sel.UpgradeFromFilePath, dErr))
@@ -391,6 +392,21 @@ func (s *Service) evaluateUpgradeCandidates(
 			continue
 		}
 
+		// Partial dispatch safety: any staged unit still left in 'wanted' (e.g. share_list narrowed to a subset)
+		// MUST be rolled back to 'fulfilled' so normal non-upgrade search never downgrades it and deletes the old file.
+		if nDispatched < len(stagedIDs) {
+			var stillWanted []database.SubscriptionWantedItem
+			if qErr := s.store.DB.Where("id IN ? AND status = ?", stagedIDs, database.WantedStatusWanted).Find(&stillWanted).Error; qErr == nil {
+				for _, sw := range stillWanted {
+					_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ? AND status = ?", sw.ID, database.WantedStatusWanted).Updates(map[string]any{
+						"status":               database.WantedStatusFulfilled,
+						"selection_state_json": prevStates[sw.ID],
+						"updated_at":           s.now(),
+					}).Error
+				}
+			}
+		}
+
 		dispatched += nDispatched
 		usedMethods = appendUniqueString(usedMethods, sc.method)
 		for _, id := range stagedIDs {
@@ -423,16 +439,17 @@ func (s *Service) maybeFinalizeDirectUpgrade(ctx context.Context, ids []uint, ne
 			continue
 		}
 		var delID uint
-		if strings.TrimSpace(sel.UpgradeFromFilePath) != "" &&
-			!strings.EqualFold(strings.TrimSpace(sel.UpgradeFromFilePath), strings.TrimSpace(newPath)) {
+		if strings.TrimSpace(sel.UpgradeFromFilePath) != "" && strings.TrimSpace(newPath) != "" &&
+			!sameNormalizedCloudPath(sel.UpgradeFromFilePath, newPath) {
 			storageID := strings.TrimSpace(sel.UpgradeFromStorageID)
 			if storageID == "" {
 				storageID = w.CurrentStorageID
 			}
 			if id, err := upgrader.EnqueueUpgradeDeletion(ctx, UpgradeDeletionRequest{
-				StorageID:  storageID,
-				RemotePath: sel.UpgradeFromFilePath,
-				Reason:     formatUpgradeDeletionReason(sel),
+				StorageID:     storageID,
+				RemotePath:    sel.UpgradeFromFilePath,
+				NewRemotePath: newPath,
+				Reason:        formatUpgradeDeletionReason(sel),
 			}); err == nil {
 				delID = id
 			}
@@ -537,11 +554,17 @@ func formatUpgradeCompletedReason(sel *WantedSelectionState, deletionID uint) st
 	return base + "（新版本已就绪）"
 }
 
+func sameNormalizedCloudPath(a, b string) bool {
+	na := strings.Trim(strings.ReplaceAll(strings.TrimSpace(a), "\\", "/"), "/")
+	nb := strings.Trim(strings.ReplaceAll(strings.TrimSpace(b), "\\", "/"), "/")
+	return na != "" && strings.EqualFold(na, nb)
+}
+
 func pickOrganizedPathForUnit(w database.SubscriptionWantedItem, paths []string) string {
 	if len(paths) == 0 {
 		return ""
 	}
-	if len(paths) == 1 || w.Kind == "movie" {
+	if w.Kind == "movie" {
 		return paths[0]
 	}
 	for _, p := range paths {
@@ -554,5 +577,5 @@ func pickOrganizedPathForUnit(w database.SubscriptionWantedItem, paths []string)
 			return p
 		}
 	}
-	return paths[0]
+	return ""
 }

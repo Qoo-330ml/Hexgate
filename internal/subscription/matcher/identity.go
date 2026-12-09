@@ -23,8 +23,10 @@ var (
 	// Token boundary marking where title segment ends in scene/PT naming.
 	segmentBoundaryRE = regexp.MustCompile(`(?i)^(?:(?:19|20)\d{2}|s\d{1,3}(?:e\d{1,3})?|season\d{1,3}|ep?\d{1,3}|2160p|1080p|720p|480p|4k|uhd|web[\-_.]?dl|webrip|blu[\-_.]?ray|bdrip|remux|hdtv|x264|x265|h264|h265|hevc|avc|hdr10\+?|hdr|dv|dovi|complete|全\d+[集话話])$`)
 	// Episode range patterns like S01E01-E06, S01E01-06, E01-E05, EP01-12, 第1-8集.
-	seRangeRE      = regexp.MustCompile(`(?i)s(\d{1,3})[\s._-]*e(\d{1,3})\s*[-~至]\s*e?(\d{1,3})\b`)
-	epRangeOnlyRE  = regexp.MustCompile(`(?i)(?:^|[\s._-])(?:e|ep)[\s._-]*(\d{1,3})\s*[-~至]\s*(?:e|ep)?(\d{1,3})\b`)
+	// Require tight hyphen/tilde (no space before bare digit) so "S01E01 - 12 Hours" isn't treated as a range.
+	seRangeRE      = regexp.MustCompile(`(?i)s(\d{1,3})[\s._-]*e(\d{1,3})(?:\s*[-~至]\s*e(\d{1,3})|[-~至](\d{1,3}))(?:$|[\s._\-\])】])`)
+	epRangeOnlyRE  = regexp.MustCompile(`(?i)(?:^|[\s._-])(?:e|ep)[\s._-]*(\d{1,3})(?:\s*[-~至]\s*(?:e|ep)(\d{1,3})|[-~至](\d{1,3}))(?:$|[\s._\-\])】])`)
+	specialEp0RE   = regexp.MustCompile(`(?i)(?:s\d{1,3}[\s._-]*)?ep?0{2}\b`)
 	cjkEpRangeRE   = regexp.MustCompile(`第\s*(\d{1,4})\s*[-~至]\s*(\d{1,4})\s*[集话話]`)
 	cjkTotalEpRE   = regexp.MustCompile(`全\s*(\d{1,4})\s*[集话話]`)
 	cjkUpToEpRE    = regexp.MustCompile(`(?:更至|更新至|至)\s*第?\s*(\d{1,4})\s*[集话話]`)
@@ -290,18 +292,40 @@ func extractEpisodesFromText(title, subtitle string, seasonHint, episodeHint int
 		}
 	}
 
-	if m := seRangeRE.FindStringSubmatch(combined); len(m) == 4 {
-		s, _ := strconv.Atoi(m[1])
-		a, _ := strconv.Atoi(m[2])
-		b, _ := strconv.Atoi(m[3])
-		if s > 0 && season == 0 {
-			season = s
+	if idx := seRangeRE.FindStringSubmatchIndex(combined); len(idx) >= 10 {
+		tail := strings.ToLower(combined[idx[1]:])
+		if !strings.HasPrefix(tail, "bit") && !strings.HasPrefix(tail, ".1") && !strings.HasPrefix(tail, ".0") {
+			s, _ := strconv.Atoi(combined[idx[2]:idx[3]])
+			a, _ := strconv.Atoi(combined[idx[4]:idx[5]])
+			bStr := ""
+			if idx[6] >= 0 && idx[7] >= 0 {
+				bStr = combined[idx[6]:idx[7]]
+			} else if idx[8] >= 0 && idx[9] >= 0 {
+				bStr = combined[idx[8]:idx[9]]
+			}
+			b, _ := strconv.Atoi(bStr)
+			if s > 0 && season == 0 {
+				season = s
+			}
+			if b > a && b-a <= 200 {
+				addRange(a, b)
+			}
 		}
-		addRange(a, b)
-	} else if m := epRangeOnlyRE.FindStringSubmatch(combined); len(m) == 3 {
-		a, _ := strconv.Atoi(m[1])
-		b, _ := strconv.Atoi(m[2])
-		addRange(a, b)
+	} else if idx := epRangeOnlyRE.FindStringSubmatchIndex(combined); len(idx) >= 8 {
+		tail := strings.ToLower(combined[idx[1]:])
+		if !strings.HasPrefix(tail, "bit") && !strings.HasPrefix(tail, ".1") && !strings.HasPrefix(tail, ".0") {
+			a, _ := strconv.Atoi(combined[idx[2]:idx[3]])
+			bStr := ""
+			if idx[4] >= 0 && idx[5] >= 0 {
+				bStr = combined[idx[4]:idx[5]]
+			} else if idx[6] >= 0 && idx[7] >= 0 {
+				bStr = combined[idx[6]:idx[7]]
+			}
+			b, _ := strconv.Atoi(bStr)
+			if b > a && b-a <= 200 {
+				addRange(a, b)
+			}
+		}
 	}
 	if m := cjkEpRangeRE.FindStringSubmatch(combined); len(m) == 3 {
 		a, _ := strconv.Atoi(m[1])
@@ -345,7 +369,11 @@ func extractEpisodesFromText(title, subtitle string, seasonHint, episodeHint int
 		}
 		sort.Ints(episodes)
 	}
-	if len(episodes) == 0 && (season > 0 || completePackRE.MatchString(combined)) {
+	isSpecialZero := len(episodes) == 0 && specialEp0RE.MatchString(combined)
+	if isSpecialZero {
+		episodes = []int{0}
+	}
+	if len(episodes) == 0 && !isSpecialZero && (season > 0 || completePackRE.MatchString(combined)) {
 		isPack = true
 	}
 	if len(episodes) > 1 {
@@ -374,6 +402,10 @@ func MatchIdentity(media MediaIdentity, cand CandidateInput, parsed ParsedCandid
 	idConflict := false
 	if media.TMDBID > 0 && cand.TMDBID > 0 {
 		if media.TMDBID == cand.TMDBID {
+			// Guard against cross-kind TMDB ID collision (TMDB movie and TV IDs are separate namespaces).
+			if media.Kind == "movie" && cat != "movie" && (parsed.Season > 0 || len(parsed.Episodes) > 0 || parsed.IsSeasonPack) {
+				return IdentityMatch{RejectReason: "tmdb_cross_kind_tv_signal_on_movie"}
+			}
 			return finalizeUnitMatch(media, parsed, IdentityMatch{
 				Matched:      true,
 				ByExternalID: true,
@@ -472,10 +504,16 @@ func MatchIdentity(media MediaIdentity, cand CandidateInput, parsed ParsedCandid
 				continue
 			}
 
-			// Short alias guard (<= 3 runes like "Up", "Her", "24", "色戒"):
-			// require exact segment equality AND exact year equality.
+			// Short alias guard (<= 3 runes like "Up", "Her", "24", "色戒", "三体", "庆余年"):
+			// require exact segment equality; for TV multi-season or undated releases allow year == 0 or year >= media.Year.
 			if alRunes <= shortAliasMaxLen {
-				if segNorm != al.norm || media.Year == 0 || parsed.Year != media.Year {
+				yearOK := media.Year > 0 && parsed.Year == media.Year
+				if !yearOK && media.Kind == "tv" && (parsed.Season > 0 || len(parsed.Episodes) > 0 || parsed.IsSeasonPack) {
+					if parsed.Year == 0 || (media.Year > 0 && parsed.Year >= media.Year) {
+						yearOK = true
+					}
+				}
+				if segNorm != al.norm || !yearOK {
 					shortAliasRejected = true
 					continue
 				}

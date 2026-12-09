@@ -779,7 +779,19 @@ func (s *Service) PollCloudOfflineAttempts(ctx context.Context) (completed int, 
 		if cErr == nil && st.State == "completed" {
 			att.Status = database.AttemptStatusImported
 			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
-			s.markUnitsFulfilledOrOrganizing(unitIDs, att.TargetStorageID, att.RemotePath, att.PipelineJobID, matcher.QualitySnapshot{Version: matcher.SnapshotVersion})
+			snap := matcher.QualitySnapshot{Version: matcher.SnapshotVersion}
+			if strings.TrimSpace(att.QualityJSON) != "" {
+				var parsedSnap matcher.QualitySnapshot
+				if json.Unmarshal([]byte(att.QualityJSON), &parsedSnap) == nil && parsedSnap.Version > 0 {
+					snap = parsedSnap
+				}
+			}
+			resolvedPath := strings.TrimSpace(att.RemotePath)
+			lowerPath := strings.ToLower(resolvedPath)
+			if strings.HasPrefix(lowerPath, "magnet:") || strings.HasPrefix(lowerPath, "ed2k://") {
+				resolvedPath = ""
+			}
+			s.markUnitsFulfilledOrOrganizing(unitIDs, att.TargetStorageID, resolvedPath, att.PipelineJobID, snap)
 			completed++
 			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 				SubscriptionID: att.SubscriptionID,
@@ -1278,6 +1290,14 @@ func (s *Service) executeCloudDelivery(
 			if len(ids) > 0 && len(narrowed) > 0 {
 				selectedFileIDs = ids
 				units = narrowed
+			} else if shareHasVideoEntries(entries) {
+				// Share contains video files, but none matched any pending wanted episode: skip instead of full-transferring unrelated files.
+				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+					SubscriptionID: sub.ID,
+					EventType:      "cloud_share_no_wanted_match",
+					Summary:        fmt.Sprintf("分享链接内未匹配到当前缺失剧集，已跳过避免全量转存: %s", sc.cand.Title),
+				})
+				return 0, nil
 			}
 		}
 
@@ -1525,12 +1545,82 @@ func (s *Service) releaseWantedForImmediateFallback(ids []uint) {
 		return
 	}
 	now := s.now()
+	var items []database.SubscriptionWantedItem
+	if err := s.store.DB.Where("id IN ?", ids).Find(&items).Error; err == nil && len(items) > 0 {
+		var normalIDs, upgradeIDs []uint
+		for _, it := range items {
+			sel := decodeSelectionState(it.SelectionStateJSON)
+			if sel != nil && sel.UpgradePending {
+				upgradeIDs = append(upgradeIDs, it.ID)
+			} else {
+				normalIDs = append(normalIDs, it.ID)
+			}
+		}
+		if len(upgradeIDs) > 0 {
+			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", upgradeIDs).Updates(map[string]any{
+				"status":               database.WantedStatusFulfilled,
+				"selection_state_json": "",
+				"active_attempt_id":    nil,
+				"updated_at":           now,
+			}).Error
+		}
+		if len(normalIDs) > 0 {
+			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", normalIDs).Updates(map[string]any{
+				"status":            database.WantedStatusWanted,
+				"active_attempt_id": nil,
+				"next_search_at":    &now,
+				"updated_at":        now,
+			}).Error
+		}
+		return
+	}
 	_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", ids).Updates(map[string]any{
 		"status":            database.WantedStatusWanted,
 		"active_attempt_id": nil,
 		"next_search_at":    &now,
 		"updated_at":        now,
 	}).Error
+}
+
+func shareHasVideoEntries(entries []ShareFileEntry) bool {
+	for _, e := range entries {
+		if !e.IsDir && isVideoFileName(e.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// RecoverStuckDeliveries reclaims non-PT submitting attempts and orphaned grabbed units stuck past 10 minutes.
+func (s *Service) RecoverStuckDeliveries(ctx context.Context) int {
+	if s.store == nil || s.store.DB == nil {
+		return 0
+	}
+	cutoff := s.now().Add(-10 * time.Minute)
+	var stuckAttempts []database.SubscriptionAttempt
+	_ = s.store.DB.Where("status = ? AND delivery_method <> ? AND created_at < ?", database.AttemptStatusSubmitting, "pt_upload", cutoff).Find(&stuckAttempts).Error
+	recovered := 0
+	for i := range stuckAttempts {
+		att := &stuckAttempts[i]
+		att.Status = database.AttemptStatusFailed
+		att.FailureReason = "投递提交阶段超时卡死，已自动释放"
+		_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
+		var uids []uint
+		_ = json.Unmarshal([]byte(att.UnitsJSON), &uids)
+		s.releaseWantedForImmediateFallback(uids)
+		recovered++
+	}
+	var stuckGrabbed []database.SubscriptionWantedItem
+	_ = s.store.DB.Where("status = ? AND updated_at < ?", database.WantedStatusGrabbed, cutoff).Find(&stuckGrabbed).Error
+	if len(stuckGrabbed) > 0 {
+		ids := make([]uint, 0, len(stuckGrabbed))
+		for _, w := range stuckGrabbed {
+			ids = append(ids, w.ID)
+		}
+		s.releaseWantedForImmediateFallback(ids)
+		recovered += len(ids)
+	}
+	return recovered
 }
 
 func (s *Service) recomputeStatusNow(sub *database.Subscription, media *database.MediaItem, seasons []database.MediaSeason) {
@@ -1682,7 +1772,7 @@ func resolveDeliveryMethodForCandidate(
 	for rank, step := range order {
 		switch strings.ToLower(strings.TrimSpace(step)) {
 		case "hexpool_rapid":
-			if cand.SourceKind != "hexpool_rapid" || strings.TrimSpace(cand.SHA1) == "" {
+			if (cand.SourceKind != "hexpool_rapid" && cand.SourceKind != "hexpool") || strings.TrimSpace(cand.SHA1) == "" {
 				continue
 			}
 			if delivery != nil {

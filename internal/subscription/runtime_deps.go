@@ -144,9 +144,10 @@ type PipelineJobState struct {
 // UpgradeDeletionRequest asks the host to move a superseded cloud file into PendingDeletion
 // (delayed recycle bin) rather than deleting it immediately.
 type UpgradeDeletionRequest struct {
-	StorageID  string
-	RemotePath string
-	Reason     string
+	StorageID     string
+	RemotePath    string
+	NewRemotePath string
+	Reason        string
 }
 
 // UpgradeDeliveryBackend is optionally implemented by DeliveryBackend so subscriptions can verify

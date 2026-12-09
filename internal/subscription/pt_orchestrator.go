@@ -387,6 +387,21 @@ func (s *Service) executePTDelivery(
 				IncludeFiles: true,
 			}); gErr == nil && task != nil && len(task.Files) > 0 {
 				selected, _ = matchDownloaderFilesToWanted(media, task.Files, units)
+				if len(selected) == 0 && countVideoFiles(task.Files) > 0 {
+					if attempt.OwnedByHexgate {
+						_, _ = s.downloaders.DeleteTasks(ctx, dlID, vfsplugin.DownloaderDeleteRequest{
+							Hashes:      []string{attempt.InfoHash},
+							DeleteFiles: true,
+						})
+					}
+					attempt.Status = database.AttemptStatusFailed
+					attempt.FailureReason = "种子内未匹配到当前缺失剧集，已跳过避免全量下载"
+					_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
+					if !isTrial {
+						s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
+					}
+					return 0, nil, nil
+				}
 			}
 		}
 		if len(selected) > 0 {
@@ -525,15 +540,23 @@ func (s *Service) PollPTAttempts(ctx context.Context) (*PTPollReport, error) {
 			continue
 		}
 
-		if att.InfoHash == "" || att.DownloaderID == "" {
-			if att.Status == database.AttemptStatusSubmitting && now.Sub(att.CreatedAt) > 10*time.Minute {
-				att.Status = database.AttemptStatusFailed
-				att.FailureReason = "提交阶段中断且无 info_hash"
-				_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
-				var uids []uint
-				_ = json.Unmarshal([]byte(att.UnitsJSON), &uids)
-				s.releaseWantedForImmediateFallback(uids)
+		if att.Status == database.AttemptStatusSubmitting && now.Sub(att.CreatedAt) > 10*time.Minute {
+			if att.InfoHash != "" && att.DownloaderID != "" && att.OwnedByHexgate {
+				_, _ = s.downloaders.DeleteTasks(ctx, att.DownloaderID, vfsplugin.DownloaderDeleteRequest{
+					Hashes:      []string{att.InfoHash},
+					DeleteFiles: true,
+				})
 			}
+			att.Status = database.AttemptStatusFailed
+			att.FailureReason = "提交阶段超时卡死，已释放工单重试"
+			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
+			var uids []uint
+			_ = json.Unmarshal([]byte(att.UnitsJSON), &uids)
+			s.releaseWantedForImmediateFallback(uids)
+			continue
+		}
+
+		if att.InfoHash == "" || att.DownloaderID == "" {
 			continue
 		}
 
@@ -594,8 +617,9 @@ func (s *Service) PollPTAttempts(ctx context.Context) (*PTPollReport, error) {
 
 		// 2. Check completion -> hardlink stage -> upload to cloud -> clean staging -> Cloud STRM.
 		if isTaskCompleted(task) && (att.Status == database.AttemptStatusActive || att.Status == database.AttemptStatusSubmitting || att.Status == database.AttemptStatusReplacementPending) {
-			// If replacement_pending finished first, cancel any pending trial.
+			// If replacement_pending finished first, cancel any pending sibling trial attempt and its task.
 			if att.Status == database.AttemptStatusReplacementPending {
+				s.cancelSiblingTrialsForOriginal(ctx, att)
 				att.Status = database.AttemptStatusActive
 				_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
 			}
@@ -739,7 +763,23 @@ func (s *Service) startParallelTrialReplacement(ctx context.Context, oldAtt *dat
 	ident := mediaIdentityFromDB(media, seasons)
 	storageID := s.resolveTargetStorageID(sub)
 
-	// Find best alternative PT candidate that is not the same fingerprint/info_hash and not blacklisted.
+	// Load subscription rule set or smart policy so trial replacements obey H&R, FreeOnly, MinSeeders, Watchable, etc.
+	var ruleView *RuleSetView
+	if sub.SelectionMode == database.SelectionModeRule && sub.RuleSetID != nil && *sub.RuleSetID > 0 {
+		if rs, rErr := s.store.Subscriptions.GetRuleSetByID(s.store.DB, *sub.RuleSetID); rErr == nil && rs != nil {
+			v := decodeRuleSet(*rs)
+			ruleView = &v
+		}
+	}
+	smartPolicy := matcher.DefaultSmartPolicy()
+	if mem, mErr := s.GetSmartMemory(); mErr == nil {
+		smartPolicy = mem.Defaults
+	}
+	if strings.TrimSpace(sub.SmartPolicyJSON) != "" && sub.SmartPolicyJSON != "{}" {
+		_ = json.Unmarshal([]byte(sub.SmartPolicyJSON), &smartPolicy)
+	}
+
+	// Find best alternative PT candidate that passes policy checks, is not the same fingerprint/info_hash, and not blacklisted.
 	var best *scoredCandidate
 	for _, cand := range candidates {
 		if cand.SourceKind != "torrent" && cand.SourceKind != "magnet" {
@@ -773,12 +813,27 @@ func (s *Service) startParallelTrialReplacement(ctx context.Context, oldAtt *dat
 		if len(matched) < len(units) {
 			continue
 		}
-		resRank, srcRank, _ := matcher.QualityVector(parsed.Resolution, parsed.SourceTier)
+		var verdict matcher.RuleVerdict
+		if ruleView != nil {
+			verdict = matcher.EvaluateRuleSet(candIn, parsed, ruleView.Spec)
+			if !verdict.Accepted {
+				continue
+			}
+		} else {
+			if okSmart, _ := matcher.SmartEligible(candIn, parsed, smartPolicy); !okSmart {
+				continue
+			}
+			if !matcher.Watchable(ident, parsed, smartPolicy.WatchableLanguages) {
+				continue
+			}
+			resRank, srcRank, _ := matcher.QualityVector(parsed.Resolution, parsed.SourceTier)
+			verdict = matcher.RuleVerdict{Accepted: true, Score: float64(resRank*100 + srcRank*10)}
+		}
 		sc := scoredCandidate{
 			cand:         cand,
 			parsed:       parsed,
 			identity:     idMatch,
-			verdict:      matcher.RuleVerdict{Accepted: true, Score: float64(resRank*100 + srcRank*10)},
+			verdict:      verdict,
 			matchedUnits: matched,
 			method:       "pt_upload",
 		}
@@ -986,12 +1041,26 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 
 	var unitIDs []uint
 	_ = json.Unmarshal([]byte(att.UnitsJSON), &unitIDs)
-	_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", unitIDs).Updates(map[string]any{
+	allUnits := s.loadWantedByIDs(unitIDs)
+	// When an owned season pack was extended for newly aired episodes, do not clobber already-fulfilled/upgraded units.
+	activeUnitIDs := make([]uint, 0, len(allUnits))
+	units := make([]database.SubscriptionWantedItem, 0, len(allUnits))
+	for _, u := range allUnits {
+		if u.Status == database.WantedStatusFulfilled {
+			continue
+		}
+		activeUnitIDs = append(activeUnitIDs, u.ID)
+		units = append(units, u)
+	}
+	if len(activeUnitIDs) == 0 {
+		activeUnitIDs = unitIDs
+		units = allUnits
+	}
+	_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", activeUnitIDs).Updates(map[string]any{
 		"status":     database.WantedStatusUploading,
 		"updated_at": s.now(),
 	}).Error
 
-	units := s.loadWantedByIDs(unitIDs)
 	outcome, uErr := s.delivery.UploadStagedDir(ctx, StageUploadRequest{
 		StorageID:     att.TargetStorageID,
 		LocalStageDir: stageDir,
@@ -1037,7 +1106,7 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 	if err := json.Unmarshal([]byte(att.QualityJSON), &qual); err != nil || qual.Version == 0 {
 		qual = matcher.QualitySnapshot{Version: matcher.SnapshotVersion}
 	}
-	s.markUnitsFulfilledOrOrganizing(unitIDs, att.TargetStorageID, remotePath, pipeID, qual)
+	s.markUnitsFulfilledOrOrganizing(activeUnitIDs, att.TargetStorageID, remotePath, pipeID, qual)
 
 	stageMode := "零拷贝硬链暂存"
 	if usedCopyFallback {
@@ -1111,6 +1180,10 @@ func collectCompletedLocalMediaFiles(localSaveDir string, task *vfsplugin.Downlo
 		}
 	}
 
+	absBase, err := filepath.Abs(filepath.Clean(localSaveDir))
+	if err != nil {
+		return nil
+	}
 	var out []string
 	if len(task.Files) > 0 {
 		for _, f := range task.Files {
@@ -1124,7 +1197,10 @@ func collectCompletedLocalMediaFiles(localSaveDir string, task *vfsplugin.Downlo
 			if !isVideoFileName(f.Name) {
 				continue
 			}
-			full := filepath.Join(localSaveDir, filepath.FromSlash(f.Name))
+			full := filepath.Join(absBase, filepath.FromSlash(f.Name))
+			if rel, rErr := filepath.Rel(absBase, full); rErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				continue
+			}
 			if info, err := os.Stat(full); err == nil && !info.IsDir() {
 				out = append(out, full)
 			}
@@ -1134,13 +1210,17 @@ func collectCompletedLocalMediaFiles(localSaveDir string, task *vfsplugin.Downlo
 		}
 	}
 
-	// Fallback: walk content path or root_name under localSaveDir.
-	root := localSaveDir
-	if task.RootName != "" {
-		cand := filepath.Join(localSaveDir, filepath.FromSlash(task.RootName))
-		if _, err := os.Stat(cand); err == nil {
-			root = cand
-		}
+	// Fallback: walk task.RootName under localSaveDir (never walk the entire shared localSaveDir when RootName is empty).
+	rootName := strings.TrimSpace(task.RootName)
+	if rootName == "" {
+		return nil
+	}
+	root := filepath.Join(absBase, filepath.FromSlash(rootName))
+	if rel, rErr := filepath.Rel(absBase, root); rErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil
+	}
+	if _, err := os.Stat(root); err != nil {
+		return nil
 	}
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -1153,6 +1233,46 @@ func collectCompletedLocalMediaFiles(localSaveDir string, task *vfsplugin.Downlo
 	})
 	sort.Strings(out)
 	return out
+}
+
+func (s *Service) cancelSiblingTrialsForOriginal(ctx context.Context, orig *database.SubscriptionAttempt) {
+	if orig == nil {
+		return
+	}
+	var origUnits []uint
+	_ = json.Unmarshal([]byte(orig.UnitsJSON), &origUnits)
+	origSet := make(map[uint]bool, len(origUnits))
+	for _, id := range origUnits {
+		origSet[id] = true
+	}
+	var trials []database.SubscriptionAttempt
+	if err := s.store.DB.Where("subscription_id = ? AND status = ? AND id <> ?", orig.SubscriptionID, database.AttemptStatusTrial, orig.ID).Find(&trials).Error; err != nil {
+		return
+	}
+	for i := range trials {
+		tr := &trials[i]
+		var trUnits []uint
+		_ = json.Unmarshal([]byte(tr.UnitsJSON), &trUnits)
+		overlaps := len(origSet) == 0
+		for _, id := range trUnits {
+			if origSet[id] {
+				overlaps = true
+				break
+			}
+		}
+		if !overlaps {
+			continue
+		}
+		tr.Status = database.AttemptStatusCancelled
+		tr.FailureReason = "原种子抢先完成，已取消并行试用源"
+		_ = s.store.Subscriptions.SaveAttempt(s.store.DB, tr)
+		if tr.OwnedByHexgate && tr.DownloaderID != "" && tr.InfoHash != "" {
+			_, _ = s.downloaders.DeleteTasks(ctx, tr.DownloaderID, vfsplugin.DownloaderDeleteRequest{
+				Hashes:      []string{tr.InfoHash},
+				DeleteFiles: true,
+			})
+		}
+	}
 }
 
 func matchDownloaderFilesToWanted(media *database.MediaItem, files []vfsplugin.DownloaderFile, pending []database.SubscriptionWantedItem) ([]int, []database.SubscriptionWantedItem) {

@@ -414,7 +414,7 @@ func deliveryBonus(sourceKind string, order []string) float64 {
 
 func sourceKindToDelivery(kind string) string {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "hexpool":
+	case "hexpool", "hexpool_rapid":
 		return "hexpool_rapid"
 	case "pinned_share":
 		return "pinned_share"
