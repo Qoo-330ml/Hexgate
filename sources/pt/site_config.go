@@ -4,10 +4,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
+
+var validSiteIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 // SiteConfig declaratively describes a PT site's protocol, endpoints, selectors, and timezone.
 // Built-in presets can be overridden by placing <site_id>.yaml in data/site-configs/ or via instance extra yaml.
@@ -88,6 +91,9 @@ func defaultMTeamConfig(siteID string) SiteConfig {
 func loadSiteConfig(siteID, driverOverride, stateDir, inlineYAML string) (SiteConfig, error) {
 	id := strings.ToLower(strings.TrimSpace(siteID))
 	drv := strings.ToLower(strings.TrimSpace(driverOverride))
+	if id != "" && !validSiteIDRE.MatchString(id) {
+		return SiteConfig{}, fmt.Errorf("无效的站点标识 %q（仅允许字母、数字、下划线和短横线）", siteID)
+	}
 
 	var cfg SiteConfig
 	if drv == "mteam_api" || (drv == "" && (id == "mteam" || id == "m-team")) {

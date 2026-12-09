@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -135,7 +137,19 @@ func (p *torznabPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceC
 		categories:    strings.TrimSpace(extraString(cfg.Extra, "categories")),
 		providerLabel: provider,
 		userAgent:     ua,
-		client:        &http.Client{Transport: transport, Timeout: 30 * time.Second},
+		client: &http.Client{
+			Transport: transport,
+			Timeout:   30 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if strings.EqualFold(req.URL.Scheme, "magnet") {
+					return http.ErrUseLastResponse
+				}
+				if len(via) >= 10 {
+					return fmt.Errorf("stopped after 10 redirects")
+				}
+				return nil
+			},
+		},
 	}, nil
 }
 
@@ -148,6 +162,15 @@ type torznabInstance struct {
 	providerLabel string
 	userAgent     string
 	client        *http.Client
+}
+
+func (t *torznabInstance) Close() error {
+	if t != nil && t.client != nil && t.client.Transport != nil {
+		if tr, ok := t.client.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
+	return nil
 }
 
 func (t *torznabInstance) LoginCheck(ctx context.Context) error {
@@ -268,6 +291,17 @@ func (t *torznabInstance) FetchSourcePayload(ctx context.Context, req vfsplugin.
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "下载种子失败: %v", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		loc := strings.TrimSpace(resp.Header.Get("Location"))
+		if strings.HasPrefix(strings.ToLower(loc), "magnet:?") {
+			return &vfsplugin.SourcePayloadResponse{
+				Kind:     "magnet",
+				Magnet:   loc,
+				InfoHash: vfsplugin.ExtractMagnetInfoHash(loc),
+			}, nil
+		}
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "下载种子遇到未处理重定向 HTTP %d", resp.StatusCode)
+	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "种子下载鉴权失败: HTTP %d", resp.StatusCode)
 	}
@@ -385,7 +419,7 @@ type rssItem struct {
 	Link        string         `xml:"link"`
 	Comments    string         `xml:"comments"`
 	PubDate     string         `xml:"pubDate"`
-	Size        int64          `xml:"size"`
+	Size        string         `xml:"size"`
 	Description string         `xml:"description"`
 	Category    []string       `xml:"category"`
 	Enclosure   []rssEnclosure `xml:"enclosure"`
@@ -394,7 +428,7 @@ type rssItem struct {
 
 type rssEnclosure struct {
 	URL    string `xml:"url,attr"`
-	Length int64  `xml:"length,attr"`
+	Length string `xml:"length,attr"`
 	Type   string `xml:"type,attr"`
 }
 
@@ -463,20 +497,36 @@ func (t *torznabInstance) fetchAndParseRSS(ctx context.Context, targetURL string
 	return out, nil
 }
 
-func (t *torznabInstance) convertRSSItem(ri rssItem, idx int) vfsplugin.SourceItem {
+func parseFlexibleInt64(raw string) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if v, err := strconv.ParseInt(s, 10, 64); err == nil && v > 0 {
+		return v
+	}
+	return 0
+}
+
+func (t *torznabInstance) convertRSSItem(ri rssItem, _ int) vfsplugin.SourceItem {
 	attrs := make(map[string]string, len(ri.Attrs))
+	var attrCats []string
 	for _, a := range ri.Attrs {
 		k := strings.ToLower(strings.TrimSpace(a.Name))
+		v := strings.TrimSpace(a.Value)
+		if k == "category" && v != "" {
+			attrCats = append(attrCats, v)
+		}
 		if k != "" && attrs[k] == "" {
-			attrs[k] = strings.TrimSpace(a.Value)
+			attrs[k] = v
 		}
 	}
 
 	dlURL := ""
-	sizeBytes := ri.Size
+	sizeBytes := parseFlexibleInt64(ri.Size)
 	for _, enc := range ri.Enclosure {
-		if enc.Length > 0 && sizeBytes == 0 {
-			sizeBytes = enc.Length
+		if encLen := parseFlexibleInt64(enc.Length); encLen > 0 && sizeBytes == 0 {
+			sizeBytes = encLen
 		}
 		if strings.TrimSpace(enc.URL) != "" {
 			if strings.Contains(strings.ToLower(enc.Type), "bittorrent") || dlURL == "" {
@@ -576,11 +626,12 @@ func (t *torznabInstance) convertRSSItem(ri rssItem, idx int) vfsplugin.SourceIt
 		extID = infoHash
 	}
 	if extID == "" {
-		extID = fmt.Sprintf("rss-%d", idx)
+		sum := sha256.Sum256([]byte(dlURL + "|" + strings.TrimSpace(ri.Title)))
+		extID = "rss-" + hex.EncodeToString(sum[:8])
 	}
 
 	pubAt := parseRSSPubDate(ri.PubDate)
-	cat := inferCategory(ri.Category, attrs["category"])
+	cat := inferCategory(ri.Category, attrCats)
 
 	return vfsplugin.SourceItem{
 		ExternalID:     extID,
@@ -641,24 +692,35 @@ func parseRSSPubDate(raw string) int64 {
 	return 0
 }
 
-func inferCategory(cats []string, attrCat string) string {
-	all := append([]string{}, cats...)
-	if attrCat != "" {
-		all = append(all, attrCat)
+func inferCategory(cats []string, attrCats []string) string {
+	all := make([]string, 0, len(cats)+len(attrCats))
+	all = append(all, cats...)
+	all = append(all, attrCats...)
+	// First pass: check more specific categories (anime / documentary) before broad movie/tv buckets.
+	for _, c := range all {
+		cl := strings.ToLower(strings.TrimSpace(c))
+		if cl == "5070" || strings.Contains(cl, "anime") || strings.Contains(cl, "动漫") {
+			return "anime"
+		}
+		if cl == "5080" || cl == "2080" || strings.Contains(cl, "doc") || strings.Contains(cl, "纪录") {
+			return "documentary"
+		}
 	}
 	for _, c := range all {
 		cl := strings.ToLower(strings.TrimSpace(c))
-		if strings.HasPrefix(cl, "2") || strings.Contains(cl, "movie") || strings.Contains(cl, "电影") {
+		if n, err := strconv.Atoi(cl); err == nil {
+			if n >= 2000 && n < 3000 {
+				return "movie"
+			}
+			if n >= 5000 && n < 6000 {
+				return "tv"
+			}
+		}
+		if strings.Contains(cl, "movie") || strings.Contains(cl, "电影") {
 			return "movie"
 		}
-		if strings.HasPrefix(cl, "5070") || strings.Contains(cl, "anime") || strings.Contains(cl, "动漫") {
-			return "anime"
-		}
-		if strings.HasPrefix(cl, "5") || strings.Contains(cl, "tv") || strings.Contains(cl, "剧") {
+		if strings.Contains(cl, "tv") || strings.Contains(cl, "剧") {
 			return "tv"
-		}
-		if strings.Contains(cl, "doc") || strings.Contains(cl, "纪录") {
-			return "documentary"
 		}
 	}
 	return ""

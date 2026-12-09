@@ -236,6 +236,9 @@ func (p *ptInstance) resolveMTeamDownloadURL(ctx context.Context, torrentID stri
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return "", vfsplugin.NewError(vfsplugin.ErrCodeAuth, "M-Team API Key 失效: HTTP %d", resp.StatusCode)
 	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return "", vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "M-Team genDlToken 触发限流: HTTP 429")
+	}
 	if resp.StatusCode >= 400 {
 		return "", vfsplugin.NewError(vfsplugin.ErrCodeInternal, "M-Team genDlToken 失败: HTTP %d", resp.StatusCode)
 	}
@@ -246,6 +249,9 @@ func (p *ptInstance) resolveMTeamDownloadURL(ctx context.Context, torrentID stri
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&parsed); err != nil {
 		return "", vfsplugin.NewError(vfsplugin.ErrCodeInternal, "解析 genDlToken 响应失败: %v", err)
+	}
+	if parsed.Code != "" && parsed.Code != "0" {
+		return "", vfsplugin.NewError(vfsplugin.ErrCodeInternal, "M-Team genDlToken 返回错误(%s): %s", parsed.Code, parsed.Message)
 	}
 	if strings.TrimSpace(parsed.Data) == "" {
 		return "", vfsplugin.NewError(vfsplugin.ErrCodeInternal, "genDlToken 未返回下载链接: %s", parsed.Message)

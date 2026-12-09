@@ -24,7 +24,6 @@ const pluginID = "http"
 var (
 	pwdParamRE    = regexp.MustCompile(`(?i)(?:password|pwd|code|receive_code)=([a-z0-9]{4,8})`)
 	pwdFragmentRE = regexp.MustCompile(`(?i)#([a-z0-9]{4,8})(?:\s|$)`)
-	btihRE        = regexp.MustCompile(`(?i)xt=urn:btih:([a-f0-9]{32,40})`)
 )
 
 type HTTPJSONSourcePlugin struct{}
@@ -269,7 +268,7 @@ func (i *httpSourceInstance) executeRequest(ctx context.Context, pathTmpl, metho
 
 	var body io.Reader
 	if method == http.MethodPost {
-		payload := renderTemplate(bodyTmpl, vars, false)
+		payload := renderJSONTemplate(bodyTmpl, vars)
 		if strings.TrimSpace(payload) == "" {
 			b, _ := json.Marshal(vars)
 			payload = string(b)
@@ -316,15 +315,17 @@ func (i *httpSourceInstance) parseItems(raw []byte, limit int) []vfsplugin.Sourc
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil
 	}
-	node := extractJSONPath(parsed, i.itemsPath)
-	if node == nil && i.itemsPath == "" {
+	var node any
+	if strings.TrimSpace(i.itemsPath) != "" {
+		node = extractJSONPath(parsed, i.itemsPath)
+	} else if _, isArr := parsed.([]any); isArr {
 		node = parsed
 	}
-	if node == nil {
+	if _, isArr := node.([]any); !isArr {
 		// Common fallback envelopes
 		for _, path := range []string{"data.items", "data.list", "data.results", "items", "results", "data"} {
 			if candidate := extractJSONPath(parsed, path); candidate != nil {
-				if _, isArr := candidate.([]any); isArr {
+				if _, ok := candidate.([]any); ok {
 					node = candidate
 					break
 				}
@@ -389,8 +390,8 @@ func (i *httpSourceInstance) parseItems(raw []byte, limit int) []vfsplugin.Sourc
 		if strings.HasPrefix(strings.ToLower(downloadURL), "ed2k://") {
 			item.ED2K = downloadURL
 		}
-		if m := btihRE.FindStringSubmatch(downloadURL); len(m) == 2 {
-			item.InfoHash = strings.ToLower(m[1])
+		if hash := vfsplugin.ExtractMagnetInfoHash(downloadURL); hash != "" {
+			item.InfoHash = hash
 		}
 		out = append(out, item)
 		if limit > 0 && len(out) >= limit {
@@ -475,15 +476,33 @@ func stringifyValue(v any) string {
 }
 
 func renderTemplate(tmpl string, vars map[string]string, urlEncode bool) string {
-	out := tmpl
+	if tmpl == "" || len(vars) == 0 {
+		return tmpl
+	}
+	pairs := make([]string, 0, len(vars)*2)
 	for k, v := range vars {
 		val := v
 		if urlEncode {
 			val = neturl.QueryEscape(v)
 		}
-		out = strings.ReplaceAll(out, "{"+k+"}", val)
+		pairs = append(pairs, "{"+k+"}", val)
 	}
-	return out
+	return strings.NewReplacer(pairs...).Replace(tmpl)
+}
+
+func renderJSONTemplate(tmpl string, vars map[string]string) string {
+	if tmpl == "" || len(vars) == 0 {
+		return tmpl
+	}
+	pairs := make([]string, 0, len(vars)*2)
+	for k, v := range vars {
+		escaped := ""
+		if b, err := json.Marshal(v); err == nil && len(b) >= 2 {
+			escaped = string(b[1 : len(b)-1])
+		}
+		pairs = append(pairs, "{"+k+"}", escaped)
+	}
+	return strings.NewReplacer(pairs...).Replace(tmpl)
 }
 
 func classifyLink(rawURL, hint string) (provider string, sourceKind string) {

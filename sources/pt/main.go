@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"strings"
 	"sync"
 	"time"
@@ -160,7 +161,21 @@ func (p *ptPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig
 		apiURL:    strings.TrimRight(apiURL, "/"),
 		passkey:   strings.TrimSpace(extraString(cfg.Extra, "passkey")),
 		userAgent: ua,
-		client:    &http.Client{Transport: transport, Timeout: 30 * time.Second},
+		client: &http.Client{
+			Transport: transport,
+			Timeout:   30 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return fmt.Errorf("stopped after 10 redirects")
+				}
+				if len(via) > 0 && !sameURLHost(via[0].URL, req.URL) {
+					req.Header.Del("Cookie")
+					req.Header.Del("x-api-key")
+					req.Header.Del("Authorization")
+				}
+				return nil
+			},
+		},
 	}
 	if siteCfg.Driver == "mteam_api" {
 		inst.apiKey = token
@@ -180,6 +195,38 @@ type ptInstance struct {
 	passkey   string
 	userAgent string
 	client    *http.Client
+}
+
+func (p *ptInstance) Close() error {
+	if p != nil && p.client != nil && p.client.Transport != nil {
+		if tr, ok := p.client.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
+	return nil
+}
+
+func sameURLHost(a, b *neturl.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
+func (p *ptInstance) isTrustedOrigin(rawURL string) bool {
+	target, err := neturl.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	for _, base := range []string{p.baseURL, p.apiURL} {
+		if base == "" {
+			continue
+		}
+		if bu, err := neturl.Parse(base); err == nil && sameURLHost(bu, target) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *ptInstance) applyHeaders(req *http.Request) {
@@ -283,7 +330,11 @@ func (p *ptInstance) FetchSourcePayload(ctx context.Context, req vfsplugin.Sourc
 	if err != nil {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "构造下载请求失败: %v", err)
 	}
-	p.applyHeaders(httpReq)
+	if p.isTrustedOrigin(dlURL) {
+		p.applyHeaders(httpReq)
+	} else {
+		httpReq.Header.Set("User-Agent", p.userAgent)
+	}
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {

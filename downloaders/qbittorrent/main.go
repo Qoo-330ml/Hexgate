@@ -250,7 +250,7 @@ func (q *qbInstance) GetDownloaderStatus(ctx context.Context) (*vfsplugin.Downlo
 					FreeSpaceOnDisk int64 `json:"free_space_on_disk"`
 				} `json:"server_state"`
 			}
-			if json.NewDecoder(io.LimitReader(mainResp.Body, 4<<20)).Decode(&md) == nil {
+			if json.NewDecoder(io.LimitReader(mainResp.Body, 64<<20)).Decode(&md) == nil {
 				out.FreeSpaceBytes = md.ServerState.FreeSpaceOnDisk
 			}
 		}
@@ -370,6 +370,7 @@ func (q *qbInstance) SubmitDownload(ctx context.Context, req vfsplugin.Downloade
 	// Best-effort poll back up to 5 times to read canonical name from qB.
 	name := parsedName
 	if infoHash != "" {
+	pollLoop:
 		for attempt := 0; attempt < 5; attempt++ {
 			if task, err := q.GetTorrent(ctx, vfsplugin.DownloaderGetRequest{InfoHash: infoHash}); err == nil && task != nil {
 				if task.Name != "" {
@@ -379,7 +380,7 @@ func (q *qbInstance) SubmitDownload(ctx context.Context, req vfsplugin.Downloade
 			}
 			select {
 			case <-ctx.Done():
-				break
+				break pollLoop
 			case <-time.After(120 * time.Millisecond):
 			}
 		}
@@ -446,7 +447,10 @@ func (q *qbInstance) ListTasks(ctx context.Context, req vfsplugin.DownloaderList
 		vals.Set("category", strings.TrimSpace(req.Category))
 	}
 	if len(req.Hashes) > 0 {
-		vals.Set("hashes", strings.Join(req.Hashes, "|"))
+		norm := normalizeHashes(req.Hashes)
+		if len(norm) > 0 {
+			vals.Set("hashes", strings.Join(norm, "|"))
+		}
 	}
 	endpoint := q.baseURL + "/api/v2/torrents/info"
 	if encoded := vals.Encode(); encoded != "" {
@@ -613,7 +617,10 @@ func (q *qbInstance) setFilePrio(ctx context.Context, hash string, ids []string,
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 && resp.StatusCode != http.StatusNotFound {
+	if resp.StatusCode >= 400 {
+		if resp.StatusCode == http.StatusNotFound {
+			return vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "设置文件优先级失败：任务不存在 (%s)", hash)
+		}
 		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "设置文件优先级失败: HTTP %d", resp.StatusCode)
 	}
 	return nil
@@ -650,7 +657,7 @@ func (q *qbInstance) ResumeTask(ctx context.Context, req vfsplugin.DownloaderHas
 		}
 		return nil
 	}
-	return nil
+	return vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "恢复任务失败：qBittorrent 接口或任务不存在 (%s)", hash)
 }
 
 func (q *qbInstance) SetLocation(ctx context.Context, req vfsplugin.DownloaderMoveRequest) error {
@@ -676,12 +683,30 @@ func (q *qbInstance) SetLocation(ctx context.Context, req vfsplugin.DownloaderMo
 	return nil
 }
 
+func normalizeHashes(hashes []string) []string {
+	out := make([]string, 0, len(hashes))
+	seen := make(map[string]struct{}, len(hashes))
+	for _, h := range hashes {
+		n := strings.ToLower(strings.TrimSpace(h))
+		if n == "" {
+			continue
+		}
+		if _, dup := seen[n]; dup {
+			continue
+		}
+		seen[n] = struct{}{}
+		out = append(out, n)
+	}
+	return out
+}
+
 func (q *qbInstance) DeleteTasks(ctx context.Context, req vfsplugin.DownloaderDeleteRequest) (*vfsplugin.DownloaderDeleteResponse, error) {
-	if len(req.Hashes) == 0 {
+	hashes := normalizeHashes(req.Hashes)
+	if len(hashes) == 0 {
 		return &vfsplugin.DownloaderDeleteResponse{Deleted: 0}, nil
 	}
 	form := neturl.Values{}
-	form.Set("hashes", strings.Join(req.Hashes, "|"))
+	form.Set("hashes", strings.Join(hashes, "|"))
 	if req.DeleteFiles {
 		form.Set("deleteFiles", "true")
 	} else {
@@ -703,7 +728,34 @@ func (q *qbInstance) DeleteTasks(ctx context.Context, req vfsplugin.DownloaderDe
 	if resp.StatusCode >= 400 {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "删除任务失败: HTTP %d", resp.StatusCode)
 	}
-	return &vfsplugin.DownloaderDeleteResponse{Deleted: len(req.Hashes)}, nil
+	return &vfsplugin.DownloaderDeleteResponse{Deleted: len(hashes)}, nil
+}
+
+func (q *qbInstance) getAltSpeedMode(ctx context.Context) (*bool, error) {
+	resp, err := q.doAuthRequest(ctx, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, q.baseURL+"/api/v2/transfer/speedLimitsMode", nil)
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64))
+	if err != nil {
+		return nil, err
+	}
+	mode := strings.TrimSpace(string(raw))
+	if mode == "1" {
+		v := true
+		return &v, nil
+	}
+	if mode == "0" {
+		v := false
+		return &v, nil
+	}
+	return nil, nil
 }
 
 func (q *qbInstance) GetLimits(ctx context.Context) (*vfsplugin.DownloaderLimits, error) {
@@ -736,6 +788,9 @@ func (q *qbInstance) GetLimits(ctx context.Context) (*vfsplugin.DownloaderLimits
 	}
 	if v, ok := asInt(pref["max_active_torrents"]); ok {
 		out.MaxActiveTorrents = &v
+	}
+	if alt, err := q.getAltSpeedMode(ctx); err == nil && alt != nil {
+		out.AltSpeed = alt
 	}
 	return out, nil
 }
@@ -776,6 +831,24 @@ func (q *qbInstance) SetLimits(ctx context.Context, req vfsplugin.DownloaderLimi
 		resp.Body.Close()
 		if resp.StatusCode >= 400 {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "更新 qB 限速配置失败: HTTP %d", resp.StatusCode)
+		}
+	}
+	if req.AltSpeed != nil {
+		curAlt, err := q.getAltSpeedMode(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if curAlt == nil || *curAlt != *req.AltSpeed {
+			resp, err := q.doAuthRequest(ctx, func() (*http.Request, error) {
+				return http.NewRequestWithContext(ctx, http.MethodPost, q.baseURL+"/api/v2/transfer/toggleSpeedLimitsMode", nil)
+			})
+			if err != nil {
+				return nil, err
+			}
+			resp.Body.Close()
+			if resp.StatusCode >= 400 {
+				return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "切换 qB 备用限速模式失败: HTTP %d", resp.StatusCode)
+			}
 		}
 	}
 	return q.GetLimits(ctx)

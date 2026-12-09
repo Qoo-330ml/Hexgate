@@ -76,7 +76,9 @@ func (p *trPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig
 	if baseURL == "" {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "Transmission RPC 地址不能为空")
 	}
-	if !strings.HasSuffix(baseURL, "/rpc") {
+	if strings.HasSuffix(baseURL, "/transmission") {
+		baseURL += "/rpc"
+	} else if !strings.HasSuffix(baseURL, "/rpc") {
 		baseURL += "/transmission/rpc"
 	}
 	transport := &http.Transport{
@@ -271,6 +273,46 @@ func (t *trInstance) SubmitDownload(ctx context.Context, req vfsplugin.Downloade
 	if err := t.callRPC(ctx, "torrent-add", args, &res); err != nil {
 		return nil, err
 	}
+	applyPostAdd := func(added *trAdded) {
+		if added == nil {
+			return
+		}
+		setArgs := map[string]any{}
+		if added.ID > 0 {
+			setArgs["ids"] = []int{added.ID}
+		} else if strings.TrimSpace(added.HashString) != "" {
+			setArgs["ids"] = []string{strings.ToLower(strings.TrimSpace(added.HashString))}
+		} else {
+			return
+		}
+		hasPatch := false
+		if len(req.Tags) > 0 {
+			// Best-effort follow-up torrent-set for Transmission 3.x / RPC v16 where torrent-add ignores labels.
+			setArgs["labels"] = req.Tags
+			hasPatch = true
+		}
+		if req.DownloadLimit > 0 {
+			kb := req.DownloadLimit / 1000
+			if kb < 1 {
+				kb = 1
+			}
+			setArgs["downloadLimited"] = true
+			setArgs["downloadLimit"] = kb
+			hasPatch = true
+		}
+		if req.UploadLimit > 0 {
+			kb := req.UploadLimit / 1000
+			if kb < 1 {
+				kb = 1
+			}
+			setArgs["uploadLimited"] = true
+			setArgs["uploadLimit"] = kb
+			hasPatch = true
+		}
+		if hasPatch {
+			_ = t.callRPC(ctx, "torrent-set", setArgs, nil)
+		}
+	}
 	if res.TorrentDuplicate != nil {
 		return &vfsplugin.DownloaderSubmitResponse{
 			InfoHash:      strings.ToLower(res.TorrentDuplicate.HashString),
@@ -279,6 +321,7 @@ func (t *trInstance) SubmitDownload(ctx context.Context, req vfsplugin.Downloade
 		}, nil
 	}
 	if res.TorrentAdded != nil {
+		applyPostAdd(res.TorrentAdded)
 		return &vfsplugin.DownloaderSubmitResponse{
 			InfoHash:      strings.ToLower(res.TorrentAdded.HashString),
 			Name:          res.TorrentAdded.Name,
@@ -527,16 +570,24 @@ func (t *trInstance) SetLimits(ctx context.Context, req vfsplugin.DownloaderLimi
 	args := map[string]any{}
 	if req.DownloadBPS != nil {
 		if *req.DownloadBPS > 0 {
+			kb := *req.DownloadBPS / 1000
+			if kb < 1 {
+				kb = 1
+			}
 			args["speed-limit-down-enabled"] = true
-			args["speed-limit-down"] = *req.DownloadBPS / 1000
+			args["speed-limit-down"] = kb
 		} else {
 			args["speed-limit-down-enabled"] = false
 		}
 	}
 	if req.UploadBPS != nil {
 		if *req.UploadBPS > 0 {
+			kb := *req.UploadBPS / 1000
+			if kb < 1 {
+				kb = 1
+			}
 			args["speed-limit-up-enabled"] = true
-			args["speed-limit-up"] = *req.UploadBPS / 1000
+			args["speed-limit-up"] = kb
 		} else {
 			args["speed-limit-up-enabled"] = false
 		}
@@ -545,9 +596,11 @@ func (t *trInstance) SetLimits(ctx context.Context, req vfsplugin.DownloaderLimi
 		args["alt-speed-enabled"] = *req.AltSpeed
 	}
 	if req.MaxActiveDownloads != nil {
+		args["download-queue-enabled"] = *req.MaxActiveDownloads > 0
 		args["download-queue-size"] = *req.MaxActiveDownloads
 	}
 	if req.MaxActiveUploads != nil {
+		args["seed-queue-enabled"] = *req.MaxActiveUploads > 0
 		args["seed-queue-size"] = *req.MaxActiveUploads
 	}
 	if len(args) > 0 {

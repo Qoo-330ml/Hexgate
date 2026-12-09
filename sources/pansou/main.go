@@ -25,7 +25,7 @@ var (
 	pwdParamRE    = regexp.MustCompile(`(?i)(?:password|pwd|code|receive_code)=([a-z0-9]{4,8})`)
 	pwdFragmentRE = regexp.MustCompile(`(?i)#([a-z0-9]{4,8})(?:\s|$)`)
 	pwdLabelRE    = regexp.MustCompile(`(?i)(?:提取码|密码|访问码|pwd)\s*[:：]?\s*([a-z0-9]{4,8})`)
-	btihRE        = regexp.MustCompile(`(?i)xt=urn:btih:([a-f0-9]{32,40})`)
+	archivePwdRE  = regexp.MustCompile(`(?i)(?:解压密码|解压码|压缩密码|unzip\s*(?:pwd|pass|password)?)\s*[:：]?\s*[a-z0-9]{4,8}`)
 )
 
 type PanSouPlugin struct{}
@@ -196,6 +196,9 @@ func (i *panSouInstance) FetchFeed(ctx context.Context, req vfsplugin.SourceFeed
 			continue
 		}
 		for _, item := range res.Items {
+			if req.SinceUnix > 0 && item.PublishedAt > 0 && item.PublishedAt < req.SinceUnix {
+				continue
+			}
 			if _, ok := seen[item.ExternalID]; ok {
 				continue
 			}
@@ -221,6 +224,19 @@ func (i *panSouInstance) SearchSources(ctx context.Context, req vfsplugin.Source
 	providers := req.Providers
 	if len(providers) == 0 {
 		providers = i.cloudTypes
+	}
+	if len(providers) > 0 {
+		norm := make([]string, 0, len(providers))
+		seen := make(map[string]struct{}, len(providers))
+		for _, p := range providers {
+			if np := normalizeProvider(p); np != "" {
+				if _, ok := seen[np]; !ok {
+					seen[np] = struct{}{}
+					norm = append(norm, np)
+				}
+			}
+		}
+		providers = norm
 	}
 
 	body, err := i.queryPanSou(ctx, kw, providers)
@@ -426,8 +442,8 @@ func parsePanSouPayload(raw []byte, allowProviders []string) []vfsplugin.SourceI
 		if strings.HasPrefix(strings.ToLower(rec.URL), "ed2k://") {
 			item.ED2K = rec.URL
 		}
-		if m := btihRE.FindStringSubmatch(rec.URL); len(m) == 2 {
-			item.InfoHash = strings.ToLower(m[1])
+		if hash := vfsplugin.ExtractMagnetInfoHash(rec.URL); hash != "" {
+			item.InfoHash = hash
 		}
 		out = append(out, item)
 	}
@@ -570,7 +586,8 @@ func extractReceiveCode(rawURL, text string) string {
 	if m := pwdFragmentRE.FindStringSubmatch(rawURL); len(m) == 2 {
 		return m[1]
 	}
-	if m := pwdLabelRE.FindStringSubmatch(text); len(m) == 2 {
+	sanitized := archivePwdRE.ReplaceAllString(text, " ")
+	if m := pwdLabelRE.FindStringSubmatch(sanitized); len(m) == 2 {
 		return m[1]
 	}
 	return ""

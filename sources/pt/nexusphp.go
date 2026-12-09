@@ -186,34 +186,38 @@ func (p *ptInstance) parseNexusRow(row *html.Node, loc *time.Location) (vfsplugi
 		alt := strings.ToLower(getAttr(n, "alt"))
 		ttl := strings.ToLower(getAttr(n, "title"))
 
-		// Explicit free/discount detection.
-		if downloadFactor == nil {
+		// Explicit free/discount detection: only inspect badge/icon/cell elements, never <a> torrent title text.
+		isBadgeEl := tag == "img" || tag == "span" || tag == "b" || tag == "font" || tag == "td"
+		if downloadFactor == nil && isBadgeEl {
 			for _, fc := range p.siteCfg.Selectors.FreeClasses {
-				if fc != "" && (hasClassWord(cls, fc) || strings.Contains(alt, fc) || strings.Contains(ttl, fc)) {
+				fcLow := strings.ToLower(strings.TrimSpace(fc))
+				if fcLow != "" && (hasClassWord(cls, fcLow) || (tag == "img" && (strings.Contains(alt, fcLow) || strings.Contains(ttl, fcLow)))) {
 					v := 0.0
 					downloadFactor = &v
 					break
 				}
 			}
 		}
-		if downloadFactor == nil {
+		if downloadFactor == nil && isBadgeEl {
 			for _, hc := range p.siteCfg.Selectors.HalfClasses {
-				if hc != "" && (hasClassWord(cls, hc) || strings.Contains(alt, hc) || strings.Contains(ttl, hc)) {
+				hcLow := strings.ToLower(strings.TrimSpace(hc))
+				if hcLow != "" && (hasClassWord(cls, hcLow) || (tag == "img" && (strings.Contains(alt, hcLow) || strings.Contains(ttl, hcLow)))) {
 					v := 0.5
 					downloadFactor = &v
 					break
 				}
 			}
 		}
-		if downloadFactor == nil && (hasClassWord(cls, "pro_30pctdown") || strings.Contains(alt, "30%")) {
+		if downloadFactor == nil && isBadgeEl && (hasClassWord(cls, "pro_30pctdown") || (tag == "img" && strings.Contains(alt, "30%"))) {
 			v := 0.3
 			downloadFactor = &v
 		}
 
 		// Explicit tri-state H&R detection (never guess from site defaults).
-		if hitAndRun == nil {
+		if hitAndRun == nil && isBadgeEl {
 			for _, hrc := range p.siteCfg.Selectors.HRClasses {
-				if hrc != "" && hasClassWord(cls, hrc) {
+				hrcLow := strings.ToLower(strings.TrimSpace(hrc))
+				if hrcLow != "" && hasClassWord(cls, hrcLow) {
 					v := true
 					hitAndRun = &v
 					break
@@ -251,16 +255,19 @@ func (p *ptInstance) parseNexusRow(row *html.Node, loc *time.Location) (vfsplugi
 				}
 			}
 			if detailHref == "" && strings.Contains(hrefLower, strings.ToLower(p.siteCfg.Selectors.TitleLinkHint)) {
-				detailHref = href
-				title = strings.TrimSpace(getAttr(n, "title"))
-				if title == "" {
-					title = cleanSpace(nodeText(n))
+				candTitle := strings.TrimSpace(getAttr(n, "title"))
+				if candTitle == "" {
+					candTitle = cleanSpace(nodeText(n))
 				}
-				if m := reTorrentID.FindStringSubmatch(href); len(m) > 1 {
-					torrentID = m[1]
+				if candTitle != "" {
+					detailHref = href
+					title = candTitle
+					if m := reTorrentID.FindStringSubmatch(href); len(m) > 1 {
+						torrentID = m[1]
+					}
+					// Try capturing subtitle right after <br> inside the same parent <td>.
+					subtitle = extractSubtitleNearLink(n)
 				}
-				// Try capturing subtitle right after <br> inside the same parent <td>.
-				subtitle = extractSubtitleNearLink(n)
 			}
 			if downloadHref == "" && strings.Contains(hrefLower, strings.ToLower(p.siteCfg.Selectors.DownloadHint)) {
 				downloadHref = href

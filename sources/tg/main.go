@@ -35,7 +35,7 @@ var (
 	imdbRE         = regexp.MustCompile(`(?i)\b(tt\d{7,9})\b`)
 	tmdbRE         = regexp.MustCompile(`(?i)(?:tmdb(?:\s*id)?\s*[:：#]?\s*|themoviedb\.org/(?:movie|tv)/)(\d{2,9})`)
 	doubanRE       = regexp.MustCompile(`(?i)(?:(?:douban|豆瓣)(?:\s*id)?\s*[:：#]?\s*|movie\.douban\.com/subject/)(\d{5,10})`)
-	btihRE         = regexp.MustCompile(`(?i)xt=urn:btih:([a-f0-9]{32,40})`)
+	archivePwdRE   = regexp.MustCompile(`(?i)(?:解压密码|解压码|压缩密码|unzip\s*(?:pwd|pass|password)?)\s*[:：]?\s*[a-z0-9]{4,8}`)
 )
 
 type TGSourcePlugin struct{}
@@ -177,7 +177,7 @@ func (i *tgInstance) FetchFeed(ctx context.Context, req vfsplugin.SourceFeedRequ
 	if limit <= 0 {
 		limit = 60
 	}
-	return i.collectChannels(ctx, "", nil, req.SinceUnix, limit)
+	return i.collectChannels(ctx, "", i.cloudTypes, req.SinceUnix, limit)
 }
 
 func (i *tgInstance) SearchSources(ctx context.Context, req vfsplugin.SourceSearchRequest) (*vfsplugin.SourceItemsResponse, error) {
@@ -344,8 +344,8 @@ func parseTelegramChannelHTML(channel, doc string) []vfsplugin.SourceItem {
 			if strings.HasPrefix(strings.ToLower(u), "ed2k://") {
 				item.ED2K = u
 			}
-			if m := btihRE.FindStringSubmatch(u); len(m) == 2 {
-				item.InfoHash = strings.ToLower(m[1])
+			if hash := vfsplugin.ExtractMagnetInfoHash(u); hash != "" {
+				item.InfoHash = hash
 			}
 			out = append(out, item)
 		}
@@ -390,8 +390,8 @@ func extractTitleAndSubtitle(plain string) (string, string) {
 		return title, ""
 	}
 	sub := strings.Join(clean[1:min(len(clean), 3)], " | ")
-	if len(sub) > 220 {
-		sub = sub[:220]
+	if runes := []rune(sub); len(runes) > 220 {
+		sub = string(runes[:220])
 	}
 	return title, sub
 }
@@ -474,7 +474,26 @@ func extractReceiveCode(rawURL, text string) string {
 	if m := pwdFragmentRE.FindStringSubmatch(rawURL); len(m) == 2 {
 		return m[1]
 	}
-	if m := pwdLabelRE.FindStringSubmatch(text); len(m) == 2 {
+	// Strip archive/unzip passwords so they are never mistaken for cloud share receive codes.
+	sanitized := archivePwdRE.ReplaceAllString(text, " ")
+	// Prefer the local window right around rawURL so multi-link posts don't cross-contaminate codes.
+	if idx := strings.Index(sanitized, rawURL); idx >= 0 {
+		after := sanitized[idx+len(rawURL):]
+		if nl := strings.IndexByte(after, '\n'); nl >= 0 {
+			after = after[:nl]
+		}
+		if runes := []rune(after); len(runes) > 64 {
+			after = string(runes[:64])
+		}
+		if m := pwdLabelRE.FindStringSubmatch(after); len(m) == 2 {
+			return m[1]
+		}
+		// Only fall back to full message when there is a single cloud share URL in the post.
+		if len(plainURLRE.FindAllString(sanitized, 2)) > 1 {
+			return ""
+		}
+	}
+	if m := pwdLabelRE.FindStringSubmatch(sanitized); len(m) == 2 {
 		return m[1]
 	}
 	return ""
