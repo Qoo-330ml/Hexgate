@@ -133,6 +133,29 @@ type StageUploadOutcome struct {
 	PipelineJobID uint
 }
 
+// PipelineJobState reports the status and organized target paths of a MediaPipelineJob.
+type PipelineJobState struct {
+	Status         string // "pending" | "running" | "succeeded" | "failed" | "needs_review"
+	Stage          string
+	ErrorMessage   string
+	OrganizedPaths []string
+}
+
+// UpgradeDeletionRequest asks the host to move a superseded cloud file into PendingDeletion
+// (delayed recycle bin) rather than deleting it immediately.
+type UpgradeDeletionRequest struct {
+	StorageID  string
+	RemotePath string
+	Reason     string
+}
+
+// UpgradeDeliveryBackend is optionally implemented by DeliveryBackend so subscriptions can verify
+// MediaPipelineJob completion and safely recycle superseded cloud files into PendingDeletion.
+type UpgradeDeliveryBackend interface {
+	CheckMediaPipelineJob(ctx context.Context, jobID uint) (PipelineJobState, error)
+	EnqueueUpgradeDeletion(ctx context.Context, req UpgradeDeletionRequest) (uint, error)
+}
+
 // DeliveryBackend abstracts concrete cloud storage delivery actions (L1/L2/L3/L4 upload) so subscription
 // scheduling stays decoupled from concrete driver SDKs and easily testable with fakes.
 type DeliveryBackend interface {

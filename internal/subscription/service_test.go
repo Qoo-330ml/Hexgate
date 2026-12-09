@@ -3,6 +3,7 @@ package subscription
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -38,7 +39,7 @@ func (f *fakeMetaProvider) SearchDouban(_ context.Context, _, _ string) (*organi
 
 func newTestService(t *testing.T, meta MetadataProvider) (*Service, *database.Store) {
 	t.Helper()
-	db, err := database.Init(database.Config{DBPath: ":memory:"})
+	db, err := database.Init(database.Config{DBPath: filepath.Join(t.TempDir(), "sub.db")})
 	if err != nil {
 		t.Fatalf("init memory db: %v", err)
 	}

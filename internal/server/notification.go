@@ -186,6 +186,8 @@ func notificationCategoryTitle(category string) string {
 		return "系统"
 	case "strm":
 		return "媒体链接"
+	case "subscription":
+		return "资源订阅"
 	case "upload":
 		return "上传"
 	case "wechatwork":

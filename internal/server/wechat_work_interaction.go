@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/notification"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
+	"github.com/Qoo-330ml/Hexgate/internal/subscription"
 )
 
 type wechatWorkInboundMessage struct {
@@ -62,6 +64,8 @@ func handleWeChatWorkMenu(cfg *gcfg.Config, app gcfg.WeChatWorkAppNotificationCo
 		replyWeChatWork(app, user, "搜索资源", "请直接发送电影或剧集名称。")
 	case "hexgate_transfer":
 		replyWeChatWork(app, user, "转存115", "请直接发送115分享链接。")
+	case "hexgate_subscriptions":
+		replyWeChatWork(app, user, "我的订阅", wechatWorkSubscriptionsList())
 	case "hexgate_status":
 		replyWeChatWork(app, user, "系统状态", wechatWorkStatus(cfg))
 	case "hexgate_tasks":
@@ -112,6 +116,20 @@ func handleWeChatWorkText(cfg *gcfg.Config, app gcfg.WeChatWorkAppNotificationCo
 		return
 	case "回收", "待删除", "deletions":
 		replyWeChatWork(app, user, "延迟回收站", wechatWorkPendingDeletions())
+		return
+	case "订阅", "subs", "subscriptions":
+		replyWeChatWork(app, user, "我的订阅", wechatWorkSubscriptionsList())
+		return
+	case "体检", "health":
+		replyWeChatWork(app, user, "订阅全链路体检", wechatWorkSubscriptionHealth())
+		return
+	}
+	if arg, ok := trimWeChatCommandPrefix(content, "订阅 ", "sub "); ok {
+		handleWeChatWorkQuickSubscribe(app, user, arg)
+		return
+	}
+	if arg, ok := trimWeChatCommandPrefix(content, "追更 ", "搜源 ", "searchsub "); ok {
+		handleWeChatWorkSearchSubscription(app, user, arg)
 		return
 	}
 	handleWeChatWorkSearchOrHelp(cfg, app, user, content)
@@ -266,7 +284,163 @@ func wechatWorkErrors() string {
 }
 
 func wechatWorkHelp() string {
-	return "发送115分享链接：直接转存\n发送片名或「搜 片名」：搜索 TMDB\n命令：状态、预算、回收、任务、错误、帮助"
+	return "发送115分享链接：直接转存\n发送「订阅 片名」或「订阅 tv 12345」：一键追更订阅\n发送「追更 订阅ID」：立即搜源投递\n发送片名或「搜 片名」：搜索 TMDB\n命令：订阅、体检、状态、预算、回收、任务、错误、帮助"
+}
+
+func trimWeChatCommandPrefix(content string, prefixes ...string) (string, bool) {
+	trimmed := strings.TrimSpace(content)
+	lower := strings.ToLower(trimmed)
+	for _, p := range prefixes {
+		if strings.HasPrefix(lower, strings.ToLower(p)) {
+			arg := strings.TrimSpace(trimmed[len(p):])
+			if arg != "" {
+				return arg, true
+			}
+		}
+	}
+	return "", false
+}
+
+func wechatWorkSubscriptionsList() string {
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil {
+		return "订阅服务未就绪：" + err.Error()
+	}
+	items, err := svc.ListSubscriptions("all")
+	if err != nil {
+		return "查询订阅失败：" + err.Error()
+	}
+	if len(items) == 0 {
+		return "当前暂无资源订阅。\n发送「订阅 片名」即可一键创建追更订阅。"
+	}
+	if len(items) > 10 {
+		items = items[:10]
+	}
+	lines := make([]string, 0, len(items)+1)
+	for _, it := range items {
+		state := "追更"
+		switch it.Status {
+		case database.SubscriptionStatusCompleted:
+			state = "收齐"
+		case database.SubscriptionStatusPaused:
+			state = "暂停"
+		}
+		line := fmt.Sprintf("#%d [%s] %s (%d/%d)", it.ID, state, truncateWeChatWorkText(it.Title, 18), it.FulfilledUnits, it.TotalUnits)
+		if it.WaitingUnits > 0 && it.NextExpectedImportAt != nil {
+			line += fmt.Sprintf(" 预计%s入库", it.NextExpectedImportAt.Local().Format("01-02 15:04"))
+		} else if it.UpgradingUnits > 0 {
+			line += " 洗版中"
+		} else if len(it.PendingHints) > 0 {
+			line += fmt.Sprintf(" 建议扩至%d集", it.PendingHints[0].Suggested)
+		}
+		lines = append(lines, line)
+	}
+	lines = append(lines, "回复「追更 ID」立即搜源，或「订阅 片名」新增追更。")
+	return strings.Join(lines, "\n")
+}
+
+func wechatWorkSubscriptionHealth() string {
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil {
+		return "订阅服务未就绪：" + err.Error()
+	}
+	rep := svc.PipelineHealth()
+	lines := make([]string, 0, len(rep.Checks)+1)
+	lines = append(lines, fmt.Sprintf("总体状态：%s", strings.ToUpper(rep.Status)))
+	for _, chk := range rep.Checks {
+		icon := "✅"
+		if chk.Status == "warn" {
+			icon = "⚠️"
+		} else if chk.Status == "error" {
+			icon = "❌"
+		}
+		lines = append(lines, fmt.Sprintf("%s %s：%s", icon, chk.Label, truncateWeChatWorkText(chk.Detail, 45)))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func handleWeChatWorkQuickSubscribe(app gcfg.WeChatWorkAppNotificationConfig, user, arg string) {
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil {
+		replyWeChatWork(app, user, "订阅失败", err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	kind := ""
+	tmdbID := 0
+	fields := strings.Fields(arg)
+	if len(fields) == 2 {
+		k := strings.ToLower(fields[0])
+		if k == "movie" || k == "电影" {
+			kind = "movie"
+		} else if k == "tv" || k == "剧集" || k == "剧" {
+			kind = "tv"
+		}
+		if kind != "" {
+			if id, pErr := strconv.Atoi(fields[1]); pErr == nil && id > 0 {
+				tmdbID = id
+			}
+		}
+	}
+
+	if tmdbID == 0 {
+		results, dErr := svc.Discover(ctx, arg, "multi", 0)
+		if dErr != nil || len(results) == 0 {
+			replyWeChatWork(app, user, "订阅失败", fmt.Sprintf("未找到「%s」的 TMDB 条目，请尝试精确片名或发送「订阅 tv TMDB_ID」。", arg))
+			return
+		}
+		kind = results[0].Kind
+		tmdbID = results[0].TMDBID
+	}
+
+	follow := kind == "tv"
+	detail, reused, cErr := svc.CreateSubscription(ctx, subscription.CreateSubscriptionRequest{
+		Kind:           kind,
+		TMDBID:         tmdbID,
+		SelectionMode:  database.SelectionModeSmart,
+		FollowFuture:   &follow,
+		UpgradeEnabled: true,
+		Origin:         "wechatwork",
+	})
+	if cErr != nil {
+		replyWeChatWork(app, user, "订阅失败", cErr.Error())
+		return
+	}
+	title := "已创建订阅"
+	if reused {
+		title = "已复用订阅"
+	}
+	replyWeChatWork(app, user, title, fmt.Sprintf(
+		"#%d《%s》(%d)\n进度：%d/%d 已入库（缺口 %d）\n目标云盘：%s\n回复「追更 %d」可立即触发搜源。",
+		detail.ID, detail.Title, detail.Year, detail.FulfilledUnits, detail.TotalUnits, detail.MissingUnits,
+		firstNonEmptyString(detail.TargetStorageID, "默认云盘"), detail.ID,
+	))
+}
+
+func handleWeChatWorkSearchSubscription(app gcfg.WeChatWorkAppNotificationConfig, user, arg string) {
+	id64, err := strconv.ParseUint(strings.TrimSpace(arg), 10, 64)
+	if err != nil || id64 == 0 {
+		replyWeChatWork(app, user, "参数错误", "请发送「追更 订阅ID」，例如：追更 1")
+		return
+	}
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil {
+		replyWeChatWork(app, user, "搜源失败", err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	rep, sErr := svc.SearchAndDispatchSubscription(ctx, uint(id64), true)
+	if sErr != nil {
+		replyWeChatWork(app, user, "搜源失败", sErr.Error())
+		return
+	}
+	replyWeChatWork(app, user, "搜源完成："+rep.Title, fmt.Sprintf(
+		"查询源：%d · 抓取：%d · 命中：%d · 本轮投递：%d 单元",
+		rep.QueriedSources, rep.FetchedItems, rep.MatchedItems, rep.DispatchedUnits,
+	))
 }
 
 func replyWeChatWorkLink(cfg *gcfg.Config, app gcfg.WeChatWorkAppNotificationConfig, user, title, path string) {

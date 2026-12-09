@@ -158,9 +158,52 @@ export type SubscriptionSummary = {
   fulfilled_units: number
   waiting_units: number
   missing_units: number
+  upgrading_units?: number
+  next_expected_import_at?: string
   pending_hints?: EpisodeHint[]
   last_activity_at: string
   created_at: string
+}
+
+export type QualitySnapshot = {
+  v: number
+  resolution?: string
+  source_tier?: string
+  hdr?: string[]
+  video_codec?: string
+  release_group?: string
+  platforms?: string[]
+  subtitle_languages?: string[]
+  audio_languages?: string[]
+}
+
+export type ReleasePrediction = {
+  start: string
+  end: string
+  episodes?: number[]
+  lag_seconds?: number
+  series?: string
+  purpose?: "target_quality" | "following"
+  mature_samples?: number
+  on_time_samples?: number
+}
+
+export type WantedSelectionState = {
+  phase?: string
+  anchor_at?: string
+  wait_until?: string
+  expected_import_at?: string
+  reason?: string
+  best_candidate_title?: string
+  best_candidate_quality?: string
+  best_series_key?: string
+  prediction?: ReleasePrediction
+  upgrade_pending?: boolean
+  upgrade_from_storage_id?: string
+  upgrade_from_file_path?: string
+  upgrade_from_quality?: QualitySnapshot
+  upgrade_target_quality?: QualitySnapshot
+  pending_deletion_id?: number
 }
 
 export type WantedItemView = {
@@ -170,12 +213,16 @@ export type WantedItemView = {
   in_scope: boolean
   air_date?: string
   status: string
+  selection_state?: WantedSelectionState
   next_search_at?: string
   search_attempts: number
+  current_quality?: QualitySnapshot
   current_file_path?: string
   current_storage_id?: string
   locked_series_key?: string
   emby_synced: boolean
+  grabbed_at?: string
+  fulfilled_at?: string
 }
 
 export type PinnedShare = {

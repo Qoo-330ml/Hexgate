@@ -680,6 +680,7 @@ func (s *Service) GetSubscriptionDetail(id uint) (*SubscriptionDetail, error) {
 			InScope:          w.InScope,
 			AirDate:          w.AirDate,
 			Status:           w.Status,
+			SelectionState:   decodeSelectionState(w.SelectionStateJSON),
 			NextSearchAt:     w.NextSearchAt,
 			SearchAttempts:   w.SearchAttempts,
 			CurrentFilePath:  w.CurrentFilePath,
@@ -1054,7 +1055,20 @@ func buildSubscriptionSummary(
 	fulfilled := 0
 	waiting := 0
 	missing := 0
+	upgrading := 0
+	var nextExpectedImport *time.Time
 	for _, w := range inScopeWanted {
+		sel := decodeSelectionState(w.SelectionStateJSON)
+		if sel != nil && sel.UpgradePending {
+			upgrading++
+		}
+		if sel != nil && sel.ExpectedImportAt != nil && !sel.ExpectedImportAt.IsZero() &&
+			(w.Status == database.WantedStatusWaiting || w.Status == database.WantedStatusAwaitingSubtitles) {
+			if nextExpectedImport == nil || sel.ExpectedImportAt.Before(*nextExpectedImport) {
+				ts := sel.ExpectedImportAt.UTC()
+				nextExpectedImport = &ts
+			}
+		}
 		switch w.Status {
 		case database.WantedStatusFulfilled:
 			fulfilled++
@@ -1073,31 +1087,33 @@ func buildSubscriptionSummary(
 		order = append([]string{}, DefaultDeliveryOrder...)
 	}
 	return SubscriptionSummary{
-		ID:                sub.ID,
-		MediaItemID:       sub.MediaItemID,
-		Kind:              media.Kind,
-		TMDBID:            media.TMDBID,
-		Title:             media.Title,
-		OriginalTitle:     media.OriginalTitle,
-		Year:              media.Year,
-		PosterPath:        media.PosterPath,
-		MediaStatus:       media.Status,
-		Status:            sub.Status,
-		SelectionMode:     sub.SelectionMode,
-		RuleSetID:         sub.RuleSetID,
-		RuleSetName:       ruleName,
-		TargetStorageID:   sub.TargetStorageID,
-		PlaybackStorageID: sub.PlaybackStorageID,
-		DeliveryOrder:     order,
-		UpgradeEnabled:    sub.UpgradeEnabled,
-		FollowFuture:      sub.FollowFuture,
-		TotalUnits:        total,
-		FulfilledUnits:    fulfilled,
-		WaitingUnits:      waiting,
-		MissingUnits:      missing,
-		PendingHints:      PendingEpisodeHints(&sub, seasons),
-		LastActivityAt:    sub.LastActivityAt,
-		CreatedAt:         sub.CreatedAt,
+		ID:                   sub.ID,
+		MediaItemID:          sub.MediaItemID,
+		Kind:                 media.Kind,
+		TMDBID:               media.TMDBID,
+		Title:                media.Title,
+		OriginalTitle:        media.OriginalTitle,
+		Year:                 media.Year,
+		PosterPath:           media.PosterPath,
+		MediaStatus:          media.Status,
+		Status:               sub.Status,
+		SelectionMode:        sub.SelectionMode,
+		RuleSetID:            sub.RuleSetID,
+		RuleSetName:          ruleName,
+		TargetStorageID:      sub.TargetStorageID,
+		PlaybackStorageID:    sub.PlaybackStorageID,
+		DeliveryOrder:        order,
+		UpgradeEnabled:       sub.UpgradeEnabled,
+		FollowFuture:         sub.FollowFuture,
+		TotalUnits:           total,
+		FulfilledUnits:       fulfilled,
+		WaitingUnits:         waiting,
+		MissingUnits:         missing,
+		UpgradingUnits:       upgrading,
+		NextExpectedImportAt: nextExpectedImport,
+		PendingHints:         PendingEpisodeHints(&sub, seasons),
+		LastActivityAt:       sub.LastActivityAt,
+		CreatedAt:            sub.CreatedAt,
 	}
 }
 

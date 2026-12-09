@@ -526,6 +526,42 @@ func grabWantedNowHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, rep)
 }
 
+func reselectWantedHandler(c *gin.Context) {
+	subID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	wantedID, ok := parseUintParam(c, "wanted_id")
+	if !ok {
+		return
+	}
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	detail, err := svc.ReselectWantedItem(subID, wantedID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"subscription": detail})
+}
+
+func pollOrganizingNowHandler(c *gin.Context) {
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	rep, err := svc.PollOrganizingWanted(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, rep)
+}
+
 func pollPTAttemptsNowHandler(c *gin.Context) {
 	svc, err := newSubscriptionServiceForRequest()
 	if err != nil {

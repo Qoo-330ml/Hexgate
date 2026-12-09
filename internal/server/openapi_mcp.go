@@ -12,6 +12,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
+	"github.com/Qoo-330ml/Hexgate/internal/subscription"
 )
 
 type hexToolProperty struct {
@@ -138,6 +139,90 @@ func hexToolCatalog() []hexToolSpec {
 			Properties: map[string]hexToolProperty{
 				"index": {Type: "integer", Description: "STRM 任务索引（从 0 开始）"},
 			},
+		},
+		{
+			Name:        "subscriptions_health",
+			Method:      http.MethodGet,
+			Path:        "/api/subscriptions/health",
+			Summary:     "查询资源订阅全链路健康状态",
+			Description: "一次性检查 TMDB、目标云盘、Emby 影子库、外部资源源及 PT 下载器同盘硬链/落点刹车状态。",
+			ReadOnly:    true,
+			Properties:  map[string]hexToolProperty{},
+		},
+		{
+			Name:        "subscriptions_list",
+			Method:      http.MethodGet,
+			Path:        "/api/subscriptions",
+			Summary:     "列出资源订阅与追更进度（含智能等待预测）",
+			Description: "返回订阅列表、已入库/缺口/等待/洗版计数、下次预计入库时刻与国产剧超集提示。",
+			ReadOnly:    true,
+			Properties: map[string]hexToolProperty{
+				"status": {Type: "string", Description: "可选：all / active / paused / completed"},
+			},
+		},
+		{
+			Name:        "subscriptions_detail",
+			Method:      http.MethodGet,
+			Path:        "/api/subscriptions/{id}",
+			Summary:     "查询单条资源订阅详情与单集缺口矩阵",
+			Description: "返回指定订阅的单集状态、智能等待/历史发布预测倒计时、跟组锁定与洗版回收状态。",
+			ReadOnly:    true,
+			Required:    []string{"id"},
+			Properties: map[string]hexToolProperty{
+				"id": {Type: "integer", Description: "订阅 ID"},
+			},
+		},
+		{
+			Name:        "subscriptions_discover",
+			Method:      http.MethodGet,
+			Path:        "/api/discover/search",
+			Summary:     "发现搜索电影/剧集并标注本地订阅与 Emby 已有集数",
+			Description: "基于 TMDB 与豆瓣辅源搜索影视条目，附带本地订阅状态与 Emby 影子库对齐集数。",
+			ReadOnly:    true,
+			Required:    []string{"query"},
+			Properties: map[string]hexToolProperty{
+				"query": {Type: "string", Description: "影视名称、TMDB ID 或豆瓣链接"},
+				"kind":  {Type: "string", Description: "可选：multi / movie / tv，默认 multi"},
+				"year":  {Type: "integer", Description: "可选：发行年份"},
+			},
+		},
+		{
+			Name:        "subscriptions_create",
+			Method:      http.MethodPost,
+			Path:        "/api/subscriptions",
+			Summary:     "按 TMDB 锚点创建 Cloud-First 资源订阅",
+			Description: "幂等创建（或复用）指定电影/剧集的自动追更订阅，自动与 Emby 影子库对账并按五级 Cloud-First 路由获取。",
+			ReadOnly:    false,
+			Required:    []string{"kind", "tmdb_id"},
+			Properties: map[string]hexToolProperty{
+				"kind":              {Type: "string", Description: "movie 或 tv"},
+				"tmdb_id":           {Type: "integer", Description: "TMDB 条目 ID"},
+				"selection_mode":    {Type: "string", Description: "可选：smart（默认）或 rule"},
+				"target_storage_id": {Type: "string", Description: "可选：目标云盘存储实例 ID"},
+				"upgrade_enabled":   {Type: "boolean", Description: "可选：是否允许无痛洗版（旧文件入延迟回收站），默认 true"},
+				"follow_future":     {Type: "boolean", Description: "可选：剧集是否追更未来播出集，默认 true"},
+			},
+		},
+		{
+			Name:        "subscriptions_search_now",
+			Method:      http.MethodPost,
+			Path:        "/api/subscriptions/{id}/search-now",
+			Summary:     "立即触发指定订阅的搜源与投递",
+			Description: "对指定订阅立刻执行固定分享追更、外部源搜索、智能等待/跟组匹配与投递/洗版评估。",
+			ReadOnly:    false,
+			Required:    []string{"id"},
+			Properties: map[string]hexToolProperty{
+				"id": {Type: "integer", Description: "订阅 ID"},
+			},
+		},
+		{
+			Name:        "downloaders_landing_health",
+			Method:      http.MethodGet,
+			Path:        "/api/downloaders/landing-health",
+			Summary:     "检查 PT 下载器路径映射与同盘硬链落点健康",
+			Description: "验证 downloader_path_mappings 宿主机可读性、与 staging_dir 同盘 st_dev 硬链状态及落点刹车状态。",
+			ReadOnly:    true,
+			Properties:  map[string]hexToolProperty{},
 		},
 	}
 }
@@ -461,6 +546,110 @@ func dispatchMCPToolCall(ctx context.Context, name string, args map[string]any) 
 			return nil, err
 		}
 		return gin.H{"message": fmt.Sprintf("STRM 任务 #%d 已触发", idx)}, nil
+
+	case "subscriptions_health":
+		svc, err := newSubscriptionServiceForRequest()
+		if err != nil {
+			return nil, err
+		}
+		return svc.PipelineHealth(), nil
+
+	case "subscriptions_list":
+		svc, err := newSubscriptionServiceForRequest()
+		if err != nil {
+			return nil, err
+		}
+		status, _ := args["status"].(string)
+		items, err := svc.ListSubscriptions(strings.TrimSpace(status))
+		if err != nil {
+			return nil, err
+		}
+		return gin.H{"subscriptions": items, "count": len(items)}, nil
+
+	case "subscriptions_detail":
+		id := intFromAny(args["id"], 0)
+		if id <= 0 {
+			return nil, fmt.Errorf("id 必须大于 0")
+		}
+		svc, err := newSubscriptionServiceForRequest()
+		if err != nil {
+			return nil, err
+		}
+		return svc.GetSubscriptionDetail(uint(id))
+
+	case "subscriptions_discover":
+		query, _ := args["query"].(string)
+		query = strings.TrimSpace(query)
+		if query == "" {
+			return nil, fmt.Errorf("query 不能为空")
+		}
+		kind, _ := args["kind"].(string)
+		year := intFromAny(args["year"], 0)
+		svc, err := newSubscriptionServiceForRequest()
+		if err != nil {
+			return nil, err
+		}
+		results, err := svc.Discover(ctx, query, strings.TrimSpace(kind), year)
+		if err != nil {
+			return nil, err
+		}
+		return gin.H{"results": results}, nil
+
+	case "subscriptions_create":
+		kind, _ := args["kind"].(string)
+		tmdbID := intFromAny(args["tmdb_id"], 0)
+		if (kind != "movie" && kind != "tv") || tmdbID <= 0 {
+			return nil, fmt.Errorf("必须提供有效的 kind(movie|tv) 与 tmdb_id")
+		}
+		mode, _ := args["selection_mode"].(string)
+		targetStorage, _ := args["target_storage_id"].(string)
+		upgrade := true
+		if v, ok := args["upgrade_enabled"].(bool); ok {
+			upgrade = v
+		}
+		var followPtr *bool
+		if v, ok := args["follow_future"].(bool); ok {
+			followPtr = &v
+		}
+		svc, err := newSubscriptionServiceForRequest()
+		if err != nil {
+			return nil, err
+		}
+		detail, reused, err := svc.CreateSubscription(ctx, subscription.CreateSubscriptionRequest{
+			Kind:            kind,
+			TMDBID:          tmdbID,
+			SelectionMode:   strings.TrimSpace(mode),
+			TargetStorageID: strings.TrimSpace(targetStorage),
+			UpgradeEnabled:  upgrade,
+			FollowFuture:    followPtr,
+			Origin:          "mcp",
+		})
+		if err != nil {
+			return nil, err
+		}
+		return gin.H{"subscription": detail, "reused": reused}, nil
+
+	case "subscriptions_search_now":
+		id := intFromAny(args["id"], 0)
+		if id <= 0 {
+			return nil, fmt.Errorf("id 必须大于 0")
+		}
+		svc, err := newSubscriptionServiceForRequest()
+		if err != nil {
+			return nil, err
+		}
+		return svc.SearchAndDispatchSubscription(ctx, uint(id), true)
+
+	case "downloaders_landing_health":
+		svc, err := newSubscriptionServiceForRequest()
+		if err != nil {
+			return nil, err
+		}
+		checks := svc.CheckDownloaderLandingHealth()
+		if checks == nil {
+			checks = []subscription.LandingCheckResult{}
+		}
+		return gin.H{"checks": checks}, nil
 
 	default:
 		return nil, fmt.Errorf("未知工具: %s", name)

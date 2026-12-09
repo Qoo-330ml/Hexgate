@@ -574,6 +574,23 @@ func (s *SubscriptionStore) ListRecentCandidates(db *gorm.DB, limit int) ([]Reso
 	return items, err
 }
 
+func (s *SubscriptionStore) ListWantedByStatus(db *gorm.DB, status string, limit int) ([]SubscriptionWantedItem, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	var items []SubscriptionWantedItem
+	err := db.Where("in_scope = ? AND status = ?", true, status).
+		Order("updated_at ASC, id ASC").Limit(limit).Find(&items).Error
+	return items, err
+}
+
+func (s *SubscriptionStore) ListUpgradeEnabledSubscriptions(db *gorm.DB) ([]Subscription, error) {
+	var subs []Subscription
+	err := db.Where("upgrade_enabled = ? AND status IN ?", true, []string{SubscriptionStatusActive, SubscriptionStatusCompleted}).
+		Order("last_activity_at DESC, id DESC").Find(&subs).Error
+	return subs, err
+}
+
 // ListDueSubscriptionIDs returns active subscription IDs having at least one in-scope
 // wanted/waiting/awaiting_subtitles item whose next_search_at is due.
 func (s *SubscriptionStore) ListDueSubscriptionIDs(db *gorm.DB, now time.Time, limit int) ([]uint, error) {

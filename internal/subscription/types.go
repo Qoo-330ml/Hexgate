@@ -211,6 +211,28 @@ type UpdateSubscriptionRequest struct {
 	DownloaderID       *string               `json:"downloader_id,omitempty"`
 }
 
+// WantedSelectionState persists smart-waiting countdowns, release predictions,
+// and in-flight upgrade replacement metadata inside SubscriptionWantedItem.SelectionStateJSON.
+type WantedSelectionState struct {
+	Phase                string                     `json:"phase,omitempty"` // "waiting" | "awaiting_subtitles" | "upgrading" | "ready"
+	AnchorAt             *time.Time                 `json:"anchor_at,omitempty"`
+	WaitUntil            *time.Time                 `json:"wait_until,omitempty"`
+	ExpectedImportAt     *time.Time                 `json:"expected_import_at,omitempty"`
+	Reason               string                     `json:"reason,omitempty"`
+	BestCandidateTitle   string                     `json:"best_candidate_title,omitempty"`
+	BestCandidateQuality string                     `json:"best_candidate_quality,omitempty"`
+	BestSeriesKey        string                     `json:"best_series_key,omitempty"`
+	Prediction           *matcher.ReleasePrediction `json:"prediction,omitempty"`
+
+	// Upgrade metadata: old cloud file is ONLY queued into PendingDeletion after new Cloud STRM succeeds.
+	UpgradePending       bool                     `json:"upgrade_pending,omitempty"`
+	UpgradeFromStorageID string                   `json:"upgrade_from_storage_id,omitempty"`
+	UpgradeFromFilePath  string                   `json:"upgrade_from_file_path,omitempty"`
+	UpgradeFromQuality   *matcher.QualitySnapshot `json:"upgrade_from_quality,omitempty"`
+	UpgradeTargetQuality *matcher.QualitySnapshot `json:"upgrade_target_quality,omitempty"`
+	PendingDeletionID    uint                     `json:"pending_deletion_id,omitempty"`
+}
+
 type WantedItemView struct {
 	ID                 uint                     `json:"id"`
 	SeasonNumber       int                      `json:"season_number"`
@@ -218,6 +240,7 @@ type WantedItemView struct {
 	InScope            bool                     `json:"in_scope"`
 	AirDate            string                   `json:"air_date,omitempty"`
 	Status             string                   `json:"status"`
+	SelectionState     *WantedSelectionState    `json:"selection_state,omitempty"`
 	NextSearchAt       *time.Time               `json:"next_search_at,omitempty"`
 	SearchAttempts     int                      `json:"search_attempts"`
 	CurrentQuality     *matcher.QualitySnapshot `json:"current_quality,omitempty"`
@@ -230,31 +253,33 @@ type WantedItemView struct {
 }
 
 type SubscriptionSummary struct {
-	ID                uint          `json:"id"`
-	MediaItemID       uint          `json:"media_item_id"`
-	Kind              string        `json:"kind"`
-	TMDBID            int           `json:"tmdb_id"`
-	Title             string        `json:"title"`
-	OriginalTitle     string        `json:"original_title,omitempty"`
-	Year              int           `json:"year"`
-	PosterPath        string        `json:"poster_path,omitempty"`
-	MediaStatus       string        `json:"media_status,omitempty"`
-	Status            string        `json:"status"`
-	SelectionMode     string        `json:"selection_mode"`
-	RuleSetID         *uint         `json:"rule_set_id,omitempty"`
-	RuleSetName       string        `json:"rule_set_name,omitempty"`
-	TargetStorageID   string        `json:"target_storage_id"`
-	PlaybackStorageID string        `json:"playback_storage_id,omitempty"`
-	DeliveryOrder     []string      `json:"delivery_order"`
-	UpgradeEnabled    bool          `json:"upgrade_enabled"`
-	FollowFuture      bool          `json:"follow_future"`
-	TotalUnits        int           `json:"total_units"`
-	FulfilledUnits    int           `json:"fulfilled_units"`
-	WaitingUnits      int           `json:"waiting_units"`
-	MissingUnits      int           `json:"missing_units"`
-	PendingHints      []EpisodeHint `json:"pending_hints,omitempty"`
-	LastActivityAt    time.Time     `json:"last_activity_at"`
-	CreatedAt         time.Time     `json:"created_at"`
+	ID                   uint          `json:"id"`
+	MediaItemID          uint          `json:"media_item_id"`
+	Kind                 string        `json:"kind"`
+	TMDBID               int           `json:"tmdb_id"`
+	Title                string        `json:"title"`
+	OriginalTitle        string        `json:"original_title,omitempty"`
+	Year                 int           `json:"year"`
+	PosterPath           string        `json:"poster_path,omitempty"`
+	MediaStatus          string        `json:"media_status,omitempty"`
+	Status               string        `json:"status"`
+	SelectionMode        string        `json:"selection_mode"`
+	RuleSetID            *uint         `json:"rule_set_id,omitempty"`
+	RuleSetName          string        `json:"rule_set_name,omitempty"`
+	TargetStorageID      string        `json:"target_storage_id"`
+	PlaybackStorageID    string        `json:"playback_storage_id,omitempty"`
+	DeliveryOrder        []string      `json:"delivery_order"`
+	UpgradeEnabled       bool          `json:"upgrade_enabled"`
+	FollowFuture         bool          `json:"follow_future"`
+	TotalUnits           int           `json:"total_units"`
+	FulfilledUnits       int           `json:"fulfilled_units"`
+	WaitingUnits         int           `json:"waiting_units"`
+	MissingUnits         int           `json:"missing_units"`
+	UpgradingUnits       int           `json:"upgrading_units,omitempty"`
+	NextExpectedImportAt *time.Time    `json:"next_expected_import_at,omitempty"`
+	PendingHints         []EpisodeHint `json:"pending_hints,omitempty"`
+	LastActivityAt       time.Time     `json:"last_activity_at"`
+	CreatedAt            time.Time     `json:"created_at"`
 }
 
 type SubscriptionDetail struct {

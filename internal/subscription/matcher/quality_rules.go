@@ -84,6 +84,11 @@ func ParseCandidate(cand CandidateInput) ParsedCandidate {
 	audioLangs := extractAudioLangs(p.AudioLanguages, combined)
 	platforms := extractPlatforms(combined)
 
+	releaseGroup := strings.TrimSpace(p.ReleaseGroup)
+	if releaseGroup == "" {
+		releaseGroup = extractReleaseGroupFallback(cand.Title)
+	}
+
 	return ParsedCandidate{
 		TitleSegments:     extractTitleSegments(cand.Title, cand.Subtitle),
 		Year:              year,
@@ -100,7 +105,7 @@ func ParseCandidate(cand CandidateInput) ParsedCandidate {
 		SubtitleLanguages: subLangs,
 		AudioLanguages:    audioLangs,
 		Platforms:         platforms,
-		ReleaseGroup:      strings.TrimSpace(p.ReleaseGroup),
+		ReleaseGroup:      releaseGroup,
 	}
 }
 
@@ -307,6 +312,63 @@ func EvaluateRuleSet(cand CandidateInput, parsed ParsedCandidate, spec RuleSetSp
 		QualityScore: qScore,
 		SourceBonus:  srcBonus,
 	}
+}
+
+// IsRuleUpgrade checks whether incoming strictly upgrades current along the configured upgrade ladder
+// (default ["resolution", "source"], optionally "hdr", "video_codec"), using HDR implication expansion
+// so DV/HDR10+ never causes pointless churn against HDR10.
+func IsRuleUpgrade(incoming, current QualitySnapshot, spec RuleSetSpec, ladder []string) bool {
+	if current.Version <= 0 {
+		return false
+	}
+	if len(ladder) == 0 {
+		ladder = []string{"resolution", "source"}
+	}
+	for _, rawDim := range ladder {
+		dim := strings.ToLower(strings.TrimSpace(rawDim))
+		switch dim {
+		case "resolution":
+			inc := dimRank(incoming.Resolution, spec.Resolutions, ResolutionRank[strings.ToLower(incoming.Resolution)])
+			cur := dimRank(current.Resolution, spec.Resolutions, ResolutionRank[strings.ToLower(current.Resolution)])
+			if inc != cur {
+				return inc > cur
+			}
+		case "source", "source_tier":
+			inc := dimRank(incoming.SourceTier, spec.SourceTiers, SourceTierRank[strings.ToLower(incoming.SourceTier)])
+			cur := dimRank(current.SourceTier, spec.SourceTiers, SourceTierRank[strings.ToLower(current.SourceTier)])
+			if inc != cur {
+				return inc > cur
+			}
+		case "hdr":
+			inc := hdrRankScore(incoming.HDR, spec.HDRAllowed)
+			cur := hdrRankScore(current.HDR, spec.HDRAllowed)
+			if inc != cur {
+				return inc > cur
+			}
+		case "video_codec", "codec":
+			inc := dimRank(incoming.VideoCodec, spec.VideoCodecs, codecRank(strings.ToLower(incoming.VideoCodec)))
+			cur := dimRank(current.VideoCodec, spec.VideoCodecs, codecRank(strings.ToLower(current.VideoCodec)))
+			if inc != cur {
+				return inc > cur
+			}
+		}
+	}
+	return false
+}
+
+func dimRank(val string, preferred []string, fallback int) int {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0
+	}
+	if len(preferred) > 0 {
+		for i, p := range preferred {
+			if strings.EqualFold(strings.TrimSpace(p), val) {
+				return (len(preferred) - i) * 10
+			}
+		}
+	}
+	return fallback
 }
 
 func hdrRankScore(tags []string, allowed []string) float64 {
@@ -559,6 +621,46 @@ func extractPlatforms(combined string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+var (
+	trailingGroupRE = regexp.MustCompile(`-([A-Za-z][A-Za-z0-9@._]{1,24})$`)
+	leadingFansubRE = regexp.MustCompile(`^\[([^\[\]]{2,24})\]`)
+	nonGroupTokens  = map[string]bool{
+		"dl": true, "ray": true, "hd": true, "ma": true, "rip": true,
+		"264": true, "265": true, "hevc": true, "avc": true, "hdr": true,
+		"hdr10": true, "dv": true, "dovi": true, "sdr": true, "remux": true,
+		"web": true, "hdtv": true, "aac": true, "ddp": true, "atmos": true,
+		"dts": true, "flac": true, "10bit": true, "8bit": true, "chs": true, "cht": true,
+	}
+)
+
+func extractReleaseGroupFallback(title string) string {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return ""
+	}
+	// Strip common video file extension if present.
+	lower := strings.ToLower(t)
+	for _, ext := range []string{".mkv", ".mp4", ".ts", ".m2ts", ".avi", ".mov", ".iso"} {
+		if strings.HasSuffix(lower, ext) {
+			t = strings.TrimSpace(t[:len(t)-len(ext)])
+			break
+		}
+	}
+	if m := trailingGroupRE.FindStringSubmatch(t); len(m) == 2 {
+		g := strings.TrimSpace(m[1])
+		if !nonGroupTokens[strings.ToLower(g)] {
+			return g
+		}
+	}
+	if m := leadingFansubRE.FindStringSubmatch(t); len(m) == 2 {
+		g := strings.TrimSpace(m[1])
+		if g != "" && !nonGroupTokens[strings.ToLower(g)] {
+			return g
+		}
+	}
+	return ""
 }
 
 func containsStr(slice []string, target string) bool {

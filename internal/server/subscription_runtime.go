@@ -701,6 +701,80 @@ func (b *serverDeliveryBackend) UploadStagedDir(ctx context.Context, req subscri
 	return outcome, nil
 }
 
+// CheckMediaPipelineJob verifies the durable MediaPipelineJob state and collects organized cloud paths.
+func (b *serverDeliveryBackend) CheckMediaPipelineJob(_ context.Context, jobID uint) (subscription.PipelineJobState, error) {
+	if store == nil {
+		return subscription.PipelineJobState{}, fmt.Errorf("数据库未初始化")
+	}
+	job, err := store.GetMediaPipelineJob(jobID)
+	if err != nil {
+		return subscription.PipelineJobState{}, err
+	}
+	st := subscription.PipelineJobState{
+		Status:       job.Status,
+		Stage:        job.Stage,
+		ErrorMessage: job.ErrorMessage,
+	}
+	if records, rErr := store.ListSuccessfulOrganizerRecordsByPipeline(jobID); rErr == nil {
+		for _, rec := range records {
+			p := strings.TrimSpace(rec.CurrentPath)
+			if p == "" {
+				p = strings.TrimSpace(rec.TargetPath)
+			}
+			if p != "" {
+				st.OrganizedPaths = append(st.OrganizedPaths, p)
+			}
+		}
+	}
+	return st, nil
+}
+
+// EnqueueUpgradeDeletion safely places a superseded cloud file into Hexgate's PendingDeletion
+// delayed recycle bin instead of immediately deleting it from cloud storage.
+func (b *serverDeliveryBackend) EnqueueUpgradeDeletion(ctx context.Context, req subscription.UpgradeDeletionRequest) (uint, error) {
+	if store == nil {
+		return 0, fmt.Errorf("数据库未初始化")
+	}
+	remotePath := strings.TrimSpace(req.RemotePath)
+	if remotePath == "" {
+		return 0, fmt.Errorf("旧云端文件路径为空")
+	}
+	driverName := strings.TrimSpace(req.StorageID)
+	var fileID string
+	var sizeBytes int64
+
+	if drv, resolvedName, err := b.resolveStorageDriver(req.StorageID); err == nil {
+		if resolvedName != "" {
+			driverName = resolvedName
+		}
+		if statter, ok := drv.(interface {
+			StatByPath(ctx context.Context, cleanPath string) (*vfs.Entry, error)
+		}); ok {
+			if entry, sErr := statter.StatByPath(vfs.WithBackgroundPriority(ctx), remotePath); sErr == nil && entry != nil {
+				fileID = strings.TrimSpace(entry.ID)
+				sizeBytes = entry.Size
+			}
+		}
+	}
+
+	item, err := enqueuePendingRemoteDeletion(
+		ctx,
+		b.cfg,
+		"subscription_upgrade",
+		driverName,
+		fileID,
+		remotePath,
+		"",
+		sizeBytes,
+		strings.TrimSpace(req.Reason),
+	)
+	if err != nil {
+		return 0, err
+	}
+	store.LogSystem("info", "subscription", fmt.Sprintf("无痛洗版旧文件已进入延迟回收站 #%d：%s（%s）", item.ID, remotePath, req.Reason))
+	return item.ID, nil
+}
+
 func ensureRemoteDirPath(ctx context.Context, drv vfs.Driver, cleanPath string) (*vfs.Entry, error) {
 	cleanPath = "/" + strings.Trim(strings.TrimSpace(cleanPath), "/")
 	if entry, err := drv.StatByPath(ctx, cleanPath); err == nil && entry != nil {
@@ -819,9 +893,22 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 				lastOfflineChk = now
 				_, _, _ = svc.PollCloudOfflineAttempts(ctx)
 			}
+			if orgRep, oErr := svc.PollOrganizingWanted(ctx); oErr == nil && orgRep != nil && (orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 || orgRep.Reverted > 0) {
+				if orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 {
+					store.LogSystem("success", "subscription", fmt.Sprintf("订阅入库验证完成：新入库 %d 单元，无痛洗版回收旧文件 %d 个（已入延迟回收站）",
+						orgRep.Fulfilled, orgRep.UpgradesRecycled))
+				}
+				if orgRep.Reverted > 0 {
+					store.LogSystem("warn", "subscription", fmt.Sprintf("订阅整理回退 %d 单元（洗版失败已无损保留原版本）", orgRep.Reverted))
+				}
+			}
 			if ptRep, ptErr := svc.PollPTAttempts(ctx); ptErr == nil && ptRep != nil && (ptRep.StagedUploaded > 0 || ptRep.TrialPromoted > 0 || ptRep.LandingBraked > 0) {
-				store.LogSystem("info", "subscription", fmt.Sprintf("PT 队列巡检：入云 %d、试用晋升 %d、落点刹车 %d、保种清理 %d",
-					ptRep.StagedUploaded, ptRep.TrialPromoted, ptRep.LandingBraked, ptRep.SeedCleaned))
+				if ptRep.LandingBraked > 0 {
+					store.LogSystem("error", "subscription", fmt.Sprintf("PT 下载落点刹车触发（%d 处挂载不可见），已暂停自动换源以保护流量", ptRep.LandingBraked))
+				} else {
+					store.LogSystem("info", "subscription", fmt.Sprintf("PT 队列巡检：入云 %d、试用晋升 %d、保种清理 %d",
+						ptRep.StagedUploaded, ptRep.TrialPromoted, ptRep.SeedCleaned))
+				}
 			}
 			if now.Sub(lastFeedPoll) >= feedEvery {
 				lastFeedPoll = now

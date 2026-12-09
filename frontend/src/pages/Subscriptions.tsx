@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Brain,
   CheckCircle2,
+  Clock,
   Film,
   FlaskConical,
   Link2,
@@ -11,6 +13,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldAlert,
   SlidersHorizontal,
@@ -57,6 +60,19 @@ const DELIVERY_LABELS: Record<string, string> = {
 }
 
 const TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w342"
+
+function formatCountdown(iso?: string) {
+  if (!iso) return ""
+  const target = new Date(iso).getTime()
+  if (Number.isNaN(target)) return ""
+  const diffMin = Math.round((target - Date.now()) / 60000)
+  const clock = new Date(target).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+  if (diffMin <= 0) return `即将触发 (${clock})`
+  if (diffMin < 60) return `约 ${diffMin} 分钟后 (${clock})`
+  const h = Math.floor(diffMin / 60)
+  const m = diffMin % 60
+  return `约 ${h}h${m > 0 ? `${m}m` : ""} 后 (${clock})`
+}
 
 function statusBadge(status: string) {
   switch (status) {
@@ -110,6 +126,8 @@ export default function SubscriptionsPage() {
   const [newShareURL, setNewShareURL] = useState("")
   const [newShareCode, setNewShareCode] = useState("")
   const [grabbingWantedId, setGrabbingWantedId] = useState<number>(0)
+  const [reselectingWantedId, setReselectingWantedId] = useState<number>(0)
+  const [restoringDeletionId, setRestoringDeletionId] = useState<number>(0)
 
   // Discover search state
   const [searchQuery, setSearchQuery] = useState("")
@@ -557,6 +575,65 @@ export default function SubscriptionsPage() {
     }
   }
 
+  const handleReselectWanted = async (subId: number, wantedId: number) => {
+    setReselectingWantedId(wantedId)
+    try {
+      const res = await apiFetch(`/api/subscriptions/${subId}/wanted/${wantedId}/reselect`, { method: "POST" })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "重选失败")
+      notify("success", "已拉黑旧候选并重置工单为待选状态")
+      if (data.subscription) setDetail(data.subscription)
+      await loadBase()
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    } finally {
+      setReselectingWantedId(0)
+    }
+  }
+
+  const handleToggleUpgrade = async (sub: SubscriptionDetail, enabled: boolean) => {
+    try {
+      const res = await apiFetch(`/api/subscriptions/${sub.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ upgrade_enabled: enabled }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "更新洗版策略失败")
+      notify("success", enabled ? "已开启无痛洗版（旧文件进延迟回收站）" : "已关闭自动洗版")
+      if (data.subscription) setDetail(data.subscription)
+      await loadBase()
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    }
+  }
+
+  const handleRestoreUpgradeDeletion = async (deletionId: number) => {
+    setRestoringDeletionId(deletionId)
+    try {
+      const res = await apiFetch(`/api/deletions/pending/${deletionId}/restore`, { method: "POST" })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "恢复失败")
+      notify("success", `已从延迟回收站恢复旧云端文件 (#${deletionId})，取消自动清理`)
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    } finally {
+      setRestoringDeletionId(0)
+    }
+  }
+
+  const waitingOrUpgradingItems = useMemo(() => {
+    if (!detail) return []
+    return detail.wanted_items.filter(
+      w =>
+        w.in_scope &&
+        (w.status === "waiting" ||
+          w.status === "awaiting_subtitles" ||
+          w.selection_state?.upgrade_pending ||
+          Boolean(w.selection_state?.pending_deletion_id))
+    )
+  }, [detail])
+
   const groupedWanted = useMemo(() => {
     if (!detail) return []
     const map = new Map<number, typeof detail.wanted_items>()
@@ -841,6 +918,18 @@ export default function SubscriptionsPage() {
                         <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
                           云盘：{sub.target_storage_id || "未指定"} · {sub.fulfilled_units}/{sub.total_units} 已入库
                         </p>
+                        {sub.waiting_units > 0 && sub.next_expected_import_at && (
+                          <p className="mt-1 flex items-center gap-1 text-[11px] font-medium text-sky-600 dark:text-sky-400">
+                            <Clock className="h-3 w-3 shrink-0" />
+                            <span className="truncate">预计入库：{formatCountdown(sub.next_expected_import_at)}</span>
+                          </p>
+                        )}
+                        {sub.upgrading_units ? (
+                          <p className="mt-1 flex items-center gap-1 text-[11px] font-medium text-violet-600 dark:text-violet-400">
+                            <ArrowUpCircle className="h-3 w-3 shrink-0" />
+                            <span>正在无痛洗版 {sub.upgrading_units} 单元</span>
+                          </p>
+                        ) : null}
                         {sub.pending_hints && sub.pending_hints.length > 0 && (
                           <p className="mt-1 text-[11px] font-medium text-amber-600 dark:text-amber-400">
                             检测到超集证据（建议扩展至 {sub.pending_hints[0].suggested} 集）
@@ -1050,10 +1139,17 @@ export default function SubscriptionsPage() {
         ) : (
           <div className="space-y-5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {statusBadge(detail.status)}
                 <Badge variant="outline">{detail.selection_mode === "smart" ? "智能模式" : detail.rule_set_name || "规则组"}</Badge>
                 {detail.follow_future && <Badge variant="teal">追新开启</Badge>}
+                <label className="flex items-center gap-1.5 rounded border border-border px-2 py-0.5 text-[11px]">
+                  <Switch
+                    checked={detail.upgrade_enabled}
+                    onCheckedChange={v => void handleToggleUpgrade(detail, v)}
+                  />
+                  <span>无痛洗版</span>
+                </label>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <Button
@@ -1164,6 +1260,88 @@ export default function SubscriptionsPage() {
               </div>
             )}
 
+            {/* Smart Waiting Release Predictions & Painless Upgrade Status */}
+            {waitingOrUpgradingItems.length > 0 && (
+              <div className="space-y-2 rounded-md border border-sky-500/30 bg-sky-500/5 p-3">
+                <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                  <Clock className="h-3.5 w-3.5 text-sky-500" />
+                  智能等待预测与洗版状态（{waitingOrUpgradingItems.length}）
+                </div>
+                <div className="space-y-2">
+                  {waitingOrUpgradingItems.map(w => {
+                    const sel = w.selection_state
+                    const label =
+                      detail.kind === "movie"
+                        ? "电影正片"
+                        : `S${String(w.season_number).padStart(2, "0")}E${String(w.episode_number).padStart(2, "0")}`
+                    return (
+                      <div key={w.id} className="rounded border border-border/70 bg-background/80 p-2.5 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-medium text-foreground">{label}</span>
+                            {w.status === "awaiting_subtitles" && <Badge variant="outline" className="text-[10px] border-amber-500/40 text-amber-600">防生肉等字幕</Badge>}
+                            {w.status === "waiting" && <Badge variant="outline" className="text-[10px] border-sky-500/40 text-sky-600">智能等待最优源</Badge>}
+                            {sel?.upgrade_pending && <Badge variant="outline" className="text-[10px] border-violet-500/40 text-violet-600">无痛洗版中</Badge>}
+                            {sel?.pending_deletion_id ? (
+                              <Badge variant="outline" className="text-[10px] border-emerald-500/40 text-emerald-600">
+                                旧文件已入回收站 #{sel.pending_deletion_id}
+                              </Badge>
+                            ) : null}
+                            {sel?.prediction && (
+                              <Badge variant="default" className="text-[10px]">
+                                历史准时 {sel.prediction.on_time_samples}/{sel.prediction.mature_samples}
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1">
+                            {(w.status === "waiting" || w.status === "awaiting_subtitles") && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-6 px-2 text-[11px]"
+                                disabled={grabbingWantedId === w.id}
+                                onClick={() => void handleGrabWantedNow(detail.id, w.id)}
+                              >
+                                <Zap className="mr-1 h-3 w-3" />
+                                跳过等待
+                              </Button>
+                            )}
+                            {sel?.pending_deletion_id ? (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-6 px-2 text-[11px]"
+                                disabled={restoringDeletionId === sel.pending_deletion_id}
+                                onClick={() => void handleRestoreUpgradeDeletion(sel.pending_deletion_id!)}
+                              >
+                                <RotateCcw className="mr-1 h-3 w-3" />
+                                恢复旧文件
+                              </Button>
+                            ) : null}
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-6 px-2 text-[11px]"
+                              disabled={reselectingWantedId === w.id}
+                              onClick={() => void handleReselectWanted(detail.id, w.id)}
+                            >
+                              重选
+                            </Button>
+                          </div>
+                        </div>
+                        {sel?.reason && <p className="text-[11px] text-muted-foreground">{sel.reason}</p>}
+                        <div className="flex flex-wrap gap-3 text-[10px] text-muted-foreground">
+                          {sel?.wait_until && <span>等待截止：{formatCountdown(sel.wait_until)}</span>}
+                          {sel?.expected_import_at && <span>预计入库：{formatCountdown(sel.expected_import_at)}</span>}
+                          {w.locked_series_key && <span>同季跟组：{w.locked_series_key}</span>}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+
             {/* Episode Gap Matrix */}
             <div className="space-y-3">
               <div className="flex items-center justify-between">
@@ -1180,13 +1358,16 @@ export default function SubscriptionsPage() {
                   <div className="flex flex-wrap gap-1.5">
                     {items.map(w => {
                       const canGrab = w.in_scope && (w.status === "wanted" || w.status === "waiting" || w.status === "awaiting_subtitles")
+                      const qualLabel = w.current_quality?.resolution ? ` · ${w.current_quality.resolution}` : ""
+                      const waitTip = w.selection_state?.reason ? ` · ${w.selection_state.reason}` : ""
+                      const groupTip = w.locked_series_key ? ` · 跟组:${w.locked_series_key}` : ""
                       return (
                         <button
                           key={w.id}
                           type="button"
                           disabled={!canGrab || grabbingWantedId === w.id}
                           onClick={() => canGrab && void handleGrabWantedNow(detail.id, w.id)}
-                          title={`${detail.kind === "movie" ? "正片" : `S${String(w.season_number).padStart(2, "0")}E${String(w.episode_number).padStart(2, "0")}`} · ${w.status}${w.emby_synced ? " (Emby 对齐)" : ""}${w.air_date ? ` · ${w.air_date}` : ""}${canGrab ? " · 点击立即抓取" : ""}`}
+                          title={`${detail.kind === "movie" ? "正片" : `S${String(w.season_number).padStart(2, "0")}E${String(w.episode_number).padStart(2, "0")}`} · ${w.status}${qualLabel}${w.emby_synced ? " (Emby 对齐)" : ""}${w.air_date ? ` · ${w.air_date}` : ""}${groupTip}${waitTip}${canGrab ? " · 点击立即抓取" : ""}`}
                           className={`rounded border px-2 py-1 text-[11px] font-medium transition-opacity ${wantedCellClass(w.status, w.in_scope)} ${canGrab ? "cursor-pointer hover:opacity-80" : "cursor-default"}`}
                         >
                           {grabbingWantedId === w.id ? "..." : detail.kind === "movie" ? "正片" : `E${String(w.episode_number).padStart(2, "0")}`}

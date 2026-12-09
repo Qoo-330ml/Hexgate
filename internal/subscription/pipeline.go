@@ -277,13 +277,16 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 
 	// Reload pending wanted items after L1.
 	pending, err := s.pendingWantedItems(sub.ID)
-	if err != nil || len(pending) == 0 {
-		s.recomputeStatusNow(sub, media, seasons)
+	if err != nil {
 		return report, err
+	}
+	if len(pending) == 0 && !sub.UpgradeEnabled {
+		s.recomputeStatusNow(sub, media, seasons)
+		return report, nil
 	}
 
 	// Step 2: Active search across enabled source plugins bound to this subscription.
-	if s.sources != nil {
+	if s.sources != nil && (len(pending) > 0 || (force && sub.UpgradeEnabled)) {
 		sourcesToQuery := s.selectSourcesForSubscription(sub)
 		queries := buildSearchQueries(media, pending)
 		for _, src := range sourcesToQuery {
@@ -326,15 +329,25 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 	if err != nil {
 		return report, err
 	}
-	matched, dispatched, methods, warns := s.evaluateAndDispatchCandidates(ctx, sub, media, seasons, pending, candidates)
-	report.MatchedItems = matched
-	report.DispatchedUnits += dispatched
-	for _, m := range methods {
-		report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+	if len(pending) > 0 {
+		matched, dispatched, methods, warns := s.evaluateAndDispatchCandidates(ctx, sub, media, seasons, pending, candidates, false)
+		report.MatchedItems = matched
+		report.DispatchedUnits += dispatched
+		for _, m := range methods {
+			report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+		}
+		report.Warnings = append(report.Warnings, warns...)
 	}
-	report.Warnings = append(report.Warnings, warns...)
+	if sub.UpgradeEnabled {
+		upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidates(ctx, sub, media, seasons, candidates)
+		report.DispatchedUnits += upDispatched
+		for _, m := range upMethods {
+			report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+		}
+		report.Warnings = append(report.Warnings, upWarns...)
+	}
 
-	// Step 4: Back off remaining still-wanted items and log folded search summary.
+	// Step 4: Back off remaining still-wanted items (respecting shorter smart-waiting deadlines) and log folded search summary.
 	stillPending, _ := s.pendingWantedItems(sub.ID)
 	if len(stillPending) > 0 {
 		now := s.now()
@@ -348,6 +361,10 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 				AirDate:       stillPending[i].AirDate,
 			}, s.movieGraceDays()); sched != nil && sched.After(next) {
 				next = *sched
+			}
+			// If unit is smart-waiting with a nearer wait_until deadline, wake right at wait_until.
+			if sel := decodeSelectionState(stillPending[i].SelectionStateJSON); sel != nil && sel.WaitUntil != nil && sel.WaitUntil.After(now) && sel.WaitUntil.Before(next) {
+				next = sel.WaitUntil.UTC()
 			}
 			stillPending[i].NextSearchAt = &next
 		}
@@ -420,7 +437,7 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 		candidates, _ = s.store.Subscriptions.ListRecentCandidates(s.store.DB, 200)
 	}
 
-	matched, dispatched, methods, warns := s.evaluateAndDispatchCandidates(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates)
+	matched, dispatched, methods, warns := s.evaluateAndDispatchCandidates(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates, true)
 	s.recomputeStatusNow(sub, media, seasons)
 	return &SearchDispatchReport{
 		SubscriptionID:  sub.ID,
@@ -790,27 +807,54 @@ func (s *Service) PollCloudOfflineAttempts(ctx context.Context) (completed int, 
 
 func (s *Service) runPassiveMatchForCandidates(ctx context.Context, candidates []database.ResourceCandidate) (int, []string) {
 	subs, err := s.store.Subscriptions.ListSubscriptions(s.store.DB, database.SubscriptionStatusActive)
-	if err != nil || len(subs) == 0 {
+	if err != nil {
 		return 0, nil
 	}
+	seenSub := make(map[uint]bool, len(subs))
 	totalDispatched := 0
 	var warnings []string
 	for i := range subs {
 		sub := &subs[i]
-		pending, pErr := s.pendingWantedItems(sub.ID)
-		if pErr != nil || len(pending) == 0 {
-			continue
-		}
+		seenSub[sub.ID] = true
 		media, mErr := s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
 		if mErr != nil {
 			continue
 		}
 		seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, media.ID)
-		_, dispatched, _, warns := s.evaluateAndDispatchCandidates(ctx, sub, media, seasons, pending, candidates)
+		dispatched := 0
+		if pending, pErr := s.pendingWantedItems(sub.ID); pErr == nil && len(pending) > 0 {
+			_, d, _, warns := s.evaluateAndDispatchCandidates(ctx, sub, media, seasons, pending, candidates, false)
+			dispatched += d
+			warnings = append(warnings, warns...)
+		}
+		if sub.UpgradeEnabled {
+			d, _, warns := s.evaluateUpgradeCandidates(ctx, sub, media, seasons, candidates)
+			dispatched += d
+			warnings = append(warnings, warns...)
+		}
 		totalDispatched += dispatched
-		warnings = append(warnings, warns...)
 		if dispatched > 0 {
 			s.recomputeStatusNow(sub, media, seasons)
+		}
+	}
+	// Also inspect completed subscriptions that have upgrade_enabled=true so high-spec releases upgrade seamlessly.
+	if upSubs, uErr := s.store.Subscriptions.ListUpgradeEnabledSubscriptions(s.store.DB); uErr == nil {
+		for i := range upSubs {
+			sub := &upSubs[i]
+			if seenSub[sub.ID] {
+				continue
+			}
+			media, mErr := s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
+			if mErr != nil {
+				continue
+			}
+			seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, media.ID)
+			d, _, warns := s.evaluateUpgradeCandidates(ctx, sub, media, seasons, candidates)
+			totalDispatched += d
+			warnings = append(warnings, warns...)
+			if d > 0 {
+				s.recomputeStatusNow(sub, media, seasons)
+			}
 		}
 	}
 	return totalDispatched, warnings
@@ -833,6 +877,7 @@ func (s *Service) evaluateAndDispatchCandidates(
 	seasons []database.MediaSeason,
 	pending []database.SubscriptionWantedItem,
 	candidates []database.ResourceCandidate,
+	forceImmediate bool,
 ) (matchedCount int, dispatchedUnits int, usedMethods []string, warnings []string) {
 	if len(pending) == 0 || len(candidates) == 0 {
 		return 0, 0, nil, nil
@@ -844,6 +889,18 @@ func (s *Service) evaluateAndDispatchCandidates(
 	storageProvider := ""
 	if s.delivery != nil && storageID != "" {
 		storageProvider = s.delivery.StorageProvider(storageID)
+	}
+
+	allWanted, _ := s.store.Subscriptions.ListWantedBySubscription(s.store.DB, sub.ID, true)
+	importLead := estimateImportLeadTime(allWanted)
+	lockedBySeason := map[int]string{}
+	historyBySeason := map[int][]matcher.ReleaseFact{}
+	if media.Kind == "tv" {
+		for _, w := range pending {
+			if _, ok := lockedBySeason[w.SeasonNumber]; !ok {
+				lockedBySeason[w.SeasonNumber] = seasonLockedSeriesKey(allWanted, w.SeasonNumber)
+			}
+		}
 	}
 
 	var spec *matcher.RuleSetSpec
@@ -862,6 +919,7 @@ func (s *Service) evaluateAndDispatchCandidates(
 	}
 
 	scored := make([]scoredCandidate, 0, 16)
+	rawTitleByUnit := map[uint]string{}
 	for _, cand := range candidates {
 		blacklisted, _ := s.store.Subscriptions.IsCandidateBlacklisted(s.store.DB, sub.ID, cand.Fingerprint)
 		if blacklisted {
@@ -907,13 +965,24 @@ func (s *Service) evaluateAndDispatchCandidates(
 				continue
 			}
 			if !matcher.Watchable(ident, parsed, smartPolicy.WatchableLanguages) {
-				// Avoid grabbing raw foreign releases prematurely; wait for watchable subtitles.
+				// Avoid grabbing raw foreign releases prematurely; remember raw sighting to enter awaiting_subtitles.
+				for _, u := range units {
+					if rawTitleByUnit[u.ID] == "" {
+						rawTitleByUnit[u.ID] = cand.Title
+					}
+				}
 				continue
 			}
 			resRank, srcRank, _ := matcher.QualityVector(parsed.Resolution, parsed.SourceTier)
+			score := float64(resRank*100 + srcRank*10)
+			if media.Kind == "tv" && len(units) > 0 {
+				if locked := lockedBySeason[units[0].SeasonNumber]; locked != "" && matcher.SeriesKey(parsed) == locked {
+					score += 12 // Stick to the same release group within a season.
+				}
+			}
 			verdict = matcher.RuleVerdict{
 				Accepted: true,
-				Score:    float64(resRank*100 + srcRank*10),
+				Score:    score,
 			}
 		}
 
@@ -934,11 +1003,7 @@ func (s *Service) evaluateAndDispatchCandidates(
 		})
 	}
 
-	if len(scored) == 0 {
-		return matchedCount, 0, nil, warnings
-	}
-
-	// Sort by Cloud-First tier priority first, then higher quality score, then more units covered.
+	// Sort by Cloud-First tier priority first, then higher quality score (with series-group bonus), then more units covered.
 	sort.Slice(scored, func(i, j int) bool {
 		if scored[i].tierRank != scored[j].tierRank {
 			return scored[i].tierRank < scored[j].tierRank
@@ -952,14 +1017,96 @@ func (s *Service) evaluateAndDispatchCandidates(
 		return scored[i].cand.ID > scored[j].cand.ID
 	})
 
+	// Smart-mode per-unit waiting & anti-raw subtitle decision (MovieClaw smart_waiting + PredictRelease).
+	remainingByID := make(map[uint]database.SubscriptionWantedItem, len(pending))
+	now := s.now()
+	if spec == nil {
+		// Pre-index best watchable candidate per unit.
+		bestByUnit := map[uint]*scoredCandidate{}
+		for i := range scored {
+			for _, u := range scored[i].matchedUnits {
+				if _, exists := bestByUnit[u.ID]; !exists {
+					bestByUnit[u.ID] = &scored[i]
+				}
+			}
+		}
+		// Load broader historical candidate pool lazily if TV smart waiting needs PredictRelease.
+		var historyPool []database.ResourceCandidate
+		historyLoaded := false
+		for _, w := range pending {
+			best := bestByUnit[w.ID]
+			rawTitle := rawTitleByUnit[w.ID]
+			if best == nil && rawTitle == "" {
+				continue
+			}
+			var facts []matcher.ReleaseFact
+			if media.Kind == "tv" && best != nil && !forceImmediate {
+				if cached, ok := historyBySeason[w.SeasonNumber]; ok {
+					facts = cached
+				} else {
+					if !historyLoaded {
+						historyPool, _ = s.store.Subscriptions.ListRecentCandidates(s.store.DB, 500)
+						historyLoaded = true
+					}
+					facts = collectReleaseFacts(ident, w.SeasonNumber, historyPool)
+					historyBySeason[w.SeasonNumber] = facts
+				}
+			}
+			decision := evaluateSmartWaitDecision(
+				media.Kind,
+				w,
+				best,
+				rawTitle,
+				smartPolicy,
+				facts,
+				lockedBySeason[w.SeasonNumber],
+				importLead,
+				now,
+				forceImmediate,
+			)
+			if decision.Action == database.WantedStatusWaiting || decision.Action == database.WantedStatusAwaitingSubtitles {
+				nextCheck := now.Add(30 * time.Minute)
+				if decision.State != nil && decision.State.WaitUntil != nil && decision.State.WaitUntil.Before(nextCheck) {
+					nextCheck = decision.State.WaitUntil.UTC()
+				}
+				_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(map[string]any{
+					"status":               decision.Action,
+					"selection_state_json": encodeSelectionState(decision.State),
+					"next_search_at":       &nextCheck,
+					"updated_at":           now,
+				}).Error
+				eventType := "smart_waiting"
+				if decision.Action == database.WantedStatusAwaitingSubtitles {
+					eventType = "awaiting_subtitles"
+				}
+				if decision.State != nil && decision.State.Reason != "" {
+					_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+						SubscriptionID: sub.ID,
+						WantedItemID:   &w.ID,
+						EventType:      eventType,
+						DedupeKey:      fmt.Sprintf("%s:%d:%d", eventType, sub.ID, w.ID),
+						Summary:        fmt.Sprintf("%s %s", formatUnitLabel(&w), decision.State.Reason),
+					})
+				}
+				continue
+			}
+			if best != nil {
+				remainingByID[w.ID] = w
+			}
+		}
+	} else {
+		for _, w := range pending {
+			remainingByID[w.ID] = w
+		}
+	}
+
+	if len(scored) == 0 || len(remainingByID) == 0 {
+		return matchedCount, 0, nil, warnings
+	}
+
 	// Twin movie guard: if movie has no external ID match, check on-demand identity twins before auto-dispatch.
 	twinChecked := false
 	hasTwins := false
-
-	remainingByID := make(map[uint]database.SubscriptionWantedItem, len(pending))
-	for _, w := range pending {
-		remainingByID[w.ID] = w
-	}
 
 	for _, sc := range scored {
 		if len(remainingByID) == 0 {
@@ -1240,6 +1387,13 @@ func (s *Service) markUnitsFulfilledOrOrganizing(ids []uint, storageID, remotePa
 		nextStatus = database.WantedStatusOrganizing
 	}
 	qualJSON, _ := quality.MarshalFullJSON()
+	seriesKey := matcher.SeriesKey(matcher.ParsedCandidate{
+		Resolution:   quality.Resolution,
+		SourceTier:   quality.SourceTier,
+		VideoCodec:   quality.VideoCodec,
+		ReleaseGroup: quality.ReleaseGroup,
+		Platforms:    quality.Platforms,
+	})
 	updates := map[string]any{
 		"status":               nextStatus,
 		"current_storage_id":   storageID,
@@ -1248,6 +1402,9 @@ func (s *Service) markUnitsFulfilledOrOrganizing(ids []uint, storageID, remotePa
 		"grabbed_at":           &now,
 		"updated_at":           now,
 	}
+	if seriesKey != "" {
+		updates["locked_series_key"] = seriesKey
+	}
 	if nextStatus == database.WantedStatusFulfilled {
 		updates["fulfilled_at"] = &now
 	}
@@ -1255,6 +1412,21 @@ func (s *Service) markUnitsFulfilledOrOrganizing(ids []uint, storageID, remotePa
 		updates["pipeline_job_id"] = pipelineJobID
 	}
 	_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", ids).Updates(updates).Error
+
+	if nextStatus == database.WantedStatusFulfilled {
+		// Direct completion (without async organizer pipeline): recycle any superseded cloud file now,
+		// and clear stale waiting state for non-upgrade completions.
+		s.maybeFinalizeDirectUpgrade(context.Background(), ids, remotePath)
+		var items []database.SubscriptionWantedItem
+		if err := s.store.DB.Where("id IN ?", ids).Find(&items).Error; err == nil {
+			for _, it := range items {
+				sel := decodeSelectionState(it.SelectionStateJSON)
+				if sel != nil && !sel.UpgradePending && sel.PendingDeletionID == 0 {
+					_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", it.ID).Update("selection_state_json", "").Error
+				}
+			}
+		}
+	}
 }
 
 func (s *Service) restoreClaimedWanted(ids []uint, status string) {
