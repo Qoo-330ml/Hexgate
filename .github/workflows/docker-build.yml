@@ -9,27 +9,39 @@ on:
   workflow_dispatch:
 
 env:
+  IMAGE_NAME_GHCR: ghcr.io/qoo-330ml/hexgate
   IMAGE_NAME_DOCKERHUB: qoo330ml/hexgate
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
+      push_ghcr: ${{ steps.check.outputs.push_ghcr }}
+      push_dockerhub: ${{ steps.check.outputs.push_dockerhub }}
       should_push: ${{ steps.check.outputs.should_push }}
     steps:
-      - name: Check DockerHub push credentials
+      - name: Check registry push conditions
         id: check
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ] && [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
-            echo "should_push=true" >> "$GITHUB_OUTPUT"
-            echo "DockerHub credentials detected: will build and push."
-          else
-            echo "should_push=false" >> "$GITHUB_OUTPUT"
-            echo "DockerHub credentials missing or PR event: build-only verification."
+          PUSH_GHCR="false"
+          PUSH_DH="false"
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            PUSH_GHCR="true"
+            if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
+              PUSH_DH="true"
+            fi
           fi
+          SHOULD_PUSH="false"
+          if [ "$PUSH_GHCR" = "true" ] || [ "$PUSH_DH" = "true" ]; then
+            SHOULD_PUSH="true"
+          fi
+          echo "push_ghcr=${PUSH_GHCR}" >> "$GITHUB_OUTPUT"
+          echo "push_dockerhub=${PUSH_DH}" >> "$GITHUB_OUTPUT"
+          echo "should_push=${SHOULD_PUSH}" >> "$GITHUB_OUTPUT"
+          echo "push_ghcr=${PUSH_GHCR}, push_dockerhub=${PUSH_DH}, should_push=${SHOULD_PUSH}"
 
   build:
     needs: prepare
@@ -46,6 +58,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
+      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -53,12 +66,37 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
+      - name: Log in to GHCR
+        if: needs.prepare.outputs.push_ghcr == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Log in to DockerHub
-        if: needs.prepare.outputs.should_push == 'true'
+        if: needs.prepare.outputs.push_dockerhub == 'true'
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Prepare image tags
+        id: tags
+        run: |
+          {
+            echo "tags<<EOF"
+            if [ "${{ needs.prepare.outputs.push_ghcr }}" = "true" ]; then
+              echo "${{ env.IMAGE_NAME_GHCR }}:${{ matrix.suffix }}"
+            fi
+            if [ "${{ needs.prepare.outputs.push_dockerhub }}" = "true" ]; then
+              echo "${{ env.IMAGE_NAME_DOCKERHUB }}:${{ matrix.suffix }}"
+            fi
+            if [ "${{ needs.prepare.outputs.should_push }}" != "true" ]; then
+              echo "${{ env.IMAGE_NAME_GHCR }}:${{ matrix.suffix }}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build and Push
         id: build
@@ -71,26 +109,11 @@ jobs:
             TARGETARCH=${{ matrix.suffix }}
           push: ${{ needs.prepare.outputs.should_push == 'true' }}
           provenance: false
-          tags: |
-            ${{ env.IMAGE_NAME_DOCKERHUB }}:${{ matrix.suffix }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          tags: ${{ steps.tags.outputs.tags }}
           cache-from: type=gha,scope=build-${{ matrix.suffix }}
           cache-to: type=gha,scope=build-${{ matrix.suffix }},mode=max
-
-      - name: Export digest
-        if: needs.prepare.outputs.should_push == 'true'
-        run: |
-          mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
-
-      - name: Upload digest
-        if: needs.prepare.outputs.should_push == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: digest-${{ matrix.suffix }}
-          path: /tmp/digests/*
-          if-no-files-found: error
-          retention-days: 1
 
   merge:
     if: needs.prepare.outputs.should_push == 'true'
@@ -98,31 +121,56 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      packages: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
       - name: Generate build time tag
         id: buildtime
         run: echo "tag=$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)" >> $GITHUB_OUTPUT
 
-      - name: Download digests
-        uses: actions/download-artifact@v8
-        with:
-          path: /tmp/digests
-          pattern: digest-*
-          merge-multiple: true
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
+      - name: Log in to GHCR
+        if: needs.prepare.outputs.push_ghcr == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Log in to DockerHub
+        if: needs.prepare.outputs.push_dockerhub == 'true'
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Create manifest list and push
+      - name: Create GHCR manifest list and push
+        if: needs.prepare.outputs.push_ghcr == 'true'
+        run: |
+          IMAGE="${{ env.IMAGE_NAME_GHCR }}"
+          TAG="${{ steps.buildtime.outputs.tag }}"
+
+          TAG_ARGS="-t ${IMAGE}:latest -t ${IMAGE}:${TAG}"
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+            TAG_ARGS="${TAG_ARGS} -t ${IMAGE}:${VERSION}"
+            if [[ "$VERSION" == *.* ]]; then
+              MINOR="${VERSION%.*}"
+              TAG_ARGS="${TAG_ARGS} -t ${IMAGE}:${MINOR}"
+            fi
+          fi
+
+          docker buildx imagetools create \
+            ${TAG_ARGS} \
+            ${IMAGE}:amd64 \
+            ${IMAGE}:arm64
+
+          docker buildx imagetools inspect ${IMAGE}:latest
+
+      - name: Create DockerHub manifest list and push
+        if: needs.prepare.outputs.push_dockerhub == 'true'
         run: |
           DH_IMAGE="${{ env.IMAGE_NAME_DOCKERHUB }}"
           TAG="${{ steps.buildtime.outputs.tag }}"
@@ -143,7 +191,4 @@ jobs:
             ${DH_IMAGE}:amd64 \
             ${DH_IMAGE}:arm64
 
-      - name: Inspect image
-        run: |
-          docker buildx imagetools inspect \
-            ${{ env.IMAGE_NAME_DOCKERHUB }}:latest
+          docker buildx imagetools inspect ${DH_IMAGE}:latest
