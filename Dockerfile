@@ -21,6 +21,7 @@ COPY pkg/vfsplugin/ ./pkg/vfsplugin/
 RUN GOWORK=off go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
+COPY pkg/ ./pkg/
 COPY plugins/ ./plugins/
 COPY drivers/ ./drivers/
 ARG TARGETOS=linux
