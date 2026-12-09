@@ -5,17 +5,17 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 type fakeOrganizerRemoteDriver struct {
-	filesByDir map[string][]models.File
+	filesByDir map[string][]vfs.File
 	listCalls  map[string]int
 	listErr    map[string]error
 	nextID     int
 }
 
-func (f *fakeOrganizerRemoteDriver) ListFiles(ctx context.Context, dirID string) ([]models.File, error) {
+func (f *fakeOrganizerRemoteDriver) ListFiles(ctx context.Context, dirID string) ([]vfs.File, error) {
 	f.listCalls[dirID]++
 	if err := f.listErr[dirID]; err != nil {
 		return nil, err
@@ -23,16 +23,16 @@ func (f *fakeOrganizerRemoteDriver) ListFiles(ctx context.Context, dirID string)
 	return f.filesByDir[dirID], nil
 }
 
-func (f *fakeOrganizerRemoteDriver) MakeDir(ctx context.Context, parentID, dirName string) (*models.File, error) {
+func (f *fakeOrganizerRemoteDriver) MakeDir(ctx context.Context, parentID, dirName string) (*vfs.File, error) {
 	f.nextID++
-	created := &models.File{ID: dirName, CID: parentID, Name: dirName, IsDirFlag: 1}
+	created := &vfs.File{ID: dirName, CID: parentID, Name: dirName, IsDirFlag: 1}
 	f.filesByDir[parentID] = append(f.filesByDir[parentID], *created)
 	return created, nil
 }
 
 func TestOrganizerPathCacheListsParentDirectoryOnce(t *testing.T) {
 	drv := &fakeOrganizerRemoteDriver{
-		filesByDir: map[string][]models.File{
+		filesByDir: map[string][]vfs.File{
 			"src": {
 				{ID: "show", CID: "src", Name: "Show", IsDirFlag: 1},
 			},
@@ -45,7 +45,7 @@ func TestOrganizerPathCacheListsParentDirectoryOnce(t *testing.T) {
 		listErr:   map[string]error{},
 	}
 	cache := newOrganizerPathCache(drv)
-	cache.cacheFile("最近接收", &models.File{ID: "src", Name: "最近接收", IsDirFlag: 1})
+	cache.cacheFile("最近接收", &vfs.File{ID: "src", Name: "最近接收", IsDirFlag: 1})
 
 	if _, err := cache.resolveFile(context.Background(), "最近接收/Show/S01E01.mkv"); err != nil {
 		t.Fatalf("resolve first file: %v", err)
@@ -65,12 +65,12 @@ func TestOrganizerPathCacheListsParentDirectoryOnce(t *testing.T) {
 func TestOrganizerPathCacheMemoizesListFailure(t *testing.T) {
 	blocked := errors.New("list files failed: 405 blocked")
 	drv := &fakeOrganizerRemoteDriver{
-		filesByDir: map[string][]models.File{},
+		filesByDir: map[string][]vfs.File{},
 		listCalls:  map[string]int{},
 		listErr:    map[string]error{"src": blocked},
 	}
 	cache := newOrganizerPathCache(drv)
-	cache.cacheFile("最近接收", &models.File{ID: "src", Name: "最近接收", IsDirFlag: 1})
+	cache.cacheFile("最近接收", &vfs.File{ID: "src", Name: "最近接收", IsDirFlag: 1})
 
 	for i := 0; i < 2; i++ {
 		if _, err := cache.resolveFile(context.Background(), "最近接收/Missing.mkv"); err == nil {
@@ -85,7 +85,7 @@ func TestOrganizerPathCacheMemoizesListFailure(t *testing.T) {
 
 func TestOrganizerPathCachePreparesTVRootMergeIntoExistingShow(t *testing.T) {
 	drv := &fakeOrganizerRemoteDriver{
-		filesByDir: map[string][]models.File{
+		filesByDir: map[string][]vfs.File{
 			"category": {
 				{ID: "existing-show", CID: "category", Name: "真相捕捉 (2019)", IsDirFlag: 1},
 			},
@@ -97,8 +97,8 @@ func TestOrganizerPathCachePreparesTVRootMergeIntoExistingShow(t *testing.T) {
 		listErr:   map[string]error{},
 	}
 	cache := newOrganizerPathCache(drv)
-	cache.cacheFile("video/每日更新/tv/欧美剧", &models.File{ID: "category", Name: "欧美剧", IsDirFlag: 1})
-	cache.cacheFile("video/待整理/真相捕捉 (2019)", &models.File{ID: "incoming-show", Name: "真相捕捉 (2019)", IsDirFlag: 1})
+	cache.cacheFile("video/每日更新/tv/欧美剧", &vfs.File{ID: "category", Name: "欧美剧", IsDirFlag: 1})
+	cache.cacheFile("video/待整理/真相捕捉 (2019)", &vfs.File{ID: "incoming-show", Name: "真相捕捉 (2019)", IsDirFlag: 1})
 
 	target, children, merge, err := cache.prepareTVRootMerge(
 		context.Background(),
@@ -121,7 +121,7 @@ func TestOrganizerPathCachePreparesTVRootMergeIntoExistingShow(t *testing.T) {
 
 func TestOrganizerPathCacheFindsExistingEpisodeInSeasonDirectory(t *testing.T) {
 	drv := &fakeOrganizerRemoteDriver{
-		filesByDir: map[string][]models.File{
+		filesByDir: map[string][]vfs.File{
 			"season-1": {
 				{ID: "episode-1", CID: "season-1", Name: "测试剧 - S01E01.mkv"},
 			},
@@ -130,7 +130,7 @@ func TestOrganizerPathCacheFindsExistingEpisodeInSeasonDirectory(t *testing.T) {
 		listErr:   map[string]error{},
 	}
 	cache := newOrganizerPathCache(drv)
-	cache.cacheFile("video/剧集/测试剧 (2024)/Season 1", &models.File{ID: "season-1", Name: "Season 1", IsDirFlag: 1})
+	cache.cacheFile("video/剧集/测试剧 (2024)/Season 1", &vfs.File{ID: "season-1", Name: "Season 1", IsDirFlag: 1})
 
 	file, err := cache.existingFile(context.Background(), "video/剧集/测试剧 (2024)/Season 1/测试剧 - S01E01.mkv")
 	if err != nil {
@@ -143,12 +143,12 @@ func TestOrganizerPathCacheFindsExistingEpisodeInSeasonDirectory(t *testing.T) {
 
 func TestOrganizerPathCacheTreatsMissingTargetDirectoryAsMissingFile(t *testing.T) {
 	drv := &fakeOrganizerRemoteDriver{
-		filesByDir: map[string][]models.File{"category": {}},
+		filesByDir: map[string][]vfs.File{"category": {}},
 		listCalls:  map[string]int{},
 		listErr:    map[string]error{},
 	}
 	cache := newOrganizerPathCache(drv)
-	cache.cacheFile("video/movies", &models.File{ID: "category", Name: "movies", IsDirFlag: 1})
+	cache.cacheFile("video/movies", &vfs.File{ID: "category", Name: "movies", IsDirFlag: 1})
 
 	file, err := cache.existingFile(context.Background(), "video/movies/New Movie (2026)/movie.mkv")
 	if err != nil {

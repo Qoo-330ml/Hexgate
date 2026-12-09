@@ -8,12 +8,12 @@ import (
 )
 
 type v60PendingDeletion struct {
-	ID           uint      `gorm:"primaryKey"`
-	Source       string    `gorm:"size:32;index:idx_pending_deletions_source"`
-	DriverName   string    `gorm:"size:128"`
-	RemoteFileID string    `gorm:"size:64;index:idx_pending_deletions_remote_id"`
-	RemotePath   string    `gorm:"size:1024"`
-	LocalPath    string    `gorm:"size:1024"`
+	ID           uint   `gorm:"primaryKey"`
+	Source       string `gorm:"size:32;index:idx_pending_deletions_source"`
+	DriverName   string `gorm:"size:128"`
+	RemoteFileID string `gorm:"size:64;index:idx_pending_deletions_remote_id"`
+	RemotePath   string `gorm:"size:1024"`
+	LocalPath    string `gorm:"size:1024"`
 	SizeBytes    int64
 	Reason       string    `gorm:"size:255"`
 	Status       string    `gorm:"size:32;index:idx_pending_deletions_status"`
@@ -26,11 +26,11 @@ type v60PendingDeletion struct {
 func (v60PendingDeletion) TableName() string { return "pending_deletions" }
 
 type v60OrganizerCorrection struct {
-	ID              uint      `gorm:"primaryKey"`
-	NormalizedTitle string    `gorm:"size:255;index:idx_org_correction_lookup"`
-	MediaYear       int       `gorm:"index:idx_org_correction_lookup"`
-	MediaType       string    `gorm:"size:16;index:idx_org_correction_lookup"`
-	BadTMDBID       int       `gorm:"index:idx_org_correction_bad"`
+	ID              uint   `gorm:"primaryKey"`
+	NormalizedTitle string `gorm:"size:255;index:idx_org_correction_lookup"`
+	MediaYear       int    `gorm:"index:idx_org_correction_lookup"`
+	MediaType       string `gorm:"size:16;index:idx_org_correction_lookup"`
+	BadTMDBID       int    `gorm:"index:idx_org_correction_bad"`
 	CorrectedTMDBID int
 	CorrectedTitle  string    `gorm:"size:255"`
 	CreatedAt       time.Time `gorm:"autoCreateTime"`

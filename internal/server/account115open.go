@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"strings"
@@ -9,8 +8,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115open"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 )
 
 func save115OpenTokenToConfigWithExpiry(cfgPath, accountName, accessToken, refreshToken string, expiresIn, tokenObtainedAt int64) {
@@ -51,8 +50,12 @@ func open115QRCodeToken(c *gin.Context) {
 		clientID = "100195135"
 	}
 
-	d := driver115open.NewDriver115Open(clientID, "", "")
-	resp, err := d.AuthDeviceCode(context.Background())
+	client, err := pluginhost.Default().EnsureClient(c.Request.Context(), "115")
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
+		return
+	}
+	resp, err := client.StartAuthFlow(c.Request.Context(), "open_qrcode", map[string]any{"client_id": clientID})
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
 		return
@@ -61,11 +64,11 @@ func open115QRCodeToken(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"state": true,
 		"data": gin.H{
-			"uid":           resp.Data.UID,
-			"time":          resp.Data.Time,
-			"qrcode":        resp.Data.QRCode,
-			"sign":          resp.Data.Sign,
-			"code_verifier": resp.CodeVerifier,
+			"uid":           resp.Result["uid"],
+			"time":          resp.Result["time"],
+			"qrcode":        resp.Result["qrcode"],
+			"sign":          resp.Result["sign"],
+			"code_verifier": resp.Result["code_verifier"],
 		},
 	})
 }
@@ -91,22 +94,30 @@ func open115QRCodeStatus(c *gin.Context) {
 		clientID = "100195135"
 	}
 
-	d := driver115open.NewDriver115Open(clientID, "", "")
-	result, err := d.CodeToToken(context.Background(), req.UID, req.CodeVerifier)
+	client, err := pluginhost.Default().EnsureClient(c.Request.Context(), "115")
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
+		return
+	}
+	resp, err := client.ExecutePluginAction(c.Request.Context(), "open_qrcode_status", map[string]any{
+		"uid":           req.UID,
+		"code_verifier": req.CodeVerifier,
+		"client_id":     clientID,
+	})
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
 		return
 	}
 
-	if result.Data.AccessToken != "" {
+	if status, _ := resp.Data["status"].(string); status == "success" {
 		c.JSON(http.StatusOK, gin.H{
 			"state":  true,
 			"status": "success",
 			"data": gin.H{
-				"access_token":  result.Data.AccessToken,
-				"refresh_token": result.Data.RefreshToken,
-				"expires_in":    result.Data.ExpiresIn,
-				"open_id":       result.Data.OpenID,
+				"access_token":  resp.Data["access_token"],
+				"refresh_token": resp.Data["refresh_token"],
+				"expires_in":    resp.Data["expires_in"],
+				"open_id":       resp.Data["open_id"],
 			},
 		})
 		return
@@ -115,7 +126,7 @@ func open115QRCodeStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"state":   true,
 		"status":  "pending",
-		"message": result.GetMsg(),
+		"message": resp.Data["message"],
 	})
 }
 
@@ -140,28 +151,36 @@ func open115QRCodeResult(c *gin.Context) {
 		clientID = "100195135"
 	}
 
-	d := driver115open.NewDriver115Open(clientID, "", "")
-	tokenResp, err := d.CodeToToken(context.Background(), req.UID, req.CodeVerifier)
+	client, err := pluginhost.Default().EnsureClient(c.Request.Context(), "115")
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
+		return
+	}
+	resp, err := client.ExecutePluginAction(c.Request.Context(), "open_qrcode_status", map[string]any{
+		"uid":           req.UID,
+		"code_verifier": req.CodeVerifier,
+		"client_id":     clientID,
+	})
 	if err != nil {
 		store.LogSystem("error", "115open", fmt.Sprintf("115 开放平台扫码登录失败: %v", err))
 		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
 		return
 	}
 
-	if tokenResp.Data.AccessToken == "" {
+	at, _ := resp.Data["access_token"].(string)
+	if at == "" {
 		c.JSON(http.StatusOK, gin.H{"state": false, "error": "尚未扫码或扫码未确认"})
 		return
 	}
 
 	store.LogSystem("success", "115open", "115 开放平台扫码登录成功")
-
 	c.JSON(http.StatusOK, gin.H{
 		"state": true,
 		"data": gin.H{
-			"access_token":  tokenResp.Data.AccessToken,
-			"refresh_token": tokenResp.Data.RefreshToken,
-			"expires_in":    tokenResp.Data.ExpiresIn,
-			"open_id":       tokenResp.Data.OpenID,
+			"access_token":  at,
+			"refresh_token": resp.Data["refresh_token"],
+			"expires_in":    resp.Data["expires_in"],
+			"open_id":       resp.Data["open_id"],
 		},
 	})
 }
@@ -190,12 +209,20 @@ func open115AccountInfo(c *gin.Context) {
 		clientID = "100195135"
 	}
 
-	d := driver115open.NewDriver115OpenWithExpiry(clientID, req.RefreshToken, req.AccessToken, req.ExpiresIn, req.TokenObtainedAt)
-	d.SetAccountName(req.AccountName)
-	d.SetOnTokenRefresh(func(accessToken, refreshToken string) {
-		save115OpenTokenToConfigWithExpiry(configPath, req.AccountName, accessToken, refreshToken, d.GetExpiresIn(), time.Now().Unix())
+	client, err := pluginhost.Default().EnsureClient(c.Request.Context(), "115")
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"error": err.Error()})
+		return
+	}
+	resp, err := client.ExecutePluginAction(c.Request.Context(), "open_account_info", map[string]any{
+		"account_name":      req.AccountName,
+		"refresh_token":     req.RefreshToken,
+		"access_token":      req.AccessToken,
+		"expires_in":        req.ExpiresIn,
+		"token_obtained_at": req.TokenObtainedAt,
+		"client_id":         clientID,
 	})
-	if err := d.LoginCheck(); err != nil {
+	if err != nil {
 		errMsg := err.Error()
 		store.LogSystem("warn", "115open", fmt.Sprintf("获取 115 开放平台账号信息失败: %v", err))
 		if strings.Contains(errMsg, "refresh token failed") || strings.Contains(errMsg, "refresh_token is empty") {
@@ -208,36 +235,18 @@ func open115AccountInfo(c *gin.Context) {
 		return
 	}
 
-	info, err := d.GetAccountInfo(context.Background())
-	if err != nil {
-		store.LogSystem("warn", "115open", fmt.Sprintf("获取 115 开放平台账号信息失败: %v", err))
-		c.JSON(http.StatusOK, gin.H{"error": err.Error()})
-		return
+	at, _ := resp.Data["access_token"].(string)
+	rt, _ := resp.Data["refresh_token"].(string)
+	var expIn int64
+	if v, ok := resp.Data["expires_in"].(float64); ok {
+		expIn = int64(v)
+	}
+	if at != "" || rt != "" {
+		save115OpenTokenToConfigWithExpiry(configPath, req.AccountName, at, rt, expIn, time.Now().Unix())
 	}
 
-	store.LogSystem("success", "115open", fmt.Sprintf("获取 115 开放平台账号信息成功: %s", info.UserName))
-
-	result := gin.H{
-		"user_name":  info.UserName,
-		"face":       info.Face,
-		"level_name": info.LevelName,
-		"expire":     info.Expire,
-		"total_size": info.TotalSize,
-		"used_size":  info.UsedSize,
-	}
-
-	if at := d.GetAccessToken(); at != "" {
-		result["access_token"] = at
-	}
-	if rt := d.GetRefreshToken(); rt != "" {
-		result["refresh_token"] = rt
-	}
-	if ei := d.GetExpiresIn(); ei > 0 {
-		result["expires_in"] = ei
-		result["token_obtained_at"] = time.Now().Unix()
-	}
-
-	c.JSON(http.StatusOK, result)
+	store.LogSystem("success", "115open", fmt.Sprintf("获取 115 开放平台账号信息成功: %v", resp.Data["user_name"]))
+	c.JSON(http.StatusOK, resp.Data)
 }
 
 func open115AuthorizeURL(c *gin.Context) {
@@ -263,13 +272,24 @@ func open115AuthorizeURL(c *gin.Context) {
 	}
 
 	state := fmt.Sprintf("%d", time.Now().UnixNano())
-
-	d := driver115open.NewDriver115Open(clientID, "", "")
-	authURL := d.GetAuthorizeURL(clientID, redirectURI, state)
+	client, err := pluginhost.Default().EnsureClient(c.Request.Context(), "115")
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
+		return
+	}
+	resp, err := client.ExecutePluginAction(c.Request.Context(), "open_authorize_url", map[string]any{
+		"client_id":    clientID,
+		"redirect_uri": redirectURI,
+		"state":        state,
+	})
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"state":         true,
-		"authorize_url": authURL,
+		"authorize_url": resp.Data["authorize_url"],
 		"redirect_uri":  redirectURI,
 		"state_param":   state,
 	})
@@ -314,16 +334,25 @@ func open115Callback(c *gin.Context) {
 		return
 	}
 
-	d := driver115open.NewDriver115Open(clientID, "", "")
-	tokenResp, err := d.AuthCodeToToken(context.Background(), clientID, clientSecret, code, redirectURI)
+	client, err := pluginhost.Default().EnsureClient(c.Request.Context(), "115")
+	if err != nil {
+		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(renderOAuthResultPage("授权失败", fmt.Sprintf("获取 Token 失败: %v", err), "", "")))
+		return
+	}
+	resp, err := client.ExecutePluginAction(c.Request.Context(), "open_callback", map[string]any{
+		"client_id":     clientID,
+		"client_secret": clientSecret,
+		"code":          code,
+		"redirect_uri":  redirectURI,
+	})
 	if err != nil {
 		store.LogSystem("error", "115open", fmt.Sprintf("115 开放平台 OAuth 授权码换 Token 失败: %v", err))
 		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(renderOAuthResultPage("授权失败", fmt.Sprintf("获取 Token 失败: %v", err), "", "")))
 		return
 	}
 
-	accessToken := tokenResp.Data.AccessToken
-	refreshToken := tokenResp.Data.RefreshToken
+	accessToken, _ := resp.Data["access_token"].(string)
+	refreshToken, _ := resp.Data["refresh_token"].(string)
 
 	store.LogSystem("success", "115open", "115 开放平台 OAuth 网页授权登录成功")
 

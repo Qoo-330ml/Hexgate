@@ -17,41 +17,14 @@ import (
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
-	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/playbackstate"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"go.uber.org/zap"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
-
-type fakeCoPlayDriver struct {
-	listFilesPreCopy  [][]models.File
-	listFilesPostCopy [][]models.File
-	copied            bool
-	copyCalls         []string
-}
-
-func (f *fakeCoPlayDriver) ListFiles(_ context.Context, _ string) ([]models.File, error) {
-	var lists [][]models.File
-	if f.copied {
-		lists = f.listFilesPostCopy
-	} else {
-		lists = f.listFilesPreCopy
-	}
-	if len(lists) == 0 {
-		return nil, nil
-	}
-	files := lists[0]
-	if f.copied {
-		f.listFilesPostCopy = f.listFilesPostCopy[1:]
-	} else {
-		f.listFilesPreCopy = f.listFilesPreCopy[1:]
-	}
-	return files, nil
-}
 
 func TestApplyConfigValuesRespectsLockedEmbyConfig(t *testing.T) {
 	r := &Redir302{
@@ -167,29 +140,6 @@ func TestServeHTTPServesLocalExpiredNoticeVideo(t *testing.T) {
 		t.Fatalf("body length = %d", rec.Body.Len())
 	}
 }
-
-func (f *fakeCoPlayDriver) GetFileByPath(_ context.Context, _ string) (*models.File, error) {
-	return &models.File{
-		ID:       "source-id",
-		Name:     "movie.mkv",
-		Size:     1024,
-		Sha1:     "same-sha1",
-		PickCode: "source-pc",
-	}, nil
-}
-
-func (f *fakeCoPlayDriver) MakeDir(context.Context, string, string) (*models.File, error) {
-	return &models.File{ID: "target-dir-id"}, nil
-}
-
-func (f *fakeCoPlayDriver) Copy(_ context.Context, _ string, fileIDs ...string) error {
-	f.copyCalls = append(f.copyCalls, strings.Join(fileIDs, ","))
-	f.copied = true
-	return nil
-}
-
-func (f *fakeCoPlayDriver) Rename(context.Context, string, string) error { return nil }
-func (f *fakeCoPlayDriver) Delete(context.Context, ...string) error      { return nil }
 
 func TestProxyEmbyRefreshesConfigFile(t *testing.T) {
 	upstream1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -706,15 +656,6 @@ func TestPlaybackLeaseSkipsDownloadThrottleForShortRangeBurst(t *testing.T) {
 	}
 }
 
-func TestShouldUseInstantTransferHonorsMode(t *testing.T) {
-	if (&Redir302{TransferMode: "off"}).shouldUseInstantTransfer() {
-		t.Fatal("transfer mode off should disable instant transfer")
-	}
-	if !(&Redir302{TransferMode: " ON "}).shouldUseInstantTransfer() {
-		t.Fatal("transfer mode on should enable instant transfer")
-	}
-}
-
 func TestCookieIssueMessageClassifiesContextErrors(t *testing.T) {
 	if got := cookieIssueMessage("获取下载链接", context.DeadlineExceeded); got != "获取下载链接超时，已停止尝试其他 Cookie" {
 		t.Fatalf("deadline message = %q", got)
@@ -1048,19 +989,6 @@ func TestEmbyTransferOffWithEmbyAPIBypassesCacheWhenMediaSourceIDIsMissingAndIte
 	}
 }
 
-func TestGuestReceivePathForPickCodeSourceUsesHexgate(t *testing.T) {
-	r := &Redir302{InstantTransferDir: "/Hexgate"}
-
-	got := r.guestReceivePathForPickCodeSource(&models.File{Name: "movie.mkv"})
-
-	if got != "Hexgate/movie.mkv" {
-		t.Fatalf("expected Hexgate/movie.mkv, got %q", got)
-	}
-	if strings.Contains(got, "__pickcode") {
-		t.Fatalf("pickcode fallback path should not use __pickcode: %q", got)
-	}
-}
-
 func TestResolveEndpointIsNotHandled(t *testing.T) {
 	path115 := "ms-media/movie.mkv"
 	cdnURL := "https://cdn.example.test/movie.mkv?t=1"
@@ -1210,46 +1138,21 @@ func TestStandardSTRMPickCodeRedirectCacheUsesUserAgent(t *testing.T) {
 	}
 }
 
-func TestInstantTransferPrefersBoundGuestThenUsesPublicPool(t *testing.T) {
-	publicA := &guestEntry{name: "guest-a"}
-	publicB := &guestEntry{name: "guest-b"}
-	boundGuest := &guestEntry{name: "guest-bound"}
-	otherBoundGuest := &guestEntry{name: "guest-other-bound"}
+func TestOpaqueUserKeyPreservesPerUserAffinity(t *testing.T) {
 	r := &Redir302{
-		StickyTTL:    1800,
-		guestEntries: []*guestEntry{publicA, publicB},
-		embyUserGuests: map[string]*guestEntry{
-			"emby-user":       boundGuest,
-			"other-emby-user": otherBoundGuest,
+		userKeyMap: map[string]string{
+			"emby-user": "uk_personal_a",
 		},
 		logger: zap.NewNop(),
 	}
-
-	req := httptest.NewRequest(http.MethodGet, "http://hexgate.local:2083/strm/api/302?pickcode=abc123", nil)
-	if got := r.pickGuestForRequest(req, "203.0.113.10"); got != publicA {
-		t.Fatalf("expected first least-recently-used public guest, got %v", got)
+	if got := r.userKeyForEmbyUser("emby-user"); got != "uk_personal_a" {
+		t.Fatalf("expected mapped opaque user key, got %q", got)
 	}
-	if got := r.pickGuestForRequest(req, "203.0.113.11"); got != publicB {
-		t.Fatalf("expected second least-recently-used public guest, got %v", got)
+	if got := r.userKeyForEmbyUser("other-emby-user"); got == "" || got == "other-emby-user" {
+		t.Fatalf("expected hashed opaque user key instead of raw emby ID, got %q", got)
 	}
-
-	req = httptest.NewRequest(http.MethodGet, "http://hexgate.local:2083/strm/api/302?pickcode=abc123&UserId=emby-user", nil)
-	preferred := r.pickGuestForRequest(req, "203.0.113.10")
-	if preferred != boundGuest {
-		t.Fatalf("expected bound guest, got %v", preferred)
-	}
-
-	targets := r.instantTransferAllTargetGuests(preferred)
-	if len(targets) != 1 {
-		t.Fatalf("expected only bound guest as target, got %d", len(targets))
-	}
-	if targets[0] != preferred {
-		t.Fatalf("expected bound guest first, got %q want %q", targets[0].name, preferred.name)
-	}
-
-	targets = r.instantTransferAllTargetGuests(nil)
-	if len(targets) != 1 || targets[0] != publicA {
-		t.Fatalf("expected least-recently-used public guest fallback, got %v", targets)
+	if got := r.userKeyForEmbyUser(""); got != "" {
+		t.Fatalf("expected empty user key for empty user ID, got %q", got)
 	}
 }
 
@@ -1433,47 +1336,6 @@ func TestHandleCacheLoadRejectsOversizedBody(t *testing.T) {
 	}
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413, got %d", rec.Code)
-	}
-}
-
-func TestEnsureCoPlayCopySkipsExistingMatches(t *testing.T) {
-	r := &Redir302{
-		CoPlayCopyDir: "同播复制缓存",
-		logger:        zap.NewNop(),
-	}
-	entry := &driverEntry{name: "guest-a", dualDriver: &dualdriver.DualDriver{}}
-	source := &models.File{ID: "source-id", Name: "movie.mkv", Size: 1024, Sha1: "same-sha1", PickCode: "source-pc"}
-	fake := &fakeCoPlayDriver{
-		listFilesPreCopy: [][]models.File{
-			{
-				{ID: "coplay-root-id", Name: "同播复制缓存", IsDirFlag: 1},
-			},
-			{
-				{ID: "target-dir-id", Name: "library", IsDirFlag: 1},
-			},
-			{
-				{ID: "old-copy-id", Name: "movie 复制1.mkv", Size: 1024, Sha1: "same-sha1", PickCode: "old-pc"},
-			},
-		},
-		listFilesPostCopy: [][]models.File{
-			{
-				{ID: "old-copy-id", Name: "movie 复制1.mkv", Size: 1024, Sha1: "same-sha1", PickCode: "old-pc"},
-				{ID: "new-copy-id", Name: "movie 复制2.mkv", Size: 1024, Sha1: "same-sha1", PickCode: "new-pc"},
-			},
-		},
-	}
-	clonePath, copied, err := r.ensureCoPlayCopyWithDriver(context.Background(), entry, fake, "library/movie.mkv", 2, source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if clonePath != "同播复制缓存/library/movie 复制2.mkv" {
-		t.Fatalf("unexpected clone path: %q", clonePath)
-	}
-	if copied == nil || copied.ID != "new-copy-id" {
-		t.Fatalf("expected new copied file, got %#v", copied)
-	}
-	if len(fake.copyCalls) != 1 || fake.copyCalls[0] != "source-id" {
-		t.Fatalf("expected source file to be copied once, got %#v", fake.copyCalls)
 	}
 }
 
@@ -1831,13 +1693,11 @@ func TestDisableRuntimeCookieSkipsNonSecurityBlockFailure(t *testing.T) {
 		logger:     zap.NewNop(),
 		driverEntries: []*driverEntry{
 			{
-				dualDriver: dualdriver.NewDualDriver(nil),
 				name:       "bad",
 				configName: "bad",
 				cookie:     "UID=bad; CID=bad; SEID=bad",
 			},
 			{
-				dualDriver: dualdriver.NewDualDriver(nil),
 				name:       "good",
 				configName: "good",
 				cookie:     "UID=good; CID=good; SEID=good",
@@ -1879,7 +1739,6 @@ func TestDisableRuntimeCookieSkipsTransientContextFailure(t *testing.T) {
 		logger:     zap.NewNop(),
 		driverEntries: []*driverEntry{
 			{
-				dualDriver: dualdriver.NewDualDriver(nil),
 				name:       "maybe-good",
 				configName: "maybe-good",
 				cookie:     "UID=maybe-good; CID=maybe-good; SEID=maybe-good",
@@ -1906,12 +1765,15 @@ func TestRedirectStopsTryingCookiesWhenContextDone(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	r := &Redir302{driverEntries: []*driverEntry{{name: "must-not-be-called"}}}
-	if got := r.redirectBy115PickCodeUncached(ctx, "pick-code", nil, "", "cache-key", false); got.trace != "not found by pickCode" {
+	r := &Redir302{driverEntries: []*driverEntry{{
+		name: "must-not-be-called",
+		resolveStreamFunc: func(context.Context, vfsplugin.StreamRequest) (*vfsplugin.StreamResolution, error) {
+			t.Fatal("must-not-be-called should not be invoked when ctx is done")
+			return nil, nil
+		},
+	}}}
+	if got := r.redirectStreamUncached(ctx, nil, vfsplugin.StreamRequest{PickCode: "pick-code"}, "cache-key", false); !strings.Contains(got.trace, "canceled") {
 		t.Fatalf("unexpected pick-code trace: %q", got.trace)
-	}
-	if got := r.redirectBy115PathUncached(ctx, "video/test.mkv", nil, "", "", "cache-key", false); got.trace != "not found in 115" {
-		t.Fatalf("unexpected path trace: %q", got.trace)
 	}
 }
 
@@ -1932,7 +1794,6 @@ func TestDisableRuntimeCookieDisables115SecurityBlock(t *testing.T) {
 		logger:     zap.NewNop(),
 		driverEntries: []*driverEntry{
 			{
-				dualDriver: dualdriver.NewDualDriver(nil),
 				name:       "blocked",
 				configName: "blocked",
 				cookie:     "UID=blocked; CID=blocked; SEID=blocked",
@@ -1975,13 +1836,11 @@ func TestDisableRuntimeCookieKeepsOtherCookiesWithSameName(t *testing.T) {
 		logger:     zap.NewNop(),
 		driverEntries: []*driverEntry{
 			{
-				dualDriver: dualdriver.NewDualDriver(nil),
 				name:       "same-account",
 				configName: "same-account",
 				cookie:     "UID=blocked; CID=blocked; SEID=blocked",
 			},
 			{
-				dualDriver: dualdriver.NewDualDriver(nil),
 				name:       "same-account",
 				configName: "same-account",
 				cookie:     "UID=good; CID=good; SEID=good",

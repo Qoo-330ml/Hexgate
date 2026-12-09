@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"gopkg.in/yaml.v3"
 )
 
@@ -64,14 +64,14 @@ func TestBuildDualDriverForTaskUsesConfiguredStorageEntry(t *testing.T) {
 
 func TestMoveCachedPathUpdatesSlashIDsForPathBasedVFS(t *testing.T) {
 	cache := newOrganizerPathCache(nil)
-	file := &models.File{
-		ID:       "/Incoming/OldShow",
-		CID:      "/Incoming",
-		Name:     "OldShow",
-		PickCode: "/Incoming/OldShow",
+	file := &vfs.File{
+		ID:        "/Incoming/OldShow",
+		CID:       "/Incoming",
+		Name:      "OldShow",
+		PickCode:  "/Incoming/OldShow",
 		IsDirFlag: 1,
 	}
-	child := &models.File{
+	child := &vfs.File{
 		ID:       "/Incoming/OldShow/ep1.mkv",
 		CID:      "/Incoming/OldShow",
 		Name:     "ep1.mkv",

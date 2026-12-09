@@ -1,5 +1,7 @@
-import { useState } from "react"
-import { Cloud, CheckCircle2, Loader2, Plus, PlugZap, Trash2 } from "lucide-react"
+import { useEffect, useMemo, useState } from "react"
+import { Cloud, CheckCircle2, KeyRound, Loader2, Play, Plus, PlugZap, SlidersHorizontal, Trash2, Users, X } from "lucide-react"
+import PluginActionModal from "@/components/PluginActionModal"
+import PluginAuthModal from "@/components/PluginAuthModal"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -7,33 +9,210 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
-import { defaultStorageEntry, getErrorMessage, type StorageEntry, type StorageStreamMode, type StorageType } from "@/lib/config"
+import {
+  defaultPluginHostPolicy,
+  getErrorMessage,
+  normalizePluginType,
+  type PluginActionSpec,
+  type PluginAuthFlowSpec,
+  type PluginDescriptor,
+  type PluginHostPolicy,
+  type PluginInstance,
+  type PluginManifest,
+  type PluginSchemaField,
+} from "@/lib/config"
 import { apiFetch } from "@/lib/utils"
+import type { EmbyUserAccount } from "./types"
 
 interface StoragePoolSectionProps {
-  storages: StorageEntry[]
-  onChange: (next: StorageEntry[]) => void
+  instances: PluginInstance[]
+  embyUsers: EmbyUserAccount[]
+  onChange: (next: PluginInstance[]) => void
   onNotify: (type: "success" | "error", text: string) => void
 }
 
-export default function StoragePoolSection({ storages, onChange, onNotify }: StoragePoolSectionProps) {
-  const [testingIndex, setTestingIndex] = useState<number | null>(null)
-  const [testResults, setTestResults] = useState<Record<number, { ok: boolean; message: string }>>({})
+const STANDARD_INSTANCE_KEYS = new Set([
+  "base_url",
+  "root_path",
+  "username",
+  "password",
+  "token",
+  "stream_mode",
+  "insecure_tls",
+])
 
-  const addStorage = (type: StorageType) => {
-    const sameTypeCount = storages.filter(item => item.type === type).length + 1
-    const next: StorageEntry = {
-      ...defaultStorageEntry,
-      type,
-      name: `${type}-${sameTypeCount}`,
-      stream_mode: type === "webdav" ? "auto" : "auto",
+const FALLBACK_MANIFESTS: Record<string, PluginManifest> = {
+  openlist: {
+    id: "openlist",
+    display_name: "OpenList / AList",
+    version: "builtin",
+    api_version: "vfs.v1",
+    capabilities: ["vfs_read", "vfs_write", "tree_export", "search", "upload_stream", "stream_resolve"],
+    default_policy: { api_qps: 0, download_qps: 0, max_concurrent: 0 },
+    config_schema: {
+      fields: [
+        { key: "base_url", label: "服务地址 Base URL", type: "url", required: true, placeholder: "http://127.0.0.1:5244" },
+        { key: "root_path", label: "远程根路径 Root Path", type: "text", default: "/", placeholder: "/" },
+        { key: "token", label: "API Token（优先于账密）", type: "password", placeholder: "可选静态令牌" },
+        { key: "username", label: "用户名（若用 Token 可留空）", type: "text", placeholder: "username" },
+        { key: "password", label: "密码", type: "password", placeholder: "••••••••" },
+        { key: "stream_mode", label: "播放模式", type: "select", default: "auto", options: ["auto", "redirect", "proxy"] },
+        { key: "insecure_tls", label: "跳过 TLS 证书校验", type: "boolean", default: false },
+      ],
+    },
+  },
+  webdav: {
+    id: "webdav",
+    display_name: "WebDAV",
+    version: "builtin",
+    api_version: "vfs.v1",
+    capabilities: ["vfs_read", "vfs_write", "tree_export", "upload_stream", "stream_resolve"],
+    default_policy: { api_qps: 0, download_qps: 0, max_concurrent: 0 },
+    config_schema: {
+      fields: [
+        { key: "base_url", label: "服务地址 Base URL", type: "url", required: true, placeholder: "https://dav.example.com/dav" },
+        { key: "root_path", label: "远程根路径 Root Path", type: "text", default: "/", placeholder: "/" },
+        { key: "username", label: "用户名", type: "text", placeholder: "username" },
+        { key: "password", label: "密码", type: "password", placeholder: "••••••••" },
+        { key: "token", label: "Bearer Token（可选）", type: "password", placeholder: "可选静态令牌" },
+        { key: "stream_mode", label: "播放模式", type: "select", default: "auto", options: ["auto", "redirect", "proxy"] },
+        { key: "insecure_tls", label: "跳过 TLS 证书校验", type: "boolean", default: false },
+      ],
+    },
+  },
+}
+
+const STREAM_MODE_LABELS: Record<string, string> = {
+  auto: "自动判断（推荐）",
+  redirect: "302 重定向直连",
+  proxy: "Hexgate 服务端代理",
+}
+
+function getSchemaFieldValue(inst: PluginInstance, field: PluginSchemaField): unknown {
+  if (STANDARD_INSTANCE_KEYS.has(field.key)) {
+    const val = inst[field.key as keyof PluginInstance]
+    if (val !== undefined && val !== "") return val
+    return field.default ?? (field.type === "boolean" ? false : "")
+  }
+  const extraVal = inst.extra?.[field.key]
+  if (extraVal !== undefined) return extraVal
+  return field.default ?? (field.type === "boolean" ? false : "")
+}
+
+export default function StoragePoolSection({ instances, embyUsers, onChange, onNotify }: StoragePoolSectionProps) {
+  const [descriptors, setDescriptors] = useState<PluginDescriptor[]>([])
+  const [loadingPlugins, setLoadingPlugins] = useState(true)
+  const [testingIndex, setTestingIndex] = useState<number | null>(null)
+  const [runningActionKey, setRunningActionKey] = useState<string | null>(null)
+  const [testResults, setTestResults] = useState<Record<number, { ok: boolean; message: string }>>({})
+  const [expandedPolicy, setExpandedPolicy] = useState<Record<number, boolean>>({})
+  const [pendingAction, setPendingAction] = useState<{ inst: PluginInstance; action: PluginActionSpec } | null>(null)
+  const [pendingAuth, setPendingAuth] = useState<{ index: number; pluginId: string; flow: PluginAuthFlowSpec } | null>(null)
+
+  useEffect(() => {
+    let active = true
+    ;(async () => {
+      try {
+        const res = await apiFetch("/api/plugins")
+        const data = await res.json()
+        if (active && res.ok && Array.isArray(data.plugins)) {
+          setDescriptors(data.plugins)
+        }
+      } catch {
+        // Fallback manifests handle offline or binary-less dev setups cleanly.
+      } finally {
+        if (active) setLoadingPlugins(false)
+      }
+    })()
+    return () => {
+      active = false
     }
-    onChange([...storages, next])
+  }, [])
+
+  const manifestMap = useMemo(() => {
+    const map: Record<string, PluginManifest> = { ...FALLBACK_MANIFESTS }
+    for (const d of descriptors) {
+      if (d?.id && d.manifest) {
+        map[normalizePluginType(d.id)] = d.manifest
+      }
+    }
+    return map
+  }, [descriptors])
+
+  const descriptorMap = useMemo(() => {
+    const map: Record<string, PluginDescriptor> = {}
+    for (const d of descriptors) {
+      if (d?.id) map[normalizePluginType(d.id)] = d
+    }
+    return map
+  }, [descriptors])
+
+  const availablePlugins = useMemo(() => {
+    const ordered: PluginManifest[] = []
+    const seen = new Set<string>()
+    for (const d of descriptors) {
+      const id = normalizePluginType(d.id)
+      if (!id || id === "115" || seen.has(id)) continue
+      seen.add(id)
+      ordered.push(d.manifest || FALLBACK_MANIFESTS[id] || {
+        id,
+        display_name: id.toUpperCase(),
+        version: "0.1.0",
+        api_version: "vfs.v1",
+        capabilities: [],
+      })
+    }
+    for (const [id, manifest] of Object.entries(FALLBACK_MANIFESTS)) {
+      if (!seen.has(id)) {
+        seen.add(id)
+        ordered.push(manifest)
+      }
+    }
+    return ordered
+  }, [descriptors])
+
+  const addInstance = (pluginID: string) => {
+    const normType = normalizePluginType(pluginID) || "webdav"
+    const manifest = manifestMap[normType]
+    const sameTypeCount = instances.filter(item => normalizePluginType(item.type) === normType).length + 1
+    const baseName = `${normType}-${sameTypeCount}`
+
+    const extra: Record<string, unknown> = {}
+    const next: PluginInstance = {
+      id: `${normType}-${baseName}`,
+      name: baseName,
+      type: normType,
+      enabled: true,
+      base_url: "",
+      root_path: "/",
+      username: "",
+      password: "",
+      token: "",
+      stream_mode: "auto",
+      insecure_tls: false,
+      extra,
+      host_policy: {
+        ...defaultPluginHostPolicy,
+        qps: manifest?.default_policy?.api_qps ?? 0,
+        download_qps: manifest?.default_policy?.download_qps ?? 0,
+        max_concurrent: manifest?.default_policy?.max_concurrent ?? 0,
+      },
+    }
+
+    for (const field of manifest?.config_schema?.fields ?? []) {
+      if (field.default === undefined) continue
+      if (STANDARD_INSTANCE_KEYS.has(field.key)) {
+        ;(next as unknown as Record<string, unknown>)[field.key] = field.default
+      } else {
+        extra[field.key] = field.default
+      }
+    }
+
+    onChange([...instances, next])
   }
 
-  const updateField = <K extends keyof StorageEntry>(index: number, field: K, value: StorageEntry[K]) => {
-    const next = storages.map((item, idx) => (idx === index ? { ...item, [field]: value } : item))
-    onChange(next)
+  const updateInstance = (index: number, updater: (cur: PluginInstance) => PluginInstance) => {
+    onChange(instances.map((item, idx) => (idx === index ? updater(item) : item)))
     setTestResults(prev => {
       if (!(index in prev)) return prev
       const copy = { ...prev }
@@ -42,23 +221,81 @@ export default function StoragePoolSection({ storages, onChange, onNotify }: Sto
     })
   }
 
-  const removeStorage = (index: number) => {
-    onChange(storages.filter((_, idx) => idx !== index))
+  const updateField = (index: number, key: string, value: unknown) => {
+    updateInstance(index, cur => {
+      if (key === "name" || key === "enabled" || key === "id" || key === "type") {
+        return { ...cur, [key]: value }
+      }
+      if (STANDARD_INSTANCE_KEYS.has(key)) {
+        return { ...cur, [key]: value }
+      }
+      return {
+        ...cur,
+        extra: { ...(cur.extra ?? {}), [key]: value },
+      }
+    })
+  }
+
+  const updatePolicy = <K extends keyof PluginHostPolicy>(index: number, key: K, value: PluginHostPolicy[K]) => {
+    updateInstance(index, cur => ({
+      ...cur,
+      host_policy: {
+        ...defaultPluginHostPolicy,
+        ...(cur.host_policy ?? {}),
+        [key]: value,
+      },
+    }))
+  }
+
+  const addEmbyBinding = (index: number, userID: string) => {
+    const user = embyUsers.find(u => u.emby_user_id === userID)
+    if (!user) return
+    updateInstance(index, cur => {
+      const existing = cur.host_policy?.bound_emby_users ?? []
+      if (existing.some(u => u.id === user.emby_user_id)) return cur
+      return {
+        ...cur,
+        host_policy: {
+          ...defaultPluginHostPolicy,
+          ...(cur.host_policy ?? {}),
+          bound_emby_users: [
+            ...existing,
+            { id: user.emby_user_id, name: user.display_name || user.emby_user_name || user.emby_user_id },
+          ],
+        },
+      }
+    })
+  }
+
+  const removeEmbyBinding = (index: number, userID: string) => {
+    updateInstance(index, cur => ({
+      ...cur,
+      host_policy: {
+        ...defaultPluginHostPolicy,
+        ...(cur.host_policy ?? {}),
+        bound_emby_users: (cur.host_policy?.bound_emby_users ?? []).filter(u => u.id !== userID),
+      },
+    }))
+  }
+
+  const removeInstance = (index: number) => {
+    onChange(instances.filter((_, idx) => idx !== index))
     setTestResults({})
   }
 
-  const testStorage = async (index: number) => {
-    const entry = storages[index]
-    if (!entry) return
-    if (!entry.base_url.trim()) {
+  const testInstance = async (index: number) => {
+    const inst = instances[index]
+    if (!inst) return
+    const pType = normalizePluginType(inst.type) || "webdav"
+    if ((pType === "webdav" || pType === "openlist") && !(inst.base_url ?? "").trim()) {
       onNotify("error", "请先填写服务地址 Base URL")
       return
     }
     setTestingIndex(index)
     try {
-      const res = await apiFetch("/api/storages/test", {
+      const res = await apiFetch(`/api/plugins/${encodeURIComponent(pType)}/instances/test`, {
         method: "POST",
-        body: JSON.stringify(entry),
+        body: JSON.stringify(inst),
       })
       const data = await res.json()
       if (!res.ok) {
@@ -66,7 +303,7 @@ export default function StoragePoolSection({ storages, onChange, onNotify }: Sto
       }
       const msg = `连接成功 · 根目录共 ${data.root_entries ?? 0} 项`
       setTestResults(prev => ({ ...prev, [index]: { ok: true, message: msg } }))
-      onNotify("success", `${entry.name || entry.type} ${msg}`)
+      onNotify("success", `${inst.name || pType} ${msg}`)
     } catch (err: unknown) {
       const msg = getErrorMessage(err, "连接测试失败")
       setTestResults(prev => ({ ...prev, [index]: { ok: false, message: msg } }))
@@ -76,58 +313,144 @@ export default function StoragePoolSection({ storages, onChange, onNotify }: Sto
     }
   }
 
+  const executeActionRequest = async (inst: PluginInstance, action: PluginActionSpec, params: Record<string, unknown>) => {
+    const pType = normalizePluginType(inst.type)
+    const key = `${inst.id}:${action.id}`
+    setRunningActionKey(key)
+    try {
+      const res = await apiFetch(`/api/plugins/${encodeURIComponent(pType)}/instances/${encodeURIComponent(inst.id || inst.name)}/actions/${encodeURIComponent(action.id)}`, {
+        method: "POST",
+        body: JSON.stringify({ params }),
+      })
+      const data = await res.json()
+      if (!res.ok) {
+        throw new Error(data.error || `${action.title} 执行失败`)
+      }
+      onNotify("success", data.message || `${action.title} 执行完成`)
+      setPendingAction(null)
+    } catch (err: unknown) {
+      onNotify("error", getErrorMessage(err, `${action.title} 执行失败`))
+    } finally {
+      setRunningActionKey(null)
+    }
+  }
+
+  const runAction = async (inst: PluginInstance, action: PluginActionSpec) => {
+    if ((action.input_schema?.fields?.length ?? 0) > 0) {
+      setPendingAction({ inst, action })
+      return
+    }
+    await executeActionRequest(inst, action, {})
+  }
+
+  const applyAuthResultToInstance = (index: number, result: Record<string, unknown>) => {
+    updateInstance(index, cur => {
+      const nextExtra = { ...(cur.extra ?? {}) }
+      let nextToken = cur.token ?? ""
+      if (typeof result.cookie === "string" && result.cookie) {
+        nextToken = result.cookie
+        nextExtra.cookie = result.cookie
+      } else if (typeof result.token === "string" && result.token) {
+        nextToken = result.token
+      }
+      if (typeof result.access_token === "string" && result.access_token) {
+        nextExtra.access_token = result.access_token
+      }
+      if (typeof result.refresh_token === "string" && result.refresh_token) {
+        nextExtra.refresh_token = result.refresh_token
+        if (!nextToken) nextToken = result.refresh_token
+      }
+      const nextName = (cur.name || "").trim() || String(result.account_name || result.user_name || "")
+      return {
+        ...cur,
+        name: nextName,
+        token: nextToken,
+        extra: nextExtra,
+      }
+    })
+    onNotify("success", "插件认证凭证已自动回填，请记得保存配置")
+  }
+
   return (
     <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-sm font-medium text-foreground">WebDAV / OpenList 云存储</h2>
+          <h2 className="text-sm font-medium text-foreground">外部网盘插件中心（UDS 动态驱动）</h2>
           <p className="text-xs text-muted-foreground">
-            支持任意 WebDAV 服务与 OpenList / AList v3 网盘聚合；STRM 始终生成云端网盘 302/代理播放地址
+            根据已加载插件的 Manifest 自动渲染配置项；QPS 限流、并发槽位与 Emby 用户绑定由 Hexgate 核心统一调度执行
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="xs" onClick={() => addStorage("webdav")} className="bg-card hover:bg-[var(--color-surface-hover)]">
-            <Plus className="h-3.5 w-3.5" />
-            添加 WebDAV
-          </Button>
-          <Button variant="outline" size="xs" onClick={() => addStorage("openlist")} className="bg-card hover:bg-[var(--color-surface-hover)]">
-            <Plus className="h-3.5 w-3.5" />
-            添加 OpenList
-          </Button>
+          {loadingPlugins && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />}
+          {availablePlugins.map(plug => (
+            <Button
+              key={plug.id}
+              variant="outline"
+              size="xs"
+              onClick={() => addInstance(plug.id)}
+              className="bg-card hover:bg-[var(--color-surface-hover)]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              添加 {plug.display_name || plug.id}
+            </Button>
+          ))}
         </div>
       </div>
 
-      {storages.length === 0 ? (
+      {instances.length === 0 ? (
         <div className="space-y-3 rounded-md border border-dashed border-border bg-card/40 p-6 text-center">
           <Cloud className="mx-auto h-6 w-6 text-muted-foreground/70" />
           <div className="space-y-1">
-            <p className="text-xs font-medium text-foreground">暂未配置 WebDAV 或 OpenList 存储</p>
-            <p className="text-xs text-muted-foreground">添加后可直接用于 STRM 生成、识别整理、文件管理以及 Emby 播放直连/代理</p>
-          </div>
-          <div className="flex justify-center gap-2">
-            <Button variant="outline" size="xs" onClick={() => addStorage("openlist")}>
-              <Plus className="h-3.5 w-3.5" />添加 OpenList
-            </Button>
-            <Button variant="outline" size="xs" onClick={() => addStorage("webdav")}>
-              <Plus className="h-3.5 w-3.5" />添加 WebDAV
-            </Button>
+            <p className="text-xs font-medium text-foreground">暂未配置外部网盘插件实例</p>
+            <p className="text-xs text-muted-foreground">点击上方按钮添加插件实例，支持动态扩展与统一流控 / Emby 用户绑定</p>
           </div>
         </div>
       ) : (
         <div className="space-y-3">
-          {storages.map((entry, index) => {
+          {instances.map((inst, index) => {
+            const pType = normalizePluginType(inst.type) || "webdav"
+            const manifest = manifestMap[pType] || {
+              id: pType,
+              display_name: pType.toUpperCase(),
+              version: "unknown",
+              api_version: "vfs.v1",
+              capabilities: [],
+              config_schema: { fields: [] },
+            }
+            const desc = descriptorMap[pType]
             const testResult = testResults[index]
             const isTesting = testingIndex === index
+            const fields = manifest.config_schema?.fields ?? []
+            const policy = inst.host_policy ?? defaultPluginHostPolicy
+            const boundUsers = policy.bound_emby_users ?? []
+            const availableUsers = embyUsers.filter(u => !boundUsers.some(b => b.id === u.emby_user_id))
+            const showPolicy = expandedPolicy[index] ?? (
+              (policy.qps ?? 0) > 0 ||
+              (policy.download_qps ?? 0) > 0 ||
+              (policy.max_concurrent ?? 0) > 0 ||
+              Boolean(policy.load_balance_enabled) ||
+              (policy.priority ?? 0) !== 0 ||
+              boundUsers.length > 0
+            )
+
             return (
-              <Card key={index} className="bg-card">
+              <Card key={inst.id || index} className="bg-card">
                 <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 pb-3">
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <CardTitle className="text-sm font-medium">{entry.name || `云存储 #${index + 1}`}</CardTitle>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <CardTitle className="text-sm font-medium">{inst.name || `插件实例 #${index + 1}`}</CardTitle>
                     <Badge variant="outline" className="font-mono text-[10px] uppercase">
-                      {entry.type === "openlist" ? "OpenList" : "WebDAV"}
+                      {manifest.display_name || pType}
                     </Badge>
+                    {desc && (
+                      <Badge
+                        variant="outline"
+                        className={`text-[10px] ${desc.running ? "border-emerald-500/40 text-emerald-500" : "border-amber-500/40 text-amber-500"}`}
+                      >
+                        {desc.running ? `插件在线 v${manifest.version}` : "插件未运行"}
+                      </Badge>
+                    )}
                     <label className="flex items-center gap-1.5 text-xs cursor-pointer">
-                      <Switch checked={entry.enabled} onCheckedChange={v => updateField(index, "enabled", v)} />
+                      <Switch checked={inst.enabled} onCheckedChange={v => updateField(index, "enabled", v)} />
                       启用
                     </label>
                     {testResult && (
@@ -137,127 +460,270 @@ export default function StoragePoolSection({ storages, onChange, onNotify }: Sto
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(manifest.auth_flows ?? []).map(flow => (
+                      <Button
+                        key={flow.id}
+                        variant="outline"
+                        size="xs"
+                        onClick={() => setPendingAuth({ index, pluginId: pType, flow })}
+                      >
+                        <KeyRound className="h-3.5 w-3.5" />
+                        {flow.title}
+                      </Button>
+                    ))}
+                    {(manifest.actions ?? []).map(act => {
+                      const actKey = `${inst.id}:${act.id}`
+                      const busy = runningActionKey === actKey
+                      return (
+                        <Button
+                          key={act.id}
+                          variant="outline"
+                          size="xs"
+                          disabled={busy}
+                          onClick={() => runAction(inst, act)}
+                        >
+                          {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                          {act.title}
+                        </Button>
+                      )
+                    })}
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => setExpandedPolicy(prev => ({ ...prev, [index]: !showPolicy }))}
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5" />
+                      宿主策略 {boundUsers.length > 0 ? `(${boundUsers.length} 绑定)` : ""}
+                    </Button>
                     <Button
                       variant="outline"
                       size="xs"
                       disabled={isTesting}
-                      onClick={() => testStorage(index)}
+                      onClick={() => testInstance(index)}
                       className="bg-card hover:bg-[var(--color-surface-hover)]"
                     >
                       {isTesting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />}
                       测试连接
                     </Button>
-                    <Button variant="ghost" size="icon-sm" onClick={() => removeStorage(index)} title="删除该存储">
+                    <Button variant="ghost" size="icon-sm" onClick={() => removeInstance(index)} title="删除该实例">
                       <Trash2 className="h-3.5 w-3.5 text-destructive" />
                     </Button>
                   </div>
                 </CardHeader>
 
-                <CardContent className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">存储名称（唯一标识）</Label>
-                    <Input
-                      value={entry.name}
-                      onChange={e => updateField(index, "name", e.target.value)}
-                      placeholder="例如：openlist-quark / my-webdav"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">存储类型</Label>
-                    <Select
-                      value={entry.type}
-                      onValueChange={v => updateField(index, "type", v as StorageType)}
-                    >
-                      <SelectTrigger><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="openlist">OpenList / AList v3</SelectItem>
-                        <SelectItem value="webdav">WebDAV</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">播放模式</Label>
-                    <Select
-                      value={entry.stream_mode || "auto"}
-                      onValueChange={v => updateField(index, "stream_mode", v as StorageStreamMode)}
-                    >
-                      <SelectTrigger><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="auto">自动判断（推荐）</SelectItem>
-                        <SelectItem value="redirect">302 重定向直连</SelectItem>
-                        <SelectItem value="proxy">Hexgate 服务端代理</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-
-                  <div className="space-y-1.5 sm:col-span-2">
-                    <Label className="text-xs">服务地址 Base URL</Label>
-                    <Input
-                      value={entry.base_url}
-                      onChange={e => updateField(index, "base_url", e.target.value)}
-                      placeholder={entry.type === "openlist" ? "http://127.0.0.1:5244" : "https://dav.example.com/dav"}
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">远程根路径 Root Path</Label>
-                    <Input
-                      value={entry.root_path}
-                      onChange={e => updateField(index, "root_path", e.target.value)}
-                      placeholder="/"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">用户名{entry.type === "openlist" ? "（若用 Token 可留空）" : ""}</Label>
-                    <Input
-                      value={entry.username}
-                      onChange={e => updateField(index, "username", e.target.value)}
-                      placeholder="username"
-                      autoComplete="off"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">密码</Label>
-                    <Input
-                      type="password"
-                      value={entry.password}
-                      onChange={e => updateField(index, "password", e.target.value)}
-                      placeholder="••••••••"
-                      autoComplete="new-password"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">{entry.type === "openlist" ? "API Token（优先于账密）" : "Bearer Token（可选）"}</Label>
-                    <Input
-                      type="password"
-                      value={entry.token}
-                      onChange={e => updateField(index, "token", e.target.value)}
-                      placeholder="可选静态令牌"
-                      autoComplete="off"
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2 sm:col-span-2 lg:col-span-3 pt-1">
-                    <p className="text-[11px] text-muted-foreground">
-                      {entry.type === "webdav"
-                        ? "WebDAV 含认证请求头时自动模式会走代理播放，避免凭据泄露在 302 跳转链接中。"
-                        : "OpenList 获取网盘直链无特殊请求头时自动走 302 直连；带防盗链请求头时走代理。"}
-                    </p>
-                    <label className="flex items-center gap-1.5 text-xs whitespace-nowrap cursor-pointer">
-                      <Switch
-                        checked={entry.insecure_tls}
-                        onCheckedChange={v => updateField(index, "insecure_tls", v)}
+                <CardContent className="space-y-4">
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    <div className="space-y-1.5">
+                      <Label className="text-xs">实例名称（唯一标识）</Label>
+                      <Input
+                        value={inst.name}
+                        onChange={e => updateField(index, "name", e.target.value)}
+                        placeholder={`例如：${pType}-main`}
                       />
-                      跳过 TLS 证书校验
-                    </label>
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label className="text-xs">插件类型</Label>
+                      <Select value={pType} onValueChange={v => updateField(index, "type", v)}>
+                        <SelectTrigger><SelectValue /></SelectTrigger>
+                        <SelectContent>
+                          {availablePlugins.map(plug => (
+                            <SelectItem key={plug.id} value={plug.id}>
+                              {plug.display_name || plug.id}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    {fields.map(field => {
+                      const rawVal = getSchemaFieldValue(inst, field)
+                      if (field.type === "boolean") {
+                        return (
+                          <div key={field.key} className="flex items-end pb-2">
+                            <label className="flex items-center gap-2 text-xs cursor-pointer">
+                              <Switch
+                                checked={Boolean(rawVal)}
+                                onCheckedChange={v => updateField(index, field.key, v)}
+                              />
+                              <span>{field.label}</span>
+                            </label>
+                          </div>
+                        )
+                      }
+                      if (field.type === "select" && Array.isArray(field.options)) {
+                        const strVal = String(rawVal ?? field.default ?? field.options[0] ?? "")
+                        return (
+                          <div key={field.key} className="space-y-1.5">
+                            <Label className="text-xs">{field.label}</Label>
+                            <Select value={strVal} onValueChange={v => updateField(index, field.key, v)}>
+                              <SelectTrigger><SelectValue /></SelectTrigger>
+                              <SelectContent>
+                                {field.options.map(opt => (
+                                  <SelectItem key={opt || "__empty"} value={opt}>
+                                    {field.key === "stream_mode" ? (STREAM_MODE_LABELS[opt] || opt || "默认") : opt}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        )
+                      }
+                      const inputType = field.type === "password" ? "password" : field.type === "number" ? "number" : "text"
+                      const spanClass = field.key === "base_url" ? "sm:col-span-2" : ""
+                      return (
+                        <div key={field.key} className={`space-y-1.5 ${spanClass}`}>
+                          <Label className="text-xs">
+                            {field.label}
+                            {field.required && <span className="text-destructive ml-0.5">*</span>}
+                          </Label>
+                          <Input
+                            type={inputType}
+                            value={String(rawVal ?? "")}
+                            onChange={e => updateField(
+                              index,
+                              field.key,
+                              field.type === "number" ? Number(e.target.value || 0) : e.target.value
+                            )}
+                            placeholder={field.placeholder || ""}
+                            autoComplete={field.type === "password" ? "new-password" : "off"}
+                          />
+                          {field.help && <p className="text-[11px] text-muted-foreground">{field.help}</p>}
+                        </div>
+                      )
+                    })}
                   </div>
+
+                  {showPolicy && (
+                    <div className="rounded-md border border-border/80 bg-muted/20 p-3 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-foreground">宿主统一策略（QPS 限流 / 并发控制 / Emby 用户绑定）</span>
+                        <span className="text-[11px] text-muted-foreground">由 Hexgate 核心统一执行，与具体网盘插件解耦</span>
+                      </div>
+                      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                        <div className="space-y-1">
+                          <Label className="text-[11px]">元数据 API QPS（0=不限）</Label>
+                          <Input
+                            type="number"
+                            step="0.1"
+                            min="0"
+                            value={policy.qps ?? 0}
+                            onChange={e => updatePolicy(index, "qps", Math.max(0, Number(e.target.value) || 0))}
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-[11px]">取链 Download QPS（0=跟随全局）</Label>
+                          <Input
+                            type="number"
+                            step="0.1"
+                            min="0"
+                            value={policy.download_qps ?? 0}
+                            onChange={e => updatePolicy(index, "download_qps", Math.max(0, Number(e.target.value) || 0))}
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-[11px]">最大并发数（0=不限）</Label>
+                          <Input
+                            type="number"
+                            min="0"
+                            value={policy.max_concurrent ?? 0}
+                            onChange={e => updatePolicy(index, "max_concurrent", Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-[11px]">优先级 & 负载均衡</Label>
+                          <div className="flex items-center gap-2">
+                            <Input
+                              type="number"
+                              value={policy.priority ?? 0}
+                              onChange={e => updatePolicy(index, "priority", Math.floor(Number(e.target.value) || 0))}
+                              className="w-20"
+                              title="优先级（越大越优先）"
+                            />
+                            <label className="flex items-center gap-1.5 text-xs whitespace-nowrap cursor-pointer">
+                              <Switch
+                                checked={Boolean(policy.load_balance_enabled)}
+                                onCheckedChange={v => updatePolicy(index, "load_balance_enabled", v)}
+                              />
+                              负载均衡
+                            </label>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5 pt-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Users className="h-3.5 w-3.5 text-muted-foreground" />
+                          <Label className="text-xs">绑定 Emby 用户</Label>
+                          {availableUsers.length > 0 && (
+                            <Select value="" onValueChange={v => v && addEmbyBinding(index, v)}>
+                              <SelectTrigger className="h-7 w-48 text-xs">
+                                <SelectValue placeholder="选择要绑定的 Emby 用户..." />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {availableUsers.map(u => (
+                                  <SelectItem key={u.emby_user_id} value={u.emby_user_id}>
+                                    {u.display_name || u.emby_user_name || u.emby_user_id}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {boundUsers.length === 0 ? (
+                            <span className="text-[11px] text-muted-foreground">未绑定特定 Emby 用户（按存储名或默认优先级路由）</span>
+                          ) : (
+                            boundUsers.map(user => (
+                              <Badge key={user.id} variant="outline" className="gap-1 text-xs font-normal">
+                                {user.name || user.id}
+                                <button
+                                  type="button"
+                                  onClick={() => removeEmbyBinding(index, user.id)}
+                                  className="ml-0.5 rounded-full hover:bg-muted p-0.5"
+                                  title="解除绑定"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </Badge>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </CardContent>
               </Card>
             )
           })}
         </div>
       )}
+
+      <PluginActionModal
+        open={Boolean(pendingAction)}
+        pluginId={pendingAction ? (normalizePluginType(pendingAction.inst.type) || pendingAction.inst.type) : ""}
+        instanceName={pendingAction?.inst.name || ""}
+        action={pendingAction?.action || null}
+        running={Boolean(pendingAction && runningActionKey === `${pendingAction.inst.id}:${pendingAction.action.id}`)}
+        onClose={() => setPendingAction(null)}
+        onSubmit={params => {
+          if (pendingAction) {
+            void executeActionRequest(pendingAction.inst, pendingAction.action, params)
+          }
+        }}
+      />
+
+      <PluginAuthModal
+        open={Boolean(pendingAuth)}
+        pluginId={pendingAuth?.pluginId || ""}
+        flow={pendingAuth?.flow || null}
+        onClose={() => setPendingAuth(null)}
+        onCompleted={result => {
+          if (pendingAuth) {
+            applyAuthResultToInstance(pendingAuth.index, result)
+          }
+        }}
+      />
     </section>
   )
 }

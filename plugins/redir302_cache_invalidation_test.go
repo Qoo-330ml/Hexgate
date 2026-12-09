@@ -14,7 +14,6 @@ import (
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"go.uber.org/zap"
 
-	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 )
 
@@ -55,23 +54,10 @@ func TestPurgeDownloadCachesForAccount(t *testing.T) {
 	// 没有 accountName 的旧记录：靠 cacheKey 关联删除。
 	seedLastIssuedEntry(r, "media/a.mkv|ua=UA1", "", now)
 	seedLastIssuedEntry(r, "__pickcode:pc-b|ua=UA1", "acct-b", now)
-	r.instantRedirectCache.Store("instant|media/a.mkv|1|SHA|acct-a", &instantRedirectCacheEntry{
-		downloadURL:   "https://cdn.example.com/instant-a",
-		expireAt:      now.Add(time.Hour),
-		targetAccount: "acct-a",
-	})
-	r.instantRedirectCache.Store("instant|media/a.mkv|1|SHA|acct-b", &instantRedirectCacheEntry{
-		downloadURL:   "https://cdn.example.com/instant-b",
-		expireAt:      now.Add(time.Hour),
-		targetAccount: "acct-b",
-	})
-	r.instantSourceDLCache.Store("acct-a|pc-a", &instantSourceDownloadCacheEntry{expireAt: now.Add(time.Hour)})
-	r.instantSourceCache.Store("source|acct-a|media/a.mkv", &instantSourceCacheEntry{expireAt: now.Add(time.Hour)})
-
 	removed := r.purgeDownloadCachesForAccount("acct-a")
-	// 2 个 downloadCache + 2 个 lastIssuedURL + 3 个秒传缓存。
-	if removed != 7 {
-		t.Fatalf("expected 7 purged entries, got %d", removed)
+	// 2 个 downloadCache + 2 个 lastIssuedURL。
+	if removed != 4 {
+		t.Fatalf("expected 4 purged entries, got %d", removed)
 	}
 	for _, key := range []string{"__pickcode:pc-a|ua=UA1", "media/a.mkv|ua=UA1"} {
 		if syncMapHas(&r.downloadCache, key) {
@@ -86,18 +72,6 @@ func TestPurgeDownloadCachesForAccount(t *testing.T) {
 	}
 	if !syncMapHas(&r.lastIssuedURL, "__pickcode:pc-b|ua=UA1") {
 		t.Fatal("expected other account last issued URL to be kept")
-	}
-	if syncMapHas(&r.instantRedirectCache, "instant|media/a.mkv|1|SHA|acct-a") {
-		t.Fatal("expected instant redirect cache for removed account to be purged")
-	}
-	if !syncMapHas(&r.instantRedirectCache, "instant|media/a.mkv|1|SHA|acct-b") {
-		t.Fatal("expected instant redirect cache for other account to be kept")
-	}
-	if syncMapHas(&r.instantSourceDLCache, "acct-a|pc-a") {
-		t.Fatal("expected instant source download cache for removed account to be purged")
-	}
-	if syncMapHas(&r.instantSourceCache, "source|acct-a|media/a.mkv") {
-		t.Fatal("expected instant source cache for removed account to be purged")
 	}
 }
 
@@ -147,23 +121,6 @@ func TestPurgeCachesForConfigCookieChanges(t *testing.T) {
 		}
 	})
 
-	t.Run("removed guest purges instant caches", func(t *testing.T) {
-		r := newCacheInvalidationTestRedir()
-		oldGuests := []*guestEntry{{name: "guest-1", configName: "g1", cookie: "GUEST-1"}}
-		r.instantRedirectCache.Store("instant|media/a.mkv|1|SHA|guest-1", &instantRedirectCacheEntry{
-			downloadURL:   "https://cdn.example.com/guest-1",
-			expireAt:      now.Add(time.Hour),
-			targetAccount: "guest-1",
-		})
-
-		if removed := r.purgeCachesForConfigCookieChanges(mainConfig(), nil, oldGuests); removed != 1 {
-			t.Fatalf("expected 1 purged instant entry, got %d", removed)
-		}
-		if syncMapHas(&r.instantRedirectCache, "instant|media/a.mkv|1|SHA|guest-1") {
-			t.Fatal("expected removed guest instant cache to be purged")
-		}
-	})
-
 	t.Run("config snapshot avoids purging on runtime login failure", func(t *testing.T) {
 		r := newCacheInvalidationTestRedir()
 		oldDrivers := []*driverEntry{driverEntryFor("acct-a", "COOKIE-A")}
@@ -185,8 +142,8 @@ func TestRemoveRuntimeCookiePurgesAccountCaches(t *testing.T) {
 	now := time.Now()
 	r := newCacheInvalidationTestRedir()
 	r.driverEntries = []*driverEntry{
-		{dualDriver: dualdriver.NewDualDriver(nil), name: "acct-a", configName: "a", cookie: "COOKIE-A"},
-		{dualDriver: dualdriver.NewDualDriver(nil), name: "acct-b", configName: "b", cookie: "COOKIE-B"},
+		{name: "acct-a", configName: "a", cookie: "COOKIE-A"},
+		{name: "acct-b", configName: "b", cookie: "COOKIE-B"},
 	}
 	seedDownloadCacheEntry(r, "__pickcode:pc-a|ua=UA", "acct-a", now)
 	seedDownloadCacheEntry(r, "__pickcode:pc-b|ua=UA", "acct-b", now)
@@ -289,9 +246,6 @@ func TestHandleCacheInvalidateAllAndAuth(t *testing.T) {
 	r := newCacheInvalidationTestRedir()
 	seedDownloadCacheEntry(r, "__pickcode:pc1|ua=UA1", "acct-a", now)
 	seedLastIssuedEntry(r, "__pickcode:pc1|ua=UA1", "acct-a", now)
-	r.instantRedirectCache.Store("instant|media/a.mkv|1|SHA|guest-1", &instantRedirectCacheEntry{targetAccount: "guest-1"})
-	r.instantSourceCache.Store("source|acct-a|media/a.mkv", &instantSourceCacheEntry{})
-	r.instantSourceDLCache.Store("acct-a|pc1", &instantSourceDownloadCacheEntry{})
 
 	// 非 POST 必须被拒绝，且不能清理任何缓存。
 	rec := httptest.NewRecorder()
@@ -330,10 +284,10 @@ func TestHandleCacheInvalidateAllAndAuth(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Removed != 5 {
-		t.Fatalf("expected 5 removed entries for all=true, got %d", resp.Removed)
+	if resp.Removed != 2 {
+		t.Fatalf("expected 2 removed entries for all=true, got %d", resp.Removed)
 	}
-	for _, cache := range []*sync.Map{&r.downloadCache, &r.lastIssuedURL, &r.instantRedirectCache, &r.instantSourceCache, &r.instantSourceDLCache} {
+	for _, cache := range []*sync.Map{&r.downloadCache, &r.lastIssuedURL} {
 		if size := countSyncMap(cache); size != 0 {
 			t.Fatalf("expected cache to be empty after all=true, got %d entries", size)
 		}

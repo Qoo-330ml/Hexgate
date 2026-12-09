@@ -1,4 +1,4 @@
-.PHONY: build-frontend build-go build-drivers generate-caddyfile start-caddy start-server start stop clean help
+.PHONY: build-frontend build-go build-core build-drivers package-release verify-core-deps test-all generate-caddyfile start-caddy start-server start stop clean help
 
 # 启用并行编译（4线程）
 MAKEFLAGS += -j8
@@ -14,6 +14,7 @@ SERVER_BIN := $(PROJECT_ROOT)/server
 DRIVER_DIR := $(PROJECT_ROOT)/plugins/drivers
 WEBDAV_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-webdav
 OPENLIST_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-openlist
+P115_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-115
 
 # 配置文件
 CONFIG_FILE := $(PROJECT_ROOT)/data/config.yaml
@@ -64,7 +65,55 @@ $(OPENLIST_DRIVER_BIN): $(GO_SOURCES) drivers/openlist/go.mod pkg/vfsplugin/go.m
 	@mkdir -p $(DRIVER_DIR)
 	$(GO) build -C drivers/openlist -ldflags="$(SERVER_LDFLAGS)" -o $(OPENLIST_DRIVER_BIN) .
 
-build-drivers: $(WEBDAV_DRIVER_BIN) $(OPENLIST_DRIVER_BIN)
+$(P115_DRIVER_BIN): $(GO_SOURCES) drivers/115/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译 115 驱动插件 ==="
+	@mkdir -p $(DRIVER_DIR)
+	$(GO) build -C drivers/115 -ldflags="$(SERVER_LDFLAGS)" -o $(P115_DRIVER_BIN) .
+
+build-drivers: $(WEBDAV_DRIVER_BIN) $(OPENLIST_DRIVER_BIN) $(P115_DRIVER_BIN)
+
+# 仅编译纯内核二进制（frontend + caddy + server，不包含任何网盘驱动）
+build-core: build-frontend $(CADDY_BIN) $(SERVER_BIN)
+	@echo "=== 纯内核 hexgate-core 构建完成 ==="
+
+# 校验内核依赖树不包含任何网盘驱动 SDK
+verify-core-deps:
+	@echo "=== 校验 cmd/server 与 cmd/caddy 纯内核依赖树 ==="
+	@bad=$$(GOWORK=off $(GO) list -deps ./cmd/server ./cmd/caddy | grep -E "driver115|driver115open|webdav|openlist|aliyun-oss|crypt2go|aead/ecdh" || true); \
+	if [ -n "$$bad" ]; then \
+		echo "发现非内核驱动依赖:"; \
+		echo "$$bad"; \
+		exit 1; \
+	fi
+	@echo "纯内核依赖树校验通过（零具体网盘驱动依赖）"
+
+# 运行主程序、契约包与全部外部驱动插件测试
+test-all: | check-go
+	@echo "=== 运行全模块单元测试 ==="
+	GOWORK=off $(GO) test -count=1 ./...
+	GOWORK=off $(GO) test -C pkg/vfsplugin -count=1 ./...
+	GOWORK=off $(GO) test -C drivers/webdav -count=1 ./...
+	GOWORK=off $(GO) test -C drivers/openlist -count=1 ./...
+	GOWORK=off $(GO) test -C drivers/115 -count=1 ./...
+
+# 打包纯内核包与可热插拔驱动发布包
+package-release: build-core build-drivers
+	@echo "=== 生成多产物发布包 ==="
+	@os=$$($(GO) env GOOS); arch=$$($(GO) env GOARCH); \
+	out=$(PROJECT_ROOT)/dist; \
+	stage=$$out/.stage; \
+	rm -rf "$$stage"; \
+	mkdir -p "$$out" "$$stage/core/data" "$$stage/core/frontend"; \
+	cp $(SERVER_BIN) "$$stage/core/hexgate-server"; \
+	cp $(CADDY_BIN) "$$stage/core/caddy"; \
+	cp $(PROJECT_ROOT)/data/config.example.yaml "$$stage/core/data/config.example.yaml"; \
+	cp -R $(PROJECT_ROOT)/frontend/dist "$$stage/core/frontend/dist"; \
+	tar -czf "$$out/hexgate-core-$$os-$$arch.tar.gz" -C "$$stage/core" .; \
+	for drv in webdav openlist 115; do \
+		tar -czf "$$out/hexgate-driver-$$drv-$$os-$$arch.tar.gz" -C "$(DRIVER_DIR)" "hexgate-driver-$$drv"; \
+	done; \
+	rm -rf "$$stage"; \
+	ls -lh "$$out"
 
 # 编译所有 Go 二进制文件（并行执行）
 build-go: $(CADDY_BIN) $(SERVER_BIN) build-drivers
@@ -204,19 +253,24 @@ stop:
 clean:
 	@echo "=== 清理构建文件 ==="
 	rm -f $(CADDY_BIN) $(SERVER_BIN)
-	rm -rf $(DRIVER_DIR) frontend/dist
+	rm -rf $(DRIVER_DIR) frontend/dist $(PROJECT_ROOT)/dist
 
 # 帮助信息
 help:
 	@echo "可用命令:"
-	@echo "  make build          - 编译前端和 Go 二进制文件"
-	@echo "  make build-frontend - 仅编译前端"
-	@echo "  make build-go       - 仅编译 Go 二进制（caddy/server）"
-	@echo "  make build-no-obf   - 兼容旧命令，等同于 make build-go"
-	@echo "  make start          - 构建并启动所有服务"
-	@echo "  make start-no-build - 不构建，直接启动所有服务"
-	@echo "  make stop           - 停止管理服务器和 Caddy"
-	@echo "  make start-caddy    - 启动 Caddy (需要先构建)"
-	@echo "  make start-server   - 启动管理服务器 (需要先构建)"
-	@echo "  make clean          - 清理构建文件"
-	@echo "  make help           - 显示帮助信息"
+	@echo "  make build           - 编译前端、纯内核与全部外置驱动插件"
+	@echo "  make build-core      - 仅编译纯内核（frontend + caddy + server）"
+	@echo "  make build-drivers   - 仅编译全部外置网盘驱动插件 (hexgate-driver-*)"
+	@echo "  make build-frontend  - 仅编译前端"
+	@echo "  make build-go        - 仅编译全部 Go 二进制（caddy/server + plugins）"
+	@echo "  make package-release - 打包纯内核 tar.gz 与各驱动独立热插拔包"
+	@echo "  make verify-core-deps- 检查 cmd/server 与 cmd/caddy 零网盘 SDK 依赖"
+	@echo "  make test-all        - 运行主程序、pkg/vfsplugin 与全部插件测试"
+	@echo "  make build-no-obf    - 兼容旧命令，等同于 make build-go"
+	@echo "  make start           - 构建并启动所有服务"
+	@echo "  make start-no-build  - 不构建，直接启动所有服务"
+	@echo "  make stop            - 停止管理服务器和 Caddy"
+	@echo "  make start-caddy     - 启动 Caddy (需要先构建)"
+	@echo "  make start-server    - 启动管理服务器 (需要先构建)"
+	@echo "  make clean           - 清理构建文件"
+	@echo "  make help            - 显示帮助信息"

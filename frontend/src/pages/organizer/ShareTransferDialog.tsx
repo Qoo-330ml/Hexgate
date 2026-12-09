@@ -86,7 +86,7 @@ export default function ShareTransferDialog({
       <DialogContent className="bg-card">
         <DialogHeader>
           <DialogTitle>分享转存</DialogTitle>
-          <DialogDescription>接收 115 分享链接到指定来源目录，然后自动执行识别整理和 STRM 生成。</DialogDescription>
+          <DialogDescription>接收网盘分享链接到指定来源目录（由具备分享转存能力的插件执行），随后自动识别整理并生成 STRM。</DialogDescription>
         </DialogHeader>
         <div className="grid gap-4">
           <label className="flex items-center gap-2 text-sm"><Switch checked={shareTransfer.enabled} onCheckedChange={v => onUpdateShareTransfer("enabled", v)} />启用分享转存接口</label>

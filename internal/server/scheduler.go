@@ -9,7 +9,7 @@ import (
 
 	"github.com/robfig/cron/v3"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
+	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 )
 
@@ -213,9 +213,11 @@ func reloadCronScheduler() {
 				return
 			}
 			for _, cookieEntry := range activeCookies {
-				d := &driver115.Driver115{}
-				d.SetAccountName(cookieEntry.Name)
-				d.InitClients(cookieEntry.Cookie)
+				d, err := dualdriver.NewCookie115DualDriver(cookieEntry.Name, cookieEntry.Cookie, signInCfg.Cookies.QPS, "")
+				if err != nil {
+					store.LogSystem("warn", "115", fmt.Sprintf("自动签到失败 [%s]: %v", cookieEntry.Name, err))
+					continue
+				}
 				result, err := d.SignIn(context.Background())
 				if err != nil {
 					store.LogSystem("warn", "115", fmt.Sprintf("自动签到失败 [%s]: %v", cookieEntry.Name, err))

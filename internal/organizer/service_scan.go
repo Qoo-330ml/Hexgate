@@ -7,12 +7,12 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
-func (s *Service) processMovieFile(ctx context.Context, drv *dualdriver.DualDriver, tmdb *TMDBClient, task gcfg.OrganizerTask, file models.File, destID string) error {
+func (s *Service) processMovieFile(ctx context.Context, drv *dualdriver.DualDriver, tmdb *TMDBClient, task gcfg.OrganizerTask, file vfs.File, destID string) error {
 	parsed := ParseMediaName(file.Name)
 	match, err := tmdb.SearchParsedMovie(ctx, parsed)
 	if err != nil {
@@ -154,7 +154,7 @@ func looksLikeSeasonDir(name string) bool {
 	return isSeasonDirectoryName(name)
 }
 
-func (s *Service) processFolder(ctx context.Context, drv *dualdriver.DualDriver, tmdb *TMDBClient, task gcfg.OrganizerTask, mediaExts map[string]bool, rootPath string, folder models.File, movieDestID, tvDestID string) error {
+func (s *Service) processFolder(ctx context.Context, drv *dualdriver.DualDriver, tmdb *TMDBClient, task gcfg.OrganizerTask, mediaExts map[string]bool, rootPath string, folder vfs.File, movieDestID, tvDestID string) error {
 	items, err := drv.ListFiles(ctx, folder.ID)
 	if err != nil {
 		return fmt.Errorf("列出目录失败 [%s]: %w", folder.Name, err)
@@ -162,7 +162,7 @@ func (s *Service) processFolder(ctx context.Context, drv *dualdriver.DualDriver,
 	if isSeriesFolder(items) {
 		return s.processTVFolder(ctx, drv, tmdb, task, mediaExts, folder, items, tvDestID)
 	}
-	var videos []models.File
+	var videos []vfs.File
 	for _, item := range items {
 		if item.IsDir() || !isVideoFile(item.Name, mediaExts) || tooSmall(item.Size, task.MinVideoSizeMB) {
 			continue
@@ -176,7 +176,7 @@ func (s *Service) processFolder(ctx context.Context, drv *dualdriver.DualDriver,
 	return s.processMovieFolder(ctx, drv, tmdb, task, folder, videos, movieDestID)
 }
 
-func (s *Service) processMovieFolder(ctx context.Context, drv *dualdriver.DualDriver, tmdb *TMDBClient, task gcfg.OrganizerTask, folder models.File, videos []models.File, destID string) error {
+func (s *Service) processMovieFolder(ctx context.Context, drv *dualdriver.DualDriver, tmdb *TMDBClient, task gcfg.OrganizerTask, folder vfs.File, videos []vfs.File, destID string) error {
 	parsed := ParseMediaName(folder.Name)
 	match, err := tmdb.SearchParsedMovie(ctx, parsed)
 	if err != nil {
@@ -204,7 +204,7 @@ func (s *Service) processMovieFolder(ctx context.Context, drv *dualdriver.DualDr
 	return drv.Move(ctx, destID, folder.ID)
 }
 
-func (s *Service) processTVFolder(ctx context.Context, drv *dualdriver.DualDriver, tmdb *TMDBClient, task gcfg.OrganizerTask, mediaExts map[string]bool, folder models.File, items []models.File, destID string) error {
+func (s *Service) processTVFolder(ctx context.Context, drv *dualdriver.DualDriver, tmdb *TMDBClient, task gcfg.OrganizerTask, mediaExts map[string]bool, folder vfs.File, items []vfs.File, destID string) error {
 	parsed := ParseMediaName(folder.Name)
 	match, err := tmdb.SearchTV(ctx, parsed.Title, 0)
 	if err != nil {
@@ -215,7 +215,7 @@ func (s *Service) processTVFolder(ctx context.Context, drv *dualdriver.DualDrive
 		s.log("info", "[dry-run] 剧集目录: %s -> %s", folder.Name, baseName)
 		return nil
 	}
-	videoItems := make([]models.File, 0, len(items))
+	videoItems := make([]vfs.File, 0, len(items))
 	for _, item := range items {
 		if item.IsDir() {
 			if err := s.processSeasonDir(ctx, drv, tmdb, task, mediaExts, match, item); err != nil {
@@ -258,11 +258,11 @@ func (s *Service) processTVFolder(ctx context.Context, drv *dualdriver.DualDrive
 	return drv.Move(ctx, destID, folder.ID)
 }
 
-func (s *Service) processSeasonDir(ctx context.Context, drv *dualdriver.DualDriver, tmdb *TMDBClient, task gcfg.OrganizerTask, mediaExts map[string]bool, match *TMDBMatch, seasonFolder models.File) error {
+func (s *Service) processSeasonDir(ctx context.Context, drv *dualdriver.DualDriver, tmdb *TMDBClient, task gcfg.OrganizerTask, mediaExts map[string]bool, match *TMDBMatch, seasonFolder vfs.File) error {
 	season := extractSeasonNumber(seasonFolder.Name)
 	offset := 0
 	pageSize := 20
-	videoFiles := make([]models.File, 0)
+	videoFiles := make([]vfs.File, 0)
 	for {
 		files, err := drv.ListPage(ctx, seasonFolder.ID, offset, pageSize)
 		if err != nil {
@@ -308,7 +308,7 @@ func (s *Service) processSeasonDir(ctx context.Context, drv *dualdriver.DualDriv
 	return nil
 }
 
-func isSeriesFolder(items []models.File) bool {
+func isSeriesFolder(items []vfs.File) bool {
 	for _, item := range items {
 		if item.IsDir() {
 			if looksLikeSeasonDir(item.Name) {

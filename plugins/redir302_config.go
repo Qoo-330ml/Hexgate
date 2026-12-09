@@ -2,14 +2,18 @@ package plugins
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -19,11 +23,26 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
-	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
+
+func configurePluginHostForConfigFile(configFile string) {
+	if testing.Testing() || strings.TrimSpace(configFile) == "" {
+		return
+	}
+	if strings.TrimSpace(os.Getenv("HEXGATE_PLUGIN_RUN_DIR")) != "" ||
+		strings.TrimSpace(os.Getenv("HEXGATE_PLUGIN_SOCKETS_FILE")) != "" {
+		return
+	}
+	cfgDir := filepath.Dir(configFile)
+	pluginhost.Default().Configure(pluginhost.Options{
+		RunDir:      filepath.Join(cfgDir, "run", "plugins"),
+		StateDir:    filepath.Join(cfgDir, "plugins", "state"),
+		SocketsFile: filepath.Join(cfgDir, "run", "plugin_sockets.json"),
+	})
+}
 
 func (r *Redir302) loadConfigFromFile(force bool) (*gcfg.Config, error) {
 	if r.ConfigFile == "" {
@@ -50,40 +69,14 @@ func (r *Redir302) loadConfigFromFile(force bool) (*gcfg.Config, error) {
 	r.configMu.Lock()
 	r.configModTime = stat.ModTime()
 	previousDrivers := append([]*driverEntry(nil), r.driverEntries...)
-	previousGuests := append([]*guestEntry(nil), r.guestEntries...)
 	r.applyConfigValues(cfg)
-	disabled := r.rebuildDriversFromConfig(cfg)
-	if purged := r.purgeCachesForConfigCookieChanges(cfg, previousDrivers, previousGuests); purged > 0 && r.logger != nil {
+	r.rebuildDriversFromConfig(cfg)
+	if purged := r.purgeCachesForConfigCookieChanges(cfg, previousDrivers, nil); purged > 0 && r.logger != nil {
 		r.logger.Info("purged stale download caches after config reload", zap.Int("entries", purged))
 	}
 	r.configMu.Unlock()
-	if disabled {
-		if err := persistDisabledCookieEntries(r.ConfigFile, cfg); err != nil {
-			r.logger.Warn("failed to save config after disabling invalid 115 cookie", zap.Error(err))
-		} else if nextStat, err := os.Stat(r.ConfigFile); err == nil {
-			r.configMu.Lock()
-			r.configModTime = nextStat.ModTime()
-			r.configMu.Unlock()
-		}
-	}
 
 	return cfg, nil
-}
-
-func persistDisabledCookieEntries(path string, assessed *gcfg.Config) error {
-	return gcfg.Update(path, func(current *gcfg.Config) error {
-		for _, entry := range assessed.Cookies.MainCookies {
-			if !entry.Enabled {
-				disableCookieEntryInConfig(current.Cookies.MainCookies, entry.Name, entry.Cookie)
-			}
-		}
-		for _, entry := range assessed.Cookies.GuestCookies {
-			if !entry.Enabled {
-				disableCookieEntryInConfig(current.Cookies.GuestCookies, entry.Name, entry.Cookie)
-			}
-		}
-		return nil
-	})
 }
 
 func (r *Redir302) applyConfigValues(cfg *gcfg.Config) {
@@ -126,165 +119,272 @@ func (r *Redir302) applyConfigValues(cfg *gcfg.Config) {
 	}
 }
 
+func opaqueUserKey(userID string) string {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("hexgate-user:" + userID))
+	return "uk_" + hex.EncodeToString(sum[:8])
+}
+
+func instanceDownloadLimiter(policyQPS, fallbackQPS float64) *rate.Limiter {
+	qps := policyQPS
+	if qps <= 0 {
+		qps = fallbackQPS
+	}
+	if qps <= 0 {
+		return nil
+	}
+	return rate.NewLimiter(rate.Limit(qps), 1)
+}
+
+func toPluginInstanceConfig(inst gcfg.PluginInstance) vfsplugin.InstanceConfig {
+	return vfsplugin.InstanceConfig{
+		ID:          inst.ID,
+		Name:        inst.Name,
+		Type:        pluginhost.NormalizePluginType(inst.Type),
+		Enabled:     inst.Enabled,
+		BaseURL:     inst.BaseURL,
+		RootPath:    inst.RootPath,
+		Username:    inst.Username,
+		Password:    inst.Password,
+		Token:       inst.Token,
+		StreamMode:  inst.StreamMode,
+		InsecureTLS: inst.InsecureTLS,
+		Extra:       inst.Extra,
+	}
+}
+
+func boundUserIDs(bound []gcfg.BoundEmbyUser) []string {
+	out := make([]string, 0, len(bound))
+	for _, b := range bound {
+		if id := strings.TrimSpace(b.ID); id != "" {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 	if cfg == nil {
 		return false
 	}
 
-	driverMgr := driver115.NewDriver115Mgr()
-	var driverEntries []*driverEntry
-	var guestEntries []*guestEntry
-	embyUserGuests := make(map[string]*guestEntry)
-	disabled := false
-	qps := cfg.Cookies.QPS
 	downloadQPS := cfg.Cookies.DownloadQPS
-	activeCookies := cfg.ActiveCookies()
-	activeGuestCookies := cfg.ActiveGuestCookies()
-	activePersonalGuestCookies := cfg.ActivePersonalGuestCookies()
+	var (
+		driverEntries  []*driverEntry
+		storageEntries []*driverEntry
+		poolInstances  []vfsplugin.InstanceConfig
+		seenPoolNames  = make(map[string]struct{})
+		userKeyMap     = make(map[string]string) // embyUserID -> opaque userKey
+		poolUserKeyMap = make(map[string]string) // opaque userKey -> target instance ID
+	)
 
-	for i, ce := range activeCookies {
+	// 1. Unified Plugins.Instances (115 + custom webdav/openlist/etc.)
+	for _, inst := range cfg.ActivePluginInstances() {
+		ptype := gcfg.NormalizePluginStorageType(inst.Type)
+		if ptype == "115" {
+			role := strings.ToLower(strings.TrimSpace(inst.HostPolicy.Role))
+			if role == "" && inst.Extra != nil {
+				role, _ = inst.Extra["role"].(string)
+				role = strings.ToLower(strings.TrimSpace(role))
+			}
+			poolCfg := toPluginInstanceConfig(inst)
+			if poolCfg.Extra == nil {
+				poolCfg.Extra = map[string]any{}
+			}
+			if role != "" {
+				poolCfg.Extra["role"] = role
+			}
+			poolInstances = append(poolInstances, poolCfg)
+			seenPoolNames[strings.TrimSpace(inst.Name)] = struct{}{}
+
+			if role == "personal" {
+				for _, uid := range boundUserIDs(inst.HostPolicy.BoundEmbyUsers) {
+					uk := opaqueUserKey(uid)
+					userKeyMap[uid] = uk
+					poolUserKeyMap[uk] = inst.ID
+				}
+				continue
+			}
+			if role == "guest" {
+				continue
+			}
+
+			driverEntries = append(driverEntries, &driverEntry{
+				instanceID:      inst.ID,
+				name:            strings.TrimSpace(inst.Name),
+				configName:      strings.TrimSpace(inst.Name),
+				cookie:          firstNonEmptyString(inst.Token, stringFromMap(inst.Extra, "cookie")),
+				downloadLimiter: instanceDownloadLimiter(inst.HostPolicy.DownloadQPS, downloadQPS),
+				boundEmbyUsers:  boundUserIDs(inst.HostPolicy.BoundEmbyUsers),
+				loadBalance:     inst.HostPolicy.LoadBalanceEnabled,
+				priority:        inst.HostPolicy.Priority,
+			})
+			continue
+		}
+
+		drv, err := pluginhost.NewRemoteVFSDriverWithPolicy(pluginhost.Default(), toPluginInstanceConfig(inst), pluginhost.HostPolicy{
+			APIQPS:        inst.HostPolicy.QPS,
+			DownloadQPS:   inst.HostPolicy.DownloadQPS,
+			MaxConcurrent: inst.HostPolicy.MaxConcurrent,
+		})
+		if err != nil {
+			if r.logger != nil {
+				r.logger.Warn("init custom storage driver failed", zap.String("name", inst.Name), zap.String("type", inst.Type), zap.Error(err))
+			}
+			continue
+		}
+		storageEntries = append(storageEntries, &driverEntry{
+			vfsDriver:       drv,
+			instanceID:      inst.ID,
+			name:            strings.TrimSpace(inst.Name),
+			configName:      strings.TrimSpace(inst.Name),
+			downloadLimiter: instanceDownloadLimiter(inst.HostPolicy.DownloadQPS, downloadQPS),
+			boundEmbyUsers:  boundUserIDs(inst.HostPolicy.BoundEmbyUsers),
+			loadBalance:     inst.HostPolicy.LoadBalanceEnabled,
+			priority:        inst.HostPolicy.Priority,
+		})
+		if r.logger != nil {
+			r.logger.Info("custom cloud storage loaded", zap.String("name", inst.Name), zap.String("type", inst.Type))
+		}
+	}
+
+	// 2. Legacy 115 MainCookies / GuestCookies / PersonalGuestCookies
+	for i, ce := range cfg.ActiveCookies() {
 		name := cookieEntryDisplayName(ce.Name, "admin", i)
-		d := &driver115.Driver115{}
-		d.SetAccountName(name)
-		cookieJSON, _ := json.Marshal(map[string]string{"cookie": ce.Cookie})
-		if err := d.FromJSON(cookieJSON); err != nil {
-			r.logger.Error("parse cookie failed", zap.String("name", name), zap.Error(err))
-			r.log115CookieIssue("管理员", name, "Cookie 解析失败", err)
-			disabled = disableCookieEntryFor115SecurityBlock(cfg.Cookies.MainCookies, ce.Name, ce.Cookie, err) || disabled
+		if _, dup := seenPoolNames[name]; dup {
 			continue
 		}
-		if err := d.LoginCheck(); err != nil {
-			r.logger.Warn("115 login check failed", zap.String("name", name), zap.Error(err))
-			r.log115CookieIssue("管理员", name, "登录校验异常，可能已失效或遇到风控", err)
-			disabled = disableCookieEntryFor115SecurityBlock(cfg.Cookies.MainCookies, ce.Name, ce.Cookie, err) || disabled
-			continue
-		}
-		dd := dualdriver.NewDualDriver(d)
-		dd.SetCookieCDNClient(newCDNHTTPClient(ce.Cookie, ""))
-		dd.SetQPS(qps)
-		entryName := d.GetAccountName()
-		if entryName == "" {
-			entryName = name
-		}
+		id := fmt.Sprintf("legacy-main-%d-%s", i, name)
+		poolInstances = append(poolInstances, vfsplugin.InstanceConfig{
+			ID:      id,
+			Name:    name,
+			Type:    "115",
+			Enabled: true,
+			Token:   ce.Cookie,
+			Extra:   map[string]any{"role": "main"},
+		})
 		driverEntries = append(driverEntries, &driverEntry{
-			dualDriver:      dd,
-			name:            entryName,
+			instanceID:      id,
+			name:            name,
 			configName:      ce.Name,
 			cookie:          ce.Cookie,
-			downloadLimiter: rate.NewLimiter(rate.Limit(downloadQPS), 1),
+			downloadLimiter: instanceDownloadLimiter(0, downloadQPS),
+			boundEmbyUsers:  boundUserIDs(ce.BoundEmbyUsers),
+			loadBalance:     ce.LoadBalanceEnabled,
 		})
-		driverMgr.AddDriver(d)
-		r.logger.Info("115 cookie loaded for dual driver", zap.String("name", entryName))
 	}
 
-	for i, ge := range activeGuestCookies {
+	for i, ge := range cfg.ActiveGuestCookies() {
 		name := cookieEntryDisplayName(ge.Name, "guest", i)
-		d := &driver115.Driver115{}
-		d.SetAccountName(name)
-		cookieJSON, _ := json.Marshal(map[string]string{"cookie": ge.Cookie})
-		if err := d.FromJSON(cookieJSON); err != nil {
-			r.logger.Error("parse guest cookie failed", zap.String("name", name), zap.Error(err))
-			r.log115CookieIssue("小号", name, "Cookie 解析失败", err)
-			disabled = disableCookieEntryFor115SecurityBlock(cfg.Cookies.GuestCookies, ge.Name, ge.Cookie, err) || disabled
+		if _, dup := seenPoolNames[name]; dup {
 			continue
 		}
-		if err := d.LoginCheck(); err != nil {
-			r.logger.Warn("115 guest login check failed", zap.String("name", name), zap.Error(err))
-			r.log115CookieIssue("小号", name, "登录校验异常，可能已失效或遇到风控", err)
-			disabled = disableCookieEntryFor115SecurityBlock(cfg.Cookies.GuestCookies, ge.Name, ge.Cookie, err) || disabled
-			continue
-		}
-		guestEntries = append(guestEntries, &guestEntry{
-			driver:          d,
-			name:            name,
-			configName:      ge.Name,
-			cookie:          ge.Cookie,
-			cdnClient:       newCDNHTTPClient(ge.Cookie, ""),
-			downloadLimiter: rate.NewLimiter(rate.Limit(downloadQPS), 1),
-			targetDirID:     "0",
-			cleanupEnabled:  ge.GuestCleanupEnabled,
-			cleanupLow:      ge.GuestCleanupLow,
-			cleanupHigh:     ge.GuestCleanupHigh,
+		id := fmt.Sprintf("legacy-guest-%d-%s", i, name)
+		poolInstances = append(poolInstances, vfsplugin.InstanceConfig{
+			ID:      id,
+			Name:    name,
+			Type:    "115",
+			Enabled: true,
+			Token:   ge.Cookie,
+			Extra: map[string]any{
+				"role":                  "guest",
+				"guest_cleanup_enabled": ge.GuestCleanupEnabled,
+				"guest_cleanup_low":     ge.GuestCleanupLow,
+				"guest_cleanup_high":    ge.GuestCleanupHigh,
+			},
 		})
-		r.logger.Info("115 guest cookie loaded", zap.String("name", name), zap.Bool("api_qps_limited", false))
 	}
 
-	for i, ge := range activePersonalGuestCookies {
+	for i, ge := range cfg.ActivePersonalGuestCookies() {
 		userIDs := ge.PersonalTransferUserIDs()
 		if len(userIDs) == 0 {
 			continue
 		}
 		name := cookieEntryDisplayName(ge.Name, "personal", i)
-		d := &driver115.Driver115{}
-		d.SetAccountName(name)
-		cookieJSON, _ := json.Marshal(map[string]string{"cookie": ge.Cookie})
-		if err := d.FromJSON(cookieJSON); err != nil {
-			r.logger.Error("parse personal guest cookie failed", zap.String("name", name), zap.Error(err))
-			r.log115CookieIssue("个人小号", name, "Cookie 解析失败", err)
-			disabled = disableCookieEntryFor115SecurityBlock(cfg.Cookies.GuestCookies, ge.Name, ge.Cookie, err) || disabled
-			continue
-		}
-		if err := d.LoginCheck(); err != nil {
-			r.logger.Warn("personal guest login check failed", zap.String("name", name), zap.Error(err))
-			r.log115CookieIssue("个人小号", name, "登录校验异常，可能已失效或遇到风控", err)
-			disabled = disableCookieEntryFor115SecurityBlock(cfg.Cookies.GuestCookies, ge.Name, ge.Cookie, err) || disabled
-			continue
-		}
-		entry := &guestEntry{
-			driver:          d,
-			name:            "personal:" + name,
-			configName:      ge.Name,
-			cookie:          ge.Cookie,
-			cdnClient:       newCDNHTTPClient(ge.Cookie, ""),
-			downloadLimiter: rate.NewLimiter(rate.Limit(downloadQPS), 1),
-			targetDirID:     "0",
-		}
-		for _, userID := range userIDs {
-			embyUserGuests[userID] = entry
-		}
-		r.logger.Info("personal guest cookie loaded", zap.Strings("emby_user_ids", userIDs), zap.String("name", name), zap.Bool("api_qps_limited", false))
-	}
-
-	var storageEntries []*driverEntry
-	for _, se := range cfg.ActiveStorages() {
-		dd, err := dualdriver.NewStorageDualDriver(se)
-		if err != nil {
-			if r.logger != nil {
-				r.logger.Warn("init custom storage driver failed", zap.String("name", se.Name), zap.String("type", se.Type), zap.Error(err))
-			}
-			continue
-		}
-		storageEntries = append(storageEntries, &driverEntry{
-			dualDriver:      dd,
-			name:            strings.TrimSpace(se.Name),
-			configName:      strings.TrimSpace(se.Name),
-			downloadLimiter: rate.NewLimiter(rate.Limit(downloadQPS), 1),
+		id := fmt.Sprintf("legacy-personal-%d-%s", i, name)
+		poolInstances = append(poolInstances, vfsplugin.InstanceConfig{
+			ID:      id,
+			Name:    name,
+			Type:    "115",
+			Enabled: true,
+			Token:   ge.Cookie,
+			Extra:   map[string]any{"role": "personal"},
 		})
-		if r.logger != nil {
-			r.logger.Info("custom cloud storage loaded", zap.String("name", se.Name), zap.String("type", se.Type))
+		for _, userID := range userIDs {
+			uk := opaqueUserKey(userID)
+			userKeyMap[userID] = uk
+			poolUserKeyMap[uk] = id
 		}
 	}
 
-	r.driverMgr = driverMgr
+	poolCfg := &vfsplugin.StreamPoolConfig{
+		Instances:          poolInstances,
+		CacheTTLSec:        cfg.Cookies.CacheTTL,
+		StickyTTLSec:       cfg.Cookies.StickyTTL,
+		TransferMode:       cfg.Cookies.TransferMode,
+		InstantTransferDir: cfg.Cookies.InstantTransferDir,
+		CoPlayCopy:         cfg.Cookies.CoPlayCopyEnabled,
+		CoPlayCopyDir:      cfg.Cookies.CoPlayCopyDir,
+		CoPlaySessionTTL:   cfg.Cookies.CoPlaySessionTTL,
+		UserKeyMap:         poolUserKeyMap,
+	}
+
 	r.driverEntries = driverEntries
 	r.storageEntries = storageEntries
-	r.guestEntries = guestEntries
-	r.embyUserGuests = embyUserGuests
-	r.guestLastUsed = make(map[string]time.Time)
+	r.userKeyMap = userKeyMap
+	r.poolCfg = poolCfg
+	r.poolSyncMu.Lock()
+	r.poolSynced = false
+	r.poolSyncedSock = ""
+	r.poolSyncMu.Unlock()
+
 	r.userAccountsLoadedAt = time.Now()
-	if len(driverEntries) > 0 {
-		r.cdnClient = driverEntries[0].dualDriver.CDNClient()
-	} else if len(storageEntries) > 0 {
-		r.cdnClient = storageEntries[0].dualDriver.CDNClient()
+	if len(storageEntries) > 0 && storageEntries[0].vfsDriver != nil {
+		r.cdnClient = storageEntries[0].vfsDriver.CDNClient()
+	} else if len(driverEntries) > 0 && driverEntries[0].cookie != "" {
+		r.cdnClient = newCDNHTTPClient(driverEntries[0].cookie, "")
 	} else {
 		r.cdnClient = nil
 	}
 	r.stickyMap = sync.Map{}
-	return disabled
+	return false
+}
+
+func stringFromMap(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	s, _ := m[key].(string)
+	return strings.TrimSpace(s)
+}
+
+func (r *Redir302) userKeyForEmbyUser(embyUserID string) string {
+	embyUserID = strings.TrimSpace(embyUserID)
+	if embyUserID == "" {
+		return ""
+	}
+	if r.userKeyMap != nil {
+		if uk, ok := r.userKeyMap[embyUserID]; ok {
+			return uk
+		}
+	}
+	return opaqueUserKey(embyUserID)
+}
+
+func (r *Redir302) userKeyForRequestOrSource(req *http.Request, source string) string {
+	if userID := embyUserIDFromRequest(req); userID != "" {
+		return r.userKeyForEmbyUser(userID)
+	}
+	if cachedUserID, ok := loadTimedString(&r.sourceUserCache, source); ok {
+		return r.userKeyForEmbyUser(cachedUserID)
+	}
+	return ""
 }
 
 // cookieAccount 是配置重载前后用于比较 Cookie 集合的账号快照。
-// fingerprint 由“作用域 + 配置里的 name + cookie 值”组成，accountName 是运行时账号名。
 type cookieAccount struct {
 	fingerprint string
 	accountName string
@@ -313,20 +413,6 @@ func driverCookieAccounts(entries []*driverEntry) []cookieAccount {
 	return out
 }
 
-func guestCookieAccounts(entries []*guestEntry) []cookieAccount {
-	out := make([]cookieAccount, 0, len(entries))
-	for _, entry := range entries {
-		if entry == nil {
-			continue
-		}
-		out = append(out, cookieAccount{
-			fingerprint: cookieAccountFingerprint(cookieScopeGuest, entry.configName, entry.cookie),
-			accountName: firstNonEmptyString(entry.name, entry.configName),
-		})
-	}
-	return out
-}
-
 func cookieAccountFingerprints(accounts []cookieAccount) map[string]struct{} {
 	out := make(map[string]struct{}, len(accounts))
 	for _, account := range accounts {
@@ -335,18 +421,10 @@ func cookieAccountFingerprints(accounts []cookieAccount) map[string]struct{} {
 	return out
 }
 
-// runtimeCookieFingerprints 从当前运行时账号推导 Cookie 集合快照，
-// 用于进程内第一次配置重载（尚无上一份配置快照）时做比较。
-func runtimeCookieFingerprints(drivers []*driverEntry, guests []*guestEntry) map[string]struct{} {
-	out := cookieAccountFingerprints(driverCookieAccounts(drivers))
-	for fingerprint := range cookieAccountFingerprints(guestCookieAccounts(guests)) {
-		out[fingerprint] = struct{}{}
-	}
-	return out
+func runtimeCookieFingerprints(drivers []*driverEntry, _ any) map[string]struct{} {
+	return cookieAccountFingerprints(driverCookieAccounts(drivers))
 }
 
-// configCookieFingerprints 提取配置中“生效”的管理员/访客 Cookie 集合
-// （name+cookie），用于判断重载前后 Cookie 集合是否真的发生变化。
 func configCookieFingerprints(cfg *gcfg.Config) map[string]struct{} {
 	out := make(map[string]struct{})
 	if cfg == nil {
@@ -360,6 +438,10 @@ func configCookieFingerprints(cfg *gcfg.Config) map[string]struct{} {
 	}
 	for _, entry := range cfg.ActivePersonalGuestCookies() {
 		out[cookieAccountFingerprint(cookieScopeGuest, entry.Name, entry.Cookie)] = struct{}{}
+	}
+	for _, inst := range cfg.ActivePluginInstances("115") {
+		cookie := firstNonEmptyString(inst.Token, stringFromMap(inst.Extra, "cookie"))
+		out[cookieAccountFingerprint(cookieScopeMain, inst.Name, cookie)] = struct{}{}
 	}
 	return out
 }
@@ -376,14 +458,10 @@ func cookieFingerprintSetsEqual(a, b map[string]struct{}) bool {
 	return true
 }
 
-// purgeCachesForConfigCookieChanges 在配置重载后调用：只有管理员/访客 Cookie
-// 集合（name+cookie）发生变化时，才清理“被移除 / 被替换”账号的直链缓存。
-// 集合一致时不做任何清理，避免无关配置保存（或登录校验瞬时失败）也导致
-// 缓存全部失效并增加 115 请求。
-func (r *Redir302) purgeCachesForConfigCookieChanges(cfg *gcfg.Config, previousDrivers []*driverEntry, previousGuests []*guestEntry) int {
+func (r *Redir302) purgeCachesForConfigCookieChanges(cfg *gcfg.Config, previousDrivers []*driverEntry, _ any) int {
 	previousFingerprints := r.configCookieFingerprints
 	if previousFingerprints == nil {
-		previousFingerprints = runtimeCookieFingerprints(previousDrivers, previousGuests)
+		previousFingerprints = runtimeCookieFingerprints(previousDrivers, nil)
 	}
 	currentFingerprints := configCookieFingerprints(cfg)
 	r.configCookieFingerprints = currentFingerprints
@@ -391,9 +469,7 @@ func (r *Redir302) purgeCachesForConfigCookieChanges(cfg *gcfg.Config, previousD
 		return 0
 	}
 
-	removed := r.purgeAccountsMissingFrom(driverCookieAccounts(previousDrivers), currentFingerprints)
-	removed += r.purgeAccountsMissingFrom(guestCookieAccounts(previousGuests), currentFingerprints)
-	return removed
+	return r.purgeAccountsMissingFrom(driverCookieAccounts(previousDrivers), currentFingerprints)
 }
 
 func (r *Redir302) purgeAccountsMissingFrom(oldAccounts []cookieAccount, currentFingerprints map[string]struct{}) int {
@@ -438,13 +514,6 @@ func disableCookieEntryInConfig(entries []gcfg.CookieEntry, name, cookie string)
 	return false
 }
 
-func disableCookieEntryFor115SecurityBlock(entries []gcfg.CookieEntry, name, cookie string, cause error) bool {
-	if !is115SecurityBlockFailure(cause) {
-		return false
-	}
-	return disableCookieEntryInConfig(entries, name, cookie)
-}
-
 func sameCookieEntry(entryName, entryCookie, name, cookie string) bool {
 	entryName = strings.TrimSpace(entryName)
 	entryCookie = strings.TrimSpace(entryCookie)
@@ -456,48 +525,13 @@ func sameCookieEntry(entryName, entryCookie, name, cookie string) bool {
 	return name != "" && entryName == name
 }
 
-func (r *Redir302) disableRuntimeCookie(entry *driverEntry, reason string, cause error) {
-	if entry == nil {
-		return
-	}
-	if !is115SecurityBlockFailure(cause) {
-		r.logger.Warn("115 cookie disable skipped for non-security-block failure", zap.String("driver", entry.name), zap.String("reason", reason), zap.Error(cause))
-		return
-	}
-	r.configMu.Lock()
-	defer r.configMu.Unlock()
-
-	changed := false
-	if r.ConfigFile != "" {
-		err := gcfg.Update(r.ConfigFile, func(cfg *gcfg.Config) error {
-			changed = disableCookieEntryInConfig(cfg.Cookies.MainCookies, entry.configName, entry.cookie)
-			return nil
-		})
-		if err != nil {
-			r.logger.Warn("failed to save config while disabling 115 cookie", zap.String("driver", entry.name), zap.Error(err))
-		} else if changed {
-			if stat, err := os.Stat(r.ConfigFile); err == nil {
-				r.configModTime = stat.ModTime()
-			}
-		}
-	}
-
-	removed := r.removeRuntimeCookieLocked(entry.configName, entry.cookie)
-	if changed || removed {
-		detail := reason
-		if cause != nil {
-			detail += ": " + cause.Error()
-		}
-		r.logger.Warn("115 cookie disabled", zap.String("driver", entry.name), zap.String("reason", detail))
-		if r.store != nil {
-			r.store.LogSystem("warn", "115", fmt.Sprintf("管理员 Cookie [%s] 已自动禁用: %s", firstNonEmptyString(entry.name, entry.configName, "未命名"), detail))
-		}
-	}
-}
-
 func is115SecurityBlockFailure(err error) bool {
 	if err == nil {
 		return false
+	}
+	var pe *vfsplugin.PluginError
+	if errors.As(err, &pe) && pe != nil && pe.Code == vfsplugin.ErrCodeRiskBlocked {
+		return true
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "访问的URL可能对网站造成安全威胁") || strings.Contains(msg, "访问被阻断")
@@ -513,6 +547,122 @@ func cookieIssueMessage(action string, err error) string {
 		return action + "失败，Cookie 可能遇到风控"
 	default:
 		return action + "失败"
+	}
+}
+
+func (r *Redir302) disableRuntimeCookie(entry *driverEntry, reason string, cause error) {
+	if entry == nil {
+		return
+	}
+	if !is115SecurityBlockFailure(cause) {
+		if r.logger != nil {
+			r.logger.Warn("115 cookie disable skipped for non-security-block failure", zap.String("driver", entry.name), zap.String("reason", reason), zap.Error(cause))
+		}
+		return
+	}
+	r.disableInstanceRefs([]string{firstNonEmptyString(entry.instanceID, entry.name)}, entry.configName, entry.cookie, reason, cause)
+}
+
+func (r *Redir302) disablePluginInstances(disabledIDs []string, cause error) {
+	if len(disabledIDs) == 0 {
+		return
+	}
+	r.disableInstanceRefs(disabledIDs, "", "", "获取下载链接失败，遇到风控", cause)
+}
+
+func (r *Redir302) disableInstanceRefs(refs []string, configName, cookie, reason string, cause error) {
+	r.configMu.Lock()
+	defer r.configMu.Unlock()
+
+	refSet := make(map[string]struct{}, len(refs))
+	for _, ref := range refs {
+		if ref = strings.TrimSpace(ref); ref != "" {
+			refSet[ref] = struct{}{}
+		}
+	}
+
+	changed := false
+	if r.ConfigFile != "" {
+		err := gcfg.Update(r.ConfigFile, func(cfg *gcfg.Config) error {
+			if configName != "" || cookie != "" {
+				if disableCookieEntryInConfig(cfg.Cookies.MainCookies, configName, cookie) {
+					changed = true
+				}
+			} else {
+				for _, ref := range refs {
+					for i := range cfg.Cookies.MainCookies {
+						if sameCookieEntry(cfg.Cookies.MainCookies[i].Name, cfg.Cookies.MainCookies[i].Cookie, ref, "") {
+							if cfg.Cookies.MainCookies[i].Enabled {
+								cfg.Cookies.MainCookies[i].Enabled = false
+								changed = true
+							}
+						}
+					}
+				}
+			}
+			for _, ref := range refs {
+				for i := range cfg.Plugins.Instances {
+					inst := &cfg.Plugins.Instances[i]
+					if strings.EqualFold(inst.ID, ref) || (cookie == "" && strings.EqualFold(inst.Name, ref)) {
+						if inst.Enabled {
+							inst.Enabled = false
+							changed = true
+						}
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			if r.logger != nil {
+				r.logger.Warn("failed to save config while disabling plugin instance", zap.Error(err))
+			}
+		} else if changed {
+			if stat, err := os.Stat(r.ConfigFile); err == nil {
+				r.configModTime = stat.ModTime()
+			}
+		}
+	}
+
+	removed := false
+	if configName != "" || cookie != "" {
+		removed = r.removeRuntimeCookieLocked(configName, cookie)
+	} else if len(refSet) > 0 {
+		var next []*driverEntry
+		for _, current := range r.driverEntries {
+			if current == nil {
+				continue
+			}
+			if _, hit := refSet[current.instanceID]; hit {
+				removed = true
+				r.purgeDownloadCachesForAccount(current.name)
+				continue
+			}
+			if _, hit := refSet[current.name]; hit {
+				removed = true
+				r.purgeDownloadCachesForAccount(current.name)
+				continue
+			}
+			next = append(next, current)
+		}
+		if removed {
+			r.driverEntries = next
+			r.stickyMap = sync.Map{}
+		}
+	}
+
+	if changed || removed {
+		detail := reason
+		if cause != nil {
+			detail += ": " + cause.Error()
+		}
+		label := firstNonEmptyString(configName, strings.Join(refs, ","))
+		if r.logger != nil {
+			r.logger.Warn("115 account disabled", zap.String("account", label), zap.String("reason", detail))
+		}
+		if r.store != nil {
+			r.store.LogSystem("warn", "115", fmt.Sprintf("管理员 Cookie [%s] 已自动禁用: %s", firstNonEmptyString(label, "未命名"), detail))
+		}
 	}
 }
 
@@ -535,18 +685,8 @@ func (r *Redir302) removeRuntimeCookieLocked(name, cookie string) bool {
 		return false
 	}
 
-	driverMgr := driver115.NewDriver115Mgr()
-	for _, current := range r.driverEntries {
-		if current.dualDriver == nil {
-			continue
-		}
-		if d := current.dualDriver.CookieDriver(); d != nil {
-			driverMgr.AddDriver(d)
-		}
-	}
-	r.driverMgr = driverMgr
-	if len(r.driverEntries) > 0 {
-		r.cdnClient = r.driverEntries[0].dualDriver.CDNClient()
+	if len(r.driverEntries) > 0 && r.driverEntries[0].cookie != "" {
+		r.cdnClient = newCDNHTTPClient(r.driverEntries[0].cookie, "")
 	} else {
 		r.cdnClient = nil
 	}
@@ -587,7 +727,6 @@ func (r *Redir302) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			case "coplay_copy":
 				r.CoPlayCopy = true
 			case "coplay_copy_allowed":
-				// 兼容旧 Caddyfile 中的历史指令，忽略参数
 				_ = d.NextArg()
 			case "coplay_copy_dir":
 				if !d.NextArg() {
@@ -629,27 +768,6 @@ func (r *Redir302) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 		}
 	}
 	return nil
-}
-
-func save115OpenTokenToConfigWithExpiry(cfgPath, accountName, accessToken, refreshToken string, expiresIn, tokenObtainedAt int64) {
-	_ = gcfg.Update(cfgPath, func(cfg *gcfg.Config) error {
-		for i := range cfg.Open115.Accounts {
-			if cfg.Open115.Accounts[i].Name == accountName {
-				cfg.Open115.Accounts[i].AccessToken = accessToken
-				if refreshToken != "" {
-					cfg.Open115.Accounts[i].RefreshToken = refreshToken
-				}
-				if expiresIn > 0 {
-					cfg.Open115.Accounts[i].ExpiresIn = expiresIn
-				}
-				if tokenObtainedAt > 0 {
-					cfg.Open115.Accounts[i].TokenObtainedAt = tokenObtainedAt
-				}
-				break
-			}
-		}
-		return nil
-	})
 }
 
 func parseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
@@ -720,9 +838,11 @@ func (r *Redir302) handleCacheLoad(w http.ResponseWriter, req *http.Request) err
 	}
 
 	loaded := 0
+	seedMap := make(map[string]string, len(data.Files))
 	for _, f := range data.Files {
 		if f.Path != "" && f.PickCode != "" {
 			r.pathPickCodeCache.Store(f.Path, f.PickCode)
+			seedMap[f.Path] = f.PickCode
 			loaded++
 		}
 	}
@@ -740,6 +860,18 @@ func (r *Redir302) handleCacheLoad(w http.ResponseWriter, req *http.Request) err
 			}
 		}
 	}
+	if len(seedMap) > 0 {
+		if pool, _ := r.activePoolResolver(req.Context()); pool != nil {
+			r.configMu.Lock()
+			var baseCfg vfsplugin.StreamPoolConfig
+			if r.poolCfg != nil {
+				baseCfg = *r.poolCfg
+			}
+			r.configMu.Unlock()
+			baseCfg.SeedPickCodes = seedMap
+			_ = pool.SyncStreamPool(req.Context(), baseCfg)
+		}
+	}
 
 	resp := map[string]any{
 		"loaded": loaded,
@@ -750,14 +882,6 @@ func (r *Redir302) handleCacheLoad(w http.ResponseWriter, req *http.Request) err
 	return json.NewEncoder(w).Encode(resp)
 }
 
-// handleCacheInvalidate 处理直链缓存失效请求：
-//
-//	POST /admin/cache/invalidate
-//	{"pickcode":"...","path":"...","all":false}
-//
-// pickcode / path 会清除该源下所有 UA（以及 CoPlay 的 ip 变体）的
-// downloadCache 与 lastIssuedURL 条目；all=true 清除全部直链相关缓存。
-// 路由与鉴权方式与 /admin/strm-cache* 保持一致，不额外放宽。
 func (r *Redir302) handleCacheInvalidate(w http.ResponseWriter, req *http.Request) error {
 	if req == nil || req.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -786,8 +910,10 @@ func (r *Redir302) handleCacheInvalidate(w http.ResponseWriter, req *http.Reques
 	}
 
 	removed := 0
+	var pluginReq *vfsplugin.StreamInvalidateRequest
 	if data.All {
 		removed = r.purgeAllDownloadCaches()
+		pluginReq = &vfsplugin.StreamInvalidateRequest{All: true}
 	} else {
 		pickCode := strings.TrimSpace(data.PickCode)
 		path := strings.TrimSpace(data.Path)
@@ -800,6 +926,17 @@ func (r *Redir302) handleCacheInvalidate(w http.ResponseWriter, req *http.Reques
 		}
 		if path != "" {
 			removed += r.purgeDownloadCachesForPath(path)
+		}
+		pluginReq = &vfsplugin.StreamInvalidateRequest{
+			PickCode: pickCode,
+			Ref:      path,
+		}
+	}
+	if pluginReq != nil {
+		if pool, _ := r.activePoolResolver(req.Context()); pool != nil {
+			if resp, pErr := pool.InvalidateStreamCache(req.Context(), *pluginReq); pErr == nil && resp != nil {
+				removed += resp.Removed
+			}
 		}
 	}
 
@@ -827,27 +964,5 @@ func (r *Redir302) loadCachesFromDB() {
 			count++
 		}
 		r.logger.Info("restored pick_code cache from DB", zap.Int("count", count))
-	}
-}
-
-func (r *Redir302) saveFileToDB(f *models.File) {
-	if r.store == nil || f == nil {
-		return
-	}
-	dbFile := &database.File{
-		ID:         f.ID,
-		CID:        f.CID,
-		Name:       f.Name,
-		Path:       f.Path,
-		Size:       f.Size,
-		PickCode:   f.PickCode,
-		Sha1:       f.Sha1,
-		IsDir:      f.IsDirFlag,
-		ModTime:    f.ModTime,
-		CreateTime: f.CreateTime,
-		ThumbURL:   f.ThumbURL,
-	}
-	if err := r.store.SaveFile(dbFile); err != nil {
-		r.logger.Warn("failed to save file to DB", zap.String("fid", f.ID), zap.Error(err))
 	}
 }

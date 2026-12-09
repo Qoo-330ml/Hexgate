@@ -2,9 +2,6 @@ package server
 
 import (
 	"bytes"
-	"context"
-	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -12,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	sdkdriver "github.com/Qoo-330ml/Hexgate/internal/driver115/sdk"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/gin-gonic/gin"
 )
@@ -160,70 +156,6 @@ func TestFindOrganizerTaskBySourcePath(t *testing.T) {
 	}
 	if idx != 1 || task.Name != "B" {
 		t.Fatalf("got index=%d task=%s, want index=1 task=B", idx, task.Name)
-	}
-}
-
-func TestShareFileSupportsFileIDAlias(t *testing.T) {
-	var file sdkdriver.ShareFile
-	if err := json.Unmarshal([]byte(`{"file_id":"12345","n":"movie.mkv"}`), &file); err != nil {
-		t.Fatalf("unmarshal share file: %v", err)
-	}
-	if file.FileIDAlt != "12345" {
-		t.Fatalf("FileIDAlt=%q, want 12345", file.FileIDAlt)
-	}
-}
-
-func TestShareFileSupportsNumericID(t *testing.T) {
-	var file sdkdriver.ShareFile
-	if err := json.Unmarshal([]byte(`{"id":12345,"n":"movie.mkv"}`), &file); err != nil {
-		t.Fatalf("unmarshal share file: %v", err)
-	}
-	if got := shareFileReceiveID(file); got != "12345" {
-		t.Fatalf("shareFileReceiveID=%q, want 12345", got)
-	}
-}
-
-func TestExtractShareTopLevelNames(t *testing.T) {
-	snap := &sdkdriver.ShareSnapResp{}
-	snap.Data.List = []sdkdriver.ShareFile{
-		{FileName: "Movie A"},
-		{FileName: "Movie A"},
-		{FileName: "Movie B.mkv"},
-		{FileName: ""},
-	}
-	got := extractShareTopLevelNames(snap)
-	want := []string{"Movie A", "Movie B.mkv"}
-	if len(got) != len(want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("got %v, want %v", got, want)
-		}
-	}
-}
-
-func TestIsShareAlreadyReceived(t *testing.T) {
-	err := errors.New(`{"state":false,"error":"文件已接收，无需重复接收！","errno":4200045}`)
-	if !isShareAlreadyReceived(err) {
-		t.Fatal("expected already received error to be accepted")
-	}
-}
-
-func TestGetRootShareSnapWithRetryStopsOnRiskBlock(t *testing.T) {
-	calls := 0
-	blocked := errors.New(`<!doctypehtml><html lang="zh-cn"><title>405</title><img src="https://errors.aliyun.com/images/block.png"><textarea id="renderData">{"traceid":"2f6a1faf17833912276778439e1a76"}</textarea>: unexpected error`)
-
-	_, _, err := getRootShareSnapWithRetryFunc(context.Background(), func() (*sdkdriver.ShareSnapResp, error) {
-		calls++
-		return nil, blocked
-	})
-
-	if !errors.Is(err, blocked) {
-		t.Fatalf("err=%v, want blocked error", err)
-	}
-	if calls != 1 {
-		t.Fatalf("calls=%d, want 1", calls)
 	}
 }
 

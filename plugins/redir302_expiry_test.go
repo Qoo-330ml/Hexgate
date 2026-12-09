@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
 	"go.uber.org/zap"
 )
 
@@ -285,7 +284,7 @@ func TestCacheEntryTTLShrinksWhenURLNearExpiry(t *testing.T) {
 	entry := newRedirectTestEntry("primary", cdnURL, &calls)
 	r := &Redir302{CacheTTL: 1800, logger: zap.NewNop(), driverEntries: []*driverEntry{entry}}
 
-	if _, url, _, _, _, _, _ := r.redirectBy115PickCode(context.Background(), sharedFetchPickCode, nil, sharedFetchUserAgent, false); url != cdnURL {
+	if _, url, _, _, _, _, _ := r.redirectBy115PickCode(context.Background(), sharedFetchPickCode, nil, "", "", sharedFetchUserAgent, false); url != cdnURL {
 		t.Fatalf("url = %q, want %q", url, cdnURL)
 	}
 	cached, ok := r.getDownloadCacheEntry(pickCodeDownloadCacheKey(sharedFetchPickCode, sharedFetchUserAgent))
@@ -294,37 +293,6 @@ func TestCacheEntryTTLShrinksWhenURLNearExpiry(t *testing.T) {
 	}
 	if remaining := time.Until(cached.expiresAt); remaining <= 0 || remaining > 60*time.Second {
 		t.Fatalf("cache TTL = %v, want (0, 60s]", remaining)
-	}
-}
-
-// instant 秒传的重定向缓存同样按 t= 计算，解析失败时回落 cache_ttl。
-func TestInstantRedirectCacheTTLUsesURLExpiry(t *testing.T) {
-	now := time.Unix(time.Now().Unix(), 0)
-	r := &Redir302{CacheTTL: 1800, logger: zap.NewNop()}
-	source := &models.File{Name: "movie.mkv", Size: 1, Sha1: "ABC"}
-
-	cases := []struct {
-		name      string
-		url       string
-		wantAbout time.Duration
-	}{
-		{name: "长有效期封顶 24h", url: testCDNURLExpiringAt(now, 5*24*time.Hour), wantAbout: maxDownloadCacheTTL},
-		{name: "剩余 30 分钟按 20% 扣余量", url: testCDNURLExpiringAt(now, 30*time.Minute), wantAbout: 24 * time.Minute},
-		{name: "无 t 回落 cache_ttl", url: "https://cdnfhnfile.115.com/abc123/movie.mkv", wantAbout: 1800 * time.Second},
-	}
-	for i, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			key := instantRedirectCacheKey("media/movie.mkv", source.Size, source.Sha1, "g1")
-			r.storeInstantRedirectCache(key, "media/movie.mkv", source, "g1", "/Hexgate/media/movie.mkv", "pc-"+strconv.Itoa(i), &models.DownloadInfo{URL: tc.url})
-			cached, ok := r.getInstantRedirectCache(key)
-			if !ok {
-				t.Fatal("instant redirect cache entry should exist")
-			}
-			remaining := time.Until(cached.expireAt)
-			if remaining < tc.wantAbout-time.Minute || remaining > tc.wantAbout+time.Minute {
-				t.Fatalf("instant cache TTL = %v, want about %v", remaining, tc.wantAbout)
-			}
-		})
 	}
 }
 

@@ -108,6 +108,24 @@ func firstNonEmptyString(values ...string) string {
 	return ""
 }
 
+func (r *Redir302) canQueryEmbyItemSource() bool {
+	return strings.TrimSpace(r.EmbyURL) != "" && strings.TrimSpace(r.EmbyAPIKey) != ""
+}
+
+func truncateCDNURL(url string) string {
+	return safeCDNURLForLog(url)
+}
+
+func safeCDNURLForLog(raw string) string {
+	u, err := neturl.Parse(raw)
+	if err != nil || u.Host == "" {
+		return maskLogValue(raw)
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
 func buildContentDisposition(fileName string) string {
 	asciiSafe := isASCII(fileName)
 	if asciiSafe {

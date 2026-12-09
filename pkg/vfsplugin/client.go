@@ -205,11 +205,49 @@ func (c *Client) GetSpaceInfo(ctx context.Context, instanceID string) (*SpaceInf
 }
 
 func (c *Client) ResolveStream(ctx context.Context, instanceID, ref, userAgent string) (*StreamResolution, error) {
+	return c.ResolveStreamWithContext(ctx, instanceID, StreamRequest{
+		InstanceID: instanceID,
+		Ref:        ref,
+		UserAgent:  userAgent,
+	})
+}
+
+func (c *Client) ResolveStreamWithContext(ctx context.Context, instanceID string, req StreamRequest) (*StreamResolution, error) {
 	var resp StreamResolution
-	if err := c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "stream/resolve"), resolveStreamRequest{
-		Ref:       ref,
-		UserAgent: userAgent,
-	}, &resp); err != nil {
+	req.InstanceID = instanceID
+	if err := c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "stream/resolve"), req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// SyncStreamPool pushes pool-wide playback configuration and instances to a plugin supporting StreamPoolPlugin.
+func (c *Client) SyncStreamPool(ctx context.Context, cfg StreamPoolConfig) error {
+	return c.doJSON(ctx, http.MethodPut, "/v1/stream/config", cfg, nil)
+}
+
+// ResolvePoolStream resolves a stream via plugin-level pool routing with anonymous playback context.
+func (c *Client) ResolvePoolStream(ctx context.Context, req StreamRequest) (*StreamResolution, error) {
+	var resp StreamResolution
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/stream/resolve", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// InvalidateStreamCache invalidates cached download links held by a stream pool plugin.
+func (c *Client) InvalidateStreamCache(ctx context.Context, req StreamInvalidateRequest) (*StreamInvalidateResponse, error) {
+	var resp StreamInvalidateResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/stream/invalidate", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// TouchStreamLease registers or extends a playback lease hint inside a stream pool plugin.
+func (c *Client) TouchStreamLease(ctx context.Context, req StreamLeaseRequest) (*StreamLeaseResponse, error) {
+	var resp StreamLeaseResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/stream/lease/touch", req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -290,4 +328,46 @@ func (c *Client) UploadStream(ctx context.Context, instanceID, dstDirRef, fileNa
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
+}
+
+// StartAuthFlow initiates a manifest-declared interactive auth flow on the plugin.
+func (c *Client) StartAuthFlow(ctx context.Context, flowID string, params map[string]any) (*AuthStartResponse, error) {
+	var resp AuthStartResponse
+	path := "/v1/auth/" + neturl.PathEscape(flowID) + "/start"
+	if err := c.doJSON(ctx, http.MethodPost, path, AuthStartRequest{Params: params}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// PollAuthFlow queries the status of an initiated auth flow session.
+func (c *Client) PollAuthFlow(ctx context.Context, flowID, sessionID string) (*AuthStatusResponse, error) {
+	var resp AuthStatusResponse
+	q := neturl.Values{}
+	q.Set("session_id", sessionID)
+	path := "/v1/auth/" + neturl.PathEscape(flowID) + "/status?" + q.Encode()
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ExecuteAction runs a manifest-declared custom action on a configured plugin instance.
+func (c *Client) ExecuteAction(ctx context.Context, instanceID, actionID string, params map[string]any) (*ActionResponse, error) {
+	var resp ActionResponse
+	path := c.instanceEndpoint(instanceID, "actions/"+neturl.PathEscape(actionID))
+	if err := c.doJSON(ctx, http.MethodPost, path, ActionRequest{Params: params}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ExecutePluginAction runs a plugin-wide action (not bound to a specific configured instance).
+func (c *Client) ExecutePluginAction(ctx context.Context, actionID string, params map[string]any) (*ActionResponse, error) {
+	var resp ActionResponse
+	path := "/v1/actions/" + neturl.PathEscape(actionID)
+	if err := c.doJSON(ctx, http.MethodPost, path, ActionRequest{Params: params}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
 }

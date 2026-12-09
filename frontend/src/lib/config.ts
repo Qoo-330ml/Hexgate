@@ -29,7 +29,7 @@ export interface Open115Entry {
   token_obtained_at: number
 }
 
-export type StorageType = "webdav" | "openlist"
+export type StorageType = string
 export type StorageStreamMode = "" | "auto" | "redirect" | "proxy"
 
 export interface StorageEntry {
@@ -43,6 +43,83 @@ export interface StorageEntry {
   token: string
   stream_mode: StorageStreamMode
   insecure_tls: boolean
+}
+
+export interface PluginHostPolicy {
+  qps?: number
+  download_qps?: number
+  max_concurrent?: number
+  load_balance_enabled?: boolean
+  priority?: number
+  role?: string
+  bound_emby_users?: BoundEmbyUser[]
+}
+
+export interface PluginInstance {
+  id: string
+  name: string
+  type: string
+  enabled: boolean
+  base_url?: string
+  root_path?: string
+  username?: string
+  password?: string
+  token?: string
+  stream_mode?: string
+  insecure_tls?: boolean
+  extra?: Record<string, unknown>
+  host_policy?: PluginHostPolicy
+}
+
+export interface PluginSchemaField {
+  key: string
+  label: string
+  type: "text" | "password" | "url" | "select" | "boolean" | "number" | string
+  required?: boolean
+  placeholder?: string
+  default?: unknown
+  options?: string[]
+  help?: string
+}
+
+export interface PluginHostPolicyDefaults {
+  api_qps?: number
+  download_qps?: number
+  max_concurrent?: number
+}
+
+export interface PluginAuthFlowSpec {
+  id: string
+  title: string
+  kind: string
+}
+
+export interface PluginActionSpec {
+  id: string
+  title: string
+  description?: string
+  input_schema?: { fields: PluginSchemaField[] }
+}
+
+export interface PluginManifest {
+  id: string
+  display_name: string
+  version: string
+  api_version: string
+  capabilities: string[]
+  config_schema?: { fields: PluginSchemaField[] }
+  default_policy?: PluginHostPolicyDefaults
+  auth_flows?: PluginAuthFlowSpec[]
+  actions?: PluginActionSpec[]
+}
+
+export interface PluginDescriptor {
+  id: string
+  running: boolean
+  socket_path?: string
+  binary_path?: string
+  manifest: PluginManifest
+  error?: string
 }
 
 export interface StrmTask {
@@ -133,7 +210,7 @@ export interface ProfileData {
 export type ThemeMode = "system" | "light" | "dark"
 export type UiTheme = "default"
 
-export type ConfigValue = string | number | boolean | string[] | CookieEntry[] | Open115Entry[] | StorageEntry[] | StrmTask[] | UploadTask[] | FileManagerRoot[] | BarkNotification[] | WebhookNotification[] | ServerChanNotification[] | WeChatWorkAppNotification[] | EmailNotification | unknown[]
+export type ConfigValue = string | number | boolean | string[] | CookieEntry[] | Open115Entry[] | StorageEntry[] | PluginInstance[] | StrmTask[] | UploadTask[] | FileManagerRoot[] | BarkNotification[] | WebhookNotification[] | ServerChanNotification[] | WeChatWorkAppNotification[] | EmailNotification | unknown[]
 
 type OrganizerTaskConfig = Record<string, unknown>
 type ConfigInput = Partial<ConfigData> & {
@@ -201,6 +278,9 @@ export interface ConfigData {
     accounts: Open115Entry[]
   }
   storages: StorageEntry[]
+  plugins: {
+    instances: PluginInstance[]
+  }
   system: {
     host: string
     public_host: string
@@ -299,6 +379,37 @@ export const defaultStorageEntry: StorageEntry = {
   insecure_tls: false,
 }
 
+export const defaultPluginHostPolicy: PluginHostPolicy = {
+  qps: 0,
+  download_qps: 0,
+  max_concurrent: 0,
+  load_balance_enabled: false,
+  priority: 0,
+  bound_emby_users: [],
+}
+
+export function normalizePluginType(raw?: string): string {
+  const normalized = (raw ?? "").trim().toLowerCase()
+  return normalized === "alist" ? "openlist" : normalized
+}
+
+export function pluginInstancesToStorages(instances: PluginInstance[]): StorageEntry[] {
+  return instances
+    .filter(inst => normalizePluginType(inst.type) !== "115")
+    .map(inst => ({
+      name: (inst.name ?? "").trim(),
+      type: normalizePluginType(inst.type) || "webdav",
+      enabled: Boolean(inst.enabled),
+      base_url: (inst.base_url ?? "").trim(),
+      root_path: inst.root_path ?? "/",
+      username: inst.username ?? "",
+      password: inst.password ?? "",
+      token: inst.token ?? "",
+      stream_mode: (inst.stream_mode as StorageStreamMode) ?? "auto",
+      insecure_tls: Boolean(inst.insecure_tls),
+    }))
+}
+
 const defaultStrmTask: StrmTask = {
   name: "",
   enabled: true,
@@ -392,6 +503,9 @@ export const defaultConfig: ConfigData = {
     accounts: [],
   },
   storages: [],
+  plugins: {
+    instances: [],
+  },
   system: {
     host: "",
     public_host: "",
@@ -520,9 +634,61 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       ? data.storages.map(s => ({
           ...defaultStorageEntry,
           ...s,
-          type: s?.type === "openlist" ? "openlist" : "webdav",
+          type: normalizePluginType(s?.type) || "webdav",
         }))
       : [],
+    plugins: {
+      instances: (() => {
+        const rawInstances = Array.isArray(data?.plugins?.instances) ? data.plugins.instances : []
+        if (rawInstances.length > 0) {
+          return rawInstances.map((inst, idx) => {
+            const pType = normalizePluginType(inst.type) || "webdav"
+            const name = (inst.name ?? "").trim()
+            return {
+              ...inst,
+              id: inst.id?.trim() || `${pType}-${name || idx + 1}`,
+              name,
+              type: pType,
+              enabled: Boolean(inst.enabled),
+              base_url: inst.base_url ?? "",
+              root_path: inst.root_path ?? "/",
+              username: inst.username ?? "",
+              password: inst.password ?? "",
+              token: inst.token ?? "",
+              stream_mode: inst.stream_mode ?? "auto",
+              insecure_tls: Boolean(inst.insecure_tls),
+              extra: inst.extra ?? {},
+              host_policy: {
+                ...defaultPluginHostPolicy,
+                ...inst.host_policy,
+                bound_emby_users: Array.isArray(inst.host_policy?.bound_emby_users)
+                  ? inst.host_policy.bound_emby_users.filter(u => Boolean(u?.id))
+                  : [],
+              },
+            }
+          })
+        }
+        return (Array.isArray(data?.storages) ? data.storages : []).map((s, idx) => {
+          const pType = normalizePluginType(s?.type) || "webdav"
+          const name = (s?.name ?? "").trim()
+          return {
+            id: `${pType}-${name || idx + 1}`,
+            name,
+            type: pType,
+            enabled: Boolean(s?.enabled),
+            base_url: s?.base_url ?? "",
+            root_path: s?.root_path ?? "/",
+            username: s?.username ?? "",
+            password: s?.password ?? "",
+            token: s?.token ?? "",
+            stream_mode: s?.stream_mode ?? "auto",
+            insecure_tls: Boolean(s?.insecure_tls),
+            extra: {},
+            host_policy: { ...defaultPluginHostPolicy },
+          }
+        })
+      })(),
+    },
     system: {
       host: data?.system?.host ?? defaultConfig.system.host,
       public_host: data?.system?.public_host ?? defaultConfig.system.public_host,
@@ -714,7 +880,24 @@ export function hasActive115Cookie(config: { cookies?: { main_cookies?: Array<Pi
   ))
 }
 
-export function hasActiveStorage(config: { storages?: Array<Pick<StorageEntry, "enabled" | "name" | "base_url">> }): boolean {
+function isPluginInstanceActive(entry: Pick<PluginInstance, "enabled" | "name" | "type" | "base_url">): boolean {
+  if (!entry.enabled || !(entry.name ?? "").trim()) return false
+  const t = normalizePluginType(entry.type)
+  if (!t || t === "115") return false
+  if (t === "webdav" || t === "openlist") {
+    return (entry.base_url ?? "").trim() !== ""
+  }
+  return true
+}
+
+export function hasActiveStorage(config: {
+  storages?: Array<Pick<StorageEntry, "enabled" | "name" | "base_url">>
+  plugins?: { instances?: Array<Pick<PluginInstance, "enabled" | "name" | "type" | "base_url">> }
+}): boolean {
+  const instances = config.plugins?.instances ?? []
+  if (instances.length > 0) {
+    return instances.some(isPluginInstanceActive)
+  }
   return (config.storages ?? []).some(entry => (
     entry.enabled &&
     entry.name.trim() !== "" &&
@@ -725,6 +908,7 @@ export function hasActiveStorage(config: { storages?: Array<Pick<StorageEntry, "
 export function hasActiveCloudStorage(config: {
   cookies?: { main_cookies?: Array<Pick<CookieEntry, "enabled" | "cookie">> }
   storages?: Array<Pick<StorageEntry, "enabled" | "name" | "base_url">>
+  plugins?: { instances?: Array<Pick<PluginInstance, "enabled" | "name" | "type" | "base_url">> }
 }): boolean {
   return hasActive115Cookie(config) || hasActiveStorage(config)
 }
@@ -738,6 +922,7 @@ export interface CloudDriverOption {
 export function listCloudDriverOptions(config: {
   cookies?: { main_cookies?: Array<{ name?: string; enabled: boolean; cookie: string }> }
   storages?: Array<Pick<StorageEntry, "name" | "type" | "enabled" | "base_url">>
+  plugins?: { instances?: Array<Pick<PluginInstance, "name" | "type" | "enabled" | "base_url">> }
 }): CloudDriverOption[] {
   const options: CloudDriverOption[] = []
   ;(config.cookies?.main_cookies ?? []).forEach((entry, index) => {
@@ -749,12 +934,27 @@ export function listCloudDriverOptions(config: {
       kind: "115",
     })
   })
+  const instances = config.plugins?.instances ?? []
+  if (instances.length > 0) {
+    instances.forEach(entry => {
+      if (!isPluginInstanceActive(entry)) return
+      const kind = normalizePluginType(entry.type) || "webdav"
+      const displayKind = kind === "openlist" ? "OpenList" : kind === "webdav" ? "WebDAV" : kind.toUpperCase()
+      options.push({
+        value: entry.name.trim(),
+        label: `${entry.name.trim()}（${displayKind}）`,
+        kind,
+      })
+    })
+    return options
+  }
   ;(config.storages ?? []).forEach(entry => {
     if (!entry.enabled || entry.name.trim() === "" || entry.base_url.trim() === "") return
-    const kind: StorageType = entry.type === "openlist" ? "openlist" : "webdav"
+    const kind = normalizePluginType(entry.type) || "webdav"
+    const displayKind = kind === "openlist" ? "OpenList" : kind === "webdav" ? "WebDAV" : kind.toUpperCase()
     options.push({
       value: entry.name.trim(),
-      label: `${entry.name.trim()}（${kind === "openlist" ? "OpenList" : "WebDAV"}）`,
+      label: `${entry.name.trim()}（${displayKind}）`,
       kind,
     })
   })

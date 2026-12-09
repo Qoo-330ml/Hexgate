@@ -96,6 +96,17 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	storages.POST("/test", testConfiguredStorage)
 	storages.GET("/folders", listStorageFolders)
 
+	plugins := admin.Group("/plugins")
+	plugins.GET("", listPluginsHandler)
+	plugins.POST("/:id/instances", upsertPluginInstanceHandler)
+	plugins.PUT("/:id/instances/:instance_id", upsertPluginInstanceHandler)
+	plugins.DELETE("/:id/instances/:instance_id", deletePluginInstanceHandler)
+	plugins.POST("/:id/instances/test", testPluginInstanceHandler)
+	plugins.POST("/:id/auth/:flow/start", startPluginAuthFlowHandler)
+	plugins.GET("/:id/auth/:flow/status", pollPluginAuthFlowHandler)
+	plugins.POST("/:id/actions/:action", executePluginLevelActionHandler)
+	plugins.POST("/:id/instances/:instance_id/actions/:action", executePluginActionHandler)
+
 	files := admin.Group("/files")
 	files.GET("/roots", getFileManagerRoots)
 	files.GET("/:source/list", listManagedFiles)

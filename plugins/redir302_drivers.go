@@ -58,6 +58,22 @@ func (r *Redir302) isStandardSTRMRequest(req *http.Request) bool {
 	return strings.EqualFold(req.Host, r.StandardSTRMHost)
 }
 
+func (r *Redir302) pickDriverForEmbyUser(clientIP, embyUserID string) *driverEntry {
+	if userID := strings.TrimSpace(embyUserID); userID != "" {
+		for _, entry := range r.driverEntries {
+			if entry == nil {
+				continue
+			}
+			for _, boundID := range entry.boundEmbyUsers {
+				if strings.EqualFold(boundID, userID) {
+					return entry
+				}
+			}
+		}
+	}
+	return r.pickDriverByIP(clientIP)
+}
+
 func (r *Redir302) pickDriverByIP(clientIP string) *driverEntry {
 	if len(r.driverEntries) == 0 {
 		return nil
@@ -145,52 +161,12 @@ func orderedDriverEntries(entries []*driverEntry, preferred *driverEntry, forceR
 	return ordered
 }
 
-func (r *Redir302) pickGuestByIP(_ string) *guestEntry {
-	return r.pickLeastRecentlyUsedGuest()
-}
-
-func (r *Redir302) pickLeastRecentlyUsedGuest() *guestEntry {
-	if len(r.guestEntries) == 0 {
-		return nil
-	}
-	r.guestUseMu.Lock()
-	defer r.guestUseMu.Unlock()
-	if r.guestLastUsed == nil {
-		r.guestLastUsed = make(map[string]time.Time)
-	}
-	selected := r.guestEntries[0]
-	selectedAt := r.guestLastUsed[selected.name]
-	for _, entry := range r.guestEntries[1:] {
-		usedAt := r.guestLastUsed[entry.name]
-		if usedAt.Before(selectedAt) {
-			selected = entry
-			selectedAt = usedAt
-		}
-	}
-	r.guestLastUsed[selected.name] = time.Now()
-	return selected
-}
-
-func (r *Redir302) pickGuestForEmbyUser(embyUserID string) *guestEntry {
-	if embyUserID == "" || r.embyUserGuests == nil {
-		return nil
-	}
-	return r.embyUserGuests[embyUserID]
-}
-
-func (r *Redir302) pickGuestForRequest(req *http.Request, clientIP string) *guestEntry {
-	if guest := r.pickGuestForEmbyUser(embyUserIDFromRequest(req)); guest != nil {
-		return guest
-	}
-	return r.pickGuestByIP(clientIP)
-}
-
 func (r *Redir302) findDriverEntry(name string) *driverEntry {
 	if name == "" {
 		return nil
 	}
 	for _, entry := range r.driverEntries {
-		if entry.name == name {
+		if entry != nil && (entry.name == name || entry.configName == name || entry.instanceID == name) {
 			return entry
 		}
 	}
@@ -205,10 +181,13 @@ func entryName(entry *driverEntry) string {
 }
 
 func entryDriverType(entry *driverEntry) string {
-	if entry == nil || entry.dualDriver == nil {
+	if entry == nil {
 		return ""
 	}
-	return entry.dualDriver.LastDownloadDriverType()
+	if entry.vfsDriver != nil {
+		return entry.vfsDriver.LastDownloadDriverType()
+	}
+	return "115"
 }
 
 func cookieEntryDisplayName(name, fallback string, index int) string {

@@ -4,7 +4,16 @@ import { Button } from "@/components/ui/button"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { useToast } from "@/lib/toast"
 import { apiFetch } from "@/lib/utils"
-import { type ConfigData, type ConfigValue, type CookieEntry, type StorageEntry, getErrorMessage, mergeDefaults, updateConfigByPath } from "@/lib/config"
+import {
+  type ConfigData,
+  type ConfigValue,
+  type CookieEntry,
+  type PluginInstance,
+  getErrorMessage,
+  mergeDefaults,
+  pluginInstancesToStorages,
+  updateConfigByPath,
+} from "@/lib/config"
 import { SegmentedControl } from "@/components/ui/segmented-control"
 import type { AccountInfoData } from "@/features/account/types"
 import { useAutoSave } from "@/lib/autoSave"
@@ -251,10 +260,14 @@ export default function AccountPage() {
     })
   }, [])
 
-  const updateStorages = useCallback((nextStorages: StorageEntry[]) => {
+  const updatePluginInstances = useCallback((nextInstances: PluginInstance[]) => {
     setConfig(prev => ({
       ...prev,
-      storages: nextStorages,
+      plugins: {
+        ...prev.plugins,
+        instances: nextInstances,
+      },
+      storages: pluginInstancesToStorages(nextInstances),
     }))
   }, [])
 
@@ -292,7 +305,11 @@ export default function AccountPage() {
 
   const mainCount = config.cookies.main_cookies.filter(c => c.enabled && c.cookie).length
   const guestCount = config.cookies.guest_cookies.filter(c => c.enabled && c.cookie).length
-  const storageCount = config.storages.filter(s => s.enabled && s.name && s.base_url).length
+  const pluginCount = (config.plugins?.instances ?? []).filter(inst => {
+    if (!inst.enabled || !inst.name.trim()) return false
+    if (inst.type === "webdav" || inst.type === "openlist") return Boolean(inst.base_url?.trim())
+    return true
+  }).length
 
   return (
     <TooltipProvider>
@@ -307,7 +324,7 @@ export default function AccountPage() {
           <div className="flex items-center gap-3">
             <AutoSaveStatus status={autoSaveStatus} />
             <span className="rounded border border-border bg-card px-2 py-1 font-mono text-[11px] text-muted-foreground tabular-nums">
-              115 主号 {mainCount} · 小号 {guestCount} · 云存储 {storageCount}
+              115 主号 {mainCount} · 小号 {guestCount} · 网盘插件 {pluginCount}
             </span>
           </div>
         </div>
@@ -317,7 +334,7 @@ export default function AccountPage() {
             value={activePoolTab}
             options={[
               { value: "115", label: `115 网盘号池 (${mainCount + guestCount})` },
-              { value: "storages", label: `WebDAV / OpenList (${storageCount})` },
+              { value: "storages", label: `网盘插件中心 (${pluginCount})` },
             ]}
             onChange={v => setActivePoolTab(v as "115" | "storages")}
           />
@@ -365,8 +382,9 @@ export default function AccountPage() {
           </>
         ) : (
           <StoragePoolSection
-            storages={config.storages}
-            onChange={updateStorages}
+            instances={config.plugins.instances}
+            embyUsers={embyUsers}
+            onChange={updatePluginInstances}
             onNotify={showMsg}
           />
         )}

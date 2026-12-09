@@ -10,22 +10,22 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
-	sdkdriver "github.com/Qoo-330ml/Hexgate/internal/driver115/sdk"
 	"github.com/Qoo-330ml/Hexgate/internal/httpx"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
+const ua115Disk = "Mozilla/5.0 115disk/30.5.1"
+
 type RapidTransferDriver interface {
-	GetFileInfo(ctx context.Context, fileID string) (*models.File, error)
-	GetFileByPathFresh(ctx context.Context, path string) (*models.File, error)
-	ListFiles(ctx context.Context, dirID string) ([]models.File, error)
-	RapidUploadBySHA1(ctx context.Context, dirID, fileName string, fileSize int64, sha1Value, rangeSignKey, rangeSignValue string) (*models.File, error)
-	DownloadInfoWithUA(ctx context.Context, pickCode, ua string) (*models.DownloadInfo, error)
+	GetFileInfo(ctx context.Context, fileID string) (*vfs.File, error)
+	GetFileByPathFresh(ctx context.Context, path string) (*vfs.File, error)
+	ListFiles(ctx context.Context, dirID string) ([]vfs.File, error)
+	RapidUploadBySHA1(ctx context.Context, dirID, fileName string, fileSize int64, sha1Value, rangeSignKey, rangeSignValue string) (*vfs.File, error)
+	DownloadInfoWithUA(ctx context.Context, pickCode, ua string) (*vfs.DownloadInfo, error)
 }
 
 type RapidTransferResult struct {
-	File    *models.File
+	File    *vfs.File
 	Existed bool
 }
 
@@ -52,7 +52,7 @@ func RapidTransfer(ctx context.Context, source, target RapidTransferDriver, sour
 	return RapidTransferFile(ctx, source, target, sourceFile, targetDir, children, client)
 }
 
-func RapidTransferFile(ctx context.Context, source, target RapidTransferDriver, sourceFile, targetDir *models.File, targetChildren []models.File, client *http.Client) (*RapidTransferResult, error) {
+func RapidTransferFile(ctx context.Context, source, target RapidTransferDriver, sourceFile, targetDir *vfs.File, targetChildren []vfs.File, client *http.Client) (*RapidTransferResult, error) {
 	if sourceFile == nil || sourceFile.IsDir() {
 		return nil, fmt.Errorf("跨账号秒传暂不支持目录")
 	}
@@ -80,7 +80,7 @@ func RapidTransferFile(ctx context.Context, source, target RapidTransferDriver, 
 		return &RapidTransferResult{File: created}, nil
 	}
 
-	var rangeErr *sdkdriver.RapidUploadRangeRequiredError
+	var rangeErr *vfs.RapidUploadRangeRequiredError
 	if !errors.As(err, &rangeErr) || rangeErr.SignKey == "" || rangeErr.SignCheck == "" {
 		return nil, err
 	}
@@ -107,7 +107,7 @@ func RangeSHA1(ctx context.Context, source RapidTransferDriver, pickCode, rangeS
 		return "", fmt.Errorf("无效的 range: %s", rangeSpec)
 	}
 	// 秒传 Range 校验属于后台批量任务：标记为低优先级，避免与播放取链抢 115 限速队列。
-	info, err := source.DownloadInfoWithUA(driver115.WithBackgroundPriority(ctx), pickCode, sdkdriver.UA115Disk)
+	info, err := source.DownloadInfoWithUA(vfs.WithBackgroundPriority(ctx), pickCode, ua115Disk)
 	if err != nil {
 		return "", err
 	}
@@ -128,7 +128,7 @@ func RangeSHA1(ctx context.Context, source RapidTransferDriver, pickCode, rangeS
 		}
 	}
 	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", sdkdriver.UA115Disk)
+		req.Header.Set("User-Agent", ua115Disk)
 	}
 	if req.Header.Get("Referer") == "" {
 		req.Header.Set("Referer", "https://115.com/")

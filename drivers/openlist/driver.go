@@ -91,7 +91,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 }
 
 func (o *Driver) Kind() vfsplugin.Kind { return vfsplugin.KindOpenList }
-func (o *Driver) AccountName() string    { return o.name }
+func (o *Driver) AccountName() string  { return o.name }
 
 type openListResp[T any] struct {
 	Code    int    `json:"code"`

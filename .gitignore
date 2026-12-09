@@ -33,6 +33,7 @@ test_real_config.yaml
 /setup
 /bin/renamer
 /build/
+/dist/
 /plugins/drivers/
 /encrypt-config
 EmbyServer/

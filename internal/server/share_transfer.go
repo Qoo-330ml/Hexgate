@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -17,9 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
-	sdkdriver "github.com/Qoo-330ml/Hexgate/internal/driver115/sdk"
+	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/Qoo-330ml/Hexgate/internal/playbackstate"
@@ -332,34 +329,29 @@ func runShareTransfer(ctx context.Context, req shareTransferRequest, requireAPIK
 		return shareTransferResult{}, err
 	}
 
-	dstDir, err := ensure115Dir(ctx, drv, savePath)
+	actionResp, err := drv.ExecuteAction(ctx, "share_transfer", map[string]any{
+		"link":         req.Link,
+		"save_path":    savePath,
+		"share_code":   shareCode,
+		"receive_code": receiveCode,
+	})
 	if err != nil {
-		return shareTransferResult{}, fmt.Errorf("准备保存目录失败: %w", err)
+		return shareTransferResult{}, fmt.Errorf("分享转存失败: %w", err)
 	}
 
-	snap, fileIDs, err := getRootShareSnapWithRetry(ctx, drv, shareCode, receiveCode)
-	if err != nil {
-		return shareTransferResult{}, fmt.Errorf("读取分享内容失败: %w", err)
+	if parsedShare, _ := actionResp.Data["share_code"].(string); parsedShare != "" {
+		shareCode = parsedShare
 	}
-	if len(fileIDs) == 0 {
-		return shareTransferResult{}, fmt.Errorf("分享链接中没有可转存的文件（快照条目 %d 个，但没有解析到文件 ID）", len(snap.Data.List))
+	if parsedCode, _ := actionResp.Data["receive_code"].(string); parsedCode != "" {
+		receiveCode = parsedCode
 	}
-
-	receiveResp, err := drv.ShareReceive(ctx, shareCode, receiveCode, dstDir.ID, fileIDs...)
-	alreadyReceived := false
-	var receivedIDs []string
-	if err != nil && isShareAlreadyReceived(err) {
-		alreadyReceived = true
+	alreadyReceived, _ := actionResp.Data["already_received"].(bool)
+	if alreadyReceived {
 		store.LogSystem("info", "organizer", fmt.Sprintf("分享已接收过，继续后续流程: %s -> %s", shareCode, savePath))
-	} else if err != nil {
-		return shareTransferResult{}, fmt.Errorf("接收分享失败: %w", err)
 	}
-	if receiveResp != nil {
-		receivedIDs = receiveResp.Data.FileIDs
-		if len(receivedIDs) == 0 && receiveResp.Data.FileID != "" {
-			receivedIDs = []string{receiveResp.Data.FileID}
-		}
-	}
+	receivedIDs := stringSliceFromMap(actionResp.Data, "received_file_ids")
+	topLevel := stringSliceFromMap(actionResp.Data, "top_level")
+	requestedFiles := intFromAnyValue(actionResp.Data["requested_files"])
 
 	result := shareTransferResult{
 		ShareCode:       shareCode,
@@ -372,8 +364,8 @@ func runShareTransfer(ctx context.Context, req shareTransferRequest, requireAPIK
 	}
 	result.StrmTasks = strmTasks
 
-	store.LogSystem("success", "organizer", formatShareTransferCompletionMessage(result, len(fileIDs), st.AutoOrganize, st.AutoGenerateStrm))
-	snapshotID := recordPendingShareTransferSnapshot(taskIndex, savePath, shareCode, receiveCode, pipelineJob.ID, snap)
+	store.LogSystem("success", "organizer", formatShareTransferCompletionMessage(result, requestedFiles, st.AutoOrganize, st.AutoGenerateStrm))
+	snapshotID := recordPendingShareTransferTopLevel(taskIndex, savePath, shareCode, receiveCode, pipelineJob.ID, topLevel)
 	autoOrganize := st.AutoOrganize && snapshotID != 0
 	if st.AutoOrganize && !autoOrganize {
 		store.LogSystem("error", "organizer", "分享转存快照记录失败，已跳过自动整理以避免处理其他资源")
@@ -423,11 +415,37 @@ func formatShareTransferCompletionMessage(result shareTransferResult, requestedF
 	)
 }
 
-func recordPendingShareTransferSnapshot(taskIndex int, savePath, shareCode, receiveCode string, pipelineJobID uint, snap *sdkdriver.ShareSnapResp) uint {
-	if store == nil || snap == nil {
+func stringSliceFromMap(m map[string]any, key string) []string {
+	if m == nil {
+		return nil
+	}
+	switch v := m[key].(type) {
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func intFromAnyValue(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	default:
 		return 0
 	}
-	return recordPendingShareTransferTopLevel(taskIndex, savePath, shareCode, receiveCode, pipelineJobID, extractShareTopLevelNames(snap))
 }
 
 func recordPendingShareTransferTopLevel(taskIndex int, savePath, shareCode, receiveCode string, pipelineJobID uint, topLevel []string) uint {
@@ -531,168 +549,25 @@ func sleepOrDone(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-func getRootShareSnapWithRetry(ctx context.Context, drv *driver115.Driver115, shareCode, receiveCode string) (*sdkdriver.ShareSnapResp, []string, error) {
-	return getRootShareSnapWithRetryFunc(ctx, func() (*sdkdriver.ShareSnapResp, error) {
-		return getRootShareSnap(drv, shareCode, receiveCode)
-	})
-}
-
-func getRootShareSnapWithRetryFunc(ctx context.Context, fetch func() (*sdkdriver.ShareSnapResp, error)) (*sdkdriver.ShareSnapResp, []string, error) {
-	var lastSnap *sdkdriver.ShareSnapResp
-	var lastErr error
-	for attempt := 1; attempt <= 5; attempt++ {
-		snap, err := fetch()
-		if err == nil {
-			fileIDs := extractShareFileIDs(snap)
-			if len(fileIDs) > 0 {
-				if attempt > 1 {
-					store.LogSystem("info", "organizer", fmt.Sprintf("分享快照第 %d 次读取成功", attempt))
-				}
-				return snap, fileIDs, nil
-			}
-			lastSnap = snap
-			lastErr = fmt.Errorf("快照条目 %d 个，但没有解析到文件 ID", len(snap.Data.List))
-		} else {
-			lastErr = err
-			if isShareRiskBlocked(err) {
-				return lastSnap, nil, err
-			}
-		}
-		if attempt < 5 {
-			store.LogSystem("warn", "organizer", fmt.Sprintf("分享快照第 %d 次读取未就绪: %v，准备重试", attempt, lastErr))
-			if err := sleepWithContext(ctx, time.Duration(attempt)*1500*time.Millisecond); err != nil {
-				return lastSnap, nil, err
-			}
+func buildShareTransferDriver(cfg *gcfg.Config, driverName string) (*dualdriver.DualDriver, error) {
+	trimmed := strings.TrimSpace(driverName)
+	if trimmed != "" {
+		if storage := cfg.FindStorageByName(trimmed); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), trimmed) {
+			return dualdriver.NewStorageDualDriver(*storage)
 		}
 	}
-	if lastSnap != nil {
-		return lastSnap, nil, nil
+	ref := cfg.FindIdleDualDriverByName(trimmed, playbackstate.HasActiveAccount)
+	if ref == nil || ref.Cookie == nil {
+		return nil, fmt.Errorf("分享转存需要可用的网盘驱动")
 	}
-	return nil, nil, lastErr
-}
-
-func isShareRiskBlocked(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, sdkdriver.ErrRiskBlocked) {
-		return true
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "<!doctypehtml") &&
-		strings.Contains(msg, "<title>405</title>") &&
-		(strings.Contains(msg, "errors.aliyun.com") || strings.Contains(msg, "request has been blocked") || strings.Contains(msg, "访问被阻断"))
-}
-
-func getRootShareSnap(drv *driver115.Driver115, shareCode, receiveCode string) (*sdkdriver.ShareSnapResp, error) {
-	snap, err := drv.GetShareSnap(shareCode, receiveCode, "0", sdkdriver.QueryLimit(1000))
+	dd, err := dualdriver.NewCookie115DualDriver(ref.Cookie.Name, ref.Cookie.Cookie, cfg.Cookies.QPS, "")
 	if err != nil {
 		return nil, err
 	}
-	if shareSnapHasFileID(snap) || len(snap.Data.List) > 0 {
-		return snap, nil
+	if err := dd.LoginCheck(); err != nil {
+		return nil, fmt.Errorf("115 插件登录检查失败: %w", err)
 	}
-	emptyCIDSnap, emptyCIDErr := drv.GetShareSnap(shareCode, receiveCode, "", sdkdriver.QueryLimit(1000))
-	if emptyCIDErr != nil {
-		return snap, nil
-	}
-	if shareSnapHasFileID(emptyCIDSnap) || len(emptyCIDSnap.Data.List) > len(snap.Data.List) {
-		return emptyCIDSnap, nil
-	}
-	return snap, nil
-}
-
-func extractShareFileIDs(snap *sdkdriver.ShareSnapResp) []string {
-	if snap == nil {
-		return nil
-	}
-	fileIDs := make([]string, 0, len(snap.Data.List))
-	seen := map[string]bool{}
-	for _, file := range snap.Data.List {
-		fileID := shareFileReceiveID(file)
-		if fileID != "" && !seen[fileID] {
-			seen[fileID] = true
-			fileIDs = append(fileIDs, fileID)
-		}
-	}
-	if len(fileIDs) == 0 && snap.Data.Shareinfo.SnapID != "" {
-		fileIDs = append(fileIDs, snap.Data.Shareinfo.SnapID)
-		store.LogSystem("warn", "organizer", fmt.Sprintf("分享快照列表未解析到文件 ID，尝试使用 snap_id 接收: %s", snap.Data.Shareinfo.SnapID))
-	}
-	return fileIDs
-}
-
-func extractShareTopLevelNames(snap *sdkdriver.ShareSnapResp) []string {
-	if snap == nil {
-		return nil
-	}
-	names := make([]string, 0, len(snap.Data.List))
-	seen := map[string]bool{}
-	for _, file := range snap.Data.List {
-		name := strings.TrimSpace(file.FileName)
-		if name == "" || seen[name] {
-			continue
-		}
-		seen[name] = true
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
-}
-
-func shareSnapHasFileID(snap *sdkdriver.ShareSnapResp) bool {
-	if snap == nil {
-		return false
-	}
-	return len(extractShareFileIDs(snap)) > 0
-}
-
-func shareFileReceiveID(file sdkdriver.ShareFile) string {
-	for _, id := range []string{file.FileID, file.FileIDAlt, string(file.ID), string(file.CategoryID)} {
-		id = strings.TrimSpace(id)
-		if id != "" && id != "0" {
-			return id
-		}
-	}
-	return ""
-}
-
-func isShareAlreadyReceived(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "文件已接收") ||
-		strings.Contains(msg, "已接收") ||
-		strings.Contains(msg, "已经转存过") ||
-		strings.Contains(msg, "4200045") ||
-		strings.Contains(msg, "4100024")
-}
-
-func sleepWithContext(ctx context.Context, d time.Duration) error {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
-}
-
-func buildShareTransferDriver(cfg *gcfg.Config, driverName string) (*driver115.Driver115, error) {
-	ref := cfg.FindIdleDualDriverByName(driverName, playbackstate.HasActiveAccount)
-	if ref == nil || ref.Cookie == nil {
-		return nil, fmt.Errorf("分享转存需要可用的 Cookie 驱动")
-	}
-	d := &driver115.Driver115{}
-	d.SetAccountName(ref.Cookie.Name)
-	d.SetQPS(cfg.Cookies.QPS)
-	d.FromJSON([]byte(`{"cookie":"` + ref.Cookie.Cookie + `"}`))
-	if err := d.LoginCheck(); err != nil {
-		return nil, fmt.Errorf("Cookie 登录失败: %w", err)
-	}
-	return d, nil
+	return dd, nil
 }
 
 func findOrganizerTaskBySourcePath(cfg *gcfg.Config, savePath string) (int, gcfg.OrganizerTask, error) {
@@ -768,45 +643,6 @@ func is115ReceiveCode(value string) bool {
 		return false
 	}
 	return shareTransferReceiveCodeValueRE.MatchString(value)
-}
-
-func ensure115Dir(ctx context.Context, drv *driver115.Driver115, path string) (*models.File, error) {
-	path = clean115Path(path)
-	if path == "" {
-		return &models.File{ID: "0", Name: "/", IsDirFlag: 1}, nil
-	}
-	if existing, err := drv.GetFileByPath(ctx, path); err == nil {
-		if !existing.IsDir() {
-			return nil, fmt.Errorf("路径已存在但不是目录: %s", path)
-		}
-		return existing, nil
-	}
-
-	parentID := "0"
-	currentPath := ""
-	var current *models.File
-	for _, part := range strings.Split(path, "/") {
-		if part == "" || part == "." {
-			continue
-		}
-		currentPath = sourcePath(currentPath, part)
-		existing, err := drv.GetFileByPath(ctx, currentPath)
-		if err == nil {
-			if !existing.IsDir() {
-				return nil, fmt.Errorf("路径已存在但不是目录: %s", currentPath)
-			}
-			parentID = existing.ID
-			current = existing
-			continue
-		}
-		created, err := drv.MakeDir(ctx, parentID, part)
-		if err != nil {
-			return nil, err
-		}
-		parentID = created.ID
-		current = created
-	}
-	return current, nil
 }
 
 func matchingStrmTaskIndexes(cfg *gcfg.Config, task gcfg.OrganizerTask) []int {

@@ -3,16 +3,21 @@ package plugins
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"go.uber.org/zap"
 
-	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
-	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
 func TestExtract115SourceFromStringParsesStorageSTRM(t *testing.T) {
@@ -53,7 +58,8 @@ func TestRedir302ServeStorageWebDAVProxyProtectsAuth(t *testing.T) {
 	}))
 	defer davSrv.Close()
 
-	dd, err := dualdriver.NewStorageDualDriver(gcfg.StorageEntry{
+	drv, err := pluginhost.NewRemoteVFSDriver(pluginhost.Default(), vfsplugin.InstanceConfig{
+		ID:       "dav-cloud",
 		Name:     "dav-cloud",
 		Type:     "webdav",
 		Enabled:  true,
@@ -63,7 +69,7 @@ func TestRedir302ServeStorageWebDAVProxyProtectsAuth(t *testing.T) {
 		Password: "secret",
 	})
 	if err != nil {
-		t.Fatalf("NewStorageDualDriver failed: %v", err)
+		t.Fatalf("NewRemoteVFSDriver failed: %v", err)
 	}
 
 	r := &Redir302{
@@ -71,7 +77,7 @@ func TestRedir302ServeStorageWebDAVProxyProtectsAuth(t *testing.T) {
 		StandardSTRMHost: "127.0.0.1:2083",
 		storageEntries: []*driverEntry{
 			{
-				dualDriver: dd,
+				vfsDriver:  drv,
 				name:       "dav-cloud",
 				configName: "dav-cloud",
 			},
@@ -119,7 +125,8 @@ func TestRedir302ServeStorageOpenListRedirectsCleanly(t *testing.T) {
 	}))
 	defer openSrv.Close()
 
-	dd, err := dualdriver.NewStorageDualDriver(gcfg.StorageEntry{
+	drv, err := pluginhost.NewRemoteVFSDriver(pluginhost.Default(), vfsplugin.InstanceConfig{
+		ID:      "quark-ol",
 		Name:    "quark-ol",
 		Type:    "openlist",
 		Enabled: true,
@@ -127,7 +134,7 @@ func TestRedir302ServeStorageOpenListRedirectsCleanly(t *testing.T) {
 		Token:   "tok",
 	})
 	if err != nil {
-		t.Fatalf("NewStorageDualDriver failed: %v", err)
+		t.Fatalf("NewRemoteVFSDriver failed: %v", err)
 	}
 
 	r := &Redir302{
@@ -135,7 +142,7 @@ func TestRedir302ServeStorageOpenListRedirectsCleanly(t *testing.T) {
 		StandardSTRMHost: "127.0.0.1:2083",
 		storageEntries: []*driverEntry{
 			{
-				dualDriver: dd,
+				vfsDriver:  drv,
 				name:       "quark-ol",
 				configName: "quark-ol",
 			},
@@ -172,7 +179,8 @@ func TestResolvePlaybackInfoDirectURLAndPrewarmForStorage(t *testing.T) {
 	}))
 	defer openSrv.Close()
 
-	openDD, err := dualdriver.NewStorageDualDriver(gcfg.StorageEntry{
+	openDrv, err := pluginhost.NewRemoteVFSDriver(pluginhost.Default(), vfsplugin.InstanceConfig{
+		ID:      "quark-ol",
 		Name:    "quark-ol",
 		Type:    "openlist",
 		Enabled: true,
@@ -180,7 +188,7 @@ func TestResolvePlaybackInfoDirectURLAndPrewarmForStorage(t *testing.T) {
 		Token:   "tok",
 	})
 	if err != nil {
-		t.Fatalf("NewStorageDualDriver(openlist) failed: %v", err)
+		t.Fatalf("NewRemoteVFSDriver(openlist) failed: %v", err)
 	}
 
 	davSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -200,7 +208,8 @@ func TestResolvePlaybackInfoDirectURLAndPrewarmForStorage(t *testing.T) {
 	}))
 	defer davSrv.Close()
 
-	davDD, err := dualdriver.NewStorageDualDriver(gcfg.StorageEntry{
+	davDrv, err := pluginhost.NewRemoteVFSDriver(pluginhost.Default(), vfsplugin.InstanceConfig{
+		ID:       "dav-cloud",
 		Name:     "dav-cloud",
 		Type:     "webdav",
 		Enabled:  true,
@@ -209,15 +218,15 @@ func TestResolvePlaybackInfoDirectURLAndPrewarmForStorage(t *testing.T) {
 		Password: "secret",
 	})
 	if err != nil {
-		t.Fatalf("NewStorageDualDriver(webdav) failed: %v", err)
+		t.Fatalf("NewRemoteVFSDriver(webdav) failed: %v", err)
 	}
 
 	r := &Redir302{
 		logger:           zap.NewNop(),
 		StandardSTRMHost: "127.0.0.1:2083",
 		storageEntries: []*driverEntry{
-			{dualDriver: openDD, name: "quark-ol", configName: "quark-ol"},
-			{dualDriver: davDD, name: "dav-cloud", configName: "dav-cloud"},
+			{vfsDriver: openDrv, name: "quark-ol", configName: "quark-ol"},
+			{vfsDriver: davDrv, name: "dav-cloud", configName: "dav-cloud"},
 		},
 	}
 
@@ -226,8 +235,8 @@ func TestResolvePlaybackInfoDirectURLAndPrewarmForStorage(t *testing.T) {
 		embyStorageCacheValue("quark-ol", "/Movie.mkv"),
 		nil,
 		"127.0.0.1",
+		"",
 		"Infuse/8",
-		nil,
 		false,
 	)
 	if directURL != "https://cdn.example.com/signed/Movie.mkv" || fileName != "Movie.mkv" || trace != "openlist" {
@@ -239,8 +248,8 @@ func TestResolvePlaybackInfoDirectURLAndPrewarmForStorage(t *testing.T) {
 		embyStorageCacheValue("dav-cloud", "/Show.mkv"),
 		nil,
 		"127.0.0.1",
+		"",
 		"Infuse/8",
-		nil,
 		false,
 	)
 	if proxyURL != "" || proxyFile != "Show.mkv" || proxyTrace != "storage_proxy" {
@@ -254,10 +263,127 @@ func TestResolvePlaybackInfoDirectURLAndPrewarmForStorage(t *testing.T) {
 		embyStorageCacheValue("quark-ol", "/Movie.mkv"),
 		nil,
 		"127.0.0.1",
+		"",
 		"Infuse/8",
-		nil,
 	)
 	if openHits != beforeHits+1 {
 		t.Fatalf("expected prewarm to hit OpenList storage directly once, delta=%d", openHits-beforeHits)
+	}
+}
+
+func TestRedir302StorageEntryHostPolicyEmbyBinding(t *testing.T) {
+	r := &Redir302{
+		storageEntries: []*driverEntry{
+			{name: "ol-default", priority: 1},
+			{name: "ol-alice", priority: 5, boundEmbyUsers: []string{"user-alice"}},
+		},
+	}
+
+	if got := r.findStorageEntryForUser("", "user-alice"); got == nil || got.name != "ol-alice" {
+		t.Fatalf("expected bound Emby user to select ol-alice, got %+v", got)
+	}
+	if got := r.findStorageEntryForUser("ol-default", "user-alice"); got == nil || got.name != "ol-default" {
+		t.Fatalf("expected explicit storage name to override Emby binding, got %+v", got)
+	}
+	if got := r.findStorageEntryForUser("", "user-bob"); got == nil || got.name != "ol-alice" {
+		t.Fatalf("expected highest priority fallback when unbound, got %+v", got)
+	}
+}
+
+type mockExternalPoolPlugin struct {
+	mu          syncBoolMock
+	lastReq     vfsplugin.StreamRequest
+	invalidated []vfsplugin.StreamInvalidateRequest
+	leases      []vfsplugin.StreamLeaseRequest
+	version     int
+}
+
+type syncBoolMock struct {
+	ch chan struct{}
+}
+
+func (m *mockExternalPoolPlugin) Manifest() vfsplugin.Manifest {
+	return vfsplugin.Manifest{ID: "115", DisplayName: "115", APIVersion: vfsplugin.APIVersion}
+}
+
+func (m *mockExternalPoolPlugin) BuildInstance(context.Context, vfsplugin.InstanceConfig) (vfsplugin.Instance, error) {
+	return nil, nil
+}
+
+func (m *mockExternalPoolPlugin) SyncStreamPool(context.Context, vfsplugin.StreamPoolConfig) error {
+	return nil
+}
+
+func (m *mockExternalPoolPlugin) ResolvePoolStream(_ context.Context, req vfsplugin.StreamRequest) (*vfsplugin.StreamResolution, error) {
+	m.lastReq = req
+	m.version++
+	return &vfsplugin.StreamResolution{
+		URL:        fmt.Sprintf("https://cdn.example.test/%s?v=%d&uk=%s", req.PickCode, m.version, req.UserKey),
+		FileName:   "pool-video.mkv",
+		Ref:        req.PickCode,
+		Mode:       vfsplugin.StreamModeRedirect,
+		Account:    "main-pool-1",
+		DriverType: "instant_transfer",
+		Header:     http.Header{"User-Agent": []string{req.UserAgent}},
+	}, nil
+}
+
+func (m *mockExternalPoolPlugin) InvalidateStreamCache(_ context.Context, req vfsplugin.StreamInvalidateRequest) (*vfsplugin.StreamInvalidateResponse, error) {
+	m.invalidated = append(m.invalidated, req)
+	return &vfsplugin.StreamInvalidateResponse{Removed: 1, Status: "ok"}, nil
+}
+
+func (m *mockExternalPoolPlugin) TouchStreamLease(_ context.Context, req vfsplugin.StreamLeaseRequest) (*vfsplugin.StreamLeaseResponse, error) {
+	m.leases = append(m.leases, req)
+	return &vfsplugin.StreamLeaseResponse{OK: true, Account: req.Account}, nil
+}
+
+func TestRedir302ExternalPoolUDSResolveAndInvalidate(t *testing.T) {
+	sock := filepath.Join("/tmp", fmt.Sprintf("hg-r302-uds-%d.sock", time.Now().UnixNano()))
+	t.Cleanup(func() { _ = os.Remove(sock) })
+
+	plug := &mockExternalPoolPlugin{}
+	ln, srv, err := vfsplugin.StartUDS(sock, plug)
+	if err != nil {
+		t.Fatalf("StartUDS failed: %v", err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	client := vfsplugin.NewClient(sock)
+	r := &Redir302{
+		logger:           zap.NewNop(),
+		StandardSTRMHost: "127.0.0.1:2083",
+		CacheTTL:         1800,
+		poolResolver:     client,
+		userKeyMap: map[string]string{
+			"emby-u-7": "uk_opaque_7",
+		},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:2083/strm/api/302?pickcode=pc777&UserId=emby-u-7", nil)
+	req.Header.Set("User-Agent", "Infuse/8")
+	req.RemoteAddr = "203.0.113.55:1234"
+	rec := httptest.NewRecorder()
+	if err := r.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+		t.Fatal("should not fall through to next")
+		return nil
+	})); err != nil {
+		t.Fatalf("ServeHTTP failed: %v", err)
+	}
+	if rec.Code != http.StatusFound || !strings.Contains(rec.Header().Get("Location"), "v=1&uk=uk_opaque_7") {
+		t.Fatalf("unexpected 302 response: code=%d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	if plug.lastReq.UserKey != "uk_opaque_7" || plug.lastReq.ClientIP != "203.0.113.55" {
+		t.Fatalf("expected opaque userKey and clientIP forwarded, got %+v", plug.lastReq)
+	}
+
+	invReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:2083/admin/cache/invalidate", strings.NewReader(`{"pickcode":"pc777"}`))
+	invRec := httptest.NewRecorder()
+	if err := r.ServeHTTP(invRec, invReq, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error { return nil })); err != nil {
+		t.Fatalf("invalidate ServeHTTP failed: %v", err)
+	}
+	if invRec.Code != http.StatusOK || len(plug.invalidated) != 1 || plug.invalidated[0].PickCode != "pc777" {
+		t.Fatalf("expected plugin cache invalidation via UDS, code=%d inv=%+v", invRec.Code, plug.invalidated)
 	}
 }

@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 const moveSleep = 2 * time.Second
@@ -143,7 +143,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 		resolved := make([]struct {
 			path   string
 			action organizerAction
-			file   *models.File
+			file   *vfs.File
 		}, 0, len(actions))
 		mergedTVRoot := false
 		if len(actions) == 1 && actions[0].MoveRoot && strings.HasPrefix(group.Resource, "tv:") {
@@ -164,7 +164,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				resolved = append(resolved, struct {
 					path   string
 					action organizerAction
-					file   *models.File
+					file   *vfs.File
 				}{path: currentPath, action: actions[0], file: nil})
 				s.log("info", "复用已有剧集目录: %s -> %s", currentPath, sourcePath(actions[0].DestPath, filepath.Base(currentPath)))
 			}
@@ -214,7 +214,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			resolved = append(resolved, struct {
 				path   string
 				action organizerAction
-				file   *models.File
+				file   *vfs.File
 			}{path: currentPath, action: action, file: file})
 		}
 		if len(fileIDs) == 0 {
@@ -282,7 +282,7 @@ func uniqueCleanPaths(paths []string) []string {
 	return result
 }
 
-func movedStrmEntry(path string, file *models.File) strm.MediaEntry {
+func movedStrmEntry(path string, file *vfs.File) strm.MediaEntry {
 	entry := strm.MediaEntry{Path: path}
 	if file != nil {
 		entry.PickCode = file.PickCode
@@ -382,15 +382,15 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func ensureDir(ctx context.Context, drv *dualdriver.DualDriver, path string) (*models.File, error) {
+func ensureDir(ctx context.Context, drv *dualdriver.DualDriver, path string) (*vfs.File, error) {
 	clean := strings.Trim(filepath.Clean(path), "/")
 	if clean == "" || clean == "." {
-		return &models.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
+		return &vfs.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
 	}
 	parts := strings.Split(clean, "/")
 	parentID := "0"
 	currentPath := ""
-	var current *models.File
+	var current *vfs.File
 	for _, part := range parts {
 		currentPath = sourcePath(currentPath, part)
 		existing, err := drv.GetFileByPath(ctx, currentPath)

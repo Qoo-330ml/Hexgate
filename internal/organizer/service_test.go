@@ -6,9 +6,9 @@ import (
 	"testing"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 func TestHydrateMediaHintUsesPersistedPipelineIdentity(t *testing.T) {
@@ -445,7 +445,7 @@ func TestUniqueCleanStrmEntriesPreservesPickCode(t *testing.T) {
 }
 
 func TestMovedStrmEntryCarriesPickCode(t *testing.T) {
-	got := movedStrmEntry("video/每日更新/movie.mkv", &models.File{PickCode: "pc-movie"})
+	got := movedStrmEntry("video/每日更新/movie.mkv", &vfs.File{PickCode: "pc-movie"})
 
 	if got.Path != "video/每日更新/movie.mkv" || got.PickCode != "pc-movie" {
 		t.Fatalf("got %+v, want path and pickcode from moved file", got)

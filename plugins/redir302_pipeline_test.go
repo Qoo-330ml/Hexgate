@@ -11,17 +11,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 	"go.uber.org/zap"
 	"golang.org/x/time/rate"
 )
 
-func newPlaybackInfoPipelineTestEntry(resolve func(context.Context, string) (*models.DownloadInfo, error)) *driverEntry {
+func newPlaybackInfoPipelineTestEntry(resolve func(context.Context, string) (*vfsplugin.StreamResolution, error)) *driverEntry {
 	return &driverEntry{
 		name:            "pipeline-test",
 		downloadLimiter: rate.NewLimiter(rate.Inf, 1),
-		downloadInfoWithUAFunc: func(ctx context.Context, pickCode, _ string) (*models.DownloadInfo, error) {
-			return resolve(ctx, pickCode)
+		resolveStreamFunc: func(ctx context.Context, req vfsplugin.StreamRequest) (*vfsplugin.StreamResolution, error) {
+			return resolve(ctx, req.PickCode)
 		},
 	}
 }
@@ -47,13 +47,13 @@ func TestPlaybackInfoPipelinesKnownSourceWithEmby(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	entry := newPlaybackInfoPipelineTestEntry(func(_ context.Context, gotPickCode string) (*models.DownloadInfo, error) {
+	entry := newPlaybackInfoPipelineTestEntry(func(_ context.Context, gotPickCode string) (*vfsplugin.StreamResolution, error) {
 		calls.Add(1)
 		if gotPickCode != pickCode {
 			t.Errorf("pickCode = %q, want %q", gotPickCode, pickCode)
 		}
 		resolveOnce.Do(func() { close(resolveStarted) })
-		return &models.DownloadInfo{URL: cdnURL, FileName: "pipelined.mkv"}, nil
+		return &vfsplugin.StreamResolution{URL: cdnURL, FileName: "pipelined.mkv"}, nil
 	})
 	r := &Redir302{
 		CacheTTL:         1800,
@@ -101,13 +101,13 @@ func TestPlaybackInfoPipelineRejectsChangedSource(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	entry := newPlaybackInfoPipelineTestEntry(func(_ context.Context, pickCode string) (*models.DownloadInfo, error) {
+	entry := newPlaybackInfoPipelineTestEntry(func(_ context.Context, pickCode string) (*vfsplugin.StreamResolution, error) {
 		switch pickCode {
 		case oldPickCode:
 			oldResolveOnce.Do(func() { close(oldResolveStarted) })
-			return &models.DownloadInfo{URL: "https://cdn.example.test/old.mkv"}, nil
+			return &vfsplugin.StreamResolution{URL: "https://cdn.example.test/old.mkv"}, nil
 		case newPickCode:
-			return &models.DownloadInfo{URL: newCDNURL, FileName: "new.mkv"}, nil
+			return &vfsplugin.StreamResolution{URL: newCDNURL, FileName: "new.mkv"}, nil
 		default:
 			return nil, fmt.Errorf("unexpected pickCode %q", pickCode)
 		}
@@ -148,7 +148,7 @@ func TestNonPlaybackPlaybackInfoPreheatDoesNotBlockResponse(t *testing.T) {
 	releaseResolve := make(chan struct{})
 	resolveFinished := make(chan struct{})
 	var startOnce, finishOnce sync.Once
-	entry := newPlaybackInfoPipelineTestEntry(func(ctx context.Context, _ string) (*models.DownloadInfo, error) {
+	entry := newPlaybackInfoPipelineTestEntry(func(ctx context.Context, _ string) (*vfsplugin.StreamResolution, error) {
 		startOnce.Do(func() { close(resolveStarted) })
 		select {
 		case <-releaseResolve:
@@ -156,7 +156,7 @@ func TestNonPlaybackPlaybackInfoPreheatDoesNotBlockResponse(t *testing.T) {
 			return nil, ctx.Err()
 		}
 		finishOnce.Do(func() { close(resolveFinished) })
-		return &models.DownloadInfo{URL: "https://cdn.example.test/async.mkv"}, nil
+		return &vfsplugin.StreamResolution{URL: "https://cdn.example.test/async.mkv"}, nil
 	})
 	r := &Redir302{
 		CacheTTL:         1800,

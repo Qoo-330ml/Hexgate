@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -27,7 +27,7 @@ func TestUpdateOrganizerRecordIdentityPersistsRemoteFileIdentity(t *testing.T) {
 	}
 	service := &Service{store: store}
 
-	service.updateOrganizerRecordIdentity(record.ID, &models.File{
+	service.updateOrganizerRecordIdentity(record.ID, &vfs.File{
 		ID:       "file-upon-entry",
 		PickCode: "pc-upon-entry",
 		Sha1:     "UPON-ENTRY-SHA1",

@@ -6,43 +6,43 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"go.uber.org/zap"
 )
 
 type fakeUploadDriver struct {
 	listCalls         int
 	makeDirCalls      int
-	files             map[string][]models.File
+	files             map[string][]vfs.File
 	uploadDirID       string
 	uploadCalls       int
 	noPickUploadCalls int
 }
 
-func (f *fakeUploadDriver) ListFiles(ctx context.Context, dirID string) ([]models.File, error) {
+func (f *fakeUploadDriver) ListFiles(ctx context.Context, dirID string) ([]vfs.File, error) {
 	f.listCalls++
 	return f.files[dirID], nil
 }
 
-func (f *fakeUploadDriver) MakeDir(ctx context.Context, parentID, dirName string) (*models.File, error) {
+func (f *fakeUploadDriver) MakeDir(ctx context.Context, parentID, dirName string) (*vfs.File, error) {
 	f.makeDirCalls++
-	return &models.File{ID: "made-" + dirName, Name: dirName, IsDirFlag: 1}, nil
+	return &vfs.File{ID: "made-" + dirName, Name: dirName, IsDirFlag: 1}, nil
 }
 
-func (f *fakeUploadDriver) UploadFile(ctx context.Context, dirID, localPath string) (*models.UploadResult, error) {
+func (f *fakeUploadDriver) UploadFile(ctx context.Context, dirID, localPath string) (*vfs.UploadResult, error) {
 	f.uploadCalls++
 	f.uploadDirID = dirID
-	return &models.UploadResult{Success: true, FileID: "uploaded-id", FileName: filepath.Base(localPath)}, nil
+	return &vfs.UploadResult{Success: true, FileID: "uploaded-id", FileName: filepath.Base(localPath)}, nil
 }
 
-func (f *fakeUploadDriver) UploadFileWithoutPickCode(ctx context.Context, dirID, localPath string) (*models.UploadResult, error) {
+func (f *fakeUploadDriver) UploadFileWithoutPickCode(ctx context.Context, dirID, localPath string) (*vfs.UploadResult, error) {
 	f.noPickUploadCalls++
 	f.uploadDirID = dirID
-	return &models.UploadResult{Success: true, FileName: filepath.Base(localPath)}, nil
+	return &vfs.UploadResult{Success: true, FileName: filepath.Base(localPath)}, nil
 }
 
-func (f *fakeUploadDriver) TryRapidUpload(ctx context.Context, dirID, localPath string) (*models.UploadResult, bool, error) {
+func (f *fakeUploadDriver) TryRapidUpload(ctx context.Context, dirID, localPath string) (*vfs.UploadResult, bool, error) {
 	return nil, false, nil
 }
 
@@ -74,7 +74,7 @@ func newTestUploaderWithFile(t *testing.T, relPath, content string) (*Uploader, 
 func TestProcessFileMatchesRemoteFileByNameWithinGroupedDirectory(t *testing.T) {
 	u, lf := newTestUploaderWithFile(t, "Season 1/a.nfo", "metadata")
 	drv := &fakeUploadDriver{}
-	remoteFiles := map[string]*models.File{
+	remoteFiles := map[string]*vfs.File{
 		"a.nfo": {ID: "remote-a", Name: "a.nfo", Sha1: "4C24B2612E94E2AE622E54397663F2B7BF0A2E17"},
 	}
 
@@ -94,7 +94,7 @@ func TestProcessFileMatchesRemoteFileByNameWithinGroupedDirectory(t *testing.T) 
 func TestResolveRemoteDirDoesNotCreateMissingConfiguredPath(t *testing.T) {
 	u := NewUploader("", zap.NewNop().Sugar())
 	drv := &fakeUploadDriver{
-		files: map[string][]models.File{
+		files: map[string][]vfs.File{
 			"0": {
 				{ID: "video-id", Name: "video", IsDirFlag: 1},
 			},
@@ -117,7 +117,7 @@ func TestResolveRemoteDirDoesNotCreateMissingConfiguredPath(t *testing.T) {
 func TestResolveRemoteDirReturnsExistingDirectoryID(t *testing.T) {
 	u := NewUploader("", zap.NewNop().Sugar())
 	drv := &fakeUploadDriver{
-		files: map[string][]models.File{
+		files: map[string][]vfs.File{
 			"0": {
 				{ID: "video-id", Name: "video", IsDirFlag: 1},
 			},
@@ -143,7 +143,7 @@ func TestProcessFileUsesGroupedDirectoryIDWithoutRelistingSubdir(t *testing.T) {
 	u, lf := newTestUploaderWithFile(t, "Season 1/a.nfo", "new metadata")
 	drv := &fakeUploadDriver{}
 
-	u.processFile(context.Background(), drv, 0, 0, lf, "season-dir-id", gcfg.UploadTask{Name: "test", RemotePath: "remote"}, map[string]*models.File{}, false, nil)
+	u.processFile(context.Background(), drv, 0, 0, lf, "season-dir-id", gcfg.UploadTask{Name: "test", RemotePath: "remote"}, map[string]*vfs.File{}, false, nil)
 
 	if drv.uploadCalls != 1 {
 		t.Fatalf("expected one upload, calls=%d", drv.uploadCalls)
@@ -160,7 +160,7 @@ func TestProcessFileCanDeferNormalUploadPickCodeLookup(t *testing.T) {
 	u, lf := newTestUploaderWithFile(t, "movie.bin", "new media")
 	drv := &fakeUploadDriver{}
 
-	candidate := u.processFile(context.Background(), drv, 0, 0, lf, "dir-id", gcfg.UploadTask{Name: "test", RemotePath: "remote"}, map[string]*models.File{}, true, nil)
+	candidate := u.processFile(context.Background(), drv, 0, 0, lf, "dir-id", gcfg.UploadTask{Name: "test", RemotePath: "remote"}, map[string]*vfs.File{}, true, nil)
 
 	if drv.noPickUploadCalls != 1 {
 		t.Fatalf("expected upload without pickcode, calls=%d", drv.noPickUploadCalls)

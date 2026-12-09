@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 const failedRecordFileName = "organizer_failed_records.txt"
@@ -77,7 +77,7 @@ func (s *Service) updateOrganizerRecord(id uint, values map[string]any) {
 	}
 }
 
-func (s *Service) updateOrganizerRecordIdentity(id uint, file *models.File) {
+func (s *Service) updateOrganizerRecordIdentity(id uint, file *vfs.File) {
 	values := organizerRecordIdentityValues(file)
 	if len(values) == 0 {
 		return
@@ -85,7 +85,7 @@ func (s *Service) updateOrganizerRecordIdentity(id uint, file *models.File) {
 	s.updateOrganizerRecord(id, values)
 }
 
-func organizerRecordIdentityValues(file *models.File) map[string]any {
+func organizerRecordIdentityValues(file *vfs.File) map[string]any {
 	if file == nil || file.ID == "" || file.IsDir() {
 		return nil
 	}

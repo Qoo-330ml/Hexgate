@@ -47,3 +47,32 @@ type Uploader interface {
 type SpaceReporter interface {
 	GetSpaceInfo(ctx context.Context) (*SpaceInfo, error)
 }
+
+// ActionExecutor is an optional capability for instances that support Manifest-declared custom actions.
+type ActionExecutor interface {
+	ExecuteAction(ctx context.Context, actionID string, params map[string]any) (*ActionResponse, error)
+}
+
+// PluginActionExecutor is an optional capability for plugin-wide actions that do not target a single instance.
+type PluginActionExecutor interface {
+	ExecutePluginAction(ctx context.Context, actionID string, params map[string]any) (*ActionResponse, error)
+}
+
+// AuthFlowProvider is an optional capability implemented by plugins that support interactive sign-in flows.
+type AuthFlowProvider interface {
+	StartAuthFlow(ctx context.Context, flowID string, params map[string]any) (*AuthStartResponse, error)
+	PollAuthFlow(ctx context.Context, flowID, sessionID string) (*AuthStatusResponse, error)
+}
+
+// StreamResolverWithContext is an optional capability for instances that consume full anonymous playback context.
+type StreamResolverWithContext interface {
+	ResolveStreamWithContext(ctx context.Context, req StreamRequest) (*StreamResolution, error)
+}
+
+// StreamPoolPlugin is an optional capability for plugins managing an internal account pool for stream resolution.
+type StreamPoolPlugin interface {
+	SyncStreamPool(ctx context.Context, cfg StreamPoolConfig) error
+	ResolvePoolStream(ctx context.Context, req StreamRequest) (*StreamResolution, error)
+	InvalidateStreamCache(ctx context.Context, req StreamInvalidateRequest) (*StreamInvalidateResponse, error)
+	TouchStreamLease(ctx context.Context, req StreamLeaseRequest) (*StreamLeaseResponse, error)
+}

@@ -5,16 +5,15 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/playbackstate"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 type organizerRemoteDriver interface {
-	ListFiles(ctx context.Context, dirID string) ([]models.File, error)
-	MakeDir(ctx context.Context, parentID, dirName string) (*models.File, error)
+	ListFiles(ctx context.Context, dirID string) ([]vfs.File, error)
+	MakeDir(ctx context.Context, parentID, dirName string) (*vfs.File, error)
 }
 
 func (s *Service) buildDualDriverForTask(cfg *gcfg.Config, taskIndex int) (*dualdriver.DualDriver, error) {
@@ -41,15 +40,13 @@ func (s *Service) buildDualDriverForTask(cfg *gcfg.Config, taskIndex int) (*dual
 		if cookieName == "" {
 			cookieName = "organizer"
 		}
-		cookieDrv := &driver115.Driver115{}
-		cookieDrv.SetAccountName(cookieName)
-		cookieDrv.FromJSON([]byte(`{"cookie":"` + ref.Cookie.Cookie + `"}`))
-		if err := cookieDrv.LoginCheck(); err != nil {
+		dd, err := dualdriver.NewCookie115DualDriver(cookieName, ref.Cookie.Cookie, cfg.Cookies.QPS, "")
+		if err != nil {
+			return nil, err
+		}
+		if err := dd.LoginCheck(); err != nil {
 			return nil, fmt.Errorf("Cookie 登录失败 [%s]: %w", cookieName, err)
 		}
-
-		dd := dualdriver.NewDualDriver(cookieDrv)
-		dd.SetQPS(cfg.Cookies.QPS)
 		return dd, nil
 	}
 

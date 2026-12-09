@@ -17,7 +17,6 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"github.com/gin-gonic/gin"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/emby"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
@@ -1944,13 +1943,14 @@ func buildDeleteDualDriver(cfg *gcfg.Config, driverName string) (*dualdriver.Dua
 
 	ref := cfg.FindDualDriverByName(trimmed)
 	if ref != nil && ref.Cookie != nil {
-		d := &driver115.Driver115{}
-		d.SetAccountName(ref.Cookie.Name)
-		d.FromJSON([]byte(`{"cookie":"` + ref.Cookie.Cookie + `"}`))
-		if err := d.LoginCheck(); err != nil {
+		dd, err := dualdriver.NewCookie115DualDriver(ref.Cookie.Name, ref.Cookie.Cookie, cfg.Cookies.QPS, "")
+		if err != nil {
+			return nil, err
+		}
+		if err := dd.LoginCheck(); err != nil {
 			return nil, fmt.Errorf("Cookie 登录失败: %w", err)
 		}
-		return dualdriver.NewDualDriver(d), nil
+		return dd, nil
 	}
 
 	if trimmed == "" {

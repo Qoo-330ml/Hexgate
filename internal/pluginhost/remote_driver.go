@@ -15,9 +15,18 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/time/rate"
+
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
+
+// HostPolicy controls core-enforced rate limits and concurrency per RemoteVFSDriver instance.
+type HostPolicy struct {
+	APIQPS        float64
+	DownloadQPS   float64
+	MaxConcurrent int
+}
 
 // RemoteVFSDriver adapts an external UDS vfsplugin instance into internal/vfs interfaces.
 type RemoteVFSDriver struct {
@@ -26,12 +35,22 @@ type RemoteVFSDriver struct {
 	cfg        vfsplugin.InstanceConfig
 	cdnClient  *http.Client
 
+	policyMu   sync.RWMutex
+	apiLimiter *rate.Limiter
+	dlLimiter  *rate.Limiter
+	concSem    chan struct{}
+
 	syncMu       sync.Mutex
 	syncedSocket string
 }
 
 // NewRemoteVFSDriver validates storage configuration and returns a lazy plugin-backed VFS driver.
 func NewRemoteVFSDriver(mgr *Manager, cfg vfsplugin.InstanceConfig) (*RemoteVFSDriver, error) {
+	return NewRemoteVFSDriverWithPolicy(mgr, cfg, HostPolicy{})
+}
+
+// NewRemoteVFSDriverWithPolicy constructs a RemoteVFSDriver with host-enforced rate limits and concurrency.
+func NewRemoteVFSDriverWithPolicy(mgr *Manager, cfg vfsplugin.InstanceConfig, policy HostPolicy) (*RemoteVFSDriver, error) {
 	if mgr == nil {
 		mgr = Default()
 	}
@@ -66,12 +85,14 @@ func NewRemoteVFSDriver(mgr *Manager, cfg vfsplugin.InstanceConfig) (*RemoteVFSD
 		transport.TLSClientConfig.InsecureSkipVerify = true
 	}
 
-	return &RemoteVFSDriver{
+	drv := &RemoteVFSDriver{
 		mgr:        mgr,
 		pluginType: pluginType,
 		cfg:        cfg,
 		cdnClient:  &http.Client{Transport: transport},
-	}, nil
+	}
+	drv.SetHostPolicy(policy)
+	return drv, nil
 }
 
 func displayLabel(pluginType string) string {
@@ -103,11 +124,90 @@ func (r *RemoteVFSDriver) AccountName() string {
 	return strings.TrimSpace(r.cfg.Name)
 }
 
+func (r *RemoteVFSDriver) InstanceConfig() vfsplugin.InstanceConfig {
+	return r.cfg
+}
+
+// ExecuteAction invokes a manifest-declared action on this plugin instance under host permits.
+func (r *RemoteVFSDriver) ExecuteAction(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error) {
+	return withClientRetry(r, ctx, func(c *vfsplugin.Client) (*vfsplugin.ActionResponse, error) {
+		return c.ExecuteAction(ctx, r.cfg.ID, actionID, params)
+	})
+}
+
 func (r *RemoteVFSDriver) CDNClient() *http.Client {
 	if r == nil {
 		return nil
 	}
 	return r.cdnClient
+}
+
+// SetQPS updates the host-enforced API rate limit for this instance (<=0 means unlimited).
+func (r *RemoteVFSDriver) SetQPS(qps float64) {
+	if r == nil {
+		return
+	}
+	r.policyMu.Lock()
+	defer r.policyMu.Unlock()
+	if qps > 0 {
+		r.apiLimiter = rate.NewLimiter(rate.Limit(qps), 1)
+	} else {
+		r.apiLimiter = nil
+	}
+}
+
+// SetHostPolicy configures host-side API QPS, download/stream QPS, and concurrency semaphore.
+func (r *RemoteVFSDriver) SetHostPolicy(policy HostPolicy) {
+	if r == nil {
+		return
+	}
+	r.policyMu.Lock()
+	defer r.policyMu.Unlock()
+	if policy.APIQPS > 0 {
+		r.apiLimiter = rate.NewLimiter(rate.Limit(policy.APIQPS), 1)
+	} else {
+		r.apiLimiter = nil
+	}
+	if policy.DownloadQPS > 0 {
+		r.dlLimiter = rate.NewLimiter(rate.Limit(policy.DownloadQPS), 1)
+	} else {
+		r.dlLimiter = nil
+	}
+	if policy.MaxConcurrent > 0 {
+		r.concSem = make(chan struct{}, policy.MaxConcurrent)
+	} else {
+		r.concSem = nil
+	}
+}
+
+func (r *RemoteVFSDriver) acquireHostPermit(ctx context.Context, isStream bool) (func(), error) {
+	r.policyMu.RLock()
+	sem := r.concSem
+	limiter := r.apiLimiter
+	if isStream && r.dlLimiter != nil {
+		limiter = r.dlLimiter
+	}
+	r.policyMu.RUnlock()
+
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	release := func() {
+		if sem != nil {
+			<-sem
+		}
+	}
+	if limiter != nil {
+		if err := limiter.Wait(ctx); err != nil {
+			release()
+			return nil, err
+		}
+	}
+	return release, nil
 }
 
 func (r *RemoteVFSDriver) ensureClientAndInstance(ctx context.Context, forceUpsert bool) (*vfsplugin.Client, error) {
@@ -129,7 +229,17 @@ func (r *RemoteVFSDriver) ensureClientAndInstance(ctx context.Context, forceUpse
 }
 
 func withClientRetry[T any](r *RemoteVFSDriver, ctx context.Context, fn func(*vfsplugin.Client) (T, error)) (T, error) {
+	return withClientRetryMode(r, ctx, false, fn)
+}
+
+func withClientRetryMode[T any](r *RemoteVFSDriver, ctx context.Context, isStream bool, fn func(*vfsplugin.Client) (T, error)) (T, error) {
 	var zero T
+	release, err := r.acquireHostPermit(ctx, isStream)
+	if err != nil {
+		return zero, err
+	}
+	defer release()
+
 	client, err := r.ensureClientAndInstance(ctx, false)
 	if err != nil {
 		return zero, err
@@ -227,8 +337,9 @@ func (r *RemoteVFSDriver) Delete(ctx context.Context, refs ...string) error {
 }
 
 func (r *RemoteVFSDriver) ResolveStream(ctx context.Context, ref, userAgent string) (*vfs.StreamResolution, error) {
-	res, err := withClientRetry(r, ctx, func(c *vfsplugin.Client) (*vfsplugin.StreamResolution, error) {
-		return c.ResolveStream(ctx, r.cfg.ID, ref, userAgent)
+	res, err := r.ResolveStreamWithContext(ctx, vfsplugin.StreamRequest{
+		Ref:       ref,
+		UserAgent: userAgent,
 	})
 	if err != nil {
 		return nil, err
@@ -244,6 +355,21 @@ func (r *RemoteVFSDriver) ResolveStream(ctx context.Context, ref, userAgent stri
 		Header:   res.Header,
 		Mode:     vfs.StreamMode(res.Mode),
 	}, nil
+}
+
+// ResolveStreamWithContext resolves a stream with anonymous playback context under host QPS/concurrency permits.
+func (r *RemoteVFSDriver) ResolveStreamWithContext(ctx context.Context, req vfsplugin.StreamRequest) (*vfsplugin.StreamResolution, error) {
+	return withClientRetryMode(r, ctx, true, func(c *vfsplugin.Client) (*vfsplugin.StreamResolution, error) {
+		return c.ResolveStreamWithContext(ctx, r.cfg.ID, req)
+	})
+}
+
+// LastDownloadDriverType implements vfs driver metadata reporting for redir302 playback logging.
+func (r *RemoteVFSDriver) LastDownloadDriverType() string {
+	if r == nil {
+		return ""
+	}
+	return r.pluginType
 }
 
 func (r *RemoteVFSDriver) ExportTreePaths(ctx context.Context, dirRef string, timeout time.Duration) ([]string, error) {
@@ -279,6 +405,12 @@ func (r *RemoteVFSDriver) Search(ctx context.Context, keyword, dirRef string) ([
 }
 
 func (r *RemoteVFSDriver) UploadReader(ctx context.Context, dstDirRef, fileName string, fileSize int64, reader io.ReadSeeker) error {
+	release, err := r.acquireHostPermit(ctx, false)
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	// Rewind between retry attempts only if the initial call fails on a freshly restarted plugin instance.
 	client, err := r.ensureClientAndInstance(ctx, false)
 	if err != nil {

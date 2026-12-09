@@ -31,7 +31,7 @@ jobs:
 
       - name: 检查 gofmt
         run: |
-          unformatted=$(gofmt -l ./cmd ./internal ./pkg ./plugins)
+          unformatted=$(gofmt -l ./cmd ./internal ./pkg ./plugins ./drivers)
           if [ -n "$unformatted" ]; then
             echo "以下文件未通过 gofmt，请执行 gofmt -w："
             echo "$unformatted"
@@ -39,19 +39,40 @@ jobs:
           fi
 
       - name: go mod 校验
-        run: go mod verify
+        run: GOWORK=off go mod verify
+
+      - name: 校验纯内核依赖树
+        run: |
+          bad=$(GOWORK=off go list -deps ./cmd/server ./cmd/caddy | grep -E "driver115|driver115open|webdav|openlist|aliyun-oss|crypt2go|aead/ecdh" || true)
+          if [ -n "$bad" ]; then
+            echo "发现非内核驱动依赖："
+            echo "$bad"
+            exit 1
+          fi
 
       - name: go build
-        run: go build ./...
+        run: GOWORK=off go build ./...
 
       - name: go vet
-        run: go vet ./...
+        run: GOWORK=off go vet ./...
+
+      - name: 构建外置驱动插件
+        run: |
+          for drv in webdav openlist 115; do
+            GOWORK=off go build -C "drivers/${drv}" ./...
+            GOWORK=off go vet -C "drivers/${drv}" ./...
+          done
 
       # 需要 CGO：gorm.io/driver/sqlite 基于 mattn/go-sqlite3
       - name: go test
         env:
           CGO_ENABLED: "1"
-        run: go test -race -count=1 ./...
+        run: |
+          GOWORK=off go test -race -count=1 ./...
+          GOWORK=off go test -C pkg/vfsplugin -race -count=1 ./...
+          for drv in webdav openlist 115; do
+            GOWORK=off go test -C "drivers/${drv}" -race -count=1 ./...
+          done
 
   frontend:
     name: 前端检查与构建

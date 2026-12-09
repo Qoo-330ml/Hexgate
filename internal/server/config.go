@@ -13,8 +13,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 )
 
 func getConfig(c *gin.Context) {
@@ -89,8 +89,19 @@ func putConfig(c *gin.Context) {
 
 func afterConfigSaved(cfg gcfg.Config) {
 	if cfg.Cookies.DailyBudget > 0 {
+		names := make([]string, 0, len(cfg.ActiveAllCookies()))
 		for _, c := range cfg.ActiveAllCookies() {
-			driver115.SetAccountDailyBudget(c.Name, cfg.Cookies.DailyBudget)
+			if strings.TrimSpace(c.Name) != "" {
+				names = append(names, strings.TrimSpace(c.Name))
+			}
+		}
+		if len(names) > 0 {
+			if client, err := pluginhost.Default().EnsureClient(context.Background(), "115"); err == nil {
+				_, _ = client.ExecutePluginAction(context.Background(), "set_daily_budget", map[string]any{
+					"account_names": names,
+					"daily_budget":  cfg.Cookies.DailyBudget,
+				})
+			}
 		}
 	}
 	if watcher != nil {

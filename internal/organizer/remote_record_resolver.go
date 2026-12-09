@@ -7,21 +7,21 @@ import (
 	"strings"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"gorm.io/gorm"
 )
 
 type organizerRecordRemoteDriver interface {
 	organizerRemoteDriver
-	GetFileInfo(ctx context.Context, fileID string) (*models.File, error)
-	GetFileByPickCode(ctx context.Context, pickCode string) (*models.File, error)
+	GetFileInfo(ctx context.Context, fileID string) (*vfs.File, error)
+	GetFileByPickCode(ctx context.Context, pickCode string) (*vfs.File, error)
 }
 
 type organizerRecordIdentityStore interface {
 	GetPickCodeByPath(path string) (string, error)
 }
 
-func resolveRemoteOrganizerRecordFile(ctx context.Context, pathCache *organizerPathCache, drv organizerRecordRemoteDriver, record *database.OrganizerRecord, identityStore organizerRecordIdentityStore) (*models.File, error) {
+func resolveRemoteOrganizerRecordFile(ctx context.Context, pathCache *organizerPathCache, drv organizerRecordRemoteDriver, record *database.OrganizerRecord, identityStore organizerRecordIdentityStore) (*vfs.File, error) {
 	paths := organizerRecordPaths(record)
 	identityAttempted := false
 	var identityErrors []error
@@ -108,7 +108,7 @@ func resolveRemoteOrganizerRecordFile(ctx context.Context, pathCache *organizerP
 	return nil, fmt.Errorf("file not found in organizer record paths: %w", errors.Join(pathErrors...))
 }
 
-func validateOrganizerRecordFileIdentity(record *database.OrganizerRecord, file *models.File) error {
+func validateOrganizerRecordFileIdentity(record *database.OrganizerRecord, file *vfs.File) error {
 	if file == nil || file.ID == "" || file.IsDir() {
 		return fmt.Errorf("返回的文件身份无效")
 	}

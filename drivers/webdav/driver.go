@@ -98,7 +98,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 }
 
 func (w *Driver) Kind() vfsplugin.Kind { return vfsplugin.KindWebDAV }
-func (w *Driver) AccountName() string    { return w.name }
+func (w *Driver) AccountName() string  { return w.name }
 
 func (w *Driver) LoginCheck(ctx context.Context) error {
 	_, err := w.propfind(ctx, "/", "0")

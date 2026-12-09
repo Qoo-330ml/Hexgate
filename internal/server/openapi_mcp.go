@@ -10,7 +10,6 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 )
@@ -332,15 +331,12 @@ func dispatchMCPToolCall(ctx context.Context, name string, args map[string]any) 
 	case "accounts_budget_status":
 		filter, _ := args["account_name"].(string)
 		filter = strings.TrimSpace(filter)
-		snapshots := driver115.ListAccountBudgetSnapshots()
-		if filter != "" {
-			var filtered []driver115.BudgetSnapshot
-			for _, s := range snapshots {
-				if strings.EqualFold(s.AccountName, filter) {
-					filtered = append(filtered, s)
-				}
-			}
-			snapshots = filtered
+		snapshots, err := fetchPluginBudgetSnapshots(ctx, filter)
+		if err != nil {
+			return gin.H{"accounts": []budgetSnapshotView{}}, nil
+		}
+		if snapshots == nil {
+			snapshots = []budgetSnapshotView{}
 		}
 		return gin.H{"accounts": snapshots}, nil
 

@@ -3,13 +3,14 @@ package plugins
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 	"go.uber.org/zap"
 )
 
@@ -39,9 +40,9 @@ func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool) {
 func newRedirectTestEntry(name, cdnURL string, calls *atomic.Int32) *driverEntry {
 	return &driverEntry{
 		name: name,
-		downloadInfoWithUAFunc: func(_ context.Context, _, _ string) (*models.DownloadInfo, error) {
+		resolveStreamFunc: func(_ context.Context, req vfsplugin.StreamRequest) (*vfsplugin.StreamResolution, error) {
 			calls.Add(1)
-			return &models.DownloadInfo{URL: cdnURL, FileName: "movie.mkv"}, nil
+			return &vfsplugin.StreamResolution{URL: cdnURL, FileName: "movie.mkv", Header: http.Header{"User-Agent": []string{req.UserAgent}}}, nil
 		},
 	}
 }
@@ -63,7 +64,7 @@ func redirectCallCases() []redirectCallCase {
 		{
 			name: "pickcode",
 			call: func(r *Redir302, ctx context.Context, preferred *driverEntry, force bool) *redirectCallResult {
-				_, url, _, trace, _, _, account := r.redirectBy115PickCode(ctx, sharedFetchPickCode, preferred, sharedFetchUserAgent, force)
+				_, url, _, trace, _, _, account := r.redirectBy115PickCode(ctx, sharedFetchPickCode, preferred, "", "", sharedFetchUserAgent, force)
 				return &redirectCallResult{url: url, trace: trace, account: account}
 			},
 		},
@@ -73,7 +74,7 @@ func redirectCallCases() []redirectCallCase {
 				r.pathPickCodeCache.Store(sharedFetchPath115, sharedFetchPickCode)
 			},
 			call: func(r *Redir302, ctx context.Context, preferred *driverEntry, force bool) *redirectCallResult {
-				_, url, _, trace, _, _, account := r.redirectBy115Path(ctx, sharedFetchPath115, preferred, "203.0.113.7", sharedFetchUserAgent, force)
+				_, url, _, trace, _, _, account := r.redirectBy115Path(ctx, sharedFetchPath115, preferred, "203.0.113.7", "", sharedFetchUserAgent, force)
 				return &redirectCallResult{url: url, trace: trace, account: account}
 			},
 		},
@@ -118,7 +119,7 @@ func TestRedirectSharedFetchSurvivesFirstCallerCancel(t *testing.T) {
 
 			entry := &driverEntry{
 				name: "primary",
-				downloadInfoWithUAFunc: func(ctx context.Context, _, _ string) (*models.DownloadInfo, error) {
+				resolveStreamFunc: func(ctx context.Context, _ vfsplugin.StreamRequest) (*vfsplugin.StreamResolution, error) {
 					calls.Add(1)
 					startOnce.Do(func() { close(started) })
 					select {
@@ -126,7 +127,7 @@ func TestRedirectSharedFetchSurvivesFirstCallerCancel(t *testing.T) {
 					case <-ctx.Done():
 						return nil, ctx.Err()
 					}
-					return &models.DownloadInfo{URL: sharedFetchCDNURL, FileName: "movie.mkv"}, nil
+					return &vfsplugin.StreamResolution{URL: sharedFetchCDNURL, FileName: "movie.mkv"}, nil
 				},
 			}
 			r := &Redir302{CacheTTL: 1800, logger: zap.NewNop(), driverEntries: []*driverEntry{entry}}
@@ -230,7 +231,7 @@ func TestRedirectSharedFetchRecoversPanic(t *testing.T) {
 			var calls atomic.Int32
 			entry := &driverEntry{
 				name: "panicking",
-				downloadInfoWithUAFunc: func(context.Context, string, string) (*models.DownloadInfo, error) {
+				resolveStreamFunc: func(context.Context, vfsplugin.StreamRequest) (*vfsplugin.StreamResolution, error) {
 					calls.Add(1)
 					panic("boom")
 				},
@@ -444,7 +445,7 @@ func TestStaleDownloadURLMarkerExpires(t *testing.T) {
 		staleUntil: time.Now().Add(-time.Second),
 	})
 
-	_, url, _, trace, _, _, _ := r.redirectBy115PickCode(context.Background(), sharedFetchPickCode, nil, sharedFetchUserAgent, false)
+	_, url, _, trace, _, _, _ := r.redirectBy115PickCode(context.Background(), sharedFetchPickCode, nil, "", "", sharedFetchUserAgent, false)
 	if trace != "ok" {
 		t.Fatalf("trace = %q, want ok", trace)
 	}
@@ -470,7 +471,7 @@ func TestForceRefreshDoesNotJoinNonForcedFlight(t *testing.T) {
 
 			entry := &driverEntry{
 				name: "primary",
-				downloadInfoWithUAFunc: func(ctx context.Context, _, _ string) (*models.DownloadInfo, error) {
+				resolveStreamFunc: func(ctx context.Context, _ vfsplugin.StreamRequest) (*vfsplugin.StreamResolution, error) {
 					if calls.Add(1) == 1 {
 						// 非强制取链先进入 flight 并阻塞。
 						startOnce.Do(func() { close(started) })
@@ -479,10 +480,10 @@ func TestForceRefreshDoesNotJoinNonForcedFlight(t *testing.T) {
 						case <-ctx.Done():
 							return nil, ctx.Err()
 						}
-						return &models.DownloadInfo{URL: refreshedFetchCDNURL, FileName: "movie.mkv"}, nil
+						return &vfsplugin.StreamResolution{URL: refreshedFetchCDNURL, FileName: "movie.mkv"}, nil
 					}
 					// 强制刷新应独立取链，直接返回旧链接（未变化）。
-					return &models.DownloadInfo{URL: sharedFetchCDNURL, FileName: "movie.mkv"}, nil
+					return &vfsplugin.StreamResolution{URL: sharedFetchCDNURL, FileName: "movie.mkv"}, nil
 				},
 			}
 			r := &Redir302{CacheTTL: 1800, logger: zap.NewNop(), driverEntries: []*driverEntry{entry}}
@@ -606,7 +607,7 @@ func TestRefreshFallsBackToNextAccountOnError(t *testing.T) {
 	var aCalls, bCalls atomic.Int32
 	a := &driverEntry{
 		name: "a",
-		downloadInfoWithUAFunc: func(_ context.Context, _, _ string) (*models.DownloadInfo, error) {
+		resolveStreamFunc: func(_ context.Context, _ vfsplugin.StreamRequest) (*vfsplugin.StreamResolution, error) {
 			aCalls.Add(1)
 			return nil, errors.New("cookie expired")
 		},
@@ -614,7 +615,7 @@ func TestRefreshFallsBackToNextAccountOnError(t *testing.T) {
 	b := newRedirectTestEntry("b", sharedFetchCDNURL, &bCalls)
 	r := &Redir302{CacheTTL: 1800, logger: zap.NewNop(), driverEntries: []*driverEntry{a, b}}
 
-	entry, url, _, trace, _, _, account := r.redirectBy115PickCode(context.Background(), sharedFetchPickCode, nil, sharedFetchUserAgent, false)
+	entry, url, _, trace, _, _, account := r.redirectBy115PickCode(context.Background(), sharedFetchPickCode, nil, "", "", sharedFetchUserAgent, false)
 	if entry != b || account != "b" {
 		t.Fatalf("entry/account = %v/%q, want fallback to b", entry, account)
 	}

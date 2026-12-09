@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/Qoo-330ml/Hexgate/internal/playbackstate"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
 type pathFailureCacheEntry struct {
@@ -41,8 +42,6 @@ func (r *Redir302) stickyCleanupLoop(ctx context.Context) {
 		case <-ticker.C:
 			r.cleanExpiredSticky()
 			r.cleanMemoryCaches(time.Now())
-			r.cleanExpiredCoPlayCopies(ctx)
-			r.cleanGuestPoolBySpace(ctx)
 		}
 	}
 }
@@ -58,15 +57,7 @@ func (r *Redir302) cleanExpiredSticky() {
 		}
 		return true
 	})
-	r.coPlayMu.Lock()
-	for key, session := range r.coPlaySessions {
-		if now.After(session.ExpiresAt) {
-			delete(r.coPlaySessions, key)
-			count++
-		}
-	}
-	r.coPlayMu.Unlock()
-	if count > 0 {
+	if count > 0 && r.logger != nil {
 		r.logger.Info("cleaned expired sticky entries", zap.Int("count", count))
 	}
 }
@@ -80,8 +71,6 @@ func (r *Redir302) cleanMemoryCaches(now time.Time) {
 	r.cleanTimedStringCache(&r.sourceUserCache, now)
 }
 
-// cleanDownloadCache 立即做一次完整清理：删除过期条目；超过 maxDownloadCacheEntries 时
-// 按 expiresAt 从早到晚淘汰到上限以内。定时清理 cleanMemoryCaches 使用它。
 func (r *Redir302) cleanDownloadCache(now time.Time) {
 	r.downloadCacheLastClean.Store(now.UnixNano())
 	r.downloadCacheWrites.Store(0)
@@ -109,9 +98,6 @@ func (r *Redir302) cleanDownloadCache(now time.Time) {
 	}
 }
 
-// maybeCleanDownloadCache 供写缓存路径调用：距上次清理不足 downloadCacheCleanInterval，
-// 且距上次清理的写入次数未超过 downloadCacheCleanWriteBurst 时直接返回，避免每次写入都全表遍历。
-// 过期条目由读取时惰性删除和定时清理兜底；写入突增时按写入次数触发，保证上限仍然生效。
 func (r *Redir302) maybeCleanDownloadCache(now time.Time) {
 	writes := r.downloadCacheWrites.Add(1)
 	last := r.downloadCacheLastClean.Load()
@@ -162,9 +148,6 @@ func (r *Redir302) cleanLastIssuedDownloadURLs(now time.Time) {
 	})
 }
 
-// lastIssuedRetention 是 lastIssuedURL 记录的保留时长：与 downloadCache 条目
-// 使用同一套 TTL 计算（取 max(条目 TTL, stale 窗口)），保证“刷新未变”标记
-// 在整个记录生命周期内都有效，也不会短于对应缓存条目。
 func (r *Redir302) lastIssuedRetention(rawURL string, now time.Time) time.Duration {
 	retention := r.downloadCacheTTL(rawURL, now)
 	if retention < redirectRefreshStaleWindow {
@@ -173,14 +156,10 @@ func (r *Redir302) lastIssuedRetention(rawURL string, now time.Time) time.Durati
 	return retention
 }
 
-// recordLastIssuedDownloadURL 记录某个 cacheKey 最近一次下发的 CDN 链接。
-// markStale 为 true 时同时打上“刷新未变”标记，供后续取链判断是否只能写短 TTL。
 func (r *Redir302) recordLastIssuedDownloadURL(cacheKey, rawURL string, now time.Time, markStale bool) {
 	r.recordLastIssuedDownloadURLForAccount("", cacheKey, rawURL, now, markStale)
 }
 
-// recordLastIssuedDownloadURLForAccount 与 recordLastIssuedDownloadURL 相同，
-// 额外记录链接来源账号，便于账号被移除/替换时精确清理。
 func (r *Redir302) recordLastIssuedDownloadURLForAccount(accountName, cacheKey, rawURL string, now time.Time, markStale bool) {
 	if cacheKey == "" || rawURL == "" {
 		return
@@ -207,7 +186,6 @@ func (r *Redir302) recordLastIssuedDownloadURLForAccount(accountName, cacheKey, 
 				next.accountName = previous.accountName
 			}
 			if !markStale && previous.url == rawURL && now.Before(previous.staleUntil) {
-				// 同一 URL 的 stale 标记在保留窗口内继续生效。
 				next.staleUntil = previous.staleUntil
 			}
 		}
@@ -227,20 +205,13 @@ func (r *Redir302) getLastIssuedDownloadURL(cacheKey string, now time.Time) (*do
 		return nil, false
 	}
 	record, _ := current.(*downloadURLLastIssued)
-	if record == nil || record.url == "" {
-		r.lastIssuedURL.CompareAndDelete(cacheKey, current)
-		return nil, false
-	}
-	if now.After(record.expiresAt) {
+	if record == nil || record.url == "" || now.After(record.expiresAt) {
 		r.lastIssuedURL.CompareAndDelete(cacheKey, current)
 		return nil, false
 	}
 	return record, true
 }
 
-// downloadURLExpiry 解析 115 直链自带的过期时间戳（查询参数 t，unix 秒）。
-// 只接受合理区间内的正整数：必须晚于 now-1 天且早于 now+30 天，
-// 超出区间或解析失败一律视为无效，由调用方回落到 cache_ttl。
 func downloadURLExpiry(rawURL string, now time.Time) (time.Time, bool) {
 	if rawURL == "" {
 		return time.Time{}, false
@@ -264,11 +235,6 @@ func downloadURLExpiry(rawURL string, now time.Time) (time.Time, bool) {
 	return expiry, true
 }
 
-// downloadURLSafetyMarginFor 按剩余有效期计算安全余量：取 1/downloadURLSafetyMarginDivisor，
-// 并夹在 [minDownloadURLSafetyMargin, downloadURLSafetyMargin] 之间。
-//
-// 固定 1 小时余量在 15 分钟档的短链上等于「余量大于有效期」，会让缓存退化到 60s；
-// 改成相对值后，短链能吃到 80% 的有效期，长链仍然扣足 1 小时。
 func downloadURLSafetyMarginFor(remaining time.Duration) time.Duration {
 	if remaining <= 0 {
 		return minDownloadURLSafetyMargin
@@ -283,15 +249,6 @@ func downloadURLSafetyMarginFor(remaining time.Duration) time.Duration {
 	return margin
 }
 
-// downloadCacheTTL 按直链自带的过期时间戳 t= 计算缓存时长：
-//   - 剩余有效期大于安全余量：取「剩余有效期 - 安全余量」（余量见 downloadURLSafetyMarginFor），
-//     并以 maxDownloadCacheTTL 封顶；
-//   - 剩余有效期小于等于安全余量（已经很短）：只缓存剩余时间的一半，
-//     既不完全放弃复用，也保证下发的链接还留着可观的有效期；
-//   - 已过期：只做不超过 shortDownloadCacheTTL 的短缓存，尽快重新取链；
-//   - 无法解析 t=：回落到 cache_ttl（保持旧行为）。
-//
-// 结果永不为负；有 t= 时不会超过剩余有效期，无 t= 时不低于 minDownloadCacheTTL。
 func (r *Redir302) downloadCacheTTL(rawURL string, now time.Time) time.Duration {
 	fallback := time.Duration(r.CacheTTL) * time.Second
 	ttl := fallback
@@ -300,7 +257,6 @@ func (r *Redir302) downloadCacheTTL(rawURL string, now time.Time) time.Duration 
 	if expiry, ok := downloadURLExpiry(rawURL, now); ok {
 		remaining = expiry.Sub(now)
 		if remaining <= 0 {
-			// 已经过期：短缓存即可，指望下一次请求重新取链。
 			ttl = fallback
 			if ttl > shortDownloadCacheTTL {
 				ttl = shortDownloadCacheTTL
@@ -320,16 +276,12 @@ func (r *Redir302) downloadCacheTTL(rawURL string, now time.Time) time.Duration 
 	if ttl < minDownloadCacheTTL {
 		ttl = minDownloadCacheTTL
 	}
-	// 有 t= 时不允许缓存超过链接本身的剩余寿命，避免把必然 403 的链接继续下发。
 	if cappedByExpiry && ttl > remaining {
 		ttl = remaining
 	}
 	return ttl
 }
 
-// downloadURLCacheTTL 计算写缓存使用的 TTL：已被确认“刷新未变”的链接仍只写短 TTL，
-// 避免短缓存过期后，非强制取链又把可能失效的链接写回完整 TTL；
-// 其余情况按直链自带的过期时间 t= 计算（见 downloadCacheTTL）。
 func (r *Redir302) downloadURLCacheTTL(cacheKey, rawURL string, now time.Time) time.Duration {
 	if record, ok := r.getLastIssuedDownloadURL(cacheKey, now); ok && record.url == rawURL && now.Before(record.staleUntil) {
 		return redirectRefreshUnchangedTTL
@@ -337,8 +289,6 @@ func (r *Redir302) downloadURLCacheTTL(cacheKey, rawURL string, now time.Time) t
 	return r.downloadCacheTTL(rawURL, now)
 }
 
-// previousDownloadURL 返回强制刷新前应记住的旧链接：优先取缓存条目；
-// 缓存已被上层预删除（例如 handleSTRM 的 forceRefresh 分支）时回退到 lastIssuedURL。
 func (r *Redir302) previousDownloadURL(cacheKey string) string {
 	if entry, ok := r.getDownloadCacheEntry(cacheKey); ok {
 		return entry.url
@@ -351,6 +301,19 @@ func (r *Redir302) previousDownloadURL(cacheKey string) string {
 
 func (r *Redir302) markPlaybackLease(accountName, sourceKey, clientIP, userAgent string) {
 	playbackstate.Mark(accountName, sourceKey, clientIP, userAgent, playbackLeaseTTL)
+	if r.poolResolver != nil && accountName != "" {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_, _ = r.poolResolver.TouchStreamLease(ctx, vfsplugin.StreamLeaseRequest{
+				Account:   accountName,
+				SourceKey: sourceKey,
+				ClientIP:  clientIP,
+				UserAgent: userAgent,
+				TTLSec:    int(playbackLeaseTTL.Seconds()),
+			})
+		}()
+	}
 }
 
 func (r *Redir302) hasPlaybackLease(accountName, sourceKey, clientIP, userAgent string) bool {
@@ -459,25 +422,13 @@ type downloadURLCacheEntry struct {
 	accountName string
 }
 
-// downloadURLLastIssued 记录某个 cacheKey 最近一次下发的 CDN 链接。
-// 它独立于 downloadCache 存在：强制刷新前缓存常已被上层删除（例如 handleSTRM 预删除），
-// 仍需据此判断“刷新前后链接是否发生变化”。
 type downloadURLLastIssued struct {
-	url       string
-	expiresAt time.Time
-	// staleUntil 非零表示该 URL 已被确认“刷新未变”，窗口内即使非强制取链也只写短 TTL。
-	staleUntil time.Time
-	// accountName 记录该链接由哪个账号取到，便于账号被移除/替换时精确清理。
+	url         string
+	expiresAt   time.Time
+	staleUntil  time.Time
 	accountName string
 }
 
-// purgeDownloadCachesForAccount 清除与指定账号相关的直链缓存：
-//   - downloadCache 中 accountName 或 driverName 等于该账号的条目；
-//   - 上述条目对应 cacheKey 的 lastIssuedURL 记录，以及 accountName 命中的记录；
-//   - instantRedirectCache 中 targetAccount 为该账号的条目；
-//   - 以该账号作为源账号的 instantSourceCache / instantSourceDLCache 条目。
-//
-// 返回被清除的条目总数。
 func (r *Redir302) purgeDownloadCachesForAccount(accountName string) int {
 	accountName = strings.TrimSpace(accountName)
 	if accountName == "" {
@@ -516,52 +467,14 @@ func (r *Redir302) purgeDownloadCachesForAccount(accountName string) int {
 		return true
 	})
 
-	r.instantRedirectCache.Range(func(key, value any) bool {
-		entry, _ := value.(*instantRedirectCacheEntry)
-		if entry == nil || entry.targetAccount != accountName {
-			return true
-		}
-		if r.instantRedirectCache.CompareAndDelete(key, value) {
-			removed++
-		}
-		return true
-	})
-
-	sourceDLCachePrefix := accountName + "|"
-	r.instantSourceDLCache.Range(func(key, _ any) bool {
-		cacheKey, ok := key.(string)
-		if !ok || !strings.HasPrefix(cacheKey, sourceDLCachePrefix) {
-			return true
-		}
-		r.instantSourceDLCache.Delete(key)
-		removed++
-		return true
-	})
-
-	sourceCachePrefix := "source|" + accountName + "|"
-	r.instantSourceCache.Range(func(key, _ any) bool {
-		cacheKey, ok := key.(string)
-		if !ok || !strings.HasPrefix(cacheKey, sourceCachePrefix) {
-			return true
-		}
-		r.instantSourceCache.Delete(key)
-		removed++
-		return true
-	})
-
 	return removed
 }
 
-// purgeAllDownloadCaches 清除所有直链相关缓存（downloadCache / lastIssuedURL /
-// 秒传缓存），用于管理员显式失效或无法精确定位受影响账号的场景。
 func (r *Redir302) purgeAllDownloadCaches() int {
 	removed := 0
 	for _, cache := range []*sync.Map{
 		&r.downloadCache,
 		&r.lastIssuedURL,
-		&r.instantRedirectCache,
-		&r.instantSourceCache,
-		&r.instantSourceDLCache,
 	} {
 		cache.Range(func(key, _ any) bool {
 			cache.Delete(key)
@@ -572,7 +485,6 @@ func (r *Redir302) purgeAllDownloadCaches() int {
 	return removed
 }
 
-// purgeDownloadCachesByKeyMatch 按 cacheKey 匹配清理 downloadCache 与 lastIssuedURL。
 func (r *Redir302) purgeDownloadCachesByKeyMatch(match func(cacheKey string) bool) int {
 	removed := 0
 	for _, cache := range []*sync.Map{&r.downloadCache, &r.lastIssuedURL} {
@@ -590,8 +502,6 @@ func (r *Redir302) purgeDownloadCachesByKeyMatch(match func(cacheKey string) boo
 	return removed
 }
 
-// purgeDownloadCachesForPickCode 按 pickcode 清除该源下所有 UA 的直链缓存。
-// 键形如 "__pickcode:<pc>" 或 "__pickcode:<pc>|ua=<UA>"。
 func (r *Redir302) purgeDownloadCachesForPickCode(pickCode string) int {
 	pickCode = strings.TrimSpace(pickCode)
 	if pickCode == "" {
@@ -603,8 +513,6 @@ func (r *Redir302) purgeDownloadCachesForPickCode(pickCode string) int {
 	})
 }
 
-// purgeDownloadCachesForPath 按 115 路径清除该源下所有 UA / 客户端的直链缓存。
-// 键形如 "<path>"、"<path>|ua=<UA>" 或 CoPlay 的 "<path>|ip=<IP>|ua=<UA>"。
 func (r *Redir302) purgeDownloadCachesForPath(path string) int {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -618,6 +526,6 @@ func (r *Redir302) purgeDownloadCachesForPath(path string) int {
 			return false
 		}
 		rest := cacheKey[len(path)+1:]
-		return strings.HasPrefix(rest, "ua=") || strings.HasPrefix(rest, "ip=")
+		return strings.HasPrefix(rest, "ua=") || strings.HasPrefix(rest, "ip=") || strings.HasPrefix(rest, "uk=")
 	})
 }

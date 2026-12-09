@@ -66,6 +66,9 @@ func ServeCLI(plugin Plugin) {
 			fmt.Fprintf(os.Stderr, "create state-dir failed: %v\n", err)
 			os.Exit(1)
 		}
+		if s, ok := plugin.(interface{ SetStateDir(string) }); ok {
+			s.SetStateDir(dir)
+		}
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -80,6 +83,9 @@ func ServeCLI(plugin Plugin) {
 	if err := ServeUDS(ctx, sock, plugin); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintf(os.Stderr, "plugin server error: %v\n", err)
 		os.Exit(1)
+	}
+	if c, ok := plugin.(io.Closer); ok {
+		_ = c.Close()
 	}
 }
 
@@ -157,6 +163,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleHealth(w)
 	case r.URL.Path == "/v1/manifest" && r.Method == http.MethodGet:
 		writeJSON(w, http.StatusOK, s.plugin.Manifest())
+	case strings.HasPrefix(r.URL.Path, "/v1/stream/"):
+		s.handleStreamPoolRoute(w, r)
+	case strings.HasPrefix(r.URL.Path, "/v1/auth/"):
+		s.handleAuthRoute(w, r)
+	case strings.HasPrefix(r.URL.Path, "/v1/actions/"):
+		s.handlePluginActionRoute(w, r)
 	case strings.HasPrefix(r.URL.Path, "/v1/instances/"):
 		s.handleInstanceRoute(w, r)
 	default:
@@ -343,13 +355,21 @@ func (s *Server) handleInstanceRoute(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, info)
 
 	case "stream/resolve":
-		var req resolveStreamRequest
+		var req StreamRequest
 		if !decodeJSONBody(w, r, &req) {
 			return
 		}
-		res, err := inst.drv.ResolveStream(r.Context(), req.Ref, req.UserAgent)
-		if err != nil {
-			writeMappedError(w, err)
+		var (
+			res        *StreamResolution
+			resolveErr error
+		)
+		if resolver, ok := inst.drv.(StreamResolverWithContext); ok {
+			res, resolveErr = resolver.ResolveStreamWithContext(r.Context(), req)
+		} else {
+			res, resolveErr = inst.drv.ResolveStream(r.Context(), req.Ref, req.UserAgent)
+		}
+		if resolveErr != nil {
+			writeMappedError(w, resolveErr)
 			return
 		}
 		if res != nil && inst.cfg.InsecureTLS {
@@ -412,8 +432,215 @@ func (s *Server) handleInstanceRoute(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 
 	default:
+		if strings.HasPrefix(opPath, "actions/") {
+			rawAction := strings.TrimPrefix(opPath, "actions/")
+			actionID, unescErr := neturl.PathUnescape(rawAction)
+			if unescErr != nil || strings.TrimSpace(actionID) == "" {
+				writeError(w, NewError(ErrCodeBadRequest, "invalid action id"))
+				return
+			}
+			s.handleInstanceAction(w, r, inst.drv, actionID)
+			return
+		}
 		writeError(w, NewError(ErrCodeNotFound, "unknown instance operation: %s", opPath))
 	}
+}
+
+func (s *Server) handleStreamPoolRoute(w http.ResponseWriter, r *http.Request) {
+	op := strings.TrimPrefix(r.URL.Path, "/v1/stream/")
+	poolPlugin, supported := s.plugin.(StreamPoolPlugin)
+	switch op {
+	case "config":
+		if r.Method != http.MethodPut && r.Method != http.MethodPost {
+			writeError(w, NewError(ErrCodeBadRequest, "method not allowed"))
+			return
+		}
+		if !supported {
+			writeError(w, NewError(ErrCodeUnsupported, "stream pool config is not supported by this plugin"))
+			return
+		}
+		var cfg StreamPoolConfig
+		if !decodeJSONBody(w, r, &cfg) {
+			return
+		}
+		if err := poolPlugin.SyncStreamPool(r.Context(), cfg); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "instances": len(cfg.Instances)})
+
+	case "resolve":
+		var req StreamRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		if supported {
+			res, err := poolPlugin.ResolvePoolStream(r.Context(), req)
+			if err != nil {
+				writeMappedError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, res)
+			return
+		}
+		if strings.TrimSpace(req.InstanceID) == "" {
+			writeError(w, NewError(ErrCodeUnsupported, "pool stream resolution requires instance_id or StreamPoolPlugin"))
+			return
+		}
+		inst, ok := s.getInstance(req.InstanceID)
+		if !ok {
+			writeError(w, NewError(ErrCodeNotFound, "instance not configured: %s", req.InstanceID))
+			return
+		}
+		var (
+			res        *StreamResolution
+			resolveErr error
+		)
+		if resolver, ok := inst.drv.(StreamResolverWithContext); ok {
+			res, resolveErr = resolver.ResolveStreamWithContext(r.Context(), req)
+		} else {
+			res, resolveErr = inst.drv.ResolveStream(r.Context(), req.Ref, req.UserAgent)
+		}
+		if resolveErr != nil {
+			writeMappedError(w, resolveErr)
+			return
+		}
+		if res != nil && inst.cfg.InsecureTLS {
+			res.InsecureTLS = true
+		}
+		writeJSON(w, http.StatusOK, res)
+
+	case "invalidate":
+		if !supported {
+			writeError(w, NewError(ErrCodeUnsupported, "stream cache invalidation is not supported by this plugin"))
+			return
+		}
+		var req StreamInvalidateRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		resp, err := poolPlugin.InvalidateStreamCache(r.Context(), req)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "lease/touch":
+		if !supported {
+			writeError(w, NewError(ErrCodeUnsupported, "stream lease touch is not supported by this plugin"))
+			return
+		}
+		var req StreamLeaseRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		resp, err := poolPlugin.TouchStreamLease(r.Context(), req)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	default:
+		writeError(w, NewError(ErrCodeNotFound, "unknown stream endpoint: %s", r.URL.Path))
+	}
+}
+
+func (s *Server) handleAuthRoute(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/auth/")
+	rawFlow, op, ok := strings.Cut(rest, "/")
+	flowID, err := neturl.PathUnescape(rawFlow)
+	if !ok || err != nil || strings.TrimSpace(flowID) == "" {
+		writeError(w, NewError(ErrCodeNotFound, "unknown auth endpoint: %s", r.URL.Path))
+		return
+	}
+	provider, supported := s.plugin.(AuthFlowProvider)
+	if !supported {
+		writeError(w, NewError(ErrCodeUnsupported, "auth flows are not supported by this plugin"))
+		return
+	}
+	switch op {
+	case "start":
+		if r.Method != http.MethodPost {
+			writeError(w, NewError(ErrCodeBadRequest, "method not allowed"))
+			return
+		}
+		var req AuthStartRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		resp, flowErr := provider.StartAuthFlow(r.Context(), flowID, req.Params)
+		if flowErr != nil {
+			writeMappedError(w, flowErr)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	case "status":
+		if r.Method != http.MethodGet {
+			writeError(w, NewError(ErrCodeBadRequest, "method not allowed"))
+			return
+		}
+		sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
+		resp, flowErr := provider.PollAuthFlow(r.Context(), flowID, sessionID)
+		if flowErr != nil {
+			writeMappedError(w, flowErr)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	default:
+		writeError(w, NewError(ErrCodeNotFound, "unknown auth operation: %s", op))
+	}
+}
+
+func (s *Server) handlePluginActionRoute(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, NewError(ErrCodeBadRequest, "method not allowed"))
+		return
+	}
+	rawAction := strings.TrimPrefix(r.URL.Path, "/v1/actions/")
+	actionID, err := neturl.PathUnescape(rawAction)
+	if err != nil || strings.TrimSpace(actionID) == "" {
+		writeError(w, NewError(ErrCodeBadRequest, "invalid action id"))
+		return
+	}
+	var req ActionRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	executor, ok := s.plugin.(PluginActionExecutor)
+	if !ok {
+		writeError(w, NewError(ErrCodeUnsupported, "plugin actions are not supported by this plugin"))
+		return
+	}
+	resp, err := executor.ExecutePluginAction(r.Context(), actionID, req.Params)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleInstanceAction(w http.ResponseWriter, r *http.Request, drv Instance, actionID string) {
+	if r.Method != http.MethodPost {
+		writeError(w, NewError(ErrCodeBadRequest, "method not allowed"))
+		return
+	}
+	var req ActionRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	executor, ok := drv.(ActionExecutor)
+	if !ok {
+		writeError(w, NewError(ErrCodeUnsupported, "actions are not supported by this instance"))
+		return
+	}
+	resp, err := executor.ExecuteAction(r.Context(), actionID, req.Params)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleUpsertInstance(w http.ResponseWriter, r *http.Request, instanceID string) {

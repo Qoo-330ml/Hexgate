@@ -287,6 +287,16 @@ func (m *Manager) EnsureClient(ctx context.Context, pluginType string) (*vfsplug
 	return proc.client, nil
 }
 
+// PluginDescriptor describes a discovered or running VFS driver plugin and its manifest.
+type PluginDescriptor struct {
+	ID         string             `json:"id"`
+	Running    bool               `json:"running"`
+	SocketPath string             `json:"socket_path,omitempty"`
+	BinaryPath string             `json:"binary_path,omitempty"`
+	Manifest   vfsplugin.Manifest `json:"manifest"`
+	Error      string             `json:"error,omitempty"`
+}
+
 // ListLoadedManifests returns manifests for currently active plugins.
 func (m *Manager) ListLoadedManifests() []vfsplugin.Manifest {
 	m.mu.Lock()
@@ -297,6 +307,96 @@ func (m *Manager) ListLoadedManifests() []vfsplugin.Manifest {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+// DiscoverPlugins inspects all configured binaries, running processes, and external sockets,
+// starting discovered binaries on demand to collect live Manifest metadata.
+func (m *Manager) DiscoverPlugins(ctx context.Context) []PluginDescriptor {
+	bins := m.discoverBinaries()
+
+	m.mu.Lock()
+	idsMap := make(map[string]struct{}, len(bins)+len(m.procs)+len(m.external))
+	extSockets := make(map[string]string, len(m.external))
+	for id := range bins {
+		idsMap[id] = struct{}{}
+	}
+	for id := range m.procs {
+		idsMap[id] = struct{}{}
+	}
+	for id, sock := range m.external {
+		idsMap[id] = struct{}{}
+		extSockets[id] = sock
+	}
+	m.mu.Unlock()
+
+	ids := make([]string, 0, len(idsMap))
+	for id := range idsMap {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	out := make([]PluginDescriptor, 0, len(ids))
+	for _, id := range ids {
+		desc := PluginDescriptor{
+			ID:         id,
+			BinaryPath: bins[id],
+			Manifest:   vfsplugin.Manifest{ID: id, DisplayName: displayLabel(id), APIVersion: vfsplugin.APIVersion},
+		}
+		client, err := m.EnsureClient(ctx, id)
+		if err != nil {
+			desc.Error = err.Error()
+			out = append(out, desc)
+			continue
+		}
+		manifest, mErr := client.Manifest(ctx)
+		if mErr != nil {
+			desc.Error = mErr.Error()
+			out = append(out, desc)
+			continue
+		}
+		desc.Running = true
+		desc.SocketPath = client.SocketPath()
+		if extSock, ok := extSockets[id]; ok && desc.SocketPath == "" {
+			desc.SocketPath = extSock
+		}
+		desc.Manifest = manifestVal(manifest)
+		out = append(out, desc)
+	}
+	return out
+}
+
+// TestEphemeralInstance tests an unsaved or edited instance config without leaving residual state in the plugin.
+func (m *Manager) TestEphemeralInstance(ctx context.Context, cfg vfsplugin.InstanceConfig) (int, vfsplugin.Manifest, error) {
+	pluginType := NormalizePluginType(cfg.Type)
+	if pluginType == "" {
+		return 0, vfsplugin.Manifest{}, fmt.Errorf("网盘插件类型不能为空")
+	}
+	client, err := m.EnsureClient(ctx, pluginType)
+	if err != nil {
+		return 0, vfsplugin.Manifest{}, err
+	}
+	manifest, _ := client.Manifest(ctx)
+
+	testCfg := cfg
+	testCfg.Type = pluginType
+	testCfg.ID = fmt.Sprintf("__probe__-%d", time.Now().UnixNano())
+	if err := client.UpsertInstance(ctx, testCfg); err != nil {
+		return 0, manifestVal(manifest), err
+	}
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = client.DeleteInstance(cleanCtx, testCfg.ID)
+	}()
+
+	if err := client.TestInstance(ctx, testCfg.ID); err != nil {
+		return 0, manifestVal(manifest), err
+	}
+	entries, listErr := client.List(ctx, testCfg.ID, "/")
+	if listErr != nil {
+		return 0, manifestVal(manifest), nil
+	}
+	return len(entries), manifestVal(manifest), nil
 }
 
 func (m *Manager) ensureBinaryStarted(ctx context.Context, id, binPath string) (*managedProcess, error) {

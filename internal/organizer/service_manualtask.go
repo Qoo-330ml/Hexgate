@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 type ManualReorganizeRequest struct {
@@ -89,7 +89,7 @@ func (s *Service) RunManualTaskWithResult(ctx context.Context, index int, files 
 		if file.ID == "" {
 			continue
 		}
-		pathCache.cacheFile(cleanRemotePath(file.Path), &models.File{
+		pathCache.cacheFile(cleanRemotePath(file.Path), &vfs.File{
 			ID:        file.ID,
 			Name:      file.Name,
 			Path:      cleanRemotePath(file.Path),

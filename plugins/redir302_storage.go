@@ -9,7 +9,7 @@ import (
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"go.uber.org/zap"
 
-	"github.com/Qoo-330ml/Hexgate/internal/vfs"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
 const embyStorageCachePrefix = "storage:"
@@ -40,19 +40,51 @@ func embyStorageFromCacheValue(value string) (storageName, storagePath string, o
 }
 
 func (r *Redir302) findStorageEntry(name string) *driverEntry {
+	return r.findStorageEntryForUser(name, "")
+}
+
+func (r *Redir302) findStorageEntryForUser(name, embyUserID string) *driverEntry {
 	if r == nil {
 		return nil
 	}
 	target := strings.TrimSpace(name)
+	userID := strings.TrimSpace(embyUserID)
+
+	if target != "" {
+		for _, entry := range r.storageEntries {
+			if entry == nil {
+				continue
+			}
+			if strings.EqualFold(entry.name, target) || strings.EqualFold(entry.configName, target) {
+				return entry
+			}
+		}
+		return nil
+	}
+
+	if userID != "" {
+		for _, entry := range r.storageEntries {
+			if entry == nil {
+				continue
+			}
+			for _, boundID := range entry.boundEmbyUsers {
+				if strings.EqualFold(boundID, userID) {
+					return entry
+				}
+			}
+		}
+	}
+
+	var best *driverEntry
 	for _, entry := range r.storageEntries {
 		if entry == nil {
 			continue
 		}
-		if target == "" || strings.EqualFold(entry.name, target) || strings.EqualFold(entry.configName, target) {
-			return entry
+		if best == nil || entry.priority > best.priority {
+			best = entry
 		}
 	}
-	return nil
+	return best
 }
 
 func hasNonUAStreamHeaders(hdr http.Header) bool {
@@ -64,34 +96,60 @@ func hasNonUAStreamHeaders(hdr http.Header) bool {
 	return false
 }
 
-func (r *Redir302) resolveStoragePlaybackStream(ctx context.Context, storageName, filePath, clientIP, userAgent string) (directURL, fileName, trace, storageType, resolvedName string) {
-	entry := r.findStorageEntry(storageName)
-	if entry == nil || entry.dualDriver == nil {
+func (r *Redir302) resolveStoragePlaybackStream(ctx context.Context, storageName, filePath, clientIP, embyUserID, userAgent string, forceRefresh bool) (directURL, fileName, trace, storageType, resolvedName string) {
+	entry := r.findStorageEntryForUser(storageName, embyUserID)
+	if entry == nil || entry.vfsDriver == nil {
 		return "", "", "storage_missing", "", ""
 	}
-	res, err := entry.dualDriver.ResolveStream(ctx, filePath, userAgent)
-	storageType = string(entry.dualDriver.Kind())
+	if entry.downloadLimiter != nil {
+		if err := entry.downloadLimiter.Wait(ctx); err != nil {
+			return "", "", "storage_rate_limited", string(entry.vfsDriver.Kind()), entry.name
+		}
+	}
+	res, err := entry.vfsDriver.ResolveStreamWithContext(ctx, vfsplugin.StreamRequest{
+		Ref:          filePath,
+		ClientIP:     clientIP,
+		UserAgent:    userAgent,
+		UserKey:      r.userKeyForEmbyUser(embyUserID),
+		ForceRefresh: forceRefresh,
+	})
+	storageType = string(entry.vfsDriver.Kind())
 	if err != nil || res == nil || strings.TrimSpace(res.URL) == "" {
 		return "", "", "storage_resolve_failed", storageType, entry.name
 	}
 	sourceKey := playbackSourceKey(storageName + ":" + filePath)
 	r.markPlaybackLease(entry.name, sourceKey, clientIP, userAgent)
-	if res.Mode == vfs.StreamModeRedirect && !hasNonUAStreamHeaders(res.Header) {
+	if res.Mode == vfsplugin.StreamModeRedirect && !hasNonUAStreamHeaders(res.Header) {
 		return res.URL, res.FileName, storageType, storageType, entry.name
 	}
 	return "", res.FileName, "storage_proxy", storageType, entry.name
 }
 
 func (r *Redir302) serveStorageStream(w http.ResponseWriter, req *http.Request, next caddyhttp.Handler, storageName, filePath, clientIP, userAgent string) error {
-	entry := r.findStorageEntry(storageName)
-	if entry == nil || entry.dualDriver == nil {
+	embyUserID := embyUserIDFromRequest(req)
+	entry := r.findStorageEntryForUser(storageName, embyUserID)
+	if entry == nil || entry.vfsDriver == nil {
 		if r.logger != nil {
 			r.logger.Warn("storage entry not found", zap.String("storage", storageName), zap.String("path", filePath))
 		}
 		return r.proxyEmbyOrNext(w, req, next)
 	}
 
-	res, err := entry.dualDriver.ResolveStream(req.Context(), filePath, userAgent)
+	if entry.downloadLimiter != nil {
+		if err := entry.downloadLimiter.Wait(req.Context()); err != nil {
+			http.Error(w, "网盘取链限流等待中断", http.StatusServiceUnavailable)
+			return nil
+		}
+	}
+	sourceKey := playbackSourceKey(storageName + ":" + filePath)
+	forceRefresh := !r.hasPlaybackLeaseForSource(sourceKey, clientIP, userAgent) && r.shouldForceRefreshPlayback(clientIP, sourceKey, userAgent, req.Method, req.Header.Get("Range"))
+	res, err := entry.vfsDriver.ResolveStreamWithContext(req.Context(), vfsplugin.StreamRequest{
+		Ref:          filePath,
+		ClientIP:     clientIP,
+		UserAgent:    userAgent,
+		UserKey:      r.userKeyForEmbyUser(embyUserID),
+		ForceRefresh: forceRefresh,
+	})
 	if err != nil || res == nil || strings.TrimSpace(res.URL) == "" {
 		if r.logger != nil {
 			r.logger.Warn("resolve storage stream failed",
@@ -102,23 +160,20 @@ func (r *Redir302) serveStorageStream(w http.ResponseWriter, req *http.Request, 
 		return r.proxyEmbyOrNext(w, req, next)
 	}
 
-	sourceKey := playbackSourceKey(storageName + ":" + filePath)
 	if !r.acquireReadSlot(entry.name, sourceKey, clientIP, userAgent) {
 		http.Error(w, "网盘并发播放路数已达上限，请稍后再试", http.StatusServiceUnavailable)
 		return nil
 	}
 	r.markPlaybackLease(entry.name, sourceKey, clientIP, userAgent)
 
-	storageType := string(entry.dualDriver.Kind())
+	storageType := string(entry.vfsDriver.Kind())
 	r.logPlaybackEvent("STRM", "存储="+storageName+" 路径="+filePath, clientIP, entry.name, storageType, entry.name)
 
-	if res.Mode == vfs.StreamModeProxy {
+	if res.Mode == vfsplugin.StreamModeProxy {
 		client := r.relayHTTPClient()
-		if customClient := entry.dualDriver.CDNClient(); customClient != nil {
+		if customClient := entry.vfsDriver.CDNClient(); customClient != nil {
 			cloned := *customClient
-			if cloned.CheckRedirect == nil {
-				cloned.CheckRedirect = stripCrossOriginCredentials
-			}
+			cloned.CheckRedirect = stripCrossOriginCredentials
 			client = &cloned
 		}
 		r.proxyCDNWithClient(w, req, res.URL, client, res.Header, res.FileName)

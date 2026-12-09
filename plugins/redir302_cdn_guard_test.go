@@ -14,7 +14,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/time/rate"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
 func TestClassifyCDNFailure(t *testing.T) {
@@ -225,20 +225,20 @@ func TestUserAgentIsTrimmedForLinkCache(t *testing.T) {
 	const cdnURL = "https://cdnfhnline.115.com/abc/movie.mkv"
 	entry := &driverEntry{
 		name: "primary",
-		downloadInfoWithUAFunc: func(_ context.Context, _, ua string) (*models.DownloadInfo, error) {
+		resolveStreamFunc: func(_ context.Context, req vfsplugin.StreamRequest) (*vfsplugin.StreamResolution, error) {
 			calls.Add(1)
 			mu.Lock()
-			seen = append(seen, ua)
+			seen = append(seen, req.UserAgent)
 			mu.Unlock()
-			return &models.DownloadInfo{URL: cdnURL, FileName: "movie.mkv"}, nil
+			return &vfsplugin.StreamResolution{URL: cdnURL, FileName: "movie.mkv"}, nil
 		},
 	}
 	r := &Redir302{CacheTTL: 1800, logger: zap.NewNop(), driverEntries: []*driverEntry{entry}}
 
-	if _, url, _, _, _, _, _ := r.redirectBy115PickCode(context.Background(), "pc-ua", nil, "Player/1.0", false); url != cdnURL {
+	if _, url, _, _, _, _, _ := r.redirectBy115PickCode(context.Background(), "pc-ua", nil, "", "", "Player/1.0", false); url != cdnURL {
 		t.Fatalf("url = %q, want %q", url, cdnURL)
 	}
-	if _, url, _, _, _, _, _ := r.redirectBy115PickCode(context.Background(), "pc-ua", nil, "  Player/1.0 ", false); url != cdnURL {
+	if _, url, _, _, _, _, _ := r.redirectBy115PickCode(context.Background(), "pc-ua", nil, "", "", "  Player/1.0 ", false); url != cdnURL {
 		t.Fatalf("second url = %q, want %q", url, cdnURL)
 	}
 	if got := calls.Load(); got != 1 {

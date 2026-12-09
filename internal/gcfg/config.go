@@ -24,6 +24,7 @@ type Config struct {
 	Cookies      CookiesConfig      `yaml:"cookies" json:"cookies"`
 	Open115      Open115Config      `yaml:"open_platform" json:"open_platform"`
 	Storages     []StorageEntry     `yaml:"storages" json:"storages"`
+	Plugins      PluginsConfig      `yaml:"plugins,omitempty" json:"plugins,omitempty"`
 	System       SystemConfig       `yaml:"system" json:"system"`
 	Emby         EmbyConfig         `yaml:"emby" json:"emby"`
 	EmbyMonitor  EmbyMonitorConfig  `yaml:"emby_monitor" json:"emby_monitor"`
@@ -117,11 +118,11 @@ type SystemConfig struct {
 }
 
 type EmbyConfig struct {
-	URL                    string                       `yaml:"url" json:"url"`
-	APIKey                 string                       `yaml:"api_key" json:"api_key"`
-	HexgateStrmPath        string                       `yaml:"hexgate_strm_path" json:"hexgate_strm_path"`
-	EmbyStrmPath           string                       `yaml:"emby_strm_path" json:"emby_strm_path"`
-	PlaybackPreheatEnabled *bool                        `yaml:"playback_preheat_enabled" json:"playback_preheat_enabled"`
+	URL                       string                       `yaml:"url" json:"url"`
+	APIKey                    string                       `yaml:"api_key" json:"api_key"`
+	HexgateStrmPath           string                       `yaml:"hexgate_strm_path" json:"hexgate_strm_path"`
+	EmbyStrmPath              string                       `yaml:"emby_strm_path" json:"emby_strm_path"`
+	PlaybackPreheatEnabled    *bool                        `yaml:"playback_preheat_enabled" json:"playback_preheat_enabled"`
 	DeleteSyncEnabled         bool                         `yaml:"delete_sync_enabled" json:"delete_sync_enabled"`
 	DeleteRemote115Enabled    bool                         `yaml:"delete_remote_115_enabled" json:"delete_remote_115_enabled"`
 	DelayedDeleteEnabled      bool                         `yaml:"delayed_delete_enabled" json:"delayed_delete_enabled"`
@@ -129,8 +130,8 @@ type EmbyConfig struct {
 	AutoDeleteBatchLimitFiles int                          `yaml:"auto_delete_batch_limit_files" json:"auto_delete_batch_limit_files"`
 	AutoDeleteBatchLimitGB    int                          `yaml:"auto_delete_batch_limit_gb" json:"auto_delete_batch_limit_gb"`
 	EventNotifyEnabled        bool                         `yaml:"event_notify_enabled" json:"event_notify_enabled"`
-	EventNotifyEvents      []string                     `yaml:"event_notify_events" json:"event_notify_events"`
-	AdditionalServers      []EmbyAdditionalServerConfig `yaml:"additional_servers" json:"additional_servers"`
+	EventNotifyEvents         []string                     `yaml:"event_notify_events" json:"event_notify_events"`
+	AdditionalServers         []EmbyAdditionalServerConfig `yaml:"additional_servers" json:"additional_servers"`
 }
 
 func (e EmbyConfig) IsPlaybackPreheatEnabled() bool {
@@ -632,18 +633,34 @@ func (c *Config) activeOpen115AccountsByRole(role string) []Open115Entry {
 }
 
 func isActiveStorageEntry(e *StorageEntry) bool {
-	if e == nil || !e.Enabled || strings.TrimSpace(e.BaseURL) == "" {
+	if e == nil || !e.Enabled {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(e.Type)) {
-	case "webdav", "openlist", "alist":
-		return true
-	default:
+	t := NormalizePluginStorageType(e.Type)
+	if t == "" || t == "115" {
 		return false
 	}
+	if t == "webdav" || t == "openlist" {
+		return strings.TrimSpace(e.BaseURL) != ""
+	}
+	return strings.TrimSpace(e.Name) != ""
 }
 
 func (c *Config) ActiveStorages() []StorageEntry {
+	if len(c.Plugins.Instances) > 0 {
+		instances := c.ActivePluginInstances()
+		result := make([]StorageEntry, 0, len(instances))
+		for _, inst := range instances {
+			if strings.EqualFold(NormalizePluginStorageType(inst.Type), "115") {
+				continue
+			}
+			entry := inst.ToStorageEntry()
+			if isActiveStorageEntry(&entry) {
+				result = append(result, entry)
+			}
+		}
+		return result
+	}
 	var result []StorageEntry
 	for i := range c.Storages {
 		if isActiveStorageEntry(&c.Storages[i]) {
@@ -673,7 +690,7 @@ func (c *Config) FindStorageByName(name string) *StorageEntry {
 }
 
 func (c *Config) HasActiveDriver() bool {
-	return len(c.ActiveCookies()) > 0 || len(c.ActiveStorages()) > 0
+	return len(c.ActiveCookies()) > 0 || len(c.ActiveStorages()) > 0 || len(c.ActivePluginInstances()) > 0
 }
 
 type DriverRef struct {
@@ -1136,6 +1153,7 @@ func (c *Config) applyDefaults() {
 			c.Notification.WeChatWorkApps[i].Name = fmt.Sprintf("通知 #%d", len(c.Notification.Barks)+len(c.Notification.Webhooks)+len(c.Notification.ServerChans)+i+1)
 		}
 	}
+	c.applyPluginDefaultsAndMigrate()
 }
 
 func Load(path string) (*Config, error) {

@@ -18,12 +18,13 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
+	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/filemanager"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/httpx"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
 type managedFile struct {
@@ -66,7 +67,7 @@ type rapidTransferSourceItem struct {
 }
 
 type rapidTransferSourceFile struct {
-	File          models.File
+	File          vfs.File
 	RelativeDir   string
 	DirectoryOnly bool
 }
@@ -86,7 +87,7 @@ type rapidTransferTaskStatus struct {
 }
 
 type crossAccountCopyResult struct {
-	File    *models.File
+	File    *vfs.File
 	Existed bool
 	Method  string
 }
@@ -297,7 +298,7 @@ func makeManagedDir(c *gin.Context) {
 	}
 	remote, err := resolveManagedCloudDriver(req.DriverName)
 	if err == nil {
-		var folder *models.File
+		var folder *vfs.File
 		folder, err = resolveManagedCloudFolder(c.Request.Context(), remote.Driver, req.Path)
 		if err == nil {
 			_, err = remote.Driver.MakeDir(c.Request.Context(), folder.ID, req.Name)
@@ -399,7 +400,7 @@ func transferManagedFiles(c *gin.Context) {
 		}
 	}
 	if err == nil {
-		var folder *models.File
+		var folder *vfs.File
 		folder, err = resolveManagedCloudFolder(c.Request.Context(), remote.Driver, req.Destination)
 		if err == nil && move {
 			err = remote.Driver.Move(c.Request.Context(), folder.ID, refs...)
@@ -692,8 +693,8 @@ func copyLocalTo115(ctx context.Context, req fileOperationRequest) (bridgeCopyRe
 	if err != nil {
 		return result, err
 	}
-	targetDirs := map[string]*models.File{basePath: baseDir}
-	targetChildren := map[string][]models.File{}
+	targetDirs := map[string]*vfs.File{basePath: baseDir}
+	targetChildren := map[string][]vfs.File{}
 	for _, sourcePath := range req.Paths {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -733,7 +734,7 @@ func copyLocalTo115(ctx context.Context, req fileOperationRequest) (bridgeCopyRe
 	return result, nil
 }
 
-func managed115SourceItems(ctx context.Context, drv *driver115.Driver115, req fileOperationRequest) ([]rapidTransferSourceItem, error) {
+func managed115SourceItems(ctx context.Context, drv *dualdriver.DualDriver, req fileOperationRequest) ([]rapidTransferSourceItem, error) {
 	if len(req.SourceItems) > 0 {
 		return req.SourceItems, nil
 	}
@@ -748,7 +749,7 @@ func managed115SourceItems(ctx context.Context, drv *driver115.Driver115, req fi
 	return items, nil
 }
 
-func download115Folder(ctx context.Context, drv *driver115.Driver115, item rapidTransferSourceItem, targetDir string) (int, error) {
+func download115Folder(ctx context.Context, drv *dualdriver.DualDriver, item rapidTransferSourceItem, targetDir string) (int, error) {
 	root, err := drv.GetFileInfo(ctx, item.ID)
 	if err != nil {
 		return 0, fmt.Errorf("读取源文件夹失败: %w", err)
@@ -765,7 +766,7 @@ func download115Folder(ctx context.Context, drv *driver115.Driver115, item rapid
 		parent = ""
 	}
 	downloaded := 0
-	err = drv.WalkDownloadDirEntries(ctx, root.PickCode, item.ID, clean115ManagedPath(item.Path), func(file models.File) error {
+	err = drv.WalkDownloadDirEntries(ctx, root.PickCode, item.ID, clean115ManagedPath(item.Path), func(file vfs.File) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -789,7 +790,7 @@ func download115Folder(ctx context.Context, drv *driver115.Driver115, item rapid
 	return downloaded, err
 }
 
-func download115File(ctx context.Context, drv *driver115.Driver115, file *models.File, targetPath string) error {
+func download115File(ctx context.Context, drv *dualdriver.DualDriver, file *vfs.File, targetPath string) error {
 	if file == nil || file.IsDir() {
 		return fmt.Errorf("源文件无效")
 	}
@@ -797,7 +798,7 @@ func download115File(ctx context.Context, drv *driver115.Driver115, file *models
 		return fmt.Errorf("源文件缺少 PickCode")
 	}
 	// 整目录下载属于后台批量任务：标记为低优先级，避免与播放取链抢 115 限速队列。
-	info, err := drv.DownloadInfo(driver115.WithBackgroundPriority(ctx), file.PickCode)
+	info, err := drv.DownloadInfo(vfs.WithBackgroundPriority(ctx), file.PickCode)
 	if err != nil {
 		return err
 	}
@@ -810,7 +811,7 @@ func download115File(ctx context.Context, drv *driver115.Driver115, file *models
 // download115URLToFile 把 115 CDN 下载地址的内容整份写到 targetPath。
 // 抽成独立函数便于测试；大文件传输走 httpx.Streaming()：不设整体超时
 // （避免长传输被 60s 打断），由 ctx 与共享 transport 的响应头超时兜底。
-func download115URLToFile(ctx context.Context, info *models.DownloadInfo, targetPath string) error {
+func download115URLToFile(ctx context.Context, info *vfs.DownloadInfo, targetPath string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.URL, nil)
 	if err != nil {
 		return err
@@ -839,7 +840,7 @@ func download115URLToFile(ctx context.Context, info *models.DownloadInfo, target
 	return out.Sync()
 }
 
-func uploadLocalFolder(ctx context.Context, drv *driver115.Driver115, localRoot, rootName, basePath string, targetDirs map[string]*models.File, targetChildren map[string][]models.File, result *bridgeCopyResult) error {
+func uploadLocalFolder(ctx context.Context, drv *dualdriver.DualDriver, localRoot, rootName, basePath string, targetDirs map[string]*vfs.File, targetChildren map[string][]vfs.File, result *bridgeCopyResult) error {
 	rootRemotePath := clean115ManagedPath(strings.Trim(basePath+"/"+rootName, "/"))
 	if _, err := ensureRapidTransferTargetDir(ctx, drv, basePath, rootRemotePath, targetDirs, targetChildren); err != nil {
 		return err
@@ -881,7 +882,7 @@ func uploadLocalFolder(ctx context.Context, drv *driver115.Driver115, localRoot,
 	})
 }
 
-func uploadLocalFile(ctx context.Context, drv *driver115.Driver115, localPath, targetPath string, targetDirs map[string]*models.File, targetChildren map[string][]models.File, result *bridgeCopyResult) error {
+func uploadLocalFile(ctx context.Context, drv *dualdriver.DualDriver, localPath, targetPath string, targetDirs map[string]*vfs.File, targetChildren map[string][]vfs.File, result *bridgeCopyResult) error {
 	targetDir, err := ensureRapidTransferTargetDir(ctx, drv, "", clean115ManagedPath(targetPath), targetDirs, targetChildren)
 	if err != nil {
 		return err
@@ -925,7 +926,7 @@ func uploadLocalFile(ctx context.Context, drv *driver115.Driver115, localPath, t
 	} else {
 		result.Normal++
 	}
-	targetChildren[clean115ManagedPath(targetPath)] = append(targetChildren[clean115ManagedPath(targetPath)], models.File{Name: name, Size: size, Sha1: localSHA1})
+	targetChildren[clean115ManagedPath(targetPath)] = append(targetChildren[clean115ManagedPath(targetPath)], vfs.File{Name: name, Size: size, Sha1: localSHA1})
 	return nil
 }
 
@@ -967,7 +968,7 @@ func newLocalFileService() (*filemanager.LocalService, error) {
 	return filemanager.NewLocalService(roots)
 }
 
-func managed115Driver(name string) (*driver115.Driver115, string, error) {
+func managed115Driver(name string) (*dualdriver.DualDriver, string, error) {
 	cfg, err := gcfg.Load(configPath)
 	if err != nil {
 		return nil, "", err
@@ -976,10 +977,10 @@ func managed115Driver(name string) (*driver115.Driver115, string, error) {
 	if account == nil {
 		return nil, "", fmt.Errorf("没有可用的 115 Cookie 账号")
 	}
-	drv := &driver115.Driver115{}
-	drv.SetAccountName(account.Name)
-	drv.SetQPS(cfg.Cookies.QPS)
-	drv.InitClients(account.Entry.Cookie)
+	drv, err := dualdriver.NewCookie115DualDriver(account.Name, account.Entry.Cookie, cfg.Cookies.QPS, "")
+	if err != nil {
+		return nil, "", err
+	}
 	if err := drv.LoginCheck(); err != nil {
 		return nil, "", fmt.Errorf("115 登录失败: %w", err)
 	}
@@ -1068,8 +1069,8 @@ func rapidTransferManagedFiles(c *gin.Context) {
 		return
 	}
 
-	targetDirs := map[string]*models.File{}
-	targetChildren := map[string][]models.File{}
+	targetDirs := map[string]*vfs.File{}
+	targetChildren := map[string][]vfs.File{}
 	basePath := clean115ManagedPath(req.Destination)
 	baseDir, err := resolve115ManagedFolder(c.Request.Context(), target, basePath)
 	if err != nil {
@@ -1241,8 +1242,8 @@ func runRapidTransferTask(ctx context.Context, req fileOperationRequest) {
 		rapidTransferTask.status.Message = "聊天批量转存失败，使用秒传回退: " + err.Error()
 		rapidTransferTask.Unlock()
 	}
-	targetDirs := map[string]*models.File{basePath: baseDir}
-	targetChildren := map[string][]models.File{}
+	targetDirs := map[string]*vfs.File{basePath: baseDir}
+	targetChildren := map[string][]vfs.File{}
 	for _, item := range req.SourceItems {
 		if err := ctx.Err(); err != nil {
 			finishRapidTransferTask("任务已取消")
@@ -1270,7 +1271,7 @@ func runRapidTransferTask(ctx context.Context, req fileOperationRequest) {
 	finishRapidTransferTask("任务完成")
 }
 
-func transferRapidFolderStreaming(ctx context.Context, source, target *driver115.Driver115, item rapidTransferSourceItem, basePath string, targetDirs map[string]*models.File, targetChildren map[string][]models.File) error {
+func transferRapidFolderStreaming(ctx context.Context, source, target *dualdriver.DualDriver, item rapidTransferSourceItem, basePath string, targetDirs map[string]*vfs.File, targetChildren map[string][]vfs.File) error {
 	root, err := source.GetFileInfo(ctx, item.ID)
 	if err != nil {
 		return fmt.Errorf("读取源文件夹失败: %w", err)
@@ -1282,11 +1283,11 @@ func transferRapidFolderStreaming(ctx context.Context, source, target *driver115
 	if parent == "." {
 		parent = ""
 	}
-	rootMarker := rapidTransferSourceFile{File: models.File{Name: item.Name, Path: item.Path, IsDirFlag: 1}, RelativeDir: item.Name, DirectoryOnly: true}
+	rootMarker := rapidTransferSourceFile{File: vfs.File{Name: item.Name, Path: item.Path, IsDirFlag: 1}, RelativeDir: item.Name, DirectoryOnly: true}
 	if err := transferRapidSourceFile(ctx, source, target, rootMarker, basePath, targetDirs, targetChildren); err != nil {
 		return err
 	}
-	return source.WalkDownloadDirEntries(ctx, root.PickCode, item.ID, clean115ManagedPath(item.Path), func(file models.File) error {
+	return source.WalkDownloadDirEntries(ctx, root.PickCode, item.ID, clean115ManagedPath(item.Path), func(file vfs.File) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -1303,7 +1304,7 @@ func transferRapidFolderStreaming(ctx context.Context, source, target *driver115
 	})
 }
 
-func transferRapidSourceFile(ctx context.Context, source, target *driver115.Driver115, sourceFile rapidTransferSourceFile, basePath string, targetDirs map[string]*models.File, targetChildren map[string][]models.File) error {
+func transferRapidSourceFile(ctx context.Context, source, target *dualdriver.DualDriver, sourceFile rapidTransferSourceFile, basePath string, targetDirs map[string]*vfs.File, targetChildren map[string][]vfs.File) error {
 	targetPath := clean115ManagedPath(strings.Trim(basePath+"/"+sourceFile.RelativeDir, "/"))
 	targetDir, err := ensureRapidTransferTargetDir(ctx, target, basePath, targetPath, targetDirs, targetChildren)
 	if err != nil {
@@ -1347,7 +1348,7 @@ func transferRapidSourceFile(ctx context.Context, source, target *driver115.Driv
 	return nil
 }
 
-func crossAccountCopyFile(ctx context.Context, source, target *driver115.Driver115, sourceFile, targetDir *models.File, targetChildren []models.File) (*crossAccountCopyResult, error) {
+func crossAccountCopyFile(ctx context.Context, source, target *dualdriver.DualDriver, sourceFile, targetDir *vfs.File, targetChildren []vfs.File) (*crossAccountCopyResult, error) {
 	if sourceFile == nil || sourceFile.IsDir() {
 		return nil, fmt.Errorf("跨账号秒传回退暂不支持直接复制目录文件项")
 	}
@@ -1372,7 +1373,7 @@ func crossAccountCopyFile(ctx context.Context, source, target *driver115.Driver1
 	}, nil
 }
 
-func tryChatBatchCopyRequest(ctx context.Context, source, target *driver115.Driver115, req fileOperationRequest, targetDir *models.File) (int, int, error) {
+func tryChatBatchCopyRequest(ctx context.Context, source, target *dualdriver.DualDriver, req fileOperationRequest, targetDir *vfs.File) (int, int, error) {
 	entries, err := collectChatBatchSourceFiles(ctx, source, req)
 	if err != nil {
 		return 0, 0, err
@@ -1380,43 +1381,45 @@ func tryChatBatchCopyRequest(ctx context.Context, source, target *driver115.Driv
 	if len(entries) == 0 {
 		return 0, 0, fmt.Errorf("没有可批量转存的文件")
 	}
-	children, err := target.ListFiles(ctx, targetDir.ID)
+	cfg, cfgErr := gcfg.Load(configPath)
+	if cfgErr != nil || cfg == nil {
+		return 0, 0, fmt.Errorf("加载配置失败: %w", cfgErr)
+	}
+	targetAcc := findManaged115Account(cfg, req.TargetDriverName)
+	if targetAcc == nil || strings.TrimSpace(targetAcc.Entry.Cookie) == "" {
+		return 0, 0, fmt.Errorf("未找到目标 115 账号凭据")
+	}
+	pluginFiles := make([]vfsplugin.Entry, 0, len(entries))
+	for _, f := range entries {
+		pluginFiles = append(pluginFiles, vfsplugin.Entry{
+			ID:         f.ID,
+			ParentID:   f.CID,
+			Name:       f.Name,
+			Path:       f.Path,
+			Size:       f.Size,
+			IsDir:      f.IsDir(),
+			ModTime:    f.ModTime,
+			CreateTime: f.CreateTime,
+			Hash:       f.Sha1,
+			Ref:        f.PickCode,
+			ThumbURL:   f.ThumbURL,
+		})
+	}
+	resp, err := source.ExecuteAction(ctx, "chat_batch_copy", map[string]any{
+		"target_cookie": targetAcc.Entry.Cookie,
+		"target_name":   target.GetAccountName(),
+		"target_dir_id": targetDir.ID,
+		"files":         pluginFiles,
+	})
 	if err != nil {
-		return 0, 0, fmt.Errorf("检查目标目录失败: %w", err)
+		return 0, 0, err
 	}
-	pending := make([]models.File, 0, len(entries))
-	existed := 0
-	for i := range entries {
-		if entries[i].IsDir() {
-			pending = append(pending, entries[i])
-			continue
-		}
-		existing, err := findMatchingTargetFile(&entries[i], children)
-		if err != nil {
-			return 0, 0, err
-		}
-		if existing != nil {
-			existed++
-			continue
-		}
-		pending = append(pending, entries[i])
-	}
-	if len(pending) == 0 {
-		return 0, existed, nil
-	}
-	transferred := 0
-	for _, batch := range splitChatBatchEntries(pending) {
-		if err := chatCopyBatch(ctx, source, target, batch, targetDir.ID); err != nil {
-			return transferred, existed, err
-		}
-		transferred += len(batch)
-	}
-	return transferred, existed, nil
+	return intFromAnyValue(resp.Data["transferred"]), intFromAnyValue(resp.Data["existed"]), nil
 }
 
-func collectChatBatchSourceFiles(ctx context.Context, source *driver115.Driver115, req fileOperationRequest) ([]models.File, error) {
+func collectChatBatchSourceFiles(ctx context.Context, source *dualdriver.DualDriver, req fileOperationRequest) ([]vfs.File, error) {
 	if len(req.SourceItems) == 0 {
-		files := make([]models.File, 0, len(req.SourceIDs))
+		files := make([]vfs.File, 0, len(req.SourceIDs))
 		for _, id := range req.SourceIDs {
 			file, err := source.GetFileInfo(ctx, id)
 			if err != nil {
@@ -1426,7 +1429,7 @@ func collectChatBatchSourceFiles(ctx context.Context, source *driver115.Driver11
 		}
 		return files, nil
 	}
-	files := make([]models.File, 0, len(req.SourceItems))
+	files := make([]vfs.File, 0, len(req.SourceItems))
 	for _, item := range req.SourceItems {
 		file, err := source.GetFileInfo(ctx, item.ID)
 		if err != nil {
@@ -1444,51 +1447,7 @@ func collectChatBatchSourceFiles(ctx context.Context, source *driver115.Driver11
 	return files, nil
 }
 
-func splitChatBatchEntries(entries []models.File) [][]models.File {
-	const maxNodes = 115
-	const maxFolders = 50
-	var result [][]models.File
-	var batch []models.File
-	folders := 0
-	flush := func() {
-		if len(batch) > 0 {
-			result = append(result, batch)
-			batch = nil
-			folders = 0
-		}
-	}
-	for _, entry := range entries {
-		isDir := entry.IsDir()
-		if len(batch) > 0 && (len(batch) >= maxNodes || (isDir && folders >= maxFolders)) {
-			flush()
-		}
-		batch = append(batch, entry)
-		if isDir {
-			folders++
-		}
-	}
-	flush()
-	return result
-}
-
-func chatCopyBatch(ctx context.Context, source, target *driver115.Driver115, files []models.File, targetDirID string) error {
-	send, err := source.SendChatFiles(ctx, target.GetUserID(), files)
-	if err != nil {
-		return err
-	}
-	snapIDs := send.SnapIDs
-	if historySnapIDs, historyErr := target.ChatFileSnapIDs(ctx, source.GetUserID(), send.MID); len(historySnapIDs) > 0 {
-		snapIDs = historySnapIDs
-	} else if len(snapIDs) == 0 {
-		if historyErr != nil {
-			return historyErr
-		}
-		return fmt.Errorf("聊天消息缺少 snap_ids")
-	}
-	return target.ReceiveChatFiles(ctx, source.GetUserID(), send.MID, snapIDs, targetDirID)
-}
-
-func findMatchingTargetFile(sourceFile *models.File, targetChildren []models.File) (*models.File, error) {
+func findMatchingTargetFile(sourceFile *vfs.File, targetChildren []vfs.File) (*vfs.File, error) {
 	for i := range targetChildren {
 		if targetChildren[i].Name != sourceFile.Name {
 			continue
@@ -1522,7 +1481,7 @@ func shouldPauseRapidTransfer(containsFolder bool, processed, total int) bool {
 	return containsFolder && processed > 0 && processed%10 == 0 && processed < total
 }
 
-func collectRapidTransferSourceFiles(ctx context.Context, source *driver115.Driver115, req fileOperationRequest) ([]rapidTransferSourceFile, bool, error) {
+func collectRapidTransferSourceFiles(ctx context.Context, source *dualdriver.DualDriver, req fileOperationRequest) ([]rapidTransferSourceFile, bool, error) {
 	if len(req.SourceItems) == 0 {
 		files := make([]rapidTransferSourceFile, 0, len(req.SourceIDs))
 		for _, id := range req.SourceIDs {
@@ -1574,7 +1533,7 @@ func collectRapidTransferSourceFiles(ctx context.Context, source *driver115.Driv
 			continue
 		}
 		result = append(result, rapidTransferSourceFile{
-			File:          models.File{Name: item.Name, Path: item.Path, IsDirFlag: 1},
+			File:          vfs.File{Name: item.Name, Path: item.Path, IsDirFlag: 1},
 			RelativeDir:   item.Name,
 			DirectoryOnly: true,
 		})
@@ -1607,7 +1566,7 @@ func collectRapidTransferSourceFiles(ctx context.Context, source *driver115.Driv
 	return result, containsFolder, nil
 }
 
-func ensureRapidTransferTargetDir(ctx context.Context, target *driver115.Driver115, basePath, targetPath string, dirs map[string]*models.File, children map[string][]models.File) (*models.File, error) {
+func ensureRapidTransferTargetDir(ctx context.Context, target *dualdriver.DualDriver, basePath, targetPath string, dirs map[string]*vfs.File, children map[string][]vfs.File) (*vfs.File, error) {
 	if dir := dirs[targetPath]; dir != nil {
 		return dir, nil
 	}
@@ -1632,7 +1591,7 @@ func ensureRapidTransferTargetDir(ctx context.Context, target *driver115.Driver1
 			}
 			children[currentPath] = list
 		}
-		var next *models.File
+		var next *vfs.File
 		for i := range list {
 			if list[i].Name == name && list[i].IsDir() {
 				next = &list[i]
@@ -1653,10 +1612,10 @@ func ensureRapidTransferTargetDir(ctx context.Context, target *driver115.Driver1
 	return current, nil
 }
 
-func resolve115ManagedFolder(ctx context.Context, drv *driver115.Driver115, path string) (*models.File, error) {
+func resolve115ManagedFolder(ctx context.Context, drv *dualdriver.DualDriver, path string) (*vfs.File, error) {
 	path = clean115ManagedPath(path)
 	if path == "" {
-		return &models.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
+		return &vfs.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
 	}
 	file, err := drv.GetFileByPathFresh(ctx, path)
 	if err != nil {
@@ -1668,17 +1627,17 @@ func resolve115ManagedFolder(ctx context.Context, drv *driver115.Driver115, path
 	return file, nil
 }
 
-func resolve115ManagedFolderForList(ctx context.Context, drv *driver115.Driver115, driverName, path string) (*models.File, error) {
+func resolve115ManagedFolderForList(ctx context.Context, drv *dualdriver.DualDriver, driverName, path string) (*vfs.File, error) {
 	path = clean115ManagedPath(path)
 	if path == "" {
-		return &models.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
+		return &vfs.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
 	}
 	if store != nil && store.DB != nil && store.RemoteFiles != nil {
 		if dir, err := store.RemoteFiles.GetDir(store.DB, driverName, path); err == nil && dir.FolderID != "" {
-			return &models.File{ID: dir.FolderID, IsDirFlag: 1, Name: filepath.Base(path)}, nil
+			return &vfs.File{ID: dir.FolderID, IsDirFlag: 1, Name: filepath.Base(path)}, nil
 		}
 		if file, err := store.RemoteFiles.GetByPath(store.DB, driverName, path); err == nil && file.FileID != "" && file.IsDir {
-			return &models.File{ID: file.FileID, IsDirFlag: 1, Name: file.Name}, nil
+			return &vfs.File{ID: file.FileID, IsDirFlag: 1, Name: file.Name}, nil
 		}
 	}
 	return resolve115ManagedFolder(ctx, drv, path)

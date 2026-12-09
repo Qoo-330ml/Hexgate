@@ -8,11 +8,12 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/playbackstate"
+	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
 type resolvedServerDriver struct {
@@ -28,6 +29,20 @@ func resolveServerDualDriver(cfg *gcfg.Config, requestedName string) (*resolvedS
 	name := strings.TrimSpace(requestedName)
 
 	if name != "" {
+		if inst := cfg.FindPluginInstance(name); inst != nil && gcfg.NormalizePluginStorageType(inst.Type) != string(vfs.Kind115) {
+			dd, err := dualdriver.NewPluginInstanceDualDriver(*inst)
+			if err != nil {
+				return nil, fmt.Errorf("初始化存储驱动失败 [%s]: %w", name, err)
+			}
+			if err := dd.LoginCheck(); err != nil {
+				return nil, fmt.Errorf("网盘连接检查失败 [%s]: %w", name, err)
+			}
+			return &resolvedServerDriver{
+				Driver:      dd,
+				Name:        strings.TrimSpace(inst.Name),
+				StorageType: gcfg.NormalizePluginStorageType(inst.Type),
+			}, nil
+		}
 		if storage := cfg.FindStorageByName(name); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), name) {
 			dd, err := dualdriver.NewStorageDualDriver(*storage)
 			if err != nil {
@@ -46,14 +61,13 @@ func resolveServerDualDriver(cfg *gcfg.Config, requestedName string) (*resolvedS
 
 	driverRef := cfg.FindIdleDualDriverByName(name, playbackstate.HasActiveAccount)
 	if driverRef != nil && driverRef.Cookie != nil && strings.TrimSpace(driverRef.Cookie.Cookie) != "" {
-		d := &driver115.Driver115{}
-		d.SetAccountName(driverRef.Cookie.Name)
-		d.FromJSON([]byte(`{"cookie":"` + driverRef.Cookie.Cookie + `"}`))
-		if err := d.LoginCheck(); err != nil {
+		dd, err := dualdriver.NewCookie115DualDriver(driverRef.Cookie.Name, driverRef.Cookie.Cookie, cfg.Cookies.QPS, "")
+		if err != nil {
+			return nil, err
+		}
+		if err := dd.LoginCheck(); err != nil {
 			return nil, fmt.Errorf("115 Cookie 登录失败 [%s]: %w", driverRef.Cookie.Name, err)
 		}
-		dd := dualdriver.NewDualDriver(d)
-		dd.SetQPS(cfg.Cookies.QPS)
 		return &resolvedServerDriver{
 			Driver:      dd,
 			Name:        driverRef.Cookie.Name,
@@ -120,24 +134,27 @@ func testConfiguredStorage(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
 		return
 	}
-	dd, err := dualdriver.NewStorageDualDriver(req)
+	pluginType := pluginhost.NormalizePluginType(req.Type)
+	count, _, err := pluginhost.Default().TestEphemeralInstance(c.Request.Context(), vfsplugin.InstanceConfig{
+		Name:        req.Name,
+		Type:        pluginType,
+		Enabled:     req.Enabled,
+		BaseURL:     req.BaseURL,
+		RootPath:    req.RootPath,
+		Username:    req.Username,
+		Password:    req.Password,
+		Token:       req.Token,
+		StreamMode:  req.StreamMode,
+		InsecureTLS: req.InsecureTLS,
+	})
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	if err := dd.LoginCheck(); err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("连接失败: %v", err)})
 		return
-	}
-	entries, listErr := dd.ListFiles(c.Request.Context(), "0")
-	count := len(entries)
-	if listErr != nil {
-		count = 0
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"ok":           true,
 		"name":         req.Name,
-		"type":         string(dd.Kind()),
+		"type":         pluginType,
 		"root_entries": count,
 	})
 }

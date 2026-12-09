@@ -12,8 +12,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 func TestManaged115AccountsIncludesAdminAndGuestWithDistinctIDs(t *testing.T) {
@@ -102,7 +102,7 @@ func TestDownload115URLToFileWritesContentWithHeaders(t *testing.T) {
 	header.Set("User-Agent", "115disk/30.5.1")
 	header.Set("Cookie", "UID=1")
 	header.Set("Referer", "https://115.com/")
-	info := &models.DownloadInfo{URL: server.URL, Header: header}
+	info := &vfs.DownloadInfo{URL: server.URL, Header: header}
 	targetPath := filepath.Join(t.TempDir(), "movie.mkv")
 
 	if err := download115URLToFile(context.Background(), info, targetPath); err != nil {
@@ -126,7 +126,7 @@ func TestDownload115URLToFileRejectsNon2xx(t *testing.T) {
 	}))
 	defer server.Close()
 
-	info := &models.DownloadInfo{URL: server.URL}
+	info := &vfs.DownloadInfo{URL: server.URL}
 	targetPath := filepath.Join(t.TempDir(), "movie.mkv")
 
 	err := download115URLToFile(context.Background(), info, targetPath)
@@ -151,7 +151,7 @@ func TestDownload115URLToFileHonorsCanceledContext(t *testing.T) {
 		server.Close()
 	}()
 
-	info := &models.DownloadInfo{URL: server.URL}
+	info := &vfs.DownloadInfo{URL: server.URL}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 

@@ -13,8 +13,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/httpx"
@@ -22,15 +20,14 @@ import (
 )
 
 type managedCloudDriver struct {
-	Driver    *dualdriver.DualDriver
-	Driver115 *driver115.Driver115
-	CacheKey  string
-	Name      string
-	Type      string
+	Driver   *dualdriver.DualDriver
+	CacheKey string
+	Name     string
+	Type     string
 }
 
 func (m *managedCloudDriver) Is115() bool {
-	return m != nil && m.Driver115 != nil
+	return m != nil && ((m.Driver != nil && m.Driver.Kind() == vfs.Kind115) || strings.EqualFold(strings.TrimSpace(m.Type), string(vfs.Kind115)))
 }
 
 func isLocalManagedSource(source string) bool {
@@ -38,12 +35,14 @@ func isLocalManagedSource(source string) bool {
 }
 
 func isValidManagedSource(source string) bool {
-	switch strings.ToLower(strings.TrimSpace(source)) {
-	case "local", "115", "cloud", "webdav", "openlist":
-		return true
-	default:
+	s := strings.ToLower(strings.TrimSpace(source))
+	if s == "" {
 		return false
 	}
+	if s == "local" || s == "115" || s == "cloud" || s == "webdav" || s == "openlist" {
+		return true
+	}
+	return strings.HasPrefix(s, "storage:") || strings.HasPrefix(s, "plugin:")
 }
 
 func managedCloudStorages(cfg *gcfg.Config) []gin.H {
@@ -60,15 +59,18 @@ func managedCloudStorages(cfg *gcfg.Config) []gin.H {
 			"role":        acc.Role,
 		})
 	}
-	for _, s := range cfg.ActiveStorages() {
-		name := strings.TrimSpace(s.Name)
+	for _, inst := range cfg.ActivePluginInstances() {
+		if strings.EqualFold(gcfg.NormalizePluginStorageType(inst.Type), string(vfs.Kind115)) {
+			continue
+		}
+		name := strings.TrimSpace(inst.Name)
 		items = append(items, gin.H{
 			"id":          "storage:" + name,
 			"name":        name,
 			"driver_name": name,
-			"type":        strings.ToLower(strings.TrimSpace(s.Type)),
-			"base_url":    s.BaseURL,
-			"stream_mode": s.StreamMode,
+			"type":        gcfg.NormalizePluginStorageType(inst.Type),
+			"base_url":    inst.BaseURL,
+			"stream_mode": inst.StreamMode,
 		})
 	}
 	return items
@@ -105,26 +107,38 @@ func resolveManagedCloudDriverWithConfig(cfg *gcfg.Config, requestedName string)
 	}
 
 	build115 := func(acc *managed115Account) (*managedCloudDriver, error) {
-		drv := &driver115.Driver115{}
-		drv.SetAccountName(acc.Name)
-		drv.SetQPS(cfg.Cookies.QPS)
-		drv.InitClients(acc.Entry.Cookie)
-		if err := drv.LoginCheck(); err != nil {
+		dd, err := dualdriver.NewCookie115DualDriver(acc.Name, acc.Entry.Cookie, cfg.Cookies.QPS, "")
+		if err != nil {
+			return nil, err
+		}
+		if err := dd.LoginCheck(); err != nil {
 			return nil, fmt.Errorf("115 登录失败: %w", err)
 		}
-		dd := dualdriver.NewDualDriver(drv)
-		dd.SetQPS(cfg.Cookies.QPS)
 		return &managedCloudDriver{
-			Driver:    dd,
-			Driver115: drv,
-			CacheKey:  acc.ID,
-			Name:      acc.Name,
-			Type:      string(vfs.Kind115),
+			Driver:   dd,
+			CacheKey: acc.ID,
+			Name:     acc.Name,
+			Type:     string(vfs.Kind115),
 		}, nil
 	}
 
-	if strings.HasPrefix(name, "storage:") {
-		rawName := strings.TrimSpace(strings.TrimPrefix(name, "storage:"))
+	if strings.HasPrefix(name, "storage:") || strings.HasPrefix(name, "plugin:") {
+		rawName := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(name, "storage:"), "plugin:"))
+		if inst := cfg.FindPluginInstance(rawName); inst != nil && !strings.EqualFold(gcfg.NormalizePluginStorageType(inst.Type), string(vfs.Kind115)) {
+			dd, err := dualdriver.NewPluginInstanceDualDriver(*inst)
+			if err != nil {
+				return nil, fmt.Errorf("初始化存储驱动失败 [%s]: %w", inst.Name, err)
+			}
+			if err := dd.LoginCheck(); err != nil {
+				return nil, fmt.Errorf("网盘连接检查失败 [%s]: %w", inst.Name, err)
+			}
+			return &managedCloudDriver{
+				Driver:   dd,
+				CacheKey: "storage:" + strings.TrimSpace(inst.Name),
+				Name:     strings.TrimSpace(inst.Name),
+				Type:     string(dd.Kind()),
+			}, nil
+		}
 		if s := cfg.FindStorageByName(rawName); s != nil && strings.EqualFold(strings.TrimSpace(s.Name), rawName) {
 			return buildStorage(*s)
 		}
@@ -157,25 +171,19 @@ func resolveManagedCloudDriverWithConfig(cfg *gcfg.Config, requestedName string)
 	return nil, fmt.Errorf("没有可用的 115 Cookie 账号或 WebDAV/OpenList 网盘存储")
 }
 
-func getManagedFileByPathFresh(ctx context.Context, dd *dualdriver.DualDriver, path string) (*models.File, error) {
+func getManagedFileByPathFresh(ctx context.Context, dd *dualdriver.DualDriver, path string) (*vfs.File, error) {
 	if dd == nil {
 		return nil, fmt.Errorf("存储驱动不可用")
 	}
-	if drv := dd.CookieDriver(); drv != nil {
-		return drv.GetFileByPathFresh(ctx, path)
-	}
-	return dd.GetFileByPath(ctx, path)
+	return dd.GetFileByPathFresh(ctx, path)
 }
 
-func resolveManagedCloudFolder(ctx context.Context, dd *dualdriver.DualDriver, path string) (*models.File, error) {
+func resolveManagedCloudFolder(ctx context.Context, dd *dualdriver.DualDriver, path string) (*vfs.File, error) {
 	path = clean115ManagedPath(path)
 	if path == "" {
-		return &models.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
+		return &vfs.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
 	}
-	target := path
-	if dd != nil && dd.CookieDriver() == nil {
-		target = "/" + path
-	}
+	target := "/" + path
 	file, err := getManagedFileByPathFresh(ctx, dd, target)
 	if err != nil {
 		return nil, fmt.Errorf("目录不存在: %w", err)
@@ -186,17 +194,17 @@ func resolveManagedCloudFolder(ctx context.Context, dd *dualdriver.DualDriver, p
 	return file, nil
 }
 
-func resolveManagedCloudFolderForList(ctx context.Context, dd *dualdriver.DualDriver, cacheKey, path string) (*models.File, error) {
+func resolveManagedCloudFolderForList(ctx context.Context, dd *dualdriver.DualDriver, cacheKey, path string) (*vfs.File, error) {
 	path = clean115ManagedPath(path)
 	if path == "" {
-		return &models.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
+		return &vfs.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
 	}
 	if store != nil && store.DB != nil && store.RemoteFiles != nil {
 		if dir, err := store.RemoteFiles.GetDir(store.DB, cacheKey, path); err == nil && dir.FolderID != "" {
-			return &models.File{ID: dir.FolderID, IsDirFlag: 1, Name: filepath.Base(path)}, nil
+			return &vfs.File{ID: dir.FolderID, IsDirFlag: 1, Name: filepath.Base(path)}, nil
 		}
 		if file, err := store.RemoteFiles.GetByPath(store.DB, cacheKey, path); err == nil && file.FileID != "" && file.IsDir {
-			return &models.File{ID: file.FileID, IsDirFlag: 1, Name: file.Name}, nil
+			return &vfs.File{ID: file.FileID, IsDirFlag: 1, Name: file.Name}, nil
 		}
 	}
 	return resolveManagedCloudFolder(ctx, dd, path)
@@ -223,7 +231,7 @@ func managedCloudSourceItems(ctx context.Context, dd *dualdriver.DualDriver, req
 		return req.SourceItems, nil
 	}
 	refs := req.SourceIDs
-	if len(refs) == 0 && dd.CookieDriver() == nil && len(req.Paths) > 0 {
+	if len(refs) == 0 && len(req.Paths) > 0 {
 		refs = make([]string, 0, len(req.Paths))
 		for _, p := range req.Paths {
 			if cleaned := clean115ManagedPath(p); cleaned != "" {
@@ -349,7 +357,7 @@ func streamingClientForDriver(dd *dualdriver.DualDriver) *http.Client {
 }
 
 func downloadVFSFile(ctx context.Context, remote *managedCloudDriver, ref, targetPath string) error {
-	var info *models.DownloadInfo
+	var info *vfs.DownloadInfo
 	var err error
 	if remote.Is115() {
 		file, getErr := remote.Driver.GetFileInfo(ctx, ref)
@@ -359,7 +367,7 @@ func downloadVFSFile(ctx context.Context, remote *managedCloudDriver, ref, targe
 		if file.PickCode == "" {
 			return fmt.Errorf("源文件缺少 PickCode")
 		}
-		info, err = remote.Driver115.DownloadInfo(driver115.WithBackgroundPriority(ctx), file.PickCode)
+		info, err = remote.Driver.DownloadInfo(vfs.WithBackgroundPriority(ctx), file.PickCode)
 	} else {
 		info, err = remote.Driver.DownloadInfo(ctx, ref)
 	}
@@ -411,7 +419,7 @@ func copyLocalToVFS(ctx context.Context, remote *managedCloudDriver, req fileOpe
 	if err != nil {
 		return result, err
 	}
-	dirs := map[string]*models.File{basePath: baseDir}
+	dirs := map[string]*vfs.File{basePath: baseDir}
 	for _, sourcePath := range req.Paths {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -451,7 +459,7 @@ func copyLocalToVFS(ctx context.Context, remote *managedCloudDriver, req fileOpe
 	return result, nil
 }
 
-func uploadLocalFolderToVFS(ctx context.Context, dd *dualdriver.DualDriver, localRoot, rootName, basePath string, dirs map[string]*models.File, result *bridgeCopyResult) error {
+func uploadLocalFolderToVFS(ctx context.Context, dd *dualdriver.DualDriver, localRoot, rootName, basePath string, dirs map[string]*vfs.File, result *bridgeCopyResult) error {
 	rootRemotePath := clean115ManagedPath(strings.Trim(basePath+"/"+rootName, "/"))
 	if _, err := ensureManagedCloudDir(ctx, dd, rootRemotePath, dirs); err != nil {
 		return err
@@ -493,7 +501,7 @@ func uploadLocalFolderToVFS(ctx context.Context, dd *dualdriver.DualDriver, loca
 	})
 }
 
-func uploadLocalFileToVFS(ctx context.Context, dd *dualdriver.DualDriver, localPath, targetPath string, dirs map[string]*models.File, result *bridgeCopyResult) error {
+func uploadLocalFileToVFS(ctx context.Context, dd *dualdriver.DualDriver, localPath, targetPath string, dirs map[string]*vfs.File, result *bridgeCopyResult) error {
 	targetDir, err := ensureManagedCloudDir(ctx, dd, targetPath, dirs)
 	if err != nil {
 		return err
@@ -529,7 +537,7 @@ func copyCloudToCloud(ctx context.Context, source, target *managedCloudDriver, r
 	if err != nil {
 		return result, err
 	}
-	targetDirs := map[string]*models.File{basePath: baseDir}
+	targetDirs := map[string]*vfs.File{basePath: baseDir}
 
 	relayFile := func(ref, name, dstDirPath string) error {
 		tmpDir, err := os.MkdirTemp("", "hexgate-relay-*")
@@ -547,7 +555,7 @@ func copyCloudToCloud(ctx context.Context, source, target *managedCloudDriver, r
 			if err != nil {
 				return err
 			}
-			if res, ok, err := target.Driver115.TryRapidUpload(ctx, targetDir.ID, tmpPath); err == nil && ok {
+			if res, ok, err := target.Driver.TryRapidUpload(ctx, targetDir.ID, tmpPath); err == nil && ok {
 				result.Uploaded++
 				if res != nil && res.IsRapid {
 					result.Rapid++
@@ -556,7 +564,7 @@ func copyCloudToCloud(ctx context.Context, source, target *managedCloudDriver, r
 				}
 				return nil
 			}
-			if _, err := target.Driver115.UploadFile(ctx, targetDir.ID, tmpPath); err != nil {
+			if _, err := target.Driver.UploadFile(ctx, targetDir.ID, tmpPath); err != nil {
 				return err
 			}
 			result.Uploaded++
@@ -639,19 +647,19 @@ func copyCloudToCloud(ctx context.Context, source, target *managedCloudDriver, r
 	return result, nil
 }
 
-func ensureManagedCloudDir(ctx context.Context, dd *dualdriver.DualDriver, targetPath string, dirs map[string]*models.File) (*models.File, error) {
+func ensureManagedCloudDir(ctx context.Context, dd *dualdriver.DualDriver, targetPath string, dirs map[string]*vfs.File) (*vfs.File, error) {
 	clean := clean115ManagedPath(targetPath)
 	if existing, ok := dirs[clean]; ok && existing != nil {
 		return existing, nil
 	}
 	if clean == "" {
-		root := &models.File{ID: "0", IsDirFlag: 1, Name: "/"}
+		root := &vfs.File{ID: "0", IsDirFlag: 1, Name: "/"}
 		dirs[""] = root
 		return root, nil
 	}
 	parent := dirs[""]
 	if parent == nil {
-		parent = &models.File{ID: "0", IsDirFlag: 1, Name: "/"}
+		parent = &vfs.File{ID: "0", IsDirFlag: 1, Name: "/"}
 		dirs[""] = parent
 	}
 	acc := ""
@@ -668,10 +676,7 @@ func ensureManagedCloudDir(ctx context.Context, dd *dualdriver.DualDriver, targe
 			parent = cached
 			continue
 		}
-		lookup := acc
-		if dd != nil && dd.CookieDriver() == nil {
-			lookup = "/" + acc
-		}
+		lookup := "/" + acc
 		if found, err := getManagedFileByPathFresh(ctx, dd, lookup); err == nil && found != nil && found.IsDir() {
 			dirs[acc] = found
 			parent = found

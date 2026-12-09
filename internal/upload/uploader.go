@@ -17,9 +17,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115open"
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
@@ -27,23 +24,23 @@ import (
 )
 
 type UploadDriver interface {
-	ListFiles(ctx context.Context, dirID string) ([]models.File, error)
-	MakeDir(ctx context.Context, parentID, dirName string) (*models.File, error)
-	UploadFile(ctx context.Context, dirID, localPath string) (*models.UploadResult, error)
-	TryRapidUpload(ctx context.Context, dirID, localPath string) (*models.UploadResult, bool, error)
+	ListFiles(ctx context.Context, dirID string) ([]vfs.File, error)
+	MakeDir(ctx context.Context, parentID, dirName string) (*vfs.File, error)
+	UploadFile(ctx context.Context, dirID, localPath string) (*vfs.UploadResult, error)
+	TryRapidUpload(ctx context.Context, dirID, localPath string) (*vfs.UploadResult, bool, error)
 	Delete(ctx context.Context, fileIDs ...string) error
 	LoginCheck() error
 }
 
 type uploadWithoutPickCodeDriver interface {
-	UploadFileWithoutPickCode(ctx context.Context, dirID, localPath string) (*models.UploadResult, error)
+	UploadFileWithoutPickCode(ctx context.Context, dirID, localPath string) (*vfs.UploadResult, error)
 }
 
 type uploadStrmGenerateDriver interface {
 	UploadDriver
-	GetFileByPath(ctx context.Context, path string) (*models.File, error)
+	GetFileByPath(ctx context.Context, path string) (*vfs.File, error)
 	ExportDirTree(ctx context.Context, dirID string, timeout time.Duration) ([]string, error)
-	ExportDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]models.File, error)
+	ExportDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]vfs.File, error)
 }
 
 type dirTreeExporter interface {
@@ -144,7 +141,7 @@ type Uploader struct {
 type remotePathIndex struct {
 	treeDirs      map[string]bool
 	dirIDCache    map[string]string
-	childrenCache map[string]map[string]*models.File
+	childrenCache map[string]map[string]*vfs.File
 	checkedDirs   map[string]bool
 }
 
@@ -152,7 +149,7 @@ func newRemotePathIndex(rootPath, rootDirID string) *remotePathIndex {
 	idx := &remotePathIndex{
 		treeDirs:      make(map[string]bool),
 		dirIDCache:    make(map[string]string),
-		childrenCache: make(map[string]map[string]*models.File),
+		childrenCache: make(map[string]map[string]*vfs.File),
 		checkedDirs:   make(map[string]bool),
 	}
 	idx.cacheDirID(rootPath, rootDirID)
@@ -258,17 +255,13 @@ func (u *Uploader) getDriverForTask(taskIndex int) (UploadDriver, error) {
 	activeOpenAccounts := cfg.ActiveOpen115Accounts()
 
 	buildCookieDriver := func(active gcfg.CookieEntry) (UploadDriver, error) {
-		d := &driver115.Driver115{}
-		d.SetAccountName(active.Name)
-		jsonData, _ := json.Marshal(map[string]string{"cookie": active.Cookie})
-		if err := d.FromJSON(jsonData); err != nil {
-			return nil, fmt.Errorf("解析 Cookie 失败: %w", err)
+		dd, err := dualdriver.NewCookie115DualDriver(active.Name, active.Cookie, cfg.Cookies.QPS, "")
+		if err != nil {
+			return nil, err
 		}
-		if err := d.LoginCheck(); err != nil {
+		if err := dd.LoginCheck(); err != nil {
 			return nil, fmt.Errorf("115 登录失败: %w", err)
 		}
-		dd := dualdriver.NewDualDriver(d, nil)
-		dd.SetQPS(cfg.Cookies.QPS)
 		return dd, nil
 	}
 
@@ -317,36 +310,13 @@ func (u *Uploader) getDriverForTask(taskIndex int) (UploadDriver, error) {
 	if clientID == "" {
 		clientID = "100195135"
 	}
-	d := driver115open.NewDriver115OpenWithExpiry(clientID, acc.RefreshToken, acc.AccessToken, acc.ExpiresIn, acc.TokenObtainedAt)
-	d.SetAccountName(acc.Name)
-	d.SetOnTokenRefresh(func(accessToken, refreshToken string) {
-		saveErr := gcfg.Update(u.configPath, func(saveCfg *gcfg.Config) error {
-			for i := range saveCfg.Open115.Accounts {
-				if saveCfg.Open115.Accounts[i].Name != acc.Name {
-					continue
-				}
-				saveCfg.Open115.Accounts[i].AccessToken = accessToken
-				if refreshToken != "" {
-					saveCfg.Open115.Accounts[i].RefreshToken = refreshToken
-				}
-				if expiresIn := d.GetExpiresIn(); expiresIn > 0 {
-					saveCfg.Open115.Accounts[i].ExpiresIn = expiresIn
-					saveCfg.Open115.Accounts[i].TokenObtainedAt = time.Now().Unix()
-				}
-				break
-			}
-			return nil
-		})
-		if saveErr != nil {
-			u.logger.Warnf("保存 115Open token 到配置文件失败: %v", saveErr)
-		}
-	})
-	if err := d.LoginCheck(); err != nil {
+	dd, err := dualdriver.NewOpen115DualDriver(clientID, acc.Name, acc.RefreshToken, acc.AccessToken, acc.ExpiresIn, acc.TokenObtainedAt, cfg.Cookies.QPS)
+	if err != nil {
+		return nil, err
+	}
+	if err := dd.LoginCheck(); err != nil {
 		return nil, fmt.Errorf("115 开放平台登录失败: %w", err)
 	}
-
-	dd := dualdriver.NewDualDriver(nil, d)
-	dd.SetQPS(cfg.Cookies.QPS)
 	return dd, nil
 }
 
@@ -461,7 +431,7 @@ func (u *Uploader) resolveRemoteDir(ctx context.Context, d UploadDriver, remoteP
 	return currentDirID, nil
 }
 
-func (u *Uploader) listRemoteChildren(ctx context.Context, d UploadDriver, dirID string, idx *remotePathIndex, remotePath string) (map[string]*models.File, error) {
+func (u *Uploader) listRemoteChildren(ctx context.Context, d UploadDriver, dirID string, idx *remotePathIndex, remotePath string) (map[string]*vfs.File, error) {
 	if idx != nil {
 		if cached, ok := idx.childrenCache[dirID]; ok {
 			return cached, nil
@@ -472,7 +442,7 @@ func (u *Uploader) listRemoteChildren(ctx context.Context, d UploadDriver, dirID
 	if err != nil {
 		return nil, err
 	}
-	result := make(map[string]*models.File, len(files))
+	result := make(map[string]*vfs.File, len(files))
 	for i := range files {
 		f := &files[i]
 		result[f.Name] = f
@@ -491,8 +461,8 @@ func (u *Uploader) listRemoteChildren(ctx context.Context, d UploadDriver, dirID
 	return result, nil
 }
 
-func (u *Uploader) listRemoteFiles(ctx context.Context, d UploadDriver, dirID string) (map[string]*models.File, error) {
-	result := make(map[string]*models.File)
+func (u *Uploader) listRemoteFiles(ctx context.Context, d UploadDriver, dirID string) (map[string]*vfs.File, error) {
+	result := make(map[string]*vfs.File)
 
 	var listAll func(parentID string, prefix string) error
 	listAll = func(parentID string, prefix string) error {
@@ -1029,7 +999,7 @@ func (u *Uploader) executeTask(ctx context.Context, taskIndex int, task gcfg.Upl
 		remoteFiles, err := u.listRemoteChildren(ctx, d, remoteDirID, remoteIndex, remoteDir)
 		if err != nil {
 			u.logger.Warnf("[%s] 列出远程目录失败（降级为空目录） %s: %v", task.Name, remoteDir, err)
-			remoteFiles = make(map[string]*models.File)
+			remoteFiles = make(map[string]*vfs.File)
 		} else {
 			remoteIndex.markChecked(remoteDir)
 		}
@@ -1095,7 +1065,7 @@ func (u *Uploader) executeSingleFile(ctx context.Context, taskIndex int, task gc
 		remoteFiles, err := u.listRemoteChildren(ctx, d, remoteDirID, remoteIndex, dir)
 		if err != nil {
 			u.logger.Warnf("[%s] 列出远程目录失败（降级为空目录） %s: %v", task.Name, dir, err)
-			remoteFiles = make(map[string]*models.File)
+			remoteFiles = make(map[string]*vfs.File)
 		}
 		if candidate := u.processFile(ctx, d, taskIndex, 0, file, remoteDirID, task, remoteFiles, false, manifest); candidate != nil {
 			u.generateStrmForNormalUploads(ctx, d, task, []uploadStrmCandidate{*candidate})
@@ -1192,7 +1162,7 @@ func failedFileSummary(files []FileEntry, limit int) string {
 	return strings.Join(parts, "；")
 }
 
-func (u *Uploader) processFile(ctx context.Context, d UploadDriver, taskIndex int, fileIndex int, lf FileEntry, dirID string, task gcfg.UploadTask, remoteFiles map[string]*models.File, deferNormalUploadPickCode bool, manifest *uploadManifest) *uploadStrmCandidate {
+func (u *Uploader) processFile(ctx context.Context, d UploadDriver, taskIndex int, fileIndex int, lf FileEntry, dirID string, task gcfg.UploadTask, remoteFiles map[string]*vfs.File, deferNormalUploadPickCode bool, manifest *uploadManifest) *uploadStrmCandidate {
 	// 同 executeTask：map 读取必须持锁，字段写入已在下面各自加锁。
 	u.mu.Lock()
 	progress := u.progress[taskIndex]
@@ -1262,7 +1232,7 @@ func (u *Uploader) processFile(ctx context.Context, d UploadDriver, taskIndex in
 
 	targetDirID := dirID
 
-	var uploadResult *models.UploadResult
+	var uploadResult *vfs.UploadResult
 	if task.RapidUpload && supportsRapidUpload(d) {
 		uploadResult, err = u.tryRapidUploadWithCooldowns(ctx, d, taskIndex, fileIndex, task.Name, lf, targetDirID)
 		if err != nil {
@@ -1329,7 +1299,7 @@ func (u *Uploader) processFile(ctx context.Context, d UploadDriver, taskIndex in
 	return nil
 }
 
-func (u *Uploader) tryRapidUploadWithCooldowns(ctx context.Context, d UploadDriver, taskIndex int, fileIndex int, taskName string, lf FileEntry, dirID string) (*models.UploadResult, error) {
+func (u *Uploader) tryRapidUploadWithCooldowns(ctx context.Context, d UploadDriver, taskIndex int, fileIndex int, taskName string, lf FileEntry, dirID string) (*vfs.UploadResult, error) {
 	const attemptsPerRound = 3
 	totalRounds := len(rapidUploadCooldowns) + 1
 

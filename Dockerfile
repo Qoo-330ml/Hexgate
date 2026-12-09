@@ -17,25 +17,33 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY go.mod go.sum ./
-RUN go mod download
+COPY pkg/vfsplugin/ ./pkg/vfsplugin/
+RUN GOWORK=off go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
-COPY pkg/ ./pkg/
 COPY plugins/ ./plugins/
+COPY drivers/ ./drivers/
 ARG TARGETOS=linux
 ARG TARGETARCH
 
-# caddy 和 server 使用普通编译
+# caddy、server 与外置驱动插件均使用纯静态/标准编译，核心与驱动二进制完全解耦
 # 说明: caddy 是开源框架无需混淆；server 高度依赖 GORM（反射读结构体字段名
 # 和 struct tag 生成 SQL），garble 会混淆字段名/标签导致数据库迁移失败
 RUN --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-s -w" \
+    GOWORK=off CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-s -w" \
     -tags "nobadger,nomysql,nopgx,nocgo" \
     -o /out/caddy ./cmd/caddy/
 
 RUN --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=1 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-s -w" \
+    GOWORK=off CGO_ENABLED=1 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-s -w" \
     -o /out/server ./cmd/server/
+
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p /out/drivers && \
+    for drv in webdav openlist 115; do \
+        (cd "drivers/${drv}" && GOWORK=off go mod download && \
+         CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o "/out/drivers/hexgate-driver-${drv}" .); \
+    done
 
 FROM debian:bookworm-slim
 
@@ -48,16 +56,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libsqlite3-0 \
     && rm -rf /var/lib/apt/lists/*
 
-ENV TZ=Asia/Shanghai
+ENV TZ=Asia/Shanghai \
+    HEXGATE_PLUGIN_DIR=/app/plugins/drivers:/data/plugins/drivers
 
 COPY --from=go-builder /out/caddy /usr/local/bin/caddy
 COPY --from=go-builder /out/server /usr/local/bin/hexgate-server
+COPY --from=go-builder /out/drivers/ /app/plugins/drivers/
 
 COPY data/config.example.yaml /app/config.example.yaml
 
 COPY --from=frontend-builder /frontend/dist /app/frontend/dist
 
-RUN mkdir -p /data /strm /data/log /media
+RUN mkdir -p /data /data/plugins/drivers /strm /data/log /media
 
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh

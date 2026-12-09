@@ -7,21 +7,21 @@ import (
 	"testing"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"gorm.io/gorm"
 )
 
 type fakeOrganizerRecordDriver struct {
 	fakeOrganizerRemoteDriver
-	filesByID       map[string]*models.File
+	filesByID       map[string]*vfs.File
 	fileInfoErrors  map[string]error
 	fileInfoCalls   []string
-	filesByPickCode map[string]*models.File
+	filesByPickCode map[string]*vfs.File
 	pickCodeErrors  map[string]error
 	pickCodeCalls   []string
 }
 
-func (f *fakeOrganizerRecordDriver) GetFileInfo(_ context.Context, fileID string) (*models.File, error) {
+func (f *fakeOrganizerRecordDriver) GetFileInfo(_ context.Context, fileID string) (*vfs.File, error) {
 	f.fileInfoCalls = append(f.fileInfoCalls, fileID)
 	if err := f.fileInfoErrors[fileID]; err != nil {
 		return nil, err
@@ -34,7 +34,7 @@ func (f *fakeOrganizerRecordDriver) GetFileInfo(_ context.Context, fileID string
 	return &copy, nil
 }
 
-func (f *fakeOrganizerRecordDriver) GetFileByPickCode(_ context.Context, pickCode string) (*models.File, error) {
+func (f *fakeOrganizerRecordDriver) GetFileByPickCode(_ context.Context, pickCode string) (*vfs.File, error) {
 	f.pickCodeCalls = append(f.pickCodeCalls, pickCode)
 	if err := f.pickCodeErrors[pickCode]; err != nil {
 		return nil, err
@@ -63,11 +63,11 @@ func (f *fakeOrganizerRecordIdentityStore) GetPickCodeByPath(path string) (strin
 func TestResolveRemoteOrganizerRecordFileUsesPersistedFileIDBeforePaths(t *testing.T) {
 	drv := &fakeOrganizerRecordDriver{
 		fakeOrganizerRemoteDriver: fakeOrganizerRemoteDriver{
-			filesByDir: map[string][]models.File{},
+			filesByDir: map[string][]vfs.File{},
 			listCalls:  map[string]int{},
 			listErr:    map[string]error{},
 		},
-		filesByID: map[string]*models.File{
+		filesByID: map[string]*vfs.File{
 			"file-upon-entry": {
 				ID:       "file-upon-entry",
 				CID:      "current-parent",
@@ -78,7 +78,7 @@ func TestResolveRemoteOrganizerRecordFileUsesPersistedFileIDBeforePaths(t *testi
 			},
 		},
 		fileInfoErrors:  map[string]error{},
-		filesByPickCode: map[string]*models.File{},
+		filesByPickCode: map[string]*vfs.File{},
 		pickCodeErrors:  map[string]error{},
 	}
 	identityStore := &fakeOrganizerRecordIdentityStore{pickCodes: map[string]string{}}
@@ -115,11 +115,11 @@ func TestResolveRemoteOrganizerRecordFileRecoversLegacyRecordByPickCode(t *testi
 	stalePath := "video/每日更新/movie/动画电影/凡人修仙传 (2020)/凡人修仙传 (2020) - 1080p.mkv"
 	drv := &fakeOrganizerRecordDriver{
 		fakeOrganizerRemoteDriver: fakeOrganizerRemoteDriver{
-			filesByDir: map[string][]models.File{},
+			filesByDir: map[string][]vfs.File{},
 			listCalls:  map[string]int{},
 			listErr:    map[string]error{},
 		},
-		filesByPickCode: map[string]*models.File{
+		filesByPickCode: map[string]*vfs.File{
 			"pc-upon-entry": {
 				ID:       "file-upon-entry",
 				CID:      "current-parent",
@@ -164,15 +164,15 @@ func TestResolveRemoteOrganizerRecordFileRecoversLegacyRecordByPickCode(t *testi
 func TestResolveRemoteOrganizerRecordFileTriesEveryStoredPath(t *testing.T) {
 	drv := &fakeOrganizerRecordDriver{
 		fakeOrganizerRemoteDriver: fakeOrganizerRemoteDriver{
-			filesByDir: map[string][]models.File{},
+			filesByDir: map[string][]vfs.File{},
 			listCalls:  map[string]int{},
 			listErr:    map[string]error{},
 		},
-		filesByPickCode: map[string]*models.File{},
+		filesByPickCode: map[string]*vfs.File{},
 		pickCodeErrors:  map[string]error{},
 	}
 	cache := newOrganizerPathCache(drv)
-	cache.cacheFile("Hexgate/网盘转存/入境时分 (2023)/Upon Entry.2023.mkv", &models.File{
+	cache.cacheFile("Hexgate/网盘转存/入境时分 (2023)/Upon Entry.2023.mkv", &vfs.File{
 		ID:   "file-upon-entry",
 		Name: "Upon Entry.2023.mkv",
 	})
@@ -195,17 +195,17 @@ func TestResolveRemoteOrganizerRecordFileDoesNotUseReoccupiedPathWhenIdentityIsU
 	stalePath := "video/错误目录/错误文件.mkv"
 	drv := &fakeOrganizerRecordDriver{
 		fakeOrganizerRemoteDriver: fakeOrganizerRemoteDriver{
-			filesByDir: map[string][]models.File{},
+			filesByDir: map[string][]vfs.File{},
 			listCalls:  map[string]int{},
 			listErr:    map[string]error{},
 		},
-		filesByPickCode: map[string]*models.File{},
+		filesByPickCode: map[string]*vfs.File{},
 		pickCodeErrors: map[string]error{
 			"pc-deleted": fmt.Errorf("file not found by pickcode"),
 		},
 	}
 	cache := newOrganizerPathCache(drv)
-	cache.cacheFile(stalePath, &models.File{ID: "unrelated-file", Name: "错误文件.mkv"})
+	cache.cacheFile(stalePath, &vfs.File{ID: "unrelated-file", Name: "错误文件.mkv"})
 	identityStore := &fakeOrganizerRecordIdentityStore{pickCodes: map[string]string{
 		stalePath: "pc-deleted",
 	}}

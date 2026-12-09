@@ -10,30 +10,30 @@ import (
 )
 
 type Store struct {
-	DB                 *gorm.DB
-	Files              *FileStore
-	RemoteFolders      *RemoteFolderCacheStore
-	RemoteFiles        *RemoteFileCacheStore
-	PathPickCodes      *PathPickCodeStore
-	EmbyPathCaches     *EmbyPathCacheStore
-	EmbyShadowEpisodes *EmbyShadowEpisodeStore
-	TransferLogs       *TransferLogStore
-	ShareTransfers     *ShareTransferSnapshotStore
-	OrganizerRecords   *OrganizerRecordStore
-	MediaPipelineJobs  *MediaPipelineJobStore
-	UploadRecords      *UploadRecordStore
-	SystemLogs         *SystemLogStore
-	StrmTaskRecords    *StrmTaskRecordStore
-	ApiRequestLogs     *ApiRequestLogStore
-	IPLocationCaches   *IPLocationCacheStore
-	EmbyUserAccounts   *EmbyUserAccountStore
+	DB                   *gorm.DB
+	Files                *FileStore
+	RemoteFolders        *RemoteFolderCacheStore
+	RemoteFiles          *RemoteFileCacheStore
+	PathPickCodes        *PathPickCodeStore
+	EmbyPathCaches       *EmbyPathCacheStore
+	EmbyShadowEpisodes   *EmbyShadowEpisodeStore
+	TransferLogs         *TransferLogStore
+	ShareTransfers       *ShareTransferSnapshotStore
+	OrganizerRecords     *OrganizerRecordStore
+	MediaPipelineJobs    *MediaPipelineJobStore
+	UploadRecords        *UploadRecordStore
+	SystemLogs           *SystemLogStore
+	StrmTaskRecords      *StrmTaskRecordStore
+	ApiRequestLogs       *ApiRequestLogStore
+	IPLocationCaches     *IPLocationCacheStore
+	EmbyUserAccounts     *EmbyUserAccountStore
 	EmbyUserGroups       *EmbyUserGroupStore
 	EmbyInvites          *EmbyInviteStore
 	PendingDeletions     *PendingDeletionStore
 	OrganizerCorrections *OrganizerCorrectionStore
-	logger             *zap.SugaredLogger
-	debug115Mode       atomic.Bool
-	systemLogHook      func(level, category, message string, metadata any)
+	logger               *zap.SugaredLogger
+	debug115Mode         atomic.Bool
+	systemLogHook        func(level, category, message string, metadata any)
 }
 
 func (s *Store) SetDebug115Mode(enabled bool) {
@@ -61,28 +61,28 @@ func InitStore(cfg Config, logger *zap.SugaredLogger) (*Store, error) {
 	}
 
 	s := &Store{
-		DB:                 db,
-		Files:              NewFileStore(),
-		RemoteFolders:      NewRemoteFolderCacheStore(),
-		RemoteFiles:        NewRemoteFileCacheStore(),
-		PathPickCodes:      NewPathPickCodeStore(),
-		EmbyPathCaches:     NewEmbyPathCacheStore(),
-		EmbyShadowEpisodes: NewEmbyShadowEpisodeStore(),
-		TransferLogs:       NewTransferLogStore(),
-		ShareTransfers:     NewShareTransferSnapshotStore(),
-		OrganizerRecords:   NewOrganizerRecordStore(),
-		MediaPipelineJobs:  NewMediaPipelineJobStore(),
-		UploadRecords:      NewUploadRecordStore(),
-		SystemLogs:         NewSystemLogStore(),
-		StrmTaskRecords:    NewStrmTaskRecordStore(),
-		ApiRequestLogs:     NewApiRequestLogStore(),
-		IPLocationCaches:   NewIPLocationCacheStore(),
-		EmbyUserAccounts:   NewEmbyUserAccountStore(),
+		DB:                   db,
+		Files:                NewFileStore(),
+		RemoteFolders:        NewRemoteFolderCacheStore(),
+		RemoteFiles:          NewRemoteFileCacheStore(),
+		PathPickCodes:        NewPathPickCodeStore(),
+		EmbyPathCaches:       NewEmbyPathCacheStore(),
+		EmbyShadowEpisodes:   NewEmbyShadowEpisodeStore(),
+		TransferLogs:         NewTransferLogStore(),
+		ShareTransfers:       NewShareTransferSnapshotStore(),
+		OrganizerRecords:     NewOrganizerRecordStore(),
+		MediaPipelineJobs:    NewMediaPipelineJobStore(),
+		UploadRecords:        NewUploadRecordStore(),
+		SystemLogs:           NewSystemLogStore(),
+		StrmTaskRecords:      NewStrmTaskRecordStore(),
+		ApiRequestLogs:       NewApiRequestLogStore(),
+		IPLocationCaches:     NewIPLocationCacheStore(),
+		EmbyUserAccounts:     NewEmbyUserAccountStore(),
 		EmbyUserGroups:       NewEmbyUserGroupStore(),
 		EmbyInvites:          NewEmbyInviteStore(),
 		PendingDeletions:     NewPendingDeletionStore(),
 		OrganizerCorrections: NewOrganizerCorrectionStore(),
-		logger:             logger,
+		logger:               logger,
 	}
 
 	globalStore = s

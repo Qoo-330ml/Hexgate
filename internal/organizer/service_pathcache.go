@@ -6,22 +6,22 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 type organizerPathCache struct {
 	drv         organizerRemoteDriver
-	filesByPath map[string]*models.File
+	filesByPath map[string]*vfs.File
 	dirIDs      map[string]string
 	listedDirs  map[string]bool
 	dirErrors   map[string]error
 }
 
 func newOrganizerPathCache(drv organizerRemoteDriver) *organizerPathCache {
-	root := &models.File{ID: "0", IsDirFlag: 1, Name: "/"}
+	root := &vfs.File{ID: "0", IsDirFlag: 1, Name: "/"}
 	cache := &organizerPathCache{
 		drv:         drv,
-		filesByPath: make(map[string]*models.File),
+		filesByPath: make(map[string]*vfs.File),
 		dirIDs:      make(map[string]string),
 		listedDirs:  make(map[string]bool),
 		dirErrors:   make(map[string]error),
@@ -30,14 +30,14 @@ func newOrganizerPathCache(drv organizerRemoteDriver) *organizerPathCache {
 	return cache
 }
 
-func (c *organizerPathCache) getFile(path string) *models.File {
+func (c *organizerPathCache) getFile(path string) *vfs.File {
 	if c == nil {
 		return nil
 	}
 	return c.filesByPath[cleanRemotePath(path)]
 }
 
-func (c *organizerPathCache) cacheFile(path string, file *models.File) {
+func (c *organizerPathCache) cacheFile(path string, file *vfs.File) {
 	if c == nil || file == nil {
 		return
 	}
@@ -50,7 +50,7 @@ func (c *organizerPathCache) cacheFile(path string, file *models.File) {
 	}
 }
 
-func (c *organizerPathCache) resolveFile(ctx context.Context, path string) (*models.File, error) {
+func (c *organizerPathCache) resolveFile(ctx context.Context, path string) (*vfs.File, error) {
 	clean := cleanRemotePath(path)
 	if file := c.getFile(clean); file != nil && file.ID != "" {
 		return file, nil
@@ -66,7 +66,7 @@ func (c *organizerPathCache) resolveFile(ctx context.Context, path string) (*mod
 	return file, nil
 }
 
-func (c *organizerPathCache) existingFile(ctx context.Context, path string) (*models.File, error) {
+func (c *organizerPathCache) existingFile(ctx context.Context, path string) (*vfs.File, error) {
 	clean := cleanRemotePath(path)
 	if file := c.getFile(clean); file != nil && file.ID != "" {
 		return file, nil
@@ -81,13 +81,13 @@ func (c *organizerPathCache) existingFile(ctx context.Context, path string) (*mo
 	return c.getFile(clean), nil
 }
 
-func (c *organizerPathCache) ensureDir(ctx context.Context, path string) (*models.File, error) {
+func (c *organizerPathCache) ensureDir(ctx context.Context, path string) (*vfs.File, error) {
 	clean := cleanRemotePath(path)
 	if clean == "" {
 		if root := c.getFile(""); root != nil {
 			return root, nil
 		}
-		return &models.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
+		return &vfs.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
 	}
 	if file := c.getFile(clean); file != nil && file.ID != "" {
 		if !file.IsDir() {
@@ -99,7 +99,7 @@ func (c *organizerPathCache) ensureDir(ctx context.Context, path string) (*model
 	parts := strings.Split(clean, "/")
 	currentPath := ""
 	parentID := "0"
-	var current *models.File
+	var current *vfs.File
 	for _, part := range parts {
 		nextPath := joinRemotePath(currentPath, part)
 		if existing := c.getFile(nextPath); existing != nil && existing.ID != "" {
@@ -137,7 +137,7 @@ func (c *organizerPathCache) ensureDir(ctx context.Context, path string) (*model
 	return current, nil
 }
 
-func (c *organizerPathCache) prepareTVRootMerge(ctx context.Context, sourceRoot, categoryPath string) (*models.File, []models.File, bool, error) {
+func (c *organizerPathCache) prepareTVRootMerge(ctx context.Context, sourceRoot, categoryPath string) (*vfs.File, []vfs.File, bool, error) {
 	targetPath := sourcePath(categoryPath, filepath.Base(cleanRemotePath(sourceRoot)))
 	if err := c.ensureListed(ctx, categoryPath); err != nil {
 		return nil, nil, false, err
@@ -215,7 +215,7 @@ func (c *organizerPathCache) ensureDirID(ctx context.Context, path string) (stri
 	return file.ID, nil
 }
 
-func (c *organizerPathCache) moveCachedPath(oldPath, newPath string, file *models.File) {
+func (c *organizerPathCache) moveCachedPath(oldPath, newPath string, file *vfs.File) {
 	if c == nil || file == nil {
 		return
 	}

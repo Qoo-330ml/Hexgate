@@ -4,13 +4,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 )
 
-func initCookieAutoDisable() {
-	driver115.SetCookieFailureHandler(disable115Cookie)
-}
+func initCookieAutoDisable() {}
 
 func disable115Cookie(accountName, reason string) {
 	accountName = strings.TrimSpace(accountName)

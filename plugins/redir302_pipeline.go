@@ -1,8 +1,6 @@
 package plugins
 
-import (
-	"context"
-)
+import "context"
 
 // playbackInfoDirectURLPipeline 表示与 Emby PlaybackInfo 请求并行进行的一次取链。
 // source 是投机取链依据；只有上游响应再次返回同一 source 时才允许使用结果。
@@ -30,12 +28,12 @@ func (r *Redir302) cachedPlaybackInfoSource(itemID string) string {
 	return ""
 }
 
-func (r *Redir302) startPlaybackInfoDirectURLPipeline(ctx context.Context, source string, selected *driverEntry, clientIP, userAgent string, personalGuest *guestEntry) *playbackInfoDirectURLPipeline {
+func (r *Redir302) startPlaybackInfoDirectURLPipeline(ctx context.Context, source string, selected *driverEntry, clientIP, embyUserID, userAgent string) *playbackInfoDirectURLPipeline {
 	pipelineCtx, cancel := context.WithCancel(ctx)
 	results := make(chan playbackInfoDirectURLResult, 1)
 	go func() {
 		directURL, fileName, trace := r.resolvePlaybackInfoDirectURL(
-			pipelineCtx, source, selected, clientIP, userAgent, personalGuest, false,
+			pipelineCtx, source, selected, clientIP, embyUserID, userAgent, false,
 		)
 		results <- playbackInfoDirectURLResult{url: directURL, fileName: fileName, trace: trace}
 	}()

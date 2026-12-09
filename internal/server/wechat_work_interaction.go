@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"strings"
@@ -9,10 +10,10 @@ import (
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/notification"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
+	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 )
 
 type wechatWorkInboundMessage struct {
@@ -157,9 +158,43 @@ func handleWeChatWorkSearchOrHelp(cfg *gcfg.Config, app gcfg.WeChatWorkAppNotifi
 	replyWeChatWork(app, user, "搜索结果："+query, strings.Join(lines, "\n"))
 }
 
+type budgetSnapshotView struct {
+	AccountName       string `json:"account_name"`
+	Date              string `json:"date"`
+	Used              int    `json:"used"`
+	DailyBudget       int    `json:"daily_budget"`
+	BackgroundLimit   int    `json:"background_limit"`
+	CooldownUntil     string `json:"cooldown_until,omitempty"`
+	RateLimitStrikes  int    `json:"rate_limit_strikes"`
+	BackgroundBlocked bool   `json:"background_blocked"`
+}
+
+func fetchPluginBudgetSnapshots(ctx context.Context, filter string) ([]budgetSnapshotView, error) {
+	client, err := pluginhost.Default().EnsureClient(ctx, "115")
+	if err != nil {
+		return nil, err
+	}
+	params := map[string]any{}
+	if strings.TrimSpace(filter) != "" {
+		params["account_name"] = strings.TrimSpace(filter)
+	}
+	resp, err := client.ExecutePluginAction(ctx, "budget_snapshots", params)
+	if err != nil {
+		return nil, err
+	}
+	raw, _ := json.Marshal(resp.Data["accounts"])
+	var snapshots []budgetSnapshotView
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &snapshots)
+	}
+	return snapshots, nil
+}
+
 func wechatWorkBudgets() string {
-	snapshots := driver115.ListAccountBudgetSnapshots()
-	if len(snapshots) == 0 {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	snapshots, err := fetchPluginBudgetSnapshots(ctx, "")
+	if err != nil || len(snapshots) == 0 {
 		return "暂无 115 账号调用记录。"
 	}
 	lines := make([]string, 0, len(snapshots))

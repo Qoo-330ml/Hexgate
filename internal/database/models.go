@@ -166,35 +166,35 @@ type ShareTransferOriginalName struct {
 func (ShareTransferOriginalName) TableName() string { return "share_transfer_original_names" }
 
 type OrganizerRecord struct {
-	ID             uint      `gorm:"primaryKey" json:"id"`
-	PipelineJobID  uint      `gorm:"index:idx_organizer_records_pipeline" json:"pipeline_job_id"`
-	TaskIndex      int       `gorm:"index:idx_organizer_records_task" json:"task_index"`
-	TaskName       string    `gorm:"size:128" json:"task_name"`
-	MediaType      string    `gorm:"index:idx_organizer_records_media_type;size:16" json:"media_type"`
-	Status         string    `gorm:"index:idx_organizer_records_status;size:32" json:"status"`
-	OriginalName   string    `gorm:"size:512" json:"original_name"`
-	OriginalPath   string    `gorm:"index:idx_organizer_records_original_path;size:1024" json:"original_path"`
-	CurrentPath    string    `gorm:"index:idx_organizer_records_current_path;size:1024" json:"current_path"`
-	RemoteFileID   string    `gorm:"size:32" json:"remote_file_id"`
-	PickCode       string    `gorm:"size:64" json:"pick_code"`
-	SHA1           string    `gorm:"size:64" json:"sha1"`
-	FileSize       int64     `json:"file_size"`
-	TargetName     string    `gorm:"size:512" json:"target_name"`
-	TargetPath     string    `gorm:"size:1024" json:"target_path"`
-	TMDBID         int       `gorm:"index:idx_organizer_records_tmdb_id" json:"tmdb_id"`
-	TMDBTitle      string    `gorm:"size:512" json:"tmdb_title"`
-	TMDBYear       int       `json:"tmdb_year"`
-	Season         int       `json:"season"`
-	Episode        int       `json:"episode"`
-	Quality        string    `gorm:"size:64" json:"quality"`
-	Source         string    `gorm:"size:64" json:"source"`
-	VideoCodec     string    `gorm:"size:64" json:"video_codec"`
-	Message        string    `gorm:"size:1024" json:"message"`
+	ID                 uint      `gorm:"primaryKey" json:"id"`
+	PipelineJobID      uint      `gorm:"index:idx_organizer_records_pipeline" json:"pipeline_job_id"`
+	TaskIndex          int       `gorm:"index:idx_organizer_records_task" json:"task_index"`
+	TaskName           string    `gorm:"size:128" json:"task_name"`
+	MediaType          string    `gorm:"index:idx_organizer_records_media_type;size:16" json:"media_type"`
+	Status             string    `gorm:"index:idx_organizer_records_status;size:32" json:"status"`
+	OriginalName       string    `gorm:"size:512" json:"original_name"`
+	OriginalPath       string    `gorm:"index:idx_organizer_records_original_path;size:1024" json:"original_path"`
+	CurrentPath        string    `gorm:"index:idx_organizer_records_current_path;size:1024" json:"current_path"`
+	RemoteFileID       string    `gorm:"size:32" json:"remote_file_id"`
+	PickCode           string    `gorm:"size:64" json:"pick_code"`
+	SHA1               string    `gorm:"size:64" json:"sha1"`
+	FileSize           int64     `json:"file_size"`
+	TargetName         string    `gorm:"size:512" json:"target_name"`
+	TargetPath         string    `gorm:"size:1024" json:"target_path"`
+	TMDBID             int       `gorm:"index:idx_organizer_records_tmdb_id" json:"tmdb_id"`
+	TMDBTitle          string    `gorm:"size:512" json:"tmdb_title"`
+	TMDBYear           int       `json:"tmdb_year"`
+	Season             int       `json:"season"`
+	Episode            int       `json:"episode"`
+	Quality            string    `gorm:"size:64" json:"quality"`
+	Source             string    `gorm:"size:64" json:"source"`
+	VideoCodec         string    `gorm:"size:64" json:"video_codec"`
+	Message            string    `gorm:"size:1024" json:"message"`
 	ManualOverride     bool      `gorm:"index:idx_organizer_records_manual" json:"manual_override"`
 	IdentityConfidence string    `gorm:"-" json:"identity_confidence,omitempty"`
 	ReviewReason       string    `gorm:"-" json:"review_reason,omitempty"`
 	CreatedAt          time.Time `gorm:"autoCreateTime;index:idx_organizer_records_created" json:"created_at"`
-	UpdatedAt      time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+	UpdatedAt          time.Time `gorm:"autoUpdateTime" json:"updated_at"`
 }
 
 func (OrganizerRecord) TableName() string { return "organizer_records" }

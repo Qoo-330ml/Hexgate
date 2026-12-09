@@ -11,9 +11,8 @@ import (
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
 	"github.com/Qoo-330ml/Hexgate/internal/httpx"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"github.com/Qoo-330ml/Hexgate/pkg/strmpath"
 	"golang.org/x/time/rate"
 )
@@ -22,12 +21,12 @@ const maxOutputNameBytes = strmpath.MaxOutputNameBytes
 const metadataDownloadQPS = 1
 
 type StrmDriver interface {
-	GetFileByPath(ctx context.Context, path string) (*models.File, error)
-	ListFiles(ctx context.Context, dirID string) ([]models.File, error)
+	GetFileByPath(ctx context.Context, path string) (*vfs.File, error)
+	ListFiles(ctx context.Context, dirID string) ([]vfs.File, error)
 }
 
 type DownloadInfoProvider interface {
-	DownloadInfo(ctx context.Context, pickCode string) (*models.DownloadInfo, error)
+	DownloadInfo(ctx context.Context, pickCode string) (*vfs.DownloadInfo, error)
 }
 
 type CDNClientProvider interface {
@@ -39,11 +38,11 @@ type DirTreeExporter interface {
 }
 
 type DirTreeEntryExporter interface {
-	ExportDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]models.File, error)
+	ExportDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]vfs.File, error)
 }
 
 type StrmDirTreeEntryExporter interface {
-	ExportStrmDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]models.File, error)
+	ExportStrmDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]vfs.File, error)
 }
 
 type MediaEntry struct {
@@ -486,7 +485,7 @@ func DownloadMetadataFiles(ctx context.Context, drv StrmDriver, stripPrefix int,
 			return
 		}
 		// STRM 元数据批量下载属于后台任务：显式标记为低优先级，避免与播放取链抢 115 限速队列。
-		info, err := downloader.DownloadInfo(driver115.WithBackgroundPriority(ctx), pickCode)
+		info, err := downloader.DownloadInfo(vfs.WithBackgroundPriority(ctx), pickCode)
 		if err != nil {
 			failed++
 			log("元数据获取下载链接失败: %s | %v", entry.Path, err)
@@ -507,7 +506,7 @@ func DownloadMetadataFiles(ctx context.Context, drv StrmDriver, stripPrefix int,
 
 type strmPathCache struct {
 	drv         StrmDriver
-	filesByPath map[string]*models.File
+	filesByPath map[string]*vfs.File
 	dirIDs      map[string]string
 	listedDirs  map[string]bool
 	dirErrors   map[string]error
@@ -516,12 +515,12 @@ type strmPathCache struct {
 func newStrmPathCache(drv StrmDriver) *strmPathCache {
 	cache := &strmPathCache{
 		drv:         drv,
-		filesByPath: make(map[string]*models.File),
+		filesByPath: make(map[string]*vfs.File),
 		dirIDs:      make(map[string]string),
 		listedDirs:  make(map[string]bool),
 		dirErrors:   make(map[string]error),
 	}
-	cache.cacheFile("", &models.File{ID: "0", IsDirFlag: 1, Name: "/"})
+	cache.cacheFile("", &vfs.File{ID: "0", IsDirFlag: 1, Name: "/"})
 	return cache
 }
 
@@ -559,7 +558,7 @@ func joinRemotePath(parent, name string) string {
 	return parent + "/" + name
 }
 
-func (c *strmPathCache) cacheFile(path string, file *models.File) {
+func (c *strmPathCache) cacheFile(path string, file *vfs.File) {
 	if c == nil || file == nil {
 		return
 	}
@@ -572,7 +571,7 @@ func (c *strmPathCache) cacheFile(path string, file *models.File) {
 	}
 }
 
-func (c *strmPathCache) resolveFile(ctx context.Context, path string) (*models.File, error) {
+func (c *strmPathCache) resolveFile(ctx context.Context, path string) (*vfs.File, error) {
 	clean := cleanRemotePath(path)
 	if file := c.filesByPath[clean]; file != nil && file.ID != "" {
 		return file, nil
@@ -636,7 +635,7 @@ func (c *strmPathCache) ensureDirID(ctx context.Context, path string) (string, e
 	return file.ID, nil
 }
 
-func downloadFile(ctx context.Context, client *http.Client, info *models.DownloadInfo, localPath string) error {
+func downloadFile(ctx context.Context, client *http.Client, info *vfs.DownloadInfo, localPath string) error {
 	req, err := http.NewRequestWithContext(ctx, "GET", info.URL, nil)
 	if err != nil {
 		return err
@@ -708,7 +707,7 @@ func GenerateForPath(ctx context.Context, drv StrmDriver, rootPath, outputDir st
 
 	if isCustomStorage {
 		log("使用 %s 网盘存储扫描目录树 (%s)...", task.StorageType, task.StorageName)
-		var treeFiles []models.File
+		var treeFiles []vfs.File
 		var err error
 		if entryExporter, ok := drv.(StrmDirTreeEntryExporter); ok {
 			treeFiles, err = entryExporter.ExportStrmDirTreeEntries(ctx, rootCID, cleanRoot, 5*time.Minute)
@@ -737,7 +736,7 @@ func GenerateForPath(ctx context.Context, drv StrmDriver, rootPath, outputDir st
 		}
 	} else if preferPickCode {
 		log("使用 115 常规同步 (CID: %s)...", rootCID)
-		var treeFiles []models.File
+		var treeFiles []vfs.File
 		var err error
 		if entryExporter, ok := drv.(StrmDirTreeEntryExporter); ok {
 			treeFiles, err = entryExporter.ExportStrmDirTreeEntries(ctx, rootCID, cleanRoot, 5*time.Minute)
@@ -841,4 +840,4 @@ func SavePickCodesToDB(allMedia []MediaEntry, log LogFunc) {
 	}
 }
 
-var _ = (*models.File)(nil)
+var _ = (*vfs.File)(nil)

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,10 +30,10 @@ func (s *stubDriver) StatByID(_ context.Context, id string) (*vfsplugin.Entry, e
 func (s *stubDriver) MakeDir(_ context.Context, parentRef, dirName string) (*vfsplugin.Entry, error) {
 	return &vfsplugin.Entry{ID: parentRef + "/" + dirName, Name: dirName, Path: parentRef + "/" + dirName, IsDir: true}, nil
 }
-func (s *stubDriver) Move(_ context.Context, _ string, _ ...string) error   { return nil }
-func (s *stubDriver) Copy(_ context.Context, _ string, _ ...string) error   { return nil }
-func (s *stubDriver) Rename(_ context.Context, _, _ string) error           { return nil }
-func (s *stubDriver) Delete(_ context.Context, _ ...string) error           { return nil }
+func (s *stubDriver) Move(_ context.Context, _ string, _ ...string) error { return nil }
+func (s *stubDriver) Copy(_ context.Context, _ string, _ ...string) error { return nil }
+func (s *stubDriver) Rename(_ context.Context, _, _ string) error         { return nil }
+func (s *stubDriver) Delete(_ context.Context, _ ...string) error         { return nil }
 func (s *stubDriver) ResolveStream(_ context.Context, ref, _ string) (*vfsplugin.StreamResolution, error) {
 	return &vfsplugin.StreamResolution{URL: "https://cdn.example.com" + ref, Mode: vfsplugin.StreamModeRedirect}, nil
 }
@@ -90,5 +91,106 @@ func TestRemoteVFSDriverAutoSyncsAndRecoversInstance(t *testing.T) {
 	}
 	if tr, ok := drv.CDNClient().Transport.(interface{}); !ok || tr == nil {
 		t.Fatal("expected non-nil CDNClient transport")
+	}
+
+	// Verify DiscoverPlugins and TestEphemeralInstance leave no residual probe instance.
+	descs := mgr.DiscoverPlugins(ctx)
+	if len(descs) == 0 || !descs[0].Running || descs[0].Manifest.ID != "webdav" {
+		t.Fatalf("unexpected DiscoverPlugins result: %+v", descs)
+	}
+	count, manifest, err := mgr.TestEphemeralInstance(ctx, vfsplugin.InstanceConfig{
+		Name:    "probe",
+		Type:    "webdav",
+		BaseURL: "https://dav.example.com/probe",
+	})
+	if err != nil || count != 1 || manifest.ID != "webdav" {
+		t.Fatalf("TestEphemeralInstance failed: count=%d manifest=%+v err=%v", count, manifest, err)
+	}
+	health, err := client.Health(ctx)
+	if err != nil || health.Instances != 1 {
+		t.Fatalf("expected residual probe instance to be cleaned up, health=%+v err=%v", health, err)
+	}
+}
+
+type slowStubDriver struct {
+	stubDriver
+	delay     time.Duration
+	active    *atomic.Int32
+	maxActive *atomic.Int32
+}
+
+func (s *slowStubDriver) List(ctx context.Context, dirRef string) ([]vfsplugin.Entry, error) {
+	cur := s.active.Add(1)
+	for {
+		prev := s.maxActive.Load()
+		if cur <= prev || s.maxActive.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer s.active.Add(-1)
+	time.Sleep(s.delay)
+	return s.stubDriver.List(ctx, dirRef)
+}
+
+type slowStubPlugin struct {
+	active    atomic.Int32
+	maxActive atomic.Int32
+}
+
+func (*slowStubPlugin) Manifest() vfsplugin.Manifest {
+	return vfsplugin.Manifest{ID: "slowdav", DisplayName: "SlowDAV", Version: "1.0.0", APIVersion: vfsplugin.APIVersion}
+}
+
+func (s *slowStubPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig) (vfsplugin.Instance, error) {
+	return &slowStubDriver{
+		stubDriver: stubDriver{name: cfg.Name},
+		delay:      25 * time.Millisecond,
+		active:     &s.active,
+		maxActive:  &s.maxActive,
+	}, nil
+}
+
+func TestRemoteVFSDriverEnforcesHostPolicyConcurrencyAndQPS(t *testing.T) {
+	sock := filepath.Join("/tmp", fmt.Sprintf("hg-ph-pol-%d.sock", time.Now().UnixNano()))
+	t.Cleanup(func() { _ = os.Remove(sock) })
+
+	plug := &slowStubPlugin{}
+	ln, srv, err := vfsplugin.StartUDS(sock, plug)
+	if err != nil {
+		t.Fatalf("StartUDS error: %v", err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	mgr := NewManager(Options{})
+	mgr.RegisterSocket("slowdav", sock)
+
+	drv, err := NewRemoteVFSDriverWithPolicy(mgr, vfsplugin.InstanceConfig{
+		Name: "slow-inst",
+		Type: "slowdav",
+	}, HostPolicy{
+		APIQPS:        25,
+		DownloadQPS:   20,
+		MaxConcurrent: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteVFSDriverWithPolicy error: %v", err)
+	}
+
+	ctx := context.Background()
+	errCh := make(chan error, 3)
+	for range 3 {
+		go func() {
+			_, listErr := drv.List(ctx, "/")
+			errCh <- listErr
+		}()
+	}
+	for range 3 {
+		if callErr := <-errCh; callErr != nil {
+			t.Fatalf("parallel List error: %v", callErr)
+		}
+	}
+	if plug.maxActive.Load() != 1 {
+		t.Fatalf("expected MaxConcurrent=1 to serialize calls, maxActive=%d", plug.maxActive.Load())
 	}
 }

@@ -15,7 +15,6 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 )
 
@@ -46,7 +45,6 @@ func TestOpenAPISpecAndMCPToolsFlow(t *testing.T) {
 	if err := store.CreatePendingDeletion(item); err != nil {
 		t.Fatal(err)
 	}
-	driver115.SetAccountDailyBudget("mcp-test-acct", 1000)
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()

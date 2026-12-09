@@ -57,29 +57,33 @@ export default function Open115Modal({ open, onClose, onTokenReady }: Open115Mod
       const ac = new AbortController()
       abortRef.current = ac
 
-      const res = await apiFetch("/api/115/open/qrcode/token", { signal: ac.signal })
+      const res = await apiFetch("/api/plugins/115/auth/open_qrcode/start", {
+        method: "POST",
+        body: JSON.stringify({ params: {} }),
+        signal: ac.signal,
+      })
       if (!res.ok) throw new Error("获取 115 开放平台二维码 token 失败")
       const json = await res.json()
-      if (!json.state) throw new Error(json.error || "115 开放平台 API 错误")
 
-      const { uid, qrcode, code_verifier } = json.data
-      sessionRef.current = { uid, codeVerifier: code_verifier || "" }
+      const { uid, qrcode, code_verifier } = (json.result || {}) as Record<string, string>
+      sessionRef.current = { uid: uid || json.session_id || "", codeVerifier: code_verifier || "" }
+      const qrPayload = qrcode || json.qrcode_url || ""
 
       let imgSrc = ""
-      if (qrcode) {
-        if (qrcode.startsWith("http://") || qrcode.startsWith("https://")) {
+      if (qrPayload) {
+        if (qrPayload.startsWith("http://") || qrPayload.startsWith("https://")) {
           try {
-            imgSrc = await QRCode.toDataURL(qrcode, { width: 300, margin: 2 })
+            imgSrc = await QRCode.toDataURL(qrPayload, { width: 300, margin: 2 })
           } catch {
-            imgSrc = qrcode
+            imgSrc = qrPayload
           }
-        } else if (qrcode.startsWith("data:")) {
-          imgSrc = qrcode
+        } else if (qrPayload.startsWith("data:")) {
+          imgSrc = qrPayload
         } else {
           try {
-            imgSrc = await QRCode.toDataURL(qrcode, { width: 300, margin: 2 })
+            imgSrc = await QRCode.toDataURL(qrPayload, { width: 300, margin: 2 })
           } catch {
-            imgSrc = "data:image/png;base64," + qrcode
+            imgSrc = "data:image/png;base64," + qrPayload
           }
         }
       }
@@ -100,33 +104,26 @@ export default function Open115Modal({ open, onClose, onTokenReady }: Open115Mod
         const ac = new AbortController()
         abortRef.current = ac
 
-        const { uid, codeVerifier } = sessionRef.current
-        const res = await apiFetch("/api/115/open/qrcode/status", {
-          method: "POST",
-          body: JSON.stringify({ uid, code_verifier: codeVerifier }),
-          signal: ac.signal,
-        })
+        const { uid } = sessionRef.current
+        const res = await apiFetch(
+          `/api/plugins/115/auth/open_qrcode/status?session_id=${encodeURIComponent(uid)}`,
+          { signal: ac.signal }
+        )
         if (!res.ok) throw new Error("请求状态失败")
         const json = await res.json()
 
-        if (!json.state) {
-          setStatus("error")
-          setErrorMsg(json.error || "115 开放平台 API 错误")
-          return
-        }
-
-        if (json.status === "success") {
+        if (json.status === "completed") {
           setStatus("success")
-          const { access_token, refresh_token, expires_in } = json.data
+          const { access_token, refresh_token, expires_in } = (json.result || {}) as Record<string, unknown>
           if (!access_token || !refresh_token) {
             setStatus("error")
             setErrorMsg("登录结果中无 Token 数据")
             return
           }
-          onTokenReady(access_token, refresh_token, expires_in)
+          onTokenReady(String(access_token), String(refresh_token), Number(expires_in || 0))
           onClose()
           return
-        } else if (json.status === "pending") {
+        } else if (json.status === "pending" || json.status === "scanned") {
           setStatus("waiting")
         } else {
           setStatus("error")

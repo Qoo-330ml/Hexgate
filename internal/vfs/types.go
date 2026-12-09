@@ -2,11 +2,11 @@ package vfs
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
@@ -100,6 +100,40 @@ type CDNClientProvider interface {
 	CDNClient() *http.Client
 }
 
+// ActionRunner executes plugin-defined custom actions through a VFS driver.
+type ActionRunner interface {
+	ExecuteAction(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error)
+}
+
+// RapidUploadRangeRequiredError indicates a storage plugin requires a byte-range SHA1 challenge.
+type RapidUploadRangeRequiredError struct {
+	SignKey   string
+	SignCheck string
+}
+
+func (e *RapidUploadRangeRequiredError) Error() string {
+	return fmt.Sprintf("rapid upload requires range signature: %s", e.SignCheck)
+}
+
+type backgroundPriorityCtxKey struct{}
+
+// WithBackgroundPriority marks a context as low-priority background work (such as STRM metadata or rapid transfer).
+func WithBackgroundPriority(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, backgroundPriorityCtxKey{}, true)
+}
+
+// IsBackgroundPriority reports whether ctx carries the low-priority background flag.
+func IsBackgroundPriority(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(backgroundPriorityCtxKey{}).(bool)
+	return v
+}
+
 // CleanPath normalizes a remote path to "/a/b" form, returning "/" for the root.
 func CleanPath(raw string) string {
 	return vfsplugin.CleanPath(raw)
@@ -118,84 +152,4 @@ func ParentPath(raw string) string {
 // ResolveRefAsPath converts either a path or root alias ("0", "") to a normalized slash path.
 func ResolveRefAsPath(ref string) string {
 	return vfsplugin.ResolveRefAsPath(ref)
-}
-
-// FromModelFile converts legacy 115 models.File into a VFS Entry.
-func FromModelFile(f *models.File) *Entry {
-	if f == nil {
-		return nil
-	}
-	return &Entry{
-		ID:         f.ID,
-		ParentID:   f.CID,
-		Name:       f.Name,
-		Path:       f.Path,
-		Size:       f.Size,
-		IsDir:      f.IsDir(),
-		ModTime:    f.ModTime,
-		CreateTime: f.CreateTime,
-		Hash:       f.Sha1,
-		Ref:        f.PickCode,
-		ThumbURL:   f.ThumbURL,
-	}
-}
-
-// ToModelFile adapts a VFS Entry back into models.File for compatibility with existing callers.
-func ToModelFile(e *Entry) *models.File {
-	if e == nil {
-		return nil
-	}
-	isDirFlag := 0
-	if e.IsDir {
-		isDirFlag = 1
-	}
-	return &models.File{
-		ID:         e.ID,
-		CID:        e.ParentID,
-		Name:       e.Name,
-		Path:       e.Path,
-		Size:       e.Size,
-		PickCode:   e.Ref,
-		Sha1:       e.Hash,
-		IsDirFlag:  isDirFlag,
-		ModTime:    e.ModTime,
-		CreateTime: e.CreateTime,
-		ThumbURL:   e.ThumbURL,
-	}
-}
-
-// ToModelFiles converts a slice of VFS entries to models.File slices.
-func ToModelFiles(entries []Entry) []models.File {
-	out := make([]models.File, 0, len(entries))
-	for i := range entries {
-		if converted := ToModelFile(&entries[i]); converted != nil {
-			out = append(out, *converted)
-		}
-	}
-	return out
-}
-
-// FromModelFiles converts models.File slices to VFS entries.
-func FromModelFiles(files []models.File) []Entry {
-	out := make([]Entry, 0, len(files))
-	for i := range files {
-		if converted := FromModelFile(&files[i]); converted != nil {
-			out = append(out, *converted)
-		}
-	}
-	return out
-}
-
-// ToModelDownloadInfo adapts StreamResolution to models.DownloadInfo.
-func ToModelDownloadInfo(res *StreamResolution) *models.DownloadInfo {
-	if res == nil {
-		return nil
-	}
-	return &models.DownloadInfo{
-		URL:      res.URL,
-		FileName: res.FileName,
-		FileSize: res.FileSize,
-		PickCode: res.Ref,
-		Header:   res.Header,
-	}
 }

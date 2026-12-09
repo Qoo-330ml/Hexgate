@@ -25,14 +25,13 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 			userID = cachedUserID
 		}
 	}
-	personalGuest := r.pickGuestForEmbyUser(userID)
 
-	// 已有媒体源提示时，让 115 取链与 Emby 生成 PlaybackInfo 并行。
+	// 已有媒体源提示时，让取链与 Emby 生成 PlaybackInfo 并行。
 	// 响应回来后必须再次比对 source，避免用户切换版本时误发旧链接。
 	var pipeline *playbackInfoDirectURLPipeline
 	if playbackRequest && r.PlaybackPreheat && requestedEmbyMediaSourceID(req) == "" {
 		if sourceHint := r.cachedPlaybackInfoSource(itemID); sourceHint != "" {
-			pipeline = r.startPlaybackInfoDirectURLPipeline(req.Context(), sourceHint, selected, clientIP, userAgent, personalGuest)
+			pipeline = r.startPlaybackInfoDirectURLPipeline(req.Context(), sourceHint, selected, clientIP, userID, userAgent)
 			defer pipeline.cancel()
 		}
 	}
@@ -70,7 +69,6 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 			r.rememberEmbySource(itemID, source115)
 			if userID != "" {
 				storeTimedString(&r.sourceUserCache, source115, userID, timedUserCacheTTL)
-				personalGuest = r.pickGuestForEmbyUser(userID)
 			}
 			if r.store != nil {
 				go r.store.SetEmbyPath(itemID, source115)
@@ -101,10 +99,8 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 			}
 			if !expiredNoticeRewritten {
 				if !playbackRequest {
-					// 元数据请求不需要 CDN 地址：立即返回，115 取链放到后台。
-					// 用户若马上点击，后续请求会复用同一 singleflight，不会重复取链。
 					if r.PlaybackPreheat {
-						r.prewarmEmbyRedirectURL(itemID, source115, selected, clientIP, userAgent, personalGuest)
+						r.prewarmEmbyRedirectURL(itemID, source115, selected, clientIP, userID, userAgent)
 					}
 				} else {
 					forceRefresh := r.shouldRefreshPlaybackInfoCDN(clientIP, source115, userAgent)
@@ -118,7 +114,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 						result := pipeline.wait(req.Context())
 						directURL, fileName, trace = result.url, result.fileName, result.trace
 					} else {
-						directURL, fileName, trace = r.resolvePlaybackInfoDirectURL(req.Context(), source115, selected, clientIP, userAgent, personalGuest, forceRefresh)
+						directURL, fileName, trace = r.resolvePlaybackInfoDirectURL(req.Context(), source115, selected, clientIP, userID, userAgent, forceRefresh)
 					}
 					if directURL != "" {
 						if rewritten, changed := rewritePlaybackInfoSTRMURLsToDirectURL(body, r.StandardSTRMHost, directURL); changed {
@@ -138,7 +134,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 								zap.Bool("pipelined", usedPipeline))
 						}
 					} else if r.PlaybackPreheat && !usedPipeline && trace != "storage_proxy" {
-						r.prewarmEmbyRedirectURL(itemID, source115, selected, clientIP, userAgent, personalGuest)
+						r.prewarmEmbyRedirectURL(itemID, source115, selected, clientIP, userID, userAgent)
 					}
 				}
 			}
@@ -188,17 +184,17 @@ func (r *Redir302) storeEmbySource(itemID, source115 string) {
 	}
 }
 
-func (r *Redir302) prewarmEmbyRedirectURL(itemID string, source115 string, selected *driverEntry, clientIP string, userAgent string, personalGuest *guestEntry) {
+func (r *Redir302) prewarmEmbyRedirectURL(itemID string, source115 string, selected *driverEntry, clientIP, embyUserID, userAgent string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		r.runPrewarmEmbyRedirectURL(ctx, itemID, source115, selected, clientIP, userAgent, personalGuest)
+		r.runPrewarmEmbyRedirectURL(ctx, itemID, source115, selected, clientIP, embyUserID, userAgent)
 	}()
 }
 
-func (r *Redir302) runPrewarmEmbyRedirectURL(ctx context.Context, itemID string, source115 string, selected *driverEntry, clientIP string, userAgent string, personalGuest *guestEntry) {
+func (r *Redir302) runPrewarmEmbyRedirectURL(ctx context.Context, itemID string, source115 string, selected *driverEntry, clientIP, embyUserID, userAgent string) {
 	if storageName, storagePath, ok := embyStorageFromCacheValue(source115); ok {
-		directURL, _, trace, storageType, resolvedName := r.resolveStoragePlaybackStream(ctx, storageName, storagePath, clientIP, userAgent)
+		directURL, _, trace, storageType, resolvedName := r.resolveStoragePlaybackStream(ctx, storageName, storagePath, clientIP, embyUserID, userAgent, false)
 		if trace == "storage_missing" || trace == "storage_resolve_failed" {
 			if r.logger != nil {
 				r.logger.Warn("prewarm Emby storage failed",
@@ -225,81 +221,41 @@ func (r *Redir302) runPrewarmEmbyRedirectURL(ctx context.Context, itemID string,
 		return
 	}
 
-	driverName := entryName(selected)
-	if r.shouldUseInstantTransfer() && selected != nil {
-		targetGuests := r.instantTransferTargetGuests(personalGuest)
-		if len(targetGuests) > 0 {
-			logCtx := dedupeInstantTransferLog(summaryInstantTransferLog(ctx))
-			r.logInstantTransferStepContext(logCtx, "开始预先准备播放链接", source115, driverName, "", fmt.Sprintf("item=%s", itemID))
-			if result, err := r.getRedirectUrlByInstantTransfer(
-				logCtx,
-				driverName,
-				targetGuests,
-				source115,
-				instantTransferFilename(source115),
-				userAgent,
-			); err == nil && result != nil && result.targetURL != "" {
-				r.logInstantTransferStepContext(logCtx, "预先准备完成", source115, driverName, result.accountName, fmt.Sprintf("item=%s", itemID))
-				r.logPlaybackEvent("Emby prepare", source115, clientIP, driverName, "instant_transfer", result.accountName)
-				r.logger.Info("prewarm Emby CDN",
-					zap.String("item_id", itemID),
-					zap.String("source", source115),
-					zap.String("trace", result.trace),
-					zap.String("driver_type", "instant_transfer"),
-					zap.String("target_account", result.accountName))
-				return
-			} else if err != nil {
-				r.logInstantTransferStepContext(logCtx, "预先准备失败，播放时再重试", source115, driverName, "", err.Error())
-				r.logger.Warn("prewarm Emby instant transfer failed, falling back",
-					zap.String("item_id", itemID),
-					zap.String("source", source115),
-					zap.Error(err))
-			}
-		}
-	}
-
-	var usedEntry *driverEntry
-	var targetURL, trace, driverType, accountName string
+	userKey := r.userKeyForEmbyUser(embyUserID)
+	var (
+		usedEntry                                 *driverEntry
+		targetURL, trace, driverType, accountName string
+	)
 	if pickCode, ok := embyPickCodeFromCacheValue(source115); ok {
-		usedEntry, targetURL, _, trace, _, driverType, accountName = r.redirectBy115PickCode(ctx, pickCode, selected, userAgent)
+		usedEntry, targetURL, _, trace, _, driverType, accountName = r.redirectBy115PickCode(ctx, pickCode, selected, clientIP, userKey, userAgent)
 	} else {
-		usedEntry, targetURL, _, trace, _, driverType, accountName = r.redirectBy115Path(ctx, source115, selected, clientIP, userAgent)
+		usedEntry, targetURL, _, trace, _, driverType, accountName = r.redirectBy115Path(ctx, source115, selected, clientIP, userKey, userAgent)
 	}
 	if targetURL == "" {
 		r.logger.Warn("prewarm Emby CDN failed", zap.String("item_id", itemID), zap.String("source", source115), zap.String("trace", trace))
 		return
 	}
-	driverName = entryName(usedEntry)
-	if driverName == "" {
-		driverName = entryName(selected)
-	}
+	driverName := firstNonEmptyString(entryName(usedEntry), entryName(selected), accountName)
 	r.logPlaybackEvent("Emby prepare", source115, clientIP, driverName, driverType, accountName)
 	r.logger.Info("prewarm Emby CDN", zap.String("item_id", itemID), zap.String("source", source115), zap.String("trace", trace), zap.String("driver_type", driverType))
 }
 
-func (r *Redir302) resolvePlaybackInfoDirectURL(ctx context.Context, source115 string, selected *driverEntry, clientIP string, userAgent string, preferredGuest *guestEntry, forceRefresh bool) (string, string, string) {
+func (r *Redir302) resolvePlaybackInfoDirectURL(ctx context.Context, source115 string, selected *driverEntry, clientIP, embyUserID, userAgent string, forceRefresh bool) (string, string, string) {
 	if storageName, storagePath, ok := embyStorageFromCacheValue(source115); ok {
-		directURL, fileName, trace, _, _ := r.resolveStoragePlaybackStream(ctx, storageName, storagePath, clientIP, userAgent)
+		directURL, fileName, trace, _, _ := r.resolveStoragePlaybackStream(ctx, storageName, storagePath, clientIP, embyUserID, userAgent, forceRefresh)
 		return directURL, fileName, trace
 	}
 	sourceKey := playbackSourceKey(source115)
-	if r.shouldUseInstantTransfer() && selected != nil {
-		targetGuests := r.instantTransferTargetGuests(preferredGuest)
-		if len(targetGuests) > 0 {
-			if result, err := r.getRedirectUrlByInstantTransfer(ctx, selected.name, targetGuests, source115, instantTransferFilename(source115), userAgent, forceRefresh); err == nil && result != nil && result.targetURL != "" {
-				if result.accountName != "" {
-					r.markPlaybackLease(result.accountName, sourceKey, clientIP, userAgent)
-				}
-				return result.targetURL, result.fileName, "instant_transfer"
-			}
-		}
-	}
-	var usedEntry *driverEntry
-	var targetURL, trace, fileName string
+	userKey := r.userKeyForEmbyUser(embyUserID)
+	var (
+		usedEntry                  *driverEntry
+		targetURL, trace, fileName string
+		accountName                string
+	)
 	if pickCode, ok := embyPickCodeFromCacheValue(source115); ok {
-		usedEntry, targetURL, _, trace, fileName, _, _ = r.redirectBy115PickCode(ctx, pickCode, selected, userAgent, forceRefresh)
+		usedEntry, targetURL, _, trace, fileName, _, accountName = r.redirectBy115PickCode(ctx, pickCode, selected, clientIP, userKey, userAgent, forceRefresh)
 	} else {
-		usedEntry, targetURL, _, trace, fileName, _, _ = r.redirectBy115Path(ctx, source115, selected, clientIP, userAgent, forceRefresh)
+		usedEntry, targetURL, _, trace, fileName, _, accountName = r.redirectBy115Path(ctx, source115, selected, clientIP, userKey, userAgent, forceRefresh)
 	}
 	if targetURL == "" {
 		return "", "", trace
@@ -308,13 +264,16 @@ func (r *Redir302) resolvePlaybackInfoDirectURL(ctx context.Context, source115 s
 	if dlEntry == nil {
 		dlEntry = selected
 	}
+	leaseAccount := firstNonEmptyString(accountName, entryName(dlEntry))
 	if dlEntry != nil && shouldThrottlePlaybackRedirect(r, dlEntry, trace, sourceKey, clientIP, userAgent) {
-		if err := dlEntry.downloadLimiter.Wait(ctx); err != nil {
-			return "", "", err.Error()
+		if dlEntry.downloadLimiter != nil {
+			if err := dlEntry.downloadLimiter.Wait(ctx); err != nil {
+				return "", "", err.Error()
+			}
 		}
-		r.markPlaybackLease(dlEntry.name, sourceKey, clientIP, userAgent)
-	} else if dlEntry != nil {
-		r.markPlaybackLease(dlEntry.name, sourceKey, clientIP, userAgent)
+	}
+	if leaseAccount != "" {
+		r.markPlaybackLease(leaseAccount, sourceKey, clientIP, userAgent)
 	}
 	return targetURL, fileName, trace
 }
@@ -358,8 +317,9 @@ func (r *Redir302) isEmbyUserExpired(userID string) bool {
 }
 
 func (r *Redir302) resolveExpiredNoticeURL(req *http.Request, selected *driverEntry) (string, string, string) {
-	if pickCode, err := r.ensureExpiredNoticePickCode(req.Context(), selected); err == nil {
-		_, targetURL, _, trace, fileName, _, _ := r.redirectBy115PickCode(req.Context(), pickCode, selected, normalizeUserAgent(req.UserAgent()))
+	if selected != nil || r.poolResolver != nil {
+		remotePath := strings.Trim(filepath.Clean(filepath.Join(expiredNoticeDir, expiredNoticeFileName)), "/")
+		_, targetURL, _, trace, fileName, _, _ := r.redirectBy115Path(req.Context(), remotePath, selected, r.requestClientIP(req), "", normalizeUserAgent(req.UserAgent()))
 		if targetURL != "" {
 			if fileName == "" {
 				fileName = expiredNoticeFileName
@@ -375,30 +335,6 @@ func (r *Redir302) resolveExpiredNoticeURL(req *http.Request, selected *driverEn
 		}
 	}
 	return scheme + "://" + req.Host + expiredNoticePath, expiredNoticeFileName, "expired_notice:local"
-}
-
-func (r *Redir302) ensureExpiredNoticePickCode(ctx context.Context, selected *driverEntry) (string, error) {
-	if selected == nil || selected.dualDriver == nil || selected.dualDriver.CookieDriver() == nil {
-		return "", fmt.Errorf("管理员 115 Cookie 不可用")
-	}
-	if r.expiredNoticePickCode != "" {
-		return r.expiredNoticePickCode, nil
-	}
-
-	r.expiredNoticeMu.Lock()
-	defer r.expiredNoticeMu.Unlock()
-	if r.expiredNoticePickCode != "" {
-		return r.expiredNoticePickCode, nil
-	}
-
-	driver := selected.dualDriver.CookieDriver()
-	remotePath := clean115Path(filepath.Join(expiredNoticeDir, expiredNoticeFileName))
-	if file, err := driver.GetFileByPath(ctx, remotePath); err == nil && file != nil && strings.TrimSpace(file.PickCode) != "" {
-		r.expiredNoticePickCode = strings.TrimSpace(file.PickCode)
-		return r.expiredNoticePickCode, nil
-	}
-
-	return "", fmt.Errorf("115 未找到过期提示视频")
 }
 
 func extractPlaybackInfo115Path(body []byte, standardHost string) string {
@@ -698,7 +634,7 @@ func (r *Redir302) lookupEmbyItem115Path(ctx context.Context, itemID string) str
 	if r.store != nil {
 		go r.store.SetEmbyPath(itemID, source115)
 	}
-	debugLogf("[redir302] %s Emby item %s -> 115 source=%s\n", time.Now().Format("15:04:05"), itemID, source115)
+	debugLogf("[redir302] %s Emby item %s -> source=%s\n", time.Now().Format("15:04:05"), itemID, source115)
 	return source115
 }
 

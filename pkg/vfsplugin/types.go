@@ -46,6 +46,7 @@ const (
 	CapShareTransfer   Capability = "share_transfer"
 	CapOfflineDownload Capability = "offline_download"
 	CapPlaybackLease   Capability = "playback_lease"
+	CapPickCodeLookup  Capability = "pickcode_lookup"
 )
 
 // ErrorCode classifies structured RPC errors across plugin boundaries.
@@ -63,9 +64,10 @@ const (
 
 // PluginError is a structured error returned over plugin RPC calls.
 type PluginError struct {
-	Code       ErrorCode `json:"code"`
-	Message    string    `json:"message"`
-	HTTPStatus int       `json:"-"`
+	Code       ErrorCode      `json:"code"`
+	Message    string         `json:"message"`
+	Details    map[string]any `json:"details,omitempty"`
+	HTTPStatus int            `json:"-"`
 }
 
 func (e *PluginError) Error() string {
@@ -123,6 +125,14 @@ type AuthFlowSpec struct {
 	Kind  string `json:"kind"` // "qrcode" | "oauth" | "form"
 }
 
+// HostPolicyDefaults suggests host-enforced rate-limiting defaults for instances of this plugin.
+// Hexgate core owns and enforces QPS, concurrency limits, and Emby user routing uniformly.
+type HostPolicyDefaults struct {
+	APIQPS        float64 `json:"api_qps,omitempty"`
+	DownloadQPS   float64 `json:"download_qps,omitempty"`
+	MaxConcurrent int     `json:"max_concurrent,omitempty"`
+}
+
 // ActionSpec describes a custom action supported by a plugin instance.
 type ActionSpec struct {
 	ID          string     `json:"id"`
@@ -131,16 +141,54 @@ type ActionSpec struct {
 	InputSchema SchemaForm `json:"input_schema,omitempty"`
 }
 
+// AuthStartRequest passes optional inputs when starting an interactive plugin auth flow.
+type AuthStartRequest struct {
+	Params map[string]any `json:"params,omitempty"`
+}
+
+// AuthStartResponse describes an initialized auth session (QR image/URL, OAuth URL, etc.).
+type AuthStartResponse struct {
+	SessionID string         `json:"session_id"`
+	Status    string         `json:"status"` // "pending" | "completed" | "failed"
+	QRCodeURL string         `json:"qrcode_url,omitempty"`
+	QRCodePNG string         `json:"qrcode_png,omitempty"`
+	AuthURL   string         `json:"auth_url,omitempty"`
+	Message   string         `json:"message,omitempty"`
+	Result    map[string]any `json:"result,omitempty"`
+}
+
+// AuthStatusResponse reports polling state for an active auth flow session.
+type AuthStatusResponse struct {
+	SessionID string         `json:"session_id"`
+	Status    string         `json:"status"` // "pending" | "scanned" | "completed" | "expired" | "failed"
+	Message   string         `json:"message,omitempty"`
+	Result    map[string]any `json:"result,omitempty"`
+}
+
+// ActionRequest invokes a manifest-declared action on an instance.
+type ActionRequest struct {
+	Params map[string]any `json:"params,omitempty"`
+}
+
+// ActionResponse returns a structured result (or async task ID) from a plugin action.
+type ActionResponse struct {
+	OK      bool           `json:"ok"`
+	Message string         `json:"message,omitempty"`
+	TaskID  string         `json:"task_id,omitempty"`
+	Data    map[string]any `json:"data,omitempty"`
+}
+
 // Manifest self-describes a driver plugin binary.
 type Manifest struct {
-	ID           string         `json:"id"`
-	DisplayName  string         `json:"display_name"`
-	Version      string         `json:"version"`
-	APIVersion   string         `json:"api_version"`
-	Capabilities []Capability   `json:"capabilities"`
-	ConfigSchema SchemaForm     `json:"config_schema,omitempty"`
-	AuthFlows    []AuthFlowSpec `json:"auth_flows,omitempty"`
-	Actions      []ActionSpec   `json:"actions,omitempty"`
+	ID            string              `json:"id"`
+	DisplayName   string              `json:"display_name"`
+	Version       string              `json:"version"`
+	APIVersion    string              `json:"api_version"`
+	Capabilities  []Capability        `json:"capabilities"`
+	ConfigSchema  SchemaForm          `json:"config_schema,omitempty"`
+	DefaultPolicy *HostPolicyDefaults `json:"default_policy,omitempty"`
+	AuthFlows     []AuthFlowSpec      `json:"auth_flows,omitempty"`
+	Actions       []ActionSpec        `json:"actions,omitempty"`
 }
 
 // InstanceConfig contains normalized connection settings pushed from Hexgate core.
@@ -176,17 +224,79 @@ type Entry struct {
 
 // StreamResolution describes a resolved playback URL and delivery mode.
 type StreamResolution struct {
-	URL         string      `json:"url"`
-	FileName    string      `json:"file_name,omitempty"`
-	FileSize    int64       `json:"file_size,omitempty"`
-	Ref         string      `json:"ref,omitempty"`
-	Header      http.Header `json:"header,omitempty"`
-	Mode        StreamMode  `json:"mode"`
-	InsecureTLS bool        `json:"insecure_tls,omitempty"`
-	CacheTTLSec int         `json:"cache_ttl_sec,omitempty"`
-	LeaseID     string      `json:"lease_id,omitempty"`
-	Account     string      `json:"account,omitempty"`
-	Trace       string      `json:"trace,omitempty"`
+	URL               string      `json:"url"`
+	FileName          string      `json:"file_name,omitempty"`
+	FileSize          int64       `json:"file_size,omitempty"`
+	Ref               string      `json:"ref,omitempty"`
+	Header            http.Header `json:"header,omitempty"`
+	Mode              StreamMode  `json:"mode"`
+	InsecureTLS       bool        `json:"insecure_tls,omitempty"`
+	CacheTTLSec       int         `json:"cache_ttl_sec,omitempty"`
+	LeaseID           string      `json:"lease_id,omitempty"`
+	Account           string      `json:"account,omitempty"`
+	DriverType        string      `json:"driver_type,omitempty"`
+	CacheHit          bool        `json:"cache_hit,omitempty"`
+	Trace             string      `json:"trace,omitempty"`
+	DisabledInstances []string    `json:"disabled_instances,omitempty"`
+}
+
+// StreamRequest provides anonymous playback context for resolving direct or proxied streams.
+// Plugins never inspect Emby user identities; Hexgate core passes only an opaque UserKey
+// when protocol-internal per-user routing is configured.
+type StreamRequest struct {
+	InstanceID   string `json:"instance_id,omitempty"`
+	Ref          string `json:"ref"`
+	PickCode     string `json:"pick_code,omitempty"`
+	UserAgent    string `json:"user_agent,omitempty"`
+	ClientIP     string `json:"client_ip,omitempty"`
+	UserKey      string `json:"user_key,omitempty"`
+	ForceRefresh bool   `json:"force_refresh,omitempty"`
+}
+
+// StreamPoolConfig synchronizes pool-wide playback settings and instances from Hexgate core.
+type StreamPoolConfig struct {
+	Instances          []InstanceConfig  `json:"instances,omitempty"`
+	CacheTTLSec        int               `json:"cache_ttl_sec,omitempty"`
+	StickyTTLSec       int               `json:"sticky_ttl_sec,omitempty"`
+	TransferMode       string            `json:"transfer_mode,omitempty"`
+	InstantTransferDir string            `json:"instant_transfer_dir,omitempty"`
+	CoPlayCopy         bool              `json:"coplay_copy,omitempty"`
+	CoPlayCopyDir      string            `json:"coplay_copy_dir,omitempty"`
+	CoPlaySessionTTL   int               `json:"coplay_session_ttl,omitempty"`
+	UserKeyMap         map[string]string `json:"user_key_map,omitempty"`
+	SeedPickCodes      map[string]string `json:"seed_pick_codes,omitempty"`
+	Extra              map[string]any    `json:"extra,omitempty"`
+}
+
+// StreamInvalidateRequest invalidates cached stream links inside a plugin.
+type StreamInvalidateRequest struct {
+	InstanceID  string `json:"instance_id,omitempty"`
+	Ref         string `json:"ref,omitempty"`
+	PickCode    string `json:"pick_code,omitempty"`
+	AccountName string `json:"account_name,omitempty"`
+	All         bool   `json:"all,omitempty"`
+}
+
+// StreamInvalidateResponse reports how many cached stream links were invalidated.
+type StreamInvalidateResponse struct {
+	Removed int    `json:"removed"`
+	Status  string `json:"status"`
+}
+
+// StreamLeaseRequest refreshes or registers an active playback lease for pool routing.
+type StreamLeaseRequest struct {
+	Account   string `json:"account,omitempty"`
+	SourceKey string `json:"source_key"`
+	ClientIP  string `json:"client_ip,omitempty"`
+	UserAgent string `json:"user_agent,omitempty"`
+	TTLSec    int    `json:"ttl_sec,omitempty"`
+}
+
+// StreamLeaseResponse reports playback lease registration state.
+type StreamLeaseResponse struct {
+	OK        bool   `json:"ok"`
+	ExpiresAt int64  `json:"expires_at,omitempty"`
+	Account   string `json:"account,omitempty"`
 }
 
 // SpaceInfo reports storage capacity statistics.
@@ -235,11 +345,7 @@ type searchRequest struct {
 	DirRef  string `json:"dir_ref"`
 }
 
-type resolveStreamRequest struct {
-	Ref       string `json:"ref"`
-	UserAgent string `json:"user_agent,omitempty"`
-	ClientIP  string `json:"client_ip,omitempty"`
-}
+type resolveStreamRequest = StreamRequest
 
 type exportTreeRequest struct {
 	DirRef    string `json:"dir_ref"`

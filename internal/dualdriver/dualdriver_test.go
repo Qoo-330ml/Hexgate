@@ -8,20 +8,48 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
-func TestLastDownloadDriverTypeIsCookieWhenOnlyCookieDriver(t *testing.T) {
-	d := NewDualDriver(&driver115.Driver115{})
-	if got := d.LastDownloadDriverType(); got != "cookie" {
-		t.Fatalf("只有 cookie 驱动时应恒为 cookie, got %q", got)
+type stubVFSDriver struct {
+	kind       vfs.Kind
+	name       string
+	driverType string
+}
+
+func (s *stubVFSDriver) Kind() vfs.Kind                                    { return s.kind }
+func (s *stubVFSDriver) AccountName() string                               { return s.name }
+func (s *stubVFSDriver) LoginCheck(context.Context) error                  { return nil }
+func (s *stubVFSDriver) List(context.Context, string) ([]vfs.Entry, error) { return nil, nil }
+func (s *stubVFSDriver) StatByPath(context.Context, string) (*vfs.Entry, error) {
+	return nil, nil
+}
+func (s *stubVFSDriver) StatByID(context.Context, string) (*vfs.Entry, error) { return nil, nil }
+func (s *stubVFSDriver) MakeDir(context.Context, string, string) (*vfs.Entry, error) {
+	return nil, nil
+}
+func (s *stubVFSDriver) Move(context.Context, string, ...string) error { return nil }
+func (s *stubVFSDriver) Copy(context.Context, string, ...string) error { return nil }
+func (s *stubVFSDriver) Rename(context.Context, string, string) error  { return nil }
+func (s *stubVFSDriver) Delete(context.Context, ...string) error       { return nil }
+func (s *stubVFSDriver) ResolveStream(context.Context, string, string) (*vfs.StreamResolution, error) {
+	return nil, nil
+}
+func (s *stubVFSDriver) LastDownloadDriverType() string { return s.driverType }
+
+func TestLastDownloadDriverTypeForKind115Plugin(t *testing.T) {
+	d := NewVFSDriver(&stubVFSDriver{kind: vfs.Kind115, name: "acc", driverType: "115"})
+	if got := d.LastDownloadDriverType(); got != "115" {
+		t.Fatalf("115 插件驱动类型应为 115, got %q", got)
+	}
+	if !d.HasCookie() || !d.SupportsRapidUpload() {
+		t.Fatalf("Kind115 插件应启用 115 能力")
 	}
 }
 
 func TestLastDownloadDriverTypeConcurrentReads(t *testing.T) {
-	d := NewDualDriver(&driver115.Driver115{})
+	d := NewVFSDriver(&stubVFSDriver{kind: vfs.Kind115, name: "acc"})
 
 	var wg sync.WaitGroup
 	for i := 0; i < 32; i++ {
@@ -29,8 +57,8 @@ func TestLastDownloadDriverTypeConcurrentReads(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 200; j++ {
-				if got := d.LastDownloadDriverType(); got != "cookie" {
-					t.Errorf("并发读取应恒为 cookie, got %q", got)
+				if got := d.LastDownloadDriverType(); got != "115" {
+					t.Errorf("并发读取应恒为 115, got %q", got)
 					return
 				}
 			}
@@ -40,15 +68,15 @@ func TestLastDownloadDriverTypeConcurrentReads(t *testing.T) {
 }
 
 func TestLastDownloadDriverTypeWithoutDriver(t *testing.T) {
-	d := NewDualDriver(nil)
+	d := NewVFSDriver(nil)
 	if got := d.LastDownloadDriverType(); got != "" {
 		t.Fatalf("无驱动时应返回空字符串, got %q", got)
 	}
 	if _, err := d.DownloadInfoWithUA(context.Background(), "pick", "ua"); err == nil {
-		t.Fatal("无 cookie 驱动时取链应返回错误")
+		t.Fatal("无驱动时取链应返回错误")
 	}
 	if _, err := d.GetDownloadURLWithUA(context.Background(), "pick", "ua"); err == nil {
-		t.Fatal("无 cookie 驱动时获取链接应返回错误")
+		t.Fatal("无驱动时获取链接应返回错误")
 	}
 	if d.LastDownloadDriverType() != "" {
 		t.Fatal("失败的取链不应改变驱动类型")
@@ -56,15 +84,12 @@ func TestLastDownloadDriverTypeWithoutDriver(t *testing.T) {
 }
 
 func TestHasOpenIsAlwaysFalse(t *testing.T) {
-	d := NewDualDriver(&driver115.Driver115{})
+	d := NewVFSDriver(&stubVFSDriver{kind: vfs.Kind115})
 	if d.HasOpen() {
-		t.Fatal("当前实现不支持 open 驱动")
+		t.Fatal("当前实现已统一插件化")
 	}
 	if !d.HasCookie() {
-		t.Fatal("应识别出 cookie 驱动")
-	}
-	if d.LastDownloadDriverType() != "cookie" {
-		t.Fatal("取链来源应恒为 cookie")
+		t.Fatal("Kind115 应报告 115 插件能力")
 	}
 }
 

@@ -1,7 +1,6 @@
 package plugins
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -79,34 +78,6 @@ func (r *Redir302) shouldLogPlaybackEvent(stage, source, clientIP string, now ti
 	r.playbackLogCache.Range(func(k, v any) bool {
 		if last, ok := v.(time.Time); ok && now.Sub(last) > playbackLogDedupeTTL*2 {
 			r.playbackLogCache.Delete(k)
-		}
-		return true
-	})
-	return true
-}
-
-func (r *Redir302) shouldLogInstantTransferStep(ctx context.Context, step, source, sourceAccount string) bool {
-	if !instantTransferLogDedupeEnabled(ctx) {
-		return true
-	}
-	now := time.Now()
-	key := strings.Join([]string{
-		strings.TrimSpace(step),
-		strings.TrimSpace(source),
-		strings.TrimSpace(sourceAccount),
-	}, "\x00")
-	if key == "\x00\x00" {
-		return true
-	}
-	if lastRaw, ok := r.instantLogCache.Load(key); ok {
-		if last, ok := lastRaw.(time.Time); ok && now.Sub(last) < playbackLogDedupeTTL {
-			return false
-		}
-	}
-	r.instantLogCache.Store(key, now)
-	r.instantLogCache.Range(func(k, v any) bool {
-		if last, ok := v.(time.Time); ok && now.Sub(last) > playbackLogDedupeTTL*2 {
-			r.instantLogCache.Delete(k)
 		}
 		return true
 	})

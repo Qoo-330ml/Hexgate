@@ -11,14 +11,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
-	sdkdriver "github.com/Qoo-330ml/Hexgate/internal/driver115/sdk"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 type fakeRapidDriver struct {
-	file         *models.File
-	dir          *models.File
-	children     []models.File
+	file         *vfs.File
+	dir          *vfs.File
+	children     []vfs.File
 	rapidCalls   int
 	rangeKey     string
 	rangeValue   string
@@ -32,7 +31,7 @@ func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return fn(req)
 }
 
-func (f *fakeRapidDriver) GetFileInfo(context.Context, string) (*models.File, error) {
+func (f *fakeRapidDriver) GetFileInfo(context.Context, string) (*vfs.File, error) {
 	if f.file == nil {
 		return nil, fmt.Errorf("missing file")
 	}
@@ -40,7 +39,7 @@ func (f *fakeRapidDriver) GetFileInfo(context.Context, string) (*models.File, er
 	return &cp, nil
 }
 
-func (f *fakeRapidDriver) GetFileByPathFresh(context.Context, string) (*models.File, error) {
+func (f *fakeRapidDriver) GetFileByPathFresh(context.Context, string) (*vfs.File, error) {
 	if f.dir == nil {
 		return nil, fmt.Errorf("missing dir")
 	}
@@ -48,22 +47,22 @@ func (f *fakeRapidDriver) GetFileByPathFresh(context.Context, string) (*models.F
 	return &cp, nil
 }
 
-func (f *fakeRapidDriver) ListFiles(context.Context, string) ([]models.File, error) {
-	return append([]models.File(nil), f.children...), nil
+func (f *fakeRapidDriver) ListFiles(context.Context, string) ([]vfs.File, error) {
+	return append([]vfs.File(nil), f.children...), nil
 }
 
-func (f *fakeRapidDriver) RapidUploadBySHA1(_ context.Context, _ string, name string, size int64, sha string, key string, value string) (*models.File, error) {
+func (f *fakeRapidDriver) RapidUploadBySHA1(_ context.Context, _ string, name string, size int64, sha string, key string, value string) (*vfs.File, error) {
 	f.rapidCalls++
 	f.rangeKey = key
 	f.rangeValue = value
 	if f.requireRange && key == "" {
-		return nil, &sdkdriver.RapidUploadRangeRequiredError{SignKey: "key", SignCheck: "2-5"}
+		return nil, &vfs.RapidUploadRangeRequiredError{SignKey: "key", SignCheck: "2-5"}
 	}
-	return &models.File{Name: name, Size: size, Sha1: sha, PickCode: "created"}, nil
+	return &vfs.File{Name: name, Size: size, Sha1: sha, PickCode: "created"}, nil
 }
 
-func (f *fakeRapidDriver) DownloadInfoWithUA(context.Context, string, string) (*models.DownloadInfo, error) {
-	return &models.DownloadInfo{URL: f.downloadURL}, nil
+func (f *fakeRapidDriver) DownloadInfoWithUA(context.Context, string, string) (*vfs.DownloadInfo, error) {
+	return &vfs.DownloadInfo{URL: f.downloadURL}, nil
 }
 
 func TestRapidTransferUsesRangeSHA1WhenRequired(t *testing.T) {
@@ -80,10 +79,10 @@ func TestRapidTransferUsesRangeSHA1WhenRequired(t *testing.T) {
 	})}
 
 	source := &fakeRapidDriver{
-		file:        &models.File{ID: "source", Name: "movie.mkv", Size: 10, Sha1: "ABC", PickCode: "pc"},
+		file:        &vfs.File{ID: "source", Name: "movie.mkv", Size: 10, Sha1: "ABC", PickCode: "pc"},
 		downloadURL: "https://cdn.example.test/file",
 	}
-	target := &fakeRapidDriver{dir: &models.File{ID: "target", IsDirFlag: 1}, requireRange: true}
+	target := &fakeRapidDriver{dir: &vfs.File{ID: "target", IsDirFlag: 1}, requireRange: true}
 
 	result, err := RapidTransfer(context.Background(), source, target, "source", "", client)
 	if err != nil {
@@ -100,10 +99,10 @@ func TestRapidTransferUsesRangeSHA1WhenRequired(t *testing.T) {
 }
 
 func TestRapidTransferReusesMatchingTargetFile(t *testing.T) {
-	source := &fakeRapidDriver{file: &models.File{ID: "source", Name: "movie.mkv", Size: 10, Sha1: "ABC", PickCode: "pc"}}
+	source := &fakeRapidDriver{file: &vfs.File{ID: "source", Name: "movie.mkv", Size: 10, Sha1: "ABC", PickCode: "pc"}}
 	target := &fakeRapidDriver{
-		dir:      &models.File{ID: "target", IsDirFlag: 1},
-		children: []models.File{{ID: "existing", Name: "movie.mkv", Size: 10, Sha1: "abc"}},
+		dir:      &vfs.File{ID: "target", IsDirFlag: 1},
+		children: []vfs.File{{ID: "existing", Name: "movie.mkv", Size: 10, Sha1: "abc"}},
 	}
 
 	result, err := RapidTransfer(context.Background(), source, target, "source", "", nil)
@@ -116,8 +115,8 @@ func TestRapidTransferReusesMatchingTargetFile(t *testing.T) {
 }
 
 func TestRapidTransferDoesNotRequirePickCodeWithoutRangeChallenge(t *testing.T) {
-	source := &fakeRapidDriver{file: &models.File{ID: "source", Name: "movie.mkv", Size: 10, Sha1: "ABC"}}
-	target := &fakeRapidDriver{dir: &models.File{ID: "target", IsDirFlag: 1}}
+	source := &fakeRapidDriver{file: &vfs.File{ID: "source", Name: "movie.mkv", Size: 10, Sha1: "ABC"}}
+	target := &fakeRapidDriver{dir: &vfs.File{ID: "target", IsDirFlag: 1}}
 
 	result, err := RapidTransfer(context.Background(), source, target, "source", "", nil)
 	if err != nil {
@@ -129,8 +128,8 @@ func TestRapidTransferDoesNotRequirePickCodeWithoutRangeChallenge(t *testing.T) 
 }
 
 func TestRapidTransferRequiresPickCodeForRangeChallenge(t *testing.T) {
-	source := &fakeRapidDriver{file: &models.File{ID: "source", Name: "movie.mkv", Size: 10, Sha1: "ABC"}}
-	target := &fakeRapidDriver{dir: &models.File{ID: "target", IsDirFlag: 1}, requireRange: true}
+	source := &fakeRapidDriver{file: &vfs.File{ID: "source", Name: "movie.mkv", Size: 10, Sha1: "ABC"}}
+	target := &fakeRapidDriver{dir: &vfs.File{ID: "target", IsDirFlag: 1}, requireRange: true}
 
 	_, err := RapidTransfer(context.Background(), source, target, "source", "", nil)
 	if err == nil || !strings.Contains(err.Error(), "缺少 PickCode") {
@@ -164,8 +163,8 @@ func TestRangeSHA1FallsBackToSharedClient(t *testing.T) {
 	if gotRange != "bytes=2-5" {
 		t.Fatalf("Range header = %q, want %q", gotRange, "bytes=2-5")
 	}
-	if gotUA != sdkdriver.UA115Disk {
-		t.Fatalf("User-Agent = %q, want %q", gotUA, sdkdriver.UA115Disk)
+	if gotUA != ua115Disk {
+		t.Fatalf("User-Agent = %q, want %q", gotUA, ua115Disk)
 	}
 	if gotReferer != "https://115.com/" {
 		t.Fatalf("Referer = %q, want %q", gotReferer, "https://115.com/")

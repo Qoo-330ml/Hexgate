@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -21,8 +21,8 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 type fakeStrmDriver struct {
-	files          map[string][]models.File
-	filesByPath    map[string]models.File
+	files          map[string][]vfs.File
+	filesByPath    map[string]vfs.File
 	listCalls      map[string]int
 	listErrors     map[string]error
 	downloadURL    string
@@ -30,7 +30,7 @@ type fakeStrmDriver struct {
 	getByPathCalls int
 }
 
-func (f *fakeStrmDriver) GetFileByPath(ctx context.Context, path string) (*models.File, error) {
+func (f *fakeStrmDriver) GetFileByPath(ctx context.Context, path string) (*vfs.File, error) {
 	f.getByPathCalls++
 	if file, ok := f.filesByPath[path]; ok {
 		return &file, nil
@@ -38,7 +38,7 @@ func (f *fakeStrmDriver) GetFileByPath(ctx context.Context, path string) (*model
 	return nil, fmt.Errorf("unexpected GetFileByPath call: %s", path)
 }
 
-func (f *fakeStrmDriver) ListFiles(ctx context.Context, dirID string) ([]models.File, error) {
+func (f *fakeStrmDriver) ListFiles(ctx context.Context, dirID string) ([]vfs.File, error) {
 	if f.listCalls == nil {
 		f.listCalls = make(map[string]int)
 	}
@@ -49,16 +49,16 @@ func (f *fakeStrmDriver) ListFiles(ctx context.Context, dirID string) ([]models.
 	return f.files[dirID], nil
 }
 
-func (f *fakeStrmDriver) DownloadInfo(ctx context.Context, pickCode string) (*models.DownloadInfo, error) {
+func (f *fakeStrmDriver) DownloadInfo(ctx context.Context, pickCode string) (*vfs.DownloadInfo, error) {
 	f.downloadTimes = append(f.downloadTimes, time.Now())
-	return &models.DownloadInfo{URL: f.downloadURL, PickCode: pickCode}, nil
+	return &vfs.DownloadInfo{URL: f.downloadURL, PickCode: pickCode}, nil
 }
 
 type fakeEmptyExportDriver struct {
 	*fakeStrmDriver
 }
 
-func (f *fakeEmptyExportDriver) ExportDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]models.File, error) {
+func (f *fakeEmptyExportDriver) ExportDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]vfs.File, error) {
 	return nil, nil
 }
 
@@ -253,7 +253,7 @@ func TestWriteStrmFilesShortensLongOutputNames(t *testing.T) {
 func TestGenerateForEntriesOnlyWritesProvidedFiles(t *testing.T) {
 	outputDir := t.TempDir()
 	drv := &fakeStrmDriver{
-		filesByPath: map[string]models.File{
+		filesByPath: map[string]vfs.File{
 			"video/每日更新/movie.mkv": {Name: "movie.mkv", PickCode: "pc-movie"},
 		},
 	}
@@ -371,7 +371,7 @@ func TestGenerateForEntriesUsesConfiguredRedirectHost(t *testing.T) {
 
 func TestGenerateForPathStopsWhenPickCodeExportIsEmpty(t *testing.T) {
 	drv := &fakeEmptyExportDriver{fakeStrmDriver: &fakeStrmDriver{
-		filesByPath: map[string]models.File{
+		filesByPath: map[string]vfs.File{
 			"root": {ID: "root-id", Name: "root", IsDirFlag: 1},
 		},
 	}}
@@ -398,7 +398,7 @@ func TestGenerateForPathStopsWhenPickCodeExportIsEmpty(t *testing.T) {
 
 func TestGenerateForPathStopsWhenPathExportIsEmpty(t *testing.T) {
 	drv := &fakeEmptyExportDriver{fakeStrmDriver: &fakeStrmDriver{
-		filesByPath: map[string]models.File{
+		filesByPath: map[string]vfs.File{
 			"root": {ID: "root-id", Name: "root", IsDirFlag: 1},
 		},
 	}}
@@ -427,7 +427,7 @@ func TestGenerateForPathRestoresRootPrefixForPathExport(t *testing.T) {
 	outputDir := t.TempDir()
 	drv := &fakePathExportDriver{
 		fakeStrmDriver: &fakeStrmDriver{
-			filesByPath: map[string]models.File{
+			filesByPath: map[string]vfs.File{
 				"media/电影/亚太电影": {ID: "root-id", Name: "亚太电影", IsDirFlag: 1},
 			},
 		},
@@ -509,7 +509,7 @@ func TestDownloadMetadataFilesCachesDirectoryListings(t *testing.T) {
 	defer server.Close()
 
 	drv := &fakeStrmDriver{
-		files: map[string][]models.File{
+		files: map[string][]vfs.File{
 			"0": {
 				{ID: "root-id", Name: "root", IsDirFlag: 1},
 			},
@@ -574,7 +574,7 @@ func TestDownloadMetadataFilesRejectsTraversalPath(t *testing.T) {
 
 func TestDownloadMetadataFilesCachesListFailure(t *testing.T) {
 	drv := &fakeStrmDriver{
-		files: map[string][]models.File{
+		files: map[string][]vfs.File{
 			"0": {
 				{ID: "root-id", Name: "root", IsDirFlag: 1},
 			},

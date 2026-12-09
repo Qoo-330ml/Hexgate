@@ -69,16 +69,20 @@ export default function QRCodeModal({ open, onClose, onCookieReady }: QRCodeModa
       const ac = new AbortController()
       abortRef.current = ac
 
-      const res = await apiFetch("/api/115/qrcode/token", { signal: ac.signal })
+      const res = await apiFetch("/api/plugins/115/auth/cookie_qrcode/start", {
+        method: "POST",
+        body: JSON.stringify({ params: { auto_complete: false } }),
+        signal: ac.signal,
+      })
       if (!res.ok) throw new Error("获取二维码token失败")
       const json = await res.json()
-      if (!json.state) throw new Error("115 API错误")
 
-      const { sign, time, uid } = json.data
-      setQrcodeUrl(`https://qrcodeapi.115.com/api/1.0/mac/1.0/qrcode?uid=${uid}`)
+      const uid = String(json.result?.uid || json.session_id || "")
+      if (!uid) throw new Error(json.error || "115 插件认证会话为空")
+      setQrcodeUrl(json.qrcode_url || `https://qrcodeapi.115.com/api/1.0/mac/1.0/qrcode?uid=${encodeURIComponent(uid)}`)
       setStatus("waiting")
 
-      pollStatus(sign, time, uid)
+      pollStatus(uid)
     } catch (e: unknown) {
       if (e instanceof DOMException && e.name === "AbortError") return
       setStatus("error")
@@ -86,44 +90,34 @@ export default function QRCodeModal({ open, onClose, onCookieReady }: QRCodeModa
     }
   }
 
-  async function pollStatus(sign: string, time: string, uid: string) {
+  async function pollStatus(uid: string) {
     while (scanRef.current) {
       try {
         const ac = new AbortController()
         abortRef.current = ac
 
         const res = await apiFetch(
-          `/api/115/qrcode/status?sign=${encodeURIComponent(sign)}&time=${encodeURIComponent(time)}&uid=${encodeURIComponent(uid)}`,
+          `/api/plugins/115/auth/cookie_qrcode/status?session_id=${encodeURIComponent(uid)}`,
           { signal: ac.signal }
         )
         if (!res.ok) throw new Error("请求状态失败")
         const json = await res.json()
-        if (!json.state) throw new Error("115 API错误")
 
-        const scanStatus = json.data?.status
-
-        if (scanStatus === undefined || scanStatus === null) {
-          setStatus("error")
-          setErrorMsg(`状态异常: 无法获取扫码状态`)
-          return
-        } else if (scanStatus === 0) {
+        if (json.status === "pending") {
           setStatus("waiting")
-        } else if (scanStatus === 1) {
+        } else if (json.status === "scanned") {
           setStatus("scanned")
-        } else if (scanStatus === 2) {
+        } else if (json.status === "completed") {
           setStatus("success")
           await fetchResult(uid)
           return
-        } else if (scanStatus === -1) {
+        } else if (json.status === "expired") {
           setStatus("expired")
-          return
-        } else if (scanStatus === -2) {
-          setStatus("expired")
-          setErrorMsg("已取消")
+          if (json.message) setErrorMsg(String(json.message))
           return
         } else {
           setStatus("error")
-          setErrorMsg(`状态异常: ${scanStatus}`)
+          setErrorMsg(String(json.error || json.message || "状态异常"))
           return
         }
       } catch (e: unknown) {
@@ -137,21 +131,18 @@ export default function QRCodeModal({ open, onClose, onCookieReady }: QRCodeModa
   async function fetchResult(uid: string) {
     try {
       const currentApp = appRef.current
-      const res = await apiFetch("/api/115/qrcode/result", {
+      const res = await apiFetch("/api/plugins/115/actions/cookie_qrcode_result", {
         method: "POST",
-        body: JSON.stringify({ app: currentApp, uid }),
+        body: JSON.stringify({ params: { app: currentApp, uid } }),
       })
       if (!res.ok) throw new Error("获取登录结果失败")
       const json = await res.json()
 
       const cookieObj = json.data?.cookie
-
-      if (!cookieObj && !json.state) {
-        const errMsg = json.error || json.message || json.errno || "115 登录失败"
+      if (!cookieObj) {
+        const errMsg = json.error || json.message || "115 登录失败"
         throw new Error(errMsg)
       }
-
-      if (!cookieObj) throw new Error("登录结果中无Cookie数据")
 
       const cookieStr = Object.entries(cookieObj as Record<string, string>)
         .map(([k, v]) => `${k}=${v}`)

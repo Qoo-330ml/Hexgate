@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"sort"
@@ -13,21 +12,20 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
-	sdkdriver "github.com/Qoo-330ml/Hexgate/internal/driver115/sdk"
-	"github.com/Qoo-330ml/Hexgate/internal/driver115open"
+	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 type folderBrowserDriver interface {
 	LoginCheck() error
-	ListFiles(ctx context.Context, dirID string) ([]models.File, error)
-	GetFileByPath(ctx context.Context, path string) (*models.File, error)
+	ListFiles(ctx context.Context, dirID string) ([]vfs.File, error)
+	GetFileByPath(ctx context.Context, path string) (*vfs.File, error)
 }
 
 type freshFolderBrowserDriver interface {
-	GetFileByPathFresh(ctx context.Context, path string) (*models.File, error)
+	GetFileByPathFresh(ctx context.Context, path string) (*vfs.File, error)
 }
 
 type folderItem struct {
@@ -37,21 +35,22 @@ type folderItem struct {
 }
 
 func qrcode115Token(c *gin.Context) {
-	session, err := sdkdriver.Default().QRCodeStart()
+	client, err := pluginhost.Default().EnsureClient(c.Request.Context(), "115")
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"state": false,
-			"error": err.Error(),
-		})
+		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
 		return
 	}
-
+	resp, err := client.StartAuthFlow(c.Request.Context(), "cookie_qrcode", map[string]any{"auto_complete": false})
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"state": true,
 		"data": gin.H{
-			"sign": session.Sign,
-			"time": session.Time,
-			"uid":  session.UID,
+			"sign": resp.Result["sign"],
+			"time": resp.Result["time"],
+			"uid":  resp.Result["uid"],
 		},
 	})
 }
@@ -62,41 +61,35 @@ func qrcode115Status(c *gin.Context) {
 	uid := c.Query("uid")
 
 	if sign == "" || timeStr == "" || uid == "" {
-		c.JSON(http.StatusOK, gin.H{
-			"state": false,
-			"error": "缺少参数",
-		})
+		c.JSON(http.StatusOK, gin.H{"state": false, "error": "缺少参数"})
 		return
 	}
 
 	timeVal, err := strconv.ParseInt(timeStr, 10, 64)
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"state": false,
-			"error": "time 参数格式错误",
-		})
+		c.JSON(http.StatusOK, gin.H{"state": false, "error": "time 参数格式错误"})
 		return
 	}
 
-	session := &sdkdriver.QRCodeSession{
-		Sign: sign,
-		Time: timeVal,
-		UID:  uid,
-	}
-
-	status, err := sdkdriver.Default().QRCodeStatus(session)
+	client, err := pluginhost.Default().EnsureClient(c.Request.Context(), "115")
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"state": false,
-			"error": err.Error(),
-		})
+		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
+		return
+	}
+	resp, err := client.ExecutePluginAction(c.Request.Context(), "cookie_qrcode_status", map[string]any{
+		"uid":  uid,
+		"sign": sign,
+		"time": timeVal,
+	})
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"state": true,
 		"data": gin.H{
-			"status": status.Status,
+			"status": resp.Data["status"],
 		},
 	})
 }
@@ -108,60 +101,39 @@ func qrcode115Result(c *gin.Context) {
 		DisplayName string `json:"display_name"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"state": false,
-			"error": "请求格式错误",
-		})
+		c.JSON(http.StatusOK, gin.H{"state": false, "error": "请求格式错误"})
 		return
 	}
 
 	if req.UID == "" {
-		c.JSON(http.StatusOK, gin.H{
-			"state": false,
-			"error": "缺少 uid",
-		})
+		c.JSON(http.StatusOK, gin.H{"state": false, "error": "缺少 uid"})
 		return
 	}
 
-	app := sdkdriver.LoginApp(req.App)
-	if app == "" {
-		app = sdkdriver.LoginAppWeb
-	}
-
-	session := &sdkdriver.QRCodeSession{
-		UID: req.UID,
-	}
-
-	credential, err := sdkdriver.Default().QRCodeLoginWithApp(session, app)
+	client, err := pluginhost.Default().EnsureClient(c.Request.Context(), "115")
 	if err != nil {
 		store.LogSystem("error", "115", fmt.Sprintf("扫码登录失败: %v", err))
-		c.JSON(http.StatusOK, gin.H{
-			"state": false,
-			"error": err.Error(),
-		})
+		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
+		return
+	}
+	resp, err := client.ExecutePluginAction(c.Request.Context(), "cookie_qrcode_result", map[string]any{
+		"app":          req.App,
+		"uid":          req.UID,
+		"display_name": req.DisplayName,
+	})
+	if err != nil {
+		store.LogSystem("error", "115", fmt.Sprintf("扫码登录失败: %v", err))
+		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
 		return
 	}
 
 	store.LogSystem("success", "115", fmt.Sprintf("扫码登录成功 (app=%s)", req.App))
-
-	cookie := fmt.Sprintf("UID=%s; CID=%s; SEID=%s; KID=%s", credential.UID, credential.CID, credential.SEID, credential.KID)
-	accountName := strings.TrimSpace(req.DisplayName)
-	d := &driver115.Driver115{}
-	payload, _ := json.Marshal(map[string]string{"cookie": cookie})
-	if err := d.FromJSON(payload); err == nil {
-		if err := d.LoginCheck(); err == nil && strings.TrimSpace(d.GetUserName()) != "" {
-			accountName = d.GetUserName()
-		} else if err != nil {
-			store.LogSystem("warn", "115", fmt.Sprintf("扫码登录后获取账号名失败: %v", err))
-		}
-	}
-
 	c.JSON(http.StatusOK, gin.H{
 		"state": true,
 		"data": gin.H{
-			"cookie":       gin.H{"UID": credential.UID, "CID": credential.CID, "SEID": credential.SEID, "KID": credential.KID},
-			"user_name":    accountName,
-			"account_name": accountName,
+			"cookie":       resp.Data["cookie"],
+			"user_name":    resp.Data["user_name"],
+			"account_name": resp.Data["account_name"],
 		},
 	})
 }
@@ -199,29 +171,25 @@ func signIn115(c *gin.Context) {
 	allSuccess := true
 
 	for _, cookieEntry := range activeCookies {
-		d := &driver115.Driver115{}
-		d.SetAccountName(cookieEntry.Name)
-		d.InitClients(cookieEntry.Cookie)
+		d, err := dualdriver.NewCookie115DualDriver(cookieEntry.Name, cookieEntry.Cookie, cfg.Cookies.QPS, "")
+		if err != nil {
+			store.LogSystem("warn", "115", fmt.Sprintf("签到失败 [%s]: %v", cookieEntry.Name, err))
+			results = append(results, signInResult{Name: cookieEntry.Name, Success: false, Error: err.Error()})
+			allSuccess = false
+			continue
+		}
 
 		result, err := d.SignIn(context.Background())
 		if err != nil {
 			store.LogSystem("warn", "115", fmt.Sprintf("签到失败 [%s]: %v", cookieEntry.Name, err))
-			results = append(results, signInResult{
-				Name:    cookieEntry.Name,
-				Success: false,
-				Error:   err.Error(),
-			})
+			results = append(results, signInResult{Name: cookieEntry.Name, Success: false, Error: err.Error()})
 			allSuccess = false
 			continue
 		}
 
 		if !result.Success {
 			store.LogSystem("warn", "115", fmt.Sprintf("签到失败 [%s]: %s", cookieEntry.Name, result.Msg))
-			results = append(results, signInResult{
-				Name:    cookieEntry.Name,
-				Success: false,
-				Error:   result.Msg,
-			})
+			results = append(results, signInResult{Name: cookieEntry.Name, Success: false, Error: result.Msg})
 			allSuccess = false
 			continue
 		}
@@ -284,33 +252,24 @@ func cookie115AccountInfo(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
 
-	d := driver115open.NewDriver115Open(clientID, "", "")
-	d.SetAccountName(req.AccountName)
-	if _, err := d.LoginWithCookie(ctx, req.Cookie); err != nil {
-		store.LogSystem("warn", "115", fmt.Sprintf("Cookie 换取账号信息 token 失败 [%s]: %v", req.AccountName, err))
+	client, err := pluginhost.Default().EnsureClient(ctx, "115")
+	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"error": err.Error()})
 		return
 	}
-
-	info, err := d.GetAccountInfo(ctx)
+	resp, err := client.ExecutePluginAction(ctx, "cookie_account_info", map[string]any{
+		"account_name": req.AccountName,
+		"cookie":       req.Cookie,
+		"client_id":    clientID,
+	})
 	if err != nil {
 		store.LogSystem("warn", "115", fmt.Sprintf("获取 Cookie 账号信息失败 [%s]: %v", req.AccountName, err))
 		c.JSON(http.StatusOK, gin.H{"error": err.Error()})
 		return
 	}
 
-	store.LogSystem("success", "115", fmt.Sprintf("获取 Cookie 账号信息成功: %s", info.UserName))
-
-	c.JSON(http.StatusOK, gin.H{
-		"user_name":         info.UserName,
-		"face":              info.Face,
-		"level_name":        info.LevelName,
-		"expire":            info.Expire,
-		"total_size":        info.TotalSize,
-		"used_size":         info.UsedSize,
-		"expires_in":        d.GetExpiresIn(),
-		"token_obtained_at": time.Now().Unix(),
-	})
+	store.LogSystem("success", "115", fmt.Sprintf("获取 Cookie 账号信息成功: %v", resp.Data["user_name"]))
+	c.JSON(http.StatusOK, resp.Data)
 }
 
 func list115Folders(c *gin.Context) {
@@ -469,16 +428,16 @@ func cachedDirID(driverName, path string) string {
 	return ""
 }
 
-func resolveFolderForBrowser(ctx context.Context, drv folderBrowserDriver, driverName, path string, fresh bool) (*models.File, error) {
+func resolveFolderForBrowser(ctx context.Context, drv folderBrowserDriver, driverName, path string, fresh bool) (*vfs.File, error) {
 	if path == "" {
-		return &models.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
+		return &vfs.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
 	}
 	if !fresh && store != nil && store.DB != nil && store.RemoteFolders != nil {
 		if dir, err := store.RemoteFolders.GetLoadedDir(store.DB, driverName, path); err == nil && dir.FolderID != "" {
-			return &models.File{ID: dir.FolderID, IsDirFlag: 1, Name: pathBase(path)}, nil
+			return &vfs.File{ID: dir.FolderID, IsDirFlag: 1, Name: pathBase(path)}, nil
 		}
 		if folder, err := store.RemoteFolders.GetFolderByPath(store.DB, driverName, path); err == nil && folder.FolderID != "" {
-			return &models.File{ID: folder.FolderID, IsDirFlag: 1, Name: folder.Name}, nil
+			return &vfs.File{ID: folder.FolderID, IsDirFlag: 1, Name: folder.Name}, nil
 		}
 	}
 	if freshDrv, ok := drv.(freshFolderBrowserDriver); ok {
@@ -533,12 +492,16 @@ func findFolderBrowserDriverRef(cfg *gcfg.Config, name string) *gcfg.DualDriverR
 }
 
 func newFolderBrowserDriver(cfg *gcfg.Config, driverRef *gcfg.DualDriverRef) (folderBrowserDriver, string, string) {
-	_ = cfg
-	if driverRef.Cookie != nil {
-		d := &driver115.Driver115{}
-		d.SetAccountName(driverRef.Cookie.Name)
-		d.FromJSON([]byte(`{"cookie":"` + driverRef.Cookie.Cookie + `"}`))
-		return d, driverRef.Cookie.Name, "cookie"
+	if driverRef != nil && driverRef.Cookie != nil {
+		var qps float64
+		if cfg != nil {
+			qps = cfg.Cookies.QPS
+		}
+		dd, err := dualdriver.NewCookie115DualDriver(driverRef.Cookie.Name, driverRef.Cookie.Cookie, qps, "")
+		if err != nil {
+			return nil, "", ""
+		}
+		return dd, driverRef.Cookie.Name, "cookie"
 	}
 	return nil, "", ""
 }
