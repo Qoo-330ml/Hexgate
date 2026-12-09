@@ -141,11 +141,15 @@ func (d *Driver115Open) InitClients(clientID, refreshToken, accessToken string) 
 }
 
 func (d *Driver115Open) LoginCheck() error {
-	if d.refreshToken == "" {
+	d.mu.RLock()
+	rt := d.refreshToken
+	at := d.accessToken
+	d.mu.RUnlock()
+	if rt == "" {
 		log.Warnf("115open login check failed: refresh_token is empty")
 		return fmt.Errorf("refresh_token is empty")
 	}
-	if d.accessToken == "" {
+	if at == "" {
 		if err := d.refreshAccessToken(context.Background()); err != nil {
 			log.Errorf("115open login check failed: refresh access token failed: %v", err)
 			return fmt.Errorf("refresh access token failed: %w", err)
@@ -168,9 +172,13 @@ func (d *Driver115Open) LoginCheck() error {
 			return fmt.Errorf("get user info failed after refresh: %w", err)
 		}
 	}
+	d.mu.Lock()
 	d.userID = fmt.Sprintf("%d", info.Data.UserID)
 	d.userName = info.Data.UserName
-	log.Infof("115open login check done, user=%s, uid=%s", d.userName, d.userID)
+	uid := d.userID
+	uname := d.userName
+	d.mu.Unlock()
+	log.Infof("115open login check done, user=%s, uid=%s", uname, uid)
 	return nil
 }
 
@@ -196,6 +204,22 @@ func (d *Driver115Open) GetAccessToken() string {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.accessToken
+}
+
+func (d *Driver115Open) GetTokenObtainedAt() int64 {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.tokenObtainedAt
+}
+
+func (d *Driver115Open) Close() error {
+	if d == nil || d.httpClient == nil {
+		return nil
+	}
+	if tr, ok := d.httpClient.Transport.(*http.Transport); ok && tr != nil {
+		tr.CloseIdleConnections()
+	}
+	return nil
 }
 
 func (d *Driver115Open) GetExpiresIn() int64 {

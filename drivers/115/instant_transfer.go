@@ -332,17 +332,17 @@ func (a *plugin115Adapter) GetDownloadInfo(ctx context.Context, accountName, pat
 }
 
 func (p *Plugin115) shouldUseInstantTransfer() bool {
-	return strings.EqualFold(strings.TrimSpace(p.transferMode), "on")
+	p.poolMu.RLock()
+	mode := p.transferMode
+	p.poolMu.RUnlock()
+	return strings.EqualFold(strings.TrimSpace(mode), "on")
 }
 
 func (p *Plugin115) instantTransferTargetGuests(preferred *poolGuestEntry) []*poolGuestEntry {
 	if preferred != nil {
 		return []*poolGuestEntry{preferred}
 	}
-	if selected := p.pickLeastRecentlyUsedGuest(); selected != nil {
-		return []*poolGuestEntry{selected}
-	}
-	return nil
+	return p.pickGuestsOrderedByLRU()
 }
 
 func (p *Plugin115) getRedirectUrlByInstantTransfer(ctx context.Context, sourceAccount string, targetAccounts []*poolGuestEntry, sourcePath, filename, userAgent string, forceRefresh ...bool) (*instantTransferResult, error) {
@@ -382,7 +382,7 @@ func (p *Plugin115) getRedirectUrlByInstantTransferWithAdapter(ctx context.Conte
 		if guest == nil || guest.name == "" {
 			continue
 		}
-		cacheKey := instantRedirectCacheKey(sourcePath, sourceFile.Size, sourceFile.Sha1, guest.name)
+		cacheKey := instantRedirectCacheKey(sourcePath, sourceFile.Size, sourceFile.Sha1, guest.name, userAgent)
 		if cached, ok := p.getInstantRedirectCache(cacheKey); ok {
 			if !force && time.Now().Before(cached.expireAt) && cached.downloadURL != "" {
 				return &instantTransferResult{
@@ -452,7 +452,9 @@ func (p *Plugin115) getRedirectUrlByInstantTransferWithAdapter(ctx context.Conte
 		}
 
 		result, err, _ := p.instantTransferGroup.Do(cacheKey, func() (any, error) {
-			return p.instantTransferOnce(ctx, adapter, effectiveSourceAccount, guest.name, effectiveSourcePath, sourcePath, filename, effectiveSourceFile, userAgent)
+			sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), redirectResolveTimeout)
+			defer cancel()
+			return p.instantTransferOnce(sfCtx, adapter, effectiveSourceAccount, guest.name, effectiveSourcePath, sourcePath, filename, effectiveSourceFile, userAgent)
 		})
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", guest.name, err))
@@ -502,7 +504,7 @@ func (p *Plugin115) instantTransferOnce(ctx context.Context, adapter Cloud115Ada
 	if dlInfo == nil || dlInfo.URL == "" {
 		return nil, fmt.Errorf("target download url empty")
 	}
-	cacheKey := instantRedirectCacheKey(originalSourcePath, sourceFile.Size, sourceFile.Sha1, targetAccount)
+	cacheKey := instantRedirectCacheKey(originalSourcePath, sourceFile.Size, sourceFile.Sha1, targetAccount, userAgent)
 	p.storeInstantRedirectCache(cacheKey, originalSourcePath, sourceFile, targetAccount, targetPath, targetFile.PickCode, dlInfo)
 	return &instantTransferResult{
 		targetURL:   dlInfo.URL,
@@ -514,7 +516,10 @@ func (p *Plugin115) instantTransferOnce(ctx context.Context, adapter Cloud115Ada
 }
 
 func (p *Plugin115) instantTransferTargetPath(sourcePath, filename string) (string, string) {
-	targetRoot := clean115Path(p.instantTransferDir)
+	p.poolMu.RLock()
+	rawDir := p.instantTransferDir
+	p.poolMu.RUnlock()
+	targetRoot := clean115Path(rawDir)
 	if targetRoot == "" || targetRoot == "." {
 		targetRoot = "Hexgate"
 	}
@@ -664,8 +669,11 @@ func cloneHeader(h http.Header) http.Header {
 }
 
 func (p *Plugin115) instantCacheTTLSeconds() int {
-	if p.cacheTTL > 0 {
-		return p.cacheTTL
+	p.poolMu.RLock()
+	ttl := p.cacheTTL
+	p.poolMu.RUnlock()
+	if ttl > 0 {
+		return ttl
 	}
 	return 300
 }
@@ -686,8 +694,8 @@ func (p *Plugin115) storeInstantRedirectCache(cacheKey, sourcePath string, sourc
 	})
 }
 
-func instantRedirectCacheKey(sourcePath string, size int64, sha1Value string, targetAccount string) string {
-	return strings.Join([]string{"instant", clean115Path(sourcePath), fmt.Sprintf("%d", size), strings.ToUpper(strings.TrimSpace(sha1Value)), targetAccount}, "|")
+func instantRedirectCacheKey(sourcePath string, size int64, sha1Value string, targetAccount string, userAgent string) string {
+	return strings.Join([]string{"instant", clean115Path(sourcePath), fmt.Sprintf("%d", size), strings.ToUpper(strings.TrimSpace(sha1Value)), targetAccount, normalizeUserAgent(userAgent)}, "|")
 }
 
 func instantSourceCacheKey(sourceAccount, sourcePath string) string {

@@ -47,11 +47,12 @@ func (r *Redir302) findStorageEntryForUser(name, embyUserID string) *driverEntry
 	if r == nil {
 		return nil
 	}
+	entries := r.snapshotStorageEntries()
 	target := strings.TrimSpace(name)
 	userID := strings.TrimSpace(embyUserID)
 
 	if target != "" {
-		for _, entry := range r.storageEntries {
+		for _, entry := range entries {
 			if entry == nil {
 				continue
 			}
@@ -63,7 +64,7 @@ func (r *Redir302) findStorageEntryForUser(name, embyUserID string) *driverEntry
 	}
 
 	if userID != "" {
-		for _, entry := range r.storageEntries {
+		for _, entry := range entries {
 			if entry == nil {
 				continue
 			}
@@ -76,7 +77,7 @@ func (r *Redir302) findStorageEntryForUser(name, embyUserID string) *driverEntry
 	}
 
 	var best *driverEntry
-	for _, entry := range r.storageEntries {
+	for _, entry := range entries {
 		if entry == nil {
 			continue
 		}
@@ -101,11 +102,8 @@ func (r *Redir302) resolveStoragePlaybackStream(ctx context.Context, storageName
 	if entry == nil || entry.vfsDriver == nil {
 		return "", "", "storage_missing", "", ""
 	}
-	if entry.downloadLimiter != nil {
-		if err := entry.downloadLimiter.Wait(ctx); err != nil {
-			return "", "", "storage_rate_limited", string(entry.vfsDriver.Kind()), entry.name
-		}
-	}
+	// Rate limiting and concurrency are enforced uniformly inside entry.vfsDriver's HostPolicy;
+	// do not double-limit with entry.downloadLimiter here.
 	res, err := entry.vfsDriver.ResolveStreamWithContext(ctx, vfsplugin.StreamRequest{
 		Ref:          filePath,
 		ClientIP:     clientIP,
@@ -125,8 +123,15 @@ func (r *Redir302) resolveStoragePlaybackStream(ctx context.Context, storageName
 	return "", res.FileName, "storage_proxy", storageType, entry.name
 }
 
-func (r *Redir302) serveStorageStream(w http.ResponseWriter, req *http.Request, next caddyhttp.Handler, storageName, filePath, clientIP, userAgent string) error {
-	embyUserID := embyUserIDFromRequest(req)
+func (r *Redir302) serveStorageStream(w http.ResponseWriter, req *http.Request, next caddyhttp.Handler, storageName, filePath, clientIP, embyUserID, userAgent string) error {
+	if strings.TrimSpace(embyUserID) == "" {
+		embyUserID = embyUserIDFromRequest(req)
+	}
+	if strings.TrimSpace(embyUserID) == "" {
+		if cachedUserID, ok := loadTimedString(&r.sourceUserCache, embyStorageCacheValue(storageName, filePath)); ok {
+			embyUserID = cachedUserID
+		}
+	}
 	entry := r.findStorageEntryForUser(storageName, embyUserID)
 	if entry == nil || entry.vfsDriver == nil {
 		if r.logger != nil {
@@ -135,12 +140,6 @@ func (r *Redir302) serveStorageStream(w http.ResponseWriter, req *http.Request, 
 		return r.proxyEmbyOrNext(w, req, next)
 	}
 
-	if entry.downloadLimiter != nil {
-		if err := entry.downloadLimiter.Wait(req.Context()); err != nil {
-			http.Error(w, "网盘取链限流等待中断", http.StatusServiceUnavailable)
-			return nil
-		}
-	}
 	sourceKey := playbackSourceKey(storageName + ":" + filePath)
 	forceRefresh := !r.hasPlaybackLeaseForSource(sourceKey, clientIP, userAgent) && r.shouldForceRefreshPlayback(clientIP, sourceKey, userAgent, req.Method, req.Header.Get("Range"))
 	res, err := entry.vfsDriver.ResolveStreamWithContext(req.Context(), vfsplugin.StreamRequest{

@@ -156,6 +156,19 @@ func Run(opts Options) {
 	defer stopSig()
 	go func() {
 		<-sigCtx.Done()
+		// Stop background workers before shutting down HTTP, plugin subprocesses, and SQLite.
+		if watcher != nil {
+			watcher.Stop()
+		}
+		if cronScheduler != nil {
+			cronScheduler.Stop()
+		}
+		if embyStrmWatcher != nil {
+			embyStrmWatcher.stop()
+		}
+		if embySessionMonitor != nil {
+			embySessionMonitor.Stop()
+		}
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutCancel()
 		_ = srv.Shutdown(shutCtx)

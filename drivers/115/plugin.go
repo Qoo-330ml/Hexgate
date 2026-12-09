@@ -58,7 +58,8 @@ type Plugin115 struct {
 	coPlayCopyDir      string
 	coPlaySessionTTL   int
 
-	stickyMap       sync.Map
+	stickyMu        sync.RWMutex
+	stickyMap       map[string]*stickyEntry
 	accountLeaseMap sync.Map
 	guestUseMu      sync.Mutex
 	guestLastUsed   map[string]time.Time
@@ -88,6 +89,7 @@ type Plugin115 struct {
 	authSessions map[string]*authFlowSession
 
 	bgMu     sync.Mutex
+	bgCtx    context.Context
 	bgCancel context.CancelFunc
 }
 
@@ -99,6 +101,7 @@ func NewPlugin115(stateDir string, logger *zap.Logger) *Plugin115 {
 		logger:             logger,
 		state:              newStateStore(stateDir),
 		personalGuests:     make(map[string]*poolGuestEntry),
+		stickyMap:          make(map[string]*stickyEntry),
 		guestLastUsed:      make(map[string]time.Time),
 		coPlaySessions:     make(map[string]*coPlaySession),
 		coPlayCopies:       make(map[string]*coPlayCopyExpiry),
@@ -109,8 +112,27 @@ func NewPlugin115(stateDir string, logger *zap.Logger) *Plugin115 {
 		instantTransferDir: "/Hexgate",
 		coPlayCopyDir:      defaultCoPlayCopyDir,
 	}
+	p115.SetCookieFailureHandler(func(accountName, reason string) {
+		p.disableRuntimeCookieByAccount(accountName, reason)
+	})
 	p.startBackgroundLoop()
 	return p
+}
+
+func (p *Plugin115) clearStickyMap() {
+	p.stickyMu.Lock()
+	p.stickyMap = make(map[string]*stickyEntry)
+	p.stickyMu.Unlock()
+}
+
+func (p *Plugin115) backgroundContext() context.Context {
+	p.bgMu.Lock()
+	ctx := p.bgCtx
+	p.bgMu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
 }
 
 func (p *Plugin115) SetStateDir(dir string) {
@@ -140,6 +162,7 @@ func (p *Plugin115) startBackgroundLoop() {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	p.bgCtx = ctx
 	p.bgCancel = cancel
 	p.bgMu.Unlock()
 
@@ -225,6 +248,14 @@ func (p *Plugin115) Manifest() vfsplugin.Manifest {
 		ConfigSchema: vfsplugin.SchemaForm{
 			Fields: []vfsplugin.SchemaField{
 				{
+					Key:     "auth_mode",
+					Label:   "认证方式",
+					Type:    "select",
+					Default: "cookie",
+					Options: []string{"cookie", "open115"},
+					Help:    "cookie=115 App Cookie，open115=115 开放平台 OAuth/扫码",
+				},
+				{
 					Key:     "role",
 					Label:   "账号角色",
 					Type:    "select",
@@ -236,8 +267,13 @@ func (p *Plugin115) Manifest() vfsplugin.Manifest {
 					Key:         "cookie",
 					Label:       "115 Cookie",
 					Type:        "password",
-					Required:    true,
 					Placeholder: "UID=...; CID=...; SEID=...; KID=...",
+				},
+				{
+					Key:         "refresh_token",
+					Label:       "开放平台 Refresh Token（open115 模式）",
+					Type:        "password",
+					Placeholder: "开放平台 OAuth 授权后自动回填",
 				},
 				{
 					Key:         "proxy",
@@ -300,6 +336,13 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 		} else if poolDailyBudget > 0 {
 			p115.SetAccountDailyBudget(name, poolDailyBudget)
 		}
+		if qps := extraFloat(instCfg.Extra, "download_qps"); qps > 0 {
+			d.SetQPS(qps)
+		} else if qps := extraFloat(instCfg.Extra, "qps"); qps > 0 {
+			d.SetQPS(qps)
+		} else if poolQPS := extraFloat(cfg.Extra, "download_qps"); poolQPS > 0 {
+			d.SetQPS(poolQPS)
+		}
 		raw, _ := json.Marshal(map[string]string{"cookie": cookie})
 		if err := d.FromJSON(raw); err != nil {
 			if is115SecurityBlockFailure(err) {
@@ -307,7 +350,9 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 			}
 			continue
 		}
-		if !skipLoginCheck && !extraBool(instCfg.Extra, "skip_login_check") {
+		if skipLoginCheck || extraBool(instCfg.Extra, "skip_login_check") {
+			d.InitClients(cookie)
+		} else {
 			if err := d.LoginCheck(); err != nil {
 				if is115SecurityBlockFailure(err) {
 					disabledDetected = append(disabledDetected, firstNonEmptyString(instCfg.ID, name))
@@ -383,13 +428,13 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 	p.poolMu.Lock()
 	oldDrivers := p.driverEntries
 	oldGuests := p.guestEntries
+	oldPersonal := p.personalGuests
 	oldFingerprints := p.poolFingerprints
 
 	p.driverEntries = newDrivers
 	p.guestEntries = newGuests
 	p.personalGuests = newPersonal
 	p.poolFingerprints = nextFingerprints
-	p.guestLastUsed = make(map[string]time.Time)
 
 	if cfg.CacheTTLSec > 0 {
 		p.cacheTTL = cfg.CacheTTLSec
@@ -425,8 +470,12 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 	for _, id := range disabledDetected {
 		p.recordDisabledLocked(id)
 	}
-	p.stickyMap = sync.Map{}
 	p.poolMu.Unlock()
+
+	p.guestUseMu.Lock()
+	p.guestLastUsed = make(map[string]time.Time)
+	p.guestUseMu.Unlock()
+	p.clearStickyMap()
 
 	if oldFingerprints != nil {
 		for _, old := range oldDrivers {
@@ -447,8 +496,67 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 				p.purgeDownloadCachesForAccount(old.name)
 			}
 		}
+		seenOldPersonal := make(map[*poolGuestEntry]struct{}, len(oldPersonal))
+		for _, old := range oldPersonal {
+			if old == nil {
+				continue
+			}
+			if _, dup := seenOldPersonal[old]; dup {
+				continue
+			}
+			seenOldPersonal[old] = struct{}{}
+			fp := poolAccountFingerprint("personal", firstNonEmptyString(old.configName, old.name), old.cookie)
+			if _, ok := nextFingerprints[fp]; !ok {
+				p.purgeDownloadCachesForAccount(old.name)
+			}
+		}
 	}
+	closePoolEntries(oldDrivers, oldGuests, oldPersonal)
 	return nil
+}
+
+func closeHTTPClientIdle(c *http.Client) {
+	if c == nil {
+		return
+	}
+	if tr, ok := c.Transport.(*http.Transport); ok && tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
+func closePoolEntries(drivers []*poolDriverEntry, guests []*poolGuestEntry, personal map[string]*poolGuestEntry) {
+	for _, d := range drivers {
+		if d == nil {
+			continue
+		}
+		if d.driver != nil {
+			_ = d.driver.Close()
+		}
+		closeHTTPClientIdle(d.cdnClient)
+	}
+	for _, g := range guests {
+		if g == nil {
+			continue
+		}
+		if g.driver != nil {
+			_ = g.driver.Close()
+		}
+		closeHTTPClientIdle(g.cdnClient)
+	}
+	seen := make(map[*poolGuestEntry]struct{}, len(personal))
+	for _, g := range personal {
+		if g == nil {
+			continue
+		}
+		if _, dup := seen[g]; dup {
+			continue
+		}
+		seen[g] = struct{}{}
+		if g.driver != nil {
+			_ = g.driver.Close()
+		}
+		closeHTTPClientIdle(g.cdnClient)
+	}
 }
 
 func (p *Plugin115) ResolvePoolStream(ctx context.Context, req vfsplugin.StreamRequest) (*vfsplugin.StreamResolution, error) {

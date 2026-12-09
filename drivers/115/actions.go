@@ -298,6 +298,9 @@ func (p *Plugin115) PollAuthFlow(ctx context.Context, flowID, sessionID string) 
 			return nil, map115Error("open115 code to token", err)
 		}
 		if res.Data.AccessToken != "" {
+			p.authMu.Lock()
+			delete(p.authSessions, sessionID)
+			p.authMu.Unlock()
 			return &vfsplugin.AuthStatusResponse{
 				SessionID: sessionID,
 				Status:    "completed",
@@ -483,7 +486,9 @@ func (p *Plugin115) ExecutePluginAction(ctx context.Context, actionID string, pa
 		}
 		if ei := d.GetExpiresIn(); ei > 0 {
 			data["expires_in"] = ei
-			data["token_obtained_at"] = time.Now().Unix()
+			if obtained := d.GetTokenObtainedAt(); obtained > 0 {
+				data["token_obtained_at"] = obtained
+			}
 		}
 		return &vfsplugin.ActionResponse{OK: true, Message: "获取 115 开放平台账号信息成功", Data: data}, nil
 
@@ -759,6 +764,9 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 		}
 		if err != nil {
 			return nil, map115Error("upload local file", err)
+		}
+		if res == nil {
+			return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "upload local file returned empty result")
 		}
 		return &vfsplugin.ActionResponse{
 			OK:      res.Success,

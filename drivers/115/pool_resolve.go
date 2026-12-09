@@ -108,8 +108,10 @@ func (p *Plugin115) pickDriverByIP(clientIP string) *poolDriverEntry {
 
 	now := time.Now()
 	if clientIP != "" {
-		if cached, ok := p.stickyMap.Load(clientIP); ok {
-			se := cached.(*stickyEntry)
+		p.stickyMu.RLock()
+		se := p.stickyMap[clientIP]
+		p.stickyMu.RUnlock()
+		if se != nil {
 			if now.Before(se.expiresAt) && se.entryIdx < len(entries) {
 				selected := entries[se.entryIdx]
 				if fallback := p.driverWithoutActivePlayback(entries, selected); fallback != nil {
@@ -117,7 +119,11 @@ func (p *Plugin115) pickDriverByIP(clientIP string) *poolDriverEntry {
 				}
 				return selected
 			}
-			p.stickyMap.Delete(clientIP)
+			p.stickyMu.Lock()
+			if p.stickyMap[clientIP] == se {
+				delete(p.stickyMap, clientIP)
+			}
+			p.stickyMu.Unlock()
 		}
 	}
 
@@ -133,10 +139,15 @@ func (p *Plugin115) pickDriverByIP(clientIP string) *poolDriverEntry {
 		stickyTTL = 14400
 	}
 	if clientIP != "" {
-		p.stickyMap.Store(clientIP, &stickyEntry{
+		p.stickyMu.Lock()
+		if p.stickyMap == nil {
+			p.stickyMap = make(map[string]*stickyEntry)
+		}
+		p.stickyMap[clientIP] = &stickyEntry{
 			entryIdx:  idx,
 			expiresAt: now.Add(time.Duration(stickyTTL) * time.Second),
-		})
+		}
+		p.stickyMu.Unlock()
 	}
 	return entries[idx]
 }
@@ -184,7 +195,7 @@ func orderedDriverEntries(entries []*poolDriverEntry, preferred *poolDriverEntry
 	return ordered
 }
 
-func (p *Plugin115) pickLeastRecentlyUsedGuest() *poolGuestEntry {
+func (p *Plugin115) pickGuestsOrderedByLRU() []*poolGuestEntry {
 	p.poolMu.RLock()
 	guests := append([]*poolGuestEntry(nil), p.guestEntries...)
 	p.poolMu.RUnlock()
@@ -197,17 +208,19 @@ func (p *Plugin115) pickLeastRecentlyUsedGuest() *poolGuestEntry {
 	if p.guestLastUsed == nil {
 		p.guestLastUsed = make(map[string]time.Time)
 	}
-	selected := guests[0]
-	selectedAt := p.guestLastUsed[selected.name]
-	for _, entry := range guests[1:] {
-		usedAt := p.guestLastUsed[entry.name]
-		if usedAt.Before(selectedAt) {
-			selected = entry
-			selectedAt = usedAt
-		}
+	sort.SliceStable(guests, func(i, j int) bool {
+		return p.guestLastUsed[guests[i].name].Before(p.guestLastUsed[guests[j].name])
+	})
+	p.guestLastUsed[guests[0].name] = time.Now()
+	return guests
+}
+
+func (p *Plugin115) pickLeastRecentlyUsedGuest() *poolGuestEntry {
+	ordered := p.pickGuestsOrderedByLRU()
+	if len(ordered) == 0 {
+		return nil
 	}
-	p.guestLastUsed[selected.name] = time.Now()
-	return selected
+	return ordered[0]
 }
 
 func (p *Plugin115) pickGuestForUserKey(userKey string) *poolGuestEntry {
@@ -433,11 +446,15 @@ func (p *Plugin115) redirectBy115PickCodeUncached(ctx context.Context, pickCode 
 func (p *Plugin115) redirectBy115Path(ctx context.Context, path115 string, preferred *poolDriverEntry, clientIP string, userAgent string, forceRefresh ...bool) *redirectResolveResult {
 	userAgent = normalizeUserAgent(userAgent)
 
+	p.poolMu.RLock()
+	coPlayEnabled := p.coPlayCopy
+	p.poolMu.RUnlock()
+
 	cacheKey := path115
 	if userAgent != "" {
 		cacheKey += "|ua=" + userAgent
 	}
-	if p.coPlayCopy {
+	if coPlayEnabled {
 		cacheKey = path115 + "|ip=" + clientIP
 		if userAgent != "" {
 			cacheKey += "|ua=" + userAgent
@@ -514,6 +531,7 @@ func (p *Plugin115) redirectBy115PathUncached(ctx context.Context, path115 strin
 
 	p.poolMu.RLock()
 	ordered := orderedDriverEntries(append([]*poolDriverEntry(nil), p.driverEntries...), preferred, forceRefresh)
+	coPlayEnabled := p.coPlayCopy
 	p.poolMu.RUnlock()
 
 	oldURL := firstNonEmptyString(previousURL...)
@@ -523,9 +541,11 @@ func (p *Plugin115) redirectBy115PathUncached(ctx context.Context, path115 strin
 		}
 		var pickCode string
 		var file *models.File
+		fromPickCodeCache := false
 
 		if pc, ok := p.getCachedPickCode(path115); ok {
 			pickCode = pc
+			fromPickCodeCache = true
 		}
 
 		if pickCode == "" {
@@ -549,7 +569,7 @@ func (p *Plugin115) redirectBy115PathUncached(ctx context.Context, path115 strin
 
 		effectivePickCode := pickCode
 		effectiveFileName := ""
-		if p.coPlayCopy && e.driver != nil {
+		if coPlayEnabled && e.driver != nil {
 			if file == nil {
 				resolvedFile, err := e.driver.GetFileByPath(ctx, path115)
 				if err == nil && resolvedFile != nil {
@@ -570,6 +590,19 @@ func (p *Plugin115) redirectBy115PathUncached(ctx context.Context, path115 strin
 		}
 
 		dlInfo, err := e.downloadInfoWithUA(ctx, effectivePickCode, userAgent)
+		if err != nil && fromPickCodeCache && effectivePickCode == pickCode && e.driver != nil {
+			// Cached pickcode may be stale (file moved/replaced or belongs to another account); evict and re-resolve once.
+			if p.state != nil {
+				p.state.DeletePickCode(path115)
+			}
+			if resolvedFile, statErr := e.driver.GetFileByPath(ctx, path115); statErr == nil && resolvedFile != nil && resolvedFile.PickCode != "" && resolvedFile.PickCode != pickCode {
+				file = resolvedFile
+				pickCode = resolvedFile.PickCode
+				effectivePickCode = pickCode
+				p.setCachedPickCode(path115, pickCode)
+				dlInfo, err = e.downloadInfoWithUA(ctx, effectivePickCode, userAgent)
+			}
+		}
 		if err != nil {
 			p.disableRuntimeCookie(e, err)
 			continue
@@ -642,12 +675,41 @@ func (p *Plugin115) disableRuntimeCookie(entry *poolDriverEntry, cause error) {
 	}
 	if removed {
 		p.driverEntries = next
-		p.stickyMap = sync.Map{}
 		p.recordDisabledLocked(firstNonEmptyString(entry.instanceID, entry.name))
 	}
 	p.poolMu.Unlock()
 	if removed {
+		p.clearStickyMap()
 		p.purgeDownloadCachesForAccount(entry.name)
+	}
+}
+
+func (p *Plugin115) disableRuntimeCookieByAccount(accountName, reason string) {
+	accountName = strings.TrimSpace(accountName)
+	if accountName == "" {
+		return
+	}
+	p.poolMu.Lock()
+	removed := false
+	next := make([]*poolDriverEntry, 0, len(p.driverEntries))
+	for _, current := range p.driverEntries {
+		if current != nil && (current.name == accountName || current.configName == accountName) {
+			removed = true
+			p.recordDisabledLocked(firstNonEmptyString(current.instanceID, current.name))
+			continue
+		}
+		next = append(next, current)
+	}
+	if removed {
+		p.driverEntries = next
+	}
+	p.poolMu.Unlock()
+	if removed {
+		if p.logger != nil {
+			p.logger.Warn("auto-disabled 115 account after WAF/cookie failure", zap.String("account", accountName), zap.String("reason", reason))
+		}
+		p.clearStickyMap()
+		p.purgeDownloadCachesForAccount(accountName)
 	}
 }
 
@@ -763,7 +825,10 @@ func downloadURLSafetyMarginFor(remaining time.Duration) time.Duration {
 }
 
 func (p *Plugin115) downloadCacheTTL(rawURL string, now time.Time) time.Duration {
-	fallback := time.Duration(p.cacheTTL) * time.Second
+	p.poolMu.RLock()
+	ttlSec := p.cacheTTL
+	p.poolMu.RUnlock()
+	fallback := time.Duration(ttlSec) * time.Second
 	ttl := fallback
 	cappedByExpiry := false
 	var remaining time.Duration
@@ -913,6 +978,7 @@ func (p *Plugin115) claimBackgroundRefresh(cacheKey string, now time.Time) bool 
 }
 
 func (p *Plugin115) spawnBackgroundRefresh(groupKey string, fetch func(context.Context) *redirectResolveResult) {
+	parentCtx := p.backgroundContext()
 	go func() {
 		defer func() {
 			if rec := recover(); rec != nil && p.logger != nil {
@@ -920,12 +986,13 @@ func (p *Plugin115) spawnBackgroundRefresh(groupKey string, fetch func(context.C
 			}
 		}()
 		ch := p.downloadGroup.DoChan(groupKey, func() (any, error) {
-			ctx, cancel := context.WithTimeout(context.Background(), redirectResolveTimeout)
+			ctx, cancel := context.WithTimeout(parentCtx, redirectResolveTimeout)
 			defer cancel()
 			return fetch(ctx), nil
 		})
 		select {
 		case <-ch:
+		case <-parentCtx.Done():
 		case <-time.After(redirectResolveTimeout):
 		}
 	}()
@@ -1031,13 +1098,13 @@ func (p *Plugin115) cleanPathFailureCache(now time.Time) {
 
 func (p *Plugin115) cleanExpiredSticky() {
 	now := time.Now()
-	p.stickyMap.Range(func(key, value any) bool {
-		se := value.(*stickyEntry)
-		if now.After(se.expiresAt) {
-			p.stickyMap.Delete(key)
+	p.stickyMu.Lock()
+	for key, se := range p.stickyMap {
+		if se == nil || now.After(se.expiresAt) {
+			delete(p.stickyMap, key)
 		}
-		return true
-	})
+	}
+	p.stickyMu.Unlock()
 	p.coPlayMu.Lock()
 	for key, session := range p.coPlaySessions {
 		if now.After(session.ExpiresAt) {

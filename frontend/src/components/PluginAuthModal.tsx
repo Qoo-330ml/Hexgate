@@ -50,8 +50,18 @@ export default function PluginAuthModal({
     }
   }
 
+  const onCloseRef = useRef(onClose)
+  const onCompletedRef = useRef(onCompleted)
+  const startParamsRef = useRef(startParams)
+  useEffect(() => {
+    onCloseRef.current = onClose
+    onCompletedRef.current = onCompleted
+    startParamsRef.current = startParams
+  }, [onClose, onCompleted, startParams])
+  const flowId = flow?.id ?? ""
+
   const startFlow = useCallback(async () => {
-    if (!flow || !activeRef.current) return
+    if (!flowId || !activeRef.current) return
     setStatus("loading")
     setErrorMsg("")
     setMessage("")
@@ -62,9 +72,9 @@ export default function PluginAuthModal({
       const ac = new AbortController()
       abortRef.current = ac
 
-      const res = await apiFetch(`/api/plugins/${encodeURIComponent(pluginId)}/auth/${encodeURIComponent(flow.id)}/start`, {
+      const res = await apiFetch(`/api/plugins/${encodeURIComponent(pluginId)}/auth/${encodeURIComponent(flowId)}/start`, {
         method: "POST",
-        body: JSON.stringify({ params: startParams ?? {} }),
+        body: JSON.stringify({ params: startParamsRef.current ?? {} }),
         signal: ac.signal,
       })
       const json = await res.json()
@@ -74,8 +84,8 @@ export default function PluginAuthModal({
 
       if (json.status === "completed") {
         setStatus("success")
-        onCompleted((json.result as Record<string, unknown>) || {})
-        onClose()
+        onCompletedRef.current((json.result as Record<string, unknown>) || {})
+        onCloseRef.current()
         return
       }
 
@@ -106,7 +116,7 @@ export default function PluginAuthModal({
           const pollAc = new AbortController()
           abortRef.current = pollAc
           const pollRes = await apiFetch(
-            `/api/plugins/${encodeURIComponent(pluginId)}/auth/${encodeURIComponent(flow.id)}/status?session_id=${encodeURIComponent(sessionId)}`,
+            `/api/plugins/${encodeURIComponent(pluginId)}/auth/${encodeURIComponent(flowId)}/status?session_id=${encodeURIComponent(sessionId)}`,
             { signal: pollAc.signal }
           )
           const pollJson = await pollRes.json()
@@ -118,8 +128,8 @@ export default function PluginAuthModal({
           }
           if (pollJson.status === "completed") {
             setStatus("success")
-            onCompleted((pollJson.result as Record<string, unknown>) || {})
-            onClose()
+            onCompletedRef.current((pollJson.result as Record<string, unknown>) || {})
+            onCloseRef.current()
             return
           }
           if (pollJson.status === "scanned") {
@@ -144,17 +154,17 @@ export default function PluginAuthModal({
       setStatus("error")
       setErrorMsg(err instanceof Error ? err.message : "启动认证失败")
     }
-  }, [flow, onClose, onCompleted, pluginId, startParams])
+  }, [flowId, pluginId])
 
   useEffect(() => {
-    if (!open || !flow) {
+    if (!open || !flowId) {
       stop()
       return
     }
     activeRef.current = true
     void startFlow()
     return () => stop()
-  }, [flow, open, startFlow, stop])
+  }, [flowId, open, startFlow, stop])
 
   if (!open || !flow) return null
 

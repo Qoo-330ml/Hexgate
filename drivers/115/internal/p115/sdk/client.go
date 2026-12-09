@@ -70,13 +70,10 @@ func (c *Pan115Client) SetProxy(proxy string) *Pan115Client {
 }
 
 func (c *Pan115Client) NewRequest() *resty.Request {
-	c.Request = c.Client.R()
-	return c.Request
+	// Return a fresh per-call request without mutating shared c.Request under concurrent access.
+	return c.Client.R()
 }
 
 func (c *Pan115Client) GetRequest() *resty.Request {
-	if c.Request != nil {
-		return c.Request
-	}
-	return c.NewRequest()
+	return c.Client.R()
 }

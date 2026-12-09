@@ -281,7 +281,8 @@ func copyVFSToLocal(ctx context.Context, remote *managedCloudDriver, req fileOpe
 			}
 			continue
 		}
-		if err := downloadVFSFile(ctx, remote, item.ID, filepath.Join(targetDir, item.Name)); err != nil {
+		fileRef := firstFileManagerNonEmpty(item.ID, "/"+clean115ManagedPath(item.Path))
+		if err := downloadVFSFile(ctx, remote, fileRef, filepath.Join(targetDir, item.Name)); err != nil {
 			result.Failed++
 			result.Failures = append(result.Failures, fmt.Sprintf("%s: %v", item.Name, err))
 			continue
@@ -597,8 +598,9 @@ func copyCloudToCloud(ctx context.Context, source, target *managedCloudDriver, r
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
+		itemRef := firstFileManagerNonEmpty(item.ID, "/"+clean115ManagedPath(item.Path))
 		if !item.IsDir {
-			if err := relayFile(item.ID, item.Name, basePath); err != nil {
+			if err := relayFile(itemRef, item.Name, basePath); err != nil {
 				result.Failed++
 				result.Failures = append(result.Failures, fmt.Sprintf("%s: %v", item.Name, err))
 			}
@@ -610,7 +612,7 @@ func copyCloudToCloud(ctx context.Context, source, target *managedCloudDriver, r
 			result.Failures = append(result.Failures, fmt.Sprintf("%s: %v", item.Name, err))
 			continue
 		}
-		entries, err := source.Driver.ExportDirTreeEntries(ctx, item.ID, clean115ManagedPath(item.Path), 5*time.Minute)
+		entries, err := source.Driver.ExportDirTreeEntries(ctx, itemRef, clean115ManagedPath(item.Path), 5*time.Minute)
 		if err != nil {
 			result.Failed++
 			result.Failures = append(result.Failures, fmt.Sprintf("%s: %v", item.Name, err))

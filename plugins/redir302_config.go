@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -304,6 +303,10 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 			continue
 		}
 		name := cookieEntryDisplayName(ge.Name, "personal", i)
+		if _, dup := seenPoolNames[name]; dup {
+			continue
+		}
+		seenPoolNames[name] = struct{}{}
 		id := fmt.Sprintf("legacy-personal-%d-%s", i, name)
 		poolInstances = append(poolInstances, vfsplugin.InstanceConfig{
 			ID:      id,
@@ -311,7 +314,12 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 			Type:    "115",
 			Enabled: true,
 			Token:   ge.Cookie,
-			Extra:   map[string]any{"role": "personal"},
+			Extra: map[string]any{
+				"role":                  "personal",
+				"guest_cleanup_enabled": ge.GuestCleanupEnabled,
+				"guest_cleanup_low":     ge.GuestCleanupLow,
+				"guest_cleanup_high":    ge.GuestCleanupHigh,
+			},
 		})
 		for _, userID := range userIDs {
 			uk := opaqueUserKey(userID)
@@ -319,6 +327,15 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 			poolUserKeyMap[uk] = id
 		}
 	}
+
+	poolExtra := map[string]any{}
+	if cfg.Cookies.DailyBudget > 0 {
+		poolExtra["daily_budget"] = cfg.Cookies.DailyBudget
+	}
+	if cfg.Cookies.DownloadQPS > 0 {
+		poolExtra["download_qps"] = cfg.Cookies.DownloadQPS
+	}
+	seedPickCodes := r.snapshotPickCodes(50000)
 
 	poolCfg := &vfsplugin.StreamPoolConfig{
 		Instances:          poolInstances,
@@ -330,27 +347,83 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 		CoPlayCopyDir:      cfg.Cookies.CoPlayCopyDir,
 		CoPlaySessionTTL:   cfg.Cookies.CoPlaySessionTTL,
 		UserKeyMap:         poolUserKeyMap,
+		SeedPickCodes:      seedPickCodes,
+		Extra:              poolExtra,
 	}
 
+	var nextCDN *http.Client
+	if len(driverEntries) > 0 && driverEntries[0].cookie != "" {
+		nextCDN = newCDNHTTPClient(driverEntries[0].cookie, "")
+	} else if len(storageEntries) > 0 && storageEntries[0].vfsDriver != nil {
+		nextCDN = storageEntries[0].vfsDriver.CDNClient()
+	}
+
+	r.stateMu.Lock()
 	r.driverEntries = driverEntries
 	r.storageEntries = storageEntries
 	r.userKeyMap = userKeyMap
+	r.userAccountsLoadedAt = time.Now()
+	r.cdnClient = nextCDN
+	r.stateMu.Unlock()
+
 	r.poolCfg = poolCfg
 	r.poolSyncMu.Lock()
 	r.poolSynced = false
 	r.poolSyncedSock = ""
+	r.poolSyncedBootID = ""
 	r.poolSyncMu.Unlock()
 
-	r.userAccountsLoadedAt = time.Now()
-	if len(storageEntries) > 0 && storageEntries[0].vfsDriver != nil {
-		r.cdnClient = storageEntries[0].vfsDriver.CDNClient()
-	} else if len(driverEntries) > 0 && driverEntries[0].cookie != "" {
-		r.cdnClient = newCDNHTTPClient(driverEntries[0].cookie, "")
-	} else {
-		r.cdnClient = nil
-	}
-	r.stickyMap = sync.Map{}
+	r.clearStickyMap()
 	return false
+}
+
+func (r *Redir302) clearStickyMap() {
+	r.stickyMap.Range(func(k, _ any) bool {
+		r.stickyMap.Delete(k)
+		return true
+	})
+}
+
+func (r *Redir302) snapshotDriverEntries() []*driverEntry {
+	if r == nil {
+		return nil
+	}
+	r.stateMu.RLock()
+	out := r.driverEntries
+	r.stateMu.RUnlock()
+	return out
+}
+
+func (r *Redir302) snapshotStorageEntries() []*driverEntry {
+	if r == nil {
+		return nil
+	}
+	r.stateMu.RLock()
+	out := r.storageEntries
+	r.stateMu.RUnlock()
+	return out
+}
+
+func (r *Redir302) snapshotPickCodes(limit int) map[string]string {
+	if r == nil {
+		return nil
+	}
+	out := make(map[string]string)
+	r.pathPickCodeCache.Range(func(k, v any) bool {
+		if limit > 0 && len(out) >= limit {
+			return false
+		}
+		ks, ok1 := k.(string)
+		vs, ok2 := v.(string)
+		if ok1 && ok2 && ks != "" && vs != "" {
+			out[ks] = vs
+		}
+		return true
+	})
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func stringFromMap(m map[string]any, key string) string {
@@ -366,10 +439,14 @@ func (r *Redir302) userKeyForEmbyUser(embyUserID string) string {
 	if embyUserID == "" {
 		return ""
 	}
+	r.stateMu.RLock()
+	uk := ""
 	if r.userKeyMap != nil {
-		if uk, ok := r.userKeyMap[embyUserID]; ok {
-			return uk
-		}
+		uk = r.userKeyMap[embyUserID]
+	}
+	r.stateMu.RUnlock()
+	if uk != "" {
+		return uk
 	}
 	return opaqueUserKey(embyUserID)
 }
@@ -628,27 +705,58 @@ func (r *Redir302) disableInstanceRefs(refs []string, configName, cookie, reason
 	if configName != "" || cookie != "" {
 		removed = r.removeRuntimeCookieLocked(configName, cookie)
 	} else if len(refSet) > 0 {
-		var next []*driverEntry
+		r.stateMu.Lock()
+		next := make([]*driverEntry, 0, len(r.driverEntries))
+		var removedNames []string
 		for _, current := range r.driverEntries {
 			if current == nil {
 				continue
 			}
 			if _, hit := refSet[current.instanceID]; hit {
 				removed = true
-				r.purgeDownloadCachesForAccount(current.name)
+				removedNames = append(removedNames, current.name)
 				continue
 			}
 			if _, hit := refSet[current.name]; hit {
 				removed = true
-				r.purgeDownloadCachesForAccount(current.name)
+				removedNames = append(removedNames, current.name)
 				continue
 			}
 			next = append(next, current)
 		}
 		if removed {
 			r.driverEntries = next
-			r.stickyMap = sync.Map{}
 		}
+		r.stateMu.Unlock()
+		if removed {
+			r.clearStickyMap()
+			for _, name := range removedNames {
+				r.purgeDownloadCachesForAccount(name)
+			}
+		}
+	}
+
+	if (changed || removed) && r.poolCfg != nil {
+		filtered := make([]vfsplugin.InstanceConfig, 0, len(r.poolCfg.Instances))
+		for _, inst := range r.poolCfg.Instances {
+			if _, hit := refSet[strings.TrimSpace(inst.ID)]; hit {
+				continue
+			}
+			if _, hit := refSet[strings.TrimSpace(inst.Name)]; hit {
+				continue
+			}
+			if configName != "" && sameCookieEntry(inst.Name, inst.Token, configName, cookie) {
+				continue
+			}
+			filtered = append(filtered, inst)
+		}
+		cp := *r.poolCfg
+		cp.Instances = filtered
+		r.poolCfg = &cp
+		r.poolSyncMu.Lock()
+		r.poolSynced = false
+		r.poolSyncedBootID = ""
+		r.poolSyncMu.Unlock()
 	}
 
 	if changed || removed {
@@ -669,7 +777,9 @@ func (r *Redir302) disableInstanceRefs(refs []string, configName, cookie, reason
 func (r *Redir302) removeRuntimeCookieLocked(name, cookie string) bool {
 	removed := false
 	removedAccounts := make([]string, 0, 1)
-	nextEntries := r.driverEntries[:0]
+
+	r.stateMu.Lock()
+	nextEntries := make([]*driverEntry, 0, len(r.driverEntries))
 	for _, current := range r.driverEntries {
 		if sameCookieEntry(current.configName, current.cookie, name, cookie) {
 			removed = true
@@ -680,17 +790,19 @@ func (r *Redir302) removeRuntimeCookieLocked(name, cookie string) bool {
 		}
 		nextEntries = append(nextEntries, current)
 	}
-	r.driverEntries = nextEntries
 	if !removed {
+		r.stateMu.Unlock()
 		return false
 	}
-
+	r.driverEntries = nextEntries
 	if len(r.driverEntries) > 0 && r.driverEntries[0].cookie != "" {
 		r.cdnClient = newCDNHTTPClient(r.driverEntries[0].cookie, "")
 	} else {
 		r.cdnClient = nil
 	}
-	r.stickyMap = sync.Map{}
+	r.stateMu.Unlock()
+
+	r.clearStickyMap()
 	for _, accountName := range removedAccounts {
 		if purged := r.purgeDownloadCachesForAccount(accountName); purged > 0 && r.logger != nil {
 			r.logger.Info("purged download caches for removed account",
@@ -861,7 +973,7 @@ func (r *Redir302) handleCacheLoad(w http.ResponseWriter, req *http.Request) err
 		}
 	}
 	if len(seedMap) > 0 {
-		if pool, _ := r.activePoolResolver(req.Context()); pool != nil {
+		if pool, _, _ := r.activePoolResolver(req.Context()); pool != nil {
 			r.configMu.Lock()
 			var baseCfg vfsplugin.StreamPoolConfig
 			if r.poolCfg != nil {
@@ -933,7 +1045,7 @@ func (r *Redir302) handleCacheInvalidate(w http.ResponseWriter, req *http.Reques
 		}
 	}
 	if pluginReq != nil {
-		if pool, _ := r.activePoolResolver(req.Context()); pool != nil {
+		if pool, _, _ := r.activePoolResolver(req.Context()); pool != nil {
 			if resp, pErr := pool.InvalidateStreamCache(req.Context(), *pluginReq); pErr == nil && resp != nil {
 				removed += resp.Removed
 			}

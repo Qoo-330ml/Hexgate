@@ -77,11 +77,15 @@ export default function UploadConfigDialog({ open, onOpenChange, onSaved }: Uplo
   const [loaded, setLoaded] = useState(false)
   const folderBrowseDisabledReason = hasActiveCloudStorage(config) ? "" : "未配置可用的 115 Cookie 或 WebDAV / OpenList 云存储，无法浏览云端目录；你仍可手动输入路径。"
   const driverOptions = listCloudDriverOptions(config)
-  const customStorageNames = new Set(
-    (config.storages ?? [])
+  const customStorageNames = new Set([
+    ...(config.storages ?? [])
       .map(s => s.name?.trim())
-      .filter((name): name is string => Boolean(name))
-  )
+      .filter((name): name is string => Boolean(name)),
+    ...(config.plugins?.instances ?? [])
+      .filter(inst => inst.type !== "115")
+      .map(inst => inst.name?.trim())
+      .filter((name): name is string => Boolean(name)),
+  ])
 
   useEffect(() => {
     if (open && !loaded) {

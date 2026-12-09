@@ -9,6 +9,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 func (s *Service) ReorganizeRecord(ctx context.Context, id uint, req ManualReorganizeRequest) (*database.OrganizerRecord, error) {
@@ -88,12 +89,25 @@ func (s *Service) ReorganizeRecord(ctx context.Context, id uint, req ManualReorg
 			s.recordOrganizerFailure("manual_failed", record.OriginalName, record.OriginalPath, message)
 			return nil, err
 		}
+		file.ID = renamedFileRef(file.ID, newName)
+		if isPathBasedFileID(file.PickCode) {
+			file.PickCode = file.ID
+		}
+		file.Name = newName
 	}
 	if err := drv.Move(ctx, dest.ID, file.ID); err != nil {
 		message := fmt.Sprintf("手动移动失败: %v", err)
 		_ = s.store.UpdateOrganizerRecord(record.ID, map[string]any{"status": "failed", "message": message, "manual_override": true})
 		s.recordOrganizerFailure("manual_failed", record.OriginalName, record.OriginalPath, message)
 		return nil, err
+	}
+	if isPathBasedFileID(file.ID) {
+		movedRef := vfs.CleanPath(finalPath)
+		file.ID = movedRef
+		file.Path = movedRef
+		if isPathBasedFileID(file.PickCode) {
+			file.PickCode = movedRef
+		}
 	}
 	values := map[string]any{
 		"media_type":      req.MediaType,

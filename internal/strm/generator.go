@@ -636,6 +636,9 @@ func (c *strmPathCache) ensureDirID(ctx context.Context, path string) (string, e
 }
 
 func downloadFile(ctx context.Context, client *http.Client, info *vfs.DownloadInfo, localPath string) error {
+	if info == nil || strings.TrimSpace(info.URL) == "" {
+		return fmt.Errorf("下载信息为空")
+	}
 	req, err := http.NewRequestWithContext(ctx, "GET", info.URL, nil)
 	if err != nil {
 		return err
@@ -691,7 +694,7 @@ func GenerateForPath(ctx context.Context, drv StrmDriver, rootPath, outputDir st
 	log("模式: %s | 剔除前缀: %d | STRM形式: %s", task.Mode, task.StripPrefix, task.StrmFormat)
 
 	target, err := drv.GetFileByPath(ctx, cleanRoot)
-	if err != nil || target.IsDirFlag != 1 {
+	if err != nil || target == nil || target.IsDirFlag != 1 {
 		return stats, fmt.Errorf("找不到目录: '%s'", cleanRoot)
 	}
 	rootCID := target.ID

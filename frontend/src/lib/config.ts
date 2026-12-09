@@ -609,8 +609,13 @@ export const defaultConfig: ConfigData = {
 }
 
 export function mergeDefaults(data: ConfigInput = {}): ConfigData {
+  const raw = (data ?? {}) as Record<string, unknown>
+  const rawPlugins = (data?.plugins ?? {}) as Record<string, unknown>
+  const migrated = Boolean(rawPlugins.migrated)
   return {
+    ...(raw as Partial<ConfigData>),
     cookies: {
+      ...((data?.cookies ?? {}) as Record<string, unknown>),
       cache_ttl: data?.cookies?.cache_ttl ?? defaultConfig.cookies.cache_ttl,
       sticky_ttl: data?.cookies?.sticky_ttl ?? defaultConfig.cookies.sticky_ttl,
       qps: data?.cookies?.qps ?? defaultConfig.cookies.qps,
@@ -625,6 +630,7 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       guest_cookies: data.cookies?.guest_cookies?.map(e => ({ ...defaultCookieEntry, ...e })) ?? [],
     },
     open_platform: {
+      ...((data?.open_platform ?? {}) as Record<string, unknown>),
       client_id: data?.open_platform?.client_id ?? "",
       client_secret: data?.open_platform?.client_secret ?? "",
       redirect_uri: data?.open_platform?.redirect_uri ?? "",
@@ -638,9 +644,10 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
         }))
       : [],
     plugins: {
+      ...rawPlugins,
       instances: (() => {
         const rawInstances = Array.isArray(data?.plugins?.instances) ? data.plugins.instances : []
-        if (rawInstances.length > 0) {
+        if (rawInstances.length > 0 || migrated) {
           return rawInstances.map((inst, idx) => {
             const pType = normalizePluginType(inst.type) || "webdav"
             const name = (inst.name ?? "").trim()
@@ -690,12 +697,14 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       })(),
     },
     system: {
+      ...((data?.system ?? {}) as Record<string, unknown>),
       host: data?.system?.host ?? defaultConfig.system.host,
       public_host: data?.system?.public_host ?? defaultConfig.system.public_host,
       proxy: data?.system?.proxy ?? defaultConfig.system.proxy,
       webhook_api_key: data?.system?.webhook_api_key ?? defaultConfig.system.webhook_api_key,
     },
     emby: {
+      ...((data?.emby ?? {}) as Record<string, unknown>),
       url: data?.emby?.url ?? defaultConfig.emby.url,
       api_key: data?.emby?.api_key ?? defaultConfig.emby.api_key,
       hexgate_strm_path: data?.emby?.hexgate_strm_path ?? data?.strm?.output_dir ?? defaultConfig.emby.hexgate_strm_path,
@@ -708,6 +717,7 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       additional_servers: Array.isArray(data?.emby?.additional_servers) ? data.emby.additional_servers : defaultConfig.emby.additional_servers,
     },
     emby_monitor: {
+      ...((data?.emby_monitor ?? {}) as Record<string, unknown>),
       enabled: data?.emby_monitor?.enabled ?? defaultConfig.emby_monitor.enabled,
       check_interval: data?.emby_monitor?.check_interval ?? defaultConfig.emby_monitor.check_interval,
       alert_threshold: data?.emby_monitor?.alert_threshold ?? defaultConfig.emby_monitor.alert_threshold,
@@ -728,14 +738,17 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       },
     },
     ip_location: {
+      ...((data?.ip_location ?? {}) as Record<string, unknown>),
       use_geocache: data?.ip_location?.use_geocache ?? defaultConfig.ip_location.use_geocache,
       timeout: data?.ip_location?.timeout ?? defaultConfig.ip_location.timeout,
       cache_ttl: data?.ip_location?.cache_ttl ?? defaultConfig.ip_location.cache_ttl,
     },
     strm: {
+      ...((data?.strm ?? {}) as Record<string, unknown>),
       tasks: data.strm?.tasks?.map(e => {
         const task = e as Partial<StrmTask>
         return {
+          ...task,
           name: task.name ?? defaultStrmTask.name,
           enabled: task.enabled ?? defaultStrmTask.enabled,
           path: task.path ?? defaultStrmTask.path,
@@ -757,10 +770,12 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       metadata_exts: data?.strm?.metadata_exts ?? defaultConfig.strm.metadata_exts,
     },
     organizer: {
+      ...((data?.organizer ?? {}) as Record<string, unknown>),
       tmdb_api_key: data?.organizer?.tmdb_api_key ?? defaultConfig.organizer.tmdb_api_key,
       language: data?.organizer?.language ?? defaultConfig.organizer.language,
       region: data?.organizer?.region ?? defaultConfig.organizer.region,
       share_transfer: {
+        ...((data?.organizer?.share_transfer ?? {}) as Record<string, unknown>),
         enabled: data?.organizer?.share_transfer?.enabled ?? defaultConfig.organizer.share_transfer.enabled,
         save_path: data?.organizer?.share_transfer?.save_path ?? defaultConfig.organizer.share_transfer.save_path,
         auto_organize: data?.organizer?.share_transfer?.auto_organize ?? defaultConfig.organizer.share_transfer.auto_organize,

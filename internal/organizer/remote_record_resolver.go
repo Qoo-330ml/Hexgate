@@ -21,13 +21,22 @@ type organizerRecordIdentityStore interface {
 	GetPickCodeByPath(path string) (string, error)
 }
 
+func isPathBasedFileID(id string) bool {
+	return strings.HasPrefix(strings.TrimSpace(id), "/")
+}
+
 func resolveRemoteOrganizerRecordFile(ctx context.Context, pathCache *organizerPathCache, drv organizerRecordRemoteDriver, record *database.OrganizerRecord, identityStore organizerRecordIdentityStore) (*vfs.File, error) {
 	paths := organizerRecordPaths(record)
 	identityAttempted := false
+	pathBasedIdentity := false
 	var identityErrors []error
 	if record != nil && strings.TrimSpace(record.RemoteFileID) != "" {
-		identityAttempted = true
 		fileID := strings.TrimSpace(record.RemoteFileID)
+		if isPathBasedFileID(fileID) {
+			pathBasedIdentity = true
+		} else {
+			identityAttempted = true
+		}
 		file, err := drv.GetFileInfo(ctx, fileID)
 		if err == nil {
 			err = validateOrganizerRecordFileIdentity(record, file)
@@ -38,8 +47,12 @@ func resolveRemoteOrganizerRecordFile(ctx context.Context, pathCache *organizerP
 		identityErrors = append(identityErrors, fmt.Errorf("file_id %s: %w", fileID, err))
 	}
 	if record != nil && strings.TrimSpace(record.PickCode) != "" {
-		identityAttempted = true
 		pickCode := strings.TrimSpace(record.PickCode)
+		if isPathBasedFileID(pickCode) {
+			pathBasedIdentity = true
+		} else {
+			identityAttempted = true
+		}
 		file, err := drv.GetFileByPickCode(ctx, pickCode)
 		if err == nil && file != nil && file.PickCode == "" {
 			file.PickCode = pickCode
@@ -52,7 +65,10 @@ func resolveRemoteOrganizerRecordFile(ctx context.Context, pathCache *organizerP
 		}
 		identityErrors = append(identityErrors, fmt.Errorf("pickcode 定位失败: %w", err))
 	}
-	if identityAttempted {
+	// For opaque numeric ID backends (115), identity mismatch/missing means the file was deleted.
+	// For path-based VFS backends (WebDAV/OpenList), ID changes whenever a file is moved or renamed,
+	// so fall through to CurrentPath resolution below.
+	if identityAttempted && !pathBasedIdentity {
 		return nil, fmt.Errorf("115 文件已删除、不可用或身份不一致: %w", errors.Join(identityErrors...))
 	}
 
@@ -116,10 +132,14 @@ func validateOrganizerRecordFileIdentity(record *database.OrganizerRecord, file 
 		return nil
 	}
 	if expected := strings.TrimSpace(record.RemoteFileID); expected != "" && file.ID != expected {
-		return fmt.Errorf("file_id 不一致: got %s, want %s", file.ID, expected)
+		if !(isPathBasedFileID(expected) && isPathBasedFileID(file.ID)) {
+			return fmt.Errorf("file_id 不一致: got %s, want %s", file.ID, expected)
+		}
 	}
 	if expected := strings.TrimSpace(record.PickCode); expected != "" && file.PickCode != "" && file.PickCode != expected {
-		return fmt.Errorf("pickcode 不一致")
+		if !(isPathBasedFileID(expected) && isPathBasedFileID(file.PickCode)) {
+			return fmt.Errorf("pickcode 不一致")
+		}
 	}
 	if expected := strings.TrimSpace(record.SHA1); expected != "" && file.Sha1 != "" && !strings.EqualFold(file.Sha1, expected) {
 		return fmt.Errorf("SHA1 不一致")

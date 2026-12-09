@@ -105,6 +105,11 @@ type ActionRunner interface {
 	ExecuteAction(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error)
 }
 
+// LongActionRunner executes long-running plugin actions (e.g. local uploads, SHA1, walks) without the 60s metadata timeout.
+type LongActionRunner interface {
+	ExecuteActionLong(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error)
+}
+
 // RapidUploadRangeRequiredError indicates a storage plugin requires a byte-range SHA1 challenge.
 type RapidUploadRangeRequiredError struct {
 	SignKey   string

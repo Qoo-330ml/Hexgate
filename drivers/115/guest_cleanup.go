@@ -42,14 +42,14 @@ func (p *Plugin115) cleanGuestAccountBySpace(ctx context.Context, guest *poolGue
 	if err != nil || space.TotalSize <= 0 {
 		return err
 	}
-	if space.UsedSize*100 < space.TotalSize*int64(high) {
+	if float64(space.UsedSize) < float64(space.TotalSize)*float64(high)/100.0 {
 		return nil
 	}
 	if p.state == nil {
 		return fmt.Errorf("guest cleanup state store unavailable")
 	}
 	records := p.state.ListGuestFilesUnderPath(guest.name, targetDir)
-	targetUsed := space.TotalSize * int64(low) / 100
+	targetUsed := int64(float64(space.TotalSize) * float64(low) / 100.0)
 	selected := guestCleanupCachedFiles(records, space.UsedSize, targetUsed)
 	fileIDs := make([]string, 0, len(selected))
 	for _, file := range selected {
@@ -58,10 +58,18 @@ func (p *Plugin115) cleanGuestAccountBySpace(ctx context.Context, guest *poolGue
 	if len(fileIDs) == 0 {
 		return nil
 	}
-	if err := guest.driver.Delete(ctx, fileIDs...); err != nil {
-		return err
+	const batchSize = 100
+	for start := 0; start < len(fileIDs); start += batchSize {
+		end := start + batchSize
+		if end > len(fileIDs) {
+			end = len(fileIDs)
+		}
+		batch := fileIDs[start:end]
+		if err := guest.driver.Delete(ctx, batch...); err != nil {
+			return err
+		}
+		p.state.DeleteGuestFilesByIDs(guest.name, batch)
 	}
-	p.state.DeleteGuestFilesByIDs(guest.name, fileIDs)
 	return nil
 }
 

@@ -58,6 +58,31 @@ func (d *Driver115) GetUserID() string { return d.userID }
 
 func (d *Driver115) GetUserName() string { return d.userName }
 
+// Close releases idle connections held by the underlying SDK HTTP transport.
+func (d *Driver115) Close() error {
+	if d == nil {
+		return nil
+	}
+	d.mu.RLock()
+	cli := d.client
+	d.mu.RUnlock()
+	if cli != nil && cli.Client != nil {
+		if hc := cli.Client.GetClient(); hc != nil {
+			if tr, ok := hc.Transport.(*http.Transport); ok && tr != nil {
+				tr.CloseIdleConnections()
+			}
+		}
+	}
+	return nil
+}
+
+func (d *Driver115) invalidateDirCache() {
+	d.dirCache.Range(func(key, _ any) bool {
+		d.dirCache.Delete(key)
+		return true
+	})
+}
+
 type Driver115 struct {
 	client      *sdkdriver.Pan115Client
 	cookie      string
@@ -357,7 +382,13 @@ func (d *Driver115) ExportDirTree(ctx context.Context, dirID string, timeout tim
 	checkInterval := 60 * time.Second
 
 	for time.Now().Before(deadline) {
-		time.Sleep(checkInterval)
+		timer := time.NewTimer(checkInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 
 		result, err := d.httpGetExportDirStatus(exportID)
 		if err != nil {
@@ -394,7 +425,7 @@ func (d *Driver115) ExportDirTree(ctx context.Context, dirID string, timeout tim
 		if len(data) >= 2 && data[0] == 0xFF && data[1] == 0xFE {
 			textContent = decodeUTF16LE(data[2:])
 		} else if len(data) >= 2 && data[0] == 0xFE && data[1] == 0xFF {
-			textContent = decodeUTF16LE(data[2:])
+			textContent = decodeUTF16BE(data[2:])
 		} else if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
 			textContent = string(data[3:])
 		} else {
@@ -1465,6 +1496,21 @@ func decodeUTF16LE(data []byte) string {
 	return string(runes)
 }
 
+func decodeUTF16BE(data []byte) string {
+	if len(data) < 2 {
+		return ""
+	}
+	if len(data)%2 != 0 {
+		data = data[:len(data)-1]
+	}
+	u16s := make([]uint16, len(data)/2)
+	for i := range u16s {
+		u16s[i] = binary.BigEndian.Uint16(data[i*2:])
+	}
+	runes := utf16.Decode(u16s)
+	return string(runes)
+}
+
 var treePrefixes = []string{"|——", "|-"}
 
 func parseExportDirTree(content string, rootPath string) []string {
@@ -1550,65 +1596,93 @@ func (d *Driver115) ListFilesRecursive(ctx context.Context, dirID, rootPath stri
 		defer close(ch)
 
 		var mu sync.Mutex
+		cond := sync.NewCond(&mu)
 		seenDirs := make(map[string]bool)
-		queue := make(chan workDir, 5000)
-		var wg sync.WaitGroup
-		var activeWork sync.WaitGroup
+		pending := []workDir{{CID: dirID, Path: rootPath}}
+		active := 0
+		done := false
 
-		activeWork.Add(1)
-		queue <- workDir{dirID, rootPath}
+		go func() {
+			<-ctx.Done()
+			mu.Lock()
+			done = true
+			cond.Broadcast()
+			mu.Unlock()
+		}()
 
 		workerCount := 6
 		apiDelay := time.Duration(delayMs) * time.Millisecond
+		var wg sync.WaitGroup
 
 		for i := 0; i < workerCount; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for wd := range queue {
+				for {
 					mu.Lock()
-					if seenDirs[wd.CID] {
+					for len(pending) == 0 && !done && active > 0 {
+						cond.Wait()
+					}
+					if done || len(pending) == 0 {
 						mu.Unlock()
-						activeWork.Done()
+						return
+					}
+					wd := pending[0]
+					pending = pending[1:]
+					if seenDirs[wd.CID] {
+						if len(pending) == 0 && active == 0 {
+							done = true
+							cond.Broadcast()
+						}
+						mu.Unlock()
 						continue
 					}
 					seenDirs[wd.CID] = true
+					active++
 					mu.Unlock()
 
-					time.Sleep(apiDelay)
-
-					files, err := d.ListFiles(ctx, wd.CID)
-					if err != nil {
-						log.Warnf("ListFilesRecursive: list failed [%s]: %v", wd.Path, err)
-						activeWork.Done()
-						continue
+					if apiDelay > 0 {
+						timer := time.NewTimer(apiDelay)
+						select {
+						case <-ctx.Done():
+							timer.Stop()
+						case <-timer.C:
+						}
 					}
 
-					for _, f := range files {
-						f.Path = wd.Path + "/" + f.Name
-						if f.IsDirFlag == 1 {
-							activeWork.Add(1)
-							select {
-							case queue <- workDir{f.ID, f.Path}:
-							case <-ctx.Done():
-								activeWork.Done()
-							}
+					var subDirs []workDir
+					if ctx.Err() == nil {
+						files, err := d.ListFiles(ctx, wd.CID)
+						if err != nil {
+							log.Warnf("ListFilesRecursive: list failed [%s]: %v", wd.Path, err)
 						} else {
-							select {
-							case ch <- f:
-							case <-ctx.Done():
+							for _, f := range files {
+								f.Path = wd.Path + "/" + f.Name
+								if f.IsDirFlag == 1 {
+									subDirs = append(subDirs, workDir{CID: f.ID, Path: f.Path})
+								} else {
+									select {
+									case ch <- f:
+									case <-ctx.Done():
+									}
+								}
 							}
 						}
 					}
-					activeWork.Done()
+
+					mu.Lock()
+					if !done && len(subDirs) > 0 {
+						pending = append(pending, subDirs...)
+					}
+					active--
+					if len(pending) == 0 && active == 0 {
+						done = true
+					}
+					cond.Broadcast()
+					mu.Unlock()
 				}
 			}()
 		}
-
-		go func() {
-			activeWork.Wait()
-			close(queue)
-		}()
 
 		wg.Wait()
 	}()
@@ -1750,11 +1824,24 @@ func (d *Driver115) getFileByPath(ctx context.Context, targetPath string, useCac
 	if listErr != nil {
 		return nil, fmt.Errorf("file lookup failed: %w", listErr)
 	}
-	for _, f := range files {
-		if f.Name == fileName {
+	var fallback *models.File
+	for i := range files {
+		f := files[i]
+		if f.Name != fileName {
+			continue
+		}
+		if f.CID == parentID || (parentID == "0" && (f.CID == "" || f.CID == "0")) {
 			f.Path = cleanPath
 			return &f, nil
 		}
+		if fallback == nil && f.CID == "" {
+			cp := f
+			cp.Path = cleanPath
+			fallback = &cp
+		}
+	}
+	if fallback != nil {
+		return fallback, nil
 	}
 	return nil, fmt.Errorf("file not found: %s", targetPath)
 }
@@ -1907,8 +1994,12 @@ func (d *Driver115) tryRapidUpload(client *sdkdriver.Pan115Client, dirID, fileNa
 }
 
 func (d *Driver115) uploadWithoutRapid(client *sdkdriver.Pan115Client, dirID, fileName string, fileSize int64, r io.ReadSeeker, resolvePickCode bool) (*models.UploadResult, error) {
-	if ok, err := client.UploadAvailable(); err != nil || !ok {
+	ok, err := client.UploadAvailable()
+	if err != nil {
 		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("115 upload unavailable")
 	}
 	digest, err := client.GetDigestResult(r)
 	if err != nil {
@@ -2023,7 +2114,7 @@ func (d *Driver115) MakeDir(ctx context.Context, parentID, dirName string) (*mod
 	}
 	return &models.File{
 		ID:        dirID,
-		CID:       dirID,
+		CID:       parentID,
 		Name:      dirName,
 		IsDirFlag: 1,
 	}, nil
@@ -2034,7 +2125,11 @@ func (d *Driver115) Delete(ctx context.Context, fileIDs ...string) error {
 	if err != nil {
 		return err
 	}
-	return client.Delete(fileIDs...)
+	if err := client.Delete(fileIDs...); err != nil {
+		return err
+	}
+	d.invalidateDirCache()
+	return nil
 }
 
 func (d *Driver115) Move(ctx context.Context, dstDirID string, fileIDs ...string) error {
@@ -2042,7 +2137,11 @@ func (d *Driver115) Move(ctx context.Context, dstDirID string, fileIDs ...string
 	if err != nil {
 		return err
 	}
-	return client.Move(dstDirID, fileIDs...)
+	if err := client.Move(dstDirID, fileIDs...); err != nil {
+		return err
+	}
+	d.invalidateDirCache()
+	return nil
 }
 
 func (d *Driver115) Copy(ctx context.Context, dstDirID string, fileIDs ...string) error {
@@ -2058,7 +2157,11 @@ func (d *Driver115) Rename(ctx context.Context, fileID, newName string) error {
 	if err != nil {
 		return err
 	}
-	return client.Rename(fileID, newName)
+	if err := client.Rename(fileID, newName); err != nil {
+		return err
+	}
+	d.invalidateDirCache()
+	return nil
 }
 
 func (d *Driver115) BatchRename(ctx context.Context, files map[string]string) error {
@@ -2066,7 +2169,11 @@ func (d *Driver115) BatchRename(ctx context.Context, files map[string]string) er
 	if err != nil {
 		return err
 	}
-	return client.BatchRename(files)
+	if err := client.BatchRename(files); err != nil {
+		return err
+	}
+	d.invalidateDirCache()
+	return nil
 }
 
 func (d *Driver115) Search(ctx context.Context, keyword string, dirID string) ([]models.File, error) {

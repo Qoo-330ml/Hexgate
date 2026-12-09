@@ -69,15 +69,16 @@ export default function PluginActionModal({
               )
             }
             if (field.type === "select" && Array.isArray(field.options)) {
-              const strVal = String(rawVal ?? field.default ?? field.options[0] ?? "")
+              const validOptions = field.options.filter(opt => opt !== "")
+              const strVal = String(rawVal ?? field.default ?? validOptions[0] ?? "")
               return (
                 <div key={field.key} className="space-y-1.5">
                   <Label className="text-xs">{field.label}</Label>
                   <Select value={strVal} onValueChange={v => setValues(prev => ({ ...prev, [field.key]: v }))}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      {field.options.map(opt => (
-                        <SelectItem key={opt || "__empty"} value={opt}>{opt}</SelectItem>
+                      {validOptions.map(opt => (
+                        <SelectItem key={opt} value={opt}>{opt}</SelectItem>
                       ))}
                     </SelectContent>
                   </Select>

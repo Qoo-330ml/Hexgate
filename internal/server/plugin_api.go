@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
@@ -59,18 +60,26 @@ func upsertPluginInstanceHandler(c *gin.Context) {
 		return
 	}
 	if strings.TrimSpace(req.ID) == "" {
-		req.ID = fmt.Sprintf("%s-%s", pluginID, strings.ToLower(strings.ReplaceAll(req.Name, " ", "-")))
+		req.ID = gcfg.DefaultPluginInstanceID(pluginID, req.Name)
 	}
 
 	var savedInst gcfg.PluginInstance
 	var savedCfg *gcfg.Config
+	var replacedOldID string
 	if err := gcfg.Update(configPath, func(cfg *gcfg.Config) error {
 		updated := false
 		for i := range cfg.Plugins.Instances {
 			cur := &cfg.Plugins.Instances[i]
-			if strings.EqualFold(cur.ID, req.ID) || (paramInstanceID == "" && strings.EqualFold(cur.Name, req.Name)) {
+			if strings.EqualFold(cur.ID, req.ID) || (paramInstanceID == "" && strings.EqualFold(cur.Name, req.Name) && gcfg.NormalizePluginStorageType(cur.Type) == pluginID) {
+				if !strings.EqualFold(cur.ID, req.ID) {
+					replacedOldID = cur.ID
+				}
+				// Preserve existing secrets on partial updates when omitted for the same endpoint.
 				if req.Password == "" && strings.TrimSpace(req.BaseURL) == strings.TrimSpace(cur.BaseURL) && cur.Password != "" {
-					// Preserve password/token only if explicitly omitted by partial updates? Keep empty if cleared explicitly.
+					req.Password = cur.Password
+				}
+				if req.Token == "" && strings.TrimSpace(req.BaseURL) == strings.TrimSpace(cur.BaseURL) && cur.Token != "" {
+					req.Token = cur.Token
 				}
 				*cur = req
 				updated = true
@@ -90,9 +99,17 @@ func upsertPluginInstanceHandler(c *gin.Context) {
 
 	if savedCfg != nil {
 		for _, inst := range savedCfg.Plugins.Instances {
-			if strings.EqualFold(inst.Name, req.Name) {
+			if strings.EqualFold(inst.ID, req.ID) {
 				savedInst = inst
 				break
+			}
+		}
+		if savedInst.ID == "" {
+			for _, inst := range savedCfg.Plugins.Instances {
+				if strings.EqualFold(inst.Name, req.Name) && gcfg.NormalizePluginStorageType(inst.Type) == pluginID {
+					savedInst = inst
+					break
+				}
 			}
 		}
 		if store != nil {
@@ -100,13 +117,33 @@ func upsertPluginInstanceHandler(c *gin.Context) {
 		}
 	}
 
+	if replacedOldID != "" {
+		_ = pluginhost.Default().DeleteManagedInstance(c.Request.Context(), pluginID, replacedOldID)
+	}
 	if savedInst.Enabled {
 		if client, err := pluginhost.Default().EnsureClient(c.Request.Context(), pluginID); err == nil {
 			_ = client.UpsertInstance(c.Request.Context(), toPluginRPCConfig(savedInst))
 		}
+	} else if savedInst.ID != "" {
+		_ = pluginhost.Default().DeleteManagedInstance(c.Request.Context(), pluginID, savedInst.ID)
 	}
 
 	c.JSON(http.StatusOK, gin.H{"instance": savedInst, "instances": savedCfg.Plugins.Instances})
+}
+
+func reconcilePluginInstances(ctx context.Context, cfg gcfg.Config) {
+	rpcInstances := make([]vfsplugin.InstanceConfig, 0, len(cfg.Plugins.Instances))
+	policies := make(map[string]pluginhost.HostPolicy, len(cfg.Plugins.Instances))
+	for _, inst := range cfg.Plugins.Instances {
+		rpcInst := toPluginRPCConfig(inst)
+		rpcInstances = append(rpcInstances, rpcInst)
+		policies[rpcInst.ID] = pluginhost.HostPolicy{
+			APIQPS:        inst.HostPolicy.QPS,
+			DownloadQPS:   inst.HostPolicy.DownloadQPS,
+			MaxConcurrent: inst.HostPolicy.MaxConcurrent,
+		}
+	}
+	pluginhost.Default().ReconcileInstances(ctx, rpcInstances, policies)
 }
 
 func deletePluginInstanceHandler(c *gin.Context) {
@@ -142,9 +179,7 @@ func deletePluginInstanceHandler(c *gin.Context) {
 		return
 	}
 
-	if client, err := pluginhost.Default().EnsureClient(c.Request.Context(), pluginID); err == nil {
-		_ = client.DeleteInstance(c.Request.Context(), removedID)
-	}
+	_ = pluginhost.Default().DeleteManagedInstance(c.Request.Context(), pluginID, removedID)
 	if savedCfg != nil && store != nil {
 		go afterConfigSaved(*savedCfg)
 	}

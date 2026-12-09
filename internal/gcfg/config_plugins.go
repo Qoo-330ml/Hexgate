@@ -2,6 +2,7 @@ package gcfg
 
 import (
 	"fmt"
+	"hash/fnv"
 	"strings"
 )
 
@@ -36,6 +37,7 @@ type PluginInstance struct {
 
 // PluginsConfig stores all unified external plugin instances.
 type PluginsConfig struct {
+	Migrated  bool             `yaml:"migrated,omitempty" json:"migrated,omitempty"`
 	Instances []PluginInstance `yaml:"instances,omitempty" json:"instances,omitempty"`
 }
 
@@ -98,6 +100,11 @@ func (p PluginInstance) MatchesEmbyUser(userID string) bool {
 	return false
 }
 
+// DefaultPluginInstanceID builds a safe, deterministic instance ID without slashes or percent signs.
+func DefaultPluginInstanceID(pluginType, name string) string {
+	return defaultPluginInstanceID(pluginType, name, 0)
+}
+
 func defaultPluginInstanceID(pluginType, name string, index int) string {
 	t := NormalizePluginStorageType(pluginType)
 	if t == "" {
@@ -105,7 +112,14 @@ func defaultPluginInstanceID(pluginType, name string, index int) string {
 	}
 	slug := sanitizeInstanceSlug(name)
 	if slug == "" {
-		slug = fmt.Sprintf("%d", index+1)
+		trimmed := strings.TrimSpace(name)
+		if trimmed != "" {
+			h := fnv.New32a()
+			_, _ = h.Write([]byte(trimmed))
+			slug = fmt.Sprintf("%06x", h.Sum32()&0xffffff)
+		} else {
+			slug = fmt.Sprintf("%d", index+1)
+		}
 	}
 	return t + "-" + slug
 }
@@ -183,7 +197,7 @@ func (c *Config) applyPluginDefaultsAndMigrate() {
 	if c == nil {
 		return
 	}
-	if len(c.Plugins.Instances) == 0 && len(c.Storages) > 0 {
+	if !c.Plugins.Migrated && len(c.Plugins.Instances) == 0 && len(c.Storages) > 0 {
 		migrated := make([]PluginInstance, 0, len(c.Storages))
 		for i, s := range c.Storages {
 			inst := s.ToPluginInstance()
@@ -193,13 +207,18 @@ func (c *Config) applyPluginDefaultsAndMigrate() {
 			migrated = append(migrated, inst)
 		}
 		c.Plugins.Instances = migrated
+		c.Plugins.Migrated = true
 	}
 
 	if len(c.Plugins.Instances) == 0 {
+		if c.Plugins.Migrated {
+			c.SyncStoragesFromPlugins()
+		}
 		return
 	}
+	c.Plugins.Migrated = true
 
-	usedIDs := make(map[string]int, len(c.Plugins.Instances))
+	usedIDs := make(map[string]struct{}, len(c.Plugins.Instances))
 	for i := range c.Plugins.Instances {
 		inst := &c.Plugins.Instances[i]
 		inst.Type = NormalizePluginStorageType(inst.Type)
@@ -213,13 +232,15 @@ func (c *Config) applyPluginDefaultsAndMigrate() {
 		if baseID == "" {
 			baseID = defaultPluginInstanceID(inst.Type, inst.Name, i)
 		}
-		if count, exists := usedIDs[baseID]; exists {
-			usedIDs[baseID] = count + 1
-			inst.ID = fmt.Sprintf("%s-%d", baseID, count+1)
-		} else {
-			usedIDs[baseID] = 1
-			inst.ID = baseID
+		candidate := baseID
+		for suffix := 2; ; suffix++ {
+			if _, exists := usedIDs[candidate]; !exists {
+				break
+			}
+			candidate = fmt.Sprintf("%s-%d", baseID, suffix)
 		}
+		usedIDs[candidate] = struct{}{}
+		inst.ID = candidate
 	}
 
 	c.SyncStoragesFromPlugins()

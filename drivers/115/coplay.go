@@ -14,6 +14,7 @@ import (
 type coPlaySession struct {
 	Path      string
 	ClientIP  string
+	EntryName string
 	Slot      int
 	ClonePath string
 	PickCode  string
@@ -101,10 +102,7 @@ func (p *Plugin115) cleanExpiredCoPlayCopies(parentCtx context.Context) {
 	for _, item := range expired {
 		entry := p.findDriverEntry(item.EntryName)
 		if entry == nil {
-			item.ExpiresAt = time.Now().Add(time.Hour)
-			p.coPlayMu.Lock()
-			p.coPlayCopies[coPlayCopyKey(item.EntryName, item.FileID)] = item
-			p.coPlayMu.Unlock()
+			// Account was removed from the pool; drop stale cleanup record instead of leaking forever.
 			continue
 		}
 		ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
@@ -125,17 +123,24 @@ func (p *Plugin115) assignCoPlaySession(ctx context.Context, entry *poolDriverEn
 	}
 
 	now := time.Now()
+	p.poolMu.RLock()
 	ttl := p.coPlaySessionTTL
 	if ttl <= 0 {
 		ttl = p.stickyTTL
 	}
+	p.poolMu.RUnlock()
 	if ttl <= 0 {
 		ttl = 14400
+	}
+	entryName := ""
+	if entry != nil {
+		entryName = entry.name
 	}
 	sessionKey := coPlaySessionKey(path115, clientIP)
 
 	p.coPlayMu.Lock()
-	if existing, ok := p.coPlaySessions[sessionKey]; ok && now.Before(existing.ExpiresAt) {
+	if existing, ok := p.coPlaySessions[sessionKey]; ok && now.Before(existing.ExpiresAt) &&
+		(entryName == "" || existing.EntryName == "" || existing.EntryName == entryName) {
 		existing.ExpiresAt = now.Add(time.Duration(ttl) * time.Second)
 		cp := *existing
 		p.coPlayMu.Unlock()
@@ -157,33 +162,40 @@ func (p *Plugin115) assignCoPlaySession(ctx context.Context, entry *poolDriverEn
 		slot++
 	}
 
-	session := &coPlaySession{
-		Path:      path115,
-		ClientIP:  clientIP,
-		Slot:      slot,
-		PickCode:  source.PickCode,
-		FileName:  source.Name,
-		ExpiresAt: now.Add(time.Duration(ttl) * time.Second),
-	}
-	p.coPlaySessions[sessionKey] = session
-	p.coPlayMu.Unlock()
-
 	if slot == 0 {
-		return session, nil
+		session := &coPlaySession{
+			Path:      path115,
+			ClientIP:  clientIP,
+			EntryName: entryName,
+			Slot:      0,
+			PickCode:  source.PickCode,
+			FileName:  source.Name,
+			ExpiresAt: now.Add(time.Duration(ttl) * time.Second),
+		}
+		p.coPlaySessions[sessionKey] = session
+		cp := *session
+		p.coPlayMu.Unlock()
+		return &cp, nil
 	}
+	p.coPlayMu.Unlock()
 
 	clonePath, cloneFile, err := p.ensureCoPlayCopy(ctx, entry, path115, slot, source)
 	if err != nil {
-		p.coPlayMu.Lock()
-		delete(p.coPlaySessions, sessionKey)
-		p.coPlayMu.Unlock()
 		return nil, err
 	}
 
 	p.coPlayMu.Lock()
-	session.ClonePath = clonePath
-	session.PickCode = cloneFile.PickCode
-	session.FileName = cloneFile.Name
+	session := &coPlaySession{
+		Path:      path115,
+		ClientIP:  clientIP,
+		EntryName: entryName,
+		Slot:      slot,
+		ClonePath: clonePath,
+		PickCode:  cloneFile.PickCode,
+		FileName:  cloneFile.Name,
+		ExpiresAt: time.Now().Add(time.Duration(ttl) * time.Second),
+	}
+	p.coPlaySessions[sessionKey] = session
 	cp := *session
 	p.coPlayMu.Unlock()
 	return &cp, nil
@@ -195,7 +207,9 @@ func (p *Plugin115) ensureCoPlayCopy(ctx context.Context, entry *poolDriverEntry
 
 func (p *Plugin115) ensureCoPlayCopyWithDriver(ctx context.Context, entry *poolDriverEntry, drv coPlayFileOperator, sourcePath string, slot int, source *models.File) (string, *models.File, error) {
 	parentPath := strings.Trim(filepath.Dir(strings.Trim(filepath.Clean(sourcePath), "/")), "/")
+	p.poolMu.RLock()
 	copyDir := strings.TrimSpace(p.coPlayCopyDir)
+	p.poolMu.RUnlock()
 	if copyDir == "" {
 		copyDir = defaultCoPlayCopyDir
 	}

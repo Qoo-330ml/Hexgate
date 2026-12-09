@@ -8,13 +8,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/drivers/115/internal/p115"
 	"github.com/Qoo-330ml/Hexgate/drivers/115/internal/p115/models"
+	sdkdriver "github.com/Qoo-330ml/Hexgate/drivers/115/internal/p115/sdk"
 	"github.com/Qoo-330ml/Hexgate/drivers/115/internal/p115open"
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
@@ -30,7 +33,7 @@ type instance115 struct {
 func newInstance115(plugin *Plugin115, cfg vfsplugin.InstanceConfig) (vfsplugin.Instance, error) {
 	if strings.EqualFold(extraString(cfg.Extra, "auth_mode"), "open115") ||
 		(extractCookie(cfg) == "" && extraString(cfg.Extra, "refresh_token") != "") {
-		return newInstance115Open(cfg)
+		return newInstance115Open(plugin, cfg)
 	}
 	cookie := extractCookie(cfg)
 	if cookie == "" {
@@ -48,6 +51,9 @@ func newInstance115(plugin *Plugin115, cfg vfsplugin.InstanceConfig) (vfsplugin.
 	if err := drv.FromJSON(raw); err != nil {
 		return nil, map115Error("parse 115 cookie", err)
 	}
+	// Always initialize the underlying SDK client so List/Stat/Upload/ResolveStream work
+	// immediately after lazy UpsertInstance without requiring an explicit LoginCheck first.
+	drv.InitClients(cookie)
 	inst := &instance115{
 		cfg:    cfg,
 		driver: drv,
@@ -91,8 +97,19 @@ func extraBool(extra map[string]any, key string) bool {
 	if extra == nil {
 		return false
 	}
-	b, _ := extra[key].(bool)
-	return b
+	switch v := extra[key].(type) {
+	case bool:
+		return v
+	case string:
+		b, _ := strconv.ParseBool(strings.TrimSpace(v))
+		return b
+	case int:
+		return v != 0
+	case float64:
+		return v != 0
+	default:
+		return false
+	}
 }
 
 func extraInt(extra map[string]any, key string) int {
@@ -106,6 +123,34 @@ func extraInt(extra map[string]any, key string) int {
 		return int(v)
 	case float64:
 		return int(v)
+	case json.Number:
+		n, _ := v.Int64()
+		return int(n)
+	case string:
+		n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		return int(n)
+	default:
+		return 0
+	}
+}
+
+func extraFloat(extra map[string]any, key string) float64 {
+	if extra == nil {
+		return 0
+	}
+	switch v := extra[key].(type) {
+	case float64:
+		return v
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	case json.Number:
+		f, _ := v.Float64()
+		return f
+	case string:
+		f, _ := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		return f
 	default:
 		return 0
 	}
@@ -113,6 +158,12 @@ func extraInt(extra map[string]any, key string) int {
 
 func (i *instance115) Kind() vfsplugin.Kind { return vfsplugin.Kind115 }
 func (i *instance115) AccountName() string  { return strings.TrimSpace(i.cfg.Name) }
+func (i *instance115) Close() error {
+	if i == nil || i.driver == nil {
+		return nil
+	}
+	return i.driver.Close()
+}
 
 func (i *instance115) LoginCheck(_ context.Context) error {
 	if i.driver == nil {
@@ -255,8 +306,11 @@ func (i *instance115) uploadStreamIO(ctx context.Context, dstDirRef, fileName st
 		_ = tmp.Close()
 		_ = os.Remove(name)
 	}()
-	written, err := io.Copy(tmp, reader)
+	written, err := copyWithContext(ctx, tmp, reader)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
 		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "buffer upload stream: %v", err)
 	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
@@ -338,13 +392,59 @@ func (u instance115Uploader) UploadStream(ctx context.Context, dstDirRef, fileNa
 	return u.uploadStreamIO(ctx, dstDirRef, fileName, fileSize, reader)
 }
 
+func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
+	buf := make([]byte, 128<<10)
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		n, rErr := src.Read(buf)
+		if n > 0 {
+			wn, wErr := dst.Write(buf[:n])
+			total += int64(wn)
+			if wErr != nil {
+				return total, wErr
+			}
+		}
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) {
+				return total, nil
+			}
+			return total, rErr
+		}
+	}
+}
+
 type instance115Open struct {
 	cfg    vfsplugin.InstanceConfig
 	driver *p115open.Driver115Open
+	plugin *Plugin115
 }
 
-func newInstance115Open(cfg vfsplugin.InstanceConfig) (vfsplugin.Instance, error) {
+func openTokenStateKey(cfg vfsplugin.InstanceConfig) string {
+	return firstNonEmptyString(strings.TrimSpace(cfg.ID), strings.TrimSpace(cfg.Name), extraString(cfg.Extra, "client_id"))
+}
+
+func newInstance115Open(plugin *Plugin115, cfg vfsplugin.InstanceConfig) (vfsplugin.Instance, error) {
 	refreshToken := firstNonEmptyString(cfg.Token, extraString(cfg.Extra, "refresh_token"))
+	accessToken := extraString(cfg.Extra, "access_token")
+	expiresIn := int64(extraInt(cfg.Extra, "expires_in"))
+	obtainedAt := int64(extraInt(cfg.Extra, "token_obtained_at"))
+
+	stateKey := openTokenStateKey(cfg)
+	if plugin != nil && plugin.state != nil && stateKey != "" {
+		if saved, ok := plugin.state.GetOpenToken(stateKey); ok && saved.TokenObtainedAt >= obtainedAt {
+			refreshToken = saved.RefreshToken
+			if saved.AccessToken != "" {
+				accessToken = saved.AccessToken
+			}
+			if saved.ExpiresIn > 0 {
+				expiresIn = saved.ExpiresIn
+			}
+			obtainedAt = saved.TokenObtainedAt
+		}
+	}
 	if refreshToken == "" {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "115 open instance %q missing refresh_token", cfg.Name)
 	}
@@ -355,12 +455,29 @@ func newInstance115Open(cfg vfsplugin.InstanceConfig) (vfsplugin.Instance, error
 	d := p115open.NewDriver115OpenWithExpiry(
 		clientID,
 		refreshToken,
-		extraString(cfg.Extra, "access_token"),
-		int64(extraInt(cfg.Extra, "expires_in")),
-		int64(extraInt(cfg.Extra, "token_obtained_at")),
+		accessToken,
+		expiresIn,
+		obtainedAt,
 	)
 	d.SetAccountName(strings.TrimSpace(cfg.Name))
-	return &instance115Open{cfg: cfg, driver: d}, nil
+	if plugin != nil && plugin.state != nil && stateKey != "" {
+		d.SetOnTokenRefresh(func(newAT, newRT string) {
+			plugin.state.SaveOpenToken(stateKey, openTokenRecord{
+				RefreshToken:    newRT,
+				AccessToken:     newAT,
+				ExpiresIn:       d.GetExpiresIn(),
+				TokenObtainedAt: d.GetTokenObtainedAt(),
+			})
+		})
+	}
+	return &instance115Open{cfg: cfg, driver: d, plugin: plugin}, nil
+}
+
+func (o *instance115Open) Close() error {
+	if o == nil || o.driver == nil {
+		return nil
+	}
+	return o.driver.Close()
 }
 
 func (o *instance115Open) Kind() vfsplugin.Kind { return vfsplugin.Kind115 }
@@ -432,7 +549,9 @@ func (o *instance115Open) ExecuteAction(ctx context.Context, actionID string, _ 
 	}
 	if ei := o.driver.GetExpiresIn(); ei > 0 {
 		data["expires_in"] = ei
-		data["token_obtained_at"] = time.Now().Unix()
+		if obtained := o.driver.GetTokenObtainedAt(); obtained > 0 {
+			data["token_obtained_at"] = obtained
+		}
 	}
 	return &vfsplugin.ActionResponse{OK: true, Message: "获取 115 开放平台账号信息成功", Data: data}, nil
 }
@@ -482,8 +601,12 @@ func newCDNHTTPClient(cookieStr, proxyStr string) *http.Client {
 	if transport.TLSClientConfig == nil {
 		transport.TLSClientConfig = &tls.Config{}
 	}
+	if p := strings.TrimSpace(proxyStr); p != "" {
+		if parsed, err := neturl.Parse(p); err == nil && parsed.Scheme != "" && parsed.Host != "" {
+			transport.Proxy = http.ProxyURL(parsed)
+		}
+	}
 	_ = cookieStr
-	_ = proxyStr
 	return &http.Client{
 		Transport: transport,
 		Timeout:   60 * time.Second,
@@ -498,12 +621,20 @@ func map115Error(action string, err error) *vfsplugin.PluginError {
 	if errors.As(err, &pe) && pe != nil {
 		return pe
 	}
+	if errors.Is(err, context.Canceled) {
+		return vfsplugin.NewError(vfsplugin.ErrCodeCanceled, "%s: %v", action, err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return vfsplugin.NewError(vfsplugin.ErrCodeTimeout, "%s: %v", action, err)
+	}
 	msg := err.Error()
 	lower := strings.ToLower(msg)
 	switch {
 	case is115SecurityBlockFailure(err):
 		return vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "%s: %v", action, err)
-	case strings.Contains(msg, "限流") || strings.Contains(msg, "405") || strings.Contains(msg, "429") || strings.Contains(lower, "rate"):
+	case errors.Is(err, p115.ErrDailyBudgetExceeded) || errors.Is(err, p115.ErrRateLimitCooldown) ||
+		strings.Contains(msg, "限流") || strings.Contains(msg, "405") || strings.Contains(msg, "429") ||
+		strings.Contains(lower, "rate") || strings.Contains(lower, "cooldown") || strings.Contains(lower, "budget"):
 		return vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "%s: %v", action, err)
 	case strings.Contains(msg, "未登录") || strings.Contains(msg, "失效") || strings.Contains(lower, "unauthorized") || strings.Contains(msg, "401"):
 		return vfsplugin.NewError(vfsplugin.ErrCodeAuth, "%s: %v", action, err)
@@ -518,8 +649,14 @@ func is115SecurityBlockFailure(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, sdkdriver.ErrRiskBlocked) {
+		return true
+	}
 	msg := err.Error()
-	return strings.Contains(msg, "访问的URL可能对网站造成安全威胁") || strings.Contains(msg, "访问被阻断")
+	lower := strings.ToLower(msg)
+	return strings.Contains(msg, "访问的URL可能对网站造成安全威胁") ||
+		strings.Contains(msg, "访问被阻断") ||
+		strings.Contains(lower, "risk blocked")
 }
 
 func looksLikePickCode(value string) bool {

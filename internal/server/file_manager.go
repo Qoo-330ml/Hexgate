@@ -303,6 +303,9 @@ func makeManagedDir(c *gin.Context) {
 		if err == nil {
 			_, err = remote.Driver.MakeDir(c.Request.Context(), folder.ID, req.Name)
 		}
+		if err == nil {
+			invalidateManagedCloudCache(remote)
+		}
 	}
 	respondFileOperation(c, "新建目录", err)
 }
@@ -336,6 +339,9 @@ func renameManagedFile(c *gin.Context) {
 		} else {
 			err = remote.Driver.Rename(c.Request.Context(), id, req.Name)
 		}
+		if err == nil {
+			invalidateManagedCloudCache(remote)
+		}
 	}
 	respondFileOperation(c, "重命名", err)
 }
@@ -366,17 +372,42 @@ func deleteManagedFiles(c *gin.Context) {
 		} else {
 			err = remote.Driver.Delete(c.Request.Context(), refs...)
 		}
+		if err == nil {
+			invalidateManagedCloudCache(remote)
+		}
 	}
 	respondFileOperation(c, "删除", err)
 }
 
-func transferManagedFiles(c *gin.Context) {
+func invalidateManagedCloudCache(remote *managedCloudDriver) {
+	if remote == nil || store == nil || store.DB == nil {
+		return
+	}
+	cacheKey := strings.TrimSpace(remote.CacheKey)
+	if cacheKey == "" {
+		cacheKey = strings.TrimSpace(remote.Name)
+	}
+	if cacheKey == "" {
+		return
+	}
+	_ = store.DB.Where("driver_name = ?", cacheKey).Delete(&database.RemoteFileDirCache{}).Error
+	_ = store.DB.Where("driver_name = ?", cacheKey).Delete(&database.RemoteFileCache{}).Error
+}
+
+func moveManagedFiles(c *gin.Context) {
+	transferManagedFilesWithMode(c, true, "移动")
+}
+
+func copyManagedFiles(c *gin.Context) {
+	transferManagedFilesWithMode(c, false, "复制")
+}
+
+func transferManagedFilesWithMode(c *gin.Context, move bool, action string) {
 	var req fileOperationRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
 		return
 	}
-	move := c.Param("operation") == "move"
 	source, ok := managedFileSource(c)
 	if !ok {
 		return
@@ -388,7 +419,7 @@ func transferManagedFiles(c *gin.Context) {
 		} else if err == nil {
 			err = service.Copy(req.Root, req.Paths, req.Destination)
 		}
-		respondFileOperation(c, c.Param("operation"), err)
+		respondFileOperation(c, action, err)
 		return
 	}
 	remote, err := resolveManagedCloudDriver(req.DriverName)
@@ -407,8 +438,11 @@ func transferManagedFiles(c *gin.Context) {
 		} else if err == nil {
 			err = remote.Driver.Copy(c.Request.Context(), folder.ID, refs...)
 		}
+		if err == nil {
+			invalidateManagedCloudCache(remote)
+		}
 	}
-	respondFileOperation(c, c.Param("operation"), err)
+	respondFileOperation(c, action, err)
 }
 
 func bridgeCopyManagedFiles(c *gin.Context) {
@@ -529,7 +563,11 @@ func organizeManagedFiles(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	result, err := orgService.RunManualTaskWithResult(c.Request.Context(), req.TaskIndex, files)
+	selectedDriverName := ""
+	if source != "local" {
+		selectedDriverName = firstFileManagerNonEmpty(req.SourceDriverName, req.DriverName)
+	}
+	result, err := orgService.RunManualTaskWithDriverResult(c.Request.Context(), req.TaskIndex, files, selectedDriverName)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return

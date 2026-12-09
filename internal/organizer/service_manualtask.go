@@ -39,6 +39,10 @@ func (s *Service) RunManualTaskAsync(index int, files []ManualFile) error {
 }
 
 func (s *Service) RunManualTaskWithResult(ctx context.Context, index int, files []ManualFile) (RunResult, error) {
+	return s.RunManualTaskWithDriverResult(ctx, index, files, "")
+}
+
+func (s *Service) RunManualTaskWithDriverResult(ctx context.Context, index int, files []ManualFile, overrideDriverName string) (RunResult, error) {
 	startTime := time.Now()
 	cfg, err := gcfg.Load(s.configPath)
 	if err != nil {
@@ -61,7 +65,7 @@ func (s *Service) RunManualTaskWithResult(ctx context.Context, index int, files 
 		return s.runManualLocalTask(ctx, cfg, index, task, files, startTime)
 	}
 
-	drv, err := s.buildDualDriverForTask(cfg, index)
+	drv, err := s.buildDualDriverForTaskWithOverride(cfg, index, overrideDriverName)
 	if err != nil {
 		return RunResult{}, err
 	}

@@ -34,8 +34,9 @@ func newApiEventLogger(driverType, accountName string) *apiEventLogger {
 	}
 }
 
-func (l *apiEventLogger) restyBeforeRequest(c *resty.Client, req *resty.Request) error {
-	c.SetHeader("X-Api-Log-Start", time.Now().Format(time.RFC3339Nano))
+func (l *apiEventLogger) restyBeforeRequest(_ *resty.Client, _ *resty.Request) error {
+	// NOTE: Never mutate shared resty.Client headers here; concurrent requests share c.Header
+	// without locking and would trigger fatal "concurrent map writes".
 	return nil
 }
 

@@ -18,13 +18,13 @@ func BuildStorageDriver(entry gcfg.StorageEntry) (vfs.Driver, error) {
 }
 
 // BuildPluginInstanceDriver constructs an external-plugin-backed vfs.Driver from a unified PluginInstance
-// with host-enforced QPS and concurrency policies.
+// with host-enforced QPS and concurrency policies via the shared host registry.
 func BuildPluginInstanceDriver(inst gcfg.PluginInstance) (vfs.Driver, error) {
 	pluginType := pluginhost.NormalizePluginType(inst.Type)
 	if pluginType == "" {
 		return nil, fmt.Errorf("不支持的网盘插件类型: %s", inst.Type)
 	}
-	return pluginhost.NewRemoteVFSDriverWithPolicy(pluginhost.Default(), vfsplugin.InstanceConfig{
+	return pluginhost.Default().AcquireDriver(vfsplugin.InstanceConfig{
 		ID:          inst.ID,
 		Name:        inst.Name,
 		Type:        pluginType,

@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -36,12 +38,15 @@ type RemoteVFSDriver struct {
 	cdnClient  *http.Client
 
 	policyMu   sync.RWMutex
+	policy     HostPolicy
 	apiLimiter *rate.Limiter
 	dlLimiter  *rate.Limiter
 	concSem    chan struct{}
 
 	syncMu       sync.Mutex
+	syncedBootID string
 	syncedSocket string
+	syncVersion  uint64
 }
 
 // NewRemoteVFSDriver validates storage configuration and returns a lazy plugin-backed VFS driver.
@@ -130,9 +135,35 @@ func (r *RemoteVFSDriver) InstanceConfig() vfsplugin.InstanceConfig {
 
 // ExecuteAction invokes a manifest-declared action on this plugin instance under host permits.
 func (r *RemoteVFSDriver) ExecuteAction(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error) {
-	return withClientRetry(r, ctx, func(c *vfsplugin.Client) (*vfsplugin.ActionResponse, error) {
+	return withClientRetryMode(r, ctx, callOpts{}, func(c *vfsplugin.Client) (*vfsplugin.ActionResponse, error) {
 		return c.ExecuteAction(ctx, r.cfg.ID, actionID, params)
 	})
+}
+
+// ExecuteActionLong invokes a long-running manifest action without the 60s metadata timeout.
+func (r *RemoteVFSDriver) ExecuteActionLong(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error) {
+	return withClientRetryMode(r, ctx, callOpts{}, func(c *vfsplugin.Client) (*vfsplugin.ActionResponse, error) {
+		return c.ExecuteActionLong(ctx, r.cfg.ID, actionID, params)
+	})
+}
+
+// Close releases idle HTTP connections held by this driver's CDN client.
+func (r *RemoteVFSDriver) Close() error {
+	if r == nil || r.cdnClient == nil {
+		return nil
+	}
+	if tr, ok := r.cdnClient.Transport.(*http.Transport); ok && tr != nil {
+		tr.CloseIdleConnections()
+	}
+	return nil
+}
+
+func (r *RemoteVFSDriver) markSynced(bootID, socketPath string) {
+	r.syncMu.Lock()
+	r.syncedBootID = bootID
+	r.syncedSocket = socketPath
+	r.syncVersion++
+	r.syncMu.Unlock()
 }
 
 func (r *RemoteVFSDriver) CDNClient() *http.Client {
@@ -149,8 +180,16 @@ func (r *RemoteVFSDriver) SetQPS(qps float64) {
 	}
 	r.policyMu.Lock()
 	defer r.policyMu.Unlock()
+	if r.policy.APIQPS == qps {
+		return
+	}
+	r.policy.APIQPS = qps
 	if qps > 0 {
-		r.apiLimiter = rate.NewLimiter(rate.Limit(qps), 1)
+		if r.apiLimiter != nil {
+			r.apiLimiter.SetLimit(rate.Limit(qps))
+		} else {
+			r.apiLimiter = rate.NewLimiter(rate.Limit(qps), 1)
+		}
 	} else {
 		r.apiLimiter = nil
 	}
@@ -163,21 +202,39 @@ func (r *RemoteVFSDriver) SetHostPolicy(policy HostPolicy) {
 	}
 	r.policyMu.Lock()
 	defer r.policyMu.Unlock()
-	if policy.APIQPS > 0 {
-		r.apiLimiter = rate.NewLimiter(rate.Limit(policy.APIQPS), 1)
-	} else {
-		r.apiLimiter = nil
+	if r.policy == policy {
+		return
 	}
-	if policy.DownloadQPS > 0 {
-		r.dlLimiter = rate.NewLimiter(rate.Limit(policy.DownloadQPS), 1)
-	} else {
-		r.dlLimiter = nil
+	if r.policy.APIQPS != policy.APIQPS {
+		if policy.APIQPS > 0 {
+			if r.apiLimiter != nil {
+				r.apiLimiter.SetLimit(rate.Limit(policy.APIQPS))
+			} else {
+				r.apiLimiter = rate.NewLimiter(rate.Limit(policy.APIQPS), 1)
+			}
+		} else {
+			r.apiLimiter = nil
+		}
 	}
-	if policy.MaxConcurrent > 0 {
-		r.concSem = make(chan struct{}, policy.MaxConcurrent)
-	} else {
-		r.concSem = nil
+	if r.policy.DownloadQPS != policy.DownloadQPS {
+		if policy.DownloadQPS > 0 {
+			if r.dlLimiter != nil {
+				r.dlLimiter.SetLimit(rate.Limit(policy.DownloadQPS))
+			} else {
+				r.dlLimiter = rate.NewLimiter(rate.Limit(policy.DownloadQPS), 1)
+			}
+		} else {
+			r.dlLimiter = nil
+		}
 	}
+	if r.policy.MaxConcurrent != policy.MaxConcurrent {
+		if policy.MaxConcurrent > 0 {
+			r.concSem = make(chan struct{}, policy.MaxConcurrent)
+		} else {
+			r.concSem = nil
+		}
+	}
+	r.policy = policy
 }
 
 func (r *RemoteVFSDriver) acquireHostPermit(ctx context.Context, isStream bool) (func(), error) {
@@ -189,6 +246,11 @@ func (r *RemoteVFSDriver) acquireHostPermit(ctx context.Context, isStream bool) 
 	}
 	r.policyMu.RUnlock()
 
+	if limiter != nil {
+		if err := limiter.Wait(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if sem != nil {
 		select {
 		case sem <- struct{}{}:
@@ -196,51 +258,88 @@ func (r *RemoteVFSDriver) acquireHostPermit(ctx context.Context, isStream bool) 
 			return nil, ctx.Err()
 		}
 	}
-	release := func() {
+	return func() {
 		if sem != nil {
 			<-sem
 		}
-	}
-	if limiter != nil {
-		if err := limiter.Wait(ctx); err != nil {
-			release()
-			return nil, err
-		}
-	}
-	return release, nil
+	}, nil
 }
 
-func (r *RemoteVFSDriver) ensureClientAndInstance(ctx context.Context, forceUpsert bool) (*vfsplugin.Client, error) {
-	client, err := r.mgr.EnsureClient(ctx, r.pluginType)
+type callOpts struct {
+	isStream   bool
+	idempotent bool
+	skipPermit bool
+}
+
+func isTransportRetryable(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	var pe *vfsplugin.PluginError
+	if errors.As(err, &pe) && pe != nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && !netErr.Timeout() {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "broken pipe") ||
+		strings.Contains(lower, "connection reset by peer") ||
+		strings.Contains(lower, "unexpected eof")
+}
+
+func (r *RemoteVFSDriver) ensureClientAndInstance(ctx context.Context, forceUpsert bool, expectedVersion uint64) (*vfsplugin.Client, uint64, error) {
+	client, bootID, err := r.mgr.EnsureClientWithBootID(ctx, r.pluginType)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	if bootID == "" {
+		bootID = client.SocketPath()
 	}
 
 	r.syncMu.Lock()
 	defer r.syncMu.Unlock()
-	if !forceUpsert && r.syncedSocket == client.SocketPath() {
-		return client, nil
+	if !forceUpsert && r.syncedBootID == bootID && r.syncedSocket == client.SocketPath() {
+		return client, r.syncVersion, nil
+	}
+	if forceUpsert && expectedVersion != 0 && r.syncVersion != expectedVersion && r.syncedBootID == bootID {
+		// Another concurrent goroutine already re-upserted this instance.
+		return client, r.syncVersion, nil
 	}
 	if err := client.UpsertInstance(ctx, r.cfg); err != nil {
-		return nil, err
+		return nil, r.syncVersion, err
 	}
+	r.syncedBootID = bootID
 	r.syncedSocket = client.SocketPath()
-	return client, nil
+	r.syncVersion++
+	return client, r.syncVersion, nil
 }
 
 func withClientRetry[T any](r *RemoteVFSDriver, ctx context.Context, fn func(*vfsplugin.Client) (T, error)) (T, error) {
-	return withClientRetryMode(r, ctx, false, fn)
+	return withClientRetryMode(r, ctx, callOpts{}, fn)
 }
 
-func withClientRetryMode[T any](r *RemoteVFSDriver, ctx context.Context, isStream bool, fn func(*vfsplugin.Client) (T, error)) (T, error) {
-	var zero T
-	release, err := r.acquireHostPermit(ctx, isStream)
-	if err != nil {
-		return zero, err
-	}
-	defer release()
+func withClientRetryIdempotent[T any](r *RemoteVFSDriver, ctx context.Context, fn func(*vfsplugin.Client) (T, error)) (T, error) {
+	return withClientRetryMode(r, ctx, callOpts{idempotent: true}, fn)
+}
 
-	client, err := r.ensureClientAndInstance(ctx, false)
+func withClientRetryMode[T any](r *RemoteVFSDriver, ctx context.Context, opts callOpts, fn func(*vfsplugin.Client) (T, error)) (T, error) {
+	var zero T
+	if !opts.skipPermit {
+		release, err := r.acquireHostPermit(ctx, opts.isStream)
+		if err != nil {
+			return zero, err
+		}
+		defer release()
+	}
+
+	client, ver, err := r.ensureClientAndInstance(ctx, false, 0)
 	if err != nil {
 		return zero, err
 	}
@@ -250,9 +349,17 @@ func withClientRetryMode[T any](r *RemoteVFSDriver, ctx context.Context, isStrea
 	}
 	var pe *vfsplugin.PluginError
 	if errors.As(err, &pe) && pe != nil && pe.Code == vfsplugin.ErrCodeNotFound && strings.Contains(pe.Message, "instance not configured") {
-		client, syncErr := r.ensureClientAndInstance(ctx, true)
+		client, _, syncErr := r.ensureClientAndInstance(ctx, true, ver)
 		if syncErr != nil {
 			return zero, syncErr
+		}
+		return fn(client)
+	}
+	if opts.idempotent && isTransportRetryable(ctx, err) {
+		r.mgr.InvalidateClient(r.pluginType, client)
+		client, _, syncErr := r.ensureClientAndInstance(ctx, true, ver)
+		if syncErr != nil {
+			return zero, err
 		}
 		return fn(client)
 	}
@@ -267,13 +374,14 @@ func withClientRetryErr(r *RemoteVFSDriver, ctx context.Context, fn func(*vfsplu
 }
 
 func (r *RemoteVFSDriver) LoginCheck(ctx context.Context) error {
-	return withClientRetryErr(r, ctx, func(c *vfsplugin.Client) error {
-		return c.TestInstance(ctx, r.cfg.ID)
+	_, err := withClientRetryMode(r, ctx, callOpts{idempotent: true, skipPermit: true}, func(c *vfsplugin.Client) (struct{}, error) {
+		return struct{}{}, c.TestInstance(ctx, r.cfg.ID)
 	})
+	return err
 }
 
 func (r *RemoteVFSDriver) List(ctx context.Context, dirRef string) ([]vfs.Entry, error) {
-	entries, err := withClientRetry(r, ctx, func(c *vfsplugin.Client) ([]vfsplugin.Entry, error) {
+	entries, err := withClientRetryIdempotent(r, ctx, func(c *vfsplugin.Client) ([]vfsplugin.Entry, error) {
 		return c.List(ctx, r.cfg.ID, dirRef)
 	})
 	if err != nil {
@@ -283,7 +391,7 @@ func (r *RemoteVFSDriver) List(ctx context.Context, dirRef string) ([]vfs.Entry,
 }
 
 func (r *RemoteVFSDriver) StatByPath(ctx context.Context, cleanPath string) (*vfs.Entry, error) {
-	entry, err := withClientRetry(r, ctx, func(c *vfsplugin.Client) (*vfsplugin.Entry, error) {
+	entry, err := withClientRetryIdempotent(r, ctx, func(c *vfsplugin.Client) (*vfsplugin.Entry, error) {
 		return c.StatByPath(ctx, r.cfg.ID, cleanPath)
 	})
 	if err != nil {
@@ -293,7 +401,7 @@ func (r *RemoteVFSDriver) StatByPath(ctx context.Context, cleanPath string) (*vf
 }
 
 func (r *RemoteVFSDriver) StatByID(ctx context.Context, id string) (*vfs.Entry, error) {
-	entry, err := withClientRetry(r, ctx, func(c *vfsplugin.Client) (*vfsplugin.Entry, error) {
+	entry, err := withClientRetryIdempotent(r, ctx, func(c *vfsplugin.Client) (*vfsplugin.Entry, error) {
 		return c.StatByID(ctx, r.cfg.ID, id)
 	})
 	if err != nil {
@@ -359,7 +467,7 @@ func (r *RemoteVFSDriver) ResolveStream(ctx context.Context, ref, userAgent stri
 
 // ResolveStreamWithContext resolves a stream with anonymous playback context under host QPS/concurrency permits.
 func (r *RemoteVFSDriver) ResolveStreamWithContext(ctx context.Context, req vfsplugin.StreamRequest) (*vfsplugin.StreamResolution, error) {
-	return withClientRetryMode(r, ctx, true, func(c *vfsplugin.Client) (*vfsplugin.StreamResolution, error) {
+	return withClientRetryMode(r, ctx, callOpts{isStream: true, idempotent: true}, func(c *vfsplugin.Client) (*vfsplugin.StreamResolution, error) {
 		return c.ResolveStreamWithContext(ctx, r.cfg.ID, req)
 	})
 }
@@ -385,7 +493,7 @@ func (r *RemoteVFSDriver) ExportTreePaths(ctx context.Context, dirRef string, ti
 }
 
 func (r *RemoteVFSDriver) ExportTreeEntries(ctx context.Context, dirRef, rootPath string, timeout time.Duration) ([]vfs.Entry, error) {
-	entries, err := withClientRetry(r, ctx, func(c *vfsplugin.Client) ([]vfsplugin.Entry, error) {
+	entries, err := withClientRetryIdempotent(r, ctx, func(c *vfsplugin.Client) ([]vfsplugin.Entry, error) {
 		return c.ExportTreeEntries(ctx, r.cfg.ID, dirRef, rootPath, timeout)
 	})
 	if err != nil {
@@ -395,7 +503,7 @@ func (r *RemoteVFSDriver) ExportTreeEntries(ctx context.Context, dirRef, rootPat
 }
 
 func (r *RemoteVFSDriver) Search(ctx context.Context, keyword, dirRef string) ([]vfs.Entry, error) {
-	entries, err := withClientRetry(r, ctx, func(c *vfsplugin.Client) ([]vfsplugin.Entry, error) {
+	entries, err := withClientRetryIdempotent(r, ctx, func(c *vfsplugin.Client) ([]vfsplugin.Entry, error) {
 		return c.Search(ctx, r.cfg.ID, keyword, dirRef)
 	})
 	if err != nil {
@@ -411,8 +519,10 @@ func (r *RemoteVFSDriver) UploadReader(ctx context.Context, dstDirRef, fileName 
 	}
 	defer release()
 
+	startOffset, startErr := reader.Seek(0, io.SeekCurrent)
+
 	// Rewind between retry attempts only if the initial call fails on a freshly restarted plugin instance.
-	client, err := r.ensureClientAndInstance(ctx, false)
+	client, ver, err := r.ensureClientAndInstance(ctx, false, 0)
 	if err != nil {
 		return err
 	}
@@ -421,9 +531,9 @@ func (r *RemoteVFSDriver) UploadReader(ctx context.Context, dstDirRef, fileName 
 		return nil
 	}
 	var pe *vfsplugin.PluginError
-	if errors.As(err, &pe) && pe != nil && pe.Code == vfsplugin.ErrCodeNotFound && strings.Contains(pe.Message, "instance not configured") {
-		if _, seekErr := reader.Seek(0, io.SeekStart); seekErr == nil {
-			client, syncErr := r.ensureClientAndInstance(ctx, true)
+	if startErr == nil && errors.As(err, &pe) && pe != nil && pe.Code == vfsplugin.ErrCodeNotFound && strings.Contains(pe.Message, "instance not configured") {
+		if _, seekErr := reader.Seek(startOffset, io.SeekStart); seekErr == nil {
+			client, _, syncErr := r.ensureClientAndInstance(ctx, true, ver)
 			if syncErr != nil {
 				return syncErr
 			}
@@ -434,7 +544,7 @@ func (r *RemoteVFSDriver) UploadReader(ctx context.Context, dstDirRef, fileName 
 }
 
 func (r *RemoteVFSDriver) GetSpaceInfo(ctx context.Context) (*vfs.SpaceInfo, error) {
-	info, err := withClientRetry(r, ctx, func(c *vfsplugin.Client) (*vfsplugin.SpaceInfo, error) {
+	info, err := withClientRetryIdempotent(r, ctx, func(c *vfsplugin.Client) (*vfsplugin.SpaceInfo, error) {
 		return c.GetSpaceInfo(ctx, r.cfg.ID)
 	})
 	if err != nil {

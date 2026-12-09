@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -73,6 +74,16 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			s.log("error", "批量重命名失败 [%s]: %v", group.Resource, err)
 			return strmEntries, nil
 		}
+		// Update pathCache from deepest paths to shallowest (children before parent dirs)
+		// so renaming a parent directory never evicts child entries before they are updated.
+		sort.SliceStable(renameActions, func(i, j int) bool {
+			di := strings.Count(strings.Trim(vfs.CleanPath(renameActions[i].Path), "/"), "/")
+			dj := strings.Count(strings.Trim(vfs.CleanPath(renameActions[j].Path), "/"), "/")
+			if di != dj {
+				return di > dj
+			}
+			return len(renameActions[i].Path) > len(renameActions[j].Path)
+		})
 		for _, action := range renameActions {
 			currentPath := applyRenamedPath(action.Path, renamedPaths)
 			file := pathCache.getFile(currentPath)
@@ -91,6 +102,12 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				newPath = action.NewName
 			}
 			file.Name = action.NewName
+			if isPathBasedFileID(file.ID) {
+				file.ID = vfs.CleanPath(newPath)
+				if isPathBasedFileID(file.PickCode) {
+					file.PickCode = file.ID
+				}
+			}
 			pathCache.moveCachedPath(currentPath, newPath, file)
 			renamedPaths[action.Path] = newPath
 			if action.MoveRoot {

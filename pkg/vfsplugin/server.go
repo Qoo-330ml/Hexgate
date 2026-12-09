@@ -2,6 +2,9 @@ package vfsplugin
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -21,21 +24,41 @@ import (
 )
 
 type managedInstance struct {
-	cfg InstanceConfig
-	drv Instance
+	cfg     InstanceConfig
+	cfgHash string
+	drv     Instance
 }
 
 // Server exposes a Plugin over HTTP/1.1 on a Unix Domain Socket.
 type Server struct {
 	plugin    Plugin
+	bootID    string
 	mu        sync.RWMutex
 	instances map[string]*managedInstance
+}
+
+func generateBootID() string {
+	var buf [12]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return hex.EncodeToString(buf[:])
+	}
+	return strconv.FormatInt(time.Now().UnixNano(), 16)
+}
+
+func instanceConfigHash(cfg InstanceConfig) string {
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 // NewServer creates an HTTP handler backed by plugin.
 func NewServer(plugin Plugin) *Server {
 	return &Server{
 		plugin:    plugin,
+		bootID:    generateBootID(),
 		instances: make(map[string]*managedInstance),
 	}
 }
@@ -96,6 +119,9 @@ func ServeUDS(ctx context.Context, socketPath string, plugin Plugin) error {
 		return err
 	}
 	defer func() {
+		if s, ok := srv.Handler.(*Server); ok {
+			s.CloseInstances()
+		}
 		_ = os.Remove(socketPath)
 	}()
 
@@ -185,12 +211,14 @@ func (s *Server) handleHealth(w http.ResponseWriter) {
 		Status:     "ok",
 		PluginID:   m.ID,
 		APIVersion: APIVersion,
+		BootID:     s.bootID,
 		Instances:  count,
 	})
 }
 
 func (s *Server) handleInstanceRoute(w http.ResponseWriter, r *http.Request) {
-	rest := strings.TrimPrefix(r.URL.Path, "/v1/instances/")
+	escaped := r.URL.EscapedPath()
+	rest := strings.TrimPrefix(escaped, "/v1/instances/")
 	rawID, opPath, hasOp := strings.Cut(rest, "/")
 	instanceID, err := neturl.PathUnescape(rawID)
 	if err != nil || strings.TrimSpace(instanceID) == "" {
@@ -548,7 +576,7 @@ func (s *Server) handleStreamPoolRoute(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthRoute(w http.ResponseWriter, r *http.Request) {
-	rest := strings.TrimPrefix(r.URL.Path, "/v1/auth/")
+	rest := strings.TrimPrefix(r.URL.EscapedPath(), "/v1/auth/")
 	rawFlow, op, ok := strings.Cut(rest, "/")
 	flowID, err := neturl.PathUnescape(rawFlow)
 	if !ok || err != nil || strings.TrimSpace(flowID) == "" {
@@ -598,7 +626,7 @@ func (s *Server) handlePluginActionRoute(w http.ResponseWriter, r *http.Request)
 		writeError(w, NewError(ErrCodeBadRequest, "method not allowed"))
 		return
 	}
-	rawAction := strings.TrimPrefix(r.URL.Path, "/v1/actions/")
+	rawAction := strings.TrimPrefix(r.URL.EscapedPath(), "/v1/actions/")
 	actionID, err := neturl.PathUnescape(rawAction)
 	if err != nil || strings.TrimSpace(actionID) == "" {
 		writeError(w, NewError(ErrCodeBadRequest, "invalid action id"))
@@ -649,6 +677,24 @@ func (s *Server) handleUpsertInstance(w http.ResponseWriter, r *http.Request, in
 		return
 	}
 	cfg.ID = instanceID
+	cfgHash := instanceConfigHash(cfg)
+
+	if cfgHash != "" {
+		s.mu.RLock()
+		existing := s.instances[instanceID]
+		s.mu.RUnlock()
+		if existing != nil && existing.cfgHash == cfgHash {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":           true,
+				"instance_id":  instanceID,
+				"kind":         existing.drv.Kind(),
+				"account_name": existing.drv.AccountName(),
+				"reused":       true,
+			})
+			return
+		}
+	}
+
 	drv, err := s.plugin.BuildInstance(r.Context(), cfg)
 	if err != nil {
 		writeMappedError(w, err)
@@ -657,7 +703,21 @@ func (s *Server) handleUpsertInstance(w http.ResponseWriter, r *http.Request, in
 
 	s.mu.Lock()
 	prev := s.instances[instanceID]
-	s.instances[instanceID] = &managedInstance{cfg: cfg, drv: drv}
+	if prev != nil && cfgHash != "" && prev.cfgHash == cfgHash {
+		s.mu.Unlock()
+		if c, ok := drv.(io.Closer); ok {
+			_ = c.Close()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"instance_id":  instanceID,
+			"kind":         prev.drv.Kind(),
+			"account_name": prev.drv.AccountName(),
+			"reused":       true,
+		})
+		return
+	}
+	s.instances[instanceID] = &managedInstance{cfg: cfg, cfgHash: cfgHash, drv: drv}
 	s.mu.Unlock()
 
 	if prev != nil {
@@ -700,7 +760,7 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 		return false
 	}
 	defer r.Body.Close()
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(dst); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<20)).Decode(dst); err != nil {
 		writeError(w, NewError(ErrCodeBadRequest, "invalid json body: %v", err))
 		return false
 	}
@@ -719,13 +779,22 @@ func writeMappedError(w http.ResponseWriter, err error) {
 		writeError(w, pe)
 		return
 	}
-	writeError(w, NewError(ErrCodeInternal, "%v", err))
+	switch {
+	case errors.Is(err, context.Canceled):
+		writeError(w, NewError(ErrCodeCanceled, "%v", err))
+	case errors.Is(err, context.DeadlineExceeded):
+		writeError(w, NewError(ErrCodeTimeout, "%v", err))
+	case errors.Is(err, os.ErrNotExist):
+		writeError(w, NewError(ErrCodeNotFound, "%v", err))
+	default:
+		writeError(w, NewError(ErrCodeInternal, "%v", err))
+	}
 }
 
 func writeError(w http.ResponseWriter, pe *PluginError) {
 	status := pe.HTTPStatus
 	if status == 0 {
-		status = http.StatusInternalServerError
+		status = HTTPStatusForCode(pe.Code)
 	}
 	writeJSON(w, status, errorEnvelope{Error: *pe})
 }

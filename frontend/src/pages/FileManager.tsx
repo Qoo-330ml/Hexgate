@@ -733,7 +733,7 @@ export default function FileManagerPage() {
               <SelectContent>
                 {cloudStorages.map(storage => (
                   <SelectItem key={storage.id} value={storage.id}>
-                    {storage.name}（{storage.type === "115" ? `115 · ${storage.role === "admin" ? "管理员" : "访客"}` : storage.type === "openlist" ? "OpenList" : "WebDAV"}）
+                    {storage.name}（{storage.type === "115" ? `115 · ${storage.role === "admin" ? "管理员" : "访客"}` : storage.type === "openlist" ? "OpenList" : storage.type === "webdav" ? "WebDAV" : String(storage.type).toUpperCase()}）
                   </SelectItem>
                 ))}
               </SelectContent>

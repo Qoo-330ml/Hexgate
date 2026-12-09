@@ -89,7 +89,10 @@ func open115QRCodeStatus(c *gin.Context) {
 	}
 
 	cfg, _ := gcfg.Load(configPath)
-	clientID := cfg.Open115.ClientID
+	clientID := ""
+	if cfg != nil {
+		clientID = cfg.Open115.ClientID
+	}
 	if clientID == "" {
 		clientID = "100195135"
 	}
@@ -146,7 +149,10 @@ func open115QRCodeResult(c *gin.Context) {
 	}
 
 	cfg, _ := gcfg.Load(configPath)
-	clientID := cfg.Open115.ClientID
+	clientID := ""
+	if cfg != nil {
+		clientID = cfg.Open115.ClientID
+	}
 	if clientID == "" {
 		clientID = "100195135"
 	}
@@ -204,7 +210,10 @@ func open115AccountInfo(c *gin.Context) {
 	}
 
 	cfg, _ := gcfg.Load(configPath)
-	clientID := cfg.Open115.ClientID
+	clientID := ""
+	if cfg != nil {
+		clientID = cfg.Open115.ClientID
+	}
 	if clientID == "" {
 		clientID = "100195135"
 	}

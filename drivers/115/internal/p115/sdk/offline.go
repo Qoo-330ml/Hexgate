@@ -158,8 +158,8 @@ func (c *Pan115Client) DeleteOfflineTasks(hashes []string, deleteFiles bool) err
 		return ErrorNotSupportAlist
 	}
 	form := url.Values{}
-	for _, hash := range hashes {
-		form.Add("hash", hash)
+	for i, hash := range hashes {
+		form.Set(fmt.Sprintf("hash[%d]", i), hash)
 	}
 
 	form.Set("flag", "0")

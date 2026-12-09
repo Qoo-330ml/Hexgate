@@ -1,6 +1,8 @@
 package vfsplugin
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 )
@@ -59,6 +61,8 @@ const (
 	ErrCodeRateLimited ErrorCode = "rate_limited"
 	ErrCodeRiskBlocked ErrorCode = "risk_blocked"
 	ErrCodeUnsupported ErrorCode = "unsupported"
+	ErrCodeTimeout     ErrorCode = "timeout"
+	ErrCodeCanceled    ErrorCode = "canceled"
 	ErrCodeInternal    ErrorCode = "internal"
 )
 
@@ -77,28 +81,68 @@ func (e *PluginError) Error() string {
 	return e.Message
 }
 
-// NewError builds a PluginError with HTTP status mapping.
-func NewError(code ErrorCode, format string, args ...any) *PluginError {
-	status := http.StatusInternalServerError
+// Unwrap bridges structured RPC timeout/cancel codes back to standard context sentinels.
+func (e *PluginError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	switch e.Code {
+	case ErrCodeTimeout:
+		return context.DeadlineExceeded
+	case ErrCodeCanceled:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+// HTTPStatusForCode maps a structured plugin error code to an HTTP status code.
+func HTTPStatusForCode(code ErrorCode) int {
 	switch code {
 	case ErrCodeBadRequest:
-		status = http.StatusBadRequest
+		return http.StatusBadRequest
 	case ErrCodeNotFound:
-		status = http.StatusNotFound
+		return http.StatusNotFound
 	case ErrCodeAuth:
-		status = http.StatusUnauthorized
+		return http.StatusUnauthorized
 	case ErrCodeRateLimited:
-		status = http.StatusTooManyRequests
+		return http.StatusTooManyRequests
 	case ErrCodeRiskBlocked:
-		status = http.StatusForbidden
+		return http.StatusForbidden
 	case ErrCodeUnsupported:
-		status = http.StatusNotImplemented
+		return http.StatusNotImplemented
+	case ErrCodeTimeout:
+		return http.StatusGatewayTimeout
+	case ErrCodeCanceled:
+		return 499
+	default:
+		return http.StatusInternalServerError
 	}
+}
+
+// NewError builds a PluginError with HTTP status mapping.
+func NewError(code ErrorCode, format string, args ...any) *PluginError {
 	return &PluginError{
 		Code:       code,
 		Message:    fmt.Sprintf(format, args...),
-		HTTPStatus: status,
+		HTTPStatus: HTTPStatusForCode(code),
 	}
+}
+
+func hasErrorCode(err error, code ErrorCode) bool {
+	var pe *PluginError
+	return errors.As(err, &pe) && pe != nil && pe.Code == code
+}
+
+func IsNotFound(err error) bool    { return hasErrorCode(err, ErrCodeNotFound) }
+func IsRateLimited(err error) bool { return hasErrorCode(err, ErrCodeRateLimited) }
+func IsAuthExpired(err error) bool { return hasErrorCode(err, ErrCodeAuth) }
+func IsRiskBlocked(err error) bool { return hasErrorCode(err, ErrCodeRiskBlocked) }
+func IsTimeout(err error) bool {
+	return hasErrorCode(err, ErrCodeTimeout) || errors.Is(err, context.DeadlineExceeded)
+}
+func IsCanceled(err error) bool {
+	return hasErrorCode(err, ErrCodeCanceled) || errors.Is(err, context.Canceled)
 }
 
 // SchemaField describes one dynamic configuration field for plugin UI rendering.
@@ -310,6 +354,7 @@ type HealthResponse struct {
 	Status     string `json:"status"`
 	PluginID   string `json:"plugin_id"`
 	APIVersion string `json:"api_version"`
+	BootID     string `json:"boot_id,omitempty"`
 	Instances  int    `json:"instances"`
 }
 

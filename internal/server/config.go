@@ -88,6 +88,7 @@ func putConfig(c *gin.Context) {
 }
 
 func afterConfigSaved(cfg gcfg.Config) {
+	reconcilePluginInstances(context.Background(), cfg)
 	if cfg.Cookies.DailyBudget > 0 {
 		names := make([]string, 0, len(cfg.ActiveAllCookies()))
 		for _, c := range cfg.ActiveAllCookies() {

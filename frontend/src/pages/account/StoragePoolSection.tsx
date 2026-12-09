@@ -524,7 +524,25 @@ export default function StoragePoolSection({ instances, embyUsers, onChange, onN
                     </div>
                     <div className="space-y-1.5">
                       <Label className="text-xs">插件类型</Label>
-                      <Select value={pType} onValueChange={v => updateField(index, "type", v)}>
+                      <Select
+                        value={pType}
+                        onValueChange={v => {
+                          const nextType = normalizePluginType(v) || v
+                          const targetPlugin = availablePlugins.find(plug => plug.id === nextType)
+                          const nextExtra: Record<string, unknown> = {}
+                          for (const f of targetPlugin?.config_schema?.fields ?? []) {
+                            if (f.default !== undefined && !["base_url", "root_path", "username", "password", "token", "stream_mode", "insecure_tls"].includes(f.key)) {
+                              nextExtra[f.key] = f.default
+                            }
+                          }
+                          updateInstance(index, cur => ({
+                            ...cur,
+                            type: nextType,
+                            id: `${nextType}-${Date.now().toString(36)}`,
+                            extra: nextExtra,
+                          }))
+                        }}
+                      >
                         <SelectTrigger><SelectValue /></SelectTrigger>
                         <SelectContent>
                           {availablePlugins.map(plug => (
@@ -552,16 +570,17 @@ export default function StoragePoolSection({ instances, embyUsers, onChange, onN
                         )
                       }
                       if (field.type === "select" && Array.isArray(field.options)) {
-                        const strVal = String(rawVal ?? field.default ?? field.options[0] ?? "")
+                        const validOptions = field.options.filter(opt => opt !== "")
+                        const strVal = String(rawVal ?? field.default ?? validOptions[0] ?? "")
                         return (
                           <div key={field.key} className="space-y-1.5">
                             <Label className="text-xs">{field.label}</Label>
                             <Select value={strVal} onValueChange={v => updateField(index, field.key, v)}>
                               <SelectTrigger><SelectValue /></SelectTrigger>
                               <SelectContent>
-                                {field.options.map(opt => (
-                                  <SelectItem key={opt || "__empty"} value={opt}>
-                                    {field.key === "stream_mode" ? (STREAM_MODE_LABELS[opt] || opt || "默认") : opt}
+                                {validOptions.map(opt => (
+                                  <SelectItem key={opt} value={opt}>
+                                    {field.key === "stream_mode" ? (STREAM_MODE_LABELS[opt] || opt) : opt}
                                   </SelectItem>
                                 ))}
                               </SelectContent>

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -77,10 +78,19 @@ func (d *DualDriver) HasCookie() bool { return d != nil && d.Kind() == vfs.Kind1
 func (d *DualDriver) HasOpen() bool   { return false }
 
 func (d *DualDriver) LoginCheck() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return d.LoginCheckWithContext(ctx)
+}
+
+func (d *DualDriver) LoginCheckWithContext(ctx context.Context) error {
 	if d == nil || d.vfsDriver == nil {
 		return fmt.Errorf("存储驱动不可用")
 	}
-	return d.vfsDriver.LoginCheck(context.Background())
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return d.vfsDriver.LoginCheck(ctx)
 }
 
 func (d *DualDriver) ListFiles(ctx context.Context, dirID string) ([]vfs.File, error) {
@@ -199,6 +209,9 @@ func (d *DualDriver) GetFileIDByPath(ctx context.Context, path string) (string, 
 	if err != nil {
 		return "", err
 	}
+	if entry == nil {
+		return "", fmt.Errorf("路径不存在: %s", path)
+	}
 	return entry.ID, nil
 }
 
@@ -259,8 +272,25 @@ func (d *DualDriver) BatchRename(ctx context.Context, files map[string]string) e
 	if d == nil || d.vfsDriver == nil {
 		return fmt.Errorf("存储驱动不可用")
 	}
-	for ref, newName := range files {
-		if err := d.vfsDriver.Rename(ctx, ref, newName); err != nil {
+	refs := make([]string, 0, len(files))
+	for ref := range files {
+		refs = append(refs, ref)
+	}
+	// Rename deeper paths first so path-based VFS backends (WebDAV/OpenList) never invalidate child refs
+	// by renaming their parent directory first.
+	sort.Slice(refs, func(i, j int) bool {
+		di := strings.Count(refs[i], "/")
+		dj := strings.Count(refs[j], "/")
+		if di != dj {
+			return di > dj
+		}
+		if len(refs[i]) != len(refs[j]) {
+			return len(refs[i]) > len(refs[j])
+		}
+		return refs[i] < refs[j]
+	})
+	for _, ref := range refs {
+		if err := d.vfsDriver.Rename(ctx, ref, files[ref]); err != nil {
 			return err
 		}
 	}
@@ -304,6 +334,9 @@ func (d *DualDriver) SignIn(ctx context.Context) (*vfs.SignInResult, error) {
 		if err != nil {
 			return nil, err
 		}
+		if resp == nil {
+			return nil, fmt.Errorf("签到响应为空")
+		}
 		msg := resp.Message
 		if s, ok := resp.Data["msg"].(string); ok && s != "" {
 			msg = s
@@ -333,6 +366,9 @@ func (d *DualDriver) GetDownloadURLWithUA(ctx context.Context, pickCode string, 
 	if err != nil {
 		return "", err
 	}
+	if res == nil || strings.TrimSpace(res.URL) == "" {
+		return "", fmt.Errorf("获取直链失败: 返回为空")
+	}
 	return res.URL, nil
 }
 
@@ -354,6 +390,9 @@ func (d *DualDriver) DownloadInfoWithUA(ctx context.Context, pickCode string, ua
 			if err != nil {
 				return nil, err
 			}
+			if resp == nil {
+				return nil, fmt.Errorf("下载信息响应为空")
+			}
 			return decodeDownloadInfoResponse(resp.Data), nil
 		}
 	}
@@ -361,7 +400,20 @@ func (d *DualDriver) DownloadInfoWithUA(ctx context.Context, pickCode string, ua
 	if err != nil {
 		return nil, err
 	}
+	if res == nil {
+		return nil, fmt.Errorf("获取下载信息失败: 返回为空")
+	}
 	return vfs.StreamResolutionToDownloadInfo(res), nil
+}
+
+func (d *DualDriver) executeLongAction(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error) {
+	if longRunner, ok := d.vfsDriver.(vfs.LongActionRunner); ok {
+		return longRunner.ExecuteActionLong(ctx, actionID, params)
+	}
+	if runner, ok := d.vfsDriver.(vfs.ActionRunner); ok {
+		return runner.ExecuteAction(ctx, actionID, params)
+	}
+	return nil, fmt.Errorf("当前存储驱动不支持扩展动作: %s", actionID)
 }
 
 func (d *DualDriver) ExecuteAction(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error) {
@@ -378,14 +430,17 @@ func (d *DualDriver) WalkDownloadDirEntries(ctx context.Context, dirPickCode, ro
 	if d == nil || d.vfsDriver == nil {
 		return fmt.Errorf("存储驱动不可用")
 	}
-	if runner, ok := d.vfsDriver.(vfs.ActionRunner); ok {
-		resp, err := runner.ExecuteAction(ctx, "walk_download_dir", map[string]any{
+	if _, ok := d.vfsDriver.(vfs.ActionRunner); ok {
+		resp, err := d.executeLongAction(ctx, "walk_download_dir", map[string]any{
 			"dir_pick_code": dirPickCode,
 			"root_id":       rootID,
 			"root_path":     rootPath,
 		})
 		if err != nil {
 			return err
+		}
+		if resp == nil || resp.Data == nil {
+			return nil
 		}
 		raw, _ := json.Marshal(resp.Data["entries"])
 		var entries []vfsplugin.Entry
@@ -420,6 +475,9 @@ func (d *DualDriver) RapidUploadBySHA1(ctx context.Context, dirID, fileName stri
 		if err != nil {
 			return nil, err
 		}
+		if resp == nil {
+			return nil, fmt.Errorf("SHA1 秒传响应为空")
+		}
 		if reqRange, _ := resp.Data["range_required"].(bool); reqRange {
 			signKey, _ := resp.Data["sign_key"].(string)
 			signCheck, _ := resp.Data["sign_check"].(string)
@@ -443,8 +501,8 @@ func (d *DualDriver) UploadFile(ctx context.Context, dirID, localPath string) (*
 	if d == nil || d.vfsDriver == nil {
 		return nil, fmt.Errorf("存储驱动不可用")
 	}
-	if runner, ok := d.vfsDriver.(vfs.ActionRunner); ok && d.vfsDriver.Kind() == vfs.Kind115 {
-		return uploadLocalViaPluginAction(ctx, runner, dirID, localPath, true)
+	if _, ok := d.vfsDriver.(vfs.ActionRunner); ok && d.vfsDriver.Kind() == vfs.Kind115 {
+		return uploadLocalViaPluginAction(ctx, d, dirID, localPath, true)
 	}
 	f, err := os.Open(localPath)
 	if err != nil {
@@ -473,8 +531,8 @@ func (d *DualDriver) UploadFile(ctx context.Context, dirID, localPath string) (*
 
 func (d *DualDriver) UploadFileWithoutPickCode(ctx context.Context, dirID, localPath string) (*vfs.UploadResult, error) {
 	if d != nil && d.vfsDriver != nil {
-		if runner, ok := d.vfsDriver.(vfs.ActionRunner); ok && d.vfsDriver.Kind() == vfs.Kind115 {
-			return uploadLocalViaPluginAction(ctx, runner, dirID, localPath, false)
+		if _, ok := d.vfsDriver.(vfs.ActionRunner); ok && d.vfsDriver.Kind() == vfs.Kind115 {
+			return uploadLocalViaPluginAction(ctx, d, dirID, localPath, false)
 		}
 	}
 	return d.UploadFile(ctx, dirID, localPath)
@@ -484,19 +542,29 @@ func (d *DualDriver) TryRapidUpload(ctx context.Context, dirID, localPath string
 	if d == nil || d.vfsDriver == nil {
 		return nil, false, fmt.Errorf("存储驱动不可用")
 	}
-	if runner, ok := d.vfsDriver.(vfs.ActionRunner); ok && d.vfsDriver.Kind() == vfs.Kind115 {
-		resp, err := runner.ExecuteAction(ctx, "rapid_upload", map[string]any{
+	if _, ok := d.vfsDriver.(vfs.ActionRunner); ok && d.vfsDriver.Kind() == vfs.Kind115 {
+		resp, err := d.executeLongAction(ctx, "rapid_upload", map[string]any{
 			"dir_id":     dirID,
 			"local_path": localPath,
 		})
 		if err != nil {
 			return nil, false, err
 		}
-		rapid, _ := resp.Data["rapid"].(bool)
-		if !rapid && !resp.OK {
+		if resp == nil {
 			return nil, false, nil
 		}
-		return decodeUploadResultMap(resp.Data), true, nil
+		rapid, hasRapid := resp.Data["rapid"].(bool)
+		isRapid, hasIsRapid := resp.Data["is_rapid"].(bool)
+		hit := (hasRapid && rapid) || (hasIsRapid && isRapid)
+		if !hit || !resp.OK {
+			return nil, false, nil
+		}
+		res := decodeUploadResultMap(resp.Data, resp.OK, resp.Message)
+		if res == nil {
+			res = &vfs.UploadResult{Success: true}
+		}
+		res.IsRapid = true
+		return res, true, nil
 	}
 	// 非 115 VFS 存储不支持秒传，直接回落到普通上传。
 	return nil, false, nil
@@ -528,6 +596,9 @@ func (d *DualDriver) GetSpaceInfo(ctx context.Context) (*SpaceInfoResponse, erro
 		if err != nil {
 			return nil, err
 		}
+		if info == nil {
+			return &SpaceInfoResponse{}, nil
+		}
 		return &SpaceInfoResponse{
 			TotalSize: info.TotalSize,
 			UsedSize:  info.UsedSize,
@@ -552,8 +623,8 @@ func (d *DualDriver) GetAccountName() string {
 	return d.vfsDriver.AccountName()
 }
 
-func uploadLocalViaPluginAction(ctx context.Context, runner vfs.ActionRunner, dirID, localPath string, resolvePickCode bool) (*vfs.UploadResult, error) {
-	resp, err := runner.ExecuteAction(ctx, "upload_local", map[string]any{
+func uploadLocalViaPluginAction(ctx context.Context, d *DualDriver, dirID, localPath string, resolvePickCode bool) (*vfs.UploadResult, error) {
+	resp, err := d.executeLongAction(ctx, "upload_local", map[string]any{
 		"dir_id":           dirID,
 		"local_path":       localPath,
 		"resolve_pickcode": resolvePickCode,
@@ -561,14 +632,17 @@ func uploadLocalViaPluginAction(ctx context.Context, runner vfs.ActionRunner, di
 	if err != nil {
 		return nil, err
 	}
-	res := decodeUploadResultMap(resp.Data)
+	if resp == nil {
+		return &vfs.UploadResult{Success: false, Msg: "上传响应为空"}, nil
+	}
+	res := decodeUploadResultMap(resp.Data, resp.OK, resp.Message)
 	if res == nil {
 		res = &vfs.UploadResult{Success: resp.OK, Msg: resp.Message}
 	}
 	return res, nil
 }
 
-func decodeUploadResultMap(data map[string]any) *vfs.UploadResult {
+func decodeUploadResultMap(data map[string]any, fallbackOK bool, fallbackMsg string) *vfs.UploadResult {
 	if data == nil {
 		return nil
 	}
@@ -580,7 +654,15 @@ func decodeUploadResultMap(data map[string]any) *vfs.UploadResult {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil
 	}
-	out.Success = true
+	if rapid, ok := data["rapid"].(bool); ok && rapid {
+		out.IsRapid = true
+	}
+	if _, hasSuccess := data["success"]; !hasSuccess {
+		out.Success = fallbackOK
+	}
+	if out.Msg == "" && fallbackMsg != "" {
+		out.Msg = fallbackMsg
+	}
 	return &out
 }
 

@@ -45,8 +45,13 @@ func isRelayFallbackRequested(req *http.Request) bool {
 
 func (r *Redir302) relayHTTPClient() *http.Client {
 	base := http.DefaultClient
-	if r != nil && r.cdnClient != nil {
-		base = r.cdnClient
+	if r != nil {
+		r.stateMu.RLock()
+		cdn := r.cdnClient
+		r.stateMu.RUnlock()
+		if cdn != nil {
+			base = cdn
+		}
 	}
 	if base.CheckRedirect != nil {
 		return base
@@ -156,7 +161,7 @@ func (r *Redir302) proxyCDNWithClient(w http.ResponseWriter, req *http.Request, 
 		}
 		if decision.delay > 0 {
 			if sleepErr := sleepCtx(req.Context(), decision.delay); sleepErr != nil {
-				releaseSlot = nil
+				// Keep releaseSlot non-nil so the defer releases the outbound guard slot cleanly.
 				return
 			}
 		}

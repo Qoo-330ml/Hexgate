@@ -301,19 +301,33 @@ func (r *Redir302) previousDownloadURL(cacheKey string) string {
 
 func (r *Redir302) markPlaybackLease(accountName, sourceKey, clientIP, userAgent string) {
 	playbackstate.Mark(accountName, sourceKey, clientIP, userAgent, playbackLeaseTTL)
-	if r.poolResolver != nil && accountName != "" {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			defer cancel()
-			_, _ = r.poolResolver.TouchStreamLease(ctx, vfsplugin.StreamLeaseRequest{
-				Account:   accountName,
-				SourceKey: sourceKey,
-				ClientIP:  clientIP,
-				UserAgent: userAgent,
-				TTLSec:    int(playbackLeaseTTL.Seconds()),
-			})
-		}()
+	if accountName == "" {
+		return
 	}
+	resolver := r.poolResolver
+	has115Pool := len(r.snapshotDriverEntries()) > 0
+	if resolver == nil && !has115Pool {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		target := resolver
+		if target == nil {
+			var err error
+			target, _, err = r.activePoolResolver(ctx)
+			if err != nil || target == nil {
+				return
+			}
+		}
+		_, _ = target.TouchStreamLease(ctx, vfsplugin.StreamLeaseRequest{
+			Account:   accountName,
+			SourceKey: sourceKey,
+			ClientIP:  clientIP,
+			UserAgent: userAgent,
+			TTLSec:    int(playbackLeaseTTL.Seconds()),
+		})
+	}()
 }
 
 func (r *Redir302) hasPlaybackLease(accountName, sourceKey, clientIP, userAgent string) bool {

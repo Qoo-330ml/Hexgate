@@ -12,6 +12,13 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
+func renamedFileRef(oldID, newName string) string {
+	if isPathBasedFileID(oldID) {
+		return vfs.JoinPath(vfs.ParentPath(oldID), newName)
+	}
+	return oldID
+}
+
 func (s *Service) processMovieFile(ctx context.Context, drv *dualdriver.DualDriver, tmdb *TMDBClient, task gcfg.OrganizerTask, file vfs.File, destID string) error {
 	parsed := ParseMediaName(file.Name)
 	match, err := tmdb.SearchParsedMovie(ctx, parsed)
@@ -23,12 +30,14 @@ func (s *Service) processMovieFile(ctx context.Context, drv *dualdriver.DualDriv
 		s.log("info", "[dry-run] 电影文件: %s -> %s", file.Name, newName)
 		return nil
 	}
+	moveRef := file.ID
 	if file.Name != newName {
 		if err := drv.Rename(ctx, file.ID, newName); err != nil {
 			return fmt.Errorf("重命名失败: %w", err)
 		}
+		moveRef = renamedFileRef(file.ID, newName)
 	}
-	return drv.Move(ctx, destID, file.ID)
+	return drv.Move(ctx, destID, moveRef)
 }
 
 func seasonDirName(season int) string {
@@ -196,12 +205,14 @@ func (s *Service) processMovieFolder(ctx context.Context, drv *dualdriver.DualDr
 			return fmt.Errorf("重命名主视频失败: %w", err)
 		}
 	}
+	folderRef := folder.ID
 	if folder.Name != baseName {
 		if err := drv.Rename(ctx, folder.ID, baseName); err != nil {
 			return fmt.Errorf("重命名目录失败: %w", err)
 		}
+		folderRef = renamedFileRef(folder.ID, baseName)
 	}
-	return drv.Move(ctx, destID, folder.ID)
+	return drv.Move(ctx, destID, folderRef)
 }
 
 func (s *Service) processTVFolder(ctx context.Context, drv *dualdriver.DualDriver, tmdb *TMDBClient, task gcfg.OrganizerTask, mediaExts map[string]bool, folder vfs.File, items []vfs.File, destID string) error {
@@ -250,12 +261,14 @@ func (s *Service) processTVFolder(ctx context.Context, drv *dualdriver.DualDrive
 			}
 		}
 	}
+	folderRef := folder.ID
 	if folder.Name != baseName {
 		if err := drv.Rename(ctx, folder.ID, baseName); err != nil {
 			return fmt.Errorf("重命名目录失败: %w", err)
 		}
+		folderRef = renamedFileRef(folder.ID, baseName)
 	}
-	return drv.Move(ctx, destID, folder.ID)
+	return drv.Move(ctx, destID, folderRef)
 }
 
 func (s *Service) processSeasonDir(ctx context.Context, drv *dualdriver.DualDriver, tmdb *TMDBClient, task gcfg.OrganizerTask, mediaExts map[string]bool, match *TMDBMatch, seasonFolder vfs.File) error {

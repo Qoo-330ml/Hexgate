@@ -67,6 +67,8 @@ func NewDriver(cfg Config) (*Driver, error) {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "WebDAV 服务地址无效: %s", rawURL)
 	}
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if cfg.InsecureTLS {
@@ -78,9 +80,33 @@ func NewDriver(cfg Config) (*Driver, error) {
 		transport.TLSClientConfig.InsecureSkipVerify = true
 	}
 
+	hasAuth := strings.TrimSpace(cfg.Token) != "" || cfg.Username != "" || cfg.Password != ""
 	streamMode := vfsplugin.StreamModeProxy
-	if strings.EqualFold(strings.TrimSpace(cfg.StreamMode), string(vfsplugin.StreamModeRedirect)) {
-		streamMode = vfsplugin.StreamModeRedirect
+	switch strings.ToLower(strings.TrimSpace(cfg.StreamMode)) {
+	case string(vfsplugin.StreamModeRedirect):
+		if !hasAuth {
+			streamMode = vfsplugin.StreamModeRedirect
+		}
+	case "auto":
+		if !hasAuth {
+			streamMode = vfsplugin.StreamModeRedirect
+		}
+	}
+
+	checkRedirect := func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		orig := via[0]
+		// Never downgrade WebDAV methods (PROPFIND/DELETE/MKCOL/MOVE/COPY/PUT) to GET on redirects.
+		if orig.Method != http.MethodGet && orig.Method != http.MethodHead && req.Method != orig.Method {
+			return http.ErrUseLastResponse
+		}
+		// Strip Authorization header on cross-origin or HTTPS->HTTP downgrade redirects.
+		if !sameOrigin(orig.URL, req.URL) || (strings.EqualFold(orig.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https")) {
+			req.Header.Del("Authorization")
+		}
+		return nil
 	}
 
 	return &Driver{
@@ -92,9 +118,41 @@ func NewDriver(cfg Config) (*Driver, error) {
 		token:       strings.TrimSpace(cfg.Token),
 		streamMode:  streamMode,
 		insecureTLS: cfg.InsecureTLS,
-		client:      &http.Client{Timeout: 30 * time.Second, Transport: transport},
-		streamCli:   &http.Client{Transport: transport},
+		client:      &http.Client{Timeout: 30 * time.Second, Transport: transport, CheckRedirect: checkRedirect},
+		streamCli:   &http.Client{Transport: transport, CheckRedirect: checkRedirect},
 	}, nil
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
+func (w *Driver) Close() error {
+	if w == nil || w.client == nil {
+		return nil
+	}
+	if tr, ok := w.client.Transport.(*http.Transport); ok && tr != nil {
+		tr.CloseIdleConnections()
+	}
+	return nil
+}
+
+func mapWebDAVStatusError(op, target string, status int) error {
+	switch status {
+	case http.StatusBadRequest:
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "WebDAV %s 请求无效 [%s] (%d)", op, target, status)
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return vfsplugin.NewError(vfsplugin.ErrCodeAuth, "WebDAV %s 鉴权失败 [%s] (%d)", op, target, status)
+	case http.StatusNotFound:
+		return vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "WebDAV 路径不存在: %s", target)
+	case http.StatusTooManyRequests:
+		return vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "WebDAV %s 触发限流 [%s] (%d)", op, target, status)
+	default:
+		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "WebDAV %s 失败 [%s] (%d)", op, target, status)
+	}
 }
 
 func (w *Driver) Kind() vfsplugin.Kind { return vfsplugin.KindWebDAV }
@@ -149,8 +207,8 @@ func (w *Driver) StatByID(ctx context.Context, id string) (*vfsplugin.Entry, err
 func (w *Driver) MakeDir(ctx context.Context, parentRef, dirName string) (*vfsplugin.Entry, error) {
 	parent := vfsplugin.ResolveRefAsPath(parentRef)
 	cleanName := strings.Trim(strings.ReplaceAll(dirName, "\\", "/"), "/")
-	if cleanName == "" {
-		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "目录名称不能为空")
+	if cleanName == "" || strings.Contains(cleanName, "/") {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "无效的目录名称: %s", dirName)
 	}
 	target := vfsplugin.JoinPath(parent, cleanName)
 	if existing, err := w.StatByPath(ctx, target); err == nil && existing != nil && existing.IsDir {
@@ -164,9 +222,12 @@ func (w *Driver) MakeDir(ctx context.Context, parentRef, dirName string) (*vfspl
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusMethodNotAllowed {
-		return nil, fmt.Errorf("WebDAV 创建目录失败 (%d)", resp.StatusCode)
+		return nil, mapWebDAVStatusError("创建目录", target, resp.StatusCode)
 	}
 	if stat, err := w.StatByPath(ctx, target); err == nil && stat != nil {
 		return stat, nil
@@ -247,9 +308,10 @@ func (w *Driver) Delete(ctx context.Context, refs ...string) error {
 		if err != nil {
 			return err
 		}
-		resp.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNotFound {
-			return fmt.Errorf("WebDAV 删除失败 [%s] (%d)", target, resp.StatusCode)
+			return mapWebDAVStatusError("删除", target, resp.StatusCode)
 		}
 	}
 	return nil
@@ -302,9 +364,12 @@ func (w *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("WebDAV 上传失败 (%d)", resp.StatusCode)
+		return mapWebDAVStatusError("上传", dstPath, resp.StatusCode)
 	}
 	return nil
 }
@@ -354,9 +419,12 @@ func (w *Driver) moveOrCopy(ctx context.Context, method, srcPath, dstPath string
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("WebDAV %s 失败 [%s -> %s] (%d)", method, srcPath, dstPath, resp.StatusCode)
+		return mapWebDAVStatusError(method, srcPath+" -> "+dstPath, resp.StatusCode)
 	}
 	return nil
 }
@@ -416,14 +484,9 @@ func (w *Driver) propfind(ctx context.Context, cleanPath, depth string) ([]vfspl
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "WebDAV 鉴权失败 [%s] (401)", cleanPath)
-	}
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "WebDAV 路径不存在: %s", cleanPath)
-	}
 	if resp.StatusCode != http.StatusMultiStatus && resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("WebDAV PROPFIND 失败 [%s] (%d)", cleanPath, resp.StatusCode)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return nil, mapWebDAVStatusError("PROPFIND", cleanPath, resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 	if err != nil {
@@ -528,14 +591,14 @@ func (w *Driver) extractRelativePath(href, davPrefix string) string {
 	if trimmed == "" {
 		return ""
 	}
-	rawPath := trimmed
-	if parsed, err := url.Parse(trimmed); err == nil {
-		if parsed.Path != "" {
-			rawPath = parsed.Path
-		}
-	}
-	if unescaped, err := url.PathUnescape(rawPath); err == nil {
+	var rawPath string
+	if parsed, err := url.Parse(trimmed); err == nil && parsed.Path != "" {
+		// url.Parse already performs a single percent-decode into parsed.Path; do NOT unescape a second time.
+		rawPath = parsed.Path
+	} else if unescaped, err := url.PathUnescape(trimmed); err == nil {
 		rawPath = unescaped
+	} else {
+		rawPath = trimmed
 	}
 	cleanRaw := vfsplugin.CleanPath(rawPath)
 	if davPrefix != "" {
@@ -545,6 +608,7 @@ func (w *Driver) extractRelativePath(href, davPrefix string) string {
 		if strings.HasPrefix(cleanRaw, davPrefix+"/") {
 			return vfsplugin.CleanPath(strings.TrimPrefix(cleanRaw, davPrefix))
 		}
+		return ""
 	}
 	return cleanRaw
 }

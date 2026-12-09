@@ -1916,7 +1916,7 @@ func findStrmTaskForLocalPath(cfg *gcfg.Config, localPath string) *gcfg.StrmTask
 		if dir == "" {
 			dir = cfg.Strm.OutputDir
 		}
-		if isPathWithin(dir, localPath) || filepath.Clean(localPath) == filepath.Clean(dir) {
+		if isPathWithin(localPath, dir) || filepath.Clean(localPath) == filepath.Clean(dir) {
 			return &cfg.Strm.Tasks[i]
 		}
 	}
@@ -1929,6 +1929,13 @@ func buildDeleteDualDriver(cfg *gcfg.Config, driverName string) (*dualdriver.Dua
 	}
 	trimmed := strings.TrimSpace(driverName)
 	if trimmed != "" {
+		if inst := cfg.FindPluginInstance(trimmed); inst != nil && gcfg.NormalizePluginStorageType(inst.Type) != "115" {
+			dd, err := dualdriver.NewPluginInstanceDualDriver(*inst)
+			if err != nil {
+				return nil, fmt.Errorf("初始化存储驱动失败 [%s]: %w", trimmed, err)
+			}
+			return dd, nil
+		}
 		if storage := cfg.FindStorageByName(trimmed); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), trimmed) {
 			dd, err := dualdriver.NewStorageDualDriver(*storage)
 			if err != nil {

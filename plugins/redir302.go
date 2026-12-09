@@ -119,6 +119,7 @@ type Redir302 struct {
 	LockStandardSTRMHost bool     `json:"lock_standard_strm_host,omitempty"`
 
 	logger           *zap.Logger
+	stateMu          sync.RWMutex
 	driverEntries    []*driverEntry
 	storageEntries   []*driverEntry
 	userKeyMap       map[string]string // embyUserID -> opaque userKey passed to plugins
@@ -127,6 +128,7 @@ type Redir302 struct {
 	poolSyncMu       sync.Mutex
 	poolSynced       bool
 	poolSyncedSock   string
+	poolSyncedBootID string
 	stickyMap        sync.Map
 	cdnClient        *http.Client
 	cancelClean      context.CancelFunc
@@ -262,7 +264,10 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		if _, err := r.loadConfigFromFile(false); err != nil {
 			r.logger.Error("failed to refresh config file", zap.String("file", r.ConfigFile), zap.Error(err))
 		}
-		if r.store != nil && time.Since(r.userAccountsLoadedAt) > time.Minute && shouldRefreshUserAccountsSynchronously(req) {
+		r.stateMu.RLock()
+		loadedAt := r.userAccountsLoadedAt
+		r.stateMu.RUnlock()
+		if r.store != nil && time.Since(loadedAt) > time.Minute && shouldRefreshUserAccountsSynchronously(req) {
 			if _, err := r.loadConfigFromFile(true); err != nil {
 				r.logger.Warn("failed to refresh Emby user accounts", zap.Error(err))
 			}
@@ -291,7 +296,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 
 	debugLogf("[redir302] %s %s %s | client=%s | drivers=%d | sticky=%s | noRedirect=%v\n",
 		time.Now().Format("15:04:05"), req.Method, req.URL.String(), clientIP,
-		len(r.driverEntries), stickyInfo, r.NoRedirectPolicy)
+		len(r.snapshotDriverEntries()), stickyInfo, r.NoRedirectPolicy)
 
 	r.logger.Info("request",
 		zap.String("method", req.Method),
@@ -375,7 +380,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 			return r.proxyEmbyOrNext(w, req, next)
 		}
 		if storageName, storagePath, ok := embyStorageFromCacheValue(source115); ok {
-			return r.serveStorageStream(w, req, next, storageName, storagePath, clientIP, userAgent)
+			return r.serveStorageStream(w, req, next, storageName, storagePath, clientIP, embyUserID, userAgent)
 		}
 		sourceKey := playbackSourceKey(source115)
 		userKey := r.userKeyForEmbyUser(embyUserID)
@@ -438,7 +443,25 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 	if storageName := strings.TrimSpace(req.URL.Query().Get("storage")); storageName != "" {
 		filePath := strings.TrimSpace(req.URL.Query().Get("path"))
 		if filePath != "" {
-			return r.serveStorageStream(w, req, next, storageName, filePath, clientIP, userAgent)
+			storageSource := embyStorageCacheValue(storageName, filePath)
+			if userID := r.expiredUserIDForSource(req, storageSource); userID != "" {
+				if targetURL, fileName, trace := r.resolveExpiredNoticeURL(req, selected); targetURL != "" {
+					r.logPlaybackEvent("STRM expired", "存储="+storageName+" 路径="+filePath, clientIP, storageName, trace, "")
+					r.redirectCDN(w, req, targetURL, fileName, nil)
+					return nil
+				}
+				r.logger.Warn("expired user notice redirect unavailable, continuing original storage STRM flow",
+					zap.String("user_id", userID),
+					zap.String("storage", storageName),
+					zap.String("path", filePath))
+			}
+			resolvedUserID := embyUserIDFromRequest(req)
+			if resolvedUserID == "" {
+				if cachedUserID, ok := loadTimedString(&r.sourceUserCache, storageSource); ok {
+					resolvedUserID = cachedUserID
+				}
+			}
+			return r.serveStorageStream(w, req, next, storageName, filePath, clientIP, resolvedUserID, userAgent)
 		}
 	}
 

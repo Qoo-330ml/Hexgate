@@ -24,21 +24,31 @@ type guestFileRecord struct {
 	UpdatedAt  int64  `json:"updated_at"`
 }
 
-// stateStore maintains fast in-memory caches for path->pickcode mappings and
-// transferred guest files, optionally persisting snapshots atomically inside stateDir.
+type openTokenRecord struct {
+	RefreshToken    string `json:"refresh_token"`
+	AccessToken     string `json:"access_token"`
+	ExpiresIn       int64  `json:"expires_in,omitempty"`
+	TokenObtainedAt int64  `json:"token_obtained_at,omitempty"`
+}
+
+// stateStore maintains fast in-memory caches for path->pickcode mappings,
+// transferred guest files, and refreshed open115 tokens, persisting snapshots atomically inside stateDir.
 type stateStore struct {
 	mu            sync.RWMutex
 	stateDir      string
 	pathPickCodes map[string]string
 	guestFiles    map[string]guestFileRecord
+	openTokens    map[string]openTokenRecord
 	dirtyPickCode bool
 	dirtyGuest    bool
+	dirtyOpenTok  bool
 }
 
 func newStateStore(stateDir string) *stateStore {
 	s := &stateStore{
 		pathPickCodes: make(map[string]string),
 		guestFiles:    make(map[string]guestFileRecord),
+		openTokens:    make(map[string]openTokenRecord),
 	}
 	s.SetStateDir(stateDir)
 	return s
@@ -85,6 +95,18 @@ func (s *stateStore) loadFromDisk() {
 			s.mu.Unlock()
 		}
 	}
+	if raw, err := os.ReadFile(filepath.Join(dir, "open_tokens.json")); err == nil {
+		var m map[string]openTokenRecord
+		if json.Unmarshal(raw, &m) == nil && len(m) > 0 {
+			s.mu.Lock()
+			for k, v := range m {
+				if k != "" && v.RefreshToken != "" {
+					s.openTokens[k] = v
+				}
+			}
+			s.mu.Unlock()
+		}
+	}
 }
 
 func (s *stateStore) Flush() {
@@ -113,29 +135,72 @@ func (s *stateStore) Flush() {
 		}
 		s.dirtyGuest = false
 	}
+	var tokSnap map[string]openTokenRecord
+	if s.dirtyOpenTok {
+		tokSnap = make(map[string]openTokenRecord, len(s.openTokens))
+		for k, v := range s.openTokens {
+			tokSnap[k] = v
+		}
+		s.dirtyOpenTok = false
+	}
 	s.mu.Unlock()
 
 	if pcSnap != nil {
-		_ = writeAtomicJSON(filepath.Join(dir, "path_pickcode.json"), pcSnap)
+		if err := writeAtomicJSON(filepath.Join(dir, "path_pickcode.json"), pcSnap); err != nil {
+			s.mu.Lock()
+			s.dirtyPickCode = true
+			s.mu.Unlock()
+		}
 	}
 	if guestSnap != nil {
-		_ = writeAtomicJSON(filepath.Join(dir, "guest_files.json"), guestSnap)
+		if err := writeAtomicJSON(filepath.Join(dir, "guest_files.json"), guestSnap); err != nil {
+			s.mu.Lock()
+			s.dirtyGuest = true
+			s.mu.Unlock()
+		}
+	}
+	if tokSnap != nil {
+		if err := writeAtomicJSON(filepath.Join(dir, "open_tokens.json"), tokSnap); err != nil {
+			s.mu.Lock()
+			s.dirtyOpenTok = true
+			s.mu.Unlock()
+		}
 	}
 }
 
 func writeAtomicJSON(path string, payload any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func (s *stateStore) GetPickCode(path string) (string, bool) {
@@ -158,6 +223,40 @@ func (s *stateStore) SetPickCode(path, pickCode string) {
 		s.dirtyPickCode = true
 	}
 	s.mu.Unlock()
+}
+
+func (s *stateStore) DeletePickCode(path string) {
+	if s == nil || path == "" {
+		return
+	}
+	s.mu.Lock()
+	if _, ok := s.pathPickCodes[path]; ok {
+		delete(s.pathPickCodes, path)
+		s.dirtyPickCode = true
+	}
+	s.mu.Unlock()
+}
+
+func (s *stateStore) GetOpenToken(key string) (openTokenRecord, bool) {
+	if s == nil || strings.TrimSpace(key) == "" {
+		return openTokenRecord{}, false
+	}
+	s.mu.RLock()
+	rec, ok := s.openTokens[strings.TrimSpace(key)]
+	s.mu.RUnlock()
+	return rec, ok && rec.RefreshToken != ""
+}
+
+func (s *stateStore) SaveOpenToken(key string, rec openTokenRecord) {
+	key = strings.TrimSpace(key)
+	if s == nil || key == "" || strings.TrimSpace(rec.RefreshToken) == "" {
+		return
+	}
+	s.mu.Lock()
+	s.openTokens[key] = rec
+	s.dirtyOpenTok = true
+	s.mu.Unlock()
+	s.Flush()
 }
 
 func (s *stateStore) SeedPickCodes(entries map[string]string) int {

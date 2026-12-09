@@ -27,7 +27,7 @@ func (r *Redir302) logPlaybackEvent(stage, source, clientIP, driverName, channel
 		action,
 		playbackSourceLabel(source),
 		fmt.Sprintf("客户端=%s", clientIP),
-		fmt.Sprintf("115账号=%s", playback115AccountName(driverName, accountName)),
+		fmt.Sprintf("存储账号=%s", playback115AccountName(driverName, accountName)),
 	}
 	r.store.LogSystem("info", category, strings.Join(parts, " | "))
 }

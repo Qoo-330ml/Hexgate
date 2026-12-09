@@ -17,33 +17,65 @@ import (
 
 // Client communicates with a plugin server over a Unix Domain Socket.
 type Client struct {
-	socketPath   string
-	metaClient   *http.Client
-	streamClient *http.Client
+	socketPath      string
+	metaTransport   *http.Transport
+	streamTransport *http.Transport
+	metaClient      *http.Client
+	streamClient    *http.Client
 }
 
 // NewClient constructs a UDS RPC client targeting socketPath.
 func NewClient(socketPath string) *Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "unix", socketPath)
-		},
+	dialUnix := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, "unix", socketPath)
+	}
+	metaTransport := &http.Transport{
+		DialContext:           dialUnix,
 		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
 		ResponseHeaderTimeout: 60 * time.Second,
 	}
+	streamTransport := &http.Transport{
+		DialContext:           dialUnix,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 0, // unbounded: governed by request ctx for large uploads, tree exports, and long actions
+	}
 	return &Client{
-		socketPath: socketPath,
+		socketPath:      socketPath,
+		metaTransport:   metaTransport,
+		streamTransport: streamTransport,
 		metaClient: &http.Client{
-			Transport: transport,
+			Transport: metaTransport,
 			Timeout:   60 * time.Second,
 		},
 		streamClient: &http.Client{
-			Transport: transport,
-			Timeout:   0, // unbounded for large uploads and tree exports; governed by ctx
+			Transport: streamTransport,
+			Timeout:   0, // unbounded for large uploads, tree exports, and long actions; governed by ctx
 		},
 	}
+}
+
+// CloseIdleConnections releases pooled idle UDS connections held by this client.
+func (c *Client) CloseIdleConnections() {
+	if c == nil {
+		return
+	}
+	if c.metaTransport != nil {
+		c.metaTransport.CloseIdleConnections()
+	}
+	if c.streamTransport != nil {
+		c.streamTransport.CloseIdleConnections()
+	}
+}
+
+// Close closes idle connections held by this client.
+func (c *Client) Close() error {
+	c.CloseIdleConnections()
+	return nil
 }
 
 func (c *Client) SocketPath() string { return c.socketPath }
@@ -61,6 +93,14 @@ func (c *Client) instanceEndpoint(instanceID, op string) string {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, respBody any) error {
+	return c.doJSONWithClient(ctx, c.metaClient, method, path, reqBody, respBody)
+}
+
+func (c *Client) doJSONLong(ctx context.Context, method, path string, reqBody, respBody any) error {
+	return c.doJSONWithClient(ctx, c.streamClient, method, path, reqBody, respBody)
+}
+
+func (c *Client) doJSONWithClient(ctx context.Context, cli *http.Client, method, path string, reqBody, respBody any) error {
 	var body io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
@@ -76,7 +116,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, respB
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.metaClient.Do(req)
+	resp, err := cli.Do(req)
 	if err != nil {
 		return err
 	}
@@ -357,6 +397,17 @@ func (c *Client) ExecuteAction(ctx context.Context, instanceID, actionID string,
 	var resp ActionResponse
 	path := c.instanceEndpoint(instanceID, "actions/"+neturl.PathEscape(actionID))
 	if err := c.doJSON(ctx, http.MethodPost, path, ActionRequest{Params: params}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ExecuteActionLong runs a potentially long-running custom action (such as local file upload,
+// SHA1 hashing, or recursive walk) without the 60s metadata timeout, governed by ctx.
+func (c *Client) ExecuteActionLong(ctx context.Context, instanceID, actionID string, params map[string]any) (*ActionResponse, error) {
+	var resp ActionResponse
+	path := c.instanceEndpoint(instanceID, "actions/"+neturl.PathEscape(actionID))
+	if err := c.doJSONLong(ctx, http.MethodPost, path, ActionRequest{Params: params}, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

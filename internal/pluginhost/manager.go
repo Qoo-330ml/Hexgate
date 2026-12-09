@@ -31,12 +31,22 @@ type managedProcess struct {
 	pluginID   string
 	binaryPath string
 	socketPath string
+	bootID     string
+	adopted    bool
+	lastCheck  time.Time
 	cmd        *exec.Cmd
 	stdinPipe  io.WriteCloser
 	logFile    *os.File
 	client     *vfsplugin.Client
 	manifest   vfsplugin.Manifest
 	doneCh     chan struct{}
+}
+
+type cachedExternalClient struct {
+	socketPath string
+	bootID     string
+	client     *vfsplugin.Client
+	lastCheck  time.Time
 }
 
 // Manager discovers, launches, monitors, and connects to external Go VFS plugin processes.
@@ -49,6 +59,9 @@ type Manager struct {
 	logf        func(format string, args ...any)
 	procs       map[string]*managedProcess
 	external    map[string]string
+	extClients  map[string]*cachedExternalClient
+	startLocks  map[string]*sync.Mutex
+	drivers     map[string]*registeredDriver
 	buildMu     sync.Mutex
 }
 
@@ -143,7 +156,24 @@ func NewManager(opts Options) *Manager {
 		logf:        logf,
 		procs:       make(map[string]*managedProcess),
 		external:    make(map[string]string),
+		extClients:  make(map[string]*cachedExternalClient),
+		startLocks:  make(map[string]*sync.Mutex),
+		drivers:     make(map[string]*registeredDriver),
 	}
+}
+
+func (m *Manager) startLockFor(id string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.startLocks == nil {
+		m.startLocks = make(map[string]*sync.Mutex)
+	}
+	lk, ok := m.startLocks[id]
+	if !ok {
+		lk = &sync.Mutex{}
+		m.startLocks[id] = lk
+	}
+	return lk
 }
 
 // Configure updates runtime directories/logger on an existing Manager (used during server startup).
@@ -188,8 +218,41 @@ func (m *Manager) RegisterSocket(pluginType, socketPath string) {
 		return
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	old := m.extClients[id]
+	delete(m.extClients, id)
 	m.external[id] = socketPath
+	m.mu.Unlock()
+	if old != nil && old.client != nil {
+		old.client.CloseIdleConnections()
+	}
+}
+
+// InvalidateClient drops cached UDS client/process references for pluginType after a transport failure.
+func (m *Manager) InvalidateClient(pluginType string, failed *vfsplugin.Client) {
+	id := NormalizePluginType(pluginType)
+	if id == "" {
+		return
+	}
+	var toClose []*vfsplugin.Client
+	m.mu.Lock()
+	if ext := m.extClients[id]; ext != nil && (failed == nil || ext.client == failed) {
+		delete(m.extClients, id)
+		if ext.client != nil {
+			toClose = append(toClose, ext.client)
+		}
+	}
+	if proc := m.procs[id]; proc != nil && (failed == nil || proc.client == failed) {
+		if proc.adopted || !isProcessAlive(proc.doneCh) {
+			delete(m.procs, id)
+			if proc.client != nil {
+				toClose = append(toClose, proc.client)
+			}
+		}
+	}
+	m.mu.Unlock()
+	for _, c := range toClose {
+		c.CloseIdleConnections()
+	}
 }
 
 // StartAll scans configured plugin directories and launches every hexgate-driver-* executable found.
@@ -206,15 +269,32 @@ func (m *Manager) StartAll(ctx context.Context) error {
 
 // StopAll terminates all child plugin processes started by this Manager and cleans runtime sockets.
 func (m *Manager) StopAll() {
+	m.CloseAllDrivers()
+
 	m.mu.Lock()
 	procs := make([]*managedProcess, 0, len(m.procs))
 	for _, p := range m.procs {
 		procs = append(procs, p)
 	}
 	m.procs = make(map[string]*managedProcess)
+	extClients := make([]*cachedExternalClient, 0, len(m.extClients))
+	for _, ec := range m.extClients {
+		extClients = append(extClients, ec)
+	}
+	m.extClients = make(map[string]*cachedExternalClient)
+	_ = m.writeSocketsFileLocked(nil)
 	m.mu.Unlock()
 
+	for _, ec := range extClients {
+		if ec != nil && ec.client != nil {
+			ec.client.CloseIdleConnections()
+		}
+	}
+
 	for _, p := range procs {
+		if p.client != nil {
+			p.client.CloseIdleConnections()
+		}
 		if p.stdinPipe != nil {
 			_ = p.stdinPipe.Close()
 		}
@@ -230,41 +310,72 @@ func (m *Manager) StopAll() {
 		if p.logFile != nil {
 			_ = p.logFile.Close()
 		}
-		if p.socketPath != "" {
+		// Only remove sockets owned by child processes spawned by this Manager.
+		if !p.adopted && p.cmd != nil && p.socketPath != "" {
 			_ = os.Remove(p.socketPath)
 		}
 	}
-	_ = m.writeSocketsFileLocked(nil)
 }
+
+const externalClientHealthTTL = 5 * time.Second
 
 // EnsureClient returns a ready UDS Client for the given storage/plugin type.
 func (m *Manager) EnsureClient(ctx context.Context, pluginType string) (*vfsplugin.Client, error) {
+	client, _, err := m.EnsureClientWithBootID(ctx, pluginType)
+	return client, err
+}
+
+// EnsureClientWithBootID returns a ready UDS Client along with the server's BootID so callers
+// can reliably detect plugin restarts even when the Unix socket path is unchanged.
+func (m *Manager) EnsureClientWithBootID(ctx context.Context, pluginType string) (*vfsplugin.Client, string, error) {
 	id := NormalizePluginType(pluginType)
 	if id == "" {
-		return nil, fmt.Errorf("网盘插件类型不能为空")
+		return nil, "", fmt.Errorf("网盘插件类型不能为空")
 	}
 
 	m.mu.Lock()
-	if extSock := strings.TrimSpace(m.external[id]); extSock != "" {
-		m.mu.Unlock()
-		client := vfsplugin.NewClient(extSock)
-		if _, err := client.Health(ctx); err == nil {
-			return client, nil
+	extSock := strings.TrimSpace(m.external[id])
+	cachedExt := m.extClients[id]
+	proc := m.procs[id]
+	m.mu.Unlock()
+
+	if extSock != "" {
+		if c, bootID, err := m.ensureCachedExternalClient(ctx, id, extSock, cachedExt); err == nil {
+			return c, bootID, nil
 		}
-		return nil, fmt.Errorf("外部插件连接失败 [%s]: %s", id, extSock)
+		return nil, "", fmt.Errorf("外部插件连接失败 [%s]: %s", id, extSock)
 	}
 
-	if proc := m.procs[id]; proc != nil && proc.client != nil && isProcessAlive(proc.doneCh) {
-		m.mu.Unlock()
-		return proc.client, nil
+	if proc != nil && proc.client != nil {
+		if !proc.adopted && isProcessAlive(proc.doneCh) {
+			return proc.client, proc.bootID, nil
+		}
+		if proc.adopted {
+			if time.Since(proc.lastCheck) < externalClientHealthTTL {
+				return proc.client, proc.bootID, nil
+			}
+			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			h, err := proc.client.Health(probeCtx)
+			cancel()
+			if err == nil && h != nil {
+				m.mu.Lock()
+				if cur := m.procs[id]; cur == proc {
+					cur.lastCheck = time.Now()
+					if h.BootID != "" {
+						cur.bootID = h.BootID
+					}
+				}
+				m.mu.Unlock()
+				return proc.client, h.BootID, nil
+			}
+			m.InvalidateClient(id, proc.client)
+		}
 	}
-	m.mu.Unlock()
 
 	// Check sockets.json (e.g. caddy attaching to plugins started by hexgate-server).
 	if sock := m.lookupSocketFromFile(id); sock != "" {
-		client := vfsplugin.NewClient(sock)
-		if _, err := client.Health(ctx); err == nil {
-			return client, nil
+		if c, bootID, err := m.ensureCachedExternalClient(ctx, id, sock, cachedExt); err == nil {
+			return c, bootID, nil
 		}
 	}
 
@@ -273,18 +384,84 @@ func (m *Manager) EnsureClient(ctx context.Context, pluginType string) (*vfsplug
 		var buildErr error
 		binPath, buildErr = m.buildDevPluginForTest(id)
 		if buildErr != nil {
-			return nil, fmt.Errorf("构建测试网盘插件失败 [%s]: %w", id, buildErr)
+			return nil, "", fmt.Errorf("构建测试网盘插件失败 [%s]: %w", id, buildErr)
 		}
 	}
 	if binPath == "" {
-		return nil, fmt.Errorf("未找到网盘驱动插件二进制: hexgate-driver-%s", id)
+		return nil, "", fmt.Errorf("未找到网盘驱动插件二进制: hexgate-driver-%s", id)
 	}
 
-	proc, err := m.ensureBinaryStarted(ctx, id, binPath)
+	started, err := m.ensureBinaryStarted(ctx, id, binPath)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return proc.client, nil
+	return started.client, started.bootID, nil
+}
+
+func (m *Manager) ensureCachedExternalClient(ctx context.Context, id, sock string, cached *cachedExternalClient) (*vfsplugin.Client, string, error) {
+	if cached != nil && cached.socketPath == sock && cached.client != nil {
+		if time.Since(cached.lastCheck) < externalClientHealthTTL {
+			return cached.client, cached.bootID, nil
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		h, err := cached.client.Health(probeCtx)
+		cancel()
+		if err == nil && h != nil {
+			bootID := h.BootID
+			if bootID == "" {
+				bootID = sock
+			}
+			m.mu.Lock()
+			if cur := m.extClients[id]; cur == cached {
+				cur.lastCheck = time.Now()
+				cur.bootID = bootID
+			}
+			m.mu.Unlock()
+			return cached.client, bootID, nil
+		}
+		m.InvalidateClient(id, cached.client)
+	}
+
+	lk := m.startLockFor("ext:" + id)
+	lk.Lock()
+	defer lk.Unlock()
+
+	m.mu.Lock()
+	if cur := m.extClients[id]; cur != nil && cur.socketPath == sock && cur.client != nil && time.Since(cur.lastCheck) < externalClientHealthTTL {
+		m.mu.Unlock()
+		return cur.client, cur.bootID, nil
+	}
+	m.mu.Unlock()
+
+	client := vfsplugin.NewClient(sock)
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	h, err := client.Health(probeCtx)
+	cancel()
+	if err != nil || h == nil {
+		client.CloseIdleConnections()
+		if err == nil {
+			err = fmt.Errorf("empty health response")
+		}
+		return nil, "", err
+	}
+	bootID := h.BootID
+	if bootID == "" {
+		bootID = sock
+	}
+
+	m.mu.Lock()
+	prev := m.extClients[id]
+	m.extClients[id] = &cachedExternalClient{
+		socketPath: sock,
+		bootID:     bootID,
+		client:     client,
+		lastCheck:  time.Now(),
+	}
+	m.mu.Unlock()
+	if prev != nil && prev.client != nil && prev.client != client {
+		prev.client.CloseIdleConnections()
+	}
+	return client, bootID, nil
 }
 
 // PluginDescriptor describes a discovered or running VFS driver plugin and its manifest.
@@ -400,10 +577,35 @@ func (m *Manager) TestEphemeralInstance(ctx context.Context, cfg vfsplugin.Insta
 }
 
 func (m *Manager) ensureBinaryStarted(ctx context.Context, id, binPath string) (*managedProcess, error) {
+	startMu := m.startLockFor(id)
+	startMu.Lock()
+	defer startMu.Unlock()
+
 	m.mu.Lock()
-	if existing := m.procs[id]; existing != nil && isProcessAlive(existing.doneCh) {
-		m.mu.Unlock()
-		return existing, nil
+	if existing := m.procs[id]; existing != nil {
+		if !existing.adopted && isProcessAlive(existing.doneCh) {
+			m.mu.Unlock()
+			return existing, nil
+		}
+		if existing.adopted && existing.client != nil {
+			m.mu.Unlock()
+			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			h, err := existing.client.Health(probeCtx)
+			cancel()
+			if err == nil && h != nil {
+				m.mu.Lock()
+				if cur := m.procs[id]; cur == existing {
+					cur.lastCheck = time.Now()
+					if h.BootID != "" {
+						cur.bootID = h.BootID
+					}
+				}
+				m.mu.Unlock()
+				return existing, nil
+			}
+			m.InvalidateClient(id, existing.client)
+			m.mu.Lock()
+		}
 	}
 	runDir := m.runDir
 	stateDir := filepath.Join(m.stateDir, id)
@@ -419,12 +621,22 @@ func (m *Manager) ensureBinaryStarted(ctx context.Context, id, binPath string) (
 	sockPath := filepath.Join(runDir, fmt.Sprintf("%s.sock", id))
 	// Check if an existing process already serves sockPath cleanly (e.g. surviving supervisor restart).
 	existingClient := vfsplugin.NewClient(sockPath)
-	if h, err := existingClient.Health(ctx); err == nil && strings.EqualFold(h.PluginID, id) {
+	probeCtx, probeCancel := context.WithTimeout(ctx, 2*time.Second)
+	h, probeErr := existingClient.Health(probeCtx)
+	probeCancel()
+	if probeErr == nil && h != nil && strings.EqualFold(h.PluginID, id) {
 		manifest, _ := existingClient.Manifest(ctx)
+		bootID := h.BootID
+		if bootID == "" {
+			bootID = sockPath
+		}
 		proc := &managedProcess{
 			pluginID:   id,
 			binaryPath: binPath,
 			socketPath: sockPath,
+			bootID:     bootID,
+			adopted:    true,
+			lastCheck:  time.Now(),
 			client:     existingClient,
 			manifest:   manifestVal(manifest),
 		}
@@ -434,23 +646,20 @@ func (m *Manager) ensureBinaryStarted(ctx context.Context, id, binPath string) (
 		m.mu.Unlock()
 		return proc, nil
 	}
+	existingClient.CloseIdleConnections()
 	_ = os.Remove(sockPath)
 
-	args := []string{"-socket", sockPath, "-state-dir", stateDir}
-	if testing.Testing() {
-		args = append(args, "-watch-stdin")
-	}
+	args := []string{"-socket", sockPath, "-state-dir", stateDir, "-watch-stdin"}
 	cmd := exec.Command(binPath, args...)
 	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%s", vfsplugin.PluginMagicEnv, vfsplugin.PluginMagicValue))
 
 	var stdinPipe io.WriteCloser
 	var logFile *os.File
+	if pipe, err := cmd.StdinPipe(); err == nil {
+		stdinPipe = pipe
+	}
 	if testing.Testing() {
-		// Prevent test subprocesses from holding `go test` stdout/stderr pipes open after exit,
-		// and tie lifetime to an open stdin pipe so plugin processes exit cleanly when tests end.
-		if pipe, err := cmd.StdinPipe(); err == nil {
-			stdinPipe = pipe
-		}
+		// Prevent test subprocesses from holding `go test` stdout/stderr pipes open after exit.
 		if lf, err := os.OpenFile(filepath.Join(stateDir, "plugin.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
 			logFile = lf
 			cmd.Stdout = lf
@@ -483,7 +692,9 @@ func (m *Manager) ensureBinaryStarted(ctx context.Context, id, binPath string) (
 	}()
 
 	client := vfsplugin.NewClient(sockPath)
-	if err := waitPluginReady(ctx, client, doneCh); err != nil {
+	health, err := waitPluginReady(ctx, client, doneCh)
+	if err != nil {
+		client.CloseIdleConnections()
 		if stdinPipe != nil {
 			_ = stdinPipe.Close()
 		}
@@ -491,11 +702,13 @@ func (m *Manager) ensureBinaryStarted(ctx context.Context, id, binPath string) (
 			_ = cmd.Process.Kill()
 		}
 		<-doneCh
+		_ = os.Remove(sockPath)
 		return nil, fmt.Errorf("插件 %s 就绪检查失败: %w", id, err)
 	}
 
 	manifest, err := client.Manifest(ctx)
 	if err != nil {
+		client.CloseIdleConnections()
 		if stdinPipe != nil {
 			_ = stdinPipe.Close()
 		}
@@ -503,13 +716,24 @@ func (m *Manager) ensureBinaryStarted(ctx context.Context, id, binPath string) (
 			_ = cmd.Process.Kill()
 		}
 		<-doneCh
+		_ = os.Remove(sockPath)
 		return nil, fmt.Errorf("读取插件 %s Manifest 失败: %w", id, err)
+	}
+
+	bootID := ""
+	if health != nil {
+		bootID = health.BootID
+	}
+	if bootID == "" {
+		bootID = fmt.Sprintf("%s@%d", sockPath, time.Now().UnixNano())
 	}
 
 	proc := &managedProcess{
 		pluginID:   id,
 		binaryPath: binPath,
 		socketPath: sockPath,
+		bootID:     bootID,
+		lastCheck:  time.Now(),
 		cmd:        cmd,
 		stdinPipe:  stdinPipe,
 		logFile:    logFile,
@@ -519,32 +743,36 @@ func (m *Manager) ensureBinaryStarted(ctx context.Context, id, binPath string) (
 	}
 
 	m.mu.Lock()
+	prev := m.procs[id]
 	m.procs[id] = proc
 	_ = m.writeSocketsFileLocked(m.snapshotSocketsLocked())
 	m.mu.Unlock()
+	if prev != nil && prev.client != nil && prev.client != client {
+		prev.client.CloseIdleConnections()
+	}
 
 	m.logf("网盘插件已启动 | id=%s version=%s socket=%s", proc.manifest.ID, proc.manifest.Version, sockPath)
 	return proc, nil
 }
 
-func waitPluginReady(ctx context.Context, client *vfsplugin.Client, doneCh <-chan struct{}) error {
+func waitPluginReady(ctx context.Context, client *vfsplugin.Client, doneCh <-chan struct{}) (*vfsplugin.HealthResponse, error) {
 	deadline := time.Now().Add(8 * time.Second)
 	for {
 		select {
 		case <-doneCh:
-			return fmt.Errorf("插件进程已提前退出")
+			return nil, fmt.Errorf("插件进程已提前退出")
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		default:
 		}
 		pingCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		_, err := client.Health(pingCtx)
+		h, err := client.Health(pingCtx)
 		cancel()
 		if err == nil {
-			return nil
+			return h, nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("超时未响应 health: %w", err)
+			return nil, fmt.Errorf("超时未响应 health: %w", err)
 		}
 		time.Sleep(40 * time.Millisecond)
 	}

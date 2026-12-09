@@ -17,11 +17,28 @@ type organizerRemoteDriver interface {
 }
 
 func (s *Service) buildDualDriverForTask(cfg *gcfg.Config, taskIndex int) (*dualdriver.DualDriver, error) {
-	task := cfg.Organizer.Tasks[taskIndex]
-	requested := strings.TrimSpace(task.DriverName)
+	return s.buildDualDriverForTaskWithOverride(cfg, taskIndex, "")
+}
 
-	// 优先按名称匹配配置的非 115 网盘存储（WebDAV / OpenList）。
+func (s *Service) buildDualDriverForTaskWithOverride(cfg *gcfg.Config, taskIndex int, overrideDriverName string) (*dualdriver.DualDriver, error) {
+	task := cfg.Organizer.Tasks[taskIndex]
+	requested := strings.TrimSpace(overrideDriverName)
+	if requested == "" {
+		requested = strings.TrimSpace(task.DriverName)
+	}
+
+	// 优先按名称或 ID 匹配统一插件实例（保留 HostPolicy 和 Extra）。
 	if requested != "" {
+		if inst := cfg.FindPluginInstance(requested); inst != nil && gcfg.NormalizePluginStorageType(inst.Type) != "115" {
+			dd, err := dualdriver.NewPluginInstanceDualDriver(*inst)
+			if err != nil {
+				return nil, fmt.Errorf("初始化网盘存储失败 [%s]: %w", requested, err)
+			}
+			if err := dd.LoginCheck(); err != nil {
+				return nil, fmt.Errorf("网盘存储连接检查失败 [%s]: %w", requested, err)
+			}
+			return dd, nil
+		}
 		if storage := cfg.FindStorageByName(requested); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), requested) {
 			dd, err := dualdriver.NewStorageDualDriver(*storage)
 			if err != nil {

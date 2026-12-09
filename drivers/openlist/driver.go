@@ -34,6 +34,7 @@ type Config struct {
 type Driver struct {
 	name        string
 	baseURL     string
+	baseParsed  *url.URL
 	rootPath    string
 	username    string
 	password    string
@@ -49,7 +50,7 @@ type Driver struct {
 
 // NewDriver validates configuration and creates an OpenList plugin instance.
 func NewDriver(cfg Config) (*Driver, error) {
-	rawURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	rawURL := strings.TrimSpace(cfg.BaseURL)
 	if rawURL == "" {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "OpenList 服务地址不能为空")
 	}
@@ -57,6 +58,10 @@ func NewDriver(cfg Config) (*Driver, error) {
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "OpenList 服务地址无效: %s", rawURL)
 	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	cleanBase := strings.TrimRight(parsed.String(), "/")
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if cfg.InsecureTLS {
@@ -66,6 +71,17 @@ func NewDriver(cfg Config) (*Driver, error) {
 			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
 		}
 		transport.TLSClientConfig.InsecureSkipVerify = true
+	}
+
+	checkRedirect := func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		orig := via[0]
+		if !sameOrigin(orig.URL, req.URL) || (strings.EqualFold(orig.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https")) {
+			req.Header.Del("Authorization")
+		}
+		return nil
 	}
 
 	var mode vfsplugin.StreamMode
@@ -78,16 +94,49 @@ func NewDriver(cfg Config) (*Driver, error) {
 
 	return &Driver{
 		name:        strings.TrimSpace(cfg.Name),
-		baseURL:     rawURL,
+		baseURL:     cleanBase,
+		baseParsed:  parsed,
 		rootPath:    vfsplugin.CleanPath(cfg.RootPath),
 		username:    strings.TrimSpace(cfg.Username),
 		password:    cfg.Password,
 		staticTok:   strings.TrimSpace(cfg.Token),
 		streamMode:  mode,
 		insecureTLS: cfg.InsecureTLS,
-		client:      &http.Client{Timeout: 30 * time.Second, Transport: transport},
-		streamCli:   &http.Client{Transport: transport},
+		client:      &http.Client{Timeout: 30 * time.Second, Transport: transport, CheckRedirect: checkRedirect},
+		streamCli:   &http.Client{Transport: transport, CheckRedirect: checkRedirect},
 	}, nil
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
+func (o *Driver) Close() error {
+	if o == nil || o.client == nil {
+		return nil
+	}
+	if tr, ok := o.client.Transport.(*http.Transport); ok && tr != nil {
+		tr.CloseIdleConnections()
+	}
+	return nil
+}
+
+func mapOpenListCodeError(endpoint, message string, code int) error {
+	errCode := vfsplugin.ErrCodeInternal
+	switch code {
+	case 400:
+		errCode = vfsplugin.ErrCodeBadRequest
+	case 401, 403:
+		errCode = vfsplugin.ErrCodeAuth
+	case 404:
+		errCode = vfsplugin.ErrCodeNotFound
+	case 429:
+		errCode = vfsplugin.ErrCodeRateLimited
+	}
+	return vfsplugin.NewError(errCode, "OpenList API 错误 [%s]: %s (%d)", endpoint, message, code)
 }
 
 func (o *Driver) Kind() vfsplugin.Kind { return vfsplugin.KindOpenList }
@@ -168,8 +217,8 @@ func (o *Driver) StatByID(ctx context.Context, id string) (*vfsplugin.Entry, err
 func (o *Driver) MakeDir(ctx context.Context, parentRef, dirName string) (*vfsplugin.Entry, error) {
 	parent := vfsplugin.ResolveRefAsPath(parentRef)
 	cleanName := strings.Trim(strings.ReplaceAll(dirName, "\\", "/"), "/")
-	if cleanName == "" {
-		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "目录名称不能为空")
+	if cleanName == "" || strings.Contains(cleanName, "/") {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "无效的目录名称: %s", dirName)
 	}
 	target := vfsplugin.JoinPath(parent, cleanName)
 	var resp openListResp[any]
@@ -296,6 +345,11 @@ func (o *Driver) ResolveStream(ctx context.Context, ref, userAgent string) (*vfs
 	}
 
 	rawURL := strings.TrimSpace(item.RawURL)
+	if rawURL != "" && o.baseParsed != nil {
+		if parsedRaw, err := url.Parse(rawURL); err == nil && !parsedRaw.IsAbs() {
+			rawURL = o.baseParsed.ResolveReference(parsedRaw).String()
+		}
+	}
 	mode := o.streamMode
 	if rawURL == "" {
 		remote := o.remotePath(rel)
@@ -344,29 +398,40 @@ func (o *Driver) Search(ctx context.Context, keyword, dirRef string) ([]vfsplugi
 	}
 	type searchData struct {
 		Content []searchItem `json:"content"`
+		Total   int          `json:"total"`
 	}
-	var resp openListResp[searchData]
-	if err := o.doJSON(ctx, http.MethodPost, "/api/fs/search", map[string]any{
-		"parent":   o.remotePath(parent),
-		"keywords": keyword,
-		"page":     1,
-		"per_page": 100,
-	}, &resp); err != nil {
-		return nil, err
-	}
-	out := make([]vfsplugin.Entry, 0, len(resp.Data.Content))
-	for _, it := range resp.Data.Content {
-		relParent := o.stripRootPrefix(it.Parent)
-		relPath := vfsplugin.JoinPath(relParent, it.Name)
-		out = append(out, vfsplugin.Entry{
-			ID:       relPath,
-			ParentID: relParent,
-			Name:     it.Name,
-			Path:     relPath,
-			Size:     it.Size,
-			IsDir:    it.IsDir,
-			Ref:      relPath,
-		})
+	const perPage = 100
+	const maxPages = 5
+	var out []vfsplugin.Entry
+	for page := 1; page <= maxPages; page++ {
+		var resp openListResp[searchData]
+		if err := o.doJSON(ctx, http.MethodPost, "/api/fs/search", map[string]any{
+			"parent":   o.remotePath(parent),
+			"keywords": keyword,
+			"page":     page,
+			"per_page": perPage,
+		}, &resp); err != nil {
+			return nil, err
+		}
+		for _, it := range resp.Data.Content {
+			relParent, ok := o.stripRootPrefixChecked(it.Parent)
+			if !ok {
+				continue
+			}
+			relPath := vfsplugin.JoinPath(relParent, it.Name)
+			out = append(out, vfsplugin.Entry{
+				ID:       relPath,
+				ParentID: relParent,
+				Name:     it.Name,
+				Path:     relPath,
+				Size:     it.Size,
+				IsDir:    it.IsDir,
+				Ref:      relPath,
+			})
+		}
+		if len(resp.Data.Content) < perPage || (resp.Data.Total > 0 && page*perPage >= resp.Data.Total) {
+			break
+		}
 	}
 	return out, nil
 }
@@ -384,7 +449,8 @@ func (o *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 	if fileSize >= 0 {
 		req.ContentLength = fileSize
 	}
-	req.Header.Set("File-Path", url.QueryEscape(o.remotePath(target)))
+	// OpenList / AList parses File-Path with URL path unescaping; spaces must be %20, not '+'.
+	req.Header.Set("File-Path", escapeURLPath(o.remotePath(target)))
 	if token != "" {
 		req.Header.Set("Authorization", token)
 	}
@@ -393,15 +459,23 @@ func (o *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 		return err
 	}
 	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	var parsed openListResp[any]
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		if resp.StatusCode == http.StatusUnauthorized {
+			o.invalidateCachedToken(token)
+		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return fmt.Errorf("OpenList 上传失败 (%d)", resp.StatusCode)
+			return mapOpenListCodeError("/api/fs/put", http.StatusText(resp.StatusCode), resp.StatusCode)
 		}
 		return nil
 	}
+	if parsed.Code == 401 {
+		o.invalidateCachedToken(token)
+	}
 	if parsed.Code != 200 {
-		return fmt.Errorf("OpenList 上传失败: %s (%d)", parsed.Message, parsed.Code)
+		return mapOpenListCodeError("/api/fs/put", parsed.Message, parsed.Code)
 	}
 	return nil
 }
@@ -460,18 +534,18 @@ func (o *Driver) remotePath(relPath string) string {
 	return o.rootPath + rel
 }
 
-func (o *Driver) stripRootPrefix(remote string) string {
+func (o *Driver) stripRootPrefixChecked(remote string) (string, bool) {
 	clean := vfsplugin.CleanPath(remote)
 	if o.rootPath == "/" {
-		return clean
+		return clean, true
 	}
 	if clean == o.rootPath {
-		return "/"
+		return "/", true
 	}
 	if strings.HasPrefix(clean, o.rootPath+"/") {
-		return vfsplugin.CleanPath(strings.TrimPrefix(clean, o.rootPath))
+		return vfsplugin.CleanPath(strings.TrimPrefix(clean, o.rootPath)), true
 	}
-	return clean
+	return "", false
 }
 
 func (o *Driver) toEntry(parentRel, entryRel string, item openListItem) vfsplugin.Entry {
@@ -534,12 +608,28 @@ func (o *Driver) ensureToken(ctx context.Context) (string, error) {
 	if o.username == "" || o.password == "" {
 		return "", nil
 	}
-	return o.refreshLoginToken(ctx)
+	return o.refreshLoginToken(ctx, "")
 }
 
-func (o *Driver) refreshLoginToken(ctx context.Context) (string, error) {
+func (o *Driver) invalidateCachedToken(failedToken string) {
+	if o.staticTok != "" {
+		return
+	}
+	o.tokenMu.Lock()
+	if failedToken == "" || o.cachedToken == failedToken {
+		o.cachedToken = ""
+	}
+	o.tokenMu.Unlock()
+}
+
+func (o *Driver) refreshLoginToken(ctx context.Context, failedToken string) (string, error) {
 	o.tokenMu.Lock()
 	defer o.tokenMu.Unlock()
+
+	// Double-checked locking: if another concurrent goroutine already refreshed the token, reuse it.
+	if o.cachedToken != "" && o.cachedToken != failedToken {
+		return o.cachedToken, nil
+	}
 
 	body, err := json.Marshal(map[string]string{
 		"username": o.username,
@@ -562,8 +652,8 @@ func (o *Driver) refreshLoginToken(ctx context.Context) (string, error) {
 	var parsed openListResp[struct {
 		Token string `json:"token"`
 	}]
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return "", fmt.Errorf("OpenList 登录响应解析失败: %w", err)
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&parsed); err != nil {
+		return "", mapOpenListCodeError("/api/auth/login", http.StatusText(resp.StatusCode), resp.StatusCode)
 	}
 	if parsed.Code != 200 || strings.TrimSpace(parsed.Data.Token) == "" {
 		return "", vfsplugin.NewError(vfsplugin.ErrCodeAuth, "OpenList 登录失败: %s (%d)", parsed.Message, parsed.Code)
@@ -609,22 +699,21 @@ func (o *Driver) doJSONAttempt(ctx context.Context, method, endpoint string, pay
 	}
 	var envelope openListResp[json.RawMessage]
 	if err := json.Unmarshal(raw, &envelope); err != nil {
+		if resp.StatusCode == http.StatusUnauthorized {
+			o.invalidateCachedToken(token)
+		}
+		if resp.StatusCode >= 400 {
+			return mapOpenListCodeError(endpoint, http.StatusText(resp.StatusCode), resp.StatusCode)
+		}
 		return fmt.Errorf("OpenList 响应解析失败 (%d): %w", resp.StatusCode, err)
 	}
 	if envelope.Code == 401 && allowRelogin && o.staticTok == "" && o.username != "" && o.password != "" {
-		if _, loginErr := o.refreshLoginToken(ctx); loginErr == nil {
+		if _, loginErr := o.refreshLoginToken(ctx, token); loginErr == nil {
 			return o.doJSONAttempt(ctx, method, endpoint, payload, out, false)
 		}
 	}
 	if envelope.Code != 200 {
-		code := vfsplugin.ErrCodeInternal
-		switch envelope.Code {
-		case 401, 403:
-			code = vfsplugin.ErrCodeAuth
-		case 404:
-			code = vfsplugin.ErrCodeNotFound
-		}
-		return vfsplugin.NewError(code, "OpenList API 错误 [%s]: %s (%d)", endpoint, envelope.Message, envelope.Code)
+		return mapOpenListCodeError(endpoint, envelope.Message, envelope.Code)
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {

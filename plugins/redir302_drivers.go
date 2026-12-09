@@ -59,8 +59,9 @@ func (r *Redir302) isStandardSTRMRequest(req *http.Request) bool {
 }
 
 func (r *Redir302) pickDriverForEmbyUser(clientIP, embyUserID string) *driverEntry {
+	entries := r.snapshotDriverEntries()
 	if userID := strings.TrimSpace(embyUserID); userID != "" {
-		for _, entry := range r.driverEntries {
+		for _, entry := range entries {
 			if entry == nil {
 				continue
 			}
@@ -75,19 +76,20 @@ func (r *Redir302) pickDriverForEmbyUser(clientIP, embyUserID string) *driverEnt
 }
 
 func (r *Redir302) pickDriverByIP(clientIP string) *driverEntry {
-	if len(r.driverEntries) == 0 {
+	entries := r.snapshotDriverEntries()
+	if len(entries) == 0 {
 		return nil
 	}
-	if len(r.driverEntries) == 1 {
-		return r.driverEntries[0]
+	if len(entries) == 1 {
+		return entries[0]
 	}
 
 	now := time.Now()
 	if cached, ok := r.stickyMap.Load(clientIP); ok {
 		se := cached.(*stickyEntry)
-		if now.Before(se.expiresAt) && se.entryIdx < len(r.driverEntries) {
-			selected := r.driverEntries[se.entryIdx]
-			if fallback := r.driverWithoutActivePlayback(selected); fallback != nil {
+		if now.Before(se.expiresAt) && se.entryIdx < len(entries) {
+			selected := entries[se.entryIdx]
+			if fallback := r.driverWithoutActivePlayback(entries, selected); fallback != nil {
 				return fallback
 			}
 			return selected
@@ -95,10 +97,10 @@ func (r *Redir302) pickDriverByIP(clientIP string) *driverEntry {
 		r.stickyMap.Delete(clientIP)
 	}
 
-	idx := rand.Intn(len(r.driverEntries))
-	for i := range r.driverEntries {
-		candidateIdx := (idx + i) % len(r.driverEntries)
-		if !r.hasActivePlaybackForAccount(r.driverEntries[candidateIdx].name) {
+	idx := rand.Intn(len(entries))
+	for i := range entries {
+		candidateIdx := (idx + i) % len(entries)
+		if !r.hasActivePlaybackForAccount(entries[candidateIdx].name) {
 			idx = candidateIdx
 			break
 		}
@@ -112,17 +114,17 @@ func (r *Redir302) pickDriverByIP(clientIP string) *driverEntry {
 		expiresAt: now.Add(time.Duration(stickyTTL) * time.Second),
 	})
 
-	selected := r.driverEntries[idx]
+	selected := entries[idx]
 	fmt.Printf("[redir302] %s STICKY NEW | ip=%s -> cookie=%s (idx=%d, ttl=%ds)\n",
 		time.Now().Format("15:04:05"), clientIP, selected.name, idx, stickyTTL)
 	return selected
 }
 
-func (r *Redir302) driverWithoutActivePlayback(selected *driverEntry) *driverEntry {
+func (r *Redir302) driverWithoutActivePlayback(entries []*driverEntry, selected *driverEntry) *driverEntry {
 	if selected == nil || !r.hasActivePlaybackForAccount(selected.name) {
 		return nil
 	}
-	for _, entry := range r.driverEntries {
+	for _, entry := range entries {
 		if entry != selected && !r.hasActivePlaybackForAccount(entry.name) {
 			return entry
 		}

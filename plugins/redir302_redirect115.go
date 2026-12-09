@@ -32,21 +32,21 @@ func (r *redirectResolveResult) values() (*driverEntry, string, http.Header, str
 	return r.entry, r.url, r.header, r.trace, r.fileName, r.driverType, r.accountName
 }
 
-func (r *Redir302) activePoolResolver(ctx context.Context) (streamPoolResolver, error) {
+func (r *Redir302) activePoolResolver(ctx context.Context) (streamPoolResolver, string, error) {
 	if r.poolResolver != nil {
-		return r.poolResolver, nil
+		return r.poolResolver, "", nil
 	}
-	client, err := pluginhost.Default().EnsureClient(ctx, "115")
+	client, bootID, err := pluginhost.Default().EnsureClientWithBootID(ctx, "115")
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if err := r.ensurePoolSynced(ctx, client); err != nil && r.logger != nil {
+	if err := r.ensurePoolSynced(ctx, client, bootID, false); err != nil && r.logger != nil {
 		r.logger.Warn("sync 115 stream pool config failed", zap.Error(err))
 	}
-	return client, nil
+	return client, bootID, nil
 }
 
-func (r *Redir302) ensurePoolSynced(ctx context.Context, resolver streamPoolResolver) error {
+func (r *Redir302) ensurePoolSynced(ctx context.Context, resolver streamPoolResolver, bootID string, force bool) error {
 	if resolver == nil {
 		return nil
 	}
@@ -64,7 +64,7 @@ func (r *Redir302) ensurePoolSynced(ctx context.Context, resolver streamPoolReso
 
 	r.poolSyncMu.Lock()
 	defer r.poolSyncMu.Unlock()
-	if r.poolSynced && (sock == "" || r.poolSyncedSock == sock) {
+	if !force && r.poolSynced && (sock == "" || r.poolSyncedSock == sock) && (bootID == "" || r.poolSyncedBootID == bootID) {
 		return nil
 	}
 	if err := resolver.SyncStreamPool(ctx, *poolCfg); err != nil {
@@ -72,11 +72,12 @@ func (r *Redir302) ensurePoolSynced(ctx context.Context, resolver streamPoolReso
 	}
 	r.poolSynced = true
 	r.poolSyncedSock = sock
+	r.poolSyncedBootID = bootID
 	return nil
 }
 
 func (r *Redir302) hasTestResolveHooks() bool {
-	for _, entry := range r.driverEntries {
+	for _, entry := range r.snapshotDriverEntries() {
 		if entry != nil && entry.resolveStreamFunc != nil {
 			return true
 		}
@@ -306,7 +307,7 @@ func (r *Redir302) redirectStreamUncached(ctx context.Context, preferred *driver
 		return r.redirectWithTestHooks(ctx, preferred, req, cacheKey, forceRefresh, oldURL)
 	}
 
-	resolver, err := r.activePoolResolver(ctx)
+	resolver, bootID, err := r.activePoolResolver(ctx)
 	if err != nil {
 		return &redirectResolveResult{trace: err.Error()}
 	}
@@ -314,6 +315,24 @@ func (r *Redir302) redirectStreamUncached(ctx context.Context, preferred *driver
 		req.InstanceID = firstNonEmptyString(preferred.instanceID, preferred.name)
 	}
 	res, err := resolver.ResolvePoolStream(ctx, req)
+	if err != nil && r.poolResolver == nil {
+		// If the 115 plugin restarted with the same UDS socket path or dropped connection,
+		// re-establish client, re-sync stream pool, and retry once.
+		var pe *vfsplugin.PluginError
+		isEmptyPoolOrTransport := !errors.As(err, &pe) || (pe != nil && pe.Code == vfsplugin.ErrCodeNotFound)
+		if isEmptyPoolOrTransport && ctx.Err() == nil {
+			if c, ok := resolver.(*vfsplugin.Client); ok && !errors.As(err, &pe) {
+				pluginhost.Default().InvalidateClient("115", c)
+			}
+			if retryClient, retryBootID, retryErr := pluginhost.Default().EnsureClientWithBootID(ctx, "115"); retryErr == nil {
+				if retryBootID != bootID || !errors.As(err, &pe) {
+					if syncErr := r.ensurePoolSynced(ctx, retryClient, retryBootID, true); syncErr == nil {
+						res, err = retryClient.ResolvePoolStream(ctx, req)
+					}
+				}
+			}
+		}
+	}
 	if err != nil {
 		var pe *vfsplugin.PluginError
 		if errors.As(err, &pe) && pe != nil && pe.Details != nil {
@@ -323,10 +342,13 @@ func (r *Redir302) redirectStreamUncached(ctx context.Context, preferred *driver
 		}
 		return &redirectResolveResult{trace: err.Error()}
 	}
+	if res == nil {
+		return &redirectResolveResult{trace: "not found in 115"}
+	}
 	if len(res.DisabledInstances) > 0 {
 		r.disablePluginInstances(res.DisabledInstances, errors.New(res.Trace))
 	}
-	if res == nil || strings.TrimSpace(res.URL) == "" {
+	if strings.TrimSpace(res.URL) == "" {
 		return &redirectResolveResult{trace: "not found in 115"}
 	}
 
