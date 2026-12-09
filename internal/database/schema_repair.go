@@ -72,6 +72,16 @@ func currentSchemaModels() []any {
 		&PendingDeletion{},
 		&OrganizerCorrection{},
 		&OrganizerRecordMeta{},
+		&MediaItem{},
+		&MediaSeason{},
+		&SubscriptionRuleSet{},
+		&SmartSubscriptionMemory{},
+		&Subscription{},
+		&SubscriptionWantedItem{},
+		&ResourceCandidate{},
+		&SubscriptionAttempt{},
+		&SubscriptionActivity{},
+		&SubscriptionNotice{},
 	}
 }
 

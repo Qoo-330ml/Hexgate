@@ -1,0 +1,242 @@
+export type HealthCheckItem = {
+  key: string
+  label: string
+  status: "ok" | "warn" | "error"
+  detail: string
+  fix_section?: string
+}
+
+export type HealthReport = {
+  status: "ok" | "warn" | "error"
+  narrative: string
+  checks: HealthCheckItem[]
+}
+
+export type DiscoverCard = {
+  kind: "movie" | "tv"
+  tmdb_id: number
+  douban_id?: string
+  title: string
+  original_title?: string
+  year: number
+  release_date?: string
+  overview?: string
+  poster_path?: string
+  original_language?: string
+  origin_countries?: string[]
+  genre_ids?: number[]
+  vote_average?: number
+  subscribed: boolean
+  subscription_id?: number
+  subscription_state?: string
+  emby_episode_count?: number
+}
+
+export type SmartPolicy = {
+  target_resolution: string
+  target_source: string
+  strict_resolution: boolean
+  allow_upgrade: boolean
+  watchable_languages: string[]
+  movie_wait_hours: number
+  episode_wait_hours: number
+  exclude_dv_p5: boolean
+}
+
+export type SmartHabit = {
+  id: string
+  scope_label: string
+  kind?: string
+  country?: string
+  genre_id?: number
+  resolution?: string
+  source_tier?: string
+  updated_at?: string
+}
+
+export type SmartMemoryView = {
+  watchable_languages: string[]
+  defaults: SmartPolicy
+  habits: SmartHabit[]
+  revision: number
+}
+
+export type RuleScope = {
+  kinds?: string[]
+  origin_countries?: string[]
+  genre_ids?: number[]
+}
+
+export type RuleSetSpec = {
+  resolutions?: string[]
+  source_tiers?: string[]
+  video_codecs?: string[]
+  hdr_allowed?: string[]
+  exclude_dv_p5?: boolean
+  subtitle_languages?: string[]
+  audio_languages?: string[]
+  min_seeders?: number
+  free_only?: boolean
+  exclude_hr?: boolean
+  delivery_order?: string[]
+}
+
+export type RuleSetView = {
+  id: number
+  name: string
+  is_default: boolean
+  priority: number
+  scope: RuleScope
+  spec: RuleSetSpec
+  upgrade_enabled: boolean
+  upgrade_ladder: string[]
+  updated_at?: string
+}
+
+export type PrepareSeasonSummary = {
+  season_number: number
+  name: string
+  air_date?: string
+  episode_count: number
+  aired_count: number
+  emby_owned: number
+}
+
+export type PrepareSubscriptionResult = {
+  kind: "movie" | "tv"
+  tmdb_id: number
+  title: string
+  original_title?: string
+  year: number
+  original_language?: string
+  origin_countries?: string[]
+  genre_ids?: number[]
+  status?: string
+  release_date?: string
+  poster_path?: string
+  existing_subscription_id?: number
+  seasons: PrepareSeasonSummary[]
+  emby_owned_total: number
+  matched_rule_set_id?: number
+  matched_rule_set_name?: string
+  smart_policy: SmartPolicy
+  smart_explanation: string
+  default_storage_id: string
+  default_delivery_order: string[]
+}
+
+export type EpisodeHint = {
+  season_number: number
+  known_count: number
+  floor?: number
+  suggested: number
+  site_episode?: number
+  site_title?: string
+  douban_count?: number
+}
+
+export type SubscriptionSummary = {
+  id: number
+  media_item_id: number
+  kind: "movie" | "tv"
+  tmdb_id: number
+  title: string
+  original_title?: string
+  year: number
+  poster_path?: string
+  media_status?: string
+  status: "active" | "paused" | "completed"
+  selection_mode: "smart" | "rule"
+  rule_set_id?: number
+  rule_set_name?: string
+  target_storage_id: string
+  playback_storage_id?: string
+  delivery_order: string[]
+  upgrade_enabled: boolean
+  follow_future: boolean
+  total_units: number
+  fulfilled_units: number
+  waiting_units: number
+  missing_units: number
+  pending_hints?: EpisodeHint[]
+  last_activity_at: string
+  created_at: string
+}
+
+export type WantedItemView = {
+  id: number
+  season_number: number
+  episode_number: number
+  in_scope: boolean
+  air_date?: string
+  status: string
+  next_search_at?: string
+  search_attempts: number
+  current_file_path?: string
+  current_storage_id?: string
+  locked_series_key?: string
+  emby_synced: boolean
+}
+
+export type SubscriptionDetail = SubscriptionSummary & {
+  original_language?: string
+  origin_countries?: string[]
+  genre_ids?: number[]
+  seasons: number[]
+  episode_floors?: Record<string, number>
+  smart_policy?: SmartPolicy
+  wanted_items: WantedItemView[]
+}
+
+export type SubscriptionActivity = {
+  id: number
+  subscription_id: number
+  event_type: string
+  dedupe_key?: string
+  repeat_count: number
+  summary: string
+  details_json?: string
+  created_at: string
+  updated_at: string
+}
+
+export type CandidateEvalMatch = {
+  subscription_id: number
+  media_title: string
+  identity: {
+    matched: boolean
+    by_external_id?: boolean
+    id_conflict?: boolean
+    confidence: number
+    season?: number
+    episodes?: number[]
+    is_season_pack?: boolean
+    coverage?: number
+    matched_by?: string
+    reject_reason?: string
+  }
+  parsed: {
+    resolution?: string
+    source_tier?: string
+    video_codec?: string
+    hdr_formats?: string[]
+    is_dv_p5?: boolean
+    subtitle_languages?: string[]
+    release_group?: string
+  }
+  verdict?: {
+    accepted: boolean
+    reject_reason?: string
+    score: number
+  }
+  watchable: boolean
+  smart_eligible: boolean
+  smart_reason?: string
+}
+
+export type StorageOption = {
+  id: string
+  name: string
+  type: string
+  enabled: boolean
+}

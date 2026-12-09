@@ -11,6 +11,7 @@ import {
   Moon,
   PanelLeft,
   Play,
+  Rss,
   ScrollText,
   Search,
   Settings,
@@ -53,6 +54,7 @@ const navGroups: NavGroup[] = [
     label: "直连与媒体管线",
     items: [
       { to: "/account", label: "存储池", icon: HardDrive },
+      { to: "/subscriptions", label: "资源订阅", icon: Rss },
       { to: "/playback/strm", label: "STRM 任务", icon: Play },
       { to: "/files/organizer", label: "识别整理", icon: FolderSync },
       { to: "/files", label: "文件管理", icon: FolderOpen },

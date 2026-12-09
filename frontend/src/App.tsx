@@ -39,6 +39,7 @@ const loadAboutPage = () => import("@/pages/About")
 const loadAccountPage = () => import("@/pages/Account")
 const loadStrmTaskPage = () => import("@/pages/StrmTask")
 const loadOrganizerPage = () => import("@/pages/Organizer")
+const loadSubscriptionsPage = () => import("@/pages/Subscriptions")
 const loadUserListPage = () => import("@/pages/UserList")
 const loadPlaybackMonitorPage = () => import("@/pages/PlaybackMonitor")
 
@@ -52,6 +53,7 @@ const AboutPage = lazyWithReload(loadAboutPage)
 const AccountPage = lazyWithReload(loadAccountPage)
 const StrmTaskPage = lazyWithReload(loadStrmTaskPage)
 const OrganizerPage = lazyWithReload(loadOrganizerPage)
+const SubscriptionsPage = lazyWithReload(loadSubscriptionsPage)
 const UserListPage = lazyWithReload(loadUserListPage)
 const PlaybackMonitorPage = lazyWithReload(loadPlaybackMonitorPage)
 
@@ -64,6 +66,7 @@ const routePreloaders = [
   loadConfigPage,
   loadStrmTaskPage,
   loadOrganizerPage,
+  loadSubscriptionsPage,
   loadUploadPage,
   loadPlaybackMonitorPage,
   loadAboutPage,
@@ -116,6 +119,7 @@ export default function App() {
               <Route path="account" element={<AccountPage />} />
               <Route path="playback/strm" element={<StrmTaskPage />} />
               <Route path="files/organizer" element={<OrganizerPage />} />
+              <Route path="subscriptions" element={<SubscriptionsPage />} />
               <Route path="users" element={<UserListPage />} />
               <Route path="monitor" element={<PlaybackMonitorPage />} />
               <Route path="config" element={<ConfigPage />} />

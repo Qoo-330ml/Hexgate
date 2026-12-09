@@ -31,6 +31,7 @@ type Store struct {
 	EmbyInvites          *EmbyInviteStore
 	PendingDeletions     *PendingDeletionStore
 	OrganizerCorrections *OrganizerCorrectionStore
+	Subscriptions        *SubscriptionStore
 	logger               *zap.SugaredLogger
 	debug115Mode         atomic.Bool
 	systemLogHook        func(level, category, message string, metadata any)
@@ -82,6 +83,7 @@ func InitStore(cfg Config, logger *zap.SugaredLogger) (*Store, error) {
 		EmbyInvites:          NewEmbyInviteStore(),
 		PendingDeletions:     NewPendingDeletionStore(),
 		OrganizerCorrections: NewOrganizerCorrectionStore(),
+		Subscriptions:        NewSubscriptionStore(),
 		logger:               logger,
 	}
 

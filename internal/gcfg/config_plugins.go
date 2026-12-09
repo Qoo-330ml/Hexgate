@@ -11,6 +11,8 @@ import (
 type PluginHostPolicy struct {
 	QPS                float64         `yaml:"qps,omitempty" json:"qps,omitempty"`
 	DownloadQPS        float64         `yaml:"download_qps,omitempty" json:"download_qps,omitempty"`
+	MinIntervalSec     float64         `yaml:"min_interval_sec,omitempty" json:"min_interval_sec,omitempty"`
+	JitterRatio        float64         `yaml:"jitter_ratio,omitempty" json:"jitter_ratio,omitempty"`
 	MaxConcurrent      int             `yaml:"max_concurrent,omitempty" json:"max_concurrent,omitempty"`
 	LoadBalanceEnabled bool            `yaml:"load_balance_enabled,omitempty" json:"load_balance_enabled,omitempty"`
 	Priority           int             `yaml:"priority,omitempty" json:"priority,omitempty"`
@@ -22,6 +24,7 @@ type PluginHostPolicy struct {
 type PluginInstance struct {
 	ID          string           `yaml:"id" json:"id"`
 	Name        string           `yaml:"name" json:"name"`
+	Category    string           `yaml:"category,omitempty" json:"category,omitempty"` // ""|"storage"|"source"|"downloader"
 	Type        string           `yaml:"type" json:"type"`
 	Enabled     bool             `yaml:"enabled" json:"enabled"`
 	BaseURL     string           `yaml:"base_url,omitempty" json:"base_url,omitempty"`

@@ -1,0 +1,1244 @@
+import { useCallback, useEffect, useMemo, useState } from "react"
+import { useNavigate } from "react-router-dom"
+import {
+  AlertTriangle,
+  Brain,
+  CheckCircle2,
+  Film,
+  FlaskConical,
+  Pause,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  Tv,
+} from "lucide-react"
+import { apiFetch } from "@/lib/utils"
+import { getErrorMessage } from "@/lib/config"
+import { useToast } from "@/lib/toast"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { Badge } from "@/components/ui/badge"
+import { Switch } from "@/components/ui/switch"
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { EmptyState } from "@/components/ui/empty-state"
+import SlidePanel from "@/components/SlidePanel"
+import type {
+  CandidateEvalMatch,
+  DiscoverCard,
+  HealthReport,
+  PrepareSubscriptionResult,
+  RuleSetView,
+  SmartMemoryView,
+  StorageOption,
+  SubscriptionActivity,
+  SubscriptionDetail,
+  SubscriptionSummary,
+} from "./subscriptions/types"
+
+const DELIVERY_LABELS: Record<string, string> = {
+  hexpool_rapid: "L0 HexPool 秒传",
+  pinned_share: "L1 分享追更",
+  cloud_share: "L2 云分享直存",
+  cloud_offline: "L3 云离线",
+  pt_upload: "L4 PT 暂存入云",
+}
+
+const TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w342"
+
+function statusBadge(status: string) {
+  switch (status) {
+    case "active":
+      return <Badge className="bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30">追更中</Badge>
+    case "paused":
+      return <Badge variant="default">已暂停</Badge>
+    case "completed":
+      return <Badge className="bg-sky-500/15 text-sky-600 dark:text-sky-400 border-sky-500/30">已收齐</Badge>
+    default:
+      return <Badge variant="outline">{status}</Badge>
+  }
+}
+
+function wantedCellClass(status: string, inScope: boolean) {
+  if (!inScope) return "bg-muted/40 text-muted-foreground/60 border-border/50"
+  switch (status) {
+    case "fulfilled":
+      return "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/40"
+    case "waiting":
+    case "awaiting_subtitles":
+      return "bg-amber-500/20 text-amber-700 dark:text-amber-300 border-amber-500/40"
+    case "grabbed":
+    case "downloading":
+    case "uploading":
+    case "organizing":
+      return "bg-sky-500/20 text-sky-700 dark:text-sky-300 border-sky-500/40"
+    case "failed":
+      return "bg-rose-500/20 text-rose-700 dark:text-rose-300 border-rose-500/40"
+    default:
+      return "bg-secondary/60 text-foreground border-border"
+  }
+}
+
+export default function SubscriptionsPage() {
+  const { toast } = useToast()
+  const navigate = useNavigate()
+
+  const [health, setHealth] = useState<HealthReport | null>(null)
+  const [healthExpanded, setHealthExpanded] = useState(false)
+  const [subscriptions, setSubscriptions] = useState<SubscriptionSummary[]>([])
+  const [statusFilter, setStatusFilter] = useState<string>("all")
+  const [loading, setLoading] = useState(true)
+  const [storages, setStorages] = useState<StorageOption[]>([])
+  const [rules, setRules] = useState<RuleSetView[]>([])
+
+  // Discover search state
+  const [searchQuery, setSearchQuery] = useState("")
+  const [searchKind, setSearchKind] = useState<string>("multi")
+  const [searching, setSearching] = useState(false)
+  const [discoverResults, setDiscoverResults] = useState<DiscoverCard[]>([])
+
+  // Prepare / Create modal state
+  const [prepareOpen, setPrepareOpen] = useState(false)
+  const [preparing, setPreparing] = useState(false)
+  const [prepareData, setPrepareData] = useState<PrepareSubscriptionResult | null>(null)
+  const [createMode, setCreateMode] = useState<"smart" | "rule">("smart")
+  const [createRuleId, setCreateRuleId] = useState<number>(0)
+  const [createSeasons, setCreateSeasons] = useState<number[]>([])
+  const [createFollowFuture, setCreateFollowFuture] = useState(true)
+  const [createUpgrade, setCreateUpgrade] = useState(true)
+  const [createStorageId, setCreateStorageId] = useState("")
+  const [createSubmitting, setCreateSubmitting] = useState(false)
+
+  // Detail slide panel
+  const [detailOpen, setDetailOpen] = useState(false)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [detail, setDetail] = useState<SubscriptionDetail | null>(null)
+  const [activities, setActivities] = useState<SubscriptionActivity[]>([])
+
+  // Smart Memory dialog
+  const [memoryOpen, setMemoryOpen] = useState(false)
+  const [memory, setMemory] = useState<SmartMemoryView | null>(null)
+  const [memorySaving, setMemorySaving] = useState(false)
+  const [langInput, setLangInput] = useState("zh")
+
+  // Rule Sets dialog
+  const [rulesOpen, setRulesOpen] = useState(false)
+  const [newRuleName, setNewRuleName] = useState("")
+  const [newRuleKind, setNewRuleKind] = useState("")
+  const [newRuleCountries, setNewRuleCountries] = useState("")
+  const [newRuleGenres, setNewRuleGenres] = useState("")
+  const [newRuleRes, setNewRuleRes] = useState("2160p,1080p")
+  const [newRuleHDR, setNewRuleHDR] = useState("HDR10,DV,SDR")
+  const [newRuleExcludeDVP5, setNewRuleExcludeDVP5] = useState(true)
+  const [newRuleFreeOnly, setNewRuleFreeOnly] = useState(false)
+  const [newRuleExcludeHR, setNewRuleExcludeHR] = useState(true)
+
+  // Matcher playground dialog
+  const [evalOpen, setEvalOpen] = useState(false)
+  const [evalTitle, setEvalTitle] = useState("")
+  const [evalSubtitle, setEvalSubtitle] = useState("")
+  const [evalSourceKind, setEvalSourceKind] = useState("cloud_share")
+  const [evalMatches, setEvalMatches] = useState<CandidateEvalMatch[] | null>(null)
+  const [evalLoading, setEvalLoading] = useState(false)
+
+  const notify = useCallback((variant: "success" | "error", text: string) => {
+    toast({ variant, text })
+  }, [toast])
+
+  const loadBase = useCallback(async () => {
+    setLoading(true)
+    try {
+      const [subRes, healthRes, ruleRes, storageRes] = await Promise.all([
+        apiFetch(`/api/subscriptions?status=${encodeURIComponent(statusFilter)}`),
+        apiFetch("/api/subscriptions/health"),
+        apiFetch("/api/subscription-rules"),
+        apiFetch("/api/storages"),
+      ])
+      if (subRes.ok) {
+        const d = await subRes.json()
+        setSubscriptions(Array.isArray(d.subscriptions) ? d.subscriptions : [])
+      }
+      if (healthRes.ok) {
+        setHealth(await healthRes.json())
+      }
+      if (ruleRes.ok) {
+        const d = await ruleRes.json()
+        setRules(Array.isArray(d.rules) ? d.rules : [])
+      }
+      if (storageRes.ok) {
+        const d = await storageRes.json()
+        const raw = Array.isArray(d.storages) ? d.storages : Array.isArray(d.data) ? d.data : []
+        setStorages(
+          raw.map((s: Record<string, unknown>) => ({
+            id: String(s.id || s.name || ""),
+            name: String(s.name || s.id || ""),
+            type: String(s.type || "storage"),
+            enabled: Boolean(s.enabled ?? true),
+          })).filter((s: StorageOption) => s.id && s.enabled)
+        )
+      }
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    } finally {
+      setLoading(false)
+    }
+  }, [notify, statusFilter])
+
+  useEffect(() => {
+    void loadBase()
+  }, [loadBase])
+
+  const handleDiscover = async (e?: React.FormEvent) => {
+    e?.preventDefault()
+    const q = searchQuery.trim()
+    if (!q) return
+    setSearching(true)
+    try {
+      const res = await apiFetch(`/api/discover/search?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(searchKind)}`)
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "检索失败")
+      setDiscoverResults(Array.isArray(data.results) ? data.results : [])
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    } finally {
+      setSearching(false)
+    }
+  }
+
+  const openPrepare = async (kind: "movie" | "tv", tmdbID: number) => {
+    setPrepareOpen(true)
+    setPreparing(true)
+    setPrepareData(null)
+    try {
+      const res = await apiFetch("/api/subscriptions/prepare", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind, tmdb_id: tmdbID }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "预检失败")
+      const prep = data as PrepareSubscriptionResult
+      setPrepareData(prep)
+      setCreateMode("smart")
+      setCreateRuleId(prep.matched_rule_set_id || (rules[0]?.id ?? 0))
+      setCreateSeasons(prep.seasons.map(s => s.season_number))
+      setCreateFollowFuture(prep.kind === "tv")
+      setCreateUpgrade(prep.smart_policy?.allow_upgrade ?? true)
+      setCreateStorageId(prep.default_storage_id || storages[0]?.id || "")
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+      setPrepareOpen(false)
+    } finally {
+      setPreparing(false)
+    }
+  }
+
+  const submitCreateSubscription = async () => {
+    if (!prepareData) return
+    setCreateSubmitting(true)
+    try {
+      const res = await apiFetch("/api/subscriptions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: prepareData.kind,
+          tmdb_id: prepareData.tmdb_id,
+          selection_mode: createMode,
+          rule_set_id: createMode === "rule" && createRuleId > 0 ? createRuleId : undefined,
+          smart_policy: createMode === "smart" ? prepareData.smart_policy : undefined,
+          seasons: prepareData.kind === "tv" ? createSeasons : undefined,
+          follow_future: prepareData.kind === "tv" ? createFollowFuture : false,
+          target_storage_id: createStorageId,
+          delivery_order: prepareData.default_delivery_order,
+          upgrade_enabled: createUpgrade,
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "创建订阅失败")
+      notify("success", data.reused ? `已复用现有订阅《${prepareData.title}》` : `已创建订阅《${prepareData.title}》`)
+      setPrepareOpen(false)
+      setDiscoverResults([])
+      await loadBase()
+      if (data.subscription?.id) {
+        void openDetail(data.subscription.id)
+      }
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    } finally {
+      setCreateSubmitting(false)
+    }
+  }
+
+  const openDetail = async (id: number) => {
+    setDetailOpen(true)
+    setDetailLoading(true)
+    try {
+      const [detRes, actRes] = await Promise.all([
+        apiFetch(`/api/subscriptions/${id}`),
+        apiFetch(`/api/subscriptions/${id}/activities?limit=30`),
+      ])
+      if (detRes.ok) {
+        const d = await detRes.json()
+        setDetail(d.subscription || null)
+      }
+      if (actRes.ok) {
+        const a = await actRes.json()
+        setActivities(Array.isArray(a.activities) ? a.activities : [])
+      }
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    } finally {
+      setDetailLoading(false)
+    }
+  }
+
+  const togglePause = async (sub: SubscriptionSummary) => {
+    const action = sub.status === "paused" ? "resume" : "pause"
+    try {
+      const res = await apiFetch(`/api/subscriptions/${sub.id}/${action}`, { method: "POST" })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "操作失败")
+      notify("success", action === "pause" ? "已暂停订阅" : "已恢复订阅")
+      await loadBase()
+      if (detail?.id === sub.id) {
+        void openDetail(sub.id)
+      }
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    }
+  }
+
+  const handleDeleteSub = async (id: number) => {
+    try {
+      const res = await apiFetch(`/api/subscriptions/${id}`, { method: "DELETE" })
+      if (!res.ok) {
+        const data = await res.json()
+        throw new Error(data.error || "删除失败")
+      }
+      notify("success", "订阅已删除")
+      if (detail?.id === id) {
+        setDetailOpen(false)
+        setDetail(null)
+      }
+      await loadBase()
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    }
+  }
+
+  const handleEpisodeFloor = async (subId: number, seasonNumber: number, floor: number, dismiss: boolean) => {
+    try {
+      const res = await apiFetch(`/api/subscriptions/${subId}/episode-floor`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ season_number: seasonNumber, floor, dismiss }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "操作失败")
+      notify("success", dismiss ? "已忽略提示" : `已将第 ${seasonNumber} 季扩展至至少 ${floor} 集`)
+      setDetail(data.subscription)
+      await loadBase()
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    }
+  }
+
+  const openSmartMemory = async () => {
+    setMemoryOpen(true)
+    try {
+      const res = await apiFetch("/api/subscriptions/smart-memory")
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "加载智能记忆失败")
+      setMemory(data)
+      setLangInput((data.watchable_languages || ["zh"]).join(","))
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    }
+  }
+
+  const saveSmartMemory = async () => {
+    if (!memory) return
+    setMemorySaving(true)
+    try {
+      const langs = langInput.split(",").map(s => s.trim()).filter(Boolean)
+      const payload: SmartMemoryView = {
+        ...memory,
+        watchable_languages: langs.length > 0 ? langs : ["zh"],
+      }
+      const res = await apiFetch("/api/subscriptions/smart-memory", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "保存失败")
+      setMemory(data)
+      notify("success", `智能记忆已保存（修订 v${data.revision}）`)
+      setMemoryOpen(false)
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    } finally {
+      setMemorySaving(false)
+    }
+  }
+
+  const handleCreateRule = async () => {
+    if (!newRuleName.trim()) {
+      notify("error", "请填写规则组名称")
+      return
+    }
+    try {
+      const scope: RuleSetView["scope"] = {}
+      if (newRuleKind) scope.kinds = [newRuleKind]
+      const countries = newRuleCountries.split(",").map(s => s.trim().toUpperCase()).filter(Boolean)
+      if (countries.length) scope.origin_countries = countries
+      const genres = newRuleGenres.split(",").map(s => Number(s.trim())).filter(n => Number.isFinite(n) && n > 0)
+      if (genres.length) scope.genre_ids = genres
+
+      const res = await apiFetch("/api/subscription-rules", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: newRuleName.trim(),
+          priority: 20,
+          scope,
+          spec: {
+            resolutions: newRuleRes.split(",").map(s => s.trim()).filter(Boolean),
+            hdr_allowed: newRuleHDR.split(",").map(s => s.trim()).filter(Boolean),
+            exclude_dv_p5: newRuleExcludeDVP5,
+            free_only: newRuleFreeOnly,
+            exclude_hr: newRuleExcludeHR,
+          },
+          upgrade_enabled: true,
+          upgrade_ladder: ["resolution", "source"],
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "创建规则组失败")
+      notify("success", `规则组「${newRuleName.trim()}」已保存`)
+      setNewRuleName("")
+      await loadBase()
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    }
+  }
+
+  const handleDeleteRule = async (id: number) => {
+    try {
+      const res = await apiFetch(`/api/subscription-rules/${id}`, { method: "DELETE" })
+      if (!res.ok) throw new Error("删除规则组失败")
+      notify("success", "规则组已删除")
+      await loadBase()
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    }
+  }
+
+  const handleEvaluateCandidate = async () => {
+    if (!evalTitle.trim()) return
+    setEvalLoading(true)
+    try {
+      const res = await apiFetch("/api/subscriptions/candidates/evaluate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source_kind: evalSourceKind,
+          provider: evalSourceKind === "torrent" ? "pt-demo" : "115",
+          title: evalTitle.trim(),
+          subtitle: evalSubtitle.trim(),
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "匹配演练失败")
+      setEvalMatches(Array.isArray(data.matches) ? data.matches : [])
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    } finally {
+      setEvalLoading(false)
+    }
+  }
+
+  const groupedWanted = useMemo(() => {
+    if (!detail) return []
+    const map = new Map<number, typeof detail.wanted_items>()
+    for (const w of detail.wanted_items) {
+      const list = map.get(w.season_number) || []
+      list.push(w)
+      map.set(w.season_number, list)
+    }
+    return Array.from(map.entries()).sort((a, b) => a[0] - b[0])
+  }, [detail])
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">资源订阅</h1>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Cloud-First 五级云优先（HexPool 秒传 / 分享追更 / 多源网盘 / 云离线 / PT 兜底）· 所有 STRM 永远指向云端网盘
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={() => setEvalOpen(true)}>
+            <FlaskConical className="mr-1.5 h-3.5 w-3.5" />
+            匹配演练
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => void openSmartMemory()}>
+            <Brain className="mr-1.5 h-3.5 w-3.5" />
+            智能记忆
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => setRulesOpen(true)}>
+            <SlidersHorizontal className="mr-1.5 h-3.5 w-3.5" />
+            规则组 ({rules.length})
+          </Button>
+          <Button variant="ghost" size="sm" onClick={() => void loadBase()} disabled={loading}>
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+          </Button>
+        </div>
+      </div>
+
+      {/* Pipeline Health Strip */}
+      {health && (
+        <div
+          className={`rounded-lg border px-4 py-3 text-xs transition-colors ${
+            health.status === "error"
+              ? "border-rose-500/40 bg-rose-500/10"
+              : health.status === "warn"
+                ? "border-amber-500/40 bg-amber-500/10"
+                : "border-emerald-500/30 bg-emerald-500/10"
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {health.status === "ok" ? (
+                <CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" />
+              ) : health.status === "warn" ? (
+                <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
+              ) : (
+                <ShieldAlert className="h-4 w-4 text-rose-500 shrink-0" />
+              )}
+              <span className="font-medium text-foreground">全链路联合体检：</span>
+              <span className="text-muted-foreground">{health.narrative}</span>
+            </div>
+            <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => setHealthExpanded(v => !v)}>
+              {healthExpanded ? "收起明细" : `查看 ${health.checks.length} 项检查`}
+            </Button>
+          </div>
+          {healthExpanded && (
+            <div className="mt-3 grid gap-2 border-t border-border/60 pt-3 sm:grid-cols-2">
+              {health.checks.map(chk => (
+                <div key={chk.key} className="flex items-start justify-between gap-2 rounded-md border border-border/60 bg-background/80 p-2.5">
+                  <div>
+                    <div className="flex items-center gap-1.5 font-medium text-foreground">
+                      <span
+                        className={`h-2 w-2 rounded-full ${
+                          chk.status === "ok" ? "bg-emerald-500" : chk.status === "warn" ? "bg-amber-500" : "bg-rose-500"
+                        }`}
+                      />
+                      {chk.label}
+                    </div>
+                    <p className="mt-1 text-[11px] text-muted-foreground">{chk.detail}</p>
+                  </div>
+                  {chk.fix_section && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-6 px-2 text-[11px] shrink-0"
+                      onClick={() => navigate(chk.fix_section === "account" ? "/account" : "/config")}
+                    >
+                      去配置
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Discover Search Bar */}
+      <Card>
+        <CardHeader className="pb-3">
+          <CardTitle className="text-sm font-semibold">发现与新建订阅</CardTitle>
+          <CardDescription className="text-xs">
+            输入中英文片名、TMDB ID（如 <code className="rounded bg-muted px-1">tv:1399</code>）或豆瓣链接，自动收敛至 TMDB 锚点并与 Emby 影子库对账
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <form onSubmit={handleDiscover} className="flex flex-wrap gap-2">
+            <select
+              className="h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+              value={searchKind}
+              onChange={e => setSearchKind(e.target.value)}
+            >
+              <option value="multi">全部类型</option>
+              <option value="tv">剧集</option>
+              <option value="movie">电影</option>
+            </select>
+            <Input
+              className="flex-1 min-w-[220px]"
+              placeholder="搜索片名、TMDB ID 或粘贴豆瓣链接..."
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+            />
+            <Button type="submit" disabled={searching || !searchQuery.trim()}>
+              <Search className="mr-1.5 h-4 w-4" />
+              {searching ? "检索中..." : "搜索"}
+            </Button>
+          </form>
+
+          {discoverResults.length > 0 && (
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {discoverResults.slice(0, 9).map(item => (
+                <div key={`${item.kind}-${item.tmdb_id}`} className="flex gap-3 rounded-lg border border-border bg-card/60 p-3">
+                  <div className="h-24 w-16 shrink-0 overflow-hidden rounded bg-muted">
+                    {item.poster_path ? (
+                      <img src={`${TMDB_IMAGE_BASE}${item.poster_path}`} alt={item.title} className="h-full w-full object-cover" />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center text-muted-foreground">
+                        {item.kind === "movie" ? <Film className="h-5 w-5" /> : <Tv className="h-5 w-5" />}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex min-w-0 flex-1 flex-col justify-between">
+                    <div>
+                      <div className="flex items-center gap-1.5">
+                        <Badge variant="outline" className="text-[10px]">
+                          {item.kind === "movie" ? "电影" : "剧集"}
+                        </Badge>
+                        {item.year > 0 && <span className="text-[11px] text-muted-foreground">{item.year}</span>}
+                        {item.original_language && (
+                          <span className="text-[10px] uppercase text-muted-foreground">{item.original_language}</span>
+                        )}
+                      </div>
+                      <h4 className="mt-1 truncate text-sm font-medium text-foreground" title={item.title}>
+                        {item.title}
+                      </h4>
+                      {item.emby_episode_count ? (
+                        <p className="mt-0.5 text-[11px] text-emerald-600 dark:text-emerald-400">
+                          Emby 影子库已有 {item.emby_episode_count} 集
+                        </p>
+                      ) : null}
+                    </div>
+                    <div className="mt-2">
+                      {item.subscribed && item.subscription_id ? (
+                        <Button size="sm" variant="secondary" className="h-7 w-full text-xs" onClick={() => void openDetail(item.subscription_id!)}>
+                          已订阅 · 查看详情
+                        </Button>
+                      ) : (
+                        <Button size="sm" className="h-7 w-full text-xs" onClick={() => void openPrepare(item.kind, item.tmdb_id)}>
+                          <Plus className="mr-1 h-3 w-3" />
+                          订阅预检
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Subscriptions List */}
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            {[
+              { key: "all", label: "全部" },
+              { key: "active", label: "追更中" },
+              { key: "paused", label: "已暂停" },
+              { key: "completed", label: "已收齐" },
+            ].map(tab => (
+              <Button
+                key={tab.key}
+                size="sm"
+                variant={statusFilter === tab.key ? "default" : "ghost"}
+                className="h-7 px-3 text-xs"
+                onClick={() => setStatusFilter(tab.key)}
+              >
+                {tab.label}
+              </Button>
+            ))}
+          </div>
+          <span className="text-xs text-muted-foreground">共 {subscriptions.length} 条订阅</span>
+        </div>
+
+        {subscriptions.length === 0 && !loading ? (
+          <EmptyState
+            icon={<Sparkles className="h-6 w-6" />}
+            title="暂无资源订阅"
+            description="在上方搜索任意电影或剧集（支持片名 / TMDB ID / 豆瓣链接）即可创建 Cloud-First 自动追更订阅。"
+          />
+        ) : (
+          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {subscriptions.map(sub => {
+              const pct = sub.total_units > 0 ? Math.round((sub.fulfilled_units / sub.total_units) * 100) : 0
+              return (
+                <Card
+                  key={sub.id}
+                  className="cursor-pointer transition-colors hover:border-primary/50"
+                  onClick={() => void openDetail(sub.id)}
+                >
+                  <CardContent className="flex gap-3 p-4">
+                    <div className="h-28 w-20 shrink-0 overflow-hidden rounded-md bg-muted">
+                      {sub.poster_path ? (
+                        <img src={`${TMDB_IMAGE_BASE}${sub.poster_path}`} alt={sub.title} className="h-full w-full object-cover" />
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center text-muted-foreground">
+                          {sub.kind === "movie" ? <Film className="h-6 w-6" /> : <Tv className="h-6 w-6" />}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex min-w-0 flex-1 flex-col justify-between">
+                      <div>
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {statusBadge(sub.status)}
+                            <Badge variant="outline" className="text-[10px]">
+                              {sub.selection_mode === "smart" ? "智能模式" : sub.rule_set_name || "规则组"}
+                            </Badge>
+                          </div>
+                          <span className="text-[11px] text-muted-foreground shrink-0">{sub.year || ""}</span>
+                        </div>
+                        <h3 className="mt-1.5 truncate text-sm font-semibold text-foreground">{sub.title}</h3>
+                        <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                          云盘：{sub.target_storage_id || "未指定"} · {sub.fulfilled_units}/{sub.total_units} 已入库
+                        </p>
+                        {sub.pending_hints && sub.pending_hints.length > 0 && (
+                          <p className="mt-1 text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                            检测到超集证据（建议扩展至 {sub.pending_hints[0].suggested} 集）
+                          </p>
+                        )}
+                      </div>
+                      <div className="mt-2 space-y-1.5">
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                          <div className="h-full bg-emerald-500 transition-all" style={{ width: `${pct}%` }} />
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                          <span>缺口 {sub.missing_units} · 等待 {sub.waiting_units}</span>
+                          <div className="flex items-center gap-1" onClick={e => e.stopPropagation()}>
+                            <Button variant="ghost" size="icon-sm" className="h-6 w-6" onClick={() => void togglePause(sub)}>
+                              {sub.status === "paused" ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              className="h-6 w-6 text-rose-500 hover:text-rose-600"
+                              onClick={() => void handleDeleteSub(sub.id)}
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </CardContent>
+                </Card>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Prepare & Create Subscription Dialog */}
+      <Dialog open={prepareOpen} onOpenChange={setPrepareOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{prepareData ? `新建订阅：${prepareData.title}` : "正在预检 TMDB 与 Emby 影子库..."}</DialogTitle>
+            <DialogDescription>
+              所有资源将按 Cloud-First 级联落盘至所选云盘实例并产出 Cloud STRM
+            </DialogDescription>
+          </DialogHeader>
+
+          {preparing || !prepareData ? (
+            <div className="py-8 text-center text-xs text-muted-foreground">正在拉取季集与 Emby 对账信息...</div>
+          ) : (
+            <div className="space-y-4 text-xs">
+              <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 p-3">
+                <div className="font-medium text-foreground">智能模式自动推导</div>
+                <p className="mt-1 text-muted-foreground">{prepareData.smart_explanation}</p>
+                {prepareData.emby_owned_total > 0 && (
+                  <p className="mt-1 text-emerald-600 dark:text-emerald-400">
+                    Emby 影子库已检测到 {prepareData.emby_owned_total} 集，建单后自动标为已入库不重复抓取。
+                  </p>
+                )}
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label className="text-xs">选片模式</Label>
+                  <select
+                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                    value={createMode}
+                    onChange={e => setCreateMode(e.target.value as "smart" | "rule")}
+                  >
+                    <option value="smart">智能选择（防生肉 + 同季跟组 + 等待预算）</option>
+                    <option value="rule">适用范围规则组（进阶）</option>
+                  </select>
+                </div>
+                {createMode === "rule" ? (
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">规则组</Label>
+                    <select
+                      className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                      value={createRuleId}
+                      onChange={e => setCreateRuleId(Number(e.target.value))}
+                    >
+                      {rules.map(r => (
+                        <option key={r.id} value={r.id}>
+                          {r.name} {r.id === prepareData.matched_rule_set_id ? "（作用域命中）" : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">目标云盘实例</Label>
+                    <select
+                      className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                      value={createStorageId}
+                      onChange={e => setCreateStorageId(e.target.value)}
+                    >
+                      <option value="">默认云盘</option>
+                      {storages.map(st => (
+                        <option key={st.id} value={st.id}>
+                          {st.name} ({st.type})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {createMode === "rule" && (
+                <div className="space-y-1.5">
+                  <Label className="text-xs">目标云盘实例</Label>
+                  <select
+                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                    value={createStorageId}
+                    onChange={e => setCreateStorageId(e.target.value)}
+                  >
+                    <option value="">默认云盘</option>
+                    {storages.map(st => (
+                      <option key={st.id} value={st.id}>
+                        {st.name} ({st.type})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {prepareData.kind === "tv" && prepareData.seasons.length > 0 && (
+                <div className="space-y-2">
+                  <Label className="text-xs">追踪季数（统一期望集合 E）</Label>
+                  <div className="flex flex-wrap gap-2">
+                    {prepareData.seasons.map(s => {
+                      const active = createSeasons.includes(s.season_number)
+                      return (
+                        <button
+                          key={s.season_number}
+                          type="button"
+                          onClick={() =>
+                            setCreateSeasons(prev =>
+                              prev.includes(s.season_number)
+                                ? prev.filter(n => n !== s.season_number)
+                                : [...prev, s.season_number].sort((a, b) => a - b)
+                            )
+                          }
+                          className={`rounded-md border px-2.5 py-1.5 text-left text-xs transition-colors ${
+                            active
+                              ? "border-primary bg-primary/10 text-foreground"
+                              : "border-border bg-background text-muted-foreground"
+                          }`}
+                        >
+                          <div className="font-medium">
+                            S{String(s.season_number).padStart(2, "0")} · {s.name || `第 ${s.season_number} 季`}
+                          </div>
+                          <div className="text-[10px] text-muted-foreground">
+                            共 {s.episode_count} 集 · Emby 已有 {s.emby_owned} 集
+                          </div>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-6 pt-1">
+                {prepareData.kind === "tv" && (
+                  <label className="flex items-center gap-2">
+                    <Switch checked={createFollowFuture} onCheckedChange={setCreateFollowFuture} />
+                    <span>持续追新季 / 未来播出集</span>
+                  </label>
+                )}
+                <label className="flex items-center gap-2">
+                  <Switch checked={createUpgrade} onCheckedChange={setCreateUpgrade} />
+                  <span>允许洗版（旧文件进延迟回收站）</span>
+                </label>
+              </div>
+
+              <div className="space-y-1">
+                <Label className="text-xs">默认五级 Cloud-First 获取顺序</Label>
+                <div className="flex flex-wrap gap-1.5">
+                  {(prepareData.default_delivery_order || []).map((step, i) => (
+                    <Badge key={step} variant="default" className="text-[10px]">
+                      {i + 1}. {DELIVERY_LABELS[step] || step}
+                    </Badge>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPrepareOpen(false)}>取消</Button>
+            <Button onClick={() => void submitCreateSubscription()} disabled={preparing || !prepareData || createSubmitting}>
+              {createSubmitting ? "创建中..." : "确认创建订阅"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Subscription Detail SlidePanel */}
+      <SlidePanel
+        open={detailOpen}
+        onClose={() => setDetailOpen(false)}
+        title={detail ? `${detail.title} (${detail.year || "-"})` : "订阅详情"}
+        description={detail ? `TMDB #${detail.tmdb_id} · 目标云盘：${detail.target_storage_id || "默认"}` : undefined}
+      >
+        {detailLoading || !detail ? (
+          <div className="py-10 text-center text-xs text-muted-foreground">加载中...</div>
+        ) : (
+          <div className="space-y-5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {statusBadge(detail.status)}
+                <Badge variant="outline">{detail.selection_mode === "smart" ? "智能模式" : detail.rule_set_name || "规则组"}</Badge>
+                {detail.follow_future && <Badge variant="teal">追新开启</Badge>}
+              </div>
+              <div className="flex items-center gap-2">
+                <Button size="sm" variant="outline" onClick={() => void togglePause(detail)}>
+                  {detail.status === "paused" ? "恢复订阅" : "暂停订阅"}
+                </Button>
+                <Button size="sm" variant="destructive" onClick={() => void handleDeleteSub(detail.id)}>
+                  删除
+                </Button>
+              </div>
+            </div>
+
+            {/* Domestic Drama Episode Floor Hints */}
+            {detail.pending_hints && detail.pending_hints.length > 0 && (
+              <div className="space-y-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3">
+                <div className="font-medium text-amber-700 dark:text-amber-300">TMDB 集数少录提醒（集数下限纠偏）</div>
+                {detail.pending_hints.map(hint => (
+                  <div key={hint.season_number} className="flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      第 {hint.season_number} 季 TMDB 仅录 {hint.known_count} 集，但候选资源已出现第 {hint.suggested} 集
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <Button size="sm" className="h-7 px-2 text-xs" onClick={() => void handleEpisodeFloor(detail.id, hint.season_number, hint.suggested, false)}>
+                        扩展至 {hint.suggested} 集
+                      </Button>
+                      <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => void handleEpisodeFloor(detail.id, hint.season_number, hint.suggested, true)}>
+                        忽略
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Episode Gap Matrix */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="font-semibold text-foreground">单集缺口矩阵</h3>
+                <span className="text-[11px] text-muted-foreground">
+                  绿=已入库 · 蓝=进行中 · 黄=等待 · 灰=缺集
+                </span>
+              </div>
+              {groupedWanted.map(([seasonNum, items]) => (
+                <div key={seasonNum} className="space-y-1.5 rounded-md border border-border p-3">
+                  <div className="text-xs font-medium text-foreground">
+                    {detail.kind === "movie" ? "电影本体" : `第 ${seasonNum} 季`}（{items.filter(i => i.in_scope && i.status === "fulfilled").length}/{items.filter(i => i.in_scope).length}）
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {items.map(w => (
+                      <div
+                        key={w.id}
+                        title={`${detail.kind === "movie" ? "正片" : `S${String(w.season_number).padStart(2, "0")}E${String(w.episode_number).padStart(2, "0")}`} · ${w.status}${w.emby_synced ? " (Emby 对齐)" : ""}${w.air_date ? ` · ${w.air_date}` : ""}`}
+                        className={`rounded border px-2 py-1 text-[11px] font-medium ${wantedCellClass(w.status, w.in_scope)}`}
+                      >
+                        {detail.kind === "movie" ? "正片" : `E${String(w.episode_number).padStart(2, "0")}`}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Explainable Activity Timeline */}
+            <div className="space-y-2">
+              <h3 className="font-semibold text-foreground">可解释活动时间线</h3>
+              {activities.length === 0 ? (
+                <p className="text-muted-foreground">暂无活动记录</p>
+              ) : (
+                <div className="space-y-2">
+                  {activities.map(act => (
+                    <div key={act.id} className="rounded-md border border-border/70 bg-card/50 p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <Badge variant="outline" className="text-[10px]">{act.event_type}</Badge>
+                          {act.repeat_count > 1 && (
+                            <Badge variant="default" className="text-[10px]">×{act.repeat_count}（24h 折叠）</Badge>
+                          )}
+                        </div>
+                        <span className="text-[10px] text-muted-foreground">
+                          {new Date(act.updated_at).toLocaleString()}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-foreground">{act.summary}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </SlidePanel>
+
+      {/* Smart Memory Dialog */}
+      <Dialog open={memoryOpen} onOpenChange={setMemoryOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>智能选择偏好与记忆</DialogTitle>
+            <DialogDescription>防生肉语言、默认画质目标与等待预算（带乐观锁 revision 保护）</DialogDescription>
+          </DialogHeader>
+          {memory && (
+            <div className="space-y-3 text-xs">
+              <div className="space-y-1">
+                <Label className="text-xs">看得懂的语言（逗号分隔 BCP-47，如 zh,en）</Label>
+                <Input value={langInput} onChange={e => setLangInput(e.target.value)} />
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label className="text-xs">默认目标分辨率</Label>
+                  <select
+                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                    value={memory.defaults.target_resolution}
+                    onChange={e => setMemory({ ...memory, defaults: { ...memory.defaults, target_resolution: e.target.value } })}
+                  >
+                    <option value="2160p">2160p (4K)</option>
+                    <option value="1080p">1080p</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs">默认目标片源</Label>
+                  <select
+                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                    value={memory.defaults.target_source}
+                    onChange={e => setMemory({ ...memory, defaults: { ...memory.defaults, target_source: e.target.value } })}
+                  >
+                    <option value="web-dl">WEB-DL</option>
+                    <option value="blu-ray">Blu-Ray</option>
+                    <option value="remux">REMUX</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs">电影等待预算（小时）</Label>
+                  <Input
+                    type="number"
+                    min={1}
+                    value={memory.defaults.movie_wait_hours}
+                    onChange={e => setMemory({ ...memory, defaults: { ...memory.defaults, movie_wait_hours: Number(e.target.value) || 48 } })}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs">剧集等待预算（小时）</Label>
+                  <Input
+                    type="number"
+                    min={1}
+                    value={memory.defaults.episode_wait_hours}
+                    onChange={e => setMemory({ ...memory, defaults: { ...memory.defaults, episode_wait_hours: Number(e.target.value) || 24 } })}
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-6 pt-1">
+                <label className="flex items-center gap-2">
+                  <Switch
+                    checked={memory.defaults.exclude_dv_p5}
+                    onCheckedChange={v => setMemory({ ...memory, defaults: { ...memory.defaults, exclude_dv_p5: v } })}
+                  />
+                  <span>排除无 HDR10 回退层的 DV P5</span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <Switch
+                    checked={memory.defaults.allow_upgrade}
+                    onCheckedChange={v => setMemory({ ...memory, defaults: { ...memory.defaults, allow_upgrade: v } })}
+                  />
+                  <span>默认允许洗版</span>
+                </label>
+              </div>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setMemoryOpen(false)}>取消</Button>
+            <Button onClick={() => void saveSmartMemory()} disabled={memorySaving || !memory}>
+              {memorySaving ? "保存中..." : "保存记忆"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Rule Sets Management Dialog */}
+      <Dialog open={rulesOpen} onOpenChange={setRulesOpen}>
+        <DialogContent className="max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>适用范围规则组（进阶）</DialogTitle>
+            <DialogDescription>
+              支持按类型、地区、题材自动命中（多条件 AND、特异性高者优先），HDR 过滤与排序严格分离
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 text-xs">
+            <div className="space-y-2">
+              {rules.map(r => (
+                <div key={r.id} className="flex items-center justify-between gap-2 rounded-md border border-border p-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="font-medium text-foreground">{r.name}</span>
+                      {r.is_default && <Badge variant="teal" className="text-[10px]">默认兜底</Badge>}
+                      <Badge variant="outline" className="text-[10px]">优先级 {r.priority}</Badge>
+                    </div>
+                    <div className="text-[11px] text-muted-foreground">
+                      范围：{r.scope.kinds?.join("/") || "不限类型"} · {r.scope.origin_countries?.join("/") || "不限地区"} · 分辨率：{r.spec.resolutions?.join("/") || "不限"} · HDR：{r.spec.hdr_allowed?.join("/") || "不限"}
+                      {r.spec.exclude_dv_p5 ? " · 排 DV P5" : ""}
+                      {r.spec.free_only ? " · 仅 Free" : ""}
+                      {r.spec.exclude_hr ? " · 排 H&R" : ""}
+                    </div>
+                  </div>
+                  {!r.is_default && (
+                    <Button variant="ghost" size="icon-sm" className="text-rose-500" onClick={() => void handleDeleteRule(r.id)}>
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="space-y-3 rounded-md border border-border/70 bg-muted/20 p-3">
+              <div className="font-medium text-foreground">新增适用范围规则组</div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <Input placeholder="规则组名称（如：日漫 1080p 专用）" value={newRuleName} onChange={e => setNewRuleName(e.target.value)} />
+                <select
+                  className="h-9 rounded-md border border-input bg-background px-2.5 text-xs"
+                  value={newRuleKind}
+                  onChange={e => setNewRuleKind(e.target.value)}
+                >
+                  <option value="">不限类型</option>
+                  <option value="tv">仅剧集 (tv)</option>
+                  <option value="movie">仅电影 (movie)</option>
+                </select>
+                <Input placeholder="地区代码（如 JP,CN，留空不限）" value={newRuleCountries} onChange={e => setNewRuleCountries(e.target.value)} />
+                <Input placeholder="TMDB 题材 ID（如 16=动画，留空不限）" value={newRuleGenres} onChange={e => setNewRuleGenres(e.target.value)} />
+                <Input placeholder="允许分辨率（如 2160p,1080p）" value={newRuleRes} onChange={e => setNewRuleRes(e.target.value)} />
+                <Input placeholder="HDR 白名单（如 HDR10,DV,SDR）" value={newRuleHDR} onChange={e => setNewRuleHDR(e.target.value)} />
+              </div>
+              <div className="flex flex-wrap items-center gap-5">
+                <label className="flex items-center gap-1.5">
+                  <Switch checked={newRuleExcludeDVP5} onCheckedChange={setNewRuleExcludeDVP5} />
+                  <span>排除 DV P5</span>
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <Switch checked={newRuleFreeOnly} onCheckedChange={setNewRuleFreeOnly} />
+                  <span>PT 仅 Free</span>
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <Switch checked={newRuleExcludeHR} onCheckedChange={setNewRuleExcludeHR} />
+                  <span>排除 H&R</span>
+                </label>
+              </div>
+              <Button size="sm" onClick={() => void handleCreateRule()}>
+                <Plus className="mr-1 h-3.5 w-3.5" />
+                保存规则组
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Matcher Playground Dialog */}
+      <Dialog open={evalOpen} onOpenChange={setEvalOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>纯函数匹配内核在线演练</DialogTitle>
+            <DialogDescription>
+              输入任意 PT 种子名或网盘分享标题，即时验证覆盖率身份匹配、HDR 语义与防生肉判定
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 text-xs">
+            <div className="flex gap-2">
+              <select
+                className="h-9 rounded-md border border-input bg-background px-2.5 text-xs"
+                value={evalSourceKind}
+                onChange={e => setEvalSourceKind(e.target.value)}
+              >
+                <option value="cloud_share">网盘分享</option>
+                <option value="hexpool">HexPool 秒传</option>
+                <option value="torrent">PT 种子</option>
+              </select>
+              <Input
+                className="flex-1"
+                placeholder="主标题，如 Dune.Part.Two.2024.2160p.WEB-DL.DV.HEVC-GRP"
+                value={evalTitle}
+                onChange={e => setEvalTitle(e.target.value)}
+              />
+            </div>
+            <Input
+              placeholder="副标题（可选），如 沙丘2 官方中英双字"
+              value={evalSubtitle}
+              onChange={e => setEvalSubtitle(e.target.value)}
+            />
+            <Button size="sm" onClick={() => void handleEvaluateCandidate()} disabled={evalLoading || !evalTitle.trim()}>
+              {evalLoading ? "演练中..." : "执行匹配评估"}
+            </Button>
+            {evalMatches !== null && (
+              <div className="space-y-2 border-t border-border pt-3">
+                {evalMatches.length === 0 ? (
+                  <p className="text-muted-foreground">未命中任何当前活跃订阅（已按保守策略拦截或无对应订阅）。</p>
+                ) : (
+                  evalMatches.map(m => (
+                    <div key={m.subscription_id} className="rounded-md border border-border p-2.5 space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-foreground">命中订阅：《{m.media_title}》</span>
+                        <Badge variant="outline" className="text-[10px]">
+                          {m.identity.matched_by} · 覆盖率 {Math.round((m.identity.coverage || 0) * 100)}%
+                        </Badge>
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">
+                        解析：{m.parsed.resolution || "-"} / {m.parsed.source_tier || "-"} / {m.parsed.video_codec || "-"} / HDR:{m.parsed.hdr_formats?.join("+") || "SDR"} / 字幕:{m.parsed.subtitle_languages?.join(",") || "无"}
+                      </p>
+                      <p className="text-[11px]">
+                        {m.verdict
+                          ? m.verdict.accepted
+                            ? `规则组通过（总分 ${m.verdict.score.toFixed(1)}）`
+                            : `规则组拒绝：${m.verdict.reject_reason}`
+                          : `智能模式：${m.smart_eligible ? "品质合格" : `拒绝(${m.smart_reason})`} · ${m.watchable ? "满足看得懂语言" : "外语生肉(将等字幕)"}`}
+                      </p>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
+    </div>
+  )
+}

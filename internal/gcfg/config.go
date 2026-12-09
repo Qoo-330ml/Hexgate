@@ -38,6 +38,42 @@ type Config struct {
 	Admin        AdminConfig        `yaml:"admin" json:"admin"`
 	Profile      ProfileConfig      `yaml:"profile" json:"profile"`
 	Notification NotificationConfig `yaml:"notification" json:"notification"`
+	Subscription SubscriptionConfig `yaml:"subscription,omitempty" json:"subscription,omitempty"`
+}
+
+// SubscriptionConfig holds global settings for the Cloud-First + PT resource subscription engine.
+type SubscriptionConfig struct {
+	Enabled                    bool                       `yaml:"enabled" json:"enabled"`
+	DryRun                     bool                       `yaml:"dry_run,omitempty" json:"dry_run,omitempty"`
+	FeedPollIntervalMinutes    int                        `yaml:"feed_poll_interval_minutes,omitempty" json:"feed_poll_interval_minutes,omitempty"`
+	ActiveSearchIntervalMin    int                        `yaml:"active_search_interval_minutes,omitempty" json:"active_search_interval_minutes,omitempty"`
+	SearchGroupsPerTick        int                        `yaml:"search_groups_per_tick,omitempty" json:"search_groups_per_tick,omitempty"`
+	MovieReleaseGraceDays      int                        `yaml:"movie_release_grace_days,omitempty" json:"movie_release_grace_days,omitempty"`
+	CloudOfflineTimeoutMinutes int                        `yaml:"cloud_offline_timeout_minutes,omitempty" json:"cloud_offline_timeout_minutes,omitempty"`
+	ShareWatchIntervalMinutes  int                        `yaml:"share_watch_interval_minutes,omitempty" json:"share_watch_interval_minutes,omitempty"`
+	ShareAutoRelink            bool                       `yaml:"share_auto_relink,omitempty" json:"share_auto_relink,omitempty"`
+	StagingDir                 string                     `yaml:"staging_dir,omitempty" json:"staging_dir,omitempty"`
+	CleanupStagingAfterUpload  bool                       `yaml:"cleanup_staging_after_upload,omitempty" json:"cleanup_staging_after_upload,omitempty"`
+	DefaultDownloaderID        string                     `yaml:"default_downloader_id,omitempty" json:"default_downloader_id,omitempty"`
+	DefaultStorageID           string                     `yaml:"default_storage_id,omitempty" json:"default_storage_id,omitempty"`
+	DefaultDeliveryOrder       []string                   `yaml:"default_delivery_order,omitempty" json:"default_delivery_order,omitempty"`
+	StalledMinutesBeforeReplace int                       `yaml:"stalled_minutes_before_replace,omitempty" json:"stalled_minutes_before_replace,omitempty"`
+	TrialMinBytesGrowth        int64                      `yaml:"trial_min_bytes_growth,omitempty" json:"trial_min_bytes_growth,omitempty"`
+	DownloaderPathMappings     []DownloaderPathMapping    `yaml:"downloader_path_mappings,omitempty" json:"downloader_path_mappings,omitempty"`
+	SeedGuard                  SubscriptionSeedGuard      `yaml:"seed_guard,omitempty" json:"seed_guard,omitempty"`
+}
+
+type DownloaderPathMapping struct {
+	DownloaderID string `yaml:"downloader_id" json:"downloader_id"`
+	RemotePrefix string `yaml:"remote_prefix" json:"remote_prefix"`
+	LocalPrefix  string `yaml:"local_prefix" json:"local_prefix"`
+}
+
+type SubscriptionSeedGuard struct {
+	RespectHR                bool    `yaml:"respect_hr" json:"respect_hr"`
+	MinSeedHours             int     `yaml:"min_seed_hours,omitempty" json:"min_seed_hours,omitempty"`
+	MinSeedRatio             float64 `yaml:"min_seed_ratio,omitempty" json:"min_seed_ratio,omitempty"`
+	AutoDeleteAfterSatisfied bool    `yaml:"auto_delete_after_satisfied,omitempty" json:"auto_delete_after_satisfied,omitempty"`
 }
 
 type CookiesConfig struct {

@@ -1,0 +1,216 @@
+package matcher
+
+import (
+	"testing"
+	"time"
+)
+
+func TestIdentityCoverageBlocksSubstringFalsePositive(t *testing.T) {
+	// Real MovieClaw bug: "Mr Kim" must NOT match "The Dream Life of Mr Kim" (coverage ~26%).
+	media := MediaIdentity{
+		Kind:    "tv",
+		TMDBID:  999001,
+		Title:   "金特务：本色回归",
+		Aliases: []string{"Mr Kim", "金部长"},
+	}
+	cand := CandidateInput{
+		Title: "The.Dream.Life.of.Mr.Kim.S01E01.1080p.NF.WEB-DL.H264-GROUP",
+	}
+	parsed := ParseCandidate(cand)
+	m := MatchIdentity(media, cand, parsed)
+	if m.Matched {
+		t.Fatalf("expected reject for low coverage substring match, got matched=%v coverage=%.2f alias=%q", m.Matched, m.Coverage, m.MatchedAlias)
+	}
+	if m.RejectReason != "alias_coverage_below_threshold" {
+		t.Fatalf("unexpected reject reason: %s", m.RejectReason)
+	}
+}
+
+func TestIdentitySeasonNameComboMatchesVarietyShow(t *testing.T) {
+	// Real MovieClaw bug: variety show season subtitle embedded in title.
+	media := MediaIdentity{
+		Kind:        "tv",
+		TMDBID:      888001,
+		Title:       "中餐厅",
+		Aliases:     []string{"The Chinese Restaurant"},
+		SeasonNames: map[int]string{10: "南洋拾光季"},
+	}
+	cand := CandidateInput{
+		Title: "中餐厅·南洋拾光季.S10E01.2160p.WEB-DL.H265-Group",
+	}
+	parsed := ParseCandidate(cand)
+	m := MatchIdentity(media, cand, parsed)
+	if !m.Matched || m.MatchedBy != "alias_season_name" {
+		t.Fatalf("expected alias_season_name match, got %+v", m)
+	}
+	if m.Season != 10 || len(m.Episodes) != 1 || m.Episodes[0] != 1 {
+		t.Fatalf("expected S10E01, got S%d E%v", m.Season, m.Episodes)
+	}
+}
+
+func TestIdentityShortAliasRequiresExactYear(t *testing.T) {
+	media := MediaIdentity{
+		Kind:  "movie",
+		Title: "飞屋环游记",
+		Year:  2009,
+		Aliases: []string{
+			"Up",
+		},
+	}
+	// Missing/wrong year must be rejected for <=3 char alias.
+	bad := CandidateInput{Title: "Up.2010.1080p.BluRay.x264-GRP"}
+	if m := MatchIdentity(media, bad, ParseCandidate(bad)); m.Matched {
+		t.Fatalf("expected short alias with wrong year to be rejected, got %+v", m)
+	}
+	good := CandidateInput{Title: "Up.2009.1080p.BluRay.x264-GRP"}
+	if m := MatchIdentity(media, good, ParseCandidate(good)); !m.Matched {
+		t.Fatalf("expected short alias with exact year to match, got %+v", m)
+	}
+}
+
+func TestIdentityMovieYearRangeRejectsCollection(t *testing.T) {
+	media := MediaIdentity{
+		Kind:    "movie",
+		Title:   "速度与激情",
+		Year:    2001,
+		Aliases: []string{"The Fast And The Furious"},
+	}
+	cand := CandidateInput{
+		Title: "The.Fast.And.The.Furious.2001-2023.2160p.BluRay.REMUX.HEVC-GRP",
+	}
+	m := MatchIdentity(media, cand, ParseCandidate(cand))
+	if m.Matched || m.RejectReason != "movie_year_range_collection" {
+		t.Fatalf("expected movie_year_range_collection reject, got %+v", m)
+	}
+}
+
+func TestIdentityIMDbConflictFlagsWithoutHardVeto(t *testing.T) {
+	media := MediaIdentity{
+		Kind:   "movie",
+		TMDBID: 12345,
+		IMDbID: "tt1111111",
+		Title:  "沙丘2",
+		Year:   2024,
+		Aliases: []string{
+			"Dune Part Two",
+		},
+	}
+	cand := CandidateInput{
+		Title:  "Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.H265-GRP",
+		IMDbID: "tt9999999", // uploader typo
+	}
+	m := MatchIdentity(media, cand, ParseCandidate(cand))
+	if !m.Matched || !m.IDConflict {
+		t.Fatalf("expected matched=true with id_conflict=true, got %+v", m)
+	}
+}
+
+func TestHDRFilterVsRankingSemanticsAndDVP5Exclusion(t *testing.T) {
+	// User accepts HDR10 and SDR, excludes DV.
+	specNoDV := RuleSetSpec{
+		HDRAllowed: []string{"HDR10", "SDR"},
+	}
+	dvAndHDR10 := CandidateInput{Title: "Movie.2025.2160p.WEB-DL.DV.HDR10.HEVC-GRP"}
+	v := EvaluateRuleSet(dvAndHDR10, ParseCandidate(dvAndHDR10), specNoDV)
+	if v.Accepted {
+		t.Fatalf("expected DV+HDR10 to be rejected when DV is not in HDRAllowed")
+	}
+
+	// Generic "HDR" must normalize to HDR10 and pass ["HDR10", "SDR"].
+	genericHDR := CandidateInput{Title: "Movie.2025.2160p.WEB-DL.HDR.HEVC-GRP"}
+	v2 := EvaluateRuleSet(genericHDR, ParseCandidate(genericHDR), specNoDV)
+	if !v2.Accepted {
+		t.Fatalf("expected generic HDR to normalize to HDR10 and pass, reject=%s", v2.RejectReason)
+	}
+
+	// Ranking implication: user prefers HDR10 over DV, accepts both -> DV file carries HDR10 base layer,
+	// so its effective HDR score equals HDR10 (avoids pointless re-download/upgrade).
+	specPreferHDR10 := RuleSetSpec{
+		HDRAllowed:  []string{"HDR10", "DV", "SDR"},
+		ExcludeDVP5: true,
+	}
+	onlyDV := CandidateInput{Title: "Movie.2025.2160p.WEB-DL.DV.HEVC-GRP"}
+	onlyHDR10 := CandidateInput{Title: "Movie.2025.2160p.WEB-DL.HDR10.HEVC-GRP"}
+	vDV := EvaluateRuleSet(onlyDV, ParseCandidate(onlyDV), specPreferHDR10)
+	vHDR := EvaluateRuleSet(onlyHDR10, ParseCandidate(onlyHDR10), specPreferHDR10)
+	if !vDV.Accepted || vDV.QualityScore != vHDR.QualityScore {
+		t.Fatalf("expected DV (implying HDR10) to rank equal to HDR10 when both accepted: dv=%.2f hdr10=%.2f", vDV.QualityScore, vHDR.QualityScore)
+	}
+
+	// DV P5 must be explicitly rejected when ExcludeDVP5=true.
+	dvP5 := CandidateInput{Title: "Movie.2025.2160p.WEB-DL.DV.P5.HEVC-GRP"}
+	vP5 := EvaluateRuleSet(dvP5, ParseCandidate(dvP5), specPreferHDR10)
+	if vP5.Accepted || vP5.RejectReason != "excluded:dv_p5" {
+		t.Fatalf("expected DV P5 rejection, got %+v", vP5)
+	}
+}
+
+func TestPickRuleSetSpecificityAndPriority(t *testing.T) {
+	rules := []RuleSetCandidate{
+		{ID: 1, Name: "默认兜底", IsDefault: true, Priority: 10},
+		{ID: 2, Name: "所有剧集", Priority: 20, Scope: RuleScope{Kinds: []string{"tv"}}},
+		{ID: 3, Name: "日漫专用", Priority: 15, Scope: RuleScope{Kinds: []string{"tv"}, OriginCountries: []string{"JP"}, GenreIDs: []int{16}}},
+	}
+	anime := MediaIdentity{Kind: "tv", OriginCountries: []string{"JP"}, GenreIDs: []int{16, 18}}
+	picked, spec := PickRuleSet(anime, rules)
+	if picked == nil || picked.ID != 3 || spec != 3 {
+		t.Fatalf("expected 日漫专用 (id=3, spec=3), got %+v spec=%d", picked, spec)
+	}
+	movie := MediaIdentity{Kind: "movie", OriginCountries: []string{"US"}}
+	pickedMovie, _ := PickRuleSet(movie, rules)
+	if pickedMovie == nil || pickedMovie.ID != 1 {
+		t.Fatalf("expected default rule id=1, got %+v", pickedMovie)
+	}
+}
+
+func TestSmartWatchableAndNoRawUpgrade(t *testing.T) {
+	policy := DefaultSmartPolicy()
+	foreign := MediaIdentity{Kind: "movie", OriginalLanguage: "en"}
+	raw4K := ParseCandidate(CandidateInput{Title: "Movie.2025.2160p.WEB-DL.HEVC-GRP"})
+	sub1080 := ParseCandidate(CandidateInput{Title: "Movie.2025.1080p.WEB-DL.HEVC-GRP", Subtitle: "官方中字"})
+
+	if Watchable(foreign, raw4K, policy.WatchableLanguages) {
+		t.Fatalf("expected foreign raw 4K without zh sub to be unwatchable")
+	}
+	if !Watchable(foreign, sub1080, policy.WatchableLanguages) {
+		t.Fatalf("expected foreign 1080p with 中字 to be watchable")
+	}
+	if IsSmartUpgrade(foreign, SnapshotFromParsed(raw4K), SnapshotFromParsed(sub1080), policy) {
+		t.Fatalf("must NEVER upgrade watchable 1080p to unsubtitled raw 4K")
+	}
+}
+
+func TestPredictReleaseStatisticalWindow(t *testing.T) {
+	base := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	now := base.Add(30 * 24 * time.Hour)
+	var history []ReleaseFact
+	// Episodes 1..5: first release at T, target group consistently arrives ~1h later.
+	for ep := 1; ep <= 5; ep++ {
+		t0 := base.Add(time.Duration(ep*7) * 24 * time.Hour)
+		history = append(history,
+			ReleaseFact{Episode: ep, SeriesKey: "fast|1080p|3", Quality: [2]int{3, 3}, PublishedAt: t0, ObservedAt: t0.Add(5 * time.Minute)},
+			ReleaseFact{Episode: ep, SeriesKey: "hq|2160p|3", Quality: [2]int{4, 3}, PublishedAt: t0.Add(time.Hour), ObservedAt: t0.Add(65 * time.Minute)},
+		)
+	}
+	anchor := now.Add(-10 * time.Minute)
+	pred := PredictRelease(history, DefaultSmartPolicy(), 6, anchor, now, "", [2]int{3, 3})
+	if pred == nil {
+		t.Fatalf("expected valid release prediction, got nil")
+	}
+	if pred.Purpose != "target_quality" || pred.SeriesKey != "hq|2160p|3" {
+		t.Fatalf("unexpected prediction: %+v", pred)
+	}
+	if pred.LagSeconds < 3500 || pred.LagSeconds > 3700 {
+		t.Fatalf("expected lag ~3600s, got %.1f", pred.LagSeconds)
+	}
+}
+
+func TestFullKeyQualitySnapshotNeverCollidesWithEmptySentinel(t *testing.T) {
+	raw, err := (QualitySnapshot{}).MarshalFullJSON()
+	if err != nil {
+		t.Fatalf("MarshalFullJSON error: %v", err)
+	}
+	if raw == "{}" {
+		t.Fatalf("full-key snapshot must never serialize as empty sentinel '{}'")
+	}
+}
