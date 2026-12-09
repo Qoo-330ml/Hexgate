@@ -254,6 +254,7 @@ type UploadRecord struct {
 	RemotePath string    `gorm:"size:1024" json:"remote_path"`
 	FileSize   int64     `json:"file_size"`
 	Sha1       string    `gorm:"size:64" json:"sha1"`
+	ED2K       string    `gorm:"column:ed2k;size:1024" json:"ed2k"`
 	Status     string    `gorm:"index:idx_upload_records_status;size:32" json:"status"`
 	UploadType string    `gorm:"size:32" json:"upload_type"`
 	Message    string    `gorm:"size:512" json:"message"`

@@ -82,6 +82,8 @@ func currentSchemaModels() []any {
 		&SubscriptionAttempt{},
 		&SubscriptionActivity{},
 		&SubscriptionNotice{},
+		&HexPoolPublishedFile{},
+		&HexPoolTransferLog{},
 	}
 }
 

@@ -9,6 +9,7 @@ import {
   LayoutDashboard,
   Menu,
   Moon,
+  Network,
   PanelLeft,
   Play,
   Rss,
@@ -55,6 +56,7 @@ const navGroups: NavGroup[] = [
     items: [
       { to: "/account", label: "存储池", icon: HardDrive },
       { to: "/subscriptions", label: "资源订阅", icon: Rss },
+      { to: "/hexpool", label: "HexPool 协作", icon: Network },
       { to: "/playback/strm", label: "STRM 任务", icon: Play },
       { to: "/files/organizer", label: "识别整理", icon: FolderSync },
       { to: "/files", label: "文件管理", icon: FolderOpen },

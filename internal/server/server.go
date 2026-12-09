@@ -126,6 +126,7 @@ func Run(opts Options) {
 	initCronScheduler()
 	reloadEmbySessionMonitor()
 	startSubscriptionWorker()
+	startHexPoolManager()
 
 	go func() {
 		for {
@@ -171,6 +172,7 @@ func Run(opts Options) {
 			embySessionMonitor.Stop()
 		}
 		stopSubscriptionWorker()
+		stopHexPoolManager()
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutCancel()
 		_ = srv.Shutdown(shutCtx)

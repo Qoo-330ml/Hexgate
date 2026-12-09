@@ -1,0 +1,244 @@
+package hexpool
+
+import (
+	"net/http"
+	"sync"
+	"time"
+
+	"golang.org/x/time/rate"
+
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
+)
+
+// AssistLimiter enforces QPS, hourly, daily, and concurrency limits on source-node
+// status=7 challenge assistance so peer traffic never starves primary Emby playback.
+type AssistLimiter struct {
+	mu             sync.Mutex
+	qpsLimiter     *rate.Limiter
+	maxPerHour     int
+	maxPerDay      int
+	maxConcurrency int
+	inFlight       int
+	hourEvents     []time.Time
+	dayEvents      []time.Time
+	nowFunc        func() time.Time
+}
+
+func NewAssistLimiter(maxQPS float64, maxPerHour, maxPerDay, maxConcurrency int) *AssistLimiter {
+	if maxQPS <= 0 {
+		maxQPS = 0.2
+	}
+	if maxPerHour <= 0 {
+		maxPerHour = 60
+	}
+	if maxPerDay <= 0 {
+		maxPerDay = 300
+	}
+	if maxConcurrency <= 0 {
+		maxConcurrency = 2
+	}
+	return &AssistLimiter{
+		qpsLimiter:     rate.NewLimiter(rate.Limit(maxQPS), 1),
+		maxPerHour:     maxPerHour,
+		maxPerDay:      maxPerDay,
+		maxConcurrency: maxConcurrency,
+		nowFunc:        time.Now,
+	}
+}
+
+func (l *AssistLimiter) Reconfigure(maxQPS float64, maxPerHour, maxPerDay, maxConcurrency int) {
+	if maxQPS <= 0 {
+		maxQPS = 0.2
+	}
+	if maxPerHour <= 0 {
+		maxPerHour = 60
+	}
+	if maxPerDay <= 0 {
+		maxPerDay = 300
+	}
+	if maxConcurrency <= 0 {
+		maxConcurrency = 2
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.qpsLimiter = rate.NewLimiter(rate.Limit(maxQPS), 1)
+	l.maxPerHour = maxPerHour
+	l.maxPerDay = maxPerDay
+	l.maxConcurrency = maxConcurrency
+}
+
+func (l *AssistLimiter) pruneLocked(now time.Time) {
+	hourCutoff := now.Add(-time.Hour)
+	dayCutoff := now.Add(-24 * time.Hour)
+	hi := 0
+	for _, ts := range l.hourEvents {
+		if ts.After(hourCutoff) {
+			l.hourEvents[hi] = ts
+			hi++
+		}
+	}
+	l.hourEvents = l.hourEvents[:hi]
+
+	di := 0
+	for _, ts := range l.dayEvents {
+		if ts.After(dayCutoff) {
+			l.dayEvents[di] = ts
+			di++
+		}
+	}
+	l.dayEvents = l.dayEvents[:di]
+}
+
+// Acquire tries to reserve one assist slot. Returns (releaseFunc, ok, reason).
+func (l *AssistLimiter) Acquire() (func(), bool, string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := l.nowFunc()
+	l.pruneLocked(now)
+
+	if l.inFlight >= l.maxConcurrency {
+		return nil, false, "concurrency limit reached"
+	}
+	if len(l.hourEvents) >= l.maxPerHour {
+		return nil, false, "hourly assist quota reached"
+	}
+	if len(l.dayEvents) >= l.maxPerDay {
+		return nil, false, "daily assist quota reached"
+	}
+	if !l.qpsLimiter.AllowN(now, 1) {
+		return nil, false, "assist qps limit reached"
+	}
+
+	l.inFlight++
+	l.hourEvents = append(l.hourEvents, now)
+	l.dayEvents = append(l.dayEvents, now)
+
+	released := false
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if !released {
+			released = true
+			if l.inFlight > 0 {
+				l.inFlight--
+			}
+		}
+	}, true, ""
+}
+
+type AssistQuotaSnapshot struct {
+	InFlight        int `json:"in_flight"`
+	MaxConcurrency  int `json:"max_concurrency"`
+	HourlyUsed      int `json:"hourly_used"`
+	HourlyLimit     int `json:"hourly_limit"`
+	HourlyRemaining int `json:"hourly_remaining"`
+	DailyUsed       int `json:"daily_used"`
+	DailyLimit      int `json:"daily_limit"`
+	DailyRemaining  int `json:"daily_remaining"`
+}
+
+func (l *AssistLimiter) Snapshot() AssistQuotaSnapshot {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pruneLocked(l.nowFunc())
+	hrRem := l.maxPerHour - len(l.hourEvents)
+	if hrRem < 0 {
+		hrRem = 0
+	}
+	dayRem := l.maxPerDay - len(l.dayEvents)
+	if dayRem < 0 {
+		dayRem = 0
+	}
+	return AssistQuotaSnapshot{
+		InFlight:        l.inFlight,
+		MaxConcurrency:  l.maxConcurrency,
+		HourlyUsed:      len(l.hourEvents),
+		HourlyLimit:     l.maxPerHour,
+		HourlyRemaining: hrRem,
+		DailyUsed:       len(l.dayEvents),
+		DailyLimit:      l.maxPerDay,
+		DailyRemaining:  dayRem,
+	}
+}
+
+// downloadURLCacheEntry caches short-lived source CDN download URLs locally to reduce 115 API QPS
+// when multiple peers request range challenges for the same hot file within ~2 minutes.
+type downloadURLCacheEntry struct {
+	info      *vfs.DownloadInfo
+	expiresAt time.Time
+}
+
+type DownloadURLCache struct {
+	mu      sync.Mutex
+	ttl     time.Duration
+	entries map[string]downloadURLCacheEntry
+}
+
+func NewDownloadURLCache(ttl time.Duration) *DownloadURLCache {
+	if ttl <= 0 {
+		ttl = 120 * time.Second
+	}
+	return &DownloadURLCache{
+		ttl:     ttl,
+		entries: make(map[string]downloadURLCacheEntry),
+	}
+}
+
+func (c *DownloadURLCache) key(driverName, pickCode, ua string) string {
+	return driverName + "\x00" + pickCode + "\x00" + ua
+}
+
+func (c *DownloadURLCache) Get(driverName, pickCode, ua string) (*vfs.DownloadInfo, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := c.key(driverName, pickCode, ua)
+	entry, ok := c.entries[k]
+	if !ok || time.Now().After(entry.expiresAt) || entry.info == nil {
+		if ok {
+			delete(c.entries, k)
+		}
+		return nil, false
+	}
+	cloned := &vfs.DownloadInfo{
+		URL:    entry.info.URL,
+		Header: cloneHeader(entry.info.Header),
+	}
+	return cloned, true
+}
+
+func (c *DownloadURLCache) Set(driverName, pickCode, ua string, info *vfs.DownloadInfo) {
+	if info == nil || info.URL == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) > 512 {
+		now := time.Now()
+		for k, v := range c.entries {
+			if now.After(v.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+	}
+	c.entries[c.key(driverName, pickCode, ua)] = downloadURLCacheEntry{
+		info: &vfs.DownloadInfo{
+			URL:    info.URL,
+			Header: cloneHeader(info.Header),
+		},
+		expiresAt: time.Now().Add(c.ttl),
+	}
+}
+
+func (c *DownloadURLCache) Delete(driverName, pickCode, ua string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.entries, c.key(driverName, pickCode, ua))
+}
+
+func cloneHeader(h http.Header) http.Header {
+	if h == nil {
+		return make(http.Header)
+	}
+	return h.Clone()
+}

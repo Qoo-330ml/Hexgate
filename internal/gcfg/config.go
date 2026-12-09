@@ -39,28 +39,98 @@ type Config struct {
 	Profile      ProfileConfig      `yaml:"profile" json:"profile"`
 	Notification NotificationConfig `yaml:"notification" json:"notification"`
 	Subscription SubscriptionConfig `yaml:"subscription,omitempty" json:"subscription,omitempty"`
+	HexPool      HexPoolConfig      `yaml:"hexpool,omitempty" json:"hexpool,omitempty"`
+}
+
+// HexPoolConfig holds node-side settings for joining a private HexPool gateway.
+type HexPoolConfig struct {
+	Enabled              bool     `yaml:"enabled" json:"enabled"`
+	PoolURL              string   `yaml:"pool_url,omitempty" json:"pool_url,omitempty"`
+	NodeName             string   `yaml:"node_name,omitempty" json:"node_name,omitempty"`
+	NodeID               string   `yaml:"node_id,omitempty" json:"node_id,omitempty"`
+	NodeToken            string   `yaml:"node_token,omitempty" json:"node_token,omitempty"`
+	ApplySecret          string   `yaml:"apply_secret,omitempty" json:"apply_secret,omitempty"`
+	ApprovalStatus       string   `yaml:"approval_status,omitempty" json:"approval_status,omitempty"` // "" | "pending" | "approved" | "rejected"
+	CallbackURL          string   `yaml:"callback_url,omitempty" json:"callback_url,omitempty"`
+	CallbackSecret       string   `yaml:"callback_secret,omitempty" json:"callback_secret,omitempty"`
+	PublishDriver        string   `yaml:"publish_driver,omitempty" json:"publish_driver,omitempty"`
+	PublishMode          string   `yaml:"publish_mode,omitempty" json:"publish_mode,omitempty"` // "organizer" | "dirs" | "manual"
+	PublishDirs          []string `yaml:"publish_dirs,omitempty" json:"publish_dirs,omitempty"`
+	AssistEnabled        bool     `yaml:"assist_enabled" json:"assist_enabled"`
+	AssistMaxQPS         float64  `yaml:"assist_max_qps,omitempty" json:"assist_max_qps,omitempty"`
+	AssistMaxPerHour     int      `yaml:"assist_max_per_hour,omitempty" json:"assist_max_per_hour,omitempty"`
+	AssistMaxPerDay      int      `yaml:"assist_max_per_day,omitempty" json:"assist_max_per_day,omitempty"`
+	AssistMaxConcurrency int      `yaml:"assist_max_concurrency,omitempty" json:"assist_max_concurrency,omitempty"`
+	ReceiveDriver        string   `yaml:"receive_driver,omitempty" json:"receive_driver,omitempty"`
+	ReceiveDir           string   `yaml:"receive_dir,omitempty" json:"receive_dir,omitempty"`
+	ED2KFallbackEnabled  bool     `yaml:"ed2k_fallback_enabled" json:"ed2k_fallback_enabled"`
+	AutoPipeline         bool     `yaml:"auto_pipeline" json:"auto_pipeline"`
+}
+
+func (c HexPoolConfig) EffectivePublishMode() string {
+	switch strings.ToLower(strings.TrimSpace(c.PublishMode)) {
+	case "organizer", "dirs", "manual":
+		return strings.ToLower(strings.TrimSpace(c.PublishMode))
+	default:
+		return "organizer"
+	}
+}
+
+func (c HexPoolConfig) EffectiveAssistMaxQPS() float64 {
+	if c.AssistMaxQPS <= 0 {
+		return 0.2
+	}
+	return c.AssistMaxQPS
+}
+
+func (c HexPoolConfig) EffectiveAssistMaxPerHour() int {
+	if c.AssistMaxPerHour <= 0 {
+		return 60
+	}
+	return c.AssistMaxPerHour
+}
+
+func (c HexPoolConfig) EffectiveAssistMaxPerDay() int {
+	if c.AssistMaxPerDay <= 0 {
+		return 300
+	}
+	return c.AssistMaxPerDay
+}
+
+func (c HexPoolConfig) EffectiveAssistMaxConcurrency() int {
+	if c.AssistMaxConcurrency <= 0 {
+		return 2
+	}
+	return c.AssistMaxConcurrency
+}
+
+func (c HexPoolConfig) EffectiveReceiveDir() string {
+	if strings.TrimSpace(c.ReceiveDir) == "" {
+		return "/HexPool收件箱"
+	}
+	return strings.TrimSpace(c.ReceiveDir)
 }
 
 // SubscriptionConfig holds global settings for the Cloud-First + PT resource subscription engine.
 type SubscriptionConfig struct {
-	Enabled                    bool                       `yaml:"enabled" json:"enabled"`
-	DryRun                     bool                       `yaml:"dry_run,omitempty" json:"dry_run,omitempty"`
-	FeedPollIntervalMinutes    int                        `yaml:"feed_poll_interval_minutes,omitempty" json:"feed_poll_interval_minutes,omitempty"`
-	ActiveSearchIntervalMin    int                        `yaml:"active_search_interval_minutes,omitempty" json:"active_search_interval_minutes,omitempty"`
-	SearchGroupsPerTick        int                        `yaml:"search_groups_per_tick,omitempty" json:"search_groups_per_tick,omitempty"`
-	MovieReleaseGraceDays      int                        `yaml:"movie_release_grace_days,omitempty" json:"movie_release_grace_days,omitempty"`
-	CloudOfflineTimeoutMinutes int                        `yaml:"cloud_offline_timeout_minutes,omitempty" json:"cloud_offline_timeout_minutes,omitempty"`
-	ShareWatchIntervalMinutes  int                        `yaml:"share_watch_interval_minutes,omitempty" json:"share_watch_interval_minutes,omitempty"`
-	ShareAutoRelink            bool                       `yaml:"share_auto_relink,omitempty" json:"share_auto_relink,omitempty"`
-	StagingDir                 string                     `yaml:"staging_dir,omitempty" json:"staging_dir,omitempty"`
-	CleanupStagingAfterUpload  bool                       `yaml:"cleanup_staging_after_upload,omitempty" json:"cleanup_staging_after_upload,omitempty"`
-	DefaultDownloaderID        string                     `yaml:"default_downloader_id,omitempty" json:"default_downloader_id,omitempty"`
-	DefaultStorageID           string                     `yaml:"default_storage_id,omitempty" json:"default_storage_id,omitempty"`
-	DefaultDeliveryOrder       []string                   `yaml:"default_delivery_order,omitempty" json:"default_delivery_order,omitempty"`
-	StalledMinutesBeforeReplace int                       `yaml:"stalled_minutes_before_replace,omitempty" json:"stalled_minutes_before_replace,omitempty"`
-	TrialMinBytesGrowth        int64                      `yaml:"trial_min_bytes_growth,omitempty" json:"trial_min_bytes_growth,omitempty"`
-	DownloaderPathMappings     []DownloaderPathMapping    `yaml:"downloader_path_mappings,omitempty" json:"downloader_path_mappings,omitempty"`
-	SeedGuard                  SubscriptionSeedGuard      `yaml:"seed_guard,omitempty" json:"seed_guard,omitempty"`
+	Enabled                     bool                    `yaml:"enabled" json:"enabled"`
+	DryRun                      bool                    `yaml:"dry_run,omitempty" json:"dry_run,omitempty"`
+	FeedPollIntervalMinutes     int                     `yaml:"feed_poll_interval_minutes,omitempty" json:"feed_poll_interval_minutes,omitempty"`
+	ActiveSearchIntervalMin     int                     `yaml:"active_search_interval_minutes,omitempty" json:"active_search_interval_minutes,omitempty"`
+	SearchGroupsPerTick         int                     `yaml:"search_groups_per_tick,omitempty" json:"search_groups_per_tick,omitempty"`
+	MovieReleaseGraceDays       int                     `yaml:"movie_release_grace_days,omitempty" json:"movie_release_grace_days,omitempty"`
+	CloudOfflineTimeoutMinutes  int                     `yaml:"cloud_offline_timeout_minutes,omitempty" json:"cloud_offline_timeout_minutes,omitempty"`
+	ShareWatchIntervalMinutes   int                     `yaml:"share_watch_interval_minutes,omitempty" json:"share_watch_interval_minutes,omitempty"`
+	ShareAutoRelink             bool                    `yaml:"share_auto_relink,omitempty" json:"share_auto_relink,omitempty"`
+	StagingDir                  string                  `yaml:"staging_dir,omitempty" json:"staging_dir,omitempty"`
+	CleanupStagingAfterUpload   bool                    `yaml:"cleanup_staging_after_upload,omitempty" json:"cleanup_staging_after_upload,omitempty"`
+	DefaultDownloaderID         string                  `yaml:"default_downloader_id,omitempty" json:"default_downloader_id,omitempty"`
+	DefaultStorageID            string                  `yaml:"default_storage_id,omitempty" json:"default_storage_id,omitempty"`
+	DefaultDeliveryOrder        []string                `yaml:"default_delivery_order,omitempty" json:"default_delivery_order,omitempty"`
+	StalledMinutesBeforeReplace int                     `yaml:"stalled_minutes_before_replace,omitempty" json:"stalled_minutes_before_replace,omitempty"`
+	TrialMinBytesGrowth         int64                   `yaml:"trial_min_bytes_growth,omitempty" json:"trial_min_bytes_growth,omitempty"`
+	DownloaderPathMappings      []DownloaderPathMapping `yaml:"downloader_path_mappings,omitempty" json:"downloader_path_mappings,omitempty"`
+	SeedGuard                   SubscriptionSeedGuard   `yaml:"seed_guard,omitempty" json:"seed_guard,omitempty"`
 }
 
 type DownloaderPathMapping struct {

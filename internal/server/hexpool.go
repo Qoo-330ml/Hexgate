@@ -1,0 +1,510 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexpool"
+	"github.com/Qoo-330ml/Hexgate/pkg/hexpoolproto"
+)
+
+var (
+	hexPoolMgrMu sync.Mutex
+	hexPoolMgr   *hexpool.Manager
+)
+
+func getHexPoolManager() *hexpool.Manager {
+	hexPoolMgrMu.Lock()
+	defer hexPoolMgrMu.Unlock()
+	if hexPoolMgr == nil {
+		hexPoolMgr = hexpool.NewManager(hexpool.ManagerOptions{
+			Store: store,
+			ConfigLoader: func() *gcfg.Config {
+				cfg, err := gcfg.Load(configPath)
+				if err != nil {
+					return config
+				}
+				return cfg
+			},
+			DriverProvider: func(driverName string) (hexpool.RapidDriver, string, error) {
+				return managed115Driver(driverName)
+			},
+			PipelineHook: func(ctx context.Context, driverName, remoteDir, fileName string, item hexpool.ReceiveItemRequest) {
+				triggerHexPoolAutoPipeline(driverName, remoteDir, fileName, item)
+			},
+			Logger: logger,
+		})
+	}
+	return hexPoolMgr
+}
+
+func startHexPoolManager() {
+	getHexPoolManager().Start()
+}
+
+func reloadHexPoolManager() {
+	getHexPoolManager().Reload()
+}
+
+func stopHexPoolManager() {
+	hexPoolMgrMu.Lock()
+	mgr := hexPoolMgr
+	hexPoolMgrMu.Unlock()
+	if mgr != nil {
+		mgr.Stop()
+	}
+}
+
+func triggerHexPoolAutoPipeline(driverName, remoteDir, fileName string, item hexpool.ReceiveItemRequest) {
+	if orgService == nil {
+		return
+	}
+	cfg, err := gcfg.Load(configPath)
+	if err != nil || cfg == nil {
+		return
+	}
+	idx, task, err := findOrganizerTaskBySourcePath(cfg, remoteDir)
+	if err != nil || !task.Enabled {
+		return
+	}
+	if store != nil {
+		store.LogSystem("info", "hexpool", fmt.Sprintf("HexPool 秒传完成（%s），自动触发整理任务 #%d (%s)", fileName, idx+1, task.Name))
+	}
+	go func() {
+		_ = orgService.RunTask(context.Background(), idx)
+	}()
+	_ = driverName
+	_ = item
+}
+
+// ---- Admin API Handlers (/api/hexpool/...) ----
+
+func getHexPoolStatusHandler(c *gin.Context) {
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	mgr := getHexPoolManager()
+	st := mgr.Status()
+	c.JSON(http.StatusOK, gin.H{
+		"status": st,
+		"config": cfg.HexPool,
+	})
+}
+
+func putHexPoolConfigHandler(c *gin.Context) {
+	var req gcfg.HexPoolConfig
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	// Preserve existing secrets if frontend sends empty placeholder on unchanged credentials.
+	if strings.TrimSpace(req.NodeToken) == "" && strings.TrimSpace(req.PoolURL) == strings.TrimSpace(cfg.HexPool.PoolURL) && req.NodeID == cfg.HexPool.NodeID {
+		req.NodeToken = cfg.HexPool.NodeToken
+	}
+	if strings.TrimSpace(req.ApplySecret) == "" {
+		req.ApplySecret = cfg.HexPool.ApplySecret
+	}
+	cfg.HexPool = req
+	if err := gcfg.Save(configPath, cfg); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	config = cfg
+	reloadHexPoolManager()
+	c.JSON(http.StatusOK, gin.H{
+		"message": "HexPool 配置已保存",
+		"config":  cfg.HexPool,
+		"status":  getHexPoolManager().Status(),
+	})
+}
+
+// postHexPoolApplyHandler submits an approval-gated join request to a private HexPool gateway.
+func postHexPoolApplyHandler(c *gin.Context) {
+	var req struct {
+		PoolURL        string `json:"pool_url"`
+		NodeName       string `json:"node_name"`
+		Note           string `json:"note"`
+		CallbackURL    string `json:"callback_url"`
+		CallbackSecret string `json:"callback_secret"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	poolURL := strings.TrimSpace(req.PoolURL)
+	if poolURL == "" {
+		poolURL = strings.TrimSpace(cfg.HexPool.PoolURL)
+	}
+	if poolURL == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请先填写 HexPool 网关地址"})
+		return
+	}
+	nodeName := strings.TrimSpace(req.NodeName)
+	if nodeName == "" {
+		nodeName = strings.TrimSpace(cfg.HexPool.NodeName)
+	}
+
+	gw := hexpool.NewGatewayClient(poolURL, "", nil)
+	resp, err := gw.ApplyNode(c.Request.Context(), hexpoolproto.ApplyNodeRequest{
+		NodeName:       nodeName,
+		Note:           strings.TrimSpace(req.Note),
+		CallbackURL:    strings.TrimSpace(req.CallbackURL),
+		CallbackSecret: strings.TrimSpace(req.CallbackSecret),
+	})
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	cfg.HexPool.PoolURL = poolURL
+	if nodeName != "" {
+		cfg.HexPool.NodeName = nodeName
+	}
+	cfg.HexPool.NodeID = resp.NodeID
+	cfg.HexPool.ApplySecret = resp.ApplySecret
+	cfg.HexPool.ApprovalStatus = resp.Status
+	cfg.HexPool.NodeToken = ""
+	if strings.TrimSpace(req.CallbackURL) != "" {
+		cfg.HexPool.CallbackURL = strings.TrimSpace(req.CallbackURL)
+	}
+	if strings.TrimSpace(req.CallbackSecret) != "" {
+		cfg.HexPool.CallbackSecret = strings.TrimSpace(req.CallbackSecret)
+	}
+	if err := gcfg.Save(configPath, cfg); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	config = cfg
+	c.JSON(http.StatusOK, gin.H{
+		"node_id": resp.NodeID,
+		"status":  resp.Status,
+		"message": resp.Message,
+	})
+}
+
+// postHexPoolApplyStatusHandler polls the gateway approval status and automatically saves
+// the one-time node_token once approved, then enables & connects the WS tunnel.
+func postHexPoolApplyStatusHandler(c *gin.Context) {
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(cfg.HexPool.PoolURL) == "" || strings.TrimSpace(cfg.HexPool.NodeID) == "" || strings.TrimSpace(cfg.HexPool.ApplySecret) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "当前没有待审批的接入申请"})
+		return
+	}
+	gw := hexpool.NewGatewayClient(cfg.HexPool.PoolURL, "", nil)
+	resp, err := gw.CheckApplyStatus(c.Request.Context(), hexpoolproto.ApplyStatusRequest{
+		NodeID:      cfg.HexPool.NodeID,
+		ApplySecret: cfg.HexPool.ApplySecret,
+	})
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	cfg.HexPool.ApprovalStatus = resp.Status
+	if resp.Status == hexpoolproto.NodeStatusApproved && strings.TrimSpace(resp.NodeToken) != "" {
+		cfg.HexPool.NodeToken = strings.TrimSpace(resp.NodeToken)
+		cfg.HexPool.Enabled = true
+	}
+	if err := gcfg.Save(configPath, cfg); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	config = cfg
+	if cfg.HexPool.Enabled && cfg.HexPool.NodeToken != "" {
+		reloadHexPoolManager()
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"node_id":   resp.NodeID,
+		"status":    resp.Status,
+		"activated": cfg.HexPool.NodeToken != "",
+		"message":   resp.Message,
+	})
+}
+
+// postHexPoolRegisterHandler registers immediately with a one-time invite code.
+func postHexPoolRegisterHandler(c *gin.Context) {
+	var req struct {
+		PoolURL        string `json:"pool_url"`
+		InviteCode     string `json:"invite_code"`
+		NodeName       string `json:"node_name"`
+		CallbackURL    string `json:"callback_url"`
+		CallbackSecret string `json:"callback_secret"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	poolURL := strings.TrimSpace(req.PoolURL)
+	if poolURL == "" {
+		poolURL = strings.TrimSpace(cfg.HexPool.PoolURL)
+	}
+	if poolURL == "" || strings.TrimSpace(req.InviteCode) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请填写网关地址与邀请码"})
+		return
+	}
+	nodeName := strings.TrimSpace(req.NodeName)
+	if nodeName == "" {
+		nodeName = strings.TrimSpace(cfg.HexPool.NodeName)
+	}
+
+	gw := hexpool.NewGatewayClient(poolURL, "", nil)
+	resp, err := gw.RegisterNode(c.Request.Context(), hexpoolproto.RegisterNodeRequest{
+		InviteCode:     strings.TrimSpace(req.InviteCode),
+		NodeName:       nodeName,
+		CallbackURL:    strings.TrimSpace(req.CallbackURL),
+		CallbackSecret: strings.TrimSpace(req.CallbackSecret),
+	})
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	cfg.HexPool.PoolURL = poolURL
+	if nodeName != "" {
+		cfg.HexPool.NodeName = nodeName
+	}
+	cfg.HexPool.NodeID = resp.NodeID
+	cfg.HexPool.NodeToken = resp.NodeToken
+	cfg.HexPool.ApprovalStatus = resp.Status
+	cfg.HexPool.Enabled = true
+	if strings.TrimSpace(req.CallbackURL) != "" {
+		cfg.HexPool.CallbackURL = strings.TrimSpace(req.CallbackURL)
+	}
+	if strings.TrimSpace(req.CallbackSecret) != "" {
+		cfg.HexPool.CallbackSecret = strings.TrimSpace(req.CallbackSecret)
+	}
+	if err := gcfg.Save(configPath, cfg); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	config = cfg
+	reloadHexPoolManager()
+	c.JSON(http.StatusOK, gin.H{
+		"node_id": resp.NodeID,
+		"status":  resp.Status,
+		"message": "已通过邀请码注册并启用 HexPool 连接",
+	})
+}
+
+func postHexPoolPublishSyncHandler(c *gin.Context) {
+	summary, err := getHexPoolManager().SyncPublished(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error(), "summary": summary})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"summary": summary})
+}
+
+func listHexPoolPublishedHandler(c *gin.Context) {
+	if store == nil || store.DB == nil || store.HexPool == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database not initialized"})
+		return
+	}
+	q := strings.TrimSpace(c.Query("q"))
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "50"))
+	items, total, err := store.HexPool.ListPublished(store.DB, q, false, page, pageSize)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "page_size": pageSize})
+}
+
+func toggleHexPoolPublishedHandler(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || id == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
+		return
+	}
+	item, err := store.HexPool.SetPublishedEnabled(store.DB, uint(id), req.Enabled)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		return
+	}
+	if !req.Enabled {
+		_, _ = getHexPoolManager().GatewayClient().BatchDelete(c.Request.Context(), []string{item.SHA1})
+	} else {
+		_, _ = getHexPoolManager().GatewayClient().BatchUpsert(c.Request.Context(), []hexpoolproto.ResourceMetadata{{
+			SHA1:       item.SHA1,
+			FileSize:   item.FileSize,
+			FileName:   item.FileName,
+			MediaType:  item.MediaType,
+			TMDBID:     item.TMDBID,
+			TMDBTitle:  item.TMDBTitle,
+			TMDBYear:   item.TMDBYear,
+			Season:     item.Season,
+			Episode:    item.Episode,
+			Quality:    item.Quality,
+			Source:     item.Source,
+			VideoCodec: item.VideoCodec,
+			ED2K:       item.ED2K,
+		}})
+	}
+	c.JSON(http.StatusOK, gin.H{"item": item})
+}
+
+func deleteHexPoolPublishedHandler(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || id == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	item, err := store.HexPool.DeletePublished(store.DB, uint(id))
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		return
+	}
+	_, _ = getHexPoolManager().GatewayClient().BatchDelete(c.Request.Context(), []string{item.SHA1})
+	c.JSON(http.StatusOK, gin.H{"deleted": true, "sha1": item.SHA1})
+}
+
+func browseHexPoolResourcesHandler(c *gin.Context) {
+	tmdbID, _ := strconv.Atoi(strings.TrimSpace(c.Query("tmdb_id")))
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
+	onlineOnly := strings.EqualFold(c.Query("online_only"), "true") || c.Query("online_only") == "1"
+
+	resp, err := getHexPoolManager().GatewayClient().BrowseResources(c.Request.Context(), hexpool.BrowseQuery{
+		Q:          strings.TrimSpace(c.Query("q")),
+		TMDBID:     tmdbID,
+		MediaType:  strings.TrimSpace(c.Query("media_type")),
+		OnlineOnly: onlineOnly,
+		Page:       page,
+		PageSize:   pageSize,
+	})
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+func receiveHexPoolResourcesHandler(c *gin.Context) {
+	var req struct {
+		Items []hexpool.ReceiveItemRequest `json:"items"`
+		// Also accept single-item payload directly for convenience.
+		SHA1          string `json:"sha1"`
+		FileName      string `json:"file_name"`
+		FileSize      int64  `json:"file_size"`
+		ED2K          string `json:"ed2k"`
+		ReceiveDriver string `json:"receive_driver"`
+		ReceiveDir    string `json:"receive_dir"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+	items := req.Items
+	if len(items) == 0 && strings.TrimSpace(req.SHA1) != "" {
+		items = []hexpool.ReceiveItemRequest{{
+			SHA1:          req.SHA1,
+			FileName:      req.FileName,
+			FileSize:      req.FileSize,
+			ED2K:          req.ED2K,
+			ReceiveDriver: req.ReceiveDriver,
+			ReceiveDir:    req.ReceiveDir,
+		}}
+	}
+	if len(items) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请至少选择一条资源"})
+		return
+	}
+	task := getHexPoolManager().StartReceiveBatch(items)
+	c.JSON(http.StatusAccepted, gin.H{
+		"task_id": task.TaskID,
+		"task":    task,
+	})
+}
+
+func getHexPoolReceiveTaskHandler(c *gin.Context) {
+	taskID := strings.TrimSpace(c.Param("task_id"))
+	task, ok := getHexPoolManager().GetReceiveTask(taskID)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"task": task})
+}
+
+func listHexPoolLogsHandler(c *gin.Context) {
+	if store == nil || store.DB == nil || store.HexPool == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database not initialized"})
+		return
+	}
+	dir := strings.TrimSpace(c.Query("direction"))
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "100"))
+	items, err := store.HexPool.ListLogs(store.DB, dir, limit)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items})
+}
+
+// ---- Public Webhook Fallback Endpoint (HMAC-SHA256 + Timestamp Replay Protection) ----
+
+func receiveHexPoolCallbackChallenge(c *gin.Context) {
+	cfg, err := gcfg.Load(configPath)
+	if err != nil || cfg == nil || strings.TrimSpace(cfg.HexPool.CallbackSecret) == "" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "webhook callback not enabled"})
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, 64*1024))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "read body failed"})
+		return
+	}
+	if err := hexpoolproto.VerifyWebhookSignature(
+		cfg.HexPool.CallbackSecret,
+		c.GetHeader(hexpoolproto.HeaderTimestamp),
+		c.GetHeader(hexpoolproto.HeaderSignature),
+		body,
+		time.Now(),
+	); err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+		return
+	}
+	var req hexpoolproto.ChallengeRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid challenge json"})
+		return
+	}
+	resp := getHexPoolManager().HandleChallenge(c.Request.Context(), req)
+	c.JSON(http.StatusOK, resp)
+}

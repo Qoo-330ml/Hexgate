@@ -22,6 +22,7 @@ func registerPublicAPIRoutes(r *gin.Engine) {
 	r.POST("/api/wechatwork/callback/:index", receiveWeChatWorkCallback)
 	r.GET("/api/shortcut/search", handleShortcutSearch)
 	r.POST("/api/shortcut/transfer", handleShortcutTransfer)
+	r.POST("/api/hexpool/callback/challenge", receiveHexPoolCallbackChallenge)
 	r.GET("/uploads/avatars/:filename", serveUploadedAvatar)
 }
 
@@ -175,6 +176,21 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	subRules.POST("", saveSubscriptionRuleSetHandler)
 	subRules.PUT("/:id", saveSubscriptionRuleSetHandler)
 	subRules.DELETE("/:id", deleteSubscriptionRuleSetHandler)
+
+	hp := admin.Group("/hexpool")
+	hp.GET("/status", getHexPoolStatusHandler)
+	hp.PUT("/config", putHexPoolConfigHandler)
+	hp.POST("/apply", postHexPoolApplyHandler)
+	hp.POST("/apply/status", postHexPoolApplyStatusHandler)
+	hp.POST("/register", postHexPoolRegisterHandler)
+	hp.POST("/publish/sync", postHexPoolPublishSyncHandler)
+	hp.GET("/published", listHexPoolPublishedHandler)
+	hp.PUT("/published/:id", toggleHexPoolPublishedHandler)
+	hp.DELETE("/published/:id", deleteHexPoolPublishedHandler)
+	hp.GET("/browse", browseHexPoolResourcesHandler)
+	hp.POST("/receive", receiveHexPoolResourcesHandler)
+	hp.GET("/receive/:task_id", getHexPoolReceiveTaskHandler)
+	hp.GET("/logs", listHexPoolLogsHandler)
 
 	admin.GET("/openapi.json", serveOpenAPISpec)
 	admin.POST("/mcp", handleMCPEndpoint)

@@ -33,15 +33,15 @@ type IngestSummary struct {
 
 // SearchDispatchReport summarizes a single subscription search & dispatch run.
 type SearchDispatchReport struct {
-	SubscriptionID   uint     `json:"subscription_id"`
-	Title            string   `json:"title"`
-	QueriedSources   int      `json:"queried_sources"`
-	FetchedItems     int      `json:"fetched_items"`
-	MatchedItems     int      `json:"matched_items"`
-	DispatchedUnits  int      `json:"dispatched_units"`
-	DeliveryMethods  []string `json:"delivery_methods,omitempty"`
-	DryRun           bool     `json:"dry_run,omitempty"`
-	Warnings         []string `json:"warnings,omitempty"`
+	SubscriptionID  uint     `json:"subscription_id"`
+	Title           string   `json:"title"`
+	QueriedSources  int      `json:"queried_sources"`
+	FetchedItems    int      `json:"fetched_items"`
+	MatchedItems    int      `json:"matched_items"`
+	DispatchedUnits int      `json:"dispatched_units"`
+	DeliveryMethods []string `json:"delivery_methods,omitempty"`
+	DryRun          bool     `json:"dry_run,omitempty"`
+	Warnings        []string `json:"warnings,omitempty"`
 }
 
 // ShareWatchReport summarizes a pinned-share incremental watch run.
@@ -260,8 +260,23 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 		DryRun:         s.isDryRun(),
 	}
 
-	// Step 1: If L1 pinned_share is present and enabled in delivery order, check it first.
+	// Step 0: If L0 hexpool_rapid is enabled in delivery order and backend supports HexPool,
+	// query the private HexPool index first (zero share links, native TMDB metadata).
 	deliveryOrder := s.effectiveDeliveryOrder(sub)
+	if sliceContainsFold(deliveryOrder, "hexpool_rapid") && s.delivery != nil {
+		if hp, ok := s.delivery.(HexPoolDeliveryBackend); ok {
+			hpItems, hpErr := hp.SearchHexPool(ctx, media.TMDBID, media.Kind, media.Title)
+			if hpErr != nil {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("HexPool 索引检索异常: %v", hpErr))
+			} else if len(hpItems) > 0 {
+				report.QueriedSources++
+				report.FetchedItems += len(hpItems)
+				_, _ = s.IngestSourceItems(ctx, "hexpool", hpItems, false)
+			}
+		}
+	}
+
+	// Step 1: If L1 pinned_share is present and enabled in delivery order, check it first.
 	if sliceContainsFold(deliveryOrder, "pinned_share") && len(unmarshalPinnedShares(sub.PinnedSharesJSON)) > 0 {
 		sw, swErr := s.watchPinnedSharesForSubscription(ctx, sub, media, seasons, false)
 		if swErr != nil {
@@ -1171,6 +1186,72 @@ func (s *Service) executeCloudDelivery(
 	}
 
 	switch sc.method {
+	case "hexpool_rapid":
+		hp, ok := s.delivery.(HexPoolDeliveryBackend)
+		if !ok {
+			return 0, ErrDeliveryUnsup
+		}
+		claimedIDs, err := s.store.Subscriptions.ClaimWantedItems(
+			s.store.DB,
+			wantedIDs(units),
+			[]string{database.WantedStatusWanted, database.WantedStatusWaiting, database.WantedStatusAwaitingSubtitles},
+			database.WantedStatusGrabbed,
+		)
+		if err != nil || len(claimedIDs) == 0 {
+			return 0, err
+		}
+		if s.isDryRun() {
+			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: sub.ID,
+				EventType:      "dry_run_hexpool_rapid",
+				Summary:        fmt.Sprintf("[演练] 命中 HexPool L0 协作秒传候选（%d 单元）: %s", len(claimedIDs), sc.cand.Title),
+			})
+			return 0, nil
+		}
+		qualSnap := matcher.SnapshotFromParsed(sc.parsed)
+		qualJSON, _ := qualSnap.MarshalFullJSON()
+		attempt := &database.SubscriptionAttempt{
+			SubscriptionID:       sub.ID,
+			CandidateID:          &sc.cand.ID,
+			CandidateFingerprint: sc.cand.Fingerprint,
+			UnitsJSON:            mustMarshalJSON(claimedIDs, "[]"),
+			DeliveryMethod:       "hexpool_rapid",
+			OwnedByHexgate:       true,
+			TargetStorageID:      storageID,
+			QualityJSON:          qualJSON,
+			Status:               database.AttemptStatusSubmitting,
+		}
+		_ = s.store.Subscriptions.CreateAttempt(s.store.DB, attempt)
+
+		outcome, hpErr := hp.ReceiveHexPool(ctx, HexPoolRapidRequest{
+			StorageID:    storageID,
+			SHA1:         sc.cand.SHA1,
+			FileName:     sc.cand.Title,
+			FileSize:     sc.cand.SizeBytes,
+			ED2K:         sc.cand.ED2K,
+			PipelineHint: s.buildPipelineHint(sub, media, units),
+		})
+		if hpErr != nil {
+			attempt.Status = database.AttemptStatusFailed
+			attempt.FailureReason = hpErr.Error()
+			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
+			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: sub.ID,
+				EventType:      "hexpool_rapid_failed",
+				Summary:        fmt.Sprintf("HexPool L0 秒传失败（%s），将自动回落后续通道: %v", sc.cand.Title, hpErr),
+			})
+			return 0, hpErr
+		}
+		s.markTransferSucceeded(sub, attempt, claimedIDs, outcome, qualSnap)
+		_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+			SubscriptionID: sub.ID,
+			EventType:      "hexpool_rapid_succeeded",
+			Summary:        fmt.Sprintf("HexPool L0 协作秒传成功（%d 单元）并入云: %s", len(claimedIDs), sc.cand.Title),
+		})
+		return len(claimedIDs), nil
+
 	case "cloud_share":
 		var selectedFileIDs []string
 		// Pre-inspect share files when supported to allow selective episode transfer & detect expired links early.
@@ -1600,6 +1681,19 @@ func resolveDeliveryMethodForCandidate(
 ) (string, int) {
 	for rank, step := range order {
 		switch strings.ToLower(strings.TrimSpace(step)) {
+		case "hexpool_rapid":
+			if cand.SourceKind != "hexpool_rapid" || strings.TrimSpace(cand.SHA1) == "" {
+				continue
+			}
+			if delivery != nil {
+				if _, ok := delivery.(HexPoolDeliveryBackend); !ok {
+					continue
+				}
+			}
+			if storageProvider != "" && cand.Provider != "" && !strings.EqualFold(storageProvider, cand.Provider) {
+				continue
+			}
+			return "hexpool_rapid", rank
 		case "cloud_share":
 			if cand.SourceKind != "cloud_share" || strings.TrimSpace(cand.DownloadURL) == "" {
 				continue

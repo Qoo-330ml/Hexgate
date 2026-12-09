@@ -30,6 +30,7 @@ test_real_config.yaml
 /gen_caddyfile
 /gen_strm
 /server
+/hexpool
 /setup
 /bin/renamer
 /build/

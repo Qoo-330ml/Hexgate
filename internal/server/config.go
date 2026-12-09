@@ -110,6 +110,7 @@ func afterConfigSaved(cfg gcfg.Config) {
 	}
 	reloadEmbyStrmWatcher()
 	reloadEmbySessionMonitor()
+	reloadHexPoolManager()
 	reloadCronScheduler()
 	reloadCaddyConfig()
 	store.LogSystem("success", "config", "配置已保存")

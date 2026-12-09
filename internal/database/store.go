@@ -32,6 +32,7 @@ type Store struct {
 	PendingDeletions     *PendingDeletionStore
 	OrganizerCorrections *OrganizerCorrectionStore
 	Subscriptions        *SubscriptionStore
+	HexPool              *HexPoolStore
 	logger               *zap.SugaredLogger
 	debug115Mode         atomic.Bool
 	systemLogHook        func(level, category, message string, metadata any)
@@ -84,6 +85,7 @@ func InitStore(cfg Config, logger *zap.SugaredLogger) (*Store, error) {
 		PendingDeletions:     NewPendingDeletionStore(),
 		OrganizerCorrections: NewOrganizerCorrectionStore(),
 		Subscriptions:        NewSubscriptionStore(),
+		HexPool:              NewHexPoolStore(),
 		logger:               logger,
 	}
 
@@ -339,6 +341,10 @@ func (s *Store) UpdateOrganizerRecord(id uint, values map[string]any) error {
 }
 
 func (s *Store) RecordUpload(taskName, fileName, filePath, remotePath string, fileSize int64, sha1, status, uploadType, message string) error {
+	return s.RecordUploadWithED2K(taskName, fileName, filePath, remotePath, fileSize, sha1, "", status, uploadType, message)
+}
+
+func (s *Store) RecordUploadWithED2K(taskName, fileName, filePath, remotePath string, fileSize int64, sha1, ed2kLink, status, uploadType, message string) error {
 	if s.DB == nil {
 		return fmt.Errorf("database not initialized")
 	}
@@ -349,6 +355,7 @@ func (s *Store) RecordUpload(taskName, fileName, filePath, remotePath string, fi
 		RemotePath: remotePath,
 		FileSize:   fileSize,
 		Sha1:       sha1,
+		ED2K:       ed2kLink,
 		Status:     status,
 		UploadType: uploadType,
 		Message:    message,

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexpool"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 	"github.com/Qoo-330ml/Hexgate/internal/subscription"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
@@ -943,4 +944,76 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// SearchHexPool implements subscription.HexPoolDeliveryBackend (L0 private collaborative rapid-transfer index).
+func (b *serverDeliveryBackend) SearchHexPool(ctx context.Context, tmdbID int, mediaType, title string) ([]vfsplugin.SourceItem, error) {
+	if b.cfg == nil || !b.cfg.HexPool.Enabled || strings.TrimSpace(b.cfg.HexPool.PoolURL) == "" || strings.TrimSpace(b.cfg.HexPool.NodeToken) == "" {
+		return nil, nil
+	}
+	gw := hexpool.NewGatewayClient(b.cfg.HexPool.PoolURL, b.cfg.HexPool.NodeToken, nil)
+	resp, err := gw.BrowseResources(ctx, hexpool.BrowseQuery{
+		Q:          title,
+		TMDBID:     tmdbID,
+		MediaType:  mediaType,
+		OnlineOnly: true,
+		Page:       1,
+		PageSize:   40,
+	})
+	if err != nil || resp == nil {
+		return nil, err
+	}
+	items := make([]vfsplugin.SourceItem, 0, len(resp.Items))
+	for _, r := range resp.Items {
+		if r.OnlineHoldersCount <= 0 && !r.HasED2K {
+			continue
+		}
+		items = append(items, vfsplugin.SourceItem{
+			SourceKind:  "hexpool_rapid",
+			Provider:    string(vfsplugin.Kind115),
+			ExternalID:  r.SHA1,
+			Title:       r.FileName,
+			Subtitle:    r.TMDBTitle,
+			SHA1:        r.SHA1,
+			ED2K:        r.ED2K,
+			TMDBID:      r.TMDBID,
+			SizeBytes:   r.FileSize,
+			PublishedAt: r.UpdatedAt,
+		})
+	}
+	return items, nil
+}
+
+// ReceiveHexPool implements subscription.HexPoolDeliveryBackend (L0 collaborative status=7 rapid-transfer).
+func (b *serverDeliveryBackend) ReceiveHexPool(ctx context.Context, req subscription.HexPoolRapidRequest) (*subscription.ShareTransferOutcome, error) {
+	if b.cfg == nil || !b.cfg.HexPool.Enabled {
+		return nil, subscription.ErrDeliveryUnsup
+	}
+	savePath := strings.TrimSpace(req.SavePath)
+	if savePath == "" && req.PipelineHint.OrganizerTaskIndex != nil && *req.PipelineHint.OrganizerTaskIndex >= 0 && *req.PipelineHint.OrganizerTaskIndex < len(b.cfg.Organizer.Tasks) {
+		savePath = strings.TrimSpace(b.cfg.Organizer.Tasks[*req.PipelineHint.OrganizerTaskIndex].SourcePath)
+	}
+	if savePath == "" {
+		savePath = b.cfg.HexPool.EffectiveReceiveDir()
+	}
+	res := getHexPoolManager().ReceiveFile(ctx, hexpool.ReceiveItemRequest{
+		SHA1:          req.SHA1,
+		FileName:      req.FileName,
+		FileSize:      req.FileSize,
+		ED2K:          req.ED2K,
+		ReceiveDriver: req.StorageID,
+		ReceiveDir:    savePath,
+		MediaType:     req.PipelineHint.MediaType,
+		TMDBID:        req.PipelineHint.TMDBID,
+		TMDBTitle:     req.PipelineHint.CanonicalTitle,
+		TMDBYear:      req.PipelineHint.Year,
+	})
+	if !res.OK {
+		return nil, fmt.Errorf("hexpool receive failed (%s): %s", res.ErrorCode, res.ErrorMessage)
+	}
+	return &subscription.ShareTransferOutcome{
+		SavePath:        res.RemoteDir,
+		AlreadyReceived: res.Existed,
+		RemotePath:      strings.TrimRight(res.RemoteDir, "/") + "/" + res.FileName,
+	}, nil
 }

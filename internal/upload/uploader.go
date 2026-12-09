@@ -21,6 +21,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
+	"github.com/Qoo-330ml/Hexgate/pkg/ed2k"
 )
 
 type UploadDriver interface {
@@ -112,6 +113,7 @@ type uploadManifestEntry struct {
 	FileSize        int64  `json:"file_size"`
 	ModTimeUnixNano int64  `json:"mod_time_unix_nano"`
 	SHA1            string `json:"sha1"`
+	ED2K            string `json:"ed2k,omitempty"`
 	Status          string `json:"status"`
 	UpdatedAt       string `json:"updated_at"`
 }
@@ -543,17 +545,26 @@ func sortedRemoteDirs(groups map[string][]indexedFile) []string {
 }
 
 func (u *Uploader) calcFileSHA1(path string) (string, error) {
+	sha1Val, _, err := u.calcFileHashes(path)
+	return sha1Val, err
+}
+
+// calcFileHashes computes SHA1 and full eD2k link in a single sequential read pass.
+func (u *Uploader) calcFileHashes(path string) (string, string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer f.Close()
 
-	h := sha1.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+	hSHA1 := sha1.New()
+	hED2K := ed2k.New()
+	if _, err := io.Copy(io.MultiWriter(hSHA1, hED2K), f); err != nil {
+		return "", "", err
 	}
-	return strings.ToUpper(hex.EncodeToString(h.Sum(nil))), nil
+	sha1Hex := strings.ToUpper(hex.EncodeToString(hSHA1.Sum(nil)))
+	ed2kLink := ed2k.FormatLink(filepath.Base(path), hED2K.TotalSize(), hED2K.SumHex())
+	return sha1Hex, ed2kLink, nil
 }
 
 func (u *Uploader) loadUploadManifest(localPath string) *uploadManifest {
@@ -622,6 +633,17 @@ func (u *Uploader) cachedFileSHA1(m *uploadManifest, task gcfg.UploadTask, lf Fi
 	return strings.ToUpper(entry.SHA1), true
 }
 
+func (u *Uploader) cachedFileHashes(m *uploadManifest, task gcfg.UploadTask, lf FileEntry) (string, string, bool) {
+	if m == nil {
+		return "", "", false
+	}
+	entry, ok := m.Entries[uploadManifestKey(task, lf.RelPath)]
+	if !ok || !uploadManifestEntryMatches(entry, lf) {
+		return "", "", false
+	}
+	return strings.ToUpper(entry.SHA1), strings.TrimSpace(entry.ED2K), true
+}
+
 func (u *Uploader) calcFileSHA1Cached(m *uploadManifest, task gcfg.UploadTask, lf FileEntry) (string, error) {
 	if sha1Value, ok := u.cachedFileSHA1(m, task, lf); ok {
 		return sha1Value, nil
@@ -629,9 +651,20 @@ func (u *Uploader) calcFileSHA1Cached(m *uploadManifest, task gcfg.UploadTask, l
 	return u.calcFileSHA1(lf.AbsPath)
 }
 
-func (u *Uploader) rememberUploadedFile(m *uploadManifest, task gcfg.UploadTask, lf FileEntry, sha1Value, status string) {
+func (u *Uploader) calcFileHashesCached(m *uploadManifest, task gcfg.UploadTask, lf FileEntry) (string, string, error) {
+	if sha1Value, ed2kLink, ok := u.cachedFileHashes(m, task, lf); ok && ed2kLink != "" {
+		return sha1Value, ed2kLink, nil
+	}
+	return u.calcFileHashes(lf.AbsPath)
+}
+
+func (u *Uploader) rememberUploadedFile(m *uploadManifest, task gcfg.UploadTask, lf FileEntry, sha1Value, status string, ed2kLink ...string) {
 	if m == nil || sha1Value == "" {
 		return
+	}
+	ed2kVal := ""
+	if len(ed2kLink) > 0 {
+		ed2kVal = strings.TrimSpace(ed2kLink[0])
 	}
 	m.Entries[uploadManifestKey(task, lf.RelPath)] = uploadManifestEntry{
 		TaskName:        task.Name,
@@ -640,6 +673,7 @@ func (u *Uploader) rememberUploadedFile(m *uploadManifest, task gcfg.UploadTask,
 		FileSize:        lf.Size,
 		ModTimeUnixNano: lf.ModTime.UnixNano(),
 		SHA1:            strings.ToUpper(sha1Value),
+		ED2K:            ed2kVal,
 		Status:          status,
 		UpdatedAt:       time.Now().Format(time.RFC3339),
 	}
@@ -1178,7 +1212,7 @@ func (u *Uploader) processFile(ctx context.Context, d UploadDriver, taskIndex in
 		return nil
 	}
 
-	localSHA1, err := u.calcFileSHA1Cached(manifest, task, lf)
+	localSHA1, localED2K, err := u.calcFileHashesCached(manifest, task, lf)
 	if err != nil {
 		u.updateFileProgress(taskIndex, fileIndex, StatusFailed, fmt.Sprintf("计算SHA1失败: %v", err))
 		u.logger.Errorf("[%s] 计算SHA1失败 %s: %v", task.Name, lf.RelPath, err)
@@ -1200,8 +1234,8 @@ func (u *Uploader) processFile(ctx context.Context, d UploadDriver, taskIndex in
 			progress.Skipped++
 			u.mu.Unlock()
 			u.logger.Infof("[%s] 跳过(相同): %s", task.Name, lf.RelPath)
-			u.recordUpload(task.Name, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, "skipped", "", "远程已存在相同文件(SHA1匹配)")
-			u.rememberUploadedFile(manifest, task, lf, localSHA1, "uploaded")
+			u.recordUploadWithED2K(task.Name, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, localED2K, "skipped", "", "远程已存在相同文件(SHA1匹配)")
+			u.rememberUploadedFile(manifest, task, lf, localSHA1, "uploaded", localED2K)
 			u.generateStrmIfNeeded(ctx, d, task, lf.RelPath, dirID, fileName, rf.PickCode)
 			return nil
 		}
@@ -1280,8 +1314,8 @@ func (u *Uploader) processFile(ctx context.Context, d UploadDriver, taskIndex in
 	progress.Completed++
 	u.mu.Unlock()
 	u.logger.Infof("[%s] %s: %s", task.Name, statusMsg, lf.RelPath)
-	u.recordUpload(task.Name, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, "uploaded", uploadType, statusMsg)
-	u.rememberUploadedFile(manifest, task, lf, localSHA1, "uploaded")
+	u.recordUploadWithED2K(task.Name, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, localED2K, "uploaded", uploadType, statusMsg)
+	u.rememberUploadedFile(manifest, task, lf, localSHA1, "uploaded", localED2K)
 	pickCode := ""
 	if uploadResult != nil {
 		pickCode = uploadResult.PickCode
@@ -1337,10 +1371,14 @@ func (u *Uploader) tryRapidUploadWithCooldowns(ctx context.Context, d UploadDriv
 }
 
 func (u *Uploader) recordUpload(taskName, fileName, filePath, remotePath string, fileSize int64, sha1, status, uploadType, message string) {
+	u.recordUploadWithED2K(taskName, fileName, filePath, remotePath, fileSize, sha1, "", status, uploadType, message)
+}
+
+func (u *Uploader) recordUploadWithED2K(taskName, fileName, filePath, remotePath string, fileSize int64, sha1, ed2kLink, status, uploadType, message string) {
 	if u.store == nil {
 		return
 	}
-	if err := u.store.RecordUpload(taskName, fileName, filePath, remotePath, fileSize, sha1, status, uploadType, message); err != nil {
+	if err := u.store.RecordUploadWithED2K(taskName, fileName, filePath, remotePath, fileSize, sha1, ed2kLink, status, uploadType, message); err != nil {
 		u.logger.Warnf("[%s] 写入上传记录失败: %v", taskName, err)
 	}
 }

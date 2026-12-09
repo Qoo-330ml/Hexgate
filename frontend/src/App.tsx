@@ -40,6 +40,7 @@ const loadAccountPage = () => import("@/pages/Account")
 const loadStrmTaskPage = () => import("@/pages/StrmTask")
 const loadOrganizerPage = () => import("@/pages/Organizer")
 const loadSubscriptionsPage = () => import("@/pages/Subscriptions")
+const loadHexPoolPage = () => import("@/pages/HexPool")
 const loadUserListPage = () => import("@/pages/UserList")
 const loadPlaybackMonitorPage = () => import("@/pages/PlaybackMonitor")
 
@@ -54,6 +55,7 @@ const AccountPage = lazyWithReload(loadAccountPage)
 const StrmTaskPage = lazyWithReload(loadStrmTaskPage)
 const OrganizerPage = lazyWithReload(loadOrganizerPage)
 const SubscriptionsPage = lazyWithReload(loadSubscriptionsPage)
+const HexPoolPage = lazyWithReload(loadHexPoolPage)
 const UserListPage = lazyWithReload(loadUserListPage)
 const PlaybackMonitorPage = lazyWithReload(loadPlaybackMonitorPage)
 
@@ -67,6 +69,7 @@ const routePreloaders = [
   loadStrmTaskPage,
   loadOrganizerPage,
   loadSubscriptionsPage,
+  loadHexPoolPage,
   loadUploadPage,
   loadPlaybackMonitorPage,
   loadAboutPage,
@@ -120,6 +123,7 @@ export default function App() {
               <Route path="playback/strm" element={<StrmTaskPage />} />
               <Route path="files/organizer" element={<OrganizerPage />} />
               <Route path="subscriptions" element={<SubscriptionsPage />} />
+              <Route path="hexpool" element={<HexPoolPage />} />
               <Route path="users" element={<UserListPage />} />
               <Route path="monitor" element={<PlaybackMonitorPage />} />
               <Route path="config" element={<ConfigPage />} />

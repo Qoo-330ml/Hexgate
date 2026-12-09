@@ -1,0 +1,1114 @@
+package hexpoolserver
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"golang.org/x/net/websocket"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+
+	"github.com/Qoo-330ml/Hexgate/pkg/hexpoolproto"
+)
+
+type Options struct {
+	DBPath             string
+	AdminToken         string
+	PerHolderTimeout   time.Duration
+	TotalChallengeTime time.Duration
+	ChallengeCooldown  time.Duration
+	WebhookHTTPClient  *http.Client
+}
+
+// Server is the standalone lightweight HexPool gateway service.
+// It stores zero 115 Cookies, zero PickCodes, and never touches 115 CDN URLs.
+type Server struct {
+	db                 *gorm.DB
+	hub                *wsHub
+	adminToken         string
+	perHolderTimeout   time.Duration
+	totalChallengeTime time.Duration
+	challengeCooldown  time.Duration
+	webhookClient      *http.Client
+
+	cooldownMu sync.Mutex
+	cooldowns  map[string]time.Time
+
+	engine *gin.Engine
+}
+
+func NewServer(opts Options) (*Server, error) {
+	db, err := openGatewayDB(opts.DBPath)
+	if err != nil {
+		return nil, err
+	}
+	perHolder := opts.PerHolderTimeout
+	if perHolder <= 0 {
+		perHolder = 12 * time.Second
+	}
+	totalTime := opts.TotalChallengeTime
+	if totalTime <= 0 {
+		totalTime = 35 * time.Second
+	}
+	cooldown := opts.ChallengeCooldown
+	if cooldown < 0 {
+		cooldown = 0
+	} else if cooldown == 0 {
+		cooldown = 3 * time.Second
+	}
+	cli := opts.WebhookHTTPClient
+	if cli == nil {
+		cli = &http.Client{Timeout: perHolder}
+	}
+
+	s := &Server{
+		db:                 db,
+		hub:                newWSHub(),
+		adminToken:         strings.TrimSpace(opts.AdminToken),
+		perHolderTimeout:   perHolder,
+		totalChallengeTime: totalTime,
+		challengeCooldown:  cooldown,
+		webhookClient:      cli,
+		cooldowns:          make(map[string]time.Time),
+	}
+	s.engine = s.buildRouter()
+	return s, nil
+}
+
+func (s *Server) Handler() http.Handler {
+	return s.engine
+}
+
+func (s *Server) Close() error {
+	if s.db == nil {
+		return nil
+	}
+	sqlDB, err := s.db.DB()
+	if err != nil {
+		return err
+	}
+	return sqlDB.Close()
+}
+
+func (s *Server) buildRouter() *gin.Engine {
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+	r.Use(gin.Recovery())
+
+	r.GET("/healthz", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"ok": true, "online_nodes": s.hub.onlineCount()})
+	})
+	r.GET("/", s.serveAdminUI)
+	r.GET("/admin", s.serveAdminUI)
+
+	v1 := r.Group("/hexpool/v1")
+	{
+		// Public onboarding endpoints (approval-gated or invite-code)
+		v1.POST("/nodes/apply", s.handleNodeApply)
+		v1.POST("/nodes/apply-status", s.handleNodeApplyStatus)
+		v1.POST("/nodes/register", s.handleNodeRegister)
+
+		// Approved node endpoints
+		authed := v1.Group("")
+		authed.Use(s.nodeAuthMiddleware())
+		authed.GET("/ws", s.handleNodeWS)
+		authed.POST("/resources/batch-upsert", s.handleBatchUpsert)
+		authed.POST("/resources/batch-delete", s.handleBatchDelete)
+		authed.GET("/resources", s.handleListResources)
+		authed.POST("/challenge", s.handleChallenge)
+	}
+
+	admin := r.Group("/hexpool/admin/api")
+	admin.Use(s.adminAuthMiddleware())
+	{
+		admin.GET("/overview", s.handleAdminOverview)
+		admin.GET("/nodes", s.handleAdminListNodes)
+		admin.POST("/nodes/:node_id/approve", s.handleAdminApproveNode)
+		admin.POST("/nodes/:node_id/reject", s.handleAdminRejectNode)
+		admin.POST("/nodes/:node_id/revoke", s.handleAdminRevokeNode)
+		admin.POST("/nodes/:node_id/enable", s.handleAdminEnableNode)
+		admin.GET("/invites", s.handleAdminListInvites)
+		admin.POST("/invites", s.handleAdminCreateInvite)
+		admin.DELETE("/invites/:code", s.handleAdminRevokeInvite)
+		admin.GET("/resources", s.handleListResources)
+		admin.GET("/audits", s.handleAdminListAudits)
+	}
+
+	return r
+}
+
+func (s *Server) serveAdminUI(c *gin.Context) {
+	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(adminConsoleHTML))
+}
+
+// ---- Auth Helpers ----
+
+func randomHexToken(nBytes int) string {
+	buf := make([]byte, nBytes)
+	_, _ = rand.Read(buf)
+	return hex.EncodeToString(buf)
+}
+
+func hashSecret(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func extractBearerToken(r *http.Request) string {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return ""
+}
+
+func (s *Server) adminAuthMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if s.adminToken == "" {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin token not configured"})
+			return
+		}
+		provided := strings.TrimSpace(c.GetHeader("X-Admin-Token"))
+		if provided == "" {
+			provided = extractBearerToken(c.Request)
+		}
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(s.adminToken)) != 1 {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid admin token"})
+			return
+		}
+		c.Next()
+	}
+}
+
+func (s *Server) nodeAuthMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		token := extractBearerToken(c.Request)
+		if token == "" {
+			token = strings.TrimSpace(c.Query("token"))
+		}
+		if token == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing node token"})
+			return
+		}
+		var node GatewayNode
+		if err := s.db.Where("node_token_hash = ?", hashSecret(token)).First(&node).Error; err != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid node token"})
+			return
+		}
+		if node.Status != hexpoolproto.NodeStatusApproved {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "node is not approved: " + node.Status})
+			return
+		}
+		c.Set("hexpool_node", &node)
+		c.Next()
+	}
+}
+
+func currentNode(c *gin.Context) *GatewayNode {
+	v, ok := c.Get("hexpool_node")
+	if !ok {
+		return nil
+	}
+	n, _ := v.(*GatewayNode)
+	return n
+}
+
+// ---- Node Onboarding Handlers ----
+
+func (s *Server) handleNodeApply(c *gin.Context) {
+	var req hexpoolproto.ApplyNodeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	name := strings.TrimSpace(req.NodeName)
+	if name == "" {
+		name = "Hexgate-" + randomHexToken(3)
+	}
+	nodeID := "node_" + randomHexToken(8)
+	applySecret := "apply_" + randomHexToken(16)
+	node := &GatewayNode{
+		NodeID:          nodeID,
+		NodeName:        name,
+		Status:          hexpoolproto.NodeStatusPending,
+		Note:            strings.TrimSpace(req.Note),
+		ApplySecretHash: hashSecret(applySecret),
+		CallbackURL:     strings.TrimSpace(req.CallbackURL),
+		CallbackSecret:  strings.TrimSpace(req.CallbackSecret),
+	}
+	if err := s.db.Create(node).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, hexpoolproto.ApplyNodeResponse{
+		NodeID:      nodeID,
+		Status:      node.Status,
+		ApplySecret: applySecret,
+		Message:     "接入申请已提交，等待网关管理员审批",
+	})
+}
+
+func (s *Server) handleNodeApplyStatus(c *gin.Context) {
+	var req hexpoolproto.ApplyStatusRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	var node GatewayNode
+	if err := s.db.Where("node_id = ?", strings.TrimSpace(req.NodeID)).First(&node).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "node not found"})
+		return
+	}
+	if node.ApplySecretHash == "" || subtle.ConstantTimeCompare([]byte(node.ApplySecretHash), []byte(hashSecret(strings.TrimSpace(req.ApplySecret)))) != 1 {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid apply secret"})
+		return
+	}
+	resp := hexpoolproto.ApplyStatusResponse{
+		NodeID: node.NodeID,
+		Status: node.Status,
+	}
+	if node.Status == hexpoolproto.NodeStatusApproved && node.ClaimableNodeToken != "" {
+		resp.NodeToken = node.ClaimableNodeToken
+		resp.Message = "审批已通过，已签发一次性节点凭证"
+		// Clear one-time claimable token so subsequent polls cannot re-read plaintext credentials.
+		_ = s.db.Model(&GatewayNode{}).Where("id = ?", node.ID).Update("claimable_node_token", "").Error
+	} else if node.Status == hexpoolproto.NodeStatusApproved {
+		resp.Message = "审批已通过，节点凭证此前已被领取"
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+func (s *Server) handleNodeRegister(c *gin.Context) {
+	var req hexpoolproto.RegisterNodeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	codeStr := strings.TrimSpace(req.InviteCode)
+	if codeStr == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invite_code is required"})
+		return
+	}
+	name := strings.TrimSpace(req.NodeName)
+	if name == "" {
+		name = "Hexgate-" + randomHexToken(3)
+	}
+
+	var resp hexpoolproto.RegisterNodeResponse
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var inv GatewayInviteCode
+		if err := tx.Where("code = ?", codeStr).First(&inv).Error; err != nil {
+			return fmt.Errorf("invalid invite code")
+		}
+		if inv.Revoked {
+			return fmt.Errorf("invite code revoked")
+		}
+		if inv.ExpiresAt != nil && time.Now().After(*inv.ExpiresAt) {
+			return fmt.Errorf("invite code expired")
+		}
+		if inv.MaxUses > 0 && inv.UsedCount >= inv.MaxUses {
+			return fmt.Errorf("invite code usage limit reached")
+		}
+
+		nodeID := "node_" + randomHexToken(8)
+		nodeToken := "hpt_" + randomHexToken(24)
+		node := &GatewayNode{
+			NodeID:         nodeID,
+			NodeName:       name,
+			Status:         hexpoolproto.NodeStatusApproved,
+			NodeTokenHash:  hashSecret(nodeToken),
+			CallbackURL:    strings.TrimSpace(req.CallbackURL),
+			CallbackSecret: strings.TrimSpace(req.CallbackSecret),
+			InvitedByCode:  inv.Code,
+		}
+		if err := tx.Create(node).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&GatewayInviteCode{}).Where("id = ?", inv.ID).Update("used_count", inv.UsedCount+1).Error; err != nil {
+			return err
+		}
+		resp = hexpoolproto.RegisterNodeResponse{
+			NodeID:    nodeID,
+			NodeToken: nodeToken,
+			Status:    node.Status,
+		}
+		return nil
+	})
+	if err != nil {
+		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+// ---- WebSocket Reverse Tunnel ----
+
+func (s *Server) handleNodeWS(c *gin.Context) {
+	node := currentNode(c)
+	if node == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	wsServer := websocket.Server{
+		Handshake: func(_ *websocket.Config, _ *http.Request) error {
+			return nil
+		},
+		Handler: func(conn *websocket.Conn) {
+			client := s.hub.register(node.NodeID, conn)
+			now := time.Now().UTC()
+			_ = s.db.Model(&GatewayNode{}).Where("node_id = ?", node.NodeID).Update("last_seen_at", &now).Error
+			defer func() {
+				s.hub.unregister(node.NodeID, client)
+				_ = conn.Close()
+			}()
+
+			for {
+				var msg hexpoolproto.WSMessage
+				if err := websocket.JSON.Receive(conn, &msg); err != nil {
+					return
+				}
+				switch msg.Type {
+				case hexpoolproto.WSTypePing:
+					now := time.Now().UTC()
+					_ = s.db.Model(&GatewayNode{}).Where("node_id = ?", node.NodeID).Update("last_seen_at", &now).Error
+					_ = client.sendJSON(hexpoolproto.WSMessage{
+						Type: hexpoolproto.WSTypePong,
+						TS:   time.Now().Unix(),
+					})
+				case hexpoolproto.WSTypePong:
+					now := time.Now().UTC()
+					_ = s.db.Model(&GatewayNode{}).Where("node_id = ?", node.NodeID).Update("last_seen_at", &now).Error
+				case hexpoolproto.WSTypeChallengeResp:
+					s.hub.resolveChallenge(msg)
+				}
+			}
+		},
+	}
+	wsServer.ServeHTTP(c.Writer, c.Request)
+}
+
+// ---- Resource Index Handlers ----
+
+func (s *Server) handleBatchUpsert(c *gin.Context) {
+	node := currentNode(c)
+	var req hexpoolproto.BatchUpsertRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	if len(req.Items) > hexpoolproto.MaxBatchSize {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("batch size exceeds %d", hexpoolproto.MaxBatchSize)})
+		return
+	}
+
+	now := time.Now().UTC()
+	upserted := 0
+	skipped := 0
+	for _, item := range req.Items {
+		sha1Norm, err := hexpoolproto.ValidateSHA1(item.SHA1)
+		if err != nil || item.FileSize <= 0 || strings.TrimSpace(item.FileName) == "" {
+			skipped++
+			continue
+		}
+
+		res := GatewayResource{
+			SHA1:       sha1Norm,
+			FileSize:   item.FileSize,
+			FileName:   strings.TrimSpace(item.FileName),
+			MediaType:  strings.ToLower(strings.TrimSpace(item.MediaType)),
+			TMDBID:     item.TMDBID,
+			TMDBTitle:  strings.TrimSpace(item.TMDBTitle),
+			TMDBYear:   item.TMDBYear,
+			Season:     item.Season,
+			Episode:    item.Episode,
+			Quality:    strings.TrimSpace(item.Quality),
+			Source:     strings.TrimSpace(item.Source),
+			VideoCodec: strings.TrimSpace(item.VideoCodec),
+			ED2K:       strings.TrimSpace(item.ED2K),
+			UpdatedAt:  now,
+		}
+
+		// Preserve existing TMDB/ED2K metadata if incoming record has blanks.
+		var existing GatewayResource
+		if err := s.db.Where("sha1 = ?", sha1Norm).First(&existing).Error; err == nil {
+			if res.MediaType == "" {
+				res.MediaType = existing.MediaType
+			}
+			if res.TMDBID == 0 {
+				res.TMDBID = existing.TMDBID
+			}
+			if res.TMDBTitle == "" {
+				res.TMDBTitle = existing.TMDBTitle
+			}
+			if res.TMDBYear == 0 {
+				res.TMDBYear = existing.TMDBYear
+			}
+			if res.Season == 0 {
+				res.Season = existing.Season
+			}
+			if res.Episode == 0 {
+				res.Episode = existing.Episode
+			}
+			if res.Quality == "" {
+				res.Quality = existing.Quality
+			}
+			if res.Source == "" {
+				res.Source = existing.Source
+			}
+			if res.VideoCodec == "" {
+				res.VideoCodec = existing.VideoCodec
+			}
+			if res.ED2K == "" {
+				res.ED2K = existing.ED2K
+			}
+			res.ID = existing.ID
+			res.CreatedAt = existing.CreatedAt
+			if err := s.db.Save(&res).Error; err != nil {
+				skipped++
+				continue
+			}
+		} else {
+			if err := s.db.Create(&res).Error; err != nil {
+				skipped++
+				continue
+			}
+		}
+
+		holder := GatewayResourceHolder{
+			SHA1:       sha1Norm,
+			NodeID:     node.NodeID,
+			UploadedAt: now,
+			UpdatedAt:  now,
+		}
+		_ = s.db.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "sha1"}, {Name: "node_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"updated_at"}),
+		}).Create(&holder).Error
+		upserted++
+	}
+
+	c.JSON(http.StatusOK, hexpoolproto.BatchUpsertResponse{
+		Upserted: upserted,
+		Skipped:  skipped,
+	})
+}
+
+func (s *Server) handleBatchDelete(c *gin.Context) {
+	node := currentNode(c)
+	var req hexpoolproto.BatchDeleteRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	if len(req.SHA1s) == 0 {
+		c.JSON(http.StatusOK, hexpoolproto.BatchDeleteResponse{Deleted: 0})
+		return
+	}
+	normalized := make([]string, 0, len(req.SHA1s))
+	for _, raw := range req.SHA1s {
+		if v, err := hexpoolproto.ValidateSHA1(raw); err == nil {
+			normalized = append(normalized, v)
+		}
+	}
+	if len(normalized) == 0 {
+		c.JSON(http.StatusOK, hexpoolproto.BatchDeleteResponse{Deleted: 0})
+		return
+	}
+	res := s.db.Where("node_id = ? AND sha1 IN ?", node.NodeID, normalized).Delete(&GatewayResourceHolder{})
+	// Prune orphan resources that no longer have any holders and no ed2k link.
+	for _, sha := range normalized {
+		var count int64
+		s.db.Model(&GatewayResourceHolder{}).Where("sha1 = ?", sha).Count(&count)
+		if count == 0 {
+			s.db.Where("sha1 = ? AND (ed2k = '' OR ed2k IS NULL)", sha).Delete(&GatewayResource{})
+		}
+	}
+	c.JSON(http.StatusOK, hexpoolproto.BatchDeleteResponse{Deleted: int(res.RowsAffected)})
+}
+
+func (s *Server) handleListResources(c *gin.Context) {
+	q := strings.TrimSpace(c.Query("q"))
+	mediaType := strings.ToLower(strings.TrimSpace(c.Query("media_type")))
+	tmdbID, _ := strconv.Atoi(strings.TrimSpace(c.Query("tmdb_id")))
+	onlineOnly := strings.EqualFold(strings.TrimSpace(c.Query("online_only")), "true") || strings.TrimSpace(c.Query("online_only")) == "1"
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 {
+		pageSize = 20
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+
+	onlineMap := s.hub.onlineNodeIDs()
+	tx := s.db.Model(&GatewayResource{})
+	if q != "" {
+		like := "%" + q + "%"
+		tx = tx.Where("file_name LIKE ? OR tmdb_title LIKE ? OR sha1 LIKE ?", like, like, like)
+	}
+	if mediaType != "" {
+		tx = tx.Where("media_type = ?", mediaType)
+	}
+	if tmdbID > 0 {
+		tx = tx.Where("tmdb_id = ?", tmdbID)
+	}
+	if onlineOnly {
+		onlineIDs := make([]string, 0, len(onlineMap))
+		for id := range onlineMap {
+			onlineIDs = append(onlineIDs, id)
+		}
+		if len(onlineIDs) == 0 {
+			c.JSON(http.StatusOK, hexpoolproto.ResourceListResponse{
+				Items:    []hexpoolproto.ResourceItem{},
+				Total:    0,
+				Page:     page,
+				PageSize: pageSize,
+			})
+			return
+		}
+		tx = tx.Where("sha1 IN (?)", s.db.Model(&GatewayResourceHolder{}).Select("sha1").Where("node_id IN ?", onlineIDs))
+	}
+
+	var total int64
+	tx.Count(&total)
+
+	var rows []GatewayResource
+	if err := tx.Order("updated_at DESC").Offset((page - 1) * pageSize).Limit(pageSize).Find(&rows).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	sha1List := make([]string, 0, len(rows))
+	for _, r := range rows {
+		sha1List = append(sha1List, r.SHA1)
+	}
+	holderMap := make(map[string][]string, len(rows))
+	if len(sha1List) > 0 {
+		var holders []GatewayResourceHolder
+		_ = s.db.Where("sha1 IN ?", sha1List).Find(&holders).Error
+		for _, h := range holders {
+			holderMap[h.SHA1] = append(holderMap[h.SHA1], h.NodeID)
+		}
+	}
+
+	items := make([]hexpoolproto.ResourceItem, 0, len(rows))
+	for _, r := range rows {
+		holders := holderMap[r.SHA1]
+		onlineCnt := 0
+		for _, nid := range holders {
+			if onlineMap[nid] {
+				onlineCnt++
+			}
+		}
+		items = append(items, hexpoolproto.ResourceItem{
+			SHA1:               r.SHA1,
+			FileSize:           r.FileSize,
+			FileName:           r.FileName,
+			MediaType:          r.MediaType,
+			TMDBID:             r.TMDBID,
+			TMDBTitle:          r.TMDBTitle,
+			TMDBYear:           r.TMDBYear,
+			Season:             r.Season,
+			Episode:            r.Episode,
+			Quality:            r.Quality,
+			Source:             r.Source,
+			VideoCodec:         r.VideoCodec,
+			ED2K:               r.ED2K,
+			HasED2K:            strings.TrimSpace(r.ED2K) != "",
+			OnlineHoldersCount: onlineCnt,
+			TotalHoldersCount:  len(holders),
+			UpdatedAt:          r.UpdatedAt.Unix(),
+		})
+	}
+
+	c.JSON(http.StatusOK, hexpoolproto.ResourceListResponse{
+		Items:    items,
+		Total:    total,
+		Page:     page,
+		PageSize: pageSize,
+	})
+}
+
+// ---- Challenge Scheduling & Relay ----
+
+func (s *Server) checkCooldown(requesterNodeID, sha1 string) bool {
+	if s.challengeCooldown <= 0 {
+		return true
+	}
+	key := requesterNodeID + "|" + sha1
+	now := time.Now()
+	s.cooldownMu.Lock()
+	defer s.cooldownMu.Unlock()
+	if prev, ok := s.cooldowns[key]; ok && now.Sub(prev) < s.challengeCooldown {
+		return false
+	}
+	s.cooldowns[key] = now
+	if len(s.cooldowns) > 4096 {
+		cutoff := now.Add(-s.challengeCooldown * 2)
+		for k, ts := range s.cooldowns {
+			if ts.Before(cutoff) {
+				delete(s.cooldowns, k)
+			}
+		}
+	}
+	return true
+}
+
+func (s *Server) handleChallenge(c *gin.Context) {
+	requester := currentNode(c)
+	startTime := time.Now()
+
+	var req hexpoolproto.ChallengeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, hexpoolproto.ChallengeResponse{
+			OK:        false,
+			ErrorCode: hexpoolproto.ErrCodeInvalidRange,
+			ErrorMsg:  "invalid request body",
+		})
+		return
+	}
+	reqID := strings.TrimSpace(req.RequestID)
+	if reqID == "" {
+		reqID = "req_" + randomHexToken(12)
+	}
+	sha1Norm, err := hexpoolproto.ValidateSHA1(req.SHA1)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, hexpoolproto.ChallengeResponse{
+			RequestID: reqID,
+			OK:        false,
+			ErrorCode: hexpoolproto.ErrCodeInvalidRange,
+			ErrorMsg:  err.Error(),
+		})
+		return
+	}
+	if _, _, err := hexpoolproto.ValidateSignCheck(req.SignCheck, 0); err != nil {
+		c.JSON(http.StatusBadRequest, hexpoolproto.ChallengeResponse{
+			RequestID: reqID,
+			OK:        false,
+			ErrorCode: hexpoolproto.ErrCodeInvalidRange,
+			ErrorMsg:  err.Error(),
+		})
+		return
+	}
+
+	// Single-use request_id check (prevents replay).
+	var existingAudit int64
+	s.db.Model(&GatewayChallengeAudit{}).Where("request_id = ?", reqID).Count(&existingAudit)
+	if existingAudit > 0 {
+		c.JSON(http.StatusConflict, hexpoolproto.ChallengeResponse{
+			RequestID: reqID,
+			OK:        false,
+			ErrorCode: hexpoolproto.ErrCodeDuplicateRequest,
+			ErrorMsg:  "request_id already used",
+		})
+		return
+	}
+
+	// Per-(requester, sha1) anti-probe cooldown.
+	if !s.checkCooldown(requester.NodeID, sha1Norm) {
+		c.JSON(http.StatusTooManyRequests, hexpoolproto.ChallengeResponse{
+			RequestID: reqID,
+			OK:        false,
+			ErrorCode: hexpoolproto.ErrCodeRateLimited,
+			ErrorMsg:  "challenge cooldown active for this file",
+		})
+		return
+	}
+
+	var res GatewayResource
+	_ = s.db.Where("sha1 = ?", sha1Norm).First(&res).Error
+	ed2kFallback := strings.TrimSpace(res.ED2K)
+
+	var holders []GatewayResourceHolder
+	_ = s.db.Where("sha1 = ? AND node_id <> ?", sha1Norm, requester.NodeID).Find(&holders).Error
+	if len(holders) == 0 {
+		s.recordAudit(reqID, requester.NodeID, "", sha1Norm, "failed", hexpoolproto.ErrCodeNoOnlineHolder, time.Since(startTime))
+		c.JSON(http.StatusOK, hexpoolproto.ChallengeResponse{
+			RequestID: reqID,
+			OK:        false,
+			ErrorCode: hexpoolproto.ErrCodeNoOnlineHolder,
+			ErrorMsg:  "no holders available for sha1",
+			ED2K:      ed2kFallback,
+		})
+		return
+	}
+
+	holderNodeIDs := make([]string, 0, len(holders))
+	for _, h := range holders {
+		holderNodeIDs = append(holderNodeIDs, h.NodeID)
+	}
+	var nodes []GatewayNode
+	_ = s.db.Where("node_id IN ? AND status = ?", holderNodeIDs, hexpoolproto.NodeStatusApproved).Find(&nodes).Error
+	nodeByID := make(map[string]GatewayNode, len(nodes))
+	for _, n := range nodes {
+		nodeByID[n.NodeID] = n
+	}
+
+	type candidate struct {
+		holder   GatewayResourceHolder
+		node     GatewayNode
+		wsOnline bool
+		hasHook  bool
+	}
+	candidates := make([]candidate, 0, len(holders))
+	for _, h := range holders {
+		n, ok := nodeByID[h.NodeID]
+		if !ok {
+			continue
+		}
+		online := s.hub.isOnline(n.NodeID)
+		hasHook := strings.TrimSpace(n.CallbackURL) != "" && strings.TrimSpace(n.CallbackSecret) != ""
+		if !online && !hasHook {
+			continue
+		}
+		candidates = append(candidates, candidate{
+			holder:   h,
+			node:     n,
+			wsOnline: online,
+			hasHook:  hasHook,
+		})
+	}
+	if len(candidates) == 0 {
+		s.recordAudit(reqID, requester.NodeID, "", sha1Norm, "failed", hexpoolproto.ErrCodeNoOnlineHolder, time.Since(startTime))
+		c.JSON(http.StatusOK, hexpoolproto.ChallengeResponse{
+			RequestID: reqID,
+			OK:        false,
+			ErrorCode: hexpoolproto.ErrCodeNoOnlineHolder,
+			ErrorMsg:  "no online holders available",
+			ED2K:      ed2kFallback,
+		})
+		return
+	}
+
+	// Rank: WS online first -> lower fail_count -> LRU (oldest last_assist_at).
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].wsOnline != candidates[j].wsOnline {
+			return candidates[i].wsOnline
+		}
+		if candidates[i].holder.FailCount != candidates[j].holder.FailCount {
+			return candidates[i].holder.FailCount < candidates[j].holder.FailCount
+		}
+		ti := time.Time{}
+		if candidates[i].holder.LastAssistAt != nil {
+			ti = *candidates[i].holder.LastAssistAt
+		}
+		tj := time.Time{}
+		if candidates[j].holder.LastAssistAt != nil {
+			tj = *candidates[j].holder.LastAssistAt
+		}
+		return ti.Before(tj)
+	})
+
+	overallCtx, overallCancel := context.WithTimeout(c.Request.Context(), s.totalChallengeTime)
+	defer overallCancel()
+
+	lastErrCode := hexpoolproto.ErrCodeChallengeTimeout
+	lastErrMsg := "all candidate holders failed or timed out"
+
+	for idx, cand := range candidates {
+		if overallCtx.Err() != nil {
+			lastErrCode = hexpoolproto.ErrCodeChallengeTimeout
+			break
+		}
+		attemptReqID := fmt.Sprintf("%s_%d", reqID, idx)
+		attemptCtx, attemptCancel := context.WithTimeout(overallCtx, s.perHolderTimeout)
+		deadlineUnix := time.Now().Add(s.perHolderTimeout).Unix()
+
+		var resp hexpoolproto.ChallengeResponse
+		var callErr error
+		if cand.wsOnline {
+			wsResp, err := s.hub.sendChallenge(attemptCtx, cand.node.NodeID, hexpoolproto.WSMessage{
+				Type:         hexpoolproto.WSTypeChallengeReq,
+				RequestID:    attemptReqID,
+				SHA1:         sha1Norm,
+				SignCheck:    strings.TrimSpace(req.SignCheck),
+				DeadlineUnix: deadlineUnix,
+			})
+			if err != nil {
+				callErr = err
+			} else {
+				resp = hexpoolproto.ChallengeResponse{
+					RequestID: wsResp.RequestID,
+					OK:        wsResp.OK,
+					SignVal:   wsResp.SignVal,
+					ErrorCode: wsResp.ErrorCode,
+					ErrorMsg:  wsResp.ErrorMsg,
+				}
+			}
+		} else if cand.hasHook {
+			resp, callErr = s.callWebhookChallenge(attemptCtx, cand.node, hexpoolproto.ChallengeRequest{
+				RequestID:    attemptReqID,
+				SHA1:         sha1Norm,
+				SignCheck:    strings.TrimSpace(req.SignCheck),
+				DeadlineUnix: deadlineUnix,
+			})
+		}
+		attemptCancel()
+
+		now := time.Now().UTC()
+		if callErr == nil && resp.OK {
+			if signVal, err := hexpoolproto.ValidateSHA1(resp.SignVal); err == nil {
+				_ = s.db.Model(&GatewayResourceHolder{}).Where("id = ?", cand.holder.ID).Updates(map[string]any{
+					"last_verified_at": &now,
+					"last_assist_at":   &now,
+					"fail_count":       0,
+				}).Error
+				_ = s.db.Model(&GatewayNode{}).Where("node_id = ?", cand.node.NodeID).
+					Update("assist_success_count", gorm.Expr("assist_success_count + 1")).Error
+				s.recordAudit(reqID, requester.NodeID, cand.node.NodeID, sha1Norm, "ok", "", time.Since(startTime))
+				c.JSON(http.StatusOK, hexpoolproto.ChallengeResponse{
+					RequestID:       reqID,
+					OK:              true,
+					SignVal:         signVal,
+					HolderNodeAlias: cand.node.NodeName,
+				})
+				return
+			}
+			callErr = errors.New("holder returned invalid sign_val")
+		}
+
+		// Record failure & immediately prune stale holder if file missing / unshared.
+		errCode := strings.TrimSpace(resp.ErrorCode)
+		if callErr != nil {
+			if errors.Is(callErr, context.DeadlineExceeded) {
+				errCode = hexpoolproto.ErrCodeChallengeTimeout
+			} else if errCode == "" {
+				errCode = hexpoolproto.ErrCodeInternal
+			}
+			lastErrMsg = callErr.Error()
+		} else if resp.ErrorMsg != "" {
+			lastErrMsg = resp.ErrorMsg
+		}
+		if errCode != "" {
+			lastErrCode = errCode
+		}
+
+		if errCode == hexpoolproto.ErrCodeHolderFileMissing || errCode == hexpoolproto.ErrCodeNotShared {
+			_ = s.db.Delete(&GatewayResourceHolder{}, cand.holder.ID).Error
+		} else {
+			_ = s.db.Model(&GatewayResourceHolder{}).Where("id = ?", cand.holder.ID).Updates(map[string]any{
+				"last_assist_at": &now,
+				"fail_count":     gorm.Expr("fail_count + 1"),
+			}).Error
+		}
+		_ = s.db.Model(&GatewayNode{}).Where("node_id = ?", cand.node.NodeID).
+			Update("assist_fail_count", gorm.Expr("assist_fail_count + 1")).Error
+	}
+
+	s.recordAudit(reqID, requester.NodeID, "", sha1Norm, "failed", lastErrCode, time.Since(startTime))
+	c.JSON(http.StatusOK, hexpoolproto.ChallengeResponse{
+		RequestID: reqID,
+		OK:        false,
+		ErrorCode: lastErrCode,
+		ErrorMsg:  lastErrMsg,
+		ED2K:      ed2kFallback,
+	})
+}
+
+func (s *Server) callWebhookChallenge(ctx context.Context, node GatewayNode, req hexpoolproto.ChallengeRequest) (hexpoolproto.ChallengeResponse, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return hexpoolproto.ChallengeResponse{}, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, node.CallbackURL, bytes.NewReader(body))
+	if err != nil {
+		return hexpoolproto.ChallengeResponse{}, err
+	}
+	ts := time.Now().Unix()
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set(hexpoolproto.HeaderTimestamp, strconv.FormatInt(ts, 10))
+	httpReq.Header.Set(hexpoolproto.HeaderSignature, hexpoolproto.ComputeWebhookSignature(node.CallbackSecret, ts, body))
+
+	httpResp, err := s.webhookClient.Do(httpReq)
+	if err != nil {
+		return hexpoolproto.ChallengeResponse{}, err
+	}
+	defer httpResp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64*1024))
+	var out hexpoolproto.ChallengeResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return hexpoolproto.ChallengeResponse{}, fmt.Errorf("decode webhook response (status %d): %w", httpResp.StatusCode, err)
+	}
+	return out, nil
+}
+
+func (s *Server) recordAudit(reqID, requesterID, holderID, sha1, status, errCode string, dur time.Duration) {
+	_ = s.db.Create(&GatewayChallengeAudit{
+		RequestID:       reqID,
+		RequesterNodeID: requesterID,
+		HolderNodeID:    holderID,
+		SHA1:            sha1,
+		Status:          status,
+		ErrorCode:       errCode,
+		LatencyMs:       dur.Milliseconds(),
+	}).Error
+}
+
+// ---- Admin API Handlers ----
+
+func (s *Server) handleAdminOverview(c *gin.Context) {
+	var pendingNodes, approvedNodes, totalRes, totalHolders int64
+	s.db.Model(&GatewayNode{}).Where("status = ?", hexpoolproto.NodeStatusPending).Count(&pendingNodes)
+	s.db.Model(&GatewayNode{}).Where("status = ?", hexpoolproto.NodeStatusApproved).Count(&approvedNodes)
+	s.db.Model(&GatewayResource{}).Count(&totalRes)
+	s.db.Model(&GatewayResourceHolder{}).Count(&totalHolders)
+	c.JSON(http.StatusOK, gin.H{
+		"pending_nodes":   pendingNodes,
+		"approved_nodes":  approvedNodes,
+		"online_nodes":    s.hub.onlineCount(),
+		"total_resources": totalRes,
+		"total_holders":   totalHolders,
+	})
+}
+
+func (s *Server) handleAdminListNodes(c *gin.Context) {
+	var nodes []GatewayNode
+	_ = s.db.Order("created_at DESC").Find(&nodes).Error
+	online := s.hub.onlineNodeIDs()
+	type nodeView struct {
+		GatewayNode
+		Online bool `json:"online"`
+	}
+	items := make([]nodeView, 0, len(nodes))
+	for _, n := range nodes {
+		items = append(items, nodeView{GatewayNode: n, Online: online[n.NodeID]})
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items})
+}
+
+func (s *Server) handleAdminApproveNode(c *gin.Context) {
+	nodeID := strings.TrimSpace(c.Param("node_id"))
+	var node GatewayNode
+	if err := s.db.Where("node_id = ?", nodeID).First(&node).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "node not found"})
+		return
+	}
+	token := "hpt_" + randomHexToken(24)
+	updates := map[string]any{
+		"status":               hexpoolproto.NodeStatusApproved,
+		"node_token_hash":      hashSecret(token),
+		"claimable_node_token": token,
+	}
+	if err := s.db.Model(&GatewayNode{}).Where("id = ?", node.ID).Updates(updates).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"node_id": node.NodeID, "status": hexpoolproto.NodeStatusApproved})
+}
+
+func (s *Server) handleAdminRejectNode(c *gin.Context) {
+	nodeID := strings.TrimSpace(c.Param("node_id"))
+	res := s.db.Model(&GatewayNode{}).Where("node_id = ?", nodeID).Updates(map[string]any{
+		"status":               hexpoolproto.NodeStatusRejected,
+		"claimable_node_token": "",
+	})
+	if res.RowsAffected == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "node not found"})
+		return
+	}
+	s.hub.disconnect(nodeID)
+	c.JSON(http.StatusOK, gin.H{"node_id": nodeID, "status": hexpoolproto.NodeStatusRejected})
+}
+
+func (s *Server) handleAdminRevokeNode(c *gin.Context) {
+	nodeID := strings.TrimSpace(c.Param("node_id"))
+	res := s.db.Model(&GatewayNode{}).Where("node_id = ?", nodeID).Updates(map[string]any{
+		"status":               hexpoolproto.NodeStatusRevoked,
+		"claimable_node_token": "",
+	})
+	if res.RowsAffected == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "node not found"})
+		return
+	}
+	s.hub.disconnect(nodeID)
+	c.JSON(http.StatusOK, gin.H{"node_id": nodeID, "status": hexpoolproto.NodeStatusRevoked})
+}
+
+func (s *Server) handleAdminEnableNode(c *gin.Context) {
+	nodeID := strings.TrimSpace(c.Param("node_id"))
+	var node GatewayNode
+	if err := s.db.Where("node_id = ?", nodeID).First(&node).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "node not found"})
+		return
+	}
+	updates := map[string]any{"status": hexpoolproto.NodeStatusApproved}
+	if node.NodeTokenHash == "" {
+		token := "hpt_" + randomHexToken(24)
+		updates["node_token_hash"] = hashSecret(token)
+		updates["claimable_node_token"] = token
+	}
+	_ = s.db.Model(&GatewayNode{}).Where("id = ?", node.ID).Updates(updates).Error
+	c.JSON(http.StatusOK, gin.H{"node_id": node.NodeID, "status": hexpoolproto.NodeStatusApproved})
+}
+
+func (s *Server) handleAdminListInvites(c *gin.Context) {
+	var invites []GatewayInviteCode
+	_ = s.db.Order("created_at DESC").Find(&invites).Error
+	c.JSON(http.StatusOK, gin.H{"items": invites})
+}
+
+func (s *Server) handleAdminCreateInvite(c *gin.Context) {
+	var req struct {
+		Note     string `json:"note"`
+		MaxUses  int    `json:"max_uses"`
+		TTLHours int    `json:"ttl_hours"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	if req.MaxUses <= 0 {
+		req.MaxUses = 1
+	}
+	var expiresAt *time.Time
+	if req.TTLHours > 0 {
+		t := time.Now().UTC().Add(time.Duration(req.TTLHours) * time.Hour)
+		expiresAt = &t
+	}
+	inv := &GatewayInviteCode{
+		Code:      "HP-" + strings.ToUpper(randomHexToken(6)),
+		Note:      strings.TrimSpace(req.Note),
+		MaxUses:   req.MaxUses,
+		ExpiresAt: expiresAt,
+	}
+	if err := s.db.Create(inv).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, inv)
+}
+
+func (s *Server) handleAdminRevokeInvite(c *gin.Context) {
+	code := strings.TrimSpace(c.Param("code"))
+	res := s.db.Model(&GatewayInviteCode{}).Where("code = ?", code).Update("revoked", true)
+	if res.RowsAffected == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "invite code not found"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": code, "revoked": true})
+}
+
+func (s *Server) handleAdminListAudits(c *gin.Context) {
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var audits []GatewayChallengeAudit
+	_ = s.db.Order("created_at DESC").Limit(limit).Find(&audits).Error
+	c.JSON(http.StatusOK, gin.H{"items": audits})
+}

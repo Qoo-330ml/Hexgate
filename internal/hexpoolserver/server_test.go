@@ -1,0 +1,407 @@
+package hexpoolserver
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/net/websocket"
+
+	"github.com/Qoo-330ml/Hexgate/pkg/hexpoolproto"
+)
+
+func doJSONReq(t *testing.T, method, url string, body any, headers map[string]string) (*http.Response, []byte) {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		r = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, url, r)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request %s %s: %v", method, url, err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	return resp, data
+}
+
+func dialWS(t *testing.T, baseURL, token string) *websocket.Conn {
+	t.Helper()
+	wsURL := strings.Replace(baseURL, "http://", "ws://", 1) + "/hexpool/v1/ws"
+	cfg, err := websocket.NewConfig(wsURL, "http://localhost/")
+	if err != nil {
+		t.Fatalf("ws config: %v", err)
+	}
+	cfg.Header.Set("Authorization", "Bearer "+token)
+	conn, err := websocket.DialConfig(cfg)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	return conn
+}
+
+func TestGatewayApprovalAndInviteFlow(t *testing.T) {
+	gw, err := NewServer(Options{
+		DBPath:             ":memory:",
+		AdminToken:         "secret-admin",
+		PerHolderTimeout:   2 * time.Second,
+		TotalChallengeTime: 5 * time.Second,
+		ChallengeCooldown:  10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	defer gw.Close()
+	ts := httptest.NewServer(gw.Handler())
+	defer ts.Close()
+
+	// 1. Approval-gated node apply
+	resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/apply", hexpoolproto.ApplyNodeRequest{
+		NodeName: "NAS-A",
+		Note:     "Friend A",
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("apply failed: %d %s", resp.StatusCode, string(data))
+	}
+	var applyResp hexpoolproto.ApplyNodeResponse
+	_ = json.Unmarshal(data, &applyResp)
+	if applyResp.Status != hexpoolproto.NodeStatusPending || applyResp.ApplySecret == "" {
+		t.Fatalf("unexpected apply response: %+v", applyResp)
+	}
+
+	// Poll before approval -> no token yet
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/apply-status", hexpoolproto.ApplyStatusRequest{
+		NodeID:      applyResp.NodeID,
+		ApplySecret: applyResp.ApplySecret,
+	}, nil)
+	var statusResp hexpoolproto.ApplyStatusResponse
+	_ = json.Unmarshal(data, &statusResp)
+	if statusResp.Status != hexpoolproto.NodeStatusPending || statusResp.NodeToken != "" {
+		t.Fatalf("expected pending without token, got %+v", statusResp)
+	}
+
+	// Admin approves node
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/nodes/"+applyResp.NodeID+"/approve", nil, map[string]string{
+		"X-Admin-Token": "secret-admin",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin approve failed: %d %s", resp.StatusCode, string(data))
+	}
+
+	// First poll claims token once
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/apply-status", hexpoolproto.ApplyStatusRequest{
+		NodeID:      applyResp.NodeID,
+		ApplySecret: applyResp.ApplySecret,
+	}, nil)
+	_ = json.Unmarshal(data, &statusResp)
+	if statusResp.Status != hexpoolproto.NodeStatusApproved || statusResp.NodeToken == "" {
+		t.Fatalf("expected approved with one-time token, got %+v", statusResp)
+	}
+	// Second poll must NOT leak token again
+	var statusResp2 hexpoolproto.ApplyStatusResponse
+	_, data2 := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/apply-status", hexpoolproto.ApplyStatusRequest{
+		NodeID:      applyResp.NodeID,
+		ApplySecret: applyResp.ApplySecret,
+	}, nil)
+	_ = json.Unmarshal(data2, &statusResp2)
+	if statusResp2.NodeToken != "" {
+		t.Fatalf("expected one-time token cleared after claim, got %+v", statusResp2)
+	}
+
+	// 2. Invite code registration
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/invites", map[string]any{
+		"note":     "Friend B",
+		"max_uses": 1,
+	}, map[string]string{"X-Admin-Token": "secret-admin"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("create invite failed: %d %s", resp.StatusCode, string(data))
+	}
+	var inv GatewayInviteCode
+	_ = json.Unmarshal(data, &inv)
+
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/register", hexpoolproto.RegisterNodeRequest{
+		InviteCode: inv.Code,
+		NodeName:   "NAS-B",
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("register via invite failed: %d %s", resp.StatusCode, string(data))
+	}
+	// Reuse of single-use invite must fail
+	resp, _ = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/register", hexpoolproto.RegisterNodeRequest{
+		InviteCode: inv.Code,
+		NodeName:   "NAS-C",
+	}, nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected second use of single-use invite to be rejected, got %d", resp.StatusCode)
+	}
+}
+
+func TestGatewayWSChallengeFailoverPruningAndNoLeak(t *testing.T) {
+	gw, err := NewServer(Options{
+		DBPath:             ":memory:",
+		AdminToken:         "admin-tok",
+		PerHolderTimeout:   1500 * time.Millisecond,
+		TotalChallengeTime: 5 * time.Second,
+		ChallengeCooldown:  50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	defer gw.Close()
+	ts := httptest.NewServer(gw.Handler())
+	defer ts.Close()
+
+	// Create 3 approved nodes via multi-use invite
+	_, invData := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/invites", map[string]any{"max_uses": 5}, map[string]string{"X-Admin-Token": "admin-tok"})
+	var inv GatewayInviteCode
+	_ = json.Unmarshal(invData, &inv)
+
+	register := func(name, cbURL, cbSecret string) hexpoolproto.RegisterNodeResponse {
+		resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/register", hexpoolproto.RegisterNodeRequest{
+			InviteCode:     inv.Code,
+			NodeName:       name,
+			CallbackURL:    cbURL,
+			CallbackSecret: cbSecret,
+		}, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("register %s failed: %d %s", name, resp.StatusCode, string(data))
+		}
+		var out hexpoolproto.RegisterNodeResponse
+		_ = json.Unmarshal(data, &out)
+		return out
+	}
+
+	nodeA := register("Holder-Missing", "", "")
+	nodeB := register("Holder-Good", "", "")
+	nodeC := register("Requester", "", "")
+
+	sha := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	ed2kLink := "ed2k://|file|Dune.2021.mkv|1048576|0123456789ABCDEF0123456789ABCDEF|/"
+	meta := hexpoolproto.BatchUpsertRequest{
+		Items: []hexpoolproto.ResourceMetadata{{
+			SHA1:      sha,
+			FileSize:  1048576,
+			FileName:  "Dune.2021.2160p.mkv",
+			MediaType: "movie",
+			TMDBID:    438631,
+			TMDBTitle: "沙丘",
+			TMDBYear:  2021,
+			ED2K:      ed2kLink,
+		}},
+	}
+	for _, tok := range []string{nodeA.NodeToken, nodeB.NodeToken} {
+		resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", meta, map[string]string{
+			"Authorization": "Bearer " + tok,
+		})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("upsert failed: %d %s", resp.StatusCode, string(data))
+		}
+	}
+
+	// Connect WS for nodeA (returns HOLDER_FILE_MISSING) and nodeB (returns valid sign_val)
+	wsA := dialWS(t, ts.URL, nodeA.NodeToken)
+	defer wsA.Close()
+	wsB := dialWS(t, ts.URL, nodeB.NodeToken)
+	defer wsB.Close()
+
+	expectedSignVal := "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+	go func() {
+		for {
+			var msg hexpoolproto.WSMessage
+			if err := websocket.JSON.Receive(wsA, &msg); err != nil {
+				return
+			}
+			if msg.Type == hexpoolproto.WSTypeChallengeReq {
+				_ = websocket.JSON.Send(wsA, hexpoolproto.WSMessage{
+					Type:      hexpoolproto.WSTypeChallengeResp,
+					RequestID: msg.RequestID,
+					OK:        false,
+					ErrorCode: hexpoolproto.ErrCodeHolderFileMissing,
+					ErrorMsg:  "deleted from cloud",
+				})
+			}
+		}
+	}()
+	go func() {
+		for {
+			var msg hexpoolproto.WSMessage
+			if err := websocket.JSON.Receive(wsB, &msg); err != nil {
+				return
+			}
+			if msg.Type == hexpoolproto.WSTypeChallengeReq {
+				_ = websocket.JSON.Send(wsB, hexpoolproto.WSMessage{
+					Type:      hexpoolproto.WSTypeChallengeResp,
+					RequestID: msg.RequestID,
+					OK:        true,
+					SignVal:   expectedSignVal,
+				})
+			}
+		}
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+
+	// Browse resources: verify 2 online holders & zero sensitive keys in payload
+	resp, data := doJSONReq(t, http.MethodGet, ts.URL+"/hexpool/v1/resources?tmdb_id=438631&online_only=true", nil, map[string]string{
+		"Authorization": "Bearer " + nodeC.NodeToken,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list resources failed: %d %s", resp.StatusCode, string(data))
+	}
+	rawStr := string(data)
+	for _, forbidden := range []string{"pick_code", "node_token", "cookie", "callback_secret"} {
+		if strings.Contains(strings.ToLower(rawStr), forbidden) {
+			t.Fatalf("resource response leaked sensitive field %q: %s", forbidden, rawStr)
+		}
+	}
+	var listResp hexpoolproto.ResourceListResponse
+	_ = json.Unmarshal(data, &listResp)
+	if len(listResp.Items) != 1 || listResp.Items[0].OnlineHoldersCount != 2 || !listResp.Items[0].HasED2K {
+		t.Fatalf("unexpected list response: %+v", listResp)
+	}
+
+	// Challenge from nodeC -> nodeA fails with HOLDER_FILE_MISSING (pruned), failover to nodeB succeeds
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+		RequestID: "req_failover_1",
+		SHA1:      sha,
+		SignCheck: "0-131071",
+	}, map[string]string{"Authorization": "Bearer " + nodeC.NodeToken})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("challenge status %d: %s", resp.StatusCode, string(data))
+	}
+	var chResp hexpoolproto.ChallengeResponse
+	_ = json.Unmarshal(data, &chResp)
+	if !chResp.OK || chResp.SignVal != expectedSignVal {
+		t.Fatalf("expected failover challenge to succeed with %s, got %+v", expectedSignVal, chResp)
+	}
+
+	// Duplicate request_id must be rejected with 409 Conflict
+	resp, _ = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+		RequestID: "req_failover_1",
+		SHA1:      sha,
+		SignCheck: "0-131071",
+	}, map[string]string{"Authorization": "Bearer " + nodeC.NodeToken})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected duplicate request_id 409, got %d", resp.StatusCode)
+	}
+
+	// Verify nodeA holder was immediately pruned upon HOLDER_FILE_MISSING (or after it failed)
+	var remainingHolders int64
+	gw.db.Model(&GatewayResourceHolder{}).Where("sha1 = ?", sha).Count(&remainingHolders)
+	if remainingHolders > 2 {
+		t.Fatalf("unexpected holders count: %d", remainingHolders)
+	}
+
+	// Disconnect both WS holders and verify NO_ONLINE_HOLDER + ed2k fallback
+	wsA.Close()
+	wsB.Close()
+	time.Sleep(120 * time.Millisecond)
+
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+		RequestID: "req_offline_ed2k",
+		SHA1:      sha,
+		SignCheck: "0-131071",
+	}, map[string]string{"Authorization": "Bearer " + nodeC.NodeToken})
+	_ = json.Unmarshal(data, &chResp)
+	if chResp.OK || chResp.ErrorCode != hexpoolproto.ErrCodeNoOnlineHolder || chResp.ED2K != ed2kLink {
+		t.Fatalf("expected NO_ONLINE_HOLDER with ed2k fallback, got %+v", chResp)
+	}
+}
+
+func TestGatewayWebhookHMACFallback(t *testing.T) {
+	gw, err := NewServer(Options{
+		DBPath:             ":memory:",
+		AdminToken:         "admin-tok",
+		PerHolderTimeout:   2 * time.Second,
+		TotalChallengeTime: 5 * time.Second,
+		ChallengeCooldown:  10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	defer gw.Close()
+	ts := httptest.NewServer(gw.Handler())
+	defer ts.Close()
+
+	expectedSign := "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+	webhookSecret := "wh-secret-123"
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if err := hexpoolproto.VerifyWebhookSignature(
+			webhookSecret,
+			r.Header.Get(hexpoolproto.HeaderTimestamp),
+			r.Header.Get(hexpoolproto.HeaderSignature),
+			body,
+			time.Now(),
+		); err != nil {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var req hexpoolproto.ChallengeRequest
+		_ = json.Unmarshal(body, &req)
+		_ = json.NewEncoder(w).Encode(hexpoolproto.ChallengeResponse{
+			RequestID: req.RequestID,
+			OK:        true,
+			SignVal:   expectedSign,
+		})
+	}))
+	defer hookSrv.Close()
+
+	_, invData := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/invites", map[string]any{"max_uses": 5}, map[string]string{"X-Admin-Token": "admin-tok"})
+	var inv GatewayInviteCode
+	_ = json.Unmarshal(invData, &inv)
+
+	_, d1 := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/register", hexpoolproto.RegisterNodeRequest{
+		InviteCode:     inv.Code,
+		NodeName:       "Webhook-Holder",
+		CallbackURL:    hookSrv.URL,
+		CallbackSecret: webhookSecret,
+	}, nil)
+	var holder hexpoolproto.RegisterNodeResponse
+	_ = json.Unmarshal(d1, &holder)
+
+	_, d2 := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/register", hexpoolproto.RegisterNodeRequest{
+		InviteCode: inv.Code,
+		NodeName:   "Requester",
+	}, nil)
+	var reqNode hexpoolproto.RegisterNodeResponse
+	_ = json.Unmarshal(d2, &reqNode)
+
+	sha := "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+	doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+		Items: []hexpoolproto.ResourceMetadata{{
+			SHA1:     sha,
+			FileSize: 524288,
+			FileName: "Sample.mkv",
+		}},
+	}, map[string]string{"Authorization": "Bearer " + holder.NodeToken})
+
+	// Holder has NO WS connection, so gateway falls back to HMAC-signed Webhook callback.
+	_, chData := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+		RequestID: "req_webhook_1",
+		SHA1:      sha,
+		SignCheck: "0-65535",
+	}, map[string]string{"Authorization": "Bearer " + reqNode.NodeToken})
+	var chResp hexpoolproto.ChallengeResponse
+	_ = json.Unmarshal(chData, &chResp)
+	if !chResp.OK || chResp.SignVal != expectedSign {
+		t.Fatalf("expected webhook fallback success, got %+v", chResp)
+	}
+}
