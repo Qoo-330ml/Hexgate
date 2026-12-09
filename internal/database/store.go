@@ -2,6 +2,8 @@ package database
 
 import (
 	"fmt"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +38,8 @@ type Store struct {
 	logger               *zap.SugaredLogger
 	debug115Mode         atomic.Bool
 	systemLogHook        func(level, category, message string, metadata any)
+	systemLogDedupeMu    sync.Mutex
+	systemLogLastSeen    map[string]time.Time
 }
 
 func (s *Store) SetDebug115Mode(enabled bool) {
@@ -155,13 +159,78 @@ func (s *Store) SaveFiles(files []File) error {
 	return s.Files.BatchCreate(s.DB, files)
 }
 
+const systemLogDedupeWindow = 2 * time.Second
+
+func normalizeSystemLogLevel(level string) string {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "warning", "warn":
+		return "warn"
+	case "error", "err":
+		return "error"
+	case "success", "ok":
+		return "success"
+	case "debug":
+		return "debug"
+	default:
+		return "info"
+	}
+}
+
+func normalizeSystemLogMessage(message string) string {
+	message = strings.ReplaceAll(message, "\r\n", "\n")
+	message = strings.ReplaceAll(message, "\r", "\n")
+	return strings.TrimSpace(message)
+}
+
+func (s *Store) shouldSkipDuplicateSystemLog(level, category, message string, hasMeta bool) bool {
+	if hasMeta {
+		return false
+	}
+	now := time.Now()
+	key := level + "\x00" + category + "\x00" + message
+
+	s.systemLogDedupeMu.Lock()
+	defer s.systemLogDedupeMu.Unlock()
+
+	if s.systemLogLastSeen == nil {
+		s.systemLogLastSeen = make(map[string]time.Time, 32)
+	}
+	if prev, ok := s.systemLogLastSeen[key]; ok && now.Sub(prev) < systemLogDedupeWindow {
+		return true
+	}
+	s.systemLogLastSeen[key] = now
+	if len(s.systemLogLastSeen) > 256 {
+		cutoff := now.Add(-systemLogDedupeWindow * 2)
+		for k, ts := range s.systemLogLastSeen {
+			if ts.Before(cutoff) {
+				delete(s.systemLogLastSeen, k)
+			}
+		}
+	}
+	return false
+}
+
 func (s *Store) LogSystem(level, category, message string, metadata ...any) {
 	if s.DB == nil {
 		return
 	}
+	level = normalizeSystemLogLevel(level)
+	category = strings.ToLower(strings.TrimSpace(category))
+	if category == "" {
+		category = "system"
+	}
+	message = normalizeSystemLogMessage(message)
+	if message == "" {
+		return
+	}
 	var meta any
-	if len(metadata) > 0 {
+	hasMeta := false
+	if len(metadata) > 0 && metadata[0] != nil {
 		meta = metadata[0]
+		hasMeta = true
+	}
+	if s.shouldSkipDuplicateSystemLog(level, category, message, hasMeta) {
+		return
 	}
 	if err := s.SystemLogs.Create(s.DB, level, category, message, meta); err != nil {
 		if s.logger != nil {

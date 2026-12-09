@@ -57,9 +57,22 @@ var (
 )
 
 func Run(opts Options) {
-	rawLogger, _ := zap.NewProduction()
+	rawLogger, cleanupLogger, err := newServerLogger(serverLoggerOptionsFromEnv())
+	if err != nil {
+		// 日志文件不可写时退回纯标准输出，不阻塞服务启动
+		fallbackOpts := serverLoggerOptionsFromEnv()
+		fallbackOpts.FilePath = ""
+		rawLogger, cleanupLogger, _ = newServerLogger(fallbackOpts)
+		if rawLogger != nil {
+			rawLogger.Sugar().Warnf("初始化日志文件失败，已退回标准输出: %v", err)
+		}
+	}
+	if rawLogger == nil {
+		rawLogger = zap.NewExample()
+		cleanupLogger = func() { _ = rawLogger.Sync() }
+	}
 	logger = rawLogger.Sugar()
-	defer logger.Sync()
+	defer cleanupLogger()
 
 	logger.Infof("Hexgate v%s (build: %s, commit: %s)", opts.Version, opts.BuildTime, opts.CommitHash)
 
@@ -75,7 +88,6 @@ func Run(opts Options) {
 		jwtSecret = []byte(s)
 	}
 
-	var err error
 	config, err = gcfg.Load(configPath)
 	if err != nil {
 		logger.Fatalf("加载配置失败: %v", err)

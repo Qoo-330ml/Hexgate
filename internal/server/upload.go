@@ -74,7 +74,7 @@ func runUploadTask(c *gin.Context) {
 		return
 	}
 
-	store.LogSystem("info", "server", fmt.Sprintf("上传任务 #%d 已启动", index))
+	store.LogSystem("info", "upload", fmt.Sprintf("上传任务 #%d 已启动", index))
 	c.JSON(http.StatusOK, gin.H{"message": "任务已启动"})
 }
 

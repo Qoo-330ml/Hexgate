@@ -48,8 +48,9 @@ else
 fi
 
 echo "🌐 启动管理后台 API 服务 (端口 2084)..."
-# nohup 防止 Debian dash 在 exec 时发送 SIGHUP 杀死后台进程
-nohup /usr/local/bin/hexgate-server >> /data/log/server.log 2>> /data/log/server.log &
+# nohup 防止 Debian dash 在 exec 时发送 SIGHUP 杀死后台进程；
+# 通过 HEXGATE_LOG_FILE 让 hexgate-server 同时写入容器 stdout（docker logs 可见）和带自动轮转的 server.log。
+HEXGATE_LOG_FILE="${HEXGATE_LOG_FILE:-${LOG_DIR}/server.log}" nohup /usr/local/bin/hexgate-server &
 sleep 2
 
 echo ""

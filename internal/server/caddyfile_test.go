@@ -37,6 +37,11 @@ func TestEnsureCaddyfileWritesCaddyRuntimeLog(t *testing.T) {
 	if !strings.Contains(content, "output file "+logDir+"/access.log") {
 		t.Fatalf("expected access log output, got:\n%s", content)
 	}
+	for _, want := range []string{"roll_size 20mb", "roll_keep 5", "format console", "time_format wall", "time_local"} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("expected readable rolling caddy log directive %q, got:\n%s", want, content)
+		}
+	}
 	if strings.Contains(content, "coplay_copy_allowed") {
 		t.Fatalf("did not expect legacy coplay_copy_allowed directive, got:\n%s", content)
 	}

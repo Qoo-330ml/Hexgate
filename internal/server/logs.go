@@ -1,7 +1,9 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +31,9 @@ const (
 	defaultLogSearchWindowDays = 7
 	maxLogSearchWindowDays     = 30
 
+	defaultLogExportLimit = 2000
+	maxLogExportLimit     = 5000
+
 	// logPageOrder 是分页列表的统一排序：created_at DESC 为主序，id DESC 作为
 	// tie-break。只有 (created_at, id) 构成全序，深分页的锚点边界才稳定（同一时刻
 	// 写入的多条日志不会跨页重复或漏掉）。
@@ -40,6 +45,66 @@ const (
 	// created_at 相同的并列行（按 id 再排序）。
 	logBeforeAnchorCondition = "created_at <= ? AND (created_at < ? OR id <= ?)"
 )
+
+// logCategoryAliases 把历史上零散的细分子分类归一化到前端可见的规范分类。
+var logCategoryAliases = map[string]string{
+	"auth":         "system",
+	"config":       "system",
+	"server":       "system",
+	"profile":      "system",
+	"115open":      "115",
+	"emby-monitor": "playback",
+}
+
+// logCategoryGroups 是规范分类到数据库原始 category 集合的反向映射，
+// 使后端在 SQL 层即可完成合并分类筛选，避免前端拉 50 条再过滤导致漏数据或错页码。
+var logCategoryGroups = map[string][]string{
+	"system":   {"system", "server", "config", "auth", "profile"},
+	"115":      {"115", "115open"},
+	"playback": {"playback", "emby-monitor"},
+}
+
+func normalizeLogCategory(category string) string {
+	c := strings.ToLower(strings.TrimSpace(category))
+	if alias, ok := logCategoryAliases[c]; ok {
+		return alias
+	}
+	return c
+}
+
+// logCategoriesForFilter 解析 category 查询参数（支持规范父分类展开和逗号分隔多选）。
+func logCategoriesForFilter(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	seen := make(map[string]struct{}, 4)
+	out := make([]string, 0, 4)
+	add := func(cat string) {
+		if cat == "" {
+			return
+		}
+		if _, ok := seen[cat]; ok {
+			return
+		}
+		seen[cat] = struct{}{}
+		out = append(out, cat)
+	}
+	for _, token := range strings.Split(raw, ",") {
+		c := strings.ToLower(strings.TrimSpace(token))
+		if c == "" {
+			continue
+		}
+		if group, ok := logCategoryGroups[c]; ok {
+			for _, member := range group {
+				add(member)
+			}
+		} else {
+			add(c)
+		}
+	}
+	return out
+}
 
 // logListParams 是 GET /api/logs 的过滤条件（不含 limit/page 分页参数）。
 // Count、锚点定位、列表三个查询都由它构建，保证过滤条件完全一致——
@@ -67,8 +132,10 @@ func (p logListParams) filterQuery() *gorm.DB {
 	if levels := logLevelsForFilter(p.level); len(levels) > 0 {
 		tx = tx.Where("level IN ?", levels)
 	}
-	if p.category != "" {
-		tx = tx.Where("category = ?", p.category)
+	if categories := logCategoriesForFilter(p.category); len(categories) == 1 {
+		tx = tx.Where("category = ?", categories[0])
+	} else if len(categories) > 1 {
+		tx = tx.Where("category IN ?", categories)
 	} else {
 		tx = tx.Where(defaultLogVisibilityCondition)
 	}
@@ -103,6 +170,49 @@ func (p logListParams) listQuery() *gorm.DB {
 	return p.filterQuery().Order(logPageOrder)
 }
 
+func (p logListParams) countByLevel() (map[string]int64, error) {
+	// 统计当前分类 + 搜索条件下各级别的真实分布，忽略 level 筛选本身。
+	noLevel := p
+	noLevel.level = ""
+	noLevel.afterID = 0
+
+	type row struct {
+		Level string
+		Count int64
+	}
+	var rows []row
+	if err := noLevel.filterQuery().
+		Select("level, count(*) as count").
+		Group("level").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+
+	counts := map[string]int64{
+		"info":    0,
+		"success": 0,
+		"warn":    0,
+		"error":   0,
+	}
+	for _, r := range rows {
+		lvl := strings.ToLower(strings.TrimSpace(r.Level))
+		if lvl == "warning" {
+			lvl = "warn"
+		}
+		counts[lvl] += r.Count
+	}
+	return counts, nil
+}
+
+type apiLogEntry struct {
+	ID       uint   `json:"id"`
+	Time     string `json:"time"`
+	Level    string `json:"level"`
+	Category string `json:"category"`
+	Message  string `json:"message"`
+	Metadata string `json:"metadata,omitempty"`
+}
+
 func getLogs(c *gin.Context) {
 	// now 只取一次：Count / 锚点定位 / 列表取数共用同一个搜索窗口下界。
 	params := logListParams{
@@ -119,6 +229,9 @@ func getLogs(c *gin.Context) {
 	if limit < 1 {
 		limit = 50
 	}
+	if limit > 500 {
+		limit = 500
+	}
 
 	pageStr := c.DefaultQuery("page", "1")
 	page, _ := strconv.Atoi(pageStr)
@@ -129,11 +242,15 @@ func getLogs(c *gin.Context) {
 
 	includeTotal := c.DefaultQuery("include_total", "true") != "false"
 	var total int64
+	var levelCounts map[string]int64
 	if includeTotal {
 		// 总数与列表复用同一份过滤条件（含搜索时间窗口）。
 		if err := params.filterQuery().Count(&total).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
+		}
+		if counts, err := params.countByLevel(); err == nil {
+			levelCounts = counts
 		}
 	}
 
@@ -161,22 +278,15 @@ func getLogs(c *gin.Context) {
 		truncated = true
 	}
 
-	type LogEntry struct {
-		ID       uint   `json:"id"`
-		Time     string `json:"time"`
-		Level    string `json:"level"`
-		Category string `json:"category"`
-		Message  string `json:"message"`
-	}
-
-	var result []LogEntry
+	result := make([]apiLogEntry, 0, len(entries))
 	for _, e := range entries {
-		result = append(result, LogEntry{
+		result = append(result, apiLogEntry{
 			ID:       e.ID,
 			Time:     e.CreatedAt.Format(time.RFC3339),
 			Level:    e.Level,
 			Category: e.Category,
 			Message:  e.Message,
+			Metadata: e.Metadata,
 		})
 	}
 
@@ -193,16 +303,96 @@ func getLogs(c *gin.Context) {
 		if int(total)%limit > 0 {
 			totalPages++
 		}
+		if totalPages < 1 {
+			totalPages = 1
+		}
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"entries":     result,
 		"total":       total,
 		"page":        page,
 		"total_pages": totalPages,
 		"latest_id":   latestID,
 		"truncated":   truncated,
-	})
+	}
+	if levelCounts != nil {
+		resp["level_counts"] = levelCounts
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+func exportLogs(c *gin.Context) {
+	params := logListParams{
+		level:      c.Query("level"),
+		category:   c.Query("category"),
+		search:     c.Query("search"),
+		searchDays: parseLogSearchWindowDays(c.Query("days")),
+		now:        time.Now(),
+	}
+
+	limit := defaultLogExportLimit
+	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	if limit > maxLogExportLimit {
+		limit = maxLogExportLimit
+	}
+
+	var entries []database.SystemLog
+	if err := params.listQuery().Limit(limit).Find(&entries).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	format := strings.ToLower(strings.TrimSpace(c.DefaultQuery("format", "text")))
+	stamp := params.now.Local().Format("20060102-150405")
+
+	if format == "json" {
+		result := make([]apiLogEntry, 0, len(entries))
+		for _, e := range entries {
+			result = append(result, apiLogEntry{
+				ID:       e.ID,
+				Time:     e.CreatedAt.Format(time.RFC3339),
+				Level:    e.Level,
+				Category: e.Category,
+				Message:  e.Message,
+				Metadata: e.Metadata,
+			})
+		}
+		c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="hexgate-logs-%s.json"`, stamp))
+		c.JSON(http.StatusOK, gin.H{
+			"exported_at": params.now.Format(time.RFC3339),
+			"count":       len(result),
+			"entries":     result,
+		})
+		return
+	}
+
+	var b strings.Builder
+	for _, e := range entries {
+		lvl := strings.ToUpper(strings.TrimSpace(e.Level))
+		if lvl == "WARNING" {
+			lvl = "WARN"
+		}
+		if lvl == "" {
+			lvl = "INFO"
+		}
+		cat := strings.TrimSpace(e.Category)
+		if cat == "" {
+			cat = "system"
+		}
+		fmt.Fprintf(&b, "%s  %-7s  [%-12s]  %s\n",
+			e.CreatedAt.Local().Format("2006-01-02 15:04:05"),
+			lvl,
+			cat,
+			e.Message,
+		)
+	}
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="hexgate-logs-%s.log"`, stamp))
+	c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(b.String()))
 }
 
 // logPageAnchor 是一页首行的定位锚点（与排序键 (created_at, id) 对应）。
@@ -287,23 +477,63 @@ func logSearchCutoff(days int, now time.Time) time.Time {
 }
 
 func logLevelsForFilter(level string) []string {
-	if level == "warn" || level == "warning" {
-		return []string{"warn", "warning"}
-	}
+	level = strings.TrimSpace(level)
 	if level == "" {
 		return nil
 	}
-	return []string{level}
+	seen := make(map[string]struct{}, 4)
+	out := make([]string, 0, 4)
+	add := func(l string) {
+		if l == "" {
+			return
+		}
+		if _, ok := seen[l]; ok {
+			return
+		}
+		seen[l] = struct{}{}
+		out = append(out, l)
+	}
+	for _, token := range strings.Split(level, ",") {
+		t := strings.ToLower(strings.TrimSpace(token))
+		switch t {
+		case "":
+			continue
+		case "warn", "warning":
+			add("warn")
+			add("warning")
+		default:
+			add(t)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func getLogCategories(c *gin.Context) {
-	var categories []string
+	var rawCategories []string
 	store.DB.Model(&database.SystemLog{}).
 		Distinct("category").
 		Where("category != ''").
 		Where("category != ?", "playback_route").
 		Order("category ASC").
-		Pluck("category", &categories)
+		Pluck("category", &rawCategories)
+
+	seen := make(map[string]struct{}, len(rawCategories))
+	categories := make([]string, 0, len(rawCategories))
+	for _, cat := range rawCategories {
+		normalized := normalizeLogCategory(cat)
+		if normalized == "" || normalized == "playback_route" {
+			continue
+		}
+		if _, ok := seen[normalized]; ok {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		categories = append(categories, normalized)
+	}
+	sort.Strings(categories)
 
 	c.JSON(http.StatusOK, gin.H{"categories": categories})
 }

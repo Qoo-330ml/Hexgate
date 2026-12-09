@@ -2,9 +2,11 @@ package database
 
 import (
 	"fmt"
+	stdlog "log"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -84,12 +86,11 @@ func openDB(cfg Config) (*gorm.DB, error) {
 		return nil, fmt.Errorf("create db directory failed: %w", err)
 	}
 
-	gormLogger := logger.Default
+	gormLogLevel := logger.Warn
 	if cfg.Debug {
-		gormLogger = logger.Default.LogMode(logger.Info)
-	} else {
-		gormLogger = logger.Default.LogMode(logger.Warn)
+		gormLogLevel = logger.Info
 	}
+	gormLogger := newCleanGORMLogger(gormLogLevel)
 
 	db, err := gorm.Open(getSQLiteDialector(buildSQLiteDSN(cfg.DBPath)), &gorm.Config{
 		Logger: gormLogger,
@@ -137,5 +138,18 @@ func SetLogger(l *zap.Logger) {
 	if globalDB == nil {
 		return
 	}
-	globalDB.Logger = logger.Default.LogMode(logger.Warn)
+	globalDB.Logger = newCleanGORMLogger(logger.Warn)
+}
+
+func newCleanGORMLogger(level logger.LogLevel) logger.Interface {
+	return logger.New(
+		stdlog.New(os.Stdout, "[db] ", stdlog.Ldate|stdlog.Ltime),
+		logger.Config{
+			SlowThreshold:             500 * time.Millisecond,
+			LogLevel:                  level,
+			IgnoreRecordNotFoundError: true,
+			ParameterizedQueries:      false,
+			Colorful:                  false,
+		},
+	)
 }

@@ -41,15 +41,17 @@ type testLogEntry struct {
 	Level    string `json:"level"`
 	Category string `json:"category"`
 	Message  string `json:"message"`
+	Metadata string `json:"metadata,omitempty"`
 }
 
 type testLogsResponse struct {
-	Entries    []testLogEntry `json:"entries"`
-	Total      int64          `json:"total"`
-	Page       int            `json:"page"`
-	TotalPages int            `json:"total_pages"`
-	LatestID   uint           `json:"latest_id"`
-	Truncated  bool           `json:"truncated"`
+	Entries     []testLogEntry   `json:"entries"`
+	Total       int64            `json:"total"`
+	Page        int              `json:"page"`
+	TotalPages  int              `json:"total_pages"`
+	LatestID    uint             `json:"latest_id"`
+	Truncated   bool             `json:"truncated"`
+	LevelCounts map[string]int64 `json:"level_counts"`
 }
 
 func setupLogsTestDB(t *testing.T) *gorm.DB {
@@ -751,6 +753,11 @@ func TestLogListQueryPlansHitIndexes(t *testing.T) {
 			index: "idx_system_logs_category_created",
 		},
 		{
+			name:  "merged category group",
+			query: logListParams{category: "115", now: queryNow}.listQuery().Limit(50),
+			index: "idx_system_logs_category",
+		},
+		{
 			name:  "level",
 			query: logListParams{level: "error", now: queryNow}.listQuery().Limit(50),
 			index: "idx_system_logs_level_created",
@@ -870,5 +877,148 @@ func TestLogSearchWindowUsesSingleCutoffAcrossQueries(t *testing.T) {
 	}
 	if seen[tooOld.ID] {
 		t.Fatalf("窗口外的行 id=%d 不该出现在结果里", tooOld.ID)
+	}
+}
+
+func TestGetLogsCategoryFilterExpandsCanonicalAliasesInSQL(t *testing.T) {
+	db := setupLogsTestDB(t)
+	seedLogs(t, db,
+		database.SystemLog{Category: "115", Level: "warn", Message: "cookie issue"},
+		database.SystemLog{Category: "115open", Level: "success", Message: "open oauth ok"},
+		database.SystemLog{Category: "server", Level: "info", Message: "server booted"},
+		database.SystemLog{Category: "auth", Level: "warn", Message: "login failed"},
+		database.SystemLog{Category: "profile", Level: "success", Message: "profile saved"},
+		database.SystemLog{Category: "emby-monitor", Level: "info", Message: "session start"},
+		database.SystemLog{Category: "playback", Level: "info", Message: "preheat"},
+		database.SystemLog{Category: "strm", Level: "info", Message: "strm ok"},
+	)
+
+	resp115 := performGetLogs(t, "category=115")
+	if resp115.Total != 2 || len(resp115.Entries) != 2 {
+		t.Fatalf("category=115 got total=%d len=%d, want 2/2 (%+v)", resp115.Total, len(resp115.Entries), resp115.Entries)
+	}
+
+	respSys := performGetLogs(t, "category=system")
+	if respSys.Total != 3 || len(respSys.Entries) != 3 {
+		t.Fatalf("category=system got total=%d len=%d, want 3/3 (%+v)", respSys.Total, len(respSys.Entries), respSys.Entries)
+	}
+
+	respPlay := performGetLogs(t, "category=playback")
+	if respPlay.Total != 2 || len(respPlay.Entries) != 2 {
+		t.Fatalf("category=playback got total=%d len=%d, want 2/2 (%+v)", respPlay.Total, len(respPlay.Entries), respPlay.Entries)
+	}
+}
+
+func TestGetLogsMultiLevelAndGlobalLevelCounts(t *testing.T) {
+	db := setupLogsTestDB(t)
+	seedLogs(t, db,
+		database.SystemLog{Level: "info", Category: "strm", Message: "i1"},
+		database.SystemLog{Level: "success", Category: "strm", Message: "s1"},
+		database.SystemLog{Level: "warn", Category: "strm", Message: "w1"},
+		database.SystemLog{Level: "warning", Category: "strm", Message: "w2"},
+		database.SystemLog{Level: "error", Category: "strm", Message: "e1", Metadata: `{"code":500}`},
+	)
+
+	resp := performGetLogs(t, "level=warn,error")
+	if resp.Total != 3 || len(resp.Entries) != 3 {
+		t.Fatalf("level=warn,error got total=%d len=%d, want 3/3", resp.Total, len(resp.Entries))
+	}
+	if resp.Entries[0].Metadata != `{"code":500}` {
+		t.Fatalf("expected metadata returned on entry, got %q", resp.Entries[0].Metadata)
+	}
+	// level_counts must reflect all levels in the current category/search scope, ignoring level filter.
+	if resp.LevelCounts["info"] != 1 || resp.LevelCounts["success"] != 1 || resp.LevelCounts["warn"] != 2 || resp.LevelCounts["error"] != 1 {
+		t.Fatalf("unexpected level_counts = %+v", resp.LevelCounts)
+	}
+}
+
+func TestGetLogCategoriesNormalizesAliases(t *testing.T) {
+	db := setupLogsTestDB(t)
+	seedLogs(t, db,
+		database.SystemLog{Category: "server", Message: "a"},
+		database.SystemLog{Category: "auth", Message: "b"},
+		database.SystemLog{Category: "115open", Message: "c"},
+		database.SystemLog{Category: "playback_route", Message: "noise"},
+		database.SystemLog{Category: "organizer", Message: "d"},
+	)
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/api/logs/categories", getLogCategories)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/logs/categories", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Categories []string `json:"categories"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"115", "organizer", "system"}
+	if !reflect.DeepEqual(payload.Categories, want) {
+		t.Fatalf("categories = %v, want %v", payload.Categories, want)
+	}
+}
+
+func TestExportLogsTextAndJSON(t *testing.T) {
+	db := setupLogsTestDB(t)
+	seedLogs(t, db,
+		database.SystemLog{Level: "info", Category: "strm", Message: "strm ok"},
+		database.SystemLog{Level: "error", Category: "115", Message: "cookie expired"},
+	)
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/api/logs/export", exportLogs)
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/logs/export?level=error", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("text export status = %d", rec.Code)
+	}
+	if !strings.Contains(rec.Header().Get("Content-Disposition"), ".log") {
+		t.Fatalf("unexpected Content-Disposition: %q", rec.Header().Get("Content-Disposition"))
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "ERROR") || !strings.Contains(body, "cookie expired") || strings.Contains(body, "strm ok") {
+		t.Fatalf("unexpected exported text:\n%s", body)
+	}
+
+	recJSON := httptest.NewRecorder()
+	router.ServeHTTP(recJSON, httptest.NewRequest(http.MethodGet, "/api/logs/export?format=json", nil))
+	if recJSON.Code != http.StatusOK {
+		t.Fatalf("json export status = %d", recJSON.Code)
+	}
+	var exported struct {
+		Count   int            `json:"count"`
+		Entries []testLogEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(recJSON.Body.Bytes(), &exported); err != nil {
+		t.Fatalf("decode exported json failed: %v", err)
+	}
+	if exported.Count != 2 || len(exported.Entries) != 2 {
+		t.Fatalf("exported json count=%d len=%d, want 2", exported.Count, len(exported.Entries))
+	}
+}
+
+func TestStoreLogSystemNormalizesAndDeduplicates(t *testing.T) {
+	db := setupLogsTestDB(t)
+	store.LogSystem(" WARNING ", " 115 ", "  same error\r\n  ")
+	store.LogSystem("warn", "115", "same error")
+	store.LogSystem("", "", "   ") // empty message ignored
+	store.LogSystem("info", "115", "different message")
+
+	var rows []database.SystemLog
+	if err := db.Order("id ASC").Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 normalized/deduped rows, got %d: %+v", len(rows), rows)
+	}
+	if rows[0].Level != "warn" || rows[0].Category != "115" || rows[0].Message != "same error" {
+		t.Fatalf("unexpected first normalized row: %+v", rows[0])
 	}
 }

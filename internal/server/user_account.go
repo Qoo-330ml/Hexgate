@@ -177,7 +177,7 @@ func deleteEmbyUserLocal(c *gin.Context) {
 	}
 
 	if err := removePersonalGuestCookie(userID); err != nil {
-		store.LogSystem("warn", "user", fmt.Sprintf("删除 Hexgate 用户记录后清理访客绑定失败 | 用户=%s | %v", userID, err))
+		store.LogSystem("warn", "user", fmt.Sprintf("删除 Hexgate 用户记录后清理访客绑定失败 | 用户=%s | 错误=%v", userID, err))
 	}
 	store.LogSystem("info", "user", fmt.Sprintf("删除 Hexgate 用户记录 | 用户=%s", userID))
 	c.JSON(http.StatusOK, gin.H{"message": "Hexgate 用户记录已删除"})

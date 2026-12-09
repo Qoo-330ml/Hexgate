@@ -504,7 +504,7 @@ func bridgeCopyManagedFiles(c *gin.Context) {
 		return
 	}
 	if store != nil {
-		store.LogSystem("info", "file", fmt.Sprintf("文件管理跨来源复制完成 | %s -> %s | 成功=%d | 已存在=%d | 失败=%d", req.Source, req.Target, result.Downloaded+result.Uploaded, result.Existed, result.Failed))
+		store.LogSystem("info", "file", fmt.Sprintf("文件管理跨来源复制完成 | 方向=%s -> %s | 成功=%d | 已存在=%d | 失败=%d", req.Source, req.Target, result.Downloaded+result.Uploaded, result.Existed, result.Failed))
 	}
 	message := "跨来源复制完成"
 	if result.Failed > 0 {
@@ -1117,7 +1117,7 @@ func rapidTransferManagedFiles(c *gin.Context) {
 	}
 	targetDirs[basePath] = baseDir
 	if transferred, existed, err := tryChatBatchCopyRequest(c.Request.Context(), source, target, req, baseDir); err == nil {
-		store.LogSystem("info", "file", fmt.Sprintf("跨账号复制完成 | %s -> %s | 聊天批量转存=%d | 已存在=%d", sourceName, targetName, transferred, existed))
+		store.LogSystem("info", "file", fmt.Sprintf("跨账号复制完成 | 方向=%s -> %s | 聊天批量转存=%d | 已存在=%d", sourceName, targetName, transferred, existed))
 		c.JSON(http.StatusOK, gin.H{
 			"message":     fmt.Sprintf("跨账号复制完成：聊天批量转存 %d，已存在 %d", transferred, existed),
 			"transferred": transferred,
@@ -1185,7 +1185,7 @@ func rapidTransferManagedFiles(c *gin.Context) {
 			}
 		}
 	}
-	store.LogSystem("info", "file", fmt.Sprintf("跨账号复制完成 | %s -> %s | 秒传回退=%d | 已存在=%d | 失败=%d", sourceName, targetName, rapidTransferred, existed, len(failures)))
+	store.LogSystem("info", "file", fmt.Sprintf("跨账号复制完成 | 方向=%s -> %s | 秒传回退=%d | 已存在=%d | 失败=%d", sourceName, targetName, rapidTransferred, existed, len(failures)))
 	status := http.StatusOK
 	if transferred+existed == 0 {
 		status = http.StatusBadRequest

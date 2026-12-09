@@ -64,6 +64,7 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 
 	admin.GET("/logs", getLogs)
 	admin.GET("/logs/categories", getLogCategories)
+	admin.GET("/logs/export", exportLogs)
 	admin.POST("/logs/clear", clearLogs)
 
 	admin.GET("/accounts", getAccounts)

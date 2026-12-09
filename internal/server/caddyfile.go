@@ -44,16 +44,30 @@ func EnsureCaddyfile(opts CaddyfileOptions) error {
 {
 	admin :2019
 	log {
-		output file %s/caddy.log
-		format json
+		output file %s/caddy.log {
+			roll_size 20mb
+			roll_keep 5
+			roll_keep_for 168h
+		}
+		format console {
+			time_format wall
+			time_local
+		}
 		level INFO
 	}
 }
 
 :2083 {
 	log {
-		output file %s/access.log
-		format json
+		output file %s/access.log {
+			roll_size 20mb
+			roll_keep 5
+			roll_keep_for 168h
+		}
+		format console {
+			time_format wall
+			time_local
+		}
 	}
 	route {
 		route /emby/Users/ForgotPassword* {
@@ -119,8 +133,15 @@ func additionalEmbyCaddyfileBlocks(configPath, logDir string) string {
 # 附加 Emby: %s
 :%d {
 	log {
-		output file %s
-		format json
+		output file %s {
+			roll_size 20mb
+			roll_keep 5
+			roll_keep_for 168h
+		}
+		format console {
+			time_format wall
+			time_local
+		}
 	}
 	route {
 		route /emby/Users/ForgotPassword* {
