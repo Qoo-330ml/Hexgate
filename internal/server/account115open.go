@@ -1,9 +1,13 @@
 package server
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"html"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -11,6 +15,59 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 )
+
+var (
+	open115OAuthStateMu sync.Mutex
+	open115OAuthStates  = make(map[string]time.Time)
+
+	open115AccountLockMu sync.Mutex
+	open115AccountLocks  = make(map[string]*sync.Mutex)
+)
+
+func lockOpen115Account(key string) func() {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		key = "_default"
+	}
+	open115AccountLockMu.Lock()
+	mu, ok := open115AccountLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		open115AccountLocks[key] = mu
+	}
+	open115AccountLockMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+func issueOpen115OAuthState() string {
+	buf := make([]byte, 16)
+	_, _ = rand.Read(buf)
+	state := hex.EncodeToString(buf)
+	now := time.Now()
+	open115OAuthStateMu.Lock()
+	for k, exp := range open115OAuthStates {
+		if now.After(exp) {
+			delete(open115OAuthStates, k)
+		}
+	}
+	open115OAuthStates[state] = now.Add(15 * time.Minute)
+	open115OAuthStateMu.Unlock()
+	return state
+}
+
+func consumeOpen115OAuthState(state string) bool {
+	state = strings.TrimSpace(state)
+	if state == "" {
+		return false
+	}
+	now := time.Now()
+	open115OAuthStateMu.Lock()
+	defer open115OAuthStateMu.Unlock()
+	exp, ok := open115OAuthStates[state]
+	delete(open115OAuthStates, state)
+	return ok && now.Before(exp)
+}
 
 func save115OpenTokenToConfigWithExpiry(cfgPath, accountName, accessToken, refreshToken string, expiresIn, tokenObtainedAt int64) {
 	err := gcfg.Update(cfgPath, func(cfg *gcfg.Config) error {
@@ -209,6 +266,9 @@ func open115AccountInfo(c *gin.Context) {
 		return
 	}
 
+	unlockAccount := lockOpen115Account(req.AccountName)
+	defer unlockAccount()
+
 	cfg, _ := gcfg.Load(configPath)
 	clientID := ""
 	if cfg != nil {
@@ -280,7 +340,7 @@ func open115AuthorizeURL(c *gin.Context) {
 		redirectURI = fmt.Sprintf("%s://%s/api/115/open/callback", scheme, c.Request.Host)
 	}
 
-	state := fmt.Sprintf("%d", time.Now().UnixNano())
+	state := issueOpen115OAuthState()
 	client, err := pluginhost.Default().EnsureClient(c.Request.Context(), "115")
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
@@ -306,9 +366,14 @@ func open115AuthorizeURL(c *gin.Context) {
 
 func open115Callback(c *gin.Context) {
 	code := c.Query("code")
-	_ = c.Query("state")
+	state := c.Query("state")
 	errorMsg := c.Query("error")
 	errorDesc := c.Query("error_description")
+
+	if !consumeOpen115OAuthState(state) {
+		c.Data(http.StatusBadRequest, "text/html; charset=utf-8", []byte(renderOAuthResultPage("授权失败", "授权失败: 无效或已过期的 state 参数，请重新发起授权", "", "")))
+		return
+	}
 
 	if errorMsg != "" {
 		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(renderOAuthResultPage("授权失败", fmt.Sprintf("授权失败: %s - %s", errorMsg, errorDesc), "", "")))
@@ -375,10 +440,10 @@ func renderOAuthResultPage(title, message, accessToken, refreshToken string) str
 	tokenHTML := ""
 	if accessToken != "" || refreshToken != "" {
 		if refreshToken != "" {
-			tokenHTML += fmt.Sprintf(`<label>Refresh Token</label><div class="token-box">%s</div>`, refreshToken)
+			tokenHTML += fmt.Sprintf(`<label>Refresh Token</label><div class="token-box">%s</div>`, html.EscapeString(refreshToken))
 		}
 		if accessToken != "" {
-			tokenHTML += fmt.Sprintf(`<label>Access Token</label><div class="token-box">%s</div>`, accessToken)
+			tokenHTML += fmt.Sprintf(`<label>Access Token</label><div class="token-box">%s</div>`, html.EscapeString(accessToken))
 		}
 	}
 	return fmt.Sprintf(`<!DOCTYPE html>
@@ -386,5 +451,5 @@ func renderOAuthResultPage(title, message, accessToken, refreshToken string) str
 <style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:600px;margin:40px auto;padding:0 20px}
 .token-box{background:#f5f5f5;border-radius:8px;padding:12px;margin:8px 0;word-break:break-all;font-family:monospace;font-size:14px;user-select:all}
 label{font-weight:600;display:block;margin-top:12px;color:#555}</style></head>
-<body><h2>%s</h2>%s</body></html>`, title, message, tokenHTML)
+<body><h2>%s</h2>%s</body></html>`, html.EscapeString(title), html.EscapeString(message), tokenHTML)
 }

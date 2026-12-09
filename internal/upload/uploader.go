@@ -391,6 +391,18 @@ func (u *Uploader) ensureRemoteDir(ctx context.Context, d UploadDriver, idx *rem
 		if !found {
 			newDir, err := d.MakeDir(ctx, currentDirID, part)
 			if err != nil {
+				// Concurrent creator may have created the directory; re-list to recover.
+				if retryFiles, listErr := d.ListFiles(ctx, currentDirID); listErr == nil {
+					for _, rf := range retryFiles {
+						if rf.Name == part && rf.IsDir() {
+							newDir = &rf
+							err = nil
+							break
+						}
+					}
+				}
+			}
+			if err != nil {
 				return "", fmt.Errorf("创建目录失败 (%s/%s): %w", currentDirID, part, err)
 			}
 			currentDirID = newDir.ID
@@ -896,7 +908,13 @@ func (u *Uploader) scanLocalFiles(localPath string) ([]FileEntry, error) {
 		if err != nil {
 			return err
 		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
 		if info.IsDir() {
+			return nil
+		}
+		if !info.Mode().IsRegular() {
 			return nil
 		}
 		if isIgnoredUploadFile(path) {

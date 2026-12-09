@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -819,7 +820,7 @@ func validEmbyFanartPath(cfg *gcfg.Config, rawPath string) (string, bool) {
 
 func validEmbyEventKey(cfg *gcfg.Config, key string) bool {
 	expectedKey := strings.TrimSpace(cfg.System.WebhookAPIKey)
-	return expectedKey != "" && key == expectedKey
+	return expectedKey != "" && subtle.ConstantTimeCompare([]byte(key), []byte(expectedKey)) == 1
 }
 
 func firstEventPath(payload map[string]any) string {

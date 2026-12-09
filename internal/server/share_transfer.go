@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -287,7 +288,7 @@ func runShareTransfer(ctx context.Context, req shareTransferRequest, requireAPIK
 		if expectedKey == "" {
 			return shareTransferResult{}, fmt.Errorf("外部分享转存 API Key 未配置")
 		}
-		if req.Key != expectedKey {
+		if subtle.ConstantTimeCompare([]byte(req.Key), []byte(expectedKey)) != 1 {
 			return shareTransferResult{}, fmt.Errorf("分享转存 API Key 无效")
 		}
 	}

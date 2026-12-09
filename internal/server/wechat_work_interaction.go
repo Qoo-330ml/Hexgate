@@ -42,6 +42,9 @@ func handleWeChatWorkInteraction(cfg *gcfg.Config, app gcfg.WeChatWorkAppNotific
 	}
 	msg.FromUserName = strings.TrimSpace(msg.FromUserName)
 	if msg.FromUserName == "" || !wechatWorkAdminAllowed(app.AdminUsers, msg.FromUserName) {
+		if store != nil {
+			store.LogSystem("warn", "wechatwork", fmt.Sprintf("拒绝未授权企业微信用户交互: user=%s", msg.FromUserName))
+		}
 		return
 	}
 	if duplicateWeChatWorkMessage(msg) {
@@ -466,10 +469,10 @@ func replyWeChatWork(app gcfg.WeChatWorkAppNotificationConfig, user, title, cont
 func wechatWorkAdminAllowed(adminUsers, user string) bool {
 	users := wechatWorkToUsers(adminUsers)
 	if len(users) == 0 {
-		return true
+		return false
 	}
 	for _, allowed := range users {
-		if strings.EqualFold(allowed, user) {
+		if allowed == "*" || strings.EqualFold(allowed, "@all") || strings.EqualFold(allowed, user) {
 			return true
 		}
 	}

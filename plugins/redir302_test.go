@@ -99,11 +99,16 @@ func TestExpiredUserIDForSourceUsesCachedSourceUser(t *testing.T) {
 			EmbyUserAccounts: database.NewEmbyUserAccountStore(),
 		},
 	}
-	storeTimedString(&r.sourceUserCache, "/movie.mkv", "user-expired", time.Hour)
+	storeTimedString(&r.sourceUserCache, "192.0.2.1|/movie.mkv", "user-expired", time.Hour)
 
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/strm/api/302?path=/movie.mkv", nil)
 	if got := r.expiredUserIDForSource(req, "/movie.mkv"); got != "user-expired" {
 		t.Fatalf("expiredUserIDForSource = %q, want user-expired", got)
+	}
+	otherReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/strm/api/302?path=/movie.mkv", nil)
+	otherReq.RemoteAddr = "198.51.100.2:1234"
+	if got := r.expiredUserIDForSource(otherReq, "/movie.mkv"); got != "" {
+		t.Fatalf("other clientIP must not inherit cached user, got %q", got)
 	}
 }
 
@@ -1493,7 +1498,7 @@ func TestEmbyItemDetailDoesNotStartPlaybackPreheat(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
 	}
-	if userID, ok := loadTimedString(&r.embyItemUserCache, "1"); !ok || userID != "user-1" {
+	if userID, ok := loadTimedString(&r.embyItemUserCache, "192.0.2.1|1"); !ok || userID != "user-1" {
 		t.Fatalf("cached user = %q, %v; want user-1, true", userID, ok)
 	}
 

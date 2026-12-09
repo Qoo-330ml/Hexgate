@@ -16,8 +16,17 @@ func disable115Cookie(accountName, reason string) {
 	}
 	disabled := false
 	if err := gcfg.Update(configPath, func(cfg *gcfg.Config) error {
+		activeMain := 0
+		for _, mc := range cfg.Cookies.MainCookies {
+			if mc.Enabled && strings.TrimSpace(mc.Cookie) != "" {
+				activeMain++
+			}
+		}
 		for i := range cfg.Cookies.MainCookies {
 			if cfg.Cookies.MainCookies[i].Enabled && cfg.Cookies.MainCookies[i].Name == accountName {
+				if activeMain <= 1 {
+					return nil
+				}
 				cfg.Cookies.MainCookies[i].Enabled = false
 				disabled = true
 				return nil

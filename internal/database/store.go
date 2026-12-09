@@ -580,6 +580,9 @@ func (s *Store) RunCleanup() error {
 	if n, err := s.ApiRequestLogs.DeleteOlderThan(s.DB, days30); err == nil && s.logger != nil {
 		s.logger.Infof("cleaned %d api request logs older than 30 days", n)
 	}
+	s.DB.Exec("DELETE FROM resource_candidates WHERE created_at < datetime('now', '-30 days')")
+	s.DB.Exec("DELETE FROM subscription_activities WHERE created_at < datetime('now', '-90 days')")
+	s.DB.Exec("DELETE FROM hexpool_transfer_logs WHERE created_at < datetime('now', '-90 days')")
 
 	return nil
 }

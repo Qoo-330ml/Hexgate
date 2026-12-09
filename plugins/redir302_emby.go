@@ -148,6 +148,7 @@ func (r *Redir302) proxyEmby(w http.ResponseWriter, req *http.Request) error {
 	if err != nil {
 		return err
 	}
+	clientIP := r.requestClientIP(req)
 	proxy := httputil.NewSingleHostReverseProxy(upstreamURL)
 	originalDirector := proxy.Director
 	proxy.Director = func(proxyReq *http.Request) {
@@ -157,6 +158,14 @@ func (r *Redir302) proxyEmby(w http.ResponseWriter, req *http.Request) error {
 		proxyReq.URL.RawQuery = req.URL.RawQuery
 		proxyReq.Host = upstreamURL.Host
 		proxyReq.Header.Del("Accept-Encoding")
+		proxyReq.Header.Del("Forwarded")
+		if clientIP != "" {
+			proxyReq.Header.Set("X-Real-Ip", clientIP)
+			proxyReq.Header.Set("X-Forwarded-For", clientIP)
+		} else {
+			proxyReq.Header.Del("X-Real-Ip")
+			proxyReq.Header.Del("X-Forwarded-For")
+		}
 	}
 	proxy.Transport = r.embyProxyHTTPTransport()
 	var proxyErr error
@@ -228,6 +237,14 @@ func (r *Redir302) forwardPlaybackProgressAsync(w http.ResponseWriter, req *http
 		return true
 	}
 	header := req.Header.Clone()
+	header.Del("Forwarded")
+	if clientIP := r.requestClientIP(req); clientIP != "" {
+		header.Set("X-Real-Ip", clientIP)
+		header.Set("X-Forwarded-For", clientIP)
+	} else {
+		header.Del("X-Real-Ip")
+		header.Del("X-Forwarded-For")
+	}
 	method := req.Method
 	requestURI := req.URL.RequestURI()
 	go func() {

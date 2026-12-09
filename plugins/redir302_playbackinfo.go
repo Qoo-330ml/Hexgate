@@ -21,7 +21,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 	playbackRequest := isEmbyPlaybackRequest(req)
 	userID := embyUserIDFromRequest(req)
 	if userID == "" {
-		if cachedUserID, ok := loadTimedString(&r.embyItemUserCache, itemID); ok {
+		if cachedUserID, ok := loadTimedString(&r.embyItemUserCache, clientIP+"|"+itemID); ok {
 			userID = cachedUserID
 		}
 	}
@@ -54,6 +54,14 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 	}
 	proxyReq.Header = req.Header.Clone()
 	proxyReq.Header.Del("Accept-Encoding")
+	proxyReq.Header.Del("Forwarded")
+	if clientIP != "" {
+		proxyReq.Header.Set("X-Real-Ip", clientIP)
+		proxyReq.Header.Set("X-Forwarded-For", clientIP)
+	} else {
+		proxyReq.Header.Del("X-Real-Ip")
+		proxyReq.Header.Del("X-Forwarded-For")
+	}
 	proxyReq.Host = upstreamURL.Host
 
 	resp, err := embyAPIHTTPClient.Do(proxyReq)
@@ -83,7 +91,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 				}
 			}
 			if userID != "" {
-				storeTimedString(&r.sourceUserCache, source115, userID, timedUserCacheTTL)
+				storeTimedString(&r.sourceUserCache, clientIP+"|"+source115, userID, timedUserCacheTTL)
 			}
 			expiredPlayback := playbackRequest && r.isEmbyUserExpired(userID)
 			expiredNoticeRewritten := false
@@ -300,7 +308,8 @@ func (r *Redir302) resolvePlaybackInfoDirectURL(ctx context.Context, source115 s
 func (r *Redir302) expiredUserIDForSource(req *http.Request, source string) string {
 	userID := embyUserIDFromRequest(req)
 	if userID == "" {
-		if cachedUserID, ok := loadTimedString(&r.sourceUserCache, source); ok {
+		clientIP := r.requestClientIP(req)
+		if cachedUserID, ok := loadTimedString(&r.sourceUserCache, clientIP+"|"+source); ok {
 			userID = cachedUserID
 		}
 	}

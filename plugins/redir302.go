@@ -333,7 +333,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 	if r.getPlaybackPreheat() {
 		if itemID, userID, ok := matchEmbyItemDetailRequest(req.URL.Path); ok {
 			if userID != "" {
-				storeTimedString(&r.embyItemUserCache, itemID, userID, timedUserCacheTTL)
+				storeTimedString(&r.embyItemUserCache, clientIP+"|"+itemID, userID, timedUserCacheTTL)
 			}
 			return r.proxyEmbyOrNext(w, req, next)
 		}
@@ -341,7 +341,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 
 	if matches := embyItemRe.FindStringSubmatch(req.URL.Path); matches != nil {
 		if embyUserID != "" {
-			storeTimedString(&r.embyItemUserCache, matches[1], embyUserID, timedUserCacheTTL)
+			storeTimedString(&r.embyItemUserCache, clientIP+"|"+matches[1], embyUserID, timedUserCacheTTL)
 		}
 		if handled, err := r.rewriteEmbyPlaybackInfo(w, req, matches[1], selected, clientIP); handled || err != nil {
 			return err
@@ -361,7 +361,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 			}
 		}
 		if embyUserID == "" {
-			if cachedUserID, ok := loadTimedString(&r.embyItemUserCache, itemID); ok {
+			if cachedUserID, ok := loadTimedString(&r.embyItemUserCache, clientIP+"|"+itemID); ok {
 				embyUserID = cachedUserID
 				selected = r.pickDriverForEmbyUser(clientIP, embyUserID)
 			}
@@ -493,7 +493,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 			}
 			resolvedUserID := firstNonEmptyString(verifiedSTRMUID, embyUserIDFromRequest(req))
 			if resolvedUserID == "" {
-				if cachedUserID, ok := loadTimedString(&r.sourceUserCache, storageSource); ok {
+				if cachedUserID, ok := loadTimedString(&r.sourceUserCache, clientIP+"|"+storageSource); ok {
 					resolvedUserID = cachedUserID
 				}
 			}

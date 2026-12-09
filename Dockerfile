@@ -68,6 +68,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    tini \
     tzdata \
     libsqlite3-0 \
     && rm -rf /var/lib/apt/lists/*
@@ -95,5 +96,5 @@ EXPOSE 2083 2084
 
 VOLUME ["/data", "/strm", "/media"]
 
-ENTRYPOINT ["/entrypoint.sh"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]
 CMD ["caddy", "run", "--config", "/data/Caddyfile", "--adapter", "caddyfile"]

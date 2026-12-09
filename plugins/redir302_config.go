@@ -462,7 +462,8 @@ func (r *Redir302) userKeyForRequestOrSource(req *http.Request, source string) s
 	if userID := embyUserIDFromRequest(req); userID != "" {
 		return r.userKeyForEmbyUser(userID)
 	}
-	if cachedUserID, ok := loadTimedString(&r.sourceUserCache, source); ok {
+	clientIP := r.requestClientIP(req)
+	if cachedUserID, ok := loadTimedString(&r.sourceUserCache, clientIP+"|"+source); ok {
 		return r.userKeyForEmbyUser(cachedUserID)
 	}
 	return ""

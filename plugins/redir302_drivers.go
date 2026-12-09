@@ -18,16 +18,26 @@ func (r *Redir302) extractIP(remoteAddr string) string {
 	return host
 }
 
+func isTrustedProxyRemoteAddr(remoteAddr string) bool {
+	ip := parseRemoteIP(remoteAddr)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate()
+}
+
 func (r *Redir302) requestClientIP(req *http.Request) string {
 	if req == nil {
 		return ""
 	}
-	if ip := strings.TrimSpace(req.Header.Get("X-Real-Ip")); ip != "" {
-		return ip
-	}
-	if forwardedFor := strings.TrimSpace(req.Header.Get("X-Forwarded-For")); forwardedFor != "" {
-		if ip := strings.TrimSpace(strings.Split(forwardedFor, ",")[0]); ip != "" {
+	if isTrustedProxyRemoteAddr(req.RemoteAddr) {
+		if ip := strings.TrimSpace(req.Header.Get("X-Real-Ip")); ip != "" {
 			return ip
+		}
+		if forwardedFor := strings.TrimSpace(req.Header.Get("X-Forwarded-For")); forwardedFor != "" {
+			if ip := strings.TrimSpace(strings.Split(forwardedFor, ",")[0]); ip != "" {
+				return ip
+			}
 		}
 	}
 	return r.extractIP(req.RemoteAddr)
