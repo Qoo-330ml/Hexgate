@@ -29,6 +29,11 @@ import (
 type Options struct {
 	DBPath             string
 	AdminToken         string
+	AdminUsername      string
+	AdminPassword      string
+	ResetAdminPassword bool
+	LoginMaxFailures   int
+	LoginWindow        time.Duration
 	PerHolderTimeout   time.Duration
 	TotalChallengeTime time.Duration
 	ChallengeCooldown  time.Duration
@@ -38,13 +43,15 @@ type Options struct {
 // Server is the standalone lightweight HexPool gateway service.
 // It stores zero 115 Cookies, zero PickCodes, and never touches 115 CDN URLs.
 type Server struct {
-	db                 *gorm.DB
-	hub                *wsHub
-	adminToken         string
-	perHolderTimeout   time.Duration
-	totalChallengeTime time.Duration
-	challengeCooldown  time.Duration
-	webhookClient      *http.Client
+	db                     *gorm.DB
+	hub                    *wsHub
+	adminToken             string
+	generatedAdminPassword string
+	loginLimiter           *loginRateLimiter
+	perHolderTimeout       time.Duration
+	totalChallengeTime     time.Duration
+	challengeCooldown      time.Duration
+	webhookClient          *http.Client
 
 	cooldownMu sync.Mutex
 	cooldowns  map[string]time.Time
@@ -80,12 +87,19 @@ func NewServer(opts Options) (*Server, error) {
 		db:                 db,
 		hub:                newWSHub(),
 		adminToken:         strings.TrimSpace(opts.AdminToken),
+		loginLimiter:       newLoginRateLimiter(opts.LoginMaxFailures, opts.LoginWindow),
 		perHolderTimeout:   perHolder,
 		totalChallengeTime: totalTime,
 		challengeCooldown:  cooldown,
 		webhookClient:      cli,
 		cooldowns:          make(map[string]time.Time),
 	}
+	genPass, err := s.ensureAdminAccount(opts.AdminUsername, opts.AdminPassword, opts.ResetAdminPassword)
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	s.generatedAdminPassword = genPass
 	s.engine = s.buildRouter()
 	return s, nil
 }
@@ -111,9 +125,9 @@ func (s *Server) buildRouter() *gin.Engine {
 	r.Use(gin.Recovery())
 
 	r.GET("/healthz", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"ok": true, "online_nodes": s.hub.onlineCount()})
+		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})
-	r.GET("/", s.serveAdminUI)
+	// Root "/" intentionally returns 404 to keep the admin entry hidden on public domains.
 	r.GET("/admin", s.serveAdminUI)
 
 	v1 := r.Group("/hexpool/v1")
@@ -133,9 +147,14 @@ func (s *Server) buildRouter() *gin.Engine {
 		authed.POST("/challenge", s.handleChallenge)
 	}
 
+	r.POST("/hexpool/admin/api/login", s.handleAdminLogin)
+	r.POST("/hexpool/admin/api/logout", s.handleAdminLogout)
+
 	admin := r.Group("/hexpool/admin/api")
 	admin.Use(s.adminAuthMiddleware())
 	{
+		admin.GET("/me", s.handleAdminMe)
+		admin.POST("/password", s.handleAdminChangePassword)
 		admin.GET("/overview", s.handleAdminOverview)
 		admin.GET("/nodes", s.handleAdminListNodes)
 		admin.POST("/nodes/:node_id/approve", s.handleAdminApproveNode)
@@ -153,6 +172,13 @@ func (s *Server) buildRouter() *gin.Engine {
 }
 
 func (s *Server) serveAdminUI(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Frame-Options", "DENY")
+	c.Header("X-Content-Type-Options", "nosniff")
+	if _, _, ok := s.authenticateAdminRequest(c); !ok {
+		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(adminLoginHTML))
+		return
+	}
 	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(adminConsoleHTML))
 }
 
@@ -179,18 +205,13 @@ func extractBearerToken(r *http.Request) string {
 
 func (s *Server) adminAuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if s.adminToken == "" {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin token not configured"})
+		user, mode, ok := s.authenticateAdminRequest(c)
+		if !ok {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "admin authentication required"})
 			return
 		}
-		provided := strings.TrimSpace(c.GetHeader("X-Admin-Token"))
-		if provided == "" {
-			provided = extractBearerToken(c.Request)
-		}
-		if subtle.ConstantTimeCompare([]byte(provided), []byte(s.adminToken)) != 1 {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid admin token"})
-			return
-		}
+		c.Set("hexpool_admin_user", user)
+		c.Set("hexpool_admin_mode", mode)
 		c.Next()
 	}
 }

@@ -93,6 +93,26 @@ type GatewayChallengeAudit struct {
 
 func (GatewayChallengeAudit) TableName() string { return "hexpool_challenge_audits" }
 
+type GatewayAdminAccount struct {
+	ID           uint      `gorm:"primaryKey" json:"id"`
+	Username     string    `gorm:"uniqueIndex:idx_gw_admin_username;size:64" json:"username"`
+	PasswordSalt string    `gorm:"size:64" json:"-"`
+	PasswordHash string    `gorm:"size:128" json:"-"`
+	UpdatedAt    time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (GatewayAdminAccount) TableName() string { return "hexpool_admin_accounts" }
+
+type GatewayAdminSession struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	TokenHash string    `gorm:"uniqueIndex:idx_gw_admin_sess_hash;size:64" json:"-"`
+	Username  string    `gorm:"index:idx_gw_admin_sess_user;size:64" json:"username"`
+	ExpiresAt time.Time `gorm:"index:idx_gw_admin_sess_exp" json:"expires_at"`
+	CreatedAt time.Time `gorm:"autoCreateTime" json:"created_at"`
+}
+
+func (GatewayAdminSession) TableName() string { return "hexpool_admin_sessions" }
+
 func openGatewayDB(dbPath string) (*gorm.DB, error) {
 	if dbPath != ":memory:" && dbPath != "" {
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
@@ -120,6 +140,8 @@ func openGatewayDB(dbPath string) (*gorm.DB, error) {
 		&GatewayResource{},
 		&GatewayResourceHolder{},
 		&GatewayChallengeAudit{},
+		&GatewayAdminAccount{},
+		&GatewayAdminSession{},
 	); err != nil {
 		return nil, fmt.Errorf("migrate gateway db: %w", err)
 	}

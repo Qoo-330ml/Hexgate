@@ -21,7 +21,10 @@ func main() {
 	var (
 		addr       = flag.String("addr", envOrDefault("HEXPOOL_ADDR", ":8484"), "HTTP listen address")
 		dbPath     = flag.String("db", envOrDefault("HEXPOOL_DB", "/data/hexpool.db"), "SQLite database file path")
-		adminToken = flag.String("admin-token", strings.TrimSpace(os.Getenv("HEXPOOL_ADMIN_TOKEN")), "Admin console token (auto-generated if empty)")
+		adminToken = flag.String("admin-token", strings.TrimSpace(os.Getenv("HEXPOOL_ADMIN_TOKEN")), "Optional API Admin Token (header X-Admin-Token / Bearer)")
+		adminUser  = flag.String("admin-user", envOrDefault("HEXPOOL_ADMIN_USER", "admin"), "Admin console username")
+		adminPass  = flag.String("admin-pass", strings.TrimSpace(os.Getenv("HEXPOOL_ADMIN_PASS")), "Initial admin console password (auto-generated on first boot if empty)")
+		resetPass  = flag.Bool("reset-admin-pass", envBool("HEXPOOL_RESET_ADMIN_PASS"), "Reset stored admin password from --admin-pass / HEXPOOL_ADMIN_PASS")
 	)
 	flag.Parse()
 
@@ -30,17 +33,24 @@ func main() {
 		buf := make([]byte, 16)
 		_, _ = rand.Read(buf)
 		token = "hpadmin_" + hex.EncodeToString(buf)
-		log.Printf("[HexPool] HEXPOOL_ADMIN_TOKEN 未设置，已生成本次运行临时管理员 Token: %s", token)
+		log.Printf("[HexPool] HEXPOOL_ADMIN_TOKEN 未设置，已生成本次运行临时 API Token: %s", token)
 	}
 
 	gw, err := hexpoolserver.NewServer(hexpoolserver.Options{
-		DBPath:     *dbPath,
-		AdminToken: token,
+		DBPath:             *dbPath,
+		AdminToken:         token,
+		AdminUsername:      *adminUser,
+		AdminPassword:      *adminPass,
+		ResetAdminPassword: *resetPass,
 	})
 	if err != nil {
 		log.Fatalf("[HexPool] 初始化网关失败: %v", err)
 	}
 	defer gw.Close()
+
+	if genPass := gw.GeneratedAdminPassword(); genPass != "" {
+		log.Printf("[HexPool] 首次初始化管理员账号: username=%s password=%s （请尽快在 /admin 登录后修改密码）", *adminUser, genPass)
+	}
 
 	srv := &http.Server{
 		Addr:              *addr,
@@ -58,7 +68,7 @@ func main() {
 		_ = srv.Shutdown(ctx)
 	}()
 
-	log.Printf("[HexPool] 私密网关已启动在 %s (DB: %s，管理后台: http://127.0.0.1%s/admin)", *addr, *dbPath, *addr)
+	log.Printf("[HexPool] 私密网关已启动在 %s (DB: %s，根路径隐藏，管理登录入口: /admin)", *addr, *dbPath)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("[HexPool] 启动失败: %v", err)
 	}
@@ -69,4 +79,13 @@ func envOrDefault(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func envBool(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }

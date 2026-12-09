@@ -1,5 +1,92 @@
 package hexpoolserver
 
+const adminLoginHTML = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>管理员登录</title>
+<style>
+  :root {
+    --bg: #0b0e14; --panel: #131822; --panel-2: #192130; --border: #263145;
+    --text: #e6edf7; --muted: #8b9bb4; --accent: #38bdf8; --bad: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: var(--bg); color: var(--text); padding: 20px;
+  }
+  .login-card {
+    width: 100%; max-width: 360px; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 28px 24px; box-shadow: 0 18px 40px rgba(0,0,0,.35);
+  }
+  h1 { margin: 0 0 6px; font-size: 18px; font-weight: 600; }
+  .desc { margin: 0 0 20px; color: var(--muted); font-size: 13px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  input {
+    width: 100%; font-size: 14px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel-2); color: var(--text); padding: 10px 12px; margin-bottom: 14px;
+    outline: none;
+  }
+  input:focus { border-color: var(--accent); }
+  button {
+    width: 100%; font-size: 14px; font-weight: 600; border-radius: 8px; border: 1px solid #0ea5e9;
+    background: #0284c7; color: #fff; padding: 10px 12px; cursor: pointer;
+  }
+  button:disabled { opacity: .6; cursor: not-allowed; }
+  .err {
+    margin-bottom: 14px; padding: 9px 11px; border-radius: 8px; font-size: 13px;
+    background: rgba(239,68,68,.12); border: 1px solid rgba(239,68,68,.4); color: #fca5a5;
+    display: none;
+  }
+  .err.show { display: block; }
+</style>
+</head>
+<body>
+<form class="login-card" id="loginForm" autocomplete="on">
+  <h1>私密网关登录</h1>
+  <p class="desc">请输入管理员账号与密码以继续访问控制台。</p>
+  <div id="err" class="err"></div>
+  <label for="username">用户名</label>
+  <input id="username" name="username" type="text" value="admin" required autocomplete="username" />
+  <label for="password">密码</label>
+  <input id="password" name="password" type="password" required autocomplete="current-password" autofocus />
+  <button id="submitBtn" type="submit">登录</button>
+</form>
+<script>
+document.getElementById('loginForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const errEl = document.getElementById('err');
+  const btn = document.getElementById('submitBtn');
+  errEl.className = 'err';
+  errEl.textContent = '';
+  btn.disabled = true;
+  btn.textContent = '验证中...';
+  try {
+    const res = await fetch('/hexpool/admin/api/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: document.getElementById('username').value.trim(),
+        password: document.getElementById('password').value,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('登录失败 (HTTP ' + res.status + ')'));
+    window.location.reload();
+  } catch (e) {
+    errEl.textContent = e.message || '登录失败';
+    errEl.className = 'err show';
+    btn.disabled = false;
+    btn.textContent = '登录';
+  }
+});
+</script>
+</body>
+</html>`
+
 const adminConsoleHTML = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -17,7 +104,8 @@ const adminConsoleHTML = `<!DOCTYPE html>
   header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 20px; border-bottom: 1px solid var(--border); padding-bottom: 16px; }
   h1 { margin: 0; font-size: 20px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
   .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(56,189,248,.14); color: var(--accent); border: 1px solid rgba(56,189,248,.35); }
-  .token-bar { display: flex; gap: 8px; align-items: center; }
+  .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .user-tag { font-size: 12px; color: var(--muted); padding: 6px 10px; border-radius: 6px; background: var(--panel); border: 1px solid var(--border); }
   input, button { font-size: 13px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); padding: 7px 10px; }
   button { cursor: pointer; font-weight: 500; }
   button.primary { background: #0284c7; border-color: #0ea5e9; color: #fff; }
@@ -28,7 +116,7 @@ const adminConsoleHTML = `<!DOCTYPE html>
   .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
   .stat .k { color: var(--muted); font-size: 12px; }
   .stat .v { font-size: 24px; font-weight: 700; margin-top: 6px; }
-  .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
   .tab { background: var(--panel); border: 1px solid var(--border); padding: 8px 14px; border-radius: 8px; color: var(--muted); cursor: pointer; }
   .tab.active { background: var(--panel-2); color: var(--text); border-color: var(--accent); }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; overflow-x: auto; }
@@ -48,16 +136,23 @@ const adminConsoleHTML = `<!DOCTYPE html>
   .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
   .sub { color: var(--muted); font-size: 12px; }
+  .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: none; align-items: center; justify-content: center; padding: 16px; }
+  .modal-bg.show { display: flex; }
+  .modal { width: 100%; max-width: 380px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
+  .modal h2 { margin: 0 0 12px; font-size: 16px; }
+  .modal input { width: 100%; margin-bottom: 10px; }
+  .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
     <h1>HexPool 私密网关 <span class="badge">审批制 · 零 Cookie 中转</span></h1>
-    <div class="token-bar">
-      <input id="adminToken" type="password" placeholder="输入 Admin Token" style="width:220px" />
-      <button class="primary" onclick="saveTokenAndLoad()">连接</button>
-      <button onclick="refreshAll()">刷新</button>
+    <div class="toolbar">
+      <span class="user-tag" id="userTag">管理员</span>
+      <button class="primary" onclick="refreshAll()">刷新</button>
+      <button onclick="openPwdModal()">修改密码</button>
+      <button class="danger" onclick="logout()">退出登录</button>
     </div>
   </header>
   <div id="msg" class="msg"></div>
@@ -73,32 +168,42 @@ const adminConsoleHTML = `<!DOCTYPE html>
     <div class="tab" data-tab="resources" onclick="switchTab('resources')">资源索引</div>
     <div class="tab" data-tab="audits" onclick="switchTab('audits')">算签中转审计</div>
   </div>
-  <div id="panel" class="card">请输入管理员 Token 并点击「连接」。</div>
+  <div id="panel" class="card">正在加载网关数据...</div>
+</div>
+<div class="modal-bg" id="pwdModal">
+  <form class="modal" id="pwdForm">
+    <h2>修改管理员密码</h2>
+    <input id="oldPwd" type="password" placeholder="原密码" required autocomplete="current-password" />
+    <input id="newPwd" type="password" placeholder="新密码（至少 8 位）" required minlength="8" autocomplete="new-password" />
+    <input id="newPwd2" type="password" placeholder="再次输入新密码" required minlength="8" autocomplete="new-password" />
+    <div class="modal-actions">
+      <button type="button" onclick="closePwdModal()">取消</button>
+      <button class="primary" type="submit">保存密码</button>
+    </div>
+  </form>
 </div>
 <script>
 let currentTab = 'nodes';
 let cache = { overview: null, nodes: [], invites: [], resources: [], audits: [] };
 
-function getToken() { return localStorage.getItem('hexpool_admin_token') || ''; }
 function showMsg(text, ok) {
   const el = document.getElementById('msg');
   el.textContent = text;
   el.className = 'msg show ' + (ok ? 'ok' : 'err');
 }
 async function api(path, opts = {}) {
-  const token = getToken();
   const res = await fetch(path, {
+    credentials: 'same-origin',
     ...opts,
-    headers: { 'Content-Type': 'application/json', 'X-Admin-Token': token, ...(opts.headers || {}) },
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
   });
+  if (res.status === 401) {
+    window.location.reload();
+    throw new Error('登录已失效，请重新登录');
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
   return data;
-}
-function saveTokenAndLoad() {
-  const v = document.getElementById('adminToken').value.trim();
-  localStorage.setItem('hexpool_admin_token', v);
-  refreshAll();
 }
 function switchTab(t) {
   currentTab = t;
@@ -106,15 +211,16 @@ function switchTab(t) {
   render();
 }
 async function refreshAll() {
-  if (!getToken()) return;
   try {
-    const [ov, nodes, invites, resources, audits] = await Promise.all([
+    const [me, ov, nodes, invites, resources, audits] = await Promise.all([
+      api('/hexpool/admin/api/me'),
       api('/hexpool/admin/api/overview'),
       api('/hexpool/admin/api/nodes'),
       api('/hexpool/admin/api/invites'),
       api('/hexpool/admin/api/resources?page_size=50'),
       api('/hexpool/admin/api/audits?limit=50'),
     ]);
+    document.getElementById('userTag').textContent = '当前登录: ' + (me.username || 'admin');
     cache = { overview: ov, nodes: nodes.items || [], invites: invites.items || [], resources: resources.items || [], audits: audits.items || [] };
     document.getElementById('sPending').textContent = ov.pending_nodes ?? 0;
     document.getElementById('sNodes').textContent = (ov.approved_nodes ?? 0) + ' / ' + (ov.online_nodes ?? 0);
@@ -149,6 +255,35 @@ async function revokeInvite(code) {
     await refreshAll();
   } catch (e) { showMsg(e.message, false); }
 }
+async function logout() {
+  await fetch('/hexpool/admin/api/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
+  window.location.reload();
+}
+function openPwdModal() { document.getElementById('pwdModal').className = 'modal-bg show'; }
+function closePwdModal() {
+  document.getElementById('pwdModal').className = 'modal-bg';
+  document.getElementById('pwdForm').reset();
+}
+document.getElementById('pwdForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const oldPassword = document.getElementById('oldPwd').value;
+  const newPassword = document.getElementById('newPwd').value;
+  const newPassword2 = document.getElementById('newPwd2').value;
+  if (newPassword !== newPassword2) {
+    showMsg('两次输入的新密码不一致', false);
+    return;
+  }
+  try {
+    await api('/hexpool/admin/api/password', {
+      method: 'POST',
+      body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
+    });
+    closePwdModal();
+    showMsg('管理员密码已更新，其他终端旧会话已失效', true);
+  } catch (e) {
+    showMsg('修改密码失败: ' + e.message, false);
+  }
+});
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
 function fmtBytes(n) {
   if (!n) return '0 B';
@@ -200,8 +335,7 @@ function render() {
     panel.innerHTML = '<table><thead><tr><th>Request ID</th><th>请求 → 协助节点</th><th>SHA1</th><th>结果</th><th>耗时</th></tr></thead><tbody>' + (rows || '<tr><td colspan="5" class="sub">暂无审计记录</td></tr>') + '</tbody></table>';
   }
 }
-document.getElementById('adminToken').value = getToken();
-if (getToken()) refreshAll();
+refreshAll();
 </script>
 </body>
 </html>`
