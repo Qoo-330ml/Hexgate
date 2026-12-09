@@ -3,6 +3,7 @@ package upload
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -64,11 +65,12 @@ func (w *Watcher) Start() error {
 		return err
 	}
 	w.fw = fw
-	w.stopCh = make(chan struct{})
+	stopCh := make(chan struct{})
+	w.stopCh = stopCh
 	w.running = true
 
-	go w.eventLoop()
-	go w.dispatchLoop()
+	go w.eventLoop(fw, stopCh)
+	go w.dispatchLoop(stopCh)
 	w.mu.Unlock()
 
 	if err := w.addWatchPaths(); err != nil {
@@ -120,7 +122,11 @@ func (w *Watcher) addWatchPaths() error {
 		return err
 	}
 
-	if w.fw == nil {
+	w.mu.Lock()
+	fw := w.fw
+	running := w.running
+	w.mu.Unlock()
+	if !running || fw == nil {
 		return nil
 	}
 
@@ -153,7 +159,7 @@ func (w *Watcher) addWatchPaths() error {
 	}
 
 	existingPaths := make(map[string]bool)
-	for _, name := range w.fw.WatchList() {
+	for _, name := range fw.WatchList() {
 		existingPaths[name] = true
 	}
 
@@ -161,7 +167,7 @@ func (w *Watcher) addWatchPaths() error {
 		if desiredPaths[path] {
 			continue
 		}
-		if err := w.fw.Remove(path); err != nil {
+		if err := fw.Remove(path); err != nil {
 			w.logger.Warnf("移除监控路径失败: %s (%v)", path, err)
 		} else {
 			w.logger.Infof("已移除监控目录: %s", path)
@@ -172,7 +178,7 @@ func (w *Watcher) addWatchPaths() error {
 		if existingPaths[path] {
 			continue
 		}
-		if err := w.fw.Add(path); err != nil {
+		if err := fw.Add(path); err != nil {
 			w.logger.Warnf("添加监控路径失败: %s (%v)", path, err)
 			continue
 		}
@@ -202,26 +208,63 @@ func (w *Watcher) taskIndexStillWatchable(cfg *gcfg.Config, idx int) bool {
 	return err == nil && info.IsDir()
 }
 
+func isIgnoredUploadFile(path string) bool {
+	base := filepath.Base(strings.TrimSpace(path))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return false
+	}
+	if base == uploadManifestFileName || base == uploadManifestFileName+".tmp" || (strings.HasPrefix(base, uploadManifestFileName+".") && strings.HasSuffix(base, ".tmp")) {
+		return true
+	}
+	if base == ".DS_Store" || base == "Thumbs.db" || strings.HasPrefix(base, "._") {
+		return true
+	}
+	lower := strings.ToLower(base)
+	for _, suffix := range []string{
+		".!qb",
+		".part",
+		".crdownload",
+		".aria2",
+		".downloading",
+		".bc!",
+		".utpart",
+		".filepart",
+	} {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *Watcher) findTaskIndex(localPath string) int {
-	cfg, err := gcfg.Load(w.configPath)
-	if err != nil {
+	indices := w.findTaskIndices(localPath)
+	if len(indices) == 0 {
 		return -1
 	}
+	return indices[0]
+}
 
+func (w *Watcher) findTaskIndices(localPath string) []int {
+	cfg, err := gcfg.Load(w.configPath)
+	if err != nil {
+		return nil
+	}
+
+	absPath, _ := filepath.Abs(localPath)
+	var indices []int
 	for i, task := range cfg.Upload.Tasks {
 		if !task.Enabled || !task.Watch || task.LocalPath == "" {
 			continue
 		}
 
 		absLocal, _ := filepath.Abs(task.LocalPath)
-		absPath, _ := filepath.Abs(localPath)
-
 		if absPath == absLocal || isSubPath(absLocal, absPath) {
-			return i
+			indices = append(indices, i)
 		}
 	}
 
-	return -1
+	return indices
 }
 
 func isSubPath(parent, child string) bool {
@@ -232,17 +275,33 @@ func isSubPath(parent, child string) bool {
 	return len(rel) > 0 && rel[0:1] != "." && rel[0:1] != "/"
 }
 
-func (w *Watcher) eventLoop() {
+func (w *Watcher) RemoveTaskIndex(deletedIdx int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	delete(w.pending, deletedIdx)
+	next := make(map[int]time.Time, len(w.pending))
+	for idx, ts := range w.pending {
+		if idx > deletedIdx {
+			next[idx-1] = ts
+		} else {
+			next[idx] = ts
+		}
+	}
+	w.pending = next
+}
+
+func (w *Watcher) eventLoop(fw *fsnotify.Watcher, stopCh <-chan struct{}) {
 	for {
 		select {
-		case <-w.stopCh:
+		case <-stopCh:
 			return
-		case event, ok := <-w.fw.Events:
+		case event, ok := <-fw.Events:
 			if !ok {
 				return
 			}
 			w.handleEvent(event)
-		case err, ok := <-w.fw.Errors:
+		case err, ok := <-fw.Errors:
 			if !ok {
 				return
 			}
@@ -252,6 +311,18 @@ func (w *Watcher) eventLoop() {
 }
 
 func (w *Watcher) handleEvent(event fsnotify.Event) {
+	if event.Has(fsnotify.Rename) || event.Has(fsnotify.Remove) {
+		w.mu.Lock()
+		if w.fw != nil {
+			w.fw.Remove(event.Name)
+		}
+		w.mu.Unlock()
+	}
+
+	if isIgnoredUploadFile(event.Name) {
+		return
+	}
+
 	if event.Has(fsnotify.Create) {
 		info, err := os.Stat(event.Name)
 		if err != nil {
@@ -265,15 +336,21 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 			return
 		}
 
-		taskIdx := w.findTaskIndex(event.Name)
-		if taskIdx < 0 {
+		taskIndices := w.findTaskIndices(event.Name)
+		if len(taskIndices) == 0 {
 			return
 		}
 
-		w.logger.Infof("检测到新文件: %s (任务 #%d)", event.Name, taskIdx)
+		now := time.Now()
 		w.mu.Lock()
-		w.pending[taskIdx] = time.Now()
+		for _, taskIdx := range taskIndices {
+			w.pending[taskIdx] = now
+		}
 		w.mu.Unlock()
+		for _, taskIdx := range taskIndices {
+			w.logger.Infof("检测到新文件: %s (任务 #%d)", event.Name, taskIdx)
+		}
+		return
 	}
 
 	if event.Has(fsnotify.Write) {
@@ -282,20 +359,15 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 			return
 		}
 
-		taskIdx := w.findTaskIndex(event.Name)
-		if taskIdx < 0 {
+		taskIndices := w.findTaskIndices(event.Name)
+		if len(taskIndices) == 0 {
 			return
 		}
 
+		now := time.Now()
 		w.mu.Lock()
-		w.pending[taskIdx] = time.Now()
-		w.mu.Unlock()
-	}
-
-	if event.Has(fsnotify.Rename) || event.Has(fsnotify.Remove) {
-		w.mu.Lock()
-		if w.fw != nil {
-			w.fw.Remove(event.Name)
+		for _, taskIdx := range taskIndices {
+			w.pending[taskIdx] = now
 		}
 		w.mu.Unlock()
 	}
@@ -329,23 +401,26 @@ func (w *Watcher) watchDirectoryTree(root string) {
 }
 
 func (w *Watcher) queueTaskForPath(path string) {
-	taskIdx := w.findTaskIndex(path)
-	if taskIdx < 0 {
+	taskIndices := w.findTaskIndices(path)
+	if len(taskIndices) == 0 {
 		return
 	}
 
+	now := time.Now()
 	w.mu.Lock()
-	w.pending[taskIdx] = time.Now()
+	for _, taskIdx := range taskIndices {
+		w.pending[taskIdx] = now
+	}
 	w.mu.Unlock()
 }
 
-func (w *Watcher) dispatchLoop() {
+func (w *Watcher) dispatchLoop(stopCh <-chan struct{}) {
 	ticker := time.NewTicker(w.debounce)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-w.stopCh:
+		case <-stopCh:
 			return
 		case <-ticker.C:
 			w.dispatchPending()

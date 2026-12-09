@@ -2,9 +2,11 @@ package upload
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
@@ -13,6 +15,7 @@ import (
 
 type fakeUploadDriver struct {
 	listCalls         int
+	listErr           error
 	makeDirCalls      int
 	files             map[string][]vfs.File
 	uploadDirID       string
@@ -22,6 +25,9 @@ type fakeUploadDriver struct {
 
 func (f *fakeUploadDriver) ListFiles(ctx context.Context, dirID string) ([]vfs.File, error) {
 	f.listCalls++
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	return f.files[dirID], nil
 }
 
@@ -332,5 +338,200 @@ func TestWriteUploadStrmWithTaskRejectsMismatchedRoot(t *testing.T) {
 	)
 	if err == nil {
 		t.Fatal("expected mismatched STRM task root to be rejected")
+	}
+}
+
+func TestSaveUploadManifestSkipsWriteWhenClean(t *testing.T) {
+	u := NewUploader("", zap.NewNop().Sugar())
+	dir := t.TempDir()
+
+	m := u.loadUploadManifest(dir)
+	u.saveUploadManifest(dir, m)
+
+	if _, err := os.Stat(filepath.Join(dir, uploadManifestFileName)); !os.IsNotExist(err) {
+		t.Fatalf("clean manifest should not create cache file, stat err=%v", err)
+	}
+}
+
+func TestExecuteTaskSkipsAlreadyUploadedFilesAcrossMtimeDriftAndTaskRename(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "movie.mkv")
+	if err := os.WriteFile(filePath, []byte("stable-movie-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	u := NewUploader("", zap.NewNop().Sugar())
+	drv := &fakeUploadDriver{files: map[string][]vfs.File{"root-id": {}}}
+
+	task := gcfg.UploadTask{
+		Name:         "task-v1",
+		Enabled:      true,
+		LocalPath:    dir,
+		RemotePath:   "remote",
+		ConflictMode: "skip",
+	}
+	u.progress[0] = &TaskProgress{TaskName: task.Name, Running: true}
+	u.executeTask(context.Background(), 0, task, drv, "root-id")
+	if drv.uploadCalls != 1 {
+		t.Fatalf("first run uploadCalls = %d, want 1", drv.uploadCalls)
+	}
+
+	// Simulate mtime change and task rename on a subsequent watch trigger.
+	newTime := time.Now().Add(2 * time.Minute)
+	if err := os.Chtimes(filePath, newTime, newTime); err != nil {
+		t.Fatal(err)
+	}
+	taskRenamed := task
+	taskRenamed.Name = "task-v2"
+	u.progress[0] = &TaskProgress{TaskName: taskRenamed.Name, Running: true}
+	u.executeTask(context.Background(), 0, taskRenamed, drv, "root-id")
+
+	if drv.uploadCalls != 1 {
+		t.Fatalf("second run should skip already uploaded file even after mtime drift & rename, uploadCalls=%d", drv.uploadCalls)
+	}
+	if u.progress[0].Skipped != 1 {
+		t.Fatalf("second run skipped = %d, want 1", u.progress[0].Skipped)
+	}
+}
+
+func TestExecuteTaskDoesNotUploadWhenListRemoteChildrenFails(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "movie.mkv"), []byte("media"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	u := NewUploader("", zap.NewNop().Sugar())
+	drv := &fakeUploadDriver{
+		listErr: errors.New("rate limited"),
+	}
+	task := gcfg.UploadTask{
+		Name:         "test",
+		Enabled:      true,
+		LocalPath:    dir,
+		RemotePath:   "remote",
+		ConflictMode: "skip",
+	}
+	u.progress[0] = &TaskProgress{TaskName: task.Name, Running: true}
+	u.executeTask(context.Background(), 0, task, drv, "root-id")
+
+	if drv.uploadCalls != 0 {
+		t.Fatalf("must not upload when listing remote dir fails, uploadCalls=%d", drv.uploadCalls)
+	}
+	if u.progress[0].Failed != 1 {
+		t.Fatalf("expected failed count=1 when listing remote dir fails, got %d", u.progress[0].Failed)
+	}
+}
+
+func TestUploadManifestFallsBackWhenLocalPathReadOnly(t *testing.T) {
+	cfgDir := t.TempDir()
+	configPath := filepath.Join(cfgDir, "config.yaml")
+	localDir := t.TempDir()
+	filePath := filepath.Join(localDir, "movie.mkv")
+	if err := os.WriteFile(filePath, []byte("readonly-media"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(localDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(localDir, 0o755)
+
+	u := NewUploader(configPath, zap.NewNop().Sugar())
+	info, err := os.Stat(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lf := FileEntry{RelPath: "movie.mkv", AbsPath: filePath, Size: info.Size(), ModTime: info.ModTime()}
+	task := gcfg.UploadTask{Name: "ro-task", LocalPath: localDir, RemotePath: "remote"}
+
+	manifest := u.loadUploadManifest(localDir)
+	u.rememberUploadedFile(manifest, task, lf, "DEADBEEF", "uploaded")
+	u.saveUploadManifest(localDir, manifest)
+
+	reloaded := u.loadUploadManifest(localDir)
+	gotSHA1, ok := u.cachedFileSHA1(reloaded, task, lf)
+	if !ok || gotSHA1 != "DEADBEEF" {
+		t.Fatalf("expected fallback manifest to persist entry for read-only dir, ok=%v sha1=%q", ok, gotSHA1)
+	}
+}
+
+func TestProcessFileSkipsWhenConflictModeEmptyAndCachesConflictSkip(t *testing.T) {
+	u, lf := newTestUploaderWithFile(t, "movie.mkv", "same-name-content")
+	drv := &fakeUploadDriver{}
+	remoteFiles := map[string]*vfs.File{
+		"movie.mkv": {ID: "remote-1", Name: "movie.mkv", Sha1: ""},
+	}
+	task := gcfg.UploadTask{Name: "openlist", LocalPath: filepath.Dir(lf.AbsPath), RemotePath: "remote", ConflictMode: ""}
+	manifest := u.loadUploadManifest(task.LocalPath)
+
+	u.processFile(context.Background(), drv, 0, 0, lf, "dir-id", task, remoteFiles, false, manifest)
+
+	if drv.uploadCalls != 0 {
+		t.Fatalf("empty conflict_mode should default to skip, uploadCalls=%d", drv.uploadCalls)
+	}
+	if _, ok := u.cachedFileSHA1(manifest, task, lf); !ok {
+		t.Fatal("conflict-skipped file should be cached for skip mode")
+	}
+	overwriteTask := task
+	overwriteTask.ConflictMode = "overwrite"
+	if _, ok := u.cachedFileSHA1(manifest, overwriteTask, lf); ok {
+		t.Fatal("conflict-skipped cache entry must not block overwrite mode")
+	}
+}
+
+func TestScanLocalFilesSkipsTempDownloadFiles(t *testing.T) {
+	u := NewUploader("", zap.NewNop().Sugar())
+	dir := t.TempDir()
+	for _, name := range []string{
+		uploadManifestFileName,
+		uploadManifestFileName + ".tmp",
+		".DS_Store",
+		"._movie.mkv",
+		"movie.mkv.!qB",
+		"movie.mkv.part",
+		"movie.mkv",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	files, err := u.scanLocalFiles(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].RelPath != "movie.mkv" {
+		t.Fatalf("unexpected scanned files: %+v", files)
+	}
+}
+
+func TestSaveUploadManifestConcurrentTasksMergeWithoutLostUpdates(t *testing.T) {
+	dir := t.TempDir()
+	u := NewUploader("", zap.NewNop().Sugar())
+	taskA := gcfg.UploadTask{Name: "task-a", DriverName: "drv-a", LocalPath: dir, RemotePath: "movies"}
+	taskB := gcfg.UploadTask{Name: "task-b", DriverName: "drv-b", LocalPath: dir, RemotePath: "movies"}
+	lf := FileEntry{RelPath: "movie.mkv", AbsPath: filepath.Join(dir, "movie.mkv"), Size: 100, ModTime: time.Now()}
+
+	done := make(chan struct{}, 2)
+	go func() {
+		m := u.loadUploadManifest(dir)
+		u.rememberUploadedFile(m, taskA, lf, "AAA111", "uploaded", "", "pcA")
+		u.saveUploadManifest(dir, m)
+		done <- struct{}{}
+	}()
+	go func() {
+		m := u.loadUploadManifest(dir)
+		u.rememberUploadedFile(m, taskB, lf, "BBB222", "uploaded", "", "pcB")
+		u.saveUploadManifest(dir, m)
+		done <- struct{}{}
+	}()
+	<-done
+	<-done
+
+	final := u.loadUploadManifest(dir)
+	if _, ok := u.findManifestEntry(final, taskA, lf.RelPath); !ok {
+		t.Fatalf("expected taskA entry to survive concurrent save, entries=%+v", final.Entries)
+	}
+	if _, ok := u.findManifestEntry(final, taskB, lf.RelPath); !ok {
+		t.Fatalf("expected taskB entry to survive concurrent save, entries=%+v", final.Entries)
 	}
 }

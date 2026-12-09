@@ -414,11 +414,16 @@ func (s *Store) RecordUpload(taskName, fileName, filePath, remotePath string, fi
 }
 
 func (s *Store) RecordUploadWithED2K(taskName, fileName, filePath, remotePath string, fileSize int64, sha1, ed2kLink, status, uploadType, message string) error {
+	return s.RecordUploadWithMeta(taskName, "", fileName, filePath, remotePath, fileSize, sha1, ed2kLink, status, uploadType, message)
+}
+
+func (s *Store) RecordUploadWithMeta(taskName, driverName, fileName, filePath, remotePath string, fileSize int64, sha1, ed2kLink, status, uploadType, message string) error {
 	if s.DB == nil {
 		return fmt.Errorf("database not initialized")
 	}
 	return s.UploadRecords.Create(s.DB, &UploadRecord{
 		TaskName:   taskName,
+		DriverName: strings.TrimSpace(driverName),
 		FileName:   fileName,
 		FilePath:   filePath,
 		RemotePath: remotePath,

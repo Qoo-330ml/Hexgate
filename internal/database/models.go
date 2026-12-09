@@ -249,6 +249,7 @@ func (MediaPipelineJob) TableName() string { return "media_pipeline_jobs" }
 type UploadRecord struct {
 	ID         uint      `gorm:"primaryKey" json:"id"`
 	TaskName   string    `gorm:"index:idx_upload_records_task;size:128" json:"task_name"`
+	DriverName string    `gorm:"size:128" json:"driver_name"`
 	FileName   string    `gorm:"size:512" json:"file_name"`
 	FilePath   string    `gorm:"size:1024" json:"file_path"`
 	RemotePath string    `gorm:"size:1024" json:"remote_path"`

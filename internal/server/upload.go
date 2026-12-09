@@ -200,6 +200,10 @@ func deleteUploadTask(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "任务正在运行中，无法删除"})
 		return
 	}
+	if uploader.HasRunningAtOrAfter(index) {
+		c.JSON(http.StatusConflict, gin.H{"error": "后续上传任务正在运行中，为避免索引错位请等待运行完成后再删除"})
+		return
+	}
 
 	taskName := cfg.Upload.Tasks[index].Name
 	if err := gcfg.Update(configPath, func(current *gcfg.Config) error {
@@ -214,7 +218,9 @@ func deleteUploadTask(c *gin.Context) {
 		return
 	}
 
+	uploader.RemoveTaskState(index)
 	if watcher != nil {
+		watcher.RemoveTaskIndex(index)
 		watcher.Reload()
 	}
 

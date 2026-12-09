@@ -1,7 +1,7 @@
 package database
 
 import (
-	"errors"
+	"strings"
 
 	"gorm.io/gorm"
 )
@@ -90,18 +90,50 @@ func (s *UploadRecordStore) GetByTaskAndPath(db *gorm.DB, taskName, filePath str
 	return &r, nil
 }
 
-func (s *UploadRecordStore) GetLatestReusable(db *gorm.DB, taskName, filePath string, fileSize int64) (*UploadRecord, error) {
-	var r UploadRecord
-	err := db.Where("task_name = ? AND file_path = ? AND file_size = ? AND status = ? AND sha1 <> ?",
-		taskName, filePath, fileSize, "uploaded", "",
-	).Order("created_at DESC").First(&r).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil
+func normalizeUploadRecordRemotePath(path string) string {
+	clean := strings.Trim(strings.ReplaceAll(strings.TrimSpace(path), "\\", "/"), "/")
+	if clean == "." {
+		return ""
 	}
+	return clean
+}
+
+func (s *UploadRecordStore) GetLatestReusable(db *gorm.DB, taskName, filePath string, fileSize int64) (*UploadRecord, error) {
+	return s.getLatestReusable(db, taskName, "", filePath, "", false, fileSize)
+}
+
+func (s *UploadRecordStore) GetLatestReusableForRemote(db *gorm.DB, taskName, filePath, remotePath string, fileSize int64) (*UploadRecord, error) {
+	return s.getLatestReusable(db, taskName, "", filePath, remotePath, true, fileSize)
+}
+
+func (s *UploadRecordStore) GetLatestReusableForTarget(db *gorm.DB, taskName, driverName, filePath, remotePath string, fileSize int64) (*UploadRecord, error) {
+	return s.getLatestReusable(db, taskName, driverName, filePath, remotePath, true, fileSize)
+}
+
+func (s *UploadRecordStore) getLatestReusable(db *gorm.DB, taskName, driverName, filePath, remotePath string, matchRemote bool, fileSize int64) (*UploadRecord, error) {
+	var records []UploadRecord
+	err := db.Where(
+		"task_name = ? AND file_path = ? AND file_size = ? AND sha1 <> ? AND (status = ? OR (status = ? AND message LIKE ?))",
+		taskName, filePath, fileSize, "", "uploaded", "skipped", "%SHA1匹配%",
+	).Order("created_at DESC, id DESC").Limit(50).Find(&records).Error
 	if err != nil {
 		return nil, err
 	}
-	return &r, nil
+	if len(records) == 0 {
+		return nil, nil
+	}
+	wantRemote := normalizeUploadRecordRemotePath(remotePath)
+	wantDriver := strings.TrimSpace(driverName)
+	for i := range records {
+		if matchRemote && normalizeUploadRecordRemotePath(records[i].RemotePath) != wantRemote {
+			continue
+		}
+		if wantDriver != "" && !strings.EqualFold(strings.TrimSpace(records[i].DriverName), wantDriver) {
+			continue
+		}
+		return &records[i], nil
+	}
+	return nil, nil
 }
 
 func (s *UploadRecordStore) DeleteOlderThan(db *gorm.DB, days int) (int64, error) {

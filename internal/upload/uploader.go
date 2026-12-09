@@ -22,6 +22,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"github.com/Qoo-330ml/Hexgate/pkg/ed2k"
+	"github.com/Qoo-330ml/Hexgate/pkg/strmpath"
 )
 
 type UploadDriver interface {
@@ -104,16 +105,19 @@ type uploadStrmCandidate struct {
 type uploadManifest struct {
 	Version int                            `json:"version"`
 	Entries map[string]uploadManifestEntry `json:"entries"`
+	dirty   bool                           `json:"-"`
 }
 
 type uploadManifestEntry struct {
 	TaskName        string `json:"task_name"`
+	DriverName      string `json:"driver_name,omitempty"`
 	RemotePath      string `json:"remote_path"`
 	RelPath         string `json:"rel_path"`
 	FileSize        int64  `json:"file_size"`
 	ModTimeUnixNano int64  `json:"mod_time_unix_nano"`
 	SHA1            string `json:"sha1"`
 	ED2K            string `json:"ed2k,omitempty"`
+	PickCode        string `json:"pick_code,omitempty"`
 	Status          string `json:"status"`
 	UpdatedAt       string `json:"updated_at"`
 }
@@ -135,9 +139,10 @@ type Uploader struct {
 	logger     *zap.SugaredLogger
 	store      *database.Store
 
-	mu       sync.Mutex
-	running  map[int]context.CancelFunc
-	progress map[int]*TaskProgress
+	mu         sync.Mutex
+	manifestMu sync.Mutex
+	running    map[int]context.CancelFunc
+	progress   map[int]*TaskProgress
 }
 
 type remotePathIndex struct {
@@ -331,14 +336,24 @@ func (u *Uploader) ensureRemoteDir(ctx context.Context, d UploadDriver, idx *rem
 	parts := strings.Split(normalized, "/")
 	currentPath := ""
 	currentDirID := "0"
+	startIdx := 0
 
 	if idx != nil {
 		if cachedID, ok := idx.getDirID(""); ok {
 			currentDirID = cachedID
 		}
+		for i := len(parts); i >= 1; i-- {
+			prefix := strings.Join(parts[:i], "/")
+			if cachedID, ok := idx.getDirID(prefix); ok {
+				currentPath = prefix
+				currentDirID = cachedID
+				startIdx = i
+				break
+			}
+		}
 	}
 
-	for _, part := range parts {
+	for _, part := range parts[startIdx:] {
 		if part == "" {
 			continue
 		}
@@ -567,77 +582,233 @@ func (u *Uploader) calcFileHashes(path string) (string, string, error) {
 	return sha1Hex, ed2kLink, nil
 }
 
-func (u *Uploader) loadUploadManifest(localPath string) *uploadManifest {
-	m := &uploadManifest{Version: 1, Entries: make(map[string]uploadManifestEntry)}
-	data, err := os.ReadFile(filepath.Join(localPath, uploadManifestFileName))
+func (u *Uploader) fallbackUploadManifestPath(localPath string) string {
+	if strings.TrimSpace(u.configPath) == "" {
+		return ""
+	}
+	absLocal, err := filepath.Abs(localPath)
+	if err != nil {
+		absLocal = filepath.Clean(localPath)
+	}
+	sum := sha1.Sum([]byte(absLocal))
+	return filepath.Join(filepath.Dir(u.configPath), "cache", "upload-manifests", hex.EncodeToString(sum[:])+".json")
+}
+
+func (u *Uploader) readUploadManifestFile(path string) (*uploadManifest, bool) {
+	if strings.TrimSpace(path) == "" {
+		return nil, false
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			u.logger.Warnf("读取上传缓存失败: %v", err)
+			u.logger.Warnf("读取上传缓存失败 (%s): %v", path, err)
 		}
-		return m
+		return nil, false
 	}
+	m := &uploadManifest{Version: 1, Entries: make(map[string]uploadManifestEntry)}
 	if err := json.Unmarshal(data, m); err != nil {
-		u.logger.Warnf("解析上传缓存失败，将忽略旧缓存: %v", err)
-		return &uploadManifest{Version: 1, Entries: make(map[string]uploadManifestEntry)}
+		u.logger.Warnf("解析上传缓存失败 (%s)，将忽略旧缓存: %v", path, err)
+		return nil, false
 	}
 	if m.Entries == nil {
 		m.Entries = make(map[string]uploadManifestEntry)
 	}
+	return m, true
+}
+
+func mergeUploadManifestEntries(dst, src *uploadManifest) {
+	if dst == nil || src == nil {
+		return
+	}
+	for k, entry := range src.Entries {
+		existing, ok := dst.Entries[k]
+		if !ok || entry.UpdatedAt > existing.UpdatedAt {
+			dst.Entries[k] = entry
+		}
+	}
+}
+
+func (u *Uploader) loadUploadManifest(localPath string) *uploadManifest {
+	u.manifestMu.Lock()
+	defer u.manifestMu.Unlock()
+	return u.loadUploadManifestLocked(localPath)
+}
+
+func (u *Uploader) loadUploadManifestLocked(localPath string) *uploadManifest {
+	m := &uploadManifest{Version: 1, Entries: make(map[string]uploadManifestEntry)}
+	if strings.TrimSpace(localPath) == "" {
+		return m
+	}
+	if localM, ok := u.readUploadManifestFile(filepath.Join(localPath, uploadManifestFileName)); ok {
+		mergeUploadManifestEntries(m, localM)
+	}
+	if fallbackPath := u.fallbackUploadManifestPath(localPath); fallbackPath != "" {
+		if fallbackM, ok := u.readUploadManifestFile(fallbackPath); ok {
+			mergeUploadManifestEntries(m, fallbackM)
+		}
+	}
+	m.dirty = false
 	return m
 }
 
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	tmpFile, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	cleanup := func() {
+		_ = os.Remove(tmp)
+	}
+	if err := tmpFile.Chmod(perm); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return err
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
+}
+
 func (u *Uploader) saveUploadManifest(localPath string, m *uploadManifest) {
-	if m == nil {
+	if m == nil || !m.dirty || strings.TrimSpace(localPath) == "" {
 		return
 	}
-	m.Version = 1
-	path := filepath.Join(localPath, uploadManifestFileName)
-	tmp := path + ".tmp"
-	data, err := json.MarshalIndent(m, "", "  ")
+	u.manifestMu.Lock()
+	defer u.manifestMu.Unlock()
+
+	merged := u.loadUploadManifestLocked(localPath)
+	for k, entry := range m.Entries {
+		existing, ok := merged.Entries[k]
+		if !ok || entry.UpdatedAt >= existing.UpdatedAt {
+			merged.Entries[k] = entry
+		}
+	}
+	merged.Version = 1
+	data, err := json.MarshalIndent(merged, "", "  ")
 	if err != nil {
 		u.logger.Warnf("序列化上传缓存失败: %v", err)
 		return
 	}
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		u.logger.Warnf("写入上传缓存失败: %v", err)
+	primaryPath := filepath.Join(localPath, uploadManifestFileName)
+	if err := writeFileAtomic(primaryPath, data, 0600); err == nil {
+		m.Entries = merged.Entries
+		m.dirty = false
 		return
-	}
-	if err := os.Rename(tmp, path); err != nil {
+	} else {
+		fallbackPath := u.fallbackUploadManifestPath(localPath)
+		if fallbackPath != "" {
+			if fbErr := writeFileAtomic(fallbackPath, data, 0600); fbErr == nil {
+				m.Entries = merged.Entries
+				m.dirty = false
+				return
+			} else {
+				u.logger.Warnf("写入上传缓存失败 (本地=%v, 备用=%v)", err, fbErr)
+				return
+			}
+		}
 		u.logger.Warnf("保存上传缓存失败: %v", err)
 	}
 }
 
-func uploadManifestKey(task gcfg.UploadTask, relPath string) string {
+func uploadTaskDriverKey(task gcfg.UploadTask) string {
 	driverKey := strings.TrimSpace(task.DriverName)
 	if driverKey == "" {
 		driverKey = strings.TrimSpace(task.CookieName)
 	}
+	return driverKey
+}
+
+func normalizeUploadConflictMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "overwrite":
+		return "overwrite"
+	default:
+		return "skip"
+	}
+}
+
+func uploadManifestKey(task gcfg.UploadTask, relPath string) string {
+	driverKey := uploadTaskDriverKey(task)
 	if driverKey != "" {
 		return strings.Join([]string{task.Name, driverKey, normalizeRemotePath(task.RemotePath), filepath.ToSlash(relPath)}, "|")
 	}
 	return strings.Join([]string{task.Name, normalizeRemotePath(task.RemotePath), filepath.ToSlash(relPath)}, "|")
 }
 
+func manifestEntryReusableForTask(entry uploadManifestEntry, task gcfg.UploadTask) bool {
+	if entry.SHA1 == "" {
+		return false
+	}
+	status := strings.ToLower(strings.TrimSpace(entry.Status))
+	if status == "" || status == "uploaded" {
+		return true
+	}
+	if status == "skipped" {
+		return normalizeUploadConflictMode(task.ConflictMode) == "skip"
+	}
+	return false
+}
+
 func uploadManifestEntryMatches(entry uploadManifestEntry, lf FileEntry) bool {
 	return entry.FileSize == lf.Size && entry.ModTimeUnixNano == lf.ModTime.UnixNano() && entry.SHA1 != ""
 }
 
-func (u *Uploader) cachedFileSHA1(m *uploadManifest, task gcfg.UploadTask, lf FileEntry) (string, bool) {
+func (u *Uploader) findManifestEntry(m *uploadManifest, task gcfg.UploadTask, relPath string) (uploadManifestEntry, bool) {
 	if m == nil {
-		return "", false
+		return uploadManifestEntry{}, false
 	}
-	entry, ok := m.Entries[uploadManifestKey(task, lf.RelPath)]
-	if !ok || !uploadManifestEntryMatches(entry, lf) {
+	if entry, ok := m.Entries[uploadManifestKey(task, relPath)]; ok {
+		return entry, true
+	}
+	wantRemote := normalizeRemotePath(task.RemotePath)
+	wantRel := filepath.ToSlash(relPath)
+	wantDriver := uploadTaskDriverKey(task)
+	var best uploadManifestEntry
+	found := false
+	for _, entry := range m.Entries {
+		if normalizeRemotePath(entry.RemotePath) != wantRemote {
+			continue
+		}
+		if filepath.ToSlash(entry.RelPath) != wantRel {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(entry.DriverName), wantDriver) {
+			continue
+		}
+		if !found || entry.UpdatedAt > best.UpdatedAt {
+			best = entry
+			found = true
+		}
+	}
+	return best, found
+}
+
+func (u *Uploader) cachedFileSHA1(m *uploadManifest, task gcfg.UploadTask, lf FileEntry) (string, bool) {
+	entry, ok := u.findManifestEntry(m, task, lf.RelPath)
+	if !ok || !manifestEntryReusableForTask(entry, task) || !uploadManifestEntryMatches(entry, lf) {
 		return "", false
 	}
 	return strings.ToUpper(entry.SHA1), true
 }
 
 func (u *Uploader) cachedFileHashes(m *uploadManifest, task gcfg.UploadTask, lf FileEntry) (string, string, bool) {
-	if m == nil {
-		return "", "", false
-	}
-	entry, ok := m.Entries[uploadManifestKey(task, lf.RelPath)]
+	entry, ok := u.findManifestEntry(m, task, lf.RelPath)
 	if !ok || !uploadManifestEntryMatches(entry, lf) {
 		return "", "", false
 	}
@@ -658,28 +829,54 @@ func (u *Uploader) calcFileHashesCached(m *uploadManifest, task gcfg.UploadTask,
 	return u.calcFileHashes(lf.AbsPath)
 }
 
-func (u *Uploader) rememberUploadedFile(m *uploadManifest, task gcfg.UploadTask, lf FileEntry, sha1Value, status string, ed2kLink ...string) {
+func (u *Uploader) rememberUploadedFile(m *uploadManifest, task gcfg.UploadTask, lf FileEntry, sha1Value, status string, extras ...string) {
 	if m == nil || sha1Value == "" {
 		return
 	}
 	ed2kVal := ""
-	if len(ed2kLink) > 0 {
-		ed2kVal = strings.TrimSpace(ed2kLink[0])
+	if len(extras) > 0 {
+		ed2kVal = strings.TrimSpace(extras[0])
 	}
-	m.Entries[uploadManifestKey(task, lf.RelPath)] = uploadManifestEntry{
+	pickCodeVal := ""
+	if len(extras) > 1 {
+		pickCodeVal = strings.TrimSpace(extras[1])
+	}
+	key := uploadManifestKey(task, lf.RelPath)
+	next := uploadManifestEntry{
 		TaskName:        task.Name,
+		DriverName:      uploadTaskDriverKey(task),
 		RemotePath:      normalizeRemotePath(task.RemotePath),
 		RelPath:         filepath.ToSlash(lf.RelPath),
 		FileSize:        lf.Size,
 		ModTimeUnixNano: lf.ModTime.UnixNano(),
 		SHA1:            strings.ToUpper(sha1Value),
 		ED2K:            ed2kVal,
+		PickCode:        pickCodeVal,
 		Status:          status,
-		UpdatedAt:       time.Now().Format(time.RFC3339),
+		UpdatedAt:       time.Now().Format(time.RFC3339Nano),
 	}
+	if existing, ok := m.Entries[key]; ok {
+		if next.PickCode == "" && existing.PickCode != "" {
+			next.PickCode = existing.PickCode
+		}
+		if existing.TaskName == next.TaskName &&
+			existing.DriverName == next.DriverName &&
+			existing.RemotePath == next.RemotePath &&
+			existing.RelPath == next.RelPath &&
+			existing.FileSize == next.FileSize &&
+			existing.ModTimeUnixNano == next.ModTimeUnixNano &&
+			existing.SHA1 == next.SHA1 &&
+			existing.ED2K == next.ED2K &&
+			existing.PickCode == next.PickCode &&
+			existing.Status == next.Status {
+			return
+		}
+	}
+	m.Entries[key] = next
+	m.dirty = true
 }
 
-func (u *Uploader) skipFileFromUploadManifest(ctx context.Context, drv UploadDriver, taskIndex, fileIndex int, task gcfg.UploadTask, lf FileEntry, sha1Value string) {
+func (u *Uploader) skipFileFromUploadManifest(ctx context.Context, drv UploadDriver, taskIndex, fileIndex int, task gcfg.UploadTask, lf FileEntry, sha1Value, pickCode string) {
 	u.updateFileProgress(taskIndex, fileIndex, StatusSkipped, "已有本地上传缓存(SHA1匹配)")
 	u.mu.Lock()
 	progress := u.progress[taskIndex]
@@ -689,7 +886,7 @@ func (u *Uploader) skipFileFromUploadManifest(ctx context.Context, drv UploadDri
 	}
 	u.mu.Unlock()
 	u.logger.Infof("[%s] 跳过(本地上传缓存): %s", task.Name, lf.RelPath)
-	u.generateStrmIfNeeded(ctx, drv, task, lf.RelPath, "", filepath.Base(lf.RelPath), "")
+	u.generateStrmIfNeeded(ctx, drv, task, lf.RelPath, "", filepath.Base(lf.RelPath), pickCode)
 }
 
 func (u *Uploader) scanLocalFiles(localPath string) ([]FileEntry, error) {
@@ -702,7 +899,7 @@ func (u *Uploader) scanLocalFiles(localPath string) ([]FileEntry, error) {
 		if info.IsDir() {
 			return nil
 		}
-		if filepath.Base(path) == uploadManifestFileName || filepath.Base(path) == uploadManifestFileName+".tmp" {
+		if isIgnoredUploadFile(path) {
 			return nil
 		}
 
@@ -726,28 +923,38 @@ func (u *Uploader) scanLocalFiles(localPath string) ([]FileEntry, error) {
 
 func (u *Uploader) pendingFilesAfterUploadHistory(ctx context.Context, drv UploadDriver, taskIndex int, task gcfg.UploadTask, localFiles []FileEntry, manifest *uploadManifest) []indexedFile {
 	pending := make([]indexedFile, 0, len(localFiles))
-	if u.store == nil || u.store.DB == nil || u.store.UploadRecords == nil {
-		for i, lf := range localFiles {
-			if sha1Value, ok := u.cachedFileSHA1(manifest, task, lf); ok {
-				u.skipFileFromUploadManifest(ctx, drv, taskIndex, i, task, lf, sha1Value)
-				continue
-			}
-			pending = append(pending, indexedFile{Index: i, File: lf})
-		}
-		return pending
-	}
+	hasDB := u.store != nil && u.store.DB != nil && u.store.UploadRecords != nil
 
 	for i, lf := range localFiles {
 		if err := ctx.Err(); err != nil {
 			return pending
 		}
 
-		if sha1Value, ok := u.cachedFileSHA1(manifest, task, lf); ok {
-			u.skipFileFromUploadManifest(ctx, drv, taskIndex, i, task, lf, sha1Value)
+		if entry, ok := u.findManifestEntry(manifest, task, lf.RelPath); ok && manifestEntryReusableForTask(entry, task) && uploadManifestEntryMatches(entry, lf) {
+			u.skipFileFromUploadManifest(ctx, drv, taskIndex, i, task, lf, strings.ToUpper(entry.SHA1), entry.PickCode)
 			continue
 		}
 
-		record, err := u.store.UploadRecords.GetLatestReusable(u.store.DB, task.Name, lf.AbsPath, lf.Size)
+		// 如果仅修改时间变化（如挂载精度差异、硬链/touch）而大小一致，按 SHA1 复核本地缓存，避免重复上传。
+		if entry, ok := u.findManifestEntry(manifest, task, lf.RelPath); ok && manifestEntryReusableForTask(entry, task) && entry.FileSize == lf.Size {
+			localSHA1, err := u.calcFileSHA1(lf.AbsPath)
+			if err == nil && strings.EqualFold(entry.SHA1, localSHA1) {
+				status := strings.TrimSpace(entry.Status)
+				if status == "" {
+					status = "uploaded"
+				}
+				u.rememberUploadedFile(manifest, task, lf, localSHA1, status, entry.ED2K, entry.PickCode)
+				u.skipFileFromUploadManifest(ctx, drv, taskIndex, i, task, lf, localSHA1, entry.PickCode)
+				continue
+			}
+		}
+
+		if !hasDB {
+			pending = append(pending, indexedFile{Index: i, File: lf})
+			continue
+		}
+
+		record, err := u.store.UploadRecords.GetLatestReusableForTarget(u.store.DB, task.Name, uploadTaskDriverKey(task), lf.AbsPath, task.RemotePath, lf.Size)
 		if err != nil {
 			u.logger.Warnf("[%s] 查询上传记录失败 %s: %v", task.Name, lf.RelPath, err)
 			pending = append(pending, indexedFile{Index: i, File: lf})
@@ -770,7 +977,7 @@ func (u *Uploader) pendingFilesAfterUploadHistory(ctx context.Context, drv Uploa
 		}
 
 		u.updateFileProgress(taskIndex, i, StatusSkipped, "已有成功上传记录(SHA1匹配)")
-		u.rememberUploadedFile(manifest, task, lf, localSHA1, "uploaded")
+		u.rememberUploadedFile(manifest, task, lf, localSHA1, "uploaded", record.ED2K)
 		u.mu.Lock()
 		progress := u.progress[taskIndex]
 		if progress != nil && i >= 0 && i < len(progress.Files) {
@@ -1025,6 +1232,12 @@ func (u *Uploader) executeTask(ctx context.Context, taskIndex int, task gcfg.Upl
 			remoteDirID, err = u.ensureRemoteDir(ctx, d, remoteIndex, remoteDir)
 			if err != nil {
 				u.logger.Warnf("[%s] 创建/定位远程目录失败 %s: %v", task.Name, remoteDir, err)
+				for _, item := range localGroups[remoteDir] {
+					msg := fmt.Sprintf("创建/定位远程目录失败: %v", err)
+					u.updateFileProgress(taskIndex, item.Index, StatusFailed, msg)
+					u.incrementTaskFailed(taskIndex)
+					u.recordUpload(task.Name, filepath.Base(item.File.RelPath), item.File.AbsPath, task.RemotePath, item.File.Size, "", "failed", "", msg)
+				}
 				continue
 			}
 			remoteIndex.cacheDirID(remoteDir, remoteDirID)
@@ -1032,11 +1245,16 @@ func (u *Uploader) executeTask(ctx context.Context, taskIndex int, task gcfg.Upl
 
 		remoteFiles, err := u.listRemoteChildren(ctx, d, remoteDirID, remoteIndex, remoteDir)
 		if err != nil {
-			u.logger.Warnf("[%s] 列出远程目录失败（降级为空目录） %s: %v", task.Name, remoteDir, err)
-			remoteFiles = make(map[string]*vfs.File)
-		} else {
-			remoteIndex.markChecked(remoteDir)
+			u.logger.Errorf("[%s] 列出远程目录失败，跳过该目录以防重复上传 %s: %v", task.Name, remoteDir, err)
+			for _, item := range localGroups[remoteDir] {
+				msg := fmt.Sprintf("列出远程目录失败: %v", err)
+				u.updateFileProgress(taskIndex, item.Index, StatusFailed, msg)
+				u.incrementTaskFailed(taskIndex)
+				u.recordUpload(task.Name, filepath.Base(item.File.RelPath), item.File.AbsPath, task.RemotePath, item.File.Size, "", "failed", "", msg)
+			}
+			continue
 		}
+		remoteIndex.markChecked(remoteDir)
 
 		for _, item := range localGroups[remoteDir] {
 			if err := ctx.Err(); err != nil {
@@ -1098,8 +1316,12 @@ func (u *Uploader) executeSingleFile(ctx context.Context, taskIndex int, task gc
 		}
 		remoteFiles, err := u.listRemoteChildren(ctx, d, remoteDirID, remoteIndex, dir)
 		if err != nil {
-			u.logger.Warnf("[%s] 列出远程目录失败（降级为空目录） %s: %v", task.Name, dir, err)
-			remoteFiles = make(map[string]*vfs.File)
+			msg := fmt.Sprintf("列出远程目录失败: %v", err)
+			u.logger.Errorf("[%s] 列出远程目录失败，中止单文件上传以防重复 %s: %v", task.Name, dir, err)
+			u.updateFileProgress(taskIndex, 0, StatusFailed, msg)
+			u.incrementTaskFailed(taskIndex)
+			u.recordUpload(task.Name, filepath.Base(file.RelPath), file.AbsPath, task.RemotePath, file.Size, "", "failed", "", msg)
+			return
 		}
 		if candidate := u.processFile(ctx, d, taskIndex, 0, file, remoteDirID, task, remoteFiles, false, manifest); candidate != nil {
 			u.generateStrmForNormalUploads(ctx, d, task, []uploadStrmCandidate{*candidate})
@@ -1207,16 +1429,25 @@ func (u *Uploader) processFile(ctx context.Context, d UploadDriver, taskIndex in
 
 	u.updateFileProgress(taskIndex, fileIndex, StatusUploading, "")
 	if err := ctx.Err(); err != nil {
-		u.updateFileProgress(taskIndex, fileIndex, StatusFailed, "任务已取消")
-		u.recordUpload(task.Name, filepath.Base(lf.RelPath), lf.AbsPath, task.RemotePath, lf.Size, "", "failed", "", "任务已取消")
+		u.updateFileProgress(taskIndex, fileIndex, StatusCanceled, "任务已取消")
 		return nil
 	}
 
 	localSHA1, localED2K, err := u.calcFileHashesCached(manifest, task, lf)
 	if err != nil {
 		u.updateFileProgress(taskIndex, fileIndex, StatusFailed, fmt.Sprintf("计算SHA1失败: %v", err))
+		u.incrementTaskFailed(taskIndex)
 		u.logger.Errorf("[%s] 计算SHA1失败 %s: %v", task.Name, lf.RelPath, err)
-		u.recordUpload(task.Name, filepath.Base(lf.RelPath), lf.AbsPath, task.RemotePath, lf.Size, "", "failed", "", fmt.Sprintf("计算SHA1失败: %v", err))
+		u.recordUploadForTask(task, filepath.Base(lf.RelPath), lf.AbsPath, task.RemotePath, lf.Size, "", "", "failed", "", fmt.Sprintf("计算SHA1失败: %v", err))
+		return nil
+	}
+
+	if stat, statErr := os.Stat(lf.AbsPath); statErr != nil || stat.Size() != lf.Size || (!lf.ModTime.IsZero() && !stat.ModTime().Equal(lf.ModTime)) {
+		u.updateFileProgress(taskIndex, fileIndex, StatusSkipped, "文件仍在写入中，等待下次同步")
+		u.mu.Lock()
+		progress.Skipped++
+		u.mu.Unlock()
+		u.logger.Infof("[%s] 跳过(文件仍在写入中): %s", task.Name, lf.RelPath)
 		return nil
 	}
 
@@ -1225,6 +1456,7 @@ func (u *Uploader) processFile(ctx context.Context, d UploadDriver, taskIndex in
 	u.mu.Unlock()
 
 	fileName := filepath.Base(lf.RelPath)
+	conflictMode := normalizeUploadConflictMode(task.ConflictMode)
 
 	if rf, exists := remoteFiles[fileName]; exists {
 		if rf.Sha1 != "" && strings.EqualFold(rf.Sha1, localSHA1) {
@@ -1234,29 +1466,33 @@ func (u *Uploader) processFile(ctx context.Context, d UploadDriver, taskIndex in
 			progress.Skipped++
 			u.mu.Unlock()
 			u.logger.Infof("[%s] 跳过(相同): %s", task.Name, lf.RelPath)
-			u.recordUploadWithED2K(task.Name, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, localED2K, "skipped", "", "远程已存在相同文件(SHA1匹配)")
-			u.rememberUploadedFile(manifest, task, lf, localSHA1, "uploaded", localED2K)
+			u.recordUploadForTask(task, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, localED2K, "skipped", "", "远程已存在相同文件(SHA1匹配)")
+			u.rememberUploadedFile(manifest, task, lf, localSHA1, "uploaded", localED2K, rf.PickCode)
+			u.saveUploadManifest(task.LocalPath, manifest)
 			u.generateStrmIfNeeded(ctx, d, task, lf.RelPath, dirID, fileName, rf.PickCode)
 			return nil
 		}
 
-		if task.ConflictMode == "skip" {
+		if conflictMode == "skip" {
 			u.updateFileProgress(taskIndex, fileIndex, StatusSkipped, "远程存在同名文件(冲突策略:跳过)")
 			u.mu.Lock()
 			progress.Files[fileIndex].RemoteSHA1 = rf.Sha1
 			progress.Skipped++
 			u.mu.Unlock()
 			u.logger.Infof("[%s] 跳过(冲突): %s", task.Name, lf.RelPath)
-			u.recordUpload(task.Name, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, "skipped", "", "远程存在同名文件(冲突策略:跳过)")
+			u.recordUploadForTask(task, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, "", "skipped", "", "远程存在同名文件(冲突策略:跳过)")
+			u.rememberUploadedFile(manifest, task, lf, localSHA1, "skipped", localED2K)
+			u.saveUploadManifest(task.LocalPath, manifest)
 			return nil
 		}
 
-		if task.ConflictMode == "overwrite" {
+		if conflictMode == "overwrite" {
 			u.logger.Infof("[%s] 覆盖: %s (远程SHA1=%s, 本地SHA1=%s)", task.Name, lf.RelPath, rf.Sha1, localSHA1)
 			if err := d.Delete(ctx, rf.ID); err != nil {
 				u.updateFileProgress(taskIndex, fileIndex, StatusFailed, fmt.Sprintf("删除远程旧文件失败: %v", err))
+				u.incrementTaskFailed(taskIndex)
 				u.logger.Errorf("[%s] 删除远程旧文件失败 %s: %v", task.Name, lf.RelPath, err)
-				u.recordUpload(task.Name, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, "failed", "", fmt.Sprintf("删除远程旧文件失败: %v", err))
+				u.recordUploadForTask(task, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, "", "failed", "", fmt.Sprintf("删除远程旧文件失败: %v", err))
 				return nil
 			}
 			delete(remoteFiles, fileName)
@@ -1314,12 +1550,13 @@ func (u *Uploader) processFile(ctx context.Context, d UploadDriver, taskIndex in
 	progress.Completed++
 	u.mu.Unlock()
 	u.logger.Infof("[%s] %s: %s", task.Name, statusMsg, lf.RelPath)
-	u.recordUploadWithED2K(task.Name, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, localED2K, "uploaded", uploadType, statusMsg)
-	u.rememberUploadedFile(manifest, task, lf, localSHA1, "uploaded", localED2K)
 	pickCode := ""
 	if uploadResult != nil {
 		pickCode = uploadResult.PickCode
 	}
+	u.recordUploadForTask(task, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, localED2K, "uploaded", uploadType, statusMsg)
+	u.rememberUploadedFile(manifest, task, lf, localSHA1, "uploaded", localED2K, pickCode)
+	u.saveUploadManifest(task.LocalPath, manifest)
 	if uploadType == "normal" {
 		return &uploadStrmCandidate{
 			RelPath:     lf.RelPath,
@@ -1375,10 +1612,18 @@ func (u *Uploader) recordUpload(taskName, fileName, filePath, remotePath string,
 }
 
 func (u *Uploader) recordUploadWithED2K(taskName, fileName, filePath, remotePath string, fileSize int64, sha1, ed2kLink, status, uploadType, message string) {
+	u.recordUploadWithMeta(taskName, "", fileName, filePath, remotePath, fileSize, sha1, ed2kLink, status, uploadType, message)
+}
+
+func (u *Uploader) recordUploadForTask(task gcfg.UploadTask, fileName, filePath, remotePath string, fileSize int64, sha1, ed2kLink, status, uploadType, message string) {
+	u.recordUploadWithMeta(task.Name, uploadTaskDriverKey(task), fileName, filePath, remotePath, fileSize, sha1, ed2kLink, status, uploadType, message)
+}
+
+func (u *Uploader) recordUploadWithMeta(taskName, driverName, fileName, filePath, remotePath string, fileSize int64, sha1, ed2kLink, status, uploadType, message string) {
 	if u.store == nil {
 		return
 	}
-	if err := u.store.RecordUploadWithED2K(taskName, fileName, filePath, remotePath, fileSize, sha1, ed2kLink, status, uploadType, message); err != nil {
+	if err := u.store.RecordUploadWithMeta(taskName, driverName, fileName, filePath, remotePath, fileSize, sha1, ed2kLink, status, uploadType, message); err != nil {
 		u.logger.Warnf("[%s] 写入上传记录失败: %v", taskName, err)
 	}
 }
@@ -1414,13 +1659,21 @@ func (u *Uploader) generateStrmIfNeeded(ctx context.Context, drv UploadDriver, t
 	for _, match := range matches {
 		resolvedName, resolvedType := resolveUploadStrmTargetStorage(cfg, match.Task, storageName, storageType)
 		taskPickCode := pickCode
-		if !isCustomVFSStorage(resolvedType) && strmTaskUsesPickCode(match.Task) && taskPickCode == "" && targetDirID != "" {
-			resolved, err := resolveUploadedPickCode(ctx, drv, targetDirID, fileName)
-			if err != nil {
-				u.logger.Warnf("[%s] 获取上传文件 pickCode 失败，跳过 STRM 任务 #%d (%s): %v", task.Name, match.Index, match.Task.Name, err)
-				continue
+		if !isCustomVFSStorage(resolvedType) && strmTaskUsesPickCode(match.Task) && taskPickCode == "" {
+			if targetDirID != "" {
+				resolved, err := resolveUploadedPickCode(ctx, drv, targetDirID, fileName)
+				if err != nil {
+					u.logger.Warnf("[%s] 获取上传文件 pickCode 失败，跳过 STRM 任务 #%d (%s): %v", task.Name, match.Index, match.Task.Name, err)
+					continue
+				}
+				taskPickCode = resolved
+			} else if pathDrv, ok := drv.(interface {
+				GetFileByPath(ctx context.Context, path string) (*vfs.File, error)
+			}); ok && pathDrv != nil {
+				if existingFile, err := pathDrv.GetFileByPath(ctx, remotePath); err == nil && existingFile != nil && existingFile.PickCode != "" {
+					taskPickCode = existingFile.PickCode
+				}
 			}
-			taskPickCode = resolved
 		}
 		if err := writeUploadStrmWithStorage(cfg, match.Task, remotePath, task.Name, cfg.RedirectHostForPort(match.Task.RedirectPort), taskPickCode, resolvedName, resolvedType, u.logger); err != nil {
 			u.logger.Warnf("[%s] 生成 STRM 失败，任务 #%d (%s): %v", task.Name, match.Index, match.Task.Name, err)
@@ -1651,6 +1904,13 @@ func writeUploadStrmWithStorage(cfg *gcfg.Config, task gcfg.StrmTask, remotePath
 		entry.StorageName = strings.TrimSpace(storageName)
 		entry.PickCode = ""
 	} else if preferPickCode && pickCode == "" {
+		if strings.EqualFold(mode, "skip") {
+			if relStrm, err := strmpath.ExpectedStrmRelPath(remotePath, cleanRoot, task.StripPrefix); err == nil && relStrm != "" {
+				if _, statErr := os.Stat(filepath.Join(outputDir, filepath.FromSlash(relStrm))); statErr == nil {
+					return nil
+				}
+			}
+		}
 		return fmt.Errorf("所选 STRM 任务为 pickcode 形式，但上传文件缺少 pickCode")
 	}
 	created, skipped, overwritten, failed, _ := strm.WriteStrmFilesDetailed(
@@ -1810,6 +2070,34 @@ func (u *Uploader) IsRunning(taskIndex int) bool {
 
 	_, ok := u.running[taskIndex]
 	return ok
+}
+
+func (u *Uploader) HasRunningAtOrAfter(taskIndex int) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	for idx := range u.running {
+		if idx >= taskIndex {
+			return true
+		}
+	}
+	return false
+}
+
+func (u *Uploader) RemoveTaskState(deletedIndex int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	delete(u.progress, deletedIndex)
+	nextProgress := make(map[int]*TaskProgress, len(u.progress))
+	for idx, p := range u.progress {
+		if idx > deletedIndex {
+			nextProgress[idx-1] = p
+		} else {
+			nextProgress[idx] = p
+		}
+	}
+	u.progress = nextProgress
 }
 
 func timePtr(t time.Time) *time.Time {
