@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -151,6 +152,7 @@ type Redir302 struct {
 	logger           *zap.Logger
 	driverMgr        *driver115.Driver115Mgr
 	driverEntries    []*driverEntry
+	storageEntries   []*driverEntry
 	guestEntries     []*guestEntry
 	embyUserGuests   map[string]*guestEntry
 	stickyMap        sync.Map
@@ -436,6 +438,9 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 			debugLogf("[redir302] %s Emby item %s current source is not standard Hexgate STRM, passing through\n", time.Now().Format("15:04:05"), itemID)
 			return r.proxyEmbyOrNext(w, req, next)
 		}
+		if storageName, storagePath, ok := embyStorageFromCacheValue(source115); ok {
+			return r.serveStorageStream(w, req, next, storageName, storagePath, clientIP, userAgent)
+		}
 		sourceKey := playbackSourceKey(source115)
 		forceRefresh := !r.hasPlaybackLeaseForSource(sourceKey, clientIP, userAgent) && r.shouldForceRefreshPlayback(clientIP, source115, userAgent, req.Method, req.Header.Get("Range"))
 
@@ -509,6 +514,13 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 				time.Now().Format("15:04:05"), req.Host, req.URL.Path, r.StandardSTRMHost, standardSTRMPath)
 		}
 		return r.proxyEmbyOrNext(w, req, next)
+	}
+
+	if storageName := strings.TrimSpace(req.URL.Query().Get("storage")); storageName != "" {
+		filePath := strings.TrimSpace(req.URL.Query().Get("path"))
+		if filePath != "" {
+			return r.serveStorageStream(w, req, next, storageName, filePath, clientIP, userAgent)
+		}
 	}
 
 	pickCode := req.URL.Query().Get("pickcode")

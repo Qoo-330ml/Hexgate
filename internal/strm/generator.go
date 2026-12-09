@@ -49,6 +49,7 @@ type StrmDirTreeEntryExporter interface {
 type MediaEntry struct {
 	Path          string `json:"path"`
 	PickCode      string `json:"pick_code,omitempty"`
+	StorageName   string `json:"storage_name,omitempty"`
 	MediaType     string `json:"media_type,omitempty"`
 	TMDBID        int    `json:"tmdb_id,omitempty"`
 	PipelineJobID uint   `json:"pipeline_job_id,omitempty"`
@@ -68,6 +69,8 @@ type TaskConfig struct {
 	OutputDir        string
 	StripPrefix      int
 	StrmFormat       string
+	StorageName      string
+	StorageType      string
 	DownloadMetadata bool
 }
 
@@ -298,7 +301,10 @@ func WriteStrmFilesDetailed(redirectHost string, mode string, stripPrefix int, a
 
 		content := fmt.Sprintf("%s/strm/api/302?path=%s",
 			redirectHost, escapeStrmQueryValue(entry.Path))
-		if preferPickCode && entry.PickCode != "" {
+		if strings.TrimSpace(entry.StorageName) != "" {
+			content = fmt.Sprintf("%s/strm/api/302?storage=%s&path=%s",
+				redirectHost, escapeStrmQueryValue(strings.TrimSpace(entry.StorageName)), escapeStrmQueryValue(entry.Path))
+		} else if preferPickCode && entry.PickCode != "" {
 			content = fmt.Sprintf("%s/strm/api/302?pickcode=%s&path=%s",
 				redirectHost, escapeStrmQueryValue(entry.PickCode), escapeStrmQueryValue(entry.Path))
 		}
@@ -340,11 +346,12 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 	log("输出: %s", outputDir)
 	log("模式: %s | 剔除前缀: %d | STRM形式: %s", task.Mode, task.StripPrefix, task.StrmFormat)
 
+	isCustomStorage := strings.TrimSpace(task.StorageType) != "" && !strings.EqualFold(strings.TrimSpace(task.StorageType), "115")
 	strmFormat := strings.ToLower(strings.TrimSpace(task.StrmFormat))
 	if strmFormat != "path" && strmFormat != "pickcode" {
 		strmFormat = "pickcode"
 	}
-	preferPickCode := strmFormat == "pickcode"
+	preferPickCode := !isCustomStorage && strmFormat == "pickcode"
 
 	seen := make(map[string]bool)
 	allMedia := make([]MediaEntry, 0, len(entries))
@@ -365,6 +372,9 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 		if !IsMediaFile(filepath.Base(entry.Path), cfg.MediaExtMap) {
 			log("跳过非媒体文件: %s", entry.Path)
 			continue
+		}
+		if isCustomStorage && entry.StorageName == "" {
+			entry.StorageName = strings.TrimSpace(task.StorageName)
 		}
 		if preferPickCode && entry.PickCode == "" {
 			file, err := drv.GetFileByPath(ctx, entry.Path)
@@ -393,7 +403,9 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 	stats.Failed += failed
 	stats.Written = written
 
-	SavePickCodesToDB(allMedia, log)
+	if !isCustomStorage {
+		SavePickCodesToDB(allMedia, log)
+	}
 
 	elapsed := time.Since(startTime).Round(time.Millisecond)
 	stats.Duration = elapsed
@@ -687,13 +699,43 @@ func GenerateForPath(ctx context.Context, drv StrmDriver, rootPath, outputDir st
 
 	var allFiles []MediaEntry
 
+	isCustomStorage := strings.TrimSpace(task.StorageType) != "" && !strings.EqualFold(strings.TrimSpace(task.StorageType), "115")
 	strmFormat := strings.ToLower(strings.TrimSpace(task.StrmFormat))
 	if strmFormat != "path" && strmFormat != "pickcode" {
 		strmFormat = "pickcode"
 	}
-	preferPickCode := strmFormat == "pickcode"
+	preferPickCode := !isCustomStorage && strmFormat == "pickcode"
 
-	if preferPickCode {
+	if isCustomStorage {
+		log("使用 %s 网盘存储扫描目录树 (%s)...", task.StorageType, task.StorageName)
+		var treeFiles []models.File
+		var err error
+		if entryExporter, ok := drv.(StrmDirTreeEntryExporter); ok {
+			treeFiles, err = entryExporter.ExportStrmDirTreeEntries(ctx, rootCID, cleanRoot, 5*time.Minute)
+		} else if entryExporter, ok := drv.(DirTreeEntryExporter); ok {
+			treeFiles, err = entryExporter.ExportDirTreeEntries(ctx, rootCID, cleanRoot, 5*time.Minute)
+		} else {
+			return stats, fmt.Errorf("当前存储驱动不支持目录树扫描")
+		}
+		if err != nil {
+			return stats, fmt.Errorf("网盘目录扫描失败：%v", err)
+		}
+		log("网盘目录扫描完成，共 %d 个条目", len(treeFiles))
+		allFiles = make([]MediaEntry, 0, len(treeFiles))
+		for _, f := range treeFiles {
+			if f.IsDir() {
+				continue
+			}
+			allFiles = append(allFiles, MediaEntry{
+				Path:        f.Path,
+				PickCode:    f.PickCode,
+				StorageName: strings.TrimSpace(task.StorageName),
+			})
+		}
+		if len(allFiles) == 0 {
+			return stats, fmt.Errorf("网盘目录扫描返回空列表，已停止生成以避免空跑")
+		}
+	} else if preferPickCode {
 		log("使用 115 常规同步 (CID: %s)...", rootCID)
 		var treeFiles []models.File
 		var err error
@@ -748,7 +790,9 @@ func GenerateForPath(ctx context.Context, drv StrmDriver, rootPath, outputDir st
 	stats.Failed = failed
 	stats.Written = written
 
-	SavePickCodesToDB(allMedia, log)
+	if !isCustomStorage {
+		SavePickCodesToDB(allMedia, log)
+	}
 
 	if task.DownloadMetadata {
 		metadataFiles := FilterByExt(allFiles, cfg.MetadataExtMap)

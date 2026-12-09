@@ -91,6 +91,11 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	admin.POST("/115/cookie/account/info", cookie115AccountInfo)
 	admin.GET("/115/folders", list115Folders)
 
+	storages := admin.Group("/storages")
+	storages.GET("", listConfiguredStorages)
+	storages.POST("/test", testConfiguredStorage)
+	storages.GET("/folders", listStorageFolders)
+
 	files := admin.Group("/files")
 	files.GET("/roots", getFileManagerRoots)
 	files.GET("/:source/list", listManagedFiles)

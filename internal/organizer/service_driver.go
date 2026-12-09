@@ -18,38 +18,59 @@ type organizerRemoteDriver interface {
 }
 
 func (s *Service) buildDualDriverForTask(cfg *gcfg.Config, taskIndex int) (*dualdriver.DualDriver, error) {
-	var cookieName string
-	var cookieValue string
 	task := cfg.Organizer.Tasks[taskIndex]
-	if strings.TrimSpace(task.DriverName) != "" {
-		ref := cfg.FindIdleDualDriverByName(task.DriverName, playbackstate.HasActiveAccount)
-		if ref == nil || ref.Cookie == nil || strings.TrimSpace(ref.Cookie.Cookie) == "" {
-			return nil, fmt.Errorf("识别整理任务指定的 Cookie 账号不可用: %s", task.DriverName)
+	requested := strings.TrimSpace(task.DriverName)
+
+	// 优先按名称匹配配置的非 115 网盘存储（WebDAV / OpenList）。
+	if requested != "" {
+		if storage := cfg.FindStorageByName(requested); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), requested) {
+			dd, err := dualdriver.NewStorageDualDriver(*storage)
+			if err != nil {
+				return nil, fmt.Errorf("初始化网盘存储失败 [%s]: %w", requested, err)
+			}
+			if err := dd.LoginCheck(); err != nil {
+				return nil, fmt.Errorf("网盘存储连接检查失败 [%s]: %w", requested, err)
+			}
+			return dd, nil
 		}
-		cookieName = strings.TrimSpace(ref.Cookie.Name)
-		cookieValue = ref.Cookie.Cookie
-	} else {
-		ref := cfg.FindIdleDualDriverByName("", playbackstate.HasActiveAccount)
-		if ref == nil || ref.Cookie == nil || strings.TrimSpace(ref.Cookie.Cookie) == "" {
-			return nil, fmt.Errorf("识别整理需要可用的 Cookie 账号")
-		}
-		cookieName = strings.TrimSpace(ref.Cookie.Name)
-		cookieValue = ref.Cookie.Cookie
-	}
-	if cookieName == "" {
-		cookieName = "organizer"
 	}
 
-	cookieDrv := &driver115.Driver115{}
-	cookieDrv.SetAccountName(cookieName)
-	cookieDrv.FromJSON([]byte(`{"cookie":"` + cookieValue + `"}`))
-	if err := cookieDrv.LoginCheck(); err != nil {
-		return nil, fmt.Errorf("Cookie 登录失败 [%s]: %w", cookieName, err)
+	ref := cfg.FindIdleDualDriverByName(requested, playbackstate.HasActiveAccount)
+	if ref != nil && ref.Cookie != nil && strings.TrimSpace(ref.Cookie.Cookie) != "" {
+		cookieName := strings.TrimSpace(ref.Cookie.Name)
+		if cookieName == "" {
+			cookieName = "organizer"
+		}
+		cookieDrv := &driver115.Driver115{}
+		cookieDrv.SetAccountName(cookieName)
+		cookieDrv.FromJSON([]byte(`{"cookie":"` + ref.Cookie.Cookie + `"}`))
+		if err := cookieDrv.LoginCheck(); err != nil {
+			return nil, fmt.Errorf("Cookie 登录失败 [%s]: %w", cookieName, err)
+		}
+
+		dd := dualdriver.NewDualDriver(cookieDrv)
+		dd.SetQPS(cfg.Cookies.QPS)
+		return dd, nil
 	}
 
-	dd := dualdriver.NewDualDriver(cookieDrv)
-	dd.SetQPS(cfg.Cookies.QPS)
-	return dd, nil
+	// 未指定驱动名且无可用 115 Cookie 时，回落到首个已启用的 WebDAV / OpenList 存储。
+	if requested == "" {
+		if storage := cfg.FindStorageByName(""); storage != nil {
+			dd, err := dualdriver.NewStorageDualDriver(*storage)
+			if err != nil {
+				return nil, fmt.Errorf("初始化默认网盘存储失败 [%s]: %w", storage.Name, err)
+			}
+			if err := dd.LoginCheck(); err != nil {
+				return nil, fmt.Errorf("默认网盘存储连接检查失败 [%s]: %w", storage.Name, err)
+			}
+			return dd, nil
+		}
+	}
+
+	if requested != "" {
+		return nil, fmt.Errorf("识别整理任务指定的网盘驱动不可用: %s", task.DriverName)
+	}
+	return nil, fmt.Errorf("识别整理需要可用的 115 账号或 WebDAV/OpenList 网盘存储")
 }
 
 func (s *Service) log(level, format string, args ...interface{}) {

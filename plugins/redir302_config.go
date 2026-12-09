@@ -245,14 +245,37 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 		r.logger.Info("personal guest cookie loaded", zap.Strings("emby_user_ids", userIDs), zap.String("name", name), zap.Bool("api_qps_limited", false))
 	}
 
+	var storageEntries []*driverEntry
+	for _, se := range cfg.ActiveStorages() {
+		dd, err := dualdriver.NewStorageDualDriver(se)
+		if err != nil {
+			if r.logger != nil {
+				r.logger.Warn("init custom storage driver failed", zap.String("name", se.Name), zap.String("type", se.Type), zap.Error(err))
+			}
+			continue
+		}
+		storageEntries = append(storageEntries, &driverEntry{
+			dualDriver:      dd,
+			name:            strings.TrimSpace(se.Name),
+			configName:      strings.TrimSpace(se.Name),
+			downloadLimiter: rate.NewLimiter(rate.Limit(downloadQPS), 1),
+		})
+		if r.logger != nil {
+			r.logger.Info("custom cloud storage loaded", zap.String("name", se.Name), zap.String("type", se.Type))
+		}
+	}
+
 	r.driverMgr = driverMgr
 	r.driverEntries = driverEntries
+	r.storageEntries = storageEntries
 	r.guestEntries = guestEntries
 	r.embyUserGuests = embyUserGuests
 	r.guestLastUsed = make(map[string]time.Time)
 	r.userAccountsLoadedAt = time.Now()
 	if len(driverEntries) > 0 {
 		r.cdnClient = driverEntries[0].dualDriver.CDNClient()
+	} else if len(storageEntries) > 0 {
+		r.cdnClient = storageEntries[0].dualDriver.CDNClient()
 	} else {
 		r.cdnClient = nil
 	}

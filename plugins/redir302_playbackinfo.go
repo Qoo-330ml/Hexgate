@@ -424,6 +424,11 @@ func extract115SourceFromString(raw string, standardHost string) string {
 	if standardHost == "" || !strings.EqualFold(u.Host, standardHost) {
 		return ""
 	}
+	if storage := strings.TrimSpace(u.Query().Get("storage")); storage != "" {
+		if path := strings.TrimSpace(u.Query().Get("path")); path != "" {
+			return embyStorageCacheValue(storage, path)
+		}
+	}
 	if path := u.Query().Get("path"); path != "" {
 		return path
 	}
@@ -446,7 +451,7 @@ func embyPickCodeFromCacheValue(value string) (string, bool) {
 }
 
 func embyPathFromCacheValue(value string) (string, bool) {
-	if value == "" || strings.HasPrefix(value, embyPickCodeCachePrefix) {
+	if value == "" || strings.HasPrefix(value, embyPickCodeCachePrefix) || strings.HasPrefix(value, embyStorageCachePrefix) {
 		return "", false
 	}
 	return value, true

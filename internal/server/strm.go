@@ -11,10 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/Qoo-330ml/Hexgate/internal/driver115"
-	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
-	"github.com/Qoo-330ml/Hexgate/internal/playbackstate"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
 )
 
@@ -195,50 +192,36 @@ func runStrmTaskWithEntries(ctx context.Context, taskIndex int, entries []strm.M
 		return err
 	}
 
-	driverRef := cfg.FindIdleDualDriverByName(task.DriverName, playbackstate.HasActiveAccount)
-	if driverRef == nil {
-		err := fmt.Errorf("没有配置有效的 Cookie 驱动")
-		store.LogSystem("error", "strm", err.Error())
-		return err
+	resolved, drvErr := resolveServerDualDriver(cfg, task.DriverName)
+	if drvErr != nil {
+		store.LogSystem("error", "strm", drvErr.Error())
+		return drvErr
 	}
-
 	logFn := func(format string, args ...interface{}) {
 		msg := fmt.Sprintf(format, args...)
 		logger.Infof("[strm] " + msg)
 	}
+	logFn("使用存储驱动 [%s]: %s", resolved.StorageType, resolved.Name)
 
-	var cookieDrv *driver115.Driver115
-	if driverRef.Cookie != nil {
-		d := &driver115.Driver115{}
-		d.SetAccountName(driverRef.Cookie.Name)
-		d.FromJSON([]byte(`{"cookie":"` + driverRef.Cookie.Cookie + `"}`))
-		if err := d.LoginCheck(); err != nil {
-			store.LogSystem("error", "strm", fmt.Sprintf("Cookie 登录失败: %v", err))
-			return err
-		}
-		cookieDrv = d
-		logFn("使用 115 Cookie 驱动: %s", driverRef.Cookie.Name)
-	}
-	if cookieDrv == nil {
-		err := fmt.Errorf("STRM 任务需要 115 Cookie 驱动")
-		store.LogSystem("error", "strm", err.Error())
-		return err
-	}
-
-	dd := dualdriver.NewDualDriver(cookieDrv)
+	dd := resolved.Driver
 	drv := strm.StrmDriver(dd)
 
 	outputDir := task.OutputDir
 	if outputDir == "" {
 		outputDir = cfg.Strm.OutputDir
 	}
-	store.LogSystem("info", "strm", fmt.Sprintf("STRM 生成任务 #%d (%s) 准备 | 驱动=%s | 来源=%s | 输出=%s | 模式=%s | STRM形式=%s", taskIndex, task.Name, driverRef.Cookie.Name, task.Path, outputDir, task.Mode, task.StrmFormat))
+	store.LogSystem("info", "strm", fmt.Sprintf("STRM 生成任务 #%d (%s) 准备 | 驱动=%s (%s) | 来源=%s | 输出=%s | 模式=%s | STRM形式=%s", taskIndex, task.Name, resolved.Name, resolved.StorageType, task.Path, outputDir, task.Mode, task.StrmFormat))
 
 	genCfg := strm.GenConfig{
 		RedirectHost:   cfg.RedirectHostForPort(task.RedirectPort),
 		APIDelayMs:     cfg.Strm.APIDelayMs,
 		MediaExtMap:    cfg.Strm.MediaExtMap(),
 		MetadataExtMap: cfg.Strm.MetadataExtMap(),
+	}
+
+	storageNameForTask := ""
+	if resolved.StorageType != "" && resolved.StorageType != "115" {
+		storageNameForTask = resolved.Name
 	}
 
 	taskCfg := strm.TaskConfig{
@@ -248,6 +231,8 @@ func runStrmTaskWithEntries(ctx context.Context, taskIndex int, entries []strm.M
 		OutputDir:        task.OutputDir,
 		StripPrefix:      task.StripPrefix,
 		StrmFormat:       task.StrmFormat,
+		StorageName:      storageNameForTask,
+		StorageType:      resolved.StorageType,
 		DownloadMetadata: task.DownloadMetadata,
 	}
 

@@ -2,10 +2,15 @@ package dualdriver
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 
 	"github.com/Qoo-330ml/Hexgate/internal/driver115"
+	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 func TestLastDownloadDriverTypeIsCookieWhenOnlyCookieDriver(t *testing.T) {
@@ -60,5 +65,71 @@ func TestHasOpenIsAlwaysFalse(t *testing.T) {
 	}
 	if d.LastDownloadDriverType() != "cookie" {
 		t.Fatal("取链来源应恒为 cookie")
+	}
+}
+
+func TestVFSDriverDelegationThroughDualDriver(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/fs/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"data": map[string]any{
+					"content": []map[string]any{
+						{"name": "Movie.mkv", "size": 4096, "is_dir": false},
+					},
+				},
+			})
+		case "/api/fs/get":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"data": map[string]any{
+					"name":    "Movie.mkv",
+					"size":    4096,
+					"is_dir":  false,
+					"raw_url": "https://cdn.example.com/Movie.mkv",
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 404, "message": "not found"})
+		}
+	}))
+	defer srv.Close()
+
+	dd, err := NewStorageDualDriver(gcfg.StorageEntry{
+		Name:    "quark-box",
+		Type:    "openlist",
+		Enabled: true,
+		BaseURL: srv.URL,
+		Token:   "tok-123",
+	})
+	if err != nil {
+		t.Fatalf("NewStorageDualDriver failed: %v", err)
+	}
+	if dd.HasCookie() {
+		t.Fatal("VFS storage driver should report HasCookie() == false")
+	}
+	if !dd.HasStorage() || dd.Kind() != vfs.KindOpenList {
+		t.Fatalf("expected openlist storage, got kind=%q hasStorage=%v", dd.Kind(), dd.HasStorage())
+	}
+	if dd.LastDownloadDriverType() != "openlist" || dd.GetAccountName() != "quark-box" {
+		t.Fatalf("unexpected metadata: type=%q name=%q", dd.LastDownloadDriverType(), dd.GetAccountName())
+	}
+
+	files, err := dd.ListFiles(context.Background(), "0")
+	if err != nil {
+		t.Fatalf("ListFiles error: %v", err)
+	}
+	if len(files) != 1 || files[0].Name != "Movie.mkv" || files[0].ID != "/Movie.mkv" {
+		t.Fatalf("unexpected files: %+v", files)
+	}
+
+	dl, err := dd.DownloadInfoWithUA(context.Background(), "/Movie.mkv", "Emby/4.8")
+	if err != nil {
+		t.Fatalf("DownloadInfoWithUA error: %v", err)
+	}
+	if dl.URL != "https://cdn.example.com/Movie.mkv" {
+		t.Fatalf("unexpected download URL: %q", dl.URL)
 	}
 }

@@ -240,23 +240,27 @@ func (r *Redir302) redirectCDN(w http.ResponseWriter, req *http.Request, cdnURL 
 }
 
 func applyCDNRequestHeaders(dest http.Header, req *http.Request, dlHeader http.Header) {
+	hasAuth := false
 	if dlHeader != nil {
-		if ua := dlHeader.Get("User-Agent"); ua != "" {
-			dest.Set("User-Agent", ua)
-		}
-		if cookieVal := dlHeader.Get("Cookie"); cookieVal != "" {
-			dest.Set("Cookie", cookieVal)
-		}
-		if referer := dlHeader.Get("Referer"); referer != "" {
-			dest.Set("Referer", referer)
+		for k, vv := range dlHeader {
+			if strings.EqualFold(k, "Authorization") {
+				hasAuth = true
+			}
+			for _, v := range vv {
+				if strings.TrimSpace(v) != "" {
+					dest.Set(k, v)
+				}
+			}
 		}
 	}
 
-	if dest.Get("User-Agent") == "" {
-		dest.Set("User-Agent", "Mozilla/5.0 115disk/30.5.1")
-	}
-	if dest.Get("Referer") == "" {
-		dest.Set("Referer", "https://115.com/")
+	if !hasAuth {
+		if dest.Get("User-Agent") == "" {
+			dest.Set("User-Agent", "Mozilla/5.0 115disk/30.5.1")
+		}
+		if dest.Get("Referer") == "" {
+			dest.Set("Referer", "https://115.com/")
+		}
 	}
 	if rangeHdr := req.Header.Get("Range"); rangeHdr != "" {
 		dest.Set("Range", rangeHdr)

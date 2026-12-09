@@ -223,6 +223,39 @@ func (c *organizerPathCache) moveCachedPath(oldPath, newPath string, file *model
 	newClean := cleanRemotePath(newPath)
 	delete(c.filesByPath, oldClean)
 	delete(c.dirIDs, oldClean)
+	if strings.HasPrefix(file.ID, "/") {
+		slashNew := "/" + newClean
+		if newClean == "" {
+			slashNew = "/"
+		}
+		file.ID = slashNew
+		file.PickCode = slashNew
+		parent := remoteDir(newClean)
+		if parent == "" {
+			file.CID = "/"
+		} else {
+			file.CID = "/" + parent
+		}
+		if oldClean != "" {
+			prefix := oldClean + "/"
+			for k := range c.filesByPath {
+				if strings.HasPrefix(k, prefix) {
+					delete(c.filesByPath, k)
+				}
+			}
+			for k := range c.dirIDs {
+				if strings.HasPrefix(k, prefix) {
+					delete(c.dirIDs, k)
+				}
+			}
+			delete(c.listedDirs, oldClean)
+			for k := range c.listedDirs {
+				if strings.HasPrefix(k, prefix) {
+					delete(c.listedDirs, k)
+				}
+			}
+		}
+	}
 	c.cacheFile(newClean, file)
 }
 

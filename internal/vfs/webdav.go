@@ -1,0 +1,565 @@
+package vfs
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const propfindRequestBody = `<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop>
+    <D:displayname/>
+    <D:getcontentlength/>
+    <D:getlastmodified/>
+    <D:resourcetype/>
+    <D:getetag/>
+  </D:prop>
+</D:propfind>`
+
+// WebDAVConfig configures a RFC 4918 WebDAV virtual filesystem driver.
+type WebDAVConfig struct {
+	Name        string
+	BaseURL     string
+	RootPath    string
+	Username    string
+	Password    string
+	Token       string
+	StreamMode  string
+	InsecureTLS bool
+}
+
+// WebDAVDriver implements vfs.Driver over HTTP/HTTPS WebDAV endpoints.
+type WebDAVDriver struct {
+	name       string
+	baseURL    *url.URL
+	rootPath   string
+	username   string
+	password   string
+	token      string
+	streamMode StreamMode
+	client     *http.Client
+	cdnClient  *http.Client
+}
+
+// NewWebDAVDriver validates configuration and builds a WebDAVDriver.
+func NewWebDAVDriver(cfg WebDAVConfig) (*WebDAVDriver, error) {
+	rawURL := strings.TrimSpace(cfg.BaseURL)
+	if rawURL == "" {
+		return nil, fmt.Errorf("WebDAV 服务地址不能为空")
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return nil, fmt.Errorf("WebDAV 服务地址无效: %s", rawURL)
+	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if cfg.InsecureTLS {
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{}
+		} else {
+			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+		}
+		transport.TLSClientConfig.InsecureSkipVerify = true
+	}
+
+	streamMode := StreamModeProxy
+	if strings.EqualFold(strings.TrimSpace(cfg.StreamMode), string(StreamModeRedirect)) {
+		streamMode = StreamModeRedirect
+	}
+
+	rootPath := CleanPath(cfg.RootPath)
+	return &WebDAVDriver{
+		name:       strings.TrimSpace(cfg.Name),
+		baseURL:    parsed,
+		rootPath:   rootPath,
+		username:   cfg.Username,
+		password:   cfg.Password,
+		token:      strings.TrimSpace(cfg.Token),
+		streamMode: streamMode,
+		client:     &http.Client{Timeout: 30 * time.Second, Transport: transport},
+		cdnClient:  &http.Client{Transport: transport},
+	}, nil
+}
+
+func (w *WebDAVDriver) Kind() Kind          { return KindWebDAV }
+func (w *WebDAVDriver) AccountName() string { return w.name }
+func (w *WebDAVDriver) CDNClient() *http.Client {
+	if w == nil {
+		return nil
+	}
+	return w.cdnClient
+}
+
+func (w *WebDAVDriver) LoginCheck(ctx context.Context) error {
+	_, err := w.propfind(ctx, "/", "0")
+	return err
+}
+
+func (w *WebDAVDriver) List(ctx context.Context, dirRef string) ([]Entry, error) {
+	dirPath := ResolveRefAsPath(dirRef)
+	entries, err := w.propfind(ctx, dirPath, "1")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Entry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Path == dirPath {
+			continue
+		}
+		out = append(out, entry)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsDir != out[j].IsDir {
+			return out[i].IsDir
+		}
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	return out, nil
+}
+
+func (w *WebDAVDriver) StatByPath(ctx context.Context, cleanPath string) (*Entry, error) {
+	target := CleanPath(cleanPath)
+	entries, err := w.propfind(ctx, target, "0")
+	if err != nil {
+		return nil, err
+	}
+	for i := range entries {
+		if entries[i].Path == target {
+			cp := entries[i]
+			return &cp, nil
+		}
+	}
+	return nil, fmt.Errorf("WebDAV 路径不存在: %s", target)
+}
+
+func (w *WebDAVDriver) StatByID(ctx context.Context, id string) (*Entry, error) {
+	return w.StatByPath(ctx, ResolveRefAsPath(id))
+}
+
+func (w *WebDAVDriver) MakeDir(ctx context.Context, parentRef, dirName string) (*Entry, error) {
+	parent := ResolveRefAsPath(parentRef)
+	cleanName := strings.Trim(strings.ReplaceAll(dirName, "\\", "/"), "/")
+	if cleanName == "" {
+		return nil, fmt.Errorf("目录名称不能为空")
+	}
+	target := JoinPath(parent, cleanName)
+	if existing, err := w.StatByPath(ctx, target); err == nil && existing != nil && existing.IsDir {
+		return existing, nil
+	}
+	req, err := w.newRequest(ctx, "MKCOL", w.remoteURL(target, true), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusMethodNotAllowed {
+		return nil, fmt.Errorf("WebDAV 创建目录失败 (%d)", resp.StatusCode)
+	}
+	if stat, err := w.StatByPath(ctx, target); err == nil && stat != nil {
+		return stat, nil
+	}
+	return &Entry{
+		ID:       target,
+		ParentID: parent,
+		Name:     path.Base(target),
+		Path:     target,
+		IsDir:    true,
+		Ref:      target,
+	}, nil
+}
+
+func (w *WebDAVDriver) Move(ctx context.Context, dstDirRef string, refs ...string) error {
+	dstDir := ResolveRefAsPath(dstDirRef)
+	for _, ref := range refs {
+		src := ResolveRefAsPath(ref)
+		if src == "/" {
+			return fmt.Errorf("不能移动根目录")
+		}
+		dst := JoinPath(dstDir, path.Base(src))
+		if src == dst {
+			continue
+		}
+		if err := w.moveOrCopy(ctx, "MOVE", src, dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *WebDAVDriver) Copy(ctx context.Context, dstDirRef string, refs ...string) error {
+	dstDir := ResolveRefAsPath(dstDirRef)
+	for _, ref := range refs {
+		src := ResolveRefAsPath(ref)
+		if src == "/" {
+			return fmt.Errorf("不能复制根目录")
+		}
+		dst := JoinPath(dstDir, path.Base(src))
+		if src == dst {
+			continue
+		}
+		if err := w.moveOrCopy(ctx, "COPY", src, dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *WebDAVDriver) Rename(ctx context.Context, ref, newName string) error {
+	src := ResolveRefAsPath(ref)
+	if src == "/" {
+		return fmt.Errorf("不能重命名根目录")
+	}
+	cleanName := strings.Trim(strings.ReplaceAll(newName, "\\", "/"), "/")
+	if cleanName == "" || strings.Contains(cleanName, "/") {
+		return fmt.Errorf("无效的新名称: %s", newName)
+	}
+	dst := JoinPath(ParentPath(src), cleanName)
+	if src == dst {
+		return nil
+	}
+	return w.moveOrCopy(ctx, "MOVE", src, dst)
+}
+
+func (w *WebDAVDriver) Delete(ctx context.Context, refs ...string) error {
+	for _, ref := range refs {
+		target := ResolveRefAsPath(ref)
+		if target == "/" {
+			return fmt.Errorf("拒绝删除根目录")
+		}
+		req, err := w.newRequest(ctx, http.MethodDelete, w.remoteURL(target, false), nil)
+		if err != nil {
+			return err
+		}
+		resp, err := w.client.Do(req)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNotFound {
+			return fmt.Errorf("WebDAV 删除失败 [%s] (%d)", target, resp.StatusCode)
+		}
+	}
+	return nil
+}
+
+func (w *WebDAVDriver) ResolveStream(ctx context.Context, ref, userAgent string) (*StreamResolution, error) {
+	target := ResolveRefAsPath(ref)
+	entry, err := w.StatByPath(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	if entry == nil || entry.IsDir {
+		return nil, fmt.Errorf("目标不是文件: %s", target)
+	}
+	hdr := make(http.Header)
+	if w.token != "" {
+		hdr.Set("Authorization", "Bearer "+w.token)
+	} else if w.username != "" || w.password != "" {
+		cred := base64.StdEncoding.EncodeToString([]byte(w.username + ":" + w.password))
+		hdr.Set("Authorization", "Basic "+cred)
+	}
+	if ua := strings.TrimSpace(userAgent); ua != "" {
+		hdr.Set("User-Agent", ua)
+	}
+	mode := w.streamMode
+	if mode == "" {
+		mode = StreamModeProxy
+	}
+	return &StreamResolution{
+		URL:      w.remoteURL(target, false),
+		FileName: entry.Name,
+		FileSize: entry.Size,
+		Ref:      target,
+		Header:   hdr,
+		Mode:     mode,
+	}, nil
+}
+
+func (w *WebDAVDriver) UploadReader(ctx context.Context, dstDirRef, fileName string, fileSize int64, reader io.ReadSeeker) error {
+	dstPath := JoinPath(ResolveRefAsPath(dstDirRef), fileName)
+	req, err := w.newRequest(ctx, http.MethodPut, w.remoteURL(dstPath, false), reader)
+	if err != nil {
+		return err
+	}
+	if fileSize >= 0 {
+		req.ContentLength = fileSize
+	}
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("WebDAV 上传失败 (%d)", resp.StatusCode)
+	}
+	return nil
+}
+
+func (w *WebDAVDriver) ExportTreePaths(ctx context.Context, dirRef string, timeout time.Duration) ([]string, error) {
+	entries, err := w.ExportTreeEntries(ctx, dirRef, ResolveRefAsPath(dirRef), timeout)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, 0, len(entries))
+	for _, e := range entries {
+		paths = append(paths, e.Path)
+	}
+	return paths, nil
+}
+
+func (w *WebDAVDriver) ExportTreeEntries(ctx context.Context, dirRef, rootPath string, timeout time.Duration) ([]Entry, error) {
+	walkCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		walkCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	startPath := ResolveRefAsPath(rootPath)
+	if strings.TrimSpace(rootPath) == "" {
+		startPath = ResolveRefAsPath(dirRef)
+	}
+	queue := []string{startPath}
+	visited := map[string]bool{startPath: true}
+	var out []Entry
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		items, err := w.List(walkCtx, cur)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			out = append(out, item)
+			if item.IsDir && !visited[item.Path] {
+				visited[item.Path] = true
+				queue = append(queue, item.Path)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (w *WebDAVDriver) moveOrCopy(ctx context.Context, method, srcPath, dstPath string) error {
+	srcEntry, err := w.StatByPath(ctx, srcPath)
+	isDir := err == nil && srcEntry != nil && srcEntry.IsDir
+	req, err := w.newRequest(ctx, method, w.remoteURL(srcPath, isDir), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Destination", w.remoteURL(dstPath, isDir))
+	req.Header.Set("Overwrite", "T")
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("WebDAV %s 失败 [%s -> %s] (%d)", method, srcPath, dstPath, resp.StatusCode)
+	}
+	return nil
+}
+
+func (w *WebDAVDriver) remoteURL(cleanPath string, trailingSlash bool) string {
+	joined := w.fullDAVPath(cleanPath)
+	cloned := *w.baseURL
+	cloned.Path = joined
+	if trailingSlash && !strings.HasSuffix(cloned.Path, "/") {
+		cloned.Path += "/"
+	}
+	return cloned.String()
+}
+
+func (w *WebDAVDriver) fullDAVPath(cleanPath string) string {
+	rel := strings.TrimPrefix(CleanPath(cleanPath), "/")
+	parts := []string{}
+	if bp := strings.Trim(w.baseURL.Path, "/"); bp != "" {
+		parts = append(parts, bp)
+	}
+	if rp := strings.Trim(w.rootPath, "/"); rp != "" {
+		parts = append(parts, rp)
+	}
+	if rel != "" {
+		parts = append(parts, rel)
+	}
+	if len(parts) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+func (w *WebDAVDriver) newRequest(ctx context.Context, method, rawURL string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
+	if err != nil {
+		return nil, err
+	}
+	if w.token != "" {
+		req.Header.Set("Authorization", "Bearer "+w.token)
+	} else if w.username != "" || w.password != "" {
+		req.SetBasicAuth(w.username, w.password)
+	}
+	return req, nil
+}
+
+func (w *WebDAVDriver) propfind(ctx context.Context, cleanPath, depth string) ([]Entry, error) {
+	trailingSlash := depth == "1" || CleanPath(cleanPath) == "/"
+	req, err := w.newRequest(ctx, "PROPFIND", w.remoteURL(cleanPath, trailingSlash), bytes.NewBufferString(propfindRequestBody))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Depth", depth)
+	req.Header.Set("Content-Type", "application/xml; charset=utf-8")
+
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusMultiStatus && resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("WebDAV PROPFIND 失败 [%s] (%d)", cleanPath, resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+	return w.parsePropfind(raw)
+}
+
+type davMultistatus struct {
+	Responses []davResponse `xml:"response"`
+}
+
+type davResponse struct {
+	Href      string        `xml:"href"`
+	Propstats []davPropstat `xml:"propstat"`
+}
+
+type davPropstat struct {
+	Prop   davProp `xml:"prop"`
+	Status string  `xml:"status"`
+}
+
+type davProp struct {
+	DisplayName      string          `xml:"displayname"`
+	GetContentLength string          `xml:"getcontentlength"`
+	GetLastModified  string          `xml:"getlastmodified"`
+	GetETag          string          `xml:"getetag"`
+	ResourceType     davResourceType `xml:"resourcetype"`
+}
+
+type davResourceType struct {
+	Collection *struct{} `xml:"collection"`
+}
+
+func (w *WebDAVDriver) parsePropfind(raw []byte) ([]Entry, error) {
+	var ms davMultistatus
+	if err := xml.Unmarshal(raw, &ms); err != nil {
+		return nil, fmt.Errorf("解析 WebDAV XML 失败: %w", err)
+	}
+	prefix := w.fullDAVPath("/")
+	if prefix == "/" {
+		prefix = ""
+	}
+	out := make([]Entry, 0, len(ms.Responses))
+	for _, r := range ms.Responses {
+		p := w.extractRelativePath(r.Href, prefix)
+		if p == "" {
+			continue
+		}
+		var prop *davProp
+		for i := range r.Propstats {
+			if r.Propstats[i].Status == "" || strings.Contains(r.Propstats[i].Status, "200") {
+				prop = &r.Propstats[i].Prop
+				break
+			}
+		}
+		if prop == nil && len(r.Propstats) > 0 {
+			prop = &r.Propstats[0].Prop
+		}
+		if prop == nil {
+			continue
+		}
+		isDir := prop.ResourceType.Collection != nil || strings.HasSuffix(strings.TrimSpace(r.Href), "/")
+		var size int64
+		if !isDir && strings.TrimSpace(prop.GetContentLength) != "" {
+			size, _ = strconv.ParseInt(strings.TrimSpace(prop.GetContentLength), 10, 64)
+		}
+		var modUnix int64
+		if lm := strings.TrimSpace(prop.GetLastModified); lm != "" {
+			if ts, err := http.ParseTime(lm); err == nil {
+				modUnix = ts.Unix()
+			} else if ts, err := time.Parse(time.RFC3339, lm); err == nil {
+				modUnix = ts.Unix()
+			}
+		}
+		name := strings.TrimSpace(prop.DisplayName)
+		if name == "" {
+			if p == "/" {
+				name = "/"
+			} else {
+				name = path.Base(p)
+			}
+		}
+		etag := strings.Trim(strings.TrimSpace(prop.GetETag), `"`)
+		out = append(out, Entry{
+			ID:       p,
+			ParentID: ParentPath(p),
+			Name:     name,
+			Path:     p,
+			Size:     size,
+			IsDir:    isDir,
+			ModTime:  modUnix,
+			Hash:     etag,
+			Ref:      p,
+		})
+	}
+	return out, nil
+}
+
+func (w *WebDAVDriver) extractRelativePath(href, davPrefix string) string {
+	trimmed := strings.TrimSpace(href)
+	if trimmed == "" {
+		return ""
+	}
+	rawPath := trimmed
+	if parsed, err := url.Parse(trimmed); err == nil {
+		if parsed.Path != "" {
+			rawPath = parsed.Path
+		}
+	}
+	if unescaped, err := url.PathUnescape(rawPath); err == nil {
+		rawPath = unescaped
+	}
+	cleanRaw := CleanPath(rawPath)
+	if davPrefix != "" {
+		if cleanRaw == davPrefix {
+			return "/"
+		}
+		if strings.HasPrefix(cleanRaw, davPrefix+"/") {
+			return CleanPath(strings.TrimPrefix(cleanRaw, davPrefix))
+		}
+	}
+	return cleanRaw
+}
+
+var (
+	_ Driver            = (*WebDAVDriver)(nil)
+	_ TreeExporter      = (*WebDAVDriver)(nil)
+	_ Uploader          = (*WebDAVDriver)(nil)
+	_ CDNClientProvider = (*WebDAVDriver)(nil)
+)

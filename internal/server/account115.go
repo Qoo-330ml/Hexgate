@@ -320,8 +320,20 @@ func list115Folders(c *gin.Context) {
 		return
 	}
 
-	driverRef := findFolderBrowserDriverRef(cfg, c.Query("driver_name"))
+	requested := strings.TrimSpace(c.Query("driver_name"))
+	if requested != "" {
+		if storage := cfg.FindStorageByName(requested); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), requested) {
+			listStorageFolders(c)
+			return
+		}
+	}
+
+	driverRef := findFolderBrowserDriverRef(cfg, requested)
 	if driverRef == nil {
+		if requested == "" && cfg.FindStorageByName("") != nil {
+			listStorageFolders(c)
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "没有可用的 115 驱动"})
 		return
 	}

@@ -23,6 +23,7 @@ var cookieRoundRobin = struct {
 type Config struct {
 	Cookies      CookiesConfig      `yaml:"cookies" json:"cookies"`
 	Open115      Open115Config      `yaml:"open_platform" json:"open_platform"`
+	Storages     []StorageEntry     `yaml:"storages" json:"storages"`
 	System       SystemConfig       `yaml:"system" json:"system"`
 	Emby         EmbyConfig         `yaml:"emby" json:"emby"`
 	EmbyMonitor  EmbyMonitorConfig  `yaml:"emby_monitor" json:"emby_monitor"`
@@ -91,6 +92,20 @@ type Open115Entry struct {
 	AccessToken     string `yaml:"access_token" json:"access_token"`
 	ExpiresIn       int64  `yaml:"expires_in" json:"expires_in"`
 	TokenObtainedAt int64  `yaml:"token_obtained_at" json:"token_obtained_at"`
+}
+
+// StorageEntry describes a pluggable non-115 cloud storage backend (WebDAV, OpenList, etc.).
+type StorageEntry struct {
+	Name        string `yaml:"name" json:"name"`
+	Type        string `yaml:"type" json:"type"` // "webdav" | "openlist"
+	Enabled     bool   `yaml:"enabled" json:"enabled"`
+	BaseURL     string `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+	RootPath    string `yaml:"root_path,omitempty" json:"root_path,omitempty"`
+	Username    string `yaml:"username,omitempty" json:"username,omitempty"`
+	Password    string `yaml:"password,omitempty" json:"password,omitempty"`
+	Token       string `yaml:"token,omitempty" json:"token,omitempty"`
+	StreamMode  string `yaml:"stream_mode,omitempty" json:"stream_mode,omitempty"` // "" | "auto" | "redirect" | "proxy"
+	InsecureTLS bool   `yaml:"insecure_tls,omitempty" json:"insecure_tls,omitempty"`
 }
 
 type SystemConfig struct {
@@ -615,8 +630,49 @@ func (c *Config) activeOpen115AccountsByRole(role string) []Open115Entry {
 	return result
 }
 
+func isActiveStorageEntry(e *StorageEntry) bool {
+	if e == nil || !e.Enabled || strings.TrimSpace(e.BaseURL) == "" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(e.Type)) {
+	case "webdav", "openlist", "alist":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Config) ActiveStorages() []StorageEntry {
+	var result []StorageEntry
+	for i := range c.Storages {
+		if isActiveStorageEntry(&c.Storages[i]) {
+			result = append(result, c.Storages[i])
+		}
+	}
+	return result
+}
+
+func (c *Config) FindStorageByName(name string) *StorageEntry {
+	target := strings.TrimSpace(name)
+	active := c.ActiveStorages()
+	if target == "" {
+		if len(active) > 0 {
+			cp := active[0]
+			return &cp
+		}
+		return nil
+	}
+	for i := range active {
+		if strings.EqualFold(strings.TrimSpace(active[i].Name), target) {
+			cp := active[i]
+			return &cp
+		}
+	}
+	return nil
+}
+
 func (c *Config) HasActiveDriver() bool {
-	return len(c.ActiveCookies()) > 0
+	return len(c.ActiveCookies()) > 0 || len(c.ActiveStorages()) > 0
 }
 
 type DriverRef struct {
@@ -801,10 +857,10 @@ func (c *Config) CheckStrmReady() []string {
 		missing = append(missing, "服务器地址未填写（请在「配置」中填写本机 IP 或域名）")
 	}
 	if !c.HasActiveDriver() {
-		missing = append(missing, "没有可用的 115 账号（请在「账号管理」中添加并启用账号）")
+		missing = append(missing, "没有可用的存储驱动（请启用 115 账号或 WebDAV/OpenList 网盘存储）")
 	}
 	if !c.hasEnabledStrmPath() {
-		missing = append(missing, "还没有可用的 STRM 任务（请添加任务并填写 115 路径）")
+		missing = append(missing, "还没有可用的 STRM 任务（请添加任务并填写网盘路径）")
 	}
 	return missing
 }
@@ -821,9 +877,8 @@ func (c *Config) IsConfigured() bool {
 
 func (c *Config) CollectWarnings() []string {
 	var warns []string
-	ac := c.FirstActiveCookie()
-	if ac == nil || isPlaceholder(ac.Cookie) {
-		warns = append(warns, "还没有可用的 115 Cookie 账号")
+	if !c.HasActiveDriver() {
+		warns = append(warns, "还没有可用的 115 Cookie 账号或 WebDAV/OpenList 存储")
 	}
 	if isPlaceholder(c.System.Host) {
 		warns = append(warns, "本机 IP 或域名未填写")

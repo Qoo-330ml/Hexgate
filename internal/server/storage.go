@@ -1,0 +1,202 @@
+package server
+
+import (
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/Qoo-330ml/Hexgate/internal/driver115"
+	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
+	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/playbackstate"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
+)
+
+type resolvedServerDriver struct {
+	Driver      *dualdriver.DualDriver
+	Name        string
+	StorageType string
+}
+
+func resolveServerDualDriver(cfg *gcfg.Config, requestedName string) (*resolvedServerDriver, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("配置不能为空")
+	}
+	name := strings.TrimSpace(requestedName)
+
+	if name != "" {
+		if storage := cfg.FindStorageByName(name); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), name) {
+			dd, err := dualdriver.NewStorageDualDriver(*storage)
+			if err != nil {
+				return nil, fmt.Errorf("初始化存储驱动失败 [%s]: %w", name, err)
+			}
+			if err := dd.LoginCheck(); err != nil {
+				return nil, fmt.Errorf("网盘连接检查失败 [%s]: %w", name, err)
+			}
+			return &resolvedServerDriver{
+				Driver:      dd,
+				Name:        strings.TrimSpace(storage.Name),
+				StorageType: strings.ToLower(strings.TrimSpace(storage.Type)),
+			}, nil
+		}
+	}
+
+	driverRef := cfg.FindIdleDualDriverByName(name, playbackstate.HasActiveAccount)
+	if driverRef != nil && driverRef.Cookie != nil && strings.TrimSpace(driverRef.Cookie.Cookie) != "" {
+		d := &driver115.Driver115{}
+		d.SetAccountName(driverRef.Cookie.Name)
+		d.FromJSON([]byte(`{"cookie":"` + driverRef.Cookie.Cookie + `"}`))
+		if err := d.LoginCheck(); err != nil {
+			return nil, fmt.Errorf("115 Cookie 登录失败 [%s]: %w", driverRef.Cookie.Name, err)
+		}
+		dd := dualdriver.NewDualDriver(d)
+		dd.SetQPS(cfg.Cookies.QPS)
+		return &resolvedServerDriver{
+			Driver:      dd,
+			Name:        driverRef.Cookie.Name,
+			StorageType: string(vfs.Kind115),
+		}, nil
+	}
+
+	if name == "" {
+		if storage := cfg.FindStorageByName(""); storage != nil {
+			dd, err := dualdriver.NewStorageDualDriver(*storage)
+			if err != nil {
+				return nil, fmt.Errorf("初始化默认存储驱动失败 [%s]: %w", storage.Name, err)
+			}
+			if err := dd.LoginCheck(); err != nil {
+				return nil, fmt.Errorf("默认网盘连接检查失败 [%s]: %w", storage.Name, err)
+			}
+			return &resolvedServerDriver{
+				Driver:      dd,
+				Name:        strings.TrimSpace(storage.Name),
+				StorageType: strings.ToLower(strings.TrimSpace(storage.Type)),
+			}, nil
+		}
+	}
+
+	if name != "" {
+		return nil, fmt.Errorf("指定的网盘存储不可用: %s", name)
+	}
+	return nil, fmt.Errorf("没有可用的 115 Cookie 账号或 WebDAV/OpenList 网盘存储")
+}
+
+func listConfiguredStorages(c *gin.Context) {
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	type storageSummary struct {
+		Name        string `json:"name"`
+		Type        string `json:"type"`
+		Enabled     bool   `json:"enabled"`
+		BaseURL     string `json:"base_url,omitempty"`
+		RootPath    string `json:"root_path,omitempty"`
+		StreamMode  string `json:"stream_mode,omitempty"`
+		InsecureTLS bool   `json:"insecure_tls,omitempty"`
+	}
+	items := make([]storageSummary, 0, len(cfg.Storages))
+	for _, s := range cfg.Storages {
+		items = append(items, storageSummary{
+			Name:        s.Name,
+			Type:        s.Type,
+			Enabled:     s.Enabled,
+			BaseURL:     s.BaseURL,
+			RootPath:    s.RootPath,
+			StreamMode:  s.StreamMode,
+			InsecureTLS: s.InsecureTLS,
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"storages": items})
+}
+
+func testConfiguredStorage(c *gin.Context) {
+	var req gcfg.StorageEntry
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+	dd, err := dualdriver.NewStorageDualDriver(req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := dd.LoginCheck(); err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("连接失败: %v", err)})
+		return
+	}
+	entries, listErr := dd.ListFiles(c.Request.Context(), "0")
+	count := len(entries)
+	if listErr != nil {
+		count = 0
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":           true,
+		"name":         req.Name,
+		"type":         string(dd.Kind()),
+		"root_entries": count,
+	})
+}
+
+func listStorageFolders(c *gin.Context) {
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "加载配置失败"})
+		return
+	}
+	driverName := strings.TrimSpace(c.Query("driver_name"))
+	if driverName == "" {
+		driverName = strings.TrimSpace(c.Query("storage"))
+	}
+	resolved, err := resolveServerDualDriver(cfg, driverName)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	reqPath := strings.Trim(strings.TrimSpace(c.Query("path")), "/")
+	ctx := c.Request.Context()
+	targetPath := "/"
+	if reqPath != "" {
+		targetPath = "/" + reqPath
+	}
+	current, err := resolved.Driver.GetFileByPath(ctx, targetPath)
+	if err != nil || current == nil || !current.IsDir() {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("目录不存在: %v", err)})
+		return
+	}
+	files, err := resolved.Driver.ListFiles(ctx, current.ID)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("读取目录失败: %v", err)})
+		return
+	}
+	folders := make([]folderItem, 0)
+	for _, f := range files {
+		if !f.IsDir() {
+			continue
+		}
+		childPath := f.Name
+		if reqPath != "" {
+			childPath = reqPath + "/" + f.Name
+		}
+		folders = append(folders, folderItem{
+			ID:   f.ID,
+			Name: f.Name,
+			Path: childPath,
+		})
+	}
+	sort.Slice(folders, func(i, j int) bool {
+		return strings.ToLower(folders[i].Name) < strings.ToLower(folders[j].Name)
+	})
+	c.JSON(http.StatusOK, gin.H{
+		"path":        reqPath,
+		"id":          current.ID,
+		"driver_name": resolved.Name,
+		"driver_type": resolved.StorageType,
+		"folders":     folders,
+	})
+}

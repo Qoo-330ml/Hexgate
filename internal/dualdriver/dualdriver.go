@@ -11,18 +11,58 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
 	sdkdriver "github.com/Qoo-330ml/Hexgate/internal/driver115/sdk"
 	"github.com/Qoo-330ml/Hexgate/internal/httpx"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 type DualDriver struct {
 	cookieDriver *driver115.Driver115
+	vfsDriver    vfs.Driver
 
-	// 目前 DualDriver 只挂 cookie 驱动（HasOpen 恒为 false），取链来源恒为 "cookie"，
-	// 因此不再保存共享可变的 lastDownloadDriverType，避免并发请求互相覆盖。
+	// 115 cookie 驱动取链来源恒为 "cookie"；非 115 VFS 驱动时使用其 Kind（如 webdav / openlist）。
 	cookieCDNClient *http.Client
 }
 
 func NewDualDriver(cookieDriver *driver115.Driver115, _ ...any) *DualDriver {
-	return &DualDriver{cookieDriver: cookieDriver}
+	var vfsDrv vfs.Driver
+	if cookieDriver != nil {
+		vfsDrv = vfs.Wrap115(cookieDriver)
+	}
+	return &DualDriver{
+		cookieDriver: cookieDriver,
+		vfsDriver:    vfsDrv,
+	}
+}
+
+// NewVFSDriver wraps any non-115 vfs.Driver (WebDAV, OpenList, etc.) for uniform use across Hexgate.
+func NewVFSDriver(drv vfs.Driver) *DualDriver {
+	if adapter, ok := drv.(*vfs.Driver115Adapter); ok && adapter != nil {
+		return NewDualDriver(adapter.Raw())
+	}
+	return &DualDriver{vfsDriver: drv}
+}
+
+func (d *DualDriver) VFS() vfs.Driver {
+	if d == nil {
+		return nil
+	}
+	return d.vfsDriver
+}
+
+func (d *DualDriver) Kind() vfs.Kind {
+	if d == nil {
+		return ""
+	}
+	if d.cookieDriver != nil {
+		return vfs.Kind115
+	}
+	if d.vfsDriver != nil {
+		return d.vfsDriver.Kind()
+	}
+	return ""
+}
+
+func (d *DualDriver) HasStorage() bool {
+	return d != nil && (d.cookieDriver != nil || d.vfsDriver != nil)
 }
 
 func (d *DualDriver) SetCookieCDNClient(client *http.Client) {
@@ -32,11 +72,14 @@ func (d *DualDriver) SetCookieCDNClient(client *http.Client) {
 func (d *DualDriver) SetOpenCDNClient(_ *http.Client) {}
 
 // CDNClient 返回用于 CDN 数据下载的 client。
-// 调用方用它做 302 转发与元数据/媒体内容传输，属于大文件流式下载，
-// 因此返回不设整体超时的 httpx.Streaming()，避免长传输被整体超时打断。
 func (d *DualDriver) CDNClient() *http.Client {
 	if d.cookieCDNClient != nil {
 		return d.cookieCDNClient
+	}
+	if provider, ok := d.vfsDriver.(vfs.CDNClientProvider); ok {
+		if c := provider.CDNClient(); c != nil {
+			return c
+		}
 	}
 	return httpx.Streaming()
 }
@@ -44,6 +87,9 @@ func (d *DualDriver) CDNClient() *http.Client {
 func (d *DualDriver) LastDownloadDriverType() string {
 	if d.cookieDriver != nil {
 		return "cookie"
+	}
+	if d.vfsDriver != nil {
+		return string(d.vfsDriver.Kind())
 	}
 	return ""
 }
@@ -56,157 +102,265 @@ func (d *DualDriver) CookieDriver() *driver115.Driver115 {
 }
 
 func (d *DualDriver) LoginCheck() error {
-	if d.cookieDriver == nil {
-		return fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.LoginCheck()
 	}
-	return d.cookieDriver.LoginCheck()
+	if d.vfsDriver != nil {
+		return d.vfsDriver.LoginCheck(context.Background())
+	}
+	return fmt.Errorf("存储驱动不可用")
 }
 
 func (d *DualDriver) ListFiles(ctx context.Context, dirID string) ([]models.File, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.ListFiles(ctx, dirID)
 	}
-	return d.cookieDriver.ListFiles(ctx, dirID)
+	if d.vfsDriver != nil {
+		entries, err := d.vfsDriver.List(ctx, dirID)
+		if err != nil {
+			return nil, err
+		}
+		return vfs.ToModelFiles(entries), nil
+	}
+	return nil, fmt.Errorf("存储驱动不可用")
 }
 
 func (d *DualDriver) ListFilesSearch(ctx context.Context, dirID, searchValue string) ([]models.File, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.ListFilesSearch(ctx, dirID, searchValue)
 	}
-	return d.cookieDriver.ListFilesSearch(ctx, dirID, searchValue)
+	return d.Search(ctx, searchValue, dirID)
 }
 
 func (d *DualDriver) ListPage(ctx context.Context, dirID string, offset, limit int) ([]models.File, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.ListPage(ctx, dirID, offset, limit)
 	}
-	return d.cookieDriver.ListPage(ctx, dirID, offset, limit)
+	files, err := d.ListFiles(ctx, dirID)
+	if err != nil {
+		return nil, err
+	}
+	if offset >= len(files) {
+		return nil, nil
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	end := len(files)
+	if limit > 0 && offset+limit < end {
+		end = offset + limit
+	}
+	return files[offset:end], nil
 }
 
 func (d *DualDriver) ListWithLimit(ctx context.Context, dirID string, limit int) ([]models.File, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
-	}
-	return d.cookieDriver.ListWithLimit(ctx, dirID, limit)
+	return d.ListPage(ctx, dirID, 0, limit)
 }
 
 func (d *DualDriver) ListAllFiles(ctx context.Context, dirID string) ([]models.File, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
-	}
-	return d.cookieDriver.ListAllFiles(ctx, dirID)
+	return d.ListFiles(ctx, dirID)
 }
 
 func (d *DualDriver) ListFilesRecursive(ctx context.Context, dirID, rootPath string, delayMs int) (<-chan models.File, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.ListFilesRecursive(ctx, dirID, rootPath, delayMs)
 	}
-	return d.cookieDriver.ListFilesRecursive(ctx, dirID, rootPath, delayMs)
+	entries, err := d.ExportDirTreeEntries(ctx, dirID, rootPath, 5*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	ch := make(chan models.File, len(entries))
+	for _, entry := range entries {
+		ch <- entry
+	}
+	close(ch)
+	return ch, nil
 }
 
 func (d *DualDriver) GetAllFilesWithChannel(ctx context.Context, dirID string) (<-chan models.File, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.GetAllFilesWithChannel(ctx, dirID)
 	}
-	return d.cookieDriver.GetAllFilesWithChannel(ctx, dirID)
+	files, err := d.ListFiles(ctx, dirID)
+	if err != nil {
+		return nil, err
+	}
+	ch := make(chan models.File, len(files))
+	for _, f := range files {
+		ch <- f
+	}
+	close(ch)
+	return ch, nil
 }
 
 func (d *DualDriver) GetFileInfo(ctx context.Context, fileID string) (*models.File, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.GetFileInfo(ctx, fileID)
 	}
-	return d.cookieDriver.GetFileInfo(ctx, fileID)
+	if d.vfsDriver != nil {
+		entry, err := d.vfsDriver.StatByID(ctx, fileID)
+		if err != nil {
+			return nil, err
+		}
+		return vfs.ToModelFile(entry), nil
+	}
+	return nil, fmt.Errorf("存储驱动不可用")
 }
 
 func (d *DualDriver) GetFileByPath(ctx context.Context, path string) (*models.File, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.GetFileByPath(ctx, path)
 	}
-	return d.cookieDriver.GetFileByPath(ctx, path)
+	if d.vfsDriver != nil {
+		entry, err := d.vfsDriver.StatByPath(ctx, path)
+		if err != nil {
+			return nil, err
+		}
+		return vfs.ToModelFile(entry), nil
+	}
+	return nil, fmt.Errorf("存储驱动不可用")
 }
 
 func (d *DualDriver) GetFileByPickCode(ctx context.Context, pickCode string) (*models.File, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.GetFileByPickCode(ctx, pickCode)
 	}
-	return d.cookieDriver.GetFileByPickCode(ctx, pickCode)
+	if d.vfsDriver != nil {
+		entry, err := d.vfsDriver.StatByPath(ctx, pickCode)
+		if err != nil {
+			return nil, err
+		}
+		return vfs.ToModelFile(entry), nil
+	}
+	return nil, fmt.Errorf("存储驱动不可用")
 }
 
 func (d *DualDriver) GetFileIDByPath(ctx context.Context, path string) (string, error) {
-	if d.cookieDriver == nil {
-		return "", fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.GetFileIDByPath(ctx, path)
 	}
-	return d.cookieDriver.GetFileIDByPath(ctx, path)
+	if d.vfsDriver != nil {
+		entry, err := d.vfsDriver.StatByPath(ctx, path)
+		if err != nil {
+			return "", err
+		}
+		return entry.ID, nil
+	}
+	return "", fmt.Errorf("存储驱动不可用")
 }
 
 func (d *DualDriver) Search(ctx context.Context, keyword, dirID string) ([]models.File, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.Search(ctx, keyword, dirID)
 	}
-	return d.cookieDriver.Search(ctx, keyword, dirID)
+	if searcher, ok := d.vfsDriver.(vfs.Searcher); ok {
+		entries, err := searcher.Search(ctx, keyword, dirID)
+		if err != nil {
+			return nil, err
+		}
+		return vfs.ToModelFiles(entries), nil
+	}
+	return nil, fmt.Errorf("当前存储驱动不支持搜索")
 }
 
 func (d *DualDriver) MakeDir(ctx context.Context, parentID, dirName string) (*models.File, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.MakeDir(ctx, parentID, dirName)
 	}
-	return d.cookieDriver.MakeDir(ctx, parentID, dirName)
+	if d.vfsDriver != nil {
+		entry, err := d.vfsDriver.MakeDir(ctx, parentID, dirName)
+		if err != nil {
+			return nil, err
+		}
+		return vfs.ToModelFile(entry), nil
+	}
+	return nil, fmt.Errorf("存储驱动不可用")
 }
 
 func (d *DualDriver) Delete(ctx context.Context, fileIDs ...string) error {
-	if d.cookieDriver == nil {
-		return fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.Delete(ctx, fileIDs...)
 	}
-	return d.cookieDriver.Delete(ctx, fileIDs...)
+	if d.vfsDriver != nil {
+		return d.vfsDriver.Delete(ctx, fileIDs...)
+	}
+	return fmt.Errorf("存储驱动不可用")
 }
 
 func (d *DualDriver) Move(ctx context.Context, dstDirID string, fileIDs ...string) error {
-	if d.cookieDriver == nil {
-		return fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.Move(ctx, dstDirID, fileIDs...)
 	}
-	return d.cookieDriver.Move(ctx, dstDirID, fileIDs...)
+	if d.vfsDriver != nil {
+		return d.vfsDriver.Move(ctx, dstDirID, fileIDs...)
+	}
+	return fmt.Errorf("存储驱动不可用")
 }
 
 func (d *DualDriver) Copy(ctx context.Context, dstDirID string, fileIDs ...string) error {
-	if d.cookieDriver == nil {
-		return fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.Copy(ctx, dstDirID, fileIDs...)
 	}
-	return d.cookieDriver.Copy(ctx, dstDirID, fileIDs...)
+	if d.vfsDriver != nil {
+		return d.vfsDriver.Copy(ctx, dstDirID, fileIDs...)
+	}
+	return fmt.Errorf("存储驱动不可用")
 }
 
 func (d *DualDriver) Rename(ctx context.Context, fileID, newName string) error {
-	if d.cookieDriver == nil {
-		return fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.Rename(ctx, fileID, newName)
 	}
-	return d.cookieDriver.Rename(ctx, fileID, newName)
+	if d.vfsDriver != nil {
+		return d.vfsDriver.Rename(ctx, fileID, newName)
+	}
+	return fmt.Errorf("存储驱动不可用")
 }
 
 func (d *DualDriver) BatchRename(ctx context.Context, files map[string]string) error {
-	if d.cookieDriver == nil {
-		return fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.BatchRename(ctx, files)
 	}
-	return d.cookieDriver.BatchRename(ctx, files)
+	if d.vfsDriver != nil {
+		for ref, newName := range files {
+			if err := d.vfsDriver.Rename(ctx, ref, newName); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("存储驱动不可用")
 }
 
 func (d *DualDriver) ExportDirTree(ctx context.Context, dirID string, timeout time.Duration) ([]string, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.ExportDirTree(ctx, dirID, timeout)
 	}
-	return d.cookieDriver.ExportDirTree(ctx, dirID, timeout)
+	if exporter, ok := d.vfsDriver.(vfs.TreeExporter); ok {
+		return exporter.ExportTreePaths(ctx, dirID, timeout)
+	}
+	return nil, fmt.Errorf("当前存储驱动不支持目录树导出")
 }
 
 func (d *DualDriver) ExportDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]models.File, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.ExportDirTreeEntries(ctx, dirID, rootPath, timeout)
 	}
-	return d.cookieDriver.ExportDirTreeEntries(ctx, dirID, rootPath, timeout)
+	if exporter, ok := d.vfsDriver.(vfs.TreeExporter); ok {
+		entries, err := exporter.ExportTreeEntries(ctx, dirID, rootPath, timeout)
+		if err != nil {
+			return nil, err
+		}
+		return vfs.ToModelFiles(entries), nil
+	}
+	return nil, fmt.Errorf("当前存储驱动不支持目录树导出")
 }
 
 func (d *DualDriver) ExportStrmDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]models.File, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.ExportStrmDirTreeEntries(ctx, dirID, rootPath, timeout)
 	}
-	return d.cookieDriver.ExportStrmDirTreeEntries(ctx, dirID, rootPath, timeout)
+	return d.ExportDirTreeEntries(ctx, dirID, rootPath, timeout)
 }
 
 func (d *DualDriver) SignIn(ctx context.Context) (*driver115.PointsSignResponse, error) {
@@ -258,15 +412,29 @@ func (d *DualDriver) DownloadByShareCode(shareCode, receiveCode, fileID string) 
 	return d.cookieDriver.DownloadByShareCode(shareCode, receiveCode, fileID)
 }
 
+func (d *DualDriver) ResolveStream(ctx context.Context, ref, ua string) (*vfs.StreamResolution, error) {
+	if d.vfsDriver != nil {
+		return d.vfsDriver.ResolveStream(ctx, ref, ua)
+	}
+	if d.cookieDriver != nil {
+		return vfs.Wrap115(d.cookieDriver).ResolveStream(ctx, ref, ua)
+	}
+	return nil, fmt.Errorf("存储驱动不可用")
+}
+
 func (d *DualDriver) GetDownloadURL(ctx context.Context, pickCode string) (string, error) {
 	return d.GetDownloadURLWithUA(ctx, pickCode, "")
 }
 
 func (d *DualDriver) GetDownloadURLWithUA(ctx context.Context, pickCode string, ua string) (string, error) {
-	if d.cookieDriver == nil {
-		return "", fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.GetDownloadURLWithUA(ctx, pickCode, ua)
 	}
-	return d.cookieDriver.GetDownloadURLWithUA(ctx, pickCode, ua)
+	res, err := d.ResolveStream(ctx, pickCode, ua)
+	if err != nil {
+		return "", err
+	}
+	return res.URL, nil
 }
 
 func (d *DualDriver) DownloadInfo(ctx context.Context, pickCode string) (*models.DownloadInfo, error) {
@@ -274,10 +442,17 @@ func (d *DualDriver) DownloadInfo(ctx context.Context, pickCode string) (*models
 }
 
 func (d *DualDriver) DownloadInfoWithUA(ctx context.Context, pickCode string, ua string) (*models.DownloadInfo, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.DownloadInfoWithUA(ctx, pickCode, ua)
 	}
-	return d.cookieDriver.DownloadInfoWithUA(ctx, pickCode, ua)
+	if d.vfsDriver != nil {
+		res, err := d.vfsDriver.ResolveStream(ctx, pickCode, ua)
+		if err != nil {
+			return nil, err
+		}
+		return vfs.ToModelDownloadInfo(res), nil
+	}
+	return nil, fmt.Errorf("cookie 驱动不可用")
 }
 
 func (d *DualDriver) UploadFile(ctx context.Context, dirID, localPath string) (*models.UploadResult, error) {
@@ -302,10 +477,13 @@ func (d *DualDriver) TryRapidUpload(ctx context.Context, dirID, localPath string
 }
 
 func (d *DualDriver) UploadReader(ctx context.Context, dirID, fileName string, fileSize int64, reader io.ReadSeeker) error {
-	if d.cookieDriver == nil {
-		return fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		return d.cookieDriver.UploadReader(ctx, dirID, fileName, fileSize, reader)
 	}
-	return d.cookieDriver.UploadReader(ctx, dirID, fileName, fileSize, reader)
+	if uploader, ok := d.vfsDriver.(vfs.Uploader); ok {
+		return uploader.UploadReader(ctx, dirID, fileName, fileSize, reader)
+	}
+	return fmt.Errorf("当前存储驱动不支持上传")
 }
 
 type SpaceInfoResponse struct {
@@ -316,17 +494,27 @@ type SpaceInfoResponse struct {
 }
 
 func (d *DualDriver) GetSpaceInfo(ctx context.Context) (*SpaceInfoResponse, error) {
-	if d.cookieDriver == nil {
-		return nil, fmt.Errorf("cookie 驱动不可用")
+	if d.cookieDriver != nil {
+		info, err := d.cookieDriver.GetSpaceInfo(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &SpaceInfoResponse{
+			TotalSize: info.TotalSize,
+			UsedSize:  info.UsedSize,
+		}, nil
 	}
-	info, err := d.cookieDriver.GetSpaceInfo(ctx)
-	if err != nil {
-		return nil, err
+	if reporter, ok := d.vfsDriver.(vfs.SpaceReporter); ok {
+		info, err := reporter.GetSpaceInfo(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &SpaceInfoResponse{
+			TotalSize: info.TotalSize,
+			UsedSize:  info.UsedSize,
+		}, nil
 	}
-	return &SpaceInfoResponse{
-		TotalSize: info.TotalSize,
-		UsedSize:  info.UsedSize,
-	}, nil
+	return nil, fmt.Errorf("当前存储驱动不支持容量查询")
 }
 
 func (d *DualDriver) SetQPS(qps float64) {
@@ -338,6 +526,9 @@ func (d *DualDriver) SetQPS(qps float64) {
 func (d *DualDriver) GetAccountName() string {
 	if d.cookieDriver != nil {
 		return d.cookieDriver.GetAccountName()
+	}
+	if d.vfsDriver != nil {
+		return d.vfsDriver.AccountName()
 	}
 	return ""
 }
