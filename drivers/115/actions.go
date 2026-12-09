@@ -629,6 +629,39 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 			},
 		}, nil
 
+	case "share_list":
+		link := paramString(params, "link")
+		shareCode := paramString(params, "share_code")
+		receiveCode := paramString(params, "receive_code")
+		if shareCode == "" || receiveCode == "" {
+			var err error
+			shareCode, receiveCode, err = parse115ShareLink(link)
+			if err != nil {
+				return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "%s", err.Error())
+			}
+		}
+		maxDepth := paramInt(params, "max_depth")
+		if maxDepth <= 0 {
+			maxDepth = 4
+		}
+		if maxDepth > 8 {
+			maxDepth = 8
+		}
+		files, title, err := list115ShareFilesRecursive(ctx, i.driver, shareCode, receiveCode, maxDepth)
+		if err != nil {
+			return nil, map115ShareError("share list", err)
+		}
+		return &vfsplugin.ActionResponse{
+			OK:      true,
+			Message: fmt.Sprintf("读取到 %d 个分享条目", len(files)),
+			Data: map[string]any{
+				"share_code":   shareCode,
+				"receive_code": receiveCode,
+				"share_title":  title,
+				"files":        files,
+			},
+		}, nil
+
 	case "share_transfer":
 		link := paramString(params, "link")
 		shareCode := paramString(params, "share_code")
@@ -645,16 +678,26 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 		if err != nil {
 			return nil, map115Error("prepare save dir", err)
 		}
-		snap, fileIDs, err := getRootShareSnapWithRetry(ctx, i.driver, shareCode, receiveCode)
-		if err != nil {
-			return nil, map115Error("get share snap", err)
-		}
-		if len(fileIDs) == 0 {
-			snapCount := 0
-			if snap != nil {
-				snapCount = len(snap.Data.List)
+		requestedIDs := paramStringSlice(params, "file_ids")
+		var (
+			snap    *sdkdriver.ShareSnapResp
+			fileIDs []string
+		)
+		if len(requestedIDs) > 0 {
+			fileIDs = requestedIDs
+			snap, _ = getRootShareSnap(i.driver, shareCode, receiveCode)
+		} else {
+			snap, fileIDs, err = getRootShareSnapWithRetry(ctx, i.driver, shareCode, receiveCode)
+			if err != nil {
+				return nil, map115ShareError("get share snap", err)
 			}
-			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "分享链接中没有可转存的文件（快照条目 %d 个，但没有解析到文件 ID）", snapCount)
+			if len(fileIDs) == 0 {
+				snapCount := 0
+				if snap != nil {
+					snapCount = len(snap.Data.List)
+				}
+				return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "分享链接中没有可转存的文件（快照条目 %d 个，但没有解析到文件 ID）", snapCount)
+			}
 		}
 		receiveResp, err := i.driver.ShareReceive(ctx, shareCode, receiveCode, dstDir.ID, fileIDs...)
 		alreadyReceived := false
@@ -662,7 +705,7 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 		if err != nil && isShareAlreadyReceived(err) {
 			alreadyReceived = true
 		} else if err != nil {
-			return nil, map115Error("share receive", err)
+			return nil, map115ShareError("share receive", err)
 		}
 		if receiveResp != nil {
 			receivedIDs = receiveResp.Data.FileIDs
@@ -1145,6 +1188,130 @@ func extractShareTopLevelNames(snap *sdkdriver.ShareSnapResp) []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+type shareListEntry struct {
+	ID       string `json:"id"`
+	ParentID string `json:"parent_id,omitempty"`
+	Name     string `json:"name"`
+	Path     string `json:"path"`
+	Size     int64  `json:"size"`
+	IsDir    bool   `json:"is_dir"`
+	SHA1     string `json:"sha1,omitempty"`
+}
+
+func map115ShareError(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(msg, "已过期") || strings.Contains(msg, "已取消") || strings.Contains(msg, "不存在") || strings.Contains(lower, "expired") || strings.Contains(lower, "4100010") || strings.Contains(lower, "4100012"):
+		pe := vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "%s: %s", op, msg)
+		pe.Details = map[string]any{"share_error": "share_expired"}
+		return pe
+	case strings.Contains(msg, "违规") || strings.Contains(msg, "封禁") || strings.Contains(msg, "禁止") || strings.Contains(lower, "forbid") || strings.Contains(lower, "banned"):
+		pe := vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "%s: %s", op, msg)
+		pe.Details = map[string]any{"share_error": "share_banned"}
+		return pe
+	case strings.Contains(msg, "空间不足") || strings.Contains(lower, "quota") || strings.Contains(lower, "space"):
+		pe := vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "%s: %s", op, msg)
+		pe.Details = map[string]any{"share_error": "quota_exceeded"}
+		return pe
+	default:
+		return map115Error(op, err)
+	}
+}
+
+func list115ShareFilesRecursive(ctx context.Context, drv *p115.Driver115, shareCode, receiveCode string, maxDepth int) ([]shareListEntry, string, error) {
+	type queueItem struct {
+		cid    string
+		prefix string
+		depth  int
+	}
+	rootSnap, err := getRootShareSnap(drv, shareCode, receiveCode)
+	if err != nil {
+		return nil, "", err
+	}
+	shareTitle := strings.TrimSpace(rootSnap.Data.Shareinfo.ShareTitle)
+	if strings.TrimSpace(rootSnap.Data.Shareinfo.ForbidReason) != "" || rootSnap.Data.Shareinfo.HaveVioFile > 0 {
+		return nil, shareTitle, fmt.Errorf("分享内容违规或已被禁止访问: %s", rootSnap.Data.Shareinfo.ForbidReason)
+	}
+
+	var out []shareListEntry
+	seen := make(map[string]struct{})
+	queue := make([]queueItem, 0, 16)
+
+	appendFromSnap := func(snap *sdkdriver.ShareSnapResp, prefix string, depth int) {
+		if snap == nil {
+			return
+		}
+		for _, item := range snap.Data.List {
+			name := strings.TrimSpace(item.FileName)
+			if name == "" {
+				continue
+			}
+			isDir := item.IsFile == 0 && strings.TrimSpace(string(item.CategoryID)) != "" && strings.TrimSpace(item.FileID) == ""
+			id := strings.TrimSpace(item.FileID)
+			if id == "" {
+				id = strings.TrimSpace(item.FileIDAlt)
+			}
+			if id == "" {
+				id = strings.TrimSpace(string(item.ID))
+			}
+			if id == "" || isDir {
+				if cid := strings.TrimSpace(string(item.CategoryID)); cid != "" && cid != "0" {
+					id = cid
+				}
+			}
+			if id == "" {
+				continue
+			}
+			fullPath := "/" + name
+			if prefix != "" {
+				fullPath = prefix + "/" + name
+			}
+			key := id + ":" + fullPath
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, shareListEntry{
+				ID:       id,
+				ParentID: strings.TrimSpace(item.ParentID),
+				Name:     name,
+				Path:     fullPath,
+				Size:     int64(item.Size),
+				IsDir:    isDir,
+				SHA1:     strings.TrimSpace(item.Sha1),
+			})
+			if isDir && depth < maxDepth {
+				queue = append(queue, queueItem{cid: id, prefix: fullPath, depth: depth + 1})
+			}
+		}
+	}
+
+	appendFromSnap(rootSnap, "", 0)
+
+	const maxDirsVisited = 40
+	visitedDirs := 0
+	for len(queue) > 0 && visitedDirs < maxDirsVisited {
+		select {
+		case <-ctx.Done():
+			return out, shareTitle, ctx.Err()
+		default:
+		}
+		cur := queue[0]
+		queue = queue[1:]
+		visitedDirs++
+		snap, subErr := drv.GetShareSnap(shareCode, receiveCode, cur.cid, sdkdriver.QueryLimit(1000))
+		if subErr != nil {
+			continue
+		}
+		appendFromSnap(snap, cur.prefix, cur.depth)
+	}
+	return out, shareTitle, nil
 }
 
 func isShareAlreadyReceived(err error) bool {

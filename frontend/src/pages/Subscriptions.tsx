@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Film,
   FlaskConical,
+  Link2,
   Pause,
   Play,
   Plus,
@@ -16,6 +17,7 @@ import {
   Sparkles,
   Trash2,
   Tv,
+  Zap,
 } from "lucide-react"
 import { apiFetch } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
@@ -29,10 +31,13 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
 import SlidePanel from "@/components/SlidePanel"
+import SourcePluginsPanel from "./subscriptions/SourcePluginsPanel"
+import CandidatesPanel from "./subscriptions/CandidatesPanel"
 import type {
   CandidateEvalMatch,
   DiscoverCard,
   HealthReport,
+  PinnedShare,
   PrepareSubscriptionResult,
   RuleSetView,
   SmartMemoryView,
@@ -89,6 +94,7 @@ export default function SubscriptionsPage() {
   const { toast } = useToast()
   const navigate = useNavigate()
 
+  const [activeTab, setActiveTab] = useState<"subs" | "sources" | "candidates">("subs")
   const [health, setHealth] = useState<HealthReport | null>(null)
   const [healthExpanded, setHealthExpanded] = useState(false)
   const [subscriptions, setSubscriptions] = useState<SubscriptionSummary[]>([])
@@ -96,6 +102,13 @@ export default function SubscriptionsPage() {
   const [loading, setLoading] = useState(true)
   const [storages, setStorages] = useState<StorageOption[]>([])
   const [rules, setRules] = useState<RuleSetView[]>([])
+
+  // Detail Phase 2 actions (search now, pinned share watch, wanted grab now)
+  const [searchingSub, setSearchingSub] = useState(false)
+  const [watchingShare, setWatchingShare] = useState(false)
+  const [newShareURL, setNewShareURL] = useState("")
+  const [newShareCode, setNewShareCode] = useState("")
+  const [grabbingWantedId, setGrabbingWantedId] = useState<number>(0)
 
   // Discover search state
   const [searchQuery, setSearchQuery] = useState("")
@@ -464,6 +477,85 @@ export default function SubscriptionsPage() {
     }
   }
 
+  const handleSearchSubscriptionNow = async (subId: number) => {
+    setSearchingSub(true)
+    try {
+      const res = await apiFetch(`/api/subscriptions/${subId}/search-now`, { method: "POST" })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "立即搜源失败")
+      notify(
+        "success",
+        `已检索 ${data.queried_sources || 0} 个源（${data.fetched_items || 0} 条结果，命中 ${data.matched_items || 0} 条），投递 ${data.dispatched_units || 0} 单元`
+      )
+      await Promise.all([openDetail(subId), loadBase()])
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    } finally {
+      setSearchingSub(false)
+    }
+  }
+
+  const handleWatchSharesNow = async (subId: number) => {
+    setWatchingShare(true)
+    try {
+      const res = await apiFetch(`/api/subscriptions/${subId}/share-watch-now`, { method: "POST" })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "固定分享追更失败")
+      notify(
+        "success",
+        `已检查 ${data.checked_shares || 0} 条分享链，增量秒存 ${data.transferred_units || 0} 单元${data.relinked_shares ? `（自动换链 ${data.relinked_shares} 条）` : ""}`
+      )
+      await Promise.all([openDetail(subId), loadBase()])
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    } finally {
+      setWatchingShare(false)
+    }
+  }
+
+  const handleSavePinnedShares = async (subId: number, nextShares: PinnedShare[]) => {
+    try {
+      const res = await apiFetch(`/api/subscriptions/${subId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pinned_shares: nextShares }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "更新固定分享失败")
+      notify("success", "固定分享追更列表已更新")
+      await openDetail(subId)
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    }
+  }
+
+  const handleAddPinnedShare = async () => {
+    if (!detail || !newShareURL.trim()) return
+    const current = detail.pinned_shares || []
+    const next: PinnedShare[] = [
+      ...current,
+      { url: newShareURL.trim(), receive_code: newShareCode.trim(), status: "active" },
+    ]
+    await handleSavePinnedShares(detail.id, next)
+    setNewShareURL("")
+    setNewShareCode("")
+  }
+
+  const handleGrabWantedNow = async (subId: number, wantedId: number) => {
+    setGrabbingWantedId(wantedId)
+    try {
+      const res = await apiFetch(`/api/subscriptions/${subId}/wanted/${wantedId}/grab-now`, { method: "POST" })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "单集抓取失败")
+      notify("success", `单集抓取完成：命中 ${data.matched_items || 0} 条，投递 ${data.dispatched_units || 0} 单元`)
+      await Promise.all([openDetail(subId), loadBase()])
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    } finally {
+      setGrabbingWantedId(0)
+    }
+  }
+
   const groupedWanted = useMemo(() => {
     if (!detail) return []
     const map = new Map<number, typeof detail.wanted_items>()
@@ -551,7 +643,13 @@ export default function SubscriptionsPage() {
                       variant="outline"
                       size="sm"
                       className="h-6 px-2 text-[11px] shrink-0"
-                      onClick={() => navigate(chk.fix_section === "account" ? "/account" : "/config")}
+                      onClick={() => {
+                        if (chk.fix_section === "sources") {
+                          setActiveTab("sources")
+                        } else {
+                          navigate(chk.fix_section === "account" ? "/account" : "/config")
+                        }
+                      }}
                     >
                       去配置
                     </Button>
@@ -563,6 +661,31 @@ export default function SubscriptionsPage() {
         </div>
       )}
 
+      {/* Workspace Sub-Navigation Tabs */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-border pb-2">
+        {[
+          { key: "subs" as const, label: `订阅列表 (${subscriptions.length})` },
+          { key: "sources" as const, label: "网盘资源源插件" },
+          { key: "candidates" as const, label: "候选池与投喂" },
+        ].map(tab => (
+          <Button
+            key={tab.key}
+            size="sm"
+            variant={activeTab === tab.key ? "default" : "ghost"}
+            className="h-8 px-3 text-xs"
+            onClick={() => setActiveTab(tab.key)}
+          >
+            {tab.label}
+          </Button>
+        ))}
+      </div>
+
+      {activeTab === "sources" ? (
+        <SourcePluginsPanel onChanged={() => void loadBase()} />
+      ) : activeTab === "candidates" ? (
+        <CandidatesPanel onDispatched={() => void loadBase()} />
+      ) : (
+      <>
       {/* Discover Search Bar */}
       <Card>
         <CardHeader className="pb-3">
@@ -747,6 +870,8 @@ export default function SubscriptionsPage() {
           </div>
         )}
       </div>
+      </>
+      )}
 
       {/* Prepare & Create Subscription Dialog */}
       <Dialog open={prepareOpen} onOpenChange={setPrepareOpen}>
@@ -924,12 +1049,89 @@ export default function SubscriptionsPage() {
                 <Badge variant="outline">{detail.selection_mode === "smart" ? "智能模式" : detail.rule_set_name || "规则组"}</Badge>
                 {detail.follow_future && <Badge variant="teal">追新开启</Badge>}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  onClick={() => void handleSearchSubscriptionNow(detail.id)}
+                  disabled={searchingSub}
+                >
+                  <Zap className="mr-1 h-3.5 w-3.5" />
+                  {searchingSub ? "搜源中..." : "立即搜源"}
+                </Button>
                 <Button size="sm" variant="outline" onClick={() => void togglePause(detail)}>
                   {detail.status === "paused" ? "恢复订阅" : "暂停订阅"}
                 </Button>
                 <Button size="sm" variant="destructive" onClick={() => void handleDeleteSub(detail.id)}>
                   删除
+                </Button>
+              </div>
+            </div>
+
+            {/* L1 Pinned Share Incremental Watch */}
+            <div className="space-y-2.5 rounded-md border border-border bg-card/50 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                  <Link2 className="h-3.5 w-3.5 text-primary" />
+                  L1 固定分享增量追更（{detail.pinned_shares?.length || 0}）
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2.5 text-xs"
+                  disabled={watchingShare || !(detail.pinned_shares && detail.pinned_shares.length > 0)}
+                  onClick={() => void handleWatchSharesNow(detail.id)}
+                >
+                  {watchingShare ? "追更中..." : "立即追更"}
+                </Button>
+              </div>
+              {detail.pinned_shares && detail.pinned_shares.length > 0 ? (
+                <div className="space-y-1.5">
+                  {detail.pinned_shares.map((sh, idx) => (
+                    <div key={`${sh.url}-${idx}`} className="flex items-center justify-between gap-2 rounded border border-border/70 bg-background/80 px-2.5 py-1.5">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <Badge variant={sh.status === "expired" || sh.status === "banned" ? "destructive" : "success"} className="text-[10px]">
+                            {sh.status || "active"}
+                          </Badge>
+                          {sh.provider && <Badge variant="outline" className="text-[10px]">{sh.provider}</Badge>}
+                          {sh.last_file_count ? <span className="text-[10px] text-muted-foreground">{sh.last_file_count} 文件</span> : null}
+                        </div>
+                        <p className="mt-0.5 truncate text-[11px] text-muted-foreground">{sh.url}</p>
+                      </div>
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        className="h-6 w-6 text-rose-500 shrink-0"
+                        onClick={() => {
+                          const next = (detail.pinned_shares || []).filter((_, i) => i !== idx)
+                          void handleSavePinnedShares(detail.id, next)
+                        }}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-[11px] text-muted-foreground">
+                  可绑定一条或多条网盘分享链接（主链+备用链），定时仅挑缺集增量秒存，失效时自动换链。
+                </p>
+              )}
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                <Input
+                  className="h-8 flex-1 min-w-[180px] text-xs"
+                  placeholder="粘贴 115 分享链接（如 https://115cdn.com/s/xxxx?password=yyyy）"
+                  value={newShareURL}
+                  onChange={e => setNewShareURL(e.target.value)}
+                />
+                <Input
+                  className="h-8 w-24 text-xs"
+                  placeholder="提取码"
+                  value={newShareCode}
+                  onChange={e => setNewShareCode(e.target.value)}
+                />
+                <Button size="sm" className="h-8 px-2.5 text-xs" disabled={!newShareURL.trim()} onClick={() => void handleAddPinnedShare()}>
+                  绑定
                 </Button>
               </div>
             </div>
@@ -970,15 +1172,21 @@ export default function SubscriptionsPage() {
                     {detail.kind === "movie" ? "电影本体" : `第 ${seasonNum} 季`}（{items.filter(i => i.in_scope && i.status === "fulfilled").length}/{items.filter(i => i.in_scope).length}）
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {items.map(w => (
-                      <div
-                        key={w.id}
-                        title={`${detail.kind === "movie" ? "正片" : `S${String(w.season_number).padStart(2, "0")}E${String(w.episode_number).padStart(2, "0")}`} · ${w.status}${w.emby_synced ? " (Emby 对齐)" : ""}${w.air_date ? ` · ${w.air_date}` : ""}`}
-                        className={`rounded border px-2 py-1 text-[11px] font-medium ${wantedCellClass(w.status, w.in_scope)}`}
-                      >
-                        {detail.kind === "movie" ? "正片" : `E${String(w.episode_number).padStart(2, "0")}`}
-                      </div>
-                    ))}
+                    {items.map(w => {
+                      const canGrab = w.in_scope && (w.status === "wanted" || w.status === "waiting" || w.status === "awaiting_subtitles")
+                      return (
+                        <button
+                          key={w.id}
+                          type="button"
+                          disabled={!canGrab || grabbingWantedId === w.id}
+                          onClick={() => canGrab && void handleGrabWantedNow(detail.id, w.id)}
+                          title={`${detail.kind === "movie" ? "正片" : `S${String(w.season_number).padStart(2, "0")}E${String(w.episode_number).padStart(2, "0")}`} · ${w.status}${w.emby_synced ? " (Emby 对齐)" : ""}${w.air_date ? ` · ${w.air_date}` : ""}${canGrab ? " · 点击立即抓取" : ""}`}
+                          className={`rounded border px-2 py-1 text-[11px] font-medium transition-opacity ${wantedCellClass(w.status, w.in_scope)} ${canGrab ? "cursor-pointer hover:opacity-80" : "cursor-default"}`}
+                        >
+                          {grabbingWantedId === w.id ? "..." : detail.kind === "movie" ? "正片" : `E${String(w.episode_number).padStart(2, "0")}`}
+                        </button>
+                      )
+                    })}
                   </div>
                 </div>
               ))}

@@ -16,7 +16,7 @@ const (
 	PluginMagicValue = "hexgate.vfs.v1"
 )
 
-// Kind identifies a storage driver plugin type (for example "webdav", "openlist", "115").
+// Kind identifies a plugin type (for example "webdav", "openlist", "115", "pansou", "tg", "http").
 type Kind string
 
 const (
@@ -24,6 +24,27 @@ const (
 	KindWebDAV   Kind = "webdav"
 	KindOpenList Kind = "openlist"
 )
+
+// PluginCategory classifies an external plugin into one of Hexgate's three domains.
+type PluginCategory string
+
+const (
+	CategoryStorage    PluginCategory = "storage"
+	CategorySource     PluginCategory = "source"
+	CategoryDownloader PluginCategory = "downloader"
+)
+
+// NormalizeCategory returns a canonical PluginCategory, defaulting empty values to CategoryStorage.
+func NormalizeCategory(raw PluginCategory) PluginCategory {
+	switch raw {
+	case CategorySource:
+		return CategorySource
+	case CategoryDownloader:
+		return CategoryDownloader
+	default:
+		return CategoryStorage
+	}
+}
 
 // StreamMode controls how redir302 delivers a resolved media stream.
 type StreamMode string
@@ -49,6 +70,25 @@ const (
 	CapOfflineDownload Capability = "offline_download"
 	CapPlaybackLease   Capability = "playback_lease"
 	CapPickCodeLookup  Capability = "pickcode_lookup"
+
+	// Source domain capabilities
+	CapSourceSearch     Capability = "source_search"
+	CapSourceFeed       Capability = "source_feed"
+	CapSourceDetail     Capability = "source_detail"
+	CapSourcePayload    Capability = "source_payload"
+	CapSourceProfile    Capability = "source_profile"
+	CapSourceDiagnose   Capability = "source_diagnose"
+	CapSourceCloudShare Capability = "source_cloud_share"
+	CapSourceTorrent    Capability = "source_torrent"
+	CapSourceRapidPool  Capability = "source_rapid_pool"
+
+	// Downloader domain capabilities
+	CapDownloadSubmit     Capability = "download_submit"
+	CapDownloadQuery      Capability = "download_query"
+	CapDownloadDelete     Capability = "download_delete"
+	CapDownloadFileSelect Capability = "download_file_select"
+	CapDownloadMove       Capability = "download_move"
+	CapDownloadLimits     Capability = "download_limits"
 )
 
 // ErrorCode classifies structured RPC errors across plugin boundaries.
@@ -172,9 +212,11 @@ type AuthFlowSpec struct {
 // HostPolicyDefaults suggests host-enforced rate-limiting defaults for instances of this plugin.
 // Hexgate core owns and enforces QPS, concurrency limits, and Emby user routing uniformly.
 type HostPolicyDefaults struct {
-	APIQPS        float64 `json:"api_qps,omitempty"`
-	DownloadQPS   float64 `json:"download_qps,omitempty"`
-	MaxConcurrent int     `json:"max_concurrent,omitempty"`
+	APIQPS         float64 `json:"api_qps,omitempty"`
+	DownloadQPS    float64 `json:"download_qps,omitempty"`
+	MinIntervalSec float64 `json:"min_interval_sec,omitempty"`
+	JitterRatio    float64 `json:"jitter_ratio,omitempty"`
+	MaxConcurrent  int     `json:"max_concurrent,omitempty"`
 }
 
 // ActionSpec describes a custom action supported by a plugin instance.
@@ -222,9 +264,10 @@ type ActionResponse struct {
 	Data    map[string]any `json:"data,omitempty"`
 }
 
-// Manifest self-describes a driver plugin binary.
+// Manifest self-describes an external plugin binary.
 type Manifest struct {
 	ID            string              `json:"id"`
+	Category      PluginCategory      `json:"category,omitempty"` // ""|"storage"|"source"|"downloader"
 	DisplayName   string              `json:"display_name"`
 	Version       string              `json:"version"`
 	APIVersion    string              `json:"api_version"`
@@ -233,6 +276,21 @@ type Manifest struct {
 	DefaultPolicy *HostPolicyDefaults `json:"default_policy,omitempty"`
 	AuthFlows     []AuthFlowSpec      `json:"auth_flows,omitempty"`
 	Actions       []ActionSpec        `json:"actions,omitempty"`
+}
+
+// NormalizedCategory returns the plugin's canonical category (empty defaults to storage).
+func (m Manifest) NormalizedCategory() PluginCategory {
+	return NormalizeCategory(m.Category)
+}
+
+// HasCapability reports whether the manifest declares cap.
+func (m Manifest) HasCapability(cap Capability) bool {
+	for _, c := range m.Capabilities {
+		if c == cap {
+			return true
+		}
+	}
+	return false
 }
 
 // InstanceConfig contains normalized connection settings pushed from Hexgate core.

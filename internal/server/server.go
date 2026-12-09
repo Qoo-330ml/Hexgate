@@ -125,6 +125,7 @@ func Run(opts Options) {
 
 	initCronScheduler()
 	reloadEmbySessionMonitor()
+	startSubscriptionWorker()
 
 	go func() {
 		for {
@@ -169,6 +170,7 @@ func Run(opts Options) {
 		if embySessionMonitor != nil {
 			embySessionMonitor.Stop()
 		}
+		stopSubscriptionWorker()
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutCancel()
 		_ = srv.Shutdown(shutCtx)

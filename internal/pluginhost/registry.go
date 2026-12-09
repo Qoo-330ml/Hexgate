@@ -108,6 +108,9 @@ func (m *Manager) DeleteManagedInstance(ctx context.Context, pluginType, instanc
 		prev = m.drivers[key]
 		delete(m.drivers, key)
 	}
+	if m.sources != nil {
+		delete(m.sources, key)
+	}
 	client := m.runningClientLocked(normType)
 	m.mu.Unlock()
 
@@ -164,6 +167,15 @@ func (m *Manager) ReconcileInstances(ctx context.Context, instances []vfsplugin.
 			delete(m.drivers, key)
 		}
 	}
+	for key, reg := range m.sources {
+		if _, keep := desiredEnabled[key]; !keep {
+			toRemove = append(toRemove, removal{
+				pluginType: reg.pluginType,
+				instanceID: reg.instanceID,
+			})
+			delete(m.sources, key)
+		}
+	}
 	m.mu.Unlock()
 
 	for _, rem := range toRemove {
@@ -195,6 +207,22 @@ func (m *Manager) ReconcileInstances(ctx context.Context, instances []vfsplugin.
 		if policies != nil {
 			pol = policies[inst.ID]
 		}
+		if isSourcePluginType(inst.Type) {
+			src, err := m.AcquireSourceClient(inst, pol)
+			if err != nil {
+				continue
+			}
+			if cli := m.runningClient(inst.Type); cli != nil {
+				upCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				if err := cli.UpsertInstance(upCtx, inst); err == nil {
+					if h, hErr := cli.Health(upCtx); hErr == nil && h != nil {
+						src.markSynced(h.BootID, cli.SocketPath())
+					}
+				}
+				cancel()
+			}
+			continue
+		}
 		drv, err := m.AcquireDriver(inst, pol)
 		if err != nil {
 			continue
@@ -224,10 +252,20 @@ func (m *Manager) CloseAllDrivers() {
 		}
 	}
 	m.drivers = make(map[string]*registeredDriver)
+	m.sources = make(map[string]*registeredSource)
 	m.mu.Unlock()
 
 	for _, drv := range drivers {
 		drv.Close()
+	}
+}
+
+func isSourcePluginType(pluginType string) bool {
+	switch NormalizePluginType(pluginType) {
+	case "pansou", "tg", "http", "torznab", "pt":
+		return true
+	default:
+		return false
 	}
 }
 

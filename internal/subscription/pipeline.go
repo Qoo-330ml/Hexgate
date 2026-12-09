@@ -1,0 +1,1650 @@
+package subscription
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Qoo-330ml/Hexgate/internal/database"
+	"github.com/Qoo-330ml/Hexgate/internal/subscription/matcher"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
+)
+
+const candidateParseVersion = 1
+
+var videoFileExts = map[string]struct{}{
+	".mkv": {}, ".mp4": {}, ".ts": {}, ".m2ts": {}, ".avi": {}, ".mov": {}, ".wmv": {}, ".flv": {}, ".webm": {}, ".iso": {}, ".rmvb": {},
+}
+
+// IngestSummary reports the outcome of ingesting SourceItems into resource_candidates.
+type IngestSummary struct {
+	Received   int      `json:"received"`
+	Upserted   int      `json:"upserted"`
+	Dispatched int      `json:"dispatched"`
+	Warnings   []string `json:"warnings,omitempty"`
+}
+
+// SearchDispatchReport summarizes a single subscription search & dispatch run.
+type SearchDispatchReport struct {
+	SubscriptionID   uint     `json:"subscription_id"`
+	Title            string   `json:"title"`
+	QueriedSources   int      `json:"queried_sources"`
+	FetchedItems     int      `json:"fetched_items"`
+	MatchedItems     int      `json:"matched_items"`
+	DispatchedUnits  int      `json:"dispatched_units"`
+	DeliveryMethods  []string `json:"delivery_methods,omitempty"`
+	DryRun           bool     `json:"dry_run,omitempty"`
+	Warnings         []string `json:"warnings,omitempty"`
+}
+
+// ShareWatchReport summarizes a pinned-share incremental watch run.
+type ShareWatchReport struct {
+	CheckedSubscriptions int      `json:"checked_subscriptions"`
+	CheckedShares        int      `json:"checked_shares"`
+	TransferredUnits     int      `json:"transferred_units"`
+	RelinkedShares       int      `json:"relinked_shares"`
+	Warnings             []string `json:"warnings,omitempty"`
+}
+
+// ComputeCandidateFingerprint builds a deterministic deduplication key across sources.
+func ComputeCandidateFingerprint(item vfsplugin.SourceItem) string {
+	kind := strings.ToLower(strings.TrimSpace(item.SourceKind))
+	if kind == "" {
+		kind = "cloud_share"
+	}
+	prov := strings.ToLower(strings.TrimSpace(item.Provider))
+	anchor := ""
+	switch {
+	case strings.TrimSpace(item.SHA1) != "":
+		anchor = "sha1:" + strings.ToUpper(strings.TrimSpace(item.SHA1))
+	case strings.TrimSpace(item.InfoHash) != "":
+		anchor = "ih:" + strings.ToLower(strings.TrimSpace(item.InfoHash))
+	case strings.TrimSpace(item.DownloadURL) != "":
+		anchor = "url:" + strings.TrimSpace(item.DownloadURL)
+	default:
+		anchor = "ext:" + strings.TrimSpace(item.ExternalID) + "|" + strings.TrimSpace(item.Title)
+	}
+	sum := sha256.Sum256([]byte(kind + "\x00" + prov + "\x00" + anchor))
+	return hex.EncodeToString(sum[:])[:32]
+}
+
+// IngestSourceItems normalizes, parses, deduplicates, and stores candidate items,
+// optionally triggering the passive matching hook against active subscriptions.
+func (s *Service) IngestSourceItems(ctx context.Context, sourceInstanceID string, items []vfsplugin.SourceItem, triggerPassiveMatch bool) (*IngestSummary, error) {
+	summary := &IngestSummary{Received: len(items)}
+	if len(items) == 0 {
+		return summary, nil
+	}
+	now := s.now()
+	stored := make([]database.ResourceCandidate, 0, len(items))
+
+	for _, it := range items {
+		if strings.TrimSpace(it.Title) == "" && strings.TrimSpace(it.DownloadURL) == "" {
+			continue
+		}
+		if strings.TrimSpace(it.Title) == "" {
+			it.Title = strings.TrimSpace(it.DownloadURL)
+		}
+		kind := strings.ToLower(strings.TrimSpace(it.SourceKind))
+		if kind == "" {
+			if strings.HasPrefix(strings.ToLower(it.DownloadURL), "magnet:?") || strings.HasPrefix(strings.ToLower(it.DownloadURL), "ed2k://") {
+				kind = "magnet"
+			} else {
+				kind = "cloud_share"
+			}
+		}
+		prov := strings.ToLower(strings.TrimSpace(it.Provider))
+		if prov == "" {
+			prov = inferProviderFromURL(it.DownloadURL)
+		}
+		it.SourceKind = kind
+		it.Provider = prov
+
+		parsed := matcher.ParseCandidate(matcher.CandidateInput{
+			SourceKind:     kind,
+			Provider:       prov,
+			Title:          it.Title,
+			Subtitle:       it.Subtitle,
+			IMDbID:         it.IMDbID,
+			DoubanID:       it.DoubanID,
+			TMDBID:         it.TMDBID,
+			SizeBytes:      it.SizeBytes,
+			Seeders:        it.Seeders,
+			DownloadFactor: it.DownloadFactor,
+			HitAndRun:      it.HitAndRun,
+		})
+
+		var pubAt *time.Time
+		if it.PublishedAt > 0 {
+			t := time.Unix(it.PublishedAt, 0).UTC()
+			pubAt = &t
+		}
+		exp := now.Add(14 * 24 * time.Hour)
+		cand := &database.ResourceCandidate{
+			Fingerprint:      ComputeCandidateFingerprint(it),
+			SourceInstanceID: strings.TrimSpace(sourceInstanceID),
+			SourceKind:       kind,
+			Provider:         prov,
+			Category:         strings.TrimSpace(it.Category),
+			ExternalID:       strings.TrimSpace(it.ExternalID),
+			Title:            strings.TrimSpace(it.Title),
+			Subtitle:         strings.TrimSpace(it.Subtitle),
+			DetailURL:        strings.TrimSpace(it.DetailURL),
+			DownloadURL:      strings.TrimSpace(it.DownloadURL),
+			ReceiveCode:      strings.TrimSpace(it.ReceiveCode),
+			SHA1:             strings.ToUpper(strings.TrimSpace(it.SHA1)),
+			ED2K:             strings.TrimSpace(it.ED2K),
+			InfoHash:         strings.ToLower(strings.TrimSpace(it.InfoHash)),
+			IMDbID:           strings.TrimSpace(it.IMDbID),
+			DoubanID:         strings.TrimSpace(it.DoubanID),
+			TMDBID:           it.TMDBID,
+			SizeBytes:        it.SizeBytes,
+			Seeders:          it.Seeders,
+			Leechers:         it.Leechers,
+			DownloadFactor:   it.DownloadFactor,
+			HitAndRun:        it.HitAndRun,
+			PublishedAt:      pubAt,
+			ObservedAt:       now,
+			ParsedJSON:       mustMarshalJSON(parsed, "{}"),
+			ParseVersion:     candidateParseVersion,
+			LastSeenAt:       now,
+			ExpiresAt:        &exp,
+		}
+		saved, err := s.store.Subscriptions.UpsertCandidate(s.store.DB, cand)
+		if err != nil {
+			summary.Warnings = append(summary.Warnings, fmt.Sprintf("候选入池失败(%s): %v", it.Title, err))
+			continue
+		}
+		summary.Upserted++
+		stored = append(stored, *saved)
+	}
+
+	if triggerPassiveMatch && len(stored) > 0 {
+		dispatched, warns := s.runPassiveMatchForCandidates(ctx, stored)
+		summary.Dispatched += dispatched
+		summary.Warnings = append(summary.Warnings, warns...)
+	}
+	return summary, nil
+}
+
+// PollAllSourceFeeds polls passive feeds from every enabled source plugin instance.
+func (s *Service) PollAllSourceFeeds(ctx context.Context) (*IngestSummary, error) {
+	if s.sources == nil {
+		return &IngestSummary{}, nil
+	}
+	activeSources := s.sources.ListActiveSources()
+	total := &IngestSummary{}
+	for _, src := range activeSources {
+		if !hasSourceCap(src.Capabilities, vfsplugin.CapSourceFeed) {
+			continue
+		}
+		res, err := s.sources.FetchSourceFeed(ctx, src.ID, vfsplugin.SourceFeedRequest{Limit: 60})
+		if err != nil {
+			total.Warnings = append(total.Warnings, fmt.Sprintf("源 %s Feed 拉取失败: %v", src.Name, err))
+			continue
+		}
+		if res == nil || len(res.Items) == 0 {
+			continue
+		}
+		total.Warnings = append(total.Warnings, res.Warnings...)
+		sub, err := s.IngestSourceItems(ctx, src.ID, res.Items, true)
+		if err != nil {
+			total.Warnings = append(total.Warnings, fmt.Sprintf("源 %s 入池异常: %v", src.Name, err))
+			continue
+		}
+		total.Received += sub.Received
+		total.Upserted += sub.Upserted
+		total.Dispatched += sub.Dispatched
+		total.Warnings = append(total.Warnings, sub.Warnings...)
+	}
+	return total, nil
+}
+
+// RunActiveSearchTick executes one scheduled active search cycle grouped by media_item
+// (bounded by subscription.search_groups_per_tick).
+func (s *Service) RunActiveSearchTick(ctx context.Context) ([]SearchDispatchReport, error) {
+	limit := 3
+	if cfg := s.currentConfig(); cfg != nil && cfg.Subscription.SearchGroupsPerTick > 0 {
+		limit = cfg.Subscription.SearchGroupsPerTick
+	}
+	dueIDs, err := s.store.Subscriptions.ListDueSubscriptionIDs(s.store.DB, s.now(), limit)
+	if err != nil {
+		return nil, err
+	}
+	reports := make([]SearchDispatchReport, 0, len(dueIDs))
+	for _, subID := range dueIDs {
+		rep, err := s.SearchAndDispatchSubscription(ctx, subID, false)
+		if err != nil {
+			reports = append(reports, SearchDispatchReport{
+				SubscriptionID: subID,
+				Warnings:       []string{err.Error()},
+			})
+			continue
+		}
+		if rep != nil {
+			reports = append(reports, *rep)
+		}
+	}
+	return reports, nil
+}
+
+// SearchAndDispatchSubscription runs L1 pinned-share check, active source search,
+// candidate matching/ranking, and Cloud-First L2/L3 delivery for a single subscription.
+func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptionID uint, force bool) (*SearchDispatchReport, error) {
+	sub, err := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, subscriptionID)
+	if err != nil {
+		return nil, err
+	}
+	if !force && sub.Status != database.SubscriptionStatusActive {
+		return &SearchDispatchReport{SubscriptionID: sub.ID}, nil
+	}
+	media, err := s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
+	if err != nil {
+		return nil, err
+	}
+	seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, media.ID)
+
+	// Refresh Emby shadow reconciliation first so already-owned episodes are never redownloaded.
+	_, _ = s.ReconcileSubscription(sub, media, seasons)
+
+	report := &SearchDispatchReport{
+		SubscriptionID: sub.ID,
+		Title:          media.Title,
+		DryRun:         s.isDryRun(),
+	}
+
+	// Step 1: If L1 pinned_share is present and enabled in delivery order, check it first.
+	deliveryOrder := s.effectiveDeliveryOrder(sub)
+	if sliceContainsFold(deliveryOrder, "pinned_share") && len(unmarshalPinnedShares(sub.PinnedSharesJSON)) > 0 {
+		sw, swErr := s.watchPinnedSharesForSubscription(ctx, sub, media, seasons, false)
+		if swErr != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("固定分享追更异常: %v", swErr))
+		} else if sw != nil {
+			report.DispatchedUnits += sw.TransferredUnits
+			if sw.TransferredUnits > 0 {
+				report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, "pinned_share")
+			}
+			report.Warnings = append(report.Warnings, sw.Warnings...)
+		}
+	}
+
+	// Reload pending wanted items after L1.
+	pending, err := s.pendingWantedItems(sub.ID)
+	if err != nil || len(pending) == 0 {
+		s.recomputeStatusNow(sub, media, seasons)
+		return report, err
+	}
+
+	// Step 2: Active search across enabled source plugins bound to this subscription.
+	if s.sources != nil {
+		sourcesToQuery := s.selectSourcesForSubscription(sub)
+		queries := buildSearchQueries(media, pending)
+		for _, src := range sourcesToQuery {
+			if !hasSourceCap(src.Capabilities, vfsplugin.CapSourceSearch) {
+				continue
+			}
+			report.QueriedSources++
+			for _, q := range queries {
+				req := vfsplugin.SourceSearchRequest{
+					Query:    q,
+					TMDBID:   media.TMDBID,
+					IMDbID:   media.IMDbID,
+					DoubanID: media.DoubanID,
+					Kind:     media.Kind,
+					Year:     media.Year,
+					Limit:    40,
+				}
+				if media.Kind == "tv" && len(pending) > 0 {
+					req.Season = pending[0].SeasonNumber
+				}
+				res, sErr := s.sources.SearchSource(ctx, src.ID, req)
+				if sErr != nil {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("源 %s 搜索(%s)失败: %v", src.Name, q, sErr))
+					continue
+				}
+				if res == nil || len(res.Items) == 0 {
+					continue
+				}
+				report.FetchedItems += len(res.Items)
+				ing, _ := s.IngestSourceItems(ctx, src.ID, res.Items, false)
+				if ing != nil {
+					report.Warnings = append(report.Warnings, ing.Warnings...)
+				}
+			}
+		}
+	}
+
+	// Step 3: Evaluate recent candidate pool against pending units and dispatch best candidates.
+	candidates, err := s.store.Subscriptions.ListRecentCandidates(s.store.DB, 250)
+	if err != nil {
+		return report, err
+	}
+	matched, dispatched, methods, warns := s.evaluateAndDispatchCandidates(ctx, sub, media, seasons, pending, candidates)
+	report.MatchedItems = matched
+	report.DispatchedUnits += dispatched
+	for _, m := range methods {
+		report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+	}
+	report.Warnings = append(report.Warnings, warns...)
+
+	// Step 4: Back off remaining still-wanted items and log folded search summary.
+	stillPending, _ := s.pendingWantedItems(sub.ID)
+	if len(stillPending) > 0 {
+		now := s.now()
+		for i := range stillPending {
+			stillPending[i].SearchAttempts++
+			backoff := time.Duration(min(stillPending[i].SearchAttempts, 6)*30) * time.Minute
+			next := now.Add(backoff)
+			if sched := ScheduleNextSearchAt(now, media.Kind, ExpectedUnit{
+				SeasonNumber:  stillPending[i].SeasonNumber,
+				EpisodeNumber: stillPending[i].EpisodeNumber,
+				AirDate:       stillPending[i].AirDate,
+			}, s.movieGraceDays()); sched != nil && sched.After(next) {
+				next = *sched
+			}
+			stillPending[i].NextSearchAt = &next
+		}
+		_ = s.store.Subscriptions.SaveWantedItems(s.store.DB, stillPending)
+		if report.DispatchedUnits == 0 {
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: sub.ID,
+				EventType:      "search_miss",
+				DedupeKey:      fmt.Sprintf("search_miss:%d", sub.ID),
+				Summary:        fmt.Sprintf("本轮检索 %d 个源（%d 条结果，命中 %d 条候选），尚有 %d 个缺口待下次补搜", report.QueriedSources, report.FetchedItems, report.MatchedItems, len(stillPending)),
+			})
+		}
+	}
+	s.recomputeStatusNow(sub, media, seasons)
+	return report, nil
+}
+
+// GrabWantedItemNow manually triggers immediate dispatch for a specific wanted item
+// (optionally forcing a specific candidate_id from the candidate pool).
+func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedID, candidateID uint) (*SearchDispatchReport, error) {
+	sub, err := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, subscriptionID)
+	if err != nil {
+		return nil, err
+	}
+	media, err := s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
+	if err != nil {
+		return nil, err
+	}
+	seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, media.ID)
+	wanted, err := s.store.Subscriptions.GetWantedByID(s.store.DB, wantedID)
+	if err != nil {
+		return nil, err
+	}
+	if wanted.SubscriptionID != sub.ID {
+		return nil, fmt.Errorf("工单不属于该订阅")
+	}
+
+	var candidates []database.ResourceCandidate
+	if candidateID > 0 {
+		cand, cErr := s.store.Subscriptions.GetCandidateByID(s.store.DB, candidateID)
+		if cErr != nil {
+			return nil, fmt.Errorf("未找到指定候选: %w", cErr)
+		}
+		candidates = []database.ResourceCandidate{*cand}
+	} else {
+		// Trigger a live search first if sources are available, then evaluate pool.
+		if s.sources != nil {
+			for _, src := range s.selectSourcesForSubscription(sub) {
+				if !hasSourceCap(src.Capabilities, vfsplugin.CapSourceSearch) {
+					continue
+				}
+				q := media.Title
+				if media.Kind == "tv" && wanted.SeasonNumber > 0 && wanted.EpisodeNumber > 0 {
+					q = fmt.Sprintf("%s S%02dE%02d", media.Title, wanted.SeasonNumber, wanted.EpisodeNumber)
+				}
+				if res, sErr := s.sources.SearchSource(ctx, src.ID, vfsplugin.SourceSearchRequest{
+					Query:   q,
+					TMDBID:  media.TMDBID,
+					IMDbID:  media.IMDbID,
+					Kind:    media.Kind,
+					Year:    media.Year,
+					Season:  wanted.SeasonNumber,
+					Episode: wanted.EpisodeNumber,
+					Limit:   30,
+				}); sErr == nil && res != nil && len(res.Items) > 0 {
+					_, _ = s.IngestSourceItems(ctx, src.ID, res.Items, false)
+				}
+			}
+		}
+		candidates, _ = s.store.Subscriptions.ListRecentCandidates(s.store.DB, 200)
+	}
+
+	matched, dispatched, methods, warns := s.evaluateAndDispatchCandidates(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates)
+	s.recomputeStatusNow(sub, media, seasons)
+	return &SearchDispatchReport{
+		SubscriptionID:  sub.ID,
+		Title:           media.Title,
+		MatchedItems:    matched,
+		DispatchedUnits: dispatched,
+		DeliveryMethods: methods,
+		DryRun:          s.isDryRun(),
+		Warnings:        warns,
+	}, nil
+}
+
+// RunPinnedShareWatch inspects L1 pinned share links for one subscription (subscriptionID > 0)
+// or all active subscriptions (subscriptionID == 0), transferring only missing episodes.
+func (s *Service) RunPinnedShareWatch(ctx context.Context, subscriptionID uint) (*ShareWatchReport, error) {
+	report := &ShareWatchReport{}
+	var subs []database.Subscription
+	if subscriptionID > 0 {
+		sub, err := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, subscriptionID)
+		if err != nil {
+			return nil, err
+		}
+		subs = []database.Subscription{*sub}
+	} else {
+		var err error
+		subs, err = s.store.Subscriptions.ListSubscriptions(s.store.DB, database.SubscriptionStatusActive)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	for i := range subs {
+		sub := &subs[i]
+		shares := unmarshalPinnedShares(sub.PinnedSharesJSON)
+		if len(shares) == 0 {
+			continue
+		}
+		media, err := s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
+		if err != nil {
+			continue
+		}
+		seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, media.ID)
+		subRep, err := s.watchPinnedSharesForSubscription(ctx, sub, media, seasons, true)
+		if err != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("%s: %v", media.Title, err))
+			continue
+		}
+		if subRep != nil {
+			report.CheckedSubscriptions++
+			report.CheckedShares += subRep.CheckedShares
+			report.TransferredUnits += subRep.TransferredUnits
+			report.RelinkedShares += subRep.RelinkedShares
+			report.Warnings = append(report.Warnings, subRep.Warnings...)
+		}
+	}
+	return report, nil
+}
+
+func (s *Service) watchPinnedSharesForSubscription(ctx context.Context, sub *database.Subscription, media *database.MediaItem, seasons []database.MediaSeason, allowRelink bool) (*ShareWatchReport, error) {
+	rep := &ShareWatchReport{}
+	if s.delivery == nil {
+		return rep, nil
+	}
+	shares := unmarshalPinnedShares(sub.PinnedSharesJSON)
+	if len(shares) == 0 {
+		return rep, nil
+	}
+	storageID := s.resolveTargetStorageID(sub)
+	if storageID == "" || !s.delivery.SupportsShareTransfer(storageID) {
+		return rep, nil
+	}
+	storageProvider := s.delivery.StorageProvider(storageID)
+
+	pending, err := s.pendingWantedItems(sub.ID)
+	if err != nil || len(pending) == 0 {
+		return rep, err
+	}
+
+	sharesChanged := false
+	allDead := true
+	nowStr := s.now().Format(time.RFC3339)
+
+	for idx := range shares {
+		sh := &shares[idx]
+		if sh.Status == "expired" || sh.Status == "banned" {
+			continue
+		}
+		shProvider := strings.ToLower(strings.TrimSpace(sh.Provider))
+		if shProvider == "" {
+			shProvider = inferProviderFromURL(sh.URL)
+			sh.Provider = shProvider
+		}
+		if storageProvider != "" && shProvider != "" && shProvider != storageProvider {
+			continue
+		}
+
+		allDead = false
+		rep.CheckedShares++
+		entries, shareTitle, listErr := s.delivery.ListShareFiles(ctx, storageID, sh.URL, sh.ReceiveCode)
+		sh.LastCheckedAt = nowStr
+		sharesChanged = true
+		if listErr != nil {
+			if errors.Is(listErr, ErrShareExpired) || errors.Is(listErr, ErrShareBanned) {
+				if errors.Is(listErr, ErrShareBanned) {
+					sh.Status = "banned"
+				} else {
+					sh.Status = "expired"
+				}
+				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+					SubscriptionID: sub.ID,
+					EventType:      "pinned_share_invalid",
+					DedupeKey:      fmt.Sprintf("pinned_dead:%d:%s", sub.ID, sh.URL),
+					Summary:        fmt.Sprintf("固定分享链失效（%s），自动尝试备用链/换链: %s", sh.Status, sh.URL),
+				})
+				continue
+			}
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("固定分享列举失败(%s): %v", sh.URL, listErr))
+			continue
+		}
+
+		sh.Status = "active"
+		sh.LastFileCount = len(entries)
+
+		// Collect domestic drama episode evidence from share files.
+		s.collectEpisodeEvidenceFromFiles(sub, seasons, entries, shareTitle)
+
+		selectedFileIDs, matchedUnits := matchShareFilesToWanted(media, entries, pending)
+		if len(selectedFileIDs) == 0 || len(matchedUnits) == 0 {
+			continue
+		}
+
+		claimedIDs, claimErr := s.store.Subscriptions.ClaimWantedItems(
+			s.store.DB,
+			wantedIDs(matchedUnits),
+			[]string{database.WantedStatusWanted, database.WantedStatusWaiting, database.WantedStatusAwaitingSubtitles},
+			database.WantedStatusGrabbed,
+		)
+		if claimErr != nil || len(claimedIDs) == 0 {
+			continue
+		}
+
+		if s.isDryRun() {
+			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: sub.ID,
+				EventType:      "dry_run_pinned_share",
+				Summary:        fmt.Sprintf("[演练] 固定分享发现 %d 个缺集文件，跳过真实转存", len(selectedFileIDs)),
+			})
+			continue
+		}
+
+		attempt := &database.SubscriptionAttempt{
+			SubscriptionID:       sub.ID,
+			CandidateFingerprint: "pinned:" + hashShort(sh.URL),
+			UnitsJSON:            mustMarshalJSON(claimedIDs, "[]"),
+			DeliveryMethod:       "pinned_share",
+			OwnedByHexgate:       true,
+			TargetStorageID:      storageID,
+			SelectedFilesJSON:    mustMarshalJSON(selectedFileIDs, "[]"),
+			Status:               database.AttemptStatusSubmitting,
+		}
+		_ = s.store.Subscriptions.CreateAttempt(s.store.DB, attempt)
+
+		outcome, tErr := s.delivery.TransferShare(ctx, ShareTransferRequest{
+			StorageID:    storageID,
+			ShareURL:     sh.URL,
+			ReceiveCode:  sh.ReceiveCode,
+			Provider:     shProvider,
+			FileIDs:      selectedFileIDs,
+			PipelineHint: s.buildPipelineHint(sub, media, matchedUnits),
+		})
+		if tErr != nil {
+			attempt.Status = database.AttemptStatusFailed
+			attempt.FailureReason = tErr.Error()
+			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
+			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
+			if errors.Is(tErr, ErrShareExpired) || errors.Is(tErr, ErrShareBanned) {
+				sh.Status = "expired"
+			}
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: sub.ID,
+				EventType:      "pinned_share_failed",
+				Summary:        fmt.Sprintf("固定分享增量转存失败: %v", tErr),
+			})
+			continue
+		}
+
+		s.markTransferSucceeded(sub, attempt, claimedIDs, outcome, matcher.QualitySnapshot{Version: matcher.SnapshotVersion})
+		rep.TransferredUnits += len(claimedIDs)
+		_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+			SubscriptionID: sub.ID,
+			EventType:      "pinned_share_transferred",
+			Summary:        fmt.Sprintf("固定分享增量秒存 %d 集（精准选集 %d 个文件）并推进云整理流水线", len(claimedIDs), len(selectedFileIDs)),
+		})
+		// Refresh remaining pending list.
+		pending, _ = s.pendingWantedItems(sub.ID)
+		if len(pending) == 0 {
+			break
+		}
+	}
+
+	// Check if every share for this provider is now dead -> attempt auto-relink if enabled.
+	if allowRelink && s.shareAutoRelinkEnabled() && len(pending) > 0 {
+		hasAlive := false
+		for _, sh := range shares {
+			if sh.Status != "expired" && sh.Status != "banned" {
+				hasAlive = true
+				break
+			}
+		}
+		if !hasAlive || allDead {
+			if newShare, ok := s.tryAutoRelinkShare(ctx, sub, media, seasons, storageProvider); ok {
+				shares = append(shares, newShare)
+				sharesChanged = true
+				rep.RelinkedShares++
+				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+					SubscriptionID: sub.ID,
+					EventType:      "pinned_share_relinked",
+					Summary:        fmt.Sprintf("原分享链已失效，已自动换链并挂载新分享: %s", newShare.URL),
+				})
+				sub.PinnedSharesJSON = mustMarshalJSON(shares, "[]")
+				_ = s.store.Subscriptions.SaveSubscription(s.store.DB, sub)
+				// Run one immediate follow-up watch on the newly linked share.
+				followUp, _ := s.watchPinnedSharesForSubscription(ctx, sub, media, seasons, false)
+				if followUp != nil {
+					rep.TransferredUnits += followUp.TransferredUnits
+				}
+				return rep, nil
+			}
+		}
+	}
+
+	if sharesChanged {
+		sub.PinnedSharesJSON = mustMarshalJSON(shares, "[]")
+		_ = s.store.Subscriptions.SaveSubscription(s.store.DB, sub)
+	}
+	s.recomputeStatusNow(sub, media, seasons)
+	return rep, nil
+}
+
+func (s *Service) tryAutoRelinkShare(ctx context.Context, sub *database.Subscription, media *database.MediaItem, seasons []database.MediaSeason, targetProvider string) (PinnedShare, bool) {
+	if s.sources == nil {
+		return PinnedShare{}, false
+	}
+	existing := map[string]struct{}{}
+	for _, sh := range unmarshalPinnedShares(sub.PinnedSharesJSON) {
+		existing[strings.TrimSpace(sh.URL)] = struct{}{}
+	}
+	ident := mediaIdentityFromDB(media, seasons)
+	for _, src := range s.selectSourcesForSubscription(sub) {
+		if !hasSourceCap(src.Capabilities, vfsplugin.CapSourceSearch) {
+			continue
+		}
+		res, err := s.sources.SearchSource(ctx, src.ID, vfsplugin.SourceSearchRequest{
+			Query:     media.Title,
+			TMDBID:    media.TMDBID,
+			IMDbID:    media.IMDbID,
+			Kind:      media.Kind,
+			Year:      media.Year,
+			Providers: nonEmptySlice(targetProvider),
+			Limit:     20,
+		})
+		if err != nil || res == nil {
+			continue
+		}
+		for _, it := range res.Items {
+			if it.SourceKind != "cloud_share" || strings.TrimSpace(it.DownloadURL) == "" {
+				continue
+			}
+			if targetProvider != "" && !strings.EqualFold(it.Provider, targetProvider) {
+				continue
+			}
+			if _, dup := existing[strings.TrimSpace(it.DownloadURL)]; dup {
+				continue
+			}
+			candIn := matcher.CandidateInput{
+				SourceKind: it.SourceKind,
+				Provider:   it.Provider,
+				Title:      it.Title,
+				Subtitle:   it.Subtitle,
+				TMDBID:     it.TMDBID,
+				IMDbID:     it.IMDbID,
+				DoubanID:   it.DoubanID,
+			}
+			parsed := matcher.ParseCandidate(candIn)
+			idMatch := matcher.MatchIdentity(ident, candIn, parsed)
+			if !idMatch.Matched || idMatch.IDConflict {
+				continue
+			}
+			return PinnedShare{
+				URL:         strings.TrimSpace(it.DownloadURL),
+				ReceiveCode: strings.TrimSpace(it.ReceiveCode),
+				Provider:    strings.ToLower(strings.TrimSpace(it.Provider)),
+				Status:      "active",
+			}, true
+		}
+	}
+	return PinnedShare{}, false
+}
+
+// PollCloudOfflineAttempts checks in-flight L3 cloud offline tasks for completion or timeout.
+// Timed-out attempts are marked failed+blacklisted and their wanted units released for fallback.
+func (s *Service) PollCloudOfflineAttempts(ctx context.Context) (completed int, timedOut int, err error) {
+	if s.delivery == nil {
+		return 0, 0, nil
+	}
+	attempts, err := s.store.Subscriptions.ListActiveAttemptsByMethod(s.store.DB, "cloud_offline")
+	if err != nil {
+		return 0, 0, err
+	}
+	timeoutMins := 45
+	if cfg := s.currentConfig(); cfg != nil && cfg.Subscription.CloudOfflineTimeoutMinutes > 0 {
+		timeoutMins = cfg.Subscription.CloudOfflineTimeoutMinutes
+	}
+	timeoutDur := time.Duration(timeoutMins) * time.Minute
+	now := s.now()
+
+	for i := range attempts {
+		att := &attempts[i]
+		var unitIDs []uint
+		_ = json.Unmarshal([]byte(att.UnitsJSON), &unitIDs)
+
+		st, cErr := s.delivery.CheckCloudOffline(ctx, att.TargetStorageID, att.OfflineTaskID, att.RemotePath)
+		if cErr == nil && st.State == "completed" {
+			att.Status = database.AttemptStatusImported
+			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
+			s.markUnitsFulfilledOrOrganizing(unitIDs, att.TargetStorageID, att.RemotePath, att.PipelineJobID, matcher.QualitySnapshot{Version: matcher.SnapshotVersion})
+			completed++
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: att.SubscriptionID,
+				EventType:      "cloud_offline_completed",
+				Summary:        fmt.Sprintf("云端离线任务完成（%d 单元），已进入整理/STRM 环节", len(unitIDs)),
+			})
+			if sub, sErr := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, att.SubscriptionID); sErr == nil {
+				if media, mErr := s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID); mErr == nil {
+					seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, sub.MediaItemID)
+					s.recomputeStatusNow(sub, media, seasons)
+				}
+			}
+			continue
+		}
+
+		expired := now.Sub(att.CreatedAt) >= timeoutDur
+		failed := cErr == nil && st.State == "failed"
+		if failed || expired {
+			att.Status = database.AttemptStatusFailed
+			att.Blacklisted = true
+			if failed && st.Message != "" {
+				att.FailureReason = st.Message
+			} else {
+				att.FailureReason = fmt.Sprintf("云端离线超过 %d 分钟未完成，释放工单回落后续通道", timeoutMins)
+			}
+			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
+			s.releaseWantedForImmediateFallback(unitIDs)
+			timedOut++
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: att.SubscriptionID,
+				EventType:      "cloud_offline_timeout",
+				Summary:        att.FailureReason,
+			})
+		}
+	}
+	return completed, timedOut, nil
+}
+
+// ---- Passive Match Hook & Candidate Ranking/Delivery ----
+
+func (s *Service) runPassiveMatchForCandidates(ctx context.Context, candidates []database.ResourceCandidate) (int, []string) {
+	subs, err := s.store.Subscriptions.ListSubscriptions(s.store.DB, database.SubscriptionStatusActive)
+	if err != nil || len(subs) == 0 {
+		return 0, nil
+	}
+	totalDispatched := 0
+	var warnings []string
+	for i := range subs {
+		sub := &subs[i]
+		pending, pErr := s.pendingWantedItems(sub.ID)
+		if pErr != nil || len(pending) == 0 {
+			continue
+		}
+		media, mErr := s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
+		if mErr != nil {
+			continue
+		}
+		seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, media.ID)
+		_, dispatched, _, warns := s.evaluateAndDispatchCandidates(ctx, sub, media, seasons, pending, candidates)
+		totalDispatched += dispatched
+		warnings = append(warnings, warns...)
+		if dispatched > 0 {
+			s.recomputeStatusNow(sub, media, seasons)
+		}
+	}
+	return totalDispatched, warnings
+}
+
+type scoredCandidate struct {
+	cand         database.ResourceCandidate
+	parsed       matcher.ParsedCandidate
+	identity     matcher.IdentityMatch
+	verdict      matcher.RuleVerdict
+	matchedUnits []database.SubscriptionWantedItem
+	method       string
+	tierRank     int
+}
+
+func (s *Service) evaluateAndDispatchCandidates(
+	ctx context.Context,
+	sub *database.Subscription,
+	media *database.MediaItem,
+	seasons []database.MediaSeason,
+	pending []database.SubscriptionWantedItem,
+	candidates []database.ResourceCandidate,
+) (matchedCount int, dispatchedUnits int, usedMethods []string, warnings []string) {
+	if len(pending) == 0 || len(candidates) == 0 {
+		return 0, 0, nil, nil
+	}
+
+	ident := mediaIdentityFromDB(media, seasons)
+	deliveryOrder := s.effectiveDeliveryOrder(sub)
+	storageID := s.resolveTargetStorageID(sub)
+	storageProvider := ""
+	if s.delivery != nil && storageID != "" {
+		storageProvider = s.delivery.StorageProvider(storageID)
+	}
+
+	var spec *matcher.RuleSetSpec
+	if sub.SelectionMode == "rule" && sub.RuleSetID != nil {
+		if rs, err := s.store.Subscriptions.GetRuleSetByID(s.store.DB, *sub.RuleSetID); err == nil {
+			view := decodeRuleSet(*rs)
+			spec = &view.Spec
+		}
+	}
+	smartPolicy := matcher.DefaultSmartPolicy()
+	if mem, err := s.GetSmartMemory(); err == nil {
+		smartPolicy = mem.Defaults
+	}
+	if strings.TrimSpace(sub.SmartPolicyJSON) != "" && sub.SmartPolicyJSON != "{}" {
+		_ = json.Unmarshal([]byte(sub.SmartPolicyJSON), &smartPolicy)
+	}
+
+	scored := make([]scoredCandidate, 0, 16)
+	for _, cand := range candidates {
+		blacklisted, _ := s.store.Subscriptions.IsCandidateBlacklisted(s.store.DB, sub.ID, cand.Fingerprint)
+		if blacklisted {
+			continue
+		}
+		candIn := matcher.CandidateInput{
+			SourceKind:     cand.SourceKind,
+			Provider:       cand.Provider,
+			Title:          cand.Title,
+			Subtitle:       cand.Subtitle,
+			IMDbID:         cand.IMDbID,
+			DoubanID:       cand.DoubanID,
+			TMDBID:         cand.TMDBID,
+			SizeBytes:      cand.SizeBytes,
+			Seeders:        cand.Seeders,
+			DownloadFactor: cand.DownloadFactor,
+			HitAndRun:      cand.HitAndRun,
+		}
+		parsed := decodeOrParseCandidate(cand, candIn)
+		idMatch := matcher.MatchIdentity(ident, candIn, parsed)
+		if !idMatch.Matched || idMatch.IDConflict {
+			continue
+		}
+
+		// Collect domestic drama episode evidence whenever a candidate announces higher episode numbers.
+		s.collectEpisodeEvidenceFromParsed(sub, seasons, parsed, cand.Title)
+
+		units := matchCandidateToPendingUnits(media.Kind, parsed, pending)
+		if len(units) == 0 {
+			continue
+		}
+
+		// Quality / smart eligibility gate.
+		var verdict matcher.RuleVerdict
+		if spec != nil {
+			verdict = matcher.EvaluateRuleSet(candIn, parsed, *spec)
+			if !verdict.Accepted {
+				continue
+			}
+		} else {
+			ok, _ := matcher.SmartEligible(candIn, parsed, smartPolicy)
+			if !ok {
+				continue
+			}
+			if !matcher.Watchable(ident, parsed, smartPolicy.WatchableLanguages) {
+				// Avoid grabbing raw foreign releases prematurely; wait for watchable subtitles.
+				continue
+			}
+			resRank, srcRank, _ := matcher.QualityVector(parsed.Resolution, parsed.SourceTier)
+			verdict = matcher.RuleVerdict{
+				Accepted: true,
+				Score:    float64(resRank*100 + srcRank*10),
+			}
+		}
+
+		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID)
+		if method == "" {
+			continue
+		}
+
+		matchedCount++
+		scored = append(scored, scoredCandidate{
+			cand:         cand,
+			parsed:       parsed,
+			identity:     idMatch,
+			verdict:      verdict,
+			matchedUnits: units,
+			method:       method,
+			tierRank:     tierRank,
+		})
+	}
+
+	if len(scored) == 0 {
+		return matchedCount, 0, nil, warnings
+	}
+
+	// Sort by Cloud-First tier priority first, then higher quality score, then more units covered.
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].tierRank != scored[j].tierRank {
+			return scored[i].tierRank < scored[j].tierRank
+		}
+		if scored[i].verdict.Score != scored[j].verdict.Score {
+			return scored[i].verdict.Score > scored[j].verdict.Score
+		}
+		if len(scored[i].matchedUnits) != len(scored[j].matchedUnits) {
+			return len(scored[i].matchedUnits) > len(scored[j].matchedUnits)
+		}
+		return scored[i].cand.ID > scored[j].cand.ID
+	})
+
+	// Twin movie guard: if movie has no external ID match, check on-demand identity twins before auto-dispatch.
+	twinChecked := false
+	hasTwins := false
+
+	remainingByID := make(map[uint]database.SubscriptionWantedItem, len(pending))
+	for _, w := range pending {
+		remainingByID[w.ID] = w
+	}
+
+	for _, sc := range scored {
+		if len(remainingByID) == 0 {
+			break
+		}
+		// Narrow matched units to those still remaining in this round.
+		activeUnits := make([]database.SubscriptionWantedItem, 0, len(sc.matchedUnits))
+		for _, u := range sc.matchedUnits {
+			if cur, ok := remainingByID[u.ID]; ok {
+				activeUnits = append(activeUnits, cur)
+			}
+		}
+		if len(activeUnits) == 0 {
+			continue
+		}
+
+		if media.Kind == "movie" && !sc.identity.ByExternalID {
+			if !twinChecked {
+				twins, _ := s.EnsureTwins(ctx, media)
+				hasTwins = len(twins) > 0
+				twinChecked = true
+			}
+			if hasTwins {
+				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+					SubscriptionID: sub.ID,
+					EventType:      "twin_guard_blocked",
+					DedupeKey:      fmt.Sprintf("twin:%d:%s", sub.ID, sc.cand.Fingerprint),
+					Summary:        fmt.Sprintf("同名同年孪生电影守卫拦截自动投递（缺少外部 ID）: %s", sc.cand.Title),
+				})
+				continue
+			}
+		}
+
+		nDispatched, err := s.executeCloudDelivery(ctx, sub, media, seasons, storageID, sc, activeUnits)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("投递失败(%s / %s): %v", sc.method, sc.cand.Title, err))
+			continue
+		}
+		if nDispatched > 0 {
+			dispatchedUnits += nDispatched
+			usedMethods = appendUniqueString(usedMethods, sc.method)
+			for _, u := range activeUnits {
+				delete(remainingByID, u.ID)
+			}
+		}
+	}
+
+	return matchedCount, dispatchedUnits, usedMethods, warnings
+}
+
+func (s *Service) executeCloudDelivery(
+	ctx context.Context,
+	sub *database.Subscription,
+	media *database.MediaItem,
+	seasons []database.MediaSeason,
+	storageID string,
+	sc scoredCandidate,
+	units []database.SubscriptionWantedItem,
+) (int, error) {
+	if s.delivery == nil {
+		return 0, ErrDeliveryUnsup
+	}
+
+	switch sc.method {
+	case "cloud_share":
+		var selectedFileIDs []string
+		// Pre-inspect share files when supported to allow selective episode transfer & detect expired links early.
+		entries, shareTitle, listErr := s.delivery.ListShareFiles(ctx, storageID, sc.cand.DownloadURL, sc.cand.ReceiveCode)
+		if listErr != nil {
+			if errors.Is(listErr, ErrShareExpired) || errors.Is(listErr, ErrShareBanned) {
+				_ = s.store.Subscriptions.CreateAttempt(s.store.DB, &database.SubscriptionAttempt{
+					SubscriptionID:       sub.ID,
+					CandidateID:          &sc.cand.ID,
+					CandidateFingerprint: sc.cand.Fingerprint,
+					UnitsJSON:            mustMarshalJSON(wantedIDs(units), "[]"),
+					DeliveryMethod:       "cloud_share",
+					TargetStorageID:      storageID,
+					Status:               database.AttemptStatusFailed,
+					FailureReason:        listErr.Error(),
+					Blacklisted:          true,
+				})
+				return 0, listErr
+			}
+			// If driver doesn't support share_list or temporary error, gracefully fall back to full share_transfer.
+		} else if len(entries) > 0 {
+			s.collectEpisodeEvidenceFromFiles(sub, seasons, entries, shareTitle)
+			ids, narrowed := matchShareFilesToWanted(media, entries, units)
+			if len(ids) > 0 && len(narrowed) > 0 {
+				selectedFileIDs = ids
+				units = narrowed
+			}
+		}
+
+		claimedIDs, err := s.store.Subscriptions.ClaimWantedItems(
+			s.store.DB,
+			wantedIDs(units),
+			[]string{database.WantedStatusWanted, database.WantedStatusWaiting, database.WantedStatusAwaitingSubtitles},
+			database.WantedStatusGrabbed,
+		)
+		if err != nil || len(claimedIDs) == 0 {
+			return 0, err
+		}
+
+		if s.isDryRun() {
+			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: sub.ID,
+				EventType:      "dry_run_cloud_share",
+				Summary:        fmt.Sprintf("[演练] 命中网盘分享候选（%s，覆盖 %d 单元）: %s", sc.cand.Provider, len(claimedIDs), sc.cand.Title),
+			})
+			return 0, nil
+		}
+
+		qualSnap := matcher.SnapshotFromParsed(sc.parsed)
+		qualJSON, _ := qualSnap.MarshalFullJSON()
+		attempt := &database.SubscriptionAttempt{
+			SubscriptionID:       sub.ID,
+			CandidateID:          &sc.cand.ID,
+			CandidateFingerprint: sc.cand.Fingerprint,
+			UnitsJSON:            mustMarshalJSON(claimedIDs, "[]"),
+			DeliveryMethod:       "cloud_share",
+			OwnedByHexgate:       true,
+			TargetStorageID:      storageID,
+			SelectedFilesJSON:    mustMarshalJSON(selectedFileIDs, "[]"),
+			QualityJSON:          qualJSON,
+			Status:               database.AttemptStatusSubmitting,
+		}
+		_ = s.store.Subscriptions.CreateAttempt(s.store.DB, attempt)
+
+		outcome, tErr := s.delivery.TransferShare(ctx, ShareTransferRequest{
+			StorageID:    storageID,
+			ShareURL:     sc.cand.DownloadURL,
+			ReceiveCode:  sc.cand.ReceiveCode,
+			Provider:     sc.cand.Provider,
+			FileIDs:      selectedFileIDs,
+			PipelineHint: s.buildPipelineHint(sub, media, units),
+		})
+		if tErr != nil {
+			attempt.Status = database.AttemptStatusFailed
+			attempt.FailureReason = tErr.Error()
+			attempt.Blacklisted = errors.Is(tErr, ErrShareExpired) || errors.Is(tErr, ErrShareBanned)
+			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
+			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: sub.ID,
+				EventType:      "cloud_share_failed",
+				Summary:        fmt.Sprintf("网盘秒存失败（%s）: %v", sc.cand.Title, tErr),
+			})
+			return 0, tErr
+		}
+
+		s.markTransferSucceeded(sub, attempt, claimedIDs, outcome, qualSnap)
+		_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+			SubscriptionID: sub.ID,
+			EventType:      "cloud_share_transferred",
+			Summary:        fmt.Sprintf("网盘秒存成功（%s，%d 单元）并触发云整理/STRM: %s", sc.cand.Provider, len(claimedIDs), sc.cand.Title),
+		})
+		return len(claimedIDs), nil
+
+	case "cloud_offline":
+		rawURL := sc.cand.DownloadURL
+		if rawURL == "" {
+			rawURL = sc.cand.ED2K
+		}
+		if rawURL == "" {
+			return 0, fmt.Errorf("离线候选缺少链接")
+		}
+		claimedIDs, err := s.store.Subscriptions.ClaimWantedItems(
+			s.store.DB,
+			wantedIDs(units),
+			[]string{database.WantedStatusWanted, database.WantedStatusWaiting, database.WantedStatusAwaitingSubtitles},
+			database.WantedStatusDownloading,
+		)
+		if err != nil || len(claimedIDs) == 0 {
+			return 0, err
+		}
+
+		if s.isDryRun() {
+			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: sub.ID,
+				EventType:      "dry_run_cloud_offline",
+				Summary:        fmt.Sprintf("[演练] 命中云离线候选（%d 单元）: %s", len(claimedIDs), sc.cand.Title),
+			})
+			return 0, nil
+		}
+
+		qualSnap := matcher.SnapshotFromParsed(sc.parsed)
+		qualJSON, _ := qualSnap.MarshalFullJSON()
+		attempt := &database.SubscriptionAttempt{
+			SubscriptionID:       sub.ID,
+			CandidateID:          &sc.cand.ID,
+			CandidateFingerprint: sc.cand.Fingerprint,
+			UnitsJSON:            mustMarshalJSON(claimedIDs, "[]"),
+			DeliveryMethod:       "cloud_offline",
+			OwnedByHexgate:       true,
+			TargetStorageID:      storageID,
+			RemotePath:           rawURL,
+			QualityJSON:          qualJSON,
+			Status:               database.AttemptStatusSubmitting,
+			CreatedAt:            s.now(),
+		}
+		_ = s.store.Subscriptions.CreateAttempt(s.store.DB, attempt)
+
+		taskID, oErr := s.delivery.SubmitCloudOffline(ctx, CloudOfflineRequest{
+			StorageID:    storageID,
+			URL:          rawURL,
+			PipelineHint: s.buildPipelineHint(sub, media, units),
+		})
+		if oErr != nil {
+			attempt.Status = database.AttemptStatusFailed
+			attempt.FailureReason = oErr.Error()
+			attempt.Blacklisted = true
+			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
+			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
+			return 0, oErr
+		}
+		attempt.OfflineTaskID = taskID
+		attempt.Status = database.AttemptStatusActive
+		_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
+
+		now := s.now()
+		for _, id := range claimedIDs {
+			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", id).Updates(map[string]any{
+				"active_attempt_id": attempt.ID,
+				"grabbed_at":        &now,
+				"updated_at":        now,
+			}).Error
+		}
+		_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+			SubscriptionID: sub.ID,
+			EventType:      "cloud_offline_submitted",
+			Summary:        fmt.Sprintf("已提交云端离线任务（%d 单元）: %s", len(claimedIDs), sc.cand.Title),
+		})
+		return len(claimedIDs), nil
+
+	default:
+		return 0, ErrDeliveryUnsup
+	}
+}
+
+func (s *Service) markTransferSucceeded(sub *database.Subscription, attempt *database.SubscriptionAttempt, claimedIDs []uint, outcome *ShareTransferOutcome, quality matcher.QualitySnapshot) {
+	attempt.Status = database.AttemptStatusImported
+	if outcome != nil {
+		attempt.RemotePath = outcome.SavePath
+		if outcome.RemotePath != "" {
+			attempt.RemotePath = outcome.RemotePath
+		}
+		if outcome.PipelineJobID > 0 {
+			attempt.PipelineJobID = &outcome.PipelineJobID
+		}
+	}
+	_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
+	var pipeID *uint
+	remotePath := ""
+	if outcome != nil {
+		if outcome.PipelineJobID > 0 {
+			p := outcome.PipelineJobID
+			pipeID = &p
+		}
+		remotePath = outcome.SavePath
+		if outcome.RemotePath != "" {
+			remotePath = outcome.RemotePath
+		}
+	}
+	s.markUnitsFulfilledOrOrganizing(claimedIDs, attempt.TargetStorageID, remotePath, pipeID, quality)
+	_ = sub
+}
+
+func (s *Service) markUnitsFulfilledOrOrganizing(ids []uint, storageID, remotePath string, pipelineJobID *uint, quality matcher.QualitySnapshot) {
+	now := s.now()
+	nextStatus := database.WantedStatusFulfilled
+	if pipelineJobID != nil && *pipelineJobID > 0 {
+		nextStatus = database.WantedStatusOrganizing
+	}
+	qualJSON, _ := quality.MarshalFullJSON()
+	updates := map[string]any{
+		"status":               nextStatus,
+		"current_storage_id":   storageID,
+		"current_file_path":    remotePath,
+		"current_quality_json": qualJSON,
+		"grabbed_at":           &now,
+		"updated_at":           now,
+	}
+	if nextStatus == database.WantedStatusFulfilled {
+		updates["fulfilled_at"] = &now
+	}
+	if pipelineJobID != nil {
+		updates["pipeline_job_id"] = pipelineJobID
+	}
+	_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", ids).Updates(updates).Error
+}
+
+func (s *Service) restoreClaimedWanted(ids []uint, status string) {
+	if len(ids) == 0 {
+		return
+	}
+	_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", ids).Updates(map[string]any{
+		"status":     status,
+		"updated_at": s.now(),
+	}).Error
+}
+
+func (s *Service) releaseWantedForImmediateFallback(ids []uint) {
+	if len(ids) == 0 {
+		return
+	}
+	now := s.now()
+	_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", ids).Updates(map[string]any{
+		"status":            database.WantedStatusWanted,
+		"active_attempt_id": nil,
+		"next_search_at":    &now,
+		"updated_at":        now,
+	}).Error
+}
+
+func (s *Service) recomputeStatusNow(sub *database.Subscription, media *database.MediaItem, seasons []database.MediaSeason) {
+	wanted, err := s.store.Subscriptions.ListWantedBySubscription(s.store.DB, sub.ID, true)
+	if err != nil {
+		return
+	}
+	_ = s.RecomputeSubscriptionStatus(sub, media, seasons, wanted)
+}
+
+func (s *Service) collectEpisodeEvidenceFromParsed(sub *database.Subscription, seasons []database.MediaSeason, parsed matcher.ParsedCandidate, title string) {
+	seasonNum := parsed.Season
+	if seasonNum <= 0 {
+		seasonNum = 1
+	}
+	maxEp := parsed.MaxEpisodeHint
+	for _, ep := range parsed.Episodes {
+		if ep > maxEp {
+			maxEp = ep
+		}
+	}
+	if maxEp <= 0 {
+		return
+	}
+	_ = s.RecordEpisodeEvidence(sub.ID, seasonNum, maxEp, title, 0)
+	if refreshed, err := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, sub.ID); err == nil {
+		sub.EpisodeEvidenceJSON = refreshed.EpisodeEvidenceJSON
+	}
+}
+
+func (s *Service) collectEpisodeEvidenceFromFiles(sub *database.Subscription, seasons []database.MediaSeason, entries []ShareFileEntry, shareTitle string) {
+	maxBySeason := map[int]int{}
+	for _, e := range entries {
+		if e.IsDir || !isVideoFileName(e.Name) {
+			continue
+		}
+		p := matcher.ParseCandidate(matcher.CandidateInput{Title: e.Path})
+		sn := p.Season
+		if sn <= 0 {
+			sn = 1
+		}
+		if p.MaxEpisodeHint > maxBySeason[sn] {
+			maxBySeason[sn] = p.MaxEpisodeHint
+		}
+		for _, ep := range p.Episodes {
+			if ep > maxBySeason[sn] {
+				maxBySeason[sn] = ep
+			}
+		}
+	}
+	for sn, maxEp := range maxBySeason {
+		_ = s.RecordEpisodeEvidence(sub.ID, sn, maxEp, shareTitle, 0)
+	}
+	if refreshed, err := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, sub.ID); err == nil {
+		sub.EpisodeEvidenceJSON = refreshed.EpisodeEvidenceJSON
+	}
+}
+
+func (s *Service) buildPipelineHint(sub *database.Subscription, media *database.MediaItem, units []database.SubscriptionWantedItem) MediaPipelineHint {
+	hint := MediaPipelineHint{
+		SubscriptionID:     sub.ID,
+		MediaType:          media.Kind,
+		TMDBID:             media.TMDBID,
+		CanonicalTitle:     media.Title,
+		OriginalTitle:      media.OriginalTitle,
+		Year:               media.Year,
+		OrganizerTaskIndex: sub.OrganizerTaskIndex,
+		StrmTaskIndexes:    unmarshalIntSlice(sub.StrmTaskIndexesJSON),
+		PlaybackStorageID:  strings.TrimSpace(sub.PlaybackStorageID),
+		Origin:             "subscription",
+	}
+	if media.Kind == "tv" && len(units) > 0 && units[0].SeasonNumber > 0 {
+		sn := units[0].SeasonNumber
+		hint.SeasonNumber = &sn
+	}
+	return hint
+}
+
+func (s *Service) pendingWantedItems(subscriptionID uint) ([]database.SubscriptionWantedItem, error) {
+	all, err := s.store.Subscriptions.ListWantedBySubscription(s.store.DB, subscriptionID, true)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]database.SubscriptionWantedItem, 0, len(all))
+	for _, w := range all {
+		switch w.Status {
+		case database.WantedStatusWanted, database.WantedStatusWaiting, database.WantedStatusAwaitingSubtitles:
+			out = append(out, w)
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) selectSourcesForSubscription(sub *database.Subscription) []SourceInstanceDescriptor {
+	if s.sources == nil {
+		return nil
+	}
+	all := s.sources.ListActiveSources()
+	bound := unmarshalStringSlice(sub.SourceIDsJSON)
+	if len(bound) == 0 {
+		return all
+	}
+	out := make([]SourceInstanceDescriptor, 0, len(all))
+	for _, src := range all {
+		if sliceContainsFold(bound, src.ID) || sliceContainsFold(bound, src.Name) || sliceContainsFold(bound, src.PluginType) {
+			out = append(out, src)
+		}
+	}
+	return out
+}
+
+func (s *Service) effectiveDeliveryOrder(sub *database.Subscription) []string {
+	order := unmarshalStringSlice(sub.DeliveryOrderJSON)
+	if len(order) == 0 {
+		return s.defaultDeliveryOrder()
+	}
+	return order
+}
+
+func (s *Service) resolveTargetStorageID(sub *database.Subscription) string {
+	if id := strings.TrimSpace(sub.TargetStorageID); id != "" {
+		return id
+	}
+	return s.defaultStorageID()
+}
+
+func (s *Service) isDryRun() bool {
+	if cfg := s.currentConfig(); cfg != nil {
+		return cfg.Subscription.DryRun
+	}
+	return false
+}
+
+func (s *Service) shareAutoRelinkEnabled() bool {
+	if cfg := s.currentConfig(); cfg != nil {
+		return cfg.Subscription.ShareAutoRelink
+	}
+	return true
+}
+
+func resolveDeliveryMethodForCandidate(
+	cand database.ResourceCandidate,
+	order []string,
+	storageProvider string,
+	delivery DeliveryBackend,
+	storageID string,
+) (string, int) {
+	for rank, step := range order {
+		switch strings.ToLower(strings.TrimSpace(step)) {
+		case "cloud_share":
+			if cand.SourceKind != "cloud_share" || strings.TrimSpace(cand.DownloadURL) == "" {
+				continue
+			}
+			if delivery != nil && storageID != "" && !delivery.SupportsShareTransfer(storageID) {
+				continue
+			}
+			if storageProvider != "" && cand.Provider != "" && !strings.EqualFold(storageProvider, cand.Provider) {
+				continue
+			}
+			return "cloud_share", rank
+		case "cloud_offline":
+			if cand.SourceKind != "magnet" && strings.TrimSpace(cand.ED2K) == "" {
+				continue
+			}
+			if delivery != nil && storageID != "" && !delivery.SupportsOfflineDownload(storageID) {
+				continue
+			}
+			return "cloud_offline", rank
+		}
+	}
+	return "", 999
+}
+
+func matchCandidateToPendingUnits(kind string, parsed matcher.ParsedCandidate, pending []database.SubscriptionWantedItem) []database.SubscriptionWantedItem {
+	if kind == "movie" {
+		return pending
+	}
+	var out []database.SubscriptionWantedItem
+	candSeason := parsed.Season
+	for _, w := range pending {
+		if candSeason > 0 && w.SeasonNumber != candSeason {
+			continue
+		}
+		if len(parsed.Episodes) > 0 {
+			if sliceContainsInt(parsed.Episodes, w.EpisodeNumber) {
+				out = append(out, w)
+			}
+			continue
+		}
+		// Season pack or whole-series cloud share (no explicit episode restriction): covers pending episodes in matching season.
+		if parsed.IsSeasonPack || candSeason == w.SeasonNumber || candSeason == 0 {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func matchShareFilesToWanted(media *database.MediaItem, entries []ShareFileEntry, pending []database.SubscriptionWantedItem) ([]string, []database.SubscriptionWantedItem) {
+	if media.Kind == "movie" {
+		// Pick largest video file(s) in the share for movie transfer.
+		var best *ShareFileEntry
+		for i := range entries {
+			e := &entries[i]
+			if e.IsDir || !isVideoFileName(e.Name) {
+				continue
+			}
+			if best == nil || e.Size > best.Size {
+				best = e
+			}
+		}
+		if best != nil {
+			return []string{best.ID}, pending
+		}
+		return nil, nil
+	}
+
+	pendingMap := make(map[[2]int]database.SubscriptionWantedItem, len(pending))
+	singleSeason := 0
+	seasonsSeen := map[int]struct{}{}
+	for _, w := range pending {
+		pendingMap[[2]int{w.SeasonNumber, w.EpisodeNumber}] = w
+		seasonsSeen[w.SeasonNumber] = struct{}{}
+		singleSeason = w.SeasonNumber
+	}
+	if len(seasonsSeen) != 1 {
+		singleSeason = 0
+	}
+
+	fileIDSet := map[string]struct{}{}
+	matchedUnitSet := map[uint]database.SubscriptionWantedItem{}
+	var fileIDs []string
+
+	for _, e := range entries {
+		if e.IsDir || !isVideoFileName(e.Name) {
+			continue
+		}
+		p := matcher.ParseCandidate(matcher.CandidateInput{Title: e.Path})
+		sn := p.Season
+		if sn <= 0 {
+			if singleSeason > 0 {
+				sn = singleSeason
+			} else {
+				sn = 1
+			}
+		}
+		for _, ep := range p.Episodes {
+			if w, ok := pendingMap[[2]int{sn, ep}]; ok {
+				if _, dup := fileIDSet[e.ID]; !dup {
+					fileIDSet[e.ID] = struct{}{}
+					fileIDs = append(fileIDs, e.ID)
+				}
+				matchedUnitSet[w.ID] = w
+			}
+		}
+	}
+
+	units := make([]database.SubscriptionWantedItem, 0, len(matchedUnitSet))
+	for _, u := range matchedUnitSet {
+		units = append(units, u)
+	}
+	sort.Slice(units, func(i, j int) bool {
+		if units[i].SeasonNumber != units[j].SeasonNumber {
+			return units[i].SeasonNumber < units[j].SeasonNumber
+		}
+		return units[i].EpisodeNumber < units[j].EpisodeNumber
+	})
+	return fileIDs, units
+}
+
+func decodeOrParseCandidate(cand database.ResourceCandidate, in matcher.CandidateInput) matcher.ParsedCandidate {
+	if cand.ParseVersion == candidateParseVersion && strings.TrimSpace(cand.ParsedJSON) != "" && cand.ParsedJSON != "{}" {
+		var p matcher.ParsedCandidate
+		if err := json.Unmarshal([]byte(cand.ParsedJSON), &p); err == nil && (p.Resolution != "" || p.Season > 0 || len(p.Episodes) > 0 || p.SourceTier != "") {
+			return p
+		}
+	}
+	return matcher.ParseCandidate(in)
+}
+
+func buildSearchQueries(media *database.MediaItem, pending []database.SubscriptionWantedItem) []string {
+	queries := make([]string, 0, 3)
+	add := func(q string) {
+		q = strings.TrimSpace(q)
+		if q == "" {
+			return
+		}
+		for _, ex := range queries {
+			if strings.EqualFold(ex, q) {
+				return
+			}
+		}
+		queries = append(queries, q)
+	}
+	add(media.Title)
+	if media.OriginalTitle != "" && !strings.EqualFold(media.OriginalTitle, media.Title) {
+		add(media.OriginalTitle)
+	}
+	if media.Kind == "tv" && len(pending) == 1 && pending[0].SeasonNumber > 0 && pending[0].EpisodeNumber > 0 {
+		add(fmt.Sprintf("%s S%02dE%02d", media.Title, pending[0].SeasonNumber, pending[0].EpisodeNumber))
+	}
+	return queries
+}
+
+func isVideoFileName(name string) bool {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(name)))
+	_, ok := videoFileExts[ext]
+	return ok
+}
+
+func inferProviderFromURL(rawURL string) string {
+	u := strings.ToLower(strings.TrimSpace(rawURL))
+	switch {
+	case strings.HasPrefix(u, "magnet:?"):
+		return "magnet"
+	case strings.HasPrefix(u, "ed2k://"):
+		return "ed2k"
+	case strings.Contains(u, "115.com/s/") || strings.Contains(u, "115cdn.com/s/") || strings.Contains(u, "anxia.com/s/"):
+		return "115"
+	case strings.Contains(u, "pan.quark.cn/s/"):
+		return "quark"
+	case strings.Contains(u, "123pan.com/s/") || strings.Contains(u, "123pan.cn/s/") || strings.Contains(u, "123684.com/s/") || strings.Contains(u, "123865.com/s/"):
+		return "123"
+	case strings.Contains(u, "alipan.com/s/") || strings.Contains(u, "aliyundrive.com/s/"):
+		return "aliyun"
+	case strings.Contains(u, "pan.baidu.com/s/"):
+		return "baidu"
+	default:
+		return ""
+	}
+}
+
+func hasSourceCap(caps []vfsplugin.Capability, target vfsplugin.Capability) bool {
+	if len(caps) == 0 {
+		return true
+	}
+	for _, c := range caps {
+		if c == target {
+			return true
+		}
+	}
+	return false
+}
+
+func wantedIDs(items []database.SubscriptionWantedItem) []uint {
+	out := make([]uint, 0, len(items))
+	for _, it := range items {
+		out = append(out, it.ID)
+	}
+	return out
+}
+
+func appendUniqueString(list []string, val string) []string {
+	if val == "" {
+		return list
+	}
+	for _, ex := range list {
+		if ex == val {
+			return list
+		}
+	}
+	return append(list, val)
+}
+
+func nonEmptySlice(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	return []string{strings.TrimSpace(s)}
+}
+
+func hashShort(raw string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(raw)))
+	return hex.EncodeToString(sum[:])[:16]
+}

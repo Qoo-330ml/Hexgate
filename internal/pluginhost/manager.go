@@ -62,6 +62,7 @@ type Manager struct {
 	extClients  map[string]*cachedExternalClient
 	startLocks  map[string]*sync.Mutex
 	drivers     map[string]*registeredDriver
+	sources     map[string]*registeredSource
 	buildMu     sync.Mutex
 }
 
@@ -87,12 +88,20 @@ func defaultOptions() Options {
 		exeDir := filepath.Dir(exe)
 		dirs = append(dirs,
 			filepath.Join(exeDir, "plugins", "drivers"),
+			filepath.Join(exeDir, "plugins", "sources"),
+			filepath.Join(exeDir, "plugins", "downloaders"),
 			filepath.Join(exeDir, "drivers"),
+			filepath.Join(exeDir, "sources"),
+			filepath.Join(exeDir, "downloaders"),
 		)
 	}
 	dirs = append(dirs,
 		filepath.Join("plugins", "drivers"),
+		filepath.Join("plugins", "sources"),
+		filepath.Join("plugins", "downloaders"),
 		filepath.Join("data", "plugins", "drivers"),
+		filepath.Join("data", "plugins", "sources"),
+		filepath.Join("data", "plugins", "downloaders"),
 	)
 
 	runDir := strings.TrimSpace(os.Getenv("HEXGATE_PLUGIN_RUN_DIR"))
@@ -159,6 +168,7 @@ func NewManager(opts Options) *Manager {
 		extClients:  make(map[string]*cachedExternalClient),
 		startLocks:  make(map[string]*sync.Mutex),
 		drivers:     make(map[string]*registeredDriver),
+		sources:     make(map[string]*registeredSource),
 	}
 }
 
@@ -388,7 +398,7 @@ func (m *Manager) EnsureClientWithBootID(ctx context.Context, pluginType string)
 		}
 	}
 	if binPath == "" {
-		return nil, "", fmt.Errorf("未找到网盘驱动插件二进制: hexgate-driver-%s", id)
+		return nil, "", fmt.Errorf("未找到插件二进制: hexgate-{driver,source,downloader}-%s", id)
 	}
 
 	started, err := m.ensureBinaryStarted(ctx, id, binPath)
@@ -569,11 +579,26 @@ func (m *Manager) TestEphemeralInstance(ctx context.Context, cfg vfsplugin.Insta
 	if err := client.TestInstance(ctx, testCfg.ID); err != nil {
 		return 0, manifestVal(manifest), err
 	}
+	mval := manifestVal(manifest)
+	if mval.NormalizedCategory() == vfsplugin.CategorySource {
+		if mval.HasCapability(vfsplugin.CapSourceDiagnose) {
+			if diag, dErr := client.DiagnoseSource(ctx, testCfg.ID); dErr == nil && diag != nil {
+				if !diag.OK {
+					return 0, mval, fmt.Errorf("%s", diag.Message)
+				}
+				return diag.SampleCount, mval, nil
+			}
+		}
+		return 0, mval, nil
+	}
+	if mval.NormalizedCategory() != vfsplugin.CategoryStorage {
+		return 0, mval, nil
+	}
 	entries, listErr := client.List(ctx, testCfg.ID, "/")
 	if listErr != nil {
-		return 0, manifestVal(manifest), nil
+		return 0, mval, nil
 	}
-	return len(entries), manifestVal(manifest), nil
+	return len(entries), mval, nil
 }
 
 func (m *Manager) ensureBinaryStarted(ctx context.Context, id, binPath string) (*managedProcess, error) {
@@ -797,6 +822,12 @@ func isProcessAlive(doneCh <-chan struct{}) bool {
 	}
 }
 
+var pluginBinaryPrefixes = []string{
+	"hexgate-driver-",
+	"hexgate-source-",
+	"hexgate-downloader-",
+}
+
 func (m *Manager) discoverBinaries() map[string]string {
 	m.mu.Lock()
 	dirs := append([]string(nil), m.pluginDirs...)
@@ -813,10 +844,13 @@ func (m *Manager) discoverBinaries() map[string]string {
 				continue
 			}
 			name := entry.Name()
-			if !strings.HasPrefix(name, "hexgate-driver-") {
-				continue
+			var id string
+			for _, prefix := range pluginBinaryPrefixes {
+				if strings.HasPrefix(name, prefix) {
+					id = strings.TrimPrefix(name, prefix)
+					break
+				}
 			}
-			id := strings.TrimPrefix(name, "hexgate-driver-")
 			if id == "" || found[id] != "" {
 				continue
 			}
@@ -834,11 +868,12 @@ func (m *Manager) findBinary(pluginID string) string {
 	dirs := append([]string(nil), m.pluginDirs...)
 	m.mu.Unlock()
 
-	target := "hexgate-driver-" + pluginID
 	for _, dir := range dirs {
-		full := filepath.Join(dir, target)
-		if info, err := os.Stat(full); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return full
+		for _, prefix := range pluginBinaryPrefixes {
+			full := filepath.Join(dir, prefix+pluginID)
+			if info, err := os.Stat(full); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+				return full
+			}
 		}
 	}
 	return ""
@@ -898,16 +933,16 @@ func (m *Manager) buildDevPluginForTest(pluginID string) (string, error) {
 	m.buildMu.Lock()
 	defer m.buildMu.Unlock()
 
-	driverDir, repoRoot := findRepoDriverDir(pluginID)
+	driverDir, repoRoot, binPrefix := findRepoPluginDir(pluginID)
 	if driverDir == "" {
-		return "", fmt.Errorf("未找到测试插件源码目录 drivers/%s", pluginID)
+		return "", fmt.Errorf("未找到测试插件源码目录 {drivers,sources,downloaders}/%s", pluginID)
 	}
 
 	outDir := filepath.Join(os.TempDir(), "hexgate-dev-plugins-v1")
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return "", err
 	}
-	binPath := filepath.Join(outDir, "hexgate-driver-"+pluginID)
+	binPath := filepath.Join(outDir, binPrefix+pluginID)
 
 	lockFile, err := os.OpenFile(binPath+".lock", os.O_CREATE|os.O_RDWR, 0o644)
 	if err == nil {
@@ -926,7 +961,7 @@ func (m *Manager) buildDevPluginForTest(pluginID string) (string, error) {
 	cmd.Dir = driverDir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		_ = os.Remove(tmpBin)
-		return "", fmt.Errorf("go build drivers/%s failed: %w\n%s", pluginID, err, string(out))
+		return "", fmt.Errorf("go build %s failed: %w\n%s", driverDir, err, string(out))
 	}
 	if err := os.Rename(tmpBin, binPath); err != nil {
 		_ = os.Remove(tmpBin)
@@ -962,20 +997,30 @@ func needsDriverRebuild(binPath string, watchDirs ...string) bool {
 	return false
 }
 
-func findRepoDriverDir(pluginID string) (driverDir, repoRoot string) {
+func findRepoPluginDir(pluginID string) (pluginDir, repoRoot, binPrefix string) {
 	wd, err := os.Getwd()
 	if err != nil {
-		return "", ""
+		return "", "", ""
+	}
+	searchRoots := []struct {
+		dir    string
+		prefix string
+	}{
+		{"drivers", "hexgate-driver-"},
+		{"sources", "hexgate-source-"},
+		{"downloaders", "hexgate-downloader-"},
 	}
 	cur := wd
 	for {
-		candidate := filepath.Join(cur, "drivers", pluginID)
-		if info, err := os.Stat(filepath.Join(candidate, "go.mod")); err == nil && !info.IsDir() {
-			return candidate, cur
+		for _, sr := range searchRoots {
+			candidate := filepath.Join(cur, sr.dir, pluginID)
+			if info, err := os.Stat(filepath.Join(candidate, "go.mod")); err == nil && !info.IsDir() {
+				return candidate, cur, sr.prefix
+			}
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return "", ""
+			return "", "", ""
 		}
 		cur = parent
 	}

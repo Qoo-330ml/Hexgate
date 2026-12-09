@@ -462,3 +462,91 @@ func (s *SubscriptionStore) UpsertNotice(db *gorm.DB, notice *SubscriptionNotice
 		}),
 	}).Create(notice).Error
 }
+
+// ---- Attempts & Scheduling Queries ----
+
+func (s *SubscriptionStore) CreateAttempt(db *gorm.DB, att *SubscriptionAttempt) error {
+	return db.Create(att).Error
+}
+
+func (s *SubscriptionStore) SaveAttempt(db *gorm.DB, att *SubscriptionAttempt) error {
+	return db.Save(att).Error
+}
+
+func (s *SubscriptionStore) GetAttempt(db *gorm.DB, id uint) (*SubscriptionAttempt, error) {
+	var att SubscriptionAttempt
+	if err := db.First(&att, id).Error; err != nil {
+		return nil, err
+	}
+	return &att, nil
+}
+
+func (s *SubscriptionStore) ListAttemptsBySubscription(db *gorm.DB, subscriptionID uint, limit int) ([]SubscriptionAttempt, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var items []SubscriptionAttempt
+	err := db.Where("subscription_id = ?", subscriptionID).
+		Order("created_at DESC, id DESC").Limit(limit).Find(&items).Error
+	return items, err
+}
+
+func (s *SubscriptionStore) ListActiveAttemptsByMethod(db *gorm.DB, deliveryMethod string) ([]SubscriptionAttempt, error) {
+	var items []SubscriptionAttempt
+	q := db.Where("status IN ?", []string{AttemptStatusSubmitting, AttemptStatusActive})
+	if deliveryMethod != "" {
+		q = q.Where("delivery_method = ?", deliveryMethod)
+	}
+	err := q.Order("created_at ASC").Find(&items).Error
+	return items, err
+}
+
+func (s *SubscriptionStore) IsCandidateBlacklisted(db *gorm.DB, subscriptionID uint, fingerprint string) (bool, error) {
+	if fingerprint == "" {
+		return false, nil
+	}
+	var count int64
+	err := db.Model(&SubscriptionAttempt{}).
+		Where("subscription_id = ? AND candidate_fingerprint = ? AND blacklisted = ?", subscriptionID, fingerprint, true).
+		Count(&count).Error
+	return count > 0, err
+}
+
+func (s *SubscriptionStore) GetCandidateByID(db *gorm.DB, id uint) (*ResourceCandidate, error) {
+	var c ResourceCandidate
+	if err := db.First(&c, id).Error; err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func (s *SubscriptionStore) ListRecentCandidates(db *gorm.DB, limit int) ([]ResourceCandidate, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	var items []ResourceCandidate
+	err := db.Order("last_seen_at DESC, id DESC").Limit(limit).Find(&items).Error
+	return items, err
+}
+
+// ListDueSubscriptionIDs returns active subscription IDs having at least one in-scope
+// wanted/waiting/awaiting_subtitles item whose next_search_at is due.
+func (s *SubscriptionStore) ListDueSubscriptionIDs(db *gorm.DB, now time.Time, limit int) ([]uint, error) {
+	if limit <= 0 {
+		limit = 3
+	}
+	var ids []uint
+	err := db.Table("subscription_wanted_items AS w").
+		Select("DISTINCT w.subscription_id").
+		Joins("JOIN subscriptions AS s ON s.id = w.subscription_id").
+		Where("s.status = ? AND w.in_scope = ? AND w.status IN ? AND (w.next_search_at IS NULL OR w.next_search_at <= ?)",
+			SubscriptionStatusActive,
+			true,
+			[]string{WantedStatusWanted, WantedStatusWaiting, WantedStatusAwaitingSubtitles},
+			now,
+		).
+		Order("s.last_activity_at ASC, w.subscription_id ASC").
+		Limit(limit).
+		Pluck("w.subscription_id", &ids).Error
+	return ids, err
+}

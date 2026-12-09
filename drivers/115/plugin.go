@@ -192,6 +192,7 @@ func (p *Plugin115) startBackgroundLoop() {
 func (p *Plugin115) Manifest() vfsplugin.Manifest {
 	return vfsplugin.Manifest{
 		ID:          string(vfsplugin.Kind115),
+		Category:    vfsplugin.CategoryStorage,
 		DisplayName: "115 网盘",
 		Version:     "0.1.0",
 		APIVersion:  vfsplugin.APIVersion,
@@ -217,6 +218,16 @@ func (p *Plugin115) Manifest() vfsplugin.Manifest {
 		Actions: []vfsplugin.ActionSpec{
 			{ID: "signin", Title: "每日签到", Description: "执行当前 115 Cookie 账号每日签到"},
 			{ID: "account_info", Title: "查询账号信息", Description: "查询 115 账号 VIP 到期与容量信息"},
+			{
+				ID:          "share_list",
+				Title:       "115 分享目录列表",
+				Description: "递归读取 115 分享链接中的文件清单供精准选集转存",
+				InputSchema: vfsplugin.SchemaForm{
+					Fields: []vfsplugin.SchemaField{
+						{Key: "link", Label: "分享链接", Type: "text", Required: true, Placeholder: "https://115.com/s/xxxx?password=yyyy"},
+					},
+				},
+			},
 			{
 				ID:          "share_transfer",
 				Title:       "115 分享链接转存",

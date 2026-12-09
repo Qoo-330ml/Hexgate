@@ -73,6 +73,26 @@ func (s StorageEntry) ToPluginInstance() PluginInstance {
 	}
 }
 
+// NormalizedCategory returns the canonical plugin category ("storage" | "source" | "downloader").
+// Empty categories infer well-known non-storage plugin types and otherwise default to "storage".
+func (p PluginInstance) NormalizedCategory() string {
+	switch strings.ToLower(strings.TrimSpace(p.Category)) {
+	case "source":
+		return "source"
+	case "downloader":
+		return "downloader"
+	case "storage":
+		return "storage"
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Type)) {
+	case "pansou", "tg", "http", "torznab", "pt":
+		return "source"
+	case "qbittorrent", "transmission":
+		return "downloader"
+	default:
+		return "storage"
+	}
+}
 // ToStorageEntry projects a PluginInstance back to a legacy StorageEntry for backward compatibility.
 func (p PluginInstance) ToStorageEntry() StorageEntry {
 	return StorageEntry{
@@ -156,6 +176,15 @@ func (p *PluginHostPolicy) normalize() {
 	if p.DownloadQPS < 0 {
 		p.DownloadQPS = 0
 	}
+	if p.MinIntervalSec < 0 {
+		p.MinIntervalSec = 0
+	}
+	if p.JitterRatio < 0 {
+		p.JitterRatio = 0
+	}
+	if p.JitterRatio > 1 {
+		p.JitterRatio = 1
+	}
 	if p.MaxConcurrent < 0 {
 		p.MaxConcurrent = 0
 	}
@@ -225,6 +254,7 @@ func (c *Config) applyPluginDefaultsAndMigrate() {
 	for i := range c.Plugins.Instances {
 		inst := &c.Plugins.Instances[i]
 		inst.Type = NormalizePluginStorageType(inst.Type)
+		inst.Category = inst.NormalizedCategory()
 		inst.Name = strings.TrimSpace(inst.Name)
 		inst.BaseURL = strings.TrimSpace(inst.BaseURL)
 		inst.RootPath = strings.TrimSpace(inst.RootPath)
@@ -249,13 +279,16 @@ func (c *Config) applyPluginDefaultsAndMigrate() {
 	c.SyncStoragesFromPlugins()
 }
 
-// SyncStoragesFromPlugins keeps legacy Config.Storages synchronized from Config.Plugins.Instances.
+// SyncStoragesFromPlugins keeps legacy Config.Storages synchronized from storage PluginInstances.
 func (c *Config) SyncStoragesFromPlugins() {
 	if c == nil {
 		return
 	}
 	out := make([]StorageEntry, 0, len(c.Plugins.Instances))
 	for _, inst := range c.Plugins.Instances {
+		if inst.NormalizedCategory() != "storage" {
+			continue
+		}
 		if NormalizePluginStorageType(inst.Type) == "115" {
 			continue
 		}
@@ -264,12 +297,19 @@ func (c *Config) SyncStoragesFromPlugins() {
 	c.Storages = out
 }
 
-// ActivePluginInstances returns enabled plugin instances, optionally filtered by plugin type.
+// ActivePluginInstances returns enabled storage plugin instances, optionally filtered by plugin type.
 // When Plugins.Instances is empty, it transparently projects legacy Config.Storages.
 func (c *Config) ActivePluginInstances(types ...string) []PluginInstance {
+	return c.ActivePluginInstancesByCategory("storage", types...)
+}
+
+// ActivePluginInstancesByCategory returns enabled plugin instances belonging to category
+// ("storage" | "source" | "downloader", or "" for all categories), optionally filtered by type.
+func (c *Config) ActivePluginInstancesByCategory(category string, types ...string) []PluginInstance {
 	if c == nil {
 		return nil
 	}
+	wantCat := strings.ToLower(strings.TrimSpace(category))
 	var allowed map[string]struct{}
 	if len(types) > 0 {
 		allowed = make(map[string]struct{}, len(types))
@@ -283,7 +323,7 @@ func (c *Config) ActivePluginInstances(types ...string) []PluginInstance {
 	var candidates []PluginInstance
 	if len(c.Plugins.Instances) > 0 {
 		candidates = c.Plugins.Instances
-	} else if len(c.Storages) > 0 {
+	} else if (wantCat == "" || wantCat == "storage") && len(c.Storages) > 0 {
 		candidates = make([]PluginInstance, 0, len(c.Storages))
 		for i, s := range c.Storages {
 			inst := s.ToPluginInstance()
@@ -300,6 +340,9 @@ func (c *Config) ActivePluginInstances(types ...string) []PluginInstance {
 		if !isActivePluginInstance(&inst) {
 			continue
 		}
+		if wantCat != "" && inst.NormalizedCategory() != wantCat {
+			continue
+		}
 		if len(allowed) > 0 {
 			if _, ok := allowed[NormalizePluginStorageType(inst.Type)]; !ok {
 				continue
@@ -310,8 +353,8 @@ func (c *Config) ActivePluginInstances(types ...string) []PluginInstance {
 	return out
 }
 
-// FindPluginInstance looks up an active plugin instance by ID or Name (case-insensitive).
-// An empty key returns the first active instance, if any.
+// FindPluginInstance looks up an active storage plugin instance by ID or Name (case-insensitive).
+// An empty key returns the first active storage instance, if any.
 func (c *Config) FindPluginInstance(nameOrID string) *PluginInstance {
 	target := strings.TrimSpace(nameOrID)
 	active := c.ActivePluginInstances()
@@ -330,4 +373,25 @@ func (c *Config) FindPluginInstance(nameOrID string) *PluginInstance {
 		}
 	}
 	return nil
+}
+
+// FindPluginInstanceAny looks up any plugin instance (storage/source/downloader, enabled or disabled)
+// by ID or Name (case-insensitive).
+func (c *Config) FindPluginInstanceAny(nameOrID string) *PluginInstance {
+	if c == nil {
+		return nil
+	}
+	target := strings.TrimSpace(nameOrID)
+	if target == "" {
+		return nil
+	}
+	for i := range c.Plugins.Instances {
+		inst := c.Plugins.Instances[i]
+		if strings.EqualFold(strings.TrimSpace(inst.ID), target) ||
+			strings.EqualFold(strings.TrimSpace(inst.Name), target) {
+			cp := inst
+			return &cp
+		}
+	}
+	return c.FindPluginInstance(target)
 }

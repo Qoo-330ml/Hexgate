@@ -178,6 +178,15 @@ export type WantedItemView = {
   emby_synced: boolean
 }
 
+export type PinnedShare = {
+  url: string
+  receive_code?: string
+  provider?: string
+  status?: string
+  last_checked_at?: string
+  last_file_count?: number
+}
+
 export type SubscriptionDetail = SubscriptionSummary & {
   original_language?: string
   origin_countries?: string[]
@@ -185,6 +194,8 @@ export type SubscriptionDetail = SubscriptionSummary & {
   seasons: number[]
   episode_floors?: Record<string, number>
   smart_policy?: SmartPolicy
+  pinned_shares?: PinnedShare[]
+  source_ids?: string[]
   wanted_items: WantedItemView[]
 }
 
@@ -239,4 +250,104 @@ export type StorageOption = {
   name: string
   type: string
   enabled: boolean
+}
+
+export type PluginSchemaField = {
+  key: string
+  label: string
+  type: "text" | "password" | "url" | "select" | "boolean" | "number"
+  required?: boolean
+  placeholder?: string
+  default?: string | number | boolean
+  options?: string[]
+  help?: string
+}
+
+export type PluginManifest = {
+  id: string
+  category?: string
+  display_name: string
+  version: string
+  api_version: string
+  capabilities?: string[]
+  config_schema?: {
+    fields: PluginSchemaField[]
+  }
+  default_policy?: {
+    api_qps?: number
+    min_interval_sec?: number
+    jitter_ratio?: number
+    max_concurrent?: number
+  }
+}
+
+export type PluginDescriptor = {
+  id: string
+  running: boolean
+  socket_path?: string
+  binary_path?: string
+  manifest: PluginManifest
+  error?: string
+}
+
+export type PluginInstance = {
+  id: string
+  name: string
+  category?: string
+  type: string
+  enabled: boolean
+  base_url?: string
+  token?: string
+  insecure_tls?: boolean
+  extra?: Record<string, unknown>
+  host_policy?: {
+    qps?: number
+    min_interval_sec?: number
+    jitter_ratio?: number
+    max_concurrent?: number
+  }
+}
+
+export type SourceDiagnoseResponse = {
+  ok: boolean
+  latency_ms: number
+  message?: string
+  sample_count?: number
+  checks?: Array<{ name: string; ok: boolean; message?: string }>
+}
+
+export type ResourceCandidate = {
+  id: number
+  fingerprint: string
+  source_instance_id: string
+  source_kind: string
+  provider: string
+  title: string
+  subtitle?: string
+  download_url?: string
+  receive_code?: string
+  tmdb_id?: number
+  size_bytes?: number
+  last_seen_at: string
+  observed_at: string
+}
+
+export type SearchDispatchReport = {
+  subscription_id: number
+  title?: string
+  queried_sources: number
+  fetched_items: number
+  matched_items: number
+  dispatched_units: number
+  delivery_methods?: string[]
+  dry_run?: boolean
+  warnings?: string[]
+}
+
+export type ShareWatchReport = {
+  checked_subscriptions: number
+  checked_shares: number
+  transferred_units: number
+  relinked_shares: number
+  warnings?: string[]
 }

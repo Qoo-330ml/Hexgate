@@ -1,20 +1,24 @@
-.PHONY: build-frontend build-go build-core build-drivers package-release verify-core-deps test-all generate-caddyfile start-caddy start-server start stop clean help
+.PHONY: build-frontend build-go build-core build-drivers build-sources package-release verify-core-deps test-all generate-caddyfile start-caddy start-server start stop clean help
 
 # 启用并行编译（4线程）
 MAKEFLAGS += -j8
 
 # 项目根目录
 PROJECT_ROOT := $(shell pwd)
-GO_SOURCES := $(shell find $(PROJECT_ROOT)/cmd $(PROJECT_ROOT)/internal $(PROJECT_ROOT)/plugins $(PROJECT_ROOT)/pkg $(PROJECT_ROOT)/drivers -name '*.go' 2>/dev/null)
+GO_SOURCES := $(shell find $(PROJECT_ROOT)/cmd $(PROJECT_ROOT)/internal $(PROJECT_ROOT)/plugins $(PROJECT_ROOT)/pkg $(PROJECT_ROOT)/drivers $(PROJECT_ROOT)/sources -name '*.go' 2>/dev/null)
 GO ?= $(shell if command -v go >/dev/null 2>&1; then command -v go; elif [ -x /opt/homebrew/bin/go ]; then echo /opt/homebrew/bin/go; elif [ -x /usr/local/go/bin/go ]; then echo /usr/local/go/bin/go; elif [ -x /usr/local/bin/go ]; then echo /usr/local/bin/go; fi)
 
 # 二进制文件
 CADDY_BIN := $(PROJECT_ROOT)/caddy
 SERVER_BIN := $(PROJECT_ROOT)/server
 DRIVER_DIR := $(PROJECT_ROOT)/plugins/drivers
+SOURCE_DIR := $(PROJECT_ROOT)/plugins/sources
 WEBDAV_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-webdav
 OPENLIST_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-openlist
 P115_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-115
+PANSOU_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-pansou
+TG_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-tg
+HTTP_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-http
 
 # 配置文件
 CONFIG_FILE := $(PROJECT_ROOT)/data/config.yaml
@@ -72,6 +76,23 @@ $(P115_DRIVER_BIN): $(GO_SOURCES) drivers/115/go.mod pkg/vfsplugin/go.mod | chec
 
 build-drivers: $(WEBDAV_DRIVER_BIN) $(OPENLIST_DRIVER_BIN) $(P115_DRIVER_BIN)
 
+$(PANSOU_SOURCE_BIN): $(GO_SOURCES) sources/pansou/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译 PanSou 网盘源插件 ==="
+	@mkdir -p $(SOURCE_DIR)
+	$(GO) build -C sources/pansou -ldflags="$(SERVER_LDFLAGS)" -o $(PANSOU_SOURCE_BIN) .
+
+$(TG_SOURCE_BIN): $(GO_SOURCES) sources/tg/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译 Telegram 公开频道源插件 ==="
+	@mkdir -p $(SOURCE_DIR)
+	$(GO) build -C sources/tg -ldflags="$(SERVER_LDFLAGS)" -o $(TG_SOURCE_BIN) .
+
+$(HTTP_SOURCE_BIN): $(GO_SOURCES) sources/http/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译通用 HTTP/JSON 模板源插件 ==="
+	@mkdir -p $(SOURCE_DIR)
+	$(GO) build -C sources/http -ldflags="$(SERVER_LDFLAGS)" -o $(HTTP_SOURCE_BIN) .
+
+build-sources: $(PANSOU_SOURCE_BIN) $(TG_SOURCE_BIN) $(HTTP_SOURCE_BIN)
+
 # 仅编译纯内核二进制（frontend + caddy + server，不包含任何网盘驱动）
 build-core: build-frontend $(CADDY_BIN) $(SERVER_BIN)
 	@echo "=== 纯内核 hexgate-core 构建完成 ==="
@@ -87,7 +108,7 @@ verify-core-deps:
 	fi
 	@echo "纯内核依赖树校验通过（零具体网盘驱动依赖）"
 
-# 运行主程序、契约包与全部外部驱动插件测试
+# 运行主程序、契约包与全部外部驱动/资源源插件测试
 test-all: | check-go
 	@echo "=== 运行全模块单元测试 ==="
 	GOWORK=off $(GO) test -count=1 ./...
@@ -95,9 +116,12 @@ test-all: | check-go
 	GOWORK=off $(GO) test -C drivers/webdav -count=1 ./...
 	GOWORK=off $(GO) test -C drivers/openlist -count=1 ./...
 	GOWORK=off $(GO) test -C drivers/115 -count=1 ./...
+	GOWORK=off $(GO) test -C sources/pansou -count=1 ./...
+	GOWORK=off $(GO) test -C sources/tg -count=1 ./...
+	GOWORK=off $(GO) test -C sources/http -count=1 ./...
 
-# 打包纯内核包与可热插拔驱动发布包
-package-release: build-core build-drivers
+# 打包纯内核包与可热插拔驱动/源插件发布包
+package-release: build-core build-drivers build-sources
 	@echo "=== 生成多产物发布包 ==="
 	@os=$$($(GO) env GOOS); arch=$$($(GO) env GOARCH); \
 	out=$(PROJECT_ROOT)/dist; \
@@ -112,12 +136,15 @@ package-release: build-core build-drivers
 	for drv in webdav openlist 115; do \
 		tar -czf "$$out/hexgate-driver-$$drv-$$os-$$arch.tar.gz" -C "$(DRIVER_DIR)" "hexgate-driver-$$drv"; \
 	done; \
+	for src in pansou tg http; do \
+		tar -czf "$$out/hexgate-source-$$src-$$os-$$arch.tar.gz" -C "$(SOURCE_DIR)" "hexgate-source-$$src"; \
+	done; \
 	rm -rf "$$stage"; \
 	ls -lh "$$out"
 
 # 编译所有 Go 二进制文件（并行执行）
-build-go: $(CADDY_BIN) $(SERVER_BIN) build-drivers
-	@echo "=== Go 二进制文件与网盘插件编译完成（并行） ==="
+build-go: $(CADDY_BIN) $(SERVER_BIN) build-drivers build-sources
+	@echo "=== Go 二进制文件与全部外部插件编译完成（并行） ==="
 
 # 兼容旧命令名
 build-no-obf:
@@ -253,7 +280,7 @@ stop:
 clean:
 	@echo "=== 清理构建文件 ==="
 	rm -f $(CADDY_BIN) $(SERVER_BIN)
-	rm -rf $(DRIVER_DIR) frontend/dist $(PROJECT_ROOT)/dist
+	rm -rf $(DRIVER_DIR) $(SOURCE_DIR) frontend/dist $(PROJECT_ROOT)/dist
 
 # 帮助信息
 help:

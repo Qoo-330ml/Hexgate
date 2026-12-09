@@ -106,6 +106,7 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	plugins.GET("/:id/auth/:flow/status", pollPluginAuthFlowHandler)
 	plugins.POST("/:id/actions/:action", executePluginLevelActionHandler)
 	plugins.POST("/:id/instances/:instance_id/actions/:action", executePluginActionHandler)
+	plugins.POST("/:id/instances/:instance_id/diagnose", diagnosePluginInstanceHandler)
 
 	files := admin.Group("/files")
 	files.GET("/roots", getFileManagerRoots)
@@ -145,6 +146,8 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	subs.PATCH("/smart-memory", updateSmartMemoryHandler)
 	subs.GET("/candidates", listSubscriptionCandidatesHandler)
 	subs.POST("/candidates/evaluate", evaluateSubscriptionCandidateHandler)
+	subs.POST("/candidates/ingest", ingestSubscriptionCandidatesHandler)
+	subs.POST("/poll-feeds", pollSubscriptionFeedsHandler)
 	subs.GET("", listSubscriptionsHandler)
 	subs.POST("", createSubscriptionHandler)
 	subs.GET("/:id", getSubscriptionDetailHandler)
@@ -153,6 +156,9 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	subs.POST("/:id/resume", resumeSubscriptionHandler)
 	subs.DELETE("/:id", deleteSubscriptionHandler)
 	subs.POST("/:id/episode-floor", applyEpisodeFloorHandler)
+	subs.POST("/:id/search-now", searchSubscriptionNowHandler)
+	subs.POST("/:id/share-watch-now", watchSubscriptionSharesNowHandler)
+	subs.POST("/:id/wanted/:wanted_id/grab-now", grabWantedNowHandler)
 	subs.GET("/:id/activities", listSubscriptionActivitiesHandler)
 
 	subRules := admin.Group("/subscription-rules")

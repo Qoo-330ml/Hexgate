@@ -1,0 +1,104 @@
+package subscription
+
+import (
+	"context"
+	"errors"
+
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
+)
+
+// Sentinel errors returned by DeliveryBackend so L1/L2/L3 routing reacts deterministically.
+var (
+	ErrShareExpired   = errors.New("share_expired")
+	ErrShareBanned    = errors.New("share_banned")
+	ErrQuotaExceeded  = errors.New("quota_exceeded")
+	ErrDeliveryUnsup  = errors.New("delivery_unsupported")
+)
+
+// SourceInstanceDescriptor describes an active configured external source plugin instance.
+type SourceInstanceDescriptor struct {
+	ID           string
+	Name         string
+	PluginType   string
+	Capabilities []vfsplugin.Capability
+}
+
+// SourceCatalog abstracts access to external UDS source plugins (PanSou, TG, HTTP, Torznab, PT).
+type SourceCatalog interface {
+	ListActiveSources() []SourceInstanceDescriptor
+	SearchSource(ctx context.Context, instanceID string, req vfsplugin.SourceSearchRequest) (*vfsplugin.SourceItemsResponse, error)
+	FetchSourceFeed(ctx context.Context, instanceID string, req vfsplugin.SourceFeedRequest) (*vfsplugin.SourceItemsResponse, error)
+}
+
+// ShareFileEntry represents one file inside a cloud share directory returned by share_list.
+type ShareFileEntry struct {
+	ID       string `json:"id"`
+	ParentID string `json:"parent_id,omitempty"`
+	Name     string `json:"name"`
+	Path     string `json:"path"`
+	Size     int64  `json:"size"`
+	IsDir    bool   `json:"is_dir"`
+	SHA1     string `json:"sha1,omitempty"`
+}
+
+// MediaPipelineHint passes locked TMDB identity and playback routing to Hexgate's organize/STRM pipeline.
+type MediaPipelineHint struct {
+	SubscriptionID     uint
+	MediaType          string // "movie" | "tv"
+	TMDBID             int
+	CanonicalTitle     string
+	OriginalTitle      string
+	Year               int
+	SeasonNumber       *int
+	OrganizerTaskIndex *int
+	StrmTaskIndexes    []int
+	PlaybackStorageID  string
+	Origin             string
+}
+
+// ShareTransferRequest requests L1/L2 cloud share transfer on a target storage instance.
+type ShareTransferRequest struct {
+	StorageID    string
+	ShareURL     string
+	ReceiveCode  string
+	Provider     string
+	SavePath     string
+	FileIDs      []string // optional: selective incremental transfer when supported
+	PipelineHint MediaPipelineHint
+}
+
+// ShareTransferOutcome summarizes a completed L1/L2 cloud share transfer.
+type ShareTransferOutcome struct {
+	SavePath        string
+	ReceivedFileIDs []string
+	AlreadyReceived bool
+	PipelineJobID   uint
+	RemotePath      string
+}
+
+// CloudOfflineRequest submits a magnet/ed2k URL to a cloud storage's offline download queue.
+type CloudOfflineRequest struct {
+	StorageID    string
+	URL          string
+	SavePath     string
+	PipelineHint MediaPipelineHint
+}
+
+// CloudOfflineStatus describes the polled state of a cloud offline download task.
+type CloudOfflineStatus struct {
+	State   string // "pending" | "running" | "completed" | "failed"
+	Percent float64
+	Message string
+}
+
+// DeliveryBackend abstracts concrete cloud storage delivery actions (L1/L2/L3) so subscription
+// scheduling stays decoupled from concrete driver SDKs and easily testable with fakes.
+type DeliveryBackend interface {
+	StorageProvider(storageID string) string
+	SupportsShareTransfer(storageID string) bool
+	SupportsOfflineDownload(storageID string) bool
+	ListShareFiles(ctx context.Context, storageID, shareURL, receiveCode string) ([]ShareFileEntry, string, error)
+	TransferShare(ctx context.Context, req ShareTransferRequest) (*ShareTransferOutcome, error)
+	SubmitCloudOffline(ctx context.Context, req CloudOfflineRequest) (taskID string, err error)
+	CheckCloudOffline(ctx context.Context, storageID, taskID, rawURL string) (CloudOfflineStatus, error)
+}

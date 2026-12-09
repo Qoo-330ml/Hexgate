@@ -23,11 +23,13 @@ import (
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
-// HostPolicy controls core-enforced rate limits and concurrency per RemoteVFSDriver instance.
+// HostPolicy controls core-enforced rate limits and concurrency per managed plugin instance.
 type HostPolicy struct {
-	APIQPS        float64
-	DownloadQPS   float64
-	MaxConcurrent int
+	APIQPS         float64
+	DownloadQPS    float64
+	MinIntervalSec float64
+	JitterRatio    float64
+	MaxConcurrent  int
 }
 
 // RemoteVFSDriver adapts an external UDS vfsplugin instance into internal/vfs interfaces.
@@ -37,11 +39,12 @@ type RemoteVFSDriver struct {
 	cfg        vfsplugin.InstanceConfig
 	cdnClient  *http.Client
 
-	policyMu   sync.RWMutex
-	policy     HostPolicy
-	apiLimiter *rate.Limiter
-	dlLimiter  *rate.Limiter
-	concSem    chan struct{}
+	policyMu        sync.RWMutex
+	policy          HostPolicy
+	apiLimiter      *rate.Limiter
+	dlLimiter       *rate.Limiter
+	intervalLimiter *IntervalLimiter
+	concSem         chan struct{}
 
 	syncMu       sync.Mutex
 	syncedBootID string
@@ -227,6 +230,17 @@ func (r *RemoteVFSDriver) SetHostPolicy(policy HostPolicy) {
 			r.dlLimiter = nil
 		}
 	}
+	if r.policy.MinIntervalSec != policy.MinIntervalSec || r.policy.JitterRatio != policy.JitterRatio {
+		if policy.MinIntervalSec > 0 {
+			if r.intervalLimiter == nil {
+				r.intervalLimiter = NewIntervalLimiter(policy.MinIntervalSec, policy.JitterRatio)
+			} else {
+				r.intervalLimiter.Configure(policy.MinIntervalSec, policy.JitterRatio)
+			}
+		} else {
+			r.intervalLimiter = nil
+		}
+	}
 	if r.policy.MaxConcurrent != policy.MaxConcurrent {
 		if policy.MaxConcurrent > 0 {
 			r.concSem = make(chan struct{}, policy.MaxConcurrent)
@@ -241,10 +255,17 @@ func (r *RemoteVFSDriver) acquireHostPermit(ctx context.Context, isStream bool) 
 	r.policyMu.RLock()
 	sem := r.concSem
 	limiter := r.apiLimiter
+	intLim := r.intervalLimiter
 	if isStream && r.dlLimiter != nil {
 		limiter = r.dlLimiter
 	}
 	r.policyMu.RUnlock()
+
+	if !isStream && intLim != nil {
+		if err := intLim.Wait(ctx); err != nil {
+			return nil, err
+		}
+	}
 
 	if limiter != nil {
 		if err := limiter.Wait(ctx); err != nil {

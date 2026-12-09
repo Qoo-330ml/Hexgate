@@ -459,6 +459,111 @@ func (s *Server) handleInstanceRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 
+	case "source/search":
+		var req SourceSearchRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		searcher, ok := inst.drv.(SourceSearcher)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "source_search capability not supported"))
+			return
+		}
+		res, err := searcher.SearchSources(r.Context(), req)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		if res == nil {
+			res = &SourceItemsResponse{}
+		}
+		writeJSON(w, http.StatusOK, res)
+
+	case "source/feed":
+		var req SourceFeedRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		feeder, ok := inst.drv.(SourceFeeder)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "source_feed capability not supported"))
+			return
+		}
+		res, err := feeder.FetchFeed(r.Context(), req)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		if res == nil {
+			res = &SourceItemsResponse{}
+		}
+		writeJSON(w, http.StatusOK, res)
+
+	case "source/detail":
+		var req SourceDetailRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		fetcher, ok := inst.drv.(SourceDetailFetcher)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "source_detail capability not supported"))
+			return
+		}
+		item, err := fetcher.GetSourceDetail(r.Context(), req)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"item": item})
+
+	case "source/payload":
+		var req SourcePayloadRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		fetcher, ok := inst.drv.(SourcePayloadFetcher)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "source_payload capability not supported"))
+			return
+		}
+		res, err := fetcher.FetchSourcePayload(r.Context(), req)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+
+	case "source/diagnose":
+		if r.Method != http.MethodPost && r.Method != http.MethodGet {
+			writeError(w, NewError(ErrCodeBadRequest, "method not allowed"))
+			return
+		}
+		if diagnoser, ok := inst.drv.(SourceDiagnoser); ok {
+			res, err := diagnoser.DiagnoseSource(r.Context())
+			if err != nil {
+				writeMappedError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, res)
+			return
+		}
+		start := time.Now()
+		if err := inst.drv.LoginCheck(r.Context()); err != nil {
+			writeJSON(w, http.StatusOK, &SourceDiagnoseResponse{
+				OK:        false,
+				LatencyMs: time.Since(start).Milliseconds(),
+				Message:   err.Error(),
+				Checks:    []DiagnoseCheck{{Name: "connectivity", OK: false, Message: err.Error()}},
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, &SourceDiagnoseResponse{
+			OK:        true,
+			LatencyMs: time.Since(start).Milliseconds(),
+			Message:   "连接正常",
+			Checks:    []DiagnoseCheck{{Name: "connectivity", OK: true, Message: "ok"}},
+		})
+
 	default:
 		if strings.HasPrefix(opPath, "actions/") {
 			rawAction := strings.TrimPrefix(opPath, "actions/")

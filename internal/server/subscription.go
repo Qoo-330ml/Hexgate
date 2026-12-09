@@ -12,6 +12,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/Qoo-330ml/Hexgate/internal/subscription"
 	"github.com/Qoo-330ml/Hexgate/internal/subscription/matcher"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -31,7 +32,10 @@ func newSubscriptionServiceForRequest() (*subscription.Service, error) {
 	}
 	doubanClient := organizer.NewDoubanClient()
 	meta := subscription.NewDefaultMetadataProvider(tmdbClient, doubanClient)
-	return subscription.NewService(store, meta, func() *gcfg.Config { return cfg }), nil
+	svc := subscription.NewService(store, meta, func() *gcfg.Config { return cfg })
+	svc.SetSourceCatalog(&serverSourceCatalog{cfg: cfg})
+	svc.SetDeliveryBackend(&serverDeliveryBackend{cfg: cfg})
+	return svc, nil
 }
 
 func discoverMediaHandler(c *gin.Context) {
@@ -406,6 +410,119 @@ func evaluateSubscriptionCandidateHandler(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"candidate": cand, "matches": evals})
+}
+
+func ingestSubscriptionCandidatesHandler(c *gin.Context) {
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	var req struct {
+		SourceID string                 `json:"source_id"`
+		Items    []vfsplugin.SourceItem `json:"items"`
+		Dispatch *bool                  `json:"dispatch"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求参数格式无效"})
+		return
+	}
+	if len(req.Items) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "items 不能为空"})
+		return
+	}
+	sourceID := strings.TrimSpace(req.SourceID)
+	if sourceID == "" {
+		sourceID = "manual_ingest"
+	}
+	triggerMatch := true
+	if req.Dispatch != nil {
+		triggerMatch = *req.Dispatch
+	}
+	sum, err := svc.IngestSourceItems(c.Request.Context(), sourceID, req.Items, triggerMatch)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, sum)
+}
+
+func pollSubscriptionFeedsHandler(c *gin.Context) {
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	sum, err := svc.PollAllSourceFeeds(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, sum)
+}
+
+func searchSubscriptionNowHandler(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	rep, err := svc.SearchAndDispatchSubscription(c.Request.Context(), id, true)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, rep)
+}
+
+func watchSubscriptionSharesNowHandler(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	rep, err := svc.RunPinnedShareWatch(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, rep)
+}
+
+func grabWantedNowHandler(c *gin.Context) {
+	subID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	wantedID, ok := parseUintParam(c, "wanted_id")
+	if !ok {
+		return
+	}
+	var req struct {
+		CandidateID uint `json:"candidate_id"`
+	}
+	if c.Request.ContentLength > 0 {
+		_ = c.ShouldBindJSON(&req)
+	}
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	rep, err := svc.GrabWantedItemNow(c.Request.Context(), subID, wantedID, req.CandidateID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, rep)
 }
 
 func parseUintParam(c *gin.Context, name string) (uint, bool) {

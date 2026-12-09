@@ -20,10 +20,24 @@ func listPluginsHandler(c *gin.Context) {
 		return
 	}
 
-	descriptors := pluginhost.Default().DiscoverPlugins(c.Request.Context())
-	instances := cfg.Plugins.Instances
-	if instances == nil {
-		instances = []gcfg.PluginInstance{}
+	categoryFilter := strings.ToLower(strings.TrimSpace(c.Query("category")))
+	allDescriptors := pluginhost.Default().DiscoverPlugins(c.Request.Context())
+	descriptors := make([]pluginhost.PluginDescriptor, 0, len(allDescriptors))
+	for _, d := range allDescriptors {
+		cat := string(d.Manifest.NormalizedCategory())
+		if categoryFilter != "" && categoryFilter != "all" && cat != categoryFilter {
+			continue
+		}
+		descriptors = append(descriptors, d)
+	}
+
+	allInstances := cfg.Plugins.Instances
+	instances := make([]gcfg.PluginInstance, 0, len(allInstances))
+	for _, inst := range allInstances {
+		if categoryFilter != "" && categoryFilter != "all" && inst.NormalizedCategory() != categoryFilter {
+			continue
+		}
+		instances = append(instances, inst)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -54,6 +68,7 @@ func upsertPluginInstanceHandler(c *gin.Context) {
 		req.ID = paramInstanceID
 	}
 	req.Type = pluginID
+	req.Category = req.NormalizedCategory()
 	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "实例名称不能为空"})
@@ -138,9 +153,11 @@ func reconcilePluginInstances(ctx context.Context, cfg gcfg.Config) {
 		rpcInst := toPluginRPCConfig(inst)
 		rpcInstances = append(rpcInstances, rpcInst)
 		policies[rpcInst.ID] = pluginhost.HostPolicy{
-			APIQPS:        inst.HostPolicy.QPS,
-			DownloadQPS:   inst.HostPolicy.DownloadQPS,
-			MaxConcurrent: inst.HostPolicy.MaxConcurrent,
+			APIQPS:         inst.HostPolicy.QPS,
+			DownloadQPS:    inst.HostPolicy.DownloadQPS,
+			MinIntervalSec: inst.HostPolicy.MinIntervalSec,
+			JitterRatio:    inst.HostPolicy.JitterRatio,
+			MaxConcurrent:  inst.HostPolicy.MaxConcurrent,
 		}
 	}
 	pluginhost.Default().ReconcileInstances(ctx, rpcInstances, policies)
@@ -288,7 +305,7 @@ func executePluginActionHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	inst := cfg.FindPluginInstance(instanceID)
+	inst := cfg.FindPluginInstanceAny(instanceID)
 	var rpcCfg vfsplugin.InstanceConfig
 	if inst != nil {
 		rpcCfg = toPluginRPCConfig(*inst)
@@ -346,6 +363,43 @@ func executePluginLevelActionHandler(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, resp)
+}
+
+func diagnosePluginInstanceHandler(c *gin.Context) {
+	pluginID := pluginhost.NormalizePluginType(c.Param("id"))
+	instanceID := strings.TrimSpace(c.Param("instance_id"))
+	if pluginID == "" || instanceID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "插件 ID 和实例 ID 不能为空"})
+		return
+	}
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	inst := cfg.FindPluginInstanceAny(instanceID)
+	if inst == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("未找到插件实例: %s", instanceID)})
+		return
+	}
+	pol := pluginhost.HostPolicy{
+		APIQPS:         inst.HostPolicy.QPS,
+		DownloadQPS:    inst.HostPolicy.DownloadQPS,
+		MinIntervalSec: inst.HostPolicy.MinIntervalSec,
+		JitterRatio:    inst.HostPolicy.JitterRatio,
+		MaxConcurrent:  inst.HostPolicy.MaxConcurrent,
+	}
+	srcCli, err := pluginhost.Default().AcquireSourceClient(toPluginRPCConfig(*inst), pol)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	diag, err := srcCli.DiagnoseSource(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, diag)
 }
 
 func find115CookieRPCConfig(cfg *gcfg.Config, instanceID string) (vfsplugin.InstanceConfig, bool) {

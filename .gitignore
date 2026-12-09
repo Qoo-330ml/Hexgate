@@ -35,6 +35,8 @@ test_real_config.yaml
 /build/
 /dist/
 /plugins/drivers/
+/plugins/sources/
+/plugins/downloaders/
 /encrypt-config
 EmbyServer/
 data/dirty_upload/

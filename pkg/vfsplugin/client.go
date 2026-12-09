@@ -422,3 +422,50 @@ func (c *Client) ExecutePluginAction(ctx context.Context, actionID string, param
 	}
 	return &resp, nil
 }
+
+// SearchSources queries a source plugin instance for matching candidate items.
+func (c *Client) SearchSources(ctx context.Context, instanceID string, req SourceSearchRequest) (*SourceItemsResponse, error) {
+	var resp SourceItemsResponse
+	if err := c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "source/search"), req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// FetchSourceFeed fetches recent candidate items from a passive feed source instance.
+func (c *Client) FetchSourceFeed(ctx context.Context, instanceID string, req SourceFeedRequest) (*SourceItemsResponse, error) {
+	var resp SourceItemsResponse
+	if err := c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "source/feed"), req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// GetSourceDetail hydrates detail metadata for a candidate item.
+func (c *Client) GetSourceDetail(ctx context.Context, instanceID string, req SourceDetailRequest) (*SourceItem, error) {
+	var resp struct {
+		Item *SourceItem `json:"item"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "source/detail"), req, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Item, nil
+}
+
+// FetchSourcePayload retrieves a binary payload (such as .torrent bytes) from a source instance.
+func (c *Client) FetchSourcePayload(ctx context.Context, instanceID string, req SourcePayloadRequest) (*SourcePayloadResponse, error) {
+	var resp SourcePayloadResponse
+	if err := c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "source/payload"), req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// DiagnoseSource runs a one-shot non-destructive health check on a source instance.
+func (c *Client) DiagnoseSource(ctx context.Context, instanceID string) (*SourceDiagnoseResponse, error) {
+	var resp SourceDiagnoseResponse
+	if err := c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "source/diagnose"), map[string]any{}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}

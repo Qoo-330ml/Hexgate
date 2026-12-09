@@ -18,11 +18,14 @@ import (
 
 type ConfigProvider func() *gcfg.Config
 
-// Service orchestrates media convergence, gap reconciliation, rule sets, smart memory, and subscription CRUD.
+// Service orchestrates media convergence, gap reconciliation, rule sets, smart memory,
+// candidate ingestion, active/passive scheduling, and Cloud-First delivery.
 type Service struct {
 	store     *database.Store
 	meta      MetadataProvider
 	cfgGetter ConfigProvider
+	sources   SourceCatalog
+	delivery  DeliveryBackend
 	nowFn     func() time.Time
 }
 
@@ -33,6 +36,14 @@ func NewService(store *database.Store, meta MetadataProvider, cfgGetter ConfigPr
 		cfgGetter: cfgGetter,
 		nowFn:     func() time.Time { return time.Now().UTC() },
 	}
+}
+
+func (s *Service) SetSourceCatalog(catalog SourceCatalog) {
+	s.sources = catalog
+}
+
+func (s *Service) SetDeliveryBackend(backend DeliveryBackend) {
+	s.delivery = backend
 }
 
 func (s *Service) SetNowFunc(fn func() time.Time) {
@@ -867,15 +878,24 @@ func (s *Service) PipelineHealth() HealthReport {
 	// 4. Sources & Downloaders (Phase 2/3 readiness).
 	sourceCount := 0
 	downloaderCount := 0
-	if cfg != nil {
+	if s.sources != nil {
+		sourceCount = len(s.sources.ListActiveSources())
+	} else if cfg != nil {
 		for _, inst := range cfg.Plugins.Instances {
 			if !inst.Enabled {
 				continue
 			}
-			switch inst.Category {
+			switch inst.NormalizedCategory() {
 			case "source":
 				sourceCount++
 			case "downloader":
+				downloaderCount++
+			}
+		}
+	}
+	if cfg != nil && downloaderCount == 0 {
+		for _, inst := range cfg.Plugins.Instances {
+			if inst.Enabled && inst.NormalizedCategory() == "downloader" {
 				downloaderCount++
 			}
 		}
@@ -885,15 +905,15 @@ func (s *Service) PipelineHealth() HealthReport {
 			Key:    "sources",
 			Label:  "资源获取通道",
 			Status: "ok",
-			Detail: fmt.Sprintf("已启用 %d 个外部资源源插件", sourceCount),
+			Detail: fmt.Sprintf("已启用 %d 个外部资源源插件（支持主动搜源与被动 Feed 入池）", sourceCount),
 		})
 	} else {
 		checks = append(checks, HealthCheckItem{
 			Key:        "sources",
 			Label:      "资源获取通道",
 			Status:     "warn",
-			Detail:     "当前尚未接入网盘/PT 资源源（Phase 1 支持建单、缺口对账与手工候选演练；Phase 2/3 将接入 PanSou/TG/PT/HexPool）",
-			FixSection: "account",
+			Detail:     "尚未启用外部资源源插件（可在「资源源插件」标签页快速配置 PanSou / TG 公开频道 / HTTP 模板，或直接为订阅绑定固定分享链）",
+			FixSection: "sources",
 		})
 	}
 

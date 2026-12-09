@@ -6,4 +6,7 @@ use (
 	./drivers/openlist
 	./drivers/webdav
 	./pkg/vfsplugin
+	./sources/http
+	./sources/pansou
+	./sources/tg
 )
