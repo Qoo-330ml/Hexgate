@@ -33,6 +33,7 @@ import { EmptyState } from "@/components/ui/empty-state"
 import SlidePanel from "@/components/SlidePanel"
 import SourcePluginsPanel from "./subscriptions/SourcePluginsPanel"
 import CandidatesPanel from "./subscriptions/CandidatesPanel"
+import DownloadersPanel from "./subscriptions/DownloadersPanel"
 import type {
   CandidateEvalMatch,
   DiscoverCard,
@@ -94,7 +95,7 @@ export default function SubscriptionsPage() {
   const { toast } = useToast()
   const navigate = useNavigate()
 
-  const [activeTab, setActiveTab] = useState<"subs" | "sources" | "candidates">("subs")
+  const [activeTab, setActiveTab] = useState<"subs" | "sources" | "downloaders" | "candidates">("subs")
   const [health, setHealth] = useState<HealthReport | null>(null)
   const [healthExpanded, setHealthExpanded] = useState(false)
   const [subscriptions, setSubscriptions] = useState<SubscriptionSummary[]>([])
@@ -646,6 +647,8 @@ export default function SubscriptionsPage() {
                       onClick={() => {
                         if (chk.fix_section === "sources") {
                           setActiveTab("sources")
+                        } else if (chk.fix_section === "downloaders") {
+                          setActiveTab("downloaders")
                         } else {
                           navigate(chk.fix_section === "account" ? "/account" : "/config")
                         }
@@ -665,7 +668,8 @@ export default function SubscriptionsPage() {
       <div className="flex flex-wrap items-center gap-1.5 border-b border-border pb-2">
         {[
           { key: "subs" as const, label: `订阅列表 (${subscriptions.length})` },
-          { key: "sources" as const, label: "网盘资源源插件" },
+          { key: "sources" as const, label: "资源源插件（网盘 / PT）" },
+          { key: "downloaders" as const, label: "PT 下载器与硬链" },
           { key: "candidates" as const, label: "候选池与投喂" },
         ].map(tab => (
           <Button
@@ -682,6 +686,8 @@ export default function SubscriptionsPage() {
 
       {activeTab === "sources" ? (
         <SourcePluginsPanel onChanged={() => void loadBase()} />
+      ) : activeTab === "downloaders" ? (
+        <DownloadersPanel onChanged={() => void loadBase()} />
       ) : activeTab === "candidates" ? (
         <CandidatesPanel onDispatched={() => void loadBase()} />
       ) : (

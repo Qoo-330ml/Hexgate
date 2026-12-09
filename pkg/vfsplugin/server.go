@@ -564,6 +564,172 @@ func (s *Server) handleInstanceRoute(w http.ResponseWriter, r *http.Request) {
 			Checks:    []DiagnoseCheck{{Name: "connectivity", OK: true, Message: "ok"}},
 		})
 
+	case "downloader/status":
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			writeError(w, NewError(ErrCodeBadRequest, "method not allowed"))
+			return
+		}
+		if reporter, ok := inst.drv.(DownloaderStatusReporter); ok {
+			res, err := reporter.GetDownloaderStatus(r.Context())
+			if err != nil {
+				writeMappedError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, res)
+			return
+		}
+		if err := inst.drv.LoginCheck(r.Context()); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, &DownloaderStatusResponse{OK: true, Message: "ok"})
+
+	case "downloader/submit":
+		var req DownloaderSubmitRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		submitter, ok := inst.drv.(DownloaderSubmitter)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_submit capability not supported"))
+			return
+		}
+		res, err := submitter.SubmitDownload(r.Context(), req)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+
+	case "downloader/get":
+		var req DownloaderGetRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		querier, ok := inst.drv.(DownloaderQuerier)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_query capability not supported"))
+			return
+		}
+		task, err := querier.GetTorrent(r.Context(), req)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"task": task})
+
+	case "downloader/list":
+		var req DownloaderListRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		querier, ok := inst.drv.(DownloaderQuerier)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_query capability not supported"))
+			return
+		}
+		res, err := querier.ListTasks(r.Context(), req)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		if res == nil {
+			res = &DownloaderListResponse{}
+		}
+		writeJSON(w, http.StatusOK, res)
+
+	case "downloader/select-files":
+		var req DownloaderSelectFilesRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		selector, ok := inst.drv.(DownloaderFileSelector)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_file_select capability not supported"))
+			return
+		}
+		res, err := selector.SetFileSelection(r.Context(), req)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+
+	case "downloader/resume":
+		var req DownloaderHashRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		selector, ok := inst.drv.(DownloaderFileSelector)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_file_select capability not supported"))
+			return
+		}
+		if err := selector.ResumeTask(r.Context(), req); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "downloader/move":
+		var req DownloaderMoveRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		mover, ok := inst.drv.(DownloaderMover)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_move capability not supported"))
+			return
+		}
+		if err := mover.SetLocation(r.Context(), req); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "downloader/delete":
+		var req DownloaderDeleteRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		deleter, ok := inst.drv.(DownloaderDeleter)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_delete capability not supported"))
+			return
+		}
+		res, err := deleter.DeleteTasks(r.Context(), req)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+
+	case "downloader/limits":
+		limiter, ok := inst.drv.(DownloaderLimiter)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_limits capability not supported"))
+			return
+		}
+		if r.Method == http.MethodGet {
+			res, err := limiter.GetLimits(r.Context())
+			if err != nil {
+				writeMappedError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, res)
+			return
+		}
+		var req DownloaderLimits
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		res, err := limiter.SetLimits(r.Context(), req)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+
 	default:
 		if strings.HasPrefix(opPath, "actions/") {
 			rawAction := strings.TrimPrefix(opPath, "actions/")

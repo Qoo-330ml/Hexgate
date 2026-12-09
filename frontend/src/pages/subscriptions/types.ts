@@ -297,6 +297,8 @@ export type PluginInstance = {
   type: string
   enabled: boolean
   base_url?: string
+  username?: string
+  password?: string
   token?: string
   insecure_tls?: boolean
   extra?: Record<string, unknown>
@@ -349,5 +351,57 @@ export type ShareWatchReport = {
   checked_shares: number
   transferred_units: number
   relinked_shares: number
+  warnings?: string[]
+}
+
+export type DownloaderStatus = {
+  ok: boolean
+  version?: string
+  free_space_bytes?: number
+  default_save_path?: string
+  message?: string
+}
+
+export type DownloaderTask = {
+  info_hash: string
+  name: string
+  root_name?: string
+  state: string
+  progress: number
+  total_size: number
+  downloaded_bytes: number
+  download_speed: number
+  upload_speed: number
+  ratio: number
+  seeding_time_sec: number
+  save_path: string
+  category?: string
+  tags?: string[]
+  error_message?: string
+}
+
+export type DownloaderTaskEntry = {
+  downloader_id: string
+  downloader_name: string
+  task: DownloaderTask
+}
+
+export type LandingCheckResult = {
+  downloader_id: string
+  remote_prefix: string
+  local_prefix: string
+  readable: boolean
+  same_device: boolean
+  staging_dir: string
+  message?: string
+}
+
+export type PTPollReport = {
+  checked_attempts: number
+  trial_started: number
+  trial_promoted: number
+  staged_uploaded: number
+  seed_cleaned: number
+  landing_braked: number
   warnings?: string[]
 }

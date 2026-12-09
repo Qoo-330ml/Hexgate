@@ -15,6 +15,7 @@ type fakeSourceCatalog struct {
 	sources []SourceInstanceDescriptor
 	search  func(ctx context.Context, instanceID string, req vfsplugin.SourceSearchRequest) (*vfsplugin.SourceItemsResponse, error)
 	feed    func(ctx context.Context, instanceID string, req vfsplugin.SourceFeedRequest) (*vfsplugin.SourceItemsResponse, error)
+	payload func(ctx context.Context, instanceID string, req vfsplugin.SourcePayloadRequest) (*vfsplugin.SourcePayloadResponse, error)
 }
 
 func (f *fakeSourceCatalog) ListActiveSources() []SourceInstanceDescriptor { return f.sources }
@@ -30,6 +31,12 @@ func (f *fakeSourceCatalog) FetchSourceFeed(ctx context.Context, instanceID stri
 	}
 	return &vfsplugin.SourceItemsResponse{}, nil
 }
+func (f *fakeSourceCatalog) FetchSourcePayload(ctx context.Context, instanceID string, req vfsplugin.SourcePayloadRequest) (*vfsplugin.SourcePayloadResponse, error) {
+	if f.payload != nil {
+		return f.payload(ctx, instanceID, req)
+	}
+	return nil, ErrDeliveryUnsup
+}
 
 type fakeDeliveryBackend struct {
 	provider        string
@@ -38,6 +45,9 @@ type fakeDeliveryBackend struct {
 	transferReqs    []ShareTransferRequest
 	offlineReqs     []CloudOfflineRequest
 	offlineStatus   CloudOfflineStatus
+	stageReqs       []StageUploadRequest
+	stageErr        error
+	onStageUpload   func(req StageUploadRequest)
 }
 
 func (f *fakeDeliveryBackend) StorageProvider(string) string    { return f.provider }
@@ -65,6 +75,20 @@ func (f *fakeDeliveryBackend) SubmitCloudOffline(_ context.Context, req CloudOff
 }
 func (f *fakeDeliveryBackend) CheckCloudOffline(_ context.Context, _, _, _ string) (CloudOfflineStatus, error) {
 	return f.offlineStatus, nil
+}
+func (f *fakeDeliveryBackend) UploadStagedDir(_ context.Context, req StageUploadRequest) (*StageUploadOutcome, error) {
+	f.stageReqs = append(f.stageReqs, req)
+	if f.onStageUpload != nil {
+		f.onStageUpload(req)
+	}
+	if f.stageErr != nil {
+		return nil, f.stageErr
+	}
+	return &StageUploadOutcome{
+		UploadedFiles: len(req.Files),
+		RemotePath:    "/云整理入库",
+		PipelineJobID: 202,
+	}, nil
 }
 
 func TestPhase2PassiveIngestCloudShareDelivery(t *testing.T) {

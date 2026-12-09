@@ -111,6 +111,9 @@ func (m *Manager) DeleteManagedInstance(ctx context.Context, pluginType, instanc
 	if m.sources != nil {
 		delete(m.sources, key)
 	}
+	if m.downloaders != nil {
+		delete(m.downloaders, key)
+	}
 	client := m.runningClientLocked(normType)
 	m.mu.Unlock()
 
@@ -176,6 +179,15 @@ func (m *Manager) ReconcileInstances(ctx context.Context, instances []vfsplugin.
 			delete(m.sources, key)
 		}
 	}
+	for key, reg := range m.downloaders {
+		if _, keep := desiredEnabled[key]; !keep {
+			toRemove = append(toRemove, removal{
+				pluginType: reg.pluginType,
+				instanceID: reg.instanceID,
+			})
+			delete(m.downloaders, key)
+		}
+	}
 	m.mu.Unlock()
 
 	for _, rem := range toRemove {
@@ -223,6 +235,22 @@ func (m *Manager) ReconcileInstances(ctx context.Context, instances []vfsplugin.
 			}
 			continue
 		}
+		if isDownloaderPluginType(inst.Type) {
+			dl, err := m.AcquireDownloaderClient(inst, pol)
+			if err != nil {
+				continue
+			}
+			if cli := m.runningClient(inst.Type); cli != nil {
+				upCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				if err := cli.UpsertInstance(upCtx, inst); err == nil {
+					if h, hErr := cli.Health(upCtx); hErr == nil && h != nil {
+						dl.markSynced(h.BootID, cli.SocketPath())
+					}
+				}
+				cancel()
+			}
+			continue
+		}
 		drv, err := m.AcquireDriver(inst, pol)
 		if err != nil {
 			continue
@@ -253,6 +281,7 @@ func (m *Manager) CloseAllDrivers() {
 	}
 	m.drivers = make(map[string]*registeredDriver)
 	m.sources = make(map[string]*registeredSource)
+	m.downloaders = make(map[string]*registeredDownloader)
 	m.mu.Unlock()
 
 	for _, drv := range drivers {
@@ -263,6 +292,15 @@ func (m *Manager) CloseAllDrivers() {
 func isSourcePluginType(pluginType string) bool {
 	switch NormalizePluginType(pluginType) {
 	case "pansou", "tg", "http", "torznab", "pt":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDownloaderPluginType(pluginType string) bool {
+	switch NormalizePluginType(pluginType) {
+	case "qbittorrent", "transmission":
 		return true
 	default:
 		return false

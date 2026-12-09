@@ -7,12 +7,13 @@ import (
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
-// Sentinel errors returned by DeliveryBackend so L1/L2/L3 routing reacts deterministically.
+// Sentinel errors returned by DeliveryBackend so L1/L2/L3/L4 routing reacts deterministically.
 var (
-	ErrShareExpired   = errors.New("share_expired")
-	ErrShareBanned    = errors.New("share_banned")
-	ErrQuotaExceeded  = errors.New("quota_exceeded")
-	ErrDeliveryUnsup  = errors.New("delivery_unsupported")
+	ErrShareExpired  = errors.New("share_expired")
+	ErrShareBanned   = errors.New("share_banned")
+	ErrQuotaExceeded = errors.New("quota_exceeded")
+	ErrDeliveryUnsup = errors.New("delivery_unsupported")
+	ErrLandingBrake  = errors.New("landing_brake_active")
 )
 
 // SourceInstanceDescriptor describes an active configured external source plugin instance.
@@ -28,6 +29,30 @@ type SourceCatalog interface {
 	ListActiveSources() []SourceInstanceDescriptor
 	SearchSource(ctx context.Context, instanceID string, req vfsplugin.SourceSearchRequest) (*vfsplugin.SourceItemsResponse, error)
 	FetchSourceFeed(ctx context.Context, instanceID string, req vfsplugin.SourceFeedRequest) (*vfsplugin.SourceItemsResponse, error)
+	FetchSourcePayload(ctx context.Context, instanceID string, req vfsplugin.SourcePayloadRequest) (*vfsplugin.SourcePayloadResponse, error)
+}
+
+// DownloaderInstanceDescriptor describes an active configured external downloader plugin instance.
+type DownloaderInstanceDescriptor struct {
+	ID           string
+	Name         string
+	PluginType   string
+	Capabilities []vfsplugin.Capability
+}
+
+// DownloaderCatalog abstracts access to external UDS downloader plugins (qBittorrent, Transmission).
+type DownloaderCatalog interface {
+	ListActiveDownloaders() []DownloaderInstanceDescriptor
+	GetStatus(ctx context.Context, downloaderID string) (*vfsplugin.DownloaderStatusResponse, error)
+	Submit(ctx context.Context, downloaderID string, req vfsplugin.DownloaderSubmitRequest) (*vfsplugin.DownloaderSubmitResponse, error)
+	GetTorrent(ctx context.Context, downloaderID string, req vfsplugin.DownloaderGetRequest) (*vfsplugin.DownloaderTask, error)
+	ListTasks(ctx context.Context, downloaderID string, req vfsplugin.DownloaderListRequest) (*vfsplugin.DownloaderListResponse, error)
+	SetFileSelection(ctx context.Context, downloaderID string, req vfsplugin.DownloaderSelectFilesRequest) (*vfsplugin.DownloaderSelectFilesResponse, error)
+	Resume(ctx context.Context, downloaderID, infoHash string) error
+	SetLocation(ctx context.Context, downloaderID, infoHash, savePath string) error
+	DeleteTasks(ctx context.Context, downloaderID string, req vfsplugin.DownloaderDeleteRequest) (*vfsplugin.DownloaderDeleteResponse, error)
+	GetLimits(ctx context.Context, downloaderID string) (*vfsplugin.DownloaderLimits, error)
+	SetLimits(ctx context.Context, downloaderID string, req vfsplugin.DownloaderLimits) (*vfsplugin.DownloaderLimits, error)
 }
 
 // ShareFileEntry represents one file inside a cloud share directory returned by share_list.
@@ -91,7 +116,24 @@ type CloudOfflineStatus struct {
 	Message string
 }
 
-// DeliveryBackend abstracts concrete cloud storage delivery actions (L1/L2/L3) so subscription
+// StageUploadRequest requests uploading a locally staged hardlink directory into cloud storage
+// and chaining Hexgate's organizer + Cloud STRM pipeline.
+type StageUploadRequest struct {
+	StorageID     string
+	LocalStageDir string
+	RemoteDir     string
+	Files         []string // relative or absolute file paths inside LocalStageDir
+	PipelineHint  MediaPipelineHint
+}
+
+// StageUploadOutcome summarizes a completed L4 staged upload into cloud storage.
+type StageUploadOutcome struct {
+	UploadedFiles int
+	RemotePath    string
+	PipelineJobID uint
+}
+
+// DeliveryBackend abstracts concrete cloud storage delivery actions (L1/L2/L3/L4 upload) so subscription
 // scheduling stays decoupled from concrete driver SDKs and easily testable with fakes.
 type DeliveryBackend interface {
 	StorageProvider(storageID string) string
@@ -101,4 +143,5 @@ type DeliveryBackend interface {
 	TransferShare(ctx context.Context, req ShareTransferRequest) (*ShareTransferOutcome, error)
 	SubmitCloudOffline(ctx context.Context, req CloudOfflineRequest) (taskID string, err error)
 	CheckCloudOffline(ctx context.Context, storageID, taskID, rawURL string) (CloudOfflineStatus, error)
+	UploadStagedDir(ctx context.Context, req StageUploadRequest) (*StageUploadOutcome, error)
 }

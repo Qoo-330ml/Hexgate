@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -90,6 +92,149 @@ func (c *serverSourceCatalog) FetchSourceFeed(ctx context.Context, instanceID st
 		return nil, err
 	}
 	return cli.FetchFeed(ctx, req)
+}
+
+func (c *serverSourceCatalog) FetchSourcePayload(ctx context.Context, instanceID string, req vfsplugin.SourcePayloadRequest) (*vfsplugin.SourcePayloadResponse, error) {
+	cli, err := c.acquireSource(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	return cli.FetchSourcePayload(ctx, req)
+}
+
+// serverDownloaderCatalog bridges internal/subscription to host-managed external UDS downloader plugins.
+type serverDownloaderCatalog struct {
+	cfg *gcfg.Config
+}
+
+func (d *serverDownloaderCatalog) ListActiveDownloaders() []subscription.DownloaderInstanceDescriptor {
+	if d.cfg == nil {
+		return nil
+	}
+	active := d.cfg.ActivePluginInstancesByCategory("downloader")
+	if len(active) == 0 {
+		return nil
+	}
+	manifests := map[string]vfsplugin.Manifest{}
+	for _, m := range pluginhost.Default().ListLoadedManifests() {
+		manifests[pluginhost.NormalizePluginType(m.ID)] = m
+	}
+	out := make([]subscription.DownloaderInstanceDescriptor, 0, len(active))
+	for _, inst := range active {
+		normType := pluginhost.NormalizePluginType(inst.Type)
+		var caps []vfsplugin.Capability
+		if m, ok := manifests[normType]; ok {
+			caps = m.Capabilities
+		}
+		out = append(out, subscription.DownloaderInstanceDescriptor{
+			ID:           inst.ID,
+			Name:         inst.Name,
+			PluginType:   normType,
+			Capabilities: caps,
+		})
+	}
+	return out
+}
+
+func (d *serverDownloaderCatalog) acquireDownloader(downloaderID string) (*pluginhost.RemoteDownloaderClient, error) {
+	if d.cfg == nil {
+		return nil, fmt.Errorf("配置未加载")
+	}
+	inst := d.cfg.FindPluginInstanceAny(downloaderID)
+	if inst == nil || !inst.Enabled || inst.NormalizedCategory() != "downloader" {
+		return nil, fmt.Errorf("未找到启用的下载器插件实例: %s", downloaderID)
+	}
+	pol := pluginhost.HostPolicy{
+		APIQPS:        inst.HostPolicy.QPS,
+		MaxConcurrent: inst.HostPolicy.MaxConcurrent,
+	}
+	if pol.APIQPS == 0 {
+		pol.APIQPS = 5
+	}
+	if pol.MaxConcurrent == 0 {
+		pol.MaxConcurrent = 4
+	}
+	return pluginhost.Default().AcquireDownloaderClient(toPluginRPCConfig(*inst), pol)
+}
+
+func (d *serverDownloaderCatalog) GetStatus(ctx context.Context, downloaderID string) (*vfsplugin.DownloaderStatusResponse, error) {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return nil, err
+	}
+	return cli.GetStatus(ctx)
+}
+
+func (d *serverDownloaderCatalog) Submit(ctx context.Context, downloaderID string, req vfsplugin.DownloaderSubmitRequest) (*vfsplugin.DownloaderSubmitResponse, error) {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return nil, err
+	}
+	return cli.Submit(ctx, req)
+}
+
+func (d *serverDownloaderCatalog) GetTorrent(ctx context.Context, downloaderID string, req vfsplugin.DownloaderGetRequest) (*vfsplugin.DownloaderTask, error) {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return nil, err
+	}
+	return cli.GetTorrent(ctx, req)
+}
+
+func (d *serverDownloaderCatalog) ListTasks(ctx context.Context, downloaderID string, req vfsplugin.DownloaderListRequest) (*vfsplugin.DownloaderListResponse, error) {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return nil, err
+	}
+	return cli.ListTasks(ctx, req)
+}
+
+func (d *serverDownloaderCatalog) SetFileSelection(ctx context.Context, downloaderID string, req vfsplugin.DownloaderSelectFilesRequest) (*vfsplugin.DownloaderSelectFilesResponse, error) {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return nil, err
+	}
+	return cli.SetFileSelection(ctx, req)
+}
+
+func (d *serverDownloaderCatalog) Resume(ctx context.Context, downloaderID, infoHash string) error {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return err
+	}
+	return cli.Resume(ctx, infoHash)
+}
+
+func (d *serverDownloaderCatalog) SetLocation(ctx context.Context, downloaderID, infoHash, savePath string) error {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return err
+	}
+	return cli.SetLocation(ctx, infoHash, savePath)
+}
+
+func (d *serverDownloaderCatalog) DeleteTasks(ctx context.Context, downloaderID string, req vfsplugin.DownloaderDeleteRequest) (*vfsplugin.DownloaderDeleteResponse, error) {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return nil, err
+	}
+	return cli.DeleteTasks(ctx, req)
+}
+
+func (d *serverDownloaderCatalog) GetLimits(ctx context.Context, downloaderID string) (*vfsplugin.DownloaderLimits, error) {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return nil, err
+	}
+	return cli.GetLimits(ctx)
+}
+
+func (d *serverDownloaderCatalog) SetLimits(ctx context.Context, downloaderID string, req vfsplugin.DownloaderLimits) (*vfsplugin.DownloaderLimits, error) {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return nil, err
+	}
+	return cli.SetLimits(ctx, req)
 }
 
 // serverDeliveryBackend bridges L1/L2/L3 subscription delivery to Hexgate's VFS storage plugins
@@ -416,6 +561,186 @@ func (b *serverDeliveryBackend) CheckCloudOffline(ctx context.Context, storageID
 	return subscription.CloudOfflineStatus{State: "pending"}, nil
 }
 
+// UploadStagedDir uploads hardlinked local PT media files to any configured cloud storage plugin
+// (115 rapid/direct upload, OpenList, or WebDAV) and triggers locked-identity Cloud STRM pipeline.
+func (b *serverDeliveryBackend) UploadStagedDir(ctx context.Context, req subscription.StageUploadRequest) (*subscription.StageUploadOutcome, error) {
+	if b.cfg == nil {
+		return nil, fmt.Errorf("配置未加载")
+	}
+	drv, driverName, err := b.resolveStorageDriver(req.StorageID)
+	if err != nil {
+		return nil, err
+	}
+
+	remoteDir := strings.TrimSpace(req.RemoteDir)
+	taskIndex := -1
+	var task gcfg.OrganizerTask
+	if req.PipelineHint.OrganizerTaskIndex != nil && *req.PipelineHint.OrganizerTaskIndex >= 0 && *req.PipelineHint.OrganizerTaskIndex < len(b.cfg.Organizer.Tasks) {
+		taskIndex = *req.PipelineHint.OrganizerTaskIndex
+		task = b.cfg.Organizer.Tasks[taskIndex]
+		if remoteDir == "" {
+			remoteDir = strings.TrimSpace(task.SourcePath)
+		}
+	}
+	if remoteDir == "" {
+		remoteDir = strings.TrimSpace(b.cfg.Organizer.ShareTransfer.SavePath)
+	}
+	if taskIndex < 0 && remoteDir != "" {
+		if idx, matched, findErr := findOrganizerTaskBySourcePath(b.cfg, remoteDir); findErr == nil {
+			taskIndex = idx
+			task = matched
+		}
+	}
+	if remoteDir == "" {
+		remoteDir = "/待整理"
+	}
+
+	targetDirRef := remoteDir
+	if vfsDrv, ok := drv.(vfs.Driver); ok {
+		if entry, statErr := ensureRemoteDirPath(ctx, vfsDrv, remoteDir); statErr == nil && entry != nil {
+			if entry.ID != "" {
+				targetDirRef = entry.ID
+			} else if entry.Path != "" {
+				targetDirRef = entry.Path
+			}
+		}
+	}
+
+	uploaded := 0
+	var topLevel []string
+	for _, localFile := range req.Files {
+		info, statErr := os.Stat(localFile)
+		if statErr != nil || info.IsDir() {
+			continue
+		}
+		fileName := filepath.Base(localFile)
+
+		// Prefer plugin rapid/local upload action when supported (e.g. 115 rapid upload).
+		if longExec, ok := drv.(interface {
+			ExecuteActionLong(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error)
+		}); ok {
+			if _, actErr := longExec.ExecuteActionLong(ctx, "upload_local", map[string]any{
+				"dir_id":     targetDirRef,
+				"local_path": localFile,
+				"file_name":  fileName,
+			}); actErr == nil {
+				uploaded++
+				topLevel = append(topLevel, fileName)
+				continue
+			}
+		}
+
+		// Standard streaming upload via VFS Uploader (OpenList / WebDAV / generic storage plugins).
+		uploader, ok := drv.(vfs.Uploader)
+		if !ok {
+			return nil, fmt.Errorf("目标存储 %s 不支持文件上传", req.StorageID)
+		}
+		f, openErr := os.Open(localFile)
+		if openErr != nil {
+			return nil, fmt.Errorf("打开暂存文件失败(%s): %w", localFile, openErr)
+		}
+		upErr := uploader.UploadReader(ctx, targetDirRef, fileName, info.Size(), f)
+		_ = f.Close()
+		if upErr != nil {
+			return nil, fmt.Errorf("上传文件到云盘失败(%s): %w", fileName, upErr)
+		}
+		uploaded++
+		topLevel = append(topLevel, fileName)
+	}
+	if uploaded == 0 {
+		return nil, fmt.Errorf("未上传任何暂存媒体文件")
+	}
+
+	outcome := &subscription.StageUploadOutcome{
+		UploadedFiles: uploaded,
+		RemotePath:    remoteDir,
+	}
+
+	// Chain locked-identity MediaPipelineJob -> Organizer -> Cloud STRM.
+	if store != nil && taskIndex >= 0 && task.Enabled {
+		strmTasks := req.PipelineHint.StrmTaskIndexes
+		if len(strmTasks) == 0 {
+			strmTasks = b.resolvePlaybackStrmTasks(task, req.PipelineHint.PlaybackStorageID, driverName)
+		}
+		autoOrganize := b.cfg.Organizer.ShareTransfer.AutoOrganize
+		autoSTRM := b.cfg.Organizer.ShareTransfer.AutoGenerateStrm || len(strmTasks) > 0
+		pipeReq := shareTransferRequest{
+			SavePath:       remoteDir,
+			TMDBID:         req.PipelineHint.TMDBID,
+			MediaType:      req.PipelineHint.MediaType,
+			CanonicalTitle: req.PipelineHint.CanonicalTitle,
+			OriginalTitle:  req.PipelineHint.OriginalTitle,
+			Year:           req.PipelineHint.Year,
+			SeasonNumber:   req.PipelineHint.SeasonNumber,
+			Origin:         "subscription_pt",
+		}
+		if pipeJob, pErr := buildMediaPipelineJob(pipeReq, taskIndex, strmTasks, autoOrganize, autoSTRM); pErr == nil {
+			if cErr := store.CreateMediaPipelineJob(pipeJob); cErr == nil {
+				outcome.PipelineJobID = pipeJob.ID
+				snapID := recordPendingShareTransferTopLevel(taskIndex, remoteDir, "pt-upload", "", pipeJob.ID, topLevel)
+				if mErr := markMediaPipelineTransferred(pipeJob.ID, snapID, autoOrganize, autoSTRM); mErr == nil {
+					if (autoOrganize && snapID > 0) || autoSTRM {
+						enqueuePostShareTransferFlow(postShareTransferJob{
+							PipelineJobID:    pipeJob.ID,
+							TaskIndex:        taskIndex,
+							Task:             task,
+							StrmTasks:        strmTasks,
+							AutoOrganize:     autoOrganize && snapID > 0,
+							AutoGenerateStrm: autoSTRM,
+							TMDBID:           req.PipelineHint.TMDBID,
+							MediaType:        req.PipelineHint.MediaType,
+							SeasonNumber:     req.PipelineHint.SeasonNumber,
+							SnapshotID:       snapID,
+						})
+					}
+				}
+			}
+		}
+	}
+
+	return outcome, nil
+}
+
+func ensureRemoteDirPath(ctx context.Context, drv vfs.Driver, cleanPath string) (*vfs.Entry, error) {
+	cleanPath = "/" + strings.Trim(strings.TrimSpace(cleanPath), "/")
+	if entry, err := drv.StatByPath(ctx, cleanPath); err == nil && entry != nil {
+		return entry, nil
+	}
+	parts := strings.Split(strings.Trim(cleanPath, "/"), "/")
+	curRef := "/"
+	if root, err := drv.StatByPath(ctx, "/"); err == nil && root != nil && root.ID != "" {
+		curRef = root.ID
+	}
+	var last *vfs.Entry
+	curPath := ""
+	for _, seg := range parts {
+		if seg == "" {
+			continue
+		}
+		curPath += "/" + seg
+		if existing, err := drv.StatByPath(ctx, curPath); err == nil && existing != nil {
+			last = existing
+			if existing.ID != "" {
+				curRef = existing.ID
+			} else {
+				curRef = curPath
+			}
+			continue
+		}
+		created, err := drv.MakeDir(ctx, curRef, seg)
+		if err != nil {
+			return nil, err
+		}
+		last = created
+		if created != nil && created.ID != "" {
+			curRef = created.ID
+		} else {
+			curRef = curPath
+		}
+	}
+	return last, nil
+}
+
 // ---- Background Subscription Scheduler ----
 
 type subscriptionWorker struct {
@@ -493,6 +818,10 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 			if now.Sub(lastOfflineChk) >= 2*time.Minute {
 				lastOfflineChk = now
 				_, _, _ = svc.PollCloudOfflineAttempts(ctx)
+			}
+			if ptRep, ptErr := svc.PollPTAttempts(ctx); ptErr == nil && ptRep != nil && (ptRep.StagedUploaded > 0 || ptRep.TrialPromoted > 0 || ptRep.LandingBraked > 0) {
+				store.LogSystem("info", "subscription", fmt.Sprintf("PT 队列巡检：入云 %d、试用晋升 %d、落点刹车 %d、保种清理 %d",
+					ptRep.StagedUploaded, ptRep.TrialPromoted, ptRep.LandingBraked, ptRep.SeedCleaned))
 			}
 			if now.Sub(lastFeedPoll) >= feedEvery {
 				lastFeedPoll = now

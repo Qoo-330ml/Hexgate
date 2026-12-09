@@ -21,12 +21,13 @@ type ConfigProvider func() *gcfg.Config
 // Service orchestrates media convergence, gap reconciliation, rule sets, smart memory,
 // candidate ingestion, active/passive scheduling, and Cloud-First delivery.
 type Service struct {
-	store     *database.Store
-	meta      MetadataProvider
-	cfgGetter ConfigProvider
-	sources   SourceCatalog
-	delivery  DeliveryBackend
-	nowFn     func() time.Time
+	store       *database.Store
+	meta        MetadataProvider
+	cfgGetter   ConfigProvider
+	sources     SourceCatalog
+	downloaders DownloaderCatalog
+	delivery    DeliveryBackend
+	nowFn       func() time.Time
 }
 
 func NewService(store *database.Store, meta MetadataProvider, cfgGetter ConfigProvider) *Service {
@@ -44,6 +45,10 @@ func (s *Service) SetSourceCatalog(catalog SourceCatalog) {
 
 func (s *Service) SetDeliveryBackend(backend DeliveryBackend) {
 	s.delivery = backend
+}
+
+func (s *Service) SetDownloaderCatalog(catalog DownloaderCatalog) {
+	s.downloaders = catalog
 }
 
 func (s *Service) SetNowFunc(fn func() time.Time) {
@@ -917,22 +922,62 @@ func (s *Service) PipelineHealth() HealthReport {
 		})
 	}
 
-	// 5. Active landing brake notices check.
-	if notices, err := s.store.Subscriptions.ListActiveNotices(s.store.DB, "downloader.landing:"); err == nil && len(notices) > 0 {
+	// 5. Downloader, path mappings, st_dev hardlink & active landing brake notices check.
+	if s.downloaders != nil {
+		downloaderCount = len(s.downloaders.ListActiveDownloaders())
+	}
+	if notices, err := s.store.Subscriptions.ListActiveNotices(s.store.DB, "downloader.landing"); err == nil && len(notices) > 0 {
 		checks = append(checks, HealthCheckItem{
 			Key:        "landing_brake",
 			Label:      "下载落点刹车",
 			Status:     "error",
-			Detail:     fmt.Sprintf("存在 %d 条活跃的目录级落点异常，自动换源已刹车保护", len(notices)),
-			FixSection: "account",
+			Detail:     fmt.Sprintf("存在 %d 条活跃的目录级落点异常，自动换源已刹车保护（修复挂载后自动消警）", len(notices)),
+			FixSection: "downloaders",
 		})
 	} else if downloaderCount > 0 {
-		checks = append(checks, HealthCheckItem{
-			Key:    "downloader",
-			Label:  "PT 兜底下载器",
-			Status: "ok",
-			Detail: fmt.Sprintf("已启用 %d 个下载器插件实例，落点状态正常", downloaderCount),
-		})
+		landingChecks := s.CheckDownloaderLandingHealth()
+		unreadable := 0
+		crossDev := 0
+		for _, lc := range landingChecks {
+			if !lc.Readable {
+				unreadable++
+			} else if !lc.SameDevice {
+				crossDev++
+			}
+		}
+		switch {
+		case unreadable > 0:
+			checks = append(checks, HealthCheckItem{
+				Key:        "downloader",
+				Label:      "PT 下载器与硬链落点",
+				Status:     "error",
+				Detail:     fmt.Sprintf("已启用 %d 个下载器，但存在 %d 条宿主机路径映射不可读，将触发落点刹车", downloaderCount, unreadable),
+				FixSection: "downloaders",
+			})
+		case crossDev > 0:
+			checks = append(checks, HealthCheckItem{
+				Key:        "downloader",
+				Label:      "PT 下载器与硬链落点",
+				Status:     "warn",
+				Detail:     fmt.Sprintf("已启用 %d 个下载器，但 %d 条映射与暂存区跨盘（将退化为复制，建议同盘部署 staging_dir）", downloaderCount, crossDev),
+				FixSection: "downloaders",
+			})
+		case len(landingChecks) == 0:
+			checks = append(checks, HealthCheckItem{
+				Key:        "downloader",
+				Label:      "PT 下载器与硬链落点",
+				Status:     "warn",
+				Detail:     fmt.Sprintf("已启用 %d 个下载器，建议配置 downloader_path_mappings 与同盘 staging_dir 开启零拷贝硬链入云", downloaderCount),
+				FixSection: "downloaders",
+			})
+		default:
+			checks = append(checks, HealthCheckItem{
+				Key:    "downloader",
+				Label:  "PT 下载器与硬链落点",
+				Status: "ok",
+				Detail: fmt.Sprintf("已启用 %d 个下载器，%d 条路径映射可读且与暂存区同盘（零拷贝硬链保种就绪）", downloaderCount, len(landingChecks)),
+			})
+		}
 	}
 
 	worst := "ok"

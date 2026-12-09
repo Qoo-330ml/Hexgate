@@ -1,11 +1,11 @@
-.PHONY: build-frontend build-go build-core build-drivers build-sources package-release verify-core-deps test-all generate-caddyfile start-caddy start-server start stop clean help
+.PHONY: build-frontend build-go build-core build-drivers build-sources build-downloaders package-release verify-core-deps test-all generate-caddyfile start-caddy start-server start stop clean help
 
 # 启用并行编译（4线程）
 MAKEFLAGS += -j8
 
 # 项目根目录
 PROJECT_ROOT := $(shell pwd)
-GO_SOURCES := $(shell find $(PROJECT_ROOT)/cmd $(PROJECT_ROOT)/internal $(PROJECT_ROOT)/plugins $(PROJECT_ROOT)/pkg $(PROJECT_ROOT)/drivers $(PROJECT_ROOT)/sources -name '*.go' 2>/dev/null)
+GO_SOURCES := $(shell find $(PROJECT_ROOT)/cmd $(PROJECT_ROOT)/internal $(PROJECT_ROOT)/plugins $(PROJECT_ROOT)/pkg $(PROJECT_ROOT)/drivers $(PROJECT_ROOT)/sources $(PROJECT_ROOT)/downloaders -name '*.go' 2>/dev/null)
 GO ?= $(shell if command -v go >/dev/null 2>&1; then command -v go; elif [ -x /opt/homebrew/bin/go ]; then echo /opt/homebrew/bin/go; elif [ -x /usr/local/go/bin/go ]; then echo /usr/local/go/bin/go; elif [ -x /usr/local/bin/go ]; then echo /usr/local/bin/go; fi)
 
 # 二进制文件
@@ -13,12 +13,17 @@ CADDY_BIN := $(PROJECT_ROOT)/caddy
 SERVER_BIN := $(PROJECT_ROOT)/server
 DRIVER_DIR := $(PROJECT_ROOT)/plugins/drivers
 SOURCE_DIR := $(PROJECT_ROOT)/plugins/sources
+DOWNLOADER_DIR := $(PROJECT_ROOT)/plugins/downloaders
 WEBDAV_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-webdav
 OPENLIST_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-openlist
 P115_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-115
 PANSOU_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-pansou
 TG_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-tg
 HTTP_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-http
+TORZNAB_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-torznab
+PT_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-pt
+QB_DOWNLOADER_BIN := $(DOWNLOADER_DIR)/hexgate-downloader-qbittorrent
+TR_DOWNLOADER_BIN := $(DOWNLOADER_DIR)/hexgate-downloader-transmission
 
 # 配置文件
 CONFIG_FILE := $(PROJECT_ROOT)/data/config.yaml
@@ -91,7 +96,29 @@ $(HTTP_SOURCE_BIN): $(GO_SOURCES) sources/http/go.mod pkg/vfsplugin/go.mod | che
 	@mkdir -p $(SOURCE_DIR)
 	$(GO) build -C sources/http -ldflags="$(SERVER_LDFLAGS)" -o $(HTTP_SOURCE_BIN) .
 
-build-sources: $(PANSOU_SOURCE_BIN) $(TG_SOURCE_BIN) $(HTTP_SOURCE_BIN)
+$(TORZNAB_SOURCE_BIN): $(GO_SOURCES) sources/torznab/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译 Torznab / RSS 种子源插件 ==="
+	@mkdir -p $(SOURCE_DIR)
+	$(GO) build -C sources/torznab -ldflags="$(SERVER_LDFLAGS)" -o $(TORZNAB_SOURCE_BIN) .
+
+$(PT_SOURCE_BIN): $(GO_SOURCES) sources/pt/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译声明式 PT 站点引擎插件 ==="
+	@mkdir -p $(SOURCE_DIR)
+	$(GO) build -C sources/pt -ldflags="$(SERVER_LDFLAGS)" -o $(PT_SOURCE_BIN) .
+
+build-sources: $(PANSOU_SOURCE_BIN) $(TG_SOURCE_BIN) $(HTTP_SOURCE_BIN) $(TORZNAB_SOURCE_BIN) $(PT_SOURCE_BIN)
+
+$(QB_DOWNLOADER_BIN): $(GO_SOURCES) downloaders/qbittorrent/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译 qBittorrent 下载器插件 ==="
+	@mkdir -p $(DOWNLOADER_DIR)
+	$(GO) build -C downloaders/qbittorrent -ldflags="$(SERVER_LDFLAGS)" -o $(QB_DOWNLOADER_BIN) .
+
+$(TR_DOWNLOADER_BIN): $(GO_SOURCES) downloaders/transmission/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译 Transmission 下载器插件 ==="
+	@mkdir -p $(DOWNLOADER_DIR)
+	$(GO) build -C downloaders/transmission -ldflags="$(SERVER_LDFLAGS)" -o $(TR_DOWNLOADER_BIN) .
+
+build-downloaders: $(QB_DOWNLOADER_BIN) $(TR_DOWNLOADER_BIN)
 
 # 仅编译纯内核二进制（frontend + caddy + server，不包含任何网盘驱动）
 build-core: build-frontend $(CADDY_BIN) $(SERVER_BIN)
@@ -119,9 +146,13 @@ test-all: | check-go
 	GOWORK=off $(GO) test -C sources/pansou -count=1 ./...
 	GOWORK=off $(GO) test -C sources/tg -count=1 ./...
 	GOWORK=off $(GO) test -C sources/http -count=1 ./...
+	GOWORK=off $(GO) test -C sources/torznab -count=1 ./...
+	GOWORK=off $(GO) test -C sources/pt -count=1 ./...
+	GOWORK=off $(GO) test -C downloaders/qbittorrent -count=1 ./...
+	GOWORK=off $(GO) test -C downloaders/transmission -count=1 ./...
 
-# 打包纯内核包与可热插拔驱动/源插件发布包
-package-release: build-core build-drivers build-sources
+# 打包纯内核包与可热插拔驱动/源/下载器插件发布包
+package-release: build-core build-drivers build-sources build-downloaders
 	@echo "=== 生成多产物发布包 ==="
 	@os=$$($(GO) env GOOS); arch=$$($(GO) env GOARCH); \
 	out=$(PROJECT_ROOT)/dist; \
@@ -136,14 +167,17 @@ package-release: build-core build-drivers build-sources
 	for drv in webdav openlist 115; do \
 		tar -czf "$$out/hexgate-driver-$$drv-$$os-$$arch.tar.gz" -C "$(DRIVER_DIR)" "hexgate-driver-$$drv"; \
 	done; \
-	for src in pansou tg http; do \
+	for src in pansou tg http torznab pt; do \
 		tar -czf "$$out/hexgate-source-$$src-$$os-$$arch.tar.gz" -C "$(SOURCE_DIR)" "hexgate-source-$$src"; \
+	done; \
+	for dl in qbittorrent transmission; do \
+		tar -czf "$$out/hexgate-downloader-$$dl-$$os-$$arch.tar.gz" -C "$(DOWNLOADER_DIR)" "hexgate-downloader-$$dl"; \
 	done; \
 	rm -rf "$$stage"; \
 	ls -lh "$$out"
 
 # 编译所有 Go 二进制文件（并行执行）
-build-go: $(CADDY_BIN) $(SERVER_BIN) build-drivers build-sources
+build-go: $(CADDY_BIN) $(SERVER_BIN) build-drivers build-sources build-downloaders
 	@echo "=== Go 二进制文件与全部外部插件编译完成（并行） ==="
 
 # 兼容旧命令名

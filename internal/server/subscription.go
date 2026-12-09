@@ -34,6 +34,7 @@ func newSubscriptionServiceForRequest() (*subscription.Service, error) {
 	meta := subscription.NewDefaultMetadataProvider(tmdbClient, doubanClient)
 	svc := subscription.NewService(store, meta, func() *gcfg.Config { return cfg })
 	svc.SetSourceCatalog(&serverSourceCatalog{cfg: cfg})
+	svc.SetDownloaderCatalog(&serverDownloaderCatalog{cfg: cfg})
 	svc.SetDeliveryBackend(&serverDeliveryBackend{cfg: cfg})
 	return svc, nil
 }
@@ -523,6 +524,110 @@ func grabWantedNowHandler(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, rep)
+}
+
+func pollPTAttemptsNowHandler(c *gin.Context) {
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	rep, err := svc.PollPTAttempts(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, rep)
+}
+
+func listSubscriptionAttemptsHandler(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	if store == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "数据库未初始化"})
+		return
+	}
+	items, err := store.Subscriptions.ListAttemptsBySubscription(store.DB, id, 50)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"attempts": items})
+}
+
+func listDownloaderTasksHandler(c *gin.Context) {
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	cat := &serverDownloaderCatalog{cfg: cfg}
+	targetID := strings.TrimSpace(c.Query("downloader_id"))
+	category := strings.TrimSpace(c.Query("category"))
+
+	downloaders := cat.ListActiveDownloaders()
+	type downloaderTaskEntry struct {
+		DownloaderID   string                    `json:"downloader_id"`
+		DownloaderName string                    `json:"downloader_name"`
+		Task           vfsplugin.DownloaderTask  `json:"task"`
+	}
+	var all []downloaderTaskEntry
+	var warnings []string
+
+	for _, dl := range downloaders {
+		if targetID != "" && !strings.EqualFold(dl.ID, targetID) && !strings.EqualFold(dl.Name, targetID) {
+			continue
+		}
+		res, lErr := cat.ListTasks(c.Request.Context(), dl.ID, vfsplugin.DownloaderListRequest{Category: category})
+		if lErr != nil {
+			warnings = append(warnings, dl.Name+": "+lErr.Error())
+			continue
+		}
+		if res != nil {
+			for _, t := range res.Tasks {
+				all = append(all, downloaderTaskEntry{
+					DownloaderID:   dl.ID,
+					DownloaderName: dl.Name,
+					Task:           t,
+				})
+			}
+		}
+	}
+	if all == nil {
+		all = []downloaderTaskEntry{}
+	}
+	c.JSON(http.StatusOK, gin.H{"tasks": all, "warnings": warnings})
+}
+
+func getDownloaderStatusHandler(c *gin.Context) {
+	instanceID := strings.TrimSpace(c.Param("instance_id"))
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	cat := &serverDownloaderCatalog{cfg: cfg}
+	st, err := cat.GetStatus(c.Request.Context(), instanceID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, st)
+}
+
+func getDownloaderLandingHealthHandler(c *gin.Context) {
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	checks := svc.CheckDownloaderLandingHealth()
+	if checks == nil {
+		checks = []subscription.LandingCheckResult{}
+	}
+	c.JSON(http.StatusOK, gin.H{"checks": checks})
 }
 
 func parseUintParam(c *gin.Context, name string) (uint, bool) {

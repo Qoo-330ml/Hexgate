@@ -148,6 +148,7 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	subs.POST("/candidates/evaluate", evaluateSubscriptionCandidateHandler)
 	subs.POST("/candidates/ingest", ingestSubscriptionCandidatesHandler)
 	subs.POST("/poll-feeds", pollSubscriptionFeedsHandler)
+	subs.POST("/poll-pt", pollPTAttemptsNowHandler)
 	subs.GET("", listSubscriptionsHandler)
 	subs.POST("", createSubscriptionHandler)
 	subs.GET("/:id", getSubscriptionDetailHandler)
@@ -160,6 +161,12 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	subs.POST("/:id/share-watch-now", watchSubscriptionSharesNowHandler)
 	subs.POST("/:id/wanted/:wanted_id/grab-now", grabWantedNowHandler)
 	subs.GET("/:id/activities", listSubscriptionActivitiesHandler)
+	subs.GET("/:id/attempts", listSubscriptionAttemptsHandler)
+
+	downloaders := admin.Group("/downloaders")
+	downloaders.GET("/tasks", listDownloaderTasksHandler)
+	downloaders.GET("/landing-health", getDownloaderLandingHealthHandler)
+	downloaders.GET("/:instance_id/status", getDownloaderStatusHandler)
 
 	subRules := admin.Group("/subscription-rules")
 	subRules.GET("", listSubscriptionRuleSetsHandler)

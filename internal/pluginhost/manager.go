@@ -63,6 +63,7 @@ type Manager struct {
 	startLocks  map[string]*sync.Mutex
 	drivers     map[string]*registeredDriver
 	sources     map[string]*registeredSource
+	downloaders map[string]*registeredDownloader
 	buildMu     sync.Mutex
 }
 
@@ -169,6 +170,7 @@ func NewManager(opts Options) *Manager {
 		startLocks:  make(map[string]*sync.Mutex),
 		drivers:     make(map[string]*registeredDriver),
 		sources:     make(map[string]*registeredSource),
+		downloaders: make(map[string]*registeredDownloader),
 	}
 }
 
@@ -587,6 +589,14 @@ func (m *Manager) TestEphemeralInstance(ctx context.Context, cfg vfsplugin.Insta
 					return 0, mval, fmt.Errorf("%s", diag.Message)
 				}
 				return diag.SampleCount, mval, nil
+			}
+		}
+		return 0, mval, nil
+	}
+	if mval.NormalizedCategory() == vfsplugin.CategoryDownloader {
+		if status, sErr := client.GetDownloaderStatus(ctx, testCfg.ID); sErr == nil && status != nil {
+			if !status.OK {
+				return 0, mval, fmt.Errorf("%s", status.Message)
 			}
 		}
 		return 0, mval, nil

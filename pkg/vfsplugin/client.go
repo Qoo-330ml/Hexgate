@@ -469,3 +469,87 @@ func (c *Client) DiagnoseSource(ctx context.Context, instanceID string) (*Source
 	}
 	return &resp, nil
 }
+
+// GetDownloaderStatus queries version, connectivity, and free space of a downloader instance.
+func (c *Client) GetDownloaderStatus(ctx context.Context, instanceID string) (*DownloaderStatusResponse, error) {
+	var resp DownloaderStatusResponse
+	if err := c.doJSON(ctx, http.MethodGet, c.instanceEndpoint(instanceID, "downloader/status"), nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// SubmitDownload submits a torrent or magnet to a downloader instance.
+func (c *Client) SubmitDownload(ctx context.Context, instanceID string, req DownloaderSubmitRequest) (*DownloaderSubmitResponse, error) {
+	var resp DownloaderSubmitResponse
+	if err := c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/submit"), req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// GetDownloaderTorrent queries a single torrent task by info_hash (returns nil when absent).
+func (c *Client) GetDownloaderTorrent(ctx context.Context, instanceID string, req DownloaderGetRequest) (*DownloaderTask, error) {
+	var resp struct {
+		Task *DownloaderTask `json:"task"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/get"), req, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Task, nil
+}
+
+// ListDownloaderTasks lists tasks from a downloader instance.
+func (c *Client) ListDownloaderTasks(ctx context.Context, instanceID string, req DownloaderListRequest) (*DownloaderListResponse, error) {
+	var resp DownloaderListResponse
+	if err := c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/list"), req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// SetDownloaderFileSelection updates selected file indices for a torrent task.
+func (c *Client) SetDownloaderFileSelection(ctx context.Context, instanceID string, req DownloaderSelectFilesRequest) (*DownloaderSelectFilesResponse, error) {
+	var resp DownloaderSelectFilesResponse
+	if err := c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/select-files"), req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ResumeDownloaderTask resumes a paused torrent task.
+func (c *Client) ResumeDownloaderTask(ctx context.Context, instanceID, infoHash string) error {
+	return c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/resume"), DownloaderHashRequest{InfoHash: infoHash}, nil)
+}
+
+// MoveDownloaderTask moves a torrent task to a new save_path.
+func (c *Client) MoveDownloaderTask(ctx context.Context, instanceID, infoHash, savePath string) error {
+	return c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/move"), DownloaderMoveRequest{InfoHash: infoHash, SavePath: savePath}, nil)
+}
+
+// DeleteDownloaderTasks deletes one or more torrent tasks.
+func (c *Client) DeleteDownloaderTasks(ctx context.Context, instanceID string, req DownloaderDeleteRequest) (*DownloaderDeleteResponse, error) {
+	var resp DownloaderDeleteResponse
+	if err := c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/delete"), req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// GetDownloaderLimits reads global speed and queue limits from a downloader instance.
+func (c *Client) GetDownloaderLimits(ctx context.Context, instanceID string) (*DownloaderLimits, error) {
+	var resp DownloaderLimits
+	if err := c.doJSON(ctx, http.MethodGet, c.instanceEndpoint(instanceID, "downloader/limits"), nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// SetDownloaderLimits updates global speed and queue limits on a downloader instance.
+func (c *Client) SetDownloaderLimits(ctx context.Context, instanceID string, req DownloaderLimits) (*DownloaderLimits, error) {
+	var resp DownloaderLimits
+	if err := c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/limits"), req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}

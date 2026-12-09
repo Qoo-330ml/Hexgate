@@ -501,6 +501,51 @@ func (s *SubscriptionStore) ListActiveAttemptsByMethod(db *gorm.DB, deliveryMeth
 	return items, err
 }
 
+func (s *SubscriptionStore) ListAttemptsByStatuses(db *gorm.DB, deliveryMethod string, statuses []string) ([]SubscriptionAttempt, error) {
+	if len(statuses) == 0 {
+		return nil, nil
+	}
+	var items []SubscriptionAttempt
+	q := db.Where("status IN ?", statuses)
+	if deliveryMethod != "" {
+		q = q.Where("delivery_method = ?", deliveryMethod)
+	}
+	err := q.Order("created_at ASC").Find(&items).Error
+	return items, err
+}
+
+func (s *SubscriptionStore) FindOwnedPackAttempt(db *gorm.DB, subscriptionID uint, infoHash string) (*SubscriptionAttempt, error) {
+	hash := strings.ToLower(strings.TrimSpace(infoHash))
+	if hash == "" {
+		return nil, gorm.ErrRecordNotFound
+	}
+	var att SubscriptionAttempt
+	err := db.Where(
+		"subscription_id = ? AND delivery_method = ? AND owned_by_hexgate = ? AND LOWER(info_hash) = ? AND status IN ?",
+		subscriptionID,
+		"pt_upload",
+		true,
+		hash,
+		[]string{AttemptStatusActive, AttemptStatusCompleted, AttemptStatusImported, AttemptStatusRetained, AttemptStatusCleanupPending},
+	).Order("id DESC").First(&att).Error
+	if err != nil {
+		return nil, err
+	}
+	return &att, nil
+}
+
+func (s *SubscriptionStore) ResolveNoticeByDedupeKey(db *gorm.DB, dedupeKey string) error {
+	if strings.TrimSpace(dedupeKey) == "" {
+		return nil
+	}
+	return db.Model(&SubscriptionNotice{}).
+		Where("dedupe_key = ? AND status = ?", dedupeKey, NoticeStatusActive).
+		Updates(map[string]any{
+			"status":     NoticeStatusResolved,
+			"updated_at": time.Now().UTC(),
+		}).Error
+}
+
 func (s *SubscriptionStore) IsCandidateBlacklisted(db *gorm.DB, subscriptionID uint, fingerprint string) (bool, error) {
 	if fingerprint == "" {
 		return false, nil

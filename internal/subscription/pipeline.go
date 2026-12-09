@@ -917,7 +917,7 @@ func (s *Service) evaluateAndDispatchCandidates(
 			}
 		}
 
-		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID)
+		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, s.downloaders != nil && s.resolveDownloaderID(sub) != "")
 		if method == "" {
 			continue
 		}
@@ -1196,6 +1196,10 @@ func (s *Service) executeCloudDelivery(
 		})
 		return len(claimedIDs), nil
 
+	case "pt_upload":
+		n, _, ptErr := s.executePTDelivery(ctx, sub, media, storageID, sc, units, false, nil)
+		return n, ptErr
+
 	default:
 		return 0, ErrDeliveryUnsup
 	}
@@ -1420,6 +1424,7 @@ func resolveDeliveryMethodForCandidate(
 	storageProvider string,
 	delivery DeliveryBackend,
 	storageID string,
+	hasDownloader bool,
 ) (string, int) {
 	for rank, step := range order {
 		switch strings.ToLower(strings.TrimSpace(step)) {
@@ -1442,6 +1447,17 @@ func resolveDeliveryMethodForCandidate(
 				continue
 			}
 			return "cloud_offline", rank
+		case "pt_upload":
+			if !hasDownloader {
+				continue
+			}
+			if cand.SourceKind != "torrent" && cand.SourceKind != "magnet" {
+				continue
+			}
+			if strings.TrimSpace(cand.DownloadURL) == "" {
+				continue
+			}
+			return "pt_upload", rank
 		}
 	}
 	return "", 999
