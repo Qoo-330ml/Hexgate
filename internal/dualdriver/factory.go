@@ -38,9 +38,11 @@ func BuildPluginInstanceDriver(inst gcfg.PluginInstance) (vfs.Driver, error) {
 		InsecureTLS: inst.InsecureTLS,
 		Extra:       inst.Extra,
 	}, pluginhost.HostPolicy{
-		APIQPS:        inst.HostPolicy.QPS,
-		DownloadQPS:   inst.HostPolicy.DownloadQPS,
-		MaxConcurrent: inst.HostPolicy.MaxConcurrent,
+		APIQPS:         inst.HostPolicy.QPS,
+		DownloadQPS:    inst.HostPolicy.DownloadQPS,
+		MaxConcurrent:  inst.HostPolicy.MaxConcurrent,
+		MinIntervalSec: inst.HostPolicy.MinIntervalSec,
+		JitterRatio:    inst.HostPolicy.JitterRatio,
 	})
 }
 

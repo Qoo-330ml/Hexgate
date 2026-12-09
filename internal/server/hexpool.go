@@ -388,7 +388,9 @@ func toggleHexPoolPublishedHandler(c *gin.Context) {
 		return
 	}
 	if !req.Enabled {
-		_, _ = getHexPoolManager().GatewayClient().BatchDelete(c.Request.Context(), []string{item.SHA1})
+		if !store.HexPool.HasEnabledSHA1(store.DB, item.SHA1) {
+			_, _ = getHexPoolManager().GatewayClient().BatchDelete(c.Request.Context(), []string{item.SHA1})
+		}
 	} else {
 		_, _ = getHexPoolManager().GatewayClient().BatchUpsert(c.Request.Context(), []hexpoolproto.ResourceMetadata{{
 			SHA1:       item.SHA1,
@@ -420,7 +422,9 @@ func deleteHexPoolPublishedHandler(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return
 	}
-	_, _ = getHexPoolManager().GatewayClient().BatchDelete(c.Request.Context(), []string{item.SHA1})
+	if !store.HexPool.HasEnabledSHA1(store.DB, item.SHA1) {
+		_, _ = getHexPoolManager().GatewayClient().BatchDelete(c.Request.Context(), []string{item.SHA1})
+	}
 	c.JSON(http.StatusOK, gin.H{"deleted": true, "sha1": item.SHA1})
 }
 

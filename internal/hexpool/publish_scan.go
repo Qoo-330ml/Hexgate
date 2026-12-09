@@ -82,6 +82,7 @@ func inferVideoMetaFromPath(filePath, fileName string) inferredVideoMeta {
 		MediaType: "movie",
 	}
 
+	episodeOnly := false
 	if m := reSeasonEpisode.FindStringSubmatch(base); len(m) == 3 {
 		meta.MediaType = "tv"
 		meta.Season, _ = strconv.Atoi(m[1])
@@ -90,10 +91,10 @@ func inferVideoMetaFromPath(filePath, fileName string) inferredVideoMeta {
 		meta.MediaType = "tv"
 		epStr := firstNonEmpty(m[1], m[2])
 		meta.Episode, _ = strconv.Atoi(epStr)
-		meta.Season = 1
+		episodeOnly = true
 	}
 
-	// Infer season from parent folder if needed
+	// Infer season from parent folder before falling back to Season 1 for EPxx-only names.
 	cleanDir := path.Dir(normalizeDirPath(filePath))
 	parentName := path.Base(cleanDir)
 	grandParentName := path.Base(path.Dir(cleanDir))
@@ -103,6 +104,9 @@ func inferVideoMetaFromPath(filePath, fileName string) inferredVideoMeta {
 			sStr := firstNonEmpty(m[1], m[2], m[3])
 			meta.Season, _ = strconv.Atoi(sStr)
 		}
+	}
+	if episodeOnly && meta.Season == 0 {
+		meta.Season = 1
 	}
 
 	if m := reQuality.FindStringSubmatch(base); len(m) == 2 {

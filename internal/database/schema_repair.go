@@ -112,6 +112,18 @@ func repairSchemaForModel(db *gorm.DB, model any) error {
 		return err
 	}
 
+	if schema.Table == "hexpool_published_files" {
+		// Drop legacy single-column unique index idx_hexpool_pub_driver_sha1 (on sha1 only)
+		// so the composite unique index (driver_name, sha1) is recreated cleanly.
+		type idxInfo struct {
+			Name string `gorm:"column:name"`
+		}
+		var cols []idxInfo
+		if err := db.Raw("PRAGMA index_info('idx_hexpool_pub_driver_sha1')").Scan(&cols).Error; err == nil && len(cols) == 1 && cols[0].Name == "sha1" {
+			_ = db.Exec("DROP INDEX IF EXISTS idx_hexpool_pub_driver_sha1").Error
+		}
+	}
+
 	// 先补列：建索引依赖列已经存在，顺序不能反过来。
 	for _, dbName := range schema.DBNames {
 		field := schema.FieldsByDBName[dbName]

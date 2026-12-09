@@ -360,11 +360,18 @@ func (m *Manager) EnsureClientWithBootID(ctx context.Context, pluginType string)
 
 	if proc != nil && proc.client != nil {
 		if !proc.adopted && isProcessAlive(proc.doneCh) {
-			return proc.client, proc.bootID, nil
+			m.mu.Lock()
+			bootID := proc.bootID
+			m.mu.Unlock()
+			return proc.client, bootID, nil
 		}
 		if proc.adopted {
-			if time.Since(proc.lastCheck) < externalClientHealthTTL {
-				return proc.client, proc.bootID, nil
+			m.mu.Lock()
+			lastCheck := proc.lastCheck
+			bootID := proc.bootID
+			m.mu.Unlock()
+			if time.Since(lastCheck) < externalClientHealthTTL {
+				return proc.client, bootID, nil
 			}
 			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			h, err := proc.client.Health(probeCtx)
@@ -412,8 +419,12 @@ func (m *Manager) EnsureClientWithBootID(ctx context.Context, pluginType string)
 
 func (m *Manager) ensureCachedExternalClient(ctx context.Context, id, sock string, cached *cachedExternalClient) (*vfsplugin.Client, string, error) {
 	if cached != nil && cached.socketPath == sock && cached.client != nil {
-		if time.Since(cached.lastCheck) < externalClientHealthTTL {
-			return cached.client, cached.bootID, nil
+		m.mu.Lock()
+		lastCheck := cached.lastCheck
+		cachedBootID := cached.bootID
+		m.mu.Unlock()
+		if time.Since(lastCheck) < externalClientHealthTTL {
+			return cached.client, cachedBootID, nil
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		h, err := cached.client.Health(probeCtx)
@@ -440,8 +451,10 @@ func (m *Manager) ensureCachedExternalClient(ctx context.Context, id, sock strin
 
 	m.mu.Lock()
 	if cur := m.extClients[id]; cur != nil && cur.socketPath == sock && cur.client != nil && time.Since(cur.lastCheck) < externalClientHealthTTL {
+		client := cur.client
+		bootID := cur.bootID
 		m.mu.Unlock()
-		return cur.client, cur.bootID, nil
+		return client, bootID, nil
 	}
 	m.mu.Unlock()
 

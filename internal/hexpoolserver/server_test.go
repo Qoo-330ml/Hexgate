@@ -327,11 +327,12 @@ func TestGatewayWSChallengeFailoverPruningAndNoLeak(t *testing.T) {
 
 func TestGatewayWebhookHMACFallback(t *testing.T) {
 	gw, err := NewServer(Options{
-		DBPath:             ":memory:",
-		AdminToken:         "admin-tok",
-		PerHolderTimeout:   2 * time.Second,
-		TotalChallengeTime: 5 * time.Second,
-		ChallengeCooldown:  10 * time.Millisecond,
+		DBPath:                ":memory:",
+		AdminToken:            "admin-tok",
+		PerHolderTimeout:      2 * time.Second,
+		TotalChallengeTime:    5 * time.Second,
+		ChallengeCooldown:     10 * time.Millisecond,
+		AllowPrivateCallbacks: true,
 	})
 	if err != nil {
 		t.Fatalf("new server: %v", err)
@@ -493,5 +494,59 @@ func TestGatewayChallengePrunesOrphanResourceWithoutED2K(t *testing.T) {
 	_ = json.Unmarshal(listData, &listResp)
 	if listResp.Total != 1 || len(listResp.Items) != 1 || listResp.Items[0].SHA1 != shaWithED2K || listResp.Items[0].TotalHoldersCount != 0 {
 		t.Fatalf("expected only ed2k resource to remain with 0 holders, got %+v", listResp)
+	}
+}
+
+func TestWSHubRejectsCrossNodeSpoofedChallengeResponse(t *testing.T) {
+	hub := newWSHub()
+	respCh := make(chan hexpoolproto.WSMessage, 1)
+	hub.mu.Lock()
+	hub.pending["ch_secret_1"] = wsPendingChallenge{nodeID: "victim-node", ch: respCh}
+	hub.mu.Unlock()
+
+	// Attacker node tries to spoof HOLDER_FILE_MISSING for victim's challenge.
+	hub.resolveChallenge("attacker-node", hexpoolproto.WSMessage{
+		Type:      hexpoolproto.WSTypeChallengeResp,
+		RequestID: "ch_secret_1",
+		OK:        false,
+		ErrorCode: hexpoolproto.ErrCodeHolderFileMissing,
+	})
+	select {
+	case msg := <-respCh:
+		t.Fatalf("spoofed response from attacker-node must be ignored, got %+v", msg)
+	default:
+	}
+
+	// Legitimate victim node response resolves cleanly.
+	hub.resolveChallenge("victim-node", hexpoolproto.WSMessage{
+		Type:      hexpoolproto.WSTypeChallengeResp,
+		RequestID: "ch_secret_1",
+		OK:        true,
+		SignVal:   "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+	})
+	select {
+	case msg := <-respCh:
+		if !msg.OK {
+			t.Fatalf("expected victim OK response, got %+v", msg)
+		}
+	default:
+		t.Fatal("expected victim response to be delivered")
+	}
+}
+
+func TestGatewayRejectsPrivateCallbackURLs(t *testing.T) {
+	for _, bad := range []string{
+		"http://127.0.0.1:2084/api/config",
+		"http://localhost:8080/hook",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/internal",
+		"file:///etc/passwd",
+	} {
+		if err := validateCallbackURL(bad, false); err == nil {
+			t.Fatalf("expected private/invalid callback URL %q to be rejected", bad)
+		}
+	}
+	if err := validateCallbackURL("https://1.1.1.1/hook", false); err != nil {
+		t.Fatalf("expected public HTTPS callback URL to be allowed, got %v", err)
 	}
 }

@@ -52,6 +52,9 @@ func (l *IntervalLimiter) Wait(ctx context.Context) error {
 	if l == nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	l.mu.Lock()
 	minInt := l.minInterval
 	if minInt <= 0 {
@@ -73,7 +76,9 @@ func (l *IntervalLimiter) Wait(ctx context.Context) error {
 	if l.nextAllowed.After(now) {
 		slot = l.nextAllowed
 	}
-	l.nextAllowed = slot.Add(step)
+	prevNext := l.nextAllowed
+	reservedNext := slot.Add(step)
+	l.nextAllowed = reservedNext
 	waitDur := slot.Sub(now)
 	l.mu.Unlock()
 
@@ -84,6 +89,11 @@ func (l *IntervalLimiter) Wait(ctx context.Context) error {
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
+		l.mu.Lock()
+		if l.nextAllowed.Equal(reservedNext) {
+			l.nextAllowed = prevNext
+		}
+		l.mu.Unlock()
 		return ctx.Err()
 	case <-timer.C:
 		return nil

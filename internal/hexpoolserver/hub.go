@@ -24,17 +24,22 @@ func (c *wsClient) sendJSON(msg hexpoolproto.WSMessage) error {
 	return websocket.JSON.Send(c.conn, msg)
 }
 
+type wsPendingChallenge struct {
+	nodeID string
+	ch     chan hexpoolproto.WSMessage
+}
+
 // wsHub manages live reverse WebSocket tunnels from approved Hexgate nodes.
 type wsHub struct {
 	mu      sync.RWMutex
 	clients map[string]*wsClient
-	pending map[string]chan hexpoolproto.WSMessage
+	pending map[string]wsPendingChallenge
 }
 
 func newWSHub() *wsHub {
 	return &wsHub{
 		clients: make(map[string]*wsClient),
-		pending: make(map[string]chan hexpoolproto.WSMessage),
+		pending: make(map[string]wsPendingChallenge),
 	}
 }
 
@@ -91,19 +96,21 @@ func (h *wsHub) onlineCount() int {
 	return n
 }
 
-func (h *wsHub) resolveChallenge(msg hexpoolproto.WSMessage) {
-	if msg.RequestID == "" {
+func (h *wsHub) resolveChallenge(senderNodeID string, msg hexpoolproto.WSMessage) {
+	if msg.RequestID == "" || senderNodeID == "" {
 		return
 	}
 	h.mu.Lock()
-	ch, ok := h.pending[msg.RequestID]
-	if ok {
+	entry, ok := h.pending[msg.RequestID]
+	if ok && entry.nodeID == senderNodeID {
 		delete(h.pending, msg.RequestID)
+	} else {
+		ok = false
 	}
 	h.mu.Unlock()
 	if ok {
 		select {
-		case ch <- msg:
+		case entry.ch <- msg:
 		default:
 		}
 	}
@@ -117,7 +124,7 @@ func (h *wsHub) sendChallenge(ctx context.Context, nodeID string, msg hexpoolpro
 		return hexpoolproto.WSMessage{}, errors.New("node offline")
 	}
 	respCh := make(chan hexpoolproto.WSMessage, 1)
-	h.pending[msg.RequestID] = respCh
+	h.pending[msg.RequestID] = wsPendingChallenge{nodeID: nodeID, ch: respCh}
 	h.mu.Unlock()
 
 	defer func() {
@@ -128,6 +135,9 @@ func (h *wsHub) sendChallenge(ctx context.Context, nodeID string, msg hexpoolpro
 
 	if err := client.sendJSON(msg); err != nil {
 		h.unregister(nodeID, client)
+		if client.conn != nil {
+			_ = client.conn.Close()
+		}
 		return hexpoolproto.WSMessage{}, err
 	}
 

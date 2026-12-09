@@ -309,10 +309,10 @@ func (m *Manager) runWSLoop(ctx context.Context, poolURL, nodeToken string) {
 			return
 		}
 		err := m.connectAndServeWS(ctx, poolURL, nodeToken)
-		m.wsConnected.Store(false)
 		if ctx.Err() != nil {
 			return
 		}
+		m.wsConnected.Store(false)
 		if err != nil {
 			m.wsMu.Lock()
 			m.wsLastError = err.Error()
@@ -407,7 +407,9 @@ func (m *Manager) connectAndServeWS(ctx context.Context, poolURL, nodeToken stri
 		}
 	}()
 
+	const wsClientReadIdleTimeout = 90 * time.Second
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(wsClientReadIdleTimeout))
 		var msg hexpoolproto.WSMessage
 		if err := websocket.JSON.Receive(conn, &msg); err != nil {
 			return err
@@ -803,7 +805,7 @@ func (m *Manager) SyncPublished(ctx context.Context) (summary *PublishSyncSummar
 	switch mode {
 	case "organizer":
 		var recs []database.OrganizerRecord
-		if err := m.store.DB.Where("sha1 <> '' AND pick_code <> '' AND file_size > 0").Find(&recs).Error; err != nil {
+		if err := m.store.DB.Where("sha1 <> '' AND pick_code <> '' AND file_size > 0 AND (status = '' OR status = 'success') AND message <> 'dry-run'").Find(&recs).Error; err != nil {
 			return nil, err
 		}
 		seenSHA1s := make(map[string]struct{}, len(recs))
@@ -1016,7 +1018,19 @@ func (m *Manager) StartReceiveBatch(items []ReceiveItemRequest) *ReceiveTaskStat
 		StartedAt: time.Now().UTC(),
 	}
 	m.tasksMu.Lock()
+	if len(m.tasks) >= 100 {
+		for id, existing := range m.tasks {
+			if existing != nil && !existing.Running {
+				delete(m.tasks, id)
+				if len(m.tasks) < 80 {
+					break
+				}
+			}
+		}
+	}
 	m.tasks[taskID] = st
+	snapshot := *st
+	snapshot.Results = append([]ReceiveResult(nil), st.Results...)
 	m.tasksMu.Unlock()
 
 	go func() {
@@ -1041,7 +1055,7 @@ func (m *Manager) StartReceiveBatch(items []ReceiveItemRequest) *ReceiveTaskStat
 		st.EndedAt = &now
 		m.tasksMu.Unlock()
 	}()
-	return st
+	return &snapshot
 }
 
 func (m *Manager) GetReceiveTask(taskID string) (*ReceiveTaskStatus, bool) {

@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	neturl "net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,8 +38,9 @@ type Options struct {
 	LoginWindow        time.Duration
 	PerHolderTimeout   time.Duration
 	TotalChallengeTime time.Duration
-	ChallengeCooldown  time.Duration
-	WebhookHTTPClient  *http.Client
+	ChallengeCooldown     time.Duration
+	WebhookHTTPClient     *http.Client
+	AllowPrivateCallbacks bool
 }
 
 // Server is the standalone lightweight HexPool gateway service.
@@ -52,9 +55,13 @@ type Server struct {
 	totalChallengeTime     time.Duration
 	challengeCooldown      time.Duration
 	webhookClient          *http.Client
+	allowPrivateCallbacks  bool
 
 	cooldownMu sync.Mutex
 	cooldowns  map[string]time.Time
+
+	inFlightMu   sync.Mutex
+	inFlightReqs map[string]struct{}
 
 	engine *gin.Engine
 }
@@ -80,19 +87,21 @@ func NewServer(opts Options) (*Server, error) {
 	}
 	cli := opts.WebhookHTTPClient
 	if cli == nil {
-		cli = &http.Client{Timeout: perHolder}
+		cli = newWebhookHTTPClient(perHolder, opts.AllowPrivateCallbacks)
 	}
 
 	s := &Server{
-		db:                 db,
-		hub:                newWSHub(),
-		adminToken:         strings.TrimSpace(opts.AdminToken),
-		loginLimiter:       newLoginRateLimiter(opts.LoginMaxFailures, opts.LoginWindow),
-		perHolderTimeout:   perHolder,
-		totalChallengeTime: totalTime,
-		challengeCooldown:  cooldown,
-		webhookClient:      cli,
-		cooldowns:          make(map[string]time.Time),
+		db:                    db,
+		hub:                   newWSHub(),
+		adminToken:            strings.TrimSpace(opts.AdminToken),
+		loginLimiter:          newLoginRateLimiter(opts.LoginMaxFailures, opts.LoginWindow),
+		perHolderTimeout:      perHolder,
+		totalChallengeTime:    totalTime,
+		challengeCooldown:     cooldown,
+		webhookClient:         cli,
+		allowPrivateCallbacks: opts.AllowPrivateCallbacks,
+		cooldowns:             make(map[string]time.Time),
+		inFlightReqs:          make(map[string]struct{}),
 	}
 	genPass, err := s.ensureAdminAccount(opts.AdminUsername, opts.AdminPassword, opts.ResetAdminPassword)
 	if err != nil {
@@ -263,13 +272,20 @@ func (s *Server) handleNodeApply(c *gin.Context) {
 	}
 	nodeID := "node_" + randomHexToken(8)
 	applySecret := "apply_" + randomHexToken(16)
+	cbURL := strings.TrimSpace(req.CallbackURL)
+	if cbURL != "" {
+		if err := validateCallbackURL(cbURL, s.allowPrivateCallbacks); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid callback_url: " + err.Error()})
+			return
+		}
+	}
 	node := &GatewayNode{
 		NodeID:          nodeID,
 		NodeName:        name,
 		Status:          hexpoolproto.NodeStatusPending,
 		Note:            strings.TrimSpace(req.Note),
 		ApplySecretHash: hashSecret(applySecret),
-		CallbackURL:     strings.TrimSpace(req.CallbackURL),
+		CallbackURL:     cbURL,
 		CallbackSecret:  strings.TrimSpace(req.CallbackSecret),
 	}
 	if err := s.db.Create(node).Error; err != nil {
@@ -330,6 +346,14 @@ func (s *Server) handleNodeRegister(c *gin.Context) {
 		name = "Hexgate-" + randomHexToken(3)
 	}
 
+	cbURL := strings.TrimSpace(req.CallbackURL)
+	if cbURL != "" {
+		if err := validateCallbackURL(cbURL, s.allowPrivateCallbacks); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid callback_url: " + err.Error()})
+			return
+		}
+	}
+
 	var resp hexpoolproto.RegisterNodeResponse
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		var inv GatewayInviteCode
@@ -353,7 +377,7 @@ func (s *Server) handleNodeRegister(c *gin.Context) {
 			NodeName:       name,
 			Status:         hexpoolproto.NodeStatusApproved,
 			NodeTokenHash:  hashSecret(nodeToken),
-			CallbackURL:    strings.TrimSpace(req.CallbackURL),
+			CallbackURL:    cbURL,
 			CallbackSecret: strings.TrimSpace(req.CallbackSecret),
 			InvitedByCode:  inv.Code,
 		}
@@ -398,7 +422,9 @@ func (s *Server) handleNodeWS(c *gin.Context) {
 				_ = conn.Close()
 			}()
 
+			const wsReadIdleTimeout = 90 * time.Second
 			for {
+				_ = conn.SetReadDeadline(time.Now().Add(wsReadIdleTimeout))
 				var msg hexpoolproto.WSMessage
 				if err := websocket.JSON.Receive(conn, &msg); err != nil {
 					return
@@ -415,7 +441,7 @@ func (s *Server) handleNodeWS(c *gin.Context) {
 					now := time.Now().UTC()
 					_ = s.db.Model(&GatewayNode{}).Where("node_id = ?", node.NodeID).Update("last_seen_at", &now).Error
 				case hexpoolproto.WSTypeChallengeResp:
-					s.hub.resolveChallenge(msg)
+					s.hub.resolveChallenge(node.NodeID, msg)
 				}
 			}
 		},
@@ -505,8 +531,12 @@ func (s *Server) handleBatchUpsert(c *gin.Context) {
 			}
 		} else {
 			if err := s.db.Create(&res).Error; err != nil {
-				skipped++
-				continue
+				// Handle concurrent upsert race on unique sha1: re-check existing row and still record holder.
+				var raced GatewayResource
+				if findErr := s.db.Where("sha1 = ?", sha1Norm).First(&raced).Error; findErr != nil {
+					skipped++
+					continue
+				}
 			}
 		}
 
@@ -743,7 +773,18 @@ func (s *Server) handleChallenge(c *gin.Context) {
 		return
 	}
 
-	// Single-use request_id check (prevents replay).
+	// Single-use request_id check (prevents replay & concurrent duplicate collision).
+	if !s.acquireInFlightRequestID(reqID) {
+		c.JSON(http.StatusConflict, hexpoolproto.ChallengeResponse{
+			RequestID: reqID,
+			OK:        false,
+			ErrorCode: hexpoolproto.ErrCodeDuplicateRequest,
+			ErrorMsg:  "request_id already in flight",
+		})
+		return
+	}
+	defer s.releaseInFlightRequestID(reqID)
+
 	var existingAudit int64
 	s.db.Model(&GatewayChallengeAudit{}).Where("request_id = ?", reqID).Count(&existingAudit)
 	if existingAudit > 0 {
@@ -857,12 +898,12 @@ func (s *Server) handleChallenge(c *gin.Context) {
 	lastErrCode := hexpoolproto.ErrCodeChallengeTimeout
 	lastErrMsg := "all candidate holders failed or timed out"
 
-	for idx, cand := range candidates {
+	for _, cand := range candidates {
 		if overallCtx.Err() != nil {
 			lastErrCode = hexpoolproto.ErrCodeChallengeTimeout
 			break
 		}
-		attemptReqID := fmt.Sprintf("%s_%d", reqID, idx)
+		attemptReqID := "ch_" + randomHexToken(16)
 		attemptCtx, attemptCancel := context.WithTimeout(overallCtx, s.perHolderTimeout)
 		deadlineUnix := time.Now().Add(s.perHolderTimeout).Unix()
 
@@ -959,6 +1000,9 @@ func (s *Server) handleChallenge(c *gin.Context) {
 }
 
 func (s *Server) callWebhookChallenge(ctx context.Context, node GatewayNode, req hexpoolproto.ChallengeRequest) (hexpoolproto.ChallengeResponse, error) {
+	if err := validateCallbackURL(node.CallbackURL, s.allowPrivateCallbacks); err != nil {
+		return hexpoolproto.ChallengeResponse{}, fmt.Errorf("blocked callback_url: %w", err)
+	}
 	body, err := json.Marshal(req)
 	if err != nil {
 		return hexpoolproto.ChallengeResponse{}, err
@@ -1146,4 +1190,99 @@ func (s *Server) handleAdminListAudits(c *gin.Context) {
 	var audits []GatewayChallengeAudit
 	_ = s.db.Order("created_at DESC").Limit(limit).Find(&audits).Error
 	c.JSON(http.StatusOK, gin.H{"items": audits})
+}
+
+func (s *Server) acquireInFlightRequestID(reqID string) bool {
+	s.inFlightMu.Lock()
+	defer s.inFlightMu.Unlock()
+	if _, exists := s.inFlightReqs[reqID]; exists {
+		return false
+	}
+	s.inFlightReqs[reqID] = struct{}{}
+	return true
+}
+
+func (s *Server) releaseInFlightRequestID(reqID string) {
+	s.inFlightMu.Lock()
+	delete(s.inFlightReqs, reqID)
+	s.inFlightMu.Unlock()
+}
+
+func isPrivateOrReservedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
+func validateCallbackURL(raw string, allowPrivate bool) error {
+	u, err := neturl.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("malformed URL")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported scheme %q", u.Scheme)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return fmt.Errorf("missing host")
+	}
+	if allowPrivate {
+		return nil
+	}
+	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+		return fmt.Errorf("loopback host not allowed")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isPrivateOrReservedIP(ip) {
+			return fmt.Errorf("private/reserved IP %s not allowed", ip.String())
+		}
+		return nil
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return fmt.Errorf("resolve host failed: %w", err)
+	}
+	for _, ip := range ips {
+		if isPrivateOrReservedIP(ip) {
+			return fmt.Errorf("host resolves to private/reserved IP %s", ip.String())
+		}
+	}
+	return nil
+}
+
+func newWebhookHTTPClient(timeout time.Duration, allowPrivate bool) *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if allowPrivate {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			for _, ipAddr := range ips {
+				if isPrivateOrReservedIP(ipAddr.IP) {
+					return nil, fmt.Errorf("callback target IP %s is blocked", ipAddr.IP.String())
+				}
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("callback host %s resolved to no IPs", host)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }

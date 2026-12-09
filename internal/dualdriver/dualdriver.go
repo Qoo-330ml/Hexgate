@@ -483,6 +483,13 @@ func (d *DualDriver) RapidUploadBySHA1(ctx context.Context, dirID, fileName stri
 			signCheck, _ := resp.Data["sign_check"].(string)
 			return nil, &vfs.RapidUploadRangeRequiredError{SignKey: signKey, SignCheck: signCheck}
 		}
+		if !resp.OK {
+			msg := strings.TrimSpace(resp.Message)
+			if msg == "" {
+				msg = "SHA1 秒传未命中"
+			}
+			return nil, fmt.Errorf("%s", msg)
+		}
 		raw, _ := json.Marshal(resp.Data["file"])
 		var entry vfsplugin.Entry
 		if err := json.Unmarshal(raw, &entry); err == nil && (entry.Name != "" || entry.Ref != "") {

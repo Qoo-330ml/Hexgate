@@ -11,7 +11,7 @@ import (
 // HexPool collaborative status=7 Range SHA1 assistance.
 type HexPoolPublishedFile struct {
 	ID            uint      `gorm:"primaryKey" json:"id"`
-	DriverName    string    `gorm:"index:idx_hexpool_pub_driver;size:128" json:"driver_name"`
+	DriverName    string    `gorm:"uniqueIndex:idx_hexpool_pub_driver_sha1;index:idx_hexpool_pub_driver;size:128" json:"driver_name"`
 	SHA1          string    `gorm:"uniqueIndex:idx_hexpool_pub_driver_sha1;index:idx_hexpool_pub_sha1;size:40" json:"sha1"`
 	FileSize      int64     `json:"file_size"`
 	FileName      string    `gorm:"size:512" json:"file_name"`
