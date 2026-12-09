@@ -5,26 +5,19 @@ import (
 	"strings"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
-// BuildStorageDriver constructs a vfs.Driver from a configured StorageEntry.
+// BuildStorageDriver constructs an external-plugin-backed vfs.Driver from a configured StorageEntry.
 func BuildStorageDriver(entry gcfg.StorageEntry) (vfs.Driver, error) {
 	switch strings.ToLower(strings.TrimSpace(entry.Type)) {
-	case string(vfs.KindWebDAV):
-		return vfs.NewWebDAVDriver(vfs.WebDAVConfig{
+	case string(vfs.KindWebDAV), string(vfs.KindOpenList), "alist":
+		return pluginhost.NewRemoteVFSDriver(pluginhost.Default(), vfsplugin.InstanceConfig{
 			Name:        entry.Name,
-			BaseURL:     entry.BaseURL,
-			RootPath:    entry.RootPath,
-			Username:    entry.Username,
-			Password:    entry.Password,
-			Token:       entry.Token,
-			StreamMode:  entry.StreamMode,
-			InsecureTLS: entry.InsecureTLS,
-		})
-	case string(vfs.KindOpenList), "alist":
-		return vfs.NewOpenListDriver(vfs.OpenListConfig{
-			Name:        entry.Name,
+			Type:        pluginhost.NormalizePluginType(entry.Type),
+			Enabled:     entry.Enabled,
 			BaseURL:     entry.BaseURL,
 			RootPath:    entry.RootPath,
 			Username:    entry.Username,
@@ -38,7 +31,7 @@ func BuildStorageDriver(entry gcfg.StorageEntry) (vfs.Driver, error) {
 	}
 }
 
-// NewStorageDualDriver builds a DualDriver backed by a non-115 StorageEntry.
+// NewStorageDualDriver builds a DualDriver backed by an external storage plugin instance.
 func NewStorageDualDriver(entry gcfg.StorageEntry) (*DualDriver, error) {
 	drv, err := BuildStorageDriver(entry)
 	if err != nil {

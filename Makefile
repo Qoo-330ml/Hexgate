@@ -1,16 +1,19 @@
-.PHONY: build-frontend build-go build generate-caddyfile start-caddy start-server start stop clean help
+.PHONY: build-frontend build-go build-drivers generate-caddyfile start-caddy start-server start stop clean help
 
 # 启用并行编译（4线程）
 MAKEFLAGS += -j8
 
 # 项目根目录
 PROJECT_ROOT := $(shell pwd)
-GO_SOURCES := $(shell find $(PROJECT_ROOT)/cmd $(PROJECT_ROOT)/internal $(PROJECT_ROOT)/plugins -name '*.go')
+GO_SOURCES := $(shell find $(PROJECT_ROOT)/cmd $(PROJECT_ROOT)/internal $(PROJECT_ROOT)/plugins $(PROJECT_ROOT)/pkg $(PROJECT_ROOT)/drivers -name '*.go' 2>/dev/null)
 GO ?= $(shell if command -v go >/dev/null 2>&1; then command -v go; elif [ -x /opt/homebrew/bin/go ]; then echo /opt/homebrew/bin/go; elif [ -x /usr/local/go/bin/go ]; then echo /usr/local/go/bin/go; elif [ -x /usr/local/bin/go ]; then echo /usr/local/bin/go; fi)
 
 # 二进制文件
 CADDY_BIN := $(PROJECT_ROOT)/caddy
 SERVER_BIN := $(PROJECT_ROOT)/server
+DRIVER_DIR := $(PROJECT_ROOT)/plugins/drivers
+WEBDAV_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-webdav
+OPENLIST_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-openlist
 
 # 配置文件
 CONFIG_FILE := $(PROJECT_ROOT)/data/config.yaml
@@ -51,9 +54,21 @@ $(SERVER_BIN): $(GO_SOURCES) go.mod go.sum Makefile | check-go
 	@echo "=== 编译 server ==="
 	$(GO) build -ldflags="$(SERVER_LDFLAGS)" -o $(SERVER_BIN) ./cmd/server/
 
+$(WEBDAV_DRIVER_BIN): $(GO_SOURCES) drivers/webdav/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译 WebDAV 驱动插件 ==="
+	@mkdir -p $(DRIVER_DIR)
+	$(GO) build -C drivers/webdav -ldflags="$(SERVER_LDFLAGS)" -o $(WEBDAV_DRIVER_BIN) .
+
+$(OPENLIST_DRIVER_BIN): $(GO_SOURCES) drivers/openlist/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译 OpenList 驱动插件 ==="
+	@mkdir -p $(DRIVER_DIR)
+	$(GO) build -C drivers/openlist -ldflags="$(SERVER_LDFLAGS)" -o $(OPENLIST_DRIVER_BIN) .
+
+build-drivers: $(WEBDAV_DRIVER_BIN) $(OPENLIST_DRIVER_BIN)
+
 # 编译所有 Go 二进制文件（并行执行）
-build-go: $(CADDY_BIN) $(SERVER_BIN)
-	@echo "=== Go 二进制文件编译完成（并行） ==="
+build-go: $(CADDY_BIN) $(SERVER_BIN) build-drivers
+	@echo "=== Go 二进制文件与网盘插件编译完成（并行） ==="
 
 # 兼容旧命令名
 build-no-obf:
@@ -189,7 +204,7 @@ stop:
 clean:
 	@echo "=== 清理构建文件 ==="
 	rm -f $(CADDY_BIN) $(SERVER_BIN)
-	rm -rf frontend/dist
+	rm -rf $(DRIVER_DIR) frontend/dist
 
 # 帮助信息
 help:

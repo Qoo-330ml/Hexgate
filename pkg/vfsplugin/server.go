@@ -1,0 +1,504 @@
+package vfsplugin
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	neturl "net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+type managedInstance struct {
+	cfg InstanceConfig
+	drv Instance
+}
+
+// Server exposes a Plugin over HTTP/1.1 on a Unix Domain Socket.
+type Server struct {
+	plugin    Plugin
+	mu        sync.RWMutex
+	instances map[string]*managedInstance
+}
+
+// NewServer creates an HTTP handler backed by plugin.
+func NewServer(plugin Plugin) *Server {
+	return &Server{
+		plugin:    plugin,
+		instances: make(map[string]*managedInstance),
+	}
+}
+
+// ServeCLI runs a standard driver plugin binary CLI and blocks until shutdown.
+func ServeCLI(plugin Plugin) {
+	socketPath := flag.String("socket", "", "Unix domain socket path")
+	stateDir := flag.String("state-dir", "", "Plugin persistent state directory")
+	allowStandalone := flag.Bool("allow-standalone", false, "Allow running without supervisor handshake env")
+	watchStdin := flag.Bool("watch-stdin", false, "Shut down automatically when stdin closes")
+	flag.Parse()
+
+	if plugin == nil {
+		fmt.Fprintln(os.Stderr, "plugin cannot be nil")
+		os.Exit(2)
+	}
+	if !*allowStandalone && os.Getenv(PluginMagicEnv) != PluginMagicValue {
+		fmt.Fprintf(os.Stderr, "refusing to start without %s=%s (pass -allow-standalone for manual debug)\n", PluginMagicEnv, PluginMagicValue)
+		os.Exit(2)
+	}
+	sock := strings.TrimSpace(*socketPath)
+	if sock == "" {
+		fmt.Fprintln(os.Stderr, "-socket is required")
+		os.Exit(2)
+	}
+	if dir := strings.TrimSpace(*stateDir); dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "create state-dir failed: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	if *watchStdin {
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			cancel()
+		}()
+	}
+
+	if err := ServeUDS(ctx, sock, plugin); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		fmt.Fprintf(os.Stderr, "plugin server error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// ServeUDS binds socketPath as a Unix Domain Socket server and serves until ctx is canceled.
+func ServeUDS(ctx context.Context, socketPath string, plugin Plugin) error {
+	ln, srv, err := StartUDS(socketPath, plugin)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = os.Remove(socketPath)
+	}()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(ln)
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		_ = srv.Shutdown(shutCtx)
+		srv.Close()
+		err := <-errCh
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case err := <-errCh:
+		return err
+	}
+}
+
+// StartUDS creates and listens on socketPath immediately, returning the listener and http.Server.
+func StartUDS(socketPath string, plugin Plugin) (net.Listener, *http.Server, error) {
+	if plugin == nil {
+		return nil, nil, fmt.Errorf("plugin cannot be nil")
+	}
+	cleanSock := filepath.Clean(socketPath)
+	if err := os.MkdirAll(filepath.Dir(cleanSock), 0o755); err != nil {
+		return nil, nil, fmt.Errorf("create socket dir: %w", err)
+	}
+	_ = os.Remove(cleanSock)
+
+	ln, err := net.Listen("unix", cleanSock)
+	if err != nil {
+		return nil, nil, fmt.Errorf("listen unix %s: %w", cleanSock, err)
+	}
+	_ = os.Chmod(cleanSock, 0o600)
+
+	srv := &http.Server{
+		Handler:           NewServer(plugin),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	return ln, srv, nil
+}
+
+// CloseInstances closes any active instances implementing io.Closer.
+func (s *Server) CloseInstances() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, inst := range s.instances {
+		if c, ok := inst.drv.(io.Closer); ok {
+			_ = c.Close()
+		}
+		delete(s.instances, id)
+	}
+}
+
+// ServeHTTP dispatches plugin protocol requests.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.URL.Path == "/v1/health" && r.Method == http.MethodGet:
+		s.handleHealth(w)
+	case r.URL.Path == "/v1/manifest" && r.Method == http.MethodGet:
+		writeJSON(w, http.StatusOK, s.plugin.Manifest())
+	case strings.HasPrefix(r.URL.Path, "/v1/instances/"):
+		s.handleInstanceRoute(w, r)
+	default:
+		writeError(w, NewError(ErrCodeNotFound, "unknown endpoint: %s %s", r.Method, r.URL.Path))
+	}
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter) {
+	s.mu.RLock()
+	count := len(s.instances)
+	s.mu.RUnlock()
+	m := s.plugin.Manifest()
+	writeJSON(w, http.StatusOK, HealthResponse{
+		Status:     "ok",
+		PluginID:   m.ID,
+		APIVersion: APIVersion,
+		Instances:  count,
+	})
+}
+
+func (s *Server) handleInstanceRoute(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/instances/")
+	rawID, opPath, hasOp := strings.Cut(rest, "/")
+	instanceID, err := neturl.PathUnescape(rawID)
+	if err != nil || strings.TrimSpace(instanceID) == "" {
+		writeError(w, NewError(ErrCodeBadRequest, "invalid instance id"))
+		return
+	}
+
+	if !hasOp || opPath == "" {
+		switch r.Method {
+		case http.MethodPut:
+			s.handleUpsertInstance(w, r, instanceID)
+		case http.MethodDelete:
+			s.handleDeleteInstance(w, instanceID)
+		default:
+			writeError(w, NewError(ErrCodeBadRequest, "method not allowed"))
+		}
+		return
+	}
+
+	inst, ok := s.getInstance(instanceID)
+	if !ok {
+		writeError(w, NewError(ErrCodeNotFound, "instance not configured: %s", instanceID))
+		return
+	}
+
+	switch opPath {
+	case "test":
+		if r.Method != http.MethodPost {
+			writeError(w, NewError(ErrCodeBadRequest, "method not allowed"))
+			return
+		}
+		if err := inst.drv.LoginCheck(r.Context()); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "list":
+		var req dirRefRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		entries, err := inst.drv.List(r.Context(), req.DirRef)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, entriesResponse{Entries: entries})
+
+	case "stat-path":
+		var req pathRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		entry, err := inst.drv.StatByPath(r.Context(), req.Path)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, entryResponse{Entry: entry})
+
+	case "stat-id":
+		var req dirRefRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		entry, err := inst.drv.StatByID(r.Context(), req.DirRef)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, entryResponse{Entry: entry})
+
+	case "mkdir":
+		var req makeDirRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		entry, err := inst.drv.MakeDir(r.Context(), req.ParentRef, req.DirName)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, entryResponse{Entry: entry})
+
+	case "move":
+		var req transferRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		if err := inst.drv.Move(r.Context(), req.DstDirRef, req.Refs...); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "copy":
+		var req transferRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		if err := inst.drv.Copy(r.Context(), req.DstDirRef, req.Refs...); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "rename":
+		var req renameRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		if err := inst.drv.Rename(r.Context(), req.Ref, req.NewName); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "delete":
+		var req deleteRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		if err := inst.drv.Delete(r.Context(), req.Refs...); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "search":
+		var req searchRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		searcher, ok := inst.drv.(Searcher)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "search capability not supported"))
+			return
+		}
+		entries, err := searcher.Search(r.Context(), req.Keyword, req.DirRef)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, entriesResponse{Entries: entries})
+
+	case "space":
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			writeError(w, NewError(ErrCodeBadRequest, "method not allowed"))
+			return
+		}
+		reporter, ok := inst.drv.(SpaceReporter)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "space_info capability not supported"))
+			return
+		}
+		info, err := reporter.GetSpaceInfo(r.Context())
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, info)
+
+	case "stream/resolve":
+		var req resolveStreamRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		res, err := inst.drv.ResolveStream(r.Context(), req.Ref, req.UserAgent)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		if res != nil && inst.cfg.InsecureTLS {
+			res.InsecureTLS = true
+		}
+		writeJSON(w, http.StatusOK, res)
+
+	case "export-tree":
+		var req exportTreeRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		exporter, ok := inst.drv.(TreeExporter)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "tree_export capability not supported"))
+			return
+		}
+		timeout := time.Duration(req.TimeoutMs) * time.Millisecond
+		entries, err := exporter.ExportTreeEntries(r.Context(), req.DirRef, req.RootPath, timeout)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusOK)
+		enc := json.NewEncoder(w)
+		for i := range entries {
+			if encErr := enc.Encode(exportTreeFrame{Entry: &entries[i]}); encErr != nil {
+				return
+			}
+		}
+
+	case "upload":
+		if r.Method != http.MethodPut {
+			writeError(w, NewError(ErrCodeBadRequest, "upload requires PUT"))
+			return
+		}
+		uploader, ok := inst.drv.(Uploader)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "upload_stream capability not supported"))
+			return
+		}
+		q := r.URL.Query()
+		dstDirRef := q.Get("dir_ref")
+		fileName := q.Get("file_name")
+		if strings.TrimSpace(fileName) == "" {
+			writeError(w, NewError(ErrCodeBadRequest, "file_name query parameter is required"))
+			return
+		}
+		fileSize := r.ContentLength
+		if rawSize := strings.TrimSpace(q.Get("file_size")); rawSize != "" {
+			if parsed, parseErr := strconv.ParseInt(rawSize, 10, 64); parseErr == nil {
+				fileSize = parsed
+			}
+		}
+		if err := uploader.UploadStream(r.Context(), dstDirRef, fileName, fileSize, r.Body); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	default:
+		writeError(w, NewError(ErrCodeNotFound, "unknown instance operation: %s", opPath))
+	}
+}
+
+func (s *Server) handleUpsertInstance(w http.ResponseWriter, r *http.Request, instanceID string) {
+	var cfg InstanceConfig
+	if !decodeJSONBody(w, r, &cfg) {
+		return
+	}
+	cfg.ID = instanceID
+	drv, err := s.plugin.BuildInstance(r.Context(), cfg)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+
+	s.mu.Lock()
+	prev := s.instances[instanceID]
+	s.instances[instanceID] = &managedInstance{cfg: cfg, drv: drv}
+	s.mu.Unlock()
+
+	if prev != nil {
+		if c, ok := prev.drv.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"instance_id":  instanceID,
+		"kind":         drv.Kind(),
+		"account_name": drv.AccountName(),
+	})
+}
+
+func (s *Server) handleDeleteInstance(w http.ResponseWriter, instanceID string) {
+	s.mu.Lock()
+	prev := s.instances[instanceID]
+	delete(s.instances, instanceID)
+	s.mu.Unlock()
+
+	if prev != nil {
+		if c, ok := prev.drv.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) getInstance(instanceID string) (*managedInstance, bool) {
+	s.mu.RLock()
+	inst, ok := s.instances[instanceID]
+	s.mu.RUnlock()
+	return inst, ok
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		writeError(w, NewError(ErrCodeBadRequest, "method not allowed"))
+		return false
+	}
+	defer r.Body.Close()
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(dst); err != nil {
+		writeError(w, NewError(ErrCodeBadRequest, "invalid json body: %v", err))
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeMappedError(w http.ResponseWriter, err error) {
+	var pe *PluginError
+	if errors.As(err, &pe) && pe != nil {
+		writeError(w, pe)
+		return
+	}
+	writeError(w, NewError(ErrCodeInternal, "%v", err))
+}
+
+func writeError(w http.ResponseWriter, pe *PluginError) {
+	status := pe.HTTPStatus
+	if status == 0 {
+		status = http.StatusInternalServerError
+	}
+	writeJSON(w, status, errorEnvelope{Error: *pe})
+}

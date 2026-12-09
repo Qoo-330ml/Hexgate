@@ -1,0 +1,654 @@
+package pluginhost
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
+)
+
+// Options configures a plugin Manager lifecycle and discovery paths.
+type Options struct {
+	PluginDirs  []string
+	RunDir      string
+	StateDir    string
+	SocketsFile string
+	Logger      func(format string, args ...any)
+}
+
+type managedProcess struct {
+	pluginID   string
+	binaryPath string
+	socketPath string
+	cmd        *exec.Cmd
+	stdinPipe  io.WriteCloser
+	logFile    *os.File
+	client     *vfsplugin.Client
+	manifest   vfsplugin.Manifest
+	doneCh     chan struct{}
+}
+
+// Manager discovers, launches, monitors, and connects to external Go VFS plugin processes.
+type Manager struct {
+	mu          sync.Mutex
+	pluginDirs  []string
+	runDir      string
+	stateDir    string
+	socketsFile string
+	logf        func(format string, args ...any)
+	procs       map[string]*managedProcess
+	external    map[string]string
+	buildMu     sync.Mutex
+}
+
+var (
+	defaultOnce sync.Once
+	defaultMgr  *Manager
+)
+
+// Default returns the process-wide shared plugin manager.
+func Default() *Manager {
+	defaultOnce.Do(func() {
+		defaultMgr = NewManager(defaultOptions())
+	})
+	return defaultMgr
+}
+
+func defaultOptions() Options {
+	var dirs []string
+	if envDir := strings.TrimSpace(os.Getenv("HEXGATE_PLUGIN_DIR")); envDir != "" {
+		dirs = append(dirs, filepath.SplitList(envDir)...)
+	}
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		dirs = append(dirs,
+			filepath.Join(exeDir, "plugins", "drivers"),
+			filepath.Join(exeDir, "drivers"),
+		)
+	}
+	dirs = append(dirs,
+		filepath.Join("plugins", "drivers"),
+		filepath.Join("data", "plugins", "drivers"),
+	)
+
+	runDir := strings.TrimSpace(os.Getenv("HEXGATE_PLUGIN_RUN_DIR"))
+	socketsFile := strings.TrimSpace(os.Getenv("HEXGATE_PLUGIN_SOCKETS_FILE"))
+	stateDir := strings.TrimSpace(os.Getenv("HEXGATE_PLUGIN_STATE_DIR"))
+	if testing.Testing() {
+		// Isolate per test binary PID so parallel `go test` packages never contend on UDS sockets.
+		if runDir == "" {
+			runDir = filepath.Join("/tmp", fmt.Sprintf("hg-sock-%d", os.Getpid()))
+		}
+		if socketsFile == "" {
+			socketsFile = filepath.Join(runDir, "sockets.json")
+		}
+		if stateDir == "" {
+			stateDir = filepath.Join(runDir, "state")
+		}
+	} else {
+		cfgDir := "data"
+		if cfgPath := strings.TrimSpace(os.Getenv("CONFIG_PATH")); cfgPath != "" {
+			cfgDir = filepath.Dir(cfgPath)
+		}
+		if runDir == "" {
+			runDir = filepath.Join(cfgDir, "run", "plugins")
+		}
+		if socketsFile == "" {
+			socketsFile = filepath.Join(cfgDir, "run", "plugin_sockets.json")
+		}
+		if stateDir == "" {
+			stateDir = filepath.Join(cfgDir, "plugins", "state")
+		}
+	}
+
+	return Options{
+		PluginDirs:  dirs,
+		RunDir:      runDir,
+		StateDir:    stateDir,
+		SocketsFile: socketsFile,
+	}
+}
+
+// NewManager constructs a plugin Manager with explicit options.
+func NewManager(opts Options) *Manager {
+	if opts.RunDir == "" {
+		opts.RunDir = filepath.Join("/tmp", fmt.Sprintf("hg-sock-%d", os.Getpid()))
+	}
+	if opts.SocketsFile == "" {
+		opts.SocketsFile = filepath.Join(opts.RunDir, "sockets.json")
+	}
+	if opts.StateDir == "" {
+		opts.StateDir = filepath.Join(opts.RunDir, "state")
+	}
+	logf := opts.Logger
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	return &Manager{
+		pluginDirs:  opts.PluginDirs,
+		runDir:      opts.RunDir,
+		stateDir:    opts.StateDir,
+		socketsFile: opts.SocketsFile,
+		logf:        logf,
+		procs:       make(map[string]*managedProcess),
+		external:    make(map[string]string),
+	}
+}
+
+// Configure updates runtime directories/logger on an existing Manager (used during server startup).
+func (m *Manager) Configure(opts Options) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(opts.PluginDirs) > 0 {
+		m.pluginDirs = opts.PluginDirs
+	}
+	if strings.TrimSpace(opts.RunDir) != "" {
+		m.runDir = opts.RunDir
+	}
+	if strings.TrimSpace(opts.StateDir) != "" {
+		m.stateDir = opts.StateDir
+	}
+	if strings.TrimSpace(opts.SocketsFile) != "" {
+		m.socketsFile = opts.SocketsFile
+	}
+	if opts.Logger != nil {
+		m.logf = opts.Logger
+	}
+}
+
+// NormalizePluginType maps storage aliases (e.g. "alist" -> "openlist") to plugin IDs.
+func NormalizePluginType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "alist", "openlist":
+		return string(vfsplugin.KindOpenList)
+	case "webdav":
+		return string(vfsplugin.KindWebDAV)
+	case "115":
+		return string(vfsplugin.Kind115)
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+// RegisterSocket associates a plugin type with an already-running Unix domain socket (for tests/remote dev).
+func (m *Manager) RegisterSocket(pluginType, socketPath string) {
+	id := NormalizePluginType(pluginType)
+	if id == "" || strings.TrimSpace(socketPath) == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.external[id] = socketPath
+}
+
+// StartAll scans configured plugin directories and launches every hexgate-driver-* executable found.
+func (m *Manager) StartAll(ctx context.Context) error {
+	bins := m.discoverBinaries()
+	var firstErr error
+	for id, binPath := range bins {
+		if _, err := m.ensureBinaryStarted(ctx, id, binPath); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// StopAll terminates all child plugin processes started by this Manager and cleans runtime sockets.
+func (m *Manager) StopAll() {
+	m.mu.Lock()
+	procs := make([]*managedProcess, 0, len(m.procs))
+	for _, p := range m.procs {
+		procs = append(procs, p)
+	}
+	m.procs = make(map[string]*managedProcess)
+	m.mu.Unlock()
+
+	for _, p := range procs {
+		if p.stdinPipe != nil {
+			_ = p.stdinPipe.Close()
+		}
+		if p.cmd != nil && p.cmd.Process != nil {
+			_ = p.cmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case <-p.doneCh:
+			case <-time.After(3 * time.Second):
+				_ = p.cmd.Process.Kill()
+				<-p.doneCh
+			}
+		}
+		if p.logFile != nil {
+			_ = p.logFile.Close()
+		}
+		if p.socketPath != "" {
+			_ = os.Remove(p.socketPath)
+		}
+	}
+	_ = m.writeSocketsFileLocked(nil)
+}
+
+// EnsureClient returns a ready UDS Client for the given storage/plugin type.
+func (m *Manager) EnsureClient(ctx context.Context, pluginType string) (*vfsplugin.Client, error) {
+	id := NormalizePluginType(pluginType)
+	if id == "" {
+		return nil, fmt.Errorf("网盘插件类型不能为空")
+	}
+
+	m.mu.Lock()
+	if extSock := strings.TrimSpace(m.external[id]); extSock != "" {
+		m.mu.Unlock()
+		client := vfsplugin.NewClient(extSock)
+		if _, err := client.Health(ctx); err == nil {
+			return client, nil
+		}
+		return nil, fmt.Errorf("外部插件连接失败 [%s]: %s", id, extSock)
+	}
+
+	if proc := m.procs[id]; proc != nil && proc.client != nil && isProcessAlive(proc.doneCh) {
+		m.mu.Unlock()
+		return proc.client, nil
+	}
+	m.mu.Unlock()
+
+	// Check sockets.json (e.g. caddy attaching to plugins started by hexgate-server).
+	if sock := m.lookupSocketFromFile(id); sock != "" {
+		client := vfsplugin.NewClient(sock)
+		if _, err := client.Health(ctx); err == nil {
+			return client, nil
+		}
+	}
+
+	binPath := m.findBinary(id)
+	if binPath == "" && testing.Testing() {
+		var buildErr error
+		binPath, buildErr = m.buildDevPluginForTest(id)
+		if buildErr != nil {
+			return nil, fmt.Errorf("构建测试网盘插件失败 [%s]: %w", id, buildErr)
+		}
+	}
+	if binPath == "" {
+		return nil, fmt.Errorf("未找到网盘驱动插件二进制: hexgate-driver-%s", id)
+	}
+
+	proc, err := m.ensureBinaryStarted(ctx, id, binPath)
+	if err != nil {
+		return nil, err
+	}
+	return proc.client, nil
+}
+
+// ListLoadedManifests returns manifests for currently active plugins.
+func (m *Manager) ListLoadedManifests() []vfsplugin.Manifest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]vfsplugin.Manifest, 0, len(m.procs))
+	for _, p := range m.procs {
+		out = append(out, p.manifest)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func (m *Manager) ensureBinaryStarted(ctx context.Context, id, binPath string) (*managedProcess, error) {
+	m.mu.Lock()
+	if existing := m.procs[id]; existing != nil && isProcessAlive(existing.doneCh) {
+		m.mu.Unlock()
+		return existing, nil
+	}
+	runDir := m.runDir
+	stateDir := filepath.Join(m.stateDir, id)
+	m.mu.Unlock()
+
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		return nil, fmt.Errorf("创建插件运行时目录失败: %w", err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		return nil, fmt.Errorf("创建插件状态目录失败: %w", err)
+	}
+
+	sockPath := filepath.Join(runDir, fmt.Sprintf("%s.sock", id))
+	// Check if an existing process already serves sockPath cleanly (e.g. surviving supervisor restart).
+	existingClient := vfsplugin.NewClient(sockPath)
+	if h, err := existingClient.Health(ctx); err == nil && strings.EqualFold(h.PluginID, id) {
+		manifest, _ := existingClient.Manifest(ctx)
+		proc := &managedProcess{
+			pluginID:   id,
+			binaryPath: binPath,
+			socketPath: sockPath,
+			client:     existingClient,
+			manifest:   manifestVal(manifest),
+		}
+		m.mu.Lock()
+		m.procs[id] = proc
+		_ = m.writeSocketsFileLocked(m.snapshotSocketsLocked())
+		m.mu.Unlock()
+		return proc, nil
+	}
+	_ = os.Remove(sockPath)
+
+	args := []string{"-socket", sockPath, "-state-dir", stateDir}
+	if testing.Testing() {
+		args = append(args, "-watch-stdin")
+	}
+	cmd := exec.Command(binPath, args...)
+	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%s", vfsplugin.PluginMagicEnv, vfsplugin.PluginMagicValue))
+
+	var stdinPipe io.WriteCloser
+	var logFile *os.File
+	if testing.Testing() {
+		// Prevent test subprocesses from holding `go test` stdout/stderr pipes open after exit,
+		// and tie lifetime to an open stdin pipe so plugin processes exit cleanly when tests end.
+		if pipe, err := cmd.StdinPipe(); err == nil {
+			stdinPipe = pipe
+		}
+		if lf, err := os.OpenFile(filepath.Join(stateDir, "plugin.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+			logFile = lf
+			cmd.Stdout = lf
+			cmd.Stderr = lf
+		} else {
+			cmd.Stdout = io.Discard
+			cmd.Stderr = io.Discard
+		}
+	} else {
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+	}
+	if err := cmd.Start(); err != nil {
+		if stdinPipe != nil {
+			_ = stdinPipe.Close()
+		}
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		return nil, fmt.Errorf("启动插件 %s 失败: %w", binPath, err)
+	}
+
+	doneCh := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		close(doneCh)
+	}()
+
+	client := vfsplugin.NewClient(sockPath)
+	if err := waitPluginReady(ctx, client, doneCh); err != nil {
+		if stdinPipe != nil {
+			_ = stdinPipe.Close()
+		}
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		<-doneCh
+		return nil, fmt.Errorf("插件 %s 就绪检查失败: %w", id, err)
+	}
+
+	manifest, err := client.Manifest(ctx)
+	if err != nil {
+		if stdinPipe != nil {
+			_ = stdinPipe.Close()
+		}
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		<-doneCh
+		return nil, fmt.Errorf("读取插件 %s Manifest 失败: %w", id, err)
+	}
+
+	proc := &managedProcess{
+		pluginID:   id,
+		binaryPath: binPath,
+		socketPath: sockPath,
+		cmd:        cmd,
+		stdinPipe:  stdinPipe,
+		logFile:    logFile,
+		client:     client,
+		manifest:   manifestVal(manifest),
+		doneCh:     doneCh,
+	}
+
+	m.mu.Lock()
+	m.procs[id] = proc
+	_ = m.writeSocketsFileLocked(m.snapshotSocketsLocked())
+	m.mu.Unlock()
+
+	m.logf("网盘插件已启动 | id=%s version=%s socket=%s", proc.manifest.ID, proc.manifest.Version, sockPath)
+	return proc, nil
+}
+
+func waitPluginReady(ctx context.Context, client *vfsplugin.Client, doneCh <-chan struct{}) error {
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		select {
+		case <-doneCh:
+			return fmt.Errorf("插件进程已提前退出")
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		pingCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		_, err := client.Health(pingCtx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("超时未响应 health: %w", err)
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+}
+
+func manifestVal(m *vfsplugin.Manifest) vfsplugin.Manifest {
+	if m == nil {
+		return vfsplugin.Manifest{}
+	}
+	return *m
+}
+
+func isProcessAlive(doneCh <-chan struct{}) bool {
+	if doneCh == nil {
+		return true
+	}
+	select {
+	case <-doneCh:
+		return false
+	default:
+		return true
+	}
+}
+
+func (m *Manager) discoverBinaries() map[string]string {
+	m.mu.Lock()
+	dirs := append([]string(nil), m.pluginDirs...)
+	m.mu.Unlock()
+
+	found := make(map[string]string)
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasPrefix(name, "hexgate-driver-") {
+				continue
+			}
+			id := strings.TrimPrefix(name, "hexgate-driver-")
+			if id == "" || found[id] != "" {
+				continue
+			}
+			full := filepath.Join(dir, name)
+			if info, statErr := os.Stat(full); statErr == nil && info.Mode()&0o111 != 0 {
+				found[id] = full
+			}
+		}
+	}
+	return found
+}
+
+func (m *Manager) findBinary(pluginID string) string {
+	m.mu.Lock()
+	dirs := append([]string(nil), m.pluginDirs...)
+	m.mu.Unlock()
+
+	target := "hexgate-driver-" + pluginID
+	for _, dir := range dirs {
+		full := filepath.Join(dir, target)
+		if info, err := os.Stat(full); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return full
+		}
+	}
+	return ""
+}
+
+func (m *Manager) snapshotSocketsLocked() map[string]string {
+	out := make(map[string]string, len(m.procs))
+	for id, proc := range m.procs {
+		if proc != nil && proc.socketPath != "" {
+			out[id] = proc.socketPath
+		}
+	}
+	return out
+}
+
+func (m *Manager) writeSocketsFileLocked(sockets map[string]string) error {
+	if strings.TrimSpace(m.socketsFile) == "" {
+		return nil
+	}
+	if len(sockets) == 0 {
+		_ = os.Remove(m.socketsFile)
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(m.socketsFile), 0o755); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(sockets, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := m.socketsFile + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, m.socketsFile)
+}
+
+func (m *Manager) lookupSocketFromFile(pluginID string) string {
+	m.mu.Lock()
+	file := m.socketsFile
+	m.mu.Unlock()
+	if strings.TrimSpace(file) == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return ""
+	}
+	var sockets map[string]string
+	if err := json.Unmarshal(raw, &sockets); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(sockets[pluginID])
+}
+
+func (m *Manager) buildDevPluginForTest(pluginID string) (string, error) {
+	m.buildMu.Lock()
+	defer m.buildMu.Unlock()
+
+	driverDir, repoRoot := findRepoDriverDir(pluginID)
+	if driverDir == "" {
+		return "", fmt.Errorf("未找到测试插件源码目录 drivers/%s", pluginID)
+	}
+
+	outDir := filepath.Join(os.TempDir(), "hexgate-dev-plugins-v1")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return "", err
+	}
+	binPath := filepath.Join(outDir, "hexgate-driver-"+pluginID)
+
+	lockFile, err := os.OpenFile(binPath+".lock", os.O_CREATE|os.O_RDWR, 0o644)
+	if err == nil {
+		defer lockFile.Close()
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX)
+		defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+	}
+
+	sdkDir := filepath.Join(repoRoot, "pkg", "vfsplugin")
+	if !needsDriverRebuild(binPath, driverDir, sdkDir) {
+		return binPath, nil
+	}
+
+	tmpBin := fmt.Sprintf("%s.tmp.%d", binPath, os.Getpid())
+	cmd := exec.Command("go", "build", "-o", tmpBin, ".")
+	cmd.Dir = driverDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		_ = os.Remove(tmpBin)
+		return "", fmt.Errorf("go build drivers/%s failed: %w\n%s", pluginID, err, string(out))
+	}
+	if err := os.Rename(tmpBin, binPath); err != nil {
+		_ = os.Remove(tmpBin)
+		return "", err
+	}
+	return binPath, nil
+}
+
+func needsDriverRebuild(binPath string, watchDirs ...string) bool {
+	binInfo, err := os.Stat(binPath)
+	if err != nil || binInfo.IsDir() || binInfo.Mode()&0o111 == 0 {
+		return true
+	}
+	binMod := binInfo.ModTime()
+	stale := false
+	for _, dir := range watchDirs {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil || d.IsDir() {
+				return nil
+			}
+			if info, err := d.Info(); err == nil && info.ModTime().After(binMod) {
+				stale = true
+			}
+			return nil
+		})
+		if stale {
+			return true
+		}
+	}
+	return false
+}
+
+func findRepoDriverDir(pluginID string) (driverDir, repoRoot string) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", ""
+	}
+	cur := wd
+	for {
+		candidate := filepath.Join(cur, "drivers", pluginID)
+		if info, err := os.Stat(filepath.Join(candidate, "go.mod")); err == nil && !info.IsDir() {
+			return candidate, cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", ""
+		}
+		cur = parent
+	}
+}

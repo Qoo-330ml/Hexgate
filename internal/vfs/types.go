@@ -4,11 +4,10 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"path"
-	"strings"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/driver115/models"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
 // Kind identifies a virtual filesystem storage backend.
@@ -103,50 +102,22 @@ type CDNClientProvider interface {
 
 // CleanPath normalizes a remote path to "/a/b" form, returning "/" for the root.
 func CleanPath(raw string) string {
-	trimmed := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
-	if trimmed == "" || trimmed == "/" || trimmed == "0" {
-		return "/"
-	}
-	cleaned := path.Clean("/" + trimmed)
-	if cleaned == "." {
-		return "/"
-	}
-	return cleaned
+	return vfsplugin.CleanPath(raw)
 }
 
 // JoinPath joins a normalized parent path and child name.
 func JoinPath(parent, child string) string {
-	base := CleanPath(parent)
-	part := strings.Trim(strings.TrimSpace(strings.ReplaceAll(child, "\\", "/")), "/")
-	if part == "" {
-		return base
-	}
-	if base == "/" {
-		return "/" + part
-	}
-	return base + "/" + part
+	return vfsplugin.JoinPath(parent, child)
 }
 
 // ParentPath returns the clean parent path for a remote path.
 func ParentPath(raw string) string {
-	clean := CleanPath(raw)
-	if clean == "/" {
-		return "/"
-	}
-	dir := path.Dir(clean)
-	if dir == "." {
-		return "/"
-	}
-	return dir
+	return vfsplugin.ParentPath(raw)
 }
 
 // ResolveRefAsPath converts either a path or root alias ("0", "") to a normalized slash path.
 func ResolveRefAsPath(ref string) string {
-	trimmed := strings.TrimSpace(ref)
-	if trimmed == "" || trimmed == "0" {
-		return "/"
-	}
-	return CleanPath(trimmed)
+	return vfsplugin.ResolveRefAsPath(ref)
 }
 
 // FromModelFile converts legacy 115 models.File into a VFS Entry.

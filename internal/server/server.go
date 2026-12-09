@@ -2,12 +2,15 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -19,6 +22,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/iplocation"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
+	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 	"github.com/Qoo-330ml/Hexgate/internal/upload"
 )
 
@@ -88,6 +92,18 @@ func Run(opts Options) {
 	initNotificationHook()
 	locationService = iplocation.NewService(config.IPLocation, store)
 
+	cfgDir := filepath.Dir(configPath)
+	pluginhost.Default().Configure(pluginhost.Options{
+		RunDir:      filepath.Join(cfgDir, "run", "plugins"),
+		StateDir:    filepath.Join(cfgDir, "plugins", "state"),
+		SocketsFile: filepath.Join(cfgDir, "run", "plugin_sockets.json"),
+		Logger:      logger.Infof,
+	})
+	if err := pluginhost.Default().StartAll(context.Background()); err != nil {
+		logger.Warnf("启动外部网盘插件告警: %v", err)
+	}
+	defer pluginhost.Default().StopAll()
+
 	if err := EnsureCaddyfile(CaddyfileOptions{
 		ConfigPath: configPath,
 	}); err != nil {
@@ -135,7 +151,17 @@ func Run(opts Options) {
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	if err := srv.ListenAndServe(); err != nil {
+
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSig()
+	go func() {
+		<-sigCtx.Done()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Fatalf("服务器启动失败: %v", err)
 	}
 }
