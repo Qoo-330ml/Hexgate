@@ -237,9 +237,9 @@ func (i *panSouInstance) SearchSources(ctx context.Context, req vfsplugin.Source
 
 func (i *panSouInstance) queryPanSou(ctx context.Context, kw string, providers []string) ([]byte, error) {
 	payload := map[string]any{
-		"kw":   kw,
-		"res":  "merge",
-		"src":  "all",
+		"kw":  kw,
+		"res": "merge",
+		"src": "all",
 	}
 	if len(providers) > 0 {
 		payload["cloud_types"] = providers
@@ -317,14 +317,14 @@ func mapHTTPStatusError(status int, prefix string) error {
 }
 
 type panSouRecord struct {
-	URL         string
-	Password    string
-	Note        string
-	Title       string
-	Source      string
-	Datetime    string
-	Provider    string
-	SizeBytes   int64
+	URL       string
+	Password  string
+	Note      string
+	Title     string
+	Source    string
+	Datetime  string
+	Provider  string
+	SizeBytes int64
 }
 
 func parsePanSouPayload(raw []byte, allowProviders []string) []vfsplugin.SourceItem {

@@ -58,8 +58,8 @@ func NewRemoteDownloaderClientWithPolicy(mgr *Manager, cfg vfsplugin.InstanceCon
 	return c, nil
 }
 
-func (r *RemoteDownloaderClient) PluginType() string                     { return r.pluginType }
-func (r *RemoteDownloaderClient) InstanceID() string                     { return r.cfg.ID }
+func (r *RemoteDownloaderClient) PluginType() string                       { return r.pluginType }
+func (r *RemoteDownloaderClient) InstanceID() string                       { return r.cfg.ID }
 func (r *RemoteDownloaderClient) InstanceConfig() vfsplugin.InstanceConfig { return r.cfg }
 
 // SetHostPolicy updates API QPS and concurrency limits on this downloader instance.

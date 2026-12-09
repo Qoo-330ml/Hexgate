@@ -31,7 +31,7 @@ jobs:
 
       - name: 检查 gofmt
         run: |
-          unformatted=$(gofmt -l ./cmd ./internal ./pkg ./plugins ./drivers)
+          unformatted=$(gofmt -l ./cmd ./internal ./pkg ./plugins ./drivers ./sources ./downloaders)
           if [ -n "$unformatted" ]; then
             echo "以下文件未通过 gofmt，请执行 gofmt -w："
             echo "$unformatted"
@@ -43,7 +43,7 @@ jobs:
 
       - name: 校验纯内核依赖树
         run: |
-          bad=$(GOWORK=off go list -deps ./cmd/server ./cmd/caddy | grep -E "driver115|driver115open|webdav|openlist|aliyun-oss|crypt2go|aead/ecdh" || true)
+          bad=$(GOWORK=off go list -deps ./cmd/server ./cmd/caddy ./cmd/hexpool | grep -E "driver115|driver115open|webdav|openlist|aliyun-oss|crypt2go|aead/ecdh" || true)
           if [ -n "$bad" ]; then
             echo "发现非内核驱动依赖："
             echo "$bad"
@@ -56,11 +56,19 @@ jobs:
       - name: go vet
         run: GOWORK=off go vet ./...
 
-      - name: 构建外置驱动插件
+      - name: 构建外置插件（存储/资源源/下载器）
         run: |
           for drv in webdav openlist 115; do
             GOWORK=off go build -C "drivers/${drv}" ./...
             GOWORK=off go vet -C "drivers/${drv}" ./...
+          done
+          for src in pansou tg http torznab pt; do
+            GOWORK=off go build -C "sources/${src}" ./...
+            GOWORK=off go vet -C "sources/${src}" ./...
+          done
+          for dl in qbittorrent transmission; do
+            GOWORK=off go build -C "downloaders/${dl}" ./...
+            GOWORK=off go vet -C "downloaders/${dl}" ./...
           done
 
       # 需要 CGO：gorm.io/driver/sqlite 基于 mattn/go-sqlite3
@@ -72,6 +80,12 @@ jobs:
           GOWORK=off go test -C pkg/vfsplugin -race -count=1 ./...
           for drv in webdav openlist 115; do
             GOWORK=off go test -C "drivers/${drv}" -race -count=1 ./...
+          done
+          for src in pansou tg http torznab pt; do
+            GOWORK=off go test -C "sources/${src}" -race -count=1 ./...
+          done
+          for dl in qbittorrent transmission; do
+            GOWORK=off go test -C "downloaders/${dl}" -race -count=1 ./...
           done
 
   frontend:

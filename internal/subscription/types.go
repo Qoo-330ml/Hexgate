@@ -168,47 +168,47 @@ type PrepareSubscriptionResult struct {
 }
 
 type CreateSubscriptionRequest struct {
-	Kind               string                `json:"kind"`
-	TMDBID             int                   `json:"tmdb_id"`
-	DoubanID           string                `json:"douban_id,omitempty"`
-	SelectionMode      string                `json:"selection_mode"` // "smart" | "rule"
-	RuleSetID          *uint                 `json:"rule_set_id,omitempty"`
-	SmartPolicy        *matcher.SmartPolicy  `json:"smart_policy,omitempty"`
-	Seasons            []int                 `json:"seasons,omitempty"`
-	FollowFuture       *bool                 `json:"follow_future,omitempty"`
-	EpisodeCaps        map[int]EpisodeCap    `json:"episode_caps,omitempty"`
-	TargetStorageID    string                `json:"target_storage_id,omitempty"`
-	PlaybackStorageID  string                `json:"playback_storage_id,omitempty"`
-	OrganizerTaskIndex *int                  `json:"organizer_task_index,omitempty"`
-	StrmTaskIndexes    []int                 `json:"strm_task_indexes,omitempty"`
-	DeliveryOrder      []string              `json:"delivery_order,omitempty"`
-	UpgradeEnabled     bool                  `json:"upgrade_enabled"`
-	PinnedShares       []PinnedShare         `json:"pinned_shares,omitempty"`
-	SourceIDs          []string              `json:"source_ids,omitempty"`
-	DownloaderID       string                `json:"downloader_id,omitempty"`
-	CreatedBy          string                `json:"created_by,omitempty"`
-	Origin             string                `json:"origin,omitempty"`
+	Kind               string               `json:"kind"`
+	TMDBID             int                  `json:"tmdb_id"`
+	DoubanID           string               `json:"douban_id,omitempty"`
+	SelectionMode      string               `json:"selection_mode"` // "smart" | "rule"
+	RuleSetID          *uint                `json:"rule_set_id,omitempty"`
+	SmartPolicy        *matcher.SmartPolicy `json:"smart_policy,omitempty"`
+	Seasons            []int                `json:"seasons,omitempty"`
+	FollowFuture       *bool                `json:"follow_future,omitempty"`
+	EpisodeCaps        map[int]EpisodeCap   `json:"episode_caps,omitempty"`
+	TargetStorageID    string               `json:"target_storage_id,omitempty"`
+	PlaybackStorageID  string               `json:"playback_storage_id,omitempty"`
+	OrganizerTaskIndex *int                 `json:"organizer_task_index,omitempty"`
+	StrmTaskIndexes    []int                `json:"strm_task_indexes,omitempty"`
+	DeliveryOrder      []string             `json:"delivery_order,omitempty"`
+	UpgradeEnabled     bool                 `json:"upgrade_enabled"`
+	PinnedShares       []PinnedShare        `json:"pinned_shares,omitempty"`
+	SourceIDs          []string             `json:"source_ids,omitempty"`
+	DownloaderID       string               `json:"downloader_id,omitempty"`
+	CreatedBy          string               `json:"created_by,omitempty"`
+	Origin             string               `json:"origin,omitempty"`
 }
 
 type UpdateSubscriptionRequest struct {
-	SelectionMode      *string               `json:"selection_mode,omitempty"`
-	RuleSetID          *uint                 `json:"rule_set_id,omitempty"`
-	SmartPolicy        *matcher.SmartPolicy  `json:"smart_policy,omitempty"`
-	Seasons            []int                 `json:"seasons,omitempty"`
-	HasSeasons         bool                  `json:"-"`
-	FollowFuture       *bool                 `json:"follow_future,omitempty"`
-	EpisodeCaps        map[int]EpisodeCap    `json:"episode_caps,omitempty"`
-	HasEpisodeCaps     bool                  `json:"-"`
-	TargetStorageID    *string               `json:"target_storage_id,omitempty"`
-	PlaybackStorageID  *string               `json:"playback_storage_id,omitempty"`
-	OrganizerTaskIndex *int                  `json:"organizer_task_index,omitempty"`
-	StrmTaskIndexes    []int                 `json:"strm_task_indexes,omitempty"`
-	DeliveryOrder      []string              `json:"delivery_order,omitempty"`
-	UpgradeEnabled     *bool                 `json:"upgrade_enabled,omitempty"`
-	PinnedShares       []PinnedShare         `json:"pinned_shares,omitempty"`
-	HasPinnedShares    bool                  `json:"-"`
-	SourceIDs          []string              `json:"source_ids,omitempty"`
-	DownloaderID       *string               `json:"downloader_id,omitempty"`
+	SelectionMode      *string              `json:"selection_mode,omitempty"`
+	RuleSetID          *uint                `json:"rule_set_id,omitempty"`
+	SmartPolicy        *matcher.SmartPolicy `json:"smart_policy,omitempty"`
+	Seasons            []int                `json:"seasons,omitempty"`
+	HasSeasons         bool                 `json:"-"`
+	FollowFuture       *bool                `json:"follow_future,omitempty"`
+	EpisodeCaps        map[int]EpisodeCap   `json:"episode_caps,omitempty"`
+	HasEpisodeCaps     bool                 `json:"-"`
+	TargetStorageID    *string              `json:"target_storage_id,omitempty"`
+	PlaybackStorageID  *string              `json:"playback_storage_id,omitempty"`
+	OrganizerTaskIndex *int                 `json:"organizer_task_index,omitempty"`
+	StrmTaskIndexes    []int                `json:"strm_task_indexes,omitempty"`
+	DeliveryOrder      []string             `json:"delivery_order,omitempty"`
+	UpgradeEnabled     *bool                `json:"upgrade_enabled,omitempty"`
+	PinnedShares       []PinnedShare        `json:"pinned_shares,omitempty"`
+	HasPinnedShares    bool                 `json:"-"`
+	SourceIDs          []string             `json:"source_ids,omitempty"`
+	DownloaderID       *string              `json:"downloader_id,omitempty"`
 }
 
 // WantedSelectionState persists smart-waiting countdowns, release predictions,
@@ -234,22 +234,22 @@ type WantedSelectionState struct {
 }
 
 type WantedItemView struct {
-	ID                 uint                     `json:"id"`
-	SeasonNumber       int                      `json:"season_number"`
-	EpisodeNumber      int                      `json:"episode_number"`
-	InScope            bool                     `json:"in_scope"`
-	AirDate            string                   `json:"air_date,omitempty"`
-	Status             string                   `json:"status"`
-	SelectionState     *WantedSelectionState    `json:"selection_state,omitempty"`
-	NextSearchAt       *time.Time               `json:"next_search_at,omitempty"`
-	SearchAttempts     int                      `json:"search_attempts"`
-	CurrentQuality     *matcher.QualitySnapshot `json:"current_quality,omitempty"`
-	CurrentFilePath    string                   `json:"current_file_path,omitempty"`
-	CurrentStorageID   string                   `json:"current_storage_id,omitempty"`
-	LockedSeriesKey    string                   `json:"locked_series_key,omitempty"`
-	EmbySynced         bool                     `json:"emby_synced"`
-	GrabbedAt          *time.Time               `json:"grabbed_at,omitempty"`
-	FulfilledAt        *time.Time               `json:"fulfilled_at,omitempty"`
+	ID               uint                     `json:"id"`
+	SeasonNumber     int                      `json:"season_number"`
+	EpisodeNumber    int                      `json:"episode_number"`
+	InScope          bool                     `json:"in_scope"`
+	AirDate          string                   `json:"air_date,omitempty"`
+	Status           string                   `json:"status"`
+	SelectionState   *WantedSelectionState    `json:"selection_state,omitempty"`
+	NextSearchAt     *time.Time               `json:"next_search_at,omitempty"`
+	SearchAttempts   int                      `json:"search_attempts"`
+	CurrentQuality   *matcher.QualitySnapshot `json:"current_quality,omitempty"`
+	CurrentFilePath  string                   `json:"current_file_path,omitempty"`
+	CurrentStorageID string                   `json:"current_storage_id,omitempty"`
+	LockedSeriesKey  string                   `json:"locked_series_key,omitempty"`
+	EmbySynced       bool                     `json:"emby_synced"`
+	GrabbedAt        *time.Time               `json:"grabbed_at,omitempty"`
+	FulfilledAt      *time.Time               `json:"fulfilled_at,omitempty"`
 }
 
 type SubscriptionSummary struct {
@@ -312,12 +312,12 @@ type HealthReport struct {
 }
 
 type CandidateEvaluationResult struct {
-	SubscriptionID uint                  `json:"subscription_id"`
-	MediaTitle     string                `json:"media_title"`
-	Identity       matcher.IdentityMatch `json:"identity"`
+	SubscriptionID uint                    `json:"subscription_id"`
+	MediaTitle     string                  `json:"media_title"`
+	Identity       matcher.IdentityMatch   `json:"identity"`
 	Parsed         matcher.ParsedCandidate `json:"parsed"`
-	Verdict        *matcher.RuleVerdict  `json:"verdict,omitempty"`
-	Watchable      bool                  `json:"watchable"`
-	SmartEligible  bool                  `json:"smart_eligible"`
-	SmartReason    string                `json:"smart_reason,omitempty"`
+	Verdict        *matcher.RuleVerdict    `json:"verdict,omitempty"`
+	Watchable      bool                    `json:"watchable"`
+	SmartEligible  bool                    `json:"smart_eligible"`
+	SmartReason    string                  `json:"smart_reason,omitempty"`
 }

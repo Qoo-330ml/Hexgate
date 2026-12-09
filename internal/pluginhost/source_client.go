@@ -59,8 +59,8 @@ func NewRemoteSourceClientWithPolicy(mgr *Manager, cfg vfsplugin.InstanceConfig,
 	return c, nil
 }
 
-func (r *RemoteSourceClient) PluginType() string               { return r.pluginType }
-func (r *RemoteSourceClient) InstanceID() string               { return r.cfg.ID }
+func (r *RemoteSourceClient) PluginType() string                       { return r.pluginType }
+func (r *RemoteSourceClient) InstanceID() string                       { return r.cfg.ID }
 func (r *RemoteSourceClient) InstanceConfig() vfsplugin.InstanceConfig { return r.cfg }
 
 // SetHostPolicy updates interval+jitter, API QPS, and concurrency limits on this source instance.

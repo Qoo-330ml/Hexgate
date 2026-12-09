@@ -40,19 +40,19 @@ const (
 // MediaItem stores the minimal TMDB-anchored identity closure needed for
 // subscription matching, release-schedule tracking, and on-demand twin checks.
 type MediaItem struct {
-	ID                  uint       `gorm:"primaryKey" json:"id"`
-	Kind                string     `gorm:"size:16;not null;uniqueIndex:uniq_media_item_kind_tmdb" json:"kind"`
-	TMDBID              int        `gorm:"not null;uniqueIndex:uniq_media_item_kind_tmdb" json:"tmdb_id"`
-	IMDbID              string     `gorm:"size:32;index:idx_media_items_imdb" json:"imdb_id"`
-	DoubanID            string     `gorm:"size:32;index:idx_media_items_douban" json:"douban_id"`
-	Title               string     `gorm:"size:512;not null" json:"title"`
-	OriginalTitle       string     `gorm:"size:512" json:"original_title"`
-	Year                int        `json:"year"`
-	OriginalLanguage    string     `gorm:"size:16" json:"original_language"`
-	OriginCountriesJSON string     `gorm:"type:text" json:"origin_countries_json"`
-	GenreIDsJSON        string     `gorm:"type:text" json:"genre_ids_json"`
-	StudiosJSON         string     `gorm:"type:text" json:"studios_json"`
-	AliasesJSON         string     `gorm:"type:text" json:"aliases_json"`
+	ID                  uint   `gorm:"primaryKey" json:"id"`
+	Kind                string `gorm:"size:16;not null;uniqueIndex:uniq_media_item_kind_tmdb" json:"kind"`
+	TMDBID              int    `gorm:"not null;uniqueIndex:uniq_media_item_kind_tmdb" json:"tmdb_id"`
+	IMDbID              string `gorm:"size:32;index:idx_media_items_imdb" json:"imdb_id"`
+	DoubanID            string `gorm:"size:32;index:idx_media_items_douban" json:"douban_id"`
+	Title               string `gorm:"size:512;not null" json:"title"`
+	OriginalTitle       string `gorm:"size:512" json:"original_title"`
+	Year                int    `json:"year"`
+	OriginalLanguage    string `gorm:"size:16" json:"original_language"`
+	OriginCountriesJSON string `gorm:"type:text" json:"origin_countries_json"`
+	GenreIDsJSON        string `gorm:"type:text" json:"genre_ids_json"`
+	StudiosJSON         string `gorm:"type:text" json:"studios_json"`
+	AliasesJSON         string `gorm:"type:text" json:"aliases_json"`
 	// IdentityTwinsJSON uses three-state semantics:
 	// nil = not probed yet; "[]" = probed with no twins; "[...]" = same-title same-year twins.
 	IdentityTwinsJSON   *string    `gorm:"type:text" json:"identity_twins_json"`
@@ -117,31 +117,31 @@ func (SmartSubscriptionMemory) TableName() string { return "smart_subscription_m
 
 // Subscription defines the expected unit set E and delivery routing for one MediaItem.
 type Subscription struct {
-	ID                   uint      `gorm:"primaryKey" json:"id"`
-	MediaItemID          uint      `gorm:"not null;uniqueIndex:uniq_subscription_media_item" json:"media_item_id"`
-	Status               string    `gorm:"size:32;not null;default:active;index:idx_subscriptions_status" json:"status"`
-	SelectionMode        string    `gorm:"size:16;not null;default:smart" json:"selection_mode"`
-	RuleSetID            *uint     `gorm:"index:idx_subscriptions_rule_set" json:"rule_set_id"`
-	SmartPolicyJSON      string    `gorm:"type:text" json:"smart_policy_json"`
-	SeasonsJSON          string    `gorm:"type:text" json:"seasons_json"`
-	FollowFuture         bool      `json:"follow_future"`
-	EpisodeCapsJSON      string    `gorm:"type:text" json:"episode_caps_json"`
-	EpisodeFloorsJSON    string    `gorm:"type:text" json:"episode_floors_json"`
-	EpisodeEvidenceJSON  string    `gorm:"type:text" json:"episode_evidence_json"`
-	TargetStorageID      string    `gorm:"size:128;index:idx_subscriptions_target_storage" json:"target_storage_id"`
-	PlaybackStorageID    string    `gorm:"size:128" json:"playback_storage_id"`
-	OrganizerTaskIndex   *int      `json:"organizer_task_index"`
-	StrmTaskIndexesJSON  string    `gorm:"type:text" json:"strm_task_indexes_json"`
-	DeliveryOrderJSON    string    `gorm:"type:text" json:"delivery_order_json"`
-	UpgradeEnabled       bool      `json:"upgrade_enabled"`
-	PinnedSharesJSON     string    `gorm:"type:text" json:"pinned_shares_json"`
-	SourceIDsJSON        string    `gorm:"type:text" json:"source_ids_json"`
-	DownloaderID         string    `gorm:"size:128" json:"downloader_id"`
-	LastActivityAt       time.Time `gorm:"index:idx_subscriptions_last_activity" json:"last_activity_at"`
-	CreatedBy            string    `gorm:"size:64" json:"created_by"`
-	Origin               string    `gorm:"size:64" json:"origin"`
-	CreatedAt            time.Time `gorm:"autoCreateTime" json:"created_at"`
-	UpdatedAt            time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+	ID                  uint      `gorm:"primaryKey" json:"id"`
+	MediaItemID         uint      `gorm:"not null;uniqueIndex:uniq_subscription_media_item" json:"media_item_id"`
+	Status              string    `gorm:"size:32;not null;default:active;index:idx_subscriptions_status" json:"status"`
+	SelectionMode       string    `gorm:"size:16;not null;default:smart" json:"selection_mode"`
+	RuleSetID           *uint     `gorm:"index:idx_subscriptions_rule_set" json:"rule_set_id"`
+	SmartPolicyJSON     string    `gorm:"type:text" json:"smart_policy_json"`
+	SeasonsJSON         string    `gorm:"type:text" json:"seasons_json"`
+	FollowFuture        bool      `json:"follow_future"`
+	EpisodeCapsJSON     string    `gorm:"type:text" json:"episode_caps_json"`
+	EpisodeFloorsJSON   string    `gorm:"type:text" json:"episode_floors_json"`
+	EpisodeEvidenceJSON string    `gorm:"type:text" json:"episode_evidence_json"`
+	TargetStorageID     string    `gorm:"size:128;index:idx_subscriptions_target_storage" json:"target_storage_id"`
+	PlaybackStorageID   string    `gorm:"size:128" json:"playback_storage_id"`
+	OrganizerTaskIndex  *int      `json:"organizer_task_index"`
+	StrmTaskIndexesJSON string    `gorm:"type:text" json:"strm_task_indexes_json"`
+	DeliveryOrderJSON   string    `gorm:"type:text" json:"delivery_order_json"`
+	UpgradeEnabled      bool      `json:"upgrade_enabled"`
+	PinnedSharesJSON    string    `gorm:"type:text" json:"pinned_shares_json"`
+	SourceIDsJSON       string    `gorm:"type:text" json:"source_ids_json"`
+	DownloaderID        string    `gorm:"size:128" json:"downloader_id"`
+	LastActivityAt      time.Time `gorm:"index:idx_subscriptions_last_activity" json:"last_activity_at"`
+	CreatedBy           string    `gorm:"size:64" json:"created_by"`
+	Origin              string    `gorm:"size:64" json:"origin"`
+	CreatedAt           time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt           time.Time `gorm:"autoUpdateTime" json:"updated_at"`
 }
 
 func (Subscription) TableName() string { return "subscriptions" }

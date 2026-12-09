@@ -50,7 +50,7 @@ type fakeDeliveryBackend struct {
 	onStageUpload   func(req StageUploadRequest)
 }
 
-func (f *fakeDeliveryBackend) StorageProvider(string) string    { return f.provider }
+func (f *fakeDeliveryBackend) StorageProvider(string) string     { return f.provider }
 func (f *fakeDeliveryBackend) SupportsShareTransfer(string) bool { return true }
 func (f *fakeDeliveryBackend) SupportsOfflineDownload(string) bool {
 	return true

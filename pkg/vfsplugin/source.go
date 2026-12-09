@@ -6,9 +6,9 @@ import "context"
 // Telegram channels, HTTP templates, Torznab/RSS, PT sites, or HexPool).
 type SourceItem struct {
 	ExternalID     string   `json:"external_id"`
-	SourceKind     string   `json:"source_kind"`               // "hexpool" | "cloud_share" | "torrent" | "magnet"
-	Provider       string   `json:"provider"`                  // "115" | "quark" | "123" | "aliyun" | "baidu" | "ed2k" | PT site_id | ...
-	Category       string   `json:"category,omitempty"`        // "movie" | "tv" | "documentary" | "anime" | "other"
+	SourceKind     string   `json:"source_kind"`        // "hexpool" | "cloud_share" | "torrent" | "magnet"
+	Provider       string   `json:"provider"`           // "115" | "quark" | "123" | "aliyun" | "baidu" | "ed2k" | PT site_id | ...
+	Category       string   `json:"category,omitempty"` // "movie" | "tv" | "documentary" | "anime" | "other"
 	Title          string   `json:"title"`
 	Subtitle       string   `json:"subtitle,omitempty"`
 	DetailURL      string   `json:"detail_url,omitempty"`

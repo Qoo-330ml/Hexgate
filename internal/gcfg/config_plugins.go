@@ -93,6 +93,7 @@ func (p PluginInstance) NormalizedCategory() string {
 		return "storage"
 	}
 }
+
 // ToStorageEntry projects a PluginInstance back to a legacy StorageEntry for backward compatibility.
 func (p PluginInstance) ToStorageEntry() StorageEntry {
 	return StorageEntry{

@@ -28,6 +28,9 @@ gen_strm
 gen_caddyfile
 caddy
 caddy-test
+server
+hexpool
+dist/
 bin/
 docker-compose.yml
 .idea/

@@ -174,18 +174,18 @@ func (c *TMDBClient) FetchSubscriptionDetails(ctx context.Context, kind string, 
 	q.Set("append_to_response", "external_ids,alternative_titles,translations")
 
 	var raw struct {
-		ID               int    `json:"id"`
-		Title            string `json:"title"`
-		Name             string `json:"name"`
-		OriginalTitle    string `json:"original_title"`
-		OriginalName     string `json:"original_name"`
-		OriginalLanguage string `json:"original_language"`
-		Status           string `json:"status"`
-		ReleaseDate      string `json:"release_date"`
-		FirstAirDate     string `json:"first_air_date"`
-		PosterPath       string `json:"poster_path"`
-		BackdropPath     string `json:"backdrop_path"`
-		OriginCountry    []string `json:"origin_country"`
+		ID                  int      `json:"id"`
+		Title               string   `json:"title"`
+		Name                string   `json:"name"`
+		OriginalTitle       string   `json:"original_title"`
+		OriginalName        string   `json:"original_name"`
+		OriginalLanguage    string   `json:"original_language"`
+		Status              string   `json:"status"`
+		ReleaseDate         string   `json:"release_date"`
+		FirstAirDate        string   `json:"first_air_date"`
+		PosterPath          string   `json:"poster_path"`
+		BackdropPath        string   `json:"backdrop_path"`
+		OriginCountry       []string `json:"origin_country"`
 		ProductionCountries []struct {
 			ISO string `json:"iso_3166_1"`
 		} `json:"production_countries"`

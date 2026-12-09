@@ -18,12 +18,12 @@ import (
 )
 
 type fakeDownloaderCatalog struct {
-	downloaders    []DownloaderInstanceDescriptor
-	tasks          map[string]*vfsplugin.DownloaderTask
-	submitCalls    []vfsplugin.DownloaderSubmitRequest
-	selectCalls    []vfsplugin.DownloaderSelectFilesRequest
-	resumedHashes  []string
-	deletedHashes  []string
+	downloaders   []DownloaderInstanceDescriptor
+	tasks         map[string]*vfsplugin.DownloaderTask
+	submitCalls   []vfsplugin.DownloaderSubmitRequest
+	selectCalls   []vfsplugin.DownloaderSelectFilesRequest
+	resumedHashes []string
+	deletedHashes []string
 }
 
 func newFakeDownloaderCatalog() *fakeDownloaderCatalog {
@@ -35,7 +35,9 @@ func newFakeDownloaderCatalog() *fakeDownloaderCatalog {
 	}
 }
 
-func (f *fakeDownloaderCatalog) ListActiveDownloaders() []DownloaderInstanceDescriptor { return f.downloaders }
+func (f *fakeDownloaderCatalog) ListActiveDownloaders() []DownloaderInstanceDescriptor {
+	return f.downloaders
+}
 func (f *fakeDownloaderCatalog) GetStatus(context.Context, string) (*vfsplugin.DownloaderStatusResponse, error) {
 	return &vfsplugin.DownloaderStatusResponse{OK: true, Version: "v5.0"}, nil
 }
@@ -116,7 +118,9 @@ func (f *fakeDownloaderCatalog) Resume(_ context.Context, _, infoHash string) er
 	}
 	return nil
 }
-func (f *fakeDownloaderCatalog) SetLocation(context.Context, string, string, string) error { return nil }
+func (f *fakeDownloaderCatalog) SetLocation(context.Context, string, string, string) error {
+	return nil
+}
 func (f *fakeDownloaderCatalog) DeleteTasks(_ context.Context, _ string, req vfsplugin.DownloaderDeleteRequest) (*vfsplugin.DownloaderDeleteResponse, error) {
 	for _, h := range req.Hashes {
 		f.deletedHashes = append(f.deletedHashes, h)

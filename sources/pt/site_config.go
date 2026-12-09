@@ -12,23 +12,23 @@ import (
 // SiteConfig declaratively describes a PT site's protocol, endpoints, selectors, and timezone.
 // Built-in presets can be overridden by placing <site_id>.yaml in data/site-configs/ or via instance extra yaml.
 type SiteConfig struct {
-	ID            string              `yaml:"id" json:"id"`
-	Name          string              `yaml:"name" json:"name"`
-	Driver        string              `yaml:"driver" json:"driver"` // "nexusphp" | "mteam_api"
-	BaseURL       string              `yaml:"base_url,omitempty" json:"base_url,omitempty"`
-	APIURL        string              `yaml:"api_url,omitempty" json:"api_url,omitempty"`
-	Timezone      string              `yaml:"timezone,omitempty" json:"timezone,omitempty"`
-	SearchPath    string              `yaml:"search_path,omitempty" json:"search_path,omitempty"`
-	SearchParam   string              `yaml:"search_param,omitempty" json:"search_param,omitempty"`
-	SearchAreaKey string              `yaml:"search_area_key,omitempty" json:"search_area_key,omitempty"`
-	IMDbAreaVal   string              `yaml:"imdb_area_val,omitempty" json:"imdb_area_val,omitempty"`
-	DoubanAreaVal string              `yaml:"douban_area_val,omitempty" json:"douban_area_val,omitempty"`
-	TitleAreaVal  string              `yaml:"title_area_val,omitempty" json:"title_area_val,omitempty"`
-	ExtraQuery    map[string]string   `yaml:"extra_query,omitempty" json:"extra_query,omitempty"`
-	Headers       map[string]string   `yaml:"headers,omitempty" json:"headers,omitempty"`
-	DownloadPath  string              `yaml:"download_path,omitempty" json:"download_path,omitempty"`
-	Selectors     NexusPHPSelectors   `yaml:"selectors,omitempty" json:"selectors,omitempty"`
-	AuthHints     []string            `yaml:"auth_hints,omitempty" json:"auth_hints,omitempty"`
+	ID            string            `yaml:"id" json:"id"`
+	Name          string            `yaml:"name" json:"name"`
+	Driver        string            `yaml:"driver" json:"driver"` // "nexusphp" | "mteam_api"
+	BaseURL       string            `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+	APIURL        string            `yaml:"api_url,omitempty" json:"api_url,omitempty"`
+	Timezone      string            `yaml:"timezone,omitempty" json:"timezone,omitempty"`
+	SearchPath    string            `yaml:"search_path,omitempty" json:"search_path,omitempty"`
+	SearchParam   string            `yaml:"search_param,omitempty" json:"search_param,omitempty"`
+	SearchAreaKey string            `yaml:"search_area_key,omitempty" json:"search_area_key,omitempty"`
+	IMDbAreaVal   string            `yaml:"imdb_area_val,omitempty" json:"imdb_area_val,omitempty"`
+	DoubanAreaVal string            `yaml:"douban_area_val,omitempty" json:"douban_area_val,omitempty"`
+	TitleAreaVal  string            `yaml:"title_area_val,omitempty" json:"title_area_val,omitempty"`
+	ExtraQuery    map[string]string `yaml:"extra_query,omitempty" json:"extra_query,omitempty"`
+	Headers       map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
+	DownloadPath  string            `yaml:"download_path,omitempty" json:"download_path,omitempty"`
+	Selectors     NexusPHPSelectors `yaml:"selectors,omitempty" json:"selectors,omitempty"`
+	AuthHints     []string          `yaml:"auth_hints,omitempty" json:"auth_hints,omitempty"`
 }
 
 // NexusPHPSelectors configures HTML table matching heuristics for NexusPHP-family sites.

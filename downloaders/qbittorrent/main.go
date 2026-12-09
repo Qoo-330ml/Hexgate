@@ -59,9 +59,9 @@ func (p *qbPlugin) Manifest() vfsplugin.Manifest {
 					Placeholder: "admin",
 				},
 				{
-					Key:         "password",
-					Label:       "密码",
-					Type:        "password",
+					Key:   "password",
+					Label: "密码",
+					Type:  "password",
 				},
 				{
 					Key:         "default_save_path",

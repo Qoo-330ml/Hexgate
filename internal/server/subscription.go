@@ -605,9 +605,9 @@ func listDownloaderTasksHandler(c *gin.Context) {
 
 	downloaders := cat.ListActiveDownloaders()
 	type downloaderTaskEntry struct {
-		DownloaderID   string                    `json:"downloader_id"`
-		DownloaderName string                    `json:"downloader_name"`
-		Task           vfsplugin.DownloaderTask  `json:"task"`
+		DownloaderID   string                   `json:"downloader_id"`
+		DownloaderName string                   `json:"downloader_name"`
+		Task           vfsplugin.DownloaderTask `json:"task"`
 	}
 	var all []downloaderTaskEntry
 	var warnings []string

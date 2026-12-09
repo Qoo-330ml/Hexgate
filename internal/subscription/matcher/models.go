@@ -160,13 +160,13 @@ func (q QualitySnapshot) MarshalFullJSON() (string, error) {
 
 // SmartPolicy configures the intelligent selection & waiting engine.
 type SmartPolicy struct {
-	TargetResolution   string   `json:"target_resolution"`    // "2160p"|"1080p"
-	TargetSource       string   `json:"target_source"`        // "remux"|"blu-ray"|"web-dl"
+	TargetResolution   string   `json:"target_resolution"` // "2160p"|"1080p"
+	TargetSource       string   `json:"target_source"`     // "remux"|"blu-ray"|"web-dl"
 	StrictResolution   bool     `json:"strict_resolution"`
 	AllowUpgrade       bool     `json:"allow_upgrade"`
-	WatchableLanguages []string `json:"watchable_languages"`  // default ["zh"]
-	MovieWaitHours     int      `json:"movie_wait_hours"`     // default 48
-	EpisodeWaitHours   int      `json:"episode_wait_hours"`   // default 24
+	WatchableLanguages []string `json:"watchable_languages"` // default ["zh"]
+	MovieWaitHours     int      `json:"movie_wait_hours"`    // default 48
+	EpisodeWaitHours   int      `json:"episode_wait_hours"`  // default 24
 	ExcludeDVP5        bool     `json:"exclude_dv_p5"`
 }
 
