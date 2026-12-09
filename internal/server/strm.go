@@ -83,6 +83,7 @@ func runStrmTaskBlocking(ctx context.Context, taskIndex int) error {
 	strmCancel = cancel
 	strmMu.Unlock()
 
+	defer cancel()
 	defer finishStrmGeneration()
 	return runStrmTask(ctx, taskIndex)
 }
@@ -115,6 +116,7 @@ func runStrmTaskForEntriesBlocking(ctx context.Context, taskIndex int, entries [
 	strmCancel = cancel
 	strmMu.Unlock()
 
+	defer cancel()
 	defer finishStrmGeneration()
 	return runStrmTaskWithEntries(ctx, taskIndex, entries)
 }
@@ -276,11 +278,9 @@ func runStrmTaskWithEntries(ctx context.Context, taskIndex int, entries []strm.M
 		}
 		outputs := map[string][]string{}
 		for _, configuredTask := range cfg.Strm.Tasks {
-			if configuredTask.Enabled {
-				root, err := filepath.Abs(firstNonEmptyString(configuredTask.OutputDir, cfg.Strm.OutputDir))
-				if err == nil {
-					outputs[root] = nil
-				}
+			root, err := filepath.Abs(firstNonEmptyString(configuredTask.OutputDir, cfg.Strm.OutputDir))
+			if err == nil {
+				outputs[root] = nil
 			}
 		}
 		outputRoot, _ := filepath.Abs(outputDir)

@@ -3,6 +3,7 @@ package organizer
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
@@ -25,6 +26,16 @@ func (s *Service) buildDualDriverForTaskWithOverride(cfg *gcfg.Config, taskIndex
 	requested := strings.TrimSpace(overrideDriverName)
 	if requested == "" {
 		requested = strings.TrimSpace(task.DriverName)
+	}
+	if strings.HasPrefix(requested, "storage:") {
+		requested = strings.TrimSpace(strings.TrimPrefix(requested, "storage:"))
+	} else if strings.HasPrefix(requested, "plugin:") {
+		requested = strings.TrimSpace(strings.TrimPrefix(requested, "plugin:"))
+	} else if strings.HasPrefix(requested, "cookie:") {
+		rawIdx := strings.TrimSpace(strings.TrimPrefix(requested, "cookie:"))
+		if idx, err := strconv.Atoi(rawIdx); err == nil && idx >= 0 && idx < len(cfg.Cookies.MainCookies) {
+			requested = strings.TrimSpace(cfg.Cookies.MainCookies[idx].Name)
+		}
 	}
 
 	// 优先按名称或 ID 匹配统一插件实例（保留 HostPolicy 和 Extra）。

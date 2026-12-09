@@ -22,7 +22,33 @@ type ManualFile struct {
 	Path  string `json:"path"`
 	ID    string `json:"id,omitempty"`
 	IsDir bool   `json:"is_dir"`
-	Size  int64  `json:"size,omitempty"`
+	Size     int64  `json:"size,omitempty"`
+	PickCode string `json:"pick_code,omitempty"`
+	Sha1     string `json:"sha1,omitempty"`
+}
+
+func (s *Service) RunManualTaskWithDriverBlocking(ctx context.Context, index int, files []ManualFile, overrideDriverName string) (RunResult, error) {
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return RunResult{}, fmt.Errorf("识别整理任务已在运行中")
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	s.running = true
+	s.taskIndex = index
+	s.cancel = cancel
+	s.mu.Unlock()
+
+	defer func() {
+		cancel()
+		s.mu.Lock()
+		s.running = false
+		s.taskIndex = -1
+		s.cancel = nil
+		s.mu.Unlock()
+	}()
+
+	return s.RunManualTaskWithDriverResult(runCtx, index, files, overrideDriverName)
 }
 
 // RunManualTaskAsync runs an organizer task against only the supplied files.
@@ -98,6 +124,8 @@ func (s *Service) RunManualTaskWithDriverResult(ctx context.Context, index int, 
 			Name:      file.Name,
 			Path:      cleanRemotePath(file.Path),
 			Size:      file.Size,
+			PickCode:  file.PickCode,
+			Sha1:      file.Sha1,
 			IsDirFlag: boolToInt(file.IsDir),
 		})
 	}

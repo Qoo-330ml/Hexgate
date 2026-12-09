@@ -292,12 +292,6 @@ func WriteStrmFilesDetailed(redirectHost string, mode string, stripPrefix int, a
 			exists = true
 		}
 
-		if exists && mode != "overwrite" {
-			skipped++
-			log("跳过 (已存在): %s", strmRelPath)
-			continue
-		}
-
 		content := fmt.Sprintf("%s/strm/api/302?path=%s",
 			redirectHost, escapeStrmQueryValue(entry.Path))
 		if strings.TrimSpace(entry.StorageName) != "" {
@@ -306,6 +300,22 @@ func WriteStrmFilesDetailed(redirectHost string, mode string, stripPrefix int, a
 		} else if preferPickCode && entry.PickCode != "" {
 			content = fmt.Sprintf("%s/strm/api/302?pickcode=%s&path=%s",
 				redirectHost, escapeStrmQueryValue(entry.PickCode), escapeStrmQueryValue(entry.Path))
+		}
+
+		if exists && mode != "overwrite" {
+			shouldRefreshPickCode := false
+			if preferPickCode && entry.PickCode != "" {
+				if existingBytes, readErr := os.ReadFile(strmFullPath); readErr == nil {
+					if strings.TrimSpace(string(existingBytes)) != content {
+						shouldRefreshPickCode = true
+					}
+				}
+			}
+			if !shouldRefreshPickCode {
+				skipped++
+				log("跳过 (已存在): %s", strmRelPath)
+				continue
+			}
 		}
 
 		if err := os.MkdirAll(filepath.Dir(strmFullPath), 0755); err != nil {
@@ -754,6 +764,9 @@ func GenerateForPath(ctx context.Context, drv StrmDriver, rootPath, outputDir st
 		log("常规同步完成，共 %d 个条目", len(treeFiles))
 		allFiles = make([]MediaEntry, 0, len(treeFiles))
 		for _, f := range treeFiles {
+			if f.IsDir() {
+				continue
+			}
 			allFiles = append(allFiles, MediaEntry{Path: f.Path, PickCode: f.PickCode})
 		}
 		if len(allFiles) == 0 {

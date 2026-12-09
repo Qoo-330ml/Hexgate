@@ -61,6 +61,18 @@ func localOpHardlink(src, dst string) error {
 }
 
 func localOpCopy(src, dst string) error {
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return fmt.Errorf("读取源文件信息失败: %w", err)
+	}
+	if dstInfo, statErr := os.Stat(dst); statErr == nil {
+		if os.SameFile(srcInfo, dstInfo) {
+			return nil
+		}
+		if dstInfo.IsDir() {
+			return fmt.Errorf("目标路径已存在且是目录: %s", dst)
+		}
+	}
 	dir := filepath.Dir(dst)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("创建目标目录失败: %w", err)
@@ -70,13 +82,24 @@ func localOpCopy(src, dst string) error {
 		return fmt.Errorf("打开源文件失败: %w", err)
 	}
 	defer srcFile.Close()
-	dstFile, err := os.Create(dst)
+	tmpFile, err := os.CreateTemp(dir, ".hexgate-copy-*.tmp")
 	if err != nil {
-		return fmt.Errorf("创建目标文件失败: %w", err)
+		return fmt.Errorf("创建临时目标文件失败: %w", err)
 	}
-	defer dstFile.Close()
-	if _, err := io.Copy(dstFile, srcFile); err != nil {
+	tmpPath := tmpFile.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := io.Copy(tmpFile, srcFile); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
 		return fmt.Errorf("复制文件失败: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanup()
+		return fmt.Errorf("关闭目标文件失败: %w", err)
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		cleanup()
+		return fmt.Errorf("落盘目标文件失败: %w", err)
 	}
 	return nil
 }
@@ -310,6 +333,11 @@ func (s *Service) RunLocalTaskAndHint(ctx context.Context, index int, hint *Medi
 			if tooSmall(entry.Size, task.MinVideoSizeMB) {
 				stats.skipped++
 				s.log("info", "跳过过小文件: %s (%dMB < %dMB)", entry.Name, entry.Size/1024/1024, task.MinVideoSizeMB)
+				continue
+			}
+			if strings.TrimSpace(task.MovieDestPath) == "" {
+				stats.skipped++
+				s.log("info", "跳过散落视频文件（未配置电影目标目录）: %s", entry.Name)
 				continue
 			}
 			s.processLocalMovieFile(ctx, tmdb, &task, fileOp, entry, index, stats, cfg.Movie, skipIndex)
@@ -673,6 +701,9 @@ func (s *Service) processLocalTVDir(ctx context.Context, tmdb *TMDBClient, task 
 	processedSeasons := make(map[int]bool)
 
 	for _, sd := range subDirs {
+		if !looksLikeSeasonDir(sd.Name) {
+			continue
+		}
 		season := extractSeasonNumber(sd.Name)
 		children, err := readLocalDir(sd.Path)
 		if err != nil {
@@ -688,6 +719,9 @@ func (s *Service) processLocalTVDir(ctx context.Context, tmdb *TMDBClient, task 
 			}
 		}
 		seasonVideos = s.filterPendingLocalEntries(taskIndex, seasonVideos, stats, skipIndex)
+		if len(seasonVideos) == 0 {
+			continue
+		}
 		s.processLocalSeasonVideos(ctx, tmdb, task, fileOp, match, showDir, season, seasonVideos, taskIndex, stats, "tv")
 		processedSeasons[season] = true
 	}

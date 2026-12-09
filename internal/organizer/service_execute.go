@@ -213,6 +213,13 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				}
 				if existing != nil && existing.ID != "" {
 					if existing.ID != file.ID {
+						sameContent := existing.Sha1 != "" && file.Sha1 != "" && strings.EqualFold(existing.Sha1, file.Sha1)
+						if !sameContent {
+							stats.failed++
+							s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": "目标路径已存在不同文件，已保留源文件避免误删"})
+							s.log("warn", "目标路径已存在不同文件，保留源文件避免误删: src=%s dst=%s", currentPath, action.TargetPath)
+							continue
+						}
 						if err := drv.Delete(ctx, file.ID); err != nil {
 							stats.failed++
 							s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("删除重复来源文件失败: %v", err)})
@@ -301,7 +308,7 @@ func uniqueCleanPaths(paths []string) []string {
 
 func movedStrmEntry(path string, file *vfs.File) strm.MediaEntry {
 	entry := strm.MediaEntry{Path: path}
-	if file != nil {
+	if file != nil && !file.IsDir() {
 		entry.PickCode = file.PickCode
 	}
 	return entry

@@ -82,8 +82,8 @@ func TestStrmOutputTaskCountDetectsSharedOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strmOutputTaskCount(cfg, absolute); got != 2 {
-		t.Fatalf("task count = %d, want 2", got)
+	if got := strmOutputTaskCount(cfg, absolute); got != 3 {
+		t.Fatalf("task count = %d, want 3 (including disabled task to protect shared output dir)", got)
 	}
 }
 

@@ -16,11 +16,20 @@ type Service struct {
 	configPath string
 	logger     *zap.SugaredLogger
 	store      *database.Store
+	doubanOnce sync.Once
+	douban     *DoubanClient
 	mu         sync.Mutex
 	running    bool
 	taskIndex  int
 	cancel     context.CancelFunc
 	afterRun   func(index int, result RunResult)
+}
+
+func (s *Service) getDoubanClient() *DoubanClient {
+	s.doubanOnce.Do(func() {
+		s.douban = NewDoubanClient()
+	})
+	return s.douban
 }
 
 type RunStatus struct {
@@ -176,10 +185,17 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 	if err != nil {
 		return RunResult{}, err
 	}
-	s.recordShareTransferOriginalNames(shareCtx)
-	if shareCtx != nil && shareCtx.snapshotID != 0 {
-		if err := s.store.CompleteShareTransferSnapshot(shareCtx.snapshotID, "", shareCtx.deleted, shareCtx.pending); err != nil {
-			return RunResult{}, fmt.Errorf("完成分享转存快照失败: %w", err)
+	if stats.failed == 0 {
+		s.recordShareTransferOriginalNames(shareCtx)
+		if shareCtx != nil {
+			for _, snapID := range shareCtx.snapshotIDs {
+				if snapID == 0 {
+					continue
+				}
+				if err := s.store.CompleteShareTransferSnapshot(snapID, "", shareCtx.deleted, shareCtx.pending); err != nil {
+					return RunResult{}, fmt.Errorf("完成分享转存快照失败: %w", err)
+				}
+			}
 		}
 	}
 	mediaContext := hint.effectiveContext()

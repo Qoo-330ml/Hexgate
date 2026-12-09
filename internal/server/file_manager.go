@@ -185,7 +185,7 @@ func list115ManagedFiles(c *gin.Context) {
 		}
 	}
 
-	current, err := resolveManagedCloudFolderForList(c.Request.Context(), remote.Driver, remote.CacheKey, currentPath)
+	current, err := resolveManagedCloudFolderForList(c.Request.Context(), remote.Driver, remote.CacheKey, currentPath, refresh)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -567,7 +567,7 @@ func organizeManagedFiles(c *gin.Context) {
 	if source != "local" {
 		selectedDriverName = firstFileManagerNonEmpty(req.SourceDriverName, req.DriverName)
 	}
-	result, err := orgService.RunManualTaskWithDriverResult(c.Request.Context(), req.TaskIndex, files, selectedDriverName)
+	result, err := orgService.RunManualTaskWithDriverBlocking(c.Request.Context(), req.TaskIndex, files, selectedDriverName)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -640,7 +640,7 @@ func manualOrganizerFiles(ctx context.Context, source string, req fileOperationR
 			path = name
 		}
 		fileID := firstFileManagerNonEmpty(item.ID, file.ID)
-		files = append(files, organizer.ManualFile{ID: fileID, Name: name, Path: path, IsDir: item.IsDir || file.IsDir(), Size: file.Size})
+		files = append(files, organizer.ManualFile{ID: fileID, Name: name, Path: path, IsDir: item.IsDir || file.IsDir(), Size: file.Size, PickCode: file.PickCode, Sha1: file.Sha1})
 		if item.IsDir || file.IsDir() {
 			entries, err := remote.Driver.ExportDirTreeEntries(ctx, fileID, path, 5*time.Minute)
 			if err != nil {
@@ -651,7 +651,7 @@ func manualOrganizerFiles(ctx context.Context, source string, req fileOperationR
 				if entryPath == "" {
 					entryPath = clean115ManagedPath(path + "/" + entry.Name)
 				}
-				files = append(files, organizer.ManualFile{ID: entry.ID, Name: entry.Name, Path: entryPath, IsDir: entry.IsDir(), Size: entry.Size})
+				files = append(files, organizer.ManualFile{ID: entry.ID, Name: entry.Name, Path: entryPath, IsDir: entry.IsDir(), Size: entry.Size, PickCode: entry.PickCode, Sha1: entry.Sha1})
 			}
 		}
 	}
@@ -700,7 +700,13 @@ func copy115ToLocal(ctx context.Context, req fileOperationRequest) (bridgeCopyRe
 			continue
 		}
 		file.Path = item.Path
-		if err := download115File(ctx, drv, file, filepath.Join(targetDir, file.Name)); err != nil {
+		localDest, pathErr := safeLocalChildPath(targetDir, file.Name)
+		if pathErr != nil {
+			result.Failed++
+			result.Failures = append(result.Failures, fmt.Sprintf("%s: %v", item.Name, pathErr))
+			continue
+		}
+		if err := download115File(ctx, drv, file, localDest); err != nil {
 			result.Failed++
 			result.Failures = append(result.Failures, fmt.Sprintf("%s: %v", item.Name, err))
 			continue
@@ -795,8 +801,11 @@ func download115Folder(ctx context.Context, drv *dualdriver.DualDriver, item rap
 	if root.PickCode == "" {
 		return 0, fmt.Errorf("源文件夹缺少 PickCode")
 	}
-	folderRoot := filepath.Join(targetDir, item.Name)
-	if err := os.Mkdir(folderRoot, 0o755); err != nil {
+	folderRoot, err := safeLocalChildPath(targetDir, item.Name)
+	if err != nil {
+		return 0, err
+	}
+	if err := os.Mkdir(folderRoot, 0o755); err != nil && !os.IsExist(err) {
 		return 0, err
 	}
 	parent := clean115ManagedPath(filepath.Dir(clean115ManagedPath(item.Path)))
@@ -812,7 +821,10 @@ func download115Folder(ctx context.Context, drv *dualdriver.DualDriver, item rap
 		if relative == "" || relative == "." || relative == item.Name {
 			return nil
 		}
-		localPath := filepath.Join(targetDir, filepath.FromSlash(relative))
+		localPath, pathErr := safeLocalSubPath(targetDir, relative)
+		if pathErr != nil {
+			return pathErr
+		}
 		if file.IsDir() {
 			return os.Mkdir(localPath, 0o755)
 		}
@@ -867,15 +879,38 @@ func download115URLToFile(ctx context.Context, info *vfs.DownloadInfo, targetPat
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("下载返回状态码 %d", resp.StatusCode)
 	}
-	out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if _, statErr := os.Stat(targetPath); statErr == nil {
+		return fmt.Errorf("目标文件已存在: %s", filepath.Base(targetPath))
+	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(targetPath), ".hexgate-dl-*.tmp")
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-	if _, err := io.Copy(out, resp.Body); err != nil {
+	tmpPath := tmpFile.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := io.Copy(tmpFile, resp.Body); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
 		return err
 	}
-	return out.Sync()
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 func uploadLocalFolder(ctx context.Context, drv *dualdriver.DualDriver, localRoot, rootName, basePath string, targetDirs map[string]*vfs.File, targetChildren map[string][]vfs.File, result *bridgeCopyResult) error {
@@ -1490,7 +1525,7 @@ func findMatchingTargetFile(sourceFile *vfs.File, targetChildren []vfs.File) (*v
 		if targetChildren[i].Name != sourceFile.Name {
 			continue
 		}
-		if !targetChildren[i].IsDir() && strings.EqualFold(targetChildren[i].Sha1, sourceFile.Sha1) {
+		if !targetChildren[i].IsDir() && sourceFile.Sha1 != "" && targetChildren[i].Sha1 != "" && strings.EqualFold(targetChildren[i].Sha1, sourceFile.Sha1) {
 			return &targetChildren[i], nil
 		}
 		return nil, fmt.Errorf("目标目录已存在同名项目: %s", sourceFile.Name)

@@ -89,7 +89,9 @@ func resolveRemoteOrganizerRecordFile(ctx context.Context, pathCache *organizerP
 				continue
 			}
 			seenPickCodes[pickCode] = true
-			legacyIdentityAttempted = true
+			if !isPathBasedFileID(pickCode) {
+				legacyIdentityAttempted = true
+			}
 			file, err := drv.GetFileByPickCode(ctx, pickCode)
 			if err == nil && file != nil && file.PickCode == "" {
 				file.PickCode = pickCode

@@ -11,10 +11,16 @@ const MaxOutputNameBytes = 240
 
 func RelativeOutputPath(path, cleanRoot string, stripPrefix int) string {
 	relPath := path
-	if strings.HasPrefix(relPath, cleanRoot) {
-		relPath = relPath[len(cleanRoot):]
-	} else if strings.HasPrefix(relPath, "/"+cleanRoot) {
-		relPath = relPath[len("/"+cleanRoot):]
+	if cleanRoot != "" {
+		if relPath == cleanRoot {
+			relPath = ""
+		} else if strings.HasPrefix(relPath, cleanRoot+"/") {
+			relPath = relPath[len(cleanRoot)+1:]
+		} else if relPath == "/"+cleanRoot {
+			relPath = ""
+		} else if strings.HasPrefix(relPath, "/"+cleanRoot+"/") {
+			relPath = relPath[len("/"+cleanRoot)+1:]
+		}
 	}
 	relPath = strings.TrimLeft(relPath, "/")
 

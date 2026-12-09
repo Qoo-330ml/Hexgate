@@ -83,6 +83,9 @@ func TestHandleEmbyDeletedPathDeletesWebDAVByStrmStorageParam(t *testing.T) {
 	}
 
 	cfg := &gcfg.Config{
+		Strm: gcfg.StrmConfig{
+			OutputDir: dir,
+		},
 		Storages: []gcfg.StorageEntry{
 			{
 				Name:     "mock-dav",

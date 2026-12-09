@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -19,12 +20,13 @@ type shareTransferOriginalFile struct {
 }
 
 type shareTransferRunContext struct {
-	snapshotID uint
-	shareCode  string
-	savePath   string
-	files      []shareTransferOriginalFile
-	deleted    int
-	pending    int
+	snapshotID  uint
+	snapshotIDs []uint
+	shareCode   string
+	savePath    string
+	files       []shareTransferOriginalFile
+	deleted     int
+	pending     int
 }
 
 func (s *Service) applyShareTransferOriginalNameFilter(ctx context.Context, drv *dualdriver.DualDriver, pathCache *organizerPathCache, taskIndex int, task gcfg.OrganizerTask, mediaExts map[string]bool, root *treeNode, hint *MediaHint) (*shareTransferRunContext, error) {
@@ -93,11 +95,22 @@ func (s *Service) applyShareTransferOriginalNameFilter(ctx context.Context, drv 
 	deletePaths := map[string]bool{}
 	keepFiles := make([]shareTransferOriginalFile, 0, len(currentFiles))
 	for _, file := range currentFiles {
-		if existingNames[database.NormalizeShareTransferOriginalName(file.Name)] {
+		if isDistinctShareTransferOriginalName(file.Name) && existingNames[database.NormalizeShareTransferOriginalName(file.Name)] {
 			deletePaths[cleanRemotePath(file.Path)] = true
 			continue
 		}
 		keepFiles = append(keepFiles, file)
+	}
+	snapshotIDs := make([]uint, 0, len(pendingSnapshots))
+	for _, pending := range pendingSnapshots {
+		snapshotIDs = append(snapshotIDs, pending.ID)
+	}
+	if task.DryRun {
+		pruned := pruneTreePaths(root, deletePaths)
+		if len(currentFiles) > 0 {
+			s.log("info", "[dry-run] 分享转存结构已解析: %d 个快照，%d 个媒体文件，计划去重跳过 %d 个（dry-run 不删除云盘文件），待整理 %d 个", len(pendingSnapshots), len(currentFiles), pruned, len(keepFiles))
+		}
+		return &shareTransferRunContext{snapshotID: pendingSnapshots[0].ID, snapshotIDs: snapshotIDs, shareCode: pendingSnapshots[0].ShareCode, savePath: pendingSnapshots[0].SavePath, files: keepFiles, deleted: 0, pending: len(keepFiles)}, nil
 	}
 	filesPayload, err := json.Marshal(currentFiles)
 	if err != nil {
@@ -108,15 +121,28 @@ func (s *Service) applyShareTransferOriginalNameFilter(ctx context.Context, drv 
 			return nil, fmt.Errorf("保存分享转存结构失败: %w", err)
 		}
 	}
-	deleted := s.deleteShareTransferDuplicateFiles(ctx, drv, pathCache, deletePaths)
-	pruned := pruneTreePaths(root, deletePaths)
-	if pruned > deleted {
-		deleted = pruned
+	deletedPaths := s.deleteShareTransferDuplicateFilesReturningPaths(ctx, drv, pathCache, deletePaths)
+	deleted := len(deletedPaths)
+	if deleted > 0 {
+		pruneTreePaths(root, deletedPaths)
 	}
 	if len(currentFiles) > 0 {
 		s.log("info", "分享转存结构已解析: %d 个快照，%d 个媒体文件，已整理原始名命中删除 %d 个，待整理 %d 个", len(pendingSnapshots), len(currentFiles), deleted, len(keepFiles))
 	}
-	return &shareTransferRunContext{snapshotID: pendingSnapshots[0].ID, shareCode: pendingSnapshots[0].ShareCode, savePath: pendingSnapshots[0].SavePath, files: keepFiles, deleted: deleted, pending: len(keepFiles)}, nil
+	return &shareTransferRunContext{snapshotID: pendingSnapshots[0].ID, snapshotIDs: snapshotIDs, shareCode: pendingSnapshots[0].ShareCode, savePath: pendingSnapshots[0].SavePath, files: keepFiles, deleted: deleted, pending: len(keepFiles)}, nil
+}
+
+func isDistinctShareTransferOriginalName(name string) bool {
+	stem := strings.TrimSpace(strings.TrimSuffix(filepath.Base(name), filepath.Ext(name)))
+	if len([]rune(stem)) < 6 {
+		return false
+	}
+	// Avoid matching generic episode-only names like "S01E01", "EP01", "01", "第01集" across unrelated shows.
+	parsed := ParseMediaName(name)
+	if strings.TrimSpace(parsed.Title) == "" {
+		return false
+	}
+	return true
 }
 
 func decodeStringList(payload string) ([]string, error) {
@@ -203,8 +229,13 @@ func collectShareTransferFiles(node *treeNode, mediaExts map[string]bool) []shar
 }
 
 func (s *Service) deleteShareTransferDuplicateFiles(ctx context.Context, drv *dualdriver.DualDriver, pathCache *organizerPathCache, deletePaths map[string]bool) int {
+	return len(s.deleteShareTransferDuplicateFilesReturningPaths(ctx, drv, pathCache, deletePaths))
+}
+
+func (s *Service) deleteShareTransferDuplicateFilesReturningPaths(ctx context.Context, drv *dualdriver.DualDriver, pathCache *organizerPathCache, deletePaths map[string]bool) map[string]bool {
+	deleted := make(map[string]bool)
 	if len(deletePaths) == 0 {
-		return 0
+		return deleted
 	}
 	fileIDs := make([]string, 0, len(deletePaths))
 	paths := make([]string, 0, len(deletePaths))
@@ -221,17 +252,18 @@ func (s *Service) deleteShareTransferDuplicateFiles(ctx context.Context, drv *du
 		paths = append(paths, path)
 	}
 	if len(fileIDs) == 0 {
-		return 0
+		return deleted
 	}
 	if err := drv.Delete(ctx, fileIDs...); err != nil {
 		s.log("error", "删除已整理重复文件失败: %v", err)
-		return 0
+		return deleted
 	}
 	for _, path := range paths {
 		pathCache.deletePath(path)
+		deleted[path] = true
 	}
 	s.log("info", "已删除分享转存重复文件: %d 个", len(fileIDs))
-	return len(fileIDs)
+	return deleted
 }
 
 func (s *Service) recordShareTransferOriginalNames(shareCtx *shareTransferRunContext) {

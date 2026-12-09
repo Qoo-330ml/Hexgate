@@ -130,6 +130,16 @@ func (w *strmDeleteWatcher) loop() {
 			if !ok {
 				return
 			}
+			if event.Has(fsnotify.Create) {
+				if info, err := os.Stat(event.Name); err == nil && info.IsDir() {
+					_ = filepath.WalkDir(event.Name, func(p string, d os.DirEntry, walkErr error) error {
+						if walkErr == nil && d != nil && d.IsDir() {
+							_ = w.fw.Add(p)
+						}
+						return nil
+					})
+				}
+			}
 			if event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename) {
 				if strings.EqualFold(filepath.Ext(event.Name), ".strm") {
 					go notifyEmbyPathRemoved(event.Name)
@@ -289,7 +299,7 @@ func receiveEmbyEvent(c *gin.Context) {
 	if embyPath == "" {
 		embyPath = c.Query("path")
 	}
-	if cfg.Emby.DeleteSyncEnabled && embyPath != "" && (eventName == "" || isEmbyDeleteEvent(eventName)) {
+	if cfg.Emby.DeleteSyncEnabled && embyPath != "" && isEmbyDeleteEvent(eventName) {
 		hexgatePath := embyPathToHexgate(cfg, embyPath)
 		result, err := handleEmbyDeletedPath(c.Request.Context(), cfg, hexgatePath)
 		if err != nil {
@@ -1836,6 +1846,10 @@ type embyDeleteResult struct {
 func handleEmbyDeletedPath(ctx context.Context, cfg *gcfg.Config, hexgatePath string) (embyDeleteResult, error) {
 	result := embyDeleteResult{HexgatePath: hexgatePath}
 	if strings.EqualFold(filepath.Ext(hexgatePath), ".strm") {
+		allowedRoots := strmOutputDirs(cfg)
+		if len(allowedRoots) == 0 || !cleanupPathAllowed(hexgatePath, allowedRoots) {
+			return result, fmt.Errorf("拒绝删除 STRM 输出目录之外的文件: %s", hexgatePath)
+		}
 		storageName, remotePath, _ := remoteSourceFromStrmFile(hexgatePath)
 		result.Remote115Path = remotePath
 		if err := os.Remove(hexgatePath); err == nil || os.IsNotExist(err) {

@@ -96,9 +96,6 @@ func nestedCleanupRoots(output string, outputs map[string][]string) []string {
 func strmOutputTaskCount(cfg *gcfg.Config, outputRoot string) int {
 	count := 0
 	for _, task := range cfg.Strm.Tasks {
-		if !task.Enabled {
-			continue
-		}
 		root, err := filepath.Abs(firstNonEmptyString(task.OutputDir, cfg.Strm.OutputDir))
 		if err == nil && root == outputRoot {
 			count++

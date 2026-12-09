@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -194,12 +195,12 @@ func resolveManagedCloudFolder(ctx context.Context, dd *dualdriver.DualDriver, p
 	return file, nil
 }
 
-func resolveManagedCloudFolderForList(ctx context.Context, dd *dualdriver.DualDriver, cacheKey, path string) (*vfs.File, error) {
+func resolveManagedCloudFolderForList(ctx context.Context, dd *dualdriver.DualDriver, cacheKey, path string, refresh bool) (*vfs.File, error) {
 	path = clean115ManagedPath(path)
 	if path == "" {
 		return &vfs.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
 	}
-	if store != nil && store.DB != nil && store.RemoteFiles != nil {
+	if !refresh && store != nil && store.DB != nil && store.RemoteFiles != nil {
 		if dir, err := store.RemoteFiles.GetDir(store.DB, cacheKey, path); err == nil && dir.FolderID != "" {
 			return &vfs.File{ID: dir.FolderID, IsDirFlag: 1, Name: filepath.Base(path)}, nil
 		}
@@ -208,6 +209,31 @@ func resolveManagedCloudFolderForList(ctx context.Context, dd *dualdriver.DualDr
 		}
 	}
 	return resolveManagedCloudFolder(ctx, dd, path)
+}
+
+func safeLocalChildPath(baseDir, name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return "", fmt.Errorf("非法的本地文件名: %q", name)
+	}
+	return safeLocalSubPath(baseDir, name)
+}
+
+func safeLocalSubPath(baseDir, relPath string) (string, error) {
+	absBase, err := filepath.Abs(filepath.Clean(baseDir))
+	if err != nil {
+		return "", err
+	}
+	cleanRel := filepath.Clean(filepath.FromSlash(strings.TrimSpace(relPath)))
+	if cleanRel == "" || cleanRel == "." || cleanRel == ".." || filepath.IsAbs(cleanRel) || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("拒绝越界本地路径: %q", relPath)
+	}
+	target := filepath.Join(absBase, cleanRel)
+	rel, err := filepath.Rel(absBase, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("拒绝越界本地路径: %q", relPath)
+	}
+	return target, nil
 }
 
 func managedTargetRefs(req fileOperationRequest, is115 bool) []string {
@@ -282,7 +308,13 @@ func copyVFSToLocal(ctx context.Context, remote *managedCloudDriver, req fileOpe
 			continue
 		}
 		fileRef := firstFileManagerNonEmpty(item.ID, "/"+clean115ManagedPath(item.Path))
-		if err := downloadVFSFile(ctx, remote, fileRef, filepath.Join(targetDir, item.Name)); err != nil {
+		localDest, pathErr := safeLocalChildPath(targetDir, item.Name)
+		if pathErr != nil {
+			result.Failed++
+			result.Failures = append(result.Failures, fmt.Sprintf("%s: %v", item.Name, pathErr))
+			continue
+		}
+		if err := downloadVFSFile(ctx, remote, fileRef, localDest); err != nil {
 			result.Failed++
 			result.Failures = append(result.Failures, fmt.Sprintf("%s: %v", item.Name, err))
 			continue
@@ -297,7 +329,10 @@ func copyVFSToLocal(ctx context.Context, remote *managedCloudDriver, req fileOpe
 
 func downloadVFSFolder(ctx context.Context, remote *managedCloudDriver, item rapidTransferSourceItem, targetDir string) (int, error) {
 	dirRef := firstFileManagerNonEmpty(item.ID, "/"+clean115ManagedPath(item.Path))
-	folderRoot := filepath.Join(targetDir, item.Name)
+	folderRoot, err := safeLocalChildPath(targetDir, item.Name)
+	if err != nil {
+		return 0, err
+	}
 	if err := os.MkdirAll(folderRoot, 0o755); err != nil {
 		return 0, err
 	}
@@ -312,6 +347,9 @@ func downloadVFSFolder(ctx context.Context, remote *managedCloudDriver, item rap
 			return downloaded, err
 		}
 		entryPath := clean115ManagedPath(entry.Path)
+		if basePrefix != "" && entryPath == basePrefix {
+			continue
+		}
 		rel := entry.Name
 		if basePrefix != "" {
 			trimmed := strings.TrimPrefix(entryPath, basePrefix)
@@ -320,7 +358,10 @@ func downloadVFSFolder(ctx context.Context, remote *managedCloudDriver, item rap
 				rel = trimmed
 			}
 		}
-		localPath := filepath.Join(folderRoot, filepath.FromSlash(rel))
+		localPath, pathErr := safeLocalSubPath(folderRoot, rel)
+		if pathErr != nil {
+			return downloaded, pathErr
+		}
 		if entry.IsDir() {
 			if err := os.MkdirAll(localPath, 0o755); err != nil {
 				return downloaded, err
@@ -338,18 +379,30 @@ func downloadVFSFolder(ctx context.Context, remote *managedCloudDriver, item rap
 	return downloaded, nil
 }
 
+var (
+	insecureStreamingClientOnce sync.Once
+	insecureStreamingClient     *http.Client
+)
+
+func getInsecureStreamingClient() *http.Client {
+	insecureStreamingClientOnce.Do(func() {
+		insecureStreamingClient = &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			},
+			Timeout: 0,
+		}
+	})
+	return insecureStreamingClient
+}
+
 func streamingClientForDriver(dd *dualdriver.DualDriver) *http.Client {
 	if dd != nil {
 		if provider, ok := dd.VFS().(vfs.CDNClientProvider); ok {
 			if c := provider.CDNClient(); c != nil {
-				// 复用驱动上的 TLS 等 Transport 配置，取消整体 Timeout 以免大文件传输中途断开。
+				// 复用共享的 InsecureSkipVerify streaming transport，避免逐文件分配泄漏连接。
 				if tr, ok := c.Transport.(*http.Transport); ok && tr != nil && tr.TLSClientConfig != nil && tr.TLSClientConfig.InsecureSkipVerify {
-					return &http.Client{
-						Transport: &http.Transport{
-							TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-						},
-						Timeout: 0,
-					}
+					return getInsecureStreamingClient()
 				}
 			}
 		}
@@ -395,15 +448,34 @@ func downloadVFSFile(ctx context.Context, remote *managedCloudDriver, ref, targe
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("下载返回状态码 %d", resp.StatusCode)
 	}
-	out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if _, statErr := os.Stat(targetPath); statErr == nil {
+		return fmt.Errorf("目标文件已存在: %s", filepath.Base(targetPath))
+	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(targetPath), ".hexgate-dl-*.tmp")
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-	if _, err := io.Copy(out, resp.Body); err != nil {
+	tmpPath := tmpFile.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := io.Copy(tmpFile, resp.Body); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
 		return err
 	}
-	return out.Sync()
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		cleanup()
+		return err
+	}
+	return os.Rename(tmpPath, targetPath)
 }
 
 func copyLocalToVFS(ctx context.Context, remote *managedCloudDriver, req fileOperationRequest) (bridgeCopyResult, error) {

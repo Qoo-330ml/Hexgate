@@ -129,7 +129,7 @@ func (s *Service) resolveMediaMatch(ctx context.Context, tmdb *TMDBClient, media
 }
 
 func (s *Service) resolveWithDoubanFallback(ctx context.Context, tmdb *TMDBClient, mediaType, title string, year int) *TMDBMatch {
-	douban := NewDoubanClient()
+	douban := s.getDoubanClient()
 	subj, err := douban.SearchSubject(ctx, title, mediaType)
 	if err != nil || subj == nil {
 		return nil
