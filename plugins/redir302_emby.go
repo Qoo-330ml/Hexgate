@@ -63,13 +63,15 @@ func (r *Redir302) fetchEmbyAdminUserID() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	queryURL := fmt.Sprintf("%s/emby/Users?api_key=%s", r.EmbyURL, r.EmbyAPIKey)
+	embyURL := r.getEmbyURL()
+	embyAPIKey := r.getEmbyAPIKey()
+	queryURL := fmt.Sprintf("%s/emby/Users?api_key=%s", embyURL, embyAPIKey)
 	req, err := http.NewRequestWithContext(ctx, "GET", queryURL, nil)
 	if err != nil {
 		r.logger.Error("fetch emby users request error", zap.Error(err))
 		return
 	}
-	req.Header.Set("X-Emby-Token", r.EmbyAPIKey)
+	req.Header.Set("X-Emby-Token", embyAPIKey)
 
 	resp, err := embyAPIHTTPClient.Do(req)
 	if err != nil {
@@ -105,7 +107,7 @@ func (r *Redir302) fetchEmbyAdminUserID() {
 
 	for _, u := range users {
 		if u.Policy.IsAdministrator {
-			r.EmbyUserID = u.ID
+			r.setEmbyUserID(u.ID)
 			r.logger.Info("auto-fetched emby admin user id",
 				zap.String("user_id", u.ID),
 				zap.String("user_name", u.Name))
@@ -114,7 +116,7 @@ func (r *Redir302) fetchEmbyAdminUserID() {
 	}
 
 	if len(users) > 0 {
-		r.EmbyUserID = users[0].ID
+		r.setEmbyUserID(users[0].ID)
 		r.logger.Info("no admin user found, using first user",
 			zap.String("user_id", users[0].ID),
 			zap.String("user_name", users[0].Name))
@@ -129,7 +131,7 @@ func (r *Redir302) proxyEmbyOrNext(w http.ResponseWriter, req *http.Request, nex
 			r.logger.Error("failed to refresh config file", zap.String("file", r.ConfigFile), zap.Error(err))
 		}
 	}
-	if r.EmbyURL == "" {
+	if r.getEmbyURL() == "" {
 		if r.ConfigFile != "" {
 			msg := "redir302 missing emby.url in config_file"
 			r.logger.Error(msg, zap.String("file", r.ConfigFile))
@@ -142,7 +144,7 @@ func (r *Redir302) proxyEmbyOrNext(w http.ResponseWriter, req *http.Request, nex
 }
 
 func (r *Redir302) proxyEmby(w http.ResponseWriter, req *http.Request) error {
-	upstreamURL, err := neturl.Parse(strings.TrimRight(r.EmbyURL, "/"))
+	upstreamURL, err := neturl.Parse(strings.TrimRight(r.getEmbyURL(), "/"))
 	if err != nil {
 		return err
 	}
@@ -204,24 +206,40 @@ func (r *Redir302) isAsyncPlaybackProgressRequest(req *http.Request) bool {
 }
 
 func (r *Redir302) forwardPlaybackProgressAsync(w http.ResponseWriter, req *http.Request) bool {
-	if r.EmbyURL == "" {
+	if r.getEmbyURL() == "" {
 		return false
 	}
-	body, err := readLimitedBody(req.Body, maxEmbyAPIResponseBytes)
-	if err != nil {
-		r.logger.Warn("read playback progress body failed, proxying synchronously", zap.Error(err))
+	if embyTokenFromRequest(req) == "" {
 		return false
+	}
+	if !r.acquireProgressWorker() {
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	}
+	body, err := readLimitedBody(req.Body, maxProgressBodyBytes)
+	if err != nil {
+		r.releaseProgressWorker()
+		if err == errBodyTooLarge {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return true
+		}
+		r.logger.Warn("read playback progress body failed", zap.Error(err))
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return true
 	}
 	header := req.Header.Clone()
 	method := req.Method
 	requestURI := req.URL.RequestURI()
-	go r.forwardEmbyRequest(method, requestURI, header, body)
+	go func() {
+		defer r.releaseProgressWorker()
+		r.forwardEmbyRequest(method, requestURI, header, body)
+	}()
 	w.WriteHeader(http.StatusNoContent)
 	return true
 }
 
 func (r *Redir302) forwardEmbyRequest(method, requestURI string, header http.Header, body []byte) {
-	upstreamURL, err := neturl.Parse(strings.TrimRight(r.EmbyURL, "/") + requestURI)
+	upstreamURL, err := neturl.Parse(strings.TrimRight(r.getEmbyURL(), "/") + requestURI)
 	if err != nil {
 		r.logger.Warn("async Emby request URL parse failed", zap.String("uri", requestURI), zap.Error(err))
 		return

@@ -67,10 +67,11 @@ func (r *Redir302) loadConfigFromFile(force bool) (*gcfg.Config, error) {
 
 	r.configMu.Lock()
 	r.configModTime = stat.ModTime()
-	previousDrivers := append([]*driverEntry(nil), r.driverEntries...)
+	previousDrivers := r.snapshotDriverEntries()
+	previousPoolCfg := r.poolCfg
 	r.applyConfigValues(cfg)
 	r.rebuildDriversFromConfig(cfg)
-	if purged := r.purgeCachesForConfigCookieChanges(cfg, previousDrivers, nil); purged > 0 && r.logger != nil {
+	if purged := r.purgeCachesForConfigCookieChanges(cfg, previousDrivers, previousPoolCfg); purged > 0 && r.logger != nil {
 		r.logger.Info("purged stale download caches after config reload", zap.Int("entries", purged))
 	}
 	r.configMu.Unlock()
@@ -82,6 +83,8 @@ func (r *Redir302) applyConfigValues(cfg *gcfg.Config) {
 	if cfg == nil {
 		return
 	}
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
 	if !r.LockEmbyConfig {
 		r.EmbyURL = strings.TrimSpace(cfg.Emby.URL)
 		r.EmbyAPIKey = strings.TrimSpace(cfg.Emby.APIKey)
@@ -359,12 +362,16 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 	}
 
 	r.stateMu.Lock()
+	oldCDN := r.cdnClient
 	r.driverEntries = driverEntries
 	r.storageEntries = storageEntries
 	r.userKeyMap = userKeyMap
 	r.userAccountsLoadedAt = time.Now()
 	r.cdnClient = nextCDN
 	r.stateMu.Unlock()
+	if oldCDN != nil && oldCDN != nextCDN {
+		closeClientIdleConnections(oldCDN)
+	}
 
 	r.poolCfg = poolCfg
 	r.poolSyncMu.Lock()
@@ -535,7 +542,7 @@ func cookieFingerprintSetsEqual(a, b map[string]struct{}) bool {
 	return true
 }
 
-func (r *Redir302) purgeCachesForConfigCookieChanges(cfg *gcfg.Config, previousDrivers []*driverEntry, _ any) int {
+func (r *Redir302) purgeCachesForConfigCookieChanges(cfg *gcfg.Config, previousDrivers []*driverEntry, previousPoolAny any) int {
 	previousFingerprints := r.configCookieFingerprints
 	if previousFingerprints == nil {
 		previousFingerprints = runtimeCookieFingerprints(previousDrivers, nil)
@@ -546,7 +553,22 @@ func (r *Redir302) purgeCachesForConfigCookieChanges(cfg *gcfg.Config, previousD
 		return 0
 	}
 
-	return r.purgeAccountsMissingFrom(driverCookieAccounts(previousDrivers), currentFingerprints)
+	oldAccounts := driverCookieAccounts(previousDrivers)
+	if prevPool, ok := previousPoolAny.(*vfsplugin.StreamPoolConfig); ok && prevPool != nil {
+		for _, inst := range prevPool.Instances {
+			if tok := strings.TrimSpace(inst.Token); tok != "" {
+				scope := cookieScopeMain
+				if role, _ := inst.Extra["role"].(string); role == "guest" || role == "personal" {
+					scope = cookieScopeGuest
+				}
+				oldAccounts = append(oldAccounts, cookieAccount{
+					accountName: strings.TrimSpace(inst.Name),
+					fingerprint: cookieAccountFingerprint(scope, inst.Name, tok),
+				})
+			}
+		}
+	}
+	return r.purgeAccountsMissingFrom(oldAccounts, currentFingerprints)
 }
 
 func (r *Redir302) purgeAccountsMissingFrom(oldAccounts []cookieAccount, currentFingerprints map[string]struct{}) int {
@@ -668,9 +690,24 @@ func (r *Redir302) disableInstanceRefs(refs []string, configName, cookie, reason
 			} else {
 				for _, ref := range refs {
 					for i := range cfg.Cookies.MainCookies {
-						if sameCookieEntry(cfg.Cookies.MainCookies[i].Name, cfg.Cookies.MainCookies[i].Cookie, ref, "") {
+						entryName := cookieEntryDisplayName(cfg.Cookies.MainCookies[i].Name, "主账号", i)
+						legacyID := fmt.Sprintf("legacy-main-%d-%s", i, entryName)
+						if sameCookieEntry(cfg.Cookies.MainCookies[i].Name, cfg.Cookies.MainCookies[i].Cookie, ref, "") ||
+							strings.EqualFold(ref, legacyID) || strings.EqualFold(ref, entryName) {
 							if cfg.Cookies.MainCookies[i].Enabled {
 								cfg.Cookies.MainCookies[i].Enabled = false
+								changed = true
+							}
+						}
+					}
+					for i := range cfg.Cookies.GuestCookies {
+						entryName := cookieEntryDisplayName(cfg.Cookies.GuestCookies[i].Name, "客账号", i)
+						legacyGuestID := fmt.Sprintf("legacy-guest-%d-%s", i, entryName)
+						legacyPersonalID := fmt.Sprintf("legacy-personal-%d-%s", i, entryName)
+						if sameCookieEntry(cfg.Cookies.GuestCookies[i].Name, cfg.Cookies.GuestCookies[i].Cookie, ref, "") ||
+							strings.EqualFold(ref, legacyGuestID) || strings.EqualFold(ref, legacyPersonalID) || strings.EqualFold(ref, entryName) {
+							if cfg.Cookies.GuestCookies[i].Enabled {
+								cfg.Cookies.GuestCookies[i].Enabled = false
 								changed = true
 							}
 						}
@@ -795,12 +832,16 @@ func (r *Redir302) removeRuntimeCookieLocked(name, cookie string) bool {
 		return false
 	}
 	r.driverEntries = nextEntries
+	oldCDN := r.cdnClient
 	if len(r.driverEntries) > 0 && r.driverEntries[0].cookie != "" {
 		r.cdnClient = newCDNHTTPClient(r.driverEntries[0].cookie, "")
 	} else {
 		r.cdnClient = nil
 	}
 	r.stateMu.Unlock()
+	if oldCDN != nil {
+		closeClientIdleConnections(oldCDN)
+	}
 
 	r.clearStickyMap()
 	for _, accountName := range removedAccounts {
@@ -921,7 +962,6 @@ func (r *Redir302) handleCacheDump(w http.ResponseWriter, _ *http.Request) error
 		"files": entries,
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.WriteHeader(http.StatusOK)
 	return json.NewEncoder(w).Encode(resp)
 }

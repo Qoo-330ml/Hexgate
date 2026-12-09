@@ -310,7 +310,7 @@ func TestServeHTTPHandlesCacheInvalidateRoute(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "http://hexgate.local/admin/cache/invalidate", strings.NewReader(`{"all":true}`))
-	req.RemoteAddr = "192.0.2.10:1234"
+	req.RemoteAddr = "127.0.0.1:1234"
 	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
 		t.Fatal("cache invalidate request should be handled by redir302")
 		return nil

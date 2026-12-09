@@ -484,7 +484,7 @@ func TestEmbyVideoRedirectsDirectlyToCachedCDN(t *testing.T) {
 		fileName:  "video.mkv",
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "http://hexgate.local/emby/videos/333662/stream.mkv", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://hexgate.local/emby/videos/333662/stream.mkv?api_key=test-key", nil)
 	req.Header.Set("User-Agent", "SenPlayer/6.0.3")
 	rec := httptest.NewRecorder()
 	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
@@ -694,7 +694,7 @@ func TestEmbyTransferOnFallsBackToCachedRedirect(t *testing.T) {
 		fileName:  "movie.mkv",
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "http://hexgate.local/emby/videos/333662/stream.mkv", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://hexgate.local/emby/videos/333662/stream.mkv?api_key=test-key", nil)
 	req.Header.Set("User-Agent", "SenPlayer/6.0.3")
 	rec := httptest.NewRecorder()
 
@@ -739,7 +739,7 @@ func TestEmbyTransferOnIgnoresCachedSourceWhenCurrentMediaSourceIsNotHexgateSTRM
 		fileName:  "stale.mkv",
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "http://hexgate.local/emby/videos/333662/stream.mkv", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://hexgate.local/emby/videos/333662/stream.mkv?api_key=test-key", nil)
 	req.Header.Set("User-Agent", "SenPlayer/6.0.3")
 	rec := httptest.NewRecorder()
 
@@ -869,7 +869,7 @@ func TestEmbyTransferOffUsesCachedRedirect(t *testing.T) {
 		fileName:  "movie.mkv",
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "http://hexgate.local/emby/videos/333662/stream.mkv", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://hexgate.local/emby/videos/333662/stream.mkv?api_key=test-key", nil)
 	req.Header.Set("User-Agent", "SenPlayer/6.0.3")
 	rec := httptest.NewRecorder()
 
@@ -1043,6 +1043,7 @@ func TestStandardSTRMPathRedirects(t *testing.T) {
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "http://hexgate.local:2083/strm/api/302?path="+path115, nil)
+	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set("User-Agent", "SenPlayer/6.0.3")
 	rec := httptest.NewRecorder()
 	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
@@ -1084,6 +1085,7 @@ func TestStandardSTRMPrefersPickCodeWhenPathAlsoPresent(t *testing.T) {
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "http://hexgate.local:2083/strm/api/302?pickcode="+pickCode+"&path="+path115, nil)
+	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set("User-Agent", "SenPlayer/6.0.3")
 	rec := httptest.NewRecorder()
 	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
@@ -1118,6 +1120,7 @@ func TestStandardSTRMPickCodeRedirectCacheUsesUserAgent(t *testing.T) {
 	})
 
 	req := httptest.NewRequest(http.MethodHead, "http://hexgate.local:2083/strm/api/302?pickcode="+pickCode, nil)
+	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set("User-Agent", "SenPlayer/6.0.6")
 	rec := httptest.NewRecorder()
 	nextCalled := false

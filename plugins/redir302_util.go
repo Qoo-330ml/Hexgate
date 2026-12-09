@@ -79,8 +79,14 @@ type cdnCookieJar struct {
 func (j *cdnCookieJar) SetCookies(_ *neturl.URL, cookies []*http.Cookie) {}
 
 func (j *cdnCookieJar) Cookies(u *neturl.URL) []*http.Cookie {
-	for _, domain := range []string{u.Host, ".115.com"} {
-		if ck, ok := j.cookies[domain]; ok {
+	if u == nil {
+		return nil
+	}
+	if ck, ok := j.cookies[u.Host]; ok {
+		return ck
+	}
+	if is115CookieHost(u.Hostname()) {
+		if ck, ok := j.cookies[".115.com"]; ok {
 			return ck
 		}
 	}

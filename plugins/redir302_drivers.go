@@ -52,10 +52,11 @@ func (r *Redir302) isStandardSTRMRequest(req *http.Request) bool {
 	if req == nil || req.URL == nil || req.URL.Path != standardSTRMPath {
 		return false
 	}
-	if r.StandardSTRMHost == "" {
+	stdHost := r.getStandardSTRMHost()
+	if stdHost == "" {
 		return false
 	}
-	return strings.EqualFold(req.Host, r.StandardSTRMHost)
+	return strings.EqualFold(req.Host, stdHost)
 }
 
 func (r *Redir302) pickDriverForEmbyUser(clientIP, embyUserID string) *driverEntry {
@@ -108,6 +109,18 @@ func (r *Redir302) pickDriverByIP(clientIP string) *driverEntry {
 	stickyTTL := r.StickyTTL
 	if stickyTTL <= 0 {
 		stickyTTL = 14400
+	}
+	stickyCount := 0
+	r.stickyMap.Range(func(k, v any) bool {
+		stickyCount++
+		if se, ok := v.(*stickyEntry); !ok || now.After(se.expiresAt) {
+			r.stickyMap.Delete(k)
+			stickyCount--
+		}
+		return stickyCount < maxStickyMapEntries
+	})
+	if stickyCount >= maxStickyMapEntries {
+		r.clearStickyMap()
 	}
 	r.stickyMap.Store(clientIP, &stickyEntry{
 		entryIdx:  idx,
@@ -167,7 +180,7 @@ func (r *Redir302) findDriverEntry(name string) *driverEntry {
 	if name == "" {
 		return nil
 	}
-	for _, entry := range r.driverEntries {
+	for _, entry := range r.snapshotDriverEntries() {
 		if entry != nil && (entry.name == name || entry.configName == name || entry.instanceID == name) {
 			return entry
 		}

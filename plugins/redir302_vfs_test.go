@@ -85,6 +85,7 @@ func TestRedir302ServeStorageWebDAVProxyProtectsAuth(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:2083/strm/api/302?storage=dav-cloud&path=%2FShow.mkv", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set("Range", "bytes=0-9")
 	rec := httptest.NewRecorder()
 	nextCalled := false
@@ -150,6 +151,7 @@ func TestRedir302ServeStorageOpenListRedirectsCleanly(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:2083/strm/api/302?storage=quark-ol&path=%2FMovie.mkv", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
 	rec := httptest.NewRecorder()
 	if err := r.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
 		t.Fatal("should not fall through to next")
@@ -361,7 +363,8 @@ func TestRedir302ExternalPoolUDSResolveAndInvalidate(t *testing.T) {
 		},
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:2083/strm/api/302?pickcode=pc777&UserId=emby-u-7", nil)
+	signedURL := r.signSTRMURL("http://127.0.0.1:2083/strm/api/302?pickcode=pc777&UserId=emby-u-7", "emby-u-7")
+	req := httptest.NewRequest(http.MethodGet, signedURL, nil)
 	req.Header.Set("User-Agent", "Infuse/8")
 	req.RemoteAddr = "203.0.113.55:1234"
 	rec := httptest.NewRecorder()
@@ -379,6 +382,7 @@ func TestRedir302ExternalPoolUDSResolveAndInvalidate(t *testing.T) {
 	}
 
 	invReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:2083/admin/cache/invalidate", strings.NewReader(`{"pickcode":"pc777"}`))
+	invReq.RemoteAddr = "127.0.0.1:1234"
 	invRec := httptest.NewRecorder()
 	if err := r.ServeHTTP(invRec, invReq, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error { return nil })); err != nil {
 		t.Fatalf("invalidate ServeHTTP failed: %v", err)

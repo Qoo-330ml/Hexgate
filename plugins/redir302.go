@@ -164,10 +164,15 @@ type Redir302 struct {
 	// embySourceCache 是「Emby item → 媒体源」的短时缓存。
 	embySourceCache sync.Map
 	// userExpiryCache 缓存「Emby 用户是否过期」。
-	userExpiryCache   sync.Map
-	embyItemUserCache sync.Map
-	sourceUserCache   sync.Map
-	playbackLogCache  sync.Map
+	userExpiryCache    sync.Map
+	embyItemUserCache  sync.Map
+	sourceUserCache    sync.Map
+	playbackLogCache   sync.Map
+	embyTokenAuthCache sync.Map
+	strmSignKeyOnce    sync.Once
+	strmSignSecret     []byte
+	progressSemOnce    sync.Once
+	progressSem        chan struct{}
 }
 
 //go:embed expired_notice.mp4
@@ -252,6 +257,11 @@ func (r *Redir302) Cleanup() error {
 	if proxyTransport != nil {
 		proxyTransport.CloseIdleConnections()
 	}
+	r.stateMu.Lock()
+	oldCDN := r.cdnClient
+	r.cdnClient = nil
+	r.stateMu.Unlock()
+	closeClientIdleConnections(oldCDN)
 	return nil
 }
 
@@ -264,27 +274,25 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		if _, err := r.loadConfigFromFile(false); err != nil {
 			r.logger.Error("failed to refresh config file", zap.String("file", r.ConfigFile), zap.Error(err))
 		}
-		r.stateMu.RLock()
-		loadedAt := r.userAccountsLoadedAt
-		r.stateMu.RUnlock()
-		if r.store != nil && time.Since(loadedAt) > time.Minute && shouldRefreshUserAccountsSynchronously(req) {
-			if _, err := r.loadConfigFromFile(true); err != nil {
-				r.logger.Warn("failed to refresh Emby user accounts", zap.Error(err))
-			}
-		}
 	}
 
 	clientIP := r.requestClientIP(req)
 	userAgent := normalizeUserAgent(req.UserAgent())
 
-	if req.URL.Path == "/admin/strm-cache" {
-		return r.handleCacheDump(w, req)
-	}
-	if req.URL.Path == "/admin/strm-cache-load" && req.Method == "POST" {
-		return r.handleCacheLoad(w, req)
-	}
-	if req.URL.Path == "/admin/cache/invalidate" {
-		return r.handleCacheInvalidate(w, req)
+	if req.URL.Path == "/admin/strm-cache" || req.URL.Path == "/admin/strm-cache-load" || req.URL.Path == "/admin/cache/invalidate" {
+		if !isDirectLoopbackRequest(req) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return nil
+		}
+		if req.URL.Path == "/admin/strm-cache" {
+			return r.handleCacheDump(w, req)
+		}
+		if req.URL.Path == "/admin/strm-cache-load" && req.Method == "POST" {
+			return r.handleCacheLoad(w, req)
+		}
+		if req.URL.Path == "/admin/cache/invalidate" {
+			return r.handleCacheInvalidate(w, req)
+		}
 	}
 
 	embyUserID := embyUserIDFromRequest(req)
@@ -294,16 +302,16 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		stickyInfo = selected.name
 	}
 
+	safeLogURL := redactURLForLog(req.URL)
 	debugLogf("[redir302] %s %s %s | client=%s | drivers=%d | sticky=%s | noRedirect=%v\n",
-		time.Now().Format("15:04:05"), req.Method, req.URL.String(), clientIP,
+		time.Now().Format("15:04:05"), req.Method, safeLogURL, clientIP,
 		len(r.snapshotDriverEntries()), stickyInfo, r.NoRedirectPolicy)
 
 	r.logger.Info("request",
 		zap.String("method", req.Method),
-		zap.String("url", req.URL.String()),
+		zap.String("url", safeLogURL),
 		zap.String("client_ip", clientIP),
 		zap.String("sticky_account", stickyInfo),
-		zap.Any("query", req.URL.Query()),
 	)
 
 	if r.NoRedirectPolicy {
@@ -322,7 +330,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		}
 	}
 
-	if r.PlaybackPreheat {
+	if r.getPlaybackPreheat() {
 		if itemID, userID, ok := matchEmbyItemDetailRequest(req.URL.Path); ok {
 			if userID != "" {
 				storeTimedString(&r.embyItemUserCache, itemID, userID, timedUserCacheTTL)
@@ -342,6 +350,16 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 
 	if itemID, ok := matchEmbyVideoRequest(req.URL.Path); ok {
 		debugLogf("[redir302] %s Emby stream intercepted: itemID=%s\n", time.Now().Format("15:04:05"), itemID)
+		if r.getEmbyURL() != "" {
+			authOK, verifiedUID := r.verifyEmbyRequestAuth(req.Context(), req)
+			if !authOK {
+				return r.proxyEmbyOrNext(w, req, next)
+			}
+			if verifiedUID != "" {
+				embyUserID = verifiedUID
+				selected = r.pickDriverForEmbyUser(clientIP, embyUserID)
+			}
+		}
 		if embyUserID == "" {
 			if cachedUserID, ok := loadTimedString(&r.embyItemUserCache, itemID); ok {
 				embyUserID = cachedUserID
@@ -435,27 +453,45 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 	if !r.isStandardSTRMRequest(req) {
 		if req.URL.Query().Get("pickcode") != "" || req.URL.Query().Get("path") != "" {
 			debugLogf("[redir302] %s non-standard STRM URL, passing through | host=%s path=%s expected_host=%s expected_path=%s\n",
-				time.Now().Format("15:04:05"), req.Host, req.URL.Path, r.StandardSTRMHost, standardSTRMPath)
+				time.Now().Format("15:04:05"), req.Host, req.URL.Path, r.getStandardSTRMHost(), standardSTRMPath)
 		}
 		return r.proxyEmbyOrNext(w, req, next)
+	}
+
+	strmAllowed, verifiedSTRMUID := r.authorizeSTRMRequest(req.Context(), req)
+	if !strmAllowed {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return nil
+	}
+	if verifiedSTRMUID != "" {
+		embyUserID = verifiedSTRMUID
+		selected = r.pickDriverForEmbyUser(clientIP, embyUserID)
 	}
 
 	if storageName := strings.TrimSpace(req.URL.Query().Get("storage")); storageName != "" {
 		filePath := strings.TrimSpace(req.URL.Query().Get("path"))
 		if filePath != "" {
 			storageSource := embyStorageCacheValue(storageName, filePath)
-			if userID := r.expiredUserIDForSource(req, storageSource); userID != "" {
+			expiredUID := ""
+			if verifiedSTRMUID != "" {
+				if r.isEmbyUserExpired(verifiedSTRMUID) {
+					expiredUID = verifiedSTRMUID
+				}
+			} else {
+				expiredUID = r.expiredUserIDForSource(req, storageSource)
+			}
+			if expiredUID != "" {
 				if targetURL, fileName, trace := r.resolveExpiredNoticeURL(req, selected); targetURL != "" {
 					r.logPlaybackEvent("STRM expired", "存储="+storageName+" 路径="+filePath, clientIP, storageName, trace, "")
 					r.redirectCDN(w, req, targetURL, fileName, nil)
 					return nil
 				}
 				r.logger.Warn("expired user notice redirect unavailable, continuing original storage STRM flow",
-					zap.String("user_id", userID),
+					zap.String("user_id", expiredUID),
 					zap.String("storage", storageName),
 					zap.String("path", filePath))
 			}
-			resolvedUserID := embyUserIDFromRequest(req)
+			resolvedUserID := firstNonEmptyString(verifiedSTRMUID, embyUserIDFromRequest(req))
 			if resolvedUserID == "" {
 				if cachedUserID, ok := loadTimedString(&r.sourceUserCache, storageSource); ok {
 					resolvedUserID = cachedUserID
@@ -468,19 +504,30 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 	pickCode := req.URL.Query().Get("pickcode")
 	if pickCode != "" {
 		source := embyPickCodeCacheValue(pickCode)
-		if userID := r.expiredUserIDForSource(req, source); userID != "" {
+		expiredUID := ""
+		if verifiedSTRMUID != "" {
+			if r.isEmbyUserExpired(verifiedSTRMUID) {
+				expiredUID = verifiedSTRMUID
+			}
+		} else {
+			expiredUID = r.expiredUserIDForSource(req, source)
+		}
+		if expiredUID != "" {
 			if targetURL, fileName, trace := r.resolveExpiredNoticeURL(req, selected); targetURL != "" {
 				r.logPlaybackEvent("STRM expired", "PickCode="+pickCode, clientIP, entryName(selected), trace, "")
 				r.redirectCDN(w, req, targetURL, fileName, nil)
 				return nil
 			}
 			r.logger.Warn("expired user notice redirect unavailable, continuing original STRM flow",
-				zap.String("user_id", userID),
+				zap.String("user_id", expiredUID),
 				zap.String("pick_code", pickCode))
 		}
 		sourceKey := embyPickCodeCacheValue(pickCode)
 		forceRefresh := !r.hasPlaybackLeaseForSource(sourceKey, clientIP, userAgent) && r.shouldForceRefreshPlayback(clientIP, sourceKey, userAgent, req.Method, req.Header.Get("Range"))
 		userKey := r.userKeyForRequestOrSource(req, source)
+		if verifiedSTRMUID != "" {
+			userKey = r.userKeyForEmbyUser(verifiedSTRMUID)
+		}
 		usedEntry, targetURL, dlHeader, trace, fileName, resolvedDriverType, accountName := r.redirectBy115PickCode(req.Context(), pickCode, selected, clientIP, userKey, userAgent, forceRefresh)
 		if targetURL == "" {
 			debugLogf("[redir302] %s NO REDIRECT | pickcode=%s | reason=%s\n",
@@ -517,19 +564,30 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 
 	filePath := req.URL.Query().Get("path")
 	if filePath != "" {
-		if userID := r.expiredUserIDForSource(req, filePath); userID != "" {
+		expiredUID := ""
+		if verifiedSTRMUID != "" {
+			if r.isEmbyUserExpired(verifiedSTRMUID) {
+				expiredUID = verifiedSTRMUID
+			}
+		} else {
+			expiredUID = r.expiredUserIDForSource(req, filePath)
+		}
+		if expiredUID != "" {
 			if targetURL, fileName, trace := r.resolveExpiredNoticeURL(req, selected); targetURL != "" {
 				r.logPlaybackEvent("STRM expired", "路径="+filePath, clientIP, entryName(selected), trace, "")
 				r.redirectCDN(w, req, targetURL, fileName, nil)
 				return nil
 			}
 			r.logger.Warn("expired user notice redirect unavailable, continuing original STRM flow",
-				zap.String("user_id", userID),
+				zap.String("user_id", expiredUID),
 				zap.String("path", filePath))
 		}
 		sourceKey := playbackSourceKey(filePath)
 		forceRefresh := !r.hasPlaybackLeaseForSource(sourceKey, clientIP, userAgent) && r.shouldForceRefreshPlayback(clientIP, filePath, userAgent, req.Method, req.Header.Get("Range"))
 		userKey := r.userKeyForRequestOrSource(req, filePath)
+		if verifiedSTRMUID != "" {
+			userKey = r.userKeyForEmbyUser(verifiedSTRMUID)
+		}
 		usedEntry, targetURL, dlHeader, trace, fileName, resolvedDriverType, accountName := r.redirectBy115Path(req.Context(), filePath, selected, clientIP, userKey, userAgent, forceRefresh)
 		if targetURL == "" {
 			debugLogf("[redir302] %s NO REDIRECT | path=%s | reason=%s\n",

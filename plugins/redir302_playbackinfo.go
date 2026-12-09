@@ -26,20 +26,25 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 		}
 	}
 
+	embyURL := r.getEmbyURL()
+	stdHost := r.getStandardSTRMHost()
+	preheat := r.getPlaybackPreheat()
+	requestedMSID := requestedEmbyMediaSourceID(req)
+
 	// 已有媒体源提示时，让取链与 Emby 生成 PlaybackInfo 并行。
 	// 响应回来后必须再次比对 source，避免用户切换版本时误发旧链接。
 	var pipeline *playbackInfoDirectURLPipeline
-	if playbackRequest && r.PlaybackPreheat && requestedEmbyMediaSourceID(req) == "" {
+	if playbackRequest && preheat && requestedMSID == "" {
 		if sourceHint := r.cachedPlaybackInfoSource(itemID); sourceHint != "" {
 			pipeline = r.startPlaybackInfoDirectURLPipeline(req.Context(), sourceHint, selected, clientIP, userID, userAgent)
 			defer pipeline.cancel()
 		}
 	}
 
-	if r.EmbyURL == "" {
+	if embyURL == "" {
 		return false, nil
 	}
-	upstreamURL, err := neturl.Parse(strings.TrimRight(r.EmbyURL, "/") + req.URL.RequestURI())
+	upstreamURL, err := neturl.Parse(strings.TrimRight(embyURL, "/") + req.URL.RequestURI())
 	if err != nil {
 		return true, err
 	}
@@ -62,22 +67,29 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 		return true, err
 	}
 	if resp.StatusCode == http.StatusOK && strings.Contains(resp.Header.Get("Content-Type"), "json") {
+		if token := embyTokenFromRequest(req); token != "" && embyURL != "" {
+			if ok, verifiedUID := r.verifyEmbyRequestAuth(req.Context(), req); ok && verifiedUID != "" {
+				userID = verifiedUID
+			}
+		}
 		foundStandardSource := false
-		if source115 := extractPlaybackInfo115Source(body, r.StandardSTRMHost); source115 != "" {
+		if source115 := extractPlaybackInfo115SourceForMediaSource(body, stdHost, requestedMSID); source115 != "" {
 			foundStandardSource = true
-			r.embyPathCache.Store("emby:"+itemID, source115)
-			r.rememberEmbySource(itemID, source115)
+			if requestedMSID == "" {
+				r.embyPathCache.Store("emby:"+itemID, source115)
+				r.rememberEmbySource(itemID, source115)
+				if r.store != nil {
+					go r.store.SetEmbyPath(itemID, source115)
+				}
+			}
 			if userID != "" {
 				storeTimedString(&r.sourceUserCache, source115, userID, timedUserCacheTTL)
-			}
-			if r.store != nil {
-				go r.store.SetEmbyPath(itemID, source115)
 			}
 			expiredPlayback := playbackRequest && r.isEmbyUserExpired(userID)
 			expiredNoticeRewritten := false
 			if expiredPlayback {
 				if directURL, fileName, trace := r.resolveExpiredNoticeURL(req, selected); directURL != "" {
-					if rewritten, changed := rewritePlaybackInfoSTRMURLsToDirectURL(body, r.StandardSTRMHost, directURL); changed {
+					if rewritten, changed := rewritePlaybackInfoSTRMURLsToDirectURL(body, stdHost, directURL); changed {
 						body = rewritten
 						expiredNoticeRewritten = true
 						resp.Header.Del("Content-Encoding")
@@ -99,7 +111,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 			}
 			if !expiredNoticeRewritten {
 				if !playbackRequest {
-					if r.PlaybackPreheat {
+					if preheat {
 						r.prewarmEmbyRedirectURL(itemID, source115, selected, clientIP, userID, userAgent)
 					}
 				} else {
@@ -117,7 +129,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 						directURL, fileName, trace = r.resolvePlaybackInfoDirectURL(req.Context(), source115, selected, clientIP, userID, userAgent, forceRefresh)
 					}
 					if directURL != "" {
-						if rewritten, changed := rewritePlaybackInfoSTRMURLsToDirectURL(body, r.StandardSTRMHost, directURL); changed {
+						if rewritten, changed := rewritePlaybackInfoMatchingSTRMURLsToDirectURL(body, stdHost, source115, directURL); changed {
 							body = rewritten
 							resp.Header.Del("Content-Encoding")
 							resp.Header.Del("Content-Length")
@@ -133,14 +145,14 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 								zap.String("trace", trace),
 								zap.Bool("pipelined", usedPipeline))
 						}
-					} else if r.PlaybackPreheat && !usedPipeline && trace != "storage_proxy" {
+					} else if preheat && !usedPipeline && trace != "storage_proxy" {
 						r.prewarmEmbyRedirectURL(itemID, source115, selected, clientIP, userID, userAgent)
 					}
 				}
 			}
 		}
 		if !foundStandardSource {
-			if rewritten, changed := rewriteNonStandardPlaybackInfoSTRMToEmby(body, r.StandardSTRMHost); changed {
+			if rewritten, changed := rewriteNonStandardPlaybackInfoSTRMToEmby(body, stdHost); changed {
 				body = rewritten
 				resp.Header.Del("Content-Encoding")
 				resp.Header.Del("Content-Length")
@@ -149,7 +161,14 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 				r.logger.Info("rewrite non-standard PlaybackInfo STRM to Emby", zap.String("item", itemID))
 			}
 		}
-		if rewritten, changed := rewritePlaybackInfoSTRMURLs(body, req, r.StandardSTRMHost); changed {
+		var rewritten []byte
+		var changed bool
+		if playbackRequest {
+			rewritten, changed = r.rewriteAndSignPlaybackInfoSTRMURLs(body, req, stdHost, userID)
+		} else {
+			rewritten, changed = rewritePlaybackInfoSTRMURLs(body, req, stdHost)
+		}
+		if changed {
 			body = rewritten
 			resp.Header.Del("Content-Encoding")
 			resp.Header.Del("Content-Length")
@@ -346,9 +365,36 @@ func extractPlaybackInfo115Path(body []byte, standardHost string) string {
 }
 
 func extractPlaybackInfo115Source(body []byte, standardHost string) string {
+	return extractPlaybackInfo115SourceForMediaSource(body, standardHost, "")
+}
+
+func extractPlaybackInfo115SourceForMediaSource(body []byte, standardHost, mediaSourceID string) string {
 	var payload any
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return ""
+	}
+	mediaSourceID = strings.TrimSpace(mediaSourceID)
+	if mediaSourceID != "" {
+		if m, ok := payload.(map[string]any); ok {
+			if sources, ok := m["MediaSources"].([]any); ok {
+				for _, item := range sources {
+					if ms, ok := item.(map[string]any); ok {
+						if id, _ := ms["Id"].(string); strings.EqualFold(strings.TrimSpace(id), mediaSourceID) {
+							return find115SourceInPlaybackInfo(ms, standardHost)
+						}
+					}
+				}
+			}
+		}
+	}
+	if m, ok := payload.(map[string]any); ok {
+		if sources, ok := m["MediaSources"].([]any); ok {
+			for _, item := range sources {
+				if src := find115SourceInPlaybackInfo(item, standardHost); src != "" {
+					return src
+				}
+			}
+		}
 	}
 	return find115SourceInPlaybackInfo(payload, standardHost)
 }
@@ -430,7 +476,26 @@ func rewritePlaybackInfoSTRMURLs(body []byte, req *http.Request, standardHost st
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return body, false
 	}
-	changed := rewriteSTRMURLValues(payload, req, standardHost)
+	changed := rewriteSTRMURLValues(payload, req, standardHost, nil)
+	if !changed {
+		return body, false
+	}
+	rewritten, err := json.Marshal(payload)
+	if err != nil {
+		return body, false
+	}
+	return rewritten, true
+}
+
+func (r *Redir302) rewriteAndSignPlaybackInfoSTRMURLs(body []byte, req *http.Request, standardHost, userID string) ([]byte, bool) {
+	var payload any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return body, false
+	}
+	signer := func(u string) string {
+		return r.signSTRMURL(u, userID)
+	}
+	changed := rewriteSTRMURLValues(payload, req, standardHost, signer)
 	if !changed {
 		return body, false
 	}
@@ -442,6 +507,10 @@ func rewritePlaybackInfoSTRMURLs(body []byte, req *http.Request, standardHost st
 }
 
 func rewritePlaybackInfoSTRMURLsToDirectURL(body []byte, standardHost string, directURL string) ([]byte, bool) {
+	return rewritePlaybackInfoMatchingSTRMURLsToDirectURL(body, standardHost, "", directURL)
+}
+
+func rewritePlaybackInfoMatchingSTRMURLsToDirectURL(body []byte, standardHost, matchSource, directURL string) ([]byte, bool) {
 	if directURL == "" {
 		return body, false
 	}
@@ -449,7 +518,7 @@ func rewritePlaybackInfoSTRMURLsToDirectURL(body []byte, standardHost string, di
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return body, false
 	}
-	changed := rewriteSTRMURLValuesToDirectURL(payload, standardHost, directURL)
+	changed := rewriteSTRMURLValuesToDirectURL(payload, standardHost, matchSource, directURL)
 	if !changed {
 		return body, false
 	}
@@ -533,25 +602,25 @@ func isEmbyPlaybackURL(rawURL string) bool {
 		strings.HasPrefix(path, "/audio/")
 }
 
-func rewriteSTRMURLValuesToDirectURL(v any, standardHost string, directURL string) bool {
+func rewriteSTRMURLValuesToDirectURL(v any, standardHost, matchSource, directURL string) bool {
 	changed := false
 	switch x := v.(type) {
 	case map[string]any:
 		for key, val := range x {
 			if s, ok := val.(string); ok && (key == "Path" || key == "DirectStreamUrl" || key == "TranscodingUrl") {
-				if extract115SourceFromString(s, standardHost) != "" {
+				if extracted := extract115SourceFromString(s, standardHost); extracted != "" && (matchSource == "" || extracted == matchSource) {
 					x[key] = directURL
 					changed = true
 				}
 				continue
 			}
-			if rewriteSTRMURLValuesToDirectURL(val, standardHost, directURL) {
+			if rewriteSTRMURLValuesToDirectURL(val, standardHost, matchSource, directURL) {
 				changed = true
 			}
 		}
 	case []any:
 		for _, item := range x {
-			if rewriteSTRMURLValuesToDirectURL(item, standardHost, directURL) {
+			if rewriteSTRMURLValuesToDirectURL(item, standardHost, matchSource, directURL) {
 				changed = true
 			}
 		}
@@ -559,25 +628,34 @@ func rewriteSTRMURLValuesToDirectURL(v any, standardHost string, directURL strin
 	return changed
 }
 
-func rewriteSTRMURLValues(v any, req *http.Request, standardHost string) bool {
+func rewriteSTRMURLValues(v any, req *http.Request, standardHost string, sign func(string) string) bool {
 	changed := false
 	switch x := v.(type) {
 	case map[string]any:
 		for key, val := range x {
 			if s, ok := val.(string); ok && (key == "Path" || key == "DirectStreamUrl" || key == "TranscodingUrl") {
 				if rewritten, ok := rewriteSTRMURLHost(s, req, standardHost); ok {
+					if sign != nil {
+						rewritten = sign(rewritten)
+					}
 					x[key] = rewritten
 					changed = true
+				} else if sign != nil && extract115SourceFromString(s, standardHost) != "" {
+					signed := sign(s)
+					if signed != s {
+						x[key] = signed
+						changed = true
+					}
 				}
 				continue
 			}
-			if rewriteSTRMURLValues(val, req, standardHost) {
+			if rewriteSTRMURLValues(val, req, standardHost, sign) {
 				changed = true
 			}
 		}
 	case []any:
 		for _, item := range x {
-			if rewriteSTRMURLValues(item, req, standardHost) {
+			if rewriteSTRMURLValues(item, req, standardHost, sign) {
 				changed = true
 			}
 		}
@@ -639,22 +717,26 @@ func (r *Redir302) lookupEmbyItem115Path(ctx context.Context, itemID string) str
 }
 
 func (r *Redir302) fetchEmbyItem115Source(ctx context.Context, itemID, mediaSourceID string, requireRequestedSource bool) string {
-	if r.EmbyUserID == "" && r.EmbyURL != "" && r.EmbyAPIKey != "" {
+	embyURL := r.getEmbyURL()
+	embyAPIKey := r.getEmbyAPIKey()
+	embyUserID := r.getEmbyUserID()
+	if embyUserID == "" && embyURL != "" && embyAPIKey != "" {
 		r.fetchEmbyAdminUserID()
+		embyUserID = r.getEmbyUserID()
 	}
-	if r.EmbyUserID == "" {
+	if embyUserID == "" {
 		debugLogf("[redir302] %s Emby user id is empty, cannot query item %s\n", time.Now().Format("15:04:05"), itemID)
 		return ""
 	}
 
 	queryURL := fmt.Sprintf("%s/emby/Users/%s/Items/%s?Fields=MediaSources&api_key=%s",
-		r.EmbyURL, r.EmbyUserID, itemID, r.EmbyAPIKey)
+		embyURL, embyUserID, itemID, embyAPIKey)
 	req, err := http.NewRequestWithContext(ctx, "GET", queryURL, nil)
 	if err != nil {
 		debugLogf("[redir302] %s Emby API request error: %v\n", time.Now().Format("15:04:05"), err)
 		return ""
 	}
-	req.Header.Set("X-Emby-Token", r.EmbyAPIKey)
+	req.Header.Set("X-Emby-Token", embyAPIKey)
 
 	resp, err := embyAPIHTTPClient.Do(req)
 	if err != nil {
@@ -714,7 +796,7 @@ func (r *Redir302) fetchEmbyItem115Source(ctx context.Context, itemID, mediaSour
 	}
 
 	msURL := mediaSource.Path
-	source115 := extract115SourceFromString(msURL, r.StandardSTRMHost)
+	source115 := extract115SourceFromString(msURL, r.getStandardSTRMHost())
 	if source115 == "" {
 		debugLogf("[redir302] %s Emby item %s MediaSource has no path or pickcode param: %s\n", time.Now().Format("15:04:05"), itemID, msURL)
 		return ""
