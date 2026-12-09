@@ -56,6 +56,7 @@ type HexPoolConfig struct {
 	PublishDriver        string   `yaml:"publish_driver,omitempty" json:"publish_driver,omitempty"`
 	PublishMode          string   `yaml:"publish_mode,omitempty" json:"publish_mode,omitempty"` // "organizer" | "dirs" | "manual"
 	PublishDirs          []string `yaml:"publish_dirs,omitempty" json:"publish_dirs,omitempty"`
+	AutoSyncIntervalMin  int      `yaml:"auto_sync_interval_min,omitempty" json:"auto_sync_interval_min,omitempty"` // 0 = disabled; >=15 minutes periodic reconcile
 	AssistEnabled        bool     `yaml:"assist_enabled" json:"assist_enabled"`
 	AssistMaxQPS         float64  `yaml:"assist_max_qps,omitempty" json:"assist_max_qps,omitempty"`
 	AssistMaxPerHour     int      `yaml:"assist_max_per_hour,omitempty" json:"assist_max_per_hour,omitempty"`
@@ -74,6 +75,21 @@ func (c HexPoolConfig) EffectivePublishMode() string {
 	default:
 		return "organizer"
 	}
+}
+
+// EffectiveAutoSyncIntervalMin returns the periodic publish reconcile interval in minutes.
+// 0 disables periodic background sync; positive values are clamped to [15, 10080].
+func (c HexPoolConfig) EffectiveAutoSyncIntervalMin() int {
+	if c.AutoSyncIntervalMin <= 0 {
+		return 0
+	}
+	if c.AutoSyncIntervalMin < 15 {
+		return 15
+	}
+	if c.AutoSyncIntervalMin > 10080 {
+		return 10080
+	}
+	return c.AutoSyncIntervalMin
 }
 
 func (c HexPoolConfig) EffectiveAssistMaxQPS() float64 {

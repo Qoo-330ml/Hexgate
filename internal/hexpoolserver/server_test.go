@@ -405,3 +405,93 @@ func TestGatewayWebhookHMACFallback(t *testing.T) {
 		t.Fatalf("expected webhook fallback success, got %+v", chResp)
 	}
 }
+
+func TestGatewayChallengePrunesOrphanResourceWithoutED2K(t *testing.T) {
+	gw, err := NewServer(Options{
+		DBPath:             ":memory:",
+		AdminToken:         "admin-tok",
+		PerHolderTimeout:   1500 * time.Millisecond,
+		TotalChallengeTime: 4 * time.Second,
+		ChallengeCooldown:  10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	defer gw.Close()
+	ts := httptest.NewServer(gw.Handler())
+	defer ts.Close()
+
+	_, invData := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/invites", map[string]any{"max_uses": 5}, map[string]string{"X-Admin-Token": "admin-tok"})
+	var inv GatewayInviteCode
+	_ = json.Unmarshal(invData, &inv)
+
+	register := func(name string) hexpoolproto.RegisterNodeResponse {
+		resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/register", hexpoolproto.RegisterNodeRequest{
+			InviteCode: inv.Code,
+			NodeName:   name,
+		}, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("register %s failed: %d %s", name, resp.StatusCode, string(data))
+		}
+		var out hexpoolproto.RegisterNodeResponse
+		_ = json.Unmarshal(data, &out)
+		return out
+	}
+
+	holder := register("Sole-Holder")
+	requester := register("Requester")
+
+	shaNoED2K := "1111111111111111111111111111111111111111"
+	shaWithED2K := "2222222222222222222222222222222222222222"
+	doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+		Items: []hexpoolproto.ResourceMetadata{
+			{SHA1: shaNoED2K, FileSize: 1000, FileName: "NoED2K.mkv"},
+			{SHA1: shaWithED2K, FileSize: 2000, FileName: "WithED2K.mkv", ED2K: "ed2k://|file|WithED2K.mkv|2000|0123456789ABCDEF0123456789ABCDEF|/"},
+		},
+	}, map[string]string{"Authorization": "Bearer " + holder.NodeToken})
+
+	ws := dialWS(t, ts.URL, holder.NodeToken)
+	defer ws.Close()
+	go func() {
+		for {
+			var msg hexpoolproto.WSMessage
+			if err := websocket.JSON.Receive(ws, &msg); err != nil {
+				return
+			}
+			if msg.Type == hexpoolproto.WSTypeChallengeReq {
+				_ = websocket.JSON.Send(ws, hexpoolproto.WSMessage{
+					Type:      hexpoolproto.WSTypeChallengeResp,
+					RequestID: msg.RequestID,
+					OK:        false,
+					ErrorCode: hexpoolproto.ErrCodeHolderFileMissing,
+					ErrorMsg:  "file deleted",
+				})
+			}
+		}
+	}()
+	time.Sleep(60 * time.Millisecond)
+
+	// Trigger challenge for both deleted files
+	for idx, sha := range []string{shaNoED2K, shaWithED2K} {
+		_, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+			RequestID: "req_orphan_" + string(rune('a'+idx)),
+			SHA1:      sha,
+			SignCheck: "0-511",
+		}, map[string]string{"Authorization": "Bearer " + requester.NodeToken})
+		var chResp hexpoolproto.ChallengeResponse
+		_ = json.Unmarshal(data, &chResp)
+		if chResp.OK || chResp.ErrorCode != hexpoolproto.ErrCodeHolderFileMissing {
+			t.Fatalf("expected HOLDER_FILE_MISSING for %s, got %+v", sha, chResp)
+		}
+	}
+
+	// Resource without ed2k must be completely removed from gateway index; resource with ed2k stays for fallback
+	_, listData := doJSONReq(t, http.MethodGet, ts.URL+"/hexpool/v1/resources?page=1&page_size=20", nil, map[string]string{
+		"Authorization": "Bearer " + requester.NodeToken,
+	})
+	var listResp hexpoolproto.ResourceListResponse
+	_ = json.Unmarshal(listData, &listResp)
+	if listResp.Total != 1 || len(listResp.Items) != 1 || listResp.Items[0].SHA1 != shaWithED2K || listResp.Items[0].TotalHoldersCount != 0 {
+		t.Fatalf("expected only ed2k resource to remain with 0 holders, got %+v", listResp)
+	}
+}

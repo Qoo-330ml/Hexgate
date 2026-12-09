@@ -551,15 +551,28 @@ func (s *Server) handleBatchDelete(c *gin.Context) {
 		return
 	}
 	res := s.db.Where("node_id = ? AND sha1 IN ?", node.NodeID, normalized).Delete(&GatewayResourceHolder{})
-	// Prune orphan resources that no longer have any holders and no ed2k link.
-	for _, sha := range normalized {
+	s.pruneOrphanResources(normalized)
+	c.JSON(http.StatusOK, hexpoolproto.BatchDeleteResponse{Deleted: int(res.RowsAffected)})
+}
+
+// pruneOrphanResources removes GatewayResource rows that have zero remaining holders and no ed2k fallback.
+func (s *Server) pruneOrphanResources(sha1s []string) {
+	seen := make(map[string]struct{}, len(sha1s))
+	for _, sha := range sha1s {
+		sha = strings.ToUpper(strings.TrimSpace(sha))
+		if sha == "" {
+			continue
+		}
+		if _, dup := seen[sha]; dup {
+			continue
+		}
+		seen[sha] = struct{}{}
 		var count int64
 		s.db.Model(&GatewayResourceHolder{}).Where("sha1 = ?", sha).Count(&count)
 		if count == 0 {
 			s.db.Where("sha1 = ? AND (ed2k = '' OR ed2k IS NULL)", sha).Delete(&GatewayResource{})
 		}
 	}
-	c.JSON(http.StatusOK, hexpoolproto.BatchDeleteResponse{Deleted: int(res.RowsAffected)})
 }
 
 func (s *Server) handleListResources(c *gin.Context) {
@@ -924,6 +937,7 @@ func (s *Server) handleChallenge(c *gin.Context) {
 
 		if errCode == hexpoolproto.ErrCodeHolderFileMissing || errCode == hexpoolproto.ErrCodeNotShared {
 			_ = s.db.Delete(&GatewayResourceHolder{}, cand.holder.ID).Error
+			s.pruneOrphanResources([]string{sha1Norm})
 		} else {
 			_ = s.db.Model(&GatewayResourceHolder{}).Where("id = ?", cand.holder.ID).Updates(map[string]any{
 				"last_assist_at": &now,

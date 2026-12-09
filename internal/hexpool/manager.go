@@ -66,12 +66,20 @@ type Manager struct {
 	limiter  *AssistLimiter
 	urlCache *DownloadURLCache
 
-	wsMu          sync.Mutex
-	wsCancel      context.CancelFunc
-	wsConnected   atomic.Bool
-	wsLastError   string
-	wsLastPingAt  time.Time
-	wsConnectedAt time.Time
+	wsMu           sync.Mutex
+	wsCancel       context.CancelFunc
+	wsConnected    atomic.Bool
+	wsLastError    string
+	wsLastPingAt   time.Time
+	wsConnectedAt  time.Time
+	autoSyncCancel context.CancelFunc
+
+	syncMu          sync.Mutex
+	syncInProgress  atomic.Bool
+	syncStatMu      sync.RWMutex
+	lastSyncAt      time.Time
+	lastSyncError   string
+	lastSyncSummary *PublishSyncSummary
 
 	tasksMu sync.RWMutex
 	tasks   map[string]*ReceiveTaskStatus
@@ -141,6 +149,10 @@ func (m *Manager) Stop() {
 		m.wsCancel()
 		m.wsCancel = nil
 	}
+	if m.autoSyncCancel != nil {
+		m.autoSyncCancel()
+		m.autoSyncCancel = nil
+	}
 	m.wsConnected.Store(false)
 	m.wsMu.Unlock()
 }
@@ -159,6 +171,10 @@ func (m *Manager) Reload() {
 		m.wsCancel()
 		m.wsCancel = nil
 	}
+	if m.autoSyncCancel != nil {
+		m.autoSyncCancel()
+		m.autoSyncCancel = nil
+	}
 	m.wsConnected.Store(false)
 	m.wsLastError = ""
 	if !cfg.Enabled || strings.TrimSpace(cfg.PoolURL) == "" || strings.TrimSpace(cfg.NodeToken) == "" {
@@ -167,24 +183,68 @@ func (m *Manager) Reload() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.wsCancel = cancel
+
+	var syncCtx context.Context
+	intervalMin := cfg.EffectiveAutoSyncIntervalMin()
+	if intervalMin > 0 && cfg.EffectivePublishMode() != "manual" {
+		var syncCancel context.CancelFunc
+		syncCtx, syncCancel = context.WithCancel(context.Background())
+		m.autoSyncCancel = syncCancel
+	}
 	m.wsMu.Unlock()
 
 	go m.runWSLoop(ctx, strings.TrimSpace(cfg.PoolURL), strings.TrimSpace(cfg.NodeToken))
+	if syncCtx != nil {
+		go m.runAutoSyncLoop(syncCtx, time.Duration(intervalMin)*time.Minute)
+	}
+}
+
+func (m *Manager) runAutoSyncLoop(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !m.syncInProgress.Load() {
+				syncCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+				summary, err := m.SyncPublished(syncCtx)
+				cancel()
+				if m.logger != nil {
+					if err != nil {
+						m.logger.Warnf("[HexPool] 定时目录对账同步失败: %v", err)
+					} else if summary != nil {
+						m.logger.Infof("[HexPool] 定时目录对账同步完成: 扫描=%d 下架失效=%d 上报网关=%d 网关移除=%d",
+							summary.Scanned, summary.Pruned, summary.Upserted, summary.RemovedFromGateway)
+					}
+				}
+			}
+		}
+	}
 }
 
 type StatusSnapshot struct {
-	Enabled        bool                `json:"enabled"`
-	PoolURL        string              `json:"pool_url"`
-	NodeID         string              `json:"node_id"`
-	NodeName       string              `json:"node_name"`
-	ApprovalStatus string              `json:"approval_status"`
-	WSConnected    bool                `json:"ws_connected"`
-	WSLastError    string              `json:"ws_last_error,omitempty"`
-	WSConnectedAt  *time.Time          `json:"ws_connected_at,omitempty"`
-	PublishedCount int64               `json:"published_count"`
-	TodayAssists   int64               `json:"today_assists"`
-	AssistEnabled  bool                `json:"assist_enabled"`
-	AssistQuota    AssistQuotaSnapshot `json:"assist_quota"`
+	Enabled             bool                `json:"enabled"`
+	PoolURL             string              `json:"pool_url"`
+	NodeID              string              `json:"node_id"`
+	NodeName            string              `json:"node_name"`
+	ApprovalStatus      string              `json:"approval_status"`
+	WSConnected         bool                `json:"ws_connected"`
+	WSLastError         string              `json:"ws_last_error,omitempty"`
+	WSConnectedAt       *time.Time          `json:"ws_connected_at,omitempty"`
+	PublishedCount      int64               `json:"published_count"`
+	TodayAssists        int64               `json:"today_assists"`
+	AssistEnabled       bool                `json:"assist_enabled"`
+	AssistQuota         AssistQuotaSnapshot `json:"assist_quota"`
+	AutoSyncIntervalMin int                 `json:"auto_sync_interval_min"`
+	SyncRunning         bool                `json:"sync_running"`
+	LastSyncAt          *time.Time          `json:"last_sync_at,omitempty"`
+	LastSyncError       string              `json:"last_sync_error,omitempty"`
+	LastSyncSummary     *PublishSyncSummary `json:"last_sync_summary,omitempty"`
 }
 
 func (m *Manager) Status() StatusSnapshot {
@@ -198,6 +258,20 @@ func (m *Manager) Status() StatusSnapshot {
 	}
 	m.wsMu.Unlock()
 
+	m.syncStatMu.RLock()
+	var lastSyncAt *time.Time
+	if !m.lastSyncAt.IsZero() {
+		t := m.lastSyncAt
+		lastSyncAt = &t
+	}
+	lastSyncErr := m.lastSyncError
+	var lastSyncSummary *PublishSyncSummary
+	if m.lastSyncSummary != nil {
+		cp := *m.lastSyncSummary
+		lastSyncSummary = &cp
+	}
+	m.syncStatMu.RUnlock()
+
 	var pubCount, todayAssists int64
 	if m.store != nil && m.store.DB != nil && m.store.HexPool != nil {
 		pubCount = m.store.HexPool.CountEnabledPublished(m.store.DB)
@@ -206,18 +280,23 @@ func (m *Manager) Status() StatusSnapshot {
 		todayAssists = m.store.HexPool.CountAssistsSince(m.store.DB, dayStart)
 	}
 	return StatusSnapshot{
-		Enabled:        cfg.Enabled,
-		PoolURL:        cfg.PoolURL,
-		NodeID:         cfg.NodeID,
-		NodeName:       cfg.NodeName,
-		ApprovalStatus: cfg.ApprovalStatus,
-		WSConnected:    m.wsConnected.Load(),
-		WSLastError:    lastErr,
-		WSConnectedAt:  connAt,
-		PublishedCount: pubCount,
-		TodayAssists:   todayAssists,
-		AssistEnabled:  cfg.AssistEnabled,
-		AssistQuota:    m.limiter.Snapshot(),
+		Enabled:             cfg.Enabled,
+		PoolURL:             cfg.PoolURL,
+		NodeID:              cfg.NodeID,
+		NodeName:            cfg.NodeName,
+		ApprovalStatus:      cfg.ApprovalStatus,
+		WSConnected:         m.wsConnected.Load(),
+		WSLastError:         lastErr,
+		WSConnectedAt:       connAt,
+		PublishedCount:      pubCount,
+		TodayAssists:        todayAssists,
+		AssistEnabled:       cfg.AssistEnabled,
+		AssistQuota:         m.limiter.Snapshot(),
+		AutoSyncIntervalMin: cfg.EffectiveAutoSyncIntervalMin(),
+		SyncRunning:         m.syncInProgress.Load(),
+		LastSyncAt:          lastSyncAt,
+		LastSyncError:       lastSyncErr,
+		LastSyncSummary:     lastSyncSummary,
 	}
 }
 
@@ -561,10 +640,13 @@ func fetchRangeSHA1FromInfo(ctx context.Context, info *vfs.DownloadInfo, start, 
 // ---- Local Allowlist Scan & Gateway Index Sync ----
 
 type PublishSyncSummary struct {
-	Scanned      int `json:"scanned"`
-	LocalEnabled int `json:"local_enabled"`
-	Upserted     int `json:"upserted"`
-	Skipped      int `json:"skipped"`
+	Scanned            int  `json:"scanned"`
+	LocalEnabled       int  `json:"local_enabled"`
+	Upserted           int  `json:"upserted"`
+	Skipped            int  `json:"skipped"`
+	Pruned             int  `json:"pruned"`
+	RemovedFromGateway int  `json:"removed_from_gateway"`
+	Truncated          bool `json:"truncated,omitempty"`
 }
 
 func (m *Manager) loadED2KMap() map[string]string {
@@ -626,17 +708,94 @@ func (m *Manager) pushEnabledToGateway(ctx context.Context, cfg gcfg.HexPoolConf
 	return nil
 }
 
-func (m *Manager) SyncPublished(ctx context.Context) (*PublishSyncSummary, error) {
+func (m *Manager) reconcileStalePublished(
+	ctx context.Context,
+	cfg gcfg.HexPoolConfig,
+	driverScope string,
+	origins []string,
+	seenSHA1s map[string]struct{},
+	summary *PublishSyncSummary,
+) error {
+	if m.store == nil || m.store.DB == nil || m.store.HexPool == nil {
+		return nil
+	}
+	existing, err := m.store.HexPool.ListEnabledPublishedByOrigins(m.store.DB, driverScope, origins)
+	if err != nil {
+		return err
+	}
+	prunedSHA1s := make([]string, 0)
+	prunedSet := make(map[string]struct{})
+	for _, row := range existing {
+		shaNorm := strings.ToUpper(strings.TrimSpace(row.SHA1))
+		if _, alive := seenSHA1s[shaNorm]; alive {
+			continue
+		}
+		if _, err := m.store.HexPool.SetPublishedEnabled(m.store.DB, row.ID, false); err != nil {
+			continue
+		}
+		summary.Pruned++
+		// Only remove from gateway if no other enabled allowlist row on this node still holds the same SHA1.
+		if !m.store.HexPool.HasEnabledSHA1(m.store.DB, shaNorm) {
+			if _, dup := prunedSet[shaNorm]; !dup {
+				prunedSet[shaNorm] = struct{}{}
+				prunedSHA1s = append(prunedSHA1s, shaNorm)
+			}
+		}
+	}
+
+	if len(prunedSHA1s) > 0 && cfg.Enabled && strings.TrimSpace(cfg.PoolURL) != "" && strings.TrimSpace(cfg.NodeToken) != "" {
+		gw := m.GatewayClient()
+		for i := 0; i < len(prunedSHA1s); i += hexpoolproto.MaxBatchSize {
+			end := i + hexpoolproto.MaxBatchSize
+			if end > len(prunedSHA1s) {
+				end = len(prunedSHA1s)
+			}
+			delRes, delErr := gw.BatchDelete(ctx, prunedSHA1s[i:end])
+			if delErr != nil {
+				return delErr
+			}
+			if delRes != nil {
+				summary.RemovedFromGateway += delRes.Deleted
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Manager) recordSyncStatus(summary *PublishSyncSummary, err error) {
+	m.syncStatMu.Lock()
+	defer m.syncStatMu.Unlock()
+	m.lastSyncAt = time.Now().UTC()
+	if err != nil {
+		m.lastSyncError = err.Error()
+	} else {
+		m.lastSyncError = ""
+	}
+	if summary != nil {
+		cp := *summary
+		m.lastSyncSummary = &cp
+	}
+}
+
+func (m *Manager) SyncPublished(ctx context.Context) (summary *PublishSyncSummary, retErr error) {
 	if m.store == nil || m.store.DB == nil || m.store.HexPool == nil {
 		return nil, fmt.Errorf("store unavailable")
 	}
+	m.syncMu.Lock()
+	m.syncInProgress.Store(true)
+	defer func() {
+		m.syncInProgress.Store(false)
+		m.recordSyncStatus(summary, retErr)
+		m.syncMu.Unlock()
+	}()
+
 	fullCfg := m.currentFullConfig()
 	cfg := gcfg.HexPoolConfig{}
 	if fullCfg != nil {
 		cfg = fullCfg.HexPool
 	}
 	mode := cfg.EffectivePublishMode()
-	summary := &PublishSyncSummary{}
+	summary = &PublishSyncSummary{}
 
 	ed2kBySHA1 := m.loadED2KMap()
 
@@ -647,6 +806,7 @@ func (m *Manager) SyncPublished(ctx context.Context) (*PublishSyncSummary, error
 		if err := m.store.DB.Where("sha1 <> '' AND pick_code <> '' AND file_size > 0").Find(&recs).Error; err != nil {
 			return nil, err
 		}
+		seenSHA1s := make(map[string]struct{}, len(recs))
 		for _, rec := range recs {
 			shaNorm, err := hexpoolproto.ValidateSHA1(rec.SHA1)
 			if err != nil {
@@ -659,28 +819,33 @@ func (m *Manager) SyncPublished(ctx context.Context) (*PublishSyncSummary, error
 			fileName := firstNonEmpty(rec.TargetName, rec.OriginalName)
 			filePath := firstNonEmpty(rec.TargetPath, rec.CurrentPath, rec.OriginalPath)
 			item := &database.HexPoolPublishedFile{
-				DriverName:  driverName,
-				SHA1:        shaNorm,
-				FileSize:    rec.FileSize,
-				FileName:    fileName,
-				FilePath:    filePath,
-				PickCode:    strings.TrimSpace(rec.PickCode),
-				ED2K:        ed2kBySHA1[shaNorm],
-				MediaType:   strings.TrimSpace(rec.MediaType),
-				TMDBID:      rec.TMDBID,
-				TMDBTitle:   strings.TrimSpace(rec.TMDBTitle),
-				TMDBYear:    rec.TMDBYear,
-				Season:      rec.Season,
-				Episode:     rec.Episode,
-				Quality:     strings.TrimSpace(rec.Quality),
-				Source:      strings.TrimSpace(rec.Source),
-				VideoCodec:  strings.TrimSpace(rec.VideoCodec),
-				PublishedAt: now,
-				Enabled:     true,
+				DriverName:    driverName,
+				SHA1:          shaNorm,
+				FileSize:      rec.FileSize,
+				FileName:      fileName,
+				FilePath:      filePath,
+				PickCode:      strings.TrimSpace(rec.PickCode),
+				ED2K:          ed2kBySHA1[shaNorm],
+				MediaType:     strings.TrimSpace(rec.MediaType),
+				TMDBID:        rec.TMDBID,
+				TMDBTitle:     strings.TrimSpace(rec.TMDBTitle),
+				TMDBYear:      rec.TMDBYear,
+				Season:        rec.Season,
+				Episode:       rec.Episode,
+				Quality:       strings.TrimSpace(rec.Quality),
+				Source:        strings.TrimSpace(rec.Source),
+				VideoCodec:    strings.TrimSpace(rec.VideoCodec),
+				PublishOrigin: "organizer",
+				PublishedAt:   now,
+				Enabled:       true,
 			}
 			if err := m.store.HexPool.UpsertPublished(m.store.DB, item); err == nil {
 				summary.Scanned++
+				seenSHA1s[shaNorm] = struct{}{}
 			}
+		}
+		if err := m.reconcileStalePublished(ctx, cfg, "", []string{"organizer", ""}, seenSHA1s, summary); err != nil {
+			return summary, err
 		}
 
 	case "dirs":
@@ -694,12 +859,20 @@ func (m *Manager) SyncPublished(ctx context.Context) (*PublishSyncSummary, error
 			return nil, fmt.Errorf("请先添加至少一个要共享的 115 目录，或在文件管理中直接选择文件/目录共享")
 		}
 		liveScanned := false
+		seenSHA1s := make(map[string]struct{})
+		reconcileDriverScope := ""
+		truncated := false
 		if m.driverProvider != nil {
 			if drv, resolvedName, err := m.driverProvider(strings.TrimSpace(cfg.PublishDriver)); err == nil && drv != nil {
 				liveScanned = true
+				reconcileDriverScope = resolvedName
 				for _, dirPath := range validDirs {
-					if serr := m.scan115PathRecursive(ctx, drv, resolvedName, dirPath, ed2kBySHA1, now, summary); serr != nil {
+					trunc, serr := m.scan115PathRecursive(ctx, drv, resolvedName, dirPath, "dirs", ed2kBySHA1, now, summary, seenSHA1s)
+					if serr != nil {
 						return summary, serr
+					}
+					if trunc {
+						truncated = true
 					}
 				}
 			} else if err != nil {
@@ -708,6 +881,7 @@ func (m *Manager) SyncPublished(ctx context.Context) (*PublishSyncSummary, error
 		}
 		// Fallback to RemoteFileCache when driverProvider is nil (e.g., offline unit test)
 		if !liveScanned {
+			reconcileDriverScope = strings.TrimSpace(cfg.PublishDriver)
 			var files []database.RemoteFileCache
 			tx := m.store.DB.Where("is_dir = ? AND sha1 <> '' AND pick_code <> '' AND size > 0", false)
 			if err := tx.Find(&files).Error; err != nil {
@@ -723,27 +897,36 @@ func (m *Manager) SyncPublished(ctx context.Context) (*PublishSyncSummary, error
 				}
 				meta := inferVideoMetaFromPath(rf.Path, rf.Name)
 				item := &database.HexPoolPublishedFile{
-					DriverName:  firstNonEmpty(cfg.PublishDriver, rf.DriverName),
-					SHA1:        shaNorm,
-					FileSize:    rf.Size,
-					FileName:    rf.Name,
-					FilePath:    rf.Path,
-					PickCode:    strings.TrimSpace(rf.PickCode),
-					ED2K:        ed2kBySHA1[shaNorm],
-					MediaType:   meta.MediaType,
-					TMDBTitle:   meta.Title,
-					TMDBYear:    meta.Year,
-					Season:      meta.Season,
-					Episode:     meta.Episode,
-					Quality:     meta.Quality,
-					Source:      meta.Source,
-					VideoCodec:  meta.VideoCodec,
-					PublishedAt: now,
-					Enabled:     true,
+					DriverName:    firstNonEmpty(cfg.PublishDriver, rf.DriverName),
+					SHA1:          shaNorm,
+					FileSize:      rf.Size,
+					FileName:      rf.Name,
+					FilePath:      rf.Path,
+					PickCode:      strings.TrimSpace(rf.PickCode),
+					ED2K:          ed2kBySHA1[shaNorm],
+					MediaType:     meta.MediaType,
+					TMDBTitle:     meta.Title,
+					TMDBYear:      meta.Year,
+					Season:        meta.Season,
+					Episode:       meta.Episode,
+					Quality:       meta.Quality,
+					Source:        meta.Source,
+					VideoCodec:    meta.VideoCodec,
+					PublishOrigin: "dirs",
+					PublishedAt:   now,
+					Enabled:       true,
 				}
 				if err := m.store.HexPool.UpsertPublished(m.store.DB, item); err == nil {
 					summary.Scanned++
+					seenSHA1s[shaNorm] = struct{}{}
 				}
+			}
+		}
+		summary.Truncated = truncated
+		// Safety guard: only reconcile & prune stale entries when the full directory scan completed without truncation.
+		if !truncated {
+			if err := m.reconcileStalePublished(ctx, cfg, reconcileDriverScope, []string{"dirs", ""}, seenSHA1s, summary); err != nil {
+				return summary, err
 			}
 		}
 	}

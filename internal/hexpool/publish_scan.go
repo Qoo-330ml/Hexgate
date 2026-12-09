@@ -175,18 +175,21 @@ type scanQueueItem struct {
 
 // scan115PathRecursive scans a single 115 file or directory (recursively up to maxScanDepth)
 // using BackgroundPriority and upserts discovered video files into local HexPoolPublishedFile allowlist.
+// It returns truncated=true if scanning stopped early due to maxScanVideoFiles.
 func (m *Manager) scan115PathRecursive(
 	ctx context.Context,
 	drv RapidDriver,
 	resolvedDriverName string,
 	targetPath string,
+	publishOrigin string,
 	ed2kBySHA1 map[string]string,
 	now time.Time,
 	summary *PublishSyncSummary,
-) error {
+	seenSHA1s map[string]struct{},
+) (bool, error) {
 	cleanPath := normalizeDirPath(targetPath)
 	if cleanPath == "" {
-		return fmt.Errorf("共享路径不能为空")
+		return false, fmt.Errorf("共享路径不能为空")
 	}
 	bgCtx := vfs.WithBackgroundPriority(ctx)
 
@@ -202,10 +205,10 @@ func (m *Manager) scan115PathRecursive(
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("定位 115 路径 %s 失败: %w", cleanPath, err)
+		return false, fmt.Errorf("定位 115 路径 %s 失败: %w", cleanPath, err)
 	}
 	if entry == nil {
-		return fmt.Errorf("115 路径 %s 不存在", cleanPath)
+		return false, fmt.Errorf("115 路径 %s 不存在", cleanPath)
 	}
 
 	upsertFile := func(f vfs.File, fullPath string) {
@@ -224,26 +227,30 @@ func (m *Manager) scan115PathRecursive(
 		}
 		meta := inferVideoMetaFromPath(fullPath, f.Name)
 		item := &database.HexPoolPublishedFile{
-			DriverName:  resolvedDriverName,
-			SHA1:        shaNorm,
-			FileSize:    f.Size,
-			FileName:    f.Name,
-			FilePath:    fullPath,
-			PickCode:    strings.TrimSpace(f.PickCode),
-			ED2K:        ed2kBySHA1[shaNorm],
-			MediaType:   meta.MediaType,
-			TMDBTitle:   meta.Title,
-			TMDBYear:    meta.Year,
-			Season:      meta.Season,
-			Episode:     meta.Episode,
-			Quality:     meta.Quality,
-			Source:      meta.Source,
-			VideoCodec:  meta.VideoCodec,
-			PublishedAt: now,
-			Enabled:     true,
+			DriverName:    resolvedDriverName,
+			SHA1:          shaNorm,
+			FileSize:      f.Size,
+			FileName:      f.Name,
+			FilePath:      fullPath,
+			PickCode:      strings.TrimSpace(f.PickCode),
+			ED2K:          ed2kBySHA1[shaNorm],
+			MediaType:     meta.MediaType,
+			TMDBTitle:     meta.Title,
+			TMDBYear:      meta.Year,
+			Season:        meta.Season,
+			Episode:       meta.Episode,
+			Quality:       meta.Quality,
+			Source:        meta.Source,
+			VideoCodec:    meta.VideoCodec,
+			PublishOrigin: publishOrigin,
+			PublishedAt:   now,
+			Enabled:       true,
 		}
 		if uerr := m.store.HexPool.UpsertPublished(m.store.DB, item); uerr == nil {
 			summary.Scanned++
+			if seenSHA1s != nil {
+				seenSHA1s[shaNorm] = struct{}{}
+			}
 		} else {
 			summary.Skipped++
 		}
@@ -251,7 +258,7 @@ func (m *Manager) scan115PathRecursive(
 
 	if !entry.IsDir() {
 		upsertFile(*entry, cleanPath)
-		return nil
+		return false, nil
 	}
 
 	rootCID := strings.TrimSpace(entry.ID)
@@ -259,16 +266,21 @@ func (m *Manager) scan115PathRecursive(
 		rootCID = strings.TrimSpace(entry.CID)
 	}
 	if rootCID == "" {
-		return fmt.Errorf("目录 %s 缺少有效目录 ID", cleanPath)
+		return false, fmt.Errorf("目录 %s 缺少有效目录 ID", cleanPath)
 	}
 
 	visited := map[string]struct{}{rootCID: {}}
 	queue := []scanQueueItem{{cid: rootCID, path: cleanPath, depth: 0}}
+	truncated := false
 
-	for len(queue) > 0 && summary.Scanned < maxScanVideoFiles {
+	for len(queue) > 0 {
+		if summary.Scanned >= maxScanVideoFiles {
+			truncated = true
+			break
+		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		default:
 		}
 		cur := queue[0]
@@ -276,7 +288,7 @@ func (m *Manager) scan115PathRecursive(
 
 		list, lerr := drv.ListFiles(bgCtx, cur.cid)
 		if lerr != nil {
-			return fmt.Errorf("列举 115 目录 %s 失败: %w", cur.path, lerr)
+			return false, fmt.Errorf("列举 115 目录 %s 失败: %w", cur.path, lerr)
 		}
 		for _, child := range list {
 			childPath := path.Join(cur.path, child.Name)
@@ -298,11 +310,12 @@ func (m *Manager) scan115PathRecursive(
 			}
 			upsertFile(child, childPath)
 			if summary.Scanned >= maxScanVideoFiles {
+				truncated = true
 				break
 			}
 		}
 	}
-	return nil
+	return truncated, nil
 }
 
 // PublishPaths scans one or more explicit 115 file/directory paths, adds discovered
@@ -339,7 +352,7 @@ func (m *Manager) PublishPaths(ctx context.Context, driverName string, paths []s
 	now := time.Now().UTC()
 
 	for _, p := range cleanPaths {
-		if serr := m.scan115PathRecursive(ctx, drv, resolvedName, p, ed2kBySHA1, now, summary); serr != nil {
+		if _, serr := m.scan115PathRecursive(ctx, drv, resolvedName, p, "manual", ed2kBySHA1, now, summary, nil); serr != nil {
 			return summary, serr
 		}
 	}

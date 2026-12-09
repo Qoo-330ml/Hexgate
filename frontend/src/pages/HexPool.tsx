@@ -43,6 +43,7 @@ type HexPoolConfig = {
   publish_driver: string
   publish_mode: "organizer" | "dirs" | "manual"
   publish_dirs: string[]
+  auto_sync_interval_min: number
   assist_enabled: boolean
   assist_max_qps: number
   assist_max_per_hour: number
@@ -75,6 +76,19 @@ type HexPoolStatus = {
     daily_used: number
     daily_limit: number
     daily_remaining: number
+  }
+  auto_sync_interval_min?: number
+  sync_running?: boolean
+  last_sync_at?: string
+  last_sync_error?: string
+  last_sync_summary?: {
+    scanned: number
+    local_enabled: number
+    upserted: number
+    skipped: number
+    pruned: number
+    removed_from_gateway: number
+    truncated?: boolean
   }
 }
 
@@ -111,6 +125,7 @@ type PublishedFile = {
   tmdb_title?: string
   season?: number
   episode?: number
+  publish_origin?: string
   enabled: boolean
   published_at: string
 }
@@ -142,6 +157,7 @@ const defaultConfig: HexPoolConfig = {
   publish_driver: "",
   publish_mode: "organizer",
   publish_dirs: [],
+  auto_sync_interval_min: 0,
   assist_enabled: true,
   assist_max_qps: 0.2,
   assist_max_per_hour: 60,
@@ -511,9 +527,11 @@ export default function HexPoolPage() {
       const res = await apiFetch("/api/hexpool/publish/sync", { method: "POST" })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || "同步失败")
+      const pruned = Number(data.summary?.pruned ?? 0)
+      const prunePart = pruned > 0 ? `，自动下架 ${pruned} 条失效` : ""
       showToast(
         "共享索引同步完成",
-        `扫描 ${data.summary?.scanned ?? 0} 个视频，本地白名单 ${data.summary?.local_enabled ?? 0} 条，上报网关 ${data.summary?.upserted ?? 0} 条`,
+        `扫描 ${data.summary?.scanned ?? 0} 个视频，本地白名单 ${data.summary?.local_enabled ?? 0} 条，上报网关 ${data.summary?.upserted ?? 0} 条${prunePart}`,
         "success"
       )
       await Promise.all([loadShares(), loadStatus()])
@@ -788,7 +806,7 @@ export default function HexPoolPage() {
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="rounded-lg border border-border bg-muted/20 p-3.5 space-y-3 text-xs">
-              <div className="grid gap-3 md:grid-cols-2">
+              <div className="grid gap-3 md:grid-cols-3">
                 <div className="space-y-1">
                   <label className="text-muted-foreground">共享来源模式</label>
                   <select
@@ -814,7 +832,32 @@ export default function HexPoolPage() {
                     ))}
                   </select>
                 </div>
+                <div className="space-y-1">
+                  <label className="text-muted-foreground">后台定时对账（自动同步增删）</label>
+                  <select
+                    value={cfg.auto_sync_interval_min || 0}
+                    onChange={e => setCfg(prev => ({ ...prev, auto_sync_interval_min: Number(e.target.value) }))}
+                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                  >
+                    <option value={0}>关闭（仅手动点击同步）</option>
+                    <option value={60}>每 1 小时自动对账</option>
+                    <option value={360}>每 6 小时自动对账（推荐）</option>
+                    <option value={720}>每 12 小时自动对账</option>
+                    <option value={1440}>每 24 小时自动对账</option>
+                  </select>
+                </div>
               </div>
+              {status?.last_sync_at && (
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                  <span>上次对账：{formatTime(status.last_sync_at)}</span>
+                  {status.last_sync_summary && (
+                    <span>
+                      （扫描 {status.last_sync_summary.scanned} / 下架失效 {status.last_sync_summary.pruned} / 上报 {status.last_sync_summary.upserted}）
+                    </span>
+                  )}
+                  {status.last_sync_error && <span className="text-destructive">异常：{status.last_sync_error}</span>}
+                </div>
+              )}
 
               {cfg.publish_mode === "dirs" && (
                 <div className="space-y-1.5">
@@ -895,6 +938,13 @@ export default function HexPoolPage() {
                         <td className="px-3 py-2.5">
                           <div className="flex flex-wrap gap-1">
                             {item.driver_name && <Badge variant="outline">{item.driver_name}</Badge>}
+                            {item.publish_origin === "manual" ? (
+                              <Badge variant="outline">手动固定</Badge>
+                            ) : item.publish_origin === "dirs" ? (
+                              <Badge variant="default">目录对账</Badge>
+                            ) : item.publish_origin === "organizer" ? (
+                              <Badge variant="default">整理同步</Badge>
+                            ) : null}
                             {item.tmdb_id ? <Badge variant="default">TMDB {item.tmdb_id}</Badge> : null}
                             {item.ed2k ? <Badge variant="outline">ed2k</Badge> : null}
                           </div>
@@ -929,6 +979,21 @@ export default function HexPoolPage() {
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-3 text-xs">
+              <div className="space-y-1">
+                <label className="text-muted-foreground">定时自动对账频率（低优先级自动新增与清理已删/移出文件）</label>
+                <select
+                  value={cfg.auto_sync_interval_min || 0}
+                  onChange={e => setCfg(prev => ({ ...prev, auto_sync_interval_min: Number(e.target.value) }))}
+                  className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                >
+                  <option value={0}>关闭（仅手动点击同步）</option>
+                  <option value={60}>每 1 小时</option>
+                  <option value={360}>每 6 小时（推荐）</option>
+                  <option value={720}>每 12 小时</option>
+                  <option value={1440}>每 24 小时</option>
+                </select>
+              </div>
+
               <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
                 <div>
                   <div className="font-medium">启用 HexPool 节点</div>
@@ -1067,6 +1132,21 @@ export default function HexPoolPage() {
                   placeholder="/媒体库/电影&#10;/媒体库/剧集"
                   className="w-full rounded-md border border-input bg-background p-2 font-mono text-xs"
                 />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-muted-foreground">定时自动对账频率（低优先级自动新增与清理已删/移出文件）</label>
+                <select
+                  value={cfg.auto_sync_interval_min || 0}
+                  onChange={e => setCfg(prev => ({ ...prev, auto_sync_interval_min: Number(e.target.value) }))}
+                  className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                >
+                  <option value={0}>关闭（仅手动点击同步）</option>
+                  <option value={60}>每 1 小时</option>
+                  <option value={360}>每 6 小时（推荐）</option>
+                  <option value={720}>每 12 小时</option>
+                  <option value={1440}>每 24 小时</option>
+                </select>
               </div>
 
               <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
