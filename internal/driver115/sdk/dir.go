@@ -1,10 +1,15 @@
 package sdk
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/go-resty/resty/v2"
 )
+
+// ErrDirNotFound 表示 115 返回的目录 cid 与请求不一致（目标目录不存在或已删除）。
+var ErrDirNotFound = errors.New("115 目录不存在或已失效")
 
 // Mkdir make a new directory which name and parent directory id, return directory id
 func (c *Pan115Client) Mkdir(parentID string, name string) (string, error) {
@@ -144,7 +149,7 @@ func GetFiles(req *resty.Request, dirID string, opts ...GetFileOptions) (*FileLi
 		return &FileListResp{}, err
 	}
 	if dirID != string(result.CategoryID) {
-		return &FileListResp{}, err
+		return &FileListResp{}, fmt.Errorf("%w: 请求 cid=%s, 返回 cid=%s", ErrDirNotFound, dirID, string(result.CategoryID))
 	}
 	return &result, err
 }

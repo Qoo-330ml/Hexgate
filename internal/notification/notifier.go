@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
@@ -20,6 +23,7 @@ type Message struct {
 	Content string `json:"content"`
 	Image   string `json:"image,omitempty"`
 	Icon    string `json:"icon,omitempty"`
+	Link    string `json:"link,omitempty"`
 }
 
 type WeChatWorkArticle struct {
@@ -29,24 +33,82 @@ type WeChatWorkArticle struct {
 	PicURL      string `json:"picurl"`
 }
 
+type wecomTokenEntry struct {
+	token     string
+	expiresAt time.Time
+}
+
 type Sender struct {
-	client *http.Client
+	client       *http.Client
+	wecomTokenMu sync.Mutex
+	wecomTokens  map[string]wecomTokenEntry
 }
 
 func NewSender() *Sender {
 	return &Sender{
-		client: &http.Client{Timeout: 15 * time.Second},
+		client:      &http.Client{Timeout: 15 * time.Second},
+		wecomTokens: make(map[string]wecomTokenEntry),
 	}
+}
+
+var (
+	redact115ShareRE = regexp.MustCompile(`(?i)https?://(?:115(?:cdn)?\.com)/s/[a-z0-9]+(?:\?[^\s]*)?`)
+	redactMagnetRE   = regexp.MustCompile(`(?i)(?:magnet:\?xt=urn:btih:[a-z0-9]+[^\s]*|ed2k://\|file\|[^\s]+)`)
+	redactPwdRE      = regexp.MustCompile(`(?i)((?:提取码|访问码|密码|password|pwd)\s*[:：=]?\s*)([a-z0-9]{4,16})`)
+)
+
+// RedactSensitiveShareSecrets 脱敏通知正文中的 115 分享链接、提取码及磁力/ed2k（借鉴 p115-import 安全规范）。
+func RedactSensitiveShareSecrets(text string) string {
+	text = redact115ShareRE.ReplaceAllString(text, "[115分享链接已隐藏]")
+	text = redactMagnetRE.ReplaceAllString(text, "[离线链接已隐藏]")
+	text = redactPwdRE.ReplaceAllString(text, "${1}****")
+	return text
+}
+
+// SafeWeChatWorkCardDescription 将多行通知转为企业微信 textcard 支持的 <div> HTML，
+// 在 512 字节上限内按完整字符安全截断，绝不拆坏 HTML 实体（借鉴 notifyhub/wecom_client.py）。
+func SafeWeChatWorkCardDescription(text string) string {
+	const limit = 512
+	var parts []string
+	usedLen := 0
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		const openTag = `<div class="normal">`
+		const closeTag = `</div>`
+		avail := limit - usedLen - len(openTag) - len(closeTag)
+		if avail <= 3 {
+			break
+		}
+		escaped := html.EscapeString(line)
+		if len(escaped) > avail {
+			runes := []rune(line)
+			for len(runes) > 0 && len(html.EscapeString(string(runes)))+len("…") > avail {
+				runes = runes[:len(runes)-1]
+			}
+			escaped = html.EscapeString(string(runes)) + "…"
+		}
+		block := openTag + escaped + closeTag
+		parts = append(parts, block)
+		usedLen += len(block)
+	}
+	if len(parts) == 0 {
+		return `<div class="normal">Hexgate 通知</div>`
+	}
+	return strings.Join(parts, "")
 }
 
 func (s *Sender) Send(ctx context.Context, cfg gcfg.NotificationConfig, msg Message) error {
 	if !cfg.Enabled {
 		return nil
 	}
-	msg.Title = strings.TrimSpace(msg.Title)
-	msg.Content = strings.TrimSpace(msg.Content)
+	msg.Title = RedactSensitiveShareSecrets(strings.TrimSpace(msg.Title))
+	msg.Content = RedactSensitiveShareSecrets(strings.TrimSpace(msg.Content))
 	msg.Image = strings.TrimSpace(msg.Image)
 	msg.Icon = strings.TrimSpace(msg.Icon)
+	msg.Link = strings.TrimSpace(msg.Link)
 	if msg.Title == "" {
 		msg.Title = "Hexgate 通知"
 	}
@@ -303,13 +365,26 @@ func (s *Sender) sendWeChatWorkAppTo(ctx context.Context, cfg gcfg.WeChatWorkApp
 	}
 	if msg.Image != "" {
 		payload["msgtype"] = "news"
+		link := msg.Link
+		if link == "" {
+			link = msg.Image
+		}
 		payload["news"] = map[string]any{
 			"articles": []map[string]string{{
 				"title":       msg.Title,
 				"description": msg.Content,
-				"url":         msg.Image,
+				"url":         link,
 				"picurl":      msg.Image,
 			}},
+		}
+		delete(payload, "text")
+	} else if msg.Link != "" {
+		payload["msgtype"] = "textcard"
+		payload["textcard"] = map[string]string{
+			"title":       msg.Title,
+			"description": SafeWeChatWorkCardDescription(msg.Content),
+			"url":         msg.Link,
+			"btntxt":      "查看详情",
 		}
 		delete(payload, "text")
 	}
@@ -359,6 +434,17 @@ func (s *Sender) ReplaceWeChatWorkAppMenu(ctx context.Context, cfg gcfg.WeChatWo
 }
 
 func (s *Sender) wechatWorkAccessToken(ctx context.Context, cfg gcfg.WeChatWorkAppNotificationConfig, corpID, secret string) (string, error) {
+	cacheKey := wechatWorkAPIBase(cfg) + "|" + corpID + "|" + secret
+	s.wecomTokenMu.Lock()
+	if s.wecomTokens == nil {
+		s.wecomTokens = make(map[string]wecomTokenEntry)
+	}
+	if entry, ok := s.wecomTokens[cacheKey]; ok && time.Now().Before(entry.expiresAt) && entry.token != "" {
+		s.wecomTokenMu.Unlock()
+		return entry.token, nil
+	}
+	s.wecomTokenMu.Unlock()
+
 	endpoint := fmt.Sprintf("%s/cgi-bin/gettoken?corpid=%s&corpsecret=%s", wechatWorkAPIBase(cfg), url.QueryEscape(corpID), url.QueryEscape(secret))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -374,6 +460,7 @@ func (s *Sender) wechatWorkAccessToken(ctx context.Context, cfg gcfg.WeChatWorkA
 		ErrCode     int    `json:"errcode"`
 		ErrMsg      string `json:"errmsg"`
 		AccessToken string `json:"access_token"`
+		ExpiresIn   int    `json:"expires_in"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return "", err
@@ -386,6 +473,25 @@ func (s *Sender) wechatWorkAccessToken(ctx context.Context, cfg gcfg.WeChatWorkA
 	}
 	if strings.TrimSpace(result.AccessToken) == "" {
 		return "", fmt.Errorf("获取企业微信 access_token 失败: 返回为空")
+	}
+	lifetime := result.ExpiresIn
+	if lifetime <= 0 {
+		lifetime = 7200
+	}
+	skew := lifetime / 10
+	if skew > 120 {
+		skew = 120
+	}
+	if ttl := lifetime - skew; ttl > 0 {
+		s.wecomTokenMu.Lock()
+		if s.wecomTokens == nil {
+			s.wecomTokens = make(map[string]wecomTokenEntry)
+		}
+		s.wecomTokens[cacheKey] = wecomTokenEntry{
+			token:     result.AccessToken,
+			expiresAt: time.Now().Add(time.Duration(ttl) * time.Second),
+		}
+		s.wecomTokenMu.Unlock()
 	}
 	return result.AccessToken, nil
 }

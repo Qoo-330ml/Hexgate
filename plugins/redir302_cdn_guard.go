@@ -3,6 +3,7 @@ package plugins
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -167,4 +168,132 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+const defaultReadSlotIdleTTL = 45 * time.Second
+
+func isCredentialHeader(name string) bool {
+	folded := strings.ToLower(strings.TrimSpace(name))
+	switch folded {
+	case "cookie", "authorization", "proxy-authorization", "x-api-key", "x-emby-token", "x-emby-authorization":
+		return true
+	}
+	return strings.Contains(folded, "token")
+}
+
+func sameOriginURL(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(strings.TrimSuffix(a.Hostname(), "."), strings.TrimSuffix(b.Hostname(), ".")) &&
+		effectiveURLPort(a) == effectiveURLPort(b)
+}
+
+func effectiveURLPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+// stripCrossOriginCredentials 阻止 HTTP 重定向把凭据头（Cookie / Token / Authorization）
+// 跨源泄露给第三方域名（借鉴 MovieClaw credential_redirects.py）。
+func stripCrossOriginCredentials(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return http.ErrUseLastResponse
+	}
+	if req == nil || len(via) == 0 {
+		return nil
+	}
+	prev := via[len(via)-1]
+	if prev != nil && sameOriginURL(prev.URL, req.URL) {
+		return nil
+	}
+	for k := range req.Header {
+		if isCredentialHeader(k) {
+			req.Header.Del(k)
+		}
+	}
+	return nil
+}
+
+// deviceReadSlotGuard 按「账号 + 播放路（设备+文件）」计数并发读取名额（45s 无请求自动释放）。
+// 同一个播放器的并发 Range 请求共享一个名额，避免多线程播放器把名额瞬间占满。
+type deviceReadSlotGuard struct {
+	mu       sync.Mutex
+	maxSlots int
+	idleTTL  time.Duration
+	now      func() time.Time
+	slots    map[string]map[string]time.Time
+}
+
+func newDeviceReadSlotGuard(maxSlots int, idleTTL time.Duration) *deviceReadSlotGuard {
+	if idleTTL <= 0 {
+		idleTTL = defaultReadSlotIdleTTL
+	}
+	return &deviceReadSlotGuard{
+		maxSlots: maxSlots,
+		idleTTL:  idleTTL,
+		now:      time.Now,
+		slots:    make(map[string]map[string]time.Time),
+	}
+}
+
+func (g *deviceReadSlotGuard) SetMaxSlots(maxSlots int) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.maxSlots = maxSlots
+	g.mu.Unlock()
+}
+
+func (g *deviceReadSlotGuard) Acquire(account, streamKey string) bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.maxSlots <= 0 {
+		return true
+	}
+	account = strings.TrimSpace(account)
+	if account == "" {
+		account = "_default"
+	}
+	streamKey = strings.TrimSpace(streamKey)
+	if streamKey == "" {
+		return true
+	}
+	now := g.now()
+	acctSlots := g.slots[account]
+	if acctSlots == nil {
+		acctSlots = make(map[string]time.Time)
+		g.slots[account] = acctSlots
+	}
+	for key, expiresAt := range acctSlots {
+		if !now.Before(expiresAt) {
+			delete(acctSlots, key)
+		}
+	}
+	if _, active := acctSlots[streamKey]; active {
+		acctSlots[streamKey] = now.Add(g.idleTTL)
+		return true
+	}
+	if len(acctSlots) >= g.maxSlots {
+		return false
+	}
+	acctSlots[streamKey] = now.Add(g.idleTTL)
+	return true
 }

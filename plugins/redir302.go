@@ -189,8 +189,10 @@ type Redir302 struct {
 	downloadGroup          singleflight.Group
 	instantTransferGroup   singleflight.Group
 	// cdnGuard 是 CDN 反代的上游整流器（全局 QPS + 单链接并发槽），懒初始化。
-	cdnGuard     *cdnOutboundGuard
-	cdnGuardOnce sync.Once
+	cdnGuard          *cdnOutboundGuard
+	cdnGuardOnce      sync.Once
+	readSlotGuard     *deviceReadSlotGuard
+	readSlotGuardOnce sync.Once
 	// backgroundRefreshAt 记录每个 cacheKey 上次后台刷新的时间（stale-while-revalidate 节流）。
 	backgroundRefreshAt sync.Map
 	// embySourceCache 是「Emby item → 115 源」的短时缓存，避免每个 Range 请求都回源 Emby。
@@ -471,6 +473,10 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 			if dlEntry == nil {
 				dlEntry = selected
 			}
+			if dlEntry != nil && !r.acquireReadSlot(dlEntry.name, sourceKey, clientIP, userAgent) {
+				http.Error(w, "115 账号并发播放路数已达上限，请稍后再试", http.StatusServiceUnavailable)
+				return nil
+			}
 			if dlEntry != nil && shouldThrottlePlaybackRedirect(r, dlEntry, trace, sourceKey, clientIP, userAgent) {
 				if err := dlEntry.downloadLimiter.Wait(req.Context()); err != nil {
 					return err
@@ -574,6 +580,10 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		if dlEntry == nil {
 			dlEntry = selected
 		}
+		if dlEntry != nil && !r.acquireReadSlot(dlEntry.name, sourceKey, clientIP, userAgent) {
+			http.Error(w, "115 账号并发播放路数已达上限，请稍后再试", http.StatusServiceUnavailable)
+			return nil
+		}
 		if dlEntry != nil && shouldThrottlePlaybackRedirect(r, dlEntry, trace, sourceKey, clientIP, userAgent) {
 			if err := dlEntry.downloadLimiter.Wait(req.Context()); err != nil {
 				return err
@@ -634,6 +644,10 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		dlEntry := usedEntry
 		if dlEntry == nil {
 			dlEntry = selected
+		}
+		if dlEntry != nil && !r.acquireReadSlot(dlEntry.name, sourceKey, clientIP, userAgent) {
+			http.Error(w, "115 账号并发播放路数已达上限，请稍后再试", http.StatusServiceUnavailable)
+			return nil
 		}
 		if dlEntry != nil && shouldThrottlePlaybackRedirect(r, dlEntry, trace, sourceKey, clientIP, userAgent) {
 			if err := dlEntry.downloadLimiter.Wait(req.Context()); err != nil {

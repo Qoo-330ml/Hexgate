@@ -27,6 +27,9 @@ const (
 	ApiFileInfo   = "https://webapi.115.com/files/get_info"
 	ApiFileSearch = "https://webapi.115.com/files/search"
 
+	// behavior
+	ApiBehaviorDetail = "https://webapi.115.com/behavior/detail"
+
 	// share
 	ApiShareSend    = "https://webapi.115.com/share/send"
 	ApiShareReceive = "https://webapi.115.com/share/receive"

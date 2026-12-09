@@ -12,7 +12,10 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 )
 
-const minStrmCleanupCoveragePercent = 80
+const (
+	minStrmCleanupCoveragePercent = 80
+	maxStrmCleanupOrphans         = 50
+)
 
 var errUnsafeStrmCleanup = errors.New("STRM 清理安全检查未通过")
 
@@ -58,6 +61,14 @@ func cleanupGeneratedStrm(outputRoot string, expectedPaths []string, excludedRoo
 			len(expected),
 			existingCount,
 			minStrmCleanupCoveragePercent,
+		)
+	}
+	if len(orphans) > maxStrmCleanupOrphans {
+		return 0, fmt.Errorf(
+			"%w: 单轮待清理孤儿 STRM 数量过多（%d > %d），已熔断拦截以防误删",
+			errUnsafeStrmCleanup,
+			len(orphans),
+			maxStrmCleanupOrphans,
 		)
 	}
 	deleted, failed := deleteOrphanStrm(orphans, []string{outputRoot})

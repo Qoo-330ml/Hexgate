@@ -20,6 +20,17 @@ import (
 
 var notificationSender = notification.NewSender()
 
+var arrivalCoalescer = notification.NewArrivalCoalescer(5*time.Second, 15*time.Second, func(msg notification.Message) {
+	go sendNotificationForEvent("organizer", msg)
+})
+
+func enqueueCoalescedArrivalNotification(items ...notification.ArrivalItem) {
+	if len(items) == 0 {
+		return
+	}
+	arrivalCoalescer.Add(items...)
+}
+
 func initNotificationHook() {
 	if store == nil {
 		return

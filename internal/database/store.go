@@ -27,8 +27,10 @@ type Store struct {
 	ApiRequestLogs     *ApiRequestLogStore
 	IPLocationCaches   *IPLocationCacheStore
 	EmbyUserAccounts   *EmbyUserAccountStore
-	EmbyUserGroups     *EmbyUserGroupStore
-	EmbyInvites        *EmbyInviteStore
+	EmbyUserGroups       *EmbyUserGroupStore
+	EmbyInvites          *EmbyInviteStore
+	PendingDeletions     *PendingDeletionStore
+	OrganizerCorrections *OrganizerCorrectionStore
 	logger             *zap.SugaredLogger
 	debug115Mode       atomic.Bool
 	systemLogHook      func(level, category, message string, metadata any)
@@ -76,8 +78,10 @@ func InitStore(cfg Config, logger *zap.SugaredLogger) (*Store, error) {
 		ApiRequestLogs:     NewApiRequestLogStore(),
 		IPLocationCaches:   NewIPLocationCacheStore(),
 		EmbyUserAccounts:   NewEmbyUserAccountStore(),
-		EmbyUserGroups:     NewEmbyUserGroupStore(),
-		EmbyInvites:        NewEmbyInviteStore(),
+		EmbyUserGroups:       NewEmbyUserGroupStore(),
+		EmbyInvites:          NewEmbyInviteStore(),
+		PendingDeletions:     NewPendingDeletionStore(),
+		OrganizerCorrections: NewOrganizerCorrectionStore(),
 		logger:             logger,
 	}
 
@@ -495,4 +499,53 @@ func (s *Store) RunCleanup() error {
 	}
 
 	return nil
+}
+
+func (s *Store) CreatePendingDeletion(item *PendingDeletion) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.PendingDeletions.Create(s.DB, item)
+}
+
+func (s *Store) GetPendingDeletion(id uint) (*PendingDeletion, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.PendingDeletions.Get(s.DB, id)
+}
+
+func (s *Store) ListPendingDeletions(status string, limit int) ([]PendingDeletion, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.PendingDeletions.List(s.DB, status, limit)
+}
+
+func (s *Store) ListDuePendingDeletions(now time.Time, limit int) ([]PendingDeletion, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.PendingDeletions.ListDue(s.DB, now, limit)
+}
+
+func (s *Store) UpdatePendingDeletion(id uint, values map[string]any) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.PendingDeletions.Update(s.DB, id, values)
+}
+
+func (s *Store) UpsertOrganizerCorrection(c *OrganizerCorrection) error {
+	if s.DB == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	return s.OrganizerCorrections.Upsert(s.DB, c)
+}
+
+func (s *Store) FindOrganizerCorrections(normalizedTitle string, mediaYear int, mediaType string) ([]OrganizerCorrection, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.OrganizerCorrections.Find(s.DB, normalizedTitle, mediaYear, mediaType)
 }

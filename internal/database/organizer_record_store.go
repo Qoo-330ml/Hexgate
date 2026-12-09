@@ -14,7 +14,31 @@ type OrganizerRecordQuery struct {
 }
 
 func (s *OrganizerRecordStore) Create(db *gorm.DB, r *OrganizerRecord) error {
-	return db.Create(r).Error
+	if err := db.Create(r).Error; err != nil {
+		return err
+	}
+	if r.ID > 0 && (r.IdentityConfidence != "" || r.ReviewReason != "") {
+		_ = s.UpsertMeta(db, r.ID, r.IdentityConfidence, r.ReviewReason)
+	}
+	return nil
+}
+
+func (s *OrganizerRecordStore) UpsertMeta(db *gorm.DB, recordID uint, confidence, reviewReason string) error {
+	if recordID == 0 || !db.Migrator().HasTable(&OrganizerRecordMeta{}) {
+		return nil
+	}
+	var existing OrganizerRecordMeta
+	if err := db.Where("record_id = ?", recordID).First(&existing).Error; err == nil {
+		return db.Model(&existing).Updates(map[string]any{
+			"identity_confidence": confidence,
+			"review_reason":       reviewReason,
+		}).Error
+	}
+	return db.Create(&OrganizerRecordMeta{
+		RecordID:           recordID,
+		IdentityConfidence: confidence,
+		ReviewReason:       reviewReason,
+	}).Error
 }
 
 func (s *OrganizerRecordStore) Get(db *gorm.DB, id uint) (*OrganizerRecord, error) {
@@ -22,7 +46,44 @@ func (s *OrganizerRecordStore) Get(db *gorm.DB, id uint) (*OrganizerRecord, erro
 	if err := db.First(&r, id).Error; err != nil {
 		return nil, err
 	}
+	s.hydrateMeta(db, []OrganizerRecord{r})
+	if db.Migrator().HasTable(&OrganizerRecordMeta{}) {
+		var meta OrganizerRecordMeta
+		if err := db.Where("record_id = ?", r.ID).First(&meta).Error; err == nil {
+			r.IdentityConfidence = meta.IdentityConfidence
+			r.ReviewReason = meta.ReviewReason
+		}
+	}
 	return &r, nil
+}
+
+func (s *OrganizerRecordStore) hydrateMeta(db *gorm.DB, records []OrganizerRecord) {
+	if len(records) == 0 || !db.Migrator().HasTable(&OrganizerRecordMeta{}) {
+		return
+	}
+	ids := make([]uint, 0, len(records))
+	for _, r := range records {
+		if r.ID > 0 {
+			ids = append(ids, r.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	var metas []OrganizerRecordMeta
+	if err := db.Where("record_id IN ?", ids).Find(&metas).Error; err != nil || len(metas) == 0 {
+		return
+	}
+	byID := make(map[uint]OrganizerRecordMeta, len(metas))
+	for _, m := range metas {
+		byID[m.RecordID] = m
+	}
+	for i := range records {
+		if m, ok := byID[records[i].ID]; ok {
+			records[i].IdentityConfidence = m.IdentityConfidence
+			records[i].ReviewReason = m.ReviewReason
+		}
+	}
 }
 
 func (s *OrganizerRecordStore) LatestSuccessByOriginalPaths(db *gorm.DB, taskIndex int, originalPaths []string) (*OrganizerRecord, error) {
@@ -79,6 +140,7 @@ func (s *OrganizerRecordStore) List(db *gorm.DB, q OrganizerRecordQuery) ([]Orga
 	if err := tx.Order("created_at DESC").Offset(offset).Limit(limit).Find(&records).Error; err != nil {
 		return nil, 0, err
 	}
+	s.hydrateMeta(db, records)
 	return records, total, nil
 }
 

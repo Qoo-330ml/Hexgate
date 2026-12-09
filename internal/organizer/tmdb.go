@@ -37,6 +37,9 @@ type TMDBMatch struct {
 	Year             int
 	Type             string
 	Score            float64
+	Runtime          int
+	Confidence       string
+	AmbiguousCount   int
 	GenreIDs         []int
 	OriginalLanguage string
 	OriginCountry    []string
@@ -84,6 +87,7 @@ type tmdbDetailsResp struct {
 	OriginalLanguage string `json:"original_language"`
 	ReleaseDate      string `json:"release_date"`
 	FirstAirDate     string `json:"first_air_date"`
+	Runtime          int    `json:"runtime"`
 	Genres           []struct {
 		ID int `json:"id"`
 	} `json:"genres"`
@@ -334,7 +338,12 @@ func (c *TMDBClient) searchOne(ctx context.Context, mediaType, title string, yea
 	}
 
 	best := bestTMDBSearchResult(decoded, mediaType, title, year)
-	match := &TMDBMatch{ID: best.ID, Type: mediaType, Score: best.Popularity + best.VoteAverage}
+	match := &TMDBMatch{
+		ID:             best.ID,
+		Type:           mediaType,
+		Score:          best.Popularity + best.VoteAverage,
+		AmbiguousCount: countSameTitleYearMatches(decoded, mediaType, title, year),
+	}
 	bestTitle, bestYear, details := c.localizedTitle(ctx, mediaType, best.ID)
 	if bestTitle != "" {
 		match.Title = bestTitle
@@ -351,7 +360,31 @@ func (c *TMDBClient) searchOne(ctx context.Context, mediaType, title string, yea
 	if details != nil {
 		fillTMDBDetails(match, details)
 	}
+	match.Confidence = inferMatchConfidence(match, title, year)
 	return match, nil
+}
+
+func countSameTitleYearMatches(decoded tmdbSearchResp, mediaType, query string, year int) int {
+	if year <= 0 || len(decoded.Results) <= 1 {
+		return 0
+	}
+	normQuery := normalizedTMDBTitle(query)
+	if normQuery == "" {
+		return 0
+	}
+	count := 0
+	for _, r := range decoded.Results {
+		rt := r.Title
+		ry := parseYear(r.ReleaseDate)
+		if mediaType == "tv" {
+			rt = r.Name
+			ry = parseYear(r.FirstAirDate)
+		}
+		if ry == year && normalizedTMDBTitle(rt) == normQuery {
+			count++
+		}
+	}
+	return count
 }
 
 func fillTMDBDetails(match *TMDBMatch, details *tmdbDetailsResp) {
@@ -360,6 +393,9 @@ func fillTMDBDetails(match *TMDBMatch, details *tmdbDetailsResp) {
 	}
 	match.OriginalLanguage = strings.TrimSpace(details.OriginalLanguage)
 	match.OriginCountry = cleanStringValues(details.OriginCountry)
+	if details.Runtime > 0 {
+		match.Runtime = details.Runtime
+	}
 	match.GenreIDs = match.GenreIDs[:0]
 	for _, genre := range details.Genres {
 		if genre.ID > 0 {

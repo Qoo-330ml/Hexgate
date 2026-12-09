@@ -425,6 +425,64 @@ func claimEmbyNextPreheat(key string, ttl time.Duration) bool {
 	return true
 }
 
+var preheatBackoffDurations = []time.Duration{
+	1 * time.Hour,
+	6 * time.Hour,
+	24 * time.Hour,
+	72 * time.Hour,
+}
+
+type preheatBackoffEntry struct {
+	failures  int
+	retryAt   time.Time
+	lastError string
+}
+
+var preheatBackoff = struct {
+	mu      sync.Mutex
+	entries map[string]preheatBackoffEntry
+	now     func() time.Time
+}{
+	entries: make(map[string]preheatBackoffEntry),
+	now:     time.Now,
+}
+
+func shouldSkipPreheatForBackoff(source string) bool {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return false
+	}
+	preheatBackoff.mu.Lock()
+	defer preheatBackoff.mu.Unlock()
+	entry, ok := preheatBackoff.entries[source]
+	if !ok {
+		return false
+	}
+	return preheatBackoff.now().Before(entry.retryAt)
+}
+
+func recordPreheatResult(source string, err error) {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return
+	}
+	preheatBackoff.mu.Lock()
+	defer preheatBackoff.mu.Unlock()
+	if err == nil {
+		delete(preheatBackoff.entries, source)
+		return
+	}
+	entry := preheatBackoff.entries[source]
+	idx := entry.failures
+	if idx >= len(preheatBackoffDurations) {
+		idx = len(preheatBackoffDurations) - 1
+	}
+	entry.failures++
+	entry.retryAt = preheatBackoff.now().Add(preheatBackoffDurations[idx])
+	entry.lastError = err.Error()
+	preheatBackoff.entries[source] = entry
+}
+
 func prewarmNextEpisodeByEmbyAPI(parentCtx context.Context, cfg *gcfg.Config, itemID, userID string) {
 	ctx, cancel := context.WithTimeout(parentCtx, 25*time.Second)
 	defer cancel()
@@ -436,18 +494,24 @@ func prewarmNextEpisodeByEmbyAPI(parentCtx context.Context, cfg *gcfg.Config, it
 	if err != nil {
 		return
 	}
+	prewarmed := 0
 	for _, ep := range episodes {
 		if !episodeAfter(current, ep) {
 			continue
 		}
 		source := extractEmbyPreheatSource(cfg, ep)
-		if source == "" {
+		if source == "" || shouldSkipPreheatForBackoff(source) {
 			continue
 		}
-		if err := requestCaddyPreheat(ctx, cfg, source, userID); err == nil && store != nil {
+		prepErr := requestCaddyPreheat(ctx, cfg, source, userID)
+		recordPreheatResult(source, prepErr)
+		if prepErr == nil && store != nil {
 			store.LogSystem("info", "playback", fmt.Sprintf("播放 (Next prepare) | 来源=%s | item=%s", source, ep.ID))
 		}
-		return
+		prewarmed++
+		if prewarmed >= 2 {
+			return
+		}
 	}
 }
 
@@ -1711,6 +1775,7 @@ type embyDeleteResult struct {
 	Remote115Path string `json:"remote_115_path"`
 	LocalDeleted  bool   `json:"local_deleted"`
 	RemoteDeleted bool   `json:"remote_deleted"`
+	RemoteQueued  bool   `json:"remote_queued,omitempty"`
 }
 
 func handleEmbyDeletedPath(ctx context.Context, cfg *gcfg.Config, hexgatePath string) (embyDeleteResult, error) {
@@ -1724,6 +1789,27 @@ func handleEmbyDeletedPath(ctx context.Context, cfg *gcfg.Config, hexgatePath st
 			return result, fmt.Errorf("删除本地 STRM 失败: %w", err)
 		}
 		if cfg.Emby.DeleteRemote115Enabled && remotePath != "" {
+			if cfg.Emby.DelayedDeleteEnabled {
+				task := findStrmTaskForLocalPath(cfg, hexgatePath)
+				driverName := ""
+				if task != nil {
+					driverName = task.DriverName
+				}
+				drv, err := buildDeleteDualDriver(cfg, driverName)
+				if err != nil {
+					return result, err
+				}
+				file, err := drv.GetFileByPath(ctx, remotePath)
+				if err != nil {
+					return result, fmt.Errorf("定位 115 文件失败: %w", err)
+				}
+				if _, err := enqueuePendingRemoteDeletion(ctx, cfg, "emby_sync", driverName, file.ID, remotePath, hexgatePath, file.Size, "Emby 删除联动（延迟回收保护）"); err != nil {
+					return result, err
+				}
+				result.RemoteQueued = true
+				store.LogSystem("info", "emby", fmt.Sprintf("Emby 删除已入延迟回收队列 | STRM=%s | 115=%s | file_id=%s", hexgatePath, remotePath, file.ID))
+				return result, nil
+			}
 			if err := deleteRemote115Path(ctx, cfg, hexgatePath, remotePath); err != nil {
 				return result, err
 			}

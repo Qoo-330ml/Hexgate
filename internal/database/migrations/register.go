@@ -35,5 +35,6 @@ func All() []migration.Migration {
 	all = append(all, v57AddOrganizerRemoteIdentity()...)
 	all = append(all, v58AddSystemLogsQueryIndexes()...)
 	all = append(all, v59RepairV48DataLoss()...)
+	all = append(all, v60AddMovieClawEnhancements()...)
 	return all
 }

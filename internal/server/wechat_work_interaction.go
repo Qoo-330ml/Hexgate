@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
+	"github.com/Qoo-330ml/Hexgate/internal/driver115"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/notification"
+	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 )
 
 type wechatWorkInboundMessage struct {
@@ -104,13 +106,89 @@ func handleWeChatWorkText(cfg *gcfg.Config, app gcfg.WeChatWorkAppNotificationCo
 	case "错误", "errors":
 		replyWeChatWork(app, user, "最近错误", wechatWorkErrors())
 		return
+	case "预算", "budget":
+		replyWeChatWork(app, user, "115 账号预算", wechatWorkBudgets())
+		return
+	case "回收", "待删除", "deletions":
+		replyWeChatWork(app, user, "延迟回收站", wechatWorkPendingDeletions())
+		return
 	}
-	handleWeChatWorkTransferOnly(app, user)
+	handleWeChatWorkSearchOrHelp(cfg, app, user, content)
 }
 
-// handleWeChatWorkTransferOnly 提示当前仅支持分享链接转存。
-func handleWeChatWorkTransferOnly(app gcfg.WeChatWorkAppNotificationConfig, user string) {
-	replyWeChatWork(app, user, "暂不支持", "请直接发送 115 分享链接进行转存。")
+func handleWeChatWorkSearchOrHelp(cfg *gcfg.Config, app gcfg.WeChatWorkAppNotificationConfig, user, content string) {
+	query := strings.TrimSpace(content)
+	for _, prefix := range []string{"搜 ", "搜索 ", "search "} {
+		if strings.HasPrefix(strings.ToLower(query), prefix) {
+			query = strings.TrimSpace(query[len(prefix):])
+			break
+		}
+	}
+	if query == "" || cfg == nil || strings.TrimSpace(cfg.Organizer.TMDBAPIKey) == "" {
+		replyWeChatWork(app, user, "使用帮助", wechatWorkHelp())
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tmdb := organizer.NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
+	_ = tmdb.SetProxy(cfg.System.Proxy)
+	results, err := tmdb.SearchOptions(ctx, "movie", query, 0)
+	if len(results) == 0 {
+		if tvResults, tvErr := tmdb.SearchOptions(ctx, "tv", query, 0); tvErr == nil && len(tvResults) > 0 {
+			results = tvResults
+			err = nil
+		}
+	}
+	if err != nil || len(results) == 0 {
+		replyWeChatWork(app, user, "搜索无结果", fmt.Sprintf("未找到「%s」的 TMDB 条目。\n发送 115 分享链接可直接转存。", query))
+		return
+	}
+	if len(results) > 5 {
+		results = results[:5]
+	}
+	lines := make([]string, 0, len(results))
+	for _, item := range results {
+		kind := "电影"
+		if item.Type == "tv" {
+			kind = "剧集"
+		}
+		lines = append(lines, fmt.Sprintf("[%s] %s (%d) | TMDB:%d", kind, item.Title, item.Year, item.ID))
+	}
+	replyWeChatWork(app, user, "搜索结果："+query, strings.Join(lines, "\n"))
+}
+
+func wechatWorkBudgets() string {
+	snapshots := driver115.ListAccountBudgetSnapshots()
+	if len(snapshots) == 0 {
+		return "暂无 115 账号调用记录。"
+	}
+	lines := make([]string, 0, len(snapshots))
+	for _, s := range snapshots {
+		status := "正常"
+		if s.BackgroundBlocked {
+			status = "后台已让路/冷却"
+		}
+		lines = append(lines, fmt.Sprintf("%s：%d/%d（后台上限 %d）| %s", s.AccountName, s.Used, s.DailyBudget, s.BackgroundLimit, status))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func wechatWorkPendingDeletions() string {
+	if store == nil || store.DB == nil || store.PendingDeletions == nil {
+		return "延迟回收服务未初始化。"
+	}
+	items, err := store.ListPendingDeletions(database.PendingDeletionStatusPending, 10)
+	if err != nil {
+		return err.Error()
+	}
+	if len(items) == 0 {
+		return "延迟回收站当前为空。"
+	}
+	lines := make([]string, 0, len(items))
+	for _, it := range items {
+		lines = append(lines, fmt.Sprintf("#%d %s（清理时间 %s）", it.ID, truncateWeChatWorkText(it.RemotePath, 40), it.PurgeAfter.Format("01-02 15:04")))
+	}
+	return strings.Join(lines, "\n")
 }
 
 func wechatWorkStatus(cfg *gcfg.Config) string {
@@ -153,7 +231,7 @@ func wechatWorkErrors() string {
 }
 
 func wechatWorkHelp() string {
-	return "发送115分享链接：直接转存\n命令：状态、任务、错误、帮助"
+	return "发送115分享链接：直接转存\n发送片名或「搜 片名」：搜索 TMDB\n命令：状态、预算、回收、任务、错误、帮助"
 }
 
 func replyWeChatWorkLink(cfg *gcfg.Config, app gcfg.WeChatWorkAppNotificationConfig, user, title, path string) {

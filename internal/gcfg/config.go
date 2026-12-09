@@ -49,6 +49,8 @@ type CookiesConfig struct {
 	CoPlayCopyEnabled  bool          `yaml:"coplay_copy_enabled" json:"coplay_copy_enabled"`
 	CoPlayCopyDir      string        `yaml:"coplay_copy_dir" json:"coplay_copy_dir"`
 	CoPlaySessionTTL   int           `yaml:"coplay_session_ttl" json:"coplay_session_ttl"`
+	DailyBudget        int           `yaml:"daily_budget" json:"daily_budget"`
+	MaxReadSlots       int           `yaml:"max_read_slots" json:"max_read_slots"`
 	MainCookies        []CookieEntry `yaml:"main_cookies" json:"main_cookies"`
 	GuestCookies       []CookieEntry `yaml:"guest_cookies" json:"guest_cookies"`
 }
@@ -96,6 +98,7 @@ type SystemConfig struct {
 	PublicHost    string `yaml:"public_host" json:"public_host"`
 	Proxy         string `yaml:"proxy" json:"proxy"`
 	WebhookAPIKey string `yaml:"webhook_api_key" json:"webhook_api_key"`
+	ShortcutToken string `yaml:"shortcut_token" json:"shortcut_token"`
 }
 
 type EmbyConfig struct {
@@ -104,15 +107,40 @@ type EmbyConfig struct {
 	HexgateStrmPath        string                       `yaml:"hexgate_strm_path" json:"hexgate_strm_path"`
 	EmbyStrmPath           string                       `yaml:"emby_strm_path" json:"emby_strm_path"`
 	PlaybackPreheatEnabled *bool                        `yaml:"playback_preheat_enabled" json:"playback_preheat_enabled"`
-	DeleteSyncEnabled      bool                         `yaml:"delete_sync_enabled" json:"delete_sync_enabled"`
-	DeleteRemote115Enabled bool                         `yaml:"delete_remote_115_enabled" json:"delete_remote_115_enabled"`
-	EventNotifyEnabled     bool                         `yaml:"event_notify_enabled" json:"event_notify_enabled"`
+	DeleteSyncEnabled         bool                         `yaml:"delete_sync_enabled" json:"delete_sync_enabled"`
+	DeleteRemote115Enabled    bool                         `yaml:"delete_remote_115_enabled" json:"delete_remote_115_enabled"`
+	DelayedDeleteEnabled      bool                         `yaml:"delayed_delete_enabled" json:"delayed_delete_enabled"`
+	DelayedDeleteDays         int                          `yaml:"delayed_delete_days" json:"delayed_delete_days"`
+	AutoDeleteBatchLimitFiles int                          `yaml:"auto_delete_batch_limit_files" json:"auto_delete_batch_limit_files"`
+	AutoDeleteBatchLimitGB    int                          `yaml:"auto_delete_batch_limit_gb" json:"auto_delete_batch_limit_gb"`
+	EventNotifyEnabled        bool                         `yaml:"event_notify_enabled" json:"event_notify_enabled"`
 	EventNotifyEvents      []string                     `yaml:"event_notify_events" json:"event_notify_events"`
 	AdditionalServers      []EmbyAdditionalServerConfig `yaml:"additional_servers" json:"additional_servers"`
 }
 
 func (e EmbyConfig) IsPlaybackPreheatEnabled() bool {
 	return e.PlaybackPreheatEnabled == nil || *e.PlaybackPreheatEnabled
+}
+
+func (e EmbyConfig) EffectiveDelayedDeleteDays() int {
+	if e.DelayedDeleteDays <= 0 {
+		return 7
+	}
+	return e.DelayedDeleteDays
+}
+
+func (e EmbyConfig) EffectiveBatchLimitFiles() int {
+	if e.AutoDeleteBatchLimitFiles <= 0 {
+		return 50
+	}
+	return e.AutoDeleteBatchLimitFiles
+}
+
+func (e EmbyConfig) EffectiveBatchLimitGB() int {
+	if e.AutoDeleteBatchLimitGB <= 0 {
+		return 200
+	}
+	return e.AutoDeleteBatchLimitGB
 }
 
 func normalizeMonitorRiskAction(action, fallback string) string {

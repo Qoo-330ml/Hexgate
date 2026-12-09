@@ -121,6 +121,7 @@ func (s *Service) ReorganizeRecord(ctx context.Context, id uint, req ManualReorg
 		}
 	}
 	s.recordOrganizerFailure("manual_reorganize", record.OriginalName, record.OriginalPath, "手动重新整理")
+	s.recordManualCorrection(record, parsed, match)
 	return s.store.GetOrganizerRecord(record.ID)
 }
 
@@ -191,6 +192,7 @@ func (s *Service) reorganizeLocalRecord(ctx context.Context, tmdb *TMDBClient, r
 		return nil, err
 	}
 	s.recordOrganizerFailure("manual_reorganize", record.OriginalName, record.OriginalPath, "手动重新整理")
+	s.recordManualCorrection(record, parsed, match)
 	s.log("info", "本地整理记录 #%d 已手动重新整理: %s -> %s", record.ID, currentPath, destPath)
 	s.scrapeLocalMetadata(ctx, tmdb, task, match, destPath, parsed)
 	return s.store.GetOrganizerRecord(record.ID)

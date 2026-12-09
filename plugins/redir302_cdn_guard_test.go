@@ -273,3 +273,76 @@ func TestRedirectCDNSetsNoStoreAndVary(t *testing.T) {
 		t.Fatalf("Vary = %q, want User-Agent", got)
 	}
 }
+
+func TestRedirectCDNRelayFallbackProxiesBytes(t *testing.T) {
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("RELAY-OK"))
+	}))
+	defer cdn.Close()
+
+	r := &Redir302{logger: zap.NewNop(), cdnClient: cdn.Client()}
+	req := httptest.NewRequest(http.MethodGet, "http://hexgate.local/strm/api/302?path=x&relay=1", nil)
+	rec := httptest.NewRecorder()
+
+	r.redirectCDN(rec, req, cdn.URL+"/movie.mkv", "movie.mkv", nil)
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("status = %d, want 206", rec.Code)
+	}
+	if rec.Body.String() != "RELAY-OK" {
+		t.Fatalf("body = %q, want RELAY-OK", rec.Body.String())
+	}
+}
+
+func TestStripCrossOriginCredentials(t *testing.T) {
+	prevReq := httptest.NewRequest(http.MethodGet, "https://api.example.com/a", nil)
+	nextSame := httptest.NewRequest(http.MethodGet, "https://api.example.com/b", nil)
+	nextSame.Header.Set("Cookie", "a=1")
+	nextSame.Header.Set("Authorization", "Bearer x")
+	nextSame.Header.Set("User-Agent", "Player/1.0")
+	if err := stripCrossOriginCredentials(nextSame, []*http.Request{prevReq}); err != nil {
+		t.Fatalf("same-origin redirect err = %v", err)
+	}
+	if nextSame.Header.Get("Cookie") == "" || nextSame.Header.Get("Authorization") == "" {
+		t.Fatal("same-origin redirect should preserve headers")
+	}
+
+	nextCross := httptest.NewRequest(http.MethodGet, "https://cdn.other.com/file.mkv", nil)
+	nextCross.Header.Set("Cookie", "a=1")
+	nextCross.Header.Set("Authorization", "Bearer x")
+	nextCross.Header.Set("X-Emby-Token", "tok")
+	nextCross.Header.Set("User-Agent", "Player/1.0")
+	if err := stripCrossOriginCredentials(nextCross, []*http.Request{prevReq}); err != nil {
+		t.Fatalf("cross-origin redirect err = %v", err)
+	}
+	if nextCross.Header.Get("Cookie") != "" || nextCross.Header.Get("Authorization") != "" || nextCross.Header.Get("X-Emby-Token") != "" {
+		t.Fatal("cross-origin redirect must strip credential headers")
+	}
+	if nextCross.Header.Get("User-Agent") != "Player/1.0" {
+		t.Fatal("cross-origin redirect should preserve User-Agent")
+	}
+}
+
+func TestDeviceReadSlotGuardSharesSameStreamAndExpires(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	g := newDeviceReadSlotGuard(2, 45*time.Second)
+	g.now = func() time.Time { return now }
+
+	if !g.Acquire("acct1", "movie1|1.1.1.1|Infuse") {
+		t.Fatal("1st stream should acquire slot")
+	}
+	// Concurrent range request on same stream reuses slot
+	if !g.Acquire("acct1", "movie1|1.1.1.1|Infuse") {
+		t.Fatal("same stream should reuse existing slot")
+	}
+	if !g.Acquire("acct1", "movie2|2.2.2.2|Infuse") {
+		t.Fatal("2nd distinct stream should acquire slot")
+	}
+	if g.Acquire("acct1", "movie3|3.3.3.3|Infuse") {
+		t.Fatal("3rd distinct stream should be rejected when maxSlots=2")
+	}
+	now = now.Add(46 * time.Second)
+	if !g.Acquire("acct1", "movie3|3.3.3.3|Infuse") {
+		t.Fatal("expired slots should be released after idle TTL")
+	}
+}

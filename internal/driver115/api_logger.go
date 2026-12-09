@@ -63,6 +63,14 @@ func (l *apiEventLogger) restyAfterResponse(c *resty.Client, resp *resty.Respons
 			body = body[:500]
 		}
 		errMsg = body
+		if statusCode == http.StatusMethodNotAllowed || statusCode == http.StatusTooManyRequests {
+			cooldown := RecordAccountRateLimited(l.accountName)
+			if cooldown > 0 {
+				if s := database.GetStore(); s != nil {
+					s.LogSystem("warn", "115", fmt.Sprintf("账号 %s 触发 HTTP %d 限流，后台请求进入 %s 冷却期（不影响播放）", l.accountName, statusCode, cooldown))
+				}
+			}
+		}
 		if shouldDisableCookieResponse(statusCode, body) {
 			notifyCookieFailure(l.accountName, fmt.Sprintf("HTTP %d %s", statusCode, shortBlockReason(body)))
 		}

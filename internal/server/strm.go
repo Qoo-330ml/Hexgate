@@ -285,7 +285,7 @@ func runStrmTaskWithEntries(ctx context.Context, taskIndex int, entries []strm.M
 	if stats == nil {
 		stats = &strm.GenerateStats{}
 	}
-	if len(entries) == 0 && len(stats.Expected) > 0 {
+	if len(entries) == 0 && len(stats.Expected) > 0 && stats.Failed == 0 && stats.MediaTotal > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

@@ -20,6 +20,42 @@ func (r *Redir302) outboundGuard() *cdnOutboundGuard {
 	return r.cdnGuard
 }
 
+func (r *Redir302) ensureReadSlotGuard() *deviceReadSlotGuard {
+	r.readSlotGuardOnce.Do(func() {
+		r.readSlotGuard = newDeviceReadSlotGuard(0, defaultReadSlotIdleTTL)
+	})
+	return r.readSlotGuard
+}
+
+func (r *Redir302) acquireReadSlot(accountName, sourceKey, clientIP, userAgent string) bool {
+	if r == nil {
+		return true
+	}
+	streamKey := strings.Join([]string{sourceKey, clientIP, userAgent}, "|")
+	return r.ensureReadSlotGuard().Acquire(accountName, streamKey)
+}
+
+func isRelayFallbackRequested(req *http.Request) bool {
+	if req == nil || req.URL == nil {
+		return false
+	}
+	q := req.URL.Query()
+	return q.Get("relay") == "1" || strings.EqualFold(q.Get("relay"), "true") || strings.EqualFold(q.Get("fallback"), "relay")
+}
+
+func (r *Redir302) relayHTTPClient() *http.Client {
+	base := http.DefaultClient
+	if r != nil && r.cdnClient != nil {
+		base = r.cdnClient
+	}
+	if base.CheckRedirect != nil {
+		return base
+	}
+	cloned := *base
+	cloned.CheckRedirect = stripCrossOriginCredentials
+	return &cloned
+}
+
 // fetchCDNResponse 发一次上游 CDN 请求。403 时预读响应体用于归因（body 由调用方负责写出），
 // 其余状态码保持流式，body 为 nil。
 func (r *Redir302) fetchCDNResponse(cdnClient *http.Client, proxyReq *http.Request) (*http.Response, []byte, error) {
@@ -169,6 +205,10 @@ func (r *Redir302) proxyCDNWithClient(w http.ResponseWriter, req *http.Request, 
 }
 
 func (r *Redir302) redirectCDN(w http.ResponseWriter, req *http.Request, cdnURL string, fileName string, dlHeader http.Header) {
+	if isRelayFallbackRequested(req) {
+		r.proxyCDNWithClient(w, req, cdnURL, r.relayHTTPClient(), dlHeader, fileName)
+		return
+	}
 	start := time.Now()
 	clientIP := r.requestClientIP(req)
 

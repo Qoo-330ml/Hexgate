@@ -119,6 +119,7 @@ func (r *Redir302) applyConfigValues(cfg *gcfg.Config) {
 	if r.TransferMode == "" {
 		r.TransferMode = "on"
 	}
+	r.ensureReadSlotGuard().SetMaxSlots(cfg.Cookies.MaxReadSlots)
 	r.InstantTransferDir = strings.TrimSpace(cfg.Cookies.InstantTransferDir)
 	if r.InstantTransferDir == "" {
 		r.InstantTransferDir = "/Hexgate"

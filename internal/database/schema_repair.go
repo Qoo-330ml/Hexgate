@@ -69,6 +69,9 @@ func currentSchemaModels() []any {
 		&CheckinRecord{},
 		&WalletTopupOrder{},
 		&EconomySetting{},
+		&PendingDeletion{},
+		&OrganizerCorrection{},
+		&OrganizerRecordMeta{},
 	}
 }
 

@@ -50,6 +50,10 @@ func (s *Service) createPipelineOrganizerRecord(taskIndex int, task gcfg.Organiz
 		record.TMDBID = match.ID
 		record.TMDBTitle = match.Title
 		record.TMDBYear = match.Year
+		record.IdentityConfidence = match.Confidence
+		if review := EvaluateMatchSanity(match, mediaType, record.FileSize); review != "" {
+			record.ReviewReason = review
+		}
 	}
 	if err := s.store.CreateOrganizerRecord(record); err != nil {
 		s.log("warn", "写入整理记录失败 [%s]: %v", originalName, err)

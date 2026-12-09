@@ -190,8 +190,10 @@ type OrganizerRecord struct {
 	Source         string    `gorm:"size:64" json:"source"`
 	VideoCodec     string    `gorm:"size:64" json:"video_codec"`
 	Message        string    `gorm:"size:1024" json:"message"`
-	ManualOverride bool      `gorm:"index:idx_organizer_records_manual" json:"manual_override"`
-	CreatedAt      time.Time `gorm:"autoCreateTime;index:idx_organizer_records_created" json:"created_at"`
+	ManualOverride     bool      `gorm:"index:idx_organizer_records_manual" json:"manual_override"`
+	IdentityConfidence string    `gorm:"-" json:"identity_confidence,omitempty"`
+	ReviewReason       string    `gorm:"-" json:"review_reason,omitempty"`
+	CreatedAt          time.Time `gorm:"autoCreateTime;index:idx_organizer_records_created" json:"created_at"`
 	UpdatedAt      time.Time `gorm:"autoUpdateTime" json:"updated_at"`
 }
 
@@ -584,3 +586,55 @@ type EconomySetting struct {
 }
 
 func (EconomySetting) TableName() string { return "economy_settings" }
+
+const (
+	PendingDeletionStatusPending  = "pending"
+	PendingDeletionStatusRestored = "restored"
+	PendingDeletionStatusPurged   = "purged"
+	PendingDeletionStatusFailed   = "failed"
+)
+
+// PendingDeletion 表示进入延迟回收站/待人工确认清理队列的记录（借鉴 MovieClaw 延迟回收 + 批量熔断）。
+type PendingDeletion struct {
+	ID           uint      `gorm:"primaryKey" json:"id"`
+	Source       string    `gorm:"size:32;index:idx_pending_deletions_source" json:"source"`
+	DriverName   string    `gorm:"size:128" json:"driver_name"`
+	RemoteFileID string    `gorm:"size:64;index:idx_pending_deletions_remote_id" json:"remote_file_id"`
+	RemotePath   string    `gorm:"size:1024" json:"remote_path"`
+	LocalPath    string    `gorm:"size:1024" json:"local_path"`
+	SizeBytes    int64     `json:"size_bytes"`
+	Reason       string    `gorm:"size:255" json:"reason"`
+	Status       string    `gorm:"size:32;index:idx_pending_deletions_status" json:"status"`
+	PurgeAfter   time.Time `gorm:"index:idx_pending_deletions_purge_after" json:"purge_after"`
+	ErrorMessage string    `gorm:"size:1024" json:"error_message"`
+	CreatedAt    time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt    time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (PendingDeletion) TableName() string { return "pending_deletions" }
+
+// OrganizerCorrection 记录人工修正（Reorganize）纠错记忆，防止后续扫描/转存再次命中同一错误 TMDB ID。
+type OrganizerCorrection struct {
+	ID              uint      `gorm:"primaryKey" json:"id"`
+	NormalizedTitle string    `gorm:"size:255;index:idx_org_correction_lookup" json:"normalized_title"`
+	MediaYear       int       `gorm:"index:idx_org_correction_lookup" json:"media_year"`
+	MediaType       string    `gorm:"size:16;index:idx_org_correction_lookup" json:"media_type"`
+	BadTMDBID       int       `gorm:"index:idx_org_correction_bad" json:"bad_tmdb_id"`
+	CorrectedTMDBID int       `json:"corrected_tmdb_id"`
+	CorrectedTitle  string    `gorm:"size:255" json:"corrected_title"`
+	CreatedAt       time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt       time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (OrganizerCorrection) TableName() string { return "organizer_corrections" }
+
+// OrganizerRecordMeta 存储识别整理记录的身份置信度与复核提示（独立表以避免改动历史 organizer_records 表结构）。
+type OrganizerRecordMeta struct {
+	RecordID           uint      `gorm:"primaryKey" json:"record_id"`
+	IdentityConfidence string    `gorm:"size:32" json:"identity_confidence"`
+	ReviewReason       string    `gorm:"size:255" json:"review_reason"`
+	CreatedAt          time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt          time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (OrganizerRecordMeta) TableName() string { return "organizer_record_metas" }

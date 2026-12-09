@@ -266,6 +266,9 @@ func (d *Driver115) getSDKClientWithPriority(ctx context.Context, priority bool)
 	if d.client == nil {
 		return nil, errors.New("sdk client not initialized")
 	}
+	if err := getOrCreateAccountBudget(d.accountName).acquire(priority); err != nil {
+		return nil, err
+	}
 	if d.apiLimiter != nil {
 		var err error
 		if priority {

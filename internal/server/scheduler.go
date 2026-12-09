@@ -238,6 +238,19 @@ func reloadCronScheduler() {
 
 	registerEmbyShadowSyncScheduler()
 	registerDownloadCompleteOrganizerScheduler()
+	registerPendingDeletionScheduler()
+}
+
+func registerPendingDeletionScheduler() {
+	if _, err := cronScheduler.AddFunc("0 15 * * * *", func() {
+		cfg, cfgErr := gcfg.Load(configPath)
+		if cfgErr != nil || !cfg.Emby.DelayedDeleteEnabled {
+			return
+		}
+		_, _ = runDuePendingDeletions(context.Background(), cfg, true)
+	}); err != nil {
+		store.LogSystem("error", "emby", fmt.Sprintf("延迟回收定时清理任务注册失败: %v", err))
+	}
 }
 
 func registerEmbyShadowSyncScheduler() {

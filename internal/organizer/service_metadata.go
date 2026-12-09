@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	"github.com/Qoo-330ml/Hexgate/internal/database"
 )
 
 type downloadHistoryHint struct {
@@ -75,23 +77,107 @@ func (s *Service) resolveMediaMatch(ctx context.Context, tmdb *TMDBClient, media
 		if mediaContext.Year > 0 {
 			match.Year = mediaContext.Year
 		}
+		match.Confidence = ConfidenceLocked
 		return match, nil
+	}
+	if s.store != nil && s.store.DB != nil && s.store.OrganizerCorrections != nil {
+		if corrs, corrErr := s.store.FindOrganizerCorrections(normalizedTMDBTitle(title), year, mediaType); corrErr == nil && len(corrs) > 0 {
+			for _, corr := range corrs {
+				if corr.CorrectedTMDBID > 0 {
+					if match, err := tmdb.GetByID(ctx, mediaType, corr.CorrectedTMDBID); err == nil {
+						match.Confidence = ConfidenceCorrection
+						s.log("info", "命中人工纠错记忆: %s (%d) -> TMDB %d (%s)", title, year, match.ID, match.Title)
+						return match, nil
+					}
+				}
+			}
+		}
 	}
 	if hint == nil && s.store != nil && s.store.DB != nil {
 		if dbHint := s.lookupDownloadHistoryHint(fileName); dbHint != nil {
 			match, err := tmdb.GetByID(ctx, dbHint.MediaType, dbHint.TMDBID)
 			if err == nil {
+				match.Confidence = ConfidenceHistory
 				s.log("info", "从下载历史匹配到 TMDB ID hint (tmdb_id=%d, type=%s)，文件: %s", dbHint.TMDBID, dbHint.MediaType, fileName)
 				return match, nil
 			}
 		}
 	}
+	var match *TMDBMatch
+	var err error
 	if mediaType == "tv" {
-		return tmdb.SearchTV(ctx, title, year)
+		match, err = tmdb.SearchTV(ctx, title, year)
+	} else {
+		alternateTitle := ""
+		if len(alternateTitles) > 0 {
+			alternateTitle = alternateTitles[0]
+		}
+		match, err = tmdb.SearchParsedMovie(ctx, ParsedName{Title: title, AlternateTitle: alternateTitle, Year: year})
 	}
-	alternateTitle := ""
-	if len(alternateTitles) > 0 {
-		alternateTitle = alternateTitles[0]
+	if err == nil && match != nil {
+		if match.Confidence == "" {
+			match.Confidence = inferMatchConfidence(match, title, year)
+		}
+		return match, nil
 	}
-	return tmdb.SearchParsedMovie(ctx, ParsedName{Title: title, AlternateTitle: alternateTitle, Year: year})
+	if hasCJKChar(title) {
+		if fallback := s.resolveWithDoubanFallback(ctx, tmdb, mediaType, title, year); fallback != nil {
+			return fallback, nil
+		}
+	}
+	return match, err
+}
+
+func (s *Service) resolveWithDoubanFallback(ctx context.Context, tmdb *TMDBClient, mediaType, title string, year int) *TMDBMatch {
+	douban := NewDoubanClient()
+	subj, err := douban.SearchSubject(ctx, title, mediaType)
+	if err != nil || subj == nil {
+		return nil
+	}
+	searchYear := year
+	if searchYear <= 0 && subj.Year > 0 {
+		searchYear = subj.Year
+	}
+	for _, candidate := range []string{subj.OriginalTitle, subj.Title} {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" || normalizedTMDBTitle(candidate) == normalizedTMDBTitle(title) {
+			continue
+		}
+		var m *TMDBMatch
+		var searchErr error
+		if mediaType == "tv" {
+			m, searchErr = tmdb.SearchTV(ctx, candidate, searchYear)
+		} else {
+			m, searchErr = tmdb.SearchMovie(ctx, candidate, searchYear)
+		}
+		if searchErr == nil && m != nil {
+			m.Confidence = ConfidenceDoubanFallback
+			s.log("info", "豆瓣辅源消歧成功: %s -> %s (%d) -> TMDB %d", title, candidate, searchYear, m.ID)
+			return m
+		}
+	}
+	return nil
+}
+
+func (s *Service) recordManualCorrection(record *database.OrganizerRecord, parsed ParsedName, match *TMDBMatch) {
+	if s == nil || s.store == nil || s.store.DB == nil || record == nil || match == nil || match.ID <= 0 {
+		return
+	}
+	if s.store.OrganizerRecords != nil {
+		_ = s.store.OrganizerRecords.UpsertMeta(s.store.DB, record.ID, ConfidenceLocked, "")
+	}
+	if s.store.OrganizerCorrections != nil && record.TMDBID != match.ID {
+		normTitle := normalizedTMDBTitle(parsed.Title)
+		if normTitle == "" {
+			normTitle = normalizedTMDBTitle(record.OriginalName)
+		}
+		_ = s.store.UpsertOrganizerCorrection(&database.OrganizerCorrection{
+			NormalizedTitle: normTitle,
+			MediaYear:       parsed.Year,
+			MediaType:       match.Type,
+			BadTMDBID:       record.TMDBID,
+			CorrectedTMDBID: match.ID,
+			CorrectedTitle:  match.Title,
+		})
+	}
 }

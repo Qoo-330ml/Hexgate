@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -335,10 +336,14 @@ func ShouldSkipEpisode(parsed ParsedName) bool {
 }
 
 func extractYear(base, clean string) int {
+	maxYear := time.Now().Year() + 2
 	matches := yearRe.FindAllStringSubmatch(clean, -1)
-	if len(matches) > 0 {
-		year, _ := strconv.Atoi(matches[len(matches)-1][1])
-		return year
+	// 从后往前取首个合理年份，防止把 《Blade Runner 2049》 这类未来年份片名当发行年份切掉。
+	for i := len(matches) - 1; i >= 0; i-- {
+		year, _ := strconv.Atoi(matches[i][1])
+		if year >= 1900 && year <= maxYear {
+			return year
+		}
 	}
 	return 0
 }

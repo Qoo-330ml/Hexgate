@@ -20,6 +20,8 @@ func registerPublicAPIRoutes(r *gin.Engine) {
 	r.POST("/api/emby/event", receiveEmbyEvent)
 	r.GET("/api/wechatwork/callback/:index", receiveWeChatWorkCallback)
 	r.POST("/api/wechatwork/callback/:index", receiveWeChatWorkCallback)
+	r.GET("/api/shortcut/search", handleShortcutSearch)
+	r.POST("/api/shortcut/transfer", handleShortcutTransfer)
 	r.GET("/uploads/avatars/:filename", serveUploadedAvatar)
 }
 
@@ -112,6 +114,17 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 
 	admin.GET("/debug/115", getDebug115)
 	admin.POST("/debug/115", setDebug115)
+
+	deletions := admin.Group("/deletions/pending")
+	deletions.GET("", listPendingDeletions)
+	deletions.POST("/:id/restore", restorePendingDeletion)
+	deletions.POST("/:id/purge", purgePendingDeletion)
+	deletions.POST("/purge-due", purgeDuePendingDeletionsHandler)
+
+	admin.GET("/openapi.json", serveOpenAPISpec)
+	admin.POST("/mcp", handleMCPEndpoint)
+	admin.POST("/shortcut/token/rotate", rotateShortcutToken)
+	admin.DELETE("/shortcut/token", revokeShortcutToken)
 }
 
 func registerTaskRoutes(group *gin.RouterGroup) {
