@@ -208,7 +208,7 @@ func (p *TGSourcePlugin) Manifest() vfsplugin.Manifest {
 				{Key: "api_hash", Label: "Telegram API Hash（私密频道必填）", Type: "text", Placeholder: "32 位十六进制 API Hash"},
 				{Key: "token", Label: "Telegram 登录会话（Session，可选）", Type: "password", Placeholder: "点击下方「Telegram 扫码登录」自动填入；编辑时留空保留原会话", Help: "扫码登录后自动生成并保存在本机配置；仅抓取公开频道时可留空"},
 				{Key: "base_url", Label: "Telegram 预览基址（可选）", Type: "url", Default: "https://t.me/s", Placeholder: "https://t.me/s", Help: "网页预览模式可填自建反代地址"},
-				{Key: "proxy_url", Label: "代理地址（HTTP / SOCKS5，可选）", Type: "url", Placeholder: "http://127.0.0.1:7890 或 socks5://127.0.0.1:7891", Help: "同时作用于网页预览抓取与 MTProto 登录连接"},
+				{Key: "proxy_url", Label: "独立代理地址（可选，留空跟随系统代理）", Type: "text", Placeholder: "留空自动继承系统全局代理；填 direct 强制直连；或填 http://IP:端口 / socks5://IP:端口", Help: "留空时自动继承 Hexgate「系统设置 → 代理」；填写完整代理地址可单独覆盖；填 direct 可强制直连。同时作用于网页预览抓取与 MTProto 登录连接"},
 				{Key: "timeout_sec", Label: "单频道请求超时（秒）", Type: "number", Default: 20},
 			},
 		},
@@ -242,6 +242,15 @@ func (p *TGSourcePlugin) BuildInstance(_ context.Context, cfg vfsplugin.Instance
 	}
 	concurrency := clampConcurrency(extraInt(cfg.Extra, "concurrency"))
 	proxyRaw := extraString(cfg.Extra, "proxy_url")
+	proxySource := extraString(cfg.Extra, "_proxy_source")
+	resolvedProxyCfg, pErr := parseProxyConfig(proxyRaw, proxySource)
+	if pErr != nil {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "%v", pErr)
+	}
+	effectiveProxy := ""
+	if !resolvedProxyCfg.directOnly && resolvedProxyCfg.url != nil {
+		effectiveProxy = resolvedProxyCfg.raw
+	}
 
 	apiID := extraInt(cfg.Extra, "api_id")
 	apiHash := extraString(cfg.Extra, "api_hash")
@@ -253,7 +262,7 @@ func (p *TGSourcePlugin) BuildInstance(_ context.Context, cfg vfsplugin.Instance
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "已填写 Telegram 登录会话，请同时填写 API ID 和 API Hash")
 		}
 		var mErr error
-		mtMgr, mErr = newMTProtoManager(apiID, apiHash, sessionToken, proxyRaw, timeout)
+		mtMgr, mErr = newMTProtoManager(apiID, apiHash, sessionToken, effectiveProxy, timeout)
 		if mErr != nil {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "%v", mErr)
 		}
@@ -285,10 +294,8 @@ func (p *TGSourcePlugin) BuildInstance(_ context.Context, cfg vfsplugin.Instance
 		}
 		tr.TLSClientConfig.InsecureSkipVerify = true
 	}
-	if proxyRaw != "" {
-		if pu, pErr := neturl.Parse(proxyRaw); pErr == nil {
-			tr.Proxy = http.ProxyURL(pu)
-		}
+	if err := applyProxyToTransport(tr, resolvedProxyCfg); err != nil {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "%v", err)
 	}
 
 	channels := make([]string, len(targets))
@@ -329,6 +336,7 @@ func (p *TGSourcePlugin) BuildInstance(_ context.Context, cfg vfsplugin.Instance
 		enableGlobalSearch:   enableGlobalSearch,
 		historyBackfillPages: backfillPages,
 		backfillDelay:        defaultBackfillDelay,
+		proxyLabel:           resolvedProxyCfg.Summary(),
 		client:               &http.Client{Transport: tr, Timeout: timeout},
 		mtproto:              mtMgr,
 		history:              histStore,
@@ -348,6 +356,7 @@ type tgInstance struct {
 	enableGlobalSearch   bool
 	historyBackfillPages int
 	backfillDelay        time.Duration
+	proxyLabel           string
 	client               *http.Client
 	mtproto              *mtprotoManager
 	history              *historyIndexStore
@@ -439,11 +448,15 @@ func (i *tgInstance) DiagnoseSource(ctx context.Context) (*vfsplugin.SourceDiagn
 		})
 	}
 	latency := time.Since(start).Milliseconds()
+	proxyTag := i.proxyLabel
+	if proxyTag == "" {
+		proxyTag = "直连"
+	}
 	if okCount == 0 {
 		return &vfsplugin.SourceDiagnoseResponse{
 			OK:        false,
 			LatencyMs: latency,
-			Message:   "所有探测频道均访问失败或无可见消息，请检查代理、频道名或登录会话",
+			Message:   fmt.Sprintf("所有探测频道均访问失败或无可见消息（当前网络：%s），请检查代理连通性、频道名或登录会话", proxyTag),
 			Checks:    checks,
 		}, nil
 	}
@@ -468,7 +481,7 @@ func (i *tgInstance) DiagnoseSource(ctx context.Context) (*vfsplugin.SourceDiagn
 		OK:          true,
 		LatencyMs:   latency,
 		SampleCount: totalSamples,
-		Message:     fmt.Sprintf("%d/%d 个探测频道连通正常（并发 %d · %s%s），解析 %d 条资源", okCount, len(checks), min(i.concurrency, probeCount), loginTag, histTag, totalSamples),
+		Message:     fmt.Sprintf("%d/%d 个探测频道连通正常（并发 %d · %s · %s%s），解析 %d 条资源", okCount, len(checks), min(i.concurrency, probeCount), proxyTag, loginTag, histTag, totalSamples),
 		Checks:      checks,
 	}, nil
 }

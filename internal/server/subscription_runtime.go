@@ -76,7 +76,7 @@ func (c *serverSourceCatalog) acquireSource(instanceID string) (*pluginhost.Remo
 		pol.MinIntervalSec = 1.5
 		pol.JitterRatio = 0.2
 	}
-	return pluginhost.Default().AcquireSourceClient(toPluginRPCConfig(*inst), pol)
+	return pluginhost.Default().AcquireSourceClient(toPluginRPCConfigWithSystem(*inst, c.cfg.System.Proxy), pol)
 }
 
 func (c *serverSourceCatalog) SearchSource(ctx context.Context, instanceID string, req vfsplugin.SourceSearchRequest) (*vfsplugin.SourceItemsResponse, error) {

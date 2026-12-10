@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	neturl "net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -219,31 +220,143 @@ func decodeSessionToken(token string) ([]byte, error) {
 	return nil, errors.New("invalid telegram session encoding")
 }
 
-func buildMTProtoDialer(proxyRaw string) (dcs.DialFunc, error) {
+type resolvedProxy struct {
+	raw        string
+	directOnly bool
+	source     string // "system" | "instance" | "direct" | "env" | ""
+	url        *neturl.URL
+}
+
+func isDirectProxyKeyword(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "direct", "none", "off":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseProxyConfig(proxyRaw, proxySource string) (resolvedProxy, error) {
 	p := strings.TrimSpace(proxyRaw)
+	src := strings.ToLower(strings.TrimSpace(proxySource))
+	if isDirectProxyKeyword(p) {
+		return resolvedProxy{raw: p, directOnly: true, source: "direct"}, nil
+	}
 	if p == "" {
-		return nil, nil
+		if hasEnvProxy() {
+			return resolvedProxy{source: "env"}, nil
+		}
+		return resolvedProxy{}, nil
 	}
 	u, err := neturl.Parse(p)
-	if err != nil {
-		return nil, fmt.Errorf("代理地址无效: %w", err)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return resolvedProxy{}, fmt.Errorf("代理地址格式无效（%q），请填写完整地址如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891（留空默认跟随系统代理，填 direct 强制直连）", p)
 	}
 	switch strings.ToLower(u.Scheme) {
-	case "socks5", "socks5h":
-		dialer, err := proxy.FromURL(u, proxy.Direct)
-		if err != nil {
-			return nil, fmt.Errorf("SOCKS5 代理初始化失败: %w", err)
-		}
-		if cd, ok := dialer.(proxy.ContextDialer); ok {
-			return cd.DialContext, nil
-		}
-		return func(_ context.Context, network, addr string) (net.Conn, error) {
-			return dialer.Dial(network, addr)
-		}, nil
-	case "http", "https":
-		return newHTTPConnectDialer(u), nil
+	case "http", "https", "socks5", "socks5h":
 	default:
-		return nil, fmt.Errorf("不支持的代理协议 %q（支持 http / socks5）", u.Scheme)
+		return resolvedProxy{}, fmt.Errorf("不支持的代理协议 %q（支持 http / https / socks5 / socks5h）", u.Scheme)
+	}
+	if src == "" {
+		src = "instance"
+	}
+	return resolvedProxy{
+		raw:    p,
+		source: src,
+		url:    u,
+	}, nil
+}
+
+func hasEnvProxy() bool {
+	for _, key := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (rp resolvedProxy) MaskedURL() string {
+	if rp.url == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s://%s", strings.ToLower(rp.url.Scheme), rp.url.Host)
+}
+
+func (rp resolvedProxy) Summary() string {
+	switch {
+	case rp.directOnly:
+		return "强制直连"
+	case rp.url != nil && rp.source == "system":
+		return "系统代理 " + rp.MaskedURL()
+	case rp.url != nil:
+		return "独立代理 " + rp.MaskedURL()
+	case rp.source == "env":
+		return "环境代理"
+	default:
+		return "直连（未配置系统或独立代理）"
+	}
+}
+
+func newSOCKS5DialFunc(u *neturl.URL) (dcs.DialFunc, error) {
+	socksURL := *u
+	// x/net/proxy registers "socks5" (which sends target hostnames for remote DNS resolution, equivalent to socks5h).
+	socksURL.Scheme = "socks5"
+	dialer, err := proxy.FromURL(&socksURL, proxy.Direct)
+	if err != nil {
+		return nil, fmt.Errorf("SOCKS5 代理初始化失败: %w", err)
+	}
+	if cd, ok := dialer.(proxy.ContextDialer); ok {
+		return cd.DialContext, nil
+	}
+	return func(_ context.Context, network, addr string) (net.Conn, error) {
+		return dialer.Dial(network, addr)
+	}, nil
+}
+
+func applyProxyToTransport(tr *http.Transport, rp resolvedProxy) error {
+	if tr == nil {
+		return nil
+	}
+	if rp.directOnly {
+		tr.Proxy = nil
+		return nil
+	}
+	if rp.url == nil {
+		return nil
+	}
+	switch strings.ToLower(rp.url.Scheme) {
+	case "http", "https":
+		tr.Proxy = http.ProxyURL(rp.url)
+		return nil
+	case "socks5", "socks5h":
+		dialFn, err := newSOCKS5DialFunc(rp.url)
+		if err != nil {
+			return err
+		}
+		tr.Proxy = nil
+		tr.DialContext = dialFn
+		return nil
+	default:
+		return fmt.Errorf("不支持的代理协议 %q", rp.url.Scheme)
+	}
+}
+
+func buildMTProtoDialer(proxyRaw string) (dcs.DialFunc, error) {
+	rp, err := parseProxyConfig(proxyRaw, "")
+	if err != nil {
+		return nil, err
+	}
+	if rp.directOnly || rp.url == nil {
+		return nil, nil
+	}
+	switch strings.ToLower(rp.url.Scheme) {
+	case "socks5", "socks5h":
+		return newSOCKS5DialFunc(rp.url)
+	case "http", "https":
+		return newHTTPConnectDialer(rp.url), nil
+	default:
+		return nil, fmt.Errorf("不支持的代理协议 %q（支持 http / socks5）", rp.url.Scheme)
 	}
 }
 

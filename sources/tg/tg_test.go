@@ -871,3 +871,83 @@ func TestRealtimeMonitorCaptureScopeHistoryAndFeedPriority(t *testing.T) {
 		t.Fatalf("expected 1 captured item in all_joined scope, got %d", n)
 	}
 }
+
+func TestProxyParsingValidationAndDiagnoseVisibility(t *testing.T) {
+	// Missing scheme should fail loudly instead of silently falling back to direct.
+	plugin := &TGSourcePlugin{}
+	_, err := plugin.BuildInstance(context.Background(), vfsplugin.InstanceConfig{
+		ID:   "tg-bad-proxy",
+		Name: "TG",
+		Type: "tg",
+		Extra: map[string]any{
+			"channels":  "Lsp115",
+			"proxy_url": "192.168.1.2:7890",
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "代理地址格式无效") {
+		t.Fatalf("expected explicit proxy format error for schemeless proxy, got: %v", err)
+	}
+
+	// socks5h:// should work for both HTTP transport and MTProto dialer.
+	rpSocks5h, err := parseProxyConfig("socks5h://user:secret@192.168.1.2:7891", "system")
+	if err != nil {
+		t.Fatalf("parseProxyConfig socks5h failed: %v", err)
+	}
+	if got := rpSocks5h.Summary(); got != "系统代理 socks5h://192.168.1.2:7891" {
+		t.Fatalf("expected masked system proxy summary without credentials, got %q", got)
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if err := applyProxyToTransport(tr, rpSocks5h); err != nil {
+		t.Fatalf("applyProxyToTransport socks5h failed: %v", err)
+	}
+	if tr.Proxy != nil || tr.DialContext == nil {
+		t.Fatalf("expected socks5h to configure custom DialContext and clear HTTP Proxy")
+	}
+	if dialFn, err := buildMTProtoDialer("socks5h://192.168.1.2:7891"); err != nil || dialFn == nil {
+		t.Fatalf("expected buildMTProtoDialer to accept socks5h, got dialFn=%v err=%v", dialFn, err)
+	}
+
+	// direct keyword disables proxy even if env vars exist.
+	rpDirect, err := parseProxyConfig("direct", "direct")
+	if err != nil || !rpDirect.directOnly || rpDirect.Summary() != "强制直连" {
+		t.Fatalf("unexpected direct proxy config: %+v err=%v", rpDirect, err)
+	}
+	trDirect := http.DefaultTransport.(*http.Transport).Clone()
+	if err := applyProxyToTransport(trDirect, rpDirect); err != nil {
+		t.Fatalf("applyProxyToTransport direct failed: %v", err)
+	}
+	if trDirect.Proxy != nil {
+		t.Fatalf("expected direct proxy to clear Transport.Proxy")
+	}
+
+	// DiagnoseSource should report effective proxy source on both failure and success.
+	failingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer failingSrv.Close()
+
+	instAny, err := plugin.BuildInstance(context.Background(), vfsplugin.InstanceConfig{
+		ID:      "tg-diag-proxy",
+		Name:    "TG",
+		Type:    "tg",
+		BaseURL: failingSrv.URL,
+		Extra: map[string]any{
+			"channels":      "Lsp115",
+			"proxy_url":     "direct",
+			"_proxy_source": "direct",
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildInstance direct failed: %v", err)
+	}
+	if closer, ok := instAny.(interface{ Close() error }); ok {
+		defer closer.Close()
+	}
+	diag, err := instAny.(vfsplugin.SourceDiagnoser).DiagnoseSource(context.Background())
+	if err != nil {
+		t.Fatalf("DiagnoseSource error: %v", err)
+	}
+	if diag.OK || !strings.Contains(diag.Message, "强制直连") {
+		t.Fatalf("expected failure DiagnoseSource message to show proxy mode, got: %+v", diag)
+	}
+}

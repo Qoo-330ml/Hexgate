@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -138,7 +141,11 @@ func upsertPluginInstanceHandler(c *gin.Context) {
 	}
 	if savedInst.Enabled {
 		if client, err := pluginhost.Default().EnsureClient(c.Request.Context(), pluginID); err == nil {
-			_ = client.UpsertInstance(c.Request.Context(), toPluginRPCConfig(savedInst))
+			sysProxy := ""
+			if savedCfg != nil {
+				sysProxy = savedCfg.System.Proxy
+			}
+			_ = client.UpsertInstance(c.Request.Context(), toPluginRPCConfigWithSystem(savedInst, sysProxy))
 		}
 	} else if savedInst.ID != "" {
 		_ = pluginhost.Default().DeleteManagedInstance(c.Request.Context(), pluginID, savedInst.ID)
@@ -151,7 +158,7 @@ func reconcilePluginInstances(ctx context.Context, cfg gcfg.Config) {
 	rpcInstances := make([]vfsplugin.InstanceConfig, 0, len(cfg.Plugins.Instances))
 	policies := make(map[string]pluginhost.HostPolicy, len(cfg.Plugins.Instances))
 	for _, inst := range cfg.Plugins.Instances {
-		rpcInst := toPluginRPCConfig(inst)
+		rpcInst := toPluginRPCConfigWithSystem(inst, cfg.System.Proxy)
 		rpcInstances = append(rpcInstances, rpcInst)
 		policies[rpcInst.ID] = pluginhost.HostPolicy{
 			APIQPS:         inst.HostPolicy.QPS,
@@ -218,7 +225,11 @@ func testPluginInstanceHandler(c *gin.Context) {
 	}
 	req.Type = pluginID
 
-	count, manifest, err := pluginhost.Default().TestEphemeralInstance(c.Request.Context(), toPluginRPCConfig(req))
+	sysProxy := ""
+	if cfg, err := gcfg.Load(configPath); err == nil && cfg != nil {
+		sysProxy = cfg.System.Proxy
+	}
+	count, manifest, err := pluginhost.Default().TestEphemeralInstance(c.Request.Context(), toPluginRPCConfigWithSystem(req, sysProxy))
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("连接失败: %v", err)})
 		return
@@ -251,7 +262,11 @@ func startPluginAuthFlowHandler(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
-	resp, err := client.StartAuthFlow(c.Request.Context(), flowID, req.Params)
+	params := req.Params
+	if cfg, lErr := gcfg.Load(configPath); lErr == nil && cfg != nil {
+		params = injectSystemProxyIntoParams(pluginID, params, cfg.System.Proxy)
+	}
+	resp, err := client.StartAuthFlow(c.Request.Context(), flowID, params)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
@@ -304,7 +319,7 @@ func executePluginActionHandler(c *gin.Context) {
 	inst := cfg.FindPluginInstanceAny(instanceID)
 	var rpcCfg vfsplugin.InstanceConfig
 	if inst != nil {
-		rpcCfg = toPluginRPCConfig(*inst)
+		rpcCfg = toPluginRPCConfigWithSystem(*inst, cfg.System.Proxy)
 	} else if pluginID == string(vfsplugin.Kind115) {
 		var found bool
 		rpcCfg, found = find115CookieRPCConfig(cfg, instanceID)
@@ -351,7 +366,11 @@ func executePluginLevelActionHandler(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
-	resp, err := client.ExecutePluginAction(c.Request.Context(), actionID, req.Params)
+	params := req.Params
+	if cfg, lErr := gcfg.Load(configPath); lErr == nil && cfg != nil {
+		params = injectSystemProxyIntoParams(pluginID, params, cfg.System.Proxy)
+	}
+	resp, err := client.ExecutePluginAction(c.Request.Context(), actionID, params)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
@@ -393,7 +412,7 @@ func diagnosePluginInstanceHandler(c *gin.Context) {
 		JitterRatio:    inst.HostPolicy.JitterRatio,
 		MaxConcurrent:  inst.HostPolicy.MaxConcurrent,
 	}
-	srcCli, err := pluginhost.Default().AcquireSourceClient(toPluginRPCConfig(*inst), pol)
+	srcCli, err := pluginhost.Default().AcquireSourceClient(toPluginRPCConfigWithSystem(*inst, cfg.System.Proxy), pol)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
@@ -441,10 +460,45 @@ func find115CookieRPCConfig(cfg *gcfg.Config, instanceID string) (vfsplugin.Inst
 }
 
 func toPluginRPCConfig(inst gcfg.PluginInstance) vfsplugin.InstanceConfig {
+	return toPluginRPCConfigWithSystem(inst, "")
+}
+
+func toPluginRPCConfigWithSystem(inst gcfg.PluginInstance, systemProxy string) vfsplugin.InstanceConfig {
+	normType := gcfg.NormalizePluginStorageType(inst.Type)
+	var extra map[string]any
+	if len(inst.Extra) > 0 {
+		extra = make(map[string]any, len(inst.Extra)+2)
+		maps.Copy(extra, inst.Extra)
+	}
+
+	if isSourcePluginForProxyInheritance(inst, normType) {
+		rawProxy := extraStringValue(extra, "proxy_url")
+		switch {
+		case isDirectProxyOverride(rawProxy):
+			if extra == nil {
+				extra = make(map[string]any, 2)
+			}
+			extra["_proxy_source"] = "direct"
+		case rawProxy != "":
+			if extra == nil {
+				extra = make(map[string]any, 2)
+			}
+			extra["_proxy_source"] = "instance"
+		default:
+			if sp := strings.TrimSpace(systemProxy); sp != "" && !isPrivateOrLocalBaseURL(inst.BaseURL) {
+				if extra == nil {
+					extra = make(map[string]any, 2)
+				}
+				extra["proxy_url"] = sp
+				extra["_proxy_source"] = "system"
+			}
+		}
+	}
+
 	return vfsplugin.InstanceConfig{
 		ID:          inst.ID,
 		Name:        inst.Name,
-		Type:        gcfg.NormalizePluginStorageType(inst.Type),
+		Type:        normType,
 		Enabled:     inst.Enabled,
 		BaseURL:     inst.BaseURL,
 		RootPath:    inst.RootPath,
@@ -453,6 +507,88 @@ func toPluginRPCConfig(inst gcfg.PluginInstance) vfsplugin.InstanceConfig {
 		Token:       inst.Token,
 		StreamMode:  inst.StreamMode,
 		InsecureTLS: inst.InsecureTLS,
-		Extra:       inst.Extra,
+		Extra:       extra,
 	}
+}
+
+func injectSystemProxyIntoParams(pluginID string, params map[string]any, systemProxy string) map[string]any {
+	sp := strings.TrimSpace(systemProxy)
+	if sp == "" || !isKnownSourcePluginType(pluginID) {
+		return params
+	}
+	rawProxy := extraStringValue(params, "proxy_url")
+	if rawProxy != "" {
+		return params
+	}
+	if baseURL := extraStringValue(params, "base_url"); isPrivateOrLocalBaseURL(baseURL) {
+		return params
+	}
+	out := make(map[string]any, len(params)+2)
+	maps.Copy(out, params)
+	out["proxy_url"] = sp
+	out["_proxy_source"] = "system"
+	return out
+}
+
+func isSourcePluginForProxyInheritance(inst gcfg.PluginInstance, normType string) bool {
+	if inst.NormalizedCategory() == "source" {
+		return true
+	}
+	return isKnownSourcePluginType(normType)
+}
+
+func isKnownSourcePluginType(normType string) bool {
+	switch strings.ToLower(strings.TrimSpace(normType)) {
+	case "tg", "pansou", "http", "torznab", "pt":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDirectProxyOverride(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "direct", "none", "off":
+		return true
+	default:
+		return false
+	}
+}
+
+func extraStringValue(m map[string]any, key string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprint(v))
+}
+
+func isPrivateOrLocalBaseURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return false
+	}
+	if host == "localhost" ||
+		host == "host.docker.internal" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".lan") ||
+		strings.HasSuffix(host, ".internal") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+	}
+	return false
 }

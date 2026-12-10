@@ -61,7 +61,7 @@ func (p *HTTPJSONSourcePlugin) Manifest() vfsplugin.Manifest {
 				{Key: "field_map_json", Label: "字段映射 JSON（可选）", Type: "text", Placeholder: `{"title":"name","url":"share_url","receive_code":"pwd","provider":"pan_type"}`},
 				{Key: "headers_json", Label: "附加请求头 JSON（可选）", Type: "text", Placeholder: `{"Accept":"application/json"}`},
 				{Key: "default_provider", Label: "默认网盘类型（可选）", Type: "text", Placeholder: "115 / quark / 123"},
-				{Key: "proxy_url", Label: "HTTP 代理（可选）", Type: "url", Placeholder: "http://127.0.0.1:7890"},
+				{Key: "proxy_url", Label: "独立代理地址（可选，留空跟随系统代理）", Type: "text", Placeholder: "公网地址留空自动继承系统代理；填 direct 强制直连；或填 http://IP:端口", Help: "内网/本机服务地址会自动跳过系统代理；可填写代理地址单独覆盖，或填 direct 强制直连"},
 				{Key: "timeout_sec", Label: "请求超时（秒）", Type: "number", Default: 20},
 			},
 		},
@@ -119,7 +119,14 @@ func (p *HTTPJSONSourcePlugin) BuildInstance(_ context.Context, cfg vfsplugin.In
 		tr.TLSClientConfig.InsecureSkipVerify = true
 	}
 	if proxyRaw := extraString(cfg.Extra, "proxy_url"); proxyRaw != "" {
-		if pu, pErr := neturl.Parse(proxyRaw); pErr == nil {
+		switch strings.ToLower(proxyRaw) {
+		case "direct", "none", "off":
+			tr.Proxy = nil
+		default:
+			pu, pErr := neturl.Parse(proxyRaw)
+			if pErr != nil || pu.Scheme == "" || pu.Host == "" {
+				return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "代理地址格式无效（%q），请填写完整地址如 http://127.0.0.1:7890 或填 direct 强制直连", proxyRaw)
+			}
 			tr.Proxy = http.ProxyURL(pu)
 		}
 	}
