@@ -165,8 +165,8 @@ type SmartPolicy struct {
 	StrictResolution   bool     `json:"strict_resolution"`
 	AllowUpgrade       bool     `json:"allow_upgrade"`
 	WatchableLanguages []string `json:"watchable_languages"` // default ["zh"]
-	MovieWaitHours     int      `json:"movie_wait_hours"`    // default 48
-	EpisodeWaitHours   int      `json:"episode_wait_hours"`  // default 24
+	MovieWaitHours     int      `json:"movie_wait_hours"`    // default 12 (0 = immediate)
+	EpisodeWaitHours   int      `json:"episode_wait_hours"`  // default 4 (0 = immediate)
 	ExcludeDVP5        bool     `json:"exclude_dv_p5"`
 }
 
@@ -177,8 +177,8 @@ func DefaultSmartPolicy() SmartPolicy {
 		StrictResolution:   false,
 		AllowUpgrade:       true,
 		WatchableLanguages: []string{"zh"},
-		MovieWaitHours:     48,
-		EpisodeWaitHours:   24,
+		MovieWaitHours:     12,
+		EpisodeWaitHours:   4,
 		ExcludeDVP5:        true,
 	}
 }

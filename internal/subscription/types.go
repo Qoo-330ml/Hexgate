@@ -284,17 +284,18 @@ type SubscriptionSummary struct {
 
 type SubscriptionDetail struct {
 	SubscriptionSummary
-	OriginalLanguage string               `json:"original_language,omitempty"`
-	OriginCountries  []string             `json:"origin_countries,omitempty"`
-	GenreIDs         []int                `json:"genre_ids,omitempty"`
-	Seasons          []int                `json:"seasons"`
-	EpisodeCaps      map[int]EpisodeCap   `json:"episode_caps,omitempty"`
-	EpisodeFloors    map[int]int          `json:"episode_floors,omitempty"`
-	SmartPolicy      *matcher.SmartPolicy `json:"smart_policy,omitempty"`
-	PinnedShares     []PinnedShare        `json:"pinned_shares,omitempty"`
-	SourceIDs        []string             `json:"source_ids,omitempty"`
-	DownloaderID     string               `json:"downloader_id,omitempty"`
-	WantedItems      []WantedItemView     `json:"wanted_items"`
+	OriginalLanguage string                 `json:"original_language,omitempty"`
+	OriginCountries  []string               `json:"origin_countries,omitempty"`
+	GenreIDs         []int                  `json:"genre_ids,omitempty"`
+	Seasons          []int                  `json:"seasons"`
+	AvailableSeasons []PrepareSeasonSummary `json:"available_seasons,omitempty"`
+	EpisodeCaps      map[int]EpisodeCap     `json:"episode_caps,omitempty"`
+	EpisodeFloors    map[int]int            `json:"episode_floors,omitempty"`
+	SmartPolicy      *matcher.SmartPolicy   `json:"smart_policy,omitempty"`
+	PinnedShares     []PinnedShare          `json:"pinned_shares,omitempty"`
+	SourceIDs        []string               `json:"source_ids,omitempty"`
+	DownloaderID     string                 `json:"downloader_id,omitempty"`
+	WantedItems      []WantedItemView       `json:"wanted_items"`
 }
 
 type HealthCheckItem struct {

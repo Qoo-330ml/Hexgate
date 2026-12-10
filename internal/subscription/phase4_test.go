@@ -442,3 +442,236 @@ func TestPhase4RuleUpgradeHDRImplicationNoChurn(t *testing.T) {
 		t.Fatalf("expected 2160p remux to strictly upgrade 2160p web-dl")
 	}
 }
+
+func TestSmartWaitingDefaultsBackfillBypassAndPolicyEditRefresh(t *testing.T) {
+	meta := &fakeMetaProvider{
+		details: map[int]*organizer.TMDBSubscriptionDetails{
+			6601: {
+				Kind:             "tv",
+				TMDBID:           6601,
+				Title:            "测试热播剧",
+				OriginalTitle:    "Hot Drama",
+				Year:             2026,
+				OriginalLanguage: "zh",
+				Status:           "Returning Series",
+				Seasons: []organizer.TMDBSubscriptionSeason{
+					{
+						SeasonNumber: 1,
+						Name:         "第 1 季",
+						EpisodeCount: 2,
+						Episodes: []organizer.TMDBSubscriptionEpisode{
+							{Number: 1, AirDate: "2026-11-01"}, // >7d old -> backfill bypass
+							{Number: 2, AirDate: "2026-12-09"}, // fresh today -> 4h default wait
+						},
+					},
+					{
+						SeasonNumber: 2,
+						Name:         "第 2 季",
+						EpisodeCount: 2,
+						Episodes: []organizer.TMDBSubscriptionEpisode{
+							{Number: 1, AirDate: "2026-12-20"},
+							{Number: 2, AirDate: "2026-12-27"},
+						},
+					},
+				},
+			},
+			6602: {
+				Kind:             "movie",
+				TMDBID:           6602,
+				Title:            "老电影",
+				OriginalTitle:    "Old Classic",
+				Year:             2020,
+				OriginalLanguage: "zh",
+				Status:           "Released",
+				ReleaseDate:      "2020-05-01", // >30d old -> backfill bypass
+			},
+			6603: {
+				Kind:             "movie",
+				TMDBID:           6603,
+				Title:            "新电影",
+				OriginalTitle:    "Fresh Movie",
+				Year:             2026,
+				OriginalLanguage: "zh",
+				Status:           "Released",
+				ReleaseDate:      "2026-12-05", // within 30d -> 12h default wait
+			},
+		},
+	}
+	svc, _ := newTestService(t, meta)
+	attachTestStorageCfg(svc)
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	svc.SetNowFunc(func() time.Time { return now })
+
+	del := &fakeDeliveryBackend{provider: "115"}
+	svc.SetDeliveryBackend(del)
+
+	// 1. Verify defaults are 4h (episode) and 12h (movie), and UpdateSmartMemory allows 0.
+	mem, err := svc.GetSmartMemory()
+	if err != nil {
+		t.Fatalf("GetSmartMemory: %v", err)
+	}
+	if mem.Defaults.EpisodeWaitHours != 4 || mem.Defaults.MovieWaitHours != 12 {
+		t.Fatalf("unexpected default wait hours: ep=%d movie=%d, want 4/12", mem.Defaults.EpisodeWaitHours, mem.Defaults.MovieWaitHours)
+	}
+
+	// 2. Create TV subscription (season 1 only) and verify AvailableSeasons includes both seasons.
+	followFalse := false
+	tvSub, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind:            "tv",
+		TMDBID:          6601,
+		SelectionMode:   "smart",
+		Seasons:         []int{1},
+		FollowFuture:    &followFalse,
+		UpgradeEnabled:  true,
+		TargetStorageID: "115-main",
+		DeliveryOrder:   []string{"cloud_share"},
+	})
+	if err != nil {
+		t.Fatalf("create tv sub: %v", err)
+	}
+	if len(tvSub.AvailableSeasons) != 2 {
+		t.Fatalf("expected 2 available_seasons on detail, got %d", len(tvSub.AvailableSeasons))
+	}
+
+	// 3. Ingest 1080p for E01 (aired >7d ago) and E02 (aired today):
+	// E01 must bypass smart wait & dispatch immediately; E02 must enter waiting with 4h deadline.
+	sum, err := svc.IngestSourceItems(context.Background(), "src-tv", []vfsplugin.SourceItem{
+		{
+			ExternalID:  "hot-e01",
+			SourceKind:  "cloud_share",
+			Provider:    "115",
+			Title:       "Hot.Drama.2026.S01E01.1080p.WEB-DL.H264-GRP",
+			DownloadURL: "https://115cdn.com/s/hot-e01",
+			TMDBID:      6601,
+		},
+		{
+			ExternalID:  "hot-e02",
+			SourceKind:  "cloud_share",
+			Provider:    "115",
+			Title:       "Hot.Drama.2026.S01E02.1080p.WEB-DL.H264-GRP",
+			DownloadURL: "https://115cdn.com/s/hot-e02",
+			TMDBID:      6601,
+		},
+	}, true)
+	if err != nil {
+		t.Fatalf("ingest tv: %v", err)
+	}
+	if sum.Dispatched != 1 {
+		t.Fatalf("expected E01 backfill dispatched immediately and E02 waiting, got dispatched=%d", sum.Dispatched)
+	}
+	detTV, _ := svc.GetSubscriptionDetail(tvSub.ID)
+	e02 := detTV.WantedItems[1]
+	if e02.Status != database.WantedStatusWaiting || e02.SelectionState == nil || e02.SelectionState.WaitUntil == nil {
+		t.Fatalf("expected E02 waiting with wait_until, got %+v", e02)
+	}
+	if dur := e02.SelectionState.WaitUntil.Sub(now); dur != 4*time.Hour {
+		t.Fatalf("expected E02 wait duration 4h, got %v", dur)
+	}
+
+	// 4. Edit subscription: shorten episode_wait_hours from 4 -> 2 (should update wait_until immediately)
+	// and expand seasons to [1, 2].
+	newPol := *detTV.SmartPolicy
+	newPol.EpisodeWaitHours = 2
+	updatedTV, err := svc.UpdateSubscription(tvSub.ID, UpdateSubscriptionRequest{
+		SmartPolicy: &newPol,
+		Seasons:     []int{1, 2},
+		HasSeasons:  true,
+	})
+	if err != nil {
+		t.Fatalf("UpdateSubscription shorten wait: %v", err)
+	}
+	if len(updatedTV.Seasons) != 2 {
+		t.Fatalf("expected 2 selected seasons after update, got %v", updatedTV.Seasons)
+	}
+	e02Short := updatedTV.WantedItems[1]
+	if e02Short.Status != database.WantedStatusWaiting || e02Short.SelectionState == nil || e02Short.SelectionState.WaitUntil == nil {
+		t.Fatalf("expected E02 still waiting with tightened deadline, got %+v", e02Short)
+	}
+	if dur := e02Short.SelectionState.WaitUntil.Sub(now); dur != 2*time.Hour {
+		t.Fatalf("expected E02 wait duration tightened to 2h, got %v", dur)
+	}
+
+	// 5. Edit subscription: set episode_wait_hours = 0 -> waiting unit immediately resets to wanted.
+	zeroPol := *updatedTV.SmartPolicy
+	zeroPol.EpisodeWaitHours = 0
+	unlockedTV, err := svc.UpdateSubscription(tvSub.ID, UpdateSubscriptionRequest{
+		SmartPolicy: &zeroPol,
+	})
+	if err != nil {
+		t.Fatalf("UpdateSubscription zero wait: %v", err)
+	}
+	if unlockedTV.SmartPolicy == nil || unlockedTV.SmartPolicy.EpisodeWaitHours != 0 {
+		t.Fatalf("expected EpisodeWaitHours=0 persisted, got %+v", unlockedTV.SmartPolicy)
+	}
+	if unlockedTV.WantedItems[1].Status != database.WantedStatusWanted {
+		t.Fatalf("expected E02 reset to wanted when wait_hours=0, got %q", unlockedTV.WantedItems[1].Status)
+	}
+
+	// 6. Verify old movie (>30d) dispatches immediately while fresh movie (<30d) waits 12h.
+	oldMovie, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind:            "movie",
+		TMDBID:          6602,
+		SelectionMode:   "smart",
+		TargetStorageID: "115-main",
+		DeliveryOrder:   []string{"cloud_share"},
+	})
+	if err != nil {
+		t.Fatalf("create old movie sub: %v", err)
+	}
+	freshMovie, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind:            "movie",
+		TMDBID:          6603,
+		SelectionMode:   "smart",
+		TargetStorageID: "115-main",
+		DeliveryOrder:   []string{"cloud_share"},
+	})
+	if err != nil {
+		t.Fatalf("create fresh movie sub: %v", err)
+	}
+	sumMov, err := svc.IngestSourceItems(context.Background(), "src-mov", []vfsplugin.SourceItem{
+		{
+			ExternalID:  "old-mov-1080",
+			SourceKind:  "cloud_share",
+			Provider:    "115",
+			Title:       "Old.Classic.2020.1080p.WEB-DL.H264-GRP",
+			DownloadURL: "https://115cdn.com/s/old-mov",
+			TMDBID:      6602,
+		},
+		{
+			ExternalID:  "fresh-mov-1080",
+			SourceKind:  "cloud_share",
+			Provider:    "115",
+			Title:       "Fresh.Movie.2026.1080p.WEB-DL.H264-GRP",
+			DownloadURL: "https://115cdn.com/s/fresh-mov",
+			TMDBID:      6603,
+		},
+	}, true)
+	if err != nil {
+		t.Fatalf("ingest movies: %v", err)
+	}
+	if sumMov.Dispatched != 1 {
+		t.Fatalf("expected only old movie dispatched immediately, got %d", sumMov.Dispatched)
+	}
+	detOld, _ := svc.GetSubscriptionDetail(oldMovie.ID)
+	if detOld.WantedItems[0].Status == database.WantedStatusWaiting {
+		t.Fatalf("old movie should not wait, got status=%q", detOld.WantedItems[0].Status)
+	}
+	detFresh, _ := svc.GetSubscriptionDetail(freshMovie.ID)
+	if detFresh.WantedItems[0].Status != database.WantedStatusWaiting || detFresh.WantedItems[0].SelectionState == nil || detFresh.WantedItems[0].SelectionState.WaitUntil == nil {
+		t.Fatalf("fresh movie should enter waiting, got %+v", detFresh.WantedItems[0])
+	}
+	if dur := detFresh.WantedItems[0].SelectionState.WaitUntil.Sub(now); dur != 12*time.Hour {
+		t.Fatalf("expected fresh movie wait duration 12h, got %v", dur)
+	}
+
+	// 7. UpdateSmartMemory accepts 0 wait hours without resetting to legacy 24/48.
+	mem.Defaults.EpisodeWaitHours = 0
+	mem.Defaults.MovieWaitHours = 0
+	savedMem, err := svc.UpdateSmartMemory(*mem)
+	if err != nil {
+		t.Fatalf("UpdateSmartMemory zero: %v", err)
+	}
+	if savedMem.Defaults.EpisodeWaitHours != 0 || savedMem.Defaults.MovieWaitHours != 0 {
+		t.Fatalf("expected 0 wait hours persisted in smart memory, got ep=%d movie=%d", savedMem.Defaults.EpisodeWaitHours, savedMem.Defaults.MovieWaitHours)
+	}
+}

@@ -239,10 +239,12 @@ export type SubscriptionDetail = SubscriptionSummary & {
   origin_countries?: string[]
   genre_ids?: number[]
   seasons: number[]
+  available_seasons?: PrepareSeasonSummary[]
   episode_floors?: Record<string, number>
   smart_policy?: SmartPolicy
   pinned_shares?: PinnedShare[]
   source_ids?: string[]
+  downloader_id?: string
   wanted_items: WantedItemView[]
 }
 

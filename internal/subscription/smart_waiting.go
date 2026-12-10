@@ -12,10 +12,33 @@ import (
 )
 
 const (
-	defaultImportLeadTime = 10 * time.Minute
-	minImportLeadTime     = 2 * time.Minute
-	maxImportLeadTime     = 60 * time.Minute
+	defaultImportLeadTime     = 10 * time.Minute
+	minImportLeadTime         = 2 * time.Minute
+	maxImportLeadTime         = 60 * time.Minute
+	episodeBackfillSkipWindow = 7 * 24 * time.Hour
+	movieBackfillSkipWindow   = 30 * 24 * time.Hour
+	defaultEpisodeRawWaitHrs  = 4
+	defaultMovieRawWaitHrs    = 12
 )
+
+// isBackfillRelease reports whether an episode/movie aired long enough ago that
+// waiting for a higher-quality release to appear in the next few hours is pointless.
+func isBackfillRelease(kind, airDate string, now time.Time) bool {
+	airDate = strings.TrimSpace(airDate)
+	if airDate == "" {
+		return false
+	}
+	aired, err := time.Parse("2006-01-02", airDate)
+	if err != nil {
+		return false
+	}
+	airedEnd := aired.UTC().Add(24 * time.Hour)
+	threshold := episodeBackfillSkipWindow
+	if kind == "movie" {
+		threshold = movieBackfillSkipWindow
+	}
+	return now.UTC().Sub(airedEnd) > threshold
+}
 
 func decodeSelectionState(raw string) *WantedSelectionState {
 	raw = strings.TrimSpace(raw)
@@ -187,7 +210,11 @@ func evaluateSmartWaitDecision(
 			waitHrs = policy.MovieWaitHours
 		}
 		if waitHrs <= 0 {
-			waitHrs = 24
+			if kind == "movie" {
+				waitHrs = defaultMovieRawWaitHrs
+			} else {
+				waitHrs = defaultEpisodeRawWaitHrs
+			}
 		}
 		deadline := anchor.Add(time.Duration(waitHrs) * time.Hour)
 		expImport := deadline.Add(importLead)
@@ -217,6 +244,12 @@ func evaluateSmartWaitDecision(
 	// Same-season release group lock matched -> dispatch immediately to stay consistent.
 	bestKey := matcher.SeriesKey(bestWatchable.parsed)
 	if lockedSeries != "" && bestKey != "" && bestKey == lockedSeries {
+		return smartWaitDecision{Action: "dispatch"}
+	}
+
+	// Already-aired backfill media (>7d for TV episodes, >30d for movies): skip quality wait
+	// and grab the best available watchable release immediately (painless upgrade handles later 4K).
+	if isBackfillRelease(kind, unit.AirDate, now) {
 		return smartWaitDecision{Action: "dispatch"}
 	}
 

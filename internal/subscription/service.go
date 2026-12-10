@@ -163,11 +163,11 @@ func (s *Service) UpdateSmartMemory(view SmartMemoryView) (*SmartMemoryView, err
 	if view.Defaults.TargetSource == "" {
 		view.Defaults.TargetSource = "web-dl"
 	}
-	if view.Defaults.MovieWaitHours <= 0 {
-		view.Defaults.MovieWaitHours = 48
+	if view.Defaults.MovieWaitHours < 0 {
+		view.Defaults.MovieWaitHours = 0
 	}
-	if view.Defaults.EpisodeWaitHours <= 0 {
-		view.Defaults.EpisodeWaitHours = 24
+	if view.Defaults.EpisodeWaitHours < 0 {
+		view.Defaults.EpisodeWaitHours = 0
 	}
 	updated, err := s.store.Subscriptions.UpdateSmartMemory(
 		s.store.DB,
@@ -271,38 +271,7 @@ func (s *Service) PrepareSubscription(ctx context.Context, kind string, tmdbID i
 	}
 	matchedRule, _ := s.matchRuleSetForMedia(media)
 
-	embyBySeason := map[int]int{}
-	embyTotal := 0
-	if media.Kind == "tv" && s.store.EmbyShadowEpisodes != nil {
-		if eps, err := s.store.EmbyShadowEpisodes.ListEpisodes(s.store.DB, media.TMDBID, 0); err == nil {
-			for _, ep := range eps {
-				embyBySeason[ep.SeasonNumber]++
-				embyTotal++
-			}
-		}
-	}
-
-	todayStr := s.now().Format("2006-01-02")
-	seasonSummaries := make([]PrepareSeasonSummary, 0, len(seasons))
-	for _, sc := range seasons {
-		if sc.SeasonNumber <= 0 {
-			continue
-		}
-		aired := 0
-		for _, ep := range parseSeasonEpisodes(sc.EpisodesJSON) {
-			if ep.AirDate != "" && ep.AirDate <= todayStr {
-				aired++
-			}
-		}
-		seasonSummaries = append(seasonSummaries, PrepareSeasonSummary{
-			SeasonNumber: sc.SeasonNumber,
-			Name:         sc.Name,
-			AirDate:      sc.AirDate,
-			EpisodeCount: sc.EpisodeCount,
-			AiredCount:   aired,
-			EmbyOwned:    embyBySeason[sc.SeasonNumber],
-		})
-	}
+	seasonSummaries, embyTotal := s.buildSeasonSummaries(media, seasons)
 
 	policy := deriveSmartPolicyForMedia(media, mem)
 	explain := buildSmartExplanation(media, policy)
@@ -376,11 +345,9 @@ func (s *Service) CreateSubscription(ctx context.Context, req CreateSubscription
 		mem, _ := s.GetSmartMemory()
 		pol := deriveSmartPolicyForMedia(media, mem)
 		if req.SmartPolicy != nil {
-			pol = *req.SmartPolicy
-			if len(pol.WatchableLanguages) == 0 && mem != nil {
-				pol.WatchableLanguages = append([]string{}, mem.WatchableLanguages...)
-			}
+			pol = normalizeSmartPolicy(*req.SmartPolicy, mem)
 		}
+		pol.AllowUpgrade = req.UpgradeEnabled
 		smartPolicyJSON = mustMarshalJSON(pol, "{}")
 	}
 
@@ -476,6 +443,16 @@ func (s *Service) UpdateSubscription(id uint, req UpdateSubscriptionRequest) (*S
 		return nil, err
 	}
 
+	prevMode := sub.SelectionMode
+	prevSmartJSON := sub.SmartPolicyJSON
+	var prevRuleID uint
+	if sub.RuleSetID != nil {
+		prevRuleID = *sub.RuleSetID
+	}
+
+	if req.UpgradeEnabled != nil {
+		sub.UpgradeEnabled = *req.UpgradeEnabled
+	}
 	if req.SelectionMode != nil {
 		m := strings.ToLower(strings.TrimSpace(*req.SelectionMode))
 		if m == database.SelectionModeSmart || m == database.SelectionModeRule {
@@ -485,15 +462,35 @@ func (s *Service) UpdateSubscription(id uint, req UpdateSubscriptionRequest) (*S
 	if sub.SelectionMode == database.SelectionModeRule {
 		if req.RuleSetID != nil {
 			sub.RuleSetID = req.RuleSetID
+		} else if sub.RuleSetID == nil {
+			if matched, _ := s.matchRuleSetForMedia(media); matched != nil {
+				id := matched.ID
+				sub.RuleSetID = &id
+			}
 		}
 		sub.SmartPolicyJSON = ""
 	} else {
 		sub.RuleSetID = nil
 		if req.SmartPolicy != nil {
-			sub.SmartPolicyJSON = mustMarshalJSON(req.SmartPolicy, "{}")
+			mem, _ := s.GetSmartMemory()
+			pol := normalizeSmartPolicy(*req.SmartPolicy, mem)
+			if req.UpgradeEnabled != nil {
+				pol.AllowUpgrade = *req.UpgradeEnabled
+			} else {
+				sub.UpgradeEnabled = pol.AllowUpgrade
+			}
+			sub.SmartPolicyJSON = mustMarshalJSON(pol, "{}")
 		} else if sub.SmartPolicyJSON == "" {
 			mem, _ := s.GetSmartMemory()
-			sub.SmartPolicyJSON = mustMarshalJSON(deriveSmartPolicyForMedia(media, mem), "{}")
+			pol := deriveSmartPolicyForMedia(media, mem)
+			pol.AllowUpgrade = sub.UpgradeEnabled
+			sub.SmartPolicyJSON = mustMarshalJSON(pol, "{}")
+		} else if req.UpgradeEnabled != nil {
+			var pol matcher.SmartPolicy
+			if err := json.Unmarshal([]byte(sub.SmartPolicyJSON), &pol); err == nil {
+				pol.AllowUpgrade = *req.UpgradeEnabled
+				sub.SmartPolicyJSON = mustMarshalJSON(pol, "{}")
+			}
 		}
 	}
 	if req.HasSeasons {
@@ -520,9 +517,6 @@ func (s *Service) UpdateSubscription(id uint, req UpdateSubscriptionRequest) (*S
 	if len(req.DeliveryOrder) > 0 {
 		sub.DeliveryOrderJSON = mustMarshalJSON(req.DeliveryOrder, "[]")
 	}
-	if req.UpgradeEnabled != nil {
-		sub.UpgradeEnabled = *req.UpgradeEnabled
-	}
 	if req.HasPinnedShares {
 		sub.PinnedSharesJSON = mustMarshalJSON(req.PinnedShares, "[]")
 	}
@@ -536,6 +530,15 @@ func (s *Service) UpdateSubscription(id uint, req UpdateSubscriptionRequest) (*S
 	if err := s.store.Subscriptions.SaveSubscription(s.store.DB, sub); err != nil {
 		return nil, err
 	}
+
+	var nextRuleID uint
+	if sub.RuleSetID != nil {
+		nextRuleID = *sub.RuleSetID
+	}
+	if sub.SelectionMode != prevMode || sub.SmartPolicyJSON != prevSmartJSON || nextRuleID != prevRuleID {
+		s.refreshWaitingUnitsOnPolicyChange(sub, media, prevMode, prevSmartJSON)
+	}
+
 	if _, err := s.ReconcileSubscription(sub, media, seasons); err != nil {
 		return nil, err
 	}
@@ -701,6 +704,14 @@ func (s *Service) GetSubscriptionDetail(id uint) (*SubscriptionDetail, error) {
 			smartPol = &p
 		}
 	}
+	if smartPol == nil && sub.SelectionMode == database.SelectionModeSmart {
+		mem, _ := s.GetSmartMemory()
+		p := deriveSmartPolicyForMedia(media, mem)
+		p.AllowUpgrade = sub.UpgradeEnabled
+		smartPol = &p
+	}
+
+	availableSeasons, _ := s.buildSeasonSummaries(media, seasons)
 
 	return &SubscriptionDetail{
 		SubscriptionSummary: buildSubscriptionSummary(*sub, *media, seasons, inScopeWanted, ruleNames),
@@ -708,6 +719,7 @@ func (s *Service) GetSubscriptionDetail(id uint) (*SubscriptionDetail, error) {
 		OriginCountries:     unmarshalStringSlice(media.OriginCountriesJSON),
 		GenreIDs:            unmarshalIntSlice(media.GenreIDsJSON),
 		Seasons:             unmarshalIntSlice(sub.SeasonsJSON),
+		AvailableSeasons:    availableSeasons,
 		EpisodeCaps:         unmarshalEpisodeCaps(sub.EpisodeCapsJSON),
 		EpisodeFloors:       unmarshalEpisodeFloors(sub.EpisodeFloorsJSON),
 		SmartPolicy:         smartPol,
@@ -1027,6 +1039,168 @@ func deriveSmartPolicyForMedia(media *database.MediaItem, mem *SmartMemoryView) 
 	return pol
 }
 
+func (s *Service) buildSeasonSummaries(media *database.MediaItem, seasons []database.MediaSeason) ([]PrepareSeasonSummary, int) {
+	embyBySeason := map[int]int{}
+	embyTotal := 0
+	if media.Kind == "tv" && s.store.EmbyShadowEpisodes != nil {
+		if eps, err := s.store.EmbyShadowEpisodes.ListEpisodes(s.store.DB, media.TMDBID, 0); err == nil {
+			for _, ep := range eps {
+				embyBySeason[ep.SeasonNumber]++
+				embyTotal++
+			}
+		}
+	}
+
+	todayStr := s.now().Format("2006-01-02")
+	seasonSummaries := make([]PrepareSeasonSummary, 0, len(seasons))
+	for _, sc := range seasons {
+		if sc.SeasonNumber <= 0 {
+			continue
+		}
+		aired := 0
+		for _, ep := range parseSeasonEpisodes(sc.EpisodesJSON) {
+			if ep.AirDate != "" && ep.AirDate <= todayStr {
+				aired++
+			}
+		}
+		seasonSummaries = append(seasonSummaries, PrepareSeasonSummary{
+			SeasonNumber: sc.SeasonNumber,
+			Name:         sc.Name,
+			AirDate:      sc.AirDate,
+			EpisodeCount: sc.EpisodeCount,
+			AiredCount:   aired,
+			EmbyOwned:    embyBySeason[sc.SeasonNumber],
+		})
+	}
+	return seasonSummaries, embyTotal
+}
+
+func normalizeSmartPolicy(pol matcher.SmartPolicy, mem *SmartMemoryView) matcher.SmartPolicy {
+	if strings.TrimSpace(pol.TargetResolution) == "" {
+		pol.TargetResolution = "2160p"
+	}
+	if strings.TrimSpace(pol.TargetSource) == "" {
+		pol.TargetSource = "web-dl"
+	}
+	if pol.MovieWaitHours < 0 {
+		pol.MovieWaitHours = 0
+	}
+	if pol.EpisodeWaitHours < 0 {
+		pol.EpisodeWaitHours = 0
+	}
+	if len(pol.WatchableLanguages) == 0 {
+		if mem != nil && len(mem.WatchableLanguages) > 0 {
+			pol.WatchableLanguages = append([]string{}, mem.WatchableLanguages...)
+		} else {
+			pol.WatchableLanguages = []string{"zh"}
+		}
+	}
+	return pol
+}
+
+func smartPolicyCriteriaChanged(prev, next matcher.SmartPolicy) bool {
+	if !strings.EqualFold(prev.TargetResolution, next.TargetResolution) ||
+		!strings.EqualFold(prev.TargetSource, next.TargetSource) ||
+		prev.StrictResolution != next.StrictResolution ||
+		prev.ExcludeDVP5 != next.ExcludeDVP5 {
+		return true
+	}
+	if len(prev.WatchableLanguages) != len(next.WatchableLanguages) {
+		return true
+	}
+	for i := range prev.WatchableLanguages {
+		if !strings.EqualFold(strings.TrimSpace(prev.WatchableLanguages[i]), strings.TrimSpace(next.WatchableLanguages[i])) {
+			return true
+		}
+	}
+	return false
+}
+
+// refreshWaitingUnitsOnPolicyChange recalculates or resets waiting/awaiting_subtitles units
+// immediately when the user edits a subscription's selection mode or smart policy.
+func (s *Service) refreshWaitingUnitsOnPolicyChange(sub *database.Subscription, media *database.MediaItem, prevMode, prevSmartJSON string) {
+	wanted, err := s.store.Subscriptions.ListWantedBySubscription(s.store.DB, sub.ID, false)
+	if err != nil || len(wanted) == 0 {
+		return
+	}
+	now := s.now()
+	importLead := estimateImportLeadTime(wanted)
+
+	var prevPol, nextPol matcher.SmartPolicy
+	if prevSmartJSON != "" {
+		_ = json.Unmarshal([]byte(prevSmartJSON), &prevPol)
+	}
+	if sub.SmartPolicyJSON != "" {
+		_ = json.Unmarshal([]byte(sub.SmartPolicyJSON), &nextPol)
+	}
+
+	fullReset := sub.SelectionMode != database.SelectionModeSmart ||
+		prevMode != database.SelectionModeSmart ||
+		smartPolicyCriteriaChanged(prevPol, nextPol)
+
+	waitHrs := nextPol.EpisodeWaitHours
+	if media.Kind == "movie" {
+		waitHrs = nextPol.MovieWaitHours
+	}
+
+	for _, w := range wanted {
+		if w.Status != database.WantedStatusWaiting && w.Status != database.WantedStatusAwaitingSubtitles {
+			continue
+		}
+		if fullReset || (w.Status == database.WantedStatusWaiting && (waitHrs <= 0 || isBackfillRelease(media.Kind, w.AirDate, now))) {
+			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(map[string]any{
+				"status":               database.WantedStatusWanted,
+				"selection_state_json": "",
+				"next_search_at":       &now,
+				"updated_at":           now,
+			}).Error
+			continue
+		}
+		if w.Status != database.WantedStatusWaiting {
+			continue
+		}
+		sel := decodeSelectionState(w.SelectionStateJSON)
+		if sel == nil || sel.AnchorAt == nil || sel.AnchorAt.IsZero() {
+			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(map[string]any{
+				"status":               database.WantedStatusWanted,
+				"selection_state_json": "",
+				"next_search_at":       &now,
+				"updated_at":           now,
+			}).Error
+			continue
+		}
+		deadline := sel.AnchorAt.UTC().Add(time.Duration(waitHrs) * time.Hour)
+		if sel.Prediction != nil && !sel.Prediction.End.IsZero() && sel.Prediction.End.Before(deadline) {
+			deadline = sel.Prediction.End.UTC()
+		}
+		if !now.Before(deadline) {
+			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(map[string]any{
+				"status":               database.WantedStatusWanted,
+				"selection_state_json": "",
+				"next_search_at":       &now,
+				"updated_at":           now,
+			}).Error
+			continue
+		}
+		expImport := deadline.Add(importLead)
+		sel.WaitUntil = &deadline
+		sel.ExpectedImportAt = &expImport
+		if sel.Prediction == nil {
+			sel.Reason = fmt.Sprintf("当前最优可看源为 %s，等待目标 %s %s（默认预算至 %s）",
+				sel.BestCandidateQuality, nextPol.TargetResolution, strings.ToUpper(nextPol.TargetSource), deadline.Local().Format("01-02 15:04"))
+		}
+		nextCheck := now.Add(30 * time.Minute)
+		if deadline.Before(nextCheck) {
+			nextCheck = deadline
+		}
+		_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(map[string]any{
+			"selection_state_json": encodeSelectionState(sel),
+			"next_search_at":       &nextCheck,
+			"updated_at":           now,
+		}).Error
+	}
+}
+
 func buildSmartExplanation(media *database.MediaItem, pol matcher.SmartPolicy) string {
 	waitHours := pol.EpisodeWaitHours
 	if media.Kind == "movie" {
@@ -1036,7 +1210,10 @@ func buildSmartExplanation(media *database.MediaItem, pol matcher.SmartPolicy) s
 	if media.OriginalLanguage != "" && !matcher.Watchable(matcher.MediaIdentity{OriginalLanguage: media.OriginalLanguage}, matcher.ParsedCandidate{}, pol.WatchableLanguages) {
 		langNote = fmt.Sprintf("外语片（%s），自动开启防生肉保护，必须等待 %s 字幕/配音", strings.ToUpper(media.OriginalLanguage), strings.Join(pol.WatchableLanguages, "/"))
 	}
-	return fmt.Sprintf("%s；目标偏好 %s %s，未达目标前最多观察等待 %d 小时。", langNote, pol.TargetResolution, strings.ToUpper(pol.TargetSource), waitHours)
+	if waitHours <= 0 {
+		return fmt.Sprintf("%s；目标偏好 %s %s，已关闭等待预算（发现可看源立即入云，后续按洗版策略自动升级）。", langNote, pol.TargetResolution, strings.ToUpper(pol.TargetSource))
+	}
+	return fmt.Sprintf("%s；目标偏好 %s %s，新片未达目标前最多等待 %d 小时（已播老片直接入云）。", langNote, pol.TargetResolution, strings.ToUpper(pol.TargetSource), waitHours)
 }
 
 func buildSubscriptionSummary(

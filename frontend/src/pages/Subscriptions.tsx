@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   ArrowUpCircle,
   Brain,
   CheckCircle2,
@@ -10,6 +12,7 @@ import {
   FlaskConical,
   Link2,
   Pause,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -41,14 +44,41 @@ import type {
   DiscoverCard,
   HealthReport,
   PinnedShare,
+  PrepareSeasonSummary,
   PrepareSubscriptionResult,
   RuleSetView,
   SmartMemoryView,
+  SmartPolicy,
   StorageOption,
   SubscriptionActivity,
   SubscriptionDetail,
   SubscriptionSummary,
 } from "./subscriptions/types"
+
+const DEFAULT_DELIVERY_ORDER = [
+  "pinned_share",
+  "cloud_share",
+  "hexpool_rapid",
+  "cloud_offline",
+  "pt_upload",
+]
+
+const DEFAULT_SMART_POLICY: SmartPolicy = {
+  target_resolution: "2160p",
+  target_source: "web-dl",
+  strict_resolution: false,
+  allow_upgrade: true,
+  watchable_languages: ["zh"],
+  movie_wait_hours: 12,
+  episode_wait_hours: 4,
+  exclude_dv_p5: true,
+}
+
+function parseWaitHoursInput(raw: string): number {
+  if (raw.trim() === "") return 0
+  const n = Math.floor(Number(raw))
+  return Number.isFinite(n) && n >= 0 ? n : 0
+}
 
 const DELIVERY_LABELS: Record<string, string> = {
   pinned_share: "L1 分享追更",
@@ -151,6 +181,21 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
   const [detailLoading, setDetailLoading] = useState(false)
   const [detail, setDetail] = useState<SubscriptionDetail | null>(null)
   const [activities, setActivities] = useState<SubscriptionActivity[]>([])
+
+  // Edit Subscription dialog
+  const [editOpen, setEditOpen] = useState(false)
+  const [editLoading, setEditLoading] = useState(false)
+  const [editSubmitting, setEditSubmitting] = useState(false)
+  const [editTarget, setEditTarget] = useState<SubscriptionDetail | null>(null)
+  const [editMode, setEditMode] = useState<"smart" | "rule">("smart")
+  const [editRuleId, setEditRuleId] = useState<number>(0)
+  const [editSmartPolicy, setEditSmartPolicy] = useState<SmartPolicy>(DEFAULT_SMART_POLICY)
+  const [editLangInput, setEditLangInput] = useState("zh")
+  const [editSeasons, setEditSeasons] = useState<number[]>([])
+  const [editFollowFuture, setEditFollowFuture] = useState(true)
+  const [editUpgrade, setEditUpgrade] = useState(true)
+  const [editStorageId, setEditStorageId] = useState("")
+  const [editDeliveryOrder, setEditDeliveryOrder] = useState<string[]>(DEFAULT_DELIVERY_ORDER)
 
   // Smart Memory dialog
   const [memoryOpen, setMemoryOpen] = useState(false)
@@ -331,6 +376,144 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
       setDetailLoading(false)
     }
   }
+
+  const hydrateEditForm = useCallback((sub: SubscriptionDetail) => {
+    setEditTarget(sub)
+    setEditMode(sub.selection_mode === "rule" ? "rule" : "smart")
+    setEditRuleId(sub.rule_set_id || (rules[0]?.id ?? 0))
+    const basePol: SmartPolicy = {
+      ...DEFAULT_SMART_POLICY,
+      ...(memory?.defaults || {}),
+      ...(sub.smart_policy || {}),
+      allow_upgrade: sub.upgrade_enabled,
+    }
+    setEditSmartPolicy(basePol)
+    const langs = basePol.watchable_languages && basePol.watchable_languages.length > 0
+      ? basePol.watchable_languages
+      : ["zh"]
+    setEditLangInput(langs.join(","))
+    setEditSeasons(Array.isArray(sub.seasons) ? [...sub.seasons].sort((a, b) => a - b) : [])
+    setEditFollowFuture(Boolean(sub.follow_future))
+    setEditUpgrade(Boolean(sub.upgrade_enabled))
+    setEditStorageId(sub.target_storage_id || "")
+    const order = Array.isArray(sub.delivery_order) && sub.delivery_order.length > 0
+      ? [...sub.delivery_order]
+      : [...DEFAULT_DELIVERY_ORDER]
+    setEditDeliveryOrder(order)
+  }, [memory, rules])
+
+  const openEditSubscription = async (subOrId: SubscriptionDetail | number) => {
+    setEditOpen(true)
+    if (typeof subOrId !== "number") {
+      setEditLoading(false)
+      hydrateEditForm(subOrId)
+      return
+    }
+    setEditLoading(true)
+    setEditTarget(null)
+    try {
+      const res = await apiFetch(`/api/subscriptions/${subOrId}`)
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "加载订阅配置失败")
+      if (!data.subscription) throw new Error("订阅不存在")
+      hydrateEditForm(data.subscription as SubscriptionDetail)
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+      setEditOpen(false)
+    } finally {
+      setEditLoading(false)
+    }
+  }
+
+  const moveEditDeliveryStep = (index: number, delta: -1 | 1) => {
+    setEditDeliveryOrder(prev => {
+      const nextIdx = index + delta
+      if (nextIdx < 0 || nextIdx >= prev.length) return prev
+      const copy = [...prev]
+      const [item] = copy.splice(index, 1)
+      copy.splice(nextIdx, 0, item)
+      return copy
+    })
+  }
+
+  const submitEditSubscription = async () => {
+    if (!editTarget) return
+    setEditSubmitting(true)
+    try {
+      const langs = editLangInput.split(",").map(s => s.trim()).filter(Boolean)
+      const payload: Record<string, unknown> = {
+        selection_mode: editMode,
+        target_storage_id: editStorageId,
+        delivery_order: editDeliveryOrder,
+        upgrade_enabled: editUpgrade,
+      }
+      if (editMode === "rule") {
+        if (editRuleId > 0) {
+          payload.rule_set_id = editRuleId
+        }
+      } else {
+        payload.smart_policy = {
+          ...editSmartPolicy,
+          allow_upgrade: editUpgrade,
+          watchable_languages: langs.length > 0 ? langs : ["zh"],
+        }
+      }
+      if (editTarget.kind === "tv") {
+        payload.seasons = editSeasons
+        payload.follow_future = editFollowFuture
+      }
+
+      const res = await apiFetch(`/api/subscriptions/${editTarget.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "更新订阅失败")
+      notify("success", `已更新订阅《${editTarget.title}》配置并重新对账`)
+      setEditOpen(false)
+      if (detail?.id === editTarget.id && data.subscription) {
+        setDetail(data.subscription)
+        const actRes = await apiFetch(`/api/subscriptions/${editTarget.id}/activities?limit=30`)
+        if (actRes.ok) {
+          const a = await actRes.json()
+          setActivities(Array.isArray(a.activities) ? a.activities : [])
+        }
+      }
+      await loadBase()
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    } finally {
+      setEditSubmitting(false)
+    }
+  }
+
+  const editAvailableSeasons = useMemo<PrepareSeasonSummary[]>(() => {
+    if (!editTarget || editTarget.kind !== "tv") return []
+    if (editTarget.available_seasons && editTarget.available_seasons.length > 0) {
+      return editTarget.available_seasons
+    }
+    const seasonSet = new Map<number, PrepareSeasonSummary>()
+    for (const sn of editTarget.seasons || []) {
+      if (sn > 0) {
+        seasonSet.set(sn, { season_number: sn, name: `第 ${sn} 季`, episode_count: 0, aired_count: 0, emby_owned: 0 })
+      }
+    }
+    for (const w of editTarget.wanted_items || []) {
+      if (w.season_number <= 0) continue
+      const existing = seasonSet.get(w.season_number) || {
+        season_number: w.season_number,
+        name: `第 ${w.season_number} 季`,
+        episode_count: 0,
+        aired_count: 0,
+        emby_owned: 0,
+      }
+      existing.episode_count += 1
+      if (w.emby_synced) existing.emby_owned += 1
+      seasonSet.set(w.season_number, existing)
+    }
+    return Array.from(seasonSet.values()).sort((a, b) => a.season_number - b.season_number)
+  }, [editTarget])
 
   const togglePause = async (sub: SubscriptionSummary) => {
     const action = sub.status === "paused" ? "resume" : "pause"
@@ -941,13 +1124,29 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
                         <div className="flex items-center justify-between text-[11px] text-muted-foreground">
                           <span>缺口 {sub.missing_units} · 等待 {sub.waiting_units}</span>
                           <div className="flex items-center gap-1" onClick={e => e.stopPropagation()}>
-                            <Button variant="ghost" size="icon-sm" className="h-7.5 w-7.5 sm:h-6 sm:w-6" onClick={() => void togglePause(sub)}>
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              className="h-7.5 w-7.5 sm:h-6 sm:w-6"
+                              title="编辑订阅"
+                              onClick={() => void openEditSubscription(sub.id)}
+                            >
+                              <Pencil className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              className="h-7.5 w-7.5 sm:h-6 sm:w-6"
+                              title={sub.status === "paused" ? "恢复订阅" : "暂停订阅"}
+                              onClick={() => void togglePause(sub)}
+                            >
                               {sub.status === "paused" ? <Play className="h-3.5 w-3.5 sm:h-3 sm:w-3" /> : <Pause className="h-3.5 w-3.5 sm:h-3 sm:w-3" />}
                             </Button>
                             <Button
                               variant="ghost"
                               size="icon-sm"
                               className="h-7.5 w-7.5 sm:h-6 sm:w-6 text-rose-500 hover:text-rose-600"
+                              title="删除订阅"
                               onClick={() => void handleDeleteSub(sub.id)}
                             >
                               <Trash2 className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
@@ -1158,6 +1357,10 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
                   <Zap className="mr-1 h-3.5 w-3.5" />
                   {searchingSub ? "搜源中..." : "立即搜源"}
                 </Button>
+                <Button size="sm" variant="outline" onClick={() => void openEditSubscription(detail)}>
+                  <Pencil className="mr-1 h-3.5 w-3.5" />
+                  编辑订阅
+                </Button>
                 <Button size="sm" variant="outline" onClick={() => void togglePause(detail)}>
                   {detail.status === "paused" ? "恢复订阅" : "暂停订阅"}
                 </Button>
@@ -1165,6 +1368,43 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
                   删除
                 </Button>
               </div>
+            </div>
+
+            {/* Current Policy Summary Strip */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/25 px-3 py-2 text-[11px] text-muted-foreground">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                {detail.selection_mode === "smart" && detail.smart_policy ? (
+                  <>
+                    <span>
+                      目标画质：<strong className="font-medium text-foreground">{detail.smart_policy.target_resolution} {detail.smart_policy.target_source.toUpperCase()}</strong>
+                      {detail.smart_policy.strict_resolution ? "（严格）" : ""}
+                    </span>
+                    <span>
+                      等待预算：
+                      <strong className="font-medium text-foreground">
+                        {(detail.kind === "movie" ? detail.smart_policy.movie_wait_hours : detail.smart_policy.episode_wait_hours) > 0
+                          ? `${detail.kind === "movie" ? detail.smart_policy.movie_wait_hours : detail.smart_policy.episode_wait_hours}h（老片免等）`
+                          : "不等待"}
+                      </strong>
+                    </span>
+                    <span>
+                      语言：<strong className="font-medium text-foreground">{(detail.smart_policy.watchable_languages || ["zh"]).join("/")}</strong>
+                    </span>
+                  </>
+                ) : (
+                  <span>
+                    规则组：<strong className="font-medium text-foreground">{detail.rule_set_name || "默认规则组"}</strong>
+                  </span>
+                )}
+                {detail.kind === "tv" && detail.seasons.length > 0 && (
+                  <span>
+                    追踪季：<strong className="font-medium text-foreground">{detail.seasons.map(s => `S${String(s).padStart(2, "0")}`).join(", ")}</strong>
+                  </span>
+                )}
+              </div>
+              <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={() => void openEditSubscription(detail)}>
+                修改策略
+              </Button>
             </div>
 
             {/* L1 Pinned Share Incremental Watch */}
@@ -1445,24 +1685,27 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
                   </select>
                 </div>
                 <div className="space-y-1">
-                  <Label className="text-xs">电影等待预算（小时）</Label>
+                  <Label className="text-xs">电影等待预算（小时，0 = 不等待）</Label>
                   <Input
                     type="number"
-                    min={1}
+                    min={0}
                     value={memory.defaults.movie_wait_hours}
-                    onChange={e => setMemory({ ...memory, defaults: { ...memory.defaults, movie_wait_hours: Number(e.target.value) || 48 } })}
+                    onChange={e => setMemory({ ...memory, defaults: { ...memory.defaults, movie_wait_hours: parseWaitHoursInput(e.target.value) } })}
                   />
                 </div>
                 <div className="space-y-1">
-                  <Label className="text-xs">剧集等待预算（小时）</Label>
+                  <Label className="text-xs">剧集等待预算（小时，0 = 不等待）</Label>
                   <Input
                     type="number"
-                    min={1}
+                    min={0}
                     value={memory.defaults.episode_wait_hours}
-                    onChange={e => setMemory({ ...memory, defaults: { ...memory.defaults, episode_wait_hours: Number(e.target.value) || 24 } })}
+                    onChange={e => setMemory({ ...memory, defaults: { ...memory.defaults, episode_wait_hours: parseWaitHoursInput(e.target.value) } })}
                   />
                 </div>
               </div>
+              <p className="text-[11px] text-muted-foreground">
+                默认剧集 4 小时、电影 12 小时；同剧有历史发布规律时会自动进一步缩短。已播出超 7 天的剧集或上映超 30 天的老片将跳过等待、直接抓最优可看源，后续由无痛洗版自动升级。
+              </p>
               <div className="flex flex-wrap gap-6 pt-1">
                 <label className="flex items-center gap-2">
                   <Switch
@@ -1563,6 +1806,257 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
               </Button>
             </div>
           </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Edit Subscription Dialog */}
+      <Dialog open={editOpen} onOpenChange={setEditOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{editTarget ? `编辑订阅：${editTarget.title}` : "加载订阅配置..."}</DialogTitle>
+            <DialogDescription>
+              修改选片模式、单条画质与等待预算、追踪季数、目标云盘或获取通道顺序，保存后即时重对账并刷新等待中工单
+            </DialogDescription>
+          </DialogHeader>
+
+          {editLoading || !editTarget ? (
+            <div className="py-8 text-center text-xs text-muted-foreground">正在加载订阅详情...</div>
+          ) : (
+            <div className="space-y-4 text-xs">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label className="text-xs">选片模式</Label>
+                  <select
+                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                    value={editMode}
+                    onChange={e => setEditMode(e.target.value as "smart" | "rule")}
+                  >
+                    <option value="smart">智能选择（防生肉 + 同季跟组 + 等待预算）</option>
+                    <option value="rule">适用范围规则组（进阶）</option>
+                  </select>
+                </div>
+
+                {editMode === "rule" ? (
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">规则组</Label>
+                    <select
+                      className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                      value={editRuleId}
+                      onChange={e => setEditRuleId(Number(e.target.value))}
+                    >
+                      {rules.map(r => (
+                        <option key={r.id} value={r.id}>
+                          {r.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">目标云盘实例</Label>
+                    <select
+                      className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                      value={editStorageId}
+                      onChange={e => setEditStorageId(e.target.value)}
+                    >
+                      <option value="">默认云盘</option>
+                      {storages.map(st => (
+                        <option key={st.id} value={st.id}>
+                          {st.name} ({st.type})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {editMode === "rule" && (
+                <div className="space-y-1.5">
+                  <Label className="text-xs">目标云盘实例</Label>
+                  <select
+                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                    value={editStorageId}
+                    onChange={e => setEditStorageId(e.target.value)}
+                  >
+                    <option value="">默认云盘</option>
+                    {storages.map(st => (
+                      <option key={st.id} value={st.id}>
+                        {st.name} ({st.type})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {editMode === "smart" && (
+                <div className="space-y-3 rounded-md border border-border/70 bg-muted/20 p-3">
+                  <div className="font-medium text-foreground">单条订阅智能策略</div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <Label className="text-xs">目标分辨率</Label>
+                      <select
+                        className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                        value={editSmartPolicy.target_resolution}
+                        onChange={e => setEditSmartPolicy(prev => ({ ...prev, target_resolution: e.target.value }))}
+                      >
+                        <option value="2160p">2160p (4K)</option>
+                        <option value="1080p">1080p</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs">目标片源</Label>
+                      <select
+                        className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                        value={editSmartPolicy.target_source}
+                        onChange={e => setEditSmartPolicy(prev => ({ ...prev, target_source: e.target.value }))}
+                      >
+                        <option value="web-dl">WEB-DL</option>
+                        <option value="blu-ray">Blu-Ray</option>
+                        <option value="remux">REMUX</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs">
+                        {editTarget.kind === "movie" ? "电影等待预算（小时，0 = 不等待）" : "剧集等待预算（小时，0 = 不等待）"}
+                      </Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        value={editTarget.kind === "movie" ? editSmartPolicy.movie_wait_hours : editSmartPolicy.episode_wait_hours}
+                        onChange={e => {
+                          const v = parseWaitHoursInput(e.target.value)
+                          setEditSmartPolicy(prev =>
+                            editTarget.kind === "movie"
+                              ? { ...prev, movie_wait_hours: v }
+                              : { ...prev, episode_wait_hours: v }
+                          )
+                        }}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs">看得懂的语言（逗号分隔，如 zh,en）</Label>
+                      <Input value={editLangInput} onChange={e => setEditLangInput(e.target.value)} />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-5 pt-0.5">
+                    <label className="flex items-center gap-2">
+                      <Switch
+                        checked={editSmartPolicy.exclude_dv_p5}
+                        onCheckedChange={v => setEditSmartPolicy(prev => ({ ...prev, exclude_dv_p5: v }))}
+                      />
+                      <span>排除 DV P5</span>
+                    </label>
+                    <label className="flex items-center gap-2">
+                      <Switch
+                        checked={editSmartPolicy.strict_resolution}
+                        onCheckedChange={v => setEditSmartPolicy(prev => ({ ...prev, strict_resolution: v }))}
+                      />
+                      <span>严格匹配目标分辨率</span>
+                    </label>
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    设为 0 表示抓到可看源立即入云不等待；已播出的老剧（超 7 天）和老片（超 30 天）会自动跳过等待。
+                  </p>
+                </div>
+              )}
+
+              {editTarget.kind === "tv" && editAvailableSeasons.length > 0 && (
+                <div className="space-y-2">
+                  <Label className="text-xs">追踪季数（修改后按 diff 增删范围，已入库集不会丢失）</Label>
+                  <div className="flex flex-wrap gap-2">
+                    {editAvailableSeasons.map(s => {
+                      const active = editSeasons.includes(s.season_number)
+                      return (
+                        <button
+                          key={s.season_number}
+                          type="button"
+                          onClick={() =>
+                            setEditSeasons(prev =>
+                              prev.includes(s.season_number)
+                                ? prev.filter(n => n !== s.season_number)
+                                : [...prev, s.season_number].sort((a, b) => a - b)
+                            )
+                          }
+                          className={`rounded-md border px-2.5 py-1.5 text-left text-xs transition-colors ${
+                            active
+                              ? "border-primary bg-primary/10 text-foreground"
+                              : "border-border bg-background text-muted-foreground"
+                          }`}
+                        >
+                          <div className="font-medium">
+                            S{String(s.season_number).padStart(2, "0")} · {s.name || `第 ${s.season_number} 季`}
+                          </div>
+                          <div className="text-[10px] text-muted-foreground">
+                            共 {s.episode_count} 集 · Emby 已有 {s.emby_owned} 集
+                          </div>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-6 pt-1">
+                {editTarget.kind === "tv" && (
+                  <label className="flex items-center gap-2">
+                    <Switch checked={editFollowFuture} onCheckedChange={setEditFollowFuture} />
+                    <span>持续追新季 / 未来播出集</span>
+                  </label>
+                )}
+                <label className="flex items-center gap-2">
+                  <Switch checked={editUpgrade} onCheckedChange={setEditUpgrade} />
+                  <span>允许无痛洗版（旧文件进延迟回收站）</span>
+                </label>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs">五级 Cloud-First 获取顺序（可调整优先级）</Label>
+                <div className="space-y-1">
+                  {editDeliveryOrder.map((step, idx) => (
+                    <div
+                      key={step}
+                      className="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-background/80 px-2.5 py-1.5"
+                    >
+                      <span className="font-medium text-foreground">
+                        {idx + 1}. {DELIVERY_LABELS[step] || step}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          className="h-6 w-6"
+                          disabled={idx === 0}
+                          onClick={() => moveEditDeliveryStep(idx, -1)}
+                          title="上移"
+                        >
+                          <ArrowUp className="h-3 w-3" />
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          className="h-6 w-6"
+                          disabled={idx === editDeliveryOrder.length - 1}
+                          onClick={() => moveEditDeliveryStep(idx, 1)}
+                          title="下移"
+                        >
+                          <ArrowDown className="h-3 w-3" />
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditOpen(false)}>取消</Button>
+            <Button onClick={() => void submitEditSubscription()} disabled={editLoading || !editTarget || editSubmitting}>
+              {editSubmitting ? "保存中..." : "保存修改"}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 
