@@ -522,6 +522,11 @@ func (c *Client) ResumeDownloaderTask(ctx context.Context, instanceID, infoHash 
 	return c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/resume"), DownloaderHashRequest{InfoHash: infoHash}, nil)
 }
 
+// RecheckDownloaderTask triggers a local hash recheck on a torrent task.
+func (c *Client) RecheckDownloaderTask(ctx context.Context, instanceID, infoHash string) error {
+	return c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/recheck"), DownloaderHashRequest{InfoHash: infoHash}, nil)
+}
+
 // MoveDownloaderTask moves a torrent task to a new save_path.
 func (c *Client) MoveDownloaderTask(ctx context.Context, instanceID, infoHash, savePath string) error {
 	return c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/move"), DownloaderMoveRequest{InfoHash: infoHash, SavePath: savePath}, nil)

@@ -214,6 +214,14 @@ func (d *serverDownloaderCatalog) Resume(ctx context.Context, downloaderID, info
 	return cli.Resume(ctx, infoHash)
 }
 
+func (d *serverDownloaderCatalog) Recheck(ctx context.Context, downloaderID, infoHash string) error {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return err
+	}
+	return cli.Recheck(ctx, infoHash)
+}
+
 func (d *serverDownloaderCatalog) SetLocation(ctx context.Context, downloaderID, infoHash, savePath string) error {
 	cli, err := d.acquireDownloader(downloaderID)
 	if err != nil {
@@ -926,7 +934,7 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			cfg, err := gcfg.Load(configPath)
-			if err != nil || !cfg.Subscription.Enabled || store == nil {
+			if err != nil || !cfg.Subscription.EffectiveSchedulerEnabled() || store == nil {
 				continue
 			}
 			now := time.Now()

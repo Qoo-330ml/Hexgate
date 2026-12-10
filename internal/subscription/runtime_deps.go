@@ -60,6 +60,12 @@ type DownloaderCatalog interface {
 	SetLimits(ctx context.Context, downloaderID string, req vfsplugin.DownloaderLimits) (*vfsplugin.DownloaderLimits, error)
 }
 
+// DownloaderRecheckerCatalog is an optional extension of DownloaderCatalog for triggering
+// local hash rechecks (used by reverse-probe path auto-detection).
+type DownloaderRecheckerCatalog interface {
+	Recheck(ctx context.Context, downloaderID, infoHash string) error
+}
+
 // ShareFileEntry represents one file inside a cloud share directory returned by share_list.
 type ShareFileEntry struct {
 	ID       string `json:"id"`

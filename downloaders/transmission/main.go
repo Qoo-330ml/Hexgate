@@ -66,6 +66,13 @@ func (p *trPlugin) Manifest() vfsplugin.Manifest {
 					Type:        "text",
 					Placeholder: "/downloads/hexgate",
 				},
+				{
+					Key:         "local_save_path",
+					Label:       "本机对应路径（同路径留空）",
+					Type:        "text",
+					Placeholder: "与 TR 路径一致时留空即可",
+					Help:        "仅当 Hexgate 与 TR 容器挂载路径不同时填写；留空则直接同路径读取，并在下载目录内自动同盘硬链暂存",
+				},
 			},
 		},
 	}
@@ -513,6 +520,14 @@ func (t *trInstance) ResumeTask(ctx context.Context, req vfsplugin.DownloaderHas
 		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "info_hash 不能为空")
 	}
 	return t.callRPC(ctx, "torrent-start", map[string]any{"ids": []string{hash}}, nil)
+}
+
+func (t *trInstance) RecheckTask(ctx context.Context, req vfsplugin.DownloaderHashRequest) error {
+	hash := strings.ToLower(strings.TrimSpace(req.InfoHash))
+	if hash == "" {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "info_hash 不能为空")
+	}
+	return t.callRPC(ctx, "torrent-verify", map[string]any{"ids": []string{hash}}, nil)
 }
 
 func (t *trInstance) SetLocation(ctx context.Context, req vfsplugin.DownloaderMoveRequest) error {

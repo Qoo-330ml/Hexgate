@@ -148,6 +148,8 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
   const [loading, setLoading] = useState(true)
   const [storages, setStorages] = useState<StorageOption[]>([])
   const [rules, setRules] = useState<RuleSetView[]>([])
+  const [schedulerEnabled, setSchedulerEnabled] = useState(true)
+  const [schedulerSaving, setSchedulerSaving] = useState(false)
 
   // Detail Phase 2 actions (search now, pinned share watch, wanted grab now)
   const [searchingSub, setSearchingSub] = useState(false)
@@ -230,11 +232,12 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
   const loadBase = useCallback(async () => {
     setLoading(true)
     try {
-      const [subRes, healthRes, ruleRes, storageRes] = await Promise.all([
+      const [subRes, healthRes, ruleRes, storageRes, settingsRes] = await Promise.all([
         apiFetch(`/api/subscriptions?status=${encodeURIComponent(statusFilter)}`),
         apiFetch("/api/subscriptions/health"),
         apiFetch("/api/subscription-rules"),
         apiFetch("/api/storages"),
+        apiFetch("/api/subscriptions/settings"),
       ])
       if (subRes.ok) {
         const d = await subRes.json()
@@ -246,6 +249,12 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
       if (ruleRes.ok) {
         const d = await ruleRes.json()
         setRules(Array.isArray(d.rules) ? d.rules : [])
+      }
+      if (settingsRes.ok) {
+        const d = await settingsRes.json()
+        if (typeof d?.data?.scheduler_enabled === "boolean") {
+          setSchedulerEnabled(d.data.scheduler_enabled)
+        }
       }
       if (storageRes.ok) {
         const d = await storageRes.json()
@@ -776,6 +785,34 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
     }
   }
 
+  const handleToggleScheduler = async (nextEnabled: boolean) => {
+    setSchedulerSaving(true)
+    try {
+      const res = await apiFetch("/api/subscriptions/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scheduler_enabled: nextEnabled }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.error || "更新后台巡检状态失败")
+      setSchedulerEnabled(Boolean(data?.data?.scheduler_enabled ?? nextEnabled))
+      notify(
+        "success",
+        nextEnabled
+          ? "已开启后台自动巡检（PT 完成入云、RSS 轮询与定时补搜将在 1 分钟内生效）"
+          : "已暂停后台自动巡检（仅保留手动触发）"
+      )
+      const healthRes = await apiFetch("/api/subscriptions/health")
+      if (healthRes.ok) {
+        setHealth(await healthRes.json())
+      }
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    } finally {
+      setSchedulerSaving(false)
+    }
+  }
+
   const handleToggleUpgrade = async (sub: SubscriptionDetail, enabled: boolean) => {
     try {
       const res = await apiFetch(`/api/subscriptions/${sub.id}`, {
@@ -847,6 +884,26 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
           </div>
         )}
         <div className="flex flex-wrap items-center gap-2">
+          <div
+            className={`flex items-center gap-2 rounded-full border px-2.5 py-1 text-xs ${
+              schedulerEnabled
+                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                : "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+            }`}
+            title="控制订阅后台每分钟巡检：PT 下载完成自动上传整理、RSS/TG 被动源轮询、固定分享追更与定时补搜"
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                schedulerEnabled ? "bg-emerald-500" : "bg-amber-500"
+              }`}
+            />
+            <span className="font-medium">{schedulerEnabled ? "自动巡检中" : "自动巡检已暂停"}</span>
+            <Switch
+              checked={schedulerEnabled}
+              disabled={schedulerSaving}
+              onCheckedChange={checked => void handleToggleScheduler(checked)}
+            />
+          </div>
           <Button variant="outline" size="xs" onClick={() => setEvalOpen(true)}>
             <FlaskConical className="h-3.5 w-3.5" />
             匹配演练

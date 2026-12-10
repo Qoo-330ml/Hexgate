@@ -127,7 +127,8 @@ func (c HexPoolConfig) EffectiveReceiveDir() string {
 
 // SubscriptionConfig holds global settings for the Cloud-First + PT resource subscription engine.
 type SubscriptionConfig struct {
-	Enabled                     bool                    `yaml:"enabled" json:"enabled"`
+	Enabled                     bool                    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	SchedulerEnabled            *bool                   `yaml:"scheduler_enabled,omitempty" json:"scheduler_enabled,omitempty"`
 	DryRun                      bool                    `yaml:"dry_run,omitempty" json:"dry_run,omitempty"`
 	FeedPollIntervalMinutes     int                     `yaml:"feed_poll_interval_minutes,omitempty" json:"feed_poll_interval_minutes,omitempty"` // default 5, min 1
 	ActiveSearchIntervalMin     int                     `yaml:"active_search_interval_minutes,omitempty" json:"active_search_interval_minutes,omitempty"`
@@ -178,6 +179,18 @@ func (c PTCookieSyncConfig) EffectiveCookieCloudIntervalMin() int {
 	return c.CookieCloudIntervalMin
 }
 
+// EffectiveSchedulerEnabled reports whether the background subscription worker
+// (PT download completion polling, upload/organize pipeline checks, passive RSS/TG feed polling,
+// pinned share watch, and periodic active search) should run.
+// Defaults to true unless explicitly disabled via scheduler_enabled: false so legacy configs
+// that inadvertently serialized the unexposed zero-value `enabled: false` still work out of the box.
+func (c SubscriptionConfig) EffectiveSchedulerEnabled() bool {
+	if c.SchedulerEnabled != nil {
+		return *c.SchedulerEnabled
+	}
+	return true
+}
+
 // EffectiveFeedPollIntervalMinutes returns the passive feed polling interval in minutes.
 // Unset or non-positive values fall back to 5 minutes; explicit positive values allow down to 1 minute.
 func (c SubscriptionConfig) EffectiveFeedPollIntervalMinutes() int {
@@ -185,6 +198,15 @@ func (c SubscriptionConfig) EffectiveFeedPollIntervalMinutes() int {
 		return 5
 	}
 	return c.FeedPollIntervalMinutes
+}
+
+// EffectiveActiveSearchIntervalMinutes returns the periodic active search interval in minutes.
+// Unset or non-positive values fall back to 5 minutes.
+func (c SubscriptionConfig) EffectiveActiveSearchIntervalMinutes() int {
+	if c.ActiveSearchIntervalMin <= 0 {
+		return 5
+	}
+	return c.ActiveSearchIntervalMin
 }
 
 // EffectivePTSearchMode returns the normalized PT active-search policy:

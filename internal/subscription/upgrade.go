@@ -270,7 +270,7 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 		if !idMatch.Matched || idMatch.IDConflict {
 			continue
 		}
-		matchedAll := matchCandidateToPendingUnits(media.Kind, parsed, eligibleUnits)
+		matchedAll := matchCandidateToPendingUnits(media.Kind, cand, parsed, idMatch, seasons, eligibleUnits)
 		if len(matchedAll) == 0 {
 			continue
 		}

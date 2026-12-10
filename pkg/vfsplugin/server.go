@@ -671,6 +671,22 @@ func (s *Server) handleInstanceRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 
+	case "downloader/recheck":
+		var req DownloaderHashRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		rechecker, ok := inst.drv.(DownloaderRechecker)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_recheck capability not supported"))
+			return
+		}
+		if err := rechecker.RecheckTask(r.Context(), req); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
 	case "downloader/move":
 		var req DownloaderMoveRequest
 		if !decodeJSONBody(w, r, &req) {

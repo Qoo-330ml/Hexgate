@@ -54,6 +54,8 @@ type DownloaderSubmitRequest struct {
 	Category      string   `json:"category,omitempty"`
 	Tags          []string `json:"tags,omitempty"`
 	Paused        bool     `json:"paused,omitempty"`
+	ContentLayout string   `json:"content_layout,omitempty"` // "" | "original" | "no_subfolder"
+	AutoTMM       *bool    `json:"auto_tmm,omitempty"`
 	UploadLimit   int64    `json:"upload_limit,omitempty"`
 	DownloadLimit int64    `json:"download_limit,omitempty"`
 }
@@ -148,6 +150,11 @@ type DownloaderQuerier interface {
 type DownloaderFileSelector interface {
 	SetFileSelection(ctx context.Context, req DownloaderSelectFilesRequest) (*DownloaderSelectFilesResponse, error)
 	ResumeTask(ctx context.Context, req DownloaderHashRequest) error
+}
+
+// DownloaderRechecker supports triggering a local hash verification on an existing task.
+type DownloaderRechecker interface {
+	RecheckTask(ctx context.Context, req DownloaderHashRequest) error
 }
 
 // DownloaderMover supports relocating an existing torrent task.

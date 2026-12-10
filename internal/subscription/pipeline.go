@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,7 +19,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
-const candidateParseVersion = 1
+const candidateParseVersion = 2
 
 var videoFileExts = map[string]struct{}{
 	".mkv": {}, ".mp4": {}, ".ts": {}, ".m2ts": {}, ".avi": {}, ".mov": {}, ".wmv": {}, ".flv": {}, ".webm": {}, ".iso": {}, ".rmvb": {},
@@ -66,13 +68,45 @@ func ComputeCandidateFingerprint(item vfsplugin.SourceItem) string {
 		anchor = "sha1:" + strings.ToUpper(strings.TrimSpace(item.SHA1))
 	case strings.TrimSpace(item.InfoHash) != "":
 		anchor = "ih:" + strings.ToLower(strings.TrimSpace(item.InfoHash))
+	case kind == "torrent" && strings.TrimSpace(item.ExternalID) != "":
+		// PT sites like HDSky rotate download.php timestamps/signatures on every search;
+		// key by stable site torrent ExternalID so upserts and blacklists remain deterministic.
+		anchor = "ext:" + strings.TrimSpace(item.ExternalID)
 	case strings.TrimSpace(item.DownloadURL) != "":
-		anchor = "url:" + strings.TrimSpace(item.DownloadURL)
+		rawURL := strings.TrimSpace(item.DownloadURL)
+		if kind == "torrent" {
+			rawURL = normalizeTorrentDownloadURLForFingerprint(rawURL)
+		}
+		anchor = "url:" + rawURL
 	default:
 		anchor = "ext:" + strings.TrimSpace(item.ExternalID) + "|" + strings.TrimSpace(item.Title)
 	}
 	sum := sha256.Sum256([]byte(kind + "\x00" + prov + "\x00" + anchor))
 	return hex.EncodeToString(sum[:])[:32]
+}
+
+var volatileTorrentQueryKeys = map[string]struct{}{
+	"t": {}, "ts": {}, "sign": {}, "downhash": {}, "passkey": {}, "timestamp": {}, "expires": {}, "token": {}, "authkey": {},
+}
+
+func normalizeTorrentDownloadURLForFingerprint(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return raw
+	}
+	q := u.Query()
+	changed := false
+	for k := range q {
+		if _, volatile := volatileTorrentQueryKeys[strings.ToLower(strings.TrimSpace(k))]; volatile {
+			q.Del(k)
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // IngestSourceItems normalizes, parses, deduplicates, and stores candidate items,
@@ -1116,7 +1150,7 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 		// Collect domestic drama episode evidence whenever a candidate announces higher episode numbers.
 		s.collectEpisodeEvidenceFromParsed(sub, seasons, parsed, cand.Title)
 
-		units := matchCandidateToPendingUnits(media.Kind, parsed, pending)
+		units := matchCandidateToPendingUnits(media.Kind, cand, parsed, idMatch, seasons, pending)
 		if len(units) == 0 {
 			continue
 		}
@@ -1348,8 +1382,20 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 		if nDispatched > 0 {
 			dispatchedUnits += nDispatched
 			usedMethods = appendUniqueString(usedMethods, sc.method)
-			for _, u := range activeUnits {
-				delete(remainingByID, u.ID)
+			if nDispatched >= len(activeUnits) {
+				for _, u := range activeUnits {
+					delete(remainingByID, u.ID)
+				}
+			} else {
+				// Partial dispatch (e.g. pack only contained a subset of activeUnits): only remove units actually claimed.
+				var refreshed []database.SubscriptionWantedItem
+				if err := s.store.DB.Where("id IN ?", wantedIDs(activeUnits)).Find(&refreshed).Error; err == nil {
+					for _, ru := range refreshed {
+						if ru.Status != database.WantedStatusWanted && ru.Status != database.WantedStatusWaiting && ru.Status != database.WantedStatusAwaitingSubtitles {
+							delete(remainingByID, ru.ID)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -2046,15 +2092,73 @@ func resolveDeliveryMethodForCandidate(
 	return "", 999
 }
 
-func matchCandidateToPendingUnits(kind string, parsed matcher.ParsedCandidate, pending []database.SubscriptionWantedItem) []database.SubscriptionWantedItem {
+func parseAirYear(airDate string) int {
+	airDate = strings.TrimSpace(airDate)
+	if len(airDate) < 4 {
+		return 0
+	}
+	y, err := strconv.Atoi(airDate[:4])
+	if err != nil || y < 1900 || y > 2100 {
+		return 0
+	}
+	return y
+}
+
+func matchCandidateToPendingUnits(
+	kind string,
+	cand database.ResourceCandidate,
+	parsed matcher.ParsedCandidate,
+	idMatch matcher.IdentityMatch,
+	seasons []database.MediaSeason,
+	pending []database.SubscriptionWantedItem,
+) []database.SubscriptionWantedItem {
 	if kind == "movie" {
 		return pending
 	}
-	var out []database.SubscriptionWantedItem
 	candSeason := parsed.Season
+	if candSeason == 0 && idMatch.MatchedBy == "alias_season_name" && idMatch.Season > 0 {
+		candSeason = idMatch.Season
+	}
+
+	seasonAirYear := map[int]int{}
+	for _, ms := range seasons {
+		if y := parseAirYear(ms.AirDate); y > 0 && seasonAirYear[ms.SeasonNumber] == 0 {
+			seasonAirYear[ms.SeasonNumber] = y
+		}
+	}
+	for _, w := range pending {
+		if y := parseAirYear(w.AirDate); y > 0 && seasonAirYear[w.SeasonNumber] == 0 {
+			seasonAirYear[w.SeasonNumber] = y
+		}
+	}
+	s1Year := seasonAirYear[1]
+	isCloudShare := strings.EqualFold(strings.TrimSpace(cand.SourceKind), "cloud_share")
+
+	var out []database.SubscriptionWantedItem
 	for _, w := range pending {
 		if candSeason > 0 && w.SeasonNumber != candSeason {
 			continue
+		}
+		if candSeason == 0 {
+			targetYear := seasonAirYear[w.SeasonNumber]
+			// A release dated strictly before the target season aired (allowing 1-year pre-air tolerance)
+			// cannot contain that later season (e.g., 2021 S01 BDRemux must never match 2026 S03).
+			if parsed.Year > 0 && targetYear > 0 && parsed.Year < targetYear-1 {
+				continue
+			}
+			// Unmarked non-cloud-share releases default to Season 1 in PT/scene naming;
+			// only allow matching Season > 1 when the release year explicitly aligns with that later season
+			// and is strictly newer than Season 1's air year.
+			if w.SeasonNumber > 1 && !isCloudShare {
+				yearDiff := parsed.Year - targetYear
+				if yearDiff < 0 {
+					yearDiff = -yearDiff
+				}
+				explicitLaterSeasonYear := parsed.Year > 0 && targetYear > 0 && yearDiff <= 1 && (s1Year == 0 || parsed.Year > s1Year)
+				if !explicitLaterSeasonYear {
+					continue
+				}
+			}
 		}
 		if len(parsed.Episodes) > 0 {
 			if sliceContainsInt(parsed.Episodes, w.EpisodeNumber) {

@@ -58,21 +58,159 @@ func (s *Service) resolveDownloaderID(sub *database.Subscription) string {
 	return ""
 }
 
+func pluginExtraString(extra map[string]any, key string) string {
+	if extra == nil {
+		return ""
+	}
+	v, ok := extra[key]
+	if !ok || v == nil {
+		return ""
+	}
+	switch s := v.(type) {
+	case string:
+		return strings.TrimSpace(s)
+	default:
+		return strings.TrimSpace(fmt.Sprintf("%v", s))
+	}
+}
+
+// effectiveDownloaderPathMappings merges explicit config.yaml mappings with per-downloader
+// `local_save_path` settings configured directly on downloader plugin instances.
+func (s *Service) effectiveDownloaderPathMappings() []gcfg.DownloaderPathMapping {
+	cfg := s.currentConfig()
+	if cfg == nil {
+		return nil
+	}
+	out := make([]gcfg.DownloaderPathMapping, 0, len(cfg.Subscription.DownloaderPathMappings)+2)
+	out = append(out, cfg.Subscription.DownloaderPathMappings...)
+	for _, inst := range cfg.Plugins.Instances {
+		if !inst.Enabled || inst.NormalizedCategory() != "downloader" {
+			continue
+		}
+		remotePref := strings.TrimRight(pluginExtraString(inst.Extra, "default_save_path"), "/")
+		localPref := strings.TrimRight(pluginExtraString(inst.Extra, "local_save_path"), "/")
+		if remotePref == "" || localPref == "" {
+			continue
+		}
+		out = append(out, gcfg.DownloaderPathMapping{
+			DownloaderID: strings.TrimSpace(inst.ID),
+			RemotePrefix: remotePref,
+			LocalPrefix:  localPref,
+		})
+	}
+	s.learnedMappingsMu.RLock()
+	if len(s.learnedPathMappings) > 0 {
+		out = append(out, s.learnedPathMappings...)
+	}
+	s.learnedMappingsMu.RUnlock()
+	return out
+}
+
+func (s *Service) recordLearnedPathMapping(downloaderID, remotePrefix, localPrefix string) {
+	dlID := strings.TrimSpace(downloaderID)
+	rp := cleanPosixDir(remotePrefix)
+	lp := filepath.Clean(strings.TrimSpace(localPrefix))
+	if rp == "" || lp == "" {
+		return
+	}
+	s.learnedMappingsMu.Lock()
+	defer s.learnedMappingsMu.Unlock()
+	for i := range s.learnedPathMappings {
+		m := &s.learnedPathMappings[i]
+		if strings.EqualFold(m.DownloaderID, dlID) && cleanPosixDir(m.RemotePrefix) == rp {
+			m.LocalPrefix = lp
+			return
+		}
+	}
+	s.learnedPathMappings = append(s.learnedPathMappings, gcfg.DownloaderPathMapping{
+		DownloaderID: dlID,
+		RemotePrefix: rp,
+		LocalPrefix:  lp,
+	})
+}
+
+func (s *Service) downloaderDefaultSavePath(downloaderID string) string {
+	cfg := s.currentConfig()
+	if cfg == nil {
+		return ""
+	}
+	for _, inst := range cfg.Plugins.Instances {
+		if inst.NormalizedCategory() != "downloader" {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(inst.ID), strings.TrimSpace(downloaderID)) ||
+			strings.EqualFold(strings.TrimSpace(inst.Name), strings.TrimSpace(downloaderID)) {
+			return cleanPosixDir(pluginExtraString(inst.Extra, "default_save_path"))
+		}
+	}
+	return ""
+}
+
+// tryAutoLearnDownloaderPathFromTask scans external mount roots using a just-completed torrent's
+// exact file paths and byte sizes to automatically discover and persist the container path mapping.
+func (s *Service) tryAutoLearnDownloaderPathFromTask(downloaderID, remoteSavePath string, task *vfsplugin.DownloaderTask) (localSaveDir, remotePrefix, localPrefix string, learned bool) {
+	if task == nil || len(task.Files) == 0 {
+		return "", "", "", false
+	}
+	var roots []string
+	if s.mountRootsProvider != nil {
+		roots = s.mountRootsProvider()
+	} else {
+		roots = DiscoverExternalMountRoots(nil)
+	}
+	if len(roots) == 0 {
+		return "", "", "", false
+	}
+	tCopy := *task
+	if strings.TrimSpace(tCopy.SavePath) == "" {
+		tCopy.SavePath = remoteSavePath
+	}
+	foundDir, hits := FindLocalSaveDirForTask(&tCopy, roots, defaultDetectMaxDepth+1)
+	if foundDir == "" || hits == 0 {
+		return "", "", "", false
+	}
+	defRemote := s.downloaderDefaultSavePath(downloaderID)
+	rPref, lPref := DerivePrefixPair(remoteSavePath, foundDir, defRemote)
+	if rPref != "" && lPref != "" {
+		s.recordLearnedPathMapping(downloaderID, rPref, lPref)
+		if s.pathMappingPersister != nil {
+			_ = s.pathMappingPersister(downloaderID, rPref, lPref)
+		}
+	}
+	return filepath.Clean(foundDir), rPref, lPref, true
+}
+
+// resolveStagingRoot chooses the hardlink staging directory for a completed PT download.
+// If subscription.staging_dir is explicitly configured, it is respected. Otherwise Hexgate
+// automatically stages inside `<localSaveDir>/.hexgate-staging` so hardlinks are guaranteed
+// to be on the same filesystem (same st_dev) with zero extra configuration.
+func (s *Service) resolveStagingRoot(localSaveDir string) (stagingRoot string, autoManaged bool) {
+	if cfg := s.currentConfig(); cfg != nil && strings.TrimSpace(cfg.Subscription.StagingDir) != "" {
+		return strings.TrimSpace(cfg.Subscription.StagingDir), false
+	}
+	if dir := strings.TrimSpace(localSaveDir); dir != "" {
+		return filepath.Join(filepath.Clean(dir), ".hexgate-staging"), true
+	}
+	return filepath.Join("data", "staging"), true
+}
+
 // MapRemoteToLocalPath maps a downloader-perspective path into the Hexgate host filesystem path.
 func (s *Service) MapRemoteToLocalPath(downloaderID, remotePath string) (string, bool) {
 	rp := strings.TrimSpace(remotePath)
 	if rp == "" {
 		return "", false
 	}
-	cfg := s.currentConfig()
-	if cfg != nil && len(cfg.Subscription.DownloaderPathMappings) > 0 {
+	mappings := s.effectiveDownloaderPathMappings()
+	if len(mappings) > 0 {
 		// Prefer longest matching remote_prefix for this downloader_id (or wildcard empty downloader_id).
 		var best *gcfg.DownloaderPathMapping
-		for i := range cfg.Subscription.DownloaderPathMappings {
-			m := &cfg.Subscription.DownloaderPathMappings[i]
+		hasMappingForDL := false
+		for i := range mappings {
+			m := &mappings[i]
 			if m.DownloaderID != "" && !strings.EqualFold(strings.TrimSpace(m.DownloaderID), strings.TrimSpace(downloaderID)) {
 				continue
 			}
+			hasMappingForDL = true
 			rPref := strings.TrimRight(strings.TrimSpace(m.RemotePrefix), "/")
 			if rPref == "" {
 				continue
@@ -93,10 +231,12 @@ func (s *Service) MapRemoteToLocalPath(downloaderID, remotePath string) (string,
 			}
 			return filepath.Join(lPref, filepath.FromSlash(rel)), true
 		}
-		// Mappings are configured, but none matched this remote path: do not silently fall back to reading host paths.
-		return "", false
+		if hasMappingForDL {
+			// Mappings are configured for this downloader, but none matched this remote path: do not silently fall back.
+			return "", false
+		}
 	}
-	// When no path mappings are configured (local downloader sharing host FS), allow direct host path.
+	// When no path mappings are configured for this downloader (same-path local/Docker mount), allow direct host path.
 	if _, err := os.Stat(rp); err == nil {
 		return filepath.Clean(rp), true
 	}
@@ -104,50 +244,108 @@ func (s *Service) MapRemoteToLocalPath(downloaderID, remotePath string) (string,
 }
 
 // CheckDownloaderLandingHealth verifies host readability and same-device (st_dev) hardlink capability
-// between mapped download directories and subscription.staging_dir.
+// for explicit mappings as well as zero-config same-path downloader instances.
 func (s *Service) CheckDownloaderLandingHealth() []LandingCheckResult {
 	cfg := s.currentConfig()
 	if cfg == nil {
 		return nil
 	}
-	stagingDir := strings.TrimSpace(cfg.Subscription.StagingDir)
-	if stagingDir == "" {
-		stagingDir = filepath.Join("data", "staging")
+	explicitStaging := strings.TrimSpace(cfg.Subscription.StagingDir)
+	var explicitStageDev uint64
+	var explicitStageOK bool
+	if explicitStaging != "" {
+		_ = os.MkdirAll(explicitStaging, 0o755)
+		explicitStageDev, explicitStageOK = fileDeviceID(explicitStaging)
 	}
-	_ = os.MkdirAll(stagingDir, 0o755)
-	stageDev, stageOK := fileDeviceID(stagingDir)
 
-	var results []LandingCheckResult
-	for _, m := range cfg.Subscription.DownloaderPathMappings {
-		localDir := strings.TrimSpace(m.LocalPrefix)
+	evalEntry := func(dlID, remotePref, localDir string, autoSamePath bool) LandingCheckResult {
+		stagingDir := explicitStaging
+		autoStaging := false
+		if stagingDir == "" {
+			if localDir != "" {
+				stagingDir = filepath.Join(filepath.Clean(localDir), ".hexgate-staging")
+			} else {
+				stagingDir = filepath.Join("data", "staging")
+			}
+			autoStaging = true
+		}
 		res := LandingCheckResult{
-			DownloaderID: strings.TrimSpace(m.DownloaderID),
-			RemotePrefix: strings.TrimSpace(m.RemotePrefix),
-			LocalPrefix:  localDir,
+			DownloaderID: strings.TrimSpace(dlID),
+			RemotePrefix: strings.TrimSpace(remotePref),
+			LocalPrefix:  strings.TrimSpace(localDir),
 			StagingDir:   stagingDir,
 		}
 		if localDir == "" {
-			res.Message = "local_prefix 未配置"
-			results = append(results, res)
-			continue
+			res.Message = "未填写下载目录（可在下载器设置中填写默认下载目录，或留空待首次任务自动探测）"
+			return res
 		}
 		info, err := os.Stat(localDir)
 		if err != nil || !info.IsDir() {
 			res.Readable = false
-			res.Message = fmt.Sprintf("宿主机目录不可见或非目录: %s", localDir)
-			results = append(results, res)
-			continue
+			if autoSamePath {
+				res.Message = fmt.Sprintf("Hexgate 无法直接访问 %s；若容器挂载路径不同，请在下载器设置中填写「本机对应路径」", localDir)
+			} else {
+				res.Message = fmt.Sprintf("宿主机目录不可见或非目录: %s", localDir)
+			}
+			return res
 		}
 		res.Readable = true
+		if autoStaging {
+			// `.hexgate-staging` resides inside localDir, so it shares the exact same filesystem (st_dev).
+			res.SameDevice = true
+			if autoSamePath {
+				res.Message = "同路径自动就绪（已默认启用同盘硬链暂存，无需额外配置）"
+			} else {
+				res.Message = "映射目录可读（已默认启用同盘硬链暂存，支持零拷贝硬链保种）"
+			}
+			return res
+		}
 		localDev, localOK := fileDeviceID(localDir)
-		if stageOK && localOK && stageDev == localDev {
+		if explicitStageOK && localOK && explicitStageDev == localDev {
 			res.SameDevice = true
 			res.Message = "目录可读且与暂存区同盘（支持零拷贝硬链保种）"
 		} else {
 			res.SameDevice = false
-			res.Message = fmt.Sprintf("目录可读但与暂存区 %s 跨文件系统（将退化为复制，建议调整 staging_dir 同盘）", stagingDir)
+			res.Message = fmt.Sprintf("目录可读但与暂存区 %s 跨文件系统（将退化为复制，清空 staging_dir 即可自动同盘硬链）", stagingDir)
 		}
-		results = append(results, res)
+		return res
+	}
+
+	var results []LandingCheckResult
+	coveredDL := map[string]bool{}
+	hasWildcardMapping := false
+
+	for _, m := range s.effectiveDownloaderPathMappings() {
+		dlID := strings.TrimSpace(m.DownloaderID)
+		if dlID == "" {
+			hasWildcardMapping = true
+		} else {
+			coveredDL[strings.ToLower(dlID)] = true
+		}
+		results = append(results, evalEntry(dlID, m.RemotePrefix, strings.TrimSpace(m.LocalPrefix), false))
+	}
+
+	// Zero-config auto-check for enabled downloader instances without explicit path mappings.
+	if !hasWildcardMapping {
+		for _, inst := range cfg.Plugins.Instances {
+			if !inst.Enabled || inst.NormalizedCategory() != "downloader" {
+				continue
+			}
+			dlID := strings.TrimSpace(inst.ID)
+			if coveredDL[strings.ToLower(dlID)] {
+				continue
+			}
+			savePath := strings.TrimRight(pluginExtraString(inst.Extra, "default_save_path"), "/")
+			if savePath == "" && s.downloaders != nil {
+				if st, err := s.downloaders.GetStatus(context.Background(), dlID); err == nil && st != nil {
+					savePath = strings.TrimRight(strings.TrimSpace(st.DefaultSavePath), "/")
+				}
+			}
+			if savePath == "" {
+				continue
+			}
+			results = append(results, evalEntry(dlID, savePath, savePath, true))
+		}
 	}
 	return results
 }
@@ -224,60 +422,144 @@ func (s *Service) executePTDelivery(
 	}
 
 	// Step A: Fetch torrent/magnet payload & verify 8MiB Bencode + info_hash before claiming/submitting.
-	payloadKind, payloadB64, magnetURL, infoHash, torrentFiles, err := s.resolvePTPayload(ctx, sc.cand)
+	payload, err := s.resolvePTPayload(ctx, sc.cand)
 	if err != nil {
 		return 0, nil, err
 	}
+	payloadKind := payload.Kind
+	payloadB64 := payload.PayloadB64
+	magnetURL := payload.MagnetURL
+	infoHash := payload.InfoHash
+	torrentFiles := payload.Files
 
-	// Step B: Owned pack extension — if this subscription already owns this info_hash, expand selected files in-place!
-	if !isTrial && infoHash != "" && media.Kind == "tv" {
-		if owned, findErr := s.store.Subscriptions.FindOwnedPackAttempt(s.store.DB, sub.ID, infoHash); findErr == nil && owned != nil {
-			task, tErr := s.downloaders.GetTorrent(ctx, owned.DownloaderID, vfsplugin.DownloaderGetRequest{
-				InfoHash:     infoHash,
-				IncludeFiles: true,
-			})
-			if tErr == nil && task != nil && len(task.Files) > 0 {
-				newIndices, matchedUnits := matchDownloaderFilesToWanted(media, task.Files, units)
-				if len(newIndices) > 0 && len(matchedUnits) > 0 {
-					claimedIDs, cErr := s.store.Subscriptions.ClaimWantedItems(
-						s.store.DB,
-						wantedIDs(matchedUnits),
-						[]string{database.WantedStatusWanted, database.WantedStatusWaiting, database.WantedStatusAwaitingSubtitles},
-						database.WantedStatusDownloading,
-					)
-					if cErr == nil && len(claimedIDs) > 0 {
-						var prevIndices []int
-						_ = json.Unmarshal([]byte(owned.SelectedFilesJSON), &prevIndices)
-						merged := mergeSortedInts(prevIndices, newIndices)
-						if _, selErr := s.downloaders.SetFileSelection(ctx, owned.DownloaderID, vfsplugin.DownloaderSelectFilesRequest{
-							InfoHash:        infoHash,
-							SelectedIndices: merged,
-						}); selErr == nil {
-							_ = s.downloaders.Resume(ctx, owned.DownloaderID, infoHash)
-							owned.SelectedFilesJSON = mustMarshalJSON(merged, "[]")
-							var prevUnits []uint
-							_ = json.Unmarshal([]byte(owned.UnitsJSON), &prevUnits)
-							owned.UnitsJSON = mustMarshalJSON(mergeSortedUints(prevUnits, claimedIDs), "[]")
-							owned.Status = database.AttemptStatusActive
-							_ = s.store.Subscriptions.SaveAttempt(s.store.DB, owned)
-							now := s.now()
-							for _, uid := range claimedIDs {
-								_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", uid).Updates(map[string]any{
-									"active_attempt_id": owned.ID,
-									"active_info_hash":  infoHash,
-									"grabbed_at":        &now,
-									"updated_at":        now,
-								}).Error
+	// Step B: Owned pack extension & same-hash deduplication — if this subscription already tracks this info_hash,
+	// expand selected files in-place when applicable, and NEVER fall through to create duplicate attempts.
+	if !isTrial && infoHash != "" {
+		if media.Kind == "tv" {
+			if owned, findErr := s.store.Subscriptions.FindOwnedPackAttempt(s.store.DB, sub.ID, infoHash); findErr == nil && owned != nil {
+				task, tErr := s.downloaders.GetTorrent(ctx, owned.DownloaderID, vfsplugin.DownloaderGetRequest{
+					InfoHash:     infoHash,
+					IncludeFiles: true,
+				})
+				if tErr == nil && task != nil && len(task.Files) > 0 {
+					newIndices, matchedUnits := matchDownloaderFilesToWanted(media, task.Files, units)
+					if len(newIndices) > 0 && len(matchedUnits) > 0 {
+						claimedIDs, cErr := s.store.Subscriptions.ClaimWantedItems(
+							s.store.DB,
+							wantedIDs(matchedUnits),
+							[]string{database.WantedStatusWanted, database.WantedStatusWaiting, database.WantedStatusAwaitingSubtitles},
+							database.WantedStatusDownloading,
+						)
+						if cErr == nil && len(claimedIDs) > 0 {
+							var prevIndices []int
+							_ = json.Unmarshal([]byte(owned.SelectedFilesJSON), &prevIndices)
+							merged := mergeSortedInts(prevIndices, newIndices)
+							if _, selErr := s.downloaders.SetFileSelection(ctx, owned.DownloaderID, vfsplugin.DownloaderSelectFilesRequest{
+								InfoHash:        infoHash,
+								SelectedIndices: merged,
+							}); selErr == nil {
+								_ = s.downloaders.Resume(ctx, owned.DownloaderID, infoHash)
+								owned.SelectedFilesJSON = mustMarshalJSON(merged, "[]")
+								var prevUnits []uint
+								_ = json.Unmarshal([]byte(owned.UnitsJSON), &prevUnits)
+								owned.UnitsJSON = mustMarshalJSON(mergeSortedUints(prevUnits, claimedIDs), "[]")
+								owned.Status = database.AttemptStatusActive
+								_ = s.store.Subscriptions.SaveAttempt(s.store.DB, owned)
+								now := s.now()
+								for _, uid := range claimedIDs {
+									_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", uid).Updates(map[string]any{
+										"active_attempt_id": owned.ID,
+										"active_info_hash":  infoHash,
+										"grabbed_at":        &now,
+										"updated_at":        now,
+									}).Error
+								}
+								_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+									SubscriptionID: sub.ID,
+									EventType:      "pt_pack_extended",
+									Summary:        fmt.Sprintf("命中本订阅已有整季包，原地扩选 %d 集（总勾选 %d 文件）并恢复下载: %s", len(claimedIDs), len(merged), sc.cand.Title),
+								})
+								return len(claimedIDs), owned, nil
 							}
-							_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
-								SubscriptionID: sub.ID,
-								EventType:      "pt_pack_extended",
-								Summary:        fmt.Sprintf("命中本订阅已有整季包，原地扩选 %d 集（总勾选 %d 文件）并恢复下载: %s", len(claimedIDs), len(merged), sc.cand.Title),
-							})
-							return len(claimedIDs), owned, nil
+							s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
 						}
-						s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
 					}
+					// Owned torrent exists in downloader but contains no files matching these units: skip instead of duplicating.
+					_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+						SubscriptionID: sub.ID,
+						EventType:      "pt_file_mismatch",
+						DedupeKey:      fmt.Sprintf("pt_owned_mismatch:%d:%s", sub.ID, infoHash),
+						Summary:        fmt.Sprintf("跳过重复投递：本订阅已有同种（%s）但种子内未匹配到目标缺失集: %s", shortHash(infoHash), sc.cand.Title),
+					})
+					return 0, nil, nil
+				}
+			}
+		}
+		if existing, findErr := s.store.Subscriptions.FindActiveAttemptByHash(s.store.DB, sub.ID, infoHash); findErr == nil && existing != nil {
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: sub.ID,
+				EventType:      "pt_duplicate_skipped",
+				DedupeKey:      fmt.Sprintf("pt_dup_hash:%d:%s", sub.ID, infoHash),
+				Summary:        fmt.Sprintf("跳过重复投递：该种子（%s）已有进行中的下载尝试 #%d: %s", shortHash(infoHash), existing.ID, sc.cand.Title),
+			})
+			return 0, nil, nil
+		}
+	}
+
+	// Step B2: Inspect pre-parsed .torrent file list BEFORE claiming wanted items or submitting to downloader.
+	// Reject torrents whose actual video files do not match any requested season/episode (e.g. S01 pack for S03).
+	wantSelective := false
+	var preselectedIndices []int
+	if media.Kind == "tv" && len(torrentFiles) > 0 {
+		dlFiles := make([]vfsplugin.DownloaderFile, 0, len(torrentFiles))
+		for _, tf := range torrentFiles {
+			dlFiles = append(dlFiles, vfsplugin.DownloaderFile{Index: tf.Index, Name: tf.Path, Size: tf.Size, Selected: true})
+		}
+		videoCount := countVideoFiles(dlFiles)
+		if videoCount > 0 {
+			idxs, matched := matchDownloaderFilesToWanted(media, dlFiles, units)
+			if len(idxs) == 0 || len(matched) == 0 {
+				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+					SubscriptionID: sub.ID,
+					EventType:      "pt_file_mismatch",
+					DedupeKey:      fmt.Sprintf("pt_file_mismatch:%d:%s", sub.ID, sc.cand.Fingerprint),
+					Summary:        fmt.Sprintf("已拦截错配种子：种子内 %d 个视频文件均未匹配当前缺失季/集: %s", videoCount, sc.cand.Title),
+				})
+				return 0, nil, nil
+			}
+			units = matched
+			if len(idxs) < videoCount {
+				wantSelective = true
+				preselectedIndices = idxs
+			}
+		}
+	} else if media.Kind == "tv" && sc.parsed.IsSeasonPack {
+		wantSelective = true
+	}
+
+	// Step B3: Cross-site same-content / same-root-directory collision guard.
+	// Private PT sites produce different info_hashes for identical releases (due to per-tracker source field);
+	// submitting both into the same save_path causes two torrents to overwrite the same files.
+	if rootName := strings.TrimSpace(payload.Name); rootName != "" {
+		if listResp, lErr := s.downloaders.ListTasks(ctx, dlID, vfsplugin.DownloaderListRequest{Category: "hexgate"}); lErr == nil && listResp != nil {
+			subTag := fmt.Sprintf("sub-%d", sub.ID)
+			for _, t := range listResp.Tasks {
+				tHash := strings.ToLower(strings.TrimSpace(t.InfoHash))
+				if tHash == "" || tHash == infoHash || strings.EqualFold(t.State, "error") {
+					continue
+				}
+				if !sameTorrentRootName(t, rootName) {
+					continue
+				}
+				sizeMatches := payload.TotalSize == 0 || t.TotalSize == 0 || payload.TotalSize == t.TotalSize
+				if sizeMatches || sliceContainsStringFold(t.Tags, subTag) {
+					_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+						SubscriptionID: sub.ID,
+						EventType:      "pt_duplicate_content_skipped",
+						DedupeKey:      fmt.Sprintf("pt_dup_content:%d:%s:%s", sub.ID, strings.ToLower(rootName), shortHash(infoHash)),
+						Summary:        fmt.Sprintf("已拦截跨站同内容重复投递：下载器中已有同名任务（%s · %s），避免同目录互写冲突: %s", shortHash(tHash), rootName, sc.cand.Title),
+					})
+					return 0, nil, nil
 				}
 			}
 		}
@@ -308,23 +590,6 @@ func (s *Service) executePTDelivery(
 			Summary:        fmt.Sprintf("[演练] 命中 PT 候选（%s，%d 单元）: %s", sc.cand.Provider, len(claimedIDs), sc.cand.Title),
 		})
 		return 0, nil, nil
-	}
-
-	// Determine whether paused selective file download is needed.
-	wantSelective := false
-	var preselectedIndices []int
-	if media.Kind == "tv" && len(torrentFiles) > 1 {
-		dlFiles := make([]vfsplugin.DownloaderFile, 0, len(torrentFiles))
-		for _, tf := range torrentFiles {
-			dlFiles = append(dlFiles, vfsplugin.DownloaderFile{Index: tf.Index, Name: tf.Path, Size: tf.Size, Selected: true})
-		}
-		idxs, matched := matchDownloaderFilesToWanted(media, dlFiles, units)
-		if len(idxs) > 0 && len(idxs) < countVideoFiles(dlFiles) && len(matched) > 0 {
-			wantSelective = true
-			preselectedIndices = idxs
-		}
-	} else if media.Kind == "tv" && sc.parsed.IsSeasonPack {
-		wantSelective = true
 	}
 
 	qualSnap := matcher.SnapshotFromParsed(sc.parsed)
@@ -475,15 +740,56 @@ func (s *Service) executePTDelivery(
 	return len(claimedIDs), attempt, nil
 }
 
-func (s *Service) resolvePTPayload(ctx context.Context, cand database.ResourceCandidate) (kind, payloadB64, magnetURL, infoHash string, files []vfsplugin.TorrentFileInfo, err error) {
-	infoHash = strings.ToLower(strings.TrimSpace(cand.InfoHash))
+type ptPayload struct {
+	Kind       string
+	PayloadB64 string
+	MagnetURL  string
+	InfoHash   string
+	Name       string
+	TotalSize  int64
+	Files      []vfsplugin.TorrentFileInfo
+}
+
+func shortHash(h string) string {
+	h = strings.TrimSpace(h)
+	if len(h) > 8 {
+		return h[:8]
+	}
+	return h
+}
+
+func sameTorrentRootName(t vfsplugin.DownloaderTask, rootName string) bool {
+	target := strings.TrimSpace(rootName)
+	if target == "" {
+		return false
+	}
+	if rn := strings.TrimSpace(t.RootName); rn != "" && strings.EqualFold(rn, target) {
+		return true
+	}
+	if nm := strings.TrimSpace(t.Name); nm != "" && strings.EqualFold(nm, target) {
+		return true
+	}
+	return false
+}
+
+func sliceContainsStringFold(list []string, want string) bool {
+	for _, s := range list {
+		if strings.EqualFold(strings.TrimSpace(s), strings.TrimSpace(want)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) resolvePTPayload(ctx context.Context, cand database.ResourceCandidate) (*ptPayload, error) {
+	infoHash := strings.ToLower(strings.TrimSpace(cand.InfoHash))
 	dlURL := strings.TrimSpace(cand.DownloadURL)
 
 	if strings.HasPrefix(strings.ToLower(dlURL), "magnet:?") || cand.SourceKind == "magnet" {
 		if infoHash == "" {
 			infoHash = vfsplugin.ExtractMagnetInfoHash(dlURL)
 		}
-		return "magnet", "", dlURL, infoHash, nil, nil
+		return &ptPayload{Kind: "magnet", MagnetURL: dlURL, InfoHash: infoHash}, nil
 	}
 	if s.sources != nil && strings.TrimSpace(cand.SourceInstanceID) != "" {
 		resp, fErr := s.sources.FetchSourcePayload(ctx, cand.SourceInstanceID, vfsplugin.SourcePayloadRequest{
@@ -491,34 +797,41 @@ func (s *Service) resolvePTPayload(ctx context.Context, cand database.ResourceCa
 			DownloadURL: dlURL,
 		})
 		if fErr != nil {
-			return "", "", "", "", nil, fmt.Errorf("拉取种子载荷失败: %w", fErr)
+			return nil, fmt.Errorf("拉取种子载荷失败: %w", fErr)
 		}
 		if resp == nil {
-			return "", "", "", "", nil, fmt.Errorf("源插件返回空种子载荷")
+			return nil, fmt.Errorf("源插件返回空种子载荷")
 		}
 		if resp.Kind == "magnet" && resp.Magnet != "" {
 			ih := resp.InfoHash
 			if ih == "" {
 				ih = vfsplugin.ExtractMagnetInfoHash(resp.Magnet)
 			}
-			return "magnet", "", resp.Magnet, ih, nil, nil
+			return &ptPayload{Kind: "magnet", MagnetURL: resp.Magnet, InfoHash: strings.ToLower(strings.TrimSpace(ih))}, nil
 		}
 		if resp.PayloadB64 != "" {
 			raw, dErr := base64.StdEncoding.DecodeString(resp.PayloadB64)
 			if dErr != nil {
-				return "", "", "", "", nil, fmt.Errorf("种子 base64 解码失败: %w", dErr)
+				return nil, fmt.Errorf("种子 base64 解码失败: %w", dErr)
 			}
 			meta, mErr := vfsplugin.ParseTorrentMeta(raw)
 			if mErr != nil {
-				return "", "", "", "", nil, fmt.Errorf("种子 8MiB Bencode 校验失败: %w", mErr)
+				return nil, fmt.Errorf("种子 8MiB Bencode 校验失败: %w", mErr)
 			}
-			return "torrent", resp.PayloadB64, "", meta.InfoHash, meta.Files, nil
+			return &ptPayload{
+				Kind:       "torrent",
+				PayloadB64: resp.PayloadB64,
+				InfoHash:   strings.ToLower(strings.TrimSpace(meta.InfoHash)),
+				Name:       strings.TrimSpace(meta.Name),
+				TotalSize:  meta.TotalSize,
+				Files:      meta.Files,
+			}, nil
 		}
 	}
 	if strings.HasPrefix(strings.ToLower(dlURL), "magnet:?") {
-		return "magnet", "", dlURL, vfsplugin.ExtractMagnetInfoHash(dlURL), nil, nil
+		return &ptPayload{Kind: "magnet", MagnetURL: dlURL, InfoHash: vfsplugin.ExtractMagnetInfoHash(dlURL)}, nil
 	}
-	return "", "", "", "", nil, fmt.Errorf("无法解析 PT 种子载荷（缺少 source_instance_id 或 magnet）")
+	return nil, fmt.Errorf("无法解析 PT 种子载荷（缺少 source_instance_id 或 magnet）")
 }
 
 // PollPTAttempts advances all active, trial, replacement_pending, and cleanup_pending PT attempts:
@@ -721,14 +1034,11 @@ func (s *Service) checkAndBrakeIfLandingBroken(att *database.SubscriptionAttempt
 	localDir, mapped := s.MapRemoteToLocalPath(att.DownloaderID, savePath)
 	if !mapped {
 		// Unmapped path in config: only brake if explicit mappings exist for this downloader.
-		cfg := s.currentConfig()
 		hasMappingForDL := false
-		if cfg != nil {
-			for _, m := range cfg.Subscription.DownloaderPathMappings {
-				if m.DownloaderID == "" || strings.EqualFold(m.DownloaderID, att.DownloaderID) {
-					hasMappingForDL = true
-					break
-				}
+		for _, m := range s.effectiveDownloaderPathMappings() {
+			if m.DownloaderID == "" || strings.EqualFold(m.DownloaderID, att.DownloaderID) {
+				hasMappingForDL = true
+				break
 			}
 		}
 		if !hasMappingForDL {
@@ -843,7 +1153,7 @@ func (s *Service) startParallelTrialReplacement(ctx context.Context, oldAtt *dat
 		if !idMatch.Matched || idMatch.IDConflict {
 			continue
 		}
-		matched := matchCandidateToPendingUnits(media.Kind, parsed, units)
+		matched := matchCandidateToPendingUnits(media.Kind, cand, parsed, idMatch, seasons, units)
 		if len(matched) < len(units) {
 			continue
 		}
@@ -1023,32 +1333,71 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 		savePath = strings.TrimSpace(att.SavePath)
 	}
 	localSaveDir, _ := s.MapRemoteToLocalPath(att.DownloaderID, savePath)
-	if info, statErr := os.Stat(localSaveDir); statErr != nil || !info.IsDir() {
+	localReadable := false
+	if info, statErr := os.Stat(localSaveDir); statErr == nil && info.IsDir() {
+		localReadable = true
+	}
+
+	var sourceFiles []string
+	if localReadable {
+		sourceFiles = collectCompletedLocalMediaFiles(localSaveDir, task, att.SelectedFilesJSON)
+	}
+
+	// Runtime first-completion auto-learning: if the mapped local directory does not exist OR exists
+	// as an isolated same-named directory (0 matching media files), locate the completed torrent's
+	// exact files across mounted volumes and automatically learn + persist the path mapping.
+	if (!localReadable || len(sourceFiles) == 0) && savePath != "" && len(task.Files) > 0 {
+		if learnedDir, rPref, lPref, ok := s.tryAutoLearnDownloaderPathFromTask(att.DownloaderID, savePath, task); ok {
+			if info, statErr := os.Stat(learnedDir); statErr == nil && info.IsDir() {
+				candidateFiles := collectCompletedLocalMediaFiles(learnedDir, task, att.SelectedFilesJSON)
+				if len(candidateFiles) > 0 {
+					localSaveDir = learnedDir
+					localReadable = true
+					sourceFiles = candidateFiles
+					_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+						SubscriptionID: sub.ID,
+						EventType:      "pt_path_auto_learned",
+						DedupeKey:      fmt.Sprintf("pt_path_learn:%s:%s->%s", att.DownloaderID, rPref, lPref),
+						Summary:        fmt.Sprintf("已通过首单文件指纹自动学习下载器路径映射（%s → %s），继续硬链暂存并上传", rPref, lPref),
+					})
+				}
+			}
+		}
+	}
+
+	if !localReadable {
 		reason := fmt.Sprintf("下载已完成但宿主机落点不可读（%s -> %s），暂停上传等待修复挂载", savePath, localSaveDir)
 		s.recordLandingBrake(att.DownloaderID, localSaveDir, reason)
 		return false, fmt.Errorf("%w: %s", ErrLandingBrake, reason)
 	}
 	s.clearLandingBrake(att.DownloaderID, localSaveDir)
 
-	sourceFiles := collectCompletedLocalMediaFiles(localSaveDir, task, att.SelectedFilesJSON)
 	if len(sourceFiles) == 0 {
 		return false, fmt.Errorf("未在落点目录找到可上传的媒体文件: %s", localSaveDir)
 	}
 
-	stagingRoot := filepath.Join("data", "staging")
+	stagingRoot, autoStaging := s.resolveStagingRoot(localSaveDir)
 	cleanupStaging := true
 	autoDeleteSeed := false
 	if cfg := s.currentConfig(); cfg != nil {
-		if strings.TrimSpace(cfg.Subscription.StagingDir) != "" {
-			stagingRoot = strings.TrimSpace(cfg.Subscription.StagingDir)
+		if !autoStaging {
+			cleanupStaging = cfg.Subscription.CleanupStagingAfterUpload
 		}
-		cleanupStaging = cfg.Subscription.CleanupStagingAfterUpload
 		autoDeleteSeed = cfg.Subscription.SeedGuard.AutoDeleteAfterSatisfied
 	}
 
 	stageDir := filepath.Join(stagingRoot, fmt.Sprintf("attempt-%d", att.ID))
 	if err := os.MkdirAll(stageDir, 0o755); err != nil {
-		return false, fmt.Errorf("创建暂存目录失败: %w", err)
+		if autoStaging {
+			// Fallback to data/staging if localSaveDir is read-only (e.g. ro bind mount).
+			stagingRoot = filepath.Join("data", "staging")
+			stageDir = filepath.Join(stagingRoot, fmt.Sprintf("attempt-%d", att.ID))
+			if fbErr := os.MkdirAll(stageDir, 0o755); fbErr != nil {
+				return false, fmt.Errorf("创建暂存目录失败: %w", err)
+			}
+		} else {
+			return false, fmt.Errorf("创建暂存目录失败: %w", err)
+		}
 	}
 
 	stagedFiles := make([]string, 0, len(sourceFiles))
@@ -1076,6 +1425,17 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 		stagedFiles = append(stagedFiles, dst)
 	}
 
+	targetStorageID := strings.TrimSpace(sub.TargetStorageID)
+	if targetStorageID == "" {
+		targetStorageID = strings.TrimSpace(att.TargetStorageID)
+	}
+	if targetStorageID == "" {
+		targetStorageID = s.defaultStorageID()
+	}
+	if targetStorageID != "" && targetStorageID != att.TargetStorageID {
+		att.TargetStorageID = targetStorageID
+	}
+
 	att.StageLocalPath = stageDir
 	att.Status = database.AttemptStatusUploading
 	_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
@@ -1101,7 +1461,7 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 	}
 
 	outcome, uErr := s.delivery.UploadStagedDir(ctx, StageUploadRequest{
-		StorageID:     att.TargetStorageID,
+		StorageID:     targetStorageID,
 		LocalStageDir: stageDir,
 		Files:         stagedFiles,
 		PipelineHint:  s.buildPipelineHint(sub, media, units),
@@ -1121,6 +1481,9 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 
 	if cleanupStaging {
 		_ = os.RemoveAll(stageDir)
+		if autoStaging {
+			_ = os.Remove(stagingRoot)
+		}
 	}
 
 	if autoDeleteSeed && att.OwnedByHexgate {

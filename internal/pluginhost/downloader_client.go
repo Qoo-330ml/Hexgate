@@ -228,6 +228,13 @@ func (r *RemoteDownloaderClient) Resume(ctx context.Context, infoHash string) er
 	return err
 }
 
+func (r *RemoteDownloaderClient) Recheck(ctx context.Context, infoHash string) error {
+	_, err := withDownloaderClientRetry(r, ctx, true, func(c *vfsplugin.Client) (struct{}, error) {
+		return struct{}{}, c.RecheckDownloaderTask(ctx, r.cfg.ID, infoHash)
+	})
+	return err
+}
+
 func (r *RemoteDownloaderClient) SetLocation(ctx context.Context, infoHash, savePath string) error {
 	_, err := withDownloaderClientRetry(r, ctx, false, func(c *vfsplugin.Client) (struct{}, error) {
 		return struct{}{}, c.MoveDownloaderTask(ctx, r.cfg.ID, infoHash, savePath)

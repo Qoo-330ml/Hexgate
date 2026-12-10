@@ -556,6 +556,27 @@ func (s *SubscriptionStore) FindOwnedPackAttempt(db *gorm.DB, subscriptionID uin
 	return &att, nil
 }
 
+// FindActiveAttemptByHash finds any in-flight or active PT attempt for the same subscription and info_hash
+// regardless of owned_by_hexgate, preventing duplicate submissions and redundant attempts.
+func (s *SubscriptionStore) FindActiveAttemptByHash(db *gorm.DB, subscriptionID uint, infoHash string) (*SubscriptionAttempt, error) {
+	hash := strings.ToLower(strings.TrimSpace(infoHash))
+	if hash == "" {
+		return nil, gorm.ErrRecordNotFound
+	}
+	var att SubscriptionAttempt
+	err := db.Where(
+		"subscription_id = ? AND delivery_method = ? AND LOWER(info_hash) = ? AND status IN ?",
+		subscriptionID,
+		"pt_upload",
+		hash,
+		[]string{AttemptStatusSubmitting, AttemptStatusActive, AttemptStatusTrial, AttemptStatusReplacementPending, AttemptStatusUploading},
+	).Order("id DESC").First(&att).Error
+	if err != nil {
+		return nil, err
+	}
+	return &att, nil
+}
+
 func (s *SubscriptionStore) ResolveNoticeByDedupeKey(db *gorm.DB, dedupeKey string) error {
 	if strings.TrimSpace(dedupeKey) == "" {
 		return nil

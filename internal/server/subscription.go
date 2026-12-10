@@ -1,16 +1,20 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
+	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 	"github.com/Qoo-330ml/Hexgate/internal/subscription"
 	"github.com/Qoo-330ml/Hexgate/internal/subscription/matcher"
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
@@ -37,6 +41,7 @@ func newSubscriptionServiceForRequest() (*subscription.Service, error) {
 	svc.SetSourceCatalog(&serverSourceCatalog{cfg: cfg})
 	svc.SetDownloaderCatalog(&serverDownloaderCatalog{cfg: cfg})
 	svc.SetDeliveryBackend(&serverDeliveryBackend{cfg: cfg})
+	svc.SetPathMappingPersister(persistLearnedDownloaderPathMapping)
 	return svc, nil
 }
 
@@ -67,6 +72,88 @@ func getSubscriptionHealthHandler(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, svc.PipelineHealth())
+}
+
+func buildSubscriptionSettingsView(cfg *gcfg.Config) gin.H {
+	return gin.H{
+		"scheduler_enabled":              cfg.Subscription.EffectiveSchedulerEnabled(),
+		"feed_poll_interval_minutes":     cfg.Subscription.EffectiveFeedPollIntervalMinutes(),
+		"active_search_interval_minutes": cfg.Subscription.EffectiveActiveSearchIntervalMinutes(),
+		"staging_dir":                    strings.TrimSpace(cfg.Subscription.StagingDir),
+		"default_storage_id":             strings.TrimSpace(cfg.Subscription.DefaultStorageID),
+		"default_downloader_id":          strings.TrimSpace(cfg.Subscription.DefaultDownloaderID),
+	}
+}
+
+func getSubscriptionSettingsHandler(c *gin.Context) {
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": buildSubscriptionSettingsView(cfg)})
+}
+
+func putSubscriptionSettingsHandler(c *gin.Context) {
+	var req struct {
+		SchedulerEnabled        *bool   `json:"scheduler_enabled"`
+		FeedPollIntervalMinutes *int    `json:"feed_poll_interval_minutes"`
+		ActiveSearchIntervalMin *int    `json:"active_search_interval_minutes"`
+		StagingDir              *string `json:"staging_dir"`
+		DefaultStorageID        *string `json:"default_storage_id"`
+		DefaultDownloaderID     *string `json:"default_downloader_id"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求参数格式无效"})
+		return
+	}
+	var savedCfg *gcfg.Config
+	if err := gcfg.Update(configPath, func(cfg *gcfg.Config) error {
+		if req.SchedulerEnabled != nil {
+			v := *req.SchedulerEnabled
+			cfg.Subscription.SchedulerEnabled = &v
+			cfg.Subscription.Enabled = v
+		}
+		if req.FeedPollIntervalMinutes != nil && *req.FeedPollIntervalMinutes > 0 {
+			iv := *req.FeedPollIntervalMinutes
+			if iv > 1440 {
+				iv = 1440
+			}
+			cfg.Subscription.FeedPollIntervalMinutes = iv
+		}
+		if req.ActiveSearchIntervalMin != nil && *req.ActiveSearchIntervalMin > 0 {
+			iv := *req.ActiveSearchIntervalMin
+			if iv > 1440 {
+				iv = 1440
+			}
+			cfg.Subscription.ActiveSearchIntervalMin = iv
+		}
+		if req.StagingDir != nil {
+			cfg.Subscription.StagingDir = strings.TrimSpace(*req.StagingDir)
+		}
+		if req.DefaultStorageID != nil {
+			cfg.Subscription.DefaultStorageID = strings.TrimSpace(*req.DefaultStorageID)
+		}
+		if req.DefaultDownloaderID != nil {
+			cfg.Subscription.DefaultDownloaderID = strings.TrimSpace(*req.DefaultDownloaderID)
+		}
+		savedCfg = cfg
+		return nil
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if store != nil && req.SchedulerEnabled != nil {
+		if *req.SchedulerEnabled {
+			store.LogSystem("info", "subscription", "已开启订阅后台自动巡检（PT 下载完成入云 / RSS 轮询 / 定时补搜）")
+		} else {
+			store.LogSystem("warn", "subscription", "已暂停订阅后台自动巡检（仅保留手动触发）")
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"message": "订阅后台设置已保存",
+		"data":    buildSubscriptionSettingsView(savedCfg),
+	})
 }
 
 func prepareSubscriptionHandler(c *gin.Context) {
@@ -668,6 +755,246 @@ func getDownloaderLandingHealthHandler(c *gin.Context) {
 		checks = []subscription.LandingCheckResult{}
 	}
 	c.JSON(http.StatusOK, gin.H{"checks": checks})
+}
+
+type ephemeralDownloaderProbeClient struct {
+	client     *vfsplugin.Client
+	instanceID string
+}
+
+func (e *ephemeralDownloaderProbeClient) GetStatus(ctx context.Context) (*vfsplugin.DownloaderStatusResponse, error) {
+	return e.client.GetDownloaderStatus(ctx, e.instanceID)
+}
+
+func (e *ephemeralDownloaderProbeClient) ListTasks(ctx context.Context, req vfsplugin.DownloaderListRequest) (*vfsplugin.DownloaderListResponse, error) {
+	return e.client.ListDownloaderTasks(ctx, e.instanceID, req)
+}
+
+func (e *ephemeralDownloaderProbeClient) GetTorrent(ctx context.Context, req vfsplugin.DownloaderGetRequest) (*vfsplugin.DownloaderTask, error) {
+	return e.client.GetDownloaderTorrent(ctx, e.instanceID, req)
+}
+
+func (e *ephemeralDownloaderProbeClient) Submit(ctx context.Context, req vfsplugin.DownloaderSubmitRequest) (*vfsplugin.DownloaderSubmitResponse, error) {
+	return e.client.SubmitDownload(ctx, e.instanceID, req)
+}
+
+func (e *ephemeralDownloaderProbeClient) Recheck(ctx context.Context, infoHash string) error {
+	return e.client.RecheckDownloaderTask(ctx, e.instanceID, infoHash)
+}
+
+func (e *ephemeralDownloaderProbeClient) DeleteTasks(ctx context.Context, req vfsplugin.DownloaderDeleteRequest) (*vfsplugin.DownloaderDeleteResponse, error) {
+	return e.client.DeleteDownloaderTasks(ctx, e.instanceID, req)
+}
+
+func persistLearnedDownloaderPathMapping(downloaderID, remotePrefix, localPrefix string) error {
+	dlID := strings.TrimSpace(downloaderID)
+	rp := strings.TrimRight(strings.TrimSpace(remotePrefix), "/")
+	lp := filepath.Clean(strings.TrimSpace(localPrefix))
+	if rp == "" || lp == "" || lp == "." {
+		return nil
+	}
+	return gcfg.Update(configPath, func(cfg *gcfg.Config) error {
+		if dlID != "" {
+			for i := range cfg.Plugins.Instances {
+				inst := &cfg.Plugins.Instances[i]
+				if inst.NormalizedCategory() != "downloader" {
+					continue
+				}
+				if !strings.EqualFold(strings.TrimSpace(inst.ID), dlID) && !strings.EqualFold(strings.TrimSpace(inst.Name), dlID) {
+					continue
+				}
+				if inst.Extra == nil {
+					inst.Extra = map[string]any{}
+				}
+				curRemote := ""
+				if v, ok := inst.Extra["default_save_path"]; ok && v != nil {
+					curRemote = strings.TrimRight(strings.TrimSpace(fmt.Sprintf("%v", v)), "/")
+				}
+				if curRemote == "" || strings.EqualFold(curRemote, rp) {
+					if curRemote == "" {
+						inst.Extra["default_save_path"] = rp
+					}
+					if strings.TrimRight(filepath.ToSlash(lp), "/") == rp {
+						delete(inst.Extra, "local_save_path")
+					} else {
+						inst.Extra["local_save_path"] = lp
+					}
+					return nil
+				}
+				break
+			}
+		}
+
+		// Fallback: persist into subscription.downloader_path_mappings when task save_path is outside default_save_path.
+		for i := range cfg.Subscription.DownloaderPathMappings {
+			m := &cfg.Subscription.DownloaderPathMappings[i]
+			if strings.EqualFold(strings.TrimSpace(m.DownloaderID), dlID) &&
+				strings.EqualFold(strings.TrimRight(strings.TrimSpace(m.RemotePrefix), "/"), rp) {
+				m.LocalPrefix = lp
+				return nil
+			}
+		}
+		cfg.Subscription.DownloaderPathMappings = append(cfg.Subscription.DownloaderPathMappings, gcfg.DownloaderPathMapping{
+			DownloaderID: dlID,
+			RemotePrefix: rp,
+			LocalPrefix:  lp,
+		})
+		return nil
+	})
+}
+
+type detectDownloaderPathRequest struct {
+	InstanceID     string         `json:"instance_id,omitempty"`
+	ID             string         `json:"id,omitempty"`
+	Type           string         `json:"type,omitempty"`
+	Name           string         `json:"name,omitempty"`
+	BaseURL        string         `json:"base_url,omitempty"`
+	Username       string         `json:"username,omitempty"`
+	Password       string         `json:"password,omitempty"`
+	InsecureTLS    bool           `json:"insecure_tls,omitempty"`
+	Extra          map[string]any `json:"extra,omitempty"`
+	RemoteSavePath string         `json:"remote_save_path,omitempty"`
+	AutoSave       bool           `json:"auto_save,omitempty"`
+}
+
+func detectDownloaderPathHandler(c *gin.Context) {
+	var req detectDownloaderPathRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	targetInstID := strings.TrimSpace(req.InstanceID)
+	if targetInstID == "" {
+		targetInstID = strings.TrimSpace(req.ID)
+	}
+
+	var savedInst *gcfg.PluginInstance
+	if targetInstID != "" {
+		for i := range cfg.Plugins.Instances {
+			inst := &cfg.Plugins.Instances[i]
+			if inst.NormalizedCategory() != "downloader" {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(inst.ID), targetInstID) || strings.EqualFold(strings.TrimSpace(inst.Name), targetInstID) {
+				savedInst = inst
+				targetInstID = inst.ID
+				break
+			}
+		}
+	}
+
+	remoteSavePath := strings.TrimSpace(req.RemoteSavePath)
+	var hintDirs []string
+	if req.Extra != nil {
+		if remoteSavePath == "" {
+			if v, ok := req.Extra["default_save_path"]; ok && v != nil {
+				remoteSavePath = strings.TrimSpace(fmt.Sprintf("%v", v))
+			}
+		}
+		if v, ok := req.Extra["local_save_path"]; ok && v != nil {
+			if s := strings.TrimSpace(fmt.Sprintf("%v", v)); s != "" {
+				hintDirs = append(hintDirs, s)
+			}
+		}
+	}
+	if savedInst != nil && savedInst.Extra != nil {
+		if remoteSavePath == "" {
+			if v, ok := savedInst.Extra["default_save_path"]; ok && v != nil {
+				remoteSavePath = strings.TrimSpace(fmt.Sprintf("%v", v))
+			}
+		}
+		if v, ok := savedInst.Extra["local_save_path"]; ok && v != nil {
+			if s := strings.TrimSpace(fmt.Sprintf("%v", v)); s != "" {
+				hintDirs = append(hintDirs, s)
+			}
+		}
+	}
+
+	var excludePaths []string
+	if absData, err := filepath.Abs("data"); err == nil {
+		excludePaths = append(excludePaths, absData)
+	}
+	for _, st := range cfg.Strm.Tasks {
+		if d := strings.TrimSpace(st.OutputDir); d != "" {
+			excludePaths = append(excludePaths, d)
+		}
+	}
+
+	opts := subscription.PathDetectOptions{
+		RemoteSavePath: remoteSavePath,
+		HintLocalDirs:  hintDirs,
+		ExcludePaths:   excludePaths,
+	}
+
+	var result *subscription.DownloaderPathDetectResult
+	var detectErr error
+
+	// If caller provided draft connection fields (create/edit dialog), test ephemerally so unsaved edits work.
+	if strings.TrimSpace(req.BaseURL) != "" {
+		pluginType := pluginhost.NormalizePluginType(req.Type)
+		if pluginType == "" && savedInst != nil {
+			pluginType = pluginhost.NormalizePluginType(savedInst.Type)
+		}
+		if pluginType == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "下载器类型不能为空"})
+			return
+		}
+		draft := gcfg.PluginInstance{
+			ID:          targetInstID,
+			Name:        strings.TrimSpace(req.Name),
+			Category:    "downloader",
+			Type:        pluginType,
+			Enabled:     true,
+			BaseURL:     strings.TrimSpace(req.BaseURL),
+			Username:    strings.TrimSpace(req.Username),
+			Password:    req.Password,
+			InsecureTLS: req.InsecureTLS,
+			Extra:       req.Extra,
+		}
+		if draft.Password == "" && savedInst != nil {
+			draft.Password = savedInst.Password
+		}
+		rpcCfg := toPluginRPCConfigWithSystem(draft, cfg.System.Proxy)
+		detectErr = pluginhost.Default().WithEphemeralDownloaderClient(c.Request.Context(), rpcCfg, func(client *vfsplugin.Client, instanceID string) error {
+			probeCli := &ephemeralDownloaderProbeClient{client: client, instanceID: instanceID}
+			var rErr error
+			result, rErr = subscription.DetectDownloaderPath(c.Request.Context(), probeCli, opts)
+			return rErr
+		})
+	} else {
+		if savedInst == nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请提供下载器连接地址或有效的 instance_id"})
+			return
+		}
+		probeCli := &subscription.CatalogProbeClient{
+			Catalog:      &serverDownloaderCatalog{cfg: cfg},
+			DownloaderID: savedInst.ID,
+		}
+		result, detectErr = subscription.DetectDownloaderPath(c.Request.Context(), probeCli, opts)
+	}
+
+	if detectErr != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("路径自动检测失败: %v", detectErr)})
+		return
+	}
+
+	saved := false
+	if req.AutoSave && result != nil && result.Detected && targetInstID != "" {
+		if pErr := persistLearnedDownloaderPathMapping(targetInstID, result.RemoteSavePath, result.LocalSavePath); pErr == nil {
+			saved = true
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"result": result,
+		"saved":  saved,
+	})
 }
 
 func parseUintParam(c *gin.Context, name string) (uint, bool) {

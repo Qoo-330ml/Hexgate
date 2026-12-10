@@ -468,6 +468,26 @@ export type LandingCheckResult = {
   message?: string
 }
 
+export type DownloaderPathCandidate = {
+  local_path: string
+  reason?: string
+}
+
+export type DownloaderPathDetectResult = {
+  detected: boolean
+  method: "fingerprint" | "hash_probe" | "candidates" | "unmapped" | string
+  same_path: boolean
+  remote_save_path: string
+  local_save_path?: string
+  suggested_local_field?: string
+  writable: boolean
+  matched_samples?: number
+  checked_dirs?: number
+  mount_roots?: string[]
+  candidates?: DownloaderPathCandidate[]
+  message: string
+}
+
 export type PTPollReport = {
   checked_attempts: number
   trial_started: number

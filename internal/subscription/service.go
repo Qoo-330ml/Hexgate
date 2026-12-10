@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
@@ -18,16 +19,23 @@ import (
 
 type ConfigProvider func() *gcfg.Config
 
+// PathMappingPersister persists an automatically learned downloader->Hexgate path mapping.
+type PathMappingPersister func(downloaderID, remotePrefix, localPrefix string) error
+
 // Service orchestrates media convergence, gap reconciliation, rule sets, smart memory,
 // candidate ingestion, active/passive scheduling, and Cloud-First delivery.
 type Service struct {
-	store       *database.Store
-	meta        MetadataProvider
-	cfgGetter   ConfigProvider
-	sources     SourceCatalog
-	downloaders DownloaderCatalog
-	delivery    DeliveryBackend
-	nowFn       func() time.Time
+	store                *database.Store
+	meta                 MetadataProvider
+	cfgGetter            ConfigProvider
+	sources              SourceCatalog
+	downloaders          DownloaderCatalog
+	delivery             DeliveryBackend
+	nowFn                func() time.Time
+	pathMappingPersister PathMappingPersister
+	mountRootsProvider   func() []string
+	learnedMappingsMu    sync.RWMutex
+	learnedPathMappings  []gcfg.DownloaderPathMapping
 }
 
 func NewService(store *database.Store, meta MetadataProvider, cfgGetter ConfigProvider) *Service {
@@ -55,6 +63,14 @@ func (s *Service) SetNowFunc(fn func() time.Time) {
 	if fn != nil {
 		s.nowFn = fn
 	}
+}
+
+func (s *Service) SetPathMappingPersister(fn PathMappingPersister) {
+	s.pathMappingPersister = fn
+}
+
+func (s *Service) SetMountRootsProvider(fn func() []string) {
+	s.mountRootsProvider = fn
 }
 
 func (s *Service) now() time.Time {
@@ -445,6 +461,7 @@ func (s *Service) UpdateSubscription(id uint, req UpdateSubscriptionRequest) (*S
 
 	prevMode := sub.SelectionMode
 	prevSmartJSON := sub.SmartPolicyJSON
+	prevTargetStorageID := strings.TrimSpace(sub.TargetStorageID)
 	var prevRuleID uint
 	if sub.RuleSetID != nil {
 		prevRuleID = *sub.RuleSetID
@@ -529,6 +546,24 @@ func (s *Service) UpdateSubscription(id uint, req UpdateSubscriptionRequest) (*S
 
 	if err := s.store.Subscriptions.SaveSubscription(s.store.DB, sub); err != nil {
 		return nil, err
+	}
+
+	if nextStorageID := strings.TrimSpace(sub.TargetStorageID); nextStorageID != "" && nextStorageID != prevTargetStorageID {
+		_ = s.store.DB.Model(&database.SubscriptionAttempt{}).
+			Where("subscription_id = ? AND delivery_method = ? AND status IN ?",
+				sub.ID,
+				"pt_upload",
+				[]string{
+					database.AttemptStatusSubmitting,
+					database.AttemptStatusActive,
+					database.AttemptStatusTrial,
+					database.AttemptStatusReplacementPending,
+				},
+			).
+			Updates(map[string]any{
+				"target_storage_id": nextStorageID,
+				"updated_at":        s.now(),
+			}).Error
 	}
 
 	var nextRuleID uint
@@ -764,7 +799,7 @@ func (s *Service) IngestAndEvaluateCandidate(cand matcher.CandidateInput) (*data
 		PublishedAt:    cand.PublishedAt,
 		ObservedAt:     now,
 		ParsedJSON:     mustMarshalJSON(parsed, "{}"),
-		ParseVersion:   1,
+		ParseVersion:   candidateParseVersion,
 		LastSeenAt:     now,
 	}
 	saved, err := s.store.Subscriptions.UpsertCandidate(s.store.DB, row)
@@ -832,6 +867,27 @@ func (s *Service) IngestAndEvaluateCandidate(cand matcher.CandidateInput) (*data
 func (s *Service) PipelineHealth() HealthReport {
 	cfg := s.currentConfig()
 	checks := make([]HealthCheckItem, 0, 5)
+
+	// 0. Background scheduler switch check.
+	if cfg != nil && !cfg.Subscription.EffectiveSchedulerEnabled() {
+		checks = append(checks, HealthCheckItem{
+			Key:    "scheduler",
+			Label:  "后台自动巡检",
+			Status: "warn",
+			Detail: "订阅后台自动巡检已手动暂停，已下载完成的 PT 任务、RSS/TG 轮询与定时补搜不会自动执行（可在页面顶部重新开启）",
+		})
+	} else {
+		feedMin := 5
+		if cfg != nil {
+			feedMin = cfg.Subscription.EffectiveFeedPollIntervalMinutes()
+		}
+		checks = append(checks, HealthCheckItem{
+			Key:    "scheduler",
+			Label:  "后台自动巡检",
+			Status: "ok",
+			Detail: fmt.Sprintf("后台调度运行中（每分钟巡检 PT 完成入云与整理状态，每 %d 分钟轮询被动源）", feedMin),
+		})
+	}
 
 	// 1. TMDB API key check.
 	if cfg != nil && strings.TrimSpace(cfg.Organizer.TMDBAPIKey) != "" {
@@ -967,23 +1023,22 @@ func (s *Service) PipelineHealth() HealthReport {
 				Key:        "downloader",
 				Label:      "PT 下载器与硬链落点",
 				Status:     "warn",
-				Detail:     fmt.Sprintf("已启用 %d 个下载器，但 %d 条映射与暂存区跨盘（将退化为复制，建议同盘部署 staging_dir）", downloaderCount, crossDev),
+				Detail:     fmt.Sprintf("已启用 %d 个下载器，但 %d 条映射与自定义暂存区跨盘（清空 staging_dir 可自动使用同盘硬链暂存）", downloaderCount, crossDev),
 				FixSection: "downloaders",
 			})
 		case len(landingChecks) == 0:
 			checks = append(checks, HealthCheckItem{
-				Key:        "downloader",
-				Label:      "PT 下载器与硬链落点",
-				Status:     "warn",
-				Detail:     fmt.Sprintf("已启用 %d 个下载器，建议配置 downloader_path_mappings 与同盘 staging_dir 开启零拷贝硬链入云", downloaderCount),
-				FixSection: "downloaders",
+				Key:    "downloader",
+				Label:  "PT 下载器与硬链落点",
+				Status: "ok",
+				Detail: fmt.Sprintf("已启用 %d 个下载器，将自动按同盘硬链暂存入云（跨容器路径不同时可在下载器设置填写本机对应路径）", downloaderCount),
 			})
 		default:
 			checks = append(checks, HealthCheckItem{
 				Key:    "downloader",
 				Label:  "PT 下载器与硬链落点",
 				Status: "ok",
-				Detail: fmt.Sprintf("已启用 %d 个下载器，%d 条路径映射可读且与暂存区同盘（零拷贝硬链保种就绪）", downloaderCount, len(landingChecks)),
+				Detail: fmt.Sprintf("已启用 %d 个下载器，%d 条落点目录可读且已就绪同盘零拷贝硬链保种", downloaderCount, len(landingChecks)),
 			})
 		}
 	}

@@ -161,6 +161,8 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	admin.GET("/discover/search", discoverMediaHandler)
 	subs := admin.Group("/subscriptions")
 	subs.GET("/health", getSubscriptionHealthHandler)
+	subs.GET("/settings", getSubscriptionSettingsHandler)
+	subs.PUT("/settings", putSubscriptionSettingsHandler)
 	subs.POST("/prepare", prepareSubscriptionHandler)
 	subs.GET("/smart-memory", getSmartMemoryHandler)
 	subs.PATCH("/smart-memory", updateSmartMemoryHandler)
@@ -188,6 +190,7 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	downloaders := admin.Group("/downloaders")
 	downloaders.GET("/tasks", listDownloaderTasksHandler)
 	downloaders.GET("/landing-health", getDownloaderLandingHealthHandler)
+	downloaders.POST("/detect-path", detectDownloaderPathHandler)
 	downloaders.GET("/:instance_id/status", getDownloaderStatusHandler)
 
 	subRules := admin.Group("/subscription-rules")

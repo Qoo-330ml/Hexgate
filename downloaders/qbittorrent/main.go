@@ -70,6 +70,13 @@ func (p *qbPlugin) Manifest() vfsplugin.Manifest {
 					Placeholder: "/downloads/hexgate",
 				},
 				{
+					Key:         "local_save_path",
+					Label:       "本机对应路径（同路径留空）",
+					Type:        "text",
+					Placeholder: "与 qB 路径一致时留空即可",
+					Help:        "仅当 Hexgate 与 qB 容器挂载路径不同时填写；留空则直接同路径读取，并在下载目录内自动同盘硬链暂存",
+				},
+				{
 					Key:         "default_category",
 					Label:       "默认分类",
 					Type:        "text",
@@ -302,7 +309,7 @@ func (q *qbInstance) SubmitDownload(ctx context.Context, req vfsplugin.Downloade
 		savePath = q.defaultSavePath
 	}
 	category := strings.TrimSpace(req.Category)
-	if category == "" {
+	if category == "" && req.AutoTMM == nil {
 		category = q.defaultCategory
 	}
 
@@ -333,6 +340,21 @@ func (q *qbInstance) SubmitDownload(ctx context.Context, req vfsplugin.Downloade
 			// Support both qBittorrent 4.x ("paused") and 5.x ("stopped").
 			_ = w.WriteField("paused", "true")
 			_ = w.WriteField("stopped", "true")
+		}
+		switch strings.ToLower(strings.TrimSpace(req.ContentLayout)) {
+		case "original":
+			_ = w.WriteField("contentLayout", "Original")
+			_ = w.WriteField("root_folder", "true")
+		case "no_subfolder":
+			_ = w.WriteField("contentLayout", "NoSubfolder")
+			_ = w.WriteField("root_folder", "false")
+		}
+		if req.AutoTMM != nil {
+			if *req.AutoTMM {
+				_ = w.WriteField("autoTMM", "true")
+			} else {
+				_ = w.WriteField("autoTMM", "false")
+			}
 		}
 		if req.UploadLimit > 0 {
 			_ = w.WriteField("upLimit", strconv.FormatInt(req.UploadLimit, 10))
@@ -660,6 +682,32 @@ func (q *qbInstance) ResumeTask(ctx context.Context, req vfsplugin.DownloaderHas
 		return nil
 	}
 	return vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "恢复任务失败：qBittorrent 接口或任务不存在 (%s)", hash)
+}
+
+func (q *qbInstance) RecheckTask(ctx context.Context, req vfsplugin.DownloaderHashRequest) error {
+	hash := strings.ToLower(strings.TrimSpace(req.InfoHash))
+	if hash == "" {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "info_hash 不能为空")
+	}
+	form := neturl.Values{}
+	form.Set("hashes", hash)
+	encoded := form.Encode()
+	resp, err := q.doAuthRequest(ctx, func() (*http.Request, error) {
+		r, err := http.NewRequestWithContext(ctx, http.MethodPost, q.baseURL+"/api/v2/torrents/recheck", strings.NewReader(encoded))
+		if err != nil {
+			return nil, err
+		}
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return r, nil
+	})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "触发任务校验失败: HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func (q *qbInstance) SetLocation(ctx context.Context, req vfsplugin.DownloaderMoveRequest) error {

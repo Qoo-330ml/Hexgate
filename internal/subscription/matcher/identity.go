@@ -30,6 +30,7 @@ var (
 	cjkEpRangeRE   = regexp.MustCompile(`第\s*(\d{1,4})\s*[-~至]\s*(\d{1,4})\s*[集话話]`)
 	cjkTotalEpRE   = regexp.MustCompile(`全\s*(\d{1,4})\s*[集话話]`)
 	cjkUpToEpRE    = regexp.MustCompile(`(?:更至|更新至|至)\s*第?\s*(\d{1,4})\s*[集话話]`)
+	cjkNumSeasonRE = regexp.MustCompile(`第\s*([一二三四五六七八九十两兩]{1,3})\s*季`)
 	completePackRE = regexp.MustCompile(`(?i)(?:\bcomplete\b|全集|全季|合集|整季)`)
 )
 
@@ -266,14 +267,65 @@ func hasMovieYearRange(text string) bool {
 	return y1 >= 1900 && y2 > y1
 }
 
+func extractCJKNumSeason(text string) int {
+	m := cjkNumSeasonRE.FindStringSubmatch(text)
+	if len(m) != 2 {
+		return 0
+	}
+	return parseChineseSeasonNumber(m[1])
+}
+
+func parseChineseSeasonNumber(raw string) int {
+	digits := map[rune]int{
+		'一': 1, '二': 2, '两': 2, '兩': 2, '三': 3, '四': 4,
+		'五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
+	}
+	runes := []rune(strings.TrimSpace(raw))
+	if len(runes) == 0 {
+		return 0
+	}
+	if len(runes) == 1 {
+		if runes[0] == '十' {
+			return 10
+		}
+		return digits[runes[0]]
+	}
+	if runes[0] == '十' && len(runes) == 2 {
+		if d := digits[runes[1]]; d > 0 {
+			return 10 + d
+		}
+		return 0
+	}
+	if len(runes) == 2 && runes[1] == '十' {
+		if d := digits[runes[0]]; d > 0 {
+			return d * 10
+		}
+		return 0
+	}
+	if len(runes) == 3 && runes[1] == '十' {
+		hi := digits[runes[0]]
+		lo := digits[runes[2]]
+		if hi > 0 && lo > 0 {
+			return hi*10 + lo
+		}
+	}
+	return 0
+}
+
 // extractEpisodesFromText parses single episode, episode ranges, and season-pack indicators.
 func extractEpisodesFromText(title, subtitle string, seasonHint, episodeHint int) (season int, episodes []int, isPack bool, maxEpHint int) {
 	combined := strings.TrimSpace(title + " " + subtitle)
 	p := organizer.ParseMediaName(title)
 	season = p.Season
+	if season == 0 {
+		season = extractCJKNumSeason(title)
+	}
 	if season == 0 && subtitle != "" {
 		ps := organizer.ParseMediaName(subtitle)
 		season = ps.Season
+		if season == 0 {
+			season = extractCJKNumSeason(subtitle)
+		}
 	}
 	if season == 0 && seasonHint > 0 {
 		season = seasonHint

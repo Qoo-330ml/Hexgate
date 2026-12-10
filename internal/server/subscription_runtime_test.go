@@ -1,10 +1,16 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/gin-gonic/gin"
 )
 
 func TestEffectiveFeedPollIntervalMinutes(t *testing.T) {
@@ -45,5 +51,86 @@ func TestSubscriptionDue(t *testing.T) {
 	}
 	if !subscriptionDue(now, now.Add(-5*time.Minute), 5*time.Minute) {
 		t.Fatalf("expected exact 5m elapsed to satisfy 5m interval")
+	}
+}
+
+func TestSubscriptionSchedulerEnabledDefaultAndToggleAPI(t *testing.T) {
+	// Legacy config with zero-value Enabled: false and nil SchedulerEnabled must default to true.
+	legacyCfg := gcfg.SubscriptionConfig{Enabled: false}
+	if !legacyCfg.EffectiveSchedulerEnabled() {
+		t.Fatalf("expected legacy config without explicit scheduler_enabled to default to enabled=true")
+	}
+	explicitFalse := false
+	pausedCfg := gcfg.SubscriptionConfig{Enabled: false, SchedulerEnabled: &explicitFalse}
+	if pausedCfg.EffectiveSchedulerEnabled() {
+		t.Fatalf("expected explicit scheduler_enabled=false to disable scheduler")
+	}
+
+	tmpCfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := gcfg.Save(tmpCfgPath, &gcfg.Config{
+		Subscription: gcfg.SubscriptionConfig{
+			Enabled:                 false, // simulate legacy serialized false
+			FeedPollIntervalMinutes: 5,
+		},
+	}); err != nil {
+		t.Fatalf("save temp config: %v", err)
+	}
+	oldConfigPath := configPath
+	configPath = tmpCfgPath
+	t.Cleanup(func() { configPath = oldConfigPath })
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/api/subscriptions/settings", getSubscriptionSettingsHandler)
+	r.PUT("/api/subscriptions/settings", putSubscriptionSettingsHandler)
+
+	// 1. GET defaults to scheduler_enabled=true even though legacy enabled was false.
+	w1 := httptest.NewRecorder()
+	r.ServeHTTP(w1, httptest.NewRequest(http.MethodGet, "/api/subscriptions/settings", nil))
+	if w1.Code != http.StatusOK {
+		t.Fatalf("GET settings status = %d, body = %s", w1.Code, w1.Body.String())
+	}
+	var resp1 struct {
+		Data struct {
+			SchedulerEnabled bool `json:"scheduler_enabled"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w1.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("unmarshal GET 1: %v", err)
+	}
+	if !resp1.Data.SchedulerEnabled {
+		t.Fatalf("expected GET settings scheduler_enabled=true by default")
+	}
+
+	// 2. PUT scheduler_enabled=false disables and persists to config.yaml.
+	w2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPut, "/api/subscriptions/settings", bytes.NewBufferString(`{"scheduler_enabled":false}`))
+	req2.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("PUT settings false status = %d, body = %s", w2.Code, w2.Body.String())
+	}
+	loadedFalse, err := gcfg.Load(tmpCfgPath)
+	if err != nil {
+		t.Fatalf("load config after disable: %v", err)
+	}
+	if loadedFalse.Subscription.EffectiveSchedulerEnabled() {
+		t.Fatalf("expected scheduler to be disabled after PUT false")
+	}
+
+	// 3. PUT scheduler_enabled=true re-enables and persists to config.yaml.
+	w3 := httptest.NewRecorder()
+	req3 := httptest.NewRequest(http.MethodPut, "/api/subscriptions/settings", bytes.NewBufferString(`{"scheduler_enabled":true}`))
+	req3.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w3, req3)
+	if w3.Code != http.StatusOK {
+		t.Fatalf("PUT settings true status = %d, body = %s", w3.Code, w3.Body.String())
+	}
+	loadedTrue, err := gcfg.Load(tmpCfgPath)
+	if err != nil {
+		t.Fatalf("load config after enable: %v", err)
+	}
+	if !loadedTrue.Subscription.EffectiveSchedulerEnabled() {
+		t.Fatalf("expected scheduler to be enabled after PUT true")
 	}
 }

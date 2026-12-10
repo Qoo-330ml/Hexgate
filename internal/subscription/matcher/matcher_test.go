@@ -214,3 +214,36 @@ func TestFullKeyQualitySnapshotNeverCollidesWithEmptySentinel(t *testing.T) {
 		t.Fatalf("full-key snapshot must never serialize as empty sentinel '{}'")
 	}
 }
+
+func TestParseCandidateCJKNumeralSeason(t *testing.T) {
+	cases := []struct {
+		title    string
+		subtitle string
+		wantS    int
+	}{
+		{
+			title: "无职转生：到了异世界就拿出真本事 第三季 (2026) 1080P 全14集 内封简繁字幕",
+			wantS: 3,
+		},
+		{
+			title:    "Mushoku Tensei 2021 1080p Blu-ray Remux",
+			subtitle: "无职转生 第一季 01-23Fin",
+			wantS:    1,
+		},
+		{
+			title: "某某综艺 第十二季 2026 1080p",
+			wantS: 12,
+		},
+		{
+			title:    "Mushoku Tensei 2021 1080p Blu-ray Remux AVC FLAC-7³ACG@OurBits",
+			subtitle: "无职转生：到了异世界就拿出真本事 | 01-24【日语+简繁字幕】",
+			wantS:    0,
+		},
+	}
+	for _, tc := range cases {
+		p := ParseCandidate(CandidateInput{Title: tc.title, Subtitle: tc.subtitle})
+		if p.Season != tc.wantS {
+			t.Fatalf("ParseCandidate(%q, %q) Season = %d, want %d", tc.title, tc.subtitle, p.Season, tc.wantS)
+		}
+	}
+}

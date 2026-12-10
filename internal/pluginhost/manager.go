@@ -630,6 +630,31 @@ func (m *Manager) TestEphemeralInstance(ctx context.Context, cfg vfsplugin.Insta
 	return len(entries), mval, nil
 }
 
+// WithEphemeralDownloaderClient registers a temporary downloader plugin instance, runs fn,
+// and always cleans up the ephemeral instance afterwards.
+func (m *Manager) WithEphemeralDownloaderClient(ctx context.Context, cfg vfsplugin.InstanceConfig, fn func(client *vfsplugin.Client, instanceID string) error) error {
+	pluginType := NormalizePluginType(cfg.Type)
+	if pluginType == "" {
+		return fmt.Errorf("下载器插件类型不能为空")
+	}
+	client, err := m.EnsureClient(ctx, pluginType)
+	if err != nil {
+		return err
+	}
+	tmpCfg := cfg
+	tmpCfg.Type = pluginType
+	tmpCfg.ID = fmt.Sprintf("__detect__-%d", time.Now().UnixNano())
+	if err := client.UpsertInstance(ctx, tmpCfg); err != nil {
+		return err
+	}
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = client.DeleteInstance(cleanCtx, tmpCfg.ID)
+	}()
+	return fn(client, tmpCfg.ID)
+}
+
 func (m *Manager) ensureBinaryStarted(ctx context.Context, id, binPath string) (*managedProcess, error) {
 	startMu := m.startLockFor(id)
 	startMu.Lock()

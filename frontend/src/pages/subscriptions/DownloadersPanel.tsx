@@ -3,6 +3,7 @@ import {
   Activity,
   CheckCircle2,
   Download,
+  FolderSearch,
   HardDrive,
   Pencil,
   Plus,
@@ -22,6 +23,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
 import type {
+  DownloaderPathDetectResult,
   DownloaderStatus,
   DownloaderTaskEntry,
   LandingCheckResult,
@@ -102,6 +104,9 @@ export default function DownloadersPanel({ onChanged }: Props) {
   const [form, setForm] = useState<FormState | null>(null)
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
+  const [detecting, setDetecting] = useState(false)
+  const [detectingInstanceID, setDetectingInstanceID] = useState<string | null>(null)
+  const [detectResult, setDetectResult] = useState<DownloaderPathDetectResult | null>(null)
 
   const loadAll = useCallback(async () => {
     setLoading(true)
@@ -157,10 +162,11 @@ export default function DownloadersPanel({ onChanged }: Props) {
   const openCreate = (desc: PluginDescriptor) => {
     setEditingIsNew(true)
     setForm(defaultFormForPlugin(desc))
+    setDetectResult(null)
     setEditOpen(true)
   }
 
-  const openEdit = (inst: PluginInstance) => {
+  const openEdit = (inst: PluginInstance, initialDetect?: DownloaderPathDetectResult | null) => {
     setEditingIsNew(false)
     setForm({
       id: inst.id,
@@ -173,6 +179,7 @@ export default function DownloadersPanel({ onChanged }: Props) {
       insecure_tls: Boolean(inst.insecure_tls),
       extra: { ...(inst.extra || {}) },
     })
+    setDetectResult(initialDetect ?? null)
     setEditOpen(true)
   }
 
@@ -205,6 +212,73 @@ export default function DownloadersPanel({ onChanged }: Props) {
       notify("error", getErrorMessage(err))
     } finally {
       setTesting(false)
+    }
+  }
+
+  const handleDetectDraftPath = async () => {
+    if (!form) return
+    if (!form.base_url.trim()) {
+      notify("error", "请先填写下载器连接地址")
+      return
+    }
+    setDetecting(true)
+    setDetectResult(null)
+    try {
+      const res = await apiFetch("/api/downloaders/detect-path", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(buildPayload(form)),
+      })
+      const data = (await res.json()) as { result?: DownloaderPathDetectResult; error?: string }
+      if (!res.ok || !data.result) throw new Error(data.error || "路径自动检测失败")
+      const r = data.result
+      setDetectResult(r)
+      setForm(prev => {
+        if (!prev) return prev
+        const nextExtra: Record<string, unknown> = { ...prev.extra }
+        if (r.remote_save_path && !String(nextExtra.default_save_path || "").trim()) {
+          nextExtra.default_save_path = r.remote_save_path
+        }
+        if (r.detected) {
+          nextExtra.local_save_path = r.same_path ? "" : (r.suggested_local_field ?? r.local_save_path ?? "")
+        }
+        return { ...prev, extra: nextExtra }
+      })
+      if (r.detected) {
+        notify("success", r.message)
+      } else {
+        notify("info", r.message)
+      }
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    } finally {
+      setDetecting(false)
+    }
+  }
+
+  const handleQuickDetectInstance = async (inst: PluginInstance) => {
+    setDetectingInstanceID(inst.id)
+    try {
+      const res = await apiFetch("/api/downloaders/detect-path", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ instance_id: inst.id, auto_save: true }),
+      })
+      const data = (await res.json()) as { result?: DownloaderPathDetectResult; saved?: boolean; error?: string }
+      if (!res.ok || !data.result) throw new Error(data.error || "路径自动检测失败")
+      const r = data.result
+      if (r.detected) {
+        notify("success", data.saved ? `${r.message}（已自动保存配置）` : r.message)
+        await loadAll()
+        onChanged?.()
+      } else {
+        notify("info", r.message)
+        openEdit(inst, r)
+      }
+    } catch (err: unknown) {
+      notify("error", getErrorMessage(err))
+    } finally {
+      setDetectingInstanceID(null)
     }
   }
 
@@ -384,6 +458,17 @@ export default function DownloadersPanel({ onChanged }: Props) {
                       </p>
                     </div>
                     <div className="flex items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 px-2 text-xs"
+                        disabled={detectingInstanceID === inst.id}
+                        onClick={() => void handleQuickDetectInstance(inst)}
+                        title="自动匹配下载器路径在 Hexgate 内的容器对应路径"
+                      >
+                        <FolderSearch className={`mr-1 h-3.5 w-3.5 ${detectingInstanceID === inst.id ? "animate-pulse" : ""}`} />
+                        {detectingInstanceID === inst.id ? "匹配中..." : "自动匹配路径"}
+                      </Button>
                       <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => openEdit(inst)}>
                         <Pencil className="h-3.5 w-3.5" />
                       </Button>
@@ -407,12 +492,12 @@ export default function DownloadersPanel({ onChanged }: Props) {
             宿主机路径映射与同盘硬链（st_dev）体检
           </CardTitle>
           <CardDescription className="text-xs">
-            在 <code className="rounded bg-muted px-1">config.yaml → subscription.downloader_path_mappings</code> 配置映射，确保与 <code className="rounded bg-muted px-1">staging_dir</code> 同盘实现零拷贝硬链保种
+            支持通过已完成文件指纹或反向哈希探针（空 qB 也适用）一键自动识别容器路径，并在下载目录内自动建立同盘硬链暂存（<code className="rounded bg-muted px-1">.hexgate-staging</code>）；未配置时也会在首个任务下载完成后自动学习
           </CardDescription>
         </CardHeader>
         <CardContent>
           {landingChecks.length === 0 ? (
-            <p className="text-xs text-muted-foreground">尚未配置 downloader_path_mappings（单机直连同路径时可留空，Docker 跨容器强烈建议配置）</p>
+            <p className="text-xs text-muted-foreground">暂无已配置的下载目录可体检（添加下载器并填写默认下载目录后将自动检测同盘硬链状态）</p>
           ) : (
             <div className="space-y-2">
               {landingChecks.map((lc, i) => (
@@ -499,13 +584,77 @@ export default function DownloadersPanel({ onChanged }: Props) {
                 <Input value={form.name} onChange={e => setForm(prev => (prev ? { ...prev, name: e.target.value } : prev))} />
               </div>
               {(activeDesc?.manifest.config_schema?.fields || []).map(renderSchemaField)}
+              {detectResult && (
+                <div
+                  className={`rounded-md border p-2.5 text-xs space-y-1.5 ${
+                    detectResult.detected
+                      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                      : "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 font-medium">
+                    <span>{detectResult.detected ? "路径自动匹配成功" : "未自动命中容器目录"}</span>
+                    <Badge variant="outline" className="text-[10px]">
+                      {detectResult.method === "hash_probe"
+                        ? "反向哈希探针"
+                        : detectResult.method === "fingerprint"
+                          ? "已完成文件指纹"
+                          : "候选目录推荐"}
+                    </Badge>
+                  </div>
+                  <p className="text-[11px] leading-relaxed">{detectResult.message}</p>
+                  {detectResult.detected && detectResult.remote_save_path && (
+                    <p className="text-[11px] font-mono break-all">
+                      {detectResult.remote_save_path} → {detectResult.local_save_path || detectResult.remote_save_path}
+                      {detectResult.same_path ? "（同路径已自动留空）" : "（已自动回填）"}
+                    </p>
+                  )}
+                  {!detectResult.detected && detectResult.candidates && detectResult.candidates.length > 0 && (
+                    <div className="space-y-1 pt-1">
+                      <p className="text-[11px] font-medium">点击以下已挂载目录可直接填入「本机对应路径」：</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {detectResult.candidates.map(cand => (
+                          <button
+                            key={cand.local_path}
+                            type="button"
+                            className="rounded border border-border bg-background px-2 py-0.5 text-[11px] font-mono hover:border-primary hover:text-primary transition-colors"
+                            title={cand.reason || cand.local_path}
+                            onClick={() => {
+                              setForm(prev => {
+                                if (!prev) return prev
+                                const remote = String(prev.extra.default_save_path || detectResult.remote_save_path || "").trim().replace(/\/+$/, "")
+                                const same = remote !== "" && remote === cand.local_path.replace(/\/+$/, "")
+                                return {
+                                  ...prev,
+                                  extra: {
+                                    ...prev.extra,
+                                    default_save_path: remote || detectResult.remote_save_path || "",
+                                    local_save_path: same ? "" : cand.local_path,
+                                  },
+                                }
+                              })
+                              notify("info", `已填入本机对应路径：${cand.local_path}`)
+                            }}
+                          >
+                            {cand.local_path}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
           <DialogFooter className="gap-2">
-            <Button variant="outline" size="sm" onClick={() => void handleTestDraft()} disabled={testing || saving}>
+            <Button variant="outline" size="sm" onClick={() => void handleTestDraft()} disabled={testing || detecting || saving}>
               {testing ? "测试中..." : "测试连接"}
             </Button>
-            <Button size="sm" onClick={() => void handleSave()} disabled={saving}>
+            <Button variant="outline" size="sm" onClick={() => void handleDetectDraftPath()} disabled={detecting || testing || saving}>
+              <FolderSearch className={`mr-1 h-3.5 w-3.5 ${detecting ? "animate-pulse" : ""}`} />
+              {detecting ? "匹配中..." : "自动匹配路径"}
+            </Button>
+            <Button size="sm" onClick={() => void handleSave()} disabled={saving || detecting}>
               {saving ? "保存中..." : "保存配置"}
             </Button>
           </DialogFooter>
