@@ -371,8 +371,8 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
     const apiHash = String(fieldValues.api_hash ?? "").trim()
     const proxyUrl = String(fieldValues.proxy_url ?? "").trim()
 
-    let endpoint = ""
-    let params: Record<string, unknown> = {}
+    let endpoint: string
+    let params: Record<string, unknown>
     if (formToken) {
       if (apiId <= 0 || !apiHash) {
         toast({ variant: "error", text: "请先填写 API ID 和 API Hash" })
