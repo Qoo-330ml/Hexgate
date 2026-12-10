@@ -326,8 +326,27 @@ func (b *serverDeliveryBackend) resolveStorageDriver(storageID string) (actionSt
 		return drv, inst.Name, err
 	}
 	// Fallback to 115 cookie pool via existing buildShareTransferDriver helper.
+	// Unwrap DualDriver.VFS() so callers receive the underlying RemoteVFSDriver
+	// implementing vfs.Driver (StatByPath/MakeDir) and ExecuteActionLong (upload_local).
 	drv, err := buildShareTransferDriver(b.cfg, target)
-	return drv, target, err
+	if err != nil {
+		return nil, target, err
+	}
+	return unwrapActionStorageDriver(drv), target, nil
+}
+
+func unwrapActionStorageDriver(drv actionStorageDriver) actionStorageDriver {
+	if drv == nil {
+		return nil
+	}
+	if holder, ok := drv.(interface{ VFS() vfs.Driver }); ok {
+		if inner := holder.VFS(); inner != nil {
+			if act, ok := inner.(actionStorageDriver); ok {
+				return act
+			}
+		}
+	}
+	return drv
 }
 
 func mapSharePluginError(err error) error {
@@ -652,12 +671,15 @@ func (b *serverDeliveryBackend) UploadStagedDir(ctx context.Context, req subscri
 		if longExec, ok := drv.(interface {
 			ExecuteActionLong(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error)
 		}); ok {
-			_, actErr := longExec.ExecuteActionLong(ctx, "upload_local", map[string]any{
+			actResp, actErr := longExec.ExecuteActionLong(ctx, "upload_local", map[string]any{
 				"dir_id":     targetDirRef,
 				"local_path": localFile,
 				"file_name":  fileName,
 			})
 			if actErr == nil {
+				if actResp != nil && !actResp.OK {
+					return nil, fmt.Errorf("云盘本地上传失败(%s): %s", fileName, firstNonEmpty(strings.TrimSpace(actResp.Message), "云盘返回上传失败"))
+				}
 				uploaded++
 				topLevel = append(topLevel, fileName)
 				continue

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 	"github.com/gin-gonic/gin"
 )
 
@@ -132,5 +135,50 @@ func TestSubscriptionSchedulerEnabledDefaultAndToggleAPI(t *testing.T) {
 	}
 	if !loadedTrue.Subscription.EffectiveSchedulerEnabled() {
 		t.Fatalf("expected scheduler to be enabled after PUT true")
+	}
+}
+
+type stubInnerVFSActionDriver struct {
+	vfs.Driver
+}
+
+func (s *stubInnerVFSActionDriver) ExecuteAction(context.Context, string, map[string]any) (*vfsplugin.ActionResponse, error) {
+	return &vfsplugin.ActionResponse{OK: true}, nil
+}
+
+func (s *stubInnerVFSActionDriver) ExecuteActionLong(context.Context, string, map[string]any) (*vfsplugin.ActionResponse, error) {
+	return &vfsplugin.ActionResponse{OK: true}, nil
+}
+
+type stubDualWrapper struct {
+	inner vfs.Driver
+}
+
+func (w *stubDualWrapper) VFS() vfs.Driver { return w.inner }
+
+func (w *stubDualWrapper) ExecuteAction(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error) {
+	return &vfsplugin.ActionResponse{OK: true}, nil
+}
+
+func TestUnwrapActionStorageDriver_ExposesUnderlyingVFSAndLongAction(t *testing.T) {
+	inner := &stubInnerVFSActionDriver{}
+	wrapped := &stubDualWrapper{inner: inner}
+
+	// Wrapper itself does not implement vfs.Driver or ExecuteActionLong (same as *dualdriver.DualDriver).
+	if _, ok := any(wrapped).(vfs.Driver); ok {
+		t.Fatalf("expected wrapper not to implement vfs.Driver directly")
+	}
+
+	got := unwrapActionStorageDriver(wrapped)
+	if got != inner {
+		t.Fatalf("expected unwrapActionStorageDriver to return underlying VFS action driver")
+	}
+	if _, ok := got.(vfs.Driver); !ok {
+		t.Fatalf("expected unwrapped driver to satisfy vfs.Driver")
+	}
+	if _, ok := got.(interface {
+		ExecuteActionLong(context.Context, string, map[string]any) (*vfsplugin.ActionResponse, error)
+	}); !ok {
+		t.Fatalf("expected unwrapped driver to satisfy ExecuteActionLong")
 	}
 }

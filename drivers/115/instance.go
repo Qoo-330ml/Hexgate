@@ -322,10 +322,29 @@ func (i *instance115) uploadStreamIO(ctx context.Context, dstDirRef, fileName st
 	return i.uploadFromReader(ctx, dstDirRef, fileName, fileSize, tmp)
 }
 
-func (i *instance115) uploadFromReader(ctx context.Context, dstDirRef, fileName string, fileSize int64, rs io.ReadSeeker) error {
+func (i *instance115) resolveUploadDirID(ctx context.Context, dstDirRef string) (string, error) {
 	dirID := strings.TrimSpace(dstDirRef)
 	if dirID == "" || dirID == "/" {
-		dirID = "0"
+		return "0", nil
+	}
+	if strings.HasPrefix(dirID, "/") || strings.Contains(dirID, "/") {
+		cleanPath := "/" + strings.TrimPrefix(dirID, "/")
+		f, err := i.driver.GetFileByPath(ctx, cleanPath)
+		if err != nil {
+			return "", map115Error("stat upload dir", err)
+		}
+		if f == nil || strings.TrimSpace(f.ID) == "" {
+			return "", vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "upload dir not found: %s", cleanPath)
+		}
+		return strings.TrimSpace(f.ID), nil
+	}
+	return dirID, nil
+}
+
+func (i *instance115) uploadFromReader(ctx context.Context, dstDirRef, fileName string, fileSize int64, rs io.ReadSeeker) error {
+	dirID, err := i.resolveUploadDirID(ctx, dstDirRef)
+	if err != nil {
+		return err
 	}
 	if err := i.driver.UploadReader(ctx, dirID, fileName, fileSize, rs); err != nil {
 		return map115Error("upload stream", err)

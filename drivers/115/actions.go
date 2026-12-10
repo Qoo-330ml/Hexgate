@@ -782,9 +782,9 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 		}, nil
 
 	case "upload_local":
-		dirID := paramString(params, "dir_id")
-		if dirID == "" {
-			dirID = "0"
+		dirID, dirErr := i.resolveUploadDirID(ctx, paramString(params, "dir_id"))
+		if dirErr != nil {
+			return nil, dirErr
 		}
 		localPath := paramString(params, "local_path")
 		if localPath == "" {
