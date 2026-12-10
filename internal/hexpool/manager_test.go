@@ -51,19 +51,21 @@ func openTestHexgateStore(t *testing.T) *database.Store {
 }
 
 type fakeRapidDriver struct {
-	mu               sync.Mutex
-	cdnURL           string
-	fileMissing      bool
-	requireRange     bool
-	expectedSignKey  string
-	expectedSignChk  string
-	expectedSignVal  string
-	downloadCalls    int
-	rapidUploadCalls int
-	offlineAddedURLs []string
-	bgPrioritySeen   bool
-	dirs             map[string]*vfs.File
-	children         map[string][]vfs.File
+	mu                  sync.Mutex
+	cdnURL              string
+	fileMissing         bool
+	requireRange        bool
+	expectedSignKey     string
+	expectedSignChk     string
+	expectedSignVal     string
+	downloadCalls       int
+	rapidUploadCalls    int
+	getByPathFreshCalls int
+	listFilesCalls      int
+	offlineAddedURLs    []string
+	bgPrioritySeen      bool
+	dirs                map[string]*vfs.File
+	children            map[string][]vfs.File
 }
 
 func newFakeRapidDriver(cdnURL string) *fakeRapidDriver {
@@ -84,6 +86,7 @@ func (f *fakeRapidDriver) GetFileInfo(_ context.Context, fileID string) (*vfs.Fi
 func (f *fakeRapidDriver) GetFileByPathFresh(ctx context.Context, p string) (*vfs.File, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.getByPathFreshCalls++
 	if vfs.IsBackgroundPriority(ctx) {
 		f.bgPrioritySeen = true
 	}
@@ -96,6 +99,7 @@ func (f *fakeRapidDriver) GetFileByPathFresh(ctx context.Context, p string) (*vf
 func (f *fakeRapidDriver) ListFiles(ctx context.Context, cid string) ([]vfs.File, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listFilesCalls++
 	if vfs.IsBackgroundPriority(ctx) {
 		f.bgPrioritySeen = true
 	}
@@ -434,5 +438,58 @@ func TestHexPoolEndToEndStatus7ChallengeAndSecurityInvariants(t *testing.T) {
 	}
 	if cnt := srcStore.HexPool.CountEnabledPublished(srcStore.DB); cnt != 0 {
 		t.Fatalf("expected stale allowlist entry auto-disabled, still enabled=%d", cnt)
+	}
+}
+
+func TestStartReceiveBatchReusesDirAndListCache(t *testing.T) {
+	store := openTestHexgateStore(t)
+	drv := newFakeRapidDriver("")
+	drv.children["dir_rx"] = []vfs.File{
+		{ID: "existing_1", Name: "Ep01.mkv", Size: 1024, Sha1: "1111111111111111111111111111111111111111"},
+	}
+	cfg := &gcfg.Config{
+		HexPool: gcfg.HexPoolConfig{
+			Enabled:       true,
+			ReceiveDriver: "115接收盘",
+			ReceiveDir:    "/HexPool收件箱",
+		},
+	}
+	mgr := NewManager(ManagerOptions{
+		Store:        store,
+		ConfigLoader: func() *gcfg.Config { return cfg },
+		DriverProvider: func(driverName string) (RapidDriver, string, error) {
+			return drv, driverName, nil
+		},
+	})
+	mgr.batchPace = time.Millisecond
+
+	snap := mgr.StartReceiveBatch([]ReceiveItemRequest{
+		{SHA1: "1111111111111111111111111111111111111111", FileName: "Ep01.mkv", FileSize: 1024},
+		{SHA1: "2222222222222222222222222222222222222222", FileName: "Ep02.mkv", FileSize: 2048},
+		{SHA1: "2222222222222222222222222222222222222222", FileName: "Ep02_dup.mkv", FileSize: 2048},
+		{SHA1: "3333333333333333333333333333333333333333", FileName: "Ep03.mkv", FileSize: 3072},
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, ok := mgr.GetReceiveTask(snap.TaskID)
+		if ok && !cur.Running {
+			if cur.Succeeded != 4 || cur.Failed != 0 {
+				t.Fatalf("expected 4 succeeded, got %+v", cur)
+			}
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	drv.mu.Lock()
+	defer drv.mu.Unlock()
+	if drv.getByPathFreshCalls != 1 {
+		t.Fatalf("expected GetFileByPathFresh called once across 4 batch items, got %d", drv.getByPathFreshCalls)
+	}
+	if drv.listFilesCalls != 1 {
+		t.Fatalf("expected ListFiles called once across 4 batch items, got %d", drv.listFilesCalls)
+	}
+	if drv.rapidUploadCalls != 2 {
+		t.Fatalf("expected 2 rapid upload calls (Ep02 + Ep03), got %d", drv.rapidUploadCalls)
 	}
 }

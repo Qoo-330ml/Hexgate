@@ -1034,11 +1034,12 @@ func (m *Manager) StartReceiveBatch(items []ReceiveItemRequest) *ReceiveTaskStat
 	m.tasksMu.Unlock()
 
 	go func() {
+		batchCache := newReceiveBatchCache()
 		for idx, item := range items {
 			if idx > 0 {
 				time.Sleep(m.batchPace)
 			}
-			res := m.ReceiveFile(context.Background(), item)
+			res := m.receiveFile(context.Background(), item, batchCache)
 			m.tasksMu.Lock()
 			st.Completed++
 			if res.OK {
@@ -1070,7 +1071,23 @@ func (m *Manager) GetReceiveTask(taskID string) (*ReceiveTaskStatus, bool) {
 	return &cp, true
 }
 
+type receiveBatchCache struct {
+	dirs     map[string]*vfs.File
+	existing map[string]map[string]string
+}
+
+func newReceiveBatchCache() *receiveBatchCache {
+	return &receiveBatchCache{
+		dirs:     make(map[string]*vfs.File),
+		existing: make(map[string]map[string]string),
+	}
+}
+
 func (m *Manager) ReceiveFile(ctx context.Context, req ReceiveItemRequest) ReceiveResult {
+	return m.receiveFile(ctx, req, nil)
+}
+
+func (m *Manager) receiveFile(ctx context.Context, req ReceiveItemRequest, batchCache *receiveBatchCache) ReceiveResult {
 	startTime := time.Now()
 	cfg := m.currentConfig()
 	shaNorm, err := hexpoolproto.ValidateSHA1(req.SHA1)
@@ -1118,16 +1135,54 @@ func (m *Manager) ReceiveFile(ctx context.Context, req ReceiveItemRequest) Recei
 		return res
 	}
 
-	targetDir, err := ensureRemoteDir(ctx, drv, receiveDir)
-	if err != nil {
-		res.Method = "failed"
-		res.ErrorMessage = fmt.Sprintf("准备接收目录失败: %v", err)
-		record("failed", "rapid", "", res.ErrorMessage)
-		return res
+	cleanReceiveDir := path.Clean("/" + strings.TrimSpace(receiveDir))
+	dirCacheKey := resolvedDriver + "\x00" + cleanReceiveDir
+	var targetDir *vfs.File
+	if batchCache != nil {
+		targetDir = batchCache.dirs[dirCacheKey]
+	}
+	if targetDir == nil {
+		targetDir, err = ensureRemoteDir(ctx, drv, receiveDir)
+		if err != nil {
+			res.Method = "failed"
+			res.ErrorMessage = fmt.Sprintf("准备接收目录失败: %v", err)
+			record("failed", "rapid", "", res.ErrorMessage)
+			return res
+		}
+		if batchCache != nil && targetDir != nil {
+			batchCache.dirs[dirCacheKey] = targetDir
+		}
 	}
 
 	// Idempotency check: skip if identical SHA1 already exists in target directory.
-	if children, listErr := drv.ListFiles(ctx, targetDir.ID); listErr == nil {
+	// In batch mode, reuse the target directory's SHA1 index across items to avoid N repeated ListFiles calls.
+	listCacheKey := resolvedDriver + "\x00" + targetDir.ID
+	if batchCache != nil {
+		shaMap, ok := batchCache.existing[listCacheKey]
+		if !ok {
+			if children, listErr := drv.ListFiles(ctx, targetDir.ID); listErr == nil {
+				shaMap = make(map[string]string, len(children))
+				for _, ch := range children {
+					if !ch.IsDir() {
+						if s := strings.ToUpper(strings.TrimSpace(ch.Sha1)); s != "" {
+							shaMap[s] = ch.ID
+						}
+					}
+				}
+				batchCache.existing[listCacheKey] = shaMap
+			}
+		}
+		if shaMap != nil {
+			if existingID, found := shaMap[shaNorm]; found {
+				res.OK = true
+				res.Existed = true
+				res.Method = "existed"
+				res.FileID = existingID
+				record("skipped", "rapid", "", "目标目录已存在同 SHA1 文件")
+				return res
+			}
+		}
+	} else if children, listErr := drv.ListFiles(ctx, targetDir.ID); listErr == nil {
 		for _, ch := range children {
 			if !ch.IsDir() && strings.EqualFold(ch.Sha1, shaNorm) {
 				res.OK = true
@@ -1140,12 +1195,25 @@ func (m *Manager) ReceiveFile(ctx context.Context, req ReceiveItemRequest) Recei
 		}
 	}
 
+	markCachedSHA1 := func(fileID string) {
+		if batchCache == nil {
+			return
+		}
+		shaMap := batchCache.existing[listCacheKey]
+		if shaMap == nil {
+			shaMap = make(map[string]string)
+			batchCache.existing[listCacheKey] = shaMap
+		}
+		shaMap[shaNorm] = fileID
+	}
+
 	// Step 1: First rapid upload attempt without sign_key/sign_val.
 	created, err := drv.RapidUploadBySHA1(ctx, targetDir.ID, fileName, req.FileSize, shaNorm, "", "")
 	if err == nil && created != nil {
 		res.OK = true
 		res.Method = "rapid"
 		res.FileID = created.ID
+		markCachedSHA1(created.ID)
 		record("success", "rapid", "direct", "")
 		if cfg.AutoPipeline && m.pipelineHook != nil {
 			m.pipelineHook(ctx, resolvedDriver, receiveDir, fileName, req)
@@ -1175,6 +1243,7 @@ func (m *Manager) ReceiveFile(ctx context.Context, req ReceiveItemRequest) Recei
 					res.Method = "rapid"
 					res.FileID = created.ID
 					res.HolderAlias = chResp.HolderNodeAlias
+					markCachedSHA1(created.ID)
 					record("success", "rapid", chResp.HolderNodeAlias, "")
 					if cfg.AutoPipeline && m.pipelineHook != nil {
 						m.pipelineHook(ctx, resolvedDriver, receiveDir, fileName, req)

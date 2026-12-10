@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -327,6 +328,10 @@ func (u *Uploader) getDriverForTask(taskIndex int) (UploadDriver, error) {
 	return dd, nil
 }
 
+type uploadPathResolver interface {
+	GetFileByPath(ctx context.Context, path string) (*vfs.File, error)
+}
+
 func (u *Uploader) ensureRemoteDir(ctx context.Context, d UploadDriver, idx *remotePathIndex, remotePath string) (string, error) {
 	normalized := normalizeRemotePath(remotePath)
 	if normalized == "" {
@@ -349,6 +354,29 @@ func (u *Uploader) ensureRemoteDir(ctx context.Context, d UploadDriver, idx *rem
 				currentDirID = cachedID
 				startIdx = i
 				break
+			}
+		}
+	}
+
+	// 若目标目录尚未命中本地索引，优先用 GetFileByPath（115 底层走 files/getid）1 次直达，避免逐层 ListFiles。
+	if startIdx < len(parts) {
+		if resolver, ok := d.(uploadPathResolver); ok {
+			if existing, err := resolver.GetFileByPath(ctx, normalized); err == nil && existing != nil && existing.ID != "" && existing.IsDir() {
+				if idx != nil {
+					idx.cacheDirID(normalized, existing.ID)
+				}
+				return existing.ID, nil
+			}
+			if startIdx == 0 && len(parts) > 1 {
+				parentPath := strings.Join(parts[:len(parts)-1], "/")
+				if parentFile, err := resolver.GetFileByPath(ctx, parentPath); err == nil && parentFile != nil && parentFile.ID != "" && parentFile.IsDir() {
+					currentPath = parentPath
+					currentDirID = parentFile.ID
+					startIdx = len(parts) - 1
+					if idx != nil {
+						idx.cacheDirID(parentPath, parentFile.ID)
+					}
+				}
 			}
 		}
 	}
@@ -420,6 +448,17 @@ func (u *Uploader) resolveRemoteDir(ctx context.Context, d UploadDriver, remoteP
 	normalized := normalizeRemotePath(remotePath)
 	if normalized == "" {
 		return "0", nil
+	}
+
+	if resolver, ok := d.(uploadPathResolver); ok {
+		if existing, err := resolver.GetFileByPath(ctx, normalized); err == nil && existing != nil && existing.ID != "" {
+			if !existing.IsDir() {
+				return "", fmt.Errorf("远程路径不是目录: %s", normalized)
+			}
+			return existing.ID, nil
+		} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", err
+		}
 	}
 
 	parts := strings.Split(normalized, "/")

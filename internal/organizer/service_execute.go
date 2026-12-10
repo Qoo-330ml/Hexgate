@@ -186,6 +186,12 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				s.log("info", "复用已有剧集目录: %s -> %s", currentPath, sourcePath(actions[0].DestPath, filepath.Base(currentPath)))
 			}
 		}
+		type dupDeleteItem struct {
+			path   string
+			action organizerAction
+			file   *vfs.File
+		}
+		var dupDeletes []dupDeleteItem
 		for _, action := range actions {
 			if mergedTVRoot {
 				break
@@ -220,13 +226,8 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 							s.log("warn", "目标路径已存在不同文件，保留源文件避免误删: src=%s dst=%s", currentPath, action.TargetPath)
 							continue
 						}
-						if err := drv.Delete(ctx, file.ID); err != nil {
-							stats.failed++
-							s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("删除重复来源文件失败: %v", err)})
-							s.log("error", "删除重复来源文件失败 [%s]: %v", currentPath, err)
-							continue
-						}
-						pathCache.deletePath(currentPath)
+						dupDeletes = append(dupDeletes, dupDeleteItem{path: currentPath, action: action, file: file})
+						continue
 					}
 					stats.skipped++
 					s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "skipped", "current_path": action.TargetPath, "message": "目标剧集已存在"})
@@ -240,6 +241,34 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				action organizerAction
 				file   *vfs.File
 			}{path: currentPath, action: action, file: file})
+		}
+		if len(dupDeletes) > 0 {
+			dupIDs := make([]string, 0, len(dupDeletes))
+			for _, item := range dupDeletes {
+				dupIDs = append(dupIDs, item.file.ID)
+			}
+			if err := drv.Delete(ctx, dupIDs...); err == nil {
+				for _, item := range dupDeletes {
+					pathCache.deletePath(item.path)
+					stats.skipped++
+					s.updateOrganizerRecord(item.action.RecordID, map[string]any{"status": "skipped", "current_path": item.action.TargetPath, "message": "目标剧集已存在"})
+					s.log("info", "目标剧集已存在，已批量清理重复源文件: %s", item.action.TargetPath)
+				}
+			} else {
+				// 批量删除失败时降级逐条删除，确保单条错误状态准确记录。
+				for _, item := range dupDeletes {
+					if derr := drv.Delete(ctx, item.file.ID); derr != nil {
+						stats.failed++
+						s.updateOrganizerRecord(item.action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("删除重复来源文件失败: %v", derr)})
+						s.log("error", "删除重复来源文件失败 [%s]: %v", item.path, derr)
+						continue
+					}
+					pathCache.deletePath(item.path)
+					stats.skipped++
+					s.updateOrganizerRecord(item.action.RecordID, map[string]any{"status": "skipped", "current_path": item.action.TargetPath, "message": "目标剧集已存在"})
+					s.log("info", "目标剧集已存在，跳过重复文件: %s", item.action.TargetPath)
+				}
+			}
 		}
 		if len(fileIDs) == 0 {
 			continue

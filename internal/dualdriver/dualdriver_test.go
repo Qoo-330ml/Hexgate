@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
@@ -223,5 +224,37 @@ func TestDualDriverListFlatFilesWithPaths(t *testing.T) {
 	}
 	if !truncated || len(files) != 1 || files[0].PickCode != "pc_1" || files[0].Sha1 != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" {
 		t.Fatalf("unexpected result: truncated=%v files=%+v", truncated, files)
+	}
+}
+
+func TestDualDriverExportStrmDirTreeEntries(t *testing.T) {
+	stub := &stubLongActionVFSDriver{
+		stubVFSDriver: stubVFSDriver{kind: vfs.Kind115, name: "acc115"},
+		resp: &vfsplugin.ActionResponse{
+			OK: true,
+			Data: map[string]any{
+				"entries": []vfsplugin.Entry{
+					{
+						ID:       "f1",
+						ParentID: "cid_root",
+						Name:     "Movie.mkv",
+						Path:     "video/Movie.mkv",
+						Size:     1024,
+						Ref:      "pc_movie",
+					},
+				},
+			},
+		},
+	}
+	d := NewVFSDriver(stub)
+	files, err := d.ExportStrmDirTreeEntries(context.Background(), "cid_root", "/video", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("ExportStrmDirTreeEntries error: %v", err)
+	}
+	if !stub.usedLong || stub.lastActionID != "export_strm_dir_tree" {
+		t.Fatalf("expected ExecuteActionLong(export_strm_dir_tree), got usedLong=%v action=%q", stub.usedLong, stub.lastActionID)
+	}
+	if len(files) != 1 || files[0].PickCode != "pc_movie" {
+		t.Fatalf("unexpected entries: %+v", files)
 	}
 }

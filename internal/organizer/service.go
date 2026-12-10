@@ -3,6 +3,7 @@ package organizer
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -156,12 +157,28 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 	}
 
 	s.log("info", "开始任务 #%d (%s): %s", index, task.Name, task.SourcePath)
-	treePaths, err := drv.ExportDirTree(ctx, source.ID, 5*time.Minute)
-	if err != nil {
-		return RunResult{}, fmt.Errorf("导出来源目录树失败: %w", err)
+	var treePaths []string
+	if entries, entryErr := drv.ExportDirTreeEntries(ctx, source.ID, task.SourcePath, 5*time.Minute); entryErr == nil {
+		pathCache.preloadTree(task.SourcePath, entries)
+		treePaths = make([]string, 0, len(entries))
+		for _, entry := range entries {
+			if p := strings.TrimSpace(entry.Path); p != "" {
+				treePaths = append(treePaths, p)
+			}
+		}
+		s.log("info", "扁平目录树扫描完成并已预热缓存: %d 个条目", len(entries))
+	} else {
+		if ctx.Err() != nil {
+			return RunResult{}, fmt.Errorf("导出来源目录树失败: %w", entryErr)
+		}
+		s.log("warn", "扁平目录树扫描失败，回退 export_dir: %v", entryErr)
+		treePaths, err = drv.ExportDirTree(ctx, source.ID, 5*time.Minute)
+		if err != nil {
+			return RunResult{}, fmt.Errorf("导出来源目录树失败: %w", err)
+		}
+		s.log("info", "目录树临时缓存已生成: %d 个条目", len(treePaths))
 	}
 	root := buildTreeFromPaths(task.SourcePath, treePaths, mediaExts)
-	s.log("info", "目录树临时缓存已生成: %d 个条目", len(treePaths))
 	shareCtx, err := s.applyShareTransferOriginalNameFilter(ctx, drv, pathCache, index, task, mediaExts, root, hint)
 	if err != nil {
 		return RunResult{}, fmt.Errorf("筛选分享转存快照失败: %w", err)

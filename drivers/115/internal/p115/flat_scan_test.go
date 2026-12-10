@@ -2,11 +2,13 @@ package p115
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Qoo-330ml/Hexgate/drivers/115/internal/p115/models"
 	sdkdriver "github.com/Qoo-330ml/Hexgate/drivers/115/internal/p115/sdk"
@@ -148,5 +150,93 @@ func TestListFlatFilesWithPathsPaginationFilterAndTruncate(t *testing.T) {
 	}
 	if !truncatedCap || len(filesCap) != 2 || listCalls != 1 {
 		t.Fatalf("expected truncated=true, len=2, listCalls=1; got truncated=%v len=%d listCalls=%d", truncatedCap, len(filesCap), listCalls)
+	}
+}
+
+func TestExportAndWalkAvoidSkimFiles(t *testing.T) {
+	var skimCalls, downfilesCalls, downfoldersCalls, flatListCalls int
+
+	origTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+	mockRT := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case req.URL.Path == "/files/file":
+			skimCalls++
+			return nil, fmt.Errorf("unexpected skimFiles call")
+		case req.URL.Path == "/app/chrome/downfiles":
+			downfilesCalls++
+			return nil, fmt.Errorf("unexpected downfiles call")
+		case req.URL.Path == "/files/get_info":
+			return jsonHTTPResponse(`{"state":true,"data":[{"cid":"cid_root","n":"每日更新","pc":"pc_root"}]}`), nil
+		case req.URL.Path == "/app/chrome/downfolders":
+			downfoldersCalls++
+			return jsonHTTPResponse(`{"state":true,"data":{"list":[{"fid":"cid_s1","fn":"Season 01","pid":"cid_root"}],"has_next_page":false,"count":1}}`), nil
+		case req.URL.Path == "/files":
+			flatListCalls++
+			if req.URL.Query().Get("show_dir") != "0" {
+				t.Errorf("expected show_dir=0, got %q", req.URL.Query().Get("show_dir"))
+			}
+			return jsonHTTPResponse(`{"state":true,"cid":"cid_root","count":1,"data":[{"fid":"f1","cid":"cid_s1","n":"Show.S01E01.mkv","s":4096,"sha":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","pc":"pc_f1"}]}`), nil
+		default:
+			t.Fatalf("unexpected request: %s %s", req.Method, req.URL.String())
+			return nil, nil
+		}
+	})
+	http.DefaultTransport = mockRT
+
+	sdkCli := sdkdriver.New(sdkdriver.WithClient(&http.Client{Transport: mockRT}))
+	drv := &Driver115{client: sdkCli, cookie: "UID=1; CID=2; SEID=3; KID=4"}
+
+	// 1. ExportDirTreeEntries uses show_dir=0 + downfolders (0 skimFiles, 0 downfiles)
+	entries, err := drv.ExportDirTreeEntries(context.Background(), "cid_root", "/video/每日更新", time.Minute)
+	if err != nil {
+		t.Fatalf("ExportDirTreeEntries failed: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 1 dir + 1 file, got %+v", entries)
+	}
+	if entries[0].IsDirFlag != 1 || entries[0].Path != "video/每日更新/Season 01" {
+		t.Fatalf("unexpected dir entry: %+v", entries[0])
+	}
+	if entries[1].Path != "video/每日更新/Season 01/Show.S01E01.mkv" || entries[1].Sha1 != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" || entries[1].PickCode != "pc_f1" {
+		t.Fatalf("unexpected file entry: %+v", entries[1])
+	}
+
+	// 2. ExportStrmDirTreeEntries uses show_dir=0 + downfolders (0 skimFiles, 0 downfiles)
+	strmEntries, err := drv.ExportStrmDirTreeEntries(context.Background(), "cid_root", "/video/每日更新", time.Minute)
+	if err != nil {
+		t.Fatalf("ExportStrmDirTreeEntries failed: %v", err)
+	}
+	if len(strmEntries) != 2 || strmEntries[1].PickCode != "pc_f1" {
+		t.Fatalf("unexpected strmEntries: %+v", strmEntries)
+	}
+
+	// 3. WalkDownloadDirEntries streams folders + files without skimFiles/downfiles
+	var walked []models.File
+	if err := drv.WalkDownloadDirEntries(context.Background(), "pc_root", "cid_root", "/video/每日更新", func(f models.File) error {
+		walked = append(walked, f)
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkDownloadDirEntries failed: %v", err)
+	}
+	if len(walked) != 2 || walked[1].Sha1 != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" {
+		t.Fatalf("unexpected walked entries: %+v", walked)
+	}
+
+	// 4. DownloadDirs uses show_dir=0 + downfolders without skimFiles/downfiles
+	dlEntries, err := drv.DownloadDirs(context.Background(), "pc_root", "cid_root", "/video/每日更新")
+	if err != nil {
+		t.Fatalf("DownloadDirs failed: %v", err)
+	}
+	if len(dlEntries) != 2 {
+		t.Fatalf("unexpected DownloadDirs entries: %+v", dlEntries)
+	}
+
+	if skimCalls != 0 || downfilesCalls != 0 {
+		t.Fatalf("expected 0 skimFiles and 0 downfiles calls, got skim=%d downfiles=%d", skimCalls, downfilesCalls)
+	}
+	if downfoldersCalls != 4 || flatListCalls != 4 {
+		t.Fatalf("expected 4 downfolders + 4 flat list calls across 4 ops, got downfolders=%d flat=%d", downfoldersCalls, flatListCalls)
 	}
 }

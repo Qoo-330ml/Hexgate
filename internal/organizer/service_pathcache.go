@@ -81,6 +81,48 @@ func (c *organizerPathCache) existingFile(ctx context.Context, path string) (*vf
 	return c.getFile(clean), nil
 }
 
+type organizerPathResolver interface {
+	GetFileByPath(ctx context.Context, path string) (*vfs.File, error)
+}
+
+func (c *organizerPathCache) preloadTree(rootPath string, entries []vfs.File) {
+	if c == nil {
+		return
+	}
+	cleanRoot := cleanRemotePath(rootPath)
+	if cleanRoot != "" {
+		c.listedDirs[cleanRoot] = true
+	}
+	for i := range entries {
+		entry := entries[i]
+		p := cleanRemotePath(entry.Path)
+		if p == "" {
+			continue
+		}
+		c.cacheFile(p, &entry)
+		if entry.IsDir() {
+			c.listedDirs[p] = true
+		}
+	}
+}
+
+func (c *organizerPathCache) cachedDirectChildren(dirPath string) ([]vfs.File, bool) {
+	clean := cleanRemotePath(dirPath)
+	if !c.listedDirs[clean] {
+		return nil, false
+	}
+	var children []vfs.File
+	for p, f := range c.filesByPath {
+		if p == "" || f == nil {
+			continue
+		}
+		if remoteDir(p) == clean {
+			children = append(children, *f)
+		}
+	}
+	return children, true
+}
+
 func (c *organizerPathCache) ensureDir(ctx context.Context, path string) (*vfs.File, error) {
 	clean := cleanRemotePath(path)
 	if clean == "" {
@@ -96,11 +138,45 @@ func (c *organizerPathCache) ensureDir(ctx context.Context, path string) (*vfs.F
 		return file, nil
 	}
 
+	// 若父目录尚未列举缓存，优先用 GetFileByPath（115 底层走 files/getid）1 次直达已存在深层目录，避免逐级 ListFiles。
+	parentDir := remoteDir(clean)
+	if !c.listedDirs[parentDir] {
+		if resolver, ok := c.drv.(organizerPathResolver); ok {
+			if existing, err := resolver.GetFileByPath(ctx, clean); err == nil && existing != nil && existing.ID != "" {
+				if !existing.IsDir() {
+					return nil, fmt.Errorf("路径已存在但不是目录: %s", clean)
+				}
+				c.cacheFile(clean, existing)
+				return c.getFile(clean), nil
+			}
+			// 目标目录不存在时，若父目录本身未缓存，尝试 1 次定位父目录避免从根逐级 ListFiles。
+			if parentDir != "" && c.getFile(parentDir) == nil {
+				if parentFile, err := resolver.GetFileByPath(ctx, parentDir); err == nil && parentFile != nil && parentFile.ID != "" && parentFile.IsDir() {
+					c.cacheFile(parentDir, parentFile)
+				}
+			}
+		}
+	}
+
 	parts := strings.Split(clean, "/")
 	currentPath := ""
 	parentID := "0"
 	var current *vfs.File
-	for _, part := range parts {
+	startIdx := 0
+	for i := len(parts); i >= 1; i-- {
+		prefix := strings.Join(parts[:i], "/")
+		if existing := c.getFile(prefix); existing != nil && existing.ID != "" {
+			if !existing.IsDir() {
+				return nil, fmt.Errorf("路径已存在但不是目录: %s", prefix)
+			}
+			currentPath = prefix
+			parentID = existing.ID
+			current = existing
+			startIdx = i
+			break
+		}
+	}
+	for _, part := range parts[startIdx:] {
 		nextPath := joinRemotePath(currentPath, part)
 		if existing := c.getFile(nextPath); existing != nil && existing.ID != "" {
 			if !existing.IsDir() {
@@ -156,6 +232,12 @@ func (c *organizerPathCache) prepareTVRootMerge(ctx context.Context, sourceRoot,
 	if source.ID == target.ID {
 		return nil, nil, false, nil
 	}
+	if cached, ok := c.cachedDirectChildren(sourceRoot); ok {
+		if len(cached) == 0 {
+			return nil, nil, false, nil
+		}
+		return target, cached, true, nil
+	}
 	children, err := c.drv.ListFiles(ctx, source.ID)
 	if err != nil {
 		return nil, nil, false, err
@@ -199,6 +281,15 @@ func (c *organizerPathCache) ensureDirID(ctx context.Context, path string) (stri
 	}
 	if clean == "" {
 		return "0", nil
+	}
+	if resolver, ok := c.drv.(organizerPathResolver); ok {
+		if existing, err := resolver.GetFileByPath(ctx, clean); err == nil && existing != nil && existing.ID != "" {
+			if !existing.IsDir() {
+				return "", fmt.Errorf("路径已存在但不是目录: %s", clean)
+			}
+			c.cacheFile(clean, existing)
+			return existing.ID, nil
+		}
 	}
 	parent := remoteDir(clean)
 	if err := c.ensureListed(ctx, parent); err != nil {

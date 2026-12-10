@@ -3,6 +3,7 @@ package dualdriver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -322,6 +323,37 @@ func (d *DualDriver) ExportDirTreeEntries(ctx context.Context, dirID, rootPath s
 }
 
 func (d *DualDriver) ExportStrmDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]vfs.File, error) {
+	if d == nil || d.vfsDriver == nil {
+		return nil, fmt.Errorf("存储驱动不可用")
+	}
+	if d.vfsDriver.Kind() == vfs.Kind115 {
+		if _, ok := d.vfsDriver.(vfs.ActionRunner); ok {
+			params := map[string]any{
+				"dir_id":    dirID,
+				"root_path": rootPath,
+			}
+			if timeout > 0 {
+				params["timeout_seconds"] = int(timeout.Seconds())
+			}
+			resp, err := d.executeLongAction(ctx, "export_strm_dir_tree", params)
+			if err == nil && resp != nil && resp.Data != nil {
+				raw, _ := json.Marshal(resp.Data["entries"])
+				var entries []vfsplugin.Entry
+				if uerr := json.Unmarshal(raw, &entries); uerr == nil {
+					out := make([]vfs.File, 0, len(entries))
+					for i := range entries {
+						if f := vfs.PluginEntryToFile(&entries[i]); f != nil {
+							out = append(out, *f)
+						}
+					}
+					return out, nil
+				}
+			}
+			if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+				return nil, err
+			}
+		}
+	}
 	return d.ExportDirTreeEntries(ctx, dirID, rootPath, timeout)
 }
 

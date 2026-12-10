@@ -656,6 +656,11 @@ func (d *Driver115) ExportDirTreeEntries(ctx context.Context, dirID, rootPath st
 }
 
 func (d *Driver115) ExportStrmDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]models.File, error) {
+	if files, _, err := d.listFlatTreeEntries(ctx, dirID, "", rootPath, true, 0, nil); err == nil {
+		return files, nil
+	} else {
+		log.Warnf("STRM 扁平同步失败，回退 downfiles 常规同步: %v", err)
+	}
 	root, err := d.GetFileInfo(ctx, dirID)
 	if err != nil {
 		return nil, fmt.Errorf("获取 STRM 源目录信息失败: %w", err)
@@ -672,13 +677,23 @@ func (d *Driver115) ExportStrmDirTreeEntries(ctx context.Context, dirID, rootPat
 }
 
 func (d *Driver115) exportDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration, requireSHA1 bool) ([]models.File, error) {
-	if root, err := d.GetFileInfo(ctx, dirID); err == nil && root != nil && root.PickCode != "" {
-		files, err := d.downloadDirs(ctx, root.PickCode, dirID, rootPath, requireSHA1)
-		if err == nil && len(files) > 0 {
-			return files, nil
-		}
-		if err != nil {
-			log.Warnf("downfiles/downfolders 常规同步失败，回退 export_dir: %v", err)
+	// 优先使用 show_dir=0 + downfolders 扁平拉取：天然带完整 Name/Size/PickCode/SHA1，避免 downfiles + skimFiles 的 O(N) 逐文件请求。
+	if files, _, err := d.listFlatTreeEntries(ctx, dirID, "", rootPath, true, 0, nil); err == nil {
+		return files, nil
+	} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		log.Warnf("扁平目录树同步失败，回退 downfiles/export_dir: %v", err)
+	} else {
+		return nil, err
+	}
+	if !requireSHA1 {
+		if root, err := d.GetFileInfo(ctx, dirID); err == nil && root != nil && root.PickCode != "" {
+			files, err := d.downloadDirs(ctx, root.PickCode, dirID, rootPath, false)
+			if err == nil && len(files) > 0 {
+				return files, nil
+			}
+			if err != nil {
+				log.Warnf("downfiles/downfolders 常规同步失败，回退 export_dir: %v", err)
+			}
 		}
 	}
 	paths, err := d.ExportDirTree(ctx, dirID, timeout)
@@ -692,6 +707,13 @@ func (d *Driver115) exportDirTreeEntries(ctx context.Context, dirID, rootPath st
 }
 
 func (d *Driver115) DownloadDirs(ctx context.Context, dirPickCode, rootID, rootPath string) ([]models.File, error) {
+	if files, _, err := d.listFlatTreeEntries(ctx, rootID, dirPickCode, rootPath, true, 0, nil); err == nil {
+		return files, nil
+	} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return nil, err
+	} else {
+		log.Warnf("DownloadDirs 扁平拉取失败，回退 downfiles: %v", err)
+	}
 	return d.downloadDirs(ctx, dirPickCode, rootID, rootPath, true)
 }
 
@@ -738,56 +760,81 @@ func buildDirPathResolver(rootID, rootPath string, folders []downloadDirFolder) 
 	return resolveDirPath
 }
 
-// ListFlatFilesWithPaths enumerates descendant files under dirID with minimal 115 API requests:
+// walkFlatTreeEntries enumerates descendant folders (when includeDirs=true) and files under dirID
+// with minimal 115 API requests:
 // 1) Fetch the directory's folder hierarchy via proapi downfolders (per_page=5000);
 // 2) Paginate descendant files via /files?show_dir=0&limit=1150 (native sha1/pick_code/size/cid);
-// 3) Reconstruct full paths from each file's parent cid.
-// When maxFiles > 0, stops early once maxFiles matching entries have been collected and returns truncated=true
-// if additional items remain.
-func (d *Driver115) ListFlatFilesWithPaths(
+// 3) Reconstruct full paths from each file's parent cid and stream entries to consume.
+func (d *Driver115) walkFlatTreeEntries(
 	ctx context.Context,
-	dirID, rootPath string,
+	dirID, dirPickCode, rootPath string,
+	includeDirs bool,
 	maxFiles int,
 	filter func(models.File) bool,
-) ([]models.File, bool, error) {
+	consume func(models.File) error,
+) (bool, error) {
 	dirID = strings.TrimSpace(dirID)
+	dirPickCode = strings.TrimSpace(dirPickCode)
+	if dirID == "" && dirPickCode != "" {
+		dirID = pickCodeToIDString(dirPickCode)
+	}
 	if dirID == "" || dirID == "0" {
-		return nil, false, fmt.Errorf("扁平扫描需要具体子目录 ID")
+		return false, fmt.Errorf("扁平扫描需要具体子目录 ID")
 	}
 	cleanRoot := strings.Trim(filepath.Clean(rootPath), "/")
 	if cleanRoot == "." {
 		cleanRoot = ""
 	}
 
-	root, err := d.GetFileInfo(ctx, dirID)
-	if err != nil {
-		return nil, false, fmt.Errorf("获取目录信息失败: %w", err)
-	}
-	if root == nil || strings.TrimSpace(root.PickCode) == "" {
-		return nil, false, fmt.Errorf("目录 %s 缺少有效 pickCode", dirID)
+	if dirPickCode == "" {
+		root, err := d.GetFileInfo(ctx, dirID)
+		if err != nil {
+			return false, fmt.Errorf("获取目录信息失败: %w", err)
+		}
+		if root == nil || strings.TrimSpace(root.PickCode) == "" {
+			return false, fmt.Errorf("目录 %s 缺少有效 pickCode", dirID)
+		}
+		dirPickCode = strings.TrimSpace(root.PickCode)
 	}
 
-	folders, err := d.downloadDirFolders(ctx, strings.TrimSpace(root.PickCode))
+	folders, err := d.downloadDirFolders(ctx, dirPickCode)
 	if err != nil {
-		return nil, false, fmt.Errorf("拉取目录结构失败: %w", err)
+		return false, fmt.Errorf("拉取目录结构失败: %w", err)
 	}
 	resolveDirPath := buildDirPathResolver(dirID, cleanRoot, folders)
 
-	results := make([]models.File, 0, 128)
+	if includeDirs {
+		for _, folder := range folders {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if err := consume(models.File{
+				ID:        folder.ID,
+				CID:       folder.ParentID,
+				Name:      folder.Name,
+				Path:      resolveDirPath(folder.ID),
+				IsDirFlag: 1,
+			}); err != nil {
+				return false, err
+			}
+		}
+	}
+
 	var offset int64
+	emittedFiles := 0
 	truncated := false
 
 	for {
 		if err := ctx.Err(); err != nil {
-			return results, false, err
+			return false, err
 		}
 		client, err := d.getSDKClient(ctx)
 		if err != nil {
-			return nil, false, fmt.Errorf("sdk client not initialized: %w", err)
+			return false, fmt.Errorf("sdk client not initialized: %w", err)
 		}
 		pageFiles, rawCount, totalCount, nextOffset, err := client.ListFlatPage(dirID, offset, sdkdriver.MaxDirPageLimit)
 		if err != nil {
-			return nil, false, fmt.Errorf("扁平拉取文件列表失败 (offset=%d): %w", offset, err)
+			return false, fmt.Errorf("扁平拉取文件列表失败 (offset=%d): %w", offset, err)
 		}
 		if rawCount == 0 {
 			break
@@ -804,23 +851,58 @@ func (d *Driver115) ListFlatFilesWithPaths(
 			if filter != nil && !filter(mf) {
 				continue
 			}
-			if maxFiles > 0 && len(results) >= maxFiles {
-				truncated = true
-				return results, true, nil
+			if maxFiles > 0 && emittedFiles >= maxFiles {
+				return true, nil
 			}
-			results = append(results, mf)
+			if err := consume(mf); err != nil {
+				return false, err
+			}
+			emittedFiles++
 		}
 
 		if nextOffset <= offset || nextOffset >= totalCount {
 			break
 		}
-		if maxFiles > 0 && len(results) >= maxFiles {
+		if maxFiles > 0 && emittedFiles >= maxFiles {
 			truncated = true
 			break
 		}
 		offset = nextOffset
 	}
+	return truncated, nil
+}
+
+func (d *Driver115) listFlatTreeEntries(
+	ctx context.Context,
+	dirID, dirPickCode, rootPath string,
+	includeDirs bool,
+	maxFiles int,
+	filter func(models.File) bool,
+) ([]models.File, bool, error) {
+	results := make([]models.File, 0, 128)
+	truncated, err := d.walkFlatTreeEntries(ctx, dirID, dirPickCode, rootPath, includeDirs, maxFiles, filter, func(f models.File) error {
+		results = append(results, f)
+		return nil
+	})
+	if err != nil {
+		return results, false, err
+	}
 	return results, truncated, nil
+}
+
+// ListFlatFilesWithPaths enumerates descendant files under dirID with minimal 115 API requests:
+// 1) Fetch the directory's folder hierarchy via proapi downfolders (per_page=5000);
+// 2) Paginate descendant files via /files?show_dir=0&limit=1150 (native sha1/pick_code/size/cid);
+// 3) Reconstruct full paths from each file's parent cid.
+// When maxFiles > 0, stops early once maxFiles matching entries have been collected and returns truncated=true
+// if additional items remain.
+func (d *Driver115) ListFlatFilesWithPaths(
+	ctx context.Context,
+	dirID, rootPath string,
+	maxFiles int,
+	filter func(models.File) bool,
+) ([]models.File, bool, error) {
+	return d.listFlatTreeEntries(ctx, dirID, "", rootPath, false, maxFiles, filter)
 }
 
 func (d *Driver115) downloadDirs(ctx context.Context, dirPickCode, rootID, rootPath string, requireSHA1 bool) ([]models.File, error) {
@@ -908,6 +990,20 @@ func (d *Driver115) WalkDownloadDirEntries(ctx context.Context, dirPickCode, roo
 	if dirPickCode == "" {
 		return fmt.Errorf("目录 pickCode 为空")
 	}
+	// 优先使用 show_dir=0 + downfolders 流式扁平遍历，避免 downfiles 触发 skimFiles 逐文件请求。
+	emitted := 0
+	_, flatErr := d.walkFlatTreeEntries(ctx, rootID, dirPickCode, rootPath, true, 0, nil, func(f models.File) error {
+		emitted++
+		return consume(f)
+	})
+	if flatErr == nil {
+		return nil
+	}
+	if emitted > 0 || errors.Is(flatErr, context.Canceled) || errors.Is(flatErr, context.DeadlineExceeded) {
+		return flatErr
+	}
+	log.Warnf("WalkDownloadDirEntries 扁平遍历失败，回退 downfiles: %v", flatErr)
+
 	rootPath = strings.Trim(filepath.Clean(rootPath), "/")
 	folders, err := d.downloadDirFolders(ctx, dirPickCode)
 	if err != nil {
@@ -974,6 +1070,43 @@ func (d *Driver115) WalkDownloadDirEntries(ctx context.Context, dirPickCode, roo
 func (d *Driver115) ListFilesByDirPickCode(ctx context.Context, dirPickCode string) ([]models.File, error) {
 	if dirPickCode == "" {
 		return nil, fmt.Errorf("目录 pickCode 为空")
+	}
+	if dirID := pickCodeToIDString(dirPickCode); dirID != "" && dirID != "0" {
+		result := make([]models.File, 0, 128)
+		var offset int64
+		var flatErr error
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			client, err := d.getSDKClient(ctx)
+			if err != nil {
+				flatErr = err
+				break
+			}
+			pageFiles, rawCount, totalCount, nextOffset, err := client.ListFlatPage(dirID, offset, sdkdriver.MaxDirPageLimit)
+			if err != nil {
+				flatErr = err
+				break
+			}
+			if rawCount == 0 {
+				break
+			}
+			for _, sf := range pageFiles {
+				result = append(result, sdkFileToModel(sf))
+			}
+			if nextOffset <= offset || nextOffset >= totalCount {
+				break
+			}
+			offset = nextOffset
+		}
+		if flatErr == nil {
+			return result, nil
+		}
+		if errors.Is(flatErr, context.Canceled) || errors.Is(flatErr, context.DeadlineExceeded) {
+			return nil, flatErr
+		}
+		log.Warnf("ListFilesByDirPickCode 扁平拉取失败，回退 downfiles: %v", flatErr)
 	}
 	files, err := d.downloadDirFiles(ctx, dirPickCode)
 	if err != nil {
@@ -1074,6 +1207,34 @@ func (d *Driver115) enrichExportDirTreeEntries(ctx context.Context, rootID, root
 	rootName := filepath.Base(rootPath)
 	if rootName == "." {
 		rootName = ""
+	}
+
+	// 优先一次性用 show_dir=0 + downfolders 建立路径映射，避免按每个父目录逐一 ListFiles。
+	if flatFiles, _, err := d.listFlatTreeEntries(ctx, rootID, "", rootPath, false, 0, nil); err == nil {
+		byPath := make(map[string]models.File, len(flatFiles))
+		for _, f := range flatFiles {
+			key := strings.Trim(filepath.Clean(f.Path), "/")
+			if key != "" && key != "." {
+				byPath[key] = f
+			}
+		}
+		entries := make([]models.File, 0, len(paths))
+		for _, rawPath := range paths {
+			if err := ctx.Err(); err != nil {
+				return entries, err
+			}
+			p := normalizeExportDirPath(rawPath, rootPath, rootName)
+			if p == "" || filepath.Ext(p) == "" {
+				continue
+			}
+			if entry, ok := byPath[p]; ok {
+				entry.Path = p
+				entries = append(entries, entry)
+			} else {
+				entries = append(entries, models.File{Name: filepath.Base(p), Path: p})
+			}
+		}
+		return entries, nil
 	}
 
 	dirIDs := map[string]string{rootPath: rootID}

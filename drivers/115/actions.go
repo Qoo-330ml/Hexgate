@@ -846,6 +846,25 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 			Data: map[string]any{"entries": entries},
 		}, nil
 
+	case "export_strm_dir_tree":
+		dirID := paramString(params, "dir_id")
+		rootPath := paramString(params, "root_path")
+		if dirID == "" {
+			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "dir_id is required")
+		}
+		timeout := 5 * time.Minute
+		if secs := paramInt(params, "timeout_seconds"); secs > 0 {
+			timeout = time.Duration(secs) * time.Second
+		}
+		files, err := i.driver.ExportStrmDirTreeEntries(ctx, dirID, rootPath, timeout)
+		if err != nil {
+			return nil, map115Error("export strm dir tree", err)
+		}
+		return &vfsplugin.ActionResponse{
+			OK:   true,
+			Data: map[string]any{"entries": toPluginEntries(files)},
+		}, nil
+
 	case "list_flat_files":
 		dirID := paramString(params, "dir_id")
 		rootPath := paramString(params, "root_path")
