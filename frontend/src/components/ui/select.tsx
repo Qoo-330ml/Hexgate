@@ -15,7 +15,7 @@ const SelectTrigger = React.forwardRef<
     ref={ref}
     data-ui-slot="select-trigger"
     className={cn(
-      "flex h-8 w-full items-center justify-between rounded-md border border-input bg-background px-2.5 py-1 text-xs text-foreground transition-colors focus-visible:outline-none focus-visible:border-[var(--hg-hairline-strong)] focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-45",
+      "flex h-9 w-full items-center justify-between rounded-[10px] border border-input bg-secondary/55 px-3 py-1.5 text-[13px] text-foreground transition-all focus-visible:outline-none focus-visible:border-primary focus-visible:bg-card focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-45",
       className
     )}
     {...props}
@@ -37,7 +37,7 @@ const SelectContent = React.forwardRef<
       ref={ref}
       data-ui-slot="select-content"
       className={cn(
-        "relative z-[1200] min-w-[8rem] overflow-hidden rounded-md border border-[var(--hg-hairline-strong)] bg-popover text-popover-foreground shadow-lg data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
+        "relative z-[1200] min-w-[8rem] overflow-hidden rounded-xl border border-[var(--hg-hairline-strong)] bg-popover text-popover-foreground shadow-[var(--hg-shadow-elevated)] backdrop-blur-xl data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
         position === "popper" &&
           "data-[side=bottom]:translate-y-1 data-[side=left]:-translate-x-1 data-[side=right]:translate-x-1 data-[side=top]:-translate-y-1",
         className
@@ -47,7 +47,7 @@ const SelectContent = React.forwardRef<
     >
       <SelectPrimitive.Viewport
         className={cn(
-          "max-h-72 p-1",
+          "max-h-72 p-1.5",
           position === "popper" &&
             "w-full min-w-[var(--radix-select-trigger-width)]"
         )}
@@ -67,8 +67,8 @@ const SelectItem = React.forwardRef<
     ref={ref}
     data-ui-slot="select-item"
     className={cn(
-      "relative flex w-full cursor-default select-none items-center rounded px-2 py-1.5 text-xs outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-45",
-      "text-muted-foreground data-[highlighted]:bg-[var(--color-surface-active)] data-[highlighted]:text-foreground data-[state=checked]:text-foreground data-[state=checked]:font-medium",
+      "relative flex w-full cursor-default select-none items-center rounded-lg px-2.5 py-1.5 text-[13px] outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-45",
+      "text-foreground/85 data-[highlighted]:bg-primary data-[highlighted]:text-primary-foreground data-[state=checked]:font-semibold",
       className
     )}
     {...props}

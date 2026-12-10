@@ -6,13 +6,13 @@ import { uiStyles } from "@/lib/ui-style"
 const badgeVariants = cva(uiStyles.badge, {
   variants: {
     variant: {
-      default: "border border-border bg-muted text-muted-foreground",
-      primary: "border border-border bg-primary text-primary-foreground",
-      teal: "border border-border bg-muted text-foreground",
-      blue: "bg-info/12 text-info",
-      success: "bg-success/12 text-success",
-      warning: "bg-warning/12 text-warning",
-      destructive: "bg-destructive/12 text-destructive",
+      default: "bg-secondary text-muted-foreground",
+      primary: "bg-primary/14 text-primary",
+      teal: "bg-secondary text-foreground",
+      blue: "bg-info/14 text-info",
+      success: "bg-success/14 text-success",
+      warning: "bg-warning/15 text-warning",
+      destructive: "bg-destructive/14 text-destructive",
       outline: "border border-border bg-transparent text-muted-foreground",
     },
   },

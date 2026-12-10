@@ -11,7 +11,7 @@ TableWrap.displayName = "TableWrap"
 
 const Table = React.forwardRef<HTMLTableElement, React.TableHTMLAttributes<HTMLTableElement>>(
   ({ className, ...props }, ref) => (
-    <table ref={ref} data-ui-slot="table" className={cn("w-full text-sm", className)} {...props} />
+    <table ref={ref} data-ui-slot="table" className={cn("w-full text-[13px]", className)} {...props} />
   )
 )
 Table.displayName = "Table"
@@ -32,14 +32,14 @@ TableRow.displayName = "TableRow"
 
 const TableHeaderCell = React.forwardRef<HTMLTableCellElement, React.ThHTMLAttributes<HTMLTableCellElement>>(
   ({ className, ...props }, ref) => (
-    <th ref={ref} data-ui-slot="table-header-cell" className={cn("px-3 py-2 font-medium", className)} {...props} />
+    <th ref={ref} data-ui-slot="table-header-cell" className={cn("px-4 py-2.5 text-left font-semibold", className)} {...props} />
   )
 )
 TableHeaderCell.displayName = "TableHeaderCell"
 
 const TableCell = React.forwardRef<HTMLTableCellElement, React.TdHTMLAttributes<HTMLTableCellElement>>(
   ({ className, ...props }, ref) => (
-    <td ref={ref} data-ui-slot="table-cell" className={cn("px-3 py-2", className)} {...props} />
+    <td ref={ref} data-ui-slot="table-cell" className={cn("px-4 py-3", className)} {...props} />
   )
 )
 TableCell.displayName = "TableCell"

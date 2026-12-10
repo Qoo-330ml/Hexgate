@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
+import { Link } from "react-router-dom"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -26,7 +27,6 @@ import {
   Zap,
   RotateCcw,
 } from "lucide-react"
-import UploadConfigDialog from "@/components/UploadConfigDialog"
 import { getErrorMessage } from "@/lib/config"
 import UploadRecordStatus from "@/features/upload/UploadRecordStatus"
 import type { TaskProgress, UploadRecord, UploadTask } from "@/features/upload/types"
@@ -51,7 +51,6 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
   const [clearingRecords, setClearingRecords] = useState(false)
   const [retryingRecordId, setRetryingRecordId] = useState<number | null>(null)
   const [loading, setLoading] = useState(true)
-  const [configOpen, setConfigOpen] = useState(false)
 
   const fetchTasks = useCallback(async () => {
     try {
@@ -245,9 +244,22 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
   }))
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        {!embedded && (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        {embedded ? (
+          <div className="flex items-center gap-2.5">
+            <h3 className="text-[15px] font-semibold tracking-tight text-foreground">上传监控任务</h3>
+            <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
+              {tasks.length} 项
+            </span>
+            {runningTasks.length > 0 && (
+              <Badge variant="blue">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                {runningTasks.length} 个运行中
+              </Badge>
+            )}
+          </div>
+        ) : (
           <div>
             <h2 className="text-lg font-semibold tracking-tight text-foreground">文件监控</h2>
           </div>
@@ -256,8 +268,10 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
           <Button variant="outline" size="xs" onClick={() => { fetchTasks(); fetchProgress(); fetchRecords(); }}>
             <RefreshCw className="h-3.5 w-3.5" /> 刷新
           </Button>
-          <Button variant="outline" size="xs" onClick={() => setConfigOpen(true)}>
-            <Settings2 className="h-3.5 w-3.5" /> 配置
+          <Button asChild variant="outline" size="xs">
+            <Link to="/settings/pipeline">
+              <Settings2 className="h-3.5 w-3.5" /> 管理上传任务
+            </Link>
           </Button>
         </div>
       </div>
@@ -265,18 +279,20 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
       {!embedded && <Separator />}
 
       <section className="space-y-3">
-        <div className="flex items-center gap-2">
-          <List className="h-5 w-5 text-muted-foreground" />
-          <h3 className="text-base font-semibold text-muted-foreground">任务栏</h3>
-          {runningTasks.length > 0 && (
-            <Badge variant="blue">
-              <Loader2 className="h-3 w-3 animate-spin" />
-              {runningTasks.length} 个运行中
-            </Badge>
-          )}
-        </div>
+        {!embedded && (
+          <div className="flex items-center gap-2">
+            <List className="h-5 w-5 text-muted-foreground" />
+            <h3 className="text-base font-semibold text-muted-foreground">任务栏</h3>
+            {runningTasks.length > 0 && (
+              <Badge variant="blue">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                {runningTasks.length} 个运行中
+              </Badge>
+            )}
+          </div>
+        )}
         {tasks.length === 0 ? (
-          <EmptyState title="暂无上传任务，请点击右上角「配置」按钮添加上传任务" />
+          <EmptyState title="暂无上传任务，请前往「设置中心 → 媒体管线规则」添加上传任务" />
         ) : (
           <div className="space-y-3">
             {tasks.map((task) => {
@@ -556,20 +572,10 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
           )}
         </CardContent>
       </Card>
-
-      <UploadConfigDialog
-        open={configOpen}
-        onOpenChange={setConfigOpen}
-        onSaved={() => {
-          fetchTasks()
-          fetchProgress()
-          fetchRecords()
-        }}
-      />
     </div>
   )
 }
 
-export default function UploadPage() {
-  return <UploadContent />
+export default function UploadPage({ embedded = false }: UploadPageProps = {}) {
+  return <UploadContent embedded={embedded} />
 }

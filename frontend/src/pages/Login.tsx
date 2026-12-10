@@ -18,7 +18,11 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false)
   const navigate = useNavigate()
   const { colorMode, setColorMode } = useTheme()
-  const isDark = colorMode === "dark" || (colorMode === "system" && typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches)
+  const isDark =
+    colorMode === "dark" ||
+    (colorMode === "system" &&
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches)
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -43,34 +47,31 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="hg-architect-grid relative flex min-h-screen items-center justify-center px-4 py-10">
+    <div className="hg-apple-ambient relative flex min-h-screen items-center justify-center px-4 py-10">
       <button
         type="button"
         onClick={() => setColorMode(isDark ? "light" : "dark")}
-        className="fixed right-4 top-4 flex h-8 w-8 items-center justify-center rounded-md border border-border bg-background text-muted-foreground transition-colors hover:border-[var(--hg-hairline-strong)] hover:text-foreground"
+        className="hg-glass fixed right-5 top-5 flex h-9 w-9 items-center justify-center rounded-full border border-border text-muted-foreground shadow-sm transition-colors hover:text-foreground cursor-pointer"
         title={isDark ? "切换为浅色模式" : "切换为深色模式"}
         aria-label={isDark ? "切换为浅色模式" : "切换为深色模式"}
       >
-        {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+        {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
       </button>
 
-      <div className="w-full max-w-[380px] overflow-hidden rounded-lg border border-[var(--hg-hairline-strong)] bg-background">
-        <div className="border-b border-border px-6 py-5">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2.5 text-foreground">
-              <HexgateLogo className="h-5 w-5" />
-              <span className="text-[15px] font-semibold tracking-tight">Hexgate</span>
-            </div>
-            <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-              v{CURRENT_VERSION}
-            </span>
-          </div>
-          <p className="mt-2 text-xs text-muted-foreground">
-            多网盘存储 · Emby 302 播放与媒体管理控制台
+      <div className="hg-glass w-full max-w-[392px] overflow-hidden rounded-[24px] border border-[var(--hg-hairline-strong)] p-7 shadow-[var(--hg-shadow-elevated)]">
+        <div className="text-center">
+          <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-[#007aff] to-[#5856d6] text-white shadow-[0_6px_20px_rgba(0,122,255,0.34)]">
+            <HexgateLogo className="h-6.5 w-6.5 text-white" />
+          </span>
+          <h1 className="mt-4 text-[22px] font-bold tracking-[-0.025em] text-foreground">
+            登录 Hexgate
+          </h1>
+          <p className="mt-1 text-[13px] text-muted-foreground">
+            多网盘直连与 Emby 媒体控制中心 · v{CURRENT_VERSION}
           </p>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4 px-6 py-5">
+        <form onSubmit={handleSubmit} className="mt-6 space-y-4">
           <div className="space-y-1.5">
             <Label htmlFor="username" className="text-xs font-medium text-muted-foreground">
               管理员账号
@@ -81,7 +82,7 @@ export default function LoginPage() {
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               placeholder="admin"
-              className="h-9"
+              className="h-10 rounded-xl"
               required
             />
           </div>
@@ -97,24 +98,24 @@ export default function LoginPage() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="输入管理员密码"
-              className="h-9"
+              className="h-10 rounded-xl"
               required
             />
           </div>
 
           {error && (
-            <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+            <div className="rounded-xl border border-destructive/25 bg-destructive/10 px-3.5 py-2.5 text-[12.5px] text-destructive">
               {error}
             </div>
           )}
 
-          <Button type="submit" className="h-9 w-full" disabled={loading}>
+          <Button type="submit" size="lg" className="mt-1 w-full rounded-xl" disabled={loading}>
             {loading ? "正在验证..." : "登录控制台"}
           </Button>
         </form>
 
-        <div className="border-t border-border bg-[var(--color-sidebar)] px-6 py-2.5 text-[11px] text-muted-foreground">
-          仅限系统管理员登录访问
+        <div className="mt-5 text-center text-[11.5px] text-muted-foreground">
+          仅限系统管理员访问
         </div>
       </div>
     </div>

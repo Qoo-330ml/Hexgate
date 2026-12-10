@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
+import { Link } from "react-router-dom"
 import { Separator } from "@/components/ui/separator"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useToast } from "@/lib/toast"
@@ -12,7 +13,7 @@ import { apiFetch } from "@/lib/utils"
 import { Play, Pencil, Plus, Trash2, AlertTriangle, Square, Clock } from "lucide-react"
 import SchedulePicker from "@/components/SchedulePicker"
 import RemoteFolderPicker from "@/components/RemoteFolderPicker"
-import { type ConfigData, type ConfigValue, type StrmTask, defaultConfig, getErrorMessage, hasActiveCloudStorage, listCloudDriverOptions, mergeDefaults, updateConfigByPath } from "@/lib/config"
+import { type ConfigData, type StrmTask, defaultConfig, getErrorMessage, hasActiveCloudStorage, listCloudDriverOptions, mergeDefaults } from "@/lib/config"
 import { useAutoSave } from "@/lib/autoSave"
 import { usePolling } from "@/lib/usePolling"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
@@ -80,7 +81,7 @@ function EditableName({ value, onSave }: { value: string; onSave: (name: string)
   )
 }
 
-export default function StrmTaskPage() {
+export default function StrmTaskPage({ embedded = false }: { embedded?: boolean } = {}) {
   const [config, setConfig] = useState<ConfigData>(defaultConfig)
   const [strmRunning, setStrmRunning] = useState(false)
   const [singleTaskRunning, setSingleTaskRunning] = useState<number | null>(null)
@@ -180,10 +181,6 @@ export default function StrmTaskPage() {
     }
   }
 
-  const updateConfig = (path: string[], value: ConfigValue) => {
-    setConfig(prev => updateConfigByPath(prev, path, value))
-  }
-
   const addTask = () => {
     setConfig(prev => {
       const next = structuredClone(prev)
@@ -209,11 +206,6 @@ export default function StrmTaskPage() {
     })
   }
 
-  const updateExtList = (field: "strm_exts" | "metadata_exts", value: string) => {
-    const exts = value.split(",").map(e => e.trim()).filter(Boolean).map(e => e.startsWith(".") ? e : `.${e}`)
-    updateConfig(["strm", field], exts)
-  }
-
   if (!loaded) {
     return (
       <div className="space-y-6">
@@ -227,15 +219,20 @@ export default function StrmTaskPage() {
   }
 
   return (
-    <div className="space-y-6">
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <h2 className="text-lg font-semibold tracking-tight text-foreground">STRM 任务</h2>
-        </div>
-        <div className="flex items-center gap-2">
-          <AutoSaveStatus status={autoSaveStatus} />
-        </div>
-      </div>
+    <div className="space-y-5">
+      {!embedded && (
+        <>
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-semibold tracking-tight text-foreground">STRM 任务</h2>
+            </div>
+            <div className="flex items-center gap-2">
+              <AutoSaveStatus status={autoSaveStatus} />
+            </div>
+          </div>
+          <Separator />
+        </>
+      )}
 
       {strmMissing.length > 0 && (
         <AlertBanner variant="warning">
@@ -248,18 +245,30 @@ export default function StrmTaskPage() {
               <li key={i}>{m}</li>
             ))}
           </ul>
-          <p className="mt-1.5 text-xs opacity-80">请前往「系统设置」或「存储池管理」完成以上配置后重试</p>
+          <p className="mt-1.5 text-xs opacity-90">
+            请前往{" "}
+            <Link to="/settings/general" className="underline underline-offset-2 font-medium">通用与网络</Link>
+            {" "}或{" "}
+            <Link to="/settings/storage" className="underline underline-offset-2 font-medium">存储池与 115</Link>
+            {" "}完成配置后重试
+          </p>
         </AlertBanner>
       )}
 
-      <Separator />
-
       <section className="space-y-4">
-        <div className="flex items-center justify-between gap-3">
-          <h3 className="text-base font-semibold text-muted-foreground">Strm 任务列表</h3>
-          <Button variant="outline" size="xs" onClick={addTask} className="bg-card hover:bg-[var(--color-surface-hover)]">
-            <Plus className="h-3.5 w-3.5" />添加任务
-          </Button>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <h3 className="text-[15px] font-semibold tracking-tight text-foreground">STRM 任务列表</h3>
+            <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
+              {config.strm.tasks.length} 项
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            {embedded && <AutoSaveStatus status={autoSaveStatus} />}
+            <Button variant="outline" size="xs" onClick={addTask}>
+              <Plus className="h-3.5 w-3.5" />添加任务
+            </Button>
+          </div>
         </div>
 
         {config.strm.tasks.length === 0 && (
@@ -421,36 +430,14 @@ export default function StrmTaskPage() {
 
         <Separator />
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="space-y-2">
-              <Label htmlFor="output_dir">默认输出目录</Label>
-              <Input
-                id="output_dir"
-                value={config.strm.output_dir}
-                onChange={e => updateConfig(["strm", "output_dir"], e.target.value)}
-                placeholder="/strm"
-              />
-              <p className="text-xs text-muted-foreground">任务未设置输出子路径时使用此目录</p>
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="metadata_exts">元数据后缀集合</Label>
-              <Input
-                id="metadata_exts"
-                value={config.strm.metadata_exts.join(", ")}
-                onChange={e => updateExtList("metadata_exts", e.target.value)}
-                placeholder=".ass, .srt, .nfo, .jpg, .png"
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="strm_exts">strm 后缀集合</Label>
-              <Input
-                id="strm_exts"
-                value={config.strm.strm_exts.join(", ")}
-                onChange={e => updateExtList("strm_exts", e.target.value)}
-                placeholder=".mkv, .mp4, .avi, .mp3, .flac"
-              />
-            </div>
-          </div>
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-card px-4 py-3 text-[13px]">
+          <span className="text-muted-foreground">
+            默认输出目录（<span className="font-mono text-foreground">{config.strm.output_dir || "/strm"}</span>）与视频/元数据后缀规则已收拢至统一设置中心。
+          </span>
+          <Button asChild variant="outline" size="xs">
+            <Link to="/settings/pipeline">前往管线规则设置</Link>
+          </Button>
+        </div>
       </section>
 
     </div>

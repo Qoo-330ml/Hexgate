@@ -33,10 +33,9 @@ import { Switch } from "@/components/ui/switch"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
+import { SegmentedControl } from "@/components/ui/segmented-control"
 import SlidePanel from "@/components/SlidePanel"
-import SourcePluginsPanel from "./subscriptions/SourcePluginsPanel"
 import CandidatesPanel from "./subscriptions/CandidatesPanel"
-import DownloadersPanel from "./subscriptions/DownloadersPanel"
 import type {
   CandidateEvalMatch,
   DiscoverCard,
@@ -107,11 +106,11 @@ function wantedCellClass(status: string, inScope: boolean) {
   }
 }
 
-export default function SubscriptionsPage() {
+export default function SubscriptionsPage({ embedded = false }: { embedded?: boolean } = {}) {
   const { toast } = useToast()
   const navigate = useNavigate()
 
-  const [activeTab, setActiveTab] = useState<"subs" | "sources" | "downloaders" | "candidates">("subs")
+  const [activeTab, setActiveTab] = useState<"subs" | "candidates">("subs")
   const [health, setHealth] = useState<HealthReport | null>(null)
   const [healthExpanded, setHealthExpanded] = useState(false)
   const [subscriptions, setSubscriptions] = useState<SubscriptionSummary[]>([])
@@ -649,29 +648,35 @@ export default function SubscriptionsPage() {
   }, [detail])
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
+    <div className="space-y-5">
+      {/* Header / Compact Action Strip */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-foreground">资源订阅</h1>
-          <p className="mt-1 text-xs text-muted-foreground">
-            Cloud-First 五级云优先（分享追更 / 多源网盘 / HexPool 秒传 / 云离线 / PT 兜底）· 所有 STRM 永远指向云端网盘
+        {embedded ? (
+          <p className="text-xs text-muted-foreground">
+            五级云优先（分享追更 / 多源网盘 / HexPool 秒传 / 云离线 / PT 兜底）· 所有 STRM 均指向云端网盘
           </p>
-        </div>
+        ) : (
+          <div>
+            <h1 className="text-xl font-semibold tracking-tight text-foreground">资源订阅</h1>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Cloud-First 五级云优先（分享追更 / 多源网盘 / HexPool 秒传 / 云离线 / PT 兜底）· 所有 STRM 永远指向云端网盘
+            </p>
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => setEvalOpen(true)}>
-            <FlaskConical className="mr-1.5 h-3.5 w-3.5" />
+          <Button variant="outline" size="xs" onClick={() => setEvalOpen(true)}>
+            <FlaskConical className="h-3.5 w-3.5" />
             匹配演练
           </Button>
-          <Button variant="outline" size="sm" onClick={() => void openSmartMemory()}>
-            <Brain className="mr-1.5 h-3.5 w-3.5" />
+          <Button variant="outline" size="xs" onClick={() => void openSmartMemory()}>
+            <Brain className="h-3.5 w-3.5" />
             智能记忆
           </Button>
-          <Button variant="outline" size="sm" onClick={() => setRulesOpen(true)}>
-            <SlidersHorizontal className="mr-1.5 h-3.5 w-3.5" />
+          <Button variant="outline" size="xs" onClick={() => setRulesOpen(true)}>
+            <SlidersHorizontal className="h-3.5 w-3.5" />
             规则组 ({rules.length})
           </Button>
-          <Button variant="ghost" size="sm" onClick={() => void loadBase()} disabled={loading}>
+          <Button variant="ghost" size="xs" onClick={() => void loadBase()} disabled={loading}>
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
           </Button>
         </div>
@@ -680,12 +685,12 @@ export default function SubscriptionsPage() {
       {/* Pipeline Health Strip */}
       {health && (
         <div
-          className={`rounded-lg border px-4 py-3 text-xs transition-colors ${
+          className={`rounded-2xl border px-4 py-3 text-xs transition-colors ${
             health.status === "error"
-              ? "border-rose-500/40 bg-rose-500/10"
+              ? "border-destructive/30 bg-destructive/8"
               : health.status === "warn"
-                ? "border-amber-500/40 bg-amber-500/10"
-                : "border-emerald-500/30 bg-emerald-500/10"
+                ? "border-warning/30 bg-warning/10"
+                : "border-success/25 bg-success/8"
           }`}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -725,12 +730,12 @@ export default function SubscriptionsPage() {
                       size="sm"
                       className="h-6 px-2 text-[11px] shrink-0"
                       onClick={() => {
-                        if (chk.fix_section === "sources") {
-                          setActiveTab("sources")
-                        } else if (chk.fix_section === "downloaders") {
-                          setActiveTab("downloaders")
+                        if (chk.fix_section === "sources" || chk.fix_section === "downloaders") {
+                          navigate("/settings/extensions")
+                        } else if (chk.fix_section === "account") {
+                          navigate("/settings/storage")
                         } else {
-                          navigate(chk.fix_section === "account" ? "/account" : "/config")
+                          navigate("/settings/general")
                         }
                       }}
                     >
@@ -745,30 +750,18 @@ export default function SubscriptionsPage() {
       )}
 
       {/* Workspace Sub-Navigation Tabs */}
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-border pb-2">
-        {[
-          { key: "subs" as const, label: `订阅列表 (${subscriptions.length})` },
-          { key: "sources" as const, label: "资源源插件（网盘 / PT）" },
-          { key: "downloaders" as const, label: "PT 下载器与硬链" },
-          { key: "candidates" as const, label: "候选池与投喂" },
-        ].map(tab => (
-          <Button
-            key={tab.key}
-            size="sm"
-            variant={activeTab === tab.key ? "default" : "ghost"}
-            className="h-8 px-3 text-xs"
-            onClick={() => setActiveTab(tab.key)}
-          >
-            {tab.label}
-          </Button>
-        ))}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <SegmentedControl<"subs" | "candidates">
+          value={activeTab}
+          onChange={setActiveTab}
+          options={[
+            { value: "subs", label: `订阅列表 (${subscriptions.length})` },
+            { value: "candidates", label: "候选池与投喂" },
+          ]}
+        />
       </div>
 
-      {activeTab === "sources" ? (
-        <SourcePluginsPanel onChanged={() => void loadBase()} />
-      ) : activeTab === "downloaders" ? (
-        <DownloadersPanel onChanged={() => void loadBase()} />
-      ) : activeTab === "candidates" ? (
+      {activeTab === "candidates" ? (
         <CandidatesPanel onDispatched={() => void loadBase()} />
       ) : (
       <>

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
+import { SegmentedControl } from "@/components/ui/segmented-control"
 import {
   CheckCircle2,
   ChevronDown,
@@ -187,7 +188,7 @@ function formatTime(v?: string) {
   return d.toLocaleString("zh-CN", { hour12: false })
 }
 
-export default function HexPoolPage() {
+export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace" | "settings" } = {}) {
   const { toast } = useToast()
   const showToast = useCallback(
     (title: string, description?: string, variant: "info" | "success" | "error" = "info") => {
@@ -196,7 +197,8 @@ export default function HexPoolPage() {
     [toast]
   )
 
-  const [tab, setTab] = useState<HexPoolTab>("search")
+  const [tab, setTab] = useState<HexPoolTab>(mode === "settings" ? "config" : "search")
+  const activeTab: HexPoolTab = mode === "settings" ? "config" : (tab === "config" ? "search" : tab)
   const [status, setStatus] = useState<HexPoolStatus | null>(null)
   const [cfg, setCfg] = useState<HexPoolConfig>(defaultConfig)
   const [accounts115, setAccounts115] = useState<Account115[]>([])
@@ -622,12 +624,14 @@ export default function HexPoolPage() {
     }
   }
 
-  const tabs: { id: HexPoolTab; label: string; icon: typeof Search }[] = [
-    { id: "search", label: "资源搜索", icon: Search },
-    { id: "shares", label: "我的共享", icon: Share2 },
-    { id: "logs", label: "传输记录", icon: History },
-    { id: "config", label: "设置", icon: Settings },
-  ]
+  const tabs: { id: HexPoolTab; label: string; icon: typeof Search }[] =
+    mode === "settings"
+      ? [{ id: "config", label: "设置", icon: Settings }]
+      : [
+          { id: "search", label: "资源搜索", icon: Search },
+          { id: "shares", label: "我的共享", icon: Share2 },
+          { id: "logs", label: "传输记录", icon: History },
+        ]
 
   const statusBadgeText = status?.ws_connected
     ? "已连接"
@@ -641,96 +645,82 @@ export default function HexPoolPage() {
 
   return (
     <div className="space-y-4">
-      {/* Compact Header & Status Strip */}
+      {/* Compact Status & Refresh Strip */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="space-y-0.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-lg font-semibold tracking-tight">HexPool 协作秒传</h1>
-            <Badge variant={status?.ws_connected ? "success" : "default"} className="gap-1 px-2 py-0.5 text-[11px]">
-              {status?.ws_connected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
-              {statusBadgeText}
-            </Badge>
-          </div>
-          <p className="text-xs text-muted-foreground">
-            圈内 115 互助秒传，按需搜索或由订阅公开渠道未命中时自动兜底
-          </p>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Badge variant={status?.ws_connected ? "success" : "default"} className="gap-1">
+            {status?.ws_connected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
+            {statusBadgeText}
+          </Badge>
+          {mode === "workspace" && (
+            <span className="text-xs text-muted-foreground">
+              圈内 115 互助秒传，按需搜索或由订阅公开渠道未命中时自动兜底
+            </span>
+          )}
         </div>
-
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => void loadStatus(true)}>
-            <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
-            刷新
-          </Button>
-        </div>
+        <Button variant="outline" size="xs" onClick={() => void loadStatus(true)}>
+          <RefreshCw className="h-3.5 w-3.5" />
+          刷新状态
+        </Button>
       </div>
 
       {/* Compact Overview Cards */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <Card>
-          <CardContent className="p-4">
-            <div className="text-xs text-muted-foreground">HexPool 总资源数</div>
-            <div className="mt-1 text-xl font-semibold">
-              {typeof status?.pool_total_resources === "number"
-                ? status.pool_total_resources.toLocaleString("zh-CN")
-                : "-"}
-            </div>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">
-              {status?.enabled ? (
-                <>
-                  {typeof status?.pool_online_resources === "number"
-                    ? `在线可秒传 ${status.pool_online_resources.toLocaleString("zh-CN")} · `
-                    : ""}
-                  本机已共享 {(status?.published_count ?? 0).toLocaleString("zh-CN")}
-                </>
-              ) : (
-                "接入并启用网关后显示"
-              )}
-            </div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-4">
-            <div className="text-xs text-muted-foreground">今日协助 / 日配额</div>
-            <div className="mt-1 text-xl font-semibold">
-              {status?.today_assists ?? 0} / {status?.assist_quota?.daily_limit ?? cfg.assist_max_per_day}
-            </div>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">
-              小时剩余 {status?.assist_quota?.hourly_remaining ?? cfg.assist_max_per_hour} · {status?.assist_enabled ? "协助已开启" : "协助已关闭"}
-            </div>
-          </CardContent>
-        </Card>
-      </div>
+      {mode === "workspace" && (
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+          <Card>
+            <CardContent className="p-5">
+              <div className="text-xs font-medium text-muted-foreground">HexPool 总资源数</div>
+              <div className="mt-1.5 text-2xl font-bold tracking-[-0.03em] tabular-nums">
+                {typeof status?.pool_total_resources === "number"
+                  ? status.pool_total_resources.toLocaleString("zh-CN")
+                  : "-"}
+              </div>
+              <div className="mt-1 text-xs text-muted-foreground">
+                {status?.enabled ? (
+                  <>
+                    {typeof status?.pool_online_resources === "number"
+                      ? `在线可秒传 ${status.pool_online_resources.toLocaleString("zh-CN")} · `
+                      : ""}
+                    本机已共享 {(status?.published_count ?? 0).toLocaleString("zh-CN")}
+                  </>
+                ) : (
+                  "接入并启用网关后显示"
+                )}
+              </div>
+            </CardContent>
+          </Card>
+          <Card>
+            <CardContent className="p-5">
+              <div className="text-xs font-medium text-muted-foreground">今日协助 / 日配额</div>
+              <div className="mt-1.5 text-2xl font-bold tracking-[-0.03em] tabular-nums">
+                {status?.today_assists ?? 0} / {status?.assist_quota?.daily_limit ?? cfg.assist_max_per_day}
+              </div>
+              <div className="mt-1 text-xs text-muted-foreground">
+                小时剩余 {status?.assist_quota?.hourly_remaining ?? cfg.assist_max_per_hour} · {status?.assist_enabled ? "协助已开启" : "协助已关闭"}
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      )}
 
       {status?.ws_last_error && (
-        <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+        <div className="rounded-xl border border-destructive/30 bg-destructive/8 px-4 py-3 text-[13px] text-destructive">
           网关连接异常：{status.ws_last_error}
         </div>
       )}
 
       {/* Tab Bar */}
-      <div className="flex flex-wrap gap-1.5 border-b border-border pb-2">
-        {tabs.map(t => {
-          const Icon = t.icon
-          return (
-            <button
-              key={t.id}
-              onClick={() => setTab(t.id)}
-              className={cn(
-                "inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
-                tab === t.id
-                  ? "bg-primary text-primary-foreground"
-                  : "bg-muted/50 text-muted-foreground hover:bg-muted hover:text-foreground"
-              )}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              {t.label}
-            </button>
-          )
-        })}
-      </div>
+      {mode === "workspace" && (
+        <SegmentedControl<HexPoolTab>
+          value={activeTab}
+          onChange={setTab}
+          options={tabs.map(t => ({ value: t.id, label: t.label }))}
+          className="w-fit max-w-full overflow-x-auto"
+        />
+      )}
 
       {/* Tab 1: On-Demand Resource Search */}
-      {tab === "search" && (
+      {activeTab === "search" && (
         <Card>
           <CardContent className="p-4 space-y-4">
             <div className="flex flex-wrap items-center gap-2">
@@ -852,7 +842,7 @@ export default function HexPoolPage() {
       )}
 
       {/* Tab 2: My Shares */}
-      {tab === "shares" && (
+      {activeTab === "shares" && (
         <Card>
           <CardHeader className="pb-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1042,7 +1032,7 @@ export default function HexPoolPage() {
       )}
 
       {/* Tab 3: Logs */}
-      {tab === "logs" && (
+      {activeTab === "logs" && (
         <Card>
           <CardHeader className="pb-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1111,7 +1101,7 @@ export default function HexPoolPage() {
       )}
 
       {/* Tab 4: Simplified Settings */}
-      {tab === "config" && (
+      {activeTab === "config" && (
         <Card className="max-w-2xl">
           <CardHeader className="pb-3">
             <CardTitle className="text-sm">HexPool 设置</CardTitle>

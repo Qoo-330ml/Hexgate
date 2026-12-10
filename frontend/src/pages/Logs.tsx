@@ -739,10 +739,10 @@ export default function LogsPage() {
         fullscreen && "fixed inset-0 z-[1010] bg-background p-4 sm:p-5",
       )}
     >
-      {/* 顶栏：标题、实时状态与操作按钮 */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      {/* 顶栏：实时状态与操作按钮 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <h2 className="text-base font-semibold tracking-tight text-foreground">系统日志</h2>
+          <h1 className="text-[24px] font-bold tracking-[-0.03em] text-foreground">系统日志</h1>
           {page > 1 ? (
             <button
               type="button"
@@ -851,7 +851,7 @@ export default function LogsPage() {
       </div>
 
       {/* 紧凑筛选栏 */}
-      <div className="flex flex-col gap-2 rounded-md border border-border bg-card/60 p-2.5">
+      <div className="flex flex-col gap-2 rounded-2xl border border-border bg-card p-3 shadow-card">
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative flex-1 min-w-[200px] sm:max-w-md">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -1001,9 +1001,9 @@ export default function LogsPage() {
       </div>
 
       {/* 主日志表格视口 */}
-      <div className="relative flex flex-1 flex-col overflow-hidden rounded-md border border-border bg-background">
+      <div className="relative flex flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-card">
         {/* 固定列头 */}
-        <div className="grid grid-cols-[18px_86px_54px_64px_1fr_32px] sm:grid-cols-[18px_112px_58px_72px_1fr_32px] items-center gap-2 border-b border-border bg-[var(--color-sidebar)] px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground select-none">
+        <div className="grid grid-cols-[18px_86px_54px_64px_1fr_32px] sm:grid-cols-[18px_112px_58px_72px_1fr_32px] items-center gap-2 border-b border-border/70 bg-secondary/45 px-3 py-2 text-[11px] font-medium text-muted-foreground select-none">
           <span />
           <span>时间</span>
           <span>级别</span>

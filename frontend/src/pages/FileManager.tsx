@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { Link } from "react-router-dom"
 import {
   ArrowDownUp,
   ChevronRight,
@@ -16,6 +17,7 @@ import {
   ClipboardPaste,
   RefreshCw,
   Search,
+  Settings,
   Share2,
   Sparkles,
   Trash2,
@@ -26,8 +28,8 @@ import { Card, CardContent } from "@/components/ui/card"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
+import { SegmentedControl } from "@/components/ui/segmented-control"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Separator } from "@/components/ui/separator"
 import { Table, TableCell, TableHead, TableHeaderCell, TableRow, TableWrap } from "@/components/ui/table"
 import SlidePanel from "@/components/SlidePanel"
 import { getErrorMessage } from "@/lib/config"
@@ -713,24 +715,30 @@ export default function FileManagerPage() {
   }
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h2 className="text-lg font-semibold tracking-tight text-foreground">文件管理</h2>
-          <p className="text-xs text-muted-foreground">管理允许访问的本地目录与云端存储（115 / WebDAV / OpenList）文件</p>
+          <h1 className="text-[24px] font-bold tracking-[-0.03em] text-foreground">文件管理</h1>
+          <p className="mt-1 text-[13px] text-muted-foreground">
+            统一浏览与操作本地目录及云端存储（115 / WebDAV / OpenList）文件
+          </p>
         </div>
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="xs" onClick={openUploadMonitor} className="bg-card hover:bg-[var(--color-surface-hover)]">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button asChild variant="outline" size="sm">
+            <Link to="/settings/pipeline">
+              <Settings className="h-3.5 w-3.5" />
+              本地根目录设置
+            </Link>
+          </Button>
+          <Button variant="outline" size="sm" onClick={openUploadMonitor}>
             <Eye className="h-3.5 w-3.5" />
             文件监控
           </Button>
-          <Button variant="outline" size="xs" onClick={() => loadFiles(source === "cloud")} className="bg-card hover:bg-[var(--color-surface-hover)]">
-            <RefreshCw className="h-3.5 w-3.5" />刷新当前文件夹
+          <Button variant="outline" size="sm" onClick={() => loadFiles(source === "cloud")}>
+            <RefreshCw className="h-3.5 w-3.5" />刷新
           </Button>
         </div>
       </div>
-
-      <Separator />
 
       <SlidePanel
         open={uploadMonitorOpen}
@@ -756,7 +764,7 @@ export default function FileManagerPage() {
               {rapidStatus.message ? <span className="ml-2">{rapidStatus.message}</span> : null}
             </div>
             {rapidStatus.running && (
-              <Button variant="outline" size="xs" onClick={cancelRapidTransfer} className="bg-card hover:bg-[var(--color-surface-hover)]">
+              <Button variant="outline" size="xs" onClick={cancelRapidTransfer}>
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />停止任务
               </Button>
             )}
@@ -764,13 +772,15 @@ export default function FileManagerPage() {
         </Card>
       )}
 
-      <div className="flex flex-wrap items-center gap-2">
-        <Button size="xs" variant={source === "local" ? "default" : "outline"} onClick={() => switchSource("local")} className={source === "local" ? undefined : "bg-card hover:bg-[var(--color-surface-hover)]"}>
-          <HardDrive className="h-3.5 w-3.5" />本地文件
-        </Button>
-        <Button size="xs" variant={source === "cloud" ? "default" : "outline"} onClick={() => switchSource("cloud")} className={source === "cloud" ? undefined : "bg-card hover:bg-[var(--color-surface-hover)]"}>
-          <Cloud className="h-3.5 w-3.5" />云端存储
-        </Button>
+      <div className="flex flex-wrap items-center gap-2.5">
+        <SegmentedControl<Source>
+          value={source}
+          onChange={switchSource}
+          options={[
+            { value: "local", label: <span className="inline-flex items-center gap-1.5"><HardDrive className="h-3.5 w-3.5" />本地文件</span> },
+            { value: "cloud", label: <span className="inline-flex items-center gap-1.5"><Cloud className="h-3.5 w-3.5" />云端存储</span> },
+          ]}
+        />
         <div className="w-56">
           {source === "local" ? (
             <Select value={root} onValueChange={value => { setRoot(value); setPath("") }}>
@@ -791,7 +801,7 @@ export default function FileManagerPage() {
           )}
         </div>
         <div className="relative min-w-52 flex-1">
-          <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+          <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
           <Input value={query} onChange={event => setQuery(event.target.value)} placeholder="筛选当前目录" className="pl-8" />
         </div>
       </div>

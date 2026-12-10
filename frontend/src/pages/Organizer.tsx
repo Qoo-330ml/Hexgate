@@ -16,7 +16,7 @@ import MetadataSettingsDialog from "./organizer/MetadataSettingsDialog"
 import RecordsPanel from "./organizer/RecordsPanel"
 import ReorganizeDialog from "./organizer/ReorganizeDialog"
 
-export default function OrganizerPage() {
+export default function OrganizerPage({ embedded = false }: { embedded?: boolean } = {}) {
   const [config, setConfig] = useState<OrganizerConfig | null>(null)
   const [loaded, setLoaded] = useState(false)
   const [metadataSettingsTask, setMetadataSettingsTask] = useState<number | null>(null)
@@ -207,12 +207,22 @@ export default function OrganizerPage() {
   const driverOptions = listCloudDriverOptions(config)
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h2 className="text-lg font-semibold tracking-tight text-foreground">识别整理</h2>
-        </div>
-        <div className="flex gap-2">
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        {embedded ? (
+          <div className="flex items-center gap-2.5">
+            <h3 className="text-[15px] font-semibold tracking-tight text-foreground">整理任务</h3>
+            <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
+              {tasks.length} 项
+            </span>
+          </div>
+        ) : (
+          <div>
+            <h2 className="text-lg font-semibold tracking-tight text-foreground">识别整理</h2>
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <AutoSaveStatus status={autoSaveStatus} />
           <ShareTransferDialog
             shareTransfer={shareTransfer}
             onUpdateShareTransfer={updateShareTransfer}
@@ -220,8 +230,7 @@ export default function OrganizerPage() {
             folderBrowseDisabledReason={shareFolderBrowseDisabledReason}
             showMsg={showMsg}
           />
-          <Button size="xs" variant="outline" onClick={addTask} className="bg-card hover:bg-[var(--color-surface-hover)]"><Plus className="mr-2 h-3.5 w-3.5" />新增任务</Button>
-          <AutoSaveStatus status={autoSaveStatus} />
+          <Button size="xs" variant="outline" onClick={addTask}><Plus className="h-3.5 w-3.5" />新增任务</Button>
         </div>
       </div>
 

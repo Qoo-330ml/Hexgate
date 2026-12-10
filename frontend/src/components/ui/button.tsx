@@ -4,24 +4,24 @@ import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "@/lib/utils"
 
 const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-md text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45 cursor-pointer [&_svg]:shrink-0",
+  "inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-xl text-[13px] font-medium transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45 cursor-pointer [&_svg]:shrink-0",
   {
     variants: {
       variant: {
-        default: "bg-primary text-primary-foreground border border-transparent hover:opacity-90",
-        destructive: "bg-destructive/12 text-destructive border border-destructive/30 hover:bg-destructive/20",
-        outline: "border border-border bg-card text-foreground hover:bg-[var(--color-surface-hover)] hover:border-[var(--hg-hairline-strong)]",
-        secondary: "border border-border bg-secondary text-secondary-foreground hover:bg-[var(--color-surface-active)]",
+        default: "bg-primary text-primary-foreground border border-transparent shadow-xs hover:brightness-105",
+        destructive: "bg-destructive/12 text-destructive border border-transparent hover:bg-destructive/18",
+        outline: "border border-border bg-card text-foreground shadow-xs hover:bg-[var(--color-surface-hover)] hover:border-[var(--hg-hairline-strong)]",
+        secondary: "border border-transparent bg-secondary text-secondary-foreground hover:bg-muted",
         ghost: "text-muted-foreground hover:bg-[var(--color-surface-hover)] hover:text-foreground",
-        link: "text-foreground underline-offset-4 hover:underline",
+        link: "text-primary underline-offset-4 hover:underline",
       },
       size: {
-        default: "h-8 px-3",
-        xs: "h-7 rounded-md px-2.5 text-xs",
-        sm: "h-8 rounded-md px-3 text-xs",
-        lg: "h-9 rounded-md px-5 text-sm",
-        icon: "h-8 w-8",
-        "icon-sm": "h-7 w-7",
+        default: "h-9 px-3.5",
+        xs: "h-7.5 rounded-lg px-2.5 text-xs",
+        sm: "h-8.5 rounded-xl px-3 text-[12.5px]",
+        lg: "h-10 rounded-xl px-5 text-sm",
+        icon: "h-9 w-9 rounded-xl",
+        "icon-sm": "h-7.5 w-7.5 rounded-lg",
       },
     },
     defaultVariants: { variant: "default", size: "default" },

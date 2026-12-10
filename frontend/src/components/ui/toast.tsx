@@ -40,25 +40,25 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     <ToastContext.Provider value={value}>
       {children}
       {mounted && createPortal(
-        <div className="pointer-events-none fixed bottom-4 right-4 z-[2147483647] flex flex-col items-end gap-1.5">
+        <div className="pointer-events-none fixed bottom-6 left-1/2 z-[2147483647] flex -translate-x-1/2 flex-col items-center gap-2">
           {items.map(item => (
             <div
               key={item.id}
-              className="pointer-events-auto flex max-w-[min(420px,calc(100vw-2rem))] items-center gap-2.5 rounded-md border border-[var(--hg-hairline-strong)] bg-popover px-3.5 py-2.5 text-xs text-popover-foreground shadow-xl"
+              className="hg-glass pointer-events-auto flex max-w-[min(440px,calc(100vw-2rem))] items-center gap-2.5 rounded-full border border-[var(--hg-hairline-strong)] px-4 py-2.5 text-[13px] font-medium text-foreground shadow-[var(--hg-shadow-elevated)]"
               role="status"
             >
               <span
                 className={cn(
-                  "h-1.5 w-1.5 shrink-0 rounded-full",
+                  "h-2 w-2 shrink-0 rounded-full",
                   item.variant === "success" && "bg-success",
                   item.variant === "error" && "bg-destructive",
                   item.variant === "info" && "bg-info"
                 )}
               />
-              <span className="min-w-0 flex-1 leading-relaxed">{item.text}</span>
+              <span className="min-w-0 flex-1 leading-snug">{item.text}</span>
               <button
                 type="button"
-                className="rounded p-0.5 text-muted-foreground hover:bg-[var(--color-surface-hover)] hover:text-foreground"
+                className="rounded-full p-0.5 text-muted-foreground transition-colors hover:bg-[var(--color-surface-hover)] hover:text-foreground"
                 onClick={() => remove(item.id)}
                 aria-label="关闭提示"
               >

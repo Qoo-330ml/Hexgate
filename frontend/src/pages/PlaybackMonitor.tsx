@@ -13,13 +13,13 @@ import RealtimePanel from "./playback-monitor/RealtimePanel"
 import ClientsPanel from "./playback-monitor/ClientsPanel"
 import ActivityPanel, { type ActivityPanelHandle } from "./playback-monitor/ActivityPanel"
 
-export default function PlaybackMonitorPage() {
+export default function PlaybackMonitorPage({ mode = "full" }: { mode?: "full" | "activity" | "rules" } = {}) {
   const [config, setConfig] = useState<ConfigData>(defaultConfig)
   const [embyUsers, setEmbyUsers] = useState<EmbyUserAccount[]>([])
   const [monitorRunning, setMonitorRunning] = useState(false)
   const [clientCandidates, setClientCandidates] = useState<ClientCandidate[]>([])
   const [loaded, setLoaded] = useState(false)
-  const [activeSection, setActiveSection] = useState<MainSection>("realtime")
+  const [activeSection, setActiveSection] = useState<MainSection>(mode === "activity" ? "activity" : "realtime")
   const { toast } = useToast()
   const activityPanelRef = useRef<ActivityPanelHandle>(null)
 
@@ -106,30 +106,58 @@ export default function PlaybackMonitorPage() {
     )
   }
 
-  const mainSections: { key: MainSection; label: string; icon: ElementType }[] = [
-    { key: "activity", label: "用户活跃", icon: History },
-    { key: "realtime", label: "IP 管控", icon: Radar },
-    { key: "clients", label: "客户端管控", icon: Smartphone },
-  ]
+  const mainSections: { key: MainSection; label: string; icon: ElementType }[] =
+    mode === "rules"
+      ? [
+          { key: "realtime", label: "IP 与并发管控", icon: Radar },
+          { key: "clients", label: "客户端管控", icon: Smartphone },
+        ]
+      : [
+          { key: "activity", label: "用户活跃", icon: History },
+          { key: "realtime", label: "IP 管控", icon: Radar },
+          { key: "clients", label: "客户端管控", icon: Smartphone },
+        ]
+
+  if (mode === "activity") {
+    return (
+      <div className="space-y-5">
+        <ActivityPanel ref={activityPanelRef} visible embyUsers={embyUsers} />
+      </div>
+    )
+  }
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-4 border-b border-border/70 pb-4 lg:flex-row lg:items-start lg:justify-between">
-        <div className="min-w-0">
-          <h1 className="text-lg font-semibold tracking-tight text-foreground">播放监控</h1>
-          <p className="mt-1 text-sm text-muted-foreground">多 IP 风控、客户端规则和播放审计集中在一个工作台。</p>
+    <div className="space-y-5">
+      {mode === "full" ? (
+        <div className="flex flex-col gap-4 border-b border-border pb-4 lg:flex-row lg:items-start lg:justify-between">
+          <div className="min-w-0">
+            <h1 className="text-xl font-semibold tracking-[-0.02em] text-foreground">播放监控</h1>
+            <p className="mt-1 text-[13px] text-muted-foreground">多 IP 风控、客户端规则和播放审计集中在一个工作台。</p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <AutoSaveStatus status={autoSaveStatus} />
+          </div>
         </div>
-        <div className="flex flex-wrap gap-2">
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <SegmentedControl
+            value={activeSection}
+            options={mainSections.map(section => ({ value: section.key, label: section.label }))}
+            onChange={setActiveSection}
+            className="w-fit max-w-full overflow-x-auto"
+          />
           <AutoSaveStatus status={autoSaveStatus} />
         </div>
-      </div>
+      )}
 
-      <SegmentedControl
-        value={activeSection}
-        options={mainSections.map(section => ({ value: section.key, label: section.label }))}
-        onChange={setActiveSection}
-        className="w-fit max-w-full overflow-x-auto border-border/70 bg-card"
-      />
+      {mode === "full" && (
+        <SegmentedControl
+          value={activeSection}
+          options={mainSections.map(section => ({ value: section.key, label: section.label }))}
+          onChange={setActiveSection}
+          className="w-fit max-w-full overflow-x-auto"
+        />
+      )}
 
       {activeSection === "realtime" && (
         <RealtimePanel
@@ -140,7 +168,9 @@ export default function PlaybackMonitorPage() {
         />
       )}
 
-      <ActivityPanel ref={activityPanelRef} visible={activeSection === "activity"} embyUsers={embyUsers} />
+      {mode === "full" && (
+        <ActivityPanel ref={activityPanelRef} visible={activeSection === "activity"} embyUsers={embyUsers} />
+      )}
 
       {activeSection === "clients" && (
         <ClientsPanel

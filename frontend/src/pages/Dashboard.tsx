@@ -154,14 +154,14 @@ const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
   }
 
   return (
-    <section className="overflow-hidden rounded-md border border-border bg-background">
-      <div className="flex h-10 items-center justify-between border-b border-border bg-[var(--color-sidebar)] px-4">
-        <span className="text-xs font-semibold text-foreground">近 {weeks.length || 12} 周播放热力</span>
-        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+    <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-[var(--hg-shadow-card)]">
+      <div className="flex h-11 items-center justify-between border-b border-border/70 px-5">
+        <span className="text-[13.5px] font-semibold tracking-[-0.01em] text-foreground">近 {weeks.length || 12} 周播放热力</span>
+        <span className="text-xs text-muted-foreground tabular-nums">
           {loading ? "读取中..." : `总计 ${dailyTotal} 次`}
         </span>
       </div>
-      <div className="p-4">
+      <div className="p-5">
         {loading ? (
           <div className="space-y-2">
             {Array.from({ length: 5 }).map((_, i) => (
@@ -196,8 +196,8 @@ const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
                     <div
                       key={day.date}
                       style={{ backgroundColor: heatBg(day.count) }}
-                      className={`h-3.5 w-full rounded-[2px] ${
-                        day.date === todayKey ? "ring-1 ring-foreground ring-offset-1 ring-offset-background" : ""
+                      className={`h-3.5 w-full rounded-[4px] ${
+                        day.date === todayKey ? "ring-1.5 ring-primary ring-offset-1 ring-offset-card" : ""
                       }`}
                       title={`${day.date}：${day.count} 次播放`}
                     />
@@ -212,7 +212,7 @@ const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
               <div className="flex items-center gap-1">
                 <span>少</span>
                 {["var(--hg-heat-0)", "var(--hg-heat-1)", "var(--hg-heat-2)", "var(--hg-heat-3)", "var(--hg-heat-4)"].map(color => (
-                  <span key={color} style={{ backgroundColor: color }} className="h-2.5 w-2.5 rounded-[2px]" />
+                  <span key={color} style={{ backgroundColor: color }} className="h-2.5 w-2.5 rounded-[3px]" />
                 ))}
                 <span>多</span>
               </div>
@@ -307,48 +307,53 @@ export default function DashboardPage() {
   return (
     <div className="space-y-6">
       {/* Page Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4">
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-lg font-semibold tracking-tight text-foreground">控制台总览</h1>
-          <p className="mt-0.5 text-xs text-muted-foreground">
+          <h1 className="text-[26px] font-bold tracking-[-0.03em] text-foreground">总览</h1>
+          <p className="mt-1 text-[13px] text-muted-foreground">
             多存储直连播放与 Emby 媒体管线实时状态
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1 text-xs text-muted-foreground">
-            <span className={`h-1.5 w-1.5 rounded-full ${caddyRunning ? "bg-success" : "bg-destructive"}`} />
-            Caddy <span className="font-mono text-foreground">{status?.caddy || "检测中"}</span>
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground shadow-xs">
+            <span className={`h-2 w-2 rounded-full ${caddyRunning ? "bg-success" : "bg-destructive"}`} />
+            Caddy <span className="font-mono font-medium text-foreground">{status?.caddy || "检测中"}</span>
           </span>
-          <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1 text-xs text-muted-foreground">
-            <span className={`h-1.5 w-1.5 rounded-full ${embyStats?.available ? "bg-success" : "bg-muted-foreground"}`} />
-            Emby <span className="font-mono text-foreground">{embyStats?.available ? "在线" : "未连接"}</span>
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground shadow-xs">
+            <span className={`h-2 w-2 rounded-full ${embyStats?.available ? "bg-success" : "bg-muted-foreground"}`} />
+            Emby <span className="font-mono font-medium text-foreground">{embyStats?.available ? "在线" : "未连接"}</span>
           </span>
-          <Button asChild size="xs" variant="outline">
-            <Link to="/playback/strm">STRM 任务</Link>
+          <Button asChild size="sm" variant="outline">
+            <Link to="/pipeline?tab=strm">媒体管线</Link>
+          </Button>
+          <Button asChild size="sm">
+            <Link to="/settings">设置中心</Link>
           </Button>
         </div>
       </div>
 
-      {/* Emby Library 1px Hairline KPI Grid */}
-      <div className="hg-grid-matrix grid-cols-2 overflow-hidden rounded-md lg:grid-cols-4">
+      {/* Apple Elevated KPI Grid */}
+      <div className="hg-grid-matrix grid-cols-2 lg:grid-cols-4">
         {[
-          { label: "电影总数", icon: Film, value: embyStats?.available ? embyStats.movies.toLocaleString() : "-", unit: "部", tag: "MOVIES" },
-          { label: "剧集总数", icon: Tv, value: embyStats?.available ? embyStats.series.toLocaleString() : "-", unit: "部", tag: "SERIES" },
-          { label: "Emby 用户", icon: Users, value: embyStats?.available ? embyStats.users.toLocaleString() : "-", unit: "位", tag: "USERS" },
-          { label: "近 7 日入库", icon: CalendarPlus, value: embyStats ? String(embyStats.seven_days_added || 0) : "-", unit: "集", tag: "7D ADDED" },
+          { label: "电影总数", icon: Film, value: embyStats?.available ? embyStats.movies.toLocaleString() : "-", unit: "部", tone: "bg-[#007aff]/12 text-[#007aff]" },
+          { label: "剧集总数", icon: Tv, value: embyStats?.available ? embyStats.series.toLocaleString() : "-", unit: "部", tone: "bg-[#5856d6]/12 text-[#5856d6]" },
+          { label: "Emby 用户", icon: Users, value: embyStats?.available ? embyStats.users.toLocaleString() : "-", unit: "位", tone: "bg-[#34c759]/12 text-[#34c759]" },
+          { label: "近 7 日入库", icon: CalendarPlus, value: embyStats ? String(embyStats.seven_days_added || 0) : "-", unit: "集", tone: "bg-[#ff9500]/12 text-[#ff9500]" },
         ].map(item => {
           const Icon = item.icon
           return (
-            <div key={item.label} className="flex flex-col gap-2 p-4 transition-colors hover:bg-[var(--color-surface-hover)]">
-              <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                <span className="flex items-center gap-1.5"><Icon className="h-3.5 w-3.5" />{item.label}</span>
-                <span className="font-mono text-[10px]">{item.tag}</span>
+            <div key={item.label} className="flex flex-col justify-between gap-3 p-4.5 transition-colors hover:bg-[var(--color-surface-hover)]">
+              <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
+                <span>{item.label}</span>
+                <span className={`flex h-7 w-7 items-center justify-center rounded-lg ${item.tone}`}>
+                  <Icon className="h-3.5 w-3.5" />
+                </span>
               </div>
               {embyLoading ? (
                 <Skeleton className="h-7 w-20" />
               ) : (
                 <div className="flex items-baseline gap-1.5">
-                  <span className="font-mono text-2xl font-semibold tracking-tight text-foreground tabular-nums">
+                  <span className="text-[28px] font-bold leading-none tracking-[-0.03em] text-foreground tabular-nums">
                     {item.value}
                   </span>
                   <span className="text-xs text-muted-foreground">{item.unit}</span>
@@ -359,27 +364,27 @@ export default function DashboardPage() {
         })}
       </div>
 
-      {/* Host Telemetry 1px Matrix */}
+      {/* Host Telemetry */}
       <SystemResourceCards />
 
       {/* Main Workbench: Left (Active Sessions + Heatmap) | Right StatusRail (Scheduled Tasks) */}
-      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
-        <div className="min-w-0 space-y-6">
+      <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_320px]">
+        <div className="min-w-0 space-y-5">
           {/* Active Playback Table */}
-          <section className="overflow-hidden rounded-md border border-border bg-background">
-            <div className="flex h-10 items-center justify-between border-b border-border bg-[var(--color-sidebar)] px-4">
-              <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
-                <span className={`h-1.5 w-1.5 rounded-full ${sessions.length > 0 ? "bg-success" : "bg-muted-foreground"}`} />
+          <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-[var(--hg-shadow-card)]">
+            <div className="flex h-11 items-center justify-between border-b border-border/70 px-5">
+              <div className="flex items-center gap-2 text-[13.5px] font-semibold tracking-[-0.01em] text-foreground">
+                <span className={`h-2 w-2 rounded-full ${sessions.length > 0 ? "bg-success" : "bg-muted-foreground/50"}`} />
                 当前活跃播放
-                <span className="font-mono font-normal text-muted-foreground">({sessions.length})</span>
+                <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">{sessions.length}</span>
               </div>
-              <Link to="/monitor" className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
-                进入监控 <ArrowRight className="h-3 w-3" />
+              <Link to="/emby" className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline">
+                进入 Emby 媒体 <ArrowRight className="h-3 w-3" />
               </Link>
             </div>
 
             {embyMonitorLoading ? (
-              <div className="space-y-2 p-4">
+              <div className="space-y-2 p-5">
                 <Skeleton className="h-10 w-full" />
                 <Skeleton className="h-10 w-full" />
               </div>
@@ -393,15 +398,15 @@ export default function DashboardPage() {
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead>
-                    <tr className="border-b border-border bg-[var(--color-sidebar)] text-[11px] text-muted-foreground">
-                      <th className="px-4 py-2 font-medium">用户 / 设备</th>
-                      <th className="px-3 py-2 font-medium">播放内容</th>
-                      <th className="w-28 px-3 py-2 font-medium">进度</th>
-                      <th className="px-3 py-2 font-medium">存储 / 驱动</th>
-                      <th className="px-4 py-2 font-medium">IP / 归属地</th>
+                    <tr className="border-b border-border/70 bg-secondary/40 text-[11px] text-muted-foreground">
+                      <th className="px-5 py-2.5 font-medium">用户 / 设备</th>
+                      <th className="px-3 py-2.5 font-medium">播放内容</th>
+                      <th className="w-28 px-3 py-2.5 font-medium">进度</th>
+                      <th className="px-3 py-2.5 font-medium">存储 / 驱动</th>
+                      <th className="px-5 py-2.5 font-medium">IP / 归属地</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-border">
+                  <tbody className="divide-y divide-border/70">
                     {sessions.map(session => {
                       const networkCount = userNetworks.get(session.user_id || session.user_name)?.size ?? 0
                       const risky = networkCount > 1
@@ -409,12 +414,12 @@ export default function DashboardPage() {
                       const hasProgress = (session.runtime_ticks || 0) > 0
                       const userName = humanUserName(session.user_id, session.user_name)
                       return (
-                        <tr key={session.session_id} className="hover:bg-[var(--color-surface-hover)]">
-                          <td className="px-4 py-2.5">
+                        <tr key={session.session_id} className="transition-colors hover:bg-[var(--color-surface-hover)]">
+                          <td className="px-5 py-3">
                             <div className="flex items-center gap-1.5 font-medium text-foreground">
                               <span className="truncate">{userName}</span>
                               {risky && (
-                                <Badge variant="destructive" className="gap-0.5 px-1">
+                                <Badge variant="destructive" className="gap-0.5 px-1.5">
                                   <ShieldAlert className="h-2.5 w-2.5" />多 IP
                                 </Badge>
                               )}
@@ -423,27 +428,27 @@ export default function DashboardPage() {
                               {session.client || session.device || "未知设备"} · {formatStartedAt(session.started_at)}
                             </div>
                           </td>
-                          <td className="max-w-[260px] px-3 py-2.5">
+                          <td className="max-w-[260px] px-3 py-3">
                             <div className="truncate font-medium text-foreground" title={session.media}>
                               {session.media || "未知媒体"}
                             </div>
                           </td>
-                          <td className="px-3 py-2.5">
+                          <td className="px-3 py-3">
                             <div className="flex items-center gap-2">
-                              <div className="h-1 flex-1 overflow-hidden rounded-full bg-muted">
-                                <div className="h-full bg-foreground" style={{ width: hasProgress ? `${progress}%` : "0%" }} />
+                              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-secondary">
+                                <div className="h-full rounded-full bg-primary" style={{ width: hasProgress ? `${progress}%` : "0%" }} />
                               </div>
-                              <span className="w-8 text-right font-mono text-[11px] text-muted-foreground tabular-nums">
+                              <span className="w-8 text-right text-[11px] text-muted-foreground tabular-nums">
                                 {hasProgress ? `${Math.round(progress)}%` : "-"}
                               </span>
                             </div>
                           </td>
-                          <td className="px-3 py-2.5">
+                          <td className="px-3 py-3">
                             <Badge variant="outline" className="font-mono">
                               {session.driver || "-"}
                             </Badge>
                           </td>
-                          <td className="px-4 py-2.5">
+                          <td className="px-5 py-3">
                             <div className="font-mono text-[11px] text-foreground tabular-nums">{session.ip || "-"}</div>
                             <div className="truncate text-[11px] text-muted-foreground">{session.location || "未知位置"}</div>
                           </td>
@@ -462,19 +467,19 @@ export default function DashboardPage() {
 
         {/* Right StatusRail: Scheduled Tasks */}
         <aside className="min-w-0">
-          <section className="overflow-hidden rounded-md border border-border bg-[var(--color-sidebar)]">
-            <div className="flex h-10 items-center justify-between border-b border-border px-4">
-              <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                <CalendarClock className="h-3.5 w-3.5 text-muted-foreground" />
+          <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-[var(--hg-shadow-card)]">
+            <div className="flex h-11 items-center justify-between border-b border-border/70 px-5">
+              <span className="flex items-center gap-1.5 text-[13.5px] font-semibold tracking-[-0.01em] text-foreground">
+                <CalendarClock className="h-4 w-4 text-muted-foreground" />
                 计划任务队列
               </span>
-              <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+              <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
                 {scheduledTasksLoading ? "..." : `${scheduledTasks.length} 项`}
               </span>
             </div>
             <div className="max-h-[460px] overflow-y-auto">
               {scheduledTasksLoading ? (
-                <div className="space-y-2 p-3">
+                <div className="space-y-2 p-4">
                   {Array.from({ length: 4 }).map((_, i) => (
                     <Skeleton key={i} className="h-10 w-full" />
                   ))}
@@ -482,14 +487,14 @@ export default function DashboardPage() {
               ) : scheduledTasks.length === 0 ? (
                 <EmptyState title="暂无计划任务" className="border-0 bg-transparent" />
               ) : (
-                <div className="divide-y divide-border">
+                <div className="divide-y divide-border/70">
                   {scheduledTasks.map((task, idx) => (
-                    <div key={`${task.name}-${task.next_at}-${idx}`} className="flex items-center justify-between gap-2 px-4 py-2.5 hover:bg-[var(--color-surface-hover)]">
+                    <div key={`${task.name}-${task.next_at}-${idx}`} className="flex items-center justify-between gap-2 px-5 py-3 transition-colors hover:bg-[var(--color-surface-hover)]">
                       <div className="min-w-0">
-                        <div className="truncate text-xs font-medium text-foreground" title={task.name}>
+                        <div className="truncate text-[13px] font-medium text-foreground" title={task.name}>
                           {task.name}
                         </div>
-                        <div className="mt-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+                        <div className="mt-0.5 text-[11.5px] text-muted-foreground tabular-nums">
                           下次 {formatNextRunTime(task.next_at)}
                         </div>
                       </div>
@@ -497,11 +502,11 @@ export default function DashboardPage() {
                         type="button"
                         variant="outline"
                         size="xs"
-                        className="h-6.5 shrink-0 px-2 text-[11px]"
+                        className="shrink-0"
                         disabled={runningScheduledTaskID === task.id}
                         onClick={() => runScheduledTask(task)}
                       >
-                        <Play className="h-2.5 w-2.5" />
+                        <Play className="h-3 w-3" />
                         执行
                       </Button>
                     </div>

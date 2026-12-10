@@ -53,30 +53,30 @@ export default function SlidePanel({ open, onClose, title, description, header, 
   return createPortal(
     <>
       <div
-        className={`fixed inset-0 z-[998] bg-black/55 transition-opacity duration-150 ${
+        className={`fixed inset-0 z-[998] bg-black/32 backdrop-blur-xs transition-opacity duration-200 ${
           open ? "opacity-100" : "pointer-events-none opacity-0"
         }`}
       />
       <div
         ref={panelRef}
         data-ui-slot="slide-panel"
-        className={`fixed right-0 top-0 z-[999] flex h-full max-w-[96vw] flex-col border-l border-[var(--hg-hairline-strong)] bg-background shadow-2xl transition-transform duration-200 ease-out ${
+        className={`fixed right-0 top-0 z-[999] flex h-full max-w-[96vw] flex-col rounded-l-2xl border-l border-[var(--hg-hairline-strong)] bg-background shadow-[var(--hg-shadow-elevated)] transition-transform duration-200 ease-out ${
           open ? "translate-x-0" : "translate-x-full"
         }`}
         style={{ width: width || "min(640px, calc(100vw - 3rem))" }}
       >
-        <div className="flex h-13 shrink-0 items-center justify-between border-b border-border px-5">
+        <div className="hg-glass flex h-14 shrink-0 items-center justify-between border-b border-border px-6">
           {header || (
             <div className="min-w-0">
-              <h2 className="truncate text-sm font-semibold text-foreground">{title}</h2>
+              <h2 className="truncate text-[15px] font-semibold tracking-[-0.015em] text-foreground">{title}</h2>
               {description && <p className="mt-0.5 truncate text-xs text-muted-foreground">{description}</p>}
             </div>
           )}
-          <Button variant="ghost" size="icon-sm" onClick={() => onClose()} aria-label="关闭侧栏">
+          <Button variant="secondary" size="icon-sm" className="rounded-full" onClick={() => onClose()} aria-label="关闭侧栏">
             <X className="h-4 w-4" />
           </Button>
         </div>
-        <div className="flex-1 overflow-y-auto p-5">
+        <div className="flex-1 overflow-y-auto p-6">
           {children}
         </div>
       </div>

@@ -31,48 +31,30 @@ function lazyWithReload<T extends React.ComponentType<unknown>>(loader: () => Pr
 
 const loadLoginPage = () => import("@/pages/Login")
 const loadDashboardPage = () => import("@/pages/Dashboard")
-const loadConfigPage = () => import("@/pages/Config")
-const loadLogsPage = () => import("@/pages/Logs")
-const loadUploadPage = () => import("@/pages/Upload")
+const loadEmbyHub = () => import("@/pages/EmbyHub")
+const loadDiscoverHub = () => import("@/pages/DiscoverHub")
+const loadPipelineHub = () => import("@/pages/PipelineHub")
 const loadFileManagerPage = () => import("@/pages/FileManager")
-const loadAboutPage = () => import("@/pages/About")
-const loadAccountPage = () => import("@/pages/Account")
-const loadStrmTaskPage = () => import("@/pages/StrmTask")
-const loadOrganizerPage = () => import("@/pages/Organizer")
-const loadSubscriptionsPage = () => import("@/pages/Subscriptions")
-const loadHexPoolPage = () => import("@/pages/HexPool")
-const loadUserListPage = () => import("@/pages/UserList")
-const loadPlaybackMonitorPage = () => import("@/pages/PlaybackMonitor")
+const loadLogsPage = () => import("@/pages/Logs")
+const loadSettingsCenter = () => import("@/pages/SettingsCenter")
 
 const LoginPage = lazyWithReload(loadLoginPage)
 const DashboardPage = lazyWithReload(loadDashboardPage)
-const ConfigPage = lazyWithReload(loadConfigPage)
-const LogsPage = lazyWithReload(loadLogsPage)
-const UploadPage = lazyWithReload(loadUploadPage)
+const EmbyHub = lazyWithReload(loadEmbyHub)
+const DiscoverHub = lazyWithReload(loadDiscoverHub)
+const PipelineHub = lazyWithReload(loadPipelineHub)
 const FileManagerPage = lazyWithReload(loadFileManagerPage)
-const AboutPage = lazyWithReload(loadAboutPage)
-const AccountPage = lazyWithReload(loadAccountPage)
-const StrmTaskPage = lazyWithReload(loadStrmTaskPage)
-const OrganizerPage = lazyWithReload(loadOrganizerPage)
-const SubscriptionsPage = lazyWithReload(loadSubscriptionsPage)
-const HexPoolPage = lazyWithReload(loadHexPoolPage)
-const UserListPage = lazyWithReload(loadUserListPage)
-const PlaybackMonitorPage = lazyWithReload(loadPlaybackMonitorPage)
+const LogsPage = lazyWithReload(loadLogsPage)
+const SettingsCenter = lazyWithReload(loadSettingsCenter)
 
 const routePreloaders = [
   loadDashboardPage,
-  loadAccountPage,
+  loadEmbyHub,
+  loadDiscoverHub,
+  loadPipelineHub,
   loadFileManagerPage,
-  loadUserListPage,
   loadLogsPage,
-  loadConfigPage,
-  loadStrmTaskPage,
-  loadOrganizerPage,
-  loadSubscriptionsPage,
-  loadHexPoolPage,
-  loadUploadPage,
-  loadPlaybackMonitorPage,
-  loadAboutPage,
+  loadSettingsCenter,
 ]
 
 function preloadRouteModules() {
@@ -100,10 +82,10 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
 
 function PageLoading() {
   return (
-    <div className="animate-pulse space-y-4">
-      <div className="h-7 w-44 rounded bg-muted" />
-      <div className="h-4 w-72 rounded bg-muted" />
-      <div className="h-[260px] rounded-md border border-border bg-card" />
+    <div className="animate-pulse space-y-5">
+      <div className="h-8 w-44 rounded-xl bg-muted" />
+      <div className="h-4 w-72 rounded-lg bg-muted" />
+      <div className="h-[280px] rounded-2xl border border-border bg-card" />
     </div>
   )
 }
@@ -118,19 +100,27 @@ export default function App() {
           <Routes>
             <Route path="/login" element={<LoginPage />} />
             <Route path="/" element={<ProtectedRoute><Layout /></ProtectedRoute>}>
+              {/* Unified macOS Sequoia Workspaces */}
               <Route index element={<DashboardPage />} />
-              <Route path="account" element={<AccountPage />} />
-              <Route path="playback/strm" element={<StrmTaskPage />} />
-              <Route path="files/organizer" element={<OrganizerPage />} />
-              <Route path="subscriptions" element={<SubscriptionsPage />} />
-              <Route path="hexpool" element={<HexPoolPage />} />
-              <Route path="users" element={<UserListPage />} />
-              <Route path="monitor" element={<PlaybackMonitorPage />} />
-              <Route path="config" element={<ConfigPage />} />
-              <Route path="upload" element={<UploadPage />} />
+              <Route path="emby" element={<EmbyHub />} />
+              <Route path="discover" element={<DiscoverHub />} />
+              <Route path="pipeline" element={<PipelineHub />} />
               <Route path="files" element={<FileManagerPage />} />
               <Route path="logs" element={<LogsPage />} />
-              <Route path="about" element={<AboutPage />} />
+              <Route path="settings" element={<SettingsCenter />} />
+              <Route path="settings/:section" element={<SettingsCenter />} />
+
+              {/* Legacy Route Redirects (100% Backwards Compatible) */}
+              <Route path="monitor" element={<Navigate to="/emby?tab=realtime" replace />} />
+              <Route path="users" element={<Navigate to="/emby?tab=users" replace />} />
+              <Route path="subscriptions" element={<Navigate to="/discover?tab=subs" replace />} />
+              <Route path="hexpool" element={<Navigate to="/discover?tab=hexpool" replace />} />
+              <Route path="playback/strm" element={<Navigate to="/pipeline?tab=strm" replace />} />
+              <Route path="files/organizer" element={<Navigate to="/pipeline?tab=organizer" replace />} />
+              <Route path="upload" element={<Navigate to="/pipeline?tab=upload" replace />} />
+              <Route path="account" element={<Navigate to="/settings/storage" replace />} />
+              <Route path="config" element={<Navigate to="/settings/general" replace />} />
+              <Route path="about" element={<Navigate to="/settings/account" replace />} />
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>

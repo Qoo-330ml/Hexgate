@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from "react"
-import { Card, CardContent } from "@/components/ui/card"
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -172,11 +172,11 @@ function NotificationKindSelect({ value, onChange }: { value: NotificationKind; 
   )
 }
 
-export default function ConfigPage() {
-  return <ConfigContent />
+export default function ConfigPage({ section }: { section?: ConfigTab } = {}) {
+  return <ConfigContent forcedSection={section} />
 }
 
-function ConfigContent() {
+function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
   const [config, setConfig] = useState<ConfigData>(defaultConfig)
   const { toast } = useToast()
   const [loaded, setLoaded] = useState(false)
@@ -190,7 +190,8 @@ function ConfigContent() {
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null)
   const [embyWebhookCopied, setEmbyWebhookCopied] = useState(false)
   const [syncingEmbyShadow, setSyncingEmbyShadow] = useState(false)
-  const [activeTab, setActiveTab] = useState<ConfigTab>("system")
+  const [activeTab, setActiveTab] = useState<ConfigTab>(forcedSection ?? "system")
+  const currentTab = forcedSection ?? activeTab
 
   const showMsg = useCallback((type: "success" | "error", text: string) => {
     toast({ text, variant: type })
@@ -503,22 +504,34 @@ function ConfigContent() {
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-4">
-      <div className="flex shrink-0 items-center justify-between gap-3">
-        <h1 className="text-lg font-semibold tracking-tight text-foreground">系统设置</h1>
-        <AutoSaveStatus status={autoSaveStatus} />
-      </div>
-      <div className="min-w-0 shrink-0 overflow-x-auto pb-1">
-        <SegmentedControl<ConfigTab>
-          value={activeTab}
-          onChange={setActiveTab}
-          options={configTabs}
-          className="min-w-max"
-        />
-      </div>
+      {!forcedSection ? (
+        <>
+          <div className="flex shrink-0 items-center justify-between gap-3">
+            <h1 className="text-xl font-semibold tracking-[-0.02em] text-foreground">系统设置</h1>
+            <AutoSaveStatus status={autoSaveStatus} />
+          </div>
+          <div className="min-w-0 shrink-0 overflow-x-auto pb-1">
+            <SegmentedControl<ConfigTab>
+              value={activeTab}
+              onChange={setActiveTab}
+              options={configTabs}
+              className="min-w-max"
+            />
+          </div>
+        </>
+      ) : (
+        <div className="flex items-center justify-end">
+          <AutoSaveStatus status={autoSaveStatus} />
+        </div>
+      )}
 
-      <div className="min-h-0 flex-1 overflow-y-auto pr-1">
-      {activeTab === "system" && (
-      <Card className="bg-card">
+      <div className="min-h-0 flex-1 space-y-4">
+      {currentTab === "system" && (
+      <Card>
+          <CardHeader>
+            <CardTitle>网络与外部接入</CardTitle>
+            <CardDescription>配置本机 302 跳转地址、外网访问域名、外部请求代理及公开接口密钥</CardDescription>
+          </CardHeader>
           <CardContent className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-2">
@@ -568,7 +581,7 @@ function ConfigContent() {
                 </div>
                 <p className="text-xs text-muted-foreground">HTTP 代理地址，用于 TMDB、资源订阅头像、云端验证等外部请求，留空表示不使用代理</p>
                 {proxyTestResult && (
-                  <div className={`break-all rounded-md border px-3 py-2 text-xs ${proxyTestResult.error ? "border-destructive/30 bg-destructive/10 text-destructive" : "border-success/30 bg-success/10 text-success"}`}>
+                  <div className={`break-all rounded-xl border px-3.5 py-2.5 text-xs ${proxyTestResult.error ? "border-destructive/30 bg-destructive/10 text-destructive" : "border-success/30 bg-success/10 text-success"}`}>
                     <div>代理节点：{proxyTestResult.proxy}</div>
                     <div>
                       检测延迟：{proxyTestResult.error ? "检测失败" : `${proxyTestResult.latency} ms`}
@@ -594,11 +607,14 @@ function ConfigContent() {
       </Card>
       )}
 
-      {activeTab === "emby" && (
+      {currentTab === "emby" && (
       <div className="space-y-4">
-      <Card className="bg-card">
-          <CardContent className="space-y-4">
-            <div className="text-sm font-medium">主服务器</div>
+      <Card>
+          <CardHeader>
+            <CardTitle>主 Emby 服务器</CardTitle>
+            <CardDescription>连接主 Emby 实例以启用 302 直连播放、媒体库同步、影子库维护和 Webhook 联动</CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-5">
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_240px] lg:items-end">
               <div className="space-y-2">
                 <Label htmlFor="emby_url">Emby 地址</Label>
@@ -618,13 +634,13 @@ function ConfigContent() {
                   placeholder="Emby 控制台 → 高级 → API 密钥"
                 />
               </div>
-              <div className="flex items-end justify-between gap-3 rounded-md border bg-background/38 p-3 lg:min-h-[66px]">
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-border/75 bg-secondary/40 px-3.5 py-2.5 lg:min-h-[62px]">
                 <div className="min-w-0">
-                  <div className="text-sm font-medium">Emby 影子库</div>
-                  <div className="text-xs text-muted-foreground">同步已入库剧集</div>
+                  <div className="text-[13px] font-medium text-foreground">Emby 影子库</div>
+                  <div className="text-[11.5px] text-muted-foreground">同步已入库剧集</div>
                 </div>
-                <Button type="button" variant="outline" onClick={syncEmbyShadow} disabled={syncingEmbyShadow} className="shrink-0 gap-2">
-                  {syncingEmbyShadow ? <Loader2 className="h-4 w-4 animate-spin" /> : <DatabaseZap className="h-4 w-4" />}
+                <Button type="button" variant="outline" size="xs" onClick={syncEmbyShadow} disabled={syncingEmbyShadow} className="shrink-0">
+                  {syncingEmbyShadow ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <DatabaseZap className="h-3.5 w-3.5" />}
                   {syncingEmbyShadow ? "同步中" : "全量同步"}
                 </Button>
               </div>
@@ -651,22 +667,34 @@ function ConfigContent() {
                 <p className="text-xs text-muted-foreground">Emby 媒体库里配置的对应 STRM 目录</p>
               </div>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <label className="flex items-center gap-2 text-sm">
+            <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/75 bg-secondary/30">
+              <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+                <div>
+                  <div className="text-[13.5px] font-medium text-foreground">播放预热</div>
+                  <div className="text-xs text-muted-foreground">提前解析直链并缓存，缩短点击播放后的起播等待时间</div>
+                </div>
                 <Switch checked={config.emby.playback_preheat_enabled} onCheckedChange={v => updateConfig(["emby", "playback_preheat_enabled"], v)} />
-                播放预热
               </label>
-              <label className="flex items-center gap-2 text-sm">
+              <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+                <div>
+                  <div className="text-[13.5px] font-medium text-foreground">Emby 删除同步到 STRM</div>
+                  <div className="text-xs text-muted-foreground">在 Emby 内删除媒体条目时自动清理本地对应 .strm 文件</div>
+                </div>
                 <Switch checked={config.emby.delete_sync_enabled} onCheckedChange={v => updateConfig(["emby", "delete_sync_enabled"], v)} />
-                Emby 删除同步到 STRM
               </label>
-              <label className="flex items-center gap-2 text-sm">
+              <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+                <div>
+                  <div className="text-[13.5px] font-medium text-foreground">同步删除远端网盘源文件</div>
+                  <div className="text-xs text-muted-foreground">触发删除同步时一并清理 115 云端源文件，请谨慎开启</div>
+                </div>
                 <Switch checked={config.emby.delete_remote_115_enabled} onCheckedChange={v => updateConfig(["emby", "delete_remote_115_enabled"], v)} />
-                同步删除远端网盘源文件
               </label>
-              <label className="flex items-center gap-2 text-sm">
+              <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+                <div>
+                  <div className="text-[13.5px] font-medium text-foreground">播放通知</div>
+                  <div className="text-xs text-muted-foreground">通过已启用的通知通道推送 Emby 播放开始与结束事件</div>
+                </div>
                 <Switch checked={config.emby.event_notify_enabled} onCheckedChange={v => updateConfig(["emby", "event_notify_enabled"], v)} />
-                播放通知
               </label>
             </div>
             <div className="space-y-2">
@@ -683,26 +711,26 @@ function ConfigContent() {
             </div>
           </CardContent>
       </Card>
-      <Card className="bg-card">
+      <Card>
+          <CardHeader className="flex flex-row items-center justify-between gap-3 space-y-0">
+            <div className="space-y-1">
+              <CardTitle>附加 Emby</CardTitle>
+              <CardDescription>为其他 Emby 实例分配独立 302 反代端口，在 STRM 任务中选择对应端口生成入口链接</CardDescription>
+            </div>
+            <Button type="button" variant="outline" size="xs" onClick={addAdditionalEmbyServer} className="shrink-0">
+              <Plus className="h-3.5 w-3.5" />添加
+            </Button>
+          </CardHeader>
           <CardContent className="space-y-4">
             <div className="space-y-3">
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <div className="text-sm font-medium">附加 Emby</div>
-                  <div className="text-xs text-muted-foreground">用于给其他 Emby 分配独立 302 反代端口；STRM 任务里选择对应端口生成入口链接。</div>
-                </div>
-                <Button type="button" variant="outline" size="xs" onClick={addAdditionalEmbyServer}>
-                  <Plus className="h-3.5 w-3.5" />添加
-                </Button>
-              </div>
               {(config.emby.additional_servers ?? []).length === 0 ? (
-                <div className="rounded-md border border-dashed px-3 py-4 text-center text-xs text-muted-foreground">
+                <div className="rounded-xl border border-dashed border-border px-3 py-5 text-center text-xs text-muted-foreground">
                   暂无附加 Emby
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
                   {(config.emby.additional_servers ?? []).map((server, index) => (
-                    <div key={index} className="space-y-3 rounded-md bg-card/40 p-3">
+                    <div key={index} className="space-y-3 rounded-xl border border-border/75 bg-secondary/30 p-4">
                       <div className="flex items-center justify-between gap-3">
                         <div className="flex min-w-0 items-center gap-2">
                           <h5 className="whitespace-nowrap text-sm font-medium">Emby #{index + 1}</h5>
@@ -760,8 +788,12 @@ function ConfigContent() {
       </div>
       )}
 
-      {activeTab === "tmdb" && (
-      <Card className="bg-card">
+      {currentTab === "tmdb" && (
+      <Card>
+          <CardHeader>
+            <CardTitle>TMDB 刮削配置</CardTitle>
+            <CardDescription>用于识别整理与资源订阅时的影视剧元数据匹配与海报抓取</CardDescription>
+          </CardHeader>
           <CardContent className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-[2fr_1fr_1fr] gap-4">
               <div className="space-y-2">
@@ -797,19 +829,25 @@ function ConfigContent() {
       </Card>
       )}
 
-      {activeTab === "notification" && (
-      <Card className="bg-card">
-          <CardContent className="space-y-4">
-            <div className="flex items-center justify-between gap-3">
-              <label className="flex items-center gap-2 text-sm">
+      {currentTab === "notification" && (
+      <Card>
+          <CardHeader className="flex flex-row items-center justify-between gap-3 space-y-0">
+            <div className="space-y-1">
+              <CardTitle>全局通知与推送通道</CardTitle>
+              <CardDescription>统一管理 Bark、Webhook、Server酱、企业微信应用及 SMTP 邀请邮件</CardDescription>
+            </div>
+            <div className="flex items-center gap-3">
+              <label className="flex cursor-pointer items-center gap-2 text-[13px] font-medium">
                 <Switch checked={config.notification.enabled} onCheckedChange={v => updateConfig(["notification", "enabled"], v)} />
                 启用通知
               </label>
               <Button type="button" size="xs" variant="outline" onClick={addNotification}>
-                <Plus className="mr-2 h-3.5 w-3.5" />
-                新增通知
+                <Plus className="h-3.5 w-3.5" />
+                新增通道
               </Button>
             </div>
+          </CardHeader>
+          <CardContent className="space-y-4">
             <EventSelector
               label="通知事件"
               options={notificationEventOptions}
@@ -817,7 +855,7 @@ function ConfigContent() {
               onChange={events => updateConfig(["notification", "events"], events)}
             />
 
-            <div className="rounded-lg bg-card/38 p-4">
+            <div className="rounded-xl border border-border/75 bg-secondary/30 p-4">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h4 className="text-sm font-medium">邀请邮件 SMTP</h4>
@@ -853,11 +891,11 @@ function ConfigContent() {
             </div>
 
             {notificationCards.length === 0 && (
-              <div className="rounded-lg bg-card/12 px-4 py-6 text-sm text-muted-foreground">还没有通知通道</div>
+              <div className="rounded-xl border border-dashed border-border px-4 py-6 text-center text-xs text-muted-foreground">还没有通知通道，点击右上角「新增通道」添加</div>
             )}
             <div className="space-y-3">
               {notificationCards.map(card => (
-                <div key={`${card.kind}-${card.index}`} className="rounded-lg bg-card/38 p-4">
+                <div key={`${card.kind}-${card.index}`} className="rounded-xl border border-border/75 bg-secondary/30 p-4">
                   {card.kind === "bark" ? (
                     <div className="grid gap-3 lg:grid-cols-[104px_minmax(0,140px)_minmax(0,1fr)_auto] lg:items-start">
                       <div className="space-y-2">

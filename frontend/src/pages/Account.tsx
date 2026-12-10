@@ -41,7 +41,7 @@ import QrScanModal, { type QrScanModalHandle } from "./account/QrScanModal"
 import CredentialsDialog, { type CredentialsDialogHandle } from "./account/CredentialsDialog"
 import StoragePoolSection from "./account/StoragePoolSection"
 
-export default function AccountPage() {
+export default function AccountPage({ embedded = false }: { embedded?: boolean } = {}) {
   const [config, setConfig] = useState<ConfigData>(defaultConfigLocal)
   const { toast } = useToast()
   const [loaded, setLoaded] = useState(false)
@@ -315,8 +315,8 @@ export default function AccountPage() {
   if (!loaded) {
     return (
       <div className="animate-pulse space-y-4">
-        <div className="h-7 w-44 rounded bg-muted" />
-        <div className="h-[360px] rounded-md border border-border bg-card" />
+        <div className="h-7 w-44 rounded-lg bg-muted" />
+        <div className="h-[360px] rounded-2xl border border-border bg-card" />
       </div>
     )
   }
@@ -332,21 +332,30 @@ export default function AccountPage() {
 
   return (
     <TooltipProvider>
-      <div className="space-y-6">
-        <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4">
-          <div>
-            <h1 className="text-lg font-semibold tracking-tight text-foreground">存储池管理</h1>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              统一管理 115 主驱/号池（Cookie / Open OAuth）与通用云存储（WebDAV / OpenList）
-            </p>
+      <div className="space-y-5">
+        {!embedded ? (
+          <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4">
+            <div>
+              <h1 className="text-xl font-semibold tracking-[-0.02em] text-foreground">存储池管理</h1>
+              <p className="mt-1 text-[13px] text-muted-foreground">
+                统一管理 115 主驱/号池（Cookie / Open OAuth）与通用云存储（WebDAV / OpenList）
+              </p>
+            </div>
+            <div className="flex items-center gap-3">
+              <AutoSaveStatus status={autoSaveStatus} />
+              <span className="rounded-full bg-secondary px-3 py-1 font-mono text-[11.5px] text-muted-foreground tabular-nums">
+                115 主号 {mainCount} · 小号 {guestCount} · 网盘插件 {pluginCount}
+              </span>
+            </div>
           </div>
-          <div className="flex items-center gap-3">
-            <AutoSaveStatus status={autoSaveStatus} />
-            <span className="rounded border border-border bg-card px-2 py-1 font-mono text-[11px] text-muted-foreground tabular-nums">
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span className="rounded-full bg-secondary px-3 py-1 font-mono text-[11.5px] text-muted-foreground tabular-nums">
               115 主号 {mainCount} · 小号 {guestCount} · 网盘插件 {pluginCount}
             </span>
+            <AutoSaveStatus status={autoSaveStatus} />
           </div>
-        </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-3">
           <SegmentedControl
@@ -371,7 +380,7 @@ export default function AccountPage() {
               {config.cookies.main_cookies[0] ? (
                 renderCookieEntry("main_cookies", config.cookies.main_cookies[0], 0)
               ) : (
-                <div className="space-y-2 rounded-md border border-dashed border-border bg-card/40 p-6 text-center">
+                <div className="space-y-2 rounded-2xl border border-dashed border-border bg-card/60 p-6 text-center">
                   <p className="text-xs text-muted-foreground">尚未配置管理员 115 Cookie</p>
                   <Button variant="outline" size="xs" onClick={() => addCookie("main_cookies")}>
                     <Plus className="h-3.5 w-3.5" />
@@ -389,7 +398,7 @@ export default function AccountPage() {
                 onAdd={addCookie}
               />
               {config.cookies.guest_cookies.length === 0 ? (
-                <div className="rounded-md border border-dashed border-border bg-card/40 px-4 py-6 text-center text-xs text-muted-foreground">
+                <div className="rounded-2xl border border-dashed border-border bg-card/60 px-4 py-6 text-center text-xs text-muted-foreground">
                   暂未配置访客小号
                 </div>
               ) : (

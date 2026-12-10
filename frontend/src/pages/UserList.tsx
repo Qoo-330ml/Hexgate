@@ -93,7 +93,7 @@ function UserAvatar({ user }: { user: AdminUser }) {
   )
 }
 
-export default function UserListPage() {
+export default function UserListPage({ embedded = false }: { embedded?: boolean } = {}) {
   const [tab, setTab] = useState<Tab>("users")
   const [searchQuery, setSearchQuery] = useState("")
   const embyUsersQuery = useApiQuery<{ data?: EmbyUser[] }>("/api/users/emby", {
@@ -371,15 +371,9 @@ export default function UserListPage() {
     )
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4">
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight text-foreground">Emby 用户管理</h1>
-          <p className="mt-0.5 text-xs text-muted-foreground">
-            统一管理 Emby 用户的到期时间、并发 IP 阈值、用户组、启停封禁与播放历史
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
+    <div className="space-y-5">
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <SegmentedControl<Tab>
             value={tab}
             options={[
@@ -400,12 +394,42 @@ export default function UserListPage() {
             刷新
           </Button>
         </div>
-      </div>
+      ) : (
+        <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4">
+          <div>
+            <h1 className="text-lg font-semibold tracking-tight text-foreground">Emby 用户管理</h1>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              统一管理 Emby 用户的到期时间、并发 IP 阈值、用户组、启停封禁与播放历史
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <SegmentedControl<Tab>
+              value={tab}
+              options={[
+                { value: "users", label: "用户列表" },
+                { value: "groups", label: "用户组" },
+              ]}
+              onChange={setTab}
+            />
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => {
+                void embyUsersQuery.refetch()
+                void groupsQuery.refetch()
+              }}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              刷新
+            </Button>
+          </div>
+        </div>
+      )}
 
       {tab === "users" && (
         <div className="space-y-5">
-          {/* 1px Hairline KPI Strip */}
-          <div className="hg-grid-matrix grid-cols-2 overflow-hidden rounded-md sm:grid-cols-4">
+          {/* Apple Elevated KPI Strip */}
+          <div className="hg-grid-matrix grid-cols-2 sm:grid-cols-4">
             {[
               { label: "总用户", value: stats.total, icon: Users, tone: "text-foreground" },
               { label: "已封号", value: stats.disabled, icon: Lock, tone: stats.disabled ? "text-destructive" : "text-foreground" },
@@ -414,12 +438,12 @@ export default function UserListPage() {
             ].map(item => {
               const Icon = item.icon
               return (
-                <div key={item.label} className="flex flex-col gap-1.5 p-4">
-                  <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                <div key={item.label} className="flex flex-col gap-2 p-4">
+                  <div className="flex items-center justify-between text-xs text-muted-foreground">
                     <span>{item.label}</span>
-                    <Icon className="h-3.5 w-3.5" />
+                    <Icon className="h-3.5 w-3.5 opacity-75" />
                   </div>
-                  <div className={`font-mono text-2xl font-semibold tracking-tight tabular-nums ${item.tone}`}>
+                  <div className={`text-[26px] font-bold leading-none tracking-[-0.03em] tabular-nums ${item.tone}`}>
                     {item.value}
                   </div>
                 </div>
@@ -428,10 +452,10 @@ export default function UserListPage() {
           </div>
 
           {/* Filter & Table */}
-          <div className="overflow-hidden rounded-md border border-border bg-background">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-[var(--color-sidebar)] px-4 py-2.5">
+          <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-card">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-3">
               <div className="relative w-full max-w-xs">
-                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+                <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
                 <Input
                   value={searchQuery}
                   onChange={e => setSearchQuery(e.target.value)}
@@ -439,7 +463,7 @@ export default function UserListPage() {
                   className="pl-8"
                 />
               </div>
-              <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+              <span className="text-xs text-muted-foreground tabular-nums">
                 显示 {users.length} / {allUsers.length} 位用户
               </span>
             </div>
@@ -452,7 +476,7 @@ export default function UserListPage() {
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead>
-                    <tr className="border-b border-border bg-[var(--color-sidebar)] text-[11px] text-muted-foreground">
+                    <tr className="border-b border-border/70 bg-secondary/40 text-[11px] text-muted-foreground">
                       <th className="px-4 py-2 font-medium">用户</th>
                       <th className="px-3 py-2 font-medium">到期时间</th>
                       <th className="px-3 py-2 font-medium">IP 阈值</th>
@@ -567,7 +591,7 @@ export default function UserListPage() {
                 const members = allUsers.filter(u => group.members?.includes(u.emby_user_id))
                 const available = allUsers.filter(u => !group.members?.includes(u.emby_user_id))
                 return (
-                  <section key={group.id} className="space-y-3 rounded-md border border-border bg-card p-4">
+                  <section key={group.id} className="space-y-3 rounded-2xl border border-border bg-card p-5 shadow-[var(--hg-shadow-card)]">
                     <div className="flex items-center justify-between border-b border-border pb-3">
                       <div>
                         <h2 className="text-sm font-semibold text-foreground">{group.name}</h2>
@@ -682,7 +706,7 @@ export default function UserListPage() {
 
             {detailTab === "overview" ? (
               <div className="space-y-5">
-                <div className="divide-y divide-border rounded-md border border-border">
+                <div className="divide-y divide-border/70 rounded-xl border border-border bg-card">
                   <div className="flex items-center justify-between px-3.5 py-2.5 text-xs">
                     <span className="text-muted-foreground">Emby 启用状态</span>
                     <div className="flex items-center gap-2">
@@ -705,7 +729,7 @@ export default function UserListPage() {
                 </div>
 
                 {/* Expiry Editor */}
-                <div className="space-y-2.5 rounded-md border border-border p-3.5">
+                <div className="space-y-2.5 rounded-xl border border-border bg-secondary/25 p-4">
                   <Label className="text-xs font-semibold">修改到期时间</Label>
                   <div className="flex flex-wrap items-center gap-2">
                     <Input
@@ -732,7 +756,7 @@ export default function UserListPage() {
                 </div>
 
                 {/* IP Threshold Editor */}
-                <div className="space-y-2 rounded-md border border-border p-3.5">
+                <div className="space-y-2 rounded-xl border border-border bg-secondary/25 p-4">
                   <Label htmlFor="detail-ip" className="text-xs font-semibold">并发 IP 阈值</Label>
                   <div className="flex gap-2">
                     <Input
@@ -750,7 +774,7 @@ export default function UserListPage() {
                 </div>
 
                 {/* Groups Editor */}
-                <div className="space-y-2 rounded-md border border-border p-3.5">
+                <div className="space-y-2 rounded-xl border border-border bg-secondary/25 p-4">
                   <Label className="text-xs font-semibold">所属用户组</Label>
                   <div className="flex flex-wrap gap-3">
                     {groups.map(g => (
@@ -782,7 +806,7 @@ export default function UserListPage() {
                 ) : playbackError ? (
                   <div className="py-8 text-center text-xs text-destructive">播放记录加载失败</div>
                 ) : playback.length ? (
-                  <div className="divide-y divide-border rounded-md border border-border">
+                  <div className="divide-y divide-border/70 rounded-xl border border-border bg-card">
                     {playback.map(rec => (
                       <div key={rec.id} className="space-y-1 p-3 text-xs">
                         <div className="flex items-center justify-between gap-2">
