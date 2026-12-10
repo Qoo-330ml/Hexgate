@@ -11,8 +11,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/hexpool"
+	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 	"github.com/Qoo-330ml/Hexgate/internal/subscription"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
@@ -611,20 +613,18 @@ func (b *serverDeliveryBackend) CheckCloudOffline(ctx context.Context, storageID
 	return subscription.CloudOfflineStatus{State: "pending"}, nil
 }
 
-// UploadStagedDir uploads hardlinked local PT media files to any configured cloud storage plugin
-// (115 rapid/direct upload, OpenList, or WebDAV) and triggers locked-identity Cloud STRM pipeline.
-func (b *serverDeliveryBackend) UploadStagedDir(ctx context.Context, req subscription.StageUploadRequest) (*subscription.StageUploadOutcome, error) {
-	if b.cfg == nil {
-		return nil, fmt.Errorf("配置未加载")
-	}
-	drv, driverName, err := b.resolveStorageDriver(req.StorageID)
-	if err != nil {
-		return nil, err
-	}
-
+func (b *serverDeliveryBackend) resolveCloudOrganizerTaskForUpload(req subscription.StageUploadRequest) (int, gcfg.OrganizerTask, string) {
 	remoteDir := strings.TrimSpace(req.RemoteDir)
 	taskIndex := -1
 	var task gcfg.OrganizerTask
+	if req.DirectUpload && req.DirectTaskIndex >= 0 && req.DirectTaskIndex < len(b.cfg.Organizer.Tasks) {
+		taskIndex = req.DirectTaskIndex
+		task = b.cfg.Organizer.Tasks[taskIndex]
+		if remoteDir == "" {
+			remoteDir = strings.TrimSpace(task.SourcePath)
+		}
+		return taskIndex, task, remoteDir
+	}
 	if req.PipelineHint.OrganizerTaskIndex != nil && *req.PipelineHint.OrganizerTaskIndex >= 0 && *req.PipelineHint.OrganizerTaskIndex < len(b.cfg.Organizer.Tasks) {
 		taskIndex = *req.PipelineHint.OrganizerTaskIndex
 		task = b.cfg.Organizer.Tasks[taskIndex]
@@ -641,6 +641,132 @@ func (b *serverDeliveryBackend) UploadStagedDir(ctx context.Context, req subscri
 			task = matched
 		}
 	}
+	return taskIndex, task, remoteDir
+}
+
+// PlanStagedRename computes canonical organizer target paths before local PT hardlink staging
+// so files can be renamed during hardlinking and uploaded straight to their final cloud folder.
+func (b *serverDeliveryBackend) PlanStagedRename(ctx context.Context, req subscription.StageUploadRequest) (*subscription.StageRenamePlan, error) {
+	if b.cfg == nil || !b.cfg.Organizer.ShareTransfer.AutoOrganize {
+		return &subscription.StageRenamePlan{DirectUpload: false}, nil
+	}
+	taskIndex, task, _ := b.resolveCloudOrganizerTaskForUpload(req)
+	if taskIndex < 0 || !task.Enabled || task.DryRun || strings.EqualFold(strings.TrimSpace(task.TaskType), "local") {
+		return &subscription.StageRenamePlan{DirectUpload: false}, nil
+	}
+	if len(req.Files) == 0 || req.PipelineHint.TMDBID <= 0 || strings.TrimSpace(req.PipelineHint.MediaType) == "" {
+		return &subscription.StageRenamePlan{DirectUpload: false}, nil
+	}
+
+	plan, err := organizer.PlanDirectTargets(ctx, organizer.DirectTargetInput{
+		Task:        task,
+		MoviePolicy: b.cfg.Movie,
+		TVPolicy:    b.cfg.TV,
+		TMDBAPIKey:  b.cfg.Organizer.TMDBAPIKey,
+		Language:    b.cfg.Organizer.Language,
+		Region:      b.cfg.Organizer.Region,
+		MediaType:   req.PipelineHint.MediaType,
+		TMDBID:      req.PipelineHint.TMDBID,
+		Title:       req.PipelineHint.CanonicalTitle,
+		Year:        req.PipelineHint.Year,
+		SeasonHint:  req.PipelineHint.SeasonNumber,
+		Files:       req.Files,
+	})
+	if err != nil || plan == nil || len(plan.Files) == 0 {
+		if err != nil && store != nil {
+			store.LogSystem("info", "subscription", fmt.Sprintf("PT 硬链直传规划回退至云端整理 | TMDB=%d | 原因=%v", req.PipelineHint.TMDBID, err))
+		}
+		return &subscription.StageRenamePlan{DirectUpload: false}, err
+	}
+
+	out := &subscription.StageRenamePlan{
+		DirectUpload: true,
+		TaskIndex:    taskIndex,
+		RemoteRoot:   plan.RemoteRoot,
+		Files:        make([]subscription.StagedFilePlan, 0, len(plan.Files)),
+	}
+	for _, f := range plan.Files {
+		out.Files = append(out.Files, subscription.StagedFilePlan{
+			SourcePath:       f.SourcePath,
+			StageRelPath:     f.StageRelPath,
+			RemoteDir:        f.RemoteDir,
+			RemoteFileName:   f.RemoteFileName,
+			RemoteTargetPath: f.RemoteTargetPath,
+			Skip:             f.Skip,
+			SkipReason:       f.SkipReason,
+			MediaType:        f.MediaType,
+			TMDBID:           f.TMDBID,
+			TMDBTitle:        f.TMDBTitle,
+			TMDBYear:         f.TMDBYear,
+			Season:           f.Season,
+			Episode:          f.Episode,
+			Quality:          f.Quality,
+			Source:           f.Source,
+			VideoCodec:       f.VideoCodec,
+			Confidence:       f.Confidence,
+		})
+	}
+	return out, nil
+}
+
+func uploadLocalFileToCloudDir(ctx context.Context, drv actionStorageDriver, storageID, targetDirRef, localFile, fileName string, fileSize int64) error {
+	// Prefer plugin rapid/local upload action when supported (e.g. 115 rapid upload).
+	if longExec, ok := drv.(interface {
+		ExecuteActionLong(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error)
+	}); ok {
+		actResp, actErr := longExec.ExecuteActionLong(ctx, "upload_local", map[string]any{
+			"dir_id":     targetDirRef,
+			"local_path": localFile,
+			"file_name":  fileName,
+		})
+		if actErr == nil {
+			if actResp != nil && !actResp.OK {
+				return fmt.Errorf("云盘本地上传失败(%s): %s", fileName, firstNonEmpty(strings.TrimSpace(actResp.Message), "云盘返回上传失败"))
+			}
+			return nil
+		}
+		errLower := strings.ToLower(actErr.Error())
+		if !strings.Contains(errLower, "unsupported") && !strings.Contains(errLower, "unknown action") && !strings.Contains(errLower, "not implemented") {
+			return fmt.Errorf("云盘本地上传失败(%s): %w", fileName, actErr)
+		}
+	}
+
+	// Standard streaming upload via VFS Uploader (OpenList / WebDAV / generic storage plugins).
+	uploader, ok := drv.(vfs.Uploader)
+	if !ok {
+		return fmt.Errorf("目标存储 %s 不支持文件上传", storageID)
+	}
+	f, openErr := os.Open(localFile)
+	if openErr != nil {
+		return fmt.Errorf("打开暂存文件失败(%s): %w", localFile, openErr)
+	}
+	upErr := uploader.UploadReader(ctx, targetDirRef, fileName, fileSize, f)
+	_ = f.Close()
+	if upErr != nil {
+		return fmt.Errorf("上传文件到云盘失败(%s): %w", fileName, upErr)
+	}
+	return nil
+}
+
+// UploadStagedDir uploads hardlinked local PT media files to any configured cloud storage plugin
+// (115 rapid/direct upload, OpenList, or WebDAV) and triggers locked-identity Cloud STRM pipeline.
+func (b *serverDeliveryBackend) UploadStagedDir(ctx context.Context, req subscription.StageUploadRequest) (*subscription.StageUploadOutcome, error) {
+	if b.cfg == nil {
+		return nil, fmt.Errorf("配置未加载")
+	}
+	drv, driverName, err := b.resolveStorageDriver(req.StorageID)
+	if err != nil {
+		return nil, err
+	}
+
+	taskIndex, task, remoteDir := b.resolveCloudOrganizerTaskForUpload(req)
+
+	// Scheme B: files are already hardlink-renamed under their canonical paths — upload
+	// directly to each file's final cloud destination folder and skip cloud move/rename.
+	if req.DirectUpload && len(req.PlannedFiles) > 0 {
+		return b.uploadStagedDirDirectly(ctx, drv, driverName, req, taskIndex, task)
+	}
+
 	if remoteDir == "" {
 		return nil, fmt.Errorf("未配置暂存上传目标目录（请指定远程目录或配置整理任务/转存默认路径）")
 	}
@@ -666,43 +792,8 @@ func (b *serverDeliveryBackend) UploadStagedDir(ctx context.Context, req subscri
 			continue
 		}
 		fileName := filepath.Base(localFile)
-
-		// Prefer plugin rapid/local upload action when supported (e.g. 115 rapid upload).
-		if longExec, ok := drv.(interface {
-			ExecuteActionLong(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error)
-		}); ok {
-			actResp, actErr := longExec.ExecuteActionLong(ctx, "upload_local", map[string]any{
-				"dir_id":     targetDirRef,
-				"local_path": localFile,
-				"file_name":  fileName,
-			})
-			if actErr == nil {
-				if actResp != nil && !actResp.OK {
-					return nil, fmt.Errorf("云盘本地上传失败(%s): %s", fileName, firstNonEmpty(strings.TrimSpace(actResp.Message), "云盘返回上传失败"))
-				}
-				uploaded++
-				topLevel = append(topLevel, fileName)
-				continue
-			}
-			errLower := strings.ToLower(actErr.Error())
-			if !strings.Contains(errLower, "unsupported") && !strings.Contains(errLower, "unknown action") && !strings.Contains(errLower, "not implemented") {
-				return nil, fmt.Errorf("云盘本地上传失败(%s): %w", fileName, actErr)
-			}
-		}
-
-		// Standard streaming upload via VFS Uploader (OpenList / WebDAV / generic storage plugins).
-		uploader, ok := drv.(vfs.Uploader)
-		if !ok {
-			return nil, fmt.Errorf("目标存储 %s 不支持文件上传", req.StorageID)
-		}
-		f, openErr := os.Open(localFile)
-		if openErr != nil {
-			return nil, fmt.Errorf("打开暂存文件失败(%s): %w", localFile, openErr)
-		}
-		upErr := uploader.UploadReader(ctx, targetDirRef, fileName, info.Size(), f)
-		_ = f.Close()
-		if upErr != nil {
-			return nil, fmt.Errorf("上传文件到云盘失败(%s): %w", fileName, upErr)
+		if upErr := uploadLocalFileToCloudDir(ctx, drv, req.StorageID, targetDirRef, localFile, fileName, info.Size()); upErr != nil {
+			return nil, upErr
 		}
 		uploaded++
 		topLevel = append(topLevel, fileName)
@@ -758,6 +849,155 @@ func (b *serverDeliveryBackend) UploadStagedDir(ctx context.Context, req subscri
 					SnapshotID:       snapID,
 				})
 			}
+		}
+	}
+
+	return outcome, nil
+}
+
+func (b *serverDeliveryBackend) uploadStagedDirDirectly(
+	ctx context.Context,
+	drv actionStorageDriver,
+	driverName string,
+	req subscription.StageUploadRequest,
+	taskIndex int,
+	task gcfg.OrganizerTask,
+) (*subscription.StageUploadOutcome, error) {
+	vfsDrv, hasVFS := drv.(vfs.Driver)
+	dirRefCache := make(map[string]string)
+
+	type uploadedDirectEntry struct {
+		plan     subscription.StagedFilePlan
+		fileSize int64
+	}
+	uploadedEntries := make([]uploadedDirectEntry, 0, len(req.PlannedFiles))
+	firstRemoteDir := ""
+
+	for _, pf := range req.PlannedFiles {
+		if pf.Skip {
+			continue
+		}
+		localFile := strings.TrimSpace(pf.StagedLocalPath)
+		if localFile == "" {
+			continue
+		}
+		info, statErr := os.Stat(localFile)
+		if statErr != nil || info.IsDir() {
+			continue
+		}
+		remoteDir := strings.Trim(strings.TrimSpace(pf.RemoteDir), "/")
+		if remoteDir == "" {
+			return nil, fmt.Errorf("直传目标目录为空(%s)", pf.RemoteFileName)
+		}
+		targetDirRef, cached := dirRefCache[remoteDir]
+		if !cached {
+			targetDirRef = remoteDir
+			if hasVFS {
+				entry, ensureErr := ensureRemoteDirPath(ctx, vfsDrv, remoteDir)
+				if ensureErr != nil || entry == nil {
+					return nil, fmt.Errorf("创建或定位最终云盘目录 %s 失败: %w", remoteDir, ensureErr)
+				}
+				if entry.ID != "" {
+					targetDirRef = entry.ID
+				} else if entry.Path != "" {
+					targetDirRef = entry.Path
+				}
+			}
+			dirRefCache[remoteDir] = targetDirRef
+		}
+		fileName := strings.TrimSpace(pf.RemoteFileName)
+		if fileName == "" {
+			fileName = filepath.Base(localFile)
+		}
+		if upErr := uploadLocalFileToCloudDir(ctx, drv, req.StorageID, targetDirRef, localFile, fileName, info.Size()); upErr != nil {
+			return nil, upErr
+		}
+		if firstRemoteDir == "" {
+			firstRemoteDir = remoteDir
+		}
+		uploadedEntries = append(uploadedEntries, uploadedDirectEntry{plan: pf, fileSize: info.Size()})
+	}
+	if len(uploadedEntries) == 0 {
+		return nil, fmt.Errorf("未上传任何暂存媒体文件")
+	}
+
+	outcome := &subscription.StageUploadOutcome{
+		UploadedFiles: len(uploadedEntries),
+		RemotePath:    firstRemoteDir,
+	}
+
+	if store != nil && taskIndex >= 0 && task.Enabled {
+		strmTasks := req.PipelineHint.StrmTaskIndexes
+		if len(strmTasks) == 0 {
+			strmTasks = b.resolvePlaybackStrmTasks(task, req.PipelineHint.PlaybackStorageID, driverName)
+		}
+		autoSTRM := b.cfg.Organizer.ShareTransfer.AutoGenerateStrm || len(strmTasks) > 0
+		pipeReq := shareTransferRequest{
+			SavePath:       firstRemoteDir,
+			TMDBID:         req.PipelineHint.TMDBID,
+			MediaType:      req.PipelineHint.MediaType,
+			CanonicalTitle: req.PipelineHint.CanonicalTitle,
+			OriginalTitle:  req.PipelineHint.OriginalTitle,
+			Year:           req.PipelineHint.Year,
+			SeasonNumber:   req.PipelineHint.SeasonNumber,
+			Origin:         "subscription_pt",
+		}
+		// Keep AutoOrganize=true on the job metadata so runPostShareTransferFlow loads our
+		// pre-recorded OrganizerRecords for incremental STRM generation, while advancing the
+		// stage straight to STRM (or completed) so cloud organizer is skipped completely.
+		pipeJob, pErr := buildMediaPipelineJob(pipeReq, taskIndex, strmTasks, true, autoSTRM)
+		if pErr != nil {
+			store.LogSystem("warn", "subscription", fmt.Sprintf("PT 硬链直传后构建流水线失败 | 目录=%s | 错误=%v", firstRemoteDir, pErr))
+		} else if cErr := store.CreateMediaPipelineJob(pipeJob); cErr != nil {
+			store.LogSystem("warn", "subscription", fmt.Sprintf("PT 硬链直传后保存流水线失败 | 目录=%s | 错误=%v", firstRemoteDir, cErr))
+		} else {
+			outcome.PipelineJobID = pipeJob.ID
+			for _, item := range uploadedEntries {
+				pf := item.plan
+				targetPath := strings.Trim(strings.TrimSpace(pf.RemoteTargetPath), "/")
+				rec := &database.OrganizerRecord{
+					TaskIndex:          taskIndex,
+					TaskName:           task.Name,
+					PipelineJobID:      pipeJob.ID,
+					MediaType:          pf.MediaType,
+					Status:             "success",
+					OriginalName:       filepath.Base(pf.SourcePath),
+					OriginalPath:       pf.SourcePath,
+					CurrentPath:        targetPath,
+					TargetName:         pf.RemoteFileName,
+					TargetPath:         targetPath,
+					TMDBID:             pf.TMDBID,
+					TMDBTitle:          pf.TMDBTitle,
+					TMDBYear:           pf.TMDBYear,
+					Season:             pf.Season,
+					Episode:            pf.Episode,
+					Quality:            pf.Quality,
+					Source:             pf.Source,
+					VideoCodec:         pf.VideoCodec,
+					IdentityConfidence: pf.Confidence,
+					FileSize:           item.fileSize,
+					Message:            "PT 硬链直传已规范命名",
+				}
+				if rErr := store.CreateOrganizerRecord(rec); rErr != nil {
+					store.LogSystem("warn", "subscription", fmt.Sprintf("写入硬链直传整理记录失败 | 文件=%s | 错误=%v", pf.RemoteFileName, rErr))
+				}
+			}
+			if mErr := markMediaPipelineTransferred(pipeJob.ID, 0, false, autoSTRM); mErr != nil {
+				store.LogSystem("warn", "subscription", fmt.Sprintf("PT 硬链直传后推进流水线状态失败 | 流水线=#%d | 错误=%v", pipeJob.ID, mErr))
+			} else if autoSTRM {
+				enqueuePostShareTransferFlow(postShareTransferJob{
+					PipelineJobID:    pipeJob.ID,
+					TaskIndex:        taskIndex,
+					Task:             task,
+					StrmTasks:        strmTasks,
+					AutoOrganize:     false,
+					AutoGenerateStrm: true,
+					TMDBID:           req.PipelineHint.TMDBID,
+					MediaType:        req.PipelineHint.MediaType,
+					SeasonNumber:     req.PipelineHint.SeasonNumber,
+				})
+			}
+			store.LogSystem("info", "subscription", fmt.Sprintf("PT 硬链直传已按规范命名落库（跳过云端二次整理） | 文件数=%d | 目录=%s | 流水线=#%d", len(uploadedEntries), firstRemoteDir, pipeJob.ID))
 		}
 	}
 

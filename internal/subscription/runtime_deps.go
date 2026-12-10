@@ -127,14 +127,55 @@ type CloudOfflineStatus struct {
 	Message string
 }
 
+// StagedFilePlan describes a single locally staged file that has already been
+// renamed according to Hexgate's organizer rules for direct cloud upload.
+type StagedFilePlan struct {
+	SourcePath       string
+	StagedLocalPath  string
+	StageRelPath     string
+	RemoteDir        string
+	RemoteFileName   string
+	RemoteTargetPath string
+	Skip             bool
+	SkipReason       string
+	MediaType        string
+	TMDBID           int
+	TMDBTitle        string
+	TMDBYear         int
+	Season           int
+	Episode          int
+	Quality          string
+	Source           string
+	VideoCodec       string
+	Confidence       string
+}
+
+// StageRenamePlan describes the pre-upload local hardlink rename plan for an attempt.
+type StageRenamePlan struct {
+	DirectUpload bool
+	TaskIndex    int
+	RemoteRoot   string
+	Files        []StagedFilePlan
+}
+
+// StageRenamePlanner is optionally implemented by DeliveryBackend so PT staging can
+// hardlink files directly under their final canonical organizer paths and upload
+// straight to the final cloud directory (skipping cloud staging & secondary move/rename).
+type StageRenamePlanner interface {
+	PlanStagedRename(ctx context.Context, req StageUploadRequest) (*StageRenamePlan, error)
+}
+
 // StageUploadRequest requests uploading a locally staged hardlink directory into cloud storage
 // and chaining Hexgate's organizer + Cloud STRM pipeline.
 type StageUploadRequest struct {
-	StorageID     string
-	LocalStageDir string
-	RemoteDir     string
-	Files         []string // relative or absolute file paths inside LocalStageDir
-	PipelineHint  MediaPipelineHint
+	StorageID       string
+	LocalStageDir   string
+	RemoteDir       string
+	Files           []string // relative or absolute file paths inside LocalStageDir
+	PipelineHint    MediaPipelineHint
+	DirectUpload    bool
+	DirectTaskIndex int
+	PlannedFiles    []StagedFilePlan
 }
 
 // StageUploadOutcome summarizes a completed L4 staged upload into cloud storage.

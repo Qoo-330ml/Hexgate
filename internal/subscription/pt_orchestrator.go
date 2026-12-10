@@ -1386,45 +1386,6 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 		autoDeleteSeed = cfg.Subscription.SeedGuard.AutoDeleteAfterSatisfied
 	}
 
-	stageDir := filepath.Join(stagingRoot, fmt.Sprintf("attempt-%d", att.ID))
-	if err := os.MkdirAll(stageDir, 0o755); err != nil {
-		if autoStaging {
-			// Fallback to data/staging if localSaveDir is read-only (e.g. ro bind mount).
-			stagingRoot = filepath.Join("data", "staging")
-			stageDir = filepath.Join(stagingRoot, fmt.Sprintf("attempt-%d", att.ID))
-			if fbErr := os.MkdirAll(stageDir, 0o755); fbErr != nil {
-				return false, fmt.Errorf("创建暂存目录失败: %w", err)
-			}
-		} else {
-			return false, fmt.Errorf("创建暂存目录失败: %w", err)
-		}
-	}
-
-	stagedFiles := make([]string, 0, len(sourceFiles))
-	usedCopyFallback := false
-	for _, src := range sourceFiles {
-		rel := filepath.Base(src)
-		if r, rErr := filepath.Rel(localSaveDir, src); rErr == nil && !strings.HasPrefix(r, "..") {
-			rel = r
-		}
-		dst := filepath.Join(stageDir, rel)
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return false, err
-		}
-		_ = os.Remove(dst)
-		if linkErr := os.Link(src, dst); linkErr != nil {
-			if !errors.Is(linkErr, syscall.EXDEV) {
-				return false, fmt.Errorf("硬链接暂存文件失败(%s): %w", src, linkErr)
-			}
-			// Cross-device fallback: copy without modifying or moving the original seeding file.
-			if copyErr := copyFilePreservingSource(src, dst); copyErr != nil {
-				return false, fmt.Errorf("跨设备复制暂存文件失败(%s): %w", src, copyErr)
-			}
-			usedCopyFallback = true
-		}
-		stagedFiles = append(stagedFiles, dst)
-	}
-
 	targetStorageID := strings.TrimSpace(sub.TargetStorageID)
 	if targetStorageID == "" {
 		targetStorageID = strings.TrimSpace(att.TargetStorageID)
@@ -1435,10 +1396,6 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 	if targetStorageID != "" && targetStorageID != att.TargetStorageID {
 		att.TargetStorageID = targetStorageID
 	}
-
-	att.StageLocalPath = stageDir
-	att.Status = database.AttemptStatusUploading
-	_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
 
 	var unitIDs []uint
 	_ = json.Unmarshal([]byte(att.UnitsJSON), &unitIDs)
@@ -1453,6 +1410,96 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 		activeUnitIDs = append(activeUnitIDs, u.ID)
 		units = append(units, u)
 	}
+	pipelineHint := s.buildPipelineHint(sub, media, units)
+
+	var renamePlan *StageRenamePlan
+	if planner, ok := s.delivery.(StageRenamePlanner); ok {
+		if rp, rErr := planner.PlanStagedRename(ctx, StageUploadRequest{
+			StorageID:    targetStorageID,
+			Files:        sourceFiles,
+			PipelineHint: pipelineHint,
+		}); rErr == nil && rp != nil && rp.DirectUpload && len(rp.Files) > 0 {
+			renamePlan = rp
+		}
+	}
+
+	stageDir := filepath.Join(stagingRoot, fmt.Sprintf("attempt-%d", att.ID))
+	_ = os.RemoveAll(stageDir)
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		if autoStaging {
+			// Fallback to data/staging if localSaveDir is read-only (e.g. ro bind mount).
+			stagingRoot = filepath.Join("data", "staging")
+			stageDir = filepath.Join(stagingRoot, fmt.Sprintf("attempt-%d", att.ID))
+			_ = os.RemoveAll(stageDir)
+			if fbErr := os.MkdirAll(stageDir, 0o755); fbErr != nil {
+				return false, fmt.Errorf("创建暂存目录失败: %w", err)
+			}
+		} else {
+			return false, fmt.Errorf("创建暂存目录失败: %w", err)
+		}
+	}
+
+	stagedFiles := make([]string, 0, len(sourceFiles))
+	var plannedUploads []StagedFilePlan
+	usedCopyFallback := false
+	linkOrCopy := func(src, dst string) error {
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		_ = os.Remove(dst)
+		if linkErr := os.Link(src, dst); linkErr != nil {
+			if !errors.Is(linkErr, syscall.EXDEV) {
+				return fmt.Errorf("硬链接暂存文件失败(%s): %w", src, linkErr)
+			}
+			// Cross-device fallback: copy without modifying or moving the original seeding file.
+			if copyErr := copyFilePreservingSource(src, dst); copyErr != nil {
+				return fmt.Errorf("跨设备复制暂存文件失败(%s): %w", src, copyErr)
+			}
+			usedCopyFallback = true
+		}
+		return nil
+	}
+
+	if renamePlan != nil {
+		plannedUploads = make([]StagedFilePlan, 0, len(renamePlan.Files))
+		for _, pf := range renamePlan.Files {
+			if pf.Skip {
+				continue
+			}
+			relPath := strings.TrimLeft(filepath.FromSlash(strings.TrimSpace(pf.StageRelPath)), string(filepath.Separator))
+			if relPath == "" || strings.HasPrefix(relPath, "..") {
+				relPath = filepath.Base(pf.RemoteFileName)
+			}
+			dst := filepath.Join(stageDir, relPath)
+			if err := linkOrCopy(pf.SourcePath, dst); err != nil {
+				return false, err
+			}
+			pf.StagedLocalPath = dst
+			plannedUploads = append(plannedUploads, pf)
+			stagedFiles = append(stagedFiles, dst)
+		}
+	}
+	if len(stagedFiles) == 0 {
+		// Standard fallback: hardlink preserving original relative path for cloud-side organizer.
+		renamePlan = nil
+		plannedUploads = nil
+		for _, src := range sourceFiles {
+			rel := filepath.Base(src)
+			if r, rErr := filepath.Rel(localSaveDir, src); rErr == nil && !strings.HasPrefix(r, "..") {
+				rel = r
+			}
+			dst := filepath.Join(stageDir, rel)
+			if err := linkOrCopy(src, dst); err != nil {
+				return false, err
+			}
+			stagedFiles = append(stagedFiles, dst)
+		}
+	}
+
+	att.StageLocalPath = stageDir
+	att.Status = database.AttemptStatusUploading
+	_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
+
 	if len(activeUnitIDs) > 0 {
 		_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", activeUnitIDs).Updates(map[string]any{
 			"status":     database.WantedStatusUploading,
@@ -1460,12 +1507,18 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 		}).Error
 	}
 
-	outcome, uErr := s.delivery.UploadStagedDir(ctx, StageUploadRequest{
+	uploadReq := StageUploadRequest{
 		StorageID:     targetStorageID,
 		LocalStageDir: stageDir,
 		Files:         stagedFiles,
-		PipelineHint:  s.buildPipelineHint(sub, media, units),
-	})
+		PipelineHint:  pipelineHint,
+	}
+	if renamePlan != nil && len(plannedUploads) > 0 {
+		uploadReq.DirectUpload = true
+		uploadReq.DirectTaskIndex = renamePlan.TaskIndex
+		uploadReq.PlannedFiles = plannedUploads
+	}
+	outcome, uErr := s.delivery.UploadStagedDir(ctx, uploadReq)
 	if uErr != nil {
 		att.Status = database.AttemptStatusActive // allow retry on next poll
 		att.FailureReason = uErr.Error()
@@ -1486,6 +1539,7 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 		}
 	}
 
+	att.FailureReason = ""
 	if autoDeleteSeed && att.OwnedByHexgate {
 		att.Status = database.AttemptStatusCleanupPending
 	} else {
