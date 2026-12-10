@@ -52,4 +52,15 @@ func TestBuiltinCatalogAndMatching(t *testing.T) {
 	if matched, ok := MatchPresetByHost(list, "hhanclub.top"); !ok || matched.ID != "hhanclub" {
 		t.Fatalf("expected legacy hhanclub.top match, got %+v ok=%v", matched, ok)
 	}
+
+	pter, ok := FindBuiltinByID("pter")
+	if !ok || pter.BaseURL != "https://pterclub.net" {
+		t.Fatalf("expected pter default base_url https://pterclub.net, got %+v ok=%v", pter, ok)
+	}
+	if matched, ok := MatchPresetByHost(list, "pterclub.net"); !ok || matched.ID != "pter" {
+		t.Fatalf("expected pterclub.net match, got %+v ok=%v", matched, ok)
+	}
+	if matched, ok := MatchPresetByHost(list, "pterclub.com"); !ok || matched.ID != "pter" {
+		t.Fatalf("expected legacy pterclub.com match, got %+v ok=%v", matched, ok)
+	}
 }

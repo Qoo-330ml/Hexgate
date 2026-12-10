@@ -390,7 +390,7 @@ func buildBuiltinCatalog() []SitePreset {
 	ourbits := nexusSite("ourbits", "OurBits (我堡)", "https://ourbits.club", []string{"ourbits.club"}, 0, "NexusPHP 站")
 	hdhome := nexusSite("hdhome", "HDHome (家园)", "https://hdhome.org", []string{"hdhome.org", "www.hdhome.org"}, 0, "NexusPHP 站")
 	ssd := nexusSite("ssd", "SpringSunday (不可说)", "https://springsunday.net", []string{"springsunday.net"}, 0, "CMCT / SpringSunday，NexusPHP 架构")
-	pter := nexusSite("pter", "PTerClub (猫站)", "https://pterclub.com", []string{"pterclub.com", "pterclub.net"}, 0, "NexusPHP 站")
+	pter := nexusSite("pter", "PTerClub (猫站)", "https://pterclub.net", []string{"pterclub.net", "pterclub.com"}, 0, "NexusPHP 站")
 	keepfrds := nexusSite("keepfrds", "KEEPFRDS (朋友)", "https://pt.keepfrds.com", []string{"pt.keepfrds.com"}, 0, "NexusPHP 站")
 	hhanclub := nexusSite("hhanclub", "HHanClub (憨憨)", "https://hhanclub.net", []string{"hhanclub.net", "hhanclub.top"}, 72, "NexusPHP 站，部分种子含 H&R")
 	ubits := nexusSite("ubits", "UBits (你堡)", "https://ubits.club", []string{"ubits.club"}, 0, "NexusPHP 站")

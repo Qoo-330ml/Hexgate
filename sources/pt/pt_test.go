@@ -491,3 +491,31 @@ func TestDiscoverPasskeyWithHTMLEntityAndParentheticalHint(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscoverRSSActionDiagnosesAnnouncementRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/usercp.php", "/getrss.php":
+			http.Redirect(w, r, "/index.php?returnto="+strings.TrimPrefix(r.URL.Path, "/"), http.StatusFound)
+		case "/index.php":
+			_, _ = w.Write([]byte(`<html><body><form>我已知悉以上公告内容 <input type="submit" value="确定"/></form></body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	plug := &ptPlugin{}
+	_, err := plug.ExecutePluginAction(context.Background(), "discover_rss", map[string]any{
+		"site_id":  "pter",
+		"driver":   "nexusphp",
+		"base_url": srv.URL,
+		"token":    "c_secure_uid=1",
+	})
+	if err == nil {
+		t.Fatalf("expected error when redirected to mandatory announcement")
+	}
+	if !strings.Contains(err.Error(), "强制公告") {
+		t.Fatalf("expected mandatory announcement diagnostic in error, got: %v", err)
+	}
+}

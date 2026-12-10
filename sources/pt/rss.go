@@ -67,31 +67,40 @@ func (p *ptInstance) effectivePasskey(ctx context.Context) string {
 }
 
 func (p *ptInstance) discoverPasskey(ctx context.Context, force bool) (string, bool) {
+	pk, discovered, _ := p.discoverPasskeyWithReason(ctx, force)
+	return pk, discovered
+}
+
+func (p *ptInstance) discoverPasskeyWithReason(ctx context.Context, force bool) (string, bool, string) {
 	if !force {
 		if pk := strings.TrimSpace(p.passkey); pk != "" {
-			return pk, false
+			return pk, false, ""
 		}
 		p.rssMu.Lock()
 		cached := p.discoveredPasskey
 		triedAt := p.passkeyTriedAt
 		p.rssMu.Unlock()
 		if cached != "" {
-			return cached, true
+			return cached, true, ""
 		}
 		// Retry passkey discovery at most once every 30 minutes if unavailable.
 		if !triedAt.IsZero() && time.Since(triedAt) < 30*time.Minute {
-			return "", false
+			return "", false, ""
 		}
 	}
 	if strings.TrimSpace(p.cookie) == "" || strings.TrimSpace(p.baseURL) == "" || p.siteCfg.AutoRSSDisabled {
 		if pk := strings.TrimSpace(p.passkey); pk != "" {
-			return pk, false
+			return pk, false, ""
 		}
-		return "", false
+		return "", false, ""
 	}
-	pk := p.discoverPasskeyFromUserCP(ctx)
+	pk, reason := p.discoverPasskeyFromPath(ctx, "/usercp.php")
 	if pk == "" {
-		pk = p.discoverPasskeyFromPath(ctx, "/getrss.php")
+		pk2, reason2 := p.discoverPasskeyFromPath(ctx, "/getrss.php")
+		pk = pk2
+		if reason == "" {
+			reason = reason2
+		}
 	}
 	p.rssMu.Lock()
 	p.passkeyTriedAt = time.Now()
@@ -100,45 +109,62 @@ func (p *ptInstance) discoverPasskey(ctx context.Context, force bool) (string, b
 	}
 	p.rssMu.Unlock()
 	if pk != "" {
-		return pk, true
+		return pk, true, ""
 	}
 	if existing := strings.TrimSpace(p.passkey); existing != "" {
-		return existing, false
+		return existing, false, ""
 	}
-	return "", false
+	return "", false, reason
 }
 
 func (p *ptInstance) discoverPasskeyFromUserCP(ctx context.Context) string {
-	return p.discoverPasskeyFromPath(ctx, "/usercp.php")
+	pk, _ := p.discoverPasskeyFromPath(ctx, "/usercp.php")
+	return pk
 }
 
-func (p *ptInstance) discoverPasskeyFromPath(ctx context.Context, pagePath string) string {
+func (p *ptInstance) discoverPasskeyFromPath(ctx context.Context, pagePath string) (string, string) {
 	targetURL := strings.TrimRight(p.baseURL, "/") + pagePath
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return ""
+		return "", fmt.Sprintf("构造请求失败: %v", err)
 	}
 	p.applyHeaders(req)
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return ""
+		return "", fmt.Sprintf("站点请求失败（请检查站点域名、SSL 证书或代理配置）: %v", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return ""
+		return "", fmt.Sprintf("站点返回 HTTP %d（可能被 Cloudflare 拦截或无权限访问 %s）", resp.StatusCode, pagePath)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {
-		return ""
+		return "", fmt.Sprintf("读取站点响应失败: %v", err)
 	}
 	body := string(raw)
 	if m := rePasskeyParam.FindStringSubmatch(body); len(m) > 1 {
-		return strings.TrimSpace(m[1])
+		return strings.TrimSpace(m[1]), ""
 	}
 	// Strip HTML tags and decode HTML entities (e.g. &nbsp;) to match adjacent "密钥 / Passkey <32-hex>" elements.
 	plain := cleanSpace(html.UnescapeString(reHTMLTags.ReplaceAllString(body, " ")))
 	if m := rePasskeyLabel.FindStringSubmatch(plain); len(m) > 1 {
-		return strings.TrimSpace(m[1])
+		return strings.TrimSpace(m[1]), ""
+	}
+	return "", diagnosePasskeyPageReason(resp, body)
+}
+
+func diagnosePasskeyPageReason(resp *http.Response, body string) string {
+	finalURL := ""
+	if resp != nil && resp.Request != nil && resp.Request.URL != nil {
+		finalURL = strings.ToLower(resp.Request.URL.String())
+	}
+	lowerBody := strings.ToLower(body)
+	if strings.Contains(finalURL, "login.php") || strings.Contains(lowerBody, "takelogin.php") {
+		return "Cookie 可能已失效或未登录（站点已跳转登录页），请重新同步 Cookie"
+	}
+	if strings.Contains(body, "我已知悉以上公告内容") ||
+		(strings.Contains(finalURL, "index.php") && strings.Contains(finalURL, "returnto=") && strings.Contains(body, "公告")) {
+		return "站点存在未确认的强制公告（页面被重定向回首页），请先在浏览器打开站点首页确认公告后重试"
 	}
 	return ""
 }
@@ -186,8 +212,11 @@ func (p *ptInstance) discoverRSSAction(ctx context.Context, force bool) (*vfsplu
 		}, nil
 	}
 
-	pk, discovered := p.discoverPasskey(ctx, force)
+	pk, discovered, reason := p.discoverPasskeyWithReason(ctx, force)
 	if pk == "" {
+		if reason != "" {
+			return nil, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "未能从站点 %s 提取到 passkey：%s", p.siteCfg.ID, reason)
+		}
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "未能从站点 %s 提取到 passkey（请检查 Cookie 是否有效、站点是否可访问，或手动填写 passkey / rss_url）", p.siteCfg.ID)
 	}
 	autoRSS, err := buildAutoRSSURL(p.baseURL, p.siteCfg, pk, 50)
