@@ -41,4 +41,15 @@ func TestBuiltinCatalogAndMatching(t *testing.T) {
 	if !ok || chd.ID != "chdbits" {
 		t.Fatalf("expected chdbits mirror match, got %+v ok=%v", chd, ok)
 	}
+
+	hhan, ok := FindBuiltinByID("hhanclub")
+	if !ok || hhan.BaseURL != "https://hhanclub.net" {
+		t.Fatalf("expected hhanclub default base_url https://hhanclub.net, got %+v ok=%v", hhan, ok)
+	}
+	if matched, ok := MatchPresetByHost(list, "hhanclub.net"); !ok || matched.ID != "hhanclub" {
+		t.Fatalf("expected hhanclub.net match, got %+v ok=%v", matched, ok)
+	}
+	if matched, ok := MatchPresetByHost(list, "hhanclub.top"); !ok || matched.ID != "hhanclub" {
+		t.Fatalf("expected legacy hhanclub.top match, got %+v ok=%v", matched, ok)
+	}
 }

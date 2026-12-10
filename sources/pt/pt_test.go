@@ -447,3 +447,47 @@ func TestDiscoverRSSActionInstanceAndPluginLevel(t *testing.T) {
 		t.Fatalf("unexpected instance discover_rss response: %+v", instResp)
 	}
 }
+
+func TestDiscoverPasskeyWithHTMLEntityAndParentheticalHint(t *testing.T) {
+	const fakePasskey = "11223344556677889900aabbccddeeff"
+	cases := []struct {
+		name string
+		html string
+	}{
+		{
+			name: "hhanclub_nbsp_chinese_hint",
+			html: `<html><body><div class='home-info-sub-table'><span class='setting-text'>密钥&nbsp;(点击复制)</span><span><span class='cursor-pointer' onclick='doCopyLink("` + fakePasskey + `")'>` + fakePasskey + `</span></span></div></body></html>`,
+		},
+		{
+			name: "english_click_to_copy_hint",
+			html: `<html><body><tr><td>Passkey&nbsp;(Click to copy)</td><td>` + fakePasskey + `</td></tr></body></html>`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/usercp.php" {
+					_, _ = w.Write([]byte(tc.html))
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer srv.Close()
+
+			plug := &ptPlugin{}
+			resp, err := plug.ExecutePluginAction(context.Background(), "discover_rss", map[string]any{
+				"site_id":  "hhanclub",
+				"driver":   "nexusphp",
+				"base_url": srv.URL,
+				"token":    "c_secure_uid=1",
+			})
+			if err != nil {
+				t.Fatalf("discover_rss failed: %v", err)
+			}
+			if !resp.OK || resp.Data["passkey"] != fakePasskey {
+				t.Fatalf("expected passkey %q, got %+v", fakePasskey, resp)
+			}
+		})
+	}
+}

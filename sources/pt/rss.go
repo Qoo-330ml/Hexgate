@@ -21,7 +21,7 @@ import (
 
 var (
 	rePasskeyParam = regexp.MustCompile(`(?i)passkey=([a-f0-9]{16,64})`)
-	rePasskeyLabel = regexp.MustCompile(`(?is)(?:密钥|passkey)[^a-z0-9]{0,40}([a-f0-9]{32,64})`)
+	rePasskeyLabel = regexp.MustCompile(`(?is)(?:密钥|密匙|passkey)(?:\s*[\(（][^)）]{0,40}[\)）])?[^a-z0-9]{0,40}\b([a-f0-9]{32,64})\b`)
 	reDetailSeeder = regexp.MustCompile(`(?i)(\d+)\s*(?:个做种者|个做种|做种者|做种中|seeders?|seeding)`)
 	reDetailLeech  = regexp.MustCompile(`(?i)(\d+)\s*(?:个下载者|个下载|下载者|leechers?)`)
 	rePeerPair     = regexp.MustCompile(`(?is)(?:同伴|peers?)\D{0,40}(\d+)\s*(?:个做种者|seeders?)\D{0,30}(\d+)\s*(?:个下载者|leechers?)`)
@@ -135,8 +135,8 @@ func (p *ptInstance) discoverPasskeyFromPath(ctx context.Context, pagePath strin
 	if m := rePasskeyParam.FindStringSubmatch(body); len(m) > 1 {
 		return strings.TrimSpace(m[1])
 	}
-	// Strip HTML tags to match adjacent "密钥 / Passkey <32-hex>" table cells.
-	plain := cleanSpace(reHTMLTags.ReplaceAllString(body, " "))
+	// Strip HTML tags and decode HTML entities (e.g. &nbsp;) to match adjacent "密钥 / Passkey <32-hex>" elements.
+	plain := cleanSpace(html.UnescapeString(reHTMLTags.ReplaceAllString(body, " ")))
 	if m := rePasskeyLabel.FindStringSubmatch(plain); len(m) > 1 {
 		return strings.TrimSpace(m[1])
 	}

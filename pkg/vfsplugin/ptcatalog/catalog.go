@@ -392,7 +392,7 @@ func buildBuiltinCatalog() []SitePreset {
 	ssd := nexusSite("ssd", "SpringSunday (不可说)", "https://springsunday.net", []string{"springsunday.net"}, 0, "CMCT / SpringSunday，NexusPHP 架构")
 	pter := nexusSite("pter", "PTerClub (猫站)", "https://pterclub.com", []string{"pterclub.com", "pterclub.net"}, 0, "NexusPHP 站")
 	keepfrds := nexusSite("keepfrds", "KEEPFRDS (朋友)", "https://pt.keepfrds.com", []string{"pt.keepfrds.com"}, 0, "NexusPHP 站")
-	hhanclub := nexusSite("hhanclub", "HHanClub (憨憨)", "https://hhanclub.top", []string{"hhanclub.top"}, 72, "NexusPHP 站，部分种子含 H&R")
+	hhanclub := nexusSite("hhanclub", "HHanClub (憨憨)", "https://hhanclub.net", []string{"hhanclub.net", "hhanclub.top"}, 72, "NexusPHP 站，部分种子含 H&R")
 	ubits := nexusSite("ubits", "UBits (你堡)", "https://ubits.club", []string{"ubits.club"}, 0, "NexusPHP 站")
 	hddolby := nexusSite("hddolby", "HDDolby (杜比)", "https://www.hddolby.com", []string{"www.hddolby.com", "hddolby.com"}, 0, "NexusPHP 站")
 	hdfans := nexusSite("hdfans", "HDFans (红豆饭)", "https://hdfans.org", []string{"hdfans.org"}, 0, "NexusPHP 站")
