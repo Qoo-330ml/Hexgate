@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
@@ -67,9 +68,12 @@ func TestAutoFillPTRSSForInstancesPersistsPasskeyAndAutoURL(t *testing.T) {
 		t.Fatalf("save config: %v", err)
 	}
 
+	var probedMu sync.Mutex
 	var probed []string
 	ptDiscoverRSSInvoker = func(_ context.Context, inst gcfg.PluginInstance, _ string, _ bool) (*ptRSSDiscoverResult, error) {
+		probedMu.Lock()
 		probed = append(probed, inst.ID)
+		probedMu.Unlock()
 		pk := "0123456789abcdef0123456789abcdef"
 		return &ptRSSDiscoverResult{
 			Supported:  true,
