@@ -29,10 +29,10 @@ export default function NamingRuleBuilder({
   }
 
   return (
-    <div className="space-y-2">
+    <div className="min-w-0 space-y-2">
       <div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
-        <Label>{title}</Label>
-        <code className="rounded bg-muted px-2 py-1 text-xs text-muted-foreground">{namingPreview(kind, selected)}</code>
+        <Label className="shrink-0">{title}</Label>
+        <code className="max-w-full break-all rounded bg-muted px-2 py-1 text-xs text-muted-foreground">{namingPreview(kind, selected)}</code>
       </div>
       <div className="min-h-10 rounded-md border bg-background/40 px-2 py-2">
         <div className="flex flex-wrap items-center gap-2">

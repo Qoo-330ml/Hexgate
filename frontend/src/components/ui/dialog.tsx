@@ -56,7 +56,7 @@ const DialogContent = React.forwardRef<
         onPointerDownOutside?.(event)
       }}
       className={cn(
-        "fixed left-[50%] top-[50%] z-[1020] grid w-full max-w-2xl translate-x-[-50%] translate-y-[-50%] gap-4 rounded-2xl border border-[var(--hg-hairline-strong)] bg-popover p-6 text-popover-foreground shadow-[var(--hg-shadow-elevated)] duration-150 max-h-[85vh] overflow-y-auto",
+        "fixed left-[50%] top-[50%] z-[1020] grid grid-cols-1 w-[calc(100vw-1.5rem)] max-w-2xl translate-x-[-50%] translate-y-[-50%] gap-4 rounded-2xl border border-[var(--hg-hairline-strong)] bg-popover p-4 sm:p-6 text-popover-foreground shadow-[var(--hg-shadow-elevated)] duration-150 max-h-[88dvh] overflow-y-auto overscroll-contain",
         className
       )}
       {...props}

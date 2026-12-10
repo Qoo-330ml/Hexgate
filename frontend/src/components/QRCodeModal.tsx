@@ -184,7 +184,7 @@ export default function QRCodeModal({ open, onClose, onCookieReady }: QRCodeModa
   return (
     <div className="fixed inset-0 z-[1030] flex items-center justify-center">
       <div data-ui-slot="dialog-overlay" className="absolute inset-0 bg-slate-950/42" onClick={onClose} />
-      <div data-ui-slot="dialog" className="relative mx-4 w-full max-w-md overflow-hidden rounded-xl border border-border/70 bg-card shadow-xl">
+      <div data-ui-slot="dialog" className="relative mx-3 w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-xl border border-border/70 bg-card shadow-xl">
         <div className="flex items-center justify-between p-4 border-b">
           <h3 className="text-base font-semibold">115 扫码登录</h3>
           <Button
@@ -197,7 +197,7 @@ export default function QRCodeModal({ open, onClose, onCookieReady }: QRCodeModa
           </Button>
         </div>
 
-        <div className="p-6 space-y-5">
+        <div className="p-4 sm:p-6 space-y-4 sm:space-y-5">
           <div className="text-center">
             <Badge className={currentStatus.className}>
               {currentStatus.text}
@@ -209,10 +209,10 @@ export default function QRCodeModal({ open, onClose, onCookieReady }: QRCodeModa
               <img
                 src={qrcodeUrl}
                 alt="QR Code"
-                className="w-[240px] h-[240px] rounded-xl shadow-md bg-muted"
+                className="w-[min(240px,100%)] aspect-square h-auto rounded-xl shadow-md bg-muted"
               />
             ) : (
-              <div className="w-[240px] h-[240px] rounded-xl bg-muted animate-pulse flex items-center justify-center">
+              <div className="w-[min(240px,100%)] aspect-square rounded-xl bg-muted animate-pulse flex items-center justify-center">
                 <span className="text-muted-foreground text-sm">加载中...</span>
               </div>
             )}
@@ -222,7 +222,7 @@ export default function QRCodeModal({ open, onClose, onCookieReady }: QRCodeModa
             <select
               value={app}
               onChange={e => setApp(e.target.value)}
-              className="w-48 rounded-lg border border-input bg-card px-3 py-2 text-sm shadow-sm focus:outline-none focus:ring-2 focus:ring-ring focus:border-transparent"
+              className="w-full max-w-48 rounded-lg border border-input bg-card px-3 py-2 text-sm shadow-sm focus:outline-none focus:ring-2 focus:ring-ring focus:border-transparent"
             >
               {APPS.map(a => (
                 <option key={a.value} value={a.value}>{a.label}</option>

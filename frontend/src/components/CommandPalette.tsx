@@ -141,13 +141,13 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
 
   return (
     <div
-      className="fixed inset-0 z-[1300] flex items-start justify-center bg-black/35 px-4 pt-[12vh] backdrop-blur-sm"
+      className="fixed inset-0 z-[1300] flex items-start justify-center bg-black/35 px-3 pt-[8vh] sm:px-4 sm:pt-[12vh] backdrop-blur-sm"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onOpenChange(false)
       }}
     >
       <div className="w-full max-w-[580px] overflow-hidden rounded-2xl border border-[var(--hg-hairline-strong)] bg-popover text-popover-foreground shadow-[var(--hg-shadow-elevated)] backdrop-blur-2xl">
-        <div className="flex h-13 items-center gap-3 border-b border-border px-4">
+        <div className="flex h-12 sm:h-13 items-center gap-2.5 sm:gap-3 border-b border-border px-3.5 sm:px-4">
           <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
           <input
             ref={inputRef}
@@ -156,15 +156,22 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
               setQuery(e.target.value)
               setSelectedIndex(0)
             }}
-            placeholder="搜索页面或直达任意设置（如 115、TMDB、风控、通知）..."
-            className="h-full flex-1 bg-transparent text-[14.5px] text-foreground outline-none placeholder:text-muted-foreground"
+            placeholder="搜索页面或直达任意设置..."
+            className="h-full min-w-0 flex-1 bg-transparent text-[15px] sm:text-[14.5px] text-foreground outline-none placeholder:text-muted-foreground"
           />
-          <kbd className="rounded-md border border-border bg-secondary px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+          <button
+            type="button"
+            onClick={() => onOpenChange(false)}
+            className="rounded-md border border-border bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground sm:hidden"
+          >
+            取消
+          </button>
+          <kbd className="hidden rounded-md border border-border bg-secondary px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline-block">
             ESC
           </kbd>
         </div>
 
-        <div className="max-h-96 overflow-y-auto p-2">
+        <div className="max-h-[65dvh] sm:max-h-96 overflow-y-auto p-2">
           {filtered.length === 0 ? (
             <div className="py-10 text-center text-[13px] text-muted-foreground">没有找到匹配的页面或设置项</div>
           ) : (
@@ -195,7 +202,7 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
           )}
         </div>
 
-        <div className="flex items-center justify-between border-t border-border bg-secondary/40 px-4 py-2 text-[11.5px] text-muted-foreground">
+        <div className="hidden sm:flex items-center justify-between border-t border-border bg-secondary/40 px-4 py-2 text-[11.5px] text-muted-foreground">
           <span>↑↓ 选择 · Enter 直达</span>
           <span className="font-mono">Hexgate Spotlight</span>
         </div>

@@ -25,7 +25,7 @@ export function SegmentedControl<T extends string>({ value, options, onChange, c
             type="button"
             onClick={() => onChange(option.value)}
             className={cn(
-              "h-7.5 whitespace-nowrap rounded-[9px] px-3 text-[12.5px] font-medium transition-all duration-150 cursor-pointer",
+              "inline-flex h-7.5 shrink-0 items-center justify-center whitespace-nowrap rounded-[9px] px-2.5 sm:px-3 text-[12.5px] font-medium transition-all duration-150 cursor-pointer",
               active
                 ? "bg-card text-foreground shadow-[0_1px_3px_rgba(0,0,0,0.1),0_0_0_0.5px_var(--hg-hairline)]"
                 : "text-muted-foreground hover:text-foreground"

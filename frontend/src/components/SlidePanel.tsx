@@ -60,23 +60,23 @@ export default function SlidePanel({ open, onClose, title, description, header, 
       <div
         ref={panelRef}
         data-ui-slot="slide-panel"
-        className={`fixed right-0 top-0 z-[999] flex h-full max-w-[96vw] flex-col rounded-l-2xl border-l border-[var(--hg-hairline-strong)] bg-background shadow-[var(--hg-shadow-elevated)] transition-transform duration-200 ease-out ${
+        className={`fixed right-0 top-0 z-[999] flex h-dvh w-full max-w-full flex-col border-l border-[var(--hg-hairline-strong)] bg-background shadow-[var(--hg-shadow-elevated)] transition-transform duration-200 ease-out sm:max-w-[96vw] sm:rounded-l-2xl ${
           open ? "translate-x-0" : "translate-x-full"
         }`}
-        style={{ width: width || "min(640px, calc(100vw - 3rem))" }}
+        style={{ width: width ? `min(100vw, ${width})` : "min(640px, 100vw)" }}
       >
-        <div className="hg-glass flex h-14 shrink-0 items-center justify-between border-b border-border px-6">
+        <div className="hg-glass flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2 sm:px-6">
           {header || (
             <div className="min-w-0">
               <h2 className="truncate text-[15px] font-semibold tracking-[-0.015em] text-foreground">{title}</h2>
               {description && <p className="mt-0.5 truncate text-xs text-muted-foreground">{description}</p>}
             </div>
           )}
-          <Button variant="secondary" size="icon-sm" className="rounded-full" onClick={() => onClose()} aria-label="关闭侧栏">
+          <Button variant="secondary" size="icon-sm" className="shrink-0 rounded-full" onClick={() => onClose()} aria-label="关闭侧栏">
             <X className="h-4 w-4" />
           </Button>
         </div>
-        <div className="flex-1 overflow-y-auto p-6">
+        <div className="flex-1 overflow-y-auto p-4 pb-safe sm:p-6">
           {children}
         </div>
       </div>

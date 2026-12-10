@@ -571,7 +571,7 @@ export default function StoragePoolSection({ instances, embyUsers, onChange, onN
                         <span className="text-xs font-medium text-foreground">宿主统一策略（QPS 限流 / 并发控制 / Emby 用户绑定）</span>
                         <span className="text-[11px] text-muted-foreground">由 Hexgate 核心统一执行，与具体网盘插件解耦</span>
                       </div>
-                      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
                         <div className="space-y-1">
                           <Label className="text-[11px]">元数据 API QPS（0=不限）</Label>
                           <Input
@@ -628,7 +628,7 @@ export default function StoragePoolSection({ instances, embyUsers, onChange, onN
                           <Label className="text-xs">绑定 Emby 用户</Label>
                           {availableUsers.length > 0 && (
                             <Select value="" onValueChange={v => v && addEmbyBinding(index, v)}>
-                              <SelectTrigger className="h-7 w-48 text-xs">
+                              <SelectTrigger className="h-8 sm:h-7 w-full sm:w-48 text-xs">
                                 <SelectValue placeholder="选择要绑定的 Emby 用户..." />
                               </SelectTrigger>
                               <SelectContent>

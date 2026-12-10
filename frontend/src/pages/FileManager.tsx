@@ -716,10 +716,10 @@ export default function FileManagerPage() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-4">
+      <div className="flex flex-wrap items-end justify-between gap-3 sm:gap-4">
         <div>
-          <h1 className="text-[24px] font-bold tracking-[-0.03em] text-foreground">文件管理</h1>
-          <p className="mt-1 text-[13px] text-muted-foreground">
+          <h1 className="text-[22px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">文件管理</h1>
+          <p className="mt-0.5 sm:mt-1 text-[12.5px] sm:text-[13px] text-muted-foreground">
             统一浏览与操作本地目录及云端存储（115 / WebDAV / OpenList）文件
           </p>
         </div>
@@ -772,16 +772,17 @@ export default function FileManagerPage() {
         </Card>
       )}
 
-      <div className="flex flex-wrap items-center gap-2.5">
+      <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
         <SegmentedControl<Source>
           value={source}
           onChange={switchSource}
+          className="w-fit"
           options={[
             { value: "local", label: <span className="inline-flex items-center gap-1.5"><HardDrive className="h-3.5 w-3.5" />本地文件</span> },
             { value: "cloud", label: <span className="inline-flex items-center gap-1.5"><Cloud className="h-3.5 w-3.5" />云端存储</span> },
           ]}
         />
-        <div className="w-56">
+        <div className="w-full sm:w-56">
           {source === "local" ? (
             <Select value={root} onValueChange={value => { setRoot(value); setPath("") }}>
               <SelectTrigger><SelectValue placeholder="选择本地目录" /></SelectTrigger>
@@ -800,18 +801,18 @@ export default function FileManagerPage() {
             </Select>
           )}
         </div>
-        <div className="relative min-w-52 flex-1">
+        <div className="relative w-full sm:min-w-52 sm:flex-1">
           <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
           <Input value={query} onChange={event => setQuery(event.target.value)} placeholder="筛选当前目录" className="pl-8" />
         </div>
       </div>
 
       <Card className="bg-card">
-        <CardContent className="space-y-3 pt-5 sm:pt-6">
-          <div className="flex flex-wrap items-center gap-1">
-            <Button variant="ghost" size="icon-sm" onClick={() => setPath("")} title="根目录"><Home className="h-3.5 w-3.5" /></Button>
+        <CardContent className="space-y-3 pt-4 sm:pt-6">
+          <div className="no-scrollbar flex items-center gap-1 overflow-x-auto whitespace-nowrap">
+            <Button variant="ghost" size="icon-sm" className="shrink-0" onClick={() => setPath("")} title="根目录"><Home className="h-3.5 w-3.5" /></Button>
             {crumbs.map((crumb, index) => (
-              <button key={crumb.path || "root"} className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-xs text-muted-foreground hover:bg-accent" onClick={() => setPath(crumb.path)}>
+              <button key={crumb.path || "root"} className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-xs text-muted-foreground hover:bg-accent" onClick={() => setPath(crumb.path)}>
                 {index > 0 && <ChevronRight className="h-3 w-3" />}{crumb.name}
               </button>
             ))}
@@ -864,47 +865,105 @@ export default function FileManagerPage() {
           ) : files.length === 0 ? (
             <EmptyState icon={<Folder />} title="当前目录为空" />
           ) : (
-            <TableWrap>
-              <Table>
-                <TableHead>
-                  <TableRow>
-                    <TableHeaderCell className="w-10"><span className="sr-only">选择</span></TableHeaderCell>
-                    <TableHeaderCell className="text-left">名称</TableHeaderCell>
-                    <TableHeaderCell className="text-right">大小</TableHeaderCell>
-                    <TableHeaderCell className="text-right">修改时间</TableHeaderCell>
-                    {is115Cloud && <TableHeaderCell className="w-24 text-right">协作共享</TableHeaderCell>}
-                  </TableRow>
-                </TableHead>
-                <tbody>
-                  {files.map(file => (
-                    <TableRow key={`${file.id || ""}:${file.path}`}>
-                      <TableCell><input type="checkbox" checked={selected.has(file.path)} onChange={() => toggleSelected(file)} /></TableCell>
-                      <TableCell>
-                        <button className="flex max-w-full items-center gap-2 text-left hover:text-primary" onClick={() => file.is_dir ? setPath(file.path) : toggleSelected(file)}>
-                          {file.is_dir ? <Folder className="h-4 w-4 shrink-0 text-amber-500" /> : <File className="h-4 w-4 shrink-0 text-muted-foreground" />}
-                          <span className="truncate">{file.name}</span>
-                        </button>
-                      </TableCell>
-                      <TableCell className="text-right text-xs text-muted-foreground">{file.is_dir ? "-" : formatSize(file.size)}</TableCell>
-                      <TableCell className="text-right text-xs text-muted-foreground">{file.modified_at ? new Date(file.modified_at * 1000).toLocaleString() : "-"}</TableCell>
-                      {is115Cloud && (
-                        <TableCell className="text-right">
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            disabled={sharingHexPool}
-                            onClick={() => shareToHexPool([file])}
-                            title={file.is_dir ? "递归扫描该目录下所有视频并共享到 HexPool" : "共享该文件到 HexPool"}
-                          >
-                            <Share2 className="h-3.5 w-3.5" />
-                          </Button>
-                        </TableCell>
+            <>
+              {/* 移动端触控列表视图 */}
+              <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border md:hidden">
+                {files.map(file => (
+                  <div
+                    key={`${file.id || ""}:${file.path}`}
+                    className="flex items-center gap-2.5 px-3 py-2.5 active:bg-[var(--color-surface-hover)]"
+                  >
+                    <label className="flex h-8 w-6 shrink-0 items-center justify-center">
+                      <input
+                        type="checkbox"
+                        className="h-4 w-4"
+                        checked={selected.has(file.path)}
+                        onChange={() => toggleSelected(file)}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                      onClick={() => (file.is_dir ? setPath(file.path) : toggleSelected(file))}
+                    >
+                      {file.is_dir ? (
+                        <Folder className="h-5 w-5 shrink-0 text-amber-500" />
+                      ) : (
+                        <File className="h-5 w-5 shrink-0 text-muted-foreground" />
                       )}
-                    </TableRow>
-                  ))}
-                </tbody>
-              </Table>
-            </TableWrap>
+                      <div className="min-w-0 flex-1">
+                        <div className="break-all line-clamp-2 text-[13.5px] font-medium leading-snug text-foreground">
+                          {file.name}
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-muted-foreground tabular-nums">
+                          <span>{file.is_dir ? "文件夹" : formatSize(file.size)}</span>
+                          {file.modified_at ? (
+                            <span>· {new Date(file.modified_at * 1000).toLocaleDateString()}</span>
+                          ) : null}
+                        </div>
+                      </div>
+                    </button>
+                    {is115Cloud && (
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        className="shrink-0"
+                        disabled={sharingHexPool}
+                        onClick={() => shareToHexPool([file])}
+                        title={file.is_dir ? "递归扫描该目录下所有视频并共享到 HexPool" : "共享该文件到 HexPool"}
+                      >
+                        <Share2 className="h-4 w-4" />
+                      </Button>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {/* 桌面端表格视图 */}
+              <div className="hidden md:block">
+                <TableWrap>
+                  <Table>
+                    <TableHead>
+                      <TableRow>
+                        <TableHeaderCell className="w-10"><span className="sr-only">选择</span></TableHeaderCell>
+                        <TableHeaderCell className="text-left">名称</TableHeaderCell>
+                        <TableHeaderCell className="text-right">大小</TableHeaderCell>
+                        <TableHeaderCell className="text-right">修改时间</TableHeaderCell>
+                        {is115Cloud && <TableHeaderCell className="w-24 text-right">协作共享</TableHeaderCell>}
+                      </TableRow>
+                    </TableHead>
+                    <tbody>
+                      {files.map(file => (
+                        <TableRow key={`${file.id || ""}:${file.path}`}>
+                          <TableCell><input type="checkbox" checked={selected.has(file.path)} onChange={() => toggleSelected(file)} /></TableCell>
+                          <TableCell>
+                            <button className="flex max-w-full items-center gap-2 text-left hover:text-primary" onClick={() => file.is_dir ? setPath(file.path) : toggleSelected(file)}>
+                              {file.is_dir ? <Folder className="h-4 w-4 shrink-0 text-amber-500" /> : <File className="h-4 w-4 shrink-0 text-muted-foreground" />}
+                              <span className="truncate">{file.name}</span>
+                            </button>
+                          </TableCell>
+                          <TableCell className="text-right text-xs text-muted-foreground">{file.is_dir ? "-" : formatSize(file.size)}</TableCell>
+                          <TableCell className="text-right text-xs text-muted-foreground">{file.modified_at ? new Date(file.modified_at * 1000).toLocaleString() : "-"}</TableCell>
+                          {is115Cloud && (
+                            <TableCell className="text-right">
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                disabled={sharingHexPool}
+                                onClick={() => shareToHexPool([file])}
+                                title={file.is_dir ? "递归扫描该目录下所有视频并共享到 HexPool" : "共享该文件到 HexPool"}
+                              >
+                                <Share2 className="h-3.5 w-3.5" />
+                              </Button>
+                            </TableCell>
+                          )}
+                        </TableRow>
+                      ))}
+                    </tbody>
+                  </Table>
+                </TableWrap>
+              </div>
+            </>
           )}
 
           {path && <Button variant="ghost" size="xs" onClick={() => setPath(parentPath(path))}>返回上级</Button>}
@@ -956,7 +1015,7 @@ export default function FileManagerPage() {
 
       <div
         ref={floatingRef}
-        className="fixed bottom-[5.5rem] right-4 z-40 flex w-[min(92vw,360px)] flex-col items-end gap-2"
+        className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))] right-4 z-40 flex w-[min(92vw,360px)] flex-col items-end gap-2 md:bottom-[5.5rem]"
         style={{ transform: `translate(${floatingOffset.x}px, ${floatingOffset.y}px)` }}
       >
         {operationMonitorOpen && (

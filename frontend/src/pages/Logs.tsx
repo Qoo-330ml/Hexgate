@@ -740,9 +740,9 @@ export default function LogsPage() {
       )}
     >
       {/* 顶栏：实时状态与操作按钮 */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <h1 className="text-[24px] font-bold tracking-[-0.03em] text-foreground">系统日志</h1>
+      <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 min-w-0">
+          <h1 className="text-[22px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">系统日志</h1>
           {page > 1 ? (
             <button
               type="button"
@@ -851,15 +851,15 @@ export default function LogsPage() {
       </div>
 
       {/* 紧凑筛选栏 */}
-      <div className="flex flex-col gap-2 rounded-2xl border border-border bg-card p-3 shadow-card">
+      <div className="flex flex-col gap-2 rounded-2xl border border-border bg-card p-2.5 sm:p-3 shadow-card">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative flex-1 min-w-[200px] sm:max-w-md">
+          <div className="relative w-full sm:flex-1 sm:min-w-[200px] sm:max-w-md">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input
               placeholder="搜索日志内容、文件名、用户、IP..."
               value={searchInput}
               onChange={e => handleSearchInput(e.target.value)}
-              className="h-8 pl-8 pr-8 text-xs"
+              className="h-8.5 sm:h-8 pl-8 pr-8 text-xs"
             />
             {searchInput && (
               <button
@@ -890,7 +890,7 @@ export default function LogsPage() {
             </SelectContent>
           </Select>
 
-          <div className="ml-auto flex items-center gap-1.5">
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
             {hasActiveFilters && (
               <Button variant="ghost" size="xs" onClick={resetAllFilters} className="text-xs text-muted-foreground">
                 <RotateCcw className="mr-1 h-3 w-3" />
@@ -932,7 +932,7 @@ export default function LogsPage() {
 
         {/* 级别与分类过滤一行紧凑排列 */}
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          <div className="flex items-center gap-1 overflow-x-auto">
+          <div className="no-scrollbar flex max-w-full items-center gap-1 overflow-x-auto">
             <Filter className="mr-0.5 h-3 w-3 shrink-0 text-muted-foreground" />
             {levelButtons.map(btn => {
               const active = levelFilter === btn.value
@@ -963,7 +963,7 @@ export default function LogsPage() {
 
           <div className="hidden sm:block h-4 w-px bg-border" />
 
-          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+          <div className="no-scrollbar flex min-w-0 max-w-full flex-1 items-center gap-1 overflow-x-auto">
             <ScrollText className="mr-0.5 h-3 w-3 shrink-0 text-muted-foreground" />
             <button
               type="button"
@@ -1002,8 +1002,8 @@ export default function LogsPage() {
 
       {/* 主日志表格视口 */}
       <div className="relative flex flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-card">
-        {/* 固定列头 */}
-        <div className="grid grid-cols-[18px_86px_54px_64px_1fr_32px] sm:grid-cols-[18px_112px_58px_72px_1fr_32px] items-center gap-2 border-b border-border/70 bg-secondary/45 px-3 py-2 text-[11px] font-medium text-muted-foreground select-none">
+        {/* 桌面端固定列头 */}
+        <div className="hidden sm:grid sm:grid-cols-[18px_112px_58px_72px_1fr_32px] items-center gap-2 border-b border-border/70 bg-secondary/45 px-3 py-2 text-[11px] font-medium text-muted-foreground select-none">
           <span />
           <span>时间</span>
           <span>级别</span>
@@ -1014,7 +1014,7 @@ export default function LogsPage() {
 
         {/* 未读新日志浮动提示（不抢滚动条） */}
         {pendingEntries.length > 0 && (
-          <div className="pointer-events-none absolute inset-x-0 top-9 z-20 flex justify-center">
+          <div className="pointer-events-none absolute inset-x-0 top-3 sm:top-9 z-20 flex justify-center">
             <button
               type="button"
               onClick={flushPendingEntries}
@@ -1034,10 +1034,10 @@ export default function LogsPage() {
           ref={containerRef}
           onScroll={handleScroll}
           className={cn(
-            "overflow-y-auto",
+            "overflow-y-auto [-webkit-overflow-scrolling:touch]",
             fullscreen
               ? "flex-1"
-              : "h-[calc(100vh-268px)] min-h-[360px]",
+              : "h-[calc(100dvh-350px)] min-h-[320px] sm:h-[calc(100vh-268px)] sm:min-h-[360px]",
           )}
         >
           {entries.length === 0 ? (
@@ -1078,7 +1078,7 @@ export default function LogsPage() {
                       isExpanded ? "bg-muted/35" : lm.rowBg,
                     )}
                   >
-                    {/* 主摘要行 */}
+                    {/* 移动端双行摘要卡片 */}
                     <div
                       role="button"
                       tabIndex={0}
@@ -1090,7 +1090,100 @@ export default function LogsPage() {
                         }
                       }}
                       className={cn(
-                        "grid grid-cols-[18px_86px_54px_64px_1fr_32px] sm:grid-cols-[18px_112px_58px_72px_1fr_32px] items-center gap-2 px-2.5 cursor-pointer select-text",
+                        "sm:hidden px-3 cursor-pointer select-text space-y-1.5",
+                        density === "compact" ? "py-2" : "py-2.5",
+                      )}
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <span className="flex shrink-0 items-center justify-center text-muted-foreground/70">
+                          {isExpanded ? (
+                            <ChevronDown className="h-3.5 w-3.5 text-foreground" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5 opacity-70" />
+                          )}
+                        </span>
+                        <span
+                          className={cn(
+                            "inline-flex shrink-0 items-center justify-center rounded border px-1.5 py-0 font-mono text-[10px] font-semibold leading-4",
+                            lm.badge,
+                          )}
+                        >
+                          {lm.label}
+                        </span>
+                        <span
+                          className={cn(
+                            "inline-flex max-w-[110px] truncate items-center rounded border px-1.5 py-0 text-[10px] font-medium leading-4",
+                            cc.color,
+                          )}
+                          title={entry.category}
+                        >
+                          {cc.label}
+                        </span>
+                        <span
+                          className="ml-auto shrink-0 font-mono text-[10.5px] tabular-nums text-muted-foreground"
+                          title={`${formatFullTimestamp(entry.time)} (${formatRelativeTime(entry.time)})`}
+                        >
+                          {formatLogTimestamp(entry.time)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={e => {
+                            e.stopPropagation()
+                            void handleCopy(rowKey, formatEntryForCopy(entry))
+                          }}
+                          className="shrink-0 rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                          title="复制完整日志行"
+                          aria-label="复制完整日志行"
+                        >
+                          {copiedKey === rowKey ? (
+                            <Check className="h-3.5 w-3.5 text-success" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                      <div
+                        className={cn(
+                          "pl-5 text-[12.5px] leading-snug break-words line-clamp-2",
+                          parsed.fields.length > 0 ? "font-medium text-foreground" : "text-foreground/90",
+                          levelKey === "error" && "text-destructive",
+                        )}
+                      >
+                        <HighlightText text={parsed.summary} query={search} />
+                      </div>
+                      {parsed.inlineFields.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1 pl-5">
+                          {parsed.inlineFields.slice(0, 2).map((field, fi) => (
+                            <span
+                              key={`${field.key}-${fi}`}
+                              className="inline-flex max-w-full items-baseline gap-1 truncate rounded bg-muted/60 px-1.5 py-0 text-[10.5px] leading-4"
+                            >
+                              <span className="shrink-0 text-muted-foreground">{field.label}</span>
+                              <span className="truncate font-mono text-foreground/85">
+                                <HighlightText text={field.value} query={search} />
+                              </span>
+                            </span>
+                          ))}
+                          {parsed.fields.length > 2 && (
+                            <span className="text-[10px] text-muted-foreground">+{parsed.fields.length - 2}</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 桌面端主摘要行 */}
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setExpandedKey(prev => (prev === rowKey ? null : rowKey))}
+                      onKeyDown={e => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault()
+                          setExpandedKey(prev => (prev === rowKey ? null : rowKey))
+                        }
+                      }}
+                      className={cn(
+                        "hidden sm:grid sm:grid-cols-[18px_112px_58px_72px_1fr_32px] items-center gap-2 px-2.5 cursor-pointer select-text",
                         density === "compact" ? "py-1.5 text-xs" : "py-2.5 text-[13px]",
                       )}
                     >
@@ -1191,7 +1284,7 @@ export default function LogsPage() {
 
                     {/* 展开详情抽屉 */}
                     {isExpanded && (
-                      <div className="border-t border-border/60 bg-muted/20 px-4 py-3 text-xs space-y-3">
+                      <div className="border-t border-border/60 bg-muted/20 px-3 py-2.5 sm:px-4 sm:py-3 text-xs space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono tabular-nums">
                             <span>时间: {formatFullTimestamp(entry.time)} ({formatRelativeTime(entry.time)})</span>

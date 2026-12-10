@@ -53,28 +53,29 @@ function EditableName({ value, onSave }: { value: string; onSave: (name: string)
 
   if (!editing) {
     return (
-      <div className="flex items-center gap-1">
-        <span className="text-sm text-foreground">{value || "未命名"}</span>
+      <div className="flex min-w-0 items-center gap-1">
+        <span className="truncate text-sm text-foreground">{value || "未命名"}</span>
         <button
           type="button"
           onClick={() => { setTempValue(value); setEditing(true) }}
-          className="text-muted-foreground hover:text-foreground transition-colors"
+          className="shrink-0 rounded p-1 text-muted-foreground hover:bg-secondary hover:text-foreground transition-colors"
+          aria-label="编辑任务名"
         >
-          <Pencil className="h-3 w-3" />
+          <Pencil className="h-3.5 w-3.5" />
         </button>
       </div>
     )
   }
 
   return (
-    <div className="flex items-center gap-1">
+    <div className="flex min-w-0 items-center gap-1">
       <Input
         value={tempValue}
         onChange={e => setTempValue(e.target.value)}
-        className="h-8 text-xs w-32 focus-visible:ring-0 focus-visible:ring-offset-0"
+        className="h-8 w-28 sm:w-32 min-w-0 text-xs focus-visible:ring-0 focus-visible:ring-offset-0"
         autoFocus
       />
-      <Button size="xs" onClick={() => { onSave(tempValue || value); setEditing(false) }}>
+      <Button size="xs" className="shrink-0" onClick={() => { onSave(tempValue || value); setEditing(false) }}>
         确定
       </Button>
     </div>
@@ -276,8 +277,8 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
         )}
         {config.strm.tasks.map((task, i) => (
             <Card key={i} className="w-full bg-card">
-              <CardHeader className="flex flex-row items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
+              <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 sm:gap-3">
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                   <h5 className="font-medium text-sm whitespace-nowrap">任务 #{i + 1}</h5>
                   <EditableName value={task.name} onSave={(name) => updateTask(i, "name", name)} />
                   <label className="flex items-center gap-1.5 cursor-pointer">
@@ -288,7 +289,7 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
                     <span className="text-xs text-muted-foreground whitespace-nowrap">启用</span>
                   </label>
                 </div>
-                <div className="flex items-center gap-1">
+                <div className="flex shrink-0 items-center gap-1">
                   {singleTaskRunning === i && strmRunning ? (
                     <Button
                       variant="ghost"
@@ -395,7 +396,7 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
                   </div>
                 </div>
                 <div className="space-y-2">
-                  <div className="flex items-center gap-6">
+                  <div className="flex flex-wrap items-center gap-x-6 gap-y-2.5">
                     <div className="flex items-center gap-2">
                       <Switch
                         checked={task.schedule}
@@ -431,8 +432,8 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
         <Separator />
 
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-card px-4 py-3 text-[13px]">
-          <span className="text-muted-foreground">
-            默认输出目录（<span className="font-mono text-foreground">{config.strm.output_dir || "/strm"}</span>）与视频/元数据后缀规则已收拢至统一设置中心。
+          <span className="min-w-0 text-muted-foreground">
+            默认输出目录（<span className="break-all font-mono text-foreground">{config.strm.output_dir || "/strm"}</span>）与视频/元数据后缀规则已收拢至统一设置中心。
           </span>
           <Button asChild variant="outline" size="xs">
             <Link to="/settings/pipeline">前往管线规则设置</Link>

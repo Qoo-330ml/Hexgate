@@ -107,12 +107,12 @@ export default function ReorganizeDialog({ target, onClose, onSubmitted, showMsg
       <DialogContent>
         <DialogHeader>
           <DialogTitle>重新整理</DialogTitle>
-          <DialogDescription>
+          <DialogDescription className="break-all">
             {editingRecords.length > 1 ? `共 ${editingRecords.length} 集，将按各自原集号重新整理` : editingRecord?.original_name}
           </DialogDescription>
         </DialogHeader>
-        <div className="grid gap-4">
-          <div className="grid gap-4 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-2">
               <Label>类型</Label>
               <Select value={manualType} onValueChange={v => setManualType(v as "movie" | "tv")}>
@@ -125,9 +125,9 @@ export default function ReorganizeDialog({ target, onClose, onSubmitted, showMsg
             </div>
             <div className="space-y-2">
               <Label>TMDB 编号</Label>
-              <div className="flex gap-2">
-                <Input value={manualTMDBID} onChange={e => setManualTMDBID(e.target.value)} inputMode="numeric" />
-                <Button type="button" size="icon-sm" variant="outline" onClick={searchTMDB} disabled={tmdbSearching} className="bg-card hover:bg-[var(--color-surface-hover)]">
+              <div className="flex items-center gap-2">
+                <Input className="min-w-0 flex-1" value={manualTMDBID} onChange={e => setManualTMDBID(e.target.value)} inputMode="numeric" />
+                <Button type="button" size="icon" variant="outline" onClick={searchTMDB} disabled={tmdbSearching} className="shrink-0 bg-card hover:bg-[var(--color-surface-hover)]">
                   {tmdbSearching ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
                 </Button>
               </div>
@@ -135,9 +135,9 @@ export default function ReorganizeDialog({ target, onClose, onSubmitted, showMsg
           </div>
           <div className="space-y-2">
             <Label>搜索名称</Label>
-            <div className="flex gap-2">
-              <Input value={tmdbQuery} onChange={e => setTMDBQuery(e.target.value)} onKeyDown={e => { if (e.key === "Enter") searchTMDB() }} />
-              <Button type="button" variant="outline" onClick={searchTMDB} disabled={tmdbSearching} className="bg-card hover:bg-[var(--color-surface-hover)]">查询</Button>
+            <div className="flex items-center gap-2">
+              <Input className="min-w-0 flex-1" value={tmdbQuery} onChange={e => setTMDBQuery(e.target.value)} onKeyDown={e => { if (e.key === "Enter") searchTMDB() }} />
+              <Button type="button" variant="outline" onClick={searchTMDB} disabled={tmdbSearching} className="shrink-0 bg-card hover:bg-[var(--color-surface-hover)]">查询</Button>
             </div>
             {tmdbResults.length > 0 && (
               <div className="max-h-44 overflow-auto rounded-md border">
@@ -145,21 +145,21 @@ export default function ReorganizeDialog({ target, onClose, onSubmitted, showMsg
                   <button
                     key={`${result.Type}-${result.ID}`}
                     type="button"
-                    className="flex w-full items-center justify-between border-b px-3 py-2 text-left text-sm last:border-0 hover:bg-muted"
+                    className="flex w-full items-center justify-between gap-2 border-b px-3 py-2 text-left text-sm last:border-0 hover:bg-muted"
                     onClick={() => {
                       setManualTMDBID(String(result.ID))
                       setTMDBQuery(result.Title)
                     }}
                   >
-                    <span>{result.Title}</span>
-                    <span className="text-xs text-muted-foreground">#{result.ID}{result.Year ? ` · ${result.Year}` : ""}</span>
+                    <span className="min-w-0 truncate">{result.Title}</span>
+                    <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">#{result.ID}{result.Year ? ` · ${result.Year}` : ""}</span>
                   </button>
                 ))}
               </div>
             )}
           </div>
           {manualType === "tv" && (
-            <div className="grid gap-4 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-2">
                 <Label>季</Label>
                 <Select value={manualSeason} onValueChange={v => v === "more" ? setSeasonLimit(prev => prev + 10) : setManualSeason(v)}>

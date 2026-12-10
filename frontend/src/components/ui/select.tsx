@@ -15,7 +15,7 @@ const SelectTrigger = React.forwardRef<
     ref={ref}
     data-ui-slot="select-trigger"
     className={cn(
-      "flex h-9 w-full items-center justify-between rounded-[10px] border border-input bg-secondary/55 px-3 py-1.5 text-[13px] text-foreground transition-all focus-visible:outline-none focus-visible:border-primary focus-visible:bg-card focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-45",
+      "flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-[10px] border border-input bg-secondary/55 px-3 py-1.5 text-[13px] text-foreground transition-all [&>span]:truncate focus-visible:outline-none focus-visible:border-primary focus-visible:bg-card focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-45",
       className
     )}
     {...props}
@@ -37,7 +37,7 @@ const SelectContent = React.forwardRef<
       ref={ref}
       data-ui-slot="select-content"
       className={cn(
-        "relative z-[1200] min-w-[8rem] overflow-hidden rounded-xl border border-[var(--hg-hairline-strong)] bg-popover text-popover-foreground shadow-[var(--hg-shadow-elevated)] backdrop-blur-xl data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
+        "relative z-[1200] min-w-[8rem] max-w-[calc(100vw-1.5rem)] overflow-hidden rounded-xl border border-[var(--hg-hairline-strong)] bg-popover text-popover-foreground shadow-[var(--hg-shadow-elevated)] backdrop-blur-xl data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
         position === "popper" &&
           "data-[side=bottom]:translate-y-1 data-[side=left]:-translate-x-1 data-[side=right]:translate-x-1 data-[side=top]:-translate-y-1",
         className

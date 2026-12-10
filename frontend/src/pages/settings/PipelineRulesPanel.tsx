@@ -207,13 +207,14 @@ export default function PipelineRulesPanel() {
 
       {subTab === "upload" && loaded && (
         <section className="space-y-3">
-          <div className="flex items-center justify-between px-1">
-            <div className="text-xs font-semibold text-muted-foreground">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            <div className="min-w-0 text-xs font-semibold text-muted-foreground">
               上传监控任务配置（原上传页弹窗已统一收拢至此）
             </div>
             <Button
               variant="outline"
               size="xs"
+              className="shrink-0"
               onClick={() => {
                 const tasks = [
                   ...config.upload.tasks,
@@ -254,15 +255,15 @@ export default function PipelineRulesPanel() {
                 }
                 return (
                   <div key={idx} className="hg-inset-group p-4 space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
-                      <div className="flex items-center gap-3">
+                    <div className="flex items-center justify-between gap-2 sm:gap-3 border-b border-border pb-3">
+                      <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
                         <Input
                           value={task.name}
                           onChange={e => patchTask({ name: e.target.value })}
-                          className="h-8 w-44 font-medium"
+                          className="h-8 min-w-0 flex-1 font-medium sm:w-44 sm:flex-none"
                           placeholder={`上传任务 ${idx + 1}`}
                         />
-                        <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                        <label className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs text-muted-foreground">
                           <Switch checked={task.enabled} onCheckedChange={v => patchTask({ enabled: v })} />
                           启用
                         </label>
@@ -270,7 +271,7 @@ export default function PipelineRulesPanel() {
                       <Button
                         variant="ghost"
                         size="icon-sm"
-                        className="text-muted-foreground hover:text-destructive"
+                        className="shrink-0 text-muted-foreground hover:text-destructive"
                         onClick={() => updateConfig(["upload", "tasks"], config.upload.tasks.filter((_, i) => i !== idx))}
                         aria-label="删除任务"
                       >
@@ -278,7 +279,7 @@ export default function PipelineRulesPanel() {
                       </Button>
                     </div>
 
-                    <div className="grid gap-3.5 sm:grid-cols-2">
+                    <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
                       <div className="space-y-1.5">
                         <Label className="text-xs">本地监控路径</Label>
                         <Input
@@ -340,13 +341,14 @@ export default function PipelineRulesPanel() {
 
       {subTab === "roots" && loaded && (
         <section className="space-y-3">
-          <div className="flex items-center justify-between px-1">
-            <div className="text-xs font-semibold text-muted-foreground">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            <div className="min-w-0 text-xs font-semibold text-muted-foreground">
               文件管理允许访问的本地根目录
             </div>
             <Button
               variant="outline"
               size="xs"
+              className="shrink-0"
               onClick={() => {
                 updateConfig(["file_manager", "local_roots"], [
                   ...config.file_manager.local_roots,
@@ -365,7 +367,7 @@ export default function PipelineRulesPanel() {
               </div>
             ) : (
               config.file_manager.local_roots.map((root, idx) => (
-                <div key={idx} className="grid items-center gap-3 p-4 sm:grid-cols-[180px_minmax(0,1fr)_auto]">
+                <div key={idx} className="grid grid-cols-1 items-center gap-2.5 p-3.5 sm:grid-cols-[180px_minmax(0,1fr)_auto] sm:gap-3 sm:p-4">
                   <Input
                     value={root.name}
                     onChange={e => {
@@ -388,7 +390,7 @@ export default function PipelineRulesPanel() {
                   <Button
                     variant="ghost"
                     size="icon-sm"
-                    className="text-muted-foreground hover:text-destructive"
+                    className="justify-self-end text-muted-foreground hover:text-destructive"
                     onClick={() =>
                       updateConfig(
                         ["file_manager", "local_roots"],

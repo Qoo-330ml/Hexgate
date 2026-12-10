@@ -92,12 +92,14 @@ export default function RemoteFolderPicker({
         const belowHeight = window.innerHeight - rect.bottom - gap - padding
         const aboveHeight = rect.top - gap - padding
         const openAbove = belowHeight < preferredHeight && aboveHeight > belowHeight
-        const maxHeight = Math.max(160, openAbove ? aboveHeight : belowHeight)
+        const maxHeight = Math.max(200, Math.min(window.innerHeight - padding * 2, openAbove ? aboveHeight : belowHeight))
+        const width = Math.min(Math.max(rect.width, 260), window.innerWidth - padding * 2)
+        const left = Math.max(padding, Math.min(rect.left, window.innerWidth - padding - width))
         const top = openAbove
           ? Math.max(padding, rect.top - gap - maxHeight)
-          : Math.min(rect.bottom + gap, window.innerHeight - padding - maxHeight)
+          : Math.max(padding, Math.min(rect.bottom + gap, window.innerHeight - padding - maxHeight))
 
-        setPosition({ top, left: rect.left, width: rect.width, maxHeight })
+        setPosition({ top, left, width, maxHeight })
       }
     }
 
@@ -112,13 +114,19 @@ export default function RemoteFolderPicker({
       }
     }
 
+    const handleScroll = (event: Event) => {
+      const dropdown = document.getElementById(dropdownId)
+      if (dropdown && event.target instanceof Node && dropdown.contains(event.target)) return
+      updatePosition()
+    }
+
     document.addEventListener("pointerdown", handlePointerDown)
     window.addEventListener("resize", updatePosition)
-    window.addEventListener("scroll", updatePosition, true)
+    window.addEventListener("scroll", handleScroll, true)
     return () => {
       document.removeEventListener("pointerdown", handlePointerDown)
       window.removeEventListener("resize", updatePosition)
-      window.removeEventListener("scroll", updatePosition, true)
+      window.removeEventListener("scroll", handleScroll, true)
     }
   }, [commitAndClose, dropdownId, open, value])
 
@@ -173,17 +181,18 @@ export default function RemoteFolderPicker({
           }}
           className="pointer-events-auto z-[1050] flex flex-col overflow-hidden rounded-lg border border-border bg-card shadow-[0_10px_28px_rgb(15_23_42_/_0.16)]"
         >
-          <div className="flex items-center gap-1 border-b border-border/70 px-2 py-2">
+          <div className="flex shrink-0 items-center gap-1 border-b border-border/70 px-2 py-2">
             <Button
               type="button"
               variant="ghost"
               size="icon-sm"
+              className="shrink-0"
               onClick={() => loadFolders("")}
               title="根目录"
             >
               <Home className="h-3.5 w-3.5" />
             </Button>
-            <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto text-xs">
+            <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto text-xs">
               {crumbs.map((crumb, index) => (
                 <button
                   key={crumb.path || "root"}
@@ -200,6 +209,7 @@ export default function RemoteFolderPicker({
               type="button"
               variant="ghost"
               size="icon-sm"
+              className="shrink-0"
               onClick={() => loadFolders(currentPath, true)}
               title="刷新"
             >
@@ -207,7 +217,7 @@ export default function RemoteFolderPicker({
             </Button>
           </div>
 
-          <div className="min-h-28 flex-1 overflow-y-auto p-2">
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2">
             {loading && (
               <div className="flex h-24 items-center justify-center text-xs text-muted-foreground">
                 <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
@@ -239,20 +249,20 @@ export default function RemoteFolderPicker({
                     key={folder.id || folder.path}
                     type="button"
                     onClick={() => loadFolders(folder.path)}
-                    className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-xs hover:bg-accent"
+                    className="flex min-h-9 sm:h-8 w-full items-center gap-2 rounded-md px-2 text-left text-xs hover:bg-accent"
                   >
-                    <Folder className="h-3.5 w-3.5 text-primary" />
+                    <Folder className="h-3.5 w-3.5 shrink-0 text-primary" />
                     <span className="min-w-0 flex-1 truncate">{folder.name}</span>
-                    <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                   </button>
                 ))}
               </div>
             )}
           </div>
 
-          <div className="flex items-center justify-between border-t border-border/70 px-3 py-2 text-xs">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border/70 px-3 py-2 text-xs">
             <span className="min-w-0 truncate text-muted-foreground">{displayValue}</span>
-            <Button type="button" size="xs" onClick={commitAndClose}>
+            <Button type="button" size="xs" className="shrink-0" onClick={commitAndClose}>
               选择当前目录
             </Button>
           </div>

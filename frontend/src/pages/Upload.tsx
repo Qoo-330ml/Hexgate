@@ -310,9 +310,9 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
                             <FileText className="h-5 w-5 text-muted-foreground" />
                           )}
                         </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="font-medium text-sm truncate">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="max-w-full truncate font-medium text-sm">
                               {task.name || `任务 #${task.index + 1}`}
                             </span>
                             {!task.enabled && (
@@ -345,9 +345,9 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
                           </div>
                         </div>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        {progress && progress.total > 0 && (
-                          <div className="hidden sm:flex items-center gap-3 text-xs mr-2">
+                      <div className="flex w-full items-center justify-between gap-2 sm:w-auto sm:justify-end shrink-0">
+                        {progress && progress.total > 0 ? (
+                          <div className="flex items-center gap-2.5 sm:gap-3 text-xs sm:mr-2 tabular-nums">
                             <span className="text-success">✓ {progress.completed}</span>
                             <span className="text-warning">⊘ {progress.skipped}</span>
                             <span className="text-destructive">✗ {progress.failed}</span>
@@ -355,7 +355,8 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
                               {progress.completed + progress.skipped + progress.failed}/{progress.total}
                             </span>
                           </div>
-                        )}
+                        ) : <span className="sm:hidden" />}
+                        <div className="flex items-center gap-1.5">
                         {isRunning ? (
                           <Button
                             variant="outline"
@@ -387,6 +388,7 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
                         >
                           <Trash2 className="h-3.5 w-3.5 text-destructive" />
                         </Button>
+                        </div>
                       </div>
                     </div>
 
@@ -531,12 +533,12 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
                         </span>
                         <UploadRecordStatus record={record} />
                       </div>
-                      <div className="flex items-center justify-between text-xs text-muted-foreground">
-                        <span>{record.task_name} · {formatSize(record.file_size)}</span>
-                        <span title={formatTime(record.created_at)}>{relativeTime(record.created_at)}</span>
+                      <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                        <span className="min-w-0 truncate">{record.task_name} · {formatSize(record.file_size)}</span>
+                        <span className="shrink-0 whitespace-nowrap" title={formatTime(record.created_at)}>{relativeTime(record.created_at)}</span>
                       </div>
                       {record.message && (
-                        <div className="text-xs text-muted-foreground truncate" title={record.message}>
+                        <div className="break-words line-clamp-2 text-xs text-muted-foreground" title={record.message}>
                           {record.message}
                         </div>
                       )}

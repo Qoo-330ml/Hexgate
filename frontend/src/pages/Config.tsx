@@ -731,8 +731,8 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
                 <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
                   {(config.emby.additional_servers ?? []).map((server, index) => (
                     <div key={index} className="space-y-3 rounded-xl border border-border/75 bg-secondary/30 p-4">
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="flex min-w-0 items-center gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3">
+                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                           <h5 className="whitespace-nowrap text-sm font-medium">Emby #{index + 1}</h5>
                           <EditableAdditionalEmbyName
                             value={server.name}
@@ -744,7 +744,7 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
                             <span className="whitespace-nowrap text-xs text-muted-foreground">启用</span>
                           </label>
                         </div>
-                        <Button type="button" variant="ghost" size="icon-sm" onClick={() => removeAdditionalEmbyServer(index)} title="删除附加 Emby">
+                        <Button type="button" variant="ghost" size="icon-sm" className="shrink-0" onClick={() => removeAdditionalEmbyServer(index)} title="删除附加 Emby">
                           <Trash2 className="h-3.5 w-3.5 text-destructive" />
                         </Button>
                       </div>
@@ -831,13 +831,13 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
 
       {currentTab === "notification" && (
       <Card>
-          <CardHeader className="flex flex-row items-center justify-between gap-3 space-y-0">
-            <div className="space-y-1">
+          <CardHeader className="flex flex-col gap-3 space-y-0 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0 space-y-1">
               <CardTitle>全局通知与推送通道</CardTitle>
               <CardDescription>统一管理 Bark、Webhook、Server酱、企业微信应用及 SMTP 邀请邮件</CardDescription>
             </div>
-            <div className="flex items-center gap-3">
-              <label className="flex cursor-pointer items-center gap-2 text-[13px] font-medium">
+            <div className="flex shrink-0 flex-wrap items-center gap-3">
+              <label className="flex cursor-pointer items-center gap-2 whitespace-nowrap text-[13px] font-medium">
                 <Switch checked={config.notification.enabled} onCheckedChange={v => updateConfig(["notification", "enabled"], v)} />
                 启用通知
               </label>
@@ -866,7 +866,7 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
                   启用
                 </label>
               </div>
-              <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
                 <div className="space-y-2">
                   <Label>SMTP 主机</Label>
                   <Input value={config.notification.email?.host ?? ""} onChange={e => updateEmailNotification("host", e.target.value)} placeholder="smtp.example.com" />
@@ -951,7 +951,7 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
   "icon": "{{icon}}",
   "timestamp": "{{timestamp}}"
 }`}
-                          className="min-h-[72px] resize-none overflow-hidden font-mono lg:flex-1"
+                          className="min-h-[104px] resize-y overflow-y-auto font-mono lg:flex-1"
                         />
                       </div>
                       <div className="flex items-center justify-between gap-2 lg:justify-end lg:pt-7">

@@ -365,9 +365,9 @@ export default function DownloadersPanel({ onChanged }: Props) {
                 const st = statuses[inst.id]
                 return (
                   <div key={inst.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border p-3">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-medium">{inst.name}</span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-sm font-medium">{inst.name}</span>
                         <Badge variant="outline" className="text-[10px]">{inst.type}</Badge>
                         {st?.ok ? (
                           <Badge className="bg-emerald-500/15 text-emerald-600 border-emerald-500/30 text-[10px]">
@@ -416,9 +416,9 @@ export default function DownloadersPanel({ onChanged }: Props) {
           ) : (
             <div className="space-y-2">
               {landingChecks.map((lc, i) => (
-                <div key={`${lc.downloader_id}-${i}`} className="flex items-center justify-between gap-2 rounded-md border border-border p-2.5 text-xs">
+                <div key={`${lc.downloader_id}-${i}`} className="flex flex-col gap-2 rounded-md border border-border p-2.5 text-xs sm:flex-row sm:items-center sm:justify-between">
                   <div className="min-w-0">
-                    <div className="font-medium">
+                    <div className="break-all font-medium">
                       {lc.downloader_id || "通用"}：{lc.remote_prefix} → {lc.local_prefix}
                     </div>
                     <p className="text-[11px] text-muted-foreground">{lc.message}</p>
@@ -452,10 +452,10 @@ export default function DownloadersPanel({ onChanged }: Props) {
           ) : (
             <div className="space-y-2">
               {tasks.slice(0, 30).map(item => (
-                <div key={`${item.downloader_id}-${item.task.info_hash}`} className="rounded-md border border-border p-2.5 text-xs space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium truncate">{item.task.name}</span>
-                    <div className="flex items-center gap-1.5 shrink-0">
+                <div key={`${item.downloader_id}-${item.task.info_hash}`} className="rounded-md border border-border p-2.5 text-xs space-y-1.5">
+                  <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
+                    <span className="break-all line-clamp-2 sm:line-clamp-1 font-medium">{item.task.name}</span>
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                       <Badge variant="outline" className="text-[10px]">{item.downloader_name}</Badge>
                       <Badge variant="outline" className="text-[10px]">{item.task.state}</Badge>
                       <span className="text-[11px] font-mono">{(item.task.progress * 100).toFixed(1)}%</span>
@@ -464,11 +464,11 @@ export default function DownloadersPanel({ onChanged }: Props) {
                   <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
                     <div className="h-full bg-primary transition-all" style={{ width: `${Math.min(100, Math.max(0, item.task.progress * 100))}%` }} />
                   </div>
-                  <div className="flex flex-wrap items-center justify-between text-[11px] text-muted-foreground">
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
                     <span>
                       已下 {formatBytes(item.task.downloaded_bytes)} / {formatBytes(item.task.total_size)} · 分享率 {item.task.ratio.toFixed(2)}
                     </span>
-                    <span className="truncate max-w-[260px]">{item.task.save_path}</span>
+                    <span className="truncate max-w-full sm:max-w-[260px]">{item.task.save_path}</span>
                   </div>
                 </div>
               ))}

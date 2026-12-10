@@ -774,26 +774,28 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <form onSubmit={handleDiscover} className="flex flex-wrap gap-2">
-            <select
-              className="h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
-              value={searchKind}
-              onChange={e => setSearchKind(e.target.value)}
-            >
-              <option value="multi">全部类型</option>
-              <option value="tv">剧集</option>
-              <option value="movie">电影</option>
-            </select>
+          <form onSubmit={handleDiscover} className="flex flex-col gap-2 sm:flex-row">
+            <div className="flex gap-2 sm:contents">
+              <select
+                className="h-9 shrink-0 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                value={searchKind}
+                onChange={e => setSearchKind(e.target.value)}
+              >
+                <option value="multi">全部类型</option>
+                <option value="tv">剧集</option>
+                <option value="movie">电影</option>
+              </select>
+              <Button type="submit" className="flex-1 sm:order-last sm:flex-initial" disabled={searching || !searchQuery.trim()}>
+                <Search className="mr-1.5 h-4 w-4" />
+                {searching ? "检索中..." : "搜索"}
+              </Button>
+            </div>
             <Input
-              className="flex-1 min-w-[220px]"
+              className="w-full sm:flex-1"
               placeholder="搜索片名、TMDB ID 或粘贴豆瓣链接..."
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
             />
-            <Button type="submit" disabled={searching || !searchQuery.trim()}>
-              <Search className="mr-1.5 h-4 w-4" />
-              {searching ? "检索中..." : "搜索"}
-            </Button>
           </form>
 
           {discoverResults.length > 0 && (
@@ -852,7 +854,7 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
       {/* Subscriptions List */}
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             {[
               { key: "all", label: "全部" },
               { key: "active", label: "追更中" },
@@ -889,8 +891,8 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
                   className="cursor-pointer transition-colors hover:border-primary/50"
                   onClick={() => void openDetail(sub.id)}
                 >
-                  <CardContent className="flex gap-3 p-4">
-                    <div className="h-28 w-20 shrink-0 overflow-hidden rounded-md bg-muted">
+                  <CardContent className="flex gap-3 p-3.5 sm:p-4">
+                    <div className="h-24 w-16 sm:h-28 sm:w-20 shrink-0 overflow-hidden rounded-md bg-muted">
                       {sub.poster_path ? (
                         <img src={`${TMDB_IMAGE_BASE}${sub.poster_path}`} alt={sub.title} className="h-full w-full object-cover" />
                       ) : (
@@ -901,10 +903,10 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
                     </div>
                     <div className="flex min-w-0 flex-1 flex-col justify-between">
                       <div>
-                        <div className="flex items-center justify-between gap-1.5">
-                          <div className="flex items-center gap-1.5 min-w-0">
+                        <div className="flex items-start justify-between gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1 min-w-0">
                             {statusBadge(sub.status)}
-                            <Badge variant="outline" className="text-[10px]">
+                            <Badge variant="outline" className="max-w-[120px] truncate text-[10px]">
                               {sub.selection_mode === "smart" ? "智能模式" : sub.rule_set_name || "规则组"}
                             </Badge>
                           </div>
@@ -939,16 +941,16 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
                         <div className="flex items-center justify-between text-[11px] text-muted-foreground">
                           <span>缺口 {sub.missing_units} · 等待 {sub.waiting_units}</span>
                           <div className="flex items-center gap-1" onClick={e => e.stopPropagation()}>
-                            <Button variant="ghost" size="icon-sm" className="h-6 w-6" onClick={() => void togglePause(sub)}>
-                              {sub.status === "paused" ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+                            <Button variant="ghost" size="icon-sm" className="h-7.5 w-7.5 sm:h-6 sm:w-6" onClick={() => void togglePause(sub)}>
+                              {sub.status === "paused" ? <Play className="h-3.5 w-3.5 sm:h-3 sm:w-3" /> : <Pause className="h-3.5 w-3.5 sm:h-3 sm:w-3" />}
                             </Button>
                             <Button
                               variant="ghost"
                               size="icon-sm"
-                              className="h-6 w-6 text-rose-500 hover:text-rose-600"
+                              className="h-7.5 w-7.5 sm:h-6 sm:w-6 text-rose-500 hover:text-rose-600"
                               onClick={() => void handleDeleteSub(sub.id)}
                             >
-                              <Trash2 className="h-3 w-3" />
+                              <Trash2 className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                             </Button>
                           </div>
                         </div>
@@ -1273,7 +1275,7 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
                     return (
                       <div key={w.id} className="rounded border border-border/70 bg-background/80 p-2.5 space-y-1.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span className="font-medium text-foreground">{label}</span>
                             {w.status === "awaiting_subtitles" && <Badge variant="outline" className="text-[10px] border-amber-500/40 text-amber-600">防生肉等字幕</Badge>}
                             {w.status === "waiting" && <Badge variant="outline" className="text-[10px] border-sky-500/40 text-sky-600">智能等待最优源</Badge>}
@@ -1340,7 +1342,7 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
 
             {/* Episode Gap Matrix */}
             <div className="space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
                 <h3 className="font-semibold text-foreground">单集缺口矩阵</h3>
                 <span className="text-[11px] text-muted-foreground">
                   绿=已入库 · 蓝=进行中 · 黄=等待 · 灰=缺集
@@ -1384,8 +1386,8 @@ export default function SubscriptionsPage({ embedded = false }: { embedded?: boo
                 <div className="space-y-2">
                   {activities.map(act => (
                     <div key={act.id} className="rounded-md border border-border/70 bg-card/50 p-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <Badge variant="outline" className="text-[10px]">{act.event_type}</Badge>
                           {act.repeat_count > 1 && (
                             <Badge variant="default" className="text-[10px]">×{act.repeat_count}（24h 折叠）</Badge>

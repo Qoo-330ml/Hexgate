@@ -586,7 +586,7 @@ export default function PTManagementPanel({ refreshKey = 0, onSelectSitePreset, 
                     onChange={e => setCcPassword(e.target.value)}
                   />
                 </div>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <div className="space-y-1">
                     <Label className="text-xs">定时同步间隔（分钟）</Label>
                     <Input
@@ -704,36 +704,36 @@ export default function PTManagementPanel({ refreshKey = 0, onSelectSitePreset, 
                 </div>
               )}
 
-              <div className="flex items-center justify-between rounded-md border border-border/70 p-2.5">
-                <label className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 p-2.5">
+                <label className="flex min-w-0 flex-1 items-center gap-2">
                   <Switch checked={extAutoCreate} onCheckedChange={setExtAutoCreate} />
                   <span>允许扩展推送命中内置 PT 站时自动创建源实例</span>
                 </label>
-                <Button type="button" size="sm" variant="outline" className="h-7 text-xs" disabled={savingSync} onClick={() => void saveSyncSettings()}>
+                <Button type="button" size="sm" variant="outline" className="h-7 shrink-0 text-xs" disabled={savingSync} onClick={() => void saveSyncSettings()}>
                   保存开关
                 </Button>
               </div>
 
               <div className="space-y-1.5 rounded-md border border-border/70 bg-muted/20 p-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium text-foreground">扩展推送接口示例（已开启 CORS 支持扩展直连）</span>
                   <Button
                     type="button"
                     size="sm"
                     variant="ghost"
-                    className="h-6 px-2 text-[11px]"
+                    className="h-6 shrink-0 px-2 text-[11px]"
                     onClick={() => void copyText("curl", pushCurlExample)}
                   >
                     {copiedKey === "curl" ? <Check className="mr-1 h-3 w-3" /> : <Copy className="mr-1 h-3 w-3" />}
                     复制示例
                   </Button>
                 </div>
-                <p className="text-[11px] text-muted-foreground">
-                  探活：<code className="rounded bg-muted px-1">GET {origin}/api/pt/extension/ping</code> · 支持站列表：
-                  <code className="rounded bg-muted px-1">GET {origin}/api/pt/extension/sites</code> · 推送：
-                  <code className="rounded bg-muted px-1">POST {origin}/api/pt/extension/cookies</code>
+                <p className="break-words text-[11px] text-muted-foreground">
+                  探活：<code className="break-all rounded bg-muted px-1">GET {origin}/api/pt/extension/ping</code> · 支持站列表：
+                  <code className="break-all rounded bg-muted px-1">GET {origin}/api/pt/extension/sites</code> · 推送：
+                  <code className="break-all rounded bg-muted px-1">POST {origin}/api/pt/extension/cookies</code>
                 </p>
-                <pre className="overflow-x-auto rounded bg-background/80 p-2 font-mono text-[11px] text-foreground">
+                <pre className="max-w-full overflow-x-auto rounded bg-background/80 p-2 font-mono text-[11px] text-foreground">
                   {pushCurlExample}
                 </pre>
               </div>

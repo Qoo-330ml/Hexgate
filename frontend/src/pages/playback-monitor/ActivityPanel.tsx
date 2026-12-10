@@ -117,10 +117,10 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
 
   return (
     <div className="space-y-5">
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
         <StatCard icon={Users} label="独立用户" value={new Set(playbackSessions.map(item => item.emby_user_id).filter(Boolean)).size} variant="teal" />
         <StatCard icon={Activity} label="历史记录" value={playbackSessions.length} variant="success" />
-        <button type="button" className="text-left" onClick={() => setShowSuspectedSharedRows(prev => !prev)}>
+        <button type="button" className="col-span-2 text-left sm:col-span-1" onClick={() => setShowSuspectedSharedRows(prev => !prev)}>
           <StatCard icon={Shield} label="疑似共享账号" value={suspectedSharedRows.length} hint={showSuspectedSharedRows ? "点击收起" : "点击查看"} variant="warning" />
         </button>
       </div>
@@ -144,87 +144,139 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
       )}
       <Card className={playbackPanelClass}>
         <CardHeader>
-          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-            <div>
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
               <h3 className="text-base font-semibold">历史记录明细</h3>
               <p className="mt-1 text-xs text-muted-foreground">按播放历史查看用户、媒体、客户端和网络来源。</p>
             </div>
-            <Button variant="outline" size="sm" onClick={loadPlaybackSessions}><Search className="h-4 w-4" />筛选</Button>
+            <Button variant="outline" size="sm" className="shrink-0" onClick={loadPlaybackSessions}><Search className="h-4 w-4" />筛选</Button>
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid gap-3 md:grid-cols-5">
+          <div className="grid grid-cols-2 gap-2.5 sm:gap-3 md:grid-cols-5">
             <Input value={historyFilters.user} onChange={e => setHistoryFilters(prev => ({ ...prev, user: e.target.value }))} placeholder="筛选用户" />
             <Input value={historyFilters.media} onChange={e => setHistoryFilters(prev => ({ ...prev, media: e.target.value }))} placeholder="搜索影片/剧集" />
             <Input value={historyFilters.client} onChange={e => setHistoryFilters(prev => ({ ...prev, client: e.target.value }))} placeholder="客户端" />
             <Input value={historyFilters.ip} onChange={e => setHistoryFilters(prev => ({ ...prev, ip: e.target.value }))} placeholder="IP / 网段" />
-            <Input type="date" value={historyFilters.from} onChange={e => setHistoryFilters(prev => ({ ...prev, from: e.target.value }))} />
+            <Input type="date" className="col-span-2 md:col-span-1" value={historyFilters.from} onChange={e => setHistoryFilters(prev => ({ ...prev, from: e.target.value }))} />
           </div>
           {playbackSessions.length === 0 ? <EmptyState icon={History} text="暂无播放历史" /> : (
-            <div className="overflow-x-auto rounded-lg border border-border/60">
-              <div className="min-w-[940px]">
-                <div className="grid grid-cols-[minmax(10.5rem,1.1fr)_minmax(13rem,1.25fr)_minmax(10.5rem,1fr)_minmax(8.5rem,.85fr)_minmax(8.5rem,.85fr)_minmax(7.5rem,.75fr)] gap-3 bg-muted/45 px-3 py-2 text-xs font-medium text-muted-foreground">
-                  <div>用户</div>
-                  <div>媒体</div>
-                  <div>进度</div>
-                  <div>设备</div>
-                  <div>IP</div>
-                  <div>会话状态</div>
-                </div>
-              {playbackSessions.map(record => {
-                const user = embyUsersByID.get(record.emby_user_id)
-                const userName = user
-                  ? userDisplayName(user)
-                  : record.emby_user_name && record.emby_user_name !== record.emby_user_id
-                    ? record.emby_user_name
-                    : "未知用户"
-                const suspected = suspectedSharedUserIDs.has(record.emby_user_id)
-                const progress = Math.min(100, Math.max(0, Math.round(record.last_progress_percent || 0)))
-                const ended = Boolean(record.ended_at)
-                return (
-                  <div key={record.id} className="grid grid-cols-[minmax(10.5rem,1.1fr)_minmax(13rem,1.25fr)_minmax(10.5rem,1fr)_minmax(8.5rem,.85fr)_minmax(8.5rem,.85fr)_minmax(7.5rem,.75fr)] items-center gap-3 border-t border-border/60 px-3 py-3 transition-colors hover:bg-background/55">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <PlaybackUserAvatar userName={userName} avatarURL={user?.avatar_url} />
-                      <div className="min-w-0">
+            <>
+              {/* 移动端播放历史卡片视图 */}
+              <div className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border/60 md:hidden">
+                {playbackSessions.map(record => {
+                  const user = embyUsersByID.get(record.emby_user_id)
+                  const userName = user
+                    ? userDisplayName(user)
+                    : record.emby_user_name && record.emby_user_name !== record.emby_user_id
+                      ? record.emby_user_name
+                      : "未知用户"
+                  const suspected = suspectedSharedUserIDs.has(record.emby_user_id)
+                  const progress = Math.min(100, Math.max(0, Math.round(record.last_progress_percent || 0)))
+                  const ended = Boolean(record.ended_at)
+                  return (
+                    <div key={record.id} className="space-y-2 p-3 text-xs">
+                      <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-2">
-                          <span className="truncate text-sm font-medium text-foreground" title={userName}>{userName}</span>
-                          {suspected && <Badge variant="warning" className="shrink-0">疑似共享</Badge>}
+                          <PlaybackUserAvatar userName={userName} avatarURL={user?.avatar_url} />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="truncate text-[13px] font-medium text-foreground">{userName}</span>
+                              {suspected && <Badge variant="warning" className="shrink-0">疑似共享</Badge>}
+                            </div>
+                            <div className="text-[11px] text-muted-foreground">{toLocalDateTime(record.started_at)}</div>
+                          </div>
                         </div>
-                        <div className="mt-1 truncate text-xs text-muted-foreground">开始于 {toLocalDateTime(record.started_at)}</div>
+                        <Badge variant={ended ? "outline" : "success"} className="shrink-0">
+                          {ended ? "已结束" : "记录中"}
+                        </Badge>
                       </div>
-                    </div>
-                    <div className="min-w-0">
-                      <div className="truncate text-sm font-medium text-foreground" title={record.media}>{record.media || "-"}</div>
-                    </div>
-                    <div className="min-w-0">
+                      <div className="line-clamp-2 text-[13px] font-medium text-foreground">{record.media || "-"}</div>
                       <div className="flex items-center gap-2">
                         <div className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted">
                           <div className="h-full rounded-full bg-primary transition-[width]" style={{ width: `${progress}%` }} />
                         </div>
-                        <span className="w-9 text-right text-xs font-medium text-muted-foreground">{progress}%</span>
+                        <span className="shrink-0 text-[11px] font-medium text-muted-foreground tabular-nums">
+                          {progress}% · {durationLabel(record.duration_seconds)}
+                        </span>
                       </div>
-                      <div className="mt-1 text-xs text-muted-foreground">播放时长 {durationLabel(record.duration_seconds)}</div>
-                    </div>
-                    <div className="min-w-0">
-                      <div className="truncate text-sm text-foreground" title={record.device || record.client}>{record.device || "未知设备"}</div>
-                      <div className="mt-1 truncate text-xs text-muted-foreground" title={record.client}>{record.client || "未知客户端"}</div>
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 text-sm text-foreground">
-                        <span className={`h-2 w-2 rounded-full ${record.network ? "bg-success" : "bg-muted-foreground/50"}`} />
-                        <span className="truncate" title={record.network || record.ip}>{record.network || record.ip || "未知网络"}</span>
+                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+                        <span className="truncate">{record.device || "未知设备"} · {record.client || "未知客户端"}</span>
+                        <span className="truncate font-mono">
+                          {record.network || record.ip || "未知网络"}{record.location ? ` · ${record.location}` : ""}
+                        </span>
                       </div>
-                      <div className="mt-1 truncate text-xs text-muted-foreground" title={record.location}>{record.location || "未知归属地"}</div>
                     </div>
-                    <div className="min-w-0">
-                      <Badge variant={ended ? "outline" : "success"}>{ended ? "已结束" : "记录中"}</Badge>
-                      <div className="mt-1 truncate text-xs text-muted-foreground">{toLocalDateTime(record.ended_at || record.started_at)}</div>
-                    </div>
-                  </div>
-                )
-              })}
+                  )
+                })}
               </div>
-            </div>
+
+              {/* 桌面端播放历史表格 */}
+              <div className="hidden overflow-x-auto rounded-lg border border-border/60 md:block">
+                <div className="min-w-[940px]">
+                  <div className="grid grid-cols-[minmax(10.5rem,1.1fr)_minmax(13rem,1.25fr)_minmax(10.5rem,1fr)_minmax(8.5rem,.85fr)_minmax(8.5rem,.85fr)_minmax(7.5rem,.75fr)] gap-3 bg-muted/45 px-3 py-2 text-xs font-medium text-muted-foreground">
+                    <div>用户</div>
+                    <div>媒体</div>
+                    <div>进度</div>
+                    <div>设备</div>
+                    <div>IP</div>
+                    <div>会话状态</div>
+                  </div>
+                {playbackSessions.map(record => {
+                  const user = embyUsersByID.get(record.emby_user_id)
+                  const userName = user
+                    ? userDisplayName(user)
+                    : record.emby_user_name && record.emby_user_name !== record.emby_user_id
+                      ? record.emby_user_name
+                      : "未知用户"
+                  const suspected = suspectedSharedUserIDs.has(record.emby_user_id)
+                  const progress = Math.min(100, Math.max(0, Math.round(record.last_progress_percent || 0)))
+                  const ended = Boolean(record.ended_at)
+                  return (
+                    <div key={record.id} className="grid grid-cols-[minmax(10.5rem,1.1fr)_minmax(13rem,1.25fr)_minmax(10.5rem,1fr)_minmax(8.5rem,.85fr)_minmax(8.5rem,.85fr)_minmax(7.5rem,.75fr)] items-center gap-3 border-t border-border/60 px-3 py-3 transition-colors hover:bg-background/55">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <PlaybackUserAvatar userName={userName} avatarURL={user?.avatar_url} />
+                        <div className="min-w-0">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span className="truncate text-sm font-medium text-foreground" title={userName}>{userName}</span>
+                            {suspected && <Badge variant="warning" className="shrink-0">疑似共享</Badge>}
+                          </div>
+                          <div className="mt-1 truncate text-xs text-muted-foreground">开始于 {toLocalDateTime(record.started_at)}</div>
+                        </div>
+                      </div>
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-medium text-foreground" title={record.media}>{record.media || "-"}</div>
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <div className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted">
+                            <div className="h-full rounded-full bg-primary transition-[width]" style={{ width: `${progress}%` }} />
+                          </div>
+                          <span className="w-9 text-right text-xs font-medium text-muted-foreground">{progress}%</span>
+                        </div>
+                        <div className="mt-1 text-xs text-muted-foreground">播放时长 {durationLabel(record.duration_seconds)}</div>
+                      </div>
+                      <div className="min-w-0">
+                        <div className="truncate text-sm text-foreground" title={record.device || record.client}>{record.device || "未知设备"}</div>
+                        <div className="mt-1 truncate text-xs text-muted-foreground" title={record.client}>{record.client || "未知客户端"}</div>
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-sm text-foreground">
+                          <span className={`h-2 w-2 rounded-full ${record.network ? "bg-success" : "bg-muted-foreground/50"}`} />
+                          <span className="truncate" title={record.network || record.ip}>{record.network || record.ip || "未知网络"}</span>
+                        </div>
+                        <div className="mt-1 truncate text-xs text-muted-foreground" title={record.location}>{record.location || "未知归属地"}</div>
+                      </div>
+                      <div className="min-w-0">
+                        <Badge variant={ended ? "outline" : "success"}>{ended ? "已结束" : "记录中"}</Badge>
+                        <div className="mt-1 truncate text-xs text-muted-foreground">{toLocalDateTime(record.ended_at || record.started_at)}</div>
+                      </div>
+                    </div>
+                  )
+                })}
+                </div>
+              </div>
+            </>
           )}
         </CardContent>
       </Card>

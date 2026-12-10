@@ -18,14 +18,14 @@ export default function EmbyHub() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="text-[24px] font-bold tracking-[-0.03em] text-foreground">Emby 媒体</h1>
-          <p className="mt-1 text-[13px] text-muted-foreground">
+      <div className="flex flex-wrap items-end justify-between gap-3 sm:gap-4">
+        <div className="min-w-0">
+          <h1 className="text-[22px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">Emby 媒体</h1>
+          <p className="mt-0.5 sm:mt-1 text-[12.5px] sm:text-[13px] text-muted-foreground">
             统一查看实时播放活跃、Emby 用户与用户组生命周期
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex w-full sm:w-auto flex-wrap items-center gap-2">
           <SegmentedControl<EmbyTab>
             value={tab}
             onChange={setTab}

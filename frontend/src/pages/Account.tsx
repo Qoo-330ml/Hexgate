@@ -341,7 +341,7 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
                 统一管理 115 主驱/号池（Cookie / Open OAuth）与通用云存储（WebDAV / OpenList）
               </p>
             </div>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2 sm:gap-3">
               <AutoSaveStatus status={autoSaveStatus} />
               <span className="rounded-full bg-secondary px-3 py-1 font-mono text-[11.5px] text-muted-foreground tabular-nums">
                 115 主号 {mainCount} · 小号 {guestCount} · 网盘插件 {pluginCount}

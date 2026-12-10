@@ -263,12 +263,12 @@ export default function AccountAndAboutPanel() {
       <section className="space-y-2.5">
         <div className="px-2 text-xs font-semibold text-muted-foreground">关于 Hexgate</div>
         <div className="hg-inset-group divide-y divide-border">
-          <div className="flex flex-wrap items-center justify-between gap-4 p-4">
-            <div className="flex items-center gap-3.5">
-              <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-[#007aff] to-[#5856d6] text-white shadow-[0_4px_14px_rgba(0,122,255,0.28)]">
+          <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4 p-4">
+            <div className="flex min-w-0 items-center gap-3.5">
+              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-[#007aff] to-[#5856d6] text-white shadow-[0_4px_14px_rgba(0,122,255,0.28)]">
                 <HexgateLogo className="h-6 w-6 text-white" />
               </span>
-              <div>
+              <div className="min-w-0">
                 <div className="text-[15px] font-semibold tracking-[-0.015em] text-foreground">Hexgate</div>
                 <div className="text-xs text-muted-foreground">多网盘存储 · Emby 302 直连与自动化媒体控制中心</div>
               </div>
@@ -280,7 +280,7 @@ export default function AccountAndAboutPanel() {
 
           <div className="max-h-80 divide-y divide-border overflow-y-auto">
             {visibleVersionHistory.map((item, index) => (
-              <div key={item.version} className="grid gap-2 px-4 py-3.5 sm:grid-cols-[136px_minmax(0,1fr)]">
+              <div key={item.version} className="grid grid-cols-1 gap-2 px-4 py-3.5 sm:grid-cols-[136px_minmax(0,1fr)]">
                 <div className="flex items-center gap-2 sm:flex-col sm:items-start sm:gap-1">
                   <div className="flex items-center gap-2">
                     <span className="font-mono text-xs font-semibold text-foreground">v{item.version}</span>

@@ -177,9 +177,9 @@ export default function SettingsCenter() {
   const ActiveIcon = activeCategory.icon
 
   return (
-    <div className="grid gap-5 lg:grid-cols-[240px_minmax(0,1fr)]">
+    <div className="grid grid-cols-1 gap-4 sm:gap-5 lg:grid-cols-[240px_minmax(0,1fr)]">
       {/* Left macOS Sequoia Settings Rail */}
-      <aside className="space-y-3 lg:sticky lg:top-5 lg:self-start">
+      <aside className="min-w-0 space-y-2.5 sm:space-y-3 lg:sticky lg:top-5 lg:self-start">
         <div className="relative">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
           <input
@@ -187,11 +187,11 @@ export default function SettingsCenter() {
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
             placeholder="搜索设置（如 115 / 风控 / TMDB）"
-            className="h-9 w-full rounded-xl border border-border bg-card pl-8.5 pr-3 text-[13px] text-foreground shadow-xs outline-none transition-all placeholder:text-muted-foreground focus:border-primary focus:ring-2 focus:ring-ring"
+            className="h-9.5 sm:h-9 w-full rounded-xl border border-border bg-card pl-8.5 pr-3 text-[13px] text-foreground shadow-xs outline-none transition-all placeholder:text-muted-foreground focus:border-primary focus:ring-2 focus:ring-ring"
           />
         </div>
 
-        <nav className="hg-inset-group flex gap-1 overflow-x-auto p-1.5 lg:flex-col">
+        <nav className="hg-inset-group no-scrollbar flex gap-1 overflow-x-auto p-1.5 [-webkit-overflow-scrolling:touch] lg:flex-col">
           {CATEGORIES.map(cat => {
             const Icon = cat.icon
             const active = !searchQuery.trim() && cat.id === activeId
@@ -268,18 +268,18 @@ export default function SettingsCenter() {
           </div>
         ) : (
           <>
-            <header className="flex items-center gap-3.5 pb-1">
+            <header className="flex items-center gap-3 sm:gap-3.5 pb-1">
               <span
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-white shadow-sm"
+                className="flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-xl text-white shadow-sm"
                 style={{ backgroundColor: activeCategory.color }}
               >
-                <ActiveIcon className="h-5 w-5" />
+                <ActiveIcon className="h-4.5 w-4.5 sm:h-5 sm:w-5" />
               </span>
               <div className="min-w-0">
-                <h1 className="text-[22px] font-bold tracking-[-0.025em] text-foreground">
+                <h1 className="text-[19px] sm:text-[22px] font-bold tracking-[-0.025em] text-foreground">
                   {activeCategory.label}
                 </h1>
-                <p className="mt-0.5 text-[13px] text-muted-foreground">{activeCategory.subtitle}</p>
+                <p className="mt-0.5 text-[12.5px] sm:text-[13px] text-muted-foreground">{activeCategory.subtitle}</p>
               </div>
             </header>
 

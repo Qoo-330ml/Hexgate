@@ -135,7 +135,7 @@ const CookieEntryRow = memo(function CookieEntryRow({ type, entry, index, embyUs
               onChange={event => {
                 if (event.target.value) onAddBinding(activeIndex, event.target.value)
               }}
-              className="h-7 w-[118px] rounded-md border border-input bg-background/45 px-2 text-xs text-foreground"
+              className="h-8 sm:h-7 w-full sm:w-[140px] max-w-full rounded-md border border-input bg-background/45 px-2 text-xs text-foreground"
             >
               <option value="">绑定 Emby 用户</option>
               {availableEmbyUsers.map(user => (

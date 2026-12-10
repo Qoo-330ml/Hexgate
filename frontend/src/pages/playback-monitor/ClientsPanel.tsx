@@ -90,11 +90,11 @@ export default function ClientsPanel({ config, clientCandidates, setClientCandid
       <Card className={playbackPanelClass}>
         <CardHeader>
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-            <div className="flex items-center gap-3">
-              <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-muted text-foreground">
+            <div className="flex items-center gap-3 min-w-0">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
                 <Smartphone className="h-5 w-5" />
               </span>
-              <div>
+              <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-base font-semibold">客户端管控</h3>
                   <Badge variant={config.emby_monitor.client_control.enabled ? "success" : "warning"}>{config.emby_monitor.client_control.enabled ? "已启用" : "未启用"}</Badge>
@@ -140,14 +140,14 @@ export default function ClientsPanel({ config, clientCandidates, setClientCandid
             <Card key={preset.name} className={playbackPanelClass}>
               <CardHeader>
                 <div className="flex items-center justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
                       <h3 className="text-sm font-semibold">{preset.name}</h3>
                       <Badge variant={rule.enabled ? "success" : "outline"}>{rule.enabled ? "已启用" : "未启用"}</Badge>
                     </div>
                     <p className="mt-1 text-xs text-muted-foreground">{preset.description}</p>
                   </div>
-                  <Switch checked={rule.enabled} onCheckedChange={v => {
+                  <Switch className="shrink-0" checked={rule.enabled} onCheckedChange={v => {
                     if (index >= 0) updateClientRules(clientRules.map((item, i) => i === index ? { ...item, enabled: v } : item))
                     else updateClientRules([...clientRules, { name: preset.name, enabled: v, match: [] }])
                   }} />
@@ -180,14 +180,14 @@ export default function ClientsPanel({ config, clientCandidates, setClientCandid
             <Card key={`custom-${rule.name}-${index}`} className={playbackPanelClass}>
               <CardHeader>
                 <div className="flex items-center justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
                       <h3 className="text-sm font-semibold">{rule.name || "自定义"}</h3>
                       <Badge variant={rule.enabled ? "success" : "outline"}>{rule.enabled ? "已启用" : "未启用"}</Badge>
                     </div>
                     <p className="mt-1 text-xs text-muted-foreground">自定义客户端风控规则组</p>
                   </div>
-                  <Switch checked={rule.enabled} onCheckedChange={v => {
+                  <Switch className="shrink-0" checked={rule.enabled} onCheckedChange={v => {
                     updateClientRules(clientRules.map((item, i) => i === index ? { ...item, enabled: v } : item))
                   }} />
                 </div>
@@ -227,21 +227,25 @@ export default function ClientsPanel({ config, clientCandidates, setClientCandid
           {clientCandidates.length === 0 ? <EmptyState icon={Smartphone} text="暂无新的客户端候选词" /> : (
             <div className="space-y-2">
               {clientCandidates.map(candidate => (
-                <div key={candidate.id} className="grid gap-3 rounded-lg border border-border/60 bg-background/35 p-3 xl:grid-cols-[1fr_130px_130px_auto] xl:items-center">
+                <div key={candidate.id} className="grid gap-2.5 rounded-lg border border-border/60 bg-background/35 p-3 xl:grid-cols-[1fr_auto] xl:items-center">
                   <div className="min-w-0">
                     <div className="truncate font-medium">{clientLabel(candidate.client, candidate.device)}</div>
                     <div className="mt-1 text-xs text-muted-foreground">出现 {candidate.count} 次 · {candidate.user_count} 个用户 · 最近 {toLocalDateTime(candidate.last_seen)}</div>
                     {candidate.recent_media && <div className="mt-1 truncate text-xs text-muted-foreground">最近媒体：{candidate.recent_media}</div>}
                   </div>
-                  <Select onValueChange={value => addKeywordToGroup(value, candidateKeyword(candidate))}>
-                    <SelectTrigger><SelectValue placeholder="加入分组" /></SelectTrigger>
-                    <SelectContent>
-                      {clientPresets.map(preset => <SelectItem key={preset.name} value={preset.name}>{preset.name}</SelectItem>)}
-                      <SelectItem value="自定义">自定义</SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <Button size="sm" variant="outline" onClick={() => addKeywordToGroup("自定义", candidateKeyword(candidate))}>加入自定义</Button>
-                  <Button size="sm" variant="ghost" onClick={() => ignoreCandidate(candidate)}>忽略</Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="min-w-[130px] flex-1 sm:flex-initial">
+                      <Select onValueChange={value => addKeywordToGroup(value, candidateKeyword(candidate))}>
+                        <SelectTrigger><SelectValue placeholder="加入分组" /></SelectTrigger>
+                        <SelectContent>
+                          {clientPresets.map(preset => <SelectItem key={preset.name} value={preset.name}>{preset.name}</SelectItem>)}
+                          <SelectItem value="自定义">自定义</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <Button size="sm" variant="outline" onClick={() => addKeywordToGroup("自定义", candidateKeyword(candidate))}>加入自定义</Button>
+                    <Button size="sm" variant="ghost" onClick={() => ignoreCandidate(candidate)}>忽略</Button>
+                  </div>
                 </div>
               ))}
             </div>

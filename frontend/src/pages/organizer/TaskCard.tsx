@@ -72,13 +72,13 @@ const TaskCard = memo(function TaskCard({
 }: TaskCardProps) {
   return (
 <Card className="bg-card">
-      <CardHeader className="flex flex-row items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <CardTitle className="text-base">{task.name || `整理任务 #${index + 1}`}</CardTitle>
+      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 sm:gap-3">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 sm:gap-3">
+          <CardTitle className="truncate text-base">{task.name || `整理任务 #${index + 1}`}</CardTitle>
           <EditableName value={task.name} onSave={(name) => onUpdateTask(index, "name", name)} />
-          <label className="flex items-center gap-1.5 text-xs cursor-pointer"><Switch checked={task.enabled} onCheckedChange={v => onUpdateTask(index, "enabled", v)} />启用</label>
+          <label className="flex items-center gap-1.5 whitespace-nowrap text-xs cursor-pointer"><Switch checked={task.enabled} onCheckedChange={v => onUpdateTask(index, "enabled", v)} />启用</label>
         </div>
-        <div className="flex gap-2">
+        <div className="flex shrink-0 gap-2">
           {running && runningIndex === index ? (
             <Button size="icon-sm" variant="outline" onClick={onCancelTask} title="停止任务" className="bg-card hover:bg-[var(--color-surface-hover)]">
               <Square className="h-4 w-4 text-destructive" />
@@ -105,13 +105,13 @@ const TaskCard = memo(function TaskCard({
             />
           </div>
           {task.task_type !== "local" && (
-            <div className="flex items-center gap-2">
+            <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto">
               <span className="text-xs text-muted-foreground whitespace-nowrap">云存储源</span>
               <Select
                 value={task.driver_name?.trim() ? task.driver_name : "__default__"}
                 onValueChange={v => onUpdateTask(index, "driver_name", v === "__default__" ? "" : v)}
               >
-                <SelectTrigger className="h-7 text-xs w-[210px]">
+                <SelectTrigger className="h-8 sm:h-7 text-xs flex-1 sm:w-[210px] sm:flex-initial">
                   <SelectValue placeholder="自动（默认存储）" />
                 </SelectTrigger>
                 <SelectContent>
@@ -142,7 +142,7 @@ const TaskCard = memo(function TaskCard({
             </div>
           )}
         </div>
-        <div className="grid gap-4 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           <div className="space-y-2">
             <Label>{task.task_type === "local" ? "本地来源目录" : "来源目录"}</Label>
             {task.task_type === "local" ? (
@@ -190,7 +190,7 @@ const TaskCard = memo(function TaskCard({
             )}
           </div>
         </div>
-        <div className="grid gap-4 lg:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <NamingRuleBuilder
             title="电影命名规则"
             kind="movie"
@@ -239,7 +239,7 @@ const TaskCard = memo(function TaskCard({
             </div>
           )}
           {task.task_type === "cloud" && (
-          <div className="flex w-full min-w-0 flex-none items-center gap-2 sm:w-auto sm:flex-1">
+          <div className="flex w-full min-w-0 flex-none flex-col items-stretch gap-2 sm:w-auto sm:flex-1 sm:flex-row sm:items-center">
             <label className="flex items-center gap-2 text-sm whitespace-nowrap shrink-0">
               <Switch
                 checked={task.auto_generate_strm}

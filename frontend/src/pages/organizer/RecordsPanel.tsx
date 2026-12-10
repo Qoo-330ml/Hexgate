@@ -70,19 +70,112 @@ const RecordsPanel = memo(function RecordsPanel({ records, recordsLoading, onRef
 
   return (
     <Card className="bg-card">
-      <CardHeader className="flex flex-row items-center justify-between gap-3">
-        <div>
+      <CardHeader className="flex flex-row items-start justify-between gap-3 sm:items-center">
+        <div className="min-w-0">
           <CardTitle className="text-base">整理记录</CardTitle>
           <p className="text-xs text-muted-foreground">列出自动识别、跳过和失败的结果，可对误识别条目手动重新整理</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <Button size="xs" variant="outline" onClick={() => onRefresh()} disabled={recordsLoading} className="bg-card hover:bg-[var(--color-surface-hover)]">
-            {recordsLoading ? <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="mr-2 h-3.5 w-3.5" />}
+            {recordsLoading ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="mr-1.5 h-3.5 w-3.5" />}
             刷新
           </Button>
         </div>
       </CardHeader>
       <CardContent>
+        {/* 移动端整理记录卡片列表 */}
+        <div className="divide-y divide-border overflow-hidden rounded-xl border border-border md:hidden">
+          {records.length === 0 ? (
+            <div className="p-3">
+              <EmptyState className="border-0 bg-transparent shadow-none" title="暂无整理记录" />
+            </div>
+          ) : visibleRecordRows.map(row => {
+            if (isRecordGroup(row)) {
+              const first = row.records[0]
+              const status = groupStatus(row.records)
+              const latest = row.records.reduce((max, record) => record.updated_at > max ? record.updated_at : max, first.updated_at)
+              const episodes = row.records.map(episodeLabel).filter(Boolean)
+              const expanded = expandedGroups.has(row.key)
+              const groupTitle = first.tmdb_title || normalizeTVGroupName(first.original_name) || lastPathPart(parentPath(first.original_path)) || "未匹配"
+              const targetDir = first.current_path || first.target_path ? parentPath(first.current_path || first.target_path) : ""
+              const sourceDir = parentPath(first.original_path)
+              return (
+                <Fragment key={row.key}>
+                  <div className="space-y-2 bg-muted/25 p-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <Badge variant={status === "success" ? "success" : status === "failed" ? "destructive" : "default"}>
+                          {status}
+                        </Badge>
+                        <span className="text-[11px] text-muted-foreground">{formatRecordTime(latest)}</span>
+                      </div>
+                      <Button size="xs" variant="outline" onClick={() => onReorganize(first, row.records)} className="bg-card">
+                        <RotateCcw className="mr-1 h-3 w-3" />
+                        整部重整
+                      </Button>
+                    </div>
+                    <button type="button" className="flex w-full items-center gap-1.5 text-left font-medium text-foreground" onClick={() => toggleGroup(row.key)}>
+                      {expanded ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+                      <span className="break-words">剧集 · {groupTitle}{first.tmdb_year ? ` (${first.tmdb_year})` : ""}</span>
+                    </button>
+                    <div className="text-[11px] text-muted-foreground">
+                      TMDB {first.tmdb_id || "-"} · 共 {row.records.length} 集{episodes.length > 0 ? ` · ${episodes.slice(0, 6).join("、")}${episodes.length > 6 ? "..." : ""}` : ""}
+                    </div>
+                    <div className="break-all text-[11px] text-muted-foreground">
+                      {targetDir ? `目标：${targetDir}` : `来源：${sourceDir}`}
+                    </div>
+                  </div>
+                  {expanded && row.records.map(record => (
+                    <div key={record.id} className="space-y-1.5 bg-background/60 p-3 pl-5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <Badge variant={record.status === "success" ? "success" : record.status === "failed" ? "destructive" : "default"}>
+                            {record.status}{record.manual_override ? " / 手动" : ""}
+                          </Badge>
+                          <span className="text-[11px] text-muted-foreground">{episodeLabel(record) || formatRecordTime(record.updated_at)}</span>
+                        </div>
+                        <Button size="xs" variant="outline" onClick={() => onReorganize(record)} className="bg-card">
+                          <RotateCcw className="mr-1 h-3 w-3" />
+                          重新整理
+                        </Button>
+                      </div>
+                      <div className="break-all text-[11.5px] font-medium text-foreground">{record.original_name}</div>
+                      <div className="break-all text-[11px] text-muted-foreground">→ {record.target_name || record.current_path || record.target_path || "-"}</div>
+                    </div>
+                  ))}
+                </Fragment>
+              )
+            }
+            const record = row
+            return (
+              <div key={record.id} className="space-y-1.5 p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Badge variant={record.status === "success" ? "success" : record.status === "failed" ? "destructive" : "default"}>
+                      {record.status}{record.manual_override ? " / 手动" : ""}
+                    </Badge>
+                    <span className="text-[11px] text-muted-foreground">{formatRecordTime(record.updated_at)}</span>
+                  </div>
+                  <Button size="xs" variant="outline" onClick={() => onReorganize(record)} className="bg-card">
+                    <RotateCcw className="mr-1 h-3 w-3" />
+                    重新整理
+                  </Button>
+                </div>
+                <div className="font-medium text-foreground">
+                  {record.media_type === "tv" ? "剧集" : "电影"} · {record.tmdb_title || "未匹配"}{record.tmdb_year ? ` (${record.tmdb_year})` : ""}
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  TMDB {record.tmdb_id || "-"}{episodeLabel(record) ? ` · ${episodeLabel(record)}` : ""}
+                </div>
+                <div className="break-all text-[11px] text-muted-foreground">原：{record.original_name}</div>
+                <div className="break-all text-[11px] text-foreground/85">目标：{record.target_name || record.current_path || record.target_path || "-"}</div>
+              </div>
+            )
+          })}
+        </div>
+
+        {/* 桌面端整理记录表格 */}
+        <div className="hidden md:block">
         <TableWrap className="overflow-x-auto">
           <Table className="min-w-[980px]">
             <TableHead>
@@ -223,6 +316,7 @@ const RecordsPanel = memo(function RecordsPanel({ records, recordsLoading, onRef
             </tbody>
           </Table>
         </TableWrap>
+        </div>
         <Pagination
           page={page}
           totalPages={Math.ceil(recordRows.length / pageSize)}

@@ -267,17 +267,17 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
       {/* Disk */}
       <div className="flex flex-col justify-between gap-2.5 p-4.5 transition-colors hover:bg-[var(--color-surface-hover)]">
         <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span className="flex items-center gap-1.5 font-medium"><HardDrive className="h-3.5 w-3.5" />存储空间</span>
+          <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium"><HardDrive className="h-3.5 w-3.5" />存储空间</span>
           {diskPaths.length > 1 ? (
             <button
               type="button"
               onClick={() => setPickingDisk(v => !v)}
-              className="truncate rounded-full border border-border bg-secondary/70 px-2 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+              className="min-w-0 max-w-[60%] truncate rounded-full border border-border bg-secondary/70 px-2 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
             >
               {pickingDisk ? "完成" : (systemStats?.disk.mount_point || "切换")}
             </button>
           ) : (
-            <span className="truncate font-mono text-[10.5px]">{systemStats?.disk.mount_point || "-"}</span>
+            <span className="min-w-0 max-w-[60%] truncate font-mono text-[10.5px]">{systemStats?.disk.mount_point || "-"}</span>
           )}
         </div>
         {systemLoading ? (
@@ -325,11 +325,11 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
       {/* Network */}
       <div className="flex flex-col justify-between gap-2 p-4.5 transition-colors hover:bg-[var(--color-surface-hover)]">
         <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span className="flex items-center gap-1.5 font-medium"><Network className="h-3.5 w-3.5" />网络吞吐</span>
+          <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium"><Network className="h-3.5 w-3.5" />网络吞吐</span>
           <button
             type="button"
             onClick={() => setPickingNet(v => !v)}
-            className="truncate rounded-full border border-border bg-secondary/70 px-2 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+            className="min-w-0 max-w-[60%] truncate rounded-full border border-border bg-secondary/70 px-2 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
             title={selectedNetLabel}
           >
             {pickingNet ? "完成" : selectedNetLabel}
@@ -338,7 +338,7 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
         {systemLoading ? (
           <Skeleton className="h-8 w-full" />
         ) : pickingNet ? (
-          <div className="grid max-h-14 grid-cols-2 gap-1 overflow-y-auto">
+          <div className="grid max-h-24 grid-cols-1 gap-1 overflow-y-auto sm:grid-cols-2">
             {interfaceOptions.map(item => (
               <button
                 key={item.name}

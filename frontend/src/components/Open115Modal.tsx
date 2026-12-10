@@ -153,9 +153,9 @@ export default function Open115Modal({ open, onClose, onTokenReady }: Open115Mod
   const currentStatus = statusConfig[status]
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center">
+    <div className="fixed inset-0 z-[1030] flex items-center justify-center">
       <div data-ui-slot="dialog-overlay" className="absolute inset-0 bg-slate-950/42" onClick={onClose} />
-      <div data-ui-slot="dialog" className={`relative mx-4 w-full max-w-md overflow-hidden ${uiStyles.glassPanel} shadow-xl`}>
+      <div data-ui-slot="dialog" className={`relative mx-3 w-full max-w-md max-h-[90dvh] overflow-y-auto ${uiStyles.glassPanel} shadow-xl`}>
         <div className="flex items-center justify-between p-4 border-b">
           <h3 className="text-base font-semibold">115 开放平台扫码登录</h3>
           <Button
@@ -168,7 +168,7 @@ export default function Open115Modal({ open, onClose, onTokenReady }: Open115Mod
           </Button>
         </div>
 
-        <div className="p-6 space-y-5">
+        <div className="p-4 sm:p-6 space-y-4 sm:space-y-5">
           <div className="text-center">
             <Badge className={currentStatus.className}>
               {currentStatus.text}
@@ -180,10 +180,10 @@ export default function Open115Modal({ open, onClose, onTokenReady }: Open115Mod
               <img
                 src={qrcodeUrl}
                 alt="QR Code"
-                className="w-[240px] h-[240px] rounded-xl shadow-md bg-muted/50"
+                className="w-[min(240px,100%)] aspect-square h-auto rounded-xl shadow-md bg-muted/50"
               />
             ) : (
-              <div className="w-[240px] h-[240px] rounded-xl bg-muted animate-pulse flex items-center justify-center">
+              <div className="w-[min(240px,100%)] aspect-square rounded-xl bg-muted animate-pulse flex items-center justify-center">
                 <span className="text-muted-foreground text-sm">加载中...</span>
               </div>
             )}

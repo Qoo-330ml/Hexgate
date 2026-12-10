@@ -160,11 +160,11 @@ export default function CandidatesPanel({ onDispatched }: Props) {
             {candidates.map(c => (
               <div key={c.id} className="rounded-lg border border-border/80 bg-card/50 p-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     <Badge variant="outline">{c.provider || c.source_kind}</Badge>
                     <Badge variant="default">{c.source_kind}</Badge>
                     {c.tmdb_id ? <Badge variant="teal">TMDB #{c.tmdb_id}</Badge> : null}
-                    <span className="text-[11px] text-muted-foreground">源：{c.source_instance_id || "-"}</span>
+                    <span className="break-all text-[11px] text-muted-foreground">源：{c.source_instance_id || "-"}</span>
                   </div>
                   <span className="text-[11px] text-muted-foreground">
                     {new Date(c.last_seen_at).toLocaleString()}

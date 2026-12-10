@@ -451,10 +451,10 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
             })}
           </div>
 
-          {/* Filter & Table */}
+          {/* Filter & Table / Mobile Cards */}
           <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-card">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-3">
-              <div className="relative w-full max-w-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-3.5 sm:px-4 py-3">
+              <div className="relative w-full sm:max-w-xs">
                 <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
                 <Input
                   value={searchQuery}
@@ -473,85 +473,156 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
             ) : users.length === 0 ? (
               <EmptyState title="未找到匹配的 Emby 用户" className="border-0" />
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-border/70 bg-secondary/40 text-[11px] text-muted-foreground">
-                      <th className="px-4 py-2 font-medium">用户</th>
-                      <th className="px-3 py-2 font-medium">到期时间</th>
-                      <th className="px-3 py-2 font-medium">IP 阈值</th>
-                      <th className="px-3 py-2 font-medium">状态</th>
-                      <th className="px-4 py-2 text-right font-medium">操作</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border">
-                    {users.map(user => (
-                      <tr
-                        key={user.emby_user_id}
-                        className="cursor-pointer transition-colors hover:bg-[var(--color-surface-hover)]"
-                        onClick={() => openUserDetail(user)}
-                      >
-                        <td className="px-4 py-2.5">
-                          <div className="flex items-center gap-2.5">
-                            <UserAvatar user={user} />
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
-                                <span className="truncate">{displayName(user)}</span>
-                                {!isCurrentEmbyUser(user) && <Badge variant="outline">历史记录</Badge>}
-                                {user.groups?.map(g => (
-                                  <Badge key={g} variant="default">{g}</Badge>
-                                ))}
-                              </div>
-                              <div className="font-mono text-[10.5px] text-muted-foreground">{user.emby_user_id}</div>
+              <>
+                {/* 移动端用户卡片列表 */}
+                <div className="divide-y divide-border md:hidden">
+                  {users.map(user => (
+                    <div
+                      key={user.emby_user_id}
+                      className="space-y-2 px-3.5 py-3 text-xs active:bg-[var(--color-surface-hover)]"
+                      onClick={() => openUserDetail(user)}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <UserAvatar user={user} />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+                              <span className="truncate text-[13.5px]">{displayName(user)}</span>
+                              {user.is_disabled ? (
+                                <Badge variant="destructive">已封号</Badge>
+                              ) : user.is_expired && !user.never_expires ? (
+                                <Badge variant="warning">已到期</Badge>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                                  <span className="h-1.5 w-1.5 rounded-full bg-success" />
+                                  正常
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 truncate font-mono text-[10.5px] text-muted-foreground">
+                              {user.emby_user_id}
                             </div>
                           </div>
-                        </td>
-                        <td className="px-3 py-2.5 font-mono text-xs text-muted-foreground tabular-nums">
-                          {user.never_expires ? "永不过期" : shortDateText(user.expires_at)}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono text-xs text-muted-foreground tabular-nums">
-                          {user.ip_threshold || `默认 ${user.effective_ip_threshold || 2}`}
-                        </td>
-                        <td className="px-3 py-2.5">
-                          {user.is_disabled ? (
-                            <Badge variant="destructive">已封号</Badge>
-                          ) : user.is_expired && !user.never_expires ? (
-                            <Badge variant="warning">已到期</Badge>
-                          ) : (
-                            <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                              <span className="h-1.5 w-1.5 rounded-full bg-success" />
-                              正常
-                            </span>
-                          )}
-                        </td>
-                        <td className="px-4 py-2.5 text-right" onClick={e => e.stopPropagation()}>
-                          <div className="inline-flex items-center gap-1">
-                            <Button
-                              size="icon-sm"
-                              variant={user.is_disabled ? "outline" : "destructive"}
-                              disabled={busy === `status:${user.emby_user_id}` || !isCurrentEmbyUser(user)}
-                              title={user.is_disabled ? "解封" : "封号"}
-                              onClick={() => toggleDisabled(user)}
-                            >
-                              {user.is_disabled ? <Unlock className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
-                            </Button>
-                            <Button
-                              size="icon-sm"
-                              variant="ghost"
-                              className="text-destructive hover:text-destructive"
-                              disabled={busy === `delete:${user.emby_user_id}`}
-                              title="删除 Hexgate 本地记录"
-                              onClick={() => deleteLocalUser(user)}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </Button>
-                          </div>
-                        </td>
+                        </div>
+                        <div className="inline-flex shrink-0 items-center gap-1" onClick={e => e.stopPropagation()}>
+                          <Button
+                            size="icon-sm"
+                            variant={user.is_disabled ? "outline" : "destructive"}
+                            disabled={busy === `status:${user.emby_user_id}` || !isCurrentEmbyUser(user)}
+                            title={user.is_disabled ? "解封" : "封号"}
+                            onClick={() => toggleDisabled(user)}
+                          >
+                            {user.is_disabled ? <Unlock className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
+                          </Button>
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            className="text-destructive hover:text-destructive"
+                            disabled={busy === `delete:${user.emby_user_id}`}
+                            title="删除 Hexgate 本地记录"
+                            onClick={() => deleteLocalUser(user)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
+                      </div>
+                      {(Boolean(user.groups?.length) || !isCurrentEmbyUser(user)) && (
+                        <div className="flex flex-wrap items-center gap-1">
+                          {!isCurrentEmbyUser(user) && <Badge variant="outline">历史记录</Badge>}
+                          {user.groups?.map(g => (
+                            <Badge key={g} variant="default">{g}</Badge>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
+                        <span>到期：{user.never_expires ? "永不过期" : shortDateText(user.expires_at)}</span>
+                        <span>IP 阈值：{user.ip_threshold || `默认 ${user.effective_ip_threshold || 2}`}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* 桌面端用户表格 */}
+                <div className="hidden overflow-x-auto md:block">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-border/70 bg-secondary/40 text-[11px] text-muted-foreground">
+                        <th className="px-4 py-2 font-medium">用户</th>
+                        <th className="whitespace-nowrap px-3 py-2 font-medium">到期时间</th>
+                        <th className="whitespace-nowrap px-3 py-2 font-medium">IP 阈值</th>
+                        <th className="whitespace-nowrap px-3 py-2 font-medium">状态</th>
+                        <th className="whitespace-nowrap px-4 py-2 text-right font-medium">操作</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody className="divide-y divide-border">
+                      {users.map(user => (
+                        <tr
+                          key={user.emby_user_id}
+                          className="cursor-pointer transition-colors hover:bg-[var(--color-surface-hover)]"
+                          onClick={() => openUserDetail(user)}
+                        >
+                          <td className="px-4 py-2.5">
+                            <div className="flex items-center gap-2.5">
+                              <UserAvatar user={user} />
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+                                  <span className="truncate">{displayName(user)}</span>
+                                  {!isCurrentEmbyUser(user) && <Badge variant="outline">历史记录</Badge>}
+                                  {user.groups?.map(g => (
+                                    <Badge key={g} variant="default">{g}</Badge>
+                                  ))}
+                                </div>
+                                <div className="max-w-[220px] truncate font-mono text-[10.5px] text-muted-foreground">{user.emby_user_id}</div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-2.5 font-mono text-xs text-muted-foreground tabular-nums">
+                            {user.never_expires ? "永不过期" : shortDateText(user.expires_at)}
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-2.5 font-mono text-xs text-muted-foreground tabular-nums">
+                            {user.ip_threshold || `默认 ${user.effective_ip_threshold || 2}`}
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-2.5">
+                            {user.is_disabled ? (
+                              <Badge variant="destructive">已封号</Badge>
+                            ) : user.is_expired && !user.never_expires ? (
+                              <Badge variant="warning">已到期</Badge>
+                            ) : (
+                              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                                <span className="h-1.5 w-1.5 rounded-full bg-success" />
+                                正常
+                              </span>
+                            )}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-right" onClick={e => e.stopPropagation()}>
+                            <div className="inline-flex items-center gap-1">
+                              <Button
+                                size="icon-sm"
+                                variant={user.is_disabled ? "outline" : "destructive"}
+                                disabled={busy === `status:${user.emby_user_id}` || !isCurrentEmbyUser(user)}
+                                title={user.is_disabled ? "解封" : "封号"}
+                                onClick={() => toggleDisabled(user)}
+                              >
+                                {user.is_disabled ? <Unlock className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
+                              </Button>
+                              <Button
+                                size="icon-sm"
+                                variant="ghost"
+                                className="text-destructive hover:text-destructive"
+                                disabled={busy === `delete:${user.emby_user_id}`}
+                                title="删除 Hexgate 本地记录"
+                                onClick={() => deleteLocalUser(user)}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </Button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </div>
         </div>
@@ -591,15 +662,16 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
                 const members = allUsers.filter(u => group.members?.includes(u.emby_user_id))
                 const available = allUsers.filter(u => !group.members?.includes(u.emby_user_id))
                 return (
-                  <section key={group.id} className="space-y-3 rounded-2xl border border-border bg-card p-5 shadow-[var(--hg-shadow-card)]">
-                    <div className="flex items-center justify-between border-b border-border pb-3">
-                      <div>
-                        <h2 className="text-sm font-semibold text-foreground">{group.name}</h2>
+                  <section key={group.id} className="space-y-3 rounded-2xl border border-border bg-card p-4 sm:p-5 shadow-[var(--hg-shadow-card)]">
+                    <div className="flex items-center justify-between gap-2 border-b border-border pb-3">
+                      <div className="min-w-0">
+                        <h2 className="truncate text-sm font-semibold text-foreground">{group.name}</h2>
                         <p className="font-mono text-[11px] text-muted-foreground">{members.length} 名成员</p>
                       </div>
                       <Button
                         size="xs"
                         variant="destructive"
+                        className="shrink-0"
                         onClick={() =>
                           groupRequest(`group:${group.id}`, `/api/users/emby/groups/${encodeURIComponent(group.id)}`, { method: "DELETE" }, "用户组已删除")
                         }
@@ -609,22 +681,32 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
                       </Button>
                     </div>
 
-                    <div className="flex flex-wrap gap-1.5">
-                      <Button size="xs" variant="destructive" onClick={() => groupRequest(`group:${group.id}`, `/api/users/emby/groups/${encodeURIComponent(group.id)}/disabled`, { method: "PUT", body: JSON.stringify({ disabled: true }) }, "成员已封号")}>封号</Button>
-                      <Button size="xs" variant="outline" onClick={() => groupRequest(`group:${group.id}`, `/api/users/emby/groups/${encodeURIComponent(group.id)}/disabled`, { method: "PUT", body: JSON.stringify({ disabled: false }) }, "成员已解封")}>解封</Button>
-                      <Input className="h-7 w-24" type="number" value={groupDays[group.id] || ""} onChange={e => setGroupDays(p => ({ ...p, [group.id]: e.target.value }))} placeholder="加天数" />
-                      <Button size="xs" variant="outline" onClick={() => applyGroup(group, "add")}>增加天数</Button>
-                      <Input className="h-7 w-32" type="date" value={groupDates[group.id] || ""} onChange={e => setGroupDates(p => ({ ...p, [group.id]: e.target.value }))} />
-                      <Button size="xs" variant="outline" onClick={() => applyGroup(group, "date")}>设到期</Button>
-                      <Button size="xs" variant="outline" onClick={() => applyGroup(group, "never")}>永不过期</Button>
-                      <Button size="xs" variant="outline" onClick={() => applyGroup(group, "clear")}>清到期</Button>
-                      <Input className="h-7 w-20" type="number" value={groupIPs[group.id] || ""} onChange={e => setGroupIPs(p => ({ ...p, [group.id]: e.target.value }))} placeholder="IP" />
-                      <Button size="xs" variant="outline" onClick={() => applyGroup(group, "ip")}>存 IP</Button>
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap gap-1.5">
+                        <Button size="xs" variant="destructive" onClick={() => groupRequest(`group:${group.id}`, `/api/users/emby/groups/${encodeURIComponent(group.id)}/disabled`, { method: "PUT", body: JSON.stringify({ disabled: true }) }, "成员已封号")}>封号</Button>
+                        <Button size="xs" variant="outline" onClick={() => groupRequest(`group:${group.id}`, `/api/users/emby/groups/${encodeURIComponent(group.id)}/disabled`, { method: "PUT", body: JSON.stringify({ disabled: false }) }, "成员已解封")}>解封</Button>
+                        <Button size="xs" variant="outline" onClick={() => applyGroup(group, "never")}>永不过期</Button>
+                        <Button size="xs" variant="outline" onClick={() => applyGroup(group, "clear")}>清到期</Button>
+                      </div>
+                      <div className="grid gap-2 sm:grid-cols-3">
+                        <div className="flex items-center gap-1.5">
+                          <Input className="h-8 min-w-0 flex-1" type="number" value={groupDays[group.id] || ""} onChange={e => setGroupDays(p => ({ ...p, [group.id]: e.target.value }))} placeholder="加天数" />
+                          <Button size="xs" variant="outline" className="h-8 shrink-0" onClick={() => applyGroup(group, "add")}>增加天数</Button>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <Input className="h-8 min-w-0 flex-1" type="date" value={groupDates[group.id] || ""} onChange={e => setGroupDates(p => ({ ...p, [group.id]: e.target.value }))} />
+                          <Button size="xs" variant="outline" className="h-8 shrink-0" onClick={() => applyGroup(group, "date")}>设到期</Button>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <Input className="h-8 min-w-0 flex-1" type="number" value={groupIPs[group.id] || ""} onChange={e => setGroupIPs(p => ({ ...p, [group.id]: e.target.value }))} placeholder="IP 阈值" />
+                          <Button size="xs" variant="outline" className="h-8 shrink-0" onClick={() => applyGroup(group, "ip")}>存 IP</Button>
+                        </div>
+                      </div>
                     </div>
 
                     <div className="flex gap-2">
                       <Select value={groupMember[group.id] || ""} onValueChange={v => setGroupMember(p => ({ ...p, [group.id]: v }))}>
-                        <SelectTrigger><SelectValue placeholder="选择成员加入..." /></SelectTrigger>
+                        <SelectTrigger className="min-w-0 flex-1"><SelectValue placeholder="选择成员加入..." /></SelectTrigger>
                         <SelectContent>
                           {available.map(u => (
                             <SelectItem key={u.emby_user_id} value={u.emby_user_id}>{displayName(u)}</SelectItem>
@@ -634,6 +716,7 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
                       <Button
                         size="sm"
                         variant="secondary"
+                        className="shrink-0"
                         onClick={() => {
                           const userID = groupMember[group.id]
                           if (userID) {
@@ -686,11 +769,11 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
         onClose={() => setDetailUser(null)}
         title={detailUser ? displayName(detailUser) : "用户详情"}
         description={detailUser?.emby_user_id}
-        width="min(480px, 95vw)"
+        width="480px"
       >
         {detailUser && (
           <div className="space-y-5">
-            <div className="flex items-center justify-between border-b border-border pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
               <div className="flex items-center gap-2">
                 <Button size="xs" variant={detailTab === "overview" ? "default" : "ghost"} onClick={() => setDetailTab("overview")}>
                   概览与设置
@@ -707,7 +790,7 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
             {detailTab === "overview" ? (
               <div className="space-y-5">
                 <div className="divide-y divide-border/70 rounded-xl border border-border bg-card">
-                  <div className="flex items-center justify-between px-3.5 py-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
                     <span className="text-muted-foreground">Emby 启用状态</span>
                     <div className="flex items-center gap-2">
                       <Switch
@@ -718,13 +801,13 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
                       <span className="text-foreground">{detailUser.is_disabled ? "已封禁" : "正常"}</span>
                     </div>
                   </div>
-                  <div className="flex items-center justify-between px-3.5 py-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
                     <span className="text-muted-foreground">到期时间</span>
-                    <span className="font-mono text-foreground">{detailUser.never_expires ? "永不过期" : dateText(detailUser.expires_at)}</span>
+                    <span className="text-right font-mono text-foreground">{detailUser.never_expires ? "永不过期" : dateText(detailUser.expires_at)}</span>
                   </div>
-                  <div className="flex items-center justify-between px-3.5 py-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
                     <span className="text-muted-foreground">IP 阈值</span>
-                    <span className="font-mono text-foreground">{detailUser.ip_threshold || `默认 ${detailUser.effective_ip_threshold || 2}`}</span>
+                    <span className="text-right font-mono text-foreground">{detailUser.ip_threshold || `默认 ${detailUser.effective_ip_threshold || 2}`}</span>
                   </div>
                 </div>
 
@@ -735,12 +818,24 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
                     <Input
                       ref={detailExpiryInput}
                       type="date"
-                      className="w-40"
+                      className="w-full sm:w-40"
                       value={detailExpiry}
                       disabled={detailNeverExpires}
                       onChange={e => setDetailExpiry(e.target.value)}
                     />
-                    <Button size="xs" variant="outline" disabled={detailNeverExpires} onClick={() => detailExpiryInput.current?.showPicker()}>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      className="hidden sm:inline-flex"
+                      disabled={detailNeverExpires}
+                      onClick={() => {
+                        try {
+                          detailExpiryInput.current?.showPicker?.()
+                        } catch {
+                          detailExpiryInput.current?.focus()
+                        }
+                      }}
+                    >
                       <CalendarPlus className="h-3.5 w-3.5" />
                       选日期
                     </Button>
@@ -758,7 +853,7 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
                 {/* IP Threshold Editor */}
                 <div className="space-y-2 rounded-xl border border-border bg-secondary/25 p-4">
                   <Label htmlFor="detail-ip" className="text-xs font-semibold">并发 IP 阈值</Label>
-                  <div className="flex gap-2">
+                  <div className="flex items-center gap-2">
                     <Input
                       id="detail-ip"
                       type="number"
@@ -767,7 +862,7 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
                       onChange={e => setDetailIP(e.target.value)}
                       placeholder={`默认 ${detailUser.effective_ip_threshold || 2}`}
                     />
-                    <Button size="xs" variant="outline" disabled={busy === `detail-ip:${detailUser.emby_user_id}`} onClick={saveDetailIP}>
+                    <Button size="sm" variant="outline" className="shrink-0" disabled={busy === `detail-ip:${detailUser.emby_user_id}`} onClick={saveDetailIP}>
                       保存
                     </Button>
                   </div>
@@ -815,7 +910,7 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
                             {Math.round(rec.last_progress_percent || 0)}%
                           </span>
                         </div>
-                        <div className="text-[11px] text-muted-foreground">
+                        <div className="break-words text-[11px] text-muted-foreground">
                           {buildPlaybackClientInfo([rec.client, rec.device, rec.ip, rec.network, rec.location]) || "无客户端信息"}
                         </div>
                         <div className="font-mono text-[10.5px] text-muted-foreground">

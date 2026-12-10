@@ -724,7 +724,7 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
         <Card>
           <CardContent className="p-4 space-y-4">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="relative flex-1 min-w-[220px] max-w-md">
+              <div className="relative w-full sm:flex-1 sm:min-w-[220px] sm:max-w-md">
                 <Input
                   value={searchInput}
                   onChange={e => setSearchInput(e.target.value)}
@@ -788,54 +788,98 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
                 未找到「{lastSearchedQuery}」相关资源{onlineOnly ? "，可尝试关闭「仅在线」后重试" : ""}
               </div>
             ) : (
-              <div className="overflow-x-auto rounded-md border border-border">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-border bg-muted/40 text-muted-foreground">
-                    <tr>
-                      <th className="px-3 py-2">资源</th>
-                      <th className="px-3 py-2">规格 / 状态</th>
-                      <th className="px-3 py-2">大小</th>
-                      <th className="px-3 py-2 text-right">操作</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border">
-                    {poolItems.map(item => (
-                      <tr key={item.sha1} className="hover:bg-muted/20">
-                        <td className="px-3 py-2.5">
-                          <div className="font-medium text-foreground">{item.tmdb_title || item.file_name}</div>
-                          {item.tmdb_title && item.tmdb_title !== item.file_name && (
-                            <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">{item.file_name}</div>
-                          )}
-                        </td>
-                        <td className="px-3 py-2.5">
-                          <div className="flex flex-wrap items-center gap-1">
-                            {item.season ? (
-                              <Badge variant="default">
-                                S{String(item.season).padStart(2, "0")}E{String(item.episode || 0).padStart(2, "0")}
-                              </Badge>
-                            ) : null}
-                            {item.quality ? <Badge variant="outline">{item.quality}</Badge> : null}
-                            <Badge variant={item.online_holders_count > 0 ? "success" : "default"}>
-                              在线 {item.online_holders_count}
-                            </Badge>
+              <>
+                {/* 移动端搜索结果卡片 */}
+                <div className="space-y-2.5 md:hidden">
+                  {poolItems.map(item => (
+                    <div key={item.sha1} className="space-y-2 rounded-xl border border-border bg-card/70 p-3 text-xs">
+                      <div>
+                        <div className="break-words text-[13.5px] font-medium text-foreground">
+                          {item.tmdb_title || item.file_name}
+                        </div>
+                        {item.tmdb_title && item.tmdb_title !== item.file_name && (
+                          <div className="mt-0.5 break-all font-mono text-[11px] text-muted-foreground">
+                            {item.file_name}
                           </div>
-                        </td>
-                        <td className="px-3 py-2.5 font-mono whitespace-nowrap">{formatBytes(item.file_size)}</td>
-                        <td className="px-3 py-2.5 text-right whitespace-nowrap">
-                          <Button
-                            size="sm"
-                            disabled={receivingSha === item.sha1}
-                            onClick={() => handleReceiveOne(item)}
-                          >
-                            <CloudDownload className="mr-1.5 h-3.5 w-3.5" />
-                            {receivingSha === item.sha1 ? "提交中..." : "秒传到 115"}
-                          </Button>
-                        </td>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {item.season ? (
+                          <Badge variant="default">
+                            S{String(item.season).padStart(2, "0")}E{String(item.episode || 0).padStart(2, "0")}
+                          </Badge>
+                        ) : null}
+                        {item.quality ? <Badge variant="outline">{item.quality}</Badge> : null}
+                        <Badge variant={item.online_holders_count > 0 ? "success" : "default"}>
+                          在线 {item.online_holders_count}
+                        </Badge>
+                        <span className="ml-auto font-mono text-[11px] text-muted-foreground">
+                          {formatBytes(item.file_size)}
+                        </span>
+                      </div>
+                      <Button
+                        size="sm"
+                        className="w-full"
+                        disabled={receivingSha === item.sha1}
+                        onClick={() => handleReceiveOne(item)}
+                      >
+                        <CloudDownload className="mr-1.5 h-3.5 w-3.5" />
+                        {receivingSha === item.sha1 ? "提交中..." : "秒传到 115"}
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+
+                {/* 桌面端搜索结果表格 */}
+                <div className="hidden overflow-x-auto rounded-md border border-border md:block">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-border bg-muted/40 text-muted-foreground">
+                      <tr>
+                        <th className="px-3 py-2">资源</th>
+                        <th className="px-3 py-2">规格 / 状态</th>
+                        <th className="px-3 py-2">大小</th>
+                        <th className="px-3 py-2 text-right">操作</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody className="divide-y divide-border">
+                      {poolItems.map(item => (
+                        <tr key={item.sha1} className="hover:bg-muted/20">
+                          <td className="px-3 py-2.5">
+                            <div className="font-medium text-foreground">{item.tmdb_title || item.file_name}</div>
+                            {item.tmdb_title && item.tmdb_title !== item.file_name && (
+                              <div className="mt-0.5 break-all font-mono text-[11px] text-muted-foreground">{item.file_name}</div>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <div className="flex flex-wrap items-center gap-1">
+                              {item.season ? (
+                                <Badge variant="default">
+                                  S{String(item.season).padStart(2, "0")}E{String(item.episode || 0).padStart(2, "0")}
+                                </Badge>
+                              ) : null}
+                              {item.quality ? <Badge variant="outline">{item.quality}</Badge> : null}
+                              <Badge variant={item.online_holders_count > 0 ? "success" : "default"}>
+                                在线 {item.online_holders_count}
+                              </Badge>
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 font-mono whitespace-nowrap">{formatBytes(item.file_size)}</td>
+                          <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                            <Button
+                              size="sm"
+                              disabled={receivingSha === item.sha1}
+                              onClick={() => handleReceiveOne(item)}
+                            >
+                              <CloudDownload className="mr-1.5 h-3.5 w-3.5" />
+                              {receivingSha === item.sha1 ? "提交中..." : "秒传到 115"}
+                            </Button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </CardContent>
         </Card>
@@ -852,7 +896,7 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
                   仅授权共享的文件参与算签协作，PickCode 始终留在本地。
                 </CardDescription>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {cfg.publish_mode === "dirs" && (
                   <Button size="sm" variant="outline" onClick={openDirPicker}>
                     <FolderOpen className="mr-1.5 h-3.5 w-3.5" />
@@ -981,13 +1025,40 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
                       onChange={e => setSharesFilter(e.target.value)}
                       onKeyDown={e => e.key === "Enter" && void loadShares()}
                       placeholder="按文件名筛选已共享项..."
-                      className="max-w-xs"
+                      className="min-w-0 flex-1 sm:max-w-xs"
                     />
-                    <Button size="sm" variant="outline" onClick={() => void loadShares()} disabled={sharesLoading}>
+                    <Button size="sm" variant="outline" className="shrink-0" onClick={() => void loadShares()} disabled={sharesLoading}>
                       筛选
                     </Button>
                   </div>
-                  <div className="overflow-x-auto rounded-md border border-border">
+                  {/* 移动端已共享文件卡片 */}
+                  <div className="divide-y divide-border overflow-hidden rounded-lg border border-border md:hidden">
+                    {sharesLoading ? (
+                      <div className="px-3 py-6 text-center text-muted-foreground">加载中...</div>
+                    ) : shares.length === 0 ? (
+                      <div className="px-3 py-6 text-center text-muted-foreground">暂无共享文件</div>
+                    ) : (
+                      shares.map(item => (
+                        <div key={item.id} className="space-y-2 p-3 text-xs">
+                          <div className="break-all font-medium text-foreground">{item.file_name}</div>
+                          <div className="break-all font-mono text-[11px] text-muted-foreground">
+                            {item.file_path || item.sha1}
+                          </div>
+                          <div className="flex items-center justify-between gap-2 pt-0.5">
+                            <span className="font-mono text-muted-foreground">{formatBytes(item.file_size)}</span>
+                            <div className="flex items-center gap-2">
+                              <Switch checked={item.enabled} onCheckedChange={v => handleToggleShare(item, v)} />
+                              <Button variant="ghost" size="icon-sm" onClick={() => handleDeleteShare(item)} title="移除共享">
+                                <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                              </Button>
+                            </div>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                  {/* 桌面端已共享文件表格 */}
+                  <div className="hidden overflow-x-auto rounded-md border border-border md:block">
                     <table className="w-full text-left text-xs">
                       <thead className="border-b border-border bg-muted/40 text-muted-foreground">
                         <tr>
@@ -1007,7 +1078,7 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
                             <tr key={item.id} className="hover:bg-muted/20">
                               <td className="px-3 py-2">
                                 <div className="font-medium">{item.file_name}</div>
-                                <div className="font-mono text-[11px] text-muted-foreground">{item.file_path || item.sha1}</div>
+                                <div className="break-all font-mono text-[11px] text-muted-foreground">{item.file_path || item.sha1}</div>
                               </td>
                               <td className="px-3 py-2 font-mono whitespace-nowrap">{formatBytes(item.file_size)}</td>
                               <td className="px-3 py-2">
@@ -1055,7 +1126,38 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
             </div>
           </CardHeader>
           <CardContent>
-            <div className="overflow-x-auto rounded-md border border-border">
+            {/* 移动端传输记录卡片 */}
+            <div className="divide-y divide-border overflow-hidden rounded-lg border border-border md:hidden">
+              {logs.length === 0 ? (
+                <div className="px-3 py-8 text-center text-xs text-muted-foreground">暂无记录</div>
+              ) : (
+                logs.map(log => (
+                  <div key={log.id} className="space-y-1.5 p-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <Badge variant={log.direction === "receive" ? "primary" : "default"}>
+                          {log.direction === "receive" ? "接收" : "协助"}
+                        </Badge>
+                        {log.fallback_used && <Badge variant="outline">{log.fallback_used}</Badge>}
+                        <Badge variant={log.status === "success" ? "success" : log.status === "skipped" ? "default" : "destructive"}>
+                          {log.status}
+                        </Badge>
+                      </div>
+                      <span className="font-mono text-[10.5px] text-muted-foreground">
+                        {log.latency_ms} ms · {formatTime(log.created_at)}
+                      </span>
+                    </div>
+                    <div className="break-all font-medium text-foreground">{log.file_name || log.sha1}</div>
+                    {log.error_message && (
+                      <div className="break-words text-[11px] text-destructive">{log.error_message}</div>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+
+            {/* 桌面端传输记录表格 */}
+            <div className="hidden overflow-x-auto rounded-md border border-border md:block">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-border bg-muted/40 text-muted-foreground">
                   <tr>
@@ -1081,8 +1183,8 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
                           </div>
                         </td>
                         <td className="px-3 py-2">
-                          <div className="font-medium">{log.file_name || log.sha1}</div>
-                          {log.error_message && <div className="text-[11px] text-destructive">{log.error_message}</div>}
+                          <div className="break-all font-medium">{log.file_name || log.sha1}</div>
+                          {log.error_message && <div className="break-words text-[11px] text-destructive">{log.error_message}</div>}
                         </td>
                         <td className="px-3 py-2 whitespace-nowrap">
                           <Badge variant={log.status === "success" ? "success" : log.status === "skipped" ? "default" : "destructive"}>
@@ -1406,7 +1508,7 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
                   .map(dir => (
                     <div
                       key={dir.id || dir.path}
-                      className="flex items-center justify-between gap-2 px-3 py-2 hover:bg-muted/30"
+                      className="flex flex-col gap-2 px-3 py-2.5 hover:bg-muted/30 sm:flex-row sm:items-center sm:justify-between"
                     >
                       <button
                         type="button"
@@ -1416,7 +1518,7 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
                         <Folder className="h-4 w-4 shrink-0 text-amber-500" />
                         <span className="truncate font-medium">{dir.name}</span>
                       </button>
-                      <div className="flex shrink-0 items-center gap-1.5">
+                      <div className="flex shrink-0 items-center justify-end gap-1.5">
                         <Button size="xs" variant="outline" onClick={() => addPublishDir(dir.path)}>
                           加入列表
                         </Button>
@@ -1433,11 +1535,11 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
               )}
             </div>
           </div>
-          <DialogFooter className="flex-wrap gap-2 sm:justify-between">
-            <div className="text-xs text-muted-foreground">
+          <DialogFooter className="flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0 break-all text-xs text-muted-foreground">
               当前：<span className="font-mono text-foreground">{dirPickerPath || "/"}</span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2">
               {dirPickerPath && (
                 <>
                   <Button size="sm" variant="outline" onClick={() => addPublishDir(dirPickerPath)}>

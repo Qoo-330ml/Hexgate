@@ -665,9 +665,9 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
             <div className="space-y-2.5">
               {instances.map(inst => (
                 <div key={inst.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card/50 p-3 text-xs">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-semibold text-foreground">{inst.name}</span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate font-semibold text-foreground">{inst.name}</span>
                       <Badge variant="outline">{inst.type}</Badge>
                       <Badge variant={inst.enabled ? "success" : "default"}>{inst.enabled ? "已启用" : "已停用"}</Badge>
                     </div>
@@ -675,7 +675,7 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
                       ID: {inst.id} {inst.base_url ? `· ${inst.base_url}` : ""} · 最小间隔 {inst.host_policy?.min_interval_sec ?? 1.5}s（抖动 {Math.round((inst.host_policy?.jitter_ratio ?? 0.2) * 100)}%）
                     </p>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto">
                     {pluginSupportsHistory(inst.type) && (
                       <Button
                         size="sm"
@@ -1066,7 +1066,7 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
                             {historyData.realtime.recent_events.map((ev, idx) => (
                               <div
                                 key={`${ev.download_url}-${idx}`}
-                                className="flex items-center justify-between gap-2 rounded border border-border/60 bg-background/80 px-2 py-1 text-[11px]"
+                                className="flex flex-col gap-1 rounded border border-border/60 bg-background/80 px-2 py-1.5 text-[11px] sm:flex-row sm:items-center sm:justify-between sm:gap-2"
                               >
                                 <div className="flex min-w-0 items-center gap-1.5">
                                   <Badge variant="outline" className="shrink-0 px-1 py-0 text-[10px]">{ev.provider}</Badge>
@@ -1094,7 +1094,7 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
                 </div>
               ) : (
                 <>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                 <div className="rounded-md border border-border/70 bg-muted/30 p-2.5">
                   <div className="text-[11px] text-muted-foreground">已索引网盘资源</div>
                   <div className="mt-0.5 text-base font-semibold text-foreground">
@@ -1107,7 +1107,7 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
                     {historyData.stats?.total_channels ?? 0}
                   </div>
                 </div>
-                <div className="rounded-md border border-border/70 bg-muted/30 p-2.5">
+                <div className="col-span-2 rounded-md border border-border/70 bg-muted/30 p-2.5 sm:col-span-1">
                   <div className="text-[11px] text-muted-foreground">消息时间跨度</div>
                   <div className="mt-0.5 text-[11px] font-medium text-foreground">
                     {formatUnixDate(historyData.stats?.oldest_published_at)} ~ {formatUnixDate(historyData.stats?.newest_published_at)}

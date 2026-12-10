@@ -84,8 +84,8 @@ export default function SchedulePicker({ schedule, cronExpr, onScheduleChange, o
       )}
 
       {(noHeader || schedule) && (
-        <div className={noHeader ? "" : "ml-6 space-y-2"}>
-          <div className="flex items-center gap-1.5">
+        <div className={noHeader ? "space-y-2" : "space-y-2 sm:ml-6"}>
+          <div className="flex flex-wrap items-center gap-1.5">
             {(["preset", "daily", "custom"] as const).map((m) => (
               <Button
                 key={m}
@@ -122,7 +122,7 @@ export default function SchedulePicker({ schedule, cronExpr, onScheduleChange, o
                 type="time"
                 value={dailyTime}
                 onChange={(e) => handleDailyTimeChange(e.target.value)}
-                className="w-32 h-8 text-xs"
+                className="min-w-[8.5rem] w-auto h-8 text-xs"
               />
               <span className="text-xs text-muted-foreground">执行</span>
             </div>

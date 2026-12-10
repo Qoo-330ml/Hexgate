@@ -40,11 +40,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     <ToastContext.Provider value={value}>
       {children}
       {mounted && createPortal(
-        <div className="pointer-events-none fixed bottom-6 left-1/2 z-[2147483647] flex -translate-x-1/2 flex-col items-center gap-2">
+        <div className="pointer-events-none fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom,0px))] md:bottom-6 left-1/2 z-[2147483647] flex -translate-x-1/2 flex-col items-center gap-2">
           {items.map(item => (
             <div
               key={item.id}
-              className="hg-glass pointer-events-auto flex max-w-[min(440px,calc(100vw-2rem))] items-center gap-2.5 rounded-full border border-[var(--hg-hairline-strong)] px-4 py-2.5 text-[13px] font-medium text-foreground shadow-[var(--hg-shadow-elevated)]"
+              className="hg-glass pointer-events-auto flex max-w-[min(440px,calc(100vw-1.5rem))] items-center gap-2.5 rounded-2xl sm:rounded-full border border-[var(--hg-hairline-strong)] px-4 py-2.5 text-[13px] font-medium text-foreground shadow-[var(--hg-shadow-elevated)]"
               role="status"
             >
               <span

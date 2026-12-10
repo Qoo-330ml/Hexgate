@@ -52,11 +52,11 @@ const RealtimePanel = memo(function RealtimePanel({ config, monitorRunning, sort
       <Card className={playbackPanelClass}>
         <CardHeader>
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-            <div className="flex items-center gap-3">
-              <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary/10 text-primary">
+            <div className="flex items-center gap-3 min-w-0">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
                 <Shield className="h-5 w-5" />
               </span>
-              <div>
+              <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-base font-semibold">多 IP 风控</h3>
                   <Badge variant={monitorRunning ? "success" : "warning"}>{monitorRunning ? "运行中" : "未运行"}</Badge>
@@ -73,7 +73,7 @@ const RealtimePanel = memo(function RealtimePanel({ config, monitorRunning, sort
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
             <div className="space-y-2">
               <Label>全局 IP 阈值</Label>
               <Input type="number" min={2} value={config.emby_monitor.alert_threshold} onChange={e => updateConfig(["emby_monitor", "alert_threshold"], Number(e.target.value) || 2)} />
@@ -122,7 +122,7 @@ const RealtimePanel = memo(function RealtimePanel({ config, monitorRunning, sort
                 </button>
               ))}
               <Select value="" onValueChange={addWhitelistUser}>
-                <SelectTrigger className="h-8 w-[180px]"><SelectValue placeholder="添加 Emby 用户" /></SelectTrigger>
+                <SelectTrigger className="h-8 w-full sm:w-[180px]"><SelectValue placeholder="添加 Emby 用户" /></SelectTrigger>
                 <SelectContent>
                   {availableWhitelistUsers.map(user => {
                     const name = userDisplayName(user)
@@ -135,7 +135,7 @@ const RealtimePanel = memo(function RealtimePanel({ config, monitorRunning, sort
           </div>
           <details className="rounded-lg border border-border/60 bg-background/35 p-3">
             <summary className="cursor-pointer text-sm font-medium">高级：同播会话数限制</summary>
-            <div className="mt-3 grid gap-3 md:grid-cols-4">
+            <div className="mt-3 grid gap-3 sm:grid-cols-2 md:grid-cols-4">
               <label className="flex items-center gap-2 text-sm">
                 <Switch checked={config.emby_monitor.concurrent_stream.enabled} onCheckedChange={v => updateConfig(["emby_monitor", "concurrent_stream", "enabled"], v)} />
                 启用同播限制

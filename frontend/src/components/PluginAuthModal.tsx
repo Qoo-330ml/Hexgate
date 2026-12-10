@@ -238,7 +238,7 @@ export default function PluginAuthModal({
   return (
     <div className="fixed inset-0 z-[1040] flex items-center justify-center">
       <div data-ui-slot="dialog-overlay" className="absolute inset-0 bg-slate-950/42" onClick={onClose} />
-      <div data-ui-slot="dialog" className="relative mx-4 w-full max-w-md overflow-hidden rounded-xl border border-border/70 bg-card shadow-xl">
+      <div data-ui-slot="dialog" className="relative mx-3 w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-xl border border-border/70 bg-card shadow-xl">
         <div className="flex items-center justify-between p-4 border-b">
           <div className="flex items-center gap-2">
             <QrCode className="h-4 w-4 text-primary" />
@@ -249,7 +249,7 @@ export default function PluginAuthModal({
           </Button>
         </div>
 
-        <div className="p-6 space-y-5">
+        <div className="p-4 sm:p-6 space-y-4 sm:space-y-5">
           <div className="text-center">
             <Badge className={badge.className}>{badge.text}</Badge>
           </div>
@@ -257,9 +257,9 @@ export default function PluginAuthModal({
           {flow.kind === "qrcode" && !needPassword && (
             <div className="flex justify-center">
               {qrcodeUrl ? (
-                <img src={qrcodeUrl} alt="Auth QR" className="w-[240px] h-[240px] rounded-xl shadow-md bg-white p-2" />
+                <img src={qrcodeUrl} alt="Auth QR" className="w-[min(240px,100%)] aspect-square h-auto rounded-xl shadow-md bg-white p-2" />
               ) : (
-                <div className="w-[240px] h-[240px] rounded-xl bg-muted animate-pulse flex items-center justify-center text-xs text-muted-foreground">
+                <div className="w-[min(240px,100%)] aspect-square rounded-xl bg-muted animate-pulse flex items-center justify-center text-xs text-muted-foreground">
                   生成中...
                 </div>
               )}
