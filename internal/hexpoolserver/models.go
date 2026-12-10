@@ -61,7 +61,6 @@ type GatewayResource struct {
 	Quality    string    `gorm:"size:64" json:"quality"`
 	Source     string    `gorm:"size:64" json:"source"`
 	VideoCodec string    `gorm:"size:64" json:"video_codec"`
-	ED2K       string    `gorm:"column:ed2k;size:1024" json:"ed2k"`
 	CreatedAt  time.Time `gorm:"autoCreateTime" json:"created_at"`
 	UpdatedAt  time.Time `gorm:"autoUpdateTime;index:idx_gw_resources_updated" json:"updated_at"`
 }

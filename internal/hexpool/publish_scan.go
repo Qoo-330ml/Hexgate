@@ -204,7 +204,6 @@ func (m *Manager) scan115PathRecursive(
 	resolvedDriverName string,
 	targetPath string,
 	publishOrigin string,
-	ed2kBySHA1 map[string]string,
 	now time.Time,
 	summary *PublishSyncSummary,
 	seenSHA1s map[string]struct{},
@@ -263,7 +262,6 @@ func (m *Manager) scan115PathRecursive(
 			FileName:      f.Name,
 			FilePath:      fullPath,
 			PickCode:      strings.TrimSpace(f.PickCode),
-			ED2K:          ed2kBySHA1[shaNorm],
 			MediaType:     meta.MediaType,
 			TMDBTitle:     meta.Title,
 			TMDBYear:      meta.Year,
@@ -457,12 +455,11 @@ func (m *Manager) PublishPaths(ctx context.Context, driverName string, paths []s
 		return nil, fmt.Errorf("获取 115 驱动失败: %w", err)
 	}
 
-	ed2kBySHA1 := m.loadED2KMap()
 	summary := &PublishSyncSummary{}
 	now := time.Now().UTC()
 
 	for _, p := range cleanPaths {
-		if _, serr := m.scan115PathRecursive(ctx, drv, resolvedName, p, "manual", ed2kBySHA1, now, summary, nil, nil); serr != nil {
+		if _, serr := m.scan115PathRecursive(ctx, drv, resolvedName, p, "manual", now, summary, nil, nil); serr != nil {
 			return summary, serr
 		}
 	}

@@ -495,11 +495,10 @@ func (s *Server) handleBatchUpsert(c *gin.Context) {
 			Quality:    strings.TrimSpace(item.Quality),
 			Source:     strings.TrimSpace(item.Source),
 			VideoCodec: strings.TrimSpace(item.VideoCodec),
-			ED2K:       strings.TrimSpace(item.ED2K),
 			UpdatedAt:  now,
 		}
 
-		// Preserve existing TMDB/ED2K metadata if incoming record has blanks.
+		// Preserve existing TMDB metadata if incoming record has blanks.
 		var existing GatewayResource
 		if err := s.db.Where("sha1 = ?", sha1Norm).First(&existing).Error; err == nil {
 			if res.MediaType == "" {
@@ -528,9 +527,6 @@ func (s *Server) handleBatchUpsert(c *gin.Context) {
 			}
 			if res.VideoCodec == "" {
 				res.VideoCodec = existing.VideoCodec
-			}
-			if res.ED2K == "" {
-				res.ED2K = existing.ED2K
 			}
 			res.ID = existing.ID
 			res.CreatedAt = existing.CreatedAt
@@ -594,7 +590,7 @@ func (s *Server) handleBatchDelete(c *gin.Context) {
 	c.JSON(http.StatusOK, hexpoolproto.BatchDeleteResponse{Deleted: int(res.RowsAffected)})
 }
 
-// pruneOrphanResources removes GatewayResource rows that have zero remaining holders and no ed2k fallback.
+// pruneOrphanResources removes GatewayResource rows that have zero remaining holders.
 func (s *Server) pruneOrphanResources(sha1s []string) {
 	seen := make(map[string]struct{}, len(sha1s))
 	for _, sha := range sha1s {
@@ -609,7 +605,7 @@ func (s *Server) pruneOrphanResources(sha1s []string) {
 		var count int64
 		s.db.Model(&GatewayResourceHolder{}).Where("sha1 = ?", sha).Count(&count)
 		if count == 0 {
-			s.db.Where("sha1 = ? AND (ed2k = '' OR ed2k IS NULL)", sha).Delete(&GatewayResource{})
+			s.db.Where("sha1 = ?", sha).Delete(&GatewayResource{})
 		}
 	}
 }
@@ -708,8 +704,6 @@ func (s *Server) handleListResources(c *gin.Context) {
 			Quality:            r.Quality,
 			Source:             r.Source,
 			VideoCodec:         r.VideoCodec,
-			ED2K:               r.ED2K,
-			HasED2K:            strings.TrimSpace(r.ED2K) != "",
 			OnlineHoldersCount: onlineCnt,
 			TotalHoldersCount:  len(holders),
 			UpdatedAt:          r.UpdatedAt.Unix(),
@@ -821,10 +815,6 @@ func (s *Server) handleChallenge(c *gin.Context) {
 		return
 	}
 
-	var res GatewayResource
-	_ = s.db.Where("sha1 = ?", sha1Norm).First(&res).Error
-	ed2kFallback := strings.TrimSpace(res.ED2K)
-
 	var holders []GatewayResourceHolder
 	_ = s.db.Where("sha1 = ? AND node_id <> ?", sha1Norm, requester.NodeID).Find(&holders).Error
 	if len(holders) == 0 {
@@ -834,7 +824,6 @@ func (s *Server) handleChallenge(c *gin.Context) {
 			OK:        false,
 			ErrorCode: hexpoolproto.ErrCodeNoOnlineHolder,
 			ErrorMsg:  "no holders available for sha1",
-			ED2K:      ed2kFallback,
 		})
 		return
 	}
@@ -889,7 +878,6 @@ func (s *Server) handleChallenge(c *gin.Context) {
 			OK:        false,
 			ErrorCode: hexpoolproto.ErrCodeNoOnlineHolder,
 			ErrorMsg:  "no online holders available",
-			ED2K:      ed2kFallback,
 		})
 		return
 	}
@@ -1044,7 +1032,6 @@ func (s *Server) handleChallenge(c *gin.Context) {
 		OK:        false,
 		ErrorCode: lastErrCode,
 		ErrorMsg:  lastErrMsg,
-		ED2K:      ed2kFallback,
 	})
 }
 

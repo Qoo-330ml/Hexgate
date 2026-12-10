@@ -163,7 +163,6 @@ type HexPoolRapidRequest struct {
 	SHA1         string
 	FileName     string
 	FileSize     int64
-	ED2K         string
 	SavePath     string
 	PipelineHint MediaPipelineHint
 }

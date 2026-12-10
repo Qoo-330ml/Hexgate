@@ -53,7 +53,6 @@ type HexPoolConfig = {
   assist_max_concurrency: number
   receive_driver: string
   receive_dir: string
-  ed2k_fallback_enabled: boolean
   auto_pipeline: boolean
 }
 
@@ -109,8 +108,6 @@ type PoolResource = {
   quality?: string
   source?: string
   video_codec?: string
-  ed2k?: string
-  has_ed2k: boolean
   online_holders_count: number
   total_holders_count: number
   updated_at: number
@@ -123,7 +120,6 @@ type PublishedFile = {
   file_size: number
   file_name: string
   file_path: string
-  ed2k?: string
   media_type?: string
   tmdb_id?: number
   tmdb_title?: string
@@ -169,7 +165,6 @@ const defaultConfig: HexPoolConfig = {
   assist_max_concurrency: 2,
   receive_driver: "",
   receive_dir: "/HexPool收件箱",
-  ed2k_fallback_enabled: true,
   auto_pipeline: false,
 }
 
@@ -615,7 +610,6 @@ export default function HexPoolPage() {
           sha1: item.sha1,
           file_name: item.file_name,
           file_size: item.file_size,
-          ed2k: item.ed2k || "",
         }),
       })
       const data = await res.json()
@@ -834,7 +828,6 @@ export default function HexPoolPage() {
                             <Badge variant={item.online_holders_count > 0 ? "success" : "default"}>
                               在线 {item.online_holders_count}
                             </Badge>
-                            {item.online_holders_count === 0 && item.has_ed2k && <Badge variant="outline">ed2k</Badge>}
                           </div>
                         </td>
                         <td className="px-3 py-2.5 font-mono whitespace-nowrap">{formatBytes(item.file_size)}</td>
@@ -1286,21 +1279,13 @@ export default function HexPoolPage() {
               >
                 <span className="inline-flex items-center gap-1.5">
                   <SlidersHorizontal className="h-3.5 w-3.5" />
-                  高级设置（限流 / ed2k / Webhook）
+                  高级设置（限流 / Webhook）
                 </span>
                 {showAdvanced ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
               </button>
 
               {showAdvanced && (
                 <div className="mt-3 space-y-3 rounded-md border border-border bg-muted/20 p-3">
-                  <label className="flex items-center justify-between gap-2">
-                    <span>无在线源时自动走 ed2k 离线兜底</span>
-                    <Switch
-                      checked={cfg.ed2k_fallback_enabled}
-                      onCheckedChange={v => setCfg(prev => ({ ...prev, ed2k_fallback_enabled: v }))}
-                    />
-                  </label>
-
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                     <div className="space-y-1">
                       <label className="text-muted-foreground">最大 QPS</label>

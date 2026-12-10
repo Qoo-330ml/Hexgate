@@ -18,7 +18,6 @@ type HexPoolPublishedFile struct {
 	FileName      string    `gorm:"size:512" json:"file_name"`
 	FilePath      string    `gorm:"size:1024" json:"file_path"`
 	PickCode      string    `gorm:"size:128" json:"pick_code"`
-	ED2K          string    `gorm:"column:ed2k;size:1024" json:"ed2k"`
 	MediaType     string    `gorm:"size:16" json:"media_type"`
 	TMDBID        int       `gorm:"index:idx_hexpool_pub_tmdb" json:"tmdb_id"`
 	TMDBTitle     string    `gorm:"size:512" json:"tmdb_title"`
@@ -45,7 +44,7 @@ type HexPoolTransferLog struct {
 	FileName     string    `gorm:"size:512" json:"file_name"`
 	PeerNodeID   string    `gorm:"size:128" json:"peer_node_id"`
 	Status       string    `gorm:"index:idx_hexpool_log_status;size:32" json:"status"` // "success" | "failed" | "skipped"
-	FallbackUsed string    `gorm:"size:16" json:"fallback_used"`                       // "rapid" | "ed2k" | ""
+	FallbackUsed string    `gorm:"size:16" json:"fallback_used"`                       // "rapid" | ""
 	LatencyMs    int64     `json:"latency_ms"`
 	ErrorMessage string    `gorm:"size:1024" json:"error_message"`
 	CreatedAt    time.Time `gorm:"autoCreateTime;index:idx_hexpool_log_created" json:"created_at"`
@@ -69,9 +68,6 @@ func (s *HexPoolStore) UpsertPublished(db *gorm.DB, item *HexPoolPublishedFile) 
 	if err == nil {
 		item.ID = existing.ID
 		item.CreatedAt = existing.CreatedAt
-		if item.ED2K == "" {
-			item.ED2K = existing.ED2K
-		}
 		if item.TMDBID == 0 {
 			item.TMDBID = existing.TMDBID
 			if existing.TMDBTitle != "" {

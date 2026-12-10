@@ -322,7 +322,7 @@ function render() {
       '<td><strong>' + esc(r.tmdb_title || r.file_name) + '</strong><div class="sub mono">' + esc(r.file_name) + '</div></td>' +
       '<td>' + (r.tmdb_id ? ('TMDB ' + r.tmdb_id + (r.season ? (' S' + String(r.season).padStart(2,'0') + 'E' + String(r.episode).padStart(2,'0')) : '')) : '-') + '</td>' +
       '<td>' + fmtBytes(r.file_size) + '</td>' +
-      '<td>' + (r.online_holders_count || 0) + ' / ' + (r.total_holders_count || 0) + (r.has_ed2k ? ' · ed2k' : '') + '</td>' +
+      '<td>' + (r.online_holders_count || 0) + ' / ' + (r.total_holders_count || 0) + '</td>' +
       '<td class="mono">' + esc(r.sha1).slice(0,12) + '…</td></tr>').join('');
     panel.innerHTML = '<table><thead><tr><th>资源名</th><th>TMDB / 集数</th><th>大小</th><th>在线/总持有人</th><th>SHA1</th></tr></thead><tbody>' + (rows || '<tr><td colspan="5" class="sub">暂无共享资源</td></tr>') + '</tbody></table>';
   } else {

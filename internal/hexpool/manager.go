@@ -743,21 +743,6 @@ type PublishSyncSummary struct {
 	Incremental        bool `json:"incremental,omitempty"`
 }
 
-func (m *Manager) loadED2KMap() map[string]string {
-	ed2kBySHA1 := map[string]string{}
-	if m.store == nil || m.store.DB == nil {
-		return ed2kBySHA1
-	}
-	var uploadRows []database.UploadRecord
-	_ = m.store.DB.Select("sha1, ed2k").Where("sha1 <> '' AND ed2k <> ''").Find(&uploadRows).Error
-	for _, ur := range uploadRows {
-		if s, err := hexpoolproto.ValidateSHA1(ur.Sha1); err == nil && strings.TrimSpace(ur.ED2K) != "" {
-			ed2kBySHA1[s] = strings.TrimSpace(ur.ED2K)
-		}
-	}
-	return ed2kBySHA1
-}
-
 func (m *Manager) pushEnabledToGateway(ctx context.Context, cfg gcfg.HexPoolConfig, summary *PublishSyncSummary) error {
 	enabledList, err := m.store.HexPool.ListAllEnabledPublished(m.store.DB)
 	if err != nil {
@@ -788,7 +773,6 @@ func (m *Manager) pushEnabledToGateway(ctx context.Context, cfg gcfg.HexPoolConf
 					Quality:    p.Quality,
 					Source:     p.Source,
 					VideoCodec: p.VideoCodec,
-					ED2K:       p.ED2K,
 				})
 			}
 			res, err := gw.BatchUpsert(ctx, batch)
@@ -901,8 +885,6 @@ func (m *Manager) syncPublished(ctx context.Context, allowIncremental bool) (sum
 	mode := cfg.EffectivePublishMode()
 	summary = &PublishSyncSummary{}
 
-	ed2kBySHA1 := m.loadED2KMap()
-
 	now := time.Now().UTC()
 	switch mode {
 	case "organizer":
@@ -929,7 +911,6 @@ func (m *Manager) syncPublished(ctx context.Context, allowIncremental bool) (sum
 				FileName:      fileName,
 				FilePath:      filePath,
 				PickCode:      strings.TrimSpace(rec.PickCode),
-				ED2K:          ed2kBySHA1[shaNorm],
 				MediaType:     strings.TrimSpace(rec.MediaType),
 				TMDBID:        rec.TMDBID,
 				TMDBTitle:     strings.TrimSpace(rec.TMDBTitle),
@@ -978,7 +959,7 @@ func (m *Manager) syncPublished(ctx context.Context, allowIncremental bool) (sum
 		reconcileDriverScope = resolvedName
 
 		if allowIncremental {
-			handled, incErr := m.tryIncrementalDirsSync(ctx, cfg, drv, resolvedName, validDirs, ed2kBySHA1, now, summary)
+			handled, incErr := m.tryIncrementalDirsSync(ctx, cfg, drv, resolvedName, validDirs, now, summary)
 			if handled {
 				return summary, incErr
 			}
@@ -995,7 +976,7 @@ func (m *Manager) syncPublished(ctx context.Context, allowIncremental bool) (sum
 		knownDirs := make(map[string]string)
 
 		for _, dirPath := range validDirs {
-			trunc, serr := m.scan115PathRecursive(ctx, drv, resolvedName, dirPath, "dirs", ed2kBySHA1, now, summary, seenSHA1s, knownDirs)
+			trunc, serr := m.scan115PathRecursive(ctx, drv, resolvedName, dirPath, "dirs", now, summary, seenSHA1s, knownDirs)
 			if serr != nil {
 				return summary, serr
 			}
@@ -1055,13 +1036,12 @@ func matchesAnyDirPrefix(p string, prefixes []string) bool {
 	return false
 }
 
-// ---- Target Node Receive Rapid-Transfer Flow (+ ed2k Fallback) ----
+// ---- Target Node Receive Rapid-Transfer Flow ----
 
 type ReceiveItemRequest struct {
 	SHA1          string `json:"sha1"`
 	FileName      string `json:"file_name"`
 	FileSize      int64  `json:"file_size"`
-	ED2K          string `json:"ed2k,omitempty"`
 	ReceiveDriver string `json:"receive_driver,omitempty"`
 	ReceiveDir    string `json:"receive_dir,omitempty"`
 	MediaType     string `json:"media_type,omitempty"`
@@ -1075,7 +1055,7 @@ type ReceiveItemRequest struct {
 type ReceiveResult struct {
 	OK           bool   `json:"ok"`
 	Existed      bool   `json:"existed,omitempty"`
-	Method       string `json:"method"` // "rapid" | "ed2k" | "existed" | "failed"
+	Method       string `json:"method"` // "rapid" | "existed" | "failed"
 	RemoteDir    string `json:"remote_dir"`
 	FileName     string `json:"file_name"`
 	FileID       string `json:"file_id,omitempty"`
@@ -1329,7 +1309,6 @@ func (m *Manager) receiveFile(ctx context.Context, req ReceiveItemRequest, batch
 
 	// Step 2: Handle 115 status=7 Range challenge via HexPool Gateway.
 	var rangeErr *vfs.RapidUploadRangeRequiredError
-	ed2kLink := strings.TrimSpace(req.ED2K)
 	if errors.As(err, &rangeErr) && rangeErr.SignKey != "" && rangeErr.SignCheck != "" {
 		buf := make([]byte, 8)
 		_, _ = rand.Read(buf)
@@ -1339,9 +1318,6 @@ func (m *Manager) receiveFile(ctx context.Context, req ReceiveItemRequest, batch
 			SignCheck: rangeErr.SignCheck,
 		})
 		if gwErr == nil && chResp != nil {
-			if strings.TrimSpace(chResp.ED2K) != "" && ed2kLink == "" {
-				ed2kLink = strings.TrimSpace(chResp.ED2K)
-			}
 			if chResp.OK && chResp.SignVal != "" {
 				created, err = drv.RapidUploadBySHA1(ctx, targetDir.ID, fileName, req.FileSize, shaNorm, rangeErr.SignKey, chResp.SignVal)
 				if err == nil && created != nil {
@@ -1366,28 +1342,6 @@ func (m *Manager) receiveFile(ctx context.Context, req ReceiveItemRequest, batch
 		}
 	} else if err != nil {
 		res.ErrorMessage = err.Error()
-	}
-
-	// Step 3: Optional ed2k cloud offline fallback when rapid-upload cannot be assisted.
-	if cfg.ED2KFallbackEnabled && ed2kLink != "" &&
-		(res.ErrorCode == hexpoolproto.ErrCodeNoOnlineHolder ||
-			res.ErrorCode == hexpoolproto.ErrCodeChallengeTimeout ||
-			res.ErrorCode == hexpoolproto.ErrCodeRateLimited ||
-			res.ErrorCode == hexpoolproto.ErrCodeHolderFileMissing ||
-			res.ErrorCode == "") {
-		_, offErr := drv.ExecuteAction(ctx, "offline_add", map[string]any{
-			"url":       ed2kLink,
-			"save_path": receiveDir,
-			"dir_id":    targetDir.ID,
-		})
-		if offErr == nil {
-			res.OK = true
-			res.Method = "ed2k"
-			res.ErrorMessage = ""
-			record("success", "ed2k", "", "秒传协助不可用，已自动降级提交 ed2k 离线下载")
-			return res
-		}
-		res.ErrorMessage = fmt.Sprintf("%s; ed2k 离线兜底失败: %v", res.ErrorMessage, offErr)
 	}
 
 	res.OK = false

@@ -57,7 +57,6 @@ func (m *Manager) tryIncrementalDirsSync(
 	drv RapidDriver,
 	resolvedName string,
 	validDirs []string,
-	ed2kBySHA1 map[string]string,
 	now time.Time,
 	summary *PublishSyncSummary,
 ) (bool, error) {
@@ -199,7 +198,6 @@ func (m *Manager) tryIncrementalDirsSync(
 				FileName:      fileName,
 				FilePath:      fullPath,
 				PickCode:      pickCode,
-				ED2K:          ed2kBySHA1[shaNorm],
 				MediaType:     meta.MediaType,
 				TMDBTitle:     meta.Title,
 				TMDBYear:      meta.Year,
@@ -269,7 +267,6 @@ func (m *Manager) tryIncrementalDirsSync(
 					Quality:    p.Quality,
 					Source:     p.Source,
 					VideoCodec: p.VideoCodec,
-					ED2K:       p.ED2K,
 				})
 			}
 			res, perr := gw.BatchUpsert(ctx, batch)

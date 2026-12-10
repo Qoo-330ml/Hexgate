@@ -407,7 +407,6 @@ func toggleHexPoolPublishedHandler(c *gin.Context) {
 			Quality:    item.Quality,
 			Source:     item.Source,
 			VideoCodec: item.VideoCodec,
-			ED2K:       item.ED2K,
 		}})
 	}
 	c.JSON(http.StatusOK, gin.H{"item": item})
@@ -458,7 +457,6 @@ func receiveHexPoolResourcesHandler(c *gin.Context) {
 		SHA1          string `json:"sha1"`
 		FileName      string `json:"file_name"`
 		FileSize      int64  `json:"file_size"`
-		ED2K          string `json:"ed2k"`
 		ReceiveDriver string `json:"receive_driver"`
 		ReceiveDir    string `json:"receive_dir"`
 	}
@@ -472,7 +470,6 @@ func receiveHexPoolResourcesHandler(c *gin.Context) {
 			SHA1:          req.SHA1,
 			FileName:      req.FileName,
 			FileSize:      req.FileSize,
-			ED2K:          req.ED2K,
 			ReceiveDriver: req.ReceiveDriver,
 			ReceiveDir:    req.ReceiveDir,
 		}}

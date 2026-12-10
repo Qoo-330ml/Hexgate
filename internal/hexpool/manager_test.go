@@ -227,9 +227,8 @@ func TestHexPoolEndToEndStatus7ChallengeAndSecurityInvariants(t *testing.T) {
 		t.Fatalf("register target: %v", err)
 	}
 
-	// 3. Configure Source Manager A with an OrganizerRecord + UploadRecord (with ed2k).
+	// 3. Configure Source Manager A with an OrganizerRecord.
 	srcStore := openTestHexgateStore(t)
-	ed2kLink := "ed2k://|file|Interstellar.2014.2160p.mkv|524300|0123456789ABCDEF0123456789ABCDEF|/"
 	srcStore.DB.Create(&database.OrganizerRecord{
 		TaskIndex:    0,
 		MediaType:    "movie",
@@ -242,14 +241,6 @@ func TestHexPoolEndToEndStatus7ChallengeAndSecurityInvariants(t *testing.T) {
 		TMDBID:       157336,
 		TMDBTitle:    "星际穿越",
 		TMDBYear:     2014,
-	})
-	srcStore.DB.Create(&database.UploadRecord{
-		TaskName: "upload-1",
-		FileName: "Interstellar.2014.2160p.mkv",
-		FileSize: int64(len(payload)),
-		Sha1:     fullSHA1,
-		ED2K:     ed2kLink,
-		Status:   "uploaded",
 	})
 
 	srcDriver := newFakeRapidDriver(cdnSrv.URL)
@@ -309,13 +300,12 @@ func TestHexPoolEndToEndStatus7ChallengeAndSecurityInvariants(t *testing.T) {
 
 	dstCfg := &gcfg.Config{
 		HexPool: gcfg.HexPoolConfig{
-			Enabled:             true,
-			PoolURL:             gwSrv.URL,
-			NodeID:              dstReg.NodeID,
-			NodeToken:           dstReg.NodeToken,
-			ReceiveDriver:       "115接收盘",
-			ReceiveDir:          "/HexPool收件箱",
-			ED2KFallbackEnabled: true,
+			Enabled:       true,
+			PoolURL:       gwSrv.URL,
+			NodeID:        dstReg.NodeID,
+			NodeToken:     dstReg.NodeToken,
+			ReceiveDriver: "115接收盘",
+			ReceiveDir:    "/HexPool收件箱",
 		},
 	}
 	dstMgr := NewManager(ManagerOptions{
@@ -408,20 +398,20 @@ func TestHexPoolEndToEndStatus7ChallengeAndSecurityInvariants(t *testing.T) {
 		t.Fatalf("expected RATE_LIMITED, got %+v", negRate)
 	}
 
-	// (f) Source goes offline -> Target automatically falls back to ed2k offline_add!
+	// (f) Source goes offline -> Target fails cleanly with NO_ONLINE_HOLDER without submitting offline tasks.
 	srcMgr.Stop()
 	time.Sleep(150 * time.Millisecond)
 
-	rxFallback := dstMgr.ReceiveFile(context.Background(), ReceiveItemRequest{
+	rxOffline := dstMgr.ReceiveFile(context.Background(), ReceiveItemRequest{
 		SHA1:     fullSHA1,
 		FileName: "Interstellar.2014.2160p.mkv",
 		FileSize: int64(len(payload)),
 	})
-	if !rxFallback.OK || rxFallback.Method != "ed2k" {
-		t.Fatalf("expected automatic ed2k fallback when holder offline, got %+v", rxFallback)
+	if rxOffline.OK || rxOffline.Method != "failed" || rxOffline.ErrorCode != hexpoolproto.ErrCodeNoOnlineHolder {
+		t.Fatalf("expected clean NO_ONLINE_HOLDER failure when holder offline, got %+v", rxOffline)
 	}
-	if len(dstDriver.offlineAddedURLs) != 1 || dstDriver.offlineAddedURLs[0] != ed2kLink {
-		t.Fatalf("expected offline_add called with %s, got %+v", ed2kLink, dstDriver.offlineAddedURLs)
+	if len(dstDriver.offlineAddedURLs) != 0 {
+		t.Fatalf("expected no offline_add calls, got %+v", dstDriver.offlineAddedURLs)
 	}
 
 	// (g) HOLDER_FILE_MISSING auto-disables stale local allowlist entry.

@@ -63,7 +63,6 @@ type HexPoolConfig struct {
 	AssistMaxConcurrency int      `yaml:"assist_max_concurrency,omitempty" json:"assist_max_concurrency,omitempty"`
 	ReceiveDriver        string   `yaml:"receive_driver,omitempty" json:"receive_driver,omitempty"`
 	ReceiveDir           string   `yaml:"receive_dir,omitempty" json:"receive_dir,omitempty"`
-	ED2KFallbackEnabled  bool     `yaml:"ed2k_fallback_enabled" json:"ed2k_fallback_enabled"`
 	AutoPipeline         bool     `yaml:"auto_pipeline" json:"auto_pipeline"`
 }
 

@@ -1043,7 +1043,7 @@ func searchHexPoolWithClient(ctx context.Context, gw *hexpool.GatewayClient, tmd
 	}
 	items := make([]vfsplugin.SourceItem, 0, len(resp.Items))
 	for _, r := range resp.Items {
-		if r.OnlineHoldersCount <= 0 && !r.HasED2K {
+		if r.OnlineHoldersCount <= 0 {
 			continue
 		}
 		items = append(items, vfsplugin.SourceItem{
@@ -1053,7 +1053,6 @@ func searchHexPoolWithClient(ctx context.Context, gw *hexpool.GatewayClient, tmd
 			Title:       r.FileName,
 			Subtitle:    r.TMDBTitle,
 			SHA1:        r.SHA1,
-			ED2K:        r.ED2K,
 			TMDBID:      r.TMDBID,
 			SizeBytes:   r.FileSize,
 			PublishedAt: r.UpdatedAt,
@@ -1078,7 +1077,6 @@ func (b *serverDeliveryBackend) ReceiveHexPool(ctx context.Context, req subscrip
 		SHA1:          req.SHA1,
 		FileName:      req.FileName,
 		FileSize:      req.FileSize,
-		ED2K:          req.ED2K,
 		ReceiveDriver: req.StorageID,
 		ReceiveDir:    savePath,
 		MediaType:     req.PipelineHint.MediaType,

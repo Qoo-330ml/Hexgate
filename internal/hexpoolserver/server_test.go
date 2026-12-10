@@ -195,7 +195,6 @@ func TestGatewayWSChallengeFailoverPruningAndNoLeak(t *testing.T) {
 	nodeC := register("Requester", "", "")
 
 	sha := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-	ed2kLink := "ed2k://|file|Dune.2021.mkv|1048576|0123456789ABCDEF0123456789ABCDEF|/"
 	meta := hexpoolproto.BatchUpsertRequest{
 		Items: []hexpoolproto.ResourceMetadata{{
 			SHA1:      sha,
@@ -205,7 +204,6 @@ func TestGatewayWSChallengeFailoverPruningAndNoLeak(t *testing.T) {
 			TMDBID:    438631,
 			TMDBTitle: "沙丘",
 			TMDBYear:  2021,
-			ED2K:      ed2kLink,
 		}},
 	}
 	for _, tok := range []string{nodeA.NodeToken, nodeB.NodeToken} {
@@ -275,7 +273,7 @@ func TestGatewayWSChallengeFailoverPruningAndNoLeak(t *testing.T) {
 	}
 	var listResp hexpoolproto.ResourceListResponse
 	_ = json.Unmarshal(data, &listResp)
-	if len(listResp.Items) != 1 || listResp.Items[0].OnlineHoldersCount != 2 || !listResp.Items[0].HasED2K {
+	if len(listResp.Items) != 1 || listResp.Items[0].OnlineHoldersCount != 2 {
 		t.Fatalf("unexpected list response: %+v", listResp)
 	}
 
@@ -311,19 +309,19 @@ func TestGatewayWSChallengeFailoverPruningAndNoLeak(t *testing.T) {
 		t.Fatalf("unexpected holders count: %d", remainingHolders)
 	}
 
-	// Disconnect both WS holders and verify NO_ONLINE_HOLDER + ed2k fallback
+	// Disconnect both WS holders and verify NO_ONLINE_HOLDER
 	wsA.Close()
 	wsB.Close()
 	time.Sleep(120 * time.Millisecond)
 
 	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
-		RequestID: "req_offline_ed2k",
+		RequestID: "req_offline_1",
 		SHA1:      sha,
 		SignCheck: "0-131071",
 	}, map[string]string{"Authorization": "Bearer " + nodeC.NodeToken})
 	_ = json.Unmarshal(data, &chResp)
-	if chResp.OK || chResp.ErrorCode != hexpoolproto.ErrCodeNoOnlineHolder || chResp.ED2K != ed2kLink {
-		t.Fatalf("expected NO_ONLINE_HOLDER with ed2k fallback, got %+v", chResp)
+	if chResp.OK || chResp.ErrorCode != hexpoolproto.ErrCodeNoOnlineHolder {
+		t.Fatalf("expected NO_ONLINE_HOLDER when all holders offline, got %+v", chResp)
 	}
 }
 
@@ -409,7 +407,7 @@ func TestGatewayWebhookHMACFallback(t *testing.T) {
 	}
 }
 
-func TestGatewayChallengePrunesOrphanResourceWithoutED2K(t *testing.T) {
+func TestGatewayChallengePrunesOrphanResource(t *testing.T) {
 	gw, err := NewServer(Options{
 		DBPath:             ":memory:",
 		AdminToken:         "admin-tok",
@@ -444,12 +442,10 @@ func TestGatewayChallengePrunesOrphanResourceWithoutED2K(t *testing.T) {
 	holder := register("Sole-Holder")
 	requester := register("Requester")
 
-	shaNoED2K := "1111111111111111111111111111111111111111"
-	shaWithED2K := "2222222222222222222222222222222222222222"
+	shaOrphan := "1111111111111111111111111111111111111111"
 	doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
 		Items: []hexpoolproto.ResourceMetadata{
-			{SHA1: shaNoED2K, FileSize: 1000, FileName: "NoED2K.mkv"},
-			{SHA1: shaWithED2K, FileSize: 2000, FileName: "WithED2K.mkv", ED2K: "ed2k://|file|WithED2K.mkv|2000|0123456789ABCDEF0123456789ABCDEF|/"},
+			{SHA1: shaOrphan, FileSize: 1000, FileName: "Deleted.mkv"},
 		},
 	}, map[string]string{"Authorization": "Bearer " + holder.NodeToken})
 
@@ -474,28 +470,25 @@ func TestGatewayChallengePrunesOrphanResourceWithoutED2K(t *testing.T) {
 	}()
 	time.Sleep(60 * time.Millisecond)
 
-	// Trigger challenge for both deleted files
-	for idx, sha := range []string{shaNoED2K, shaWithED2K} {
-		_, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
-			RequestID: "req_orphan_" + string(rune('a'+idx)),
-			SHA1:      sha,
-			SignCheck: "0-511",
-		}, map[string]string{"Authorization": "Bearer " + requester.NodeToken})
-		var chResp hexpoolproto.ChallengeResponse
-		_ = json.Unmarshal(data, &chResp)
-		if chResp.OK || chResp.ErrorCode != hexpoolproto.ErrCodeHolderFileMissing {
-			t.Fatalf("expected HOLDER_FILE_MISSING for %s, got %+v", sha, chResp)
-		}
+	_, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+		RequestID: "req_orphan_a",
+		SHA1:      shaOrphan,
+		SignCheck: "0-511",
+	}, map[string]string{"Authorization": "Bearer " + requester.NodeToken})
+	var chResp hexpoolproto.ChallengeResponse
+	_ = json.Unmarshal(data, &chResp)
+	if chResp.OK || chResp.ErrorCode != hexpoolproto.ErrCodeHolderFileMissing {
+		t.Fatalf("expected HOLDER_FILE_MISSING for %s, got %+v", shaOrphan, chResp)
 	}
 
-	// Resource without ed2k must be completely removed from gateway index; resource with ed2k stays for fallback
+	// Resource with zero remaining holders must be completely removed from gateway index.
 	_, listData := doJSONReq(t, http.MethodGet, ts.URL+"/hexpool/v1/resources?page=1&page_size=20", nil, map[string]string{
 		"Authorization": "Bearer " + requester.NodeToken,
 	})
 	var listResp hexpoolproto.ResourceListResponse
 	_ = json.Unmarshal(listData, &listResp)
-	if listResp.Total != 1 || len(listResp.Items) != 1 || listResp.Items[0].SHA1 != shaWithED2K || listResp.Items[0].TotalHoldersCount != 0 {
-		t.Fatalf("expected only ed2k resource to remain with 0 holders, got %+v", listResp)
+	if listResp.Total != 0 || len(listResp.Items) != 0 {
+		t.Fatalf("expected orphan resource to be pruned completely, got %+v", listResp)
 	}
 }
 

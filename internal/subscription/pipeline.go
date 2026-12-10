@@ -1363,7 +1363,6 @@ func (s *Service) executeCloudDelivery(
 			SHA1:         sc.cand.SHA1,
 			FileName:     sc.cand.Title,
 			FileSize:     sc.cand.SizeBytes,
-			ED2K:         sc.cand.ED2K,
 			PipelineHint: s.buildPipelineHint(sub, media, units),
 		})
 		if hpErr != nil {

@@ -179,7 +179,6 @@ type ResourceMetadata struct {
 	Quality    string `json:"quality,omitempty"`
 	Source     string `json:"source,omitempty"`
 	VideoCodec string `json:"video_codec,omitempty"`
-	ED2K       string `json:"ed2k,omitempty"`
 }
 
 type BatchUpsertRequest struct {
@@ -214,8 +213,6 @@ type ResourceItem struct {
 	Quality            string `json:"quality,omitempty"`
 	Source             string `json:"source,omitempty"`
 	VideoCodec         string `json:"video_codec,omitempty"`
-	ED2K               string `json:"ed2k,omitempty"`
-	HasED2K            bool   `json:"has_ed2k"`
 	OnlineHoldersCount int    `json:"online_holders_count"`
 	TotalHoldersCount  int    `json:"total_holders_count"`
 	UpdatedAt          int64  `json:"updated_at"`
@@ -244,7 +241,6 @@ type ChallengeResponse struct {
 	HolderNodeAlias string `json:"holder_node_alias,omitempty"`
 	ErrorCode       string `json:"error_code,omitempty"`
 	ErrorMsg        string `json:"error_msg,omitempty"`
-	ED2K            string `json:"ed2k,omitempty"`
 }
 
 type WSMessage struct {
