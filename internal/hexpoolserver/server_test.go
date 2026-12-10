@@ -3,10 +3,12 @@ package hexpoolserver
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -548,5 +550,242 @@ func TestGatewayRejectsPrivateCallbackURLs(t *testing.T) {
 	}
 	if err := validateCallbackURL("https://1.1.1.1/hook", false); err != nil {
 		t.Fatalf("expected public HTTPS callback URL to be allowed, got %v", err)
+	}
+}
+
+func TestGatewayCrossFileNodeLevelLoadBalancing(t *testing.T) {
+	gw, err := NewServer(Options{
+		DBPath:             ":memory:",
+		AdminToken:         "admin-tok",
+		PerHolderTimeout:   2 * time.Second,
+		TotalChallengeTime: 5 * time.Second,
+		ChallengeCooldown:  10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	defer gw.Close()
+	ts := httptest.NewServer(gw.Handler())
+	defer ts.Close()
+
+	_, invData := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/invites", map[string]any{"max_uses": 10}, map[string]string{"X-Admin-Token": "admin-tok"})
+	var inv GatewayInviteCode
+	_ = json.Unmarshal(invData, &inv)
+
+	register := func(name string) hexpoolproto.RegisterNodeResponse {
+		resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/register", hexpoolproto.RegisterNodeRequest{
+			InviteCode: inv.Code,
+			NodeName:   name,
+		}, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("register %s failed: %d %s", name, resp.StatusCode, string(data))
+		}
+		var out hexpoolproto.RegisterNodeResponse
+		_ = json.Unmarshal(data, &out)
+		return out
+	}
+
+	holders := []hexpoolproto.RegisterNodeResponse{
+		register("Holder-1"),
+		register("Holder-2"),
+		register("Holder-3"),
+	}
+	requester := register("Requester")
+
+	// 6 distinct episodes (different SHA1s) all held by the same 3 nodes.
+	shaList := make([]string, 6)
+	items := make([]hexpoolproto.ResourceMetadata, 6)
+	for i := 0; i < 6; i++ {
+		shaList[i] = fmt.Sprintf("%040d", i+1)
+		items[i] = hexpoolproto.ResourceMetadata{
+			SHA1:      shaList[i],
+			FileSize:  1024 * 1024,
+			FileName:  fmt.Sprintf("Show.S01E%02d.2160p.mkv", i+1),
+			MediaType: "tv",
+			TMDBID:    10001,
+		}
+	}
+	for _, h := range holders {
+		resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+			Items: items,
+		}, map[string]string{"Authorization": "Bearer " + h.NodeToken})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("upsert failed: %d %s", resp.StatusCode, string(data))
+		}
+	}
+
+	var mu sync.Mutex
+	hitsByNode := map[string]int{}
+	for idx, h := range holders {
+		ws := dialWS(t, ts.URL, h.NodeToken)
+		defer ws.Close()
+		nodeID := h.NodeID
+		signVal := strings.Repeat(fmt.Sprintf("%X", idx+1), 40)
+		go func() {
+			for {
+				var msg hexpoolproto.WSMessage
+				if err := websocket.JSON.Receive(ws, &msg); err != nil {
+					return
+				}
+				if msg.Type == hexpoolproto.WSTypeChallengeReq {
+					mu.Lock()
+					hitsByNode[nodeID]++
+					mu.Unlock()
+					_ = websocket.JSON.Send(ws, hexpoolproto.WSMessage{
+						Type:      hexpoolproto.WSTypeChallengeResp,
+						RequestID: msg.RequestID,
+						OK:        true,
+						SignVal:   signVal,
+					})
+				}
+			}
+		}()
+	}
+	time.Sleep(80 * time.Millisecond)
+
+	for i, sha := range shaList {
+		resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+			RequestID: fmt.Sprintf("req_lb_%d", i),
+			SHA1:      sha,
+			SignCheck: "0-65535",
+		}, map[string]string{"Authorization": "Bearer " + requester.NodeToken})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("challenge %d status %d: %s", i, resp.StatusCode, string(data))
+		}
+		var chResp hexpoolproto.ChallengeResponse
+		_ = json.Unmarshal(data, &chResp)
+		if !chResp.OK {
+			t.Fatalf("challenge %d failed: %+v", i, chResp)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, h := range holders {
+		if hitsByNode[h.NodeID] != 2 {
+			t.Fatalf("expected balanced 2 assists per node across 6 distinct episodes, got distribution=%v", hitsByNode)
+		}
+		var dbNode GatewayNode
+		if err := gw.db.Where("node_id = ?", h.NodeID).First(&dbNode).Error; err != nil || dbNode.LastAssistAt == nil {
+			t.Fatalf("expected node %s last_assist_at persisted, got node=%+v err=%v", h.NodeID, dbNode, err)
+		}
+	}
+}
+
+func TestGatewayRateLimitedNodeDemotedAcrossFiles(t *testing.T) {
+	gw, err := NewServer(Options{
+		DBPath:             ":memory:",
+		AdminToken:         "admin-tok",
+		PerHolderTimeout:   2 * time.Second,
+		TotalChallengeTime: 5 * time.Second,
+		ChallengeCooldown:  10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	defer gw.Close()
+	ts := httptest.NewServer(gw.Handler())
+	defer ts.Close()
+
+	_, invData := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/invites", map[string]any{"max_uses": 10}, map[string]string{"X-Admin-Token": "admin-tok"})
+	var inv GatewayInviteCode
+	_ = json.Unmarshal(invData, &inv)
+
+	register := func(name string) hexpoolproto.RegisterNodeResponse {
+		_, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/register", hexpoolproto.RegisterNodeRequest{
+			InviteCode: inv.Code,
+			NodeName:   name,
+		}, nil)
+		var out hexpoolproto.RegisterNodeResponse
+		_ = json.Unmarshal(data, &out)
+		return out
+	}
+
+	nodeBusy := register("Holder-Busy")
+	nodeFree := register("Holder-Free")
+	requester := register("Requester")
+
+	sha1 := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	sha2 := "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+	for _, h := range []hexpoolproto.RegisterNodeResponse{nodeBusy, nodeFree} {
+		doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+			Items: []hexpoolproto.ResourceMetadata{
+				{SHA1: sha1, FileSize: 100000, FileName: "Ep1.mkv"},
+				{SHA1: sha2, FileSize: 100000, FileName: "Ep2.mkv"},
+			},
+		}, map[string]string{"Authorization": "Bearer " + h.NodeToken})
+	}
+
+	wsBusy := dialWS(t, ts.URL, nodeBusy.NodeToken)
+	defer wsBusy.Close()
+	wsFree := dialWS(t, ts.URL, nodeFree.NodeToken)
+	defer wsFree.Close()
+
+	var mu sync.Mutex
+	busyHits := 0
+	go func() {
+		for {
+			var msg hexpoolproto.WSMessage
+			if err := websocket.JSON.Receive(wsBusy, &msg); err != nil {
+				return
+			}
+			if msg.Type == hexpoolproto.WSTypeChallengeReq {
+				mu.Lock()
+				busyHits++
+				mu.Unlock()
+				_ = websocket.JSON.Send(wsBusy, hexpoolproto.WSMessage{
+					Type:      hexpoolproto.WSTypeChallengeResp,
+					RequestID: msg.RequestID,
+					OK:        false,
+					ErrorCode: hexpoolproto.ErrCodeRateLimited,
+					ErrorMsg:  "hourly assist quota reached",
+				})
+			}
+		}
+	}()
+	go func() {
+		for {
+			var msg hexpoolproto.WSMessage
+			if err := websocket.JSON.Receive(wsFree, &msg); err != nil {
+				return
+			}
+			if msg.Type == hexpoolproto.WSTypeChallengeReq {
+				_ = websocket.JSON.Send(wsFree, hexpoolproto.WSMessage{
+					Type:      hexpoolproto.WSTypeChallengeResp,
+					RequestID: msg.RequestID,
+					OK:        true,
+					SignVal:   "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+				})
+			}
+		}
+	}()
+	time.Sleep(80 * time.Millisecond)
+
+	// Pre-seed nodeFree with an older assist so nodeBusy is tried first on sha1, then gets demoted on RATE_LIMITED.
+	older := time.Now().UTC().Add(-2 * time.Minute)
+	gw.db.Model(&GatewayNode{}).Where("node_id = ?", nodeFree.NodeID).Update("last_assist_at", &older)
+
+	_, d1 := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+		RequestID: "req_rl_1",
+		SHA1:      sha1,
+		SignCheck: "0-4095",
+	}, map[string]string{"Authorization": "Bearer " + requester.NodeToken})
+	var r1 hexpoolproto.ChallengeResponse
+	_ = json.Unmarshal(d1, &r1)
+	if !r1.OK || r1.HolderNodeAlias != "Holder-Free" {
+		t.Fatalf("expected failover to Holder-Free, got %+v", r1)
+	}
+
+	// On a second file (sha2), even if nodeBusy has fail_count=0 on sha2, both nodes now have 1 recent assist,
+	// and nodeFree/nodeBusy remain balanced without sticking to the rate-limited node.
+	_, d2 := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+		RequestID: "req_rl_2",
+		SHA1:      sha2,
+		SignCheck: "0-4095",
+	}, map[string]string{"Authorization": "Bearer " + requester.NodeToken})
+	var r2 hexpoolproto.ChallengeResponse
+	_ = json.Unmarshal(d2, &r2)
+	if !r2.OK || r2.HolderNodeAlias != "Holder-Free" {
+		t.Fatalf("expected second file to succeed via Holder-Free, got %+v", r2)
 	}
 }

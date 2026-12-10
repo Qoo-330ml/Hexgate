@@ -994,22 +994,52 @@ func maxInt(a, b int) int {
 	return b
 }
 
-// SearchHexPool implements subscription.HexPoolDeliveryBackend (L0 private collaborative rapid-transfer index).
+// SearchHexPool implements subscription.HexPoolDeliveryBackend (private collaborative rapid-transfer index).
 func (b *serverDeliveryBackend) SearchHexPool(ctx context.Context, tmdbID int, mediaType, title string) ([]vfsplugin.SourceItem, error) {
 	if b.cfg == nil || !b.cfg.HexPool.Enabled || strings.TrimSpace(b.cfg.HexPool.PoolURL) == "" || strings.TrimSpace(b.cfg.HexPool.NodeToken) == "" {
 		return nil, nil
 	}
 	gw := hexpool.NewGatewayClient(b.cfg.HexPool.PoolURL, b.cfg.HexPool.NodeToken, nil)
-	resp, err := gw.BrowseResources(ctx, hexpool.BrowseQuery{
-		Q:          title,
-		TMDBID:     tmdbID,
+	return searchHexPoolWithClient(ctx, gw, tmdbID, mediaType, title)
+}
+
+func searchHexPoolWithClient(ctx context.Context, gw *hexpool.GatewayClient, tmdbID int, mediaType, title string) ([]vfsplugin.SourceItem, error) {
+	if gw == nil {
+		return nil, nil
+	}
+	cleanTitle := strings.TrimSpace(title)
+	query := hexpool.BrowseQuery{
 		MediaType:  mediaType,
 		OnlineOnly: true,
 		Page:       1,
-		PageSize:   40,
-	})
-	if err != nil || resp == nil {
+		PageSize:   100,
+	}
+	if tmdbID > 0 {
+		// Query by exact TMDB ID without AND-filtering on localized title,
+		// so English filenames with matching tmdb_id are not excluded by Chinese titles.
+		query.TMDBID = tmdbID
+	} else {
+		query.Q = cleanTitle
+	}
+	resp, err := gw.BrowseResources(ctx, query)
+	if err != nil {
 		return nil, err
+	}
+	// Fallback to title search when TMDB ID lookup yields no hits (e.g. legacy unscraped pool items).
+	if (resp == nil || len(resp.Items) == 0) && tmdbID > 0 && cleanTitle != "" {
+		fallbackResp, fbErr := gw.BrowseResources(ctx, hexpool.BrowseQuery{
+			Q:          cleanTitle,
+			MediaType:  mediaType,
+			OnlineOnly: true,
+			Page:       1,
+			PageSize:   100,
+		})
+		if fbErr == nil && fallbackResp != nil {
+			resp = fallbackResp
+		}
+	}
+	if resp == nil || len(resp.Items) == 0 {
+		return nil, nil
 	}
 	items := make([]vfsplugin.SourceItem, 0, len(resp.Items))
 	for _, r := range resp.Items {
@@ -1032,7 +1062,7 @@ func (b *serverDeliveryBackend) SearchHexPool(ctx context.Context, tmdbID int, m
 	return items, nil
 }
 
-// ReceiveHexPool implements subscription.HexPoolDeliveryBackend (L0 collaborative status=7 rapid-transfer).
+// ReceiveHexPool implements subscription.HexPoolDeliveryBackend (collaborative status=7 rapid-transfer).
 func (b *serverDeliveryBackend) ReceiveHexPool(ctx context.Context, req subscription.HexPoolRapidRequest) (*subscription.ShareTransferOutcome, error) {
 	if b.cfg == nil || !b.cfg.HexPool.Enabled {
 		return nil, subscription.ErrDeliveryUnsup

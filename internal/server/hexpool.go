@@ -97,6 +97,7 @@ func getHexPoolStatusHandler(c *gin.Context) {
 	}
 	mgr := getHexPoolManager()
 	st := mgr.Status()
+	st.PoolTotalResources, st.PoolOnlineResources = mgr.FetchPoolResourceCounts(c.Request.Context())
 	accounts := make([]gin.H, 0)
 	for _, acc := range managed115Accounts(cfg) {
 		accounts = append(accounts, gin.H{

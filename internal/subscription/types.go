@@ -6,11 +6,11 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/subscription/matcher"
 )
 
-// DefaultDeliveryOrder follows the v4 Cloud-First 5-tier funnel.
+// DefaultDeliveryOrder prefers public cloud share channels before falling back to private HexPool assist.
 var DefaultDeliveryOrder = []string{
-	"hexpool_rapid",
 	"pinned_share",
 	"cloud_share",
+	"hexpool_rapid",
 	"cloud_offline",
 	"pt_upload",
 }

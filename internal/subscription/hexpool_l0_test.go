@@ -14,10 +14,12 @@ type fakeHexPoolDelivery struct {
 	*fakeDeliveryBackend
 	items        []vfsplugin.SourceItem
 	receiveErr   error
+	searchCalls  int
 	receiveCalls int
 }
 
 func (f *fakeHexPoolDelivery) SearchHexPool(_ context.Context, tmdbID int, _, _ string) ([]vfsplugin.SourceItem, error) {
+	f.searchCalls++
 	out := make([]vfsplugin.SourceItem, 0, len(f.items))
 	for _, it := range f.items {
 		if it.TMDBID == 0 || it.TMDBID == tmdbID {
@@ -38,7 +40,7 @@ func (f *fakeHexPoolDelivery) ReceiveHexPool(_ context.Context, req HexPoolRapid
 	}, nil
 }
 
-func TestHexPoolL0PriorityAndFallback(t *testing.T) {
+func TestHexPoolDefaultPublicFirstAndLazyFallback(t *testing.T) {
 	meta := &fakeMetaProvider{
 		details: map[int]*organizer.TMDBSubscriptionDetails{
 			991573: {
@@ -48,6 +50,14 @@ func TestHexPoolL0PriorityAndFallback(t *testing.T) {
 				OriginalTitle: "Interstellar",
 				Year:          2014,
 				ReleaseDate:   "2014-11-05",
+			},
+			991574: {
+				Kind:          "movie",
+				TMDBID:        991574,
+				Title:         "盗梦空间",
+				OriginalTitle: "Inception",
+				Year:          2010,
+				ReleaseDate:   "2010-07-16",
 			},
 		},
 	}
@@ -71,37 +81,38 @@ func TestHexPoolL0PriorityAndFallback(t *testing.T) {
 	}
 	svc.SetDeliveryBackend(hpDel)
 
-	sub, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+	// Case 1: Public cloud_share exists -> default order picks cloud_share and does NOT even query HexPool.
+	sub1, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
 		Kind:            "movie",
 		TMDBID:          991573,
 		TargetStorageID: "s115",
 		SelectionMode:   "smart",
 	})
 	if err != nil {
-		t.Fatalf("create sub: %v", err)
+		t.Fatalf("create sub1: %v", err)
 	}
+	_, _ = svc.IngestSourceItems(context.Background(), "pansou", []vfsplugin.SourceItem{{
+		SourceKind:  "cloud_share",
+		Provider:    "115",
+		Title:       "Interstellar.2014.2160p.WEB-DL.H265.中字",
+		Subtitle:    "星际穿越 简繁中字",
+		DownloadURL: "https://115cdn.com/s/sw_interstellar",
+		TMDBID:      991573,
+		SizeBytes:   10 * 1024 * 1024 * 1024,
+	}}, false)
 
-	rep, err := svc.SearchAndDispatchSubscription(context.Background(), sub.ID, true)
+	rep1, err := svc.SearchAndDispatchSubscription(context.Background(), sub1.ID, true)
 	if err != nil {
-		t.Fatalf("search dispatch: %v", err)
+		t.Fatalf("search dispatch sub1: %v", err)
 	}
-	if hpDel.receiveCalls != 1 || rep.DispatchedUnits != 1 {
-		t.Fatalf("expected L0 hexpool_rapid dispatch (calls=1, dispatched=1), got calls=%d rep=%+v", hpDel.receiveCalls, rep)
+	if rep1.DispatchedUnits != 1 || len(rep1.DeliveryMethods) == 0 || rep1.DeliveryMethods[0] != "cloud_share" {
+		t.Fatalf("expected public cloud_share dispatch first, got rep1=%+v", rep1)
 	}
-	if len(rep.DeliveryMethods) == 0 || rep.DeliveryMethods[0] != "hexpool_rapid" {
-		t.Fatalf("expected delivery method hexpool_rapid, got %+v", rep.DeliveryMethods)
+	if hpDel.searchCalls != 0 || hpDel.receiveCalls != 0 {
+		t.Fatalf("expected HexPool NOT queried when public cloud_share succeeded, got searchCalls=%d receiveCalls=%d", hpDel.searchCalls, hpDel.receiveCalls)
 	}
 
-	// Verify fallback when L0 fails: create second movie where HexPool fails -> L2 cloud_share succeeds.
-	meta.details[991574] = &organizer.TMDBSubscriptionDetails{
-		Kind:          "movie",
-		TMDBID:        991574,
-		Title:         "盗梦空间",
-		OriginalTitle: "Inception",
-		Year:          2010,
-		ReleaseDate:   "2010-07-16",
-	}
-	hpDel.receiveErr = fmt.Errorf("no online holders")
+	// Case 2: No public cloud_share (only magnet offline + HexPool) -> lazily queries HexPool and prefers hexpool_rapid over cloud_offline.
 	hpDel.items = []vfsplugin.SourceItem{{
 		SourceKind: "hexpool_rapid",
 		Provider:   "115",
@@ -121,12 +132,13 @@ func TestHexPoolL0PriorityAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create sub2: %v", err)
 	}
-	_, _ = svc.IngestSourceItems(context.Background(), "pansou", []vfsplugin.SourceItem{{
-		SourceKind:  "cloud_share",
-		Provider:    "115",
+	_, _ = svc.IngestSourceItems(context.Background(), "tg", []vfsplugin.SourceItem{{
+		SourceKind:  "magnet",
+		Provider:    "magnet",
 		Title:       "Inception.2010.2160p.WEB-DL.H265.中字",
 		Subtitle:    "盗梦空间 简繁中字",
-		DownloadURL: "https://115cdn.com/s/sw_inception",
+		DownloadURL: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+		InfoHash:    "0123456789abcdef0123456789abcdef01234567",
 		TMDBID:      991574,
 		SizeBytes:   8 * 1024 * 1024 * 1024,
 	}}, false)
@@ -135,12 +147,159 @@ func TestHexPoolL0PriorityAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("search dispatch sub2: %v", err)
 	}
-	if rep2.DispatchedUnits != 1 || len(hpDel.transferReqs) != 1 {
-		t.Fatalf("expected fallback from failed L0 hexpool_rapid to L2 cloud_share, got rep2=%+v shares=%d", rep2, len(hpDel.transferReqs))
+	if hpDel.searchCalls != 1 || hpDel.receiveCalls != 1 || rep2.DispatchedUnits != 1 {
+		t.Fatalf("expected lazy HexPool search & rapid dispatch, got search=%d recv=%d rep2=%+v", hpDel.searchCalls, hpDel.receiveCalls, rep2)
 	}
-	// Verify wanted item is fulfilled
-	items, _ := svc.store.Subscriptions.ListWantedBySubscription(svc.store.DB, sub2.ID, true)
+	if len(rep2.DeliveryMethods) == 0 || rep2.DeliveryMethods[0] != "hexpool_rapid" {
+		t.Fatalf("expected hexpool_rapid ahead of cloud_offline, got %+v", rep2.DeliveryMethods)
+	}
+}
+
+func TestHexPoolCustomFirstOrderAndFallbackToShare(t *testing.T) {
+	meta := &fakeMetaProvider{
+		details: map[int]*organizer.TMDBSubscriptionDetails{
+			991575: {
+				Kind:          "movie",
+				TMDBID:        991575,
+				Title:         "沙丘",
+				OriginalTitle: "Dune",
+				Year:          2021,
+				ReleaseDate:   "2021-10-22",
+			},
+		},
+	}
+	svc, _ := newTestService(t, meta)
+	attachTestStorageCfg(svc)
+
+	hpDel := &fakeHexPoolDelivery{
+		fakeDeliveryBackend: &fakeDeliveryBackend{
+			provider: "115",
+		},
+		receiveErr: fmt.Errorf("no online holders"),
+		items: []vfsplugin.SourceItem{{
+			SourceKind: "hexpool_rapid",
+			Provider:   "115",
+			ExternalID: "FEDCBA9876543210FEDCBA9876543210FEDCBA98",
+			Title:      "Dune.2021.2160p.WEB-DL.H265.中字.mkv",
+			Subtitle:   "沙丘 简繁中字",
+			SHA1:       "FEDCBA9876543210FEDCBA9876543210FEDCBA98",
+			TMDBID:     991575,
+			SizeBytes:  12 * 1024 * 1024 * 1024,
+		}},
+	}
+	svc.SetDeliveryBackend(hpDel)
+
+	sub, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind:            "movie",
+		TMDBID:          991575,
+		TargetStorageID: "s115",
+		SelectionMode:   "smart",
+		DeliveryOrder:   []string{"hexpool_rapid", "cloud_share"},
+	})
+	if err != nil {
+		t.Fatalf("create sub: %v", err)
+	}
+	_, _ = svc.IngestSourceItems(context.Background(), "pansou", []vfsplugin.SourceItem{{
+		SourceKind:  "cloud_share",
+		Provider:    "115",
+		Title:       "Dune.2021.2160p.WEB-DL.H265.中字",
+		Subtitle:    "沙丘 简繁中字",
+		DownloadURL: "https://115cdn.com/s/sw_dune",
+		TMDBID:      991575,
+		SizeBytes:   12 * 1024 * 1024 * 1024,
+	}}, false)
+
+	rep, err := svc.SearchAndDispatchSubscription(context.Background(), sub.ID, true)
+	if err != nil {
+		t.Fatalf("search dispatch: %v", err)
+	}
+	if hpDel.receiveCalls != 1 || rep.DispatchedUnits != 1 || len(hpDel.transferReqs) != 1 {
+		t.Fatalf("expected custom-first hexpool attempt then fallback to cloud_share, got recv=%d rep=%+v shares=%d", hpDel.receiveCalls, rep, len(hpDel.transferReqs))
+	}
+	items, _ := svc.store.Subscriptions.ListWantedBySubscription(svc.store.DB, sub.ID, true)
 	if len(items) != 1 || (items[0].Status != database.WantedStatusFulfilled && items[0].Status != database.WantedStatusOrganizing) {
 		t.Fatalf("expected fulfilled/organizing wanted item after fallback, got %+v", items)
+	}
+}
+
+func TestGrabWantedItemNowQueriesHexPoolLazily(t *testing.T) {
+	meta := &fakeMetaProvider{
+		details: map[int]*organizer.TMDBSubscriptionDetails{
+			991576: {
+				Kind:          "tv",
+				TMDBID:        991576,
+				Title:         "三体",
+				OriginalTitle: "Three-Body",
+				Year:          2023,
+				Seasons: []organizer.TMDBSubscriptionSeason{{
+					SeasonNumber: 1,
+					EpisodeCount: 2,
+				}},
+			},
+		},
+	}
+	svc, _ := newTestService(t, meta)
+	attachTestStorageCfg(svc)
+
+	hpDel := &fakeHexPoolDelivery{
+		fakeDeliveryBackend: &fakeDeliveryBackend{
+			provider: "115",
+		},
+		items: []vfsplugin.SourceItem{{
+			SourceKind: "hexpool_rapid",
+			Provider:   "115",
+			ExternalID: "1111222233334444555566667777888899990000",
+			Title:      "Three-Body.S01E01.2160p.WEB-DL.H265.中字.mkv",
+			Subtitle:   "三体 第1集 中字",
+			SHA1:       "1111222233334444555566667777888899990000",
+			TMDBID:     991576,
+			SizeBytes:  3 * 1024 * 1024 * 1024,
+		}},
+	}
+	svc.SetDeliveryBackend(hpDel)
+
+	sub, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind:            "tv",
+		TMDBID:          991576,
+		TargetStorageID: "s115",
+		SelectionMode:   "smart",
+		Seasons:         []int{1},
+	})
+	if err != nil {
+		t.Fatalf("create tv sub: %v", err)
+	}
+	wanted, _ := svc.store.Subscriptions.ListWantedBySubscription(svc.store.DB, sub.ID, true)
+	if len(wanted) < 2 {
+		t.Fatalf("expected 2 wanted episodes, got %d", len(wanted))
+	}
+
+	// Episode 1 has no public share -> GrabWantedItemNow should query HexPool live and dispatch it.
+	rep1, err := svc.GrabWantedItemNow(context.Background(), sub.ID, wanted[0].ID, 0)
+	if err != nil {
+		t.Fatalf("grab ep1: %v", err)
+	}
+	if hpDel.searchCalls != 1 || hpDel.receiveCalls != 1 || rep1.DispatchedUnits != 1 {
+		t.Fatalf("expected GrabWantedItemNow to lazily query and dispatch via HexPool, got search=%d recv=%d rep=%+v", hpDel.searchCalls, hpDel.receiveCalls, rep1)
+	}
+
+	// Episode 2 has a public cloud_share -> GrabWantedItemNow should use public share and skip HexPool query.
+	_, _ = svc.IngestSourceItems(context.Background(), "pansou", []vfsplugin.SourceItem{{
+		SourceKind:  "cloud_share",
+		Provider:    "115",
+		Title:       "Three-Body.S01E02.2160p.WEB-DL.H265.中字",
+		Subtitle:    "三体 第2集 中字",
+		DownloadURL: "https://115cdn.com/s/sw_threebody_e02",
+		TMDBID:      991576,
+		SizeBytes:   3 * 1024 * 1024 * 1024,
+	}}, false)
+	rep2, err := svc.GrabWantedItemNow(context.Background(), sub.ID, wanted[1].ID, 0)
+	if err != nil {
+		t.Fatalf("grab ep2: %v", err)
+	}
+	if rep2.DispatchedUnits != 1 || len(rep2.DeliveryMethods) == 0 || rep2.DeliveryMethods[0] != "cloud_share" {
+		t.Fatalf("expected ep2 to dispatch via public cloud_share, got rep2=%+v", rep2)
+	}
+	if hpDel.searchCalls != 1 {
+		t.Fatalf("expected HexPool NOT queried for ep2 when public share succeeded, got searchCalls=%d", hpDel.searchCalls)
 	}
 }

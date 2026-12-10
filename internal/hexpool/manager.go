@@ -249,6 +249,8 @@ type StatusSnapshot struct {
 	WSLastError         string              `json:"ws_last_error,omitempty"`
 	WSConnectedAt       *time.Time          `json:"ws_connected_at,omitempty"`
 	PublishedCount      int64               `json:"published_count"`
+	PoolTotalResources  *int64              `json:"pool_total_resources,omitempty"`
+	PoolOnlineResources *int64              `json:"pool_online_resources,omitempty"`
 	TodayAssists        int64               `json:"today_assists"`
 	AssistEnabled       bool                `json:"assist_enabled"`
 	AssistQuota         AssistQuotaSnapshot `json:"assist_quota"`
@@ -310,6 +312,38 @@ func (m *Manager) Status() StatusSnapshot {
 		LastSyncError:       lastSyncErr,
 		LastSyncSummary:     lastSyncSummary,
 	}
+}
+
+// FetchPoolResourceCounts queries the gateway with a short timeout to get total and online resource counts.
+// Failures degrade gracefully to nil without blocking status responses.
+func (m *Manager) FetchPoolResourceCounts(ctx context.Context) (*int64, *int64) {
+	cfg := m.currentConfig()
+	if !cfg.Enabled || strings.TrimSpace(cfg.PoolURL) == "" || strings.TrimSpace(cfg.NodeToken) == "" {
+		return nil, nil
+	}
+	gw := m.GatewayClient()
+	reqCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+
+	var total, online *int64
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if resp, err := gw.BrowseResources(reqCtx, BrowseQuery{Page: 1, PageSize: 1}); err == nil && resp != nil {
+			v := resp.Total
+			total = &v
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if resp, err := gw.BrowseResources(reqCtx, BrowseQuery{OnlineOnly: true, Page: 1, PageSize: 1}); err == nil && resp != nil {
+			v := resp.Total
+			online = &v
+		}
+	}()
+	wg.Wait()
+	return total, online
 }
 
 // ---- WebSocket Reverse Tunnel Loop ----

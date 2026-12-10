@@ -52,11 +52,11 @@ import type {
 } from "./subscriptions/types"
 
 const DELIVERY_LABELS: Record<string, string> = {
-  hexpool_rapid: "L0 HexPool 秒传",
   pinned_share: "L1 分享追更",
   cloud_share: "L2 云分享直存",
-  cloud_offline: "L3 云离线",
-  pt_upload: "L4 PT 暂存入云",
+  hexpool_rapid: "L3 HexPool 秒传",
+  cloud_offline: "L4 云离线",
+  pt_upload: "L5 PT 暂存入云",
 }
 
 const TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w342"
@@ -655,7 +655,7 @@ export default function SubscriptionsPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-foreground">资源订阅</h1>
           <p className="mt-1 text-xs text-muted-foreground">
-            Cloud-First 五级云优先（HexPool 秒传 / 分享追更 / 多源网盘 / 云离线 / PT 兜底）· 所有 STRM 永远指向云端网盘
+            Cloud-First 五级云优先（分享追更 / 多源网盘 / HexPool 秒传 / 云离线 / PT 兜底）· 所有 STRM 永远指向云端网盘
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

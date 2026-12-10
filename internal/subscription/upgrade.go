@@ -173,7 +173,18 @@ func (s *Service) evaluateUpgradeCandidates(
 	seasons []database.MediaSeason,
 	candidates []database.ResourceCandidate,
 ) (dispatched int, usedMethods []string, warnings []string) {
-	if !sub.UpgradeEnabled || len(candidates) == 0 {
+	return s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, s.effectiveDeliveryOrder(sub))
+}
+
+func (s *Service) evaluateUpgradeCandidatesWithOrder(
+	ctx context.Context,
+	sub *database.Subscription,
+	media *database.MediaItem,
+	seasons []database.MediaSeason,
+	candidates []database.ResourceCandidate,
+	deliveryOrder []string,
+) (dispatched int, usedMethods []string, warnings []string) {
+	if !sub.UpgradeEnabled || len(candidates) == 0 || len(deliveryOrder) == 0 {
 		return 0, nil, nil
 	}
 
@@ -203,7 +214,6 @@ func (s *Service) evaluateUpgradeCandidates(
 	}
 
 	ident := mediaIdentityFromDB(media, seasons)
-	deliveryOrder := s.effectiveDeliveryOrder(sub)
 	storageID := s.resolveTargetStorageID(sub)
 	storageProvider := ""
 	if s.delivery != nil && storageID != "" {

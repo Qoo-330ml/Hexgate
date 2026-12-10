@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -63,6 +64,11 @@ type Server struct {
 	inFlightMu   sync.Mutex
 	inFlightReqs map[string]struct{}
 
+	nodeLoadMu        sync.Mutex
+	nodeInFlight      map[string]int
+	nodeLastDispatch  map[string]time.Time
+	nodeRecentAssists map[string][]time.Time
+
 	engine *gin.Engine
 }
 
@@ -102,6 +108,9 @@ func NewServer(opts Options) (*Server, error) {
 		allowPrivateCallbacks: opts.AllowPrivateCallbacks,
 		cooldowns:             make(map[string]time.Time),
 		inFlightReqs:          make(map[string]struct{}),
+		nodeInFlight:          make(map[string]int),
+		nodeLastDispatch:      make(map[string]time.Time),
+		nodeRecentAssists:     make(map[string][]time.Time),
 	}
 	genPass, err := s.ensureAdminAccount(opts.AdminUsername, opts.AdminPassword, opts.ResetAdminPassword)
 	if err != nil {
@@ -626,7 +635,11 @@ func (s *Server) handleListResources(c *gin.Context) {
 	tx := s.db.Model(&GatewayResource{})
 	if q != "" {
 		like := "%" + q + "%"
-		tx = tx.Where("file_name LIKE ? OR tmdb_title LIKE ? OR sha1 LIKE ?", like, like, like)
+		if qID, err := strconv.Atoi(q); err == nil && qID > 0 && tmdbID == 0 {
+			tx = tx.Where("file_name LIKE ? OR tmdb_title LIKE ? OR sha1 LIKE ? OR tmdb_id = ?", like, like, like, qID)
+		} else {
+			tx = tx.Where("file_name LIKE ? OR tmdb_title LIKE ? OR sha1 LIKE ?", like, like, like)
+		}
 	}
 	if mediaType != "" {
 		tx = tx.Where("media_type = ?", mediaType)
@@ -838,11 +851,15 @@ func (s *Server) handleChallenge(c *gin.Context) {
 	}
 
 	type candidate struct {
-		holder   GatewayResourceHolder
-		node     GatewayNode
-		wsOnline bool
-		hasHook  bool
+		holder        GatewayResourceHolder
+		node          GatewayNode
+		wsOnline      bool
+		hasHook       bool
+		inFlight      int
+		recentAssists int
+		nodeLastAt    time.Time
 	}
+	nowSnap := time.Now().UTC()
 	candidates := make([]candidate, 0, len(holders))
 	for _, h := range holders {
 		n, ok := nodeByID[h.NodeID]
@@ -854,11 +871,15 @@ func (s *Server) handleChallenge(c *gin.Context) {
 		if !online && !hasHook {
 			continue
 		}
+		inFlight, recentCnt, nodeLastAt := s.snapshotNodeLoad(n.NodeID, n.LastAssistAt, nowSnap)
 		candidates = append(candidates, candidate{
-			holder:   h,
-			node:     n,
-			wsOnline: online,
-			hasHook:  hasHook,
+			holder:        h,
+			node:          n,
+			wsOnline:      online,
+			hasHook:       hasHook,
+			inFlight:      inFlight,
+			recentAssists: recentCnt,
+			nodeLastAt:    nodeLastAt,
 		})
 	}
 	if len(candidates) == 0 {
@@ -873,13 +894,26 @@ func (s *Server) handleChallenge(c *gin.Context) {
 		return
 	}
 
-	// Rank: WS online first -> lower fail_count -> LRU (oldest last_assist_at).
+	// Shuffle before stable sorting so completely tied fresh nodes don't always hit the first registered node.
+	shuffleSlice(candidates)
+
+	// Rank: WS online -> lower holder fail_count -> lower live in-flight concurrency
+	// -> fewer recent assists (1h window) -> node-global LRU -> per-file LRU -> lower lifetime assists.
 	sort.SliceStable(candidates, func(i, j int) bool {
 		if candidates[i].wsOnline != candidates[j].wsOnline {
 			return candidates[i].wsOnline
 		}
 		if candidates[i].holder.FailCount != candidates[j].holder.FailCount {
 			return candidates[i].holder.FailCount < candidates[j].holder.FailCount
+		}
+		if candidates[i].inFlight != candidates[j].inFlight {
+			return candidates[i].inFlight < candidates[j].inFlight
+		}
+		if candidates[i].recentAssists != candidates[j].recentAssists {
+			return candidates[i].recentAssists < candidates[j].recentAssists
+		}
+		if !candidates[i].nodeLastAt.Equal(candidates[j].nodeLastAt) {
+			return candidates[i].nodeLastAt.Before(candidates[j].nodeLastAt)
 		}
 		ti := time.Time{}
 		if candidates[i].holder.LastAssistAt != nil {
@@ -889,7 +923,10 @@ func (s *Server) handleChallenge(c *gin.Context) {
 		if candidates[j].holder.LastAssistAt != nil {
 			tj = *candidates[j].holder.LastAssistAt
 		}
-		return ti.Before(tj)
+		if !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return candidates[i].node.AssistSuccessCount < candidates[j].node.AssistSuccessCount
 	})
 
 	overallCtx, overallCancel := context.WithTimeout(c.Request.Context(), s.totalChallengeTime)
@@ -907,6 +944,7 @@ func (s *Server) handleChallenge(c *gin.Context) {
 		attemptCtx, attemptCancel := context.WithTimeout(overallCtx, s.perHolderTimeout)
 		deadlineUnix := time.Now().Add(s.perHolderTimeout).Unix()
 
+		s.beginNodeChallenge(cand.node.NodeID, time.Now().UTC())
 		var resp hexpoolproto.ChallengeResponse
 		var callErr error
 		if cand.wsOnline {
@@ -937,17 +975,21 @@ func (s *Server) handleChallenge(c *gin.Context) {
 			})
 		}
 		attemptCancel()
+		s.endNodeChallenge(cand.node.NodeID)
 
 		now := time.Now().UTC()
 		if callErr == nil && resp.OK {
 			if signVal, err := hexpoolproto.ValidateSHA1(resp.SignVal); err == nil {
+				s.recordNodeAssistEvent(cand.node.NodeID, now)
 				_ = s.db.Model(&GatewayResourceHolder{}).Where("id = ?", cand.holder.ID).Updates(map[string]any{
 					"last_verified_at": &now,
 					"last_assist_at":   &now,
 					"fail_count":       0,
 				}).Error
-				_ = s.db.Model(&GatewayNode{}).Where("node_id = ?", cand.node.NodeID).
-					Update("assist_success_count", gorm.Expr("assist_success_count + 1")).Error
+				_ = s.db.Model(&GatewayNode{}).Where("node_id = ?", cand.node.NodeID).Updates(map[string]any{
+					"assist_success_count": gorm.Expr("assist_success_count + 1"),
+					"last_assist_at":       &now,
+				}).Error
 				s.recordAudit(reqID, requester.NodeID, cand.node.NodeID, sha1Norm, "ok", "", time.Since(startTime))
 				c.JSON(http.StatusOK, hexpoolproto.ChallengeResponse{
 					RequestID:       reqID,
@@ -985,8 +1027,15 @@ func (s *Server) handleChallenge(c *gin.Context) {
 				"fail_count":     gorm.Expr("fail_count + 1"),
 			}).Error
 		}
-		_ = s.db.Model(&GatewayNode{}).Where("node_id = ?", cand.node.NodeID).
-			Update("assist_fail_count", gorm.Expr("assist_fail_count + 1")).Error
+		nodeUpdates := map[string]any{
+			"assist_fail_count": gorm.Expr("assist_fail_count + 1"),
+		}
+		if errCode == hexpoolproto.ErrCodeRateLimited {
+			// Push rate-limited node to the back of global LRU rotation so other files bypass it briefly.
+			s.recordNodeAssistEvent(cand.node.NodeID, now)
+			nodeUpdates["last_assist_at"] = &now
+		}
+		_ = s.db.Model(&GatewayNode{}).Where("node_id = ?", cand.node.NodeID).Updates(nodeUpdates).Error
 	}
 
 	s.recordAudit(reqID, requester.NodeID, "", sha1Norm, "failed", lastErrCode, time.Since(startTime))
@@ -1211,6 +1260,85 @@ func (s *Server) releaseInFlightRequestID(reqID string) {
 	s.inFlightMu.Lock()
 	delete(s.inFlightReqs, reqID)
 	s.inFlightMu.Unlock()
+}
+
+const nodeRecentAssistWindow = time.Hour
+
+func (s *Server) pruneRecentAssistsLocked(nodeID string, now time.Time) []time.Time {
+	cutoff := now.Add(-nodeRecentAssistWindow)
+	events := s.nodeRecentAssists[nodeID]
+	if len(events) == 0 {
+		return nil
+	}
+	kept := events[:0]
+	for _, ts := range events {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(s.nodeRecentAssists, nodeID)
+		return nil
+	}
+	s.nodeRecentAssists[nodeID] = kept
+	return kept
+}
+
+func (s *Server) snapshotNodeLoad(nodeID string, dbLastAssist *time.Time, now time.Time) (int, int, time.Time) {
+	s.nodeLoadMu.Lock()
+	defer s.nodeLoadMu.Unlock()
+	inFlight := s.nodeInFlight[nodeID]
+	recent := len(s.pruneRecentAssistsLocked(nodeID, now))
+	lastAt := time.Time{}
+	if dbLastAssist != nil {
+		lastAt = *dbLastAssist
+	}
+	if memLast, ok := s.nodeLastDispatch[nodeID]; ok && memLast.After(lastAt) {
+		lastAt = memLast
+	}
+	return inFlight, recent, lastAt
+}
+
+func (s *Server) beginNodeChallenge(nodeID string, now time.Time) {
+	s.nodeLoadMu.Lock()
+	s.nodeInFlight[nodeID]++
+	if prev, ok := s.nodeLastDispatch[nodeID]; !ok || now.After(prev) {
+		s.nodeLastDispatch[nodeID] = now
+	}
+	s.nodeLoadMu.Unlock()
+}
+
+func (s *Server) endNodeChallenge(nodeID string) {
+	s.nodeLoadMu.Lock()
+	if cur := s.nodeInFlight[nodeID]; cur <= 1 {
+		delete(s.nodeInFlight, nodeID)
+	} else {
+		s.nodeInFlight[nodeID] = cur - 1
+	}
+	s.nodeLoadMu.Unlock()
+}
+
+func (s *Server) recordNodeAssistEvent(nodeID string, now time.Time) {
+	s.nodeLoadMu.Lock()
+	kept := s.pruneRecentAssistsLocked(nodeID, now)
+	s.nodeRecentAssists[nodeID] = append(kept, now)
+	if prev, ok := s.nodeLastDispatch[nodeID]; !ok || now.After(prev) {
+		s.nodeLastDispatch[nodeID] = now
+	}
+	s.nodeLoadMu.Unlock()
+}
+
+func shuffleSlice[T any](items []T) {
+	n := len(items)
+	if n <= 1 {
+		return
+	}
+	var buf [8]byte
+	for i := n - 1; i > 0; i-- {
+		_, _ = rand.Read(buf[:])
+		j := int(binary.LittleEndian.Uint64(buf[:]) % uint64(i+1))
+		items[i], items[j] = items[j], items[i]
+	}
 }
 
 func isPrivateOrReservedIP(ip net.IP) bool {

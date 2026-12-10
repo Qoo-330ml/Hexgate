@@ -25,6 +25,7 @@ type GatewayNode struct {
 	CallbackSecret     string     `gorm:"size:128" json:"-"`
 	InvitedByCode      string     `gorm:"size:64" json:"invited_by_code,omitempty"`
 	LastSeenAt         *time.Time `json:"last_seen_at,omitempty"`
+	LastAssistAt       *time.Time `json:"last_assist_at,omitempty"`
 	AssistSuccessCount int64      `json:"assist_success_count"`
 	AssistFailCount    int64      `json:"assist_fail_count"`
 	CreatedAt          time.Time  `gorm:"autoCreateTime" json:"created_at"`

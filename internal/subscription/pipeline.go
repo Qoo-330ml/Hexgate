@@ -260,23 +260,8 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 		DryRun:         s.isDryRun(),
 	}
 
-	// Step 0: If L0 hexpool_rapid is enabled in delivery order and backend supports HexPool,
-	// query the private HexPool index first (zero share links, native TMDB metadata).
-	deliveryOrder := s.effectiveDeliveryOrder(sub)
-	if sliceContainsFold(deliveryOrder, "hexpool_rapid") && s.delivery != nil {
-		if hp, ok := s.delivery.(HexPoolDeliveryBackend); ok {
-			hpItems, hpErr := hp.SearchHexPool(ctx, media.TMDBID, media.Kind, media.Title)
-			if hpErr != nil {
-				report.Warnings = append(report.Warnings, fmt.Sprintf("HexPool 索引检索异常: %v", hpErr))
-			} else if len(hpItems) > 0 {
-				report.QueriedSources++
-				report.FetchedItems += len(hpItems)
-				_, _ = s.IngestSourceItems(ctx, "hexpool", hpItems, false)
-			}
-		}
-	}
-
 	// Step 1: If L1 pinned_share is present and enabled in delivery order, check it first.
+	deliveryOrder := s.effectiveDeliveryOrder(sub)
 	if sliceContainsFold(deliveryOrder, "pinned_share") && len(unmarshalPinnedShares(sub.PinnedSharesJSON)) > 0 {
 		sw, swErr := s.watchPinnedSharesForSubscription(ctx, sub, media, seasons, false)
 		if swErr != nil {
@@ -300,7 +285,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 		return report, nil
 	}
 
-	// Step 2: Active search across enabled source plugins bound to this subscription.
+	// Step 2: Active search across enabled public/external source plugins bound to this subscription.
 	if s.sources != nil && (len(pending) > 0 || (force && sub.UpgradeEnabled)) {
 		sourcesToQuery := s.selectSourcesForSubscription(sub)
 		queries := buildSearchQueries(media, pending)
@@ -339,27 +324,98 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 		}
 	}
 
-	// Step 3: Evaluate recent candidate pool against pending units and dispatch best candidates.
-	candidates, err := s.store.Subscriptions.ListRecentCandidates(s.store.DB, 250)
-	if err != nil {
-		return report, err
-	}
-	if len(pending) > 0 {
-		matched, dispatched, methods, warns := s.evaluateAndDispatchCandidates(ctx, sub, media, seasons, pending, candidates, false)
-		report.MatchedItems = matched
-		report.DispatchedUnits += dispatched
-		for _, m := range methods {
-			report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+	// Step 3: Evaluate candidates respecting delivery order, querying private HexPool lazily
+	// only when higher-priority public channels (e.g. cloud_share) did not satisfy all gaps.
+	hpRank := deliveryOrderIndex(deliveryOrder, "hexpool_rapid")
+	_, supportsHexPool := s.delivery.(HexPoolDeliveryBackend)
+	hasHexPool := hpRank >= 0 && supportsHexPool
+	preHexPoolOrder := preHexPoolPublicOrder(deliveryOrder, hpRank)
+
+	if hasHexPool && len(preHexPoolOrder) > 0 {
+		// Phase 3a: Try higher-priority public channels first without touching HexPool gateway.
+		candidates, err := s.store.Subscriptions.ListRecentCandidates(s.store.DB, 250)
+		if err != nil {
+			return report, err
 		}
-		report.Warnings = append(report.Warnings, warns...)
-	}
-	if sub.UpgradeEnabled {
-		upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidates(ctx, sub, media, seasons, candidates)
-		report.DispatchedUnits += upDispatched
-		for _, m := range upMethods {
-			report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+		publicMatched := 0
+		if len(pending) > 0 {
+			matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, pending, candidates, false, preHexPoolOrder)
+			publicMatched = matched
+			report.MatchedItems += matched
+			report.DispatchedUnits += dispatched
+			for _, m := range methods {
+				report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+			}
+			report.Warnings = append(report.Warnings, warns...)
 		}
-		report.Warnings = append(report.Warnings, upWarns...)
+		publicUpgradeDispatched := 0
+		if sub.UpgradeEnabled {
+			upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, preHexPoolOrder)
+			publicUpgradeDispatched = upDispatched
+			report.DispatchedUnits += upDispatched
+			for _, m := range upMethods {
+				report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+			}
+			report.Warnings = append(report.Warnings, upWarns...)
+		}
+
+		// Reload pending after public channels; only query HexPool if gaps remain (or upgrade still needed).
+		pending, err = s.pendingWantedItems(sub.ID)
+		if err != nil {
+			return report, err
+		}
+		needHexPoolForPending := len(pending) > 0 && !(s.isDryRun() && publicMatched >= len(pending))
+		needHexPoolForUpgrade := sub.UpgradeEnabled && publicUpgradeDispatched == 0 && (force || len(pending) == 0)
+		if needHexPoolForPending || needHexPoolForUpgrade {
+			s.searchHexPoolIntoPool(ctx, media, report)
+			candidates, err = s.store.Subscriptions.ListRecentCandidates(s.store.DB, 250)
+			if err != nil {
+				return report, err
+			}
+			if needHexPoolForPending {
+				matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, pending, candidates, false, deliveryOrder)
+				report.MatchedItems += matched
+				report.DispatchedUnits += dispatched
+				for _, m := range methods {
+					report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+				}
+				report.Warnings = append(report.Warnings, warns...)
+			}
+			if needHexPoolForUpgrade {
+				upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, deliveryOrder)
+				report.DispatchedUnits += upDispatched
+				for _, m := range upMethods {
+					report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+				}
+				report.Warnings = append(report.Warnings, upWarns...)
+			}
+		}
+	} else {
+		// Either HexPool is explicitly prioritized ahead of public share channels, or HexPool is disabled.
+		if hasHexPool && (len(pending) > 0 || (force && sub.UpgradeEnabled)) {
+			s.searchHexPoolIntoPool(ctx, media, report)
+		}
+		candidates, err := s.store.Subscriptions.ListRecentCandidates(s.store.DB, 250)
+		if err != nil {
+			return report, err
+		}
+		if len(pending) > 0 {
+			matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, pending, candidates, false, deliveryOrder)
+			report.MatchedItems = matched
+			report.DispatchedUnits += dispatched
+			for _, m := range methods {
+				report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+			}
+			report.Warnings = append(report.Warnings, warns...)
+		}
+		if sub.UpgradeEnabled {
+			upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, deliveryOrder)
+			report.DispatchedUnits += upDispatched
+			for _, m := range upMethods {
+				report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+			}
+			report.Warnings = append(report.Warnings, upWarns...)
+		}
 	}
 
 	// Step 4: Back off remaining still-wanted items (respecting shorter smart-waiting deadlines) and log folded search summary.
@@ -417,52 +473,93 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 		return nil, fmt.Errorf("工单不属于该订阅")
 	}
 
-	var candidates []database.ResourceCandidate
+	report := &SearchDispatchReport{
+		SubscriptionID: sub.ID,
+		Title:          media.Title,
+		DryRun:         s.isDryRun(),
+	}
+
 	if candidateID > 0 {
 		cand, cErr := s.store.Subscriptions.GetCandidateByID(s.store.DB, candidateID)
 		if cErr != nil {
 			return nil, fmt.Errorf("未找到指定候选: %w", cErr)
 		}
-		candidates = []database.ResourceCandidate{*cand}
-	} else {
-		// Trigger a live search first if sources are available, then evaluate pool.
-		if s.sources != nil {
-			for _, src := range s.selectSourcesForSubscription(sub) {
-				if !hasSourceCap(src.Capabilities, vfsplugin.CapSourceSearch) {
-					continue
-				}
-				q := media.Title
-				if media.Kind == "tv" && wanted.SeasonNumber > 0 && wanted.EpisodeNumber > 0 {
-					q = fmt.Sprintf("%s S%02dE%02d", media.Title, wanted.SeasonNumber, wanted.EpisodeNumber)
-				}
-				if res, sErr := s.sources.SearchSource(ctx, src.ID, vfsplugin.SourceSearchRequest{
-					Query:   q,
-					TMDBID:  media.TMDBID,
-					IMDbID:  media.IMDbID,
-					Kind:    media.Kind,
-					Year:    media.Year,
-					Season:  wanted.SeasonNumber,
-					Episode: wanted.EpisodeNumber,
-					Limit:   30,
-				}); sErr == nil && res != nil && len(res.Items) > 0 {
-					_, _ = s.IngestSourceItems(ctx, src.ID, res.Items, false)
-				}
-			}
-		}
-		candidates, _ = s.store.Subscriptions.ListRecentCandidates(s.store.DB, 200)
+		matched, dispatched, methods, warns := s.evaluateAndDispatchCandidates(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, []database.ResourceCandidate{*cand}, true)
+		report.MatchedItems = matched
+		report.DispatchedUnits = dispatched
+		report.DeliveryMethods = methods
+		report.Warnings = warns
+		s.recomputeStatusNow(sub, media, seasons)
+		return report, nil
 	}
 
-	matched, dispatched, methods, warns := s.evaluateAndDispatchCandidates(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates, true)
+	// Trigger a live search across public/external sources first.
+	if s.sources != nil {
+		for _, src := range s.selectSourcesForSubscription(sub) {
+			if !hasSourceCap(src.Capabilities, vfsplugin.CapSourceSearch) {
+				continue
+			}
+			report.QueriedSources++
+			q := media.Title
+			if media.Kind == "tv" && wanted.SeasonNumber > 0 && wanted.EpisodeNumber > 0 {
+				q = fmt.Sprintf("%s S%02dE%02d", media.Title, wanted.SeasonNumber, wanted.EpisodeNumber)
+			}
+			if res, sErr := s.sources.SearchSource(ctx, src.ID, vfsplugin.SourceSearchRequest{
+				Query:   q,
+				TMDBID:  media.TMDBID,
+				IMDbID:  media.IMDbID,
+				Kind:    media.Kind,
+				Year:    media.Year,
+				Season:  wanted.SeasonNumber,
+				Episode: wanted.EpisodeNumber,
+				Limit:   30,
+			}); sErr == nil && res != nil && len(res.Items) > 0 {
+				report.FetchedItems += len(res.Items)
+				_, _ = s.IngestSourceItems(ctx, src.ID, res.Items, false)
+			}
+		}
+	}
+
+	deliveryOrder := s.effectiveDeliveryOrder(sub)
+	hpRank := deliveryOrderIndex(deliveryOrder, "hexpool_rapid")
+	_, supportsHexPool := s.delivery.(HexPoolDeliveryBackend)
+	hasHexPool := hpRank >= 0 && supportsHexPool
+	preHexPoolOrder := preHexPoolPublicOrder(deliveryOrder, hpRank)
+
+	if hasHexPool && len(preHexPoolOrder) > 0 {
+		candidates, _ := s.store.Subscriptions.ListRecentCandidates(s.store.DB, 200)
+		matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates, true, preHexPoolOrder)
+		report.MatchedItems += matched
+		report.DispatchedUnits += dispatched
+		for _, m := range methods {
+			report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+		}
+		report.Warnings = append(report.Warnings, warns...)
+		if dispatched == 0 && !(s.isDryRun() && matched > 0) {
+			s.searchHexPoolIntoPool(ctx, media, report)
+			candidates, _ = s.store.Subscriptions.ListRecentCandidates(s.store.DB, 200)
+			matched2, dispatched2, methods2, warns2 := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates, true, deliveryOrder)
+			report.MatchedItems += matched2
+			report.DispatchedUnits += dispatched2
+			for _, m := range methods2 {
+				report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+			}
+			report.Warnings = append(report.Warnings, warns2...)
+		}
+	} else {
+		if hasHexPool {
+			s.searchHexPoolIntoPool(ctx, media, report)
+		}
+		candidates, _ := s.store.Subscriptions.ListRecentCandidates(s.store.DB, 200)
+		matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates, true, deliveryOrder)
+		report.MatchedItems = matched
+		report.DispatchedUnits = dispatched
+		report.DeliveryMethods = methods
+		report.Warnings = append(report.Warnings, warns...)
+	}
+
 	s.recomputeStatusNow(sub, media, seasons)
-	return &SearchDispatchReport{
-		SubscriptionID:  sub.ID,
-		Title:           media.Title,
-		MatchedItems:    matched,
-		DispatchedUnits: dispatched,
-		DeliveryMethods: methods,
-		DryRun:          s.isDryRun(),
-		Warnings:        warns,
-	}, nil
+	return report, nil
 }
 
 // RunPinnedShareWatch inspects L1 pinned share links for one subscription (subscriptionID > 0)
@@ -906,12 +1003,24 @@ func (s *Service) evaluateAndDispatchCandidates(
 	candidates []database.ResourceCandidate,
 	forceImmediate bool,
 ) (matchedCount int, dispatchedUnits int, usedMethods []string, warnings []string) {
-	if len(pending) == 0 || len(candidates) == 0 {
+	return s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, pending, candidates, forceImmediate, s.effectiveDeliveryOrder(sub))
+}
+
+func (s *Service) evaluateAndDispatchCandidatesWithOrder(
+	ctx context.Context,
+	sub *database.Subscription,
+	media *database.MediaItem,
+	seasons []database.MediaSeason,
+	pending []database.SubscriptionWantedItem,
+	candidates []database.ResourceCandidate,
+	forceImmediate bool,
+	deliveryOrder []string,
+) (matchedCount int, dispatchedUnits int, usedMethods []string, warnings []string) {
+	if len(pending) == 0 || len(candidates) == 0 || len(deliveryOrder) == 0 {
 		return 0, 0, nil, nil
 	}
 
 	ident := mediaIdentityFromDB(media, seasons)
-	deliveryOrder := s.effectiveDeliveryOrder(sub)
 	storageID := s.resolveTargetStorageID(sub)
 	storageProvider := ""
 	if s.delivery != nil && storageID != "" {
@@ -1230,7 +1339,7 @@ func (s *Service) executeCloudDelivery(
 			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 				SubscriptionID: sub.ID,
 				EventType:      "dry_run_hexpool_rapid",
-				Summary:        fmt.Sprintf("[演练] 命中 HexPool L0 协作秒传候选（%d 单元）: %s", len(claimedIDs), sc.cand.Title),
+				Summary:        fmt.Sprintf("[演练] 命中 HexPool 协作秒传候选（%d 单元）: %s", len(claimedIDs), sc.cand.Title),
 			})
 			return 0, nil
 		}
@@ -1265,7 +1374,7 @@ func (s *Service) executeCloudDelivery(
 			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 				SubscriptionID: sub.ID,
 				EventType:      "hexpool_rapid_failed",
-				Summary:        fmt.Sprintf("HexPool L0 秒传失败（%s），将自动回落后续通道: %v", sc.cand.Title, hpErr),
+				Summary:        fmt.Sprintf("HexPool 协作秒传失败（%s），将自动回落后续通道: %v", sc.cand.Title, hpErr),
 			})
 			return 0, hpErr
 		}
@@ -1273,7 +1382,7 @@ func (s *Service) executeCloudDelivery(
 		_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 			SubscriptionID: sub.ID,
 			EventType:      "hexpool_rapid_succeeded",
-			Summary:        fmt.Sprintf("HexPool L0 协作秒传成功（%d 单元）并入云: %s", len(claimedIDs), sc.cand.Title),
+			Summary:        fmt.Sprintf("HexPool 协作秒传成功（%d 单元）并入云: %s", len(claimedIDs), sc.cand.Title),
 		})
 		return len(claimedIDs), nil
 
@@ -1756,6 +1865,56 @@ func (s *Service) effectiveDeliveryOrder(sub *database.Subscription) []string {
 		return s.defaultDeliveryOrder()
 	}
 	return order
+}
+
+func deliveryOrderIndex(order []string, target string) int {
+	for i, step := range order {
+		if strings.EqualFold(strings.TrimSpace(step), target) {
+			return i
+		}
+	}
+	return -1
+}
+
+// preHexPoolPublicOrder returns non-pinned delivery channels that appear strictly before hexpool_rapid.
+func preHexPoolPublicOrder(order []string, hpRank int) []string {
+	if hpRank <= 0 || hpRank > len(order) {
+		return nil
+	}
+	out := make([]string, 0, hpRank)
+	for _, step := range order[:hpRank] {
+		norm := strings.ToLower(strings.TrimSpace(step))
+		if norm == "" || norm == "pinned_share" {
+			continue
+		}
+		out = append(out, norm)
+	}
+	return out
+}
+
+func (s *Service) searchHexPoolIntoPool(ctx context.Context, media *database.MediaItem, report *SearchDispatchReport) bool {
+	if s.delivery == nil {
+		return false
+	}
+	hp, ok := s.delivery.(HexPoolDeliveryBackend)
+	if !ok {
+		return false
+	}
+	hpItems, hpErr := hp.SearchHexPool(ctx, media.TMDBID, media.Kind, media.Title)
+	if hpErr != nil {
+		if report != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("HexPool 索引检索异常: %v", hpErr))
+		}
+		return true
+	}
+	if len(hpItems) > 0 {
+		if report != nil {
+			report.QueriedSources++
+			report.FetchedItems += len(hpItems)
+		}
+		_, _ = s.IngestSourceItems(ctx, "hexpool", hpItems, false)
+	}
+	return true
 }
 
 func (s *Service) resolveTargetStorageID(sub *database.Subscription) string {

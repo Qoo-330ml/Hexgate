@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   CloudDownload,
   Folder,
@@ -12,8 +13,9 @@ import {
   Loader2,
   RefreshCw,
   Search,
+  Settings,
   Share2,
-  Shield,
+  SlidersHorizontal,
   Trash2,
   UserPlus,
   Wifi,
@@ -29,7 +31,7 @@ import { Switch } from "@/components/ui/switch"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { useToast } from "@/lib/toast"
 
-type HexPoolTab = "pool" | "shares" | "config" | "logs"
+type HexPoolTab = "search" | "shares" | "logs" | "config"
 
 type HexPoolConfig = {
   enabled: boolean
@@ -65,6 +67,8 @@ type HexPoolStatus = {
   ws_last_error?: string
   ws_connected_at?: string
   published_count: number
+  pool_total_resources?: number
+  pool_online_resources?: number
   today_assists: number
   assist_enabled: boolean
   assist_quota: {
@@ -155,7 +159,7 @@ const defaultConfig: HexPoolConfig = {
   callback_url: "",
   callback_secret: "",
   publish_driver: "",
-  publish_mode: "organizer",
+  publish_mode: "dirs",
   publish_dirs: [],
   auto_sync_interval_min: 0,
   assist_enabled: true,
@@ -196,28 +200,35 @@ export default function HexPoolPage() {
     },
     [toast]
   )
-  const [tab, setTab] = useState<HexPoolTab>("pool")
+
+  const [tab, setTab] = useState<HexPoolTab>("search")
   const [status, setStatus] = useState<HexPoolStatus | null>(null)
   const [cfg, setCfg] = useState<HexPoolConfig>(defaultConfig)
-  const [publishDirsText, setPublishDirsText] = useState("")
   const [accounts115, setAccounts115] = useState<Account115[]>([])
   const [saving, setSaving] = useState(false)
 
-  // Onboarding helpers
+  // Onboarding / settings UI states
+  const [joinMethod, setJoinMethod] = useState<"invite" | "apply">("invite")
+  const [showRejoin, setShowRejoin] = useState(false)
+  const [showAdvanced, setShowAdvanced] = useState(false)
   const [applyNote, setApplyNote] = useState("")
   const [inviteCode, setInviteCode] = useState("")
   const [joining, setJoining] = useState(false)
 
-  // Resource pool tab
-  const [poolQuery, setPoolQuery] = useState("")
-  const [poolTMDB, setPoolTMDB] = useState("")
+  // On-demand search tab (never auto-lists the full pool)
+  const [searchInput, setSearchInput] = useState("")
+  const [lastSearchedQuery, setLastSearchedQuery] = useState("")
   const [onlineOnly, setOnlineOnly] = useState(true)
+  const [hasSearched, setHasSearched] = useState(false)
   const [poolItems, setPoolItems] = useState<PoolResource[]>([])
   const [poolTotal, setPoolTotal] = useState(0)
   const [poolLoading, setPoolLoading] = useState(false)
   const [receivingSha, setReceivingSha] = useState<string | null>(null)
+  const searchSeqRef = useRef(0)
 
-  // Shares tab
+  // Shares tab (file list collapsed by default)
+  const [showSharesList, setShowSharesList] = useState(false)
+  const [sharesFilter, setSharesFilter] = useState("")
   const [shares, setShares] = useState<PublishedFile[]>([])
   const [sharesLoading, setSharesLoading] = useState(false)
   const [syncing, setSyncing] = useState(false)
@@ -231,7 +242,9 @@ export default function HexPoolPage() {
   const [logs, setLogs] = useState<TransferLog[]>([])
   const [logFilter, setLogFilter] = useState<"" | "assist" | "receive">("")
   const [logsLoading, setLogsLoading] = useState(false)
-  const poolSeqRef = useRef(0)
+
+  const isJoined = Boolean(status?.ws_connected || status?.approval_status === "approved" || (cfg.node_id && cfg.node_token))
+  const publishDirs = Array.isArray(cfg.publish_dirs) ? cfg.publish_dirs : []
 
   const loadStatus = useCallback(async (syncConfig = true) => {
     try {
@@ -246,7 +259,6 @@ export default function HexPoolPage() {
           publish_dirs: Array.isArray(data.config?.publish_dirs) ? data.config.publish_dirs : [],
         }
         setCfg(merged)
-        setPublishDirsText((merged.publish_dirs || []).join("\n"))
       }
     } catch (e) {
       showToast("加载 HexPool 状态失败", String(e), "error")
@@ -265,42 +277,66 @@ export default function HexPoolPage() {
     }
   }, [])
 
-  const loadPool = useCallback(async () => {
-    const seq = ++poolSeqRef.current
+  const runSearch = useCallback(async (rawQuery?: string, nextOnlineOnly?: boolean) => {
+    const keyword = (rawQuery ?? searchInput).trim()
+    if (!keyword) {
+      showToast("请输入搜索关键词", "支持片名、TMDB ID（如 tmdb:550）或 SHA1", "info")
+      return
+    }
+    const useOnlineOnly = nextOnlineOnly ?? onlineOnly
+    const seq = ++searchSeqRef.current
     setPoolLoading(true)
+    setHasSearched(true)
+    setLastSearchedQuery(keyword)
     try {
       const params = new URLSearchParams()
-      if (poolQuery.trim()) params.set("q", poolQuery.trim())
-      if (poolTMDB.trim()) params.set("tmdb_id", poolTMDB.trim())
-      if (onlineOnly) params.set("online_only", "true")
+      const tmdbMatch = keyword.match(/^tmdb[:\s#]+(\d+)$/i)
+      if (tmdbMatch) {
+        params.set("tmdb_id", tmdbMatch[1])
+      } else {
+        params.set("q", keyword)
+      }
+      if (useOnlineOnly) params.set("online_only", "true")
       params.set("page_size", "40")
       const res = await apiFetch(`/api/hexpool/browse?${params.toString()}`)
       const data = await res.json()
-      if (seq !== poolSeqRef.current) return
+      if (seq !== searchSeqRef.current) return
       if (!res.ok) throw new Error(data.error || "检索失败")
       setPoolItems(Array.isArray(data.items) ? data.items : [])
       setPoolTotal(Number(data.total || 0))
     } catch (e) {
-      if (seq !== poolSeqRef.current) return
-      showToast("检索资源池失败", String(e), "error")
+      if (seq !== searchSeqRef.current) return
+      showToast("搜索失败", String(e), "error")
     } finally {
-      if (seq === poolSeqRef.current) setPoolLoading(false)
+      if (seq === searchSeqRef.current) setPoolLoading(false)
     }
-  }, [onlineOnly, poolQuery, poolTMDB, showToast])
+  }, [onlineOnly, searchInput, showToast])
 
-  const loadShares = useCallback(async () => {
+  const clearSearch = () => {
+    searchSeqRef.current++
+    setSearchInput("")
+    setLastSearchedQuery("")
+    setHasSearched(false)
+    setPoolItems([])
+    setPoolTotal(0)
+    setPoolLoading(false)
+  }
+
+  const loadShares = useCallback(async (q = sharesFilter) => {
     setSharesLoading(true)
     try {
-      const res = await apiFetch("/api/hexpool/published?page_size=100")
+      const params = new URLSearchParams({ page_size: "100" })
+      if (q.trim()) params.set("q", q.trim())
+      const res = await apiFetch(`/api/hexpool/published?${params.toString()}`)
       const data = await res.json()
-      if (!res.ok) throw new Error(data.error || "加载白名单失败")
+      if (!res.ok) throw new Error(data.error || "加载共享列表失败")
       setShares(Array.isArray(data.items) ? data.items : [])
     } catch (e) {
-      showToast("加载我的共享失败", String(e), "error")
+      showToast("加载共享列表失败", String(e), "error")
     } finally {
       setSharesLoading(false)
     }
-  }, [showToast])
+  }, [sharesFilter, showToast])
 
   const loadLogs = useCallback(async () => {
     setLogsLoading(true)
@@ -308,39 +344,34 @@ export default function HexPoolPage() {
       const q = logFilter ? `?direction=${logFilter}&limit=100` : "?limit=100"
       const res = await apiFetch(`/api/hexpool/logs${q}`)
       const data = await res.json()
-      if (!res.ok) throw new Error(data.error || "加载日志失败")
+      if (!res.ok) throw new Error(data.error || "加载记录失败")
       setLogs(Array.isArray(data.items) ? data.items : [])
     } catch (e) {
-      showToast("加载审计日志失败", String(e), "error")
+      showToast("加载传输记录失败", String(e), "error")
     } finally {
       setLogsLoading(false)
     }
   }, [logFilter, showToast])
 
   useEffect(() => {
-    loadStatus()
-    loadAccounts()
+    void loadStatus()
+    void loadAccounts()
   }, [loadStatus, loadAccounts])
 
   useEffect(() => {
-    if (tab === "pool" && status?.enabled && cfg.pool_url) {
-      const timer = setTimeout(() => { void loadPool() }, 200)
-      return () => clearTimeout(timer)
-    }
-    if (tab === "shares") void loadShares()
     if (tab === "logs") void loadLogs()
-  }, [tab, status?.enabled, cfg.pool_url, loadPool, loadShares, loadLogs])
+  }, [tab, loadLogs])
 
-  const handleSaveConfig = async () => {
+  useEffect(() => {
+    if (tab === "shares" && showSharesList) {
+      void loadShares()
+    }
+  }, [tab, showSharesList, loadShares])
+
+  const handleSaveConfig = async (overrideCfg?: HexPoolConfig) => {
     setSaving(true)
     try {
-      const payload: HexPoolConfig = {
-        ...cfg,
-        publish_dirs: publishDirsText
-          .split("\n")
-          .map(s => s.trim())
-          .filter(Boolean),
-      }
+      const payload = overrideCfg ?? cfg
       const res = await apiFetch("/api/hexpool/config", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -348,10 +379,14 @@ export default function HexPoolPage() {
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || "保存失败")
-      setStatus(data.status)
-      showToast("HexPool 配置已保存并重载", undefined, "success")
+      setStatus(prev => ({
+        ...data.status,
+        pool_total_resources: data.status?.pool_total_resources ?? prev?.pool_total_resources,
+        pool_online_resources: data.status?.pool_online_resources ?? prev?.pool_online_resources,
+      }))
+      showToast("设置已保存", undefined, "success")
     } catch (e) {
-      showToast("保存配置失败", String(e), "error")
+      showToast("保存设置失败", String(e), "error")
     } finally {
       setSaving(false)
     }
@@ -373,10 +408,10 @@ export default function HexPoolPage() {
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || "提交申请失败")
-      showToast("接入申请已提交", data.message || "等待网关管理员审批", "success")
+      showToast("接入申请已提交", data.message || "等待管理员审批", "success")
       await loadStatus()
     } catch (e) {
-      showToast("提交接入申请失败", String(e), "error")
+      showToast("提交申请失败", String(e), "error")
     } finally {
       setJoining(false)
     }
@@ -387,15 +422,16 @@ export default function HexPoolPage() {
     try {
       const res = await apiFetch("/api/hexpool/apply/status", { method: "POST" })
       const data = await res.json()
-      if (!res.ok) throw new Error(data.error || "查询审批状态失败")
+      if (!res.ok) throw new Error(data.error || "查询审批失败")
       showToast(
-        data.activated ? "审批已通过并自动上线" : `当前审批状态: ${data.status}`,
+        data.activated ? "审批通过并已自动上线" : `当前状态：${data.status}`,
         data.message,
         data.activated ? "success" : "info"
       )
+      if (data.activated) setShowRejoin(false)
       await loadStatus()
     } catch (e) {
-      showToast("查询审批状态失败", String(e), "error")
+      showToast("查询审批失败", String(e), "error")
     } finally {
       setJoining(false)
     }
@@ -418,10 +454,11 @@ export default function HexPoolPage() {
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || "注册失败")
       setInviteCode("")
-      showToast("邀请码注册成功", "已自动保存节点凭证并接入网关", "success")
+      setShowRejoin(false)
+      showToast("已加入 HexPool 网关", undefined, "success")
       await loadStatus()
     } catch (e) {
-      showToast("邀请码注册失败", String(e), "error")
+      showToast("加入网关失败", String(e), "error")
     } finally {
       setJoining(false)
     }
@@ -441,20 +478,18 @@ export default function HexPoolPage() {
     async (targetPath: string, refresh = false) => {
       const driverID = resolve115DriverID(cfg.publish_driver)
       if (!driverID) {
-        showToast("未匹配到 115 账号", "请先选择有效的 115 发布账号后再浏览目录", "error")
+        showToast("未找到可用 115 账号", "请先在存储管理中接入 115", "error")
         return
       }
       setDirPickerLoading(true)
       try {
-        const params = new URLSearchParams()
-        params.set("driver_name", driverID)
+        const params = new URLSearchParams({ driver_name: driverID })
         if (targetPath) params.set("path", targetPath)
         if (refresh) params.set("refresh", "1")
         const res = await apiFetch(`/api/files/cloud/list?${params.toString()}`)
         const data = await res.json()
-        if (!res.ok) throw new Error(data.error || "读取 115 目录失败")
-        const list = Array.isArray(data.files) ? data.files : []
-        setDirPickerItems(list)
+        if (!res.ok) throw new Error(data.error || "读取目录失败")
+        setDirPickerItems(Array.isArray(data.files) ? data.files : [])
         setDirPickerPath(targetPath)
       } catch (e) {
         showToast("读取 115 目录失败", String(e), "error")
@@ -470,30 +505,23 @@ export default function HexPoolPage() {
     void loadDirPicker("")
   }
 
-  const parsedPublishDirs = publishDirsText
-    .split(/\r?\n/)
-    .map(s => s.trim())
-    .filter(Boolean)
-
   const addPublishDir = (dirPath: string) => {
     const clean = dirPath.trim()
     if (!clean) return
-    const next = Array.from(new Set([...parsedPublishDirs, clean]))
-    setPublishDirsText(next.join("\n"))
+    const next = Array.from(new Set([...publishDirs, clean]))
     setCfg(prev => ({ ...prev, publish_mode: "dirs", publish_dirs: next }))
-    showToast("已加入共享目录列表", clean, "success")
+    showToast("已添加共享目录", clean, "success")
   }
 
   const removePublishDir = (dirPath: string) => {
-    const next = parsedPublishDirs.filter(d => d !== dirPath)
-    setPublishDirsText(next.join("\n"))
+    const next = publishDirs.filter(d => d !== dirPath)
     setCfg(prev => ({ ...prev, publish_dirs: next }))
   }
 
   const handlePublishCurrentPickerDir = async (targetPath: string) => {
     const clean = targetPath.trim()
     if (!clean) {
-      showToast("请选择子目录", "请先进入一个具体影视目录再共享（避免扫描整个网盘根目录）", "error")
+      showToast("请选择具体子目录", "避免直接扫描整个网盘根目录", "error")
       return
     }
     setPublishingDir(true)
@@ -507,14 +535,15 @@ export default function HexPoolPage() {
         }),
       })
       const data = await res.json()
-      if (!res.ok) throw new Error(data.error || "扫描共享失败")
+      if (!res.ok) throw new Error(data.error || "共享失败")
       showToast(
-        "目录共享完成",
-        `在 ${clean} 发现 ${data.summary?.scanned ?? 0} 个视频，已上报网关 ${data.summary?.upserted ?? 0} 条`,
+        "目录已共享",
+        `扫描 ${data.summary?.scanned ?? 0} 个视频，上报 ${data.summary?.upserted ?? 0} 条`,
         "success"
       )
       setDirPickerOpen(false)
-      await Promise.all([loadShares(), loadStatus()])
+      await loadStatus(false)
+      if (showSharesList) await loadShares()
     } catch (e) {
       showToast("目录共享失败", String(e), "error")
     } finally {
@@ -522,35 +551,30 @@ export default function HexPoolPage() {
     }
   }
 
-  const handleSyncPublish = async (saveFirst = false) => {
+  const handleSyncPublish = async () => {
     setSyncing(true)
     try {
-      if (saveFirst) {
-        const dirs = publishDirsText
-          .split(/\r?\n/)
-          .map(s => s.trim())
-          .filter(Boolean)
-        const saveRes = await apiFetch("/api/hexpool/config", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...cfg, publish_dirs: dirs }),
-        })
-        const saveData = await saveRes.json()
-        if (!saveRes.ok) throw new Error(saveData.error || "保存共享设置失败")
-      }
+      const saveRes = await apiFetch("/api/hexpool/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(cfg),
+      })
+      const saveData = await saveRes.json()
+      if (!saveRes.ok) throw new Error(saveData.error || "保存共享设置失败")
+
       const res = await apiFetch("/api/hexpool/publish/sync", { method: "POST" })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || "同步失败")
       const pruned = Number(data.summary?.pruned ?? 0)
-      const prunePart = pruned > 0 ? `，自动下架 ${pruned} 条失效` : ""
       showToast(
-        "共享索引同步完成",
-        `扫描 ${data.summary?.scanned ?? 0} 个视频，本地白名单 ${data.summary?.local_enabled ?? 0} 条，上报网关 ${data.summary?.upserted ?? 0} 条${prunePart}`,
+        "共享同步完成",
+        `扫描 ${data.summary?.scanned ?? 0}，上报 ${data.summary?.upserted ?? 0}${pruned > 0 ? `，下架 ${pruned}` : ""}`,
         "success"
       )
-      await Promise.all([loadShares(), loadStatus(false)])
+      await loadStatus(false)
+      if (showSharesList) await loadShares()
     } catch (e) {
-      showToast("同步共享失败", String(e), "error")
+      showToast("同步失败", String(e), "error")
     } finally {
       setSyncing(false)
     }
@@ -574,7 +598,7 @@ export default function HexPoolPage() {
     try {
       const res = await apiFetch(`/api/hexpool/published/${item.id}`, { method: "DELETE" })
       if (!res.ok) throw new Error("下架失败")
-      showToast("已从本地白名单与网关下架", item.file_name, "success")
+      showToast("已下架共享", item.file_name, "success")
       await Promise.all([loadShares(), loadStatus(false)])
     } catch (e) {
       showToast("下架失败", String(e), "error")
@@ -595,63 +619,79 @@ export default function HexPoolPage() {
         }),
       })
       const data = await res.json()
-      if (!res.ok) throw new Error(data.error || "发起秒传失败")
-      showToast(
-        "已提交协作秒传任务",
-        `${item.file_name} (任务 ${data.task_id})，可在「协助与秒传记录」查看结果`,
-        "success"
-      )
+      if (!res.ok) throw new Error(data.error || "秒传提交失败")
+      showToast("已提交秒传", `${item.file_name}，可在「传输记录」查看结果`, "success")
     } catch (e) {
-      showToast("秒传提交失败", String(e), "error")
+      showToast("秒传失败", String(e), "error")
     } finally {
       setReceivingSha(null)
     }
   }
 
   const tabs: { id: HexPoolTab; label: string; icon: typeof Search }[] = [
-    { id: "pool", label: "资源池", icon: CloudDownload },
+    { id: "search", label: "资源搜索", icon: Search },
     { id: "shares", label: "我的共享", icon: Share2 },
-    { id: "config", label: "接入与风控配置", icon: Shield },
-    { id: "logs", label: "协助与秒传记录", icon: History },
+    { id: "logs", label: "传输记录", icon: History },
+    { id: "config", label: "设置", icon: Settings },
   ]
+
+  const statusBadgeText = status?.ws_connected
+    ? "已连接"
+    : status?.approval_status === "pending"
+      ? "待审批"
+      : status?.enabled
+        ? "未连接"
+        : "未启用"
+
+  const showAccountPicker = accounts115.length > 1 || Boolean(cfg.receive_driver) || Boolean(cfg.publish_driver)
 
   return (
     <div className="space-y-4">
+      {/* Compact Header & Status Strip */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight">HexPool 分布式协作秒传</h1>
+        <div className="space-y-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-lg font-semibold tracking-tight">HexPool 协作秒传</h1>
+            <Badge variant={status?.ws_connected ? "success" : "default"} className="gap-1 px-2 py-0.5 text-[11px]">
+              {status?.ws_connected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
+              {statusBadgeText}
+            </Badge>
+          </div>
           <p className="text-xs text-muted-foreground">
-            审批制私密网关 · 零 Cookie 出境 · 零 CDN 直链跨网 · 支持 115 status=7 Range 算签协作与 ed2k 离线兜底
+            圈内 115 互助秒传，按需搜索或由订阅公开渠道未命中时自动兜底
           </p>
         </div>
+
         <div className="flex items-center gap-2">
-          <Badge variant={status?.ws_connected ? "success" : "default"} className="gap-1.5 px-2.5 py-1">
-            {status?.ws_connected ? <Wifi className="h-3.5 w-3.5" /> : <WifiOff className="h-3.5 w-3.5" />}
-            {status?.ws_connected ? "WS 网关在线" : status?.enabled ? "未连接网关" : "未启用"}
-          </Badge>
           <Button variant="outline" size="sm" onClick={() => void loadStatus(true)}>
             <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
-            刷新状态
+            刷新
           </Button>
         </div>
       </div>
 
-      {/* Overview Stats */}
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+      {/* Compact Overview Cards */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-muted-foreground">节点审批状态</div>
-            <div className="mt-1 flex items-center gap-2 text-base font-semibold">
-              <span>{status?.approval_status || (status?.node_id ? "approved" : "未加入")}</span>
+            <div className="text-xs text-muted-foreground">HexPool 总资源数</div>
+            <div className="mt-1 text-xl font-semibold">
+              {typeof status?.pool_total_resources === "number"
+                ? status.pool_total_resources.toLocaleString("zh-CN")
+                : "-"}
             </div>
-            <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">{status?.node_id || "-"}</div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-4">
-            <div className="text-xs text-muted-foreground">已授权共享白名单</div>
-            <div className="mt-1 text-xl font-semibold">{status?.published_count ?? 0}</div>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">仅白名单 SHA1 可协助算签</div>
+            <div className="mt-0.5 text-[11px] text-muted-foreground">
+              {status?.enabled ? (
+                <>
+                  {typeof status?.pool_online_resources === "number"
+                    ? `在线可秒传 ${status.pool_online_resources.toLocaleString("zh-CN")} · `
+                    : ""}
+                  本机已共享 {(status?.published_count ?? 0).toLocaleString("zh-CN")}
+                </>
+              ) : (
+                "接入并启用网关后显示"
+              )}
+            </div>
           </CardContent>
         </Card>
         <Card>
@@ -661,23 +701,20 @@ export default function HexPoolPage() {
               {status?.today_assists ?? 0} / {status?.assist_quota?.daily_limit ?? cfg.assist_max_per_day}
             </div>
             <div className="mt-0.5 text-[11px] text-muted-foreground">
-              小时剩余 {status?.assist_quota?.hourly_remaining ?? cfg.assist_max_per_hour}
-            </div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-4">
-            <div className="text-xs text-muted-foreground">协助算签状态</div>
-            <div className="mt-1 text-base font-semibold">{status?.assist_enabled ? "已开启 (低优先级)" : "已关闭"}</div>
-            <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
-              {status?.ws_last_error || "不抢占 Emby 主播放队列"}
+              小时剩余 {status?.assist_quota?.hourly_remaining ?? cfg.assist_max_per_hour} · {status?.assist_enabled ? "协助已开启" : "协助已关闭"}
             </div>
           </CardContent>
         </Card>
       </div>
 
+      {status?.ws_last_error && (
+        <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+          网关连接异常：{status.ws_last_error}
+        </div>
+      )}
+
       {/* Tab Bar */}
-      <div className="flex flex-wrap gap-2 border-b border-border pb-2">
+      <div className="flex flex-wrap gap-1.5 border-b border-border pb-2">
         {tabs.map(t => {
           const Icon = t.icon
           return (
@@ -698,99 +735,125 @@ export default function HexPoolPage() {
         })}
       </div>
 
-      {/* Tab 1: Resource Pool */}
-      {tab === "pool" && (
+      {/* Tab 1: On-Demand Resource Search */}
+      {tab === "search" && (
         <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="text-sm">HexPool 圈内资源池</CardTitle>
-            <CardDescription className="text-xs">
-              按片名或 TMDB ID 检索在线持有人资源，点击「秒传到我的 115」直接触发协作入盘。
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-3">
+          <CardContent className="p-4 space-y-4">
             <div className="flex flex-wrap items-center gap-2">
-              <Input
-                value={poolQuery}
-                onChange={e => setPoolQuery(e.target.value)}
-                onKeyDown={e => e.key === "Enter" && loadPool()}
-                placeholder="搜索片名 / 文件名 / SHA1..."
-                className="w-60"
-              />
-              <Input
-                value={poolTMDB}
-                onChange={e => setPoolTMDB(e.target.value)}
-                onKeyDown={e => e.key === "Enter" && loadPool()}
-                placeholder="TMDB ID"
-                className="w-28"
-              />
+              <div className="relative flex-1 min-w-[220px] max-w-md">
+                <Input
+                  value={searchInput}
+                  onChange={e => setSearchInput(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === "Enter") void runSearch()
+                  }}
+                  placeholder="输入片名、TMDB ID 或 SHA1 搜索..."
+                  className="pr-8"
+                />
+                {searchInput && (
+                  <button
+                    type="button"
+                    onClick={clearSearch}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                    title="清空搜索"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
               <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <Switch checked={onlineOnly} onCheckedChange={setOnlineOnly} />
-                仅看在线源
+                <Switch
+                  checked={onlineOnly}
+                  onCheckedChange={checked => {
+                    setOnlineOnly(checked)
+                    if (hasSearched && lastSearchedQuery) {
+                      void runSearch(lastSearchedQuery, checked)
+                    }
+                  }}
+                />
+                仅在线
               </label>
-              <Button size="sm" onClick={loadPool} disabled={poolLoading}>
-                <Search className="mr-1.5 h-3.5 w-3.5" />
-                {poolLoading ? "检索中..." : "搜索"}
+              <Button size="sm" onClick={() => void runSearch()} disabled={poolLoading || !searchInput.trim() || !status?.enabled}>
+                {poolLoading ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Search className="mr-1.5 h-3.5 w-3.5" />}
+                搜索
               </Button>
-              <span className="ml-auto text-xs text-muted-foreground">共 {poolTotal} 条</span>
+              {hasSearched && (
+                <span className="ml-auto text-xs text-muted-foreground">匹配 {poolTotal} 条</span>
+              )}
             </div>
 
-            <div className="overflow-x-auto rounded-md border border-border">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-border bg-muted/40 text-muted-foreground">
-                  <tr>
-                    <th className="px-3 py-2">资源名称 / TMDB</th>
-                    <th className="px-3 py-2">规格</th>
-                    <th className="px-3 py-2">大小</th>
-                    <th className="px-3 py-2">在线源 / 兜底</th>
-                    <th className="px-3 py-2 text-right">操作</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {poolItems.length === 0 ? (
+            {!status?.enabled ? (
+              <div className="flex flex-col items-center justify-center gap-2 rounded-md border border-dashed border-border py-10 text-center text-xs text-muted-foreground">
+                <WifiOff className="h-5 w-5 opacity-60" />
+                <p>尚未接入 HexPool 网关</p>
+                <Button size="sm" variant="outline" onClick={() => setTab("config")}>
+                  前往设置接入
+                </Button>
+              </div>
+            ) : !hasSearched ? (
+              <div className="flex flex-col items-center justify-center gap-1.5 rounded-md border border-dashed border-border py-10 text-center text-xs text-muted-foreground">
+                <Search className="h-5 w-5 opacity-50" />
+                <p>默认不展示资源池列表，输入关键词后按需检索</p>
+              </div>
+            ) : poolLoading ? (
+              <div className="flex items-center justify-center py-10 text-xs text-muted-foreground">
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" /> 搜索中...
+              </div>
+            ) : poolItems.length === 0 ? (
+              <div className="rounded-md border border-dashed border-border py-10 text-center text-xs text-muted-foreground">
+                未找到「{lastSearchedQuery}」相关资源{onlineOnly ? "，可尝试关闭「仅在线」后重试" : ""}
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-md border border-border">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-border bg-muted/40 text-muted-foreground">
                     <tr>
-                      <td colSpan={5} className="px-3 py-8 text-center text-muted-foreground">
-                        {status?.enabled ? "暂无匹配资源，尝试取消「仅看在线源」或更换关键词" : "请先在「接入与风控配置」加入 HexPool 网关并启用"}
-                      </td>
+                      <th className="px-3 py-2">资源</th>
+                      <th className="px-3 py-2">规格 / 状态</th>
+                      <th className="px-3 py-2">大小</th>
+                      <th className="px-3 py-2 text-right">操作</th>
                     </tr>
-                  ) : (
-                    poolItems.map(item => (
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {poolItems.map(item => (
                       <tr key={item.sha1} className="hover:bg-muted/20">
                         <td className="px-3 py-2.5">
                           <div className="font-medium text-foreground">{item.tmdb_title || item.file_name}</div>
-                          <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">{item.file_name}</div>
+                          {item.tmdb_title && item.tmdb_title !== item.file_name && (
+                            <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">{item.file_name}</div>
+                          )}
                         </td>
-                        <td className="px-3 py-2.5 text-muted-foreground">
-                          <div className="flex flex-wrap gap-1">
-                            {item.tmdb_id ? <Badge variant="outline">TMDB {item.tmdb_id}</Badge> : null}
-                            {item.season ? <Badge variant="default">S{String(item.season).padStart(2, "0")}E{String(item.episode || 0).padStart(2, "0")}</Badge> : null}
-                            {item.quality ? <Badge variant="default">{item.quality}</Badge> : null}
-                          </div>
-                        </td>
-                        <td className="px-3 py-2.5 font-mono">{formatBytes(item.file_size)}</td>
                         <td className="px-3 py-2.5">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1">
+                            {item.season ? (
+                              <Badge variant="default">
+                                S{String(item.season).padStart(2, "0")}E{String(item.episode || 0).padStart(2, "0")}
+                              </Badge>
+                            ) : null}
+                            {item.quality ? <Badge variant="outline">{item.quality}</Badge> : null}
                             <Badge variant={item.online_holders_count > 0 ? "success" : "default"}>
-                              在线 {item.online_holders_count} / {item.total_holders_count}
+                              在线 {item.online_holders_count}
                             </Badge>
-                            {item.has_ed2k && <Badge variant="outline">ed2k</Badge>}
+                            {item.online_holders_count === 0 && item.has_ed2k && <Badge variant="outline">ed2k</Badge>}
                           </div>
                         </td>
-                        <td className="px-3 py-2.5 text-right">
+                        <td className="px-3 py-2.5 font-mono whitespace-nowrap">{formatBytes(item.file_size)}</td>
+                        <td className="px-3 py-2.5 text-right whitespace-nowrap">
                           <Button
                             size="sm"
                             disabled={receivingSha === item.sha1}
                             onClick={() => handleReceiveOne(item)}
                           >
                             <CloudDownload className="mr-1.5 h-3.5 w-3.5" />
-                            {receivingSha === item.sha1 ? "提交中..." : "秒传到我的 115"}
+                            {receivingSha === item.sha1 ? "提交中..." : "秒传到 115"}
                           </Button>
                         </td>
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </CardContent>
         </Card>
       )}
@@ -801,40 +864,56 @@ export default function HexPoolPage() {
           <CardHeader className="pb-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <CardTitle className="text-sm">我的授权共享白名单</CardTitle>
+                <CardTitle className="text-sm">共享范围与同步</CardTitle>
                 <CardDescription className="text-xs">
-                  源节点仅对下表已启用的本地白名单文件提供 status=7 Range 算签，PickCode 永远留在本地。
+                  仅授权共享的文件参与算签协作，PickCode 始终留在本地。
                 </CardDescription>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button size="sm" variant="outline" onClick={openDirPicker}>
-                  <FolderOpen className="mr-1.5 h-3.5 w-3.5" />
-                  浏览 115 目录选择
-                </Button>
-                <Button size="sm" onClick={() => handleSyncPublish(true)} disabled={syncing}>
+              <div className="flex items-center gap-2">
+                {cfg.publish_mode === "dirs" && (
+                  <Button size="sm" variant="outline" onClick={openDirPicker}>
+                    <FolderOpen className="mr-1.5 h-3.5 w-3.5" />
+                    选择目录
+                  </Button>
+                )}
+                <Button size="sm" onClick={handleSyncPublish} disabled={syncing}>
                   <RefreshCw className={cn("mr-1.5 h-3.5 w-3.5", syncing && "animate-spin")} />
-                  {syncing ? "扫描并同步中..." : "保存并立即扫描同步"}
+                  {syncing ? "同步中..." : "保存并同步"}
                 </Button>
               </div>
             </div>
           </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="rounded-lg border border-border bg-muted/20 p-3.5 space-y-3 text-xs">
-              <div className="grid gap-3 md:grid-cols-3">
+          <CardContent className="space-y-4 text-xs">
+            <div className={cn("grid gap-3", showAccountPicker ? "md:grid-cols-3" : "md:grid-cols-2")}>
+              <div className="space-y-1">
+                <label className="text-muted-foreground">共享方式</label>
+                <select
+                  value={cfg.publish_mode}
+                  onChange={e => setCfg(prev => ({ ...prev, publish_mode: e.target.value as HexPoolConfig["publish_mode"] }))}
+                  className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                >
+                  <option value="dirs">按指定 115 目录</option>
+                  <option value="organizer">已整理影片自动上报</option>
+                  <option value="manual">仅手动选择（在文件管理中共享）</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-muted-foreground">定时自动对账</label>
+                <select
+                  value={cfg.auto_sync_interval_min || 0}
+                  onChange={e => setCfg(prev => ({ ...prev, auto_sync_interval_min: Number(e.target.value) }))}
+                  className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                >
+                  <option value={0}>关闭（仅手动同步）</option>
+                  <option value={60}>每 1 小时</option>
+                  <option value={360}>每 6 小时（推荐）</option>
+                  <option value={720}>每 12 小时</option>
+                  <option value={1440}>每 24 小时</option>
+                </select>
+              </div>
+              {showAccountPicker && (
                 <div className="space-y-1">
-                  <label className="text-muted-foreground">共享来源模式</label>
-                  <select
-                    value={cfg.publish_mode}
-                    onChange={e => setCfg(prev => ({ ...prev, publish_mode: e.target.value as HexPoolConfig["publish_mode"] }))}
-                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
-                  >
-                    <option value="dirs">按指定 115 目录实时扫描（已有片库推荐）</option>
-                    <option value="organizer">已整理影片自动上报（需先走整理器）</option>
-                    <option value="manual">仅手动共享（在文件管理逐个选择）</option>
-                  </select>
-                </div>
-                <div className="space-y-1">
-                  <label className="text-muted-foreground">共享使用的 115 账号</label>
+                  <label className="text-muted-foreground">共享 115 账号</label>
                   <select
                     value={cfg.publish_driver}
                     onChange={e => setCfg(prev => ({ ...prev, publish_driver: e.target.value }))}
@@ -846,430 +925,144 @@ export default function HexPoolPage() {
                     ))}
                   </select>
                 </div>
-                <div className="space-y-1">
-                  <label className="text-muted-foreground">后台定时对账（自动同步增删）</label>
-                  <select
-                    value={cfg.auto_sync_interval_min || 0}
-                    onChange={e => setCfg(prev => ({ ...prev, auto_sync_interval_min: Number(e.target.value) }))}
-                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
-                  >
-                    <option value={0}>关闭（仅手动点击同步）</option>
-                    <option value={60}>每 1 小时自动对账</option>
-                    <option value={360}>每 6 小时自动对账（推荐）</option>
-                    <option value={720}>每 12 小时自动对账</option>
-                    <option value={1440}>每 24 小时自动对账</option>
-                  </select>
-                </div>
-              </div>
-              {status?.last_sync_at && (
-                <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                  <span>上次对账：{formatTime(status.last_sync_at)}</span>
-                  {status.last_sync_summary && (
-                    <span>
-                      （扫描 {status.last_sync_summary.scanned} / 下架失效 {status.last_sync_summary.pruned} / 上报 {status.last_sync_summary.upserted}）
-                    </span>
-                  )}
-                  {status.last_sync_error && <span className="text-destructive">异常：{status.last_sync_error}</span>}
-                </div>
-              )}
-
-              {cfg.publish_mode === "dirs" && (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-muted-foreground">要扫描共享的 115 目录（会自动递归过滤视频文件并识别片名/集数）</span>
-                    <button
-                      type="button"
-                      className="inline-flex items-center gap-1 text-primary hover:underline"
-                      onClick={openDirPicker}
-                    >
-                      <FolderPlus className="h-3.5 w-3.5" /> 从 115 网盘添加目录
-                    </button>
-                  </div>
-                  {parsedPublishDirs.length === 0 ? (
-                    <div className="rounded-md border border-dashed border-border px-3 py-2 text-muted-foreground">
-                      尚未选择目录。点击右上角「浏览 115 目录选择」勾选你的影视文件夹（如 <span className="font-mono">video/每日更新</span>），也可以直接在「文件管理」选中单个文件夹或电影点「共享到 HexPool」。
-                    </div>
-                  ) : (
-                    <div className="flex flex-wrap gap-1.5">
-                      {parsedPublishDirs.map(dir => (
-                        <span
-                          key={dir}
-                          className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs"
-                        >
-                          <Folder className="h-3.5 w-3.5 text-amber-500" />
-                          {dir}
-                          <button
-                            type="button"
-                            className="text-muted-foreground hover:text-destructive"
-                            onClick={() => removePublishDir(dir)}
-                            title="移除该目录"
-                          >
-                            <X className="h-3 w-3" />
-                          </button>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {cfg.publish_mode === "organizer" && (
-                <p className="text-muted-foreground">
-                  当前模式仅上报通过 Hexgate 整理器整理入库的影片；如果你的 115 片库原本就已整理好，请直接切换到上方「按指定 115 目录实时扫描」。
-                </p>
-              )}
-
-              {cfg.publish_mode === "manual" && (
-                <p className="text-muted-foreground">
-                  手动模式不会批量扫描目录。前往左侧「文件管理 → 云端存储（115）」，选中任意电影或文件夹点击「共享到 HexPool」即可精确加入下方白名单。
-                </p>
               )}
             </div>
 
-            <div className="overflow-x-auto rounded-md border border-border">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-border bg-muted/40 text-muted-foreground">
-                  <tr>
-                    <th className="px-3 py-2">文件名 / 路径</th>
-                    <th className="px-3 py-2">账号 / TMDB</th>
-                    <th className="px-3 py-2">大小</th>
-                    <th className="px-3 py-2">白名单状态</th>
-                    <th className="px-3 py-2 text-right">操作</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {sharesLoading ? (
-                    <tr><td colSpan={5} className="px-3 py-6 text-center text-muted-foreground">加载中...</td></tr>
-                  ) : shares.length === 0 ? (
-                    <tr><td colSpan={5} className="px-3 py-8 text-center text-muted-foreground">暂无共享记录，点击右上角「立即扫描并同步到网关」从已整理影片或指定目录导入。</td></tr>
-                  ) : (
-                    shares.map(item => (
-                      <tr key={item.id} className="hover:bg-muted/20">
-                        <td className="px-3 py-2.5">
-                          <div className="font-medium">{item.file_name}</div>
-                          <div className="font-mono text-[11px] text-muted-foreground">{item.file_path || item.sha1}</div>
-                        </td>
-                        <td className="px-3 py-2.5">
-                          <div className="flex flex-wrap gap-1">
-                            {item.driver_name && <Badge variant="outline">{item.driver_name}</Badge>}
-                            {item.publish_origin === "manual" ? (
-                              <Badge variant="outline">手动固定</Badge>
-                            ) : item.publish_origin === "dirs" ? (
-                              <Badge variant="default">目录对账</Badge>
-                            ) : item.publish_origin === "organizer" ? (
-                              <Badge variant="default">整理同步</Badge>
-                            ) : null}
-                            {item.tmdb_id ? <Badge variant="default">TMDB {item.tmdb_id}</Badge> : null}
-                            {item.ed2k ? <Badge variant="outline">ed2k</Badge> : null}
-                          </div>
-                        </td>
-                        <td className="px-3 py-2.5 font-mono">{formatBytes(item.file_size)}</td>
-                        <td className="px-3 py-2.5">
-                          <Switch checked={item.enabled} onCheckedChange={v => handleToggleShare(item, v)} />
-                        </td>
-                        <td className="px-3 py-2.5 text-right">
-                          <Button variant="ghost" size="sm" onClick={() => handleDeleteShare(item)}>
-                            <Trash2 className="h-3.5 w-3.5 text-destructive" />
-                          </Button>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </CardContent>
-        </Card>
-      )}
-
-      {/* Tab 3: Config & Onboarding */}
-      {tab === "config" && (
-        <div className="grid gap-4 lg:grid-cols-2">
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="text-sm">网关接入（审批制 / 邀请码）</CardTitle>
-              <CardDescription className="text-xs">
-                默认使用 WebSocket 反向隧道，家宽 NAS 无需公网 IP。加入私密网关可提交审批申请或使用好友发放的一次性邀请码。
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3 text-xs">
-              <div className="space-y-1">
-                <label className="text-muted-foreground">定时自动对账频率（低优先级自动新增与清理已删/移出文件）</label>
-                <select
-                  value={cfg.auto_sync_interval_min || 0}
-                  onChange={e => setCfg(prev => ({ ...prev, auto_sync_interval_min: Number(e.target.value) }))}
-                  className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
-                >
-                  <option value={0}>关闭（仅手动点击同步）</option>
-                  <option value={60}>每 1 小时</option>
-                  <option value={360}>每 6 小时（推荐）</option>
-                  <option value={720}>每 12 小时</option>
-                  <option value={1440}>每 24 小时</option>
-                </select>
-              </div>
-
-              <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
-                <div>
-                  <div className="font-medium">启用 HexPool 节点</div>
-                  <div className="text-[11px] text-muted-foreground">启用后自动维持与网关的 WS 长连接</div>
-                </div>
-                <Switch checked={cfg.enabled} onCheckedChange={v => setCfg(prev => ({ ...prev, enabled: v }))} />
-              </div>
-
-              <div className="space-y-1">
-                <label className="text-muted-foreground">HexPool 网关地址</label>
-                <Input
-                  value={cfg.pool_url}
-                  onChange={e => setCfg(prev => ({ ...prev, pool_url: e.target.value }))}
-                  placeholder="https://pool.example.com"
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label className="text-muted-foreground">本机节点昵称（展示给圈内好友）</label>
-                <Input
-                  value={cfg.node_name}
-                  onChange={e => setCfg(prev => ({ ...prev, node_name: e.target.value }))}
-                  placeholder="例如：MyNAS-Home"
-                />
-              </div>
-
-              <div className="rounded-md border border-border bg-muted/20 p-3 space-y-2">
-                <div className="font-medium flex items-center gap-1.5">
-                  <UserPlus className="h-3.5 w-3.5" /> 方式一：提交接入申请（等待网关管理员审批）
-                </div>
-                <Input
-                  value={applyNote}
-                  onChange={e => setApplyNote(e.target.value)}
-                  placeholder="申请备注（如：我是老王的飞牛 NAS）"
-                />
-                <div className="flex gap-2">
-                  <Button size="sm" variant="secondary" onClick={handleApplyJoin} disabled={joining || !cfg.pool_url}>
-                    提交加入申请
-                  </Button>
-                  <Button size="sm" variant="outline" onClick={handleCheckApproval} disabled={joining || !cfg.node_id}>
-                    <CheckCircle2 className="mr-1.5 h-3.5 w-3.5" />
-                    检查审批并领取凭证
-                  </Button>
-                </div>
-              </div>
-
-              <div className="rounded-md border border-border bg-muted/20 p-3 space-y-2">
-                <div className="font-medium flex items-center gap-1.5">
-                  <KeyRound className="h-3.5 w-3.5" /> 方式二：使用一次性邀请码秒批加入
-                </div>
-                <div className="flex gap-2">
-                  <Input
-                    value={inviteCode}
-                    onChange={e => setInviteCode(e.target.value)}
-                    placeholder="输入 HP-XXXXXXXXXXXX"
-                  />
-                  <Button size="sm" onClick={handleInviteRegister} disabled={joining || !cfg.pool_url || !inviteCode.trim()}>
-                    一键注册
-                  </Button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <label className="text-muted-foreground">可选公网回调 URL (Webhook 兜底)</label>
-                  <Input
-                    value={cfg.callback_url}
-                    onChange={e => setCfg(prev => ({ ...prev, callback_url: e.target.value }))}
-                    placeholder="留空则纯 WS 连接"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-muted-foreground">Webhook HMAC Secret</label>
-                  <Input
-                    type="password"
-                    value={cfg.callback_secret}
-                    onChange={e => setCfg(prev => ({ ...prev, callback_secret: e.target.value }))}
-                    placeholder="留空禁用回调端点"
-                  />
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="text-sm">共享来源、风控限流与接收设置</CardTitle>
-              <CardDescription className="text-xs">
-                协助算签全程使用低优先级背景队列并独立限流，确保不影响 Emby 主播放体验。
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3 text-xs">
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <label className="text-muted-foreground">共享上报模式</label>
-                  <select
-                    value={cfg.publish_mode}
-                    onChange={e => setCfg(prev => ({ ...prev, publish_mode: e.target.value as HexPoolConfig["publish_mode"] }))}
-                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
-                  >
-                    <option value="dirs">按指定 115 目录实时扫描（已有片库推荐）</option>
-                    <option value="organizer">已整理影片自动上报</option>
-                    <option value="manual">仅手动白名单上报</option>
-                  </select>
-                </div>
-                <div className="space-y-1">
-                  <label className="text-muted-foreground">默认共享 115 账号</label>
-                  <select
-                    value={cfg.publish_driver}
-                    onChange={e => setCfg(prev => ({ ...prev, publish_driver: e.target.value }))}
-                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
-                  >
-                    <option value="">自动匹配整理任务账号</option>
-                    {accounts115.map(a => (
-                      <option key={a.id} value={a.name}>{a.name} ({a.role})</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="space-y-1">
+            {cfg.publish_mode === "dirs" && (
+              <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3">
                 <div className="flex items-center justify-between">
-                  <label className="text-muted-foreground">允许共享目录前缀白名单（每行一个，留空不限）</label>
+                  <span className="text-muted-foreground">已选 115 共享目录</span>
                   <button
                     type="button"
                     className="inline-flex items-center gap-1 text-primary hover:underline"
                     onClick={openDirPicker}
                   >
-                    <FolderOpen className="h-3 w-3" /> 浏览 115 目录
+                    <FolderPlus className="h-3.5 w-3.5" /> 添加目录
                   </button>
                 </div>
-                <textarea
-                  rows={2}
-                  value={publishDirsText}
-                  onChange={e => setPublishDirsText(e.target.value)}
-                  placeholder="/媒体库/电影&#10;/媒体库/剧集"
-                  className="w-full rounded-md border border-input bg-background p-2 font-mono text-xs"
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label className="text-muted-foreground">定时自动对账频率（低优先级自动新增与清理已删/移出文件）</label>
-                <select
-                  value={cfg.auto_sync_interval_min || 0}
-                  onChange={e => setCfg(prev => ({ ...prev, auto_sync_interval_min: Number(e.target.value) }))}
-                  className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
-                >
-                  <option value={0}>关闭（仅手动点击同步）</option>
-                  <option value={60}>每 1 小时</option>
-                  <option value={360}>每 6 小时（推荐）</option>
-                  <option value={720}>每 12 小时</option>
-                  <option value={1440}>每 24 小时</option>
-                </select>
-              </div>
-
-              <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
-                <div>
-                  <div className="font-medium">允许协助圈内节点算签</div>
-                  <div className="text-[11px] text-muted-foreground">关闭后本机只接收、不响应算签请求</div>
-                </div>
-                <Switch checked={cfg.assist_enabled} onCheckedChange={v => setCfg(prev => ({ ...prev, assist_enabled: v }))} />
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
-                <div className="space-y-1">
-                  <label className="text-muted-foreground">最大 QPS</label>
-                  <Input
-                    type="number"
-                    step="0.1"
-                    value={cfg.assist_max_qps}
-                    onChange={e => setCfg(prev => ({ ...prev, assist_max_qps: Number(e.target.value) }))}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-muted-foreground">每小时上限</label>
-                  <Input
-                    type="number"
-                    value={cfg.assist_max_per_hour}
-                    onChange={e => setCfg(prev => ({ ...prev, assist_max_per_hour: Number(e.target.value) }))}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-muted-foreground">每日上限</label>
-                  <Input
-                    type="number"
-                    value={cfg.assist_max_per_day}
-                    onChange={e => setCfg(prev => ({ ...prev, assist_max_per_day: Number(e.target.value) }))}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-muted-foreground">并发上限</label>
-                  <Input
-                    type="number"
-                    value={cfg.assist_max_concurrency}
-                    onChange={e => setCfg(prev => ({ ...prev, assist_max_concurrency: Number(e.target.value) }))}
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <label className="text-muted-foreground">默认接收秒传 115 账号</label>
-                  <select
-                    value={cfg.receive_driver}
-                    onChange={e => setCfg(prev => ({ ...prev, receive_driver: e.target.value }))}
-                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
-                  >
-                    <option value="">默认主 115 账号</option>
-                    {accounts115.map(a => (
-                      <option key={a.id} value={a.name}>{a.name} ({a.role})</option>
+                {publishDirs.length === 0 ? (
+                  <p className="text-muted-foreground">暂未选择目录，点击「添加目录」勾选需要共享的影视文件夹。</p>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {publishDirs.map(dir => (
+                      <span
+                        key={dir}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs"
+                      >
+                        <Folder className="h-3.5 w-3.5 text-amber-500" />
+                        {dir}
+                        <button
+                          type="button"
+                          className="text-muted-foreground hover:text-destructive"
+                          onClick={() => removePublishDir(dir)}
+                          title="移除目录"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
                     ))}
-                  </select>
-                </div>
-                <div className="space-y-1">
-                  <label className="text-muted-foreground">默认接收保存目录</label>
-                  <Input
-                    value={cfg.receive_dir}
-                    onChange={e => setCfg(prev => ({ ...prev, receive_dir: e.target.value }))}
-                    placeholder="/HexPool收件箱"
-                  />
-                </div>
+                  </div>
+                )}
               </div>
+            )}
 
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                <label className="flex items-center gap-2">
-                  <Switch checked={cfg.ed2k_fallback_enabled} onCheckedChange={v => setCfg(prev => ({ ...prev, ed2k_fallback_enabled: v }))} />
-                  无在线源时自动走 ed2k 离线兜底
-                </label>
-                <label className="flex items-center gap-2">
-                  <Switch checked={cfg.auto_pipeline} onCheckedChange={v => setCfg(prev => ({ ...prev, auto_pipeline: v }))} />
-                  入盘后自动触发整理/STRM 管道
-                </label>
+            {status?.last_sync_at && (
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                <span>上次同步：{formatTime(status.last_sync_at)}</span>
+                {status.last_sync_summary && (
+                  <span>（扫描 {status.last_sync_summary.scanned} · 上报 {status.last_sync_summary.upserted}）</span>
+                )}
+                {status.last_sync_error && <span className="text-destructive">异常：{status.last_sync_error}</span>}
               </div>
+            )}
 
-              <div className="flex justify-end pt-2">
-                <Button onClick={handleSaveConfig} disabled={saving}>
-                  {saving ? "保存中..." : "保存配置"}
-                </Button>
-              </div>
-            </CardContent>
-          </Card>
-        </div>
+            {/* Collapsible Published File Management */}
+            <div className="border-t border-border pt-3">
+              <button
+                type="button"
+                onClick={() => setShowSharesList(prev => !prev)}
+                className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  {showSharesList ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                  管理已共享文件（{status?.published_count ?? shares.length}）
+                </span>
+                <span className="text-[11px] font-normal">{showSharesList ? "收起" : "展开查看或单独下架"}</span>
+              </button>
+
+              {showSharesList && (
+                <div className="mt-3 space-y-2.5">
+                  <div className="flex items-center gap-2">
+                    <Input
+                      value={sharesFilter}
+                      onChange={e => setSharesFilter(e.target.value)}
+                      onKeyDown={e => e.key === "Enter" && void loadShares()}
+                      placeholder="按文件名筛选已共享项..."
+                      className="max-w-xs"
+                    />
+                    <Button size="sm" variant="outline" onClick={() => void loadShares()} disabled={sharesLoading}>
+                      筛选
+                    </Button>
+                  </div>
+                  <div className="overflow-x-auto rounded-md border border-border">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-border bg-muted/40 text-muted-foreground">
+                        <tr>
+                          <th className="px-3 py-2">文件</th>
+                          <th className="px-3 py-2">大小</th>
+                          <th className="px-3 py-2">启用</th>
+                          <th className="px-3 py-2 text-right">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border">
+                        {sharesLoading ? (
+                          <tr><td colSpan={4} className="px-3 py-6 text-center text-muted-foreground">加载中...</td></tr>
+                        ) : shares.length === 0 ? (
+                          <tr><td colSpan={4} className="px-3 py-6 text-center text-muted-foreground">暂无共享文件</td></tr>
+                        ) : (
+                          shares.map(item => (
+                            <tr key={item.id} className="hover:bg-muted/20">
+                              <td className="px-3 py-2">
+                                <div className="font-medium">{item.file_name}</div>
+                                <div className="font-mono text-[11px] text-muted-foreground">{item.file_path || item.sha1}</div>
+                              </td>
+                              <td className="px-3 py-2 font-mono whitespace-nowrap">{formatBytes(item.file_size)}</td>
+                              <td className="px-3 py-2">
+                                <Switch checked={item.enabled} onCheckedChange={v => handleToggleShare(item, v)} />
+                              </td>
+                              <td className="px-3 py-2 text-right">
+                                <Button variant="ghost" size="sm" onClick={() => handleDeleteShare(item)} title="移除共享">
+                                  <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                                </Button>
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          </CardContent>
+        </Card>
       )}
 
-      {/* Tab 4: Logs */}
+      {/* Tab 3: Logs */}
       {tab === "logs" && (
         <Card>
           <CardHeader className="pb-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <CardTitle className="text-sm">协助算签与接收秒传审计日志</CardTitle>
-                <CardDescription className="text-xs">透明记录每一次协助算签与接收秒传的通道、耗时与状态。</CardDescription>
-              </div>
+              <CardTitle className="text-sm">传输与协助记录</CardTitle>
               <div className="flex items-center gap-2">
                 <select
                   value={logFilter}
                   onChange={e => setLogFilter(e.target.value as "" | "assist" | "receive")}
                   className="h-8 rounded-md border border-input bg-background px-2 text-xs"
                 >
-                  <option value="">全部方向</option>
-                  <option value="receive">接收秒传 (receive)</option>
-                  <option value="assist">协助算签 (assist)</option>
+                  <option value="">全部</option>
+                  <option value="receive">接收秒传</option>
+                  <option value="assist">协助算签</option>
                 </select>
                 <Button variant="outline" size="sm" onClick={loadLogs} disabled={logsLoading}>
                   <RefreshCw className={cn("mr-1.5 h-3.5 w-3.5", logsLoading && "animate-spin")} />
@@ -1284,20 +1077,19 @@ export default function HexPoolPage() {
                 <thead className="border-b border-border bg-muted/40 text-muted-foreground">
                   <tr>
                     <th className="px-3 py-2">时间</th>
-                    <th className="px-3 py-2">方向 / 方式</th>
-                    <th className="px-3 py-2">文件 / SHA1</th>
-                    <th className="px-3 py-2">结果 / 耗时</th>
-                    <th className="px-3 py-2">说明</th>
+                    <th className="px-3 py-2">方向</th>
+                    <th className="px-3 py-2">文件</th>
+                    <th className="px-3 py-2">状态</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
                   {logs.length === 0 ? (
-                    <tr><td colSpan={5} className="px-3 py-8 text-center text-muted-foreground">暂无审计日志</td></tr>
+                    <tr><td colSpan={4} className="px-3 py-8 text-center text-muted-foreground">暂无记录</td></tr>
                   ) : (
                     logs.map(log => (
                       <tr key={log.id} className="hover:bg-muted/20">
                         <td className="px-3 py-2 text-muted-foreground whitespace-nowrap">{formatTime(log.created_at)}</td>
-                        <td className="px-3 py-2">
+                        <td className="px-3 py-2 whitespace-nowrap">
                           <div className="flex items-center gap-1">
                             <Badge variant={log.direction === "receive" ? "primary" : "default"}>
                               {log.direction === "receive" ? "接收" : "协助"}
@@ -1306,18 +1098,14 @@ export default function HexPoolPage() {
                           </div>
                         </td>
                         <td className="px-3 py-2">
-                          <div className="font-medium">{log.file_name || "-"}</div>
-                          <div className="font-mono text-[11px] text-muted-foreground">{log.sha1}</div>
+                          <div className="font-medium">{log.file_name || log.sha1}</div>
+                          {log.error_message && <div className="text-[11px] text-destructive">{log.error_message}</div>}
                         </td>
                         <td className="px-3 py-2 whitespace-nowrap">
                           <Badge variant={log.status === "success" ? "success" : log.status === "skipped" ? "default" : "destructive"}>
                             {log.status}
                           </Badge>
                           <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">{log.latency_ms} ms</span>
-                        </td>
-                        <td className="px-3 py-2 text-muted-foreground">
-                          {log.peer_node_id ? `对端: ${log.peer_node_id} ` : ""}
-                          {log.error_message || "-"}
                         </td>
                       </tr>
                     ))
@@ -1328,13 +1116,266 @@ export default function HexPoolPage() {
           </CardContent>
         </Card>
       )}
+
+      {/* Tab 4: Simplified Settings */}
+      {tab === "config" && (
+        <Card className="max-w-2xl">
+          <CardHeader className="pb-3">
+            <CardTitle className="text-sm">HexPool 设置</CardTitle>
+            <CardDescription className="text-xs">
+              默认走 WebSocket 反向连接，家宽无需公网 IP；限流与风控已内置安全默认值。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4 text-xs">
+            {/* Master Enable */}
+            <div className="flex items-center justify-between rounded-md border border-border px-3 py-2.5">
+              <div>
+                <div className="font-medium">启用 HexPool</div>
+                <div className="text-[11px] text-muted-foreground">
+                  {isJoined ? `当前节点：${cfg.node_name || cfg.node_id}` : "接入网关后即可启用"}
+                </div>
+              </div>
+              <Switch checked={cfg.enabled} onCheckedChange={v => setCfg(prev => ({ ...prev, enabled: v }))} />
+            </div>
+
+            {/* Gateway Connection & Onboarding */}
+            <div className="space-y-3 rounded-md border border-border p-3.5">
+              <div className="flex items-center justify-between">
+                <span className="font-medium">网关接入</span>
+                {isJoined && (
+                  <button
+                    type="button"
+                    className="text-[11px] text-primary hover:underline"
+                    onClick={() => setShowRejoin(prev => !prev)}
+                  >
+                    {showRejoin ? "收起重新加入" : "更换网关 / 重新加入"}
+                  </button>
+                )}
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <label className="text-muted-foreground">网关地址</label>
+                  <Input
+                    value={cfg.pool_url}
+                    onChange={e => setCfg(prev => ({ ...prev, pool_url: e.target.value }))}
+                    placeholder="https://pool.example.com"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-muted-foreground">节点昵称</label>
+                  <Input
+                    value={cfg.node_name}
+                    onChange={e => setCfg(prev => ({ ...prev, node_name: e.target.value }))}
+                    placeholder="例如：MyNAS"
+                  />
+                </div>
+              </div>
+
+              {(!isJoined || showRejoin) && (
+                <div className="space-y-2.5 rounded-md bg-muted/30 p-3">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setJoinMethod("invite")}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium transition-colors",
+                        joinMethod === "invite" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      <KeyRound className="h-3 w-3" /> 邀请码加入
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setJoinMethod("apply")}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium transition-colors",
+                        joinMethod === "apply" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      <UserPlus className="h-3 w-3" /> 申请审批
+                    </button>
+                  </div>
+
+                  {joinMethod === "invite" ? (
+                    <div className="flex gap-2">
+                      <Input
+                        value={inviteCode}
+                        onChange={e => setInviteCode(e.target.value)}
+                        placeholder="输入邀请码 HP-XXXXXXXXXXXX"
+                      />
+                      <Button size="sm" onClick={handleInviteRegister} disabled={joining || !cfg.pool_url || !inviteCode.trim()}>
+                        加入
+                      </Button>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <Input
+                        value={applyNote}
+                        onChange={e => setApplyNote(e.target.value)}
+                        placeholder="备注（可选，例如：我的家庭 NAS）"
+                      />
+                      <div className="flex flex-wrap gap-2">
+                        <Button size="sm" variant="secondary" onClick={handleApplyJoin} disabled={joining || !cfg.pool_url}>
+                          提交申请
+                        </Button>
+                        {cfg.node_id && (
+                          <Button size="sm" variant="outline" onClick={handleCheckApproval} disabled={joining}>
+                            <CheckCircle2 className="mr-1.5 h-3.5 w-3.5" />
+                            检查审批状态
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Receive Directory & Core Behavior */}
+            <div className={cn("grid gap-3", showAccountPicker ? "sm:grid-cols-2" : "grid-cols-1")}>
+              <div className="space-y-1">
+                <label className="text-muted-foreground">接收保存目录</label>
+                <Input
+                  value={cfg.receive_dir}
+                  onChange={e => setCfg(prev => ({ ...prev, receive_dir: e.target.value }))}
+                  placeholder="/HexPool收件箱"
+                />
+              </div>
+              {showAccountPicker && (
+                <div className="space-y-1">
+                  <label className="text-muted-foreground">接收 115 账号</label>
+                  <select
+                    value={cfg.receive_driver}
+                    onChange={e => setCfg(prev => ({ ...prev, receive_driver: e.target.value }))}
+                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                  >
+                    <option value="">默认主 115 账号</option>
+                    {accounts115.map(a => (
+                      <option key={a.id} value={a.name}>{a.name} ({a.role})</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
+                <div>
+                  <div className="font-medium">允许协助圈内算签</div>
+                  <div className="text-[11px] text-muted-foreground">低优先级后台执行，关闭后仅接收不协助</div>
+                </div>
+                <Switch checked={cfg.assist_enabled} onCheckedChange={v => setCfg(prev => ({ ...prev, assist_enabled: v }))} />
+              </div>
+
+              <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
+                <div>
+                  <div className="font-medium">入盘后自动整理 / 生成 STRM</div>
+                  <div className="text-[11px] text-muted-foreground">接收目录命中整理任务时自动触发整理</div>
+                </div>
+                <Switch checked={cfg.auto_pipeline} onCheckedChange={v => setCfg(prev => ({ ...prev, auto_pipeline: v }))} />
+              </div>
+            </div>
+
+            {/* Collapsible Advanced Settings */}
+            <div className="border-t border-border pt-3">
+              <button
+                type="button"
+                onClick={() => setShowAdvanced(prev => !prev)}
+                className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  高级设置（限流 / ed2k / Webhook）
+                </span>
+                {showAdvanced ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+              </button>
+
+              {showAdvanced && (
+                <div className="mt-3 space-y-3 rounded-md border border-border bg-muted/20 p-3">
+                  <label className="flex items-center justify-between gap-2">
+                    <span>无在线源时自动走 ed2k 离线兜底</span>
+                    <Switch
+                      checked={cfg.ed2k_fallback_enabled}
+                      onCheckedChange={v => setCfg(prev => ({ ...prev, ed2k_fallback_enabled: v }))}
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    <div className="space-y-1">
+                      <label className="text-muted-foreground">最大 QPS</label>
+                      <Input
+                        type="number"
+                        step="0.1"
+                        value={cfg.assist_max_qps}
+                        onChange={e => setCfg(prev => ({ ...prev, assist_max_qps: Number(e.target.value) }))}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-muted-foreground">每小时上限</label>
+                      <Input
+                        type="number"
+                        value={cfg.assist_max_per_hour}
+                        onChange={e => setCfg(prev => ({ ...prev, assist_max_per_hour: Number(e.target.value) }))}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-muted-foreground">每日上限</label>
+                      <Input
+                        type="number"
+                        value={cfg.assist_max_per_day}
+                        onChange={e => setCfg(prev => ({ ...prev, assist_max_per_day: Number(e.target.value) }))}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-muted-foreground">并发上限</label>
+                      <Input
+                        type="number"
+                        value={cfg.assist_max_concurrency}
+                        onChange={e => setCfg(prev => ({ ...prev, assist_max_concurrency: Number(e.target.value) }))}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <label className="text-muted-foreground">公网回调 URL（可选）</label>
+                      <Input
+                        value={cfg.callback_url}
+                        onChange={e => setCfg(prev => ({ ...prev, callback_url: e.target.value }))}
+                        placeholder="留空使用纯 WS 连接"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-muted-foreground">Webhook Secret</label>
+                      <Input
+                        type="password"
+                        value={cfg.callback_secret}
+                        onChange={e => setCfg(prev => ({ ...prev, callback_secret: e.target.value }))}
+                        placeholder="留空禁用"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <Button onClick={() => void handleSaveConfig()} disabled={saving}>
+                {saving ? "保存中..." : "保存设置"}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
       {/* 115 Directory Picker Dialog */}
       <Dialog open={dirPickerOpen} onOpenChange={setDirPickerOpen}>
         <DialogContent className="max-w-xl">
           <DialogHeader>
-            <DialogTitle>选择要共享的 115 目录</DialogTitle>
+            <DialogTitle>选择 115 共享目录</DialogTitle>
             <DialogDescription>
-              点击文件夹进入下级；可将目录加入长期同步列表，或直接点击「立即扫描此目录并共享」。
+              点击进入子文件夹，将目录加入同步列表或立即共享。
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 text-xs">
@@ -1378,11 +1419,11 @@ export default function HexPoolPage() {
             <div className="max-h-72 overflow-y-auto rounded-md border border-border divide-y divide-border">
               {dirPickerLoading ? (
                 <div className="flex items-center justify-center py-8 text-muted-foreground">
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" /> 读取 115 目录中...
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" /> 读取中...
                 </div>
               ) : dirPickerItems.filter(it => it.is_dir).length === 0 ? (
                 <div className="py-8 text-center text-muted-foreground">
-                  当前目录下没有子文件夹（可直接点击下方按钮选择或扫描当前目录）
+                  当前目录下没有子文件夹
                 </div>
               ) : (
                 dirPickerItems
@@ -1401,11 +1442,7 @@ export default function HexPoolPage() {
                         <span className="truncate font-medium">{dir.name}</span>
                       </button>
                       <div className="flex shrink-0 items-center gap-1.5">
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          onClick={() => addPublishDir(dir.path)}
-                        >
+                        <Button size="xs" variant="outline" onClick={() => addPublishDir(dir.path)}>
                           加入列表
                         </Button>
                         <Button
@@ -1423,13 +1460,13 @@ export default function HexPoolPage() {
           </div>
           <DialogFooter className="flex-wrap gap-2 sm:justify-between">
             <div className="text-xs text-muted-foreground">
-              当前路径：<span className="font-mono text-foreground">{dirPickerPath || "/"}</span>
+              当前：<span className="font-mono text-foreground">{dirPickerPath || "/"}</span>
             </div>
             <div className="flex items-center gap-2">
               {dirPickerPath && (
                 <>
                   <Button size="sm" variant="outline" onClick={() => addPublishDir(dirPickerPath)}>
-                    将当前目录加入列表
+                    加入当前目录
                   </Button>
                   <Button
                     size="sm"
@@ -1437,7 +1474,7 @@ export default function HexPoolPage() {
                     onClick={() => handlePublishCurrentPickerDir(dirPickerPath)}
                   >
                     {publishingDir ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Share2 className="mr-1.5 h-3.5 w-3.5" />}
-                    立即扫描当前目录并共享
+                    立即共享
                   </Button>
                 </>
               )}

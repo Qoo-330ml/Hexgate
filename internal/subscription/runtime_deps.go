@@ -157,7 +157,7 @@ type UpgradeDeliveryBackend interface {
 	EnqueueUpgradeDeletion(ctx context.Context, req UpgradeDeletionRequest) (uint, error)
 }
 
-// HexPoolRapidRequest requests L0 HexPool collaborative rapid-transfer into target cloud storage.
+// HexPoolRapidRequest requests HexPool collaborative rapid-transfer into target cloud storage.
 type HexPoolRapidRequest struct {
 	StorageID    string
 	SHA1         string
@@ -168,7 +168,7 @@ type HexPoolRapidRequest struct {
 	PipelineHint MediaPipelineHint
 }
 
-// HexPoolDeliveryBackend is optionally implemented by DeliveryBackend to support L0 HexPool search & rapid delivery.
+// HexPoolDeliveryBackend is optionally implemented by DeliveryBackend to support HexPool search & rapid delivery.
 type HexPoolDeliveryBackend interface {
 	SearchHexPool(ctx context.Context, tmdbID int, mediaType, title string) ([]vfsplugin.SourceItem, error)
 	ReceiveHexPool(ctx context.Context, req HexPoolRapidRequest) (*ShareTransferOutcome, error)
