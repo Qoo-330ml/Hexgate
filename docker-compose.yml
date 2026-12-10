@@ -1,6 +1,6 @@
 services:
   hexgate:
-    image: qoo330ml/hexgate:latest
+    image: ghcr.io/qoo-330ml/hexgate:latest
     container_name: hexgate
     restart: unless-stopped
     environment:

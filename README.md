@@ -18,7 +18,7 @@ Hexgate 是一个自托管的 **115 网盘 → Emby 播放管理平台**：将 1
 
 ### Docker（推荐）
 
-镜像：`qoo330ml/hexgate:latest`，容器名 `hexgate`。
+镜像：`ghcr.io/qoo-330ml/hexgate:latest`，容器名 `hexgate`。
 
 ```bash
 mkdir -p data strm media
@@ -35,7 +35,7 @@ docker compose up -d
 自行构建镜像：
 
 ```bash
-docker build -t qoo330ml/hexgate:latest .
+docker build -t ghcr.io/qoo-330ml/hexgate:latest .
 ```
 
 ### 本地构建
