@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -101,6 +102,22 @@ func upsertPluginInstanceHandler(c *gin.Context) {
 				if req.Token == "" && cur.Token != "" {
 					req.Token = cur.Token
 				}
+				if pluginID == "pt" && cur.Extra != nil {
+					if req.Extra == nil {
+						req.Extra = map[string]any{}
+					}
+					oldPK := extraStringValue(cur.Extra, "passkey")
+					newPK := extraStringValue(req.Extra, "passkey")
+					if newPK == "" && oldPK != "" {
+						req.Extra["passkey"] = oldPK
+						newPK = oldPK
+					}
+					oldAuto := extraStringValue(cur.Extra, "auto_rss_url")
+					newAuto := extraStringValue(req.Extra, "auto_rss_url")
+					if newAuto == "" && oldAuto != "" && strings.EqualFold(strings.TrimSpace(cur.BaseURL), strings.TrimSpace(req.BaseURL)) && newPK == oldPK {
+						req.Extra["auto_rss_url"] = oldAuto
+					}
+				}
 				*cur = req
 				updated = true
 				break
@@ -146,6 +163,22 @@ func upsertPluginInstanceHandler(c *gin.Context) {
 				sysProxy = savedCfg.System.Proxy
 			}
 			_ = client.UpsertInstance(c.Request.Context(), toPluginRPCConfigWithSystem(savedInst, sysProxy))
+		}
+		if pluginID == "pt" && ptInstanceNeedsAutoRSSFill(savedInst, false) {
+			probeCtx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
+			filled := autoFillPTRSSForInstances(probeCtx, []string{savedInst.ID}, false)
+			cancel()
+			if len(filled) > 0 {
+				if reloaded, rErr := gcfg.Load(configPath); rErr == nil && reloaded != nil {
+					savedCfg = reloaded
+					for _, inst := range reloaded.Plugins.Instances {
+						if strings.EqualFold(inst.ID, savedInst.ID) {
+							savedInst = inst
+							break
+						}
+					}
+				}
+			}
 		}
 	} else if savedInst.ID != "" {
 		_ = pluginhost.Default().DeleteManagedInstance(c.Request.Context(), pluginID, savedInst.ID)
@@ -345,6 +378,20 @@ func executePluginActionHandler(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
+	}
+	if pluginID == "pt" && strings.EqualFold(actionID, "discover_rss") && resp != nil && resp.OK {
+		overwritePK := false
+		if req.Params != nil {
+			if b, ok := req.Params["force"].(bool); ok {
+				overwritePK = b
+			}
+		}
+		if updatedInst := persistPTDiscoverRSSActionResult(c.Request.Context(), rpcCfg.ID, resp, overwritePK); updatedInst != nil {
+			if resp.Data == nil {
+				resp.Data = map[string]any{}
+			}
+			resp.Data["persisted"] = true
+		}
 	}
 	c.JSON(http.StatusOK, resp)
 }

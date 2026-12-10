@@ -26,6 +26,9 @@ type ptSiteCatalogItem struct {
 	InstanceName string `json:"instance_name,omitempty"`
 	Enabled      bool   `json:"enabled"`
 	HasToken     bool   `json:"has_token"`
+	HasPasskey   bool   `json:"has_passkey"`
+	HasAutoRSS   bool   `json:"has_auto_rss"`
+	HasCustomRSS bool   `json:"has_custom_rss"`
 }
 
 type ptCookieSyncItemResult struct {
@@ -147,6 +150,9 @@ func listPTSiteCatalogHandler(c *gin.Context) {
 			entry.InstanceName = inst.Name
 			entry.Enabled = inst.Enabled
 			entry.HasToken = strings.TrimSpace(inst.Token) != ""
+			entry.HasPasskey = extraStringValue(inst.Extra, "passkey") != ""
+			entry.HasAutoRSS = extraStringValue(inst.Extra, "auto_rss_url") != ""
+			entry.HasCustomRSS = extraStringValue(inst.Extra, "rss_url") != ""
 		}
 		items = append(items, entry)
 	}
@@ -524,6 +530,27 @@ func runPTCookieCloudSync(ctx context.Context, opts runCookieCloudSyncOptions) (
 		}
 		if changed && updatedCfg != nil {
 			reconcilePluginInstances(ctx, *updatedCfg)
+		}
+		// Auto-discover and persist passkey + auto_rss_url for synced PT sites missing them.
+		autoFillIDs := make([]string, 0, len(report.Items))
+		for _, it := range report.Items {
+			if it.InstanceID != "" && (it.Action == "created" || it.Action == "updated" || it.Action == "unchanged") {
+				autoFillIDs = append(autoFillIDs, it.InstanceID)
+			}
+		}
+		if len(autoFillIDs) > 0 {
+			fillCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			filled := autoFillPTRSSForInstances(fillCtx, autoFillIDs, false)
+			cancel()
+			for i := range report.Items {
+				if res, ok := filled[report.Items[i].InstanceID]; ok && res.AutoRSSURL != "" {
+					if report.Items[i].Message != "" {
+						report.Items[i].Message += " · 已自动生成 RSS"
+					} else {
+						report.Items[i].Message = "已自动生成 RSS"
+					}
+				}
+			}
 		}
 	}
 
@@ -926,6 +953,26 @@ func ptExtensionPushCookiesHandler(c *gin.Context) {
 
 	if changed && savedCfg != nil {
 		reconcilePluginInstances(c.Request.Context(), *savedCfg)
+	}
+	autoFillIDs := make([]string, 0, len(report.Items))
+	for _, it := range report.Items {
+		if it.InstanceID != "" && (it.Action == "created" || it.Action == "updated" || it.Action == "unchanged") {
+			autoFillIDs = append(autoFillIDs, it.InstanceID)
+		}
+	}
+	if len(autoFillIDs) > 0 {
+		fillCtx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+		filled := autoFillPTRSSForInstances(fillCtx, autoFillIDs, false)
+		cancel()
+		for i := range report.Items {
+			if res, ok := filled[report.Items[i].InstanceID]; ok && res.AutoRSSURL != "" {
+				if report.Items[i].Message != "" {
+					report.Items[i].Message += " · 已自动生成 RSS"
+				} else {
+					report.Items[i].Message = "已自动生成 RSS"
+				}
+			}
+		}
 	}
 	report.Summary = fmt.Sprintf("更新 %d 站、新建 %d 站、无变化 %d 站、跳过 %d 站", report.Updated, report.Created, report.Unchanged, report.Skipped)
 	recordLastPTCookieSync(*report)

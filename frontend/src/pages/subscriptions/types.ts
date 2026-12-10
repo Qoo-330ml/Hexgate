@@ -516,6 +516,9 @@ export type PTSiteCatalogItem = {
   instance_name?: string
   enabled: boolean
   has_token: boolean
+  has_passkey?: boolean
+  has_auto_rss?: boolean
+  has_custom_rss?: boolean
 }
 
 export type PTCookieSyncItemResult = {

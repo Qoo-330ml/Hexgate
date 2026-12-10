@@ -62,35 +62,58 @@ func (p *ptInstance) effectiveFeedMode() string {
 }
 
 func (p *ptInstance) effectivePasskey(ctx context.Context) string {
-	if pk := strings.TrimSpace(p.passkey); pk != "" {
-		return pk
-	}
-	p.rssMu.Lock()
-	cached := p.discoveredPasskey
-	triedAt := p.passkeyTriedAt
-	p.rssMu.Unlock()
-	if cached != "" {
-		return cached
-	}
-	// Retry passkey discovery at most once every 30 minutes if unavailable.
-	if !triedAt.IsZero() && time.Since(triedAt) < 30*time.Minute {
-		return ""
+	pk, _ := p.discoverPasskey(ctx, false)
+	return pk
+}
+
+func (p *ptInstance) discoverPasskey(ctx context.Context, force bool) (string, bool) {
+	if !force {
+		if pk := strings.TrimSpace(p.passkey); pk != "" {
+			return pk, false
+		}
+		p.rssMu.Lock()
+		cached := p.discoveredPasskey
+		triedAt := p.passkeyTriedAt
+		p.rssMu.Unlock()
+		if cached != "" {
+			return cached, true
+		}
+		// Retry passkey discovery at most once every 30 minutes if unavailable.
+		if !triedAt.IsZero() && time.Since(triedAt) < 30*time.Minute {
+			return "", false
+		}
 	}
 	if strings.TrimSpace(p.cookie) == "" || strings.TrimSpace(p.baseURL) == "" || p.siteCfg.AutoRSSDisabled {
-		return ""
+		if pk := strings.TrimSpace(p.passkey); pk != "" {
+			return pk, false
+		}
+		return "", false
 	}
 	pk := p.discoverPasskeyFromUserCP(ctx)
+	if pk == "" {
+		pk = p.discoverPasskeyFromPath(ctx, "/getrss.php")
+	}
 	p.rssMu.Lock()
 	p.passkeyTriedAt = time.Now()
 	if pk != "" {
 		p.discoveredPasskey = pk
 	}
 	p.rssMu.Unlock()
-	return pk
+	if pk != "" {
+		return pk, true
+	}
+	if existing := strings.TrimSpace(p.passkey); existing != "" {
+		return existing, false
+	}
+	return "", false
 }
 
 func (p *ptInstance) discoverPasskeyFromUserCP(ctx context.Context) string {
-	targetURL := strings.TrimRight(p.baseURL, "/") + "/usercp.php"
+	return p.discoverPasskeyFromPath(ctx, "/usercp.php")
+}
+
+func (p *ptInstance) discoverPasskeyFromPath(ctx context.Context, pagePath string) string {
+	targetURL := strings.TrimRight(p.baseURL, "/") + pagePath
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return ""
@@ -118,6 +141,86 @@ func (p *ptInstance) discoverPasskeyFromUserCP(ctx context.Context) string {
 		return strings.TrimSpace(m[1])
 	}
 	return ""
+}
+
+func (p *ptInstance) discoverRSSAction(ctx context.Context, force bool) (*vfsplugin.ActionResponse, error) {
+	customRSS := strings.TrimSpace(p.rssURL)
+	if p.siteCfg.Driver != "nexusphp" {
+		channel := p.siteCfg.Driver
+		if customRSS != "" && p.effectiveFeedMode() != "web_only" {
+			channel = "custom_rss"
+		}
+		return &vfsplugin.ActionResponse{
+			OK:      true,
+			Message: fmt.Sprintf("站点 %s 使用 %s 驱动，无需从 Cookie 提取 passkey", p.siteCfg.ID, p.siteCfg.Driver),
+			Data: map[string]any{
+				"supported":         false,
+				"auto_rss_disabled": false,
+				"passkey":           "",
+				"auto_rss_url":      "",
+				"custom_rss_url":    customRSS,
+				"effective_rss_url": customRSS,
+				"feed_channel":      channel,
+				"discovered":        false,
+			},
+		}, nil
+	}
+	if p.siteCfg.AutoRSSDisabled {
+		channel := "web_torrents"
+		if customRSS != "" && p.effectiveFeedMode() != "web_only" {
+			channel = "custom_rss"
+		}
+		return &vfsplugin.ActionResponse{
+			OK:      true,
+			Message: fmt.Sprintf("站点 %s 不支持标准 passkey 自动拼接 RSS，请手填自定义 RSS 链接", p.siteCfg.ID),
+			Data: map[string]any{
+				"supported":         false,
+				"auto_rss_disabled": true,
+				"passkey":           strings.TrimSpace(p.passkey),
+				"auto_rss_url":      "",
+				"custom_rss_url":    customRSS,
+				"effective_rss_url": customRSS,
+				"feed_channel":      channel,
+				"discovered":        false,
+			},
+		}, nil
+	}
+
+	pk, discovered := p.discoverPasskey(ctx, force)
+	if pk == "" {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "未能从站点 %s 提取到 passkey（请检查 Cookie 是否有效、站点是否可访问，或手动填写 passkey / rss_url）", p.siteCfg.ID)
+	}
+	autoRSS, err := buildAutoRSSURL(p.baseURL, p.siteCfg, pk, 50)
+	if err != nil {
+		return nil, err
+	}
+	effectiveRSS := autoRSS
+	channel := "auto_rss"
+	if customRSS != "" {
+		effectiveRSS = customRSS
+		channel = "custom_rss"
+	}
+	if p.effectiveFeedMode() == "web_only" {
+		channel = "web_torrents"
+	}
+	msg := fmt.Sprintf("已为站点 %s 自动生成标准 RSS 链接", p.siteCfg.ID)
+	if discovered {
+		msg = fmt.Sprintf("已从站点 %s 自动提取 passkey 并生成 RSS 链接", p.siteCfg.ID)
+	}
+	return &vfsplugin.ActionResponse{
+		OK:      true,
+		Message: msg,
+		Data: map[string]any{
+			"supported":         true,
+			"auto_rss_disabled": false,
+			"passkey":           pk,
+			"auto_rss_url":      autoRSS,
+			"custom_rss_url":    customRSS,
+			"effective_rss_url": effectiveRSS,
+			"feed_channel":      channel,
+			"discovered":        discovered,
+		},
+	}, nil
 }
 
 func buildAutoRSSURL(baseURL string, cfg SiteConfig, passkey string, limit int) (string, error) {

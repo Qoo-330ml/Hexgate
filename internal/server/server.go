@@ -140,6 +140,12 @@ func Run(opts Options) {
 	reloadEmbySessionMonitor()
 	startSubscriptionWorker()
 	startHexPoolManager()
+	go func() {
+		time.Sleep(5 * time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		autoFillPTRSSForInstances(ctx, nil, false)
+	}()
 
 	go func() {
 		for {

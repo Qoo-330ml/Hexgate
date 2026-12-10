@@ -390,3 +390,60 @@ func TestAutoRSSPasskeyDiscoveryAndETagCache(t *testing.T) {
 		t.Fatalf("expected seeders=42 leechers=5, got seeders=%v leechers=%v", detail.Seeders, detail.Leechers)
 	}
 }
+
+func TestDiscoverRSSActionInstanceAndPluginLevel(t *testing.T) {
+	const fakePasskey = "abcdef0123456789abcdef0123456789"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/usercp.php":
+			// Simulate a site whose usercp omits passkey, testing fallback to /getrss.php.
+			_, _ = w.Write([]byte(`<html><body>no key here</body></html>`))
+		case "/getrss.php":
+			_, _ = w.Write([]byte(`<html><body><a href="/torrentrss.php?rows=50&passkey=` + fakePasskey + `">RSS</a></body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	plug := &ptPlugin{}
+	// 1. Plugin-level discover_rss before saving instance.
+	pluginResp, err := plug.ExecutePluginAction(context.Background(), "discover_rss", map[string]any{
+		"site_id":  "hdsky",
+		"driver":   "nexusphp",
+		"base_url": srv.URL,
+		"token":    "c_secure_uid=1",
+	})
+	if err != nil {
+		t.Fatalf("ExecutePluginAction(discover_rss) failed: %v", err)
+	}
+	if !pluginResp.OK || pluginResp.Data["passkey"] != fakePasskey {
+		t.Fatalf("unexpected plugin discover_rss response: %+v", pluginResp)
+	}
+	autoURL, _ := pluginResp.Data["auto_rss_url"].(string)
+	if !strings.Contains(autoURL, "/torrentrss.php?") || !strings.Contains(autoURL, "passkey="+fakePasskey) {
+		t.Fatalf("unexpected auto_rss_url: %q", autoURL)
+	}
+
+	// 2. Instance-level discover_rss action.
+	rawInst, err := plug.BuildInstance(context.Background(), vfsplugin.InstanceConfig{
+		ID:      "pt-hdsky",
+		Name:    "HDSky",
+		Type:    "pt",
+		BaseURL: srv.URL,
+		Token:   "c_secure_uid=1",
+		Extra:   map[string]any{"site_id": "hdsky", "driver": "nexusphp"},
+	})
+	if err != nil {
+		t.Fatalf("BuildInstance failed: %v", err)
+	}
+	inst := rawInst.(*ptInstance)
+	defer inst.Close()
+	instResp, err := inst.ExecuteAction(context.Background(), "discover_rss", map[string]any{"force": true})
+	if err != nil {
+		t.Fatalf("ExecuteAction(discover_rss) failed: %v", err)
+	}
+	if !instResp.OK || instResp.Data["passkey"] != fakePasskey || instResp.Data["feed_channel"] != "auto_rss" {
+		t.Fatalf("unexpected instance discover_rss response: %+v", instResp)
+	}
+}

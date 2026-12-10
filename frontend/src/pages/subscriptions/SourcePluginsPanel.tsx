@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { Activity, Database, ListFilter, Lock, Play, Plus, QrCode, Radio, RefreshCw, Square, Trash2, Wrench } from "lucide-react"
+import { Activity, Check, Copy, Database, ListFilter, Lock, Play, Plus, QrCode, Radio, RefreshCw, Rss, Square, Trash2, Wrench } from "lucide-react"
 import { apiFetch } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
@@ -105,6 +105,20 @@ type Props = {
 
 const TOP_LEVEL_FIELDS = new Set(["base_url", "token", "username", "password", "root_path", "stream_mode", "insecure_tls"])
 
+function maskRSSURL(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ""
+  return trimmed.replace(/(passkey=)([^&]+)/i, (_m, prefix: string, val: string) => {
+    if (val.length <= 8) return `${prefix}****`
+    return `${prefix}${val.slice(0, 4)}****${val.slice(-4)}`
+  })
+}
+
+function getPTExtraString(inst: PluginInstance, key: string): string {
+  const val = inst.extra?.[key]
+  return typeof val === "string" ? val.trim() : ""
+}
+
 export default function SourcePluginsPanel({ onChanged }: Props) {
   const { toast } = useToast()
   const [plugins, setPlugins] = useState<PluginDescriptor[]>([])
@@ -120,6 +134,11 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
   const [jitterRatio, setJitterRatio] = useState("0.2")
   const [fieldValues, setFieldValues] = useState<Record<string, string | number | boolean>>({})
   const [editingHasToken, setEditingHasToken] = useState(false)
+  const [editingHasPasskey, setEditingHasPasskey] = useState(false)
+  const [editingAutoRSSURL, setEditingAutoRSSURL] = useState("")
+  const [discoveringFormRSS, setDiscoveringFormRSS] = useState(false)
+  const [discoveringInstanceId, setDiscoveringInstanceId] = useState("")
+  const [copiedRSSKey, setCopiedRSSKey] = useState("")
   const [saving, setSaving] = useState(false)
 
   const [authModalFlow, setAuthModalFlow] = useState<PluginAuthFlowSpec | null>(null)
@@ -166,6 +185,8 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
     setSelectedPlugin(plugin)
     setEditingId("")
     setEditingHasToken(false)
+    setEditingHasPasskey(false)
+    setEditingAutoRSSURL("")
     setName(`${plugin.manifest.display_name}`)
     setEnabled(true)
     setMinInterval(String(plugin.manifest.default_policy?.min_interval_sec ?? 1.5))
@@ -187,6 +208,8 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
     setSelectedPlugin(plug)
     setEditingId(inst.id)
     setEditingHasToken(Boolean(inst.token))
+    setEditingHasPasskey(Boolean(getPTExtraString(inst, "passkey")))
+    setEditingAutoRSSURL(getPTExtraString(inst, "auto_rss_url"))
     setName(inst.name)
     setEnabled(inst.enabled)
     setMinInterval(String(inst.host_policy?.min_interval_sec ?? plug?.manifest.default_policy?.min_interval_sec ?? 1.5))
@@ -194,7 +217,7 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
     const vals: Record<string, string | number | boolean> = {}
     for (const f of plug?.manifest.config_schema?.fields || []) {
       if (f.key === "base_url") vals[f.key] = inst.base_url || ""
-      else if (f.key === "token" || f.key === "password") vals[f.key] = ""
+      else if (f.key === "token" || f.key === "password" || f.key === "passkey") vals[f.key] = ""
       else if (f.key === "username") vals[f.key] = inst.username || ""
       else if (f.key === "root_path") vals[f.key] = inst.root_path || ""
       else if (f.key === "stream_mode") vals[f.key] = inst.stream_mode || ""
@@ -227,6 +250,8 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
     setSelectedPlugin(ptPlugin)
     setEditingId("")
     setEditingHasToken(false)
+    setEditingHasPasskey(false)
+    setEditingAutoRSSURL("")
     setName(site.name || site.id)
     setEnabled(true)
     setMinInterval(String(site.min_interval_sec ?? ptPlugin.manifest.default_policy?.min_interval_sec ?? 3))
@@ -281,11 +306,18 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
         method: editingId ? "PUT" : "POST",
         body: JSON.stringify(payload),
       })
+      const savedJson = await res.json().catch(() => ({}))
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}))
-        throw new Error(err.error || "保存资源源失败")
+        throw new Error(savedJson.error || "保存资源源失败")
       }
-      toast({ variant: "success", text: "资源源实例已保存" })
+      const savedAutoRSS =
+        selectedPlugin.id === "pt" && typeof savedJson?.instance?.extra?.auto_rss_url === "string"
+          ? savedJson.instance.extra.auto_rss_url.trim()
+          : ""
+      toast({
+        variant: "success",
+        text: savedAutoRSS ? "资源源实例已保存，并已自动生成 RSS 链接" : "资源源实例已保存",
+      })
       setEditOpen(false)
       await loadSources()
       setPtCatalogRefreshKey(k => k + 1)
@@ -294,6 +326,113 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
       toast({ variant: "error", text: getErrorMessage(err, "保存失败") })
     } finally {
       setSaving(false)
+    }
+  }
+
+  const copyRSSLink = async (key: string, url: string) => {
+    const trimmed = url.trim()
+    if (!trimmed) return
+    try {
+      await navigator.clipboard.writeText(trimmed)
+      setCopiedRSSKey(key)
+      toast({ variant: "success", text: "已复制 RSS 链接到剪贴板" })
+      window.setTimeout(() => {
+        setCopiedRSSKey(prev => (prev === key ? "" : prev))
+      }, 2000)
+    } catch {
+      toast({ variant: "error", text: "复制失败，请手动复制" })
+    }
+  }
+
+  const discoverInstanceRSS = async (inst: PluginInstance) => {
+    setDiscoveringInstanceId(inst.id)
+    try {
+      const res = await apiFetch(
+        `/api/plugins/${encodeURIComponent(inst.type)}/instances/${encodeURIComponent(inst.id)}/actions/discover_rss`,
+        {
+          method: "POST",
+          body: JSON.stringify({ params: { force: true } }),
+        },
+      )
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok || json.ok === false) {
+        throw new Error(json.error || json.message || `提取 RSS 失败 (HTTP ${res.status})`)
+      }
+      toast({ variant: "success", text: json.message || "已提取 Passkey 并生成自动 RSS 链接" })
+      await loadSources()
+      setPtCatalogRefreshKey(k => k + 1)
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "提取 RSS 失败") })
+    } finally {
+      setDiscoveringInstanceId("")
+    }
+  }
+
+  const discoverFormRSS = async () => {
+    if (!selectedPlugin || selectedPlugin.id !== "pt") return
+    const formToken = String(fieldValues.token ?? "").trim()
+    const formPasskey = String(fieldValues.passkey ?? "").trim()
+    const useSavedInstance = Boolean(editingId) && formToken === "" && formPasskey === ""
+    if (!useSavedInstance && formToken === "" && formPasskey === "") {
+      toast({ variant: "error", text: "请先填写 Cookie 或 Passkey，再提取自动 RSS" })
+      return
+    }
+    setDiscoveringFormRSS(true)
+    try {
+      const res = useSavedInstance
+        ? await apiFetch(
+            `/api/plugins/pt/instances/${encodeURIComponent(editingId)}/actions/discover_rss`,
+            {
+              method: "POST",
+              body: JSON.stringify({ params: { force: true } }),
+            },
+          )
+        : await apiFetch("/api/plugins/pt/actions/discover_rss", {
+            method: "POST",
+            body: JSON.stringify({
+              params: {
+                name: name.trim(),
+                site_id: String(fieldValues.site_id ?? "").trim(),
+                driver: String(fieldValues.driver ?? "nexusphp").trim(),
+                base_url: String(fieldValues.base_url ?? "").trim(),
+                api_url: String(fieldValues.api_url ?? "").trim(),
+                token: formToken,
+                passkey: formPasskey,
+                rss_url: String(fieldValues.rss_url ?? "").trim(),
+                feed_mode: String(fieldValues.feed_mode ?? "auto").trim(),
+                user_agent: String(fieldValues.user_agent ?? "").trim(),
+                site_config_yaml: String(fieldValues.site_config_yaml ?? ""),
+              },
+            }),
+          })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok || json.ok === false) {
+        throw new Error(json.error || json.message || `提取 RSS 失败 (HTTP ${res.status})`)
+      }
+      const data = (json.data || {}) as Record<string, unknown>
+      const pk = typeof data.passkey === "string" ? data.passkey.trim() : ""
+      const autoURL = typeof data.auto_rss_url === "string" ? data.auto_rss_url.trim() : ""
+      if (pk) {
+        if (!useSavedInstance) {
+          setFieldValues(prev => ({ ...prev, passkey: pk }))
+        }
+        setEditingHasPasskey(true)
+      }
+      if (autoURL) {
+        setEditingAutoRSSURL(autoURL)
+      }
+      toast({
+        variant: "success",
+        text: json.message || (autoURL ? "已自动提取 Passkey 并生成 RSS 链接" : "探测完成"),
+      })
+      if (useSavedInstance) {
+        await loadSources()
+        setPtCatalogRefreshKey(k => k + 1)
+      }
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "自动提取 RSS 失败") })
+    } finally {
+      setDiscoveringFormRSS(false)
     }
   }
 
@@ -663,19 +802,65 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
             />
           ) : (
             <div className="space-y-2.5">
-              {instances.map(inst => (
+              {instances.map(inst => {
+                const isPT = inst.type === "pt"
+                const ptDriver = getPTExtraString(inst, "driver") || (getPTExtraString(inst, "site_id") === "mteam" ? "mteam_api" : "nexusphp")
+                const customRSS = getPTExtraString(inst, "rss_url")
+                const autoRSS = getPTExtraString(inst, "auto_rss_url")
+                const hasPasskey = Boolean(getPTExtraString(inst, "passkey"))
+                const effectiveRSS = customRSS || autoRSS
+                const canDiscoverRSS = isPT && ptDriver !== "mteam_api" && (Boolean(inst.token) || hasPasskey)
+                return (
                 <div key={inst.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card/50 p-3 text-xs">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="truncate font-semibold text-foreground">{inst.name}</span>
                       <Badge variant="outline">{inst.type}</Badge>
                       <Badge variant={inst.enabled ? "success" : "default"}>{inst.enabled ? "已启用" : "已停用"}</Badge>
+                      {isPT && customRSS && <Badge variant="success">自定义 RSS</Badge>}
+                      {isPT && !customRSS && (autoRSS || hasPasskey) && <Badge variant="success">自动 RSS 已就绪</Badge>}
+                      {isPT && !customRSS && !autoRSS && !hasPasskey && ptDriver !== "mteam_api" && Boolean(inst.token) && (
+                        <Badge variant="warning">待提取 RSS</Badge>
+                      )}
                     </div>
                     <p className="mt-1 truncate text-[11px] text-muted-foreground">
                       ID: {inst.id} {inst.base_url ? `· ${inst.base_url}` : ""} · 最小间隔 {inst.host_policy?.min_interval_sec ?? 1.5}s（抖动 {Math.round((inst.host_policy?.jitter_ratio ?? 0.2) * 100)}%）
                     </p>
+                    {isPT && effectiveRSS && (
+                      <div className="mt-1 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                        <Rss className="h-3 w-3 shrink-0 text-emerald-500" />
+                        <span className="truncate font-mono" title={maskRSSURL(effectiveRSS)}>
+                          {customRSS ? "自定义" : "自动"}: {maskRSSURL(effectiveRSS)}
+                        </span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-5 shrink-0 px-1.5 text-[11px]"
+                          onClick={() => void copyRSSLink(inst.id, effectiveRSS)}
+                        >
+                          {copiedRSSKey === inst.id ? (
+                            <Check className="h-3 w-3 text-emerald-500" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                        </Button>
+                      </div>
+                    )}
                   </div>
                   <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto">
+                    {canDiscoverRSS && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 px-2.5 text-xs"
+                        disabled={discoveringInstanceId === inst.id}
+                        onClick={() => void discoverInstanceRSS(inst)}
+                      >
+                        <Rss className="mr-1 h-3 w-3" />
+                        {discoveringInstanceId === inst.id ? "提取中..." : effectiveRSS ? "刷新 RSS" : "提取 RSS"}
+                      </Button>
+                    )}
                     {pluginSupportsHistory(inst.type) && (
                       <Button
                         size="sm"
@@ -705,7 +890,8 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
                     </Button>
                   </div>
                 </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </CardContent>
@@ -775,6 +961,68 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
               </div>
             )}
 
+            {selectedPlugin?.id === "pt" && String(fieldValues.driver ?? "nexusphp") !== "mteam_api" && (
+              <div className="space-y-2 rounded-md border border-border/80 bg-muted/35 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 font-medium text-foreground">
+                    <Rss className="h-3.5 w-3.5 text-emerald-500" />
+                    自动 Passkey 与 RSS 链接
+                  </span>
+                  {String(fieldValues.rss_url ?? "").trim() !== "" ? (
+                    <Badge variant="success">使用自定义 RSS</Badge>
+                  ) : editingAutoRSSURL ? (
+                    <Badge variant="success">已自动生成 RSS</Badge>
+                  ) : editingHasPasskey || String(fieldValues.passkey ?? "").trim() !== "" ? (
+                    <Badge variant="success">已配置 Passkey</Badge>
+                  ) : (
+                    <Badge variant="outline">保存或点击提取后自动生成</Badge>
+                  )}
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  填好 Cookie 后保存实例会自动从站点提取 Passkey 并生成标准 RSS 链接；也可以立即点击下方按钮预览提取结果。如需站点筛选 RSS，可在下方「自定义 RSS 订阅链接」覆盖。
+                </p>
+                {editingAutoRSSURL && (
+                  <div className="flex items-center justify-between gap-2 rounded border border-border/70 bg-background/80 px-2 py-1.5 text-[11px]">
+                    <span className="truncate font-mono text-foreground" title={maskRSSURL(editingAutoRSSURL)}>
+                      {maskRSSURL(editingAutoRSSURL)}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 shrink-0 px-2 text-[11px]"
+                      onClick={() => void copyRSSLink("modal-auto-rss", editingAutoRSSURL)}
+                    >
+                      {copiedRSSKey === "modal-auto-rss" ? (
+                        <>
+                          <Check className="mr-1 h-3 w-3 text-emerald-500" />
+                          已复制
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="mr-1 h-3 w-3" />
+                          复制
+                        </>
+                      )}
+                    </Button>
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2.5 text-xs"
+                    disabled={discoveringFormRSS}
+                    onClick={() => void discoverFormRSS()}
+                  >
+                    <Rss className="mr-1.5 h-3.5 w-3.5" />
+                    {discoveringFormRSS ? "提取中..." : "从 Cookie 自动提取 Passkey & RSS"}
+                  </Button>
+                </div>
+              </div>
+            )}
+
             {(selectedPlugin?.manifest.config_schema?.fields || []).map(f => (
               <div key={f.key} className="space-y-1">
                 <div className="flex items-center justify-between gap-2">
@@ -784,6 +1032,9 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
                   </Label>
                   {f.key === "token" && editingHasToken && String(fieldValues.token ?? "") === "" && (
                     <span className="text-[11px] text-emerald-600 dark:text-emerald-400">已保存会话（留空不变）</span>
+                  )}
+                  {f.key === "passkey" && editingHasPasskey && String(fieldValues.passkey ?? "") === "" && (
+                    <span className="text-[11px] text-emerald-600 dark:text-emerald-400">已保存 Passkey（留空不变）</span>
                   )}
                 </div>
                 {f.type === "select" ? (

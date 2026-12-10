@@ -350,6 +350,15 @@ export default function PTManagementPanel({ refreshKey = 0, onSelectSitePreset, 
                             {site.enabled ? "已接入" : "已停用"}
                           </Badge>
                         )}
+                        {site.configured && site.has_custom_rss && (
+                          <Badge variant="success" className="text-[10px]">自定义 RSS</Badge>
+                        )}
+                        {site.configured && !site.has_custom_rss && (site.has_auto_rss || site.has_passkey) && (
+                          <Badge variant="success" className="text-[10px]">自动 RSS</Badge>
+                        )}
+                        {site.configured && !isApiKey && site.has_token && !site.has_custom_rss && !site.has_auto_rss && !site.has_passkey && (
+                          <Badge variant="warning" className="text-[10px]">待提取 RSS</Badge>
+                        )}
                         {site.source === "custom" && (
                           <Badge variant="outline" className="text-[10px]">自定义 YAML</Badge>
                         )}

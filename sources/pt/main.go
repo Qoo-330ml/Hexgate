@@ -138,11 +138,16 @@ func (p *ptPlugin) Manifest() vfsplugin.Manifest {
 				Title:       "列出内置与自定义 PT 站点目录",
 				Description: "返回内置站点预设与 data/site-configs/*.yaml 合并后的站点清单",
 			},
+			{
+				ID:          "discover_rss",
+				Title:       "自动提取 Passkey 并生成 RSS 链接",
+				Description: "使用当前站点 Cookie 从 usercp.php 自动提取 passkey 并生成标准 torrentrss.php 链接",
+			},
 		},
 	}
 }
 
-func (p *ptPlugin) ExecutePluginAction(_ context.Context, actionID string, _ map[string]any) (*vfsplugin.ActionResponse, error) {
+func (p *ptPlugin) ExecutePluginAction(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error) {
 	switch strings.TrimSpace(actionID) {
 	case "list_site_catalog":
 		sites := listAllSiteConfigs(p.getStateDir())
@@ -153,6 +158,36 @@ func (p *ptPlugin) ExecutePluginAction(_ context.Context, actionID string, _ map
 				"sites": sites,
 			},
 		}, nil
+	case "discover_rss":
+		extra := map[string]any{
+			"site_id":          extraString(params, "site_id"),
+			"driver":           extraString(params, "driver"),
+			"api_url":          extraString(params, "api_url"),
+			"passkey":          extraString(params, "passkey"),
+			"rss_url":          extraString(params, "rss_url"),
+			"feed_mode":        extraString(params, "feed_mode"),
+			"user_agent":       extraString(params, "user_agent"),
+			"site_config_yaml": extraString(params, "site_config_yaml"),
+			"proxy_url":        extraString(params, "proxy_url"),
+		}
+		tmpCfg := vfsplugin.InstanceConfig{
+			ID:      "tmp-discover-rss",
+			Name:    extraString(params, "name"),
+			Type:    "pt",
+			BaseURL: extraString(params, "base_url"),
+			Token:   extraString(params, "token"),
+			Extra:   extra,
+		}
+		rawInst, err := p.BuildInstance(ctx, tmpCfg)
+		if err != nil {
+			return nil, err
+		}
+		ptInst, ok := rawInst.(*ptInstance)
+		if !ok {
+			return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "初始化临时 PT 实例失败")
+		}
+		defer ptInst.Close()
+		return ptInst.discoverRSSAction(ctx, true)
 	default:
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeUnsupported, "不支持的插件动作: %s", actionID)
 	}
@@ -191,6 +226,12 @@ func (p *ptPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig
 		MaxIdleConnsPerHost: 4,
 		IdleConnTimeout:     60 * time.Second,
 		TLSClientConfig:     &tls.Config{InsecureSkipVerify: cfg.InsecureTLS},
+	}
+	if rawProxy := strings.TrimSpace(extraString(cfg.Extra, "proxy_url")); rawProxy != "" &&
+		!strings.EqualFold(rawProxy, "direct") && !strings.EqualFold(rawProxy, "none") {
+		if parsedProxy, pErr := neturl.Parse(rawProxy); pErr == nil && parsedProxy.Scheme != "" && parsedProxy.Host != "" {
+			transport.Proxy = http.ProxyURL(parsedProxy)
+		}
 	}
 
 	token := strings.TrimSpace(cfg.Token)
@@ -298,6 +339,23 @@ func (p *ptInstance) applyHeaders(req *http.Request) {
 		if strings.TrimSpace(k) != "" {
 			req.Header.Set(k, v)
 		}
+	}
+}
+
+func (p *ptInstance) ExecuteAction(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error) {
+	switch strings.TrimSpace(actionID) {
+	case "discover_rss":
+		force := false
+		if params != nil {
+			if raw, ok := params["force"]; ok {
+				if b, ok := raw.(bool); ok {
+					force = b
+				}
+			}
+		}
+		return p.discoverRSSAction(ctx, force)
+	default:
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeUnsupported, "不支持的实例动作: %s", actionID)
 	}
 }
 
