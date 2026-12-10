@@ -99,8 +99,8 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
     Object.entries(historyFilters).forEach(([key, value]) => {
       if (value.trim()) params.set(key, value.trim())
     })
-    return apiFetch(`/api/emby/playback-sessions?${params.toString()}`).then(r => r.json()).then(data => {
-      if (seq !== reqSeqRef.current) return
+    return apiFetch(`/api/emby/playback-sessions?${params.toString()}`).then(r => r.ok ? r.json() : null).then(data => {
+      if (!data || seq !== reqSeqRef.current) return
       setPlaybackSessions(data.data || [])
     }).catch(() => undefined)
   }, [historyFilters])

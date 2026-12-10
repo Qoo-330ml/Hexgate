@@ -737,7 +737,7 @@ func (m *Manager) reconcileStalePublished(
 		}
 		summary.Pruned++
 		// Only remove from gateway if no other enabled allowlist row on this node still holds the same SHA1.
-		if !m.store.HexPool.HasEnabledSHA1(m.store.DB, shaNorm) {
+		if hasOther, hErr := m.store.HexPool.HasEnabledSHA1(m.store.DB, shaNorm); hErr == nil && !hasOther {
 			if _, dup := prunedSet[shaNorm]; !dup {
 				prunedSet[shaNorm] = struct{}{}
 				prunedSHA1s = append(prunedSHA1s, shaNorm)
@@ -860,68 +860,27 @@ func (m *Manager) SyncPublished(ctx context.Context) (summary *PublishSyncSummar
 		if len(validDirs) == 0 {
 			return nil, fmt.Errorf("请先添加至少一个要共享的 115 目录，或在文件管理中直接选择文件/目录共享")
 		}
-		liveScanned := false
 		seenSHA1s := make(map[string]struct{})
 		reconcileDriverScope := ""
 		truncated := false
-		if m.driverProvider != nil {
-			if drv, resolvedName, err := m.driverProvider(strings.TrimSpace(cfg.PublishDriver)); err == nil && drv != nil {
-				liveScanned = true
-				reconcileDriverScope = resolvedName
-				for _, dirPath := range validDirs {
-					trunc, serr := m.scan115PathRecursive(ctx, drv, resolvedName, dirPath, "dirs", ed2kBySHA1, now, summary, seenSHA1s)
-					if serr != nil {
-						return summary, serr
-					}
-					if trunc {
-						truncated = true
-					}
-				}
-			} else if err != nil {
-				return summary, fmt.Errorf("获取 115 驱动失败: %w", err)
-			}
+		if m.driverProvider == nil {
+			return summary, fmt.Errorf("未配置 115 驱动提供器，无法扫描发布目录")
 		}
-		// Fallback to RemoteFileCache when driverProvider is nil (e.g., offline unit test)
-		if !liveScanned {
-			reconcileDriverScope = strings.TrimSpace(cfg.PublishDriver)
-			var files []database.RemoteFileCache
-			tx := m.store.DB.Where("is_dir = ? AND sha1 <> '' AND pick_code <> '' AND size > 0", false)
-			if err := tx.Find(&files).Error; err != nil {
-				return nil, err
+		drv, resolvedName, err := m.driverProvider(strings.TrimSpace(cfg.PublishDriver))
+		if err != nil {
+			return summary, fmt.Errorf("获取 115 驱动失败: %w", err)
+		}
+		if drv == nil {
+			return summary, fmt.Errorf("获取 115 驱动失败: 返回空驱动实例")
+		}
+		reconcileDriverScope = resolvedName
+		for _, dirPath := range validDirs {
+			trunc, serr := m.scan115PathRecursive(ctx, drv, resolvedName, dirPath, "dirs", ed2kBySHA1, now, summary, seenSHA1s)
+			if serr != nil {
+				return summary, serr
 			}
-			for _, rf := range files {
-				if !isShareableVideoFile(rf.Name) || !matchesAnyDirPrefix(rf.Path, validDirs) {
-					continue
-				}
-				shaNorm, err := hexpoolproto.ValidateSHA1(rf.SHA1)
-				if err != nil {
-					continue
-				}
-				meta := inferVideoMetaFromPath(rf.Path, rf.Name)
-				item := &database.HexPoolPublishedFile{
-					DriverName:    firstNonEmpty(cfg.PublishDriver, rf.DriverName),
-					SHA1:          shaNorm,
-					FileSize:      rf.Size,
-					FileName:      rf.Name,
-					FilePath:      rf.Path,
-					PickCode:      strings.TrimSpace(rf.PickCode),
-					ED2K:          ed2kBySHA1[shaNorm],
-					MediaType:     meta.MediaType,
-					TMDBTitle:     meta.Title,
-					TMDBYear:      meta.Year,
-					Season:        meta.Season,
-					Episode:       meta.Episode,
-					Quality:       meta.Quality,
-					Source:        meta.Source,
-					VideoCodec:    meta.VideoCodec,
-					PublishOrigin: "dirs",
-					PublishedAt:   now,
-					Enabled:       true,
-				}
-				if err := m.store.HexPool.UpsertPublished(m.store.DB, item); err == nil {
-					summary.Scanned++
-					seenSHA1s[shaNorm] = struct{}{}
-				}
+			if trunc {
+				truncated = true
 			}
 		}
 		summary.Truncated = truncated

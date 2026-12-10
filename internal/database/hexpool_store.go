@@ -1,6 +1,7 @@
 package database
 
 import (
+	"errors"
 	"strings"
 	"time"
 
@@ -91,6 +92,9 @@ func (s *HexPoolStore) UpsertPublished(db *gorm.DB, item *HexPoolPublishedFile) 
 		}
 		return db.Save(item).Error
 	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
 	return db.Create(item).Error
 }
 
@@ -120,7 +124,9 @@ func (s *HexPoolStore) ListPublished(db *gorm.DB, q string, enabledOnly bool, pa
 		tx = tx.Where("file_name LIKE ? OR tmdb_title LIKE ? OR sha1 LIKE ?", like, like, like)
 	}
 	var total int64
-	tx.Count(&total)
+	if err := tx.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
 	var items []HexPoolPublishedFile
 	err := tx.Order("updated_at DESC").Offset((page - 1) * pageSize).Limit(pageSize).Find(&items).Error
 	return items, total, err
@@ -145,10 +151,13 @@ func (s *HexPoolStore) ListEnabledPublishedByOrigins(db *gorm.DB, driverName str
 	return items, err
 }
 
-func (s *HexPoolStore) HasEnabledSHA1(db *gorm.DB, sha1 string) bool {
+func (s *HexPoolStore) HasEnabledSHA1(db *gorm.DB, sha1 string) (bool, error) {
 	var count int64
-	db.Model(&HexPoolPublishedFile{}).Where("sha1 = ? AND enabled = ?", strings.ToUpper(strings.TrimSpace(sha1)), true).Count(&count)
-	return count > 0
+	err := db.Model(&HexPoolPublishedFile{}).Where("sha1 = ? AND enabled = ?", strings.ToUpper(strings.TrimSpace(sha1)), true).Count(&count).Error
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 func (s *HexPoolStore) CountEnabledPublished(db *gorm.DB) int64 {

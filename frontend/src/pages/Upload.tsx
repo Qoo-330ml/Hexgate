@@ -56,17 +56,20 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
   const fetchTasks = useCallback(async () => {
     try {
       const res = await apiFetch("/api/tasks/upload")
+      if (!res.ok) return
       const data = await res.json()
       setTasks(data.tasks || [])
     } catch {
-      // Ignore transient task list failures; the next poll can recover.
+      // Ignore transient task list failures.
+    } finally {
+      setLoading(false)
     }
-    setLoading(false)
   }, [])
 
   const fetchProgress = useCallback(async () => {
     try {
       const res = await apiFetch("/api/tasks/upload/progress")
+      if (!res.ok) return
       const data = await res.json()
       setProgressMap(data || {})
     } catch {
@@ -81,6 +84,7 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
       params.set("limit", "50")
       if (statusFilter) params.set("status", statusFilter)
       const res = await apiFetch(`/api/upload/records?${params}`)
+      if (!res.ok) return
       const data = await res.json()
       setRecords(data.records || [])
       setRecordsTotal(data.total || 0)

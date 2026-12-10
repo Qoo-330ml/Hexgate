@@ -1,6 +1,7 @@
 package database
 
 import (
+	"errors"
 	"strings"
 
 	"gorm.io/gorm"
@@ -22,6 +23,9 @@ func (s *OrganizerCorrectionStore) Upsert(db *gorm.DB, c *OrganizerCorrection) e
 			"corrected_tmdb_id": c.CorrectedTMDBID,
 			"corrected_title":   c.CorrectedTitle,
 		}).Error
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
 	}
 	return db.Create(c).Error
 }

@@ -205,9 +205,15 @@ func (i *panSouInstance) FetchFeed(ctx context.Context, req vfsplugin.SourceFeed
 			seen[item.ExternalID] = struct{}{}
 			out = append(out, item)
 			if len(out) >= limit {
-				return &vfsplugin.SourceItemsResponse{Items: out, Warnings: warnings}, nil
+				if len(out) == 0 && len(warnings) == len(keywords) {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "PanSou 所有 Feed 关键词拉取均失败: %s", strings.Join(warnings, "; "))
+	}
+	return &vfsplugin.SourceItemsResponse{Items: out, Warnings: warnings}, nil
 			}
 		}
+	}
+	if len(out) == 0 && len(warnings) == len(keywords) {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "PanSou 所有 Feed 关键词拉取均失败: %s", strings.Join(warnings, "; "))
 	}
 	return &vfsplugin.SourceItemsResponse{Items: out, Warnings: warnings}, nil
 }
@@ -244,7 +250,10 @@ func (i *panSouInstance) SearchSources(ctx context.Context, req vfsplugin.Source
 		return nil, err
 	}
 
-	items := parsePanSouPayload(body, providers)
+	items, err := parsePanSouPayload(body, providers)
+	if err != nil {
+		return nil, err
+	}
 	if req.Limit > 0 && len(items) > req.Limit {
 		items = items[:req.Limit]
 	}
@@ -282,8 +291,12 @@ func (i *panSouInstance) queryPanSou(ctx context.Context, kw string, providers [
 		resp.Body.Close()
 	}
 
-	// Fallback to GET /api/search?kw=... for deployments exposing GET-only search.
-	if err != nil || postStatus == http.StatusMethodNotAllowed || postStatus == http.StatusNotFound {
+	if err != nil {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "请求 PanSou 失败: %v", err)
+	}
+
+	// Fallback to GET /api/search?kw=... only when endpoint rejects POST with 405/404.
+	if postStatus == http.StatusMethodNotAllowed || postStatus == http.StatusNotFound {
 		q := neturl.Values{}
 		q.Set("kw", kw)
 		q.Set("res", "merge")
@@ -343,10 +356,10 @@ type panSouRecord struct {
 	SizeBytes int64
 }
 
-func parsePanSouPayload(raw []byte, allowProviders []string) []vfsplugin.SourceItem {
+func parsePanSouPayload(raw []byte, allowProviders []string) ([]vfsplugin.SourceItem, error) {
 	var root map[string]any
 	if err := json.Unmarshal(raw, &root); err != nil {
-		return nil
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "PanSou 返回非 JSON 响应: %v", err)
 	}
 
 	allowed := make(map[string]struct{}, len(allowProviders))
@@ -447,7 +460,7 @@ func parsePanSouPayload(raw []byte, allowProviders []string) []vfsplugin.SourceI
 		}
 		out = append(out, item)
 	}
-	return out
+	return out, nil
 }
 
 func extractResultsArray(arr []any) []panSouRecord {

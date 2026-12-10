@@ -512,9 +512,11 @@ func (q *qbInstance) ListTasks(ctx context.Context, req vfsplugin.DownloaderList
 			CompletedAt:     rt.Completion,
 		}
 		if req.IncludeFiles {
-			if files, err := q.fetchFiles(ctx, task.InfoHash); err == nil {
-				task.Files = files
+			files, err := q.fetchFiles(ctx, task.InfoHash)
+			if err != nil {
+				return nil, fmt.Errorf("获取种子 %s 文件列表失败: %w", task.InfoHash, err)
 			}
+			task.Files = files
 		}
 		tasks = append(tasks, task)
 	}
@@ -740,7 +742,7 @@ func (q *qbInstance) getAltSpeedMode(ctx context.Context) (*bool, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return nil, nil
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "读取 qB 备用限速模式失败: HTTP %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64))
 	if err != nil {
@@ -755,7 +757,7 @@ func (q *qbInstance) getAltSpeedMode(ctx context.Context) (*bool, error) {
 		v := false
 		return &v, nil
 	}
-	return nil, nil
+	return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "qB 备用限速模式返回异常值: %q", mode)
 }
 
 func (q *qbInstance) GetLimits(ctx context.Context) (*vfsplugin.DownloaderLimits, error) {
@@ -838,7 +840,7 @@ func (q *qbInstance) SetLimits(ctx context.Context, req vfsplugin.DownloaderLimi
 		if err != nil {
 			return nil, err
 		}
-		if curAlt == nil || *curAlt != *req.AltSpeed {
+		if curAlt != nil && *curAlt != *req.AltSpeed {
 			resp, err := q.doAuthRequest(ctx, func() (*http.Request, error) {
 				return http.NewRequestWithContext(ctx, http.MethodPost, q.baseURL+"/api/v2/transfer/toggleSpeedLimitsMode", nil)
 			})

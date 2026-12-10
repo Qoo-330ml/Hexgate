@@ -12,11 +12,6 @@ import (
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
-// BuildStorageDriver constructs an external-plugin-backed vfs.Driver from a configured StorageEntry.
-func BuildStorageDriver(entry gcfg.StorageEntry) (vfs.Driver, error) {
-	return BuildPluginInstanceDriver(entry.ToPluginInstance())
-}
-
 // BuildPluginInstanceDriver constructs an external-plugin-backed vfs.Driver from a unified PluginInstance
 // with host-enforced QPS and concurrency policies via the shared host registry.
 func BuildPluginInstanceDriver(inst gcfg.PluginInstance) (vfs.Driver, error) {
@@ -44,15 +39,6 @@ func BuildPluginInstanceDriver(inst gcfg.PluginInstance) (vfs.Driver, error) {
 		MinIntervalSec: inst.HostPolicy.MinIntervalSec,
 		JitterRatio:    inst.HostPolicy.JitterRatio,
 	})
-}
-
-// NewStorageDualDriver builds a DualDriver backed by an external storage plugin instance.
-func NewStorageDualDriver(entry gcfg.StorageEntry) (*DualDriver, error) {
-	drv, err := BuildStorageDriver(entry)
-	if err != nil {
-		return nil, err
-	}
-	return NewVFSDriver(drv), nil
 }
 
 // NewPluginInstanceDualDriver builds a DualDriver backed by a unified PluginInstance.

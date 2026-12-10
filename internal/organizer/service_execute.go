@@ -455,6 +455,9 @@ func ensureDir(ctx context.Context, drv *dualdriver.DualDriver, path string) (*v
 			current = existing
 			continue
 		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		created, err := drv.MakeDir(ctx, parentID, part)
 		if err != nil {
 			return nil, err

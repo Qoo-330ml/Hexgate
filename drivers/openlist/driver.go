@@ -493,7 +493,10 @@ func (o *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 	}
 	defer resp.Body.Close()
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if readErr != nil {
+		return fmt.Errorf("读取 OpenList 上传响应失败: %w", readErr)
+	}
 	var parsed openListResp[any]
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		if resp.StatusCode == http.StatusUnauthorized {
@@ -502,7 +505,7 @@ func (o *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return mapOpenListCodeError("/api/fs/put", http.StatusText(resp.StatusCode), resp.StatusCode)
 		}
-		return nil
+		return fmt.Errorf("OpenList 上传返回非 JSON 响应 (%d): %w", resp.StatusCode, err)
 	}
 	if parsed.Code == 401 {
 		o.invalidateCachedToken(token)
@@ -741,9 +744,10 @@ func (o *Driver) doJSONAttempt(ctx context.Context, method, endpoint string, pay
 		return fmt.Errorf("OpenList 响应解析失败 (%d): %w", resp.StatusCode, err)
 	}
 	if envelope.Code == 401 && allowRelogin && o.staticTok == "" && o.username != "" && o.password != "" {
-		if _, loginErr := o.refreshLoginToken(ctx, token); loginErr == nil {
-			return o.doJSONAttempt(ctx, method, endpoint, payload, out, false)
+		if _, loginErr := o.refreshLoginToken(ctx, token); loginErr != nil {
+			return fmt.Errorf("OpenList 令牌失效后重新登录失败: %w", loginErr)
 		}
+		return o.doJSONAttempt(ctx, method, endpoint, payload, out, false)
 	}
 	if envelope.Code != 200 {
 		return mapOpenListCodeError(endpoint, envelope.Message, envelope.Code)

@@ -190,27 +190,21 @@ func (a *plugin115Adapter) InstantTransferToAccount(ctx context.Context, opts In
 		}
 	}
 	created, err := guest.driver.RapidUploadBySHA1(ctx, targetDirID, opts.Filename, opts.Size, opts.Sha1, opts.RangeSignKey, opts.RangeSignValue)
-	if err != nil && opts.SkipExistingCheck {
-		if existing, lookupErr := guest.driver.GetFileByPathFresh(ctx, targetPath); lookupErr == nil && existing != nil && fileMatchesInstant(existing, opts.Filename, opts.Size, opts.Sha1) {
-			return existing, nil
-		}
-	}
 	if err != nil {
 		var rangeErr *sdkdriver.RapidUploadRangeRequiredError
-		if !errors.As(err, &rangeErr) || rangeErr.SignKey == "" || rangeErr.SignCheck == "" {
-			return nil, err
-		}
-		signVal, signErr := a.sourceRangeSHA1(ctx, opts.SourceAccount, opts.SourcePath, opts.SourcePickCode, rangeErr.SignCheck)
-		if signErr != nil {
-			return nil, fmt.Errorf("calculate range signature failed: %w", signErr)
-		}
-		created, err = guest.driver.RapidUploadBySHA1(ctx, targetDirID, opts.Filename, opts.Size, opts.Sha1, rangeErr.SignKey, signVal)
-		if err != nil && opts.SkipExistingCheck {
-			if existing, lookupErr := guest.driver.GetFileByPathFresh(ctx, targetPath); lookupErr == nil && existing != nil && fileMatchesInstant(existing, opts.Filename, opts.Size, opts.Sha1) {
-				return existing, nil
+		if errors.As(err, &rangeErr) && rangeErr.SignKey != "" && rangeErr.SignCheck != "" {
+			signVal, signErr := a.sourceRangeSHA1(ctx, opts.SourceAccount, opts.SourcePath, opts.SourcePickCode, rangeErr.SignCheck)
+			if signErr != nil {
+				return nil, fmt.Errorf("calculate range signature failed: %w", signErr)
 			}
+			created, err = guest.driver.RapidUploadBySHA1(ctx, targetDirID, opts.Filename, opts.Size, opts.Sha1, rangeErr.SignKey, signVal)
 		}
 		if err != nil {
+			if opts.SkipExistingCheck {
+				if existing, lookupErr := guest.driver.GetFileByPathFresh(ctx, targetPath); lookupErr == nil && existing != nil && fileMatchesInstant(existing, opts.Filename, opts.Size, opts.Sha1) {
+					return existing, nil
+				}
+			}
 			return nil, err
 		}
 	}

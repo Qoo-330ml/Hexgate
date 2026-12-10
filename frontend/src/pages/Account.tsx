@@ -12,7 +12,6 @@ import {
   getErrorMessage,
   isStoragePluginInstance,
   mergeDefaults,
-  pluginInstancesToStorages,
   updateConfigByPath,
 } from "@/lib/config"
 import { SegmentedControl } from "@/components/ui/segmented-control"
@@ -286,7 +285,6 @@ export default function AccountPage() {
           ...prev.plugins,
           instances: merged,
         },
-        storages: pluginInstancesToStorages(merged),
       }
     })
   }, [])

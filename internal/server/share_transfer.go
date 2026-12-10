@@ -560,24 +560,15 @@ func sleepOrDone(ctx context.Context, delay time.Duration) error {
 }
 
 func buildShareTransferDriver(cfg *gcfg.Config, driverName string) (*dualdriver.DualDriver, error) {
-	trimmed := strings.TrimSpace(driverName)
-	if trimmed != "" {
-		if storage := cfg.FindStorageByName(trimmed); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), trimmed) {
-			return dualdriver.NewStorageDualDriver(*storage)
-		}
-	}
-	ref := cfg.FindIdleDualDriverByName(trimmed, playbackstate.HasActiveAccount)
-	if ref == nil || ref.Cookie == nil {
-		return nil, fmt.Errorf("分享转存需要可用的网盘驱动")
-	}
-	dd, err := dualdriver.NewCookie115DualDriver(ref.Cookie.Name, ref.Cookie.Cookie, cfg.Cookies.QPS, "")
+	res, err := dualdriver.ResolveConfiguredDriver(cfg, driverName, dualdriver.ResolveOptions{
+		AllowDefault:         true,
+		SkipPluginLoginCheck: true,
+		IsBusyAccount:        playbackstate.HasActiveAccount,
+	})
 	if err != nil {
 		return nil, err
 	}
-	if err := dd.LoginCheck(); err != nil {
-		return nil, fmt.Errorf("115 插件登录检查失败: %w", err)
-	}
-	return dd, nil
+	return res.Driver, nil
 }
 
 func findOrganizerTaskBySourcePath(cfg *gcfg.Config, savePath string) (int, gcfg.OrganizerTask, error) {

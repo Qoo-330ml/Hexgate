@@ -8,7 +8,6 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
-	"gorm.io/gorm"
 )
 
 type organizerRecordRemoteDriver interface {
@@ -17,15 +16,11 @@ type organizerRecordRemoteDriver interface {
 	GetFileByPickCode(ctx context.Context, pickCode string) (*vfs.File, error)
 }
 
-type organizerRecordIdentityStore interface {
-	GetPickCodeByPath(path string) (string, error)
-}
-
 func isPathBasedFileID(id string) bool {
 	return strings.HasPrefix(strings.TrimSpace(id), "/")
 }
 
-func resolveRemoteOrganizerRecordFile(ctx context.Context, pathCache *organizerPathCache, drv organizerRecordRemoteDriver, record *database.OrganizerRecord, identityStore organizerRecordIdentityStore) (*vfs.File, error) {
+func resolveRemoteOrganizerRecordFile(ctx context.Context, pathCache *organizerPathCache, drv organizerRecordRemoteDriver, record *database.OrganizerRecord) (*vfs.File, error) {
 	paths := organizerRecordPaths(record)
 	identityAttempted := false
 	pathBasedIdentity := false
@@ -70,43 +65,6 @@ func resolveRemoteOrganizerRecordFile(ctx context.Context, pathCache *organizerP
 	// so fall through to CurrentPath resolution below.
 	if identityAttempted && !pathBasedIdentity {
 		return nil, fmt.Errorf("115 文件已删除、不可用或身份不一致: %w", errors.Join(identityErrors...))
-	}
-
-	seenPickCodes := make(map[string]bool)
-	legacyIdentityAttempted := false
-	identityErrors = nil
-	if identityStore != nil {
-		for _, path := range paths {
-			pickCode, err := identityStore.GetPickCodeByPath(path)
-			if err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					continue
-				}
-				return nil, fmt.Errorf("读取历史文件身份失败 [%s]: %w", path, err)
-			}
-			pickCode = strings.TrimSpace(pickCode)
-			if pickCode == "" || seenPickCodes[pickCode] {
-				continue
-			}
-			seenPickCodes[pickCode] = true
-			if !isPathBasedFileID(pickCode) {
-				legacyIdentityAttempted = true
-			}
-			file, err := drv.GetFileByPickCode(ctx, pickCode)
-			if err == nil && file != nil && file.PickCode == "" {
-				file.PickCode = pickCode
-			}
-			if err == nil {
-				err = validateOrganizerRecordFileIdentity(record, file)
-			}
-			if err == nil {
-				return file, nil
-			}
-			identityErrors = append(identityErrors, fmt.Errorf("历史 pickcode 定位失败: %w", err))
-		}
-	}
-	if legacyIdentityAttempted {
-		return nil, fmt.Errorf("115 文件已删除或不可用（历史文件身份无法定位）: %w", errors.Join(identityErrors...))
 	}
 
 	var pathErrors []error

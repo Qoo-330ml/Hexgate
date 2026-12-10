@@ -273,9 +273,9 @@ func (t *trInstance) SubmitDownload(ctx context.Context, req vfsplugin.Downloade
 	if err := t.callRPC(ctx, "torrent-add", args, &res); err != nil {
 		return nil, err
 	}
-	applyPostAdd := func(added *trAdded) {
+	applyPostAdd := func(added *trAdded) error {
 		if added == nil {
-			return
+			return nil
 		}
 		setArgs := map[string]any{}
 		if added.ID > 0 {
@@ -283,11 +283,10 @@ func (t *trInstance) SubmitDownload(ctx context.Context, req vfsplugin.Downloade
 		} else if strings.TrimSpace(added.HashString) != "" {
 			setArgs["ids"] = []string{strings.ToLower(strings.TrimSpace(added.HashString))}
 		} else {
-			return
+			return nil
 		}
 		hasPatch := false
 		if len(req.Tags) > 0 {
-			// Best-effort follow-up torrent-set for Transmission 3.x / RPC v16 where torrent-add ignores labels.
 			setArgs["labels"] = req.Tags
 			hasPatch = true
 		}
@@ -310,8 +309,9 @@ func (t *trInstance) SubmitDownload(ctx context.Context, req vfsplugin.Downloade
 			hasPatch = true
 		}
 		if hasPatch {
-			_ = t.callRPC(ctx, "torrent-set", setArgs, nil)
+			return t.callRPC(ctx, "torrent-set", setArgs, nil)
 		}
+		return nil
 	}
 	if res.TorrentDuplicate != nil {
 		return &vfsplugin.DownloaderSubmitResponse{
@@ -321,7 +321,9 @@ func (t *trInstance) SubmitDownload(ctx context.Context, req vfsplugin.Downloade
 		}, nil
 	}
 	if res.TorrentAdded != nil {
-		applyPostAdd(res.TorrentAdded)
+		if err := applyPostAdd(res.TorrentAdded); err != nil {
+			return nil, fmt.Errorf("提交种子成功但应用标签/限速失败: %w", err)
+		}
 		return &vfsplugin.DownloaderSubmitResponse{
 			InfoHash:      strings.ToLower(res.TorrentAdded.HashString),
 			Name:          res.TorrentAdded.Name,

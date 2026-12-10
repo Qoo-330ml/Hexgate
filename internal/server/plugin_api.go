@@ -106,7 +106,6 @@ func upsertPluginInstanceHandler(c *gin.Context) {
 		if !updated {
 			cfg.Plugins.Instances = append(cfg.Plugins.Instances, req)
 		}
-		cfg.SyncStoragesFromPlugins()
 		savedCfg = cfg
 		return nil
 	}); err != nil {
@@ -190,7 +189,6 @@ func deletePluginInstanceHandler(c *gin.Context) {
 			return fmt.Errorf("未找到插件实例: %s", targetID)
 		}
 		cfg.Plugins.Instances = next
-		cfg.SyncStoragesFromPlugins()
 		savedCfg = cfg
 		return nil
 	}); err != nil {

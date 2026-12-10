@@ -273,8 +273,8 @@ func (u *Uploader) getDriverForTask(taskIndex int) (UploadDriver, error) {
 		return dd, nil
 	}
 
-	buildStorageDriver := func(storage gcfg.StorageEntry) (UploadDriver, error) {
-		dd, err := dualdriver.NewStorageDualDriver(storage)
+	buildStorageDriver := func(storage gcfg.PluginInstance) (UploadDriver, error) {
+		dd, err := dualdriver.NewPluginInstanceDualDriver(storage)
 		if err != nil {
 			return nil, fmt.Errorf("初始化网盘存储失败 [%s]: %w", storage.Name, err)
 		}
@@ -285,7 +285,7 @@ func (u *Uploader) getDriverForTask(taskIndex int) (UploadDriver, error) {
 	}
 
 	if requested != "" {
-		if storage := cfg.FindStorageByName(requested); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), requested) {
+		if storage := cfg.FindStoragePluginByName(requested); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), requested) {
 			return buildStorageDriver(*storage)
 		}
 		for _, active := range activeCookies {
@@ -298,7 +298,7 @@ func (u *Uploader) getDriverForTask(taskIndex int) (UploadDriver, error) {
 
 	totalDrivers := len(activeCookies) + len(activeOpenAccounts)
 	if totalDrivers == 0 {
-		if storage := cfg.FindStorageByName(""); storage != nil {
+		if storage := cfg.FirstActiveStoragePlugin(); storage != nil {
 			return buildStorageDriver(*storage)
 		}
 		return nil, fmt.Errorf("没有可用的 115 账号或 WebDAV/OpenList 网盘存储")
@@ -546,7 +546,7 @@ func (u *Uploader) listRemoteFiles(ctx context.Context, d UploadDriver, dirID st
 					subPrefix = prefix + "/" + f.Name
 				}
 				if err := listAll(f.ID, subPrefix); err != nil {
-					u.logger.Warnf("递归列出子目录失败 (ID=%s): %v", f.ID, err)
+					return fmt.Errorf("递归列出子目录失败 (ID=%s, path=%s): %w", f.ID, subPrefix, err)
 				}
 			} else {
 				key := f.Name
@@ -795,11 +795,7 @@ func normalizeUploadConflictMode(mode string) string {
 }
 
 func uploadManifestKey(task gcfg.UploadTask, relPath string) string {
-	driverKey := uploadTaskDriverKey(task)
-	if driverKey != "" {
-		return strings.Join([]string{task.Name, driverKey, normalizeRemotePath(task.RemotePath), filepath.ToSlash(relPath)}, "|")
-	}
-	return strings.Join([]string{task.Name, normalizeRemotePath(task.RemotePath), filepath.ToSlash(relPath)}, "|")
+	return strings.Join([]string{uploadTaskDriverKey(task), normalizeRemotePath(task.RemotePath), filepath.ToSlash(relPath)}, "|")
 }
 
 func manifestEntryReusableForTask(entry uploadManifestEntry, task gcfg.UploadTask) bool {
@@ -807,7 +803,7 @@ func manifestEntryReusableForTask(entry uploadManifestEntry, task gcfg.UploadTas
 		return false
 	}
 	status := strings.ToLower(strings.TrimSpace(entry.Status))
-	if status == "" || status == "uploaded" {
+	if status == "uploaded" {
 		return true
 	}
 	if status == "skipped" {
@@ -824,30 +820,8 @@ func (u *Uploader) findManifestEntry(m *uploadManifest, task gcfg.UploadTask, re
 	if m == nil {
 		return uploadManifestEntry{}, false
 	}
-	if entry, ok := m.Entries[uploadManifestKey(task, relPath)]; ok {
-		return entry, true
-	}
-	wantRemote := normalizeRemotePath(task.RemotePath)
-	wantRel := filepath.ToSlash(relPath)
-	wantDriver := uploadTaskDriverKey(task)
-	var best uploadManifestEntry
-	found := false
-	for _, entry := range m.Entries {
-		if normalizeRemotePath(entry.RemotePath) != wantRemote {
-			continue
-		}
-		if filepath.ToSlash(entry.RelPath) != wantRel {
-			continue
-		}
-		if !strings.EqualFold(strings.TrimSpace(entry.DriverName), wantDriver) {
-			continue
-		}
-		if !found || entry.UpdatedAt > best.UpdatedAt {
-			best = entry
-			found = true
-		}
-	}
-	return best, found
+	entry, ok := m.Entries[uploadManifestKey(task, relPath)]
+	return entry, ok
 }
 
 func (u *Uploader) cachedFileSHA1(m *uploadManifest, task gcfg.UploadTask, lf FileEntry) (string, bool) {
@@ -1641,7 +1615,7 @@ func (u *Uploader) tryRapidUploadWithCooldowns(ctx context.Context, d UploadDriv
 			if err != nil {
 				u.updateFileProgress(taskIndex, fileIndex, StatusUploading, fmt.Sprintf("%s 失败: %v", msg, err))
 				u.logger.Warnf("[%s] %s 失败: %s: %v", taskName, msg, lf.RelPath, err)
-				continue
+				return nil, err
 			}
 			if ok {
 				return result, nil
@@ -2013,10 +1987,10 @@ func supportsRapidUpload(d UploadDriver) bool {
 func resolveUploadStrmTargetStorage(cfg *gcfg.Config, strmTask gcfg.StrmTask, fallbackName, fallbackType string) (string, string) {
 	req := strings.TrimSpace(strmTask.DriverName)
 	if req != "" && cfg != nil {
-		if storage := cfg.FindStorageByName(req); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), req) {
+		if storage := cfg.FindStoragePluginByName(req); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), req) {
 			return strings.TrimSpace(storage.Name), strings.ToLower(strings.TrimSpace(storage.Type))
 		}
-		return req, string(vfs.Kind115)
+		return req, ""
 	}
 	if strings.TrimSpace(fallbackName) != "" || strings.TrimSpace(fallbackType) != "" {
 		return strings.TrimSpace(fallbackName), strings.ToLower(strings.TrimSpace(fallbackType))

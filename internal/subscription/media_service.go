@@ -98,10 +98,12 @@ func (s *Service) EnsureMediaByTMDB(ctx context.Context, kind string, tmdbID int
 
 	details, fetchErr := s.meta.FetchSubscriptionDetails(ctx, kind, tmdbID)
 	if fetchErr != nil {
-		// Fall back to stale cached item if TMDB is momentarily unreachable.
-		if existing != nil {
-			seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, existing.ID)
-			return existing, seasons, nil
+		// Fall back to stale cached item only for non-forced background refreshes.
+		if !forceRefresh && existing != nil {
+			seasons, sErr := s.store.Subscriptions.ListMediaSeasons(s.store.DB, existing.ID)
+			if sErr == nil {
+				return existing, seasons, nil
+			}
 		}
 		return nil, nil, fmt.Errorf("获取 TMDB 元数据失败: %w", fetchErr)
 	}
@@ -229,14 +231,19 @@ func (s *Service) Discover(ctx context.Context, query, kind string, year int) ([
 	// 1. Direct Douban URL -> resolve via Douban client then converge to TMDB.
 	if m := doubanSubjectURLRE.FindStringSubmatch(query); len(m) == 2 {
 		doubanID = m[1]
-		if subj, err := s.meta.SearchDouban(ctx, doubanID, kind); err == nil && subj != nil && subj.Title != "" {
-			searchQuery = subj.Title
-			if year == 0 && subj.Year > 0 {
-				year = subj.Year
+		subj, err := s.meta.SearchDouban(ctx, doubanID, kind)
+		if err != nil || subj == nil || strings.TrimSpace(subj.Title) == "" {
+			if err != nil {
+				return nil, fmt.Errorf("解析豆瓣条目 %s 失败: %w", doubanID, err)
 			}
-			if kind == "" && (subj.MediaType == "movie" || subj.MediaType == "tv") {
-				kind = subj.MediaType
-			}
+			return nil, fmt.Errorf("未找到豆瓣条目 %s 的标题信息", doubanID)
+		}
+		searchQuery = subj.Title
+		if year == 0 && subj.Year > 0 {
+			year = subj.Year
+		}
+		if kind == "" && (subj.MediaType == "movie" || subj.MediaType == "tv") {
+			kind = subj.MediaType
 		}
 	}
 

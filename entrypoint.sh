@@ -30,22 +30,17 @@ echo "📄 配置文件: $CONFIG_FILE"
 
 if [ "${AUTO_GEN_CADDYFILE}" != "false" ] || [ ! -f "$CADDYFILE" ]; then
     echo "🔧 自动生成 Caddyfile..."
-    /usr/local/bin/hexgate-server -generate-caddyfile -config "$CONFIG_FILE" -out "$CADDYFILE" -log-dir "$LOG_DIR" || true
+    if ! /usr/local/bin/hexgate-server -generate-caddyfile -config "$CONFIG_FILE" -out "$CADDYFILE" -log-dir "$LOG_DIR"; then
+        echo "❌ Caddyfile 生成失败，请检查配置文件: $CONFIG_FILE"
+        exit 1
+    fi
 fi
 
 if [ ! -f "$CADDYFILE" ]; then
-    echo "⚠️ Caddyfile 生成失败，创建默认 Caddyfile..."
-    cat > "$CADDYFILE" << 'EOF'
-# 默认 Caddyfile（由系统自动生成）
-# 请通过管理面板 http://你的IP:2084 完成配置后重新加载
-:2083 {
-	respond "Hexgate 服务正在初始化，请前往管理面板完成配置。" 200
-}
-EOF
-    echo "✅ 默认 Caddyfile 已创建: $CADDYFILE"
-else
-    echo "📄 使用 Caddyfile: $CADDYFILE"
+    echo "❌ 未找到 Caddyfile: $CADDYFILE"
+    exit 1
 fi
+echo "📄 使用 Caddyfile: $CADDYFILE"
 
 echo "🌐 启动管理后台 API 服务 (端口 2084)..."
 # 显式传递 CONFIG_PATH 与 HEXGATE_LOG_FILE，并由 PID 1 转发 SIGTERM/SIGINT 以保障双方优雅退出。

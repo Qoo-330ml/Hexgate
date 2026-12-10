@@ -2,12 +2,15 @@ package organizer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
+
+var errOrganizerDirNotFound = errors.New("directory not found")
 
 type organizerPathCache struct {
 	drv         organizerRemoteDriver
@@ -73,7 +76,7 @@ func (c *organizerPathCache) existingFile(ctx context.Context, path string) (*vf
 	}
 	parent := remoteDir(clean)
 	if err := c.ensureListed(ctx, parent); err != nil {
-		if c.getFile(parent) == nil {
+		if errors.Is(err, errOrganizerDirNotFound) {
 			return nil, nil
 		}
 		return nil, err
@@ -297,7 +300,7 @@ func (c *organizerPathCache) ensureDirID(ctx context.Context, path string) (stri
 	}
 	file := c.getFile(clean)
 	if file == nil || file.ID == "" {
-		return "", fmt.Errorf("directory not found: %s", clean)
+		return "", fmt.Errorf("%w: %s", errOrganizerDirNotFound, clean)
 	}
 	if !file.IsDir() {
 		return "", fmt.Errorf("路径已存在但不是目录: %s", clean)

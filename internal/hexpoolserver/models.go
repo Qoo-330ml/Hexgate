@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/glebarez/sqlite"
@@ -114,13 +115,14 @@ type GatewayAdminSession struct {
 func (GatewayAdminSession) TableName() string { return "hexpool_admin_sessions" }
 
 func openGatewayDB(dbPath string) (*gorm.DB, error) {
-	if dbPath != ":memory:" && dbPath != "" {
+	dbPath = strings.TrimSpace(dbPath)
+	if dbPath == "" {
+		return nil, fmt.Errorf("gateway db path is empty")
+	}
+	if dbPath != ":memory:" {
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 			return nil, fmt.Errorf("create gateway db dir: %w", err)
 		}
-	}
-	if dbPath == "" {
-		dbPath = ":memory:"
 	}
 	db, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),

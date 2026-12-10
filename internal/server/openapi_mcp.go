@@ -418,7 +418,7 @@ func dispatchMCPToolCall(ctx context.Context, name string, args map[string]any) 
 		filter = strings.TrimSpace(filter)
 		snapshots, err := fetchPluginBudgetSnapshots(ctx, filter)
 		if err != nil {
-			return gin.H{"accounts": []budgetSnapshotView{}}, nil
+			return nil, fmt.Errorf("查询账号额度状态失败: %w", err)
 		}
 		if snapshots == nil {
 			snapshots = []budgetSnapshotView{}

@@ -147,6 +147,9 @@ export default function PluginAuthModal({
           }
         } catch (err: unknown) {
           if (err instanceof DOMException && err.name === "AbortError") return
+          setStatus("error")
+          setErrorMsg(err instanceof Error ? err.message : "轮询认证状态失败")
+          return
         }
       }
     } catch (err: unknown) {

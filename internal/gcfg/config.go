@@ -23,7 +23,6 @@ var cookieRoundRobin = struct {
 type Config struct {
 	Cookies      CookiesConfig      `yaml:"cookies" json:"cookies"`
 	Open115      Open115Config      `yaml:"open_platform" json:"open_platform"`
-	Storages     []StorageEntry     `yaml:"storages" json:"storages"`
 	Plugins      PluginsConfig      `yaml:"plugins,omitempty" json:"plugins,omitempty"`
 	System       SystemConfig       `yaml:"system" json:"system"`
 	Emby         EmbyConfig         `yaml:"emby" json:"emby"`
@@ -184,8 +183,6 @@ type CookieEntry struct {
 	Enabled                 bool            `yaml:"enabled" json:"enabled"`
 	Cookie                  string          `yaml:"cookie" json:"cookie"`
 	LoadBalanceEnabled      bool            `yaml:"load_balance_enabled,omitempty" json:"load_balance_enabled,omitempty"`
-	EmbyUserID              string          `yaml:"emby_user_id,omitempty" json:"emby_user_id,omitempty"`
-	EmbyUserName            string          `yaml:"emby_user_name,omitempty" json:"emby_user_name,omitempty"`
 	OwnerEmbyUserID         string          `yaml:"owner_emby_user_id,omitempty" json:"owner_emby_user_id,omitempty"`
 	OwnerEmbyUserName       string          `yaml:"owner_emby_user_name,omitempty" json:"owner_emby_user_name,omitempty"`
 	PersonalTransferEnabled bool            `yaml:"personal_transfer_enabled,omitempty" json:"personal_transfer_enabled,omitempty"`
@@ -215,20 +212,6 @@ type Open115Entry struct {
 	AccessToken     string `yaml:"access_token" json:"access_token"`
 	ExpiresIn       int64  `yaml:"expires_in" json:"expires_in"`
 	TokenObtainedAt int64  `yaml:"token_obtained_at" json:"token_obtained_at"`
-}
-
-// StorageEntry describes a pluggable non-115 cloud storage backend (WebDAV, OpenList, etc.).
-type StorageEntry struct {
-	Name        string `yaml:"name" json:"name"`
-	Type        string `yaml:"type" json:"type"` // "webdav" | "openlist"
-	Enabled     bool   `yaml:"enabled" json:"enabled"`
-	BaseURL     string `yaml:"base_url,omitempty" json:"base_url,omitempty"`
-	RootPath    string `yaml:"root_path,omitempty" json:"root_path,omitempty"`
-	Username    string `yaml:"username,omitempty" json:"username,omitempty"`
-	Password    string `yaml:"password,omitempty" json:"password,omitempty"`
-	Token       string `yaml:"token,omitempty" json:"token,omitempty"`
-	StreamMode  string `yaml:"stream_mode,omitempty" json:"stream_mode,omitempty"` // "" | "auto" | "redirect" | "proxy"
-	InsecureTLS bool   `yaml:"insecure_tls,omitempty" json:"insecure_tls,omitempty"`
 }
 
 type SystemConfig struct {
@@ -339,7 +322,6 @@ type StrmConfig struct {
 	Tasks        []StrmTask `yaml:"tasks" json:"tasks"`
 	OutputDir    string     `yaml:"output_dir" json:"output_dir"`
 	APIDelayMs   int        `yaml:"api_delay_ms" json:"api_delay_ms"`
-	CacheFile    string     `yaml:"cache_file" json:"cache_file"`
 	StrmExts     []string   `yaml:"strm_exts" json:"strm_exts"`
 	MetadataExts []string   `yaml:"metadata_exts" json:"metadata_exts"`
 }
@@ -511,11 +493,6 @@ type NotificationConfig struct {
 	Webhooks       []WebhookNotificationConfig       `yaml:"webhooks" json:"webhooks"`
 	ServerChans    []ServerChanNotificationConfig    `yaml:"serverchans" json:"serverchans"`
 	WeChatWorkApps []WeChatWorkAppNotificationConfig `yaml:"wechat_work_apps" json:"wechat_work_apps"`
-
-	// Legacy single-target fields are kept for config compatibility.
-	Webhook     string `yaml:"webhook,omitempty" json:"webhook,omitempty"`
-	WebhookBody string `yaml:"webhook_body,omitempty" json:"webhook_body,omitempty"`
-	BarkURL     string `yaml:"bark_url,omitempty" json:"bark_url,omitempty"`
 }
 
 type EmailNotificationConfig struct {
@@ -614,9 +591,6 @@ func (c *Config) FirstActiveCookie() *CookieEntry {
 		if isActiveCookieEntry(&c.Cookies.MainCookies[i]) {
 			return &c.Cookies.MainCookies[i]
 		}
-	}
-	if len(c.Cookies.MainCookies) > 0 {
-		return &c.Cookies.MainCookies[0]
 	}
 	return nil
 }
@@ -720,10 +694,6 @@ func (e CookieEntry) PersonalTransferUserIDs() []string {
 			ids = append(ids, id)
 		}
 	}
-	legacyID := strings.TrimSpace(e.EmbyUserID)
-	if len(ids) == 0 && legacyID != "" {
-		ids = append(ids, legacyID)
-	}
 	return ids
 }
 
@@ -754,65 +724,8 @@ func (c *Config) activeOpen115AccountsByRole(role string) []Open115Entry {
 	return result
 }
 
-func isActiveStorageEntry(e *StorageEntry) bool {
-	if e == nil || !e.Enabled {
-		return false
-	}
-	t := NormalizePluginStorageType(e.Type)
-	if t == "" || t == "115" {
-		return false
-	}
-	if t == "webdav" || t == "openlist" {
-		return strings.TrimSpace(e.BaseURL) != ""
-	}
-	return strings.TrimSpace(e.Name) != ""
-}
-
-func (c *Config) ActiveStorages() []StorageEntry {
-	if len(c.Plugins.Instances) > 0 {
-		instances := c.ActivePluginInstances()
-		result := make([]StorageEntry, 0, len(instances))
-		for _, inst := range instances {
-			if strings.EqualFold(NormalizePluginStorageType(inst.Type), "115") {
-				continue
-			}
-			entry := inst.ToStorageEntry()
-			if isActiveStorageEntry(&entry) {
-				result = append(result, entry)
-			}
-		}
-		return result
-	}
-	var result []StorageEntry
-	for i := range c.Storages {
-		if isActiveStorageEntry(&c.Storages[i]) {
-			result = append(result, c.Storages[i])
-		}
-	}
-	return result
-}
-
-func (c *Config) FindStorageByName(name string) *StorageEntry {
-	target := strings.TrimSpace(name)
-	active := c.ActiveStorages()
-	if target == "" {
-		if len(active) > 0 {
-			cp := active[0]
-			return &cp
-		}
-		return nil
-	}
-	for i := range active {
-		if strings.EqualFold(strings.TrimSpace(active[i].Name), target) {
-			cp := active[i]
-			return &cp
-		}
-	}
-	return nil
-}
-
 func (c *Config) HasActiveDriver() bool {
-	return len(c.ActiveCookies()) > 0 || len(c.ActiveStorages()) > 0 || len(c.ActivePluginInstances()) > 0
+	return len(c.ActiveCookies()) > 0 || len(c.ActivePluginInstances()) > 0
 }
 
 type DriverRef struct {
@@ -1033,18 +946,14 @@ func (c *Config) applyDefaults() {
 	if c.Profile.DisplayName == "" {
 		c.Profile.DisplayName = c.Admin.User
 	}
-	if c.Profile.AvatarURL == "" {
-		c.Profile.AvatarURL = "/avater.jpg"
-	}
 	if c.Profile.Theme == "" {
 		c.Profile.Theme = "dark"
 	}
-	c.Profile.UITheme = "default"
+	if c.Profile.UITheme == "" {
+		c.Profile.UITheme = "default"
+	}
 	if c.Emby.HexgateStrmPath == "" {
-		c.Emby.HexgateStrmPath = c.Strm.OutputDir
-		if c.Emby.HexgateStrmPath == "" {
-			c.Emby.HexgateStrmPath = "/strm"
-		}
+		c.Emby.HexgateStrmPath = "/strm"
 	}
 	if c.Emby.EmbyStrmPath == "" {
 		c.Emby.EmbyStrmPath = c.Emby.HexgateStrmPath
@@ -1123,9 +1032,6 @@ func (c *Config) applyDefaults() {
 	if c.Strm.APIDelayMs <= 0 {
 		c.Strm.APIDelayMs = 2000
 	}
-	if c.Strm.CacheFile == "" {
-		c.Strm.CacheFile = "/data/.strm_cache.json"
-	}
 	if len(c.Strm.StrmExts) == 0 {
 		c.Strm.StrmExts = []string{
 			".mkv", ".mp4", ".avi", ".mov", ".wmv", ".webm", ".m4v", ".ts", ".m2ts", ".iso",
@@ -1150,7 +1056,7 @@ func (c *Config) applyDefaults() {
 			c.Strm.Tasks[i].Mode = "skip"
 		}
 		switch strings.ToLower(strings.TrimSpace(c.Strm.Tasks[i].Mode)) {
-		case "overwrite", "cover", "覆盖", "覆盖已存在的文件":
+		case "overwrite":
 			c.Strm.Tasks[i].Mode = "overwrite"
 		default:
 			c.Strm.Tasks[i].Mode = "skip"
@@ -1240,25 +1146,10 @@ func (c *Config) applyDefaults() {
 	if c.Notification.Email.Port == "" {
 		c.Notification.Email.Port = "587"
 	}
-	if len(c.Notification.Barks) == 0 && c.Notification.BarkURL != "" {
-		c.Notification.Barks = []BarkNotificationConfig{{
-			Name:    "通知 #1",
-			Enabled: true,
-			URL:     c.Notification.BarkURL,
-		}}
-	}
 	for i := range c.Notification.Barks {
 		if c.Notification.Barks[i].Name == "" {
 			c.Notification.Barks[i].Name = fmt.Sprintf("通知 #%d", i+1)
 		}
-	}
-	if len(c.Notification.Webhooks) == 0 && (c.Notification.Webhook != "" || c.Notification.WebhookBody != "") {
-		c.Notification.Webhooks = []WebhookNotificationConfig{{
-			Name:    fmt.Sprintf("通知 #%d", len(c.Notification.Barks)+1),
-			Enabled: true,
-			URL:     c.Notification.Webhook,
-			Body:    c.Notification.WebhookBody,
-		}}
 	}
 	for i := range c.Notification.Webhooks {
 		if c.Notification.Webhooks[i].Name == "" {
@@ -1275,7 +1166,7 @@ func (c *Config) applyDefaults() {
 			c.Notification.WeChatWorkApps[i].Name = fmt.Sprintf("通知 #%d", len(c.Notification.Barks)+len(c.Notification.Webhooks)+len(c.Notification.ServerChans)+i+1)
 		}
 	}
-	c.applyPluginDefaultsAndMigrate()
+	c.applyPluginDefaults()
 }
 
 func Load(path string) (*Config, error) {

@@ -568,12 +568,15 @@ func (d *DualDriver) RapidUploadBySHA1(ctx context.Context, dirID, fileName stri
 			}
 			return nil, fmt.Errorf("%s", msg)
 		}
-		raw, _ := json.Marshal(resp.Data["file"])
-		var entry vfsplugin.Entry
-		if err := json.Unmarshal(raw, &entry); err == nil && (entry.Name != "" || entry.Ref != "") {
-			return vfs.PluginEntryToFile(&entry), nil
+		raw, err := json.Marshal(resp.Data["file"])
+		if err != nil {
+			return nil, fmt.Errorf("解析 SHA1 秒传响应失败: %w", err)
 		}
-		return &vfs.File{Name: fileName, Size: fileSize, Sha1: sha1Value}, nil
+		var entry vfsplugin.Entry
+		if err := json.Unmarshal(raw, &entry); err != nil || (entry.Name == "" && entry.Ref == "") {
+			return nil, fmt.Errorf("SHA1 秒传响应缺少文件信息")
+		}
+		return vfs.PluginEntryToFile(&entry), nil
 	}
 	return nil, fmt.Errorf("当前存储驱动不支持 SHA1 秒传")
 }

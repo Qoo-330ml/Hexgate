@@ -12,7 +12,6 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/playbackstate"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
-	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
@@ -23,79 +22,18 @@ type resolvedServerDriver struct {
 }
 
 func resolveServerDualDriver(cfg *gcfg.Config, requestedName string) (*resolvedServerDriver, error) {
-	if cfg == nil {
-		return nil, fmt.Errorf("配置不能为空")
+	res, err := dualdriver.ResolveConfiguredDriver(cfg, requestedName, dualdriver.ResolveOptions{
+		AllowDefault:  true,
+		IsBusyAccount: playbackstate.HasActiveAccount,
+	})
+	if err != nil {
+		return nil, err
 	}
-	name := strings.TrimSpace(requestedName)
-
-	if name != "" {
-		if inst := cfg.FindPluginInstance(name); inst != nil && gcfg.NormalizePluginStorageType(inst.Type) != string(vfs.Kind115) {
-			dd, err := dualdriver.NewPluginInstanceDualDriver(*inst)
-			if err != nil {
-				return nil, fmt.Errorf("初始化存储驱动失败 [%s]: %w", name, err)
-			}
-			if err := dd.LoginCheck(); err != nil {
-				return nil, fmt.Errorf("网盘连接检查失败 [%s]: %w", name, err)
-			}
-			return &resolvedServerDriver{
-				Driver:      dd,
-				Name:        strings.TrimSpace(inst.Name),
-				StorageType: gcfg.NormalizePluginStorageType(inst.Type),
-			}, nil
-		}
-		if storage := cfg.FindStorageByName(name); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), name) {
-			dd, err := dualdriver.NewStorageDualDriver(*storage)
-			if err != nil {
-				return nil, fmt.Errorf("初始化存储驱动失败 [%s]: %w", name, err)
-			}
-			if err := dd.LoginCheck(); err != nil {
-				return nil, fmt.Errorf("网盘连接检查失败 [%s]: %w", name, err)
-			}
-			return &resolvedServerDriver{
-				Driver:      dd,
-				Name:        strings.TrimSpace(storage.Name),
-				StorageType: strings.ToLower(strings.TrimSpace(storage.Type)),
-			}, nil
-		}
-	}
-
-	driverRef := cfg.FindIdleDualDriverByName(name, playbackstate.HasActiveAccount)
-	if driverRef != nil && driverRef.Cookie != nil && strings.TrimSpace(driverRef.Cookie.Cookie) != "" {
-		dd, err := dualdriver.NewCookie115DualDriver(driverRef.Cookie.Name, driverRef.Cookie.Cookie, cfg.Cookies.QPS, "")
-		if err != nil {
-			return nil, err
-		}
-		if err := dd.LoginCheck(); err != nil {
-			return nil, fmt.Errorf("115 Cookie 登录失败 [%s]: %w", driverRef.Cookie.Name, err)
-		}
-		return &resolvedServerDriver{
-			Driver:      dd,
-			Name:        driverRef.Cookie.Name,
-			StorageType: string(vfs.Kind115),
-		}, nil
-	}
-
-	if name == "" {
-		if storage := cfg.FindStorageByName(""); storage != nil {
-			dd, err := dualdriver.NewStorageDualDriver(*storage)
-			if err != nil {
-				return nil, fmt.Errorf("初始化默认存储驱动失败 [%s]: %w", storage.Name, err)
-			}
-			if err := dd.LoginCheck(); err != nil {
-				return nil, fmt.Errorf("默认网盘连接检查失败 [%s]: %w", storage.Name, err)
-			}
-			return &resolvedServerDriver{
-				Driver:      dd,
-				Name:        strings.TrimSpace(storage.Name),
-				StorageType: strings.ToLower(strings.TrimSpace(storage.Type)),
-			}, nil
-		}
-	}
-
-	if name != "" {
-		return nil, fmt.Errorf("指定的网盘存储不可用: %s", name)
-	}
-	return nil, fmt.Errorf("没有可用的 115 Cookie 账号或 WebDAV/OpenList 网盘存储")
+	return &resolvedServerDriver{
+		Driver:      res.Driver,
+		Name:        res.Name,
+		StorageType: res.StorageType,
+	}, nil
 }
 
 func listConfiguredStorages(c *gin.Context) {
@@ -114,7 +52,7 @@ func listConfiguredStorages(c *gin.Context) {
 		StreamMode  string `json:"stream_mode,omitempty"`
 		InsecureTLS bool   `json:"insecure_tls,omitempty"`
 	}
-	items := make([]storageSummary, 0, len(cfg.Plugins.Instances)+len(cfg.Storages)+len(cfg.Cookies.MainCookies))
+	items := make([]storageSummary, 0, len(cfg.Plugins.Instances)+len(cfg.Cookies.MainCookies))
 	seen := make(map[string]struct{})
 	addItem := func(item storageSummary) {
 		key := strings.ToLower(strings.TrimSpace(item.ID))
@@ -156,19 +94,6 @@ func listConfiguredStorages(c *gin.Context) {
 			InsecureTLS: inst.InsecureTLS,
 		})
 	}
-	for _, s := range cfg.Storages {
-		name := strings.TrimSpace(s.Name)
-		addItem(storageSummary{
-			ID:          name,
-			Name:        name,
-			Type:        s.Type,
-			Enabled:     s.Enabled,
-			BaseURL:     s.BaseURL,
-			RootPath:    s.RootPath,
-			StreamMode:  s.StreamMode,
-			InsecureTLS: s.InsecureTLS,
-		})
-	}
 	for idx, mc := range cfg.Cookies.MainCookies {
 		if !mc.Enabled || strings.TrimSpace(mc.Cookie) == "" || strings.Contains(mc.Cookie, "请填写") {
 			continue
@@ -188,13 +113,14 @@ func listConfiguredStorages(c *gin.Context) {
 }
 
 func testConfiguredStorage(c *gin.Context) {
-	var req gcfg.StorageEntry
+	var req gcfg.PluginInstance
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
 		return
 	}
 	pluginType := pluginhost.NormalizePluginType(req.Type)
 	count, _, err := pluginhost.Default().TestEphemeralInstance(c.Request.Context(), vfsplugin.InstanceConfig{
+		ID:          req.ID,
 		Name:        req.Name,
 		Type:        pluginType,
 		Enabled:     req.Enabled,
@@ -205,6 +131,7 @@ func testConfiguredStorage(c *gin.Context) {
 		Token:       req.Token,
 		StreamMode:  req.StreamMode,
 		InsecureTLS: req.InsecureTLS,
+		Extra:       req.Extra,
 	})
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("连接失败: %v", err)})

@@ -196,13 +196,17 @@ func TestFileManagerVFSEndpointsAndBridgeCopy(t *testing.T) {
 	}
 
 	cfg := &gcfg.Config{
-		Storages: []gcfg.StorageEntry{
-			{
-				Name:    "alist-main",
-				Type:    "openlist",
-				Enabled: true,
-				BaseURL: wrapper.URL,
-				Token:   "tok",
+		Plugins: gcfg.PluginsConfig{
+			Instances: []gcfg.PluginInstance{
+				{
+					ID:       "openlist-alist-main",
+					Name:     "alist-main",
+					Type:     "openlist",
+					Category: "storage",
+					Enabled:  true,
+					BaseURL:  wrapper.URL,
+					Token:    "tok",
+				},
 			},
 		},
 		FileManager: gcfg.FileManagerConfig{

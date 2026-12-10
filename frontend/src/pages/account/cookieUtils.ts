@@ -11,21 +11,15 @@ export function resolveEmbyUserName(users: EmbyUserAccount[], userID: string | u
 }
 
 export function getBoundEmbyUsers(entry: CookieEntry) {
-  if (entry.bound_emby_users?.length) {
-    return entry.bound_emby_users.filter(user => user.id)
-  }
-  if (entry.emby_user_id) {
-    return [{ id: entry.emby_user_id, name: humanUserName(entry.emby_user_id, entry.emby_user_name) }]
-  }
-  return []
+  return (entry.bound_emby_users ?? []).filter(user => Boolean(user.id))
 }
 
 export function getCookieOwner(entry: CookieEntry) {
-  const id = entry.owner_emby_user_id || entry.emby_user_id || ""
+  const id = entry.owner_emby_user_id || ""
   if (!id) return null
   return {
     id,
-    name: humanUserName(id, entry.owner_emby_user_name, entry.emby_user_name),
+    name: humanUserName(id, entry.owner_emby_user_name),
   }
 }
 
@@ -37,12 +31,6 @@ export function normalizeCookieBindings(entry: CookieEntry) {
     return true
   })
   entry.bound_emby_users = users
-  entry.emby_user_id = users[0]?.id || ""
-  entry.emby_user_name = users[0]?.name || ""
-  if (!entry.owner_emby_user_id && entry.emby_user_id) {
-    entry.owner_emby_user_id = entry.emby_user_id
-    entry.owner_emby_user_name = entry.emby_user_name
-  }
   if (users.length === 0) {
     entry.personal_transfer_enabled = false
   }

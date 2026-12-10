@@ -96,7 +96,7 @@ func TestDeleteEmbyUserLocalRemovesHexgateRecordWithoutEmbyRequest(t *testing.T)
 		store, configPath, logger = oldStore, oldConfigPath, oldLogger
 	})
 	if err := gcfg.Save(configPath, &gcfg.Config{Cookies: gcfg.CookiesConfig{GuestCookies: []gcfg.CookieEntry{{
-		Name: "Alice 115", Cookie: "UID=old", OwnerEmbyUserID: "old-user", EmbyUserID: "old-user",
+		Name: "Alice 115", Cookie: "UID=old", OwnerEmbyUserID: "old-user",
 	}}}}); err != nil {
 		t.Fatal(err)
 	}

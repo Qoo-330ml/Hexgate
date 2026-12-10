@@ -89,7 +89,11 @@ func (c *DoubanClient) SearchSubject(ctx context.Context, query, mediaType strin
 	}
 	c.mu.RUnlock()
 
-	endpoint := fmt.Sprintf("%s/search?q=%s&type=movie", strings.TrimRight(c.baseURL, "/"), url.QueryEscape(query))
+	searchType := "movie"
+	if mediaType == "tv" {
+		searchType = "tv"
+	}
+	endpoint := fmt.Sprintf("%s/search?q=%s&type=%s", strings.TrimRight(c.baseURL, "/"), url.QueryEscape(query), searchType)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -131,16 +135,24 @@ func (c *DoubanClient) SearchSubject(ctx context.Context, query, mediaType strin
 		if strings.TrimSpace(item.Target.Title) == "" {
 			continue
 		}
-		if mediaType == "tv" && item.TargetType != "" && item.TargetType != "tv" && item.TargetType != "movie" {
+		targetType := strings.ToLower(strings.TrimSpace(item.TargetType))
+		if mediaType == "tv" && targetType != "" && targetType != "tv" {
+			continue
+		}
+		if mediaType == "movie" && targetType != "" && targetType != "movie" {
 			continue
 		}
 		yr, _ := strconv.Atoi(strings.TrimSpace(item.Target.Year))
+		resolvedType := mediaType
+		if resolvedType == "" && (targetType == "tv" || targetType == "movie") {
+			resolvedType = targetType
+		}
 		subj := &DoubanSubject{
 			ID:            strings.TrimSpace(item.Target.ID),
 			Title:         strings.TrimSpace(item.Target.Title),
 			OriginalTitle: strings.TrimSpace(item.Target.OriginalTitle),
 			Year:          yr,
-			MediaType:     mediaType,
+			MediaType:     resolvedType,
 		}
 		c.mu.Lock()
 		c.cache[cacheKey] = doubanCacheEntry{subject: subj, expiresAt: time.Now().Add(doubanFreshTTL)}

@@ -35,14 +35,6 @@ func (r *Redir302) acquireReadSlot(accountName, sourceKey, clientIP, userAgent s
 	return r.ensureReadSlotGuard().Acquire(accountName, streamKey)
 }
 
-func isRelayFallbackRequested(req *http.Request) bool {
-	if req == nil || req.URL == nil {
-		return false
-	}
-	q := req.URL.Query()
-	return q.Get("relay") == "1" || strings.EqualFold(q.Get("relay"), "true") || strings.EqualFold(q.Get("fallback"), "relay")
-}
-
 func (r *Redir302) relayHTTPClient() *http.Client {
 	base := http.DefaultClient
 	if r != nil {
@@ -210,10 +202,6 @@ func (r *Redir302) proxyCDNWithClient(w http.ResponseWriter, req *http.Request, 
 }
 
 func (r *Redir302) redirectCDN(w http.ResponseWriter, req *http.Request, cdnURL string, fileName string, dlHeader http.Header) {
-	if isRelayFallbackRequested(req) {
-		r.proxyCDNWithClient(w, req, cdnURL, r.relayHTTPClient(), dlHeader, fileName)
-		return
-	}
 	start := time.Now()
 	clientIP := r.requestClientIP(req)
 

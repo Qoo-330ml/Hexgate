@@ -3,6 +3,7 @@ package plugins
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	neturl "net/url"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 )
@@ -111,10 +113,16 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 							zap.String("user_id", userID),
 							zap.String("trace", trace))
 					}
-				} else {
-					r.logger.Warn("expired user notice redirect unavailable, continuing original PlaybackInfo flow",
+				}
+				if !expiredNoticeRewritten {
+					if pipeline != nil {
+						pipeline.cancel()
+					}
+					r.logger.Warn("expired user notice redirect unavailable, blocking PlaybackInfo",
 						zap.String("user_id", userID),
 						zap.String("item", itemID))
+					http.Error(w, "账号已到期，禁止播放", http.StatusForbidden)
+					return true, nil
 				}
 			}
 			if !expiredNoticeRewritten {
@@ -331,7 +339,17 @@ func (r *Redir302) isEmbyUserExpired(userID string) bool {
 		}
 	}
 	expired := false
-	if account, err := r.store.EmbyUserAccounts.GetByEmbyUserID(r.store.DB, userID); err == nil && account != nil {
+	account, err := r.store.EmbyUserAccounts.GetByEmbyUserID(r.store.DB, userID)
+	if err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			if r.logger != nil {
+				r.logger.Warn("failed to query emby user expiry, skipping expiry cache",
+					zap.String("user_id", userID),
+					zap.Error(err))
+			}
+			return false
+		}
+	} else if account != nil {
 		expired = database.EmbyUserAccountExpired(*account, now)
 	}
 	r.userExpiryCache.Store(userID, &userExpiryCacheEntry{expired: expired, expiresAt: now.Add(embyUserExpiryCacheTTL)})
@@ -395,6 +413,7 @@ func extractPlaybackInfo115SourceForMediaSource(body []byte, standardHost, media
 				}
 			}
 		}
+		return ""
 	}
 	if m, ok := payload.(map[string]any); ok {
 		if sources, ok := m["MediaSources"].([]any); ok {

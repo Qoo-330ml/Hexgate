@@ -13,13 +13,10 @@ import {
   type LogEntry,
 } from "./logsView.ts"
 
-test("normalizeCategory maps historical aliases to canonical groups", () => {
-  assert.equal(normalizeCategory("server"), "system")
-  assert.equal(normalizeCategory("auth"), "system")
-  assert.equal(normalizeCategory("config"), "system")
-  assert.equal(normalizeCategory("profile"), "system")
-  assert.equal(normalizeCategory("115open"), "115")
-  assert.equal(normalizeCategory("emby-monitor"), "playback")
+test("normalizeCategory trims and lowercases canonical categories", () => {
+  assert.equal(normalizeCategory("SYSTEM"), "system")
+  assert.equal(normalizeCategory(" 115 "), "115")
+  assert.equal(normalizeCategory(""), "other")
   assert.equal(normalizeCategory("organizer"), "organizer")
   assert.equal(getCategoryStyle("organizer").label, "整理")
   assert.equal(getCategoryStyle("subscription").label, "订阅")

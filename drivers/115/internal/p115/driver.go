@@ -510,6 +510,9 @@ func (d *Driver115) ListFilesSearch(ctx context.Context, dirID, searchValue stri
 		Asc:         1,
 	})
 	if err != nil {
+		if skipExportDirTreeHTTPFallback(ctx, err) {
+			return nil, err
+		}
 		log.Warnf("SDK search failed, falling back to normal list: %v", err)
 		return d.ListFiles(ctx, dirID)
 	}
@@ -617,35 +620,18 @@ var openExportDirTreeSDK = func(d *Driver115, ctx context.Context, pickCode stri
 	return info.GetWithContext(ctx)
 }
 
-// readExportDirTreeData 读取目录树导出文件内容：优先 SDK 流，失败时回退 HTTP 下载。
-// 两条路径都受 maxBytes 上限约束（生产传 httpx.MaxFileDownloadBytes），
-// ctx 需带 deadline，以便约束 streaming 下载的 body 传输时长。
+// readExportDirTreeData 通过 SDK 流读取目录树导出文件内容（SDK 内部已涵盖 Android/Chrome 双通道）。
+// 受 maxBytes 上限约束（生产传 httpx.MaxFileDownloadBytes），ctx 需带 deadline 约束传输时长。
 func (d *Driver115) readExportDirTreeData(ctx context.Context, pickCode string, maxBytes int64) ([]byte, error) {
-	var data []byte
-	var sdkErr error
-	if reader, openErr := openExportDirTreeSDK(d, ctx, pickCode); openErr != nil {
-		sdkErr = openErr
-	} else {
-		data, sdkErr = httpx.ReadAllLimited(reader, maxBytes)
-	}
-	// 超出上限是确定性失败：回退 HTTP 只会再下载一遍并再次超限，直接返回明确错误。
-	if errors.Is(sdkErr, httpx.ErrBodyTooLarge) {
-		return nil, fmt.Errorf("目录树文件过大 (上限 %d 字节): %w", maxBytes, sdkErr)
-	}
-	if data != nil {
-		return data, nil
-	}
-	// 取消/超时、限流、风控、账号凭据失效等错误换接口也一样会失败，回退只会白白多打 115 一次请求。
-	if skipExportDirTreeHTTPFallback(ctx, sdkErr) {
-		return nil, fmt.Errorf("下载目录树文件失败: %w", sdkErr)
-	}
-	log.Warnf("SDK下载目录树文件失败, trying HTTP: %v", sdkErr)
-	downloadURL, err := d.getDownloadURLHTTP(ctx, pickCode)
+	reader, err := openExportDirTreeSDK(d, ctx, pickCode)
 	if err != nil {
-		return nil, fmt.Errorf("获取目录树下载链接失败: %w", err)
+		return nil, fmt.Errorf("打开目录树文件下载流失败: %w", err)
 	}
-	data, err = d.httpDownloadFileContent(ctx, downloadURL, maxBytes)
+	data, err := httpx.ReadAllLimited(reader, maxBytes)
 	if err != nil {
+		if errors.Is(err, httpx.ErrBodyTooLarge) {
+			return nil, fmt.Errorf("目录树文件过大 (上限 %d 字节): %w", maxBytes, err)
+		}
 		return nil, fmt.Errorf("下载目录树文件失败: %w", err)
 	}
 	return data, nil
@@ -658,6 +644,8 @@ func (d *Driver115) ExportDirTreeEntries(ctx context.Context, dirID, rootPath st
 func (d *Driver115) ExportStrmDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]models.File, error) {
 	if files, _, err := d.listFlatTreeEntries(ctx, dirID, "", rootPath, true, 0, nil); err == nil {
 		return files, nil
+	} else if skipExportDirTreeHTTPFallback(ctx, err) {
+		return nil, err
 	} else {
 		log.Warnf("STRM 扁平同步失败，回退 downfiles 常规同步: %v", err)
 	}
@@ -680,16 +668,19 @@ func (d *Driver115) exportDirTreeEntries(ctx context.Context, dirID, rootPath st
 	// 优先使用 show_dir=0 + downfolders 扁平拉取：天然带完整 Name/Size/PickCode/SHA1，避免 downfiles + skimFiles 的 O(N) 逐文件请求。
 	if files, _, err := d.listFlatTreeEntries(ctx, dirID, "", rootPath, true, 0, nil); err == nil {
 		return files, nil
-	} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		log.Warnf("扁平目录树同步失败，回退 downfiles/export_dir: %v", err)
-	} else {
+	} else if skipExportDirTreeHTTPFallback(ctx, err) {
 		return nil, err
+	} else {
+		log.Warnf("扁平目录树同步失败，回退 downfiles/export_dir: %v", err)
 	}
 	if !requireSHA1 {
 		if root, err := d.GetFileInfo(ctx, dirID); err == nil && root != nil && root.PickCode != "" {
 			files, err := d.downloadDirs(ctx, root.PickCode, dirID, rootPath, false)
 			if err == nil && len(files) > 0 {
 				return files, nil
+			}
+			if skipExportDirTreeHTTPFallback(ctx, err) {
+				return nil, err
 			}
 			if err != nil {
 				log.Warnf("downfiles/downfolders 常规同步失败，回退 export_dir: %v", err)
@@ -709,7 +700,7 @@ func (d *Driver115) exportDirTreeEntries(ctx context.Context, dirID, rootPath st
 func (d *Driver115) DownloadDirs(ctx context.Context, dirPickCode, rootID, rootPath string) ([]models.File, error) {
 	if files, _, err := d.listFlatTreeEntries(ctx, rootID, dirPickCode, rootPath, true, 0, nil); err == nil {
 		return files, nil
-	} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	} else if skipExportDirTreeHTTPFallback(ctx, err) {
 		return nil, err
 	} else {
 		log.Warnf("DownloadDirs 扁平拉取失败，回退 downfiles: %v", err)
@@ -1138,68 +1129,56 @@ func (d *Driver115) httpExportDir(ctx context.Context, fileID string) (int, erro
 	form.Set("file_ids", fileID)
 	form.Set("target", "U_0_0")
 
-	endpoints := []string{
-		"https://webapi.115.com/files/export_dir",
-		"http://web.api.115.com/files/export_dir",
-	}
+	const endpoint = "https://webapi.115.com/files/export_dir"
 
 	cookie, accountName := d.currentCookieAndAccount()
 	httpClient := d.directHTTPClient(false)
-	var lastErr error
-	for _, endpoint := range endpoints {
-		if err := d.waitDirectAPILimit(ctx); err != nil {
-			return 0, fmt.Errorf("export_dir rate limit wait failed: %w", err)
-		}
-		start := time.Now()
-		req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(form.Encode()))
-		if err != nil {
-			return 0, err
-		}
-		req.Header.Set("Cookie", cookie)
-		req.Header.Set("User-Agent", "Mozilla/5.0 115disk/30.5.1")
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.Header.Set("Accept", "application/json")
-
-		resp, err := httpClient.Do(req)
-		if err != nil {
-			logDirectHTTPEvent("export_dir", "export", "POST", endpoint, 0, time.Since(start), false, err.Error(), accountName)
-			lastErr = err
-			continue
-		}
-		body, readErr := httpx.ReadAllLimited(resp.Body, httpx.MaxResponseBytes)
-		resp.Body.Close()
-		if readErr != nil {
-			logDirectHTTPEvent("export_dir", "export", "POST", endpoint, resp.StatusCode, time.Since(start), false, readErr.Error(), d.accountName)
-			lastErr = fmt.Errorf("%s response read failed: %w", endpoint, readErr)
-			continue
-		}
-		logDirectHTTPEvent("export_dir", "export", "POST", endpoint, resp.StatusCode, time.Since(start), resp.StatusCode == 200, "", d.accountName)
-		log.Infof("httpExportDir response (%s): %s", endpoint, string(body[:min(len(body), 500)]))
-
-		if !looksLikeJSON(body) {
-			lastErr = fmt.Errorf("%s returned non-json status=%d body=%q", endpoint, resp.StatusCode, string(body[:min(len(body), 120)]))
-			continue
-		}
-
-		var r struct {
-			State bool   `json:"state"`
-			ErrNo int    `json:"errno"`
-			Error string `json:"error"`
-			Data  struct {
-				ExportID int `json:"export_id"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(body, &r); err != nil {
-			lastErr = fmt.Errorf("%s json decode failed: %w", endpoint, err)
-			continue
-		}
-		if !r.State || r.ErrNo != 0 {
-			lastErr = fmt.Errorf("%s export_dir failed: errno=%d error=%s", endpoint, r.ErrNo, r.Error)
-			continue
-		}
-		return r.Data.ExportID, nil
+	if err := d.waitDirectAPILimit(ctx); err != nil {
+		return 0, fmt.Errorf("export_dir rate limit wait failed: %w", err)
 	}
-	return 0, lastErr
+	start := time.Now()
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("User-Agent", "Mozilla/5.0 115disk/30.5.1")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		logDirectHTTPEvent("export_dir", "export", "POST", endpoint, 0, time.Since(start), false, err.Error(), accountName)
+		return 0, err
+	}
+	body, readErr := httpx.ReadAllLimited(resp.Body, httpx.MaxResponseBytes)
+	resp.Body.Close()
+	if readErr != nil {
+		logDirectHTTPEvent("export_dir", "export", "POST", endpoint, resp.StatusCode, time.Since(start), false, readErr.Error(), accountName)
+		return 0, fmt.Errorf("%s response read failed: %w", endpoint, readErr)
+	}
+	logDirectHTTPEvent("export_dir", "export", "POST", endpoint, resp.StatusCode, time.Since(start), resp.StatusCode == 200, "", accountName)
+	log.Infof("httpExportDir response (%s): %s", endpoint, string(body[:min(len(body), 500)]))
+
+	if !looksLikeJSON(body) {
+		return 0, fmt.Errorf("%s returned non-json status=%d body=%q", endpoint, resp.StatusCode, string(body[:min(len(body), 120)]))
+	}
+
+	var r struct {
+		State bool   `json:"state"`
+		ErrNo int    `json:"errno"`
+		Error string `json:"error"`
+		Data  struct {
+			ExportID int `json:"export_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &r); err != nil {
+		return 0, fmt.Errorf("%s json decode failed: %w", endpoint, err)
+	}
+	if !r.State || r.ErrNo != 0 {
+		return 0, fmt.Errorf("%s export_dir failed: errno=%d error=%s", endpoint, r.ErrNo, r.Error)
+	}
+	return r.Data.ExportID, nil
 }
 
 func (d *Driver115) enrichExportDirTreeEntries(ctx context.Context, rootID, rootPath string, paths []string) ([]models.File, error) {
@@ -1728,88 +1707,75 @@ type exportDirResult struct {
 }
 
 func (d *Driver115) httpGetExportDirStatus(ctx context.Context, exportID int) (*exportDirResult, error) {
-	endpoints := []string{
-		fmt.Sprintf("https://webapi.115.com/files/export_dir?export_id=%d", exportID),
-		fmt.Sprintf("http://web.api.115.com/files/export_dir?export_id=%d", exportID),
-	}
+	url := fmt.Sprintf("https://webapi.115.com/files/export_dir?export_id=%d", exportID)
 
 	cookie, accountName := d.currentCookieAndAccount()
 	httpClient := d.directHTTPClient(false)
-	var lastErr error
-	for _, url := range endpoints {
-		if err := d.waitDirectAPILimit(ctx); err != nil {
-			return nil, fmt.Errorf("export_dir status rate limit wait failed: %w", err)
-		}
-		start := time.Now()
-		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Cookie", cookie)
-		req.Header.Set("User-Agent", "Mozilla/5.0 115disk/30.5.1")
-		req.Header.Set("Accept", "application/json")
-
-		resp, err := httpClient.Do(req)
-		if err != nil {
-			logDirectHTTPEvent("export_status", "export", "GET", url, 0, time.Since(start), false, err.Error(), accountName)
-			lastErr = err
-			continue
-		}
-		body, readErr := httpx.ReadAllLimited(resp.Body, httpx.MaxResponseBytes)
-		resp.Body.Close()
-		if readErr != nil {
-			logDirectHTTPEvent("export_status", "export", "GET", url, resp.StatusCode, time.Since(start), false, readErr.Error(), d.accountName)
-			lastErr = fmt.Errorf("%s response read failed: %w", url, readErr)
-			continue
-		}
-		logDirectHTTPEvent("export_status", "export", "GET", url, resp.StatusCode, time.Since(start), resp.StatusCode == 200, "", d.accountName)
-
-		if !looksLikeJSON(body) {
-			lastErr = fmt.Errorf("%s returned non-json status=%d body=%q", url, resp.StatusCode, string(body[:min(len(body), 120)]))
-			continue
-		}
-
-		var r struct {
-			State bool            `json:"state"`
-			ErrNo int             `json:"errno"`
-			Error string          `json:"error"`
-			Data  json.RawMessage `json:"data"`
-		}
-		if err := json.Unmarshal(body, &r); err != nil {
-			lastErr = fmt.Errorf("%s json decode failed: %w", url, err)
-			continue
-		}
-		if !r.State || r.ErrNo != 0 {
-			lastErr = fmt.Errorf("%s export_dir_progress failed: errno=%d error=%s", url, r.ErrNo, r.Error)
-			continue
-		}
-
-		data := bytes.TrimSpace(r.Data)
-		if len(data) == 0 || bytes.Equal(data, []byte("null")) || bytes.Equal(data, []byte("[]")) {
-			return nil, nil
-		}
-
-		var statusData struct {
-			ExportID string `json:"export_id"`
-			FileID   string `json:"file_id"`
-			FileName string `json:"file_name"`
-			PickCode string `json:"pick_code"`
-		}
-		if err := json.Unmarshal(data, &statusData); err != nil {
-			lastErr = fmt.Errorf("%s json decode failed: %w", url, err)
-			continue
-		}
-		if statusData.PickCode == "" {
-			return nil, nil
-		}
-		return &exportDirResult{
-			ExportID: statusData.ExportID,
-			FileID:   statusData.FileID,
-			FileName: statusData.FileName,
-			PickCode: statusData.PickCode,
-		}, nil
+	if err := d.waitDirectAPILimit(ctx); err != nil {
+		return nil, fmt.Errorf("export_dir status rate limit wait failed: %w", err)
 	}
-	return nil, lastErr
+	start := time.Now()
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("User-Agent", "Mozilla/5.0 115disk/30.5.1")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		logDirectHTTPEvent("export_status", "export", "GET", url, 0, time.Since(start), false, err.Error(), accountName)
+		return nil, err
+	}
+	body, readErr := httpx.ReadAllLimited(resp.Body, httpx.MaxResponseBytes)
+	resp.Body.Close()
+	if readErr != nil {
+		logDirectHTTPEvent("export_status", "export", "GET", url, resp.StatusCode, time.Since(start), false, readErr.Error(), accountName)
+		return nil, fmt.Errorf("%s response read failed: %w", url, readErr)
+	}
+	logDirectHTTPEvent("export_status", "export", "GET", url, resp.StatusCode, time.Since(start), resp.StatusCode == 200, "", accountName)
+
+	if !looksLikeJSON(body) {
+		return nil, fmt.Errorf("%s returned non-json status=%d body=%q", url, resp.StatusCode, string(body[:min(len(body), 120)]))
+	}
+
+	var r struct {
+		State bool            `json:"state"`
+		ErrNo int             `json:"errno"`
+		Error string          `json:"error"`
+		Data  json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(body, &r); err != nil {
+		return nil, fmt.Errorf("%s json decode failed: %w", url, err)
+	}
+	if !r.State || r.ErrNo != 0 {
+		return nil, fmt.Errorf("%s export_dir_progress failed: errno=%d error=%s", url, r.ErrNo, r.Error)
+	}
+
+	data := bytes.TrimSpace(r.Data)
+	if len(data) == 0 || bytes.Equal(data, []byte("null")) || bytes.Equal(data, []byte("[]")) {
+		return nil, nil
+	}
+
+	var statusData struct {
+		ExportID string `json:"export_id"`
+		FileID   string `json:"file_id"`
+		FileName string `json:"file_name"`
+		PickCode string `json:"pick_code"`
+	}
+	if err := json.Unmarshal(data, &statusData); err != nil {
+		return nil, fmt.Errorf("%s json decode failed: %w", url, err)
+	}
+	if statusData.PickCode == "" {
+		return nil, nil
+	}
+	return &exportDirResult{
+		ExportID: statusData.ExportID,
+		FileID:   statusData.FileID,
+		FileName: statusData.FileName,
+		PickCode: statusData.PickCode,
+	}, nil
 }
 
 func looksLikeJSON(body []byte) bool {
@@ -1836,116 +1802,6 @@ func skipExportDirTreeHTTPFallback(ctx context.Context, err error) bool {
 	}
 	msg := err.Error()
 	return is115RateLimitMessage(msg) || is115SecurityBlockMessage(msg) || isAccountFatalDownloadError(err)
-}
-
-// getDownloadURLHTTP 是目录树导出 SDK 下载失败后的唯一回退：直接走 Chrome 接口取链。
-// 调用前 SDK 路径（openExportDirTreeSDK）已经取过一次链，这里不再重复走 SDK 取链，
-// 避免同一次导出对 115 多发一次相同的 downurl 请求。仅后台导出使用。
-func (d *Driver115) getDownloadURLHTTP(ctx context.Context, pickCode string) (string, error) {
-	if err := d.waitDirectAPILimit(ctx); err != nil {
-		return "", fmt.Errorf("download url rate limit wait failed: %w", err)
-	}
-	cookie, accountName := d.currentCookieAndAccount()
-	start := time.Now()
-	key := generateKey115()
-	params, _ := json.Marshal(map[string]string{"pickcode": pickCode})
-	encryptedData := encode115(params, key)
-
-	form := neturl.Values{}
-	form.Set("data", encryptedData)
-	body := strings.NewReader(form.Encode())
-
-	url := fmt.Sprintf("https://proapi.115.com/app/chrome/downurl?t=%d", time.Now().Unix())
-	req, err := http.NewRequestWithContext(ctx, "POST", url, body)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Cookie", cookie)
-	req.Header.Set("User-Agent", "Mozilla/5.0 115disk/30.5.1")
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	resp, err := d.directHTTPClient(false).Do(req)
-	if err != nil {
-		logDirectHTTPEvent("download_url", "download", "POST", url, 0, time.Since(start), false, err.Error(), accountName)
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	respBody, readErr := httpx.ReadAllLimited(resp.Body, httpx.MaxResponseBytes)
-	if readErr != nil {
-		logDirectHTTPEvent("download_url", "download", "POST", url, resp.StatusCode, time.Since(start), false, readErr.Error(), d.accountName)
-		return "", fmt.Errorf("download url response read failed: %w", readErr)
-	}
-	logDirectHTTPEvent("download_url", "download", "POST", url, resp.StatusCode, time.Since(start), resp.StatusCode == 200, "", d.accountName)
-
-	var apiResp struct {
-		State bool   `json:"state"`
-		ErrNo int    `json:"errno"`
-		Error string `json:"error"`
-		Data  string `json:"data"`
-	}
-	json.Unmarshal(respBody, &apiResp)
-
-	if !apiResp.State {
-		return "", fmt.Errorf("API errno=%d error=%s", apiResp.ErrNo, apiResp.Error)
-	}
-
-	decoded, err := decode115(apiResp.Data, key)
-	if err != nil {
-		return "", fmt.Errorf("decrypt failed: %w", err)
-	}
-
-	var downloadData map[string]struct {
-		URL struct {
-			URL string `json:"url"`
-		} `json:"url"`
-	}
-	json.Unmarshal(decoded, &downloadData)
-
-	for _, info := range downloadData {
-		return info.URL.URL, nil
-	}
-	return "", fmt.Errorf("empty download info")
-}
-
-// httpDownloadFileContent 下载整份文件内容（如目录树导出文件）。
-// 大文件传输不受 60s 整体超时限制，因此用 streaming client，body 传输时长由 ctx 的 deadline 约束；
-// maxBytes 为读取上限（生产调用传 httpx.MaxFileDownloadBytes，抽成参数便于测试超限分支）。
-func (d *Driver115) httpDownloadFileContent(ctx context.Context, downloadURL string, maxBytes int64) ([]byte, error) {
-	cookie, accountName := d.currentCookieAndAccount()
-	start := time.Now()
-	req, err := http.NewRequestWithContext(ctx, "GET", downloadURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Cookie", cookie)
-	req.Header.Set("User-Agent", "Mozilla/5.0 115disk/30.5.1")
-
-	resp, err := d.directHTTPClient(true).Do(req)
-	if err != nil {
-		logDirectHTTPEvent("download_content", "download", "GET", downloadURL, 0, time.Since(start), false, err.Error(), accountName)
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		errMsg := fmt.Sprintf("HTTP %d", resp.StatusCode)
-		logDirectHTTPEvent("download_content", "download", "GET", downloadURL, resp.StatusCode, time.Since(start), false, errMsg, accountName)
-		return nil, fmt.Errorf("download file content failed: %s", errMsg)
-	}
-
-	data, readErr := httpx.ReadAllLimited(resp.Body, maxBytes)
-	success := readErr == nil
-	errMsg := ""
-	if readErr != nil {
-		errMsg = readErr.Error()
-	}
-	logDirectHTTPEvent("download_content", "download", "GET", downloadURL, resp.StatusCode, time.Since(start), success, errMsg, accountName)
-	if readErr != nil {
-		return nil, fmt.Errorf("download file content read failed: %w", readErr)
-	}
-	return data, nil
 }
 
 func decodeUTF16LE(data []byte) string {
@@ -2287,11 +2143,19 @@ func (d *Driver115) getFileByPath(ctx context.Context, targetPath string, useCac
 		}
 	}
 
-	files, listErr := d.ListFilesSearch(ctx, parentID, fileName)
-	if listErr == nil {
+	searchResp, searchErr := client.Search(&sdkdriver.SearchOption{
+		SearchValue: fileName,
+		Cid:         parentID,
+		Limit:       1150,
+		Asc:         1,
+	})
+	if searchErr != nil && skipExportDirTreeHTTPFallback(ctx, searchErr) {
+		return nil, fmt.Errorf("file lookup failed: %w", searchErr)
+	}
+	if searchErr == nil && searchResp != nil {
 		var fallback *models.File
-		for i := range files {
-			f := files[i]
+		for _, sf := range searchResp.Files {
+			f := sdkFileToModel(sf)
 			if f.Name != fileName {
 				continue
 			}
@@ -2310,11 +2174,11 @@ func (d *Driver115) getFileByPath(ctx context.Context, targetPath string, useCac
 		}
 	}
 	// Search index can lag behind recent uploads or split punctuation-heavy filenames;
-	// fall back to direct parent directory listing before reporting not found.
+	// fall back to a single direct parent directory listing before reporting not found.
 	dirFiles, dirErr := d.ListFiles(ctx, parentID)
 	if dirErr != nil {
-		if listErr != nil {
-			return nil, fmt.Errorf("file lookup failed: %w", listErr)
+		if searchErr != nil {
+			return nil, fmt.Errorf("file lookup failed: %w", searchErr)
 		}
 		return nil, fmt.Errorf("file lookup fallback failed: %w", dirErr)
 	}
@@ -2694,6 +2558,9 @@ func (d *Driver115) GetFileByPickCode(ctx context.Context, pickCode string) (*mo
 			}
 			return file, nil
 		}
+		if skipExportDirTreeHTTPFallback(ctx, err) {
+			return nil, err
+		}
 	}
 
 	client, err := d.getSDKClient(ctx)
@@ -2852,16 +2719,12 @@ func (d *Driver115) SignIn(ctx context.Context) (*PointsSignResponse, error) {
 	}
 
 	if err := client.CookieCheck(); err != nil {
-		log.Warnf("SignIn: CookieCheck warning [%s]: %v, will try sign in anyway", d.accountName, err)
+		return nil, fmt.Errorf("Cookie 校验失败: %w", err)
 	}
 
 	data, err := client.SignIn()
 	if err != nil {
-		return &PointsSignResponse{
-			Success: false,
-			Points:  0,
-			Msg:     fmt.Sprintf("签到失败: %v", err),
-		}, nil
+		return nil, fmt.Errorf("签到失败: %w", err)
 	}
 
 	if data.IsSign == 1 {

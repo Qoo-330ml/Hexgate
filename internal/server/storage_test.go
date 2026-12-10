@@ -41,13 +41,17 @@ func TestResolveServerDualDriverAndStorageEndpoints(t *testing.T) {
 	defer openSrv.Close()
 
 	cfg := &gcfg.Config{
-		Storages: []gcfg.StorageEntry{
-			{
-				Name:    "quark-ol",
-				Type:    "openlist",
-				Enabled: true,
-				BaseURL: openSrv.URL,
-				Token:   "secret-token",
+		Plugins: gcfg.PluginsConfig{
+			Instances: []gcfg.PluginInstance{
+				{
+					ID:       "openlist-quark-ol",
+					Name:     "quark-ol",
+					Type:     "openlist",
+					Category: "storage",
+					Enabled:  true,
+					BaseURL:  openSrv.URL,
+					Token:    "secret-token",
+				},
 			},
 		},
 	}
@@ -87,7 +91,7 @@ func TestResolveServerDualDriverAndStorageEndpoints(t *testing.T) {
 	}
 
 	// 2. Test storage connection
-	payload, _ := json.Marshal(cfg.Storages[0])
+	payload, _ := json.Marshal(cfg.Plugins.Instances[0])
 	req2 := httptest.NewRequest(http.MethodPost, "/api/storages/test", bytes.NewReader(payload))
 	rec2 := httptest.NewRecorder()
 	r.ServeHTTP(rec2, req2)

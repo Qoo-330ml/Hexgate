@@ -264,9 +264,14 @@ export default function DashboardPage() {
 
   const fetchScheduledTasks = useCallback(() => {
     apiFetch("/api/tasks/scheduler")
-      .then(r => r.json())
+      .then(async r => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`)
+        return r.json()
+      })
       .then(data => setScheduledTasks(Array.isArray(data.tasks) ? data.tasks : []))
-      .catch(() => setScheduledTasks([]))
+      .catch(err => {
+        console.error("Failed to fetch scheduled tasks:", err)
+      })
       .finally(() => setScheduledTasksLoading(false))
   }, [])
 

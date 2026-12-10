@@ -156,7 +156,7 @@ func Run(opts Options) {
 	registerRoutes(r)
 
 	addr := fmt.Sprintf(":%d", serverPort)
-	store.LogSystem("success", "server", fmt.Sprintf("管理服务器启动在 %s", addr))
+	store.LogSystem("success", "system", fmt.Sprintf("管理服务器启动在 %s", addr))
 	logger.Infof("管理服务器启动在 %s", addr)
 	// 不设 WriteTimeout / ReadTimeout：存在流式下载、302 代理和大文件上传，整体超时会截断它们。
 	// 只限制读请求头与空闲连接，防止慢速连接长期占用资源。
@@ -208,8 +208,7 @@ func firstNonEmptyEnv(keys ...string) string {
 func generateRandomJWTSecret() []byte {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
-		// Fallback to high-resolution timestamp entropy only if crypto/rand fails.
-		return []byte(fmt.Sprintf("%d-%d", time.Now().UnixNano(), os.Getpid()))
+		panic(fmt.Errorf("crypto/rand failed while generating JWT secret: %w", err))
 	}
 	return []byte(hex.EncodeToString(buf))
 }

@@ -46,33 +46,11 @@ const (
 	logBeforeAnchorCondition = "created_at <= ? AND (created_at < ? OR id <= ?)"
 )
 
-// logCategoryAliases 把历史上零散的细分子分类归一化到前端可见的规范分类。
-var logCategoryAliases = map[string]string{
-	"auth":         "system",
-	"config":       "system",
-	"server":       "system",
-	"profile":      "system",
-	"115open":      "115",
-	"emby-monitor": "playback",
-}
-
-// logCategoryGroups 是规范分类到数据库原始 category 集合的反向映射，
-// 使后端在 SQL 层即可完成合并分类筛选，避免前端拉 50 条再过滤导致漏数据或错页码。
-var logCategoryGroups = map[string][]string{
-	"system":   {"system", "server", "config", "auth", "profile"},
-	"115":      {"115", "115open"},
-	"playback": {"playback", "emby-monitor"},
-}
-
 func normalizeLogCategory(category string) string {
-	c := strings.ToLower(strings.TrimSpace(category))
-	if alias, ok := logCategoryAliases[c]; ok {
-		return alias
-	}
-	return c
+	return strings.ToLower(strings.TrimSpace(category))
 }
 
-// logCategoriesForFilter 解析 category 查询参数（支持规范父分类展开和逗号分隔多选）。
+// logCategoriesForFilter 解析 category 查询参数（支持逗号分隔多选）。
 func logCategoriesForFilter(raw string) []string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -80,28 +58,16 @@ func logCategoriesForFilter(raw string) []string {
 	}
 	seen := make(map[string]struct{}, 4)
 	out := make([]string, 0, 4)
-	add := func(cat string) {
-		if cat == "" {
-			return
-		}
-		if _, ok := seen[cat]; ok {
-			return
-		}
-		seen[cat] = struct{}{}
-		out = append(out, cat)
-	}
 	for _, token := range strings.Split(raw, ",") {
-		c := strings.ToLower(strings.TrimSpace(token))
+		c := normalizeLogCategory(token)
 		if c == "" {
 			continue
 		}
-		if group, ok := logCategoryGroups[c]; ok {
-			for _, member := range group {
-				add(member)
-			}
-		} else {
-			add(c)
+		if _, ok := seen[c]; ok {
+			continue
 		}
+		seen[c] = struct{}{}
+		out = append(out, c)
 	}
 	return out
 }
@@ -540,6 +506,6 @@ func getLogCategories(c *gin.Context) {
 
 func clearLogs(c *gin.Context) {
 	store.DB.Exec("DELETE FROM system_logs")
-	store.LogSystem("info", "server", "系统日志已清空")
+	store.LogSystem("info", "system", "系统日志已清空")
 	c.JSON(http.StatusOK, gin.H{"message": "日志已清空"})
 }

@@ -86,15 +86,19 @@ func TestHandleEmbyDeletedPathDeletesWebDAVByStrmStorageParam(t *testing.T) {
 		Strm: gcfg.StrmConfig{
 			OutputDir: dir,
 		},
-		Storages: []gcfg.StorageEntry{
-			{
-				Name:     "mock-dav",
-				Type:     "webdav",
-				Enabled:  true,
-				BaseURL:  davSrv.URL + "/dav",
-				RootPath: "/Media",
-				Username: "alice",
-				Password: "secret",
+		Plugins: gcfg.PluginsConfig{
+			Instances: []gcfg.PluginInstance{
+				{
+					ID:       "webdav-mock-dav",
+					Name:     "mock-dav",
+					Type:     "webdav",
+					Category: "storage",
+					Enabled:  true,
+					BaseURL:  davSrv.URL + "/dav",
+					RootPath: "/Media",
+					Username: "alice",
+					Password: "secret",
+				},
 			},
 		},
 		Emby: gcfg.EmbyConfig{
@@ -125,10 +129,12 @@ func TestBuildConfiguredAccountsIncludesActiveStorages(t *testing.T) {
 				{Name: "115-disabled", Cookie: "UID=2;CID=3;SEID=4", Enabled: false},
 			},
 		},
-		Storages: []gcfg.StorageEntry{
-			{Name: "alist-main", Type: "OpenList", BaseURL: "http://127.0.0.1:5244", Enabled: true},
-			{Name: "nas-dav", Type: "webdav", BaseURL: "http://127.0.0.1:8080/dav", Enabled: true},
-			{Name: "off-dav", Type: "webdav", BaseURL: "http://127.0.0.1:8080/off", Enabled: false},
+		Plugins: gcfg.PluginsConfig{
+			Instances: []gcfg.PluginInstance{
+				{ID: "openlist-alist-main", Name: "alist-main", Type: "OpenList", Category: "storage", BaseURL: "http://127.0.0.1:5244", Enabled: true},
+				{ID: "webdav-nas-dav", Name: "nas-dav", Type: "webdav", Category: "storage", BaseURL: "http://127.0.0.1:8080/dav", Enabled: true},
+				{ID: "webdav-off-dav", Name: "off-dav", Type: "webdav", Category: "storage", BaseURL: "http://127.0.0.1:8080/off", Enabled: false},
+			},
 		},
 	}
 

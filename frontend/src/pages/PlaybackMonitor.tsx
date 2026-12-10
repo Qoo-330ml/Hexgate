@@ -46,14 +46,14 @@ export default function PlaybackMonitorPage() {
       showMsg("error", getErrorMessage(err, "加载播放风控配置失败"))
     }), [showMsg])
 
-  const loadEmbyUsers = useCallback(() => apiFetch("/api/users/emby").then(r => r.json()).then(data => {
-    setEmbyUsers((data.data || []).filter((user: EmbyUserAccount) => (user.emby_user_id || "").trim()))
+  const loadEmbyUsers = useCallback(() => apiFetch("/api/users/emby").then(r => r.ok ? r.json() : null).then(data => {
+    if (data) setEmbyUsers((data.data || []).filter((user: EmbyUserAccount) => (user.emby_user_id || "").trim()))
   }).catch(() => undefined), [])
 
   const loadMonitorData = useCallback(() => {
     return Promise.all([
-      apiFetch("/api/emby/monitor/status").then(r => r.json()).then(data => setMonitorRunning(Boolean(data.running))).catch(() => undefined),
-      apiFetch("/api/emby/client-candidates").then(r => r.json()).then(data => setClientCandidates(data.data || [])).catch(() => undefined),
+      apiFetch("/api/emby/monitor/status").then(r => r.ok ? r.json() : null).then(data => { if (data) setMonitorRunning(Boolean(data.running)) }).catch(() => undefined),
+      apiFetch("/api/emby/client-candidates").then(r => r.ok ? r.json() : null).then(data => { if (data) setClientCandidates(data.data || []) }).catch(() => undefined),
     ])
   }, [])
 

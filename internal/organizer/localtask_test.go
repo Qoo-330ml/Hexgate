@@ -37,8 +37,8 @@ func TestShouldSkipLocalEntryUsesSuccessfulRecordAndExistingTarget(t *testing.T)
 	if err := store.CreateOrganizerRecord(&database.OrganizerRecord{
 		TaskIndex:    1,
 		Status:       "success",
-		OriginalPath: strings.TrimPrefix(filepath.Clean(src), string(filepath.Separator)),
-		TargetPath:   strings.TrimPrefix(filepath.Clean(dst), string(filepath.Separator)),
+		OriginalPath: filepath.Clean(src),
+		TargetPath:   filepath.Clean(dst),
 		Message:      "硬链接",
 	}); err != nil {
 		t.Fatal(err)

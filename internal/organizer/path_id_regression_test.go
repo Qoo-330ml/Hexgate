@@ -62,7 +62,7 @@ func TestResolveRemoteOrganizerRecordFileFallsBackToCurrentPathForPathBasedVFS(t
 		FileSize:     2048,
 	}
 	cache := newOrganizerPathCache(drv)
-	got, err := resolveRemoteOrganizerRecordFile(context.Background(), cache, drv, rec, nil)
+	got, err := resolveRemoteOrganizerRecordFile(context.Background(), cache, drv, rec)
 	if err != nil {
 		t.Fatalf("expected path-based fallback to succeed, got error: %v", err)
 	}

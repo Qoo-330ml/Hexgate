@@ -211,11 +211,19 @@ func (s *Service) evaluateUpgradeCandidates(
 	}
 
 	var ruleView *RuleSetView
-	if sub.SelectionMode == database.SelectionModeRule && sub.RuleSetID != nil {
-		if rs, rErr := s.store.Subscriptions.GetRuleSetByID(s.store.DB, *sub.RuleSetID); rErr == nil {
-			v := decodeRuleSet(*rs)
-			ruleView = &v
+	if sub.SelectionMode == database.SelectionModeRule {
+		if sub.RuleSetID == nil || *sub.RuleSetID == 0 {
+			return 0, nil, []string{"订阅为规则模式但未绑定规则组，跳过洗版以避免降级为智能模式"}
 		}
+		rs, rErr := s.store.Subscriptions.GetRuleSetByID(s.store.DB, *sub.RuleSetID)
+		if rErr != nil || rs == nil {
+			return 0, nil, []string{fmt.Sprintf("加载绑定规则组 #%d 失败，跳过洗版以避免降级为智能模式: %v", *sub.RuleSetID, rErr)}
+		}
+		v, dErr := decodeRuleSetStrict(*rs)
+		if dErr != nil {
+			return 0, nil, []string{fmt.Sprintf("规则组 #%d 配置 JSON 损坏，跳过洗版: %v", rs.ID, dErr)}
+		}
+		ruleView = &v
 	}
 	smartPolicy := matcher.DefaultSmartPolicy()
 	if mem, mErr := s.GetSmartMemory(); mErr == nil {

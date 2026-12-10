@@ -931,11 +931,19 @@ func (s *Service) evaluateAndDispatchCandidates(
 	}
 
 	var spec *matcher.RuleSetSpec
-	if sub.SelectionMode == "rule" && sub.RuleSetID != nil {
-		if rs, err := s.store.Subscriptions.GetRuleSetByID(s.store.DB, *sub.RuleSetID); err == nil {
-			view := decodeRuleSet(*rs)
-			spec = &view.Spec
+	if sub.SelectionMode == database.SelectionModeRule {
+		if sub.RuleSetID == nil || *sub.RuleSetID == 0 {
+			return 0, 0, nil, []string{"订阅已设为规则模式但未绑定规则组，已中止派发以防绕过规则护栏"}
 		}
+		rs, rErr := s.store.Subscriptions.GetRuleSetByID(s.store.DB, *sub.RuleSetID)
+		if rErr != nil || rs == nil {
+			return 0, 0, nil, []string{fmt.Sprintf("加载绑定规则组 #%d 失败，已中止派发以防降级为智能模式: %v", *sub.RuleSetID, rErr)}
+		}
+		view, dErr := decodeRuleSetStrict(*rs)
+		if dErr != nil {
+			return 0, 0, nil, []string{fmt.Sprintf("规则组 #%d (%s) 配置 JSON 损坏，已中止派发: %v", rs.ID, rs.Name, dErr)}
+		}
+		spec = &view.Spec
 	}
 	smartPolicy := matcher.DefaultSmartPolicy()
 	if mem, err := s.GetSmartMemory(); err == nil {
@@ -1152,8 +1160,13 @@ func (s *Service) evaluateAndDispatchCandidates(
 
 		if media.Kind == "movie" && !sc.identity.ByExternalID {
 			if !twinChecked {
-				twins, _ := s.EnsureTwins(ctx, media)
-				hasTwins = len(twins) > 0
+				twins, twinErr := s.EnsureTwins(ctx, media)
+				if twinErr != nil {
+					hasTwins = true
+					warnings = append(warnings, fmt.Sprintf("查询同名同年孪生电影失败，已保守拦截无外部 ID 自动投递: %v", twinErr))
+				} else {
+					hasTwins = len(twins) > 0
+				}
 				twinChecked = true
 			}
 			if hasTwins {
@@ -1283,7 +1296,10 @@ func (s *Service) executeCloudDelivery(
 				})
 				return 0, listErr
 			}
-			// If driver doesn't support share_list or temporary error, gracefully fall back to full share_transfer.
+			if !isShareListUnsupportedError(listErr) {
+				return 0, fmt.Errorf("列举网盘分享文件失败，已中止以避免全量转存: %w", listErr)
+			}
+			// Driver explicitly does not support share_list; fall back to full share_transfer.
 		} else if len(entries) > 0 {
 			s.collectEpisodeEvidenceFromFiles(sub, seasons, entries, shareTitle)
 			ids, narrowed := matchShareFilesToWanted(media, entries, units)
@@ -1546,40 +1562,42 @@ func (s *Service) releaseWantedForImmediateFallback(ids []uint) {
 	}
 	now := s.now()
 	var items []database.SubscriptionWantedItem
-	if err := s.store.DB.Where("id IN ?", ids).Find(&items).Error; err == nil && len(items) > 0 {
-		var normalIDs, upgradeIDs []uint
-		for _, it := range items {
-			sel := decodeSelectionState(it.SelectionStateJSON)
-			if sel != nil && sel.UpgradePending {
-				upgradeIDs = append(upgradeIDs, it.ID)
-			} else {
-				normalIDs = append(normalIDs, it.ID)
-			}
-		}
-		if len(upgradeIDs) > 0 {
-			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", upgradeIDs).Updates(map[string]any{
-				"status":               database.WantedStatusFulfilled,
-				"selection_state_json": "",
-				"active_attempt_id":    nil,
-				"updated_at":           now,
-			}).Error
-		}
-		if len(normalIDs) > 0 {
-			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", normalIDs).Updates(map[string]any{
-				"status":            database.WantedStatusWanted,
-				"active_attempt_id": nil,
-				"next_search_at":    &now,
-				"updated_at":        now,
-			}).Error
-		}
+	if err := s.store.DB.Where("id IN ?", ids).Find(&items).Error; err != nil || len(items) == 0 {
 		return
 	}
-	_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", ids).Updates(map[string]any{
-		"status":            database.WantedStatusWanted,
-		"active_attempt_id": nil,
-		"next_search_at":    &now,
-		"updated_at":        now,
-	}).Error
+	var normalIDs, upgradeIDs []uint
+	for _, it := range items {
+		sel := decodeSelectionState(it.SelectionStateJSON)
+		if sel != nil && sel.UpgradePending {
+			upgradeIDs = append(upgradeIDs, it.ID)
+		} else {
+			normalIDs = append(normalIDs, it.ID)
+		}
+	}
+	if len(upgradeIDs) > 0 {
+		_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", upgradeIDs).Updates(map[string]any{
+			"status":               database.WantedStatusFulfilled,
+			"selection_state_json": "",
+			"active_attempt_id":    nil,
+			"updated_at":           now,
+		}).Error
+	}
+	if len(normalIDs) > 0 {
+		_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", normalIDs).Updates(map[string]any{
+			"status":            database.WantedStatusWanted,
+			"active_attempt_id": nil,
+			"next_search_at":    &now,
+			"updated_at":        now,
+		}).Error
+	}
+}
+
+func isShareListUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unsupported") || strings.Contains(msg, "not supported") || strings.Contains(msg, "不支持") || strings.Contains(msg, "unknown action")
 }
 
 func shareHasVideoEntries(entries []ShareFileEntry) bool {

@@ -18,17 +18,11 @@ import (
 )
 
 const (
-	chatSendURL    = "https://pmsg.115.com/api/1.0/web/1.0/chat/send"
-	chatForwardURL = "https://pmsg.115.com/api/1.0/web/26.0/chat/m_send"
-	chatReceiveURL = "https://pmsg.115.com/api/1.0/web/26.0/chat_history/receive_files"
+	chatSendURL     = "https://pmsg.115.com/api/1.0/web/1.0/chat/send"
+	chatForwardURL  = "https://pmsg.115.com/api/1.0/web/26.0/chat/m_send"
+	chatReceiveURL  = "https://pmsg.115.com/api/1.0/web/26.0/chat_history/receive_files"
+	chatHistoryPath = "/api/1.0/web/1.0/chat_history/ls"
 )
-
-var chatHistoryPaths = []string{
-	"/api/1.0/web/1.0/chat_history/ls",
-	"/api/1.0/web/26.0/chat_history/ls",
-	"/api/1.0/web/1.0/chat_history/list",
-	"/api/1.0/web/26.0/chat_history/list",
-}
 
 var ErrChatSendLimitReached = errors.New("115 聊天文件发送次数已达今日上限")
 
@@ -111,7 +105,7 @@ func (d *Driver115) RecentChatMessageIDs(ctx context.Context, contactID string, 
 	if limit <= 0 {
 		limit = 20
 	}
-	resp, err := d.chatHistory(ctx, contactID, chatHistoryPaths[0], limit)
+	resp, err := d.chatHistory(ctx, contactID, chatHistoryPath, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -146,15 +140,13 @@ func (d *Driver115) ChatFileSnapIDs(ctx context.Context, contactID, mid string) 
 			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
 			}
 		}
-		for _, path := range chatHistoryPaths {
-			resp, err := d.chatHistory(ctx, contactID, path, 30)
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			if snaps := snapIDsForMID(resp, mid); len(snaps) > 0 {
-				return snaps, nil
-			}
+		resp, err := d.chatHistory(ctx, contactID, chatHistoryPath, 30)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if snaps := snapIDsForMID(resp, contactID, mid); len(snaps) > 0 {
+			return snaps, nil
 		}
 	}
 	if lastErr != nil {
@@ -324,8 +316,12 @@ func chatFileEntry(file models.File) map[string]any {
 	}
 }
 
-func snapIDsForMID(obj any, mid string) []string {
-	for _, item := range pickChatItems(obj) {
+func snapIDsForMID(resp map[string]any, contactID, mid string) []string {
+	items := chatHistoryItems(resp, contactID)
+	if len(items) == 0 {
+		items = pickChatItems(resp)
+	}
+	for _, item := range items {
 		if firstDeepString(item, "mid", "message_id", "msg_id", "id") != mid {
 			continue
 		}

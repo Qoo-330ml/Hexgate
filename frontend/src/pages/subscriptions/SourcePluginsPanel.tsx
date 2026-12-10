@@ -42,7 +42,10 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
     setLoading(true)
     try {
       const res = await apiFetch("/api/plugins?category=source")
-      const data = await res.json()
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(data.error || `加载网盘资源源插件失败 (HTTP ${res.status})`)
+      }
       setPlugins(data.plugins || [])
       setInstances(data.instances || [])
     } catch (err) {

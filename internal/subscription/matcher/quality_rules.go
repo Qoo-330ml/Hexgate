@@ -182,9 +182,6 @@ func PickRuleSet(media MediaIdentity, rules []RuleSetCandidate) (*RuleSetCandida
 	if fallback != nil {
 		return fallback, 0
 	}
-	if len(rules) > 0 {
-		return &rules[0], 0
-	}
 	return nil, 0
 }
 

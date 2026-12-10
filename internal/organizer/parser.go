@@ -1072,8 +1072,7 @@ func isNoiseWord(token string) bool {
 		"dsnp", "dvdrip", "xvid", "hdtv", "bluray", "webrip", "web", "dl", "2hd", "k4u",
 		"合并", "全网首发", "ep", "r", "dts", "ma", "atmos", "aac", "truehd", "hevc",
 		"web-dl", "web.dl", "hdctv", "10bit", "mkv", "mp4", "avi", "ts", "m2ts", "mov",
-		"4k4u", "yyds", "xvid", "avc", "asmo", "ntb", "cmct", "hanzawa", "naoki", "remastered",
-		"final", "destination", "shawshank", "redemption", "mandalorian", "tenet", "lost",
+		"4k4u", "yyds", "xvid", "avc", "asmo", "ntb", "cmct", "remastered",
 		"hdr", "imax", "amzn", "netflix", "disney", "amazon", "prime"}
 	if len(token) == 1 {
 		return true

@@ -315,10 +315,13 @@ export default function SubscriptionsPage() {
         apiFetch(`/api/subscriptions/${id}`),
         apiFetch(`/api/subscriptions/${id}/activities?limit=30`),
       ])
-      if (detRes.ok) {
-        const d = await detRes.json()
-        setDetail(d.subscription || null)
+      if (!detRes.ok) {
+        const errData = await detRes.json().catch(() => ({}))
+        setDetailOpen(false)
+        throw new Error(errData.error || `加载订阅详情失败 (HTTP ${detRes.status})`)
       }
+      const d = await detRes.json()
+      setDetail(d.subscription || null)
       if (actRes.ok) {
         const a = await actRes.json()
         setActivities(Array.isArray(a.activities) ? a.activities : [])

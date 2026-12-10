@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -100,7 +101,6 @@ const (
 
 type Redir302 struct {
 	ConfigFile           string   `json:"config_file,omitempty"`
-	ConfigVersion        string   `json:"config_version,omitempty"`
 	CacheTTL             int      `json:"cache_ttl,omitempty"`
 	StickyTTL            int      `json:"sticky_ttl,omitempty"`
 	CoPlayCopy           bool     `json:"coplay_copy,omitempty"`
@@ -195,7 +195,7 @@ func (r *Redir302) Provision(ctx caddy.Context) error {
 		var initErr error
 		store, initErr = database.InitStore(database.Config{DBPath: filepath.Join(filepath.Dir(r.ConfigFile), "hexgate.db")}, zap.NewNop().Sugar())
 		if initErr != nil {
-			r.logger.Warn("failed to initialize database store in Caddy process", zap.Error(initErr))
+			return fmt.Errorf("redir302: failed to initialize database store: %w", initErr)
 		}
 	}
 	if store != nil {
@@ -210,14 +210,12 @@ func (r *Redir302) Provision(ctx caddy.Context) error {
 		configurePluginHostForConfigFile(r.ConfigFile)
 		_, err := r.loadConfigFromFile(true)
 		if err != nil {
-			r.logger.Error("failed to load config file", zap.String("file", r.ConfigFile), zap.Error(err))
-		} else {
-			r.logger.Info("config loaded from file",
-				zap.String("file", r.ConfigFile),
-				zap.String("config_version", r.ConfigVersion),
-				zap.String("emby_url", r.EmbyURL),
-				zap.Int("driver_entries", len(r.driverEntries)))
+			return fmt.Errorf("redir302: failed to load config file %s: %w", r.ConfigFile, err)
 		}
+		r.logger.Info("config loaded from file",
+			zap.String("file", r.ConfigFile),
+			zap.String("emby_url", r.EmbyURL),
+			zap.Int("driver_entries", len(r.driverEntries)))
 	}
 
 	if r.StickyTTL <= 0 {
@@ -372,9 +370,11 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 				r.redirectCDN(w, req, targetURL, fileName, nil)
 				return nil
 			}
-			r.logger.Warn("expired user notice redirect unavailable, continuing original playback flow",
+			r.logger.Warn("expired user notice redirect unavailable, blocking playback",
 				zap.String("user_id", embyUserID),
 				zap.String("item_id", itemID))
+			http.Error(w, "账号已到期，禁止播放", http.StatusForbidden)
+			return nil
 		}
 
 		mediaSourceID := requestedEmbyMediaSourceID(req)
@@ -486,10 +486,12 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 					r.redirectCDN(w, req, targetURL, fileName, nil)
 					return nil
 				}
-				r.logger.Warn("expired user notice redirect unavailable, continuing original storage STRM flow",
+				r.logger.Warn("expired user notice redirect unavailable, blocking storage STRM playback",
 					zap.String("user_id", expiredUID),
 					zap.String("storage", storageName),
 					zap.String("path", filePath))
+				http.Error(w, "账号已到期，禁止播放", http.StatusForbidden)
+				return nil
 			}
 			resolvedUserID := firstNonEmptyString(verifiedSTRMUID, embyUserIDFromRequest(req))
 			if resolvedUserID == "" {
@@ -518,9 +520,11 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 				r.redirectCDN(w, req, targetURL, fileName, nil)
 				return nil
 			}
-			r.logger.Warn("expired user notice redirect unavailable, continuing original STRM flow",
+			r.logger.Warn("expired user notice redirect unavailable, blocking STRM playback",
 				zap.String("user_id", expiredUID),
 				zap.String("pick_code", pickCode))
+			http.Error(w, "账号已到期，禁止播放", http.StatusForbidden)
+			return nil
 		}
 		sourceKey := embyPickCodeCacheValue(pickCode)
 		forceRefresh := !r.hasPlaybackLeaseForSource(sourceKey, clientIP, userAgent) && r.shouldForceRefreshPlayback(clientIP, sourceKey, userAgent, req.Method, req.Header.Get("Range"))
@@ -533,7 +537,8 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 			debugLogf("[redir302] %s NO REDIRECT | pickcode=%s | reason=%s\n",
 				time.Now().Format("15:04:05"), pickCode, trace)
 			r.logger.Warn("no redirect generated", zap.String("pick_code", pickCode), zap.String("reason", trace))
-			return r.proxyEmbyOrNext(w, req, next)
+			http.Error(w, "无法解析 115 播放直链", http.StatusBadGateway)
+			return nil
 		}
 		debugLogf("[redir302] %s REDIRECT CDN | pickcode=%s -> %s\n",
 			time.Now().Format("15:04:05"), pickCode, safeCDNURLForLog(targetURL))
@@ -578,9 +583,11 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 				r.redirectCDN(w, req, targetURL, fileName, nil)
 				return nil
 			}
-			r.logger.Warn("expired user notice redirect unavailable, continuing original STRM flow",
+			r.logger.Warn("expired user notice redirect unavailable, blocking STRM playback",
 				zap.String("user_id", expiredUID),
 				zap.String("path", filePath))
+			http.Error(w, "账号已到期，禁止播放", http.StatusForbidden)
+			return nil
 		}
 		sourceKey := playbackSourceKey(filePath)
 		forceRefresh := !r.hasPlaybackLeaseForSource(sourceKey, clientIP, userAgent) && r.shouldForceRefreshPlayback(clientIP, filePath, userAgent, req.Method, req.Header.Get("Range"))
@@ -593,7 +600,8 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 			debugLogf("[redir302] %s NO REDIRECT | path=%s | reason=%s\n",
 				time.Now().Format("15:04:05"), req.URL.Path, trace)
 			r.logger.Warn("no redirect generated", zap.String("path", req.URL.Path), zap.String("reason", trace))
-			return r.proxyEmbyOrNext(w, req, next)
+			http.Error(w, "无法解析 115 播放直链", http.StatusBadGateway)
+			return nil
 		}
 		debugLogf("[redir302] %s REDIRECT CDN | path=%s -> %s\n",
 			time.Now().Format("15:04:05"), req.URL.Path, safeCDNURLForLog(targetURL))

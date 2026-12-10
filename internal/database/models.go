@@ -136,7 +136,7 @@ func (TransferLog) TableName() string { return "transfer_logs" }
 
 type ShareTransferSnapshot struct {
 	ID            uint      `gorm:"primaryKey" json:"id"`
-	PipelineJobID uint      `gorm:"index:idx_share_transfer_snapshots_pipeline" json:"pipeline_job_id"`
+	PipelineJobID uint      `json:"pipeline_job_id"`
 	ShareCode     string    `gorm:"index:idx_share_transfer_snapshots_lookup;size:128" json:"share_code"`
 	ReceiveCode   string    `gorm:"size:128" json:"receive_code"`
 	SavePath      string    `gorm:"index:idx_share_transfer_snapshots_lookup;size:1024" json:"save_path"`
@@ -167,7 +167,7 @@ func (ShareTransferOriginalName) TableName() string { return "share_transfer_ori
 
 type OrganizerRecord struct {
 	ID                 uint      `gorm:"primaryKey" json:"id"`
-	PipelineJobID      uint      `gorm:"index:idx_organizer_records_pipeline" json:"pipeline_job_id"`
+	PipelineJobID      uint      `json:"pipeline_job_id"`
 	TaskIndex          int       `gorm:"index:idx_organizer_records_task" json:"task_index"`
 	TaskName           string    `gorm:"size:128" json:"task_name"`
 	MediaType          string    `gorm:"index:idx_organizer_records_media_type;size:16" json:"media_type"`

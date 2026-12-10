@@ -3,8 +3,6 @@ export interface CookieEntry {
   enabled: boolean
   cookie: string
   load_balance_enabled?: boolean
-  emby_user_id?: string
-  emby_user_name?: string
   owner_emby_user_id?: string
   owner_emby_user_name?: string
   personal_transfer_enabled?: boolean
@@ -31,19 +29,6 @@ export interface Open115Entry {
 
 export type StorageType = string
 export type StorageStreamMode = "" | "auto" | "redirect" | "proxy"
-
-export interface StorageEntry {
-  name: string
-  type: StorageType
-  enabled: boolean
-  base_url: string
-  root_path: string
-  username: string
-  password: string
-  token: string
-  stream_mode: StorageStreamMode
-  insecure_tls: boolean
-}
 
 export interface PluginHostPolicy {
   qps?: number
@@ -211,15 +196,11 @@ export interface ProfileData {
 export type ThemeMode = "system" | "light" | "dark"
 export type UiTheme = "default"
 
-export type ConfigValue = string | number | boolean | string[] | CookieEntry[] | Open115Entry[] | StorageEntry[] | PluginInstance[] | StrmTask[] | UploadTask[] | FileManagerRoot[] | BarkNotification[] | WebhookNotification[] | ServerChanNotification[] | WeChatWorkAppNotification[] | EmailNotification | unknown[]
+export type ConfigValue = string | number | boolean | string[] | CookieEntry[] | Open115Entry[] | PluginInstance[] | StrmTask[] | UploadTask[] | FileManagerRoot[] | BarkNotification[] | WebhookNotification[] | ServerChanNotification[] | WeChatWorkAppNotification[] | EmailNotification | unknown[]
 
 type OrganizerTaskConfig = Record<string, unknown>
 type ConfigInput = Partial<ConfigData> & {
-  notification?: Partial<ConfigData["notification"]> & {
-    bark_url?: string
-    webhook?: string
-    webhook_body?: string
-  }
+  notification?: Partial<ConfigData["notification"]>
 }
 
 export interface EmbyMonitorConfig {
@@ -278,7 +259,6 @@ export interface ConfigData {
     redirect_uri: string
     accounts: Open115Entry[]
   }
-  storages: StorageEntry[]
   plugins: {
     instances: PluginInstance[]
   }
@@ -349,8 +329,6 @@ const defaultCookieEntry: CookieEntry = {
   enabled: true,
   cookie: "",
   load_balance_enabled: false,
-  emby_user_id: "",
-  emby_user_name: "",
   owner_emby_user_id: "",
   owner_emby_user_name: "",
   personal_transfer_enabled: false,
@@ -367,19 +345,6 @@ const defaultOpen115Entry: Open115Entry = {
   token_obtained_at: 0,
 }
 
-export const defaultStorageEntry: StorageEntry = {
-  name: "",
-  type: "webdav",
-  enabled: true,
-  base_url: "",
-  root_path: "/",
-  username: "",
-  password: "",
-  token: "",
-  stream_mode: "auto",
-  insecure_tls: false,
-}
-
 export const defaultPluginHostPolicy: PluginHostPolicy = {
   qps: 0,
   download_qps: 0,
@@ -390,8 +355,7 @@ export const defaultPluginHostPolicy: PluginHostPolicy = {
 }
 
 export function normalizePluginType(raw?: string): string {
-  const normalized = (raw ?? "").trim().toLowerCase()
-  return normalized === "alist" ? "openlist" : normalized
+  return (raw ?? "").trim().toLowerCase()
 }
 
 const NON_STORAGE_PLUGIN_TYPES = new Set([
@@ -409,23 +373,6 @@ export function isStoragePluginInstance(inst: Pick<PluginInstance, "category" | 
   if (cat) return cat === "storage"
   const t = normalizePluginType(inst.type)
   return !NON_STORAGE_PLUGIN_TYPES.has(t)
-}
-
-export function pluginInstancesToStorages(instances: PluginInstance[]): StorageEntry[] {
-  return instances
-    .filter(inst => isStoragePluginInstance(inst) && normalizePluginType(inst.type) !== "115")
-    .map(inst => ({
-      name: (inst.name ?? "").trim(),
-      type: normalizePluginType(inst.type) || "webdav",
-      enabled: Boolean(inst.enabled),
-      base_url: (inst.base_url ?? "").trim(),
-      root_path: inst.root_path ?? "/",
-      username: inst.username ?? "",
-      password: inst.password ?? "",
-      token: inst.token ?? "",
-      stream_mode: (inst.stream_mode as StorageStreamMode) ?? "auto",
-      insecure_tls: Boolean(inst.insecure_tls),
-    }))
 }
 
 const defaultStrmTask: StrmTask = {
@@ -520,7 +467,6 @@ export const defaultConfig: ConfigData = {
     redirect_uri: "",
     accounts: [],
   },
-  storages: [],
   plugins: {
     instances: [],
   },
@@ -610,7 +556,7 @@ export const defaultConfig: ConfigData = {
   profile: {
     display_name: "admin",
     email: "",
-    avatar_url: "/avater.jpg",
+    avatar_url: "",
     theme: "dark",
     ui_theme: "default",
   },
@@ -629,7 +575,6 @@ export const defaultConfig: ConfigData = {
 export function mergeDefaults(data: ConfigInput = {}): ConfigData {
   const raw = (data ?? {}) as Record<string, unknown>
   const rawPlugins = (data?.plugins ?? {}) as Record<string, unknown>
-  const migrated = Boolean(rawPlugins.migrated)
   return {
     ...(raw as Partial<ConfigData>),
     cookies: {
@@ -654,65 +599,34 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       redirect_uri: data?.open_platform?.redirect_uri ?? "",
       accounts: data.open_platform?.accounts?.map(e => ({ ...defaultOpen115Entry, ...e })) ?? [],
     },
-    storages: Array.isArray(data?.storages)
-      ? data.storages.map(s => ({
-          ...defaultStorageEntry,
-          ...s,
-          type: normalizePluginType(s?.type) || "webdav",
-        }))
-      : [],
     plugins: {
       ...rawPlugins,
-      instances: (() => {
-        const rawInstances = Array.isArray(data?.plugins?.instances) ? data.plugins.instances : []
-        if (rawInstances.length > 0 || migrated) {
-          return rawInstances.map((inst, idx) => {
-            const pType = normalizePluginType(inst.type) || "webdav"
-            const name = (inst.name ?? "").trim()
-            return {
-              ...inst,
-              id: inst.id?.trim() || `${pType}-${name || idx + 1}`,
-              name,
-              type: pType,
-              enabled: Boolean(inst.enabled),
-              base_url: inst.base_url ?? "",
-              root_path: inst.root_path ?? "/",
-              username: inst.username ?? "",
-              password: inst.password ?? "",
-              token: inst.token ?? "",
-              stream_mode: inst.stream_mode ?? "auto",
-              insecure_tls: Boolean(inst.insecure_tls),
-              extra: inst.extra ?? {},
-              host_policy: {
-                ...defaultPluginHostPolicy,
-                ...inst.host_policy,
-                bound_emby_users: Array.isArray(inst.host_policy?.bound_emby_users)
-                  ? inst.host_policy.bound_emby_users.filter(u => Boolean(u?.id))
-                  : [],
-              },
-            }
-          })
+      instances: (Array.isArray(data?.plugins?.instances) ? data.plugins.instances : []).map((inst, idx) => {
+        const pType = normalizePluginType(inst.type) || "webdav"
+        const name = (inst.name ?? "").trim()
+        return {
+          ...inst,
+          id: inst.id?.trim() || `${pType}-${name || idx + 1}`,
+          name,
+          type: pType,
+          enabled: Boolean(inst.enabled),
+          base_url: inst.base_url ?? "",
+          root_path: inst.root_path ?? "/",
+          username: inst.username ?? "",
+          password: inst.password ?? "",
+          token: inst.token ?? "",
+          stream_mode: inst.stream_mode ?? "auto",
+          insecure_tls: Boolean(inst.insecure_tls),
+          extra: inst.extra ?? {},
+          host_policy: {
+            ...defaultPluginHostPolicy,
+            ...inst.host_policy,
+            bound_emby_users: Array.isArray(inst.host_policy?.bound_emby_users)
+              ? inst.host_policy.bound_emby_users.filter(u => Boolean(u?.id))
+              : [],
+          },
         }
-        return (Array.isArray(data?.storages) ? data.storages : []).map((s, idx) => {
-          const pType = normalizePluginType(s?.type) || "webdav"
-          const name = (s?.name ?? "").trim()
-          return {
-            id: `${pType}-${name || idx + 1}`,
-            name,
-            type: pType,
-            enabled: Boolean(s?.enabled),
-            base_url: s?.base_url ?? "",
-            root_path: s?.root_path ?? "/",
-            username: s?.username ?? "",
-            password: s?.password ?? "",
-            token: s?.token ?? "",
-            stream_mode: s?.stream_mode ?? "auto",
-            insecure_tls: Boolean(s?.insecure_tls),
-            extra: {},
-            host_policy: { ...defaultPluginHostPolicy },
-          }
-        })
-      })(),
+      }),
     },
     system: {
       ...((data?.system ?? {}) as Record<string, unknown>),
@@ -725,8 +639,8 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       ...((data?.emby ?? {}) as Record<string, unknown>),
       url: data?.emby?.url ?? defaultConfig.emby.url,
       api_key: data?.emby?.api_key ?? defaultConfig.emby.api_key,
-      hexgate_strm_path: data?.emby?.hexgate_strm_path ?? data?.strm?.output_dir ?? defaultConfig.emby.hexgate_strm_path,
-      emby_strm_path: data?.emby?.emby_strm_path ?? data?.emby?.hexgate_strm_path ?? data?.strm?.output_dir ?? defaultConfig.emby.emby_strm_path,
+      hexgate_strm_path: data?.emby?.hexgate_strm_path ?? defaultConfig.emby.hexgate_strm_path,
+      emby_strm_path: data?.emby?.emby_strm_path ?? data?.emby?.hexgate_strm_path ?? defaultConfig.emby.emby_strm_path,
       playback_preheat_enabled: data?.emby?.playback_preheat_enabled ?? defaultConfig.emby.playback_preheat_enabled,
       delete_sync_enabled: data?.emby?.delete_sync_enabled ?? defaultConfig.emby.delete_sync_enabled,
       delete_remote_115_enabled: data?.emby?.delete_remote_115_enabled ?? defaultConfig.emby.delete_remote_115_enabled,
@@ -832,38 +746,19 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
 }
 
 function mergeBarkNotifications(notification?: ConfigInput["notification"]): BarkNotification[] {
-  const barks = notification?.barks?.map((e, i) => ({
+  return notification?.barks?.map((e, i) => ({
     ...defaultBarkNotification,
     ...e,
     name: e?.name || `通知 #${i + 1}`,
-  }))
-  if (barks?.length) return barks
-  if (notification?.bark_url) {
-    return [{
-      ...defaultBarkNotification,
-      name: "通知 #1",
-      url: notification?.bark_url ?? "",
-    }]
-  }
-  return []
+  })) ?? []
 }
 
 function mergeWebhookNotifications(notification?: ConfigInput["notification"]): WebhookNotification[] {
-  const webhooks = notification?.webhooks?.map((e, i) => ({
+  return notification?.webhooks?.map((e, i) => ({
     ...defaultWebhookNotification,
     ...e,
     name: e?.name || `通知 #${(notification?.barks?.length ?? 0) + i + 1}`,
-  }))
-  if (webhooks?.length) return webhooks
-  if (notification?.webhook || notification?.webhook_body) {
-    return [{
-      ...defaultWebhookNotification,
-      name: "通知 #1",
-      url: notification?.webhook ?? "",
-      body: notification?.webhook_body ?? "",
-    }]
-  }
-  return []
+  })) ?? []
 }
 
 function mergeServerChanNotifications(notification?: ConfigInput["notification"]): ServerChanNotification[] {
@@ -925,23 +820,13 @@ function isPluginInstanceActive(entry: Pick<PluginInstance, "enabled" | "name" |
 }
 
 export function hasActiveStorage(config: {
-  storages?: Array<Pick<StorageEntry, "enabled" | "name" | "base_url">>
   plugins?: { instances?: Array<Pick<PluginInstance, "enabled" | "name" | "category" | "type" | "base_url">> }
 }): boolean {
-  const storageInstances = (config.plugins?.instances ?? []).filter(isStoragePluginInstance)
-  if (storageInstances.length > 0) {
-    return storageInstances.some(isPluginInstanceActive)
-  }
-  return (config.storages ?? []).some(entry => (
-    entry.enabled &&
-    entry.name.trim() !== "" &&
-    entry.base_url.trim() !== ""
-  ))
+  return (config.plugins?.instances ?? []).some(isPluginInstanceActive)
 }
 
 export function hasActiveCloudStorage(config: {
   cookies?: { main_cookies?: Array<Pick<CookieEntry, "enabled" | "cookie">> }
-  storages?: Array<Pick<StorageEntry, "enabled" | "name" | "base_url">>
   plugins?: { instances?: Array<Pick<PluginInstance, "enabled" | "name" | "category" | "type" | "base_url">> }
 }): boolean {
   return hasActive115Cookie(config) || hasActiveStorage(config)
@@ -955,7 +840,6 @@ export interface CloudDriverOption {
 
 export function listCloudDriverOptions(config: {
   cookies?: { main_cookies?: Array<{ name?: string; enabled: boolean; cookie: string }> }
-  storages?: Array<Pick<StorageEntry, "name" | "type" | "enabled" | "base_url">>
   plugins?: { instances?: Array<Pick<PluginInstance, "name" | "category" | "type" | "enabled" | "base_url">> }
 }): CloudDriverOption[] {
   const options: CloudDriverOption[] = []
@@ -968,22 +852,8 @@ export function listCloudDriverOptions(config: {
       kind: "115",
     })
   })
-  const storageInstances = (config.plugins?.instances ?? []).filter(isStoragePluginInstance)
-  if (storageInstances.length > 0) {
-    storageInstances.forEach(entry => {
-      if (!isPluginInstanceActive(entry)) return
-      const kind = normalizePluginType(entry.type) || "webdav"
-      const displayKind = kind === "openlist" ? "OpenList" : kind === "webdav" ? "WebDAV" : kind.toUpperCase()
-      options.push({
-        value: entry.name.trim(),
-        label: `${entry.name.trim()}（${displayKind}）`,
-        kind,
-      })
-    })
-    return options
-  }
-  ;(config.storages ?? []).forEach(entry => {
-    if (!entry.enabled || entry.name.trim() === "" || entry.base_url.trim() === "") return
+  ;(config.plugins?.instances ?? []).forEach(entry => {
+    if (!isPluginInstanceActive(entry)) return
     const kind = normalizePluginType(entry.type) || "webdav"
     const displayKind = kind === "openlist" ? "OpenList" : kind === "webdav" ? "WebDAV" : kind.toUpperCase()
     options.push({

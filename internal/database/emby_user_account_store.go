@@ -39,7 +39,7 @@ func (s *EmbyUserAccountStore) UpsertLogin(db *gorm.DB, embyUserID, embyUserName
 	if err != nil {
 		return nil, err
 	}
-	if IsLegacyAvatarURL(result.AvatarURL) || IsLegacyDefaultAvatarURL(embyUserID, result.AvatarURL) {
+	if strings.TrimSpace(result.AvatarURL) == "" {
 		result.AvatarURL = DefaultAvatarURL(embyUserID)
 		if err := db.Model(&EmbyUserAccount{}).Where("emby_user_id = ?", embyUserID).Update("avatar_url", result.AvatarURL).Error; err != nil {
 			return nil, err
@@ -49,7 +49,7 @@ func (s *EmbyUserAccountStore) UpsertLogin(db *gorm.DB, embyUserID, embyUserName
 }
 
 func (s *EmbyUserAccountStore) SaveProfile(db *gorm.DB, embyUserID, displayName, email, avatarURL, theme, uiTheme string) error {
-	if IsLegacyAvatarURL(avatarURL) || IsDefaultAvatarURL(embyUserID, avatarURL) {
+	if IsDefaultAvatarURL(embyUserID, avatarURL) {
 		avatarURL = DefaultAvatarURL(embyUserID)
 	}
 	return db.Model(&EmbyUserAccount{}).Where("emby_user_id = ?", embyUserID).Updates(map[string]any{

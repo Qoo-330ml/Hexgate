@@ -199,11 +199,13 @@ func notifyEmbyMediaUpdated(cfg *gcfg.Config, embyPath, updateType string) error
 	defer cancel()
 	if strings.TrimSpace(embyPath) != "" {
 		folders, err := client.MediaFolders(ctx)
-		if err == nil && embyPathMatchesLibrary(embyPath, folders) {
-			if err := client.MediaUpdated(ctx, embyPath, updateType); err == nil {
-				return nil
-			}
+		if err != nil {
+			return fmt.Errorf("查询 Emby 媒体库目录失败: %w", err)
 		}
+		if !embyPathMatchesLibrary(embyPath, folders) {
+			return fmt.Errorf("路径 %s 不在任何已配置的 Emby 媒体库内", embyPath)
+		}
+		return client.MediaUpdated(ctx, embyPath, updateType)
 	}
 	return client.RefreshLibrary(ctx)
 }
@@ -1139,45 +1141,11 @@ func hexgatePublicBaseURL(cfg *gcfg.Config) string {
 func firstEmbyPayloadImageURL(payload map[string]any) string {
 	for _, path := range []string{
 		"BackdropImageUrl",
-		"BackdropImageURL",
-		"BackdropUrl",
-		"BackdropURL",
-		"ImageUrl",
-		"ImageURL",
 		"PrimaryImageUrl",
-		"PrimaryImageURL",
-		"PosterUrl",
-		"PosterURL",
+		"ImageUrl",
 		"Item.BackdropImageUrl",
-		"Item.BackdropImageURL",
-		"Item.BackdropUrl",
-		"Item.BackdropURL",
-		"Item.ImageUrl",
-		"Item.ImageURL",
 		"Item.PrimaryImageUrl",
-		"Item.PrimaryImageURL",
-		"Item.PosterUrl",
-		"Item.PosterURL",
-		"NowPlayingItem.BackdropImageUrl",
-		"NowPlayingItem.BackdropImageURL",
-		"NowPlayingItem.BackdropUrl",
-		"NowPlayingItem.BackdropURL",
-		"NowPlayingItem.ImageUrl",
-		"NowPlayingItem.ImageURL",
-		"NowPlayingItem.PrimaryImageUrl",
-		"NowPlayingItem.PrimaryImageURL",
-		"NowPlayingItem.PosterUrl",
-		"NowPlayingItem.PosterURL",
-		"Session.NowPlayingItem.BackdropImageUrl",
-		"Session.NowPlayingItem.BackdropImageURL",
-		"Session.NowPlayingItem.BackdropUrl",
-		"Session.NowPlayingItem.BackdropURL",
-		"Session.NowPlayingItem.ImageUrl",
-		"Session.NowPlayingItem.ImageURL",
-		"Session.NowPlayingItem.PrimaryImageUrl",
-		"Session.NowPlayingItem.PrimaryImageURL",
-		"Session.NowPlayingItem.PosterUrl",
-		"Session.NowPlayingItem.PosterURL",
+		"Item.ImageUrl",
 	} {
 		if imageURL := firstNestedString(payload, path); isHTTPURL(imageURL) {
 			return imageURL
@@ -1611,25 +1579,22 @@ func playbackOverview(payload map[string]any, session *emby.Session) string {
 
 func bestMatchingEmbySession(payload map[string]any, sessions []emby.Session) *emby.Session {
 	sessionID := firstNestedString(payload, "Session.Id", "SessionId", "SessionID")
-	userName := firstNestedString(payload, "User.Name", "UserName", "Username", "Session.UserName", "Session.Username")
-	for i := range sessions {
-		session := &sessions[i]
-		if session.NowPlayingItem == nil {
-			continue
+	if sessionID != "" {
+		for i := range sessions {
+			session := &sessions[i]
+			if session.NowPlayingItem != nil && sameString(session.ID, sessionID) {
+				return session
+			}
 		}
-		if sessionID != "" && sameString(session.ID, sessionID) {
-			return session
-		}
+		return nil
 	}
+	userName := firstNestedString(payload, "User.Name", "UserName", "Username", "Session.UserName", "Session.Username")
 	if userName == "" {
 		return nil
 	}
 	for i := range sessions {
 		session := &sessions[i]
-		if session.NowPlayingItem == nil {
-			continue
-		}
-		if sameString(session.UserName, userName) {
+		if session.NowPlayingItem != nil && sameString(session.UserName, userName) {
 			return session
 		}
 	}
@@ -1850,7 +1815,10 @@ func handleEmbyDeletedPath(ctx context.Context, cfg *gcfg.Config, hexgatePath st
 		if len(allowedRoots) == 0 || !cleanupPathAllowed(hexgatePath, allowedRoots) {
 			return result, fmt.Errorf("拒绝删除 STRM 输出目录之外的文件: %s", hexgatePath)
 		}
-		storageName, remotePath, _ := remoteSourceFromStrmFile(hexgatePath)
+		storageName, remotePath, strmErr := remoteSourceFromStrmFile(hexgatePath)
+		if strmErr != nil && cfg.Emby.DeleteRemote115Enabled {
+			return result, fmt.Errorf("解析 STRM 远端来源失败，中止删除以避免残留云端孤儿文件: %w", strmErr)
+		}
 		result.Remote115Path = remotePath
 		if err := os.Remove(hexgatePath); err == nil || os.IsNotExist(err) {
 			result.LocalDeleted = true
@@ -1939,57 +1907,12 @@ func findStrmTaskForLocalPath(cfg *gcfg.Config, localPath string) *gcfg.StrmTask
 }
 
 func buildDeleteDualDriver(cfg *gcfg.Config, driverName string) (*dualdriver.DualDriver, error) {
-	if cfg == nil {
-		return nil, fmt.Errorf("配置不能为空")
+	res, err := dualdriver.ResolveConfiguredDriver(cfg, driverName, dualdriver.ResolveOptions{
+		AllowDefault:         true,
+		SkipPluginLoginCheck: true,
+	})
+	if err != nil {
+		return nil, err
 	}
-	trimmed := strings.TrimSpace(driverName)
-	if trimmed != "" {
-		if inst := cfg.FindPluginInstance(trimmed); inst != nil && gcfg.NormalizePluginStorageType(inst.Type) != "115" {
-			dd, err := dualdriver.NewPluginInstanceDualDriver(*inst)
-			if err != nil {
-				return nil, fmt.Errorf("初始化存储驱动失败 [%s]: %w", trimmed, err)
-			}
-			return dd, nil
-		}
-		if storage := cfg.FindStorageByName(trimmed); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), trimmed) {
-			dd, err := dualdriver.NewStorageDualDriver(*storage)
-			if err != nil {
-				return nil, fmt.Errorf("初始化存储驱动失败 [%s]: %w", trimmed, err)
-			}
-			if err := dd.LoginCheck(); err != nil {
-				return nil, fmt.Errorf("网盘连接检查失败 [%s]: %w", trimmed, err)
-			}
-			return dd, nil
-		}
-	}
-
-	ref := cfg.FindDualDriverByName(trimmed)
-	if ref != nil && ref.Cookie != nil {
-		dd, err := dualdriver.NewCookie115DualDriver(ref.Cookie.Name, ref.Cookie.Cookie, cfg.Cookies.QPS, "")
-		if err != nil {
-			return nil, err
-		}
-		if err := dd.LoginCheck(); err != nil {
-			return nil, fmt.Errorf("Cookie 登录失败: %w", err)
-		}
-		return dd, nil
-	}
-
-	if trimmed == "" {
-		if storage := cfg.FindStorageByName(""); storage != nil {
-			dd, err := dualdriver.NewStorageDualDriver(*storage)
-			if err != nil {
-				return nil, fmt.Errorf("初始化默认存储驱动失败 [%s]: %w", storage.Name, err)
-			}
-			if err := dd.LoginCheck(); err != nil {
-				return nil, fmt.Errorf("默认网盘连接检查失败 [%s]: %w", storage.Name, err)
-			}
-			return dd, nil
-		}
-	}
-
-	if trimmed != "" {
-		return nil, fmt.Errorf("指定的网盘驱动不可用: %s", trimmed)
-	}
-	return nil, fmt.Errorf("没有配置有效的网盘驱动")
+	return res.Driver, nil
 }

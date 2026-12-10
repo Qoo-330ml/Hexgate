@@ -3,6 +3,7 @@ package organizer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -12,6 +13,8 @@ import (
 	"time"
 	"unicode"
 )
+
+var errTMDBNoMatch = errors.New("tmdb no match")
 
 var tmdbAPIHosts = []string{
 	"https://api.themoviedb.org",
@@ -139,7 +142,7 @@ func (c *TMDBClient) SearchParsedMovie(ctx context.Context, parsed ParsedName) (
 		title, alternate = alternate, ""
 	}
 	match, err := c.SearchMovie(ctx, title, parsed.Year)
-	if err == nil || alternate == "" || normalizedTMDBTitle(alternate) == normalizedTMDBTitle(title) || !strings.HasPrefix(err.Error(), "tmdb no movie match for ") {
+	if err == nil || alternate == "" || normalizedTMDBTitle(alternate) == normalizedTMDBTitle(title) || !errors.Is(err, errTMDBNoMatch) {
 		return match, err
 	}
 	match, alternateErr := c.SearchMovie(ctx, alternate, parsed.Year)
@@ -301,6 +304,9 @@ func (c *TMDBClient) searchUncached(ctx context.Context, mediaType, title string
 			if err == nil {
 				return match, nil
 			}
+			if !errors.Is(err, errTMDBNoMatch) {
+				return nil, err
+			}
 			lastErr = err
 		}
 	}
@@ -334,7 +340,7 @@ func (c *TMDBClient) searchOne(ctx context.Context, mediaType, title string, yea
 		return nil, fmt.Errorf("tmdb search %s %q: %w", mediaType, title, err)
 	}
 	if len(decoded.Results) == 0 {
-		return nil, fmt.Errorf("tmdb no %s match for %q", mediaType, title)
+		return nil, fmt.Errorf("tmdb no %s match for %q: %w", mediaType, title, errTMDBNoMatch)
 	}
 
 	best := bestTMDBSearchResult(decoded, mediaType, title, year)

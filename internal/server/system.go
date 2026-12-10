@@ -37,7 +37,7 @@ func buildConfiguredAccounts(cfg *gcfg.Config) []configuredAccountInfo {
 			Type:    "cookie",
 		})
 	}
-	for _, s := range cfg.ActiveStorages() {
+	for _, s := range cfg.ActiveStoragePlugins() {
 		storageType := strings.ToLower(strings.TrimSpace(s.Type))
 		if storageType == "" {
 			storageType = "storage"

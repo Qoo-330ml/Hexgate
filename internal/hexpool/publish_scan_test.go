@@ -252,14 +252,14 @@ func TestDirSyncReconcileMoveDeleteAndManualProtection(t *testing.T) {
 	}
 
 	// Verify local allowlist state
-	if !store.HexPool.HasEnabledSHA1(store.DB, shaKeep) {
-		t.Fatalf("expected moved file to remain enabled")
+	if ok, err := store.HexPool.HasEnabledSHA1(store.DB, shaKeep); err != nil || !ok {
+		t.Fatalf("expected moved file to remain enabled, ok=%v err=%v", ok, err)
 	}
-	if store.HexPool.HasEnabledSHA1(store.DB, shaDelete) {
-		t.Fatalf("expected deleted file to be disabled locally")
+	if ok, err := store.HexPool.HasEnabledSHA1(store.DB, shaDelete); err != nil || ok {
+		t.Fatalf("expected deleted file to be disabled locally, ok=%v err=%v", ok, err)
 	}
-	if !store.HexPool.HasEnabledSHA1(store.DB, shaManual) {
-		t.Fatalf("expected manually pinned file to survive dirs reconcile")
+	if ok, err := store.HexPool.HasEnabledSHA1(store.DB, shaManual); err != nil || !ok {
+		t.Fatalf("expected manually pinned file to survive dirs reconcile, ok=%v err=%v", ok, err)
 	}
 	movedRec, err := store.HexPool.FindEnabledBySHA1(store.DB, shaKeep)
 	if err != nil || movedRec.FileName != "NewName.2024.2160p.mkv" || movedRec.FilePath != "/video/共享/子目录/NewName.2024.2160p.mkv" {
@@ -383,16 +383,15 @@ func TestFlatDirScanFastPathAndBFSHallback(t *testing.T) {
 		t.Fatalf("unexpected normalized FilePath: %q", rec.FilePath)
 	}
 
-	// 2. When flat scan returns an error, automatically falls back to per-directory BFS ListFiles
+	// 2. When flat scan returns an error, fail fast instead of falling back to per-directory BFS ListFiles.
 	drv.flatErr = fmt.Errorf("downfolders temporarily unavailable")
-	sum2, err := mgr.SyncPublished(context.Background())
-	if err != nil {
-		t.Fatalf("SyncPublished fallback to BFS: %v", err)
+	if _, err := mgr.SyncPublished(context.Background()); err == nil {
+		t.Fatalf("expected SyncPublished to return flat scan error without BFS fallback")
 	}
-	if sum2.Scanned != 1 || drv.listCalls == 0 {
-		t.Fatalf("expected BFS fallback to run ListFiles, got sum=%+v listCalls=%d", sum2, drv.listCalls)
+	if drv.listCalls != 0 {
+		t.Fatalf("expected 0 BFS ListFiles calls when flat scan fails, got listCalls=%d", drv.listCalls)
 	}
-	if !store.HexPool.HasEnabledSHA1(store.DB, sha2Hex) {
-		t.Fatalf("expected BFS fallback video to be published")
+	if ok, err := store.HexPool.HasEnabledSHA1(store.DB, sha2Hex); err != nil || ok {
+		t.Fatalf("expected BFS fallback video NOT to be published, ok=%v err=%v", ok, err)
 	}
 }

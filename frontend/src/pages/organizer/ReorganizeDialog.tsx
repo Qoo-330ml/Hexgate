@@ -73,12 +73,16 @@ export default function ReorganizeDialog({ target, onClose, onSubmitted, showMsg
           tmdb_id: Number(manualTMDBID),
         }
         if (manualType === "tv") {
-          const season = targets.length > 1 ? (record.season > 0 ? record.season : inferSeasonFromName(record.original_name) || Number(manualSeason)) : Number(manualSeason)
+          const parsedManualSeason = Number(manualSeason)
+          const fallbackSeason = Number.isFinite(parsedManualSeason) && parsedManualSeason >= 0 ? parsedManualSeason : 1
+          const season = targets.length > 1
+            ? (record.season > 0 ? record.season : (inferSeasonFromName(record.original_name) || fallbackSeason))
+            : fallbackSeason
           const episode = targets.length > 1 ? (record.episode > 0 ? record.episode : inferEpisodeFromName(record.original_name)) : Number(manualEpisode)
           if (episode <= 0) {
             throw new Error(`${record.original_name}: 无法从文件名推断集数，请展开后单集重新整理`)
           }
-          body.season = season > 0 ? season : 1
+          body.season = season >= 0 ? season : 1
           body.episode = episode
         }
         const res = await apiFetch(`/api/organizer/records/${record.id}/reorganize`, {

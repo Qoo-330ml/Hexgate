@@ -116,14 +116,15 @@ export default function StrmTaskPage() {
 
   useEffect(() => {
     if (!loaded) return
-    apiFetch("/api/tasks/strm/check").then(r => r.json()).then(data => {
-      setStrmMissing(data.missing || [])
+    apiFetch("/api/tasks/strm/check").then(r => r.ok ? r.json() : null).then(data => {
+      if (data) setStrmMissing(data.missing || [])
     }).catch(() => undefined)
   }, [loaded])
 
   useEffect(() => {
-    apiFetch("/api/tasks/strm/status").then(r => r.json()).then(data => {
-      setStrmRunning(data.running)
+    apiFetch("/api/tasks/strm/status").then(r => r.ok ? r.json() : null).then(data => {
+      if (!data) return
+      setStrmRunning(Boolean(data.running))
       if (!data.running) {
         setSingleTaskRunning(null)
       }

@@ -204,14 +204,14 @@ func firstManualNonEmpty(values ...string) string {
 }
 
 // resolveManualEpisode 把手动填写的季集号合并进解析结果。
-// 季号留空（0）时，若文件名显式写了 S00，则保留特典季；其余仍回退第 1 季。
+// 季号留空（0）时，若文件名已解析出明确季号（含显式 S00），则保留；否则回退第 1 季。
 func resolveManualEpisode(parsed ParsedName, fileName string, req ManualReorganizeRequest) ParsedName {
 	parsed.Episode = req.Episode
 	if req.Season > 0 {
 		parsed.Season = req.Season
 		return parsed
 	}
-	if parsed.Season == 0 && hasExplicitSeasonMarker(fileName) {
+	if parsed.Season > 0 || (parsed.Season == 0 && hasExplicitSeasonMarker(fileName)) {
 		return parsed
 	}
 	parsed.Season = 1

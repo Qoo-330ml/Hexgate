@@ -391,9 +391,6 @@ func removePersonalGuestCookie(embyUserID string) error {
 		next := cfg.Cookies.GuestCookies[:0]
 		for _, entry := range cfg.Cookies.GuestCookies {
 			ownerID := strings.TrimSpace(entry.OwnerEmbyUserID)
-			if ownerID == "" {
-				ownerID = strings.TrimSpace(entry.EmbyUserID)
-			}
 			if ownerID == embyUserID {
 				continue
 			}
@@ -438,30 +435,12 @@ func normalizeGuestCookieBindings(cfg *gcfg.Config) bool {
 	assigned := make(map[string]bool)
 	for i := range cfg.Cookies.GuestCookies {
 		entry := &cfg.Cookies.GuestCookies[i]
-		originalLegacyID := entry.EmbyUserID
-		originalLegacyName := entry.EmbyUserName
-		originalOwnerID := entry.OwnerEmbyUserID
-		originalOwnerName := entry.OwnerEmbyUserName
-		originalBoundLen := len(entry.BoundEmbyUsers)
-		originalName := entry.Name
-
-		if strings.TrimSpace(entry.OwnerEmbyUserID) == "" && strings.TrimSpace(entry.EmbyUserID) != "" {
-			entry.OwnerEmbyUserID = strings.TrimSpace(entry.EmbyUserID)
-			entry.OwnerEmbyUserName = strings.TrimSpace(entry.EmbyUserName)
-		}
-
-		candidates := make([]gcfg.BoundEmbyUser, 0, len(entry.BoundEmbyUsers)+1)
-		if strings.TrimSpace(entry.EmbyUserID) != "" {
-			candidates = append(candidates, gcfg.BoundEmbyUser{
-				ID:   strings.TrimSpace(entry.EmbyUserID),
-				Name: strings.TrimSpace(entry.EmbyUserName),
-			})
-		}
-		candidates = append(candidates, entry.BoundEmbyUsers...)
+		originalBound := entry.BoundEmbyUsers
+		originalPersonal := entry.PersonalTransferEnabled
 
 		seenInCookie := make(map[string]bool)
-		bound := make([]gcfg.BoundEmbyUser, 0, len(candidates))
-		for _, user := range candidates {
+		bound := make([]gcfg.BoundEmbyUser, 0, len(originalBound))
+		for _, user := range originalBound {
 			id := strings.TrimSpace(user.ID)
 			if id == "" || seenInCookie[id] || assigned[id] {
 				continue
@@ -475,41 +454,21 @@ func normalizeGuestCookieBindings(cfg *gcfg.Config) bool {
 		}
 
 		entry.BoundEmbyUsers = bound
-		if len(bound) > 0 {
-			entry.EmbyUserID = bound[0].ID
-			entry.EmbyUserName = bound[0].Name
-			entry.Name = collapseDuplicatedPersonalGuestName(entry.Name)
-		} else {
-			entry.EmbyUserID = ""
-			entry.EmbyUserName = ""
+		if len(bound) == 0 {
 			entry.PersonalTransferEnabled = false
 		}
-		if originalLegacyID != entry.EmbyUserID || originalLegacyName != entry.EmbyUserName || originalOwnerID != entry.OwnerEmbyUserID || originalOwnerName != entry.OwnerEmbyUserName || originalBoundLen != len(entry.BoundEmbyUsers) || originalName != entry.Name {
+		if originalPersonal != entry.PersonalTransferEnabled || len(originalBound) != len(bound) {
 			changed = true
 			continue
 		}
-		for j := range entry.BoundEmbyUsers {
-			if j >= len(candidates) || entry.BoundEmbyUsers[j].ID != candidates[j].ID || entry.BoundEmbyUsers[j].Name != strings.TrimSpace(candidates[j].Name) {
+		for j := range bound {
+			if bound[j].ID != originalBound[j].ID || bound[j].Name != originalBound[j].Name {
 				changed = true
 				break
 			}
 		}
 	}
 	return changed
-}
-
-func collapseDuplicatedPersonalGuestName(name string) string {
-	name = strings.TrimSpace(name)
-	open := strings.LastIndex(name, "（")
-	if open <= 0 || !strings.HasSuffix(name, "）") {
-		return name
-	}
-	left := strings.TrimSpace(name[:open])
-	right := strings.TrimSpace(strings.TrimSuffix(name[open+len("（"):], "）"))
-	if left != "" && strings.EqualFold(left, right) {
-		return left
-	}
-	return name
 }
 
 func removeBoundEmbyUser(entry *gcfg.CookieEntry, embyUserID string) {
@@ -524,8 +483,4 @@ func removeBoundEmbyUser(entry *gcfg.CookieEntry, embyUserID string) {
 		}
 	}
 	entry.BoundEmbyUsers = next
-	if entry.EmbyUserID == embyUserID {
-		entry.EmbyUserID = ""
-		entry.EmbyUserName = ""
-	}
 }

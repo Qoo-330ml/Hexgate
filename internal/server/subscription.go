@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -511,7 +512,10 @@ func grabWantedNowHandler(c *gin.Context) {
 		CandidateID uint `json:"candidate_id"`
 	}
 	if c.Request.ContentLength > 0 {
-		_ = c.ShouldBindJSON(&req)
+		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+			return
+		}
 	}
 	svc, err := newSubscriptionServiceForRequest()
 	if err != nil {

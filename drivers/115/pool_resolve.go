@@ -582,7 +582,18 @@ func (p *Plugin115) redirectBy115PathUncached(ctx context.Context, path115 strin
 			}
 			if file != nil && file.ID != "" {
 				session, err := p.assignCoPlaySession(ctx, e, path115, clientIP, file)
-				if err == nil && session != nil && session.Slot > 0 && session.PickCode != "" {
+				if err != nil {
+					if ctx.Err() != nil {
+						break
+					}
+					if p.logger != nil {
+						p.logger.Warn("assignCoPlaySession failed, falling back to original file",
+							zap.String("path", path115),
+							zap.String("client_ip", clientIP),
+							zap.String("driver", e.name),
+							zap.Error(err))
+					}
+				} else if session != nil && session.Slot > 0 && session.PickCode != "" {
 					effectivePickCode = session.PickCode
 					effectiveFileName = session.FileName
 				}

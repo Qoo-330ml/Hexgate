@@ -864,11 +864,6 @@ func (r *Redir302) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					return d.Err("missing config file path")
 				}
 				r.ConfigFile = d.Val()
-			case "config_version":
-				if !d.NextArg() {
-					return d.Err("missing config version")
-				}
-				r.ConfigVersion = d.Val()
 			case "cache_ttl":
 				if !d.NextArg() {
 					return d.Err("missing cache expire time")
@@ -880,8 +875,6 @@ func (r *Redir302) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				r.CacheTTL = ttl
 			case "coplay_copy":
 				r.CoPlayCopy = true
-			case "coplay_copy_allowed":
-				_ = d.NextArg()
 			case "coplay_copy_dir":
 				if !d.NextArg() {
 					return d.Err("missing coplay copy dir")

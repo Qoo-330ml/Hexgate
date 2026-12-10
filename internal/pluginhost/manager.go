@@ -209,10 +209,10 @@ func (m *Manager) Configure(opts Options) {
 	}
 }
 
-// NormalizePluginType maps storage aliases (e.g. "alist" -> "openlist") to plugin IDs.
+// NormalizePluginType canonicalizes plugin type identifiers.
 func NormalizePluginType(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "alist", "openlist":
+	case "openlist":
 		return string(vfsplugin.KindOpenList)
 	case "webdav":
 		return string(vfsplugin.KindWebDAV)
@@ -597,7 +597,11 @@ func (m *Manager) TestEphemeralInstance(ctx context.Context, cfg vfsplugin.Insta
 	mval := manifestVal(manifest)
 	if mval.NormalizedCategory() == vfsplugin.CategorySource {
 		if mval.HasCapability(vfsplugin.CapSourceDiagnose) {
-			if diag, dErr := client.DiagnoseSource(ctx, testCfg.ID); dErr == nil && diag != nil {
+			diag, dErr := client.DiagnoseSource(ctx, testCfg.ID)
+			if dErr != nil {
+				return 0, mval, dErr
+			}
+			if diag != nil {
 				if !diag.OK {
 					return 0, mval, fmt.Errorf("%s", diag.Message)
 				}
@@ -607,10 +611,12 @@ func (m *Manager) TestEphemeralInstance(ctx context.Context, cfg vfsplugin.Insta
 		return 0, mval, nil
 	}
 	if mval.NormalizedCategory() == vfsplugin.CategoryDownloader {
-		if status, sErr := client.GetDownloaderStatus(ctx, testCfg.ID); sErr == nil && status != nil {
-			if !status.OK {
-				return 0, mval, fmt.Errorf("%s", status.Message)
-			}
+		status, sErr := client.GetDownloaderStatus(ctx, testCfg.ID)
+		if sErr != nil {
+			return 0, mval, sErr
+		}
+		if status != nil && !status.OK {
+			return 0, mval, fmt.Errorf("%s", status.Message)
 		}
 		return 0, mval, nil
 	}
@@ -619,7 +625,7 @@ func (m *Manager) TestEphemeralInstance(ctx context.Context, cfg vfsplugin.Insta
 	}
 	entries, listErr := client.List(ctx, testCfg.ID, "/")
 	if listErr != nil {
-		return 0, mval, nil
+		return 0, mval, listErr
 	}
 	return len(entries), mval, nil
 }

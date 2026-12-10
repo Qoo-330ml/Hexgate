@@ -1,7 +1,9 @@
 package server
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -32,16 +34,22 @@ func readShareTransferRequest(c *gin.Context) (shareTransferRequest, error) {
 		req.Key = strings.TrimSpace(c.GetHeader("X-Hexgate-Share-Key"))
 	}
 	if req.Key == "" {
-		req.Key = strings.TrimPrefix(strings.TrimSpace(c.GetHeader("Authorization")), "Bearer ")
+		if auth := strings.TrimSpace(c.GetHeader("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
+			req.Key = strings.TrimSpace(auth[7:])
+		}
 	}
 
 	if c.Request.Method == http.MethodPost {
 		if strings.Contains(strings.ToLower(c.GetHeader("Content-Type")), "application/json") {
 			var body shareTransferRequest
-			if err := c.ShouldBindJSON(&body); err == nil {
+			if err := c.ShouldBindJSON(&body); err != nil && !errors.Is(err, io.EOF) {
+				return req, fmt.Errorf("JSON 请求体格式错误: %w", err)
+			} else if err == nil {
 				mergeShareTransferRequest(&req, body)
 			}
-		} else if err := c.Request.ParseForm(); err == nil {
+		} else if err := c.Request.ParseForm(); err != nil {
+			return req, fmt.Errorf("表单请求体解析失败: %w", err)
+		} else {
 			mergeShareTransferRequest(&req, shareTransferRequestFromValues(c.Request.Form.Get))
 		}
 	}

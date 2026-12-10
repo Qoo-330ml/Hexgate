@@ -1,6 +1,7 @@
 package database
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -114,11 +115,17 @@ func (s *Store) GetPickCodeByPath(path string) (string, error) {
 	if err == nil && pickCode != "" {
 		return pickCode, nil
 	}
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", err
+	}
 
 	file, err := s.Files.GetByPath(s.DB, path)
 	if err == nil && file.PickCode != "" {
 		_ = s.PathPickCodes.Set(s.DB, path, file.PickCode)
 		return file.PickCode, nil
+	}
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", err
 	}
 
 	return "", gorm.ErrRecordNotFound
@@ -565,26 +572,44 @@ func (s *Store) RunCleanup() error {
 	days30 := 30
 	days90 := 90
 
-	if n, err := s.SystemLogs.DeleteOlderThan(s.DB, days30); err == nil && s.logger != nil {
-		s.logger.Infof("cleaned %d system logs older than 30 days", n)
+	var errs []error
+	logOrCollect := func(name string, n int64, err error) {
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+			if s.logger != nil {
+				s.logger.Warnf("failed to clean %s: %v", name, err)
+			}
+			return
+		}
+		if s.logger != nil {
+			s.logger.Infof("cleaned %d %s", n, name)
+		}
 	}
-	if n, err := s.TransferLogs.DeleteOlderThan(s.DB, days90); err == nil && s.logger != nil {
-		s.logger.Infof("cleaned %d transfer logs older than 90 days", n)
-	}
-	if n, err := s.UploadRecords.DeleteOlderThan(s.DB, days90); err == nil && s.logger != nil {
-		s.logger.Infof("cleaned %d upload records older than 90 days", n)
-	}
-	if n, err := s.StrmTaskRecords.DeleteOlderThan(s.DB, days90); err == nil && s.logger != nil {
-		s.logger.Infof("cleaned %d strm task records older than 90 days", n)
-	}
-	if n, err := s.ApiRequestLogs.DeleteOlderThan(s.DB, days30); err == nil && s.logger != nil {
-		s.logger.Infof("cleaned %d api request logs older than 30 days", n)
-	}
-	s.DB.Exec("DELETE FROM resource_candidates WHERE created_at < datetime('now', '-30 days')")
-	s.DB.Exec("DELETE FROM subscription_activities WHERE created_at < datetime('now', '-90 days')")
-	s.DB.Exec("DELETE FROM hexpool_transfer_logs WHERE created_at < datetime('now', '-90 days')")
 
-	return nil
+	n, err := s.SystemLogs.DeleteOlderThan(s.DB, days30)
+	logOrCollect("system logs older than 30 days", n, err)
+	n, err = s.TransferLogs.DeleteOlderThan(s.DB, days90)
+	logOrCollect("transfer logs older than 90 days", n, err)
+	n, err = s.UploadRecords.DeleteOlderThan(s.DB, days90)
+	logOrCollect("upload records older than 90 days", n, err)
+	n, err = s.StrmTaskRecords.DeleteOlderThan(s.DB, days90)
+	logOrCollect("strm task records older than 90 days", n, err)
+	n, err = s.ApiRequestLogs.DeleteOlderThan(s.DB, days30)
+	logOrCollect("api request logs older than 30 days", n, err)
+
+	for _, item := range []struct {
+		name string
+		sql  string
+	}{
+		{"resource_candidates", "DELETE FROM resource_candidates WHERE created_at < datetime('now', '-30 days')"},
+		{"subscription_activities", "DELETE FROM subscription_activities WHERE created_at < datetime('now', '-90 days')"},
+		{"hexpool_transfer_logs", "DELETE FROM hexpool_transfer_logs WHERE created_at < datetime('now', '-90 days')"},
+	} {
+		res := s.DB.Exec(item.sql)
+		logOrCollect(item.name, res.RowsAffected, res.Error)
+	}
+
+	return errors.Join(errs...)
 }
 
 func (s *Store) CreatePendingDeletion(item *PendingDeletion) error {

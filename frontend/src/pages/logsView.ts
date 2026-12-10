@@ -42,15 +42,6 @@ export const LOG_SEARCH_WINDOWS = [
   { value: "30", label: "近 30 天" },
 ] as const
 
-export const categoryAliases: Record<string, string> = {
-  auth: "system",
-  config: "system",
-  server: "system",
-  profile: "system",
-  "115open": "115",
-  "emby-monitor": "playback",
-}
-
 export const categoryConfig: Record<string, { label: string; color: string }> = {
   system: { label: "系统", color: "bg-info/12 text-info border-info/20" },
   "115": { label: "115", color: "bg-rose-500/12 text-rose-500 border-rose-500/20" },
@@ -99,7 +90,7 @@ export function normalizeLogLevel(level: string): "info" | "success" | "warn" | 
 
 export function normalizeCategory(cat: string): string {
   const key = (cat || "").trim().toLowerCase()
-  return categoryAliases[key] || key || "other"
+  return key || "other"
 }
 
 export function getCategoryStyle(cat: string): { key: string; label: string; color: string } {

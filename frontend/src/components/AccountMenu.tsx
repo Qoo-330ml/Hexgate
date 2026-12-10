@@ -90,7 +90,10 @@ export default function AccountMenu({ profile, collapsed, onOpenSettings }: Acco
             src={profile.avatar_url}
             alt={displayName}
             className="h-6.5 w-6.5 shrink-0 rounded border border-border object-cover"
-            onError={event => { event.currentTarget.src = "/avater.jpg" }}
+            onError={event => {
+              event.currentTarget.onerror = null
+              event.currentTarget.src = "/avater.jpg"
+            }}
           />
         ) : (
           <span className="flex h-6.5 w-6.5 shrink-0 items-center justify-center rounded border border-border bg-[var(--color-surface-active)] font-mono text-[10px] font-semibold text-foreground">

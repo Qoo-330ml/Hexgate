@@ -224,9 +224,15 @@ func (i *tgInstance) collectChannels(ctx context.Context, query string, allowPro
 			seen[item.ExternalID] = struct{}{}
 			out = append(out, item)
 			if len(out) >= limit {
-				return &vfsplugin.SourceItemsResponse{Items: out, Warnings: warnings}, nil
+				if len(out) == 0 && len(warnings) == len(i.channels) {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "所有 Telegram 频道拉取均失败: %s", strings.Join(warnings, "; "))
+	}
+	return &vfsplugin.SourceItemsResponse{Items: out, Warnings: warnings}, nil
 			}
 		}
+	}
+	if len(out) == 0 && len(warnings) == len(i.channels) {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "所有 Telegram 频道拉取均失败: %s", strings.Join(warnings, "; "))
 	}
 	return &vfsplugin.SourceItemsResponse{Items: out, Warnings: warnings}, nil
 }
@@ -488,10 +494,10 @@ func extractReceiveCode(rawURL, text string) string {
 		if m := pwdLabelRE.FindStringSubmatch(after); len(m) == 2 {
 			return m[1]
 		}
-		// Only fall back to full message when there is a single cloud share URL in the post.
-		if len(plainURLRE.FindAllString(sanitized, 2)) > 1 {
-			return ""
-		}
+	}
+	// Only fall back to full message when there is at most one URL in the post.
+	if len(plainURLRE.FindAllString(sanitized, 2)) > 1 {
+		return ""
 	}
 	if m := pwdLabelRE.FindStringSubmatch(sanitized); len(m) == 2 {
 		return m[1]

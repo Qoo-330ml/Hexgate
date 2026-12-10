@@ -86,90 +86,18 @@ func resolveManagedCloudDriver(requestedName string) (*managedCloudDriver, error
 }
 
 func resolveManagedCloudDriverWithConfig(cfg *gcfg.Config, requestedName string) (*managedCloudDriver, error) {
-	if cfg == nil {
-		return nil, fmt.Errorf("配置不能为空")
+	res, err := dualdriver.ResolveConfiguredDriver(cfg, requestedName, dualdriver.ResolveOptions{
+		AllowDefault: true,
+	})
+	if err != nil {
+		return nil, err
 	}
-	name := strings.TrimSpace(requestedName)
-
-	buildStorage := func(s gcfg.StorageEntry) (*managedCloudDriver, error) {
-		dd, err := dualdriver.NewStorageDualDriver(s)
-		if err != nil {
-			return nil, fmt.Errorf("初始化存储驱动失败 [%s]: %w", s.Name, err)
-		}
-		if err := dd.LoginCheck(); err != nil {
-			return nil, fmt.Errorf("网盘连接检查失败 [%s]: %w", s.Name, err)
-		}
-		return &managedCloudDriver{
-			Driver:   dd,
-			CacheKey: "storage:" + strings.TrimSpace(s.Name),
-			Name:     strings.TrimSpace(s.Name),
-			Type:     string(dd.Kind()),
-		}, nil
-	}
-
-	build115 := func(acc *managed115Account) (*managedCloudDriver, error) {
-		dd, err := dualdriver.NewCookie115DualDriver(acc.Name, acc.Entry.Cookie, cfg.Cookies.QPS, "")
-		if err != nil {
-			return nil, err
-		}
-		if err := dd.LoginCheck(); err != nil {
-			return nil, fmt.Errorf("115 登录失败: %w", err)
-		}
-		return &managedCloudDriver{
-			Driver:   dd,
-			CacheKey: acc.ID,
-			Name:     acc.Name,
-			Type:     string(vfs.Kind115),
-		}, nil
-	}
-
-	if strings.HasPrefix(name, "storage:") || strings.HasPrefix(name, "plugin:") {
-		rawName := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(name, "storage:"), "plugin:"))
-		if inst := cfg.FindPluginInstance(rawName); inst != nil && !strings.EqualFold(gcfg.NormalizePluginStorageType(inst.Type), string(vfs.Kind115)) {
-			dd, err := dualdriver.NewPluginInstanceDualDriver(*inst)
-			if err != nil {
-				return nil, fmt.Errorf("初始化存储驱动失败 [%s]: %w", inst.Name, err)
-			}
-			if err := dd.LoginCheck(); err != nil {
-				return nil, fmt.Errorf("网盘连接检查失败 [%s]: %w", inst.Name, err)
-			}
-			return &managedCloudDriver{
-				Driver:   dd,
-				CacheKey: "storage:" + strings.TrimSpace(inst.Name),
-				Name:     strings.TrimSpace(inst.Name),
-				Type:     string(dd.Kind()),
-			}, nil
-		}
-		if s := cfg.FindStorageByName(rawName); s != nil && strings.EqualFold(strings.TrimSpace(s.Name), rawName) {
-			return buildStorage(*s)
-		}
-		return nil, fmt.Errorf("指定的网盘存储不可用: %s", rawName)
-	}
-
-	if strings.HasPrefix(name, "cookie:") {
-		if acc := findManaged115Account(cfg, name); acc != nil {
-			return build115(acc)
-		}
-		return nil, fmt.Errorf("没有可用的 115 Cookie 账号: %s", name)
-	}
-
-	if name != "" {
-		if s := cfg.FindStorageByName(name); s != nil && strings.EqualFold(strings.TrimSpace(s.Name), name) {
-			return buildStorage(*s)
-		}
-		if acc := findManaged115Account(cfg, name); acc != nil {
-			return build115(acc)
-		}
-		return nil, fmt.Errorf("指定的云端存储不可用: %s", name)
-	}
-
-	if acc := findManaged115Account(cfg, ""); acc != nil {
-		return build115(acc)
-	}
-	if s := cfg.FindStorageByName(""); s != nil {
-		return buildStorage(*s)
-	}
-	return nil, fmt.Errorf("没有可用的 115 Cookie 账号或 WebDAV/OpenList 网盘存储")
+	return &managedCloudDriver{
+		Driver:   res.Driver,
+		CacheKey: res.CacheKey,
+		Name:     res.Name,
+		Type:     string(res.Driver.Kind()),
+	}, nil
 }
 
 func getManagedFileByPathFresh(ctx context.Context, dd *dualdriver.DualDriver, path string) (*vfs.File, error) {
@@ -628,7 +556,11 @@ func copyCloudToCloud(ctx context.Context, source, target *managedCloudDriver, r
 			if err != nil {
 				return err
 			}
-			if res, ok, err := target.Driver.TryRapidUpload(ctx, targetDir.ID, tmpPath); err == nil && ok {
+			res, ok, err := target.Driver.TryRapidUpload(ctx, targetDir.ID, tmpPath)
+			if err != nil {
+				return err
+			}
+			if ok {
 				result.Uploaded++
 				if res != nil && res.IsRapid {
 					result.Rapid++

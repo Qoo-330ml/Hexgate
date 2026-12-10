@@ -880,15 +880,13 @@ func TestLogSearchWindowUsesSingleCutoffAcrossQueries(t *testing.T) {
 	}
 }
 
-func TestGetLogsCategoryFilterExpandsCanonicalAliasesInSQL(t *testing.T) {
+func TestGetLogsCategoryFilterMatchesCanonicalCategoriesInSQL(t *testing.T) {
 	db := setupLogsTestDB(t)
 	seedLogs(t, db,
 		database.SystemLog{Category: "115", Level: "warn", Message: "cookie issue"},
-		database.SystemLog{Category: "115open", Level: "success", Message: "open oauth ok"},
-		database.SystemLog{Category: "server", Level: "info", Message: "server booted"},
-		database.SystemLog{Category: "auth", Level: "warn", Message: "login failed"},
-		database.SystemLog{Category: "profile", Level: "success", Message: "profile saved"},
-		database.SystemLog{Category: "emby-monitor", Level: "info", Message: "session start"},
+		database.SystemLog{Category: "115", Level: "success", Message: "open oauth ok"},
+		database.SystemLog{Category: "system", Level: "info", Message: "server booted"},
+		database.SystemLog{Category: "system", Level: "warn", Message: "login failed"},
 		database.SystemLog{Category: "playback", Level: "info", Message: "preheat"},
 		database.SystemLog{Category: "strm", Level: "info", Message: "strm ok"},
 	)
@@ -898,14 +896,9 @@ func TestGetLogsCategoryFilterExpandsCanonicalAliasesInSQL(t *testing.T) {
 		t.Fatalf("category=115 got total=%d len=%d, want 2/2 (%+v)", resp115.Total, len(resp115.Entries), resp115.Entries)
 	}
 
-	respSys := performGetLogs(t, "category=system")
-	if respSys.Total != 3 || len(respSys.Entries) != 3 {
-		t.Fatalf("category=system got total=%d len=%d, want 3/3 (%+v)", respSys.Total, len(respSys.Entries), respSys.Entries)
-	}
-
-	respPlay := performGetLogs(t, "category=playback")
-	if respPlay.Total != 2 || len(respPlay.Entries) != 2 {
-		t.Fatalf("category=playback got total=%d len=%d, want 2/2 (%+v)", respPlay.Total, len(respPlay.Entries), respPlay.Entries)
+	respMulti := performGetLogs(t, "category=system,playback")
+	if respMulti.Total != 3 || len(respMulti.Entries) != 3 {
+		t.Fatalf("category=system,playback got total=%d len=%d, want 3/3 (%+v)", respMulti.Total, len(respMulti.Entries), respMulti.Entries)
 	}
 }
 
@@ -932,12 +925,11 @@ func TestGetLogsMultiLevelAndGlobalLevelCounts(t *testing.T) {
 	}
 }
 
-func TestGetLogCategoriesNormalizesAliases(t *testing.T) {
+func TestGetLogCategoriesExcludesPlaybackRouteAndSorts(t *testing.T) {
 	db := setupLogsTestDB(t)
 	seedLogs(t, db,
-		database.SystemLog{Category: "server", Message: "a"},
-		database.SystemLog{Category: "auth", Message: "b"},
-		database.SystemLog{Category: "115open", Message: "c"},
+		database.SystemLog{Category: "system", Message: "a"},
+		database.SystemLog{Category: "115", Message: "c"},
 		database.SystemLog{Category: "playback_route", Message: "noise"},
 		database.SystemLog{Category: "organizer", Message: "d"},
 	)

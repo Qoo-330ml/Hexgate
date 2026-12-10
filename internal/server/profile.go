@@ -60,11 +60,11 @@ func putProfile(c *gin.Context) {
 	if strings.HasPrefix(req.Data.AvatarURL, "data:image/") {
 		avatarPath, err := saveAvatarFromDataURL(req.Data.AvatarURL)
 		if err != nil {
-			store.LogSystem("warn", "profile", "头像保存失败: "+err.Error())
-			req.Data.AvatarURL = "/avater.jpg"
-		} else {
-			req.Data.AvatarURL = avatarPath
+			store.LogSystem("warn", "system", "头像保存失败: "+err.Error())
+			c.JSON(http.StatusBadRequest, gin.H{"error": "头像保存失败: " + err.Error()})
+			return
 		}
+		req.Data.AvatarURL = avatarPath
 	}
 	profile := sanitizeProfile(req.Data)
 	if profile.Email != "" {
@@ -92,7 +92,7 @@ func putProfile(c *gin.Context) {
 		return
 	}
 
-	store.LogSystem("success", "profile", "个人信息已保存")
+	store.LogSystem("success", "system", "个人信息已保存")
 	c.JSON(http.StatusOK, gin.H{
 		"message":            "个人信息已保存",
 		"data":               profile,
@@ -106,9 +106,6 @@ func sanitizeProfile(profile gcfg.ProfileConfig) gcfg.ProfileConfig {
 	profile.Email = limitString(strings.TrimSpace(profile.Email), 254)
 	profile.AvatarURL = limitString(strings.TrimSpace(profile.AvatarURL), 2048)
 	profile.Theme = strings.TrimSpace(profile.Theme)
-	if profile.AvatarURL == "" {
-		profile.AvatarURL = "/avater.jpg"
-	}
 	if profile.Theme != "light" && profile.Theme != "dark" && profile.Theme != "system" {
 		profile.Theme = "dark"
 	}

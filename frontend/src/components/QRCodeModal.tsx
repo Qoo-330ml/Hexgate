@@ -122,6 +122,9 @@ export default function QRCodeModal({ open, onClose, onCookieReady }: QRCodeModa
         }
       } catch (e: unknown) {
         if (e instanceof DOMException && e.name === "AbortError") return
+        setStatus("error")
+        setErrorMsg(e instanceof Error ? e.message : "轮询扫码状态失败")
+        return
       }
 
       await new Promise(r => setTimeout(r, 2000))

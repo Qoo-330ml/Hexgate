@@ -1501,13 +1501,15 @@ func chatCopySingleBatch(ctx context.Context, source, target *p115.Driver115, fi
 		return err
 	}
 	snapIDs := sendResult.SnapIDs
-	if historySnapIDs, historyErr := target.ChatFileSnapIDs(ctx, sourceID, sendResult.MID); len(historySnapIDs) > 0 {
-		snapIDs = historySnapIDs
-	} else if len(snapIDs) == 0 {
+	if len(snapIDs) == 0 {
+		historySnapIDs, historyErr := target.ChatFileSnapIDs(ctx, sourceID, sendResult.MID)
 		if historyErr != nil {
 			return historyErr
 		}
-		return fmt.Errorf("聊天消息缺少 snap_ids")
+		if len(historySnapIDs) == 0 {
+			return fmt.Errorf("聊天消息缺少 snap_ids")
+		}
+		snapIDs = historySnapIDs
 	}
 	return target.ReceiveChatFiles(ctx, sourceID, sendResult.MID, snapIDs, targetDirID)
 }

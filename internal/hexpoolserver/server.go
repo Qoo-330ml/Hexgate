@@ -1150,7 +1150,12 @@ func (s *Server) handleAdminCreateInvite(c *gin.Context) {
 		MaxUses  int    `json:"max_uses"`
 		TTLHours int    `json:"ttl_hours"`
 	}
-	_ = c.ShouldBindJSON(&req)
+	if c.Request.Body != nil && c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid json body"})
+			return
+		}
+	}
 	if req.MaxUses <= 0 {
 		req.MaxUses = 1
 	}

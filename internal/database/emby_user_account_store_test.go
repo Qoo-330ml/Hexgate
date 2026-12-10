@@ -92,7 +92,7 @@ func TestUpsertLoginAssignsAndPreservesDiceBearAvatar(t *testing.T) {
 		t.Fatalf("custom AvatarURL was overwritten: %q", account.AvatarURL)
 	}
 
-	if err := store.SaveProfile(db, "user-1", "Alice", "", "/avater.jpg", "", ""); err != nil {
+	if err := store.SaveProfile(db, "user-1", "Alice", "", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	account, err = store.UpsertLogin(db, "user-1", "Alice")
@@ -100,17 +100,7 @@ func TestUpsertLoginAssignsAndPreservesDiceBearAvatar(t *testing.T) {
 		t.Fatal(err)
 	}
 	if account.AvatarURL != wantAvatar {
-		t.Fatalf("legacy AvatarURL = %q, want %q", account.AvatarURL, wantAvatar)
-	}
-	if err := db.Model(&EmbyUserAccount{}).Where("emby_user_id = ?", "user-1").Update("avatar_url", LegacyDefaultAvatarURL("user-1")).Error; err != nil {
-		t.Fatal(err)
-	}
-	account, err = store.UpsertLogin(db, "user-1", "Alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if account.AvatarURL != wantAvatar {
-		t.Fatalf("legacy DiceBear AvatarURL = %q, want %q", account.AvatarURL, wantAvatar)
+		t.Fatalf("empty AvatarURL = %q, want %q", account.AvatarURL, wantAvatar)
 	}
 }
 

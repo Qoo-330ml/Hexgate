@@ -88,11 +88,6 @@ func (s *Service) defaultStorageID() string {
 			return inst.ID
 		}
 	}
-	for _, st := range cfg.Storages {
-		if st.Enabled && strings.TrimSpace(st.Name) != "" {
-			return st.Name
-		}
-	}
 	for _, mc := range cfg.Cookies.MainCookies {
 		if mc.Enabled && strings.TrimSpace(mc.Name) != "" {
 			return mc.Name
@@ -780,7 +775,7 @@ func (s *Service) IngestAndEvaluateCandidate(cand matcher.CandidateInput) (*data
 		seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, media.ID)
 		identity := mediaIdentityFromDB(media, seasons)
 		idMatch := matcher.MatchIdentity(identity, cand, parsed)
-		if !idMatch.Matched {
+		if !idMatch.Matched || idMatch.IDConflict {
 			continue
 		}
 
@@ -1160,13 +1155,25 @@ func decodeSmartMemory(row *database.SmartSubscriptionMemory) *SmartMemoryView {
 	return view
 }
 
-func decodeRuleSet(row database.SubscriptionRuleSet) RuleSetView {
+func decodeRuleSetStrict(row database.SubscriptionRuleSet) (RuleSetView, error) {
 	var scope matcher.RuleScope
 	var spec matcher.RuleSetSpec
 	var ladder []string
-	_ = json.Unmarshal([]byte(row.MatchRulesJSON), &scope)
-	_ = json.Unmarshal([]byte(row.SpecJSON), &spec)
-	_ = json.Unmarshal([]byte(row.UpgradeLadderJSON), &ladder)
+	if s := strings.TrimSpace(row.MatchRulesJSON); s != "" && s != "{}" {
+		if err := json.Unmarshal([]byte(s), &scope); err != nil {
+			return RuleSetView{}, fmt.Errorf("match_rules_json: %w", err)
+		}
+	}
+	if s := strings.TrimSpace(row.SpecJSON); s != "" && s != "{}" {
+		if err := json.Unmarshal([]byte(s), &spec); err != nil {
+			return RuleSetView{}, fmt.Errorf("spec_json: %w", err)
+		}
+	}
+	if s := strings.TrimSpace(row.UpgradeLadderJSON); s != "" && s != "[]" {
+		if err := json.Unmarshal([]byte(s), &ladder); err != nil {
+			return RuleSetView{}, fmt.Errorf("upgrade_ladder_json: %w", err)
+		}
+	}
 	if len(ladder) == 0 {
 		ladder = []string{"resolution", "source"}
 	}
@@ -1179,6 +1186,22 @@ func decodeRuleSet(row database.SubscriptionRuleSet) RuleSetView {
 		Spec:           spec,
 		UpgradeEnabled: row.UpgradeEnabled,
 		UpgradeLadder:  ladder,
+		UpdatedAt:      row.UpdatedAt,
+	}, nil
+}
+
+func decodeRuleSet(row database.SubscriptionRuleSet) RuleSetView {
+	view, err := decodeRuleSetStrict(row)
+	if err == nil {
+		return view
+	}
+	return RuleSetView{
+		ID:             row.ID,
+		Name:           row.Name,
+		IsDefault:      row.IsDefault,
+		Priority:       row.Priority,
+		UpgradeEnabled: row.UpgradeEnabled,
+		UpgradeLadder:  []string{"resolution", "source"},
 		UpdatedAt:      row.UpdatedAt,
 	}
 }

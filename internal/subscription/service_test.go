@@ -53,7 +53,9 @@ func newTestService(t *testing.T, meta MetadataProvider) (*Service, *database.St
 	}
 	cfg := &gcfg.Config{
 		Organizer: gcfg.OrganizerConfig{TMDBAPIKey: "test-key"},
-		Storages:  []gcfg.StorageEntry{{Name: "openlist-main", Type: "openlist", Enabled: true}},
+		Plugins: gcfg.PluginsConfig{
+			Instances: []gcfg.PluginInstance{{Name: "openlist-main", Type: "openlist", Enabled: true, BaseURL: "http://127.0.0.1:5244"}},
+		},
 	}
 	svc := NewService(store, meta, func() *gcfg.Config { return cfg })
 	svc.SetNowFunc(func() time.Time { return time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC) })

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -598,7 +599,8 @@ func (p *Plugin115) ResolvePoolStream(ctx context.Context, req vfsplugin.StreamR
 				adapterSource = pickCodeRefPrefix + pickCode
 				filename = ""
 			}
-			if res, err := p.getRedirectUrlByInstantTransfer(ctx, selected.name, targetGuests, adapterSource, filename, userAgent, req.ForceRefresh); err == nil && res != nil && res.targetURL != "" {
+			res, itErr := p.getRedirectUrlByInstantTransfer(ctx, selected.name, targetGuests, adapterSource, filename, userAgent, req.ForceRefresh)
+			if itErr == nil && res != nil && res.targetURL != "" {
 				return &vfsplugin.StreamResolution{
 					URL:               res.targetURL,
 					FileName:          res.fileName,
@@ -611,6 +613,9 @@ func (p *Plugin115) ResolvePoolStream(ctx context.Context, req vfsplugin.StreamR
 					Trace:             res.trace,
 					DisabledInstances: p.drainDisabledInstances(),
 				}, nil
+			}
+			if itErr != nil {
+				log.Printf("[115-pool] instant transfer failed (source=%s main=%s), falling back to main pool: %v", adapterSource, selected.name, itErr)
 			}
 		}
 	}

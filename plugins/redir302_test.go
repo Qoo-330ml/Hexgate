@@ -1138,11 +1138,14 @@ func TestStandardSTRMPickCodeRedirectCacheUsesUserAgent(t *testing.T) {
 	if err := r.ServeHTTP(rec, req, next); err != nil {
 		t.Fatal(err)
 	}
-	if !nextCalled {
-		t.Fatal("expected different user agent to miss cached STRM pickcode")
+	if nextCalled {
+		t.Fatal("expected /strm/api/302 miss not to proxy to Emby")
 	}
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("expected passthrough status, got %d", rec.Code)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on unresolved STRM pickcode, got %d", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != "" {
+		t.Fatalf("expected different user agent to miss cached STRM pickcode, got redirect %q", got)
 	}
 }
 

@@ -38,7 +38,7 @@ func TestGenerateForPathWithOpenListStorageEmitsStorageSTRM(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	dd, err := dualdriver.NewStorageDualDriver(gcfg.StorageEntry{
+	dd, err := dualdriver.NewPluginInstanceDualDriver(gcfg.PluginInstance{
 		Name:    "quark-openlist",
 		Type:    "openlist",
 		Enabled: true,
@@ -46,7 +46,7 @@ func TestGenerateForPathWithOpenListStorageEmitsStorageSTRM(t *testing.T) {
 		Token:   "tok",
 	})
 	if err != nil {
-		t.Fatalf("NewStorageDualDriver failed: %v", err)
+		t.Fatalf("NewPluginInstanceDualDriver failed: %v", err)
 	}
 
 	outDir := t.TempDir()

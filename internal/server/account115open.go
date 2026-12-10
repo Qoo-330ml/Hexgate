@@ -40,9 +40,11 @@ func lockOpen115Account(key string) func() {
 	return mu.Unlock
 }
 
-func issueOpen115OAuthState() string {
+func issueOpen115OAuthState() (string, error) {
 	buf := make([]byte, 16)
-	_, _ = rand.Read(buf)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("生成 OAuth state 失败: %w", err)
+	}
 	state := hex.EncodeToString(buf)
 	now := time.Now()
 	open115OAuthStateMu.Lock()
@@ -53,7 +55,7 @@ func issueOpen115OAuthState() string {
 	}
 	open115OAuthStates[state] = now.Add(15 * time.Minute)
 	open115OAuthStateMu.Unlock()
-	return state
+	return state, nil
 }
 
 func consumeOpen115OAuthState(state string) bool {
@@ -225,7 +227,7 @@ func open115QRCodeResult(c *gin.Context) {
 		"client_id":     clientID,
 	})
 	if err != nil {
-		store.LogSystem("error", "115open", fmt.Sprintf("115 开放平台扫码登录失败: %v", err))
+		store.LogSystem("error", "115", fmt.Sprintf("115 开放平台扫码登录失败: %v", err))
 		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
 		return
 	}
@@ -236,7 +238,7 @@ func open115QRCodeResult(c *gin.Context) {
 		return
 	}
 
-	store.LogSystem("success", "115open", "115 开放平台扫码登录成功")
+	store.LogSystem("success", "115", "115 开放平台扫码登录成功")
 	c.JSON(http.StatusOK, gin.H{
 		"state": true,
 		"data": gin.H{
@@ -293,7 +295,7 @@ func open115AccountInfo(c *gin.Context) {
 	})
 	if err != nil {
 		errMsg := err.Error()
-		store.LogSystem("warn", "115open", fmt.Sprintf("获取 115 开放平台账号信息失败: %v", err))
+		store.LogSystem("warn", "115", fmt.Sprintf("获取 115 开放平台账号信息失败: %v", err))
 		if strings.Contains(errMsg, "refresh token failed") || strings.Contains(errMsg, "refresh_token is empty") {
 			c.JSON(http.StatusOK, gin.H{"error": "refresh_token 已过期或无效，请扫码重新登录"})
 		} else if strings.Contains(errMsg, "get user info failed after refresh") {
@@ -314,7 +316,7 @@ func open115AccountInfo(c *gin.Context) {
 		save115OpenTokenToConfigWithExpiry(configPath, req.AccountName, at, rt, expIn, time.Now().Unix())
 	}
 
-	store.LogSystem("success", "115open", fmt.Sprintf("获取 115 开放平台账号信息成功: %v", resp.Data["user_name"]))
+	store.LogSystem("success", "115", fmt.Sprintf("获取 115 开放平台账号信息成功: %v", resp.Data["user_name"]))
 	c.JSON(http.StatusOK, resp.Data)
 }
 
@@ -340,7 +342,11 @@ func open115AuthorizeURL(c *gin.Context) {
 		redirectURI = fmt.Sprintf("%s://%s/api/115/open/callback", scheme, c.Request.Host)
 	}
 
-	state := issueOpen115OAuthState()
+	state, err := issueOpen115OAuthState()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"state": false, "error": err.Error()})
+		return
+	}
 	client, err := pluginhost.Default().EnsureClient(c.Request.Context(), "115")
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
@@ -420,7 +426,7 @@ func open115Callback(c *gin.Context) {
 		"redirect_uri":  redirectURI,
 	})
 	if err != nil {
-		store.LogSystem("error", "115open", fmt.Sprintf("115 开放平台 OAuth 授权码换 Token 失败: %v", err))
+		store.LogSystem("error", "115", fmt.Sprintf("115 开放平台 OAuth 授权码换 Token 失败: %v", err))
 		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(renderOAuthResultPage("授权失败", fmt.Sprintf("获取 Token 失败: %v", err), "", "")))
 		return
 	}
@@ -428,7 +434,7 @@ func open115Callback(c *gin.Context) {
 	accessToken, _ := resp.Data["access_token"].(string)
 	refreshToken, _ := resp.Data["refresh_token"].(string)
 
-	store.LogSystem("success", "115open", "115 开放平台 OAuth 网页授权登录成功")
+	store.LogSystem("success", "115", "115 开放平台 OAuth 网页授权登录成功")
 
 	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(renderOAuthResultPage(
 		"授权成功",

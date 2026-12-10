@@ -317,19 +317,27 @@ func (s *Service) lookupSharedLibrary(ctx context.Context, ip string) (Info, err
 	}, nil
 }
 
-func (s *Service) lookupHiofd(_ context.Context, ip string) (Info, error) {
+func (s *Service) lookupHiofd(ctx context.Context, ip string) (Info, error) {
+	if err := ctx.Err(); err != nil {
+		return Info{}, err
+	}
 	timeout := s.cfg.TimeoutSeconds
 	if timeout <= 0 {
 		timeout = 10
 	}
-	result, err := s.hiofd.Lookup(ip, iphiofd.WithTimeout(timeout), iphiofd.WithRetries(3), iphiofd.WithRetryDelay(time.Second))
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := int(time.Until(deadline).Seconds()); remaining > 0 && remaining < timeout {
+			timeout = remaining
+		}
+	}
+	result, err := s.hiofd.Lookup(ip, iphiofd.WithTimeout(timeout), iphiofd.WithRetries(2), iphiofd.WithRetryDelay(time.Second))
 	if err != nil {
 		return Info{}, err
 	}
 	lat := parseOptionalFloat(result.Latitude)
 	lon := parseOptionalFloat(result.Longitude)
 	return Info{
-		Provider:  "自建库",
+		Provider:  "hiofd",
 		IP:        firstNonEmpty(result.ResultIP, result.QueryIP, ip),
 		Location:  result.Location,
 		District:  result.District,

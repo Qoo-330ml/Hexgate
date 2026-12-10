@@ -287,8 +287,8 @@ func (m *Manager) scan115PathRecursive(
 		return true, nil
 	}
 
-	// Prefer low-request flat scanning (115 show_dir=0 + downfolders path map);
-	// automatically fall back to per-directory BFS ListFiles if unsupported or failed.
+	// Prefer low-request flat scanning (115 show_dir=0 + downfolders path map).
+	// Do not fall back to per-directory BFS when flat scanning fails, as that amplifies API/rate-limit pressure.
 	if flatScanner, ok := drv.(FlatDirScanner); ok {
 		remaining := maxScanVideoFiles - summary.Scanned
 		flatFiles, flatTruncated, flatErr := flatScanner.ListFlatFilesWithPaths(
@@ -298,27 +298,22 @@ func (m *Manager) scan115PathRecursive(
 			remaining,
 			shareableVideoExtensions,
 		)
-		if flatErr == nil {
-			truncated := flatTruncated
-			for _, child := range flatFiles {
-				if summary.Scanned >= maxScanVideoFiles {
-					truncated = true
-					break
-				}
-				fullPath := normalizeDirPath(child.Path)
-				if fullPath == "" || fullPath == "/" {
-					fullPath = path.Join(cleanPath, child.Name)
-				}
-				upsertFile(child, fullPath)
+		if flatErr != nil {
+			return false, fmt.Errorf("扁平扫描目录 %s 失败: %w", cleanPath, flatErr)
+		}
+		truncated := flatTruncated
+		for _, child := range flatFiles {
+			if summary.Scanned >= maxScanVideoFiles {
+				truncated = true
+				break
 			}
-			return truncated, nil
+			fullPath := normalizeDirPath(child.Path)
+			if fullPath == "" || fullPath == "/" {
+				fullPath = path.Join(cleanPath, child.Name)
+			}
+			upsertFile(child, fullPath)
 		}
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		if m.logger != nil {
-			m.logger.Warnf("[HexPool] 扁平扫描目录 %s 失败，自动回退逐目录列举: %v", cleanPath, flatErr)
-		}
+		return truncated, nil
 	}
 
 	visited := map[string]struct{}{rootCID: {}}

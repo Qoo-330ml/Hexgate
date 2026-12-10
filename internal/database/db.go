@@ -13,7 +13,6 @@ import (
 	"gorm.io/gorm/logger"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database/migration"
-	"github.com/Qoo-330ml/Hexgate/internal/database/migrations"
 )
 
 var (
@@ -44,6 +43,18 @@ func Init(cfg Config) (*gorm.DB, error) {
 	return globalDB, globalErr
 }
 
+func baselineMigrations() []migration.Migration {
+	return []migration.Migration{
+		{
+			Version: 1,
+			Name:    "baseline_schema",
+			Up: func(db *gorm.DB) error {
+				return ensureBaselineSchema(db)
+			},
+		},
+	}
+}
+
 func RunMigrations(db *gorm.DB, log *zap.SugaredLogger) error {
 	// 启动时先把实际的 SQLite 运行参数打进日志：DSN 参数可能被驱动静默忽略
 	// （纯 Go 驱动只认 _pragma=），出现「以为开了 WAL 其实没开」时可以第一时间发现。
@@ -51,7 +62,7 @@ func RunMigrations(db *gorm.DB, log *zap.SugaredLogger) error {
 	logSQLiteRuntimeInfo(db, log)
 
 	m := migration.NewMigrator(db, log)
-	m.Register(migrations.All()...)
+	m.Register(baselineMigrations()...)
 	if err := m.Run(); err != nil {
 		return err
 	}
@@ -66,13 +77,13 @@ func RunMigrations(db *gorm.DB, log *zap.SugaredLogger) error {
 
 func MigratorStatus(db *gorm.DB, log *zap.SugaredLogger) ([]migration.MigrationStatus, error) {
 	m := migration.NewMigrator(db, log)
-	m.Register(migrations.All()...)
+	m.Register(baselineMigrations()...)
 	return m.Status()
 }
 
 func MigratorRollback(db *gorm.DB, log *zap.SugaredLogger, steps int) error {
 	m := migration.NewMigrator(db, log)
-	m.Register(migrations.All()...)
+	m.Register(baselineMigrations()...)
 	return m.Rollback(steps)
 }
 

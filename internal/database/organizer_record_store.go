@@ -1,6 +1,10 @@
 package database
 
-import "gorm.io/gorm"
+import (
+	"errors"
+
+	"gorm.io/gorm"
+)
 
 type OrganizerRecordStore struct{}
 
@@ -18,7 +22,7 @@ func (s *OrganizerRecordStore) Create(db *gorm.DB, r *OrganizerRecord) error {
 		return err
 	}
 	if r.ID > 0 && (r.IdentityConfidence != "" || r.ReviewReason != "") {
-		_ = s.UpsertMeta(db, r.ID, r.IdentityConfidence, r.ReviewReason)
+		return s.UpsertMeta(db, r.ID, r.IdentityConfidence, r.ReviewReason)
 	}
 	return nil
 }
@@ -28,11 +32,15 @@ func (s *OrganizerRecordStore) UpsertMeta(db *gorm.DB, recordID uint, confidence
 		return nil
 	}
 	var existing OrganizerRecordMeta
-	if err := db.Where("record_id = ?", recordID).First(&existing).Error; err == nil {
+	err := db.Where("record_id = ?", recordID).First(&existing).Error
+	if err == nil {
 		return db.Model(&existing).Updates(map[string]any{
 			"identity_confidence": confidence,
 			"review_reason":       reviewReason,
 		}).Error
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
 	}
 	return db.Create(&OrganizerRecordMeta{
 		RecordID:           recordID,
@@ -46,12 +54,13 @@ func (s *OrganizerRecordStore) Get(db *gorm.DB, id uint) (*OrganizerRecord, erro
 	if err := db.First(&r, id).Error; err != nil {
 		return nil, err
 	}
-	s.hydrateMeta(db, []OrganizerRecord{r})
 	if db.Migrator().HasTable(&OrganizerRecordMeta{}) {
 		var meta OrganizerRecordMeta
 		if err := db.Where("record_id = ?", r.ID).First(&meta).Error; err == nil {
 			r.IdentityConfidence = meta.IdentityConfidence
 			r.ReviewReason = meta.ReviewReason
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
 		}
 	}
 	return &r, nil

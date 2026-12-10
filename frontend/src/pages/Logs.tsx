@@ -251,6 +251,7 @@ export default function LogsPage() {
   const fetchDebug115Status = useCallback(async () => {
     try {
       const res = await apiFetch("/api/debug/115")
+      if (!res.ok) return
       const data = await res.json()
       setDebug115Enabled(Boolean(data.enabled))
     } catch {
@@ -261,11 +262,15 @@ export default function LogsPage() {
   const toggleDebug115 = useCallback(async () => {
     const next = !debug115Enabled
     try {
-      await apiFetch("/api/debug/115", {
+      const res = await apiFetch("/api/debug/115", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled: next }),
       })
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        throw new Error(data.error || `HTTP ${res.status}`)
+      }
       setDebug115Enabled(next)
       toast({ text: next ? "已开启 115 Debug 详细日志" : "已关闭 115 Debug 日志", variant: "info" })
     } catch {
@@ -276,6 +281,7 @@ export default function LogsPage() {
   const fetchCategories = useCallback(async () => {
     try {
       const res = await apiFetch("/api/logs/categories")
+      if (!res.ok) return
       const data = await res.json()
       setCategories(data.categories || [])
     } catch {
@@ -591,7 +597,11 @@ export default function LogsPage() {
   const handleClearConfirm = async () => {
     setClearing(true)
     try {
-      await apiFetch("/api/logs/clear", { method: "POST" })
+      const res = await apiFetch("/api/logs/clear", { method: "POST" })
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        throw new Error(data.error || `HTTP ${res.status}`)
+      }
       setEntries([])
       setPendingEntries([])
       setTotal(0)

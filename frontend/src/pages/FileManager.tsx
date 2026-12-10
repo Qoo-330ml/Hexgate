@@ -188,15 +188,7 @@ export default function FileManagerPage() {
     }
   }, [])
 
-  const cloudStorages = useMemo<CloudStorageRoot[]>(() => {
-    if (roots.cloud_storages && roots.cloud_storages.length > 0) return roots.cloud_storages
-    return (roots.accounts_115 || []).map(acc => ({
-      id: acc.id,
-      name: acc.name,
-      role: acc.role,
-      type: "115",
-    }))
-  }, [roots])
+  const cloudStorages = useMemo<CloudStorageRoot[]>(() => roots.cloud_storages || [], [roots.cloud_storages])
 
   const activeCloudStorage = useMemo(
     () => cloudStorages.find(item => item.id === driverName),
@@ -333,7 +325,11 @@ export default function FileManagerPage() {
   const transfer = (operation: "move" | "copy") => {
     if (selectedFiles.length === 0) return
     if (source === "cloud" && operation === "copy") {
-      const storageType: StorageKind = activeCloudStorage?.type || "115"
+      if (!activeCloudStorage) {
+        alert("未识别当前云端存储类型，无法复制")
+        return
+      }
+      const storageType: StorageKind = activeCloudStorage.type
       const copyable = selectedFiles.map(file => ({
         id: file.id || (storageType !== "115" ? `/${file.path.replace(/^\/+/, "")}` : ""),
         name: file.name,
@@ -470,7 +466,11 @@ export default function FileManagerPage() {
     if (source === "cloud") {
       if (clipboard.source !== "cloud") return
       if (clipboard.driverName !== driverName) {
-        const targetType = activeCloudStorage?.type || "115"
+        const targetType = activeCloudStorage?.type
+        if (!targetType) {
+          alert("未识别目标云端存储类型，无法粘贴")
+          return
+        }
         if (clipboard.storageType === "115" && targetType === "115") {
           await rapidPaste()
         } else {
@@ -673,7 +673,7 @@ export default function FileManagerPage() {
     floatingDragRef.current = null
   }
 
-  const is115Cloud = source === "cloud" && (activeCloudStorage?.type || "115") === "115"
+  const is115Cloud = source === "cloud" && activeCloudStorage?.type === "115"
   const [sharingHexPool, setSharingHexPool] = useState(false)
 
   const shareToHexPool = async (targets: ManagedFile[]) => {

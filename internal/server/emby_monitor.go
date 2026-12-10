@@ -4,6 +4,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -476,7 +477,12 @@ func ignoreEmbyClientCandidate(c *gin.Context) {
 		Client string `json:"client"`
 		Device string `json:"device"`
 	}
-	_ = c.ShouldBindJSON(&req)
+	if c.Request.Body != nil && c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+			return
+		}
+	}
 	if err := store.DB.FirstOrCreate(&database.EmbyClientCandidateIgnore{
 		ID:     id,
 		Client: strings.TrimSpace(req.Client),
@@ -671,21 +677,17 @@ func findRecentPlaybackDriver(source, clientIP string) string {
 	if err := tx.Find(&logs).Error; err != nil {
 		return ""
 	}
-	var fallback string
 	for _, log := range logs {
 		fields := parseStructuredLogFields(log.Message)
 		driver := strings.TrimSpace(firstNonEmpty(fields["115账号"], fields["驱动"]))
 		if driver == "" {
 			continue
 		}
-		if fallback == "" {
-			fallback = driver
-		}
 		if playbackSourceMatches(source, firstNonEmpty(fields["来源"], fields["路径"])) {
 			return driver
 		}
 	}
-	return fallback
+	return ""
 }
 
 func parseStructuredLogFields(message string) map[string]string {

@@ -260,9 +260,6 @@ func (b *serverDeliveryBackend) StorageProvider(storageID string) string {
 			return string(vfsplugin.Kind115)
 		}
 	}
-	if strings.HasPrefix(strings.ToLower(target), "115") {
-		return string(vfsplugin.Kind115)
-	}
 	return ""
 }
 
@@ -357,12 +354,17 @@ func (b *serverDeliveryBackend) ListShareFiles(ctx context.Context, storageID, s
 		return nil, "", mapSharePluginError(err)
 	}
 	shareTitle, _ := resp.Data["share_title"].(string)
-	rawFiles, err := json.Marshal(resp.Data["files"])
-	if err != nil {
+	if resp.Data["files"] == nil {
 		return nil, shareTitle, nil
 	}
+	rawFiles, err := json.Marshal(resp.Data["files"])
+	if err != nil {
+		return nil, shareTitle, fmt.Errorf("序列化分享文件列表失败: %w", err)
+	}
 	var entries []subscription.ShareFileEntry
-	_ = json.Unmarshal(rawFiles, &entries)
+	if err := json.Unmarshal(rawFiles, &entries); err != nil {
+		return nil, shareTitle, fmt.Errorf("解析分享文件列表失败: %w", err)
+	}
 	return entries, shareTitle, nil
 }
 
@@ -510,13 +512,17 @@ func (b *serverDeliveryBackend) SubmitCloudOffline(ctx context.Context, req subs
 		savePath = strings.TrimSpace(b.cfg.Organizer.ShareTransfer.SavePath)
 	}
 	if savePath != "" && savePath != "/" {
-		if statter, ok := drv.(interface {
+		statter, ok := drv.(interface {
 			StatByPath(ctx context.Context, cleanPath string) (*vfs.Entry, error)
-		}); ok {
-			if entry, statErr := statter.StatByPath(ctx, savePath); statErr == nil && entry != nil && entry.ID != "" {
-				dirID = entry.ID
-			}
+		})
+		if !ok {
+			return "", fmt.Errorf("存储驱动不支持查询离线保存目录: %s", savePath)
 		}
+		entry, statErr := statter.StatByPath(ctx, savePath)
+		if statErr != nil || entry == nil || strings.TrimSpace(entry.ID) == "" {
+			return "", fmt.Errorf("解析离线保存目录 %s 失败: %w", savePath, statErr)
+		}
+		dirID = entry.ID
 	}
 	_, err = drv.ExecuteAction(ctx, "offline_add", map[string]any{
 		"urls":   []string{req.URL},
@@ -537,14 +543,22 @@ func (b *serverDeliveryBackend) CheckCloudOffline(ctx context.Context, storageID
 	if err != nil {
 		return subscription.CloudOfflineStatus{}, err
 	}
-	rawTasks, _ := json.Marshal(resp.Data["tasks"])
+	if resp.Data["tasks"] == nil {
+		return subscription.CloudOfflineStatus{State: "pending"}, nil
+	}
+	rawTasks, err := json.Marshal(resp.Data["tasks"])
+	if err != nil {
+		return subscription.CloudOfflineStatus{}, fmt.Errorf("序列化云端离线任务列表失败: %w", err)
+	}
 	var tasks []struct {
 		URL     string  `json:"url"`
 		Status  int     `json:"status"`
 		Percent float64 `json:"percentDone"`
 		Name    string  `json:"name"`
 	}
-	_ = json.Unmarshal(rawTasks, &tasks)
+	if err := json.Unmarshal(rawTasks, &tasks); err != nil {
+		return subscription.CloudOfflineStatus{}, fmt.Errorf("解析云端离线任务列表失败: %w", err)
+	}
 	needle := strings.ToLower(strings.TrimSpace(rawURL))
 	for _, t := range tasks {
 		if needle != "" && strings.ToLower(strings.TrimSpace(t.URL)) != needle {
@@ -593,17 +607,19 @@ func (b *serverDeliveryBackend) UploadStagedDir(ctx context.Context, req subscri
 		}
 	}
 	if remoteDir == "" {
-		remoteDir = "/待整理"
+		return nil, fmt.Errorf("未配置暂存上传目标目录（请指定远程目录或配置整理任务/转存默认路径）")
 	}
 
 	targetDirRef := remoteDir
 	if vfsDrv, ok := drv.(vfs.Driver); ok {
-		if entry, statErr := ensureRemoteDirPath(ctx, vfsDrv, remoteDir); statErr == nil && entry != nil {
-			if entry.ID != "" {
-				targetDirRef = entry.ID
-			} else if entry.Path != "" {
-				targetDirRef = entry.Path
-			}
+		entry, statErr := ensureRemoteDirPath(ctx, vfsDrv, remoteDir)
+		if statErr != nil || entry == nil {
+			return nil, fmt.Errorf("创建或定位目标云盘目录 %s 失败: %w", remoteDir, statErr)
+		}
+		if entry.ID != "" {
+			targetDirRef = entry.ID
+		} else if entry.Path != "" {
+			targetDirRef = entry.Path
 		}
 	}
 
@@ -620,14 +636,19 @@ func (b *serverDeliveryBackend) UploadStagedDir(ctx context.Context, req subscri
 		if longExec, ok := drv.(interface {
 			ExecuteActionLong(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error)
 		}); ok {
-			if _, actErr := longExec.ExecuteActionLong(ctx, "upload_local", map[string]any{
+			_, actErr := longExec.ExecuteActionLong(ctx, "upload_local", map[string]any{
 				"dir_id":     targetDirRef,
 				"local_path": localFile,
 				"file_name":  fileName,
-			}); actErr == nil {
+			})
+			if actErr == nil {
 				uploaded++
 				topLevel = append(topLevel, fileName)
 				continue
+			}
+			errLower := strings.ToLower(actErr.Error())
+			if !strings.Contains(errLower, "unsupported") && !strings.Contains(errLower, "unknown action") && !strings.Contains(errLower, "not implemented") {
+				return nil, fmt.Errorf("云盘本地上传失败(%s): %w", fileName, actErr)
 			}
 		}
 
@@ -675,26 +696,29 @@ func (b *serverDeliveryBackend) UploadStagedDir(ctx context.Context, req subscri
 			SeasonNumber:   req.PipelineHint.SeasonNumber,
 			Origin:         "subscription_pt",
 		}
-		if pipeJob, pErr := buildMediaPipelineJob(pipeReq, taskIndex, strmTasks, autoOrganize, autoSTRM); pErr == nil {
-			if cErr := store.CreateMediaPipelineJob(pipeJob); cErr == nil {
-				outcome.PipelineJobID = pipeJob.ID
-				snapID := recordPendingShareTransferTopLevel(taskIndex, remoteDir, "pt-upload", "", pipeJob.ID, topLevel)
-				if mErr := markMediaPipelineTransferred(pipeJob.ID, snapID, autoOrganize, autoSTRM); mErr == nil {
-					if (autoOrganize && snapID > 0) || autoSTRM {
-						enqueuePostShareTransferFlow(postShareTransferJob{
-							PipelineJobID:    pipeJob.ID,
-							TaskIndex:        taskIndex,
-							Task:             task,
-							StrmTasks:        strmTasks,
-							AutoOrganize:     autoOrganize && snapID > 0,
-							AutoGenerateStrm: autoSTRM,
-							TMDBID:           req.PipelineHint.TMDBID,
-							MediaType:        req.PipelineHint.MediaType,
-							SeasonNumber:     req.PipelineHint.SeasonNumber,
-							SnapshotID:       snapID,
-						})
-					}
-				}
+		pipeJob, pErr := buildMediaPipelineJob(pipeReq, taskIndex, strmTasks, autoOrganize, autoSTRM)
+		if pErr != nil {
+			store.LogSystem("warn", "subscription", fmt.Sprintf("PT 暂存上传后构建整理流水线任务失败(%s): %v", remoteDir, pErr))
+		} else if cErr := store.CreateMediaPipelineJob(pipeJob); cErr != nil {
+			store.LogSystem("warn", "subscription", fmt.Sprintf("PT 暂存上传后持久化整理流水线任务失败(%s): %v", remoteDir, cErr))
+		} else {
+			outcome.PipelineJobID = pipeJob.ID
+			snapID := recordPendingShareTransferTopLevel(taskIndex, remoteDir, "pt-upload", "", pipeJob.ID, topLevel)
+			if mErr := markMediaPipelineTransferred(pipeJob.ID, snapID, autoOrganize, autoSTRM); mErr != nil {
+				store.LogSystem("warn", "subscription", fmt.Sprintf("PT 暂存上传后标记流水线已就绪失败(job=%d): %v", pipeJob.ID, mErr))
+			} else if (autoOrganize && snapID > 0) || autoSTRM {
+				enqueuePostShareTransferFlow(postShareTransferJob{
+					PipelineJobID:    pipeJob.ID,
+					TaskIndex:        taskIndex,
+					Task:             task,
+					StrmTasks:        strmTasks,
+					AutoOrganize:     autoOrganize && snapID > 0,
+					AutoGenerateStrm: autoSTRM,
+					TMDBID:           req.PipelineHint.TMDBID,
+					MediaType:        req.PipelineHint.MediaType,
+					SeasonNumber:     req.PipelineHint.SeasonNumber,
+					SnapshotID:       snapID,
+				})
 			}
 		}
 	}
@@ -744,24 +768,30 @@ func (b *serverDeliveryBackend) EnqueueUpgradeDeletion(ctx context.Context, req 
 	var fileID string
 	var sizeBytes int64
 
-	if drv, resolvedName, err := b.resolveStorageDriver(req.StorageID); err == nil {
-		if resolvedName != "" {
-			driverName = resolvedName
-		}
-		if statter, ok := drv.(interface {
-			StatByPath(ctx context.Context, cleanPath string) (*vfs.Entry, error)
-		}); ok {
-			if entry, sErr := statter.StatByPath(vfs.WithBackgroundPriority(ctx), remotePath); sErr == nil && entry != nil {
-				fileID = strings.TrimSpace(entry.ID)
-				sizeBytes = entry.Size
-			}
-			// Guard against recycling the exact same physical file (same FileID) when paths only differ by formatting/alias.
-			if newPath := strings.TrimSpace(req.NewRemotePath); newPath != "" && fileID != "" {
-				if newEntry, nErr := statter.StatByPath(vfs.WithBackgroundPriority(ctx), newPath); nErr == nil && newEntry != nil {
-					if strings.TrimSpace(newEntry.ID) != "" && strings.TrimSpace(newEntry.ID) == fileID {
-						return 0, fmt.Errorf("新旧文件为同一物理对象(id=%s)，跳过回收以保护唯一正本", fileID)
-					}
-				}
+	drv, resolvedName, err := b.resolveStorageDriver(req.StorageID)
+	if err != nil {
+		return 0, fmt.Errorf("解析洗版回收存储驱动失败: %w", err)
+	}
+	if resolvedName != "" {
+		driverName = resolvedName
+	}
+	statter, ok := drv.(interface {
+		StatByPath(ctx context.Context, cleanPath string) (*vfs.Entry, error)
+	})
+	if !ok {
+		return 0, fmt.Errorf("存储驱动不支持查询待回收文件信息: %s", remotePath)
+	}
+	entry, sErr := statter.StatByPath(vfs.WithBackgroundPriority(ctx), remotePath)
+	if sErr != nil || entry == nil || strings.TrimSpace(entry.ID) == "" {
+		return 0, fmt.Errorf("定位待回收旧云端文件 %s 失败: %w", remotePath, sErr)
+	}
+	fileID = strings.TrimSpace(entry.ID)
+	sizeBytes = entry.Size
+	// Guard against recycling the exact same physical file (same FileID) when paths only differ by formatting/alias.
+	if newPath := strings.TrimSpace(req.NewRemotePath); newPath != "" {
+		if newEntry, nErr := statter.StatByPath(vfs.WithBackgroundPriority(ctx), newPath); nErr == nil && newEntry != nil {
+			if strings.TrimSpace(newEntry.ID) != "" && strings.TrimSpace(newEntry.ID) == fileID {
+				return 0, fmt.Errorf("新旧文件为同一物理对象(id=%s)，跳过回收以保护唯一正本", fileID)
 			}
 		}
 	}

@@ -24,13 +24,17 @@ func TestBuildDualDriverForTaskUsesConfiguredStorageEntry(t *testing.T) {
 	defer srv.Close()
 
 	cfg := &gcfg.Config{
-		Storages: []gcfg.StorageEntry{
-			{
-				Name:    "my-openlist",
-				Type:    "openlist",
-				Enabled: true,
-				BaseURL: srv.URL,
-				Token:   "secret-tok",
+		Plugins: gcfg.PluginsConfig{
+			Instances: []gcfg.PluginInstance{
+				{
+					ID:       "openlist-my-openlist",
+					Name:     "my-openlist",
+					Type:     "openlist",
+					Category: "storage",
+					Enabled:  true,
+					BaseURL:  srv.URL,
+					Token:    "secret-tok",
+				},
 			},
 		},
 		Organizer: gcfg.OrganizerConfig{

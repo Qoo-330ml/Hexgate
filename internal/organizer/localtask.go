@@ -180,13 +180,7 @@ func localRecordPathCandidates(path string) []string {
 	if path == "" {
 		return nil
 	}
-	candidates := []string{localRecordPath(path)}
-	if filepath.IsAbs(path) {
-		if legacy := cleanRemotePath(path); legacy != "" && legacy != candidates[0] {
-			candidates = append(candidates, legacy)
-		}
-	}
-	return candidates
+	return []string{localRecordPath(path)}
 }
 
 func (i *localSkipIndex) targetPath(path string) string {
@@ -458,30 +452,22 @@ func (s *Service) shouldSkipLocalEntry(taskIndex int, entry localFileEntry, skip
 		return false
 	}
 	paths := []string{localRecordPath(entry.Path)}
-	if filepath.IsAbs(entry.Path) {
-		legacy := cleanRemotePath(entry.Path)
-		if legacy != "" && legacy != paths[0] {
-			paths = append(paths, legacy)
-		}
-	}
 	record, err := s.store.LatestSuccessOrganizerRecordByOriginalPaths(taskIndex, paths)
 	if err != nil || record == nil || record.TargetPath == "" {
 		return false
 	}
-	for _, targetPath := range localTargetPathCandidates(record.TargetPath) {
-		if _, err := os.Stat(targetPath); err == nil {
-			return true
-		}
+	if _, err := os.Stat(strings.TrimSpace(record.TargetPath)); err == nil {
+		return true
 	}
 	return false
 }
 
 func localTargetPathCandidates(path string) []string {
 	path = strings.TrimSpace(path)
-	if path == "" || filepath.IsAbs(path) {
-		return []string{path}
+	if path == "" {
+		return nil
 	}
-	return []string{path, string(filepath.Separator) + path}
+	return []string{path}
 }
 
 func readLocalDir(path string) ([]localFileEntry, error) {

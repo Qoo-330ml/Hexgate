@@ -71,20 +71,10 @@ export default function Open115Modal({ open, onClose, onTokenReady }: Open115Mod
 
       let imgSrc = ""
       if (qrPayload) {
-        if (qrPayload.startsWith("http://") || qrPayload.startsWith("https://")) {
-          try {
-            imgSrc = await QRCode.toDataURL(qrPayload, { width: 300, margin: 2 })
-          } catch {
-            imgSrc = qrPayload
-          }
-        } else if (qrPayload.startsWith("data:")) {
+        if (qrPayload.startsWith("data:")) {
           imgSrc = qrPayload
         } else {
-          try {
-            imgSrc = await QRCode.toDataURL(qrPayload, { width: 300, margin: 2 })
-          } catch {
-            imgSrc = "data:image/png;base64," + qrPayload
-          }
+          imgSrc = await QRCode.toDataURL(qrPayload, { width: 300, margin: 2 })
         }
       }
       setQrcodeUrl(imgSrc)
@@ -132,6 +122,9 @@ export default function Open115Modal({ open, onClose, onTokenReady }: Open115Mod
         }
       } catch (e: unknown) {
         if (e instanceof DOMException && e.name === "AbortError") return
+        setStatus("error")
+        setErrorMsg(e instanceof Error ? e.message : "轮询认证状态失败")
+        return
       }
 
       await new Promise(r => setTimeout(r, 2000))

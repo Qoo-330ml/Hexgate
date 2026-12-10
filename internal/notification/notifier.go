@@ -175,19 +175,16 @@ func (t target) label() string {
 
 func enabledTargets(cfg gcfg.NotificationConfig) []target {
 	typ := strings.ToLower(strings.TrimSpace(cfg.Type))
-	if len(cfg.Barks) > 0 || len(cfg.Webhooks) > 0 || len(cfg.ServerChans) > 0 || len(cfg.WeChatWorkApps) > 0 {
-		typ = "all"
-	}
 	var targets []target
 	if typ == "" || typ == "all" || typ == "bark" {
-		for _, bark := range barkTargets(cfg) {
+		for _, bark := range cfg.Barks {
 			if bark.Enabled && hasBarkConfig(bark) {
 				targets = append(targets, target{kind: "bark", bark: bark})
 			}
 		}
 	}
 	if typ == "" || typ == "all" || typ == "webhook" {
-		for _, webhook := range webhookTargets(cfg) {
+		for _, webhook := range cfg.Webhooks {
 			if webhook.Enabled && strings.TrimSpace(webhook.URL) != "" {
 				targets = append(targets, target{kind: "webhook", webhook: webhook})
 			}
@@ -208,35 +205,6 @@ func enabledTargets(cfg gcfg.NotificationConfig) []target {
 		}
 	}
 	return targets
-}
-
-func barkTargets(cfg gcfg.NotificationConfig) []gcfg.BarkNotificationConfig {
-	if len(cfg.Barks) > 0 {
-		return cfg.Barks
-	}
-	if cfg.BarkURL == "" {
-		return nil
-	}
-	return []gcfg.BarkNotificationConfig{{
-		Name:    "Bark",
-		Enabled: true,
-		URL:     cfg.BarkURL,
-	}}
-}
-
-func webhookTargets(cfg gcfg.NotificationConfig) []gcfg.WebhookNotificationConfig {
-	if len(cfg.Webhooks) > 0 {
-		return cfg.Webhooks
-	}
-	if cfg.Webhook == "" && cfg.WebhookBody == "" {
-		return nil
-	}
-	return []gcfg.WebhookNotificationConfig{{
-		Name:    "Webhook",
-		Enabled: true,
-		URL:     cfg.Webhook,
-		Body:    cfg.WebhookBody,
-	}}
 }
 
 func hasBarkConfig(cfg gcfg.BarkNotificationConfig) bool {

@@ -27,12 +27,13 @@ type sessionClaims struct {
 
 func authMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		authHeader := c.GetHeader("Authorization")
-		if authHeader == "" {
+		authHeader := strings.TrimSpace(c.GetHeader("Authorization"))
+		tokenStr, hasBearer := strings.CutPrefix(authHeader, "Bearer ")
+		tokenStr = strings.TrimSpace(tokenStr)
+		if !hasBearer || tokenStr == "" {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "未授权"})
 			return
 		}
-		tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
 		claims := &sessionClaims{}
 		token, err := jwt.ParseWithClaims(tokenStr, claims, func(token *jwt.Token) (interface{}, error) {
 			if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
@@ -95,13 +96,13 @@ func login(c *gin.Context) {
 	passMatch := subtle.ConstantTimeCompare([]byte(req.Password), []byte(cfg.Admin.Password)) == 1
 	if !userMatch || !passMatch {
 		if store != nil {
-			store.LogSystem("warn", "auth", fmt.Sprintf("管理员登录失败 (user=%s)", user))
+			store.LogSystem("warn", "system", fmt.Sprintf("管理员登录失败 (user=%s)", user))
 		}
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "用户名或密码错误"})
 		return
 	}
 	if store != nil {
-		store.LogSystem("success", "auth", fmt.Sprintf("管理员 %s 登录成功", user))
+		store.LogSystem("success", "system", fmt.Sprintf("管理员 %s 登录成功", user))
 	}
 
 	expiresAt := time.Now().Add(7 * 24 * time.Hour)

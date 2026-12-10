@@ -101,21 +101,6 @@ func TestEmbyPathMappingDefaultsToDockerStrmRoot(t *testing.T) {
 	}
 }
 
-func TestEmbyPathMappingDefaultsFromStrmOutputDir(t *testing.T) {
-	cfg := &Config{
-		Strm: StrmConfig{OutputDir: "/custom/strm"},
-	}
-
-	cfg.applyDefaults()
-
-	if got := cfg.Emby.HexgateStrmPath; got != "/custom/strm" {
-		t.Fatalf("HexgateStrmPath = %q, want /custom/strm", got)
-	}
-	if got := cfg.Emby.EmbyStrmPath; got != "/custom/strm" {
-		t.Fatalf("EmbyStrmPath = %q, want /custom/strm", got)
-	}
-}
-
 func TestAdditionalEmbyServersLoadFromYAML(t *testing.T) {
 	var cfg Config
 	if err := yaml.Unmarshal([]byte(`
@@ -270,21 +255,21 @@ func TestCookieTransferModeAlwaysEnabled(t *testing.T) {
 	}
 }
 
-func TestLegacyNotificationDefaultName(t *testing.T) {
+func TestNotificationDefaultNames(t *testing.T) {
 	cfg := &Config{
 		Notification: NotificationConfig{
-			BarkURL: "https://example.test/bark",
-			Webhook: "https://example.test/webhook",
+			Barks:    []BarkNotificationConfig{{Enabled: true, URL: "https://example.test/bark"}},
+			Webhooks: []WebhookNotificationConfig{{Enabled: true, URL: "https://example.test/webhook"}},
 		},
 	}
 
 	cfg.applyDefaults()
 
 	if got := cfg.Notification.Barks[0].Name; got != "通知 #1" {
-		t.Fatalf("legacy bark name = %q, want 通知 #1", got)
+		t.Fatalf("bark name = %q, want 通知 #1", got)
 	}
 	if got := cfg.Notification.Webhooks[0].Name; got != "通知 #2" {
-		t.Fatalf("legacy webhook name = %q, want 通知 #2", got)
+		t.Fatalf("webhook name = %q, want 通知 #2", got)
 	}
 }
 

@@ -42,7 +42,6 @@ export function applyUiTheme(uiTheme: UiTheme) {
   localStorage.setItem(UI_THEME_KEY, "default")
   document.documentElement.dataset.uiTheme = "default"
   document.documentElement.dataset.theme = "default"
-  document.documentElement.classList.remove("theme-animal-island", "theme-8bit", "theme-retro")
   document.documentElement.classList.add("theme-default")
 }
 

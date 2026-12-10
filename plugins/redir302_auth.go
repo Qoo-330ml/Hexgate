@@ -148,7 +148,7 @@ func tokenCacheKey(embyURL, token string) string {
 func (r *Redir302) verifyEmbyRequestAuth(ctx context.Context, req *http.Request) (bool, string) {
 	embyURL := strings.TrimRight(r.getEmbyURL(), "/")
 	if embyURL == "" {
-		return true, embyUserIDFromRequest(req)
+		return false, ""
 	}
 	token := embyTokenFromRequest(req)
 	if token == "" {
@@ -170,58 +170,51 @@ func (r *Redir302) verifyEmbyToken(ctx context.Context, embyURL, token string) (
 		}
 	}
 
-	valid, userID := queryEmbyTokenIdentity(ctx, embyURL, token)
-	ttl := embyTokenInvalidCacheTTL
-	if valid {
-		ttl = embyTokenValidCacheTTL
+	valid, userID, cacheable := queryEmbyTokenIdentity(ctx, embyURL, token)
+	if cacheable {
+		ttl := embyTokenInvalidCacheTTL
+		if valid {
+			ttl = embyTokenValidCacheTTL
+		}
+		r.embyTokenAuthCache.Store(cacheKey, &embyTokenAuthCacheEntry{
+			valid:     valid,
+			userID:    userID,
+			expiresAt: now.Add(ttl),
+		})
 	}
-	r.embyTokenAuthCache.Store(cacheKey, &embyTokenAuthCacheEntry{
-		valid:     valid,
-		userID:    userID,
-		expiresAt: now.Add(ttl),
-	})
 	return valid, userID
 }
 
-func queryEmbyTokenIdentity(ctx context.Context, embyURL, token string) (bool, string) {
+func queryEmbyTokenIdentity(ctx context.Context, embyURL, token string) (valid bool, userID string, cacheable bool) {
 	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	// 1. User session token check: returns authenticated User Id (cannot be spoofed via ?UserId=).
+	// User session token check: returns authenticated User Id (cannot be spoofed via ?UserId=).
 	meReq, err := http.NewRequestWithContext(checkCtx, http.MethodGet, embyURL+"/emby/Users/Me", nil)
-	if err == nil {
-		meReq.Header.Set("X-Emby-Token", token)
-		if resp, err := embyAPIHTTPClient.Do(meReq); err == nil {
-			body, _ := readLimitedBody(resp.Body, 256<<10)
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				var me struct {
-					ID string `json:"Id"`
-				}
-				if json.Unmarshal(body, &me) == nil && strings.TrimSpace(me.ID) != "" {
-					return true, strings.TrimSpace(me.ID)
-				}
-				return true, ""
-			}
-			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-				return false, ""
-			}
-		}
+	if err != nil {
+		return false, "", false
 	}
+	meReq.Header.Set("X-Emby-Token", token)
+	resp, err := embyAPIHTTPClient.Do(meReq)
+	if err != nil {
+		return false, "", false
+	}
+	body, _ := readLimitedBody(resp.Body, 256<<10)
+	_ = resp.Body.Close()
 
-	// 2. Fallback for server-level API keys without a bound user session.
-	sessReq, err := http.NewRequestWithContext(checkCtx, http.MethodGet, embyURL+"/emby/Sessions", nil)
-	if err != nil {
-		return false, ""
+	if resp.StatusCode == http.StatusOK {
+		var me struct {
+			ID string `json:"Id"`
+		}
+		if json.Unmarshal(body, &me) == nil && strings.TrimSpace(me.ID) != "" {
+			return true, strings.TrimSpace(me.ID), true
+		}
+		return false, "", false
 	}
-	sessReq.Header.Set("X-Emby-Token", token)
-	resp, err := embyAPIHTTPClient.Do(sessReq)
-	if err != nil {
-		return false, ""
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return false, "", true
 	}
-	defer resp.Body.Close()
-	_, _ = readLimitedBody(resp.Body, 64<<10)
-	return resp.StatusCode == http.StatusOK, ""
+	return false, "", false
 }
 
 func (r *Redir302) strmSignKey() []byte {
@@ -235,17 +228,20 @@ func (r *Redir302) strmSignKey() []byte {
 				}
 			}
 			buf := make([]byte, 32)
-			if _, err := rand.Read(buf); err == nil {
-				keyHex := hex.EncodeToString(buf)
-				if err := os.MkdirAll(filepath.Dir(secretPath), 0755); err == nil {
-					_ = os.WriteFile(secretPath, []byte(keyHex+"\n"), 0600)
-				}
-				r.strmSignSecret = []byte(keyHex)
-				return
+			if _, err := rand.Read(buf); err != nil {
+				panic(fmt.Sprintf("redir302: crypto/rand failed while generating STRM signing key: %v", err))
 			}
+			keyHex := hex.EncodeToString(buf)
+			if err := os.MkdirAll(filepath.Dir(secretPath), 0755); err == nil {
+				_ = os.WriteFile(secretPath, []byte(keyHex+"\n"), 0600)
+			}
+			r.strmSignSecret = []byte(keyHex)
+			return
 		}
 		buf := make([]byte, 32)
-		_, _ = rand.Read(buf)
+		if _, err := rand.Read(buf); err != nil {
+			panic(fmt.Sprintf("redir302: crypto/rand failed while generating STRM signing key: %v", err))
+		}
 		r.strmSignSecret = []byte(hex.EncodeToString(buf))
 	})
 	return r.strmSignSecret

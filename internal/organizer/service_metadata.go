@@ -20,30 +20,34 @@ func normalizeForMatch(s string) string {
 	return s
 }
 
-func (s *Service) lookupDownloadHistoryHint(fileName string) *downloadHistoryHint {
+func (s *Service) lookupDownloadHistoryHint(fileName, mediaType string) *downloadHistoryHint {
 	type downloadHistoryRow struct {
 		TMDBID       int    `gorm:"column:tmdb_id"`
 		MediaType    string `gorm:"column:media_type"`
 		TorrentTitle string `gorm:"column:torrent_title"`
 	}
 	var rows []downloadHistoryRow
-	if err := s.store.DB.Table("download_history").
-		Where("tmdb_id > 0 AND torrent_title != ''").
+	tx := s.store.DB.Table("download_history").
+		Where("tmdb_id > 0 AND torrent_title != ''")
+	if wantType := normalizedMediaType(mediaType); wantType != "" {
+		tx = tx.Where("media_type = ?", wantType)
+	}
+	if err := tx.
 		Order("created_at DESC").
 		Limit(200).
 		Find(&rows).Error; err != nil {
 		return nil
 	}
 	normalizedFile := normalizeForMatch(fileName)
-	if normalizedFile == "" {
+	if len([]rune(normalizedFile)) < 4 {
 		return nil
 	}
 	for _, row := range rows {
 		normalizedTitle := normalizeForMatch(row.TorrentTitle)
-		if normalizedTitle == "" {
+		if len([]rune(normalizedTitle)) < 4 {
 			continue
 		}
-		if strings.Contains(normalizedFile, normalizedTitle) || strings.Contains(normalizedTitle, normalizedFile) {
+		if strings.Contains(normalizedFile, normalizedTitle) || (len([]rune(normalizedFile)) >= 8 && strings.Contains(normalizedTitle, normalizedFile)) {
 			return &downloadHistoryHint{TMDBID: row.TMDBID, MediaType: row.MediaType}
 		}
 	}
@@ -62,11 +66,7 @@ func (s *Service) resolveMediaMatch(ctx context.Context, tmdb *TMDBClient, media
 		}
 		match, err := tmdb.GetByID(ctx, mediaContext.MediaType, mediaContext.TMDBID)
 		if err != nil {
-			if strings.TrimSpace(mediaContext.CanonicalTitle) == "" {
-				return nil, fmt.Errorf("按订阅 TMDB ID 获取媒体信息失败: %w", err)
-			}
-			s.log("warn", "按订阅 TMDB ID 获取媒体信息失败，使用已保存身份继续: %v", err)
-			match = &TMDBMatch{ID: mediaContext.TMDBID, Type: mediaContext.MediaType}
+			return nil, fmt.Errorf("按订阅 TMDB ID 获取媒体信息失败: %w", err)
 		}
 		if match.Type != mediaContext.MediaType {
 			return nil, newMediaContextError(MediaErrorTMDBConflict, "TMDB 类型 %s 与锁定媒体类型 %s 冲突", match.Type, mediaContext.MediaType)
@@ -94,7 +94,7 @@ func (s *Service) resolveMediaMatch(ctx context.Context, tmdb *TMDBClient, media
 		}
 	}
 	if hint == nil && s.store != nil && s.store.DB != nil {
-		if dbHint := s.lookupDownloadHistoryHint(fileName); dbHint != nil {
+		if dbHint := s.lookupDownloadHistoryHint(fileName, mediaType); dbHint != nil {
 			match, err := tmdb.GetByID(ctx, dbHint.MediaType, dbHint.TMDBID)
 			if err == nil {
 				match.Confidence = ConfidenceHistory

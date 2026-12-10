@@ -274,23 +274,17 @@ func TestRedirectCDNSetsNoStoreAndVary(t *testing.T) {
 	}
 }
 
-func TestRedirectCDNRelayFallbackProxiesBytes(t *testing.T) {
-	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusPartialContent)
-		_, _ = w.Write([]byte("RELAY-OK"))
-	}))
-	defer cdn.Close()
-
-	r := &Redir302{logger: zap.NewNop(), cdnClient: cdn.Client()}
+func TestRedirectCDNIgnoresUntrustedRelayQueryParam(t *testing.T) {
+	r := &Redir302{logger: zap.NewNop()}
 	req := httptest.NewRequest(http.MethodGet, "http://hexgate.local/strm/api/302?path=x&relay=1", nil)
 	rec := httptest.NewRecorder()
 
-	r.redirectCDN(rec, req, cdn.URL+"/movie.mkv", "movie.mkv", nil)
-	if rec.Code != http.StatusPartialContent {
-		t.Fatalf("status = %d, want 206", rec.Code)
+	r.redirectCDN(rec, req, "https://cdn.example.com/movie.mkv", "movie.mkv", nil)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302", rec.Code)
 	}
-	if rec.Body.String() != "RELAY-OK" {
-		t.Fatalf("body = %q, want RELAY-OK", rec.Body.String())
+	if got := rec.Header().Get("Location"); got != "https://cdn.example.com/movie.mkv" {
+		t.Fatalf("Location = %q, want cdn url", got)
 	}
 }
 

@@ -40,37 +40,12 @@ type PluginInstance struct {
 
 // PluginsConfig stores all unified external plugin instances.
 type PluginsConfig struct {
-	Migrated  bool             `yaml:"migrated,omitempty" json:"migrated,omitempty"`
 	Instances []PluginInstance `yaml:"instances,omitempty" json:"instances,omitempty"`
 }
 
-// NormalizePluginStorageType canonicalizes storage type aliases (e.g. "alist" -> "openlist").
+// NormalizePluginStorageType canonicalizes plugin storage type identifiers.
 func NormalizePluginStorageType(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "alist", "openlist":
-		return "openlist"
-	default:
-		return strings.ToLower(strings.TrimSpace(raw))
-	}
-}
-
-// ToPluginInstance converts a legacy StorageEntry into a unified PluginInstance.
-func (s StorageEntry) ToPluginInstance() PluginInstance {
-	pluginType := NormalizePluginStorageType(s.Type)
-	name := strings.TrimSpace(s.Name)
-	return PluginInstance{
-		ID:          defaultPluginInstanceID(pluginType, name, 0),
-		Name:        name,
-		Type:        pluginType,
-		Enabled:     s.Enabled,
-		BaseURL:     strings.TrimSpace(s.BaseURL),
-		RootPath:    strings.TrimSpace(s.RootPath),
-		Username:    s.Username,
-		Password:    s.Password,
-		Token:       s.Token,
-		StreamMode:  strings.TrimSpace(s.StreamMode),
-		InsecureTLS: s.InsecureTLS,
-	}
+	return strings.ToLower(strings.TrimSpace(raw))
 }
 
 // NormalizedCategory returns the canonical plugin category ("storage" | "source" | "downloader").
@@ -91,22 +66,6 @@ func (p PluginInstance) NormalizedCategory() string {
 		return "downloader"
 	default:
 		return "storage"
-	}
-}
-
-// ToStorageEntry projects a PluginInstance back to a legacy StorageEntry for backward compatibility.
-func (p PluginInstance) ToStorageEntry() StorageEntry {
-	return StorageEntry{
-		Name:        strings.TrimSpace(p.Name),
-		Type:        NormalizePluginStorageType(p.Type),
-		Enabled:     p.Enabled,
-		BaseURL:     strings.TrimSpace(p.BaseURL),
-		RootPath:    strings.TrimSpace(p.RootPath),
-		Username:    p.Username,
-		Password:    p.Password,
-		Token:       p.Token,
-		StreamMode:  strings.TrimSpace(p.StreamMode),
-		InsecureTLS: p.InsecureTLS,
 	}
 }
 
@@ -226,30 +185,10 @@ func isActivePluginInstance(inst *PluginInstance) bool {
 	return strings.TrimSpace(inst.Name) != ""
 }
 
-func (c *Config) applyPluginDefaultsAndMigrate() {
-	if c == nil {
+func (c *Config) applyPluginDefaults() {
+	if c == nil || len(c.Plugins.Instances) == 0 {
 		return
 	}
-	if !c.Plugins.Migrated && len(c.Plugins.Instances) == 0 && len(c.Storages) > 0 {
-		migrated := make([]PluginInstance, 0, len(c.Storages))
-		for i, s := range c.Storages {
-			inst := s.ToPluginInstance()
-			if inst.ID == "" {
-				inst.ID = defaultPluginInstanceID(inst.Type, inst.Name, i)
-			}
-			migrated = append(migrated, inst)
-		}
-		c.Plugins.Instances = migrated
-		c.Plugins.Migrated = true
-	}
-
-	if len(c.Plugins.Instances) == 0 {
-		if c.Plugins.Migrated {
-			c.SyncStoragesFromPlugins()
-		}
-		return
-	}
-	c.Plugins.Migrated = true
 
 	usedIDs := make(map[string]struct{}, len(c.Plugins.Instances))
 	for i := range c.Plugins.Instances {
@@ -276,30 +215,9 @@ func (c *Config) applyPluginDefaultsAndMigrate() {
 		usedIDs[candidate] = struct{}{}
 		inst.ID = candidate
 	}
-
-	c.SyncStoragesFromPlugins()
-}
-
-// SyncStoragesFromPlugins keeps legacy Config.Storages synchronized from storage PluginInstances.
-func (c *Config) SyncStoragesFromPlugins() {
-	if c == nil {
-		return
-	}
-	out := make([]StorageEntry, 0, len(c.Plugins.Instances))
-	for _, inst := range c.Plugins.Instances {
-		if inst.NormalizedCategory() != "storage" {
-			continue
-		}
-		if NormalizePluginStorageType(inst.Type) == "115" {
-			continue
-		}
-		out = append(out, inst.ToStorageEntry())
-	}
-	c.Storages = out
 }
 
 // ActivePluginInstances returns enabled storage plugin instances, optionally filtered by plugin type.
-// When Plugins.Instances is empty, it transparently projects legacy Config.Storages.
 func (c *Config) ActivePluginInstances(types ...string) []PluginInstance {
 	return c.ActivePluginInstancesByCategory("storage", types...)
 }
@@ -321,23 +239,9 @@ func (c *Config) ActivePluginInstancesByCategory(category string, types ...strin
 		}
 	}
 
-	var candidates []PluginInstance
-	if len(c.Plugins.Instances) > 0 {
-		candidates = c.Plugins.Instances
-	} else if (wantCat == "" || wantCat == "storage") && len(c.Storages) > 0 {
-		candidates = make([]PluginInstance, 0, len(c.Storages))
-		for i, s := range c.Storages {
-			inst := s.ToPluginInstance()
-			if inst.ID == "" {
-				inst.ID = defaultPluginInstanceID(inst.Type, inst.Name, i)
-			}
-			candidates = append(candidates, inst)
-		}
-	}
-
-	out := make([]PluginInstance, 0, len(candidates))
-	for i := range candidates {
-		inst := candidates[i]
+	out := make([]PluginInstance, 0, len(c.Plugins.Instances))
+	for i := range c.Plugins.Instances {
+		inst := c.Plugins.Instances[i]
 		if !isActivePluginInstance(&inst) {
 			continue
 		}
@@ -354,18 +258,52 @@ func (c *Config) ActivePluginInstancesByCategory(category string, types ...strin
 	return out
 }
 
-// FindPluginInstance looks up an active storage plugin instance by ID or Name (case-insensitive).
-// An empty key returns the first active storage instance, if any.
-func (c *Config) FindPluginInstance(nameOrID string) *PluginInstance {
-	target := strings.TrimSpace(nameOrID)
-	active := c.ActivePluginInstances()
-	if target == "" {
-		if len(active) > 0 {
-			cp := active[0]
-			return &cp
+// ActiveStoragePlugins returns all enabled non-115 storage plugin instances.
+func (c *Config) ActiveStoragePlugins() []PluginInstance {
+	instances := c.ActivePluginInstances()
+	out := make([]PluginInstance, 0, len(instances))
+	for _, inst := range instances {
+		if NormalizePluginStorageType(inst.Type) == "115" {
+			continue
 		}
+		out = append(out, inst)
+	}
+	return out
+}
+
+// FirstActiveStoragePlugin returns the first enabled non-115 storage plugin instance, if any.
+func (c *Config) FirstActiveStoragePlugin() *PluginInstance {
+	for _, inst := range c.ActiveStoragePlugins() {
+		cp := inst
+		return &cp
+	}
+	return nil
+}
+
+// FindStoragePluginByName looks up an enabled non-115 storage plugin instance by Name or ID.
+func (c *Config) FindStoragePluginByName(nameOrID string) *PluginInstance {
+	target := strings.TrimSpace(nameOrID)
+	if target == "" {
 		return nil
 	}
+	for _, inst := range c.ActiveStoragePlugins() {
+		if strings.EqualFold(strings.TrimSpace(inst.Name), target) ||
+			strings.EqualFold(strings.TrimSpace(inst.ID), target) {
+			cp := inst
+			return &cp
+		}
+	}
+	return nil
+}
+
+// FindPluginInstance looks up an active storage plugin instance by ID or Name (case-insensitive).
+// An empty key returns nil instead of silently falling back to the first entry.
+func (c *Config) FindPluginInstance(nameOrID string) *PluginInstance {
+	target := strings.TrimSpace(nameOrID)
+	if target == "" {
+		return nil
+	}
+	active := c.ActivePluginInstances()
 	for i := range active {
 		if strings.EqualFold(strings.TrimSpace(active[i].ID), target) ||
 			strings.EqualFold(strings.TrimSpace(active[i].Name), target) {
@@ -394,5 +332,5 @@ func (c *Config) FindPluginInstanceAny(nameOrID string) *PluginInstance {
 			return &cp
 		}
 	}
-	return c.FindPluginInstance(target)
+	return nil
 }

@@ -171,12 +171,15 @@ func TestGetDriverForTaskResolvesNamedOpenListAndFallback(t *testing.T) {
 
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	cfg := fmt.Sprintf(`
-storages:
-  - name: my-openlist
-    type: openlist
-    enabled: true
-    base_url: %s
-    token: test-token
+plugins:
+  instances:
+    - id: openlist-my-openlist
+      name: my-openlist
+      type: openlist
+      category: storage
+      enabled: true
+      base_url: %s
+      token: test-token
 upload:
   tasks:
     - name: named-task
@@ -239,12 +242,15 @@ func TestRunTaskUploadsToOpenListAndGeneratesStorageStrm(t *testing.T) {
 	cfg := fmt.Sprintf(`
 system:
   host: http://127.0.0.1:2083
-storages:
-  - name: my-openlist
-    type: openlist
-    enabled: true
-    base_url: %s
-    token: test-token
+plugins:
+  instances:
+    - id: openlist-my-openlist
+      name: my-openlist
+      type: openlist
+      category: storage
+      enabled: true
+      base_url: %s
+      token: test-token
 strm:
   strm_exts: [".mkv"]
   output_dir: %s

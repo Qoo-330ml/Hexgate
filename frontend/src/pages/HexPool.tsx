@@ -430,19 +430,24 @@ export default function HexPoolPage() {
   const resolve115DriverID = useCallback(
     (nameOrId: string) => {
       const target = (nameOrId || "").trim()
-      if (!target) return accounts115[0]?.id || "cookie:0"
+      if (!target) return accounts115[0]?.id || ""
       const matched = accounts115.find(a => a.id === target || a.name === target)
-      return matched ? matched.id : accounts115[0]?.id || "cookie:0"
+      return matched ? matched.id : ""
     },
     [accounts115]
   )
 
   const loadDirPicker = useCallback(
     async (targetPath: string, refresh = false) => {
+      const driverID = resolve115DriverID(cfg.publish_driver)
+      if (!driverID) {
+        showToast("未匹配到 115 账号", "请先选择有效的 115 发布账号后再浏览目录", "error")
+        return
+      }
       setDirPickerLoading(true)
       try {
         const params = new URLSearchParams()
-        params.set("driver_name", resolve115DriverID(cfg.publish_driver))
+        params.set("driver_name", driverID)
         if (targetPath) params.set("path", targetPath)
         if (refresh) params.set("refresh", "1")
         const res = await apiFetch(`/api/files/cloud/list?${params.toString()}`)

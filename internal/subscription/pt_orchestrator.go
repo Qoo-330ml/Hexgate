@@ -93,8 +93,10 @@ func (s *Service) MapRemoteToLocalPath(downloaderID, remotePath string) (string,
 			}
 			return filepath.Join(lPref, filepath.FromSlash(rel)), true
 		}
+		// Mappings are configured, but none matched this remote path: do not silently fall back to reading host paths.
+		return "", false
 	}
-	// Fallback: if path already exists directly on host, accept it.
+	// When no path mappings are configured (local downloader sharing host FS), allow direct host path.
 	if _, err := os.Stat(rp); err == nil {
 		return filepath.Clean(rp), true
 	}
@@ -170,7 +172,7 @@ func (s *Service) isLandingBrakeActive(downloaderID string) bool {
 	prefix := "downloader.landing:" + strings.TrimSpace(downloaderID)
 	notices, err := s.store.Subscriptions.ListActiveNotices(s.store.DB, "downloader.landing")
 	if err != nil {
-		return false
+		return true
 	}
 	for _, n := range notices {
 		if strings.HasPrefix(n.DedupeKey, prefix) || strings.EqualFold(strings.TrimSpace(n.TargetID), strings.TrimSpace(downloaderID)) {
@@ -382,36 +384,60 @@ func (s *Service) executePTDelivery(
 	if wantSelective && attempt.InfoHash != "" {
 		selected := preselectedIndices
 		if len(selected) == 0 {
-			if task, gErr := s.downloaders.GetTorrent(ctx, dlID, vfsplugin.DownloaderGetRequest{
+			task, gErr := s.downloaders.GetTorrent(ctx, dlID, vfsplugin.DownloaderGetRequest{
 				InfoHash:     attempt.InfoHash,
 				IncludeFiles: true,
-			}); gErr == nil && task != nil && len(task.Files) > 0 {
-				selected, _ = matchDownloaderFilesToWanted(media, task.Files, units)
-				if len(selected) == 0 && countVideoFiles(task.Files) > 0 {
-					if attempt.OwnedByHexgate {
-						_, _ = s.downloaders.DeleteTasks(ctx, dlID, vfsplugin.DownloaderDeleteRequest{
-							Hashes:      []string{attempt.InfoHash},
-							DeleteFiles: true,
-						})
-					}
-					attempt.Status = database.AttemptStatusFailed
-					attempt.FailureReason = "种子内未匹配到当前缺失剧集，已跳过避免全量下载"
-					_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
-					if !isTrial {
-						s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
-					}
-					return 0, nil, nil
+			})
+			if gErr != nil || task == nil || len(task.Files) == 0 {
+				if attempt.OwnedByHexgate {
+					_, _ = s.downloaders.DeleteTasks(ctx, dlID, vfsplugin.DownloaderDeleteRequest{
+						Hashes:      []string{attempt.InfoHash},
+						DeleteFiles: true,
+					})
 				}
+				attempt.Status = database.AttemptStatusFailed
+				attempt.FailureReason = "挑集模式未能获取种子文件列表，已中止以避免全包下载"
+				_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
+				if !isTrial {
+					s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
+				}
+				return 0, attempt, fmt.Errorf("挑集模式获取种子文件列表失败: %w", gErr)
+			}
+			selected, _ = matchDownloaderFilesToWanted(media, task.Files, units)
+			if len(selected) == 0 && countVideoFiles(task.Files) > 0 {
+				if attempt.OwnedByHexgate {
+					_, _ = s.downloaders.DeleteTasks(ctx, dlID, vfsplugin.DownloaderDeleteRequest{
+						Hashes:      []string{attempt.InfoHash},
+						DeleteFiles: true,
+					})
+				}
+				attempt.Status = database.AttemptStatusFailed
+				attempt.FailureReason = "种子内未匹配到当前缺失剧集，已跳过避免全量下载"
+				_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
+				if !isTrial {
+					s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
+				}
+				return 0, nil, nil
 			}
 		}
 		if len(selected) > 0 {
-			_, _ = s.downloaders.SetFileSelection(ctx, dlID, vfsplugin.DownloaderSelectFilesRequest{
+			if _, selErr := s.downloaders.SetFileSelection(ctx, dlID, vfsplugin.DownloaderSelectFilesRequest{
 				InfoHash:        attempt.InfoHash,
 				SelectedIndices: selected,
-			})
+			}); selErr != nil {
+				attempt.Status = database.AttemptStatusFailed
+				attempt.FailureReason = fmt.Sprintf("设置种子挑集失败，保持暂停避免全包下载: %v", selErr)
+				_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
+				if !isTrial {
+					s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
+				}
+				return 0, attempt, selErr
+			}
 			attempt.SelectedFilesJSON = mustMarshalJSON(selected, "[]")
 		}
-		_ = s.downloaders.Resume(ctx, dlID, attempt.InfoHash)
+		if resErr := s.downloaders.Resume(ctx, dlID, attempt.InfoHash); resErr != nil {
+			return 0, attempt, fmt.Errorf("恢复挑集下载失败: %w", resErr)
+		}
 	}
 
 	if isTrial {
@@ -765,11 +791,19 @@ func (s *Service) startParallelTrialReplacement(ctx context.Context, oldAtt *dat
 
 	// Load subscription rule set or smart policy so trial replacements obey H&R, FreeOnly, MinSeeders, Watchable, etc.
 	var ruleView *RuleSetView
-	if sub.SelectionMode == database.SelectionModeRule && sub.RuleSetID != nil && *sub.RuleSetID > 0 {
-		if rs, rErr := s.store.Subscriptions.GetRuleSetByID(s.store.DB, *sub.RuleSetID); rErr == nil && rs != nil {
-			v := decodeRuleSet(*rs)
-			ruleView = &v
+	if sub.SelectionMode == database.SelectionModeRule {
+		if sub.RuleSetID == nil || *sub.RuleSetID == 0 {
+			return false
 		}
+		rs, rErr := s.store.Subscriptions.GetRuleSetByID(s.store.DB, *sub.RuleSetID)
+		if rErr != nil || rs == nil {
+			return false
+		}
+		v, dErr := decodeRuleSetStrict(*rs)
+		if dErr != nil {
+			return false
+		}
+		ruleView = &v
 	}
 	smartPolicy := matcher.DefaultSmartPolicy()
 	if mem, mErr := s.GetSmartMemory(); mErr == nil {
@@ -942,10 +976,12 @@ func (s *Service) canSafelyDeleteTorrent(oldAtt, newAtt *database.SubscriptionAt
 		respectHR = cfg.Subscription.SeedGuard.RespectHR
 	}
 	if respectHR && oldAtt.CandidateID != nil {
-		if cand, err := s.store.Subscriptions.GetCandidateByID(s.store.DB, *oldAtt.CandidateID); err == nil && cand != nil {
-			if cand.HitAndRun != nil && *cand.HitAndRun {
-				return false, "命中 H&R 保种护栏，保留旧种防止违规"
-			}
+		cand, err := s.store.Subscriptions.GetCandidateByID(s.store.DB, *oldAtt.CandidateID)
+		if err != nil || cand == nil {
+			return false, "无法核验 H&R 候选记录（可能已过期或查询失败），保守保留旧种防止违规"
+		}
+		if cand.HitAndRun != nil && *cand.HitAndRun {
+			return false, "命中 H&R 保种护栏，保留旧种防止违规"
 		}
 	}
 	if newAtt != nil && oldAtt.InfoHash != "" && strings.EqualFold(oldAtt.InfoHash, newAtt.InfoHash) {
@@ -978,6 +1014,8 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 	})
 	if gErr == nil && fullTask != nil {
 		task = fullTask
+	} else if strings.TrimSpace(att.SelectedFilesJSON) != "" && att.SelectedFilesJSON != "[]" && len(task.Files) == 0 {
+		return false, fmt.Errorf("挑集任务完成后获取种子文件列表失败，拒绝回退全目录上传: %w", gErr)
 	}
 
 	savePath := strings.TrimSpace(task.SavePath)
@@ -1026,9 +1064,12 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 		}
 		_ = os.Remove(dst)
 		if linkErr := os.Link(src, dst); linkErr != nil {
+			if !errors.Is(linkErr, syscall.EXDEV) {
+				return false, fmt.Errorf("硬链接暂存文件失败(%s): %w", src, linkErr)
+			}
 			// Cross-device fallback: copy without modifying or moving the original seeding file.
 			if copyErr := copyFilePreservingSource(src, dst); copyErr != nil {
-				return false, fmt.Errorf("暂存文件失败(%s): %w", src, copyErr)
+				return false, fmt.Errorf("跨设备复制暂存文件失败(%s): %w", src, copyErr)
 			}
 			usedCopyFallback = true
 		}
@@ -1052,14 +1093,12 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 		activeUnitIDs = append(activeUnitIDs, u.ID)
 		units = append(units, u)
 	}
-	if len(activeUnitIDs) == 0 {
-		activeUnitIDs = unitIDs
-		units = allUnits
+	if len(activeUnitIDs) > 0 {
+		_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", activeUnitIDs).Updates(map[string]any{
+			"status":     database.WantedStatusUploading,
+			"updated_at": s.now(),
+		}).Error
 	}
-	_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", activeUnitIDs).Updates(map[string]any{
-		"status":     database.WantedStatusUploading,
-		"updated_at": s.now(),
-	}).Error
 
 	outcome, uErr := s.delivery.UploadStagedDir(ctx, StageUploadRequest{
 		StorageID:     att.TargetStorageID,
@@ -1205,9 +1244,12 @@ func collectCompletedLocalMediaFiles(localSaveDir string, task *vfsplugin.Downlo
 				out = append(out, full)
 			}
 		}
-		if len(out) > 0 {
+		if len(out) > 0 || len(selectedSet) > 0 {
 			return out
 		}
+	}
+	if len(selectedSet) > 0 {
+		return nil
 	}
 
 	// Fallback: walk task.RootName under localSaveDir (never walk the entire shared localSaveDir when RootName is empty).

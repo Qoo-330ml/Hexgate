@@ -122,7 +122,7 @@ func afterConfigSaved(cfg gcfg.Config) {
 	reloadHexPoolManager()
 	reloadCronScheduler()
 	reloadCaddyConfig()
-	store.LogSystem("success", "config", "配置已保存")
+	store.LogSystem("success", "system", "配置已保存")
 	syncWeChatWorkMenus(cfg)
 }
 

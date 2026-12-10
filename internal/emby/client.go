@@ -1476,7 +1476,7 @@ func (c *Client) CreateUser(ctx context.Context, username, password string) (*Us
 		return nil, fmt.Errorf("Emby 用户名不能为空")
 	}
 	if password == "" {
-		password = username
+		return nil, fmt.Errorf("Emby 密码不能为空")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint("/Users/New"), nil)
 	if err != nil {

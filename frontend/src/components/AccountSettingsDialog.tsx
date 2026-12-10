@@ -268,7 +268,10 @@ export default function AccountSettingsDialog({
                       src={profile.avatar_url || "/avater.jpg"}
                       alt={profile.display_name}
                       className="h-11 w-11 rounded-md border border-border object-cover"
-                      onError={event => { event.currentTarget.src = "/avater.jpg" }}
+                      onError={event => {
+                        event.currentTarget.onerror = null
+                        event.currentTarget.src = "/avater.jpg"
+                      }}
                     />
                     <div>
                       <div className="text-xs font-medium text-foreground">管理员头像</div>

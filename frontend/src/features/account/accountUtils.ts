@@ -9,8 +9,6 @@ export const defaultCookieEntry: CookieEntry = {
   name: "",
   enabled: true,
   cookie: "",
-  emby_user_id: "",
-  emby_user_name: "",
   owner_emby_user_id: "",
   owner_emby_user_name: "",
   personal_transfer_enabled: false,

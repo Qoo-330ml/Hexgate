@@ -124,7 +124,7 @@ func TestVFSDriverDelegationThroughDualDriver(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	dd, err := NewStorageDualDriver(gcfg.StorageEntry{
+	dd, err := NewPluginInstanceDualDriver(gcfg.PluginInstance{
 		Name:    "quark-box",
 		Type:    "openlist",
 		Enabled: true,
@@ -132,7 +132,7 @@ func TestVFSDriverDelegationThroughDualDriver(t *testing.T) {
 		Token:   "tok-123",
 	})
 	if err != nil {
-		t.Fatalf("NewStorageDualDriver failed: %v", err)
+		t.Fatalf("NewPluginInstanceDualDriver failed: %v", err)
 	}
 	if dd.HasCookie() {
 		t.Fatal("VFS storage driver should report HasCookie() == false")

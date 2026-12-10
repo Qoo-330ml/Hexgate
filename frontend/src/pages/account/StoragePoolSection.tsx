@@ -41,47 +41,6 @@ const STANDARD_INSTANCE_KEYS = new Set([
   "insecure_tls",
 ])
 
-const FALLBACK_MANIFESTS: Record<string, PluginManifest> = {
-  openlist: {
-    id: "openlist",
-    display_name: "OpenList / AList",
-    version: "builtin",
-    api_version: "vfs.v1",
-    capabilities: ["vfs_read", "vfs_write", "tree_export", "search", "upload_stream", "stream_resolve"],
-    default_policy: { api_qps: 0, download_qps: 0, max_concurrent: 0 },
-    config_schema: {
-      fields: [
-        { key: "base_url", label: "服务地址 Base URL", type: "url", required: true, placeholder: "http://127.0.0.1:5244" },
-        { key: "root_path", label: "远程根路径 Root Path", type: "text", default: "/", placeholder: "/" },
-        { key: "token", label: "API Token（优先于账密）", type: "password", placeholder: "可选静态令牌" },
-        { key: "username", label: "用户名（若用 Token 可留空）", type: "text", placeholder: "username" },
-        { key: "password", label: "密码", type: "password", placeholder: "••••••••" },
-        { key: "stream_mode", label: "播放模式", type: "select", default: "auto", options: ["auto", "redirect", "proxy"] },
-        { key: "insecure_tls", label: "跳过 TLS 证书校验", type: "boolean", default: false },
-      ],
-    },
-  },
-  webdav: {
-    id: "webdav",
-    display_name: "WebDAV",
-    version: "builtin",
-    api_version: "vfs.v1",
-    capabilities: ["vfs_read", "vfs_write", "tree_export", "upload_stream", "stream_resolve"],
-    default_policy: { api_qps: 0, download_qps: 0, max_concurrent: 0 },
-    config_schema: {
-      fields: [
-        { key: "base_url", label: "服务地址 Base URL", type: "url", required: true, placeholder: "https://dav.example.com/dav" },
-        { key: "root_path", label: "远程根路径 Root Path", type: "text", default: "/", placeholder: "/" },
-        { key: "username", label: "用户名", type: "text", placeholder: "username" },
-        { key: "password", label: "密码", type: "password", placeholder: "••••••••" },
-        { key: "token", label: "Bearer Token（可选）", type: "password", placeholder: "可选静态令牌" },
-        { key: "stream_mode", label: "播放模式", type: "select", default: "auto", options: ["auto", "redirect", "proxy"] },
-        { key: "insecure_tls", label: "跳过 TLS 证书校验", type: "boolean", default: false },
-      ],
-    },
-  },
-}
-
 const STREAM_MODE_LABELS: Record<string, string> = {
   auto: "自动判断（推荐）",
   redirect: "302 重定向直连",
@@ -114,12 +73,17 @@ export default function StoragePoolSection({ instances, embyUsers, onChange, onN
     ;(async () => {
       try {
         const res = await apiFetch("/api/plugins?category=storage")
-        const data = await res.json()
-        if (active && res.ok && Array.isArray(data.plugins)) {
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) {
+          throw new Error(data.error || `加载存储插件列表失败 (HTTP ${res.status})`)
+        }
+        if (active && Array.isArray(data.plugins)) {
           setDescriptors(data.plugins)
         }
-      } catch {
-        // Fallback manifests handle offline or binary-less dev setups cleanly.
+      } catch (err: unknown) {
+        if (active) {
+          onNotify("error", getErrorMessage(err, "加载存储插件列表失败"))
+        }
       } finally {
         if (active) setLoadingPlugins(false)
       }
@@ -127,10 +91,10 @@ export default function StoragePoolSection({ instances, embyUsers, onChange, onN
     return () => {
       active = false
     }
-  }, [])
+  }, [onNotify])
 
   const manifestMap = useMemo(() => {
-    const map: Record<string, PluginManifest> = { ...FALLBACK_MANIFESTS }
+    const map: Record<string, PluginManifest> = {}
     for (const d of descriptors) {
       if (d?.id && d.manifest) {
         map[normalizePluginType(d.id)] = d.manifest
@@ -152,21 +116,9 @@ export default function StoragePoolSection({ instances, embyUsers, onChange, onN
     const seen = new Set<string>()
     for (const d of descriptors) {
       const id = normalizePluginType(d.id)
-      if (!id || id === "115" || seen.has(id)) continue
+      if (!id || id === "115" || seen.has(id) || !d.manifest) continue
       seen.add(id)
-      ordered.push(d.manifest || FALLBACK_MANIFESTS[id] || {
-        id,
-        display_name: id.toUpperCase(),
-        version: "0.1.0",
-        api_version: "vfs.v1",
-        capabilities: [],
-      })
-    }
-    for (const [id, manifest] of Object.entries(FALLBACK_MANIFESTS)) {
-      if (!seen.has(id)) {
-        seen.add(id)
-        ordered.push(manifest)
-      }
+      ordered.push(d.manifest)
     }
     return ordered
   }, [descriptors])
@@ -359,7 +311,6 @@ export default function StoragePoolSection({ instances, embyUsers, onChange, onN
       }
       if (typeof result.refresh_token === "string" && result.refresh_token) {
         nextExtra.refresh_token = result.refresh_token
-        if (!nextToken) nextToken = result.refresh_token
       }
       const nextName = (cur.name || "").trim() || String(result.account_name || result.user_name || "")
       return {

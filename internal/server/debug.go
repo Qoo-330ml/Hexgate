@@ -28,9 +28,9 @@ func setDebug115(c *gin.Context) {
 	}
 
 	if req.Enabled {
-		store.LogSystem("info", "server", "115 debug 模式已开启，将记录所有 115 API 请求")
+		store.LogSystem("info", "system", "115 debug 模式已开启，将记录所有 115 API 请求")
 	} else {
-		store.LogSystem("info", "server", "115 debug 模式已关闭")
+		store.LogSystem("info", "system", "115 debug 模式已关闭")
 	}
 
 	c.JSON(http.StatusOK, gin.H{

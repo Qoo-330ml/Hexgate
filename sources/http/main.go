@@ -228,7 +228,10 @@ func (i *httpSourceInstance) FetchFeed(ctx context.Context, req vfsplugin.Source
 	if err != nil {
 		return nil, err
 	}
-	items := i.parseItems(raw, limit)
+	items, err := i.parseItems(raw, limit)
+	if err != nil {
+		return nil, err
+	}
 	return &vfsplugin.SourceItemsResponse{Items: items}, nil
 }
 
@@ -252,7 +255,10 @@ func (i *httpSourceInstance) SearchSources(ctx context.Context, req vfsplugin.So
 	if err != nil {
 		return nil, err
 	}
-	items := i.parseItems(raw, limit)
+	items, err := i.parseItems(raw, limit)
+	if err != nil {
+		return nil, err
+	}
 	return &vfsplugin.SourceItemsResponse{Items: items}, nil
 }
 
@@ -310,19 +316,17 @@ func (i *httpSourceInstance) executeRequest(ctx context.Context, pathTmpl, metho
 	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }
 
-func (i *httpSourceInstance) parseItems(raw []byte, limit int) []vfsplugin.SourceItem {
+func (i *httpSourceInstance) parseItems(raw []byte, limit int) ([]vfsplugin.SourceItem, error) {
 	var parsed any
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "HTTP 源返回非 JSON 响应: %v", err)
 	}
 	var node any
 	if strings.TrimSpace(i.itemsPath) != "" {
 		node = extractJSONPath(parsed, i.itemsPath)
 	} else if _, isArr := parsed.([]any); isArr {
 		node = parsed
-	}
-	if _, isArr := node.([]any); !isArr {
-		// Common fallback envelopes
+	} else {
 		for _, path := range []string{"data.items", "data.list", "data.results", "items", "results", "data"} {
 			if candidate := extractJSONPath(parsed, path); candidate != nil {
 				if _, ok := candidate.([]any); ok {
@@ -334,7 +338,7 @@ func (i *httpSourceInstance) parseItems(raw []byte, limit int) []vfsplugin.Sourc
 	}
 	arr, ok := node.([]any)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 
 	out := make([]vfsplugin.SourceItem, 0, min(len(arr), limit))
@@ -398,7 +402,7 @@ func (i *httpSourceInstance) parseItems(raw []byte, limit int) []vfsplugin.Sourc
 			break
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (i *httpSourceInstance) getString(obj map[string]any, logical string, fallbacks ...string) string {

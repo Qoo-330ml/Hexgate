@@ -528,9 +528,12 @@ func (t *torznabInstance) convertRSSItem(ri rssItem, _ int) vfsplugin.SourceItem
 		if encLen := parseFlexibleInt64(enc.Length); encLen > 0 && sizeBytes == 0 {
 			sizeBytes = encLen
 		}
-		if strings.TrimSpace(enc.URL) != "" {
-			if strings.Contains(strings.ToLower(enc.Type), "bittorrent") || dlURL == "" {
-				dlURL = strings.TrimSpace(enc.URL)
+		if u := strings.TrimSpace(enc.URL); u != "" {
+			encType := strings.ToLower(strings.TrimSpace(enc.Type))
+			if strings.Contains(encType, "bittorrent") {
+				dlURL = u
+			} else if dlURL == "" && (encType == "" || encType == "application/octet-stream" || strings.HasPrefix(strings.ToLower(u), "magnet:") || strings.Contains(strings.ToLower(u), ".torrent")) {
+				dlURL = u
 			}
 		}
 	}

@@ -128,7 +128,7 @@ func (r *Redir302) serveStorageStream(w http.ResponseWriter, req *http.Request, 
 		embyUserID = embyUserIDFromRequest(req)
 	}
 	if strings.TrimSpace(embyUserID) == "" {
-		if cachedUserID, ok := loadTimedString(&r.sourceUserCache, embyStorageCacheValue(storageName, filePath)); ok {
+		if cachedUserID, ok := loadTimedString(&r.sourceUserCache, clientIP+"|"+embyStorageCacheValue(storageName, filePath)); ok {
 			embyUserID = cachedUserID
 		}
 	}
@@ -137,7 +137,8 @@ func (r *Redir302) serveStorageStream(w http.ResponseWriter, req *http.Request, 
 		if r.logger != nil {
 			r.logger.Warn("storage entry not found", zap.String("storage", storageName), zap.String("path", filePath))
 		}
-		return r.proxyEmbyOrNext(w, req, next)
+		http.Error(w, "未找到对应的存储实例", http.StatusNotFound)
+		return nil
 	}
 
 	sourceKey := playbackSourceKey(storageName + ":" + filePath)
@@ -156,7 +157,8 @@ func (r *Redir302) serveStorageStream(w http.ResponseWriter, req *http.Request, 
 				zap.String("path", filePath),
 				zap.Error(err))
 		}
-		return r.proxyEmbyOrNext(w, req, next)
+		http.Error(w, "解析存储播放直链失败", http.StatusBadGateway)
+		return nil
 	}
 
 	if !r.acquireReadSlot(entry.name, sourceKey, clientIP, userAgent) {

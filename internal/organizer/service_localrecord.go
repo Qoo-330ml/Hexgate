@@ -50,7 +50,7 @@ func (s *Service) ReorganizeRecord(ctx context.Context, id uint, req ManualReorg
 		return nil, err
 	}
 	pathCache := newOrganizerPathCache(drv)
-	file, err := resolveRemoteOrganizerRecordFile(ctx, pathCache, drv, record, s.store)
+	file, err := resolveRemoteOrganizerRecordFile(ctx, pathCache, drv, record)
 	if err != nil {
 		message := fmt.Sprintf("手动定位失败: %v", err)
 		_ = s.store.UpdateOrganizerRecord(record.ID, map[string]any{"status": "failed", "message": message, "manual_override": true})

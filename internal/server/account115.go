@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -143,7 +145,10 @@ func signIn115(c *gin.Context) {
 		CookieType string `json:"cookie_type"`
 	}
 	if c.Request.Body != nil && c.Request.ContentLength != 0 {
-		_ = c.ShouldBindJSON(&req)
+		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "请求格式错误"})
+			return
+		}
 	}
 
 	cfg, err := gcfg.Load(configPath)
@@ -281,7 +286,7 @@ func list115Folders(c *gin.Context) {
 
 	requested := strings.TrimSpace(c.Query("driver_name"))
 	if requested != "" {
-		if storage := cfg.FindStorageByName(requested); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), requested) {
+		if storage := cfg.FindStoragePluginByName(requested); storage != nil && strings.EqualFold(strings.TrimSpace(storage.Name), requested) {
 			listStorageFolders(c)
 			return
 		}
@@ -289,7 +294,7 @@ func list115Folders(c *gin.Context) {
 
 	driverRef := findFolderBrowserDriverRef(cfg, requested)
 	if driverRef == nil {
-		if requested == "" && cfg.FindStorageByName("") != nil {
+		if requested == "" && cfg.FirstActiveStoragePlugin() != nil {
 			listStorageFolders(c)
 			return
 		}
