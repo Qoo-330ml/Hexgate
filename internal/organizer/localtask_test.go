@@ -407,3 +407,137 @@ func TestProcessLocalDirOrganizesSeasonZeroSpecials(t *testing.T) {
 		t.Fatalf("unexpected stats: %+v", stats)
 	}
 }
+
+func TestProcessLocalDirDoesNotQueryContainerDirNameAsMediaTitle(t *testing.T) {
+	root := t.TempDir()
+	movieDir := filepath.Join(root, "movie")
+	tvDir := filepath.Join(root, "tv")
+	movieFile := filepath.Join(movieDir, "The Two Lives of Li Ermao 2019 1080p H264 AAC-AL.mkv")
+	tvFile := filepath.Join(tvDir, "Signal.2016.S02E01.1080p.HMAX.WEB-DL.DDP2.0.H.264-CMCAV.mkv")
+	for _, p := range []string{movieFile, tvFile} {
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("video"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var movieQueries []string
+	var tvQueries []string
+	tmdb := NewTMDBClient("api-key", "zh-CN", "CN")
+	tmdb.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		q := req.URL.Query().Get("query")
+		var body string
+		switch req.URL.Path {
+		case "/3/search/movie":
+			movieQueries = append(movieQueries, q)
+			if strings.EqualFold(q, "movie") {
+				t.Fatalf("must not query generic container dir name %q as movie title", q)
+			}
+			body = `{"results":[{"id":101,"title":"李二毛的双重生活","original_title":"The Two Lives of Li Ermao","release_date":"2019-10-05","vote_average":8,"popularity":10}]}`
+		case "/3/movie/101":
+			body = `{"id":101,"title":"李二毛的双重生活","original_title":"The Two Lives of Li Ermao","original_language":"zh","release_date":"2019-10-05","genres":[]}`
+		case "/3/search/tv":
+			tvQueries = append(tvQueries, q)
+			if strings.EqualFold(q, "tv") {
+				t.Fatalf("must not query generic container dir name %q as tv title", q)
+			}
+			body = `{"results":[{"id":202,"name":"信号","original_name":"시그널","first_air_date":"2016-01-22","vote_average":9,"popularity":20}]}`
+		case "/3/tv/202":
+			body = `{"id":202,"name":"信号","original_name":"시그널","original_language":"ko","first_air_date":"2016-01-22","genres":[],"origin_country":["KR"]}`
+		default:
+			t.Fatalf("unexpected TMDB path: %s", req.URL.Path)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	})
+
+	task := gcfg.OrganizerTask{
+		Name:          "local",
+		MovieDestPath: filepath.Join(root, "dest", "movie"),
+		TVDestPath:    filepath.Join(root, "dest", "tv"),
+		LocalMode:     "copy",
+	}
+	stats := &localRunStats{}
+	var moved []string
+	op := func(src, dst string) error {
+		moved = append(moved, src+" -> "+dst)
+		return nil
+	}
+
+	svc := &Service{}
+	svc.processLocalDir(context.Background(), tmdb, &task, map[string]bool{".mkv": true}, op, localFileEntry{Name: "movie", Path: movieDir, IsDir: true}, 0, stats, nil, nil)
+	svc.processLocalDir(context.Background(), tmdb, &task, map[string]bool{".mkv": true}, op, localFileEntry{Name: "tv", Path: tvDir, IsDir: true}, 0, stats, nil, nil)
+
+	if len(movieQueries) == 0 || !strings.Contains(movieQueries[0], "Li Ermao") {
+		t.Fatalf("unexpected movie queries: %#v", movieQueries)
+	}
+	if len(tvQueries) == 0 || !strings.EqualFold(tvQueries[0], "Signal") {
+		t.Fatalf("unexpected tv queries: %#v", tvQueries)
+	}
+	wantMovie := movieFile + " -> " + filepath.Join(task.MovieDestPath, "李二毛的双重生活 (2019)", "李二毛的双重生活 (2019).mkv")
+	wantTV := tvFile + " -> " + filepath.Join(task.TVDestPath, "信号 (2016)", "Season 2", "信号 - S02E01.mkv")
+	if len(moved) != 2 || moved[0] != wantMovie || moved[1] != wantTV {
+		t.Fatalf("moved = %#v\nwant: [%q, %q]", moved, wantMovie, wantTV)
+	}
+	if stats.success != 2 || stats.movieCount != 1 || stats.tvCount != 1 || stats.failed != 0 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+}
+
+func TestReadLocalDirSkipsHiddenAndSystemEntries(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{".hexgate-staging", "@eaDir", "#recycle", "NormalShow"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{".DS_Store", ".abc123.parts", "Thumbs.db", "Movie.2024.mkv"} {
+		if err := os.WriteFile(filepath.Join(root, file), []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	entries, err := readLocalDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || entries[0].Name != "Movie.2024.mkv" || entries[1].Name != "NormalShow" {
+		t.Fatalf("entries = %#v, want only [Movie.2024.mkv, NormalShow]", entries)
+	}
+}
+
+func TestProcessLocalStandaloneVideoRoutesEpisodesToTVDest(t *testing.T) {
+	root := t.TempDir()
+	epPath := filepath.Join(root, "Test.Show.S03E13.1080p.WEB-DL.mkv")
+	if err := os.WriteFile(epPath, []byte("video"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	tmdb := newLocalTaskTestTMDB(t)
+	task := gcfg.OrganizerTask{
+		Name:          "local",
+		MovieDestPath: filepath.Join(root, "dest", "movie"),
+		TVDestPath:    filepath.Join(root, "dest", "tv"),
+		LocalMode:     "copy",
+	}
+	stats := &localRunStats{}
+	var moved []string
+
+	(&Service{}).processLocalStandaloneVideo(context.Background(), tmdb, &task, func(src, dst string) error {
+		moved = append(moved, src+" -> "+dst)
+		return nil
+	}, localFileEntry{Name: filepath.Base(epPath), Path: epPath, Size: 5}, 0, stats, nil, nil)
+
+	want := epPath + " -> " + filepath.Join(task.TVDestPath, "测试剧 (2024)", "Season 3", "测试剧 - S03E13.mkv")
+	if len(moved) != 1 || moved[0] != want {
+		t.Fatalf("moved = %#v, want [%q]", moved, want)
+	}
+	if stats.tvCount != 1 || stats.movieCount != 0 || stats.success != 1 || stats.failed != 0 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+}

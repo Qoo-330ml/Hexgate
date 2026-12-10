@@ -324,17 +324,7 @@ func (s *Service) RunLocalTaskAndHint(ctx context.Context, index int, hint *Medi
 		if entry.IsDir {
 			s.processLocalDir(ctx, tmdb, &task, mediaExts, fileOp, entry, index, stats, cfg.Movie, cfg.TV, skipIndex)
 		} else if isVideoFile(entry.Name, mediaExts) {
-			if tooSmall(entry.Size, task.MinVideoSizeMB) {
-				stats.skipped++
-				s.log("info", "跳过过小视频文件 | 文件=%s | 原因=体积 %dMB 小于阈值 %dMB", entry.Name, entry.Size/1024/1024, task.MinVideoSizeMB)
-				continue
-			}
-			if strings.TrimSpace(task.MovieDestPath) == "" {
-				stats.skipped++
-				s.log("info", "跳过散落视频文件 | 文件=%s | 原因=未配置电影目标目录", entry.Name)
-				continue
-			}
-			s.processLocalMovieFile(ctx, tmdb, &task, fileOp, entry, index, stats, cfg.Movie, skipIndex)
+			s.processLocalStandaloneVideo(ctx, tmdb, &task, fileOp, entry, index, stats, cfg.Movie, cfg.TV, skipIndex)
 		}
 	}
 
@@ -397,27 +387,7 @@ func (s *Service) runManualLocalTask(ctx context.Context, cfg *gcfg.Config, inde
 			stats.skipped++
 			continue
 		}
-		if tooSmall(entry.Size, task.MinVideoSizeMB) {
-			stats.skipped++
-			s.log("info", "跳过过小视频文件 | 文件=%s | 原因=体积 %dMB 小于阈值 %dMB", entry.Name, entry.Size/1024/1024, task.MinVideoSizeMB)
-			continue
-		}
-		if isEpisodeName(entry.Name) && task.TVDestPath != "" {
-			parsed := ParseMediaName(entry.Name)
-			stats.processed++
-			match, err := s.resolveMediaMatch(ctx, tmdb, "tv", parsed.Title, 0, entry.Name, nil)
-			if err != nil {
-				stats.failed++
-				s.log("error", "TMDB 搜索剧集失败 | 文件=%s | 错误=%v", entry.Name, err)
-				s.createOrganizerRecord(index, task, "tv", entry.Name, entry.Path, parsed, nil, "", "", "failed", err.Error())
-				continue
-			}
-			showDir := filepath.Join(categoryDestPath(task.TVDestPath, match, cfg.TV), movieBaseName(match))
-			s.processLocalSeasonVideos(ctx, tmdb, &task, fileOp, match, showDir, parsed.Season, []localFileEntry{entry}, index, stats, "tv")
-			stats.tvCount++
-			continue
-		}
-		s.processLocalMovieFile(ctx, tmdb, &task, fileOp, entry, index, stats, cfg.Movie, skipIndex)
+		s.processLocalStandaloneVideo(ctx, tmdb, &task, fileOp, entry, index, stats, cfg.Movie, cfg.TV, skipIndex)
 	}
 
 	elapsed := time.Since(startTime).Round(time.Millisecond)
@@ -477,6 +447,9 @@ func readLocalDir(path string) ([]localFileEntry, error) {
 	}
 	entries := make([]localFileEntry, 0, len(dirEntries))
 	for _, de := range dirEntries {
+		if shouldIgnoreLocalEntryName(de.Name()) {
+			continue
+		}
 		info, err := de.Info()
 		if err != nil {
 			continue
@@ -523,6 +496,16 @@ func (s *Service) processLocalDir(ctx context.Context, tmdb *TMDBClient, task *g
 		return
 	}
 
+	if isGenericContainerDirName(dir.Name) {
+		for _, subDir := range subDirs {
+			s.processLocalDir(ctx, tmdb, task, mediaExts, fileOp, subDir, taskIndex, stats, moviePolicy, tvPolicy, skipIndex)
+		}
+		for _, video := range videos {
+			s.processLocalStandaloneVideo(ctx, tmdb, task, fileOp, video, taskIndex, stats, moviePolicy, tvPolicy, skipIndex)
+		}
+		return
+	}
+
 	if isLocalSeriesDir(subDirs, videos) {
 		if task.TVDestPath == "" {
 			stats.skipped += len(videos)
@@ -556,6 +539,57 @@ func isLocalSeriesDir(subDirs []localFileEntry, videos []localFileEntry) bool {
 		}
 	}
 	return false
+}
+
+func (s *Service) processLocalStandaloneVideo(ctx context.Context, tmdb *TMDBClient, task *gcfg.OrganizerTask, fileOp localOpFunc, file localFileEntry, taskIndex int, stats *localRunStats, moviePolicy, tvPolicy gcfg.CategoryPolicy, skipIndexes ...*localSkipIndex) {
+	if tooSmall(file.Size, task.MinVideoSizeMB) {
+		stats.skipped++
+		s.log("info", "跳过过小视频文件 | 文件=%s | 原因=体积 %dMB 小于阈值 %dMB", file.Name, file.Size/1024/1024, task.MinVideoSizeMB)
+		return
+	}
+	if isEpisodeName(file.Name) {
+		if strings.TrimSpace(task.TVDestPath) == "" {
+			stats.skipped++
+			s.log("info", "跳过散落剧集文件 | 文件=%s | 原因=未配置剧集目标目录", file.Name)
+			return
+		}
+		s.processLocalTVFile(ctx, tmdb, task, fileOp, file, taskIndex, stats, tvPolicy, skipIndexes...)
+		return
+	}
+	if strings.TrimSpace(task.MovieDestPath) == "" {
+		stats.skipped++
+		s.log("info", "跳过散落电影文件 | 文件=%s | 原因=未配置电影目标目录", file.Name)
+		return
+	}
+	s.processLocalMovieFile(ctx, tmdb, task, fileOp, file, taskIndex, stats, moviePolicy, skipIndexes...)
+}
+
+func (s *Service) processLocalTVFile(ctx context.Context, tmdb *TMDBClient, task *gcfg.OrganizerTask, fileOp localOpFunc, file localFileEntry, taskIndex int, stats *localRunStats, tvPolicy gcfg.CategoryPolicy, skipIndexes ...*localSkipIndex) {
+	if s.shouldSkipLocalEntry(taskIndex, file, skipIndexes...) {
+		stats.skipped++
+		return
+	}
+	parsed := ParseMediaName(file.Name)
+	if ShouldSkipEpisode(parsed) {
+		stats.skipped++
+		s.log("info", "跳过非正片附加内容 | 文件=%s", file.Name)
+		return
+	}
+	stats.processed++
+	match, err := s.resolveMediaMatch(ctx, tmdb, "tv", parsed.Title, parsed.Year, file.Name, nil)
+	if err != nil {
+		stats.failed++
+		s.log("error", "TMDB 搜索剧集失败 | 文件=%s | 错误=%v", file.Name, err)
+		s.createOrganizerRecord(taskIndex, *task, "tv", file.Name, file.Path, parsed, nil, "", "", "failed", err.Error())
+		return
+	}
+	season := parsed.Season
+	if season <= 0 && !hasExplicitSeasonMarker(file.Name) {
+		season = 1
+	}
+	showDir := filepath.Join(categoryDestPath(task.TVDestPath, match, tvPolicy), movieBaseName(match))
+	s.processLocalSeasonVideos(ctx, tmdb, task, fileOp, match, showDir, season, []localFileEntry{file}, taskIndex, stats, "tv")
+	stats.tvCount++
 }
 
 func (s *Service) processLocalMovieFile(ctx context.Context, tmdb *TMDBClient, task *gcfg.OrganizerTask, fileOp localOpFunc, file localFileEntry, taskIndex int, stats *localRunStats, moviePolicy gcfg.CategoryPolicy, skipIndexes ...*localSkipIndex) {
@@ -608,7 +642,12 @@ func (s *Service) processLocalMovieDir(ctx context.Context, tmdb *TMDBClient, ta
 	}
 	stats.processed++
 	parsed := ParseMediaName(dir.Name)
-	match, err := s.resolveMediaMatch(ctx, tmdb, "movie", parsed.Title, parsed.Year, dir.Name, nil, parsed.AlternateTitle)
+	rawName := dir.Name
+	if parsed.Title == "" && len(videos) > 0 {
+		parsed = ParseMediaName(videos[0].Name)
+		rawName = videos[0].Name
+	}
+	match, err := s.resolveMediaMatch(ctx, tmdb, "movie", parsed.Title, parsed.Year, rawName, nil, parsed.AlternateTitle)
 	if err != nil {
 		stats.failed++
 		s.log("error", "TMDB 搜索电影失败 | 目录=%s | 错误=%v", dir.Name, err)
@@ -659,7 +698,12 @@ func (s *Service) processLocalTVDir(ctx context.Context, tmdb *TMDBClient, task 
 	videos = s.filterPendingLocalEntries(taskIndex, videos, stats, skipIndex)
 	stats.processed++
 	parsed := ParseMediaName(dir.Name)
-	match, err := s.resolveMediaMatch(ctx, tmdb, "tv", parsed.Title, 0, dir.Name, nil)
+	rawName := dir.Name
+	if (parsed.Title == "" || looksLikeSeasonDir(dir.Name)) && len(videos) > 0 {
+		parsed = ParseMediaName(videos[0].Name)
+		rawName = videos[0].Name
+	}
+	match, err := s.resolveMediaMatch(ctx, tmdb, "tv", parsed.Title, parsed.Year, rawName, nil)
 	if err != nil {
 		stats.failed++
 		s.log("error", "TMDB 搜索剧集失败 | 目录=%s | 错误=%v", dir.Name, err)

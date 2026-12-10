@@ -163,6 +163,168 @@ func looksLikeSeasonDir(name string) bool {
 	return isSeasonDirectoryName(name)
 }
 
+var genericContainerDirNames = map[string]bool{
+	// 英文常见媒体分类 / 下载容器 / 画质目录
+	"movie":         true,
+	"movies":        true,
+	"film":          true,
+	"films":         true,
+	"cinema":        true,
+	"tv":            true,
+	"tvs":           true,
+	"tvshow":        true,
+	"tvshows":       true,
+	"series":        true,
+	"show":          true,
+	"shows":         true,
+	"drama":         true,
+	"dramas":        true,
+	"anime":         true,
+	"animes":        true,
+	"animation":     true,
+	"cartoon":       true,
+	"cartoons":      true,
+	"donghua":       true,
+	"variety":       true,
+	"documentary":   true,
+	"documentaries": true,
+	"doc":           true,
+	"docs":          true,
+	"short":         true,
+	"shorts":        true,
+	"kids":          true,
+	"children":      true,
+	"video":         true,
+	"videos":        true,
+	"media":         true,
+	"download":      true,
+	"downloads":     true,
+	"complete":      true,
+	"completed":     true,
+	"incoming":      true,
+	"inbox":         true,
+	"unsorted":      true,
+	"temp":          true,
+	"tmp":           true,
+	"staging":       true,
+	"transfer":      true,
+	"share":         true,
+	"public":        true,
+	"all":           true,
+	"other":         true,
+	"others":        true,
+	"misc":          true,
+	"4k":            true,
+	"uhd":           true,
+	"hd":            true,
+	"1080p":         true,
+	"2160p":         true,
+	"remux":         true,
+	"bluray":        true,
+	"webdl":         true,
+	"hdr":           true,
+	"dv":            true,
+	// 中文常见媒体分类 / 下载容器目录
+	"电影":   true,
+	"影片":   true,
+	"外语电影": true,
+	"华语电影": true,
+	"国产电影": true,
+	"欧美电影": true,
+	"日韩电影": true,
+	"动画电影": true,
+	"纪录电影": true,
+	"院线电影": true,
+	"剧集":   true,
+	"电视剧":  true,
+	"连续剧":  true,
+	"国产剧":  true,
+	"大陆剧":  true,
+	"内地剧":  true,
+	"港剧":   true,
+	"台剧":   true,
+	"港台剧":  true,
+	"韩剧":   true,
+	"日剧":   true,
+	"日韩剧":  true,
+	"美剧":   true,
+	"英剧":   true,
+	"欧美剧":  true,
+	"泰剧":   true,
+	"海外剧":  true,
+	"外语剧":  true,
+	"短剧":   true,
+	"网剧":   true,
+	"动画":   true,
+	"动漫":   true,
+	"番剧":   true,
+	"日番":   true,
+	"国番":   true,
+	"国漫":   true,
+	"日漫":   true,
+	"新番":   true,
+	"儿童":   true,
+	"少儿":   true,
+	"亲子":   true,
+	"综艺":   true,
+	"纪录片":  true,
+	"记录片":  true,
+	"纪实":   true,
+	"体育":   true,
+	"演唱会":  true,
+	"音乐":   true,
+	"其他":   true,
+	"其它":   true,
+	"未分类":  true,
+	"待整理":  true,
+	"网盘转存": true,
+	"转存":   true,
+	"下载":   true,
+	"已完成":  true,
+	"视频":   true,
+	"影视":   true,
+	"影音":   true,
+	"资源":   true,
+	"每日更新": true,
+	"最新":   true,
+	"高清":   true,
+	"合集":   true,
+}
+
+// isGenericContainerDirName reports whether name is a generic category/bucket
+// folder (such as "movie", "tv", "downloads", "国产剧") rather than a specific
+// movie or TV show title. Such directories must be descended into instead of
+// being queried against TMDB as a media title.
+func isGenericContainerDirName(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if genericContainerDirNames[lower] {
+		return true
+	}
+	compact := strings.NewReplacer(" ", "", "_", "", "-", "", ".", "").Replace(lower)
+	return genericContainerDirNames[compact]
+}
+
+// shouldIgnoreLocalEntryName skips hidden files/directories (e.g. .hexgate-staging,
+// .DS_Store, qBittorrent .parts) and common NAS metadata directories during local scans.
+func shouldIgnoreLocalEntryName(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return true
+	}
+	if strings.HasPrefix(trimmed, ".") {
+		return true
+	}
+	switch strings.ToLower(trimmed) {
+	case "@eadir", "#recycle", "@recycle", "$recycle.bin", "system volume information", "thumbs.db":
+		return true
+	}
+	return false
+}
+
 func (s *Service) processFolder(ctx context.Context, drv *dualdriver.DualDriver, tmdb *TMDBClient, task gcfg.OrganizerTask, mediaExts map[string]bool, rootPath string, folder vfs.File, movieDestID, tvDestID string) error {
 	items, err := drv.ListFiles(ctx, folder.ID)
 	if err != nil {

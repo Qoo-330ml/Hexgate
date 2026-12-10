@@ -619,3 +619,45 @@ func TestPlanFromTreeLockedTVAllowsSpecialSeasonFiles(t *testing.T) {
 	}
 	t.Fatalf("missing move target %q in %+v", want, plan.Actions)
 }
+
+func TestPlanDirectoryResourceSkipsGenericContainerDirsWithDirectFiles(t *testing.T) {
+	mediaExts := map[string]bool{".mkv": true}
+	root := buildTreeFromPaths("video/待整理", []string{
+		"movie/The Two Lives of Li Ermao 2019 1080p H264 AAC-AL.mkv",
+		"tv/Signal.2016.S02E01.1080p.HMAX.WEB-DL.DDP2.0.H.264-CMCAV.mkv",
+	}, mediaExts)
+
+	for _, dirPath := range []string{"video/待整理/movie", "video/待整理/tv"} {
+		dirNode := findTreeNode(root, dirPath)
+		if dirNode == nil {
+			t.Fatalf("missing node %q", dirPath)
+		}
+		planned, err := (&Service{}).planDirectoryResource(
+			context.Background(), nil, 0, gcfg.OrganizerTask{}, mediaExts, dirNode,
+			"video/电影", "video/剧集", nil, nil, &organizerPlan{}, &runStats{}, nil,
+		)
+		if err != nil {
+			t.Fatalf("planDirectoryResource(%q) returned error: %v", dirPath, err)
+		}
+		if planned {
+			t.Fatalf("generic container directory %q must not be planned directly as a media resource", dirPath)
+		}
+	}
+
+	plan, stats := (&Service{}).planFromTree(
+		context.Background(), newLocalTaskTestTMDB(t), 0, gcfg.OrganizerTask{}, mediaExts, root,
+		"video/电影", "video/剧集", nil, nil, nil,
+	)
+	if stats.failed != 0 || stats.processed != 2 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+	var moveTargets []string
+	for _, action := range plan.Actions {
+		if action.Kind == "move" {
+			moveTargets = append(moveTargets, action.TargetPath)
+		}
+	}
+	if len(moveTargets) != 2 {
+		t.Fatalf("moveTargets = %#v, want 2", moveTargets)
+	}
+}

@@ -338,6 +338,9 @@ func (s *Service) planDirectoryResource(ctx context.Context, tmdb *TMDBClient, t
 			return true, s.planMovieDirectoryResource(ctx, tmdb, taskIndex, task, dir, videos[0], movieDestPath, moviePolicy, plan, stats, hint)
 		}
 	}
+	if !mediaContext.IsLocked() && isGenericContainerDirName(dir.Name) {
+		return false, nil
+	}
 	if shouldPlanTVDirectoryResource(dir, videos, mediaExts) {
 		if tvDestPath == "" {
 			stats.skipped += len(videos)
@@ -359,7 +362,12 @@ func (s *Service) planDirectoryResource(ctx context.Context, tmdb *TMDBClient, t
 
 func (s *Service) planMovieDirectoryResource(ctx context.Context, tmdb *TMDBClient, taskIndex int, task gcfg.OrganizerTask, dir, video *treeNode, movieDestPath string, policy gcfg.CategoryPolicy, plan *organizerPlan, stats *runStats, hint *MediaHint) error {
 	parsed := ParseMediaName(dir.Name)
-	match, err := s.resolveMediaMatch(ctx, tmdb, "movie", parsed.Title, parsed.Year, dir.Name, hint, parsed.AlternateTitle)
+	rawName := dir.Name
+	if parsed.Title == "" && video != nil {
+		parsed = ParseMediaName(video.Name)
+		rawName = video.Name
+	}
+	match, err := s.resolveMediaMatch(ctx, tmdb, "movie", parsed.Title, parsed.Year, rawName, hint, parsed.AlternateTitle)
 	if err != nil {
 		s.createPipelineOrganizerRecord(taskIndex, task, "movie", video.Name, video.Path, parsed, nil, "", "", "failed", err.Error(), hint.pipelineJobID())
 		return err
