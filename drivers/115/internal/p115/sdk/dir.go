@@ -124,6 +124,47 @@ func (c *Pan115Client) ListPage(dirID string, offset, limit int64, opts ...ListO
 	return &files, nil
 }
 
+// ListFlatPage fetches a single page of descendant files under dirID using show_dir=0
+// (flat recursive file listing without folders). It returns the non-directory files on the page,
+// the raw item count returned by 115, total count reported by 115, and the next offset.
+func (c *Pan115Client) ListFlatPage(dirID string, offset, limit int64) ([]File, int, int64, int64, error) {
+	if isCalledByAlistV3() {
+		return nil, 0, 0, offset, ErrorNotSupportAlist
+	}
+	if limit <= 0 || limit > MaxDirPageLimit {
+		limit = MaxDirPageLimit
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	req := c.NewRequest().ForceContentType("application/json;charset=UTF-8")
+	result, err := GetFiles(
+		req,
+		dirID,
+		WithApiURL(ApiFileList),
+		WithShowDirEnable(false),
+		WithLimit(limit),
+		WithOffset(offset),
+	)
+	if err != nil {
+		return nil, 0, 0, offset, err
+	}
+	rawCount := len(result.Files)
+	files := make([]File, 0, rawCount)
+	for _, fileInfo := range result.Files {
+		f := *(&File{}).from(&fileInfo)
+		if f.IsDirectory {
+			continue
+		}
+		files = append(files, f)
+	}
+	nextOffset := int64(result.Offset) + limit
+	if nextOffset <= offset {
+		nextOffset = offset + int64(rawCount)
+	}
+	return files, rawCount, int64(result.Count), nextOffset, nil
+}
+
 func GetFiles(req *resty.Request, dirID string, opts ...GetFileOptions) (*FileListResp, error) {
 	if dirID == "" {
 		dirID = "0"

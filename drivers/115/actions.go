@@ -846,6 +846,47 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 			Data: map[string]any{"entries": entries},
 		}, nil
 
+	case "list_flat_files":
+		dirID := paramString(params, "dir_id")
+		rootPath := paramString(params, "root_path")
+		maxFiles := paramInt(params, "max_files")
+		exts := paramStringSlice(params, "extensions")
+		if dirID == "" {
+			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "dir_id is required")
+		}
+		callCtx := ctx
+		if raw, exists := params["background"]; exists {
+			if bg, ok := raw.(bool); ok && bg {
+				callCtx = p115.WithBackgroundPriority(ctx)
+			}
+		}
+		var extFilter func(models.File) bool
+		if len(exts) > 0 {
+			extSet := make(map[string]struct{}, len(exts))
+			for _, e := range exts {
+				if norm := strings.ToLower(strings.TrimSpace(e)); norm != "" {
+					extSet[norm] = struct{}{}
+				}
+			}
+			if len(extSet) > 0 {
+				extFilter = func(f models.File) bool {
+					_, ok := extSet[strings.ToLower(filepath.Ext(f.Name))]
+					return ok
+				}
+			}
+		}
+		files, truncated, err := i.driver.ListFlatFilesWithPaths(callCtx, dirID, rootPath, maxFiles, extFilter)
+		if err != nil {
+			return nil, map115Error("list flat files", err)
+		}
+		return &vfsplugin.ActionResponse{
+			OK: true,
+			Data: map[string]any{
+				"entries":   toPluginEntries(files),
+				"truncated": truncated,
+			},
+		}, nil
+
 	case "get_file_by_pickcode":
 		pc := paramString(params, "pick_code")
 		if pc == "" {

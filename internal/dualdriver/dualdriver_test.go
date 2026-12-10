@@ -10,6 +10,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
 type stubVFSDriver struct {
@@ -156,5 +157,71 @@ func TestVFSDriverDelegationThroughDualDriver(t *testing.T) {
 	}
 	if dl.URL != "https://cdn.example.com/Movie.mkv" {
 		t.Fatalf("unexpected download URL: %q", dl.URL)
+	}
+}
+
+type stubLongActionVFSDriver struct {
+	stubVFSDriver
+	lastActionID string
+	lastParams   map[string]any
+	usedLong     bool
+	resp         *vfsplugin.ActionResponse
+	err          error
+}
+
+func (s *stubLongActionVFSDriver) ExecuteAction(_ context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error) {
+	s.lastActionID = actionID
+	s.lastParams = params
+	s.usedLong = false
+	return s.resp, s.err
+}
+
+func (s *stubLongActionVFSDriver) ExecuteActionLong(_ context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error) {
+	s.lastActionID = actionID
+	s.lastParams = params
+	s.usedLong = true
+	return s.resp, s.err
+}
+
+func TestDualDriverListFlatFilesWithPaths(t *testing.T) {
+	stub := &stubLongActionVFSDriver{
+		stubVFSDriver: stubVFSDriver{kind: vfs.Kind115, name: "acc115"},
+		resp: &vfsplugin.ActionResponse{
+			OK: true,
+			Data: map[string]any{
+				"truncated": true,
+				"entries": []vfsplugin.Entry{
+					{
+						ID:       "f1",
+						ParentID: "cid_s1",
+						Name:     "Show.S01E01.mkv",
+						Path:     "video/Show/Season 01/Show.S01E01.mkv",
+						Size:     2048,
+						Hash:     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+						Ref:      "pc_1",
+					},
+				},
+			},
+		},
+	}
+	d := NewVFSDriver(stub)
+	files, truncated, err := d.ListFlatFilesWithPaths(
+		vfs.WithBackgroundPriority(context.Background()),
+		"cid_root",
+		"/video/Show",
+		500,
+		[]string{".mkv", ".mp4"},
+	)
+	if err != nil {
+		t.Fatalf("ListFlatFilesWithPaths error: %v", err)
+	}
+	if !stub.usedLong || stub.lastActionID != "list_flat_files" {
+		t.Fatalf("expected ExecuteActionLong(list_flat_files), got usedLong=%v action=%q", stub.usedLong, stub.lastActionID)
+	}
+	if bg, _ := stub.lastParams["background"].(bool); !bg {
+		t.Fatalf("expected background=true in params, got %+v", stub.lastParams)
+	}
+	if !truncated || len(files) != 1 || files[0].PickCode != "pc_1" || files[0].Sha1 != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" {
+		t.Fatalf("unexpected result: truncated=%v files=%+v", truncated, files)
 	}
 }

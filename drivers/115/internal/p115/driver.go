@@ -695,6 +695,134 @@ func (d *Driver115) DownloadDirs(ctx context.Context, dirPickCode, rootID, rootP
 	return d.downloadDirs(ctx, dirPickCode, rootID, rootPath, true)
 }
 
+func buildDirPathResolver(rootID, rootPath string, folders []downloadDirFolder) func(string) string {
+	cleanRoot := strings.Trim(filepath.Clean(rootPath), "/")
+	if cleanRoot == "." {
+		cleanRoot = ""
+	}
+	dirNodes := map[string]downloadDirFolder{
+		rootID: {ID: rootID, Name: filepath.Base(cleanRoot), ParentID: "0"},
+	}
+	for _, folder := range folders {
+		if folder.ID != "" {
+			dirNodes[folder.ID] = folder
+		}
+	}
+	dirPathCache := map[string]string{rootID: cleanRoot, "0": ""}
+	visiting := map[string]bool{}
+	var resolveDirPath func(string) string
+	resolveDirPath = func(id string) string {
+		if p, ok := dirPathCache[id]; ok {
+			return p
+		}
+		if visiting[id] {
+			return cleanRoot
+		}
+		node, ok := dirNodes[id]
+		if !ok {
+			return ""
+		}
+		visiting[id] = true
+		parent := resolveDirPath(node.ParentID)
+		delete(visiting, id)
+		if parent == "" {
+			dirPathCache[id] = node.Name
+		} else {
+			dirPathCache[id] = strings.Trim(parent+"/"+node.Name, "/")
+		}
+		return dirPathCache[id]
+	}
+	for id := range dirNodes {
+		resolveDirPath(id)
+	}
+	return resolveDirPath
+}
+
+// ListFlatFilesWithPaths enumerates descendant files under dirID with minimal 115 API requests:
+// 1) Fetch the directory's folder hierarchy via proapi downfolders (per_page=5000);
+// 2) Paginate descendant files via /files?show_dir=0&limit=1150 (native sha1/pick_code/size/cid);
+// 3) Reconstruct full paths from each file's parent cid.
+// When maxFiles > 0, stops early once maxFiles matching entries have been collected and returns truncated=true
+// if additional items remain.
+func (d *Driver115) ListFlatFilesWithPaths(
+	ctx context.Context,
+	dirID, rootPath string,
+	maxFiles int,
+	filter func(models.File) bool,
+) ([]models.File, bool, error) {
+	dirID = strings.TrimSpace(dirID)
+	if dirID == "" || dirID == "0" {
+		return nil, false, fmt.Errorf("扁平扫描需要具体子目录 ID")
+	}
+	cleanRoot := strings.Trim(filepath.Clean(rootPath), "/")
+	if cleanRoot == "." {
+		cleanRoot = ""
+	}
+
+	root, err := d.GetFileInfo(ctx, dirID)
+	if err != nil {
+		return nil, false, fmt.Errorf("获取目录信息失败: %w", err)
+	}
+	if root == nil || strings.TrimSpace(root.PickCode) == "" {
+		return nil, false, fmt.Errorf("目录 %s 缺少有效 pickCode", dirID)
+	}
+
+	folders, err := d.downloadDirFolders(ctx, strings.TrimSpace(root.PickCode))
+	if err != nil {
+		return nil, false, fmt.Errorf("拉取目录结构失败: %w", err)
+	}
+	resolveDirPath := buildDirPathResolver(dirID, cleanRoot, folders)
+
+	results := make([]models.File, 0, 128)
+	var offset int64
+	truncated := false
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return results, false, err
+		}
+		client, err := d.getSDKClient(ctx)
+		if err != nil {
+			return nil, false, fmt.Errorf("sdk client not initialized: %w", err)
+		}
+		pageFiles, rawCount, totalCount, nextOffset, err := client.ListFlatPage(dirID, offset, sdkdriver.MaxDirPageLimit)
+		if err != nil {
+			return nil, false, fmt.Errorf("扁平拉取文件列表失败 (offset=%d): %w", offset, err)
+		}
+		if rawCount == 0 {
+			break
+		}
+
+		for _, sf := range pageFiles {
+			mf := sdkFileToModel(sf)
+			parentPath := resolveDirPath(mf.CID)
+			if parentPath == "" {
+				parentPath = cleanRoot
+			}
+			mf.Path = strings.Trim(parentPath+"/"+mf.Name, "/")
+
+			if filter != nil && !filter(mf) {
+				continue
+			}
+			if maxFiles > 0 && len(results) >= maxFiles {
+				truncated = true
+				return results, true, nil
+			}
+			results = append(results, mf)
+		}
+
+		if nextOffset <= offset || nextOffset >= totalCount {
+			break
+		}
+		if maxFiles > 0 && len(results) >= maxFiles {
+			truncated = true
+			break
+		}
+		offset = nextOffset
+	}
+	return results, truncated, nil
+}
+
 func (d *Driver115) downloadDirs(ctx context.Context, dirPickCode, rootID, rootPath string, requireSHA1 bool) ([]models.File, error) {
 	if dirPickCode == "" {
 		return nil, fmt.Errorf("目录 pickCode 为空")

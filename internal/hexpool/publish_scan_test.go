@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -281,5 +282,117 @@ func TestDirSyncReconcileMoveDeleteAndManualProtection(t *testing.T) {
 	st := mgr.Status()
 	if st.AutoSyncIntervalMin != 360 || st.LastSyncAt == nil || st.LastSyncSummary == nil || st.LastSyncSummary.Pruned != 1 {
 		t.Fatalf("unexpected status snapshot after sync: %+v", st)
+	}
+}
+
+type flatCapableFakeDriver struct {
+	*fakeRapidDriver
+	flatFiles     []vfs.File
+	flatTruncated bool
+	flatErr       error
+	flatCalls     int
+	listCalls     int
+	flatBgSeen    bool
+	flatExtsSeen  []string
+}
+
+func (f *flatCapableFakeDriver) ListFiles(ctx context.Context, cid string) ([]vfs.File, error) {
+	f.listCalls++
+	return f.fakeRapidDriver.ListFiles(ctx, cid)
+}
+
+func (f *flatCapableFakeDriver) ListFlatFilesWithPaths(ctx context.Context, dirID, rootPath string, maxFiles int, extensions []string) ([]vfs.File, bool, error) {
+	f.flatCalls++
+	if vfs.IsBackgroundPriority(ctx) {
+		f.flatBgSeen = true
+	}
+	f.flatExtsSeen = append([]string(nil), extensions...)
+	if f.flatErr != nil {
+		return nil, false, f.flatErr
+	}
+	return f.flatFiles, f.flatTruncated, nil
+}
+
+func TestFlatDirScanFastPathAndBFSHallback(t *testing.T) {
+	store := openTestHexgateStore(t)
+
+	h1 := sha1.Sum([]byte("flat-ep1"))
+	sha1Hex := strings.ToUpper(hex.EncodeToString(h1[:]))
+	h2 := sha1.Sum([]byte("bfs-fallback-ep2"))
+	sha2Hex := strings.ToUpper(hex.EncodeToString(h2[:]))
+
+	baseDrv := newFakeRapidDriver("")
+	baseDrv.dirs["/video/剧集"] = &vfs.File{ID: "cid_tv", Name: "剧集", IsDirFlag: 1}
+	baseDrv.children["cid_tv"] = []vfs.File{
+		{ID: "cid_sub", Name: "大明王朝 (2007)", IsDirFlag: 1},
+	}
+	baseDrv.children["cid_sub"] = []vfs.File{
+		{ID: "f_bfs", Name: "大明王朝.S01E02.1080p.mkv", Size: 8192, PickCode: "pc_bfs", Sha1: sha2Hex},
+	}
+
+	drv := &flatCapableFakeDriver{
+		fakeRapidDriver: baseDrv,
+		flatFiles: []vfs.File{
+			{
+				ID:       "f_flat",
+				CID:      "cid_s1",
+				Name:     "S01E01.2160p.WEB-DL.HEVC.mkv",
+				Path:     "video/剧集/此刻的生活 (2026)/Season 01/S01E01.2160p.WEB-DL.HEVC.mkv",
+				Size:     4096,
+				PickCode: "pc_flat",
+				Sha1:     sha1Hex,
+			},
+		},
+	}
+
+	cfg := &gcfg.Config{
+		HexPool: gcfg.HexPoolConfig{
+			Enabled:       false, // local allowlist sync without gateway
+			PublishDriver: "Qoo 微信小程序",
+			PublishMode:   "dirs",
+			PublishDirs:   []string{"/video/剧集"},
+		},
+	}
+	mgr := NewManager(ManagerOptions{
+		Store:        store,
+		ConfigLoader: func() *gcfg.Config { return cfg },
+		DriverProvider: func(name string) (RapidDriver, string, error) {
+			return drv, "Qoo 微信小程序", nil
+		},
+	})
+
+	// 1. Flat scan fast path: 0 per-directory ListFiles calls, reconstructs TV title/year/season from folder path
+	sum1, err := mgr.SyncPublished(context.Background())
+	if err != nil {
+		t.Fatalf("SyncPublished flat path: %v", err)
+	}
+	if sum1.Scanned != 1 || drv.flatCalls != 1 || drv.listCalls != 0 {
+		t.Fatalf("expected 1 flat call and 0 ListFiles calls, got sum=%+v flat=%d list=%d", sum1, drv.flatCalls, drv.listCalls)
+	}
+	if !drv.flatBgSeen || len(drv.flatExtsSeen) == 0 {
+		t.Fatalf("expected BackgroundPriority and video extensions passed to flat scanner")
+	}
+	rec, err := store.HexPool.FindEnabledBySHA1(store.DB, sha1Hex)
+	if err != nil {
+		t.Fatalf("FindEnabledBySHA1: %v", err)
+	}
+	if rec.MediaType != "tv" || rec.TMDBTitle != "此刻的生活" || rec.TMDBYear != 2026 || rec.Season != 1 || rec.Episode != 1 {
+		t.Fatalf("unexpected inferred metadata from flat path: %+v", rec)
+	}
+	if rec.FilePath != "/video/剧集/此刻的生活 (2026)/Season 01/S01E01.2160p.WEB-DL.HEVC.mkv" {
+		t.Fatalf("unexpected normalized FilePath: %q", rec.FilePath)
+	}
+
+	// 2. When flat scan returns an error, automatically falls back to per-directory BFS ListFiles
+	drv.flatErr = fmt.Errorf("downfolders temporarily unavailable")
+	sum2, err := mgr.SyncPublished(context.Background())
+	if err != nil {
+		t.Fatalf("SyncPublished fallback to BFS: %v", err)
+	}
+	if sum2.Scanned != 1 || drv.listCalls == 0 {
+		t.Fatalf("expected BFS fallback to run ListFiles, got sum=%+v listCalls=%d", sum2, drv.listCalls)
+	}
+	if !store.HexPool.HasEnabledSHA1(store.DB, sha2Hex) {
+		t.Fatalf("expected BFS fallback video to be published")
 	}
 }

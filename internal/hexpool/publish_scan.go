@@ -37,6 +37,10 @@ var (
 		".mpg":  {},
 		".mpeg": {},
 	}
+	shareableVideoExtensions = []string{
+		".avi", ".flv", ".iso", ".m2ts", ".m4v", ".mkv", ".mov",
+		".mp4", ".mpeg", ".mpg", ".rmvb", ".ts", ".webm", ".wmv",
+	}
 	reSeasonEpisode = regexp.MustCompile(`(?i)\bS(\d{1,2})\s*[.\-_ ]?E(\d{1,4})\b`)
 	reEpisodeOnly   = regexp.MustCompile(`(?i)(?:\bEP?(\d{1,3})\b|第\s*(\d{1,3})\s*[集话話])`)
 	reSeasonDir     = regexp.MustCompile(`(?i)(?:\bSeason\s*(\d{1,2})\b|\bS(\d{1,2})\b|第\s*(\d{1,2})\s*季)`)
@@ -171,6 +175,12 @@ func cleanTitleToken(raw string) string {
 	return strings.Trim(s, "- ")
 }
 
+// FlatDirScanner is an optional low-request capability implemented by 115 drivers
+// (show_dir=0 flat listing + downfolders path reconstruction).
+type FlatDirScanner interface {
+	ListFlatFilesWithPaths(ctx context.Context, dirID, rootPath string, maxFiles int, extensions []string) ([]vfs.File, bool, error)
+}
+
 type scanQueueItem struct {
 	cid   string
 	path  string
@@ -271,6 +281,44 @@ func (m *Manager) scan115PathRecursive(
 	}
 	if rootCID == "" {
 		return false, fmt.Errorf("目录 %s 缺少有效目录 ID", cleanPath)
+	}
+
+	if summary.Scanned >= maxScanVideoFiles {
+		return true, nil
+	}
+
+	// Prefer low-request flat scanning (115 show_dir=0 + downfolders path map);
+	// automatically fall back to per-directory BFS ListFiles if unsupported or failed.
+	if flatScanner, ok := drv.(FlatDirScanner); ok {
+		remaining := maxScanVideoFiles - summary.Scanned
+		flatFiles, flatTruncated, flatErr := flatScanner.ListFlatFilesWithPaths(
+			bgCtx,
+			rootCID,
+			cleanPath,
+			remaining,
+			shareableVideoExtensions,
+		)
+		if flatErr == nil {
+			truncated := flatTruncated
+			for _, child := range flatFiles {
+				if summary.Scanned >= maxScanVideoFiles {
+					truncated = true
+					break
+				}
+				fullPath := normalizeDirPath(child.Path)
+				if fullPath == "" || fullPath == "/" {
+					fullPath = path.Join(cleanPath, child.Name)
+				}
+				upsertFile(child, fullPath)
+			}
+			return truncated, nil
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if m.logger != nil {
+			m.logger.Warnf("[HexPool] 扁平扫描目录 %s 失败，自动回退逐目录列举: %v", cleanPath, flatErr)
+		}
 	}
 
 	visited := map[string]struct{}{rootCID: {}}

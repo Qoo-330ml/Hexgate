@@ -459,6 +459,52 @@ func (d *DualDriver) WalkDownloadDirEntries(ctx context.Context, dirPickCode, ro
 	return fmt.Errorf("当前存储驱动不支持目录抓取遍历")
 }
 
+// ListFlatFilesWithPaths enumerates descendant files under dirID in minimal requests
+// (115 show_dir=0 flat listing + downfolders path reconstruction) with optional extension filtering.
+func (d *DualDriver) ListFlatFilesWithPaths(ctx context.Context, dirID, rootPath string, maxFiles int, extensions []string) ([]vfs.File, bool, error) {
+	if d == nil || d.vfsDriver == nil {
+		return nil, false, fmt.Errorf("存储驱动不可用")
+	}
+	if d.vfsDriver.Kind() != vfs.Kind115 {
+		return nil, false, fmt.Errorf("当前存储驱动不支持 115 扁平目录扫描")
+	}
+	if _, ok := d.vfsDriver.(vfs.ActionRunner); !ok {
+		return nil, false, fmt.Errorf("当前存储驱动不支持扩展动作: list_flat_files")
+	}
+	params := map[string]any{
+		"dir_id":     strings.TrimSpace(dirID),
+		"root_path":  strings.TrimSpace(rootPath),
+		"max_files":  maxFiles,
+		"background": vfs.IsBackgroundPriority(ctx),
+	}
+	if len(extensions) > 0 {
+		params["extensions"] = extensions
+	}
+	resp, err := d.executeLongAction(ctx, "list_flat_files", params)
+	if err != nil {
+		return nil, false, err
+	}
+	if resp == nil || resp.Data == nil {
+		return nil, false, nil
+	}
+	raw, err := json.Marshal(resp.Data["entries"])
+	if err != nil {
+		return nil, false, err
+	}
+	var entries []vfsplugin.Entry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return nil, false, err
+	}
+	files := make([]vfs.File, 0, len(entries))
+	for i := range entries {
+		if f := vfs.PluginEntryToFile(&entries[i]); f != nil {
+			files = append(files, *f)
+		}
+	}
+	truncated, _ := resp.Data["truncated"].(bool)
+	return files, truncated, nil
+}
+
 func (d *DualDriver) RapidUploadBySHA1(ctx context.Context, dirID, fileName string, fileSize int64, sha1Value, rangeSignKey, rangeSignValue string) (*vfs.File, error) {
 	if d == nil || d.vfsDriver == nil {
 		return nil, fmt.Errorf("存储驱动不可用")
