@@ -57,14 +57,21 @@ export interface PluginInstance {
   host_policy?: PluginHostPolicy
 }
 
+export interface PluginSchemaPreset {
+  label: string
+  value: string
+  description?: string
+}
+
 export interface PluginSchemaField {
   key: string
   label: string
-  type: "text" | "password" | "url" | "select" | "boolean" | "number" | string
+  type: "text" | "textarea" | "password" | "url" | "select" | "boolean" | "number" | string
   required?: boolean
   placeholder?: string
   default?: unknown
   options?: string[]
+  presets?: PluginSchemaPreset[]
   help?: string
 }
 

@@ -56,72 +56,72 @@ check-go:
 		exit 1; \
 	fi
 
-# 编译各个 Go 二进制文件（独立目标，可并行）
+# 编译各个 Go 二进制文件（独立目标，可并行；GOWORK=off 确保内核与各外部插件严格按各自 go.mod 隔离构建）
 $(CADDY_BIN): $(GO_SOURCES) go.mod go.sum | check-go
 	@echo "=== 编译 Caddy ==="
-	CGO_ENABLED=0 $(GO) build -ldflags="-s -w" -o $(CADDY_BIN) ./cmd/caddy/
+	GOWORK=off CGO_ENABLED=0 $(GO) build -ldflags="-s -w" -o $(CADDY_BIN) ./cmd/caddy/
 
 $(SERVER_BIN): $(GO_SOURCES) go.mod go.sum Makefile | check-go
 	@echo "=== 编译 server ==="
-	$(GO) build -ldflags="$(SERVER_LDFLAGS)" -o $(SERVER_BIN) ./cmd/server/
+	GOWORK=off $(GO) build -ldflags="$(SERVER_LDFLAGS)" -o $(SERVER_BIN) ./cmd/server/
 
 $(HEXPOOL_BIN): $(GO_SOURCES) go.mod go.sum Makefile | check-go
 	@echo "=== 编译 HexPool 独立网关 ==="
-	CGO_ENABLED=0 $(GO) build -ldflags="$(SERVER_LDFLAGS)" -o $(HEXPOOL_BIN) ./cmd/hexpool/
+	GOWORK=off CGO_ENABLED=0 $(GO) build -ldflags="$(SERVER_LDFLAGS)" -o $(HEXPOOL_BIN) ./cmd/hexpool/
 
 $(WEBDAV_DRIVER_BIN): $(GO_SOURCES) drivers/webdav/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译 WebDAV 驱动插件 ==="
 	@mkdir -p $(DRIVER_DIR)
-	$(GO) build -C drivers/webdav -ldflags="$(SERVER_LDFLAGS)" -o $(WEBDAV_DRIVER_BIN) .
+	GOWORK=off $(GO) build -C drivers/webdav -ldflags="$(SERVER_LDFLAGS)" -o $(WEBDAV_DRIVER_BIN) .
 
 $(OPENLIST_DRIVER_BIN): $(GO_SOURCES) drivers/openlist/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译 OpenList 驱动插件 ==="
 	@mkdir -p $(DRIVER_DIR)
-	$(GO) build -C drivers/openlist -ldflags="$(SERVER_LDFLAGS)" -o $(OPENLIST_DRIVER_BIN) .
+	GOWORK=off $(GO) build -C drivers/openlist -ldflags="$(SERVER_LDFLAGS)" -o $(OPENLIST_DRIVER_BIN) .
 
 $(P115_DRIVER_BIN): $(GO_SOURCES) drivers/115/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译 115 驱动插件 ==="
 	@mkdir -p $(DRIVER_DIR)
-	$(GO) build -C drivers/115 -ldflags="$(SERVER_LDFLAGS)" -o $(P115_DRIVER_BIN) .
+	GOWORK=off $(GO) build -C drivers/115 -ldflags="$(SERVER_LDFLAGS)" -o $(P115_DRIVER_BIN) .
 
 build-drivers: $(WEBDAV_DRIVER_BIN) $(OPENLIST_DRIVER_BIN) $(P115_DRIVER_BIN)
 
 $(PANSOU_SOURCE_BIN): $(GO_SOURCES) sources/pansou/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译 PanSou 网盘源插件 ==="
 	@mkdir -p $(SOURCE_DIR)
-	$(GO) build -C sources/pansou -ldflags="$(SERVER_LDFLAGS)" -o $(PANSOU_SOURCE_BIN) .
+	GOWORK=off $(GO) build -C sources/pansou -ldflags="$(SERVER_LDFLAGS)" -o $(PANSOU_SOURCE_BIN) .
 
 $(TG_SOURCE_BIN): $(GO_SOURCES) sources/tg/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译 Telegram 公开频道源插件 ==="
 	@mkdir -p $(SOURCE_DIR)
-	$(GO) build -C sources/tg -ldflags="$(SERVER_LDFLAGS)" -o $(TG_SOURCE_BIN) .
+	GOWORK=off $(GO) build -C sources/tg -ldflags="$(SERVER_LDFLAGS)" -o $(TG_SOURCE_BIN) .
 
 $(HTTP_SOURCE_BIN): $(GO_SOURCES) sources/http/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译通用 HTTP/JSON 模板源插件 ==="
 	@mkdir -p $(SOURCE_DIR)
-	$(GO) build -C sources/http -ldflags="$(SERVER_LDFLAGS)" -o $(HTTP_SOURCE_BIN) .
+	GOWORK=off $(GO) build -C sources/http -ldflags="$(SERVER_LDFLAGS)" -o $(HTTP_SOURCE_BIN) .
 
 $(TORZNAB_SOURCE_BIN): $(GO_SOURCES) sources/torznab/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译 Torznab / RSS 种子源插件 ==="
 	@mkdir -p $(SOURCE_DIR)
-	$(GO) build -C sources/torznab -ldflags="$(SERVER_LDFLAGS)" -o $(TORZNAB_SOURCE_BIN) .
+	GOWORK=off $(GO) build -C sources/torznab -ldflags="$(SERVER_LDFLAGS)" -o $(TORZNAB_SOURCE_BIN) .
 
 $(PT_SOURCE_BIN): $(GO_SOURCES) sources/pt/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译声明式 PT 站点引擎插件 ==="
 	@mkdir -p $(SOURCE_DIR)
-	$(GO) build -C sources/pt -ldflags="$(SERVER_LDFLAGS)" -o $(PT_SOURCE_BIN) .
+	GOWORK=off $(GO) build -C sources/pt -ldflags="$(SERVER_LDFLAGS)" -o $(PT_SOURCE_BIN) .
 
 build-sources: $(PANSOU_SOURCE_BIN) $(TG_SOURCE_BIN) $(HTTP_SOURCE_BIN) $(TORZNAB_SOURCE_BIN) $(PT_SOURCE_BIN)
 
 $(QB_DOWNLOADER_BIN): $(GO_SOURCES) downloaders/qbittorrent/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译 qBittorrent 下载器插件 ==="
 	@mkdir -p $(DOWNLOADER_DIR)
-	$(GO) build -C downloaders/qbittorrent -ldflags="$(SERVER_LDFLAGS)" -o $(QB_DOWNLOADER_BIN) .
+	GOWORK=off $(GO) build -C downloaders/qbittorrent -ldflags="$(SERVER_LDFLAGS)" -o $(QB_DOWNLOADER_BIN) .
 
 $(TR_DOWNLOADER_BIN): $(GO_SOURCES) downloaders/transmission/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译 Transmission 下载器插件 ==="
 	@mkdir -p $(DOWNLOADER_DIR)
-	$(GO) build -C downloaders/transmission -ldflags="$(SERVER_LDFLAGS)" -o $(TR_DOWNLOADER_BIN) .
+	GOWORK=off $(GO) build -C downloaders/transmission -ldflags="$(SERVER_LDFLAGS)" -o $(TR_DOWNLOADER_BIN) .
 
 build-downloaders: $(QB_DOWNLOADER_BIN) $(TR_DOWNLOADER_BIN)
 

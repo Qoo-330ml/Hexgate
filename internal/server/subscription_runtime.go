@@ -922,7 +922,7 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 				continue
 			}
 			now := time.Now()
-			feedEvery := time.Duration(maxInt(cfg.Subscription.FeedPollIntervalMinutes, 5)) * time.Minute
+			feedEvery := time.Duration(cfg.Subscription.EffectiveFeedPollIntervalMinutes()) * time.Minute
 			shareEvery := time.Duration(maxInt(cfg.Subscription.ShareWatchIntervalMinutes, 10)) * time.Minute
 			searchEvery := time.Duration(maxInt(cfg.Subscription.ActiveSearchIntervalMin, 5)) * time.Minute
 
@@ -958,19 +958,19 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 							ptRep.StagedUploaded, ptRep.TrialPromoted, ptRep.SeedCleaned))
 					}
 				}
-				if now.Sub(lastFeedPoll) >= feedEvery {
+				if subscriptionDue(now, lastFeedPoll, feedEvery) {
 					lastFeedPoll = now
 					if sum, fErr := svc.PollAllSourceFeeds(ctx); fErr == nil && sum != nil && sum.Dispatched > 0 {
 						store.LogSystem("info", "subscription", fmt.Sprintf("订阅被动源巡检命中 | 拉取入池=%d 条 | 自动投递=%d 单元", sum.Upserted, sum.Dispatched))
 					}
 				}
-				if now.Sub(lastShareWatch) >= shareEvery {
+				if subscriptionDue(now, lastShareWatch, shareEvery) {
 					lastShareWatch = now
 					if rep, sErr := svc.RunPinnedShareWatch(ctx, 0); sErr == nil && rep != nil && rep.TransferredUnits > 0 {
 						store.LogSystem("info", "subscription", fmt.Sprintf("固定分享增量追更完成 | 秒存=%d 单元 | 自动换链=%d 条", rep.TransferredUnits, rep.RelinkedShares))
 					}
 				}
-				if now.Sub(lastActiveTick) >= searchEvery {
+				if subscriptionDue(now, lastActiveTick, searchEvery) {
 					lastActiveTick = now
 					if reps, aErr := svc.RunActiveSearchTick(ctx); aErr == nil && len(reps) > 0 {
 						total := 0
@@ -985,6 +985,15 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 			}()
 		}
 	}
+}
+
+const subscriptionTickJitter = 2 * time.Second
+
+func subscriptionDue(now, last time.Time, every time.Duration) bool {
+	if last.IsZero() {
+		return true
+	}
+	return now.Sub(last)+subscriptionTickJitter >= every
 }
 
 func maxInt(a, b int) int {

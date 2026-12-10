@@ -129,7 +129,7 @@ func (c HexPoolConfig) EffectiveReceiveDir() string {
 type SubscriptionConfig struct {
 	Enabled                     bool                    `yaml:"enabled" json:"enabled"`
 	DryRun                      bool                    `yaml:"dry_run,omitempty" json:"dry_run,omitempty"`
-	FeedPollIntervalMinutes     int                     `yaml:"feed_poll_interval_minutes,omitempty" json:"feed_poll_interval_minutes,omitempty"`
+	FeedPollIntervalMinutes     int                     `yaml:"feed_poll_interval_minutes,omitempty" json:"feed_poll_interval_minutes,omitempty"` // default 5, min 1
 	ActiveSearchIntervalMin     int                     `yaml:"active_search_interval_minutes,omitempty" json:"active_search_interval_minutes,omitempty"`
 	SearchGroupsPerTick         int                     `yaml:"search_groups_per_tick,omitempty" json:"search_groups_per_tick,omitempty"`
 	MovieReleaseGraceDays       int                     `yaml:"movie_release_grace_days,omitempty" json:"movie_release_grace_days,omitempty"`
@@ -145,6 +145,15 @@ type SubscriptionConfig struct {
 	TrialMinBytesGrowth         int64                   `yaml:"trial_min_bytes_growth,omitempty" json:"trial_min_bytes_growth,omitempty"`
 	DownloaderPathMappings      []DownloaderPathMapping `yaml:"downloader_path_mappings,omitempty" json:"downloader_path_mappings,omitempty"`
 	SeedGuard                   SubscriptionSeedGuard   `yaml:"seed_guard,omitempty" json:"seed_guard,omitempty"`
+}
+
+// EffectiveFeedPollIntervalMinutes returns the passive feed polling interval in minutes.
+// Unset or non-positive values fall back to 5 minutes; explicit positive values allow down to 1 minute.
+func (c SubscriptionConfig) EffectiveFeedPollIntervalMinutes() int {
+	if c.FeedPollIntervalMinutes <= 0 {
+		return 5
+	}
+	return c.FeedPollIntervalMinutes
 }
 
 type DownloaderPathMapping struct {

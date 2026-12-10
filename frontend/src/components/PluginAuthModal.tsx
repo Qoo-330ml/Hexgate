@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import QRCode from "qrcode"
-import { Copy, ExternalLink, QrCode, X } from "lucide-react"
+import { Copy, ExternalLink, Lock, QrCode, X } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import type { PluginAuthFlowSpec } from "@/lib/config"
 import { apiFetch, copyText } from "@/lib/utils"
 
@@ -30,8 +31,13 @@ export default function PluginAuthModal({
   const [authUrl, setAuthUrl] = useState("")
   const [message, setMessage] = useState("")
   const [errorMsg, setErrorMsg] = useState("")
+  const [needPassword, setNeedPassword] = useState(false)
+  const [twoFactorPassword, setTwoFactorPassword] = useState("")
+  const [submitting2FA, setSubmitting2FA] = useState(false)
   const activeRef = useRef(false)
   const abortRef = useRef<AbortController | null>(null)
+  const sessionIdRef = useRef("")
+  const lastQrRawRef = useRef("")
 
   const stop = useCallback(() => {
     activeRef.current = false
@@ -67,6 +73,10 @@ export default function PluginAuthModal({
     setMessage("")
     setQrcodeUrl("")
     setAuthUrl("")
+    setNeedPassword(false)
+    setTwoFactorPassword("")
+    sessionIdRef.current = ""
+    lastQrRawRef.current = ""
 
     try {
       const ac = new AbortController()
@@ -91,6 +101,7 @@ export default function PluginAuthModal({
 
       const rawQR = String(json.qrcode_png || json.qrcode_url || json.result?.qrcode || "")
       if (rawQR) {
+        lastQrRawRef.current = rawQR
         const img = await renderQRImage(rawQR)
         if (!activeRef.current) return
         setQrcodeUrl(img)
@@ -104,6 +115,7 @@ export default function PluginAuthModal({
       setStatus("waiting")
 
       const sessionId = String(json.session_id || "")
+      sessionIdRef.current = sessionId
       if (!sessionId) {
         return
       }
@@ -126,7 +138,18 @@ export default function PluginAuthModal({
           if (pollJson.message) {
             setMessage(String(pollJson.message))
           }
+          const refreshedQR = String(pollJson.result?.qrcode || "")
+          if (refreshedQR && refreshedQR !== lastQrRawRef.current) {
+            lastQrRawRef.current = refreshedQR
+            const img = await renderQRImage(refreshedQR)
+            if (!activeRef.current) return
+            setQrcodeUrl(img)
+          }
+          if (pollJson.result?.need_password) {
+            setNeedPassword(true)
+          }
           if (pollJson.status === "completed") {
+            setNeedPassword(false)
             setStatus("success")
             onCompletedRef.current((pollJson.result as Record<string, unknown>) || {})
             onCloseRef.current()
@@ -135,10 +158,12 @@ export default function PluginAuthModal({
           if (pollJson.status === "scanned") {
             setStatus("scanned")
           } else if (pollJson.status === "expired") {
+            setNeedPassword(false)
             setStatus("expired")
             setErrorMsg(String(pollJson.message || "认证会话已过期"))
             return
           } else if (pollJson.status === "failed") {
+            setNeedPassword(false)
             setStatus("error")
             setErrorMsg(String(pollJson.message || "认证失败"))
             return
@@ -168,6 +193,35 @@ export default function PluginAuthModal({
     void startFlow()
     return () => stop()
   }, [flowId, open, startFlow, stop])
+
+  const submit2FA = async () => {
+    const pwd = twoFactorPassword.trim()
+    if (!pwd || !sessionIdRef.current) return
+    setSubmitting2FA(true)
+    setErrorMsg("")
+    try {
+      const res = await apiFetch(`/api/plugins/${encodeURIComponent(pluginId)}/actions/submit_2fa`, {
+        method: "POST",
+        body: JSON.stringify({
+          params: {
+            session_id: sessionIdRef.current,
+            password: pwd,
+          },
+        }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(json.error || "提交两步验证密码失败")
+      }
+      setTwoFactorPassword("")
+      setNeedPassword(false)
+      setMessage(String(json.message || "已提交两步验证密码，正在校验..."))
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : "提交两步验证密码失败")
+    } finally {
+      setSubmitting2FA(false)
+    }
+  }
 
   if (!open || !flow) return null
 
@@ -200,7 +254,7 @@ export default function PluginAuthModal({
             <Badge className={badge.className}>{badge.text}</Badge>
           </div>
 
-          {flow.kind === "qrcode" && (
+          {flow.kind === "qrcode" && !needPassword && (
             <div className="flex justify-center">
               {qrcodeUrl ? (
                 <img src={qrcodeUrl} alt="Auth QR" className="w-[240px] h-[240px] rounded-xl shadow-md bg-white p-2" />
@@ -209,6 +263,33 @@ export default function PluginAuthModal({
                   生成中...
                 </div>
               )}
+            </div>
+          )}
+
+          {needPassword && (
+            <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-3.5">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                <Lock className="h-3.5 w-3.5 text-primary" />
+                <span>请输入账号两步验证（2FA）密码</span>
+              </div>
+              <Input
+                type="password"
+                placeholder="输入 Telegram 云端密码"
+                value={twoFactorPassword}
+                onChange={e => setTwoFactorPassword(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === "Enter") {
+                    e.preventDefault()
+                    void submit2FA()
+                  }
+                }}
+              />
+              {errorMsg && <p className="text-xs text-destructive">{errorMsg}</p>}
+              <div className="flex justify-end">
+                <Button size="sm" onClick={() => void submit2FA()} disabled={submitting2FA || !twoFactorPassword.trim()}>
+                  {submitting2FA ? "提交中..." : "确认密码"}
+                </Button>
+              </div>
             </div>
           )}
 

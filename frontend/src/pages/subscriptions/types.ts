@@ -299,15 +299,34 @@ export type StorageOption = {
   enabled: boolean
 }
 
+export type PluginSchemaPreset = {
+  label: string
+  value: string
+  description?: string
+}
+
 export type PluginSchemaField = {
   key: string
   label: string
-  type: "text" | "password" | "url" | "select" | "boolean" | "number"
+  type: "text" | "textarea" | "password" | "url" | "select" | "boolean" | "number"
   required?: boolean
   placeholder?: string
   default?: string | number | boolean
   options?: string[]
+  presets?: PluginSchemaPreset[]
   help?: string
+}
+
+export type PluginAuthFlowSpec = {
+  id: string
+  title: string
+  kind: string
+}
+
+export type PluginActionSpec = {
+  id: string
+  title: string
+  description?: string
 }
 
 export type PluginManifest = {
@@ -326,6 +345,8 @@ export type PluginManifest = {
     jitter_ratio?: number
     max_concurrent?: number
   }
+  auth_flows?: PluginAuthFlowSpec[]
+  actions?: PluginActionSpec[]
 }
 
 export type PluginDescriptor = {

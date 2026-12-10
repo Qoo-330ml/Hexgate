@@ -185,16 +185,24 @@ func IsCanceled(err error) bool {
 	return hasErrorCode(err, ErrCodeCanceled) || errors.Is(err, context.Canceled)
 }
 
+// SchemaPreset describes a one-click recommended value preset for a SchemaField.
+type SchemaPreset struct {
+	Label       string `json:"label"`
+	Value       string `json:"value"`
+	Description string `json:"description,omitempty"`
+}
+
 // SchemaField describes one dynamic configuration field for plugin UI rendering.
 type SchemaField struct {
-	Key         string   `json:"key"`
-	Label       string   `json:"label"`
-	Type        string   `json:"type"` // "text" | "password" | "url" | "select" | "boolean" | "number"
-	Required    bool     `json:"required,omitempty"`
-	Placeholder string   `json:"placeholder,omitempty"`
-	Default     any      `json:"default,omitempty"`
-	Options     []string `json:"options,omitempty"`
-	Help        string   `json:"help,omitempty"`
+	Key         string         `json:"key"`
+	Label       string         `json:"label"`
+	Type        string         `json:"type"` // "text" | "textarea" | "password" | "url" | "select" | "boolean" | "number"
+	Required    bool           `json:"required,omitempty"`
+	Placeholder string         `json:"placeholder,omitempty"`
+	Default     any            `json:"default,omitempty"`
+	Options     []string       `json:"options,omitempty"`
+	Presets     []SchemaPreset `json:"presets,omitempty"`
+	Help        string         `json:"help,omitempty"`
 }
 
 // SchemaForm groups dynamic configuration fields exposed by a plugin manifest.
