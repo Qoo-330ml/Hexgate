@@ -145,6 +145,37 @@ type SubscriptionConfig struct {
 	TrialMinBytesGrowth         int64                   `yaml:"trial_min_bytes_growth,omitempty" json:"trial_min_bytes_growth,omitempty"`
 	DownloaderPathMappings      []DownloaderPathMapping `yaml:"downloader_path_mappings,omitempty" json:"downloader_path_mappings,omitempty"`
 	SeedGuard                   SubscriptionSeedGuard   `yaml:"seed_guard,omitempty" json:"seed_guard,omitempty"`
+	PTCookieSync                PTCookieSyncConfig      `yaml:"pt_cookie_sync,omitempty" json:"pt_cookie_sync,omitempty"`
+	PTSearchMode                string                  `yaml:"pt_search_mode,omitempty" json:"pt_search_mode,omitempty"` // "initial_then_rss" (default) | "rss_only" | "always_active"
+	PTFallback24hEnabled        bool                    `yaml:"pt_fallback_24h_enabled,omitempty" json:"pt_fallback_24h_enabled,omitempty"`
+	PTVerifyRSSMetadata         *bool                   `yaml:"pt_verify_rss_metadata,omitempty" json:"pt_verify_rss_metadata,omitempty"`
+}
+
+// PTCookieSyncConfig holds CookieCloud and browser-extension cookie auto-sync settings for PT sites.
+type PTCookieSyncConfig struct {
+	CookieCloudEnabled     bool   `yaml:"cookiecloud_enabled,omitempty" json:"cookiecloud_enabled,omitempty"`
+	CookieCloudURL         string `yaml:"cookiecloud_url,omitempty" json:"cookiecloud_url,omitempty"`
+	CookieCloudUUID        string `yaml:"cookiecloud_uuid,omitempty" json:"cookiecloud_uuid,omitempty"`
+	CookieCloudPassword    string `yaml:"cookiecloud_password,omitempty" json:"cookiecloud_password,omitempty"`
+	CookieCloudIntervalMin int    `yaml:"cookiecloud_interval_min,omitempty" json:"cookiecloud_interval_min,omitempty"` // default 60, clamped [15, 1440]
+	CookieCloudAutoCreate  bool   `yaml:"cookiecloud_auto_create,omitempty" json:"cookiecloud_auto_create,omitempty"`
+	CookieCloudUserAgent   string `yaml:"cookiecloud_user_agent,omitempty" json:"cookiecloud_user_agent,omitempty"`
+	ExtensionSyncToken     string `yaml:"extension_sync_token,omitempty" json:"extension_sync_token,omitempty"`
+	ExtensionAutoCreate    bool   `yaml:"extension_auto_create,omitempty" json:"extension_auto_create,omitempty"`
+}
+
+// EffectiveCookieCloudIntervalMin returns the clamped CookieCloud sync interval in minutes.
+func (c PTCookieSyncConfig) EffectiveCookieCloudIntervalMin() int {
+	if c.CookieCloudIntervalMin <= 0 {
+		return 60
+	}
+	if c.CookieCloudIntervalMin < 15 {
+		return 15
+	}
+	if c.CookieCloudIntervalMin > 1440 {
+		return 1440
+	}
+	return c.CookieCloudIntervalMin
 }
 
 // EffectiveFeedPollIntervalMinutes returns the passive feed polling interval in minutes.
@@ -154,6 +185,27 @@ func (c SubscriptionConfig) EffectiveFeedPollIntervalMinutes() int {
 		return 5
 	}
 	return c.FeedPollIntervalMinutes
+}
+
+// EffectivePTSearchMode returns the normalized PT active-search policy:
+// "initial_then_rss" (default), "rss_only", or "always_active".
+func (c SubscriptionConfig) EffectivePTSearchMode() string {
+	switch strings.ToLower(strings.TrimSpace(c.PTSearchMode)) {
+	case "rss_only", "always_active", "initial_then_rss":
+		return strings.ToLower(strings.TrimSpace(c.PTSearchMode))
+	default:
+		return "initial_then_rss"
+	}
+}
+
+// EffectivePTVerifyRSSMetadata reports whether RSS-ingested PT candidates missing Free/H&R/seeders
+// metadata should be lazily hydrated via detail page inspection when matched by a subscription.
+// Defaults to true when omitted.
+func (c SubscriptionConfig) EffectivePTVerifyRSSMetadata() bool {
+	if c.PTVerifyRSSMetadata == nil {
+		return true
+	}
+	return *c.PTVerifyRSSMetadata
 }
 
 type DownloaderPathMapping struct {

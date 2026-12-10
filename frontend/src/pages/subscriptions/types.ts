@@ -475,3 +475,68 @@ export type PTPollReport = {
   landing_braked: number
   warnings?: string[]
 }
+
+export type PTSiteCatalogItem = {
+  id: string
+  name: string
+  driver: string
+  auth_type?: string
+  base_url?: string
+  api_url?: string
+  domains?: string[]
+  timezone?: string
+  min_interval_sec?: number
+  hr_seed_hours?: number
+  notes?: string
+  source?: string
+  configured: boolean
+  instance_id?: string
+  instance_name?: string
+  enabled: boolean
+  has_token: boolean
+}
+
+export type PTCookieSyncItemResult = {
+  site_id: string
+  site_name: string
+  instance_id?: string
+  action: "updated" | "created" | "unchanged" | "skipped" | string
+  matched_domain?: string
+  cookie_count?: number
+  message?: string
+}
+
+export type PTCookieSyncReport = {
+  source: string
+  dry_run: boolean
+  synced_at: string
+  updated: number
+  created: number
+  unchanged: number
+  skipped: number
+  summary: string
+  items: PTCookieSyncItemResult[]
+}
+
+export type PTCookieSyncConfigView = {
+  cookiecloud_enabled: boolean
+  cookiecloud_url: string
+  cookiecloud_uuid: string
+  cookiecloud_has_password: boolean
+  cookiecloud_interval_min: number
+  cookiecloud_auto_create: boolean
+  cookiecloud_user_agent: string
+  extension_has_token: boolean
+  extension_token_preview: string
+  extension_auto_create: boolean
+  pt_search_mode?: "initial_then_rss" | "rss_only" | "always_active" | string
+  pt_fallback_24h_enabled?: boolean
+  pt_verify_rss_metadata?: boolean
+  feed_poll_interval_minutes?: number
+  extension_endpoints: {
+    ping: string
+    sites: string
+    cookies: string
+  }
+  last_sync?: PTCookieSyncReport | null
+}

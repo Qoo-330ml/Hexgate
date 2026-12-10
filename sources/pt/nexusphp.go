@@ -20,6 +20,7 @@ import (
 
 var (
 	reTorrentID  = regexp.MustCompile(`[?&]id=(\d+)`)
+	reCatID      = regexp.MustCompile(`[?&]cat=(\d+)`)
 	reIMDb       = regexp.MustCompile(`(?i)\b(tt\d{6,9})\b`)
 	reDouban     = regexp.MustCompile(`(?i)douban\.com/subject/(\d{5,10})`)
 	reSize       = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(tib|gib|mib|kib|tb|gb|mb|kb|b)\b`)
@@ -171,7 +172,7 @@ func (p *ptInstance) parseNexusRow(row *html.Node, loc *time.Location) (vfsplugi
 		return vfsplugin.SourceItem{}, false
 	}
 
-	var detailHref, downloadHref, title, subtitle, torrentID string
+	var detailHref, downloadHref, title, subtitle, torrentID, category string
 	var imdbID, doubanID string
 	var downloadFactor *float64
 	var hitAndRun *bool
@@ -238,12 +239,31 @@ func (p *ptInstance) parseNexusRow(row *html.Node, loc *time.Location) (vfsplugi
 			}
 		}
 
+		if tag == "form" && downloadHref == "" {
+			action := strings.TrimSpace(getAttr(n, "action"))
+			if action != "" && strings.Contains(strings.ToLower(action), strings.ToLower(p.siteCfg.Selectors.DownloadHint)) {
+				downloadHref = action
+				if torrentID == "" {
+					if m := reTorrentID.FindStringSubmatch(action); len(m) > 1 {
+						torrentID = m[1]
+					}
+				}
+			}
+		}
+
 		if tag == "a" {
 			href := strings.TrimSpace(getAttr(n, "href"))
 			if href == "" {
 				return
 			}
 			hrefLower := strings.ToLower(href)
+			if category == "" && len(p.siteCfg.Categories) > 0 {
+				if m := reCatID.FindStringSubmatch(hrefLower); len(m) > 1 {
+					if cid, err := strconv.Atoi(m[1]); err == nil {
+						category = matchSiteCategory(p.siteCfg.Categories, cid)
+					}
+				}
+			}
 			if imdbID == "" {
 				if m := reIMDb.FindStringSubmatch(href); len(m) > 1 {
 					imdbID = strings.ToLower(m[1])
@@ -354,6 +374,7 @@ func (p *ptInstance) parseNexusRow(row *html.Node, loc *time.Location) (vfsplugi
 		ExternalID:     extID,
 		SourceKind:     "torrent",
 		Provider:       p.siteCfg.ID,
+		Category:       category,
 		Title:          title,
 		Subtitle:       subtitle,
 		DetailURL:      detailURL,
@@ -367,6 +388,24 @@ func (p *ptInstance) parseNexusRow(row *html.Node, loc *time.Location) (vfsplugi
 		DownloadFactor: downloadFactor,
 		HitAndRun:      hitAndRun,
 	}, true
+}
+
+func matchSiteCategory(catMap map[string][]int, catID int) string {
+	for _, key := range []string{"anime", "documentary", "movie", "tv"} {
+		for _, id := range catMap[key] {
+			if id == catID {
+				return key
+			}
+		}
+	}
+	for key, ids := range catMap {
+		for _, id := range ids {
+			if id == catID {
+				return key
+			}
+		}
+	}
+	return ""
 }
 
 func extractSubtitleNearLink(link *html.Node) string {

@@ -8,84 +8,64 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin/ptcatalog"
 )
 
 var validSiteIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
-// SiteConfig declaratively describes a PT site's protocol, endpoints, selectors, and timezone.
-// Built-in presets can be overridden by placing <site_id>.yaml in data/site-configs/ or via instance extra yaml.
-type SiteConfig struct {
-	ID            string            `yaml:"id" json:"id"`
-	Name          string            `yaml:"name" json:"name"`
-	Driver        string            `yaml:"driver" json:"driver"` // "nexusphp" | "mteam_api"
-	BaseURL       string            `yaml:"base_url,omitempty" json:"base_url,omitempty"`
-	APIURL        string            `yaml:"api_url,omitempty" json:"api_url,omitempty"`
-	Timezone      string            `yaml:"timezone,omitempty" json:"timezone,omitempty"`
-	SearchPath    string            `yaml:"search_path,omitempty" json:"search_path,omitempty"`
-	SearchParam   string            `yaml:"search_param,omitempty" json:"search_param,omitempty"`
-	SearchAreaKey string            `yaml:"search_area_key,omitempty" json:"search_area_key,omitempty"`
-	IMDbAreaVal   string            `yaml:"imdb_area_val,omitempty" json:"imdb_area_val,omitempty"`
-	DoubanAreaVal string            `yaml:"douban_area_val,omitempty" json:"douban_area_val,omitempty"`
-	TitleAreaVal  string            `yaml:"title_area_val,omitempty" json:"title_area_val,omitempty"`
-	ExtraQuery    map[string]string `yaml:"extra_query,omitempty" json:"extra_query,omitempty"`
-	Headers       map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
-	DownloadPath  string            `yaml:"download_path,omitempty" json:"download_path,omitempty"`
-	Selectors     NexusPHPSelectors `yaml:"selectors,omitempty" json:"selectors,omitempty"`
-	AuthHints     []string          `yaml:"auth_hints,omitempty" json:"auth_hints,omitempty"`
-}
+// SiteConfig aliases ptcatalog.SitePreset so sources/pt and Hexgate core share one canonical schema.
+type SiteConfig = ptcatalog.SitePreset
 
-// NexusPHPSelectors configures HTML table matching heuristics for NexusPHP-family sites.
-type NexusPHPSelectors struct {
-	TableClass    string   `yaml:"table_class,omitempty" json:"table_class,omitempty"`
-	TitleLinkHint string   `yaml:"title_link_hint,omitempty" json:"title_link_hint,omitempty"`
-	DownloadHint  string   `yaml:"download_hint,omitempty" json:"download_hint,omitempty"`
-	FreeClasses   []string `yaml:"free_classes,omitempty" json:"free_classes,omitempty"`
-	HalfClasses   []string `yaml:"half_classes,omitempty" json:"half_classes,omitempty"`
-	HRClasses     []string `yaml:"hr_classes,omitempty" json:"hr_classes,omitempty"`
-	HRTextHints   []string `yaml:"hr_text_hints,omitempty" json:"hr_text_hints,omitempty"`
-}
+// NexusPHPSelectors aliases ptcatalog.Selectors.
+type NexusPHPSelectors = ptcatalog.Selectors
 
 func defaultNexusPHPConfig(siteID string) SiteConfig {
-	if siteID == "" {
-		siteID = "nexusphp"
-	}
-	return SiteConfig{
-		ID:            siteID,
-		Name:          siteID,
-		Driver:        "nexusphp",
-		Timezone:      "Asia/Shanghai",
-		SearchPath:    "/torrents.php",
-		SearchParam:   "search",
-		SearchAreaKey: "search_area",
-		TitleAreaVal:  "0",
-		IMDbAreaVal:   "4",
-		DoubanAreaVal: "5",
-		DownloadPath:  "/download.php?id=%s",
-		Selectors: NexusPHPSelectors{
-			TableClass:    "torrents",
-			TitleLinkHint: "details.php",
-			DownloadHint:  "download.php",
-			FreeClasses:   []string{"pro_free", "pro_free2up", "free", "2xfree"},
-			HalfClasses:   []string{"pro_50pctdown", "pro_50pctdown2up", "50%", "halfdown"},
-			HRClasses:     []string{"hitandrun", "hit_run", "hr", "h_r"},
-			HRTextHints:   []string{"h&r", "hit and run", "hit&run"},
-		},
-		AuthHints: []string{"login.php", "takelogin.php", "请先登录", "not logged in"},
-	}
+	return ptcatalog.DefaultNexusPHPPreset(siteID)
 }
 
 func defaultMTeamConfig(siteID string) SiteConfig {
-	if siteID == "" {
-		siteID = "mteam"
+	if preset, ok := ptcatalog.FindBuiltinByID("mteam"); ok {
+		if strings.TrimSpace(siteID) != "" {
+			preset.ID = strings.ToLower(strings.TrimSpace(siteID))
+		}
+		return preset
 	}
 	return SiteConfig{
-		ID:       siteID,
+		ID:       "mteam",
 		Name:     "M-Team",
-		Driver:   "mteam_api",
+		Driver:   ptcatalog.DriverMTeamAPI,
+		AuthType: ptcatalog.AuthAPIKey,
 		BaseURL:  "https://kp.m-team.cc",
 		APIURL:   "https://api.m-team.cc",
 		Timezone: "Asia/Shanghai",
 	}
+}
+
+func siteConfigDirs(stateDir string) []string {
+	var dirs []string
+	if sd := strings.TrimSpace(stateDir); sd != "" {
+		dirs = append(dirs, filepath.Join(sd, "site-configs"))
+	}
+	dirs = append(dirs, filepath.Join("data", "site-configs"))
+	return dirs
+}
+
+// ensureSiteConfigTemplate creates _template.yaml in the writable site-configs directory if absent.
+func ensureSiteConfigTemplate(stateDir string) {
+	dirs := siteConfigDirs(stateDir)
+	if len(dirs) == 0 {
+		return
+	}
+	targetDir := dirs[0]
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return
+	}
+	tplPath := filepath.Join(targetDir, "_template.yaml")
+	if _, err := os.Stat(tplPath); err == nil {
+		return
+	}
+	_ = os.WriteFile(tplPath, []byte(ptcatalog.TemplateYAML()), 0o644)
 }
 
 func loadSiteConfig(siteID, driverOverride, stateDir, inlineYAML string) (SiteConfig, error) {
@@ -96,7 +76,9 @@ func loadSiteConfig(siteID, driverOverride, stateDir, inlineYAML string) (SiteCo
 	}
 
 	var cfg SiteConfig
-	if drv == "mteam_api" || (drv == "" && (id == "mteam" || id == "m-team")) {
+	if preset, ok := ptcatalog.FindBuiltinByID(id); ok {
+		cfg = preset
+	} else if drv == ptcatalog.DriverMTeamAPI || (drv == "" && (id == "mteam" || id == "m-team")) {
 		cfg = defaultMTeamConfig(id)
 	} else {
 		cfg = defaultNexusPHPConfig(id)
@@ -104,15 +86,12 @@ func loadSiteConfig(siteID, driverOverride, stateDir, inlineYAML string) (SiteCo
 
 	// Optional hot-override YAML files on disk: <stateDir>/site-configs/<id>.yaml or data/site-configs/<id>.yaml
 	if id != "" {
-		candidates := []string{
-			filepath.Join("data", "site-configs", id+".yaml"),
-			filepath.Join("data", "site-configs", id+".yml"),
-		}
-		if strings.TrimSpace(stateDir) != "" {
-			candidates = append([]string{
-				filepath.Join(stateDir, "site-configs", id+".yaml"),
-				filepath.Join(stateDir, "site-configs", id+".yml"),
-			}, candidates...)
+		var candidates []string
+		for _, dir := range siteConfigDirs(stateDir) {
+			candidates = append(candidates,
+				filepath.Join(dir, id+".yaml"),
+				filepath.Join(dir, id+".yml"),
+			)
 		}
 		for _, path := range candidates {
 			raw, err := os.ReadFile(path)
@@ -122,6 +101,7 @@ func loadSiteConfig(siteID, driverOverride, stateDir, inlineYAML string) (SiteCo
 			if err := yaml.Unmarshal(raw, &cfg); err != nil {
 				return cfg, fmt.Errorf("解析站点配置 %s 失败: %w", path, err)
 			}
+			cfg.Source = "custom"
 			break
 		}
 	}
@@ -130,13 +110,11 @@ func loadSiteConfig(siteID, driverOverride, stateDir, inlineYAML string) (SiteCo
 		if err := yaml.Unmarshal([]byte(inlineYAML), &cfg); err != nil {
 			return cfg, fmt.Errorf("解析自定义站点 YAML 失败: %w", err)
 		}
+		cfg.Source = "custom"
 	}
 
 	if drv != "" {
 		cfg.Driver = drv
-	}
-	if cfg.Driver == "" {
-		cfg.Driver = "nexusphp"
 	}
 	if cfg.ID == "" {
 		cfg.ID = id
@@ -144,41 +122,67 @@ func loadSiteConfig(siteID, driverOverride, stateDir, inlineYAML string) (SiteCo
 	if cfg.ID == "" {
 		cfg.ID = cfg.Driver
 	}
-	if cfg.Timezone == "" {
-		cfg.Timezone = "Asia/Shanghai"
-	}
-	if cfg.Driver == "nexusphp" {
-		def := defaultNexusPHPConfig(cfg.ID)
-		if cfg.SearchPath == "" {
-			cfg.SearchPath = def.SearchPath
-		}
-		if cfg.SearchParam == "" {
-			cfg.SearchParam = def.SearchParam
-		}
-		if cfg.Selectors.TableClass == "" {
-			cfg.Selectors.TableClass = def.Selectors.TableClass
-		}
-		if cfg.Selectors.TitleLinkHint == "" {
-			cfg.Selectors.TitleLinkHint = def.Selectors.TitleLinkHint
-		}
-		if cfg.Selectors.DownloadHint == "" {
-			cfg.Selectors.DownloadHint = def.Selectors.DownloadHint
-		}
-		if len(cfg.Selectors.FreeClasses) == 0 {
-			cfg.Selectors.FreeClasses = def.Selectors.FreeClasses
-		}
-		if len(cfg.Selectors.HalfClasses) == 0 {
-			cfg.Selectors.HalfClasses = def.Selectors.HalfClasses
-		}
-		if len(cfg.Selectors.HRClasses) == 0 {
-			cfg.Selectors.HRClasses = def.Selectors.HRClasses
-		}
-		if len(cfg.Selectors.HRTextHints) == 0 {
-			cfg.Selectors.HRTextHints = def.Selectors.HRTextHints
-		}
-		if len(cfg.AuthHints) == 0 {
-			cfg.AuthHints = def.AuthHints
-		}
-	}
+	cfg.Normalize()
 	return cfg, nil
+}
+
+// listAllSiteConfigs merges built-in presets with custom YAML files under site-configs directories.
+func listAllSiteConfigs(stateDir string) []SiteConfig {
+	byID := make(map[string]SiteConfig)
+	for _, p := range ptcatalog.BuiltinPresets() {
+		byID[p.ID] = p
+	}
+
+	// Load lower-priority data/site-configs first, then higher-priority <stateDir>/site-configs.
+	dirs := siteConfigDirs(stateDir)
+	for i := len(dirs) - 1; i >= 0; i-- {
+		entries, err := os.ReadDir(dirs[i])
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			name := ent.Name()
+			if strings.HasPrefix(name, "_") {
+				continue
+			}
+			ext := strings.ToLower(filepath.Ext(name))
+			if ext != ".yaml" && ext != ".yml" {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(dirs[i], name))
+			if err != nil {
+				continue
+			}
+			baseID := strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name)))
+			var cfg SiteConfig
+			if existing, ok := byID[baseID]; ok {
+				cfg = existing.Clone()
+			} else {
+				cfg = defaultNexusPHPConfig(baseID)
+			}
+			if err := yaml.Unmarshal(raw, &cfg); err != nil {
+				continue
+			}
+			if cfg.ID == "" {
+				cfg.ID = baseID
+			}
+			cfg.ID = strings.ToLower(strings.TrimSpace(cfg.ID))
+			if !validSiteIDRE.MatchString(cfg.ID) {
+				continue
+			}
+			cfg.Source = "custom"
+			cfg.Normalize()
+			byID[cfg.ID] = cfg
+		}
+	}
+
+	out := make([]SiteConfig, 0, len(byID))
+	for _, cfg := range byID {
+		out = append(out, cfg)
+	}
+	ptcatalog.SortPresets(out)
+	return out
 }

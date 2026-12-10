@@ -286,6 +286,13 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 	}
 
 	// Step 2: Active search across enabled public/external source plugins bound to this subscription.
+	// PT sources obey subscription.pt_search_mode (default "initial_then_rss": search once on initial
+	// subscription/release, rely on passive RSS thereafter, with optional 24h fallback and manual force search).
+	nowSearch := s.now()
+	allowPTSearch, ptSearchReason := s.shouldQueryPTSources(force, pending, nowSearch)
+	hasNonPTSources := false
+	queriedPT := false
+	queriedNonPT := false
 	if s.sources != nil && (len(pending) > 0 || (force && sub.UpgradeEnabled)) {
 		sourcesToQuery := s.selectSourcesForSubscription(sub)
 		queries := buildSearchQueries(media, pending)
@@ -293,36 +300,19 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 			if !hasSourceCap(src.Capabilities, vfsplugin.CapSourceSearch) {
 				continue
 			}
-			report.QueriedSources++
-			for _, q := range queries {
-				req := vfsplugin.SourceSearchRequest{
-					Query:    q,
-					TMDBID:   media.TMDBID,
-					IMDbID:   media.IMDbID,
-					DoubanID: media.DoubanID,
-					Kind:     media.Kind,
-					Year:     media.Year,
-					Limit:    40,
-				}
-				if media.Kind == "tv" && len(pending) > 0 {
-					req.Season = pending[0].SeasonNumber
-				}
-				res, sErr := s.sources.SearchSource(ctx, src.ID, req)
-				if sErr != nil {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("源 %s 搜索(%s)失败: %v", src.Name, q, sErr))
+			if isPTSourceDescriptor(src) {
+				if !allowPTSearch {
 					continue
 				}
-				if res == nil || len(res.Items) == 0 {
-					continue
-				}
-				report.FetchedItems += len(res.Items)
-				ing, _ := s.IngestSourceItems(ctx, src.ID, res.Items, false)
-				if ing != nil {
-					report.Warnings = append(report.Warnings, ing.Warnings...)
-				}
+				queriedPT = true
+			} else {
+				hasNonPTSources = true
+				queriedNonPT = true
 			}
+			s.querySourceWithDedup(ctx, src, media, pending, queries, report)
 		}
 	}
+	_ = ptSearchReason
 
 	// Step 3: Evaluate candidates respecting delivery order, querying private HexPool lazily
 	// only when higher-priority public channels (e.g. cloud_share) did not satisfy all gaps.
@@ -422,10 +412,36 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 	stillPending, _ := s.pendingWantedItems(sub.ID)
 	if len(stillPending) > 0 {
 		now := s.now()
+		didActiveSearch := queriedPT || queriedNonPT
+		ptRSSControlled := !hasNonPTSources && s.ptSearchMode() != "always_active"
 		for i := range stillPending {
-			stillPending[i].SearchAttempts++
-			backoff := time.Duration(min(stillPending[i].SearchAttempts, 6)*30) * time.Minute
-			next := now.Add(backoff)
+			unitDue := force || stillPending[i].NextSearchAt == nil || !stillPending[i].NextSearchAt.After(now)
+			if didActiveSearch && unitDue {
+				stillPending[i].SearchAttempts++
+			}
+			// Preserve an existing future next_search_at when this run did not actively search
+			// (e.g. a manual/smart-waiting re-evaluation before the 24h fallback deadline).
+			if !didActiveSearch && !unitDue && stillPending[i].NextSearchAt != nil && stillPending[i].NextSearchAt.After(now) {
+				if sel := decodeSelectionState(stillPending[i].SelectionStateJSON); sel != nil && sel.WaitUntil != nil && sel.WaitUntil.After(now) && sel.WaitUntil.Before(*stillPending[i].NextSearchAt) {
+					w := sel.WaitUntil.UTC()
+					stillPending[i].NextSearchAt = &w
+				}
+				continue
+			}
+			var next time.Time
+			if ptRSSControlled {
+				// PT-only subscriptions rely on passive RSS after initial search; schedule a 24h cadence
+				// (which triggers 1 low-frequency fallback search when pt_fallback_24h_enabled=true, or a
+				// lightweight local/Emby reconciliation with zero PT site requests when disabled).
+				next = now.Add(24 * time.Hour)
+			} else {
+				attempts := stillPending[i].SearchAttempts
+				if attempts <= 0 {
+					attempts = 1
+				}
+				backoff := time.Duration(min(attempts, 6)*30) * time.Minute
+				next = now.Add(backoff)
+			}
 			if sched := ScheduleNextSearchAt(now, media.Kind, ExpectedUnit{
 				SeasonNumber:  stillPending[i].SeasonNumber,
 				EpisodeNumber: stillPending[i].EpisodeNumber,
@@ -440,12 +456,18 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 			stillPending[i].NextSearchAt = &next
 		}
 		_ = s.store.Subscriptions.SaveWantedItems(s.store.DB, stillPending)
-		if report.DispatchedUnits == 0 {
+		if report.DispatchedUnits == 0 && (didActiveSearch || force) {
+			missSummary := fmt.Sprintf("本轮检索 %d 个源（%d 条结果，命中 %d 条候选），尚有 %d 个缺口待下次补搜", report.QueriedSources, report.FetchedItems, report.MatchedItems, len(stillPending))
+			if ptRSSControlled && !s.ptFallback24hEnabled() {
+				missSummary = fmt.Sprintf("本轮检索 %d 个 PT 源（%d 条结果，命中 %d 条候选），尚有 %d 个缺口已转入 RSS 被动追更", report.QueriedSources, report.FetchedItems, report.MatchedItems, len(stillPending))
+			} else if ptRSSControlled && s.ptFallback24hEnabled() {
+				missSummary = fmt.Sprintf("本轮检索 %d 个 PT 源（%d 条结果，命中 %d 条候选），尚有 %d 个缺口已转入 RSS 追更（24h 低频兜底已开启）", report.QueriedSources, report.FetchedItems, report.MatchedItems, len(stillPending))
+			}
 			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 				SubscriptionID: sub.ID,
 				EventType:      "search_miss",
 				DedupeKey:      fmt.Sprintf("search_miss:%d", sub.ID),
-				Summary:        fmt.Sprintf("本轮检索 %d 个源（%d 条结果，命中 %d 条候选），尚有 %d 个缺口待下次补搜", report.QueriedSources, report.FetchedItems, report.MatchedItems, len(stillPending)),
+				Summary:        missSummary,
 			})
 		}
 	}
@@ -1064,7 +1086,10 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 
 	scored := make([]scoredCandidate, 0, 16)
 	rawTitleByUnit := map[uint]string{}
-	for _, cand := range candidates {
+	detailHydrations := 0
+	const maxDetailHydrationsPerEval = 3
+	for idx := range candidates {
+		cand := candidates[idx]
 		blacklisted, _ := s.store.Subscriptions.IsCandidateBlacklisted(s.store.DB, sub.ID, cand.Fingerprint)
 		if blacklisted {
 			continue
@@ -1096,10 +1121,24 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 			continue
 		}
 
-		// Quality / smart eligibility gate.
+		// Quality / smart eligibility gate (with lazy single-item PT detail verification for RSS candidates
+		// missing Free/H&R/seeders metadata).
 		var verdict matcher.RuleVerdict
 		if spec != nil {
 			verdict = matcher.EvaluateRuleSet(candIn, parsed, *spec)
+			needsHydration := needsRuleDetailHydration(cand, *spec, verdict)
+			if needsHydration && detailHydrations < maxDetailHydrationsPerEval && s.ptVerifyRSSMetadata() {
+				detailHydrations++
+				if hydrated, hErr := s.hydrateTorrentCandidateMetadata(ctx, &cand); hErr == nil && hydrated {
+					candidates[idx] = cand
+					candIn.DownloadFactor = cand.DownloadFactor
+					candIn.HitAndRun = cand.HitAndRun
+					candIn.Seeders = cand.Seeders
+					candIn.IMDbID = cand.IMDbID
+					candIn.DoubanID = cand.DoubanID
+					verdict = matcher.EvaluateRuleSet(candIn, parsed, *spec)
+				}
+			}
 			if !verdict.Accepted {
 				continue
 			}
@@ -1116,6 +1155,18 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 					}
 				}
 				continue
+			}
+			if cand.SourceKind == "torrent" && (cand.Seeders == nil || cand.HitAndRun == nil) && detailHydrations < maxDetailHydrationsPerEval && s.ptVerifyRSSMetadata() {
+				detailHydrations++
+				if hydrated, hErr := s.hydrateTorrentCandidateMetadata(ctx, &cand); hErr == nil && hydrated {
+					candidates[idx] = cand
+					candIn.DownloadFactor = cand.DownloadFactor
+					candIn.HitAndRun = cand.HitAndRun
+					candIn.Seeders = cand.Seeders
+					if ok2, _ := matcher.SmartEligible(candIn, parsed, smartPolicy); !ok2 {
+						continue
+					}
+				}
 			}
 			resRank, srcRank, _ := matcher.QualityVector(parsed.Resolution, parsed.SourceTier)
 			score := float64(resRank*100 + srcRank*10)
@@ -2195,4 +2246,268 @@ func nonEmptySlice(s string) []string {
 func hashShort(raw string) string {
 	sum := sha256.Sum256([]byte(strings.TrimSpace(raw)))
 	return hex.EncodeToString(sum[:])[:16]
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func isPTSourceDescriptor(src SourceInstanceDescriptor) bool {
+	if strings.EqualFold(strings.TrimSpace(src.PluginType), "pt") {
+		return true
+	}
+	for _, c := range src.Capabilities {
+		if c == vfsplugin.CapSourceTorrent {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) ptSearchMode() string {
+	if cfg := s.currentConfig(); cfg != nil {
+		return cfg.Subscription.EffectivePTSearchMode()
+	}
+	return "initial_then_rss"
+}
+
+func (s *Service) ptFallback24hEnabled() bool {
+	if cfg := s.currentConfig(); cfg != nil {
+		return cfg.Subscription.PTFallback24hEnabled
+	}
+	return false
+}
+
+func (s *Service) ptVerifyRSSMetadata() bool {
+	if cfg := s.currentConfig(); cfg != nil {
+		return cfg.Subscription.EffectivePTVerifyRSSMetadata()
+	}
+	return true
+}
+
+// shouldQueryPTSources governs whether active PT site searches are permitted in this tick:
+//   - manual force=true -> always allowed
+//   - always_active -> always allowed
+//   - rss_only -> never queried automatically (relies on passive RSS + manual search)
+//   - initial_then_rss (default) -> allowed once for any due unit with SearchAttempts == 0;
+//     thereafter relies on passive RSS unless pt_fallback_24h_enabled is enabled and a wanted unit
+//     has gone >= 24h without resolution.
+func (s *Service) shouldQueryPTSources(force bool, pending []database.SubscriptionWantedItem, now time.Time) (bool, string) {
+	if force {
+		return true, "manual"
+	}
+	switch s.ptSearchMode() {
+	case "always_active":
+		return true, "always_active"
+	case "rss_only":
+		return false, "rss_only"
+	default: // "initial_then_rss"
+		for _, w := range pending {
+			if w.NextSearchAt != nil && w.NextSearchAt.After(now) {
+				continue
+			}
+			if w.SearchAttempts == 0 {
+				return true, "initial"
+			}
+		}
+		if s.ptFallback24hEnabled() {
+			for _, w := range pending {
+				if w.Status != database.WantedStatusWanted {
+					// Smart-waiting units waking on wait_until should only re-evaluate the local pool.
+					continue
+				}
+				if w.SearchAttempts > 0 && w.NextSearchAt != nil && !w.NextSearchAt.After(now) {
+					return true, "fallback_24h"
+				}
+			}
+		}
+		return false, "rss_only_after_initial"
+	}
+}
+
+// querySourceWithDedup executes active search against one source.
+// For PT sources when IMDb/Douban ID is available, it runs a single exact ID query instead of
+// repeating the same ID for every title alias, falling back to title queries only on 0 results.
+func (s *Service) querySourceWithDedup(
+	ctx context.Context,
+	src SourceInstanceDescriptor,
+	media *database.MediaItem,
+	pending []database.SubscriptionWantedItem,
+	queries []string,
+	report *SearchDispatchReport,
+) {
+	report.QueriedSources++
+
+	season := 0
+	if media.Kind == "tv" && len(pending) > 0 {
+		season = pending[0].SeasonNumber
+	}
+
+	hasExactID := strings.TrimSpace(media.IMDbID) != "" || strings.TrimSpace(media.DoubanID) != ""
+	if isPTSourceDescriptor(src) && hasExactID {
+		primaryQuery := ""
+		if len(queries) > 0 {
+			primaryQuery = queries[0]
+		}
+		req := vfsplugin.SourceSearchRequest{
+			Query:    primaryQuery,
+			TMDBID:   media.TMDBID,
+			IMDbID:   media.IMDbID,
+			DoubanID: media.DoubanID,
+			Kind:     media.Kind,
+			Year:     media.Year,
+			Season:   season,
+			Limit:    40,
+		}
+		res, sErr := s.sources.SearchSource(ctx, src.ID, req)
+		if sErr != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("源 %s 精确搜索(%s)失败: %v", src.Name, firstNonEmpty(media.IMDbID, media.DoubanID), sErr))
+			return
+		}
+		if res != nil && len(res.Items) > 0 {
+			report.FetchedItems += len(res.Items)
+			ing, _ := s.IngestSourceItems(ctx, src.ID, res.Items, false)
+			if ing != nil {
+				report.Warnings = append(report.Warnings, ing.Warnings...)
+			}
+			return
+		}
+		// Exact ID returned 0 items -> fall back to title queries (without IMDb/Douban ID).
+		for _, q := range queries {
+			fallbackReq := vfsplugin.SourceSearchRequest{
+				Query:  q,
+				TMDBID: media.TMDBID,
+				Kind:   media.Kind,
+				Year:   media.Year,
+				Season: season,
+				Limit:  40,
+			}
+			fRes, fErr := s.sources.SearchSource(ctx, src.ID, fallbackReq)
+			if fErr != nil {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("源 %s 标题降级搜索(%s)失败: %v", src.Name, q, fErr))
+				continue
+			}
+			if fRes == nil || len(fRes.Items) == 0 {
+				continue
+			}
+			report.FetchedItems += len(fRes.Items)
+			ing, _ := s.IngestSourceItems(ctx, src.ID, fRes.Items, false)
+			if ing != nil {
+				report.Warnings = append(report.Warnings, ing.Warnings...)
+			}
+			break
+		}
+		return
+	}
+
+	for _, q := range queries {
+		req := vfsplugin.SourceSearchRequest{
+			Query:    q,
+			TMDBID:   media.TMDBID,
+			IMDbID:   media.IMDbID,
+			DoubanID: media.DoubanID,
+			Kind:     media.Kind,
+			Year:     media.Year,
+			Season:   season,
+			Limit:    40,
+		}
+		res, sErr := s.sources.SearchSource(ctx, src.ID, req)
+		if sErr != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("源 %s 搜索(%s)失败: %v", src.Name, q, sErr))
+			continue
+		}
+		if res == nil || len(res.Items) == 0 {
+			continue
+		}
+		report.FetchedItems += len(res.Items)
+		ing, _ := s.IngestSourceItems(ctx, src.ID, res.Items, false)
+		if ing != nil {
+			report.Warnings = append(report.Warnings, ing.Warnings...)
+		}
+	}
+}
+
+func needsRuleDetailHydration(cand database.ResourceCandidate, spec matcher.RuleSetSpec, verdict matcher.RuleVerdict) bool {
+	if cand.SourceKind != "torrent" {
+		return false
+	}
+	if !verdict.Accepted {
+		if verdict.RejectReason == "not_free_promo" && cand.DownloadFactor == nil {
+			return true
+		}
+		if verdict.RejectReason == "seeders_below_min" && cand.Seeders == nil {
+			return true
+		}
+		return false
+	}
+	if spec.ExcludeHR && cand.HitAndRun == nil {
+		return true
+	}
+	if spec.FreeOnly && cand.DownloadFactor == nil {
+		return true
+	}
+	if spec.MinSeeders > 0 && cand.Seeders == nil {
+		return true
+	}
+	return false
+}
+
+// hydrateTorrentCandidateMetadata calls GetSourceDetail for one matched RSS candidate
+// and persists the verified Free/H&R/seeders metadata back to resource_candidates so future ticks reuse it.
+func (s *Service) hydrateTorrentCandidateMetadata(ctx context.Context, cand *database.ResourceCandidate) (bool, error) {
+	if cand == nil || cand.SourceKind != "torrent" || strings.TrimSpace(cand.SourceInstanceID) == "" {
+		return false, nil
+	}
+	if strings.TrimSpace(cand.DetailURL) == "" && strings.TrimSpace(cand.ExternalID) == "" {
+		return false, nil
+	}
+	detailCatalog, ok := s.sources.(SourceDetailCatalog)
+	if !ok || detailCatalog == nil {
+		return false, nil
+	}
+	detail, err := detailCatalog.GetSourceDetail(ctx, cand.SourceInstanceID, vfsplugin.SourceDetailRequest{
+		ExternalID: cand.ExternalID,
+		DetailURL:  cand.DetailURL,
+	})
+	if err != nil || detail == nil {
+		return false, err
+	}
+	changed := false
+	if detail.DownloadFactor != nil {
+		v := *detail.DownloadFactor
+		cand.DownloadFactor = &v
+		changed = true
+	}
+	if detail.HitAndRun != nil {
+		v := *detail.HitAndRun
+		cand.HitAndRun = &v
+		changed = true
+	}
+	if detail.Seeders != nil {
+		v := *detail.Seeders
+		cand.Seeders = &v
+		changed = true
+	}
+	if detail.Leechers != nil {
+		v := *detail.Leechers
+		cand.Leechers = &v
+		changed = true
+	}
+	if cand.IMDbID == "" && strings.TrimSpace(detail.IMDbID) != "" {
+		cand.IMDbID = strings.TrimSpace(detail.IMDbID)
+		changed = true
+	}
+	if cand.DoubanID == "" && strings.TrimSpace(detail.DoubanID) != "" {
+		cand.DoubanID = strings.TrimSpace(detail.DoubanID)
+		changed = true
+	}
+	if changed && s.store != nil && s.store.Subscriptions != nil && cand.ID > 0 {
+		_, _ = s.store.Subscriptions.UpsertCandidate(s.store.DB, cand)
+	}
+	return changed, nil
 }

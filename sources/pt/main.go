@@ -26,6 +26,7 @@ func (p *ptPlugin) SetStateDir(dir string) {
 	p.mu.Lock()
 	p.stateDir = strings.TrimSpace(dir)
 	p.mu.Unlock()
+	ensureSiteConfigTemplate(dir)
 }
 
 func (p *ptPlugin) getStateDir() string {
@@ -44,6 +45,7 @@ func (p *ptPlugin) Manifest() vfsplugin.Manifest {
 		Capabilities: []vfsplugin.Capability{
 			vfsplugin.CapSourceSearch,
 			vfsplugin.CapSourceFeed,
+			vfsplugin.CapSourceDetail,
 			vfsplugin.CapSourcePayload,
 			vfsplugin.CapSourceDiagnose,
 			vfsplugin.CapSourceTorrent,
@@ -74,10 +76,11 @@ func (p *ptPlugin) Manifest() vfsplugin.Manifest {
 				},
 				{
 					Key:         "base_url",
-					Label:       "站点 Web 地址",
+					Label:       "站点 Web 地址（内置站可留空）",
 					Type:        "url",
-					Required:    true,
-					Placeholder: "https://example-pt.org",
+					Required:    false,
+					Placeholder: "内置站点自动填充，自定义站请填 https://example-pt.org",
+					Help:        "若 site_id 命中内置预设（如 hdsky / mteam / chdbits），可留空自动填充默认域名",
 				},
 				{
 					Key:         "api_url",
@@ -89,14 +92,31 @@ func (p *ptPlugin) Manifest() vfsplugin.Manifest {
 					Key:         "token",
 					Label:       "Cookie / API Key",
 					Type:        "password",
-					Required:    true,
-					Placeholder: "NexusPHP 填 Cookie；M-Team API 填 x-api-key",
+					Required:    false,
+					Placeholder: "NexusPHP 填 Cookie；M-Team API 填 x-api-key（仅跑自定义 RSS 时可留空）",
+					Help:        "主动搜索、详情页核验 Free/H&R 及自动提取 passkey 需要 Cookie/API Key；纯 RSS 订阅可只填 rss_url",
 				},
 				{
 					Key:         "passkey",
-					Label:       "下载 Passkey（可选）",
+					Label:       "下载 / RSS Passkey（可选）",
 					Type:        "password",
-					Placeholder: "NexusPHP 种子直下时自动追加 passkey 参数",
+					Placeholder: "填入后可自动拼接 NexusPHP RSS 链接并支持种子直下",
+					Help:        "留空时若已配置 Cookie，程序会尝试从站点 usercp.php 自动提取 passkey",
+				},
+				{
+					Key:         "rss_url",
+					Label:       "自定义 RSS 订阅链接（可选，优先级最高）",
+					Type:        "url",
+					Placeholder: "留空则按 passkey 自动拼接 torrentrss.php（支持粘贴站点专属筛选 RSS）",
+					Help:        "如在 PT 站勾选了「仅电影+剧集+免费」生成的专属 RSS，直接粘贴到此处优先级最高",
+				},
+				{
+					Key:     "feed_mode",
+					Label:   "被动巡检（Feed）模式",
+					Type:    "select",
+					Default: "auto",
+					Options: []string{"auto", "rss_only", "web_only"},
+					Help:    "auto（推荐）：优先走 RSS（手填或自动拼），失败再回退网页列表；rss_only：仅走 RSS；web_only：仅抓网页列表",
 				},
 				{
 					Key:         "user_agent",
@@ -107,11 +127,34 @@ func (p *ptPlugin) Manifest() vfsplugin.Manifest {
 				{
 					Key:         "site_config_yaml",
 					Label:       "自定义站点 YAML 覆盖（可选）",
-					Type:        "text",
+					Type:        "textarea",
 					Placeholder: "timezone: Asia/Shanghai",
 				},
 			},
 		},
+		Actions: []vfsplugin.ActionSpec{
+			{
+				ID:          "list_site_catalog",
+				Title:       "列出内置与自定义 PT 站点目录",
+				Description: "返回内置站点预设与 data/site-configs/*.yaml 合并后的站点清单",
+			},
+		},
+	}
+}
+
+func (p *ptPlugin) ExecutePluginAction(_ context.Context, actionID string, _ map[string]any) (*vfsplugin.ActionResponse, error) {
+	switch strings.TrimSpace(actionID) {
+	case "list_site_catalog":
+		sites := listAllSiteConfigs(p.getStateDir())
+		return &vfsplugin.ActionResponse{
+			OK:      true,
+			Message: fmt.Sprintf("已加载 %d 个 PT 站点定义", len(sites)),
+			Data: map[string]any{
+				"sites": sites,
+			},
+		}, nil
+	default:
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeUnsupported, "不支持的插件动作: %s", actionID)
 	}
 }
 
@@ -151,6 +194,12 @@ func (p *ptPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig
 	}
 
 	token := strings.TrimSpace(cfg.Token)
+	rssURL := strings.TrimSpace(extraString(cfg.Extra, "rss_url"))
+	feedMode := strings.TrimSpace(extraString(cfg.Extra, "feed_mode"))
+	passkey := strings.TrimSpace(extraString(cfg.Extra, "passkey"))
+	if token == "" && rssURL == "" && passkey == "" {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "Cookie/API Key、passkey 与 rss_url 不能同时为空")
+	}
 	inst := &ptInstance{
 		BaseNonStorageInstance: vfsplugin.BaseNonStorageInstance{
 			PluginKind: vfsplugin.Kind("pt"),
@@ -159,7 +208,9 @@ func (p *ptPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig
 		siteCfg:   siteCfg,
 		baseURL:   strings.TrimRight(baseURL, "/"),
 		apiURL:    strings.TrimRight(apiURL, "/"),
-		passkey:   strings.TrimSpace(extraString(cfg.Extra, "passkey")),
+		passkey:   passkey,
+		rssURL:    rssURL,
+		feedMode:  feedMode,
 		userAgent: ua,
 		client: &http.Client{
 			Transport: transport,
@@ -193,8 +244,17 @@ type ptInstance struct {
 	cookie    string
 	apiKey    string
 	passkey   string
+	rssURL    string
+	feedMode  string
 	userAgent string
 	client    *http.Client
+
+	rssMu             sync.Mutex
+	discoveredPasskey string
+	passkeyTriedAt    time.Time
+	rssCachedURL      string
+	rssETag           string
+	rssLastModified   string
 }
 
 func (p *ptInstance) Close() error {
@@ -261,9 +321,31 @@ func (p *ptInstance) DiagnoseSource(ctx context.Context) (*vfsplugin.SourceDiagn
 			Message: fmt.Sprintf("site_id=%s driver=%s tz=%s", p.siteCfg.ID, p.siteCfg.Driver, p.siteCfg.Timezone),
 		},
 	}
-	res, err := p.FetchFeed(ctx, vfsplugin.SourceFeedRequest{Limit: 10})
+	feedChannel := p.siteCfg.Driver
+	var res *vfsplugin.SourceItemsResponse
+	var err error
+	if p.siteCfg.Driver == "mteam_api" {
+		if strings.TrimSpace(p.rssURL) != "" && p.effectiveFeedMode() != "web_only" {
+			feedChannel = "custom_rss"
+			res, err = p.fetchRSSFeed(ctx, p.rssURL, vfsplugin.SourceFeedRequest{Limit: 10}, false)
+		} else {
+			feedChannel = "mteam_api"
+			res, err = p.feedMTeamAPI(ctx, vfsplugin.SourceFeedRequest{Limit: 10})
+		}
+	} else {
+		if p.effectiveFeedMode() != "web_only" {
+			if _, origin := p.resolveFeedRSSURL(ctx, 10); origin != "" {
+				feedChannel = origin
+			} else {
+				feedChannel = "web_torrents"
+			}
+		} else {
+			feedChannel = "web_torrents"
+		}
+		res, err = p.fetchNexusFeedSmart(ctx, vfsplugin.SourceFeedRequest{Limit: 10}, false)
+	}
 	if err != nil {
-		checks = append(checks, vfsplugin.DiagnoseCheck{Name: "site_fetch", OK: false, Message: err.Error()})
+		checks = append(checks, vfsplugin.DiagnoseCheck{Name: "site_fetch", OK: false, Message: fmt.Sprintf("[%s] %v", feedChannel, err)})
 		return &vfsplugin.SourceDiagnoseResponse{
 			OK:        false,
 			LatencyMs: time.Since(start).Milliseconds(),
@@ -274,12 +356,12 @@ func (p *ptInstance) DiagnoseSource(ctx context.Context) (*vfsplugin.SourceDiagn
 	checks = append(checks, vfsplugin.DiagnoseCheck{
 		Name:    "site_fetch",
 		OK:      true,
-		Message: fmt.Sprintf("成功解析 %d 条种子样本", len(res.Items)),
+		Message: fmt.Sprintf("通道=%s，成功解析 %d 条种子样本", feedChannel, len(res.Items)),
 	})
 	return &vfsplugin.SourceDiagnoseResponse{
 		OK:          true,
 		LatencyMs:   time.Since(start).Milliseconds(),
-		Message:     fmt.Sprintf("站点 %s (%s) 连接正常，解析 %d 条样本", p.siteCfg.ID, p.siteCfg.Driver, len(res.Items)),
+		Message:     fmt.Sprintf("站点 %s (%s/%s) 连接正常，解析 %d 条样本", p.siteCfg.ID, p.siteCfg.Driver, feedChannel, len(res.Items)),
 		SampleCount: len(res.Items),
 		Checks:      checks,
 	}, nil
@@ -294,9 +376,12 @@ func (p *ptInstance) SearchSources(ctx context.Context, req vfsplugin.SourceSear
 
 func (p *ptInstance) FetchFeed(ctx context.Context, req vfsplugin.SourceFeedRequest) (*vfsplugin.SourceItemsResponse, error) {
 	if p.siteCfg.Driver == "mteam_api" {
+		if strings.TrimSpace(p.rssURL) != "" && p.effectiveFeedMode() != "web_only" {
+			return p.fetchRSSFeed(ctx, p.rssURL, req, true)
+		}
 		return p.feedMTeamAPI(ctx, req)
 	}
-	return p.feedNexusPHP(ctx, req)
+	return p.fetchNexusFeedSmart(ctx, req, true)
 }
 
 func (p *ptInstance) FetchSourcePayload(ctx context.Context, req vfsplugin.SourcePayloadRequest) (*vfsplugin.SourcePayloadResponse, error) {

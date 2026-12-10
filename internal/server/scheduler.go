@@ -249,6 +249,7 @@ func reloadCronScheduler() {
 	registerEmbyShadowSyncScheduler()
 	registerDownloadCompleteOrganizerScheduler()
 	registerPendingDeletionScheduler()
+	registerPTCookieSyncScheduler(cfg)
 }
 
 func registerPendingDeletionScheduler() {

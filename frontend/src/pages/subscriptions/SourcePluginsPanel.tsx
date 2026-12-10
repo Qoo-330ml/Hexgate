@@ -13,7 +13,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
 import PluginAuthModal from "@/components/PluginAuthModal"
-import type { PluginAuthFlowSpec, PluginDescriptor, PluginInstance, SourceDiagnoseResponse } from "./types"
+import PTManagementPanel from "./PTManagementPanel"
+import type { PluginAuthFlowSpec, PluginDescriptor, PluginInstance, PTSiteCatalogItem, SourceDiagnoseResponse } from "./types"
 
 type JoinedTGChannel = {
   id: string
@@ -138,6 +139,7 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
   const [historyData, setHistoryData] = useState<HistoryStatusPayload | null>(null)
   const [backfillPages, setBackfillPages] = useState("20")
   const [backfillReset, setBackfillReset] = useState(false)
+  const [ptCatalogRefreshKey, setPtCatalogRefreshKey] = useState(0)
 
   const loadSources = useCallback(async () => {
     setLoading(true)
@@ -206,6 +208,41 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
     setEditOpen(true)
   }
 
+  const handleSelectPTSitePreset = (site: PTSiteCatalogItem) => {
+    if (site.configured && site.instance_id) {
+      const existing = instances.find(inst => inst.id === site.instance_id)
+      if (existing) {
+        openEditModal(existing)
+        return
+      }
+    }
+    const ptPlugin = plugins.find(p => p.id === "pt")
+    if (!ptPlugin) {
+      toast({
+        variant: "error",
+        text: "未检测到 hexgate-source-pt 插件，请先运行 make build-sources 构建 PT 源插件",
+      })
+      return
+    }
+    setSelectedPlugin(ptPlugin)
+    setEditingId("")
+    setEditingHasToken(false)
+    setName(site.name || site.id)
+    setEnabled(true)
+    setMinInterval(String(site.min_interval_sec ?? ptPlugin.manifest.default_policy?.min_interval_sec ?? 3))
+    setJitterRatio(String(ptPlugin.manifest.default_policy?.jitter_ratio ?? 0.25))
+    const defaults: Record<string, string | number | boolean> = {}
+    for (const f of ptPlugin.manifest.config_schema?.fields || []) {
+      defaults[f.key] = f.default !== undefined ? f.default : f.type === "boolean" ? false : ""
+    }
+    defaults.site_id = site.id
+    defaults.driver = site.driver || "nexusphp"
+    defaults.base_url = site.base_url || ""
+    defaults.api_url = site.api_url || ""
+    setFieldValues(defaults)
+    setEditOpen(true)
+  }
+
   const saveInstance = async () => {
     if (!selectedPlugin) return
     if (!name.trim()) {
@@ -251,6 +288,7 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
       toast({ variant: "success", text: "资源源实例已保存" })
       setEditOpen(false)
       await loadSources()
+      setPtCatalogRefreshKey(k => k + 1)
       onChanged?.()
     } catch (err) {
       toast({ variant: "error", text: getErrorMessage(err, "保存失败") })
@@ -267,6 +305,7 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
       if (!res.ok) throw new Error("删除失败")
       toast({ variant: "success", text: `已删除源实例 ${inst.name}` })
       await loadSources()
+      setPtCatalogRefreshKey(k => k + 1)
       onChanged?.()
     } catch (err) {
       toast({ variant: "error", text: getErrorMessage(err, "删除失败") })
@@ -559,9 +598,9 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
         <CardHeader className="pb-3">
           <div className="flex items-center justify-between gap-2">
             <div>
-              <CardTitle className="text-sm font-semibold">可用外置网盘资源源插件</CardTitle>
+              <CardTitle className="text-sm font-semibold">可用外置资源源插件（网盘 / PT / RSS）</CardTitle>
               <CardDescription className="text-xs">
-                独立 Go UDS 进程隔离 · 宿主级漏桶抖动限流（零突发防风控）· 零硬编码第三方脆弱中心站
+                独立 Go UDS 进程隔离 · 宿主级漏桶抖动限流（零突发防风控）· 支持网盘分享与声明式 PT 站点
               </CardDescription>
             </div>
             <Button variant="ghost" size="sm" onClick={() => void loadSources()} disabled={loading}>
@@ -598,6 +637,15 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
           )}
         </CardContent>
       </Card>
+
+      <PTManagementPanel
+        refreshKey={ptCatalogRefreshKey}
+        onSelectSitePreset={handleSelectPTSitePreset}
+        onSynced={() => {
+          void loadSources()
+          onChanged?.()
+        }}
+      />
 
       <Card>
         <CardHeader className="pb-3">

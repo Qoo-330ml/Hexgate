@@ -103,6 +103,14 @@ func (c *serverSourceCatalog) FetchSourcePayload(ctx context.Context, instanceID
 	return cli.FetchSourcePayload(ctx, req)
 }
 
+func (c *serverSourceCatalog) GetSourceDetail(ctx context.Context, instanceID string, req vfsplugin.SourceDetailRequest) (*vfsplugin.SourceItem, error) {
+	cli, err := c.acquireSource(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	return cli.GetSourceDetail(ctx, req)
+}
+
 // serverDownloaderCatalog bridges internal/subscription to host-managed external UDS downloader plugins.
 type serverDownloaderCatalog struct {
 	cfg *gcfg.Config

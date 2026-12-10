@@ -350,6 +350,28 @@ func (s *SubscriptionStore) UpsertCandidate(db *gorm.DB, c *ResourceCandidate) (
 	c.CreatedAt = existing.CreatedAt
 	// Preserve first observation time so release prediction never leaks future info.
 	c.ObservedAt = existing.ObservedAt
+	// Preserve previously hydrated metadata (e.g. from detail-page verification) when a later RSS poll lacks it.
+	if c.DownloadFactor == nil && existing.DownloadFactor != nil {
+		c.DownloadFactor = existing.DownloadFactor
+	}
+	if c.HitAndRun == nil && existing.HitAndRun != nil {
+		c.HitAndRun = existing.HitAndRun
+	}
+	if c.Seeders == nil && existing.Seeders != nil {
+		c.Seeders = existing.Seeders
+	}
+	if c.Leechers == nil && existing.Leechers != nil {
+		c.Leechers = existing.Leechers
+	}
+	if c.DetailURL == "" && existing.DetailURL != "" {
+		c.DetailURL = existing.DetailURL
+	}
+	if c.IMDbID == "" && existing.IMDbID != "" {
+		c.IMDbID = existing.IMDbID
+	}
+	if c.DoubanID == "" && existing.DoubanID != "" {
+		c.DoubanID = existing.DoubanID
+	}
 	if c.LastSeenAt.IsZero() {
 		c.LastSeenAt = time.Now().UTC()
 	}

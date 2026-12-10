@@ -1,6 +1,8 @@
 package server
 
 import (
+	"net/http"
+
 	"github.com/gin-gonic/gin"
 )
 
@@ -24,6 +26,14 @@ func registerPublicAPIRoutes(r *gin.Engine) {
 	r.POST("/api/shortcut/transfer", handleShortcutTransfer)
 	r.POST("/api/hexpool/callback/challenge", receiveHexPoolCallbackChallenge)
 	r.GET("/uploads/avatars/:filename", serveUploadedAvatar)
+
+	ptExt := r.Group("/api/pt/extension")
+	ptExt.Use(ptExtensionCORSMiddleware())
+	ptExt.OPTIONS("/*path", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	ptExt.Use(ptExtensionAuthMiddleware())
+	ptExt.GET("/ping", ptExtensionPingHandler)
+	ptExt.GET("/sites", ptExtensionSitesHandler)
+	ptExt.POST("/cookies", ptExtensionPushCookiesHandler)
 }
 
 func registerProtectedAPIRoutes(api *gin.RouterGroup) {
@@ -109,6 +119,14 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	plugins.POST("/:id/actions/:action", executePluginLevelActionHandler)
 	plugins.POST("/:id/instances/:instance_id/actions/:action", executePluginActionHandler)
 	plugins.POST("/:id/instances/:instance_id/diagnose", diagnosePluginInstanceHandler)
+
+	ptAdmin := admin.Group("/pt")
+	ptAdmin.GET("/sites/catalog", listPTSiteCatalogHandler)
+	ptAdmin.GET("/cookie-sync/config", getPTCookieSyncConfigHandler)
+	ptAdmin.PUT("/cookie-sync/config", putPTCookieSyncConfigHandler)
+	ptAdmin.POST("/cookie-sync/run", runPTCookieCloudSyncHandler)
+	ptAdmin.POST("/cookie-sync/extension-token/rotate", rotatePTExtensionTokenHandler)
+	ptAdmin.DELETE("/cookie-sync/extension-token", revokePTExtensionTokenHandler)
 
 	files := admin.Group("/files")
 	files.GET("/roots", getFileManagerRoots)

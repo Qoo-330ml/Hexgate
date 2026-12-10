@@ -32,6 +32,11 @@ type SourceCatalog interface {
 	FetchSourcePayload(ctx context.Context, instanceID string, req vfsplugin.SourcePayloadRequest) (*vfsplugin.SourcePayloadResponse, error)
 }
 
+// SourceDetailCatalog is an optional extension of SourceCatalog for lazy per-candidate detail hydration.
+type SourceDetailCatalog interface {
+	GetSourceDetail(ctx context.Context, instanceID string, req vfsplugin.SourceDetailRequest) (*vfsplugin.SourceItem, error)
+}
+
 // DownloaderInstanceDescriptor describes an active configured external downloader plugin instance.
 type DownloaderInstanceDescriptor struct {
 	ID           string

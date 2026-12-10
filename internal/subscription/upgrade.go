@@ -245,7 +245,10 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 	smartPolicy.AllowUpgrade = true
 
 	scored := make([]scoredCandidate, 0, 8)
-	for _, cand := range candidates {
+	detailHydrations := 0
+	const maxUpgradeDetailHydrations = 3
+	for idx := range candidates {
+		cand := candidates[idx]
 		if bl, _ := s.store.Subscriptions.IsCandidateBlacklisted(s.store.DB, sub.ID, cand.Fingerprint); bl {
 			continue
 		}
@@ -279,6 +282,18 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 				continue
 			}
 			verdict = matcher.EvaluateRuleSet(candIn, parsed, ruleView.Spec)
+			if needsRuleDetailHydration(cand, ruleView.Spec, verdict) && detailHydrations < maxUpgradeDetailHydrations && s.ptVerifyRSSMetadata() {
+				detailHydrations++
+				if hydrated, hErr := s.hydrateTorrentCandidateMetadata(ctx, &cand); hErr == nil && hydrated {
+					candidates[idx] = cand
+					candIn.DownloadFactor = cand.DownloadFactor
+					candIn.HitAndRun = cand.HitAndRun
+					candIn.Seeders = cand.Seeders
+					candIn.IMDbID = cand.IMDbID
+					candIn.DoubanID = cand.DoubanID
+					verdict = matcher.EvaluateRuleSet(candIn, parsed, ruleView.Spec)
+				}
+			}
 			if !verdict.Accepted {
 				continue
 			}
@@ -286,6 +301,18 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 			ok, _ := matcher.SmartEligible(candIn, parsed, smartPolicy)
 			if !ok || !matcher.Watchable(ident, parsed, smartPolicy.WatchableLanguages) {
 				continue
+			}
+			if cand.SourceKind == "torrent" && (cand.Seeders == nil || cand.HitAndRun == nil) && detailHydrations < maxUpgradeDetailHydrations && s.ptVerifyRSSMetadata() {
+				detailHydrations++
+				if hydrated, hErr := s.hydrateTorrentCandidateMetadata(ctx, &cand); hErr == nil && hydrated {
+					candidates[idx] = cand
+					candIn.DownloadFactor = cand.DownloadFactor
+					candIn.HitAndRun = cand.HitAndRun
+					candIn.Seeders = cand.Seeders
+					if ok2, _ := matcher.SmartEligible(candIn, parsed, smartPolicy); !ok2 {
+						continue
+					}
+				}
 			}
 			r, sRank, _ := matcher.QualityVector(parsed.Resolution, parsed.SourceTier)
 			verdict = matcher.RuleVerdict{Accepted: true, Score: float64(r*100 + sRank*10)}

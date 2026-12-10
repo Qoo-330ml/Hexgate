@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
@@ -211,5 +214,179 @@ func TestMTeamAPISearchAndDownloadToken(t *testing.T) {
 	payload, err := inst.FetchSourcePayload(context.Background(), vfsplugin.SourcePayloadRequest{DownloadURL: it.DownloadURL})
 	if err != nil || payload.Kind != "torrent" || len(payload.InfoHash) != 40 {
 		t.Fatalf("M-Team FetchSourcePayload failed: %+v err=%v", payload, err)
+	}
+}
+
+func TestBuiltinPresetAutoBaseURLAndCustomYAMLOverride(t *testing.T) {
+	tmp := t.TempDir()
+	plug := &ptPlugin{}
+	plug.SetStateDir(tmp)
+
+	// Verify template was seeded
+	if _, err := os.Stat(filepath.Join(tmp, "site-configs", "_template.yaml")); err != nil {
+		t.Fatalf("expected _template.yaml to be seeded: %v", err)
+	}
+
+	// Built-in site hdsky should work even with empty BaseURL
+	rawInst, err := plug.BuildInstance(context.Background(), vfsplugin.InstanceConfig{
+		ID:    "pt-hdsky",
+		Name:  "HDSky",
+		Type:  "pt",
+		Token: "c_secure_uid=1",
+		Extra: map[string]any{"site_id": "hdsky"},
+	})
+	if err != nil {
+		t.Fatalf("BuildInstance with builtin preset failed: %v", err)
+	}
+	inst := rawInst.(*ptInstance)
+	if inst.baseURL != "https://hdsky.me" {
+		t.Fatalf("expected builtin baseURL https://hdsky.me, got %q", inst.baseURL)
+	}
+
+	// Custom YAML override & new custom site
+	customYAML := "id: mycustom\nname: My Custom PT\ndriver: nexusphp\nbase_url: https://custom.pt.example\n"
+	if err := os.WriteFile(filepath.Join(tmp, "site-configs", "mycustom.yaml"), []byte(customYAML), 0o644); err != nil {
+		t.Fatalf("write custom yaml: %v", err)
+	}
+
+	resp, err := plug.ExecutePluginAction(context.Background(), "list_site_catalog", nil)
+	if err != nil || !resp.OK {
+		t.Fatalf("list_site_catalog failed: resp=%+v err=%v", resp, err)
+	}
+	sites, ok := resp.Data["sites"].([]SiteConfig)
+	if !ok || len(sites) < 28 {
+		t.Fatalf("expected >= 28 sites in catalog, got %T len=%d", resp.Data["sites"], len(sites))
+	}
+	foundCustom := false
+	for _, s := range sites {
+		if s.ID == "mycustom" && s.BaseURL == "https://custom.pt.example" && s.Source == "custom" {
+			foundCustom = true
+			break
+		}
+	}
+	if !foundCustom {
+		t.Fatalf("expected custom site mycustom in catalog")
+	}
+}
+
+func TestAutoRSSPasskeyDiscoveryAndETagCache(t *testing.T) {
+	const fakePasskey = "0123456789abcdef0123456789abcdef"
+	rssCalls := 0
+	usercpCalls := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/usercp.php":
+			usercpCalls++
+			if !strings.Contains(r.Header.Get("Cookie"), "c_secure_uid=7") {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			_, _ = w.Write([]byte(`<html><body><table><tr><td>密钥</td><td>` + fakePasskey + `</td></tr></table></body></html>`))
+		case "/torrentrss.php":
+			rssCalls++
+			if r.URL.Query().Get("passkey") != fakePasskey {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			if r.URL.Query().Get("ismalldescr") != "1" || r.URL.Query().Get("linktype") != "dl" {
+				t.Errorf("unexpected auto RSS query: %s", r.URL.RawQuery)
+			}
+			if r.Header.Get("If-None-Match") == `"rss-v1"` {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", `"rss-v1"`)
+			w.Header().Set("Content-Type", "application/rss+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"><channel><title>TestPT RSS</title>
+<item>
+  <title>Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.H.265-GP[沙丘2 中字]</title>
+  <link>https://example/details.php?id=8899</link>
+  <description>IMDb tt15239678</description>
+  <category>Movies</category>
+  <enclosure url="/download.php?id=8899&amp;passkey=` + fakePasskey + `" length="21474836480" type="application/x-bittorrent" />
+  <pubDate>Tue, 10 Dec 2026 08:00:00 +0800</pubDate>
+</item>
+</channel></rss>`))
+		case "/details.php":
+			if !strings.Contains(r.Header.Get("Cookie"), "c_secure_uid=7") {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			_, _ = w.Write([]byte(`<html><body>
+<h1>Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.H.265-GP</h1>
+<img class="pro_free" alt="Free" />
+<table><tr><td>同伴</td><td>42个做种者 | 5个下载者</td></tr></table>
+<a href="https://www.imdb.com/title/tt15239678/">IMDb</a>
+<a href="download.php?id=8899">下载</a>
+</body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	plug := &ptPlugin{}
+	rawInst, err := plug.BuildInstance(context.Background(), vfsplugin.InstanceConfig{
+		ID:      "pt-rss-test",
+		Name:    "TestPT",
+		Type:    "pt",
+		BaseURL: srv.URL,
+		Token:   "c_secure_uid=7",
+		Extra:   map[string]any{"site_id": "testpt", "driver": "nexusphp"},
+	})
+	if err != nil {
+		t.Fatalf("BuildInstance failed: %v", err)
+	}
+	inst := rawInst.(*ptInstance)
+
+	// 1st FetchFeed: discovers passkey from usercp.php, auto-builds torrentrss.php URL, parses title+subtitle.
+	res1, err := inst.FetchFeed(context.Background(), vfsplugin.SourceFeedRequest{Limit: 30})
+	if err != nil {
+		t.Fatalf("FetchFeed #1 failed: %v", err)
+	}
+	if usercpCalls != 1 || rssCalls != 1 {
+		t.Fatalf("expected usercp=1 rss=1, got usercp=%d rss=%d", usercpCalls, rssCalls)
+	}
+	if len(res1.Items) != 1 {
+		t.Fatalf("expected 1 RSS item, got %d", len(res1.Items))
+	}
+	it := res1.Items[0]
+	if it.Title != "Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.H.265-GP" || it.Subtitle != "沙丘2 中字" {
+		t.Fatalf("unexpected title/subtitle split: title=%q subtitle=%q", it.Title, it.Subtitle)
+	}
+	if it.IMDbID != "tt15239678" || it.ExternalID != "8899" || it.SizeBytes != 21474836480 {
+		t.Fatalf("unexpected RSS item metadata: %+v", it)
+	}
+	if it.DownloadFactor != nil || it.HitAndRun != nil {
+		t.Fatalf("expected DownloadFactor/HitAndRun nil before detail hydration, got factor=%v hr=%v", it.DownloadFactor, it.HitAndRun)
+	}
+
+	// 2nd FetchFeed: hits ETag 304 cache without re-querying usercp.php.
+	res2, err := inst.FetchFeed(context.Background(), vfsplugin.SourceFeedRequest{Limit: 30})
+	if err != nil {
+		t.Fatalf("FetchFeed #2 (304) failed: %v", err)
+	}
+	if usercpCalls != 1 || rssCalls != 2 || len(res2.Items) != 0 {
+		t.Fatalf("expected 304 empty items with cached passkey, got usercp=%d rss=%d items=%d", usercpCalls, rssCalls, len(res2.Items))
+	}
+
+	// GetSourceDetail: hydrates Free=0.0, H&R=false, Seeders=42, Leechers=5.
+	detail, err := inst.GetSourceDetail(context.Background(), vfsplugin.SourceDetailRequest{
+		ExternalID: "8899",
+		DetailURL:  srv.URL + "/details.php?id=8899",
+	})
+	if err != nil {
+		t.Fatalf("GetSourceDetail failed: %v", err)
+	}
+	if detail.DownloadFactor == nil || *detail.DownloadFactor != 0.0 {
+		t.Fatalf("expected Free download_factor=0.0, got %v", detail.DownloadFactor)
+	}
+	if detail.HitAndRun == nil || *detail.HitAndRun {
+		t.Fatalf("expected non-HR hit_and_run=false, got %v", detail.HitAndRun)
+	}
+	if detail.Seeders == nil || *detail.Seeders != 42 || detail.Leechers == nil || *detail.Leechers != 5 {
+		t.Fatalf("expected seeders=42 leechers=5, got seeders=%v leechers=%v", detail.Seeders, detail.Leechers)
 	}
 }

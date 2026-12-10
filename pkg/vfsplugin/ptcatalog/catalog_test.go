@@ -1,0 +1,44 @@
+package ptcatalog
+
+import "testing"
+
+func TestBuiltinCatalogAndMatching(t *testing.T) {
+	list := BuiltinPresets()
+	if len(list) < 25 {
+		t.Fatalf("expected >= 25 builtin presets, got %d", len(list))
+	}
+
+	seen := map[string]bool{}
+	for _, p := range list {
+		if p.ID == "" || p.BaseURL == "" {
+			t.Fatalf("invalid preset: %+v", p)
+		}
+		if seen[p.ID] {
+			t.Fatalf("duplicate builtin id: %s", p.ID)
+		}
+		seen[p.ID] = true
+		if len(p.EffectiveDomains()) == 0 {
+			t.Fatalf("preset %s has no domains", p.ID)
+		}
+	}
+
+	mteam, ok := FindBuiltinByID("m-team")
+	if !ok || mteam.ID != "mteam" || mteam.Driver != DriverMTeamAPI || mteam.SupportsCookie() {
+		t.Fatalf("unexpected mteam preset: %+v ok=%v", mteam, ok)
+	}
+
+	hdsky, ok := MatchPresetByHost(list, "https://hdsky.me/torrents.php")
+	if !ok || hdsky.ID != "hdsky" || !hdsky.SupportsCookie() {
+		t.Fatalf("expected hdsky match, got %+v ok=%v", hdsky, ok)
+	}
+
+	hdhome, ok := MatchPresetByHost(list, ".hdhome.org")
+	if !ok || hdhome.ID != "hdhome" {
+		t.Fatalf("expected hdhome match for .hdhome.org, got %+v ok=%v", hdhome, ok)
+	}
+
+	chd, ok := MatchPresetByHost(list, "chdbits.co")
+	if !ok || chd.ID != "chdbits" {
+		t.Fatalf("expected chdbits mirror match, got %+v ok=%v", chd, ok)
+	}
+}
