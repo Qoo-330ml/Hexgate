@@ -2,6 +2,9 @@ package hexpool
 
 import (
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -207,14 +210,45 @@ func (c *DownloadURLCache) Get(driverName, pickCode, ua string) (*vfs.DownloadIn
 	return cloned, true
 }
 
+const (
+	maxDynamicDownloadURLTTL   = 45 * time.Minute
+	downloadURLExpirySafetyGap = 5 * time.Minute
+)
+
+func computeDownloadURLExpiry(rawURL string, now time.Time, fallbackTTL time.Duration) time.Time {
+	if fallbackTTL <= 0 {
+		fallbackTTL = 120 * time.Second
+	}
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err == nil && parsed != nil {
+		if tStr := strings.TrimSpace(parsed.Query().Get("t")); tStr != "" {
+			if unixSec, perr := strconv.ParseInt(tStr, 10, 64); perr == nil && unixSec > 0 {
+				exp := time.Unix(unixSec, 0)
+				remaining := exp.Sub(now)
+				if remaining > 15*time.Second {
+					ttl := remaining - downloadURLExpirySafetyGap
+					if ttl < 15*time.Second {
+						ttl = remaining / 2
+					}
+					if ttl > maxDynamicDownloadURLTTL {
+						ttl = maxDynamicDownloadURLTTL
+					}
+					return now.Add(ttl)
+				}
+			}
+		}
+	}
+	return now.Add(fallbackTTL)
+}
+
 func (c *DownloadURLCache) Set(driverName, pickCode, ua string, info *vfs.DownloadInfo) {
 	if info == nil || info.URL == "" {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := time.Now()
 	if len(c.entries) > 512 {
-		now := time.Now()
 		for k, v := range c.entries {
 			if now.After(v.expiresAt) {
 				delete(c.entries, k)
@@ -226,7 +260,7 @@ func (c *DownloadURLCache) Set(driverName, pickCode, ua string, info *vfs.Downlo
 			URL:    info.URL,
 			Header: cloneHeader(info.Header),
 		},
-		expiresAt: time.Now().Add(c.ttl),
+		expiresAt: computeDownloadURLExpiry(info.URL, now, c.ttl),
 	}
 }
 
@@ -234,6 +268,122 @@ func (c *DownloadURLCache) Delete(driverName, pickCode, ua string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.entries, c.key(driverName, pickCode, ua))
+}
+
+type cachedReceiveDir struct {
+	dir       *vfs.File
+	expiresAt time.Time
+}
+
+type cachedReceiveSHA1s struct {
+	items     map[string]string
+	expiresAt time.Time
+}
+
+// receiveDirCache caches resolved receive directories and their SHA1 maps for a short TTL
+// so consecutive single-file receives reuse directory lookups and ListFiles results.
+type receiveDirCache struct {
+	mu       sync.Mutex
+	ttl      time.Duration
+	dirs     map[string]cachedReceiveDir
+	existing map[string]cachedReceiveSHA1s
+}
+
+func newReceiveDirCache(ttl time.Duration) *receiveDirCache {
+	if ttl <= 0 {
+		ttl = 60 * time.Second
+	}
+	return &receiveDirCache{
+		ttl:      ttl,
+		dirs:     make(map[string]cachedReceiveDir),
+		existing: make(map[string]cachedReceiveSHA1s),
+	}
+}
+
+func (c *receiveDirCache) GetDir(key string) (*vfs.File, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.dirs[key]
+	if !ok || entry.dir == nil || time.Now().After(entry.expiresAt) {
+		if ok {
+			delete(c.dirs, key)
+		}
+		return nil, false
+	}
+	cp := *entry.dir
+	return &cp, true
+}
+
+func (c *receiveDirCache) SetDir(key string, dir *vfs.File) {
+	if c == nil || dir == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cp := *dir
+	c.dirs[key] = cachedReceiveDir{
+		dir:       &cp,
+		expiresAt: time.Now().Add(c.ttl),
+	}
+}
+
+func (c *receiveDirCache) DeleteDir(key string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.dirs, key)
+}
+
+func (c *receiveDirCache) LookupSHA1(listKey, sha1 string) (string, bool, bool) {
+	if c == nil {
+		return "", false, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.existing[listKey]
+	if !ok || entry.items == nil || time.Now().After(entry.expiresAt) {
+		if ok {
+			delete(c.existing, listKey)
+		}
+		return "", false, false
+	}
+	fileID, found := entry.items[sha1]
+	return fileID, found, true
+}
+
+func (c *receiveDirCache) SetSHA1Map(listKey string, items map[string]string) {
+	if c == nil || items == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	copied := make(map[string]string, len(items))
+	for k, v := range items {
+		copied[k] = v
+	}
+	c.existing[listKey] = cachedReceiveSHA1s{
+		items:     copied,
+		expiresAt: time.Now().Add(c.ttl),
+	}
+}
+
+func (c *receiveDirCache) RecordSHA1(listKey, sha1, fileID string) {
+	if c == nil || sha1 == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.existing[listKey]
+	if !ok || entry.items == nil || time.Now().After(entry.expiresAt) {
+		return
+	}
+	entry.items[sha1] = fileID
+	c.existing[listKey] = entry
 }
 
 func cloneHeader(h http.Header) http.Header {

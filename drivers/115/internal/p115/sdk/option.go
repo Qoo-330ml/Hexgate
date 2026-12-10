@@ -74,6 +74,7 @@ type GetFileOption struct {
 	pageSize int64
 	offset   int64
 	showDir  string
+	fileType int
 	apiURL   string
 }
 
@@ -114,11 +115,26 @@ func WithShowDirEnable(e bool) GetFileOptions {
 
 func WithAsc(d bool) GetFileOptions {
 	return func(o *GetFileOption) {
-		o.showDir = "0"
+		o.asc = "0"
 		if d {
-			o.showDir = "1"
+			o.asc = "1"
 		}
 	}
+}
+
+func WithType(fileType int) GetFileOptions {
+	return func(o *GetFileOption) {
+		if fileType > 0 {
+			o.fileType = fileType
+		}
+	}
+}
+
+func (o *GetFileOption) GetType() string {
+	if o.fileType <= 0 {
+		return ""
+	}
+	return strconv.Itoa(o.fileType)
 }
 
 func (o *GetFileOption) GetApiURL() string {

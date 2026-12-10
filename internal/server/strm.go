@@ -135,14 +135,16 @@ func cancelStrm(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "停止请求已发送"})
 }
 
+var strmIncrementalTracker = strm.NewIncrementalTracker(strm.DefaultFullSyncFallbackInterval)
+
 func runStrmGeneration(ctx context.Context, taskIndex int) {
 	defer finishStrmGeneration()
-	_ = runStrmTaskWithEntries(ctx, taskIndex, nil)
+	_ = runStrmTaskWithOptions(ctx, taskIndex, nil, false)
 }
 
 func runScheduledStrmGeneration(ctx context.Context, taskIndex int) {
 	defer finishStrmGeneration()
-	_ = runStrmTaskWithEntries(ctx, taskIndex, nil)
+	_ = runStrmTaskWithOptions(ctx, taskIndex, nil, true)
 }
 
 func finishStrmGeneration() {
@@ -169,6 +171,10 @@ func runStrmTaskForPaths(ctx context.Context, taskIndex int, paths []string) err
 }
 
 func runStrmTaskWithEntries(ctx context.Context, taskIndex int, entries []strm.MediaEntry) error {
+	return runStrmTaskWithOptions(ctx, taskIndex, entries, false)
+}
+
+func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.MediaEntry, allowIncremental bool) error {
 	cfg, err := gcfg.Load(configPath)
 	if err != nil {
 		store.LogSystem("error", "strm", fmt.Sprintf("加载配置失败: %v", err))
@@ -254,25 +260,64 @@ func runStrmTaskWithEntries(ctx context.Context, taskIndex int, entries []strm.M
 			return genErr
 		}
 	} else if task.Path != "" {
-		var genErr error
-		stats, genErr = strm.GenerateForPath(ctx, drv, task.Path, outputDir, taskCfg, genCfg, logFn)
-		if genErr != nil {
-			if ctx.Err() != nil {
-				store.LogSystem("warn", "strm", fmt.Sprintf("STRM 生成任务 #%d (%s) 已取消", taskIndex, task.Name))
+		outputRoot, _ := filepath.Abs(outputDir)
+		allowOrphanDelete := strmOutputTaskCount(cfg, outputRoot) <= 1
+
+		handledIncremental := false
+		if allowIncremental {
+			incStats, handled, incErr := strmIncrementalTracker.TryIncrementalSync(
+				ctx,
+				drv,
+				resolved.Name,
+				task.Path,
+				outputDir,
+				allowOrphanDelete,
+				taskCfg,
+				genCfg,
+				logFn,
+			)
+			if handled {
+				handledIncremental = true
+				stats = incStats
+				if incErr != nil {
+					if ctx.Err() != nil {
+						store.LogSystem("warn", "strm", fmt.Sprintf("STRM 增量事件任务 #%d (%s) 已取消", taskIndex, task.Name))
+					}
+					if stats != nil {
+						store.LogSystem("error", "strm", formatStrmCompletionMessage(taskIndex, task, outputDir, stats, incErr), strmCompletionMetadata{Written: stats.Written, MediaType: task.MediaType})
+					} else {
+						store.LogSystem("error", "strm", fmt.Sprintf("STRM 增量事件任务 #%d (%s) 失败 | 来源=%s | 输出=%s | 错误=%v", taskIndex, task.Name, task.Path, outputDir, incErr))
+					}
+					return incErr
+				}
 			}
-			if stats != nil {
-				store.LogSystem("error", "strm", formatStrmCompletionMessage(taskIndex, task, outputDir, stats, genErr), strmCompletionMetadata{Written: stats.Written, MediaType: task.MediaType})
-			} else {
-				store.LogSystem("error", "strm", fmt.Sprintf("STRM 生成任务 #%d (%s) 失败 | 来源=%s | 输出=%s | 错误=%v", taskIndex, task.Name, task.Path, outputDir, genErr))
+		}
+
+		if !handledIncremental {
+			startCursor := strm.CaptureStartCursor(ctx, drv)
+			var genErr error
+			stats, genErr = strm.GenerateForPath(ctx, drv, task.Path, outputDir, taskCfg, genCfg, logFn)
+			if genErr != nil {
+				if ctx.Err() != nil {
+					store.LogSystem("warn", "strm", fmt.Sprintf("STRM 生成任务 #%d (%s) 已取消", taskIndex, task.Name))
+				}
+				if stats != nil {
+					store.LogSystem("error", "strm", formatStrmCompletionMessage(taskIndex, task, outputDir, stats, genErr), strmCompletionMetadata{Written: stats.Written, MediaType: task.MediaType})
+				} else {
+					store.LogSystem("error", "strm", fmt.Sprintf("STRM 生成任务 #%d (%s) 失败 | 来源=%s | 输出=%s | 错误=%v", taskIndex, task.Name, task.Path, outputDir, genErr))
+				}
+				return genErr
 			}
-			return genErr
+			if stats != nil && stats.Failed == 0 && startCursor != "" {
+				strmIncrementalTracker.RecordFullSyncBaseline(resolved.Name, task.Path, outputDir, startCursor, stats)
+			}
 		}
 	}
 
 	if stats == nil {
 		stats = &strm.GenerateStats{}
 	}
-	if len(entries) == 0 && len(stats.Expected) > 0 && stats.Failed == 0 && stats.MediaTotal > 0 {
+	if len(entries) == 0 && !stats.Incremental && len(stats.Expected) > 0 && stats.Failed == 0 && stats.MediaTotal > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -299,7 +344,10 @@ func runStrmTaskWithEntries(ctx context.Context, taskIndex int, entries []strm.M
 			logFn("清理无效 STRM %d 个", deleted)
 		}
 	}
-	notifyEmbyStrmGenerated(cfg, outputDir)
+	shouldNotifyEmby := !stats.Incremental || stats.Created > 0 || stats.Overwritten > 0 || stats.RemovedStrm > 0 || stats.MetadataDownloaded > 0
+	if shouldNotifyEmby {
+		notifyEmbyStrmGenerated(cfg, outputDir)
+	}
 	store.LogSystem("success", "strm", formatStrmCompletionMessage(taskIndex, task, outputDir, stats, nil), strmCompletionMetadata{Written: stats.Written, MediaType: task.MediaType})
 	return nil
 }

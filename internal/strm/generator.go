@@ -45,6 +45,35 @@ type StrmDirTreeEntryExporter interface {
 	ExportStrmDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]vfs.File, error)
 }
 
+type StrmDirTreeTypedEntryExporter interface {
+	ExportStrmDirTreeEntriesWithType(ctx context.Context, dirID, rootPath string, timeout time.Duration, fileType int) ([]vfs.File, error)
+}
+
+type StrmDirResolver interface {
+	GetDirByPath(ctx context.Context, path string) (*vfs.File, error)
+}
+
+var p115VideoTypeExts = map[string]bool{
+	".mkv": true, ".mp4": true, ".avi": true, ".mov": true, ".wmv": true,
+	".webm": true, ".m4v": true, ".ts": true, ".m2ts": true,
+	".flv": true, ".rmvb": true, ".mpg": true, ".mpeg": true,
+}
+
+func strm115FileTypeFilter(task TaskConfig, cfg GenConfig) int {
+	if task.DownloadMetadata || len(cfg.MediaExtMap) == 0 {
+		return 0
+	}
+	for ext, enabled := range cfg.MediaExtMap {
+		if !enabled {
+			continue
+		}
+		if !p115VideoTypeExts[strings.ToLower(strings.TrimSpace(ext))] {
+			return 0
+		}
+	}
+	return 4
+}
+
 type MediaEntry struct {
 	Path          string `json:"path"`
 	PickCode      string `json:"pick_code,omitempty"`
@@ -74,19 +103,24 @@ type TaskConfig struct {
 }
 
 type GenerateStats struct {
-	MediaTotal          int           `json:"media_total"`
-	Created             int           `json:"created"`
-	Skipped             int           `json:"skipped"`
-	Overwritten         int           `json:"overwritten"`
-	Failed              int           `json:"failed"`
-	Written             []WrittenStrm `json:"written,omitempty"`
-	Expected            []string      `json:"expected,omitempty"`
-	MetadataTotal       int           `json:"metadata_total"`
-	MetadataDownloaded  int           `json:"metadata_downloaded"`
-	MetadataSkipped     int           `json:"metadata_skipped"`
-	MetadataOverwritten int           `json:"metadata_overwritten"`
-	MetadataFailed      int           `json:"metadata_failed"`
-	Duration            time.Duration `json:"duration"`
+	MediaTotal          int               `json:"media_total"`
+	Created             int               `json:"created"`
+	Skipped             int               `json:"skipped"`
+	Overwritten         int               `json:"overwritten"`
+	Failed              int               `json:"failed"`
+	Written             []WrittenStrm     `json:"written,omitempty"`
+	Expected            []string          `json:"expected,omitempty"`
+	MetadataTotal       int               `json:"metadata_total"`
+	MetadataDownloaded  int               `json:"metadata_downloaded"`
+	MetadataSkipped     int               `json:"metadata_skipped"`
+	MetadataOverwritten int               `json:"metadata_overwritten"`
+	MetadataFailed      int               `json:"metadata_failed"`
+	Duration            time.Duration     `json:"duration"`
+	Incremental         bool              `json:"incremental,omitempty"`
+	RemovedStrm         int               `json:"removed_strm,omitempty"`
+	RootCID             string            `json:"-"`
+	DirMap              map[string]string `json:"-"`
+	FileMap             map[string]string `json:"-"`
 }
 
 func expectedStrmPaths(allMedia []MediaEntry, cleanRoot string, stripPrefix int) []string {
@@ -703,11 +737,20 @@ func GenerateForPath(ctx context.Context, drv StrmDriver, rootPath, outputDir st
 	log("输出: %s", outputDir)
 	log("模式: %s | 剔除前缀: %d | STRM形式: %s", task.Mode, task.StripPrefix, task.StrmFormat)
 
-	target, err := drv.GetFileByPath(ctx, cleanRoot)
+	var target *vfs.File
+	var err error
+	if dirResolver, ok := drv.(StrmDirResolver); ok {
+		target, err = dirResolver.GetDirByPath(ctx, cleanRoot)
+	} else {
+		target, err = drv.GetFileByPath(ctx, cleanRoot)
+	}
 	if err != nil || target == nil || target.IsDirFlag != 1 {
 		return stats, fmt.Errorf("找不到目录: '%s'", cleanRoot)
 	}
 	rootCID := target.ID
+	stats.RootCID = rootCID
+	stats.DirMap = map[string]string{rootCID: cleanRoot}
+	stats.FileMap = make(map[string]string)
 
 	var allFiles []MediaEntry
 
@@ -748,10 +791,17 @@ func GenerateForPath(ctx context.Context, drv StrmDriver, rootPath, outputDir st
 			return stats, fmt.Errorf("网盘目录扫描返回空列表，已停止生成以避免空跑")
 		}
 	} else if preferPickCode {
-		log("使用 115 常规同步 (CID: %s)...", rootCID)
+		fileTypeFilter := strm115FileTypeFilter(task, cfg)
+		if fileTypeFilter > 0 {
+			log("使用 115 常规同步 (CID: %s, 服务端视频过滤 type=%d)...", rootCID, fileTypeFilter)
+		} else {
+			log("使用 115 常规同步 (CID: %s)...", rootCID)
+		}
 		var treeFiles []vfs.File
 		var err error
-		if entryExporter, ok := drv.(StrmDirTreeEntryExporter); ok {
+		if typedExporter, ok := drv.(StrmDirTreeTypedEntryExporter); ok && fileTypeFilter > 0 {
+			treeFiles, err = typedExporter.ExportStrmDirTreeEntriesWithType(ctx, rootCID, cleanRoot, 5*time.Minute, fileTypeFilter)
+		} else if entryExporter, ok := drv.(StrmDirTreeEntryExporter); ok {
 			treeFiles, err = entryExporter.ExportStrmDirTreeEntries(ctx, rootCID, cleanRoot, 5*time.Minute)
 		} else if entryExporter, ok := drv.(DirTreeEntryExporter); ok {
 			treeFiles, err = entryExporter.ExportDirTreeEntries(ctx, rootCID, cleanRoot, 5*time.Minute)
@@ -764,8 +814,20 @@ func GenerateForPath(ctx context.Context, drv StrmDriver, rootPath, outputDir st
 		log("常规同步完成，共 %d 个条目", len(treeFiles))
 		allFiles = make([]MediaEntry, 0, len(treeFiles))
 		for _, f := range treeFiles {
+			cleanP := cleanRemotePath(f.Path)
 			if f.IsDir() {
+				if f.ID != "" && cleanP != "" {
+					stats.DirMap[f.ID] = cleanP
+				}
 				continue
+			}
+			if f.CID != "" && cleanP != "" {
+				if parentP := remoteDir(cleanP); parentP != "" {
+					stats.DirMap[f.CID] = parentP
+				}
+			}
+			if f.ID != "" && cleanP != "" {
+				stats.FileMap[f.ID] = cleanP
 			}
 			allFiles = append(allFiles, MediaEntry{Path: f.Path, PickCode: f.PickCode})
 		}

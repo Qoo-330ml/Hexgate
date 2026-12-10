@@ -258,3 +258,66 @@ func TestDualDriverExportStrmDirTreeEntries(t *testing.T) {
 		t.Fatalf("unexpected entries: %+v", files)
 	}
 }
+
+func TestDualDriverListChangesGetDirByPathAndTypeFilter(t *testing.T) {
+	// 1. ExportStrmDirTreeEntriesWithType passes file_type=4
+	stub := &stubLongActionVFSDriver{
+		stubVFSDriver: stubVFSDriver{kind: vfs.Kind115, name: "acc115"},
+		resp: &vfsplugin.ActionResponse{
+			OK:   true,
+			Data: map[string]any{"entries": []vfsplugin.Entry{}},
+		},
+	}
+	d := NewVFSDriver(stub)
+	if _, err := d.ExportStrmDirTreeEntriesWithType(context.Background(), "cid_root", "/video", time.Minute, 4); err != nil {
+		t.Fatalf("ExportStrmDirTreeEntriesWithType error: %v", err)
+	}
+	if ft, _ := stub.lastParams["file_type"].(int); ft != 4 {
+		t.Fatalf("expected file_type=4, got %+v", stub.lastParams)
+	}
+
+	// 2. GetDirByPath calls get_dir_by_path action
+	stub.resp = &vfsplugin.ActionResponse{
+		OK: true,
+		Data: map[string]any{
+			"entry": vfsplugin.Entry{ID: "cid_movies", Name: "Movies", IsDir: true},
+		},
+	}
+	dir, err := d.GetDirByPath(context.Background(), "/Movies")
+	if err != nil || dir == nil || dir.ID != "cid_movies" {
+		t.Fatalf("GetDirByPath unexpected result: dir=%+v err=%v", dir, err)
+	}
+	if stub.lastActionID != "get_dir_by_path" {
+		t.Fatalf("expected action get_dir_by_path, got %q", stub.lastActionID)
+	}
+
+	// 3. ListChanges calls list_changes action and decodes ChangePage
+	stub.resp = &vfsplugin.ActionResponse{
+		OK: true,
+		Data: map[string]any{
+			"cursor":    "9001",
+			"truncated": false,
+			"changes": []vfs.Change{
+				{
+					EventID:  9001,
+					Kind:     vfs.ChangeAdded,
+					RemoteID: "f_new",
+					ParentID: "cid_movies",
+					Name:     "New.Movie.2026.mkv",
+					PickCode: "pc_new",
+					Sha1:     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+				},
+			},
+		},
+	}
+	page, err := d.ListChanges(vfs.WithBackgroundPriority(context.Background()), "8000")
+	if err != nil || page == nil {
+		t.Fatalf("ListChanges error: %v", err)
+	}
+	if stub.lastActionID != "list_changes" {
+		t.Fatalf("expected action list_changes, got %q", stub.lastActionID)
+	}
+	if page.Cursor != "9001" || len(page.Changes) != 1 || page.Changes[0].RemoteID != "f_new" {
+		t.Fatalf("unexpected ChangePage: %+v", page)
+	}
+}

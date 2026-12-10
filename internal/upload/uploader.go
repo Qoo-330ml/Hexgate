@@ -328,8 +328,22 @@ func (u *Uploader) getDriverForTask(taskIndex int) (UploadDriver, error) {
 	return dd, nil
 }
 
+type uploadDirResolver interface {
+	GetDirByPath(ctx context.Context, path string) (*vfs.File, error)
+}
+
 type uploadPathResolver interface {
 	GetFileByPath(ctx context.Context, path string) (*vfs.File, error)
+}
+
+func resolveUploadDirDirect(ctx context.Context, d UploadDriver, normalized string) (*vfs.File, error) {
+	if resolver, ok := d.(uploadDirResolver); ok {
+		return resolver.GetDirByPath(ctx, normalized)
+	}
+	if resolver, ok := d.(uploadPathResolver); ok {
+		return resolver.GetFileByPath(ctx, normalized)
+	}
+	return nil, nil
 }
 
 func (u *Uploader) ensureRemoteDir(ctx context.Context, d UploadDriver, idx *remotePathIndex, remotePath string) (string, error) {
@@ -358,24 +372,22 @@ func (u *Uploader) ensureRemoteDir(ctx context.Context, d UploadDriver, idx *rem
 		}
 	}
 
-	// 若目标目录尚未命中本地索引，优先用 GetFileByPath（115 底层走 files/getid）1 次直达，避免逐层 ListFiles。
+	// 若目标目录尚未命中本地索引，优先用 GetDirByPath（115 底层仅发 1 次 files/getid，避免未命中 4 连击）直达。
 	if startIdx < len(parts) {
-		if resolver, ok := d.(uploadPathResolver); ok {
-			if existing, err := resolver.GetFileByPath(ctx, normalized); err == nil && existing != nil && existing.ID != "" && existing.IsDir() {
-				if idx != nil {
-					idx.cacheDirID(normalized, existing.ID)
-				}
-				return existing.ID, nil
+		if existing, err := resolveUploadDirDirect(ctx, d, normalized); err == nil && existing != nil && existing.ID != "" && existing.IsDir() {
+			if idx != nil {
+				idx.cacheDirID(normalized, existing.ID)
 			}
-			if startIdx == 0 && len(parts) > 1 {
-				parentPath := strings.Join(parts[:len(parts)-1], "/")
-				if parentFile, err := resolver.GetFileByPath(ctx, parentPath); err == nil && parentFile != nil && parentFile.ID != "" && parentFile.IsDir() {
-					currentPath = parentPath
-					currentDirID = parentFile.ID
-					startIdx = len(parts) - 1
-					if idx != nil {
-						idx.cacheDirID(parentPath, parentFile.ID)
-					}
+			return existing.ID, nil
+		}
+		if startIdx == 0 && len(parts) > 1 {
+			parentPath := strings.Join(parts[:len(parts)-1], "/")
+			if parentFile, err := resolveUploadDirDirect(ctx, d, parentPath); err == nil && parentFile != nil && parentFile.ID != "" && parentFile.IsDir() {
+				currentPath = parentPath
+				currentDirID = parentFile.ID
+				startIdx = len(parts) - 1
+				if idx != nil {
+					idx.cacheDirID(parentPath, parentFile.ID)
 				}
 			}
 		}
@@ -450,15 +462,13 @@ func (u *Uploader) resolveRemoteDir(ctx context.Context, d UploadDriver, remoteP
 		return "0", nil
 	}
 
-	if resolver, ok := d.(uploadPathResolver); ok {
-		if existing, err := resolver.GetFileByPath(ctx, normalized); err == nil && existing != nil && existing.ID != "" {
-			if !existing.IsDir() {
-				return "", fmt.Errorf("远程路径不是目录: %s", normalized)
-			}
-			return existing.ID, nil
-		} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return "", err
+	if existing, err := resolveUploadDirDirect(ctx, d, normalized); err == nil && existing != nil && existing.ID != "" {
+		if !existing.IsDir() {
+			return "", fmt.Errorf("远程路径不是目录: %s", normalized)
 		}
+		return existing.ID, nil
+	} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return "", err
 	}
 
 	parts := strings.Split(normalized, "/")

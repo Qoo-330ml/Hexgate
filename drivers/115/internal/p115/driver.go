@@ -204,9 +204,10 @@ type Driver115 struct {
 	proxyStream *http.Client
 	apiLimiter  *priorityLimiter
 	// androidHealth 是 Android 取链接口的按账号熔断状态，只保护降级策略，不影响其他接口。
-	androidHealth androidAPIHealth
-	dirCache      sync.Map
-	mu            sync.RWMutex
+	androidHealth    androidAPIHealth
+	dirCache         sync.Map
+	dirPickCodeCache sync.Map
+	mu               sync.RWMutex
 }
 
 func (d *Driver115) SetQPS(qps float64) {
@@ -642,7 +643,13 @@ func (d *Driver115) ExportDirTreeEntries(ctx context.Context, dirID, rootPath st
 }
 
 func (d *Driver115) ExportStrmDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]models.File, error) {
-	if files, _, err := d.listFlatTreeEntries(ctx, dirID, "", rootPath, true, 0, nil); err == nil {
+	return d.ExportStrmDirTreeEntriesWithType(ctx, dirID, rootPath, timeout, 0)
+}
+
+func (d *Driver115) ExportStrmDirTreeEntriesWithType(ctx context.Context, dirID, rootPath string, timeout time.Duration, fileType int) ([]models.File, error) {
+	// 优先使用 show_dir=0 + downfolders 扁平拉取：天然带完整 Name/PickCode/Size/SHA1，无需 skimFiles 逐文件补齐。
+	// 当仅需纯视频时可传 fileType=4 让 115 服务端跳过非视频（NFO/图片/字幕），显著减少分页请求数。
+	if files, _, err := d.listFlatTreeEntriesWithType(ctx, dirID, "", rootPath, true, 0, fileType, nil); err == nil {
 		return files, nil
 	} else if skipExportDirTreeHTTPFallback(ctx, err) {
 		return nil, err
@@ -764,6 +771,18 @@ func (d *Driver115) walkFlatTreeEntries(
 	filter func(models.File) bool,
 	consume func(models.File) error,
 ) (bool, error) {
+	return d.walkFlatTreeEntriesWithType(ctx, dirID, dirPickCode, rootPath, includeDirs, maxFiles, 0, filter, consume)
+}
+
+func (d *Driver115) walkFlatTreeEntriesWithType(
+	ctx context.Context,
+	dirID, dirPickCode, rootPath string,
+	includeDirs bool,
+	maxFiles int,
+	fileType int,
+	filter func(models.File) bool,
+	consume func(models.File) error,
+) (bool, error) {
 	dirID = strings.TrimSpace(dirID)
 	dirPickCode = strings.TrimSpace(dirPickCode)
 	if dirID == "" && dirPickCode != "" {
@@ -777,6 +796,15 @@ func (d *Driver115) walkFlatTreeEntries(
 		cleanRoot = ""
 	}
 
+	pickCodeFromCache := false
+	if dirPickCode == "" {
+		if cached, ok := d.dirPickCodeCache.Load(dirID); ok {
+			if pc, _ := cached.(string); pc != "" {
+				dirPickCode = pc
+				pickCodeFromCache = true
+			}
+		}
+	}
 	if dirPickCode == "" {
 		root, err := d.GetFileInfo(ctx, dirID)
 		if err != nil {
@@ -786,9 +814,21 @@ func (d *Driver115) walkFlatTreeEntries(
 			return false, fmt.Errorf("目录 %s 缺少有效 pickCode", dirID)
 		}
 		dirPickCode = strings.TrimSpace(root.PickCode)
+		d.dirPickCodeCache.Store(dirID, dirPickCode)
+	} else if !pickCodeFromCache {
+		d.dirPickCodeCache.Store(dirID, dirPickCode)
 	}
 
 	folders, err := d.downloadDirFolders(ctx, dirPickCode)
+	if err != nil && pickCodeFromCache && !skipExportDirTreeHTTPFallback(ctx, err) {
+		// 缓存的 pickCode 失效时清缓存并回源重试一次 GetFileInfo
+		d.dirPickCodeCache.Delete(dirID)
+		if root, infoErr := d.GetFileInfo(ctx, dirID); infoErr == nil && root != nil && strings.TrimSpace(root.PickCode) != "" {
+			dirPickCode = strings.TrimSpace(root.PickCode)
+			d.dirPickCodeCache.Store(dirID, dirPickCode)
+			folders, err = d.downloadDirFolders(ctx, dirPickCode)
+		}
+	}
 	if err != nil {
 		return false, fmt.Errorf("拉取目录结构失败: %w", err)
 	}
@@ -823,7 +863,7 @@ func (d *Driver115) walkFlatTreeEntries(
 		if err != nil {
 			return false, fmt.Errorf("sdk client not initialized: %w", err)
 		}
-		pageFiles, rawCount, totalCount, nextOffset, err := client.ListFlatPage(dirID, offset, sdkdriver.MaxDirPageLimit)
+		pageFiles, rawCount, totalCount, nextOffset, err := client.ListFlatPageWithType(dirID, offset, sdkdriver.MaxDirPageLimit, fileType)
 		if err != nil {
 			return false, fmt.Errorf("扁平拉取文件列表失败 (offset=%d): %w", offset, err)
 		}
@@ -870,8 +910,19 @@ func (d *Driver115) listFlatTreeEntries(
 	maxFiles int,
 	filter func(models.File) bool,
 ) ([]models.File, bool, error) {
+	return d.listFlatTreeEntriesWithType(ctx, dirID, dirPickCode, rootPath, includeDirs, maxFiles, 0, filter)
+}
+
+func (d *Driver115) listFlatTreeEntriesWithType(
+	ctx context.Context,
+	dirID, dirPickCode, rootPath string,
+	includeDirs bool,
+	maxFiles int,
+	fileType int,
+	filter func(models.File) bool,
+) ([]models.File, bool, error) {
 	results := make([]models.File, 0, 128)
-	truncated, err := d.walkFlatTreeEntries(ctx, dirID, dirPickCode, rootPath, includeDirs, maxFiles, filter, func(f models.File) error {
+	truncated, err := d.walkFlatTreeEntriesWithType(ctx, dirID, dirPickCode, rootPath, includeDirs, maxFiles, fileType, filter, func(f models.File) error {
 		results = append(results, f)
 		return nil
 	})
@@ -893,7 +944,18 @@ func (d *Driver115) ListFlatFilesWithPaths(
 	maxFiles int,
 	filter func(models.File) bool,
 ) ([]models.File, bool, error) {
-	return d.listFlatTreeEntries(ctx, dirID, "", rootPath, false, maxFiles, filter)
+	return d.listFlatTreeEntriesWithType(ctx, dirID, "", rootPath, false, maxFiles, 0, filter)
+}
+
+// ListFlatFilesWithPathsWithType is like ListFlatFilesWithPaths with an optional 115 server-side file type filter (e.g., 4=video).
+func (d *Driver115) ListFlatFilesWithPathsWithType(
+	ctx context.Context,
+	dirID, rootPath string,
+	maxFiles int,
+	fileType int,
+	filter func(models.File) bool,
+) ([]models.File, bool, error) {
+	return d.listFlatTreeEntriesWithType(ctx, dirID, "", rootPath, false, maxFiles, fileType, filter)
 }
 
 func (d *Driver115) downloadDirs(ctx context.Context, dirPickCode, rootID, rootPath string, requireSHA1 bool) ([]models.File, error) {
@@ -2072,7 +2134,40 @@ func (d *Driver115) GetFileInfo(ctx context.Context, fileID string) (*models.Fil
 		return nil, fmt.Errorf("get file info failed: %w", err)
 	}
 	f := sdkFileToModel(*sdkFile)
+	if f.IsDir() && f.ID != "" && f.PickCode != "" {
+		d.dirPickCodeCache.Store(f.ID, f.PickCode)
+	}
 	return &f, nil
+}
+
+// GetDirByPath resolves an existing directory path using at most 1 DirName2CID (files/getid) request.
+// Unlike GetFileByPath, it never falls back to parent lookup + Search + ListFiles when the directory does not exist.
+func (d *Driver115) GetDirByPath(ctx context.Context, targetPath string, useCache bool) (*models.File, error) {
+	cleanPath := strings.Trim(filepath.Clean(targetPath), "/")
+	if cleanPath == "" || cleanPath == "." {
+		return &models.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
+	}
+	if useCache {
+		if cid, ok := d.dirCache.Load(cleanPath); ok {
+			if folderID, _ := cid.(string); folderID != "" {
+				return &models.File{ID: folderID, IsDirFlag: 1, Name: filepath.Base(cleanPath)}, nil
+			}
+		}
+	}
+	client, err := d.getSDKClient(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("sdk client not initialized: %w", err)
+	}
+	resp, err := client.DirName2CID(cleanPath)
+	if err != nil {
+		return nil, fmt.Errorf("DirName2CID failed: %w", err)
+	}
+	cid := string(resp.CategoryID)
+	if cid == "" || cid == "0" {
+		return nil, fmt.Errorf("directory not found: %s", targetPath)
+	}
+	d.dirCache.Store(cleanPath, cid)
+	return &models.File{ID: cid, IsDirFlag: 1, Name: filepath.Base(cleanPath)}, nil
 }
 
 func (d *Driver115) GetFileIDByPath(ctx context.Context, targetPath string) (string, error) {
@@ -2429,7 +2524,13 @@ func (d *Driver115) RapidUploadBySHA1(ctx context.Context, dirID, fileName strin
 		return nil, fmt.Errorf("rapid upload not accepted")
 	}
 	if resp.PickCode != "" {
-		return &models.File{Name: fileName, Size: fileSize, PickCode: resp.PickCode, Sha1: sha1Value}, nil
+		return &models.File{
+			ID:       pickCodeToIDString(resp.PickCode),
+			Name:     fileName,
+			Size:     fileSize,
+			PickCode: resp.PickCode,
+			Sha1:     sha1Value,
+		}, nil
 	}
 	return d.findFileInDirBySignature(ctx, dirID, fileName, fileSize, sha1Value)
 }

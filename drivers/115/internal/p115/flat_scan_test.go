@@ -240,3 +240,77 @@ func TestExportAndWalkAvoidSkimFiles(t *testing.T) {
 		t.Fatalf("expected 4 downfolders + 4 flat list calls across 4 ops, got downfolders=%d flat=%d", downfoldersCalls, flatListCalls)
 	}
 }
+
+func TestFlatScanTypeFilterDirPickCodeCacheAndGetDirByPath(t *testing.T) {
+	var getInfoCalls, downfoldersCalls, flatCalls, getIDCalls, searchCalls int
+	var lastFileType string
+
+	origTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+	mockRT := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/files/get_info":
+			getInfoCalls++
+			return jsonHTTPResponse(`{"state":true,"data":[{"cid":"cid_root","n":"每日更新","pc":"pc_root"}]}`), nil
+		case "/app/chrome/downfolders":
+			downfoldersCalls++
+			return jsonHTTPResponse(`{"state":true,"data":{"list":[],"has_next_page":false,"count":0}}`), nil
+		case "/files":
+			flatCalls++
+			lastFileType = req.URL.Query().Get("type")
+			return jsonHTTPResponse(`{"state":true,"cid":"cid_root","count":1,"data":[{"fid":"f1","cid":"cid_root","n":"Movie.mkv","s":1024,"sha":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","pc":"pc_f1"}]}`), nil
+		case "/files/getid":
+			getIDCalls++
+			if req.URL.Query().Get("path") == "video/exists" {
+				return jsonHTTPResponse(`{"state":true,"id":"cid_exists"}`), nil
+			}
+			return jsonHTTPResponse(`{"state":true,"id":"0"}`), nil
+		case "/files/search":
+			searchCalls++
+			return nil, fmt.Errorf("GetDirByPath must not call /files/search")
+		default:
+			t.Fatalf("unexpected request: %s %s", req.Method, req.URL.String())
+			return nil, nil
+		}
+	})
+	http.DefaultTransport = mockRT
+
+	sdkCli := sdkdriver.New(sdkdriver.WithClient(&http.Client{Transport: mockRT}))
+	drv := &Driver115{client: sdkCli, cookie: "UID=1; CID=2; SEID=3; KID=4"}
+
+	// 1. First scan fetches get_info once and passes type=4 to /files
+	files, truncated, err := drv.ListFlatFilesWithPathsWithType(context.Background(), "cid_root", "/video/每日更新", 0, 4, nil)
+	if err != nil || truncated || len(files) != 1 {
+		t.Fatalf("first scan failed: files=%+v truncated=%v err=%v", files, truncated, err)
+	}
+	if lastFileType != "4" {
+		t.Fatalf("expected type=4 query param, got %q", lastFileType)
+	}
+	if getInfoCalls != 1 {
+		t.Fatalf("expected 1 get_info call on cold cache, got %d", getInfoCalls)
+	}
+
+	// 2. Second scan of same dirID hits dirPickCodeCache -> 0 additional get_info calls
+	if _, _, err := drv.ListFlatFilesWithPathsWithType(context.Background(), "cid_root", "/video/每日更新", 0, 4, nil); err != nil {
+		t.Fatalf("second scan failed: %v", err)
+	}
+	if getInfoCalls != 1 {
+		t.Fatalf("expected dirPickCodeCache hit to avoid extra get_info call, got %d", getInfoCalls)
+	}
+
+	// 3. GetDirByPath hit caches result; miss only sends 1 /files/getid without /files/search or /files
+	dir, err := drv.GetDirByPath(context.Background(), "/video/exists", true)
+	if err != nil || dir == nil || dir.ID != "cid_exists" {
+		t.Fatalf("expected existing dir cid_exists, got dir=%+v err=%v", dir, err)
+	}
+	if _, err := drv.GetDirByPath(context.Background(), "/video/exists", true); err != nil {
+		t.Fatalf("cached GetDirByPath failed: %v", err)
+	}
+	if _, err := drv.GetDirByPath(context.Background(), "/video/missing", true); err == nil {
+		t.Fatalf("expected error for missing directory")
+	}
+	if getIDCalls != 2 || searchCalls != 0 {
+		t.Fatalf("expected 2 getid calls (1 hit + 1 miss) and 0 search calls, got getid=%d search=%d", getIDCalls, searchCalls)
+	}
+}

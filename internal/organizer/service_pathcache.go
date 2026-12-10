@@ -84,8 +84,22 @@ func (c *organizerPathCache) existingFile(ctx context.Context, path string) (*vf
 	return c.getFile(clean), nil
 }
 
+type organizerDirResolver interface {
+	GetDirByPath(ctx context.Context, path string) (*vfs.File, error)
+}
+
 type organizerPathResolver interface {
 	GetFileByPath(ctx context.Context, path string) (*vfs.File, error)
+}
+
+func (c *organizerPathCache) resolveDirDirect(ctx context.Context, clean string) (*vfs.File, error) {
+	if resolver, ok := c.drv.(organizerDirResolver); ok {
+		return resolver.GetDirByPath(ctx, clean)
+	}
+	if resolver, ok := c.drv.(organizerPathResolver); ok {
+		return resolver.GetFileByPath(ctx, clean)
+	}
+	return nil, nil
 }
 
 func (c *organizerPathCache) preloadTree(rootPath string, entries []vfs.File) {
@@ -141,22 +155,20 @@ func (c *organizerPathCache) ensureDir(ctx context.Context, path string) (*vfs.F
 		return file, nil
 	}
 
-	// 若父目录尚未列举缓存，优先用 GetFileByPath（115 底层走 files/getid）1 次直达已存在深层目录，避免逐级 ListFiles。
+	// 若父目录尚未列举缓存，优先用 GetDirByPath（115 底层仅发 1 次 files/getid，避免未命中 4 连击）直达已存在深层目录。
 	parentDir := remoteDir(clean)
 	if !c.listedDirs[parentDir] {
-		if resolver, ok := c.drv.(organizerPathResolver); ok {
-			if existing, err := resolver.GetFileByPath(ctx, clean); err == nil && existing != nil && existing.ID != "" {
-				if !existing.IsDir() {
-					return nil, fmt.Errorf("路径已存在但不是目录: %s", clean)
-				}
-				c.cacheFile(clean, existing)
-				return c.getFile(clean), nil
+		if existing, err := c.resolveDirDirect(ctx, clean); err == nil && existing != nil && existing.ID != "" {
+			if !existing.IsDir() {
+				return nil, fmt.Errorf("路径已存在但不是目录: %s", clean)
 			}
-			// 目标目录不存在时，若父目录本身未缓存，尝试 1 次定位父目录避免从根逐级 ListFiles。
-			if parentDir != "" && c.getFile(parentDir) == nil {
-				if parentFile, err := resolver.GetFileByPath(ctx, parentDir); err == nil && parentFile != nil && parentFile.ID != "" && parentFile.IsDir() {
-					c.cacheFile(parentDir, parentFile)
-				}
+			c.cacheFile(clean, existing)
+			return c.getFile(clean), nil
+		}
+		// 目标目录不存在时，若父目录本身未缓存，尝试 1 次定位父目录避免从根逐级 ListFiles。
+		if parentDir != "" && c.getFile(parentDir) == nil {
+			if parentFile, err := c.resolveDirDirect(ctx, parentDir); err == nil && parentFile != nil && parentFile.ID != "" && parentFile.IsDir() {
+				c.cacheFile(parentDir, parentFile)
 			}
 		}
 	}
@@ -285,14 +297,12 @@ func (c *organizerPathCache) ensureDirID(ctx context.Context, path string) (stri
 	if clean == "" {
 		return "0", nil
 	}
-	if resolver, ok := c.drv.(organizerPathResolver); ok {
-		if existing, err := resolver.GetFileByPath(ctx, clean); err == nil && existing != nil && existing.ID != "" {
-			if !existing.IsDir() {
-				return "", fmt.Errorf("路径已存在但不是目录: %s", clean)
-			}
-			c.cacheFile(clean, existing)
-			return existing.ID, nil
+	if existing, err := c.resolveDirDirect(ctx, clean); err == nil && existing != nil && existing.ID != "" {
+		if !existing.IsDir() {
+			return "", fmt.Errorf("路径已存在但不是目录: %s", clean)
 		}
+		c.cacheFile(clean, existing)
+		return existing.ID, nil
 	}
 	parent := remoteDir(clean)
 	if err := c.ensureListed(ctx, parent); err != nil {

@@ -158,3 +158,33 @@ func ParentPath(raw string) string {
 func ResolveRefAsPath(ref string) string {
 	return vfsplugin.ResolveRefAsPath(ref)
 }
+
+// ChangeKind classifies an incremental remote filesystem mutation event (e.g., 115 /behavior/detail).
+type ChangeKind string
+
+const (
+	ChangeAdded      ChangeKind = "added"
+	ChangeMoved      ChangeKind = "moved"
+	ChangeRemoved    ChangeKind = "removed"
+	ChangeDirCreated ChangeKind = "dir_created"
+	ChangeRenamed    ChangeKind = "renamed"
+)
+
+// Change represents a normalized incremental mutation reported by a storage backend.
+type Change struct {
+	EventID  int64      `json:"event_id"`
+	Kind     ChangeKind `json:"kind"`
+	RemoteID string     `json:"remote_id"`
+	ParentID string     `json:"parent_id,omitempty"`
+	Name     string     `json:"name"`
+	PickCode string     `json:"pick_code,omitempty"`
+	Sha1     string     `json:"sha1,omitempty"`
+	IsDir    bool       `json:"is_dir"`
+}
+
+// ChangePage is one incremental poll result advancing Cursor.
+type ChangePage struct {
+	Cursor    string   `json:"cursor"`
+	Changes   []Change `json:"changes"`
+	Truncated bool     `json:"truncated"`
+}

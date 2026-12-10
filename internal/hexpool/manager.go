@@ -63,8 +63,12 @@ type Manager struct {
 	logger         *zap.SugaredLogger
 	batchPace      time.Duration
 
-	limiter  *AssistLimiter
-	urlCache *DownloadURLCache
+	limiter   *AssistLimiter
+	urlCache  *DownloadURLCache
+	recvCache *receiveDirCache
+
+	urlFlightMu sync.Mutex
+	urlFlights  map[string]*downloadURLFlight
 
 	wsMu           sync.Mutex
 	wsCancel       context.CancelFunc
@@ -74,12 +78,14 @@ type Manager struct {
 	wsConnectedAt  time.Time
 	autoSyncCancel context.CancelFunc
 
-	syncMu          sync.Mutex
-	syncInProgress  atomic.Bool
-	syncStatMu      sync.RWMutex
-	lastSyncAt      time.Time
-	lastSyncError   string
-	lastSyncSummary *PublishSyncSummary
+	syncMu                sync.Mutex
+	syncInProgress        atomic.Bool
+	syncStatMu            sync.RWMutex
+	lastSyncAt            time.Time
+	lastSyncError         string
+	lastSyncSummary       *PublishSyncSummary
+	dirSync               *hexpoolDirSyncState
+	fullReconcileInterval time.Duration
 
 	tasksMu sync.RWMutex
 	tasks   map[string]*ReceiveTaskStatus
@@ -115,8 +121,10 @@ func NewManager(opts ManagerOptions) *Manager {
 			cfg.EffectiveAssistMaxPerDay(),
 			cfg.EffectiveAssistMaxConcurrency(),
 		),
-		urlCache: NewDownloadURLCache(120 * time.Second),
-		tasks:    make(map[string]*ReceiveTaskStatus),
+		urlCache:   NewDownloadURLCache(120 * time.Second),
+		recvCache:  newReceiveDirCache(60 * time.Second),
+		urlFlights: make(map[string]*downloadURLFlight),
+		tasks:      make(map[string]*ReceiveTaskStatus),
 	}
 }
 
@@ -212,14 +220,18 @@ func (m *Manager) runAutoSyncLoop(ctx context.Context, interval time.Duration) {
 		case <-ticker.C:
 			if !m.syncInProgress.Load() {
 				syncCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-				summary, err := m.SyncPublished(syncCtx)
+				summary, err := m.SyncPublishedIncremental(syncCtx)
 				cancel()
 				if m.logger != nil {
 					if err != nil {
 						m.logger.Warnf("[HexPool] 定时目录对账同步失败: %v", err)
 					} else if summary != nil {
-						m.logger.Infof("[HexPool] 定时目录对账同步完成: 扫描=%d 下架失效=%d 上报网关=%d 网关移除=%d",
-							summary.Scanned, summary.Pruned, summary.Upserted, summary.RemovedFromGateway)
+						modeTag := "全量"
+						if summary.Incremental {
+							modeTag = "增量"
+						}
+						m.logger.Infof("[HexPool] 定时目录对账同步完成(%s): 扫描=%d 下架失效=%d 上报网关=%d 网关移除=%d",
+							modeTag, summary.Scanned, summary.Pruned, summary.Upserted, summary.RemovedFromGateway)
 					}
 				}
 			}
@@ -579,6 +591,55 @@ func isSourceFileMissingError(err error) bool {
 		strings.Contains(msg, "status 404")
 }
 
+type downloadURLFlight struct {
+	done chan struct{}
+	info *vfs.DownloadInfo
+	err  error
+}
+
+func (m *Manager) resolveDownloadInfoShared(ctx context.Context, driverName string, drv RapidDriver, pickCode string) (*vfs.DownloadInfo, error) {
+	if info, ok := m.urlCache.Get(driverName, pickCode, ua115Disk); ok {
+		return info, nil
+	}
+
+	flightKey := driverName + "\x00" + pickCode + "\x00" + ua115Disk
+	m.urlFlightMu.Lock()
+	if m.urlFlights == nil {
+		m.urlFlights = make(map[string]*downloadURLFlight)
+	}
+	if existing, ok := m.urlFlights[flightKey]; ok {
+		m.urlFlightMu.Unlock()
+		select {
+		case <-existing.done:
+			return existing.info, existing.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	flight := &downloadURLFlight{done: make(chan struct{})}
+	m.urlFlights[flightKey] = flight
+	m.urlFlightMu.Unlock()
+
+	// Always mark assist link resolution as low-priority background work.
+	info, err := drv.DownloadInfoWithUA(vfs.WithBackgroundPriority(ctx), pickCode, ua115Disk)
+	if err == nil && (info == nil || strings.TrimSpace(info.URL) == "") {
+		err = fmt.Errorf("empty download url")
+	}
+	if err == nil && info != nil {
+		m.urlCache.Set(driverName, pickCode, ua115Disk, info)
+	}
+
+	flight.info = info
+	flight.err = err
+	close(flight.done)
+
+	m.urlFlightMu.Lock()
+	delete(m.urlFlights, flightKey)
+	m.urlFlightMu.Unlock()
+
+	return info, err
+}
+
 func (m *Manager) computeRangeSHA1WithCache(ctx context.Context, driverName string, drv RapidDriver, pickCode string, start, end int64) (string, error) {
 	if info, ok := m.urlCache.Get(driverName, pickCode, ua115Disk); ok {
 		if signVal, err := fetchRangeSHA1FromInfo(ctx, info, start, end, m.cdnClient); err == nil {
@@ -587,19 +648,15 @@ func (m *Manager) computeRangeSHA1WithCache(ctx context.Context, driverName stri
 		m.urlCache.Delete(driverName, pickCode, ua115Disk)
 	}
 
-	// Always mark assist link resolution as low-priority background work.
-	info, err := drv.DownloadInfoWithUA(vfs.WithBackgroundPriority(ctx), pickCode, ua115Disk)
+	info, err := m.resolveDownloadInfoShared(ctx, driverName, drv, pickCode)
 	if err != nil {
 		return "", err
-	}
-	if info == nil || strings.TrimSpace(info.URL) == "" {
-		return "", fmt.Errorf("empty download url")
 	}
 	signVal, err := fetchRangeSHA1FromInfo(ctx, info, start, end, m.cdnClient)
 	if err != nil {
+		m.urlCache.Delete(driverName, pickCode, ua115Disk)
 		return "", err
 	}
-	m.urlCache.Set(driverName, pickCode, ua115Disk, info)
 	return signVal, nil
 }
 
@@ -649,6 +706,7 @@ type PublishSyncSummary struct {
 	Pruned             int  `json:"pruned"`
 	RemovedFromGateway int  `json:"removed_from_gateway"`
 	Truncated          bool `json:"truncated,omitempty"`
+	Incremental        bool `json:"incremental,omitempty"`
 }
 
 func (m *Manager) loadED2KMap() map[string]string {
@@ -780,6 +838,16 @@ func (m *Manager) recordSyncStatus(summary *PublishSyncSummary, err error) {
 }
 
 func (m *Manager) SyncPublished(ctx context.Context) (summary *PublishSyncSummary, retErr error) {
+	return m.syncPublished(ctx, false)
+}
+
+// SyncPublishedIncremental attempts a 1-request incremental poll via 115 /behavior/detail
+// when in dirs mode and a recent full scan baseline exists, falling back to full flat scan when needed.
+func (m *Manager) SyncPublishedIncremental(ctx context.Context) (summary *PublishSyncSummary, retErr error) {
+	return m.syncPublished(ctx, true)
+}
+
+func (m *Manager) syncPublished(ctx context.Context, allowIncremental bool) (summary *PublishSyncSummary, retErr error) {
 	if m.store == nil || m.store.DB == nil || m.store.HexPool == nil {
 		return nil, fmt.Errorf("store unavailable")
 	}
@@ -874,8 +942,26 @@ func (m *Manager) SyncPublished(ctx context.Context) (summary *PublishSyncSummar
 			return summary, fmt.Errorf("获取 115 驱动失败: 返回空驱动实例")
 		}
 		reconcileDriverScope = resolvedName
+
+		if allowIncremental {
+			handled, incErr := m.tryIncrementalDirsSync(ctx, cfg, drv, resolvedName, validDirs, ed2kBySHA1, now, summary)
+			if handled {
+				return summary, incErr
+			}
+		}
+
+		// Record the latest behavior cursor BEFORE scanning so concurrent mutations during
+		// the full scan are replayed on the next incremental tick instead of being lost.
+		var startCursor string
+		if poller, ok := drv.(ChangePoller); ok {
+			if page, perr := poller.ListChanges(vfs.WithBackgroundPriority(ctx), ""); perr == nil && page != nil {
+				startCursor = strings.TrimSpace(page.Cursor)
+			}
+		}
+		knownDirs := make(map[string]string)
+
 		for _, dirPath := range validDirs {
-			trunc, serr := m.scan115PathRecursive(ctx, drv, resolvedName, dirPath, "dirs", ed2kBySHA1, now, summary, seenSHA1s)
+			trunc, serr := m.scan115PathRecursive(ctx, drv, resolvedName, dirPath, "dirs", ed2kBySHA1, now, summary, seenSHA1s, knownDirs)
 			if serr != nil {
 				return summary, serr
 			}
@@ -889,6 +975,17 @@ func (m *Manager) SyncPublished(ctx context.Context) (summary *PublishSyncSummar
 			if err := m.reconcileStalePublished(ctx, cfg, reconcileDriverScope, []string{"dirs", ""}, seenSHA1s, summary); err != nil {
 				return summary, err
 			}
+			if startCursor != "" && len(knownDirs) > 0 {
+				m.dirSync = &hexpoolDirSyncState{
+					driverName:     resolvedName,
+					dirsKey:        buildPublishDirsKey(validDirs),
+					cursor:         startCursor,
+					lastFullSyncAt: now,
+					knownDirs:      knownDirs,
+				}
+			}
+		} else {
+			m.resetDirSyncState()
 		}
 	}
 
@@ -1100,6 +1197,11 @@ func (m *Manager) receiveFile(ctx context.Context, req ReceiveItemRequest, batch
 	if batchCache != nil {
 		targetDir = batchCache.dirs[dirCacheKey]
 	}
+	if targetDir == nil && m.recvCache != nil {
+		if cachedDir, ok := m.recvCache.GetDir(dirCacheKey); ok {
+			targetDir = cachedDir
+		}
+	}
 	if targetDir == nil {
 		targetDir, err = ensureRemoteDir(ctx, drv, receiveDir)
 		if err != nil {
@@ -1111,28 +1213,22 @@ func (m *Manager) receiveFile(ctx context.Context, req ReceiveItemRequest, batch
 		if batchCache != nil && targetDir != nil {
 			batchCache.dirs[dirCacheKey] = targetDir
 		}
+		if m.recvCache != nil && targetDir != nil {
+			m.recvCache.SetDir(dirCacheKey, targetDir)
+		}
 	}
 
 	// Idempotency check: skip if identical SHA1 already exists in target directory.
-	// In batch mode, reuse the target directory's SHA1 index across items to avoid N repeated ListFiles calls.
+	// Reuse the target directory's SHA1 index across batch items and short-lived consecutive single receives.
 	listCacheKey := resolvedDriver + "\x00" + targetDir.ID
+	var shaMap map[string]string
+	var hasSHAMap bool
 	if batchCache != nil {
-		shaMap, ok := batchCache.existing[listCacheKey]
-		if !ok {
-			if children, listErr := drv.ListFiles(ctx, targetDir.ID); listErr == nil {
-				shaMap = make(map[string]string, len(children))
-				for _, ch := range children {
-					if !ch.IsDir() {
-						if s := strings.ToUpper(strings.TrimSpace(ch.Sha1)); s != "" {
-							shaMap[s] = ch.ID
-						}
-					}
-				}
-				batchCache.existing[listCacheKey] = shaMap
-			}
-		}
-		if shaMap != nil {
-			if existingID, found := shaMap[shaNorm]; found {
+		shaMap, hasSHAMap = batchCache.existing[listCacheKey]
+	}
+	if !hasSHAMap && m.recvCache != nil {
+		if existingID, found, cached := m.recvCache.LookupSHA1(listCacheKey, shaNorm); cached {
+			if found {
 				res.OK = true
 				res.Existed = true
 				res.Method = "existed"
@@ -1140,30 +1236,47 @@ func (m *Manager) receiveFile(ctx context.Context, req ReceiveItemRequest, batch
 				record("skipped", "rapid", "", "目标目录已存在同 SHA1 文件")
 				return res
 			}
+			hasSHAMap = true
 		}
-	} else if children, listErr := drv.ListFiles(ctx, targetDir.ID); listErr == nil {
-		for _, ch := range children {
-			if !ch.IsDir() && strings.EqualFold(ch.Sha1, shaNorm) {
-				res.OK = true
-				res.Existed = true
-				res.Method = "existed"
-				res.FileID = ch.ID
-				record("skipped", "rapid", "", "目标目录已存在同 SHA1 文件")
-				return res
+	}
+	if !hasSHAMap {
+		if children, listErr := drv.ListFiles(ctx, targetDir.ID); listErr == nil {
+			shaMap = make(map[string]string, len(children))
+			for _, ch := range children {
+				if !ch.IsDir() {
+					if s := strings.ToUpper(strings.TrimSpace(ch.Sha1)); s != "" {
+						shaMap[s] = ch.ID
+					}
+				}
 			}
+			if batchCache != nil {
+				batchCache.existing[listCacheKey] = shaMap
+			}
+			if m.recvCache != nil {
+				m.recvCache.SetSHA1Map(listCacheKey, shaMap)
+			}
+		}
+	}
+	if shaMap != nil {
+		if existingID, found := shaMap[shaNorm]; found {
+			res.OK = true
+			res.Existed = true
+			res.Method = "existed"
+			res.FileID = existingID
+			record("skipped", "rapid", "", "目标目录已存在同 SHA1 文件")
+			return res
 		}
 	}
 
 	markCachedSHA1 := func(fileID string) {
-		if batchCache == nil {
-			return
+		if batchCache != nil {
+			mMap := batchCache.existing[listCacheKey]
+			if mMap == nil {
+				mMap = make(map[string]string)
+				batchCache.existing[listCacheKey] = mMap
+			}
+			mMap[shaNorm] = fileID
 		}
-		shaMap := batchCache.existing[listCacheKey]
-		if shaMap == nil {
-			shaMap = make(map[string]string)
-			batchCache.existing[listCacheKey] = shaMap
-		}
-		shaMap[shaNorm] = fileID
 	}
 
 	// Step 1: First rapid upload attempt without sign_key/sign_val.
@@ -1252,9 +1365,20 @@ func (m *Manager) receiveFile(ctx context.Context, req ReceiveItemRequest, batch
 	return res
 }
 
+type dirOnlyResolver interface {
+	GetDirByPath(ctx context.Context, path string) (*vfs.File, error)
+}
+
+func resolveDirOnly(ctx context.Context, drv RapidDriver, remotePath string) (*vfs.File, error) {
+	if resolver, ok := drv.(dirOnlyResolver); ok {
+		return resolver.GetDirByPath(ctx, remotePath)
+	}
+	return drv.GetFileByPathFresh(ctx, remotePath)
+}
+
 func ensureRemoteDir(ctx context.Context, drv RapidDriver, remotePath string) (*vfs.File, error) {
 	cleaned := path.Clean("/" + strings.TrimSpace(remotePath))
-	if f, err := drv.GetFileByPathFresh(ctx, cleaned); err == nil && f != nil && f.IsDir() {
+	if f, err := resolveDirOnly(ctx, drv, cleaned); err == nil && f != nil && f.IsDir() {
 		return f, nil
 	}
 	if cleaned == "/" {
@@ -1269,7 +1393,7 @@ func ensureRemoteDir(ctx context.Context, drv RapidDriver, remotePath string) (*
 			continue
 		}
 		curPath += "/" + seg
-		if existing, err := drv.GetFileByPathFresh(ctx, curPath); err == nil && existing != nil && existing.IsDir() {
+		if existing, err := resolveDirOnly(ctx, drv, curPath); err == nil && existing != nil && existing.IsDir() {
 			curID = existing.ID
 			curDir = existing
 			continue

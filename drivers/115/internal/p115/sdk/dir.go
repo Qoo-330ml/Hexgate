@@ -128,6 +128,12 @@ func (c *Pan115Client) ListPage(dirID string, offset, limit int64, opts ...ListO
 // (flat recursive file listing without folders). It returns the non-directory files on the page,
 // the raw item count returned by 115, total count reported by 115, and the next offset.
 func (c *Pan115Client) ListFlatPage(dirID string, offset, limit int64) ([]File, int, int64, int64, error) {
+	return c.ListFlatPageWithType(dirID, offset, limit, 0)
+}
+
+// ListFlatPageWithType is like ListFlatPage but optionally passes 115's server-side `type` filter
+// (e.g., 4 = video) to skip non-matching files before pagination.
+func (c *Pan115Client) ListFlatPageWithType(dirID string, offset, limit int64, fileType int) ([]File, int, int64, int64, error) {
 	if isCalledByAlistV3() {
 		return nil, 0, 0, offset, ErrorNotSupportAlist
 	}
@@ -138,14 +144,16 @@ func (c *Pan115Client) ListFlatPage(dirID string, offset, limit int64) ([]File, 
 		offset = 0
 	}
 	req := c.NewRequest().ForceContentType("application/json;charset=UTF-8")
-	result, err := GetFiles(
-		req,
-		dirID,
+	opts := []GetFileOptions{
 		WithApiURL(ApiFileList),
 		WithShowDirEnable(false),
 		WithLimit(limit),
 		WithOffset(offset),
-	)
+	}
+	if fileType > 0 {
+		opts = append(opts, WithType(fileType))
+	}
+	result, err := GetFiles(req, dirID, opts...)
 	if err != nil {
 		return nil, 0, 0, offset, err
 	}
@@ -189,6 +197,9 @@ func GetFiles(req *resty.Request, dirID string, opts ...GetFileOptions) (*FileLi
 		"record_open_time": "1",
 		"format":           "json",
 		"fc_mix":           "0",
+	}
+	if t := o.GetType(); t != "" {
+		params["type"] = t
 	}
 	req = req.SetQueryParams(params).
 		SetResult(&result)

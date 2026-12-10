@@ -181,6 +181,14 @@ type FlatDirScanner interface {
 	ListFlatFilesWithPaths(ctx context.Context, dirID, rootPath string, maxFiles int, extensions []string) ([]vfs.File, bool, error)
 }
 
+// FlatDirTypedScanner extends FlatDirScanner with 115 server-side file type filtering (e.g., 4 = video)
+// to skip NFO/poster/subtitle files before pagination.
+type FlatDirTypedScanner interface {
+	ListFlatFilesWithPathsWithType(ctx context.Context, dirID, rootPath string, maxFiles int, fileType int, extensions []string) ([]vfs.File, bool, error)
+}
+
+const fileType115Video = 4
+
 type scanQueueItem struct {
 	cid   string
 	path  string
@@ -200,6 +208,7 @@ func (m *Manager) scan115PathRecursive(
 	now time.Time,
 	summary *PublishSyncSummary,
 	seenSHA1s map[string]struct{},
+	knownDirs map[string]string,
 ) (bool, error) {
 	cleanPath := normalizeDirPath(targetPath)
 	if cleanPath == "" {
@@ -207,14 +216,21 @@ func (m *Manager) scan115PathRecursive(
 	}
 	bgCtx := vfs.WithBackgroundPriority(ctx)
 
-	entry, err := drv.GetFileByPathFresh(bgCtx, cleanPath)
-	if err != nil {
-		// Retry without leading slash in case driver expects relative path
-		trimmed := strings.TrimPrefix(cleanPath, "/")
-		if trimmed != "" && trimmed != cleanPath {
-			if e2, err2 := drv.GetFileByPathFresh(bgCtx, trimmed); err2 == nil {
-				entry = e2
-				err = nil
+	var entry *vfs.File
+	var err error
+	if dirResolver, ok := drv.(dirOnlyResolver); ok {
+		entry, err = dirResolver.GetDirByPath(bgCtx, cleanPath)
+	}
+	if entry == nil {
+		entry, err = drv.GetFileByPathFresh(bgCtx, cleanPath)
+		if err != nil {
+			// Retry without leading slash in case driver expects relative path
+			trimmed := strings.TrimPrefix(cleanPath, "/")
+			if trimmed != "" && trimmed != cleanPath {
+				if e2, err2 := drv.GetFileByPathFresh(bgCtx, trimmed); err2 == nil {
+					entry = e2
+					err = nil
+				}
 			}
 		}
 	}
@@ -282,13 +298,56 @@ func (m *Manager) scan115PathRecursive(
 	if rootCID == "" {
 		return false, fmt.Errorf("目录 %s 缺少有效目录 ID", cleanPath)
 	}
+	if knownDirs != nil {
+		knownDirs[rootCID] = cleanPath
+	}
 
 	if summary.Scanned >= maxScanVideoFiles {
 		return true, nil
 	}
 
+	recordChildDir := func(child vfs.File, fullPath string) {
+		if knownDirs == nil {
+			return
+		}
+		if cid := strings.TrimSpace(child.CID); cid != "" {
+			if parentDir := normalizeDirPath(path.Dir(fullPath)); parentDir != "" {
+				knownDirs[cid] = parentDir
+			}
+		}
+	}
+
 	// Prefer low-request flat scanning (115 show_dir=0 + downfolders path map).
+	// When supported, pass type=4 (video) so 115 skips NFO/posters/subtitles server-side.
 	// Do not fall back to per-directory BFS when flat scanning fails, as that amplifies API/rate-limit pressure.
+	if typedScanner, ok := drv.(FlatDirTypedScanner); ok {
+		remaining := maxScanVideoFiles - summary.Scanned
+		flatFiles, flatTruncated, flatErr := typedScanner.ListFlatFilesWithPathsWithType(
+			bgCtx,
+			rootCID,
+			cleanPath,
+			remaining,
+			fileType115Video,
+			shareableVideoExtensions,
+		)
+		if flatErr != nil {
+			return false, fmt.Errorf("扁平扫描目录 %s 失败: %w", cleanPath, flatErr)
+		}
+		truncated := flatTruncated
+		for _, child := range flatFiles {
+			if summary.Scanned >= maxScanVideoFiles {
+				truncated = true
+				break
+			}
+			fullPath := normalizeDirPath(child.Path)
+			if fullPath == "" || fullPath == "/" {
+				fullPath = path.Join(cleanPath, child.Name)
+			}
+			recordChildDir(child, fullPath)
+			upsertFile(child, fullPath)
+		}
+		return truncated, nil
+	}
 	if flatScanner, ok := drv.(FlatDirScanner); ok {
 		remaining := maxScanVideoFiles - summary.Scanned
 		flatFiles, flatTruncated, flatErr := flatScanner.ListFlatFilesWithPaths(
@@ -311,6 +370,7 @@ func (m *Manager) scan115PathRecursive(
 			if fullPath == "" || fullPath == "/" {
 				fullPath = path.Join(cleanPath, child.Name)
 			}
+			recordChildDir(child, fullPath)
 			upsertFile(child, fullPath)
 		}
 		return truncated, nil
@@ -343,6 +403,9 @@ func (m *Manager) scan115PathRecursive(
 				if cur.depth < maxScanDepth {
 					childCID := strings.TrimSpace(child.ID)
 					if childCID != "" {
+						if knownDirs != nil {
+							knownDirs[childCID] = normalizeDirPath(childPath)
+						}
 						if _, seen := visited[childCID]; !seen {
 							visited[childCID] = struct{}{}
 							queue = append(queue, scanQueueItem{
@@ -399,7 +462,7 @@ func (m *Manager) PublishPaths(ctx context.Context, driverName string, paths []s
 	now := time.Now().UTC()
 
 	for _, p := range cleanPaths {
-		if _, serr := m.scan115PathRecursive(ctx, drv, resolvedName, p, "manual", ed2kBySHA1, now, summary, nil); serr != nil {
+		if _, serr := m.scan115PathRecursive(ctx, drv, resolvedName, p, "manual", ed2kBySHA1, now, summary, nil, nil); serr != nil {
 			return summary, serr
 		}
 	}

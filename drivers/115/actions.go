@@ -849,6 +849,7 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 	case "export_strm_dir_tree":
 		dirID := paramString(params, "dir_id")
 		rootPath := paramString(params, "root_path")
+		fileType := paramInt(params, "file_type")
 		if dirID == "" {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "dir_id is required")
 		}
@@ -856,7 +857,13 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 		if secs := paramInt(params, "timeout_seconds"); secs > 0 {
 			timeout = time.Duration(secs) * time.Second
 		}
-		files, err := i.driver.ExportStrmDirTreeEntries(ctx, dirID, rootPath, timeout)
+		callCtx := ctx
+		if raw, exists := params["background"]; exists {
+			if bg, ok := raw.(bool); ok && bg {
+				callCtx = p115.WithBackgroundPriority(ctx)
+			}
+		}
+		files, err := i.driver.ExportStrmDirTreeEntriesWithType(callCtx, dirID, rootPath, timeout, fileType)
 		if err != nil {
 			return nil, map115Error("export strm dir tree", err)
 		}
@@ -869,6 +876,7 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 		dirID := paramString(params, "dir_id")
 		rootPath := paramString(params, "root_path")
 		maxFiles := paramInt(params, "max_files")
+		fileType := paramInt(params, "file_type")
 		exts := paramStringSlice(params, "extensions")
 		if dirID == "" {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "dir_id is required")
@@ -894,7 +902,7 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 				}
 			}
 		}
-		files, truncated, err := i.driver.ListFlatFilesWithPaths(callCtx, dirID, rootPath, maxFiles, extFilter)
+		files, truncated, err := i.driver.ListFlatFilesWithPathsWithType(callCtx, dirID, rootPath, maxFiles, fileType, extFilter)
 		if err != nil {
 			return nil, map115Error("list flat files", err)
 		}
@@ -904,6 +912,51 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 				"entries":   toPluginEntries(files),
 				"truncated": truncated,
 			},
+		}, nil
+
+	case "list_changes":
+		cursor := paramString(params, "cursor")
+		callCtx := ctx
+		if raw, exists := params["background"]; exists {
+			if bg, ok := raw.(bool); ok && bg {
+				callCtx = p115.WithBackgroundPriority(ctx)
+			}
+		}
+		page, err := i.driver.Changes(callCtx, cursor)
+		if err != nil {
+			return nil, map115Error("list changes", err)
+		}
+		if page == nil {
+			return &vfsplugin.ActionResponse{
+				OK:   true,
+				Data: map[string]any{"cursor": cursor, "changes": []any{}, "truncated": false},
+			}, nil
+		}
+		return &vfsplugin.ActionResponse{
+			OK: true,
+			Data: map[string]any{
+				"cursor":    page.Cursor,
+				"changes":   page.Changes,
+				"truncated": page.Truncated,
+			},
+		}, nil
+
+	case "get_dir_by_path":
+		targetPath := paramString(params, "path")
+		fresh, _ := params["fresh"].(bool)
+		callCtx := ctx
+		if raw, exists := params["background"]; exists {
+			if bg, ok := raw.(bool); ok && bg {
+				callCtx = p115.WithBackgroundPriority(ctx)
+			}
+		}
+		dir, err := i.driver.GetDirByPath(callCtx, targetPath, !fresh)
+		if err != nil {
+			return nil, map115Error("get dir by path", err)
+		}
+		return &vfsplugin.ActionResponse{
+			OK:   true,
+			Data: map[string]any{"entry": toPluginEntry(dir)},
 		}, nil
 
 	case "get_file_by_pickcode":

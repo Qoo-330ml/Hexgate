@@ -323,14 +323,24 @@ func (d *DualDriver) ExportDirTreeEntries(ctx context.Context, dirID, rootPath s
 }
 
 func (d *DualDriver) ExportStrmDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]vfs.File, error) {
+	return d.ExportStrmDirTreeEntriesWithType(ctx, dirID, rootPath, timeout, 0)
+}
+
+// ExportStrmDirTreeEntriesWithType enumerates descendant entries for STRM generation, optionally passing
+// a 115 server-side file type filter (e.g., 4 = video) to reduce pagination requests.
+func (d *DualDriver) ExportStrmDirTreeEntriesWithType(ctx context.Context, dirID, rootPath string, timeout time.Duration, fileType int) ([]vfs.File, error) {
 	if d == nil || d.vfsDriver == nil {
 		return nil, fmt.Errorf("存储驱动不可用")
 	}
 	if d.vfsDriver.Kind() == vfs.Kind115 {
 		if _, ok := d.vfsDriver.(vfs.ActionRunner); ok {
 			params := map[string]any{
-				"dir_id":    dirID,
-				"root_path": rootPath,
+				"dir_id":     dirID,
+				"root_path":  rootPath,
+				"background": vfs.IsBackgroundPriority(ctx),
+			}
+			if fileType > 0 {
+				params["file_type"] = fileType
 			}
 			if timeout > 0 {
 				params["timeout_seconds"] = int(timeout.Seconds())
@@ -494,6 +504,12 @@ func (d *DualDriver) WalkDownloadDirEntries(ctx context.Context, dirPickCode, ro
 // ListFlatFilesWithPaths enumerates descendant files under dirID in minimal requests
 // (115 show_dir=0 flat listing + downfolders path reconstruction) with optional extension filtering.
 func (d *DualDriver) ListFlatFilesWithPaths(ctx context.Context, dirID, rootPath string, maxFiles int, extensions []string) ([]vfs.File, bool, error) {
+	return d.ListFlatFilesWithPathsWithType(ctx, dirID, rootPath, maxFiles, 0, extensions)
+}
+
+// ListFlatFilesWithPathsWithType is like ListFlatFilesWithPaths and optionally passes a 115 server-side
+// file type filter (e.g., 4 = video) to avoid paginating non-matching files.
+func (d *DualDriver) ListFlatFilesWithPathsWithType(ctx context.Context, dirID, rootPath string, maxFiles int, fileType int, extensions []string) ([]vfs.File, bool, error) {
 	if d == nil || d.vfsDriver == nil {
 		return nil, false, fmt.Errorf("存储驱动不可用")
 	}
@@ -508,6 +524,9 @@ func (d *DualDriver) ListFlatFilesWithPaths(ctx context.Context, dirID, rootPath
 		"root_path":  strings.TrimSpace(rootPath),
 		"max_files":  maxFiles,
 		"background": vfs.IsBackgroundPriority(ctx),
+	}
+	if fileType > 0 {
+		params["file_type"] = fileType
 	}
 	if len(extensions) > 0 {
 		params["extensions"] = extensions
@@ -535,6 +554,89 @@ func (d *DualDriver) ListFlatFilesWithPaths(ctx context.Context, dirID, rootPath
 	}
 	truncated, _ := resp.Data["truncated"].(bool)
 	return files, truncated, nil
+}
+
+// GetDirByPath resolves an existing directory path in at most 1 request (115 files/getid),
+// avoiding parent lookup + Search + ListFiles fallbacks when the directory does not exist.
+func (d *DualDriver) GetDirByPath(ctx context.Context, targetPath string) (*vfs.File, error) {
+	return d.getDirByPath(ctx, targetPath, false)
+}
+
+// GetDirByPathFresh resolves an existing directory path bypassing 115's dirCache in at most 1 request.
+func (d *DualDriver) GetDirByPathFresh(ctx context.Context, targetPath string) (*vfs.File, error) {
+	return d.getDirByPath(ctx, targetPath, true)
+}
+
+func (d *DualDriver) getDirByPath(ctx context.Context, targetPath string, fresh bool) (*vfs.File, error) {
+	if d == nil || d.vfsDriver == nil {
+		return nil, fmt.Errorf("存储驱动不可用")
+	}
+	if d.vfsDriver.Kind() == vfs.Kind115 {
+		if runner, ok := d.vfsDriver.(vfs.ActionRunner); ok {
+			resp, err := runner.ExecuteAction(ctx, "get_dir_by_path", map[string]any{
+				"path":       targetPath,
+				"fresh":      fresh,
+				"background": vfs.IsBackgroundPriority(ctx),
+			})
+			if err != nil {
+				return nil, err
+			}
+			if resp == nil || resp.Data == nil {
+				return nil, fmt.Errorf("目录不存在: %s", targetPath)
+			}
+			raw, err := json.Marshal(resp.Data["entry"])
+			if err != nil {
+				return nil, err
+			}
+			var entry vfsplugin.Entry
+			if err := json.Unmarshal(raw, &entry); err != nil {
+				return nil, err
+			}
+			f := vfs.PluginEntryToFile(&entry)
+			if f == nil || f.ID == "" {
+				return nil, fmt.Errorf("目录不存在: %s", targetPath)
+			}
+			return f, nil
+		}
+	}
+	if fresh {
+		return d.GetFileByPathFresh(ctx, targetPath)
+	}
+	return d.GetFileByPath(ctx, targetPath)
+}
+
+// ListChanges polls incremental remote filesystem mutations (115 /behavior/detail) since cursor.
+// When cursor is empty, it returns the latest event cursor without listing historical changes.
+func (d *DualDriver) ListChanges(ctx context.Context, cursor string) (*vfs.ChangePage, error) {
+	if d == nil || d.vfsDriver == nil {
+		return nil, fmt.Errorf("存储驱动不可用")
+	}
+	if d.vfsDriver.Kind() != vfs.Kind115 {
+		return nil, fmt.Errorf("当前存储驱动不支持增量事件拉取")
+	}
+	runner, ok := d.vfsDriver.(vfs.ActionRunner)
+	if !ok {
+		return nil, fmt.Errorf("当前存储驱动不支持扩展动作: list_changes")
+	}
+	resp, err := runner.ExecuteAction(ctx, "list_changes", map[string]any{
+		"cursor":     strings.TrimSpace(cursor),
+		"background": vfs.IsBackgroundPriority(ctx),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil || resp.Data == nil {
+		return &vfs.ChangePage{Cursor: strings.TrimSpace(cursor)}, nil
+	}
+	raw, err := json.Marshal(resp.Data)
+	if err != nil {
+		return nil, err
+	}
+	var page vfs.ChangePage
+	if err := json.Unmarshal(raw, &page); err != nil {
+		return nil, err
+	}
+	return &page, nil
 }
 
 func (d *DualDriver) RapidUploadBySHA1(ctx context.Context, dirID, fileName string, fileSize int64, sha1Value, rangeSignKey, rangeSignValue string) (*vfs.File, error) {
