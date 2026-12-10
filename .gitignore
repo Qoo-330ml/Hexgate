@@ -38,6 +38,17 @@ test_real_config.yaml
 /plugins/drivers/
 /plugins/sources/
 /plugins/downloaders/
+# Local plugin build binaries
+/drivers/115/115
+/drivers/openlist/openlist
+/drivers/webdav/webdav
+/sources/http/http
+/sources/pansou/pansou
+/sources/pt/pt
+/sources/tg/tg
+/sources/torznab/torznab
+/downloaders/qbittorrent/qbittorrent
+/downloaders/transmission/transmission
 /encrypt-config
 EmbyServer/
 data/dirty_upload/
