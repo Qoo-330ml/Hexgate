@@ -41,7 +41,7 @@ func (s *Service) runAsync(index int, run func(context.Context) (RunResult, erro
 		}()
 		result, err := run(ctx)
 		if err != nil {
-			s.log("error", "任务 #%d 失败: %v", index, err)
+			s.log("error", "识别整理任务执行失败 | 任务=#%d | 错误=%v", index, err)
 			return
 		}
 		afterRun := resetRunning()

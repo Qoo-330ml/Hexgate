@@ -74,7 +74,14 @@ func runUploadTask(c *gin.Context) {
 		return
 	}
 
-	store.LogSystem("info", "upload", fmt.Sprintf("上传任务 #%d 已启动", index))
+	taskLabel := fmt.Sprintf("#%d", index)
+	if cfg, cfgErr := gcfg.Load(configPath); cfgErr == nil && index >= 0 && index < len(cfg.Upload.Tasks) {
+		task := cfg.Upload.Tasks[index]
+		taskLabel = formatLogTaskLabel(index, task.Name)
+		store.LogSystem("info", "upload", fmt.Sprintf("手动启动上传任务 | 任务=%s | 本地=%s | 远程=%s", taskLabel, task.LocalPath, task.RemotePath))
+	} else {
+		store.LogSystem("info", "upload", fmt.Sprintf("手动启动上传任务 | 任务=%s", taskLabel))
+	}
 	c.JSON(http.StatusOK, gin.H{"message": "任务已启动"})
 }
 
@@ -89,7 +96,11 @@ func cancelUploadTask(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "任务未在运行"})
 		return
 	}
-	store.LogSystem("info", "upload", fmt.Sprintf("上传任务 #%d 已请求停止", index))
+	taskLabel := fmt.Sprintf("#%d", index)
+	if cfg, cfgErr := gcfg.Load(configPath); cfgErr == nil && index >= 0 && index < len(cfg.Upload.Tasks) {
+		taskLabel = formatLogTaskLabel(index, cfg.Upload.Tasks[index].Name)
+	}
+	store.LogSystem("info", "upload", fmt.Sprintf("已请求停止上传任务 | 任务=%s", taskLabel))
 	c.JSON(http.StatusOK, gin.H{"message": "停止请求已发送"})
 }
 
@@ -150,7 +161,7 @@ func retryUploadRecord(c *gin.Context) {
 		return
 	}
 
-	store.LogSystem("info", "upload", fmt.Sprintf("上传记录 #%d 已重试", record.ID))
+	store.LogSystem("info", "upload", fmt.Sprintf("已重新触发上传记录 | 记录=#%d | 任务=%s | 文件=%s", record.ID, firstNonEmpty(record.TaskName, "-"), firstNonEmpty(record.FileName, record.FilePath)))
 	c.JSON(http.StatusOK, gin.H{"message": "重试任务已启动"})
 }
 
@@ -173,7 +184,7 @@ func clearUploadRecords(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	store.LogSystem("info", "upload", fmt.Sprintf("已清空%s上传结果: %d 条", label, deleted))
+	store.LogSystem("info", "upload", fmt.Sprintf("已清空上传记录 | 范围=%s | 数量=%d 条", label, deleted))
 	c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("已清空%s上传结果", label), "deleted": deleted})
 }
 
@@ -226,6 +237,6 @@ func deleteUploadTask(c *gin.Context) {
 
 	reloadCronScheduler()
 
-	store.LogSystem("info", "upload", fmt.Sprintf("上传任务 #%d (%s) 已删除", index, taskName))
+	store.LogSystem("info", "upload", fmt.Sprintf("已删除上传任务 | 任务=%s", formatLogTaskLabel(index, taskName)))
 	c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("任务 #%d 已删除", index)})
 }

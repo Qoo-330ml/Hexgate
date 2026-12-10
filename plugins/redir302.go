@@ -201,9 +201,9 @@ func (r *Redir302) Provision(ctx caddy.Context) error {
 	if store != nil {
 		r.store = store
 		r.loadCachesFromDB()
-		r.logger.Info("database store loaded, caches restored")
+		r.logger.Info("已连接数据库并恢复本地缓存")
 	} else {
-		r.logger.Warn("database store not initialized, using in-memory caches only")
+		r.logger.Warn("数据库未初始化，仅使用内存缓存")
 	}
 
 	if r.ConfigFile != "" {
@@ -212,7 +212,7 @@ func (r *Redir302) Provision(ctx caddy.Context) error {
 		if err != nil {
 			return fmt.Errorf("redir302: failed to load config file %s: %w", r.ConfigFile, err)
 		}
-		r.logger.Info("config loaded from file",
+		r.logger.Info("已加载 302 播放配置文件",
 			zap.String("file", r.ConfigFile),
 			zap.String("emby_url", r.EmbyURL),
 			zap.Int("driver_entries", len(r.driverEntries)))
@@ -270,7 +270,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 	}
 	if r.ConfigFile != "" {
 		if _, err := r.loadConfigFromFile(false); err != nil {
-			r.logger.Error("failed to refresh config file", zap.String("file", r.ConfigFile), zap.Error(err))
+			r.logger.Error("热刷新 302 配置文件失败", zap.String("file", r.ConfigFile), zap.Error(err))
 		}
 	}
 
@@ -305,7 +305,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		time.Now().Format("15:04:05"), req.Method, safeLogURL, clientIP,
 		len(r.snapshotDriverEntries()), stickyInfo, r.NoRedirectPolicy)
 
-	r.logger.Info("request",
+	r.logger.Info("收到代理请求",
 		zap.String("method", req.Method),
 		zap.String("url", safeLogURL),
 		zap.String("client_ip", clientIP),
@@ -370,7 +370,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 				r.redirectCDN(w, req, targetURL, fileName, nil)
 				return nil
 			}
-			r.logger.Warn("expired user notice redirect unavailable, blocking playback",
+			r.logger.Warn("到期提示视频重定向不可用，已拦截 Emby 播放",
 				zap.String("user_id", embyUserID),
 				zap.String("item_id", itemID))
 			http.Error(w, "账号已到期，禁止播放", http.StatusForbidden)
@@ -437,12 +437,12 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 			r.logPlaybackEvent("Emby direct", source115, clientIP, firstNonEmptyString(entryName(dlEntry), leaseAccount), resolvedDriverType, accountName)
 			debugLogf("[redir302] %s EMBY DIRECT CDN | item=%s source=%s trace=%s -> %s\n",
 				time.Now().Format("15:04:05"), itemID, source115, trace, safeCDNURLForLog(targetURL))
-			r.logger.Info("emby direct CDN", zap.String("item_id", itemID), zap.String("source", source115), zap.String("trace", trace))
+			r.logger.Info("Emby 播放已 302 重定向至直链", zap.String("item_id", itemID), zap.String("source", source115), zap.String("trace", trace))
 			r.redirectCDN(w, req, targetURL, fileName, dlHeader)
 			return nil
 		}
 
-		r.logger.Warn("emby direct resolve failed, passing through", zap.String("item_id", itemID), zap.String("source", source115), zap.String("reason", trace))
+		r.logger.Warn("Emby 直链解析失败，回退至 Emby 原生播放", zap.String("item_id", itemID), zap.String("source", source115), zap.String("reason", trace))
 		return r.proxyEmbyOrNext(w, req, next)
 	}
 
@@ -486,7 +486,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 					r.redirectCDN(w, req, targetURL, fileName, nil)
 					return nil
 				}
-				r.logger.Warn("expired user notice redirect unavailable, blocking storage STRM playback",
+				r.logger.Warn("到期提示视频重定向不可用，已拦截自定义存储 STRM 播放",
 					zap.String("user_id", expiredUID),
 					zap.String("storage", storageName),
 					zap.String("path", filePath))
@@ -520,7 +520,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 				r.redirectCDN(w, req, targetURL, fileName, nil)
 				return nil
 			}
-			r.logger.Warn("expired user notice redirect unavailable, blocking STRM playback",
+			r.logger.Warn("到期提示视频重定向不可用，已拦截 STRM 播放",
 				zap.String("user_id", expiredUID),
 				zap.String("pick_code", pickCode))
 			http.Error(w, "账号已到期，禁止播放", http.StatusForbidden)
@@ -536,13 +536,13 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		if targetURL == "" {
 			debugLogf("[redir302] %s NO REDIRECT | pickcode=%s | reason=%s\n",
 				time.Now().Format("15:04:05"), pickCode, trace)
-			r.logger.Warn("no redirect generated", zap.String("pick_code", pickCode), zap.String("reason", trace))
+			r.logger.Warn("未能生成 STRM 直链重定向", zap.String("pick_code", pickCode), zap.String("reason", trace))
 			http.Error(w, "无法解析 115 播放直链", http.StatusBadGateway)
 			return nil
 		}
 		debugLogf("[redir302] %s REDIRECT CDN | pickcode=%s -> %s\n",
 			time.Now().Format("15:04:05"), pickCode, safeCDNURLForLog(targetURL))
-		r.logger.Info("redirect CDN", zap.String("pick_code", pickCode))
+		r.logger.Info("STRM 播放已 302 重定向至直链", zap.String("pick_code", pickCode))
 		dlEntry := usedEntry
 		if dlEntry == nil {
 			dlEntry = selected
@@ -583,7 +583,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 				r.redirectCDN(w, req, targetURL, fileName, nil)
 				return nil
 			}
-			r.logger.Warn("expired user notice redirect unavailable, blocking STRM playback",
+			r.logger.Warn("到期提示视频重定向不可用，已拦截 STRM 播放",
 				zap.String("user_id", expiredUID),
 				zap.String("path", filePath))
 			http.Error(w, "账号已到期，禁止播放", http.StatusForbidden)
@@ -599,13 +599,13 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		if targetURL == "" {
 			debugLogf("[redir302] %s NO REDIRECT | path=%s | reason=%s\n",
 				time.Now().Format("15:04:05"), req.URL.Path, trace)
-			r.logger.Warn("no redirect generated", zap.String("path", req.URL.Path), zap.String("reason", trace))
+			r.logger.Warn("未能生成 STRM 直链重定向", zap.String("path", req.URL.Path), zap.String("reason", trace))
 			http.Error(w, "无法解析 115 播放直链", http.StatusBadGateway)
 			return nil
 		}
 		debugLogf("[redir302] %s REDIRECT CDN | path=%s -> %s\n",
 			time.Now().Format("15:04:05"), req.URL.Path, safeCDNURLForLog(targetURL))
-		r.logger.Info("redirect CDN", zap.String("path", req.URL.Path))
+		r.logger.Info("STRM 播放已 302 重定向至直链", zap.String("path", req.URL.Path))
 		dlEntry := usedEntry
 		if dlEntry == nil {
 			dlEntry = selected

@@ -42,7 +42,7 @@ func createEmbyUserGroup(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "创建用户组失败"})
 		return
 	}
-	store.LogSystem("info", "user", fmt.Sprintf("创建 Emby 用户组 %s", name))
+	store.LogSystem("info", "user", fmt.Sprintf("创建 Emby 用户组 | 用户组=%s", name))
 	c.JSON(http.StatusOK, gin.H{"data": database.EmbyUserGroupWithMembers{
 		ID:        group.ID,
 		Name:      group.Name,
@@ -58,11 +58,20 @@ func deleteEmbyUserGroup(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "缺少用户组 ID"})
 		return
 	}
+	groupLabel := groupID
+	if groups, listErr := store.EmbyUserGroups.List(store.DB); listErr == nil {
+		for _, g := range groups {
+			if g.ID == groupID && strings.TrimSpace(g.Name) != "" {
+				groupLabel = g.Name
+				break
+			}
+		}
+	}
 	if err := store.EmbyUserGroups.Delete(store.DB, groupID); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "删除用户组失败"})
 		return
 	}
-	store.LogSystem("info", "user", fmt.Sprintf("删除 Emby 用户组 %s", groupID))
+	store.LogSystem("info", "user", fmt.Sprintf("删除 Emby 用户组 | 用户组=%s", groupLabel))
 	c.JSON(http.StatusOK, gin.H{"message": "用户组已删除"})
 }
 
@@ -116,9 +125,13 @@ func setEmbyUserGroupDisabled(c *gin.Context) {
 		return
 	}
 	var members []string
+	groupName := groupID
 	for _, group := range groups {
 		if group.ID == groupID {
 			members = group.Members
+			if strings.TrimSpace(group.Name) != "" {
+				groupName = group.Name
+			}
 			break
 		}
 	}
@@ -147,7 +160,7 @@ func setEmbyUserGroupDisabled(c *gin.Context) {
 	if req.Disabled {
 		action = "封号"
 	}
-	store.LogSystem("info", "ban", fmt.Sprintf("Emby 用户组%s | 组ID=%s | 成功=%d | 失败=%d", action, groupID, successCount, failCount))
+	store.LogSystem("info", "ban", fmt.Sprintf("Emby 用户组批量%s | 用户组=%s | 成功=%d | 失败=%d", action, groupName, successCount, failCount))
 	c.JSON(http.StatusOK, gin.H{"message": "用户组状态已更新", "success_count": successCount, "fail_count": failCount})
 }
 

@@ -455,14 +455,14 @@ func (w *Watcher) dispatchPending() {
 
 	for _, idx := range toRun {
 		if w.uploader.IsRunning(idx) {
-			w.logger.Infof("任务 #%d 正在运行中，跳过本次自动触发", idx)
+			w.logger.Infof("上传任务 #%d 正在运行中，延后本次文件监控触发", idx)
 			w.mu.Lock()
 			w.pending[idx] = time.Now()
 			w.mu.Unlock()
 			continue
 		}
 
-		w.logger.Infof("文件监控触发上传任务 #%d", idx)
+		w.logger.Infof("文件监控自动触发上传任务 #%d", idx)
 		if err := w.uploader.RunTask(idx); err != nil {
 			w.logger.Warnf("自动触发上传任务 #%d 失败: %v", idx, err)
 		}

@@ -53,7 +53,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			if err != nil {
 				stats.failed++
 				s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("定位失败: %v", err)})
-				s.log("error", "定位失败 [%s]: %v", currentPath, err)
+				s.log("error", "定位云端文件失败 | 路径=%s | 错误=%v", currentPath, err)
 				continue
 			}
 			file = found
@@ -71,7 +71,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			for _, action := range renameActions {
 				s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("重命名失败: %v", err)})
 			}
-			s.log("error", "批量重命名失败 [%s]: %v", group.Resource, err)
+			s.log("error", "批量重命名失败 | 资源=%s | 错误=%v", group.Resource, err)
 			return strmEntries, nil
 		}
 		// Update pathCache from deepest paths to shallowest (children before parent dirs)
@@ -92,7 +92,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				if err != nil {
 					stats.failed++
 					s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("重命名后更新缓存失败: %v", err)})
-					s.log("error", "重命名后更新缓存失败 [%s]: %v", currentPath, err)
+					s.log("error", "重命名后刷新目录缓存失败 | 路径=%s | 错误=%v", currentPath, err)
 					continue
 				}
 				file = found
@@ -115,7 +115,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			}
 			stats.renamed++
 			s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "renamed", "current_path": newPath, "message": ""})
-			s.log("info", "已重命名: %s -> %s", currentPath, newPath)
+			s.log("info", "已重命名 | 原路径=%s | 新路径=%s", currentPath, newPath)
 		}
 	}
 
@@ -125,7 +125,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 		if action.Kind != "move" {
 			if action.Kind != "rename" {
 				stats.failed++
-				s.log("error", "未知整理动作 [%s]: %s", action.Label, action.Kind)
+				s.log("error", "忽略未知整理动作 | 文件=%s | 动作=%s", action.Label, action.Kind)
 			}
 			continue
 		}
@@ -151,7 +151,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				for _, action := range actions {
 					s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("准备目标目录失败: %v", err)})
 				}
-				s.log("error", "准备目标目录失败 [%s]: %v", actions[0].DestPath, err)
+				s.log("error", "准备目标目录失败 | 目标=%s | 错误=%v", actions[0].DestPath, err)
 				continue
 			}
 			destID = dest.ID
@@ -169,7 +169,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			if err != nil {
 				stats.failed++
 				s.updateOrganizerRecord(actions[0].RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("检查已有剧集目录失败: %v", err)})
-				s.log("error", "检查已有剧集目录失败 [%s]: %v", currentPath, err)
+				s.log("error", "检查已有剧集目录失败 | 路径=%s | 错误=%v", currentPath, err)
 				continue
 			}
 			if merge {
@@ -183,7 +183,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 					action organizerAction
 					file   *vfs.File
 				}{path: currentPath, action: actions[0], file: nil})
-				s.log("info", "复用已有剧集目录: %s -> %s", currentPath, sourcePath(actions[0].DestPath, filepath.Base(currentPath)))
+				s.log("info", "复用已有剧集目录 | 来源=%s | 目标=%s", currentPath, sourcePath(actions[0].DestPath, filepath.Base(currentPath)))
 			}
 		}
 		type dupDeleteItem struct {
@@ -203,7 +203,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				if err != nil {
 					stats.failed++
 					s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("定位失败: %v", err)})
-					s.log("error", "定位失败 [%s]: %v", currentPath, err)
+					s.log("error", "定位云端文件失败 | 路径=%s | 错误=%v", currentPath, err)
 					continue
 				}
 				file = found
@@ -214,7 +214,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				if err != nil {
 					stats.failed++
 					s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("检查目标文件失败: %v", err)})
-					s.log("error", "检查目标文件失败 [%s]: %v", action.TargetPath, err)
+					s.log("error", "检查目标文件是否存在失败 | 目标=%s | 错误=%v", action.TargetPath, err)
 					continue
 				}
 				if existing != nil && existing.ID != "" {
@@ -223,7 +223,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 						if !sameContent {
 							stats.failed++
 							s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": "目标路径已存在不同文件，已保留源文件避免误删"})
-							s.log("warn", "目标路径已存在不同文件，保留源文件避免误删: src=%s dst=%s", currentPath, action.TargetPath)
+							s.log("warn", "目标路径已存在不同文件，已保留源文件防误删 | 源文件=%s | 目标文件=%s", currentPath, action.TargetPath)
 							continue
 						}
 						dupDeletes = append(dupDeletes, dupDeleteItem{path: currentPath, action: action, file: file})
@@ -231,7 +231,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 					}
 					stats.skipped++
 					s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "skipped", "current_path": action.TargetPath, "message": "目标剧集已存在"})
-					s.log("info", "目标剧集已存在，跳过重复文件: %s", action.TargetPath)
+					s.log("info", "目标剧集已存在，跳过重复文件 | 目标=%s", action.TargetPath)
 					continue
 				}
 			}
@@ -252,7 +252,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 					pathCache.deletePath(item.path)
 					stats.skipped++
 					s.updateOrganizerRecord(item.action.RecordID, map[string]any{"status": "skipped", "current_path": item.action.TargetPath, "message": "目标剧集已存在"})
-					s.log("info", "目标剧集已存在，已批量清理重复源文件: %s", item.action.TargetPath)
+					s.log("info", "目标剧集已存在，已批量清理重复源文件 | 目标=%s", item.action.TargetPath)
 				}
 			} else {
 				// 批量删除失败时降级逐条删除，确保单条错误状态准确记录。
@@ -260,13 +260,13 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 					if derr := drv.Delete(ctx, item.file.ID); derr != nil {
 						stats.failed++
 						s.updateOrganizerRecord(item.action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("删除重复来源文件失败: %v", derr)})
-						s.log("error", "删除重复来源文件失败 [%s]: %v", item.path, derr)
+						s.log("error", "删除重复源文件失败 | 路径=%s | 错误=%v", item.path, derr)
 						continue
 					}
 					pathCache.deletePath(item.path)
 					stats.skipped++
 					s.updateOrganizerRecord(item.action.RecordID, map[string]any{"status": "skipped", "current_path": item.action.TargetPath, "message": "目标剧集已存在"})
-					s.log("info", "目标剧集已存在，跳过重复文件: %s", item.action.TargetPath)
+					s.log("info", "目标剧集已存在，已清理重复源文件 | 目标=%s", item.action.TargetPath)
 				}
 			}
 		}
@@ -281,11 +281,11 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 					s.updateOrganizerRecord(sub.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("移动失败: %v", err)})
 				}
 			}
-			s.log("error", "批量移动失败 [%s -> %s]: %v", group.Resource, actions[0].DestPath, err)
+			s.log("error", "批量移动失败 | 资源=%s | 目标=%s | 错误=%v", group.Resource, actions[0].DestPath, err)
 			continue
 		}
 		stats.moved += len(fileIDs)
-		s.log("info", "已批量移动资源 [%s]: %d 个 -> %s", group.Resource, len(fileIDs), actions[0].DestPath)
+		s.log("info", "已批量移动资源 | 资源=%s | 数量=%d | 目标=%s", group.Resource, len(fileIDs), actions[0].DestPath)
 		for _, item := range resolved {
 			pathCache.deletePath(item.path)
 			values := map[string]any{"status": "success", "message": ""}

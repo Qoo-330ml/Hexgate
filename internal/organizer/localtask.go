@@ -293,7 +293,7 @@ func (s *Service) RunLocalTaskAndHint(ctx context.Context, index int, hint *Medi
 
 	tmdb := NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
 	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
-		s.log("warn", "TMDB 代理配置无效，已忽略: %v", err)
+		s.log("warn", "TMDB 代理配置无效，已忽略 | 代理=%s | 错误=%v", cfg.System.Proxy, err)
 	}
 	mediaExts := cfg.Strm.MediaExtMap()
 
@@ -304,19 +304,19 @@ func (s *Service) RunLocalTaskAndHint(ctx context.Context, index int, hint *Medi
 
 	var skipIndex *localSkipIndex
 	if loaded, loadErr := s.loadLocalSkipIndex(index); loadErr != nil {
-		s.log("warn", "加载本地整理记录缓存失败，将按文件查询: %v", loadErr)
+		s.log("warn", "加载本地整理记录缓存失败，将改为逐文件查询 | 错误=%v", loadErr)
 	} else {
 		skipIndex = loaded
 	}
 
-	s.log("info", "开始本地整理任务 #%d (%s): %s（方式: %s）", index, task.Name, task.SourcePath, localOpName(task.LocalMode))
+	s.log("info", "开始本地整理任务 | 任务=#%d (%s) | 来源=%s | 方式=%s", index, task.Name, task.SourcePath, localOpName(task.LocalMode))
 
 	stats := &localRunStats{}
 
 	for _, entry := range entries {
 		select {
 		case <-ctx.Done():
-			s.log("info", "本地整理任务已取消")
+			s.log("info", "本地整理任务已取消 | 任务=#%d (%s)", index, task.Name)
 			return ctx.Err()
 		default:
 		}
@@ -326,12 +326,12 @@ func (s *Service) RunLocalTaskAndHint(ctx context.Context, index int, hint *Medi
 		} else if isVideoFile(entry.Name, mediaExts) {
 			if tooSmall(entry.Size, task.MinVideoSizeMB) {
 				stats.skipped++
-				s.log("info", "跳过过小文件: %s (%dMB < %dMB)", entry.Name, entry.Size/1024/1024, task.MinVideoSizeMB)
+				s.log("info", "跳过过小视频文件 | 文件=%s | 原因=体积 %dMB 小于阈值 %dMB", entry.Name, entry.Size/1024/1024, task.MinVideoSizeMB)
 				continue
 			}
 			if strings.TrimSpace(task.MovieDestPath) == "" {
 				stats.skipped++
-				s.log("info", "跳过散落视频文件（未配置电影目标目录）: %s", entry.Name)
+				s.log("info", "跳过散落视频文件 | 文件=%s | 原因=未配置电影目标目录", entry.Name)
 				continue
 			}
 			s.processLocalMovieFile(ctx, tmdb, &task, fileOp, entry, index, stats, cfg.Movie, skipIndex)
@@ -363,29 +363,29 @@ func (s *Service) runManualLocalTask(ctx context.Context, cfg *gcfg.Config, inde
 
 	tmdb := NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
 	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
-		s.log("warn", "TMDB 代理配置无效，已忽略: %v", err)
+		s.log("warn", "TMDB 代理配置无效，已忽略 | 代理=%s | 错误=%v", cfg.System.Proxy, err)
 	}
 	mediaExts := cfg.Strm.MediaExtMap()
 	var skipIndex *localSkipIndex
 	if loaded, loadErr := s.loadLocalSkipIndex(index); loadErr != nil {
-		s.log("warn", "加载本地整理记录缓存失败，将按文件查询: %v", loadErr)
+		s.log("warn", "加载本地整理记录缓存失败，将改为逐文件查询 | 错误=%v", loadErr)
 	} else {
 		skipIndex = loaded
 	}
 	stats := &localRunStats{}
 
-	s.log("info", "开始手动本地整理任务 #%d (%s): 已选择 %d 个项目（方式: %s）", index, task.Name, len(files), localOpName(task.LocalMode))
+	s.log("info", "开始手动本地整理任务 | 任务=#%d (%s) | 选择项目=%d | 方式=%s", index, task.Name, len(files), localOpName(task.LocalMode))
 	for _, item := range files {
 		select {
 		case <-ctx.Done():
-			s.log("info", "手动本地整理任务已取消")
+			s.log("info", "手动本地整理任务已取消 | 任务=#%d (%s)", index, task.Name)
 			return RunResult{}, ctx.Err()
 		default:
 		}
 		entry, err := manualLocalEntry(item)
 		if err != nil {
 			stats.failed++
-			s.log("error", "读取手动选择项失败 [%s]: %v", item.Path, err)
+			s.log("error", "读取手动选择项失败 | 路径=%s | 错误=%v", item.Path, err)
 			s.recordOrganizerFailure("failed", item.Name, item.Path, err.Error())
 			continue
 		}
@@ -399,7 +399,7 @@ func (s *Service) runManualLocalTask(ctx context.Context, cfg *gcfg.Config, inde
 		}
 		if tooSmall(entry.Size, task.MinVideoSizeMB) {
 			stats.skipped++
-			s.log("info", "跳过过小文件: %s (%dMB < %dMB)", entry.Name, entry.Size/1024/1024, task.MinVideoSizeMB)
+			s.log("info", "跳过过小视频文件 | 文件=%s | 原因=体积 %dMB 小于阈值 %dMB", entry.Name, entry.Size/1024/1024, task.MinVideoSizeMB)
 			continue
 		}
 		if isEpisodeName(entry.Name) && task.TVDestPath != "" {
@@ -408,7 +408,7 @@ func (s *Service) runManualLocalTask(ctx context.Context, cfg *gcfg.Config, inde
 			match, err := s.resolveMediaMatch(ctx, tmdb, "tv", parsed.Title, 0, entry.Name, nil)
 			if err != nil {
 				stats.failed++
-				s.log("error", "TMDB 搜索剧集失败 [%s]: %v", entry.Name, err)
+				s.log("error", "TMDB 搜索剧集失败 | 文件=%s | 错误=%v", entry.Name, err)
 				s.createOrganizerRecord(index, task, "tv", entry.Name, entry.Path, parsed, nil, "", "", "failed", err.Error())
 				continue
 			}
@@ -502,7 +502,7 @@ func (s *Service) processLocalDir(ctx context.Context, tmdb *TMDBClient, task *g
 	children, err := readLocalDir(dir.Path)
 	if err != nil {
 		stats.failed++
-		s.log("error", "读取目录失败 [%s]: %v", dir.Name, err)
+		s.log("error", "读取本地目录失败 | 目录=%s | 错误=%v", dir.Name, err)
 		s.recordOrganizerFailure("failed", dir.Name, dir.Path, err.Error())
 		return
 	}
@@ -519,14 +519,14 @@ func (s *Service) processLocalDir(ctx context.Context, tmdb *TMDBClient, task *g
 
 	if len(videos) == 0 && len(subDirs) == 0 {
 		stats.skipped++
-		s.log("info", "跳过无视频目录: %s", dir.Name)
+		s.log("info", "跳过无视频目录 | 目录=%s", dir.Name)
 		return
 	}
 
 	if isLocalSeriesDir(subDirs, videos) {
 		if task.TVDestPath == "" {
 			stats.skipped += len(videos)
-			s.log("info", "跳过剧集目录（未配置剧集目标目录）: %s", dir.Name)
+			s.log("info", "跳过剧集目录 | 目录=%s | 原因=未配置剧集目标目录", dir.Name)
 			return
 		}
 		s.processLocalTVDir(ctx, tmdb, task, mediaExts, fileOp, dir, subDirs, videos, taskIndex, stats, tvPolicy, skipIndex)
@@ -537,7 +537,7 @@ func (s *Service) processLocalDir(ctx context.Context, tmdb *TMDBClient, task *g
 	} else {
 		if task.MovieDestPath == "" {
 			stats.skipped += len(videos)
-			s.log("info", "跳过电影目录（未配置电影目标目录）: %s", dir.Name)
+			s.log("info", "跳过电影目录 | 目录=%s | 原因=未配置电影目标目录", dir.Name)
 			return
 		}
 		s.processLocalMovieDir(ctx, tmdb, task, fileOp, dir, videos, taskIndex, stats, moviePolicy, skipIndex)
@@ -568,7 +568,7 @@ func (s *Service) processLocalMovieFile(ctx context.Context, tmdb *TMDBClient, t
 	match, err := s.resolveMediaMatch(ctx, tmdb, "movie", parsed.Title, parsed.Year, file.Name, nil, parsed.AlternateTitle)
 	if err != nil {
 		stats.failed++
-		s.log("error", "TMDB 搜索电影失败 [%s]: %v", file.Name, err)
+		s.log("error", "TMDB 搜索电影失败 | 文件=%s | 错误=%v", file.Name, err)
 		s.createOrganizerRecord(taskIndex, *task, "movie", file.Name, file.Path, parsed, nil, "", "", "failed", err.Error())
 		return
 	}
@@ -582,21 +582,21 @@ func (s *Service) processLocalMovieFile(ctx context.Context, tmdb *TMDBClient, t
 	if task.DryRun {
 		stats.success++
 		stats.movieCount++
-		s.log("info", "[dry-run] 电影文件: %s -> %s", file.Path, destPath)
+		s.log("info", "[演练] 计划整理电影文件 | 来源=%s | 目标=%s", file.Path, destPath)
 		s.createOrganizerRecord(taskIndex, *task, "movie", file.Name, file.Path, parsed, match, newName, destPath, "success", "dry-run")
 		return
 	}
 
 	if err := fileOp(file.Path, destPath); err != nil {
 		stats.failed++
-		s.log("error", "%s 文件失败 [%s -> %s]: %v", localOpName(task.LocalMode), file.Path, destPath, err)
+		s.log("error", "本地%s电影文件失败 | 来源=%s | 目标=%s | 错误=%v", localOpName(task.LocalMode), file.Path, destPath, err)
 		s.createOrganizerRecord(taskIndex, *task, "movie", file.Name, file.Path, parsed, match, newName, destPath, "failed", err.Error())
 		return
 	}
 
 	stats.success++
 	stats.movieCount++
-	s.log("info", "电影 %s: %s -> %s", localOpName(task.LocalMode), file.Path, destPath)
+	s.log("info", "已整理电影 | 方式=%s | 来源=%s | 目标=%s", localOpName(task.LocalMode), file.Path, destPath)
 	s.createOrganizerRecord(taskIndex, *task, "movie", file.Name, file.Path, parsed, match, newName, destPath, "success", localOpName(task.LocalMode))
 	s.scrapeLocalMetadata(ctx, tmdb, *task, match, destPath, parsed)
 }
@@ -611,7 +611,7 @@ func (s *Service) processLocalMovieDir(ctx context.Context, tmdb *TMDBClient, ta
 	match, err := s.resolveMediaMatch(ctx, tmdb, "movie", parsed.Title, parsed.Year, dir.Name, nil, parsed.AlternateTitle)
 	if err != nil {
 		stats.failed++
-		s.log("error", "TMDB 搜索电影失败 [%s]: %v", dir.Name, err)
+		s.log("error", "TMDB 搜索电影失败 | 目录=%s | 错误=%v", dir.Name, err)
 		for _, v := range videos {
 			vParsed := ParseMediaName(v.Name)
 			s.createOrganizerRecord(taskIndex, *task, "movie", v.Name, v.Path, vParsed, nil, "", "", "failed", err.Error())
@@ -631,20 +631,20 @@ func (s *Service) processLocalMovieDir(ctx context.Context, tmdb *TMDBClient, ta
 		destPath := filepath.Join(destDir, newName)
 
 		if task.DryRun {
-			s.log("info", "[dry-run] 电影文件: %s -> %s", video.Path, destPath)
+			s.log("info", "[演练] 计划整理电影文件 | 来源=%s | 目标=%s", video.Path, destPath)
 			s.createOrganizerRecord(taskIndex, *task, "movie", video.Name, video.Path, vParsed, match, newName, destPath, "success", "dry-run")
 			continue
 		}
 
 		if err := fileOp(video.Path, destPath); err != nil {
 			stats.failed++
-			s.log("error", "%s 文件失败 [%s -> %s]: %v", localOpName(task.LocalMode), video.Path, destPath, err)
+			s.log("error", "本地%s电影文件失败 | 来源=%s | 目标=%s | 错误=%v", localOpName(task.LocalMode), video.Path, destPath, err)
 			s.createOrganizerRecord(taskIndex, *task, "movie", video.Name, video.Path, vParsed, match, newName, destPath, "failed", err.Error())
 			continue
 		}
 
 		stats.success++
-		s.log("info", "电影 %s: %s -> %s", localOpName(task.LocalMode), video.Path, destPath)
+		s.log("info", "已整理电影 | 方式=%s | 来源=%s | 目标=%s", localOpName(task.LocalMode), video.Path, destPath)
 		s.createOrganizerRecord(taskIndex, *task, "movie", video.Name, video.Path, vParsed, match, newName, destPath, "success", localOpName(task.LocalMode))
 		s.scrapeLocalMetadata(ctx, tmdb, *task, match, destPath, vParsed)
 	}
@@ -662,7 +662,7 @@ func (s *Service) processLocalTVDir(ctx context.Context, tmdb *TMDBClient, task 
 	match, err := s.resolveMediaMatch(ctx, tmdb, "tv", parsed.Title, 0, dir.Name, nil)
 	if err != nil {
 		stats.failed++
-		s.log("error", "TMDB 搜索剧集失败 [%s]: %v", dir.Name, err)
+		s.log("error", "TMDB 搜索剧集失败 | 目录=%s | 错误=%v", dir.Name, err)
 		for _, v := range videos {
 			vParsed := ParseMediaName(v.Name)
 			s.createOrganizerRecord(taskIndex, *task, "tv", v.Name, v.Path, vParsed, nil, "", "", "failed", err.Error())
@@ -694,7 +694,7 @@ func (s *Service) processLocalTVDir(ctx context.Context, tmdb *TMDBClient, task 
 		children, err := readLocalDir(sd.Path)
 		if err != nil {
 			stats.failed++
-			s.log("error", "读取季目录失败 [%s]: %v", sd.Name, err)
+			s.log("error", "读取季目录失败 | 目录=%s | 错误=%v", sd.Name, err)
 			s.recordOrganizerFailure("failed", sd.Name, sd.Path, err.Error())
 			continue
 		}
@@ -760,7 +760,7 @@ func (s *Service) processLocalSeasonVideos(ctx context.Context, tmdb *TMDBClient
 		ep := episodes[i]
 		if ShouldSkipEpisode(ep) {
 			stats.skipped++
-			s.log("info", "跳过非正片附加内容: %s", video.Name)
+			s.log("info", "跳过非正片附加内容 | 文件=%s", video.Name)
 			continue
 		}
 		if ep.Season <= 0 && !hasExplicitSeasonMarker(video.Name) {
@@ -768,7 +768,7 @@ func (s *Service) processLocalSeasonVideos(ctx context.Context, tmdb *TMDBClient
 		}
 		if !isParsedEpisode(ep, video.Name) {
 			stats.skipped++
-			s.log("warn", "跳过无法识别集数的文件: %s", video.Name)
+			s.log("warn", "跳过无法识别集数的文件 | 文件=%s", video.Name)
 			continue
 		}
 
@@ -778,20 +778,20 @@ func (s *Service) processLocalSeasonVideos(ctx context.Context, tmdb *TMDBClient
 
 		if task.DryRun {
 			stats.success++
-			s.log("info", "[dry-run] 剧集文件: %s -> %s", video.Path, destPath)
+			s.log("info", "[演练] 计划整理剧集文件 | 来源=%s | 目标=%s", video.Path, destPath)
 			s.createOrganizerRecord(taskIndex, *task, mediaType, video.Name, video.Path, ep, match, newName, destPath, "success", "dry-run")
 			continue
 		}
 
 		if err := fileOp(video.Path, destPath); err != nil {
 			stats.failed++
-			s.log("error", "%s 文件失败 [%s -> %s]: %v", localOpName(task.LocalMode), video.Path, destPath, err)
+			s.log("error", "本地%s剧集文件失败 | 来源=%s | 目标=%s | 错误=%v", localOpName(task.LocalMode), video.Path, destPath, err)
 			s.createOrganizerRecord(taskIndex, *task, mediaType, video.Name, video.Path, ep, match, newName, destPath, "failed", err.Error())
 			continue
 		}
 
 		stats.success++
-		s.log("info", "剧集 %s: %s -> %s", localOpName(task.LocalMode), video.Path, destPath)
+		s.log("info", "已整理剧集 | 方式=%s | 来源=%s | 目标=%s", localOpName(task.LocalMode), video.Path, destPath)
 		s.createOrganizerRecord(taskIndex, *task, mediaType, video.Name, video.Path, ep, match, newName, destPath, "success", localOpName(task.LocalMode))
 		s.scrapeLocalMetadata(ctx, tmdb, *task, match, destPath, ep)
 	}

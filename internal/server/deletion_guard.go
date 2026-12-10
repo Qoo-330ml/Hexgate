@@ -116,7 +116,7 @@ func restorePendingDeletion(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	store.LogSystem("info", "emby", fmt.Sprintf("已从延迟回收池恢复: %s", item.RemotePath))
+	store.LogSystem("info", "emby", fmt.Sprintf("已从延迟回收池恢复文件 | 驱动=%s | 路径=%s", firstNonEmpty(item.DriverName, "默认"), item.RemotePath))
 	c.JSON(http.StatusOK, gin.H{"message": "已取消待删除计划"})
 }
 
@@ -180,7 +180,7 @@ func runDuePendingDeletions(ctx context.Context, cfg *gcfg.Config, enforceGuard 
 			totalBytes += item.SizeBytes
 		}
 		if err := checkBatchDeletionGuard(len(items), totalBytes, cfg.Emby.EffectiveBatchLimitFiles(), cfg.Emby.EffectiveBatchLimitGB()); err != nil {
-			store.LogSystem("warn", "emby", err.Error())
+			store.LogSystem("warn", "emby", fmt.Sprintf("延迟回收批量清理已熔断保护 | 待删文件=%d | 总大小=%s | 原因=%v", len(items), formatLogBytes(totalBytes), err))
 			return 0, err
 		}
 	}
@@ -223,6 +223,6 @@ func executePendingDeletion(ctx context.Context, cfg *gcfg.Config, item *databas
 		"status":        database.PendingDeletionStatusPurged,
 		"error_message": "",
 	})
-	store.LogSystem("success", "emby", fmt.Sprintf("延迟回收已清理云端文件: %s (file_id=%s)", item.RemotePath, fileID))
+	store.LogSystem("success", "emby", fmt.Sprintf("延迟回收已彻底清理云端文件 | 驱动=%s | 路径=%s | 文件ID=%s", firstNonEmpty(item.DriverName, "默认"), item.RemotePath, firstNonEmpty(fileID, "无")))
 	return nil
 }

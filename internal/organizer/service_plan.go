@@ -218,7 +218,7 @@ func (s *Service) planFromTree(ctx context.Context, tmdb *TMDBClient, taskIndex 
 	if err := validateLockedPlanTree(root, mediaExts, mediaContext); err != nil {
 		stats.failed++
 		plan.ValidationError = err
-		s.log("error", "订阅媒体身份校验失败，整批未生成整理动作: %v", err)
+		s.log("error", "订阅媒体身份校验失败，整批未生成整理动作 | 错误=%v", err)
 		return plan, stats
 	}
 	s.walkPlanTree(ctx, tmdb, taskIndex, task, mediaExts, root, movieDestPath, tvDestPath, moviePolicy, tvPolicy, &plan, &stats, hint)
@@ -241,7 +241,7 @@ func (s *Service) walkPlanTree(ctx context.Context, tmdb *TMDBClient, taskIndex 
 				planned, err := s.planDirectoryResource(ctx, tmdb, taskIndex, task, mediaExts, child, movieDestPath, tvDestPath, moviePolicy, tvPolicy, plan, stats, hint)
 				if err != nil {
 					stats.failed++
-					s.log("error", "生成目录资源整理计划失败 [%s]: %v", child.Name, err)
+					s.log("error", "生成目录整理计划失败 | 目录=%s | 错误=%v", child.Name, err)
 					if setPlanFatalError(plan, err, hint.effectiveContext().IsLocked()) {
 						return
 					}
@@ -260,19 +260,19 @@ func (s *Service) walkPlanTree(ctx context.Context, tmdb *TMDBClient, taskIndex 
 		}
 		if !isVideoFile(child.Name, mediaExts) {
 			stats.skipped++
-			s.log("info", "跳过非视频文件: %s", child.Name)
+			s.log("info", "跳过非视频文件 | 文件=%s", child.Name)
 			continue
 		}
 		stats.processed++
 		if isEpisodeFile(child.Name) {
 			if tvDestPath == "" {
 				stats.skipped++
-				s.log("info", "跳过剧集文件（未配置剧集目标目录）: %s", child.Name)
+				s.log("info", "跳过剧集文件 | 文件=%s | 原因=未配置剧集目标目录", child.Name)
 				continue
 			}
 			if err := s.planTVFile(ctx, tmdb, taskIndex, task, child, tvDestPath, tvPolicy, plan, hint); err != nil {
 				stats.failed++
-				s.log("error", "生成剧集整理计划失败 [%s]: %v", child.Name, err)
+				s.log("error", "生成剧集整理计划失败 | 文件=%s | 错误=%v", child.Name, err)
 				if setPlanFatalError(plan, err, hint.effectiveContext().IsLocked()) {
 					return
 				}
@@ -281,12 +281,12 @@ func (s *Service) walkPlanTree(ctx context.Context, tmdb *TMDBClient, taskIndex 
 		}
 		if movieDestPath == "" {
 			stats.skipped++
-			s.log("info", "跳过电影文件（未配置电影目标目录）: %s", child.Name)
+			s.log("info", "跳过电影文件 | 文件=%s | 原因=未配置电影目标目录", child.Name)
 			continue
 		}
 		if err := s.planMovieFile(ctx, tmdb, taskIndex, task, child, movieDestPath, moviePolicy, plan, hint); err != nil {
 			stats.failed++
-			s.log("error", "生成电影整理计划失败 [%s]: %v", child.Name, err)
+			s.log("error", "生成电影整理计划失败 | 文件=%s | 错误=%v", child.Name, err)
 			if setPlanFatalError(plan, err, hint.effectiveContext().IsLocked()) {
 				return
 			}
@@ -341,7 +341,7 @@ func (s *Service) planDirectoryResource(ctx context.Context, tmdb *TMDBClient, t
 	if shouldPlanTVDirectoryResource(dir, videos, mediaExts) {
 		if tvDestPath == "" {
 			stats.skipped += len(videos)
-			s.log("info", "跳过剧集目录资源（未配置剧集目标目录）: %s", dir.Name)
+			s.log("info", "跳过剧集目录 | 目录=%s | 原因=未配置剧集目标目录", dir.Name)
 			return true, nil
 		}
 		return true, s.planTVDirectoryResource(ctx, tmdb, taskIndex, task, dir, videos, tvDestPath, tvPolicy, plan, stats, hint)
@@ -349,7 +349,7 @@ func (s *Service) planDirectoryResource(ctx context.Context, tmdb *TMDBClient, t
 	if len(videos) == 1 {
 		if movieDestPath == "" {
 			stats.skipped++
-			s.log("info", "跳过电影目录资源（未配置电影目标目录）: %s", dir.Name)
+			s.log("info", "跳过电影目录 | 目录=%s | 原因=未配置电影目标目录", dir.Name)
 			return true, nil
 		}
 		return true, s.planMovieDirectoryResource(ctx, tmdb, taskIndex, task, dir, videos[0], movieDestPath, moviePolicy, plan, stats, hint)
@@ -379,7 +379,7 @@ func (s *Service) planMovieDirectoryResource(ctx context.Context, tmdb *TMDBClie
 	plan.Actions = append(plan.Actions, organizerAction{Kind: "move", Resource: resource, RecordID: recordID, Path: dir.Path, DestPath: categoryPath, Label: dir.Name, MoveRoot: true, TargetPath: sourcePath(sourcePath(categoryPath, baseName), videoName)})
 	stats.processed++
 	if task.DryRun {
-		s.log("info", "[dry-run] 电影目录资源: %s -> %s/%s", dir.Name, categoryPath, baseName)
+		s.log("info", "[演练] 计划整理电影目录 | 来源=%s | 目标=%s/%s", dir.Name, categoryPath, baseName)
 	}
 	return nil
 }
@@ -409,12 +409,12 @@ func (s *Service) planTVDirectoryResource(ctx context.Context, tmdb *TMDBClient,
 		if ShouldSkipEpisode(ep) {
 			stats.skipped++
 			s.createPipelineOrganizerRecord(taskIndex, task, "tv", video.Name, video.Path, ep, match, "", "", "skipped", "非正片附加内容", hint.pipelineJobID())
-			s.log("info", "跳过非正片附加内容: %s", video.Name)
+			s.log("info", "跳过非正片附加内容 | 文件=%s", video.Name)
 			continue
 		}
 		if !isParsedEpisode(ep, video.Name) {
 			stats.skipped++
-			s.log("warn", "跳过无法识别集数的文件: %s", video.Name)
+			s.log("warn", "跳过无法识别集数的文件 | 文件=%s", video.Name)
 			continue
 		}
 		newName := FormatEpisodeFileNameWithFields(match, ep, filepath.Ext(video.Name), task.TVNamingFields)
@@ -435,7 +435,7 @@ func (s *Service) planTVDirectoryResource(ctx context.Context, tmdb *TMDBClient,
 		stats.processed++
 	}
 	if task.DryRun {
-		s.log("info", "[dry-run] 剧集目录资源: %s -> %s/%s（按集归入已有季目录）", dir.Name, categoryPath, baseName)
+		s.log("info", "[演练] 计划整理剧集目录 | 来源=%s | 目标=%s/%s | 说明=按集归入已有季目录", dir.Name, categoryPath, baseName)
 	}
 	return nil
 }
@@ -458,7 +458,7 @@ func (s *Service) planMovieFile(ctx context.Context, tmdb *TMDBClient, taskIndex
 	}
 	plan.Actions = append(plan.Actions, organizerAction{Kind: "move", Resource: resource, RecordID: recordID, Path: file.Path, DestPath: sourcePath(categoryPath, baseName), Label: file.Name, TargetPath: targetPath})
 	if task.DryRun {
-		s.log("info", "[dry-run] 电影文件: %s -> %s/%s/%s", file.Name, categoryPath, baseName, newName)
+		s.log("info", "[演练] 计划整理电影文件 | 来源=%s | 目标=%s/%s/%s", file.Name, categoryPath, baseName, newName)
 	}
 	return nil
 }
@@ -488,7 +488,7 @@ func (s *Service) planTVFile(ctx context.Context, tmdb *TMDBClient, taskIndex in
 	}
 	plan.Actions = append(plan.Actions, organizerAction{Kind: "move", Resource: resource, RecordID: recordID, Path: file.Path, DestPath: seasonPath, Label: file.Name, TargetPath: sourcePath(seasonPath, newName)})
 	if task.DryRun {
-		s.log("info", "[dry-run] 剧集文件: %s -> %s/%s", file.Name, seasonPath, newName)
+		s.log("info", "[演练] 计划整理剧集文件 | 来源=%s | 目标=%s/%s", file.Name, seasonPath, newName)
 	}
 	return nil
 }

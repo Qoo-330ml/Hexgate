@@ -36,10 +36,10 @@ func registerDownloadCompleteOrganizerScheduler() {
 		pollDownloaderCompletionsForOrganize()
 	})
 	if err != nil {
-		store.LogSystem("error", "organizer", fmt.Sprintf("下载完成自动整理注册失败: %v", err))
+		store.LogSystem("error", "organizer", fmt.Sprintf("注册下载完成自动整理定时任务失败 | 计划=%s | 错误=%v", downloadCompletePollCron, err))
 		return
 	}
-	logger.Infof("已注册下载完成自动整理任务: %s (entryID: %d)", downloadCompletePollCron, id)
+	logger.Infof("已注册下载完成自动整理定时任务 | 计划=%s | 调度ID=%d", downloadCompletePollCron, id)
 	rememberScheduledTask(id, "下载完成自动整理")
 }
 

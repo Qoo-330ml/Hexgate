@@ -135,7 +135,7 @@ func (r *Redir302) serveStorageStream(w http.ResponseWriter, req *http.Request, 
 	entry := r.findStorageEntryForUser(storageName, embyUserID)
 	if entry == nil || entry.vfsDriver == nil {
 		if r.logger != nil {
-			r.logger.Warn("storage entry not found", zap.String("storage", storageName), zap.String("path", filePath))
+			r.logger.Warn("未找到对应的自定义网盘存储配置", zap.String("storage", storageName), zap.String("path", filePath))
 		}
 		http.Error(w, "未找到对应的存储实例", http.StatusNotFound)
 		return nil
@@ -152,7 +152,7 @@ func (r *Redir302) serveStorageStream(w http.ResponseWriter, req *http.Request, 
 	})
 	if err != nil || res == nil || strings.TrimSpace(res.URL) == "" {
 		if r.logger != nil {
-			r.logger.Warn("resolve storage stream failed",
+			r.logger.Warn("解析自定义网盘播放直链失败",
 				zap.String("storage", storageName),
 				zap.String("path", filePath),
 				zap.Error(err))

@@ -67,7 +67,11 @@ func generateStrm(c *gin.Context) {
 
 	go runStrmGeneration(ctx, index)
 
-	store.LogSystem("info", "strm", fmt.Sprintf("STRM 生成任务 #%d 已启动", index))
+	taskName := ""
+	if index >= 0 && index < len(cfg.Strm.Tasks) {
+		taskName = cfg.Strm.Tasks[index].Name
+	}
+	store.LogSystem("info", "strm", fmt.Sprintf("手动启动 STRM 生成任务 | 任务=%s", formatLogTaskLabel(index, taskName)))
 	c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("STRM 生成任务 #%d 已启动", index)})
 }
 
@@ -125,13 +129,14 @@ func cancelStrm(c *gin.Context) {
 	strmMu.Lock()
 	cancel := strmCancel
 	running := strmRunning
+	activeIdx := strmTaskIdx
 	strmMu.Unlock()
 	if !running || cancel == nil {
 		c.JSON(http.StatusConflict, gin.H{"error": "没有 STRM 生成任务正在运行"})
 		return
 	}
 	cancel()
-	store.LogSystem("info", "strm", "STRM 生成任务已请求停止")
+	store.LogSystem("info", "strm", fmt.Sprintf("已请求停止 STRM 生成任务 | 任务=#%d", activeIdx))
 	c.JSON(http.StatusOK, gin.H{"message": "停止请求已发送"})
 }
 
@@ -177,32 +182,33 @@ func runStrmTaskWithEntries(ctx context.Context, taskIndex int, entries []strm.M
 func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.MediaEntry, allowIncremental bool) error {
 	cfg, err := gcfg.Load(configPath)
 	if err != nil {
-		store.LogSystem("error", "strm", fmt.Sprintf("加载配置失败: %v", err))
+		store.LogSystem("error", "strm", fmt.Sprintf("启动 STRM 任务失败 | 任务=#%d | 阶段=加载配置 | 错误=%v", taskIndex, err))
 		return err
 	}
 
 	if missing := cfg.CheckStrmReady(); len(missing) > 0 {
 		msg := "系统设置未完成，无法运行 STRM 生成任务：" + strings.Join(missing, "；")
-		store.LogSystem("error", "strm", msg)
+		store.LogSystem("error", "strm", fmt.Sprintf("无法启动 STRM 任务 | 任务=#%d | 原因=%s", taskIndex, strings.Join(missing, "；")))
 		return errors.New(msg)
 	}
 
 	if taskIndex < 0 || taskIndex >= len(cfg.Strm.Tasks) {
 		err := fmt.Errorf("无效的任务索引: %d", taskIndex)
-		store.LogSystem("error", "strm", err.Error())
+		store.LogSystem("error", "strm", fmt.Sprintf("无法启动 STRM 任务 | 任务=#%d | 原因=任务索引超出范围", taskIndex))
 		return err
 	}
 
 	task := cfg.Strm.Tasks[taskIndex]
+	taskLabel := formatLogTaskLabel(taskIndex, task.Name)
 	if !task.Enabled {
 		err := fmt.Errorf("任务 #%d 未启用", taskIndex)
-		store.LogSystem("error", "strm", err.Error())
+		store.LogSystem("error", "strm", fmt.Sprintf("无法启动 STRM 任务 | 任务=%s | 原因=任务未启用", taskLabel))
 		return err
 	}
 
 	resolved, drvErr := resolveServerDualDriver(cfg, task.DriverName)
 	if drvErr != nil {
-		store.LogSystem("error", "strm", drvErr.Error())
+		store.LogSystem("error", "strm", fmt.Sprintf("启动 STRM 任务失败 | 任务=%s | 阶段=初始化存储驱动 | 驱动=%s | 错误=%v", taskLabel, firstNonEmpty(task.DriverName, "默认"), drvErr))
 		return drvErr
 	}
 	logFn := func(format string, args ...interface{}) {
@@ -218,7 +224,7 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 	if outputDir == "" {
 		outputDir = cfg.Strm.OutputDir
 	}
-	store.LogSystem("info", "strm", fmt.Sprintf("STRM 生成任务 #%d (%s) 准备 | 驱动=%s (%s) | 来源=%s | 输出=%s | 模式=%s | STRM形式=%s", taskIndex, task.Name, resolved.Name, resolved.StorageType, task.Path, outputDir, task.Mode, task.StrmFormat))
+	store.LogSystem("info", "strm", fmt.Sprintf("STRM 生成任务准备就绪 | 任务=%s | 驱动=%s (%s) | 来源=%s | 输出=%s | 模式=%s | STRM形式=%s", taskLabel, resolved.Name, resolved.StorageType, task.Path, outputDir, formatStrmModeLabel(task.Mode), formatStrmFormatLabel(task.StrmFormat)))
 
 	genCfg := strm.GenConfig{
 		RedirectHost:   cfg.RedirectHostForPort(task.RedirectPort),
@@ -338,7 +344,7 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 				if errors.Is(cleanupErr, errUnsafeStrmCleanup) {
 					level = "warn"
 				}
-				store.LogSystem(level, "strm", fmt.Sprintf("STRM 任务 #%d (%s) 清理已阻止: %v", taskIndex, task.Name, cleanupErr))
+				store.LogSystem(level, "strm", fmt.Sprintf("STRM 孤儿文件清理已阻止 | 任务=%s | 输出=%s | 原因=%v", taskLabel, outputRoot, cleanupErr))
 				return cleanupErr
 			}
 			logFn("清理无效 STRM %d 个", deleted)

@@ -56,7 +56,7 @@ func (s *Service) createPipelineOrganizerRecord(taskIndex int, task gcfg.Organiz
 		}
 	}
 	if err := s.store.CreateOrganizerRecord(record); err != nil {
-		s.log("warn", "写入整理记录失败 [%s]: %v", originalName, err)
+		s.log("warn", "写入整理记录失败 | 文件=%s | 错误=%v", originalName, err)
 		return 0
 	}
 	return record.ID
@@ -73,7 +73,7 @@ func (s *Service) updateOrganizerRecord(id uint, values map[string]any) {
 		}
 	}
 	if err := s.store.UpdateOrganizerRecord(id, values); err != nil {
-		s.log("warn", "更新整理记录失败 #%d: %v", id, err)
+		s.log("warn", "更新整理记录失败 | 记录=#%d | 错误=%v", id, err)
 	}
 }
 
@@ -123,12 +123,12 @@ func (s *Service) recordOrganizerFailure(kind, originalName, originalPath, messa
 	}
 	path := s.FailedRecordPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		s.log("warn", "创建整理失败记录目录失败: %v", err)
+		s.log("warn", "创建整理失败记录目录失败 | 路径=%s | 错误=%v", filepath.Dir(path), err)
 		return
 	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
-		s.log("warn", "打开整理失败记录文件失败: %v", err)
+		s.log("warn", "打开整理失败记录文件失败 | 路径=%s | 错误=%v", path, err)
 		return
 	}
 	defer file.Close()
@@ -140,7 +140,7 @@ func (s *Service) recordOrganizerFailure(kind, originalName, originalPath, messa
 		sanitizeFailedRecordField(message),
 	}, "\t") + "\n"
 	if _, err := file.WriteString(line); err != nil {
-		s.log("warn", "写入整理失败记录失败: %v", err)
+		s.log("warn", "写入整理失败记录文件失败 | 路径=%s | 错误=%v", path, err)
 	}
 }
 

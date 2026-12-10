@@ -251,7 +251,7 @@ func saveManaged115FileCache(driverName, path, folderID string, files []managedF
 	if err := store.RemoteFiles.ReplaceChildren(store.DB, database.RemoteFileDirCache{
 		DriverName: driverName, Path: path, FolderID: folderID,
 	}, entries); err != nil {
-		store.LogSystem("warn", "file", fmt.Sprintf("保存 115 文件列表缓存失败: %v", err))
+		store.LogSystem("warn", "file", fmt.Sprintf("保存 115 文件列表缓存失败 | 驱动=%s | 路径=%s | 错误=%v", firstNonEmpty(driverName, "默认"), firstNonEmpty(path, "/"), err))
 	}
 }
 
@@ -293,7 +293,7 @@ func makeManagedDir(c *gin.Context) {
 		if err == nil {
 			err = service.MakeDir(req.Root, req.Path, req.Name)
 		}
-		respondFileOperation(c, "新建目录", err)
+		respondFileOperation(c, "新建目录", err, fmt.Sprintf("来源=本地 | 路径=%s | 名称=%s", firstNonEmpty(req.Path, "/"), req.Name))
 		return
 	}
 	remote, err := resolveManagedCloudDriver(req.DriverName)
@@ -307,7 +307,7 @@ func makeManagedDir(c *gin.Context) {
 			invalidateManagedCloudCache(remote)
 		}
 	}
-	respondFileOperation(c, "新建目录", err)
+	respondFileOperation(c, "新建目录", err, fmt.Sprintf("驱动=%s | 路径=%s | 名称=%s", firstNonEmpty(req.DriverName, source), firstNonEmpty(req.Path, "/"), req.Name))
 }
 
 func renameManagedFile(c *gin.Context) {
@@ -325,7 +325,7 @@ func renameManagedFile(c *gin.Context) {
 		if err == nil {
 			err = service.Rename(req.Root, req.Path, req.Name)
 		}
-		respondFileOperation(c, "重命名", err)
+		respondFileOperation(c, "重命名", err, fmt.Sprintf("来源=本地 | 路径=%s | 新名称=%s", firstNonEmpty(req.Path, "/"), req.Name))
 		return
 	}
 	remote, err := resolveManagedCloudDriver(req.DriverName)
@@ -343,7 +343,7 @@ func renameManagedFile(c *gin.Context) {
 			invalidateManagedCloudCache(remote)
 		}
 	}
-	respondFileOperation(c, "重命名", err)
+	respondFileOperation(c, "重命名", err, fmt.Sprintf("驱动=%s | 路径=%s | 新名称=%s", firstNonEmpty(req.DriverName, source), firstNonEmpty(req.Path, firstID(req)), req.Name))
 }
 
 func deleteManagedFiles(c *gin.Context) {
@@ -361,12 +361,17 @@ func deleteManagedFiles(c *gin.Context) {
 		if err == nil {
 			err = service.Delete(req.Root, req.Paths)
 		}
-		respondFileOperation(c, "删除", err)
+		respondFileOperation(c, "删除", err, fmt.Sprintf("来源=本地 | 数量=%d", len(req.Paths)))
 		return
 	}
 	remote, err := resolveManagedCloudDriver(req.DriverName)
+	deletedCount := len(req.Paths)
+	if deletedCount == 0 {
+		deletedCount = len(req.IDs)
+	}
 	if err == nil {
 		refs := managedTargetRefs(req, remote.Is115())
+		deletedCount = len(refs)
 		if len(refs) == 0 {
 			err = fmt.Errorf("未选择文件")
 		} else {
@@ -376,7 +381,7 @@ func deleteManagedFiles(c *gin.Context) {
 			invalidateManagedCloudCache(remote)
 		}
 	}
-	respondFileOperation(c, "删除", err)
+	respondFileOperation(c, "删除", err, fmt.Sprintf("驱动=%s | 数量=%d", firstNonEmpty(req.DriverName, source), deletedCount))
 }
 
 func invalidateManagedCloudCache(remote *managedCloudDriver) {
@@ -419,7 +424,7 @@ func transferManagedFilesWithMode(c *gin.Context, move bool, action string) {
 		} else if err == nil {
 			err = service.Copy(req.Root, req.Paths, req.Destination)
 		}
-		respondFileOperation(c, action, err)
+		respondFileOperation(c, action, err, fmt.Sprintf("来源=本地 | 数量=%d | 目标=%s", len(req.Paths), firstNonEmpty(req.Destination, "/")))
 		return
 	}
 	remote, err := resolveManagedCloudDriver(req.DriverName)
@@ -442,7 +447,7 @@ func transferManagedFilesWithMode(c *gin.Context, move bool, action string) {
 			invalidateManagedCloudCache(remote)
 		}
 	}
-	respondFileOperation(c, action, err)
+	respondFileOperation(c, action, err, fmt.Sprintf("驱动=%s | 数量=%d | 目标=%s", firstNonEmpty(req.DriverName, source), len(refs), firstNonEmpty(req.Destination, "/")))
 }
 
 func bridgeCopyManagedFiles(c *gin.Context) {
@@ -1739,13 +1744,17 @@ func managedFileSource(c *gin.Context) (string, bool) {
 	return source, true
 }
 
-func respondFileOperation(c *gin.Context, action string, err error) {
+func respondFileOperation(c *gin.Context, action string, err error, detail ...string) {
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	if store != nil {
-		store.LogSystem("info", "file", fmt.Sprintf("文件管理%s完成", action))
+		msg := fmt.Sprintf("文件管理%s完成", action)
+		if len(detail) > 0 && strings.TrimSpace(detail[0]) != "" {
+			msg += " | " + strings.TrimSpace(detail[0])
+		}
+		store.LogSystem("info", "file", msg)
 	}
 	c.JSON(http.StatusOK, gin.H{"message": action + "完成"})
 }

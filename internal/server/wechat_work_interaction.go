@@ -37,13 +37,13 @@ var wechatWorkInteractionState = struct {
 func handleWeChatWorkInteraction(cfg *gcfg.Config, app gcfg.WeChatWorkAppNotificationConfig, plain string) {
 	var msg wechatWorkInboundMessage
 	if err := xml.Unmarshal([]byte(plain), &msg); err != nil {
-		store.LogSystem("warn", "wechatwork", "解析企业微信消息失败: "+err.Error())
+		store.LogSystem("warn", "wechatwork", fmt.Sprintf("解析企业微信回调消息失败 | 应用=%s | 错误=%v", firstNonEmpty(app.Name, "未命名"), err))
 		return
 	}
 	msg.FromUserName = strings.TrimSpace(msg.FromUserName)
 	if msg.FromUserName == "" || !wechatWorkAdminAllowed(app.AdminUsers, msg.FromUserName) {
 		if store != nil {
-			store.LogSystem("warn", "wechatwork", fmt.Sprintf("拒绝未授权企业微信用户交互: user=%s", msg.FromUserName))
+			store.LogSystem("warn", "wechatwork", fmt.Sprintf("拒绝未授权企业微信用户交互 | 应用=%s | 企微用户=%s", firstNonEmpty(app.Name, "未命名"), firstNonEmpty(msg.FromUserName, "空")))
 		}
 		return
 	}
@@ -462,7 +462,7 @@ func replyWeChatWork(app gcfg.WeChatWorkAppNotificationConfig, user, title, cont
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if err := notificationSender.SendWeChatWorkAppTo(ctx, app, user, notification.Message{Title: title, Content: content}); err != nil {
-		store.LogSystem("warn", "wechatwork", "回复企业微信消息失败: "+err.Error())
+		store.LogSystem("warn", "wechatwork", fmt.Sprintf("回复企业微信消息失败 | 应用=%s | 企微用户=%s | 标题=%s | 错误=%v", firstNonEmpty(app.Name, "未命名"), user, title, err))
 	}
 }
 

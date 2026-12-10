@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -83,7 +84,7 @@ func embyUserIPThreshold(userID string) int {
 
 func recordConcurrentIPBan(state embymonitor.SessionState, count int) {
 	recordEmbyUserBanState(state.UserID, state.UserName, banReasonConcurrentIP, "多 IP 并发播放封禁")
-	store.LogSystem("info", "ban", "多 IP 并发播放封禁已记录 | 用户="+state.UserName)
+	store.LogSystem("info", "ban", fmt.Sprintf("多 IP 并发播放封禁已记录 | 用户=%s | 会话=%d | IP=%s", firstNonEmpty(state.UserName, state.UserID), count, firstNonEmpty(state.IP, "未知")))
 }
 
 func recordEmbyUserBanState(userID, userName, reason, message string) {
@@ -667,7 +668,7 @@ func findRecentPlaybackDriver(source, clientIP string) string {
 	var logs []database.SystemLog
 	tx := store.DB.
 		Where("category IN ?", []string{"playback", "playback_route"}).
-		Where("message LIKE ? OR message LIKE ?", "%115账号=%", "%驱动=%").
+		Where("message LIKE ? OR message LIKE ? OR message LIKE ?", "%115账号=%", "%存储账号=%", "%驱动=%").
 		Where("created_at >= ?", time.Now().Add(-30*time.Minute)).
 		Order("created_at DESC").
 		Limit(80)
@@ -679,7 +680,7 @@ func findRecentPlaybackDriver(source, clientIP string) string {
 	}
 	for _, log := range logs {
 		fields := parseStructuredLogFields(log.Message)
-		driver := strings.TrimSpace(firstNonEmpty(fields["115账号"], fields["驱动"]))
+		driver := strings.TrimSpace(firstNonEmpty(fields["115账号"], fields["存储账号"], fields["驱动"]))
 		if driver == "" {
 			continue
 		}

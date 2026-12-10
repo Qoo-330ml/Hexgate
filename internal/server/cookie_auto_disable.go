@@ -42,11 +42,11 @@ func disable115Cookie(accountName, reason string) {
 		return nil
 	}); err != nil {
 		if store != nil {
-			store.LogSystem("warn", "115", fmt.Sprintf("自动禁用 Cookie 失败 [%s]: %v", accountName, err))
+			store.LogSystem("warn", "115", fmt.Sprintf("自动禁用 115 Cookie 失败 | 账号=%s | 错误=%v", accountName, err))
 		}
 		return
 	}
 	if disabled && store != nil {
-		store.LogSystem("warn", "115", fmt.Sprintf("已自动禁用 Cookie [%s]: %s", accountName, reason))
+		store.LogSystem("warn", "115", fmt.Sprintf("已自动禁用 115 Cookie | 账号=%s | 原因=%s", accountName, reason))
 	}
 }

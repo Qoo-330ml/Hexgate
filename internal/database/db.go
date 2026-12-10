@@ -70,7 +70,7 @@ func RunMigrations(db *gorm.DB, log *zap.SugaredLogger) error {
 		return fmt.Errorf("repair current database schema failed: %w", err)
 	}
 	if log != nil {
-		log.Info("current database schema checked")
+		log.Info("数据库表结构校验完成")
 	}
 	return nil
 }

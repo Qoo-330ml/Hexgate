@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
@@ -34,10 +35,10 @@ func syncWeChatWorkMenus(cfg gcfg.Config) {
 		err := notificationSender.ReplaceWeChatWorkAppMenu(ctx, app, menu)
 		cancel()
 		if err != nil {
-			store.LogSystem("warn", "wechatwork", "同步企业微信菜单失败: "+err.Error())
+			store.LogSystem("warn", "wechatwork", fmt.Sprintf("同步企业微信菜单失败 | 应用=%s | 错误=%v", firstNonEmpty(app.Name, "未命名"), err))
 			continue
 		}
-		store.LogSystem("info", "wechatwork", "企业微信菜单已更新")
+		store.LogSystem("info", "wechatwork", fmt.Sprintf("企业微信菜单已更新 | 应用=%s", firstNonEmpty(app.Name, "未命名")))
 	}
 }
 

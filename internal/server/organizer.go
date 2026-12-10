@@ -44,7 +44,8 @@ func runOrganizerTask(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		return
 	}
-	store.LogSystem("info", "organizer", fmt.Sprintf("识别整理任务 #%d 已启动", index))
+	task := cfg.Organizer.Tasks[index]
+	store.LogSystem("info", "organizer", fmt.Sprintf("手动启动识别整理任务 | 任务=%s | 来源=%s", formatLogTaskLabel(index, task.Name), firstNonEmpty(task.SourcePath, "-")))
 	c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("识别整理任务 #%d 已启动", index)})
 }
 
@@ -75,7 +76,7 @@ func searchOrganizerTMDB(c *gin.Context) {
 	}
 	tmdb := organizer.NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
 	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
-		store.LogSystem("warn", "organizer", fmt.Sprintf("TMDB 代理配置无效，已忽略: %v", err))
+		store.LogSystem("warn", "organizer", fmt.Sprintf("TMDB 代理配置无效，已忽略 | 代理=%s | 错误=%v", cfg.System.Proxy, err))
 	}
 	results, err := tmdb.SearchOptions(c.Request.Context(), mediaType, query, year)
 	if err != nil {
@@ -105,7 +106,7 @@ func reorganizeOrganizerRecord(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	store.LogSystem("success", "organizer", fmt.Sprintf("整理记录 #%d 已手动重新整理: %s -> %s", record.ID, record.OriginalName, record.CurrentPath))
+	store.LogSystem("success", "organizer", fmt.Sprintf("手动重新整理完成 | 记录=#%d | 原文件=%s | 新路径=%s", record.ID, record.OriginalName, record.CurrentPath))
 	c.JSON(http.StatusOK, gin.H{"message": "重新整理完成", "record": record})
 }
 
@@ -121,34 +122,37 @@ func cancelOrganizerTask(c *gin.Context) {
 func runOrganizerAutoStrm(taskIndex int, result organizer.RunResult) {
 	cfg, err := gcfg.Load(configPath)
 	if err != nil {
-		store.LogSystem("error", "strm", fmt.Sprintf("识别整理后加载 STRM 配置失败: %v", err))
+		store.LogSystem("error", "strm", fmt.Sprintf("整理完成后加载 STRM 配置失败 | 整理任务=#%d | 错误=%v", taskIndex, err))
 		return
 	}
 	if taskIndex < 0 || taskIndex >= len(cfg.Organizer.Tasks) {
-		store.LogSystem("warn", "strm", fmt.Sprintf("识别整理后跳过 STRM：无效的整理任务索引 #%d", taskIndex))
+		store.LogSystem("warn", "strm", fmt.Sprintf("整理完成后跳过 STRM | 原因=无效的整理任务索引 #%d", taskIndex))
 		return
 	}
 	task := cfg.Organizer.Tasks[taskIndex]
+	taskLabel := formatLogTaskLabel(taskIndex, task.Name)
 	if !task.AutoGenerateStrm {
 		return
 	}
 	if task.DryRun {
-		store.LogSystem("info", "strm", fmt.Sprintf("识别整理任务 #%d (%s) 为演练模式，跳过自动生成 STRM", taskIndex, task.Name))
+		store.LogSystem("info", "strm", fmt.Sprintf("整理完成后跳过自动 STRM | 整理任务=%s | 原因=当前为演练模式", taskLabel))
 		return
 	}
 	if task.StrmTaskIndex < 0 || task.StrmTaskIndex >= len(cfg.Strm.Tasks) {
-		store.LogSystem("warn", "strm", fmt.Sprintf("识别整理任务 #%d (%s) 未配置有效的 STRM 任务", taskIndex, task.Name))
+		store.LogSystem("warn", "strm", fmt.Sprintf("整理完成后跳过自动 STRM | 整理任务=%s | 原因=未绑定有效的 STRM 任务", taskLabel))
 		return
 	}
+	strmTask := cfg.Strm.Tasks[task.StrmTaskIndex]
+	strmLabel := formatLogTaskLabel(task.StrmTaskIndex, strmTask.Name)
 	entryCount := len(result.StrmEntries)
 	if entryCount == 0 {
 		entryCount = len(result.StrmPaths)
 	}
 	if entryCount == 0 {
-		store.LogSystem("info", "strm", fmt.Sprintf("识别整理任务 #%d (%s) 没有本次成功整理文件，跳过增量 STRM", taskIndex, task.Name))
+		store.LogSystem("info", "strm", fmt.Sprintf("整理完成后跳过增量 STRM | 整理任务=%s | 原因=本次没有新整理成功的文件", taskLabel))
 		return
 	}
-	store.LogSystem("info", "strm", fmt.Sprintf("识别整理任务 #%d (%s) 完成后启动增量 STRM 任务 #%d，本次文件 %d 个", taskIndex, task.Name, task.StrmTaskIndex, entryCount))
+	store.LogSystem("info", "strm", fmt.Sprintf("整理完成后自动启动增量 STRM | 整理任务=%s | STRM任务=%s | 本次文件=%d", taskLabel, strmLabel, entryCount))
 	var strmErr error
 	if len(result.StrmEntries) > 0 {
 		strmErr = runStrmTaskForEntriesBlocking(context.Background(), task.StrmTaskIndex, result.StrmEntries)
@@ -156,6 +160,6 @@ func runOrganizerAutoStrm(taskIndex int, result organizer.RunResult) {
 		strmErr = runStrmTaskForPathsBlocking(context.Background(), task.StrmTaskIndex, result.StrmPaths)
 	}
 	if strmErr != nil {
-		store.LogSystem("error", "strm", fmt.Sprintf("识别整理后 STRM 生成失败: %v", strmErr))
+		store.LogSystem("error", "strm", fmt.Sprintf("整理完成后自动 STRM 生成失败 | 整理任务=%s | STRM任务=%s | 错误=%v", taskLabel, strmLabel, strmErr))
 	}
 }

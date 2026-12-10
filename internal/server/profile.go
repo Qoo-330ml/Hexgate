@@ -60,7 +60,7 @@ func putProfile(c *gin.Context) {
 	if strings.HasPrefix(req.Data.AvatarURL, "data:image/") {
 		avatarPath, err := saveAvatarFromDataURL(req.Data.AvatarURL)
 		if err != nil {
-			store.LogSystem("warn", "system", "头像保存失败: "+err.Error())
+			store.LogSystem("warn", "system", fmt.Sprintf("保存管理员头像失败 | 错误=%v", err))
 			c.JSON(http.StatusBadRequest, gin.H{"error": "头像保存失败: " + err.Error()})
 			return
 		}

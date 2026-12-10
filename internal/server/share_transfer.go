@@ -357,7 +357,7 @@ func runShareTransfer(ctx context.Context, req shareTransferRequest, requireAPIK
 	}
 	alreadyReceived, _ := actionResp.Data["already_received"].(bool)
 	if alreadyReceived {
-		store.LogSystem("info", "organizer", fmt.Sprintf("分享已接收过，继续后续流程: %s -> %s", shareCode, savePath))
+		store.LogSystem("info", "organizer", fmt.Sprintf("分享链接已接收过，继续后续流程 | 分享码=%s | 保存目录=%s", shareCode, savePath))
 	}
 	receivedIDs := stringSliceFromMap(actionResp.Data, "received_file_ids")
 	topLevel := stringSliceFromMap(actionResp.Data, "top_level")
@@ -378,7 +378,7 @@ func runShareTransfer(ctx context.Context, req shareTransferRequest, requireAPIK
 	snapshotID := recordPendingShareTransferTopLevel(taskIndex, savePath, shareCode, receiveCode, pipelineJob.ID, topLevel)
 	autoOrganize := st.AutoOrganize && snapshotID != 0
 	if st.AutoOrganize && !autoOrganize {
-		store.LogSystem("error", "organizer", "分享转存快照记录失败，已跳过自动整理以避免处理其他资源")
+		store.LogSystem("error", "organizer", fmt.Sprintf("分享转存快照记录失败，已跳过自动整理以防误处理 | 分享码=%s | 保存目录=%s", shareCode, savePath))
 	}
 	if err := markMediaPipelineTransferred(pipelineJob.ID, snapshotID, st.AutoOrganize, st.AutoGenerateStrm); err != nil {
 		return shareTransferResult{}, err
@@ -402,7 +402,7 @@ func runShareTransfer(ctx context.Context, req shareTransferRequest, requireAPIK
 func enqueuePostShareTransferFlow(job postShareTransferJob) {
 	position := shareTransferPostQueue.Enqueue(job)
 	if position > 1 && store != nil {
-		store.LogSystem("info", "organizer", fmt.Sprintf("分享转存后置任务已排队 | 识别整理任务=%d | 队列位置=%d", job.TaskIndex, position))
+		store.LogSystem("info", "organizer", fmt.Sprintf("分享转存后置任务已进入等待队列 | 整理任务=%s | 队列位置=第 %d 位", formatLogTaskLabel(job.TaskIndex, job.Task.Name), position))
 	}
 }
 
@@ -412,16 +412,16 @@ func formatShareTransferCompletionMessage(result shareTransferResult, requestedF
 		status = "已存在"
 	}
 	return fmt.Sprintf(
-		"分享转存%s | 分享码=%s | 保存目录=%s | 请求接收=%d | 实际接收=%d | 识别整理任务=%d | STRM任务=%v | 自动整理=%t | 自动STRM=%t",
+		"分享转存%s | 分享码=%s | 保存目录=%s | 请求接收=%d | 实际接收=%d | 识别整理任务=%d | STRM任务=%s | 自动整理=%s | 自动STRM=%s",
 		status,
 		result.ShareCode,
 		result.SavePath,
 		requestedFiles,
 		len(result.ReceivedFileIDs),
 		result.OrganizerTask,
-		result.StrmTasks,
-		autoOrganize,
-		autoGenerateStrm,
+		formatLogTaskIndexes(result.StrmTasks),
+		formatLogAutoCN(autoOrganize),
+		formatLogAutoCN(autoGenerateStrm),
 	)
 }
 
@@ -467,7 +467,7 @@ func recordPendingShareTransferTopLevel(taskIndex int, savePath, shareCode, rece
 	}
 	payload, err := json.Marshal(topLevel)
 	if err != nil {
-		store.LogSystem("warn", "organizer", fmt.Sprintf("分享转存结构记录失败: %v", err))
+		store.LogSystem("warn", "organizer", fmt.Sprintf("序列化分享转存目录快照失败 | 分享码=%s | 保存目录=%s | 错误=%v", shareCode, savePath, err))
 		return 0
 	}
 	snapshot := &database.ShareTransferSnapshot{
@@ -480,7 +480,7 @@ func recordPendingShareTransferTopLevel(taskIndex int, savePath, shareCode, rece
 		Status:        "pending",
 	}
 	if err := store.CreateShareTransferSnapshot(snapshot); err != nil {
-		store.LogSystem("warn", "organizer", fmt.Sprintf("分享转存结构记录失败: %v", err))
+		store.LogSystem("warn", "organizer", fmt.Sprintf("保存分享转存目录快照失败 | 分享码=%s | 保存目录=%s | 错误=%v", shareCode, savePath, err))
 		return 0
 	}
 	return snapshot.ID
@@ -497,7 +497,7 @@ func runQueuedOrganizerTask(ctx context.Context, taskIndex int, hint *organizer.
 			return result, err
 		}
 		if !loggedWait {
-			store.LogSystem("info", "organizer", fmt.Sprintf("分享转存后置整理任务 #%d 等待已有识别整理任务完成", taskIndex))
+			store.LogSystem("info", "organizer", fmt.Sprintf("分享转存后置整理排队等待 | 任务=#%d | 原因=已有识别整理任务正在运行", taskIndex))
 			loggedWait = true
 		}
 		if err := sleepOrDone(ctx, 5*time.Second); err != nil {
@@ -518,7 +518,7 @@ func runQueuedStrmTaskForEntries(ctx context.Context, taskIndex int, entries []s
 			return err
 		}
 		if !loggedWait {
-			store.LogSystem("info", "strm", fmt.Sprintf("分享转存后置 STRM 任务 #%d 等待已有 STRM 任务完成", taskIndex))
+			store.LogSystem("info", "strm", fmt.Sprintf("分享转存后置增量 STRM 排队等待 | 任务=#%d | 本次文件=%d | 原因=已有 STRM 任务正在运行", taskIndex, len(entries)))
 			loggedWait = true
 		}
 		if err := sleepOrDone(ctx, 5*time.Second); err != nil {
@@ -535,7 +535,7 @@ func runQueuedStrmTask(ctx context.Context, taskIndex int) error {
 			return err
 		}
 		if !loggedWait {
-			store.LogSystem("info", "strm", fmt.Sprintf("分享转存后置 STRM 任务 #%d 等待已有 STRM 任务完成", taskIndex))
+			store.LogSystem("info", "strm", fmt.Sprintf("分享转存后置 STRM 排队等待 | 任务=#%d | 原因=已有 STRM 任务正在运行", taskIndex))
 			loggedWait = true
 		}
 		if err := sleepOrDone(ctx, 5*time.Second); err != nil {

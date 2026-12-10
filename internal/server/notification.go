@@ -50,14 +50,14 @@ func shouldNotifySystemLog(level, category, message string) bool {
 	}
 	msg := strings.TrimSpace(message)
 	// 排除配置保存
-	if category == "config" && msg == "配置已保存" {
+	if (category == "config" || category == "system") && strings.HasPrefix(msg, "配置已保存") {
 		return false
 	}
 	if category == "organizer" && strings.HasPrefix(msg, "下载完成，已触发本地整理") {
 		return false
 	}
 	// 排除服务启动
-	if category == "server" && strings.HasPrefix(msg, "管理服务器启动在") {
+	if (category == "server" || category == "system") && strings.HasPrefix(msg, "管理服务器启动") {
 		return false
 	}
 	// 排除许可证验证
@@ -274,7 +274,7 @@ func formatTaskCompletionNotification(level, category, message string, metadata 
 			return notification.Message{}, false
 		}
 		titleStatus := "完成"
-		if strings.Contains(status, "dry-run") {
+		if strings.Contains(status, "dry-run") || strings.Contains(status, "演练") {
 			titleStatus = "预演完成"
 		} else if level == "error" || strings.Contains(status, "失败") {
 			titleStatus = "有失败"
@@ -768,16 +768,24 @@ func formatPostShareFailureNotification(level, category, message string) (notifi
 	if level != "error" {
 		return notification.Message{}, false
 	}
+	extractErr := func(msg, prefix string) string {
+		if _, fields, ok := parseStructuredLogMessage(msg); ok {
+			if errText := strings.TrimSpace(fields["错误"]); errText != "" {
+				return errText
+			}
+		}
+		return strings.TrimSpace(strings.TrimPrefix(msg, prefix))
+	}
 	switch {
-	case category == "organizer" && strings.HasPrefix(message, "分享转存后识别整理失败:"):
+	case category == "organizer" && strings.HasPrefix(message, "分享转存后识别整理失败"):
 		return notification.Message{
 			Title:   "❌ 分享后整理失败",
-			Content: "⚠️ 错误：" + strings.TrimSpace(strings.TrimPrefix(message, "分享转存后识别整理失败:")),
+			Content: "⚠️ 错误：" + extractErr(message, "分享转存后识别整理失败:"),
 		}, true
-	case category == "strm" && strings.HasPrefix(message, "分享转存后 STRM 生成失败:"):
+	case category == "strm" && strings.HasPrefix(message, "分享转存后 STRM 生成失败"):
 		return notification.Message{
 			Title:   "❌ 分享后媒体链接失败",
-			Content: "⚠️ 错误：" + strings.TrimSpace(strings.TrimPrefix(message, "分享转存后 STRM 生成失败:")),
+			Content: "⚠️ 错误：" + extractErr(message, "分享转存后 STRM 生成失败:"),
 		}, true
 	default:
 		return notification.Message{}, false
@@ -845,9 +853,9 @@ func boolText(value string) string {
 
 func autoText(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "true":
+	case "true", "是", "自动":
 		return "自动"
-	case "false":
+	case "false", "否", "不自动":
 		return "不自动"
 	default:
 		return firstNonEmpty(value, "-")

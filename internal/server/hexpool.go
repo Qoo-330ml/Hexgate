@@ -78,7 +78,7 @@ func triggerHexPoolAutoPipeline(driverName, remoteDir, fileName string, item hex
 		return
 	}
 	if store != nil {
-		store.LogSystem("info", "hexpool", fmt.Sprintf("HexPool 秒传完成（%s），自动触发整理任务 #%d (%s)", fileName, idx+1, task.Name))
+		store.LogSystem("info", "hexpool", fmt.Sprintf("HexPool 秒传完成，已自动触发整理 | 文件=%s | 整理任务=%s | 目录=%s", fileName, formatLogTaskLabel(idx, task.Name), remoteDir))
 	}
 	go func() {
 		_ = orgService.RunTask(context.Background(), idx)

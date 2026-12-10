@@ -32,7 +32,7 @@ func (p *Plugin115) cleanGuestPoolBySpace(parent context.Context) {
 		err := p.cleanGuestAccountBySpace(ctx, guest, targetDir, guest.cleanupLow, guest.cleanupHigh)
 		cancel()
 		if err != nil && p.logger != nil {
-			p.logger.Warn("public guest space cleanup failed", zap.String("account", guest.name), zap.Error(err))
+			p.logger.Warn("清理公共访客 115 临时空间失败", zap.String("account", guest.name), zap.Error(err))
 		}
 	}
 }

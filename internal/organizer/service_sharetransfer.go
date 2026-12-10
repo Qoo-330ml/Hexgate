@@ -70,7 +70,7 @@ func (s *Service) applyShareTransferOriginalNameFilter(ctx context.Context, drv 
 	for _, pending := range pendingSnapshots {
 		topLevel, err := decodeStringList(pending.TopLevelJSON)
 		if err != nil || len(topLevel) == 0 {
-			s.log("warn", "分享转存结构解析失败，跳过差分: %v", err)
+			s.log("warn", "分享转存目录快照解析失败，跳过差分去重 | 快照=#%d | 错误=%v", pending.ID, err)
 			continue
 		}
 		files := extractShareTransferFiles(root, topLevel, mediaExts)
@@ -88,7 +88,7 @@ func (s *Service) applyShareTransferOriginalNameFilter(ctx context.Context, drv 
 	}
 	existingNames, err := s.store.ExistingShareTransferOriginalNames(names)
 	if err != nil {
-		s.log("warn", "读取分享转存原始名记录失败，跳过本次去重: %v", err)
+		s.log("warn", "读取历史分享转存原始名失败，跳过本次去重 | 错误=%v", err)
 		existingNames = map[string]bool{}
 	}
 
@@ -108,7 +108,7 @@ func (s *Service) applyShareTransferOriginalNameFilter(ctx context.Context, drv 
 	if task.DryRun {
 		pruned := pruneTreePaths(root, deletePaths)
 		if len(currentFiles) > 0 {
-			s.log("info", "[dry-run] 分享转存结构已解析: %d 个快照，%d 个媒体文件，计划去重跳过 %d 个（dry-run 不删除云盘文件），待整理 %d 个", len(pendingSnapshots), len(currentFiles), pruned, len(keepFiles))
+			s.log("info", "[演练] 分享转存目录已解析 | 快照=%d | 媒体文件=%d | 计划去重跳过=%d（演练不删云盘） | 待整理=%d", len(pendingSnapshots), len(currentFiles), pruned, len(keepFiles))
 		}
 		return &shareTransferRunContext{snapshotID: pendingSnapshots[0].ID, snapshotIDs: snapshotIDs, shareCode: pendingSnapshots[0].ShareCode, savePath: pendingSnapshots[0].SavePath, files: keepFiles, deleted: 0, pending: len(keepFiles)}, nil
 	}
@@ -127,7 +127,7 @@ func (s *Service) applyShareTransferOriginalNameFilter(ctx context.Context, drv 
 		pruneTreePaths(root, deletedPaths)
 	}
 	if len(currentFiles) > 0 {
-		s.log("info", "分享转存结构已解析: %d 个快照，%d 个媒体文件，已整理原始名命中删除 %d 个，待整理 %d 个", len(pendingSnapshots), len(currentFiles), deleted, len(keepFiles))
+		s.log("info", "分享转存目录已解析 | 快照=%d | 媒体文件=%d | 去重删除=%d | 待整理=%d", len(pendingSnapshots), len(currentFiles), deleted, len(keepFiles))
 	}
 	return &shareTransferRunContext{snapshotID: pendingSnapshots[0].ID, snapshotIDs: snapshotIDs, shareCode: pendingSnapshots[0].ShareCode, savePath: pendingSnapshots[0].SavePath, files: keepFiles, deleted: deleted, pending: len(keepFiles)}, nil
 }
@@ -242,7 +242,7 @@ func (s *Service) deleteShareTransferDuplicateFilesReturningPaths(ctx context.Co
 	for path := range deletePaths {
 		file, err := pathCache.resolveFile(ctx, path)
 		if err != nil {
-			s.log("error", "定位已整理重复文件失败 [%s]: %v", path, err)
+			s.log("error", "定位分享转存重复文件失败 | 路径=%s | 错误=%v", path, err)
 			continue
 		}
 		if file == nil || file.ID == "" {
@@ -255,14 +255,14 @@ func (s *Service) deleteShareTransferDuplicateFilesReturningPaths(ctx context.Co
 		return deleted
 	}
 	if err := drv.Delete(ctx, fileIDs...); err != nil {
-		s.log("error", "删除已整理重复文件失败: %v", err)
+		s.log("error", "批量删除分享转存重复文件失败 | 数量=%d | 错误=%v", len(fileIDs), err)
 		return deleted
 	}
 	for _, path := range paths {
 		pathCache.deletePath(path)
 		deleted[path] = true
 	}
-	s.log("info", "已删除分享转存重复文件: %d 个", len(fileIDs))
+	s.log("info", "已清理分享转存重复文件 | 数量=%d", len(fileIDs))
 	return deleted
 }
 
@@ -280,8 +280,8 @@ func (s *Service) recordShareTransferOriginalNames(shareCtx *shareTransferRunCon
 		})
 	}
 	if err := s.store.BatchRecordShareTransferOriginalNames(records); err != nil {
-		s.log("warn", "记录分享转存原始文件名失败: %v", err)
+		s.log("warn", "记录分享转存原始文件名失败 | 数量=%d | 错误=%v", len(records), err)
 		return
 	}
-	s.log("info", "已记录分享转存整理原始文件名: %d 个", len(records))
+	s.log("info", "已记录分享转存原始文件名 | 数量=%d", len(records))
 }

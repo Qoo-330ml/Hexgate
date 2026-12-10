@@ -182,7 +182,7 @@ func (t *IncrementalTracker) TryIncrementalSync(
 			case vfs.ChangeMoved, vfs.ChangeRenamed, vfs.ChangeRemoved:
 				if selfInScope || parentInScope {
 					if log != nil {
-						log("检测到目录级变更 (%s: %s)，回退全量同步以确保 STRM 与孤儿清理一致", ch.Kind, ch.Name)
+						log("检测到目录级变更（%s: %s），改用全量同步以确保 STRM 与孤儿清理一致", humanChangeKind(ch.Kind), ch.Name)
 					}
 					return nil, false, nil
 				}
@@ -324,4 +324,21 @@ func (t *IncrementalTracker) TryIncrementalSync(
 	commitState()
 	stats.Duration = time.Since(startTime).Round(time.Millisecond)
 	return stats, true, nil
+}
+
+func humanChangeKind(kind vfs.ChangeKind) string {
+	switch kind {
+	case vfs.ChangeAdded:
+		return "新增"
+	case vfs.ChangeRemoved:
+		return "删除"
+	case vfs.ChangeMoved:
+		return "移动"
+	case vfs.ChangeRenamed:
+		return "重命名"
+	case vfs.ChangeDirCreated:
+		return "新建目录"
+	default:
+		return string(kind)
+	}
 }

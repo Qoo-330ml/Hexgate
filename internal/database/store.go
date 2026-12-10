@@ -241,7 +241,7 @@ func (s *Store) LogSystem(level, category, message string, metadata ...any) {
 	}
 	if err := s.SystemLogs.Create(s.DB, level, category, message, meta); err != nil {
 		if s.logger != nil {
-			s.logger.Warnf("failed to write system log: %v", err)
+			s.logger.Warnf("写入系统日志失败: %v", err)
 		}
 	}
 	if s.systemLogHook != nil {
@@ -496,7 +496,7 @@ func (s *Store) LogApiRequest(eventType, category, method, reqURL, driverType, a
 	}
 	if err := s.ApiRequestLogs.Record(s.DB, eventType, category, method, reqURL, driverType, accountName, statusCode, duration, isSuccess, errMsg, clientIP, extra); err != nil {
 		if s.logger != nil {
-			s.logger.Warnf("failed to write api request log: %v", err)
+			s.logger.Warnf("写入接口请求日志失败: %v", err)
 		}
 	}
 }
@@ -577,33 +577,33 @@ func (s *Store) RunCleanup() error {
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 			if s.logger != nil {
-				s.logger.Warnf("failed to clean %s: %v", name, err)
+				s.logger.Warnf("清理过期数据失败 | 类别=%s | 错误=%v", name, err)
 			}
 			return
 		}
-		if s.logger != nil {
-			s.logger.Infof("cleaned %d %s", n, name)
+		if s.logger != nil && n > 0 {
+			s.logger.Infof("已清理过期数据 | 类别=%s | 数量=%d 条", name, n)
 		}
 	}
 
 	n, err := s.SystemLogs.DeleteOlderThan(s.DB, days30)
-	logOrCollect("system logs older than 30 days", n, err)
+	logOrCollect("30天前系统日志", n, err)
 	n, err = s.TransferLogs.DeleteOlderThan(s.DB, days90)
-	logOrCollect("transfer logs older than 90 days", n, err)
+	logOrCollect("90天前转存日志", n, err)
 	n, err = s.UploadRecords.DeleteOlderThan(s.DB, days90)
-	logOrCollect("upload records older than 90 days", n, err)
+	logOrCollect("90天前上传记录", n, err)
 	n, err = s.StrmTaskRecords.DeleteOlderThan(s.DB, days90)
-	logOrCollect("strm task records older than 90 days", n, err)
+	logOrCollect("90天前 STRM 记录", n, err)
 	n, err = s.ApiRequestLogs.DeleteOlderThan(s.DB, days30)
-	logOrCollect("api request logs older than 30 days", n, err)
+	logOrCollect("30天前接口请求日志", n, err)
 
 	for _, item := range []struct {
 		name string
 		sql  string
 	}{
-		{"resource_candidates", "DELETE FROM resource_candidates WHERE created_at < datetime('now', '-30 days')"},
-		{"subscription_activities", "DELETE FROM subscription_activities WHERE created_at < datetime('now', '-90 days')"},
-		{"hexpool_transfer_logs", "DELETE FROM hexpool_transfer_logs WHERE created_at < datetime('now', '-90 days')"},
+		{"30天前资源候选记录", "DELETE FROM resource_candidates WHERE created_at < datetime('now', '-30 days')"},
+		{"90天前订阅动态记录", "DELETE FROM subscription_activities WHERE created_at < datetime('now', '-90 days')"},
+		{"90天前 HexPool 转存记录", "DELETE FROM hexpool_transfer_logs WHERE created_at < datetime('now', '-90 days')"},
 	} {
 		res := s.DB.Exec(item.sql)
 		logOrCollect(item.name, res.RowsAffected, res.Error)

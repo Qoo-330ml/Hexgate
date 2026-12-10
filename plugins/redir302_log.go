@@ -18,7 +18,7 @@ func (r *Redir302) logPlaybackEvent(stage, source, clientIP, driverName, channel
 		return
 	}
 	category := "playback_route"
-	action := fmt.Sprintf("播放 (%s)", stage)
+	action := playbackStageAction(stage)
 	if strings.EqualFold(strings.TrimSpace(stage), "Emby prepare") {
 		category = "playback"
 		action = "播放预热"
@@ -45,11 +45,24 @@ func (r *Redir302) log115CookieIssue(role, accountName, message string, err erro
 	if !r.shouldLogPlaybackEvent(key, accountName, "", time.Now()) {
 		return
 	}
-	detail := message
 	if err != nil {
-		detail += ": " + err.Error()
+		r.store.LogSystem("warn", "115", fmt.Sprintf("%s 115 Cookie 异常 | 账号=%s | 问题=%s | 错误=%v", role, accountName, message, err))
+		return
 	}
-	r.store.LogSystem("warn", "115", fmt.Sprintf("%s Cookie [%s] %s", role, accountName, detail))
+	r.store.LogSystem("warn", "115", fmt.Sprintf("%s 115 Cookie 异常 | 账号=%s | 问题=%s", role, accountName, message))
+}
+
+func playbackStageAction(stage string) string {
+	switch strings.TrimSpace(stage) {
+	case "Emby direct":
+		return "直链播放 (Emby)"
+	case "Emby expired":
+		return "到期拦截 (Emby)"
+	case "STRM expired":
+		return "到期拦截 (STRM)"
+	default:
+		return fmt.Sprintf("播放 (%s)", stage)
+	}
 }
 
 func maskLogValue(value string) string {

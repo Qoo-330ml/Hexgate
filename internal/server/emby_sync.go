@@ -175,7 +175,7 @@ func strmOutputDirs(cfg *gcfg.Config) []string {
 func notifyEmbyStrmGenerated(cfg *gcfg.Config, outputDir string) {
 	embyPath := hexgatePathToEmby(cfg, outputDir)
 	if err := notifyEmbyMediaUpdated(cfg, embyPath, "Created"); err != nil {
-		store.LogSystem("warn", "emby", fmt.Sprintf("通知 Emby 刷新失败: %v", err))
+		store.LogSystem("warn", "emby", fmt.Sprintf("通知 Emby 刷新媒体库失败 | 路径=%s | 错误=%v", firstNonEmpty(embyPath, outputDir), err))
 	}
 }
 
@@ -186,7 +186,7 @@ func notifyEmbyPathRemoved(hexgatePath string) {
 	}
 	embyPath := hexgatePathToEmby(cfg, hexgatePath)
 	if err := notifyEmbyMediaUpdated(cfg, embyPath, "Deleted"); err != nil {
-		store.LogSystem("warn", "emby", fmt.Sprintf("通知 Emby 删除媒体失败: %v", err))
+		store.LogSystem("warn", "emby", fmt.Sprintf("通知 Emby 删除媒体失败 | 路径=%s | 错误=%v", firstNonEmpty(embyPath, hexgatePath), err))
 	}
 }
 
@@ -518,7 +518,7 @@ func prewarmNextEpisodeByEmbyAPI(parentCtx context.Context, cfg *gcfg.Config, it
 		prepErr := requestCaddyPreheat(ctx, cfg, source, userID)
 		recordPreheatResult(source, prepErr)
 		if prepErr == nil && store != nil {
-			store.LogSystem("info", "playback", fmt.Sprintf("播放 (Next prepare) | 来源=%s | item=%s", source, ep.ID))
+			store.LogSystem("info", "playback", fmt.Sprintf("播放预热 (下一集) | 来源=%s | 媒体ID=%s", source, ep.ID))
 		}
 		prewarmed++
 		if prewarmed >= 2 {
@@ -1846,7 +1846,7 @@ func handleEmbyDeletedPath(ctx context.Context, cfg *gcfg.Config, hexgatePath st
 				}
 				result.RemoteQueued = true
 				if store != nil {
-					store.LogSystem("info", "emby", fmt.Sprintf("Emby 删除已入延迟回收队列 | STRM=%s | 驱动=%s | 路径=%s | file_id=%s", hexgatePath, firstNonEmpty(driverName, "default"), remotePath, file.ID))
+					store.LogSystem("info", "emby", fmt.Sprintf("Emby 删除已进入延迟回收池 | STRM=%s | 驱动=%s | 路径=%s | 文件ID=%s", hexgatePath, firstNonEmpty(driverName, "默认"), remotePath, file.ID))
 				}
 				return result, nil
 			}
@@ -1856,7 +1856,11 @@ func handleEmbyDeletedPath(ctx context.Context, cfg *gcfg.Config, hexgatePath st
 			result.RemoteDeleted = true
 		}
 		if store != nil {
-			store.LogSystem("success", "emby", fmt.Sprintf("Emby 删除同步完成 | STRM=%s | 路径=%s | 删除远端=%t", hexgatePath, remotePath, result.RemoteDeleted))
+			remoteStatus := "仅删本地 STRM"
+			if result.RemoteDeleted {
+				remoteStatus = "已同步删除云端"
+			}
+			store.LogSystem("success", "emby", fmt.Sprintf("Emby 删除同步完成 | STRM=%s | 路径=%s | 结果=%s", hexgatePath, remotePath, remoteStatus))
 		}
 	}
 	return result, nil

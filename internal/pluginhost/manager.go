@@ -805,7 +805,7 @@ func (m *Manager) ensureBinaryStarted(ctx context.Context, id, binPath string) (
 		prev.client.CloseIdleConnections()
 	}
 
-	m.logf("网盘插件已启动 | id=%s version=%s socket=%s", proc.manifest.ID, proc.manifest.Version, sockPath)
+	m.logf("网盘插件已启动 | 插件=%s | 版本=%s | 套接字=%s", proc.manifest.ID, proc.manifest.Version, sockPath)
 	return proc, nil
 }
 

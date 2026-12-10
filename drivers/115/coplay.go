@@ -111,7 +111,7 @@ func (p *Plugin115) cleanExpiredCoPlayCopies(parentCtx context.Context) {
 		err := (coPlayDriver{entry: entry}).Delete(ctx, item.FileID)
 		cancel()
 		if err != nil {
-			p.logger.Warn("coplay copy cleanup failed", zap.String("path", item.Path), zap.String("file_id", item.FileID), zap.Error(err))
+			p.logger.Warn("清理同播临时副本失败，将于 1 小时后重试", zap.String("path", item.Path), zap.String("file_id", item.FileID), zap.Error(err))
 			p.scheduleCoPlayCopyCleanup(entry, item.FileID, item.Path, time.Hour)
 			continue
 		}

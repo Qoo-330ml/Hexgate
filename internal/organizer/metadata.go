@@ -150,10 +150,10 @@ func (s *Service) scrapeLocalMetadata(ctx context.Context, tmdb *TMDBClient, tas
 		return
 	}
 	if err := scrapeMetadata(ctx, tmdb, task.Metadata, match, videoPath, parsed); err != nil {
-		s.log("warn", "元数据刮削未完全成功 [%s]: %v", videoPath, err)
+		s.log("warn", "元数据刮削未完全成功 | 文件=%s | 错误=%v", videoPath, err)
 		return
 	}
-	s.log("info", "元数据刮削完成: %s", videoPath)
+	s.log("info", "元数据刮削完成 | 文件=%s", videoPath)
 }
 
 func scrapeMetadata(ctx context.Context, tmdb *TMDBClient, cfg gcfg.LocalMetadataConfig, match *TMDBMatch, videoPath string, parsed ParsedName) error {

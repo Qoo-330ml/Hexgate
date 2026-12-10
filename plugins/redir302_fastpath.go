@@ -120,7 +120,7 @@ func (r *Redir302) spawnBackgroundRefresh(groupKey string, fetch func(context.Co
 	go func() {
 		defer func() {
 			if rec := recover(); rec != nil && r.logger != nil {
-				r.logger.Error("background CDN refresh panicked", zap.Any("panic", rec))
+				r.logger.Error("后台异步刷新直链缓存发生异常", zap.Any("panic", rec))
 			}
 		}()
 		ch := r.downloadGroup.DoChan(groupKey, func() (any, error) {

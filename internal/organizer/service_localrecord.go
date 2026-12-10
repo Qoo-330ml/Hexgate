@@ -36,7 +36,7 @@ func (s *Service) ReorganizeRecord(ctx context.Context, id uint, req ManualReorg
 	}
 	tmdb := NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
 	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
-		s.log("warn", "TMDB 代理配置无效，已忽略: %v", err)
+		s.log("warn", "TMDB 代理配置无效，已忽略 | 代理=%s | 错误=%v", cfg.System.Proxy, err)
 	}
 	match, err := tmdb.GetByID(ctx, req.MediaType, req.TMDBID)
 	if err != nil {
@@ -131,7 +131,7 @@ func (s *Service) ReorganizeRecord(ctx context.Context, id uint, req ManualReorg
 	}
 	if file.PickCode != "" && s.store.PathPickCodes != nil {
 		if err := s.store.SetPathPickCode(finalPath, file.PickCode); err != nil {
-			s.log("warn", "更新手动整理文件身份路径失败 [%s]: %v", finalPath, err)
+			s.log("warn", "更新手动整理文件 PickCode 缓存失败 | 路径=%s | 错误=%v", finalPath, err)
 		}
 	}
 	s.recordOrganizerFailure("manual_reorganize", record.OriginalName, record.OriginalPath, "手动重新整理")
@@ -207,7 +207,7 @@ func (s *Service) reorganizeLocalRecord(ctx context.Context, tmdb *TMDBClient, r
 	}
 	s.recordOrganizerFailure("manual_reorganize", record.OriginalName, record.OriginalPath, "手动重新整理")
 	s.recordManualCorrection(record, parsed, match)
-	s.log("info", "本地整理记录 #%d 已手动重新整理: %s -> %s", record.ID, currentPath, destPath)
+	s.log("info", "本地整理记录已手动重新整理 | 记录=#%d | 原路径=%s | 新路径=%s", record.ID, currentPath, destPath)
 	s.scrapeLocalMetadata(ctx, tmdb, task, match, destPath, parsed)
 	return s.store.GetOrganizerRecord(record.ID)
 }

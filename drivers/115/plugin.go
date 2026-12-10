@@ -615,7 +615,7 @@ func (p *Plugin115) ResolvePoolStream(ctx context.Context, req vfsplugin.StreamR
 				}, nil
 			}
 			if itErr != nil {
-				log.Printf("[115-pool] instant transfer failed (source=%s main=%s), falling back to main pool: %v", adapterSource, selected.name, itErr)
+				log.Printf("[115-pool] 访客秒传至主池失败，改用主账号直链 | 来源=%s | 主账号=%s | 错误=%v", adapterSource, selected.name, itErr)
 			}
 		}
 	}

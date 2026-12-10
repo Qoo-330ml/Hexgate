@@ -698,14 +698,14 @@ func (b *serverDeliveryBackend) UploadStagedDir(ctx context.Context, req subscri
 		}
 		pipeJob, pErr := buildMediaPipelineJob(pipeReq, taskIndex, strmTasks, autoOrganize, autoSTRM)
 		if pErr != nil {
-			store.LogSystem("warn", "subscription", fmt.Sprintf("PT 暂存上传后构建整理流水线任务失败(%s): %v", remoteDir, pErr))
+			store.LogSystem("warn", "subscription", fmt.Sprintf("PT 暂存上传后构建整理流水线失败 | 目录=%s | 错误=%v", remoteDir, pErr))
 		} else if cErr := store.CreateMediaPipelineJob(pipeJob); cErr != nil {
-			store.LogSystem("warn", "subscription", fmt.Sprintf("PT 暂存上传后持久化整理流水线任务失败(%s): %v", remoteDir, cErr))
+			store.LogSystem("warn", "subscription", fmt.Sprintf("PT 暂存上传后保存整理流水线失败 | 目录=%s | 错误=%v", remoteDir, cErr))
 		} else {
 			outcome.PipelineJobID = pipeJob.ID
 			snapID := recordPendingShareTransferTopLevel(taskIndex, remoteDir, "pt-upload", "", pipeJob.ID, topLevel)
 			if mErr := markMediaPipelineTransferred(pipeJob.ID, snapID, autoOrganize, autoSTRM); mErr != nil {
-				store.LogSystem("warn", "subscription", fmt.Sprintf("PT 暂存上传后标记流水线已就绪失败(job=%d): %v", pipeJob.ID, mErr))
+				store.LogSystem("warn", "subscription", fmt.Sprintf("PT 暂存上传后更新流水线就绪状态失败 | 流水线=#%d | 错误=%v", pipeJob.ID, mErr))
 			} else if (autoOrganize && snapID > 0) || autoSTRM {
 				enqueuePostShareTransferFlow(postShareTransferJob{
 					PipelineJobID:    pipeJob.ID,
@@ -810,7 +810,7 @@ func (b *serverDeliveryBackend) EnqueueUpgradeDeletion(ctx context.Context, req 
 	if err != nil {
 		return 0, err
 	}
-	store.LogSystem("info", "subscription", fmt.Sprintf("无痛洗版旧文件已进入延迟回收站 #%d：%s（%s）", item.ID, remotePath, req.Reason))
+	store.LogSystem("info", "subscription", fmt.Sprintf("洗版旧文件已移入延迟回收站 | 记录=#%d | 路径=%s | 原因=%s", item.ID, remotePath, firstNonEmpty(strings.TrimSpace(req.Reason), "画质洗版")))
 	return item.ID, nil
 }
 
@@ -943,31 +943,31 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 				}
 				if orgRep, oErr := svc.PollOrganizingWanted(ctx); oErr == nil && orgRep != nil && (orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 || orgRep.Reverted > 0) {
 					if orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 {
-						store.LogSystem("success", "subscription", fmt.Sprintf("订阅入库验证完成：新入库 %d 单元，无痛洗版回收旧文件 %d 个（已入延迟回收站）",
+						store.LogSystem("success", "subscription", fmt.Sprintf("订阅入库验证完成 | 新入库=%d 单元 | 洗版回收=%d 个旧文件（已入延迟回收站）",
 							orgRep.Fulfilled, orgRep.UpgradesRecycled))
 					}
 					if orgRep.Reverted > 0 {
-						store.LogSystem("warn", "subscription", fmt.Sprintf("订阅整理回退 %d 单元（洗版失败已无损保留原版本）", orgRep.Reverted))
+						store.LogSystem("warn", "subscription", fmt.Sprintf("订阅整理已安全回退 | 数量=%d 单元 | 说明=洗版失败，已无损保留原版本", orgRep.Reverted))
 					}
 				}
 				if ptRep, ptErr := svc.PollPTAttempts(ctx); ptErr == nil && ptRep != nil && (ptRep.StagedUploaded > 0 || ptRep.TrialPromoted > 0 || ptRep.LandingBraked > 0) {
 					if ptRep.LandingBraked > 0 {
-						store.LogSystem("error", "subscription", fmt.Sprintf("PT 下载落点刹车触发（%d 处挂载不可见），已暂停自动换源以保护流量", ptRep.LandingBraked))
+						store.LogSystem("error", "subscription", fmt.Sprintf("PT 下载落点刹车已触发 | 异常挂载=%d 处 | 处理=已暂停自动换源以保护流量", ptRep.LandingBraked))
 					} else {
-						store.LogSystem("info", "subscription", fmt.Sprintf("PT 队列巡检：入云 %d、试用晋升 %d、保种清理 %d",
+						store.LogSystem("info", "subscription", fmt.Sprintf("PT 队列巡检完成 | 入云=%d | 试用晋升=%d | 保种清理=%d",
 							ptRep.StagedUploaded, ptRep.TrialPromoted, ptRep.SeedCleaned))
 					}
 				}
 				if now.Sub(lastFeedPoll) >= feedEvery {
 					lastFeedPoll = now
 					if sum, fErr := svc.PollAllSourceFeeds(ctx); fErr == nil && sum != nil && sum.Dispatched > 0 {
-						store.LogSystem("info", "subscription", fmt.Sprintf("被动 Feed 拉取入池 %d 条，自动命中投递 %d 单元", sum.Upserted, sum.Dispatched))
+						store.LogSystem("info", "subscription", fmt.Sprintf("订阅被动源巡检命中 | 拉取入池=%d 条 | 自动投递=%d 单元", sum.Upserted, sum.Dispatched))
 					}
 				}
 				if now.Sub(lastShareWatch) >= shareEvery {
 					lastShareWatch = now
 					if rep, sErr := svc.RunPinnedShareWatch(ctx, 0); sErr == nil && rep != nil && rep.TransferredUnits > 0 {
-						store.LogSystem("info", "subscription", fmt.Sprintf("固定分享增量追更完成，秒存 %d 单元（自动换链 %d 条）", rep.TransferredUnits, rep.RelinkedShares))
+						store.LogSystem("info", "subscription", fmt.Sprintf("固定分享增量追更完成 | 秒存=%d 单元 | 自动换链=%d 条", rep.TransferredUnits, rep.RelinkedShares))
 					}
 				}
 				if now.Sub(lastActiveTick) >= searchEvery {
@@ -978,7 +978,7 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 							total += r.DispatchedUnits
 						}
 						if total > 0 {
-							store.LogSystem("info", "subscription", fmt.Sprintf("主动补漏搜索 %d 部作品，成功投递 %d 单元", len(reps), total))
+							store.LogSystem("info", "subscription", fmt.Sprintf("订阅主动补漏搜索完成 | 检索作品=%d 部 | 成功投递=%d 单元", len(reps), total))
 						}
 					}
 				}

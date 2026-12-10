@@ -97,7 +97,7 @@ func (s *Service) RunManualTaskWithDriverResult(ctx context.Context, index int, 
 	}
 	tmdb := NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
 	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
-		s.log("warn", "TMDB 代理配置无效，已忽略: %v", err)
+		s.log("warn", "TMDB 代理配置无效，已忽略 | 代理=%s | 错误=%v", cfg.System.Proxy, err)
 	}
 	mediaExts := cfg.Strm.MediaExtMap()
 	pathCache := newOrganizerPathCache(drv)
@@ -129,12 +129,12 @@ func (s *Service) RunManualTaskWithDriverResult(ctx context.Context, index int, 
 			IsDirFlag: boolToInt(file.IsDir),
 		})
 	}
-	s.log("info", "开始手动识别整理任务 #%d (%s): 已选择 %d 个项目", index, task.Name, len(files))
+	s.log("info", "开始手动识别整理任务 | 任务=#%d (%s) | 选择项目=%d", index, task.Name, len(files))
 	plan, stats := s.planFromTree(ctx, tmdb, index, task, mediaExts, root, task.MovieDestPath, task.TVDestPath, cfg.Movie, cfg.TV, nil)
 	plannedRenames, plannedMoves := plan.ActionCounts()
 	if task.DryRun {
 		elapsed := time.Since(startTime).Round(time.Millisecond)
-		s.log("success", "手动识别整理任务 #%d (%s) dry-run 完成 | 共处理=%d | 计划动作=%d | 计划重命名=%d | 计划移动=%d | 未处理=%d | 跳过=%d | 失败=%d | 耗时=%s", index, task.Name, stats.processed, len(plan.Actions), plannedRenames, plannedMoves, stats.unprocessed(), stats.skipped, stats.failed, elapsed)
+		s.log("success", "手动识别整理任务 #%d (%s) 演练完成 | 共处理=%d | 计划动作=%d | 计划重命名=%d | 计划移动=%d | 未处理=%d | 跳过=%d | 失败=%d | 耗时=%s", index, task.Name, stats.processed, len(plan.Actions), plannedRenames, plannedMoves, stats.unprocessed(), stats.skipped, stats.failed, elapsed)
 		return RunResult{}, nil
 	}
 	strmEntries, err := s.executePlan(ctx, drv, plan, &stats, pathCache)

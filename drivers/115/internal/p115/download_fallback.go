@@ -301,7 +301,7 @@ func (d *Driver115) fetchDownloadInfo(ctx context.Context, pickCode, ua string, 
 		}
 		if err == nil {
 			if d.androidHealth.recordSuccess() {
-				log.Infof("115 Android 取链接口已恢复, 取消熔断")
+				log.Infof("115 安卓端取链接口已恢复，已解除熔断")
 			}
 			return info, nil
 		}
@@ -318,10 +318,10 @@ func (d *Driver115) fetchDownloadInfo(ctx context.Context, pickCode, ua string, 
 			return nil, fmt.Errorf("get download info by android api failed: %w", err)
 		case policyFallbackNoCount:
 			// cookie 类可疑错误：值得再试 Chrome，但不能当成 Android 接口故障计数。
-			log.Warnf("Android download API returned cookie-level error for pick_code=%s: %v, trying Chrome API", pickCode, err)
+			log.Warnf("115 安卓端取链返回 Cookie 级异常，切换网页端接口重试 | PickCode=%s | 错误=%v", pickCode, err)
 		default:
 			d.recordAndroidFailure()
-			log.Warnf("Android download API failed for pick_code=%s: %v, trying Chrome API", pickCode, err)
+			log.Warnf("115 安卓端取链失败，切换网页端接口重试 | PickCode=%s | 错误=%v", pickCode, err)
 		}
 	}
 
@@ -341,7 +341,7 @@ func (d *Driver115) fetchDownloadInfo(ctx context.Context, pickCode, ua string, 
 // recordAndroidFailure 累计一次 Android 取链失败，达到阈值时打印一次熔断日志。
 func (d *Driver115) recordAndroidFailure() {
 	if d.androidHealth.recordFailure(time.Now()) {
-		log.Warnf("115 Android 取链接口连续失败 %d 次, %s 内直接使用 Chrome 接口", androidFallbackFailureThreshold, androidFallbackCooldown)
+		log.Warnf("115 安卓端取链接口连续失败 %d 次，%s 内将直接使用网页端接口", androidFallbackFailureThreshold, androidFallbackCooldown)
 	}
 }
 

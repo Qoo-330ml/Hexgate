@@ -222,7 +222,7 @@ func triggerEmbyShadowSync(c *gin.Context) {
 
 func runEmbyShadowSync(reason string, full bool) {
 	if !embyShadowMu.TryLock() {
-		store.LogSystem("info", "emby", "Emby 影子库同步已在运行")
+		store.LogSystem("info", "emby", fmt.Sprintf("跳过 Emby 影子库同步 | 触发=%s | 原因=已有同步任务正在运行", firstNonEmpty(reason, "未知")))
 		return
 	}
 	defer embyShadowMu.Unlock()
@@ -230,7 +230,11 @@ func runEmbyShadowSync(reason string, full bool) {
 	defer cancel()
 	result, err := syncEmbyShadow(ctx, full)
 	if err != nil {
-		store.LogSystem("warn", "emby", fmt.Sprintf("Emby 影子库同步失败: %v", err))
+		mode := "增量"
+		if full {
+			mode = "全量"
+		}
+		store.LogSystem("warn", "emby", fmt.Sprintf("Emby 影子库同步失败 | 模式=%s | 触发=%s | 错误=%v", mode, firstNonEmpty(reason, "未知"), err))
 		return
 	}
 	mode := "增量"

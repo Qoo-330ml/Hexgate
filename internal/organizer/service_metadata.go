@@ -86,7 +86,7 @@ func (s *Service) resolveMediaMatch(ctx context.Context, tmdb *TMDBClient, media
 				if corr.CorrectedTMDBID > 0 {
 					if match, err := tmdb.GetByID(ctx, mediaType, corr.CorrectedTMDBID); err == nil {
 						match.Confidence = ConfidenceCorrection
-						s.log("info", "命中人工纠错记忆: %s (%d) -> TMDB %d (%s)", title, year, match.ID, match.Title)
+						s.log("info", "命中人工纠错记忆 | 标题=%s (%d) | 匹配=TMDB %d (%s)", title, year, match.ID, match.Title)
 						return match, nil
 					}
 				}
@@ -98,7 +98,11 @@ func (s *Service) resolveMediaMatch(ctx context.Context, tmdb *TMDBClient, media
 			match, err := tmdb.GetByID(ctx, dbHint.MediaType, dbHint.TMDBID)
 			if err == nil {
 				match.Confidence = ConfidenceHistory
-				s.log("info", "从下载历史匹配到 TMDB ID hint (tmdb_id=%d, type=%s)，文件: %s", dbHint.TMDBID, dbHint.MediaType, fileName)
+				mediaTypeLabel := "电影"
+				if strings.EqualFold(dbHint.MediaType, "tv") {
+					mediaTypeLabel = "剧集"
+				}
+				s.log("info", "命中下载历史 TMDB 标识 | 文件=%s | 类型=%s | TMDB=%d", fileName, mediaTypeLabel, dbHint.TMDBID)
 				return match, nil
 			}
 		}
@@ -152,7 +156,7 @@ func (s *Service) resolveWithDoubanFallback(ctx context.Context, tmdb *TMDBClien
 		}
 		if searchErr == nil && m != nil {
 			m.Confidence = ConfidenceDoubanFallback
-			s.log("info", "豆瓣辅源消歧成功: %s -> %s (%d) -> TMDB %d", title, candidate, searchYear, m.ID)
+			s.log("info", "豆瓣辅助消歧成功 | 原标题=%s | 候选题名=%s (%d) | 匹配=TMDB %d", title, candidate, searchYear, m.ID)
 			return m
 		}
 	}

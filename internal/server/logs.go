@@ -509,3 +509,79 @@ func clearLogs(c *gin.Context) {
 	store.LogSystem("info", "system", "系统日志已清空")
 	c.JSON(http.StatusOK, gin.H{"message": "日志已清空"})
 }
+
+func formatLogTaskLabel(index int, name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Sprintf("#%d", index)
+	}
+	return fmt.Sprintf("#%d (%s)", index, name)
+}
+
+func formatLogBoolCN(v bool) string {
+	if v {
+		return "是"
+	}
+	return "否"
+}
+
+func formatLogAutoCN(v bool) string {
+	if v {
+		return "自动"
+	}
+	return "不自动"
+}
+
+func formatLogTaskIndexes(indexes []int) string {
+	if len(indexes) == 0 {
+		return "无"
+	}
+	parts := make([]string, 0, len(indexes))
+	for _, idx := range indexes {
+		parts = append(parts, fmt.Sprintf("#%d", idx))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatStrmModeLabel(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "overwrite":
+		return "覆盖已有"
+	case "skip", "":
+		return "跳过已有"
+	default:
+		return mode
+	}
+}
+
+func formatStrmFormatLabel(format string) string {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "pickcode":
+		return "PickCode 链接"
+	case "path", "":
+		return "路径链接"
+	default:
+		return format
+	}
+}
+
+func formatLogBytes(bytes int64) string {
+	const (
+		kb = 1024
+		mb = 1024 * kb
+		gb = 1024 * mb
+		tb = 1024 * gb
+	)
+	switch {
+	case bytes >= tb:
+		return fmt.Sprintf("%.2f TB", float64(bytes)/float64(tb))
+	case bytes >= gb:
+		return fmt.Sprintf("%.2f GB", float64(bytes)/float64(gb))
+	case bytes >= mb:
+		return fmt.Sprintf("%.1f MB", float64(bytes)/float64(mb))
+	case bytes >= kb:
+		return fmt.Sprintf("%.1f KB", float64(bytes)/float64(kb))
+	default:
+		return fmt.Sprintf("%d B", bytes)
+	}
+}

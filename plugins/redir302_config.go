@@ -72,7 +72,7 @@ func (r *Redir302) loadConfigFromFile(force bool) (*gcfg.Config, error) {
 	r.applyConfigValues(cfg)
 	r.rebuildDriversFromConfig(cfg)
 	if purged := r.purgeCachesForConfigCookieChanges(cfg, previousDrivers, previousPoolCfg); purged > 0 && r.logger != nil {
-		r.logger.Info("purged stale download caches after config reload", zap.Int("entries", purged))
+		r.logger.Info("配置重载后已清理失效直链缓存", zap.Int("entries", purged))
 	}
 	r.configMu.Unlock()
 
@@ -234,7 +234,7 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 		})
 		if err != nil {
 			if r.logger != nil {
-				r.logger.Warn("init custom storage driver failed", zap.String("name", inst.Name), zap.String("type", inst.Type), zap.Error(err))
+				r.logger.Warn("初始化自定义网盘存储驱动失败", zap.String("name", inst.Name), zap.String("type", inst.Type), zap.Error(err))
 			}
 			continue
 		}
@@ -249,7 +249,7 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 			priority:        inst.HostPolicy.Priority,
 		})
 		if r.logger != nil {
-			r.logger.Info("custom cloud storage loaded", zap.String("name", inst.Name), zap.String("type", inst.Type))
+			r.logger.Info("已加载自定义网盘存储驱动", zap.String("name", inst.Name), zap.String("type", inst.Type))
 		}
 	}
 
@@ -656,7 +656,7 @@ func (r *Redir302) disableRuntimeCookie(entry *driverEntry, reason string, cause
 	}
 	if !is115SecurityBlockFailure(cause) {
 		if r.logger != nil {
-			r.logger.Warn("115 cookie disable skipped for non-security-block failure", zap.String("driver", entry.name), zap.String("reason", reason), zap.Error(cause))
+			r.logger.Warn("非风控或安全封禁错误，跳过自动禁用 115 Cookie", zap.String("driver", entry.name), zap.String("reason", reason), zap.Error(cause))
 		}
 		return
 	}
@@ -730,7 +730,7 @@ func (r *Redir302) disableInstanceRefs(refs []string, configName, cookie, reason
 		})
 		if err != nil {
 			if r.logger != nil {
-				r.logger.Warn("failed to save config while disabling plugin instance", zap.Error(err))
+				r.logger.Warn("禁用插件实例时保存配置文件失败", zap.Error(err))
 			}
 		} else if changed {
 			if stat, err := os.Stat(r.ConfigFile); err == nil {
@@ -804,10 +804,10 @@ func (r *Redir302) disableInstanceRefs(refs []string, configName, cookie, reason
 		}
 		label := firstNonEmptyString(configName, strings.Join(refs, ","))
 		if r.logger != nil {
-			r.logger.Warn("115 account disabled", zap.String("account", label), zap.String("reason", detail))
+			r.logger.Warn("115 账号已自动禁用", zap.String("account", label), zap.String("reason", detail))
 		}
 		if r.store != nil {
-			r.store.LogSystem("warn", "115", fmt.Sprintf("管理员 Cookie [%s] 已自动禁用: %s", firstNonEmptyString(label, "未命名"), detail))
+			r.store.LogSystem("warn", "115", fmt.Sprintf("管理员 115 Cookie 已自动禁用 | 账号=%s | 原因=%s", firstNonEmptyString(label, "未命名"), detail))
 		}
 	}
 }
@@ -847,7 +847,7 @@ func (r *Redir302) removeRuntimeCookieLocked(name, cookie string) bool {
 	r.clearStickyMap()
 	for _, accountName := range removedAccounts {
 		if purged := r.purgeDownloadCachesForAccount(accountName); purged > 0 && r.logger != nil {
-			r.logger.Info("purged download caches for removed account",
+			r.logger.Info("已清理移除账号关联的直链缓存",
 				zap.String("account", accountName),
 				zap.Int("entries", purged))
 		}
@@ -1002,7 +1002,7 @@ func (r *Redir302) handleCacheLoad(w http.ResponseWriter, req *http.Request) err
 		}
 		if len(dbEntries) > 0 {
 			if err := r.store.BatchLoadPathPickCodes(dbEntries); err != nil {
-				r.logger.Warn("failed to persist pick_code cache to DB", zap.Error(err))
+				r.logger.Warn("持久化 PickCode 缓存到数据库失败", zap.Error(err))
 			}
 		}
 	}
@@ -1102,13 +1102,13 @@ func (r *Redir302) loadCachesFromDB() {
 
 	cache, err := r.store.LoadPathPickCodeCache()
 	if err != nil {
-		r.logger.Warn("failed to load pick_code cache from DB", zap.Error(err))
+		r.logger.Warn("从数据库加载 PickCode 缓存失败", zap.Error(err))
 	} else {
 		count := 0
 		for path, pc := range cache {
 			r.pathPickCodeCache.Store(path, pc)
 			count++
 		}
-		r.logger.Info("restored pick_code cache from DB", zap.Int("count", count))
+		r.logger.Info("已从数据库恢复 PickCode 缓存", zap.Int("count", count))
 	}
 }

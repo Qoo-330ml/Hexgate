@@ -68,26 +68,26 @@ func (r *Redir302) fetchEmbyAdminUserID() {
 	queryURL := fmt.Sprintf("%s/emby/Users?api_key=%s", embyURL, embyAPIKey)
 	req, err := http.NewRequestWithContext(ctx, "GET", queryURL, nil)
 	if err != nil {
-		r.logger.Error("fetch emby users request error", zap.Error(err))
+		r.logger.Error("构造获取 Emby 用户列表请求失败", zap.Error(err))
 		return
 	}
 	req.Header.Set("X-Emby-Token", embyAPIKey)
 
 	resp, err := embyAPIHTTPClient.Do(req)
 	if err != nil {
-		r.logger.Error("fetch emby users failed", zap.Error(err))
+		r.logger.Error("获取 Emby 用户列表失败", zap.Error(err))
 		return
 	}
 	defer resp.Body.Close()
 
 	body, err := readLimitedBody(resp.Body, maxEmbyAPIResponseBytes)
 	if err != nil {
-		r.logger.Error("fetch emby users response too large", zap.Error(err))
+		r.logger.Error("读取 Emby 用户列表响应超出大小上限", zap.Error(err))
 		return
 	}
 
 	if resp.StatusCode != 200 {
-		r.logger.Error("fetch emby users returned non-200",
+		r.logger.Error("获取 Emby 用户列表返回异常状态码",
 			zap.Int("status", resp.StatusCode),
 			zap.String("body", string(body[:min(len(body), 200)])))
 		return
@@ -101,14 +101,14 @@ func (r *Redir302) fetchEmbyAdminUserID() {
 		} `json:"Policy"`
 	}
 	if err := json.Unmarshal(body, &users); err != nil {
-		r.logger.Error("parse emby users response failed", zap.Error(err))
+		r.logger.Error("解析 Emby 用户列表响应失败", zap.Error(err))
 		return
 	}
 
 	for _, u := range users {
 		if u.Policy.IsAdministrator {
 			r.setEmbyUserID(u.ID)
-			r.logger.Info("auto-fetched emby admin user id",
+			r.logger.Info("已自动获取 Emby 管理员用户 ID",
 				zap.String("user_id", u.ID),
 				zap.String("user_name", u.Name))
 			return
@@ -117,18 +117,18 @@ func (r *Redir302) fetchEmbyAdminUserID() {
 
 	if len(users) > 0 {
 		r.setEmbyUserID(users[0].ID)
-		r.logger.Info("no admin user found, using first user",
+		r.logger.Info("未找到 Emby 管理员账号，默认使用首个用户",
 			zap.String("user_id", users[0].ID),
 			zap.String("user_name", users[0].Name))
 	} else {
-		r.logger.Error("no emby users found")
+		r.logger.Error("Emby 返回的用户列表为空")
 	}
 }
 
 func (r *Redir302) proxyEmbyOrNext(w http.ResponseWriter, req *http.Request, next caddyhttp.Handler) error {
 	if r.ConfigFile != "" {
 		if _, err := r.loadConfigFromFile(false); err != nil {
-			r.logger.Error("failed to refresh config file", zap.String("file", r.ConfigFile), zap.Error(err))
+			r.logger.Error("热刷新 302 配置文件失败", zap.String("file", r.ConfigFile), zap.Error(err))
 		}
 	}
 	if r.getEmbyURL() == "" {
@@ -171,7 +171,7 @@ func (r *Redir302) proxyEmby(w http.ResponseWriter, req *http.Request) error {
 	var proxyErr error
 	proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, err error) {
 		proxyErr = err
-		r.logger.Error("emby proxy request failed", zap.Error(err))
+		r.logger.Error("转发请求到 Emby 失败", zap.Error(err))
 		http.Error(w, "Emby proxy error", http.StatusBadGateway)
 	}
 	proxy.ServeHTTP(w, req)
@@ -232,7 +232,7 @@ func (r *Redir302) forwardPlaybackProgressAsync(w http.ResponseWriter, req *http
 			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 			return true
 		}
-		r.logger.Warn("read playback progress body failed", zap.Error(err))
+		r.logger.Warn("读取播放进度上报请求体失败", zap.Error(err))
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return true
 	}
@@ -258,14 +258,14 @@ func (r *Redir302) forwardPlaybackProgressAsync(w http.ResponseWriter, req *http
 func (r *Redir302) forwardEmbyRequest(method, requestURI string, header http.Header, body []byte) {
 	upstreamURL, err := neturl.Parse(strings.TrimRight(r.getEmbyURL(), "/") + requestURI)
 	if err != nil {
-		r.logger.Warn("async Emby request URL parse failed", zap.String("uri", requestURI), zap.Error(err))
+		r.logger.Warn("解析异步 Emby 请求地址失败", zap.String("uri", requestURI), zap.Error(err))
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, upstreamURL.String(), bytes.NewReader(body))
 	if err != nil {
-		r.logger.Warn("async Emby request create failed", zap.Error(err))
+		r.logger.Warn("构造异步 Emby 请求失败", zap.Error(err))
 		return
 	}
 	req.Header = header
@@ -273,7 +273,7 @@ func (r *Redir302) forwardEmbyRequest(method, requestURI string, header http.Hea
 	req.Host = upstreamURL.Host
 	resp, err := embyAPIHTTPClient.Do(req)
 	if err != nil {
-		r.logger.Warn("async Emby request failed", zap.String("uri", requestURI), zap.Error(err))
+		r.logger.Warn("发送异步 Emby 请求失败", zap.String("uri", requestURI), zap.Error(err))
 		return
 	}
 	defer resp.Body.Close()

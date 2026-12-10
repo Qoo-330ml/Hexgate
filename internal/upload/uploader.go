@@ -920,7 +920,7 @@ func (u *Uploader) skipFileFromUploadManifest(ctx context.Context, drv UploadDri
 		progress.Skipped++
 	}
 	u.mu.Unlock()
-	u.logger.Infof("[%s] 跳过(本地上传缓存): %s", task.Name, lf.RelPath)
+	u.logger.Infof("[%s] 跳过（命中本地上传缓存）: %s", task.Name, lf.RelPath)
 	u.generateStrmIfNeeded(ctx, drv, task, lf.RelPath, "", filepath.Base(lf.RelPath), pickCode)
 }
 
@@ -1026,7 +1026,7 @@ func (u *Uploader) pendingFilesAfterUploadHistory(ctx context.Context, drv Uploa
 			progress.Skipped++
 		}
 		u.mu.Unlock()
-		u.logger.Infof("[%s] 跳过(历史上传记录): %s", task.Name, lf.RelPath)
+		u.logger.Infof("[%s] 跳过（命中历史上传记录）: %s", task.Name, lf.RelPath)
 		u.generateStrmIfNeeded(ctx, drv, task, lf.RelPath, "", filepath.Base(lf.RelPath), "")
 	}
 
@@ -1488,7 +1488,7 @@ func (u *Uploader) processFile(ctx context.Context, d UploadDriver, taskIndex in
 		u.mu.Lock()
 		progress.Skipped++
 		u.mu.Unlock()
-		u.logger.Infof("[%s] 跳过(文件仍在写入中): %s", task.Name, lf.RelPath)
+		u.logger.Infof("[%s] 跳过（文件仍在写入中）: %s", task.Name, lf.RelPath)
 		return nil
 	}
 
@@ -1506,7 +1506,7 @@ func (u *Uploader) processFile(ctx context.Context, d UploadDriver, taskIndex in
 			progress.Files[fileIndex].RemoteSHA1 = rf.Sha1
 			progress.Skipped++
 			u.mu.Unlock()
-			u.logger.Infof("[%s] 跳过(相同): %s", task.Name, lf.RelPath)
+			u.logger.Infof("[%s] 跳过（云端已存在相同文件）: %s", task.Name, lf.RelPath)
 			u.recordUploadForTask(task, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, localED2K, "skipped", "", "远程已存在相同文件(SHA1匹配)")
 			u.rememberUploadedFile(manifest, task, lf, localSHA1, "uploaded", localED2K, rf.PickCode)
 			u.saveUploadManifest(task.LocalPath, manifest)
@@ -1520,7 +1520,7 @@ func (u *Uploader) processFile(ctx context.Context, d UploadDriver, taskIndex in
 			progress.Files[fileIndex].RemoteSHA1 = rf.Sha1
 			progress.Skipped++
 			u.mu.Unlock()
-			u.logger.Infof("[%s] 跳过(冲突): %s", task.Name, lf.RelPath)
+			u.logger.Infof("[%s] 跳过（云端存在同名冲突文件）: %s", task.Name, lf.RelPath)
 			u.recordUploadForTask(task, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, "", "skipped", "", "远程存在同名文件(冲突策略:跳过)")
 			u.rememberUploadedFile(manifest, task, lf, localSHA1, "skipped", localED2K)
 			u.saveUploadManifest(task.LocalPath, manifest)

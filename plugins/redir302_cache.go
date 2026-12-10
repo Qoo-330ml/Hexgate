@@ -58,7 +58,7 @@ func (r *Redir302) cleanExpiredSticky() {
 		return true
 	})
 	if count > 0 && r.logger != nil {
-		r.logger.Info("cleaned expired sticky entries", zap.Int("count", count))
+		r.logger.Info("已清理过期播放粘性会话缓存", zap.Int("count", count))
 	}
 }
 

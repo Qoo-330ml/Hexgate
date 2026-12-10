@@ -96,13 +96,13 @@ func login(c *gin.Context) {
 	passMatch := subtle.ConstantTimeCompare([]byte(req.Password), []byte(cfg.Admin.Password)) == 1
 	if !userMatch || !passMatch {
 		if store != nil {
-			store.LogSystem("warn", "system", fmt.Sprintf("管理员登录失败 (user=%s)", user))
+			store.LogSystem("warn", "system", fmt.Sprintf("管理员登录失败 | 账号=%s | 客户端=%s | 原因=用户名或密码错误", firstNonEmpty(user, "空"), c.ClientIP()))
 		}
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "用户名或密码错误"})
 		return
 	}
 	if store != nil {
-		store.LogSystem("success", "system", fmt.Sprintf("管理员 %s 登录成功", user))
+		store.LogSystem("success", "system", fmt.Sprintf("管理员登录成功 | 账号=%s | 客户端=%s", user, c.ClientIP()))
 	}
 
 	expiresAt := time.Now().Add(7 * 24 * time.Hour)

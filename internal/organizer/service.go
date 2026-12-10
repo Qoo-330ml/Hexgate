@@ -131,7 +131,7 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 
 	tmdb := NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
 	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
-		s.log("warn", "TMDB 代理配置无效，已忽略: %v", err)
+		s.log("warn", "TMDB 代理配置无效，已忽略 | 代理=%s | 错误=%v", cfg.System.Proxy, err)
 	}
 	mediaExts := cfg.Strm.MediaExtMap()
 	source, err := drv.GetFileByPath(ctx, task.SourcePath)
@@ -156,7 +156,7 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 		}
 	}
 
-	s.log("info", "开始任务 #%d (%s): %s", index, task.Name, task.SourcePath)
+	s.log("info", "开始识别整理任务 | 任务=#%d (%s) | 来源=%s", index, task.Name, task.SourcePath)
 	var treePaths []string
 	if entries, entryErr := drv.ExportDirTreeEntries(ctx, source.ID, task.SourcePath, 5*time.Minute); entryErr == nil {
 		pathCache.preloadTree(task.SourcePath, entries)
@@ -166,17 +166,17 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 				treePaths = append(treePaths, p)
 			}
 		}
-		s.log("info", "扁平目录树扫描完成并已预热缓存: %d 个条目", len(entries))
+		s.log("info", "扁平目录树扫描完成并已预热缓存 | 条目=%d", len(entries))
 	} else {
 		if ctx.Err() != nil {
 			return RunResult{}, fmt.Errorf("导出来源目录树失败: %w", entryErr)
 		}
-		s.log("warn", "扁平目录树扫描失败，回退 export_dir: %v", entryErr)
+		s.log("warn", "扁平目录树扫描失败，改用目录树导出 | 错误=%v", entryErr)
 		treePaths, err = drv.ExportDirTree(ctx, source.ID, 5*time.Minute)
 		if err != nil {
 			return RunResult{}, fmt.Errorf("导出来源目录树失败: %w", err)
 		}
-		s.log("info", "目录树临时缓存已生成: %d 个条目", len(treePaths))
+		s.log("info", "目录树导出完成 | 条目=%d", len(treePaths))
 	}
 	root := buildTreeFromPaths(task.SourcePath, treePaths, mediaExts)
 	shareCtx, err := s.applyShareTransferOriginalNameFilter(ctx, drv, pathCache, index, task, mediaExts, root, hint)
@@ -184,18 +184,18 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 		return RunResult{}, fmt.Errorf("筛选分享转存快照失败: %w", err)
 	}
 	if shareCtx != nil && shareCtx.deleted > 0 {
-		s.log("info", "分享转存原始名命中: 已删除并跳过 %d 个已整理文件", shareCtx.deleted)
+		s.log("info", "分享转存去重命中 | 已删除重复文件=%d", shareCtx.deleted)
 	}
 
 	plan, stats := s.planFromTree(ctx, tmdb, index, task, mediaExts, root, task.MovieDestPath, task.TVDestPath, cfg.Movie, cfg.TV, hint)
 	plannedRenames, plannedMoves := plan.ActionCounts()
-	s.log("info", "本地整理计划已生成: 共处理 %d 个，计划动作 %d 个（重命名 %d，移动 %d），未处理 %d 个（跳过 %d，失败 %d）", stats.processed, len(plan.Actions), plannedRenames, plannedMoves, stats.unprocessed(), stats.skipped, stats.failed)
+	s.log("info", "整理计划已生成 | 共处理=%d | 计划动作=%d | 重命名=%d | 移动=%d | 跳过=%d | 失败=%d", stats.processed, len(plan.Actions), plannedRenames, plannedMoves, stats.skipped, stats.failed)
 	if plan.ValidationError != nil {
 		return RunResult{}, plan.ValidationError
 	}
 	if task.DryRun {
 		elapsed := time.Since(startTime).Round(time.Millisecond)
-		s.log("success", "识别整理任务 #%d (%s) dry-run 完成 | 来源=%s | 电影目标=%s | 剧集目标=%s | 共处理=%d | 计划动作=%d | 计划重命名=%d | 计划移动=%d | 未处理=%d | 跳过=%d | 失败=%d | 耗时=%s", index, task.Name, task.SourcePath, task.MovieDestPath, task.TVDestPath, stats.processed, len(plan.Actions), plannedRenames, plannedMoves, stats.unprocessed(), stats.skipped, stats.failed, elapsed)
+		s.log("success", "识别整理任务 #%d (%s) 演练完成 | 来源=%s | 电影目标=%s | 剧集目标=%s | 共处理=%d | 计划动作=%d | 计划重命名=%d | 计划移动=%d | 未处理=%d | 跳过=%d | 失败=%d | 耗时=%s", index, task.Name, task.SourcePath, task.MovieDestPath, task.TVDestPath, stats.processed, len(plan.Actions), plannedRenames, plannedMoves, stats.unprocessed(), stats.skipped, stats.failed, elapsed)
 		return RunResult{}, nil
 	}
 	strmEntries, err := s.executePlan(ctx, drv, plan, &stats, pathCache)

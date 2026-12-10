@@ -290,7 +290,7 @@ func (p *Plugin115) resolveRedirectShared(ctx context.Context, groupKey string, 
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				if p.logger != nil {
-					p.logger.Error("115 shared redirect resolve panicked",
+					p.logger.Error("115 共享直链解析发生异常",
 						zap.Any("panic", recovered),
 						zap.ByteString("stack", debug.Stack()))
 				}
@@ -392,7 +392,7 @@ func (p *Plugin115) redirectBy115PickCodeUncached(ctx context.Context, pickCode 
 		dlInfo, err := e.downloadInfoWithUA(ctx, pickCode, userAgent)
 		if err != nil {
 			if p.logger != nil {
-				p.logger.Warn("DownloadInfo failed", zap.String("pick_code", pickCode), zap.String("driver", e.name), zap.Error(err))
+				p.logger.Warn("获取 115 文件下载直链失败", zap.String("pick_code", pickCode), zap.String("driver", e.name), zap.Error(err))
 			}
 			p.disableRuntimeCookie(e, err)
 			continue
@@ -587,7 +587,7 @@ func (p *Plugin115) redirectBy115PathUncached(ctx context.Context, path115 strin
 						break
 					}
 					if p.logger != nil {
-						p.logger.Warn("assignCoPlaySession failed, falling back to original file",
+						p.logger.Warn("分配同播临时副本失败，回退使用原文件直链",
 							zap.String("path", path115),
 							zap.String("client_ip", clientIP),
 							zap.String("driver", e.name),
@@ -738,7 +738,7 @@ func (p *Plugin115) disableRuntimeCookieByAccount(accountName, reason string) {
 	p.poolMu.Unlock()
 	if removed {
 		if p.logger != nil {
-			p.logger.Warn("auto-disabled 115 account after WAF/cookie failure", zap.String("account", accountName), zap.String("reason", reason))
+			p.logger.Warn("115 账号因风控或 Cookie 失效已自动禁用", zap.String("account", accountName), zap.String("reason", reason))
 		}
 		p.clearStickyMap()
 		p.purgeDownloadCachesForAccount(accountName)
@@ -1014,7 +1014,7 @@ func (p *Plugin115) spawnBackgroundRefresh(groupKey string, fetch func(context.C
 	go func() {
 		defer func() {
 			if rec := recover(); rec != nil && p.logger != nil {
-				p.logger.Error("background CDN refresh panicked", zap.Any("panic", rec))
+				p.logger.Error("后台异步刷新 115 直链缓存发生异常", zap.Any("panic", rec))
 			}
 		}()
 		ch := p.downloadGroup.DoChan(groupKey, func() (any, error) {

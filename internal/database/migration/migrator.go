@@ -42,7 +42,7 @@ func (m *Migrator) Run() error {
 	pending := m.getPendingMigrations(applied)
 	if len(pending) == 0 {
 		if m.logger != nil {
-			m.logger.Info("no pending migrations")
+			m.logger.Info("数据库无待执行迁移")
 		}
 		return nil
 	}
@@ -54,7 +54,7 @@ func (m *Migrator) Run() error {
 
 	for _, mg := range pending {
 		if m.logger != nil {
-			m.logger.Infof("running migration v%d: %s", mg.Version, mg.Name)
+			m.logger.Infof("正在执行数据库迁移 v%d: %s", mg.Version, mg.Name)
 		}
 
 		if err := m.runMigration(mg, batch); err != nil {
@@ -62,12 +62,12 @@ func (m *Migrator) Run() error {
 		}
 
 		if m.logger != nil {
-			m.logger.Infof("migration v%d applied: %s", mg.Version, mg.Name)
+			m.logger.Infof("数据库迁移 v%d 已完成: %s", mg.Version, mg.Name)
 		}
 	}
 
 	if m.logger != nil {
-		m.logger.Infof("migrations complete: %d applied", len(pending))
+		m.logger.Infof("数据库迁移全部完成，本次共执行 %d 项", len(pending))
 	}
 	return nil
 }
@@ -84,7 +84,7 @@ func (m *Migrator) Rollback(steps int) error {
 
 	if len(applied) == 0 {
 		if m.logger != nil {
-			m.logger.Info("no migrations to rollback")
+			m.logger.Info("没有可回滚的数据库迁移")
 		}
 		return nil
 	}
@@ -107,20 +107,20 @@ func (m *Migrator) Rollback(steps int) error {
 		mg := m.findMigration(sm.Version)
 		if mg == nil {
 			if m.logger != nil {
-				m.logger.Warnf("migration v%d not found in registry, skipping rollback", sm.Version)
+				m.logger.Warnf("未在迁移清单中找到 v%d，跳过回滚", sm.Version)
 			}
 			continue
 		}
 
 		if mg.Down == nil {
 			if m.logger != nil {
-				m.logger.Warnf("migration v%d (%s) has no Down function, skipping", mg.Version, mg.Name)
+				m.logger.Warnf("数据库迁移 v%d (%s) 未定义回滚方法，已跳过", mg.Version, mg.Name)
 			}
 			continue
 		}
 
 		if m.logger != nil {
-			m.logger.Infof("rolling back migration v%d: %s", mg.Version, mg.Name)
+			m.logger.Infof("正在回滚数据库迁移 v%d: %s", mg.Version, mg.Name)
 		}
 
 		if err := m.db.Transaction(func(tx *gorm.DB) error {
@@ -133,7 +133,7 @@ func (m *Migrator) Rollback(steps int) error {
 		}
 
 		if m.logger != nil {
-			m.logger.Infof("migration v%d rolled back: %s", mg.Version, mg.Name)
+			m.logger.Infof("数据库迁移 v%d 已回滚: %s", mg.Version, mg.Name)
 		}
 	}
 

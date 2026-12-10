@@ -386,8 +386,8 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 	}
 	log("═══ %s 增量 STRM ═══", label)
 	log("来源模板: %s", cleanRoot)
-	log("输出: %s", outputDir)
-	log("模式: %s | 剔除前缀: %d | STRM形式: %s", task.Mode, task.StripPrefix, task.StrmFormat)
+	log("输出目录: %s", outputDir)
+	log("写入策略: %s | 剔除前缀: %d 级 | 链接形式: %s", humanStrmMode(task.Mode), task.StripPrefix, humanStrmFormat(task.StrmFormat))
 
 	isCustomStorage := strings.TrimSpace(task.StorageType) != "" && !strings.EqualFold(strings.TrimSpace(task.StorageType), "115")
 	strmFormat := strings.ToLower(strings.TrimSpace(task.StrmFormat))
@@ -423,12 +423,12 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 			file, err := drv.GetFileByPath(ctx, entry.Path)
 			if err != nil {
 				stats.Failed++
-				log("失败 (解析 pickcode): %s | %v", entry.Path, err)
+				log("失败（获取 PickCode）: %s | 原因=%v", entry.Path, err)
 				continue
 			}
 			if file == nil || file.IsDir() {
 				stats.Failed++
-				log("失败 (不是文件): %s", entry.Path)
+				log("失败（目标不是文件）: %s", entry.Path)
 				continue
 			}
 			entry.PickCode = file.PickCode
@@ -463,7 +463,7 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 func DownloadMetadataFiles(ctx context.Context, drv StrmDriver, stripPrefix int, files []MediaEntry, outputDir, cleanRoot string, log LogFunc) (downloaded, skipped, overwritten, failed int) {
 	downloader, ok := drv.(DownloadInfoProvider)
 	if !ok {
-		log("跳过元数据下载: 当前驱动不支持 DownloadInfo")
+		log("跳过元数据下载：当前存储驱动不支持文件下载接口")
 		return
 	}
 	pathCache := newStrmPathCache(drv)
@@ -733,9 +733,9 @@ func GenerateForPath(ctx context.Context, drv StrmDriver, rootPath, outputDir st
 		label = cleanRoot
 	}
 	log("═══ %s ═══", label)
-	log("来源: %s", cleanRoot)
-	log("输出: %s", outputDir)
-	log("模式: %s | 剔除前缀: %d | STRM形式: %s", task.Mode, task.StripPrefix, task.StrmFormat)
+	log("来源目录: %s", cleanRoot)
+	log("输出目录: %s", outputDir)
+	log("写入策略: %s | 剔除前缀: %d 级 | 链接形式: %s", humanStrmMode(task.Mode), task.StripPrefix, humanStrmFormat(task.StrmFormat))
 
 	var target *vfs.File
 	var err error
@@ -793,9 +793,9 @@ func GenerateForPath(ctx context.Context, drv StrmDriver, rootPath, outputDir st
 	} else if preferPickCode {
 		fileTypeFilter := strm115FileTypeFilter(task, cfg)
 		if fileTypeFilter > 0 {
-			log("使用 115 常规同步 (CID: %s, 服务端视频过滤 type=%d)...", rootCID, fileTypeFilter)
+			log("正在通过 115 常规同步扫描目录 (目录ID=%s，已启用服务端视频过滤 type=%d)...", rootCID, fileTypeFilter)
 		} else {
-			log("使用 115 常规同步 (CID: %s)...", rootCID)
+			log("正在通过 115 常规同步扫描目录 (目录ID=%s)...", rootCID)
 		}
 		var treeFiles []vfs.File
 		var err error
@@ -911,10 +911,32 @@ func SavePickCodesToDB(allMedia []MediaEntry, log LogFunc) {
 	}
 	if len(entries) > 0 {
 		if err := store.BatchLoadPathPickCodes(entries); err != nil {
-			log("保存 pickCode 到数据库失败: %v", err)
+			log("保存 PickCode 索引到数据库失败: %v", err)
 		} else {
-			log("已保存 %d 个 pickCode 到数据库", saved)
+			log("已保存 %d 条 PickCode 索引到数据库", saved)
 		}
+	}
+}
+
+func humanStrmMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "overwrite":
+		return "覆盖已有"
+	case "skip", "":
+		return "跳过已有"
+	default:
+		return mode
+	}
+}
+
+func humanStrmFormat(format string) string {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "pickcode":
+		return "PickCode 链接"
+	case "path", "":
+		return "路径链接"
+	default:
+		return format
 	}
 }
 

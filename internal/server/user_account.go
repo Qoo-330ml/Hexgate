@@ -171,15 +171,16 @@ func deleteEmbyUserLocal(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "缺少 Emby 用户 ID"})
 		return
 	}
+	userLabel := embyUserNameForLog(userID)
 	if err := store.EmbyUserAccounts.DeleteLocal(store.DB, userID); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "删除 Hexgate 用户记录失败"})
 		return
 	}
 
 	if err := removePersonalGuestCookie(userID); err != nil {
-		store.LogSystem("warn", "user", fmt.Sprintf("删除 Hexgate 用户记录后清理访客绑定失败 | 用户=%s | 错误=%v", userID, err))
+		store.LogSystem("warn", "user", fmt.Sprintf("删除 Hexgate 用户记录后清理访客绑定失败 | 用户=%s | 错误=%v", userLabel, err))
 	}
-	store.LogSystem("info", "user", fmt.Sprintf("删除 Hexgate 用户记录 | 用户=%s", userID))
+	store.LogSystem("info", "user", fmt.Sprintf("删除 Hexgate 用户记录 | 用户=%s", userLabel))
 	c.JSON(http.StatusOK, gin.H{"message": "Hexgate 用户记录已删除"})
 }
 

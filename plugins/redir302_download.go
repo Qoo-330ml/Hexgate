@@ -92,7 +92,7 @@ func (r *Redir302) proxyCDNWithClient(w http.ResponseWriter, req *http.Request, 
 		if req.Context().Err() != nil {
 			return
 		}
-		r.logger.Error("CDN proxy outbound guard failed", zap.Error(err))
+		r.logger.Error("CDN 代理出站安全校验未通过", zap.Error(err))
 		http.Error(w, "CDN proxy busy", http.StatusServiceUnavailable)
 		return
 	}
@@ -110,7 +110,7 @@ func (r *Redir302) proxyCDNWithClient(w http.ResponseWriter, req *http.Request, 
 	for attempt := 0; ; attempt++ {
 		proxyReq, reqErr := http.NewRequestWithContext(req.Context(), req.Method, cdnURL, nil)
 		if reqErr != nil {
-			r.logger.Error("proxy request create failed", zap.Error(reqErr))
+			r.logger.Error("构造 CDN 代理请求失败", zap.Error(reqErr))
 			database.LogApiEvent(database.EventCDNProxy, database.CategoryCDN, req.Method, truncateCDNURL(cdnURL), "", "", http.StatusInternalServerError, time.Since(start).Milliseconds(), false, reqErr.Error(), clientIP, nil)
 			http.Error(w, "proxy request error", http.StatusInternalServerError)
 			return
@@ -119,7 +119,7 @@ func (r *Redir302) proxyCDNWithClient(w http.ResponseWriter, req *http.Request, 
 
 		resp, peekedBody, err = r.fetchCDNResponse(cdnClient, proxyReq)
 		if err != nil {
-			r.logger.Error("CDN proxy request failed", zap.Error(err))
+			r.logger.Error("请求上游 CDN 失败", zap.Error(err))
 			database.LogApiEvent(database.EventCDNProxy, database.CategoryCDN, req.Method, truncateCDNURL(cdnURL), "", "", http.StatusBadGateway, time.Since(start).Milliseconds(), false, err.Error(), clientIP, nil)
 			http.Error(w, "CDN proxy error", http.StatusBadGateway)
 			return
@@ -157,14 +157,14 @@ func (r *Redir302) proxyCDNWithClient(w http.ResponseWriter, req *http.Request, 
 				return
 			}
 		}
-		r.logger.Warn("retrying CDN proxy request",
+		r.logger.Warn("正在重试 CDN 代理请求",
 			zap.Int("attempt", attempt+1),
 			zap.Bool("refreshed", decision.refresh),
 			zap.String("url", truncateCDNURL(cdnURL)))
 	}
 	defer resp.Body.Close()
 
-	r.logger.Info("CDN proxy response",
+	r.logger.Info("收到上游 CDN 代理响应",
 		zap.Int("status", resp.StatusCode),
 		zap.String("content_type", resp.Header.Get("Content-Type")),
 		zap.String("content_length", resp.Header.Get("Content-Length")),
@@ -286,7 +286,7 @@ func (r *Redir302) shouldRefreshPlaybackCDN(clientIP, source, userAgent, method,
 	key := strings.Join([]string{source, userAgent}, "|")
 	return r.shouldRefreshDownloadURL(key, rangeHeader, func() {
 		if r.logger != nil {
-			r.logger.Info("refresh 115 CDN for repeated playback range",
+			r.logger.Info("检测到同片段重复播放请求，刷新 115 直链缓存",
 				zap.String("client_ip", clientIP),
 				zap.String("source", source),
 				zap.String("range", rangeHeader),
@@ -371,7 +371,7 @@ func (r *Redir302) shouldRefreshPlaybackInfoCDN(clientIP, source, userAgent stri
 	key := "playbackinfo:" + strings.Join([]string{source, userAgent}, "|")
 	return r.shouldRefreshDownloadURL(key, "playbackinfo", func() {
 		if r.logger != nil {
-			r.logger.Info("refresh 115 CDN for repeated PlaybackInfo",
+			r.logger.Info("检测到重复 PlaybackInfo 请求，刷新 115 直链缓存",
 				zap.String("client_ip", clientIP),
 				zap.String("source", source),
 				zap.String("user_agent", userAgent),

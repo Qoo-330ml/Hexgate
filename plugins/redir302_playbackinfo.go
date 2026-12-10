@@ -108,7 +108,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 						if fileName != "" {
 							resp.Header.Set("Content-Disposition", buildContentDisposition(fileName))
 						}
-						r.logger.Info("rewrite expired PlaybackInfo to notice video",
+						r.logger.Info("已将到期用户的 PlaybackInfo 改写为提示视频",
 							zap.String("item", itemID),
 							zap.String("user_id", userID),
 							zap.String("trace", trace))
@@ -118,7 +118,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 					if pipeline != nil {
 						pipeline.cancel()
 					}
-					r.logger.Warn("expired user notice redirect unavailable, blocking PlaybackInfo",
+					r.logger.Warn("到期提示视频重定向不可用，已拦截 PlaybackInfo",
 						zap.String("user_id", userID),
 						zap.String("item", itemID))
 					http.Error(w, "账号已到期，禁止播放", http.StatusForbidden)
@@ -155,7 +155,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 							}
 							debugLogf("[redir302] %s rewrite PlaybackInfo STRM to CDN | item=%s source=%s trace=%s pipeline=%t -> %s\n",
 								time.Now().Format("15:04:05"), itemID, source115, trace, usedPipeline, safeCDNURLForLog(directURL))
-							r.logger.Info("rewrite PlaybackInfo STRM to CDN",
+							r.logger.Info("已将 PlaybackInfo 中的 STRM 改写为直链",
 								zap.String("item", itemID),
 								zap.String("source", source115),
 								zap.String("trace", trace),
@@ -174,7 +174,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 				resp.Header.Del("Content-Length")
 				resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
 				debugLogf("[redir302] %s rewrite non-standard PlaybackInfo STRM to Emby | item=%s\n", time.Now().Format("15:04:05"), itemID)
-				r.logger.Info("rewrite non-standard PlaybackInfo STRM to Emby", zap.String("item", itemID))
+				r.logger.Info("已将非标准 STRM 的 PlaybackInfo 改写回 Emby 代理", zap.String("item", itemID))
 			}
 		}
 		var rewritten []byte
@@ -190,7 +190,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 			resp.Header.Del("Content-Length")
 			resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
 			debugLogf("[redir302] %s rewrite PlaybackInfo STRM host | item=%s host=%s\n", time.Now().Format("15:04:05"), itemID, req.Host)
-			r.logger.Info("rewrite PlaybackInfo STRM host", zap.String("item", itemID), zap.String("host", req.Host))
+			r.logger.Info("已重写 PlaybackInfo 中的 STRM 主机地址", zap.String("item", itemID), zap.String("host", req.Host))
 		}
 	}
 
@@ -232,7 +232,7 @@ func (r *Redir302) runPrewarmEmbyRedirectURL(ctx context.Context, itemID string,
 		directURL, _, trace, storageType, resolvedName := r.resolveStoragePlaybackStream(ctx, storageName, storagePath, clientIP, embyUserID, userAgent, false)
 		if trace == "storage_missing" || trace == "storage_resolve_failed" {
 			if r.logger != nil {
-				r.logger.Warn("prewarm Emby storage failed",
+				r.logger.Warn("预热自定义网盘播放直链失败",
 					zap.String("item_id", itemID),
 					zap.String("storage", storageName),
 					zap.String("path", storagePath),
@@ -245,7 +245,7 @@ func (r *Redir302) runPrewarmEmbyRedirectURL(ctx context.Context, itemID string,
 		}
 		r.logPlaybackEvent("Emby prepare", source115, clientIP, resolvedName, storageType, resolvedName)
 		if r.logger != nil {
-			r.logger.Info("prewarm Emby storage",
+			r.logger.Info("已预热自定义网盘播放直链",
 				zap.String("item_id", itemID),
 				zap.String("storage", storageName),
 				zap.String("path", storagePath),
@@ -267,12 +267,12 @@ func (r *Redir302) runPrewarmEmbyRedirectURL(ctx context.Context, itemID string,
 		usedEntry, targetURL, _, trace, _, driverType, accountName = r.redirectBy115Path(ctx, source115, selected, clientIP, userKey, userAgent)
 	}
 	if targetURL == "" {
-		r.logger.Warn("prewarm Emby CDN failed", zap.String("item_id", itemID), zap.String("source", source115), zap.String("trace", trace))
+		r.logger.Warn("预热 Emby 115 直链失败", zap.String("item_id", itemID), zap.String("source", source115), zap.String("trace", trace))
 		return
 	}
 	driverName := firstNonEmptyString(entryName(usedEntry), entryName(selected), accountName)
 	r.logPlaybackEvent("Emby prepare", source115, clientIP, driverName, driverType, accountName)
-	r.logger.Info("prewarm Emby CDN", zap.String("item_id", itemID), zap.String("source", source115), zap.String("trace", trace), zap.String("driver_type", driverType))
+	r.logger.Info("已预热 Emby 115 直链", zap.String("item_id", itemID), zap.String("source", source115), zap.String("trace", trace), zap.String("driver_type", driverType))
 }
 
 func (r *Redir302) resolvePlaybackInfoDirectURL(ctx context.Context, source115 string, selected *driverEntry, clientIP, embyUserID, userAgent string, forceRefresh bool) (string, string, string) {
@@ -343,7 +343,7 @@ func (r *Redir302) isEmbyUserExpired(userID string) bool {
 	if err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			if r.logger != nil {
-				r.logger.Warn("failed to query emby user expiry, skipping expiry cache",
+				r.logger.Warn("查询 Emby 用户到期时间失败，跳过写入到期缓存",
 					zap.String("user_id", userID),
 					zap.Error(err))
 			}

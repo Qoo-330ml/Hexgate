@@ -41,7 +41,7 @@ func (r *Redir302) activePoolResolver(ctx context.Context) (streamPoolResolver, 
 		return nil, "", err
 	}
 	if err := r.ensurePoolSynced(ctx, client, bootID, false); err != nil && r.logger != nil {
-		r.logger.Warn("sync 115 stream pool config failed", zap.Error(err))
+		r.logger.Warn("同步 115 播放驱动池配置失败", zap.Error(err))
 	}
 	return client, bootID, nil
 }
@@ -138,7 +138,7 @@ func (r *Redir302) resolveRedirectShared(ctx context.Context, groupKey string, f
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				if r.logger != nil {
-					r.logger.Error("shared redirect resolve panicked",
+					r.logger.Error("共享直链解析发生异常",
 						zap.Any("panic", recovered),
 						zap.ByteString("stack", debug.Stack()))
 				}
@@ -406,7 +406,7 @@ func (r *Redir302) redirectWithTestHooks(ctx context.Context, preferred *driverE
 		res, err := e.resolveStreamFunc(ctx, req)
 		if err != nil {
 			if r.logger != nil {
-				r.logger.Warn("test resolveStreamFunc failed", zap.String("driver", e.name), zap.Error(err))
+				r.logger.Warn("测试解析直链回调失败", zap.String("driver", e.name), zap.Error(err))
 			}
 			message := cookieIssueMessage("获取下载链接", err)
 			r.log115CookieIssue("管理员", e.name, message, err)
