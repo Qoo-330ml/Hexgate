@@ -225,9 +225,9 @@ func (i *tgInstance) collectChannels(ctx context.Context, query string, allowPro
 			out = append(out, item)
 			if len(out) >= limit {
 				if len(out) == 0 && len(warnings) == len(i.channels) {
-		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "所有 Telegram 频道拉取均失败: %s", strings.Join(warnings, "; "))
-	}
-	return &vfsplugin.SourceItemsResponse{Items: out, Warnings: warnings}, nil
+					return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "所有 Telegram 频道拉取均失败: %s", strings.Join(warnings, "; "))
+				}
+				return &vfsplugin.SourceItemsResponse{Items: out, Warnings: warnings}, nil
 			}
 		}
 	}

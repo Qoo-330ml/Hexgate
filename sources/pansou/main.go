@@ -206,9 +206,9 @@ func (i *panSouInstance) FetchFeed(ctx context.Context, req vfsplugin.SourceFeed
 			out = append(out, item)
 			if len(out) >= limit {
 				if len(out) == 0 && len(warnings) == len(keywords) {
-		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "PanSou 所有 Feed 关键词拉取均失败: %s", strings.Join(warnings, "; "))
-	}
-	return &vfsplugin.SourceItemsResponse{Items: out, Warnings: warnings}, nil
+					return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "PanSou 所有 Feed 关键词拉取均失败: %s", strings.Join(warnings, "; "))
+				}
+				return &vfsplugin.SourceItemsResponse{Items: out, Warnings: warnings}, nil
 			}
 		}
 	}

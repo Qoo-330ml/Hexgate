@@ -80,11 +80,11 @@ func TestInitStoreOnEmptyDatabaseSucceeds(t *testing.T) {
 	}
 
 	for index, fragment := range map[string]string{
-		"idx_organizer_records_pipeline":      "WHERE pipeline_job_id > 0",
+		"idx_organizer_records_pipeline":        "WHERE pipeline_job_id > 0",
 		"idx_share_transfer_snapshots_pipeline": "WHERE pipeline_job_id > 0",
-		"idx_system_logs_visible_created":     "WHERE category <> 'playback_route'",
-		"idx_system_logs_category_created":    "category",
-		"idx_files_cid_name":                  "cid",
+		"idx_system_logs_visible_created":       "WHERE category <> 'playback_route'",
+		"idx_system_logs_category_created":      "category",
+		"idx_files_cid_name":                    "cid",
 	} {
 		ddl := indexDDL(t, store.DB, index)
 		if !strings.Contains(ddl, fragment) {
