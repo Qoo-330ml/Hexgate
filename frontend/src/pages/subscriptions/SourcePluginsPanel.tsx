@@ -400,6 +400,7 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
                 passkey: formPasskey,
                 rss_url: String(fieldValues.rss_url ?? "").trim(),
                 feed_mode: String(fieldValues.feed_mode ?? "auto").trim(),
+                auto_confirm_announcement: fieldValues.auto_confirm_announcement !== false,
                 user_agent: String(fieldValues.user_agent ?? "").trim(),
                 site_config_yaml: String(fieldValues.site_config_yaml ?? ""),
               },

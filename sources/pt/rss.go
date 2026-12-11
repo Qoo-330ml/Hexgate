@@ -67,37 +67,38 @@ func (p *ptInstance) effectivePasskey(ctx context.Context) string {
 }
 
 func (p *ptInstance) discoverPasskey(ctx context.Context, force bool) (string, bool) {
-	pk, discovered, _ := p.discoverPasskeyWithReason(ctx, force)
+	pk, discovered, _, _ := p.discoverPasskeyWithReason(ctx, force)
 	return pk, discovered
 }
 
-func (p *ptInstance) discoverPasskeyWithReason(ctx context.Context, force bool) (string, bool, string) {
+func (p *ptInstance) discoverPasskeyWithReason(ctx context.Context, force bool) (string, bool, string, bool) {
 	if !force {
 		if pk := strings.TrimSpace(p.passkey); pk != "" {
-			return pk, false, ""
+			return pk, false, "", false
 		}
 		p.rssMu.Lock()
 		cached := p.discoveredPasskey
 		triedAt := p.passkeyTriedAt
 		p.rssMu.Unlock()
 		if cached != "" {
-			return cached, true, ""
+			return cached, true, "", false
 		}
 		// Retry passkey discovery at most once every 30 minutes if unavailable.
 		if !triedAt.IsZero() && time.Since(triedAt) < 30*time.Minute {
-			return "", false, ""
+			return "", false, "", false
 		}
 	}
 	if strings.TrimSpace(p.cookie) == "" || strings.TrimSpace(p.baseURL) == "" || p.siteCfg.AutoRSSDisabled {
 		if pk := strings.TrimSpace(p.passkey); pk != "" {
-			return pk, false, ""
+			return pk, false, "", false
 		}
-		return "", false, ""
+		return "", false, "", false
 	}
-	pk, reason := p.discoverPasskeyFromPath(ctx, "/usercp.php")
+	pk, reason, confirmed := p.discoverPasskeyFromPath(ctx, "/usercp.php")
 	if pk == "" {
-		pk2, reason2 := p.discoverPasskeyFromPath(ctx, "/getrss.php")
+		pk2, reason2, confirmed2 := p.discoverPasskeyFromPath(ctx, "/getrss.php")
 		pk = pk2
+		confirmed = confirmed || confirmed2
 		if reason == "" {
 			reason = reason2
 		}
@@ -109,51 +110,41 @@ func (p *ptInstance) discoverPasskeyWithReason(ctx context.Context, force bool) 
 	}
 	p.rssMu.Unlock()
 	if pk != "" {
-		return pk, true, ""
+		return pk, true, "", confirmed
 	}
 	if existing := strings.TrimSpace(p.passkey); existing != "" {
-		return existing, false, ""
+		return existing, false, "", confirmed
 	}
-	return "", false, reason
+	return "", false, reason, confirmed
 }
 
 func (p *ptInstance) discoverPasskeyFromUserCP(ctx context.Context) string {
-	pk, _ := p.discoverPasskeyFromPath(ctx, "/usercp.php")
+	pk, _, _ := p.discoverPasskeyFromPath(ctx, "/usercp.php")
 	return pk
 }
 
-func (p *ptInstance) discoverPasskeyFromPath(ctx context.Context, pagePath string) (string, string) {
+func (p *ptInstance) discoverPasskeyFromPath(ctx context.Context, pagePath string) (string, string, bool) {
 	targetURL := strings.TrimRight(p.baseURL, "/") + pagePath
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	resp, raw, confirmed, err := p.fetchNexusPage(ctx, targetURL, 2*1024*1024)
 	if err != nil {
-		return "", fmt.Sprintf("构造请求失败: %v", err)
+		return "", fmt.Sprintf("站点请求失败（请检查站点域名、SSL 证书或代理配置）: %v", err), confirmed
 	}
-	p.applyHeaders(req)
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return "", fmt.Sprintf("站点请求失败（请检查站点域名、SSL 证书或代理配置）: %v", err)
-	}
-	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return "", fmt.Sprintf("站点返回 HTTP %d（可能被 Cloudflare 拦截或无权限访问 %s）", resp.StatusCode, pagePath)
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-	if err != nil {
-		return "", fmt.Sprintf("读取站点响应失败: %v", err)
+		return "", fmt.Sprintf("站点返回 HTTP %d（可能被 Cloudflare 拦截或无权限访问 %s）", resp.StatusCode, pagePath), confirmed
 	}
 	body := string(raw)
 	if m := rePasskeyParam.FindStringSubmatch(body); len(m) > 1 {
-		return strings.TrimSpace(m[1]), ""
+		return strings.TrimSpace(m[1]), "", confirmed
 	}
 	// Strip HTML tags and decode HTML entities (e.g. &nbsp;) to match adjacent "密钥 / Passkey <32-hex>" elements.
 	plain := cleanSpace(html.UnescapeString(reHTMLTags.ReplaceAllString(body, " ")))
 	if m := rePasskeyLabel.FindStringSubmatch(plain); len(m) > 1 {
-		return strings.TrimSpace(m[1]), ""
+		return strings.TrimSpace(m[1]), "", confirmed
 	}
-	return "", diagnosePasskeyPageReason(resp, body)
+	return "", p.diagnosePasskeyPageReason(resp, body), confirmed
 }
 
-func diagnosePasskeyPageReason(resp *http.Response, body string) string {
+func (p *ptInstance) diagnosePasskeyPageReason(resp *http.Response, body string) string {
 	finalURL := ""
 	if resp != nil && resp.Request != nil && resp.Request.URL != nil {
 		finalURL = strings.ToLower(resp.Request.URL.String())
@@ -162,9 +153,14 @@ func diagnosePasskeyPageReason(resp *http.Response, body string) string {
 	if strings.Contains(finalURL, "login.php") || strings.Contains(lowerBody, "takelogin.php") {
 		return "Cookie 可能已失效或未登录（站点已跳转登录页），请重新同步 Cookie"
 	}
-	if strings.Contains(body, "我已知悉以上公告内容") ||
-		(strings.Contains(finalURL, "index.php") && strings.Contains(finalURL, "returnto=") && strings.Contains(body, "公告")) {
-		return "站点存在未确认的强制公告（页面被重定向回首页），请先在浏览器打开站点首页确认公告后重试"
+	if isMandatoryAnnouncementPage(resp, body) {
+		if hasVerificationChallenge(body) {
+			return "站点存在带验证码的强制公告，请先在浏览器打开站点首页完成确认后重试"
+		}
+		if !p.autoConfirmAnnouncement {
+			return "站点存在未确认的强制公告（已关闭自动确认），请开启“自动确认站点强制公告”或在浏览器确认后重试"
+		}
+		return "站点存在未确认的强制公告（未能自动确认），请先在浏览器打开站点首页确认公告后重试"
 	}
 	return ""
 }
@@ -212,7 +208,7 @@ func (p *ptInstance) discoverRSSAction(ctx context.Context, force bool) (*vfsplu
 		}, nil
 	}
 
-	pk, discovered, reason := p.discoverPasskeyWithReason(ctx, force)
+	pk, discovered, reason, announcementConfirmed := p.discoverPasskeyWithReason(ctx, force)
 	if pk == "" {
 		if reason != "" {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "未能从站点 %s 提取到 passkey：%s", p.siteCfg.ID, reason)
@@ -233,21 +229,24 @@ func (p *ptInstance) discoverRSSAction(ctx context.Context, force bool) (*vfsplu
 		channel = "web_torrents"
 	}
 	msg := fmt.Sprintf("已为站点 %s 自动生成标准 RSS 链接", p.siteCfg.ID)
-	if discovered {
+	if discovered && announcementConfirmed {
+		msg = fmt.Sprintf("已自动确认站点 %s 强制公告，并提取 passkey 生成 RSS 链接", p.siteCfg.ID)
+	} else if discovered {
 		msg = fmt.Sprintf("已从站点 %s 自动提取 passkey 并生成 RSS 链接", p.siteCfg.ID)
 	}
 	return &vfsplugin.ActionResponse{
 		OK:      true,
 		Message: msg,
 		Data: map[string]any{
-			"supported":         true,
-			"auto_rss_disabled": false,
-			"passkey":           pk,
-			"auto_rss_url":      autoRSS,
-			"custom_rss_url":    customRSS,
-			"effective_rss_url": effectiveRSS,
-			"feed_channel":      channel,
-			"discovered":        discovered,
+			"supported":              true,
+			"auto_rss_disabled":      false,
+			"passkey":                pk,
+			"auto_rss_url":           autoRSS,
+			"custom_rss_url":         customRSS,
+			"effective_rss_url":      effectiveRSS,
+			"feed_channel":           channel,
+			"discovered":             discovered,
+			"announcement_confirmed": announcementConfirmed,
 		},
 	}, nil
 }
@@ -656,17 +655,10 @@ func (p *ptInstance) getNexusPHPDetail(ctx context.Context, req vfsplugin.Source
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "站点 %s 未配置 Cookie，无法拉取详情页核验促销/H&R", p.siteCfg.ID)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, detailURL, nil)
-	if err != nil {
-		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "构造详情页请求失败: %v", err)
-	}
-	p.applyHeaders(httpReq)
-
-	resp, err := p.client.Do(httpReq)
+	resp, raw, _, err := p.fetchNexusPage(ctx, detailURL, 4*1024*1024)
 	if err != nil {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "请求详情页失败: %v", err)
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "详情页鉴权失败: HTTP %d", resp.StatusCode)
 	}
@@ -678,11 +670,6 @@ func (p *ptInstance) getNexusPHPDetail(ctx context.Context, req vfsplugin.Source
 	}
 	if resp.Request != nil && resp.Request.URL != nil && strings.Contains(strings.ToLower(resp.Request.URL.Path), "login.php") {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "详情页跳转登录页，Cookie 已失效")
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-	if err != nil {
-		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "读取详情页失败: %v", err)
 	}
 	bodyLower := strings.ToLower(string(raw))
 	doc, err := html.Parse(bytes.NewReader(raw))

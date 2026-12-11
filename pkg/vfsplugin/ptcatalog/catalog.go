@@ -29,36 +29,46 @@ type Selectors struct {
 	HRTextHints   []string `yaml:"hr_text_hints,omitempty" json:"hr_text_hints,omitempty"`
 }
 
+// AnnouncementConfirm describes an optional site-specific HTTP request used to
+// acknowledge mandatory site-wide announcements when a NexusPHP site redirects
+// authenticated pages back to index.php until confirmed.
+type AnnouncementConfirm struct {
+	Method string            `yaml:"method,omitempty" json:"method,omitempty"` // default: POST
+	Path   string            `yaml:"path,omitempty" json:"path,omitempty"`     // e.g. "/index.php"
+	Body   map[string]string `yaml:"body,omitempty" json:"body,omitempty"`     // form-urlencoded params
+}
+
 // SitePreset declaratively describes a PT site's protocol, domains, auth mode,
 // rate-limit defaults, H&R seed policy, category mapping, and HTML selectors.
 type SitePreset struct {
-	ID              string            `yaml:"id" json:"id"`
-	Name            string            `yaml:"name" json:"name"`
-	Driver          string            `yaml:"driver" json:"driver"` // "nexusphp" | "mteam_api"
-	AuthType        string            `yaml:"auth_type,omitempty" json:"auth_type,omitempty"`
-	BaseURL         string            `yaml:"base_url,omitempty" json:"base_url,omitempty"`
-	APIURL          string            `yaml:"api_url,omitempty" json:"api_url,omitempty"`
-	Domains         []string          `yaml:"domains,omitempty" json:"domains,omitempty"`
-	Timezone        string            `yaml:"timezone,omitempty" json:"timezone,omitempty"`
-	MinIntervalSec  float64           `yaml:"min_interval_sec,omitempty" json:"min_interval_sec,omitempty"`
-	HRSeedHours     int               `yaml:"hr_seed_hours,omitempty" json:"hr_seed_hours,omitempty"`
-	SearchPath      string            `yaml:"search_path,omitempty" json:"search_path,omitempty"`
-	SearchParam     string            `yaml:"search_param,omitempty" json:"search_param,omitempty"`
-	SearchAreaKey   string            `yaml:"search_area_key,omitempty" json:"search_area_key,omitempty"`
-	IMDbAreaVal     string            `yaml:"imdb_area_val,omitempty" json:"imdb_area_val,omitempty"`
-	DoubanAreaVal   string            `yaml:"douban_area_val,omitempty" json:"douban_area_val,omitempty"`
-	TitleAreaVal    string            `yaml:"title_area_val,omitempty" json:"title_area_val,omitempty"`
-	ExtraQuery      map[string]string `yaml:"extra_query,omitempty" json:"extra_query,omitempty"`
-	Headers         map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
-	DownloadPath    string            `yaml:"download_path,omitempty" json:"download_path,omitempty"`
-	RSSPath         string            `yaml:"rss_path,omitempty" json:"rss_path,omitempty"`
-	RSSQuery        map[string]string `yaml:"rss_query,omitempty" json:"rss_query,omitempty"`
-	AutoRSSDisabled bool              `yaml:"auto_rss_disabled,omitempty" json:"auto_rss_disabled,omitempty"`
-	Categories      map[string][]int  `yaml:"categories,omitempty" json:"categories,omitempty"`
-	Selectors       Selectors         `yaml:"selectors,omitempty" json:"selectors,omitempty"`
-	AuthHints       []string          `yaml:"auth_hints,omitempty" json:"auth_hints,omitempty"`
-	Notes           string            `yaml:"notes,omitempty" json:"notes,omitempty"`
-	Source          string            `yaml:"-" json:"source,omitempty"` // "builtin" | "custom"
+	ID                  string               `yaml:"id" json:"id"`
+	Name                string               `yaml:"name" json:"name"`
+	Driver              string               `yaml:"driver" json:"driver"` // "nexusphp" | "mteam_api"
+	AuthType            string               `yaml:"auth_type,omitempty" json:"auth_type,omitempty"`
+	BaseURL             string               `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+	APIURL              string               `yaml:"api_url,omitempty" json:"api_url,omitempty"`
+	Domains             []string             `yaml:"domains,omitempty" json:"domains,omitempty"`
+	Timezone            string               `yaml:"timezone,omitempty" json:"timezone,omitempty"`
+	MinIntervalSec      float64              `yaml:"min_interval_sec,omitempty" json:"min_interval_sec,omitempty"`
+	HRSeedHours         int                  `yaml:"hr_seed_hours,omitempty" json:"hr_seed_hours,omitempty"`
+	SearchPath          string               `yaml:"search_path,omitempty" json:"search_path,omitempty"`
+	SearchParam         string               `yaml:"search_param,omitempty" json:"search_param,omitempty"`
+	SearchAreaKey       string               `yaml:"search_area_key,omitempty" json:"search_area_key,omitempty"`
+	IMDbAreaVal         string               `yaml:"imdb_area_val,omitempty" json:"imdb_area_val,omitempty"`
+	DoubanAreaVal       string               `yaml:"douban_area_val,omitempty" json:"douban_area_val,omitempty"`
+	TitleAreaVal        string               `yaml:"title_area_val,omitempty" json:"title_area_val,omitempty"`
+	ExtraQuery          map[string]string    `yaml:"extra_query,omitempty" json:"extra_query,omitempty"`
+	Headers             map[string]string    `yaml:"headers,omitempty" json:"headers,omitempty"`
+	DownloadPath        string               `yaml:"download_path,omitempty" json:"download_path,omitempty"`
+	RSSPath             string               `yaml:"rss_path,omitempty" json:"rss_path,omitempty"`
+	RSSQuery            map[string]string    `yaml:"rss_query,omitempty" json:"rss_query,omitempty"`
+	AutoRSSDisabled     bool                 `yaml:"auto_rss_disabled,omitempty" json:"auto_rss_disabled,omitempty"`
+	AnnouncementConfirm *AnnouncementConfirm `yaml:"announcement_confirm,omitempty" json:"announcement_confirm,omitempty"`
+	Categories          map[string][]int     `yaml:"categories,omitempty" json:"categories,omitempty"`
+	Selectors           Selectors            `yaml:"selectors,omitempty" json:"selectors,omitempty"`
+	AuthHints           []string             `yaml:"auth_hints,omitempty" json:"auth_hints,omitempty"`
+	Notes               string               `yaml:"notes,omitempty" json:"notes,omitempty"`
+	Source              string               `yaml:"-" json:"source,omitempty"` // "builtin" | "custom"
 }
 
 // DefaultNexusPHPSelectors returns generic NexusPHP table matching heuristics.
@@ -248,6 +258,16 @@ func (s SitePreset) Clone() SitePreset {
 	if len(s.AuthHints) > 0 {
 		cp.AuthHints = append([]string(nil), s.AuthHints...)
 	}
+	if s.AnnouncementConfirm != nil {
+		ac := *s.AnnouncementConfirm
+		if len(s.AnnouncementConfirm.Body) > 0 {
+			ac.Body = make(map[string]string, len(s.AnnouncementConfirm.Body))
+			for k, v := range s.AnnouncementConfirm.Body {
+				ac.Body[k] = v
+			}
+		}
+		cp.AnnouncementConfirm = &ac
+	}
 	return cp
 }
 
@@ -391,6 +411,13 @@ func buildBuiltinCatalog() []SitePreset {
 	hdhome := nexusSite("hdhome", "HDHome (家园)", "https://hdhome.org", []string{"hdhome.org", "www.hdhome.org"}, 0, "NexusPHP 站")
 	ssd := nexusSite("ssd", "SpringSunday (不可说)", "https://springsunday.net", []string{"springsunday.net"}, 0, "CMCT / SpringSunday，NexusPHP 架构")
 	pter := nexusSite("pter", "PTerClub (猫站)", "https://pterclub.net", []string{"pterclub.net", "pterclub.com"}, 0, "NexusPHP 站")
+	pter.AnnouncementConfirm = &AnnouncementConfirm{
+		Method: "POST",
+		Path:   "/index.php",
+		Body: map[string]string{
+			"do": "confirm-news",
+		},
+	}
 	keepfrds := nexusSite("keepfrds", "KEEPFRDS (朋友)", "https://pt.keepfrds.com", []string{"pt.keepfrds.com"}, 0, "NexusPHP 站")
 	hhanclub := nexusSite("hhanclub", "HHanClub (憨憨)", "https://hhanclub.net", []string{"hhanclub.net", "hhanclub.top"}, 72, "NexusPHP 站，部分种子含 H&R")
 	ubits := nexusSite("ubits", "UBits (你堡)", "https://ubits.club", []string{"ubits.club"}, 0, "NexusPHP 站")
@@ -538,6 +565,11 @@ douban_area_val: "5"
 download_path: /download.php?id=%s
 rss_path: /torrentrss.php
 # auto_rss_disabled: false    # 少数需要专属签名 RSS 的站点可设为 true，改用手动填写 rss_url
+# announcement_confirm:       # 可选：自定义魔改站点的强制公告确认接口（默认会自动识别常见无验证码表单与 AJAX）
+#   method: POST
+#   path: /index.php
+#   body:
+#     do: confirm-news
 
 # 分类 ID 映射（可选，用于辅助识别电影/剧集/纪录片/动漫）
 categories:

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	neturl "net/url"
@@ -97,17 +96,10 @@ func (p *ptInstance) buildNexusSearchURL(req vfsplugin.SourceSearchRequest) (str
 }
 
 func (p *ptInstance) fetchNexusList(ctx context.Context, targetURL string, limit int) ([]vfsplugin.SourceItem, error) {
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "构造请求失败: %v", err)
-	}
-	p.applyHeaders(httpReq)
-
-	resp, err := p.client.Do(httpReq)
+	resp, raw, _, err := p.fetchNexusPage(ctx, targetURL, 8*1024*1024)
 	if err != nil {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "请求站点失败: %v", err)
 	}
-	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "站点 Cookie/认证失效: HTTP %d", resp.StatusCode)
@@ -123,11 +115,6 @@ func (p *ptInstance) fetchNexusList(ctx context.Context, targetURL string, limit
 		if strings.Contains(finalPath, "login.php") {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "站点已跳转登录页，请更新 Cookie")
 		}
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
-	if err != nil {
-		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "读取页面失败: %v", err)
 	}
 
 	bodyLower := strings.ToLower(string(raw))

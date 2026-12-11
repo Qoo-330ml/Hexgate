@@ -57,6 +57,14 @@ func TestBuiltinCatalogAndMatching(t *testing.T) {
 	if !ok || pter.BaseURL != "https://pterclub.net" {
 		t.Fatalf("expected pter default base_url https://pterclub.net, got %+v ok=%v", pter, ok)
 	}
+	if pter.AnnouncementConfirm == nil || pter.AnnouncementConfirm.Path != "/index.php" || pter.AnnouncementConfirm.Body["do"] != "confirm-news" {
+		t.Fatalf("expected pter announcement confirm rule, got %+v", pter.AnnouncementConfirm)
+	}
+	cloned := pter.Clone()
+	cloned.AnnouncementConfirm.Body["do"] = "mutated"
+	if pter.AnnouncementConfirm.Body["do"] != "confirm-news" {
+		t.Fatalf("expected Clone to deep-copy AnnouncementConfirm.Body")
+	}
 	if matched, ok := MatchPresetByHost(list, "pterclub.net"); !ok || matched.ID != "pter" {
 		t.Fatalf("expected pterclub.net match, got %+v ok=%v", matched, ok)
 	}

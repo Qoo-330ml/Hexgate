@@ -119,6 +119,13 @@ func (p *ptPlugin) Manifest() vfsplugin.Manifest {
 					Help:    "auto（推荐）：优先走 RSS（手填或自动拼），失败再回退网页列表；rss_only：仅走 RSS；web_only：仅抓网页列表",
 				},
 				{
+					Key:     "auto_confirm_announcement",
+					Label:   "自动确认站点强制公告",
+					Type:    "boolean",
+					Default: true,
+					Help:    "当站点因未读强制公告将页面重定向回首页时，自动提交无验证码的确认动作并重试原请求（同时在日志记录公告摘要）",
+				},
+				{
 					Key:         "user_agent",
 					Label:       "User-Agent",
 					Type:        "text",
@@ -169,6 +176,9 @@ func (p *ptPlugin) ExecutePluginAction(ctx context.Context, actionID string, par
 			"user_agent":       extraString(params, "user_agent"),
 			"site_config_yaml": extraString(params, "site_config_yaml"),
 			"proxy_url":        extraString(params, "proxy_url"),
+		}
+		if rawAutoConfirm, ok := params["auto_confirm_announcement"]; ok {
+			extra["auto_confirm_announcement"] = rawAutoConfirm
 		}
 		tmpCfg := vfsplugin.InstanceConfig{
 			ID:      "tmp-discover-rss",
@@ -246,13 +256,14 @@ func (p *ptPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig
 			PluginKind: vfsplugin.Kind("pt"),
 			Name:       cfg.Name,
 		},
-		siteCfg:   siteCfg,
-		baseURL:   strings.TrimRight(baseURL, "/"),
-		apiURL:    strings.TrimRight(apiURL, "/"),
-		passkey:   passkey,
-		rssURL:    rssURL,
-		feedMode:  feedMode,
-		userAgent: ua,
+		siteCfg:                 siteCfg,
+		baseURL:                 strings.TrimRight(baseURL, "/"),
+		apiURL:                  strings.TrimRight(apiURL, "/"),
+		passkey:                 passkey,
+		rssURL:                  rssURL,
+		feedMode:                feedMode,
+		userAgent:               ua,
+		autoConfirmAnnouncement: extraBoolDefault(cfg.Extra, "auto_confirm_announcement", true),
 		client: &http.Client{
 			Transport: transport,
 			Timeout:   30 * time.Second,
@@ -279,16 +290,20 @@ func (p *ptPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig
 
 type ptInstance struct {
 	vfsplugin.BaseNonStorageInstance
-	siteCfg   SiteConfig
-	baseURL   string
-	apiURL    string
-	cookie    string
-	apiKey    string
-	passkey   string
-	rssURL    string
-	feedMode  string
-	userAgent string
-	client    *http.Client
+	siteCfg                 SiteConfig
+	baseURL                 string
+	apiURL                  string
+	cookie                  string
+	apiKey                  string
+	passkey                 string
+	rssURL                  string
+	feedMode                string
+	userAgent               string
+	autoConfirmAnnouncement bool
+	client                  *http.Client
+
+	announcementMu            sync.Mutex
+	lastAnnouncementConfirmAt time.Time
 
 	rssMu             sync.Mutex
 	discoveredPasskey string
@@ -503,6 +518,32 @@ func (p *ptInstance) FetchSourcePayload(ctx context.Context, req vfsplugin.Sourc
 	}
 	meta, err := vfsplugin.ParseTorrentMeta(raw)
 	if err != nil {
+		// If downloading from this trusted site returned a mandatory announcement HTML page,
+		// acknowledge it once and retry the torrent download.
+		if p.isTrustedOrigin(dlURL) && p.autoConfirmAnnouncement && strings.TrimSpace(p.cookie) != "" {
+			bodyStr := string(raw)
+			if isMandatoryAnnouncementPage(resp, bodyStr) && !hasVerificationChallenge(bodyStr) {
+				if confirmed, cErr := p.tryConfirmMandatoryAnnouncement(ctx, resp, bodyStr); cErr == nil && confirmed {
+					if retryReq, rErr := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil); rErr == nil {
+						p.applyHeaders(retryReq)
+						if retryResp, doErr := p.client.Do(retryReq); doErr == nil {
+							defer retryResp.Body.Close()
+							if retryResp.StatusCode < 400 {
+								if retryRaw, readErr := io.ReadAll(io.LimitReader(retryResp.Body, vfsplugin.MaxTorrentBytes+1)); readErr == nil && len(retryRaw) <= vfsplugin.MaxTorrentBytes {
+									if retryMeta, parseErr := vfsplugin.ParseTorrentMeta(retryRaw); parseErr == nil {
+										raw = retryRaw
+										meta = retryMeta
+										err = nil
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if err != nil {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "种子 Bencode 校验失败（可能 Cookie 失效返回了登录页）: %v", err)
 	}
 	return &vfsplugin.SourcePayloadResponse{
@@ -527,6 +568,40 @@ func extraString(extra map[string]any, key string) string {
 		return val
 	default:
 		return fmt.Sprintf("%v", val)
+	}
+}
+
+func extraBoolDefault(extra map[string]any, key string, def bool) bool {
+	if extra == nil {
+		return def
+	}
+	v, ok := extra[key]
+	if !ok || v == nil {
+		return def
+	}
+	switch val := v.(type) {
+	case bool:
+		return val
+	case string:
+		s := strings.ToLower(strings.TrimSpace(val))
+		if s == "" {
+			return def
+		}
+		if s == "false" || s == "0" || s == "no" || s == "off" {
+			return false
+		}
+		if s == "true" || s == "1" || s == "yes" || s == "on" {
+			return true
+		}
+		return def
+	case int:
+		return val != 0
+	case int64:
+		return val != 0
+	case float64:
+		return val != 0
+	default:
+		return def
 	}
 }
 

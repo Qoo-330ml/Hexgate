@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
@@ -492,13 +493,24 @@ func TestDiscoverPasskeyWithHTMLEntityAndParentheticalHint(t *testing.T) {
 	}
 }
 
-func TestDiscoverRSSActionDiagnosesAnnouncementRedirect(t *testing.T) {
+func TestDiscoverRSSActionDiagnosesAnnouncementRedirectWhenDisabledOrCaptcha(t *testing.T) {
+	confirmHits := 0
+	var captchaMode bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			confirmHits++
+			_, _ = w.Write([]byte(`"ok"`))
+			return
+		}
 		switch r.URL.Path {
 		case "/usercp.php", "/getrss.php":
 			http.Redirect(w, r, "/index.php?returnto="+strings.TrimPrefix(r.URL.Path, "/"), http.StatusFound)
 		case "/index.php":
-			_, _ = w.Write([]byte(`<html><body><form>我已知悉以上公告内容 <input type="submit" value="确定"/></form></body></html>`))
+			if captchaMode {
+				_, _ = w.Write([]byte(`<html><body><form action="/index.php" method="post">我已知悉以上公告内容 <input name="captcha"/><button type="submit">确定</button></form></body></html>`))
+				return
+			}
+			_, _ = w.Write([]byte(`<html><body><form action="/index.php" method="post">我已知悉以上公告内容 <input type="submit" value="确定"/></form></body></html>`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -506,16 +518,169 @@ func TestDiscoverRSSActionDiagnosesAnnouncementRedirect(t *testing.T) {
 	defer srv.Close()
 
 	plug := &ptPlugin{}
+	// 1. Disabled switch must not submit confirmation and must diagnose announcement.
 	_, err := plug.ExecutePluginAction(context.Background(), "discover_rss", map[string]any{
-		"site_id":  "pter",
+		"site_id":                   "pter",
+		"driver":                    "nexusphp",
+		"base_url":                  srv.URL,
+		"token":                     "c_secure_uid=1",
+		"auto_confirm_announcement": false,
+	})
+	if err == nil || !strings.Contains(err.Error(), "强制公告") {
+		t.Fatalf("expected mandatory announcement diagnostic when disabled, got: %v", err)
+	}
+	if confirmHits != 0 {
+		t.Fatalf("expected 0 confirm POSTs when disabled, got %d", confirmHits)
+	}
+
+	// 2. CAPTCHA-gated announcement must never be auto-confirmed even when enabled.
+	captchaMode = true
+	_, err = plug.ExecutePluginAction(context.Background(), "discover_rss", map[string]any{
+		"site_id":                   "pter",
+		"driver":                    "nexusphp",
+		"base_url":                  srv.URL,
+		"token":                     "c_secure_uid=1",
+		"auto_confirm_announcement": true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "验证码") {
+		t.Fatalf("expected captcha diagnostic, got: %v", err)
+	}
+	if confirmHits != 0 {
+		t.Fatalf("expected 0 confirm POSTs when captcha present, got %d", confirmHits)
+	}
+}
+
+func TestAutoConfirmAnnouncementPTerAJAXAndSearchRetry(t *testing.T) {
+	const fakePasskey = "aa11bb22cc33dd44ee55ff6677889900"
+	var mu sync.Mutex
+	confirmed := false
+	confirmCalls := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		isConfirmed := confirmed
+		mu.Unlock()
+
+		if r.URL.Path == "/index.php" && r.Method == http.MethodPost {
+			_ = r.ParseForm()
+			if r.FormValue("do") == "confirm-news" {
+				mu.Lock()
+				confirmed = true
+				confirmCalls++
+				mu.Unlock()
+				_, _ = w.Write([]byte(`"ok"`))
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		if !isConfirmed && (r.URL.Path == "/usercp.php" || r.URL.Path == "/torrents.php") {
+			http.Redirect(w, r, "/index.php?returnto="+strings.TrimPrefix(r.URL.Path, "/"), http.StatusFound)
+			return
+		}
+
+		switch r.URL.Path {
+		case "/index.php":
+			_, _ = w.Write([]byte(`<html><body><div>最近消息：2026 新站规通知</div><span>我已知悉以上公告内容</span><script>jQuery.post('index.php', { do: "confirm-news" })</script></body></html>`))
+		case "/usercp.php":
+			_, _ = w.Write([]byte(`<html><body><table><tr><td>密钥</td><td>` + fakePasskey + `</td></tr></table></body></html>`))
+		case "/torrents.php":
+			_, _ = w.Write([]byte(`<html><body><table class="torrents"><tr><td><a href="details.php?id=99">Test.Movie.2026.1080p</a></td><td><a href="download.php?id=99">DL</a></td><td>2.5 GiB</td></tr></table></body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	plug := &ptPlugin{}
+	// Test generic AJAX detection on a custom site without builtin AnnouncementConfirm rule.
+	resp, err := plug.ExecutePluginAction(context.Background(), "discover_rss", map[string]any{
+		"site_id":  "custom_ajax_site",
 		"driver":   "nexusphp",
 		"base_url": srv.URL,
 		"token":    "c_secure_uid=1",
 	})
-	if err == nil {
-		t.Fatalf("expected error when redirected to mandatory announcement")
+	if err != nil {
+		t.Fatalf("discover_rss failed: %v", err)
 	}
-	if !strings.Contains(err.Error(), "强制公告") {
-		t.Fatalf("expected mandatory announcement diagnostic in error, got: %v", err)
+	if !resp.OK || resp.Data["passkey"] != fakePasskey || resp.Data["announcement_confirmed"] != true {
+		t.Fatalf("unexpected discover_rss response: %+v", resp)
+	}
+	if confirmCalls != 1 {
+		t.Fatalf("expected 1 confirm call, got %d", confirmCalls)
+	}
+
+	// Reset server state and test PTerClub preset during SearchSources (/torrents.php).
+	mu.Lock()
+	confirmed = false
+	confirmCalls = 0
+	mu.Unlock()
+
+	rawInst, err := plug.BuildInstance(context.Background(), vfsplugin.InstanceConfig{
+		ID:      "pt-pterclub",
+		Name:    "PTerClub",
+		Type:    "pt",
+		BaseURL: srv.URL,
+		Token:   "c_secure_uid=1",
+		Extra:   map[string]any{"site_id": "pter", "driver": "nexusphp"},
+	})
+	if err != nil {
+		t.Fatalf("BuildInstance failed: %v", err)
+	}
+	inst := rawInst.(*ptInstance)
+	defer inst.Close()
+
+	searchResp, err := inst.SearchSources(context.Background(), vfsplugin.SourceSearchRequest{Query: "Test.Movie"})
+	if err != nil {
+		t.Fatalf("SearchSources failed after announcement redirect: %v", err)
+	}
+	if len(searchResp.Items) != 1 || searchResp.Items[0].ExternalID != "99" {
+		t.Fatalf("unexpected search items after confirm: %+v", searchResp.Items)
+	}
+	if confirmCalls != 1 {
+		t.Fatalf("expected 1 confirm call during search, got %d", confirmCalls)
+	}
+}
+
+func TestAutoConfirmAnnouncementGenericHTMLForm(t *testing.T) {
+	const fakePasskey = "1234567890abcdef1234567890abcdef"
+	confirmed := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/confirm.php" && r.Method == http.MethodPost {
+			_ = r.ParseForm()
+			if r.FormValue("readed") == "1" && r.FormValue("confirm_news") == "yes" {
+				confirmed = true
+				http.Redirect(w, r, "/index.php", http.StatusFound)
+				return
+			}
+		}
+		if !confirmed && r.URL.Path == "/usercp.php" {
+			http.Redirect(w, r, "/index.php?returnto=usercp.php", http.StatusFound)
+			return
+		}
+		switch r.URL.Path {
+		case "/index.php":
+			_, _ = w.Write([]byte(`<html><body><form action="/confirm.php" method="post"><input type="hidden" name="readed" value="1"/><input type="checkbox" name="confirm_news" value="yes" checked/>我已知悉以上公告内容<button type="submit">确定</button></form></body></html>`))
+		case "/usercp.php":
+			_, _ = w.Write([]byte(`<html><body><table><tr><td>Passkey</td><td>` + fakePasskey + `</td></tr></table></body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	plug := &ptPlugin{}
+	resp, err := plug.ExecutePluginAction(context.Background(), "discover_rss", map[string]any{
+		"site_id":  "custom_form_site",
+		"driver":   "nexusphp",
+		"base_url": srv.URL,
+		"token":    "c_secure_uid=1",
+	})
+	if err != nil {
+		t.Fatalf("discover_rss with generic HTML form failed: %v", err)
+	}
+	if !resp.OK || resp.Data["passkey"] != fakePasskey || resp.Data["announcement_confirmed"] != true {
+		t.Fatalf("unexpected generic form response: %+v", resp)
 	}
 }
