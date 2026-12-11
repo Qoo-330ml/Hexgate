@@ -16,6 +16,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
@@ -114,7 +115,11 @@ func qrcode115Result(c *gin.Context) {
 
 	client, err := pluginhost.Default().EnsureClient(c.Request.Context(), "115")
 	if err != nil {
-		store.LogSystem("error", "115", fmt.Sprintf("115 Cookie 扫码登录失败 | 客户端=%s | 阶段=连接 115 插件 | 错误=%v", firstNonEmpty(req.App, "默认"), err))
+		hexlog.New("error", "115", "115.qr_login_failed").
+			Narrative("115 Cookie 扫码登录失败（无法连接 115 插件）").
+			Group("登录", hexlog.F("客户端", firstNonEmpty(req.App, "默认")), hexlog.F("阶段", "连接 115 插件")).
+			Error(err).
+			Emit(store)
 		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
 		return
 	}
@@ -124,7 +129,11 @@ func qrcode115Result(c *gin.Context) {
 		"display_name": req.DisplayName,
 	})
 	if err != nil {
-		store.LogSystem("error", "115", fmt.Sprintf("115 Cookie 扫码登录失败 | 客户端=%s | 阶段=获取登录凭证 | 错误=%v", firstNonEmpty(req.App, "默认"), err))
+		hexlog.New("error", "115", "115.qr_login_failed").
+			Narrative("115 Cookie 扫码登录失败（获取登录凭证出错）").
+			Group("登录", hexlog.F("客户端", firstNonEmpty(req.App, "默认")), hexlog.F("阶段", "获取登录凭证")).
+			Error(err).
+			Emit(store)
 		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
 		return
 	}
@@ -134,9 +143,15 @@ func qrcode115Result(c *gin.Context) {
 		accountLabel = ""
 	}
 	if accountLabel != "" {
-		store.LogSystem("success", "115", fmt.Sprintf("115 Cookie 扫码登录成功 | 账号=%s | 客户端=%s", accountLabel, firstNonEmpty(req.App, "默认")))
+		hexlog.New("success", "115", "115.qr_login_ok").
+			Narrative("115 账号「%s」已通过扫码完成 Cookie 登录", accountLabel).
+			Group("登录", hexlog.F("账号", accountLabel), hexlog.F("客户端", firstNonEmpty(req.App, "默认"))).
+			Emit(store)
 	} else {
-		store.LogSystem("success", "115", fmt.Sprintf("115 Cookie 扫码登录成功 | 客户端=%s", firstNonEmpty(req.App, "默认")))
+		hexlog.New("success", "115", "115.qr_login_ok").
+			Narrative("已通过扫码完成 115 Cookie 登录（客户端：%s）", firstNonEmpty(req.App, "默认")).
+			Group("登录", hexlog.F("客户端", firstNonEmpty(req.App, "默认"))).
+			Emit(store)
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"state": true,
@@ -186,7 +201,11 @@ func signIn115(c *gin.Context) {
 	for _, cookieEntry := range activeCookies {
 		d, err := dualdriver.NewCookie115DualDriver(cookieEntry.Name, cookieEntry.Cookie, cfg.Cookies.QPS, "")
 		if err != nil {
-			store.LogSystem("warn", "115", fmt.Sprintf("115 手动签到失败 | 账号=%s | 阶段=初始化驱动 | 错误=%v", cookieEntry.Name, err))
+			hexlog.New("warn", "115", "115.signin_failed").
+				Narrative("115 账号「%s」手动签到失败（初始化驱动出错）", cookieEntry.Name).
+				Group("账号", hexlog.F("名称", cookieEntry.Name), hexlog.F("方式", "手动签到")).
+				Error(err).
+				Emit(store)
 			results = append(results, signInResult{Name: cookieEntry.Name, Success: false, Error: err.Error()})
 			allSuccess = false
 			continue
@@ -194,20 +213,30 @@ func signIn115(c *gin.Context) {
 
 		result, err := d.SignIn(context.Background())
 		if err != nil {
-			store.LogSystem("warn", "115", fmt.Sprintf("115 手动签到失败 | 账号=%s | 阶段=请求签到接口 | 错误=%v", cookieEntry.Name, err))
+			hexlog.New("warn", "115", "115.signin_failed").
+				Narrative("115 账号「%s」手动签到失败（签到接口请求异常）", cookieEntry.Name).
+				Group("账号", hexlog.F("名称", cookieEntry.Name), hexlog.F("方式", "手动签到")).
+				Error(err).
+				Emit(store)
 			results = append(results, signInResult{Name: cookieEntry.Name, Success: false, Error: err.Error()})
 			allSuccess = false
 			continue
 		}
 
 		if !result.Success {
-			store.LogSystem("warn", "115", fmt.Sprintf("115 手动签到失败 | 账号=%s | 原因=%s", cookieEntry.Name, result.Msg))
+			hexlog.New("warn", "115", "115.signin_failed").
+				Narrative("115 账号「%s」手动签到未成功：%s", cookieEntry.Name, result.Msg).
+				Group("账号", hexlog.F("名称", cookieEntry.Name), hexlog.F("返回信息", result.Msg)).
+				Emit(store)
 			results = append(results, signInResult{Name: cookieEntry.Name, Success: false, Error: result.Msg})
 			allSuccess = false
 			continue
 		}
 
-		store.LogSystem("success", "115", fmt.Sprintf("115 手动签到成功 | 账号=%s | 结果=%s", cookieEntry.Name, result.Msg))
+		hexlog.New("success", "115", "115.signin_ok").
+			Narrative("115 账号「%s」手动签到成功：%s", cookieEntry.Name, result.Msg).
+			Group("账号", hexlog.F("名称", cookieEntry.Name), hexlog.F("签到回执", result.Msg)).
+			Emit(store)
 		results = append(results, signInResult{
 			Name:    cookieEntry.Name,
 			Success: result.Success,
@@ -276,12 +305,19 @@ func cookie115AccountInfo(c *gin.Context) {
 		"client_id":    clientID,
 	})
 	if err != nil {
-		store.LogSystem("warn", "115", fmt.Sprintf("获取 115 Cookie 账号信息失败 | 账号=%s | 错误=%v", firstNonEmpty(req.AccountName, "未命名"), err))
+		hexlog.New("warn", "115", "115.account_info_failed").
+			Narrative("查询 115 Cookie 账号「%s」信息失败", firstNonEmpty(req.AccountName, "未命名")).
+			Group("账号", hexlog.F("名称", firstNonEmpty(req.AccountName, "未命名"))).
+			Error(err).
+			Emit(store)
 		c.JSON(http.StatusOK, gin.H{"error": err.Error()})
 		return
 	}
 
-	store.LogSystem("success", "115", fmt.Sprintf("获取 115 Cookie 账号信息成功 | 账号=%s | 用户名=%v", firstNonEmpty(req.AccountName, "未命名"), resp.Data["user_name"]))
+	hexlog.New("success", "115", "115.account_info_ok").
+		Narrative("已验证 115 Cookie 账号「%s」（网盘昵称：%v）", firstNonEmpty(req.AccountName, "未命名"), resp.Data["user_name"]).
+		Group("账号", hexlog.F("名称", firstNonEmpty(req.AccountName, "未命名")), hexlog.F("昵称", fmt.Sprintf("%v", resp.Data["user_name"]))).
+		Emit(store)
 	c.JSON(http.StatusOK, resp.Data)
 }
 
@@ -464,7 +500,11 @@ func saveFolderBrowserCache(dir database.RemoteDirCache, folders []database.Remo
 		return
 	}
 	if err := store.RemoteFolders.ReplaceChildren(store.DB, dir, folders); err != nil {
-		store.LogSystem("warn", "115", fmt.Sprintf("保存 115 目录缓存失败 | 驱动=%s | 路径=%s | 错误=%v", firstNonEmpty(dir.DriverName, "默认"), firstNonEmpty(dir.Path, "/"), err))
+		hexlog.New("warn", "115", "115.dir_cache_failed").
+			Narrative("写入 115 目录「%s」本地缓存失败", firstNonEmpty(dir.Path, "/")).
+			Group("缓存", hexlog.F("驱动", firstNonEmpty(dir.DriverName, "默认")), hexlog.Mono("路径", firstNonEmpty(dir.Path, "/"))).
+			Error(err).
+			Emit(store)
 	}
 }
 

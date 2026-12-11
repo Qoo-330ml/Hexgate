@@ -20,6 +20,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/emby"
 	"github.com/Qoo-330ml/Hexgate/internal/embymonitor"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/httpx"
 	"github.com/Qoo-330ml/Hexgate/internal/iplocation"
 	"gorm.io/gorm"
@@ -84,7 +85,12 @@ func embyUserIPThreshold(userID string) int {
 
 func recordConcurrentIPBan(state embymonitor.SessionState, count int) {
 	recordEmbyUserBanState(state.UserID, state.UserName, banReasonConcurrentIP, "多 IP 并发播放封禁")
-	store.LogSystem("info", "ban", fmt.Sprintf("多 IP 并发播放封禁已记录 | 用户=%s | 会话=%d | IP=%s", firstNonEmpty(state.UserName, state.UserID), count, firstNonEmpty(state.IP, "未知")))
+	userLabel := firstNonEmpty(state.UserName, state.UserID)
+	hexlog.New("info", "ban", "ban.concurrent_ip_recorded").
+		Narrative("已记录用户「%s」的多 IP 并发播放封禁状态（同时活跃 %d 个会话，IP %s）", userLabel, count, firstNonEmpty(state.IP, "未知")).
+		Metric("活跃会话", fmt.Sprintf("%d 个", count), "bad").
+		Group("风控", hexlog.F("用户", userLabel), hexlog.Mono("IP", firstNonEmpty(state.IP, "未知")), hexlog.F("规则", "多 IP 并发播放")).
+		Emit(store)
 }
 
 func recordEmbyUserBanState(userID, userName, reason, message string) {

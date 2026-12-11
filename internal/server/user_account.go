@@ -13,6 +13,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/emby"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 type embyUserResponse struct {
@@ -178,9 +179,16 @@ func deleteEmbyUserLocal(c *gin.Context) {
 	}
 
 	if err := removePersonalGuestCookie(userID); err != nil {
-		store.LogSystem("warn", "user", fmt.Sprintf("删除 Hexgate 用户记录后清理访客绑定失败 | 用户=%s | 错误=%v", userLabel, err))
+		hexlog.New("warn", "user", "user.guest_unbind_failed").
+			Narrative("删除用户「%s」后清理其访客号池绑定失败", userLabel).
+			Group("用户", hexlog.F("名称", userLabel)).
+			Error(err).
+			Emit(store)
 	}
-	store.LogSystem("info", "user", fmt.Sprintf("删除 Hexgate 用户记录 | 用户=%s", userLabel))
+	hexlog.New("info", "user", "user.deleted").
+		Narrative("已删除 Hexgate 用户记录「%s」", userLabel).
+		Group("用户", hexlog.F("名称", userLabel)).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "Hexgate 用户记录已删除"})
 }
 
@@ -221,7 +229,11 @@ func setEmbyUserDisabled(c *gin.Context) {
 	} else {
 		clearEmbyUserBanState(userID, "")
 	}
-	store.LogSystem("info", "ban", fmt.Sprintf("Emby 用户%s | 用户=%s", action, embyUserNameForLog(userID)))
+	targetUser := embyUserNameForLog(userID)
+	hexlog.New("info", "ban", "ban.user_status_changed").
+		Narrative("已对 Emby 用户「%s」执行%s", targetUser, action).
+		Group("用户", hexlog.F("名称", targetUser), hexlog.F("操作", action)).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "Emby 用户状态已更新", "disabled": req.Disabled})
 }
 
@@ -264,7 +276,11 @@ func setEmbyUserExpiry(c *gin.Context) {
 	} else if expiresAt != nil {
 		action = "设置到期时间 " + expiresAt.Format("2006-01-02")
 	}
-	store.LogSystem("info", "user", fmt.Sprintf("Emby 用户%s | 用户=%s", action, embyUserNameForLog(userID)))
+	targetUser := embyUserNameForLog(userID)
+	hexlog.New("info", "user", "user.policy_updated").
+		Narrative("已更新 Emby 用户「%s」状态：%s", targetUser, action).
+		Group("用户", hexlog.F("名称", targetUser), hexlog.F("变更", action)).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "用户到期设置已更新"})
 }
 
@@ -298,7 +314,11 @@ func setEmbyUserIPThreshold(c *gin.Context) {
 	if req.IPThreshold > 0 {
 		action = fmt.Sprintf("设置 IP 阈值 %d", req.IPThreshold)
 	}
-	store.LogSystem("info", "user", fmt.Sprintf("Emby 用户%s | 用户=%s", action, embyUserNameForLog(userID)))
+	targetUser := embyUserNameForLog(userID)
+	hexlog.New("info", "user", "user.policy_updated").
+		Narrative("已更新 Emby 用户「%s」状态：%s", targetUser, action).
+		Group("用户", hexlog.F("名称", targetUser), hexlog.F("变更", action)).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "IP 阈值已更新", "ip_threshold": req.IPThreshold})
 }
 
@@ -328,7 +348,11 @@ func batchAddEmbyUserExpiry(c *gin.Context) {
 			success++
 		}
 	}
-	store.LogSystem("info", "user", fmt.Sprintf("批量增加 Emby 用户到期天数 | 天数=%d | 成功=%d", req.Days, success))
+	hexlog.New("info", "user", "user.batch_extend_expiry").
+		Narrative("已为 %d 位 Emby 用户批量延长有效期 %d 天", success, req.Days).
+		Metric("生效人数", fmt.Sprintf("%d 人", success), "good").
+		Metric("延长天数", fmt.Sprintf("+%d 天", req.Days)).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "批量到期时间已更新", "success_count": success})
 }
 
@@ -350,7 +374,10 @@ func batchClearEmbyUserExpiry(c *gin.Context) {
 			success++
 		}
 	}
-	store.LogSystem("info", "user", fmt.Sprintf("批量清除 Emby 用户到期时间 | 成功=%d", success))
+	hexlog.New("info", "user", "user.batch_clear_expiry").
+		Narrative("已为 %d 位 Emby 用户批量清除到期时间限制", success).
+		Metric("生效人数", fmt.Sprintf("%d 人", success), "good").
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "批量到期时间已清除", "success_count": success})
 }
 
@@ -372,7 +399,10 @@ func batchSetEmbyUserNeverExpire(c *gin.Context) {
 			success++
 		}
 	}
-	store.LogSystem("info", "user", fmt.Sprintf("批量设置 Emby 用户永不过期 | 成功=%d", success))
+	hexlog.New("info", "user", "user.batch_never_expire").
+		Narrative("已将 %d 位 Emby 用户批量设为永不过期", success).
+		Metric("生效人数", fmt.Sprintf("%d 人", success), "good").
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "批量永不过期已设置", "success_count": success})
 }
 

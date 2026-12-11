@@ -1,6 +1,8 @@
 package organizer
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +10,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
@@ -56,7 +59,10 @@ func (s *Service) createPipelineOrganizerRecord(taskIndex int, task gcfg.Organiz
 		}
 	}
 	if err := s.store.CreateOrganizerRecord(record); err != nil {
-		s.log("warn", "写入整理记录失败 | 文件=%s | 错误=%v", originalName, err)
+		s.emitEvent(context.Background(), hexlog.New("warn", "organizer", "organizer.record_create_failed").
+			Narrative("写入「%s」的整理历史记录失败", originalName).
+			Group("文件", hexlog.Mono("原路径", originalPath)).
+			Error(err))
 		return 0
 	}
 	return record.ID
@@ -73,7 +79,10 @@ func (s *Service) updateOrganizerRecord(id uint, values map[string]any) {
 		}
 	}
 	if err := s.store.UpdateOrganizerRecord(id, values); err != nil {
-		s.log("warn", "更新整理记录失败 | 记录=#%d | 错误=%v", id, err)
+		s.emitEvent(context.Background(), hexlog.New("warn", "organizer", "organizer.record_update_failed").
+			Narrative("更新整理记录 #%d 失败", id).
+			Group("记录", hexlog.Mono("记录 ID", fmt.Sprintf("#%d", id))).
+			Error(err))
 	}
 }
 
@@ -123,12 +132,18 @@ func (s *Service) recordOrganizerFailure(kind, originalName, originalPath, messa
 	}
 	path := s.FailedRecordPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		s.log("warn", "创建整理失败记录目录失败 | 路径=%s | 错误=%v", filepath.Dir(path), err)
+		s.emitEvent(context.Background(), hexlog.New("warn", "organizer", "organizer.fail_log_io_failed").
+			Narrative("创建整理失败记录目录失败").
+			Group("路径", hexlog.Mono("目录", filepath.Dir(path))).
+			Error(err))
 		return
 	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
-		s.log("warn", "打开整理失败记录文件失败 | 路径=%s | 错误=%v", path, err)
+		s.emitEvent(context.Background(), hexlog.New("warn", "organizer", "organizer.fail_log_io_failed").
+			Narrative("打开整理失败记录文件失败").
+			Group("路径", hexlog.Mono("文件", path)).
+			Error(err))
 		return
 	}
 	defer file.Close()
@@ -140,7 +155,10 @@ func (s *Service) recordOrganizerFailure(kind, originalName, originalPath, messa
 		sanitizeFailedRecordField(message),
 	}, "\t") + "\n"
 	if _, err := file.WriteString(line); err != nil {
-		s.log("warn", "写入整理失败记录文件失败 | 路径=%s | 错误=%v", path, err)
+		s.emitEvent(context.Background(), hexlog.New("warn", "organizer", "organizer.fail_log_io_failed").
+			Narrative("写入整理失败记录文件失败").
+			Group("路径", hexlog.Mono("文件", path)).
+			Error(err))
 	}
 }
 

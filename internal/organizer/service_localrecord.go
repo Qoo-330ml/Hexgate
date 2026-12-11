@@ -9,6 +9,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
@@ -36,7 +37,10 @@ func (s *Service) ReorganizeRecord(ctx context.Context, id uint, req ManualReorg
 	}
 	tmdb := NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
 	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
-		s.log("warn", "TMDB 代理配置无效，已忽略 | 代理=%s | 错误=%v", cfg.System.Proxy, err)
+		s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.proxy_invalid").
+			Narrative("TMDB 代理配置无效，已跳过代理直接连接").
+			Group("代理", hexlog.Mono("配置值", cfg.System.Proxy)).
+			Error(err))
 	}
 	match, err := tmdb.GetByID(ctx, req.MediaType, req.TMDBID)
 	if err != nil {
@@ -131,7 +135,10 @@ func (s *Service) ReorganizeRecord(ctx context.Context, id uint, req ManualReorg
 	}
 	if file.PickCode != "" && s.store.PathPickCodes != nil {
 		if err := s.store.SetPathPickCode(finalPath, file.PickCode); err != nil {
-			s.log("warn", "更新手动整理文件 PickCode 缓存失败 | 路径=%s | 错误=%v", finalPath, err)
+			s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.pickcode_cache_failed").
+				Narrative("更新手动整理后文件的 PickCode 缓存失败").
+				Group("文件", hexlog.Mono("路径", finalPath), hexlog.Mono("PickCode", file.PickCode)).
+				Error(err))
 		}
 	}
 	s.recordOrganizerFailure("manual_reorganize", record.OriginalName, record.OriginalPath, "手动重新整理")
@@ -207,7 +214,11 @@ func (s *Service) reorganizeLocalRecord(ctx context.Context, tmdb *TMDBClient, r
 	}
 	s.recordOrganizerFailure("manual_reorganize", record.OriginalName, record.OriginalPath, "手动重新整理")
 	s.recordManualCorrection(record, parsed, match)
-	s.log("info", "本地整理记录已手动重新整理 | 记录=#%d | 原路径=%s | 新路径=%s", record.ID, currentPath, destPath)
+	s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.manual_reorganize_local").
+		Narrative("已手动将本地记录 #%d 重新整理至《%s》（%s）", record.ID, match.Title, hexlog.PathLeaf(destPath)).
+		FlowLabeled("手动重整", currentPath, destPath).
+		Group("媒体", hexlog.F("类型", hexlog.MediaTypeLabel(req.MediaType)), hexlog.F("标题", match.Title), hexlog.Mono("TMDB", fmt.Sprintf("#%d", match.ID))).
+		Group("记录", hexlog.Mono("记录 ID", fmt.Sprintf("#%d", record.ID)), hexlog.F("方式", localOpName(task.LocalMode))))
 	s.scrapeLocalMetadata(ctx, tmdb, task, match, destPath, parsed)
 	return s.store.GetOrganizerRecord(record.ID)
 }

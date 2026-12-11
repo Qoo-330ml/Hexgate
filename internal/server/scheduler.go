@@ -12,6 +12,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 type scheduledTaskMeta struct {
@@ -132,18 +133,28 @@ func reloadCronScheduler() {
 		id, err := cronScheduler.AddFunc(cronExpr, func() {
 			cronCfg, cronErr := gcfg.Load(configPath)
 			if cronErr != nil {
-				store.LogSystem("error", "strm", fmt.Sprintf("定时 STRM 任务加载配置失败 | 任务=%s | 错误=%v", taskLabel, cronErr))
+				hexlog.New("error", "strm", "cron.strm_config_failed").
+					Narrative("定时触发 STRM 任务 %s 时加载配置失败", taskLabel).
+					Group("调度", hexlog.F("任务", taskLabel), hexlog.Mono("Cron", cronExpr)).
+					Error(cronErr).
+					Emit(store)
 				return
 			}
 			if missing := cronCfg.CheckStrmReady(); len(missing) > 0 {
-				store.LogSystem("warn", "strm", fmt.Sprintf("跳过定时 STRM 任务 | 任务=%s | 原因=系统设置未完成：%s", taskLabel, strings.Join(missing, "；")))
+				hexlog.New("warn", "strm", "cron.strm_skipped").
+					Narrative("已跳过定时 STRM 任务 %s（系统设置尚未完成：%s）", taskLabel, strings.Join(missing, "；")).
+					Group("调度", hexlog.F("任务", taskLabel), hexlog.Mono("Cron", cronExpr)).
+					Emit(store)
 				return
 			}
 
 			strmMu.Lock()
 			if strmRunning {
 				strmMu.Unlock()
-				store.LogSystem("warn", "strm", fmt.Sprintf("跳过定时 STRM 任务 | 任务=%s | 原因=已有 STRM 生成任务正在运行", taskLabel))
+				hexlog.New("warn", "strm", "cron.strm_skipped").
+					Narrative("已跳过定时 STRM 任务 %s（当前已有其他 STRM 任务正在执行）", taskLabel).
+					Group("调度", hexlog.F("任务", taskLabel), hexlog.Mono("Cron", cronExpr)).
+					Emit(store)
 				return
 			}
 			ctx, cancel := context.WithCancel(context.Background())
@@ -152,12 +163,19 @@ func reloadCronScheduler() {
 			strmCancel = cancel
 			strmMu.Unlock()
 
-			store.LogSystem("info", "strm", fmt.Sprintf("定时触发 STRM 任务 | 任务=%s | 计划=%s", taskLabel, cronExpr))
+			hexlog.New("info", "strm", "cron.strm_triggered").
+				Narrative("已按计划自动触发 STRM 任务 %s", taskLabel).
+				Group("调度", hexlog.F("任务", taskLabel), hexlog.Mono("Cron", cronExpr)).
+				Emit(store)
 			go runScheduledStrmGeneration(ctx, taskIndex)
 		})
 
 		if err != nil {
-			store.LogSystem("error", "strm", fmt.Sprintf("注册定时 STRM 任务失败 | 任务=%s | 计划=%s | 错误=%v", taskLabel, task.CronExpr, err))
+			hexlog.New("error", "strm", "cron.register_failed").
+				Narrative("注册 STRM 定时任务 %s 失败（计划表达式：%s）", taskLabel, task.CronExpr).
+				Group("调度", hexlog.F("任务", taskLabel), hexlog.Mono("Cron", task.CronExpr)).
+				Error(err).
+				Emit(store)
 			continue
 		}
 
@@ -183,16 +201,30 @@ func reloadCronScheduler() {
 
 		id, err := cronScheduler.AddFunc(cronExpr, func() {
 			if orgService == nil {
-				store.LogSystem("error", "organizer", fmt.Sprintf("跳过定时识别整理任务 | 任务=%s | 原因=识别整理服务未初始化", taskLabel))
+				hexlog.New("error", "organizer", "cron.organizer_skipped").
+					Narrative("已跳过定时识别整理任务 %s（整理服务尚未初始化）", taskLabel).
+					Group("调度", hexlog.F("任务", taskLabel), hexlog.Mono("Cron", cronExpr)).
+					Emit(store)
 				return
 			}
-			store.LogSystem("info", "organizer", fmt.Sprintf("定时触发识别整理任务 | 任务=%s | 计划=%s", taskLabel, cronExpr))
+			hexlog.New("info", "organizer", "cron.organizer_triggered").
+				Narrative("已按计划自动触发识别整理任务 %s", taskLabel).
+				Group("调度", hexlog.F("任务", taskLabel), hexlog.Mono("Cron", cronExpr)).
+				Emit(store)
 			if err := orgService.RunTaskAsync(taskIndex); err != nil {
-				store.LogSystem("warn", "organizer", fmt.Sprintf("跳过定时识别整理任务 | 任务=%s | 原因=%v", taskLabel, err))
+				hexlog.New("warn", "organizer", "cron.organizer_skipped").
+					Narrative("定时识别整理任务 %s 未能启动：%v", taskLabel, err).
+					Group("调度", hexlog.F("任务", taskLabel), hexlog.Mono("Cron", cronExpr)).
+					Error(err).
+					Emit(store)
 			}
 		})
 		if err != nil {
-			store.LogSystem("error", "organizer", fmt.Sprintf("注册定时识别整理任务失败 | 任务=%s | 计划=%s | 错误=%v", taskLabel, task.CronExpr, err))
+			hexlog.New("error", "organizer", "cron.register_failed").
+				Narrative("注册识别整理定时任务 %s 失败（计划表达式：%s）", taskLabel, task.CronExpr).
+				Group("调度", hexlog.F("任务", taskLabel), hexlog.Mono("Cron", task.CronExpr)).
+				Error(err).
+				Emit(store)
 			continue
 		}
 		logger.Infof("已注册识别整理定时任务 | 任务=%s | 计划=%s | 调度ID=%d", taskLabel, cronExpr, id)
@@ -208,7 +240,10 @@ func reloadCronScheduler() {
 		signInEntryID, signInErr := cronScheduler.AddFunc(signInCronExpr, func() {
 			signInCfg, signInCfgErr := gcfg.Load(configPath)
 			if signInCfgErr != nil {
-				store.LogSystem("error", "115", fmt.Sprintf("115 自动签到加载配置失败 | 错误=%v", signInCfgErr))
+				hexlog.New("error", "115", "115.signin_config_failed").
+					Narrative("执行 115 定时自动签到时加载配置失败").
+					Error(signInCfgErr).
+					Emit(store)
 				return
 			}
 			if !signInCfg.Cookies.SignInEnabled {
@@ -217,29 +252,49 @@ func reloadCronScheduler() {
 			activeCookies := signInCfg.ActiveAllCookies()
 			activeCookies = unique115SignInCookiesByUserID(activeCookies)
 			if len(activeCookies) == 0 {
-				store.LogSystem("warn", "115", "跳过 115 自动签到 | 原因=没有可用的 Cookie 账号")
+				hexlog.New("warn", "115", "115.signin_skipped").
+					Narrative("已跳过 115 自动签到（当前没有可用的 Cookie 账号）").
+					Emit(store)
 				return
 			}
 			for _, cookieEntry := range activeCookies {
 				d, err := dualdriver.NewCookie115DualDriver(cookieEntry.Name, cookieEntry.Cookie, signInCfg.Cookies.QPS, "")
 				if err != nil {
-					store.LogSystem("warn", "115", fmt.Sprintf("115 自动签到失败 | 账号=%s | 阶段=初始化驱动 | 错误=%v", cookieEntry.Name, err))
+					hexlog.New("warn", "115", "115.signin_failed").
+						Narrative("115 账号「%s」自动签到失败（初始化驱动出错）", cookieEntry.Name).
+						Group("账号", hexlog.F("名称", cookieEntry.Name), hexlog.F("阶段", "初始化驱动")).
+						Error(err).
+						Emit(store)
 					continue
 				}
 				result, err := d.SignIn(context.Background())
 				if err != nil {
-					store.LogSystem("warn", "115", fmt.Sprintf("115 自动签到失败 | 账号=%s | 阶段=请求签到接口 | 错误=%v", cookieEntry.Name, err))
+					hexlog.New("warn", "115", "115.signin_failed").
+						Narrative("115 账号「%s」自动签到失败（签到接口请求异常）", cookieEntry.Name).
+						Group("账号", hexlog.F("名称", cookieEntry.Name), hexlog.F("阶段", "请求签到接口")).
+						Error(err).
+						Emit(store)
 					continue
 				}
 				if !result.Success {
-					store.LogSystem("warn", "115", fmt.Sprintf("115 自动签到失败 | 账号=%s | 原因=%s", cookieEntry.Name, result.Msg))
+					hexlog.New("warn", "115", "115.signin_failed").
+						Narrative("115 账号「%s」自动签到未成功：%s", cookieEntry.Name, result.Msg).
+						Group("账号", hexlog.F("名称", cookieEntry.Name), hexlog.F("返回信息", result.Msg)).
+						Emit(store)
 					continue
 				}
-				store.LogSystem("success", "115", fmt.Sprintf("115 自动签到成功 | 账号=%s | 结果=%s", cookieEntry.Name, result.Msg))
+				hexlog.New("success", "115", "115.signin_ok").
+					Narrative("115 账号「%s」自动签到成功：%s", cookieEntry.Name, result.Msg).
+					Group("账号", hexlog.F("名称", cookieEntry.Name), hexlog.F("签到回执", result.Msg)).
+					Emit(store)
 			}
 		})
 		if signInErr != nil {
-			store.LogSystem("error", "115", fmt.Sprintf("注册 115 自动签到定时任务失败 | 计划=%s | 错误=%v", signInCronExpr, signInErr))
+			hexlog.New("error", "115", "cron.register_failed").
+				Narrative("注册 115 自动签到定时任务失败").
+				Group("调度", hexlog.Mono("Cron", signInCronExpr)).
+				Error(signInErr).
+				Emit(store)
 		} else {
 			logger.Infof("已注册 115 自动签到定时任务 | 计划=%s | 调度ID=%d", signInCronExpr, signInEntryID)
 			rememberScheduledTask(signInEntryID, "115 自动签到")
@@ -260,7 +315,10 @@ func registerPendingDeletionScheduler() {
 		}
 		_, _ = runDuePendingDeletions(context.Background(), cfg, true)
 	}); err != nil {
-		store.LogSystem("error", "emby", fmt.Sprintf("注册延迟回收定时清理任务失败 | 错误=%v", err))
+		hexlog.New("error", "emby", "cron.register_failed").
+			Narrative("注册延迟回收定时清理任务失败").
+			Error(err).
+			Emit(store)
 	}
 }
 
@@ -270,7 +328,10 @@ func registerEmbyShadowSyncScheduler() {
 			go runEmbyShadowSync("定时", false)
 		})
 		if err != nil {
-			store.LogSystem("error", "emby", fmt.Sprintf("注册 Emby 影子库定时同步任务失败 | 错误=%v", err))
+			hexlog.New("error", "emby", "cron.register_failed").
+				Narrative("注册 Emby 影子库定时同步任务失败").
+				Error(err).
+				Emit(store)
 		} else {
 			logger.Infof("已注册 Emby 影子库定时同步任务 | 计划=每 30 分钟 | 调度ID=%d", id)
 			rememberScheduledTask(id, "Emby 影子库同步")

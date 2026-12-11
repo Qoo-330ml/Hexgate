@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 func (r *Redir302) logPlaybackEvent(stage, source, clientIP, driverName, channel, accountName string) {
@@ -19,17 +21,32 @@ func (r *Redir302) logPlaybackEvent(stage, source, clientIP, driverName, channel
 	}
 	category := "playback_route"
 	action := playbackStageAction(stage)
+	account := playback115AccountName(driverName, accountName)
+	leaf := hexlog.PathLeaf(source)
+	if leaf == "" {
+		leaf = strings.TrimSpace(source)
+	}
 	if strings.EqualFold(strings.TrimSpace(stage), "Emby prepare") {
 		category = "playback"
-		action = "播放预热"
+		hexlog.New("info", category, "playback.preheat").
+			Narrative("已预热播放直链「%s」（存储账号：%s）", leaf, firstNonEmptyString(account, "默认")).
+			Group("预热",
+				hexlog.Mono("路径", source),
+				hexlog.F("存储账号", firstNonEmptyString(account, "默认")),
+				hexlog.Mono("客户端 IP", clientIP),
+			).
+			Emit(r.store)
+		return
 	}
-	parts := []string{
-		action,
-		playbackSourceLabel(source),
-		fmt.Sprintf("客户端=%s", clientIP),
-		fmt.Sprintf("存储账号=%s", playback115AccountName(driverName, accountName)),
-	}
-	r.store.LogSystem("info", category, strings.Join(parts, " | "))
+	hexlog.New("info", category, "playback.route").
+		Narrative("%s「%s」（经 %s）", action, leaf, firstNonEmptyString(account, "默认")).
+		Group("路由",
+			hexlog.F("阶段", action),
+			hexlog.Mono("来源", playbackSourceLabel(source)),
+			hexlog.F("存储账号", firstNonEmptyString(account, "默认")),
+			hexlog.Mono("客户端 IP", clientIP),
+		).
+		Emit(r.store)
 }
 
 func playback115AccountName(driverName, accountName string) string {
@@ -45,11 +62,13 @@ func (r *Redir302) log115CookieIssue(role, accountName, message string, err erro
 	if !r.shouldLogPlaybackEvent(key, accountName, "", time.Now()) {
 		return
 	}
+	ev := hexlog.New("warn", "115", "115.cookie_issue").
+		Narrative("%s 115 账号「%s」出现 Cookie 异常：%s", role, accountName, message).
+		Group("账号", hexlog.F("角色", role), hexlog.F("名称", accountName), hexlog.F("异常说明", message))
 	if err != nil {
-		r.store.LogSystem("warn", "115", fmt.Sprintf("%s 115 Cookie 异常 | 账号=%s | 问题=%s | 错误=%v", role, accountName, message, err))
-		return
+		ev.Error(err)
 	}
-	r.store.LogSystem("warn", "115", fmt.Sprintf("%s 115 Cookie 异常 | 账号=%s | 问题=%s", role, accountName, message))
+	ev.Emit(r.store)
 }
 
 func playbackStageAction(stage string) string {

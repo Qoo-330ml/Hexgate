@@ -1,10 +1,10 @@
 package server
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 func initCookieAutoDisable() {}
@@ -42,11 +42,18 @@ func disable115Cookie(accountName, reason string) {
 		return nil
 	}); err != nil {
 		if store != nil {
-			store.LogSystem("warn", "115", fmt.Sprintf("自动禁用 115 Cookie 失败 | 账号=%s | 错误=%v", accountName, err))
+			hexlog.New("warn", "115", "115.cookie_auto_disable_failed").
+				Narrative("尝试自动禁用异常 115 Cookie 账号「%s」失败", accountName).
+				Group("账号", hexlog.F("名称", accountName), hexlog.F("原因", reason)).
+				Error(err).
+				Emit(store)
 		}
 		return
 	}
 	if disabled && store != nil {
-		store.LogSystem("warn", "115", fmt.Sprintf("已自动禁用 115 Cookie | 账号=%s | 原因=%s", accountName, reason))
+		hexlog.New("warn", "115", "115.cookie_auto_disabled").
+			Narrative("已自动禁用异常 115 Cookie 账号「%s」（原因：%s）", accountName, reason).
+			Group("账号", hexlog.F("名称", accountName), hexlog.F("禁用原因", reason)).
+			Emit(store)
 	}
 }

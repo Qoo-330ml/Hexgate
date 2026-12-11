@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/notification"
 	strmpkg "github.com/Qoo-330ml/Hexgate/internal/strm"
 )
@@ -36,7 +37,7 @@ func initNotificationHook() {
 		return
 	}
 	store.SetSystemLogHook(func(level, category, message string, metadata any) {
-		if !shouldNotifySystemLog(level, category, message) {
+		if !shouldNotifySystemLogWithMetadata(level, category, message, metadata) {
 			return
 		}
 		msg := formatSystemLogNotificationWithMetadata(level, category, message, metadata)
@@ -45,8 +46,22 @@ func initNotificationHook() {
 }
 
 func shouldNotifySystemLog(level, category, message string) bool {
+	return shouldNotifySystemLogWithMetadata(level, category, message, nil)
+}
+
+func shouldNotifySystemLogWithMetadata(level, category, message string, metadata any) bool {
 	if level != "success" && level != "error" {
 		return false
+	}
+	if payload, ok := hexlog.ParsePayload(metadata); ok {
+		switch payload.Action {
+		case "config.saved", "server.started", "organizer.download_triggered", "license.verified":
+			return false
+		case "emby.shadow_sync":
+			if payload.DataInt("saved") == 0 && payload.DataInt("stale") == 0 {
+				return false
+			}
+		}
 	}
 	msg := strings.TrimSpace(message)
 	// 排除配置保存
@@ -86,6 +101,11 @@ func formatSystemLogNotification(level, category, message string) notification.M
 
 func formatSystemLogNotificationWithMetadata(level, category, message string, metadata any) notification.Message {
 	content := strings.TrimSpace(message)
+	if payload, ok := hexlog.ParsePayload(metadata); ok {
+		if msg, handled := formatHexlogNotification(level, category, content, payload); handled {
+			return msg
+		}
+	}
 	if msg, ok := formatPostShareFailureNotification(level, category, content); ok {
 		return msg
 	}
@@ -98,6 +118,144 @@ func formatSystemLogNotificationWithMetadata(level, category, message string, me
 
 	title := fmt.Sprintf("%s %s", levelEmoji(level), notificationCategoryTitle(category))
 	return notification.Message{Title: title, Content: content}
+}
+
+func formatHexlogNotification(level, category, message string, payload *hexlog.Payload) (notification.Message, bool) {
+	if payload == nil {
+		return notification.Message{}, false
+	}
+	switch payload.Action {
+	case "organizer.post_share_failed":
+		if level != "error" {
+			return notification.Message{}, false
+		}
+		errText := firstNonEmpty(payload.DataString("error"), message)
+		return notification.Message{
+			Title:   "❌ 分享后整理失败",
+			Content: "⚠️ 错误：" + errText,
+		}, true
+	case "strm.post_share_failed":
+		if level != "error" {
+			return notification.Message{}, false
+		}
+		errText := firstNonEmpty(payload.DataString("error"), message)
+		return notification.Message{
+			Title:   "❌ 分享后媒体链接失败",
+			Content: "⚠️ 错误：" + errText,
+		}, true
+	case "upload.complete":
+		name := firstNonEmpty(payload.DataString("task_name"), "上传任务")
+		titleStatus := "完成"
+		if level == "error" || payload.DataInt("failed") > 0 {
+			titleStatus = "有失败"
+		}
+		lines := []string{
+			fmt.Sprintf("📁 本地：%s", payload.DataString("local")),
+			fmt.Sprintf("☁️ 远程：%s", payload.DataString("remote")),
+			fmt.Sprintf("📊 文件：总计 %d · 上传 %d · 跳过 %d", payload.DataInt("total"), payload.DataInt("uploaded"), payload.DataInt("skipped")),
+			fmt.Sprintf("⚠️ 结果：失败 %d", payload.DataInt("failed")),
+			fmt.Sprintf("⏱️ 耗时：%s", firstNonEmpty(payload.Duration, payload.DataString("duration"))),
+			fmt.Sprintf("❌ 失败文件：%s", payload.DataString("failed_files")),
+		}
+		return notification.Message{
+			Title:   fmt.Sprintf("%s 上传%s · %s", taskStatusEmoji(level, titleStatus), titleStatus, name),
+			Content: compactLines(lines),
+		}, true
+	case "share.transfer":
+		status := firstNonEmpty(payload.DataString("status"), "完成")
+		titleEmoji := "✅"
+		if status == "已存在" {
+			titleEmoji = "♻️"
+		}
+		lines := []string{
+			fmt.Sprintf("🔗 分享码：%s", payload.DataString("share_code")),
+			fmt.Sprintf("📁 保存目录：%s", payload.DataString("save_path")),
+			fmt.Sprintf("📥 接收：请求 %d · 实际 %d", payload.DataInt("requested"), payload.DataInt("received")),
+			fmt.Sprintf("⚙️ 后续：整理任务 %s（%s） · STRM %s（%s）",
+				firstNonEmpty(payload.DataString("organize_task"), "-"),
+				autoText(payload.DataString("auto_organize")),
+				firstNonEmpty(payload.DataString("strm_tasks"), "无"),
+				autoText(payload.DataString("auto_strm")),
+			),
+		}
+		return notification.Message{
+			Title:   fmt.Sprintf("%s 分享转存%s", titleEmoji, status),
+			Content: compactLines(lines),
+		}, true
+	case "organizer.local_complete":
+		name := firstNonEmpty(payload.DataString("task_name"), "本地整理")
+		titleStatus := "完成"
+		if level == "error" || payload.DataInt("failed") > 0 {
+			titleStatus = "有失败"
+		}
+		lines := []string{
+			fmt.Sprintf("📂 来源：%s", payload.DataString("source")),
+			fmt.Sprintf("🔧 方式：%s", payload.DataString("mode")),
+			fmt.Sprintf("🎬 媒体：电影 %d · 剧集 %d", payload.DataInt("movies"), payload.DataInt("tvs")),
+			fmt.Sprintf("⚠️ 结果：成功 %d · 跳过 %d · 失败 %d", payload.DataInt("succeeded"), payload.DataInt("skipped"), payload.DataInt("failed")),
+			fmt.Sprintf("⏱️ 耗时：%s", firstNonEmpty(payload.Duration, payload.DataString("duration"))),
+		}
+		return notification.Message{
+			Title:   fmt.Sprintf("%s 本地整理%s · %s", taskStatusEmoji(level, titleStatus), titleStatus, name),
+			Content: compactLines(lines),
+		}, true
+	case "organizer.complete":
+		name := firstNonEmpty(payload.DataString("task_name"), "识别整理")
+		dryRun := payload.DataBool("dry_run")
+		titleStatus := "完成"
+		if dryRun {
+			titleStatus = "预演完成"
+		} else if level == "error" || payload.DataInt("failed") > 0 {
+			titleStatus = "有失败"
+		}
+		lines := []string{
+			fmt.Sprintf("📂 来源：%s", payload.DataString("source")),
+			fmt.Sprintf("🎯 目标：电影 %s / 剧集 %s", firstNonEmpty(payload.DataString("movie_dest"), "-"), firstNonEmpty(payload.DataString("tv_dest"), "-")),
+			fmt.Sprintf("📊 处理：%d 个 · 重命名 %d · 移动 %d", payload.DataInt("processed"), payload.DataInt("renamed"), payload.DataInt("moved")),
+			fmt.Sprintf("⚠️ 结果：未处理 %d · 跳过 %d · 失败 %d", payload.DataInt("unprocessed"), payload.DataInt("skipped"), payload.DataInt("failed")),
+			fmt.Sprintf("⏱️ 耗时：%s", firstNonEmpty(payload.Duration, payload.DataString("duration"))),
+		}
+		if dryRun {
+			lines[2] = fmt.Sprintf("📋 计划：%d 项 · 重命名 %d · 移动 %d", payload.DataInt("planned_actions"), payload.DataInt("renamed"), payload.DataInt("moved"))
+		}
+		return notification.Message{
+			Title:   fmt.Sprintf("%s 识别整理%s · %s", taskStatusEmoji(level, titleStatus), titleStatus, name),
+			Content: compactLines(lines),
+		}, true
+	case "strm.complete":
+		name := firstNonEmpty(payload.DataString("task_name"), "STRM")
+		titleStatus := "完成"
+		if level == "error" || payload.DataInt("failed") > 0 {
+			titleStatus = "有失败"
+		}
+		lines := []string{
+			fmt.Sprintf("📂 来源：%s", payload.DataString("source")),
+			fmt.Sprintf("📦 输出：%s", payload.DataString("output")),
+			fmt.Sprintf("🎬 媒体：%d 个 · 新增 %d · 覆盖 %d", payload.DataInt("media"), payload.DataInt("created"), payload.DataInt("overwritten")),
+			fmt.Sprintf("⚠️ 结果：跳过 %d · 失败 %d", payload.DataInt("skipped"), payload.DataInt("failed")),
+			fmt.Sprintf("⏱️ 耗时：%s", firstNonEmpty(payload.Duration, payload.DataString("duration"))),
+		}
+		if tree := formatStrmWrittenTree(strmWrittenFromMetadata(payload), strmMediaTypeFromMetadata(payload)); tree != "" {
+			lines = append(lines, "", tree)
+		}
+		return notification.Message{
+			Title:   fmt.Sprintf("%s 媒体链接%s · %s", taskStatusEmoji(level, titleStatus), titleStatus, name),
+			Content: compactLines(lines),
+		}, true
+	case "emby.shadow_sync":
+		total := payload.DataInt("total")
+		saved := payload.DataInt("saved")
+		stale := payload.DataInt("stale")
+		return notification.Message{
+			Title:   "📺 影子媒体库",
+			Content: fmt.Sprintf("扫描%s集、新增%s集、清理%s集", formatInt(total), formatInt(saved), formatInt(stale)),
+		}, true
+	case "ban.block":
+		if category == "ban" && payload.DataBool("banned") {
+			return notification.Message{Title: "🚫 已封禁用户", Content: message}, true
+		}
+	}
+	return notification.Message{}, false
 }
 
 // Pre-compiled patterns for custom notification parsing.
@@ -329,6 +487,16 @@ func strmWrittenFromMetadata(metadata any) []strmpkg.WrittenStrm {
 		if v != nil {
 			return v.Written
 		}
+	case *hexlog.Payload:
+		if v != nil {
+			if written, ok := v.Written.([]strmpkg.WrittenStrm); ok {
+				return written
+			}
+		}
+	case hexlog.Payload:
+		if written, ok := v.Written.([]strmpkg.WrittenStrm); ok {
+			return written
+		}
 	}
 	return nil
 }
@@ -341,6 +509,12 @@ func strmMediaTypeFromMetadata(metadata any) string {
 		if v != nil {
 			return normalizeStrmMediaType(v.MediaType)
 		}
+	case *hexlog.Payload:
+		if v != nil {
+			return normalizeStrmMediaType(v.MediaType)
+		}
+	case hexlog.Payload:
+		return normalizeStrmMediaType(v.MediaType)
 	}
 	return ""
 }

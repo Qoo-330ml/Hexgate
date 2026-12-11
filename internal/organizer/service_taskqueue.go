@@ -3,6 +3,8 @@ package organizer
 import (
 	"context"
 	"fmt"
+
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 func (s *Service) RunTaskAsync(index int) error {
@@ -41,7 +43,10 @@ func (s *Service) runAsync(index int, run func(context.Context) (RunResult, erro
 		}()
 		result, err := run(ctx)
 		if err != nil {
-			s.log("error", "识别整理任务执行失败 | 任务=#%d | 错误=%v", index, err)
+			s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.task_failed").
+				Narrative("识别整理任务 #%d 执行异常中止", index).
+				Group("任务", hexlog.Mono("任务索引", fmt.Sprintf("#%d", index))).
+				Error(err))
 			return
 		}
 		afterRun := resetRunning()

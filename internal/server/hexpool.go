@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -14,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/hexpool"
 	"github.com/Qoo-330ml/Hexgate/pkg/hexpoolproto"
 )
@@ -78,7 +78,15 @@ func triggerHexPoolAutoPipeline(driverName, remoteDir, fileName string, item hex
 		return
 	}
 	if store != nil {
-		store.LogSystem("info", "hexpool", fmt.Sprintf("HexPool 秒传完成，已自动触发整理 | 文件=%s | 整理任务=%s | 目录=%s", fileName, formatLogTaskLabel(idx, task.Name), remoteDir))
+		hexlog.New("info", "hexpool", "hexpool.rapid_organize").
+			Narrative("HexPool 秒传「%s」完成，已自动触发整理任务 %s", fileName, formatLogTaskLabel(idx, task.Name)).
+			FlowLabeled("落地目录", "", remoteDir).
+			Group("联动",
+				hexlog.Mono("文件", fileName),
+				hexlog.F("整理任务", formatLogTaskLabel(idx, task.Name)),
+				hexlog.Mono("保存目录", remoteDir),
+			).
+			Emit(store)
 	}
 	go func() {
 		_ = orgService.RunTask(context.Background(), idx)

@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 const (
@@ -36,7 +38,11 @@ func registerDownloadCompleteOrganizerScheduler() {
 		pollDownloaderCompletionsForOrganize()
 	})
 	if err != nil {
-		store.LogSystem("error", "organizer", fmt.Sprintf("注册下载完成自动整理定时任务失败 | 计划=%s | 错误=%v", downloadCompletePollCron, err))
+		hexlog.New("error", "organizer", "organizer.cron_register_failed").
+			Narrative("注册下载完成自动整理定时任务失败（计划：%s）", downloadCompletePollCron).
+			Group("调度", hexlog.Mono("Cron", downloadCompletePollCron)).
+			Error(err).
+			Emit(store)
 		return
 	}
 	logger.Infof("已注册下载完成自动整理定时任务 | 计划=%s | 调度ID=%d", downloadCompletePollCron, id)

@@ -19,6 +19,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/Qoo-330ml/Hexgate/internal/playbackstate"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
@@ -357,7 +358,10 @@ func runShareTransfer(ctx context.Context, req shareTransferRequest, requireAPIK
 	}
 	alreadyReceived, _ := actionResp.Data["already_received"].(bool)
 	if alreadyReceived {
-		store.LogSystem("info", "organizer", fmt.Sprintf("分享链接已接收过，继续后续流程 | 分享码=%s | 保存目录=%s", shareCode, savePath))
+		hexlog.New("info", "organizer", "share.already_received").
+			Narrative("分享链接（%s）此前已接收过，将继续推进后续整理与入库流程", shareCode).
+			Group("转存", hexlog.Mono("分享码", shareCode), hexlog.Mono("保存目录", savePath)).
+			Emit(store)
 	}
 	receivedIDs := stringSliceFromMap(actionResp.Data, "received_file_ids")
 	topLevel := stringSliceFromMap(actionResp.Data, "top_level")
@@ -374,11 +378,14 @@ func runShareTransfer(ctx context.Context, req shareTransferRequest, requireAPIK
 	}
 	result.StrmTasks = strmTasks
 
-	store.LogSystem("success", "organizer", formatShareTransferCompletionMessage(result, requestedFiles, st.AutoOrganize, st.AutoGenerateStrm))
+	emitShareTransferCompletionLog(result, task.Name, requestedFiles, st.AutoOrganize, st.AutoGenerateStrm)
 	snapshotID := recordPendingShareTransferTopLevel(taskIndex, savePath, shareCode, receiveCode, pipelineJob.ID, topLevel)
 	autoOrganize := st.AutoOrganize && snapshotID != 0
 	if st.AutoOrganize && !autoOrganize {
-		store.LogSystem("error", "organizer", fmt.Sprintf("分享转存快照记录失败，已跳过自动整理以防误处理 | 分享码=%s | 保存目录=%s", shareCode, savePath))
+		hexlog.New("error", "organizer", "share.snapshot_missing").
+			Narrative("分享转存（%s）未能记录目录快照，为防误处理已阻止自动整理", shareCode).
+			Group("转存", hexlog.Mono("分享码", shareCode), hexlog.Mono("保存目录", savePath), hexlog.Mono("流水线", fmt.Sprintf("#%d", pipelineJob.ID))).
+			Emit(store)
 	}
 	if err := markMediaPipelineTransferred(pipelineJob.ID, snapshotID, st.AutoOrganize, st.AutoGenerateStrm); err != nil {
 		return shareTransferResult{}, err
@@ -402,8 +409,48 @@ func runShareTransfer(ctx context.Context, req shareTransferRequest, requireAPIK
 func enqueuePostShareTransferFlow(job postShareTransferJob) {
 	position := shareTransferPostQueue.Enqueue(job)
 	if position > 1 && store != nil {
-		store.LogSystem("info", "organizer", fmt.Sprintf("分享转存后置任务已进入等待队列 | 整理任务=%s | 队列位置=第 %d 位", formatLogTaskLabel(job.TaskIndex, job.Task.Name), position))
+		hexlog.New("info", "organizer", "share.post_queued").
+			Narrative("分享转存后续流程已进入队列等待（整理任务 %s，当前排第 %d 位）", formatLogTaskLabel(job.TaskIndex, job.Task.Name), position).
+			Metric("队列位置", fmt.Sprintf("第 %d 位", position)).
+			Group("任务", hexlog.F("整理任务", formatLogTaskLabel(job.TaskIndex, job.Task.Name)), hexlog.Mono("流水线", fmt.Sprintf("#%d", job.PipelineJobID))).
+			Emit(store)
 	}
+}
+
+func emitShareTransferCompletionLog(result shareTransferResult, taskName string, requestedFiles int, autoOrganize, autoGenerateStrm bool) {
+	status := "完成"
+	narrative := fmt.Sprintf("分享链接（%s）转存完成：请求 %d 项、实际接收 %d 项，已保存至 %s", result.ShareCode, requestedFiles, len(result.ReceivedFileIDs), result.SavePath)
+	if result.AlreadyReceived {
+		status = "已存在"
+		narrative = fmt.Sprintf("分享链接（%s）的目标资源已存在于 %s（请求 %d 项，本次未重复写入）", result.ShareCode, result.SavePath, requestedFiles)
+	}
+	strmText := formatLogTaskIndexes(result.StrmTasks)
+	hexlog.New("success", "organizer", "share.transfer").
+		Narrative("%s", narrative).
+		FlowLabeled("保存路径", "115 分享/"+result.ShareCode, result.SavePath).
+		Metric("接收", fmt.Sprintf("%d / %d", len(result.ReceivedFileIDs), requestedFiles), "good").
+		Group("转存",
+			hexlog.Mono("分享码", result.ShareCode),
+			hexlog.Mono("保存目录", result.SavePath),
+			hexlog.F("结果状态", status),
+		).
+		Group("后续联动",
+			hexlog.F("整理任务", formatLogTaskLabel(result.OrganizerTask, taskName)),
+			hexlog.F("自动整理", formatLogAutoCN(autoOrganize)),
+			hexlog.F("STRM 任务", strmText),
+			hexlog.F("自动 STRM", formatLogAutoCN(autoGenerateStrm)),
+			hexlog.Mono("流水线", fmt.Sprintf("#%d", result.PipelineJobID)),
+		).
+		Data("status", status).
+		Data("share_code", result.ShareCode).
+		Data("save_path", result.SavePath).
+		Data("requested", requestedFiles).
+		Data("received", len(result.ReceivedFileIDs)).
+		Data("organize_task", fmt.Sprintf("#%d", result.OrganizerTask)).
+		Data("auto_organize", formatLogAutoCN(autoOrganize)).
+		Data("strm_tasks", strmText).
+		Data("auto_strm", formatLogAutoCN(autoGenerateStrm)).
+		Emit(store)
 }
 
 func formatShareTransferCompletionMessage(result shareTransferResult, requestedFiles int, autoOrganize, autoGenerateStrm bool) string {
@@ -467,7 +514,11 @@ func recordPendingShareTransferTopLevel(taskIndex int, savePath, shareCode, rece
 	}
 	payload, err := json.Marshal(topLevel)
 	if err != nil {
-		store.LogSystem("warn", "organizer", fmt.Sprintf("序列化分享转存目录快照失败 | 分享码=%s | 保存目录=%s | 错误=%v", shareCode, savePath, err))
+		hexlog.New("warn", "organizer", "share.snapshot_encode_failed").
+			Narrative("序列化分享转存目录快照失败（分享码 %s）", shareCode).
+			Group("转存", hexlog.Mono("分享码", shareCode), hexlog.Mono("保存目录", savePath)).
+			Error(err).
+			Emit(store)
 		return 0
 	}
 	snapshot := &database.ShareTransferSnapshot{
@@ -480,7 +531,11 @@ func recordPendingShareTransferTopLevel(taskIndex int, savePath, shareCode, rece
 		Status:        "pending",
 	}
 	if err := store.CreateShareTransferSnapshot(snapshot); err != nil {
-		store.LogSystem("warn", "organizer", fmt.Sprintf("保存分享转存目录快照失败 | 分享码=%s | 保存目录=%s | 错误=%v", shareCode, savePath, err))
+		hexlog.New("warn", "organizer", "share.snapshot_save_failed").
+			Narrative("保存分享转存目录快照失败（分享码 %s）", shareCode).
+			Group("转存", hexlog.Mono("分享码", shareCode), hexlog.Mono("保存目录", savePath)).
+			Error(err).
+			Emit(store)
 		return 0
 	}
 	return snapshot.ID
@@ -497,7 +552,10 @@ func runQueuedOrganizerTask(ctx context.Context, taskIndex int, hint *organizer.
 			return result, err
 		}
 		if !loggedWait {
-			store.LogSystem("info", "organizer", fmt.Sprintf("分享转存后置整理排队等待 | 任务=#%d | 原因=已有识别整理任务正在运行", taskIndex))
+			hexlog.New("info", "organizer", "share.post_wait").
+				Narrative("已有识别整理任务正在运行，分享转存后置整理（任务 #%d）正在排队等待", taskIndex).
+				Group("排队", hexlog.Mono("整理任务", fmt.Sprintf("#%d", taskIndex))).
+				Emit(store)
 			loggedWait = true
 		}
 		if err := sleepOrDone(ctx, 5*time.Second); err != nil {
@@ -518,7 +576,11 @@ func runQueuedStrmTaskForEntries(ctx context.Context, taskIndex int, entries []s
 			return err
 		}
 		if !loggedWait {
-			store.LogSystem("info", "strm", fmt.Sprintf("分享转存后置增量 STRM 排队等待 | 任务=#%d | 本次文件=%d | 原因=已有 STRM 任务正在运行", taskIndex, len(entries)))
+			hexlog.New("info", "strm", "share.post_strm_wait").
+				Narrative("已有 STRM 任务正在运行，分享转存后的增量 STRM（任务 #%d，%d 个文件）正在排队等待", taskIndex, len(entries)).
+				Metric("待处理文件", fmt.Sprintf("%d 个", len(entries))).
+				Group("排队", hexlog.Mono("STRM 任务", fmt.Sprintf("#%d", taskIndex))).
+				Emit(store)
 			loggedWait = true
 		}
 		if err := sleepOrDone(ctx, 5*time.Second); err != nil {
@@ -535,7 +597,10 @@ func runQueuedStrmTask(ctx context.Context, taskIndex int) error {
 			return err
 		}
 		if !loggedWait {
-			store.LogSystem("info", "strm", fmt.Sprintf("分享转存后置 STRM 排队等待 | 任务=#%d | 原因=已有 STRM 任务正在运行", taskIndex))
+			hexlog.New("info", "strm", "share.post_strm_wait").
+				Narrative("已有 STRM 任务正在运行，分享转存后的全量 STRM（任务 #%d）正在排队等待", taskIndex).
+				Group("排队", hexlog.Mono("STRM 任务", fmt.Sprintf("#%d", taskIndex))).
+				Emit(store)
 			loggedWait = true
 		}
 		if err := sleepOrDone(ctx, 5*time.Second); err != nil {

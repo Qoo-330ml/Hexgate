@@ -19,6 +19,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowDownWideNarrow,
+  ArrowRight,
   ArrowUp,
   ArrowUpNarrowWide,
   Bug,
@@ -26,8 +27,10 @@ import {
   CheckCircle,
   ChevronDown,
   ChevronRight,
+  Code2,
   Copy,
   Download,
+  FileText,
   Filter,
   Info,
   Maximize2,
@@ -47,9 +50,9 @@ import {
   DEFAULT_LOG_SEARCH_DAYS,
   LOG_PAGE_SIZE,
   LOG_SEARCH_WINDOWS,
+  buildLogViewModel,
   formatEntryForCopy,
   formatFullTimestamp,
-  formatLogMetadata,
   formatLogTimestamp,
   formatRelativeTime,
   getCategoryStyle,
@@ -57,9 +60,9 @@ import {
   normalizeCategory,
   normalizeLogLevel,
   orderEntriesForDisplay,
-  parseLogMessage,
   sameLogEntries,
   splitHighlightSegments,
+  type InlinePill,
   type LogDensity,
   type LogEntry,
   type LogResponse,
@@ -160,6 +163,19 @@ function entryRowKey(entry: LogEntry): string {
     : `${entry.time}-${entry.level}-${entry.category}-${entry.message}`
 }
 
+function pillToneClass(tone?: InlinePill["tone"]): string {
+  switch (tone) {
+    case "good":
+      return "bg-success/12 text-success border border-success/20"
+    case "warn":
+      return "bg-warning/12 text-warning border border-warning/25"
+    case "bad":
+      return "bg-destructive/12 text-destructive border border-destructive/25"
+    default:
+      return "bg-muted/60 text-foreground/85 border border-transparent"
+  }
+}
+
 export default function LogsPage() {
   const { toast } = useToast()
 
@@ -179,6 +195,7 @@ export default function LogsPage() {
   const [exporting, setExporting] = useState(false)
 
   const [expandedKey, setExpandedKey] = useState<string | null>(null)
+  const [rawJsonOpenKey, setRawJsonOpenKey] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [categories, setCategories] = useState<string[]>([])
   const [levelCounts, setLevelCounts] = useState<Record<string, number>>({})
@@ -1058,10 +1075,10 @@ export default function LogsPage() {
                 const levelKey = normalizeLogLevel(entry.level)
                 const lm = levelMeta[levelKey]
                 const cc = getCategoryStyle(entry.category)
-                const parsed = parseLogMessage(entry.message)
-                const prettyMeta = formatLogMetadata(entry.metadata)
+                const vm = buildLogViewModel(entry)
                 const isExpanded = expandedKey === rowKey
-                const hiddenFieldCount = Math.max(0, parsed.fields.length - parsed.inlineFields.length)
+                const isRawJsonOpen = rawJsonOpenKey === rowKey
+                const extraEvidenceCount = Math.max(0, vm.evidenceCount - vm.inlinePills.length)
 
                 return (
                   <div
@@ -1132,8 +1149,8 @@ export default function LogsPage() {
                             void handleCopy(rowKey, formatEntryForCopy(entry))
                           }}
                           className="shrink-0 rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-                          title="复制完整日志行"
-                          aria-label="复制完整日志行"
+                          title="复制完整叙事日志"
+                          aria-label="复制完整叙事日志"
                         >
                           {copiedKey === rowKey ? (
                             <Check className="h-3.5 w-3.5 text-success" />
@@ -1145,27 +1162,30 @@ export default function LogsPage() {
                       <div
                         className={cn(
                           "pl-5 text-[12.5px] leading-snug break-words line-clamp-2",
-                          parsed.fields.length > 0 ? "font-medium text-foreground" : "text-foreground/90",
+                          vm.evidenceCount > 0 ? "font-medium text-foreground" : "text-foreground/90",
                           levelKey === "error" && "text-destructive",
                         )}
                       >
-                        <HighlightText text={parsed.summary} query={search} />
+                        <HighlightText text={vm.summary} query={search} />
                       </div>
-                      {parsed.inlineFields.length > 0 && (
+                      {vm.inlinePills.length > 0 && (
                         <div className="flex flex-wrap items-center gap-1 pl-5">
-                          {parsed.inlineFields.slice(0, 2).map((field, fi) => (
+                          {vm.inlinePills.slice(0, 2).map((pill, pi) => (
                             <span
-                              key={`${field.key}-${fi}`}
-                              className="inline-flex max-w-full items-baseline gap-1 truncate rounded bg-muted/60 px-1.5 py-0 text-[10.5px] leading-4"
+                              key={`${pill.label}-${pi}`}
+                              className={cn(
+                                "inline-flex max-w-full items-baseline gap-1 truncate rounded px-1.5 py-0 text-[10.5px] leading-4",
+                                pillToneClass(pill.tone),
+                              )}
                             >
-                              <span className="shrink-0 text-muted-foreground">{field.label}</span>
-                              <span className="truncate font-mono text-foreground/85">
-                                <HighlightText text={field.value} query={search} />
+                              <span className="shrink-0 opacity-75">{pill.label}</span>
+                              <span className={cn("truncate", pill.mono && "font-mono")}>
+                                <HighlightText text={pill.value} query={search} />
                               </span>
                             </span>
                           ))}
-                          {parsed.fields.length > 2 && (
-                            <span className="text-[10px] text-muted-foreground">+{parsed.fields.length - 2}</span>
+                          {extraEvidenceCount > 0 && (
+                            <span className="text-[10px] text-muted-foreground">+{extraEvidenceCount} 证据</span>
                           )}
                         </div>
                       )}
@@ -1221,43 +1241,47 @@ export default function LogsPage() {
                         {cc.label}
                       </span>
 
-                      {/* 正文摘要 + 精选行内关键字段 */}
+                      {/* 自然叙事正文 + 关键指标/证据胶囊 */}
                       <div className="flex min-w-0 items-baseline gap-2 overflow-hidden">
                         <span
                           className={cn(
                             "min-w-0 truncate leading-5",
-                            parsed.fields.length > 0 ? "font-medium text-foreground" : "text-foreground/90",
+                            vm.evidenceCount > 0 ? "font-medium text-foreground" : "text-foreground/90",
                             levelKey === "error" && "text-destructive",
                           )}
+                          title={vm.summary}
                         >
-                          <HighlightText text={parsed.summary} query={search} />
+                          <HighlightText text={vm.summary} query={search} />
                         </span>
 
-                        {parsed.inlineFields.length > 0 && (
+                        {vm.inlinePills.length > 0 && (
                           <div className="hidden md:flex min-w-0 shrink items-center gap-1.5 overflow-hidden">
-                            {parsed.inlineFields.map((field, fi) => (
+                            {vm.inlinePills.map((pill, pi) => (
                               <span
-                                key={`${field.key}-${fi}`}
-                                className="inline-flex max-w-[240px] items-baseline gap-1 truncate rounded bg-muted/60 px-1.5 py-0 text-[11px] leading-4"
-                                title={`${field.label}: ${field.value}`}
+                                key={`${pill.label}-${pi}`}
+                                className={cn(
+                                  "inline-flex max-w-[220px] items-baseline gap-1 truncate rounded px-1.5 py-0 text-[11px] leading-4",
+                                  pillToneClass(pill.tone),
+                                )}
+                                title={`${pill.label}: ${pill.value}`}
                               >
-                                <span className="shrink-0 text-muted-foreground">{field.label}</span>
-                                <span className="truncate font-mono text-foreground/85">
-                                  <HighlightText text={field.value} query={search} />
+                                <span className="shrink-0 opacity-75">{pill.label}</span>
+                                <span className={cn("truncate", pill.mono && "font-mono")}>
+                                  <HighlightText text={pill.value} query={search} />
                                 </span>
                               </span>
                             ))}
-                            {hiddenFieldCount > 0 && (
-                              <span className="shrink-0 text-[10px] text-muted-foreground">
-                                +{hiddenFieldCount}
+                            {extraEvidenceCount > 0 && (
+                              <span className="shrink-0 rounded bg-muted/50 px-1.5 py-0 text-[10px] text-muted-foreground">
+                                +{extraEvidenceCount} 证据
                               </span>
                             )}
                           </div>
                         )}
 
-                        {prettyMeta && (
-                          <Badge variant="outline" className="hidden lg:inline-flex shrink-0 px-1 py-0 text-[10px] font-mono">
-                            JSON
+                        {vm.isHexlog && vm.inlinePills.length === 0 && vm.evidenceCount > 0 && (
+                          <Badge variant="outline" className="hidden lg:inline-flex shrink-0 px-1.5 py-0 text-[10px] text-muted-foreground">
+                            证据 · {vm.evidenceCount}
                           </Badge>
                         )}
                       </div>
@@ -1270,8 +1294,8 @@ export default function LogsPage() {
                             void handleCopy(rowKey, formatEntryForCopy(entry))
                           }}
                           className="rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100 focus:opacity-100"
-                          title="复制完整日志行"
-                          aria-label="复制完整日志行"
+                          title="复制完整叙事日志"
+                          aria-label="复制完整叙事日志"
                         >
                           {copiedKey === rowKey ? (
                             <Check className="h-3.5 w-3.5 text-success" />
@@ -1282,46 +1306,292 @@ export default function LogsPage() {
                       </div>
                     </div>
 
-                    {/* 展开详情抽屉 */}
+                    {/* 展开详情抽屉 · Hexgate 证据链 */}
                     {isExpanded && (
-                      <div className="border-t border-border/60 bg-muted/20 px-3 py-2.5 sm:px-4 sm:py-3 text-xs space-y-3">
+                      <div className="border-t border-border/60 bg-muted/20 px-3 py-3 sm:px-4 sm:py-3.5 text-xs space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono tabular-nums">
-                            <span>时间: {formatFullTimestamp(entry.time)} ({formatRelativeTime(entry.time)})</span>
-                            <span>原始分类: {entry.category || "system"}</span>
-                            {typeof entry.id === "number" && <span>ID: #{entry.id}</span>}
-                          </div>
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            onClick={() => void handleCopy(`${rowKey}-full`, formatEntryForCopy(entry))}
-                          >
-                            {copiedKey === `${rowKey}-full` ? (
-                              <>
-                                <Check className="mr-1 h-3 w-3 text-success" />
-                                已复制
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="mr-1 h-3 w-3" />
-                                复制完整日志
-                              </>
+                            <span>◈ {formatFullTimestamp(entry.time)} ({formatRelativeTime(entry.time)})</span>
+                            {vm.action && (
+                              <span className="rounded bg-muted/80 px-1.5 py-0.5 text-[10.5px] text-foreground/80">
+                                {vm.action}
+                              </span>
                             )}
-                          </Button>
+                            {vm.duration && <span>耗时 {vm.duration}</span>}
+                            {typeof entry.id === "number" && <span>#{entry.id}</span>}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            {vm.rawMetadata && (
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                onClick={() => setRawJsonOpenKey(prev => (prev === rowKey ? null : rowKey))}
+                                className="text-[11px] text-muted-foreground"
+                              >
+                                <Code2 className="mr-1 h-3 w-3" />
+                                {isRawJsonOpen ? "隐藏 JSON" : "原始 JSON"}
+                              </Button>
+                            )}
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              onClick={() => void handleCopy(`${rowKey}-full`, formatEntryForCopy(entry))}
+                            >
+                              {copiedKey === `${rowKey}-full` ? (
+                                <>
+                                  <Check className="mr-1 h-3 w-3 text-success" />
+                                  已复制
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="mr-1 h-3 w-3" />
+                                  复制完整日志
+                                </>
+                              )}
+                            </Button>
+                          </div>
                         </div>
 
-                        <div className="rounded border border-border/70 bg-background/80 p-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-foreground">
-                          <HighlightText text={entry.message} query={search} />
+                        {/* 自然叙事完整正文 */}
+                        <div className="rounded-xl border border-border/70 bg-background/85 px-3 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                          <HighlightText text={vm.summary} query={search} />
                         </div>
 
-                        {parsed.fields.length > 0 && (
+                        {/* 路径流向卡片（来源 ➔ 目标） */}
+                        {vm.flow && (vm.flow.from || vm.flow.to) && (
+                          <div className="rounded-xl border border-border/70 bg-background/70 p-2.5 space-y-1.5">
+                            <div className="text-[10.5px] font-medium text-muted-foreground">
+                              {vm.flow.label || "路径流向"}
+                            </div>
+                            <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-2">
+                              {vm.flow.from && (
+                                <div className="flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg border border-border/60 bg-muted/30 px-2.5 py-1.5">
+                                  <div className="min-w-0 flex-1">
+                                    <div className="text-[10px] text-muted-foreground">来源</div>
+                                    <div className="truncate font-mono text-[11.5px] text-foreground" title={vm.flow.from}>
+                                      <HighlightText text={vm.flow.from} query={search} />
+                                    </div>
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => applyInstantSearch(vm.flow!.from!)}
+                                      className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                                      title="按来源路径筛选"
+                                    >
+                                      <Search className="h-3 w-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleCopy(`${rowKey}-flow-from`, vm.flow!.from!)}
+                                      className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                                      title="复制来源路径"
+                                    >
+                                      {copiedKey === `${rowKey}-flow-from` ? (
+                                        <Check className="h-3 w-3 text-success" />
+                                      ) : (
+                                        <Copy className="h-3 w-3" />
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                              {vm.flow.from && vm.flow.to && (
+                                <ArrowRight className="hidden sm:block h-4 w-4 shrink-0 text-primary/70" />
+                              )}
+                              {vm.flow.to && (
+                                <div className="flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg border border-primary/20 bg-primary/[0.04] px-2.5 py-1.5">
+                                  <div className="min-w-0 flex-1">
+                                    <div className="text-[10px] text-primary/80">目标</div>
+                                    <div className="truncate font-mono text-[11.5px] text-foreground" title={vm.flow.to}>
+                                      <HighlightText text={vm.flow.to} query={search} />
+                                    </div>
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => applyInstantSearch(vm.flow!.to!)}
+                                      className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                                      title="按目标路径筛选"
+                                    >
+                                      <Search className="h-3 w-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleCopy(`${rowKey}-flow-to`, vm.flow!.to!)}
+                                      className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                                      title="复制目标路径"
+                                    >
+                                      {copiedKey === `${rowKey}-flow-to` ? (
+                                        <Check className="h-3 w-3 text-success" />
+                                      ) : (
+                                        <Copy className="h-3 w-3" />
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* 指标栏 */}
+                        {vm.metrics.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {vm.metrics.map((m, mi) => (
+                              <span
+                                key={`${m.label}-${mi}`}
+                                className={cn(
+                                  "inline-flex items-baseline gap-1.5 rounded-lg px-2.5 py-1 text-[11px]",
+                                  pillToneClass(m.tone as InlinePill["tone"]),
+                                )}
+                              >
+                                <span className="opacity-75">{m.label}</span>
+                                <span className="font-mono font-semibold tabular-nums">{m.value}</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* 分组证据链卡片 */}
+                        {vm.evidence.length > 0 && (
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                            {vm.evidence.map((group, gi) => (
+                              <div
+                                key={`${group.title}-${gi}`}
+                                className="rounded-xl border border-border/65 bg-background/70 p-2.5 space-y-1.5"
+                              >
+                                <div className="text-[10.5px] font-semibold tracking-wide text-muted-foreground">
+                                  {group.title}
+                                </div>
+                                <div className="space-y-1">
+                                  {group.items.map((item, ii) => {
+                                    const fKey = `${rowKey}-ev-${gi}-${ii}`
+                                    return (
+                                      <div
+                                        key={fKey}
+                                        className="flex items-start justify-between gap-2 rounded-md bg-muted/25 px-2 py-1"
+                                      >
+                                        <div className="min-w-0 flex-1">
+                                          <span className="mr-2 text-[11px] text-muted-foreground">{item.label}</span>
+                                          <span
+                                            className={cn(
+                                              "break-all text-[11.5px] text-foreground",
+                                              item.mono && "font-mono",
+                                            )}
+                                          >
+                                            <HighlightText text={item.value} query={search} />
+                                          </span>
+                                        </div>
+                                        <div className="flex shrink-0 items-center gap-0.5">
+                                          <button
+                                            type="button"
+                                            onClick={() => applyInstantSearch(item.value)}
+                                            className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                                            title={`按“${item.value}”筛选`}
+                                          >
+                                            <Search className="h-3 w-3" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => void handleCopy(fKey, item.value)}
+                                            className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                                            title="复制值"
+                                          >
+                                            {copiedKey === fKey ? (
+                                              <Check className="h-3 w-3 text-success" />
+                                            ) : (
+                                              <Copy className="h-3 w-3" />
+                                            )}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    )
+                                  })}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* 文件明细证据列表 */}
+                        {vm.files.length > 0 && (
+                          <div className="rounded-xl border border-border/65 bg-background/70 p-2.5 space-y-1.5">
+                            <div className="flex items-center justify-between text-[10.5px] font-semibold text-muted-foreground">
+                              <span className="inline-flex items-center gap-1">
+                                <FileText className="h-3 w-3" />
+                                文件明细（{vm.files.length}
+                                {vm.totalFiles > vm.files.length ? ` / 共 ${vm.totalFiles} 项` : " 项"}）
+                              </span>
+                            </div>
+                            <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
+                              {vm.files.map((file, fi) => {
+                                const fileKey = `${rowKey}-file-${fi}`
+                                const displayName = file.name || file.to || file.from || "未命名"
+                                return (
+                                  <div
+                                    key={fileKey}
+                                    className="rounded-lg border border-border/50 bg-muted/20 px-2.5 py-1.5 space-y-1"
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <div className="flex min-w-0 items-center gap-2">
+                                        <span className="truncate font-mono text-[11.5px] font-medium text-foreground">
+                                          <HighlightText text={displayName} query={search} />
+                                        </span>
+                                        {file.size && (
+                                          <span className="shrink-0 rounded bg-muted px-1.5 py-0 text-[10px] font-mono text-muted-foreground">
+                                            {file.size}
+                                          </span>
+                                        )}
+                                        {file.status && file.status !== "ok" && file.status !== "success" && (
+                                          <span className="shrink-0 rounded bg-destructive/15 px-1.5 py-0 text-[10px] font-mono text-destructive">
+                                            {file.status}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleCopy(fileKey, file.to || file.from || displayName)}
+                                        className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                                        title="复制文件路径"
+                                      >
+                                        {copiedKey === fileKey ? (
+                                          <Check className="h-3 w-3 text-success" />
+                                        ) : (
+                                          <Copy className="h-3 w-3" />
+                                        )}
+                                      </button>
+                                    </div>
+                                    {(file.from || file.to) && (
+                                      <div className="truncate font-mono text-[10.5px] text-muted-foreground">
+                                        {file.from && <span>{file.from}</span>}
+                                        {file.from && file.to && <span className="mx-1 text-primary/70">➔</span>}
+                                        {file.to && <span>{file.to}</span>}
+                                      </div>
+                                    )}
+                                    {(file.file_id || file.pickcode || file.reason) && (
+                                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10px] text-muted-foreground">
+                                        {file.file_id && <span>FileID: {file.file_id}</span>}
+                                        {file.pickcode && <span>PickCode: {file.pickcode}</span>}
+                                        {file.reason && <span className="text-destructive">原因: {file.reason}</span>}
+                                      </div>
+                                    )}
+                                  </div>
+                                )
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* 兼容历史旧日志的结构化字段展示 */}
+                        {!vm.isHexlog && vm.legacyFields.length > 0 && (
                           <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                            {parsed.fields.map((field, fi) => {
+                            {vm.legacyFields.map((field, fi) => {
                               const fKey = `${rowKey}-field-${fi}`
                               return (
                                 <div
                                   key={fKey}
-                                  className="flex items-start justify-between gap-2 rounded border border-border/60 bg-background/60 px-2.5 py-1.5"
+                                  className="flex items-start justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-2.5 py-1.5"
                                 >
                                   <div className="min-w-0 flex-1">
                                     <div className="text-[10px] font-medium text-muted-foreground">
@@ -1360,11 +1630,12 @@ export default function LogsPage() {
                           </div>
                         )}
 
-                        {prettyMeta && (
+                        {/* 原始 JSON 仅在用户主动展开或非 Hexgate 旧 metadata 时显示 */}
+                        {vm.rawMetadata && (isRawJsonOpen || !vm.isHexlog) && (
                           <div className="space-y-1">
-                            <div className="text-[11px] font-medium text-muted-foreground">附加元数据 (Metadata)</div>
-                            <pre className="max-h-56 overflow-auto rounded border border-border/70 bg-background/90 p-2.5 font-mono text-[11px] leading-relaxed text-foreground/90">
-                              {prettyMeta}
+                            <div className="text-[11px] font-medium text-muted-foreground">原始结构化元数据 (JSON)</div>
+                            <pre className="max-h-56 overflow-auto rounded-lg border border-border/70 bg-background/90 p-2.5 font-mono text-[11px] leading-relaxed text-foreground/90">
+                              {vm.rawMetadata}
                             </pre>
                           </div>
                         )}

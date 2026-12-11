@@ -9,6 +9,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
@@ -27,7 +28,9 @@ func (s *Service) processMovieFile(ctx context.Context, drv *dualdriver.DualDriv
 	}
 	newName := FormatMovieFileNameWithFields(match, parsed, filepath.Ext(file.Name), task.MovieNamingFields)
 	if task.DryRun {
-		s.log("info", "[演练] 计划整理电影文件 | 来源=%s | 新名称=%s", file.Name, newName)
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dryrun_plan").
+			Narrative("【演练】计划将电影「%s」重命名为「%s」", file.Name, newName).
+			FlowLabeled("演练命名", file.Name, newName))
 		return nil
 	}
 	moveRef := file.ID
@@ -341,7 +344,9 @@ func (s *Service) processFolder(ctx context.Context, drv *dualdriver.DualDriver,
 		videos = append(videos, item)
 	}
 	if len(videos) == 0 {
-		s.log("info", "跳过无视频目录 | 目录=%s", folder.Name)
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_empty_dir").
+			Narrative("已跳过不含可整理视频的云端目录「%s」", folder.Name).
+			Group("路径", hexlog.Mono("目录", folder.Name)))
 		return nil
 	}
 	return s.processMovieFolder(ctx, drv, tmdb, task, folder, videos, movieDestID)
@@ -359,7 +364,9 @@ func (s *Service) processMovieFolder(ctx context.Context, drv *dualdriver.DualDr
 	mainParsed := ParseMediaName(mainVideo.Name)
 	videoName := FormatMovieFileNameWithFields(match, mainParsed, filepath.Ext(mainVideo.Name), task.MovieNamingFields)
 	if task.DryRun {
-		s.log("info", "[演练] 计划整理电影目录 | 来源=%s | 新目录=%s | 主视频=%s", folder.Name, baseName, videoName)
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dryrun_plan").
+			Narrative("【演练】计划将电影目录「%s」整理为《%s》（主视频：%s）", folder.Name, baseName, videoName).
+			FlowLabeled("演练目标", folder.Name, baseName))
 		return nil
 	}
 	if mainVideo.Name != videoName {
@@ -385,14 +392,19 @@ func (s *Service) processTVFolder(ctx context.Context, drv *dualdriver.DualDrive
 	}
 	baseName := movieBaseName(match)
 	if task.DryRun {
-		s.log("info", "[演练] 计划整理剧集目录 | 来源=%s | 新目录=%s", folder.Name, baseName)
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dryrun_plan").
+			Narrative("【演练】计划将剧集目录「%s」整理为《%s》", folder.Name, baseName).
+			FlowLabeled("演练目标", folder.Name, baseName))
 		return nil
 	}
 	videoItems := make([]vfs.File, 0, len(items))
 	for _, item := range items {
 		if item.IsDir() {
 			if err := s.processSeasonDir(ctx, drv, tmdb, task, mediaExts, match, item); err != nil {
-				s.log("error", "处理季目录失败 | 目录=%s/%s | 错误=%v", folder.Name, item.Name, err)
+				s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.season_dir_failed").
+					Narrative("处理剧集《%s》的季目录「%s」失败", baseName, item.Name).
+					Group("路径", hexlog.Mono("目录", folder.Name+"/"+item.Name)).
+					Error(err))
 			}
 			continue
 		}
@@ -409,17 +421,24 @@ func (s *Service) processTVFolder(ctx context.Context, drv *dualdriver.DualDrive
 	for i, item := range videoItems {
 		ep := episodes[i]
 		if ShouldSkipEpisode(ep) {
-			s.log("info", "跳过非正片附加内容 | 文件=%s", item.Name)
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_extra").
+				Narrative("已跳过非正片附加内容「%s」", item.Name).
+				Group("文件", hexlog.Mono("名称", item.Name)))
 			continue
 		}
 		if !isParsedEpisode(ep, item.Name) {
-			s.log("warn", "跳过无法识别集数的文件 | 文件=%s", item.Name)
+			s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.skip_unparsed_episode").
+				Narrative("未能从文件名「%s」识别集数，已跳过", item.Name).
+				Group("文件", hexlog.Mono("名称", item.Name)))
 			continue
 		}
 		newName := FormatEpisodeFileNameWithFields(match, ep, filepath.Ext(item.Name), task.TVNamingFields)
 		if item.Name != newName {
 			if err := drv.Rename(ctx, item.ID, newName); err != nil {
-				s.log("error", "重命名剧集文件失败 | 文件=%s | 目标名=%s | 错误=%v", item.Name, newName, err)
+				s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.rename_failed").
+					Narrative("重命名剧集文件「%s」失败", item.Name).
+					FlowLabeled("重命名", item.Name, newName).
+					Error(err))
 			}
 		}
 	}
@@ -466,17 +485,24 @@ func (s *Service) processSeasonDir(ctx context.Context, drv *dualdriver.DualDriv
 	for i, file := range videoFiles {
 		ep := episodes[i]
 		if ShouldSkipEpisode(ep) {
-			s.log("info", "跳过非正片附加内容 | 文件=%s", file.Name)
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_extra").
+				Narrative("已跳过非正片附加内容「%s」", file.Name).
+				Group("文件", hexlog.Mono("名称", file.Name)))
 			continue
 		}
 		if !isParsedEpisode(ep, file.Name) {
-			s.log("warn", "跳过无法识别集数的文件 | 文件=%s", file.Name)
+			s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.skip_unparsed_episode").
+				Narrative("未能从文件名「%s」识别集数，已跳过", file.Name).
+				Group("文件", hexlog.Mono("名称", file.Name)))
 			continue
 		}
 		newName := FormatEpisodeFileNameWithFields(match, ep, filepath.Ext(file.Name), task.TVNamingFields)
 		if file.Name != newName {
 			if err := drv.Rename(ctx, file.ID, newName); err != nil {
-				s.log("error", "重命名剧集文件失败 | 文件=%s | 目标名=%s | 错误=%v", file.Name, newName, err)
+				s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.rename_failed").
+					Narrative("重命名剧集文件「%s」失败", file.Name).
+					FlowLabeled("重命名", file.Name, newName).
+					Error(err))
 			}
 		}
 	}

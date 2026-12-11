@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 type localFileEntry struct {
@@ -291,9 +292,18 @@ func (s *Service) RunLocalTaskAndHint(ctx context.Context, index int, hint *Medi
 		return fmt.Errorf("来源路径不是目录: %s", task.SourcePath)
 	}
 
+	opName := localOpName(task.LocalMode)
+	ctx = withRunLogContext(ctx, runLogContext{
+		TaskIndex: index,
+		TaskName:  task.Name,
+		Mode:      opName,
+	})
 	tmdb := NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
 	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
-		s.log("warn", "TMDB 代理配置无效，已忽略 | 代理=%s | 错误=%v", cfg.System.Proxy, err)
+		s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.proxy_invalid").
+			Narrative("TMDB 代理配置无效，已跳过代理直接连接").
+			Group("代理", hexlog.Mono("配置值", cfg.System.Proxy)).
+			Error(err))
 	}
 	mediaExts := cfg.Strm.MediaExtMap()
 
@@ -304,19 +314,26 @@ func (s *Service) RunLocalTaskAndHint(ctx context.Context, index int, hint *Medi
 
 	var skipIndex *localSkipIndex
 	if loaded, loadErr := s.loadLocalSkipIndex(index); loadErr != nil {
-		s.log("warn", "加载本地整理记录缓存失败，将改为逐文件查询 | 错误=%v", loadErr)
+		s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.local_cache_failed").
+			Narrative("加载本地整理历史缓存失败，将改为逐文件校验").
+			Error(loadErr))
 	} else {
 		skipIndex = loaded
 	}
 
-	s.log("info", "开始本地整理任务 | 任务=#%d (%s) | 来源=%s | 方式=%s", index, task.Name, task.SourcePath, localOpName(task.LocalMode))
+	taskDisplayName := firstNonEmptyOrg(task.Name, fmt.Sprintf("#%d", index))
+	s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.local_start").
+		Narrative("开始执行本地整理任务「%s」（方式：%s），扫描目录 %s", taskDisplayName, opName, task.SourcePath).
+		FlowLabeled("目录配置", task.SourcePath, firstNonEmptyOrg(task.TVDestPath, task.MovieDestPath)).
+		Group("目标目录", hexlog.Mono("电影目标", task.MovieDestPath), hexlog.Mono("剧集目标", task.TVDestPath)))
 
 	stats := &localRunStats{}
 
 	for _, entry := range entries {
 		select {
 		case <-ctx.Done():
-			s.log("info", "本地整理任务已取消 | 任务=#%d (%s)", index, task.Name)
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.local_cancelled").
+				Narrative("本地整理任务「%s」已按请求取消", taskDisplayName))
 			return ctx.Err()
 		default:
 		}
@@ -329,9 +346,27 @@ func (s *Service) RunLocalTaskAndHint(ctx context.Context, index int, hint *Medi
 	}
 
 	elapsed := time.Since(startTime).Round(time.Millisecond)
-	s.log("success", "本地整理任务 #%d (%s) 完成 | 来源=%s | 方式=%s | 电影=%d | 剧集=%d | 成功=%d | 跳过=%d | 失败=%d | 耗时=%s",
-		index, task.Name, task.SourcePath, localOpName(task.LocalMode),
-		stats.movieCount, stats.tvCount, stats.success, stats.skipped, stats.failed, elapsed)
+	s.emitEvent(ctx, hexlog.New("success", "organizer", "organizer.local_complete").
+		Narrative("本地整理任务「%s」完成（%s）：电影 %d 部、剧集 %d 部，成功 %d、跳过 %d、失败 %d，耗时 %s",
+			taskDisplayName, opName, stats.movieCount, stats.tvCount, stats.success, stats.skipped, stats.failed, hexlog.FormatDuration(elapsed)).
+		Duration(elapsed).
+		FlowLabeled("本地整理", task.SourcePath, firstNonEmptyOrg(task.TVDestPath, task.MovieDestPath)).
+		Metric("成功", fmt.Sprintf("%d", stats.success), "good").
+		Metric("跳过", fmt.Sprintf("%d", stats.skipped)).
+		Metric("失败", fmt.Sprintf("%d", stats.failed)).
+		Group("媒体统计",
+			hexlog.F("电影", fmt.Sprintf("%d 部", stats.movieCount)),
+			hexlog.F("剧集", fmt.Sprintf("%d 部", stats.tvCount)),
+		).
+		Data("task_name", taskDisplayName).
+		Data("source", task.SourcePath).
+		Data("mode", opName).
+		Data("movies", stats.movieCount).
+		Data("tvs", stats.tvCount).
+		Data("succeeded", stats.success).
+		Data("skipped", stats.skipped).
+		Data("failed", stats.failed).
+		Data("duration", hexlog.FormatDuration(elapsed)))
 	return nil
 }
 
@@ -351,31 +386,49 @@ func (s *Service) runManualLocalTask(ctx context.Context, cfg *gcfg.Config, inde
 		return RunResult{}, fmt.Errorf("不支持的本地整理方式: %s（支持 move / hardlink / copy）", task.LocalMode)
 	}
 
+	opName := localOpName(task.LocalMode)
+	ctx = withRunLogContext(ctx, runLogContext{
+		TaskIndex: index,
+		TaskName:  task.Name,
+		Mode:      opName,
+	})
 	tmdb := NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
 	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
-		s.log("warn", "TMDB 代理配置无效，已忽略 | 代理=%s | 错误=%v", cfg.System.Proxy, err)
+		s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.proxy_invalid").
+			Narrative("TMDB 代理配置无效，已跳过代理直接连接").
+			Group("代理", hexlog.Mono("配置值", cfg.System.Proxy)).
+			Error(err))
 	}
 	mediaExts := cfg.Strm.MediaExtMap()
 	var skipIndex *localSkipIndex
 	if loaded, loadErr := s.loadLocalSkipIndex(index); loadErr != nil {
-		s.log("warn", "加载本地整理记录缓存失败，将改为逐文件查询 | 错误=%v", loadErr)
+		s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.local_cache_failed").
+			Narrative("加载本地整理历史缓存失败，将改为逐文件校验").
+			Error(loadErr))
 	} else {
 		skipIndex = loaded
 	}
 	stats := &localRunStats{}
+	taskDisplayName := firstNonEmptyOrg(task.Name, fmt.Sprintf("#%d", index))
 
-	s.log("info", "开始手动本地整理任务 | 任务=#%d (%s) | 选择项目=%d | 方式=%s", index, task.Name, len(files), localOpName(task.LocalMode))
+	s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.local_manual_start").
+		Narrative("开始手动本地整理任务「%s」（%s），共选择 %d 个项目", taskDisplayName, opName, len(files)).
+		Metric("选择项", fmt.Sprintf("%d 项", len(files))))
 	for _, item := range files {
 		select {
 		case <-ctx.Done():
-			s.log("info", "手动本地整理任务已取消 | 任务=#%d (%s)", index, task.Name)
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.local_cancelled").
+				Narrative("手动本地整理任务「%s」已按请求取消", taskDisplayName))
 			return RunResult{}, ctx.Err()
 		default:
 		}
 		entry, err := manualLocalEntry(item)
 		if err != nil {
 			stats.failed++
-			s.log("error", "读取手动选择项失败 | 路径=%s | 错误=%v", item.Path, err)
+			s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.local_read_failed").
+				Narrative("读取手动选择的本地路径「%s」失败", hexlog.PathLeaf(item.Path)).
+				Group("文件", hexlog.Mono("路径", item.Path)).
+				Error(err))
 			s.recordOrganizerFailure("failed", item.Name, item.Path, err.Error())
 			continue
 		}
@@ -391,8 +444,25 @@ func (s *Service) runManualLocalTask(ctx context.Context, cfg *gcfg.Config, inde
 	}
 
 	elapsed := time.Since(startTime).Round(time.Millisecond)
-	s.log("success", "手动本地整理任务 #%d (%s) 完成 | 方式=%s | 电影=%d | 剧集=%d | 成功=%d | 跳过=%d | 失败=%d | 耗时=%s",
-		index, task.Name, localOpName(task.LocalMode), stats.movieCount, stats.tvCount, stats.success, stats.skipped, stats.failed, elapsed)
+	s.emitEvent(ctx, hexlog.New("success", "organizer", "organizer.local_complete").
+		Narrative("手动本地整理任务「%s」完成（%s）：电影 %d 部、剧集 %d 部，成功 %d、跳过 %d、失败 %d，耗时 %s",
+			taskDisplayName, opName, stats.movieCount, stats.tvCount, stats.success, stats.skipped, stats.failed, hexlog.FormatDuration(elapsed)).
+		Duration(elapsed).
+		Metric("成功", fmt.Sprintf("%d", stats.success), "good").
+		Metric("跳过", fmt.Sprintf("%d", stats.skipped)).
+		Metric("失败", fmt.Sprintf("%d", stats.failed)).
+		Group("媒体统计",
+			hexlog.F("电影", fmt.Sprintf("%d 部", stats.movieCount)),
+			hexlog.F("剧集", fmt.Sprintf("%d 部", stats.tvCount)),
+		).
+		Data("task_name", taskDisplayName).
+		Data("mode", opName).
+		Data("movies", stats.movieCount).
+		Data("tvs", stats.tvCount).
+		Data("succeeded", stats.success).
+		Data("skipped", stats.skipped).
+		Data("failed", stats.failed).
+		Data("duration", hexlog.FormatDuration(elapsed)))
 	return RunResult{}, nil
 }
 
@@ -475,7 +545,10 @@ func (s *Service) processLocalDir(ctx context.Context, tmdb *TMDBClient, task *g
 	children, err := readLocalDir(dir.Path)
 	if err != nil {
 		stats.failed++
-		s.log("error", "读取本地目录失败 | 目录=%s | 错误=%v", dir.Name, err)
+		s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.local_read_failed").
+			Narrative("读取本地目录「%s」失败", dir.Name).
+			Group("路径", hexlog.Mono("目录", dir.Path)).
+			Error(err))
 		s.recordOrganizerFailure("failed", dir.Name, dir.Path, err.Error())
 		return
 	}
@@ -492,7 +565,9 @@ func (s *Service) processLocalDir(ctx context.Context, tmdb *TMDBClient, task *g
 
 	if len(videos) == 0 && len(subDirs) == 0 {
 		stats.skipped++
-		s.log("info", "跳过无视频目录 | 目录=%s", dir.Name)
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_empty_dir").
+			Narrative("已跳过不含可整理视频的目录「%s」", dir.Name).
+			Group("路径", hexlog.Mono("目录", dir.Path)))
 		return
 	}
 
@@ -509,7 +584,9 @@ func (s *Service) processLocalDir(ctx context.Context, tmdb *TMDBClient, task *g
 	if isLocalSeriesDir(subDirs, videos) {
 		if task.TVDestPath == "" {
 			stats.skipped += len(videos)
-			s.log("info", "跳过剧集目录 | 目录=%s | 原因=未配置剧集目标目录", dir.Name)
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_unconfigured_dest").
+				Narrative("已跳过剧集目录「%s」（未配置剧集目标目录）", dir.Name).
+				Group("路径", hexlog.Mono("目录", dir.Path)))
 			return
 		}
 		s.processLocalTVDir(ctx, tmdb, task, mediaExts, fileOp, dir, subDirs, videos, taskIndex, stats, tvPolicy, skipIndex)
@@ -520,7 +597,9 @@ func (s *Service) processLocalDir(ctx context.Context, tmdb *TMDBClient, task *g
 	} else {
 		if task.MovieDestPath == "" {
 			stats.skipped += len(videos)
-			s.log("info", "跳过电影目录 | 目录=%s | 原因=未配置电影目标目录", dir.Name)
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_unconfigured_dest").
+				Narrative("已跳过电影目录「%s」（未配置电影目标目录）", dir.Name).
+				Group("路径", hexlog.Mono("目录", dir.Path)))
 			return
 		}
 		s.processLocalMovieDir(ctx, tmdb, task, fileOp, dir, videos, taskIndex, stats, moviePolicy, skipIndex)
@@ -544,13 +623,17 @@ func isLocalSeriesDir(subDirs []localFileEntry, videos []localFileEntry) bool {
 func (s *Service) processLocalStandaloneVideo(ctx context.Context, tmdb *TMDBClient, task *gcfg.OrganizerTask, fileOp localOpFunc, file localFileEntry, taskIndex int, stats *localRunStats, moviePolicy, tvPolicy gcfg.CategoryPolicy, skipIndexes ...*localSkipIndex) {
 	if tooSmall(file.Size, task.MinVideoSizeMB) {
 		stats.skipped++
-		s.log("info", "跳过过小视频文件 | 文件=%s | 原因=体积 %dMB 小于阈值 %dMB", file.Name, file.Size/1024/1024, task.MinVideoSizeMB)
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_small_video").
+			Narrative("已跳过过小视频「%s」（体积 %s，低于阈值 %d MB）", file.Name, hexlog.FormatBytes(file.Size), task.MinVideoSizeMB).
+			Group("文件", hexlog.Mono("路径", file.Path), hexlog.F("体积", hexlog.FormatBytes(file.Size))))
 		return
 	}
 	if isEpisodeName(file.Name) {
 		if strings.TrimSpace(task.TVDestPath) == "" {
 			stats.skipped++
-			s.log("info", "跳过散落剧集文件 | 文件=%s | 原因=未配置剧集目标目录", file.Name)
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_unconfigured_dest").
+				Narrative("已跳过散落剧集文件「%s」（未配置剧集目标目录）", file.Name).
+				Group("文件", hexlog.Mono("路径", file.Path)))
 			return
 		}
 		s.processLocalTVFile(ctx, tmdb, task, fileOp, file, taskIndex, stats, tvPolicy, skipIndexes...)
@@ -558,7 +641,9 @@ func (s *Service) processLocalStandaloneVideo(ctx context.Context, tmdb *TMDBCli
 	}
 	if strings.TrimSpace(task.MovieDestPath) == "" {
 		stats.skipped++
-		s.log("info", "跳过散落电影文件 | 文件=%s | 原因=未配置电影目标目录", file.Name)
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_unconfigured_dest").
+			Narrative("已跳过散落电影文件「%s」（未配置电影目标目录）", file.Name).
+			Group("文件", hexlog.Mono("路径", file.Path)))
 		return
 	}
 	s.processLocalMovieFile(ctx, tmdb, task, fileOp, file, taskIndex, stats, moviePolicy, skipIndexes...)
@@ -572,14 +657,19 @@ func (s *Service) processLocalTVFile(ctx context.Context, tmdb *TMDBClient, task
 	parsed := ParseMediaName(file.Name)
 	if ShouldSkipEpisode(parsed) {
 		stats.skipped++
-		s.log("info", "跳过非正片附加内容 | 文件=%s", file.Name)
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_extra").
+			Narrative("已跳过非正片附加内容「%s」", file.Name).
+			Group("文件", hexlog.Mono("路径", file.Path)))
 		return
 	}
 	stats.processed++
 	match, err := s.resolveMediaMatch(ctx, tmdb, "tv", parsed.Title, parsed.Year, file.Name, nil)
 	if err != nil {
 		stats.failed++
-		s.log("error", "TMDB 搜索剧集失败 | 文件=%s | 错误=%v", file.Name, err)
+		s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.tmdb_search_failed").
+			Narrative("TMDB 未能匹配剧集文件「%s」", file.Name).
+			Group("文件", hexlog.Mono("路径", file.Path), hexlog.F("解析标题", parsed.Title)).
+			Error(err))
 		s.createOrganizerRecord(taskIndex, *task, "tv", file.Name, file.Path, parsed, nil, "", "", "failed", err.Error())
 		return
 	}
@@ -602,7 +692,10 @@ func (s *Service) processLocalMovieFile(ctx context.Context, tmdb *TMDBClient, t
 	match, err := s.resolveMediaMatch(ctx, tmdb, "movie", parsed.Title, parsed.Year, file.Name, nil, parsed.AlternateTitle)
 	if err != nil {
 		stats.failed++
-		s.log("error", "TMDB 搜索电影失败 | 文件=%s | 错误=%v", file.Name, err)
+		s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.tmdb_search_failed").
+			Narrative("TMDB 未能匹配电影文件「%s」", file.Name).
+			Group("文件", hexlog.Mono("路径", file.Path), hexlog.F("解析标题", parsed.Title)).
+			Error(err))
 		s.createOrganizerRecord(taskIndex, *task, "movie", file.Name, file.Path, parsed, nil, "", "", "failed", err.Error())
 		return
 	}
@@ -616,21 +709,41 @@ func (s *Service) processLocalMovieFile(ctx context.Context, tmdb *TMDBClient, t
 	if task.DryRun {
 		stats.success++
 		stats.movieCount++
-		s.log("info", "[演练] 计划整理电影文件 | 来源=%s | 目标=%s", file.Path, destPath)
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dryrun_plan").
+			Narrative("【演练】计划将电影《%s》的「%s」归档至本地目录", baseName, file.Name).
+			FlowLabeled("演练目标", file.Path, destPath).
+			Group("媒体", hexlog.F("类型", "电影"), hexlog.Mono("TMDB", fmt.Sprintf("#%d", match.ID))))
 		s.createOrganizerRecord(taskIndex, *task, "movie", file.Name, file.Path, parsed, match, newName, destPath, "success", "dry-run")
 		return
 	}
 
+	opStart := time.Now()
 	if err := fileOp(file.Path, destPath); err != nil {
 		stats.failed++
-		s.log("error", "本地%s电影文件失败 | 来源=%s | 目标=%s | 错误=%v", localOpName(task.LocalMode), file.Path, destPath, err)
+		s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.local_op_failed").
+			Narrative("本地%s电影《%s》失败：「%s」", localOpName(task.LocalMode), baseName, file.Name).
+			Flow(file.Path, destPath).
+			Group("媒体", hexlog.F("类型", "电影"), hexlog.F("标题", baseName), hexlog.Mono("TMDB", fmt.Sprintf("#%d", match.ID))).
+			Error(err))
 		s.createOrganizerRecord(taskIndex, *task, "movie", file.Name, file.Path, parsed, match, newName, destPath, "failed", err.Error())
 		return
 	}
 
+	opElapsed := time.Since(opStart)
 	stats.success++
 	stats.movieCount++
-	s.log("info", "已整理电影 | 方式=%s | 来源=%s | 目标=%s", localOpName(task.LocalMode), file.Path, destPath)
+	sizeStr := hexlog.FormatBytes(file.Size)
+	sizePart := ""
+	if sizeStr != "" {
+		sizePart = fmt.Sprintf("（%s）", sizeStr)
+	}
+	s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.local_movie").
+		Narrative("已通过%s整理电影《%s》：「%s」%s，耗时 %s", localOpName(task.LocalMode), baseName, newName, sizePart, hexlog.FormatDuration(opElapsed)).
+		FlowLabeled("本地归档", file.Path, destPath).
+		Duration(opElapsed).
+		Metric("大小", sizeStr).
+		Group("媒体", hexlog.F("类型", "电影"), hexlog.F("标题", baseName), hexlog.Mono("TMDB", fmt.Sprintf("#%d", match.ID))).
+		Files(hexlog.FileDetail{Name: newName, From: file.Path, To: destPath, SizeBytes: file.Size, Status: "ok"}))
 	s.createOrganizerRecord(taskIndex, *task, "movie", file.Name, file.Path, parsed, match, newName, destPath, "success", localOpName(task.LocalMode))
 	s.scrapeLocalMetadata(ctx, tmdb, *task, match, destPath, parsed)
 }
@@ -650,7 +763,10 @@ func (s *Service) processLocalMovieDir(ctx context.Context, tmdb *TMDBClient, ta
 	match, err := s.resolveMediaMatch(ctx, tmdb, "movie", parsed.Title, parsed.Year, rawName, nil, parsed.AlternateTitle)
 	if err != nil {
 		stats.failed++
-		s.log("error", "TMDB 搜索电影失败 | 目录=%s | 错误=%v", dir.Name, err)
+		s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.tmdb_search_failed").
+			Narrative("TMDB 未能匹配电影目录「%s」", dir.Name).
+			Group("路径", hexlog.Mono("目录", dir.Path), hexlog.F("解析标题", parsed.Title)).
+			Error(err))
 		for _, v := range videos {
 			vParsed := ParseMediaName(v.Name)
 			s.createOrganizerRecord(taskIndex, *task, "movie", v.Name, v.Path, vParsed, nil, "", "", "failed", err.Error())
@@ -670,20 +786,40 @@ func (s *Service) processLocalMovieDir(ctx context.Context, tmdb *TMDBClient, ta
 		destPath := filepath.Join(destDir, newName)
 
 		if task.DryRun {
-			s.log("info", "[演练] 计划整理电影文件 | 来源=%s | 目标=%s", video.Path, destPath)
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dryrun_plan").
+				Narrative("【演练】计划将电影《%s》的「%s」归档至本地目录", baseName, video.Name).
+				FlowLabeled("演练目标", video.Path, destPath).
+				Group("媒体", hexlog.F("类型", "电影"), hexlog.Mono("TMDB", fmt.Sprintf("#%d", match.ID))))
 			s.createOrganizerRecord(taskIndex, *task, "movie", video.Name, video.Path, vParsed, match, newName, destPath, "success", "dry-run")
 			continue
 		}
 
+		opStart := time.Now()
 		if err := fileOp(video.Path, destPath); err != nil {
 			stats.failed++
-			s.log("error", "本地%s电影文件失败 | 来源=%s | 目标=%s | 错误=%v", localOpName(task.LocalMode), video.Path, destPath, err)
+			s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.local_op_failed").
+				Narrative("本地%s电影《%s》失败：「%s」", localOpName(task.LocalMode), baseName, video.Name).
+				Flow(video.Path, destPath).
+				Group("媒体", hexlog.F("类型", "电影"), hexlog.F("标题", baseName), hexlog.Mono("TMDB", fmt.Sprintf("#%d", match.ID))).
+				Error(err))
 			s.createOrganizerRecord(taskIndex, *task, "movie", video.Name, video.Path, vParsed, match, newName, destPath, "failed", err.Error())
 			continue
 		}
 
+		opElapsed := time.Since(opStart)
 		stats.success++
-		s.log("info", "已整理电影 | 方式=%s | 来源=%s | 目标=%s", localOpName(task.LocalMode), video.Path, destPath)
+		sizeStr := hexlog.FormatBytes(video.Size)
+		sizePart := ""
+		if sizeStr != "" {
+			sizePart = fmt.Sprintf("（%s）", sizeStr)
+		}
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.local_movie").
+			Narrative("已通过%s整理电影《%s》：「%s」%s，耗时 %s", localOpName(task.LocalMode), baseName, newName, sizePart, hexlog.FormatDuration(opElapsed)).
+			FlowLabeled("本地归档", video.Path, destPath).
+			Duration(opElapsed).
+			Metric("大小", sizeStr).
+			Group("媒体", hexlog.F("类型", "电影"), hexlog.F("标题", baseName), hexlog.Mono("TMDB", fmt.Sprintf("#%d", match.ID))).
+			Files(hexlog.FileDetail{Name: newName, From: video.Path, To: destPath, SizeBytes: video.Size, Status: "ok"}))
 		s.createOrganizerRecord(taskIndex, *task, "movie", video.Name, video.Path, vParsed, match, newName, destPath, "success", localOpName(task.LocalMode))
 		s.scrapeLocalMetadata(ctx, tmdb, *task, match, destPath, vParsed)
 	}
@@ -706,7 +842,10 @@ func (s *Service) processLocalTVDir(ctx context.Context, tmdb *TMDBClient, task 
 	match, err := s.resolveMediaMatch(ctx, tmdb, "tv", parsed.Title, parsed.Year, rawName, nil)
 	if err != nil {
 		stats.failed++
-		s.log("error", "TMDB 搜索剧集失败 | 目录=%s | 错误=%v", dir.Name, err)
+		s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.tmdb_search_failed").
+			Narrative("TMDB 未能匹配剧集目录「%s」", dir.Name).
+			Group("路径", hexlog.Mono("目录", dir.Path), hexlog.F("解析标题", parsed.Title)).
+			Error(err))
 		for _, v := range videos {
 			vParsed := ParseMediaName(v.Name)
 			s.createOrganizerRecord(taskIndex, *task, "tv", v.Name, v.Path, vParsed, nil, "", "", "failed", err.Error())
@@ -738,7 +877,10 @@ func (s *Service) processLocalTVDir(ctx context.Context, tmdb *TMDBClient, task 
 		children, err := readLocalDir(sd.Path)
 		if err != nil {
 			stats.failed++
-			s.log("error", "读取季目录失败 | 目录=%s | 错误=%v", sd.Name, err)
+			s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.local_read_failed").
+				Narrative("读取季目录「%s」失败", sd.Name).
+				Group("路径", hexlog.Mono("目录", sd.Path)).
+				Error(err))
 			s.recordOrganizerFailure("failed", sd.Name, sd.Path, err.Error())
 			continue
 		}
@@ -800,11 +942,15 @@ func (s *Service) processLocalSeasonVideos(ctx context.Context, tmdb *TMDBClient
 	}
 	destDir := filepath.Join(showDir, seasonDirName(destinationSeason))
 
+	showTitle := movieBaseName(match)
+	seasonLabel := seasonDirName(destinationSeason)
 	for i, video := range videos {
 		ep := episodes[i]
 		if ShouldSkipEpisode(ep) {
 			stats.skipped++
-			s.log("info", "跳过非正片附加内容 | 文件=%s", video.Name)
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_extra").
+				Narrative("已跳过非正片附加内容「%s」（所属剧集《%s》）", video.Name, showTitle).
+				Group("文件", hexlog.Mono("路径", video.Path)))
 			continue
 		}
 		if ep.Season <= 0 && !hasExplicitSeasonMarker(video.Name) {
@@ -812,7 +958,9 @@ func (s *Service) processLocalSeasonVideos(ctx context.Context, tmdb *TMDBClient
 		}
 		if !isParsedEpisode(ep, video.Name) {
 			stats.skipped++
-			s.log("warn", "跳过无法识别集数的文件 | 文件=%s", video.Name)
+			s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.skip_unparsed_episode").
+				Narrative("未能从文件名「%s」中识别集数，已跳过（所属剧集《%s》）", video.Name, showTitle).
+				Group("文件", hexlog.Mono("路径", video.Path)))
 			continue
 		}
 
@@ -822,20 +970,46 @@ func (s *Service) processLocalSeasonVideos(ctx context.Context, tmdb *TMDBClient
 
 		if task.DryRun {
 			stats.success++
-			s.log("info", "[演练] 计划整理剧集文件 | 来源=%s | 目标=%s", video.Path, destPath)
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dryrun_plan").
+				Narrative("【演练】计划将剧集《%s》的「%s」归档至 %s", showTitle, video.Name, seasonLabel).
+				FlowLabeled("演练目标", video.Path, destPath).
+				Group("媒体", hexlog.F("类型", "剧集"), hexlog.Mono("TMDB", fmt.Sprintf("#%d", match.ID))))
 			s.createOrganizerRecord(taskIndex, *task, mediaType, video.Name, video.Path, ep, match, newName, destPath, "success", "dry-run")
 			continue
 		}
 
+		opStart := time.Now()
 		if err := fileOp(video.Path, destPath); err != nil {
 			stats.failed++
-			s.log("error", "本地%s剧集文件失败 | 来源=%s | 目标=%s | 错误=%v", localOpName(task.LocalMode), video.Path, destPath, err)
+			s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.local_op_failed").
+				Narrative("本地%s剧集《%s》失败：「%s」", localOpName(task.LocalMode), showTitle, video.Name).
+				Flow(video.Path, destPath).
+				Group("媒体", hexlog.F("类型", "剧集"), hexlog.F("标题", showTitle), hexlog.Mono("TMDB", fmt.Sprintf("#%d", match.ID))).
+				Error(err))
 			s.createOrganizerRecord(taskIndex, *task, mediaType, video.Name, video.Path, ep, match, newName, destPath, "failed", err.Error())
 			continue
 		}
 
+		opElapsed := time.Since(opStart)
 		stats.success++
-		s.log("info", "已整理剧集 | 方式=%s | 来源=%s | 目标=%s", localOpName(task.LocalMode), video.Path, destPath)
+		sizeStr := hexlog.FormatBytes(video.Size)
+		sizePart := ""
+		if sizeStr != "" {
+			sizePart = fmt.Sprintf("（%s）", sizeStr)
+		}
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.local_tv").
+			Narrative("已通过%s将剧集《%s》的「%s」%s归档至 %s，耗时 %s",
+				localOpName(task.LocalMode), showTitle, newName, sizePart, seasonLabel, hexlog.FormatDuration(opElapsed)).
+			FlowLabeled("本地归档", video.Path, destPath).
+			Duration(opElapsed).
+			Metric("大小", sizeStr).
+			Group("媒体",
+				hexlog.F("类型", "剧集"),
+				hexlog.F("标题", showTitle),
+				hexlog.Mono("季集", fmt.Sprintf("S%02dE%02d", ep.Season, ep.Episode)),
+				hexlog.Mono("TMDB", fmt.Sprintf("#%d", match.ID)),
+			).
+			Files(hexlog.FileDetail{Name: newName, From: video.Path, To: destPath, SizeBytes: video.Size, Status: "ok"}))
 		s.createOrganizerRecord(taskIndex, *task, mediaType, video.Name, video.Path, ep, match, newName, destPath, "success", localOpName(task.LocalMode))
 		s.scrapeLocalMetadata(ctx, tmdb, *task, match, destPath, ep)
 	}

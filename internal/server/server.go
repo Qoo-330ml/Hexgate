@@ -23,6 +23,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/embymonitor"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/iplocation"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
@@ -162,7 +163,10 @@ func Run(opts Options) {
 	registerRoutes(r)
 
 	addr := fmt.Sprintf(":%d", serverPort)
-	store.LogSystem("success", "system", fmt.Sprintf("管理服务器启动在 %s", addr))
+	hexlog.New("success", "system", "server.started").
+		Narrative("Hexgate 管理服务已就绪并监听于 %s", addr).
+		Group("服务", hexlog.Mono("监听地址", addr)).
+		Emit(store)
 	logger.Infof("管理服务器启动在 %s", addr)
 	// 不设 WriteTimeout / ReadTimeout：存在流式下载、302 代理和大文件上传，整体超时会截断它们。
 	// 只限制读请求头与空闲连接，防止慢速连接长期占用资源。

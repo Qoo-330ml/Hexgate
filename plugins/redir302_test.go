@@ -1270,8 +1270,11 @@ func TestAdminPlaybackPreheatIsVisibleInPlaybackLogs(t *testing.T) {
 	if got.Category != "playback" {
 		t.Fatalf("preheat log category = %q, want playback", got.Category)
 	}
-	if !strings.HasPrefix(got.Message, "播放预热 |") {
+	if !strings.Contains(got.Message, "预热播放直链") {
 		t.Fatalf("preheat log message = %q, want visible preheat label", got.Message)
+	}
+	if !strings.Contains(got.Metadata, "hexgate.log.v1") {
+		t.Fatalf("preheat log metadata = %q, want hexgate.log.v1", got.Metadata)
 	}
 }
 

@@ -368,14 +368,18 @@ func TestFormatPlaybackLogs(t *testing.T) {
 		ProgressPercent: 40,
 	}
 
+	startEv := buildPlaybackStartEvent(state)
 	start := formatPlaybackStartLog(state)
-	wantStart := "播放 (开始) | 资源=用武之地 (2025) | Emby用户=test | 进度=40% | 115账号=QAndroid | 设备=Oracle · Mac | IP=64.181.235.38 (IPv4) | 位置=中国湖北省武汉市 / 联通 | 来源=video/show/用武之地 (2025)/用武之地.mkv"
+	wantStart := "test 开始播放《用武之地 (2025)》（进度 40%，经 QAndroid）"
 	if start != wantStart {
 		t.Fatalf("start log = %q, want %q", start, wantStart)
 	}
+	if startEv.Payload() == nil || len(startEv.Payload().Evidence) < 3 {
+		t.Fatalf("expected structured evidence groups in playback start event: %+v", startEv.Payload())
+	}
 
 	end := formatPlaybackEndLog(state, 20*time.Second)
-	wantEnd := "播放 (停止) | 资源=用武之地 (2025) | 来源=video/show/用武之地 (2025)/用武之地.mkv | Emby用户=test | 115账号=QAndroid | 进度=40% | 时长=20s"
+	wantEnd := "test 结束播放《用武之地 (2025)》（观看 20.0s，停留在 40%）"
 	if end != wantEnd {
 		t.Fatalf("end log = %q, want %q", end, wantEnd)
 	}
@@ -396,19 +400,19 @@ func TestFormatBanLogs(t *testing.T) {
 	}
 
 	triggered := formatBanTriggeredLog(state, 2)
-	wantTriggered := "封禁 (触发) | 来源=video/show/用武之地 (2025)/用武之地.mkv | 用户=test | 会话=2 | IP=64.181.235.38 (IPv4) | 驱动=QAndroid | 设备=Oracle · Mac | 位置=中国湖北省武汉市 / 联通"
+	wantTriggered := "用户「test」触发多 IP 并发封禁规则（同时活跃 2 个会话，IP 64.181.235.38 (IPv4)）"
 	if triggered != wantTriggered {
 		t.Fatalf("triggered log = %q, want %q", triggered, wantTriggered)
 	}
 
 	failed := formatBanFailedLog(state, errors.New("network failed"))
-	wantFailed := "封禁 (失败) | 来源=video/show/用武之地 (2025)/用武之地.mkv | 用户=test | 错误=network failed"
+	wantFailed := "封禁 Emby 用户「test」失败"
 	if failed != wantFailed {
 		t.Fatalf("failed log = %q, want %q", failed, wantFailed)
 	}
 
 	success := formatBanSuccessLog(state)
-	wantSuccess := "封禁 (成功) | 来源=video/show/用武之地 (2025)/用武之地.mkv | 用户=test | IP=64.181.235.38 (IPv4) | 驱动=QAndroid"
+	wantSuccess := "已禁用 Emby 用户「test」（IP 64.181.235.38 (IPv4)）"
 	if success != wantSuccess {
 		t.Fatalf("success log = %q, want %q", success, wantSuccess)
 	}

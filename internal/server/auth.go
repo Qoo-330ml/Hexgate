@@ -11,6 +11,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 const (
@@ -96,13 +97,19 @@ func login(c *gin.Context) {
 	passMatch := subtle.ConstantTimeCompare([]byte(req.Password), []byte(cfg.Admin.Password)) == 1
 	if !userMatch || !passMatch {
 		if store != nil {
-			store.LogSystem("warn", "system", fmt.Sprintf("管理员登录失败 | 账号=%s | 客户端=%s | 原因=用户名或密码错误", firstNonEmpty(user, "空"), c.ClientIP()))
+			hexlog.New("warn", "system", "auth.login_failed").
+				Narrative("管理员账号「%s」登录失败（用户名或密码错误），来源 IP %s", firstNonEmpty(user, "空"), c.ClientIP()).
+				Group("认证", hexlog.F("账号", firstNonEmpty(user, "空")), hexlog.Mono("客户端 IP", c.ClientIP()), hexlog.F("原因", "用户名或密码错误")).
+				Emit(store)
 		}
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "用户名或密码错误"})
 		return
 	}
 	if store != nil {
-		store.LogSystem("success", "system", fmt.Sprintf("管理员登录成功 | 账号=%s | 客户端=%s", user, c.ClientIP()))
+		hexlog.New("success", "system", "auth.login_ok").
+			Narrative("管理员「%s」已登录管理控制台（来源 IP %s）", user, c.ClientIP()).
+			Group("认证", hexlog.F("账号", user), hexlog.Mono("客户端 IP", c.ClientIP())).
+			Emit(store)
 	}
 
 	expiresAt := time.Now().Add(7 * 24 * time.Hour)

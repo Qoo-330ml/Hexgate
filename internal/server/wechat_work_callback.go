@@ -20,6 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 type wechatWorkEncryptedMessage struct {
@@ -73,7 +74,11 @@ func receiveWeChatWorkCallback(c *gin.Context) {
 		return
 	}
 	if store != nil {
-		store.LogSystem("info", "wechatwork", fmt.Sprintf("企业微信回调已接收 | 应用=%s | 字节=%d", notificationName(app.Name, c.Param("index")), len(plain)))
+		appName := notificationName(app.Name, c.Param("index"))
+		hexlog.New("info", "wechatwork", "wecom.callback_received").
+			Narrative("已接收企业微信应用「%s」回调消息（%d 字节）", appName, len(plain)).
+			Group("企业微信", hexlog.F("应用", appName), hexlog.F("报文大小", fmt.Sprintf("%d B", len(plain)))).
+			Emit(store)
 	}
 	c.String(http.StatusOK, "success")
 	go handleWeChatWorkInteraction(cfg, app, plain)

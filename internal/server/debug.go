@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 	"github.com/gin-gonic/gin"
 )
@@ -28,9 +29,15 @@ func setDebug115(c *gin.Context) {
 	}
 
 	if req.Enabled {
-		store.LogSystem("info", "system", "115 调试模式已开启 | 说明=将记录所有 115 接口请求")
+		hexlog.New("info", "system", "debug.115_enabled").
+			Narrative("已开启 115 接口调试模式，后续将详细记录全部 115 API 请求").
+			Group("调试", hexlog.F("状态", "已开启")).
+			Emit(store)
 	} else {
-		store.LogSystem("info", "system", "115 调试模式已关闭")
+		hexlog.New("info", "system", "debug.115_disabled").
+			Narrative("已关闭 115 接口调试模式").
+			Group("调试", hexlog.F("状态", "已关闭")).
+			Emit(store)
 	}
 
 	c.JSON(http.StatusOK, gin.H{

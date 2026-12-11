@@ -16,6 +16,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/cookiesync"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin/ptcatalog"
 )
 
@@ -274,7 +275,9 @@ func putPTCookieSyncConfigHandler(c *gin.Context) {
 
 	reloadCronScheduler()
 	if store != nil {
-		store.LogSystem("info", "subscription", "已更新 PT 站点同步与 RSS 找种策略配置")
+		hexlog.New("info", "subscription", "pt.sync_config_updated").
+			Narrative("已更新 PT 站点 Cookie 同步与 RSS 找种策略，并重新加载调度计划").
+			Emit(store)
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "PT 同步与找种策略已保存", "data": buildPTCookieSyncConfigView(savedCfg)})
 }
@@ -301,7 +304,9 @@ func rotatePTExtensionTokenHandler(c *gin.Context) {
 		return
 	}
 	if store != nil {
-		store.LogSystem("info", "subscription", "已生成/轮换 PT 浏览器扩展同步令牌（旧令牌已失效）")
+		hexlog.New("info", "subscription", "pt.ext_token_rotated").
+			Narrative("已重新签发 PT 浏览器扩展同步令牌，旧令牌已即时失效").
+			Emit(store)
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"token":         tok,
@@ -318,7 +323,9 @@ func revokePTExtensionTokenHandler(c *gin.Context) {
 		return
 	}
 	if store != nil {
-		store.LogSystem("info", "subscription", "已吊销 PT 浏览器扩展同步令牌")
+		hexlog.New("info", "subscription", "pt.ext_token_revoked").
+			Narrative("已吊销 PT 浏览器扩展同步令牌").
+			Emit(store)
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "浏览器扩展同步令牌已吊销"})
 }
@@ -557,7 +564,10 @@ func runPTCookieCloudSync(ctx context.Context, opts runCookieCloudSyncOptions) (
 	report.Summary = fmt.Sprintf("更新 %d 站、新建 %d 站、无变化 %d 站、跳过 %d 站", report.Updated, report.Created, report.Unchanged, report.Skipped)
 	recordLastPTCookieSync(*report)
 	if !opts.DryRun && store != nil {
-		store.LogSystem("info", "subscription", fmt.Sprintf("PT CookieCloud 同步完成 | %s", report.Summary))
+		hexlog.New("info", "subscription", "pt.cookiecloud_synced").
+			Narrative("PT CookieCloud 同步完成：%s", report.Summary).
+			Group("同步摘要", hexlog.F("来源", "CookieCloud"), hexlog.F("结果", report.Summary)).
+			Emit(store)
 	}
 	return report, nil
 }
@@ -977,7 +987,10 @@ func ptExtensionPushCookiesHandler(c *gin.Context) {
 	report.Summary = fmt.Sprintf("更新 %d 站、新建 %d 站、无变化 %d 站、跳过 %d 站", report.Updated, report.Created, report.Unchanged, report.Skipped)
 	recordLastPTCookieSync(*report)
 	if store != nil {
-		store.LogSystem("info", "subscription", fmt.Sprintf("PT 浏览器扩展 Cookie 同步完成 | %s", report.Summary))
+		hexlog.New("info", "subscription", "pt.extension_synced").
+			Narrative("PT 浏览器扩展 Cookie 同步完成：%s", report.Summary).
+			Group("同步摘要", hexlog.F("来源", "浏览器扩展"), hexlog.F("结果", report.Summary)).
+			Emit(store)
 	}
 	c.JSON(http.StatusOK, gin.H{"data": report})
 }
@@ -1001,7 +1014,10 @@ func registerPTCookieSyncScheduler(cfg *gcfg.Config) {
 		rep, syncErr := runPTCookieCloudSync(ctx, runCookieCloudSyncOptions{})
 		if syncErr != nil {
 			if store != nil {
-				store.LogSystem("warn", "subscription", fmt.Sprintf("定时 CookieCloud 同步失败 | 错误=%v", syncErr))
+				hexlog.New("warn", "subscription", "pt.cookiecloud_sync_failed").
+					Narrative("定时执行 PT CookieCloud 同步失败").
+					Error(syncErr).
+					Emit(store)
 			}
 			return
 		}
@@ -1009,7 +1025,11 @@ func registerPTCookieSyncScheduler(cfg *gcfg.Config) {
 	})
 	if err != nil {
 		if store != nil {
-			store.LogSystem("error", "subscription", fmt.Sprintf("注册 PT CookieCloud 定时同步任务失败 | 计划=%s | 错误=%v", spec, err))
+			hexlog.New("error", "subscription", "cron.register_failed").
+				Narrative("注册 PT CookieCloud 定时同步任务失败（计划：%s）", spec).
+				Group("调度", hexlog.Mono("Cron", spec)).
+				Error(err).
+				Emit(store)
 		}
 		return
 	}

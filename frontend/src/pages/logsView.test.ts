@@ -1,6 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import {
+  buildLogViewModel,
   formatEntryForCopy,
   formatLogMetadata,
   formatLogTimestamp,
@@ -8,6 +9,7 @@ import {
   normalizeCategory,
   normalizeLogLevel,
   orderEntriesForDisplay,
+  parseHexlogPayload,
   parseLogMessage,
   splitHighlightSegments,
   type LogEntry,
@@ -87,8 +89,8 @@ test("orderEntriesForDisplay defaults to newest-first and reverses for terminal 
   assert.deepEqual(orderEntriesForDisplay(entries, "oldest").map(e => e.id), [1, 2, 3])
 })
 
-test("formatEntryForCopy and formatLogMetadata produce clean readable output", () => {
-  const entry: LogEntry = {
+test("formatEntryForCopy and formatLogMetadata produce Hexgate narrative output", () => {
+  const legacyEntry: LogEntry = {
     id: 10,
     time: new Date(2026, 11, 9, 23, 1, 2).toISOString(),
     level: "warning",
@@ -96,8 +98,62 @@ test("formatEntryForCopy and formatLogMetadata produce clean readable output", (
     message: "签到失败",
     metadata: '{"code":403}',
   }
-  assert.equal(formatLogMetadata(entry.metadata), '{\n  "code": 403\n}')
-  const copied = formatEntryForCopy(entry)
-  assert.ok(copied.startsWith("[2026-12-09 23:01:02] [WARN] [115] 签到失败"))
-  assert.ok(copied.includes('"code": 403'))
+  assert.equal(formatLogMetadata(legacyEntry.metadata), '{\n  "code": 403\n}')
+  const legacyCopied = formatEntryForCopy(legacyEntry)
+  assert.ok(legacyCopied.startsWith("◈ Hexgate · 2026-12-09 23:01:02 · 115 [WARN]\n签到失败"))
+  assert.ok(legacyCopied.includes('"code": 403'))
+
+  const hexEntry: LogEntry = {
+    id: 11,
+    time: new Date(2026, 11, 11, 1, 17, 58).toISOString(),
+    level: "info",
+    category: "organizer",
+    message: "已将剧集《无职转生 (2021)》的「无职转生 - S03E01.mkv」（1.84 GB）移入 Season 3，耗时 312ms",
+    metadata: JSON.stringify({
+      schema: "hexgate.log.v1",
+      action: "organizer.move",
+      duration: "312ms",
+      flow: {
+        label: "归档路径",
+        from: "未整理/无职转生 S03E01.mkv",
+        to: "video/每日更新/tv/日番/无职转生 (2021)/Season 3",
+      },
+      metrics: [
+        { label: "文件", value: "1 个" },
+        { label: "大小", value: "1.84 GB" },
+      ],
+      evidence: [
+        {
+          title: "归属",
+          items: [
+            { label: "任务", value: "每日整理 (#0)" },
+            { label: "存储", value: "115主号 (115)" },
+          ],
+        },
+      ],
+      files: [
+        {
+          name: "无职转生 - S03E01.mkv",
+          size: "1.84 GB",
+          file_id: "298314881",
+          pickcode: "fa82x9k1",
+          status: "ok",
+        },
+      ],
+      total_files: 1,
+    }),
+  }
+
+  assert.ok(parseHexlogPayload(hexEntry.metadata))
+  const vm = buildLogViewModel(hexEntry)
+  assert.equal(vm.isHexlog, true)
+  assert.equal(vm.action, "organizer.move")
+  assert.equal(vm.files.length, 1)
+  assert.equal(vm.evidence.length, 1)
+
+  const hexCopied = formatEntryForCopy(hexEntry)
+  assert.ok(hexCopied.includes("◈ Hexgate · 2026-12-11 01:17:58 · 整理 [INFO]"))
+  assert.ok(hexCopied.includes("· 文件：无职转生 - S03E01.mkv（1.84 GB）"))
+  assert.ok(hexCopied.includes("· 归档路径：未整理/无职转生 S03E01.mkv ➔ video/每日更新/tv/日番/无职转生 (2021)/Season 3"))
+  assert.ok(hexCopied.includes("· 归属：任务 每日整理 (#0) · 存储 115主号 (115)"))
 })

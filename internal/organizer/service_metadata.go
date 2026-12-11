@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 type downloadHistoryHint struct {
@@ -86,7 +87,13 @@ func (s *Service) resolveMediaMatch(ctx context.Context, tmdb *TMDBClient, media
 				if corr.CorrectedTMDBID > 0 {
 					if match, err := tmdb.GetByID(ctx, mediaType, corr.CorrectedTMDBID); err == nil {
 						match.Confidence = ConfidenceCorrection
-						s.log("info", "命中人工纠错记忆 | 标题=%s (%d) | 匹配=TMDB %d (%s)", title, year, match.ID, match.Title)
+						s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.match_correction").
+							Narrative("命中人工纠错记忆：将「%s」直接关联为《%s》（TMDB #%d）", title, match.Title, match.ID).
+							Group("识别",
+								hexlog.F("原始标题", fmt.Sprintf("%s (%d)", title, year)),
+								hexlog.F("目标作品", match.Title),
+								hexlog.Mono("TMDB", fmt.Sprintf("#%d", match.ID)),
+							))
 						return match, nil
 					}
 				}
@@ -102,7 +109,13 @@ func (s *Service) resolveMediaMatch(ctx context.Context, tmdb *TMDBClient, media
 				if strings.EqualFold(dbHint.MediaType, "tv") {
 					mediaTypeLabel = "剧集"
 				}
-				s.log("info", "命中下载历史 TMDB 标识 | 文件=%s | 类型=%s | TMDB=%d", fileName, mediaTypeLabel, dbHint.TMDBID)
+				s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.match_history").
+					Narrative("命中下载历史记录：「%s」已直接绑定为%s（TMDB #%d）", fileName, mediaTypeLabel, dbHint.TMDBID).
+					Group("识别",
+						hexlog.Mono("文件名", fileName),
+						hexlog.F("类型", mediaTypeLabel),
+						hexlog.Mono("TMDB", fmt.Sprintf("#%d", dbHint.TMDBID)),
+					))
 				return match, nil
 			}
 		}
@@ -156,7 +169,13 @@ func (s *Service) resolveWithDoubanFallback(ctx context.Context, tmdb *TMDBClien
 		}
 		if searchErr == nil && m != nil {
 			m.Confidence = ConfidenceDoubanFallback
-			s.log("info", "豆瓣辅助消歧成功 | 原标题=%s | 候选题名=%s (%d) | 匹配=TMDB %d", title, candidate, searchYear, m.ID)
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.match_douban").
+				Narrative("通过豆瓣辅助消歧成功将「%s」识别为《%s》（TMDB #%d）", title, firstNonEmptyOrg(m.Title, candidate), m.ID).
+				Group("识别",
+					hexlog.F("原标题", title),
+					hexlog.F("豆瓣候选题名", fmt.Sprintf("%s (%d)", candidate, searchYear)),
+					hexlog.Mono("TMDB", fmt.Sprintf("#%d", m.ID)),
+				))
 			return m
 		}
 	}

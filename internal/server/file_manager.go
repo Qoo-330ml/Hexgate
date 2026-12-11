@@ -20,6 +20,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/filemanager"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/httpx"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
@@ -251,7 +252,11 @@ func saveManaged115FileCache(driverName, path, folderID string, files []managedF
 	if err := store.RemoteFiles.ReplaceChildren(store.DB, database.RemoteFileDirCache{
 		DriverName: driverName, Path: path, FolderID: folderID,
 	}, entries); err != nil {
-		store.LogSystem("warn", "file", fmt.Sprintf("保存 115 文件列表缓存失败 | 驱动=%s | 路径=%s | 错误=%v", firstNonEmpty(driverName, "默认"), firstNonEmpty(path, "/"), err))
+		hexlog.New("warn", "file", "file.cache_save_failed").
+			Narrative("写入 115 目录「%s」的文件列表缓存失败", firstNonEmpty(path, "/")).
+			Group("缓存", hexlog.F("驱动", firstNonEmpty(driverName, "默认")), hexlog.Mono("路径", firstNonEmpty(path, "/"))).
+			Error(err).
+			Emit(store)
 	}
 }
 
@@ -509,7 +514,13 @@ func bridgeCopyManagedFiles(c *gin.Context) {
 		return
 	}
 	if store != nil {
-		store.LogSystem("info", "file", fmt.Sprintf("文件管理跨来源复制完成 | 方向=%s -> %s | 成功=%d | 已存在=%d | 失败=%d", req.Source, req.Target, result.Downloaded+result.Uploaded, result.Existed, result.Failed))
+		hexlog.New("info", "file", "file.cross_copy").
+			Narrative("跨来源复制完成（%s ➔ %s）：成功 %d 项、已存在 %d 项、失败 %d 项", req.Source, req.Target, result.Downloaded+result.Uploaded, result.Existed, result.Failed).
+			FlowLabeled("复制方向", req.Source, req.Target).
+			Metric("成功", fmt.Sprintf("%d", result.Downloaded+result.Uploaded), "good").
+			Metric("已存在", fmt.Sprintf("%d", result.Existed)).
+			Metric("失败", fmt.Sprintf("%d", result.Failed)).
+			Emit(store)
 	}
 	message := "跨来源复制完成"
 	if result.Failed > 0 {
@@ -577,7 +588,11 @@ func organizeManagedFiles(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	store.LogSystem("info", "organizer", fmt.Sprintf("文件管理手动识别整理完成 | 任务=%s | 选择=%d", task.Name, len(files)))
+	hexlog.New("info", "organizer", "file.manual_organize").
+		Narrative("已在文件管理中对选定的 %d 个项目完成手动识别整理（任务：%s）", len(files), task.Name).
+		Metric("选择项", fmt.Sprintf("%d 项", len(files))).
+		Group("任务", hexlog.F("整理任务", task.Name), hexlog.F("入口", "文件管理")).
+		Emit(store)
 	if task.AutoGenerateStrm && !task.DryRun && len(result.StrmPaths) > 0 {
 		go runOrganizerAutoStrm(req.TaskIndex, result)
 	}
@@ -1157,7 +1172,13 @@ func rapidTransferManagedFiles(c *gin.Context) {
 	}
 	targetDirs[basePath] = baseDir
 	if transferred, existed, err := tryChatBatchCopyRequest(c.Request.Context(), source, target, req, baseDir); err == nil {
-		store.LogSystem("info", "file", fmt.Sprintf("跨账号复制完成 | 方向=%s -> %s | 聊天批量转存=%d | 已存在=%d", sourceName, targetName, transferred, existed))
+		hexlog.New("info", "file", "file.cross_account_copy").
+			Narrative("跨账号复制完成（%s ➔ %s）：聊天批量转存 %d 项，跳过已存在 %d 项", sourceName, targetName, transferred, existed).
+			FlowLabeled("账号流向", sourceName, targetName).
+			Metric("转存", fmt.Sprintf("%d 项", transferred), "good").
+			Metric("已存在", fmt.Sprintf("%d 项", existed)).
+			Group("方式", hexlog.F("通道", "115 聊天批量转存")).
+			Emit(store)
 		c.JSON(http.StatusOK, gin.H{
 			"message":     fmt.Sprintf("跨账号复制完成：聊天批量转存 %d，已存在 %d", transferred, existed),
 			"transferred": transferred,
@@ -1225,7 +1246,14 @@ func rapidTransferManagedFiles(c *gin.Context) {
 			}
 		}
 	}
-	store.LogSystem("info", "file", fmt.Sprintf("跨账号复制完成 | 方向=%s -> %s | 秒传回退=%d | 已存在=%d | 失败=%d", sourceName, targetName, rapidTransferred, existed, len(failures)))
+	hexlog.New("info", "file", "file.cross_account_copy").
+		Narrative("跨账号复制完成（%s ➔ %s）：秒传回退 %d 项、已存在 %d 项、失败 %d 项", sourceName, targetName, rapidTransferred, existed, len(failures)).
+		FlowLabeled("账号流向", sourceName, targetName).
+		Metric("秒传", fmt.Sprintf("%d 项", rapidTransferred), "good").
+		Metric("已存在", fmt.Sprintf("%d 项", existed)).
+		Metric("失败", fmt.Sprintf("%d 项", len(failures))).
+		Group("方式", hexlog.F("通道", "秒传回退")).
+		Emit(store)
 	status := http.StatusOK
 	if transferred+existed == 0 {
 		status = http.StatusBadRequest
@@ -1750,11 +1778,16 @@ func respondFileOperation(c *gin.Context, action string, err error, detail ...st
 		return
 	}
 	if store != nil {
-		msg := fmt.Sprintf("文件管理%s完成", action)
+		ev := hexlog.New("info", "file", "file.operation")
 		if len(detail) > 0 && strings.TrimSpace(detail[0]) != "" {
-			msg += " | " + strings.TrimSpace(detail[0])
+			rawDetail := strings.TrimSpace(detail[0])
+			ev.Narrative("文件管理「%s」操作已完成（%s）", action, rawDetail).
+				Group("操作", hexlog.F("动作", action), hexlog.Mono("详情", rawDetail))
+		} else {
+			ev.Narrative("文件管理「%s」操作已完成", action).
+				Group("操作", hexlog.F("动作", action))
 		}
-		store.LogSystem("info", "file", msg)
+		ev.Emit(store)
 	}
 	c.JSON(http.StatusOK, gin.H{"message": action + "完成"})
 }

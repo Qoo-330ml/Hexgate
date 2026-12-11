@@ -12,6 +12,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/notification"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
@@ -37,13 +38,20 @@ var wechatWorkInteractionState = struct {
 func handleWeChatWorkInteraction(cfg *gcfg.Config, app gcfg.WeChatWorkAppNotificationConfig, plain string) {
 	var msg wechatWorkInboundMessage
 	if err := xml.Unmarshal([]byte(plain), &msg); err != nil {
-		store.LogSystem("warn", "wechatwork", fmt.Sprintf("解析企业微信回调消息失败 | 应用=%s | 错误=%v", firstNonEmpty(app.Name, "未命名"), err))
+		hexlog.New("warn", "wechatwork", "wecom.parse_failed").
+			Narrative("解析企业微信应用「%s」的回调 XML 消息失败", firstNonEmpty(app.Name, "未命名")).
+			Group("企业微信", hexlog.F("应用", firstNonEmpty(app.Name, "未命名"))).
+			Error(err).
+			Emit(store)
 		return
 	}
 	msg.FromUserName = strings.TrimSpace(msg.FromUserName)
 	if msg.FromUserName == "" || !wechatWorkAdminAllowed(app.AdminUsers, msg.FromUserName) {
 		if store != nil {
-			store.LogSystem("warn", "wechatwork", fmt.Sprintf("拒绝未授权企业微信用户交互 | 应用=%s | 企微用户=%s", firstNonEmpty(app.Name, "未命名"), firstNonEmpty(msg.FromUserName, "空")))
+			hexlog.New("warn", "wechatwork", "wecom.unauthorized").
+				Narrative("已拒绝未授权企业微信用户「%s」向应用「%s」发起交互", firstNonEmpty(msg.FromUserName, "空"), firstNonEmpty(app.Name, "未命名")).
+				Group("企业微信", hexlog.F("应用", firstNonEmpty(app.Name, "未命名")), hexlog.Mono("企微用户", firstNonEmpty(msg.FromUserName, "空"))).
+				Emit(store)
 		}
 		return
 	}
@@ -462,7 +470,11 @@ func replyWeChatWork(app gcfg.WeChatWorkAppNotificationConfig, user, title, cont
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if err := notificationSender.SendWeChatWorkAppTo(ctx, app, user, notification.Message{Title: title, Content: content}); err != nil {
-		store.LogSystem("warn", "wechatwork", fmt.Sprintf("回复企业微信消息失败 | 应用=%s | 企微用户=%s | 标题=%s | 错误=%v", firstNonEmpty(app.Name, "未命名"), user, title, err))
+		hexlog.New("warn", "wechatwork", "wecom.reply_failed").
+			Narrative("回复企业微信用户「%s」消息失败（标题：%s）", user, title).
+			Group("企业微信", hexlog.F("应用", firstNonEmpty(app.Name, "未命名")), hexlog.Mono("企微用户", user), hexlog.F("标题", title)).
+			Error(err).
+			Emit(store)
 	}
 }
 

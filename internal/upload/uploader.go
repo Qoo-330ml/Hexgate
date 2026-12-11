@@ -20,6 +20,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"github.com/Qoo-330ml/Hexgate/pkg/ed2k"
@@ -1418,27 +1419,93 @@ func (u *Uploader) logTaskCompletion(ctx context.Context, taskIndex int, task gc
 	if progress == nil {
 		return
 	}
+	taskDisplay := strings.TrimSpace(task.Name)
+	if taskDisplay == "" {
+		taskDisplay = fmt.Sprintf("#%d", taskIndex)
+	}
 	if ctx.Err() != nil {
-		u.store.LogSystem("warn", "upload", fmt.Sprintf("上传任务 #%d (%s) 已取消 | 本地=%s | 远程=%s | 总计=%d | 上传=%d | 跳过=%d | 失败=%d",
-			taskIndex, task.Name, task.LocalPath, task.RemotePath, progress.Total, progress.Completed, progress.Skipped, progress.Failed))
+		hexlog.New("warn", "upload", "upload.cancelled").
+			Narrative("上传任务「%s」已取消（总计 %d 个：已上传 %d、跳过 %d、失败 %d）", taskDisplay, progress.Total, progress.Completed, progress.Skipped, progress.Failed).
+			FlowLabeled("上传路径", task.LocalPath, task.RemotePath).
+			Group("归属", hexlog.F("任务", fmt.Sprintf("%s (#%d)", taskDisplay, taskIndex))).
+			Group("统计",
+				hexlog.F("总计", fmt.Sprintf("%d", progress.Total)),
+				hexlog.F("已上传", fmt.Sprintf("%d", progress.Completed)),
+				hexlog.F("跳过", fmt.Sprintf("%d", progress.Skipped)),
+				hexlog.F("失败", fmt.Sprintf("%d", progress.Failed)),
+			).
+			Emit(u.store)
 		return
 	}
 	level := "success"
 	status := "完成"
 	if progress.Failed > 0 {
 		level = "error"
-		status = "完成但有失败"
+		status = "完成（存在失败）"
 	}
 	duration := time.Duration(0)
 	if progress.StartTime != nil && progress.EndTime != nil {
 		duration = progress.EndTime.Sub(*progress.StartTime).Round(time.Millisecond)
 	}
-	msg := fmt.Sprintf("上传任务 #%d (%s) %s | 本地=%s | 远程=%s | 总计=%d | 上传=%d | 跳过=%d | 失败=%d | 耗时=%s",
-		taskIndex, task.Name, status, task.LocalPath, task.RemotePath, progress.Total, progress.Completed, progress.Skipped, progress.Failed, duration)
-	if failed := failedFileSummary(progress.Files, 3); failed != "" {
-		msg += " | 失败文件=" + failed
+	durText := hexlog.FormatDuration(duration)
+	if durText == "" {
+		durText = duration.String()
 	}
-	u.store.LogSystem(level, "upload", msg)
+	var totalBytes int64
+	fileDetails := make([]hexlog.FileDetail, 0, len(progress.Files))
+	for _, f := range progress.Files {
+		totalBytes += f.Size
+		fileDetails = append(fileDetails, hexlog.FileDetail{
+			Name:      filepath.Base(f.RelPath),
+			From:      f.RelPath,
+			To:        task.RemotePath,
+			SizeBytes: f.Size,
+			Status:    string(f.Status),
+			Reason:    f.Message,
+		})
+	}
+	sizeText := hexlog.FormatBytes(totalBytes)
+	sizePart := ""
+	if sizeText != "" {
+		sizePart = fmt.Sprintf("，共 %s", sizeText)
+	}
+	failed := failedFileSummary(progress.Files, 3)
+
+	ev := hexlog.New(level, "upload", "upload.complete").
+		Narrative("上传任务「%s」%s：总计 %d 个文件%s（上传 %d、跳过 %d、失败 %d），耗时 %s",
+			taskDisplay, status, progress.Total, sizePart, progress.Completed, progress.Skipped, progress.Failed, durText).
+		FlowLabeled("上传路径", task.LocalPath, task.RemotePath).
+		DurationText(durText).
+		Metric("上传", fmt.Sprintf("%d / %d", progress.Completed, progress.Total), "good").
+		Group("归属",
+			hexlog.F("任务", fmt.Sprintf("%s (#%d)", taskDisplay, taskIndex)),
+			hexlog.F("目标驱动", strings.TrimSpace(task.DriverName)),
+			hexlog.F("秒传", map[bool]string{true: "开启", false: "关闭"}[task.RapidUpload]),
+		).
+		Group("统计",
+			hexlog.F("总计", fmt.Sprintf("%d", progress.Total)),
+			hexlog.F("上传", fmt.Sprintf("%d", progress.Completed)),
+			hexlog.F("跳过", fmt.Sprintf("%d", progress.Skipped)),
+			hexlog.F("失败", fmt.Sprintf("%d", progress.Failed)),
+			hexlog.F("总大小", sizeText),
+		).
+		Files(fileDetails...).
+		Data("task_name", taskDisplay).
+		Data("local", task.LocalPath).
+		Data("remote", task.RemotePath).
+		Data("total", progress.Total).
+		Data("uploaded", progress.Completed).
+		Data("skipped", progress.Skipped).
+		Data("failed", progress.Failed).
+		Data("duration", durText)
+
+	if sizeText != "" {
+		ev.Metric("大小", sizeText)
+	}
+	if failed != "" {
+		ev.Group("诊断", hexlog.Mono("失败文件", failed)).Data("failed_files", failed)
+	}
+	ev.Emit(u.store)
 }
 
 func failedFileSummary(files []FileEntry, limit int) string {

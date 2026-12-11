@@ -13,6 +13,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 const (
@@ -116,7 +117,10 @@ func restorePendingDeletion(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	store.LogSystem("info", "emby", fmt.Sprintf("已从延迟回收池恢复文件 | 驱动=%s | 路径=%s", firstNonEmpty(item.DriverName, "默认"), item.RemotePath))
+	hexlog.New("info", "emby", "emby.recycle_restored").
+		Narrative("已从延迟回收池恢复文件「%s」（驱动：%s）", hexlog.PathLeaf(item.RemotePath), firstNonEmpty(item.DriverName, "默认")).
+		Group("回收", hexlog.F("存储驱动", firstNonEmpty(item.DriverName, "默认")), hexlog.Mono("路径", item.RemotePath)).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "已取消待删除计划"})
 }
 
@@ -180,7 +184,12 @@ func runDuePendingDeletions(ctx context.Context, cfg *gcfg.Config, enforceGuard 
 			totalBytes += item.SizeBytes
 		}
 		if err := checkBatchDeletionGuard(len(items), totalBytes, cfg.Emby.EffectiveBatchLimitFiles(), cfg.Emby.EffectiveBatchLimitGB()); err != nil {
-			store.LogSystem("warn", "emby", fmt.Sprintf("延迟回收批量清理已熔断保护 | 待删文件=%d | 总大小=%s | 原因=%v", len(items), formatLogBytes(totalBytes), err))
+			hexlog.New("warn", "emby", "emby.recycle_circuit_breaker").
+				Narrative("延迟回收批量清理已触发熔断保护（待删 %d 个文件，共 %s），已暂停自动删除", len(items), formatLogBytes(totalBytes)).
+				Metric("待删文件", fmt.Sprintf("%d 个", len(items)), "warn").
+				Metric("总大小", formatLogBytes(totalBytes)).
+				Error(err).
+				Emit(store)
 			return 0, err
 		}
 	}
@@ -223,6 +232,9 @@ func executePendingDeletion(ctx context.Context, cfg *gcfg.Config, item *databas
 		"status":        database.PendingDeletionStatusPurged,
 		"error_message": "",
 	})
-	store.LogSystem("success", "emby", fmt.Sprintf("延迟回收已彻底清理云端文件 | 驱动=%s | 路径=%s | 文件ID=%s", firstNonEmpty(item.DriverName, "默认"), item.RemotePath, firstNonEmpty(fileID, "无")))
+	hexlog.New("success", "emby", "emby.recycle_purged").
+		Narrative("延迟回收已彻底清理云端文件「%s」（驱动：%s）", hexlog.PathLeaf(item.RemotePath), firstNonEmpty(item.DriverName, "默认")).
+		Group("凭据", hexlog.F("存储驱动", firstNonEmpty(item.DriverName, "默认")), hexlog.Mono("路径", item.RemotePath), hexlog.Mono("FileID", firstNonEmpty(fileID, "无"))).
+		Emit(store)
 	return nil
 }

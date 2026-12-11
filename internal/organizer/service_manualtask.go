@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
@@ -91,13 +92,24 @@ func (s *Service) RunManualTaskWithDriverResult(ctx context.Context, index int, 
 		return s.runManualLocalTask(ctx, cfg, index, task, files, startTime)
 	}
 
-	drv, err := s.buildDualDriverForTaskWithOverride(cfg, index, overrideDriverName)
+	resolvedDrv, err := s.resolveDualDriverForTaskWithOverride(cfg, index, overrideDriverName)
 	if err != nil {
 		return RunResult{}, err
 	}
+	drv := resolvedDrv.Driver
+	ctx = withRunLogContext(ctx, runLogContext{
+		TaskIndex:   index,
+		TaskName:    task.Name,
+		DriverName:  resolvedDrv.Name,
+		StorageType: resolvedDrv.StorageType,
+		Mode:        "手动选择",
+	})
 	tmdb := NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
 	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
-		s.log("warn", "TMDB 代理配置无效，已忽略 | 代理=%s | 错误=%v", cfg.System.Proxy, err)
+		s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.proxy_invalid").
+			Narrative("TMDB 代理配置无效，已跳过代理直接连接").
+			Group("代理", hexlog.Mono("配置值", cfg.System.Proxy)).
+			Error(err))
 	}
 	mediaExts := cfg.Strm.MediaExtMap()
 	pathCache := newOrganizerPathCache(drv)
@@ -129,12 +141,32 @@ func (s *Service) RunManualTaskWithDriverResult(ctx context.Context, index int, 
 			IsDirFlag: boolToInt(file.IsDir),
 		})
 	}
-	s.log("info", "开始手动识别整理任务 | 任务=#%d (%s) | 选择项目=%d", index, task.Name, len(files))
+	taskDisplayName := firstNonEmptyOrg(task.Name, fmt.Sprintf("#%d", index))
+	s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.manual_start").
+		Narrative("开始手动云端整理任务「%s」，共选定 %d 个项目", taskDisplayName, len(files)).
+		Metric("选择项", fmt.Sprintf("%d 项", len(files))))
 	plan, stats := s.planFromTree(ctx, tmdb, index, task, mediaExts, root, task.MovieDestPath, task.TVDestPath, cfg.Movie, cfg.TV, nil)
 	plannedRenames, plannedMoves := plan.ActionCounts()
 	if task.DryRun {
 		elapsed := time.Since(startTime).Round(time.Millisecond)
-		s.log("success", "手动识别整理任务 #%d (%s) 演练完成 | 共处理=%d | 计划动作=%d | 计划重命名=%d | 计划移动=%d | 未处理=%d | 跳过=%d | 失败=%d | 耗时=%s", index, task.Name, stats.processed, len(plan.Actions), plannedRenames, plannedMoves, stats.unprocessed(), stats.skipped, stats.failed, elapsed)
+		s.emitEvent(ctx, hexlog.New("success", "organizer", "organizer.complete").
+			Narrative("手动整理任务「%s」预演完成：识别 %d 项，计划重命名 %d、移动 %d，跳过 %d、失败 %d，耗时 %s",
+				taskDisplayName, stats.processed, plannedRenames, plannedMoves, stats.skipped, stats.failed, hexlog.FormatDuration(elapsed)).
+			Duration(elapsed).
+			Metric("识别", fmt.Sprintf("%d 项", stats.processed)).
+			Metric("计划动作", fmt.Sprintf("%d 项", len(plan.Actions))).
+			Data("task_name", taskDisplayName).
+			Data("dry_run", true).
+			Data("movie_dest", task.MovieDestPath).
+			Data("tv_dest", task.TVDestPath).
+			Data("processed", stats.processed).
+			Data("planned_actions", len(plan.Actions)).
+			Data("renamed", plannedRenames).
+			Data("moved", plannedMoves).
+			Data("unprocessed", stats.unprocessed()).
+			Data("skipped", stats.skipped).
+			Data("failed", stats.failed).
+			Data("duration", hexlog.FormatDuration(elapsed)))
 		return RunResult{}, nil
 	}
 	strmEntries, err := s.executePlan(ctx, drv, plan, &stats, pathCache)
@@ -142,7 +174,24 @@ func (s *Service) RunManualTaskWithDriverResult(ctx context.Context, index int, 
 		return RunResult{}, err
 	}
 	elapsed := time.Since(startTime).Round(time.Millisecond)
-	s.log("success", "手动识别整理任务 #%d (%s) 完成 | 共处理=%d | 重命名=%d | 移动=%d | 未处理=%d | 跳过=%d | 失败=%d | 耗时=%s", index, task.Name, stats.processed, stats.renamed, stats.moved, stats.unprocessed(), stats.skipped, stats.failed, elapsed)
+	s.emitEvent(ctx, hexlog.New("success", "organizer", "organizer.complete").
+		Narrative("手动整理任务「%s」完成：共处理 %d 项，重命名 %d、归档移动 %d，跳过 %d、失败 %d，耗时 %s",
+			taskDisplayName, stats.processed, stats.renamed, stats.moved, stats.skipped, stats.failed, hexlog.FormatDuration(elapsed)).
+		Duration(elapsed).
+		Metric("处理", fmt.Sprintf("%d 项", stats.processed), "good").
+		Metric("移动", fmt.Sprintf("%d", stats.moved)).
+		Metric("重命名", fmt.Sprintf("%d", stats.renamed)).
+		Data("task_name", taskDisplayName).
+		Data("dry_run", false).
+		Data("movie_dest", task.MovieDestPath).
+		Data("tv_dest", task.TVDestPath).
+		Data("processed", stats.processed).
+		Data("renamed", stats.renamed).
+		Data("moved", stats.moved).
+		Data("unprocessed", stats.unprocessed()).
+		Data("skipped", stats.skipped).
+		Data("failed", stats.failed).
+		Data("duration", hexlog.FormatDuration(elapsed)))
 	return RunResult{StrmPaths: strmPathsFromEntries(strmEntries), StrmEntries: strmEntries}, nil
 }
 

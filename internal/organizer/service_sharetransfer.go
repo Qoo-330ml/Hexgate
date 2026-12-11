@@ -11,6 +11,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 type shareTransferOriginalFile struct {
@@ -70,7 +71,10 @@ func (s *Service) applyShareTransferOriginalNameFilter(ctx context.Context, drv 
 	for _, pending := range pendingSnapshots {
 		topLevel, err := decodeStringList(pending.TopLevelJSON)
 		if err != nil || len(topLevel) == 0 {
-			s.log("warn", "分享转存目录快照解析失败，跳过差分去重 | 快照=#%d | 错误=%v", pending.ID, err)
+			s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.share_snapshot_invalid").
+				Narrative("分享转存目录快照 #%d 解析失败，本次已跳过差分去重", pending.ID).
+				Group("快照", hexlog.Mono("快照 ID", fmt.Sprintf("#%d", pending.ID)), hexlog.Mono("分享码", pending.ShareCode)).
+				Error(err))
 			continue
 		}
 		files := extractShareTransferFiles(root, topLevel, mediaExts)
@@ -88,7 +92,9 @@ func (s *Service) applyShareTransferOriginalNameFilter(ctx context.Context, drv 
 	}
 	existingNames, err := s.store.ExistingShareTransferOriginalNames(names)
 	if err != nil {
-		s.log("warn", "读取历史分享转存原始名失败，跳过本次去重 | 错误=%v", err)
+		s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.share_history_failed").
+			Narrative("读取历史分享转存记录失败，本次暂不做重复文件比对").
+			Error(err))
 		existingNames = map[string]bool{}
 	}
 
@@ -108,7 +114,11 @@ func (s *Service) applyShareTransferOriginalNameFilter(ctx context.Context, drv 
 	if task.DryRun {
 		pruned := pruneTreePaths(root, deletePaths)
 		if len(currentFiles) > 0 {
-			s.log("info", "[演练] 分享转存目录已解析 | 快照=%d | 媒体文件=%d | 计划去重跳过=%d（演练不删云盘） | 待整理=%d", len(pendingSnapshots), len(currentFiles), pruned, len(keepFiles))
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.share_diff_dryrun").
+				Narrative("【演练】已解析 %d 个分享转存快照：发现 %d 个媒体文件，预计去重跳过 %d 个、待整理 %d 个（演练不删云盘）", len(pendingSnapshots), len(currentFiles), pruned, len(keepFiles)).
+				Metric("媒体文件", fmt.Sprintf("%d 个", len(currentFiles))).
+				Metric("待整理", fmt.Sprintf("%d 个", len(keepFiles))).
+				Group("去重摘要", hexlog.F("快照数", fmt.Sprintf("%d", len(pendingSnapshots))), hexlog.F("预计跳过", fmt.Sprintf("%d", pruned))))
 		}
 		return &shareTransferRunContext{snapshotID: pendingSnapshots[0].ID, snapshotIDs: snapshotIDs, shareCode: pendingSnapshots[0].ShareCode, savePath: pendingSnapshots[0].SavePath, files: keepFiles, deleted: 0, pending: len(keepFiles)}, nil
 	}
@@ -127,7 +137,11 @@ func (s *Service) applyShareTransferOriginalNameFilter(ctx context.Context, drv 
 		pruneTreePaths(root, deletedPaths)
 	}
 	if len(currentFiles) > 0 {
-		s.log("info", "分享转存目录已解析 | 快照=%d | 媒体文件=%d | 去重删除=%d | 待整理=%d", len(pendingSnapshots), len(currentFiles), deleted, len(keepFiles))
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.share_diff_ready").
+			Narrative("已解析 %d 个分享转存快照：共 %d 个媒体文件，去重清理 %d 个，剩余 %d 个进入整理", len(pendingSnapshots), len(currentFiles), deleted, len(keepFiles)).
+			Metric("待整理", fmt.Sprintf("%d 个", len(keepFiles))).
+			Metric("去重删除", fmt.Sprintf("%d 个", deleted)).
+			Group("去重摘要", hexlog.F("快照数", fmt.Sprintf("%d", len(pendingSnapshots))), hexlog.F("媒体总数", fmt.Sprintf("%d", len(currentFiles)))))
 	}
 	return &shareTransferRunContext{snapshotID: pendingSnapshots[0].ID, snapshotIDs: snapshotIDs, shareCode: pendingSnapshots[0].ShareCode, savePath: pendingSnapshots[0].SavePath, files: keepFiles, deleted: deleted, pending: len(keepFiles)}, nil
 }
@@ -242,7 +256,10 @@ func (s *Service) deleteShareTransferDuplicateFilesReturningPaths(ctx context.Co
 	for path := range deletePaths {
 		file, err := pathCache.resolveFile(ctx, path)
 		if err != nil {
-			s.log("error", "定位分享转存重复文件失败 | 路径=%s | 错误=%v", path, err)
+			s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.share_dedupe_locate_failed").
+				Narrative("无法在云端定位待清理的分享重复文件「%s」", hexlog.PathLeaf(path)).
+				Group("文件", hexlog.Mono("路径", path)).
+				Error(err))
 			continue
 		}
 		if file == nil || file.ID == "" {
@@ -255,14 +272,19 @@ func (s *Service) deleteShareTransferDuplicateFilesReturningPaths(ctx context.Co
 		return deleted
 	}
 	if err := drv.Delete(ctx, fileIDs...); err != nil {
-		s.log("error", "批量删除分享转存重复文件失败 | 数量=%d | 错误=%v", len(fileIDs), err)
+		s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.share_dedupe_delete_failed").
+			Narrative("批量清理 %d 个分享转存重复文件失败", len(fileIDs)).
+			Metric("涉及文件", fmt.Sprintf("%d 个", len(fileIDs)), "bad").
+			Error(err))
 		return deleted
 	}
 	for _, path := range paths {
 		pathCache.deletePath(path)
 		deleted[path] = true
 	}
-	s.log("info", "已清理分享转存重复文件 | 数量=%d", len(fileIDs))
+	s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.share_dedupe_deleted").
+		Narrative("已批量清理 %d 个重复转存的云端文件", len(fileIDs)).
+		Metric("已清理", fmt.Sprintf("%d 个", len(fileIDs))))
 	return deleted
 }
 
@@ -280,8 +302,13 @@ func (s *Service) recordShareTransferOriginalNames(shareCtx *shareTransferRunCon
 		})
 	}
 	if err := s.store.BatchRecordShareTransferOriginalNames(records); err != nil {
-		s.log("warn", "记录分享转存原始文件名失败 | 数量=%d | 错误=%v", len(records), err)
+		s.emitEvent(context.Background(), hexlog.New("warn", "organizer", "organizer.share_record_failed").
+			Narrative("写入 %d 条分享转存原始文件名历史记录失败", len(records)).
+			Error(err))
 		return
 	}
-	s.log("info", "已记录分享转存原始文件名 | 数量=%d", len(records))
+	s.emitEvent(context.Background(), hexlog.New("info", "organizer", "organizer.share_recorded").
+		Narrative("已记录 %d 个分享转存文件的原始文件名，用于后续增量去重", len(records)).
+		Metric("记录数", fmt.Sprintf("%d 条", len(records))).
+		Group("转存", hexlog.Mono("分享码", shareCtx.shareCode), hexlog.Mono("保存目录", shareCtx.savePath)))
 }

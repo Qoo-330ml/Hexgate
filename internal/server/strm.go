@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
 )
 
@@ -71,7 +72,10 @@ func generateStrm(c *gin.Context) {
 	if index >= 0 && index < len(cfg.Strm.Tasks) {
 		taskName = cfg.Strm.Tasks[index].Name
 	}
-	store.LogSystem("info", "strm", fmt.Sprintf("手动启动 STRM 生成任务 | 任务=%s", formatLogTaskLabel(index, taskName)))
+	hexlog.New("info", "strm", "strm.manual_trigger").
+		Narrative("已手动启动 STRM 生成任务「%s」", firstNonEmpty(taskName, fmt.Sprintf("#%d", index))).
+		Group("任务", hexlog.F("任务", formatLogTaskLabel(index, taskName)), hexlog.F("触发方式", "管理面板")).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("STRM 生成任务 #%d 已启动", index)})
 }
 
@@ -136,7 +140,10 @@ func cancelStrm(c *gin.Context) {
 		return
 	}
 	cancel()
-	store.LogSystem("info", "strm", fmt.Sprintf("已请求停止 STRM 生成任务 | 任务=#%d", activeIdx))
+	hexlog.New("info", "strm", "strm.cancel_requested").
+		Narrative("已发送停止信号，正在中断 STRM 生成任务 #%d", activeIdx).
+		Group("任务", hexlog.Mono("任务索引", fmt.Sprintf("#%d", activeIdx)), hexlog.F("来源", "管理面板")).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "停止请求已发送"})
 }
 
@@ -182,33 +189,50 @@ func runStrmTaskWithEntries(ctx context.Context, taskIndex int, entries []strm.M
 func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.MediaEntry, allowIncremental bool) error {
 	cfg, err := gcfg.Load(configPath)
 	if err != nil {
-		store.LogSystem("error", "strm", fmt.Sprintf("启动 STRM 任务失败 | 任务=#%d | 阶段=加载配置 | 错误=%v", taskIndex, err))
+		hexlog.New("error", "strm", "strm.config_failed").
+			Narrative("启动 STRM 任务 #%d 时加载配置失败", taskIndex).
+			Group("任务", hexlog.Mono("任务索引", fmt.Sprintf("#%d", taskIndex))).
+			Error(err).
+			Emit(store)
 		return err
 	}
 
 	if missing := cfg.CheckStrmReady(); len(missing) > 0 {
 		msg := "系统设置未完成，无法运行 STRM 生成任务：" + strings.Join(missing, "；")
-		store.LogSystem("error", "strm", fmt.Sprintf("无法启动 STRM 任务 | 任务=#%d | 原因=%s", taskIndex, strings.Join(missing, "；")))
+		hexlog.New("error", "strm", "strm.not_ready").
+			Narrative("无法启动 STRM 任务 #%d：系统设置尚未完成（%s）", taskIndex, strings.Join(missing, "；")).
+			Group("诊断", hexlog.F("缺失项", strings.Join(missing, "；"))).
+			Emit(store)
 		return errors.New(msg)
 	}
 
 	if taskIndex < 0 || taskIndex >= len(cfg.Strm.Tasks) {
 		err := fmt.Errorf("无效的任务索引: %d", taskIndex)
-		store.LogSystem("error", "strm", fmt.Sprintf("无法启动 STRM 任务 | 任务=#%d | 原因=任务索引超出范围", taskIndex))
+		hexlog.New("error", "strm", "strm.invalid_index").
+			Narrative("无法启动 STRM 任务 #%d：任务索引超出配置范围", taskIndex).
+			Emit(store)
 		return err
 	}
 
 	task := cfg.Strm.Tasks[taskIndex]
 	taskLabel := formatLogTaskLabel(taskIndex, task.Name)
+	taskDisplayName := firstNonEmpty(task.Name, fmt.Sprintf("#%d", taskIndex))
 	if !task.Enabled {
 		err := fmt.Errorf("任务 #%d 未启用", taskIndex)
-		store.LogSystem("error", "strm", fmt.Sprintf("无法启动 STRM 任务 | 任务=%s | 原因=任务未启用", taskLabel))
+		hexlog.New("error", "strm", "strm.disabled").
+			Narrative("无法启动 STRM 任务「%s」：当前任务处于禁用状态", taskDisplayName).
+			Group("任务", hexlog.F("任务", taskLabel)).
+			Emit(store)
 		return err
 	}
 
 	resolved, drvErr := resolveServerDualDriver(cfg, task.DriverName)
 	if drvErr != nil {
-		store.LogSystem("error", "strm", fmt.Sprintf("启动 STRM 任务失败 | 任务=%s | 阶段=初始化存储驱动 | 驱动=%s | 错误=%v", taskLabel, firstNonEmpty(task.DriverName, "默认"), drvErr))
+		hexlog.New("error", "strm", "strm.driver_failed").
+			Narrative("启动 STRM 任务「%s」失败：无法初始化存储驱动「%s」", taskDisplayName, firstNonEmpty(task.DriverName, "默认")).
+			Group("任务", hexlog.F("任务", taskLabel), hexlog.F("目标驱动", firstNonEmpty(task.DriverName, "默认"))).
+			Error(drvErr).
+			Emit(store)
 		return drvErr
 	}
 	logFn := func(format string, args ...interface{}) {
@@ -224,7 +248,17 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 	if outputDir == "" {
 		outputDir = cfg.Strm.OutputDir
 	}
-	store.LogSystem("info", "strm", fmt.Sprintf("STRM 生成任务准备就绪 | 任务=%s | 驱动=%s (%s) | 来源=%s | 输出=%s | 模式=%s | STRM形式=%s", taskLabel, resolved.Name, resolved.StorageType, task.Path, outputDir, formatStrmModeLabel(task.Mode), formatStrmFormatLabel(task.StrmFormat)))
+	hexlog.New("info", "strm", "strm.ready").
+		Narrative("STRM 任务「%s」准备就绪，将从 %s 生成至 %s（%s · %s）", taskDisplayName, task.Path, outputDir, formatStrmModeLabel(task.Mode), formatStrmFormatLabel(task.StrmFormat)).
+		FlowLabeled("生成映射", task.Path, outputDir).
+		Group("配置",
+			hexlog.F("任务", taskLabel),
+			hexlog.F("存储驱动", fmt.Sprintf("%s (%s)", resolved.Name, resolved.StorageType)),
+			hexlog.F("写入模式", formatStrmModeLabel(task.Mode)),
+			hexlog.F("链接形式", formatStrmFormatLabel(task.StrmFormat)),
+			hexlog.F("下载元数据", formatLogBoolCN(task.DownloadMetadata)),
+		).
+		Emit(store)
 
 	genCfg := strm.GenConfig{
 		RedirectHost:   cfg.RedirectHostForPort(task.RedirectPort),
@@ -256,12 +290,21 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 		stats, genErr = strm.GenerateForEntries(ctx, drv, task.Path, outputDir, entries, taskCfg, genCfg, logFn)
 		if genErr != nil {
 			if ctx.Err() != nil {
-				store.LogSystem("warn", "strm", fmt.Sprintf("STRM 增量生成任务 #%d (%s) 已取消", taskIndex, task.Name))
+				hexlog.New("warn", "strm", "strm.cancelled").
+					Narrative("STRM 增量生成任务「%s」已按请求取消", taskDisplayName).
+					FlowLabeled("生成映射", task.Path, outputDir).
+					Group("任务", hexlog.F("任务", taskLabel), hexlog.F("类型", "增量条目")).
+					Emit(store)
 			}
 			if stats != nil {
-				store.LogSystem("error", "strm", formatStrmCompletionMessage(taskIndex, task, outputDir, stats, genErr), strmCompletionMetadata{Written: stats.Written, MediaType: task.MediaType})
+				emitStrmCompletionLog("error", taskIndex, task, outputDir, resolved.Name, resolved.StorageType, stats, genErr)
 			} else {
-				store.LogSystem("error", "strm", fmt.Sprintf("STRM 增量生成任务 #%d (%s) 失败 | 来源=%s | 输出=%s | 错误=%v", taskIndex, task.Name, task.Path, outputDir, genErr))
+				hexlog.New("error", "strm", "strm.failed").
+					Narrative("STRM 增量生成任务「%s」执行失败", taskDisplayName).
+					FlowLabeled("生成映射", task.Path, outputDir).
+					Group("任务", hexlog.F("任务", taskLabel), hexlog.F("存储驱动", fmt.Sprintf("%s (%s)", resolved.Name, resolved.StorageType))).
+					Error(genErr).
+					Emit(store)
 			}
 			return genErr
 		}
@@ -287,12 +330,21 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 				stats = incStats
 				if incErr != nil {
 					if ctx.Err() != nil {
-						store.LogSystem("warn", "strm", fmt.Sprintf("STRM 增量事件任务 #%d (%s) 已取消", taskIndex, task.Name))
+						hexlog.New("warn", "strm", "strm.cancelled").
+							Narrative("STRM 增量事件同步任务「%s」已按请求取消", taskDisplayName).
+							FlowLabeled("生成映射", task.Path, outputDir).
+							Group("任务", hexlog.F("任务", taskLabel), hexlog.F("类型", "增量事件")).
+							Emit(store)
 					}
 					if stats != nil {
-						store.LogSystem("error", "strm", formatStrmCompletionMessage(taskIndex, task, outputDir, stats, incErr), strmCompletionMetadata{Written: stats.Written, MediaType: task.MediaType})
+						emitStrmCompletionLog("error", taskIndex, task, outputDir, resolved.Name, resolved.StorageType, stats, incErr)
 					} else {
-						store.LogSystem("error", "strm", fmt.Sprintf("STRM 增量事件任务 #%d (%s) 失败 | 来源=%s | 输出=%s | 错误=%v", taskIndex, task.Name, task.Path, outputDir, incErr))
+						hexlog.New("error", "strm", "strm.failed").
+							Narrative("STRM 增量事件同步任务「%s」执行失败", taskDisplayName).
+							FlowLabeled("生成映射", task.Path, outputDir).
+							Group("任务", hexlog.F("任务", taskLabel), hexlog.F("存储驱动", fmt.Sprintf("%s (%s)", resolved.Name, resolved.StorageType))).
+							Error(incErr).
+							Emit(store)
 					}
 					return incErr
 				}
@@ -305,12 +357,21 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 			stats, genErr = strm.GenerateForPath(ctx, drv, task.Path, outputDir, taskCfg, genCfg, logFn)
 			if genErr != nil {
 				if ctx.Err() != nil {
-					store.LogSystem("warn", "strm", fmt.Sprintf("STRM 生成任务 #%d (%s) 已取消", taskIndex, task.Name))
+					hexlog.New("warn", "strm", "strm.cancelled").
+						Narrative("STRM 生成任务「%s」已按请求取消", taskDisplayName).
+						FlowLabeled("生成映射", task.Path, outputDir).
+						Group("任务", hexlog.F("任务", taskLabel)).
+						Emit(store)
 				}
 				if stats != nil {
-					store.LogSystem("error", "strm", formatStrmCompletionMessage(taskIndex, task, outputDir, stats, genErr), strmCompletionMetadata{Written: stats.Written, MediaType: task.MediaType})
+					emitStrmCompletionLog("error", taskIndex, task, outputDir, resolved.Name, resolved.StorageType, stats, genErr)
 				} else {
-					store.LogSystem("error", "strm", fmt.Sprintf("STRM 生成任务 #%d (%s) 失败 | 来源=%s | 输出=%s | 错误=%v", taskIndex, task.Name, task.Path, outputDir, genErr))
+					hexlog.New("error", "strm", "strm.failed").
+						Narrative("STRM 生成任务「%s」执行失败", taskDisplayName).
+						FlowLabeled("生成映射", task.Path, outputDir).
+						Group("任务", hexlog.F("任务", taskLabel), hexlog.F("存储驱动", fmt.Sprintf("%s (%s)", resolved.Name, resolved.StorageType))).
+						Error(genErr).
+						Emit(store)
 				}
 				return genErr
 			}
@@ -344,7 +405,11 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 				if errors.Is(cleanupErr, errUnsafeStrmCleanup) {
 					level = "warn"
 				}
-				store.LogSystem(level, "strm", fmt.Sprintf("STRM 孤儿文件清理已阻止 | 任务=%s | 输出=%s | 原因=%v", taskLabel, outputRoot, cleanupErr))
+				hexlog.New(level, "strm", "strm.orphan_cleanup_blocked").
+					Narrative("已阻止 STRM 任务「%s」的孤儿文件清理以保护现有媒体库", taskDisplayName).
+					Group("清理保护", hexlog.F("任务", taskLabel), hexlog.Mono("输出目录", outputRoot)).
+					Error(cleanupErr).
+					Emit(store)
 				return cleanupErr
 			}
 			logFn("清理无效 STRM %d 个", deleted)
@@ -354,8 +419,83 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 	if shouldNotifyEmby {
 		notifyEmbyStrmGenerated(cfg, outputDir)
 	}
-	store.LogSystem("success", "strm", formatStrmCompletionMessage(taskIndex, task, outputDir, stats, nil), strmCompletionMetadata{Written: stats.Written, MediaType: task.MediaType})
+	emitStrmCompletionLog("success", taskIndex, task, outputDir, resolved.Name, resolved.StorageType, stats, nil)
 	return nil
+}
+
+func emitStrmCompletionLog(level string, taskIndex int, task gcfg.StrmTask, outputDir, driverName, storageType string, stats *strm.GenerateStats, err error) {
+	taskDisplayName := firstNonEmpty(task.Name, fmt.Sprintf("#%d", taskIndex))
+	modeKind := "全量"
+	if stats.Incremental {
+		modeKind = "增量"
+	}
+	statusText := "完成"
+	if err != nil {
+		statusText = "完成（存在失败）"
+	}
+	durText := hexlog.FormatDuration(stats.Duration)
+	if durText == "" {
+		durText = stats.Duration.String()
+	}
+	narrative := fmt.Sprintf("STRM %s任务「%s」%s：扫描媒体 %d 个，新增 %d、覆盖 %d、跳过 %d、失败 %d，耗时 %s",
+		modeKind, taskDisplayName, statusText, stats.MediaTotal, stats.Created, stats.Overwritten, stats.Skipped, stats.Failed, durText)
+
+	ev := hexlog.New(level, "strm", "strm.complete").
+		Narrative("%s", narrative).
+		FlowLabeled("生成映射", task.Path, outputDir).
+		Duration(stats.Duration).
+		Metric("媒体", fmt.Sprintf("%d 个", stats.MediaTotal)).
+		Metric("新增", fmt.Sprintf("%d", stats.Created), "good").
+		Group("归属",
+			hexlog.F("任务", formatLogTaskLabel(taskIndex, task.Name)),
+			hexlog.F("存储驱动", fmt.Sprintf("%s (%s)", driverName, storageType)),
+			hexlog.F("同步方式", modeKind),
+		).
+		Group("统计",
+			hexlog.F("新增", fmt.Sprintf("%d", stats.Created)),
+			hexlog.F("覆盖", fmt.Sprintf("%d", stats.Overwritten)),
+			hexlog.F("跳过", fmt.Sprintf("%d", stats.Skipped)),
+			hexlog.F("失败", fmt.Sprintf("%d", stats.Failed)),
+		).
+		WithWritten(stats.Written, task.MediaType).
+		Data("task_name", taskDisplayName).
+		Data("source", task.Path).
+		Data("output", outputDir).
+		Data("media", stats.MediaTotal).
+		Data("created", stats.Created).
+		Data("overwritten", stats.Overwritten).
+		Data("skipped", stats.Skipped).
+		Data("failed", stats.Failed).
+		Data("duration", durText)
+
+	if stats.RemovedStrm > 0 {
+		ev.Group("统计", hexlog.F("清理孤儿", fmt.Sprintf("%d", stats.RemovedStrm)))
+	}
+	if task.DownloadMetadata {
+		ev.Group("元数据",
+			hexlog.F("总计", fmt.Sprintf("%d", stats.MetadataTotal)),
+			hexlog.F("下载", fmt.Sprintf("%d", stats.MetadataDownloaded)),
+			hexlog.F("覆盖", fmt.Sprintf("%d", stats.MetadataOverwritten)),
+			hexlog.F("跳过", fmt.Sprintf("%d", stats.MetadataSkipped)),
+			hexlog.F("失败", fmt.Sprintf("%d", stats.MetadataFailed)),
+		)
+	}
+	if len(stats.Written) > 0 {
+		files := make([]hexlog.FileDetail, 0, len(stats.Written))
+		for _, w := range stats.Written {
+			files = append(files, hexlog.FileDetail{
+				Name:   hexlog.PathLeaf(w.StrmRelPath),
+				From:   w.SourcePath,
+				To:     w.StrmRelPath,
+				Status: "ok",
+			})
+		}
+		ev.Files(files...)
+	}
+	if err != nil {
+		ev.Error(err)
+	}
+	ev.Emit(store)
 }
 
 type strmCompletionMetadata struct {

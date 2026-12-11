@@ -13,6 +13,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 	"github.com/Qoo-330ml/Hexgate/internal/subscription"
@@ -145,9 +146,15 @@ func putSubscriptionSettingsHandler(c *gin.Context) {
 	}
 	if store != nil && req.SchedulerEnabled != nil {
 		if *req.SchedulerEnabled {
-			store.LogSystem("info", "subscription", "已开启订阅后台自动巡检（PT 下载完成入云 / RSS 轮询 / 定时补搜）")
+			hexlog.New("info", "subscription", "sub.scheduler_enabled").
+				Narrative("已开启订阅后台自动巡检（涵盖 PT 入云、RSS 轮询与定时补漏）").
+				Group("配置", hexlog.F("巡检状态", "已开启")).
+				Emit(store)
 		} else {
-			store.LogSystem("warn", "subscription", "已暂停订阅后台自动巡检（仅保留手动触发）")
+			hexlog.New("warn", "subscription", "sub.scheduler_paused").
+				Narrative("已暂停订阅后台自动巡检，目前仅保留手动触发").
+				Group("配置", hexlog.F("巡检状态", "已暂停")).
+				Emit(store)
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{

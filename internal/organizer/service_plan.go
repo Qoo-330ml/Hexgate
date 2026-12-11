@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 type runStats struct {
@@ -218,7 +219,9 @@ func (s *Service) planFromTree(ctx context.Context, tmdb *TMDBClient, taskIndex 
 	if err := validateLockedPlanTree(root, mediaExts, mediaContext); err != nil {
 		stats.failed++
 		plan.ValidationError = err
-		s.log("error", "订阅媒体身份校验失败，整批未生成整理动作 | 错误=%v", err)
+		s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.identity_validation_failed").
+			Narrative("订阅锁定的媒体身份与云端文件结构不匹配，已中止本批整理以防误归档").
+			Error(err))
 		return plan, stats
 	}
 	s.walkPlanTree(ctx, tmdb, taskIndex, task, mediaExts, root, movieDestPath, tvDestPath, moviePolicy, tvPolicy, &plan, &stats, hint)
@@ -241,7 +244,10 @@ func (s *Service) walkPlanTree(ctx context.Context, tmdb *TMDBClient, taskIndex 
 				planned, err := s.planDirectoryResource(ctx, tmdb, taskIndex, task, mediaExts, child, movieDestPath, tvDestPath, moviePolicy, tvPolicy, plan, stats, hint)
 				if err != nil {
 					stats.failed++
-					s.log("error", "生成目录整理计划失败 | 目录=%s | 错误=%v", child.Name, err)
+					s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.plan_dir_failed").
+						Narrative("为目录「%s」生成整理计划失败", child.Name).
+						Group("路径", hexlog.Mono("目录", child.Path)).
+						Error(err))
 					if setPlanFatalError(plan, err, hint.effectiveContext().IsLocked()) {
 						return
 					}
@@ -260,19 +266,26 @@ func (s *Service) walkPlanTree(ctx context.Context, tmdb *TMDBClient, taskIndex 
 		}
 		if !isVideoFile(child.Name, mediaExts) {
 			stats.skipped++
-			s.log("info", "跳过非视频文件 | 文件=%s", child.Name)
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_non_video").
+				Narrative("已跳过非视频文件「%s」", child.Name).
+				Group("文件", hexlog.Mono("路径", child.Path), hexlog.F("原因", "扩展名不在媒体白名单内")))
 			continue
 		}
 		stats.processed++
 		if isEpisodeFile(child.Name) {
 			if tvDestPath == "" {
 				stats.skipped++
-				s.log("info", "跳过剧集文件 | 文件=%s | 原因=未配置剧集目标目录", child.Name)
+				s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_unconfigured_dest").
+					Narrative("已跳过剧集文件「%s」（任务未配置剧集目标目录）", child.Name).
+					Group("文件", hexlog.Mono("路径", child.Path), hexlog.F("类型", "剧集")))
 				continue
 			}
 			if err := s.planTVFile(ctx, tmdb, taskIndex, task, child, tvDestPath, tvPolicy, plan, hint); err != nil {
 				stats.failed++
-				s.log("error", "生成剧集整理计划失败 | 文件=%s | 错误=%v", child.Name, err)
+				s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.plan_tv_failed").
+					Narrative("识别或规划剧集文件「%s」失败", child.Name).
+					Group("文件", hexlog.Mono("路径", child.Path), hexlog.F("类型", "剧集")).
+					Error(err))
 				if setPlanFatalError(plan, err, hint.effectiveContext().IsLocked()) {
 					return
 				}
@@ -281,12 +294,17 @@ func (s *Service) walkPlanTree(ctx context.Context, tmdb *TMDBClient, taskIndex 
 		}
 		if movieDestPath == "" {
 			stats.skipped++
-			s.log("info", "跳过电影文件 | 文件=%s | 原因=未配置电影目标目录", child.Name)
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_unconfigured_dest").
+				Narrative("已跳过电影文件「%s」（任务未配置电影目标目录）", child.Name).
+				Group("文件", hexlog.Mono("路径", child.Path), hexlog.F("类型", "电影")))
 			continue
 		}
 		if err := s.planMovieFile(ctx, tmdb, taskIndex, task, child, movieDestPath, moviePolicy, plan, hint); err != nil {
 			stats.failed++
-			s.log("error", "生成电影整理计划失败 | 文件=%s | 错误=%v", child.Name, err)
+			s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.plan_movie_failed").
+				Narrative("识别或规划电影文件「%s」失败", child.Name).
+				Group("文件", hexlog.Mono("路径", child.Path), hexlog.F("类型", "电影")).
+				Error(err))
 			if setPlanFatalError(plan, err, hint.effectiveContext().IsLocked()) {
 				return
 			}
@@ -344,7 +362,9 @@ func (s *Service) planDirectoryResource(ctx context.Context, tmdb *TMDBClient, t
 	if shouldPlanTVDirectoryResource(dir, videos, mediaExts) {
 		if tvDestPath == "" {
 			stats.skipped += len(videos)
-			s.log("info", "跳过剧集目录 | 目录=%s | 原因=未配置剧集目标目录", dir.Name)
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_unconfigured_dest").
+				Narrative("已跳过剧集目录「%s」（包含 %d 个视频，但未配置剧集目标目录）", dir.Name, len(videos)).
+				Group("路径", hexlog.Mono("目录", dir.Path), hexlog.F("视频数", fmt.Sprintf("%d 个", len(videos)))))
 			return true, nil
 		}
 		return true, s.planTVDirectoryResource(ctx, tmdb, taskIndex, task, dir, videos, tvDestPath, tvPolicy, plan, stats, hint)
@@ -352,7 +372,9 @@ func (s *Service) planDirectoryResource(ctx context.Context, tmdb *TMDBClient, t
 	if len(videos) == 1 {
 		if movieDestPath == "" {
 			stats.skipped++
-			s.log("info", "跳过电影目录 | 目录=%s | 原因=未配置电影目标目录", dir.Name)
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_unconfigured_dest").
+				Narrative("已跳过电影目录「%s」（未配置电影目标目录）", dir.Name).
+				Group("路径", hexlog.Mono("目录", dir.Path)))
 			return true, nil
 		}
 		return true, s.planMovieDirectoryResource(ctx, tmdb, taskIndex, task, dir, videos[0], movieDestPath, moviePolicy, plan, stats, hint)
@@ -387,7 +409,10 @@ func (s *Service) planMovieDirectoryResource(ctx context.Context, tmdb *TMDBClie
 	plan.Actions = append(plan.Actions, organizerAction{Kind: "move", Resource: resource, RecordID: recordID, Path: dir.Path, DestPath: categoryPath, Label: dir.Name, MoveRoot: true, TargetPath: sourcePath(sourcePath(categoryPath, baseName), videoName)})
 	stats.processed++
 	if task.DryRun {
-		s.log("info", "[演练] 计划整理电影目录 | 来源=%s | 目标=%s/%s", dir.Name, categoryPath, baseName)
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dryrun_plan").
+			Narrative("【演练】计划将电影目录「%s」归档为《%s》", dir.Name, baseName).
+			FlowLabeled("演练目标", dir.Path, sourcePath(categoryPath, baseName)).
+			Group("媒体", hexlog.F("类型", "电影"), hexlog.F("匹配", fmt.Sprintf("TMDB #%d", match.ID)), hexlog.F("主视频", videoName)))
 	}
 	return nil
 }
@@ -417,12 +442,16 @@ func (s *Service) planTVDirectoryResource(ctx context.Context, tmdb *TMDBClient,
 		if ShouldSkipEpisode(ep) {
 			stats.skipped++
 			s.createPipelineOrganizerRecord(taskIndex, task, "tv", video.Name, video.Path, ep, match, "", "", "skipped", "非正片附加内容", hint.pipelineJobID())
-			s.log("info", "跳过非正片附加内容 | 文件=%s", video.Name)
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_extra").
+				Narrative("已跳过非正片附加内容「%s」（所属剧集《%s》）", video.Name, baseName).
+				Group("文件", hexlog.Mono("路径", video.Path)))
 			continue
 		}
 		if !isParsedEpisode(ep, video.Name) {
 			stats.skipped++
-			s.log("warn", "跳过无法识别集数的文件 | 文件=%s", video.Name)
+			s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.skip_unparsed_episode").
+				Narrative("未能从文件名「%s」中解析出集数，已跳过（所属剧集《%s》）", video.Name, baseName).
+				Group("文件", hexlog.Mono("路径", video.Path)))
 			continue
 		}
 		newName := FormatEpisodeFileNameWithFields(match, ep, filepath.Ext(video.Name), task.TVNamingFields)
@@ -443,7 +472,10 @@ func (s *Service) planTVDirectoryResource(ctx context.Context, tmdb *TMDBClient,
 		stats.processed++
 	}
 	if task.DryRun {
-		s.log("info", "[演练] 计划整理剧集目录 | 来源=%s | 目标=%s/%s | 说明=按集归入已有季目录", dir.Name, categoryPath, baseName)
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dryrun_plan").
+			Narrative("【演练】计划将剧集目录「%s」按集归档至《%s》（共 %d 集）", dir.Name, baseName, len(videos)).
+			FlowLabeled("演练目标", dir.Path, sourcePath(categoryPath, baseName)).
+			Group("媒体", hexlog.F("类型", "剧集"), hexlog.F("匹配", fmt.Sprintf("TMDB #%d", match.ID)), hexlog.F("策略", "按集归入季目录")))
 	}
 	return nil
 }
@@ -466,7 +498,10 @@ func (s *Service) planMovieFile(ctx context.Context, tmdb *TMDBClient, taskIndex
 	}
 	plan.Actions = append(plan.Actions, organizerAction{Kind: "move", Resource: resource, RecordID: recordID, Path: file.Path, DestPath: sourcePath(categoryPath, baseName), Label: file.Name, TargetPath: targetPath})
 	if task.DryRun {
-		s.log("info", "[演练] 计划整理电影文件 | 来源=%s | 目标=%s/%s/%s", file.Name, categoryPath, baseName, newName)
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dryrun_plan").
+			Narrative("【演练】计划将电影「%s」归档为《%s》", file.Name, baseName).
+			FlowLabeled("演练目标", file.Path, targetPath).
+			Group("媒体", hexlog.F("类型", "电影"), hexlog.F("匹配", fmt.Sprintf("TMDB #%d", match.ID)), hexlog.F("目标文件", newName)))
 	}
 	return nil
 }
@@ -496,7 +531,10 @@ func (s *Service) planTVFile(ctx context.Context, tmdb *TMDBClient, taskIndex in
 	}
 	plan.Actions = append(plan.Actions, organizerAction{Kind: "move", Resource: resource, RecordID: recordID, Path: file.Path, DestPath: seasonPath, Label: file.Name, TargetPath: sourcePath(seasonPath, newName)})
 	if task.DryRun {
-		s.log("info", "[演练] 计划整理剧集文件 | 来源=%s | 目标=%s/%s", file.Name, seasonPath, newName)
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dryrun_plan").
+			Narrative("【演练】计划将剧集「%s」归档至《%s》%s", file.Name, baseName, seasonDirName(parsed.Season)).
+			FlowLabeled("演练目标", file.Path, sourcePath(seasonPath, newName)).
+			Group("媒体", hexlog.F("类型", "剧集"), hexlog.F("匹配", fmt.Sprintf("TMDB #%d", match.ID)), hexlog.F("目标文件", newName)))
 	}
 	return nil
 }

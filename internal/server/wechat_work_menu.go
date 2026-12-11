@@ -2,10 +2,10 @@ package server
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 func syncWeChatWorkMenus(cfg gcfg.Config) {
@@ -35,10 +35,17 @@ func syncWeChatWorkMenus(cfg gcfg.Config) {
 		err := notificationSender.ReplaceWeChatWorkAppMenu(ctx, app, menu)
 		cancel()
 		if err != nil {
-			store.LogSystem("warn", "wechatwork", fmt.Sprintf("同步企业微信菜单失败 | 应用=%s | 错误=%v", firstNonEmpty(app.Name, "未命名"), err))
+			hexlog.New("warn", "wechatwork", "wecom.menu_sync_failed").
+				Narrative("同步企业微信应用「%s」自定义菜单失败", firstNonEmpty(app.Name, "未命名")).
+				Group("企业微信", hexlog.F("应用", firstNonEmpty(app.Name, "未命名"))).
+				Error(err).
+				Emit(store)
 			continue
 		}
-		store.LogSystem("info", "wechatwork", fmt.Sprintf("企业微信菜单已更新 | 应用=%s", firstNonEmpty(app.Name, "未命名")))
+		hexlog.New("info", "wechatwork", "wecom.menu_synced").
+			Narrative("已更新企业微信应用「%s」自定义菜单", firstNonEmpty(app.Name, "未命名")).
+			Group("企业微信", hexlog.F("应用", firstNonEmpty(app.Name, "未命名"))).
+			Emit(store)
 	}
 }
 

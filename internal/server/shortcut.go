@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 )
 
@@ -58,7 +59,9 @@ func rotateShortcutToken(c *gin.Context) {
 		return
 	}
 	if store != nil {
-		store.LogSystem("info", "system", "已轮换 iOS 快捷指令专用令牌（旧令牌已失效）")
+		hexlog.New("info", "system", "shortcut.token_rotated").
+			Narrative("已轮换 iOS 快捷指令专用令牌，旧令牌已即时失效").
+			Emit(store)
 	}
 	c.JSON(http.StatusOK, gin.H{"token": token})
 }
@@ -72,7 +75,9 @@ func revokeShortcutToken(c *gin.Context) {
 		return
 	}
 	if store != nil {
-		store.LogSystem("info", "system", "已吊销 iOS 快捷指令专用令牌")
+		hexlog.New("info", "system", "shortcut.token_revoked").
+			Narrative("已吊销 iOS 快捷指令专用令牌").
+			Emit(store)
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "快捷指令令牌已吊销"})
 }

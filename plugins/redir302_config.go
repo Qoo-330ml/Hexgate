@@ -23,6 +23,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
@@ -807,7 +808,11 @@ func (r *Redir302) disableInstanceRefs(refs []string, configName, cookie, reason
 			r.logger.Warn("115 账号已自动禁用", zap.String("account", label), zap.String("reason", detail))
 		}
 		if r.store != nil {
-			r.store.LogSystem("warn", "115", fmt.Sprintf("管理员 115 Cookie 已自动禁用 | 账号=%s | 原因=%s", firstNonEmptyString(label, "未命名"), detail))
+			acc := firstNonEmptyString(label, "未命名")
+			hexlog.New("warn", "115", "115.cookie_auto_disabled").
+				Narrative("管理员 115 账号「%s」因异常已被自动禁用：%s", acc, detail).
+				Group("账号", hexlog.F("角色", "管理员"), hexlog.F("名称", acc), hexlog.F("禁用原因", detail)).
+				Emit(r.store)
 		}
 	}
 }

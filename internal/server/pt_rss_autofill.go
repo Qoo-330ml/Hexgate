@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin/ptcatalog"
@@ -206,12 +207,16 @@ func autoFillPTRSSForInstances(ctx context.Context, instanceIDs []string, force 
 		for _, inst := range updatedInsts {
 			names = append(names, inst.Name)
 		}
-		msg := fmt.Sprintf("已自动提取 PT Passkey 并生成 RSS 链接 | 站点=%s", strings.Join(names, ", "))
+		msg := fmt.Sprintf("已为 %d 个 PT 站点自动提取 Passkey 并生成 RSS 订阅链接（%s）", len(names), strings.Join(names, "、"))
 		if logger != nil {
 			logger.Infof("%s", msg)
 		}
 		if store != nil {
-			store.LogSystem("info", "subscription", msg)
+			hexlog.New("info", "subscription", "pt.rss_autofilled").
+				Narrative("%s", msg).
+				Metric("已更新站点", fmt.Sprintf("%d 个", len(names)), "good").
+				Group("站点", hexlog.F("列表", strings.Join(names, "、"))).
+				Emit(store)
 		}
 	}
 	return results

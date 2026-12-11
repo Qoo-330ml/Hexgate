@@ -13,6 +13,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/hexpool"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
@@ -674,7 +675,11 @@ func (b *serverDeliveryBackend) PlanStagedRename(ctx context.Context, req subscr
 	})
 	if err != nil || plan == nil || len(plan.Files) == 0 {
 		if err != nil && store != nil {
-			store.LogSystem("info", "subscription", fmt.Sprintf("PT 硬链直传规划回退至云端整理 | TMDB=%d | 原因=%v", req.PipelineHint.TMDBID, err))
+			hexlog.New("info", "subscription", "sub.pt_direct_fallback").
+				Narrative("PT 硬链直传规划未能命中，已自动回退至云端整理流程（TMDB #%d）", req.PipelineHint.TMDBID).
+				Group("媒体", hexlog.Mono("TMDB", fmt.Sprintf("#%d", req.PipelineHint.TMDBID))).
+				Error(err).
+				Emit(store)
 		}
 		return &subscription.StageRenamePlan{DirectUpload: false}, err
 	}
@@ -827,14 +832,26 @@ func (b *serverDeliveryBackend) UploadStagedDir(ctx context.Context, req subscri
 		}
 		pipeJob, pErr := buildMediaPipelineJob(pipeReq, taskIndex, strmTasks, autoOrganize, autoSTRM)
 		if pErr != nil {
-			store.LogSystem("warn", "subscription", fmt.Sprintf("PT 暂存上传后构建整理流水线失败 | 目录=%s | 错误=%v", remoteDir, pErr))
+			hexlog.New("warn", "subscription", "sub.pt_pipeline_build_failed").
+				Narrative("PT 暂存上传完成后未能构建整理流水线").
+				Group("路径", hexlog.Mono("远程目录", remoteDir)).
+				Error(pErr).
+				Emit(store)
 		} else if cErr := store.CreateMediaPipelineJob(pipeJob); cErr != nil {
-			store.LogSystem("warn", "subscription", fmt.Sprintf("PT 暂存上传后保存整理流水线失败 | 目录=%s | 错误=%v", remoteDir, cErr))
+			hexlog.New("warn", "subscription", "sub.pt_pipeline_save_failed").
+				Narrative("PT 暂存上传完成后未能保存整理流水线").
+				Group("路径", hexlog.Mono("远程目录", remoteDir)).
+				Error(cErr).
+				Emit(store)
 		} else {
 			outcome.PipelineJobID = pipeJob.ID
 			snapID := recordPendingShareTransferTopLevel(taskIndex, remoteDir, "pt-upload", "", pipeJob.ID, topLevel)
 			if mErr := markMediaPipelineTransferred(pipeJob.ID, snapID, autoOrganize, autoSTRM); mErr != nil {
-				store.LogSystem("warn", "subscription", fmt.Sprintf("PT 暂存上传后更新流水线就绪状态失败 | 流水线=#%d | 错误=%v", pipeJob.ID, mErr))
+				hexlog.New("warn", "subscription", "sub.pt_pipeline_ready_failed").
+					Narrative("PT 暂存上传后更新流水线 #%d 状态失败", pipeJob.ID).
+					Group("流水线", hexlog.Mono("流水线 ID", fmt.Sprintf("#%d", pipeJob.ID))).
+					Error(mErr).
+					Emit(store)
 			} else if (autoOrganize && snapID > 0) || autoSTRM {
 				enqueuePostShareTransferFlow(postShareTransferJob{
 					PipelineJobID:    pipeJob.ID,
@@ -947,9 +964,17 @@ func (b *serverDeliveryBackend) uploadStagedDirDirectly(
 		// stage straight to STRM (or completed) so cloud organizer is skipped completely.
 		pipeJob, pErr := buildMediaPipelineJob(pipeReq, taskIndex, strmTasks, true, autoSTRM)
 		if pErr != nil {
-			store.LogSystem("warn", "subscription", fmt.Sprintf("PT 硬链直传后构建流水线失败 | 目录=%s | 错误=%v", firstRemoteDir, pErr))
+			hexlog.New("warn", "subscription", "sub.pt_direct_pipeline_failed").
+				Narrative("PT 硬链直传完成后构建后续流水线失败").
+				Group("路径", hexlog.Mono("远程目录", firstRemoteDir)).
+				Error(pErr).
+				Emit(store)
 		} else if cErr := store.CreateMediaPipelineJob(pipeJob); cErr != nil {
-			store.LogSystem("warn", "subscription", fmt.Sprintf("PT 硬链直传后保存流水线失败 | 目录=%s | 错误=%v", firstRemoteDir, cErr))
+			hexlog.New("warn", "subscription", "sub.pt_direct_pipeline_failed").
+				Narrative("PT 硬链直传完成后保存后续流水线失败").
+				Group("路径", hexlog.Mono("远程目录", firstRemoteDir)).
+				Error(cErr).
+				Emit(store)
 		} else {
 			outcome.PipelineJobID = pipeJob.ID
 			for _, item := range uploadedEntries {
@@ -979,11 +1004,19 @@ func (b *serverDeliveryBackend) uploadStagedDirDirectly(
 					Message:            "PT 硬链直传已规范命名",
 				}
 				if rErr := store.CreateOrganizerRecord(rec); rErr != nil {
-					store.LogSystem("warn", "subscription", fmt.Sprintf("写入硬链直传整理记录失败 | 文件=%s | 错误=%v", pf.RemoteFileName, rErr))
+					hexlog.New("warn", "subscription", "sub.pt_direct_record_failed").
+						Narrative("写入 PT 硬链直传整理记录失败：「%s」", pf.RemoteFileName).
+						Group("文件", hexlog.Mono("文件名", pf.RemoteFileName)).
+						Error(rErr).
+						Emit(store)
 				}
 			}
 			if mErr := markMediaPipelineTransferred(pipeJob.ID, 0, false, autoSTRM); mErr != nil {
-				store.LogSystem("warn", "subscription", fmt.Sprintf("PT 硬链直传后推进流水线状态失败 | 流水线=#%d | 错误=%v", pipeJob.ID, mErr))
+				hexlog.New("warn", "subscription", "sub.pt_direct_pipeline_failed").
+					Narrative("PT 硬链直传后推进流水线 #%d 状态失败", pipeJob.ID).
+					Group("流水线", hexlog.Mono("流水线 ID", fmt.Sprintf("#%d", pipeJob.ID))).
+					Error(mErr).
+					Emit(store)
 			} else if autoSTRM {
 				enqueuePostShareTransferFlow(postShareTransferJob{
 					PipelineJobID:    pipeJob.ID,
@@ -997,7 +1030,12 @@ func (b *serverDeliveryBackend) uploadStagedDirDirectly(
 					SeasonNumber:     req.PipelineHint.SeasonNumber,
 				})
 			}
-			store.LogSystem("info", "subscription", fmt.Sprintf("PT 硬链直传已按规范命名落库（跳过云端二次整理） | 文件数=%d | 目录=%s | 流水线=#%d", len(uploadedEntries), firstRemoteDir, pipeJob.ID))
+			hexlog.New("info", "subscription", "sub.pt_direct_uploaded").
+				Narrative("PT 硬链直传已按规范命名将 %d 个文件直接落库至 %s（免去云端二次整理）", len(uploadedEntries), hexlog.PathLeaf(firstRemoteDir)).
+				FlowLabeled("直传目标", "", firstRemoteDir).
+				Metric("入库文件", fmt.Sprintf("%d 个", len(uploadedEntries)), "good").
+				Group("流水线", hexlog.Mono("流水线 ID", fmt.Sprintf("#%d", pipeJob.ID)), hexlog.Mono("目标目录", firstRemoteDir)).
+				Emit(store)
 		}
 	}
 
@@ -1088,7 +1126,11 @@ func (b *serverDeliveryBackend) EnqueueUpgradeDeletion(ctx context.Context, req 
 	if err != nil {
 		return 0, err
 	}
-	store.LogSystem("info", "subscription", fmt.Sprintf("洗版旧文件已移入延迟回收站 | 记录=#%d | 路径=%s | 原因=%s", item.ID, remotePath, firstNonEmpty(strings.TrimSpace(req.Reason), "画质洗版")))
+	reason := firstNonEmpty(strings.TrimSpace(req.Reason), "画质洗版")
+	hexlog.New("info", "subscription", "sub.upgrade_recycled").
+		Narrative("已将旧版本文件「%s」移入延迟回收站（原因：%s）", hexlog.PathLeaf(remotePath), reason).
+		Group("回收", hexlog.Mono("记录 ID", fmt.Sprintf("#%d", item.ID)), hexlog.Mono("路径", remotePath), hexlog.F("原因", reason)).
+		Emit(store)
 	return item.ID, nil
 }
 
@@ -1221,31 +1263,52 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 				}
 				if orgRep, oErr := svc.PollOrganizingWanted(ctx); oErr == nil && orgRep != nil && (orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 || orgRep.Reverted > 0) {
 					if orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 {
-						store.LogSystem("success", "subscription", fmt.Sprintf("订阅入库验证完成 | 新入库=%d 单元 | 洗版回收=%d 个旧文件（已入延迟回收站）",
-							orgRep.Fulfilled, orgRep.UpgradesRecycled))
+						hexlog.New("success", "subscription", "sub.verify_done").
+							Narrative("订阅入库验证完成：新满足 %d 个订阅单元，并将 %d 个洗版旧文件转入延迟回收站", orgRep.Fulfilled, orgRep.UpgradesRecycled).
+							Metric("新入库", fmt.Sprintf("%d 单元", orgRep.Fulfilled), "good").
+							Metric("洗版回收", fmt.Sprintf("%d 个", orgRep.UpgradesRecycled)).
+							Emit(store)
 					}
 					if orgRep.Reverted > 0 {
-						store.LogSystem("warn", "subscription", fmt.Sprintf("订阅整理已安全回退 | 数量=%d 单元 | 说明=洗版失败，已无损保留原版本", orgRep.Reverted))
+						hexlog.New("warn", "subscription", "sub.upgrade_reverted").
+							Narrative("检测到 %d 个订阅单元洗版失败，已自动回退并无损保留原版本", orgRep.Reverted).
+							Metric("回退单元", fmt.Sprintf("%d 个", orgRep.Reverted), "warn").
+							Emit(store)
 					}
 				}
 				if ptRep, ptErr := svc.PollPTAttempts(ctx); ptErr == nil && ptRep != nil && (ptRep.StagedUploaded > 0 || ptRep.TrialPromoted > 0 || ptRep.LandingBraked > 0) {
 					if ptRep.LandingBraked > 0 {
-						store.LogSystem("error", "subscription", fmt.Sprintf("PT 下载落点刹车已触发 | 异常挂载=%d 处 | 处理=已暂停自动换源以保护流量", ptRep.LandingBraked))
+						hexlog.New("error", "subscription", "sub.pt_landing_brake").
+							Narrative("PT 下载落点安全刹车已触发（发现 %d 处异常挂载），已暂停自动换源以保护流量", ptRep.LandingBraked).
+							Metric("异常挂载", fmt.Sprintf("%d 处", ptRep.LandingBraked), "bad").
+							Emit(store)
 					} else {
-						store.LogSystem("info", "subscription", fmt.Sprintf("PT 队列巡检完成 | 入云=%d | 试用晋升=%d | 保种清理=%d",
-							ptRep.StagedUploaded, ptRep.TrialPromoted, ptRep.SeedCleaned))
+						hexlog.New("info", "subscription", "sub.pt_poll").
+							Narrative("PT 下载队列巡检完成：入云 %d 项、试用晋升 %d 项、保种清理 %d 项", ptRep.StagedUploaded, ptRep.TrialPromoted, ptRep.SeedCleaned).
+							Metric("入云", fmt.Sprintf("%d", ptRep.StagedUploaded), "good").
+							Metric("晋升", fmt.Sprintf("%d", ptRep.TrialPromoted)).
+							Metric("清理", fmt.Sprintf("%d", ptRep.SeedCleaned)).
+							Emit(store)
 					}
 				}
 				if subscriptionDue(now, lastFeedPoll, feedEvery) {
 					lastFeedPoll = now
 					if sum, fErr := svc.PollAllSourceFeeds(ctx); fErr == nil && sum != nil && sum.Dispatched > 0 {
-						store.LogSystem("info", "subscription", fmt.Sprintf("订阅被动源巡检命中 | 拉取入池=%d 条 | 自动投递=%d 单元", sum.Upserted, sum.Dispatched))
+						hexlog.New("info", "subscription", "sub.feed_hit").
+							Narrative("被动订阅源巡检命中：本次拉取 %d 条资源并自动投递 %d 个订阅单元", sum.Upserted, sum.Dispatched).
+							Metric("自动投递", fmt.Sprintf("%d 单元", sum.Dispatched), "good").
+							Metric("拉取入池", fmt.Sprintf("%d 条", sum.Upserted)).
+							Emit(store)
 					}
 				}
 				if subscriptionDue(now, lastShareWatch, shareEvery) {
 					lastShareWatch = now
 					if rep, sErr := svc.RunPinnedShareWatch(ctx, 0); sErr == nil && rep != nil && rep.TransferredUnits > 0 {
-						store.LogSystem("info", "subscription", fmt.Sprintf("固定分享增量追更完成 | 秒存=%d 单元 | 自动换链=%d 条", rep.TransferredUnits, rep.RelinkedShares))
+						hexlog.New("info", "subscription", "sub.share_watch").
+							Narrative("固定分享增量追更命中：自动转存 %d 个新单元，更换失效链接 %d 条", rep.TransferredUnits, rep.RelinkedShares).
+							Metric("自动转存", fmt.Sprintf("%d 单元", rep.TransferredUnits), "good").
+							Metric("自动换链", fmt.Sprintf("%d 条", rep.RelinkedShares)).
+							Emit(store)
 					}
 				}
 				if subscriptionDue(now, lastActiveTick, searchEvery) {
@@ -1256,7 +1319,11 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 							total += r.DispatchedUnits
 						}
 						if total > 0 {
-							store.LogSystem("info", "subscription", fmt.Sprintf("订阅主动补漏搜索完成 | 检索作品=%d 部 | 成功投递=%d 单元", len(reps), total))
+							hexlog.New("info", "subscription", "sub.backfill_hit").
+								Narrative("订阅主动补漏搜索命中：共检索 %d 部作品，成功投递 %d 个缺失单元", len(reps), total).
+								Metric("成功投递", fmt.Sprintf("%d 单元", total), "good").
+								Metric("检索作品", fmt.Sprintf("%d 部", len(reps))).
+								Emit(store)
 						}
 					}
 				}

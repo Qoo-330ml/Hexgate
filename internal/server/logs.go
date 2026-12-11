@@ -12,6 +12,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 // defaultLogVisibilityCondition 是默认列表（不传 category）的可见性条件。
@@ -107,9 +108,10 @@ func (p logListParams) filterQuery() *gorm.DB {
 	}
 	if cutoff, ok := p.searchCutoff(); ok {
 		// 时间窗口必须排在 LIKE 之前：先让 created_at 索引把范围收窄，
-		// 再对窗口内的行做 LIKE，避免对大表做无界全表扫描。
+		// 再对窗口内的行做 LIKE（同时覆盖叙事正文与结构化证据 metadata），避免对大表做无界全表扫描。
+		pattern := "%" + p.search + "%"
 		tx = tx.Where("created_at >= ?", cutoff)
-		tx = tx.Where("message LIKE ?", "%"+p.search+"%")
+		tx = tx.Where("(message LIKE ? OR metadata LIKE ?)", pattern, pattern)
 	}
 	return tx
 }
@@ -338,24 +340,14 @@ func exportLogs(c *gin.Context) {
 	}
 
 	var b strings.Builder
-	for _, e := range entries {
-		lvl := strings.ToUpper(strings.TrimSpace(e.Level))
-		if lvl == "WARNING" {
-			lvl = "WARN"
+	for i, e := range entries {
+		if i > 0 {
+			b.WriteString("\n\n")
 		}
-		if lvl == "" {
-			lvl = "INFO"
-		}
-		cat := strings.TrimSpace(e.Category)
-		if cat == "" {
-			cat = "system"
-		}
-		fmt.Fprintf(&b, "%s  %-7s  [%-12s]  %s\n",
-			e.CreatedAt.Local().Format("2006-01-02 15:04:05"),
-			lvl,
-			cat,
-			e.Message,
-		)
+		b.WriteString(hexlog.FormatNarrativeEntry(e.CreatedAt, e.Level, e.Category, e.Message, e.Metadata))
+	}
+	if len(entries) > 0 {
+		b.WriteByte('\n')
 	}
 	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="hexgate-logs-%s.log"`, stamp))
 	c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(b.String()))
@@ -506,7 +498,10 @@ func getLogCategories(c *gin.Context) {
 
 func clearLogs(c *gin.Context) {
 	store.DB.Exec("DELETE FROM system_logs")
-	store.LogSystem("info", "system", "系统日志已清空")
+	hexlog.New("info", "system", "system.logs_cleared").
+		Narrative("已清空系统历史日志，记录从此刻重新开始").
+		Group("操作", hexlog.F("来源", "管理面板")).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "日志已清空"})
 }
 

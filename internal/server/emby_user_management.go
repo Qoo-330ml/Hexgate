@@ -12,6 +12,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/emby"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 func listEmbyUserGroups(c *gin.Context) {
@@ -42,7 +43,10 @@ func createEmbyUserGroup(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "创建用户组失败"})
 		return
 	}
-	store.LogSystem("info", "user", fmt.Sprintf("创建 Emby 用户组 | 用户组=%s", name))
+	hexlog.New("info", "user", "user.group_created").
+		Narrative("已创建 Emby 用户组「%s」", name).
+		Group("用户组", hexlog.F("名称", name)).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"data": database.EmbyUserGroupWithMembers{
 		ID:        group.ID,
 		Name:      group.Name,
@@ -71,7 +75,10 @@ func deleteEmbyUserGroup(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "删除用户组失败"})
 		return
 	}
-	store.LogSystem("info", "user", fmt.Sprintf("删除 Emby 用户组 | 用户组=%s", groupLabel))
+	hexlog.New("info", "user", "user.group_deleted").
+		Narrative("已删除 Emby 用户组「%s」", groupLabel).
+		Group("用户组", hexlog.F("名称", groupLabel)).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "用户组已删除"})
 }
 
@@ -160,7 +167,12 @@ func setEmbyUserGroupDisabled(c *gin.Context) {
 	if req.Disabled {
 		action = "封号"
 	}
-	store.LogSystem("info", "ban", fmt.Sprintf("Emby 用户组批量%s | 用户组=%s | 成功=%d | 失败=%d", action, groupName, successCount, failCount))
+	hexlog.New("info", "ban", "ban.group_batch").
+		Narrative("已对 Emby 用户组「%s」执行批量%s：成功 %d 人、失败 %d 人", groupName, action, successCount, failCount).
+		Metric("成功", fmt.Sprintf("%d 人", successCount), "good").
+		Metric("失败", fmt.Sprintf("%d 人", failCount)).
+		Group("用户组", hexlog.F("名称", groupName), hexlog.F("操作", action)).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "用户组状态已更新", "success_count": successCount, "fail_count": failCount})
 }
 

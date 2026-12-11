@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 var (
@@ -150,10 +151,15 @@ func (s *Service) scrapeLocalMetadata(ctx context.Context, tmdb *TMDBClient, tas
 		return
 	}
 	if err := scrapeMetadata(ctx, tmdb, task.Metadata, match, videoPath, parsed); err != nil {
-		s.log("warn", "元数据刮削未完全成功 | 文件=%s | 错误=%v", videoPath, err)
+		s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.metadata_partial").
+			Narrative("为《%s》刮削本地元数据未完全成功（文件：%s）", match.Title, hexlog.PathLeaf(videoPath)).
+			Group("文件", hexlog.Mono("路径", videoPath), hexlog.Mono("TMDB", fmt.Sprintf("#%d", match.ID))).
+			Error(err))
 		return
 	}
-	s.log("info", "元数据刮削完成 | 文件=%s", videoPath)
+	s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.metadata_done").
+		Narrative("已为《%s》完成本地元数据刮削（%s）", match.Title, hexlog.PathLeaf(videoPath)).
+		Group("文件", hexlog.Mono("路径", videoPath), hexlog.Mono("TMDB", fmt.Sprintf("#%d", match.ID))))
 }
 
 func scrapeMetadata(ctx context.Context, tmdb *TMDBClient, cfg gcfg.LocalMetadataConfig, match *TMDBMatch, videoPath string, parsed ParsedName) error {

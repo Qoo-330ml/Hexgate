@@ -24,6 +24,61 @@ export interface StructuredField {
   key: string
   label: string
   value: string
+  mono?: boolean
+}
+
+export interface HexlogFact {
+  label: string
+  value: string
+  mono?: boolean
+}
+
+export interface HexlogEvidenceGroup {
+  title: string
+  items: HexlogFact[]
+}
+
+export interface HexlogPathFlow {
+  from?: string
+  to?: string
+  label?: string
+}
+
+export interface HexlogMetric {
+  label: string
+  value: string
+  tone?: "good" | "warn" | "bad" | "neutral" | string
+}
+
+export interface HexlogFileDetail {
+  name?: string
+  from?: string
+  to?: string
+  size?: string
+  size_bytes?: number
+  file_id?: string
+  pickcode?: string
+  sha1?: string
+  status?: string
+  reason?: string
+}
+
+export interface HexlogPayload {
+  schema: "hexgate.log.v1"
+  action?: string
+  duration?: string
+  flow?: HexlogPathFlow
+  metrics?: HexlogMetric[]
+  evidence?: HexlogEvidenceGroup[]
+  files?: HexlogFileDetail[]
+  total_files?: number
+}
+
+export interface InlinePill {
+  label: string
+  value: string
+  tone?: "good" | "warn" | "bad" | "neutral"
+  mono?: boolean
 }
 
 export interface ParsedLogMessage {
@@ -33,6 +88,23 @@ export interface ParsedLogMessage {
   raw: string
 }
 
+export interface LogViewModel {
+  isHexlog: boolean
+  summary: string
+  action?: string
+  duration?: string
+  flow?: HexlogPathFlow
+  metrics: HexlogMetric[]
+  evidence: HexlogEvidenceGroup[]
+  files: HexlogFileDetail[]
+  totalFiles: number
+  legacyFields: StructuredField[]
+  inlinePills: InlinePill[]
+  evidenceCount: number
+  rawMetadata: string
+}
+
+export const HEXLOG_SCHEMA = "hexgate.log.v1"
 export const LOG_PAGE_SIZE = 50
 export const DEFAULT_LOG_SEARCH_DAYS = "7"
 
@@ -217,7 +289,6 @@ export function parseLogMessage(message: string): ParsedLogMessage {
   }
 
   const ordered = [...fields].sort((a, b) => fieldOrderRank(a.key) - fieldOrderRank(b.key))
-  // 行内最多显示 3 个高优关键字段，避免单行变成一堆杂乱气泡；完整字段在展开详情里查看
   const inlineFields = ordered.slice(0, 3)
 
   return {
@@ -225,6 +296,129 @@ export function parseLogMessage(message: string): ParsedLogMessage {
     fields: ordered,
     inlineFields,
     raw,
+  }
+}
+
+export function parseHexlogPayload(metadata?: string): HexlogPayload | null {
+  const raw = (metadata || "").trim()
+  if (!raw || !raw.startsWith("{")) return null
+  try {
+    const parsed = JSON.parse(raw) as Partial<HexlogPayload>
+    if (parsed && parsed.schema === HEXLOG_SCHEMA) {
+      return parsed as HexlogPayload
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function normalizeTone(tone?: string): "good" | "warn" | "bad" | "neutral" {
+  switch ((tone || "").trim().toLowerCase()) {
+    case "good":
+    case "success":
+      return "good"
+    case "warn":
+    case "warning":
+      return "warn"
+    case "bad":
+    case "error":
+      return "bad"
+    default:
+      return "neutral"
+  }
+}
+
+export function buildLogViewModel(entry: LogEntry): LogViewModel {
+  const rawMetadata = formatLogMetadata(entry.metadata)
+  const hex = parseHexlogPayload(entry.metadata)
+  if (hex) {
+    const metrics = Array.isArray(hex.metrics) ? hex.metrics.filter(m => m?.label && m?.value) : []
+    const evidence = Array.isArray(hex.evidence)
+      ? hex.evidence
+          .map(g => ({
+            title: g?.title || "详情",
+            items: Array.isArray(g?.items) ? g.items.filter(i => i?.label && i?.value) : [],
+          }))
+          .filter(g => g.items.length > 0)
+      : []
+    const files = Array.isArray(hex.files) ? hex.files : []
+    const totalFiles = typeof hex.total_files === "number" && hex.total_files > files.length ? hex.total_files : files.length
+    const flow = hex.flow && (hex.flow.from || hex.flow.to) ? hex.flow : undefined
+
+    const inlinePills: InlinePill[] = []
+    for (const m of metrics.slice(0, 2)) {
+      inlinePills.push({
+        label: m.label,
+        value: m.value,
+        tone: normalizeTone(m.tone),
+        mono: true,
+      })
+    }
+    if (hex.duration && !entry.message.includes(hex.duration) && inlinePills.length < 3) {
+      inlinePills.push({
+        label: "耗时",
+        value: hex.duration,
+        tone: "neutral",
+        mono: true,
+      })
+    }
+    if (inlinePills.length < 3) {
+      const preferredLabels = ["任务", "存储", "存储驱动", "Emby 用户", "用户", "账号", "驱动", "流水线"]
+      for (const targetLabel of preferredLabels) {
+        if (inlinePills.length >= 3) break
+        for (const group of evidence) {
+          const hit = group.items.find(item => item.label === targetLabel)
+          if (hit && !inlinePills.some(p => p.label === hit.label)) {
+            inlinePills.push({
+              label: hit.label,
+              value: hit.value,
+              mono: hit.mono,
+              tone: "neutral",
+            })
+            break
+          }
+        }
+      }
+    }
+
+    const factCount = evidence.reduce((acc, g) => acc + g.items.length, 0)
+    const evidenceCount = factCount + files.length + (flow ? 1 : 0)
+
+    return {
+      isHexlog: true,
+      summary: (entry.message || "").trim(),
+      action: hex.action,
+      duration: hex.duration,
+      flow,
+      metrics,
+      evidence,
+      files,
+      totalFiles,
+      legacyFields: [],
+      inlinePills,
+      evidenceCount,
+      rawMetadata,
+    }
+  }
+
+  const parsed = parseLogMessage(entry.message)
+  return {
+    isHexlog: false,
+    summary: parsed.summary,
+    metrics: [],
+    evidence: [],
+    files: [],
+    totalFiles: 0,
+    legacyFields: parsed.fields,
+    inlinePills: parsed.inlineFields.map(f => ({
+      label: f.label,
+      value: f.value,
+      mono: true,
+      tone: "neutral",
+    })),
+    evidenceCount: parsed.fields.length,
+    rawMetadata,
   }
 }
 
@@ -268,16 +462,60 @@ export function formatRelativeTime(timeStr: string, now: Date = new Date()): str
   return `${t.getFullYear()}-${pad2(t.getMonth() + 1)}-${pad2(t.getDate())}`
 }
 
+function pathLeaf(p?: string): string {
+  if (!p) return ""
+  const clean = p.replace(/\\/g, "/").replace(/\/+$/, "")
+  const idx = clean.lastIndexOf("/")
+  return idx >= 0 ? clean.slice(idx + 1) : clean
+}
+
 export function formatEntryForCopy(entry: LogEntry): string {
   const ts = formatFullTimestamp(entry.time)
   const lvl = normalizeLogLevel(entry.level).toUpperCase()
-  const cat = entry.category || "system"
-  let text = `[${ts}] [${lvl}] [${cat}] ${entry.message}`
-  const prettyMeta = formatLogMetadata(entry.metadata)
-  if (prettyMeta) {
-    text += `\n${prettyMeta}`
+  const catLabel = getCategoryStyle(entry.category).label
+  const vm = buildLogViewModel(entry)
+
+  const lines: string[] = [`◈ Hexgate · ${ts} · ${catLabel} [${lvl}]`, vm.summary]
+
+  if (vm.isHexlog) {
+    if (vm.files.length > 0) {
+      const limit = Math.min(vm.files.length, 5)
+      const items = vm.files.slice(0, limit).map(f => {
+        let label = f.name || pathLeaf(f.to) || pathLeaf(f.from)
+        if (f.size) label += `（${f.size}）`
+        if (f.status && f.status !== "ok" && f.status !== "success") label += ` [${f.status}]`
+        return label
+      })
+      const extra = vm.totalFiles > limit ? ` 等共 ${vm.totalFiles} 项` : ""
+      lines.push(`  · 文件：${items.join("、")}${extra}`)
+    }
+    if (vm.flow && (vm.flow.from || vm.flow.to)) {
+      const label = vm.flow.label || "路径"
+      if (vm.flow.from && vm.flow.to) {
+        lines.push(`  · ${label}：${vm.flow.from} ➔ ${vm.flow.to}`)
+      } else {
+        lines.push(`  · ${label}：${vm.flow.to || vm.flow.from}`)
+      }
+    }
+    for (const group of vm.evidence) {
+      const parts = group.items.map(i => `${i.label} ${i.value}`)
+      if (parts.length > 0) {
+        lines.push(`  · ${group.title}：${parts.join(" · ")}`)
+      }
+    }
+    if (vm.metrics.length > 0) {
+      lines.push(`  · 指标：${vm.metrics.map(m => `${m.label} ${m.value}`).join(" · ")}`)
+    }
+    return lines.join("\n")
   }
-  return text
+
+  if (vm.legacyFields.length > 0) {
+    lines.push(`  · 明细：${vm.legacyFields.map(f => `${f.label} ${f.value}`).join(" · ")}`)
+  }
+  if (vm.rawMetadata) {
+    lines.push(`  · 附加：\n${vm.rawMetadata}`)
+  }
+  return lines.join("\n")
 }
 
 export function formatLogMetadata(metadata?: string): string {

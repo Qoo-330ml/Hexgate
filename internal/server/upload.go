@@ -9,6 +9,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 func getUploadTasks(c *gin.Context) {
@@ -78,9 +79,16 @@ func runUploadTask(c *gin.Context) {
 	if cfg, cfgErr := gcfg.Load(configPath); cfgErr == nil && index >= 0 && index < len(cfg.Upload.Tasks) {
 		task := cfg.Upload.Tasks[index]
 		taskLabel = formatLogTaskLabel(index, task.Name)
-		store.LogSystem("info", "upload", fmt.Sprintf("手动启动上传任务 | 任务=%s | 本地=%s | 远程=%s", taskLabel, task.LocalPath, task.RemotePath))
+		hexlog.New("info", "upload", "upload.manual_trigger").
+			Narrative("已手动启动上传任务 %s，准备将 %s 同步至 %s", taskLabel, task.LocalPath, task.RemotePath).
+			FlowLabeled("上传路径", task.LocalPath, task.RemotePath).
+			Group("任务", hexlog.F("任务", taskLabel), hexlog.F("触发方式", "管理面板")).
+			Emit(store)
 	} else {
-		store.LogSystem("info", "upload", fmt.Sprintf("手动启动上传任务 | 任务=%s", taskLabel))
+		hexlog.New("info", "upload", "upload.manual_trigger").
+			Narrative("已手动启动上传任务 %s", taskLabel).
+			Group("任务", hexlog.F("任务", taskLabel), hexlog.F("触发方式", "管理面板")).
+			Emit(store)
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "任务已启动"})
 }
@@ -100,7 +108,10 @@ func cancelUploadTask(c *gin.Context) {
 	if cfg, cfgErr := gcfg.Load(configPath); cfgErr == nil && index >= 0 && index < len(cfg.Upload.Tasks) {
 		taskLabel = formatLogTaskLabel(index, cfg.Upload.Tasks[index].Name)
 	}
-	store.LogSystem("info", "upload", fmt.Sprintf("已请求停止上传任务 | 任务=%s", taskLabel))
+	hexlog.New("info", "upload", "upload.cancel_requested").
+		Narrative("已发送停止信号，正在中止上传任务 %s", taskLabel).
+		Group("任务", hexlog.F("任务", taskLabel), hexlog.F("来源", "管理面板")).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "停止请求已发送"})
 }
 
@@ -161,7 +172,11 @@ func retryUploadRecord(c *gin.Context) {
 		return
 	}
 
-	store.LogSystem("info", "upload", fmt.Sprintf("已重新触发上传记录 | 记录=#%d | 任务=%s | 文件=%s", record.ID, firstNonEmpty(record.TaskName, "-"), firstNonEmpty(record.FileName, record.FilePath)))
+	hexlog.New("info", "upload", "upload.record_retry").
+		Narrative("已重新触发上传记录 #%d：「%s」", record.ID, firstNonEmpty(record.FileName, record.FilePath)).
+		FlowLabeled("上传路径", record.FilePath, record.RemotePath).
+		Group("记录", hexlog.Mono("记录 ID", fmt.Sprintf("#%d", record.ID)), hexlog.F("所属任务", firstNonEmpty(record.TaskName, "-")), hexlog.F("体积", hexlog.FormatBytes(record.FileSize))).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "重试任务已启动"})
 }
 
@@ -184,7 +199,11 @@ func clearUploadRecords(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	store.LogSystem("info", "upload", fmt.Sprintf("已清空上传记录 | 范围=%s | 数量=%d 条", label, deleted))
+	hexlog.New("info", "upload", "upload.records_cleared").
+		Narrative("已清空%s上传历史记录，共清理 %d 条", label, deleted).
+		Metric("清理条数", fmt.Sprintf("%d 条", deleted)).
+		Group("操作", hexlog.F("范围", label)).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("已清空%s上传结果", label), "deleted": deleted})
 }
 
@@ -237,6 +256,9 @@ func deleteUploadTask(c *gin.Context) {
 
 	reloadCronScheduler()
 
-	store.LogSystem("info", "upload", fmt.Sprintf("已删除上传任务 | 任务=%s", formatLogTaskLabel(index, taskName)))
+	hexlog.New("info", "upload", "upload.task_deleted").
+		Narrative("已删除上传任务 %s 并刷新调度配置", formatLogTaskLabel(index, taskName)).
+		Group("任务", hexlog.F("任务", formatLogTaskLabel(index, taskName))).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("任务 #%d 已删除", index)})
 }

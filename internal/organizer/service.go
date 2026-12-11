@@ -9,6 +9,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
 	"go.uber.org/zap"
 )
@@ -124,14 +125,28 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 		return RunResult{}, s.RunLocalTaskAndHint(ctx, index, hint)
 	}
 
-	drv, err := s.buildDualDriverForTask(cfg, index)
+	resolvedDrv, err := s.resolveDualDriverForTaskWithOverride(cfg, index, "")
 	if err != nil {
 		return RunResult{}, err
 	}
+	drv := resolvedDrv.Driver
+	mediaContext := hint.effectiveContext()
+	ctx = withRunLogContext(ctx, runLogContext{
+		TaskIndex:     index,
+		TaskName:      task.Name,
+		DriverName:    resolvedDrv.Name,
+		StorageType:   resolvedDrv.StorageType,
+		PipelineJobID: hint.pipelineJobID(),
+		TMDBID:        mediaContext.TMDBID,
+		MediaType:     mediaContext.MediaType,
+	})
 
 	tmdb := NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
 	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
-		s.log("warn", "TMDB 代理配置无效，已忽略 | 代理=%s | 错误=%v", cfg.System.Proxy, err)
+		s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.proxy_invalid").
+			Narrative("TMDB 代理配置无效，已跳过代理直接连接").
+			Group("代理", hexlog.Mono("配置值", cfg.System.Proxy)).
+			Error(err))
 	}
 	mediaExts := cfg.Strm.MediaExtMap()
 	source, err := drv.GetFileByPath(ctx, task.SourcePath)
@@ -156,7 +171,19 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 		}
 	}
 
-	s.log("info", "开始识别整理任务 | 任务=#%d (%s) | 来源=%s", index, task.Name, task.SourcePath)
+	modeText := "云端整理"
+	if task.DryRun {
+		modeText = "演练预演"
+	}
+	s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.start").
+		Narrative("开始执行%s任务「%s」，准备扫描来源目录 %s", modeText, firstNonEmptyOrg(task.Name, fmt.Sprintf("#%d", index)), task.SourcePath).
+		FlowLabeled("目录配置", task.SourcePath, firstNonEmptyOrg(task.TVDestPath, task.MovieDestPath)).
+		Group("目标目录",
+			hexlog.Mono("电影目标", task.MovieDestPath),
+			hexlog.Mono("剧集目标", task.TVDestPath),
+			hexlog.F("运行模式", modeText),
+		))
+	scanStart := time.Now()
 	var treePaths []string
 	if entries, entryErr := drv.ExportDirTreeEntries(ctx, source.ID, task.SourcePath, 5*time.Minute); entryErr == nil {
 		pathCache.preloadTree(task.SourcePath, entries)
@@ -166,17 +193,30 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 				treePaths = append(treePaths, p)
 			}
 		}
-		s.log("info", "扁平目录树扫描完成并已预热缓存 | 条目=%d", len(entries))
+		scanElapsed := time.Since(scanStart)
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.scan").
+			Narrative("已完成云端目录扫描并预热路径缓存，共发现 %d 个条目，耗时 %s", len(entries), hexlog.FormatDuration(scanElapsed)).
+			Duration(scanElapsed).
+			Metric("扫描条目", fmt.Sprintf("%d 项", len(entries))).
+			Group("扫描范围", hexlog.Mono("来源目录", task.SourcePath), hexlog.F("扫描方式", "扁平目录树")))
 	} else {
 		if ctx.Err() != nil {
 			return RunResult{}, fmt.Errorf("导出来源目录树失败: %w", entryErr)
 		}
-		s.log("warn", "扁平目录树扫描失败，改用目录树导出 | 错误=%v", entryErr)
+		s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.scan_fallback").
+			Narrative("扁平目录树扫描失败，已自动回退为标准目录树导出").
+			Group("扫描范围", hexlog.Mono("来源目录", task.SourcePath)).
+			Error(entryErr))
 		treePaths, err = drv.ExportDirTree(ctx, source.ID, 5*time.Minute)
 		if err != nil {
 			return RunResult{}, fmt.Errorf("导出来源目录树失败: %w", err)
 		}
-		s.log("info", "目录树导出完成 | 条目=%d", len(treePaths))
+		scanElapsed := time.Since(scanStart)
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.scan").
+			Narrative("已通过标准目录树导出完成扫描，共发现 %d 个条目，耗时 %s", len(treePaths), hexlog.FormatDuration(scanElapsed)).
+			Duration(scanElapsed).
+			Metric("扫描条目", fmt.Sprintf("%d 项", len(treePaths))).
+			Group("扫描范围", hexlog.Mono("来源目录", task.SourcePath), hexlog.F("扫描方式", "标准目录树")))
 	}
 	root := buildTreeFromPaths(task.SourcePath, treePaths, mediaExts)
 	shareCtx, err := s.applyShareTransferOriginalNameFilter(ctx, drv, pathCache, index, task, mediaExts, root, hint)
@@ -184,18 +224,62 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 		return RunResult{}, fmt.Errorf("筛选分享转存快照失败: %w", err)
 	}
 	if shareCtx != nil && shareCtx.deleted > 0 {
-		s.log("info", "分享转存去重命中 | 已删除重复文件=%d", shareCtx.deleted)
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.share_dedupe").
+			Narrative("分享转存差分去重命中，已自动清理 %d 个历史重复文件", shareCtx.deleted).
+			Metric("已清理重复", fmt.Sprintf("%d 个", shareCtx.deleted)).
+			Group("去重详情", hexlog.Mono("来源目录", task.SourcePath)))
 	}
 
 	plan, stats := s.planFromTree(ctx, tmdb, index, task, mediaExts, root, task.MovieDestPath, task.TVDestPath, cfg.Movie, cfg.TV, hint)
 	plannedRenames, plannedMoves := plan.ActionCounts()
-	s.log("info", "整理计划已生成 | 共处理=%d | 计划动作=%d | 重命名=%d | 移动=%d | 跳过=%d | 失败=%d", stats.processed, len(plan.Actions), plannedRenames, plannedMoves, stats.skipped, stats.failed)
+	s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.plan_ready").
+		Narrative("整理计划已就绪：识别 %d 个媒体项，待执行 %d 项动作（重命名 %d、移动 %d），跳过 %d、失败 %d", stats.processed, len(plan.Actions), plannedRenames, plannedMoves, stats.skipped, stats.failed).
+		Metric("识别", fmt.Sprintf("%d 项", stats.processed)).
+		Metric("重命名", fmt.Sprintf("%d", plannedRenames)).
+		Metric("移动", fmt.Sprintf("%d", plannedMoves)).
+		Group("统计",
+			hexlog.F("计划动作", fmt.Sprintf("%d 项", len(plan.Actions))),
+			hexlog.F("跳过", fmt.Sprintf("%d 项", stats.skipped)),
+			hexlog.F("失败", fmt.Sprintf("%d 项", stats.failed)),
+		))
 	if plan.ValidationError != nil {
 		return RunResult{}, plan.ValidationError
 	}
+	taskDisplayName := firstNonEmptyOrg(task.Name, fmt.Sprintf("#%d", index))
 	if task.DryRun {
 		elapsed := time.Since(startTime).Round(time.Millisecond)
-		s.log("success", "识别整理任务 #%d (%s) 演练完成 | 来源=%s | 电影目标=%s | 剧集目标=%s | 共处理=%d | 计划动作=%d | 计划重命名=%d | 计划移动=%d | 未处理=%d | 跳过=%d | 失败=%d | 耗时=%s", index, task.Name, task.SourcePath, task.MovieDestPath, task.TVDestPath, stats.processed, len(plan.Actions), plannedRenames, plannedMoves, stats.unprocessed(), stats.skipped, stats.failed, elapsed)
+		s.emitEvent(ctx, hexlog.New("success", "organizer", "organizer.complete").
+			Narrative("整理任务「%s」预演完成：识别 %d 项，计划重命名 %d 项、移动 %d 项，跳过 %d、失败 %d，耗时 %s",
+				taskDisplayName, stats.processed, plannedRenames, plannedMoves, stats.skipped, stats.failed, hexlog.FormatDuration(elapsed)).
+			Duration(elapsed).
+			FlowLabeled("整理范围", task.SourcePath, firstNonEmptyOrg(task.TVDestPath, task.MovieDestPath)).
+			Metric("识别", fmt.Sprintf("%d 项", stats.processed)).
+			Metric("计划动作", fmt.Sprintf("%d 项", len(plan.Actions))).
+			Group("统计",
+				hexlog.F("计划重命名", fmt.Sprintf("%d", plannedRenames)),
+				hexlog.F("计划移动", fmt.Sprintf("%d", plannedMoves)),
+				hexlog.F("未处理", fmt.Sprintf("%d", stats.unprocessed())),
+				hexlog.F("跳过", fmt.Sprintf("%d", stats.skipped)),
+				hexlog.F("失败", fmt.Sprintf("%d", stats.failed)),
+			).
+			Group("目录",
+				hexlog.Mono("来源", task.SourcePath),
+				hexlog.Mono("电影目标", task.MovieDestPath),
+				hexlog.Mono("剧集目标", task.TVDestPath),
+			).
+			Data("task_name", taskDisplayName).
+			Data("dry_run", true).
+			Data("source", task.SourcePath).
+			Data("movie_dest", task.MovieDestPath).
+			Data("tv_dest", task.TVDestPath).
+			Data("processed", stats.processed).
+			Data("planned_actions", len(plan.Actions)).
+			Data("renamed", plannedRenames).
+			Data("moved", plannedMoves).
+			Data("unprocessed", stats.unprocessed()).
+			Data("skipped", stats.skipped).
+			Data("failed", stats.failed).
+			Data("duration", hexlog.FormatDuration(elapsed)))
 		return RunResult{}, nil
 	}
 	strmEntries, err := s.executePlan(ctx, drv, plan, &stats, pathCache)
@@ -215,7 +299,6 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 			}
 		}
 	}
-	mediaContext := hint.effectiveContext()
 	for i := range strmEntries {
 		strmEntries[i].MediaType = mediaContext.MediaType
 		strmEntries[i].TMDBID = mediaContext.TMDBID
@@ -224,10 +307,55 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 		}
 	}
 	elapsed := time.Since(startTime).Round(time.Millisecond)
-	s.log("success", "识别整理任务 #%d (%s) 完成 | 来源=%s | 电影目标=%s | 剧集目标=%s | 共处理=%d | 重命名=%d | 移动=%d | 未处理=%d | 跳过=%d | 失败=%d | 耗时=%s", index, task.Name, task.SourcePath, task.MovieDestPath, task.TVDestPath, stats.processed, stats.renamed, stats.moved, stats.unprocessed(), stats.skipped, stats.failed, elapsed)
+	completeLevel := "success"
+	completeStatus := "完成"
+	if stats.failed > 0 {
+		completeStatus = "完成（部分失败）"
+	}
+	s.emitEvent(ctx, hexlog.New(completeLevel, "organizer", "organizer.complete").
+		Narrative("整理任务「%s」%s：共处理 %d 项，重命名 %d 项、归档移动 %d 项，跳过 %d、失败 %d，耗时 %s",
+			taskDisplayName, completeStatus, stats.processed, stats.renamed, stats.moved, stats.skipped, stats.failed, hexlog.FormatDuration(elapsed)).
+		Duration(elapsed).
+		FlowLabeled("整理范围", task.SourcePath, firstNonEmptyOrg(task.TVDestPath, task.MovieDestPath)).
+		Metric("处理", fmt.Sprintf("%d 项", stats.processed), "good").
+		Metric("移动", fmt.Sprintf("%d", stats.moved)).
+		Metric("重命名", fmt.Sprintf("%d", stats.renamed)).
+		Group("统计",
+			hexlog.F("重命名", fmt.Sprintf("%d", stats.renamed)),
+			hexlog.F("移动", fmt.Sprintf("%d", stats.moved)),
+			hexlog.F("未处理", fmt.Sprintf("%d", stats.unprocessed())),
+			hexlog.F("跳过", fmt.Sprintf("%d", stats.skipped)),
+			hexlog.F("失败", fmt.Sprintf("%d", stats.failed)),
+		).
+		Group("目录",
+			hexlog.Mono("来源", task.SourcePath),
+			hexlog.Mono("电影目标", task.MovieDestPath),
+			hexlog.Mono("剧集目标", task.TVDestPath),
+		).
+		Data("task_name", taskDisplayName).
+		Data("dry_run", false).
+		Data("source", task.SourcePath).
+		Data("movie_dest", task.MovieDestPath).
+		Data("tv_dest", task.TVDestPath).
+		Data("processed", stats.processed).
+		Data("renamed", stats.renamed).
+		Data("moved", stats.moved).
+		Data("unprocessed", stats.unprocessed()).
+		Data("skipped", stats.skipped).
+		Data("failed", stats.failed).
+		Data("duration", hexlog.FormatDuration(elapsed)))
 	result := RunResult{StrmPaths: strmPathsFromEntries(strmEntries), StrmEntries: strmEntries, MediaType: mediaContext.MediaType, TMDBID: mediaContext.TMDBID}
 	if hint != nil {
 		result.PipelineJobID = hint.PipelineJobID
 	}
 	return result, nil
+}
+
+func firstNonEmptyOrg(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }

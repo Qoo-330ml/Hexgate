@@ -15,6 +15,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
 const maxAvatarBytes = 5 * 1024 * 1024
@@ -60,7 +61,10 @@ func putProfile(c *gin.Context) {
 	if strings.HasPrefix(req.Data.AvatarURL, "data:image/") {
 		avatarPath, err := saveAvatarFromDataURL(req.Data.AvatarURL)
 		if err != nil {
-			store.LogSystem("warn", "system", fmt.Sprintf("保存管理员头像失败 | 错误=%v", err))
+			hexlog.New("warn", "system", "profile.avatar_save_failed").
+				Narrative("保存管理员头像文件失败").
+				Error(err).
+				Emit(store)
 			c.JSON(http.StatusBadRequest, gin.H{"error": "头像保存失败: " + err.Error()})
 			return
 		}
@@ -92,7 +96,9 @@ func putProfile(c *gin.Context) {
 		return
 	}
 
-	store.LogSystem("success", "system", "个人信息已保存")
+	hexlog.New("success", "system", "profile.saved").
+		Narrative("管理员个人信息已更新并保存").
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{
 		"message":            "个人信息已保存",
 		"data":               profile,

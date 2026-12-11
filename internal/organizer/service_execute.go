@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
@@ -39,6 +40,7 @@ func (s *Service) executePlan(ctx context.Context, drv *dualdriver.DualDriver, p
 }
 
 func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDriver, group organizerActionGroup, stats *runStats, pathCache *organizerPathCache, renamedPaths map[string]string) ([]strm.MediaEntry, error) {
+	mediaKind, mediaTitle := hexlog.ParseMediaResource(group.Resource)
 	var strmEntries []strm.MediaEntry
 	renameFiles := make(map[string]string)
 	renameActions := make([]organizerAction, 0)
@@ -53,7 +55,11 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			if err != nil {
 				stats.failed++
 				s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("定位失败: %v", err)})
-				s.log("error", "定位云端文件失败 | 路径=%s | 错误=%v", currentPath, err)
+				s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.locate_failed").
+					Narrative("无法在云端定位待重命名文件「%s」", hexlog.PathLeaf(currentPath)).
+					Group("文件", hexlog.Mono("路径", currentPath), hexlog.F("目标名", action.NewName)).
+					Group("媒体", hexlog.F("类型", mediaKind), hexlog.F("标题", mediaTitle)).
+					Error(err))
 				continue
 			}
 			file = found
@@ -66,14 +72,20 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 		renameActions = append(renameActions, action)
 	}
 	if len(renameFiles) > 0 {
+		renameStart := time.Now()
 		if err := drv.BatchRename(ctx, renameFiles); err != nil {
 			stats.failed += len(renameActions)
 			for _, action := range renameActions {
 				s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("重命名失败: %v", err)})
 			}
-			s.log("error", "批量重命名失败 | 资源=%s | 错误=%v", group.Resource, err)
+			s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.rename_failed").
+				Narrative("为%s《%s》执行云端重命名失败（涉及 %d 项）", mediaKind, firstNonEmptyOrg(mediaTitle, group.Resource), len(renameActions)).
+				Duration(time.Since(renameStart)).
+				Group("媒体", hexlog.F("类型", mediaKind), hexlog.F("标题", mediaTitle), hexlog.F("涉及数量", fmt.Sprintf("%d 项", len(renameActions)))).
+				Error(err))
 			return strmEntries, nil
 		}
+		renameElapsed := time.Since(renameStart)
 		// Update pathCache from deepest paths to shallowest (children before parent dirs)
 		// so renaming a parent directory never evicts child entries before they are updated.
 		sort.SliceStable(renameActions, func(i, j int) bool {
@@ -92,7 +104,10 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				if err != nil {
 					stats.failed++
 					s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("重命名后更新缓存失败: %v", err)})
-					s.log("error", "重命名后刷新目录缓存失败 | 路径=%s | 错误=%v", currentPath, err)
+					s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.cache_refresh_failed").
+						Narrative("重命名后未能刷新「%s」的云端目录缓存", hexlog.PathLeaf(currentPath)).
+						Group("文件", hexlog.Mono("原路径", currentPath), hexlog.F("新名称", action.NewName)).
+						Error(err))
 					continue
 				}
 				file = found
@@ -101,6 +116,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			if filepath.Dir(currentPath) == "." || filepath.Dir(currentPath) == "/" {
 				newPath = action.NewName
 			}
+			oldName := hexlog.PathLeaf(currentPath)
 			file.Name = action.NewName
 			if isPathBasedFileID(file.ID) {
 				file.ID = vfs.CleanPath(newPath)
@@ -115,7 +131,21 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			}
 			stats.renamed++
 			s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "renamed", "current_path": newPath, "message": ""})
-			s.log("info", "已重命名 | 原路径=%s | 新路径=%s", currentPath, newPath)
+
+			ev := hexlog.New("info", "organizer", "organizer.rename").
+				Narrative("已将%s《%s》的「%s」重命名为「%s」", mediaKind, firstNonEmptyOrg(mediaTitle, oldName), oldName, action.NewName).
+				FlowLabeled("重命名", currentPath, newPath).
+				Duration(renameElapsed).
+				Group("媒体", hexlog.F("类型", mediaKind), hexlog.F("标题", mediaTitle)).
+				Group("凭据",
+					hexlog.Mono("FileID", file.ID),
+					hexlog.Mono("PickCode", file.PickCode),
+					hexlog.F("体积", hexlog.FormatBytes(file.Size)),
+				)
+			if file.Size > 0 {
+				ev.Metric("大小", hexlog.FormatBytes(file.Size))
+			}
+			s.emitEvent(ctx, ev)
 		}
 	}
 
@@ -125,7 +155,9 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 		if action.Kind != "move" {
 			if action.Kind != "rename" {
 				stats.failed++
-				s.log("error", "忽略未知整理动作 | 文件=%s | 动作=%s", action.Label, action.Kind)
+				s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.unknown_action").
+					Narrative("已忽略未知整理动作「%s」（文件：%s）", action.Kind, firstNonEmptyOrg(action.Label, hexlog.PathLeaf(action.Path))).
+					Group("诊断", hexlog.F("动作类型", action.Kind), hexlog.Mono("文件", firstNonEmptyOrg(action.Label, action.Path))))
 			}
 			continue
 		}
@@ -151,7 +183,11 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				for _, action := range actions {
 					s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("准备目标目录失败: %v", err)})
 				}
-				s.log("error", "准备目标目录失败 | 目标=%s | 错误=%v", actions[0].DestPath, err)
+				s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.prepare_dest_failed").
+					Narrative("准备%s《%s》的目标目录失败，涉及 %d 项待移动文件", mediaKind, firstNonEmptyOrg(mediaTitle, hexlog.PathLeaf(actions[0].DestPath)), len(actions)).
+					Group("路径", hexlog.Mono("目标目录", actions[0].DestPath)).
+					Group("媒体", hexlog.F("类型", mediaKind), hexlog.F("标题", mediaTitle)).
+					Error(err))
 				continue
 			}
 			destID = dest.ID
@@ -169,7 +205,10 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			if err != nil {
 				stats.failed++
 				s.updateOrganizerRecord(actions[0].RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("检查已有剧集目录失败: %v", err)})
-				s.log("error", "检查已有剧集目录失败 | 路径=%s | 错误=%v", currentPath, err)
+				s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.merge_check_failed").
+					Narrative("检查剧集《%s》是否已有同名目录时出错", firstNonEmptyOrg(mediaTitle, hexlog.PathLeaf(currentPath))).
+					Flow(currentPath, actions[0].DestPath).
+					Error(err))
 				continue
 			}
 			if merge {
@@ -183,7 +222,12 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 					action organizerAction
 					file   *vfs.File
 				}{path: currentPath, action: actions[0], file: nil})
-				s.log("info", "复用已有剧集目录 | 来源=%s | 目标=%s", currentPath, sourcePath(actions[0].DestPath, filepath.Base(currentPath)))
+				mergedTarget := sourcePath(actions[0].DestPath, filepath.Base(currentPath))
+				s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.merge_dir").
+					Narrative("目标库已存在剧集《%s》的目录，将直接把 %d 个子项合并迁入", firstNonEmptyOrg(mediaTitle, filepath.Base(currentPath)), len(children)).
+					FlowLabeled("目录合并", currentPath, mergedTarget).
+					Metric("合并项", fmt.Sprintf("%d 项", len(children))).
+					Group("媒体", hexlog.F("类型", mediaKind), hexlog.F("标题", mediaTitle)))
 			}
 		}
 		type dupDeleteItem struct {
@@ -203,7 +247,11 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				if err != nil {
 					stats.failed++
 					s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("定位失败: %v", err)})
-					s.log("error", "定位云端文件失败 | 路径=%s | 错误=%v", currentPath, err)
+					s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.locate_failed").
+						Narrative("移动前未能在云端定位「%s」", hexlog.PathLeaf(currentPath)).
+						Flow(currentPath, actions[0].DestPath).
+						Group("媒体", hexlog.F("类型", mediaKind), hexlog.F("标题", mediaTitle)).
+						Error(err))
 					continue
 				}
 				file = found
@@ -214,7 +262,10 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				if err != nil {
 					stats.failed++
 					s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("检查目标文件失败: %v", err)})
-					s.log("error", "检查目标文件是否存在失败 | 目标=%s | 错误=%v", action.TargetPath, err)
+					s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.target_check_failed").
+						Narrative("检查目标路径是否已有同名文件失败：「%s」", hexlog.PathLeaf(action.TargetPath)).
+						Flow(currentPath, action.TargetPath).
+						Error(err))
 					continue
 				}
 				if existing != nil && existing.ID != "" {
@@ -223,7 +274,18 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 						if !sameContent {
 							stats.failed++
 							s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": "目标路径已存在不同文件，已保留源文件避免误删"})
-							s.log("warn", "目标路径已存在不同文件，已保留源文件防误删 | 源文件=%s | 目标文件=%s", currentPath, action.TargetPath)
+							s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.conflict").
+								Narrative("目标路径已存在内容不同的同名文件「%s」，为防误删已保留源文件", hexlog.PathLeaf(action.TargetPath)).
+								FlowLabeled("冲突路径", currentPath, action.TargetPath).
+								Group("媒体", hexlog.F("类型", mediaKind), hexlog.F("标题", mediaTitle)).
+								Group("对比",
+									hexlog.Mono("源 FileID", file.ID),
+									hexlog.F("源体积", hexlog.FormatBytes(file.Size)),
+									hexlog.Mono("源 SHA1", file.Sha1),
+									hexlog.Mono("目标 FileID", existing.ID),
+									hexlog.F("目标体积", hexlog.FormatBytes(existing.Size)),
+									hexlog.Mono("目标 SHA1", existing.Sha1),
+								))
 							continue
 						}
 						dupDeletes = append(dupDeletes, dupDeleteItem{path: currentPath, action: action, file: file})
@@ -231,7 +293,10 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 					}
 					stats.skipped++
 					s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "skipped", "current_path": action.TargetPath, "message": "目标剧集已存在"})
-					s.log("info", "目标剧集已存在，跳过重复文件 | 目标=%s", action.TargetPath)
+					s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_duplicate").
+						Narrative("目标位置已存在同一文件「%s」，已跳过重复整理", hexlog.PathLeaf(action.TargetPath)).
+						Flow(currentPath, action.TargetPath).
+						Group("凭据", hexlog.Mono("FileID", file.ID), hexlog.F("体积", hexlog.FormatBytes(file.Size))))
 					continue
 				}
 			}
@@ -252,7 +317,14 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 					pathCache.deletePath(item.path)
 					stats.skipped++
 					s.updateOrganizerRecord(item.action.RecordID, map[string]any{"status": "skipped", "current_path": item.action.TargetPath, "message": "目标剧集已存在"})
-					s.log("info", "目标剧集已存在，已批量清理重复源文件 | 目标=%s", item.action.TargetPath)
+					s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dedupe_cleaned").
+						Narrative("目标位置已有 SHA1 一致的「%s」，已清理重复源文件", hexlog.PathLeaf(item.action.TargetPath)).
+						FlowLabeled("去重清理", item.path, item.action.TargetPath).
+						Group("凭据",
+							hexlog.Mono("已删 FileID", item.file.ID),
+							hexlog.F("体积", hexlog.FormatBytes(item.file.Size)),
+							hexlog.Mono("SHA1", item.file.Sha1),
+						))
 				}
 			} else {
 				// 批量删除失败时降级逐条删除，确保单条错误状态准确记录。
@@ -260,19 +332,27 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 					if derr := drv.Delete(ctx, item.file.ID); derr != nil {
 						stats.failed++
 						s.updateOrganizerRecord(item.action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("删除重复来源文件失败: %v", derr)})
-						s.log("error", "删除重复源文件失败 | 路径=%s | 错误=%v", item.path, derr)
+						s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.dedupe_delete_failed").
+							Narrative("清理重复源文件「%s」失败", hexlog.PathLeaf(item.path)).
+							Flow(item.path, item.action.TargetPath).
+							Group("凭据", hexlog.Mono("FileID", item.file.ID)).
+							Error(derr))
 						continue
 					}
 					pathCache.deletePath(item.path)
 					stats.skipped++
 					s.updateOrganizerRecord(item.action.RecordID, map[string]any{"status": "skipped", "current_path": item.action.TargetPath, "message": "目标剧集已存在"})
-					s.log("info", "目标剧集已存在，已清理重复源文件 | 目标=%s", item.action.TargetPath)
+					s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dedupe_cleaned").
+						Narrative("目标位置已有相同文件「%s」，已逐条清理重复源文件", hexlog.PathLeaf(item.action.TargetPath)).
+						FlowLabeled("去重清理", item.path, item.action.TargetPath).
+						Group("凭据", hexlog.Mono("已删 FileID", item.file.ID), hexlog.F("体积", hexlog.FormatBytes(item.file.Size))))
 				}
 			}
 		}
 		if len(fileIDs) == 0 {
 			continue
 		}
+		moveStart := time.Now()
 		if err := drv.Move(ctx, destID, fileIDs...); err != nil {
 			stats.failed += len(fileIDs)
 			for _, action := range actions {
@@ -281,11 +361,112 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 					s.updateOrganizerRecord(sub.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("移动失败: %v", err)})
 				}
 			}
-			s.log("error", "批量移动失败 | 资源=%s | 目标=%s | 错误=%v", group.Resource, actions[0].DestPath, err)
+			var failedFiles []hexlog.FileDetail
+			for _, item := range resolved {
+				fd := hexlog.FileDetail{
+					Name:   hexlog.PathLeaf(item.path),
+					From:   item.path,
+					To:     actions[0].DestPath,
+					Status: "failed",
+				}
+				if item.file != nil {
+					fd.SizeBytes = item.file.Size
+					fd.FileID = item.file.ID
+					fd.PickCode = item.file.PickCode
+				}
+				failedFiles = append(failedFiles, fd)
+			}
+			s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.move_failed").
+				Narrative("将%s《%s》的 %d 个文件移入 %s 失败", mediaKind, firstNonEmptyOrg(mediaTitle, group.Resource), len(fileIDs), hexlog.PathLeaf(actions[0].DestPath)).
+				Flow(firstResolvedPath(resolved), actions[0].DestPath).
+				Duration(time.Since(moveStart)).
+				Group("媒体", hexlog.F("类型", mediaKind), hexlog.F("标题", mediaTitle)).
+				Group("凭据", hexlog.Mono("目标目录 ID", destID)).
+				Files(failedFiles...).
+				Error(err))
 			continue
 		}
+		moveElapsed := time.Since(moveStart)
 		stats.moved += len(fileIDs)
-		s.log("info", "已批量移动资源 | 资源=%s | 数量=%d | 目标=%s", group.Resource, len(fileIDs), actions[0].DestPath)
+
+		var totalSize int64
+		fileDetails := make([]hexlog.FileDetail, 0, len(resolved))
+		for _, item := range resolved {
+			finalPath := actions[0].DestPath
+			if item.action.NewName != "" {
+				finalPath = sourcePath(actions[0].DestPath, item.action.NewName)
+			} else if item.action.TargetPath != "" {
+				finalPath = item.action.TargetPath
+			}
+			fd := hexlog.FileDetail{
+				Name:   firstNonEmptyOrg(item.action.NewName, hexlog.PathLeaf(item.path)),
+				From:   item.path,
+				To:     finalPath,
+				Status: "ok",
+			}
+			if item.file != nil {
+				fd.SizeBytes = item.file.Size
+				fd.FileID = item.file.ID
+				fd.PickCode = item.file.PickCode
+				fd.Sha1 = item.file.Sha1
+				totalSize += item.file.Size
+			}
+			fileDetails = append(fileDetails, fd)
+		}
+		destPath := actions[0].DestPath
+		destLeaf := hexlog.PathLeaf(destPath)
+		displayTitle := firstNonEmptyOrg(mediaTitle, destLeaf)
+		sizeLabel := hexlog.FormatBytes(totalSize)
+		durLabel := hexlog.FormatDuration(moveElapsed)
+
+		var narrative string
+		if len(fileDetails) == 1 && !mergedTVRoot {
+			single := fileDetails[0]
+			sizePart := ""
+			if single.Size != "" {
+				sizePart = fmt.Sprintf("（%s）", single.Size)
+			} else if sizeLabel != "" {
+				sizePart = fmt.Sprintf("（%s）", sizeLabel)
+			}
+			narrative = fmt.Sprintf("已将%s《%s》的「%s」%s移入 %s，耗时 %s",
+				mediaKind, displayTitle, single.Name, sizePart, destLeaf, durLabel)
+		} else {
+			sizePart := ""
+			if sizeLabel != "" {
+				sizePart = fmt.Sprintf("（共 %s）", sizeLabel)
+			}
+			narrative = fmt.Sprintf("已将%s《%s》的 %d 个文件%s归档至 %s，耗时 %s",
+				mediaKind, displayTitle, len(fileIDs), sizePart, destLeaf, durLabel)
+		}
+
+		fromFlow := firstResolvedPath(resolved)
+		if len(resolved) > 1 {
+			fromFlow = filepath.Dir(fromFlow)
+		}
+		moveEv := hexlog.New("info", "organizer", "organizer.move").
+			Narrative("%s", narrative).
+			FlowLabeled("归档路径", fromFlow, destPath).
+			Duration(moveElapsed).
+			Metric("文件", fmt.Sprintf("%d 个", len(fileIDs))).
+			Group("媒体",
+				hexlog.F("类型", mediaKind),
+				hexlog.F("标题", displayTitle),
+			).
+			Files(fileDetails...)
+		if sizeLabel != "" {
+			moveEv.Metric("大小", sizeLabel)
+		}
+		var credFacts []hexlog.Fact
+		if len(fileDetails) == 1 {
+			credFacts = append(credFacts,
+				hexlog.Mono("FileID", fileDetails[0].FileID),
+				hexlog.Mono("PickCode", fileDetails[0].PickCode),
+				hexlog.Mono("SHA1", fileDetails[0].Sha1),
+			)
+		}
+		credFacts = append(credFacts, hexlog.Mono("目标目录 ID", destID))
+		moveEv.Group("凭据", credFacts...)
+		s.emitEvent(ctx, moveEv)
 		for _, item := range resolved {
 			pathCache.deletePath(item.path)
 			values := map[string]any{"status": "success", "message": ""}
@@ -319,6 +500,19 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 		}
 	}
 	return strmEntries, nil
+}
+
+func firstResolvedPath(items []struct {
+	path   string
+	action organizerAction
+	file   *vfs.File
+}) string {
+	for _, item := range items {
+		if strings.TrimSpace(item.path) != "" {
+			return item.path
+		}
+	}
+	return ""
 }
 
 func uniqueCleanPaths(paths []string) []string {

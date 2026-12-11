@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 )
 
@@ -227,7 +228,10 @@ func open115QRCodeResult(c *gin.Context) {
 		"client_id":     clientID,
 	})
 	if err != nil {
-		store.LogSystem("error", "115", fmt.Sprintf("115 开放平台扫码登录失败 | 错误=%v", err))
+		hexlog.New("error", "115", "115open.qr_login_failed").
+			Narrative("115 开放平台扫码登录失败").
+			Error(err).
+			Emit(store)
 		c.JSON(http.StatusOK, gin.H{"state": false, "error": err.Error()})
 		return
 	}
@@ -240,9 +244,14 @@ func open115QRCodeResult(c *gin.Context) {
 
 	openID, _ := resp.Data["open_id"].(string)
 	if openID != "" {
-		store.LogSystem("success", "115", fmt.Sprintf("115 开放平台扫码登录成功 | 开放平台ID=%s", openID))
+		hexlog.New("success", "115", "115open.qr_login_ok").
+			Narrative("115 开放平台扫码登录成功（OpenID：%s）", openID).
+			Group("凭证", hexlog.Mono("OpenID", openID)).
+			Emit(store)
 	} else {
-		store.LogSystem("success", "115", "115 开放平台扫码登录成功")
+		hexlog.New("success", "115", "115open.qr_login_ok").
+			Narrative("115 开放平台扫码登录成功").
+			Emit(store)
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"state": true,
@@ -300,7 +309,11 @@ func open115AccountInfo(c *gin.Context) {
 	})
 	if err != nil {
 		errMsg := err.Error()
-		store.LogSystem("warn", "115", fmt.Sprintf("获取 115 开放平台账号信息失败 | 账号=%s | 错误=%v", firstNonEmpty(req.AccountName, "默认"), err))
+		hexlog.New("warn", "115", "115open.account_info_failed").
+			Narrative("查询 115 开放平台账号「%s」信息失败", firstNonEmpty(req.AccountName, "默认")).
+			Group("账号", hexlog.F("名称", firstNonEmpty(req.AccountName, "默认"))).
+			Error(err).
+			Emit(store)
 		if strings.Contains(errMsg, "refresh token failed") || strings.Contains(errMsg, "refresh_token is empty") {
 			c.JSON(http.StatusOK, gin.H{"error": "refresh_token 已过期或无效，请扫码重新登录"})
 		} else if strings.Contains(errMsg, "get user info failed after refresh") {
@@ -321,7 +334,10 @@ func open115AccountInfo(c *gin.Context) {
 		save115OpenTokenToConfigWithExpiry(configPath, req.AccountName, at, rt, expIn, time.Now().Unix())
 	}
 
-	store.LogSystem("success", "115", fmt.Sprintf("获取 115 开放平台账号信息成功 | 账号=%s | 用户名=%v", firstNonEmpty(req.AccountName, "默认"), resp.Data["user_name"]))
+	hexlog.New("success", "115", "115open.account_info_ok").
+		Narrative("已验证 115 开放平台账号「%s」（网盘昵称：%v）", firstNonEmpty(req.AccountName, "默认"), resp.Data["user_name"]).
+		Group("账号", hexlog.F("名称", firstNonEmpty(req.AccountName, "默认")), hexlog.F("昵称", fmt.Sprintf("%v", resp.Data["user_name"]))).
+		Emit(store)
 	c.JSON(http.StatusOK, resp.Data)
 }
 
@@ -431,7 +447,10 @@ func open115Callback(c *gin.Context) {
 		"redirect_uri":  redirectURI,
 	})
 	if err != nil {
-		store.LogSystem("error", "115", fmt.Sprintf("115 开放平台 OAuth 换取令牌失败 | 错误=%v", err))
+		hexlog.New("error", "115", "115open.oauth_failed").
+			Narrative("115 开放平台 OAuth 换取访问令牌失败").
+			Error(err).
+			Emit(store)
 		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(renderOAuthResultPage("授权失败", fmt.Sprintf("获取 Token 失败: %v", err), "", "")))
 		return
 	}
@@ -439,7 +458,9 @@ func open115Callback(c *gin.Context) {
 	accessToken, _ := resp.Data["access_token"].(string)
 	refreshToken, _ := resp.Data["refresh_token"].(string)
 
-	store.LogSystem("success", "115", "115 开放平台 OAuth 网页授权登录成功")
+	hexlog.New("success", "115", "115open.oauth_ok").
+		Narrative("115 开放平台 OAuth 网页授权登录成功").
+		Emit(store)
 
 	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(renderOAuthResultPage(
 		"授权成功",

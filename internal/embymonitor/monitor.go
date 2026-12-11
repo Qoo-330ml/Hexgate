@@ -15,6 +15,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/emby"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/iplocation"
 )
 
@@ -296,7 +297,7 @@ func (m *Monitor) process(ctx context.Context) {
 	for id, state := range m.activeSessions {
 		if _, ok := current[id]; !ok {
 			delete(m.activeSessions, id)
-			m.writeLogLocked("info", formatPlaybackEndLog(state, time.Since(state.StartedAt).Truncate(time.Second)))
+			m.emitEvent(buildPlaybackEndEvent(state, time.Since(state.StartedAt).Truncate(time.Second)))
 			ended = append(ended, state)
 		}
 	}
@@ -340,7 +341,7 @@ func (m *Monitor) recordStart(ctx context.Context, session emby.Session) {
 
 	m.mu.Lock()
 	m.activeSessions[session.ID] = state
-	m.writeLogLocked("info", formatPlaybackStartLog(state))
+	m.emitEvent(buildPlaybackStartEvent(state))
 	shouldDisable, count := m.shouldDisableLocked(state, cfg)
 	threshold := m.riskThresholdLocked(state.UserID, cfg)
 	m.mu.Unlock()
@@ -516,8 +517,9 @@ func (m *Monitor) handleConcurrentIPRisk(state SessionState, count, threshold in
 	action := normalizeRiskAction(cfg.RiskAction)
 	switch action {
 	case riskActionAudit:
-		msg := formatRiskAuditLog(state, count, threshold)
-		m.writeCategoryLog("warn", banLogCategory, msg)
+		ev := buildRiskAuditEvent(state, count, threshold)
+		msg := ev.Message()
+		m.emitEvent(ev)
 		m.emitRiskEvent(RiskEvent{
 			RuleType:    riskRuleConcurrentIP,
 			Action:      action,
@@ -550,8 +552,9 @@ func (m *Monitor) handleRiskAction(event RiskEvent, key string, cooldownSeconds 
 }
 
 func (m *Monitor) stopSessionForRisk(state SessionState, count, threshold int) {
-	msg := formatStopTriggeredLog(state, count, threshold)
-	m.writeCategoryLog("warn", banLogCategory, msg)
+	ev := buildStopTriggeredEvent(state, count, threshold)
+	msg := ev.Message()
+	m.emitEvent(ev)
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 
@@ -572,9 +575,9 @@ func (m *Monitor) stopSessionForRisk(state SessionState, count, threshold int) {
 		if err != nil {
 			details["error"] = err.Error()
 		}
-		m.writeCategoryLog("error", banLogCategory, formatStopFailedLog(state, err, result))
+		m.emitEvent(buildStopFailedEvent(state, err, result))
 	} else {
-		m.writeCategoryLog("warn", banLogCategory, formatStopSuccessLog(state))
+		m.emitEvent(buildStopSuccessEvent(state))
 	}
 	m.emitRiskEvent(RiskEvent{
 		RuleType:    riskRuleConcurrentIP,
@@ -591,9 +594,12 @@ func (m *Monitor) stopSessionForRisk(state SessionState, count, threshold int) {
 func (m *Monitor) stopSessionForEvent(event RiskEvent) {
 	msg := event.Message
 	if strings.TrimSpace(msg) == "" {
-		msg = formatStopTriggeredLog(event.State, event.ActiveCount, event.Threshold)
+		ev := buildStopTriggeredEvent(event.State, event.ActiveCount, event.Threshold)
+		msg = ev.Message()
+		m.emitEvent(ev)
+	} else {
+		m.writeCategoryLog("warn", banLogCategory, msg)
 	}
-	m.writeCategoryLog("warn", banLogCategory, msg)
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 
@@ -614,10 +620,10 @@ func (m *Monitor) stopSessionForEvent(event RiskEvent) {
 		if err != nil {
 			event.Details["error"] = err.Error()
 		}
-		m.writeCategoryLog("error", banLogCategory, formatStopFailedLog(event.State, err, result))
+		m.emitEvent(buildStopFailedEvent(event.State, err, result))
 	} else {
 		event.Result = "session_stopped"
-		m.writeCategoryLog("warn", banLogCategory, formatStopSuccessLog(event.State))
+		m.emitEvent(buildStopSuccessEvent(event.State))
 	}
 	m.emitRiskEvent(event)
 }
@@ -628,21 +634,24 @@ func (m *Monitor) disableUserForEvent(event RiskEvent) {
 	}
 	msg := event.Message
 	if strings.TrimSpace(msg) == "" {
-		msg = formatBanTriggeredLog(event.State, event.ActiveCount)
+		ev := buildBanTriggeredEvent("error", event.State, event.ActiveCount)
+		msg = ev.Message()
+		m.emitEvent(ev)
+	} else {
+		m.writeCategoryLog("error", banLogCategory, msg)
 	}
-	m.writeCategoryLog("error", banLogCategory, msg)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	event.Message = msg
 	if err := m.emby.DisableUser(ctx, event.State.UserID); err != nil {
 		event.Result = "disable_failed"
 		event.Details = mergeDetails(event.Details, map[string]any{"error": err.Error()})
-		m.writeCategoryLog("error", banLogCategory, formatBanFailedLog(event.State, err))
+		m.emitEvent(buildBanFailedEvent(event.State, err))
 		m.emitRiskEvent(event)
 		return
 	}
 	event.Result = "user_disabled"
-	m.writeCategoryLog("error", banLogCategory, formatBanSuccessLog(event.State))
+	m.emitEvent(buildBanSuccessEvent(event.State))
 	m.emitRiskEvent(event)
 }
 
@@ -653,12 +662,13 @@ func (m *Monitor) disableUser(state SessionState, count, threshold int) {
 	m.mu.Lock()
 	sessions := m.userSessionsLocked(state.UserID)
 	m.mu.Unlock()
-	msg := formatBanTriggeredLog(state, count)
-	m.writeCategoryLog("warn", banLogCategory, msg)
+	ev := buildBanTriggeredEvent("warn", state, count)
+	msg := ev.Message()
+	m.emitEvent(ev)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := m.emby.DisableUser(ctx, state.UserID); err != nil {
-		m.writeCategoryLog("error", banLogCategory, formatBanFailedLog(state, err))
+		m.emitEvent(buildBanFailedEvent(state, err))
 		m.emitRiskEvent(RiskEvent{
 			RuleType:    riskRuleConcurrentIP,
 			Action:      riskActionDisable,
@@ -671,7 +681,16 @@ func (m *Monitor) disableUser(state SessionState, count, threshold int) {
 		})
 		return
 	}
-	m.writeCategoryLog("error", banLogCategory, formatConcurrentBanSuccessLog(state, sessions, time.Now()))
+	banMsg := formatConcurrentBanSuccessLog(state, sessions, time.Now())
+	m.emitEvent(hexlog.New("error", banLogCategory, "ban.block").
+		Narrative("%s", banMsg).
+		Group("风控",
+			hexlog.F("用户", state.UserName),
+			hexlog.Mono("IP", formatIPWithType(state.IP, state.IPType)),
+			hexlog.F("设备", playbackDeviceLabel(state)),
+			hexlog.F("位置", strings.ReplaceAll(state.Location, " | ", " / ")),
+		).
+		Data("banned", true))
 	m.emitRiskEvent(RiskEvent{
 		RuleType:    riskRuleConcurrentIP,
 		Action:      riskActionDisable,
@@ -842,67 +861,145 @@ func (m *Monitor) writeLogLocked(level, message string) {
 	}
 }
 
-func formatPlaybackStartLog(state SessionState) string {
-	return structuredLog("播放 (开始)",
-		logField("资源", state.Media),
-		logField("Emby用户", state.UserName),
-		logField("进度", playbackProgressLabel(state)),
-		logField("115账号", state.Driver),
-		logField("设备", playbackDeviceLabel(state)),
-		logField("IP", formatIPWithType(state.IP, state.IPType)),
-		logField("位置", state.Location),
-		logField("来源", playbackLogSource(state)),
-	)
+type logFuncSink struct {
+	fn LogFunc
 }
 
-func formatPlaybackEndLog(state SessionState, duration time.Duration) string {
-	return structuredLog("播放 (停止)",
-		logField("资源", state.Media),
-		logField("来源", playbackLogSource(state)),
-		logField("Emby用户", state.UserName),
-		logField("115账号", state.Driver),
-		logField("进度", playbackProgressLabel(state)),
-		logField("时长", duration.String()),
-	)
+func (s logFuncSink) LogSystem(level, category, message string, metadata ...any) {
+	if s.fn != nil {
+		s.fn(level, category, message, metadata...)
+	}
 }
 
-func formatBanTriggeredLog(state SessionState, count int) string {
-	return structuredLog("封禁 (触发)",
-		logField("来源", playbackLogSource(state)),
-		logField("用户", state.UserName),
-		logField("会话", fmt.Sprintf("%d", count)),
-		logField("IP", formatIPWithType(state.IP, state.IPType)),
-		logField("驱动", state.Driver),
-		logField("设备", playbackDeviceLabel(state)),
-		logField("位置", state.Location),
-	)
+func (m *Monitor) emitEvent(ev *hexlog.Event) {
+	if ev == nil {
+		return
+	}
+	if m.logSystem != nil {
+		ev.Emit(logFuncSink{fn: m.logSystem})
+	}
+	if m.logger != nil {
+		m.logger.Info(ev.Message())
+	}
 }
 
-func formatRiskAuditLog(state SessionState, count, threshold int) string {
-	return structuredLog("风控 (审计)",
-		logField("规则", "多 IP 并发"),
-		logField("来源", playbackLogSource(state)),
-		logField("用户", state.UserName),
-		logField("会话", fmt.Sprintf("%d/%d", count, threshold)),
-		logField("IP", formatIPWithType(state.IP, state.IPType)),
-		logField("设备", playbackDeviceLabel(state)),
-		logField("位置", state.Location),
-	)
+func buildPlaybackStartEvent(state SessionState) *hexlog.Event {
+	user := firstNonEmpty(state.UserName, state.UserID, "未知用户")
+	media := firstNonEmpty(state.Media, "未知媒体")
+	progress := playbackProgressLabel(state)
+	detailParts := make([]string, 0, 2)
+	if progress != "" {
+		detailParts = append(detailParts, "进度 "+progress)
+	}
+	if strings.TrimSpace(state.Driver) != "" {
+		detailParts = append(detailParts, "经 "+strings.TrimSpace(state.Driver))
+	}
+	suffix := ""
+	if len(detailParts) > 0 {
+		suffix = "（" + strings.Join(detailParts, "，") + "）"
+	}
+	ev := hexlog.New("info", playbackLogCategory, "playback.start").
+		Narrative("%s 开始播放《%s》%s", user, media, suffix).
+		Metric("进度", progress).
+		Group("播放",
+			hexlog.F("媒体", media),
+			hexlog.F("进度", progress),
+			hexlog.Mono("来源", playbackLogSource(state)),
+		).
+		Group("会话",
+			hexlog.F("Emby 用户", user),
+			hexlog.F("115 账号", state.Driver),
+			hexlog.F("设备", playbackDeviceLabel(state)),
+		).
+		Group("网络",
+			hexlog.Mono("IP", formatIPWithType(state.IP, state.IPType)),
+			hexlog.F("归属地", strings.ReplaceAll(state.Location, " | ", " / ")),
+		)
+	return ev
 }
 
-func formatStopTriggeredLog(state SessionState, count, threshold int) string {
-	return structuredLog("风控 (停止播放)",
-		logField("规则", "多 IP 并发"),
-		logField("来源", playbackLogSource(state)),
-		logField("用户", state.UserName),
-		logField("会话", fmt.Sprintf("%d/%d", count, threshold)),
-		logField("Session", state.SessionID),
-		logField("IP", formatIPWithType(state.IP, state.IPType)),
-		logField("设备", playbackDeviceLabel(state)),
-	)
+func buildPlaybackEndEvent(state SessionState, duration time.Duration) *hexlog.Event {
+	user := firstNonEmpty(state.UserName, state.UserID, "未知用户")
+	media := firstNonEmpty(state.Media, "未知媒体")
+	progress := playbackProgressLabel(state)
+	durText := hexlog.FormatDuration(duration)
+	if durText == "" {
+		durText = duration.String()
+	}
+	detailParts := make([]string, 0, 2)
+	if durText != "" {
+		detailParts = append(detailParts, "观看 "+durText)
+	}
+	if progress != "" {
+		detailParts = append(detailParts, "停留在 "+progress)
+	}
+	suffix := ""
+	if len(detailParts) > 0 {
+		suffix = "（" + strings.Join(detailParts, "，") + "）"
+	}
+	return hexlog.New("info", playbackLogCategory, "playback.end").
+		Narrative("%s 结束播放《%s》%s", user, media, suffix).
+		DurationText(durText).
+		Metric("进度", progress).
+		Group("播放",
+			hexlog.F("媒体", media),
+			hexlog.F("进度", progress),
+			hexlog.Mono("来源", playbackLogSource(state)),
+		).
+		Group("会话",
+			hexlog.F("Emby 用户", user),
+			hexlog.F("115 账号", state.Driver),
+			hexlog.F("设备", playbackDeviceLabel(state)),
+		)
 }
 
-func formatStopFailedLog(state SessionState, err error, result emby.StopSessionResult) string {
+func buildBanTriggeredEvent(level string, state SessionState, count int) *hexlog.Event {
+	user := firstNonEmpty(state.UserName, state.UserID, "未知用户")
+	return hexlog.New(level, banLogCategory, "ban.triggered").
+		Narrative("用户「%s」触发多 IP 并发封禁规则（同时活跃 %d 个会话，IP %s）", user, count, formatIPWithType(state.IP, state.IPType)).
+		Metric("并发会话", fmt.Sprintf("%d 个", count), "bad").
+		Group("风控",
+			hexlog.F("用户", user),
+			hexlog.F("设备", playbackDeviceLabel(state)),
+			hexlog.Mono("IP", formatIPWithType(state.IP, state.IPType)),
+			hexlog.F("归属地", strings.ReplaceAll(state.Location, " | ", " / ")),
+			hexlog.F("115 账号", state.Driver),
+			hexlog.Mono("来源", playbackLogSource(state)),
+		)
+}
+
+func buildRiskAuditEvent(state SessionState, count, threshold int) *hexlog.Event {
+	user := firstNonEmpty(state.UserName, state.UserID, "未知用户")
+	return hexlog.New("warn", banLogCategory, "risk.audit").
+		Narrative("风控审计命中：用户「%s」多 IP 并发会话达到 %d/%d（已仅记录未拦截）", user, count, threshold).
+		Metric("会话", fmt.Sprintf("%d/%d", count, threshold), "warn").
+		Group("风控",
+			hexlog.F("规则", "多 IP 并发"),
+			hexlog.F("用户", user),
+			hexlog.F("设备", playbackDeviceLabel(state)),
+			hexlog.Mono("IP", formatIPWithType(state.IP, state.IPType)),
+			hexlog.F("归属地", strings.ReplaceAll(state.Location, " | ", " / ")),
+			hexlog.Mono("来源", playbackLogSource(state)),
+		)
+}
+
+func buildStopTriggeredEvent(state SessionState, count, threshold int) *hexlog.Event {
+	user := firstNonEmpty(state.UserName, state.UserID, "未知用户")
+	return hexlog.New("warn", banLogCategory, "risk.stop_triggered").
+		Narrative("用户「%s」多 IP 并发会话达到 %d/%d，正在强制停止当前播放会话", user, count, threshold).
+		Metric("会话", fmt.Sprintf("%d/%d", count, threshold), "warn").
+		Group("风控",
+			hexlog.F("规则", "多 IP 并发"),
+			hexlog.F("用户", user),
+			hexlog.Mono("Session", state.SessionID),
+			hexlog.Mono("IP", formatIPWithType(state.IP, state.IPType)),
+			hexlog.F("设备", playbackDeviceLabel(state)),
+			hexlog.Mono("来源", playbackLogSource(state)),
+		)
+}
+
+func buildStopFailedEvent(state SessionState, err error, result emby.StopSessionResult) *hexlog.Event {
+	user := firstNonEmpty(state.UserName, state.UserID, "未知用户")
 	errText := "未确认停止"
 	if err != nil {
 		errText = err.Error()
@@ -910,59 +1007,92 @@ func formatStopFailedLog(state SessionState, err error, result emby.StopSessionR
 	if len(result.Attempts) > 0 {
 		errText = errText + "；尝试=" + formatStopAttempts(result.Attempts)
 	}
-	return structuredLog("风控 (停止失败)",
-		logField("来源", playbackLogSource(state)),
-		logField("用户", state.UserName),
-		logField("Session", state.SessionID),
-		logField("错误", errText),
-	)
+	return hexlog.New("error", banLogCategory, "risk.stop_failed").
+		Narrative("强制停止用户「%s」的播放会话失败", user).
+		Group("风控",
+			hexlog.F("用户", user),
+			hexlog.Mono("Session", state.SessionID),
+			hexlog.Mono("来源", playbackLogSource(state)),
+		).
+		Group("诊断", hexlog.Mono("详情", errText))
+}
+
+func buildStopSuccessEvent(state SessionState) *hexlog.Event {
+	user := firstNonEmpty(state.UserName, state.UserID, "未知用户")
+	return hexlog.New("warn", banLogCategory, "risk.stop_ok").
+		Narrative("已成功终止用户「%s」的异常播放会话", user).
+		Group("风控",
+			hexlog.F("用户", user),
+			hexlog.Mono("Session", state.SessionID),
+			hexlog.Mono("来源", playbackLogSource(state)),
+		)
+}
+
+func buildBanFailedEvent(state SessionState, err error) *hexlog.Event {
+	user := firstNonEmpty(state.UserName, state.UserID, "未知用户")
+	return hexlog.New("error", banLogCategory, "ban.failed").
+		Narrative("封禁 Emby 用户「%s」失败", user).
+		Group("风控", hexlog.F("用户", user), hexlog.Mono("来源", playbackLogSource(state))).
+		Error(err)
+}
+
+func buildBanSuccessEvent(state SessionState) *hexlog.Event {
+	user := firstNonEmpty(state.UserName, state.UserID, "未知用户")
+	return hexlog.New("error", banLogCategory, "ban.block").
+		Narrative("已禁用 Emby 用户「%s」（IP %s）", user, formatIPWithType(state.IP, state.IPType)).
+		Group("风控",
+			hexlog.F("用户", user),
+			hexlog.Mono("IP", formatIPWithType(state.IP, state.IPType)),
+			hexlog.F("115 账号", state.Driver),
+			hexlog.Mono("来源", playbackLogSource(state)),
+		).
+		Data("banned", true)
+}
+
+func formatPlaybackStartLog(state SessionState) string {
+	return buildPlaybackStartEvent(state).Message()
+}
+
+func formatPlaybackEndLog(state SessionState, duration time.Duration) string {
+	return buildPlaybackEndEvent(state, duration).Message()
+}
+
+func formatBanTriggeredLog(state SessionState, count int) string {
+	return buildBanTriggeredEvent("warn", state, count).Message()
+}
+
+func formatRiskAuditLog(state SessionState, count, threshold int) string {
+	return buildRiskAuditEvent(state, count, threshold).Message()
+}
+
+func formatStopTriggeredLog(state SessionState, count, threshold int) string {
+	return buildStopTriggeredEvent(state, count, threshold).Message()
+}
+
+func formatStopFailedLog(state SessionState, err error, result emby.StopSessionResult) string {
+	return buildStopFailedEvent(state, err, result).Message()
 }
 
 func formatStopSuccessLog(state SessionState) string {
-	return structuredLog("风控 (停止成功)",
-		logField("来源", playbackLogSource(state)),
-		logField("用户", state.UserName),
-		logField("Session", state.SessionID),
-	)
+	return buildStopSuccessEvent(state).Message()
 }
 
 func formatConcurrentStreamLog(state SessionState, count, limit int) string {
-	return structuredLog("风控 (同播超限)",
-		logField("来源", playbackLogSource(state)),
-		logField("用户", state.UserName),
-		logField("会话", fmt.Sprintf("%d/%d", count, limit)),
-		logField("Session", state.SessionID),
-		logField("设备", playbackDeviceLabel(state)),
-		logField("IP", formatIPWithType(state.IP, state.IPType)),
-	)
+	return fmt.Sprintf("用户「%s」同时播放数超限（%d/%d，设备 %s，IP %s）",
+		firstNonEmpty(state.UserName, state.UserID, "未知用户"), count, limit, playbackDeviceLabel(state), formatIPWithType(state.IP, state.IPType))
 }
 
 func formatClientControlLog(state SessionState, ruleName string) string {
-	return structuredLog("风控 (客户端命中)",
-		logField("规则", ruleName),
-		logField("来源", playbackLogSource(state)),
-		logField("用户", state.UserName),
-		logField("Session", state.SessionID),
-		logField("设备", playbackDeviceLabel(state)),
-		logField("IP", formatIPWithType(state.IP, state.IPType)),
-	)
+	return fmt.Sprintf("用户「%s」命中客户端风控规则「%s」（设备 %s，IP %s）",
+		firstNonEmpty(state.UserName, state.UserID, "未知用户"), ruleName, playbackDeviceLabel(state), formatIPWithType(state.IP, state.IPType))
 }
 
 func formatBanFailedLog(state SessionState, err error) string {
-	return structuredLog("封禁 (失败)",
-		logField("来源", playbackLogSource(state)),
-		logField("用户", state.UserName),
-		logField("错误", fmt.Sprint(err)),
-	)
+	return buildBanFailedEvent(state, err).Message()
 }
 
 func formatBanSuccessLog(state SessionState) string {
-	return structuredLog("封禁 (成功)",
-		logField("来源", playbackLogSource(state)),
-		logField("用户", state.UserName),
-		logField("IP", formatIPWithType(state.IP, state.IPType)),
-		logField("驱动", state.Driver),
-	)
+	return buildBanSuccessEvent(state).Message()
 }
 
 func formatConcurrentBanSuccessLog(state SessionState, sessions []SessionState, now time.Time) string {

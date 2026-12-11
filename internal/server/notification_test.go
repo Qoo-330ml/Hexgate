@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/notification"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
 )
@@ -501,5 +502,66 @@ func TestLevelEmoji(t *testing.T) {
 		if got := levelEmoji(tt.level); got != tt.want {
 			t.Fatalf("levelEmoji(%q) = %q, want %q", tt.level, got, tt.want)
 		}
+	}
+}
+
+func TestHexlogStructuredNotificationCompatibility(t *testing.T) {
+	// 1) Silent actions must stay suppressed even with natural Chinese narratives.
+	cfgSaved := hexlog.New("success", "system", "config.saved").
+		Narrative("系统配置已保存并热生效").
+		Payload()
+	if shouldNotifySystemLogWithMetadata("success", "system", "系统配置已保存并热生效", cfgSaved) {
+		t.Fatal("config.saved should not trigger notification")
+	}
+	shadowZero := hexlog.New("success", "emby", "emby.shadow_sync").
+		Narrative("Emby 影子库增量同步完成（定时）：扫描 5000 集，新增入库 0 集，清理过期 0 集").
+		Data("total", 5000).Data("saved", 0).Data("stale", 0).
+		Payload()
+	if shouldNotifySystemLogWithMetadata("success", "emby", "Emby 影子库增量同步完成", shadowZero) {
+		t.Fatal("unchanged emby.shadow_sync should not trigger notification")
+	}
+
+	// 2) Organizer complete formats rich notification from hexlog payload.
+	orgPayload := hexlog.New("success", "organizer", "organizer.complete").
+		Narrative("整理任务「每日整理」完成：共处理 3 项，重命名 3 项、归档移动 3 项，跳过 0、失败 0，耗时 1.2s").
+		DurationText("1.2s").
+		Data("task_name", "每日整理").
+		Data("dry_run", false).
+		Data("source", "video/未整理").
+		Data("movie_dest", "video/电影").
+		Data("tv_dest", "video/剧集").
+		Data("processed", 3).
+		Data("renamed", 3).
+		Data("moved", 3).
+		Data("unprocessed", 0).
+		Data("skipped", 0).
+		Data("failed", 0).
+		Payload()
+	orgMsg := formatSystemLogNotificationWithMetadata("success", "organizer", "整理任务「每日整理」完成", orgPayload)
+	if orgMsg.Title != "✅ 识别整理完成 · 每日整理" {
+		t.Fatalf("unexpected organizer notification title: %q", orgMsg.Title)
+	}
+	if !strings.Contains(orgMsg.Content, "video/未整理") || !strings.Contains(orgMsg.Content, "移动 3") {
+		t.Fatalf("unexpected organizer notification content:\n%s", orgMsg.Content)
+	}
+
+	// 3) STRM complete includes written tree from hexlog payload.
+	strmPayload := hexlog.New("success", "strm", "strm.complete").
+		Narrative("STRM 增量任务「每日更新」完成").
+		DurationText("850ms").
+		WithWritten([]strm.WrittenStrm{
+			{StrmRelPath: "日番/无职转生 (2021)/Season 3/无职转生 - S03E01.strm", SourcePath: "video/每日更新/tv/日番/无职转生 (2021)/Season 3/无职转生 - S03E01.mkv"},
+		}, "tv").
+		Data("task_name", "每日更新").
+		Data("source", "video/每日更新").
+		Data("output", "/strm/每日更新").
+		Data("media", 1).Data("created", 1).Data("overwritten", 0).Data("skipped", 0).Data("failed", 0).
+		Payload()
+	strmMsg := formatSystemLogNotificationWithMetadata("success", "strm", "STRM 增量任务「每日更新」完成", strmPayload)
+	if strmMsg.Title != "✅ 媒体链接完成 · 每日更新" {
+		t.Fatalf("unexpected strm notification title: %q", strmMsg.Title)
+	}
+	if !strings.Contains(strmMsg.Content, "无职转生") {
+		t.Fatalf("expected written tree in strm notification content:\n%s", strmMsg.Content)
 	}
 }

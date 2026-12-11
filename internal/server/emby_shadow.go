@@ -12,6 +12,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/emby"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/gin-gonic/gin"
 )
 
@@ -216,13 +217,25 @@ func triggerEmbyShadowSync(c *gin.Context) {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
 	}
-	store.LogSystem("success", "emby", fmt.Sprintf("Emby 影子库手动全量同步完成：读取 %d 集，入库 %d 集，清理 %d 集", result.Total, result.Saved, result.Stale))
+	hexlog.New("success", "emby", "emby.shadow_sync").
+		Narrative("Emby 影子库手动全量同步完成：扫描 %d 集，新增入库 %d 集，清理过期 %d 集", result.Total, result.Saved, result.Stale).
+		Metric("扫描", fmt.Sprintf("%d 集", result.Total)).
+		Metric("新增", fmt.Sprintf("%d 集", result.Saved), "good").
+		Metric("清理", fmt.Sprintf("%d 集", result.Stale)).
+		Group("同步", hexlog.F("模式", "全量"), hexlog.F("触发", "手动")).
+		Data("total", result.Total).
+		Data("saved", result.Saved).
+		Data("stale", result.Stale).
+		Emit(store)
 	c.JSON(200, gin.H{"result": result})
 }
 
 func runEmbyShadowSync(reason string, full bool) {
 	if !embyShadowMu.TryLock() {
-		store.LogSystem("info", "emby", fmt.Sprintf("跳过 Emby 影子库同步 | 触发=%s | 原因=已有同步任务正在运行", firstNonEmpty(reason, "未知")))
+		hexlog.New("info", "emby", "emby.shadow_sync_skipped").
+			Narrative("已跳过本次 Emby 影子库同步（触发：%s），当前已有同步任务正在运行", firstNonEmpty(reason, "未知")).
+			Group("同步", hexlog.F("触发", firstNonEmpty(reason, "未知"))).
+			Emit(store)
 		return
 	}
 	defer embyShadowMu.Unlock()
@@ -234,14 +247,27 @@ func runEmbyShadowSync(reason string, full bool) {
 		if full {
 			mode = "全量"
 		}
-		store.LogSystem("warn", "emby", fmt.Sprintf("Emby 影子库同步失败 | 模式=%s | 触发=%s | 错误=%v", mode, firstNonEmpty(reason, "未知"), err))
+		hexlog.New("warn", "emby", "emby.shadow_sync_failed").
+			Narrative("Emby 影子库%s同步失败（触发：%s）", mode, firstNonEmpty(reason, "未知")).
+			Group("同步", hexlog.F("模式", mode), hexlog.F("触发", firstNonEmpty(reason, "未知"))).
+			Error(err).
+			Emit(store)
 		return
 	}
 	mode := "增量"
 	if result.Full {
 		mode = "全量"
 	}
-	store.LogSystem("success", "emby", fmt.Sprintf("Emby 影子库%s同步完成 (%s)：读取 %d 集，入库 %d 集，清理 %d 集", mode, reason, result.Total, result.Saved, result.Stale))
+	hexlog.New("success", "emby", "emby.shadow_sync").
+		Narrative("Emby 影子库%s同步完成（%s）：扫描 %d 集，新增入库 %d 集，清理过期 %d 集", mode, firstNonEmpty(reason, "自动"), result.Total, result.Saved, result.Stale).
+		Metric("扫描", fmt.Sprintf("%d 集", result.Total)).
+		Metric("新增", fmt.Sprintf("%d 集", result.Saved), "good").
+		Metric("清理", fmt.Sprintf("%d 集", result.Stale)).
+		Group("同步", hexlog.F("模式", mode), hexlog.F("触发", firstNonEmpty(reason, "自动"))).
+		Data("total", result.Total).
+		Data("saved", result.Saved).
+		Data("stale", result.Stale).
+		Emit(store)
 }
 
 func embyEpisodeTMDBID(item emby.EpisodeLibraryItem, client *emby.Client, seriesTMDB map[string]int, ctx context.Context) int {

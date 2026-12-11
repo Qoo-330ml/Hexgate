@@ -8,6 +8,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/gin-gonic/gin"
 )
@@ -45,7 +46,10 @@ func runOrganizerTask(c *gin.Context) {
 		return
 	}
 	task := cfg.Organizer.Tasks[index]
-	store.LogSystem("info", "organizer", fmt.Sprintf("手动启动识别整理任务 | 任务=%s | 来源=%s", formatLogTaskLabel(index, task.Name), firstNonEmpty(task.SourcePath, "-")))
+	hexlog.New("info", "organizer", "organizer.manual_trigger").
+		Narrative("已手动触发识别整理任务「%s」，来源目录 %s", firstNonEmpty(task.Name, fmt.Sprintf("#%d", index)), firstNonEmpty(task.SourcePath, "-")).
+		Group("任务", hexlog.F("任务", formatLogTaskLabel(index, task.Name)), hexlog.Mono("来源", task.SourcePath), hexlog.F("触发方式", "管理面板")).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("识别整理任务 #%d 已启动", index)})
 }
 
@@ -76,7 +80,11 @@ func searchOrganizerTMDB(c *gin.Context) {
 	}
 	tmdb := organizer.NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
 	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
-		store.LogSystem("warn", "organizer", fmt.Sprintf("TMDB 代理配置无效，已忽略 | 代理=%s | 错误=%v", cfg.System.Proxy, err))
+		hexlog.New("warn", "organizer", "organizer.proxy_invalid").
+			Narrative("TMDB 搜索代理配置无效，已跳过代理直接请求").
+			Group("代理", hexlog.Mono("配置值", cfg.System.Proxy)).
+			Error(err).
+			Emit(store)
 	}
 	results, err := tmdb.SearchOptions(c.Request.Context(), mediaType, query, year)
 	if err != nil {
@@ -106,7 +114,14 @@ func reorganizeOrganizerRecord(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	store.LogSystem("success", "organizer", fmt.Sprintf("手动重新整理完成 | 记录=#%d | 原文件=%s | 新路径=%s", record.ID, record.OriginalName, record.CurrentPath))
+	hexlog.New("success", "organizer", "organizer.manual_reorganize").
+		Narrative("已手动重新整理记录 #%d：「%s」已归档至 %s", record.ID, record.OriginalName, hexlog.PathLeaf(record.CurrentPath)).
+		FlowLabeled("手动重整", firstNonEmpty(record.OriginalPath, record.OriginalName), record.CurrentPath).
+		Group("记录",
+			hexlog.Mono("记录 ID", fmt.Sprintf("#%d", record.ID)),
+			hexlog.F("媒体", fmt.Sprintf("%s · TMDB #%d", hexlog.MediaTypeLabel(record.MediaType), record.TMDBID)),
+		).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "重新整理完成", "record": record})
 }
 
@@ -115,18 +130,27 @@ func cancelOrganizerTask(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "没有识别整理任务正在运行"})
 		return
 	}
-	store.LogSystem("info", "organizer", "识别整理任务已请求停止")
+	hexlog.New("info", "organizer", "organizer.cancel_requested").
+		Narrative("已发送停止信号，正在等待当前识别整理任务安全退出").
+		Group("操作", hexlog.F("来源", "管理面板")).
+		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "停止请求已发送"})
 }
 
 func runOrganizerAutoStrm(taskIndex int, result organizer.RunResult) {
 	cfg, err := gcfg.Load(configPath)
 	if err != nil {
-		store.LogSystem("error", "strm", fmt.Sprintf("整理完成后加载 STRM 配置失败 | 整理任务=#%d | 错误=%v", taskIndex, err))
+		hexlog.New("error", "strm", "strm.auto_config_failed").
+			Narrative("整理任务 #%d 完成后无法加载 STRM 配置，自动生成已中止", taskIndex).
+			Group("归属", hexlog.Mono("整理任务", fmt.Sprintf("#%d", taskIndex))).
+			Error(err).
+			Emit(store)
 		return
 	}
 	if taskIndex < 0 || taskIndex >= len(cfg.Organizer.Tasks) {
-		store.LogSystem("warn", "strm", fmt.Sprintf("整理完成后跳过 STRM | 原因=无效的整理任务索引 #%d", taskIndex))
+		hexlog.New("warn", "strm", "strm.auto_skipped").
+			Narrative("整理完成后跳过自动 STRM（整理任务索引 #%d 无效）", taskIndex).
+			Emit(store)
 		return
 	}
 	task := cfg.Organizer.Tasks[taskIndex]
@@ -135,11 +159,17 @@ func runOrganizerAutoStrm(taskIndex int, result organizer.RunResult) {
 		return
 	}
 	if task.DryRun {
-		store.LogSystem("info", "strm", fmt.Sprintf("整理完成后跳过自动 STRM | 整理任务=%s | 原因=当前为演练模式", taskLabel))
+		hexlog.New("info", "strm", "strm.auto_skipped").
+			Narrative("整理任务 %s 当前处于演练模式，已跳过自动 STRM 生成", taskLabel).
+			Group("归属", hexlog.F("整理任务", taskLabel), hexlog.F("原因", "演练模式")).
+			Emit(store)
 		return
 	}
 	if task.StrmTaskIndex < 0 || task.StrmTaskIndex >= len(cfg.Strm.Tasks) {
-		store.LogSystem("warn", "strm", fmt.Sprintf("整理完成后跳过自动 STRM | 整理任务=%s | 原因=未绑定有效的 STRM 任务", taskLabel))
+		hexlog.New("warn", "strm", "strm.auto_skipped").
+			Narrative("整理任务 %s 未绑定有效的 STRM 任务，已跳过自动生成", taskLabel).
+			Group("归属", hexlog.F("整理任务", taskLabel), hexlog.F("原因", "未绑定有效 STRM 任务")).
+			Emit(store)
 		return
 	}
 	strmTask := cfg.Strm.Tasks[task.StrmTaskIndex]
@@ -149,10 +179,17 @@ func runOrganizerAutoStrm(taskIndex int, result organizer.RunResult) {
 		entryCount = len(result.StrmPaths)
 	}
 	if entryCount == 0 {
-		store.LogSystem("info", "strm", fmt.Sprintf("整理完成后跳过增量 STRM | 整理任务=%s | 原因=本次没有新整理成功的文件", taskLabel))
+		hexlog.New("info", "strm", "strm.auto_skipped").
+			Narrative("整理任务 %s 本次无新归档文件，已跳过增量 STRM 生成", taskLabel).
+			Group("归属", hexlog.F("整理任务", taskLabel), hexlog.F("STRM 任务", strmLabel)).
+			Emit(store)
 		return
 	}
-	store.LogSystem("info", "strm", fmt.Sprintf("整理完成后自动启动增量 STRM | 整理任务=%s | STRM任务=%s | 本次文件=%d", taskLabel, strmLabel, entryCount))
+	hexlog.New("info", "strm", "strm.auto_start").
+		Narrative("整理任务 %s 完成，已自动联动增量 STRM「%s」（待处理 %d 个新文件）", taskLabel, firstNonEmpty(strmTask.Name, strmLabel), entryCount).
+		Metric("新增文件", fmt.Sprintf("%d 个", entryCount)).
+		Group("联动", hexlog.F("整理任务", taskLabel), hexlog.F("STRM 任务", strmLabel)).
+		Emit(store)
 	var strmErr error
 	if len(result.StrmEntries) > 0 {
 		strmErr = runStrmTaskForEntriesBlocking(context.Background(), task.StrmTaskIndex, result.StrmEntries)
@@ -160,6 +197,10 @@ func runOrganizerAutoStrm(taskIndex int, result organizer.RunResult) {
 		strmErr = runStrmTaskForPathsBlocking(context.Background(), task.StrmTaskIndex, result.StrmPaths)
 	}
 	if strmErr != nil {
-		store.LogSystem("error", "strm", fmt.Sprintf("整理完成后自动 STRM 生成失败 | 整理任务=%s | STRM任务=%s | 错误=%v", taskLabel, strmLabel, strmErr))
+		hexlog.New("error", "strm", "strm.auto_failed").
+			Narrative("整理完成后自动触发的 STRM 任务 %s 执行失败", strmLabel).
+			Group("联动", hexlog.F("整理任务", taskLabel), hexlog.F("STRM 任务", strmLabel)).
+			Error(strmErr).
+			Emit(store)
 	}
 }
