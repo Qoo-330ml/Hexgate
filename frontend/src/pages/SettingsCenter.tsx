@@ -71,10 +71,10 @@ const CATEGORIES: SettingsCategory[] = [
   {
     id: "extensions",
     label: "资源源与下载器",
-    subtitle: "网盘/PT 资源源插件与 qBittorrent / Transmission 下载器",
+    subtitle: "网盘 / PT / 动漫 BT 资源源插件与 qBittorrent / Transmission 下载器",
     icon: Puzzle,
     color: "#5856d6",
-    keywords: "source plugin downloader pansou tg pt torznab qbittorrent transmission 插件 下载器 订阅源 硬链",
+    keywords: "source plugin downloader pansou tg pt anime mikan nyaa dmhy 动漫 qbittorrent transmission 插件 下载器 订阅源 硬链",
   },
   {
     id: "pipeline",

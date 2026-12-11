@@ -96,6 +96,22 @@ func TestToPluginRPCConfigWithSystemProxyInheritance(t *testing.T) {
 		}
 	})
 
+	t.Run("Anime public BT source inherits system proxy when BaseURL is empty or public", func(t *testing.T) {
+		inst := gcfg.PluginInstance{
+			ID:       "anime-mikan",
+			Type:     "anime",
+			Category: "source",
+			Extra:    map[string]any{"site": "mikan"},
+		}
+		rpcCfg := toPluginRPCConfigWithSystem(inst, sysProxy)
+		if got := extraStringValue(rpcCfg.Extra, "proxy_url"); got != sysProxy {
+			t.Fatalf("expected anime source to inherit system proxy, got %q", got)
+		}
+		if got := extraStringValue(rpcCfg.Extra, "_proxy_source"); got != "system" {
+			t.Fatalf("expected _proxy_source=system, got %q", got)
+		}
+	})
+
 	t.Run("Storage driver does not inherit system proxy", func(t *testing.T) {
 		inst := gcfg.PluginInstance{
 			ID:       "115-main",

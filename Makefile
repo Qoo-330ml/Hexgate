@@ -20,8 +20,7 @@ OPENLIST_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-openlist
 P115_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-115
 PANSOU_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-pansou
 TG_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-tg
-HTTP_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-http
-TORZNAB_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-torznab
+ANIME_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-anime
 PT_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-pt
 QB_DOWNLOADER_BIN := $(DOWNLOADER_DIR)/hexgate-downloader-qbittorrent
 TR_DOWNLOADER_BIN := $(DOWNLOADER_DIR)/hexgate-downloader-transmission
@@ -96,22 +95,17 @@ $(TG_SOURCE_BIN): $(GO_SOURCES) sources/tg/go.mod pkg/vfsplugin/go.mod | check-g
 	@mkdir -p $(SOURCE_DIR)
 	GOWORK=off $(GO) build -C sources/tg -ldflags="$(SERVER_LDFLAGS)" -o $(TG_SOURCE_BIN) .
 
-$(HTTP_SOURCE_BIN): $(GO_SOURCES) sources/http/go.mod pkg/vfsplugin/go.mod | check-go
-	@echo "=== 编译通用 HTTP/JSON 模板源插件 ==="
+$(ANIME_SOURCE_BIN): $(GO_SOURCES) sources/anime/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译动漫 / 公开 BT 源插件 ==="
 	@mkdir -p $(SOURCE_DIR)
-	GOWORK=off $(GO) build -C sources/http -ldflags="$(SERVER_LDFLAGS)" -o $(HTTP_SOURCE_BIN) .
-
-$(TORZNAB_SOURCE_BIN): $(GO_SOURCES) sources/torznab/go.mod pkg/vfsplugin/go.mod | check-go
-	@echo "=== 编译 Torznab / RSS 种子源插件 ==="
-	@mkdir -p $(SOURCE_DIR)
-	GOWORK=off $(GO) build -C sources/torznab -ldflags="$(SERVER_LDFLAGS)" -o $(TORZNAB_SOURCE_BIN) .
+	GOWORK=off $(GO) build -C sources/anime -ldflags="$(SERVER_LDFLAGS)" -o $(ANIME_SOURCE_BIN) .
 
 $(PT_SOURCE_BIN): $(GO_SOURCES) sources/pt/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译声明式 PT 站点引擎插件 ==="
 	@mkdir -p $(SOURCE_DIR)
 	GOWORK=off $(GO) build -C sources/pt -ldflags="$(SERVER_LDFLAGS)" -o $(PT_SOURCE_BIN) .
 
-build-sources: $(PANSOU_SOURCE_BIN) $(TG_SOURCE_BIN) $(HTTP_SOURCE_BIN) $(TORZNAB_SOURCE_BIN) $(PT_SOURCE_BIN)
+build-sources: $(PANSOU_SOURCE_BIN) $(TG_SOURCE_BIN) $(ANIME_SOURCE_BIN) $(PT_SOURCE_BIN)
 
 $(QB_DOWNLOADER_BIN): $(GO_SOURCES) downloaders/qbittorrent/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译 qBittorrent 下载器插件 ==="
@@ -150,8 +144,7 @@ test-all: | check-go
 	GOWORK=off $(GO) test -C drivers/115 -count=1 ./...
 	GOWORK=off $(GO) test -C sources/pansou -count=1 ./...
 	GOWORK=off $(GO) test -C sources/tg -count=1 ./...
-	GOWORK=off $(GO) test -C sources/http -count=1 ./...
-	GOWORK=off $(GO) test -C sources/torznab -count=1 ./...
+	GOWORK=off $(GO) test -C sources/anime -count=1 ./...
 	GOWORK=off $(GO) test -C sources/pt -count=1 ./...
 	GOWORK=off $(GO) test -C downloaders/qbittorrent -count=1 ./...
 	GOWORK=off $(GO) test -C downloaders/transmission -count=1 ./...
@@ -172,7 +165,7 @@ package-release: build-core build-drivers build-sources build-downloaders
 	for drv in webdav openlist 115; do \
 		tar -czf "$$out/hexgate-driver-$$drv-$$os-$$arch.tar.gz" -C "$(DRIVER_DIR)" "hexgate-driver-$$drv"; \
 	done; \
-	for src in pansou tg http torznab pt; do \
+	for src in pansou tg anime pt; do \
 		tar -czf "$$out/hexgate-source-$$src-$$os-$$arch.tar.gz" -C "$(SOURCE_DIR)" "hexgate-source-$$src"; \
 	done; \
 	for dl in qbittorrent transmission; do \

@@ -3,7 +3,7 @@ package vfsplugin
 import "context"
 
 // SourceItem is the unified candidate object emitted by source plugins (cloud shares,
-// Telegram channels, HTTP templates, Torznab/RSS, PT sites, or HexPool).
+// Telegram channels, anime/public BT RSS sites, PT sites, or HexPool).
 type SourceItem struct {
 	ExternalID     string   `json:"external_id"`
 	SourceKind     string   `json:"source_kind"`        // "hexpool" | "cloud_share" | "torrent" | "magnet"

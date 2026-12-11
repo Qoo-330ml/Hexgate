@@ -399,3 +399,60 @@ func TestPTRSSDetailHydrationAndUpsertPreservation(t *testing.T) {
 			saved.DownloadFactor, saved.HitAndRun, saved.Seeders)
 	}
 }
+
+func TestAnimePublicBTSourceNotBlockedByPTRSSOnlyMode(t *testing.T) {
+	meta := &fakeMetaProvider{
+		details: map[int]*organizer.TMDBSubscriptionDetails{
+			890004: {
+				TMDBID:        890004,
+				Kind:          "tv",
+				Title:         "葬送的芙莉莲",
+				OriginalTitle: "Sousou no Frieren",
+				ReleaseDate:   "2024-01-01",
+				Year:          2024,
+				IMDbID:        "tt8900004",
+				Seasons: []organizer.TMDBSubscriptionSeason{
+					{SeasonNumber: 1, EpisodeCount: 1, AirDate: "2024-01-01"},
+				},
+			},
+		},
+	}
+	svc, _ := newTestService(t, meta)
+	cfg := &gcfg.Config{
+		Organizer: gcfg.OrganizerConfig{TMDBAPIKey: "demo"},
+		Subscription: gcfg.SubscriptionConfig{
+			Enabled:             true,
+			PTSearchMode:        "rss_only",
+			DefaultDownloaderID: "qb-main",
+		},
+	}
+	svc.cfgGetter = func() *gcfg.Config { return cfg }
+
+	spy := &spyPTSourceCatalog{
+		sources: []SourceInstanceDescriptor{{
+			ID:           "anime-mikan",
+			Name:         "蜜柑计划",
+			PluginType:   "anime",
+			Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch, vfsplugin.CapSourceFeed, vfsplugin.CapSourceTorrent, vfsplugin.CapSourcePayload},
+		}},
+	}
+	svc.SetSourceCatalog(spy)
+
+	sub, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind:          "tv",
+		TMDBID:        890004,
+		SelectionMode: "smart",
+	})
+	if err != nil {
+		t.Fatalf("CreateSubscription: %v", err)
+	}
+	if _, err := svc.SearchAndDispatchSubscription(context.Background(), sub.ID, false); err != nil {
+		t.Fatalf("SearchAndDispatchSubscription: %v", err)
+	}
+	if len(spy.searchCalls) == 0 {
+		t.Fatalf("expected anime public BT source to be queried even when pt_search_mode=rss_only")
+	}
+	if spy.searchCalls[0].Query == "" {
+		t.Fatalf("expected title keyword query for anime source, got %+v", spy.searchCalls[0])
+	}
+}

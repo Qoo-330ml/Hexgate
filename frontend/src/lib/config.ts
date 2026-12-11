@@ -368,8 +368,7 @@ export function normalizePluginType(raw?: string): string {
 const NON_STORAGE_PLUGIN_TYPES = new Set([
   "pansou",
   "tg",
-  "http",
-  "torznab",
+  "anime",
   "pt",
   "qbittorrent",
   "transmission",

@@ -24,7 +24,7 @@ type SourceInstanceDescriptor struct {
 	Capabilities []vfsplugin.Capability
 }
 
-// SourceCatalog abstracts access to external UDS source plugins (PanSou, TG, HTTP, Torznab, PT).
+// SourceCatalog abstracts access to external UDS source plugins (PanSou, TG, Anime/Public BT, PT).
 type SourceCatalog interface {
 	ListActiveSources() []SourceInstanceDescriptor
 	SearchSource(ctx context.Context, instanceID string, req vfsplugin.SourceSearchRequest) (*vfsplugin.SourceItemsResponse, error)

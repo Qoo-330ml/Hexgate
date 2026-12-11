@@ -52,7 +52,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
         (cd "drivers/${drv}" && GOWORK=off go mod download && \
          CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o "/out/drivers/hexgate-driver-${drv}" .); \
     done && \
-    for src in pansou tg http torznab pt; do \
+    for src in pansou tg anime pt; do \
         (cd "sources/${src}" && GOWORK=off go mod download && \
          CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o "/out/sources/hexgate-source-${src}" .); \
     done && \

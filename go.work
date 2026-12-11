@@ -8,9 +8,8 @@ use (
 	./drivers/openlist
 	./drivers/webdav
 	./pkg/vfsplugin
-	./sources/http
+	./sources/anime
 	./sources/pansou
 	./sources/pt
 	./sources/tg
-	./sources/torznab
 )

@@ -68,7 +68,7 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
       { id: "set-general", label: "设置 · 通用与网络（IP / 域名 / 代理 / API Key）", group: "设置中心", icon: Globe, keywords: "ip host domain proxy webhook api key 网络 代理 域名", run: go("/settings/general") },
       { id: "set-emby", label: "设置 · Emby 与播放风控（302 / 预热 / 多 IP / 客户端）", group: "设置中心", icon: Film, keywords: "emby 302 预热 删除 风控 ip 并发 客户端 白名单 monitor", run: go("/settings/emby") },
       { id: "set-storage", label: "设置 · 存储池与 115（Cookie / 开放平台 / WebDAV / OpenList）", group: "设置中心", icon: Cloud, keywords: "115 cookie 扫码 openlist webdav storage 存储池 qps 签到 同播", run: go("/settings/storage") },
-      { id: "set-extensions", label: "设置 · 资源源与下载器（PT / 网盘源 / qB / TR）", group: "设置中心", icon: Puzzle, keywords: "source plugin downloader pansou tg pt torznab qbittorrent transmission 插件 下载器 规则组", run: go("/settings/extensions") },
+      { id: "set-extensions", label: "设置 · 资源源与下载器（PT / 网盘 / 动漫 BT / qB / TR）", group: "设置中心", icon: Puzzle, keywords: "source plugin downloader pansou tg pt anime mikan nyaa dmhy 动漫 qbittorrent transmission 插件 下载器 规则组", run: go("/settings/extensions") },
       { id: "set-pipeline", label: "设置 · 媒体管线规则（TMDB / STRM / 整理 / 上传 / 根目录）", group: "设置中心", icon: Zap, keywords: "tmdb fanart strm 扩展名 延迟 organizer 分享转存 upload local_roots 根目录", run: go("/settings/pipeline") },
       { id: "set-hexpool", label: "设置 · HexPool 协作节点", group: "设置中心", icon: Network, keywords: "hexpool hub 节点 共享 目录 配额", run: go("/settings/hexpool") },
       { id: "set-notify", label: "设置 · 通知通道（SMTP / Bark / 企微 / Webhook）", group: "设置中心", icon: Bell, keywords: "notify notification bark smtp email serverchan wechat webhook 通知 邮件 推送", run: go("/settings/notify") },

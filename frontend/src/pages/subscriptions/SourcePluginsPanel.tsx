@@ -119,6 +119,19 @@ function getPTExtraString(inst: PluginInstance, key: string): string {
   return typeof val === "string" ? val.trim() : ""
 }
 
+function animeSiteLabel(site: string): string {
+  switch (site.toLowerCase()) {
+    case "mikan":
+      return "蜜柑计划"
+    case "nyaa":
+      return "Nyaa"
+    case "dmhy":
+      return "动漫花园"
+    default:
+      return site
+  }
+}
+
 export default function SourcePluginsPanel({ onChanged }: Props) {
   const { toast } = useToast()
   const [plugins, setPlugins] = useState<PluginDescriptor[]>([])
@@ -738,9 +751,9 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
         <CardHeader className="pb-3">
           <div className="flex items-center justify-between gap-2">
             <div>
-              <CardTitle className="text-sm font-semibold">可用外置资源源插件（网盘 / PT / RSS）</CardTitle>
+              <CardTitle className="text-sm font-semibold">可用外置资源源插件（网盘 / PT / 动漫 BT）</CardTitle>
               <CardDescription className="text-xs">
-                独立 Go UDS 进程隔离 · 宿主级漏桶抖动限流（零突发防风控）· 支持网盘分享与声明式 PT 站点
+                独立 Go UDS 进程隔离 · 宿主级漏桶抖动限流（零突发防风控）· 支持网盘分享、声明式 PT 与动漫公开 BT 站
               </CardDescription>
             </div>
             <Button variant="ghost" size="sm" onClick={() => void loadSources()} disabled={loading}>
@@ -799,12 +812,14 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
             <EmptyState
               icon={<Wrench className="h-5 w-5" />}
               title="尚未配置资源源实例"
-              description="点击上方 PanSou / TG 公开频道 / 通用 HTTP 模板的「新增实例」即可接入网盘分享资源。"
+              description="点击上方 PanSou / TG 频道 / PT 引擎 / 动漫公开 BT 源的「新增实例」即可接入订阅资源。"
             />
           ) : (
             <div className="space-y-2.5">
               {instances.map(inst => {
                 const isPT = inst.type === "pt"
+                const isAnime = inst.type === "anime"
+                const animeSite = isAnime ? (getPTExtraString(inst, "site") || "mikan") : ""
                 const ptDriver = getPTExtraString(inst, "driver") || (getPTExtraString(inst, "site_id") === "mteam" ? "mteam_api" : "nexusphp")
                 const customRSS = getPTExtraString(inst, "rss_url")
                 const autoRSS = getPTExtraString(inst, "auto_rss_url")
@@ -817,6 +832,7 @@ export default function SourcePluginsPanel({ onChanged }: Props) {
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="truncate font-semibold text-foreground">{inst.name}</span>
                       <Badge variant="outline">{inst.type}</Badge>
+                      {isAnime && animeSite && <Badge variant="blue">{animeSiteLabel(animeSite)}</Badge>}
                       <Badge variant={inst.enabled ? "success" : "default"}>{inst.enabled ? "已启用" : "已停用"}</Badge>
                       {isPT && customRSS && <Badge variant="success">自定义 RSS</Badge>}
                       {isPT && !customRSS && (autoRSS || hasPasskey) && <Badge variant="success">自动 RSS 已就绪</Badge>}

@@ -2362,8 +2362,12 @@ func firstNonEmpty(vals ...string) string {
 }
 
 func isPTSourceDescriptor(src SourceInstanceDescriptor) bool {
-	if strings.EqualFold(strings.TrimSpace(src.PluginType), "pt") {
+	pt := strings.ToLower(strings.TrimSpace(src.PluginType))
+	if pt == "pt" {
 		return true
+	}
+	if pt == "anime" {
+		return false
 	}
 	for _, c := range src.Capabilities {
 		if c == vfsplugin.CapSourceTorrent {

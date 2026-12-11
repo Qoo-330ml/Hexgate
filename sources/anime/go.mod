@@ -1,4 +1,4 @@
-module github.com/Qoo-330ml/Hexgate/sources/http
+module github.com/Qoo-330ml/Hexgate/sources/anime
 
 go 1.26.0
 

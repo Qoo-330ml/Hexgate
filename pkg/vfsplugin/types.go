@@ -16,7 +16,7 @@ const (
 	PluginMagicValue = "hexgate.vfs.v1"
 )
 
-// Kind identifies a plugin type (for example "webdav", "openlist", "115", "pansou", "tg", "http").
+// Kind identifies a plugin type (for example "webdav", "openlist", "115", "pansou", "tg", "anime", "pt").
 type Kind string
 
 const (
