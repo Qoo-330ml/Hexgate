@@ -278,20 +278,26 @@ export default function AccountAndAboutPanel() {
             </Badge>
           </div>
 
-          <div className="max-h-80 divide-y divide-border overflow-y-auto">
-            {visibleVersionHistory.map((item, index) => (
-              <div key={item.version} className="grid grid-cols-1 gap-2 px-4 py-3.5 sm:grid-cols-[136px_minmax(0,1fr)]">
-                <div className="flex items-center gap-2 sm:flex-col sm:items-start sm:gap-1">
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-xs font-semibold text-foreground">v{item.version}</span>
-                    {index === 0 && <Badge variant="success">当前</Badge>}
+          {visibleVersionHistory.length > 0 ? (
+            <div className="max-h-80 divide-y divide-border overflow-y-auto">
+              {visibleVersionHistory.map((item, index) => (
+                <div key={item.version} className="grid grid-cols-1 gap-2 px-4 py-3.5 sm:grid-cols-[136px_minmax(0,1fr)]">
+                  <div className="flex items-center gap-2 sm:flex-col sm:items-start sm:gap-1">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs font-semibold text-foreground">v{item.version}</span>
+                      {index === 0 && <Badge variant="success">当前</Badge>}
+                    </div>
+                    <span className="font-mono text-[11px] text-muted-foreground">{item.date}</span>
                   </div>
-                  <span className="font-mono text-[11px] text-muted-foreground">{item.date}</span>
+                  <p className="text-[13px] leading-relaxed text-muted-foreground">{item.log}</p>
                 </div>
-                <p className="text-[13px] leading-relaxed text-muted-foreground">{item.log}</p>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          ) : (
+            <div className="px-4 py-3.5 text-xs text-muted-foreground">
+              暂无更新日志
+            </div>
+          )}
         </div>
       </section>
     </div>

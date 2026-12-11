@@ -9,7 +9,7 @@ import (
 )
 
 var (
-	AppVersion = "0.0.69"
+	AppVersion = "0.0.1"
 	BuildTime  = "unknown"
 	CommitHash = "unknown"
 )
