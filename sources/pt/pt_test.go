@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -682,5 +683,283 @@ func TestAutoConfirmAnnouncementGenericHTMLForm(t *testing.T) {
 	}
 	if !resp.OK || resp.Data["passkey"] != fakePasskey || resp.Data["announcement_confirmed"] != true {
 		t.Fatalf("unexpected generic form response: %+v", resp)
+	}
+}
+
+func TestAutoConfirmAnnouncementHHanClubFetchURLSearchParams(t *testing.T) {
+	var confirmCalls int
+	var gotType, gotNotifyID string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/read.php":
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			_ = r.ParseForm()
+			gotType = r.FormValue("type")
+			gotNotifyID = r.FormValue("notify_id")
+			if gotType == "read_notify" && gotNotifyID == "119" {
+				confirmCalls++
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+				return
+			}
+			http.Error(w, "bad params", http.StatusBadRequest)
+		case "/torrents.php":
+			popup := ""
+			if confirmCalls == 0 {
+				popup = `<script>
+let interval = 10;
+window.onload = () => {
+  let lay_index = layer.confirm(` + "`" + `<div style="display:flex"><a href="javascript: klappe_news('a119')">2026.08.15 - <b>四周年站庆活动公告</b></a></div>` + "`" + `, { skin: 'layui-custom-notify' });
+  document.querySelector('.layui-custom-notify .layui-layer-btn').innerHTML = ` + "`" + `<input type="checkbox" id="confirm_notify_select"><label for="confirm_notify_select">我已完整阅读并同意</label><button id="notify_confirm" onclick="submitConfirm(lay_index)">10 S</button>` + "`" + `;
+};
+function submitConfirm(index) {
+  if (!jQuery('#confirm_notify_select').is(":checked")) return;
+  var s = new URLSearchParams();
+  s.append("type","read_notify");
+  s.append("notify_id", 119);
+  fetch('read.php', {
+    method: "post",
+    body: s
+  }).then(res => {
+    layer.close(index);
+  });
+}
+</script>`
+			}
+			_, _ = w.Write([]byte(`<html><body>
+<table class="torrents">
+<tr>
+  <td class="rowfollow"><a href="details.php?id=8881"><b>Test.Show.S01E01.1080p</b></a></td>
+  <td class="rowfollow"><a href="download.php?id=8881">DL</a></td>
+  <td class="rowfollow">2.5 GB</td>
+  <td class="rowfollow">20</td>
+  <td class="rowfollow">1</td>
+</tr>
+</table>` + popup + `</body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	plug := &ptPlugin{}
+	rawInst, err := plug.BuildInstance(context.Background(), vfsplugin.InstanceConfig{
+		ID:      "pt-hhanclub-test",
+		Name:    "HHanClub",
+		Type:    "pt",
+		BaseURL: srv.URL,
+		Token:   "c_secure_uid=1; c_secure_pass=abc",
+		Extra: map[string]any{
+			"site_id": "hhanclub",
+			"driver":  "nexusphp",
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildInstance failed: %v", err)
+	}
+	inst := rawInst.(*ptInstance)
+	defer inst.Close()
+
+	searchResp, err := inst.SearchSources(context.Background(), vfsplugin.SourceSearchRequest{Query: "Test.Show"})
+	if err != nil {
+		t.Fatalf("SearchSources with HHanClub popup failed: %v", err)
+	}
+	if confirmCalls != 1 {
+		t.Fatalf("expected 1 confirmation POST to /read.php, got %d (type=%q notify_id=%q)", confirmCalls, gotType, gotNotifyID)
+	}
+	if len(searchResp.Items) != 1 || searchResp.Items[0].ExternalID != "8881" {
+		t.Fatalf("unexpected items after HHanClub confirm: %+v", searchResp.Items)
+	}
+}
+
+func TestAutoConfirmAnnouncementFetchJSONBody(t *testing.T) {
+	fakePasskey := "fedcba9876543210fedcba9876543210"
+	var confirmed bool
+	var gotContentType string
+	var gotBody string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/confirm-news" && r.Method == http.MethodPost {
+			gotContentType = r.Header.Get("Content-Type")
+			raw, _ := io.ReadAll(r.Body)
+			gotBody = string(raw)
+			if strings.Contains(gotBody, `"confirm_announcement"`) && strings.Contains(gotBody, `42`) {
+				confirmed = true
+				_, _ = w.Write([]byte(`{"ok":true}`))
+				return
+			}
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		if !confirmed && r.URL.Path == "/usercp.php" {
+			http.Redirect(w, r, "/index.php?returnto=usercp.php", http.StatusFound)
+			return
+		}
+		switch r.URL.Path {
+		case "/index.php":
+			_, _ = w.Write([]byte(`<html><body><div>请阅读完公告后点击确认</div><script>
+function ack() {
+  fetch('/api/confirm-news', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'confirm_announcement', id: 42 })
+  }).then(() => location.reload());
+}
+</script></body></html>`))
+		case "/usercp.php":
+			_, _ = w.Write([]byte(`<html><body><table><tr><td>Passkey</td><td>` + fakePasskey + `</td></tr></table></body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	plug := &ptPlugin{}
+	resp, err := plug.ExecutePluginAction(context.Background(), "discover_rss", map[string]any{
+		"site_id":  "custom_fetch_json",
+		"driver":   "nexusphp",
+		"base_url": srv.URL,
+		"token":    "c_secure_uid=1",
+	})
+	if err != nil {
+		t.Fatalf("discover_rss with fetch JSON failed: %v", err)
+	}
+	if !resp.OK || resp.Data["passkey"] != fakePasskey || resp.Data["announcement_confirmed"] != true {
+		t.Fatalf("unexpected fetch JSON response: %+v", resp)
+	}
+	if !strings.Contains(strings.ToLower(gotContentType), "application/json") {
+		t.Fatalf("expected application/json Content-Type, got %q (body=%s)", gotContentType, gotBody)
+	}
+}
+
+func TestAutoConfirmAnnouncementJQueryAjax(t *testing.T) {
+	fakePasskey := "00112233445566778899aabbccddeeff"
+	var confirmed bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ajax.php" && r.Method == http.MethodPost {
+			_ = r.ParseForm()
+			if r.FormValue("do") == "confirm_news" && r.FormValue("id") == "7" {
+				confirmed = true
+				_, _ = w.Write([]byte(`ok`))
+				return
+			}
+			http.Error(w, "bad ajax", http.StatusBadRequest)
+			return
+		}
+		if !confirmed && r.URL.Path == "/usercp.php" {
+			http.Redirect(w, r, "/index.php?returnto=usercp.php", http.StatusFound)
+			return
+		}
+		switch r.URL.Path {
+		case "/index.php":
+			_, _ = w.Write([]byte(`<html><body><div>我已知悉以上公告内容</div><script>
+$('#btn').on('click', function() {
+  $.ajax({
+    url: 'ajax.php',
+    type: 'POST',
+    data: { do: 'confirm_news', id: 7 },
+    success: function(res) {
+      if (res === 'ok') { location.reload(); }
+    }
+  });
+});
+</script></body></html>`))
+		case "/usercp.php":
+			_, _ = w.Write([]byte(`<html><body><table><tr><td>Passkey</td><td>` + fakePasskey + `</td></tr></table></body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	plug := &ptPlugin{}
+	resp, err := plug.ExecutePluginAction(context.Background(), "discover_rss", map[string]any{
+		"site_id":  "custom_jquery_ajax",
+		"driver":   "nexusphp",
+		"base_url": srv.URL,
+		"token":    "c_secure_uid=1",
+	})
+	if err != nil {
+		t.Fatalf("discover_rss with $.ajax failed: %v", err)
+	}
+	if !resp.OK || resp.Data["passkey"] != fakePasskey || resp.Data["announcement_confirmed"] != true {
+		t.Fatalf("unexpected $.ajax response: %+v", resp)
+	}
+}
+
+func TestAutoConfirmAnnouncementGETLink(t *testing.T) {
+	fakePasskey := "11223344556677889900aabbccddeeff"
+	var confirmed bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/index.php" && r.URL.Query().Get("action") == "confirm_news" && r.URL.Query().Get("id") == "9" {
+			confirmed = true
+			http.Redirect(w, r, "/index.php", http.StatusFound)
+			return
+		}
+		if !confirmed && r.URL.Path == "/usercp.php" {
+			http.Redirect(w, r, "/index.php?returnto=usercp.php", http.StatusFound)
+			return
+		}
+		switch r.URL.Path {
+		case "/index.php":
+			_, _ = w.Write([]byte(`<html><body>
+<p>站点公告：请阅读后点击确认。</p>
+<a href="https://wiki.example.com/rules">站点规则</a>
+<a href="index.php?action=confirm_news&amp;id=9">我已知悉以上公告内容</a>
+</body></html>`))
+		case "/usercp.php":
+			_, _ = w.Write([]byte(`<html><body><table><tr><td>Passkey</td><td>` + fakePasskey + `</td></tr></table></body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	plug := &ptPlugin{}
+	resp, err := plug.ExecutePluginAction(context.Background(), "discover_rss", map[string]any{
+		"site_id":  "custom_get_link",
+		"driver":   "nexusphp",
+		"base_url": srv.URL,
+		"token":    "c_secure_uid=1",
+	})
+	if err != nil {
+		t.Fatalf("discover_rss with GET link failed: %v", err)
+	}
+	if !resp.OK || resp.Data["passkey"] != fakePasskey || resp.Data["announcement_confirmed"] != true {
+		t.Fatalf("unexpected GET link response: %+v", resp)
+	}
+}
+
+func TestAnnouncementParsersIgnoreUnrelatedScriptsAndLinks(t *testing.T) {
+	// Login page with confirm_resend.php and HDFans post-reward/post-like scripts must not match.
+	hdfansLikeHTML := `<html><body>
+<a href="confirm_resend.php">重发确认邮件</a>
+<a href="news.php?action=edit&id=1">编辑公告</a>
+<script>
+jQuery.post("plugin/post-like", { post_id: 10 }, function() {});
+$.ajax({ url: "plugin/post-reward", type: "POST", data: { post_id: 10 } });
+fetch("plugin/sticky-promotion", { method: "POST", body: "torrent_id=1" });
+</script>
+</body></html>`
+
+	if isMandatoryAnnouncementPage(nil, hdfansLikeHTML) {
+		t.Fatalf("unrelated page should not be classified as mandatory announcement page")
+	}
+	if req := detectAJAXAnnouncementConfirm("https://hdfans.org/index.php", hdfansLikeHTML); req != nil {
+		t.Fatalf("$.post parser should ignore unrelated plugin/post-like: %+v", req)
+	}
+	if req := detectJQueryAjaxAnnouncementConfirm("https://hdfans.org/index.php", hdfansLikeHTML); req != nil {
+		t.Fatalf("$.ajax parser should ignore unrelated plugin/post-reward: %+v", req)
+	}
+	if req := detectFetchAnnouncementConfirm("https://hdfans.org/index.php", hdfansLikeHTML); req != nil {
+		t.Fatalf("fetch parser should ignore unrelated plugin/sticky-promotion: %+v", req)
+	}
+	if req := detectLinkAnnouncementConfirm("https://hdfans.org/index.php", hdfansLikeHTML); req != nil {
+		t.Fatalf("link parser should ignore confirm_resend.php and edit links: %+v", req)
 	}
 }
