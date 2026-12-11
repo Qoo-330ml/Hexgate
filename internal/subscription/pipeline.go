@@ -2436,6 +2436,7 @@ func (s *Service) listCandidatesForMedia(media *database.MediaItem, seasons []da
 		Now:      s.now(),
 	}, limit)
 }
+
 // filterCandidatesForSubscription restricts candidates to sources bound in sub.SourceIDsJSON
 // when explicit source bindings are configured (while keeping HexPool rapid-transfer candidates,
 // which are governed separately by delivery_order).

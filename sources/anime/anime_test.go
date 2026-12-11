@@ -306,4 +306,3 @@ func TestCustomRSSDefaultBaseURLAndTorrentPayload(t *testing.T) {
 		t.Fatalf("unexpected magnet redirect payload: %+v", redirPayload)
 	}
 }
-
