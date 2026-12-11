@@ -87,3 +87,4 @@ data/            配置、数据库、日志（运行时生成）
 
 - 配置文件位于 `data/config.yaml`，由管理面板维护；默认值见 `data/config.example.yaml`。
 - 数据库为 `data/hexgate.db`（SQLite），启动时自动迁移。
+- **115 低请求 / 批量接口参考**：[docs/115-api-reference.md](docs/115-api-reference.md)（涉及 115 网盘请求开发时优先从此文档选取接口，并遵循请求数最小化原则）。
