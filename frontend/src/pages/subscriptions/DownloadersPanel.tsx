@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useState } from "react"
+import { type ReactNode, useCallback, useEffect, useState } from "react"
 import {
   Activity,
   CheckCircle2,
-  Download,
   FolderSearch,
   HardDrive,
   Pencil,
@@ -34,7 +33,9 @@ import type {
 } from "./types"
 
 type Props = {
+  tabBar?: ReactNode
   onChanged?: () => void
+  onCountChange?: (count: number) => void
 }
 
 type FormState = {
@@ -83,7 +84,7 @@ function defaultFormForPlugin(desc: PluginDescriptor): FormState {
   }
 }
 
-export default function DownloadersPanel({ onChanged }: Props) {
+export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: Props) {
   const { toast } = useToast()
   const notify = useCallback(
     (variant: "success" | "error" | "info", text: string) => {
@@ -98,6 +99,11 @@ export default function DownloadersPanel({ onChanged }: Props) {
   const [landingChecks, setLandingChecks] = useState<LandingCheckResult[]>([])
   const [loading, setLoading] = useState(true)
   const [polling, setPolling] = useState(false)
+  const [addPickerOpen, setAddPickerOpen] = useState(false)
+
+  useEffect(() => {
+    onCountChange?.(instances.length)
+  }, [instances.length, onCountChange])
 
   const [editOpen, setEditOpen] = useState(false)
   const [editingIsNew, setEditingIsNew] = useState(true)
@@ -376,103 +382,140 @@ export default function DownloadersPanel({ onChanged }: Props) {
     )
   }
 
+  const handleAddDownloaderClick = () => {
+    if (plugins.length === 1) {
+      openCreate(plugins[0])
+      return
+    }
+    setAddPickerOpen(true)
+  }
+
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="text-sm font-semibold">PT 下载器插件与硬链暂存</h2>
-          <p className="text-xs text-muted-foreground">
-            qBittorrent / Transmission 仅作 L4 兜底与高规洗版缓冲，完成后通过硬链暂存上传至云盘并生成 Cloud STRM（不动做种文件）
-          </p>
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="min-w-0">
+          {tabBar || (
+            <div>
+              <h2 className="text-sm font-semibold">下载器与硬链暂存</h2>
+              <p className="text-xs text-muted-foreground">
+                qBittorrent / Transmission 仅作兜底与洗版缓冲，完成后通过硬链暂存上传至云盘并生成 Cloud STRM
+              </p>
+            </div>
+          )}
         </div>
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={handlePollPT} disabled={polling}>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" className="h-8 text-xs" onClick={handlePollPT} disabled={polling}>
             <Activity className={`mr-1.5 h-3.5 w-3.5 ${polling ? "animate-pulse" : ""}`} />
-            {polling ? "巡检中..." : "立即轮询 PT 队列"}
+            {polling ? "巡检中..." : "立即轮询队列"}
           </Button>
-          <Button variant="outline" size="sm" onClick={() => void loadAll()} disabled={loading}>
-            <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            刷新
+          <Button variant="ghost" size="icon-sm" className="h-8 w-8" onClick={() => void loadAll()} disabled={loading} title="刷新">
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+          </Button>
+          <Button size="sm" className="h-8 text-xs" onClick={handleAddDownloaderClick} disabled={plugins.length === 0}>
+            <Plus className="mr-1 h-3.5 w-3.5" />
+            添加下载器
           </Button>
         </div>
-      </div>
-
-      {/* Available Downloader Plugins */}
-      <div className="grid gap-3 md:grid-cols-2">
-        {plugins.map(desc => (
-          <Card key={desc.id}>
-            <CardHeader className="pb-2">
-              <div className="flex items-center justify-between gap-2">
-                <CardTitle className="text-sm flex items-center gap-1.5">
-                  <Download className="h-4 w-4 text-primary" />
-                  {desc.manifest.display_name || desc.id}
-                </CardTitle>
-                <Badge variant={desc.running ? "success" : "outline"} className="text-[10px]">
-                  {desc.running ? `v${desc.manifest.version}` : "待启动"}
-                </Badge>
-              </div>
-              <CardDescription className="text-[11px]">
-                支持整季包暂停挑集、已有整包扩选、并行 trial 换源与限速查询
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <Button size="sm" className="w-full h-8 text-xs" onClick={() => openCreate(desc)}>
-                <Plus className="mr-1 h-3.5 w-3.5" />
-                新增 {desc.id} 实例
-              </Button>
-            </CardContent>
-          </Card>
-        ))}
       </div>
 
       {/* Configured Downloader Instances */}
-      <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="text-sm">已配置下载器实例（{instances.length}）</CardTitle>
+      <Card className="overflow-hidden">
+        <CardHeader className="border-b border-border pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle className="text-sm font-semibold">已配置下载器（{instances.length}）</CardTitle>
+              <CardDescription className="text-xs">
+                PT 与动漫公开 BT 命中后自动投递，下载完成通过同盘硬链暂存上传至云盘（不动做种文件）
+              </CardDescription>
+            </div>
+          </div>
         </CardHeader>
-        <CardContent>
+        <CardContent className="p-0">
           {instances.length === 0 ? (
-            <EmptyState title="尚未配置下载器实例" description="点击上方新增 qBittorrent 或 Transmission 实例即可启用 L4 PT 闭环" />
+            <div className="p-5">
+              {plugins.length === 0 ? (
+                <EmptyState title="未检测到下载器插件" description="请先运行 make build-downloaders 构建 qBittorrent / Transmission 下载器插件" />
+              ) : (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {plugins.map(desc => (
+                    <button
+                      key={desc.id}
+                      type="button"
+                      onClick={() => openCreate(desc)}
+                      className="flex items-start gap-3 rounded-xl border border-border bg-card p-3.5 text-left transition-colors hover:border-primary/50 hover:bg-muted/30 cursor-pointer"
+                    >
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/12 text-xs font-bold text-emerald-600 dark:text-emerald-400">
+                        {desc.id === "qbittorrent" ? "qB" : desc.id === "transmission" ? "TR" : "DL"}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-semibold text-foreground">{desc.manifest.display_name || desc.id}</span>
+                          <Badge variant={desc.running ? "success" : "outline"} className="px-1.5 py-0 text-[10px]">
+                            {desc.running ? `v${desc.manifest.version}` : "待启动"}
+                          </Badge>
+                        </div>
+                        <p className="mt-1 text-[11px] text-muted-foreground">
+                          支持整季包暂停挑集、已有整包扩选、并行换源与限速查询
+                        </p>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           ) : (
-            <div className="space-y-2">
+            <div className="divide-y divide-border">
               {instances.map(inst => {
                 const st = statuses[inst.id]
+                const isQB = inst.type === "qbittorrent"
                 return (
-                  <div key={inst.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border p-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="truncate text-sm font-medium">{inst.name}</span>
-                        <Badge variant="outline" className="text-[10px]">{inst.type}</Badge>
-                        {st?.ok ? (
-                          <Badge className="bg-emerald-500/15 text-emerald-600 border-emerald-500/30 text-[10px]">
-                            {st.version || "在线"} · 余 {formatBytes(st.free_space_bytes)}
-                          </Badge>
-                        ) : (
-                          <Badge variant={inst.enabled ? "warning" : "default"} className="text-[10px]">
-                            {inst.enabled ? "未连通/检查中" : "已停用"}
-                          </Badge>
-                        )}
+                  <div key={inst.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs transition-colors hover:bg-muted/25">
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                      <div
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-xs font-bold ${
+                          isQB
+                            ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                            : "bg-amber-500/12 text-amber-600 dark:text-amber-400"
+                        }`}
+                      >
+                        {isQB ? "qB" : "TR"}
                       </div>
-                      <p className="mt-0.5 text-[11px] text-muted-foreground truncate">
-                        ID: {inst.id} · {inst.base_url}
-                      </p>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate text-[13px] font-semibold text-foreground">{inst.name}</span>
+                          <Badge variant="outline" className="px-1.5 py-0 text-[10px]">{inst.type}</Badge>
+                          {st?.ok ? (
+                            <Badge variant="success" className="px-1.5 py-0 text-[10px]">
+                              {st.version || "在线"} · 余 {formatBytes(st.free_space_bytes)}
+                            </Badge>
+                          ) : (
+                            <Badge variant={inst.enabled ? "warning" : "default"} className="px-1.5 py-0 text-[10px]">
+                              {inst.enabled ? "未连通/检查中" : "已停用"}
+                            </Badge>
+                          )}
+                        </div>
+                        <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                          {inst.base_url} · ID: {inst.id}
+                        </p>
+                      </div>
                     </div>
                     <div className="flex items-center gap-1.5">
                       <Button
                         size="sm"
-                        variant="outline"
-                        className="h-7 px-2 text-xs"
+                        variant="ghost"
+                        className="h-7 px-2.5 text-xs"
                         disabled={detectingInstanceID === inst.id}
                         onClick={() => void handleQuickDetectInstance(inst)}
                         title="自动匹配下载器路径在 Hexgate 内的容器对应路径"
                       >
                         <FolderSearch className={`mr-1 h-3.5 w-3.5 ${detectingInstanceID === inst.id ? "animate-pulse" : ""}`} />
-                        {detectingInstanceID === inst.id ? "匹配中..." : "自动匹配路径"}
+                        {detectingInstanceID === inst.id ? "匹配中..." : "匹配路径"}
                       </Button>
-                      <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => openEdit(inst)}>
-                        <Pencil className="h-3.5 w-3.5" />
+                      <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={() => openEdit(inst)}>
+                        <Pencil className="mr-1 h-3 w-3" />
+                        编辑
                       </Button>
-                      <Button size="sm" variant="ghost" className="h-7 px-2 text-xs text-rose-500" onClick={() => void handleDelete(inst)}>
+                      <Button size="sm" variant="ghost" className="h-7 px-1.5 text-muted-foreground hover:text-rose-500" onClick={() => void handleDelete(inst)}>
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
                     </div>
@@ -483,6 +526,54 @@ export default function DownloadersPanel({ onChanged }: Props) {
           )}
         </CardContent>
       </Card>
+
+      {/* Add Downloader Picker Dialog */}
+      <Dialog open={addPickerOpen} onOpenChange={setAddPickerOpen}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>添加下载器</DialogTitle>
+            <DialogDescription>选择下载器类型并填写连接信息</DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-3 sm:grid-cols-2">
+            {plugins.map(desc => {
+              const isQB = desc.id === "qbittorrent"
+              return (
+                <button
+                  key={desc.id}
+                  type="button"
+                  onClick={() => {
+                    setAddPickerOpen(false)
+                    openCreate(desc)
+                  }}
+                  className="flex flex-col items-start rounded-xl border border-border bg-card p-3.5 text-left transition-all hover:border-primary hover:bg-primary/5 cursor-pointer"
+                >
+                  <div
+                    className={`flex h-9 w-9 items-center justify-center rounded-xl text-xs font-bold ${
+                      isQB
+                        ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                        : "bg-amber-500/12 text-amber-600 dark:text-amber-400"
+                    }`}
+                  >
+                    {isQB ? "qB" : "TR"}
+                  </div>
+                  <div className="mt-2.5 flex items-center gap-1.5">
+                    <span className="text-xs font-semibold text-foreground">{desc.manifest.display_name || desc.id}</span>
+                    <Badge variant={desc.running ? "success" : "outline"} className="px-1.5 py-0 text-[10px]">
+                      {desc.running ? `v${desc.manifest.version}` : "待启动"}
+                    </Badge>
+                  </div>
+                  <p className="mt-1 text-[11px] text-muted-foreground">
+                    支持挑集下载、整包扩选、换源与同盘硬链
+                  </p>
+                </button>
+              )
+            })}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setAddPickerOpen(false)}>取消</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Landing Path Mapping & st_dev Hardlink Health */}
       <Card>

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useCallback, useMemo, useState } from "react"
 import { useNavigate, useParams } from "react-router-dom"
 import {
   Bell,
@@ -129,19 +129,47 @@ function EmbySettingsCombined() {
 }
 
 function ExtensionsSettingsCombined() {
-  const [extTab, setExtTab] = useState<"sources" | "downloaders">("sources")
+  const [extTab, setExtTab] = useState<"general" | "pt" | "downloaders">("general")
+  const [sourceCounts, setSourceCounts] = useState<{ general: number; pt: number } | null>(null)
+  const [downloaderCount, setDownloaderCount] = useState<number | null>(null)
+
+  const handleSourceCounts = useCallback((counts: { general: number; pt: number }) => {
+    setSourceCounts(counts)
+  }, [])
+
+  const handleDownloaderCount = useCallback((count: number) => {
+    setDownloaderCount(count)
+  }, [])
+
+  const tabBar = (
+    <SegmentedControl
+      value={extTab}
+      onChange={setExtTab}
+      options={[
+        {
+          value: "general",
+          label: sourceCounts ? `网盘与动漫源 (${sourceCounts.general})` : "网盘与动漫源",
+        },
+        {
+          value: "pt",
+          label: sourceCounts ? `PT 站点 (${sourceCounts.pt})` : "PT 站点",
+        },
+        {
+          value: "downloaders",
+          label: downloaderCount !== null ? `下载器与硬链 (${downloaderCount})` : "下载器与硬链",
+        },
+      ]}
+      className="w-fit max-w-full overflow-x-auto"
+    />
+  )
+
   return (
-    <div className="space-y-5">
-      <SegmentedControl
-        value={extTab}
-        onChange={setExtTab}
-        options={[
-          { value: "sources", label: "资源源插件（网盘 / PT）" },
-          { value: "downloaders", label: "PT 下载器与硬链" },
-        ]}
-        className="w-fit max-w-full overflow-x-auto"
-      />
-      {extTab === "sources" ? <SourcePluginsPanel /> : <DownloadersPanel />}
+    <div className="space-y-4">
+      {extTab === "downloaders" ? (
+        <DownloadersPanel tabBar={tabBar} onCountChange={handleDownloaderCount} />
+      ) : (
+        <SourcePluginsPanel view={extTab} tabBar={tabBar} onCountsChange={handleSourceCounts} />
+      )}
     </div>
   )
 }
