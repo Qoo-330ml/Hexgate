@@ -1092,7 +1092,7 @@ func (s *Service) startParallelTrialReplacement(ctx context.Context, oldAtt *dat
 		return false
 	}
 
-	candidates, err := s.store.Subscriptions.ListRecentCandidates(s.store.DB, 200)
+	candidates, err := s.listCandidatesForMedia(media, seasons, 1000)
 	if err != nil {
 		return false
 	}
@@ -1123,6 +1123,7 @@ func (s *Service) startParallelTrialReplacement(ctx context.Context, oldAtt *dat
 		_ = json.Unmarshal([]byte(sub.SmartPolicyJSON), &smartPolicy)
 	}
 
+	candidates = s.filterCandidatesForSubscription(sub, candidates)
 	// Find best alternative PT candidate that passes policy checks, is not the same fingerprint/info_hash, and not blacklisted.
 	var best *scoredCandidate
 	for _, cand := range candidates {

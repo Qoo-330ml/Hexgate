@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
@@ -19,7 +20,50 @@ import (
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
-const candidateParseVersion = 2
+const (
+	candidateParseVersion = 2
+	// defaultPassiveFeedAirLeadDays wakes sleeping subscriptions this many calendar days
+	// ahead of the next episode/movie air date to absorb timezone offsets and early leaks.
+	defaultPassiveFeedAirLeadDays = 1
+	// Bounded cross-source concurrency and per-source timeout guardrails so one slow site
+	// never blocks other sources while each individual source remains serialized by its own rate limiter.
+	defaultSourceQueryConcurrency = 5
+	defaultSourceFeedTimeout      = 45 * time.Second
+	defaultSourceSearchTimeout    = 60 * time.Second
+	defaultSourceGrabTimeout      = 45 * time.Second
+)
+
+// runSourceFanOut runs fn concurrently across different sources (bounded by maxConcurrent)
+// and returns results in exact input order without shared mutable state during concurrent I/O.
+func runSourceFanOut[T any, R any](ctx context.Context, items []T, maxConcurrent int, fn func(context.Context, T) R) []R {
+	n := len(items)
+	if n == 0 {
+		return nil
+	}
+	results := make([]R, n)
+	if n == 1 || maxConcurrent <= 1 {
+		for i, it := range items {
+			results[i] = fn(ctx, it)
+		}
+		return results
+	}
+	if maxConcurrent > n {
+		maxConcurrent = n
+	}
+	sem := make(chan struct{}, maxConcurrent)
+	var wg sync.WaitGroup
+	for i, it := range items {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(idx int, item T) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			results[idx] = fn(ctx, item)
+		}(i, it)
+	}
+	wg.Wait()
+	return results
+}
 
 var videoFileExts = map[string]struct{}{
 	".mkv": {}, ".mp4": {}, ".ts": {}, ".m2ts": {}, ".avi": {}, ".mov": {}, ".wmv": {}, ".flv": {}, ".webm": {}, ".iso": {}, ".rmvb": {},
@@ -27,10 +71,33 @@ var videoFileExts = map[string]struct{}{
 
 // IngestSummary reports the outcome of ingesting SourceItems into resource_candidates.
 type IngestSummary struct {
-	Received   int      `json:"received"`
-	Upserted   int      `json:"upserted"`
-	Dispatched int      `json:"dispatched"`
-	Warnings   []string `json:"warnings,omitempty"`
+	Received         int      `json:"received"`
+	Upserted         int      `json:"upserted"`
+	Dispatched       int      `json:"dispatched"`
+	PolledSources    int      `json:"polled_sources,omitempty"`
+	SkippedSources   int      `json:"skipped_sources,omitempty"`
+	SkippedSourceIDs []string `json:"skipped_source_ids,omitempty"`
+	Warnings         []string `json:"warnings,omitempty"`
+}
+
+// FeedPollOptions controls demand-driven filtering when polling passive source feeds.
+type FeedPollOptions struct {
+	// ForceAll bypasses demand/sleep filtering and polls every enabled feed-capable source.
+	ForceAll bool
+}
+
+// SourceFeedDemand describes whether a feed-capable source should be polled in the current cycle
+// and explains why it is active or sleeping.
+type SourceFeedDemand struct {
+	SourceID             string `json:"source_id"`
+	SourceName           string `json:"source_name"`
+	PluginType           string `json:"plugin_type"`
+	ShouldPoll           bool   `json:"should_poll"`
+	Reason               string `json:"reason"` // "active_demand" | "unreferenced" | "all_subscriptions_sleeping" | "no_active_subscriptions"
+	ReasonText           string `json:"reason_text"`
+	ReferencedSubCount   int    `json:"referenced_sub_count"`
+	ActiveDemandSubCount int    `json:"active_demand_sub_count"`
+	NextWakeDate         string `json:"next_wake_date,omitempty"`
 }
 
 // SearchDispatchReport summarizes a single subscription search & dispatch run.
@@ -112,9 +179,22 @@ func normalizeTorrentDownloadURLForFingerprint(raw string) string {
 // IngestSourceItems normalizes, parses, deduplicates, and stores candidate items,
 // optionally triggering the passive matching hook against active subscriptions.
 func (s *Service) IngestSourceItems(ctx context.Context, sourceInstanceID string, items []vfsplugin.SourceItem, triggerPassiveMatch bool) (*IngestSummary, error) {
+	summary, stored, err := s.ingestSourceItemsBatch(sourceInstanceID, items)
+	if err != nil {
+		return summary, err
+	}
+	if triggerPassiveMatch && len(stored) > 0 {
+		dispatched, warns := s.runPassiveMatchForCandidates(ctx, stored)
+		summary.Dispatched += dispatched
+		summary.Warnings = append(summary.Warnings, warns...)
+	}
+	return summary, nil
+}
+
+func (s *Service) ingestSourceItemsBatch(sourceInstanceID string, items []vfsplugin.SourceItem) (*IngestSummary, []database.ResourceCandidate, error) {
 	summary := &IngestSummary{Received: len(items)}
 	if len(items) == 0 {
-		return summary, nil
+		return summary, nil, nil
 	}
 	now := s.now()
 	stored := make([]database.ResourceCandidate, 0, len(items))
@@ -199,46 +279,364 @@ func (s *Service) IngestSourceItems(ctx context.Context, sourceInstanceID string
 		summary.Upserted++
 		stored = append(stored, *saved)
 	}
-
-	if triggerPassiveMatch && len(stored) > 0 {
-		dispatched, warns := s.runPassiveMatchForCandidates(ctx, stored)
-		summary.Dispatched += dispatched
-		summary.Warnings = append(summary.Warnings, warns...)
-	}
-	return summary, nil
+	return summary, stored, nil
 }
 
-// PollAllSourceFeeds polls passive feeds from every enabled source plugin instance.
+// PollAllSourceFeeds polls passive feeds from enabled source plugin instances that are
+// referenced by at least one subscription with active/upcoming/upgrade demand.
 func (s *Service) PollAllSourceFeeds(ctx context.Context) (*IngestSummary, error) {
+	return s.PollAllSourceFeedsWithOptions(ctx, FeedPollOptions{})
+}
+
+// PollAllSourceFeedsWithOptions polls passive feeds concurrently across sources (bounded concurrency +
+// per-source timeout), then ingests all returned items sequentially into SQLite and runs one unified
+// cross-source passive match pass so the highest-ranked release across all sites wins.
+func (s *Service) PollAllSourceFeedsWithOptions(ctx context.Context, opts FeedPollOptions) (*IngestSummary, error) {
 	if s.sources == nil {
 		return &IngestSummary{}, nil
 	}
 	activeSources := s.sources.ListActiveSources()
+	demands := s.EvaluateSourceFeedDemand()
+	demandByID := make(map[string]SourceFeedDemand, len(demands))
+	for _, d := range demands {
+		demandByID[d.SourceID] = d
+	}
+
 	total := &IngestSummary{}
+	toPoll := make([]SourceInstanceDescriptor, 0, len(activeSources))
 	for _, src := range activeSources {
 		if !hasSourceCap(src.Capabilities, vfsplugin.CapSourceFeed) {
 			continue
 		}
-		res, err := s.sources.FetchSourceFeed(ctx, src.ID, vfsplugin.SourceFeedRequest{Limit: 60})
-		if err != nil {
-			total.Warnings = append(total.Warnings, fmt.Sprintf("源 %s Feed 拉取失败: %v", src.Name, err))
+		if !opts.ForceAll {
+			if d, ok := demandByID[src.ID]; ok && !d.ShouldPoll {
+				total.SkippedSources++
+				total.SkippedSourceIDs = append(total.SkippedSourceIDs, src.ID)
+				continue
+			}
+		}
+		toPoll = append(toPoll, src)
+	}
+	total.PolledSources = len(toPoll)
+	if len(toPoll) == 0 {
+		return total, nil
+	}
+
+	type feedFetchResult struct {
+		src SourceInstanceDescriptor
+		res *vfsplugin.SourceItemsResponse
+		err error
+	}
+	fetched := runSourceFanOut(ctx, toPoll, defaultSourceQueryConcurrency, func(pCtx context.Context, src SourceInstanceDescriptor) feedFetchResult {
+		callCtx, cancel := context.WithTimeout(pCtx, defaultSourceFeedTimeout)
+		defer cancel()
+		res, err := s.sources.FetchSourceFeed(callCtx, src.ID, vfsplugin.SourceFeedRequest{Limit: 60})
+		return feedFetchResult{src: src, res: res, err: err}
+	})
+
+	allStored := make([]database.ResourceCandidate, 0, 64)
+	for _, f := range fetched {
+		if f.err != nil {
+			total.Warnings = append(total.Warnings, fmt.Sprintf("源 %s Feed 拉取失败: %v", f.src.Name, f.err))
 			continue
 		}
-		if res == nil || len(res.Items) == 0 {
+		if f.res == nil || len(f.res.Items) == 0 {
 			continue
 		}
-		total.Warnings = append(total.Warnings, res.Warnings...)
-		sub, err := s.IngestSourceItems(ctx, src.ID, res.Items, true)
+		total.Warnings = append(total.Warnings, f.res.Warnings...)
+		sub, stored, err := s.ingestSourceItemsBatch(f.src.ID, f.res.Items)
 		if err != nil {
-			total.Warnings = append(total.Warnings, fmt.Sprintf("源 %s 入池异常: %v", src.Name, err))
+			total.Warnings = append(total.Warnings, fmt.Sprintf("源 %s 入池异常: %v", f.src.Name, err))
 			continue
 		}
 		total.Received += sub.Received
 		total.Upserted += sub.Upserted
-		total.Dispatched += sub.Dispatched
 		total.Warnings = append(total.Warnings, sub.Warnings...)
+		allStored = append(allStored, stored...)
+	}
+
+	if len(allStored) > 0 {
+		dispatched, warns := s.runPassiveMatchForCandidates(ctx, allStored)
+		total.Dispatched += dispatched
+		total.Warnings = append(total.Warnings, warns...)
 	}
 	return total, nil
+}
+
+// EvaluateSourceFeedDemand inspects all active and upgrade-enabled subscriptions to determine
+// which feed-capable sources actually need passive RSS polling right now and which can safely sleep.
+func (s *Service) EvaluateSourceFeedDemand() []SourceFeedDemand {
+	if s.sources == nil {
+		return nil
+	}
+	activeSources := s.sources.ListActiveSources()
+	feedSources := make([]SourceInstanceDescriptor, 0, len(activeSources))
+	for _, src := range activeSources {
+		if hasSourceCap(src.Capabilities, vfsplugin.CapSourceFeed) {
+			feedSources = append(feedSources, src)
+		}
+	}
+	if len(feedSources) == 0 {
+		return nil
+	}
+
+	// Fail-open when store is unavailable.
+	if s.store == nil || s.store.Subscriptions == nil {
+		out := make([]SourceFeedDemand, 0, len(feedSources))
+		for _, src := range feedSources {
+			out = append(out, SourceFeedDemand{
+				SourceID:   src.ID,
+				SourceName: src.Name,
+				PluginType: src.PluginType,
+				ShouldPoll: true,
+				Reason:     "active_demand",
+				ReasonText: "被动轮询运行中",
+			})
+		}
+		return out
+	}
+
+	// Collect all non-paused subscriptions that participate in passive matching:
+	// active subscriptions + completed subscriptions with upgrade_enabled=true.
+	activeSubs, err := s.store.Subscriptions.ListSubscriptions(s.store.DB, database.SubscriptionStatusActive)
+	if err != nil {
+		out := make([]SourceFeedDemand, 0, len(feedSources))
+		for _, src := range feedSources {
+			out = append(out, SourceFeedDemand{
+				SourceID:   src.ID,
+				SourceName: src.Name,
+				PluginType: src.PluginType,
+				ShouldPoll: true,
+				Reason:     "active_demand",
+				ReasonText: "被动轮询运行中",
+			})
+		}
+		return out
+	}
+	seenSub := make(map[uint]struct{}, len(activeSubs))
+	subs := make([]database.Subscription, 0, len(activeSubs))
+	for _, sub := range activeSubs {
+		seenSub[sub.ID] = struct{}{}
+		subs = append(subs, sub)
+	}
+	if upSubs, uErr := s.store.Subscriptions.ListUpgradeEnabledSubscriptions(s.store.DB); uErr == nil {
+		for _, sub := range upSubs {
+			if _, dup := seenSub[sub.ID]; dup {
+				continue
+			}
+			seenSub[sub.ID] = struct{}{}
+			subs = append(subs, sub)
+		}
+	}
+
+	if len(subs) == 0 {
+		out := make([]SourceFeedDemand, 0, len(feedSources))
+		for _, src := range feedSources {
+			out = append(out, SourceFeedDemand{
+				SourceID:   src.ID,
+				SourceName: src.Name,
+				PluginType: src.PluginType,
+				ShouldPoll: false,
+				Reason:     "no_active_subscriptions",
+				ReasonText: "当前无活跃或洗版订阅，已自动休眠",
+			})
+		}
+		return out
+	}
+
+	type demandAcc struct {
+		referenced   int
+		activeDemand int
+		nextWakeDate string
+	}
+	accByID := make(map[string]*demandAcc, len(feedSources))
+	for _, src := range feedSources {
+		accByID[src.ID] = &demandAcc{}
+	}
+
+	now := s.now()
+	for i := range subs {
+		sub := &subs[i]
+		referenced := s.feedSourcesForSubscription(sub, feedSources)
+		if len(referenced) == 0 {
+			continue
+		}
+		needsFeed, wakeDate := s.subscriptionNeedsPassiveFeed(sub, now)
+		for _, src := range referenced {
+			acc := accByID[src.ID]
+			acc.referenced++
+			if needsFeed {
+				acc.activeDemand++
+			} else if wakeDate != "" && (acc.nextWakeDate == "" || wakeDate < acc.nextWakeDate) {
+				acc.nextWakeDate = wakeDate
+			}
+		}
+	}
+
+	out := make([]SourceFeedDemand, 0, len(feedSources))
+	for _, src := range feedSources {
+		acc := accByID[src.ID]
+		d := SourceFeedDemand{
+			SourceID:             src.ID,
+			SourceName:           src.Name,
+			PluginType:           src.PluginType,
+			ReferencedSubCount:   acc.referenced,
+			ActiveDemandSubCount: acc.activeDemand,
+		}
+		switch {
+		case acc.activeDemand > 0:
+			d.ShouldPoll = true
+			d.Reason = "active_demand"
+			d.ReasonText = fmt.Sprintf("%d 个订阅需要被动巡检", acc.activeDemand)
+		case acc.referenced == 0:
+			d.ShouldPoll = false
+			d.Reason = "unreferenced"
+			d.ReasonText = "无订阅选用此源，已自动休眠"
+		default:
+			d.ShouldPoll = false
+			d.Reason = "all_subscriptions_sleeping"
+			d.NextWakeDate = acc.nextWakeDate
+			if acc.nextWakeDate != "" {
+				d.ReasonText = fmt.Sprintf("关联的 %d 个订阅均已追平/未到播出窗，预计 %s 唤醒", acc.referenced, acc.nextWakeDate)
+			} else {
+				d.ReasonText = fmt.Sprintf("关联的 %d 个订阅当前无待抓或洗版需求，已自动休眠", acc.referenced)
+			}
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+func (s *Service) feedSourcesForSubscription(sub *database.Subscription, feedSources []SourceInstanceDescriptor) []SourceInstanceDescriptor {
+	if sub == nil || len(feedSources) == 0 {
+		return nil
+	}
+	bound := unmarshalStringSlice(sub.SourceIDsJSON)
+	if len(bound) == 0 {
+		return feedSources
+	}
+	out := make([]SourceInstanceDescriptor, 0, len(bound))
+	for _, src := range feedSources {
+		if sliceContainsFold(bound, src.ID) || sliceContainsFold(bound, src.Name) || sliceContainsFold(bound, src.PluginType) {
+			out = append(out, src)
+		}
+	}
+	return out
+}
+
+// subscriptionNeedsPassiveFeed determines whether a non-paused subscription needs passive RSS
+// polling right now. It only sleeps when ALL of the following hold:
+//  1. No in-flight / waiting / awaiting_subtitles / failed units exist (in-flight PT tasks keep RSS
+//     warm so stalled/failed torrents can seamlessly fall back to fresh releases).
+//  2. Every remaining "wanted" unit has a valid AirDate strictly after today + defaultPassiveFeedAirLeadDays.
+//  3. Upgrade polling is either disabled or every fulfilled unit has already reached target/cutoff quality.
+//
+// When sleeping with upcoming future episodes/movies, it returns the earliest wake date (YYYY-MM-DD).
+func (s *Service) subscriptionNeedsPassiveFeed(sub *database.Subscription, now time.Time) (bool, string) {
+	if sub == nil {
+		return false, ""
+	}
+	wanted, err := s.store.Subscriptions.ListWantedBySubscription(s.store.DB, sub.ID, true)
+	if err != nil {
+		// Fail-open on DB read error.
+		return true, ""
+	}
+
+	cutoffDateStr := now.AddDate(0, 0, defaultPassiveFeedAirLeadDays).Format("2006-01-02")
+	earliestWake := ""
+	fulfilledUnits := make([]database.SubscriptionWantedItem, 0, len(wanted))
+
+	for _, w := range wanted {
+		switch w.Status {
+		case database.WantedStatusFulfilled:
+			fulfilledUnits = append(fulfilledUnits, w)
+		case database.WantedStatusGrabbed,
+			database.WantedStatusDownloading,
+			database.WantedStatusUploading,
+			database.WantedStatusOrganizing,
+			database.WantedStatusWaiting,
+			database.WantedStatusAwaitingSubtitles,
+			database.WantedStatusFailed:
+			// In-flight, smart-waiting, subtitle-waiting, or failed units always need live RSS.
+			return true, ""
+		default: // WantedStatusWanted (or any unknown open status)
+			airStr := strings.TrimSpace(w.AirDate)
+			if airStr == "" {
+				// Unknown air date (e.g. placeholder episode or undated release): stay conservative.
+				return true, ""
+			}
+			airTime, pErr := time.Parse("2006-01-02", airStr)
+			if pErr != nil {
+				return true, ""
+			}
+			if airStr <= cutoffDateStr {
+				// Already aired or within the conservative pre-air lookahead buffer.
+				return true, ""
+			}
+			wakeStr := airTime.AddDate(0, 0, -defaultPassiveFeedAirLeadDays).Format("2006-01-02")
+			if earliestWake == "" || wakeStr < earliestWake {
+				earliestWake = wakeStr
+			}
+		}
+	}
+
+	if sub.UpgradeEnabled && len(fulfilledUnits) > 0 && s.subscriptionHasPendingUpgrade(sub, fulfilledUnits) {
+		return true, ""
+	}
+	return false, earliestWake
+}
+
+func (s *Service) subscriptionHasPendingUpgrade(sub *database.Subscription, fulfilledUnits []database.SubscriptionWantedItem) bool {
+	// Extract fulfilled units that actually carry a recognizable quality snapshot
+	// (matching evaluateUpgradeCandidatesWithOrder eligibility).
+	snaps := make([]matcher.QualitySnapshot, 0, len(fulfilledUnits))
+	for _, w := range fulfilledUnits {
+		if w.CurrentQualityJSON == nil || *w.CurrentQualityJSON == "" || *w.CurrentQualityJSON == "{}" {
+			continue
+		}
+		var snap matcher.QualitySnapshot
+		if err := json.Unmarshal([]byte(*w.CurrentQualityJSON), &snap); err != nil || snap.Version <= 0 {
+			continue
+		}
+		snaps = append(snaps, snap)
+	}
+	if len(snaps) == 0 {
+		return false
+	}
+
+	if sub.SelectionMode == database.SelectionModeRule {
+		if sub.RuleSetID == nil || *sub.RuleSetID == 0 {
+			return false
+		}
+		rs, err := s.store.Subscriptions.GetRuleSetByID(s.store.DB, *sub.RuleSetID)
+		if err != nil || rs == nil {
+			return false
+		}
+		view, err := decodeRuleSetStrict(*rs)
+		if err != nil || !view.UpgradeEnabled {
+			return false
+		}
+		for _, snap := range snaps {
+			if !matcher.RuleUpgradeCutoffReached(snap, view.Spec, view.UpgradeLadder) {
+				return true
+			}
+		}
+		return false
+	}
+
+	smartPolicy := matcher.DefaultSmartPolicy()
+	if mem, err := s.GetSmartMemory(); err == nil {
+		smartPolicy = mem.Defaults
+	}
+	if strings.TrimSpace(sub.SmartPolicyJSON) != "" && sub.SmartPolicyJSON != "{}" {
+		_ = json.Unmarshal([]byte(sub.SmartPolicyJSON), &smartPolicy)
+	}
+	for _, snap := range snaps {
+		if !matcher.TargetMet(snap.Resolution, snap.SourceTier, smartPolicy) {
+			return true
+		}
+	}
+	return false
 }
 
 // RunActiveSearchTick executes one scheduled active search cycle grouped by media_item
@@ -330,6 +728,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 	if s.sources != nil && (len(pending) > 0 || (force && sub.UpgradeEnabled)) {
 		sourcesToQuery := s.selectSourcesForSubscription(sub)
 		queries := buildSearchQueries(media, pending)
+		eligibleSources := make([]SourceInstanceDescriptor, 0, len(sourcesToQuery))
 		for _, src := range sourcesToQuery {
 			if !hasSourceCap(src.Capabilities, vfsplugin.CapSourceSearch) {
 				continue
@@ -343,7 +742,25 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 				hasNonPTSources = true
 				queriedNonPT = true
 			}
-			s.querySourceWithDedup(ctx, src, media, pending, queries, report)
+			eligibleSources = append(eligibleSources, src)
+		}
+		if len(eligibleSources) > 0 {
+			fetched := runSourceFanOut(ctx, eligibleSources, defaultSourceQueryConcurrency, func(sCtx context.Context, src SourceInstanceDescriptor) sourceSearchBatchResult {
+				callCtx, cancel := context.WithTimeout(sCtx, defaultSourceSearchTimeout)
+				defer cancel()
+				return s.fetchSourceWithDedup(callCtx, src, media, pending, queries)
+			})
+			for _, batch := range fetched {
+				report.QueriedSources++
+				report.Warnings = append(report.Warnings, batch.warnings...)
+				if len(batch.items) > 0 {
+					report.FetchedItems += len(batch.items)
+					ing, _ := s.IngestSourceItems(ctx, batch.src.ID, batch.items, false)
+					if ing != nil {
+						report.Warnings = append(report.Warnings, ing.Warnings...)
+					}
+				}
+			}
 		}
 	}
 	_ = ptSearchReason
@@ -357,7 +774,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 
 	if hasHexPool && len(preHexPoolOrder) > 0 {
 		// Phase 3a: Try higher-priority public channels first without touching HexPool gateway.
-		candidates, err := s.store.Subscriptions.ListRecentCandidates(s.store.DB, 250)
+		candidates, err := s.listCandidatesForMedia(media, seasons, 1000)
 		if err != nil {
 			return report, err
 		}
@@ -392,7 +809,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 		needHexPoolForUpgrade := sub.UpgradeEnabled && publicUpgradeDispatched == 0 && (force || len(pending) == 0)
 		if needHexPoolForPending || needHexPoolForUpgrade {
 			s.searchHexPoolIntoPool(ctx, media, report)
-			candidates, err = s.store.Subscriptions.ListRecentCandidates(s.store.DB, 250)
+			candidates, err = s.listCandidatesForMedia(media, seasons, 1000)
 			if err != nil {
 				return report, err
 			}
@@ -419,7 +836,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 		if hasHexPool && (len(pending) > 0 || (force && sub.UpgradeEnabled)) {
 			s.searchHexPoolIntoPool(ctx, media, report)
 		}
-		candidates, err := s.store.Subscriptions.ListRecentCandidates(s.store.DB, 250)
+		candidates, err := s.listCandidatesForMedia(media, seasons, 1000)
 		if err != nil {
 			return report, err
 		}
@@ -549,18 +966,21 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 		return report, nil
 	}
 
-	// Trigger a live search across public/external sources first.
+	// Trigger a live search concurrently across bound search-capable sources, then ingest sequentially.
 	if s.sources != nil {
-		for _, src := range s.selectSourcesForSubscription(sub) {
-			if !hasSourceCap(src.Capabilities, vfsplugin.CapSourceSearch) {
-				continue
+		allBound := s.selectSourcesForSubscription(sub)
+		eligibleSources := make([]SourceInstanceDescriptor, 0, len(allBound))
+		for _, src := range allBound {
+			if hasSourceCap(src.Capabilities, vfsplugin.CapSourceSearch) {
+				eligibleSources = append(eligibleSources, src)
 			}
-			report.QueriedSources++
+		}
+		if len(eligibleSources) > 0 {
 			q := media.Title
 			if media.Kind == "tv" && wanted.SeasonNumber > 0 && wanted.EpisodeNumber > 0 {
 				q = fmt.Sprintf("%s S%02dE%02d", media.Title, wanted.SeasonNumber, wanted.EpisodeNumber)
 			}
-			if res, sErr := s.sources.SearchSource(ctx, src.ID, vfsplugin.SourceSearchRequest{
+			req := vfsplugin.SourceSearchRequest{
 				Query:   q,
 				TMDBID:  media.TMDBID,
 				IMDbID:  media.IMDbID,
@@ -569,9 +989,24 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 				Season:  wanted.SeasonNumber,
 				Episode: wanted.EpisodeNumber,
 				Limit:   30,
-			}); sErr == nil && res != nil && len(res.Items) > 0 {
-				report.FetchedItems += len(res.Items)
-				_, _ = s.IngestSourceItems(ctx, src.ID, res.Items, false)
+			}
+			type grabSearchResult struct {
+				src SourceInstanceDescriptor
+				res *vfsplugin.SourceItemsResponse
+				err error
+			}
+			fetched := runSourceFanOut(ctx, eligibleSources, defaultSourceQueryConcurrency, func(gCtx context.Context, src SourceInstanceDescriptor) grabSearchResult {
+				callCtx, cancel := context.WithTimeout(gCtx, defaultSourceGrabTimeout)
+				defer cancel()
+				res, sErr := s.sources.SearchSource(callCtx, src.ID, req)
+				return grabSearchResult{src: src, res: res, err: sErr}
+			})
+			for _, f := range fetched {
+				report.QueriedSources++
+				if f.err == nil && f.res != nil && len(f.res.Items) > 0 {
+					report.FetchedItems += len(f.res.Items)
+					_, _ = s.IngestSourceItems(ctx, f.src.ID, f.res.Items, false)
+				}
 			}
 		}
 	}
@@ -583,7 +1018,7 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 	preHexPoolOrder := preHexPoolPublicOrder(deliveryOrder, hpRank)
 
 	if hasHexPool && len(preHexPoolOrder) > 0 {
-		candidates, _ := s.store.Subscriptions.ListRecentCandidates(s.store.DB, 200)
+		candidates, _ := s.listCandidatesForMedia(media, seasons, 1000)
 		matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates, true, preHexPoolOrder)
 		report.MatchedItems += matched
 		report.DispatchedUnits += dispatched
@@ -593,7 +1028,7 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 		report.Warnings = append(report.Warnings, warns...)
 		if dispatched == 0 && !(s.isDryRun() && matched > 0) {
 			s.searchHexPoolIntoPool(ctx, media, report)
-			candidates, _ = s.store.Subscriptions.ListRecentCandidates(s.store.DB, 200)
+			candidates, _ = s.listCandidatesForMedia(media, seasons, 1000)
 			matched2, dispatched2, methods2, warns2 := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates, true, deliveryOrder)
 			report.MatchedItems += matched2
 			report.DispatchedUnits += dispatched2
@@ -606,7 +1041,7 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 		if hasHexPool {
 			s.searchHexPoolIntoPool(ctx, media, report)
 		}
-		candidates, _ := s.store.Subscriptions.ListRecentCandidates(s.store.DB, 200)
+		candidates, _ := s.listCandidatesForMedia(media, seasons, 1000)
 		matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates, true, deliveryOrder)
 		report.MatchedItems = matched
 		report.DispatchedUnits = dispatched
@@ -995,6 +1430,10 @@ func (s *Service) runPassiveMatchForCandidates(ctx context.Context, candidates [
 	var warnings []string
 	for i := range subs {
 		sub := &subs[i]
+		filtered := s.filterCandidatesForSubscription(sub, candidates)
+		if len(filtered) == 0 {
+			continue
+		}
 		seenSub[sub.ID] = true
 		media, mErr := s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
 		if mErr != nil {
@@ -1003,12 +1442,12 @@ func (s *Service) runPassiveMatchForCandidates(ctx context.Context, candidates [
 		seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, media.ID)
 		dispatched := 0
 		if pending, pErr := s.pendingWantedItems(sub.ID); pErr == nil && len(pending) > 0 {
-			_, d, _, warns := s.evaluateAndDispatchCandidates(ctx, sub, media, seasons, pending, candidates, false)
+			_, d, _, warns := s.evaluateAndDispatchCandidates(ctx, sub, media, seasons, pending, filtered, false)
 			dispatched += d
 			warnings = append(warnings, warns...)
 		}
 		if sub.UpgradeEnabled {
-			d, _, warns := s.evaluateUpgradeCandidates(ctx, sub, media, seasons, candidates)
+			d, _, warns := s.evaluateUpgradeCandidates(ctx, sub, media, seasons, filtered)
 			dispatched += d
 			warnings = append(warnings, warns...)
 		}
@@ -1024,12 +1463,16 @@ func (s *Service) runPassiveMatchForCandidates(ctx context.Context, candidates [
 			if seenSub[sub.ID] {
 				continue
 			}
+			filtered := s.filterCandidatesForSubscription(sub, candidates)
+			if len(filtered) == 0 {
+				continue
+			}
 			media, mErr := s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
 			if mErr != nil {
 				continue
 			}
 			seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, media.ID)
-			d, _, warns := s.evaluateUpgradeCandidates(ctx, sub, media, seasons, candidates)
+			d, _, warns := s.evaluateUpgradeCandidates(ctx, sub, media, seasons, filtered)
 			totalDispatched += d
 			warnings = append(warnings, warns...)
 			if d > 0 {
@@ -1072,6 +1515,7 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 	forceImmediate bool,
 	deliveryOrder []string,
 ) (matchedCount int, dispatchedUnits int, usedMethods []string, warnings []string) {
+	candidates = s.filterCandidatesForSubscription(sub, candidates)
 	if len(pending) == 0 || len(candidates) == 0 || len(deliveryOrder) == 0 {
 		return 0, 0, nil, nil
 	}
@@ -1274,7 +1718,7 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 					facts = cached
 				} else {
 					if !historyLoaded {
-						historyPool, _ = s.store.Subscriptions.ListRecentCandidates(s.store.DB, 500)
+						historyPool, _ = s.listCandidatesForMedia(media, seasons, 1000)
 						historyLoaded = true
 					}
 					facts = collectReleaseFacts(ident, w.SeasonNumber, historyPool)
@@ -1955,6 +2399,89 @@ func (s *Service) selectSourcesForSubscription(sub *database.Subscription) []Sou
 	return out
 }
 
+func (s *Service) listCandidatesForMedia(media *database.MediaItem, seasons []database.MediaSeason, limit int) ([]database.ResourceCandidate, error) {
+	if s.store == nil || s.store.Subscriptions == nil {
+		return nil, nil
+	}
+	if media == nil {
+		return s.store.Subscriptions.ListRecentCandidates(s.store.DB, limit)
+	}
+	titles := make([]string, 0, 8+len(seasons))
+	seen := map[string]struct{}{}
+	addTitle := func(t string) {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			return
+		}
+		key := strings.ToLower(t)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		titles = append(titles, t)
+	}
+	addTitle(media.Title)
+	addTitle(media.OriginalTitle)
+	for _, a := range unmarshalStringSlice(media.AliasesJSON) {
+		addTitle(a)
+	}
+	for _, sc := range seasons {
+		addTitle(sc.Name)
+	}
+	return s.store.Subscriptions.ListCandidatesForMedia(s.store.DB, database.MediaCandidateFilter{
+		TMDBID:   media.TMDBID,
+		IMDbID:   media.IMDbID,
+		DoubanID: media.DoubanID,
+		Titles:   titles,
+		Now:      s.now(),
+	}, limit)
+}
+// filterCandidatesForSubscription restricts candidates to sources bound in sub.SourceIDsJSON
+// when explicit source bindings are configured (while keeping HexPool rapid-transfer candidates,
+// which are governed separately by delivery_order).
+func (s *Service) filterCandidatesForSubscription(sub *database.Subscription, candidates []database.ResourceCandidate) []database.ResourceCandidate {
+	if sub == nil || len(candidates) == 0 {
+		return candidates
+	}
+	bound := unmarshalStringSlice(sub.SourceIDsJSON)
+	if len(bound) == 0 {
+		return candidates
+	}
+	allowedIDs := make(map[string]struct{}, len(bound)+4)
+	for _, b := range bound {
+		if norm := strings.ToLower(strings.TrimSpace(b)); norm != "" {
+			allowedIDs[norm] = struct{}{}
+		}
+	}
+	if s.sources != nil {
+		for _, src := range s.selectSourcesForSubscription(sub) {
+			if norm := strings.ToLower(strings.TrimSpace(src.ID)); norm != "" {
+				allowedIDs[norm] = struct{}{}
+			}
+		}
+	}
+	out := make([]database.ResourceCandidate, 0, len(candidates))
+	for _, cand := range candidates {
+		srcID := strings.ToLower(strings.TrimSpace(cand.SourceInstanceID))
+		if srcID == "hexpool" || strings.EqualFold(strings.TrimSpace(cand.SourceKind), "hexpool_rapid") {
+			out = append(out, cand)
+			continue
+		}
+		if srcID != "" {
+			if _, ok := allowedIDs[srcID]; ok {
+				out = append(out, cand)
+			}
+			continue
+		}
+		if prov := strings.ToLower(strings.TrimSpace(cand.Provider)); prov != "" {
+			if _, ok := allowedIDs[prov]; ok {
+				out = append(out, cand)
+			}
+		}
+	}
+	return out
+}
+
 func (s *Service) effectiveDeliveryOrder(sub *database.Subscription) []string {
 	order := unmarshalStringSlice(sub.DeliveryOrderJSON)
 	if len(order) == 0 {
@@ -2438,18 +2965,23 @@ func (s *Service) shouldQueryPTSources(force bool, pending []database.Subscripti
 	}
 }
 
-// querySourceWithDedup executes active search against one source.
-// For PT sources when IMDb/Douban ID is available, it runs a single exact ID query instead of
-// repeating the same ID for every title alias, falling back to title queries only on 0 results.
-func (s *Service) querySourceWithDedup(
+type sourceSearchBatchResult struct {
+	src      SourceInstanceDescriptor
+	items    []vfsplugin.SourceItem
+	warnings []string
+}
+
+// fetchSourceWithDedup executes active search against one source (serially within that source so
+// per-site rate limits and IMDb->title fallback semantics are strictly preserved) without touching
+// SQLite or mutating shared report state, making it safe for cross-source fan-out.
+func (s *Service) fetchSourceWithDedup(
 	ctx context.Context,
 	src SourceInstanceDescriptor,
 	media *database.MediaItem,
 	pending []database.SubscriptionWantedItem,
 	queries []string,
-	report *SearchDispatchReport,
-) {
-	report.QueriedSources++
+) sourceSearchBatchResult {
+	out := sourceSearchBatchResult{src: src}
 
 	season := 0
 	if media.Kind == "tv" && len(pending) > 0 {
@@ -2474,16 +3006,12 @@ func (s *Service) querySourceWithDedup(
 		}
 		res, sErr := s.sources.SearchSource(ctx, src.ID, req)
 		if sErr != nil {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("源 %s 精确搜索(%s)失败: %v", src.Name, firstNonEmpty(media.IMDbID, media.DoubanID), sErr))
-			return
+			out.warnings = append(out.warnings, fmt.Sprintf("源 %s 精确搜索(%s)失败: %v", src.Name, firstNonEmpty(media.IMDbID, media.DoubanID), sErr))
+			return out
 		}
 		if res != nil && len(res.Items) > 0 {
-			report.FetchedItems += len(res.Items)
-			ing, _ := s.IngestSourceItems(ctx, src.ID, res.Items, false)
-			if ing != nil {
-				report.Warnings = append(report.Warnings, ing.Warnings...)
-			}
-			return
+			out.items = append(out.items, res.Items...)
+			return out
 		}
 		// Exact ID returned 0 items -> fall back to title queries (without IMDb/Douban ID).
 		for _, q := range queries {
@@ -2497,20 +3025,16 @@ func (s *Service) querySourceWithDedup(
 			}
 			fRes, fErr := s.sources.SearchSource(ctx, src.ID, fallbackReq)
 			if fErr != nil {
-				report.Warnings = append(report.Warnings, fmt.Sprintf("源 %s 标题降级搜索(%s)失败: %v", src.Name, q, fErr))
+				out.warnings = append(out.warnings, fmt.Sprintf("源 %s 标题降级搜索(%s)失败: %v", src.Name, q, fErr))
 				continue
 			}
 			if fRes == nil || len(fRes.Items) == 0 {
 				continue
 			}
-			report.FetchedItems += len(fRes.Items)
-			ing, _ := s.IngestSourceItems(ctx, src.ID, fRes.Items, false)
-			if ing != nil {
-				report.Warnings = append(report.Warnings, ing.Warnings...)
-			}
+			out.items = append(out.items, fRes.Items...)
 			break
 		}
-		return
+		return out
 	}
 
 	for _, q := range queries {
@@ -2526,18 +3050,15 @@ func (s *Service) querySourceWithDedup(
 		}
 		res, sErr := s.sources.SearchSource(ctx, src.ID, req)
 		if sErr != nil {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("源 %s 搜索(%s)失败: %v", src.Name, q, sErr))
+			out.warnings = append(out.warnings, fmt.Sprintf("源 %s 搜索(%s)失败: %v", src.Name, q, sErr))
 			continue
 		}
 		if res == nil || len(res.Items) == 0 {
 			continue
 		}
-		report.FetchedItems += len(res.Items)
-		ing, _ := s.IngestSourceItems(ctx, src.ID, res.Items, false)
-		if ing != nil {
-			report.Warnings = append(report.Warnings, ing.Warnings...)
-		}
+		out.items = append(out.items, res.Items...)
 	}
+	return out
 }
 
 func needsRuleDetailHydration(cand database.ResourceCandidate, spec matcher.RuleSetSpec, verdict matcher.RuleVerdict) bool {

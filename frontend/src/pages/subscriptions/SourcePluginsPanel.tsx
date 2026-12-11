@@ -37,7 +37,7 @@ import {
   PTSiteCatalogModal,
 } from "./PTManagementPanel"
 import { usePTManagement } from "./usePTManagement"
-import type { PluginAuthFlowSpec, PluginDescriptor, PluginInstance, PTSiteCatalogItem, SourceDiagnoseResponse } from "./types"
+import type { PluginAuthFlowSpec, PluginDescriptor, PluginInstance, PTSiteCatalogItem, SourceDiagnoseResponse, SourceFeedDemand } from "./types"
 
 type JoinedTGChannel = {
   id: string
@@ -195,6 +195,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
   const { toast } = useToast()
   const [plugins, setPlugins] = useState<PluginDescriptor[]>([])
   const [instances, setInstances] = useState<PluginInstance[]>([])
+  const [feedDemands, setFeedDemands] = useState<SourceFeedDemand[]>([])
   const [loading, setLoading] = useState(true)
   const [togglingId, setTogglingId] = useState("")
 
@@ -251,19 +252,34 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
   const loadSources = useCallback(async () => {
     setLoading(true)
     try {
-      const res = await apiFetch("/api/plugins?category=source")
+      const [res, demandRes] = await Promise.all([
+        apiFetch("/api/plugins?category=source"),
+        apiFetch("/api/subscriptions/feed-demand").catch(() => null),
+      ])
       const data = await res.json().catch(() => ({}))
       if (!res.ok) {
         throw new Error(data.error || `加载资源源插件失败 (HTTP ${res.status})`)
       }
       setPlugins(data.plugins || [])
       setInstances(data.instances || [])
+      if (demandRes && demandRes.ok) {
+        const demandData = await demandRes.json().catch(() => ({}))
+        setFeedDemands(Array.isArray(demandData.sources) ? demandData.sources : [])
+      }
     } catch (err) {
       toast({ variant: "error", text: getErrorMessage(err, "加载资源源插件失败") })
     } finally {
       setLoading(false)
     }
   }, [toast])
+
+  const feedDemandById = useMemo(() => {
+    const map = new Map<string, SourceFeedDemand>()
+    for (const d of feedDemands) {
+      map.set(d.source_id, d)
+    }
+    return map
+  }, [feedDemands])
 
   useEffect(() => {
     void loadSources()
@@ -1128,9 +1144,31 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
                             {!inst.enabled && (
                               <Badge variant="default" className="px-1.5 py-0 text-[10px]">已停用</Badge>
                             )}
+                            {inst.enabled && feedDemandById.get(inst.id) && (
+                              feedDemandById.get(inst.id)!.should_poll ? (
+                                <Badge
+                                  variant="success"
+                                  className="px-1.5 py-0 text-[10px]"
+                                  title={feedDemandById.get(inst.id)!.reason_text}
+                                >
+                                  巡检中
+                                </Badge>
+                              ) : (
+                                <Badge
+                                  variant="default"
+                                  className="px-1.5 py-0 text-[10px]"
+                                  title={feedDemandById.get(inst.id)!.reason_text}
+                                >
+                                  自动休眠
+                                </Badge>
+                              )
+                            )}
                           </div>
                           <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
                             {subtitleParts.join(" · ")}
+                            {inst.enabled && feedDemandById.get(inst.id) && !feedDemandById.get(inst.id)!.should_poll
+                              ? ` · ${feedDemandById.get(inst.id)!.reason_text}`
+                              : ""}
                           </p>
                         </div>
                       </div>
@@ -1327,9 +1365,35 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
                               {!inst.enabled && (
                                 <Badge variant="default" className="px-1.5 py-0 text-[10px]">已停用</Badge>
                               )}
+                              {inst.enabled && feedDemandById.get(inst.id) && (
+                                feedDemandById.get(inst.id)!.should_poll ? (
+                                  <Badge
+                                    variant="success"
+                                    className="px-1.5 py-0 text-[10px]"
+                                    title={feedDemandById.get(inst.id)!.reason_text}
+                                  >
+                                    RSS 巡检中
+                                  </Badge>
+                                ) : (
+                                  <Badge
+                                    variant="default"
+                                    className="px-1.5 py-0 text-[10px]"
+                                    title={feedDemandById.get(inst.id)!.reason_text}
+                                  >
+                                    自动休眠
+                                  </Badge>
+                                )
+                              )}
                             </div>
-                            <p className="mt-0.5 truncate text-[11px] text-muted-foreground" title={displayURL}>
+                            <p className="mt-0.5 truncate text-[11px] text-muted-foreground" title={
+                              inst.enabled && feedDemandById.get(inst.id)
+                                ? `${displayURL} · ${feedDemandById.get(inst.id)!.reason_text}`
+                                : displayURL
+                            }>
                               {displayURL}
+                              {inst.enabled && feedDemandById.get(inst.id) && !feedDemandById.get(inst.id)!.should_poll
+                                ? ` · ${feedDemandById.get(inst.id)!.reason_text}`
+                                : ""}
                             </p>
                           </div>
                         </div>

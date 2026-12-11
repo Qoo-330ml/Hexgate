@@ -68,7 +68,7 @@ export function PTPolicySummaryStrip({
 }) {
   const ccEnabled = Boolean(syncConfig?.cookiecloud_enabled)
   const verifyRSS = syncConfig?.pt_verify_rss_metadata !== false
-  const pollMin = syncConfig?.feed_poll_interval_minutes || 5
+  const pollMin = syncConfig?.feed_poll_interval_minutes || 20
   const lastSyncRel = formatRelativeSyncTime(lastReport?.synced_at)
 
   return (
@@ -289,7 +289,7 @@ export function PTPolicyDrawer({
   const [ptSearchMode, setPtSearchMode] = useState<"initial_then_rss" | "rss_only" | "always_active">("initial_then_rss")
   const [ptFallback24h, setPtFallback24h] = useState(false)
   const [ptVerifyRSS, setPtVerifyRSS] = useState(true)
-  const [feedPollInterval, setFeedPollInterval] = useState("5")
+  const [feedPollInterval, setFeedPollInterval] = useState("20")
 
   const [savingSync, setSavingSync] = useState(false)
   const [runningSync, setRunningSync] = useState(false)
@@ -315,7 +315,7 @@ export function PTPolicyDrawer({
     }
     setPtFallback24h(Boolean(syncConfig.pt_fallback_24h_enabled))
     setPtVerifyRSS(syncConfig.pt_verify_rss_metadata !== false)
-    setFeedPollInterval(String(syncConfig.feed_poll_interval_minutes || 5))
+    setFeedPollInterval(String(syncConfig.feed_poll_interval_minutes || 20))
   }, [syncConfig])
 
   const saveSyncSettings = async () => {
@@ -335,7 +335,7 @@ export function PTPolicyDrawer({
           pt_search_mode: ptSearchMode,
           pt_fallback_24h_enabled: ptFallback24h,
           pt_verify_rss_metadata: ptVerifyRSS,
-          feed_poll_interval_minutes: Math.max(1, Number(feedPollInterval) || 5),
+          feed_poll_interval_minutes: Math.max(1, Number(feedPollInterval) || 20),
         }),
       })
       const json = await res.json().catch(() => ({}))
@@ -569,7 +569,7 @@ export function PTPolicyDrawer({
                     onChange={e => setFeedPollInterval(e.target.value)}
                   />
                   <span className="text-[11px] text-muted-foreground">
-                    默认 5 分钟；支持 ETag / 304 缓存与自动拼接 torrentrss.php
+                    默认 20 分钟；未被引用的站点及追平空窗期自动休眠，支持 ETag / 304 缓存
                   </span>
                 </div>
               </div>

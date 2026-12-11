@@ -877,7 +877,7 @@ func (s *Service) PipelineHealth() HealthReport {
 			Detail: "订阅后台自动巡检已手动暂停，已下载完成的 PT 任务、RSS/TG 轮询与定时补搜不会自动执行（可在页面顶部重新开启）",
 		})
 	} else {
-		feedMin := 5
+		feedMin := 20
 		if cfg != nil {
 			feedMin = cfg.Subscription.EffectiveFeedPollIntervalMinutes()
 		}
@@ -970,11 +970,25 @@ func (s *Service) PipelineHealth() HealthReport {
 		}
 	}
 	if sourceCount > 0 {
+		detail := fmt.Sprintf("已启用 %d 个外部资源源插件（支持主动搜源与被动 Feed 入池）", sourceCount)
+		if s.sources != nil {
+			if demands := s.EvaluateSourceFeedDemand(); len(demands) > 0 {
+				activeFeed, sleepingFeed := 0, 0
+				for _, d := range demands {
+					if d.ShouldPoll {
+						activeFeed++
+					} else {
+						sleepingFeed++
+					}
+				}
+				detail = fmt.Sprintf("已启用 %d 个外部资源源（被动巡检：%d 个活跃，%d 个自动休眠）", sourceCount, activeFeed, sleepingFeed)
+			}
+		}
 		checks = append(checks, HealthCheckItem{
 			Key:    "sources",
 			Label:  "资源获取通道",
 			Status: "ok",
-			Detail: fmt.Sprintf("已启用 %d 个外部资源源插件（支持主动搜源与被动 Feed 入池）", sourceCount),
+			Detail: detail,
 		})
 	} else {
 		checks = append(checks, HealthCheckItem{

@@ -307,7 +307,7 @@ func TestPTSearchPolicyConfigAPI(t *testing.T) {
 		} `json:"data"`
 	}
 	_ = json.Unmarshal(getRec.Body.Bytes(), &getResp)
-	if getResp.Data.PTSearchMode != "initial_then_rss" || getResp.Data.PTFallback24hEnabled || !getResp.Data.PTVerifyRSSMetadata || getResp.Data.FeedPollIntervalMinutes != 5 {
+	if getResp.Data.PTSearchMode != "initial_then_rss" || getResp.Data.PTFallback24hEnabled || !getResp.Data.PTVerifyRSSMetadata || getResp.Data.FeedPollIntervalMinutes != 20 {
 		t.Fatalf("unexpected default PT policy: %+v", getResp.Data)
 	}
 

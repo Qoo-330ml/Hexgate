@@ -608,13 +608,153 @@ func (s *SubscriptionStore) GetCandidateByID(db *gorm.DB, id uint) (*ResourceCan
 	return &c, nil
 }
 
+type MediaCandidateFilter struct {
+	TMDBID   int
+	IMDbID   string
+	DoubanID string
+	Titles   []string
+	Now      time.Time
+}
+
+func compactCandidateSQLKeyword(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	replacer := strings.NewReplacer(".", "", "_", "", "-", "", ":", "", "：", "", "/", "", " ", "", "\t", "")
+	return replacer.Replace(s)
+}
+
+func containsCJKRunes(s string) bool {
+	for _, r := range s {
+		if r >= 0x4E00 && r <= 0x9FFF {
+			return true
+		}
+	}
+	return false
+}
+
+func escapeSQLLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
 func (s *SubscriptionStore) ListRecentCandidates(db *gorm.DB, limit int) ([]ResourceCandidate, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 200
+	if limit <= 0 {
+		limit = 500
+	}
+	if limit > 5000 {
+		limit = 5000
 	}
 	var items []ResourceCandidate
 	err := db.Order("last_seen_at DESC, id DESC").Limit(limit).Find(&items).Error
 	return items, err
+}
+
+// ListCandidatesForMedia queries unexpired candidates matching the media's IDs or normalized titles/aliases
+// across the entire candidate pool, merged with recent candidates so high-volume feeds never crowd out matches.
+func (s *SubscriptionStore) ListCandidatesForMedia(db *gorm.DB, filter MediaCandidateFilter, limit int) ([]ResourceCandidate, error) {
+	if limit <= 0 {
+		limit = 1000
+	}
+	if limit > 5000 {
+		limit = 5000
+	}
+
+	const recentSafetyLimit = 300
+	base := func() *gorm.DB {
+		q := db.Model(&ResourceCandidate{})
+		if !filter.Now.IsZero() {
+			q = q.Where("expires_at IS NULL OR expires_at > ?", filter.Now)
+		}
+		return q
+	}
+
+	tmdbCol := db.NamingStrategy.ColumnName("", "TMDBID")
+	imdbCol := db.NamingStrategy.ColumnName("", "IMDbID")
+	doubanCol := db.NamingStrategy.ColumnName("", "DoubanID")
+
+	var conds []string
+	var args []any
+	if filter.TMDBID > 0 {
+		conds = append(conds, tmdbCol+" = ?")
+		args = append(args, filter.TMDBID)
+	}
+	if imdb := strings.ToLower(strings.TrimSpace(filter.IMDbID)); imdb != "" {
+		conds = append(conds, "LOWER("+imdbCol+") = ?")
+		args = append(args, imdb)
+	}
+	if douban := strings.TrimSpace(filter.DoubanID); douban != "" {
+		conds = append(conds, doubanCol+" = ?")
+		args = append(args, douban)
+	}
+
+	const compactTitleExpr = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(title), '.', ''), '_', ''), '-', ''), ':', ''), '：', ''), '/', ''), ' ', '')"
+	const compactSubExpr = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(subtitle), '.', ''), '_', ''), '-', ''), ':', ''), '：', ''), '/', ''), ' ', '')"
+	seenKW := map[string]struct{}{}
+	for _, rawTitle := range filter.Titles {
+		kw := compactCandidateSQLKeyword(rawTitle)
+		if kw == "" {
+			continue
+		}
+		runeLen := len([]rune(kw))
+		if containsCJKRunes(kw) {
+			if runeLen < 2 {
+				continue
+			}
+		} else if runeLen < 4 {
+			continue
+		}
+		if _, dup := seenKW[kw]; dup {
+			continue
+		}
+		seenKW[kw] = struct{}{}
+		pattern := "%" + escapeSQLLike(kw) + "%"
+		conds = append(conds, compactTitleExpr+` LIKE ? ESCAPE '\'`, compactSubExpr+` LIKE ? ESCAPE '\'`)
+		args = append(args, pattern, pattern)
+	}
+
+	var matched []ResourceCandidate
+	if len(conds) > 0 {
+		if err := base().Where("("+strings.Join(conds, " OR ")+")", args...).
+			Order("last_seen_at DESC, id DESC").
+			Limit(limit).
+			Find(&matched).Error; err != nil {
+			return nil, err
+		}
+	}
+
+	var recent []ResourceCandidate
+	recentCap := recentSafetyLimit
+	if len(conds) == 0 {
+		recentCap = limit
+	}
+	if err := base().Order("last_seen_at DESC, id DESC").Limit(recentCap).Find(&recent).Error; err != nil {
+		if len(matched) > 0 {
+			return matched, nil
+		}
+		return nil, err
+	}
+
+	if len(matched) == 0 {
+		return recent, nil
+	}
+	seenID := make(map[uint]struct{}, len(matched)+len(recent))
+	out := make([]ResourceCandidate, 0, len(matched)+len(recent))
+	for _, c := range matched {
+		seenID[c.ID] = struct{}{}
+		out = append(out, c)
+	}
+	for _, c := range recent {
+		if _, ok := seenID[c.ID]; ok {
+			continue
+		}
+		seenID[c.ID] = struct{}{}
+		out = append(out, c)
+	}
+	return out, nil
 }
 
 func (s *SubscriptionStore) ListWantedByStatus(db *gorm.DB, status string, limit int) ([]SubscriptionWantedItem, error) {

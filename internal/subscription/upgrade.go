@@ -184,6 +184,7 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 	candidates []database.ResourceCandidate,
 	deliveryOrder []string,
 ) (dispatched int, usedMethods []string, warnings []string) {
+	candidates = s.filterCandidatesForSubscription(sub, candidates)
 	if !sub.UpgradeEnabled || len(candidates) == 0 || len(deliveryOrder) == 0 {
 		return 0, nil, nil
 	}

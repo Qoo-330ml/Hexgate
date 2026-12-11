@@ -543,13 +543,35 @@ func ingestSubscriptionCandidatesHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, sum)
 }
 
+func getSubscriptionFeedDemandHandler(c *gin.Context) {
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	demands := svc.EvaluateSourceFeedDemand()
+	if demands == nil {
+		demands = []subscription.SourceFeedDemand{}
+	}
+	c.JSON(http.StatusOK, gin.H{"sources": demands})
+}
+
 func pollSubscriptionFeedsHandler(c *gin.Context) {
 	svc, err := newSubscriptionServiceForRequest()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	sum, err := svc.PollAllSourceFeeds(c.Request.Context())
+	// Manual feed poll defaults to ForceAll=true so users can inspect/test any enabled source on demand;
+	// pass ?demand_only=1 or ?force=false to honor automatic demand/sleep filtering.
+	forceAll := true
+	if strings.EqualFold(strings.TrimSpace(c.Query("demand_only")), "1") ||
+		strings.EqualFold(strings.TrimSpace(c.Query("demand_only")), "true") ||
+		strings.EqualFold(strings.TrimSpace(c.Query("force")), "0") ||
+		strings.EqualFold(strings.TrimSpace(c.Query("force")), "false") {
+		forceAll = false
+	}
+	sum, err := svc.PollAllSourceFeedsWithOptions(c.Request.Context(), subscription.FeedPollOptions{ForceAll: forceAll})
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return

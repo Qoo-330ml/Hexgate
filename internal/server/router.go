@@ -169,6 +169,7 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	subs.GET("/candidates", listSubscriptionCandidatesHandler)
 	subs.POST("/candidates/evaluate", evaluateSubscriptionCandidateHandler)
 	subs.POST("/candidates/ingest", ingestSubscriptionCandidatesHandler)
+	subs.GET("/feed-demand", getSubscriptionFeedDemandHandler)
 	subs.POST("/poll-feeds", pollSubscriptionFeedsHandler)
 	subs.POST("/poll-pt", pollPTAttemptsNowHandler)
 	subs.POST("/poll-organizing", pollOrganizingNowHandler)

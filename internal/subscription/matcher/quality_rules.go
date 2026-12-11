@@ -353,6 +353,63 @@ func IsRuleUpgrade(incoming, current QualitySnapshot, spec RuleSetSpec, ladder [
 	return false
 }
 
+// RuleUpgradeCutoffReached reports whether current has already reached the maximum
+// achievable rank across every dimension in ladder so no incoming release can strictly upgrade it.
+func RuleUpgradeCutoffReached(current QualitySnapshot, spec RuleSetSpec, ladder []string) bool {
+	if current.Version <= 0 {
+		return false
+	}
+	if len(ladder) == 0 {
+		ladder = []string{"resolution", "source"}
+	}
+	for _, rawDim := range ladder {
+		dim := strings.ToLower(strings.TrimSpace(rawDim))
+		switch dim {
+		case "resolution":
+			cur := dimRank(current.Resolution, spec.Resolutions, ResolutionRank[strings.ToLower(current.Resolution)])
+			maxRank := 4 // 2160p
+			if len(spec.Resolutions) > 0 {
+				top := spec.Resolutions[0]
+				maxRank = dimRank(top, spec.Resolutions, ResolutionRank[strings.ToLower(top)])
+			}
+			if cur < maxRank {
+				return false
+			}
+		case "source", "source_tier":
+			cur := dimRank(current.SourceTier, spec.SourceTiers, SourceTierRank[strings.ToLower(current.SourceTier)])
+			maxRank := 5 // remux
+			if len(spec.SourceTiers) > 0 {
+				top := spec.SourceTiers[0]
+				maxRank = dimRank(top, spec.SourceTiers, SourceTierRank[strings.ToLower(top)])
+			}
+			if cur < maxRank {
+				return false
+			}
+		case "hdr":
+			cur := hdrRankScore(current.HDR, spec.HDRAllowed)
+			order := spec.HDRAllowed
+			if len(order) == 0 {
+				order = []string{"DV", "HDR10+", "HDR10", "HLG", "SDR"}
+			}
+			maxScore := float64(len(order)) * 4.0
+			if cur < maxScore {
+				return false
+			}
+		case "video_codec", "codec":
+			cur := dimRank(current.VideoCodec, spec.VideoCodecs, codecRank(strings.ToLower(current.VideoCodec)))
+			maxRank := 3 // hevc / av1
+			if len(spec.VideoCodecs) > 0 {
+				top := spec.VideoCodecs[0]
+				maxRank = dimRank(top, spec.VideoCodecs, codecRank(strings.ToLower(top)))
+			}
+			if cur < maxRank {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func dimRank(val string, preferred []string, fallback int) int {
 	val = strings.TrimSpace(val)
 	if val == "" {

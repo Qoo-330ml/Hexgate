@@ -565,3 +565,15 @@ export type PTCookieSyncConfigView = {
   }
   last_sync?: PTCookieSyncReport | null
 }
+
+export type SourceFeedDemand = {
+  source_id: string
+  source_name: string
+  plugin_type: string
+  should_poll: boolean
+  reason: "active_demand" | "unreferenced" | "all_subscriptions_sleeping" | "no_active_subscriptions" | string
+  reason_text: string
+  referenced_sub_count: number
+  active_demand_sub_count: number
+  next_wake_date?: string
+}

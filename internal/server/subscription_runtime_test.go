@@ -22,8 +22,8 @@ func TestEffectiveFeedPollIntervalMinutes(t *testing.T) {
 		in   int
 		want int
 	}{
-		{name: "unset falls back to default 5m", in: 0, want: 5},
-		{name: "negative falls back to default 5m", in: -3, want: 5},
+		{name: "unset falls back to default 20m", in: 0, want: 20},
+		{name: "negative falls back to default 20m", in: -3, want: 20},
 		{name: "1 minute allowed", in: 1, want: 1},
 		{name: "2 minutes allowed", in: 2, want: 2},
 		{name: "4 minutes allowed", in: 4, want: 4},
