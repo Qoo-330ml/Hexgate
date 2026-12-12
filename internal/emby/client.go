@@ -15,9 +15,10 @@ import (
 )
 
 type Client struct {
-	baseURL string
-	apiKey  string
-	client  *http.Client
+	baseURL    string
+	apiKey     string
+	client     *http.Client
+	longClient *http.Client
 }
 
 const (
@@ -84,6 +85,7 @@ type EpisodeLibraryItem struct {
 	SeriesName        string            `json:"series_name"`
 	ParentIndexNumber int               `json:"parent_index_number"`
 	IndexNumber       int               `json:"index_number"`
+	IndexNumberEnd    int               `json:"index_number_end,omitempty"`
 	ProviderIDs       map[string]string `json:"provider_ids"`
 	Path              string            `json:"path"`
 	Size              int64             `json:"size"`
@@ -209,9 +211,10 @@ type PlayState struct {
 
 func NewClient(baseURL, apiKey string) *Client {
 	return &Client{
-		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		apiKey:  strings.TrimSpace(apiKey),
-		client:  &http.Client{Timeout: 20 * time.Second},
+		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		apiKey:     strings.TrimSpace(apiKey),
+		client:     &http.Client{Timeout: 20 * time.Second},
+		longClient: &http.Client{Timeout: 60 * time.Second},
 	}
 }
 
@@ -564,6 +567,14 @@ func (c *Client) TVEpisodesForShadow(ctx context.Context, updatedAfter *time.Tim
 	return c.tvEpisodes(ctx, updatedAfter, "", embyShadowEpisodeFields)
 }
 
+func (c *Client) TVEpisodesBySeriesIDForShadow(ctx context.Context, seriesID string) ([]EpisodeLibraryItem, error) {
+	seriesID = strings.TrimSpace(seriesID)
+	if seriesID == "" {
+		return nil, fmt.Errorf("Emby series id is empty")
+	}
+	return c.tvEpisodes(ctx, nil, seriesID, embyShadowEpisodeFields)
+}
+
 func (c *Client) TVEpisodesBySeriesID(ctx context.Context, seriesID string) ([]EpisodeLibraryItem, error) {
 	seriesID = strings.TrimSpace(seriesID)
 	if seriesID == "" {
@@ -606,7 +617,7 @@ func (c *Client) SeriesByTMDBID(ctx context.Context, tmdbID int) ([]SeriesLibrar
 	if tmdbID <= 0 {
 		return nil, fmt.Errorf("TMDB ID is empty")
 	}
-	return c.series(ctx, tmdbID)
+	return c.series(ctx, tmdbID, nil)
 }
 
 func (c *Client) tvEpisodes(ctx context.Context, updatedAfter *time.Time, parentID, fields string) ([]EpisodeLibraryItem, error) {
@@ -615,6 +626,7 @@ func (c *Client) tvEpisodes(ctx context.Context, updatedAfter *time.Time, parent
 	}
 	const pageSize = 500
 	var items []EpisodeLibraryItem
+	seenIDs := make(map[string]struct{})
 	for start := 0; ; start += pageSize {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("/Items"), nil)
 		if err != nil {
@@ -624,8 +636,8 @@ func (c *Client) tvEpisodes(ctx context.Context, updatedAfter *time.Time, parent
 		q.Set("Recursive", "true")
 		q.Set("IncludeItemTypes", "Episode")
 		q.Set("Fields", fields)
-		q.Set("SortBy", "SeriesName,ParentIndexNumber,IndexNumber")
-		q.Set("SortOrder", "Ascending")
+		q.Set("SortBy", "SeriesName,ParentIndexNumber,IndexNumber,DateCreated")
+		q.Set("SortOrder", "Ascending,Ascending,Ascending,Ascending")
 		q.Set("StartIndex", fmt.Sprintf("%d", start))
 		q.Set("Limit", fmt.Sprintf("%d", pageSize))
 		if parentID != "" {
@@ -636,7 +648,7 @@ func (c *Client) tvEpisodes(ctx context.Context, updatedAfter *time.Time, parent
 		}
 		req.URL.RawQuery = q.Encode()
 		req.Header.Set("X-Emby-Token", c.apiKey)
-		resp, err := c.do(req)
+		resp, err := c.doLong(req)
 		if err != nil {
 			return nil, err
 		}
@@ -646,8 +658,9 @@ func (c *Client) tvEpisodes(ctx context.Context, updatedAfter *time.Time, parent
 				Name              string            `json:"Name"`
 				SeriesID          string            `json:"SeriesId"`
 				SeriesName        string            `json:"SeriesName"`
-				ParentIndexNumber int               `json:"ParentIndexNumber"`
+				ParentIndexNumber *int              `json:"ParentIndexNumber"`
 				IndexNumber       int               `json:"IndexNumber"`
+				IndexNumberEnd    int               `json:"IndexNumberEnd"`
 				ProviderIDs       map[string]string `json:"ProviderIds"`
 				Path              string            `json:"Path"`
 				Size              int64             `json:"Size"`
@@ -667,16 +680,31 @@ func (c *Client) tvEpisodes(ctx context.Context, updatedAfter *time.Time, parent
 			return nil, decodeErr
 		}
 		for _, item := range raw.Items {
-			if strings.TrimSpace(item.ID) == "" || item.ParentIndexNumber <= 0 || item.IndexNumber <= 0 {
+			id := strings.TrimSpace(item.ID)
+			if id == "" || item.IndexNumber <= 0 {
 				continue
 			}
+			// 显式标为第 0 季（Specials）或负数的剧集跳过；
+			// 若单季剧在 Emby 中缺失 ParentIndexNumber 字段（nil），则兜底归入第 1 季避免漏集。
+			seasonNumber := 1
+			if item.ParentIndexNumber != nil {
+				seasonNumber = *item.ParentIndexNumber
+				if seasonNumber <= 0 {
+					continue
+				}
+			}
+			if _, dup := seenIDs[id]; dup {
+				continue
+			}
+			seenIDs[id] = struct{}{}
 			items = append(items, EpisodeLibraryItem{
-				ID:                item.ID,
+				ID:                id,
 				Name:              item.Name,
 				SeriesID:          item.SeriesID,
 				SeriesName:        item.SeriesName,
-				ParentIndexNumber: item.ParentIndexNumber,
+				ParentIndexNumber: seasonNumber,
 				IndexNumber:       item.IndexNumber,
+				IndexNumberEnd:    item.IndexNumberEnd,
 				ProviderIDs:       item.ProviderIDs,
 				Path:              item.Path,
 				Size:              item.Size,
@@ -734,6 +762,67 @@ func convertEmbyMediaStreams(raw []rawMediaStream) []MediaStream {
 	return out
 }
 
+func (c *Client) ItemsProviderIDs(ctx context.Context, itemIDs []string) (map[string]*ItemProviderIDs, error) {
+	if !c.Configured() {
+		return nil, fmt.Errorf("Emby 未配置")
+	}
+	ids := cleanIDs(itemIDs)
+	out := make(map[string]*ItemProviderIDs, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	const batchSize = 100
+	for start := 0; start < len(ids); start += batchSize {
+		end := start + batchSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		batch := ids[start:end]
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("/Items"), nil)
+		if err != nil {
+			return nil, err
+		}
+		q := req.URL.Query()
+		q.Set("Ids", strings.Join(batch, ","))
+		q.Set("Fields", "ProviderIds")
+		req.URL.RawQuery = q.Encode()
+		req.Header.Set("X-Emby-Token", c.apiKey)
+		resp, err := c.doLong(req)
+		if err != nil {
+			return nil, err
+		}
+		var raw struct {
+			Items []struct {
+				ID          string            `json:"Id"`
+				Name        string            `json:"Name"`
+				Type        string            `json:"Type"`
+				ProviderIDs map[string]string `json:"ProviderIds"`
+			} `json:"Items"`
+		}
+		decodeErr := json.NewDecoder(resp.Body).Decode(&raw)
+		_ = resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("Emby HTTP %d", resp.StatusCode)
+		}
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		for _, item := range raw.Items {
+			id := strings.TrimSpace(item.ID)
+			if id == "" {
+				continue
+			}
+			out[id] = &ItemProviderIDs{
+				ID:          id,
+				Name:        item.Name,
+				Type:        item.Type,
+				ProviderIDs: item.ProviderIDs,
+			}
+		}
+	}
+	return out, nil
+}
+
 func (c *Client) ItemProviderIDs(ctx context.Context, itemID string) (*ItemProviderIDs, error) {
 	itemID = strings.TrimSpace(itemID)
 	if !c.Configured() {
@@ -742,39 +831,15 @@ func (c *Client) ItemProviderIDs(ctx context.Context, itemID string) (*ItemProvi
 	if itemID == "" {
 		return nil, fmt.Errorf("Emby item id is empty")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("/Items"), nil)
+	items, err := c.ItemsProviderIDs(ctx, []string{itemID})
 	if err != nil {
 		return nil, err
 	}
-	q := req.URL.Query()
-	q.Set("Ids", itemID)
-	q.Set("Fields", "ProviderIds")
-	req.URL.RawQuery = q.Encode()
-	req.Header.Set("X-Emby-Token", c.apiKey)
-	resp, err := c.do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Emby HTTP %d", resp.StatusCode)
-	}
-	var raw struct {
-		Items []struct {
-			ID          string            `json:"Id"`
-			Name        string            `json:"Name"`
-			Type        string            `json:"Type"`
-			ProviderIDs map[string]string `json:"ProviderIds"`
-		} `json:"Items"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
-		return nil, err
-	}
-	if len(raw.Items) == 0 {
+	item, ok := items[itemID]
+	if !ok {
 		return nil, fmt.Errorf("Emby item %s not found", itemID)
 	}
-	item := raw.Items[0]
-	return &ItemProviderIDs{ID: item.ID, Name: item.Name, Type: item.Type, ProviderIDs: item.ProviderIDs}, nil
+	return item, nil
 }
 
 func (c *Client) Movies(ctx context.Context, updatedAfter *time.Time, parentID string) ([]MovieLibraryItem, error) {
@@ -969,15 +1034,20 @@ func (c *Client) searchByName(ctx context.Context, name, itemType, years string,
 }
 
 func (c *Client) Series(ctx context.Context) ([]SeriesLibraryItem, error) {
-	return c.series(ctx, 0)
+	return c.series(ctx, 0, nil)
 }
 
-func (c *Client) series(ctx context.Context, tmdbID int) ([]SeriesLibraryItem, error) {
+func (c *Client) SeriesUpdatedAfter(ctx context.Context, updatedAfter *time.Time) ([]SeriesLibraryItem, error) {
+	return c.series(ctx, 0, updatedAfter)
+}
+
+func (c *Client) series(ctx context.Context, tmdbID int, updatedAfter *time.Time) ([]SeriesLibraryItem, error) {
 	if !c.Configured() {
 		return nil, fmt.Errorf("Emby 未配置")
 	}
 	const pageSize = 500
 	var items []SeriesLibraryItem
+	seenIDs := make(map[string]struct{})
 	for start := 0; ; start += pageSize {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("/Items"), nil)
 		if err != nil {
@@ -987,14 +1057,19 @@ func (c *Client) series(ctx context.Context, tmdbID int) ([]SeriesLibraryItem, e
 		q.Set("Recursive", "true")
 		q.Set("IncludeItemTypes", "Series")
 		q.Set("Fields", "ProviderIds")
+		q.Set("SortBy", "SortName,DateCreated")
+		q.Set("SortOrder", "Ascending,Ascending")
 		if tmdbID > 0 {
 			q.Set("AnyProviderIdEquals", fmt.Sprintf("Tmdb.%d", tmdbID))
+		}
+		if updatedAfter != nil && !updatedAfter.IsZero() {
+			q.Set("MinDateLastSaved", updatedAfter.UTC().Format(time.RFC3339))
 		}
 		q.Set("StartIndex", fmt.Sprintf("%d", start))
 		q.Set("Limit", fmt.Sprintf("%d", pageSize))
 		req.URL.RawQuery = q.Encode()
 		req.Header.Set("X-Emby-Token", c.apiKey)
-		resp, err := c.do(req)
+		resp, err := c.doLong(req)
 		if err != nil {
 			return nil, err
 		}
@@ -1015,10 +1090,15 @@ func (c *Client) series(ctx context.Context, tmdbID int) ([]SeriesLibraryItem, e
 			return nil, decodeErr
 		}
 		for _, item := range raw.Items {
-			if strings.TrimSpace(item.ID) == "" {
+			id := strings.TrimSpace(item.ID)
+			if id == "" {
 				continue
 			}
-			items = append(items, SeriesLibraryItem{ID: item.ID, Name: item.Name, ProviderIDs: item.ProviderIDs})
+			if _, dup := seenIDs[id]; dup {
+				continue
+			}
+			seenIDs[id] = struct{}{}
+			items = append(items, SeriesLibraryItem{ID: id, Name: item.Name, ProviderIDs: item.ProviderIDs})
 		}
 		if len(raw.Items) < pageSize || (raw.TotalRecordCount > 0 && start+len(raw.Items) >= raw.TotalRecordCount) {
 			break
@@ -1632,13 +1712,25 @@ func (e redactedRequestError) Error() string {
 func (e redactedRequestError) Unwrap() error { return e.err }
 
 func (c *Client) do(req *http.Request) (*http.Response, error) {
+	return c.doWithClient(c.client, req)
+}
+
+func (c *Client) doLong(req *http.Request) (*http.Response, error) {
+	hc := c.longClient
+	if hc == nil {
+		hc = c.client
+	}
+	return c.doWithClient(hc, req)
+}
+
+func (c *Client) doWithClient(hc *http.Client, req *http.Request) (*http.Response, error) {
 	if target, err := url.Parse(c.baseURL); err == nil && strings.EqualFold(req.URL.Host, target.Host) {
 		query := req.URL.Query()
 		query.Del("api_key")
 		req.URL.RawQuery = query.Encode()
 		req.Header.Set("X-Emby-Token", c.apiKey)
 	}
-	resp, err := c.client.Do(req)
+	resp, err := hc.Do(req)
 	if err == nil {
 		return resp, nil
 	}

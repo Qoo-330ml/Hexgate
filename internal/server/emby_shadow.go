@@ -21,12 +21,14 @@ var embyShadowMu sync.Mutex
 const embyShadowSyncStateName = "emby_shadow_episodes"
 const embyShadowIncrementalLookback = 24 * time.Hour
 const embyShadowSyncTimeout = 15 * time.Minute
+const maxEmbyMultiEpisodeSpan = 50
 
 type embyShadowSyncResult struct {
-	Total int  `json:"total"`
-	Saved int  `json:"saved"`
-	Stale int  `json:"stale"`
-	Full  bool `json:"full"`
+	Total         int  `json:"total"`
+	Saved         int  `json:"saved"`
+	Stale         int  `json:"stale"`
+	Full          bool `json:"full"`
+	SkippedNoTMDB int  `json:"skipped_no_tmdb,omitempty"`
 }
 
 type embyEpisodeStatusResponse struct {
@@ -50,53 +52,136 @@ func syncEmbyShadow(ctx context.Context, full bool) (embyShadowSyncResult, error
 	if !client.Configured() {
 		return result, fmt.Errorf("Emby 未配置")
 	}
+
+	db := store.DB.WithContext(ctx)
+	// 在拉取开始前记录水位基准，避免同步耗时期间新入库的集掉出增量窗口。
+	syncStartedAt := time.Now()
+
 	var lastSynced *time.Time
 	if !full {
 		var err error
-		lastSynced, err = store.EmbyShadowEpisodes.LastSynced(store.DB, embyShadowSyncStateName)
+		lastSynced, err = store.EmbyShadowEpisodes.LastSynced(db, embyShadowSyncStateName)
 		if err != nil {
 			return result, err
 		}
-		existingCount, err := store.EmbyShadowEpisodes.Count(store.DB)
+		existingCount, err := store.EmbyShadowEpisodes.Count(db)
 		if err != nil {
 			return result, err
 		}
-		if existingCount == 0 {
+		if existingCount == 0 || lastSynced == nil {
 			lastSynced = nil
 			result.Full = true
-		} else if lastSynced != nil {
+		} else {
 			lookback := lastSynced.Add(-embyShadowIncrementalLookback)
 			lastSynced = &lookback
 		}
 	}
-	items, err := client.TVEpisodesForShadow(ctx, lastSynced)
-	if err != nil {
-		return result, err
-	}
-	now := time.Now()
-	episodes := make([]database.EmbyShadowEpisode, 0, len(items))
+
 	seriesTMDB := make(map[string]int)
+	var items []emby.EpisodeLibraryItem
+	if result.Full {
+		seriesList, err := client.Series(ctx)
+		if err != nil {
+			return result, fmt.Errorf("拉取 Emby 剧集列表失败: %w", err)
+		}
+		for _, s := range seriesList {
+			seriesTMDB[strings.TrimSpace(s.ID)] = embyProviderTMDBID(s.ProviderIDs)
+		}
+		items, err = client.TVEpisodesForShadow(ctx, nil)
+		if err != nil {
+			return result, fmt.Errorf("拉取 Emby 全量剧集分集失败: %w", err)
+		}
+	} else {
+		items, err = client.TVEpisodesForShadow(ctx, lastSynced)
+		if err != nil {
+			return result, fmt.Errorf("拉取 Emby 增量分集失败: %w", err)
+		}
+		// 补扫近期元数据变更的剧集（例如先入库、后补刮削/修正 Series TMDB ID 时，
+		// Emby 往往只更新 Series 的 DateLastSaved 而不会更新底下 Episode 的 DateLastSaved）。
+		updatedSeries, err := client.SeriesUpdatedAfter(ctx, lastSynced)
+		if err != nil {
+			return result, fmt.Errorf("拉取 Emby 近期变更剧集失败: %w", err)
+		}
+		seenItemIDs := make(map[string]struct{}, len(items))
+		for _, item := range items {
+			seenItemIDs[item.ID] = struct{}{}
+		}
+		for _, s := range updatedSeries {
+			seriesID := strings.TrimSpace(s.ID)
+			if seriesID == "" {
+				continue
+			}
+			tmdbID := embyProviderTMDBID(s.ProviderIDs)
+			seriesTMDB[seriesID] = tmdbID
+			if tmdbID <= 0 {
+				continue
+			}
+			seriesEpisodes, err := client.TVEpisodesBySeriesIDForShadow(ctx, seriesID)
+			if err != nil {
+				return result, fmt.Errorf("补拉变更剧集 %s 分集失败: %w", seriesID, err)
+			}
+			for _, ep := range seriesEpisodes {
+				if _, dup := seenItemIDs[ep.ID]; dup {
+					continue
+				}
+				seenItemIDs[ep.ID] = struct{}{}
+				items = append(items, ep)
+			}
+		}
+	}
+
+	// 批量补查尚未命中的 SeriesID（例如增量拉取到的分集所属剧集，或全量同步间隙新增的剧集）。
+	// 任何查询失败直接返回错误，严禁静默跳过或推进水位。
+	missingSeriesSet := make(map[string]struct{})
+	missingSeriesIDs := make([]string, 0)
 	for _, item := range items {
-		tmdbID := embyEpisodeTMDBID(item, client, seriesTMDB, ctx)
-		if tmdbID <= 0 {
+		seriesID := strings.TrimSpace(item.SeriesID)
+		if seriesID == "" {
 			continue
 		}
-		episodes = append(episodes, database.EmbyShadowEpisode{
-			ItemID:            item.ID,
-			SeriesID:          item.SeriesID,
-			SeriesName:        item.SeriesName,
-			TMDBID:            tmdbID,
-			SeasonNumber:      item.ParentIndexNumber,
-			EpisodeNumber:     item.IndexNumber,
-			Path:              item.Path,
-			EmbyDateCreated:   item.DateCreated,
-			EmbyDateLastSaved: item.DateLastSaved,
-			SeenAt:            now,
-		})
+		if _, ok := seriesTMDB[seriesID]; ok {
+			continue
+		}
+		if _, queued := missingSeriesSet[seriesID]; queued {
+			continue
+		}
+		missingSeriesSet[seriesID] = struct{}{}
+		missingSeriesIDs = append(missingSeriesIDs, seriesID)
 	}
-	result.Total = len(items)
+	if len(missingSeriesIDs) > 0 {
+		fetched, err := client.ItemsProviderIDs(ctx, missingSeriesIDs)
+		if err != nil {
+			return result, fmt.Errorf("批量查询剧集 TMDB ID 失败: %w", err)
+		}
+		for _, seriesID := range missingSeriesIDs {
+			if info, ok := fetched[seriesID]; ok && info != nil {
+				seriesTMDB[seriesID] = embyProviderTMDBID(info.ProviderIDs)
+			} else {
+				seriesTMDB[seriesID] = 0
+			}
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+
+	episodes := make([]database.EmbyShadowEpisode, 0, len(items))
+	totalScanned := 0
+	for _, item := range items {
+		span := embyEpisodeSpan(item)
+		totalScanned += span
+		seriesID := strings.TrimSpace(item.SeriesID)
+		tmdbID := seriesTMDB[seriesID]
+		if tmdbID <= 0 {
+			result.SkippedNoTMDB += span
+			continue
+		}
+		episodes = append(episodes, expandEmbyShadowEpisodes(item, tmdbID, syncStartedAt)...)
+	}
+	result.Total = totalScanned
 	episodes = dedupeEmbyShadowEpisodes(episodes)
-	existingKeys, err := store.EmbyShadowEpisodes.FindExistingKeys(store.DB, episodes)
+	existingKeys, err := store.EmbyShadowEpisodes.FindExistingKeys(db, episodes)
 	if err != nil {
 		return result, err
 	}
@@ -108,14 +193,14 @@ func syncEmbyShadow(ctx context.Context, full bool) (embyShadowSyncResult, error
 		}
 	}
 	result.Saved = newCount
-	if err := store.EmbyShadowEpisodes.UpsertBatch(store.DB, episodes); err != nil {
+	if err := store.EmbyShadowEpisodes.UpsertBatch(db, episodes); err != nil {
 		return result, err
 	}
-	if err := store.EmbyShadowEpisodes.SetLastSynced(store.DB, embyShadowSyncStateName, now); err != nil {
+	if err := store.EmbyShadowEpisodes.SetLastSynced(db, embyShadowSyncStateName, syncStartedAt); err != nil {
 		return result, err
 	}
 	if result.Full {
-		deleted, err := store.EmbyShadowEpisodes.DeleteStale(store.DB, now.Add(-24*time.Hour))
+		deleted, err := store.EmbyShadowEpisodes.DeleteStale(db, syncStartedAt.Add(-24*time.Hour))
 		if err != nil {
 			return result, err
 		}
@@ -210,23 +295,15 @@ func triggerEmbyShadowSync(c *gin.Context) {
 		return
 	}
 	defer embyShadowMu.Unlock()
-	ctx, cancel := context.WithTimeout(c.Request.Context(), embyShadowSyncTimeout)
+	// 与 HTTP 请求生命周期解耦，避免用户关闭页面、刷新或反向代理超时导致全量同步半途中止。
+	ctx, cancel := context.WithTimeout(context.Background(), embyShadowSyncTimeout)
 	defer cancel()
 	result, err := syncEmbyShadow(ctx, true)
 	if err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
 	}
-	hexlog.New("success", "emby", "emby.shadow_sync").
-		Narrative("Emby 影子库手动全量同步完成：扫描 %d 集，新增入库 %d 集，清理过期 %d 集", result.Total, result.Saved, result.Stale).
-		Metric("扫描", fmt.Sprintf("%d 集", result.Total)).
-		Metric("新增", fmt.Sprintf("%d 集", result.Saved), "good").
-		Metric("清理", fmt.Sprintf("%d 集", result.Stale)).
-		Group("同步", hexlog.F("模式", "全量"), hexlog.F("触发", "手动")).
-		Data("total", result.Total).
-		Data("saved", result.Saved).
-		Data("stale", result.Stale).
-		Emit(store)
+	emitEmbyShadowSyncLog("全量", "手动", result)
 	c.JSON(200, gin.H{"result": result})
 }
 
@@ -258,34 +335,61 @@ func runEmbyShadowSync(reason string, full bool) {
 	if result.Full {
 		mode = "全量"
 	}
-	hexlog.New("success", "emby", "emby.shadow_sync").
-		Narrative("Emby 影子库%s同步完成（%s）：扫描 %d 集，新增入库 %d 集，清理过期 %d 集", mode, firstNonEmpty(reason, "自动"), result.Total, result.Saved, result.Stale).
+	emitEmbyShadowSyncLog(mode, firstNonEmpty(reason, "自动"), result)
+}
+
+func emitEmbyShadowSyncLog(mode, trigger string, result embyShadowSyncResult) {
+	entry := hexlog.New("success", "emby", "emby.shadow_sync")
+	if result.SkippedNoTMDB > 0 {
+		entry.Narrative("Emby 影子库%s同步完成（%s）：扫描 %d 集，新增入库 %d 集，清理过期 %d 集，跳过无 TMDB 剧集 %d 集", mode, trigger, result.Total, result.Saved, result.Stale, result.SkippedNoTMDB)
+	} else {
+		entry.Narrative("Emby 影子库%s同步完成（%s）：扫描 %d 集，新增入库 %d 集，清理过期 %d 集", mode, trigger, result.Total, result.Saved, result.Stale)
+	}
+	entry.
 		Metric("扫描", fmt.Sprintf("%d 集", result.Total)).
 		Metric("新增", fmt.Sprintf("%d 集", result.Saved), "good").
-		Metric("清理", fmt.Sprintf("%d 集", result.Stale)).
-		Group("同步", hexlog.F("模式", mode), hexlog.F("触发", firstNonEmpty(reason, "自动"))).
+		Metric("清理", fmt.Sprintf("%d 集", result.Stale))
+	if result.SkippedNoTMDB > 0 {
+		entry.Metric("无 TMDB 跳过", fmt.Sprintf("%d 集", result.SkippedNoTMDB), "warn")
+	}
+	entry.
+		Group("同步", hexlog.F("模式", mode), hexlog.F("触发", trigger)).
 		Data("total", result.Total).
 		Data("saved", result.Saved).
 		Data("stale", result.Stale).
+		Data("skipped_no_tmdb", result.SkippedNoTMDB).
 		Emit(store)
 }
 
-func embyEpisodeTMDBID(item emby.EpisodeLibraryItem, client *emby.Client, seriesTMDB map[string]int, ctx context.Context) int {
-	seriesID := strings.TrimSpace(item.SeriesID)
-	if seriesID == "" || client == nil {
-		return 0
+func embyEpisodeSpan(item emby.EpisodeLibraryItem) int {
+	if item.IndexNumberEnd <= item.IndexNumber {
+		return 1
 	}
-	if id, ok := seriesTMDB[seriesID]; ok {
-		return id
+	span := item.IndexNumberEnd - item.IndexNumber + 1
+	if span > maxEmbyMultiEpisodeSpan {
+		return maxEmbyMultiEpisodeSpan
 	}
-	seriesTMDB[seriesID] = 0
-	series, err := client.ItemProviderIDs(ctx, seriesID)
-	if err != nil {
-		return 0
+	return span
+}
+
+func expandEmbyShadowEpisodes(item emby.EpisodeLibraryItem, tmdbID int, seenAt time.Time) []database.EmbyShadowEpisode {
+	span := embyEpisodeSpan(item)
+	out := make([]database.EmbyShadowEpisode, 0, span)
+	for offset := 0; offset < span; offset++ {
+		out = append(out, database.EmbyShadowEpisode{
+			ItemID:            item.ID,
+			SeriesID:          item.SeriesID,
+			SeriesName:        item.SeriesName,
+			TMDBID:            tmdbID,
+			SeasonNumber:      item.ParentIndexNumber,
+			EpisodeNumber:     item.IndexNumber + offset,
+			Path:              item.Path,
+			EmbyDateCreated:   item.DateCreated,
+			EmbyDateLastSaved: item.DateLastSaved,
+			SeenAt:            seenAt,
+		})
 	}
-	id := embyProviderTMDBID(series.ProviderIDs)
-	seriesTMDB[seriesID] = id
-	return id
+	return out
 }
 
 func dedupeEmbyShadowEpisodes(episodes []database.EmbyShadowEpisode) []database.EmbyShadowEpisode {

@@ -157,3 +157,48 @@ func tableModelColumnNames(t *testing.T, db *gorm.DB, model any) []string {
 	}
 	return append([]string(nil), stmt.Schema.DBNames...)
 }
+
+func TestRepairCurrentSchemaDowngradesUniqueEmbyShadowItemIndex(t *testing.T) {
+	db := openStartupTestDB(t)
+	if err := RepairCurrentSchema(db); err != nil {
+		t.Fatalf("initial RepairCurrentSchema failed: %v", err)
+	}
+	// 模拟老版本数据库：先删普通索引，建回 UNIQUE INDEX idx_emby_shadow_episode_item。
+	if err := db.Exec(`DROP INDEX IF EXISTS idx_emby_shadow_episode_item`).Error; err != nil {
+		t.Fatalf("drop index: %v", err)
+	}
+	if err := db.Exec(`CREATE UNIQUE INDEX idx_emby_shadow_episode_item ON emby_shadow_episodes(item_id)`).Error; err != nil {
+		t.Fatalf("create legacy unique index: %v", err)
+	}
+	if err := db.Create(&EmbyShadowEpisode{
+		ItemID:        "legacy-multi",
+		SeriesID:      "series-1",
+		SeriesName:    "Show",
+		TMDBID:        500,
+		SeasonNumber:  1,
+		EpisodeNumber: 1,
+	}).Error; err != nil {
+		t.Fatalf("seed legacy episode: %v", err)
+	}
+
+	if err := RepairCurrentSchema(db); err != nil {
+		t.Fatalf("RepairCurrentSchema downgrade failed: %v", err)
+	}
+
+	ddl := indexDDL(t, db, "idx_emby_shadow_episode_item")
+	if ddl == "" || strings.Contains(strings.ToUpper(ddl), "UNIQUE") {
+		t.Fatalf("idx_emby_shadow_episode_item DDL = %q, want non-unique index", ddl)
+	}
+
+	// 同一个 ItemID 展开第 2 集应能成功写入。
+	if err := db.Create(&EmbyShadowEpisode{
+		ItemID:        "legacy-multi",
+		SeriesID:      "series-1",
+		SeriesName:    "Show",
+		TMDBID:        500,
+		SeasonNumber:  1,
+		EpisodeNumber: 2,
+	}).Error; err != nil {
+		t.Fatalf("insert second episode with same item_id failed: %v", err)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestUsersReadsDisabledPolicy(t *testing.T) {
@@ -177,5 +178,138 @@ func TestItemProviderIDsReadsSeriesTMDB(t *testing.T) {
 	}
 	if got := item.ProviderIDs["Tmdb"]; got != "323686" {
 		t.Fatalf("Tmdb = %q, want 323686", got)
+	}
+}
+
+func TestTVEpisodesForShadowParsesMultiEpisodeAndMissingSeason(t *testing.T) {
+	var sortBy, sortOrder string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sortBy = r.URL.Query().Get("SortBy")
+		sortOrder = r.URL.Query().Get("SortOrder")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Items": []map[string]any{
+				{
+					"Id":                "ep-multi",
+					"SeriesId":          "s-1",
+					"SeriesName":        "Show A",
+					"ParentIndexNumber": 1,
+					"IndexNumber":       1,
+					"IndexNumberEnd":    3,
+					"Path":              "/Show A/S01E01-E03.strm",
+				},
+				{
+					// 缺少 ParentIndexNumber（单季未标季号）应默认归入第 1 季
+					"Id":          "ep-no-season",
+					"SeriesId":    "s-2",
+					"SeriesName":  "Show B",
+					"IndexNumber": 5,
+					"Path":        "/Show B/E05.strm",
+				},
+				{
+					// 显式标为 0（Specials）仍应跳过
+					"Id":                "ep-special",
+					"SeriesId":          "s-2",
+					"SeriesName":        "Show B",
+					"ParentIndexNumber": 0,
+					"IndexNumber":       1,
+					"Path":              "/Show B/S00E01.strm",
+				},
+				{
+					// 翻页重复项应去重
+					"Id":                "ep-multi",
+					"SeriesId":          "s-1",
+					"SeriesName":        "Show A",
+					"ParentIndexNumber": 1,
+					"IndexNumber":       1,
+					"IndexNumberEnd":    3,
+					"Path":              "/Show A/S01E01-E03.strm",
+				},
+			},
+			"TotalRecordCount": 4,
+		})
+	}))
+	defer server.Close()
+
+	items, err := NewClient(server.URL, "token").TVEpisodesForShadow(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("TVEpisodesForShadow() error = %v", err)
+	}
+	if sortBy != "SeriesName,ParentIndexNumber,IndexNumber,DateCreated" {
+		t.Fatalf("SortBy = %q", sortBy)
+	}
+	if sortOrder != "Ascending,Ascending,Ascending,Ascending" {
+		t.Fatalf("SortOrder = %q", sortOrder)
+	}
+	if len(items) != 2 {
+		t.Fatalf("len(items) = %d, want 2: %#v", len(items), items)
+	}
+	if items[0].ID != "ep-multi" || items[0].IndexNumber != 1 || items[0].IndexNumberEnd != 3 {
+		t.Fatalf("items[0] = %#v, want ep-multi E01-E03", items[0])
+	}
+	if items[1].ID != "ep-no-season" || items[1].ParentIndexNumber != 1 || items[1].IndexNumber != 5 {
+		t.Fatalf("items[1] = %#v, want ep-no-season defaulted to S01E05", items[1])
+	}
+}
+
+func TestItemsProviderIDsBatchesAndReturnsError(t *testing.T) {
+	var gotIDs string
+	fail := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		gotIDs = r.URL.Query().Get("Ids")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Items": []map[string]any{
+				{"Id": "s-1", "Name": "A", "Type": "Series", "ProviderIds": map[string]string{"Tmdb": "101"}},
+				{"Id": "s-2", "Name": "B", "Type": "Series", "ProviderIds": map[string]string{"Tmdb": "202"}},
+			},
+		})
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "token")
+	got, err := client.ItemsProviderIDs(context.Background(), []string{"s-1", "s-2", "s-1"})
+	if err != nil {
+		t.Fatalf("ItemsProviderIDs() error = %v", err)
+	}
+	if gotIDs != "s-1,s-2" {
+		t.Fatalf("Ids query = %q, want s-1,s-2", gotIDs)
+	}
+	if got["s-1"].ProviderIDs["Tmdb"] != "101" || got["s-2"].ProviderIDs["Tmdb"] != "202" {
+		t.Fatalf("got = %#v", got)
+	}
+
+	fail = true
+	if _, err := client.ItemsProviderIDs(context.Background(), []string{"s-1"}); err == nil {
+		t.Fatal("ItemsProviderIDs() error = nil on HTTP 500, want error")
+	}
+}
+
+func TestSeriesUpdatedAfterSendsMinDateLastSaved(t *testing.T) {
+	var minDate string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("IncludeItemTypes") != "Series" {
+			t.Fatalf("IncludeItemTypes = %q, want Series", r.URL.Query().Get("IncludeItemTypes"))
+		}
+		minDate = r.URL.Query().Get("MinDateLastSaved")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Items":            []map[string]any{{"Id": "s-1", "Name": "A", "ProviderIds": map[string]string{"Tmdb": "123"}}},
+			"TotalRecordCount": 1,
+		})
+	}))
+	defer server.Close()
+
+	since := time.Date(2026, 6, 5, 12, 0, 0, 0, time.UTC)
+	items, err := NewClient(server.URL, "token").SeriesUpdatedAfter(context.Background(), &since)
+	if err != nil {
+		t.Fatalf("SeriesUpdatedAfter() error = %v", err)
+	}
+	if minDate != since.Format(time.RFC3339) {
+		t.Fatalf("MinDateLastSaved = %q, want %q", minDate, since.Format(time.RFC3339))
+	}
+	if len(items) != 1 || items[0].ID != "s-1" {
+		t.Fatalf("items = %#v", items)
 	}
 }

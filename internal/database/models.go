@@ -95,7 +95,7 @@ func (EmbyPathCache) TableName() string { return "emby_path_cache" }
 
 type EmbyShadowEpisode struct {
 	ID                uint       `gorm:"primaryKey" json:"id"`
-	ItemID            string     `gorm:"uniqueIndex:idx_emby_shadow_episode_item;size:64" json:"item_id"`
+	ItemID            string     `gorm:"index:idx_emby_shadow_episode_item;size:64" json:"item_id"`
 	SeriesID          string     `gorm:"index:idx_emby_shadow_episode_series;size:64" json:"series_id"`
 	SeriesName        string     `gorm:"size:512" json:"series_name"`
 	TMDBID            int        `gorm:"index:idx_emby_shadow_episode_tmdb;uniqueIndex:idx_emby_shadow_episode_unique" json:"tmdb_id"`

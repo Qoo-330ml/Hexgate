@@ -336,5 +336,20 @@ func registerEmbyShadowSyncScheduler() {
 			logger.Infof("已注册 Emby 影子库定时同步任务 | 计划=每 30 分钟 | 调度ID=%d", id)
 			rememberScheduledTask(id, "Emby 影子库同步")
 		}
+
+		// 每日凌晨 04:20 自动执行一次全量对账，避开整点/半点增量任务撞锁，
+		// 兜底补齐历史漏集并清理已从 Emby 删除的过期条目。
+		fullID, fullErr := cronScheduler.AddFunc("0 20 4 * * *", func() {
+			go runEmbyShadowSync("定时全量", true)
+		})
+		if fullErr != nil {
+			hexlog.New("error", "emby", "cron.register_failed").
+				Narrative("注册 Emby 影子库每日全量同步任务失败").
+				Error(fullErr).
+				Emit(store)
+		} else {
+			logger.Infof("已注册 Emby 影子库每日全量同步任务 | 计划=每日 04:20 | 调度ID=%d", fullID)
+			rememberScheduledTask(fullID, "Emby 影子库全量同步")
+		}
 	}
 }

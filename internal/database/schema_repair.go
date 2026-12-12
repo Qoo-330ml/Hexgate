@@ -2,6 +2,7 @@ package database
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database/migration"
 	"gorm.io/gorm"
@@ -52,6 +53,28 @@ func ensureBaselineSchema(db *gorm.DB) error {
 		if err := db.Exec(stmt).Error; err != nil {
 			return fmt.Errorf("ensure custom index failed: %w", err)
 		}
+	}
+	if err := ensureEmbyShadowItemIndexNonUnique(db); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ensureEmbyShadowItemIndexNonUnique 将旧版库中 emby_shadow_episodes.item_id 的唯一索引
+// 幂等降级为普通索引，使多集连播文件（IndexNumber..IndexNumberEnd）可以展开为多条集数记录。
+func ensureEmbyShadowItemIndexNonUnique(db *gorm.DB) error {
+	var ddl string
+	if err := db.Raw("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_emby_shadow_episode_item'").Scan(&ddl).Error; err != nil {
+		return fmt.Errorf("inspect idx_emby_shadow_episode_item failed: %w", err)
+	}
+	if !strings.Contains(strings.ToUpper(ddl), "UNIQUE") {
+		return nil
+	}
+	if err := db.Exec(`DROP INDEX IF EXISTS idx_emby_shadow_episode_item`).Error; err != nil {
+		return fmt.Errorf("drop unique idx_emby_shadow_episode_item failed: %w", err)
+	}
+	if err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_emby_shadow_episode_item ON emby_shadow_episodes(item_id)`).Error; err != nil {
+		return fmt.Errorf("recreate non-unique idx_emby_shadow_episode_item failed: %w", err)
 	}
 	return nil
 }

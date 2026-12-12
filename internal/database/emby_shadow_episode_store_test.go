@@ -172,3 +172,54 @@ func TestEmbyShadowEpisodeStoreCountCreatedBetween(t *testing.T) {
 		t.Fatalf("count = %d, want 1", got)
 	}
 }
+
+func TestEmbyShadowEpisodeStoreUpsertBatchSupportsMultiEpisodeSameItemID(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	if err := db.AutoMigrate(&EmbyShadowEpisode{}, &EmbyShadowSyncState{}); err != nil {
+		t.Fatalf("migrate test db: %v", err)
+	}
+
+	store := NewEmbyShadowEpisodeStore()
+	now := time.Now()
+	// 同一多集文件 item-multi 展开为 S01E01-E03。
+	if err := store.UpsertBatch(db, []EmbyShadowEpisode{
+		{ItemID: "item-multi", SeriesID: "series-1", SeriesName: "Show", TMDBID: 300, SeasonNumber: 1, EpisodeNumber: 1, Path: "/S01E01-E03.strm", SeenAt: now},
+		{ItemID: "item-multi", SeriesID: "series-1", SeriesName: "Show", TMDBID: 300, SeasonNumber: 1, EpisodeNumber: 2, Path: "/S01E01-E03.strm", SeenAt: now},
+		{ItemID: "item-multi", SeriesID: "series-1", SeriesName: "Show", TMDBID: 300, SeasonNumber: 1, EpisodeNumber: 3, Path: "/S01E01-E03.strm", SeenAt: now},
+	}); err != nil {
+		t.Fatalf("upsert multi-episode item: %v", err)
+	}
+
+	got, err := store.ListEpisodes(db, 300, 1)
+	if err != nil {
+		t.Fatalf("list episodes: %v", err)
+	}
+	if len(got) != 3 || got[0].EpisodeNumber != 1 || got[1].EpisodeNumber != 2 || got[2].EpisodeNumber != 3 {
+		t.Fatalf("got episodes = %#v, want E01..E03", got)
+	}
+
+	// 若该 item-multi 后续被修正为仅包含 S01E01-E02（且更换 TMDB=301），旧的 3 条应全部替换为新的 2 条。
+	if err := store.UpsertBatch(db, []EmbyShadowEpisode{
+		{ItemID: "item-multi", SeriesID: "series-1", SeriesName: "Show", TMDBID: 301, SeasonNumber: 1, EpisodeNumber: 1, Path: "/S01E01-E02.strm", SeenAt: now},
+		{ItemID: "item-multi", SeriesID: "series-1", SeriesName: "Show", TMDBID: 301, SeasonNumber: 1, EpisodeNumber: 2, Path: "/S01E01-E02.strm", SeenAt: now},
+	}); err != nil {
+		t.Fatalf("replace multi-episode item: %v", err)
+	}
+	oldEps, err := store.ListEpisodes(db, 300, 1)
+	if err != nil {
+		t.Fatalf("list old episodes: %v", err)
+	}
+	if len(oldEps) != 0 {
+		t.Fatalf("old episodes = %d, want 0", len(oldEps))
+	}
+	newEps, err := store.ListEpisodes(db, 301, 1)
+	if err != nil {
+		t.Fatalf("list new episodes: %v", err)
+	}
+	if len(newEps) != 2 || newEps[0].EpisodeNumber != 1 || newEps[1].EpisodeNumber != 2 {
+		t.Fatalf("new episodes = %#v, want E01..E02", newEps)
+	}
+}
