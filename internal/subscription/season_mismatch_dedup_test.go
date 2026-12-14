@@ -597,3 +597,160 @@ func TestZeroConfigSamePathAutoStagingAndInstanceLocalPathMapping(t *testing.T) 
 		t.Fatalf("expected instance local_save_path health check OK, got %+v", checks2)
 	}
 }
+
+func TestPTDeliveryAcceptsFansubBracketedSeason3Episode14(t *testing.T) {
+	tmdbID := 94669
+	meta := &fakeMetaProvider{
+		details: map[int]*organizer.TMDBSubscriptionDetails{
+			tmdbID: {
+				Kind:             "tv",
+				TMDBID:           tmdbID,
+				Title:            "无职转生～到了异世界就拿出真本事～",
+				OriginalTitle:    "無職転生 ～異世界行ったら本気だす～",
+				Year:             2021,
+				OriginalLanguage: "ja",
+				Status:           "Returning Series",
+				Aliases: []string{
+					"Mushoku Tensei",
+					"Mushoku Tensei: Jobless Reincarnation",
+					"Mushoku Tensei: Isekai Ittara Honki Dasu",
+				},
+				Seasons: []organizer.TMDBSubscriptionSeason{
+					{
+						SeasonNumber: 2,
+						Name:         "Season 2",
+						AirDate:      "2023-07-03",
+						EpisodeCount: 14,
+						Episodes: []organizer.TMDBSubscriptionEpisode{
+							{Number: 14, Name: "S2E14", AirDate: "2024-04-14"},
+						},
+					},
+					{
+						SeasonNumber: 3,
+						Name:         "Season 3",
+						AirDate:      "2026-07-04",
+						EpisodeCount: 14,
+						Episodes: []organizer.TMDBSubscriptionEpisode{
+							{Number: 14, Name: "S3E14", AirDate: "2026-10-10"},
+						},
+					},
+				},
+			},
+		},
+	}
+	svc, store := newTestService(t, meta)
+	dlID := "qb-mushoku-tsdm"
+	cfg := &gcfg.Config{
+		Organizer: gcfg.OrganizerConfig{TMDBAPIKey: "demo"},
+		Plugins: gcfg.PluginsConfig{
+			Instances: []gcfg.PluginInstance{
+				{ID: "openlist-main", Name: "OpenList", Type: "openlist", Enabled: true},
+				{ID: dlID, Name: "qB", Type: "qbittorrent", Category: "downloader", Enabled: true},
+			},
+		},
+		Subscription: gcfg.SubscriptionConfig{
+			Enabled:              true,
+			DefaultStorageID:     "openlist-main",
+			DefaultDownloaderID:  dlID,
+			DefaultDeliveryOrder: []string{"pt_upload"},
+		},
+	}
+	svc.cfgGetter = func() *gcfg.Config { return cfg }
+	dl := newFakeDownloaderCatalog()
+	dl.downloaders = []DownloaderInstanceDescriptor{{ID: dlID, Name: "qB Mushoku", PluginType: "qbittorrent"}}
+	svc.SetDownloaderCatalog(dl)
+	svc.SetDeliveryBackend(&fakeDeliveryBackend{provider: "openlist"})
+
+	// Subscribe to BOTH Season 2 and Season 3 so singleSeason==0 and seasonHint/explicit parsing are exercised.
+	detail, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind:          "tv",
+		TMDBID:        tmdbID,
+		SelectionMode: "smart",
+		Seasons:       []int{2, 3},
+	})
+	if err != nil {
+		t.Fatalf("CreateSubscription: %v", err)
+	}
+
+	tsdmTitle := "【TSDM字幕组】[无职转生 第三季 ～到了异世界就拿出真本事～][14][MP4][WebRip][HEVC-10bit 1080p][AAC 128kbps][简日双语内嵌][无职転生Ⅲ ～异世界行ったら本気だす～][Mushoku Tensei III: Isekai Ittara Honki Dasu"
+	rawTSDM := buildTestTorrentRaw(tsdmTitle, []struct {
+		path   string
+		length int64
+	}{
+		{path: "【TSDM字幕组】[无职转生 第三季 ～到了异世界就拿出真本事～][14][MP4][WebRip][HEVC-10bit 1080p][AAC 128kbps][简日双语内嵌].mp4", length: 500_000_000},
+	}, "ptsite")
+	tMeta, err := vfsplugin.ParseTorrentMeta(rawTSDM)
+	if err != nil {
+		t.Fatalf("ParseTorrentMeta: %v", err)
+	}
+	svc.SetSourceCatalog(&fakeSourceCatalog{
+		sources: []SourceInstanceDescriptor{{ID: "pt-tsdm", Name: "PTSite", PluginType: "pt"}},
+		payload: func(_ context.Context, _ string, _ vfsplugin.SourcePayloadRequest) (*vfsplugin.SourcePayloadResponse, error) {
+			return &vfsplugin.SourcePayloadResponse{
+				Kind:       "torrent",
+				PayloadB64: base64.StdEncoding.EncodeToString(rawTSDM),
+				InfoHash:   tMeta.InfoHash,
+			}, nil
+		},
+	})
+
+	seed := 30
+	free := 0.0
+	_, err = svc.IngestSourceItems(context.Background(), "pt-tsdm", []vfsplugin.SourceItem{
+		{
+			ExternalID:     "tsdm-s3e14",
+			SourceKind:     "torrent",
+			Provider:       "ptsite",
+			Title:          tsdmTitle,
+			DownloadURL:    "https://ptsite.example/download.php?id=tsdm-s3e14",
+			Seeders:        &seed,
+			DownloadFactor: &free,
+		},
+	}, false)
+	if err != nil {
+		t.Fatalf("IngestSourceItems: %v", err)
+	}
+
+	rep, err := svc.SearchAndDispatchSubscription(context.Background(), detail.ID, true)
+	if err != nil {
+		t.Fatalf("SearchAndDispatchSubscription: %v", err)
+	}
+	if rep.DispatchedUnits != 1 || len(dl.submitCalls) != 1 {
+		t.Fatalf("expected S03E14 TSDM torrent to dispatch 1 unit & 1 submit, got dispatched=%d submits=%d", rep.DispatchedUnits, len(dl.submitCalls))
+	}
+
+	var wanted []database.SubscriptionWantedItem
+	_ = store.DB.Where("subscription_id = ? AND in_scope = ?", detail.ID, true).Order("season_number ASC, episode_number ASC").Find(&wanted).Error
+	if len(wanted) != 28 {
+		t.Fatalf("expected 28 wanted items (S02E01-14 + S03E01-14), got %d", len(wanted))
+	}
+	var s2e14, s3e14 *database.SubscriptionWantedItem
+	for i := range wanted {
+		w := &wanted[i]
+		if w.SeasonNumber == 2 && w.EpisodeNumber == 14 {
+			s2e14 = w
+		}
+		if w.SeasonNumber == 3 && w.EpisodeNumber == 14 {
+			s3e14 = w
+			continue
+		}
+		if w.Status != database.WantedStatusWanted {
+			t.Fatalf("expected non-target S%02dE%02d to remain wanted, got %s", w.SeasonNumber, w.EpisodeNumber, w.Status)
+		}
+	}
+	if s2e14 == nil || s3e14 == nil {
+		t.Fatalf("expected both S02E14 and S03E14 in wanted list")
+	}
+	if s3e14.Status != database.WantedStatusDownloading {
+		t.Fatalf("expected S03E14 to transition to downloading, got %s", s3e14.Status)
+	}
+
+	// Verify seasonHint fallback when inner filename omits season while torrent title specifies Season 3.
+	media := &database.MediaItem{Kind: "tv"}
+	idxs, matched := matchDownloaderFilesToWantedWithHint(media, []vfsplugin.DownloaderFile{
+		{Index: 0, Name: "[TSDM][Mushoku Tensei][14][MP4][WebRip][1080p].mp4", Size: 500_000_000},
+	}, []database.SubscriptionWantedItem{*s2e14, *s3e14}, 3)
+	if len(idxs) != 1 || len(matched) != 1 || matched[0].SeasonNumber != 3 || matched[0].EpisodeNumber != 14 {
+		t.Fatalf("expected seasonHint=3 to match S03E14, got idxs=%v matched=%+v", idxs, matched)
+	}
+}

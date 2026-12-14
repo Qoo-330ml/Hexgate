@@ -442,7 +442,7 @@ func (s *Service) executePTDelivery(
 					IncludeFiles: true,
 				})
 				if tErr == nil && task != nil && len(task.Files) > 0 {
-					newIndices, matchedUnits := matchDownloaderFilesToWanted(media, task.Files, units)
+					newIndices, matchedUnits := matchDownloaderFilesToWantedWithHint(media, task.Files, units, sc.parsed.Season)
 					if len(newIndices) > 0 && len(matchedUnits) > 0 {
 						claimedIDs, cErr := s.store.Subscriptions.ClaimWantedItems(
 							s.store.DB,
@@ -517,7 +517,11 @@ func (s *Service) executePTDelivery(
 		}
 		videoCount := countVideoFiles(dlFiles)
 		if videoCount > 0 {
-			idxs, matched := matchDownloaderFilesToWanted(media, dlFiles, units)
+			seasonHint := sc.parsed.Season
+			if seasonHint <= 0 && strings.TrimSpace(payload.Name) != "" {
+				seasonHint = matcher.ParseCandidate(matcher.CandidateInput{Title: payload.Name}).Season
+			}
+			idxs, matched := matchDownloaderFilesToWantedWithHint(media, dlFiles, units, seasonHint)
 			if len(idxs) == 0 || len(matched) == 0 {
 				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 					SubscriptionID: sub.ID,
@@ -668,7 +672,7 @@ func (s *Service) executePTDelivery(
 				}
 				return 0, attempt, fmt.Errorf("挑集模式获取种子文件列表失败: %w", gErr)
 			}
-			selected, _ = matchDownloaderFilesToWanted(media, task.Files, units)
+			selected, _ = matchDownloaderFilesToWantedWithHint(media, task.Files, units, sc.parsed.Season)
 			if len(selected) == 0 && countVideoFiles(task.Files) > 0 {
 				if attempt.OwnedByHexgate {
 					_, _ = s.downloaders.DeleteTasks(ctx, dlID, vfsplugin.DownloaderDeleteRequest{
@@ -1736,6 +1740,10 @@ func (s *Service) cancelSiblingTrialsForOriginal(ctx context.Context, orig *data
 }
 
 func matchDownloaderFilesToWanted(media *database.MediaItem, files []vfsplugin.DownloaderFile, pending []database.SubscriptionWantedItem) ([]int, []database.SubscriptionWantedItem) {
+	return matchDownloaderFilesToWantedWithHint(media, files, pending, 0)
+}
+
+func matchDownloaderFilesToWantedWithHint(media *database.MediaItem, files []vfsplugin.DownloaderFile, pending []database.SubscriptionWantedItem, seasonHint int) ([]int, []database.SubscriptionWantedItem) {
 	if media.Kind == "movie" {
 		var best *vfsplugin.DownloaderFile
 		for i := range files {
@@ -1774,7 +1782,9 @@ func matchDownloaderFilesToWanted(media *database.MediaItem, files []vfsplugin.D
 		p := matcher.ParseCandidate(matcher.CandidateInput{Title: f.Name})
 		sn := p.Season
 		if sn <= 0 {
-			if singleSeason > 0 {
+			if seasonHint > 0 {
+				sn = seasonHint
+			} else if singleSeason > 0 {
 				sn = singleSeason
 			} else {
 				sn = 1

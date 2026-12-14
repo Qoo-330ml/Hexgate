@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	candidateParseVersion = 2
+	candidateParseVersion = 3
 	// defaultPassiveFeedAirLeadDays wakes sleeping subscriptions this many calendar days
 	// ahead of the next episode/movie air date to absorb timezone offsets and early leaks.
 	defaultPassiveFeedAirLeadDays = 1

@@ -30,7 +30,7 @@ var (
 	cjkEpRangeRE   = regexp.MustCompile(`第\s*(\d{1,4})\s*[-~至]\s*(\d{1,4})\s*[集话話]`)
 	cjkTotalEpRE   = regexp.MustCompile(`全\s*(\d{1,4})\s*[集话話]`)
 	cjkUpToEpRE    = regexp.MustCompile(`(?:更至|更新至|至)\s*第?\s*(\d{1,4})\s*[集话話]`)
-	cjkNumSeasonRE = regexp.MustCompile(`第\s*([一二三四五六七八九十两兩]{1,3})\s*季`)
+	cjkNumSeasonRE = regexp.MustCompile(`第\s*([一二三四五六七八九十两兩]{1,3})\s*[季期]`)
 	completePackRE = regexp.MustCompile(`(?i)(?:\bcomplete\b|全集|全季|合集|整季)`)
 )
 
@@ -173,15 +173,22 @@ func extractTitleSegments(title, subtitle string) []string {
 			}
 		}
 	}
-	seen := make(map[string]bool, len(raw))
-	out := make([]string, 0, len(raw))
-	for _, s := range raw {
+	seen := make(map[string]bool, len(raw)*2)
+	out := make([]string, 0, len(raw)*2)
+	addSeg := func(s string) {
+		s = strings.TrimSpace(s)
 		norm := NormalizeTitle(s)
 		if norm == "" || seen[norm] {
-			continue
+			return
 		}
 		seen[norm] = true
 		out = append(out, s)
+	}
+	for _, s := range raw {
+		addSeg(s)
+		if cjkNumSeasonRE.MatchString(s) {
+			addSeg(cjkNumSeasonRE.ReplaceAllString(s, " "))
+		}
 	}
 	return out
 }
@@ -312,23 +319,62 @@ func parseChineseSeasonNumber(raw string) int {
 	return 0
 }
 
+func extractSeasonFromParentDirs(path string) int {
+	norm := strings.ReplaceAll(path, "\\", "/")
+	idx := strings.LastIndex(norm, "/")
+	if idx <= 0 {
+		return 0
+	}
+	parts := strings.Split(norm[:idx], "/")
+	for i := len(parts) - 1; i >= 0; i-- {
+		seg := strings.TrimSpace(parts[i])
+		if seg == "" {
+			continue
+		}
+		pd := organizer.ParseMediaName(seg)
+		if pd.SeasonExplicit && pd.Season > 0 {
+			return pd.Season
+		}
+		if s := extractCJKNumSeason(seg); s > 0 {
+			return s
+		}
+	}
+	return 0
+}
+
+func extractUnicodeRomanSeason(text string) int {
+	roman := map[rune]int{
+		'Ⅱ': 2, 'Ⅲ': 3, 'Ⅳ': 4, 'Ⅴ': 5, 'Ⅵ': 6,
+	}
+	for _, r := range text {
+		if s, ok := roman[r]; ok {
+			return s
+		}
+	}
+	return 0
+}
+
 // extractEpisodesFromText parses single episode, episode ranges, and season-pack indicators.
 func extractEpisodesFromText(title, subtitle string, seasonHint, episodeHint int) (season int, episodes []int, isPack bool, maxEpHint int) {
 	combined := strings.TrimSpace(title + " " + subtitle)
 	p := organizer.ParseMediaName(title)
-	season = p.Season
+	if p.SeasonExplicit {
+		season = p.Season
+	}
+	if season == 0 {
+		season = extractSeasonFromParentDirs(title)
+	}
 	if season == 0 {
 		season = extractCJKNumSeason(title)
 	}
 	if season == 0 && subtitle != "" {
 		ps := organizer.ParseMediaName(subtitle)
-		season = ps.Season
+		if ps.SeasonExplicit {
+			season = ps.Season
+		}
 		if season == 0 {
 			season = extractCJKNumSeason(subtitle)
 		}
-	}
-	if season == 0 && seasonHint > 0 {
-		season = seasonHint
 	}
 
 	epSet := map[int]bool{}
@@ -412,6 +458,13 @@ func extractEpisodesFromText(title, subtitle string, seasonHint, episodeHint int
 				maxEpHint = ep
 			}
 		}
+	}
+
+	if len(epSet) > 0 && season == 0 {
+		season = extractUnicodeRomanSeason(combined)
+	}
+	if season == 0 && seasonHint > 0 {
+		season = seasonHint
 	}
 
 	if len(epSet) > 0 {

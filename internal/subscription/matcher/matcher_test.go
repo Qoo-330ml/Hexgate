@@ -247,3 +247,45 @@ func TestParseCandidateCJKNumeralSeason(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCandidateFansubBracketedEpisodeAndIdentity(t *testing.T) {
+	tsdmTitle := "【TSDM字幕组】[无职转生 第三季 ～到了异世界就拿出真本事～][14][MP4][WebRip][HEVC-10bit 1080p][AAC 128kbps][简日双语内嵌][无职転生Ⅲ ～异世界行ったら本気だす～][Mushoku Tensei III: Isekai Ittara Honki Dasu"
+	p := ParseCandidate(CandidateInput{Title: tsdmTitle})
+	if p.Season != 3 || len(p.Episodes) != 1 || p.Episodes[0] != 14 || p.IsSeasonPack {
+		t.Fatalf("expected S03E14 single episode, got S=%d E=%v pack=%v", p.Season, p.Episodes, p.IsSeasonPack)
+	}
+
+	media := MediaIdentity{
+		Kind:          "tv",
+		Title:         "无职转生～到了异世界就拿出真本事～",
+		OriginalTitle: "無職転生 ～異世界行ったら本気だす～",
+		Year:          2021,
+		Aliases:       []string{"Mushoku Tensei", "Mushoku Tensei: Isekai Ittara Honki Dasu"},
+	}
+	m := MatchIdentity(media, CandidateInput{Title: tsdmTitle}, p)
+	if !m.Matched || m.Season != 3 || len(m.Episodes) != 1 || m.Episodes[0] != 14 {
+		t.Fatalf("expected MatchIdentity S03E14 match, got %+v", m)
+	}
+
+	// Unmarked inner file with only episode number must leave Season=0 so caller fallback (seasonHint/singleSeason) works.
+	unmarked := ParseCandidate(CandidateInput{Title: "[TSDM][Mushoku Tensei][14][MP4][1080p].mp4"})
+	if unmarked.Season != 0 || len(unmarked.Episodes) != 1 || unmarked.Episodes[0] != 14 {
+		t.Fatalf("expected Season=0 Episodes=[14] for unmarked anime file, got S=%d E=%v", unmarked.Season, unmarked.Episodes)
+	}
+
+	// Unicode Roman numeral with episode number resolves Season=3, while movie without episode stays Season=0.
+	romanEp := ParseCandidate(CandidateInput{Title: "[TSDM][无职転生Ⅲ][14][MP4][1080p].mp4"})
+	if romanEp.Season != 3 || len(romanEp.Episodes) != 1 || romanEp.Episodes[0] != 14 {
+		t.Fatalf("expected S03E14 for Unicode Roman numeral anime episode, got S=%d E=%v", romanEp.Season, romanEp.Episodes)
+	}
+	romanMovie := ParseCandidate(CandidateInput{Title: "教父Ⅱ 1974 1080p BluRay"})
+	if romanMovie.Season != 0 || len(romanMovie.Episodes) != 0 {
+		t.Fatalf("expected Season=0 Episodes=[] for Roman numeral movie, got S=%d E=%v", romanMovie.Season, romanMovie.Episodes)
+	}
+
+	// Parent directory season should be picked up when filename itself omits season.
+	dirEp := ParseCandidate(CandidateInput{Title: "Mushoku.Tensei.S03/[TSDM][14][1080p].mp4"})
+	if dirEp.Season != 3 || len(dirEp.Episodes) != 1 || dirEp.Episodes[0] != 14 {
+		t.Fatalf("expected S03E14 from parent dir season, got S=%d E=%v", dirEp.Season, dirEp.Episodes)
+	}
+}

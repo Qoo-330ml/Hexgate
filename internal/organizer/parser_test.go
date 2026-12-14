@@ -929,6 +929,8 @@ func TestSeasonDirectoryNumberKeepsExplicitZeroSeason(t *testing.T) {
 		{"Staffel 2", 2, true},
 		{"第0季", 0, true},
 		{"第12季", 12, true},
+		{"第三季", 3, true},
+		{"第十二季", 12, true},
 		{"花儿与少年 (2014)", 0, false},
 	}
 	for _, tt := range cases {
@@ -936,5 +938,126 @@ func TestSeasonDirectoryNumberKeepsExplicitZeroSeason(t *testing.T) {
 		if ok != tt.wantOK || (ok && got != tt.want) {
 			t.Errorf("seasonDirectoryNumber(%q) = (%d, %v), want (%d, %v)", tt.name, got, ok, tt.want, tt.wantOK)
 		}
+	}
+}
+
+func TestParseMediaNameFansubBracketedEpisodesAndSeasons(t *testing.T) {
+	cases := []struct {
+		name               string
+		wantSeason         int
+		wantSeasonExplicit bool
+		wantEpisode        int
+	}{
+		{
+			name:               "【TSDM字幕组】[无职转生 第三季 ～到了异世界就拿出真本事～][14][MP4][WebRip][HEVC-10bit 1080p][AAC 128kbps][简日双语内嵌][无职転生Ⅲ ～异世界行ったら本気だす～][Mushoku Tensei III: Isekai Ittara Honki Dasu.mp4",
+			wantSeason:         3,
+			wantSeasonExplicit: true,
+			wantEpisode:        14,
+		},
+		{
+			name:               "[ANi] 无职转生 第三季 - 14 [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4",
+			wantSeason:         3,
+			wantSeasonExplicit: true,
+			wantEpisode:        14,
+		},
+		{
+			name:               "[桜都字幕组] [无职转生 3rd Season] [14v2] [1080p] [简体内嵌].mp4",
+			wantSeason:         3,
+			wantSeasonExplicit: true,
+			wantEpisode:        14,
+		},
+		{
+			name:               "[SweetSub][Mushoku Tensei S3][14END][WebRip][1080P].mkv",
+			wantSeason:         3,
+			wantSeasonExplicit: true,
+			wantEpisode:        14,
+		},
+		{
+			name:               "[TSDM][无职转生][S03][EP14][1080p].mp4",
+			wantSeason:         3,
+			wantSeasonExplicit: true,
+			wantEpisode:        14,
+		},
+		{
+			name:               "[字幕组][某某番 第三期][08][简日内嵌].mp4",
+			wantSeason:         3,
+			wantSeasonExplicit: true,
+			wantEpisode:        8,
+		},
+		{
+			name:               "[LoliHouse] Mushoku Tensei [14][WebRip 1080p HEVC-10bit AAC].mkv",
+			wantSeason:         1,
+			wantSeasonExplicit: false,
+			wantEpisode:        14,
+		},
+		{
+			name:               "某某剧 第三季 第14话 1080p.mp4",
+			wantSeason:         3,
+			wantSeasonExplicit: true,
+			wantEpisode:        14,
+		},
+		{
+			name:               "Show.S03.2026.EP14.1080p.WEB-DL.mkv",
+			wantSeason:         3,
+			wantSeasonExplicit: true,
+			wantEpisode:        14,
+		},
+		// Negative / anti-false-positive cases
+		{
+			name:               "无职转生 第三季 全14集 1080p.mkv",
+			wantSeason:         3,
+			wantSeasonExplicit: true,
+			wantEpisode:        0,
+		},
+		{
+			name:               "某某剧 全14集 1080p.mkv",
+			wantSeason:         0,
+			wantSeasonExplicit: false,
+			wantEpisode:        0,
+		},
+		{
+			name:               "Mushoku Tensei 01-24 [1080p][HEVC].mkv",
+			wantSeason:         0,
+			wantSeasonExplicit: false,
+			wantEpisode:        0,
+		},
+		{
+			name:               "The Matrix (1999) [60fps] [10bit] [1080p] [MP4].mkv",
+			wantSeason:         0,
+			wantSeasonExplicit: false,
+			wantEpisode:        0,
+		},
+		{
+			name:               "Some Movie 2024 H.265 10 bit AAC.mkv",
+			wantSeason:         0,
+			wantSeasonExplicit: false,
+			wantEpisode:        0,
+		},
+		{
+			name:               "教父Ⅱ 1974 1080p BluRay.mkv",
+			wantSeason:         0,
+			wantSeasonExplicit: false,
+			wantEpisode:        0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseMediaName(tc.name)
+			if got.Season != tc.wantSeason || got.SeasonExplicit != tc.wantSeasonExplicit || got.Episode != tc.wantEpisode {
+				t.Fatalf("ParseMediaName(%q) = (S=%d explicit=%v E=%d), want (S=%d explicit=%v E=%d)",
+					tc.name, got.Season, got.SeasonExplicit, got.Episode, tc.wantSeason, tc.wantSeasonExplicit, tc.wantEpisode)
+			}
+		})
+	}
+
+	// Verify bracketed technical tags (codec/audio/color depth/fps) are also extracted cleanly.
+	tsdm := ParseMediaName("【TSDM字幕组】[无职转生 第三季 ～到了异世界就拿出真本事～][14][MP4][WebRip][HEVC-10bit 1080p][AAC 128kbps][简日双语内嵌].mp4")
+	if tsdm.Quality != "1080p" || tsdm.Source != "WEBRip" || tsdm.VideoCodec != "HEVC" || tsdm.AudioCodec != "AAC" || tsdm.ColorDepth != "10-bit" {
+		t.Fatalf("unexpected bracketed tech tags: %+v", tsdm)
+	}
+	matrix := ParseMediaName("The Matrix (1999) [60fps] [10bit] [1080p] [MP4].mkv")
+	if matrix.FrameRate != "60fps" || matrix.ColorDepth != "10-bit" || matrix.Quality != "1080p" {
+		t.Fatalf("unexpected bracketed fps/bit tags: %+v", matrix)
 	}
 }
