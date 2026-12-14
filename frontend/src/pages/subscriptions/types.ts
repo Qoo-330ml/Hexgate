@@ -251,11 +251,40 @@ export type SubscriptionDetail = SubscriptionSummary & {
 export type SubscriptionActivity = {
   id: number
   subscription_id: number
+  wanted_item_id?: number
   event_type: string
   dedupe_key?: string
   repeat_count: number
   summary: string
   details_json?: string
+  created_at: string
+  updated_at: string
+}
+
+export type SubscriptionAttempt = {
+  id: number
+  subscription_id: number
+  candidate_id?: number
+  candidate_fingerprint: string
+  units_json: string
+  delivery_method: string
+  owned_by_hexgate: boolean
+  target_storage_id: string
+  downloader_id: string
+  info_hash: string
+  offline_task_id: string
+  save_path: string
+  selected_files_json: string
+  stage_local_path: string
+  remote_path: string
+  pipeline_job_id?: number
+  status: string
+  replaced_attempt_id?: number
+  last_downloaded_bytes: number
+  stalled_since?: string
+  quality_json: string
+  failure_reason: string
+  blacklisted: boolean
   created_at: string
   updated_at: string
 }

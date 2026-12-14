@@ -16,36 +16,51 @@ export default function DiscoverHub() {
     setSearchParams({ tab: next }, { replace: true })
   }
 
+  const hubNav = (
+    <SegmentedControl<DiscoverTab>
+      value={tab}
+      onChange={setTab}
+      options={[
+        { value: "subs", label: "资源订阅" },
+        { value: "hexpool", label: "HexPool 协作" },
+      ]}
+    />
+  )
+
+  const settingsAction = (
+    <Button
+      variant="outline"
+      size="sm"
+      className="h-8 rounded-full px-3 text-xs"
+      onClick={() => navigate(tab === "hexpool" ? "/settings/hexpool" : "/settings/extensions")}
+    >
+      <Settings className="h-3.5 w-3.5" />
+      {tab === "hexpool" ? "HexPool 设置" : "源插件与下载器"}
+    </Button>
+  )
+
+  if (tab === "subs") {
+    return <SubscriptionsPage embedded hubNav={hubNav} settingsAction={settingsAction} />
+  }
+
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-3 sm:gap-4">
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-start justify-between gap-3 sm:gap-4">
         <div className="min-w-0">
-          <h1 className="text-[22px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">订阅与协作</h1>
-          <p className="mt-0.5 sm:mt-1 text-[12.5px] sm:text-[13px] text-muted-foreground">
-            影视自动追更与 HexPool 协作秒传工作台，源插件与下载器已统一收拢至设置中心
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="text-[22px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">订阅与协作</h1>
+            {hubNav}
+          </div>
+          <p className="mt-1 text-[12.5px] text-muted-foreground">
+            HexPool 协作秒传工作台，节点与同步策略已统一收拢至设置中心
           </p>
         </div>
-        <div className="flex w-full sm:w-auto flex-wrap items-center gap-2">
-          <SegmentedControl<DiscoverTab>
-            value={tab}
-            onChange={setTab}
-            options={[
-              { value: "subs", label: "资源订阅" },
-              { value: "hexpool", label: "HexPool 协作" },
-            ]}
-          />
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => navigate(tab === "hexpool" ? "/settings/hexpool" : "/settings/extensions")}
-          >
-            <Settings className="h-3.5 w-3.5" />
-            {tab === "hexpool" ? "HexPool 设置" : "源插件与下载器"}
-          </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {settingsAction}
         </div>
       </div>
 
-      {tab === "subs" ? <SubscriptionsPage embedded /> : <HexPoolPage mode="workspace" />}
+      <HexPoolPage mode="workspace" />
     </div>
   )
 }

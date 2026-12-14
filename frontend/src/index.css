@@ -234,3 +234,25 @@
 .pt-safe {
   padding-top: env(safe-area-inset-top, 0px);
 }
+
+/* 三段语义进度条：等待入库斜纹动效 */
+@keyframes hg-stripe-slide {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 20px 0;
+  }
+}
+
+.hg-stripe-waiting {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    #0ea5e9,
+    #0ea5e9 5px,
+    #38bdf8 5px,
+    #38bdf8 10px
+  );
+  background-size: 20px 20px;
+  animation: hg-stripe-slide 1.4s linear infinite;
+}

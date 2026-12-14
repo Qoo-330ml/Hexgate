@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { DownloadCloud, Plus, RefreshCw, Rss } from "lucide-react"
+import { DownloadCloud, FlaskConical, Plus, RefreshCw, Rss } from "lucide-react"
 import { apiFetch } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
@@ -14,9 +14,10 @@ import type { ResourceCandidate } from "./types"
 
 type Props = {
   onDispatched?: () => void
+  onEvaluateCandidate?: (candidate: ResourceCandidate) => void
 }
 
-export default function CandidatesPanel({ onDispatched }: Props) {
+export default function CandidatesPanel({ onDispatched, onEvaluateCandidate }: Props) {
   const { toast } = useToast()
   const [candidates, setCandidates] = useState<ResourceCandidate[]>([])
   const [query, setQuery] = useState("")
@@ -166,9 +167,22 @@ export default function CandidatesPanel({ onDispatched }: Props) {
                     {c.tmdb_id ? <Badge variant="teal">TMDB #{c.tmdb_id}</Badge> : null}
                     <span className="break-all text-[11px] text-muted-foreground">源：{c.source_instance_id || "-"}</span>
                   </div>
-                  <span className="text-[11px] text-muted-foreground">
-                    {new Date(c.last_seen_at).toLocaleString()}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    {onEvaluateCandidate && (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={() => onEvaluateCandidate(c)}
+                      >
+                        <FlaskConical className="h-3 w-3" />
+                        送入演练
+                      </Button>
+                    )}
+                    <span className="text-[11px] text-muted-foreground">
+                      {new Date(c.last_seen_at).toLocaleString()}
+                    </span>
+                  </div>
                 </div>
                 <p className="mt-1.5 font-medium text-foreground break-all">{c.title}</p>
                 {c.download_url && (
