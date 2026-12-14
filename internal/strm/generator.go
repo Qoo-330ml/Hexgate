@@ -317,7 +317,7 @@ func WriteStrmFilesDetailed(redirectHost string, mode string, stripPrefix int, a
 		strmRelPath, strmFullPath, err := resolveStrmOutputPath(relPath, outputDir)
 		if err != nil {
 			failed++
-			log("失败 (路径非法): %s | %v", strmRelPath, err)
+			log("跳过非法路径 %s：%v", strmRelPath, err)
 			continue
 		}
 
@@ -354,12 +354,12 @@ func WriteStrmFilesDetailed(redirectHost string, mode string, stripPrefix int, a
 
 		if err := os.MkdirAll(filepath.Dir(strmFullPath), 0755); err != nil {
 			failed++
-			log("失败 (创建目录): %s | %v", strmRelPath, err)
+			log("创建目录失败 %s：%v", strmRelPath, err)
 			continue
 		}
 		if err := os.WriteFile(strmFullPath, []byte(content), 0644); err != nil {
 			failed++
-			log("失败 (写入文件): %s | %v", strmRelPath, err)
+			log("写入 STRM 失败 %s：%v", strmRelPath, err)
 			continue
 		}
 		if exists {
@@ -384,10 +384,10 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 	if label == "" {
 		label = cleanRoot
 	}
-	log("═══ %s 增量 STRM ═══", label)
-	log("来源模板: %s", cleanRoot)
-	log("输出目录: %s", outputDir)
-	log("写入策略: %s | 剔除前缀: %d 级 | 链接形式: %s", humanStrmMode(task.Mode), task.StripPrefix, humanStrmFormat(task.StrmFormat))
+	log("◈ 增量 STRM 任务「%s」", label)
+	log("来源模板：%s", cleanRoot)
+	log("输出目录：%s", outputDir)
+	log("写入策略：%s，剔除前缀 %d 级，链接形式：%s", humanStrmMode(task.Mode), task.StripPrefix, humanStrmFormat(task.StrmFormat))
 
 	isCustomStorage := strings.TrimSpace(task.StorageType) != "" && !strings.EqualFold(strings.TrimSpace(task.StorageType), "115")
 	strmFormat := strings.ToLower(strings.TrimSpace(task.StrmFormat))
@@ -423,7 +423,7 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 			file, err := drv.GetFileByPath(ctx, entry.Path)
 			if err != nil {
 				stats.Failed++
-				log("失败（获取 PickCode）: %s | 原因=%v", entry.Path, err)
+				log("获取 PickCode 失败 %s：%v", entry.Path, err)
 				continue
 			}
 			if file == nil || file.IsDir() {
@@ -494,7 +494,7 @@ func DownloadMetadataFiles(ctx context.Context, drv StrmDriver, stripPrefix int,
 		localPath, err := safeOutputPath(outputDir, relPath)
 		if err != nil {
 			failed++
-			log("元数据失败 (路径非法): %s | %v", relPath, err)
+			log("元数据路径非法 %s：%v", relPath, err)
 			continue
 		}
 		exists := false
@@ -512,7 +512,7 @@ func DownloadMetadataFiles(ctx context.Context, drv StrmDriver, stripPrefix int,
 			file, err := pathCache.resolveFile(ctx, entry.Path)
 			if err != nil {
 				failed++
-				log("元数据获取文件信息失败: %s | %v", entry.Path, err)
+				log("获取元数据文件信息失败 %s：%v", entry.Path, err)
 				continue
 			}
 			pickCode = file.PickCode
@@ -525,20 +525,20 @@ func DownloadMetadataFiles(ctx context.Context, drv StrmDriver, stripPrefix int,
 
 		if err := downloadLimiter.Wait(ctx); err != nil {
 			failed++
-			log("元数据获取下载链接已取消: %s | %v", entry.Path, err)
+			log("元数据下载已取消 %s：%v", entry.Path, err)
 			return
 		}
 		// STRM 元数据批量下载属于后台任务：显式标记为低优先级，避免与播放取链抢 115 限速队列。
 		info, err := downloader.DownloadInfo(vfs.WithBackgroundPriority(ctx), pickCode)
 		if err != nil {
 			failed++
-			log("元数据获取下载链接失败: %s | %v", entry.Path, err)
+			log("获取元数据下载链接失败 %s：%v", entry.Path, err)
 			continue
 		}
 
 		if err := downloadFile(ctx, client, info, localPath); err != nil {
 			failed++
-			log("元数据下载失败: %s | %v", relPath, err)
+			log("元数据下载失败 %s：%v", relPath, err)
 			continue
 		}
 
@@ -732,10 +732,10 @@ func GenerateForPath(ctx context.Context, drv StrmDriver, rootPath, outputDir st
 	if label == "" {
 		label = cleanRoot
 	}
-	log("═══ %s ═══", label)
-	log("来源目录: %s", cleanRoot)
-	log("输出目录: %s", outputDir)
-	log("写入策略: %s | 剔除前缀: %d 级 | 链接形式: %s", humanStrmMode(task.Mode), task.StripPrefix, humanStrmFormat(task.StrmFormat))
+	log("◈ STRM 任务「%s」", label)
+	log("来源目录：%s", cleanRoot)
+	log("输出目录：%s", outputDir)
+	log("写入策略：%s，剔除前缀 %d 级，链接形式：%s", humanStrmMode(task.Mode), task.StripPrefix, humanStrmFormat(task.StrmFormat))
 
 	var target *vfs.File
 	var err error

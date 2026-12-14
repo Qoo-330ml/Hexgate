@@ -153,7 +153,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 							if fileName != "" {
 								resp.Header.Set("Content-Disposition", buildContentDisposition(fileName))
 							}
-							debugLogf("[redir302] %s rewrite PlaybackInfo STRM to CDN | item=%s source=%s trace=%s pipeline=%t -> %s\n",
+							debugLogf("[hexgate·302] %s PlaybackInfo 已改写为直链 item=%s source=%s trace=%s pipeline=%t -> %s\n",
 								time.Now().Format("15:04:05"), itemID, source115, trace, usedPipeline, safeCDNURLForLog(directURL))
 							r.logger.Info("已将 PlaybackInfo 中的 STRM 改写为直链",
 								zap.String("item", itemID),
@@ -173,7 +173,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 				resp.Header.Del("Content-Encoding")
 				resp.Header.Del("Content-Length")
 				resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
-				debugLogf("[redir302] %s rewrite non-standard PlaybackInfo STRM to Emby | item=%s\n", time.Now().Format("15:04:05"), itemID)
+				debugLogf("[hexgate·302] %s PlaybackInfo 非标准 STRM 改写回 Emby item=%s\n", time.Now().Format("15:04:05"), itemID)
 				r.logger.Info("已将非标准 STRM 的 PlaybackInfo 改写回 Emby 代理", zap.String("item", itemID))
 			}
 		}
@@ -189,7 +189,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 			resp.Header.Del("Content-Encoding")
 			resp.Header.Del("Content-Length")
 			resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
-			debugLogf("[redir302] %s rewrite PlaybackInfo STRM host | item=%s host=%s\n", time.Now().Format("15:04:05"), itemID, req.Host)
+			debugLogf("[hexgate·302] %s PlaybackInfo 重写主机地址 item=%s host=%s\n", time.Now().Format("15:04:05"), itemID, req.Host)
 			r.logger.Info("已重写 PlaybackInfo 中的 STRM 主机地址", zap.String("item", itemID), zap.String("host", req.Host))
 		}
 	}
@@ -727,7 +727,7 @@ func (r *Redir302) lookupEmbyItem115Path(ctx context.Context, itemID string) str
 	if r.store != nil {
 		if dbPath, err := r.store.GetEmbyPath(itemID); err == nil && dbPath != "" {
 			r.embyPathCache.Store(cacheKey, dbPath)
-			debugLogf("[redir302] %s Emby path DB hit: item=%s -> %s\n", time.Now().Format("15:04:05"), itemID, dbPath)
+			debugLogf("[hexgate·302] %s 命中 Emby 路径数据库缓存 item=%s -> %s\n", time.Now().Format("15:04:05"), itemID, dbPath)
 			return dbPath
 		}
 	}
@@ -740,7 +740,7 @@ func (r *Redir302) lookupEmbyItem115Path(ctx context.Context, itemID string) str
 	if r.store != nil {
 		go r.store.SetEmbyPath(itemID, source115)
 	}
-	debugLogf("[redir302] %s Emby item %s -> source=%s\n", time.Now().Format("15:04:05"), itemID, source115)
+	debugLogf("[hexgate·302] %s Emby 媒体解析 item=%s -> %s\n", time.Now().Format("15:04:05"), itemID, source115)
 	return source115
 }
 
@@ -753,7 +753,7 @@ func (r *Redir302) fetchEmbyItem115Source(ctx context.Context, itemID, mediaSour
 		embyUserID = r.getEmbyUserID()
 	}
 	if embyUserID == "" {
-		debugLogf("[redir302] %s Emby user id is empty, cannot query item %s\n", time.Now().Format("15:04:05"), itemID)
+		debugLogf("[hexgate·302] %s Emby 用户 ID 为空，无法查询媒体 %s\n", time.Now().Format("15:04:05"), itemID)
 		return ""
 	}
 
@@ -761,28 +761,28 @@ func (r *Redir302) fetchEmbyItem115Source(ctx context.Context, itemID, mediaSour
 		embyURL, embyUserID, itemID, embyAPIKey)
 	req, err := http.NewRequestWithContext(ctx, "GET", queryURL, nil)
 	if err != nil {
-		debugLogf("[redir302] %s Emby API request error: %v\n", time.Now().Format("15:04:05"), err)
+		debugLogf("[hexgate·302] %s 构造 Emby API 请求失败：%v\n", time.Now().Format("15:04:05"), err)
 		return ""
 	}
 	req.Header.Set("X-Emby-Token", embyAPIKey)
 
 	resp, err := embyAPIHTTPClient.Do(req)
 	if err != nil {
-		debugLogf("[redir302] %s Emby API query failed: %v\n", time.Now().Format("15:04:05"), err)
+		debugLogf("[hexgate·302] %s 查询 Emby API 失败：%v\n", time.Now().Format("15:04:05"), err)
 		return ""
 	}
 	defer resp.Body.Close()
 
 	body, err := readLimitedBody(resp.Body, maxEmbyAPIResponseBytes)
 	if err != nil {
-		debugLogf("[redir302] %s Emby API response read error: %v\n", time.Now().Format("15:04:05"), err)
+		debugLogf("[hexgate·302] %s 读取 Emby API 响应失败：%v\n", time.Now().Format("15:04:05"), err)
 		return ""
 	}
-	debugLogf("[redir302] %s Emby API response status=%d body_preview=%s\n",
+	debugLogf("[hexgate·302] %s Emby API 响应 status=%d preview=%s\n",
 		time.Now().Format("15:04:05"), resp.StatusCode, string(body[:min(len(body), 100)]))
 
 	if resp.StatusCode != 200 {
-		debugLogf("[redir302] %s Emby API returned non-200: %d\n", time.Now().Format("15:04:05"), resp.StatusCode)
+		debugLogf("[hexgate·302] %s Emby API 返回非 200 状态码：%d\n", time.Now().Format("15:04:05"), resp.StatusCode)
 		return ""
 	}
 
@@ -793,16 +793,16 @@ func (r *Redir302) fetchEmbyItem115Source(ctx context.Context, itemID, mediaSour
 		} `json:"MediaSources"`
 	}
 	if err := json.Unmarshal(body, &item); err != nil {
-		debugLogf("[redir302] %s Emby API response parse error: %v\n", time.Now().Format("15:04:05"), err)
+		debugLogf("[hexgate·302] %s 解析 Emby API 响应失败：%v\n", time.Now().Format("15:04:05"), err)
 		return ""
 	}
 
 	if len(item.MediaSources) == 0 {
-		debugLogf("[redir302] %s Emby item %s has no MediaSources\n", time.Now().Format("15:04:05"), itemID)
+		debugLogf("[hexgate·302] %s Emby 媒体 %s 无可用 MediaSources\n", time.Now().Format("15:04:05"), itemID)
 		return ""
 	}
 	if requireRequestedSource && strings.TrimSpace(mediaSourceID) == "" && len(item.MediaSources) > 1 {
-		debugLogf("[redir302] %s Emby item %s has multiple MediaSources but request has no MediaSourceId\n", time.Now().Format("15:04:05"), itemID)
+		debugLogf("[hexgate·302] %s Emby 媒体 %s 存在多个 MediaSources 且请求未指定 MediaSourceId\n", time.Now().Format("15:04:05"), itemID)
 		return ""
 	}
 
@@ -818,7 +818,7 @@ func (r *Redir302) fetchEmbyItem115Source(ctx context.Context, itemID, mediaSour
 			}
 		}
 		if !found {
-			debugLogf("[redir302] %s Emby item %s requested MediaSource %s not found\n", time.Now().Format("15:04:05"), itemID, mediaSourceID)
+			debugLogf("[hexgate·302] %s Emby 媒体 %s 未找到请求的 MediaSource %s\n", time.Now().Format("15:04:05"), itemID, mediaSourceID)
 			return ""
 		}
 	}
@@ -826,7 +826,7 @@ func (r *Redir302) fetchEmbyItem115Source(ctx context.Context, itemID, mediaSour
 	msURL := mediaSource.Path
 	source115 := extract115SourceFromString(msURL, r.getStandardSTRMHost())
 	if source115 == "" {
-		debugLogf("[redir302] %s Emby item %s MediaSource has no path or pickcode param: %s\n", time.Now().Format("15:04:05"), itemID, msURL)
+		debugLogf("[hexgate·302] %s Emby 媒体 %s 的 MediaSource 不含 path 或 pickcode 参数：%s\n", time.Now().Format("15:04:05"), itemID, msURL)
 		return ""
 	}
 	return source115

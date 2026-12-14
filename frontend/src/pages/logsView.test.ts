@@ -2,15 +2,20 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import {
   buildLogViewModel,
+  formatClockTime,
+  formatDayGroupLabel,
   formatEntryForCopy,
   formatLogMetadata,
   formatLogTimestamp,
+  formatShortPathFlow,
   getCategoryStyle,
+  groupEntriesByDay,
   normalizeCategory,
   normalizeLogLevel,
   orderEntriesForDisplay,
   parseHexlogPayload,
   parseLogMessage,
+  resolveChannelCategoryQuery,
   splitHighlightSegments,
   type LogEntry,
 } from "./logsView.ts"
@@ -156,4 +161,48 @@ test("formatEntryForCopy and formatLogMetadata produce Hexgate narrative output"
   assert.ok(hexCopied.includes("· 文件：无职转生 - S03E01.mkv（1.84 GB）"))
   assert.ok(hexCopied.includes("· 归档路径：未整理/无职转生 S03E01.mkv ➔ video/每日更新/tv/日番/无职转生 (2021)/Season 3"))
   assert.ok(hexCopied.includes("· 归属：任务 每日整理 (#0) · 存储 115主号 (115)"))
+})
+
+test("resolveChannelCategoryQuery maps domain channels and sub-category overrides", () => {
+  assert.equal(resolveChannelCategoryQuery("all", ""), "")
+  assert.equal(resolveChannelCategoryQuery("pipeline", ""), "organizer,strm,upload,download,file")
+  assert.equal(resolveChannelCategoryQuery("pipeline", "STRM"), "strm")
+  assert.equal(resolveChannelCategoryQuery("storage", ""), "115,hexpool")
+})
+
+test("groupEntriesByDay clusters consecutive logs by local calendar day with friendly labels", () => {
+  const now = new Date(2026, 11, 14, 12, 0, 0)
+  const today1 = new Date(2026, 11, 14, 11, 30, 5).toISOString()
+  const today2 = new Date(2026, 11, 14, 9, 5, 1).toISOString()
+  const yesterday = new Date(2026, 11, 13, 21, 0, 0).toISOString()
+  const earlier = new Date(2025, 0, 8, 8, 15, 0).toISOString()
+
+  assert.equal(formatClockTime(today1), "11:30:05")
+  assert.equal(formatDayGroupLabel(today1, now), "今天")
+  assert.equal(formatDayGroupLabel(yesterday, now), "昨天")
+  assert.equal(formatDayGroupLabel(earlier, now), "2025 年 1 月 8 日")
+
+  const groups = groupEntriesByDay(
+    [
+      { id: 4, time: today1, level: "info", category: "system", message: "a" },
+      { id: 3, time: today2, level: "info", category: "system", message: "b" },
+      { id: 2, time: yesterday, level: "warn", category: "115", message: "c" },
+      { id: 1, time: earlier, level: "error", category: "strm", message: "d" },
+    ],
+    now,
+  )
+  assert.equal(groups.length, 3)
+  assert.equal(groups[0].label, "今天")
+  assert.equal(groups[0].entries.length, 2)
+  assert.equal(groups[1].label, "昨天")
+  assert.equal(groups[2].label, "2025 年 1 月 8 日")
+})
+
+test("formatShortPathFlow produces compact leaf-to-leaf path preview", () => {
+  assert.equal(
+    formatShortPathFlow({ from: "/downloads/raw/movie.mkv", to: "/media/movies/Inception (2010)" }),
+    "movie.mkv ➔ Inception (2010)",
+  )
+  assert.equal(formatShortPathFlow({ to: "/media/tv/Show" }), "Show")
+  assert.equal(formatShortPathFlow(undefined), "")
 })

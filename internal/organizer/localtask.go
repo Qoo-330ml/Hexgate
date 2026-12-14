@@ -346,14 +346,31 @@ func (s *Service) RunLocalTaskAndHint(ctx context.Context, index int, hint *Medi
 	}
 
 	elapsed := time.Since(startTime).Round(time.Millisecond)
-	s.emitEvent(ctx, hexlog.New("success", "organizer", "organizer.local_complete").
-		Narrative("本地整理任务「%s」完成（%s）：电影 %d 部、剧集 %d 部，成功 %d、跳过 %d、失败 %d，耗时 %s",
-			taskDisplayName, opName, stats.movieCount, stats.tvCount, stats.success, stats.skipped, stats.failed, hexlog.FormatDuration(elapsed)).
+	localSummary := hexlog.SummarizeCounts(
+		hexlog.CountPart{Label: "归档", Count: stats.success, Unit: "项"},
+		hexlog.CountPart{Label: "跳过", Count: stats.skipped, Unit: "项"},
+		hexlog.CountPart{Label: "失败", Count: stats.failed, Unit: "项"},
+	)
+	localNarrative := fmt.Sprintf("本地整理「%s」（%s）巡检完毕，无新增变更", taskDisplayName, opName)
+	if stats.success > 0 || stats.failed > 0 {
+		localNarrative = fmt.Sprintf("本地整理「%s」（%s）完成：%s", taskDisplayName, opName, localSummary)
+	} else if stats.skipped > 0 {
+		localNarrative = fmt.Sprintf("本地整理「%s」（%s）无新增变更，跳过 %d 项", taskDisplayName, opName, stats.skipped)
+	}
+	localEv := hexlog.New("success", "organizer", "organizer.local_complete").
+		Narrative("%s", localNarrative).
 		Duration(elapsed).
-		FlowLabeled("本地整理", task.SourcePath, firstNonEmptyOrg(task.TVDestPath, task.MovieDestPath)).
-		Metric("成功", fmt.Sprintf("%d", stats.success), "good").
-		Metric("跳过", fmt.Sprintf("%d", stats.skipped)).
-		Metric("失败", fmt.Sprintf("%d", stats.failed)).
+		FlowLabeled("本地整理", task.SourcePath, firstNonEmptyOrg(task.TVDestPath, task.MovieDestPath))
+	if stats.success > 0 {
+		localEv.Metric("归档", fmt.Sprintf("+%d", stats.success), "good")
+	}
+	if stats.skipped > 0 {
+		localEv.Metric("跳过", fmt.Sprintf("%d", stats.skipped))
+	}
+	if stats.failed > 0 {
+		localEv.Metric("失败", fmt.Sprintf("%d", stats.failed), "bad")
+	}
+	s.emitEvent(ctx, localEv.
 		Group("媒体统计",
 			hexlog.F("电影", fmt.Sprintf("%d 部", stats.movieCount)),
 			hexlog.F("剧集", fmt.Sprintf("%d 部", stats.tvCount)),
@@ -444,13 +461,30 @@ func (s *Service) runManualLocalTask(ctx context.Context, cfg *gcfg.Config, inde
 	}
 
 	elapsed := time.Since(startTime).Round(time.Millisecond)
-	s.emitEvent(ctx, hexlog.New("success", "organizer", "organizer.local_complete").
-		Narrative("手动本地整理任务「%s」完成（%s）：电影 %d 部、剧集 %d 部，成功 %d、跳过 %d、失败 %d，耗时 %s",
-			taskDisplayName, opName, stats.movieCount, stats.tvCount, stats.success, stats.skipped, stats.failed, hexlog.FormatDuration(elapsed)).
-		Duration(elapsed).
-		Metric("成功", fmt.Sprintf("%d", stats.success), "good").
-		Metric("跳过", fmt.Sprintf("%d", stats.skipped)).
-		Metric("失败", fmt.Sprintf("%d", stats.failed)).
+	manualLocalSummary := hexlog.SummarizeCounts(
+		hexlog.CountPart{Label: "归档", Count: stats.success, Unit: "项"},
+		hexlog.CountPart{Label: "跳过", Count: stats.skipped, Unit: "项"},
+		hexlog.CountPart{Label: "失败", Count: stats.failed, Unit: "项"},
+	)
+	manualLocalNarrative := fmt.Sprintf("手动本地整理「%s」（%s）完成，无新增变更", taskDisplayName, opName)
+	if stats.success > 0 || stats.failed > 0 {
+		manualLocalNarrative = fmt.Sprintf("手动本地整理「%s」（%s）完成：%s", taskDisplayName, opName, manualLocalSummary)
+	} else if stats.skipped > 0 {
+		manualLocalNarrative = fmt.Sprintf("手动本地整理「%s」（%s）无新增变更，跳过 %d 项", taskDisplayName, opName, stats.skipped)
+	}
+	manualLocalEv := hexlog.New("success", "organizer", "organizer.local_complete").
+		Narrative("%s", manualLocalNarrative).
+		Duration(elapsed)
+	if stats.success > 0 {
+		manualLocalEv.Metric("归档", fmt.Sprintf("+%d", stats.success), "good")
+	}
+	if stats.skipped > 0 {
+		manualLocalEv.Metric("跳过", fmt.Sprintf("%d", stats.skipped))
+	}
+	if stats.failed > 0 {
+		manualLocalEv.Metric("失败", fmt.Sprintf("%d", stats.failed), "bad")
+	}
+	s.emitEvent(ctx, manualLocalEv.
 		Group("媒体统计",
 			hexlog.F("电影", fmt.Sprintf("%d 部", stats.movieCount)),
 			hexlog.F("剧集", fmt.Sprintf("%d 部", stats.tvCount)),

@@ -577,12 +577,12 @@ func (s *Store) RunCleanup() error {
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 			if s.logger != nil {
-				s.logger.Warnf("清理过期数据失败 | 类别=%s | 错误=%v", name, err)
+				s.logger.Warnf("清理过期「%s」失败：%v", name, err)
 			}
 			return
 		}
 		if s.logger != nil && n > 0 {
-			s.logger.Infof("已清理过期数据 | 类别=%s | 数量=%d 条", name, n)
+			s.logger.Infof("已清理过期「%s」共 %d 条", name, n)
 		}
 	}
 

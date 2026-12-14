@@ -499,6 +499,29 @@ func FormatDuration(d time.Duration) string {
 	return fmt.Sprintf("%dh %dm %ds", hours, remMins, secs)
 }
 
+// CountPart 表示叙事摘要中的一个非零计数片段。
+type CountPart struct {
+	Label string
+	Count int
+	Unit  string
+}
+
+// SummarizeCounts 仅拼接计数大于 0 的片段，避免在主句中罗列大量“0 项”噪音。
+func SummarizeCounts(parts ...CountPart) string {
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p.Count <= 0 || strings.TrimSpace(p.Label) == "" {
+			continue
+		}
+		if strings.TrimSpace(p.Unit) != "" {
+			out = append(out, fmt.Sprintf("%s %d %s", p.Label, p.Count, p.Unit))
+		} else {
+			out = append(out, fmt.Sprintf("%s %d", p.Label, p.Count))
+		}
+	}
+	return strings.Join(out, "、")
+}
+
 // PathLeaf 返回路径最后一段名称，便于在自然叙事中简洁指代目标目录或文件名。
 func PathLeaf(p string) string {
 	clean := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"), "/")

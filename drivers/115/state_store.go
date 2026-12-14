@@ -148,7 +148,7 @@ func (s *stateStore) Flush() {
 
 	if pcSnap != nil {
 		if err := writeAtomicJSON(filepath.Join(dir, "path_pickcode.json"), pcSnap); err != nil {
-			log.Printf("[115-state] 写入 path_pickcode.json 失败: %v", err)
+			log.Printf("[hexgate·115] 写入 path_pickcode.json 失败：%v", err)
 			s.mu.Lock()
 			s.dirtyPickCode = true
 			s.mu.Unlock()
@@ -156,7 +156,7 @@ func (s *stateStore) Flush() {
 	}
 	if guestSnap != nil {
 		if err := writeAtomicJSON(filepath.Join(dir, "guest_files.json"), guestSnap); err != nil {
-			log.Printf("[115-state] 写入 guest_files.json 失败: %v", err)
+			log.Printf("[hexgate·115] 写入 guest_files.json 失败：%v", err)
 			s.mu.Lock()
 			s.dirtyGuest = true
 			s.mu.Unlock()
@@ -164,7 +164,7 @@ func (s *stateStore) Flush() {
 	}
 	if tokSnap != nil {
 		if err := writeAtomicJSON(filepath.Join(dir, "open_tokens.json"), tokSnap); err != nil {
-			log.Printf("[115-state] 写入 open_tokens.json 失败（可能导致 OAuth 刷新令牌丢失）: %v", err)
+			log.Printf("[hexgate·115] 写入 open_tokens.json 失败（可能导致 OAuth 刷新令牌丢失）：%v", err)
 			s.mu.Lock()
 			s.dirtyOpenTok = true
 			s.mu.Unlock()

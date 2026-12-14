@@ -246,9 +246,9 @@ func (p *ptInstance) tryConfirmMandatoryAnnouncement(ctx context.Context, pageRe
 	p.lastAnnouncementConfirmAt = time.Now()
 	summary := extractAnnouncementSummary(body)
 	if summary != "" {
-		fmt.Fprintf(os.Stderr, "[pt] 已自动确认站点 %s 的强制公告 | 接口=%s %s | 摘要=%s\n", p.siteCfg.ID, method, reqURL, summary)
+		fmt.Fprintf(os.Stderr, "[hexgate·pt] 已自动确认站点「%s」的强制公告（%s %s，摘要：%s）\n", p.siteCfg.ID, method, reqURL, summary)
 	} else {
-		fmt.Fprintf(os.Stderr, "[pt] 已自动确认站点 %s 的强制公告 | 接口=%s %s\n", p.siteCfg.ID, method, reqURL)
+		fmt.Fprintf(os.Stderr, "[hexgate·pt] 已自动确认站点「%s」的强制公告（%s %s）\n", p.siteCfg.ID, method, reqURL)
 	}
 	return true, nil
 }

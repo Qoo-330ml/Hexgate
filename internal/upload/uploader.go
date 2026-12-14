@@ -1424,8 +1424,17 @@ func (u *Uploader) logTaskCompletion(ctx context.Context, taskIndex int, task gc
 		taskDisplay = fmt.Sprintf("#%d", taskIndex)
 	}
 	if ctx.Err() != nil {
+		cancelSummary := hexlog.SummarizeCounts(
+			hexlog.CountPart{Label: "已上传", Count: progress.Completed},
+			hexlog.CountPart{Label: "跳过", Count: progress.Skipped},
+			hexlog.CountPart{Label: "失败", Count: progress.Failed},
+		)
+		cancelMsg := fmt.Sprintf("上传「%s」已取消", taskDisplay)
+		if cancelSummary != "" {
+			cancelMsg = fmt.Sprintf("上传「%s」已取消（%s）", taskDisplay, cancelSummary)
+		}
 		hexlog.New("warn", "upload", "upload.cancelled").
-			Narrative("上传任务「%s」已取消（总计 %d 个：已上传 %d、跳过 %d、失败 %d）", taskDisplay, progress.Total, progress.Completed, progress.Skipped, progress.Failed).
+			Narrative("%s", cancelMsg).
 			FlowLabeled("上传路径", task.LocalPath, task.RemotePath).
 			Group("归属", hexlog.F("任务", fmt.Sprintf("%s (#%d)", taskDisplay, taskIndex))).
 			Group("统计",
@@ -1438,10 +1447,8 @@ func (u *Uploader) logTaskCompletion(ctx context.Context, taskIndex int, task gc
 		return
 	}
 	level := "success"
-	status := "完成"
 	if progress.Failed > 0 {
 		level = "error"
-		status = "完成（存在失败）"
 	}
 	duration := time.Duration(0)
 	if progress.StartTime != nil && progress.EndTime != nil {
@@ -1465,18 +1472,40 @@ func (u *Uploader) logTaskCompletion(ctx context.Context, taskIndex int, task gc
 		})
 	}
 	sizeText := hexlog.FormatBytes(totalBytes)
-	sizePart := ""
-	if sizeText != "" {
-		sizePart = fmt.Sprintf("，共 %s", sizeText)
-	}
 	failed := failedFileSummary(progress.Files, 3)
 
+	var uploadNarrative string
+	switch {
+	case progress.Failed > 0:
+		summary := hexlog.SummarizeCounts(
+			hexlog.CountPart{Label: "上传", Count: progress.Completed, Unit: "个"},
+			hexlog.CountPart{Label: "跳过", Count: progress.Skipped, Unit: "个"},
+			hexlog.CountPart{Label: "失败", Count: progress.Failed, Unit: "个"},
+		)
+		uploadNarrative = fmt.Sprintf("上传「%s」存在失败：%s", taskDisplay, summary)
+	case progress.Completed > 0:
+		extra := ""
+		if sizeText != "" && progress.Skipped > 0 {
+			extra = fmt.Sprintf("（%s，跳过 %d 个）", sizeText, progress.Skipped)
+		} else if sizeText != "" {
+			extra = fmt.Sprintf("（%s）", sizeText)
+		} else if progress.Skipped > 0 {
+			extra = fmt.Sprintf("（跳过 %d 个）", progress.Skipped)
+		}
+		uploadNarrative = fmt.Sprintf("上传「%s」已送达 %d 个文件%s", taskDisplay, progress.Completed, extra)
+	default:
+		uploadNarrative = fmt.Sprintf("上传「%s」巡检完毕，%d 个文件均已存在", taskDisplay, progress.Total)
+	}
+
 	ev := hexlog.New(level, "upload", "upload.complete").
-		Narrative("上传任务「%s」%s：总计 %d 个文件%s（上传 %d、跳过 %d、失败 %d），耗时 %s",
-			taskDisplay, status, progress.Total, sizePart, progress.Completed, progress.Skipped, progress.Failed, durText).
+		Narrative("%s", uploadNarrative).
 		FlowLabeled("上传路径", task.LocalPath, task.RemotePath).
 		DurationText(durText).
-		Metric("上传", fmt.Sprintf("%d / %d", progress.Completed, progress.Total), "good").
+		Metric("上传", fmt.Sprintf("%d / %d", progress.Completed, progress.Total), "good")
+	if progress.Failed > 0 {
+		ev.Metric("失败", fmt.Sprintf("%d", progress.Failed), "bad")
+	}
+	ev.
 		Group("归属",
 			hexlog.F("任务", fmt.Sprintf("%s (#%d)", taskDisplay, taskIndex)),
 			hexlog.F("目标驱动", strings.TrimSpace(task.DriverName)),

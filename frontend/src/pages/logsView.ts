@@ -114,6 +114,94 @@ export const LOG_SEARCH_WINDOWS = [
   { value: "30", label: "近 30 天" },
 ] as const
 
+export type LogDomainChannelId = "all" | "pipeline" | "subscription" | "emby" | "storage" | "system"
+
+export interface LogDomainChannel {
+  id: LogDomainChannelId
+  label: string
+  categories: string[]
+}
+
+export const LOG_DOMAIN_CHANNELS: LogDomainChannel[] = [
+  { id: "all", label: "全部动态", categories: [] },
+  { id: "pipeline", label: "媒体管线", categories: ["organizer", "strm", "upload", "download", "file"] },
+  { id: "subscription", label: "订阅追踪", categories: ["subscription"] },
+  { id: "emby", label: "播放与风控", categories: ["emby", "playback", "ban", "user"] },
+  { id: "storage", label: "存储与 115", categories: ["115", "hexpool"] },
+  { id: "system", label: "系统运维", categories: ["system", "cron", "caddy", "proxy", "wechatwork"] },
+]
+
+export function resolveChannelCategoryQuery(
+  channelId: LogDomainChannelId,
+  subCategory: string,
+): string {
+  const normalizedSub = subCategory ? normalizeCategory(subCategory) : ""
+  if (normalizedSub) return normalizedSub
+  const channel = LOG_DOMAIN_CHANNELS.find(c => c.id === channelId)
+  if (!channel || channel.categories.length === 0) return ""
+  return channel.categories.join(",")
+}
+
+export function formatClockTime(timeStr: string): string {
+  const t = new Date(timeStr)
+  if (Number.isNaN(t.getTime())) return timeStr
+  return `${pad2(t.getHours())}:${pad2(t.getMinutes())}:${pad2(t.getSeconds())}`
+}
+
+export function formatDayGroupKey(timeStr: string): string {
+  const t = new Date(timeStr)
+  if (Number.isNaN(t.getTime())) return "unknown"
+  return `${t.getFullYear()}-${pad2(t.getMonth() + 1)}-${pad2(t.getDate())}`
+}
+
+export function formatDayGroupLabel(timeStr: string, now: Date = new Date()): string {
+  const t = new Date(timeStr)
+  if (Number.isNaN(t.getTime())) return "更早"
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const startOfEntry = new Date(t.getFullYear(), t.getMonth(), t.getDate()).getTime()
+  const diffDays = Math.round((startOfToday - startOfEntry) / 86400000)
+  if (diffDays === 0) return "今天"
+  if (diffDays === 1) return "昨天"
+  if (t.getFullYear() === now.getFullYear()) {
+    return `${t.getMonth() + 1} 月 ${t.getDate()} 日`
+  }
+  return `${t.getFullYear()} 年 ${t.getMonth() + 1} 月 ${t.getDate()} 日`
+}
+
+export interface LogDayGroup {
+  key: string
+  label: string
+  entries: LogEntry[]
+}
+
+export function groupEntriesByDay(entries: LogEntry[], now: Date = new Date()): LogDayGroup[] {
+  const groups: LogDayGroup[] = []
+  for (const entry of entries) {
+    const key = formatDayGroupKey(entry.time)
+    const last = groups[groups.length - 1]
+    if (last && last.key === key) {
+      last.entries.push(entry)
+    } else {
+      groups.push({
+        key,
+        label: formatDayGroupLabel(entry.time, now),
+        entries: [entry],
+      })
+    }
+  }
+  return groups
+}
+
+export function formatShortPathFlow(flow?: HexlogPathFlow): string {
+  if (!flow) return ""
+  const fromLeaf = pathLeaf(flow.from)
+  const toLeaf = pathLeaf(flow.to)
+  if (fromLeaf && toLeaf && fromLeaf !== toLeaf) {
+    return `${fromLeaf} ➔ ${toLeaf}`
+  }
+  return toLeaf || fromLeaf
+}
+
 export const categoryConfig: Record<string, { label: string; color: string }> = {
   system: { label: "系统", color: "bg-info/12 text-info border-info/20" },
   "115": { label: "115", color: "bg-rose-500/12 text-rose-500 border-rose-500/20" },

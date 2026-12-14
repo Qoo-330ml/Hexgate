@@ -419,10 +419,10 @@ func enqueuePostShareTransferFlow(job postShareTransferJob) {
 
 func emitShareTransferCompletionLog(result shareTransferResult, taskName string, requestedFiles int, autoOrganize, autoGenerateStrm bool) {
 	status := "完成"
-	narrative := fmt.Sprintf("分享链接（%s）转存完成：请求 %d 项、实际接收 %d 项，已保存至 %s", result.ShareCode, requestedFiles, len(result.ReceivedFileIDs), result.SavePath)
+	narrative := fmt.Sprintf("分享转存已入库至「%s」：接收 %d / %d 项", hexlog.PathLeaf(result.SavePath), len(result.ReceivedFileIDs), requestedFiles)
 	if result.AlreadyReceived {
 		status = "已存在"
-		narrative = fmt.Sprintf("分享链接（%s）的目标资源已存在于 %s（请求 %d 项，本次未重复写入）", result.ShareCode, result.SavePath, requestedFiles)
+		narrative = fmt.Sprintf("分享资源已存在于「%s」，本次跳过重复转存（%d 项）", hexlog.PathLeaf(result.SavePath), requestedFiles)
 	}
 	strmText := formatLogTaskIndexes(result.StrmTasks)
 	hexlog.New("success", "organizer", "share.transfer").
@@ -451,25 +451,6 @@ func emitShareTransferCompletionLog(result shareTransferResult, taskName string,
 		Data("strm_tasks", strmText).
 		Data("auto_strm", formatLogAutoCN(autoGenerateStrm)).
 		Emit(store)
-}
-
-func formatShareTransferCompletionMessage(result shareTransferResult, requestedFiles int, autoOrganize, autoGenerateStrm bool) string {
-	status := "完成"
-	if result.AlreadyReceived {
-		status = "已存在"
-	}
-	return fmt.Sprintf(
-		"分享转存%s | 分享码=%s | 保存目录=%s | 请求接收=%d | 实际接收=%d | 识别整理任务=%d | STRM任务=%s | 自动整理=%s | 自动STRM=%s",
-		status,
-		result.ShareCode,
-		result.SavePath,
-		requestedFiles,
-		len(result.ReceivedFileIDs),
-		result.OrganizerTask,
-		formatLogTaskIndexes(result.StrmTasks),
-		formatLogAutoCN(autoOrganize),
-		formatLogAutoCN(autoGenerateStrm),
-	)
 }
 
 func stringSliceFromMap(m map[string]any, key string) []string {

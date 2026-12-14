@@ -204,12 +204,12 @@ func (d *Driver115Open) LoginCheck() error {
 	at := d.accessToken
 	d.mu.RUnlock()
 	if rt == "" {
-		log.Warnf("115 开放平台登录校验失败 | 原因=缺少 refresh_token")
+		log.Warnf("115 开放平台登录校验失败：缺少 refresh_token")
 		return fmt.Errorf("refresh_token is empty")
 	}
 	if at == "" {
 		if err := d.refreshAccessToken(context.Background()); err != nil {
-			log.Errorf("115 开放平台登录校验失败 | 阶段=刷新访问令牌 | 错误=%v", err)
+			log.Errorf("115 开放平台刷新访问令牌失败：%v", err)
 			return fmt.Errorf("refresh access token failed: %w", err)
 		}
 	}
@@ -217,16 +217,16 @@ func (d *Driver115Open) LoginCheck() error {
 	defer cancel()
 	info, err := d.getUserInfo(ctx)
 	if err != nil {
-		log.Warnf("115 开放平台当前令牌校验失败，尝试刷新令牌 | 错误=%v", err)
+		log.Warnf("115 开放平台当前令牌校验失败，尝试刷新令牌：%v", err)
 		if refreshErr := d.refreshAccessToken(context.Background()); refreshErr != nil {
-			log.Errorf("115 开放平台登录校验失败 | 阶段=刷新访问令牌 | 错误=%v", refreshErr)
+			log.Errorf("115 开放平台刷新访问令牌失败：%v", refreshErr)
 			return fmt.Errorf("get user info failed: %w (refresh also failed: %v)", err, refreshErr)
 		}
 		ctx2, cancel2 := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel2()
 		info, err = d.getUserInfo(ctx2)
 		if err != nil {
-			log.Errorf("115 开放平台登录校验失败 | 阶段=刷新后获取用户信息 | 错误=%v", err)
+			log.Errorf("115 开放平台刷新令牌后获取用户信息失败：%v", err)
 			return fmt.Errorf("get user info failed after refresh: %w", err)
 		}
 	}
@@ -236,7 +236,7 @@ func (d *Driver115Open) LoginCheck() error {
 	uid := d.userID
 	uname := d.userName
 	d.mu.Unlock()
-	log.Infof("115 开放平台登录校验成功 | 用户名=%s | 用户ID=%s", uname, uid)
+	log.Infof("115 开放平台登录校验通过：用户「%s」（ID %s）", uname, uid)
 	return nil
 }
 
@@ -315,7 +315,7 @@ func (d *Driver115Open) authRequestWithRetry(ctx context.Context, method, urlStr
 
 	if d.isTokenExpiringSoon() {
 		if err := d.refreshAccessToken(ctx); err != nil {
-			log.Warnf("115 开放平台主动刷新令牌失败 | 账号=%s | 错误=%v", d.accountName, err)
+			log.Warnf("115 开放平台账号「%s」主动刷新令牌失败：%v", d.accountName, err)
 		}
 	}
 
@@ -335,12 +335,12 @@ func (d *Driver115Open) authRequestWithRetry(ctx context.Context, method, urlStr
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", defaultUserAgent)
 
-	log.Debugf("115 开放平台接口请求 | %s %s | 账号=%s", method, truncateLogURL(urlStr), d.accountName)
+	log.Debugf("115 开放平台请求 %s %s（账号 %s）", method, truncateLogURL(urlStr), d.accountName)
 
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
 		logOpenAPIEvent(method, urlStr, 0, time.Since(start), false, err.Error(), d.accountName)
-		log.Errorf("115 开放平台接口请求失败 | %s %s | 账号=%s | 错误=%v", method, truncateLogURL(urlStr), d.accountName, err)
+		log.Errorf("115 开放平台请求失败 %s %s（账号 %s）：%v", method, truncateLogURL(urlStr), d.accountName, err)
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -348,14 +348,14 @@ func (d *Driver115Open) authRequestWithRetry(ctx context.Context, method, urlStr
 	data, err := httpx.ReadAllLimited(resp.Body, httpx.MaxResponseBytes)
 	if err != nil {
 		logOpenAPIEvent(method, urlStr, resp.StatusCode, time.Since(start), false, err.Error(), d.accountName)
-		log.Errorf("115 开放平台接口读取响应失败 | %s %s | 账号=%s | 错误=%v", method, truncateLogURL(urlStr), d.accountName, err)
+		log.Errorf("115 开放平台读取响应失败 %s %s（账号 %s）：%v", method, truncateLogURL(urlStr), d.accountName, err)
 		return nil, err
 	}
 
 	var apiR apiResp
 	if err := json.Unmarshal(data, &apiR); err == nil {
 		if isTokenExpired(&apiR) {
-			log.Warnf("115 开放平台访问令牌已过期，正在刷新并重试 | %s %s | 状态码=%d | 账号=%s", method, truncateLogURL(urlStr), apiR.Code, d.accountName)
+			log.Warnf("115 开放平台访问令牌已过期，刷新后重试 %s %s（code=%d，账号 %s）", method, truncateLogURL(urlStr), apiR.Code, d.accountName)
 			if maxRetry <= 0 {
 				logOpenAPIEvent(method, urlStr, resp.StatusCode, time.Since(start), false, "token expired, max retry exceeded", d.accountName)
 				return nil, fmt.Errorf("token expired, max retry exceeded")
@@ -364,7 +364,7 @@ func (d *Driver115Open) authRequestWithRetry(ctx context.Context, method, urlStr
 				logOpenAPIEvent(method, urlStr, resp.StatusCode, time.Since(start), false, "token expired and refresh failed: "+refreshErr.Error(), d.accountName)
 				return nil, fmt.Errorf("token expired and refresh failed: %w", refreshErr)
 			}
-			log.Infof("115 开放平台刷新令牌后重试请求 | %s %s | 账号=%s", method, truncateLogURL(urlStr), d.accountName)
+			log.Infof("115 开放平台刷新令牌后重试 %s %s（账号 %s）", method, truncateLogURL(urlStr), d.accountName)
 			return d.authRequestWithRetry(ctx, method, urlStr, bodyBytes, maxRetry-1)
 		}
 	}
@@ -376,9 +376,9 @@ func (d *Driver115Open) authRequestWithRetry(ctx context.Context, method, urlStr
 		if len(errMsg) > 500 {
 			errMsg = errMsg[:500]
 		}
-		log.Warnf("115 开放平台接口返回错误 | %s %s | HTTP=%d | 错误=%s | 账号=%s", method, truncateLogURL(urlStr), resp.StatusCode, errMsg, d.accountName)
+		log.Warnf("115 开放平台接口异常 %s %s（HTTP %d，账号 %s）：%s", method, truncateLogURL(urlStr), resp.StatusCode, d.accountName, errMsg)
 	} else {
-		log.Debugf("115 开放平台接口请求成功 | %s %s | HTTP=%d | 账号=%s", method, truncateLogURL(urlStr), resp.StatusCode, d.accountName)
+		log.Debugf("115 开放平台请求完成 %s %s（HTTP %d，账号 %s）", method, truncateLogURL(urlStr), resp.StatusCode, d.accountName)
 	}
 	logOpenAPIEvent(method, urlStr, resp.StatusCode, time.Since(start), isSuccess, errMsg, d.accountName)
 
@@ -412,7 +412,7 @@ func (d *Driver115Open) authRequestFormWithUA(ctx context.Context, method, urlSt
 
 	if d.isTokenExpiringSoon() {
 		if err := d.refreshAccessToken(ctx); err != nil {
-			log.Warnf("115 开放平台主动刷新令牌失败 | 账号=%s | 错误=%v", d.accountName, err)
+			log.Warnf("115 开放平台账号「%s」主动刷新令牌失败：%v", d.accountName, err)
 		}
 	}
 
@@ -433,12 +433,12 @@ func (d *Driver115Open) authRequestFormWithUA(ctx context.Context, method, urlSt
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("User-Agent", userAgent)
 
-	log.Debugf("115 开放平台表单请求 | %s %s | 账号=%s", method, truncateLogURL(urlStr), d.accountName)
+	log.Debugf("115 开放平台表单请求 %s %s（账号 %s）", method, truncateLogURL(urlStr), d.accountName)
 
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
 		logOpenAPIEvent(method, urlStr, 0, time.Since(start), false, err.Error(), d.accountName)
-		log.Errorf("115 开放平台表单请求失败 | %s %s | 账号=%s | 错误=%v", method, truncateLogURL(urlStr), d.accountName, err)
+		log.Errorf("115 开放平台表单请求失败 %s %s（账号 %s）：%v", method, truncateLogURL(urlStr), d.accountName, err)
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -446,14 +446,14 @@ func (d *Driver115Open) authRequestFormWithUA(ctx context.Context, method, urlSt
 	data, err := httpx.ReadAllLimited(resp.Body, httpx.MaxResponseBytes)
 	if err != nil {
 		logOpenAPIEvent(method, urlStr, resp.StatusCode, time.Since(start), false, err.Error(), d.accountName)
-		log.Errorf("115 开放平台表单读取响应失败 | %s %s | 账号=%s | 错误=%v", method, truncateLogURL(urlStr), d.accountName, err)
+		log.Errorf("115 开放平台表单读取响应失败 %s %s（账号 %s）：%v", method, truncateLogURL(urlStr), d.accountName, err)
 		return nil, err
 	}
 
 	var apiR apiResp
 	if err := json.Unmarshal(data, &apiR); err == nil {
 		if isTokenExpired(&apiR) {
-			log.Warnf("115 开放平台表单请求令牌已过期，正在刷新并重试 | %s %s | 状态码=%d | 账号=%s", method, truncateLogURL(urlStr), apiR.Code, d.accountName)
+			log.Warnf("115 开放平台表单令牌已过期，刷新后重试 %s %s（code=%d，账号 %s）", method, truncateLogURL(urlStr), apiR.Code, d.accountName)
 			if maxRetry <= 0 {
 				logOpenAPIEvent(method, urlStr, resp.StatusCode, time.Since(start), false, "token expired, max retry exceeded", d.accountName)
 				return nil, fmt.Errorf("token expired, max retry exceeded")
@@ -462,7 +462,7 @@ func (d *Driver115Open) authRequestFormWithUA(ctx context.Context, method, urlSt
 				logOpenAPIEvent(method, urlStr, resp.StatusCode, time.Since(start), false, "token expired and refresh failed: "+refreshErr.Error(), d.accountName)
 				return nil, fmt.Errorf("token expired and refresh failed: %w", refreshErr)
 			}
-			log.Infof("115 开放平台刷新令牌后重试表单请求 | %s %s | 账号=%s", method, truncateLogURL(urlStr), d.accountName)
+			log.Infof("115 开放平台刷新令牌后重试表单 %s %s（账号 %s）", method, truncateLogURL(urlStr), d.accountName)
 			return d.authRequestFormWithUA(ctx, method, urlStr, form, userAgent, maxRetry-1)
 		}
 	}
@@ -474,9 +474,9 @@ func (d *Driver115Open) authRequestFormWithUA(ctx context.Context, method, urlSt
 		if len(errMsg) > 500 {
 			errMsg = errMsg[:500]
 		}
-		log.Warnf("115 开放平台表单请求返回错误 | %s %s | HTTP=%d | 错误=%s | 账号=%s", method, truncateLogURL(urlStr), resp.StatusCode, errMsg, d.accountName)
+		log.Warnf("115 开放平台表单请求异常 %s %s（HTTP %d，账号 %s）：%s", method, truncateLogURL(urlStr), resp.StatusCode, d.accountName, errMsg)
 	} else {
-		log.Debugf("115 开放平台表单请求成功 | %s %s | HTTP=%d | 账号=%s", method, truncateLogURL(urlStr), resp.StatusCode, d.accountName)
+		log.Debugf("115 开放平台表单请求完成 %s %s（HTTP %d，账号 %s）", method, truncateLogURL(urlStr), resp.StatusCode, d.accountName)
 	}
 	logOpenAPIEvent(method, urlStr, resp.StatusCode, time.Since(start), isSuccess, errMsg, d.accountName)
 
@@ -492,12 +492,12 @@ func (d *Driver115Open) noAuthRequest(ctx context.Context, method, urlStr string
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", defaultUserAgent)
 
-	log.Debugf("115 开放平台无鉴权请求 | %s %s | 账号=%s", method, truncateLogURL(urlStr), d.accountName)
+	log.Debugf("115 开放平台无鉴权请求 %s %s（账号 %s）", method, truncateLogURL(urlStr), d.accountName)
 
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
 		logOpenAPIEvent(method, urlStr, 0, time.Since(start), false, err.Error(), d.accountName)
-		log.Errorf("115 开放平台无鉴权请求失败 | %s %s | 账号=%s | 错误=%v", method, truncateLogURL(urlStr), d.accountName, err)
+		log.Errorf("115 开放平台无鉴权请求失败 %s %s（账号 %s）：%v", method, truncateLogURL(urlStr), d.accountName, err)
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -507,15 +507,15 @@ func (d *Driver115Open) noAuthRequest(ctx context.Context, method, urlStr string
 	errMsg := ""
 	if err != nil {
 		errMsg = err.Error()
-		log.Errorf("115 开放平台无鉴权读取响应失败 | %s %s | 账号=%s | 错误=%v", method, truncateLogURL(urlStr), d.accountName, err)
+		log.Errorf("115 开放平台无鉴权读取响应失败 %s %s（账号 %s）：%v", method, truncateLogURL(urlStr), d.accountName, err)
 	} else if !isSuccess {
 		errMsg = string(data)
 		if len(errMsg) > 500 {
 			errMsg = errMsg[:500]
 		}
-		log.Warnf("115 开放平台无鉴权请求返回错误 | %s %s | HTTP=%d | 错误=%s | 账号=%s", method, truncateLogURL(urlStr), resp.StatusCode, errMsg, d.accountName)
+		log.Warnf("115 开放平台无鉴权请求异常 %s %s（HTTP %d，账号 %s）：%s", method, truncateLogURL(urlStr), resp.StatusCode, d.accountName, errMsg)
 	} else {
-		log.Debugf("115 开放平台无鉴权请求成功 | %s %s | HTTP=%d | 账号=%s", method, truncateLogURL(urlStr), resp.StatusCode, d.accountName)
+		log.Debugf("115 开放平台无鉴权请求完成 %s %s（HTTP %d，账号 %s）", method, truncateLogURL(urlStr), resp.StatusCode, d.accountName)
 	}
 	logOpenAPIEvent(method, urlStr, resp.StatusCode, time.Since(start), isSuccess, errMsg, d.accountName)
 
@@ -543,17 +543,17 @@ func (d *Driver115Open) refreshAccessToken(ctx context.Context) error {
 	d.mu.RUnlock()
 
 	if !lastRefresh.IsZero() && time.Since(lastRefresh) < 30*time.Second {
-		log.Infof("115 开放平台跳过令牌刷新 | 账号=%s | 原因=距上次刷新仅 %v（最小间隔 30s）", d.accountName, time.Since(lastRefresh).Round(time.Second))
+		log.Infof("115 开放平台账号「%s」跳过令牌刷新（距上次刷新仅 %v，最小间隔 30s）", d.accountName, time.Since(lastRefresh).Round(time.Second))
 		return nil
 	}
 
 	if rt == "" {
-		log.Errorf("115 开放平台刷新令牌失败 | 账号=%s | 原因=缺少 refresh_token", d.accountName)
+		log.Errorf("115 开放平台账号「%s」刷新令牌失败：缺少 refresh_token", d.accountName)
 		return fmt.Errorf("refresh_token is empty")
 	}
 
 	start := time.Now()
-	log.Infof("115 开放平台开始刷新访问令牌 | 账号=%s", d.accountName)
+	log.Infof("115 开放平台账号「%s」开始刷新访问令牌", d.accountName)
 
 	formData := url.Values{}
 	formData.Set("refresh_token", rt)
@@ -571,7 +571,7 @@ func (d *Driver115Open) refreshAccessToken(ctx context.Context) error {
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
 		logOpenAPIEvent("POST", apiRefreshToken, 0, time.Since(start), false, err.Error(), d.accountName)
-		log.Errorf("115 开放平台刷新令牌请求失败 | 账号=%s | 错误=%v", d.accountName, err)
+		log.Errorf("115 开放平台账号「%s」刷新令牌请求失败：%v", d.accountName, err)
 		return fmt.Errorf("refresh token request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -579,30 +579,30 @@ func (d *Driver115Open) refreshAccessToken(ctx context.Context) error {
 	body, err := httpx.ReadAllLimited(resp.Body, httpx.MaxResponseBytes)
 	if err != nil {
 		logOpenAPIEvent("POST", apiRefreshToken, resp.StatusCode, time.Since(start), false, err.Error(), d.accountName)
-		log.Errorf("115 开放平台刷新令牌读取响应失败 | 账号=%s | 错误=%v", d.accountName, err)
+		log.Errorf("115 开放平台账号「%s」读取令牌响应失败：%v", d.accountName, err)
 		return fmt.Errorf("read refresh token response failed: %w", err)
 	}
 
 	var result refreshTokenResp
 	if err := json.Unmarshal(body, &result); err != nil {
 		logOpenAPIEvent("POST", apiRefreshToken, resp.StatusCode, time.Since(start), false, "parse failed: "+err.Error(), d.accountName)
-		log.Errorf("115 开放平台刷新令牌解析响应失败 | 账号=%s | 错误=%v", d.accountName, err)
+		log.Errorf("115 开放平台账号「%s」解析令牌响应失败：%v", d.accountName, err)
 		return fmt.Errorf("parse refresh token response failed: %w", err)
 	}
 
 	if !result.IsOk() {
 		logOpenAPIEvent("POST", apiRefreshToken, resp.StatusCode, time.Since(start), false, fmt.Sprintf("code=%d, msg=%s", result.Code, result.GetMsg()), d.accountName)
-		log.Warnf("115 开放平台刷新令牌被拒绝 | 账号=%s | 状态码=%d | 说明=%s", d.accountName, result.Code, result.GetMsg())
+		log.Warnf("115 开放平台账号「%s」刷新令牌被拒绝（code=%d）：%s", d.accountName, result.Code, result.GetMsg())
 		return fmt.Errorf("refresh token failed: code=%d, msg=%s", result.Code, result.GetMsg())
 	}
 	if strings.TrimSpace(result.Data.AccessToken) == "" {
 		logOpenAPIEvent("POST", apiRefreshToken, resp.StatusCode, time.Since(start), false, "empty access_token in refresh response", d.accountName)
-		log.Warnf("115 开放平台刷新令牌返回空 access_token | 账号=%s", d.accountName)
+		log.Warnf("115 开放平台账号「%s」刷新令牌返回空 access_token", d.accountName)
 		return fmt.Errorf("refresh token failed: empty access_token")
 	}
 
 	logOpenAPIEvent("POST", apiRefreshToken, resp.StatusCode, time.Since(start), true, "", d.accountName)
-	log.Infof("115 开放平台访问令牌刷新成功 | 账号=%s | 有效期=%s", d.accountName, formatOpenExpiresIn(result.Data.ExpiresIn))
+	log.Infof("115 开放平台账号「%s」访问令牌已刷新（有效期 %s）", d.accountName, formatOpenExpiresIn(result.Data.ExpiresIn))
 
 	d.mu.Lock()
 	d.accessToken = result.Data.AccessToken
@@ -637,7 +637,7 @@ func (d *Driver115Open) AuthDeviceCode(ctx context.Context) (*authDeviceCodeResp
 	formData.Set("code_challenge_method", "sha256")
 
 	start := time.Now()
-	log.Infof("115 开放平台正在申请扫码设备码 | 账号=%s", d.accountName)
+	log.Infof("115 开放平台账号「%s」正在申请扫码设备码", d.accountName)
 
 	req, err := http.NewRequestWithContext(ctx, "POST", apiAuthDeviceCode, strings.NewReader(formData.Encode()))
 	if err != nil {
@@ -649,7 +649,7 @@ func (d *Driver115Open) AuthDeviceCode(ctx context.Context) (*authDeviceCodeResp
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
 		logOpenAPIEvent("POST", apiAuthDeviceCode, 0, time.Since(start), false, err.Error(), d.accountName)
-		log.Errorf("115 开放平台申请扫码设备码请求失败 | 账号=%s | 错误=%v", d.accountName, err)
+		log.Errorf("115 开放平台账号「%s」申请扫码设备码失败：%v", d.accountName, err)
 		return nil, fmt.Errorf("auth device code request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -663,19 +663,19 @@ func (d *Driver115Open) AuthDeviceCode(ctx context.Context) (*authDeviceCodeResp
 	var result authDeviceCodeResp
 	if err := json.Unmarshal(body, &result); err != nil {
 		logOpenAPIEvent("POST", apiAuthDeviceCode, resp.StatusCode, time.Since(start), false, "parse failed: "+err.Error(), d.accountName)
-		log.Errorf("115 开放平台解析扫码设备码响应失败 | 账号=%s | 错误=%v", d.accountName, err)
+		log.Errorf("115 开放平台账号「%s」解析扫码设备码响应失败：%v", d.accountName, err)
 		return nil, fmt.Errorf("parse auth device code response failed: %w", err)
 	}
 
 	if !result.IsOk() {
 		logOpenAPIEvent("POST", apiAuthDeviceCode, resp.StatusCode, time.Since(start), false, fmt.Sprintf("code=%d, msg=%s", result.Code, result.GetMsg()), d.accountName)
-		log.Errorf("115 开放平台申请扫码设备码失败 | 账号=%s | 状态码=%d | 说明=%s", d.accountName, result.Code, result.GetMsg())
+		log.Errorf("115 开放平台账号「%s」申请扫码设备码被拒绝（code=%d）：%s", d.accountName, result.Code, result.GetMsg())
 		return nil, fmt.Errorf("auth device code failed: code=%d, msg=%s", result.Code, result.GetMsg())
 	}
 
 	logOpenAPIEvent("POST", apiAuthDeviceCode, resp.StatusCode, time.Since(start), true, "", d.accountName)
 	result.CodeVerifier = codeVerifier
-	log.Infof("115 开放平台扫码设备码申请成功 | 账号=%s | UID=%s", d.accountName, result.Data.UID)
+	log.Infof("115 开放平台账号「%s」已获取扫码设备码（UID %s）", d.accountName, result.Data.UID)
 
 	return &result, nil
 }
@@ -756,7 +756,7 @@ func (d *Driver115Open) LoginWithCookie(ctx context.Context, cookie string) (*co
 	authForm.Set("code_challenge_method", "md5")
 
 	start := time.Now()
-	log.Infof("115 开放平台通过 Cookie 申请扫码设备码 | 账号=%s", d.accountName)
+	log.Infof("115 开放平台账号「%s」通过 Cookie 申请扫码设备码", d.accountName)
 
 	body, statusCode, err := d.noAuthFormRequest(ctx, apiQRCodeAuthDeviceCode, authForm)
 	if err != nil {
@@ -788,7 +788,7 @@ func (d *Driver115Open) LoginWithCookie(ctx context.Context, cookie string) (*co
 	tokenForm.Set("code_verifier", codeVerifier)
 
 	start = time.Now()
-	log.Infof("115 开放平台通过 Cookie 换取访问令牌 | 账号=%s", d.accountName)
+	log.Infof("115 开放平台账号「%s」通过 Cookie 换取访问令牌", d.accountName)
 	body, statusCode, err = d.noAuthFormRequest(ctx, apiQRCodeCodeToToken, tokenForm)
 	if err != nil {
 		logOpenAPIEvent("POST", apiQRCodeCodeToToken, statusCode, time.Since(start), false, err.Error(), d.accountName)
@@ -807,7 +807,7 @@ func (d *Driver115Open) LoginWithCookie(ctx context.Context, cookie string) (*co
 	}
 
 	logOpenAPIEvent("POST", apiQRCodeCodeToToken, statusCode, time.Since(start), true, "", d.accountName)
-	log.Infof("115 开放平台通过 Cookie 获取访问令牌成功 | 账号=%s | 有效期=%s", d.accountName, formatOpenExpiresIn(result.Data.ExpiresIn))
+	log.Infof("115 开放平台账号「%s」通过 Cookie 获取令牌成功（有效期 %s）", d.accountName, formatOpenExpiresIn(result.Data.ExpiresIn))
 
 	d.mu.Lock()
 	d.accessToken = result.Data.AccessToken
@@ -863,7 +863,7 @@ func (d *Driver115Open) QRCodeStatus(ctx context.Context, uid, timeStr, sign str
 
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		log.Warnf("115 开放平台查询扫码状态失败 | 账号=%s | 错误=%v", d.accountName, err)
+		log.Warnf("115 开放平台账号「%s」查询扫码状态失败：%v", d.accountName, err)
 		return nil, fmt.Errorf("qr code status request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -875,11 +875,11 @@ func (d *Driver115Open) QRCodeStatus(ctx context.Context, uid, timeStr, sign str
 
 	var result qrCodeStatusResp
 	if err := json.Unmarshal(body, &result); err != nil {
-		log.Warnf("115 开放平台解析扫码状态响应失败 | 账号=%s | 错误=%v", d.accountName, err)
+		log.Warnf("115 开放平台账号「%s」解析扫码状态失败：%v", d.accountName, err)
 		return nil, fmt.Errorf("parse qr code status response failed: %w", err)
 	}
 
-	log.Infof("115 开放平台扫码状态更新 | 账号=%s | UID=%s | 状态=%s | 耗时=%dms", d.accountName, uid, formatOpenQRStatus(result.Data.Status), time.Since(start).Milliseconds())
+	log.Infof("115 开放平台账号「%s」扫码状态：%s（UID %s，%dms）", d.accountName, formatOpenQRStatus(result.Data.Status), uid, time.Since(start).Milliseconds())
 
 	return &result, nil
 }
@@ -890,7 +890,7 @@ func (d *Driver115Open) CodeToToken(ctx context.Context, uid, codeVerifier strin
 	formData.Set("code_verifier", codeVerifier)
 
 	start := time.Now()
-	log.Infof("115 开放平台正在使用设备码换取访问令牌 | 账号=%s", d.accountName)
+	log.Infof("115 开放平台账号「%s」正在以设备码换取访问令牌", d.accountName)
 
 	req, err := http.NewRequestWithContext(ctx, "POST", apiCodeToToken, strings.NewReader(formData.Encode()))
 	if err != nil {
@@ -902,7 +902,7 @@ func (d *Driver115Open) CodeToToken(ctx context.Context, uid, codeVerifier strin
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
 		logOpenAPIEvent("POST", apiCodeToToken, 0, time.Since(start), false, err.Error(), d.accountName)
-		log.Errorf("115 开放平台设备码换取令牌请求失败 | 账号=%s | 错误=%v", d.accountName, err)
+		log.Errorf("115 开放平台账号「%s」设备码换取令牌失败：%v", d.accountName, err)
 		return nil, fmt.Errorf("code to token request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -915,7 +915,7 @@ func (d *Driver115Open) CodeToToken(ctx context.Context, uid, codeVerifier strin
 	var result codeToTokenResp
 	if err := json.Unmarshal(body, &result); err != nil {
 		logOpenAPIEvent("POST", apiCodeToToken, resp.StatusCode, time.Since(start), false, "parse failed: "+err.Error(), d.accountName)
-		log.Errorf("115 开放平台解析设备码换取令牌响应失败 | 账号=%s | 错误=%v", d.accountName, err)
+		log.Errorf("115 开放平台账号「%s」解析设备码换取响应失败：%v", d.accountName, err)
 		return nil, fmt.Errorf("parse code to token response failed: %w", err)
 	}
 
@@ -928,14 +928,14 @@ func (d *Driver115Open) CodeToToken(ctx context.Context, uid, codeVerifier strin
 		d.tokenObtainedAt = time.Now().Unix()
 		d.mu.Unlock()
 
-		log.Infof("115 开放平台已获取访问令牌 | 账号=%s | 有效期=%s", d.accountName, formatOpenExpiresIn(result.Data.ExpiresIn))
+		log.Infof("115 开放平台账号「%s」已获取访问令牌（有效期 %s）", d.accountName, formatOpenExpiresIn(result.Data.ExpiresIn))
 
 		if d.onTokenRefresh != nil {
 			d.onTokenRefresh(result.Data.AccessToken, result.Data.RefreshToken)
 		}
 	} else {
 		logOpenAPIEvent("POST", apiCodeToToken, resp.StatusCode, time.Since(start), false, fmt.Sprintf("code=%d, msg=%s", result.Code, result.GetMsg()), d.accountName)
-		log.Warnf("115 开放平台设备码换取令牌返回空 access_token | 账号=%s | 状态码=%d | 说明=%s", d.accountName, result.Code, result.GetMsg())
+		log.Warnf("115 开放平台账号「%s」设备码换取令牌返回空 access_token（code=%d）：%s", d.accountName, result.Code, result.GetMsg())
 	}
 
 	return &result, nil
@@ -961,7 +961,7 @@ func (d *Driver115Open) AuthCodeToToken(ctx context.Context, clientID, clientSec
 	formData.Set("grant_type", "authorization_code")
 
 	start := time.Now()
-	log.Infof("115 开放平台正在使用 OAuth 授权码换取访问令牌 | 账号=%s", d.accountName)
+	log.Infof("115 开放平台账号「%s」正在以 OAuth 授权码换取令牌", d.accountName)
 
 	req, err := http.NewRequestWithContext(ctx, "POST", apiAuthCodeToToken, strings.NewReader(formData.Encode()))
 	if err != nil {
@@ -973,7 +973,7 @@ func (d *Driver115Open) AuthCodeToToken(ctx context.Context, clientID, clientSec
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
 		logOpenAPIEvent("POST", apiAuthCodeToToken, 0, time.Since(start), false, err.Error(), d.accountName)
-		log.Errorf("115 开放平台 OAuth 授权码换取令牌请求失败 | 账号=%s | 错误=%v", d.accountName, err)
+		log.Errorf("115 开放平台账号「%s」OAuth 授权码换取令牌失败：%v", d.accountName, err)
 		return nil, fmt.Errorf("auth code to token request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -986,18 +986,18 @@ func (d *Driver115Open) AuthCodeToToken(ctx context.Context, clientID, clientSec
 	var result authCodeToTokenResp
 	if err := json.Unmarshal(body, &result); err != nil {
 		logOpenAPIEvent("POST", apiAuthCodeToToken, resp.StatusCode, time.Since(start), false, "parse failed: "+err.Error(), d.accountName)
-		log.Errorf("115 开放平台解析 OAuth 换取令牌响应失败 | 账号=%s | 错误=%v", d.accountName, err)
+		log.Errorf("115 开放平台账号「%s」解析 OAuth 换取响应失败：%v", d.accountName, err)
 		return nil, fmt.Errorf("parse auth code to token response failed: %w", err)
 	}
 
 	if !result.IsOk() {
 		logOpenAPIEvent("POST", apiAuthCodeToToken, resp.StatusCode, time.Since(start), false, fmt.Sprintf("code=%d, msg=%s", result.Code, result.GetMsg()), d.accountName)
-		log.Errorf("115 开放平台 OAuth 换取令牌被拒绝 | 账号=%s | 状态码=%d | 说明=%s", d.accountName, result.Code, result.GetMsg())
+		log.Errorf("115 开放平台账号「%s」OAuth 换取令牌被拒绝（code=%d）：%s", d.accountName, result.Code, result.GetMsg())
 		return nil, fmt.Errorf("auth code to token failed: code=%d, msg=%s", result.Code, result.GetMsg())
 	}
 
 	logOpenAPIEvent("POST", apiAuthCodeToToken, resp.StatusCode, time.Since(start), true, "", d.accountName)
-	log.Infof("115 开放平台 OAuth 获取访问令牌成功 | 账号=%s | 有效期=%s", d.accountName, formatOpenExpiresIn(result.Data.ExpiresIn))
+	log.Infof("115 开放平台账号「%s」OAuth 令牌获取成功（有效期 %s）", d.accountName, formatOpenExpiresIn(result.Data.ExpiresIn))
 
 	d.mu.Lock()
 	d.accessToken = result.Data.AccessToken
@@ -1019,7 +1019,7 @@ func (d *Driver115Open) QRCodeLogin(ctx context.Context) error {
 		return fmt.Errorf("get device code failed: %w", err)
 	}
 
-	log.Infof("115 开放平台等待扫码登录 | UID=%s", authResp.Data.UID)
+	log.Infof("115 开放平台等待扫码登录（UID %s）", authResp.Data.UID)
 	fmt.Printf("请使用115 APP扫描二维码登录: %s\n", authResp.Data.QRCode)
 
 	ticker := time.NewTicker(3 * time.Second)
@@ -1035,7 +1035,7 @@ func (d *Driver115Open) QRCodeLogin(ctx context.Context) error {
 		case <-ticker.C:
 			status, err := d.QRCodeStatus(ctx, authResp.Data.UID, fmt.Sprintf("%d", authResp.Data.Time), authResp.Data.Sign)
 			if err != nil {
-				log.Warnf("115 开放平台轮询扫码状态失败 | 错误=%v", err)
+				log.Warnf("115 开放平台轮询扫码状态失败：%v", err)
 				continue
 			}
 			switch status.Data.Status {
@@ -1049,7 +1049,7 @@ func (d *Driver115Open) QRCodeLogin(ctx context.Context) error {
 					return fmt.Errorf("exchange token failed: %w", err)
 				}
 				d.userID = tokenResp.Data.OpenID
-				log.Infof("115 开放平台扫码登录成功 | 用户ID=%s", d.userID)
+				log.Infof("115 开放平台扫码登录成功（用户 ID %s）", d.userID)
 				return nil
 			default:
 				return fmt.Errorf("QR code login failed, status=%d", status.Data.Status)
@@ -1061,7 +1061,7 @@ func (d *Driver115Open) QRCodeLogin(ctx context.Context) error {
 func (d *Driver115Open) getUserInfo(ctx context.Context) (*userInfoResp, error) {
 	data, err := d.authRequest(ctx, "GET", apiUserInfo, nil)
 	if err != nil {
-		log.Errorf("获取 115 开放平台用户信息请求失败 | 错误=%v", err)
+		log.Errorf("请求 115 开放平台用户信息失败：%v", err)
 		return nil, err
 	}
 
@@ -1069,7 +1069,7 @@ func (d *Driver115Open) getUserInfo(ctx context.Context) (*userInfoResp, error) 
 	if err := json.Unmarshal(data, &result); err != nil {
 		var resultArr userInfoRespArray
 		if err2 := json.Unmarshal(data, &resultArr); err2 != nil {
-			log.Errorf("解析 115 开放平台用户信息响应失败 | 对象格式错误=%v | 数组格式错误=%v", err, err2)
+			log.Errorf("解析 115 开放平台用户信息响应失败（对象=%v，数组=%v）", err, err2)
 			return nil, fmt.Errorf("parse user info response failed: %w", err)
 		}
 		result.State = resultArr.State
@@ -1081,11 +1081,11 @@ func (d *Driver115Open) getUserInfo(ctx context.Context) (*userInfoResp, error) 
 	}
 
 	if !result.IsOk() {
-		log.Errorf("获取 115 开放平台用户信息被拒绝 | 状态码=%d | 说明=%s", result.Code, result.GetMsg())
+		log.Errorf("获取 115 开放平台用户信息被拒绝（code=%d）：%s", result.Code, result.GetMsg())
 		return nil, fmt.Errorf("get user info failed: code=%d, msg=%s", result.Code, result.GetMsg())
 	}
 
-	log.Infof("获取 115 开放平台用户信息成功 | 用户名=%s | 用户ID=%d | 等级=%s | 到期=%s | 容量=%s / %s",
+	log.Infof("已获取 115 开放平台用户信息：「%s」（ID %d，%s，到期 %s，空间 %s / %s）",
 		result.Data.UserName, result.Data.UserID, result.Data.VipInfo.LevelName,
 		formatOpenUnixDate(result.Data.VipInfo.Expire),
 		formatOpenBytes(result.Data.RtSpaceInfo.AllUse.Size),

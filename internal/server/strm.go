@@ -429,23 +429,45 @@ func emitStrmCompletionLog(level string, taskIndex int, task gcfg.StrmTask, outp
 	if stats.Incremental {
 		modeKind = "增量"
 	}
-	statusText := "完成"
-	if err != nil {
-		statusText = "完成（存在失败）"
-	}
 	durText := hexlog.FormatDuration(stats.Duration)
 	if durText == "" {
 		durText = stats.Duration.String()
 	}
-	narrative := fmt.Sprintf("STRM %s任务「%s」%s：扫描媒体 %d 个，新增 %d、覆盖 %d、跳过 %d、失败 %d，耗时 %s",
-		modeKind, taskDisplayName, statusText, stats.MediaTotal, stats.Created, stats.Overwritten, stats.Skipped, stats.Failed, durText)
+	changeSummary := hexlog.SummarizeCounts(
+		hexlog.CountPart{Label: "新增", Count: stats.Created},
+		hexlog.CountPart{Label: "覆盖", Count: stats.Overwritten},
+		hexlog.CountPart{Label: "清理孤儿", Count: stats.RemovedStrm},
+		hexlog.CountPart{Label: "失败", Count: stats.Failed},
+	)
+	var narrative string
+	switch {
+	case err != nil:
+		if changeSummary != "" {
+			narrative = fmt.Sprintf("STRM %s「%s」完成但存在异常：%s", modeKind, taskDisplayName, changeSummary)
+		} else {
+			narrative = fmt.Sprintf("STRM %s「%s」执行异常", modeKind, taskDisplayName)
+		}
+	case changeSummary != "":
+		narrative = fmt.Sprintf("STRM %s「%s」已更新：%s", modeKind, taskDisplayName, changeSummary)
+	default:
+		narrative = fmt.Sprintf("STRM %s「%s」巡检完毕，%d 个媒体均已最新", modeKind, taskDisplayName, stats.MediaTotal)
+	}
 
 	ev := hexlog.New(level, "strm", "strm.complete").
 		Narrative("%s", narrative).
 		FlowLabeled("生成映射", task.Path, outputDir).
 		Duration(stats.Duration).
-		Metric("媒体", fmt.Sprintf("%d 个", stats.MediaTotal)).
-		Metric("新增", fmt.Sprintf("%d", stats.Created), "good").
+		Metric("媒体", fmt.Sprintf("%d 个", stats.MediaTotal))
+	if stats.Created > 0 {
+		ev.Metric("新增", fmt.Sprintf("+%d", stats.Created), "good")
+	}
+	if stats.Overwritten > 0 {
+		ev.Metric("覆盖", fmt.Sprintf("%d", stats.Overwritten))
+	}
+	if stats.Failed > 0 {
+		ev.Metric("失败", fmt.Sprintf("%d", stats.Failed), "bad")
+	}
+	ev.
 		Group("归属",
 			hexlog.F("任务", formatLogTaskLabel(taskIndex, task.Name)),
 			hexlog.F("存储驱动", fmt.Sprintf("%s (%s)", driverName, storageType)),
@@ -501,39 +523,4 @@ func emitStrmCompletionLog(level string, taskIndex int, task gcfg.StrmTask, outp
 type strmCompletionMetadata struct {
 	Written   []strm.WrittenStrm `json:"written,omitempty"`
 	MediaType string             `json:"media_type,omitempty"`
-}
-
-func formatStrmCompletionMessage(taskIndex int, task gcfg.StrmTask, outputDir string, stats *strm.GenerateStats, err error) string {
-	status := "完成"
-	if err != nil {
-		status = "完成但有失败"
-	}
-	msg := fmt.Sprintf(
-		"STRM 生成任务 #%d (%s) %s | 来源=%s | 输出=%s | 媒体=%d | 新增=%d | 覆盖=%d | 跳过=%d | 失败=%d | 耗时=%s",
-		taskIndex,
-		task.Name,
-		status,
-		task.Path,
-		outputDir,
-		stats.MediaTotal,
-		stats.Created,
-		stats.Overwritten,
-		stats.Skipped,
-		stats.Failed,
-		stats.Duration,
-	)
-	if task.DownloadMetadata {
-		msg += fmt.Sprintf(
-			" | 元数据=%d | 下载=%d | 元数据覆盖=%d | 元数据跳过=%d | 元数据失败=%d",
-			stats.MetadataTotal,
-			stats.MetadataDownloaded,
-			stats.MetadataOverwritten,
-			stats.MetadataSkipped,
-			stats.MetadataFailed,
-		)
-	}
-	if err != nil {
-		msg += fmt.Sprintf(" | 错误=%v", err)
-	}
-	return msg
 }

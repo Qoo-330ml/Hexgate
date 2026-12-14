@@ -253,7 +253,7 @@ func persistPTDiscoverRSSActionResult(ctx context.Context, instanceID string, re
 		return nil
 	}); err != nil {
 		if logger != nil {
-			logger.Warnf("持久化 PT discover_rss 结果失败 | 实例=%s | 错误=%v", instanceID, err)
+			logger.Warnf("持久化 PT 自动 RSS 发现结果失败（实例 %s）：%v", instanceID, err)
 		}
 		return nil
 	}

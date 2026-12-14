@@ -375,14 +375,14 @@ func (d *Driver115) LoginCheck() error {
 		closeSDKClientIdle(oldCli)
 	}
 
-	log.Infof("115 Cookie 登录状态校验完成 | 用户名=%s | 客户端版本=%s", finalUserName, appVer)
+	log.Infof("115 Cookie 登录状态校验通过：用户「%s」（客户端 %s）", finalUserName, appVer)
 	return nil
 }
 
 func fetchLatestAppVerForClient(cli *sdkdriver.Pan115Client) string {
 	versions, err := cli.GetAppVersion()
 	if err != nil {
-		log.Warnf("获取 115 最新客户端版本失败，回退默认版本 30.5.1 | 错误=%v", err)
+		log.Warnf("获取 115 最新客户端版本失败，回退默认 30.5.1：%v", err)
 		sdkdriver.SetAppVer("30.5.1")
 		return "30.5.1"
 	}
@@ -390,7 +390,7 @@ func fetchLatestAppVerForClient(cli *sdkdriver.Pan115Client) string {
 		if v.AppName == "android" {
 			sdkdriver.SetAppVer(v.Version)
 			cli.SetUserAgent("Mozilla/5.0 115disk/" + v.Version)
-			log.Infof("已获取 115 最新客户端版本 | 平台=Android | 版本=%s", v.Version)
+			log.Infof("已获取 115 Android 最新客户端版本 %s", v.Version)
 			return v.Version
 		}
 	}
@@ -521,7 +521,7 @@ func (d *Driver115) ListFilesSearch(ctx context.Context, dirID, searchValue stri
 		if skipExportDirTreeHTTPFallback(ctx, err) {
 			return nil, err
 		}
-		log.Warnf("115 递归搜索接口失败，改用常规目录列表 | 错误=%v", err)
+		log.Warnf("115 递归搜索接口失败，回退常规目录列表：%v", err)
 		return d.ListFiles(ctx, dirID)
 	}
 
@@ -537,7 +537,7 @@ func (d *Driver115) ExportDirTree(ctx context.Context, dirID string, timeout tim
 	if err != nil {
 		return nil, fmt.Errorf("触发目录树导出失败: %w", err)
 	}
-	log.Infof("已提交 115 目录树导出任务，等待服务端生成 | 导出ID=%d", exportID)
+	log.Infof("已提交 115 目录树导出任务（导出 #%d），等待服务端生成", exportID)
 
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
@@ -556,23 +556,23 @@ func (d *Driver115) ExportDirTree(ctx context.Context, dirID string, timeout tim
 
 		result, err := d.httpGetExportDirStatus(ctx, exportID)
 		if err != nil {
-			log.Warnf("查询 115 目录树导出状态失败，将继续重试 | 错误=%v", err)
+			log.Warnf("查询 115 目录树导出状态失败，将继续重试：%v", err)
 			continue
 		}
 		if result == nil {
 			continue
 		}
 
-		log.Infof("115 目录树文件已生成 | 文件=%s | PickCode=%s", result.FileName, result.PickCode)
+		log.Infof("115 目录树文件已生成：「%s」（PickCode %s）", result.FileName, result.PickCode)
 		if result.FileID != "" {
 			defer func(fileID, fileName string) {
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
 				if err := d.Delete(cleanupCtx, fileID); err != nil {
-					log.Warnf("删除 115 目录树临时文件失败 | 文件=%s | 文件ID=%s | 错误=%v", fileName, fileID, err)
+					log.Warnf("删除 115 目录树临时文件「%s」失败（ID %s）：%v", fileName, fileID, err)
 					return
 				}
-				log.Infof("已删除 115 目录树临时文件 | 文件=%s | 文件ID=%s", fileName, fileID)
+				log.Infof("已删除 115 目录树临时文件「%s」（ID %s）", fileName, fileID)
 			}(result.FileID, result.FileName)
 		}
 
@@ -597,7 +597,7 @@ func (d *Driver115) ExportDirTree(ctx context.Context, dirID string, timeout tim
 		}
 
 		paths := parseExportDirTree(textContent, "")
-		log.Infof("115 目录树解析完成 | 条目=%d", len(paths))
+		log.Infof("115 目录树解析完成，共 %d 条目", len(paths))
 
 		return paths, nil
 	}
@@ -661,7 +661,7 @@ func (d *Driver115) ExportStrmDirTreeEntriesWithType(ctx context.Context, dirID,
 	} else if skipExportDirTreeHTTPFallback(ctx, err) {
 		return nil, err
 	} else {
-		log.Warnf("STRM 扁平目录同步失败，改用常规目录同步 | 错误=%v", err)
+		log.Warnf("STRM 扁平目录同步失败，回退常规目录同步：%v", err)
 	}
 	root, err := d.GetFileInfo(ctx, dirID)
 	if err != nil {
@@ -685,7 +685,7 @@ func (d *Driver115) exportDirTreeEntries(ctx context.Context, dirID, rootPath st
 	} else if skipExportDirTreeHTTPFallback(ctx, err) {
 		return nil, err
 	} else {
-		log.Warnf("扁平目录树同步失败，改用常规目录同步或目录树导出 | 错误=%v", err)
+		log.Warnf("扁平目录树同步失败，回退常规目录同步或目录树导出：%v", err)
 	}
 	if !requireSHA1 {
 		if root, err := d.GetFileInfo(ctx, dirID); err == nil && root != nil && root.PickCode != "" {
@@ -697,7 +697,7 @@ func (d *Driver115) exportDirTreeEntries(ctx context.Context, dirID, rootPath st
 				return nil, err
 			}
 			if err != nil {
-				log.Warnf("常规目录同步失败，改用目录树导出 | 错误=%v", err)
+				log.Warnf("常规目录同步失败，回退目录树导出：%v", err)
 			}
 		}
 	}
@@ -717,7 +717,7 @@ func (d *Driver115) DownloadDirs(ctx context.Context, dirPickCode, rootID, rootP
 	} else if skipExportDirTreeHTTPFallback(ctx, err) {
 		return nil, err
 	} else {
-		log.Warnf("扁平拉取下载目录失败，改用常规目录列表 | 错误=%v", err)
+		log.Warnf("扁平拉取下载目录失败，回退常规目录列表：%v", err)
 	}
 	return d.downloadDirs(ctx, dirPickCode, rootID, rootPath, true)
 }
@@ -1062,7 +1062,7 @@ func (d *Driver115) WalkDownloadDirEntries(ctx context.Context, dirPickCode, roo
 	if emitted > 0 || errors.Is(flatErr, context.Canceled) || errors.Is(flatErr, context.DeadlineExceeded) {
 		return flatErr
 	}
-	log.Warnf("扁平遍历下载目录失败，改用常规目录列表 | 错误=%v", flatErr)
+	log.Warnf("扁平遍历下载目录失败，回退常规目录列表：%v", flatErr)
 
 	rootPath = strings.Trim(filepath.Clean(rootPath), "/")
 	folders, err := d.downloadDirFolders(ctx, dirPickCode)
@@ -1166,7 +1166,7 @@ func (d *Driver115) ListFilesByDirPickCode(ctx context.Context, dirPickCode stri
 		if errors.Is(flatErr, context.Canceled) || errors.Is(flatErr, context.DeadlineExceeded) {
 			return nil, flatErr
 		}
-		log.Warnf("按目录 PickCode 扁平拉取文件失败，改用常规目录列表 | 错误=%v", flatErr)
+		log.Warnf("按目录 PickCode 扁平拉取文件失败，回退常规目录列表：%v", flatErr)
 	}
 	files, err := d.downloadDirFiles(ctx, dirPickCode)
 	if err != nil {
@@ -1227,7 +1227,7 @@ func (d *Driver115) httpExportDir(ctx context.Context, fileID string) (int, erro
 		return 0, fmt.Errorf("%s response read failed: %w", endpoint, readErr)
 	}
 	logDirectHTTPEvent("export_dir", "export", "POST", endpoint, resp.StatusCode, time.Since(start), resp.StatusCode == 200, "", accountName)
-	log.Debugf("115 目录树导出接口响应 | 地址=%s | 内容=%s", endpoint, string(body[:min(len(body), 500)]))
+	log.Debugf("115 目录树导出接口响应（%s）：%s", endpoint, string(body[:min(len(body), 500)]))
 
 	if !looksLikeJSON(body) {
 		return 0, fmt.Errorf("%s returned non-json status=%d body=%q", endpoint, resp.StatusCode, string(body[:min(len(body), 120)]))
@@ -2046,7 +2046,7 @@ func (d *Driver115) ListFilesRecursive(ctx context.Context, dirID, rootPath stri
 					if ctx.Err() == nil {
 						files, err := d.ListFiles(ctx, wd.CID)
 						if err != nil {
-							log.Warnf("递归列出 115 目录失败 | 路径=%s | 错误=%v", wd.Path, err)
+							log.Warnf("递归列出 115 目录「%s」失败：%v", wd.Path, err)
 						} else {
 							for _, f := range files {
 								f.Path = wd.Path + "/" + f.Name
@@ -2746,7 +2746,7 @@ func (d *Driver115) InitClients(cookie string) {
 
 	var cr sdkdriver.Credential
 	if err := cr.FromCookie(cookie); err != nil {
-		log.Warnf("初始化 115 客户端解析 Cookie 失败 | 错误=%v", err)
+		log.Warnf("初始化 115 客户端解析 Cookie 失败：%v", err)
 		return
 	}
 
@@ -2856,7 +2856,7 @@ func (d *Driver115) GetAllFilesWithChannel(ctx context.Context, dirID string) (<
 		defer close(ch)
 		files, err := d.ListFiles(ctx, dirID)
 		if err != nil {
-			log.Errorf("流式列出 115 文件发生错误 | 错误=%v", err)
+			log.Errorf("流式列出 115 文件发生错误：%v", err)
 			return
 		}
 		for _, f := range files {

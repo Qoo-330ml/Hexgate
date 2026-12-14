@@ -138,7 +138,7 @@ func (r *Redir302) pickDriverByIP(clientIP string) *driverEntry {
 	})
 
 	selected := entries[idx]
-	fmt.Printf("[redir302] %s STICKY NEW | ip=%s -> cookie=%s (idx=%d, ttl=%ds)\n",
+	debugLogf("[hexgate·302] %s 新建粘性会话 ip=%s -> 账号=%s (idx=%d, ttl=%ds)\n",
 		time.Now().Format("15:04:05"), clientIP, selected.name, idx, stickyTTL)
 	return selected
 }

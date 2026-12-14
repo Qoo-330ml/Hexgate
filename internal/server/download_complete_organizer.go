@@ -45,7 +45,7 @@ func registerDownloadCompleteOrganizerScheduler() {
 			Emit(store)
 		return
 	}
-	logger.Infof("已注册下载完成自动整理定时任务 | 计划=%s | 调度ID=%d", downloadCompletePollCron, id)
+	logger.Infof("已注册下载完成自动整理定时任务，计划 %s（调度 #%d）", downloadCompletePollCron, id)
 	rememberScheduledTask(id, "下载完成自动整理")
 }
 

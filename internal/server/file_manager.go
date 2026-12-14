@@ -298,7 +298,12 @@ func makeManagedDir(c *gin.Context) {
 		if err == nil {
 			err = service.MakeDir(req.Root, req.Path, req.Name)
 		}
-		respondFileOperation(c, "新建目录", err, fmt.Sprintf("来源=本地 | 路径=%s | 名称=%s", firstNonEmpty(req.Path, "/"), req.Name))
+		respondFileOperation(c, fileOpLog{
+			Action:  "新建目录",
+			Storage: "本地",
+			Path:    firstNonEmpty(req.Path, "/"),
+			Name:    req.Name,
+		}, err)
 		return
 	}
 	remote, err := resolveManagedCloudDriver(req.DriverName)
@@ -312,7 +317,12 @@ func makeManagedDir(c *gin.Context) {
 			invalidateManagedCloudCache(remote)
 		}
 	}
-	respondFileOperation(c, "新建目录", err, fmt.Sprintf("驱动=%s | 路径=%s | 名称=%s", firstNonEmpty(req.DriverName, source), firstNonEmpty(req.Path, "/"), req.Name))
+	respondFileOperation(c, fileOpLog{
+		Action:  "新建目录",
+		Storage: firstNonEmpty(req.DriverName, source),
+		Path:    firstNonEmpty(req.Path, "/"),
+		Name:    req.Name,
+	}, err)
 }
 
 func renameManagedFile(c *gin.Context) {
@@ -330,7 +340,12 @@ func renameManagedFile(c *gin.Context) {
 		if err == nil {
 			err = service.Rename(req.Root, req.Path, req.Name)
 		}
-		respondFileOperation(c, "重命名", err, fmt.Sprintf("来源=本地 | 路径=%s | 新名称=%s", firstNonEmpty(req.Path, "/"), req.Name))
+		respondFileOperation(c, fileOpLog{
+			Action:  "重命名",
+			Storage: "本地",
+			Path:    firstNonEmpty(req.Path, "/"),
+			Name:    req.Name,
+		}, err)
 		return
 	}
 	remote, err := resolveManagedCloudDriver(req.DriverName)
@@ -348,7 +363,12 @@ func renameManagedFile(c *gin.Context) {
 			invalidateManagedCloudCache(remote)
 		}
 	}
-	respondFileOperation(c, "重命名", err, fmt.Sprintf("驱动=%s | 路径=%s | 新名称=%s", firstNonEmpty(req.DriverName, source), firstNonEmpty(req.Path, firstID(req)), req.Name))
+	respondFileOperation(c, fileOpLog{
+		Action:  "重命名",
+		Storage: firstNonEmpty(req.DriverName, source),
+		Path:    firstNonEmpty(req.Path, firstID(req)),
+		Name:    req.Name,
+	}, err)
 }
 
 func deleteManagedFiles(c *gin.Context) {
@@ -366,7 +386,11 @@ func deleteManagedFiles(c *gin.Context) {
 		if err == nil {
 			err = service.Delete(req.Root, req.Paths)
 		}
-		respondFileOperation(c, "删除", err, fmt.Sprintf("来源=本地 | 数量=%d", len(req.Paths)))
+		respondFileOperation(c, fileOpLog{
+			Action:  "删除",
+			Storage: "本地",
+			Count:   len(req.Paths),
+		}, err)
 		return
 	}
 	remote, err := resolveManagedCloudDriver(req.DriverName)
@@ -386,7 +410,11 @@ func deleteManagedFiles(c *gin.Context) {
 			invalidateManagedCloudCache(remote)
 		}
 	}
-	respondFileOperation(c, "删除", err, fmt.Sprintf("驱动=%s | 数量=%d", firstNonEmpty(req.DriverName, source), deletedCount))
+	respondFileOperation(c, fileOpLog{
+		Action:  "删除",
+		Storage: firstNonEmpty(req.DriverName, source),
+		Count:   deletedCount,
+	}, err)
 }
 
 func invalidateManagedCloudCache(remote *managedCloudDriver) {
@@ -429,7 +457,12 @@ func transferManagedFilesWithMode(c *gin.Context, move bool, action string) {
 		} else if err == nil {
 			err = service.Copy(req.Root, req.Paths, req.Destination)
 		}
-		respondFileOperation(c, action, err, fmt.Sprintf("来源=本地 | 数量=%d | 目标=%s", len(req.Paths), firstNonEmpty(req.Destination, "/")))
+		respondFileOperation(c, fileOpLog{
+			Action:      action,
+			Storage:     "本地",
+			Count:       len(req.Paths),
+			Destination: firstNonEmpty(req.Destination, "/"),
+		}, err)
 		return
 	}
 	remote, err := resolveManagedCloudDriver(req.DriverName)
@@ -452,7 +485,12 @@ func transferManagedFilesWithMode(c *gin.Context, move bool, action string) {
 			invalidateManagedCloudCache(remote)
 		}
 	}
-	respondFileOperation(c, action, err, fmt.Sprintf("驱动=%s | 数量=%d | 目标=%s", firstNonEmpty(req.DriverName, source), len(refs), firstNonEmpty(req.Destination, "/")))
+	respondFileOperation(c, fileOpLog{
+		Action:      action,
+		Storage:     firstNonEmpty(req.DriverName, source),
+		Count:       len(refs),
+		Destination: firstNonEmpty(req.Destination, "/"),
+	}, err)
 }
 
 func bridgeCopyManagedFiles(c *gin.Context) {
@@ -1772,22 +1810,55 @@ func managedFileSource(c *gin.Context) (string, bool) {
 	return source, true
 }
 
-func respondFileOperation(c *gin.Context, action string, err error, detail ...string) {
+type fileOpLog struct {
+	Action      string
+	Storage     string
+	Path        string
+	Name        string
+	Destination string
+	Count       int
+}
+
+func respondFileOperation(c *gin.Context, op fileOpLog, err error) {
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	if store != nil {
+		storage := firstNonEmpty(op.Storage, "本地")
 		ev := hexlog.New("info", "file", "file.operation")
-		if len(detail) > 0 && strings.TrimSpace(detail[0]) != "" {
-			rawDetail := strings.TrimSpace(detail[0])
-			ev.Narrative("文件管理「%s」操作已完成（%s）", action, rawDetail).
-				Group("操作", hexlog.F("动作", action), hexlog.Mono("详情", rawDetail))
-		} else {
-			ev.Narrative("文件管理「%s」操作已完成", action).
-				Group("操作", hexlog.F("动作", action))
+		switch op.Action {
+		case "新建目录":
+			ev.Narrative("已在%s「%s」新建目录「%s」", storage, firstNonEmpty(op.Path, "/"), op.Name).
+				FlowLabeled("新建位置", firstNonEmpty(op.Path, "/"), op.Name)
+		case "重命名":
+			oldLeaf := hexlog.PathLeaf(op.Path)
+			if oldLeaf == "" {
+				oldLeaf = op.Path
+			}
+			ev.Narrative("已将%s中的「%s」重命名为「%s」", storage, oldLeaf, op.Name).
+				FlowLabeled("重命名", op.Path, op.Name)
+		case "删除":
+			ev.Narrative("已从%s删除 %d 个项目", storage, op.Count).
+				Metric("删除", fmt.Sprintf("%d 项", op.Count), "warn")
+		case "移动", "复制":
+			ev.Narrative("已将%s中的 %d 个项目%s至「%s」", storage, op.Count, op.Action, hexlog.PathLeaf(firstNonEmpty(op.Destination, "/"))).
+				FlowLabeled(op.Action+"目标", storage, firstNonEmpty(op.Destination, "/")).
+				Metric(op.Action, fmt.Sprintf("%d 项", op.Count), "good")
+		default:
+			ev.Narrative("已完成%s的「%s」操作", storage, op.Action)
+		}
+		ev.Group("操作",
+			hexlog.F("动作", op.Action),
+			hexlog.F("存储", storage),
+			hexlog.Mono("路径", op.Path),
+			hexlog.Mono("名称", op.Name),
+			hexlog.Mono("目标", op.Destination),
+		)
+		if op.Count > 0 {
+			ev.Group("操作", hexlog.F("数量", fmt.Sprintf("%d 项", op.Count)))
 		}
 		ev.Emit(store)
 	}
-	c.JSON(http.StatusOK, gin.H{"message": action + "完成"})
+	c.JSON(http.StatusOK, gin.H{"message": op.Action + "完成"})
 }

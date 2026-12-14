@@ -318,10 +318,10 @@ func (d *Driver115) fetchDownloadInfo(ctx context.Context, pickCode, ua string, 
 			return nil, fmt.Errorf("get download info by android api failed: %w", err)
 		case policyFallbackNoCount:
 			// cookie 类可疑错误：值得再试 Chrome，但不能当成 Android 接口故障计数。
-			log.Warnf("115 安卓端取链返回 Cookie 级异常，切换网页端接口重试 | PickCode=%s | 错误=%v", pickCode, err)
+			log.Warnf("115 安卓端取链触发 Cookie 异常，切换网页端接口重试（PickCode %s）：%v", pickCode, err)
 		default:
 			d.recordAndroidFailure()
-			log.Warnf("115 安卓端取链失败，切换网页端接口重试 | PickCode=%s | 错误=%v", pickCode, err)
+			log.Warnf("115 安卓端取链失败，切换网页端接口重试（PickCode %s）：%v", pickCode, err)
 		}
 	}
 

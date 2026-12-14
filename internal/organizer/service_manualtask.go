@@ -149,9 +149,18 @@ func (s *Service) RunManualTaskWithDriverResult(ctx context.Context, index int, 
 	plannedRenames, plannedMoves := plan.ActionCounts()
 	if task.DryRun {
 		elapsed := time.Since(startTime).Round(time.Millisecond)
+		planSummary := hexlog.SummarizeCounts(
+			hexlog.CountPart{Label: "计划重命名", Count: plannedRenames, Unit: "项"},
+			hexlog.CountPart{Label: "计划移动", Count: plannedMoves, Unit: "项"},
+			hexlog.CountPart{Label: "跳过", Count: stats.skipped, Unit: "项"},
+			hexlog.CountPart{Label: "失败", Count: stats.failed, Unit: "项"},
+		)
+		dryNarrative := fmt.Sprintf("手动整理预演「%s」完成，无可变更项目", taskDisplayName)
+		if planSummary != "" {
+			dryNarrative = fmt.Sprintf("手动整理预演「%s」完成：%s", taskDisplayName, planSummary)
+		}
 		s.emitEvent(ctx, hexlog.New("success", "organizer", "organizer.complete").
-			Narrative("手动整理任务「%s」预演完成：识别 %d 项，计划重命名 %d、移动 %d，跳过 %d、失败 %d，耗时 %s",
-				taskDisplayName, stats.processed, plannedRenames, plannedMoves, stats.skipped, stats.failed, hexlog.FormatDuration(elapsed)).
+			Narrative("%s", dryNarrative).
 			Duration(elapsed).
 			Metric("识别", fmt.Sprintf("%d 项", stats.processed)).
 			Metric("计划动作", fmt.Sprintf("%d 项", len(plan.Actions))).
@@ -174,13 +183,29 @@ func (s *Service) RunManualTaskWithDriverResult(ctx context.Context, index int, 
 		return RunResult{}, err
 	}
 	elapsed := time.Since(startTime).Round(time.Millisecond)
-	s.emitEvent(ctx, hexlog.New("success", "organizer", "organizer.complete").
-		Narrative("手动整理任务「%s」完成：共处理 %d 项，重命名 %d、归档移动 %d，跳过 %d、失败 %d，耗时 %s",
-			taskDisplayName, stats.processed, stats.renamed, stats.moved, stats.skipped, stats.failed, hexlog.FormatDuration(elapsed)).
+	manualSummary := hexlog.SummarizeCounts(
+		hexlog.CountPart{Label: "重命名", Count: stats.renamed, Unit: "项"},
+		hexlog.CountPart{Label: "归档移动", Count: stats.moved, Unit: "项"},
+		hexlog.CountPart{Label: "失败", Count: stats.failed, Unit: "项"},
+	)
+	manualNarrative := fmt.Sprintf("手动整理「%s」完毕，无新增变更", taskDisplayName)
+	if manualSummary != "" {
+		manualNarrative = fmt.Sprintf("手动整理「%s」已归档：%s", taskDisplayName, manualSummary)
+	}
+	manualEv := hexlog.New("success", "organizer", "organizer.complete").
+		Narrative("%s", manualNarrative).
 		Duration(elapsed).
-		Metric("处理", fmt.Sprintf("%d 项", stats.processed), "good").
-		Metric("移动", fmt.Sprintf("%d", stats.moved)).
-		Metric("重命名", fmt.Sprintf("%d", stats.renamed)).
+		Metric("处理", fmt.Sprintf("%d 项", stats.processed), "good")
+	if stats.moved > 0 {
+		manualEv.Metric("移动", fmt.Sprintf("%d", stats.moved))
+	}
+	if stats.renamed > 0 {
+		manualEv.Metric("重命名", fmt.Sprintf("%d", stats.renamed))
+	}
+	if stats.failed > 0 {
+		manualEv.Metric("失败", fmt.Sprintf("%d", stats.failed), "bad")
+	}
+	s.emitEvent(ctx, manualEv.
 		Data("task_name", taskDisplayName).
 		Data("dry_run", false).
 		Data("movie_dest", task.MovieDestPath).

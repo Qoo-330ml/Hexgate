@@ -46,11 +46,6 @@ func (w *Watcher) SetCanRun(canRun func() bool) {
 	w.mu.Unlock()
 }
 
-func (w *Watcher) SetStore(store interface {
-	LogSystem(level, category, message string)
-}) {
-}
-
 func (w *Watcher) Start() error {
 	w.mu.Lock()
 

@@ -233,7 +233,7 @@ func (r *Redir302) redirectBy115PickCode(ctx context.Context, pickCode string, p
 }
 
 func (r *Redir302) redirectBy115Path(ctx context.Context, path115 string, preferred *driverEntry, clientIP, userKey, userAgent string, forceRefresh ...bool) (*driverEntry, string, http.Header, string, string, string, string) {
-	debugLogf("[redir302] %s lookup 115 path=%s\n", time.Now().Format("15:04:05"), path115)
+	debugLogf("[hexgate·302] %s 查询 115 路径 %s\n", time.Now().Format("15:04:05"), path115)
 	userAgent = normalizeUserAgent(userAgent)
 	cacheKey := pathDownloadCacheKey(path115, clientIP, userKey, userAgent, r.CoPlayCopy)
 	force := len(forceRefresh) > 0 && forceRefresh[0]

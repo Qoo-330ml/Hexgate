@@ -301,7 +301,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 	}
 
 	safeLogURL := redactURLForLog(req.URL)
-	debugLogf("[redir302] %s %s %s | client=%s | drivers=%d | sticky=%s | noRedirect=%v\n",
+	debugLogf("[hexgate·302] %s %s %s (client=%s, drivers=%d, sticky=%s, noRedirect=%v)\n",
 		time.Now().Format("15:04:05"), req.Method, safeLogURL, clientIP,
 		len(r.snapshotDriverEntries()), stickyInfo, r.NoRedirectPolicy)
 
@@ -313,7 +313,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 	)
 
 	if r.NoRedirectPolicy {
-		debugLogf("[redir302] %s no_redirect_policy enabled, passing through\n", time.Now().Format("15:04:05"))
+		debugLogf("[hexgate·302] %s 已启用直通策略，跳过重定向\n", time.Now().Format("15:04:05"))
 		return r.proxyEmbyOrNext(w, req, next)
 	}
 
@@ -347,7 +347,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 	}
 
 	if itemID, ok := matchEmbyVideoRequest(req.URL.Path); ok {
-		debugLogf("[redir302] %s Emby stream intercepted: itemID=%s\n", time.Now().Format("15:04:05"), itemID)
+		debugLogf("[hexgate·302] %s 拦截 Emby 播放流 item=%s\n", time.Now().Format("15:04:05"), itemID)
 		if r.getEmbyURL() != "" {
 			authOK, verifiedUID := r.verifyEmbyRequestAuth(req.Context(), req)
 			if !authOK {
@@ -394,7 +394,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 			source115 = r.lookupEmbyItem115Path(req.Context(), itemID)
 		}
 		if source115 == "" {
-			debugLogf("[redir302] %s Emby item %s current source is not standard Hexgate STRM, passing through\n", time.Now().Format("15:04:05"), itemID)
+			debugLogf("[hexgate·302] %s Emby 媒体 %s 非标准 Hexgate STRM，直通代理\n", time.Now().Format("15:04:05"), itemID)
 			return r.proxyEmbyOrNext(w, req, next)
 		}
 		if storageName, storagePath, ok := embyStorageFromCacheValue(source115); ok {
@@ -435,7 +435,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 				r.markPlaybackLease(leaseAccount, sourceKey, clientIP, userAgent)
 			}
 			r.logPlaybackEvent("Emby direct", source115, clientIP, firstNonEmptyString(entryName(dlEntry), leaseAccount), resolvedDriverType, accountName)
-			debugLogf("[redir302] %s EMBY DIRECT CDN | item=%s source=%s trace=%s -> %s\n",
+			debugLogf("[hexgate·302] %s Emby 直链重定向 item=%s source=%s trace=%s -> %s\n",
 				time.Now().Format("15:04:05"), itemID, source115, trace, safeCDNURLForLog(targetURL))
 			r.logger.Info("Emby 播放已 302 重定向至直链", zap.String("item_id", itemID), zap.String("source", source115), zap.String("trace", trace))
 			r.redirectCDN(w, req, targetURL, fileName, dlHeader)
@@ -452,7 +452,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 
 	if !r.isStandardSTRMRequest(req) {
 		if req.URL.Query().Get("pickcode") != "" || req.URL.Query().Get("path") != "" {
-			debugLogf("[redir302] %s non-standard STRM URL, passing through | host=%s path=%s expected_host=%s expected_path=%s\n",
+			debugLogf("[hexgate·302] %s 非标准 STRM 地址，直通代理 (host=%s path=%s, expected=%s%s)\n",
 				time.Now().Format("15:04:05"), req.Host, req.URL.Path, r.getStandardSTRMHost(), standardSTRMPath)
 		}
 		return r.proxyEmbyOrNext(w, req, next)
@@ -534,13 +534,13 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		}
 		usedEntry, targetURL, dlHeader, trace, fileName, resolvedDriverType, accountName := r.redirectBy115PickCode(req.Context(), pickCode, selected, clientIP, userKey, userAgent, forceRefresh)
 		if targetURL == "" {
-			debugLogf("[redir302] %s NO REDIRECT | pickcode=%s | reason=%s\n",
+			debugLogf("[hexgate·302] %s 未能重定向 pickcode=%s (%s)\n",
 				time.Now().Format("15:04:05"), pickCode, trace)
 			r.logger.Warn("未能生成 STRM 直链重定向", zap.String("pick_code", pickCode), zap.String("reason", trace))
 			http.Error(w, "无法解析 115 播放直链", http.StatusBadGateway)
 			return nil
 		}
-		debugLogf("[redir302] %s REDIRECT CDN | pickcode=%s -> %s\n",
+		debugLogf("[hexgate·302] %s STRM 直链重定向 pickcode=%s -> %s\n",
 			time.Now().Format("15:04:05"), pickCode, safeCDNURLForLog(targetURL))
 		r.logger.Info("STRM 播放已 302 重定向至直链", zap.String("pick_code", pickCode))
 		dlEntry := usedEntry
@@ -597,13 +597,13 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		}
 		usedEntry, targetURL, dlHeader, trace, fileName, resolvedDriverType, accountName := r.redirectBy115Path(req.Context(), filePath, selected, clientIP, userKey, userAgent, forceRefresh)
 		if targetURL == "" {
-			debugLogf("[redir302] %s NO REDIRECT | path=%s | reason=%s\n",
+			debugLogf("[hexgate·302] %s 未能重定向 path=%s (%s)\n",
 				time.Now().Format("15:04:05"), req.URL.Path, trace)
 			r.logger.Warn("未能生成 STRM 直链重定向", zap.String("path", req.URL.Path), zap.String("reason", trace))
 			http.Error(w, "无法解析 115 播放直链", http.StatusBadGateway)
 			return nil
 		}
-		debugLogf("[redir302] %s REDIRECT CDN | path=%s -> %s\n",
+		debugLogf("[hexgate·302] %s STRM 直链重定向 path=%s -> %s\n",
 			time.Now().Format("15:04:05"), req.URL.Path, safeCDNURLForLog(targetURL))
 		r.logger.Info("STRM 播放已 302 重定向至直链", zap.String("path", req.URL.Path))
 		dlEntry := usedEntry

@@ -137,20 +137,3 @@ func (s *Service) emitEvent(ctx context.Context, ev *hexlog.Event) {
 		}
 	}
 }
-
-func (s *Service) log(level, format string, args ...interface{}) {
-	msg := fmt.Sprintf(format, args...)
-	if s.store != nil {
-		s.store.LogSystem(level, "organizer", msg)
-	}
-	if s.logger != nil {
-		switch level {
-		case "error":
-			s.logger.Errorf("[organizer] %s", msg)
-		case "warn":
-			s.logger.Warnf("[organizer] %s", msg)
-		default:
-			s.logger.Infof("[organizer] %s", msg)
-		}
-	}
-}

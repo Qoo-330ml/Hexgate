@@ -179,7 +179,7 @@ func reloadCronScheduler() {
 			continue
 		}
 
-		logger.Infof("已注册 STRM 定时任务 | 任务=%s | 计划=%s | 调度ID=%d", taskLabel, cronExpr, id)
+		logger.Infof("已注册 STRM 定时任务 %s，计划 %s（调度 #%d）", taskLabel, cronExpr, id)
 		name := strings.TrimSpace(task.Name)
 		if name == "" {
 			name = fmt.Sprintf("任务 #%d", i+1)
@@ -227,7 +227,7 @@ func reloadCronScheduler() {
 				Emit(store)
 			continue
 		}
-		logger.Infof("已注册识别整理定时任务 | 任务=%s | 计划=%s | 调度ID=%d", taskLabel, cronExpr, id)
+		logger.Infof("已注册识别整理定时任务 %s，计划 %s（调度 #%d）", taskLabel, cronExpr, id)
 		name := strings.TrimSpace(task.Name)
 		if name == "" {
 			name = fmt.Sprintf("任务 #%d", i+1)
@@ -296,7 +296,7 @@ func reloadCronScheduler() {
 				Error(signInErr).
 				Emit(store)
 		} else {
-			logger.Infof("已注册 115 自动签到定时任务 | 计划=%s | 调度ID=%d", signInCronExpr, signInEntryID)
+			logger.Infof("已注册 115 自动签到定时任务，计划 %s（调度 #%d）", signInCronExpr, signInEntryID)
 			rememberScheduledTask(signInEntryID, "115 自动签到")
 		}
 	}
@@ -333,7 +333,7 @@ func registerEmbyShadowSyncScheduler() {
 				Error(err).
 				Emit(store)
 		} else {
-			logger.Infof("已注册 Emby 影子库定时同步任务 | 计划=每 30 分钟 | 调度ID=%d", id)
+			logger.Infof("已注册 Emby 影子库定时同步任务，每 30 分钟一次（调度 #%d）", id)
 			rememberScheduledTask(id, "Emby 影子库同步")
 		}
 
@@ -348,7 +348,7 @@ func registerEmbyShadowSyncScheduler() {
 				Error(fullErr).
 				Emit(store)
 		} else {
-			logger.Infof("已注册 Emby 影子库每日全量同步任务 | 计划=每日 04:20 | 调度ID=%d", fullID)
+			logger.Infof("已注册 Emby 影子库每日全量同步任务，每日 04:20 执行（调度 #%d）", fullID)
 			rememberScheduledTask(fullID, "Emby 影子库全量同步")
 		}
 	}

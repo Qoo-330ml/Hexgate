@@ -244,7 +244,9 @@ func (m *Monitor) Status() []SessionState {
 }
 
 func (m *Monitor) loop(ctx context.Context) {
-	m.writeLog("info", "Emby 播放会话监控已启动")
+	m.emitEvent(hexlog.New("info", playbackLogCategory, "playback.monitor_started").
+		Narrative("Emby 播放会话监控已启动").
+		Group("监控", hexlog.F("状态", "运行中")))
 	for {
 		m.process(ctx)
 		interval := time.Duration(m.currentConfig().CheckIntervalSeconds) * time.Second
@@ -252,7 +254,9 @@ func (m *Monitor) loop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			m.writeLog("info", "Emby 播放会话监控已停止")
+			m.emitEvent(hexlog.New("info", playbackLogCategory, "playback.monitor_stopped").
+				Narrative("Emby 播放会话监控已停止").
+				Group("监控", hexlog.F("状态", "已停止")))
 			return
 		case <-timer.C:
 		}
@@ -797,16 +801,26 @@ func (m *Monitor) handleSessionFetchError(err error) {
 			}
 			return
 		}
-		msg = fmt.Sprintf("%s（连续 %d 次，首次: %s）", msg, m.sessionErr.count, m.sessionErr.firstSeen.Format("15:04:05"))
+		count := m.sessionErr.count
+		firstSeen := m.sessionErr.firstSeen
+		msg = fmt.Sprintf("%s（连续 %d 次，首次 %s）", msg, count, firstSeen.Format("15:04:05"))
 		m.sessionErr.loggedAt = now
 		m.mu.Unlock()
-		m.writeLog("warn", msg)
+		m.emitEvent(hexlog.New("warn", playbackLogCategory, "playback.session_fetch_failed").
+			Narrative("%s", msg).
+			Metric("连续失败", fmt.Sprintf("%d 次", count), "warn").
+			Group("诊断",
+				hexlog.Mono("首次出现", firstSeen.Format("15:04:05")),
+				hexlog.Mono("错误详情", err.Error()),
+			))
 		return
 	}
 	m.sessionErr = sessionErrorState{key: msg, count: 1, loggedAt: now, firstSeen: now}
 	m.mu.Unlock()
 
-	m.writeLog("warn", msg)
+	m.emitEvent(hexlog.New("warn", playbackLogCategory, "playback.session_fetch_failed").
+		Narrative("%s", msg).
+		Error(err))
 }
 
 func (m *Monitor) handleSessionFetchRecovered() {
@@ -821,7 +835,10 @@ func (m *Monitor) handleSessionFetchRecovered() {
 	m.mu.Unlock()
 
 	if count > 1 {
-		m.writeLog("info", fmt.Sprintf("Emby 播放会话获取已恢复（此前连续失败 %d 次，首次: %s）", count, firstSeen.Format("15:04:05")))
+		m.emitEvent(hexlog.New("info", playbackLogCategory, "playback.session_recovered").
+			Narrative("Emby 播放会话拉取已恢复（此前连续失败 %d 次）", count).
+			Metric("此前失败", fmt.Sprintf("%d 次", count), "good").
+			Group("诊断", hexlog.Mono("首次故障", firstSeen.Format("15:04:05"))))
 	}
 }
 
@@ -830,8 +847,9 @@ func (m *Monitor) writeLog(level, message string) {
 }
 
 func (m *Monitor) writeCategoryLog(level, category, message string) {
+	ev := hexlog.New(level, category, category+".event").Narrative("%s", message)
 	if m.logSystem != nil {
-		m.logSystem(level, category, message)
+		ev.Emit(logFuncSink{fn: m.logSystem})
 	}
 	if m.logger != nil {
 		switch level {

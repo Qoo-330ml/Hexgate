@@ -1033,6 +1033,6 @@ func registerPTCookieSyncScheduler(cfg *gcfg.Config) {
 		}
 		return
 	}
-	logger.Infof("已注册 PT CookieCloud 定时同步任务 | 间隔=%d 分钟 | 调度ID=%d", intervalMin, id)
+	logger.Infof("已注册 PT CookieCloud 定时同步任务，间隔 %d 分钟（调度 #%d）", intervalMin, id)
 	rememberScheduledTask(id, fmt.Sprintf("PT CookieCloud 同步（每 %d 分钟）", intervalMin))
 }

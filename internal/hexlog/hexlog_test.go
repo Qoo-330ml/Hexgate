@@ -93,3 +93,17 @@ func TestFormatNarrativeEntryLegacyPipeFallback(t *testing.T) {
 		t.Fatalf("unexpected legacy fallback:\n%s", rendered)
 	}
 }
+
+func TestSummarizeCounts(t *testing.T) {
+	got := SummarizeCounts(
+		CountPart{Label: "新增", Count: 12, Unit: "项"},
+		CountPart{Label: "覆盖", Count: 0, Unit: "项"},
+		CountPart{Label: "失败", Count: 2},
+	)
+	if got != "新增 12 项、失败 2" {
+		t.Fatalf("SummarizeCounts = %q, want %q", got, "新增 12 项、失败 2")
+	}
+	if empty := SummarizeCounts(CountPart{Label: "新增", Count: 0}); empty != "" {
+		t.Fatalf("all-zero SummarizeCounts = %q, want empty", empty)
+	}
+}

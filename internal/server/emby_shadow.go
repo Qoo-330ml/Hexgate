@@ -340,17 +340,25 @@ func runEmbyShadowSync(reason string, full bool) {
 
 func emitEmbyShadowSyncLog(mode, trigger string, result embyShadowSyncResult) {
 	entry := hexlog.New("success", "emby", "emby.shadow_sync")
-	if result.SkippedNoTMDB > 0 {
-		entry.Narrative("Emby 影子库%s同步完成（%s）：扫描 %d 集，新增入库 %d 集，清理过期 %d 集，跳过无 TMDB 剧集 %d 集", mode, trigger, result.Total, result.Saved, result.Stale, result.SkippedNoTMDB)
+	changeSummary := hexlog.SummarizeCounts(
+		hexlog.CountPart{Label: "入库", Count: result.Saved, Unit: "集"},
+		hexlog.CountPart{Label: "清理过期", Count: result.Stale, Unit: "集"},
+		hexlog.CountPart{Label: "跳过无 TMDB", Count: result.SkippedNoTMDB, Unit: "集"},
+	)
+	if changeSummary != "" {
+		entry.Narrative("Emby 影子库%s同步已对齐：%s", mode, changeSummary)
 	} else {
-		entry.Narrative("Emby 影子库%s同步完成（%s）：扫描 %d 集，新增入库 %d 集，清理过期 %d 集", mode, trigger, result.Total, result.Saved, result.Stale)
+		entry.Narrative("Emby 影子库%s同步完毕，库内 %d 集均已对齐", mode, result.Total)
 	}
-	entry.
-		Metric("扫描", fmt.Sprintf("%d 集", result.Total)).
-		Metric("新增", fmt.Sprintf("%d 集", result.Saved), "good").
-		Metric("清理", fmt.Sprintf("%d 集", result.Stale))
+	entry.Metric("库内", fmt.Sprintf("%d 集", result.Total))
+	if result.Saved > 0 {
+		entry.Metric("入库", fmt.Sprintf("+%d 集", result.Saved), "good")
+	}
+	if result.Stale > 0 {
+		entry.Metric("清理", fmt.Sprintf("%d 集", result.Stale))
+	}
 	if result.SkippedNoTMDB > 0 {
-		entry.Metric("无 TMDB 跳过", fmt.Sprintf("%d 集", result.SkippedNoTMDB), "warn")
+		entry.Metric("无 TMDB", fmt.Sprintf("%d 集", result.SkippedNoTMDB), "warn")
 	}
 	entry.
 		Group("同步", hexlog.F("模式", mode), hexlog.F("触发", trigger)).
