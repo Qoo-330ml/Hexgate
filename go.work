@@ -7,6 +7,7 @@ use (
 	./drivers/115
 	./drivers/openlist
 	./drivers/webdav
+	./pkg/ptadapter
 	./pkg/vfsplugin
 	./sources/anime
 	./sources/pansou

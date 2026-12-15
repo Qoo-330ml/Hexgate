@@ -667,3 +667,20 @@ type LogAnomalyThrottle struct {
 }
 
 func (LogAnomalyThrottle) TableName() string { return "log_anomaly_throttle" }
+
+// CustomPTSiteAdapter 存储 .hexgate-site.json v1 自定义 PT 站点脚本适配包与独立密钥配置。
+type CustomPTSiteAdapter struct {
+	ID                  string    `gorm:"primaryKey;size:64" json:"id"`
+	Name                string    `gorm:"size:128" json:"name"`
+	Version             string    `gorm:"size:32" json:"version"`
+	Description         string    `gorm:"type:text" json:"description"`
+	Enabled             bool      `gorm:"default:false;index" json:"enabled"`
+	PackageJSON         string    `gorm:"type:text" json:"package_json"`
+	PreviousPackageJSON string    `gorm:"type:text" json:"-"`
+	PreviousVersion     string    `gorm:"size:32" json:"previous_version"`
+	SettingsJSON        string    `gorm:"type:text" json:"-"`
+	CreatedAt           time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt           time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (CustomPTSiteAdapter) TableName() string { return "custom_pt_site_adapters" }

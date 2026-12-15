@@ -104,6 +104,7 @@ func Run(opts Options) {
 	defer store.Close()
 	initCookieAutoDisable()
 	initNotificationHook()
+	syncAllCustomAdaptersToDisk()
 	locationService = iplocation.NewService(config.IPLocation, store)
 
 	cfgDir := filepath.Dir(configPath)

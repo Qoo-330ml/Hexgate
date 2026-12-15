@@ -36,6 +36,7 @@ import {
   PTPolicySummaryStrip,
   PTSiteCatalogModal,
 } from "./PTManagementPanel"
+import CustomSiteAdapterDialog, { type CustomPTAdapterView } from "./CustomSiteAdapterDialog"
 import { usePTManagement } from "./usePTManagement"
 import type { PluginAuthFlowSpec, PluginDescriptor, PluginInstance, PTSiteCatalogItem, SourceDiagnoseResponse, SourceFeedDemand } from "./types"
 
@@ -210,6 +211,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
   const [engineModalOpen, setEngineModalOpen] = useState(false)
   const [ptCatalogOpen, setPtCatalogOpen] = useState(false)
   const [ptPolicyDrawerOpen, setPtPolicyDrawerOpen] = useState(false)
+  const [customAdapterOpen, setCustomAdapterOpen] = useState(false)
 
   // Edit / Create modal state
   const [editOpen, setEditOpen] = useState(false)
@@ -439,6 +441,36 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
     defaults.driver = site.driver || "nexusphp"
     defaults.base_url = site.base_url || ""
     defaults.api_url = site.api_url || ""
+    setFieldValues(defaults)
+    setEditOpen(true)
+  }
+
+  const handleCreateInstanceFromAdapter = (adapter: CustomPTAdapterView) => {
+    const ptPlugin = plugins.find(p => p.id === "pt")
+    if (!ptPlugin) {
+      toast({
+        variant: "error",
+        text: "未检测到 hexgate-source-pt 插件，请先运行 make build-sources 构建 PT 源插件",
+      })
+      return
+    }
+    setCustomAdapterOpen(false)
+    setSelectedPlugin(ptPlugin)
+    setEditingId("")
+    setEditingHasToken(false)
+    setEditingHasPasskey(false)
+    setEditingAutoRSSURL("")
+    setName(adapter.name || adapter.id)
+    setEnabled(true)
+    setMinInterval(String(ptPlugin.manifest.default_policy?.min_interval_sec ?? 3))
+    setJitterRatio(String(ptPlugin.manifest.default_policy?.jitter_ratio ?? 0.25))
+    const defaults: Record<string, string | number | boolean> = {}
+    for (const f of ptPlugin.manifest.config_schema?.fields || []) {
+      defaults[f.key] = f.default !== undefined ? f.default : f.type === "boolean" ? false : ""
+    }
+    defaults.site_id = adapter.id
+    defaults.driver = "custom_script"
+    defaults.base_url = adapter.domains?.[0] ? `https://${adapter.domains[0]}` : ""
     setFieldValues(defaults)
     setEditOpen(true)
   }
@@ -1236,6 +1268,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
             syncLoading={ptState.syncLoading}
             lastReport={ptState.lastReport}
             onOpenDrawer={() => setPtPolicyDrawerOpen(true)}
+            onOpenCustomAdapters={() => setCustomAdapterOpen(true)}
           />
 
           <Card className="overflow-hidden">
@@ -1612,6 +1645,12 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
           void loadSources()
           onChanged?.()
         }}
+      />
+
+      <CustomSiteAdapterDialog
+        open={customAdapterOpen}
+        onOpenChange={setCustomAdapterOpen}
+        onCreateInstanceFromAdapter={handleCreateInstanceFromAdapter}
       />
 
       {/* Create / Edit Source Instance Dialog */}

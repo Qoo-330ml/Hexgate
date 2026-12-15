@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react"
 import {
   Check,
   Cloud,
+  Code2,
   Copy,
   FlaskConical,
   KeyRound,
@@ -60,11 +61,13 @@ export function PTPolicySummaryStrip({
   syncLoading,
   lastReport,
   onOpenDrawer,
+  onOpenCustomAdapters,
 }: {
   syncConfig: PTCookieSyncConfigView | null
   syncLoading: boolean
   lastReport: PTCookieSyncReport | null
   onOpenDrawer: () => void
+  onOpenCustomAdapters?: () => void
 }) {
   const ccEnabled = Boolean(syncConfig?.cookiecloud_enabled)
   const verifyRSS = syncConfig?.pt_verify_rss_metadata !== false
@@ -94,10 +97,18 @@ export function PTPolicySummaryStrip({
           </span>
         </span>
       </div>
-      <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={onOpenDrawer}>
-        <SlidersHorizontal className="mr-1.5 h-3.5 w-3.5" />
-        配置策略与同步
-      </Button>
+      <div className="flex items-center gap-2">
+        {onOpenCustomAdapters && (
+          <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={onOpenCustomAdapters}>
+            <Code2 className="mr-1.5 h-3.5 w-3.5" />
+            自定义脚本适配
+          </Button>
+        )}
+        <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={onOpenDrawer}>
+          <SlidersHorizontal className="mr-1.5 h-3.5 w-3.5" />
+          配置策略与同步
+        </Button>
+      </div>
     </div>
   )
 }

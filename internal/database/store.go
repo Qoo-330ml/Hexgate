@@ -38,6 +38,7 @@ type Store struct {
 	HexPool              *HexPoolStore
 	UserPreferences      *UserPreferenceStore
 	LogAnomalyThrottles  *LogAnomalyThrottleStore
+	CustomPTAdapters     *CustomPTSiteAdapterStore
 	logger               *zap.SugaredLogger
 	debug115Mode         atomic.Bool
 	systemLogHook        func(level, category, message string, metadata any)
@@ -95,6 +96,7 @@ func InitStore(cfg Config, logger *zap.SugaredLogger) (*Store, error) {
 		HexPool:              NewHexPoolStore(),
 		UserPreferences:      NewUserPreferenceStore(),
 		LogAnomalyThrottles:  NewLogAnomalyThrottleStore(),
+		CustomPTAdapters:     NewCustomPTSiteAdapterStore(),
 		logger:               logger,
 	}
 

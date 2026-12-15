@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Qoo-330ml/Hexgate/pkg/ptadapter"
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
@@ -71,8 +72,8 @@ func (p *ptPlugin) Manifest() vfsplugin.Manifest {
 					Label:   "站点驱动类型",
 					Type:    "select",
 					Default: "nexusphp",
-					Options: []string{"nexusphp", "mteam_api"},
-					Help:    "nexusphp 适配大多数 NexusPHP 站点；mteam_api 适配 M-Team 官方 API",
+					Options: []string{"nexusphp", "mteam_api", "custom_script"},
+					Help:    "nexusphp 适配大多数 NexusPHP 站点；mteam_api 适配 M-Team 官方 API；custom_script 运行导入的 Goja 自定义脚本适配包",
 				},
 				{
 					Key:         "base_url",
@@ -215,6 +216,26 @@ func (p *ptPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig
 	if err != nil {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "%v", err)
 	}
+
+	var (
+		customPkg      *ptadapter.AdapterPackage
+		customSettings map[string]string
+	)
+	if strings.EqualFold(siteCfg.Driver, driverCustomScript) {
+		adapterID := strings.TrimSpace(extraString(cfg.Extra, "custom_adapter_id"))
+		if adapterID == "" {
+			adapterID = siteID
+		}
+		inlineJSON := extraString(cfg.Extra, "custom_adapter_json")
+		customPkg, customSettings, err = loadCustomAdapterPackage(adapterID, p.getStateDir(), inlineJSON)
+		if err != nil {
+			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "%v", err)
+		}
+		if siteCfg.BaseURL == "" {
+			siteCfg.BaseURL = customPkg.PrimaryBaseURL()
+		}
+	}
+
 	baseURL := strings.TrimSpace(cfg.BaseURL)
 	if baseURL == "" {
 		baseURL = strings.TrimSpace(siteCfg.BaseURL)
@@ -248,7 +269,7 @@ func (p *ptPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig
 	rssURL := strings.TrimSpace(extraString(cfg.Extra, "rss_url"))
 	feedMode := strings.TrimSpace(extraString(cfg.Extra, "feed_mode"))
 	passkey := strings.TrimSpace(extraString(cfg.Extra, "passkey"))
-	if token == "" && rssURL == "" && passkey == "" {
+	if token == "" && rssURL == "" && passkey == "" && !strings.EqualFold(siteCfg.Driver, driverCustomScript) {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "Cookie/API Key、passkey 与 rss_url 不能同时为空")
 	}
 	inst := &ptInstance{
@@ -257,8 +278,11 @@ func (p *ptPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig
 			Name:       cfg.Name,
 		},
 		siteCfg:                 siteCfg,
+		customAdapter:           customPkg,
+		customSettings:          customSettings,
 		baseURL:                 strings.TrimRight(baseURL, "/"),
 		apiURL:                  strings.TrimRight(apiURL, "/"),
+		authorization:           strings.TrimSpace(extraString(cfg.Extra, "authorization")),
 		passkey:                 passkey,
 		rssURL:                  rssURL,
 		feedMode:                feedMode,
@@ -282,6 +306,9 @@ func (p *ptPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig
 	}
 	if siteCfg.Driver == "mteam_api" {
 		inst.apiKey = token
+	} else if strings.EqualFold(siteCfg.Driver, driverCustomScript) {
+		inst.cookie = token
+		inst.apiKey = token
 	} else {
 		inst.cookie = token
 	}
@@ -291,9 +318,12 @@ func (p *ptPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig
 type ptInstance struct {
 	vfsplugin.BaseNonStorageInstance
 	siteCfg                 SiteConfig
+	customAdapter           *ptadapter.AdapterPackage
+	customSettings          map[string]string
 	baseURL                 string
 	apiURL                  string
 	cookie                  string
+	authorization           string
 	apiKey                  string
 	passkey                 string
 	rssURL                  string
@@ -397,7 +427,10 @@ func (p *ptInstance) DiagnoseSource(ctx context.Context) (*vfsplugin.SourceDiagn
 	feedChannel := p.siteCfg.Driver
 	var res *vfsplugin.SourceItemsResponse
 	var err error
-	if p.siteCfg.Driver == "mteam_api" {
+	if strings.EqualFold(p.siteCfg.Driver, driverCustomScript) {
+		feedChannel = "custom_script"
+		res, err = p.feedCustomScript(ctx, vfsplugin.SourceFeedRequest{Limit: 10})
+	} else if p.siteCfg.Driver == "mteam_api" {
 		if strings.TrimSpace(p.rssURL) != "" && p.effectiveFeedMode() != "web_only" {
 			feedChannel = "custom_rss"
 			res, err = p.fetchRSSFeed(ctx, p.rssURL, vfsplugin.SourceFeedRequest{Limit: 10}, false)
@@ -441,6 +474,9 @@ func (p *ptInstance) DiagnoseSource(ctx context.Context) (*vfsplugin.SourceDiagn
 }
 
 func (p *ptInstance) SearchSources(ctx context.Context, req vfsplugin.SourceSearchRequest) (*vfsplugin.SourceItemsResponse, error) {
+	if strings.EqualFold(p.siteCfg.Driver, driverCustomScript) {
+		return p.searchCustomScript(ctx, req)
+	}
 	if p.siteCfg.Driver == "mteam_api" {
 		return p.searchMTeamAPI(ctx, req)
 	}
@@ -448,6 +484,9 @@ func (p *ptInstance) SearchSources(ctx context.Context, req vfsplugin.SourceSear
 }
 
 func (p *ptInstance) FetchFeed(ctx context.Context, req vfsplugin.SourceFeedRequest) (*vfsplugin.SourceItemsResponse, error) {
+	if strings.EqualFold(p.siteCfg.Driver, driverCustomScript) {
+		return p.feedCustomScript(ctx, req)
+	}
 	if p.siteCfg.Driver == "mteam_api" {
 		if strings.TrimSpace(p.rssURL) != "" && p.effectiveFeedMode() != "web_only" {
 			return p.fetchRSSFeed(ctx, p.rssURL, req, true)
@@ -458,6 +497,13 @@ func (p *ptInstance) FetchFeed(ctx context.Context, req vfsplugin.SourceFeedRequ
 }
 
 func (p *ptInstance) FetchSourcePayload(ctx context.Context, req vfsplugin.SourcePayloadRequest) (*vfsplugin.SourcePayloadResponse, error) {
+	if strings.EqualFold(p.siteCfg.Driver, driverCustomScript) {
+		if customResp, err := p.payloadCustomScript(ctx, req); err != nil {
+			return nil, err
+		} else if customResp != nil {
+			return customResp, nil
+		}
+	}
 	dlURL := strings.TrimSpace(req.DownloadURL)
 	if strings.HasPrefix(dlURL, "mteam-id://") {
 		tid := strings.TrimPrefix(dlURL, "mteam-id://")

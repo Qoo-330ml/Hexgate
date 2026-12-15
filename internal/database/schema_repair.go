@@ -133,6 +133,7 @@ func currentSchemaModels() []any {
 		&HexPoolTransferLog{},
 		&UserPreference{},
 		&LogAnomalyThrottle{},
+		&CustomPTSiteAdapter{},
 	}
 }
 
