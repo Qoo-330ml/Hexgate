@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -652,6 +653,10 @@ func (s *Service) ListSubscriptions(status string) ([]SubscriptionSummary, error
 	if err != nil {
 		return nil, err
 	}
+	seasonsByMedia, err := s.store.Subscriptions.ListMediaSeasonsByMediaIDs(s.store.DB, mediaIDs)
+	if err != nil {
+		return nil, err
+	}
 	wantedAll, err := s.store.Subscriptions.ListWantedBySubscriptions(s.store.DB, subIDs, true)
 	if err != nil {
 		return nil, err
@@ -667,13 +672,155 @@ func (s *Service) ListSubscriptions(status string) ([]SubscriptionSummary, error
 		ruleNames[r.ID] = r.Name
 	}
 
+	todayStr := s.now().Format("2006-01-02")
 	out := make([]SubscriptionSummary, 0, len(subs))
 	for _, sub := range subs {
 		media := mediaMap[sub.MediaItemID]
-		seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, media.ID)
-		out = append(out, buildSubscriptionSummary(sub, media, seasons, wantedBySub[sub.ID], ruleNames))
+		out = append(out, buildSubscriptionSummary(sub, media, seasonsByMedia[media.ID], wantedBySub[sub.ID], ruleNames, todayStr))
 	}
 	return out, nil
+}
+
+// ListSchedule returns all in-scope scheduled units across subscriptions that have a known air/release date,
+// sorted chronologically by air date so users can see which day updates which episode.
+func (s *Service) ListSchedule(statusFilter string) ([]ScheduleEntry, error) {
+	subs, err := s.store.Subscriptions.ListSubscriptions(s.store.DB, statusFilter)
+	if err != nil {
+		return nil, err
+	}
+	if len(subs) == 0 {
+		return []ScheduleEntry{}, nil
+	}
+
+	mediaIDs := make([]uint, 0, len(subs))
+	subIDs := make([]uint, 0, len(subs))
+	subMap := make(map[uint]database.Subscription, len(subs))
+	for _, sub := range subs {
+		mediaIDs = append(mediaIDs, sub.MediaItemID)
+		subIDs = append(subIDs, sub.ID)
+		subMap[sub.ID] = sub
+	}
+	mediaMap, err := s.store.Subscriptions.ListMediaItemsByIDs(s.store.DB, mediaIDs)
+	if err != nil {
+		return nil, err
+	}
+	seasonsByMedia, err := s.store.Subscriptions.ListMediaSeasonsByMediaIDs(s.store.DB, mediaIDs)
+	if err != nil {
+		return nil, err
+	}
+	wantedAll, err := s.store.Subscriptions.ListWantedBySubscriptions(s.store.DB, subIDs, true)
+	if err != nil {
+		return nil, err
+	}
+
+	epNamesByMedia := make(map[uint]map[unitKey]string, len(mediaMap))
+	for mediaID, seasons := range seasonsByMedia {
+		epNamesByMedia[mediaID] = buildEpisodeNameMap(seasons)
+	}
+
+	entries := make([]ScheduleEntry, 0, len(wantedAll))
+	for _, w := range wantedAll {
+		airDate := strings.TrimSpace(w.AirDate)
+		if airDate == "" {
+			continue
+		}
+		sub, ok := subMap[w.SubscriptionID]
+		if !ok {
+			continue
+		}
+		media, ok := mediaMap[sub.MediaItemID]
+		if !ok {
+			continue
+		}
+		epName := epNamesByMedia[media.ID][unitKey{Season: w.SeasonNumber, Episode: w.EpisodeNumber}]
+		entries = append(entries, ScheduleEntry{
+			SubscriptionID:     sub.ID,
+			MediaItemID:        media.ID,
+			Kind:               media.Kind,
+			TMDBID:             media.TMDBID,
+			Title:              media.Title,
+			PosterPath:         media.PosterPath,
+			SubscriptionStatus: sub.Status,
+			WantedID:           w.ID,
+			SeasonNumber:       w.SeasonNumber,
+			EpisodeNumber:      w.EpisodeNumber,
+			EpisodeName:        epName,
+			AirDate:            airDate,
+			Status:             w.Status,
+			InScope:            w.InScope,
+			EmbySynced:         w.EmbySynced,
+			SelectionState:     decodeSelectionState(w.SelectionStateJSON),
+		})
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].AirDate != entries[j].AirDate {
+			return entries[i].AirDate < entries[j].AirDate
+		}
+		if entries[i].SubscriptionID != entries[j].SubscriptionID {
+			return entries[i].SubscriptionID < entries[j].SubscriptionID
+		}
+		if entries[i].SeasonNumber != entries[j].SeasonNumber {
+			return entries[i].SeasonNumber < entries[j].SeasonNumber
+		}
+		return entries[i].EpisodeNumber < entries[j].EpisodeNumber
+	})
+	return entries, nil
+}
+
+// RefreshDueMetadata syncs TMDB metadata (including newly announced episode air dates) for active
+// subscriptions whose cache has expired, or all active/completed subscriptions when forceAll is true.
+func (s *Service) RefreshDueMetadata(ctx context.Context, forceAll bool) (int, error) {
+	statusFilter := database.SubscriptionStatusActive
+	if forceAll {
+		statusFilter = "all"
+	}
+	subs, err := s.store.Subscriptions.ListSubscriptions(s.store.DB, statusFilter)
+	if err != nil {
+		return 0, err
+	}
+	if len(subs) == 0 {
+		return 0, nil
+	}
+
+	mediaIDs := make([]uint, 0, len(subs))
+	for _, sub := range subs {
+		mediaIDs = append(mediaIDs, sub.MediaItemID)
+	}
+	mediaMap, err := s.store.Subscriptions.ListMediaItemsByIDs(s.store.DB, mediaIDs)
+	if err != nil {
+		return 0, err
+	}
+
+	now := s.now()
+	refreshed := 0
+	var firstErr error
+	for i := range subs {
+		sub := subs[i]
+		if sub.Status == database.SubscriptionStatusPaused {
+			continue
+		}
+		media, ok := mediaMap[sub.MediaItemID]
+		if !ok {
+			continue
+		}
+		if !forceAll && media.NextRefreshAt != nil && media.NextRefreshAt.After(now) {
+			continue
+		}
+		updatedMedia, updatedSeasons, mErr := s.EnsureMediaByTMDB(ctx, media.Kind, media.TMDBID, forceAll)
+		if mErr != nil {
+			if firstErr == nil {
+				firstErr = mErr
+			}
+			continue
+		}
+		if _, rErr := s.ReconcileSubscription(&sub, updatedMedia, updatedSeasons); rErr != nil && firstErr == nil {
+			firstErr = rErr
+			continue
+		}
+		refreshed++
+	}
+	return refreshed, firstErr
 }
 
 func (s *Service) GetSubscriptionDetail(id uint) (*SubscriptionDetail, error) {
@@ -700,6 +847,7 @@ func (s *Service) GetSubscriptionDetail(id uint) (*SubscriptionDetail, error) {
 		}
 	}
 
+	epNames := buildEpisodeNameMap(seasons)
 	inScopeWanted := make([]database.SubscriptionWantedItem, 0, len(wanted))
 	wantedViews := make([]WantedItemView, 0, len(wanted))
 	for _, w := range wanted {
@@ -710,6 +858,7 @@ func (s *Service) GetSubscriptionDetail(id uint) (*SubscriptionDetail, error) {
 			ID:               w.ID,
 			SeasonNumber:     w.SeasonNumber,
 			EpisodeNumber:    w.EpisodeNumber,
+			EpisodeName:      epNames[unitKey{Season: w.SeasonNumber, Episode: w.EpisodeNumber}],
 			InScope:          w.InScope,
 			AirDate:          w.AirDate,
 			Status:           w.Status,
@@ -747,9 +896,10 @@ func (s *Service) GetSubscriptionDetail(id uint) (*SubscriptionDetail, error) {
 	}
 
 	availableSeasons, _ := s.buildSeasonSummaries(media, seasons)
+	todayStr := s.now().Format("2006-01-02")
 
 	return &SubscriptionDetail{
-		SubscriptionSummary: buildSubscriptionSummary(*sub, *media, seasons, inScopeWanted, ruleNames),
+		SubscriptionSummary: buildSubscriptionSummary(*sub, *media, seasons, inScopeWanted, ruleNames, todayStr),
 		OriginalLanguage:    media.OriginalLanguage,
 		OriginCountries:     unmarshalStringSlice(media.OriginCountriesJSON),
 		GenreIDs:            unmarshalIntSlice(media.GenreIDsJSON),
@@ -1285,12 +1435,28 @@ func buildSmartExplanation(media *database.MediaItem, pol matcher.SmartPolicy) s
 	return fmt.Sprintf("%s；目标偏好 %s %s，新片未达目标前最多等待 %d 小时（已播老片直接入云）。", langNote, pol.TargetResolution, strings.ToUpper(pol.TargetSource), waitHours)
 }
 
+func buildEpisodeNameMap(seasons []database.MediaSeason) map[unitKey]string {
+	out := make(map[unitKey]string)
+	for _, sc := range seasons {
+		if sc.SeasonNumber <= 0 {
+			continue
+		}
+		for _, ep := range parseSeasonEpisodes(sc.EpisodesJSON) {
+			if ep.Number > 0 && strings.TrimSpace(ep.Name) != "" {
+				out[unitKey{Season: sc.SeasonNumber, Episode: ep.Number}] = strings.TrimSpace(ep.Name)
+			}
+		}
+	}
+	return out
+}
+
 func buildSubscriptionSummary(
 	sub database.Subscription,
 	media database.MediaItem,
 	seasons []database.MediaSeason,
 	inScopeWanted []database.SubscriptionWantedItem,
 	ruleNames map[uint]string,
+	todayStr string,
 ) SubscriptionSummary {
 	total := len(inScopeWanted)
 	fulfilled := 0
@@ -1298,6 +1464,8 @@ func buildSubscriptionSummary(
 	missing := 0
 	upgrading := 0
 	var nextExpectedImport *time.Time
+	var nextEpisode *NextEpisodeSummary
+	epNames := buildEpisodeNameMap(seasons)
 	for _, w := range inScopeWanted {
 		sel := decodeSelectionState(w.SelectionStateJSON)
 		if sel != nil && sel.UpgradePending {
@@ -1308,6 +1476,20 @@ func buildSubscriptionSummary(
 			if nextExpectedImport == nil || sel.ExpectedImportAt.Before(*nextExpectedImport) {
 				ts := sel.ExpectedImportAt.UTC()
 				nextExpectedImport = &ts
+			}
+		}
+		airDate := strings.TrimSpace(w.AirDate)
+		if w.Status != database.WantedStatusFulfilled && airDate != "" && (todayStr == "" || airDate >= todayStr) {
+			if nextEpisode == nil ||
+				airDate < nextEpisode.AirDate ||
+				(airDate == nextEpisode.AirDate && (w.SeasonNumber < nextEpisode.SeasonNumber ||
+					(w.SeasonNumber == nextEpisode.SeasonNumber && w.EpisodeNumber < nextEpisode.EpisodeNumber))) {
+				nextEpisode = &NextEpisodeSummary{
+					SeasonNumber:  w.SeasonNumber,
+					EpisodeNumber: w.EpisodeNumber,
+					Name:          epNames[unitKey{Season: w.SeasonNumber, Episode: w.EpisodeNumber}],
+					AirDate:       airDate,
+				}
 			}
 		}
 		switch w.Status {
@@ -1352,6 +1534,7 @@ func buildSubscriptionSummary(
 		MissingUnits:         missing,
 		UpgradingUnits:       upgrading,
 		NextExpectedImportAt: nextExpectedImport,
+		NextEpisode:          nextEpisode,
 		PendingHints:         PendingEpisodeHints(&sub, seasons),
 		LastActivityAt:       sub.LastActivityAt,
 		CreatedAt:            sub.CreatedAt,

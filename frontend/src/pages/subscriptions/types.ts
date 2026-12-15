@@ -135,6 +135,32 @@ export type EpisodeHint = {
   douban_count?: number
 }
 
+export type NextEpisodeSummary = {
+  season_number: number
+  episode_number: number
+  name?: string
+  air_date: string
+}
+
+export type ScheduleEntry = {
+  subscription_id: number
+  media_item_id: number
+  kind: "movie" | "tv"
+  tmdb_id: number
+  title: string
+  poster_path?: string
+  subscription_status: "active" | "paused" | "completed"
+  wanted_id: number
+  season_number: number
+  episode_number: number
+  episode_name?: string
+  air_date: string
+  status: string
+  in_scope: boolean
+  emby_synced: boolean
+  selection_state?: WantedSelectionState
+}
+
 export type SubscriptionSummary = {
   id: number
   media_item_id: number
@@ -160,6 +186,7 @@ export type SubscriptionSummary = {
   missing_units: number
   upgrading_units?: number
   next_expected_import_at?: string
+  next_episode?: NextEpisodeSummary
   pending_hints?: EpisodeHint[]
   last_activity_at: string
   created_at: string
@@ -210,6 +237,7 @@ export type WantedItemView = {
   id: number
   season_number: number
   episode_number: number
+  episode_name?: string
   in_scope: boolean
   air_date?: string
   status: string
@@ -606,3 +634,4 @@ export type SourceFeedDemand = {
   active_demand_sub_count: number
   next_wake_date?: string
 }
+

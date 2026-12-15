@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom"
 import {
   AlertTriangle,
   ArrowUpCircle,
+  Calendar,
   CheckCircle2,
   CheckSquare,
   ChevronDown,
@@ -33,9 +34,11 @@ import { SegmentedControl } from "@/components/ui/segmented-control"
 import { Switch } from "@/components/ui/switch"
 import CandidatesPanel from "./subscriptions/CandidatesPanel"
 import PrepareSubscriptionDialog from "./subscriptions/PrepareSubscriptionDialog"
+import SchedulePanel from "./subscriptions/SchedulePanel"
 import StrategyAndEvalPanel, { type EvalPrefill } from "./subscriptions/StrategyAndEvalPanel"
 import SubscriptionDetailDrawer from "./subscriptions/SubscriptionDetailDrawer"
 import { TMDB_IMAGE_BASE, formatCountdown, subscriptionStatusMeta } from "./subscriptions/constants"
+import { formatEpisodeLabel, formatShortAirDate, getLocalTodayString } from "./subscriptions/scheduleUtils"
 import type {
   DiscoverCard,
   HealthReport,
@@ -58,7 +61,7 @@ type SubscriptionsPageProps = {
   settingsAction?: ReactNode
 }
 
-type WorkspaceTab = "subs" | "candidates" | "strategy"
+type WorkspaceTab = "subs" | "schedule" | "candidates" | "strategy"
 type TriageFilter = "all" | "active" | "waiting" | "attention" | "completed"
 type SortMode = "updated" | "missing" | "progress"
 
@@ -67,6 +70,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
   const navigate = useNavigate()
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("subs")
+  const [scheduleRefreshSignal, setScheduleRefreshSignal] = useState(0)
   const [health, setHealth] = useState<HealthReport | null>(null)
   const [healthExpanded, setHealthExpanded] = useState(false)
   const [subscriptions, setSubscriptions] = useState<SubscriptionSummary[]>([])
@@ -136,6 +140,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
       if (subRes.ok) {
         const d = await subRes.json()
         setSubscriptions(Array.isArray(d.subscriptions) ? d.subscriptions : [])
+        setScheduleRefreshSignal(n => n + 1)
       }
       if (healthRes.ok) {
         setHealth(await healthRes.json())
@@ -839,6 +844,15 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                 </span>
               ),
             },
+            {
+              value: "schedule",
+              label: (
+                <span className="inline-flex items-center gap-1">
+                  <Calendar className="h-3.5 w-3.5" />
+                  更新日历
+                </span>
+              ),
+            },
             { value: "candidates", label: "候选池与投喂" },
             {
               value: "strategy",
@@ -889,6 +903,14 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
           </div>
         )}
       </div>
+
+      {activeTab === "schedule" && (
+        <SchedulePanel
+          onOpenSubscription={id => void openDetail(id)}
+          onMetadataRefreshed={() => void loadBase(true)}
+          refreshSignal={scheduleRefreshSignal}
+        />
+      )}
 
       {activeTab === "candidates" && (
         <CandidatesPanel
@@ -1314,6 +1336,29 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                             <span className="inline-flex max-w-full items-center gap-1 rounded-lg bg-amber-500/12 px-2 py-0.5 text-[11px] font-semibold text-amber-600 dark:text-amber-400">
                               <span className="truncate">站点已出 {sub.pending_hints[0].suggested} 集 · 点此扩展</span>
                             </span>
+                          ) : sub.next_episode ? (
+                            (() => {
+                              const todayStr = getLocalTodayString()
+                              const isTodayAir = sub.next_episode.air_date === todayStr
+                              const dateLabel = formatShortAirDate(sub.next_episode.air_date, todayStr)
+                              const epLabel = formatEpisodeLabel(sub.kind, sub.next_episode.season_number, sub.next_episode.episode_number)
+                              return (
+                                <span
+                                  className={cn(
+                                    "inline-flex max-w-full items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold",
+                                    isTodayAir
+                                      ? "bg-emerald-500/14 text-emerald-700 dark:text-emerald-300"
+                                      : "bg-secondary text-foreground"
+                                  )}
+                                  title={sub.next_episode.name ? `${sub.next_episode.air_date} ${epLabel} · ${sub.next_episode.name}` : `${sub.next_episode.air_date} ${epLabel}`}
+                                >
+                                  <Calendar className="h-3 w-3 shrink-0" />
+                                  <span className="truncate tabular-nums">
+                                    {isTodayAir ? `今日更新 ${epLabel}` : `${dateLabel} 更新 ${epLabel}`}
+                                  </span>
+                                </span>
+                              )
+                            })()
                           ) : sub.missing_units > 0 ? (
                             <span className="truncate text-[11.5px] text-muted-foreground">
                               自动补搜中 · 缺 {sub.missing_units} 单元

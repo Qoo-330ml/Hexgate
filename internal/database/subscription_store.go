@@ -102,6 +102,21 @@ func (s *SubscriptionStore) ListMediaSeasons(db *gorm.DB, mediaItemID uint) ([]M
 	return seasons, err
 }
 
+func (s *SubscriptionStore) ListMediaSeasonsByMediaIDs(db *gorm.DB, mediaIDs []uint) (map[uint][]MediaSeason, error) {
+	result := make(map[uint][]MediaSeason, len(mediaIDs))
+	if len(mediaIDs) == 0 {
+		return result, nil
+	}
+	var seasons []MediaSeason
+	if err := db.Where("media_item_id IN ?", mediaIDs).Order("media_item_id ASC, season_number ASC").Find(&seasons).Error; err != nil {
+		return nil, err
+	}
+	for _, sc := range seasons {
+		result[sc.MediaItemID] = append(result[sc.MediaItemID], sc)
+	}
+	return result, nil
+}
+
 // ---- Rule Sets ----
 
 func (s *SubscriptionStore) ListRuleSets(db *gorm.DB) ([]SubscriptionRuleSet, error) {

@@ -237,6 +237,7 @@ type WantedItemView struct {
 	ID               uint                     `json:"id"`
 	SeasonNumber     int                      `json:"season_number"`
 	EpisodeNumber    int                      `json:"episode_number"`
+	EpisodeName      string                   `json:"episode_name,omitempty"`
 	InScope          bool                     `json:"in_scope"`
 	AirDate          string                   `json:"air_date,omitempty"`
 	Status           string                   `json:"status"`
@@ -252,34 +253,63 @@ type WantedItemView struct {
 	FulfilledAt      *time.Time               `json:"fulfilled_at,omitempty"`
 }
 
+// NextEpisodeSummary describes the nearest upcoming or today airing episode for a subscription card.
+type NextEpisodeSummary struct {
+	SeasonNumber  int    `json:"season_number"`
+	EpisodeNumber int    `json:"episode_number"`
+	Name          string `json:"name,omitempty"`
+	AirDate       string `json:"air_date"`
+}
+
+// ScheduleEntry represents one scheduled unit in the cross-subscription release calendar.
+type ScheduleEntry struct {
+	SubscriptionID     uint                  `json:"subscription_id"`
+	MediaItemID        uint                  `json:"media_item_id"`
+	Kind               string                `json:"kind"`
+	TMDBID             int                   `json:"tmdb_id"`
+	Title              string                `json:"title"`
+	PosterPath         string                `json:"poster_path,omitempty"`
+	SubscriptionStatus string                `json:"subscription_status"`
+	WantedID           uint                  `json:"wanted_id"`
+	SeasonNumber       int                   `json:"season_number"`
+	EpisodeNumber      int                   `json:"episode_number"`
+	EpisodeName        string                `json:"episode_name,omitempty"`
+	AirDate            string                `json:"air_date"`
+	Status             string                `json:"status"`
+	InScope            bool                  `json:"in_scope"`
+	EmbySynced         bool                  `json:"emby_synced"`
+	SelectionState     *WantedSelectionState `json:"selection_state,omitempty"`
+}
+
 type SubscriptionSummary struct {
-	ID                   uint          `json:"id"`
-	MediaItemID          uint          `json:"media_item_id"`
-	Kind                 string        `json:"kind"`
-	TMDBID               int           `json:"tmdb_id"`
-	Title                string        `json:"title"`
-	OriginalTitle        string        `json:"original_title,omitempty"`
-	Year                 int           `json:"year"`
-	PosterPath           string        `json:"poster_path,omitempty"`
-	MediaStatus          string        `json:"media_status,omitempty"`
-	Status               string        `json:"status"`
-	SelectionMode        string        `json:"selection_mode"`
-	RuleSetID            *uint         `json:"rule_set_id,omitempty"`
-	RuleSetName          string        `json:"rule_set_name,omitempty"`
-	TargetStorageID      string        `json:"target_storage_id"`
-	PlaybackStorageID    string        `json:"playback_storage_id,omitempty"`
-	DeliveryOrder        []string      `json:"delivery_order"`
-	UpgradeEnabled       bool          `json:"upgrade_enabled"`
-	FollowFuture         bool          `json:"follow_future"`
-	TotalUnits           int           `json:"total_units"`
-	FulfilledUnits       int           `json:"fulfilled_units"`
-	WaitingUnits         int           `json:"waiting_units"`
-	MissingUnits         int           `json:"missing_units"`
-	UpgradingUnits       int           `json:"upgrading_units,omitempty"`
-	NextExpectedImportAt *time.Time    `json:"next_expected_import_at,omitempty"`
-	PendingHints         []EpisodeHint `json:"pending_hints,omitempty"`
-	LastActivityAt       time.Time     `json:"last_activity_at"`
-	CreatedAt            time.Time     `json:"created_at"`
+	ID                   uint                `json:"id"`
+	MediaItemID          uint                `json:"media_item_id"`
+	Kind                 string              `json:"kind"`
+	TMDBID               int                 `json:"tmdb_id"`
+	Title                string              `json:"title"`
+	OriginalTitle        string              `json:"original_title,omitempty"`
+	Year                 int                 `json:"year"`
+	PosterPath           string              `json:"poster_path,omitempty"`
+	MediaStatus          string              `json:"media_status,omitempty"`
+	Status               string              `json:"status"`
+	SelectionMode        string              `json:"selection_mode"`
+	RuleSetID            *uint               `json:"rule_set_id,omitempty"`
+	RuleSetName          string              `json:"rule_set_name,omitempty"`
+	TargetStorageID      string              `json:"target_storage_id"`
+	PlaybackStorageID    string              `json:"playback_storage_id,omitempty"`
+	DeliveryOrder        []string            `json:"delivery_order"`
+	UpgradeEnabled       bool                `json:"upgrade_enabled"`
+	FollowFuture         bool                `json:"follow_future"`
+	TotalUnits           int                 `json:"total_units"`
+	FulfilledUnits       int                 `json:"fulfilled_units"`
+	WaitingUnits         int                 `json:"waiting_units"`
+	MissingUnits         int                 `json:"missing_units"`
+	UpgradingUnits       int                 `json:"upgrading_units,omitempty"`
+	NextExpectedImportAt *time.Time          `json:"next_expected_import_at,omitempty"`
+	NextEpisode          *NextEpisodeSummary `json:"next_episode,omitempty"`
+	PendingHints         []EpisodeHint       `json:"pending_hints,omitempty"`
+	LastActivityAt       time.Time           `json:"last_activity_at"`
+	CreatedAt            time.Time           `json:"created_at"`
 }
 
 type SubscriptionDetail struct {

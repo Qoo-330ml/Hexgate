@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react"
 import {
+  Calendar,
   Clock,
   Link2,
   Pause,
@@ -34,6 +35,7 @@ import {
   SeasonChipsPicker,
   SubscriptionStatusBadge,
 } from "./SharedControls"
+import { formatScheduleDayLabel, formatShortAirDate, getLocalTodayString } from "./scheduleUtils"
 import type {
   PinnedShare,
   PrepareSeasonSummary,
@@ -168,6 +170,7 @@ export default function SubscriptionDetailDrawer({
   onSavePolicy,
 }: Props) {
   const [tab, setTab] = useState<DrawerTab>("episodes")
+  const [episodeViewMode, setEpisodeViewMode] = useState<"grid" | "schedule">("grid")
   const [selectedWantedId, setSelectedWantedId] = useState<number>(0)
   const [newShareURL, setNewShareURL] = useState("")
   const [newShareCode, setNewShareCode] = useState("")
@@ -434,48 +437,154 @@ export default function SubscriptionDetailDrawer({
               )}
 
               <div className="space-y-2.5 rounded-xl border border-border bg-card p-3.5 shadow-[var(--hg-shadow-card)]">
-                <div className="flex flex-wrap items-center justify-between gap-1.5">
-                  <h3 className="font-semibold text-foreground">单集缺口矩阵（点选查看版本、失败原因与重选）</h3>
-                  <span className="text-[11px] text-muted-foreground">
-                    绿=已入库 · 蓝=进行中 · 黄=等待 · 红=失败
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <h3 className="font-semibold text-foreground">单集缺口矩阵（点选查看版本、失败原因与重选）</h3>
+                    <span className="block text-[11px] text-muted-foreground">
+                      绿=已入库 · 蓝=进行中 · 黄=等待 · 红=失败
+                    </span>
+                  </div>
+                  <div className="inline-flex items-center rounded-lg bg-secondary p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setEpisodeViewMode("grid")}
+                      className={cn(
+                        "rounded-md px-2 py-0.5 font-medium transition-all cursor-pointer",
+                        episodeViewMode === "grid"
+                          ? "bg-card text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      网格视图
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEpisodeViewMode("schedule")}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-all cursor-pointer",
+                        episodeViewMode === "schedule"
+                          ? "bg-card text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      <Calendar className="h-3 w-3" />
+                      更新排期
+                    </button>
+                  </div>
                 </div>
 
-                <div className="space-y-2.5">
-                  {groupedWanted.map(([seasonNum, items]) => (
-                    <div key={seasonNum} className="space-y-1.5 rounded-xl border border-border/70 bg-background/60 p-2.5">
-                      <div className="text-xs font-medium text-foreground">
-                        {detail.kind === "movie" ? "电影本体" : `第 ${seasonNum} 季`}（
-                        {items.filter(i => i.in_scope && i.status === "fulfilled").length}/
-                        {items.filter(i => i.in_scope).length}）
+                {episodeViewMode === "grid" ? (
+                  <div className="space-y-2.5">
+                    {groupedWanted.map(([seasonNum, items]) => (
+                      <div key={seasonNum} className="space-y-1.5 rounded-xl border border-border/70 bg-background/60 p-2.5">
+                        <div className="text-xs font-medium text-foreground">
+                          {detail.kind === "movie" ? "电影本体" : `第 ${seasonNum} 季`}（
+                          {items.filter(i => i.in_scope && i.status === "fulfilled").length}/
+                          {items.filter(i => i.in_scope).length}）
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {items.map(w => {
+                            const isSelected = selectedWanted?.id === w.id
+                            const todayStr = getLocalTodayString()
+                            const shortDate = w.air_date ? formatShortAirDate(w.air_date, todayStr) : ""
+                            const tipParts = [
+                              detail.kind === "movie"
+                                ? "电影正片"
+                                : `S${String(w.season_number).padStart(2, "0")}E${String(w.episode_number).padStart(2, "0")}`,
+                              w.episode_name,
+                              w.air_date ? `播出：${w.air_date}` : "",
+                            ].filter(Boolean)
+                            return (
+                              <button
+                                key={w.id}
+                                type="button"
+                                title={tipParts.join(" · ")}
+                                onClick={() => setSelectedWantedId(w.id)}
+                                className={cn(
+                                  "flex flex-col items-center rounded-lg border px-2.5 py-1 text-[11px] font-semibold tabular-nums transition-all cursor-pointer",
+                                  wantedCellClass(w.status, w.in_scope),
+                                  isSelected && "ring-2 ring-primary ring-offset-1 ring-offset-background"
+                                )}
+                              >
+                                <span>
+                                  {grabbingWantedId === w.id
+                                    ? "..."
+                                    : detail.kind === "movie"
+                                      ? "正片"
+                                      : `E${String(w.episode_number).padStart(2, "0")}`}
+                                  {w.status === "failed" ? "!" : ""}
+                                </span>
+                                {shortDate && (
+                                  <span className="text-[9px] font-normal opacity-75 leading-tight">
+                                    {shortDate}
+                                  </span>
+                                )}
+                              </button>
+                            )
+                          })}
+                        </div>
                       </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {items.map(w => {
-                          const isSelected = selectedWanted?.id === w.id
-                          return (
-                            <button
-                              key={w.id}
-                              type="button"
-                              onClick={() => setSelectedWantedId(w.id)}
-                              className={cn(
-                                "rounded-lg border px-2.5 py-1 text-[11px] font-semibold tabular-nums transition-all cursor-pointer",
-                                wantedCellClass(w.status, w.in_scope),
-                                isSelected && "ring-2 ring-primary ring-offset-1 ring-offset-background"
-                              )}
-                            >
-                              {grabbingWantedId === w.id
-                                ? "..."
-                                : detail.kind === "movie"
-                                  ? "正片"
-                                  : `E${String(w.episode_number).padStart(2, "0")}`}
-                              {w.status === "failed" ? "!" : ""}
-                            </button>
-                          )
-                        })}
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {groupedWanted.map(([seasonNum, items]) => {
+                      const todayStr = getLocalTodayString()
+                      return (
+                        <div key={seasonNum} className="space-y-1.5 rounded-xl border border-border/70 bg-background/60 p-2.5">
+                          <div className="text-xs font-medium text-foreground">
+                            {detail.kind === "movie" ? "电影本体" : `第 ${seasonNum} 季`}（
+                            {items.filter(i => i.in_scope && i.status === "fulfilled").length}/
+                            {items.filter(i => i.in_scope).length}）
+                          </div>
+                          <div className="divide-y divide-border/50 rounded-lg border border-border/60 bg-card/70">
+                            {items.map(w => {
+                              const isSelected = selectedWanted?.id === w.id
+                              const stMeta = wantedStatusMeta(w.status, w.in_scope)
+                              const epLabel = detail.kind === "movie"
+                                ? "正片"
+                                : `E${String(w.episode_number).padStart(2, "0")}`
+                              const isTodayAir = w.air_date === todayStr
+                              return (
+                                <button
+                                  key={w.id}
+                                  type="button"
+                                  onClick={() => setSelectedWantedId(w.id)}
+                                  className={cn(
+                                    "flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-[11.5px] transition-colors cursor-pointer hover:bg-primary/[0.04]",
+                                    isSelected && "bg-primary/[0.08]"
+                                  )}
+                                >
+                                  <div className="flex min-w-0 items-center gap-2">
+                                    <span className="w-10 shrink-0 font-mono font-semibold text-foreground tabular-nums">
+                                      {epLabel}
+                                    </span>
+                                    <span className="truncate text-foreground/90" title={w.episode_name || undefined}>
+                                      {w.episode_name || (detail.kind === "movie" ? detail.title : `第 ${w.episode_number} 集`)}
+                                    </span>
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-2">
+                                    <span
+                                      className={cn(
+                                        "text-[11px] tabular-nums",
+                                        isTodayAir ? "font-semibold text-emerald-600 dark:text-emerald-400" : "text-muted-foreground"
+                                      )}
+                                    >
+                                      {w.air_date ? formatScheduleDayLabel(w.air_date, todayStr) : "日期待定"}
+                                    </span>
+                                    <Badge variant={stMeta.variant} className="text-[10px]">
+                                      {stMeta.label}
+                                    </Badge>
+                                  </div>
+                                </button>
+                              )
+                            })}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
 
                 {/* Inline Single-Episode Inspector */}
                 {selectedWanted && (
@@ -488,6 +597,11 @@ export default function SubscriptionDetailDrawer({
                             ? "电影正片"
                             : `S${String(selectedWanted.season_number).padStart(2, "0")}E${String(selectedWanted.episode_number).padStart(2, "0")}`}
                         </span>
+                        {selectedWanted.episode_name && (
+                          <span className="text-[11.5px] font-medium text-foreground/85">
+                            {selectedWanted.episode_name}
+                          </span>
+                        )}
                         <Badge variant={wantedStatusMeta(selectedWanted.status, selectedWanted.in_scope).variant}>
                           {wantedStatusMeta(selectedWanted.status, selectedWanted.in_scope).label}
                         </Badge>

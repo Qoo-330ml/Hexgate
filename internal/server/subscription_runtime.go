@@ -1226,10 +1226,11 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 	defer ticker.Stop()
 
 	var (
-		lastFeedPoll   time.Time
-		lastShareWatch time.Time
-		lastActiveTick time.Time
-		lastOfflineChk time.Time
+		lastFeedPoll    time.Time
+		lastShareWatch  time.Time
+		lastActiveTick  time.Time
+		lastOfflineChk  time.Time
+		lastMetaRefresh time.Time
 	)
 
 	for {
@@ -1290,6 +1291,10 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 							Metric("清理", fmt.Sprintf("%d", ptRep.SeedCleaned)).
 							Emit(store)
 					}
+				}
+				if subscriptionDue(now, lastMetaRefresh, 1*time.Hour) {
+					lastMetaRefresh = now
+					_, _ = svc.RefreshDueMetadata(ctx, false)
 				}
 				if subscriptionDue(now, lastFeedPoll, feedEvery) {
 					lastFeedPoll = now

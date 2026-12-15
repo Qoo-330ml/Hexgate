@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
@@ -197,6 +198,48 @@ func listSubscriptionsHandler(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"subscriptions": items})
+}
+
+func getSubscriptionScheduleHandler(c *gin.Context) {
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	status := strings.TrimSpace(c.Query("status"))
+	if status == "" {
+		status = "all"
+	}
+	items, err := svc.ListSchedule(status)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"items": items,
+		"today": time.Now().Format("2006-01-02"),
+	})
+}
+
+func refreshSubscriptionMetadataHandler(c *gin.Context) {
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	refreshed, rErr := svc.RefreshDueMetadata(c.Request.Context(), true)
+	if rErr != nil && refreshed == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": rErr.Error()})
+		return
+	}
+	warning := ""
+	if rErr != nil {
+		warning = rErr.Error()
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"refreshed": refreshed,
+		"warning":   warning,
+	})
 }
 
 func createSubscriptionHandler(c *gin.Context) {

@@ -243,3 +243,145 @@ func TestActivityFoldingAndAtomicClaim(t *testing.T) {
 		t.Fatalf("expected candidate evaluation match & smart eligible, got evals=%+v err=%v", evals, err)
 	}
 }
+
+func TestListScheduleNextEpisodeAndMetadataRefresh(t *testing.T) {
+	meta := &fakeMetaProvider{
+		details: map[int]*organizer.TMDBSubscriptionDetails{
+			9001: {
+				Kind:   "tv",
+				TMDBID: 9001,
+				Title:  "连载剧A",
+				Status: "Returning Series",
+				Seasons: []organizer.TMDBSubscriptionSeason{
+					{
+						SeasonNumber: 1,
+						Name:         "第 1 季",
+						EpisodeCount: 3,
+						Episodes: []organizer.TMDBSubscriptionEpisode{
+							{Number: 1, Name: "序章", AirDate: "2026-12-08"},
+							{Number: 2, Name: "交锋", AirDate: "2026-12-09"},
+							{Number: 3, Name: "转折", AirDate: "2026-12-16"},
+						},
+					},
+				},
+			},
+			9002: {
+				Kind:   "tv",
+				TMDBID: 9002,
+				Title:  "连载剧B",
+				Status: "Returning Series",
+				Seasons: []organizer.TMDBSubscriptionSeason{
+					{
+						SeasonNumber: 2,
+						Name:         "第 2 季",
+						EpisodeCount: 1,
+						Episodes: []organizer.TMDBSubscriptionEpisode{
+							{Number: 1, Name: "新篇章", AirDate: "2026-12-11"},
+						},
+					},
+				},
+			},
+		},
+	}
+	// newTestService sets today to 2026-12-09.
+	svc, store := newTestService(t, meta)
+
+	// Mark S01E02 (today 2026-12-09) as already in Emby so NextEpisode advances to E03 (2026-12-16).
+	if err := store.EmbyShadowEpisodes.UpsertBatch(store.DB, []database.EmbyShadowEpisode{
+		{ItemID: "e9001-2", TMDBID: 9001, SeasonNumber: 1, EpisodeNumber: 2, Path: "/cloud/a_s01e02.strm"},
+	}); err != nil {
+		t.Fatalf("seed emby: %v", err)
+	}
+
+	follow := false
+	d1, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind:         "tv",
+		TMDBID:       9001,
+		Seasons:      []int{1},
+		FollowFuture: &follow,
+	})
+	if err != nil {
+		t.Fatalf("CreateSubscription 9001: %v", err)
+	}
+	if d1.NextEpisode == nil || d1.NextEpisode.EpisodeNumber != 3 || d1.NextEpisode.AirDate != "2026-12-16" || d1.NextEpisode.Name != "转折" {
+		t.Fatalf("unexpected NextEpisode on detail: %+v", d1.NextEpisode)
+	}
+	if len(d1.WantedItems) != 3 || d1.WantedItems[0].EpisodeName != "序章" {
+		t.Fatalf("expected WantedItems[0].EpisodeName=序章, got %+v", d1.WantedItems)
+	}
+
+	d2, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind:         "tv",
+		TMDBID:       9002,
+		Seasons:      []int{2},
+		FollowFuture: &follow,
+	})
+	if err != nil {
+		t.Fatalf("CreateSubscription 9002: %v", err)
+	}
+
+	summaries, err := svc.ListSubscriptions("all")
+	if err != nil {
+		t.Fatalf("ListSubscriptions: %v", err)
+	}
+	foundD1, foundD2 := false, false
+	for _, s := range summaries {
+		if s.ID == d1.ID && s.NextEpisode != nil && s.NextEpisode.EpisodeNumber == 3 {
+			foundD1 = true
+		}
+		if s.ID == d2.ID && s.NextEpisode != nil && s.NextEpisode.EpisodeNumber == 1 {
+			foundD2 = true
+		}
+	}
+	if !foundD1 || !foundD2 {
+		t.Fatalf("expected NextEpisode populated in ListSubscriptions for d1 & d2, got %+v", summaries)
+	}
+
+	allSchedule, err := svc.ListSchedule("all")
+	if err != nil {
+		t.Fatalf("ListSchedule: %v", err)
+	}
+	var schedule []ScheduleEntry
+	for _, e := range allSchedule {
+		if e.SubscriptionID == d1.ID || e.SubscriptionID == d2.ID {
+			schedule = append(schedule, e)
+		}
+	}
+	if len(schedule) != 4 {
+		t.Fatalf("expected 4 schedule entries for d1+d2, got %d", len(schedule))
+	}
+	expectedOrder := []string{"2026-12-08", "2026-12-09", "2026-12-11", "2026-12-16"}
+	for i, wantDate := range expectedOrder {
+		if schedule[i].AirDate != wantDate {
+			t.Fatalf("schedule[%d].AirDate = %s, want %s", i, schedule[i].AirDate, wantDate)
+		}
+	}
+	if schedule[2].Title != "连载剧B" || schedule[2].EpisodeName != "新篇章" {
+		t.Fatalf("unexpected schedule[2]: %+v", schedule[2])
+	}
+
+	// Simulate TMDB publishing a new episode air date and force metadata refresh.
+	meta.details[9002].Seasons[0].EpisodeCount = 2
+	meta.details[9002].Seasons[0].Episodes = append(meta.details[9002].Seasons[0].Episodes, organizer.TMDBSubscriptionEpisode{
+		Number:  2,
+		Name:    "后续",
+		AirDate: "2026-12-18",
+	})
+	refreshed, _ := svc.RefreshDueMetadata(context.Background(), true)
+	if refreshed < 2 {
+		t.Fatalf("RefreshDueMetadata: expected at least 2 refreshed, got %d", refreshed)
+	}
+	allAfter, err := svc.ListSchedule("all")
+	if err != nil {
+		t.Fatalf("ListSchedule after refresh: %v", err)
+	}
+	var scheduleAfter []ScheduleEntry
+	for _, e := range allAfter {
+		if e.SubscriptionID == d1.ID || e.SubscriptionID == d2.ID {
+			scheduleAfter = append(scheduleAfter, e)
+		}
+	}
+	if len(scheduleAfter) != 5 || scheduleAfter[4].AirDate != "2026-12-18" || scheduleAfter[4].EpisodeName != "后续" {
+		t.Fatalf("expected newly refreshed episode on 2026-12-18, got %+v", scheduleAfter)
+	}
+}
