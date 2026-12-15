@@ -33,6 +33,7 @@ import { Input } from "@/components/ui/input"
 import { SegmentedControl } from "@/components/ui/segmented-control"
 import { Switch } from "@/components/ui/switch"
 import CandidatesPanel from "./subscriptions/CandidatesPanel"
+import MediaResourceSearchDrawer from "./subscriptions/MediaResourceSearchDrawer"
 import PrepareSubscriptionDialog from "./subscriptions/PrepareSubscriptionDialog"
 import SchedulePanel from "./subscriptions/SchedulePanel"
 import StrategyAndEvalPanel, { type EvalPrefill } from "./subscriptions/StrategyAndEvalPanel"
@@ -102,6 +103,9 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
   const [preparing, setPreparing] = useState(false)
   const [prepareData, setPrepareData] = useState<PrepareSubscriptionResult | null>(null)
   const [createSubmitting, setCreateSubmitting] = useState(false)
+
+  // Active Resource Search SlidePanel
+  const [searchDrawerMedia, setSearchDrawerMedia] = useState<DiscoverCard | null>(null)
 
   // Detail slide panel
   const [detailOpen, setDetailOpen] = useState(false)
@@ -949,7 +953,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
               <input
                 type="text"
                 className="h-8 w-full min-w-0 bg-transparent text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none"
-                placeholder="输入片名、TMDB ID（如 tv:1399）或豆瓣链接发现并新建订阅..."
+                placeholder="输入片名、TMDB ID（如 tv:1399）或豆瓣链接检索影视，可订阅或直接搜资源..."
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
               />
@@ -997,8 +1001,8 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                 className="h-8 rounded-xl px-3.5 text-xs"
                 disabled={searching || !searchQuery.trim()}
               >
-                <Plus className="h-3.5 w-3.5" />
-                {searching ? "检索中..." : "发现订阅"}
+                <Search className="h-3.5 w-3.5" />
+                {searching ? "检索中..." : "检索"}
               </Button>
             </div>
           </form>
@@ -1055,17 +1059,26 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                           </p>
                         ) : null}
                       </div>
-                      <div className="mt-2">
+                      <div className="mt-2 flex items-center gap-1.5">
                         {item.subscribed && item.subscription_id ? (
-                          <Button size="xs" variant="secondary" className="w-full" onClick={() => void openDetail(item.subscription_id!)}>
-                            已订阅 · 查看详情
+                          <Button size="xs" variant="secondary" className="flex-1" onClick={() => void openDetail(item.subscription_id!)}>
+                            已订阅
                           </Button>
                         ) : (
-                          <Button size="xs" className="w-full" onClick={() => void openPrepare(item.kind, item.tmdb_id)}>
+                          <Button size="xs" className="flex-1" onClick={() => void openPrepare(item.kind, item.tmdb_id)}>
                             <Plus className="h-3 w-3" />
-                            订阅预检
+                            订阅
                           </Button>
                         )}
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          className="flex-1"
+                          onClick={() => setSearchDrawerMedia(item)}
+                        >
+                          <Search className="h-3 w-3" />
+                          搜索
+                        </Button>
                       </div>
                     </div>
                   </div>
@@ -1504,6 +1517,13 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
         onReselectWanted={handleReselectWanted}
         onRestoreDeletion={handleRestoreUpgradeDeletion}
         onSavePolicy={handleSaveInlinePolicy}
+      />
+
+      {/* Active Multi-Source Resource Search SlidePanel */}
+      <MediaResourceSearchDrawer
+        media={searchDrawerMedia}
+        open={Boolean(searchDrawerMedia)}
+        onClose={() => setSearchDrawerMedia(null)}
       />
 
       {/* Safe Delete Confirmation Dialog */}

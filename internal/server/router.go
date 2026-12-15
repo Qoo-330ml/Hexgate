@@ -159,6 +159,11 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	deletions.POST("/purge-due", purgeDuePendingDeletionsHandler)
 
 	admin.GET("/discover/search", discoverMediaHandler)
+	sources := admin.Group("/sources")
+	sources.GET("/search-meta", getSourceSearchMetaHandler)
+	sources.POST("/search", searchSourcesActiveHandler)
+	sources.POST("/share-preview", previewShareFilesHandler)
+	sources.POST("/dispatch", dispatchSourceItemHandler)
 	subs := admin.Group("/subscriptions")
 	subs.GET("/health", getSubscriptionHealthHandler)
 	subs.GET("/settings", getSubscriptionSettingsHandler)

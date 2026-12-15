@@ -635,3 +635,103 @@ export type SourceFeedDemand = {
   next_wake_date?: string
 }
 
+export type SourceSearchMetaSource = {
+  id: string
+  name: string
+  plugin_type: string
+}
+
+export type SourceSearchMetaStorage = {
+  id: string
+  name: string
+  type: string
+  supports_share_transfer: boolean
+  supports_offline_download: boolean
+}
+
+export type SourceSearchMetaDownloader = {
+  id: string
+  name: string
+  plugin_type: string
+}
+
+export type SourceSearchMeta = {
+  sources: SourceSearchMetaSource[]
+  hexpool_enabled: boolean
+  storages: SourceSearchMetaStorage[]
+  downloaders: SourceSearchMetaDownloader[]
+  defaults: {
+    storage_id: string
+    save_path: string
+    hexpool_save_path: string
+    downloader_id: string
+    auto_organize: boolean
+    auto_generate_strm: boolean
+    organizer_source_paths: string[]
+  }
+}
+
+export type ActiveSearchSourceStat = {
+  source_id: string
+  source_name: string
+  plugin_type: string
+  count: number
+  latency_ms: number
+  error?: string
+  warnings?: string[]
+}
+
+export type ActiveSearchParsedMeta = {
+  resolution?: string
+  source_tier?: string
+  video_codec?: string
+  hdr_formats?: string[]
+  subtitle_languages?: string[]
+  audio_languages?: string[]
+  release_group?: string
+  season?: number
+  episodes?: number[]
+  is_season_pack?: boolean
+  year?: number
+}
+
+export type ActiveSearchResultItem = {
+  fingerprint: string
+  source_instance_id: string
+  source_name: string
+  plugin_type: string
+  source_names: string[]
+  external_id?: string
+  source_kind: "cloud_share" | "torrent" | "magnet" | "ed2k" | "hexpool" | string
+  provider: string
+  category?: string
+  title: string
+  subtitle?: string
+  detail_url?: string
+  download_url?: string
+  payload_token?: string
+  receive_code?: string
+  sha1?: string
+  ed2k?: string
+  info_hash?: string
+  tmdb_id?: number
+  size_bytes?: number
+  seeders?: number | null
+  leechers?: number | null
+  published_at?: number
+  download_factor?: number | null
+  hit_and_run?: boolean | null
+  online_holders?: number
+  parsed: ActiveSearchParsedMeta
+  actions: string[]
+}
+
+export type SharePreviewFile = {
+  id: string
+  parent_id?: string
+  name: string
+  path: string
+  size: number
+  is_dir: boolean
+  sha1?: string
+}
