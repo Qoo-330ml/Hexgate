@@ -452,7 +452,7 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
           </div>
 
           {/* Filter & Table / Mobile Cards */}
-          <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-card">
+          <div className="overflow-hidden rounded-[18px] border border-border bg-card shadow-[var(--hg-shadow-card)]">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-3.5 sm:px-4 py-3">
               <div className="relative w-full sm:max-w-xs">
                 <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
@@ -662,7 +662,7 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
                 const members = allUsers.filter(u => group.members?.includes(u.emby_user_id))
                 const available = allUsers.filter(u => !group.members?.includes(u.emby_user_id))
                 return (
-                  <section key={group.id} className="space-y-3 rounded-2xl border border-border bg-card p-4 sm:p-5 shadow-[var(--hg-shadow-card)]">
+                  <section key={group.id} className="space-y-3 rounded-[18px] border border-border bg-card p-4 sm:p-5 shadow-[var(--hg-shadow-card)]">
                     <div className="flex items-center justify-between gap-2 border-b border-border pb-3">
                       <div className="min-w-0">
                         <h2 className="truncate text-sm font-semibold text-foreground">{group.name}</h2>

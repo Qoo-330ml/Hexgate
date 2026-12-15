@@ -3,12 +3,12 @@ import { applyTheme, getTheme, getUiTheme, applyUiTheme } from "@/lib/utils"
 import type { ThemeMode, UiTheme } from "@/lib/config"
 
 export const uiThemeOptions: Array<{ value: UiTheme; label: string; description: string }> = [
-  { value: "default", label: "Apple Sequoia 极简风", description: "柔和留白、毛玻璃层次与原生分组卡片。" },
+  { value: "default", label: "Mediary Liquid Glass 极简风", description: "液态玻璃悬浮底栏、柔和暗灰层级与通透留白卡片。" },
 ]
 
 export const colorModeOptions: Array<{ value: ThemeMode; label: string; description: string }> = [
-  { value: "light", label: "浅色", description: "经典 Apple 浅灰画布与纯白卡片" },
-  { value: "dark", label: "深色", description: "纯净深黑背景与柔和深灰层级" },
+  { value: "light", label: "浅色", description: "通透微白画布、淡灰浮层卡片与钴蓝主色" },
+  { value: "dark", label: "深色", description: "柔和深炭灰画布、磨砂卡片与天蓝光晕" },
   { value: "system", label: "跟随系统", description: "自动同步操作系统外观" },
 ]
 

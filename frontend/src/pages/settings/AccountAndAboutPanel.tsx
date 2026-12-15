@@ -34,8 +34,8 @@ const defaultAdmin: AdminData = {
 const maxAvatarFileSize = 5 * 1024 * 1024
 
 const themeOptions: Array<{ value: ThemeMode; label: string; desc: string; icon: typeof Sun }> = [
-  { value: "light", label: "浅色", desc: "柔和浅灰画布与纯白卡片", icon: Sun },
-  { value: "dark", label: "深色", desc: "纯净深黑背景与高对比层级", icon: Moon },
+  { value: "light", label: "浅色", desc: "通透微白画布与淡灰浮层卡片", icon: Sun },
+  { value: "dark", label: "深色", desc: "柔和深炭灰画布与天蓝光晕", icon: Moon },
   { value: "system", label: "跟随系统", desc: "自动同步操作系统外观", icon: Monitor },
 ]
 
@@ -265,7 +265,7 @@ export default function AccountAndAboutPanel() {
         <div className="hg-inset-group divide-y divide-border">
           <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4 p-4">
             <div className="flex min-w-0 items-center gap-3.5">
-              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-[#007aff] to-[#5856d6] text-white shadow-[0_4px_14px_rgba(0,122,255,0.28)]">
+              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] bg-gradient-to-br from-[var(--mdy-accent)] to-[#6d5dfc] text-white shadow-[0_6px_18px_color-mix(in_srgb,var(--mdy-accent)_32%,transparent)]">
                 <HexgateLogo className="h-6 w-6 text-white" />
               </span>
               <div className="min-w-0">

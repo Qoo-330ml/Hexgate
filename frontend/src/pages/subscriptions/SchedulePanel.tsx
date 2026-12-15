@@ -478,7 +478,7 @@ export default function SchedulePanel({
                       <span
                         className={cn(
                           "inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1 text-[11px] font-semibold tabular-nums",
-                          isToday ? "bg-primary text-primary-foreground" : "text-foreground"
+                          isToday ? "bg-[var(--mdy-btn-primary)] text-[var(--mdy-btn-on-primary)]" : "text-foreground"
                         )}
                       >
                         {cell.day}

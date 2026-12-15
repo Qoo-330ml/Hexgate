@@ -85,7 +85,7 @@ function PageLoading() {
     <div className="animate-pulse space-y-5">
       <div className="h-8 w-44 rounded-xl bg-muted" />
       <div className="h-4 w-72 rounded-lg bg-muted" />
-      <div className="h-[280px] rounded-2xl border border-border bg-card" />
+      <div className="h-[280px] rounded-[18px] border border-border bg-card" />
     </div>
   )
 }

@@ -141,14 +141,14 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
 
   return (
     <div
-      className="fixed inset-0 z-[1300] flex items-start justify-center bg-black/35 px-3 pt-[8vh] sm:px-4 sm:pt-[12vh] backdrop-blur-sm"
+      className="fixed inset-0 z-[1300] flex items-start justify-center bg-black/48 px-3 pt-[8vh] sm:px-4 sm:pt-[12vh] backdrop-blur-md"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onOpenChange(false)
       }}
     >
-      <div className="w-full max-w-[580px] overflow-hidden rounded-2xl border border-[var(--hg-hairline-strong)] bg-popover text-popover-foreground shadow-[var(--hg-shadow-elevated)] backdrop-blur-2xl">
-        <div className="flex h-12 sm:h-13 items-center gap-2.5 sm:gap-3 border-b border-border px-3.5 sm:px-4">
-          <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
+      <div className="hg-glass w-full max-w-[560px] overflow-hidden rounded-[22px] border border-[var(--hg-hairline-strong)] text-popover-foreground shadow-[var(--hg-shadow-elevated)]">
+        <div className="flex h-13 items-center gap-2.5 sm:gap-3 border-b border-border px-4">
+          <Search className="h-4 w-4 shrink-0 text-primary" />
           <input
             ref={inputRef}
             value={query}
@@ -156,13 +156,13 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
               setQuery(e.target.value)
               setSelectedIndex(0)
             }}
-            placeholder="搜索页面或直达任意设置..."
+            placeholder="搜索页面、设置分区或快捷操作..."
             className="h-full min-w-0 flex-1 bg-transparent text-[15px] sm:text-[14.5px] text-foreground outline-none placeholder:text-muted-foreground"
           />
           <button
             type="button"
             onClick={() => onOpenChange(false)}
-            className="rounded-md border border-border bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground sm:hidden"
+            className="rounded-lg border border-border bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground sm:hidden"
           >
             取消
           </button>
@@ -192,7 +192,7 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
                   )}
                 >
                   <span className="flex min-w-0 items-center gap-2.5">
-                    <Icon className="h-4 w-4 shrink-0 opacity-80" />
+                    <Icon className="h-4 w-4 shrink-0 opacity-85" />
                     <span className="truncate">{item.label}</span>
                   </span>
                   <span className="ml-3 shrink-0 text-[11.5px] text-muted-foreground">{item.group}</span>
@@ -202,9 +202,9 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
           )}
         </div>
 
-        <div className="hidden sm:flex items-center justify-between border-t border-border bg-secondary/40 px-4 py-2 text-[11.5px] text-muted-foreground">
-          <span>↑↓ 选择 · Enter 直达</span>
-          <span className="font-mono">Hexgate Spotlight</span>
+        <div className="hidden sm:flex items-center justify-between border-t border-border bg-[hsl(var(--bg-main)/0.35)] px-4 py-2 text-[11.5px] text-muted-foreground">
+          <span>↑↓ 选择 · Enter 直达 · ESC 关闭</span>
+          <span className="font-mono">Hexgate Command</span>
         </div>
       </div>
     </div>

@@ -40,7 +40,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     <ToastContext.Provider value={value}>
       {children}
       {mounted && createPortal(
-        <div className="pointer-events-none fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom,0px))] md:bottom-6 left-1/2 z-[2147483647] flex -translate-x-1/2 flex-col items-center gap-2">
+        <div className="pointer-events-none fixed top-[calc(1rem+env(safe-area-inset-top,0px))] left-1/2 z-[2147483647] flex -translate-x-1/2 flex-col items-center gap-2">
           {items.map(item => (
             <div
               key={item.id}

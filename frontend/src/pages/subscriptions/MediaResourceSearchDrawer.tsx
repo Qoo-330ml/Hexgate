@@ -784,7 +784,7 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                       className={cn(
                         "inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-colors cursor-pointer",
                         kindFilter === opt.key
-                          ? "bg-primary text-primary-foreground shadow-xs"
+                          ? "bg-[var(--mdy-btn-primary)] text-[var(--mdy-btn-on-primary)] shadow-xs"
                           : "bg-secondary text-muted-foreground hover:text-foreground"
                       )}
                     >

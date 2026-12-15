@@ -9,10 +9,12 @@ import {
   ChevronDown,
   Clock,
   Film,
+  LayoutGrid,
   Pause,
   Play,
   Plus,
   RefreshCw,
+  Rows3,
   Search,
   ShieldAlert,
   Sparkles,
@@ -25,7 +27,6 @@ import { apiFetch, cn } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
 import { usePolling } from "@/lib/usePolling"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -65,6 +66,18 @@ type SubscriptionsPageProps = {
 type WorkspaceTab = "subs" | "schedule" | "candidates" | "strategy"
 type TriageFilter = "all" | "active" | "waiting" | "attention" | "completed"
 type SortMode = "updated" | "missing" | "progress"
+type SubsViewMode = "poster" | "card"
+
+const SUBS_VIEW_STORAGE_KEY = "hexgate.subs.viewMode"
+
+function loadSubsViewMode(): SubsViewMode {
+  try {
+    const raw = localStorage.getItem(SUBS_VIEW_STORAGE_KEY)
+    return raw === "card" ? "card" : "poster"
+  } catch {
+    return "poster"
+  }
+}
 
 export default function SubscriptionsPage({ embedded = false, hubNav, settingsAction }: SubscriptionsPageProps = {}) {
   const { toast } = useToast()
@@ -78,6 +91,16 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
   const [statusFilter, setStatusFilter] = useState<TriageFilter>("all")
   const [localQuery, setLocalQuery] = useState("")
   const [sortMode, setSortMode] = useState<SortMode>("updated")
+  const [viewMode, setViewMode] = useState<SubsViewMode>(loadSubsViewMode)
+
+  const handleViewModeChange = useCallback((next: SubsViewMode) => {
+    setViewMode(next)
+    try {
+      localStorage.setItem(SUBS_VIEW_STORAGE_KEY, next)
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [])
   const [loading, setLoading] = useState(true)
   const [storages, setStorages] = useState<StorageOption[]>([])
   const [rules, setRules] = useState<RuleSetView[]>([])
@@ -669,7 +692,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
       {/* Compact Hero Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 min-w-0">
-          <h1 className="text-[22px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">
+          <h1 className="text-[22px] sm:text-[26px] font-bold tracking-[-0.03em] text-foreground">
             {embedded ? "订阅与协作" : "资源订阅"}
           </h1>
           {hubNav}
@@ -881,7 +904,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
               onChange={e => setLocalQuery(e.target.value)}
             />
             <select
-              className="h-8 rounded-xl border border-input bg-card px-2.5 text-xs"
+              className="h-8 rounded-xl border border-input bg-[hsl(var(--bg-input))] px-2.5 text-xs text-foreground outline-none transition-colors hover:border-[var(--hg-hairline-strong)] focus:border-primary"
               value={sortMode}
               onChange={e => setSortMode(e.target.value as SortMode)}
             >
@@ -889,6 +912,40 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
               <option value="missing">缺口优先</option>
               <option value="progress">完成度</option>
             </select>
+            <div
+              className="inline-flex h-8 items-center rounded-xl border border-border bg-card p-0.5 shadow-[var(--hg-shadow-card)]"
+              role="group"
+              aria-label="视图切换"
+            >
+              <button
+                type="button"
+                onClick={() => handleViewModeChange("poster")}
+                className={cn(
+                  "inline-flex h-6.5 items-center gap-1 rounded-[9px] px-2 text-[11.5px] font-medium transition-all cursor-pointer",
+                  viewMode === "poster"
+                    ? "bg-[hsl(var(--bg-card-elevated))] text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+                title="Mediary 海报墙视图"
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">海报墙</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleViewModeChange("card")}
+                className={cn(
+                  "inline-flex h-6.5 items-center gap-1 rounded-[9px] px-2 text-[11.5px] font-medium transition-all cursor-pointer",
+                  viewMode === "card"
+                    ? "bg-[hsl(var(--bg-card-elevated))] text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+                title="详情卡片视图"
+              >
+                <Rows3 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">详情卡</span>
+              </button>
+            </div>
             <Button
               variant={batchMode ? "default" : "outline"}
               size="xs"
@@ -1008,77 +1065,94 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
           </form>
 
           {discoverResults.length > 0 && (
-            <div className="rounded-2xl border border-border bg-card p-3.5 shadow-[var(--hg-shadow-elevated)] space-y-3">
+            <div className="rounded-[20px] border border-border bg-card p-4 shadow-[var(--hg-shadow-elevated)] space-y-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-semibold text-foreground">
-                  检索到 {discoverResults.length} 条结果 · 已与 Emby 影子库对账
+                  检索到 {discoverResults.length} 条影视结果 · 已与 Emby 影子库对账
                 </span>
                 <div className="flex items-center gap-2">
                   {discoverResults.length > 9 && (
-                    <Button variant="outline" size="xs" onClick={() => setShowAllDiscover(v => !v)}>
+                    <Button variant="outline" size="xs" className="rounded-full" onClick={() => setShowAllDiscover(v => !v)}>
                       {showAllDiscover ? "仅看前 9 条" : `展开全部 ${discoverResults.length} 条`}
                     </Button>
                   )}
-                  <Button variant="ghost" size="xs" onClick={() => setDiscoverResults([])}>
+                  <Button variant="ghost" size="xs" className="rounded-full" onClick={() => setDiscoverResults([])}>
                     收起结果
                   </Button>
                 </div>
               </div>
-              <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
                 {visibleDiscoverResults.map(item => (
                   <div
                     key={`${item.kind}-${item.tmdb_id}`}
-                    className="flex gap-3 rounded-xl border border-border bg-background/70 p-2.5 transition-colors hover:border-primary/35"
+                    className="group flex flex-col"
                   >
-                    <div className="h-24 w-16 shrink-0 overflow-hidden rounded-lg bg-muted shadow-xs">
+                    <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[14px] border border-border bg-muted shadow-[0_8px_20px_rgba(0,0,0,0.16)] transition-transform duration-200 group-hover:-translate-y-1">
                       {item.poster_path ? (
-                        <img src={`${TMDB_IMAGE_BASE}${item.poster_path}`} alt={item.title} className="h-full w-full object-cover" />
+                        <img
+                          src={`${TMDB_IMAGE_BASE}${item.poster_path}`}
+                          alt={item.title}
+                          loading="lazy"
+                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+                        />
                       ) : (
-                        <div className="flex h-full w-full items-center justify-center text-muted-foreground">
-                          {item.kind === "movie" ? <Film className="h-5 w-5" /> : <Tv className="h-5 w-5" />}
+                        <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[var(--mdy-accent)]/20 to-[#6d5dfc]/20 text-muted-foreground">
+                          {item.kind === "movie" ? <Film className="h-7 w-7" /> : <Tv className="h-7 w-7" />}
                         </div>
                       )}
-                    </div>
-                    <div className="flex min-w-0 flex-1 flex-col justify-between">
-                      <div>
-                        <div className="flex items-center gap-1.5">
-                          <Badge variant="outline" className="text-[10px]">
-                            {item.kind === "movie" ? "电影" : "剧集"}
-                          </Badge>
-                          {item.year > 0 && <span className="text-[11px] text-muted-foreground tabular-nums">{item.year}</span>}
-                          {item.original_language && (
-                            <span className="text-[10px] uppercase text-muted-foreground">{item.original_language}</span>
-                          )}
-                        </div>
-                        <h4 className="mt-1 truncate text-sm font-semibold text-foreground" title={item.title}>
-                          {item.title}
-                        </h4>
-                        {item.emby_episode_count ? (
-                          <p className="mt-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                            Emby 影子库已有 {item.emby_episode_count} 集
-                          </p>
-                        ) : null}
-                      </div>
-                      <div className="mt-2 flex items-center gap-1.5">
+                      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/40 to-transparent" />
+
+                      <span className="absolute left-2 top-2 rounded-full border border-white/15 bg-black/55 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
+                        {item.kind === "movie" ? "电影" : "剧集"}
+                      </span>
+
+                      {item.emby_episode_count ? (
+                        <span className="absolute right-2 top-2 rounded-full bg-emerald-500/85 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
+                          Emby {item.emby_episode_count}集
+                        </span>
+                      ) : null}
+
+                      <div className="absolute inset-x-2 bottom-2 flex items-center gap-1.5">
                         {item.subscribed && item.subscription_id ? (
-                          <Button size="xs" variant="secondary" className="flex-1" onClick={() => void openDetail(item.subscription_id!)}>
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            className="h-7 flex-1 rounded-lg bg-white/90 text-[11px] font-semibold text-slate-900 hover:bg-white"
+                            onClick={() => void openDetail(item.subscription_id!)}
+                          >
                             已订阅
                           </Button>
                         ) : (
-                          <Button size="xs" className="flex-1" onClick={() => void openPrepare(item.kind, item.tmdb_id)}>
+                          <Button
+                            size="xs"
+                            className="h-7 flex-1 rounded-lg text-[11px] font-semibold"
+                            onClick={() => void openPrepare(item.kind, item.tmdb_id)}
+                          >
                             <Plus className="h-3 w-3" />
                             订阅
                           </Button>
                         )}
                         <Button
-                          size="xs"
-                          variant="outline"
-                          className="flex-1"
+                          size="icon-sm"
+                          variant="secondary"
+                          className="h-7 w-7 shrink-0 rounded-lg border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
+                          title="多源搜资源"
                           onClick={() => setSearchDrawerMedia(item)}
                         >
-                          <Search className="h-3 w-3" />
-                          搜索
+                          <Search className="h-3.5 w-3.5" />
                         </Button>
+                      </div>
+                    </div>
+
+                    <div className="mt-2 min-w-0 px-0.5">
+                      <h4 className="truncate text-[13px] font-semibold text-foreground" title={item.title}>
+                        {item.title}
+                      </h4>
+                      <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
+                        {item.year > 0 && <span>{item.year}</span>}
+                        {item.original_language && (
+                          <span className="uppercase opacity-80">{item.original_language}</span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1155,14 +1229,14 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
             })}
           </div>
 
-          {/* Batch Selection Bar */}
+          {/* Batch Selection Bar (Mediary Liquid Glass Bar) */}
           {batchMode && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-primary px-4 py-2.5 text-xs text-primary-foreground shadow-sm">
+            <div className="hg-glass flex flex-wrap items-center justify-between gap-2 rounded-[16px] border border-primary/35 px-4 py-2.5 text-xs text-foreground shadow-[var(--hg-shadow-elevated)]">
               <div className="flex items-center gap-3">
-                <span className="font-semibold">已选择 {selectedIds.size} 部订阅</span>
+                <span className="font-semibold text-primary">已选择 {selectedIds.size} 部订阅</span>
                 <button
                   type="button"
-                  className="underline underline-offset-2 opacity-90 hover:opacity-100 cursor-pointer"
+                  className="font-medium text-muted-foreground underline underline-offset-2 hover:text-foreground cursor-pointer"
                   onClick={() => {
                     if (selectedIds.size === filteredSubscriptions.length) {
                       setSelectedIds(new Set())
@@ -1177,7 +1251,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
               <div className="flex flex-wrap items-center gap-1.5">
                 <Button
                   size="xs"
-                  variant="secondary"
+                  variant="default"
                   disabled={batchWorking || selectedIds.size === 0}
                   onClick={() => void handleBatchAction("search")}
                 >
@@ -1186,7 +1260,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                 </Button>
                 <Button
                   size="xs"
-                  variant="secondary"
+                  variant="outline"
                   disabled={batchWorking || selectedIds.size === 0}
                   onClick={() => void handleBatchAction("pause")}
                 >
@@ -1195,7 +1269,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                 </Button>
                 <Button
                   size="xs"
-                  variant="secondary"
+                  variant="outline"
                   disabled={batchWorking || selectedIds.size === 0}
                   onClick={() => void handleBatchAction("resume")}
                 >
@@ -1205,7 +1279,6 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                 <Button
                   size="xs"
                   variant="ghost"
-                  className="text-primary-foreground hover:bg-white/15 hover:text-primary-foreground"
                   onClick={() => {
                     setBatchMode(false)
                     setSelectedIds(new Set())
@@ -1217,7 +1290,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
             </div>
           )}
 
-          {/* Subscriptions Grid */}
+          {/* Subscriptions Poster Wall (Mediary Signature) or Detailed Cards */}
           {filteredSubscriptions.length === 0 && !loading ? (
             <EmptyState
               icon={<Sparkles className="h-6 w-6" />}
@@ -1228,6 +1301,165 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                   : "尝试切换到「全部订阅」或清空片名筛选词查看完整列表。"
               }
             />
+          ) : viewMode === "poster" ? (
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+              {filteredSubscriptions.map(sub => {
+                const total = sub.total_units || 0
+                const donePct = total > 0 ? Math.min(100, Math.round((sub.fulfilled_units / total) * 100)) : 0
+                const waitPct = total > 0 ? Math.min(100 - donePct, Math.round((sub.waiting_units / total) * 100)) : 0
+                const stMeta = subscriptionStatusMeta(sub.status)
+                const isWaitingLive = sub.waiting_units > 0 && Boolean(sub.next_expected_import_at)
+                const isSelected = selectedIds.has(sub.id)
+
+                const todayStr = getLocalTodayString()
+                let liveHint = ""
+                if (isWaitingLive) {
+                  liveHint = `预计 ${formatCountdown(sub.next_expected_import_at)}`
+                } else if (sub.upgrading_units) {
+                  liveHint = `洗版 ${sub.upgrading_units} 集`
+                } else if (sub.pending_hints && sub.pending_hints.length > 0) {
+                  liveHint = `站点已出 ${sub.pending_hints[0].suggested} 集`
+                } else if (sub.next_episode) {
+                  const isTodayAir = sub.next_episode.air_date === todayStr
+                  const dateLabel = formatShortAirDate(sub.next_episode.air_date, todayStr)
+                  const epLabel = formatEpisodeLabel(sub.kind, sub.next_episode.season_number, sub.next_episode.episode_number)
+                  liveHint = isTodayAir ? `今日 ${epLabel}` : `${dateLabel} ${epLabel}`
+                } else if (sub.missing_units > 0) {
+                  liveHint = `缺口 ${sub.missing_units} 单元`
+                }
+
+                return (
+                  <article
+                    key={sub.id}
+                    onClick={() => {
+                      if (batchMode) {
+                        setSelectedIds(prev => {
+                          const next = new Set(prev)
+                          if (next.has(sub.id)) next.delete(sub.id)
+                          else next.add(sub.id)
+                          return next
+                        })
+                        return
+                      }
+                      void openDetail(sub.id)
+                    }}
+                    className="group flex flex-col cursor-pointer"
+                  >
+                    {/* 2:3 Cinematic Poster Container */}
+                    <div
+                      className={cn(
+                        "relative aspect-[2/3] w-full overflow-hidden rounded-[15px] border bg-muted shadow-[0_8px_22px_rgba(0,0,0,0.18)] transition-all duration-200 group-hover:-translate-y-1 group-hover:shadow-[0_14px_30px_rgba(0,0,0,0.28)]",
+                        isSelected ? "border-primary ring-2 ring-primary/40" : "border-border group-hover:border-[var(--hg-hairline-strong)]"
+                      )}
+                    >
+                      {sub.poster_path ? (
+                        <img
+                          src={`${TMDB_IMAGE_BASE}${sub.poster_path}`}
+                          alt={sub.title}
+                          loading="lazy"
+                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-[var(--mdy-accent)]/25 to-[#6d5dfc]/25 p-4 text-center text-muted-foreground">
+                          {sub.kind === "movie" ? <Film className="h-7 w-7 opacity-75" /> : <Tv className="h-7 w-7 opacity-75" />}
+                          <span className="line-clamp-2 text-xs font-semibold text-foreground/85">{sub.title}</span>
+                        </div>
+                      )}
+
+                      {/* Top Frosted Badges */}
+                      <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded-full border border-white/15 bg-black/55 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
+                        <span className={cn("h-1.5 w-1.5 rounded-full", stMeta.dotClass)} />
+                        {stMeta.label}
+                      </span>
+
+                      {batchMode ? (
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          readOnly
+                          className="pointer-events-none absolute right-2 top-2 h-4.5 w-4.5 accent-primary"
+                        />
+                      ) : (
+                        <span className="absolute right-2 top-2 rounded-full border border-white/15 bg-black/55 px-2 py-0.5 font-mono text-[10px] font-semibold text-white/95 tabular-nums backdrop-blur-md">
+                          {sub.fulfilled_units}/{sub.total_units}
+                        </span>
+                      )}
+
+                      {/* Hover Quick Actions Pill (Desktop) */}
+                      {!batchMode && (
+                        <div
+                          className="absolute inset-x-2 top-1/2 flex -translate-y-1/2 items-center justify-center gap-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100"
+                          onClick={e => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            title="立即搜源"
+                            disabled={cardSearchingId === sub.id}
+                            onClick={() => void handleCardSearchNow(sub)}
+                            className="flex h-8 w-8 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-[var(--mdy-btn-primary)] cursor-pointer"
+                          >
+                            <Zap className={cn("h-3.5 w-3.5", cardSearchingId === sub.id && "animate-pulse")} />
+                          </button>
+                          <button
+                            type="button"
+                            title={sub.status === "paused" ? "恢复订阅" : "暂停订阅"}
+                            onClick={() => void togglePause(sub)}
+                            className="flex h-8 w-8 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/85 cursor-pointer"
+                          >
+                            {sub.status === "paused" ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+                          </button>
+                          <button
+                            type="button"
+                            title="删除订阅"
+                            onClick={() => setDeleteTarget({ id: sub.id, title: sub.title })}
+                            className="flex h-8 w-8 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-destructive cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Bottom Scrim + Live Hint + Progress Bar */}
+                      <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-2.5 pb-2.5 pt-8">
+                        {liveHint && (
+                          <div className="mb-1.5 truncate text-[10.5px] font-medium text-white/95 drop-shadow-xs">
+                            {liveHint}
+                          </div>
+                        )}
+                        <div className="flex h-1 w-full gap-[1px] overflow-hidden rounded-full bg-white/25">
+                          {donePct > 0 && (
+                            <div
+                              className="h-full rounded-full bg-gradient-to-r from-[var(--mdy-accent)] to-emerald-400 transition-all duration-300"
+                              style={{ width: `${donePct}%` }}
+                            />
+                          )}
+                          {waitPct > 0 && (
+                            <div
+                              className="hg-stripe-waiting h-full rounded-full transition-all duration-300"
+                              style={{ width: `${waitPct}%` }}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Poster Caption */}
+                    <div className="mt-2 min-w-0 px-0.5">
+                      <h3 className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-foreground" title={sub.title}>
+                        {sub.title}
+                      </h3>
+                      <div className="mt-0.5 flex items-center justify-between gap-1.5 text-[11px] text-muted-foreground tabular-nums">
+                        <span className="truncate">
+                          {sub.year > 0 ? `${sub.year} · ` : ""}
+                          {sub.target_storage_id || "默认云盘"}
+                        </span>
+                        <span className="shrink-0 font-medium">{donePct}%</span>
+                      </div>
+                    </div>
+                  </article>
+                )
+              })}
+            </div>
           ) : (
             <div className="grid gap-3.5 md:grid-cols-2 xl:grid-cols-3">
               {filteredSubscriptions.map(sub => {

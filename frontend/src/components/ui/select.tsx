@@ -15,7 +15,7 @@ const SelectTrigger = React.forwardRef<
     ref={ref}
     data-ui-slot="select-trigger"
     className={cn(
-      "flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-[10px] border border-input bg-secondary/55 px-3 py-1.5 text-[13px] text-foreground transition-all [&>span]:truncate focus-visible:outline-none focus-visible:border-primary focus-visible:bg-card focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-45",
+      "flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-[10px] border border-input bg-[hsl(var(--bg-input))] px-3 py-1.5 text-[13px] text-foreground transition-all [&>span]:truncate hover:border-[var(--hg-hairline-strong)] focus-visible:outline-none focus-visible:border-primary focus-visible:bg-[hsl(var(--bg-card-elevated))] focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-45",
       className
     )}
     {...props}

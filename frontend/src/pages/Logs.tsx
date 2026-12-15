@@ -1240,11 +1240,11 @@ export default function LogsPage() {
         fullscreen && "fixed inset-0 z-[1010] bg-background p-4 sm:p-5",
       )}
     >
-      {/* 顶栏：简洁的 macOS Sequoia 标题与克制操作栏 */}
+      {/* 顶栏：Mediary 极简标题与克制操作栏 */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <h1 className="text-[22px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">
-            活动日志
+          <h1 className="text-[22px] sm:text-[26px] font-bold tracking-[-0.03em] text-foreground">
+            系统日志
           </h1>
 
           {page > 1 ? (
@@ -1295,7 +1295,7 @@ export default function LogsPage() {
           <Button
             variant={paused ? "secondary" : "outline"}
             size="xs"
-            className={cn(paused && "bg-primary/12 text-primary hover:bg-primary/18")}
+            className={cn("rounded-full", paused && "bg-primary/14 text-primary hover:bg-primary/20")}
             onClick={() => {
               if (paused && page > 1) {
                 void navigateToPage(1)
@@ -1320,6 +1320,7 @@ export default function LogsPage() {
           <Button
             variant="outline"
             size="xs"
+            className="rounded-full"
             onClick={() => void handleExport("text")}
             disabled={exporting}
           >
@@ -1330,6 +1331,7 @@ export default function LogsPage() {
           <Button
             variant="outline"
             size="xs"
+            className="rounded-full"
             onClick={() => setFullscreen(prev => !prev)}
             title={fullscreen ? "退出全屏 (Esc)" : "全屏专注"}
             aria-label={fullscreen ? "退出全屏" : "全屏专注"}
@@ -1340,6 +1342,7 @@ export default function LogsPage() {
           <Button
             variant={debug115Enabled ? "secondary" : "outline"}
             size="xs"
+            className="rounded-full"
             onClick={() => setToolsDialogOpen(true)}
             title="视图偏好、导出快照、诊断开关与清理"
           >
@@ -1350,7 +1353,7 @@ export default function LogsPage() {
       </div>
 
       {/* 聚焦控制面：状态分段 + 搜索 + 领域频道 */}
-      <div className="rounded-2xl border border-border bg-card p-2.5 sm:p-3 shadow-card space-y-2.5">
+      <div className="rounded-[18px] border border-border bg-card p-3 sm:p-3.5 shadow-[var(--hg-shadow-card)] space-y-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <SegmentedControl<LevelScope>
             value={levelScope}
@@ -1440,10 +1443,10 @@ export default function LogsPage() {
                   className={cn(
                     "inline-flex h-7 shrink-0 items-center rounded-full px-3 text-[12px] font-medium transition-all cursor-pointer",
                     active
-                      ? "bg-foreground text-background shadow-xs"
+                      ? "bg-[var(--mdy-btn-primary)] text-[var(--mdy-btn-on-primary)] shadow-[0_2px_10px_color-mix(in_srgb,var(--mdy-btn-primary)_28%,transparent)]"
                       : inChannel
-                        ? "bg-primary/12 text-primary border border-primary/25"
-                        : "bg-secondary/70 text-muted-foreground hover:bg-secondary hover:text-foreground",
+                        ? "bg-primary/14 text-primary border border-primary/25"
+                        : "bg-secondary/75 text-muted-foreground hover:bg-secondary hover:text-foreground",
                   )}
                 >
                   {ch.label}
@@ -1508,14 +1511,14 @@ export default function LogsPage() {
         )}
       >
         {/* 左侧：事件时间线流 */}
-        <div className="relative flex min-h-0 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-card">
+        <div className="relative flex min-h-0 flex-col overflow-hidden rounded-[18px] border border-border bg-card shadow-[var(--hg-shadow-card)]">
           {/* 未读提醒条 */}
           {pendingEntries.length > 0 && (
             <div className="pointer-events-none absolute inset-x-0 top-3 z-20 flex justify-center">
               <button
                 type="button"
                 onClick={flushPendingEntries}
-                className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-primary/30 bg-popover/95 px-3.5 py-1 text-xs font-medium text-primary shadow-md backdrop-blur hover:bg-popover transition-colors"
+                className="hg-glass pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-primary/35 px-3.5 py-1.5 text-xs font-medium text-primary shadow-[var(--hg-shadow-elevated)] transition-transform hover:scale-[1.02] cursor-pointer"
               >
                 {sortOrder === "newest" ? (
                   <ArrowUp className="h-3 w-3" />
@@ -1534,7 +1537,7 @@ export default function LogsPage() {
               "overflow-y-auto [-webkit-overflow-scrolling:touch]",
               fullscreen
                 ? "flex-1"
-                : "h-[calc(100dvh-340px)] min-h-[340px] sm:h-[calc(100vh-262px)] sm:min-h-[380px]",
+                : "h-[calc(100dvh-370px)] min-h-[320px] sm:h-[calc(100vh-328px)] sm:min-h-[380px]",
             )}
           >
             {entries.length === 0 ? (
@@ -1553,9 +1556,9 @@ export default function LogsPage() {
                 {dayGroups.map(group => (
                   <section key={group.key}>
                     {/* 吸顶日期分组头 */}
-                    <div className="sticky top-0 z-10 flex items-center justify-between border-y border-border/60 bg-card/90 px-4 py-1.5 text-[11px] font-semibold text-muted-foreground backdrop-blur-md first:border-t-0">
+                    <div className="hg-glass sticky top-0 z-10 flex items-center justify-between border-y border-border/70 px-4 py-1.5 text-[11px] font-semibold text-muted-foreground first:border-t-0">
                       <span>{group.label}</span>
-                      <span className="font-mono text-[10.5px] font-normal tabular-nums opacity-75">
+                      <span className="rounded-full bg-secondary/80 px-2 py-0.5 font-mono text-[10px] font-medium tabular-nums">
                         {group.entries.length} 条
                       </span>
                     </div>
@@ -1712,10 +1715,10 @@ export default function LogsPage() {
         {selectedEntry && selectedVm && selectedKey && (
           <aside
             className={cn(
-              "hidden lg:flex min-h-0 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-card",
+              "hidden lg:flex min-h-0 flex-col overflow-hidden rounded-[18px] border border-border bg-card shadow-[var(--hg-shadow-card)]",
               fullscreen
                 ? "h-full"
-                : "h-[calc(100vh-262px)] min-h-[380px]",
+                : "h-[calc(100vh-328px)] min-h-[380px]",
             )}
           >
             <EvidenceInspectorBody

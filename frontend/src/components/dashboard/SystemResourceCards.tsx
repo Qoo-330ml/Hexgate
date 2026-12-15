@@ -79,7 +79,7 @@ function formatRate(bytesPerSecond: number): string {
 function barColorClass(percent: number): string {
   if (percent >= 90) return "bg-destructive"
   if (percent >= 75) return "bg-warning"
-  return "bg-foreground"
+  return "bg-gradient-to-r from-[var(--mdy-accent)] to-[#7c6bff]"
 }
 
 const NetworkSparkline = memo(function NetworkSparkline({ samples }: { samples: NetworkSample[] }) {
@@ -106,7 +106,7 @@ const NetworkSparkline = memo(function NetworkSparkline({ samples }: { samples: 
   return (
     <svg viewBox={`0 0 ${width} ${height}`} className="h-7 w-full overflow-visible">
       <line x1={pad} y1={height - pad} x2={width - pad} y2={height - pad} className="stroke-border" strokeWidth="1" />
-      <polyline points={pointsFor("down")} fill="none" className="stroke-foreground" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+      <polyline points={pointsFor("down")} fill="none" stroke="var(--mdy-accent)" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
       <polyline points={pointsFor("up")} fill="none" className="stroke-muted-foreground" strokeWidth="1.25" strokeDasharray="2 2" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   )
@@ -294,7 +294,7 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
                 }}
                 className={`block w-full truncate rounded-lg px-2 py-1 text-left font-mono text-[11px] cursor-pointer ${
                   item.path === (selectedDiskPath || systemStats?.disk.mount_point)
-                    ? "bg-primary text-primary-foreground"
+                    ? "bg-[var(--mdy-btn-primary)] text-[var(--mdy-btn-on-primary)]"
                     : "bg-secondary text-muted-foreground hover:text-foreground"
                 }`}
               >
@@ -350,7 +350,7 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
                 }}
                 className={`truncate rounded-lg px-2 py-1 text-left font-mono text-[10.5px] cursor-pointer ${
                   item.name === selectedNetworkInterface
-                    ? "bg-primary text-primary-foreground"
+                    ? "bg-[var(--mdy-btn-primary)] text-[var(--mdy-btn-on-primary)]"
                     : "bg-secondary text-muted-foreground hover:text-foreground"
                 }`}
               >

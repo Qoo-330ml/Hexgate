@@ -718,19 +718,19 @@ export default function FileManagerPage() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3 sm:gap-4">
         <div>
-          <h1 className="text-[22px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">文件管理</h1>
+          <h1 className="text-[22px] sm:text-[26px] font-bold tracking-[-0.03em] text-foreground">文件管理</h1>
           <p className="mt-0.5 sm:mt-1 text-[12.5px] sm:text-[13px] text-muted-foreground">
             统一浏览与操作本地目录及云端存储（115 / WebDAV / OpenList）文件
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button asChild variant="outline" size="sm">
+          <Button asChild variant="outline" size="sm" className="rounded-full">
             <Link to="/settings/pipeline">
               <Settings className="h-3.5 w-3.5" />
               本地根目录设置
             </Link>
           </Button>
-          <Button variant="outline" size="sm" onClick={openUploadMonitor}>
+          <Button variant="outline" size="sm" className="rounded-full" onClick={openUploadMonitor}>
             <Eye className="h-3.5 w-3.5" />
             文件监控
           </Button>
@@ -1015,11 +1015,11 @@ export default function FileManagerPage() {
 
       <div
         ref={floatingRef}
-        className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))] right-4 z-40 flex w-[min(92vw,360px)] flex-col items-end gap-2 md:bottom-[5.5rem]"
+        className="fixed bottom-[calc(var(--mobile-dock-clearance)+env(safe-area-inset-bottom,0px))] right-4 z-40 flex w-[min(92vw,360px)] flex-col items-end gap-2 md:bottom-[calc(var(--desktop-dock-clearance)-6px)]"
         style={{ transform: `translate(${floatingOffset.x}px, ${floatingOffset.y}px)` }}
       >
         {operationMonitorOpen && (
-          <Card className="w-full shadow-lg">
+          <Card className="hg-glass w-full border-[var(--hg-hairline-strong)] shadow-[var(--hg-shadow-elevated)]">
             <CardContent className="space-y-3 p-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="text-sm font-medium">文件操作状态</div>

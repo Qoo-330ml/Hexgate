@@ -48,7 +48,7 @@ export default function DiscoverHub() {
       <div className="flex flex-wrap items-start justify-between gap-3 sm:gap-4">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-3">
-            <h1 className="text-[22px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">订阅与协作</h1>
+            <h1 className="text-[22px] sm:text-[26px] font-bold tracking-[-0.03em] text-foreground">订阅与协作</h1>
             {hubNav}
           </div>
           <p className="mt-1 text-[12.5px] text-muted-foreground">

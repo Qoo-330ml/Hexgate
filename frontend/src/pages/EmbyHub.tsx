@@ -20,7 +20,7 @@ export default function EmbyHub() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3 sm:gap-4">
         <div className="min-w-0">
-          <h1 className="text-[22px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">Emby 媒体</h1>
+          <h1 className="text-[22px] sm:text-[26px] font-bold tracking-[-0.03em] text-foreground">Emby 媒体</h1>
           <p className="mt-0.5 sm:mt-1 text-[12.5px] sm:text-[13px] text-muted-foreground">
             统一查看实时播放活跃、Emby 用户与用户组生命周期
           </p>
@@ -34,7 +34,7 @@ export default function EmbyHub() {
               { value: "users", label: "用户与用户组" },
             ]}
           />
-          <Button variant="outline" size="sm" onClick={() => navigate("/settings/emby")}>
+          <Button variant="outline" size="sm" className="rounded-full" onClick={() => navigate("/settings/emby")}>
             <Settings className="h-3.5 w-3.5" />
             风控与服务器设置
           </Button>
