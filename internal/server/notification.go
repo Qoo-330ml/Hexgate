@@ -13,6 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/notification"
@@ -32,15 +33,36 @@ func enqueueCoalescedArrivalNotification(items ...notification.ArrivalItem) {
 	arrivalCoalescer.Add(items...)
 }
 
+const errorNotificationAnomalyCooldown = 10 * time.Minute
+
 func initNotificationHook() {
 	if store == nil {
 		return
 	}
 	store.SetSystemLogHook(func(level, category, message string, metadata any) {
+		for _, topic := range eventTopicsForSystemLogCategory(category) {
+			PublishServerEvent(topic, map[string]any{"category": category, "level": level})
+		}
 		if !shouldNotifySystemLogWithMetadata(level, category, message, metadata) {
 			return
 		}
 		msg := formatSystemLogNotificationWithMetadata(level, category, message, metadata)
+		if level == "error" && store != nil && store.DB != nil && store.LogAnomalyThrottles != nil {
+			action := ""
+			if payload, ok := hexlog.ParsePayload(metadata); ok {
+				action = payload.Action
+			}
+			fp := database.BuildLogAnomalyFingerprint(category, action, message)
+			allow, suppressedBefore, err := store.LogAnomalyThrottles.Evaluate(
+				store.DB, fp, category, msg.Title, time.Now(), errorNotificationAnomalyCooldown,
+			)
+			if err == nil && !allow {
+				return
+			}
+			if suppressedBefore > 0 {
+				msg.Content = strings.TrimSpace(msg.Content) + fmt.Sprintf("\n（冷却期内已自动折叠 %d 条同类异常告警）", suppressedBefore)
+			}
+		}
 		go sendNotificationForEvent(notificationEventForSystemLog(category, message), msg)
 	})
 }

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -19,14 +20,26 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 )
 
+const configRevisionHeader = "X-Hexgate-Config-Revision"
+
+func writeConfigRevisionHeaders(c *gin.Context, revision string) {
+	rev := gcfg.NormalizeRevision(revision)
+	if rev == "" {
+		return
+	}
+	c.Header(configRevisionHeader, rev)
+	c.Header("ETag", `"`+rev+`"`)
+}
+
 func getConfig(c *gin.Context) {
-	cfg, err := gcfg.Load(configPath)
+	cfg, rev, err := gcfg.LoadWithRevision(configPath)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	normalizeGuestCookieBindings(cfg)
-	c.JSON(http.StatusOK, gin.H{"data": cfg})
+	writeConfigRevisionHeaders(c, rev)
+	c.JSON(http.StatusOK, gin.H{"data": cfg, "revision": rev})
 }
 
 func reloadCaddyConfig() {
@@ -73,19 +86,42 @@ func findCaddyBin() string {
 
 func putConfig(c *gin.Context) {
 	var req struct {
-		Data gcfg.Config `json:"data"`
+		Data     gcfg.Config `json:"data"`
+		Revision string      `json:"revision,omitempty"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
 		return
 	}
 	normalizeGuestCookieBindings(&req.Data)
-	if err := gcfg.Save(configPath, &req.Data); err != nil {
+
+	expectedRev := strings.TrimSpace(c.GetHeader(configRevisionHeader))
+	if expectedRev == "" {
+		expectedRev = strings.TrimSpace(c.GetHeader("If-Match"))
+	}
+	if expectedRev == "" {
+		expectedRev = strings.TrimSpace(req.Revision)
+	}
+
+	newRev, currentRev, err := gcfg.SaveIfMatch(configPath, &req.Data, expectedRev)
+	if errors.Is(err, gcfg.ErrConfigRevisionConflict) {
+		writeConfigRevisionHeaders(c, currentRev)
+		c.JSON(http.StatusPreconditionFailed, gin.H{
+			"error":    "配置已在其他页面或终端被修改，请刷新最新配置后再保存",
+			"code":     "CONFIG_REVISION_CONFLICT",
+			"revision": currentRev,
+		})
+		return
+	}
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"message": "配置已保存", "data": req.Data})
+	writeConfigRevisionHeaders(c, newRev)
+	c.JSON(http.StatusOK, gin.H{"message": "配置已保存", "data": req.Data, "revision": newRev})
+	PublishServerEvent("config", map[string]any{"revision": newRev})
+	PublishServerEvent("dashboard", map[string]any{"source": "config"})
 	go afterConfigSaved(req.Data)
 }
 
@@ -123,10 +159,12 @@ func afterConfigSaved(cfg gcfg.Config) {
 	reloadHexPoolManager()
 	reloadCronScheduler()
 	reloadCaddyConfig()
-	hexlog.New("success", "system", "config.saved").
-		Narrative("系统配置已保存并热生效").
-		Group("操作", hexlog.F("来源", "管理面板")).
-		Emit(store)
+	if store != nil {
+		hexlog.New("success", "system", "config.saved").
+			Narrative("系统配置已保存并热生效").
+			Group("操作", hexlog.F("来源", "管理面板")).
+			Emit(store)
+	}
 	syncWeChatWorkMenus(cfg)
 }
 

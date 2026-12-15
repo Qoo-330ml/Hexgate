@@ -9,6 +9,7 @@ import {
 } from "lucide-react"
 import { clearToken, cn } from "@/lib/utils"
 import { clearApiQueryCache } from "@/lib/query"
+import { stopServerEvents } from "@/lib/sse"
 import type { ProfileData } from "@/lib/config"
 
 type AccountMenuProps = {
@@ -80,6 +81,7 @@ export default function AccountMenu({
   }
 
   const handleLogout = () => {
+    stopServerEvents()
     clearToken()
     clearApiQueryCache()
     setOpen(false)

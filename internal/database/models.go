@@ -640,3 +640,30 @@ type OrganizerRecordMeta struct {
 }
 
 func (OrganizerRecordMeta) TableName() string { return "organizer_record_metas" }
+
+// UserPreference 持久化用户跨设备前端偏好（如订阅海报墙/详情卡视图、看板布局等）。
+type UserPreference struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	UserKey   string    `gorm:"size:128;uniqueIndex:idx_user_pref_key" json:"user_key"`
+	PrefKey   string    `gorm:"size:128;uniqueIndex:idx_user_pref_key" json:"pref_key"`
+	ValueJSON string    `gorm:"type:text" json:"value_json"`
+	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (UserPreference) TableName() string { return "user_preferences" }
+
+// LogAnomalyThrottle 持久化异常告警指纹与冷却窗口，避免高频报错引发通知风暴。
+type LogAnomalyThrottle struct {
+	ID              uint      `gorm:"primaryKey" json:"id"`
+	Fingerprint     string    `gorm:"size:128;uniqueIndex:idx_log_anomaly_fingerprint" json:"fingerprint"`
+	Category        string    `gorm:"size:64;index:idx_log_anomaly_category" json:"category"`
+	SampleTitle     string    `gorm:"size:255" json:"sample_title"`
+	SuppressedCount int       `json:"suppressed_count"`
+	FirstSeenAt     time.Time `json:"first_seen_at"`
+	LastSeenAt      time.Time `json:"last_seen_at"`
+	LastNotifiedAt  time.Time `json:"last_notified_at"`
+	CooldownUntil   time.Time `gorm:"index:idx_log_anomaly_cooldown" json:"cooldown_until"`
+	UpdatedAt       time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (LogAnomalyThrottle) TableName() string { return "log_anomaly_throttle" }

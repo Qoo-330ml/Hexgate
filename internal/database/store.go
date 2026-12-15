@@ -36,6 +36,8 @@ type Store struct {
 	OrganizerCorrections *OrganizerCorrectionStore
 	Subscriptions        *SubscriptionStore
 	HexPool              *HexPoolStore
+	UserPreferences      *UserPreferenceStore
+	LogAnomalyThrottles  *LogAnomalyThrottleStore
 	logger               *zap.SugaredLogger
 	debug115Mode         atomic.Bool
 	systemLogHook        func(level, category, message string, metadata any)
@@ -91,6 +93,8 @@ func InitStore(cfg Config, logger *zap.SugaredLogger) (*Store, error) {
 		OrganizerCorrections: NewOrganizerCorrectionStore(),
 		Subscriptions:        NewSubscriptionStore(),
 		HexPool:              NewHexPoolStore(),
+		UserPreferences:      NewUserPreferenceStore(),
+		LogAnomalyThrottles:  NewLogAnomalyThrottleStore(),
 		logger:               logger,
 	}
 

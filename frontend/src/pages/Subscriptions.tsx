@@ -27,6 +27,8 @@ import { apiFetch, cn } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
 import { usePolling } from "@/lib/usePolling"
+import { useServerEvent } from "@/lib/sse"
+import { useSyncedPreference } from "@/lib/preferences"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -70,13 +72,9 @@ type SubsViewMode = "poster" | "card"
 
 const SUBS_VIEW_STORAGE_KEY = "hexgate.subs.viewMode"
 
-function loadSubsViewMode(): SubsViewMode {
-  try {
-    const raw = localStorage.getItem(SUBS_VIEW_STORAGE_KEY)
-    return raw === "card" ? "card" : "poster"
-  } catch {
-    return "poster"
-  }
+function parseSubsViewMode(raw: unknown): SubsViewMode | null {
+  if (raw === "card" || raw === "poster") return raw
+  return null
 }
 
 export default function SubscriptionsPage({ embedded = false, hubNav, settingsAction }: SubscriptionsPageProps = {}) {
@@ -91,16 +89,12 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
   const [statusFilter, setStatusFilter] = useState<TriageFilter>("all")
   const [localQuery, setLocalQuery] = useState("")
   const [sortMode, setSortMode] = useState<SortMode>("updated")
-  const [viewMode, setViewMode] = useState<SubsViewMode>(loadSubsViewMode)
-
-  const handleViewModeChange = useCallback((next: SubsViewMode) => {
-    setViewMode(next)
-    try {
-      localStorage.setItem(SUBS_VIEW_STORAGE_KEY, next)
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [])
+  const [viewMode, handleViewModeChange] = useSyncedPreference<SubsViewMode>(
+    "subs.viewMode",
+    SUBS_VIEW_STORAGE_KEY,
+    "poster",
+    parseSubsViewMode,
+  )
   const [loading, setLoading] = useState(true)
   const [storages, setStorages] = useState<StorageOption[]>([])
   const [rules, setRules] = useState<RuleSetView[]>([])
@@ -205,13 +199,20 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
     void loadBase()
   }, [loadBase])
 
-  // Auto-poll subscriptions silently every 15s when viewing list
+  // Fallback silent poll every 30s + immediate SSE invalidation
   usePolling(
     async () => {
       await loadBase(true)
     },
-    15_000,
+    30_000,
     { enabled: activeTab === "subs", immediate: false }
+  )
+  useServerEvent(
+    ["subscriptions", "downloads"],
+    () => {
+      void loadBase(true)
+    },
+    activeTab === "subs"
   )
 
   const fetchDiscover = async (qRaw: string) => {

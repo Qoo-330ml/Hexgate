@@ -40,6 +40,11 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	api.Use(authMiddleware())
 
 	api.GET("/session", sessionInfo)
+	api.GET("/events", streamServerEvents)
+	api.GET("/user/preferences", listUserPreferences)
+	api.GET("/user/preferences/:key", getUserPreference)
+	api.PUT("/user/preferences/:key", putUserPreference)
+	api.DELETE("/user/preferences/:key", deleteUserPreference)
 	api.GET("/users/emby", listEmbyUsers)
 
 	api.GET("/115/qrcode/token", qrcode115Token)
@@ -74,6 +79,7 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 
 	admin.GET("/logs", getLogs)
 	admin.GET("/logs/categories", getLogCategories)
+	admin.GET("/logs/anomalies", getLogAnomalies)
 	admin.GET("/logs/export", exportLogs)
 	admin.POST("/logs/clear", clearLogs)
 

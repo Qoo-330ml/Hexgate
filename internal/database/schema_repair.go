@@ -131,6 +131,8 @@ func currentSchemaModels() []any {
 		&SubscriptionNotice{},
 		&HexPoolPublishedFile{},
 		&HexPoolTransferLog{},
+		&UserPreference{},
+		&LogAnomalyThrottle{},
 	}
 }
 

@@ -19,6 +19,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { useToast } from "@/lib/toast"
 import { apiFetch } from "@/lib/utils"
 import { usePolling } from "@/lib/usePolling"
+import { useServerEvent } from "@/lib/sse"
 import { humanUserName } from "@/lib/userDisplay"
 import { SystemResourceCards } from "@/components/dashboard/SystemResourceCards"
 import {
@@ -308,6 +309,9 @@ export default function DashboardPage() {
   }, [fetchScheduledTasks, toast])
 
   usePolling(fetchDashboardOverview, overviewPollIntervalMs)
+  useServerEvent(["dashboard", "playback", "emby", "strm", "config"], () => {
+    void fetchDashboardOverview()
+  })
 
   const caddyRunning = status?.caddy === "running" || status?.caddy === "ok"
   const sessions = embyMonitor?.sessions ?? []

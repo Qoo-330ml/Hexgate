@@ -9,6 +9,29 @@ export function cn(...inputs: ClassValue[]) {
 const TOKEN_KEY = "hexgate_token"
 const THEME_KEY = "hexgate_theme"
 const UI_THEME_KEY = "hexgate_ui_theme"
+const CONFIG_REVISION_HEADER = "X-Hexgate-Config-Revision"
+export const CONFIG_CONFLICT_EVENT = "hexgate:config-conflict"
+
+let latestConfigRevision: string | null = null
+
+export function getLatestConfigRevision(): string | null {
+  return latestConfigRevision
+}
+
+export function clearConfigRevision() {
+  latestConfigRevision = null
+}
+
+function normalizeRevisionHeader(raw: string | null): string | null {
+  if (!raw) return null
+  const cleaned = raw.trim().replace(/^[wW]\//, "").trim().replace(/^"+|"+$/g, "").trim()
+  return cleaned || null
+}
+
+function isConfigEndpoint(path: string): boolean {
+  const clean = path.split("?")[0]
+  return clean === "/api/config"
+}
 
 export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY)
@@ -20,6 +43,7 @@ export function setToken(token: string) {
 
 export function clearToken() {
   localStorage.removeItem(TOKEN_KEY)
+  clearConfigRevision()
 }
 
 export function getTheme(): ThemeMode {
@@ -82,6 +106,18 @@ export async function apiFetch(path: string, options?: RequestInit) {
     ...(options?.headers as Record<string, string> || {}),
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
   }
+  const method = (options?.method || "GET").toUpperCase()
+  if (isConfigEndpoint(path) && method === "PUT" && latestConfigRevision) {
+    const hasCustomLock =
+      Object.keys(headers).some(k => {
+        const lower = k.toLowerCase()
+        return lower === "if-match" || lower === CONFIG_REVISION_HEADER.toLowerCase()
+      })
+    if (!hasCustomLock) {
+      headers[CONFIG_REVISION_HEADER] = latestConfigRevision
+      headers["If-Match"] = `"${latestConfigRevision}"`
+    }
+  }
   if (options?.body && typeof options.body === "string") {
     headers["Content-Type"] = "application/json"
   }
@@ -90,6 +126,17 @@ export async function apiFetch(path: string, options?: RequestInit) {
     clearToken()
     window.location.href = "/login"
     throw new Error("未授权")
+  }
+  if (isConfigEndpoint(path)) {
+    const rev =
+      normalizeRevisionHeader(res.headers.get(CONFIG_REVISION_HEADER)) ??
+      normalizeRevisionHeader(res.headers.get("ETag"))
+    if (rev) {
+      latestConfigRevision = rev
+    }
+    if (res.status === 412 && typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent(CONFIG_CONFLICT_EVENT, { detail: { revision: rev } }))
+    }
   }
   return res
 }

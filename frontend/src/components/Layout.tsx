@@ -12,9 +12,11 @@ import {
   Tv,
   Workflow,
 } from "lucide-react"
-import { apiFetch, applyTheme, applyUiTheme, cn } from "@/lib/utils"
+import { apiFetch, applyTheme, applyUiTheme, cn, CONFIG_CONFLICT_EVENT } from "@/lib/utils"
 import { normalizeTheme, type ProfileData } from "@/lib/config"
+import { startServerEvents, stopServerEvents } from "@/lib/sse"
 import { useTheme } from "@/lib/theme"
+import { useToast } from "@/lib/toast"
 import { CURRENT_VERSION } from "@/lib/version"
 import { HexgateLogo } from "@/components/HexgateLogo"
 import AccountMenu from "@/components/AccountMenu"
@@ -51,6 +53,7 @@ const defaultProfile: ProfileData = {
 export default function Layout() {
   const location = useLocation()
   const navigate = useNavigate()
+  const { toast } = useToast()
   const { colorMode, setColorMode } = useTheme()
   const [cmdkOpen, setCmdkOpen] = useState(false)
   const [profile, setProfile] = useState<ProfileData>(defaultProfile)
@@ -83,9 +86,21 @@ export default function Layout() {
 
   useEffect(() => {
     loadProfile()
+    startServerEvents()
+    const handleConfigConflict = () => {
+      toast({
+        variant: "error",
+        text: "检测到配置在其他页面被修改，本次保存已拦截，请刷新页面获取最新配置",
+      })
+    }
     window.addEventListener("hexgate:profile-updated", loadProfile)
-    return () => window.removeEventListener("hexgate:profile-updated", loadProfile)
-  }, [loadProfile])
+    window.addEventListener(CONFIG_CONFLICT_EVENT, handleConfigConflict)
+    return () => {
+      window.removeEventListener("hexgate:profile-updated", loadProfile)
+      window.removeEventListener(CONFIG_CONFLICT_EVENT, handleConfigConflict)
+      stopServerEvents()
+    }
+  }, [loadProfile, toast])
 
   const pageLabel = getPageLabel(location.pathname)
   const isSettingsRoute = location.pathname.startsWith("/settings")
