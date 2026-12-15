@@ -134,6 +134,9 @@ func currentSchemaModels() []any {
 		&UserPreference{},
 		&LogAnomalyThrottle{},
 		&CustomPTSiteAdapter{},
+		&BindingGenerationState{},
+		&StrmLifeEventState{},
+		&StrmLifeEventProcessed{},
 	}
 }
 

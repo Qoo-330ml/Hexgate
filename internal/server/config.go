@@ -134,6 +134,7 @@ func afterConfigSaved(cfg gcfg.Config) {
 	if locationService != nil {
 		locationService.UpdateConfig(cfg.IPLocation)
 	}
+	reconcile115BindingGenerations(&cfg)
 	reconcilePluginInstances(context.Background(), cfg)
 	if cfg.Cookies.DailyBudget > 0 {
 		names := make([]string, 0, len(cfg.ActiveAllCookies()))
@@ -158,6 +159,7 @@ func afterConfigSaved(cfg gcfg.Config) {
 	reloadEmbySessionMonitor()
 	reloadHexPoolManager()
 	reloadCronScheduler()
+	reloadStrmLifeEventPoller()
 	reloadCaddyConfig()
 	if store != nil {
 		hexlog.New("success", "system", "config.saved").

@@ -91,6 +91,8 @@ func (r *Redir302) applyConfigValues(cfg *gcfg.Config) {
 		r.EmbyAPIKey = strings.TrimSpace(cfg.Emby.APIKey)
 	}
 	r.PlaybackPreheat = cfg.Emby.IsPlaybackPreheatEnabled()
+	r.DetailPreheat = cfg.Emby.IsDetailPreheatEnabled()
+	r.DetailPreheatDelayMs = cfg.Emby.EffectiveDetailPreheatDelayMs()
 	if !r.LockStandardSTRMHost {
 		r.StandardSTRMHost = standardSTRMHost(cfg.System.Host)
 	}

@@ -104,6 +104,7 @@ func Run(opts Options) {
 	defer store.Close()
 	initCookieAutoDisable()
 	initNotificationHook()
+	reconcile115BindingGenerations(config)
 	syncAllCustomAdaptersToDisk()
 	locationService = iplocation.NewService(config.IPLocation, store)
 
@@ -139,6 +140,7 @@ func Run(opts Options) {
 	recoverMediaPipelineJobs()
 
 	initCronScheduler()
+	initStrmLifeEventSupport()
 	reloadEmbySessionMonitor()
 	startSubscriptionWorker()
 	startHexPoolManager()

@@ -254,9 +254,10 @@ type CookiesConfig struct {
 	CoPlayCopyEnabled  bool          `yaml:"coplay_copy_enabled" json:"coplay_copy_enabled"`
 	CoPlayCopyDir      string        `yaml:"coplay_copy_dir" json:"coplay_copy_dir"`
 	CoPlaySessionTTL   int           `yaml:"coplay_session_ttl" json:"coplay_session_ttl"`
-	DailyBudget        int           `yaml:"daily_budget" json:"daily_budget"`
-	MaxReadSlots       int           `yaml:"max_read_slots" json:"max_read_slots"`
-	MainCookies        []CookieEntry `yaml:"main_cookies" json:"main_cookies"`
+	DailyBudget                int           `yaml:"daily_budget" json:"daily_budget"`
+	MaxReadSlots               int           `yaml:"max_read_slots" json:"max_read_slots"`
+	BindingGenerationHighWater int64         `yaml:"binding_generation_high_water,omitempty" json:"binding_generation_high_water,omitempty"`
+	MainCookies                []CookieEntry `yaml:"main_cookies" json:"main_cookies"`
 	GuestCookies       []CookieEntry `yaml:"guest_cookies" json:"guest_cookies"`
 }
 
@@ -310,6 +311,8 @@ type EmbyConfig struct {
 	HexgateStrmPath           string                       `yaml:"hexgate_strm_path" json:"hexgate_strm_path"`
 	EmbyStrmPath              string                       `yaml:"emby_strm_path" json:"emby_strm_path"`
 	PlaybackPreheatEnabled    *bool                        `yaml:"playback_preheat_enabled" json:"playback_preheat_enabled"`
+	DetailPreheatEnabled      *bool                        `yaml:"detail_preheat_enabled,omitempty" json:"detail_preheat_enabled,omitempty"`
+	DetailPreheatDelayMs      int                          `yaml:"detail_preheat_delay_ms,omitempty" json:"detail_preheat_delay_ms,omitempty"`
 	DeleteSyncEnabled         bool                         `yaml:"delete_sync_enabled" json:"delete_sync_enabled"`
 	DeleteRemote115Enabled    bool                         `yaml:"delete_remote_115_enabled" json:"delete_remote_115_enabled"`
 	DelayedDeleteEnabled      bool                         `yaml:"delayed_delete_enabled" json:"delayed_delete_enabled"`
@@ -323,6 +326,27 @@ type EmbyConfig struct {
 
 func (e EmbyConfig) IsPlaybackPreheatEnabled() bool {
 	return e.PlaybackPreheatEnabled == nil || *e.PlaybackPreheatEnabled
+}
+
+func (e EmbyConfig) IsDetailPreheatEnabled() bool {
+	if !e.IsPlaybackPreheatEnabled() {
+		return false
+	}
+	return e.DetailPreheatEnabled == nil || *e.DetailPreheatEnabled
+}
+
+// EffectiveDetailPreheatDelayMs 返回详情页预热的防抖延迟毫秒数（默认 800ms，范围 100ms–30000ms）。
+func (e EmbyConfig) EffectiveDetailPreheatDelayMs() int {
+	if e.DetailPreheatDelayMs <= 0 {
+		return 800
+	}
+	if e.DetailPreheatDelayMs < 100 {
+		return 100
+	}
+	if e.DetailPreheatDelayMs > 30000 {
+		return 30000
+	}
+	return e.DetailPreheatDelayMs
 }
 
 func (e EmbyConfig) EffectiveDelayedDeleteDays() int {
@@ -401,11 +425,55 @@ type IPLocationConfig struct {
 }
 
 type StrmConfig struct {
-	Tasks        []StrmTask `yaml:"tasks" json:"tasks"`
-	OutputDir    string     `yaml:"output_dir" json:"output_dir"`
-	APIDelayMs   int        `yaml:"api_delay_ms" json:"api_delay_ms"`
-	StrmExts     []string   `yaml:"strm_exts" json:"strm_exts"`
-	MetadataExts []string   `yaml:"metadata_exts" json:"metadata_exts"`
+	Tasks        []StrmTask           `yaml:"tasks" json:"tasks"`
+	OutputDir    string               `yaml:"output_dir" json:"output_dir"`
+	APIDelayMs   int                  `yaml:"api_delay_ms" json:"api_delay_ms"`
+	StrmExts     []string             `yaml:"strm_exts" json:"strm_exts"`
+	MetadataExts []string             `yaml:"metadata_exts" json:"metadata_exts"`
+	LifeEvents   StrmLifeEventsConfig `yaml:"life_events,omitempty" json:"life_events,omitempty"`
+}
+
+// StrmLifeEventsConfig 控制 115 生活事件（/behavior/detail）增量游标轮询器。
+type StrmLifeEventsConfig struct {
+	Enabled             bool   `yaml:"enabled" json:"enabled"`
+	PollIntervalSeconds int    `yaml:"poll_interval_seconds,omitempty" json:"poll_interval_seconds,omitempty"`
+	ErrorBackoffSeconds int    `yaml:"error_backoff_seconds,omitempty" json:"error_backoff_seconds,omitempty"`
+	InitMode            string `yaml:"init_mode,omitempty" json:"init_mode,omitempty"`
+}
+
+func (c StrmLifeEventsConfig) EffectivePollIntervalSeconds() int {
+	if c.PollIntervalSeconds <= 0 {
+		return 15
+	}
+	if c.PollIntervalSeconds < 5 {
+		return 5
+	}
+	if c.PollIntervalSeconds > 3600 {
+		return 3600
+	}
+	return c.PollIntervalSeconds
+}
+
+func (c StrmLifeEventsConfig) EffectiveErrorBackoffSeconds() int {
+	if c.ErrorBackoffSeconds <= 0 {
+		return 30
+	}
+	if c.ErrorBackoffSeconds < 10 {
+		return 10
+	}
+	if c.ErrorBackoffSeconds > 3600 {
+		return 3600
+	}
+	return c.ErrorBackoffSeconds
+}
+
+func (c StrmLifeEventsConfig) EffectiveInitMode() string {
+	switch strings.ToLower(strings.TrimSpace(c.InitMode)) {
+	case "latest":
+		return "latest"
+	default:
+		return "latest"
+	}
 }
 
 type StrmTask struct {

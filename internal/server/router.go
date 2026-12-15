@@ -105,6 +105,15 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	admin.GET("/emby/client-candidates", listEmbyClientCandidates)
 	admin.POST("/emby/client-candidates/:id/ignore", ignoreEmbyClientCandidate)
 
+	admin.GET("/playback/direct-cache", getPlaybackDirectCacheHandler)
+	admin.DELETE("/playback/direct-cache", deletePlaybackDirectCacheHandler)
+	admin.DELETE("/playback/direct-cache/*key", deletePlaybackDirectCacheHandler)
+
+	admin.GET("/115/binding-generations", get115BindingGenerationsHandler)
+	admin.GET("/strm/life-events/status", getStrmLifeEventsStatusHandler)
+	admin.POST("/strm/life-events/poll", pollStrmLifeEventsNowHandler)
+	admin.POST("/strm/life-events/reset", resetStrmLifeEventsCursorHandler)
+
 	admin.POST("/115/signin", signIn115)
 	admin.POST("/115/cookie/account/info", cookie115AccountInfo)
 	admin.GET("/115/folders", list115Folders)

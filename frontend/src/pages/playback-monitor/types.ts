@@ -64,5 +64,5 @@ export type ClientCandidate = {
   recent_media: string
 }
 
-export type MainSection = "realtime" | "activity" | "clients" | "management"
+export type MainSection = "realtime" | "activity" | "clients" | "cache" | "management"
 export type ManagementTab = "users" | "groups" | "invites"

@@ -281,6 +281,8 @@ export interface ConfigData {
     hexgate_strm_path: string
     emby_strm_path: string
     playback_preheat_enabled: boolean
+    detail_preheat_enabled: boolean
+    detail_preheat_delay_ms: number
     delete_sync_enabled: boolean
     delete_remote_115_enabled: boolean
     event_notify_enabled: boolean
@@ -295,6 +297,12 @@ export interface ConfigData {
     api_delay_ms: number
     strm_exts: string[]
     metadata_exts: string[]
+    life_events: {
+      enabled: boolean
+      poll_interval_seconds: number
+      error_backoff_seconds: number
+      init_mode: string
+    }
   }
   organizer: {
     tmdb_api_key: string
@@ -488,6 +496,8 @@ export const defaultConfig: ConfigData = {
     hexgate_strm_path: "/strm",
     emby_strm_path: "/strm",
     playback_preheat_enabled: true,
+    detail_preheat_enabled: true,
+    detail_preheat_delay_ms: 800,
     delete_sync_enabled: false,
     delete_remote_115_enabled: false,
     event_notify_enabled: false,
@@ -533,6 +543,12 @@ export const defaultConfig: ConfigData = {
     api_delay_ms: 2000,
     strm_exts: [".mkv", ".mp4", ".avi", ".mov", ".wmv", ".webm", ".m4v", ".ts", ".m2ts", ".iso", ".mp3", ".flac", ".wav", ".aac", ".ogg", ".wma", ".m4a", ".ape", ".opus", ".alac", ".dsf", ".dff"],
     metadata_exts: [".ass", ".srt", ".ssa", ".sub", ".idx", ".vtt", ".nfo", ".jpg", ".jpeg", ".png"],
+    life_events: {
+      enabled: false,
+      poll_interval_seconds: 15,
+      error_backoff_seconds: 30,
+      init_mode: "latest",
+    },
   },
   organizer: {
     tmdb_api_key: "",
@@ -648,6 +664,8 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       hexgate_strm_path: data?.emby?.hexgate_strm_path ?? defaultConfig.emby.hexgate_strm_path,
       emby_strm_path: data?.emby?.emby_strm_path ?? data?.emby?.hexgate_strm_path ?? defaultConfig.emby.emby_strm_path,
       playback_preheat_enabled: data?.emby?.playback_preheat_enabled ?? defaultConfig.emby.playback_preheat_enabled,
+      detail_preheat_enabled: data?.emby?.detail_preheat_enabled ?? defaultConfig.emby.detail_preheat_enabled,
+      detail_preheat_delay_ms: data?.emby?.detail_preheat_delay_ms ?? defaultConfig.emby.detail_preheat_delay_ms,
       delete_sync_enabled: data?.emby?.delete_sync_enabled ?? defaultConfig.emby.delete_sync_enabled,
       delete_remote_115_enabled: data?.emby?.delete_remote_115_enabled ?? defaultConfig.emby.delete_remote_115_enabled,
       event_notify_enabled: data?.emby?.event_notify_enabled ?? defaultConfig.emby.event_notify_enabled,
@@ -706,6 +724,12 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       api_delay_ms: data?.strm?.api_delay_ms ?? defaultConfig.strm.api_delay_ms,
       strm_exts: data?.strm?.strm_exts ?? defaultConfig.strm.strm_exts,
       metadata_exts: data?.strm?.metadata_exts ?? defaultConfig.strm.metadata_exts,
+      life_events: {
+        enabled: data?.strm?.life_events?.enabled ?? defaultConfig.strm.life_events.enabled,
+        poll_interval_seconds: data?.strm?.life_events?.poll_interval_seconds ?? defaultConfig.strm.life_events.poll_interval_seconds,
+        error_backoff_seconds: data?.strm?.life_events?.error_backoff_seconds ?? defaultConfig.strm.life_events.error_backoff_seconds,
+        init_mode: data?.strm?.life_events?.init_mode ?? defaultConfig.strm.life_events.init_mode,
+      },
     },
     organizer: {
       ...((data?.organizer ?? {}) as Record<string, unknown>),

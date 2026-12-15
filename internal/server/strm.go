@@ -248,6 +248,7 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 	if outputDir == "" {
 		outputDir = cfg.Strm.OutputDir
 	}
+	taskBindingGen := currentBindingGenerationForTask(taskIndex, resolved.Name)
 	hexlog.New("info", "strm", "strm.ready").
 		Narrative("STRM 任务「%s」准备就绪，将从 %s 生成至 %s（%s · %s）", taskDisplayName, task.Path, outputDir, formatStrmModeLabel(task.Mode), formatStrmFormatLabel(task.StrmFormat)).
 		FlowLabeled("生成映射", task.Path, outputDir).
@@ -314,13 +315,14 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 
 		handledIncremental := false
 		if allowIncremental {
-			incStats, handled, incErr := strmIncrementalTracker.TryIncrementalSync(
+			incStats, handled, incErr := strmIncrementalTracker.TryIncrementalSyncWithGeneration(
 				ctx,
 				drv,
 				resolved.Name,
 				task.Path,
 				outputDir,
 				allowOrphanDelete,
+				taskBindingGen,
 				taskCfg,
 				genCfg,
 				logFn,
@@ -376,7 +378,9 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 				return genErr
 			}
 			if stats != nil && stats.Failed == 0 && startCursor != "" {
-				strmIncrementalTracker.RecordFullSyncBaseline(resolved.Name, task.Path, outputDir, startCursor, stats)
+				if currentBindingGenerationForTask(taskIndex, resolved.Name) == taskBindingGen {
+					strmIncrementalTracker.RecordFullSyncBaselineWithGeneration(resolved.Name, task.Path, outputDir, startCursor, taskBindingGen, stats)
+				}
 			}
 		}
 	}
@@ -387,6 +391,14 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 	if len(entries) == 0 && !stats.Incremental && len(stats.Expected) > 0 && stats.Failed == 0 && stats.MediaTotal > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if latestGen := currentBindingGenerationForTask(taskIndex, resolved.Name); latestGen != taskBindingGen {
+			hexlog.New("warn", "strm", "strm.generation_fenced").
+				Narrative("STRM 任务「%s」执行期间 115 绑定代际已变化（#%d → #%d），已跳过孤儿清理防止跨号误删", taskDisplayName, taskBindingGen, latestGen).
+				Group("代际防护", hexlog.F("任务", taskLabel), hexlog.Mono("任务代际", fmt.Sprintf("#%d", taskBindingGen)), hexlog.Mono("当前代际", fmt.Sprintf("#%d", latestGen))).
+				Emit(store)
+			emitStrmCompletionLog("warn", taskIndex, task, outputDir, resolved.Name, resolved.StorageType, stats, nil)
+			return nil
 		}
 		outputs := map[string][]string{}
 		for _, configuredTask := range cfg.Strm.Tasks {

@@ -76,10 +76,11 @@ type RemoteFileCache struct {
 func (RemoteFileCache) TableName() string { return "remote_file_cache" }
 
 type PathPickCode struct {
-	ID        uint      `gorm:"primaryKey" json:"id"`
-	Path      string    `gorm:"uniqueIndex:idx_path_pickcode_path;size:1024" json:"path"`
-	PickCode  string    `gorm:"index:idx_path_pickcode_pickcode;size:64" json:"pick_code"`
-	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+	ID                uint      `gorm:"primaryKey" json:"id"`
+	Path              string    `gorm:"uniqueIndex:idx_path_pickcode_path;size:1024" json:"path"`
+	PickCode          string    `gorm:"index:idx_path_pickcode_pickcode;size:64" json:"pick_code"`
+	BindingGeneration int64     `gorm:"index:idx_path_pickcode_gen;default:0" json:"binding_generation"`
+	UpdatedAt         time.Time `gorm:"autoUpdateTime" json:"updated_at"`
 }
 
 func (PathPickCode) TableName() string { return "path_pickcode" }
@@ -247,10 +248,11 @@ type MediaPipelineJob struct {
 func (MediaPipelineJob) TableName() string { return "media_pipeline_jobs" }
 
 type UploadRecord struct {
-	ID         uint      `gorm:"primaryKey" json:"id"`
-	TaskName   string    `gorm:"index:idx_upload_records_task;size:128" json:"task_name"`
-	DriverName string    `gorm:"size:128" json:"driver_name"`
-	FileName   string    `gorm:"size:512" json:"file_name"`
+	ID                uint      `gorm:"primaryKey" json:"id"`
+	TaskName          string    `gorm:"index:idx_upload_records_task;size:128" json:"task_name"`
+	DriverName        string    `gorm:"size:128" json:"driver_name"`
+	BindingGeneration int64     `gorm:"index:idx_upload_records_gen;default:0" json:"binding_generation"`
+	FileName          string    `gorm:"size:512" json:"file_name"`
 	FilePath   string    `gorm:"size:1024" json:"file_path"`
 	RemotePath string    `gorm:"size:1024" json:"remote_path"`
 	FileSize   int64     `json:"file_size"`
@@ -336,9 +338,10 @@ type EmbyClientCandidateIgnore struct {
 func (EmbyClientCandidateIgnore) TableName() string { return "emby_client_candidate_ignores" }
 
 type StrmTaskRecord struct {
-	ID             uint       `gorm:"primaryKey" json:"id"`
-	TaskName       string     `gorm:"index:idx_strm_task_records_task;size:128" json:"task_name"`
-	Status         string     `gorm:"index:idx_strm_task_records_status;size:32" json:"status"`
+	ID                uint       `gorm:"primaryKey" json:"id"`
+	TaskName          string     `gorm:"index:idx_strm_task_records_task;size:128" json:"task_name"`
+	BindingGeneration int64      `gorm:"index:idx_strm_task_records_gen;default:0" json:"binding_generation"`
+	Status            string     `gorm:"index:idx_strm_task_records_status;size:32" json:"status"`
 	TotalFiles     int        `json:"total_files"`
 	ProcessedFiles int        `json:"processed_files"`
 	ErrorMessage   string     `gorm:"size:1024" json:"error_message"`
@@ -684,3 +687,45 @@ type CustomPTSiteAdapter struct {
 }
 
 func (CustomPTSiteAdapter) TableName() string { return "custom_pt_site_adapters" }
+
+// BindingGenerationState 记录 115 账号或 STRM 任务的单调递增绑定代际号（以及全局高水位），
+// 当换绑 115 账号或变更根目录时递增，用于隔离旧 CID / PickCode 缓存与过期任务。
+type BindingGenerationState struct {
+	ScopeKey           string    `gorm:"primaryKey;size:192" json:"scope_key"`
+	Generation         int64     `gorm:"not null;default:1" json:"generation"`
+	AccountFingerprint string    `gorm:"size:128" json:"account_fingerprint"`
+	RootPath           string    `gorm:"size:1024" json:"root_path"`
+	LastBumpReason     string    `gorm:"size:255" json:"last_bump_reason"`
+	UpdatedAt          time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (BindingGenerationState) TableName() string { return "binding_generation_states" }
+
+// StrmLifeEventState 按 115 账号持久化生活事件增量游标与轮询健康状态。
+type StrmLifeEventState struct {
+	AccountKey           string     `gorm:"primaryKey;size:192" json:"account_key"`
+	BindingGeneration    int64      `gorm:"not null;default:1;index:idx_life_event_state_gen" json:"binding_generation"`
+	Cursor               string     `gorm:"size:128" json:"cursor"`
+	InitMode             string     `gorm:"size:32;default:'latest'" json:"init_mode"`
+	LastPollAt           *time.Time `json:"last_poll_at,omitempty"`
+	LastEventAt          *time.Time `json:"last_event_at,omitempty"`
+	LastError            string     `gorm:"size:512" json:"last_error"`
+	ConsecutiveFailures  int        `json:"consecutive_failures"`
+	EventsProcessedTotal int64      `json:"events_processed_total"`
+	UpdatedAt            time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (StrmLifeEventState) TableName() string { return "strm_life_event_state" }
+
+// StrmLifeEventProcessed 按 (account_key, event_id) 做生活事件消费的幂等去重。
+type StrmLifeEventProcessed struct {
+	ID          uint      `gorm:"primaryKey" json:"id"`
+	AccountKey  string    `gorm:"uniqueIndex:idx_life_event_processed_acct_ev;size:192" json:"account_key"`
+	EventID     string    `gorm:"uniqueIndex:idx_life_event_processed_acct_ev;size:128" json:"event_id"`
+	EventKind   string    `gorm:"size:32" json:"event_kind"`
+	RemoteID    string    `gorm:"size:128" json:"remote_id"`
+	FileName    string    `gorm:"size:512" json:"file_name"`
+	ProcessedAt time.Time `gorm:"autoCreateTime;index:idx_life_event_processed_at" json:"processed_at"`
+}
+
+func (StrmLifeEventProcessed) TableName() string { return "strm_life_event_processed" }

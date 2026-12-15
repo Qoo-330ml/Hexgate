@@ -366,6 +366,7 @@ func (r *Redir302) redirectStreamUncached(ctx context.Context, preferred *driver
 	}
 	r.downloadCache.Store(cacheKey, &downloadURLCacheEntry{
 		url:         res.URL,
+		createdAt:   now,
 		expiresAt:   now.Add(cacheTTL),
 		header:      res.Header,
 		fileName:    res.FileName,
@@ -429,6 +430,7 @@ func (r *Redir302) redirectWithTestHooks(ctx context.Context, preferred *driverE
 		accountName := firstNonEmptyString(res.Account, e.name)
 		r.downloadCache.Store(cacheKey, &downloadURLCacheEntry{
 			url:         res.URL,
+			createdAt:   now,
 			expiresAt:   now.Add(cacheTTL),
 			header:      res.Header,
 			fileName:    res.FileName,

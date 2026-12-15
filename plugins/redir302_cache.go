@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	neturl "net/url"
 	"sort"
@@ -127,6 +128,9 @@ func (r *Redir302) storeDownloadCacheEntry(cacheKey string, entry *downloadURLCa
 		return
 	}
 	now := time.Now()
+	if entry.createdAt.IsZero() {
+		entry.createdAt = now
+	}
 	r.downloadCache.Store(cacheKey, entry)
 	r.recordLastIssuedDownloadURLForAccount(firstNonEmptyString(entry.accountName, entry.driverName), cacheKey, entry.url, now, false)
 	r.maybeCleanDownloadCache(now)
@@ -428,12 +432,164 @@ func loadTimedString(cache *sync.Map, key string) (string, bool) {
 
 type downloadURLCacheEntry struct {
 	url         string
+	createdAt   time.Time
 	expiresAt   time.Time
 	header      http.Header
 	fileName    string
 	driverName  string
 	driverType  string
 	accountName string
+}
+
+// DirectCacheItem 描述一条活跃 302 直链缓存的可视化摘要（脱敏，不暴露完整签名直链）。
+type DirectCacheItem struct {
+	Key             string    `json:"key"`
+	FileName        string    `json:"file_name"`
+	Source          string    `json:"source"`
+	PickCode        string    `json:"pick_code,omitempty"`
+	UserAgent       string    `json:"user_agent,omitempty"`
+	DriverName      string    `json:"driver_name"`
+	DriverType      string    `json:"driver_type"`
+	AccountName     string    `json:"account_name"`
+	CDNHost         string    `json:"cdn_host,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+	ExpiresAt       time.Time `json:"expires_at"`
+	TTLRemainingSec int64     `json:"ttl_remaining_sec"`
+}
+
+func parseDirectCacheKeyMetadata(cacheKey string) (source, pickCode, userAgent string) {
+	parts := strings.Split(cacheKey, "|")
+	if len(parts) == 0 {
+		return cacheKey, "", ""
+	}
+	head := parts[0]
+	if strings.HasPrefix(head, "__pickcode:") {
+		pickCode = strings.TrimPrefix(head, "__pickcode:")
+		source = "pickcode:" + pickCode
+	} else {
+		source = head
+	}
+	for _, seg := range parts[1:] {
+		if strings.HasPrefix(seg, "ua=") {
+			userAgent = strings.TrimPrefix(seg, "ua=")
+		}
+	}
+	return source, pickCode, userAgent
+}
+
+func (r *Redir302) listDirectCacheEntries(now time.Time) []DirectCacheItem {
+	items := make([]DirectCacheItem, 0, 32)
+	r.downloadCache.Range(func(k, v any) bool {
+		cacheKey, ok := k.(string)
+		if !ok || cacheKey == "" {
+			return true
+		}
+		entry, ok := v.(*downloadURLCacheEntry)
+		if !ok || entry == nil || !now.Before(entry.expiresAt) {
+			return true
+		}
+		source, pickCode, ua := parseDirectCacheKeyMetadata(cacheKey)
+		cdnHost := ""
+		if u, err := neturl.Parse(entry.url); err == nil {
+			cdnHost = u.Host
+		}
+		createdAt := entry.createdAt
+		if createdAt.IsZero() {
+			createdAt = now
+		}
+		ttlRem := int64(entry.expiresAt.Sub(now).Seconds())
+		if ttlRem < 0 {
+			ttlRem = 0
+		}
+		items = append(items, DirectCacheItem{
+			Key:             cacheKey,
+			FileName:        entry.fileName,
+			Source:          source,
+			PickCode:        pickCode,
+			UserAgent:       ua,
+			DriverName:      entry.driverName,
+			DriverType:      entry.driverType,
+			AccountName:     firstNonEmptyString(entry.accountName, entry.driverName),
+			CDNHost:         cdnHost,
+			CreatedAt:       createdAt,
+			ExpiresAt:       entry.expiresAt,
+			TTLRemainingSec: ttlRem,
+		})
+		return true
+	})
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].CreatedAt.Equal(items[j].CreatedAt) {
+			return items[i].CreatedAt.After(items[j].CreatedAt)
+		}
+		return items[i].Key < items[j].Key
+	})
+	return items
+}
+
+func (r *Redir302) deleteDirectCacheEntry(cacheKey string) bool {
+	cacheKey = strings.TrimSpace(cacheKey)
+	if cacheKey == "" {
+		return false
+	}
+	_, loadedDL := r.downloadCache.LoadAndDelete(cacheKey)
+	_, loadedLast := r.lastIssuedURL.LoadAndDelete(cacheKey)
+	return loadedDL || loadedLast
+}
+
+func (r *Redir302) handleDirectCache(w http.ResponseWriter, req *http.Request) error {
+	switch req.Method {
+	case http.MethodGet:
+		now := time.Now()
+		items := r.listDirectCacheEntries(now)
+		resp := map[string]any{
+			"count":                   len(items),
+			"items":                   items,
+			"cache_ttl":               r.CacheTTL,
+			"playback_preheat":        r.getPlaybackPreheat(),
+			"detail_preheat_enabled":  r.getDetailPreheat(),
+			"detail_preheat_delay_ms": int(r.getDetailPreheatDelay().Milliseconds()),
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		return json.NewEncoder(w).Encode(resp)
+
+	case http.MethodDelete:
+		key := strings.TrimSpace(req.URL.Query().Get("key"))
+		removed := 0
+		var pluginReq *vfsplugin.StreamInvalidateRequest
+		if key != "" {
+			if r.deleteDirectCacheEntry(key) {
+				removed = 1
+			}
+			source, pickCode, _ := parseDirectCacheKeyMetadata(key)
+			if pickCode != "" {
+				pluginReq = &vfsplugin.StreamInvalidateRequest{PickCode: pickCode}
+			} else if source != "" {
+				pluginReq = &vfsplugin.StreamInvalidateRequest{Ref: source}
+			}
+		} else {
+			removed = r.purgeAllDownloadCaches()
+			pluginReq = &vfsplugin.StreamInvalidateRequest{All: true}
+		}
+		if pluginReq != nil {
+			if pool, _, _ := r.activePoolResolver(req.Context()); pool != nil {
+				if pResp, pErr := pool.InvalidateStreamCache(req.Context(), *pluginReq); pErr == nil && pResp != nil {
+					removed += pResp.Removed
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		return json.NewEncoder(w).Encode(map[string]any{
+			"status":  "ok",
+			"removed": removed,
+		})
+
+	default:
+		w.Header().Set("Allow", "GET, DELETE")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return nil
+	}
 }
 
 type downloadURLLastIssued struct {

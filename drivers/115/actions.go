@@ -574,6 +574,9 @@ func (p *Plugin115) ExecutePluginAction(ctx context.Context, actionID string, pa
 			Data: map[string]any{"enabled": enabled},
 		}, nil
 
+	case "sync_binding_generation":
+		return p.handleSyncBindingGenerationAction(params)
+
 	default:
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeUnsupported, "unsupported plugin action: %s", actionID)
 	}

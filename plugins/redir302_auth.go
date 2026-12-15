@@ -393,6 +393,29 @@ func (r *Redir302) getPlaybackPreheat() bool {
 	return v
 }
 
+func (r *Redir302) getDetailPreheat() bool {
+	r.stateMu.RLock()
+	v := r.DetailPreheat
+	r.stateMu.RUnlock()
+	return v
+}
+
+func (r *Redir302) getDetailPreheatDelay() time.Duration {
+	r.stateMu.RLock()
+	ms := r.DetailPreheatDelayMs
+	r.stateMu.RUnlock()
+	if ms <= 0 {
+		ms = 800
+	}
+	if ms < 100 {
+		ms = 100
+	}
+	if ms > 30000 {
+		ms = 30000
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
 func (r *Redir302) acquireProgressWorker() bool {
 	r.progressSemOnce.Do(func() {
 		r.progressSem = make(chan struct{}, maxAsyncProgressWorkers)

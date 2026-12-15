@@ -32,17 +32,24 @@ type openTokenRecord struct {
 	TokenObtainedAt int64  `json:"token_obtained_at,omitempty"`
 }
 
+type bindingGenerationRecord struct {
+	Generation int64 `json:"generation"`
+	UpdatedAt  int64 `json:"updated_at"`
+}
+
 // stateStore maintains fast in-memory caches for path->pickcode mappings,
 // transferred guest files, and refreshed open115 tokens, persisting snapshots atomically inside stateDir.
 type stateStore struct {
-	mu            sync.RWMutex
-	stateDir      string
-	pathPickCodes map[string]string
-	guestFiles    map[string]guestFileRecord
-	openTokens    map[string]openTokenRecord
-	dirtyPickCode bool
-	dirtyGuest    bool
-	dirtyOpenTok  bool
+	mu                sync.RWMutex
+	stateDir          string
+	bindingGeneration int64
+	pathPickCodes     map[string]string
+	guestFiles        map[string]guestFileRecord
+	openTokens        map[string]openTokenRecord
+	dirtyBinding      bool
+	dirtyPickCode     bool
+	dirtyGuest        bool
+	dirtyOpenTok      bool
 }
 
 func newStateStore(stateDir string) *stateStore {
@@ -71,6 +78,16 @@ func (s *stateStore) loadFromDisk() {
 	s.mu.RUnlock()
 	if dir == "" {
 		return
+	}
+	if raw, err := os.ReadFile(filepath.Join(dir, "binding_generation.json")); err == nil {
+		var rec bindingGenerationRecord
+		if json.Unmarshal(raw, &rec) == nil && rec.Generation > 0 {
+			s.mu.Lock()
+			if rec.Generation > s.bindingGeneration {
+				s.bindingGeneration = rec.Generation
+			}
+			s.mu.Unlock()
+		}
 	}
 	if raw, err := os.ReadFile(filepath.Join(dir, "path_pickcode.json")); err == nil {
 		var m map[string]string
@@ -120,6 +137,14 @@ func (s *stateStore) Flush() {
 		s.mu.Unlock()
 		return
 	}
+	var bindingSnap *bindingGenerationRecord
+	if s.dirtyBinding {
+		bindingSnap = &bindingGenerationRecord{
+			Generation: s.bindingGeneration,
+			UpdatedAt:  time.Now().Unix(),
+		}
+		s.dirtyBinding = false
+	}
 	var pcSnap map[string]string
 	if s.dirtyPickCode {
 		pcSnap = make(map[string]string, len(s.pathPickCodes))
@@ -146,6 +171,14 @@ func (s *stateStore) Flush() {
 	}
 	s.mu.Unlock()
 
+	if bindingSnap != nil {
+		if err := writeAtomicJSON(filepath.Join(dir, "binding_generation.json"), bindingSnap); err != nil {
+			log.Printf("[hexgate·115] 写入 binding_generation.json 失败：%v", err)
+			s.mu.Lock()
+			s.dirtyBinding = true
+			s.mu.Unlock()
+		}
+	}
 	if pcSnap != nil {
 		if err := writeAtomicJSON(filepath.Join(dir, "path_pickcode.json"), pcSnap); err != nil {
 			log.Printf("[hexgate·115] 写入 path_pickcode.json 失败：%v", err)

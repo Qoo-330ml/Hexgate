@@ -39,6 +39,8 @@ type Store struct {
 	UserPreferences      *UserPreferenceStore
 	LogAnomalyThrottles  *LogAnomalyThrottleStore
 	CustomPTAdapters     *CustomPTSiteAdapterStore
+	BindingGenerations   *BindingGenerationStore
+	StrmLifeEvents       *StrmLifeEventStore
 	logger               *zap.SugaredLogger
 	debug115Mode         atomic.Bool
 	systemLogHook        func(level, category, message string, metadata any)
@@ -97,6 +99,8 @@ func InitStore(cfg Config, logger *zap.SugaredLogger) (*Store, error) {
 		UserPreferences:      NewUserPreferenceStore(),
 		LogAnomalyThrottles:  NewLogAnomalyThrottleStore(),
 		CustomPTAdapters:     NewCustomPTSiteAdapterStore(),
+		BindingGenerations:   NewBindingGenerationStore(),
+		StrmLifeEvents:       NewStrmLifeEventStore(),
 		logger:               logger,
 	}
 
@@ -112,12 +116,24 @@ func (s *Store) Close() error {
 	return Close()
 }
 
+func (s *Store) currentBindingGenerationHighWater() int64 {
+	if s == nil || s.DB == nil || s.BindingGenerations == nil {
+		return 0
+	}
+	gen, err := s.BindingGenerations.HighWater(s.DB)
+	if err != nil {
+		return 0
+	}
+	return gen
+}
+
 func (s *Store) GetPickCodeByPath(path string) (string, error) {
 	if s.DB == nil {
 		return "", fmt.Errorf("database not initialized")
 	}
 
-	pickCode, err := s.PathPickCodes.Get(s.DB, path)
+	minGen := s.currentBindingGenerationHighWater()
+	pickCode, err := s.PathPickCodes.GetForGeneration(s.DB, path, minGen)
 	if err == nil && pickCode != "" {
 		return pickCode, nil
 	}
@@ -127,7 +143,7 @@ func (s *Store) GetPickCodeByPath(path string) (string, error) {
 
 	file, err := s.Files.GetByPath(s.DB, path)
 	if err == nil && file.PickCode != "" {
-		_ = s.PathPickCodes.Set(s.DB, path, file.PickCode)
+		_ = s.PathPickCodes.SetWithGeneration(s.DB, path, file.PickCode, minGen)
 		return file.PickCode, nil
 	}
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -141,7 +157,7 @@ func (s *Store) SetPathPickCode(path, pickCode string) error {
 	if s.DB == nil {
 		return fmt.Errorf("database not initialized")
 	}
-	return s.PathPickCodes.Set(s.DB, path, pickCode)
+	return s.PathPickCodes.SetWithGeneration(s.DB, path, pickCode, s.currentBindingGenerationHighWater())
 }
 
 func (s *Store) GetEmbyPath(itemID string) (string, error) {
@@ -482,8 +498,12 @@ func (s *Store) LoadPathPickCodeCache() (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	minGen := s.currentBindingGenerationHighWater()
 	m := make(map[string]string, len(entries))
 	for _, e := range entries {
+		if minGen > 0 && e.BindingGeneration > 0 && e.BindingGeneration < minGen {
+			continue
+		}
 		m[e.Path] = e.PickCode
 	}
 	return m, nil
@@ -493,7 +513,41 @@ func (s *Store) BatchLoadPathPickCodes(entries []PathPickCode) error {
 	if s.DB == nil {
 		return fmt.Errorf("database not initialized")
 	}
+	gen := s.currentBindingGenerationHighWater()
+	if gen > 0 {
+		for i := range entries {
+			if entries[i].BindingGeneration == 0 {
+				entries[i].BindingGeneration = gen
+			}
+		}
+	}
 	return s.PathPickCodes.BatchSet(s.DB, entries)
+}
+
+// PurgeDriverRemoteCaches 清理指定驱动的远程目录/文件缓存，通常在 115 换绑递增 binding_generation 时调用。
+func (s *Store) PurgeDriverRemoteCaches(driverName string) error {
+	if s == nil || s.DB == nil {
+		return nil
+	}
+	driverName = strings.TrimSpace(driverName)
+	var errs []error
+	for _, model := range []any{
+		&RemoteDirCache{},
+		&RemoteFolderCache{},
+		&RemoteFileDirCache{},
+		&RemoteFileCache{},
+	} {
+		q := s.DB.Model(model)
+		if driverName != "" {
+			q = q.Where("driver_name = ?", driverName)
+		} else {
+			q = q.Where("1 = 1")
+		}
+		if err := q.Delete(model).Error; err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Store) LogApiRequest(eventType, category, method, reqURL, driverType, accountName string, statusCode int, duration int64, isSuccess bool, errMsg string, clientIP string, extra any) {
@@ -602,6 +656,10 @@ func (s *Store) RunCleanup() error {
 	logOrCollect("90天前 STRM 记录", n, err)
 	n, err = s.ApiRequestLogs.DeleteOlderThan(s.DB, days30)
 	logOrCollect("30天前接口请求日志", n, err)
+	if s.StrmLifeEvents != nil {
+		n, err = s.StrmLifeEvents.DeleteProcessedOlderThan(s.DB, 14)
+		logOrCollect("14天前生活事件去重记录", n, err)
+	}
 
 	for _, item := range []struct {
 		name string

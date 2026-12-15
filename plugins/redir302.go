@@ -111,6 +111,8 @@ type Redir302 struct {
 	AllowedReferer       []string `json:"allowed_referer,omitempty"`
 	NoRedirectPolicy     bool     `json:"no_redirect_policy,omitempty"`
 	PlaybackPreheat      bool     `json:"playback_preheat,omitempty"`
+	DetailPreheat        bool     `json:"detail_preheat,omitempty"`
+	DetailPreheatDelayMs int      `json:"detail_preheat_delay_ms,omitempty"`
 	EmbyURL              string   `json:"emby_url,omitempty"`
 	EmbyAPIKey           string   `json:"emby_api_key,omitempty"`
 	LockEmbyConfig       bool     `json:"lock_emby_config,omitempty"`
@@ -169,10 +171,14 @@ type Redir302 struct {
 	sourceUserCache    sync.Map
 	playbackLogCache   sync.Map
 	embyTokenAuthCache sync.Map
-	strmSignKeyOnce    sync.Once
-	strmSignSecret     []byte
-	progressSemOnce    sync.Once
-	progressSem        chan struct{}
+	strmSignKeyOnce        sync.Once
+	strmSignSecret         []byte
+	progressSemOnce        sync.Once
+	progressSem            chan struct{}
+	detailPreheatMu        sync.Mutex
+	detailPreheatTimers    map[string]*time.Timer
+	detailPreheatGroup     singleflight.Group
+	detailPreheatMissCache sync.Map
 }
 
 //go:embed expired_notice.mp4
@@ -183,7 +189,7 @@ const standardSTRMPath = "/strm/api/302"
 func (*Redir302) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
 		ID:  "http.handlers.redir302",
-		New: func() caddy.Module { return &Redir302{CacheTTL: 300} },
+		New: func() caddy.Module { return &Redir302{CacheTTL: 300, DetailPreheat: true, DetailPreheatDelayMs: 800} },
 	}
 }
 
@@ -248,6 +254,7 @@ func (r *Redir302) Cleanup() error {
 	if r.cancelClean != nil {
 		r.cancelClean()
 	}
+	r.stopAllDetailPreheatTimers()
 	r.proxyTransportMu.Lock()
 	proxyTransport := r.proxyTransport
 	r.proxyTransport = nil
@@ -277,7 +284,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 	clientIP := r.requestClientIP(req)
 	userAgent := normalizeUserAgent(req.UserAgent())
 
-	if req.URL.Path == "/admin/strm-cache" || req.URL.Path == "/admin/strm-cache-load" || req.URL.Path == "/admin/cache/invalidate" {
+	if req.URL.Path == "/admin/strm-cache" || req.URL.Path == "/admin/strm-cache-load" || req.URL.Path == "/admin/cache/invalidate" || req.URL.Path == "/admin/direct-cache" {
 		if !isDirectLoopbackRequest(req) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return nil
@@ -290,6 +297,9 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		}
 		if req.URL.Path == "/admin/cache/invalidate" {
 			return r.handleCacheInvalidate(w, req)
+		}
+		if req.URL.Path == "/admin/direct-cache" {
+			return r.handleDirectCache(w, req)
 		}
 	}
 
@@ -330,8 +340,12 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 
 	if r.getPlaybackPreheat() {
 		if itemID, userID, ok := matchEmbyItemDetailRequest(req.URL.Path); ok {
-			if userID != "" {
-				storeTimedString(&r.embyItemUserCache, clientIP+"|"+itemID, userID, timedUserCacheTTL)
+			effectiveUID := firstNonEmptyString(userID, embyUserID)
+			if effectiveUID != "" {
+				storeTimedString(&r.embyItemUserCache, clientIP+"|"+itemID, effectiveUID, timedUserCacheTTL)
+			}
+			if req.Method == http.MethodGet && r.getDetailPreheat() {
+				r.scheduleDetailPagePreheat(itemID, effectiveUID, selected, clientIP, userAgent)
 			}
 			return r.proxyEmbyOrNext(w, req, next)
 		}
