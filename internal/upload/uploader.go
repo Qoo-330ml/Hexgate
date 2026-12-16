@@ -294,13 +294,22 @@ func (u *Uploader) getDriverForTask(taskIndex int) (UploadDriver, error) {
 				return buildCookieDriver(active)
 			}
 		}
+		for _, openAcc := range activeOpenAccounts {
+			if strings.EqualFold(strings.TrimSpace(openAcc.Name), requested) {
+				return nil, fmt.Errorf("115 开放平台账号「%s」暂不支持文件上传，请改用 115 Cookie 账号或 WebDAV/OpenList 网盘存储", openAcc.Name)
+			}
+		}
 		return nil, fmt.Errorf("上传任务指定的网盘驱动不可用: %s", requested)
 	}
 
-	totalDrivers := len(activeCookies) + len(activeOpenAccounts)
-	if totalDrivers == 0 {
+	// 当前 Open115 插件实例尚未实现 VFS 写/上传接口（CapUploadStream/CapVFSWrite），
+	// 不将其混入自动轮询上传池，避免随机抽中后在深层报 ErrCodeUnsupported。
+	if len(activeCookies) == 0 {
 		if storage := cfg.FirstActiveStoragePlugin(); storage != nil {
 			return buildStorageDriver(*storage)
+		}
+		if len(activeOpenAccounts) > 0 {
+			return nil, fmt.Errorf("当前仅配置了 115 开放平台（Open115）账号，暂不支持文件上传，请配置 115 Cookie 账号或 WebDAV/OpenList 网盘存储")
 		}
 		return nil, fmt.Errorf("没有可用的 115 账号或 WebDAV/OpenList 网盘存储")
 	}
@@ -308,25 +317,9 @@ func (u *Uploader) getDriverForTask(taskIndex int) (UploadDriver, error) {
 	if driverIndex < 0 {
 		driverIndex = 0
 	}
-	driverIndex %= totalDrivers
+	driverIndex %= len(activeCookies)
 
-	if driverIndex < len(activeCookies) {
-		return buildCookieDriver(activeCookies[driverIndex])
-	}
-
-	acc := activeOpenAccounts[driverIndex-len(activeCookies)]
-	clientID := cfg.Open115.ClientID
-	if clientID == "" {
-		clientID = "100195135"
-	}
-	dd, err := dualdriver.NewOpen115DualDriver(clientID, acc.Name, acc.RefreshToken, acc.AccessToken, acc.ExpiresIn, acc.TokenObtainedAt, cfg.Cookies.QPS)
-	if err != nil {
-		return nil, err
-	}
-	if err := dd.LoginCheck(); err != nil {
-		return nil, fmt.Errorf("115 开放平台登录失败: %w", err)
-	}
-	return dd, nil
+	return buildCookieDriver(activeCookies[driverIndex])
 }
 
 type uploadDirResolver interface {

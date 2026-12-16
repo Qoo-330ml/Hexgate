@@ -869,6 +869,19 @@ func (c *Config) ActiveGuestCookies() []CookieEntry {
 	return result
 }
 
+// ActiveAllGuestCookies 返回全部已启用且 Cookie 非空的客账号（包含仅个人小号、未开启公共均衡的条目），
+// 用于签到等账号级全量操作，与 ActiveAllCookies 保持一致。
+func (c *Config) ActiveAllGuestCookies() []CookieEntry {
+	var result []CookieEntry
+	for i := range c.Cookies.GuestCookies {
+		entry := &c.Cookies.GuestCookies[i]
+		if isActiveCookieEntry(entry) {
+			result = append(result, *entry)
+		}
+	}
+	return result
+}
+
 func (c *Config) ActivePersonalGuestCookies() []CookieEntry {
 	var result []CookieEntry
 	for i := range c.Cookies.GuestCookies {

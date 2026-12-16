@@ -1798,6 +1798,9 @@ func TestDisableRuntimeCookieDisables115SecurityBlock(t *testing.T) {
     - name: blocked
       enabled: true
       cookie: "UID=blocked; CID=blocked; SEID=blocked"
+    - name: backup
+      enabled: true
+      cookie: "UID=backup; CID=backup; SEID=backup"
 `
 	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
 		t.Fatal(err)
@@ -1812,6 +1815,11 @@ func TestDisableRuntimeCookieDisables115SecurityBlock(t *testing.T) {
 				configName: "blocked",
 				cookie:     "UID=blocked; CID=blocked; SEID=blocked",
 			},
+			{
+				name:       "backup",
+				configName: "backup",
+				cookie:     "UID=backup; CID=backup; SEID=backup",
+			},
 		},
 	}
 
@@ -1825,8 +1833,11 @@ func TestDisableRuntimeCookieDisables115SecurityBlock(t *testing.T) {
 	if cfg.Cookies.MainCookies[0].Enabled {
 		t.Fatal("expected cookie to be disabled for 115 security block")
 	}
-	if len(r.driverEntries) != 0 {
-		t.Fatalf("expected runtime driver to be removed, got %#v", r.driverEntries)
+	if !cfg.Cookies.MainCookies[1].Enabled {
+		t.Fatal("expected backup cookie to stay enabled")
+	}
+	if len(r.driverEntries) != 1 || r.driverEntries[0].name != "backup" {
+		t.Fatalf("expected runtime driver to keep backup only, got %#v", r.driverEntries)
 	}
 }
 

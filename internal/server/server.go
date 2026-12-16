@@ -102,7 +102,6 @@ func Run(opts Options) {
 		logger.Fatalf("初始化数据库失败: %v", err)
 	}
 	defer store.Close()
-	initCookieAutoDisable()
 	initNotificationHook()
 	reconcile115BindingGenerations(config)
 	syncAllCustomAdaptersToDisk()
