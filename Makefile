@@ -11,7 +11,6 @@ GO ?= $(shell if command -v go >/dev/null 2>&1; then command -v go; elif [ -x /o
 # 二进制文件
 CADDY_BIN := $(PROJECT_ROOT)/caddy
 SERVER_BIN := $(PROJECT_ROOT)/server
-HEXPOOL_BIN := $(PROJECT_ROOT)/hexpool
 DRIVER_DIR := $(PROJECT_ROOT)/plugins/drivers
 SOURCE_DIR := $(PROJECT_ROOT)/plugins/sources
 DOWNLOADER_DIR := $(PROJECT_ROOT)/plugins/downloaders
@@ -67,10 +66,6 @@ $(CADDY_BIN): $(GO_SOURCES) go.mod go.sum | check-go
 $(SERVER_BIN): $(GO_SOURCES) go.mod go.sum Makefile | check-go
 	@echo "=== 编译 server ==="
 	GOWORK=off $(GO) build -ldflags="$(SERVER_LDFLAGS)" -o $(SERVER_BIN) ./cmd/server/
-
-$(HEXPOOL_BIN): $(GO_SOURCES) go.mod go.sum Makefile | check-go
-	@echo "=== 编译 HexPool 独立网关 ==="
-	GOWORK=off CGO_ENABLED=0 $(GO) build -ldflags="$(SERVER_LDFLAGS)" -o $(HEXPOOL_BIN) ./cmd/hexpool/
 
 $(WEBDAV_DRIVER_BIN): $(GO_SOURCES) drivers/webdav/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译 WebDAV 驱动插件 ==="
@@ -149,8 +144,8 @@ build-core: build-frontend $(CADDY_BIN) $(SERVER_BIN)
 
 # 校验内核依赖树不包含任何网盘驱动 SDK
 verify-core-deps:
-	@echo "=== 校验 cmd/server、cmd/caddy 与 cmd/hexpool 纯内核依赖树 ==="
-	@bad=$$(GOWORK=off $(GO) list -deps ./cmd/server ./cmd/caddy ./cmd/hexpool | grep -E "driver115|driver115open|webdav|openlist|go-123pan|guangyaclient-go|aliyun-oss|crypt2go|aead/ecdh" || true); \
+	@echo "=== 校验 cmd/server 与 cmd/caddy 纯内核依赖树 ==="
+	@bad=$$(GOWORK=off $(GO) list -deps ./cmd/server ./cmd/caddy | grep -E "driver115|driver115open|webdav|openlist|go-123pan|guangyaclient-go|aliyun-oss|crypt2go|aead/ecdh" || true); \
 	if [ -n "$$bad" ]; then \
 		echo "发现非内核驱动依赖:"; \
 		echo "$$bad"; \
@@ -203,7 +198,7 @@ package-release: build-core build-drivers build-sources build-downloaders
 	ls -lh "$$out"
 
 # 编译所有 Go 二进制文件（并行执行）
-build-go: $(CADDY_BIN) $(SERVER_BIN) $(HEXPOOL_BIN) build-drivers build-sources build-downloaders
+build-go: $(CADDY_BIN) $(SERVER_BIN) build-drivers build-sources build-downloaders
 	@echo "=== Go 二进制文件与全部外部插件编译完成（并行） ==="
 
 # 兼容旧命令名
@@ -341,7 +336,7 @@ stop:
 # 清理构建文件
 clean:
 	@echo "=== 清理构建文件 ==="
-	rm -f $(CADDY_BIN) $(SERVER_BIN) $(HEXPOOL_BIN)
+	rm -f $(CADDY_BIN) $(SERVER_BIN)
 	rm -rf $(DRIVER_DIR) $(SOURCE_DIR) $(DOWNLOADER_DIR) frontend/dist $(PROJECT_ROOT)/dist
 
 # 帮助信息

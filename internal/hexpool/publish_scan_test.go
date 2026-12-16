@@ -6,12 +6,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
-	"github.com/Qoo-330ml/Hexgate/internal/hexpoolserver"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"github.com/Qoo-330ml/Hexgate/pkg/hexpoolproto"
 )
@@ -32,23 +30,15 @@ func TestInferVideoMetaFromPath(t *testing.T) {
 }
 
 func TestLiveDirScanAndPublishPaths(t *testing.T) {
-	gw, err := hexpoolserver.NewServer(hexpoolserver.Options{
-		DBPath:     ":memory:",
-		AdminToken: "adm",
-	})
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	defer gw.Close()
-	ts := httptest.NewServer(gw.Handler())
-	defer ts.Close()
+	gw := newFakeHexPoolGateway(t)
+	gwURL := gw.URL()
 
-	cli := NewGatewayClient(ts.URL, "", nil)
+	cli := NewGatewayClient(gwURL, "", nil)
 	applyResp, err := cli.ApplyNode(context.Background(), hexpoolproto.ApplyNodeRequest{NodeName: "NAS-A"})
 	if err != nil {
 		t.Fatalf("ApplyNode: %v", err)
 	}
-	approveReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/hexpool/admin/api/nodes/"+applyResp.NodeID+"/approve", nil)
+	approveReq, _ := http.NewRequest(http.MethodPost, gwURL+"/hexpool/admin/api/nodes/"+applyResp.NodeID+"/approve", nil)
 	approveReq.Header.Set("X-Admin-Token", "adm")
 	approveResp, err := http.DefaultClient.Do(approveReq)
 	if err != nil || approveResp.StatusCode != http.StatusOK {
@@ -87,7 +77,7 @@ func TestLiveDirScanAndPublishPaths(t *testing.T) {
 	cfg := &gcfg.Config{
 		HexPool: gcfg.HexPoolConfig{
 			Enabled:       true,
-			PoolURL:       ts.URL,
+			PoolURL:       gwURL,
 			NodeID:        applyResp.NodeID,
 			NodeToken:     statusResp.NodeToken,
 			PublishDriver: "Qoo 微信小程序",
@@ -134,7 +124,7 @@ func TestLiveDirScanAndPublishPaths(t *testing.T) {
 		t.Fatalf("unexpected PublishPaths summary: %+v", sum2)
 	}
 
-	gwCli := NewGatewayClient(ts.URL, statusResp.NodeToken, nil)
+	gwCli := NewGatewayClient(gwURL, statusResp.NodeToken, nil)
 	resList, err := gwCli.BrowseResources(context.Background(), BrowseQuery{Page: 1, PageSize: 20})
 	if err != nil || resList.Total != 2 {
 		t.Fatalf("gateway BrowseResources: err=%v total=%d", err, resList.Total)
@@ -142,23 +132,15 @@ func TestLiveDirScanAndPublishPaths(t *testing.T) {
 }
 
 func TestDirSyncReconcileMoveDeleteAndManualProtection(t *testing.T) {
-	gw, err := hexpoolserver.NewServer(hexpoolserver.Options{
-		DBPath:     ":memory:",
-		AdminToken: "adm",
-	})
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	defer gw.Close()
-	ts := httptest.NewServer(gw.Handler())
-	defer ts.Close()
+	gw := newFakeHexPoolGateway(t)
+	gwURL := gw.URL()
 
-	cli := NewGatewayClient(ts.URL, "", nil)
+	cli := NewGatewayClient(gwURL, "", nil)
 	applyResp, err := cli.ApplyNode(context.Background(), hexpoolproto.ApplyNodeRequest{NodeName: "NAS-Reconcile"})
 	if err != nil {
 		t.Fatalf("ApplyNode: %v", err)
 	}
-	approveReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/hexpool/admin/api/nodes/"+applyResp.NodeID+"/approve", nil)
+	approveReq, _ := http.NewRequest(http.MethodPost, gwURL+"/hexpool/admin/api/nodes/"+applyResp.NodeID+"/approve", nil)
 	approveReq.Header.Set("X-Admin-Token", "adm")
 	approveResp, err := http.DefaultClient.Do(approveReq)
 	if err != nil || approveResp.StatusCode != http.StatusOK {
@@ -197,7 +179,7 @@ func TestDirSyncReconcileMoveDeleteAndManualProtection(t *testing.T) {
 	cfg := &gcfg.Config{
 		HexPool: gcfg.HexPoolConfig{
 			Enabled:             true,
-			PoolURL:             ts.URL,
+			PoolURL:             gwURL,
 			NodeID:              applyResp.NodeID,
 			NodeToken:           statusResp.NodeToken,
 			PublishDriver:       "Qoo 微信小程序",
@@ -267,7 +249,7 @@ func TestDirSyncReconcileMoveDeleteAndManualProtection(t *testing.T) {
 	}
 
 	// Verify gateway index only contains shaKeep and shaManual (orphan shaDelete removed!)
-	gwCli := NewGatewayClient(ts.URL, statusResp.NodeToken, nil)
+	gwCli := NewGatewayClient(gwURL, statusResp.NodeToken, nil)
 	resList, err := gwCli.BrowseResources(context.Background(), BrowseQuery{Page: 1, PageSize: 20})
 	if err != nil || resList.Total != 2 {
 		t.Fatalf("expected 2 resources remaining on gateway after reconcile, got err=%v total=%d", err, resList.Total)

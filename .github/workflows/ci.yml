@@ -43,7 +43,7 @@ jobs:
 
       - name: 校验纯内核依赖树
         run: |
-          bad=$(GOWORK=off go list -deps ./cmd/server ./cmd/caddy ./cmd/hexpool | grep -E "driver115|driver115open|webdav|openlist|aliyun-oss|crypt2go|aead/ecdh|go-123pan|guangyaclient-go" || true)
+          bad=$(GOWORK=off go list -deps ./cmd/server ./cmd/caddy | grep -E "driver115|driver115open|webdav|openlist|aliyun-oss|crypt2go|aead/ecdh|go-123pan|guangyaclient-go" || true)
           if [ -n "$bad" ]; then
             echo "发现非内核驱动依赖："
             echo "$bad"

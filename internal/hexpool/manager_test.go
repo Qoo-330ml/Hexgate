@@ -17,7 +17,6 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
-	"github.com/Qoo-330ml/Hexgate/internal/hexpoolserver"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"github.com/Qoo-330ml/Hexgate/pkg/hexpoolproto"
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
@@ -182,23 +181,12 @@ func TestHexPoolEndToEndStatus7ChallengeAndSecurityInvariants(t *testing.T) {
 	}))
 	defer cdnSrv.Close()
 
-	// 2. Start real HexPool Gateway server.
-	gw, err := hexpoolserver.NewServer(hexpoolserver.Options{
-		DBPath:             ":memory:",
-		AdminToken:         "gw-admin",
-		PerHolderTimeout:   3 * time.Second,
-		TotalChallengeTime: 8 * time.Second,
-		ChallengeCooldown:  10 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("new gateway: %v", err)
-	}
-	defer gw.Close()
-	gwSrv := httptest.NewServer(gw.Handler())
-	defer gwSrv.Close()
+	// 2. Start fake HexPool Gateway server.
+	gw := newFakeHexPoolGateway(t)
+	gwSrvURL := gw.URL()
 
 	// Issue invite code from gateway admin API.
-	req, _ := http.NewRequest(http.MethodPost, gwSrv.URL+"/hexpool/admin/api/invites", strings.NewReader(`{"max_uses":5}`))
+	req, _ := http.NewRequest(http.MethodPost, gwSrvURL+"/hexpool/admin/api/invites", strings.NewReader(`{"max_uses":5}`))
 	req.Header.Set("X-Admin-Token", "gw-admin")
 	req.Header.Set("Content-Type", "application/json")
 	invResp, err := http.DefaultClient.Do(req)
@@ -212,14 +200,14 @@ func TestHexPoolEndToEndStatus7ChallengeAndSecurityInvariants(t *testing.T) {
 	invResp.Body.Close()
 
 	// Register Source Node A and Target Node B.
-	srcReg, err := NewGatewayClient(gwSrv.URL, "", nil).RegisterNode(context.Background(), hexpoolproto.RegisterNodeRequest{
+	srcReg, err := NewGatewayClient(gwSrvURL, "", nil).RegisterNode(context.Background(), hexpoolproto.RegisterNodeRequest{
 		InviteCode: inv.Code,
 		NodeName:   "Source-NAS-A",
 	})
 	if err != nil {
 		t.Fatalf("register source: %v", err)
 	}
-	dstReg, err := NewGatewayClient(gwSrv.URL, "", nil).RegisterNode(context.Background(), hexpoolproto.RegisterNodeRequest{
+	dstReg, err := NewGatewayClient(gwSrvURL, "", nil).RegisterNode(context.Background(), hexpoolproto.RegisterNodeRequest{
 		InviteCode: inv.Code,
 		NodeName:   "Target-NAS-B",
 	})
@@ -250,7 +238,7 @@ func TestHexPoolEndToEndStatus7ChallengeAndSecurityInvariants(t *testing.T) {
 		},
 		HexPool: gcfg.HexPoolConfig{
 			Enabled:              true,
-			PoolURL:              gwSrv.URL,
+			PoolURL:              gwSrvURL,
 			NodeID:               srcReg.NodeID,
 			NodeToken:            srcReg.NodeToken,
 			PublishMode:          "organizer",
@@ -301,7 +289,7 @@ func TestHexPoolEndToEndStatus7ChallengeAndSecurityInvariants(t *testing.T) {
 	dstCfg := &gcfg.Config{
 		HexPool: gcfg.HexPoolConfig{
 			Enabled:       true,
-			PoolURL:       gwSrv.URL,
+			PoolURL:       gwSrvURL,
 			NodeID:        dstReg.NodeID,
 			NodeToken:     dstReg.NodeToken,
 			ReceiveDriver: "115接收盘",
