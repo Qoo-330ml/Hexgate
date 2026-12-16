@@ -621,3 +621,62 @@ func (c *Client) SetDownloaderLimits(ctx context.Context, instanceID string, req
 	}
 	return &resp, nil
 }
+
+// PauseDownloaderTasks pauses one or more torrent tasks.
+func (c *Client) PauseDownloaderTasks(ctx context.Context, instanceID string, hashes []string) error {
+	return c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/pause"), DownloaderHashesRequest{Hashes: hashes}, nil)
+}
+
+// ResumeDownloaderTasks resumes one or more torrent tasks.
+func (c *Client) ResumeDownloaderTasks(ctx context.Context, instanceID string, hashes []string) error {
+	return c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/resume-batch"), DownloaderHashesRequest{Hashes: hashes}, nil)
+}
+
+// ReannounceDownloaderTasks triggers tracker reannounce on one or more torrent tasks.
+func (c *Client) ReannounceDownloaderTasks(ctx context.Context, instanceID string, hashes []string) error {
+	return c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/reannounce"), DownloaderHashesRequest{Hashes: hashes}, nil)
+}
+
+// SetDownloaderCategory updates category on one or more torrent tasks.
+func (c *Client) SetDownloaderCategory(ctx context.Context, instanceID string, req DownloaderSetCategoryRequest) error {
+	return c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/category"), req, nil)
+}
+
+// UpdateDownloaderTags updates tags on one or more torrent tasks.
+func (c *Client) UpdateDownloaderTags(ctx context.Context, instanceID string, req DownloaderTagsRequest) error {
+	return c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/tags"), req, nil)
+}
+
+// SetDownloaderTaskLimits updates per-torrent speed limits on one or more torrent tasks.
+func (c *Client) SetDownloaderTaskLimits(ctx context.Context, instanceID string, req DownloaderTaskLimitsRequest) error {
+	return c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/task-limits"), req, nil)
+}
+
+// SetDownloaderTaskOptions toggles per-torrent strategy options on one or more torrent tasks.
+func (c *Client) SetDownloaderTaskOptions(ctx context.Context, instanceID string, req DownloaderTaskOptionsRequest) error {
+	return c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/task-options"), req, nil)
+}
+
+// SetDownloaderQueuePosition adjusts queue priority/position on one or more torrent tasks.
+func (c *Client) SetDownloaderQueuePosition(ctx context.Context, instanceID string, req DownloaderQueueRequest) error {
+	return c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/queue"), req, nil)
+}
+
+// SetDownloaderShareLimits updates per-torrent ratio and seeding time limits.
+func (c *Client) SetDownloaderShareLimits(ctx context.Context, instanceID string, req DownloaderShareLimitsRequest) error {
+	return c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/share-limits"), req, nil)
+}
+
+// ManageDownloaderTrackers adds, edits, or removes trackers on a torrent task.
+func (c *Client) ManageDownloaderTrackers(ctx context.Context, instanceID string, req DownloaderTrackersRequest) error {
+	return c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/trackers"), req, nil)
+}
+
+// ReplaceDownloaderTrackers replaces a matching substring across tracker URLs on selected or all tasks.
+func (c *Client) ReplaceDownloaderTrackers(ctx context.Context, instanceID string, req DownloaderReplaceTrackerRequest) (*DownloaderReplaceTrackerResponse, error) {
+	var resp DownloaderReplaceTrackerResponse
+	if err := c.doJSON(ctx, http.MethodPost, c.instanceEndpoint(instanceID, "downloader/trackers-replace"), req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}

@@ -257,6 +257,94 @@ func (d *serverDownloaderCatalog) SetLimits(ctx context.Context, downloaderID st
 	return cli.SetLimits(ctx, req)
 }
 
+func (d *serverDownloaderCatalog) PauseTasks(ctx context.Context, downloaderID string, hashes []string) error {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return err
+	}
+	return cli.PauseTasks(ctx, hashes)
+}
+
+func (d *serverDownloaderCatalog) ResumeTasks(ctx context.Context, downloaderID string, hashes []string) error {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return err
+	}
+	return cli.ResumeTasks(ctx, hashes)
+}
+
+func (d *serverDownloaderCatalog) ReannounceTasks(ctx context.Context, downloaderID string, hashes []string) error {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return err
+	}
+	return cli.ReannounceTasks(ctx, hashes)
+}
+
+func (d *serverDownloaderCatalog) SetCategory(ctx context.Context, downloaderID string, req vfsplugin.DownloaderSetCategoryRequest) error {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return err
+	}
+	return cli.SetCategory(ctx, req)
+}
+
+func (d *serverDownloaderCatalog) UpdateTags(ctx context.Context, downloaderID string, req vfsplugin.DownloaderTagsRequest) error {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return err
+	}
+	return cli.UpdateTags(ctx, req)
+}
+
+func (d *serverDownloaderCatalog) SetTaskLimits(ctx context.Context, downloaderID string, req vfsplugin.DownloaderTaskLimitsRequest) error {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return err
+	}
+	return cli.SetTaskLimits(ctx, req)
+}
+
+func (d *serverDownloaderCatalog) SetTaskOptions(ctx context.Context, downloaderID string, req vfsplugin.DownloaderTaskOptionsRequest) error {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return err
+	}
+	return cli.SetTaskOptions(ctx, req)
+}
+
+func (d *serverDownloaderCatalog) SetQueuePosition(ctx context.Context, downloaderID string, req vfsplugin.DownloaderQueueRequest) error {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return err
+	}
+	return cli.SetQueuePosition(ctx, req)
+}
+
+func (d *serverDownloaderCatalog) SetShareLimits(ctx context.Context, downloaderID string, req vfsplugin.DownloaderShareLimitsRequest) error {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return err
+	}
+	return cli.SetShareLimits(ctx, req)
+}
+
+func (d *serverDownloaderCatalog) ManageTrackers(ctx context.Context, downloaderID string, req vfsplugin.DownloaderTrackersRequest) error {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return err
+	}
+	return cli.ManageTrackers(ctx, req)
+}
+
+func (d *serverDownloaderCatalog) ReplaceTrackers(ctx context.Context, downloaderID string, req vfsplugin.DownloaderReplaceTrackerRequest) (*vfsplugin.DownloaderReplaceTrackerResponse, error) {
+	cli, err := d.acquireDownloader(downloaderID)
+	if err != nil {
+		return nil, err
+	}
+	return cli.ReplaceTrackers(ctx, req)
+}
+
 // serverDeliveryBackend bridges L1/L2/L3 subscription delivery to Hexgate's VFS storage plugins
 // and locked-identity MediaPipelineJob -> Organizer -> Cloud STRM workflow.
 type serverDeliveryBackend struct {

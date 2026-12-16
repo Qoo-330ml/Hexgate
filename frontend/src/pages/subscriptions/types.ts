@@ -536,6 +536,39 @@ export type DownloaderStatus = {
   message?: string
 }
 
+export type DownloaderFile = {
+  index: number
+  name: string
+  size: number
+  progress: number
+  priority: number
+  selected: boolean
+}
+
+export type DownloaderTracker = {
+  url: string
+  status?: string
+  num_peers?: number
+  num_seeds?: number
+  num_leeches?: number
+  message?: string
+}
+
+export type DownloaderPeer = {
+  ip: string
+  port?: number
+  client?: string
+  country?: string
+  country_code?: string
+  progress: number
+  download_speed: number
+  upload_speed: number
+  downloaded?: number
+  uploaded?: number
+  flags?: string
+  connection?: string
+}
+
 export type DownloaderTask = {
   info_hash: string
   name: string
@@ -544,14 +577,44 @@ export type DownloaderTask = {
   progress: number
   total_size: number
   downloaded_bytes: number
+  uploaded_bytes?: number
   download_speed: number
   upload_speed: number
+  eta?: number
+  num_seeds?: number
+  num_leechs?: number
   ratio: number
   seeding_time_sec: number
   save_path: string
+  content_path?: string
   category?: string
   tags?: string[]
+  tracker?: string
+  download_limit?: number
+  upload_limit?: number
+  queue_position?: number
+  force_start?: boolean
+  sequential_download?: boolean
+  first_last_piece_prio?: boolean
+  super_seeding?: boolean
+  auto_tmm?: boolean
+  ratio_limit?: number
+  seeding_time_limit_min?: number
+  added_at?: number
+  completed_at?: number
   error_message?: string
+  files?: DownloaderFile[]
+  trackers?: DownloaderTracker[]
+  peers?: DownloaderPeer[]
+}
+
+export type DownloaderLimits = {
+  download_bps?: number
+  upload_bps?: number
+  alt_speed?: boolean
+  max_active_downloads?: number
+  max_active_uploads?: number
+  max_active_torrents?: number
 }
 
 export type DownloaderTaskEntry = {

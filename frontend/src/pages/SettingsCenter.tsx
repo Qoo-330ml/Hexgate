@@ -1,5 +1,5 @@
-import { useCallback, useMemo, useState } from "react"
-import { useNavigate, useParams } from "react-router-dom"
+import { useCallback, useEffect, useMemo, useState } from "react"
+import { useNavigate, useParams, useSearchParams } from "react-router-dom"
 import {
   Bell,
   ChevronLeft,
@@ -109,11 +109,31 @@ function EmbySettingsCombined() {
   )
 }
 
-function ExtensionsSettingsCombined({ initialTab = "general" }: { initialTab?: "general" | "pt" | "downloaders" | "hexpool" }) {
+type ExtensionsTab = "general" | "pt" | "downloaders" | "hexpool"
+
+function parseExtensionsTab(raw: string | null | undefined, fallback: ExtensionsTab = "general"): ExtensionsTab {
+  if (raw === "pt" || raw === "downloaders" || raw === "hexpool" || raw === "general") return raw
+  return fallback
+}
+
+function ExtensionsSettingsCombined({ initialTab = "general" }: { initialTab?: ExtensionsTab }) {
+  const [searchParams, setSearchParams] = useSearchParams()
   const [modulePrefs, updateModulePrefs] = useUiModulePrefs()
-  const [extTab, setExtTab] = useState<"general" | "pt" | "downloaders" | "hexpool">(initialTab)
+  const [extTab, setExtTab] = useState<ExtensionsTab>(() => parseExtensionsTab(searchParams.get("tab"), initialTab))
   const [sourceCounts, setSourceCounts] = useState<{ general: number; pt: number } | null>(null)
   const [downloaderCount, setDownloaderCount] = useState<number | null>(null)
+
+  useEffect(() => {
+    const paramTab = searchParams.get("tab")
+    if (paramTab) {
+      setExtTab(parseExtensionsTab(paramTab, initialTab))
+    }
+  }, [searchParams, initialTab])
+
+  const handleTabChange = (next: ExtensionsTab) => {
+    setExtTab(next)
+    setSearchParams({ tab: next }, { replace: true })
+  }
 
   const handleSourceCounts = useCallback((counts: { general: number; pt: number }) => {
     setSourceCounts(counts)
@@ -126,7 +146,7 @@ function ExtensionsSettingsCombined({ initialTab = "general" }: { initialTab?: "
   const tabBar = (
     <SegmentedControl
       value={extTab}
-      onChange={setExtTab}
+      onChange={handleTabChange}
       options={[
         {
           value: "general",

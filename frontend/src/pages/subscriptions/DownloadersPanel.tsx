@@ -1,10 +1,13 @@
 import { type ReactNode, useCallback, useEffect, useState } from "react"
+import { useNavigate } from "react-router-dom"
 import {
   Activity,
   AppWindow,
   CheckCircle2,
+  ChevronRight,
   FolderSearch,
   HardDrive,
+  ListChecks,
   Pencil,
   Plus,
   RefreshCw,
@@ -27,7 +30,6 @@ import { EmptyState } from "@/components/ui/empty-state"
 import type {
   DownloaderPathDetectResult,
   DownloaderStatus,
-  DownloaderTaskEntry,
   LandingCheckResult,
   PluginDescriptor,
   PluginInstance,
@@ -88,6 +90,7 @@ function defaultFormForPlugin(desc: PluginDescriptor): FormState {
 }
 
 export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: Props) {
+  const navigate = useNavigate()
   const { toast } = useToast()
   const notify = useCallback(
     (variant: "success" | "error" | "info", text: string) => {
@@ -98,7 +101,6 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
   const [plugins, setPlugins] = useState<PluginDescriptor[]>([])
   const [instances, setInstances] = useState<PluginInstance[]>([])
   const [statuses, setStatuses] = useState<Record<string, DownloaderStatus | null>>({})
-  const [tasks, setTasks] = useState<DownloaderTaskEntry[]>([])
   const [landingChecks, setLandingChecks] = useState<LandingCheckResult[]>([])
   const [loading, setLoading] = useState(true)
   const [polling, setPolling] = useState(false)
@@ -121,9 +123,8 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
   const loadAll = useCallback(async () => {
     setLoading(true)
     try {
-      const [plugRes, tasksRes, landRes] = await Promise.all([
+      const [plugRes, landRes] = await Promise.all([
         apiFetch("/api/plugins?category=downloader"),
-        apiFetch("/api/downloaders/tasks"),
         apiFetch("/api/downloaders/landing-health"),
       ])
       let loadedInstances: PluginInstance[] = []
@@ -132,10 +133,6 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
         setPlugins(Array.isArray(d.plugins) ? d.plugins : [])
         loadedInstances = Array.isArray(d.instances) ? d.instances : []
         setInstances(loadedInstances)
-      }
-      if (tasksRes.ok) {
-        const d = await tasksRes.json()
-        setTasks(Array.isArray(d.tasks) ? d.tasks : [])
       }
       if (landRes.ok) {
         const d = await landRes.json()
@@ -429,7 +426,7 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
             <div>
               <CardTitle className="text-sm font-semibold">已配置下载器（{instances.length}）</CardTitle>
               <CardDescription className="text-xs">
-                PT 与动漫公开 BT 命中后自动投递，下载完成通过同盘硬链暂存上传至云盘（不动做种文件）
+                点击下载器进入 Hexgate 独立控制台管理种子、文件选集、限速与 Tracker；完成后通过同盘硬链暂存上传至云盘
               </CardDescription>
             </div>
           </div>
@@ -472,8 +469,13 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
               {instances.map(inst => {
                 const st = statuses[inst.id]
                 const isQB = inst.type === "qbittorrent"
+                const openConsole = () => navigate(`/downloaders/${encodeURIComponent(inst.id)}`)
                 return (
-                  <div key={inst.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs transition-colors hover:bg-muted/25">
+                  <div
+                    key={inst.id}
+                    onClick={openConsole}
+                    className="group flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs transition-colors hover:bg-muted/35 cursor-pointer"
+                  >
                     <div className="flex min-w-0 flex-1 items-center gap-3">
                       <div
                         className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-xs font-bold ${
@@ -486,7 +488,7 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="truncate text-[13px] font-semibold text-foreground">{inst.name}</span>
+                          <span className="truncate text-[13px] font-semibold text-foreground group-hover:text-primary transition-colors">{inst.name}</span>
                           <Badge variant="outline" className="px-1.5 py-0 text-[10px]">{inst.type}</Badge>
                           {st?.ok ? (
                             <Badge variant="success" className="px-1.5 py-0 text-[10px]">
@@ -503,7 +505,17 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
                         </p>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5" onClick={e => e.stopPropagation()}>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        className="h-7 px-2.5 text-xs font-medium text-primary hover:bg-primary/14"
+                        onClick={openConsole}
+                      >
+                        <ListChecks className="mr-1 h-3.5 w-3.5" />
+                        管理任务
+                        <ChevronRight className="ml-0.5 h-3.5 w-3.5" />
+                      </Button>
                       {(() => {
                         const desc = plugins.find(p => p.id === inst.type)
                         if (!desc?.manifest.ui_entry?.entry_path) return null
@@ -636,42 +648,6 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
                       <XCircle className="mr-1 h-3 w-3" />目录不可见
                     </Badge>
                   )}
-                </div>
-              ))}
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      {/* Active Downloader Tasks */}
-      <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="text-sm">实时下载与保种队列（{tasks.length}）</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {tasks.length === 0 ? (
-            <p className="text-xs text-muted-foreground">当前没有活跃的下载器任务</p>
-          ) : (
-            <div className="space-y-2">
-              {tasks.slice(0, 30).map(item => (
-                <div key={`${item.downloader_id}-${item.task.info_hash}`} className="rounded-md border border-border p-2.5 text-xs space-y-1.5">
-                  <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
-                    <span className="break-all line-clamp-2 sm:line-clamp-1 font-medium">{item.task.name}</span>
-                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                      <Badge variant="outline" className="text-[10px]">{item.downloader_name}</Badge>
-                      <Badge variant="outline" className="text-[10px]">{item.task.state}</Badge>
-                      <span className="text-[11px] font-mono">{(item.task.progress * 100).toFixed(1)}%</span>
-                    </div>
-                  </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                    <div className="h-full bg-primary transition-all" style={{ width: `${Math.min(100, Math.max(0, item.task.progress * 100))}%` }} />
-                  </div>
-                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
-                    <span>
-                      已下 {formatBytes(item.task.downloaded_bytes)} / {formatBytes(item.task.total_size)} · 分享率 {item.task.ratio.toFixed(2)}
-                    </span>
-                    <span className="truncate max-w-full sm:max-w-[260px]">{item.task.save_path}</span>
-                  </div>
                 </div>
               ))}
             </div>

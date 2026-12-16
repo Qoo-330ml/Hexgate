@@ -36,6 +36,7 @@ const loadEmbyHub = () => import("@/pages/EmbyHub")
 const loadDiscoverHub = () => import("@/pages/DiscoverHub")
 const loadPipelineHub = () => import("@/pages/PipelineHub")
 const loadFileManagerPage = () => import("@/pages/FileManager")
+const loadDownloaderConsolePage = () => import("@/pages/DownloaderConsole")
 const loadLogsPage = () => import("@/pages/Logs")
 const loadSettingsCenter = () => import("@/pages/SettingsCenter")
 
@@ -46,6 +47,7 @@ const EmbyHub = lazyWithReload(loadEmbyHub)
 const DiscoverHub = lazyWithReload(loadDiscoverHub)
 const PipelineHub = lazyWithReload(loadPipelineHub)
 const FileManagerPage = lazyWithReload(loadFileManagerPage)
+const DownloaderConsolePage = lazyWithReload(loadDownloaderConsolePage)
 const LogsPage = lazyWithReload(loadLogsPage)
 const SettingsCenter = lazyWithReload(loadSettingsCenter)
 
@@ -55,6 +57,7 @@ const routePreloaders = [
   loadDiscoverHub,
   loadPipelineHub,
   loadFileManagerPage,
+  loadDownloaderConsolePage,
   loadLogsPage,
   loadSettingsCenter,
 ]
@@ -108,6 +111,8 @@ export default function App() {
               <Route path="emby" element={<EmbyHub />} />
               <Route path="discover" element={<DiscoverHub />} />
               <Route path="pipeline" element={<PipelineHub />} />
+              <Route path="downloaders" element={<DownloaderConsolePage />} />
+              <Route path="downloaders/:instanceId" element={<DownloaderConsolePage />} />
               <Route path="files" element={<FileManagerPage />} />
               <Route path="logs" element={<LogsPage />} />
               <Route path="settings" element={<SettingsCenter />} />

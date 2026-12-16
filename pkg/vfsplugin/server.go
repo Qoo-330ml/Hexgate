@@ -750,6 +750,193 @@ func (s *Server) handleInstanceRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, res)
 
+	case "downloader/pause":
+		var req DownloaderHashesRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		pauser, ok := inst.drv.(DownloaderPauser)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_pause capability not supported"))
+			return
+		}
+		if err := pauser.PauseTasks(r.Context(), req); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "downloader/resume-batch":
+		var req DownloaderHashesRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		if pauser, ok := inst.drv.(DownloaderPauser); ok {
+			if err := pauser.ResumeTasks(r.Context(), req); err != nil {
+				writeMappedError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			return
+		}
+		selector, ok := inst.drv.(DownloaderFileSelector)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_resume capability not supported"))
+			return
+		}
+		for _, h := range req.Hashes {
+			if err := selector.ResumeTask(r.Context(), DownloaderHashRequest{InfoHash: h}); err != nil {
+				writeMappedError(w, err)
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "downloader/reannounce":
+		var req DownloaderHashesRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		reannouncer, ok := inst.drv.(DownloaderReannouncer)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_reannounce capability not supported"))
+			return
+		}
+		if err := reannouncer.ReannounceTasks(r.Context(), req); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "downloader/category":
+		var req DownloaderSetCategoryRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		organizer, ok := inst.drv.(DownloaderOrganizer)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_category capability not supported"))
+			return
+		}
+		if err := organizer.SetCategory(r.Context(), req); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "downloader/tags":
+		var req DownloaderTagsRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		organizer, ok := inst.drv.(DownloaderOrganizer)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_tags capability not supported"))
+			return
+		}
+		if err := organizer.UpdateTags(r.Context(), req); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "downloader/task-limits":
+		var req DownloaderTaskLimitsRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		limiter, ok := inst.drv.(DownloaderTaskLimiter)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_task_limits capability not supported"))
+			return
+		}
+		if err := limiter.SetTaskLimits(r.Context(), req); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "downloader/task-options":
+		var req DownloaderTaskOptionsRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		setter, ok := inst.drv.(DownloaderOptionSetter)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_task_options capability not supported"))
+			return
+		}
+		if err := setter.SetTaskOptions(r.Context(), req); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "downloader/queue":
+		var req DownloaderQueueRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		setter, ok := inst.drv.(DownloaderOptionSetter)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_queue capability not supported"))
+			return
+		}
+		if err := setter.SetQueuePosition(r.Context(), req); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "downloader/share-limits":
+		var req DownloaderShareLimitsRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		limiter, ok := inst.drv.(DownloaderShareLimiter)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_share_limits capability not supported"))
+			return
+		}
+		if err := limiter.SetShareLimits(r.Context(), req); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "downloader/trackers":
+		var req DownloaderTrackersRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		mgr, ok := inst.drv.(DownloaderTrackerManager)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_trackers capability not supported"))
+			return
+		}
+		if err := mgr.ManageTrackers(r.Context(), req); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "downloader/trackers-replace":
+		var req DownloaderReplaceTrackerRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		mgr, ok := inst.drv.(DownloaderTrackerManager)
+		if !ok {
+			writeError(w, NewError(ErrCodeUnsupported, "download_trackers_replace capability not supported"))
+			return
+		}
+		res, err := mgr.ReplaceTrackers(r.Context(), req)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+
 	default:
 		if strings.HasPrefix(opPath, "actions/") {
 			rawAction := strings.TrimPrefix(opPath, "actions/")

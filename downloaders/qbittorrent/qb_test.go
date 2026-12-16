@@ -177,3 +177,338 @@ func TestQBittorrentSubmitFileSelectResumeAndDelete(t *testing.T) {
 		t.Fatalf("DeleteTasks failed: %+v err=%v", delResp, err)
 	}
 }
+
+func TestQBittorrentManagementActionsAndTrackers(t *testing.T) {
+	var mu sync.Mutex
+	var paused bool
+	var category = "old"
+	var createdCategory string
+	var tags = []string{"hexgate"}
+	var dlLimit int64
+	var upLimit int64
+	var reannounced bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		switch r.URL.Path {
+		case "/api/v2/torrents/info":
+			mu.Lock()
+			st := "downloading"
+			if paused {
+				st = "stoppedDL"
+			}
+			cat := category
+			tg := strings.Join(tags, ", ")
+			dl := dlLimit
+			up := upLimit
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"hash":       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					"name":       "Movie.2160p",
+					"state":      st,
+					"progress":   0.5,
+					"total_size": 2000,
+					"downloaded": 1000,
+					"uploaded":   500,
+					"eta":        120,
+					"num_seeds":  12,
+					"num_leechs": 3,
+					"tracker":    "https://tracker.example.org/announce",
+					"dl_limit":   dl,
+					"up_limit":   up,
+					"category":   cat,
+					"tags":       tg,
+				},
+			})
+		case "/api/v2/torrents/trackers":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"url": "https://tracker.example.org/announce", "status": 2, "num_peers": 15, "num_seeds": 12, "num_leeches": 3, "msg": "ok"},
+			})
+		case "/api/v2/torrents/stop":
+			mu.Lock()
+			paused = true
+			mu.Unlock()
+		case "/api/v2/torrents/start":
+			mu.Lock()
+			paused = false
+			mu.Unlock()
+		case "/api/v2/torrents/reannounce":
+			mu.Lock()
+			reannounced = true
+			mu.Unlock()
+		case "/api/v2/torrents/setCategory":
+			mu.Lock()
+			want := r.FormValue("category")
+			if want == "brand-new" && createdCategory != "brand-new" {
+				mu.Unlock()
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			category = want
+			mu.Unlock()
+		case "/api/v2/torrents/createCategory":
+			mu.Lock()
+			createdCategory = r.FormValue("category")
+			mu.Unlock()
+		case "/api/v2/torrents/addTags":
+			mu.Lock()
+			for _, p := range strings.Split(r.FormValue("tags"), ",") {
+				if p != "" {
+					tags = append(tags, p)
+				}
+			}
+			mu.Unlock()
+		case "/api/v2/torrents/removeTags":
+			mu.Lock()
+			rm := map[string]bool{}
+			for _, p := range strings.Split(r.FormValue("tags"), ",") {
+				rm[p] = true
+			}
+			var next []string
+			for _, cur := range tags {
+				if !rm[cur] {
+					next = append(next, cur)
+				}
+			}
+			tags = next
+			mu.Unlock()
+		case "/api/v2/torrents/setDownloadLimit":
+			mu.Lock()
+			dlLimit = 1048576
+			mu.Unlock()
+		case "/api/v2/torrents/setUploadLimit":
+			mu.Lock()
+			upLimit = 524288
+			mu.Unlock()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	plug := &qbPlugin{}
+	rawInst, err := plug.BuildInstance(context.Background(), vfsplugin.InstanceConfig{
+		ID:      "qb-mgmt",
+		Name:    "qB Mgmt",
+		Type:    "qbittorrent",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("BuildInstance: %v", err)
+	}
+	inst := rawInst.(*qbInstance)
+	hash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	if err := inst.PauseTasks(context.Background(), vfsplugin.DownloaderHashesRequest{Hashes: []string{hash}}); err != nil {
+		t.Fatalf("PauseTasks: %v", err)
+	}
+	if err := inst.SetCategory(context.Background(), vfsplugin.DownloaderSetCategoryRequest{Hashes: []string{hash}, Category: "brand-new"}); err != nil {
+		t.Fatalf("SetCategory: %v", err)
+	}
+	if err := inst.UpdateTags(context.Background(), vfsplugin.DownloaderTagsRequest{Hashes: []string{hash}, Tags: []string{"4k", "keep"}, Mode: "set"}); err != nil {
+		t.Fatalf("UpdateTags: %v", err)
+	}
+	dl, up := int64(1048576), int64(524288)
+	if err := inst.SetTaskLimits(context.Background(), vfsplugin.DownloaderTaskLimitsRequest{Hashes: []string{hash}, DownloadBPS: &dl, UploadBPS: &up}); err != nil {
+		t.Fatalf("SetTaskLimits: %v", err)
+	}
+	if err := inst.ReannounceTasks(context.Background(), vfsplugin.DownloaderHashesRequest{Hashes: []string{hash}}); err != nil {
+		t.Fatalf("ReannounceTasks: %v", err)
+	}
+	got, err := inst.GetTorrent(context.Background(), vfsplugin.DownloaderGetRequest{InfoHash: hash, IncludeTrackers: true})
+	if err != nil || got == nil {
+		t.Fatalf("GetTorrent: %+v err=%v", got, err)
+	}
+	if got.State != "paused" || got.Category != "brand-new" || len(got.Tags) != 2 || got.DownloadLimit != 1048576 || got.UploadLimit != 524288 || len(got.Trackers) != 1 || got.Trackers[0].Status != "working" || !reannounced {
+		t.Fatalf("unexpected task after management ops: %+v reannounced=%v", got, reannounced)
+	}
+}
+
+func TestQBittorrentAdvancedFeatures(t *testing.T) {
+	var mu sync.Mutex
+	forceStart := false
+	seqDL := false
+	flPrio := false
+	superSeed := false
+	autoTMM := false
+	queueMoved := ""
+	ratioLimit := -2.0
+	seedMin := int64(-2)
+	trackers := []string{"https://old.pt.example/announce?passkey=abc"}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		switch r.URL.Path {
+		case "/api/v2/torrents/info":
+			mu.Lock()
+			fs, sq, fl, ss, tm, rl, sm := forceStart, seqDL, flPrio, superSeed, autoTMM, ratioLimit, seedMin
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"hash":               "cccccccccccccccccccccccccccccccccccccccc",
+					"name":               "Advanced.Pack",
+					"state":              "downloading",
+					"progress":           0.3,
+					"total_size":         5000,
+					"priority":           2,
+					"force_start":        fs,
+					"seq_dl":             sq,
+					"f_l_piece_prio":     fl,
+					"super_seeding":      ss,
+					"auto_tmm":           tm,
+					"ratio_limit":        rl,
+					"seeding_time_limit": sm,
+				},
+			})
+		case "/api/v2/sync/torrentPeers":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"peers": map[string]any{
+					"1.2.3.4:51413": map[string]any{
+						"ip":           "1.2.3.4",
+						"port":         51413,
+						"client":       "qBittorrent 5.0.1",
+						"country":      "Japan",
+						"country_code": "jp",
+						"progress":     0.9,
+						"dl_speed":     4096,
+						"up_speed":     1024,
+						"flags":        "D H E",
+						"connection":   "uTP",
+					},
+				},
+			})
+		case "/api/v2/torrents/trackers":
+			mu.Lock()
+			list := make([]map[string]any, 0, len(trackers))
+			for _, u := range trackers {
+				list = append(list, map[string]any{"url": u, "status": 2, "num_seeds": 10})
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(list)
+		case "/api/v2/torrents/setForceStart":
+			mu.Lock()
+			forceStart = r.FormValue("value") == "true"
+			mu.Unlock()
+		case "/api/v2/torrents/setSuperSeeding":
+			mu.Lock()
+			superSeed = r.FormValue("value") == "true"
+			mu.Unlock()
+		case "/api/v2/torrents/setAutoManagement":
+			mu.Lock()
+			autoTMM = r.FormValue("enable") == "true"
+			mu.Unlock()
+		case "/api/v2/torrents/toggleSequentialDownload":
+			mu.Lock()
+			seqDL = !seqDL
+			mu.Unlock()
+		case "/api/v2/torrents/toggleFirstLastPiecePrio":
+			mu.Lock()
+			flPrio = !flPrio
+			mu.Unlock()
+		case "/api/v2/torrents/topPrio":
+			mu.Lock()
+			queueMoved = "top"
+			mu.Unlock()
+		case "/api/v2/torrents/setShareLimits":
+			mu.Lock()
+			ratioLimit = 2.5
+			seedMin = 1440
+			mu.Unlock()
+		case "/api/v2/torrents/addTrackers":
+			mu.Lock()
+			trackers = append(trackers, strings.Split(r.FormValue("urls"), "\n")...)
+			mu.Unlock()
+		case "/api/v2/torrents/editTracker":
+			mu.Lock()
+			orig, next := r.FormValue("origUrl"), r.FormValue("newUrl")
+			for i, u := range trackers {
+				if u == orig {
+					trackers[i] = next
+				}
+			}
+			mu.Unlock()
+		case "/api/v2/torrents/removeTrackers":
+			mu.Lock()
+			rm := r.FormValue("urls")
+			var kept []string
+			for _, u := range trackers {
+				if u != rm {
+					kept = append(kept, u)
+				}
+			}
+			trackers = kept
+			mu.Unlock()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	plug := &qbPlugin{}
+	rawInst, err := plug.BuildInstance(context.Background(), vfsplugin.InstanceConfig{
+		ID:      "qb-adv",
+		Name:    "qB Adv",
+		Type:    "qbittorrent",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("BuildInstance: %v", err)
+	}
+	inst := rawInst.(*qbInstance)
+	hash := "cccccccccccccccccccccccccccccccccccccccc"
+
+	tr := true
+	if err := inst.SetTaskOptions(context.Background(), vfsplugin.DownloaderTaskOptionsRequest{
+		Hashes:             []string{hash},
+		ForceStart:         &tr,
+		SequentialDownload: &tr,
+		FirstLastPiecePrio: &tr,
+		SuperSeeding:       &tr,
+		AutoTMM:            &tr,
+	}); err != nil {
+		t.Fatalf("SetTaskOptions: %v", err)
+	}
+	if err := inst.SetQueuePosition(context.Background(), vfsplugin.DownloaderQueueRequest{Hashes: []string{hash}, Action: "top"}); err != nil {
+		t.Fatalf("SetQueuePosition: %v", err)
+	}
+	rl, sm := 2.5, int64(1440)
+	if err := inst.SetShareLimits(context.Background(), vfsplugin.DownloaderShareLimitsRequest{Hashes: []string{hash}, RatioLimit: &rl, SeedingTimeLimitMin: &sm}); err != nil {
+		t.Fatalf("SetShareLimits: %v", err)
+	}
+	if err := inst.ManageTrackers(context.Background(), vfsplugin.DownloaderTrackersRequest{
+		InfoHash: hash, Action: "add", URLs: []string{"https://extra.pt.example/announce"},
+	}); err != nil {
+		t.Fatalf("ManageTrackers add: %v", err)
+	}
+	rep, err := inst.ReplaceTrackers(context.Background(), vfsplugin.DownloaderReplaceTrackerRequest{
+		Find: "old.pt.example", Replace: "new.pt.example",
+	})
+	if err != nil || rep.MatchedTasks != 1 || rep.UpdatedTracks != 1 {
+		t.Fatalf("ReplaceTrackers: %+v err=%v", rep, err)
+	}
+	if err := inst.ManageTrackers(context.Background(), vfsplugin.DownloaderTrackersRequest{
+		InfoHash: hash, Action: "remove", URLs: []string{"https://extra.pt.example/announce"},
+	}); err != nil {
+		t.Fatalf("ManageTrackers remove: %v", err)
+	}
+
+	got, err := inst.GetTorrent(context.Background(), vfsplugin.DownloaderGetRequest{
+		InfoHash: hash, IncludeTrackers: true, IncludePeers: true,
+	})
+	if err != nil || got == nil {
+		t.Fatalf("GetTorrent: %+v err=%v", got, err)
+	}
+	if !got.ForceStart || !got.SequentialDownload || !got.FirstLastPiecePrio || !got.SuperSeeding || !got.AutoTMM || queueMoved != "top" {
+		t.Fatalf("unexpected task options: %+v queue=%s", got, queueMoved)
+	}
+	if got.RatioLimit == nil || *got.RatioLimit != 2.5 || got.SeedingTimeLimitMin == nil || *got.SeedingTimeLimitMin != 1440 {
+		t.Fatalf("unexpected share limits: %+v", got)
+	}
+	if len(got.Peers) != 1 || got.Peers[0].CountryCode != "JP" || got.Peers[0].DownloadSpeed != 4096 {
+		t.Fatalf("unexpected peers: %+v", got.Peers)
+	}
+	if len(got.Trackers) != 1 || got.Trackers[0].URL != "https://new.pt.example/announce?passkey=abc" {
+		t.Fatalf("unexpected trackers: %+v", got.Trackers)
+	}
+}

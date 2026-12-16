@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	neturl "net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -416,24 +417,63 @@ func (q *qbInstance) SubmitDownload(ctx context.Context, req vfsplugin.Downloade
 }
 
 type qbTorrentJSON struct {
-	Hash        string  `json:"hash"`
-	Name        string  `json:"name"`
-	State       string  `json:"state"`
+	Hash             string   `json:"hash"`
+	Name             string   `json:"name"`
+	State            string   `json:"state"`
+	Progress         float64  `json:"progress"`
+	Size             int64    `json:"size"`
+	TotalSize        int64    `json:"total_size"`
+	Downloaded       int64    `json:"downloaded"`
+	Completed        int64    `json:"completed"`
+	Uploaded         int64    `json:"uploaded"`
+	DLSpeed          int64    `json:"dlspeed"`
+	UPSpeed          int64    `json:"upspeed"`
+	ETA              int64    `json:"eta"`
+	NumSeeds         int      `json:"num_seeds"`
+	NumLeechs        int      `json:"num_leechs"`
+	Ratio            float64  `json:"ratio"`
+	SeedingTime      int64    `json:"seeding_time"`
+	SavePath         string   `json:"save_path"`
+	ContentPath      string   `json:"content_path"`
+	Category         string   `json:"category"`
+	Tags             string   `json:"tags"`
+	Tracker          string   `json:"tracker"`
+	DLLimit          int64    `json:"dl_limit"`
+	UPLimit          int64    `json:"up_limit"`
+	Priority         int      `json:"priority"`
+	ForceStart       bool     `json:"force_start"`
+	SeqDL            bool     `json:"seq_dl"`
+	FLPiecePrio      bool     `json:"f_l_piece_prio"`
+	SuperSeeding     bool     `json:"super_seeding"`
+	AutoTMM          bool     `json:"auto_tmm"`
+	RatioLimit       *float64 `json:"ratio_limit"`
+	SeedingTimeLimit *int64   `json:"seeding_time_limit"`
+	AddedOn          int64    `json:"added_on"`
+	Completion       int64    `json:"completion_on"`
+}
+
+type qbPeerJSON struct {
+	IP          string  `json:"ip"`
+	Port        int     `json:"port"`
+	Client      string  `json:"client"`
+	Country     string  `json:"country"`
+	CountryCode string  `json:"country_code"`
 	Progress    float64 `json:"progress"`
-	Size        int64   `json:"size"`
-	TotalSize   int64   `json:"total_size"`
+	DLSpeed     int64   `json:"dl_speed"`
+	UPSpeed     int64   `json:"up_speed"`
 	Downloaded  int64   `json:"downloaded"`
-	Completed   int64   `json:"completed"`
-	DLSpeed     int64   `json:"dlspeed"`
-	UPSpeed     int64   `json:"upspeed"`
-	Ratio       float64 `json:"ratio"`
-	SeedingTime int64   `json:"seeding_time"`
-	SavePath    string  `json:"save_path"`
-	ContentPath string  `json:"content_path"`
-	Category    string  `json:"category"`
-	Tags        string  `json:"tags"`
-	AddedOn     int64   `json:"added_on"`
-	Completion  int64   `json:"completion_on"`
+	Uploaded    int64   `json:"uploaded"`
+	Flags       string  `json:"flags"`
+	Connection  string  `json:"connection"`
+}
+
+type qbTrackerJSON struct {
+	URL        string `json:"url"`
+	Status     int    `json:"status"`
+	NumPeers   int    `json:"num_peers"`
+	NumSeeds   int    `json:"num_seeds"`
+	NumLeeches int    `json:"num_leeches"`
+	Msg        string `json:"msg"`
 }
 
 type qbFileJSON struct {
@@ -460,6 +500,18 @@ func (q *qbInstance) GetTorrent(ctx context.Context, req vfsplugin.DownloaderGet
 		return nil, nil
 	}
 	t := res.Tasks[0]
+	if req.IncludeTrackers {
+		trackers, tErr := q.fetchTrackers(ctx, t.InfoHash)
+		if tErr == nil {
+			t.Trackers = trackers
+		}
+	}
+	if req.IncludePeers {
+		peers, pErr := q.fetchPeers(ctx, t.InfoHash)
+		if pErr == nil {
+			t.Peers = peers
+		}
+	}
 	return &t, nil
 }
 
@@ -514,24 +566,51 @@ func (q *qbInstance) ListTasks(ctx context.Context, req vfsplugin.DownloaderList
 		if dlBytes <= 0 && rt.Completed > 0 {
 			dlBytes = rt.Completed
 		}
+		dlLimit := rt.DLLimit
+		if dlLimit < 0 {
+			dlLimit = 0
+		}
+		upLimit := rt.UPLimit
+		if upLimit < 0 {
+			upLimit = 0
+		}
+		eta := rt.ETA
+		if eta >= 8640000 {
+			eta = -1
+		}
 		task := vfsplugin.DownloaderTask{
-			InfoHash:        strings.ToLower(strings.TrimSpace(rt.Hash)),
-			Name:            rt.Name,
-			RootName:        rt.Name,
-			State:           normalizeQBState(rt.State, rt.Progress),
-			Progress:        rt.Progress,
-			TotalSize:       totalSize,
-			DownloadedBytes: dlBytes,
-			DownloadSpeed:   rt.DLSpeed,
-			UploadSpeed:     rt.UPSpeed,
-			Ratio:           rt.Ratio,
-			SeedingTimeSec:  rt.SeedingTime,
-			SavePath:        rt.SavePath,
-			ContentPath:     rt.ContentPath,
-			Category:        rt.Category,
-			Tags:            tags,
-			AddedAt:         rt.AddedOn,
-			CompletedAt:     rt.Completion,
+			InfoHash:            strings.ToLower(strings.TrimSpace(rt.Hash)),
+			Name:                rt.Name,
+			RootName:            rt.Name,
+			State:               normalizeQBState(rt.State, rt.Progress),
+			Progress:            rt.Progress,
+			TotalSize:           totalSize,
+			DownloadedBytes:     dlBytes,
+			UploadedBytes:       rt.Uploaded,
+			DownloadSpeed:       rt.DLSpeed,
+			UploadSpeed:         rt.UPSpeed,
+			ETA:                 eta,
+			NumSeeds:            rt.NumSeeds,
+			NumLeechs:           rt.NumLeechs,
+			Ratio:               rt.Ratio,
+			SeedingTimeSec:      rt.SeedingTime,
+			SavePath:            rt.SavePath,
+			ContentPath:         rt.ContentPath,
+			Category:            rt.Category,
+			Tags:                tags,
+			Tracker:             rt.Tracker,
+			DownloadLimit:       dlLimit,
+			UploadLimit:         upLimit,
+			QueuePosition:       rt.Priority,
+			ForceStart:          rt.ForceStart,
+			SequentialDownload:  rt.SeqDL,
+			FirstLastPiecePrio:  rt.FLPiecePrio,
+			SuperSeeding:        rt.SuperSeeding,
+			AutoTMM:             rt.AutoTMM,
+			RatioLimit:          rt.RatioLimit,
+			SeedingTimeLimitMin: rt.SeedingTimeLimit,
+			AddedAt:             rt.AddedOn,
+			CompletedAt:         rt.Completion,
 		}
 		if req.IncludeFiles {
 			files, err := q.fetchFiles(ctx, task.InfoHash)
@@ -580,6 +659,101 @@ func (q *qbInstance) fetchFiles(ctx context.Context, hash string) ([]vfsplugin.D
 		})
 	}
 	return files, nil
+}
+
+func (q *qbInstance) fetchTrackers(ctx context.Context, hash string) ([]vfsplugin.DownloaderTracker, error) {
+	endpoint := q.baseURL + "/api/v2/torrents/trackers?hash=" + neturl.QueryEscape(hash)
+	resp, err := q.doAuthRequest(ctx, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode >= 400 {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "查询 Tracker 列表失败: HTTP %d", resp.StatusCode)
+	}
+	var raw []qbTrackerJSON
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&raw); err != nil {
+		return nil, err
+	}
+	out := make([]vfsplugin.DownloaderTracker, 0, len(raw))
+	for _, tr := range raw {
+		status := "unknown"
+		switch tr.Status {
+		case 0:
+			status = "disabled"
+		case 1:
+			status = "not_contacted"
+		case 2:
+			status = "working"
+		case 3:
+			status = "updating"
+		case 4:
+			status = "error"
+		}
+		out = append(out, vfsplugin.DownloaderTracker{
+			URL:        tr.URL,
+			Status:     status,
+			NumPeers:   tr.NumPeers,
+			NumSeeds:   tr.NumSeeds,
+			NumLeeches: tr.NumLeeches,
+			Message:    tr.Msg,
+		})
+	}
+	return out, nil
+}
+
+func (q *qbInstance) fetchPeers(ctx context.Context, hash string) ([]vfsplugin.DownloaderPeer, error) {
+	endpoint := q.baseURL + "/api/v2/sync/torrentPeers?hash=" + neturl.QueryEscape(hash) + "&rid=0"
+	resp, err := q.doAuthRequest(ctx, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode >= 400 {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "查询 Peer 列表失败: HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Peers map[string]qbPeerJSON `json:"peers"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload); err != nil {
+		return nil, err
+	}
+	out := make([]vfsplugin.DownloaderPeer, 0, len(payload.Peers))
+	for _, p := range payload.Peers {
+		out = append(out, vfsplugin.DownloaderPeer{
+			IP:            p.IP,
+			Port:          p.Port,
+			Client:        p.Client,
+			Country:       p.Country,
+			CountryCode:   strings.ToUpper(strings.TrimSpace(p.CountryCode)),
+			Progress:      p.Progress,
+			DownloadSpeed: p.DLSpeed,
+			UploadSpeed:   p.UPSpeed,
+			Downloaded:    p.Downloaded,
+			Uploaded:      p.Uploaded,
+			Flags:         strings.TrimSpace(p.Flags),
+			Connection:    strings.TrimSpace(p.Connection),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		si := out[i].DownloadSpeed + out[i].UploadSpeed
+		sj := out[j].DownloadSpeed + out[j].UploadSpeed
+		if si != sj {
+			return si > sj
+		}
+		return out[i].IP < out[j].IP
+	})
+	return out, nil
 }
 
 func (q *qbInstance) SetFileSelection(ctx context.Context, req vfsplugin.DownloaderSelectFilesRequest) (*vfsplugin.DownloaderSelectFilesResponse, error) {
@@ -655,12 +829,18 @@ func (q *qbInstance) ResumeTask(ctx context.Context, req vfsplugin.DownloaderHas
 	if hash == "" {
 		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "info_hash 不能为空")
 	}
-	form := neturl.Values{}
-	form.Set("hashes", hash)
-	encoded := form.Encode()
+	return q.ResumeTasks(ctx, vfsplugin.DownloaderHashesRequest{Hashes: []string{hash}})
+}
 
-	// qB 5.x uses /torrents/start; qB 4.x uses /torrents/resume.
-	for _, ep := range []string{"/api/v2/torrents/start", "/api/v2/torrents/resume"} {
+func (q *qbInstance) postHashesEndpoints(ctx context.Context, hashes []string, endpoints []string, actionLabel string) error {
+	norm := normalizeHashes(hashes)
+	if len(norm) == 0 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "hashes 不能为空")
+	}
+	form := neturl.Values{}
+	form.Set("hashes", strings.Join(norm, "|"))
+	encoded := form.Encode()
+	for _, ep := range endpoints {
 		resp, err := q.doAuthRequest(ctx, func() (*http.Request, error) {
 			r, err := http.NewRequestWithContext(ctx, http.MethodPost, q.baseURL+ep, strings.NewReader(encoded))
 			if err != nil {
@@ -677,11 +857,439 @@ func (q *qbInstance) ResumeTask(ctx context.Context, req vfsplugin.DownloaderHas
 			continue
 		}
 		if resp.StatusCode >= 400 {
-			return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "恢复任务失败: HTTP %d", resp.StatusCode)
+			return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "%s失败: HTTP %d", actionLabel, resp.StatusCode)
 		}
 		return nil
 	}
-	return vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "恢复任务失败：qBittorrent 接口或任务不存在 (%s)", hash)
+	return vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "%s失败：qBittorrent 接口或任务不存在", actionLabel)
+}
+
+func (q *qbInstance) ResumeTasks(ctx context.Context, req vfsplugin.DownloaderHashesRequest) error {
+	// qB 5.x uses /torrents/start; qB 4.x uses /torrents/resume.
+	return q.postHashesEndpoints(ctx, req.Hashes, []string{"/api/v2/torrents/start", "/api/v2/torrents/resume"}, "恢复任务")
+}
+
+func (q *qbInstance) PauseTasks(ctx context.Context, req vfsplugin.DownloaderHashesRequest) error {
+	// qB 5.x uses /torrents/stop; qB 4.x uses /torrents/pause.
+	return q.postHashesEndpoints(ctx, req.Hashes, []string{"/api/v2/torrents/stop", "/api/v2/torrents/pause"}, "暂停任务")
+}
+
+func (q *qbInstance) ReannounceTasks(ctx context.Context, req vfsplugin.DownloaderHashesRequest) error {
+	return q.postHashesEndpoints(ctx, req.Hashes, []string{"/api/v2/torrents/reannounce"}, "强制汇报 Tracker")
+}
+
+func (q *qbInstance) SetCategory(ctx context.Context, req vfsplugin.DownloaderSetCategoryRequest) error {
+	norm := normalizeHashes(req.Hashes)
+	if len(norm) == 0 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "hashes 不能为空")
+	}
+	cat := strings.TrimSpace(req.Category)
+	postSet := func() (int, error) {
+		form := neturl.Values{}
+		form.Set("hashes", strings.Join(norm, "|"))
+		form.Set("category", cat)
+		encoded := form.Encode()
+		resp, err := q.doAuthRequest(ctx, func() (*http.Request, error) {
+			r, err := http.NewRequestWithContext(ctx, http.MethodPost, q.baseURL+"/api/v2/torrents/setCategory", strings.NewReader(encoded))
+			if err != nil {
+				return nil, err
+			}
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			return r, nil
+		})
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode, nil
+	}
+	status, err := postSet()
+	if err != nil {
+		return err
+	}
+	if status == http.StatusConflict && cat != "" {
+		// Category does not exist yet in qB; create it automatically then retry.
+		cForm := neturl.Values{}
+		cForm.Set("category", cat)
+		cForm.Set("savePath", "")
+		cEncoded := cForm.Encode()
+		if cResp, cErr := q.doAuthRequest(ctx, func() (*http.Request, error) {
+			r, err := http.NewRequestWithContext(ctx, http.MethodPost, q.baseURL+"/api/v2/torrents/createCategory", strings.NewReader(cEncoded))
+			if err != nil {
+				return nil, err
+			}
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			return r, nil
+		}); cErr == nil {
+			cResp.Body.Close()
+		}
+		status, err = postSet()
+		if err != nil {
+			return err
+		}
+	}
+	if status >= 400 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "修改分类失败: HTTP %d", status)
+	}
+	return nil
+}
+
+func (q *qbInstance) postTagsEndpoint(ctx context.Context, ep string, hashes, tags []string) error {
+	if len(hashes) == 0 || len(tags) == 0 {
+		return nil
+	}
+	form := neturl.Values{}
+	form.Set("hashes", strings.Join(hashes, "|"))
+	form.Set("tags", strings.Join(tags, ","))
+	encoded := form.Encode()
+	resp, err := q.doAuthRequest(ctx, func() (*http.Request, error) {
+		r, err := http.NewRequestWithContext(ctx, http.MethodPost, q.baseURL+ep, strings.NewReader(encoded))
+		if err != nil {
+			return nil, err
+		}
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return r, nil
+	})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "更新标签失败: HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (q *qbInstance) UpdateTags(ctx context.Context, req vfsplugin.DownloaderTagsRequest) error {
+	norm := normalizeHashes(req.Hashes)
+	if len(norm) == 0 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "hashes 不能为空")
+	}
+	cleanTags := make([]string, 0, len(req.Tags))
+	seen := make(map[string]struct{}, len(req.Tags))
+	for _, t := range req.Tags {
+		s := strings.TrimSpace(t)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		cleanTags = append(cleanTags, s)
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		mode = "add"
+	}
+	switch mode {
+	case "add":
+		return q.postTagsEndpoint(ctx, "/api/v2/torrents/addTags", norm, cleanTags)
+	case "remove":
+		return q.postTagsEndpoint(ctx, "/api/v2/torrents/removeTags", norm, cleanTags)
+	case "set":
+		// Clear existing tags on target torrents first, then apply desired tags.
+		cur, err := q.ListTasks(ctx, vfsplugin.DownloaderListRequest{Hashes: norm})
+		if err != nil {
+			return err
+		}
+		existingSet := make(map[string]struct{})
+		for _, t := range cur.Tasks {
+			for _, tg := range t.Tags {
+				if _, keep := seen[tg]; !keep {
+					existingSet[tg] = struct{}{}
+				}
+			}
+		}
+		if len(existingSet) > 0 {
+			toRemove := make([]string, 0, len(existingSet))
+			for tg := range existingSet {
+				toRemove = append(toRemove, tg)
+			}
+			if err := q.postTagsEndpoint(ctx, "/api/v2/torrents/removeTags", norm, toRemove); err != nil {
+				return err
+			}
+		}
+		return q.postTagsEndpoint(ctx, "/api/v2/torrents/addTags", norm, cleanTags)
+	default:
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "不支持的标签更新模式: %s", req.Mode)
+	}
+}
+
+func (q *qbInstance) SetTaskLimits(ctx context.Context, req vfsplugin.DownloaderTaskLimitsRequest) error {
+	norm := normalizeHashes(req.Hashes)
+	if len(norm) == 0 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "hashes 不能为空")
+	}
+	postLimit := func(ep string, limit int64) error {
+		if limit < 0 {
+			limit = 0
+		}
+		form := neturl.Values{}
+		form.Set("hashes", strings.Join(norm, "|"))
+		form.Set("limit", strconv.FormatInt(limit, 10))
+		encoded := form.Encode()
+		resp, err := q.doAuthRequest(ctx, func() (*http.Request, error) {
+			r, err := http.NewRequestWithContext(ctx, http.MethodPost, q.baseURL+ep, strings.NewReader(encoded))
+			if err != nil {
+				return nil, err
+			}
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			return r, nil
+		})
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "设置单任务限速失败: HTTP %d", resp.StatusCode)
+		}
+		return nil
+	}
+	if req.DownloadBPS != nil {
+		if err := postLimit("/api/v2/torrents/setDownloadLimit", *req.DownloadBPS); err != nil {
+			return err
+		}
+	}
+	if req.UploadBPS != nil {
+		if err := postLimit("/api/v2/torrents/setUploadLimit", *req.UploadBPS); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (q *qbInstance) postForm(ctx context.Context, ep string, form neturl.Values, actionLabel string) error {
+	encoded := form.Encode()
+	resp, err := q.doAuthRequest(ctx, func() (*http.Request, error) {
+		r, err := http.NewRequestWithContext(ctx, http.MethodPost, q.baseURL+ep, strings.NewReader(encoded))
+		if err != nil {
+			return nil, err
+		}
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return r, nil
+	})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "%s失败: HTTP %d %s", actionLabel, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+func (q *qbInstance) SetTaskOptions(ctx context.Context, req vfsplugin.DownloaderTaskOptionsRequest) error {
+	norm := normalizeHashes(req.Hashes)
+	if len(norm) == 0 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "hashes 不能为空")
+	}
+	joined := strings.Join(norm, "|")
+	if req.ForceStart != nil {
+		form := neturl.Values{}
+		form.Set("hashes", joined)
+		form.Set("value", strconv.FormatBool(*req.ForceStart))
+		if err := q.postForm(ctx, "/api/v2/torrents/setForceStart", form, "设置强制开始"); err != nil {
+			return err
+		}
+	}
+	if req.SuperSeeding != nil {
+		form := neturl.Values{}
+		form.Set("hashes", joined)
+		form.Set("value", strconv.FormatBool(*req.SuperSeeding))
+		if err := q.postForm(ctx, "/api/v2/torrents/setSuperSeeding", form, "设置超级做种"); err != nil {
+			return err
+		}
+	}
+	if req.AutoTMM != nil {
+		form := neturl.Values{}
+		form.Set("hashes", joined)
+		form.Set("enable", strconv.FormatBool(*req.AutoTMM))
+		if err := q.postForm(ctx, "/api/v2/torrents/setAutoManagement", form, "设置自动种子管理"); err != nil {
+			return err
+		}
+	}
+	if req.SequentialDownload != nil || req.FirstLastPiecePrio != nil {
+		cur, err := q.ListTasks(ctx, vfsplugin.DownloaderListRequest{Hashes: norm})
+		if err != nil {
+			return err
+		}
+		if req.SequentialDownload != nil {
+			var toToggle []string
+			for _, t := range cur.Tasks {
+				if t.SequentialDownload != *req.SequentialDownload {
+					toToggle = append(toToggle, t.InfoHash)
+				}
+			}
+			if len(toToggle) > 0 {
+				form := neturl.Values{}
+				form.Set("hashes", strings.Join(toToggle, "|"))
+				if err := q.postForm(ctx, "/api/v2/torrents/toggleSequentialDownload", form, "切换顺序下载"); err != nil {
+					return err
+				}
+			}
+		}
+		if req.FirstLastPiecePrio != nil {
+			var toToggle []string
+			for _, t := range cur.Tasks {
+				if t.FirstLastPiecePrio != *req.FirstLastPiecePrio {
+					toToggle = append(toToggle, t.InfoHash)
+				}
+			}
+			if len(toToggle) > 0 {
+				form := neturl.Values{}
+				form.Set("hashes", strings.Join(toToggle, "|"))
+				if err := q.postForm(ctx, "/api/v2/torrents/toggleFirstLastPiecePrio", form, "切换首尾块优先"); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (q *qbInstance) SetQueuePosition(ctx context.Context, req vfsplugin.DownloaderQueueRequest) error {
+	norm := normalizeHashes(req.Hashes)
+	if len(norm) == 0 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "hashes 不能为空")
+	}
+	var ep string
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "top":
+		ep = "/api/v2/torrents/topPrio"
+	case "up":
+		ep = "/api/v2/torrents/increasePrio"
+	case "down":
+		ep = "/api/v2/torrents/decreasePrio"
+	case "bottom":
+		ep = "/api/v2/torrents/bottomPrio"
+	default:
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "不支持的队列操作: %s", req.Action)
+	}
+	return q.postHashesEndpoints(ctx, norm, []string{ep}, "调整队列顺序")
+}
+
+func (q *qbInstance) SetShareLimits(ctx context.Context, req vfsplugin.DownloaderShareLimitsRequest) error {
+	norm := normalizeHashes(req.Hashes)
+	if len(norm) == 0 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "hashes 不能为空")
+	}
+	ratioVal := -2.0
+	if req.RatioLimit != nil {
+		ratioVal = *req.RatioLimit
+	}
+	seedMinVal := int64(-2)
+	if req.SeedingTimeLimitMin != nil {
+		seedMinVal = *req.SeedingTimeLimitMin
+	}
+	form := neturl.Values{}
+	form.Set("hashes", strings.Join(norm, "|"))
+	form.Set("ratioLimit", strconv.FormatFloat(ratioVal, 'f', -1, 64))
+	form.Set("seedingTimeLimit", strconv.FormatInt(seedMinVal, 10))
+	form.Set("inactiveSeedingTimeLimit", "-2")
+	return q.postForm(ctx, "/api/v2/torrents/setShareLimits", form, "设置保种上限")
+}
+
+func (q *qbInstance) ManageTrackers(ctx context.Context, req vfsplugin.DownloaderTrackersRequest) error {
+	hash := strings.ToLower(strings.TrimSpace(req.InfoHash))
+	if hash == "" {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "info_hash 不能为空")
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	switch action {
+	case "add":
+		var clean []string
+		for _, u := range req.URLs {
+			if s := strings.TrimSpace(u); s != "" {
+				clean = append(clean, s)
+			}
+		}
+		if len(clean) == 0 {
+			return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "至少需要提供一个 Tracker URL")
+		}
+		form := neturl.Values{}
+		form.Set("hash", hash)
+		form.Set("urls", strings.Join(clean, "\n"))
+		return q.postForm(ctx, "/api/v2/torrents/addTrackers", form, "添加 Tracker")
+	case "remove":
+		var clean []string
+		for _, u := range req.URLs {
+			if s := strings.TrimSpace(u); s != "" {
+				clean = append(clean, s)
+			}
+		}
+		if len(clean) == 0 {
+			return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "至少需要提供一个待删除的 Tracker URL")
+		}
+		form := neturl.Values{}
+		form.Set("hash", hash)
+		form.Set("urls", strings.Join(clean, "|"))
+		return q.postForm(ctx, "/api/v2/torrents/removeTrackers", form, "删除 Tracker")
+	case "edit":
+		oldU := strings.TrimSpace(req.OldURL)
+		newU := strings.TrimSpace(req.NewURL)
+		if oldU == "" || newU == "" {
+			return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "原 Tracker URL 与新 Tracker URL 均不能为空")
+		}
+		form := neturl.Values{}
+		form.Set("hash", hash)
+		form.Set("origUrl", oldU)
+		form.Set("newUrl", newU)
+		return q.postForm(ctx, "/api/v2/torrents/editTracker", form, "修改 Tracker")
+	default:
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "不支持的 Tracker 操作: %s", req.Action)
+	}
+}
+
+func (q *qbInstance) ReplaceTrackers(ctx context.Context, req vfsplugin.DownloaderReplaceTrackerRequest) (*vfsplugin.DownloaderReplaceTrackerResponse, error) {
+	find := strings.TrimSpace(req.Find)
+	if find == "" {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "匹配关键字不能为空")
+	}
+	if find == req.Replace {
+		return &vfsplugin.DownloaderReplaceTrackerResponse{}, nil
+	}
+	listRes, err := q.ListTasks(ctx, vfsplugin.DownloaderListRequest{Hashes: normalizeHashes(req.Hashes)})
+	if err != nil {
+		return nil, err
+	}
+	resp := &vfsplugin.DownloaderReplaceTrackerResponse{}
+	for _, task := range listRes.Tasks {
+		trackers, tErr := q.fetchTrackers(ctx, task.InfoHash)
+		if tErr != nil {
+			resp.SkippedTasks++
+			continue
+		}
+		taskMatched := false
+		for _, tr := range trackers {
+			u := strings.TrimSpace(tr.URL)
+			if u == "" || strings.HasPrefix(u, "**[") {
+				continue
+			}
+			if !strings.Contains(u, find) {
+				continue
+			}
+			nextURL := strings.ReplaceAll(u, find, req.Replace)
+			if nextURL == u {
+				continue
+			}
+			form := neturl.Values{}
+			form.Set("hash", task.InfoHash)
+			form.Set("origUrl", u)
+			form.Set("newUrl", nextURL)
+			if err := q.postForm(ctx, "/api/v2/torrents/editTracker", form, "批量替换 Tracker"); err != nil {
+				resp.SkippedTasks++
+				continue
+			}
+			taskMatched = true
+			resp.UpdatedTracks++
+		}
+		if taskMatched {
+			resp.MatchedTasks++
+		}
+	}
+	return resp, nil
 }
 
 func (q *qbInstance) RecheckTask(ctx context.Context, req vfsplugin.DownloaderHashRequest) error {

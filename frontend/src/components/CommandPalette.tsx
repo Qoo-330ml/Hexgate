@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom"
 import {
   Bell,
   Cloud,
+  Download,
   Film,
   FolderOpen,
   Globe,
@@ -64,6 +65,7 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
       { id: "nav-emby", label: "Emby 媒体（实时播放 · 用户）", group: "工作台", icon: Tv, keywords: "emby monitor users 监控 用户 活跃", run: go("/emby") },
       { id: "nav-discover", label: "订阅与协作（资源订阅 · HexPool）", group: "媒体流", icon: Sparkles, keywords: "subscriptions hexpool 追更 订阅 秒传 协作", run: go("/discover") },
       { id: "nav-pipeline", label: "媒体管线（STRM · 识别整理 · 上传）", group: "媒体流", icon: Workflow, keywords: "strm organizer upload 整理 上传 管线", run: go("/pipeline") },
+      { id: "nav-downloaders", label: "下载器控制台（qBittorrent / Transmission 任务管理）", group: "媒体流", icon: Download, keywords: "downloader qbittorrent transmission torrent seed qb tr 下载器 种子 保种 限速", run: go("/downloaders") },
       { id: "nav-files", label: "文件管理（本地目录 · 云端存储）", group: "媒体流", icon: FolderOpen, keywords: "files 文件 管理 网盘 本地", run: go("/files") },
       { id: "nav-logs", label: "系统日志（实时追踪 · 异常排查）", group: "媒体流", icon: ScrollText, keywords: "logs 日志 调试 报错 追踪", run: go("/logs") },
 

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -346,24 +347,64 @@ type trAdded struct {
 	HashString string `json:"hashString"`
 }
 
+type trPeerJSON struct {
+	Address      string  `json:"address"`
+	Port         int     `json:"port"`
+	ClientName   string  `json:"clientName"`
+	Progress     float64 `json:"progress"`
+	RateToClient int64   `json:"rateToClient"`
+	RateToPeer   int64   `json:"rateToPeer"`
+	FlagStr      string  `json:"flagStr"`
+	IsUTP        bool    `json:"isUTP"`
+	IsEncrypted  bool    `json:"isEncrypted"`
+}
+
 type trTorrentJSON struct {
-	ID             int      `json:"id"`
-	HashString     string   `json:"hashString"`
-	Name           string   `json:"name"`
-	Status         int      `json:"status"`
-	PercentDone    float64  `json:"percentDone"`
-	TotalSize      int64    `json:"totalSize"`
-	DownloadedEver int64    `json:"downloadedEver"`
-	RateDownload   int64    `json:"rateDownload"`
-	RateUpload     int64    `json:"rateUpload"`
-	UploadRatio    float64  `json:"uploadRatio"`
-	SecondsSeeding int64    `json:"secondsSeeding"`
-	DownloadDir    string   `json:"downloadDir"`
-	Labels         []string `json:"labels"`
-	AddedDate      int64    `json:"addedDate"`
-	DoneDate       int64    `json:"doneDate"`
-	ErrorString    string   `json:"errorString"`
-	Files          []struct {
+	ID                 int      `json:"id"`
+	HashString         string   `json:"hashString"`
+	Name               string   `json:"name"`
+	Status             int      `json:"status"`
+	PercentDone        float64  `json:"percentDone"`
+	TotalSize          int64    `json:"totalSize"`
+	DownloadedEver     int64    `json:"downloadedEver"`
+	UploadedEver       int64    `json:"uploadedEver"`
+	RateDownload       int64    `json:"rateDownload"`
+	RateUpload         int64    `json:"rateUpload"`
+	ETA                int64    `json:"eta"`
+	PeersSendingToUs   int      `json:"peersSendingToUs"`
+	PeersGettingFromUs int      `json:"peersGettingFromUs"`
+	UploadRatio        float64  `json:"uploadRatio"`
+	SecondsSeeding     int64    `json:"secondsSeeding"`
+	DownloadDir        string   `json:"downloadDir"`
+	DownloadLimited    bool     `json:"downloadLimited"`
+	DownloadLimit      int64    `json:"downloadLimit"`
+	UploadLimited      bool     `json:"uploadLimited"`
+	UploadLimit        int64    `json:"uploadLimit"`
+	QueuePosition      int      `json:"queuePosition"`
+	SequentialDownload bool     `json:"sequentialDownload"`
+	SeedRatioMode      int      `json:"seedRatioMode"`
+	SeedRatioLimit     float64  `json:"seedRatioLimit"`
+	SeedIdleMode       int      `json:"seedIdleMode"`
+	SeedIdleLimit      int64    `json:"seedIdleLimit"`
+	Labels             []string `json:"labels"`
+	AddedDate          int64    `json:"addedDate"`
+	DoneDate           int64    `json:"doneDate"`
+	ErrorString        string   `json:"errorString"`
+	Trackers           []struct {
+		ID       int    `json:"id"`
+		Announce string `json:"announce"`
+	} `json:"trackers"`
+	TrackerStats []struct {
+		Announce              string `json:"announce"`
+		AnnounceState         int    `json:"announceState"`
+		LastAnnounceSucceeded bool   `json:"lastAnnounceSucceeded"`
+		LastAnnounceResult    string `json:"lastAnnounceResult"`
+		SeederCount           int    `json:"seederCount"`
+		LeecherCount          int    `json:"leecherCount"`
+		LastAnnouncePeerCount int    `json:"lastAnnouncePeerCount"`
+	} `json:"trackerStats"`
+	Peers []trPeerJSON `json:"peers"`
+	Files []struct {
 		Name           string `json:"name"`
 		Length         int64  `json:"length"`
 		BytesCompleted int64  `json:"bytesCompleted"`
@@ -379,10 +420,10 @@ func (t *trInstance) GetTorrent(ctx context.Context, req vfsplugin.DownloaderGet
 	if hash == "" {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "info_hash 不能为空")
 	}
-	res, err := t.ListTasks(ctx, vfsplugin.DownloaderListRequest{
+	res, err := t.listTasksWithOptions(ctx, vfsplugin.DownloaderListRequest{
 		Hashes:       []string{hash},
 		IncludeFiles: req.IncludeFiles,
-	})
+	}, req.IncludeTrackers, req.IncludePeers)
 	if err != nil {
 		return nil, err
 	}
@@ -394,13 +435,27 @@ func (t *trInstance) GetTorrent(ctx context.Context, req vfsplugin.DownloaderGet
 }
 
 func (t *trInstance) ListTasks(ctx context.Context, req vfsplugin.DownloaderListRequest) (*vfsplugin.DownloaderListResponse, error) {
+	return t.listTasksWithOptions(ctx, req, false, false)
+}
+
+func (t *trInstance) listTasksWithOptions(ctx context.Context, req vfsplugin.DownloaderListRequest, includeTrackers, includePeers bool) (*vfsplugin.DownloaderListResponse, error) {
 	fields := []string{
 		"id", "hashString", "name", "status", "percentDone", "totalSize",
-		"downloadedEver", "rateDownload", "rateUpload", "uploadRatio",
-		"secondsSeeding", "downloadDir", "labels", "addedDate", "doneDate", "errorString",
+		"downloadedEver", "uploadedEver", "rateDownload", "rateUpload", "eta",
+		"peersSendingToUs", "peersGettingFromUs", "uploadRatio",
+		"secondsSeeding", "downloadDir", "downloadLimited", "downloadLimit",
+		"uploadLimited", "uploadLimit", "queuePosition", "sequentialDownload",
+		"seedRatioMode", "seedRatioLimit", "seedIdleMode", "seedIdleLimit",
+		"labels", "addedDate", "doneDate", "errorString", "trackers",
 	}
 	if req.IncludeFiles {
 		fields = append(fields, "files", "fileStats")
+	}
+	if includeTrackers {
+		fields = append(fields, "trackerStats")
+	}
+	if includePeers {
+		fields = append(fields, "peers")
 	}
 	args := map[string]any{"fields": fields}
 	if len(req.Hashes) > 0 {
@@ -425,24 +480,117 @@ func (t *trInstance) ListTasks(ctx context.Context, req vfsplugin.DownloaderList
 		if len(requiredTags) > 0 && !containsAllTags(rt.Labels, requiredTags) {
 			continue
 		}
+		var primaryTracker string
+		if len(rt.Trackers) > 0 {
+			primaryTracker = rt.Trackers[0].Announce
+		}
+		var dlLimit, upLimit int64
+		if rt.DownloadLimited && rt.DownloadLimit > 0 {
+			dlLimit = rt.DownloadLimit * 1000
+		}
+		if rt.UploadLimited && rt.UploadLimit > 0 {
+			upLimit = rt.UploadLimit * 1000
+		}
+		eta := rt.ETA
+		if eta < 0 {
+			eta = -1
+		}
+		ratioLim := -2.0
+		switch rt.SeedRatioMode {
+		case 1:
+			ratioLim = rt.SeedRatioLimit
+		case 2:
+			ratioLim = -1
+		}
+		seedIdleLim := int64(-2)
+		switch rt.SeedIdleMode {
+		case 1:
+			seedIdleLim = rt.SeedIdleLimit
+		case 2:
+			seedIdleLim = -1
+		}
 		task := vfsplugin.DownloaderTask{
-			InfoHash:        strings.ToLower(strings.TrimSpace(rt.HashString)),
-			Name:            rt.Name,
-			RootName:        rt.Name,
-			State:           normalizeTRState(rt.Status, rt.PercentDone, rt.ErrorString),
-			Progress:        rt.PercentDone,
-			TotalSize:       rt.TotalSize,
-			DownloadedBytes: rt.DownloadedEver,
-			DownloadSpeed:   rt.RateDownload,
-			UploadSpeed:     rt.RateUpload,
-			Ratio:           rt.UploadRatio,
-			SeedingTimeSec:  rt.SecondsSeeding,
-			SavePath:        rt.DownloadDir,
-			ContentPath:     path.Join(rt.DownloadDir, rt.Name),
-			Tags:            rt.Labels,
-			AddedAt:         rt.AddedDate,
-			CompletedAt:     rt.DoneDate,
-			ErrorMessage:    rt.ErrorString,
+			InfoHash:            strings.ToLower(strings.TrimSpace(rt.HashString)),
+			Name:                rt.Name,
+			RootName:            rt.Name,
+			State:               normalizeTRState(rt.Status, rt.PercentDone, rt.ErrorString),
+			Progress:            rt.PercentDone,
+			TotalSize:           rt.TotalSize,
+			DownloadedBytes:     rt.DownloadedEver,
+			UploadedBytes:       rt.UploadedEver,
+			DownloadSpeed:       rt.RateDownload,
+			UploadSpeed:         rt.RateUpload,
+			ETA:                 eta,
+			NumSeeds:            rt.PeersSendingToUs,
+			NumLeechs:           rt.PeersGettingFromUs,
+			Ratio:               rt.UploadRatio,
+			SeedingTimeSec:      rt.SecondsSeeding,
+			SavePath:            rt.DownloadDir,
+			ContentPath:         path.Join(rt.DownloadDir, rt.Name),
+			Tags:                rt.Labels,
+			Tracker:             primaryTracker,
+			DownloadLimit:       dlLimit,
+			UploadLimit:         upLimit,
+			QueuePosition:       rt.QueuePosition,
+			SequentialDownload:  rt.SequentialDownload,
+			RatioLimit:          &ratioLim,
+			SeedingTimeLimitMin: &seedIdleLim,
+			AddedAt:             rt.AddedDate,
+			CompletedAt:         rt.DoneDate,
+			ErrorMessage:        rt.ErrorString,
+		}
+		if includePeers && len(rt.Peers) > 0 {
+			peers := make([]vfsplugin.DownloaderPeer, 0, len(rt.Peers))
+			for _, p := range rt.Peers {
+				conn := "TCP"
+				if p.IsUTP {
+					conn = "uTP"
+				}
+				if p.IsEncrypted {
+					conn += " (Enc)"
+				}
+				peers = append(peers, vfsplugin.DownloaderPeer{
+					IP:            p.Address,
+					Port:          p.Port,
+					Client:        p.ClientName,
+					Progress:      p.Progress,
+					DownloadSpeed: p.RateToClient,
+					UploadSpeed:   p.RateToPeer,
+					Flags:         strings.TrimSpace(p.FlagStr),
+					Connection:    conn,
+				})
+			}
+			sort.Slice(peers, func(i, j int) bool {
+				si := peers[i].DownloadSpeed + peers[i].UploadSpeed
+				sj := peers[j].DownloadSpeed + peers[j].UploadSpeed
+				if si != sj {
+					return si > sj
+				}
+				return peers[i].IP < peers[j].IP
+			})
+			task.Peers = peers
+		}
+		if includeTrackers && len(rt.TrackerStats) > 0 {
+			trackers := make([]vfsplugin.DownloaderTracker, 0, len(rt.TrackerStats))
+			for _, ts := range rt.TrackerStats {
+				st := "not_contacted"
+				if ts.LastAnnounceSucceeded {
+					st = "working"
+				} else if strings.TrimSpace(ts.LastAnnounceResult) != "" {
+					st = "error"
+				} else if ts.AnnounceState == 2 || ts.AnnounceState == 3 {
+					st = "updating"
+				}
+				trackers = append(trackers, vfsplugin.DownloaderTracker{
+					URL:        ts.Announce,
+					Status:     st,
+					NumPeers:   ts.LastAnnouncePeerCount,
+					NumSeeds:   ts.SeederCount,
+					NumLeeches: ts.LeecherCount,
+					Message:    ts.LastAnnounceResult,
+				})
+			}
+			task.Trackers = trackers
 		}
 		if req.IncludeFiles && len(rt.Files) > 0 {
 			files := make([]vfsplugin.DownloaderFile, 0, len(rt.Files))
@@ -520,6 +668,373 @@ func (t *trInstance) ResumeTask(ctx context.Context, req vfsplugin.DownloaderHas
 		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "info_hash 不能为空")
 	}
 	return t.callRPC(ctx, "torrent-start", map[string]any{"ids": []string{hash}}, nil)
+}
+
+func normalizeTRHashes(hashes []string) []string {
+	out := make([]string, 0, len(hashes))
+	seen := make(map[string]struct{}, len(hashes))
+	for _, h := range hashes {
+		n := strings.ToLower(strings.TrimSpace(h))
+		if n == "" {
+			continue
+		}
+		if _, dup := seen[n]; dup {
+			continue
+		}
+		seen[n] = struct{}{}
+		out = append(out, n)
+	}
+	return out
+}
+
+func (t *trInstance) ResumeTasks(ctx context.Context, req vfsplugin.DownloaderHashesRequest) error {
+	ids := normalizeTRHashes(req.Hashes)
+	if len(ids) == 0 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "hashes 不能为空")
+	}
+	return t.callRPC(ctx, "torrent-start", map[string]any{"ids": ids}, nil)
+}
+
+func (t *trInstance) PauseTasks(ctx context.Context, req vfsplugin.DownloaderHashesRequest) error {
+	ids := normalizeTRHashes(req.Hashes)
+	if len(ids) == 0 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "hashes 不能为空")
+	}
+	return t.callRPC(ctx, "torrent-stop", map[string]any{"ids": ids}, nil)
+}
+
+func (t *trInstance) ReannounceTasks(ctx context.Context, req vfsplugin.DownloaderHashesRequest) error {
+	ids := normalizeTRHashes(req.Hashes)
+	if len(ids) == 0 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "hashes 不能为空")
+	}
+	return t.callRPC(ctx, "torrent-reannounce", map[string]any{"ids": ids}, nil)
+}
+
+func (t *trInstance) SetCategory(_ context.Context, _ vfsplugin.DownloaderSetCategoryRequest) error {
+	return vfsplugin.NewError(vfsplugin.ErrCodeUnsupported, "Transmission 不支持分类，请改用标签管理")
+}
+
+func (t *trInstance) UpdateTags(ctx context.Context, req vfsplugin.DownloaderTagsRequest) error {
+	ids := normalizeTRHashes(req.Hashes)
+	if len(ids) == 0 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "hashes 不能为空")
+	}
+	cleanTags := make([]string, 0, len(req.Tags))
+	seen := make(map[string]struct{}, len(req.Tags))
+	for _, tg := range req.Tags {
+		s := strings.TrimSpace(tg)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		cleanTags = append(cleanTags, s)
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		mode = "add"
+	}
+	if mode == "set" {
+		return t.callRPC(ctx, "torrent-set", map[string]any{
+			"ids":    ids,
+			"labels": cleanTags,
+		}, nil)
+	}
+	if mode != "add" && mode != "remove" {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "不支持的标签更新模式: %s", req.Mode)
+	}
+	cur, err := t.ListTasks(ctx, vfsplugin.DownloaderListRequest{Hashes: ids})
+	if err != nil {
+		return err
+	}
+	for _, task := range cur.Tasks {
+		next := make([]string, 0, len(task.Tags)+len(cleanTags))
+		have := make(map[string]struct{}, len(task.Tags))
+		for _, tg := range task.Tags {
+			if mode == "remove" {
+				if _, rm := seen[tg]; rm {
+					continue
+				}
+			}
+			if _, dup := have[tg]; !dup {
+				have[tg] = struct{}{}
+				next = append(next, tg)
+			}
+		}
+		if mode == "add" {
+			for _, tg := range cleanTags {
+				if _, dup := have[tg]; !dup {
+					have[tg] = struct{}{}
+					next = append(next, tg)
+				}
+			}
+		}
+		if err := t.callRPC(ctx, "torrent-set", map[string]any{
+			"ids":    []string{task.InfoHash},
+			"labels": next,
+		}, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *trInstance) SetTaskLimits(ctx context.Context, req vfsplugin.DownloaderTaskLimitsRequest) error {
+	ids := normalizeTRHashes(req.Hashes)
+	if len(ids) == 0 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "hashes 不能为空")
+	}
+	args := map[string]any{"ids": ids}
+	if req.DownloadBPS != nil {
+		if *req.DownloadBPS > 0 {
+			kb := *req.DownloadBPS / 1000
+			if kb < 1 {
+				kb = 1
+			}
+			args["downloadLimited"] = true
+			args["downloadLimit"] = kb
+		} else {
+			args["downloadLimited"] = false
+		}
+	}
+	if req.UploadBPS != nil {
+		if *req.UploadBPS > 0 {
+			kb := *req.UploadBPS / 1000
+			if kb < 1 {
+				kb = 1
+			}
+			args["uploadLimited"] = true
+			args["uploadLimit"] = kb
+		} else {
+			args["uploadLimited"] = false
+		}
+	}
+	if len(args) <= 1 {
+		return nil
+	}
+	return t.callRPC(ctx, "torrent-set", args, nil)
+}
+
+func (t *trInstance) SetTaskOptions(ctx context.Context, req vfsplugin.DownloaderTaskOptionsRequest) error {
+	ids := normalizeTRHashes(req.Hashes)
+	if len(ids) == 0 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "hashes 不能为空")
+	}
+	applied := false
+	if req.ForceStart != nil {
+		method := "torrent-start"
+		if *req.ForceStart {
+			method = "torrent-start-now"
+		}
+		if err := t.callRPC(ctx, method, map[string]any{"ids": ids}, nil); err != nil {
+			return err
+		}
+		applied = true
+	}
+	if req.SequentialDownload != nil {
+		if err := t.callRPC(ctx, "torrent-set", map[string]any{
+			"ids":                ids,
+			"sequentialDownload": *req.SequentialDownload,
+		}, nil); err != nil {
+			return err
+		}
+		applied = true
+	}
+	if !applied {
+		return vfsplugin.NewError(vfsplugin.ErrCodeUnsupported, "Transmission 仅支持强制开始与顺序下载，不支持首尾块优先 / 超级做种 / AutoTMM")
+	}
+	return nil
+}
+
+func (t *trInstance) SetQueuePosition(ctx context.Context, req vfsplugin.DownloaderQueueRequest) error {
+	ids := normalizeTRHashes(req.Hashes)
+	if len(ids) == 0 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "hashes 不能为空")
+	}
+	var method string
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "top":
+		method = "queue-move-top"
+	case "up":
+		method = "queue-move-up"
+	case "down":
+		method = "queue-move-down"
+	case "bottom":
+		method = "queue-move-bottom"
+	default:
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "不支持的队列操作: %s", req.Action)
+	}
+	return t.callRPC(ctx, method, map[string]any{"ids": ids}, nil)
+}
+
+func (t *trInstance) SetShareLimits(ctx context.Context, req vfsplugin.DownloaderShareLimitsRequest) error {
+	ids := normalizeTRHashes(req.Hashes)
+	if len(ids) == 0 {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "hashes 不能为空")
+	}
+	args := map[string]any{"ids": ids}
+	if req.RatioLimit != nil {
+		v := *req.RatioLimit
+		switch {
+		case v <= -1.5:
+			args["seedRatioMode"] = 0
+		case v < 0:
+			args["seedRatioMode"] = 2
+		default:
+			args["seedRatioMode"] = 1
+			args["seedRatioLimit"] = v
+		}
+	}
+	if req.SeedingTimeLimitMin != nil {
+		v := *req.SeedingTimeLimitMin
+		switch {
+		case v <= -2:
+			args["seedIdleMode"] = 0
+		case v < 0:
+			args["seedIdleMode"] = 2
+		default:
+			args["seedIdleMode"] = 1
+			args["seedIdleLimit"] = v
+		}
+	}
+	if len(args) <= 1 {
+		return nil
+	}
+	return t.callRPC(ctx, "torrent-set", args, nil)
+}
+
+func (t *trInstance) ManageTrackers(ctx context.Context, req vfsplugin.DownloaderTrackersRequest) error {
+	hash := strings.ToLower(strings.TrimSpace(req.InfoHash))
+	if hash == "" {
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "info_hash 不能为空")
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	switch action {
+	case "add":
+		var clean []string
+		for _, u := range req.URLs {
+			if s := strings.TrimSpace(u); s != "" {
+				clean = append(clean, s)
+			}
+		}
+		if len(clean) == 0 {
+			return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "至少需要提供一个 Tracker URL")
+		}
+		return t.callRPC(ctx, "torrent-set", map[string]any{
+			"ids":        []string{hash},
+			"trackerAdd": clean,
+		}, nil)
+	case "remove", "edit":
+		var out struct {
+			Torrents []trTorrentJSON `json:"torrents"`
+		}
+		if err := t.callRPC(ctx, "torrent-get", map[string]any{
+			"ids":    []string{hash},
+			"fields": []string{"hashString", "trackers"},
+		}, &out); err != nil {
+			return err
+		}
+		if len(out.Torrents) == 0 {
+			return vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "任务不存在: %s", hash)
+		}
+		trackers := out.Torrents[0].Trackers
+		if action == "remove" {
+			want := make(map[string]struct{}, len(req.URLs))
+			for _, u := range req.URLs {
+				if s := strings.TrimSpace(u); s != "" {
+					want[s] = struct{}{}
+				}
+			}
+			var removeIDs []int
+			for _, tr := range trackers {
+				if _, hit := want[strings.TrimSpace(tr.Announce)]; hit {
+					removeIDs = append(removeIDs, tr.ID)
+				}
+			}
+			if len(removeIDs) == 0 {
+				return vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "未找到匹配的 Tracker")
+			}
+			return t.callRPC(ctx, "torrent-set", map[string]any{
+				"ids":           []string{hash},
+				"trackerRemove": removeIDs,
+			}, nil)
+		}
+		oldU := strings.TrimSpace(req.OldURL)
+		newU := strings.TrimSpace(req.NewURL)
+		if oldU == "" || newU == "" {
+			return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "原 Tracker URL 与新 Tracker URL 均不能为空")
+		}
+		var replacePairs []any
+		for _, tr := range trackers {
+			if strings.TrimSpace(tr.Announce) == oldU {
+				replacePairs = append(replacePairs, tr.ID, newU)
+			}
+		}
+		if len(replacePairs) == 0 {
+			return vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "未找到待修改的 Tracker")
+		}
+		return t.callRPC(ctx, "torrent-set", map[string]any{
+			"ids":            []string{hash},
+			"trackerReplace": replacePairs,
+		}, nil)
+	default:
+		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "不支持的 Tracker 操作: %s", req.Action)
+	}
+}
+
+func (t *trInstance) ReplaceTrackers(ctx context.Context, req vfsplugin.DownloaderReplaceTrackerRequest) (*vfsplugin.DownloaderReplaceTrackerResponse, error) {
+	find := strings.TrimSpace(req.Find)
+	if find == "" {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "匹配关键字不能为空")
+	}
+	if find == req.Replace {
+		return &vfsplugin.DownloaderReplaceTrackerResponse{}, nil
+	}
+	args := map[string]any{
+		"fields": []string{"hashString", "trackers"},
+	}
+	if norm := normalizeTRHashes(req.Hashes); len(norm) > 0 {
+		args["ids"] = norm
+	}
+	var out struct {
+		Torrents []trTorrentJSON `json:"torrents"`
+	}
+	if err := t.callRPC(ctx, "torrent-get", args, &out); err != nil {
+		return nil, err
+	}
+	resp := &vfsplugin.DownloaderReplaceTrackerResponse{}
+	for _, rt := range out.Torrents {
+		var replacePairs []any
+		updated := 0
+		for _, tr := range rt.Trackers {
+			u := strings.TrimSpace(tr.Announce)
+			if u == "" || !strings.Contains(u, find) {
+				continue
+			}
+			nextURL := strings.ReplaceAll(u, find, req.Replace)
+			if nextURL == u {
+				continue
+			}
+			replacePairs = append(replacePairs, tr.ID, nextURL)
+			updated++
+		}
+		if updated == 0 {
+			continue
+		}
+		if err := t.callRPC(ctx, "torrent-set", map[string]any{
+			"ids":            []string{strings.ToLower(strings.TrimSpace(rt.HashString))},
+			"trackerReplace": replacePairs,
+		}, nil); err != nil {
+			resp.SkippedTasks++
+			continue
+		}
+		resp.MatchedTasks++
+		resp.UpdatedTracks += updated
+	}
+	return resp, nil
 }
 
 func (t *trInstance) RecheckTask(ctx context.Context, req vfsplugin.DownloaderHashRequest) error {

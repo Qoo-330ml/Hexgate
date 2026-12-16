@@ -260,6 +260,82 @@ func (r *RemoteDownloaderClient) SetLimits(ctx context.Context, req vfsplugin.Do
 	})
 }
 
+func (r *RemoteDownloaderClient) PauseTasks(ctx context.Context, hashes []string) error {
+	_, err := withDownloaderClientRetry(r, ctx, true, func(c *vfsplugin.Client) (struct{}, error) {
+		return struct{}{}, c.PauseDownloaderTasks(ctx, r.cfg.ID, hashes)
+	})
+	return err
+}
+
+func (r *RemoteDownloaderClient) ResumeTasks(ctx context.Context, hashes []string) error {
+	_, err := withDownloaderClientRetry(r, ctx, true, func(c *vfsplugin.Client) (struct{}, error) {
+		return struct{}{}, c.ResumeDownloaderTasks(ctx, r.cfg.ID, hashes)
+	})
+	return err
+}
+
+func (r *RemoteDownloaderClient) ReannounceTasks(ctx context.Context, hashes []string) error {
+	_, err := withDownloaderClientRetry(r, ctx, true, func(c *vfsplugin.Client) (struct{}, error) {
+		return struct{}{}, c.ReannounceDownloaderTasks(ctx, r.cfg.ID, hashes)
+	})
+	return err
+}
+
+func (r *RemoteDownloaderClient) SetCategory(ctx context.Context, req vfsplugin.DownloaderSetCategoryRequest) error {
+	_, err := withDownloaderClientRetry(r, ctx, false, func(c *vfsplugin.Client) (struct{}, error) {
+		return struct{}{}, c.SetDownloaderCategory(ctx, r.cfg.ID, req)
+	})
+	return err
+}
+
+func (r *RemoteDownloaderClient) UpdateTags(ctx context.Context, req vfsplugin.DownloaderTagsRequest) error {
+	_, err := withDownloaderClientRetry(r, ctx, false, func(c *vfsplugin.Client) (struct{}, error) {
+		return struct{}{}, c.UpdateDownloaderTags(ctx, r.cfg.ID, req)
+	})
+	return err
+}
+
+func (r *RemoteDownloaderClient) SetTaskLimits(ctx context.Context, req vfsplugin.DownloaderTaskLimitsRequest) error {
+	_, err := withDownloaderClientRetry(r, ctx, false, func(c *vfsplugin.Client) (struct{}, error) {
+		return struct{}{}, c.SetDownloaderTaskLimits(ctx, r.cfg.ID, req)
+	})
+	return err
+}
+
+func (r *RemoteDownloaderClient) SetTaskOptions(ctx context.Context, req vfsplugin.DownloaderTaskOptionsRequest) error {
+	_, err := withDownloaderClientRetry(r, ctx, false, func(c *vfsplugin.Client) (struct{}, error) {
+		return struct{}{}, c.SetDownloaderTaskOptions(ctx, r.cfg.ID, req)
+	})
+	return err
+}
+
+func (r *RemoteDownloaderClient) SetQueuePosition(ctx context.Context, req vfsplugin.DownloaderQueueRequest) error {
+	_, err := withDownloaderClientRetry(r, ctx, false, func(c *vfsplugin.Client) (struct{}, error) {
+		return struct{}{}, c.SetDownloaderQueuePosition(ctx, r.cfg.ID, req)
+	})
+	return err
+}
+
+func (r *RemoteDownloaderClient) SetShareLimits(ctx context.Context, req vfsplugin.DownloaderShareLimitsRequest) error {
+	_, err := withDownloaderClientRetry(r, ctx, false, func(c *vfsplugin.Client) (struct{}, error) {
+		return struct{}{}, c.SetDownloaderShareLimits(ctx, r.cfg.ID, req)
+	})
+	return err
+}
+
+func (r *RemoteDownloaderClient) ManageTrackers(ctx context.Context, req vfsplugin.DownloaderTrackersRequest) error {
+	_, err := withDownloaderClientRetry(r, ctx, false, func(c *vfsplugin.Client) (struct{}, error) {
+		return struct{}{}, c.ManageDownloaderTrackers(ctx, r.cfg.ID, req)
+	})
+	return err
+}
+
+func (r *RemoteDownloaderClient) ReplaceTrackers(ctx context.Context, req vfsplugin.DownloaderReplaceTrackerRequest) (*vfsplugin.DownloaderReplaceTrackerResponse, error) {
+	return withDownloaderClientRetry(r, ctx, false, func(c *vfsplugin.Client) (*vfsplugin.DownloaderReplaceTrackerResponse, error) {
+		return c.ReplaceDownloaderTrackers(ctx, r.cfg.ID, req)
+	})
+}
+
 // AcquireDownloaderClient returns a shared, host-managed RemoteDownloaderClient for the given instance.
 func (m *Manager) AcquireDownloaderClient(cfg vfsplugin.InstanceConfig, policy HostPolicy) (*RemoteDownloaderClient, error) {
 	if m == nil {
