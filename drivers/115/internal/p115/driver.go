@@ -2870,13 +2870,12 @@ func (d *Driver115) GetAllFilesWithChannel(ctx context.Context, dirID string) (<
 	return ch, nil
 }
 
-func (d *Driver115) OfflineDownloadURLs(ctx context.Context, urls []string, dirID string) error {
+func (d *Driver115) OfflineDownloadURLs(ctx context.Context, urls []string, dirID string) ([]string, error) {
 	client, err := d.getSDKClient(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_, err = client.AddOfflineTaskURIs(urls, dirID)
-	return err
+	return client.AddOfflineTaskURIs(urls, dirID)
 }
 
 func (d *Driver115) ListOfflineTasks(ctx context.Context, page int64) (*sdkdriver.OfflineTaskResp, error) {

@@ -260,6 +260,7 @@ type sourceDispatchMediaHint struct {
 
 type sourceDispatchItemPayload struct {
 	SourceInstanceID string `json:"source_instance_id,omitempty"`
+	PluginType       string `json:"plugin_type,omitempty"`
 	ExternalID       string `json:"external_id,omitempty"`
 	SourceKind       string `json:"source_kind,omitempty"`
 	Provider         string `json:"provider,omitempty"`
@@ -728,13 +729,51 @@ func dispatchShareTransfer(c *gin.Context, deps *sourceSearchDeps, req sourceDis
 	})
 }
 
-func dispatchCloudOffline(c *gin.Context, deps *sourceSearchDeps, req sourceDispatchRequest) {
-	rawURL := strings.TrimSpace(req.Item.DownloadURL)
-	if rawURL == "" {
-		rawURL = strings.TrimSpace(req.Item.ED2K)
+func isPublicTorrentCloudOfflineItem(pluginType, provider string) bool {
+	if strings.EqualFold(strings.TrimSpace(pluginType), "pt") {
+		return false
 	}
+	if strings.EqualFold(strings.TrimSpace(pluginType), "anime") {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "mikan", "nyaa", "dmhy", "acgrip", "anime":
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveCloudOfflineDispatchURL(item sourceDispatchItemPayload) string {
+	rawURL := strings.TrimSpace(item.DownloadURL)
+	lowerURL := strings.ToLower(rawURL)
+	if strings.HasPrefix(lowerURL, "magnet:?") || strings.HasPrefix(lowerURL, "ed2k://") {
+		return rawURL
+	}
+	if ed2k := strings.TrimSpace(item.ED2K); ed2k != "" {
+		return ed2k
+	}
+	if strings.EqualFold(strings.TrimSpace(item.SourceKind), "torrent") {
+		if isPublicTorrentCloudOfflineItem(item.PluginType, item.Provider) {
+			if h := vfsplugin.NormalizeInfoHash(item.InfoHash); h != "" {
+				return "magnet:?xt=urn:btih:" + h
+			}
+		}
+		return ""
+	}
+	if rawURL != "" {
+		return rawURL
+	}
+	if h := vfsplugin.NormalizeInfoHash(item.InfoHash); h != "" && !strings.EqualFold(strings.TrimSpace(item.PluginType), "pt") {
+		return "magnet:?xt=urn:btih:" + h
+	}
+	return ""
+}
+
+func dispatchCloudOffline(c *gin.Context, deps *sourceSearchDeps, req sourceDispatchRequest) {
+	rawURL := resolveCloudOfflineDispatchURL(req.Item)
 	if rawURL == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "缺少磁力或 ED2K 链接"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "缺少可用的磁力、ED2K 或公开 BT InfoHash"})
 		return
 	}
 	storageID := resolveEffectiveOfflineStorageID(deps, req.StorageID)
@@ -1231,6 +1270,11 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 		}
 	case "torrent":
 		actions = append(actions, "downloader_submit")
+		// Public BT sources (e.g. anime/Mikan/Nyaa) with a known InfoHash can also be
+		// delivered via cloud offline (magnet synthesis); private PT remains downloader-only.
+		if isPublicTorrentCloudOfflineItem(pluginType, provider) && vfsplugin.NormalizeInfoHash(raw.InfoHash) != "" {
+			actions = append(actions, "cloud_offline")
+		}
 		// Redact PT download URLs (which may contain passkey/downhash) behind a short-lived token.
 		if strings.EqualFold(pluginType, "pt") {
 			payloadToken = mintSourcePayloadToken(sourceID, raw.ExternalID, dlURLForClient)

@@ -1021,10 +1021,15 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 		if dirID == "" {
 			dirID = "0"
 		}
-		if err := i.driver.OfflineDownloadURLs(ctx, urls, dirID); err != nil {
+		hashes, err := i.driver.OfflineDownloadURLs(ctx, urls, dirID)
+		if err != nil {
 			return nil, map115Error("offline download add", err)
 		}
-		return &vfsplugin.ActionResponse{OK: true, Message: fmt.Sprintf("已提交 %d 个离线下载任务", len(urls))}, nil
+		return &vfsplugin.ActionResponse{
+			OK:      true,
+			Message: fmt.Sprintf("已提交 %d 个离线下载任务", len(urls)),
+			Data:    map[string]any{"hashes": hashes},
+		}, nil
 
 	case "offline_list":
 		page := paramInt64(params, "page")

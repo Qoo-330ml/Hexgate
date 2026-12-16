@@ -650,17 +650,71 @@ func (b *serverDeliveryBackend) SubmitCloudOffline(ctx context.Context, req subs
 		}
 		dirID = entry.ID
 	}
-	_, err = drv.ExecuteAction(ctx, "offline_add", map[string]any{
+	resp, err := drv.ExecuteAction(ctx, "offline_add", map[string]any{
 		"urls":   []string{req.URL},
 		"dir_id": dirID,
 	})
 	if err != nil {
 		return "", err
 	}
+	if h := firstReturnedOfflineHash(resp); h != "" {
+		return h, nil
+	}
+	if h := vfsplugin.ExtractMagnetInfoHash(req.URL); h != "" {
+		return h, nil
+	}
 	return fmt.Sprintf("offline-%d", time.Now().UnixNano()), nil
 }
 
-func (b *serverDeliveryBackend) CheckCloudOffline(ctx context.Context, storageID, _, rawURL string) (subscription.CloudOfflineStatus, error) {
+func firstReturnedOfflineHash(resp *vfsplugin.ActionResponse) string {
+	if resp == nil || resp.Data == nil {
+		return ""
+	}
+	raw, ok := resp.Data["hashes"]
+	if !ok || raw == nil {
+		return ""
+	}
+	switch v := raw.(type) {
+	case []string:
+		for _, item := range v {
+			if h := vfsplugin.NormalizeInfoHash(item); h != "" {
+				return h
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				if h := vfsplugin.NormalizeInfoHash(s); h != "" {
+					return h
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func offlineTaskMatches(taskID, rawURL, taskInfoHash, taskURL string) bool {
+	targetHash := vfsplugin.NormalizeInfoHash(taskID)
+	if targetHash == "" {
+		targetHash = vfsplugin.ExtractMagnetInfoHash(rawURL)
+	}
+	if targetHash != "" {
+		gotHash := vfsplugin.NormalizeInfoHash(taskInfoHash)
+		if gotHash == "" {
+			gotHash = vfsplugin.ExtractMagnetInfoHash(taskURL)
+		}
+		if gotHash != "" {
+			return gotHash == targetHash
+		}
+	}
+	needle := strings.ToLower(strings.TrimSpace(rawURL))
+	if needle == "" {
+		return false
+	}
+	return strings.ToLower(strings.TrimSpace(taskURL)) == needle
+}
+
+func (b *serverDeliveryBackend) CheckCloudOffline(ctx context.Context, storageID, taskID, rawURL string) (subscription.CloudOfflineStatus, error) {
 	drv, _, err := b.resolveStorageDriver(storageID)
 	if err != nil {
 		return subscription.CloudOfflineStatus{}, err
@@ -677,17 +731,17 @@ func (b *serverDeliveryBackend) CheckCloudOffline(ctx context.Context, storageID
 		return subscription.CloudOfflineStatus{}, fmt.Errorf("序列化云端离线任务列表失败: %w", err)
 	}
 	var tasks []struct {
-		URL     string  `json:"url"`
-		Status  int     `json:"status"`
-		Percent float64 `json:"percentDone"`
-		Name    string  `json:"name"`
+		InfoHash string  `json:"info_hash"`
+		URL      string  `json:"url"`
+		Status   int     `json:"status"`
+		Percent  float64 `json:"percentDone"`
+		Name     string  `json:"name"`
 	}
 	if err := json.Unmarshal(rawTasks, &tasks); err != nil {
 		return subscription.CloudOfflineStatus{}, fmt.Errorf("解析云端离线任务列表失败: %w", err)
 	}
-	needle := strings.ToLower(strings.TrimSpace(rawURL))
 	for _, t := range tasks {
-		if needle != "" && strings.ToLower(strings.TrimSpace(t.URL)) != needle {
+		if !offlineTaskMatches(taskID, rawURL, t.InfoHash, t.URL) {
 			continue
 		}
 		switch t.Status {

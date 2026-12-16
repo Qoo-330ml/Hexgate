@@ -41,10 +41,12 @@ const (
 	AndroidApiDownloadGetUrl = "https://proapi.115.com/android/2.0/ufile/download"
 
 	// offline download
-	ApiAddOfflineUrl   = "https://lixian.115.com/lixianssp/?ac=add_task_urls"
-	ApiDelOfflineUrl   = "https://lixian.115.com/lixian/?ct=lixian&ac=task_del"
-	ApiListOfflineUrl  = "https://lixian.115.com/lixian/?ct=lixian&ac=task_lists"
-	ApiClearOfflineUrl = "https://lixian.115.com/lixian/?ct=lixian&ac=task_clear"
+	ApiOfflineSpaceUrl     = "https://115.com/?ct=offline&ac=space"
+	ApiAddOfflineSingleUrl = "https://115.com/web/lixian/?ct=lixian&ac=add_task_url"
+	ApiAddOfflineUrl       = "https://115.com/web/lixian/?ct=lixian&ac=add_task_urls"
+	ApiDelOfflineUrl       = "https://lixian.115.com/lixian/?ct=lixian&ac=task_del"
+	ApiListOfflineUrl      = "https://lixian.115.com/lixian/?ct=lixian&ac=task_lists"
+	ApiClearOfflineUrl     = "https://lixian.115.com/lixian/?ct=lixian&ac=task_clear"
 
 	// upload
 	ApiUploadInfo        = "https://proapi.115.com/app/uploadinfo"

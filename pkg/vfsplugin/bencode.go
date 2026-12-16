@@ -126,6 +126,22 @@ func ParseTorrentMeta(raw []byte) (*TorrentMeta, error) {
 	return meta, nil
 }
 
+// NormalizeInfoHash normalizes a BitTorrent v1 info_hash (40-char hex or 32-char base32)
+// into a canonical lowercase 40-char hex string. Returns "" if invalid.
+func NormalizeInfoHash(raw string) string {
+	hashPart := strings.TrimSpace(raw)
+	if len(hashPart) == 40 && isHexString(hashPart) {
+		return strings.ToLower(hashPart)
+	}
+	if len(hashPart) == 32 {
+		decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(hashPart))
+		if err == nil && len(decoded) == 20 {
+			return strings.ToLower(hex.EncodeToString(decoded))
+		}
+	}
+	return ""
+}
+
 // ExtractMagnetInfoHash extracts the lowercase 40-char hex info_hash from a magnet URI.
 func ExtractMagnetInfoHash(rawMagnet string) string {
 	trimmed := strings.TrimSpace(rawMagnet)
@@ -141,15 +157,8 @@ func ExtractMagnetInfoHash(rawMagnet string) string {
 		if !strings.HasPrefix(lower, "urn:btih:") {
 			continue
 		}
-		hashPart := strings.TrimSpace(strings.TrimPrefix(lower, "urn:btih:"))
-		if len(hashPart) == 40 && isHexString(hashPart) {
-			return hashPart
-		}
-		if len(hashPart) == 32 {
-			decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(hashPart))
-			if err == nil && len(decoded) == 20 {
-				return strings.ToLower(hex.EncodeToString(decoded))
-			}
+		if normalized := NormalizeInfoHash(strings.TrimPrefix(lower, "urn:btih:")); normalized != "" {
+			return normalized
 		}
 	}
 	return ""

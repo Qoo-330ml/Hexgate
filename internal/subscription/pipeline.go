@@ -2053,10 +2053,7 @@ func (s *Service) executeCloudDelivery(
 		return len(claimedIDs), nil
 
 	case "cloud_offline":
-		rawURL := sc.cand.DownloadURL
-		if rawURL == "" {
-			rawURL = sc.cand.ED2K
-		}
+		rawURL := cloudOfflineURLForCandidate(sc.cand)
 		if rawURL == "" {
 			return 0, fmt.Errorf("离线候选缺少链接")
 		}
@@ -2631,7 +2628,7 @@ func resolveDeliveryMethodForCandidate(
 			}
 			return "cloud_share", rank
 		case "cloud_offline":
-			if cand.SourceKind != "magnet" && strings.TrimSpace(cand.ED2K) == "" {
+			if cloudOfflineURLForCandidate(cand) == "" {
 				continue
 			}
 			if delivery != nil && storageID != "" && !delivery.SupportsOfflineDownload(storageID) {
@@ -2652,6 +2649,40 @@ func resolveDeliveryMethodForCandidate(
 		}
 	}
 	return "", 999
+}
+
+func isPublicTorrentCloudOfflineProvider(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "mikan", "nyaa", "dmhy", "acgrip", "anime":
+		return true
+	default:
+		return false
+	}
+}
+
+func cloudOfflineURLForCandidate(cand database.ResourceCandidate) string {
+	switch strings.ToLower(strings.TrimSpace(cand.SourceKind)) {
+	case "magnet":
+		if u := strings.TrimSpace(cand.DownloadURL); u != "" {
+			return u
+		}
+		if h := vfsplugin.NormalizeInfoHash(cand.InfoHash); h != "" {
+			return "magnet:?xt=urn:btih:" + h
+		}
+	case "torrent":
+		// Public BT anime indexers (Mikan/Nyaa/etc.) provide public InfoHashes that can
+		// be submitted to cloud offline downloaders as magnet links without needing a local
+		// BT client. Private PT trackers are intentionally excluded to honor private rules.
+		if isPublicTorrentCloudOfflineProvider(cand.Provider) {
+			if h := vfsplugin.NormalizeInfoHash(cand.InfoHash); h != "" {
+				return "magnet:?xt=urn:btih:" + h
+			}
+		}
+	}
+	if ed2k := strings.TrimSpace(cand.ED2K); ed2k != "" {
+		return ed2k
+	}
+	return ""
 }
 
 func parseAirYear(airDate string) int {

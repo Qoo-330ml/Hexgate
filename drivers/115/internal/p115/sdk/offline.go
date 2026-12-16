@@ -1,12 +1,18 @@
 package sdk
 
 import (
-	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
+	"time"
+)
 
-	crypto "github.com/Qoo-330ml/Hexgate/drivers/115/internal/p115/crypto/m115"
+var (
+	offlineSpaceEndpoint     = ApiOfflineSpaceUrl
+	offlineAddSingleEndpoint = ApiAddOfflineSingleUrl
+	offlineAddBatchEndpoint  = ApiAddOfflineUrl
 )
 
 // OfflineTask describe an offline downloading task.
@@ -79,20 +85,40 @@ func (c *Pan115Client) ListOfflineTask(page int64) (OfflineTaskResp, error) {
 	return result, nil
 }
 
-// AddOfflineTaskURIs adds offline tasks by download URIs.
-// supports http, ed2k, magent
+// GetOfflineSpace retrieves the offline download quota info together with the
+// ephemeral sign & timestamp required by 115's web/lixian endpoints.
+func (c *Pan115Client) GetOfflineSpace() (OfflineSpaceResp, error) {
+	result := OfflineSpaceResp{}
+	req := c.NewRequest().
+		SetQueryParam("_", strconv.FormatInt(time.Now().UnixMilli(), 10)).
+		SetHeader("Referer", "https://115.com/").
+		SetResult(&result).
+		ForceContentType("application/json;charset=UTF-8")
+
+	resp, err := req.Get(offlineSpaceEndpoint)
+	if err := CheckErr(err, &result, resp); err != nil {
+		return OfflineSpaceResp{}, err
+	}
+	if strings.TrimSpace(result.Sign) == "" || strings.TrimSpace(string(result.Time)) == "" {
+		return OfflineSpaceResp{}, errors.New("115 offline space response missing sign or time")
+	}
+	return result, nil
+}
+
+// AddOfflineTaskURIs adds offline tasks by download URIs (magnet, ed2k, http/ftp)
+// using 115's web/lixian endpoints authenticated with sign & time from GetOfflineSpace.
 func (c *Pan115Client) AddOfflineTaskURIs(uris []string, saveDirID string, opts ...OfflineOption) (hashes []string, err error) {
 	if isCalledByAlistV3() {
 		return nil, ErrorNotSupportAlist
 	}
 	opt := DefaultOfflineOptions()
-
 	for _, o := range opts {
 		o(&opt)
 	}
+
 	count := len(uris)
 	if count == 0 {
-		return
+		return nil, nil
 	}
 
 	if c.UserID <= 0 {
@@ -103,51 +129,77 @@ func (c *Pan115Client) AddOfflineTaskURIs(uris []string, saveDirID string, opts 
 		c.UserID = userInfo.UserID
 	}
 
-	key := crypto.GenerateKey()
-
-	result := DownloadResp{}
-
-	params := map[string]string{
-		"ac":         "add_task_urls",
-		"wp_path_id": saveDirID,
-		"app_ver":    opt.appVer,
-		"uid":        strconv.FormatInt(c.UserID, 10),
-	}
-	for i, uri := range uris {
-		key := fmt.Sprintf("url[%d]", i)
-		params[key] = uri
-	}
-	paramsBytes, err := json.Marshal(params)
+	space, err := c.GetOfflineSpace()
 	if err != nil {
 		return nil, err
 	}
 
-	data := crypto.Encode(paramsBytes, key)
+	wpPathID := strings.TrimSpace(saveDirID)
+	if wpPathID == "" {
+		wpPathID = "0"
+	}
+
+	uidStr := strconv.FormatInt(c.UserID, 10)
+	if count == 1 {
+		form := url.Values{
+			"url":        {uris[0]},
+			"savepath":   {""},
+			"wp_path_id": {wpPathID},
+			"uid":        {uidStr},
+			"sign":       {space.Sign},
+			"time":       {string(space.Time)},
+		}
+		result := OfflineAddSingleResponse{}
+		req := c.NewRequest().
+			SetHeader("Referer", "https://115.com/").
+			SetFormDataFromValues(form).
+			SetResult(&result).
+			ForceContentType("application/json;charset=UTF-8")
+
+		resp, err := req.Post(offlineAddSingleEndpoint)
+		if err := CheckErr(err, &result, resp); err != nil {
+			return nil, err
+		}
+		return []string{strings.TrimSpace(result.InfoHash)}, nil
+	}
+
+	form := url.Values{
+		"savepath":   {""},
+		"wp_path_id": {wpPathID},
+		"uid":        {uidStr},
+		"sign":       {space.Sign},
+		"time":       {string(space.Time)},
+	}
+	for i, uri := range uris {
+		form.Set(fmt.Sprintf("url[%d]", i), uri)
+	}
+
+	result := OfflineAddUrlResponse{}
 	req := c.NewRequest().
-		SetQueryParam("t", Now().String()).
-		SetFormData(map[string]string{"data": data}).
-		ForceContentType("application/json").
-		SetResult(&result)
+		SetHeader("Referer", "https://115.com/").
+		SetFormDataFromValues(form).
+		SetResult(&result).
+		ForceContentType("application/json;charset=UTF-8")
 
-	resp, err := req.Post(ApiAddOfflineUrl)
-
+	resp, err := req.Post(offlineAddBatchEndpoint)
 	if err := CheckErr(err, &result, resp); err != nil {
 		return nil, err
 	}
 
-	bytes, err := crypto.Decode(string(result.EncodedData), key)
-	if err != nil {
-		return nil, err
+	hashes = make([]string, len(result.Result))
+	var firstItemErr error
+	for i, task := range result.Result {
+		hashes[i] = strings.TrimSpace(task.InfoHash)
+		if !task.State && firstItemErr == nil {
+			body := ""
+			if resp != nil {
+				body = string(resp.Body())
+			}
+			firstItemErr = task.Err(body)
+		}
 	}
-
-	taskInfos := OfflineAddUrlResponse{}
-	if err := json.Unmarshal(bytes, &taskInfos); err != nil {
-		return nil, err
-	}
-
-	hashes = make([]string, count)
-	for i, task := range taskInfos.Result {
-		hashes[i] = task.InfoHash
+	if firstItemErr != nil {
+		return hashes, firstItemErr
 	}
 	return hashes, nil
 }
@@ -192,11 +244,25 @@ func (c *Pan115Client) ClearOfflineTasks(clearFlag int64) error {
 	return CheckErr(err, &result, resp)
 }
 
+type OfflineSpaceResp struct {
+	BasicResp
+	Sign string    `json:"sign"`
+	Time IntString `json:"time"`
+}
+
+type OfflineAddSingleResponse struct {
+	BasicResp
+	InfoHash string `json:"info_hash"`
+	Name     string `json:"name"`
+	Url      string `json:"url"`
+}
+
 type OfflineAddUrlResponse struct {
 	BasicResp
 	Result []OfflineTaskResponse `json:"result"`
 }
 type OfflineTaskResponse struct {
+	BasicResp
 	InfoHash string `json:"info_hash"`
 	Url      string `json:"url"`
 }
