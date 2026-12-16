@@ -1,0 +1,17 @@
+services:
+  hexpool:
+    image: ghcr.io/qoo-330ml/hexpool:latest
+    container_name: hexpool
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+      - HEXPOOL_ADDR=:8484
+      - HEXPOOL_DB=/data/hexpool.db
+      - HEXPOOL_NODE_CHECK_INTERVAL=30m
+      - HEXPOOL_ADMIN_USER=${HEXPOOL_ADMIN_USER:-admin}
+      - HEXPOOL_ADMIN_PASS=${HEXPOOL_ADMIN_PASS:-}
+      - HEXPOOL_ADMIN_TOKEN=${HEXPOOL_ADMIN_TOKEN:-}
+    ports:
+      - "8484:8484"
+    volumes:
+      - ./data:/data

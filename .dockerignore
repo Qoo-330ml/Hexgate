@@ -1,0 +1,10 @@
+.git
+.github
+data
+.env
+hexpool
+*.db
+*.db-wal
+*.db-shm
+README.md
+docker-compose.yml

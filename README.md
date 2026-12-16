@@ -1,0 +1,42 @@
+# HexPool — Hexgate 私密互助网关
+
+HexPool 是 [Hexgate](https://github.com/Qoo-330ml/Hexgate) 的轻量级独立私密互助网关服务（零 Cookie、零 PickCode、不触碰 115 CDN 链接），负责节点审批、一次性邀请码、共享资源索引、WebSocket 反向隧道与 Range SHA1 算签挑战中转。
+
+> 本分支 (`hexpool`) 仅包含 HexPool 私密网关独立代码与构建配置，与 Hexgate 主程序 (`main` 分支) 完全解耦。
+
+## 特性
+
+- **审批制与一次性邀请码**：支持节点申请审批或邀请码注册，凭证单次领取。
+- **零敏感信息中转**：仅索引共享安全元数据与 SHA1，绝不存储或传输 115 Cookie、PickCode 或真实 IP。
+- **节点在线监测与最近在线**：内置每 30 分钟主动 WS `ping/pong` 探活（可通过 `--node-check-interval` / `HEXPOOL_NODE_CHECK_INTERVAL` 调整），自动清理失联连接并在 `/admin` 控制台展示各节点「最近在线」时间与手动「立即检测在线」。
+- **内置管理控制台**：根路径 `/` 返回 404 隐藏入口，管理员通过 `/admin` 登录管理节点、邀请码、共享索引与算签审计。
+
+## 快速开始
+
+### Docker Compose
+
+```bash
+mkdir -p data
+docker compose up -d
+```
+
+镜像：`ghcr.io/qoo-330ml/hexpool:latest`
+
+### 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `HEXPOOL_ADDR` | `:8484` | HTTP/WebSocket 监听地址 |
+| `HEXPOOL_DB` | `/data/hexpool.db` | SQLite 数据库路径（纯 Go 驱动，无需 CGO） |
+| `HEXPOOL_ADMIN_USER` | `admin` | 管理控制台初始用户名 |
+| `HEXPOOL_ADMIN_PASS` | 自动生成 | 管理控制台初始密码（首次启动留空则随机生成并打印日志） |
+| `HEXPOOL_RESET_ADMIN_PASS` | `false` | 设为 `true` 时使用 `HEXPOOL_ADMIN_PASS` 重置管理员密码 |
+| `HEXPOOL_ADMIN_TOKEN` | 自动生成 | 可选 API 管理 Token（`X-Admin-Token` / `Bearer`） |
+| `HEXPOOL_NODE_CHECK_INTERVAL` | `30m` | 定时主动检测在线节点的周期（如 `30m`、`10m`） |
+
+### 本地构建与测试
+
+```bash
+GOWORK=off go test -race -count=1 ./...
+GOWORK=off CGO_ENABLED=0 go build -ldflags="-s -w" -o hexpool ./cmd/hexpool
+```
