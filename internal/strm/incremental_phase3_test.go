@@ -9,10 +9,10 @@ import (
 )
 
 type fakeLifePersistence struct {
-	seen     map[string]bool
-	cursors  map[string]string
-	gens     map[string]int64
-	deltas   int64
+	seen    map[string]bool
+	cursors map[string]string
+	gens    map[string]int64
+	deltas  int64
 }
 
 func newFakeLifePersistence() *fakeLifePersistence {

@@ -100,27 +100,27 @@ const (
 )
 
 type Redir302 struct {
-	ConfigFile           string   `json:"config_file,omitempty"`
-	CacheTTL             int      `json:"cache_ttl,omitempty"`
-	StickyTTL            int      `json:"sticky_ttl,omitempty"`
-	CoPlayCopy           bool     `json:"coplay_copy,omitempty"`
-	CoPlayCopyDir        string   `json:"coplay_copy_dir,omitempty"`
-	CoPlaySessionTTL     int      `json:"coplay_session_ttl,omitempty"`
-	TransferMode         string   `json:"transfer_mode,omitempty"`
-	InstantTransferDir   string   `json:"instant_transfer_dir,omitempty"`
-	AllowedReferer       []string `json:"allowed_referer,omitempty"`
-	NoRedirectPolicy     bool     `json:"no_redirect_policy,omitempty"`
+	ConfigFile                 string   `json:"config_file,omitempty"`
+	CacheTTL                   int      `json:"cache_ttl,omitempty"`
+	StickyTTL                  int      `json:"sticky_ttl,omitempty"`
+	CoPlayCopy                 bool     `json:"coplay_copy,omitempty"`
+	CoPlayCopyDir              string   `json:"coplay_copy_dir,omitempty"`
+	CoPlaySessionTTL           int      `json:"coplay_session_ttl,omitempty"`
+	TransferMode               string   `json:"transfer_mode,omitempty"`
+	InstantTransferDir         string   `json:"instant_transfer_dir,omitempty"`
+	AllowedReferer             []string `json:"allowed_referer,omitempty"`
+	NoRedirectPolicy           bool     `json:"no_redirect_policy,omitempty"`
 	PlaybackPreheat            bool     `json:"playback_preheat,omitempty"`
 	DetailPreheat              bool     `json:"detail_preheat,omitempty"`
 	DetailPreheatDelayMs       int      `json:"detail_preheat_delay_ms,omitempty"`
 	MediaSegmentsEnabled       *bool    `json:"media_segments_enabled,omitempty"`
 	MediaSegmentsMergeChapters bool     `json:"media_segments_merge_chapters,omitempty"`
 	EmbyURL                    string   `json:"emby_url,omitempty"`
-	EmbyAPIKey           string   `json:"emby_api_key,omitempty"`
-	LockEmbyConfig       bool     `json:"lock_emby_config,omitempty"`
-	EmbyUserID           string   `json:"emby_user_id,omitempty"`
-	StandardSTRMHost     string   `json:"standard_strm_host,omitempty"`
-	LockStandardSTRMHost bool     `json:"lock_standard_strm_host,omitempty"`
+	EmbyAPIKey                 string   `json:"emby_api_key,omitempty"`
+	LockEmbyConfig             bool     `json:"lock_emby_config,omitempty"`
+	EmbyUserID                 string   `json:"emby_user_id,omitempty"`
+	StandardSTRMHost           string   `json:"standard_strm_host,omitempty"`
+	LockStandardSTRMHost       bool     `json:"lock_standard_strm_host,omitempty"`
 
 	logger           *zap.Logger
 	stateMu          sync.RWMutex
@@ -168,11 +168,11 @@ type Redir302 struct {
 	// embySourceCache 是「Emby item → 媒体源」的短时缓存。
 	embySourceCache sync.Map
 	// userExpiryCache 缓存「Emby 用户是否过期」。
-	userExpiryCache    sync.Map
-	embyItemUserCache  sync.Map
-	sourceUserCache    sync.Map
-	playbackLogCache   sync.Map
-	embyTokenAuthCache sync.Map
+	userExpiryCache        sync.Map
+	embyItemUserCache      sync.Map
+	sourceUserCache        sync.Map
+	playbackLogCache       sync.Map
+	embyTokenAuthCache     sync.Map
 	strmSignKeyOnce        sync.Once
 	strmSignSecret         []byte
 	progressSemOnce        sync.Once

@@ -253,16 +253,16 @@ type UploadRecord struct {
 	DriverName        string    `gorm:"size:128" json:"driver_name"`
 	BindingGeneration int64     `gorm:"index:idx_upload_records_gen;default:0" json:"binding_generation"`
 	FileName          string    `gorm:"size:512" json:"file_name"`
-	FilePath   string    `gorm:"size:1024" json:"file_path"`
-	RemotePath string    `gorm:"size:1024" json:"remote_path"`
-	FileSize   int64     `json:"file_size"`
-	Sha1       string    `gorm:"size:64" json:"sha1"`
-	ED2K       string    `gorm:"column:ed2k;size:1024" json:"ed2k"`
-	Status     string    `gorm:"index:idx_upload_records_status;size:32" json:"status"`
-	UploadType string    `gorm:"size:32" json:"upload_type"`
-	Message    string    `gorm:"size:512" json:"message"`
-	CreatedAt  time.Time `gorm:"autoCreateTime" json:"created_at"`
-	UpdatedAt  time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+	FilePath          string    `gorm:"size:1024" json:"file_path"`
+	RemotePath        string    `gorm:"size:1024" json:"remote_path"`
+	FileSize          int64     `json:"file_size"`
+	Sha1              string    `gorm:"size:64" json:"sha1"`
+	ED2K              string    `gorm:"column:ed2k;size:1024" json:"ed2k"`
+	Status            string    `gorm:"index:idx_upload_records_status;size:32" json:"status"`
+	UploadType        string    `gorm:"size:32" json:"upload_type"`
+	Message           string    `gorm:"size:512" json:"message"`
+	CreatedAt         time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt         time.Time `gorm:"autoUpdateTime" json:"updated_at"`
 }
 
 func (UploadRecord) TableName() string { return "upload_records" }
@@ -342,13 +342,13 @@ type StrmTaskRecord struct {
 	TaskName          string     `gorm:"index:idx_strm_task_records_task;size:128" json:"task_name"`
 	BindingGeneration int64      `gorm:"index:idx_strm_task_records_gen;default:0" json:"binding_generation"`
 	Status            string     `gorm:"index:idx_strm_task_records_status;size:32" json:"status"`
-	TotalFiles     int        `json:"total_files"`
-	ProcessedFiles int        `json:"processed_files"`
-	ErrorMessage   string     `gorm:"size:1024" json:"error_message"`
-	StartedAt      *time.Time `json:"started_at"`
-	CompletedAt    *time.Time `json:"completed_at"`
-	CreatedAt      time.Time  `gorm:"autoCreateTime" json:"created_at"`
-	UpdatedAt      time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+	TotalFiles        int        `json:"total_files"`
+	ProcessedFiles    int        `json:"processed_files"`
+	ErrorMessage      string     `gorm:"size:1024" json:"error_message"`
+	StartedAt         *time.Time `json:"started_at"`
+	CompletedAt       *time.Time `json:"completed_at"`
+	CreatedAt         time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt         time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
 }
 
 func (StrmTaskRecord) TableName() string { return "strm_task_records" }

@@ -18,6 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /build
 COPY go.mod go.sum ./
 COPY pkg/vfsplugin/ ./pkg/vfsplugin/
+COPY pkg/ptadapter/ ./pkg/ptadapter/
 RUN GOWORK=off go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/

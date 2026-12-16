@@ -102,8 +102,10 @@ func (d *stubSearchDownloaderCatalog) SetFileSelection(_ context.Context, _ stri
 	return nil, nil
 }
 
-func (d *stubSearchDownloaderCatalog) Resume(_ context.Context, _, _ string) error      { return nil }
-func (d *stubSearchDownloaderCatalog) SetLocation(_ context.Context, _, _, _ string) error { return nil }
+func (d *stubSearchDownloaderCatalog) Resume(_ context.Context, _, _ string) error { return nil }
+func (d *stubSearchDownloaderCatalog) SetLocation(_ context.Context, _, _, _ string) error {
+	return nil
+}
 func (d *stubSearchDownloaderCatalog) DeleteTasks(_ context.Context, _ string, _ vfsplugin.DownloaderDeleteRequest) (*vfsplugin.DownloaderDeleteResponse, error) {
 	return nil, nil
 }

@@ -93,13 +93,13 @@ type AdapterItem struct {
 
 // AdapterProfile 表示站点资料返回结构。
 type AdapterProfile struct {
-	Username       string  `json:"username,omitempty"`
-	UserLevel      string  `json:"user_level,omitempty"`
-	UploadedBytes  int64   `json:"uploaded_bytes,omitempty"`
-	DownloadedBytes int64  `json:"downloaded_bytes,omitempty"`
-	Ratio          float64 `json:"ratio,omitempty"`
-	Bonus          float64 `json:"bonus,omitempty"`
-	UnreadMessages int     `json:"unread_messages,omitempty"`
+	Username        string  `json:"username,omitempty"`
+	UserLevel       string  `json:"user_level,omitempty"`
+	UploadedBytes   int64   `json:"uploaded_bytes,omitempty"`
+	DownloadedBytes int64   `json:"downloaded_bytes,omitempty"`
+	Ratio           float64 `json:"ratio,omitempty"`
+	Bonus           float64 `json:"bonus,omitempty"`
+	UnreadMessages  int     `json:"unread_messages,omitempty"`
 }
 
 // AdapterDownloadResult 表示 download(ctx) 的标准化返回值。

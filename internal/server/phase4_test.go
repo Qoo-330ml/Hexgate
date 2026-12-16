@@ -242,8 +242,10 @@ func TestPhase4EmbyInviteLibraryScopedLifecycle(t *testing.T) {
 	reqCreate2.Header.Set("Content-Type", "application/json")
 	router.ServeHTTP(recCreate2, reqCreate2)
 	var createResp2 struct {
-		Data        struct{ Code string `json:"code"` } `json:"data"`
-		InviteToken string                              `json:"invite_token"`
+		Data struct {
+			Code string `json:"code"`
+		} `json:"data"`
+		InviteToken string `json:"invite_token"`
 	}
 	_ = json.Unmarshal(recCreate2.Body.Bytes(), &createResp2)
 

@@ -58,6 +58,7 @@ func TestConfigOptimisticLockHTTP(t *testing.T) {
 	configPath = filepath.Join(t.TempDir(), "config.yaml")
 	logger = zap.NewNop().Sugar()
 	defer func() {
+		afterConfigSavedWG.Wait()
 		configPath = prevPath
 		logger = prevLogger
 	}()
@@ -125,9 +126,6 @@ func TestConfigOptimisticLockHTTP(t *testing.T) {
 	if got := w3.Header().Get(configRevisionHeader); got != rev2 {
 		t.Fatalf("412 response revision = %q, want %q", got, rev2)
 	}
-
-	// Give background afterConfigSaved goroutine a moment to settle under nop logger.
-	time.Sleep(30 * time.Millisecond)
 }
 
 func TestUserPreferencesHTTP(t *testing.T) {

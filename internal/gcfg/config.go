@@ -244,21 +244,21 @@ type SubscriptionSeedGuard struct {
 }
 
 type CookiesConfig struct {
-	CacheTTL           int           `yaml:"cache_ttl" json:"cache_ttl"`
-	StickyTTL          int           `yaml:"sticky_ttl" json:"sticky_ttl"`
-	QPS                float64       `yaml:"qps" json:"qps"`
-	DownloadQPS        float64       `yaml:"download_qps" json:"download_qps"`
-	SignInEnabled      bool          `yaml:"sign_in_enabled" json:"sign_in_enabled"`
-	TransferMode       string        `yaml:"transfer_mode" json:"transfer_mode"`
-	InstantTransferDir string        `yaml:"instant_transfer_dir" json:"instant_transfer_dir"`
-	CoPlayCopyEnabled  bool          `yaml:"coplay_copy_enabled" json:"coplay_copy_enabled"`
-	CoPlayCopyDir      string        `yaml:"coplay_copy_dir" json:"coplay_copy_dir"`
-	CoPlaySessionTTL   int           `yaml:"coplay_session_ttl" json:"coplay_session_ttl"`
+	CacheTTL                   int           `yaml:"cache_ttl" json:"cache_ttl"`
+	StickyTTL                  int           `yaml:"sticky_ttl" json:"sticky_ttl"`
+	QPS                        float64       `yaml:"qps" json:"qps"`
+	DownloadQPS                float64       `yaml:"download_qps" json:"download_qps"`
+	SignInEnabled              bool          `yaml:"sign_in_enabled" json:"sign_in_enabled"`
+	TransferMode               string        `yaml:"transfer_mode" json:"transfer_mode"`
+	InstantTransferDir         string        `yaml:"instant_transfer_dir" json:"instant_transfer_dir"`
+	CoPlayCopyEnabled          bool          `yaml:"coplay_copy_enabled" json:"coplay_copy_enabled"`
+	CoPlayCopyDir              string        `yaml:"coplay_copy_dir" json:"coplay_copy_dir"`
+	CoPlaySessionTTL           int           `yaml:"coplay_session_ttl" json:"coplay_session_ttl"`
 	DailyBudget                int           `yaml:"daily_budget" json:"daily_budget"`
 	MaxReadSlots               int           `yaml:"max_read_slots" json:"max_read_slots"`
 	BindingGenerationHighWater int64         `yaml:"binding_generation_high_water,omitempty" json:"binding_generation_high_water,omitempty"`
 	MainCookies                []CookieEntry `yaml:"main_cookies" json:"main_cookies"`
-	GuestCookies       []CookieEntry `yaml:"guest_cookies" json:"guest_cookies"`
+	GuestCookies               []CookieEntry `yaml:"guest_cookies" json:"guest_cookies"`
 }
 
 type CookieEntry struct {

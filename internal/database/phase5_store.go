@@ -30,11 +30,11 @@ type EpisodeClaimConflict struct {
 
 // EpisodePlanSelectionPatch updates selection and/or library coordinates for one file in a plan.
 type EpisodePlanSelectionPatch struct {
-	ID             uint   `json:"id,omitempty"`
-	FilePath       string `json:"file_path,omitempty"`
-	Selected       *bool  `json:"selected,omitempty"`
-	LibrarySeason  *int   `json:"library_season,omitempty"`
-	LibraryEpisode *int   `json:"library_episode,omitempty"`
+	ID             uint    `json:"id,omitempty"`
+	FilePath       string  `json:"file_path,omitempty"`
+	Selected       *bool   `json:"selected,omitempty"`
+	LibrarySeason  *int    `json:"library_season,omitempty"`
+	LibraryEpisode *int    `json:"library_episode,omitempty"`
 	Note           *string `json:"note,omitempty"`
 }
 

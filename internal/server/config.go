@@ -122,10 +122,17 @@ func putConfig(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "配置已保存", "data": req.Data, "revision": newRev})
 	PublishServerEvent("config", map[string]any{"revision": newRev})
 	PublishServerEvent("dashboard", map[string]any{"source": "config"})
-	go afterConfigSaved(req.Data)
+	afterConfigSavedWG.Add(1)
+	go func(cfg gcfg.Config) {
+		defer afterConfigSavedWG.Done()
+		afterConfigSaved(cfg)
+	}(req.Data)
 }
 
-var afterConfigSavedMu sync.Mutex
+var (
+	afterConfigSavedMu sync.Mutex
+	afterConfigSavedWG sync.WaitGroup
+)
 
 func afterConfigSaved(cfg gcfg.Config) {
 	afterConfigSavedMu.Lock()

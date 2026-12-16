@@ -18,10 +18,10 @@ import (
 )
 
 var (
-	segmentBackfillOnce    sync.Once
-	segmentBackfillWakeCh  = make(chan struct{}, 1)
-	segmentBackfillStopMu  sync.Mutex
-	segmentBackfillCancel  context.CancelFunc
+	segmentBackfillOnce      sync.Once
+	segmentBackfillWakeCh    = make(chan struct{}, 1)
+	segmentBackfillStopMu    sync.Mutex
+	segmentBackfillCancel    context.CancelFunc
 	segmentHTTPClientForTest *http.Client
 )
 

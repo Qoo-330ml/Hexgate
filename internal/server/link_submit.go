@@ -69,39 +69,39 @@ type linkInspectTargetOption struct {
 }
 
 type linkInspectResponse struct {
-	Kind               string                            `json:"kind"` // "magnet" | "ed2k" | "torrent_url" | "cloud_share"
-	NormalizedURL      string                            `json:"normalized_url"`
-	ReceiveCode        string                            `json:"receive_code,omitempty"`
-	Title              string                            `json:"title"`
-	InfoHash           string                            `json:"info_hash,omitempty"`
-	TotalSize          int64                             `json:"total_size"`
-	TrackerCount       int                               `json:"tracker_count,omitempty"`
-	ParsedTitle        string                            `json:"parsed_title,omitempty"`
-	ParsedYear         int                               `json:"parsed_year,omitempty"`
-	ParsedSeason       int                               `json:"parsed_season,omitempty"`
-	ParsedEpisode      int                               `json:"parsed_episode,omitempty"`
-	ParsedMediaType    string                            `json:"parsed_media_type"`
-	ParsedQuality      string                            `json:"parsed_quality,omitempty"`
-	Files              []linkInspectFile                 `json:"files"`
-	TMDBCandidates     []linkTMDBCandidate               `json:"tmdb_candidates"`
-	EpisodePlan        *organizer.EpisodePlanBuildResult `json:"episode_plan,omitempty"`
-	Targets            []linkInspectTargetOption         `json:"targets"`
-	RecommendedTarget  string                            `json:"recommended_target"`
-	DefaultDownloader  string                            `json:"default_downloader_id,omitempty"`
-	DefaultStorageID   string                            `json:"default_storage_id,omitempty"`
-	DefaultSavePath    string                            `json:"default_save_path,omitempty"`
-	AvailableDownloaders []map[string]string             `json:"available_downloaders"`
-	AvailableStorages  []map[string]any                  `json:"available_storages"`
-	Warnings           []string                          `json:"warnings,omitempty"`
+	Kind                 string                            `json:"kind"` // "magnet" | "ed2k" | "torrent_url" | "cloud_share"
+	NormalizedURL        string                            `json:"normalized_url"`
+	ReceiveCode          string                            `json:"receive_code,omitempty"`
+	Title                string                            `json:"title"`
+	InfoHash             string                            `json:"info_hash,omitempty"`
+	TotalSize            int64                             `json:"total_size"`
+	TrackerCount         int                               `json:"tracker_count,omitempty"`
+	ParsedTitle          string                            `json:"parsed_title,omitempty"`
+	ParsedYear           int                               `json:"parsed_year,omitempty"`
+	ParsedSeason         int                               `json:"parsed_season,omitempty"`
+	ParsedEpisode        int                               `json:"parsed_episode,omitempty"`
+	ParsedMediaType      string                            `json:"parsed_media_type"`
+	ParsedQuality        string                            `json:"parsed_quality,omitempty"`
+	Files                []linkInspectFile                 `json:"files"`
+	TMDBCandidates       []linkTMDBCandidate               `json:"tmdb_candidates"`
+	EpisodePlan          *organizer.EpisodePlanBuildResult `json:"episode_plan,omitempty"`
+	Targets              []linkInspectTargetOption         `json:"targets"`
+	RecommendedTarget    string                            `json:"recommended_target"`
+	DefaultDownloader    string                            `json:"default_downloader_id,omitempty"`
+	DefaultStorageID     string                            `json:"default_storage_id,omitempty"`
+	DefaultSavePath      string                            `json:"default_save_path,omitempty"`
+	AvailableDownloaders []map[string]string               `json:"available_downloaders"`
+	AvailableStorages    []map[string]any                  `json:"available_storages"`
+	Warnings             []string                          `json:"warnings,omitempty"`
 }
 
 type linkSubmitMediaHint struct {
-	TMDBID       int    `json:"tmdb_id"`
-	MediaType    string `json:"media_type"`
-	Title        string `json:"title"`
+	TMDBID        int    `json:"tmdb_id"`
+	MediaType     string `json:"media_type"`
+	Title         string `json:"title"`
 	OriginalTitle string `json:"original_title,omitempty"`
-	Year         int    `json:"year,omitempty"`
-	SeasonNumber int    `json:"season_number,omitempty"`
+	Year          int    `json:"year,omitempty"`
+	SeasonNumber  int    `json:"season_number,omitempty"`
 }
 
 type linkSubmitRequest struct {
