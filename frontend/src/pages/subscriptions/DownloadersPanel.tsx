@@ -1,6 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useState } from "react"
 import {
   Activity,
+  AppWindow,
   CheckCircle2,
   FolderSearch,
   HardDrive,
@@ -13,6 +14,8 @@ import {
 import { apiFetch } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
+import PluginSandboxFrame from "@/components/PluginSandboxFrame"
+import PluginSchemaForm from "@/components/PluginSchemaForm"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -113,6 +116,7 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
   const [detecting, setDetecting] = useState(false)
   const [detectingInstanceID, setDetectingInstanceID] = useState<string | null>(null)
   const [detectResult, setDetectResult] = useState<DownloaderPathDetectResult | null>(null)
+  const [sandboxTarget, setSandboxTarget] = useState<{ pluginId: string; instanceId: string; manifest: PluginDescriptor["manifest"]; title: string } | null>(null)
 
   const loadAll = useCallback(async () => {
     setLoading(true)
@@ -500,6 +504,28 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5">
+                      {(() => {
+                        const desc = plugins.find(p => p.id === inst.type)
+                        if (!desc?.manifest.ui_entry?.entry_path) return null
+                        return (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 px-2.5 text-xs"
+                            onClick={() =>
+                              setSandboxTarget({
+                                pluginId: desc.id,
+                                instanceId: inst.id,
+                                manifest: desc.manifest,
+                                title: `${inst.name} · ${desc.manifest.ui_entry?.title || "插件界面"}`,
+                              })
+                            }
+                          >
+                            <AppWindow className="mr-1 h-3.5 w-3.5" />
+                            {desc.manifest.ui_entry.title || "插件界面"}
+                          </Button>
+                        )
+                      })()}
                       <Button
                         size="sm"
                         variant="ghost"
@@ -674,7 +700,48 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
                 <Label className="text-xs">实例名称 *</Label>
                 <Input value={form.name} onChange={e => setForm(prev => (prev ? { ...prev, name: e.target.value } : prev))} />
               </div>
-              {(activeDesc?.manifest.config_schema?.fields || []).map(renderSchemaField)}
+              {activeDesc?.manifest.settings_schema && activeDesc.manifest.settings_schema.sections.length > 0 ? (
+                <PluginSchemaForm
+                  pluginId={form.type}
+                  instanceId={form.id || undefined}
+                  schema={activeDesc.manifest.settings_schema}
+                  values={{
+                    ...form.extra,
+                    base_url: form.base_url,
+                    username: form.username,
+                    password: form.password,
+                    insecure_tls: form.insecure_tls,
+                  }}
+                  savedSecretKeys={!editingIsNew && form.password ? ["password"] : []}
+                  onChange={nextVals => {
+                    setForm(prev => {
+                      if (!prev) return prev
+                      const nextExtra: Record<string, unknown> = { ...prev.extra }
+                      let nextBaseURL = prev.base_url
+                      let nextUsername = prev.username
+                      let nextPassword = prev.password
+                      let nextInsecure = prev.insecure_tls
+                      for (const [k, v] of Object.entries(nextVals)) {
+                        if (k === "base_url") nextBaseURL = String(v ?? "")
+                        else if (k === "username") nextUsername = String(v ?? "")
+                        else if (k === "password") nextPassword = String(v ?? "")
+                        else if (k === "insecure_tls") nextInsecure = Boolean(v)
+                        else nextExtra[k] = v
+                      }
+                      return {
+                        ...prev,
+                        base_url: nextBaseURL,
+                        username: nextUsername,
+                        password: nextPassword,
+                        insecure_tls: nextInsecure,
+                        extra: nextExtra,
+                      }
+                    })
+                  }}
+                />
+              ) : (
+                (activeDesc?.manifest.config_schema?.fields || []).map(renderSchemaField)
+              )}
               {detectResult && (
                 <div
                   className={`rounded-md border p-2.5 text-xs space-y-1.5 ${
@@ -749,6 +816,24 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
               {saving ? "保存中..." : "保存配置"}
             </Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={Boolean(sandboxTarget)} onOpenChange={open => { if (!open) setSandboxTarget(null) }}>
+        <DialogContent className="max-w-4xl p-0 border-0 bg-transparent shadow-none">
+          {sandboxTarget && (
+            <PluginSandboxFrame
+              pluginId={sandboxTarget.pluginId}
+              instanceId={sandboxTarget.instanceId}
+              manifest={sandboxTarget.manifest}
+              title={sandboxTarget.title}
+              onClose={() => setSandboxTarget(null)}
+              onConfigSaved={() => {
+                void loadAll()
+                onChanged?.()
+              }}
+            />
+          )}
         </DialogContent>
       </Dialog>
     </div>

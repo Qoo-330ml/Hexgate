@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useState } from "react"
-import { Cloud, CheckCircle2, KeyRound, Loader2, Play, Plus, PlugZap, SlidersHorizontal, Trash2, Users, X } from "lucide-react"
+import { AppWindow, Cloud, CheckCircle2, KeyRound, Loader2, Play, Plus, PlugZap, SlidersHorizontal, Trash2, Users, X } from "lucide-react"
 import PluginActionModal from "@/components/PluginActionModal"
 import PluginAuthModal from "@/components/PluginAuthModal"
+import PluginSandboxFrame from "@/components/PluginSandboxFrame"
+import PluginSchemaForm from "@/components/PluginSchemaForm"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Dialog, DialogContent } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
@@ -67,6 +70,7 @@ export default function StoragePoolSection({ instances, embyUsers, onChange, onN
   const [expandedPolicy, setExpandedPolicy] = useState<Record<number, boolean>>({})
   const [pendingAction, setPendingAction] = useState<{ inst: PluginInstance; action: PluginActionSpec } | null>(null)
   const [pendingAuth, setPendingAuth] = useState<{ index: number; pluginId: string; flow: PluginAuthFlowSpec } | null>(null)
+  const [sandboxTarget, setSandboxTarget] = useState<{ pluginId: string; instanceId: string; manifest: PluginManifest; title: string } | null>(null)
 
   useEffect(() => {
     let active = true
@@ -413,6 +417,23 @@ export default function StoragePoolSection({ instances, embyUsers, onChange, onN
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {manifest.ui_entry?.entry_path && (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        onClick={() =>
+                          setSandboxTarget({
+                            pluginId: pType,
+                            instanceId: inst.id,
+                            manifest,
+                            title: `${inst.name || manifest.display_name} · ${manifest.ui_entry?.title || "插件界面"}`,
+                          })
+                        }
+                      >
+                        <AppWindow className="h-3.5 w-3.5" />
+                        {manifest.ui_entry.title || "插件界面"}
+                      </Button>
+                    )}
                     {(manifest.auth_flows ?? []).map(flow => (
                       <Button
                         key={flow.id}
@@ -506,7 +527,7 @@ export default function StoragePoolSection({ instances, embyUsers, onChange, onN
                       </Select>
                     </div>
 
-                    {fields.map(field => {
+                    {!(manifest.settings_schema && manifest.settings_schema.sections.length > 0) && fields.map(field => {
                       const rawVal = getSchemaFieldValue(inst, field)
                       if (field.type === "boolean") {
                         return (
@@ -564,6 +585,42 @@ export default function StoragePoolSection({ instances, embyUsers, onChange, onN
                       )
                     })}
                   </div>
+
+                  {manifest.settings_schema && manifest.settings_schema.sections.length > 0 && (() => {
+                    const schemaValues: Record<string, unknown> = {}
+                    const savedSecretKeys: string[] = []
+                    for (const sec of manifest.settings_schema.sections) {
+                      for (const f of sec.fields) {
+                        const v = getSchemaFieldValue(inst, f)
+                        schemaValues[f.key] = v
+                        if ((f.secret || f.type === "password") && v !== undefined && String(v) !== "") {
+                          savedSecretKeys.push(f.key)
+                        }
+                      }
+                    }
+                    return (
+                      <PluginSchemaForm
+                        pluginId={pType}
+                        instanceId={inst.id}
+                        schema={manifest.settings_schema}
+                        values={schemaValues}
+                        savedSecretKeys={savedSecretKeys}
+                        onChange={nextVals => {
+                          updateInstance(index, cur => {
+                            const updated: PluginInstance = { ...cur, extra: { ...(cur.extra ?? {}) } }
+                            for (const [k, v] of Object.entries(nextVals)) {
+                              if (STANDARD_INSTANCE_KEYS.has(k)) {
+                                ;(updated as unknown as Record<string, unknown>)[k] = v
+                              } else {
+                                updated.extra = { ...(updated.extra ?? {}), [k]: v }
+                              }
+                            }
+                            return updated
+                          })
+                        }}
+                      />
+                    )
+                  })()}
 
                   {showPolicy && (
                     <div className="rounded-md border border-border/80 bg-muted/20 p-3 space-y-3">
@@ -695,6 +752,20 @@ export default function StoragePoolSection({ instances, embyUsers, onChange, onN
           }
         }}
       />
+
+      <Dialog open={Boolean(sandboxTarget)} onOpenChange={open => { if (!open) setSandboxTarget(null) }}>
+        <DialogContent className="max-w-4xl p-0 border-0 bg-transparent shadow-none">
+          {sandboxTarget && (
+            <PluginSandboxFrame
+              pluginId={sandboxTarget.pluginId}
+              instanceId={sandboxTarget.instanceId}
+              manifest={sandboxTarget.manifest}
+              title={sandboxTarget.title}
+              onClose={() => setSandboxTarget(null)}
+            />
+          )}
+        </DialogContent>
+      </Dialog>
     </section>
   )
 }

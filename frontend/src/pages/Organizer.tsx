@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState, useCallback } from "react"
-import { Clock, Pencil, Play, Plus, Square } from "lucide-react"
+import { Clock, Layers, Link2, Pencil, Play, Plus, Square } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Switch } from "@/components/ui/switch"
 import SlidePanel from "@/components/SlidePanel"
+import EpisodePlanDrawer from "@/components/EpisodePlanDrawer"
+import SmartLinkSubmitDialog from "@/components/SmartLinkSubmitDialog"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
 import { useToast } from "@/lib/toast"
 import { apiFetch } from "@/lib/utils"
@@ -38,6 +40,9 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
   const [records, setRecords] = useState<OrganizerRecord[]>([])
   const [recordsLoading, setRecordsLoading] = useState(false)
   const [reorganizeTarget, setReorganizeTarget] = useState<{ record: OrganizerRecord; records: OrganizerRecord[] } | null>(null)
+  const [episodePlanOpen, setEpisodePlanOpen] = useState(false)
+  const [initialPlanKey, setInitialPlanKey] = useState<string | undefined>(undefined)
+  const [linkSubmitOpen, setLinkSubmitOpen] = useState(false)
   const strmTasks = useMemo(() => (Array.isArray(config?.strm?.tasks) ? config.strm.tasks : noStrmTasks), [config])
 
   const showMsg = useCallback((type: "success" | "error", text: string) => {
@@ -247,6 +252,27 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
         )}
         <div className="flex flex-wrap items-center gap-2">
           <AutoSaveStatus status={autoSaveStatus} />
+          <Button
+            size="xs"
+            variant="outline"
+            onClick={() => {
+              setInitialPlanKey(undefined)
+              setEpisodePlanOpen(true)
+            }}
+            title="查看或微调三坐标（源→入库→TMDB 规范）逐集整理计划"
+          >
+            <Layers className="h-3.5 w-3.5" />
+            整理计划
+          </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            onClick={() => setLinkSubmitOpen(true)}
+            title="解析磁力、种子、ED2K 或 115 分享链接并生成整理计划"
+          >
+            <Link2 className="h-3.5 w-3.5" />
+            链接提交
+          </Button>
           <ShareTransferDialog
             shareTransfer={shareTransfer}
             onUpdateShareTransfer={updateShareTransfer}
@@ -393,6 +419,24 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
           showMsg={showMsg}
         />
       )}
+
+      <EpisodePlanDrawer
+        open={episodePlanOpen}
+        onOpenChange={setEpisodePlanOpen}
+        initialPlanKey={initialPlanKey}
+      />
+
+      <SmartLinkSubmitDialog
+        open={linkSubmitOpen}
+        onOpenChange={setLinkSubmitOpen}
+        onSubmitted={res => {
+          void fetchRecords()
+          if (res.plan_key) {
+            setInitialPlanKey(res.plan_key)
+            setEpisodePlanOpen(true)
+          }
+        }}
+      />
     </div>
   )
 }

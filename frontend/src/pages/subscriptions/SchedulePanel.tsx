@@ -27,6 +27,7 @@ import {
   parseISODateParts,
 } from "./scheduleUtils"
 import type { ScheduleEntry } from "./types"
+import ScheduleReschedulesCard from "./ScheduleReschedulesCard"
 
 type ScheduleViewMode = "agenda" | "calendar"
 
@@ -561,6 +562,9 @@ export default function SchedulePanel({
           </div>
         </div>
       )}
+
+      {/* Phase 5: Schedule Reschedules, Phased Movie Search & Single-Episode Claim Locks */}
+      <ScheduleReschedulesCard />
     </div>
   )
 }

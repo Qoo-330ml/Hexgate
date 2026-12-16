@@ -9,6 +9,7 @@ import {
   Clock,
   Film,
   LayoutGrid,
+  Link2,
   Pause,
   Play,
   Plus,
@@ -34,6 +35,7 @@ import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { SegmentedControl } from "@/components/ui/segmented-control"
 import { Switch } from "@/components/ui/switch"
+import SmartLinkSubmitDialog from "@/components/SmartLinkSubmitDialog"
 import CandidatesPanel from "./subscriptions/CandidatesPanel"
 import MediaResourceSearchDrawer from "./subscriptions/MediaResourceSearchDrawer"
 import PrepareSubscriptionDialog from "./subscriptions/PrepareSubscriptionDialog"
@@ -142,6 +144,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
 
   // Candidate -> Matcher prefill
   const [evalPrefill, setEvalPrefill] = useState<EvalPrefill | null>(null)
+  const [linkSubmitOpen, setLinkSubmitOpen] = useState(false)
 
   const notify = useCallback((variant: "success" | "error", text: string) => {
     toast({ variant, text })
@@ -756,6 +759,17 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
               onCheckedChange={checked => void handleToggleScheduler(checked)}
             />
           </div>
+
+          <Button
+            variant="outline"
+            size="xs"
+            className="h-8 gap-1.5 rounded-full px-3 text-xs"
+            onClick={() => setLinkSubmitOpen(true)}
+            title="智能解析磁力、ED2K、种子或 115 分享链接并一键派发"
+          >
+            <Link2 className="h-3.5 w-3.5" />
+            链接提交
+          </Button>
 
           {settingsAction}
         </div>
@@ -1754,6 +1768,14 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      {/* Smart Link Inspect & Submit SlidePanel */}
+      <SmartLinkSubmitDialog
+        open={linkSubmitOpen}
+        onOpenChange={setLinkSubmitOpen}
+        onSubmitted={() => {
+          void loadBase(true)
+        }}
+      />
     </div>
   )
 }

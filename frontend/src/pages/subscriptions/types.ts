@@ -364,16 +364,59 @@ export type PluginSchemaPreset = {
   description?: string
 }
 
+export type PluginSchemaOption = {
+  label: string
+  value: string
+  description?: string
+  group?: string
+}
+
 export type PluginSchemaField = {
   key: string
   label: string
-  type: "text" | "textarea" | "password" | "url" | "select" | "boolean" | "number"
+  type: "text" | "textarea" | "password" | "url" | "select" | "multiselect" | "switch" | "boolean" | "number" | "hidden" | string
   required?: boolean
+  secret?: boolean
   placeholder?: string
   default?: string | number | boolean
   options?: string[]
+  option_items?: PluginSchemaOption[]
+  options_action?: string
+  options_depends_on?: string[]
   presets?: PluginSchemaPreset[]
+  min?: number
+  max?: number
+  step?: number
+  pattern?: string
+  read_only?: boolean
+  hidden?: boolean
   help?: string
+}
+
+export type PluginSettingsSection = {
+  id: string
+  title: string
+  description?: string
+  collapsible?: boolean
+  collapsed?: boolean
+  fields: PluginSchemaField[]
+}
+
+export type PluginSettingsSchema = {
+  version?: number
+  sections: PluginSettingsSection[]
+}
+
+export type PluginUIEntry = {
+  enabled?: boolean
+  title?: string
+  description?: string
+  icon?: string
+  entry_path: string
+  static_dir?: string
+  width?: string
+  height?: number
+  permissions?: string[]
 }
 
 export type PluginAuthFlowSpec = {
@@ -398,6 +441,8 @@ export type PluginManifest = {
   config_schema?: {
     fields: PluginSchemaField[]
   }
+  settings_schema?: PluginSettingsSchema
+  ui_entry?: PluginUIEntry
   default_policy?: {
     api_qps?: number
     min_interval_sec?: number

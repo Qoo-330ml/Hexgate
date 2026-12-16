@@ -1,6 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react"
 import {
   Activity,
+  AppWindow,
   Check,
   Copy,
   Database,
@@ -27,6 +28,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import SlidePanel from "@/components/SlidePanel"
 import PluginAuthModal from "@/components/PluginAuthModal"
+import PluginSandboxFrame from "@/components/PluginSandboxFrame"
+import PluginSchemaForm from "@/components/PluginSchemaForm"
 import {
   PTPolicyDrawer,
   PTPolicySummaryStrip,
@@ -154,6 +157,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
   const [ptCatalogOpen, setPtCatalogOpen] = useState(false)
   const [ptPolicyDrawerOpen, setPtPolicyDrawerOpen] = useState(false)
   const [customAdapterOpen, setCustomAdapterOpen] = useState(false)
+  const [sandboxTarget, setSandboxTarget] = useState<{ pluginId: string; instanceId: string; manifest: PluginDescriptor["manifest"]; title: string } | null>(null)
 
   // Edit / Create SlidePanel state
   const [editOpen, setEditOpen] = useState(false)
@@ -245,6 +249,14 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
   }, [plugins])
 
   const runningEngineCount = useMemo(() => plugins.filter(p => p.running).length, [plugins])
+
+  const pluginById = useMemo(() => {
+    const map = new Map<string, PluginDescriptor>()
+    for (const p of plugins) {
+      map.set(p.id.toLowerCase(), p)
+    }
+    return map
+  }, [plugins])
 
   const catalogById = useMemo(() => {
     const map = new Map<string, PTSiteCatalogItem>()
@@ -1146,6 +1158,26 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
                       </div>
 
                       <div className="flex w-full flex-wrap items-center justify-end gap-1.5 sm:w-auto">
+                        {pluginById.get(inst.type.toLowerCase())?.manifest.ui_entry?.entry_path && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 px-2 text-xs"
+                            onClick={() => {
+                              const desc = pluginById.get(inst.type.toLowerCase())
+                              if (!desc) return
+                              setSandboxTarget({
+                                pluginId: desc.id,
+                                instanceId: inst.id,
+                                manifest: desc.manifest,
+                                title: `${inst.name} · ${desc.manifest.ui_entry?.title || "插件界面"}`,
+                              })
+                            }}
+                          >
+                            <AppWindow className="mr-1 h-3.5 w-3.5" />
+                            {pluginById.get(inst.type.toLowerCase())?.manifest.ui_entry?.title || "插件界面"}
+                          </Button>
+                        )}
                         {pluginSupportsHistory(inst.type) && (
                           <Button
                             size="sm"
@@ -1368,6 +1400,27 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
                             </button>
                           ) : null}
 
+                          {pluginById.get(inst.type.toLowerCase())?.manifest.ui_entry?.entry_path && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 px-2 text-xs"
+                              onClick={() => {
+                                const desc = pluginById.get(inst.type.toLowerCase())
+                                if (!desc) return
+                                setSandboxTarget({
+                                  pluginId: desc.id,
+                                  instanceId: inst.id,
+                                  manifest: desc.manifest,
+                                  title: `${inst.name} · ${desc.manifest.ui_entry?.title || "插件界面"}`,
+                                })
+                              }}
+                            >
+                              <AppWindow className="mr-1 h-3.5 w-3.5" />
+                              {pluginById.get(inst.type.toLowerCase())?.manifest.ui_entry?.title || "插件界面"}
+                            </Button>
+                          )}
+
                           <Button
                             size="sm"
                             variant="ghost"
@@ -1488,6 +1541,25 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
         onCreateInstanceFromAdapter={handleCreateInstanceFromAdapter}
       />
 
+      {/* Phase 6: Plugin Sandbox UI Dialog */}
+      <Dialog open={Boolean(sandboxTarget)} onOpenChange={open => { if (!open) setSandboxTarget(null) }}>
+        <DialogContent className="max-w-4xl p-0 border-0 bg-transparent shadow-none">
+          {sandboxTarget && (
+            <PluginSandboxFrame
+              pluginId={sandboxTarget.pluginId}
+              instanceId={sandboxTarget.instanceId}
+              manifest={sandboxTarget.manifest}
+              title={sandboxTarget.title}
+              onClose={() => setSandboxTarget(null)}
+              onConfigSaved={() => {
+                void loadSources()
+                onChanged?.()
+              }}
+            />
+          )}
+        </DialogContent>
+      </Dialog>
+
       {/* Create / Edit Source Instance SlidePanel (Progressive Disclosure) */}
       <SlidePanel
         open={editOpen}
@@ -1514,8 +1586,34 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
             </div>
           </div>
 
-          {/* Primary Plugin Fields */}
-          {groupedFormFields.primary.map(renderConfigField)}
+          {/* Structured SettingsSchema (Phase 6) or Legacy Primary Plugin Fields */}
+          {selectedPlugin?.manifest.settings_schema && selectedPlugin.manifest.settings_schema.sections.length > 0 ? (
+            <PluginSchemaForm
+              pluginId={selectedPlugin.id}
+              instanceId={editingId || undefined}
+              schema={selectedPlugin.manifest.settings_schema}
+              values={fieldValues}
+              savedSecretKeys={[
+                ...(editingHasToken ? ["token"] : []),
+                ...(editingHasPasskey ? ["passkey"] : []),
+              ]}
+              onChange={nextVals => {
+                const normalized: Record<string, string | number | boolean> = {}
+                for (const [k, v] of Object.entries(nextVals)) {
+                  if (Array.isArray(v)) {
+                    normalized[k] = v.map(String).join(",")
+                  } else if (typeof v === "boolean" || typeof v === "number" || typeof v === "string") {
+                    normalized[k] = v
+                  } else if (v !== undefined && v !== null) {
+                    normalized[k] = String(v)
+                  }
+                }
+                setFieldValues(normalized)
+              }}
+            />
+          ) : (
+            groupedFormFields.primary.map(renderConfigField)
+          )}
 
           {/* PT Auto RSS Helper (Inline when NexusPHP) */}
           {selectedPlugin?.id === "pt" && String(fieldValues.driver ?? "nexusphp") !== "mteam_api" && (

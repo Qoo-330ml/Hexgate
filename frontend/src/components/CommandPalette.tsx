@@ -6,7 +6,9 @@ import {
   Film,
   FolderOpen,
   Globe,
+  Layers,
   LayoutDashboard,
+  Link2,
   Moon,
   Puzzle,
   ScrollText,
@@ -18,6 +20,8 @@ import {
   Workflow,
   type LucideIcon,
 } from "lucide-react"
+import SmartLinkSubmitDialog from "@/components/SmartLinkSubmitDialog"
+import EpisodePlanDrawer from "@/components/EpisodePlanDrawer"
 import { useTheme } from "@/lib/theme"
 import { cn } from "@/lib/utils"
 
@@ -40,6 +44,8 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
   const { colorMode, setColorMode } = useTheme()
   const [query, setQuery] = useState("")
   const [selectedIndex, setSelectedIndex] = useState(0)
+  const [linkDialogOpen, setLinkDialogOpen] = useState(false)
+  const [planDrawerOpen, setPlanDrawerOpen] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
 
   const isDark =
@@ -68,6 +74,28 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
       { id: "set-extensions", label: "设置 · 扩展与协作（模块开关 / 资源源 / PT / 下载器 / HexPool）", group: "设置", icon: Puzzle, keywords: "source plugin downloader pansou tg pt anime mikan nyaa dmhy qbittorrent transmission hexpool 协作 插件 下载器 订阅源", run: go("/settings/extensions") },
       { id: "set-notify", label: "设置 · 通知通道（SMTP / Bark / 企微 / Webhook）", group: "设置", icon: Bell, keywords: "notify notification bark smtp email serverchan wechat webhook 通知 邮件 推送", run: go("/settings/notify") },
 
+      {
+        id: "act-smart-link",
+        label: "智能链接探测提交（磁力 / ED2K / 种子 / 115 分享）",
+        group: "快捷动作",
+        icon: Link2,
+        keywords: "link inspect submit magnet ed2k torrent 115 链接 磁力 离线 分享 解析",
+        run: () => {
+          onOpenChange(false)
+          setLinkDialogOpen(true)
+        },
+      },
+      {
+        id: "act-episode-plans",
+        label: "三坐标整理计划（逐集勾选 / 拆季映射）",
+        group: "快捷动作",
+        icon: Layers,
+        keywords: "plan episode organizer split 三坐标 整理 计划 拆季 选集",
+        run: () => {
+          onOpenChange(false)
+          setPlanDrawerOpen(true)
+        },
+      },
       {
         id: "act-theme",
         label: isDark ? "切换为浅色外观 (Light)" : "切换为深色外观 (Dark)",
@@ -131,76 +159,80 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
     return () => window.removeEventListener("keydown", handleKey)
   }, [filtered, open, onOpenChange, selectedIndex])
 
-  if (!open) return null
-
   return (
-    <div
-      className="fixed inset-0 z-[1300] flex items-start justify-center bg-black/48 px-3 pt-[8vh] sm:px-4 sm:pt-[12vh] backdrop-blur-md"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onOpenChange(false)
-      }}
-    >
-      <div className="hg-glass w-full max-w-[560px] overflow-hidden rounded-[22px] border border-[var(--hg-hairline-strong)] text-popover-foreground shadow-[var(--hg-shadow-elevated)]">
-        <div className="flex h-13 items-center gap-2.5 sm:gap-3 border-b border-border px-4">
-          <Search className="h-4 w-4 shrink-0 text-primary" />
-          <input
-            ref={inputRef}
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value)
-              setSelectedIndex(0)
-            }}
-            placeholder="搜索页面、设置分区或快捷操作..."
-            className="h-full min-w-0 flex-1 bg-transparent text-[15px] sm:text-[14.5px] text-foreground outline-none placeholder:text-muted-foreground"
-          />
-          <button
-            type="button"
-            onClick={() => onOpenChange(false)}
-            className="rounded-lg border border-border bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground sm:hidden"
-          >
-            取消
-          </button>
-          <kbd className="hidden rounded-md border border-border bg-secondary px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline-block">
-            ESC
-          </kbd>
-        </div>
+    <>
+      {open && (
+        <div
+          className="fixed inset-0 z-[1300] flex items-start justify-center bg-black/48 px-3 pt-[8vh] sm:px-4 sm:pt-[12vh] backdrop-blur-md"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) onOpenChange(false)
+          }}
+        >
+          <div className="hg-glass w-full max-w-[560px] overflow-hidden rounded-[22px] border border-[var(--hg-hairline-strong)] text-popover-foreground shadow-[var(--hg-shadow-elevated)]">
+            <div className="flex h-13 items-center gap-2.5 sm:gap-3 border-b border-border px-4">
+              <Search className="h-4 w-4 shrink-0 text-primary" />
+              <input
+                ref={inputRef}
+                value={query}
+                onChange={(e) => {
+                  setQuery(e.target.value)
+                  setSelectedIndex(0)
+                }}
+                placeholder="搜索页面、设置分区或快捷操作..."
+                className="h-full min-w-0 flex-1 bg-transparent text-[15px] sm:text-[14.5px] text-foreground outline-none placeholder:text-muted-foreground"
+              />
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="rounded-lg border border-border bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground sm:hidden"
+              >
+                取消
+              </button>
+              <kbd className="hidden rounded-md border border-border bg-secondary px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline-block">
+                ESC
+              </kbd>
+            </div>
 
-        <div className="max-h-[65dvh] sm:max-h-96 overflow-y-auto p-2">
-          {filtered.length === 0 ? (
-            <div className="py-10 text-center text-[13px] text-muted-foreground">没有找到匹配的页面或设置项</div>
-          ) : (
-            filtered.map((item, idx) => {
-              const Icon = item.icon
-              const active = idx === selectedIndex
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onMouseEnter={() => setSelectedIndex(idx)}
-                  onClick={item.run}
-                  className={cn(
-                    "flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left text-[13.5px] transition-colors cursor-pointer",
-                    active
-                      ? "bg-[var(--color-surface-active)] font-medium text-primary"
-                      : "text-foreground/85 hover:text-foreground"
-                  )}
-                >
-                  <span className="flex min-w-0 items-center gap-2.5">
-                    <Icon className="h-4 w-4 shrink-0 opacity-85" />
-                    <span className="truncate">{item.label}</span>
-                  </span>
-                  <span className="ml-3 shrink-0 text-[11.5px] text-muted-foreground">{item.group}</span>
-                </button>
-              )
-            })
-          )}
-        </div>
+            <div className="max-h-[65dvh] sm:max-h-96 overflow-y-auto p-2">
+              {filtered.length === 0 ? (
+                <div className="py-10 text-center text-[13px] text-muted-foreground">没有找到匹配的页面或设置项</div>
+              ) : (
+                filtered.map((item, idx) => {
+                  const Icon = item.icon
+                  const active = idx === selectedIndex
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onMouseEnter={() => setSelectedIndex(idx)}
+                      onClick={item.run}
+                      className={cn(
+                        "flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left text-[13.5px] transition-colors cursor-pointer",
+                        active
+                          ? "bg-[var(--color-surface-active)] font-medium text-primary"
+                          : "text-foreground/85 hover:text-foreground"
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        <Icon className="h-4 w-4 shrink-0 opacity-85" />
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      <span className="ml-3 shrink-0 text-[11.5px] text-muted-foreground">{item.group}</span>
+                    </button>
+                  )
+                })
+              )}
+            </div>
 
-        <div className="hidden sm:flex items-center justify-between border-t border-border bg-[hsl(var(--bg-main)/0.35)] px-4 py-2 text-[11.5px] text-muted-foreground">
-          <span>↑↓ 选择 · Enter 直达 · ESC 关闭</span>
-          <span className="font-mono">Hexgate Command</span>
+            <div className="hidden sm:flex items-center justify-between border-t border-border bg-[hsl(var(--bg-main)/0.35)] px-4 py-2 text-[11.5px] text-muted-foreground">
+              <span>↑↓ 选择 · Enter 直达 · ESC 关闭</span>
+              <span className="font-mono">Hexgate Command</span>
+            </div>
+          </div>
         </div>
-      </div>
-    </div>
+      )}
+      <SmartLinkSubmitDialog open={linkDialogOpen} onOpenChange={setLinkDialogOpen} />
+      <EpisodePlanDrawer open={planDrawerOpen} onOpenChange={setPlanDrawerOpen} />
+    </>
   )
 }
