@@ -810,7 +810,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
     try {
       const pages = Math.max(1, Math.min(200, Number(backfillPages) || 20))
       const res = await apiFetch(
-        `/api/plugins/${encodeURIComponent(historyTarget.type)}/instances/${encodeURIComponent(historyTarget.id)}/actions/backfill_history`,
+        `/api/plugins/${encodeURIComponent(historyTarget.type)}/instances/${encodeURIComponent(historyTarget.id)}/actions/start_backfill`,
         { method: "POST", body: JSON.stringify({ max_pages: pages, reset: backfillReset }) },
       )
       const json = await res.json().catch(() => ({}))

@@ -420,7 +420,7 @@ func (i *tgInstance) ExecuteAction(ctx context.Context, actionID string, params 
 			},
 		}, nil
 
-	case "start_backfill":
+	case "start_backfill", "backfill_history":
 		if i.history == nil {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "当前实例未启用本地历史索引库，请先开启「启用本地历史索引库」并保存")
 		}

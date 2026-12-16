@@ -744,6 +744,17 @@ func TestBackfillResumeAndActions(t *testing.T) {
 	if err != nil || stats.TotalItems != 0 {
 		t.Fatalf("expected 0 items after clear_history, got %+v, err=%v", stats, err)
 	}
+
+	// Legacy alias backfill_history should remain accepted for cached frontends.
+	aliasResp, err := inst.ExecuteAction(ctx, "backfill_history", map[string]any{"max_pages": 1})
+	if err != nil || !aliasResp.OK {
+		t.Fatalf("backfill_history alias failed: %v, resp=%+v", err, aliasResp)
+	}
+	waitBackfill()
+	stats, err = inst.history.Stats(ctx, nil)
+	if err != nil || stats.TotalItems != 1 {
+		t.Fatalf("expected 1 indexed item via backfill_history alias, got %+v, err=%v", stats, err)
+	}
 }
 
 func TestRealtimeMonitorCaptureScopeHistoryAndFeedPriority(t *testing.T) {
