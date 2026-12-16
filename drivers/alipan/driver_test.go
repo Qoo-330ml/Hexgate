@@ -188,8 +188,12 @@ func TestDriverAlipanEndToEnd(t *testing.T) {
 	}
 
 	stream, err := drv.ResolveStream(ctx, "/TV/s01e01.mkv", "Emby")
-	if err != nil || stream.Mode != vfsplugin.StreamModeRedirect || !strings.Contains(stream.URL, "cdn.alipan.test") {
+	if err != nil || stream.Mode != vfsplugin.StreamModeRedirect || !strings.Contains(stream.URL, "cdn.alipan.test") || stream.FileName != "s01e01.mkv" {
 		t.Fatalf("unexpected stream: %+v err=%v", stream, err)
+	}
+	relStream, err := drv.ResolveStream(ctx, "TV/s01e01.mkv", "Emby")
+	if err != nil || relStream.FileName != "s01e01.mkv" || !strings.Contains(relStream.URL, "cdn.alipan.test") {
+		t.Fatalf("unexpected relative-path stream: %+v err=%v", relStream, err)
 	}
 
 	tree, err := drv.ExportTreeEntries(ctx, "/", "/", 5*time.Second)

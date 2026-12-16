@@ -659,7 +659,7 @@ func (d *Driver) resolveRef(ctx context.Context, ref string) (vfsplugin.Entry, s
 		}
 		return vfsplugin.Entry{ID: rootID, Name: "/", Path: "/", IsDir: true, Ref: rootID}, "/", nil
 	}
-	if strings.HasPrefix(trimmed, "id:") || !strings.HasPrefix(trimmed, "/") {
+	if strings.HasPrefix(trimmed, "id:") || (!strings.HasPrefix(trimmed, "/") && !strings.Contains(trimmed, "/")) {
 		id := strings.TrimSpace(strings.TrimPrefix(trimmed, "id:"))
 		d.mu.RLock()
 		cached, ok := d.idMetaCache[id]
@@ -1315,7 +1315,7 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 }
 
 func (d *Driver) ResolveStream(ctx context.Context, ref, _ string) (*vfsplugin.StreamResolution, error) {
-	entry, _, err := d.resolveRef(ctx, ref)
+	entry, resolvedPath, err := d.resolveRef(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -1362,8 +1362,15 @@ func (d *Driver) ResolveStream(ctx context.Context, ref, _ string) (*vfsplugin.S
 		}
 	}
 
+	fileName := strings.TrimSpace(entry.Name)
+	if fileName == "" && resolvedPath != "" && resolvedPath != "/" {
+		if base := path.Base(resolvedPath); base != "." && base != "/" {
+			fileName = base
+		}
+	}
 	return &vfsplugin.StreamResolution{
 		URL:         finalURL,
+		FileName:    fileName,
 		Ref:         entry.ID,
 		Mode:        d.streamMode,
 		InsecureTLS: d.insecureTLS,

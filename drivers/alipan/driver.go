@@ -120,6 +120,7 @@ type Driver struct {
 	userID        string
 	nickName      string
 	pathIDCache   map[string]string
+	idNameCache   map[string]string
 	resolvedRoot  bool
 	effectiveRoot string
 }
@@ -200,6 +201,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 		accessToken:   accessTok,
 		refreshToken:  refreshTok,
 		pathIDCache:   make(map[string]string),
+		idNameCache:   make(map[string]string),
 	}
 	d.loadCachedState()
 	return d, nil
@@ -579,7 +581,7 @@ func (d *Driver) resolveRef(ctx context.Context, ref string) (string, string, er
 	if strings.HasPrefix(trimmed, "id:") {
 		return strings.TrimSpace(strings.TrimPrefix(trimmed, "id:")), "", nil
 	}
-	if !strings.HasPrefix(trimmed, "/") {
+	if !strings.HasPrefix(trimmed, "/") && !strings.Contains(trimmed, "/") {
 		return trimmed, "", nil
 	}
 	clean := vfsplugin.CleanPath(trimmed)
@@ -646,6 +648,9 @@ func (d *Driver) List(ctx context.Context, dirRef string) ([]vfsplugin.Entry, er
 		if basePath != "" && e.Path != "" {
 			d.pathIDCache[e.Path] = f.FileID
 		}
+		if e.Name != "" {
+			d.idNameCache[f.FileID] = e.Name
+		}
 	}
 	d.mu.Unlock()
 	sortEntries(entries)
@@ -702,6 +707,9 @@ func (d *Driver) walkPathFrom(ctx context.Context, startID, startPath, targetCle
 			it := &items[i]
 			name := firstNonEmpty(it.Name, it.FileName)
 			d.pathIDCache[vfsplugin.CleanPath(path.Join(curPath, name))] = it.FileID
+			if name != "" {
+				d.idNameCache[it.FileID] = name
+			}
 			if name == seg {
 				matched = it
 			}
@@ -1141,7 +1149,7 @@ func (d *Driver) ResolveStream(ctx context.Context, ref, _ string) (*vfsplugin.S
 	if err != nil {
 		return nil, err
 	}
-	fileID, _, err := d.resolveRef(ctx, ref)
+	fileID, resolvedPath, err := d.resolveRef(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -1164,8 +1172,15 @@ func (d *Driver) ResolveStream(ctx context.Context, ref, _ string) (*vfsplugin.S
 	if u == "" {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "阿里云盘返回空下载链接")
 	}
+	fileName := baseNameFromPath(resolvedPath)
+	if fileName == "" {
+		d.mu.RLock()
+		fileName = d.idNameCache[fileID]
+		d.mu.RUnlock()
+	}
 	return &vfsplugin.StreamResolution{
 		URL:         u,
+		FileName:    fileName,
 		Ref:         fileID,
 		Mode:        d.streamMode,
 		InsecureTLS: d.insecureTLS,
@@ -1173,6 +1188,18 @@ func (d *Driver) ResolveStream(ctx context.Context, ref, _ string) (*vfsplugin.S
 		Account:     d.name,
 		DriverType:  "alipan",
 	}, nil
+}
+
+func baseNameFromPath(p string) string {
+	clean := strings.TrimSpace(p)
+	if clean == "" || clean == "/" {
+		return ""
+	}
+	base := path.Base(clean)
+	if base == "." || base == "/" {
+		return ""
+	}
+	return base
 }
 
 func (d *Driver) ExecuteAction(ctx context.Context, actionID string, _ map[string]any) (*vfsplugin.ActionResponse, error) {
@@ -1211,6 +1238,7 @@ func (d *Driver) clearPathCache() {
 	rootID := d.effectiveRoot
 	resolved := d.resolvedRoot
 	d.pathIDCache = make(map[string]string)
+	d.idNameCache = make(map[string]string)
 	if resolved {
 		d.pathIDCache["/"] = rootID
 	}

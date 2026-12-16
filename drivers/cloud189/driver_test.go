@@ -206,8 +206,12 @@ func TestDriverCloud189EndToEnd(t *testing.T) {
 
 	// Verify 302 first-hop resolution returns final CDN Location.
 	stream, err := drv.ResolveStream(ctx, "/Movies/4k.mkv", "Infuse")
-	if err != nil || stream.Mode != vfsplugin.StreamModeRedirect || !strings.Contains(stream.URL, "cdn.cloud189.test/real-video.mkv") {
+	if err != nil || stream.Mode != vfsplugin.StreamModeRedirect || !strings.Contains(stream.URL, "cdn.cloud189.test/real-video.mkv") || stream.FileName != "4k.mkv" {
 		t.Fatalf("unexpected ResolveStream: %+v err=%v", stream, err)
+	}
+	relStream, err := drv.ResolveStream(ctx, "Movies/4k.mkv", "Infuse")
+	if err != nil || relStream.FileName != "4k.mkv" || !strings.Contains(relStream.URL, "cdn.cloud189.test/real-video.mkv") {
+		t.Fatalf("unexpected relative-path ResolveStream: %+v err=%v", relStream, err)
 	}
 
 	tree, err := drv.ExportTreeEntries(ctx, "/", "/", 5*time.Second)

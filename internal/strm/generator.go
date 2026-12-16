@@ -329,8 +329,12 @@ func WriteStrmFilesDetailed(redirectHost string, mode string, stripPrefix int, a
 		content := fmt.Sprintf("%s/strm/api/302?path=%s",
 			redirectHost, escapeStrmQueryValue(entry.Path))
 		if strings.TrimSpace(entry.StorageName) != "" {
+			storagePath := strings.TrimSpace(entry.Path)
+			if storagePath != "" && !strings.HasPrefix(storagePath, "/") {
+				storagePath = "/" + storagePath
+			}
 			content = fmt.Sprintf("%s/strm/api/302?storage=%s&path=%s",
-				redirectHost, escapeStrmQueryValue(strings.TrimSpace(entry.StorageName)), escapeStrmQueryValue(entry.Path))
+				redirectHost, escapeStrmQueryValue(strings.TrimSpace(entry.StorageName)), escapeStrmQueryValue(storagePath))
 		} else if preferPickCode && entry.PickCode != "" {
 			content = fmt.Sprintf("%s/strm/api/302?pickcode=%s&path=%s",
 				redirectHost, escapeStrmQueryValue(entry.PickCode), escapeStrmQueryValue(entry.Path))

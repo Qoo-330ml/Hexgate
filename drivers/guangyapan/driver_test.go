@@ -236,8 +236,12 @@ func TestDriverGuangyaPanEndToEnd(t *testing.T) {
 	}
 
 	stream, err := drv.ResolveStream(ctx, "/Anime/ep01.mkv", "Infuse/8")
-	if err != nil || stream.Mode != vfsplugin.StreamModeRedirect || !strings.Contains(stream.URL, "cdn.guangyapan.test") || stream.CacheTTLSec != 900 {
+	if err != nil || stream.Mode != vfsplugin.StreamModeRedirect || !strings.Contains(stream.URL, "cdn.guangyapan.test") || stream.CacheTTLSec != 900 || stream.FileName != "ep01.mkv" {
 		t.Fatalf("unexpected stream: %+v err=%v", stream, err)
+	}
+	relStream, err := drv.ResolveStream(ctx, "Anime/ep01.mkv", "Infuse/8")
+	if err != nil || relStream.FileName != "ep01.mkv" || !strings.Contains(relStream.URL, "cdn.guangyapan.test") {
+		t.Fatalf("unexpected relative-path stream: %+v err=%v", relStream, err)
 	}
 
 	tree, err := drv.ExportTreeEntries(ctx, "/", "/", 5*time.Second)

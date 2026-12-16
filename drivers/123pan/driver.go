@@ -63,6 +63,7 @@ type Driver struct {
 
 	mu            sync.RWMutex
 	pathIDCache   map[string]int64
+	idNameCache   map[int64]string
 	resolvedRoot  bool
 	effectiveRoot int64
 	lastSavedTok  string
@@ -152,6 +153,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 		insecureTLS:   cfg.InsecureTLS,
 		statePath:     statePath,
 		pathIDCache:   make(map[string]int64),
+		idNameCache:   make(map[int64]string),
 	}
 	d.loadCachedToken()
 	return d, nil
@@ -339,6 +341,9 @@ func (d *Driver) List(ctx context.Context, dirRef string) ([]vfsplugin.Entry, er
 		if basePath != "" && entry.Path != "" {
 			d.pathIDCache[entry.Path] = f.FileID
 		}
+		if f.Filename != "" {
+			d.idNameCache[f.FileID] = f.Filename
+		}
 	}
 	d.mu.Unlock()
 	sortEntries(entries)
@@ -400,6 +405,9 @@ func (d *Driver) walkPathFrom(ctx context.Context, startID int64, startPath, tar
 			item := &items[i]
 			itemPath := vfsplugin.CleanPath(path.Join(curPath, item.Filename))
 			d.pathIDCache[itemPath] = item.FileID
+			if item.Filename != "" {
+				d.idNameCache[item.FileID] = item.Filename
+			}
 			if item.Filename == seg {
 				matched = item
 			}
@@ -702,7 +710,7 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 }
 
 func (d *Driver) ResolveStream(ctx context.Context, ref, _ string) (*vfsplugin.StreamResolution, error) {
-	fileID, err := d.resolveAnyRef(ctx, ref)
+	fileID, resolvedPath, err := d.resolveDirRef(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -727,8 +735,15 @@ func (d *Driver) ResolveStream(ctx context.Context, ref, _ string) (*vfsplugin.S
 	if downloadURL == "" {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "123云盘返回空下载链接")
 	}
+	fileName := baseNameFromPath(resolvedPath)
+	if fileName == "" {
+		d.mu.RLock()
+		fileName = d.idNameCache[fileID]
+		d.mu.RUnlock()
+	}
 	return &vfsplugin.StreamResolution{
 		URL:         downloadURL,
+		FileName:    fileName,
 		Ref:         strconv.FormatInt(fileID, 10),
 		Mode:        d.streamMode,
 		InsecureTLS: d.insecureTLS,
@@ -736,6 +751,18 @@ func (d *Driver) ResolveStream(ctx context.Context, ref, _ string) (*vfsplugin.S
 		Account:     d.name,
 		DriverType:  "123pan",
 	}, nil
+}
+
+func baseNameFromPath(p string) string {
+	clean := strings.TrimSpace(p)
+	if clean == "" || clean == "/" {
+		return ""
+	}
+	base := path.Base(clean)
+	if base == "." || base == "/" {
+		return ""
+	}
+	return base
 }
 
 func (d *Driver) ExecuteAction(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error) {
@@ -842,6 +869,7 @@ func (d *Driver) clearPathCache() {
 	rootID := d.effectiveRoot
 	resolved := d.resolvedRoot
 	d.pathIDCache = make(map[string]int64)
+	d.idNameCache = make(map[int64]string)
 	if resolved {
 		d.pathIDCache["/"] = rootID
 	}

@@ -239,10 +239,14 @@ func TestDriver123PanEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected StatByID: %+v err=%v", stByID, err)
 	}
 
-	// ResolveStream 302
+	// ResolveStream 302 (both leading-slash and relative path)
 	stream, err := drv.ResolveStream(ctx, "/Movies/demo.mkv", "Infuse/8")
-	if err != nil || stream.Mode != vfsplugin.StreamModeRedirect || !strings.Contains(stream.URL, "cdn.123pan.test") {
+	if err != nil || stream.Mode != vfsplugin.StreamModeRedirect || !strings.Contains(stream.URL, "cdn.123pan.test") || stream.FileName != "demo.mkv" {
 		t.Fatalf("unexpected ResolveStream: %+v err=%v", stream, err)
+	}
+	relStream, err := drv.ResolveStream(ctx, "Movies/demo.mkv", "Infuse/8")
+	if err != nil || relStream.FileName != "demo.mkv" || !strings.Contains(relStream.URL, "cdn.123pan.test") {
+		t.Fatalf("unexpected relative-path ResolveStream: %+v err=%v", relStream, err)
 	}
 
 	// ExportTreeEntries
