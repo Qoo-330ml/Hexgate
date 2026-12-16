@@ -4,9 +4,15 @@ import test from "node:test"
 import {
   addDaysToISODate,
   buildMonthCalendarCells,
+  buildWeekDates,
+  diffISODays,
   formatEpisodeLabel,
+  formatEpisodeRangeLabel,
   formatScheduleDayLabel,
+  formatScheduleDayParts,
   formatShortAirDate,
+  getMondayOfISOWeek,
+  groupDayEntriesByShow,
   groupScheduleEntriesByDate,
 } from "./scheduleUtils.ts"
 
@@ -55,4 +61,50 @@ test("groups schedule entries chronologically by air_date", () => {
   assert.deepEqual(groups[0].items.map(i => i.id), [2])
   assert.equal(groups[1].date, "2026-12-16")
   assert.deepEqual(groups[1].items.map(i => i.id), [1, 3])
+})
+
+test("groups day entries by subscription and formats episode ranges", () => {
+  const grouped = groupDayEntriesByShow([
+    { subscription_id: 101, kind: "tv", season_number: 1, episode_number: 22 },
+    { subscription_id: 102, kind: "tv", season_number: 1, episode_number: 11 },
+    { subscription_id: 101, kind: "tv", season_number: 1, episode_number: 20 },
+    { subscription_id: 101, kind: "tv", season_number: 1, episode_number: 21 },
+  ])
+  assert.equal(grouped.length, 2)
+  assert.equal(grouped[0].subscriptionId, 101)
+  assert.deepEqual(grouped[0].items.map(i => i.episode_number), [20, 21, 22])
+  assert.equal(formatEpisodeRangeLabel(grouped[0].items), "S01E20–22")
+  assert.equal(formatEpisodeRangeLabel(grouped[1].items), "S01E11")
+
+  assert.equal(
+    formatEpisodeRangeLabel([
+      { kind: "tv", season_number: 1, episode_number: 3 },
+      { kind: "tv", season_number: 1, episode_number: 6 },
+    ]),
+    "S01 · 2 集",
+  )
+  assert.equal(
+    formatEpisodeRangeLabel([{ kind: "movie", season_number: 0, episode_number: 0 }]),
+    "正片",
+  )
+})
+
+test("computes Monday-first ISO weeks and day heading parts", () => {
+  assert.equal(diffISODays("2026-12-18", "2026-12-16"), 2)
+  assert.equal(getMondayOfISOWeek("2026-12-16"), "2026-12-14")
+  assert.equal(getMondayOfISOWeek("2026-12-20"), "2026-12-14")
+
+  const thisWeek = buildWeekDates("2026-12-16", 0)
+  assert.equal(thisWeek.length, 7)
+  assert.equal(thisWeek[0], "2026-12-14")
+  assert.equal(thisWeek[6], "2026-12-20")
+
+  const nextWeek = buildWeekDates("2026-12-16", 1)
+  assert.equal(nextWeek[0], "2026-12-21")
+  assert.equal(nextWeek[6], "2026-12-27")
+
+  assert.deepEqual(formatScheduleDayParts("2026-12-16", "2026-12-16"), { title: "今天", subtitle: "12月16日 周三" })
+  assert.deepEqual(formatScheduleDayParts("2026-12-17", "2026-12-16"), { title: "明天", subtitle: "12月17日 周四" })
+  assert.deepEqual(formatScheduleDayParts("2026-12-18", "2026-12-16"), { title: "后天", subtitle: "12月18日 周五" })
+  assert.deepEqual(formatScheduleDayParts("2026-12-22", "2026-12-16"), { title: "12月22日", subtitle: "周二 · 6天后" })
 })

@@ -58,7 +58,22 @@ const MOVIE_PHASE_META: Record<string, { label: string; variant: "outline" | "wa
   completed: { label: "已入库", variant: "success" },
 }
 
-export default function ScheduleReschedulesCard() {
+interface Props {
+  variant?: "default" | "compact"
+  onOpenSubscription?: (subscriptionId: number) => void
+}
+
+function shortMMDD(dateStr?: string): string {
+  if (!dateStr) return "待定"
+  const parts = dateStr.split("-")
+  if (parts.length === 3) return `${parts[1]}-${parts[2]}`
+  return dateStr
+}
+
+export default function ScheduleReschedulesCard({
+  variant = "default",
+  onOpenSubscription,
+}: Props = {}) {
   const { toast } = useToast()
   const [rescheduled, setRescheduled] = useState<RescheduleItem[]>([])
   const [movieScheds, setMovieScheds] = useState<MovieScheduleItem[]>([])
@@ -100,6 +115,130 @@ export default function ScheduleReschedulesCard() {
     } catch (err) {
       toast({ variant: "error", text: getErrorMessage(err, "解锁失败") })
     }
+  }
+
+  if (variant === "compact") {
+    return (
+      <div className="rounded-2xl border border-border bg-card/90 p-3.5 shadow-[var(--hg-shadow-card)] space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <CalendarClock className="h-3.5 w-3.5 text-primary" />
+            <h3 className="text-[12.5px] font-semibold text-foreground">排播与调度监控</h3>
+          </div>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            className="h-6 w-6 text-muted-foreground"
+            onClick={() => void refresh()}
+            disabled={loading}
+            title="刷新排播改期与抢占锁"
+          >
+            <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+          </Button>
+        </div>
+
+        {/* Section 1: Reschedules */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+            <span>排播改期</span>
+            <span className="tabular-nums">{rescheduled.length}</span>
+          </div>
+          {rescheduled.length === 0 ? (
+            <p className="text-[11px] text-muted-foreground/75">暂无改期记录</p>
+          ) : (
+            <div className="space-y-1 max-h-36 overflow-y-auto">
+              {rescheduled.map(item => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onOpenSubscription?.(item.subscription_id)}
+                  className="flex w-full items-center justify-between gap-2 rounded-lg bg-secondary/70 px-2 py-1.5 text-left text-[11.5px] transition-colors hover:bg-secondary cursor-pointer"
+                  title={`${item.title} S${String(item.season_number).padStart(2, "0")}E${String(item.episode_number).padStart(2, "0")}：${item.previous_air_date} → ${item.air_date}`}
+                >
+                  <span className="min-w-0 truncate font-medium text-foreground">
+                    {item.title} S{String(item.season_number).padStart(2, "0")}E{String(item.episode_number).padStart(2, "0")}
+                  </span>
+                  <span className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-700 dark:text-amber-300 tabular-nums">
+                    {shortMMDD(item.previous_air_date)}→{shortMMDD(item.air_date)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Section 2: Movie schedules */}
+        <div className="space-y-1.5 border-t border-border/70 pt-2.5">
+          <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+            <span>电影档期</span>
+            <span className="tabular-nums">{movieScheds.length}</span>
+          </div>
+          {movieScheds.length === 0 ? (
+            <p className="text-[11px] text-muted-foreground/75">暂无电影调度</p>
+          ) : (
+            <div className="space-y-1 max-h-36 overflow-y-auto">
+              {movieScheds.map(ms => {
+                const meta = MOVIE_PHASE_META[ms.phase] || { label: ms.phase, variant: "outline" as const }
+                return (
+                  <button
+                    key={ms.id}
+                    type="button"
+                    onClick={() => onOpenSubscription?.(ms.subscription_id)}
+                    className="flex w-full items-center justify-between gap-2 rounded-lg bg-secondary/70 px-2 py-1.5 text-left text-[11.5px] transition-colors hover:bg-secondary cursor-pointer"
+                    title={`${ms.title || `订阅 #${ms.subscription_id}`} · 档期 ${ms.release_date || "待定"}`}
+                  >
+                    <span className="min-w-0 truncate font-medium text-foreground">
+                      {ms.title || `订阅 #${ms.subscription_id}`}
+                    </span>
+                    <Badge variant={meta.variant} className="shrink-0 text-[10px]">
+                      {meta.label}
+                    </Badge>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Section 3: Active claims */}
+        <div className="space-y-1.5 border-t border-border/70 pt-2.5">
+          <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+            <span>活跃抢占锁</span>
+            <span className="tabular-nums">{claims.length}</span>
+          </div>
+          {claims.length === 0 ? (
+            <p className="text-[11px] text-muted-foreground/75">当前无活跃并发锁</p>
+          ) : (
+            <div className="space-y-1 max-h-36 overflow-y-auto">
+              {claims.map(c => (
+                <div
+                  key={c.id}
+                  className="flex items-center justify-between gap-2 rounded-lg bg-secondary/70 px-2 py-1.5 text-[11.5px]"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-mono text-[11px] font-medium text-foreground">
+                      {c.scope_key} · E{String(c.episode).padStart(2, "0")}
+                    </div>
+                    <div className="truncate text-[10px] text-muted-foreground">
+                      {c.source_type} · {c.owner}
+                    </div>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    className="h-6 px-1.5 text-[10.5px] text-primary shrink-0"
+                    onClick={() => void releaseClaim(c.id)}
+                  >
+                    <Unlock className="h-3 w-3" />
+                    解锁
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    )
   }
 
   return (
