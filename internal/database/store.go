@@ -41,6 +41,7 @@ type Store struct {
 	CustomPTAdapters     *CustomPTSiteAdapterStore
 	BindingGenerations   *BindingGenerationStore
 	StrmLifeEvents       *StrmLifeEventStore
+	MediaSegments        *MediaSegmentStore
 	logger               *zap.SugaredLogger
 	debug115Mode         atomic.Bool
 	systemLogHook        func(level, category, message string, metadata any)
@@ -101,6 +102,7 @@ func InitStore(cfg Config, logger *zap.SugaredLogger) (*Store, error) {
 		CustomPTAdapters:     NewCustomPTSiteAdapterStore(),
 		BindingGenerations:   NewBindingGenerationStore(),
 		StrmLifeEvents:       NewStrmLifeEventStore(),
+		MediaSegments:        NewMediaSegmentStore(),
 		logger:               logger,
 	}
 

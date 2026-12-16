@@ -322,6 +322,52 @@ type EmbyConfig struct {
 	EventNotifyEnabled        bool                         `yaml:"event_notify_enabled" json:"event_notify_enabled"`
 	EventNotifyEvents         []string                     `yaml:"event_notify_events" json:"event_notify_events"`
 	AdditionalServers         []EmbyAdditionalServerConfig `yaml:"additional_servers" json:"additional_servers"`
+	MediaSegments             EmbyMediaSegmentsConfig      `yaml:"media_segments,omitempty" json:"media_segments,omitempty"`
+}
+
+// EmbyMediaSegmentsConfig 控制 Emby 网关 /MediaSegments/{item_id} 片头片尾透明注入与双源回填。
+type EmbyMediaSegmentsConfig struct {
+	Enabled        *bool  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	IntroDBEnabled *bool  `yaml:"introdb_enabled,omitempty" json:"introdb_enabled,omitempty"`
+	IntroDBBaseURL string `yaml:"introdb_base_url,omitempty" json:"introdb_base_url,omitempty"`
+	TODBEnabled    bool   `yaml:"todb_enabled,omitempty" json:"todb_enabled,omitempty"`
+	TODBBaseURL    string `yaml:"todb_base_url,omitempty" json:"todb_base_url,omitempty"`
+	TODBAPIKey     string `yaml:"todb_api_key,omitempty" json:"todb_api_key,omitempty"`
+	MergeChapters  bool   `yaml:"merge_chapters,omitempty" json:"merge_chapters,omitempty"`
+}
+
+func (c EmbyMediaSegmentsConfig) IsEnabled() bool {
+	return c.Enabled == nil || *c.Enabled
+}
+
+func (c EmbyMediaSegmentsConfig) IsIntroDBEnabled() bool {
+	if !c.IsEnabled() {
+		return false
+	}
+	return c.IntroDBEnabled == nil || *c.IntroDBEnabled
+}
+
+func (c EmbyMediaSegmentsConfig) EffectiveIntroDBBaseURL() string {
+	base := strings.TrimRight(strings.TrimSpace(c.IntroDBBaseURL), "/")
+	if base == "" {
+		return "https://api.introdb.app"
+	}
+	return base
+}
+
+func (c EmbyMediaSegmentsConfig) IsTODBEnabled() bool {
+	if !c.IsEnabled() {
+		return false
+	}
+	return c.TODBEnabled || strings.TrimSpace(c.TODBAPIKey) != ""
+}
+
+func (c EmbyMediaSegmentsConfig) EffectiveTODBBaseURL() string {
+	base := strings.TrimRight(strings.TrimSpace(c.TODBBaseURL), "/")
+	if base == "" {
+		return "https://api.theintrodb.org"
+	}
+	return base
 }
 
 func (e EmbyConfig) IsPlaybackPreheatEnabled() bool {

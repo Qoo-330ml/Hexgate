@@ -245,6 +245,16 @@ export interface IPLocationConfig {
   cache_ttl: number
 }
 
+export interface EmbyMediaSegmentsConfig {
+  enabled: boolean
+  introdb_enabled: boolean
+  introdb_base_url: string
+  todb_enabled: boolean
+  todb_base_url: string
+  todb_api_key: string
+  merge_chapters: boolean
+}
+
 export interface ConfigData {
   cookies: {
     cache_ttl: number
@@ -288,6 +298,7 @@ export interface ConfigData {
     event_notify_enabled: boolean
     event_notify_events: string[]
     additional_servers: AdditionalEmbyServerConfig[]
+    media_segments: EmbyMediaSegmentsConfig
   }
   emby_monitor: EmbyMonitorConfig
   ip_location: IPLocationConfig
@@ -511,6 +522,15 @@ export const defaultConfig: ConfigData = {
       "library.scan",
     ],
     additional_servers: [],
+    media_segments: {
+      enabled: true,
+      introdb_enabled: true,
+      introdb_base_url: "https://api.introdb.app",
+      todb_enabled: false,
+      todb_base_url: "https://api.theintrodb.org",
+      todb_api_key: "",
+      merge_chapters: false,
+    },
   },
   emby_monitor: {
     enabled: false,
@@ -671,6 +691,15 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       event_notify_enabled: data?.emby?.event_notify_enabled ?? defaultConfig.emby.event_notify_enabled,
       event_notify_events: data?.emby?.event_notify_events ?? defaultConfig.emby.event_notify_events,
       additional_servers: Array.isArray(data?.emby?.additional_servers) ? data.emby.additional_servers : defaultConfig.emby.additional_servers,
+      media_segments: {
+        enabled: data?.emby?.media_segments?.enabled ?? defaultConfig.emby.media_segments.enabled,
+        introdb_enabled: data?.emby?.media_segments?.introdb_enabled ?? defaultConfig.emby.media_segments.introdb_enabled,
+        introdb_base_url: data?.emby?.media_segments?.introdb_base_url ?? defaultConfig.emby.media_segments.introdb_base_url,
+        todb_enabled: data?.emby?.media_segments?.todb_enabled ?? defaultConfig.emby.media_segments.todb_enabled,
+        todb_base_url: data?.emby?.media_segments?.todb_base_url ?? defaultConfig.emby.media_segments.todb_base_url,
+        todb_api_key: data?.emby?.media_segments?.todb_api_key ?? defaultConfig.emby.media_segments.todb_api_key,
+        merge_chapters: data?.emby?.media_segments?.merge_chapters ?? defaultConfig.emby.media_segments.merge_chapters,
+      },
     },
     emby_monitor: {
       ...((data?.emby_monitor ?? {}) as Record<string, unknown>),

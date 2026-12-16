@@ -30,6 +30,7 @@ function lazyWithReload<T extends React.ComponentType<unknown>>(loader: () => Pr
 }
 
 const loadLoginPage = () => import("@/pages/Login")
+const loadEmbyInviteRegisterPage = () => import("@/pages/EmbyInviteRegister")
 const loadDashboardPage = () => import("@/pages/Dashboard")
 const loadEmbyHub = () => import("@/pages/EmbyHub")
 const loadDiscoverHub = () => import("@/pages/DiscoverHub")
@@ -39,6 +40,7 @@ const loadLogsPage = () => import("@/pages/Logs")
 const loadSettingsCenter = () => import("@/pages/SettingsCenter")
 
 const LoginPage = lazyWithReload(loadLoginPage)
+const EmbyInviteRegisterPage = lazyWithReload(loadEmbyInviteRegisterPage)
 const DashboardPage = lazyWithReload(loadDashboardPage)
 const EmbyHub = lazyWithReload(loadEmbyHub)
 const DiscoverHub = lazyWithReload(loadDiscoverHub)
@@ -99,6 +101,7 @@ export default function App() {
         <Suspense fallback={<PageLoading />}>
           <Routes>
             <Route path="/login" element={<LoginPage />} />
+            <Route path="/invite/:token" element={<EmbyInviteRegisterPage />} />
             <Route path="/" element={<ProtectedRoute><Layout /></ProtectedRoute>}>
               {/* Unified macOS Sequoia Workspaces */}
               <Route index element={<DashboardPage />} />

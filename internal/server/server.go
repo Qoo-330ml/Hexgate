@@ -141,6 +141,7 @@ func Run(opts Options) {
 
 	initCronScheduler()
 	initStrmLifeEventSupport()
+	startMediaSegmentBackfillWorker()
 	reloadEmbySessionMonitor()
 	startSubscriptionWorker()
 	startHexPoolManager()

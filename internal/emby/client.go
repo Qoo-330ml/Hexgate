@@ -1522,6 +1522,176 @@ func (c *Client) SetUserDisabled(ctx context.Context, userID string, disabled bo
 	return c.post(ctx, "/Users/"+url.PathEscape(userID)+"/Policy", policy)
 }
 
+// SetUserLibraryPolicy 更新指定 Emby 用户的媒体库可见范围（全库或指定库列表）。
+func (c *Client) SetUserLibraryPolicy(ctx context.Context, userID string, enableAllFolders bool, enabledFolderIDs []string) error {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return fmt.Errorf("Emby 用户 ID 为空")
+	}
+	policy := map[string]any{}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("/Users/"+url.PathEscape(userID)), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Emby-Token", c.apiKey)
+	resp, err := c.do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("Emby HTTP %d", resp.StatusCode)
+	}
+	var raw struct {
+		Policy map[string]any `json:"Policy"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return err
+	}
+	if raw.Policy != nil {
+		policy = raw.Policy
+	}
+	policy["EnableAllFolders"] = enableAllFolders
+	if enableAllFolders {
+		policy["EnabledFolders"] = []string{}
+	} else {
+		clean := make([]string, 0, len(enabledFolderIDs))
+		for _, id := range enabledFolderIDs {
+			if trimmed := strings.TrimSpace(id); trimmed != "" {
+				clean = append(clean, trimmed)
+			}
+		}
+		policy["EnabledFolders"] = clean
+	}
+	return c.post(ctx, "/Users/"+url.PathEscape(userID)+"/Policy", policy)
+}
+
+// DeleteUser 删除指定 Emby 用户（用于邀请注册中途策略写入失败时的回滚）。
+func (c *Client) DeleteUser(ctx context.Context, userID string) error {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return fmt.Errorf("Emby 用户 ID 为空")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.endpoint("/Users/"+url.PathEscape(userID)), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Emby-Token", c.apiKey)
+	resp, err := c.do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("Emby HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// ItemDetailMeta 是用于片头片尾匹配的单条目元数据快照。
+type ItemDetailMeta struct {
+	ID            string
+	Type          string
+	Name          string
+	SeriesID      string
+	SeriesName    string
+	SeasonNumber  int
+	EpisodeNumber int
+	IMDBID        string
+	TMDBID        int
+}
+
+// ItemDetailMetadata 查询单个 Emby 条目及其所属剧集的 IMDB / TMDB ProviderIds 与季集号。
+func (c *Client) ItemDetailMetadata(ctx context.Context, itemID string) (*ItemDetailMeta, error) {
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		return nil, fmt.Errorf("Emby 条目 ID 为空")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("/Items"), nil)
+	if err != nil {
+		return nil, err
+	}
+	q := req.URL.Query()
+	q.Set("Ids", itemID)
+	q.Set("Fields", "ProviderIds,SeriesId,SeriesName,ParentIndexNumber,IndexNumber")
+	req.URL.RawQuery = q.Encode()
+	req.Header.Set("X-Emby-Token", c.apiKey)
+	resp, err := c.do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("Emby HTTP %d", resp.StatusCode)
+	}
+	var raw struct {
+		Items []struct {
+			ID                string            `json:"Id"`
+			Type              string            `json:"Type"`
+			Name              string            `json:"Name"`
+			SeriesID          string            `json:"SeriesId"`
+			SeriesName        string            `json:"SeriesName"`
+			ParentIndexNumber int               `json:"ParentIndexNumber"`
+			IndexNumber       int               `json:"IndexNumber"`
+			ProviderIds       map[string]string `json:"ProviderIds"`
+		} `json:"Items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil, err
+	}
+	if len(raw.Items) == 0 {
+		return nil, nil
+	}
+	it := raw.Items[0]
+	meta := &ItemDetailMeta{
+		ID:            it.ID,
+		Type:          it.Type,
+		Name:          it.Name,
+		SeriesID:      it.SeriesID,
+		SeriesName:    it.SeriesName,
+		SeasonNumber:  it.ParentIndexNumber,
+		EpisodeNumber: it.IndexNumber,
+		IMDBID:        providerIDIgnoreCase(it.ProviderIds, "Imdb"),
+		TMDBID:        parseIntSafe(providerIDIgnoreCase(it.ProviderIds, "Tmdb")),
+	}
+	// Episode 本身的 ProviderIds 往往缺少剧集级 IMDB/TMDB，需要向上查 Series
+	if strings.EqualFold(meta.Type, "Episode") && meta.SeriesID != "" && (meta.IMDBID == "" || meta.TMDBID == 0) {
+		if seriesMeta, err := c.ItemProviderIDs(ctx, meta.SeriesID); err == nil && seriesMeta != nil {
+			if meta.IMDBID == "" {
+				if imdb := providerIDIgnoreCase(seriesMeta.ProviderIDs, "Imdb"); imdb != "" {
+					meta.IMDBID = imdb
+				}
+			}
+			if meta.TMDBID == 0 {
+				if tmdb := parseIntSafe(providerIDIgnoreCase(seriesMeta.ProviderIDs, "Tmdb")); tmdb > 0 {
+					meta.TMDBID = tmdb
+				}
+			}
+		}
+	}
+	return meta, nil
+}
+
+func providerIDIgnoreCase(m map[string]string, target string) string {
+	for k, v := range m {
+		if strings.EqualFold(strings.TrimSpace(k), target) {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func parseIntSafe(raw string) int {
+	n := 0
+	for _, ch := range strings.TrimSpace(raw) {
+		if ch < '0' || ch > '9' {
+			return 0
+		}
+		n = n*10 + int(ch-'0')
+	}
+	return n
+}
+
 func (c *Client) UpdateUser(ctx context.Context, userID, name string) error {
 	userID = strings.TrimSpace(userID)
 	name = strings.TrimSpace(name)

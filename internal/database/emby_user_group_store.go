@@ -112,6 +112,29 @@ func (s *EmbyInviteStore) Get(db *gorm.DB, code string) (*EmbyInvite, error) {
 	return &invite, nil
 }
 
+func (s *EmbyInviteStore) GetByTokenHash(db *gorm.DB, tokenHash string) (*EmbyInvite, error) {
+	var invite EmbyInvite
+	if err := db.Where("token_hash = ? AND token_hash <> ''", tokenHash).First(&invite).Error; err != nil {
+		return nil, err
+	}
+	return &invite, nil
+}
+
+func (s *EmbyInviteStore) MarkInvitee(db *gorm.DB, code, userID, userName string) error {
+	return db.Model(&EmbyInvite{}).Where("code = ?", code).Updates(map[string]any{
+		"invitee_emby_user_id":   userID,
+		"invitee_emby_user_name": userName,
+		"updated_at":             time.Now(),
+	}).Error
+}
+
+func (s *EmbyInviteStore) Revoke(db *gorm.DB, code string) error {
+	return db.Model(&EmbyInvite{}).Where("code = ?", code).Updates(map[string]any{
+		"is_active":  false,
+		"updated_at": time.Now(),
+	}).Error
+}
+
 func (s *EmbyInviteStore) List(db *gorm.DB) ([]EmbyInvite, error) {
 	var invites []EmbyInvite
 	err := db.Order("created_at DESC").Find(&invites).Error

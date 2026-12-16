@@ -480,20 +480,28 @@ type EmbyUserGroupMember struct {
 func (EmbyUserGroupMember) TableName() string { return "emby_user_group_members" }
 
 type EmbyInvite struct {
-	Code              string     `gorm:"primaryKey;size:32" json:"code"`
-	ExpiresAt         time.Time  `gorm:"index:idx_emby_invites_expires" json:"expires_at"`
-	MaxUses           int        `json:"max_uses"`
-	UsedCount         int        `json:"used_count"`
-	GroupID           string     `gorm:"size:64" json:"group_id"`
-	AccountExpiryDate *time.Time `json:"account_expiry_date,omitempty"`
-	InviterEmbyUserID string     `gorm:"index;size:128" json:"inviter_emby_user_id"`
-	InviteeEmbyUserID string     `gorm:"index;size:128" json:"invitee_emby_user_id"`
-	CostGranules      int64      `json:"cost_granules"`
-	IsActive          bool       `gorm:"default:true" json:"is_active"`
-	CreatedBy         string     `gorm:"size:128" json:"created_by"`
-	CreatedAt         time.Time  `gorm:"autoCreateTime" json:"created_at"`
-	UpdatedAt         time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
-	UsedAt            *time.Time `json:"used_at"`
+	Code                    string     `gorm:"primaryKey;size:32" json:"code"`
+	TokenHash               string     `gorm:"index:idx_emby_invites_token_hash;size:64" json:"-"`
+	TokenPrefix             string     `gorm:"size:16" json:"token_prefix"`
+	ExpiresAt               time.Time  `gorm:"index:idx_emby_invites_expires" json:"expires_at"`
+	MaxUses                 int        `json:"max_uses"`
+	UsedCount               int        `json:"used_count"`
+	GroupID                 string     `gorm:"size:64" json:"group_id"`
+	LibraryScope            string     `gorm:"size:16;default:all" json:"library_scope"`
+	AllowedLibraryIDsJSON   string     `gorm:"type:text" json:"allowed_library_ids_json"`
+	AllowedLibraryNamesJSON string     `gorm:"type:text" json:"allowed_library_names_json"`
+	AccountValidDays        int        `json:"account_valid_days"`
+	AccountExpiryDate       *time.Time `json:"account_expiry_date,omitempty"`
+	InviterEmbyUserID       string     `gorm:"index;size:128" json:"inviter_emby_user_id"`
+	InviteeEmbyUserID       string     `gorm:"index;size:128" json:"invitee_emby_user_id"`
+	InviteeEmbyUserName     string     `gorm:"size:128" json:"invitee_emby_user_name"`
+	CostGranules            int64      `json:"cost_granules"`
+	Note                    string     `gorm:"size:255" json:"note"`
+	IsActive                bool       `gorm:"default:true" json:"is_active"`
+	CreatedBy               string     `gorm:"size:128" json:"created_by"`
+	CreatedAt               time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt               time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+	UsedAt                  *time.Time `json:"used_at"`
 }
 
 func (EmbyInvite) TableName() string { return "emby_invites" }
@@ -729,3 +737,84 @@ type StrmLifeEventProcessed struct {
 }
 
 func (StrmLifeEventProcessed) TableName() string { return "strm_life_event_processed" }
+
+// MediaSegment 缓存剧集/影片的片头片尾跳过时间段（intro / recap / credits / preview）。
+type MediaSegment struct {
+	ID            uint      `gorm:"primaryKey" json:"id"`
+	ItemID        string    `gorm:"uniqueIndex:idx_media_segments_item_type;size:128;not null" json:"item_id"`
+	SegmentType   string    `gorm:"uniqueIndex:idx_media_segments_item_type;size:32;not null" json:"segment_type"`
+	SeriesID      string    `gorm:"index;size:128" json:"series_id"`
+	SeriesKey     string    `gorm:"index:idx_media_segments_series_ep;size:128" json:"series_key"`
+	SeriesName    string    `gorm:"size:255" json:"series_name"`
+	EpisodeName   string    `gorm:"size:255" json:"episode_name"`
+	IMDBID        string    `gorm:"index;size:64" json:"imdb_id"`
+	TMDBID        int       `gorm:"index" json:"tmdb_id"`
+	SeasonNumber  int       `gorm:"index:idx_media_segments_series_ep" json:"season_number"`
+	EpisodeNumber int       `gorm:"index:idx_media_segments_series_ep" json:"episode_number"`
+	StartMs       int64     `json:"start_ms"`
+	EndMs         int64     `json:"end_ms"`
+	Source        string    `gorm:"size:32;index" json:"source"` // manual | introdb | todb | upstream | none
+	Confidence    float64   `json:"confidence"`
+	Status        string    `gorm:"size:32;index" json:"status"` // ok | missing | anomaly
+	AnomalyReason string    `gorm:"size:255" json:"anomaly_reason"`
+	CheckedAt     time.Time `gorm:"index" json:"checked_at"`
+	CreatedAt     time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt     time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (MediaSegment) TableName() string { return "media_segments" }
+
+// MediaSeasonIntroMark 允许管理员按剧集某季从第 from_episode 集起手工覆盖片头跳过区间。
+type MediaSeasonIntroMark struct {
+	ID           uint      `gorm:"primaryKey" json:"id"`
+	SeriesKey    string    `gorm:"uniqueIndex:idx_media_season_intro_mark;size:128;not null" json:"series_key"`
+	SeriesName   string    `gorm:"size:255" json:"series_name"`
+	TMDBID       int       `gorm:"index" json:"tmdb_id"`
+	SeasonNumber int       `gorm:"uniqueIndex:idx_media_season_intro_mark;not null" json:"season_number"`
+	FromEpisode  int       `gorm:"uniqueIndex:idx_media_season_intro_mark;not null;default:1" json:"from_episode"`
+	IntroStartMs int64     `json:"intro_start_ms"`
+	IntroEndMs   int64     `json:"intro_end_ms"`
+	Note         string    `gorm:"size:255" json:"note"`
+	CreatedAt    time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt    time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (MediaSeasonIntroMark) TableName() string { return "media_season_intro_marks" }
+
+// SegmentSourceCircuitState 为 introdb / todb 等外部片头数据源独立维护熔断窗口与故障分类。
+type SegmentSourceCircuitState struct {
+	Source              string     `gorm:"primaryKey;size:32" json:"source"`
+	Category            string     `gorm:"size:32" json:"category"` // "" | transient | rate_limit | auth
+	ConsecutiveFailures int        `json:"consecutive_failures"`
+	OpenUntil           *time.Time `json:"open_until,omitempty"`
+	LastError           string     `gorm:"size:512" json:"last_error"`
+	LastStatusCode      int        `json:"last_status_code"`
+	LastFailureAt       *time.Time `json:"last_failure_at,omitempty"`
+	LastSuccessAt       *time.Time `json:"last_success_at,omitempty"`
+	UpdatedAt           time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (SegmentSourceCircuitState) TableName() string { return "segment_source_circuit_state" }
+
+// SegmentBackfillQueue 按需回填队列，仅针对活跃观看、打开详情页、新入库或手工重检的剧集异步拉取分段。
+type SegmentBackfillQueue struct {
+	ItemID        string    `gorm:"primaryKey;size:128" json:"item_id"`
+	SeriesID      string    `gorm:"size:128" json:"series_id"`
+	SeriesKey     string    `gorm:"index;size:128" json:"series_key"`
+	SeriesName    string    `gorm:"size:255" json:"series_name"`
+	EpisodeName   string    `gorm:"size:255" json:"episode_name"`
+	IMDBID        string    `gorm:"size:64" json:"imdb_id"`
+	TMDBID        int       `json:"tmdb_id"`
+	SeasonNumber  int       `json:"season_number"`
+	EpisodeNumber int       `json:"episode_number"`
+	Reason        string    `gorm:"size:32" json:"reason"` // playback | detail_view | new_item | manual_recheck
+	Priority      int       `gorm:"index:idx_seg_backfill_poll" json:"priority"`
+	Status        string    `gorm:"index:idx_seg_backfill_poll;size:32" json:"status"` // pending | processing | done | failed
+	Attempts      int       `json:"attempts"`
+	NextRetryAt   time.Time `gorm:"index:idx_seg_backfill_poll" json:"next_retry_at"`
+	LastError     string    `gorm:"size:512" json:"last_error"`
+	CreatedAt     time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt     time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (SegmentBackfillQueue) TableName() string { return "segment_backfill_queue" }

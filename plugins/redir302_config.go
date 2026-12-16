@@ -93,6 +93,9 @@ func (r *Redir302) applyConfigValues(cfg *gcfg.Config) {
 	r.PlaybackPreheat = cfg.Emby.IsPlaybackPreheatEnabled()
 	r.DetailPreheat = cfg.Emby.IsDetailPreheatEnabled()
 	r.DetailPreheatDelayMs = cfg.Emby.EffectiveDetailPreheatDelayMs()
+	segEnabled := cfg.Emby.MediaSegments.IsEnabled()
+	r.MediaSegmentsEnabled = &segEnabled
+	r.MediaSegmentsMergeChapters = cfg.Emby.MediaSegments.MergeChapters
 	if !r.LockStandardSTRMHost {
 		r.StandardSTRMHost = standardSTRMHost(cfg.System.Host)
 	}

@@ -110,10 +110,12 @@ type Redir302 struct {
 	InstantTransferDir   string   `json:"instant_transfer_dir,omitempty"`
 	AllowedReferer       []string `json:"allowed_referer,omitempty"`
 	NoRedirectPolicy     bool     `json:"no_redirect_policy,omitempty"`
-	PlaybackPreheat      bool     `json:"playback_preheat,omitempty"`
-	DetailPreheat        bool     `json:"detail_preheat,omitempty"`
-	DetailPreheatDelayMs int      `json:"detail_preheat_delay_ms,omitempty"`
-	EmbyURL              string   `json:"emby_url,omitempty"`
+	PlaybackPreheat            bool     `json:"playback_preheat,omitempty"`
+	DetailPreheat              bool     `json:"detail_preheat,omitempty"`
+	DetailPreheatDelayMs       int      `json:"detail_preheat_delay_ms,omitempty"`
+	MediaSegmentsEnabled       *bool    `json:"media_segments_enabled,omitempty"`
+	MediaSegmentsMergeChapters bool     `json:"media_segments_merge_chapters,omitempty"`
+	EmbyURL                    string   `json:"emby_url,omitempty"`
 	EmbyAPIKey           string   `json:"emby_api_key,omitempty"`
 	LockEmbyConfig       bool     `json:"lock_emby_config,omitempty"`
 	EmbyUserID           string   `json:"emby_user_id,omitempty"`
@@ -179,6 +181,8 @@ type Redir302 struct {
 	detailPreheatTimers    map[string]*time.Timer
 	detailPreheatGroup     singleflight.Group
 	detailPreheatMissCache sync.Map
+	segmentItemMetaCache   sync.Map
+	segmentMetaGroup       singleflight.Group
 }
 
 //go:embed expired_notice.mp4
@@ -338,17 +342,33 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		}
 	}
 
-	if r.getPlaybackPreheat() {
-		if itemID, userID, ok := matchEmbyItemDetailRequest(req.URL.Path); ok {
-			effectiveUID := firstNonEmptyString(userID, embyUserID)
-			if effectiveUID != "" {
-				storeTimedString(&r.embyItemUserCache, clientIP+"|"+itemID, effectiveUID, timedUserCacheTTL)
+	if req.Method == http.MethodGet && r.getMediaSegmentsEnabled() {
+		if itemID, ok := matchEmbyMediaSegmentsRequest(req.URL.Path); ok {
+			if err := r.handleEmbyMediaSegments(w, req, itemID); err != nil {
+				r.logger.Warn("处理 MediaSegments 注入失败，退回直通代理", zap.String("item", itemID), zap.Error(err))
+				return r.proxyEmbyOrNext(w, req, next)
 			}
-			if req.Method == http.MethodGet && r.getDetailPreheat() {
-				r.scheduleDetailPagePreheat(itemID, effectiveUID, selected, clientIP, userAgent)
-			}
-			return r.proxyEmbyOrNext(w, req, next)
+			return nil
 		}
+	}
+
+	if itemID, userID, ok := matchEmbyItemDetailRequest(req.URL.Path); ok {
+		effectiveUID := firstNonEmptyString(userID, embyUserID)
+		if effectiveUID != "" {
+			storeTimedString(&r.embyItemUserCache, clientIP+"|"+itemID, effectiveUID, timedUserCacheTTL)
+		}
+		if req.Method == http.MethodGet && r.getPlaybackPreheat() && r.getDetailPreheat() {
+			r.scheduleDetailPagePreheat(itemID, effectiveUID, selected, clientIP, userAgent)
+		}
+		if req.Method == http.MethodGet && r.getMediaSegmentsEnabled() {
+			r.enqueueDetailViewSegmentBackfill(itemID)
+			if r.getMediaSegmentsMergeChapters() {
+				if handled, err := r.proxyEmbyDetailWithChapters(w, req, itemID); handled || err != nil {
+					return err
+				}
+			}
+		}
+		return r.proxyEmbyOrNext(w, req, next)
 	}
 
 	if matches := embyItemRe.FindStringSubmatch(req.URL.Path); matches != nil {

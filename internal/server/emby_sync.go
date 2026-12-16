@@ -290,6 +290,7 @@ func receiveEmbyEvent(c *gin.Context) {
 	}
 	eventName = normalizeEmbyPlaybackProgressEventName(eventName, payload)
 	maybePrewarmNextEpisodeFromEvent(cfg, payload)
+	maybeEnqueueMediaSegmentFromEvent(cfg, eventName, payload)
 	// 播放刚起就停，多半是 302 直链在客户端侧 403（UA 不匹配 / 链接过期），
 	// 这里按节流要求 Caddy 侧失效该源的直链缓存，下一次请求重新取链。
 	maybeSelfHealCDNCacheOnPlaybackStop(cfg, eventName, payload)

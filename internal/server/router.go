@@ -20,6 +20,8 @@ func registerPublicAPIRoutes(r *gin.Engine) {
 	r.GET("/api/emby/user-avatar/:user_id", serveEmbyUserAvatar)
 	r.GET("/api/emby/monitor/poster/:item_id", serveEmbyMonitorPoster)
 	r.POST("/api/emby/event", receiveEmbyEvent)
+	r.GET("/api/public/emby-invites/:token", inspectPublicEmbyInviteHandler)
+	r.POST("/api/public/emby-invites/:token/register", registerPublicEmbyInviteHandler)
 	r.GET("/api/wechatwork/callback/:index", receiveWeChatWorkCallback)
 	r.POST("/api/wechatwork/callback/:index", receiveWeChatWorkCallback)
 	r.GET("/api/shortcut/search", handleShortcutSearch)
@@ -104,6 +106,19 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	admin.GET("/emby/playback-sessions", listEmbyPlaybackSessions)
 	admin.GET("/emby/client-candidates", listEmbyClientCandidates)
 	admin.POST("/emby/client-candidates/:id/ignore", ignoreEmbyClientCandidate)
+
+	admin.GET("/emby/libraries", listEmbyLibrariesHandler)
+	admin.GET("/emby/invites", listEmbyInvitesHandler)
+	admin.POST("/emby/invites", createEmbyInviteHandler)
+	admin.DELETE("/emby/invites/:code", deleteEmbyInviteHandler)
+
+	admin.GET("/emby/segments/status", getEmbySegmentsStatusHandler)
+	admin.GET("/emby/segments/items", listEmbySegmentsHandler)
+	admin.POST("/emby/segments/recheck", recheckEmbySegmentsHandler)
+	admin.POST("/emby/segments/circuit/:source/reset", resetEmbySegmentCircuitHandler)
+	admin.GET("/emby/segments/marks", listEmbySeasonIntroMarksHandler)
+	admin.POST("/emby/segments/marks", upsertEmbySeasonIntroMarkHandler)
+	admin.DELETE("/emby/segments/marks/:id", deleteEmbySeasonIntroMarkHandler)
 
 	admin.GET("/playback/direct-cache", getPlaybackDirectCacheHandler)
 	admin.DELETE("/playback/direct-cache", deletePlaybackDirectCacheHandler)
