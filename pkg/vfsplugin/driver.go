@@ -76,3 +76,15 @@ type StreamPoolPlugin interface {
 	InvalidateStreamCache(ctx context.Context, req StreamInvalidateRequest) (*StreamInvalidateResponse, error)
 	TouchStreamLease(ctx context.Context, req StreamLeaseRequest) (*StreamLeaseResponse, error)
 }
+
+// FormOptionsProvider is an optional capability implemented by plugins that resolve dynamic
+// options for select/multiselect fields declared in SettingsSchema.
+type FormOptionsProvider interface {
+	GetFormOptions(ctx context.Context, req FormOptionsRequest) (*FormOptionsResponse, error)
+}
+
+// UIAssetProvider is an optional capability implemented by plugins that embed or serve
+// static UI assets for Hexgate's sandboxed plugin iframe.
+type UIAssetProvider interface {
+	ReadUIAsset(ctx context.Context, assetPath string) (*UIAsset, error)
+}

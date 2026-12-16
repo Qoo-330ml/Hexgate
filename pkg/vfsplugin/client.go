@@ -423,6 +423,69 @@ func (c *Client) ExecutePluginAction(ctx context.Context, actionID string, param
 	return &resp, nil
 }
 
+// GetFormOptions queries dynamic select/multiselect options for a declared schema field.
+func (c *Client) GetFormOptions(ctx context.Context, req FormOptionsRequest) (*FormOptionsResponse, error) {
+	var resp FormOptionsResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/form-options", req, &resp)
+	if err == nil {
+		if resp.FieldKey == "" {
+			resp.FieldKey = req.FieldKey
+		}
+		if resp.Options == nil {
+			resp.Options = []SchemaOption{}
+		}
+		return &resp, nil
+	}
+	if hasErrorCode(err, ErrCodeNotFound) || hasErrorCode(err, ErrCodeUnsupported) {
+		actResp, actErr := c.ExecutePluginAction(ctx, "form_options", map[string]any{
+			"field_key":      req.FieldKey,
+			"instance_id":    req.InstanceID,
+			"current_values": req.CurrentValues,
+			"query":          req.Query,
+		})
+		if actErr == nil {
+			return ParseOptionsFromActionResponse(req.FieldKey, actResp), nil
+		}
+	}
+	return nil, err
+}
+
+// FetchUIAsset retrieves a static UI asset exposed by a plugin implementing UIAssetProvider.
+func (c *Client) FetchUIAsset(ctx context.Context, assetPath string) (*UIAsset, error) {
+	cleanPath, err := SanitizeUIAssetPath(assetPath, "index.html")
+	if err != nil {
+		return nil, err
+	}
+	parts := strings.Split(cleanPath, "/")
+	for i, part := range parts {
+		parts[i] = neturl.PathEscape(part)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("/v1/ui-assets/"+strings.Join(parts, "/")), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.metaClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return nil, decodeErrorResponse(resp)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxUIAssetBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxUIAssetBytes {
+		return nil, NewError(ErrCodeBadRequest, "ui asset exceeds size limit (%d bytes)", MaxUIAssetBytes)
+	}
+	return &UIAsset{
+		ContentType: resp.Header.Get("Content-Type"),
+		Data:        data,
+	}, nil
+}
+
 // SearchSources queries a source plugin instance for matching candidate items.
 func (c *Client) SearchSources(ctx context.Context, instanceID string, req SourceSearchRequest) (*SourceItemsResponse, error) {
 	var resp SourceItemsResponse

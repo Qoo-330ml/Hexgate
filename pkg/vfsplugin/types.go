@@ -192,22 +192,96 @@ type SchemaPreset struct {
 	Description string `json:"description,omitempty"`
 }
 
+// SchemaOption describes a labeled choice for select / multiselect fields.
+type SchemaOption struct {
+	Label       string `json:"label"`
+	Value       string `json:"value"`
+	Description string `json:"description,omitempty"`
+	Group       string `json:"group,omitempty"`
+}
+
 // SchemaField describes one dynamic configuration field for plugin UI rendering.
 type SchemaField struct {
-	Key         string         `json:"key"`
-	Label       string         `json:"label"`
-	Type        string         `json:"type"` // "text" | "textarea" | "password" | "url" | "select" | "boolean" | "number"
-	Required    bool           `json:"required,omitempty"`
-	Placeholder string         `json:"placeholder,omitempty"`
-	Default     any            `json:"default,omitempty"`
-	Options     []string       `json:"options,omitempty"`
-	Presets     []SchemaPreset `json:"presets,omitempty"`
-	Help        string         `json:"help,omitempty"`
+	Key              string         `json:"key"`
+	Label            string         `json:"label"`
+	Type             string         `json:"type"` // "text" | "textarea" | "password" | "url" | "select" | "multiselect" | "switch" | "boolean" | "number" | "hidden"
+	Required         bool           `json:"required,omitempty"`
+	Secret           bool           `json:"secret,omitempty"`
+	Placeholder      string         `json:"placeholder,omitempty"`
+	Default          any            `json:"default,omitempty"`
+	Options          []string       `json:"options,omitempty"`
+	OptionItems      []SchemaOption `json:"option_items,omitempty"`
+	OptionsAction    string         `json:"options_action,omitempty"`
+	OptionsDependsOn []string       `json:"options_depends_on,omitempty"`
+	Presets          []SchemaPreset `json:"presets,omitempty"`
+	Min              *float64       `json:"min,omitempty"`
+	Max              *float64       `json:"max,omitempty"`
+	Step             *float64       `json:"step,omitempty"`
+	Pattern          string         `json:"pattern,omitempty"`
+	ReadOnly         bool           `json:"read_only,omitempty"`
+	Hidden           bool           `json:"hidden,omitempty"`
+	Help             string         `json:"help,omitempty"`
+}
+
+// IsSecret reports whether this field carries sensitive credential material.
+func (f SchemaField) IsSecret() bool {
+	return f.Secret || f.Type == "password"
 }
 
 // SchemaForm groups dynamic configuration fields exposed by a plugin manifest.
 type SchemaForm struct {
 	Fields []SchemaField `json:"fields"`
+}
+
+// SettingsSection groups related SchemaFields into a visual form section.
+type SettingsSection struct {
+	ID          string        `json:"id"`
+	Title       string        `json:"title"`
+	Description string        `json:"description,omitempty"`
+	Collapsible bool          `json:"collapsible,omitempty"`
+	Collapsed   bool          `json:"collapsed,omitempty"`
+	Fields      []SchemaField `json:"fields"`
+}
+
+// SettingsSchema declares a structured, sectioned settings form for a plugin.
+type SettingsSchema struct {
+	Version  int               `json:"version,omitempty"`
+	Sections []SettingsSection `json:"sections"`
+}
+
+// PluginUIEntry declares an optional sandboxed custom UI bundle provided by a plugin.
+type PluginUIEntry struct {
+	Enabled     bool     `json:"enabled,omitempty"`
+	Title       string   `json:"title,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Icon        string   `json:"icon,omitempty"`
+	EntryPath   string   `json:"entry_path"`
+	StaticDir   string   `json:"static_dir,omitempty"`
+	Width       string   `json:"width,omitempty"`
+	Height      int      `json:"height,omitempty"`
+	Permissions []string `json:"permissions,omitempty"`
+}
+
+// FormOptionsRequest requests dynamic select/multiselect options from a plugin.
+type FormOptionsRequest struct {
+	FieldKey      string         `json:"field_key"`
+	InstanceID    string         `json:"instance_id,omitempty"`
+	CurrentValues map[string]any `json:"current_values,omitempty"`
+	Query         string         `json:"query,omitempty"`
+}
+
+// FormOptionsResponse returns dynamically resolved options for a schema field.
+type FormOptionsResponse struct {
+	OK       bool           `json:"ok"`
+	FieldKey string         `json:"field_key,omitempty"`
+	Options  []SchemaOption `json:"options"`
+	Message  string         `json:"message,omitempty"`
+}
+
+// UIAsset holds a static asset served by a plugin for its sandboxed UI iframe.
+type UIAsset struct {
+	ContentType string `json:"content_type"`
+	Data        []byte `json:"data"`
 }
 
 // AuthFlowSpec describes an interactive auth wizard (such as QR login or OAuth2).
@@ -274,16 +348,72 @@ type ActionResponse struct {
 
 // Manifest self-describes an external plugin binary.
 type Manifest struct {
-	ID            string              `json:"id"`
-	Category      PluginCategory      `json:"category,omitempty"` // ""|"storage"|"source"|"downloader"
-	DisplayName   string              `json:"display_name"`
-	Version       string              `json:"version"`
-	APIVersion    string              `json:"api_version"`
-	Capabilities  []Capability        `json:"capabilities"`
-	ConfigSchema  SchemaForm          `json:"config_schema,omitempty"`
-	DefaultPolicy *HostPolicyDefaults `json:"default_policy,omitempty"`
-	AuthFlows     []AuthFlowSpec      `json:"auth_flows,omitempty"`
-	Actions       []ActionSpec        `json:"actions,omitempty"`
+	ID             string              `json:"id"`
+	Category       PluginCategory      `json:"category,omitempty"` // ""|"storage"|"source"|"downloader"
+	DisplayName    string              `json:"display_name"`
+	Version        string              `json:"version"`
+	APIVersion     string              `json:"api_version"`
+	Capabilities   []Capability        `json:"capabilities"`
+	ConfigSchema   SchemaForm          `json:"config_schema,omitempty"`
+	SettingsSchema *SettingsSchema     `json:"settings_schema,omitempty"`
+	UIEntry        *PluginUIEntry      `json:"ui_entry,omitempty"`
+	DefaultPolicy  *HostPolicyDefaults `json:"default_policy,omitempty"`
+	AuthFlows      []AuthFlowSpec      `json:"auth_flows,omitempty"`
+	Actions        []ActionSpec        `json:"actions,omitempty"`
+}
+
+// EffectiveSettingsSchema returns the manifest's structured SettingsSchema when present,
+// or synthesizes a default single-section schema from legacy ConfigSchema.Fields.
+func (m Manifest) EffectiveSettingsSchema() SettingsSchema {
+	if m.SettingsSchema != nil && len(m.SettingsSchema.Sections) > 0 {
+		return *m.SettingsSchema
+	}
+	if len(m.ConfigSchema.Fields) == 0 {
+		return SettingsSchema{Version: 1}
+	}
+	fields := make([]SchemaField, len(m.ConfigSchema.Fields))
+	copy(fields, m.ConfigSchema.Fields)
+	return SettingsSchema{
+		Version: 1,
+		Sections: []SettingsSection{
+			{
+				ID:     "general",
+				Title:  "基础配置",
+				Fields: fields,
+			},
+		},
+	}
+}
+
+// SecretFieldKeys returns a set of field keys marked as secret or password across both schemas.
+func (m Manifest) SecretFieldKeys() map[string]bool {
+	out := make(map[string]bool)
+	for _, f := range m.ConfigSchema.Fields {
+		if f.Key != "" && f.IsSecret() {
+			out[f.Key] = true
+		}
+	}
+	if m.SettingsSchema != nil {
+		for _, sec := range m.SettingsSchema.Sections {
+			for _, f := range sec.Fields {
+				if f.Key != "" && f.IsSecret() {
+					out[f.Key] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+// HasUIEntry reports whether this plugin declares an enabled sandboxed UI entry.
+func (m Manifest) HasUIEntry() bool {
+	if m.UIEntry == nil {
+		return false
+	}
+	if !m.UIEntry.Enabled && m.UIEntry.EntryPath == "" {
+		return false
+	}
+	return m.UIEntry.EntryPath != ""
 }
 
 // NormalizedCategory returns the plugin's canonical category (empty defaults to storage).

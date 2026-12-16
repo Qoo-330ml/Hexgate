@@ -95,12 +95,31 @@ func upsertPluginInstanceHandler(c *gin.Context) {
 				if !strings.EqualFold(cur.ID, req.ID) {
 					replacedOldID = cur.ID
 				}
-				// Preserve existing secrets on partial updates when omitted.
-				if req.Password == "" && cur.Password != "" {
+				// Preserve existing secrets on partial updates when omitted or masked sentinel is echoed.
+				if (req.Password == "" || req.Password == pluginSecretMaskSentinel) && cur.Password != "" {
 					req.Password = cur.Password
 				}
-				if req.Token == "" && cur.Token != "" {
+				if (req.Token == "" || req.Token == pluginSecretMaskSentinel) && cur.Token != "" {
 					req.Token = cur.Token
+				}
+				if cur.Extra != nil {
+					manifest, _ := pluginhost.Default().LookupPluginManifest(c.Request.Context(), pluginID)
+					for k, oldVal := range cur.Extra {
+						if !isKnownPluginSecretKey(k, manifest) {
+							continue
+						}
+						oldStr := strings.TrimSpace(fmt.Sprint(oldVal))
+						if oldVal == nil || oldStr == "" {
+							continue
+						}
+						if req.Extra == nil {
+							req.Extra = map[string]any{}
+						}
+						newStr := extraStringValue(req.Extra, k)
+						if newStr == "" || newStr == pluginSecretMaskSentinel {
+							req.Extra[k] = oldVal
+						}
+					}
 				}
 				if pluginID == "pt" && cur.Extra != nil {
 					if req.Extra == nil {
@@ -108,7 +127,7 @@ func upsertPluginInstanceHandler(c *gin.Context) {
 					}
 					oldPK := extraStringValue(cur.Extra, "passkey")
 					newPK := extraStringValue(req.Extra, "passkey")
-					if newPK == "" && oldPK != "" {
+					if (newPK == "" || newPK == pluginSecretMaskSentinel) && oldPK != "" {
 						req.Extra["passkey"] = oldPK
 						newPK = oldPK
 					}

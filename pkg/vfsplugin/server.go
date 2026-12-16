@@ -189,6 +189,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleHealth(w)
 	case r.URL.Path == "/v1/manifest" && r.Method == http.MethodGet:
 		writeJSON(w, http.StatusOK, s.plugin.Manifest())
+	case r.URL.Path == "/v1/form-options" && r.Method == http.MethodPost:
+		s.handleFormOptionsRoute(w, r)
+	case strings.HasPrefix(r.URL.Path, "/v1/ui-assets/") && r.Method == http.MethodGet:
+		s.handleUIAssetRoute(w, r)
 	case strings.HasPrefix(r.URL.Path, "/v1/stream/"):
 		s.handleStreamPoolRoute(w, r)
 	case strings.HasPrefix(r.URL.Path, "/v1/auth/"):
@@ -1018,6 +1022,87 @@ func (s *Server) handleUpsertInstance(w http.ResponseWriter, r *http.Request, in
 		"kind":         drv.Kind(),
 		"account_name": drv.AccountName(),
 	})
+}
+
+func (s *Server) handleFormOptionsRoute(w http.ResponseWriter, r *http.Request) {
+	var req FormOptionsRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	if strings.TrimSpace(req.FieldKey) == "" {
+		writeError(w, NewError(ErrCodeBadRequest, "field_key is required"))
+		return
+	}
+	if provider, ok := s.plugin.(FormOptionsProvider); ok {
+		resp, err := provider.GetFormOptions(r.Context(), req)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		if resp == nil {
+			resp = &FormOptionsResponse{OK: true, FieldKey: req.FieldKey, Options: []SchemaOption{}}
+		}
+		if resp.FieldKey == "" {
+			resp.FieldKey = req.FieldKey
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	if executor, ok := s.plugin.(PluginActionExecutor); ok {
+		params := map[string]any{
+			"field_key":      req.FieldKey,
+			"instance_id":    req.InstanceID,
+			"current_values": req.CurrentValues,
+			"query":          req.Query,
+		}
+		actResp, err := executor.ExecutePluginAction(r.Context(), "form_options", params)
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, ParseOptionsFromActionResponse(req.FieldKey, actResp))
+		return
+	}
+	writeError(w, NewError(ErrCodeUnsupported, "form_options capability not supported"))
+}
+
+func (s *Server) handleUIAssetRoute(w http.ResponseWriter, r *http.Request) {
+	provider, ok := s.plugin.(UIAssetProvider)
+	if !ok {
+		writeError(w, NewError(ErrCodeUnsupported, "ui_assets capability not supported"))
+		return
+	}
+	rawAsset := strings.TrimPrefix(r.URL.Path, "/v1/ui-assets/")
+	defaultEntry := ""
+	if m := s.plugin.Manifest(); m.UIEntry != nil {
+		defaultEntry = m.UIEntry.EntryPath
+	}
+	cleanPath, err := SanitizeUIAssetPath(rawAsset, defaultEntry)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	asset, err := provider.ReadUIAsset(r.Context(), cleanPath)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	if asset == nil {
+		writeError(w, NewError(ErrCodeNotFound, "ui asset not found: %s", cleanPath))
+		return
+	}
+	if len(asset.Data) > MaxUIAssetBytes {
+		writeError(w, NewError(ErrCodeBadRequest, "ui asset exceeds size limit (%d bytes)", MaxUIAssetBytes))
+		return
+	}
+	ct := strings.TrimSpace(asset.ContentType)
+	if ct == "" {
+		ct = http.DetectContentType(asset.Data)
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(asset.Data)
 }
 
 func (s *Server) handleDeleteInstance(w http.ResponseWriter, instanceID string) {
