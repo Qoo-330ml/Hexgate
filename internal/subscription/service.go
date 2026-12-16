@@ -631,6 +631,12 @@ func (s *Service) SetSubscriptionPaused(id uint, paused bool) (*SubscriptionDeta
 }
 
 func (s *Service) DeleteSubscription(id uint) error {
+	if s.store.EpisodeClaims != nil {
+		_ = s.store.EpisodeClaims.ReleaseBySubscription(s.store.DB, id)
+	}
+	if s.store.ScheduleObligations != nil {
+		_ = s.store.ScheduleObligations.DeleteBySubscription(s.store.DB, id)
+	}
 	return s.store.Subscriptions.DeleteSubscription(s.store.DB, id)
 }
 
@@ -718,6 +724,26 @@ func (s *Service) ListSchedule(statusFilter string) ([]ScheduleEntry, error) {
 		epNamesByMedia[mediaID] = buildEpisodeNameMap(seasons)
 	}
 
+	type obKey struct {
+		subID uint
+		s     int
+		e     int
+	}
+	obMap := make(map[obKey]database.SubscriptionScheduleObligation)
+	moviePhaseBySub := make(map[uint]database.MovieSearchSchedule)
+	if s.store.ScheduleObligations != nil {
+		if obs, oErr := s.store.ScheduleObligations.ListBySubscriptions(s.store.DB, subIDs); oErr == nil {
+			for _, ob := range obs {
+				obMap[obKey{subID: ob.SubscriptionID, s: ob.SeasonNumber, e: ob.EpisodeNumber}] = ob
+			}
+		}
+		if msList, mErr := s.store.ScheduleObligations.ListMovieSchedules(s.store.DB, subIDs); mErr == nil {
+			for _, ms := range msList {
+				moviePhaseBySub[ms.SubscriptionID] = ms
+			}
+		}
+	}
+
 	entries := make([]ScheduleEntry, 0, len(wantedAll))
 	for _, w := range wantedAll {
 		airDate := strings.TrimSpace(w.AirDate)
@@ -733,7 +759,7 @@ func (s *Service) ListSchedule(statusFilter string) ([]ScheduleEntry, error) {
 			continue
 		}
 		epName := epNamesByMedia[media.ID][unitKey{Season: w.SeasonNumber, Episode: w.EpisodeNumber}]
-		entries = append(entries, ScheduleEntry{
+		entry := ScheduleEntry{
 			SubscriptionID:     sub.ID,
 			MediaItemID:        media.ID,
 			Kind:               media.Kind,
@@ -750,7 +776,24 @@ func (s *Service) ListSchedule(statusFilter string) ([]ScheduleEntry, error) {
 			InScope:            w.InScope,
 			EmbySynced:         w.EmbySynced,
 			SelectionState:     decodeSelectionState(w.SelectionStateJSON),
-		})
+		}
+		if ob, hasOb := obMap[obKey{subID: sub.ID, s: w.SeasonNumber, e: w.EpisodeNumber}]; hasOb {
+			entry.Platform = ob.Platform
+			entry.Confidence = ob.Confidence
+			entry.RescheduledCount = ob.RescheduledCount
+			entry.PreviousAirDate = ob.PreviousAirDate
+			entry.LastRescheduledAt = ob.LastRescheduledAt
+			entry.RescheduleHistory = decodeRescheduleHistory(ob.RescheduleHistoryJSON)
+		}
+		if ms, hasMS := moviePhaseBySub[sub.ID]; hasMS && media.Kind == "movie" {
+			entry.MoviePhase = ms.Phase
+			if ms.RescheduledCount > 0 {
+				entry.RescheduledCount = ms.RescheduledCount
+				entry.PreviousAirDate = ms.PreviousReleaseDate
+				entry.LastRescheduledAt = ms.LastRescheduledAt
+			}
+		}
+		entries = append(entries, entry)
 	}
 
 	sort.Slice(entries, func(i, j int) bool {

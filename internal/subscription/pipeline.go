@@ -1380,6 +1380,7 @@ func (s *Service) PollCloudOfflineAttempts(ctx context.Context) (completed int, 
 				resolvedPath = ""
 			}
 			s.markUnitsFulfilledOrOrganizing(unitIDs, att.TargetStorageID, resolvedPath, att.PipelineJobID, snap)
+			s.releaseEpisodeClaimsByAttempt(att.ID)
 			completed++
 			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 				SubscriptionID: att.SubscriptionID,
@@ -1866,6 +1867,11 @@ func (s *Service) executeCloudDelivery(
 		if !ok {
 			return 0, ErrDeliveryUnsup
 		}
+		lockedUnits, epClaimIDs, _, epClaimErr := s.acquireEpisodeClaimsForUnits(sub, units, "hexpool_rapid", defaultCloudClaimTTL)
+		if epClaimErr != nil || len(lockedUnits) == 0 {
+			return 0, epClaimErr
+		}
+		units = lockedUnits
 		claimedIDs, err := s.store.Subscriptions.ClaimWantedItems(
 			s.store.DB,
 			wantedIDs(units),
@@ -1873,9 +1879,11 @@ func (s *Service) executeCloudDelivery(
 			database.WantedStatusGrabbed,
 		)
 		if err != nil || len(claimedIDs) == 0 {
+			s.releaseEpisodeClaimsByIDs(epClaimIDs)
 			return 0, err
 		}
 		if s.isDryRun() {
+			s.releaseEpisodeClaimsByIDs(epClaimIDs)
 			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
 			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 				SubscriptionID: sub.ID,
@@ -1898,6 +1906,7 @@ func (s *Service) executeCloudDelivery(
 			Status:               database.AttemptStatusSubmitting,
 		}
 		_ = s.store.Subscriptions.CreateAttempt(s.store.DB, attempt)
+		s.bindEpisodeClaims(epClaimIDs, attempt.ID, sc.cand.SHA1)
 
 		outcome, hpErr := hp.ReceiveHexPool(ctx, HexPoolRapidRequest{
 			StorageID:    storageID,
@@ -1910,6 +1919,7 @@ func (s *Service) executeCloudDelivery(
 			attempt.Status = database.AttemptStatusFailed
 			attempt.FailureReason = hpErr.Error()
 			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
+			s.releaseEpisodeClaimsByIDs(epClaimIDs)
 			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
 			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 				SubscriptionID: sub.ID,
@@ -1966,6 +1976,12 @@ func (s *Service) executeCloudDelivery(
 			}
 		}
 
+		lockedUnits, epClaimIDs, _, epClaimErr := s.acquireEpisodeClaimsForUnits(sub, units, "cloud_share", defaultCloudClaimTTL)
+		if epClaimErr != nil || len(lockedUnits) == 0 {
+			return 0, epClaimErr
+		}
+		units = lockedUnits
+
 		claimedIDs, err := s.store.Subscriptions.ClaimWantedItems(
 			s.store.DB,
 			wantedIDs(units),
@@ -1973,10 +1989,12 @@ func (s *Service) executeCloudDelivery(
 			database.WantedStatusGrabbed,
 		)
 		if err != nil || len(claimedIDs) == 0 {
+			s.releaseEpisodeClaimsByIDs(epClaimIDs)
 			return 0, err
 		}
 
 		if s.isDryRun() {
+			s.releaseEpisodeClaimsByIDs(epClaimIDs)
 			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
 			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 				SubscriptionID: sub.ID,
@@ -2001,6 +2019,7 @@ func (s *Service) executeCloudDelivery(
 			Status:               database.AttemptStatusSubmitting,
 		}
 		_ = s.store.Subscriptions.CreateAttempt(s.store.DB, attempt)
+		s.bindEpisodeClaims(epClaimIDs, attempt.ID, sc.cand.DownloadURL)
 
 		outcome, tErr := s.delivery.TransferShare(ctx, ShareTransferRequest{
 			StorageID:    storageID,
@@ -2015,6 +2034,7 @@ func (s *Service) executeCloudDelivery(
 			attempt.FailureReason = tErr.Error()
 			attempt.Blacklisted = errors.Is(tErr, ErrShareExpired) || errors.Is(tErr, ErrShareBanned)
 			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
+			s.releaseEpisodeClaimsByIDs(epClaimIDs)
 			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
 			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 				SubscriptionID: sub.ID,
@@ -2040,6 +2060,11 @@ func (s *Service) executeCloudDelivery(
 		if rawURL == "" {
 			return 0, fmt.Errorf("离线候选缺少链接")
 		}
+		lockedUnits, epClaimIDs, _, epClaimErr := s.acquireEpisodeClaimsForUnits(sub, units, "cloud_offline", defaultCloudClaimTTL)
+		if epClaimErr != nil || len(lockedUnits) == 0 {
+			return 0, epClaimErr
+		}
+		units = lockedUnits
 		claimedIDs, err := s.store.Subscriptions.ClaimWantedItems(
 			s.store.DB,
 			wantedIDs(units),
@@ -2047,10 +2072,12 @@ func (s *Service) executeCloudDelivery(
 			database.WantedStatusDownloading,
 		)
 		if err != nil || len(claimedIDs) == 0 {
+			s.releaseEpisodeClaimsByIDs(epClaimIDs)
 			return 0, err
 		}
 
 		if s.isDryRun() {
+			s.releaseEpisodeClaimsByIDs(epClaimIDs)
 			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
 			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 				SubscriptionID: sub.ID,
@@ -2076,6 +2103,7 @@ func (s *Service) executeCloudDelivery(
 			CreatedAt:            s.now(),
 		}
 		_ = s.store.Subscriptions.CreateAttempt(s.store.DB, attempt)
+		s.bindEpisodeClaims(epClaimIDs, attempt.ID, rawURL)
 
 		taskID, oErr := s.delivery.SubmitCloudOffline(ctx, CloudOfflineRequest{
 			StorageID:    storageID,
@@ -2087,12 +2115,14 @@ func (s *Service) executeCloudDelivery(
 			attempt.FailureReason = oErr.Error()
 			attempt.Blacklisted = true
 			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
+			s.releaseEpisodeClaimsByIDs(epClaimIDs)
 			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
 			return 0, oErr
 		}
 		attempt.OfflineTaskID = taskID
 		attempt.Status = database.AttemptStatusActive
 		_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
+		s.bindEpisodeClaims(epClaimIDs, attempt.ID, taskID)
 
 		now := s.now()
 		for _, id := range claimedIDs {
@@ -2143,6 +2173,8 @@ func (s *Service) markTransferSucceeded(sub *database.Subscription, attempt *dat
 		}
 	}
 	s.markUnitsFulfilledOrOrganizing(claimedIDs, attempt.TargetStorageID, remotePath, pipeID, quality)
+	s.releaseEpisodeClaimsByAttempt(attempt.ID)
+	s.releaseEpisodeClaimsByWantedIDs(claimedIDs)
 	_ = sub
 }
 
@@ -2199,6 +2231,7 @@ func (s *Service) restoreClaimedWanted(ids []uint, status string) {
 	if len(ids) == 0 {
 		return
 	}
+	s.releaseEpisodeClaimsByWantedIDs(ids)
 	_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", ids).Updates(map[string]any{
 		"status":     status,
 		"updated_at": s.now(),
@@ -2209,6 +2242,7 @@ func (s *Service) releaseWantedForImmediateFallback(ids []uint) {
 	if len(ids) == 0 {
 		return
 	}
+	s.releaseEpisodeClaimsByWantedIDs(ids)
 	now := s.now()
 	var items []database.SubscriptionWantedItem
 	if err := s.store.DB.Where("id IN ?", ids).Find(&items).Error; err != nil || len(items) == 0 {

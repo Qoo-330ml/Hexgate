@@ -42,6 +42,9 @@ type Store struct {
 	BindingGenerations   *BindingGenerationStore
 	StrmLifeEvents       *StrmLifeEventStore
 	MediaSegments        *MediaSegmentStore
+	ScheduleObligations  *ScheduleObligationStore
+	EpisodeClaims        *DownloadEpisodeClaimStore
+	EpisodePlans         *DownloadEpisodePlanStore
 	logger               *zap.SugaredLogger
 	debug115Mode         atomic.Bool
 	systemLogHook        func(level, category, message string, metadata any)
@@ -103,6 +106,9 @@ func InitStore(cfg Config, logger *zap.SugaredLogger) (*Store, error) {
 		BindingGenerations:   NewBindingGenerationStore(),
 		StrmLifeEvents:       NewStrmLifeEventStore(),
 		MediaSegments:        NewMediaSegmentStore(),
+		ScheduleObligations:  NewScheduleObligationStore(),
+		EpisodeClaims:        NewDownloadEpisodeClaimStore(),
+		EpisodePlans:         NewDownloadEpisodePlanStore(),
 		logger:               logger,
 	}
 

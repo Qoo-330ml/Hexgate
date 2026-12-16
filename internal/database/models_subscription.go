@@ -276,3 +276,127 @@ type SubscriptionNotice struct {
 }
 
 func (SubscriptionNotice) TableName() string { return "subscription_notices" }
+
+const (
+	ScheduleObligationStatusScheduled   = "scheduled"
+	ScheduleObligationStatusRescheduled = "rescheduled"
+	ScheduleObligationStatusAired       = "aired"
+	ScheduleObligationStatusFulfilled   = "fulfilled"
+	ScheduleObligationStatusCancelled   = "cancelled"
+
+	MovieSearchPhasePendingRelease = "pending_release"
+	MovieSearchPhaseReleaseWindow  = "release_window"
+	MovieSearchPhaseActive         = "active"
+	MovieSearchPhaseCompleted      = "completed"
+
+	EpisodeClaimStatusActive    = "active"
+	EpisodeClaimStatusFulfilled = "fulfilled"
+
+	EpisodePlanStatusPlanned    = "planned"
+	EpisodePlanStatusSkipped    = "skipped"
+	EpisodePlanStatusOrganizing = "organizing"
+	EpisodePlanStatusCompleted  = "completed"
+	EpisodePlanStatusFailed     = "failed"
+)
+
+// SubscriptionScheduleObligation tracks per-episode air schedule obligations and
+// records air-date reschedule history (old_air_at -> new_air_at) across refreshes.
+type SubscriptionScheduleObligation struct {
+	ID                    uint       `gorm:"primaryKey" json:"id"`
+	SubscriptionID        uint       `gorm:"not null;uniqueIndex:uniq_sched_ob_sub_se;index:idx_sched_ob_sub" json:"subscription_id"`
+	MediaItemID           uint       `gorm:"not null;index:idx_sched_ob_media" json:"media_item_id"`
+	SeasonNumber          int        `gorm:"not null;uniqueIndex:uniq_sched_ob_sub_se" json:"season_number"`
+	EpisodeNumber         int        `gorm:"not null;uniqueIndex:uniq_sched_ob_sub_se" json:"episode_number"`
+	EpisodeName           string     `gorm:"size:256" json:"episode_name"`
+	AirDate               string     `gorm:"size:32;index:idx_sched_ob_air_date" json:"air_date"`
+	AirAt                 *time.Time `gorm:"index:idx_sched_ob_air_at" json:"air_at"`
+	PreviousAirDate       string     `gorm:"size:32" json:"previous_air_date"`
+	PreviousAirAt         *time.Time `json:"previous_air_at"`
+	Platform              string     `gorm:"size:128" json:"platform"`
+	Confidence            string     `gorm:"size:32;not null;default:tmdb" json:"confidence"`
+	Status                string     `gorm:"size:32;not null;default:scheduled;index:idx_sched_ob_status" json:"status"`
+	RescheduledCount      int        `gorm:"not null;default:0" json:"rescheduled_count"`
+	RescheduleHistoryJSON string     `gorm:"type:text" json:"reschedule_history_json"`
+	LastRescheduledAt     *time.Time `gorm:"index:idx_sched_ob_rescheduled" json:"last_rescheduled_at"`
+	CreatedAt             time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt             time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (SubscriptionScheduleObligation) TableName() string {
+	return "subscription_schedule_obligations"
+}
+
+// MovieSearchSchedule tracks phased search scheduling for movie subscriptions:
+// pending_release -> release_window -> active -> completed.
+type MovieSearchSchedule struct {
+	ID                  uint       `gorm:"primaryKey" json:"id"`
+	SubscriptionID      uint       `gorm:"not null;uniqueIndex:uniq_movie_search_sched_sub" json:"subscription_id"`
+	MediaItemID         uint       `gorm:"not null;index:idx_movie_search_sched_media" json:"media_item_id"`
+	ReleaseDate         string     `gorm:"size:32" json:"release_date"`
+	PreviousReleaseDate string     `gorm:"size:32" json:"previous_release_date"`
+	Phase               string     `gorm:"size:32;not null;default:pending_release;index:idx_movie_search_sched_phase" json:"phase"`
+	GraceDays           int        `gorm:"not null;default:14" json:"grace_days"`
+	NextSearchAt        *time.Time `gorm:"index:idx_movie_search_sched_next" json:"next_search_at"`
+	LastSearchedAt      *time.Time `json:"last_searched_at"`
+	SearchCount         int        `gorm:"not null;default:0" json:"search_count"`
+	RescheduledCount    int        `gorm:"not null;default:0" json:"rescheduled_count"`
+	LastRescheduledAt   *time.Time `json:"last_rescheduled_at"`
+	CreatedAt           time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt           time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (MovieSearchSchedule) TableName() string { return "movie_search_schedules" }
+
+// DownloadEpisodeClaim enforces a database-level UNIQUE(scope_key, episode) lock so
+// concurrent multi-source dispatches (PT / TG / PanSou / HexPool / manual link) never
+// grab the same episode simultaneously; automatically released on failure or expiry.
+type DownloadEpisodeClaim struct {
+	ID             uint       `gorm:"primaryKey" json:"id"`
+	ScopeKey       string     `gorm:"size:128;not null;uniqueIndex:uniq_episode_claim_scope_ep;index:idx_episode_claim_scope" json:"scope_key"`
+	Episode        int        `gorm:"not null;uniqueIndex:uniq_episode_claim_scope_ep" json:"episode"`
+	SubscriptionID uint       `gorm:"index:idx_episode_claim_sub" json:"subscription_id"`
+	WantedItemID   *uint      `gorm:"index:idx_episode_claim_wanted" json:"wanted_item_id"`
+	AttemptID      *uint      `gorm:"index:idx_episode_claim_attempt" json:"attempt_id"`
+	TaskID         string     `gorm:"size:128;index:idx_episode_claim_task" json:"task_id"`
+	SourceType     string     `gorm:"size:32;not null" json:"source_type"`
+	Owner          string     `gorm:"size:128" json:"owner"`
+	Status         string     `gorm:"size:32;not null;default:active;index:idx_episode_claim_status" json:"status"`
+	ExpiresAt      *time.Time `gorm:"index:idx_episode_claim_expires" json:"expires_at"`
+	CreatedAt      time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt      time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (DownloadEpisodeClaim) TableName() string { return "download_episode_claims" }
+
+// DownloadEpisodePlan stores the 3-coordinate per-file organizer mapping
+// (source -> library -> canonical) plus selection state and split-package detection.
+type DownloadEpisodePlan struct {
+	ID                   uint      `gorm:"primaryKey" json:"id"`
+	PlanKey              string    `gorm:"size:128;not null;uniqueIndex:uniq_episode_plan_key_file;index:idx_episode_plan_key" json:"plan_key"`
+	SubscriptionID       *uint     `gorm:"index:idx_episode_plan_sub" json:"subscription_id"`
+	AttemptID            *uint     `gorm:"index:idx_episode_plan_attempt" json:"attempt_id"`
+	PipelineJobID        *uint     `gorm:"index:idx_episode_plan_pipeline" json:"pipeline_job_id"`
+	OrganizerRecordID    *uint     `gorm:"index:idx_episode_plan_record" json:"organizer_record_id"`
+	TMDBID               int       `gorm:"index:idx_episode_plan_tmdb" json:"tmdb_id"`
+	MediaType            string    `gorm:"size:16;not null;default:tv" json:"media_type"`
+	MediaTitle           string    `gorm:"size:256" json:"media_title"`
+	FileIndex            int       `json:"file_index"`
+	FilePath             string    `gorm:"size:1024;not null;uniqueIndex:uniq_episode_plan_key_file" json:"file_path"`
+	FileSize             int64     `json:"file_size"`
+	SourceSeason         int       `json:"source_season"`
+	SourceEpisode        int       `json:"source_episode"`
+	LibrarySeason        int       `json:"library_season"`
+	LibraryEpisode       int       `json:"library_episode"`
+	CanonicalSeason      int       `json:"canonical_season"`
+	CanonicalEpisode     int       `json:"canonical_episode"`
+	Selected             bool      `gorm:"not null;default:true" json:"selected"`
+	OrganizeStatus       string    `gorm:"size:32;not null;default:planned;index:idx_episode_plan_status" json:"organize_status"`
+	TargetPath           string    `gorm:"size:1024" json:"target_path"`
+	SplitPackageDetected bool      `gorm:"not null;default:false" json:"split_package_detected"`
+	SplitPackageReason   string    `gorm:"size:256" json:"split_package_reason"`
+	Note                 string    `gorm:"size:512" json:"note"`
+	CreatedAt            time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt            time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (DownloadEpisodePlan) TableName() string { return "download_episode_plans" }

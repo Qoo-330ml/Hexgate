@@ -141,6 +141,10 @@ func currentSchemaModels() []any {
 		&MediaSeasonIntroMark{},
 		&SegmentSourceCircuitState{},
 		&SegmentBackfillQueue{},
+		&SubscriptionScheduleObligation{},
+		&MovieSearchSchedule{},
+		&DownloadEpisodeClaim{},
+		&DownloadEpisodePlan{},
 	}
 }
 

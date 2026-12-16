@@ -3,6 +3,7 @@ package subscription
 import (
 	"time"
 
+	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/subscription/matcher"
 )
 
@@ -263,22 +264,29 @@ type NextEpisodeSummary struct {
 
 // ScheduleEntry represents one scheduled unit in the cross-subscription release calendar.
 type ScheduleEntry struct {
-	SubscriptionID     uint                  `json:"subscription_id"`
-	MediaItemID        uint                  `json:"media_item_id"`
-	Kind               string                `json:"kind"`
-	TMDBID             int                   `json:"tmdb_id"`
-	Title              string                `json:"title"`
-	PosterPath         string                `json:"poster_path,omitempty"`
-	SubscriptionStatus string                `json:"subscription_status"`
-	WantedID           uint                  `json:"wanted_id"`
-	SeasonNumber       int                   `json:"season_number"`
-	EpisodeNumber      int                   `json:"episode_number"`
-	EpisodeName        string                `json:"episode_name,omitempty"`
-	AirDate            string                `json:"air_date"`
-	Status             string                `json:"status"`
-	InScope            bool                  `json:"in_scope"`
-	EmbySynced         bool                  `json:"emby_synced"`
-	SelectionState     *WantedSelectionState `json:"selection_state,omitempty"`
+	SubscriptionID     uint                               `json:"subscription_id"`
+	MediaItemID        uint                               `json:"media_item_id"`
+	Kind               string                             `json:"kind"`
+	TMDBID             int                                `json:"tmdb_id"`
+	Title              string                             `json:"title"`
+	PosterPath         string                             `json:"poster_path,omitempty"`
+	SubscriptionStatus string                             `json:"subscription_status"`
+	WantedID           uint                               `json:"wanted_id"`
+	SeasonNumber       int                                `json:"season_number"`
+	EpisodeNumber      int                                `json:"episode_number"`
+	EpisodeName        string                             `json:"episode_name,omitempty"`
+	AirDate            string                             `json:"air_date"`
+	Platform           string                             `json:"platform,omitempty"`
+	Confidence         string                             `json:"confidence,omitempty"`
+	RescheduledCount   int                                `json:"rescheduled_count,omitempty"`
+	PreviousAirDate    string                             `json:"previous_air_date,omitempty"`
+	LastRescheduledAt  *time.Time                         `json:"last_rescheduled_at,omitempty"`
+	RescheduleHistory  []database.ScheduleRescheduleEvent `json:"reschedule_history,omitempty"`
+	MoviePhase         string                             `json:"movie_phase,omitempty"`
+	Status             string                             `json:"status"`
+	InScope            bool                               `json:"in_scope"`
+	EmbySynced         bool                               `json:"emby_synced"`
+	SelectionState     *WantedSelectionState              `json:"selection_state,omitempty"`
 }
 
 type SubscriptionSummary struct {

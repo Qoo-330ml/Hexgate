@@ -569,9 +569,17 @@ func (s *Service) executePTDelivery(
 		}
 	}
 
-	// Step C: Claim wanted items (skip claiming when launching a parallel trial for already-downloading units).
+	// Step C: Acquire UNIQUE(scope_key, episode) lock + claim wanted items
+	// (skip claiming when launching a parallel trial for already-downloading units).
 	claimedIDs := wantedIDs(units)
+	var epClaimIDs []uint
 	if !isTrial {
+		lockedUnits, cIDs, _, epClaimErr := s.acquireEpisodeClaimsForUnits(sub, units, "pt_upload", defaultPTClaimTTL)
+		if epClaimErr != nil || len(lockedUnits) == 0 {
+			return 0, nil, epClaimErr
+		}
+		units = lockedUnits
+		epClaimIDs = cIDs
 		var claimErr error
 		claimedIDs, claimErr = s.store.Subscriptions.ClaimWantedItems(
 			s.store.DB,
@@ -580,12 +588,14 @@ func (s *Service) executePTDelivery(
 			database.WantedStatusDownloading,
 		)
 		if claimErr != nil || len(claimedIDs) == 0 {
+			s.releaseEpisodeClaimsByIDs(epClaimIDs)
 			return 0, nil, claimErr
 		}
 	}
 
 	if s.isDryRun() {
 		if !isTrial {
+			s.releaseEpisodeClaimsByIDs(epClaimIDs)
 			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
 		}
 		_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
@@ -616,6 +626,7 @@ func (s *Service) executePTDelivery(
 		CreatedAt:            now,
 	}
 	_ = s.store.Subscriptions.CreateAttempt(s.store.DB, attempt)
+	s.bindEpisodeClaims(epClaimIDs, attempt.ID, infoHash)
 
 	tags := []string{"hexgate", fmt.Sprintf("sub-%d", sub.ID)}
 	if isTrial {
@@ -643,6 +654,7 @@ func (s *Service) executePTDelivery(
 
 	if subResp.InfoHash != "" {
 		attempt.InfoHash = strings.ToLower(strings.TrimSpace(subResp.InfoHash))
+		s.bindEpisodeClaims(epClaimIDs, attempt.ID, attempt.InfoHash)
 	}
 	if subResp.AlreadyExists {
 		// Existing torrent in downloader was not created by this attempt -> never auto-delete its files.
@@ -1568,6 +1580,8 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 		qual = matcher.QualitySnapshot{Version: matcher.SnapshotVersion}
 	}
 	s.markUnitsFulfilledOrOrganizing(activeUnitIDs, att.TargetStorageID, remotePath, pipeID, qual)
+	s.releaseEpisodeClaimsByAttempt(att.ID)
+	s.releaseEpisodeClaimsByWantedIDs(activeUnitIDs)
 
 	stageMode := "零拷贝硬链暂存"
 	if usedCopyFallback {

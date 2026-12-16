@@ -282,6 +282,8 @@ func (s *Service) ReconcileSubscription(sub *database.Subscription, media *datab
 	if err := s.RecomputeSubscriptionStatus(sub, media, seasons, allWanted); err != nil {
 		return nil, err
 	}
+	// 4. Sync episode schedule obligations (with reschedule tracking) & movie phased schedule.
+	s.SyncScheduleObligations(sub, media, seasons, allWanted)
 	return allWanted, nil
 }
 

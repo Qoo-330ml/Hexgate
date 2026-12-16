@@ -78,6 +78,13 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	organizer.POST("/records/:id/reorganize", reorganizeOrganizerRecord)
 	organizer.GET("/share-transfer", receiveShareTransferAuthed)
 	organizer.POST("/share-transfer", receiveShareTransferAuthed)
+	organizer.GET("/plans", listOrganizerEpisodePlansHandler)
+	organizer.POST("/plans/preview", previewOrganizerEpisodePlanHandler)
+	organizer.PATCH("/plans/:plan_key", patchOrganizerEpisodePlanHandler)
+	organizer.DELETE("/plans/:plan_key", deleteOrganizerEpisodePlanHandler)
+
+	admin.POST("/link/inspect", inspectLinkHandler)
+	admin.POST("/link/submit", submitLinkHandler)
 
 	admin.GET("/logs", getLogs)
 	admin.GET("/logs/categories", getLogCategories)
@@ -218,6 +225,9 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	subs.POST("/poll-pt", pollPTAttemptsNowHandler)
 	subs.POST("/poll-organizing", pollOrganizingNowHandler)
 	subs.GET("/schedule", getSubscriptionScheduleHandler)
+	subs.GET("/schedule/reschedules", getSubscriptionScheduleReschedulesHandler)
+	subs.GET("/claims", listSubscriptionClaimsHandler)
+	subs.DELETE("/claims/:id", releaseSubscriptionClaimHandler)
 	subs.POST("/refresh-metadata", refreshSubscriptionMetadataHandler)
 	subs.GET("", listSubscriptionsHandler)
 	subs.POST("", createSubscriptionHandler)
