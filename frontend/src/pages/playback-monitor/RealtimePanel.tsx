@@ -15,6 +15,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
+import { AdvancedSection } from "@/components/ui/advanced-section"
 import type { ConfigData, ConfigValue } from "@/lib/config"
 import { userDisplayName } from "./format"
 import { playbackPanelClass } from "./constants"
@@ -72,13 +73,14 @@ const RealtimePanel = memo(function RealtimePanel({ config, monitorRunning, sort
             </div>
           </div>
         </CardHeader>
+        {config.emby_monitor.enabled && (
         <CardContent className="space-y-4">
-          <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
-            <div className="space-y-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4">
+            <div className="space-y-1.5">
               <Label>全局 IP 阈值</Label>
               <Input type="number" min={2} value={config.emby_monitor.alert_threshold} onChange={e => updateConfig(["emby_monitor", "alert_threshold"], Number(e.target.value) || 2)} />
             </div>
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               <Label>命中处置</Label>
               <Select value={config.emby_monitor.risk_action} onValueChange={value => updateConfig(["emby_monitor", "risk_action"], value)}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
@@ -89,30 +91,8 @@ const RealtimePanel = memo(function RealtimePanel({ config, monitorRunning, sort
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-2">
-              <Label>巡检间隔（秒）</Label>
-              <Input type="number" min={1} value={config.emby_monitor.check_interval} onChange={e => updateConfig(["emby_monitor", "check_interval"], Number(e.target.value) || 10)} />
-            </div>
-            <div className="space-y-2">
-              <Label>IPv6 前缀长度</Label>
-              <Input type="number" min={32} max={128} value={config.emby_monitor.ipv6_prefix_length} onChange={e => updateConfig(["emby_monitor", "ipv6_prefix_length"], Number(e.target.value) || 64)} />
-            </div>
           </div>
-          <div className="grid gap-4 md:grid-cols-3">
-            <label className="flex min-h-10 items-center gap-2 rounded-lg border border-border/60 bg-background/35 px-3 text-sm">
-              <Switch checked={config.ip_location.use_geocache} onCheckedChange={v => updateConfig(["ip_location", "use_geocache"], v)} />
-              使用自建归属地库
-            </label>
-            <div className="space-y-2">
-              <Label>IP 查询超时（秒）</Label>
-              <Input type="number" min={1} value={config.ip_location.timeout} onChange={e => updateConfig(["ip_location", "timeout"], Number(e.target.value) || 3)} />
-            </div>
-            <div className="space-y-2">
-              <Label>IP 缓存时间（秒）</Label>
-              <Input type="number" min={60} value={config.ip_location.cache_ttl} onChange={e => updateConfig(["ip_location", "cache_ttl"], Number(e.target.value) || 86400)} />
-            </div>
-          </div>
-          <div className="space-y-2">
+          <div className="space-y-1.5">
             <Label>白名单用户</Label>
             <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/60 bg-background/35 p-2">
               {whitelist.length === 0 && <span className="text-xs text-muted-foreground">暂未选择白名单用户</span>}
@@ -133,35 +113,65 @@ const RealtimePanel = memo(function RealtimePanel({ config, monitorRunning, sort
               </Select>
             </div>
           </div>
-          <details className="rounded-lg border border-border/60 bg-background/35 p-3">
-            <summary className="cursor-pointer text-sm font-medium">高级：同播会话数限制</summary>
-            <div className="mt-3 grid gap-3 sm:grid-cols-2 md:grid-cols-4">
-              <label className="flex items-center gap-2 text-sm">
-                <Switch checked={config.emby_monitor.concurrent_stream.enabled} onCheckedChange={v => updateConfig(["emby_monitor", "concurrent_stream", "enabled"], v)} />
-                启用同播限制
-              </label>
-              <div className="space-y-2">
-                <Label>最大同时播放</Label>
-                <Input type="number" min={1} value={config.emby_monitor.concurrent_stream.max_streams} onChange={e => updateConfig(["emby_monitor", "concurrent_stream", "max_streams"], Number(e.target.value) || 1)} />
+          <AdvancedSection
+            title="高级调优与同播限制"
+            summary={`巡检 ${config.emby_monitor.check_interval}s · IPv6 /${config.emby_monitor.ipv6_prefix_length} · 同播限制${config.emby_monitor.concurrent_stream.enabled ? "已开" : "关闭"}`}
+            contentClassName="space-y-4"
+          >
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="space-y-1.5">
+                <Label>巡检间隔（秒）</Label>
+                <Input type="number" min={1} value={config.emby_monitor.check_interval} onChange={e => updateConfig(["emby_monitor", "check_interval"], Number(e.target.value) || 10)} />
               </div>
-              <div className="space-y-2">
-                <Label>处置</Label>
-                <Select value={config.emby_monitor.concurrent_stream.risk_action} onValueChange={value => updateConfig(["emby_monitor", "concurrent_stream", "risk_action"], value)}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="audit">仅审计</SelectItem>
-                    <SelectItem value="stop_session">停止当前播放</SelectItem>
-                    <SelectItem value="disable_user">禁用用户</SelectItem>
-                  </SelectContent>
-                </Select>
+              <div className="space-y-1.5">
+                <Label>IPv6 前缀长度</Label>
+                <Input type="number" min={32} max={128} value={config.emby_monitor.ipv6_prefix_length} onChange={e => updateConfig(["emby_monitor", "ipv6_prefix_length"], Number(e.target.value) || 64)} />
               </div>
-              <div className="space-y-2">
-                <Label>冷却（秒）</Label>
-                <Input type="number" min={30} value={config.emby_monitor.concurrent_stream.cooldown_seconds} onChange={e => updateConfig(["emby_monitor", "concurrent_stream", "cooldown_seconds"], Number(e.target.value) || 60)} />
+              <div className="space-y-1.5">
+                <Label>IP 查询超时（秒）</Label>
+                <Input type="number" min={1} value={config.ip_location.timeout} onChange={e => updateConfig(["ip_location", "timeout"], Number(e.target.value) || 3)} />
+              </div>
+              <div className="space-y-1.5">
+                <Label>IP 缓存（秒）</Label>
+                <Input type="number" min={60} value={config.ip_location.cache_ttl} onChange={e => updateConfig(["ip_location", "cache_ttl"], Number(e.target.value) || 86400)} />
               </div>
             </div>
-          </details>
+            <label className="flex items-center justify-between gap-3 rounded-lg border border-border/60 bg-background/35 px-3 py-2.5 text-sm">
+              <span>使用自建 IP 归属地库（hiofd 本地库）</span>
+              <Switch checked={config.ip_location.use_geocache} onCheckedChange={v => updateConfig(["ip_location", "use_geocache"], v)} />
+            </label>
+            <div className="space-y-3 rounded-lg border border-border/60 bg-background/35 p-3">
+              <label className="flex items-center justify-between gap-2 text-sm font-medium">
+                <span>同播会话数限制</span>
+                <Switch checked={config.emby_monitor.concurrent_stream.enabled} onCheckedChange={v => updateConfig(["emby_monitor", "concurrent_stream", "enabled"], v)} />
+              </label>
+              {config.emby_monitor.concurrent_stream.enabled && (
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div className="space-y-1.5">
+                    <Label>最大同时播放</Label>
+                    <Input type="number" min={1} value={config.emby_monitor.concurrent_stream.max_streams} onChange={e => updateConfig(["emby_monitor", "concurrent_stream", "max_streams"], Number(e.target.value) || 1)} />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>命中处置</Label>
+                    <Select value={config.emby_monitor.concurrent_stream.risk_action} onValueChange={value => updateConfig(["emby_monitor", "concurrent_stream", "risk_action"], value)}>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="audit">仅审计</SelectItem>
+                        <SelectItem value="stop_session">停止当前播放</SelectItem>
+                        <SelectItem value="disable_user">禁用用户</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>冷却（秒）</Label>
+                    <Input type="number" min={30} value={config.emby_monitor.concurrent_stream.cooldown_seconds} onChange={e => updateConfig(["emby_monitor", "concurrent_stream", "cooldown_seconds"], Number(e.target.value) || 60)} />
+                  </div>
+                </div>
+              )}
+            </div>
+          </AdvancedSection>
         </CardContent>
+        )}
       </Card>
     </div>
   )

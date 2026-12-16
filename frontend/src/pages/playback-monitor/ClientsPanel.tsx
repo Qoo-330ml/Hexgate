@@ -108,6 +108,7 @@ export default function ClientsPanel({ config, clientCandidates, setClientCandid
             </label>
           </div>
         </CardHeader>
+        {config.emby_monitor.client_control.enabled && (
         <CardContent className="space-y-4">
           <div className="grid gap-4 md:grid-cols-3">
             <div className="space-y-2">
@@ -130,46 +131,53 @@ export default function ClientsPanel({ config, clientCandidates, setClientCandid
             </div>
           </div>
         </CardContent>
+        )}
       </Card>
 
+      {config.emby_monitor.client_control.enabled && (
+      <>
       <div className="grid gap-4 xl:grid-cols-2">
         {clientPresets.map(preset => {
           const index = clientRules.findIndex(rule => rule.name === preset.name)
           const rule = index >= 0 ? clientRules[index] : { name: preset.name, enabled: false, match: [] }
           return (
             <Card key={preset.name} className={playbackPanelClass}>
-              <CardHeader>
+              <CardHeader className={rule.enabled ? undefined : "py-4"}>
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <h3 className="text-sm font-semibold">{preset.name}</h3>
-                      <Badge variant={rule.enabled ? "success" : "outline"}>{rule.enabled ? "已启用" : "未启用"}</Badge>
+                      {rule.enabled && (
+                        <Badge variant="success">{rule.match.length} 个关键词</Badge>
+                      )}
                     </div>
                     <p className="mt-1 text-xs text-muted-foreground">{preset.description}</p>
                   </div>
                   <Switch className="shrink-0" checked={rule.enabled} onCheckedChange={v => {
                     if (index >= 0) updateClientRules(clientRules.map((item, i) => i === index ? { ...item, enabled: v } : item))
-                    else updateClientRules([...clientRules, { name: preset.name, enabled: v, match: [] }])
+                    else updateClientRules([...clientRules, { name: preset.name, enabled: v, match: v ? preset.keywords : [] }])
                   }} />
                 </div>
               </CardHeader>
-              <CardContent className="space-y-3">
-                <Input value={rule.match.join(", ")} onChange={e => {
-                  if (index >= 0) setClientRuleKeywords(index, splitKeywords(e.target.value))
-                  else updateClientRules([...clientRules, { name: preset.name, enabled: true, match: splitKeywords(e.target.value) }])
-                }} placeholder="多个关键词用逗号分隔" />
-                <div className="flex flex-wrap gap-2">
-                  {rule.match.map(keyword => (
-                    <button key={keyword} type="button" onClick={() => index >= 0 && setClientRuleKeywords(index, rule.match.filter(item => item !== keyword))} className="inline-flex h-7 items-center gap-1 rounded-md border border-border/70 bg-background/50 px-2 text-xs">
-                      {keyword}<X className="h-3 w-3" />
-                    </button>
-                  ))}
-                  {rule.match.length === 0 && <span className="text-xs text-muted-foreground">暂未配置关键词</span>}
-                </div>
-                <div className="flex justify-end">
-                  <Button size="xs" variant="outline" onClick={() => restorePreset(preset.name, preset.keywords)}>恢复推荐</Button>
-                </div>
-              </CardContent>
+              {rule.enabled && (
+                <CardContent className="space-y-3">
+                  <Input value={rule.match.join(", ")} onChange={e => {
+                    if (index >= 0) setClientRuleKeywords(index, splitKeywords(e.target.value))
+                    else updateClientRules([...clientRules, { name: preset.name, enabled: true, match: splitKeywords(e.target.value) }])
+                  }} placeholder="多个关键词用逗号分隔" />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap gap-1.5">
+                      {rule.match.map(keyword => (
+                        <button key={keyword} type="button" onClick={() => index >= 0 && setClientRuleKeywords(index, rule.match.filter(item => item !== keyword))} className="inline-flex h-6 items-center gap-1 rounded-md border border-border/70 bg-background/50 px-2 text-xs">
+                          {keyword}<X className="h-3 w-3" />
+                        </button>
+                      ))}
+                      {rule.match.length === 0 && <span className="text-xs text-muted-foreground">暂未配置关键词</span>}
+                    </div>
+                    <Button size="xs" variant="ghost" className="shrink-0 text-muted-foreground" onClick={() => restorePreset(preset.name, preset.keywords)}>恢复推荐</Button>
+                  </div>
+                </CardContent>
+              )}
             </Card>
           )
         })}
@@ -234,16 +242,15 @@ export default function ClientsPanel({ config, clientCandidates, setClientCandid
                     {candidate.recent_media && <div className="mt-1 truncate text-xs text-muted-foreground">最近媒体：{candidate.recent_media}</div>}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <div className="min-w-[130px] flex-1 sm:flex-initial">
+                    <div className="min-w-[140px] flex-1 sm:flex-initial">
                       <Select onValueChange={value => addKeywordToGroup(value, candidateKeyword(candidate))}>
-                        <SelectTrigger><SelectValue placeholder="加入分组" /></SelectTrigger>
+                        <SelectTrigger><SelectValue placeholder="加入规则组..." /></SelectTrigger>
                         <SelectContent>
                           {clientPresets.map(preset => <SelectItem key={preset.name} value={preset.name}>{preset.name}</SelectItem>)}
                           <SelectItem value="自定义">自定义</SelectItem>
                         </SelectContent>
                       </Select>
                     </div>
-                    <Button size="sm" variant="outline" onClick={() => addKeywordToGroup("自定义", candidateKeyword(candidate))}>加入自定义</Button>
                     <Button size="sm" variant="ghost" onClick={() => ignoreCandidate(candidate)}>忽略</Button>
                   </div>
                 </div>
@@ -252,6 +259,8 @@ export default function ClientsPanel({ config, clientCandidates, setClientCandid
           )}
         </CardContent>
       </Card>
+      </>
+      )}
     </div>
   )
 }

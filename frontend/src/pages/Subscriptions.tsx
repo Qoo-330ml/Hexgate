@@ -6,7 +6,6 @@ import {
   Calendar,
   CheckCircle2,
   CheckSquare,
-  ChevronDown,
   Clock,
   Film,
   LayoutGrid,
@@ -700,14 +699,10 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <span className="hidden md:inline-flex items-center rounded-full bg-secondary/90 px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
-            ↻ 15s 自动同步
-          </span>
-
           {health && (
             <button
               type="button"
-              onClick={() => setHealthExpanded(v => !v)}
+              onClick={() => setHealthExpanded(true)}
               className={cn(
                 "inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium shadow-xs transition-all cursor-pointer",
                 health.status === "error"
@@ -716,7 +711,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                     ? "border-warning/35 bg-warning/10 text-amber-700 dark:text-amber-300 hover:bg-warning/15"
                     : "border-emerald-500/30 bg-card text-foreground hover:border-emerald-500/50 hover:bg-emerald-500/[0.06]"
               )}
-              title="点击展开或收起全链路联合体检明细"
+              title="查看全链路联合体检明细"
             >
               {health.status === "ok" ? (
                 <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
@@ -725,16 +720,10 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
               ) : (
                 <ShieldAlert className="h-3.5 w-3.5 text-rose-500 shrink-0" />
               )}
-              <span>{health.status === "ok" ? "链路" : health.status === "warn" ? "需关注" : "异常"}</span>
+              <span>{health.status === "ok" ? "链路正常" : health.status === "warn" ? "链路预警" : "链路异常"}</span>
               <span className="font-mono text-[11px] font-semibold tabular-nums">
                 {healthOkCount}/{health.checks.length}
               </span>
-              <ChevronDown
-                className={cn(
-                  "h-3.5 w-3.5 text-muted-foreground transition-transform duration-200",
-                  healthExpanded && "rotate-180"
-                )}
-              />
             </button>
           )}
 
@@ -745,7 +734,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                 ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
                 : "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300"
             )}
-            title="控制订阅后台每分钟巡检：PT 下载完成自动上传整理、RSS/TG 被动源轮询、固定分享追更与定时补搜"
+            title="控制订阅后台巡检：PT 完成自动整理、RSS/TG 轮询与定时补搜"
           >
             <span className="relative flex h-2 w-2 shrink-0">
               {schedulerEnabled && (
@@ -772,11 +761,11 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
         </div>
       </div>
 
-      {/* Compact Health Alert Banner when collapsed and not ok */}
-      {health && health.status !== "ok" && !healthExpanded && (
+      {/* Compact Health Alert Strip only when degraded */}
+      {health && health.status !== "ok" && (
         <div
           className={cn(
-            "flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-3.5 py-2 text-xs",
+            "flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs",
             health.status === "error"
               ? "border-destructive/30 bg-destructive/8"
               : "border-warning/30 bg-warning/10"
@@ -784,78 +773,19 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
         >
           <div className="flex items-center gap-2 min-w-0">
             {health.status === "error" ? (
-              <ShieldAlert className="h-4 w-4 text-rose-500 shrink-0" />
+              <ShieldAlert className="h-3.5 w-3.5 text-rose-500 shrink-0" />
             ) : (
-              <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
+              <AlertTriangle className="h-3.5 w-3.5 text-amber-500 shrink-0" />
             )}
-            <span className="font-medium text-foreground shrink-0">全链路体检：</span>
-            <span className="truncate text-muted-foreground">{health.narrative}</span>
+            <span className="truncate text-foreground/90">{health.narrative}</span>
           </div>
-          <Button variant="ghost" size="xs" onClick={() => setHealthExpanded(true)}>
-            查看 {health.checks.length} 项检查
+          <Button variant="ghost" size="xs" className="shrink-0 h-6 px-2" onClick={() => setHealthExpanded(true)}>
+            查看体检
           </Button>
         </div>
       )}
 
-      {/* Expandable Pipeline Health Drawer */}
-      {health && healthExpanded && (
-        <div className="rounded-2xl border border-border bg-card p-3.5 shadow-[var(--hg-shadow-card)] text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 pb-2.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-semibold text-foreground">全链路联合体检</span>
-              <span className="text-muted-foreground">{health.narrative}</span>
-            </div>
-            <Button variant="ghost" size="xs" onClick={() => setHealthExpanded(false)}>
-              收起明细
-            </Button>
-          </div>
-          <div className="mt-2.5 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-            {health.checks.map(chk => (
-              <div
-                key={chk.key}
-                className="flex items-start justify-between gap-2 rounded-xl border border-border/70 bg-background/70 p-2.5"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5 font-medium text-foreground">
-                    <span
-                      className={cn(
-                        "h-2 w-2 rounded-full shrink-0",
-                        chk.status === "ok"
-                          ? "bg-emerald-500"
-                          : chk.status === "warn"
-                            ? "bg-amber-500"
-                            : "bg-rose-500"
-                      )}
-                    />
-                    <span className="truncate">{chk.label}</span>
-                  </div>
-                  <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{chk.detail}</p>
-                </div>
-                {chk.fix_section && (
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    className="h-6 px-2 text-[11px] shrink-0"
-                    onClick={() => {
-                      if (chk.fix_section === "sources" || chk.fix_section === "downloaders") {
-                        navigate("/settings/extensions")
-                      } else if (chk.fix_section === "account") {
-                        navigate("/settings/storage")
-                      } else {
-                        navigate("/settings/general")
-                      }
-                    }}
-                  >
-                    去配置
-                  </Button>
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Sub-view Switcher + Refresh */}
+      {/* Sub-view Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <SegmentedControl<WorkspaceTab>
           value={activeTab}
@@ -881,12 +811,12 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                 </span>
               ),
             },
-            { value: "candidates", label: "候选池与投喂" },
+            { value: "candidates", label: "候选池" },
             {
               value: "strategy",
               label: (
                 <span className="inline-flex items-center gap-1.5">
-                  策略与演练
+                  策略规则
                   <span className="rounded-full bg-secondary px-1.5 text-[10px] text-muted-foreground tabular-nums">
                     {rules.length}
                   </span>
@@ -897,56 +827,10 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
         />
 
         {activeTab === "subs" && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Input
-              className="h-8 w-40 sm:w-48 text-xs"
-              placeholder="按片名 / TMDB 筛选..."
-              value={localQuery}
-              onChange={e => setLocalQuery(e.target.value)}
-            />
-            <select
-              className="h-8 rounded-xl border border-input bg-[hsl(var(--bg-input))] px-2.5 text-xs text-foreground outline-none transition-colors hover:border-[var(--hg-hairline-strong)] focus:border-primary"
-              value={sortMode}
-              onChange={e => setSortMode(e.target.value as SortMode)}
-            >
-              <option value="updated">最近活跃</option>
-              <option value="missing">缺口优先</option>
-              <option value="progress">完成度</option>
-            </select>
-            <div
-              className="inline-flex h-8 items-center rounded-xl border border-border bg-card p-0.5 shadow-[var(--hg-shadow-card)]"
-              role="group"
-              aria-label="视图切换"
-            >
-              <button
-                type="button"
-                onClick={() => handleViewModeChange("poster")}
-                className={cn(
-                  "inline-flex h-6.5 items-center gap-1 rounded-[9px] px-2 text-[11.5px] font-medium transition-all cursor-pointer",
-                  viewMode === "poster"
-                    ? "bg-[hsl(var(--bg-card-elevated))] text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground"
-                )}
-                title="Mediary 海报墙视图"
-              >
-                <LayoutGrid className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">海报墙</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleViewModeChange("card")}
-                className={cn(
-                  "inline-flex h-6.5 items-center gap-1 rounded-[9px] px-2 text-[11.5px] font-medium transition-all cursor-pointer",
-                  viewMode === "card"
-                    ? "bg-[hsl(var(--bg-card-elevated))] text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground"
-                )}
-                title="详情卡片视图"
-              >
-                <Rows3 className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">详情卡</span>
-              </button>
-            </div>
+          <div className="flex items-center gap-1.5">
+            <span className="hidden sm:inline-flex items-center text-[11.5px] text-muted-foreground tabular-nums mr-1">
+              入库 {triageStats.fulfilled}/{triageStats.total} ({triageStats.rate}%)
+            </span>
             <Button
               variant={batchMode ? "default" : "outline"}
               size="xs"
@@ -1162,72 +1046,101 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
             </div>
           )}
 
-          {/* Unified Stat-Filter Triage Strip (Replaces redundant KPI strip + duplicate status pills) */}
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
-            {[
-              {
-                key: "all" as const,
-                title: "全部订阅 · 入库率",
-                value: triageStats.allCount,
-                sub: `${triageStats.fulfilled}/${triageStats.total} (${triageStats.rate}%)`,
-                toneClass: "text-foreground",
-              },
-              {
-                key: "active" as const,
-                title: "追更中",
-                value: triageStats.active,
-                sub: "活跃调度",
-                toneClass: "text-emerald-600 dark:text-emerald-400",
-              },
-              {
-                key: "waiting" as const,
-                title: "等待 / 洗版中",
-                value: triageStats.waitingSubs,
-                sub: triageStats.earliestEta
-                  ? formatCountdown(triageStats.earliestEta)
-                  : triageStats.waitingTotal > 0
-                    ? `${triageStats.waitingTotal} 单元`
-                    : "调度就绪",
-                toneClass: "text-sky-600 dark:text-sky-400",
-              },
-              {
-                key: "attention" as const,
-                title: "缺口需关注",
-                value: triageStats.attentionSubs,
-                sub: triageStats.missingUnits > 0 ? `缺 ${triageStats.missingUnits} 单元` : "全部达标",
-                toneClass: "text-amber-600 dark:text-amber-400",
-              },
-              {
-                key: "completed" as const,
-                title: "已收齐",
-                value: triageStats.completed,
-                sub: "Cloud STRM 就绪",
-                toneClass: "text-foreground",
-              },
-            ].map(item => {
-              const active = statusFilter === item.key
-              return (
+          {/* Compact Single-Row Status Pills + Local Filter & View Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[
+                { key: "all" as const, label: "全部", count: triageStats.allCount },
+                { key: "active" as const, label: "追更中", count: triageStats.active, dot: "bg-emerald-500" },
+                {
+                  key: "waiting" as const,
+                  label: "等待/洗版",
+                  count: triageStats.waitingSubs,
+                  dot: "bg-sky-500",
+                  hint: triageStats.earliestEta ? formatCountdown(triageStats.earliestEta) : undefined,
+                },
+                {
+                  key: "attention" as const,
+                  label: "有缺口",
+                  count: triageStats.attentionSubs,
+                  dot: "bg-amber-500",
+                  hint: triageStats.missingUnits > 0 ? `缺 ${triageStats.missingUnits}` : undefined,
+                },
+                { key: "completed" as const, label: "已收齐", count: triageStats.completed },
+              ].map(item => {
+                const active = statusFilter === item.key
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => setStatusFilter(item.key)}
+                    title={item.hint}
+                    className={cn(
+                      "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-all cursor-pointer tabular-nums",
+                      active
+                        ? "border-primary bg-primary/10 text-primary"
+                        : "border-border bg-card text-muted-foreground hover:border-[var(--hg-hairline-strong)] hover:text-foreground"
+                    )}
+                  >
+                    {item.dot && <span className={cn("h-1.5 w-1.5 rounded-full", item.dot)} />}
+                    <span>{item.label}</span>
+                    <span className={cn("text-[11px] font-semibold", active ? "text-primary" : "text-foreground/80")}>
+                      {item.count}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Input
+                className="h-8 w-36 sm:w-44 text-xs"
+                placeholder="筛选已订阅..."
+                value={localQuery}
+                onChange={e => setLocalQuery(e.target.value)}
+              />
+              <select
+                className="h-8 rounded-xl border border-input bg-[hsl(var(--bg-input))] px-2.5 text-xs text-foreground outline-none transition-colors hover:border-[var(--hg-hairline-strong)] focus:border-primary"
+                value={sortMode}
+                onChange={e => setSortMode(e.target.value as SortMode)}
+              >
+                <option value="updated">最近活跃</option>
+                <option value="missing">缺口优先</option>
+                <option value="progress">完成度</option>
+              </select>
+              <div
+                className="inline-flex h-8 items-center rounded-xl border border-border bg-card p-0.5"
+                role="group"
+                aria-label="视图切换"
+              >
                 <button
-                  key={item.key}
                   type="button"
-                  onClick={() => setStatusFilter(item.key)}
+                  onClick={() => handleViewModeChange("poster")}
                   className={cn(
-                    "flex flex-col justify-between rounded-2xl border px-3.5 py-2.5 text-left shadow-[var(--hg-shadow-card)] transition-all cursor-pointer",
-                    active
-                      ? "border-primary bg-primary/10 ring-1 ring-primary/30"
-                      : "border-border bg-card hover:border-primary/40"
+                    "inline-flex h-6.5 items-center gap-1 rounded-[9px] px-2 text-[11.5px] font-medium transition-all cursor-pointer",
+                    viewMode === "poster"
+                      ? "bg-[hsl(var(--bg-card-elevated))] text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground"
                   )}
+                  title="海报墙视图"
                 >
-                  <div className={cn("text-[11px] font-medium", active ? "text-primary" : "text-muted-foreground")}>
-                    {item.title}
-                  </div>
-                  <div className="mt-1 flex items-baseline gap-1.5 tabular-nums min-w-0">
-                    <span className={cn("text-lg font-bold tracking-tight", item.toneClass)}>{item.value}</span>
-                    <span className="truncate text-[11px] text-muted-foreground">{item.sub}</span>
-                  </div>
+                  <LayoutGrid className="h-3.5 w-3.5" />
                 </button>
-              )
-            })}
+                <button
+                  type="button"
+                  onClick={() => handleViewModeChange("card")}
+                  className={cn(
+                    "inline-flex h-6.5 items-center gap-1 rounded-[9px] px-2 text-[11.5px] font-medium transition-all cursor-pointer",
+                    viewMode === "card"
+                      ? "bg-[hsl(var(--bg-card-elevated))] text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                  title="详情卡视图"
+                >
+                  <Rows3 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
           </div>
 
           {/* Batch Selection Bar (Mediary Liquid Glass Bar) */}
@@ -1758,6 +1671,69 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
         open={Boolean(searchDrawerMedia)}
         onClose={() => setSearchDrawerMedia(null)}
       />
+
+      {/* Health Check Detail Modal (Zero Layout Shift) */}
+      <Dialog open={Boolean(health && healthExpanded)} onOpenChange={setHealthExpanded}>
+        <DialogContent className="max-w-xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              全链路联合体检
+              {health && (
+                <span className="font-mono text-xs font-medium text-muted-foreground">
+                  {healthOkCount}/{health.checks.length}
+                </span>
+              )}
+            </DialogTitle>
+            <DialogDescription>{health?.narrative}</DialogDescription>
+          </DialogHeader>
+          {health && (
+            <div className="max-h-[60vh] divide-y divide-border overflow-y-auto rounded-xl border border-border">
+              {health.checks.map(chk => (
+                <div key={chk.key} className="flex items-start justify-between gap-3 px-3.5 py-2.5 text-xs">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 font-medium text-foreground">
+                      <span
+                        className={cn(
+                          "h-2 w-2 rounded-full shrink-0",
+                          chk.status === "ok"
+                            ? "bg-emerald-500"
+                            : chk.status === "warn"
+                              ? "bg-amber-500"
+                              : "bg-rose-500"
+                        )}
+                      />
+                      <span>{chk.label}</span>
+                    </div>
+                    <p className="mt-0.5 pl-4 text-[11px] leading-relaxed text-muted-foreground">{chk.detail}</p>
+                  </div>
+                  {chk.fix_section && (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      className="h-6 px-2 text-[11px] shrink-0"
+                      onClick={() => {
+                        setHealthExpanded(false)
+                        if (chk.fix_section === "sources" || chk.fix_section === "downloaders") {
+                          navigate("/settings/extensions")
+                        } else if (chk.fix_section === "account") {
+                          navigate("/settings/storage")
+                        } else {
+                          navigate("/settings/general")
+                        }
+                      }}
+                    >
+                      去配置
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setHealthExpanded(false)}>关闭</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Safe Delete Confirmation Dialog */}
       <Dialog open={Boolean(deleteTarget)} onOpenChange={open => !open && setDeleteTarget(null)}>

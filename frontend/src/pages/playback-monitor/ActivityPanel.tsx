@@ -13,15 +13,15 @@
  *   不会丢失（与原页面 state 行为一致）。
  */
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from "react"
-import { Activity, History, Search, Shield, Users } from "lucide-react"
+import { Activity, ChevronDown, ChevronUp, History, RefreshCw, Search, Shield, SlidersHorizontal, Users, X } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardHeader } from "@/components/ui/card"
+import { Card, CardContent } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { apiFetch } from "@/lib/utils"
 import { playbackPanelClass } from "./constants"
 import { durationLabel, intervalsOverlap, playbackInterval, toLocalDateTime, userDisplayName } from "./format"
-import { EmptyState, PlaybackUserAvatar, StatCard } from "./shared"
+import { EmptyState, PlaybackUserAvatar } from "./shared"
 import type { EmbyUserAccount, PlaybackSessionRecord } from "./types"
 
 export type ActivityPanelHandle = {
@@ -38,6 +38,7 @@ type ActivityPanelProps = {
 
 export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanelProps) {
   const [historyFilters, setHistoryFilters] = useState({ user: "", media: "", client: "", ip: "", from: "" })
+  const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
   const [playbackSessions, setPlaybackSessions] = useState<PlaybackSessionRecord[]>([])
   const [showSuspectedSharedRows, setShowSuspectedSharedRows] = useState(false)
 
@@ -113,53 +114,143 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
 
   useImperativeHandle(ref, () => ({ refresh: loadPlaybackSessions }))
 
+  const uniqueUserCount = useMemo(
+    () => new Set(playbackSessions.map(item => item.emby_user_id).filter(Boolean)).size,
+    [playbackSessions],
+  )
+  const activeAdvancedFilterCount = [historyFilters.client, historyFilters.ip, historyFilters.from].filter(v => v.trim()).length
+  const hasAnyFilter = Object.values(historyFilters).some(v => v.trim())
+
   if (!visible) return null
 
   return (
-    <div className="space-y-5">
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-        <StatCard icon={Users} label="独立用户" value={new Set(playbackSessions.map(item => item.emby_user_id).filter(Boolean)).size} variant="teal" />
-        <StatCard icon={Activity} label="历史记录" value={playbackSessions.length} variant="success" />
-        <button type="button" className="col-span-2 text-left sm:col-span-1" onClick={() => setShowSuspectedSharedRows(prev => !prev)}>
-          <StatCard icon={Shield} label="疑似共享账号" value={suspectedSharedRows.length} hint={showSuspectedSharedRows ? "点击收起" : "点击查看"} variant="warning" />
+    <div className="space-y-4">
+      {/* 紧凑单行概览指标条 */}
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-card px-3 py-1.5 text-xs text-muted-foreground">
+          <Users className="h-3.5 w-3.5 text-teal-500" />
+          独立用户
+          <strong className="font-semibold text-foreground tabular-nums">{uniqueUserCount}</strong>
+        </span>
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-card px-3 py-1.5 text-xs text-muted-foreground">
+          <Activity className="h-3.5 w-3.5 text-emerald-500" />
+          历史记录
+          <strong className="font-semibold text-foreground tabular-nums">{playbackSessions.length}</strong>
+        </span>
+        <button
+          type="button"
+          onClick={() => suspectedSharedRows.length > 0 && setShowSuspectedSharedRows(prev => !prev)}
+          className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs transition-colors ${
+            suspectedSharedRows.length > 0
+              ? "cursor-pointer border-warning/45 bg-warning/10 text-warning-foreground hover:bg-warning/15"
+              : "cursor-default border-border/70 bg-card text-muted-foreground"
+          }`}
+        >
+          <Shield className={`h-3.5 w-3.5 ${suspectedSharedRows.length > 0 ? "text-warning" : "text-muted-foreground"}`} />
+          疑似共享
+          <strong className="font-semibold text-foreground tabular-nums">{suspectedSharedRows.length}</strong>
+          {suspectedSharedRows.length > 0 && (
+            showSuspectedSharedRows ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />
+          )}
         </button>
       </div>
+
       {showSuspectedSharedRows && suspectedSharedRows.length > 0 && (
-        <div className="grid gap-3 lg:grid-cols-2">
+        <div className="grid gap-2.5 lg:grid-cols-2">
           {suspectedSharedRows.map(row => (
-            <div key={row.userID} className="rounded-lg border border-warning/35 bg-warning/10 p-3">
+            <div key={row.userID} className="rounded-xl border border-warning/35 bg-warning/10 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0">
                   <div className="truncate text-sm font-semibold text-foreground" title={row.userName}>{row.userName}</div>
-                  <div className="mt-1 text-xs text-muted-foreground">{row.sessions} 条重叠播放记录 · {Array.from(row.locations).join("、") || "未知归属地"}</div>
+                  <div className="mt-0.5 text-xs text-muted-foreground">{row.sessions} 条重叠播放记录 · {Array.from(row.locations).join("、") || "未知归属地"}</div>
                 </div>
                 <Badge variant="warning">{row.networks.size} 个网络</Badge>
               </div>
-              <div className="mt-3 flex flex-wrap gap-2">
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
                 {Array.from(row.networks).map(network => <Badge key={`${row.userID}-${network}`} variant="outline">{network}</Badge>)}
               </div>
             </div>
           ))}
         </div>
       )}
+
       <Card className={playbackPanelClass}>
-        <CardHeader>
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <h3 className="text-base font-semibold">历史记录明细</h3>
-              <p className="mt-1 text-xs text-muted-foreground">按播放历史查看用户、媒体、客户端和网络来源。</p>
+        <CardContent className="space-y-3.5 p-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative min-w-[160px] flex-1">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                value={historyFilters.media}
+                onChange={e => setHistoryFilters(prev => ({ ...prev, media: e.target.value }))}
+                placeholder="搜索影片 / 剧集"
+                className="h-9 pl-8 text-xs"
+              />
             </div>
-            <Button variant="outline" size="sm" className="shrink-0" onClick={loadPlaybackSessions}><Search className="h-4 w-4" />筛选</Button>
+            <Input
+              value={historyFilters.user}
+              onChange={e => setHistoryFilters(prev => ({ ...prev, user: e.target.value }))}
+              placeholder="筛选用户"
+              className="h-9 w-36 text-xs sm:w-40"
+            />
+            <Button
+              type="button"
+              variant={showAdvancedFilters || activeAdvancedFilterCount > 0 ? "secondary" : "outline"}
+              size="sm"
+              onClick={() => setShowAdvancedFilters(prev => !prev)}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              筛选
+              {activeAdvancedFilterCount > 0 && (
+                <span className="ml-0.5 rounded-full bg-primary/15 px-1.5 text-[10px] font-semibold text-primary">
+                  {activeAdvancedFilterCount}
+                </span>
+              )}
+            </Button>
+            {hasAnyFilter && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setHistoryFilters({ user: "", media: "", client: "", ip: "", from: "" })}
+              >
+                <X className="h-3.5 w-3.5" />
+                清空
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              className="ml-auto shrink-0"
+              onClick={() => { void loadPlaybackSessions() }}
+              title="刷新播放历史"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </Button>
           </div>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="grid grid-cols-2 gap-2.5 sm:gap-3 md:grid-cols-5">
-            <Input value={historyFilters.user} onChange={e => setHistoryFilters(prev => ({ ...prev, user: e.target.value }))} placeholder="筛选用户" />
-            <Input value={historyFilters.media} onChange={e => setHistoryFilters(prev => ({ ...prev, media: e.target.value }))} placeholder="搜索影片/剧集" />
-            <Input value={historyFilters.client} onChange={e => setHistoryFilters(prev => ({ ...prev, client: e.target.value }))} placeholder="客户端" />
-            <Input value={historyFilters.ip} onChange={e => setHistoryFilters(prev => ({ ...prev, ip: e.target.value }))} placeholder="IP / 网段" />
-            <Input type="date" className="col-span-2 md:col-span-1" value={historyFilters.from} onChange={e => setHistoryFilters(prev => ({ ...prev, from: e.target.value }))} />
-          </div>
+
+          {showAdvancedFilters && (
+            <div className="grid grid-cols-1 gap-2 rounded-xl border border-border/60 bg-muted/25 p-2.5 sm:grid-cols-3">
+              <Input
+                value={historyFilters.client}
+                onChange={e => setHistoryFilters(prev => ({ ...prev, client: e.target.value }))}
+                placeholder="客户端名称"
+                className="h-8 bg-card text-xs"
+              />
+              <Input
+                value={historyFilters.ip}
+                onChange={e => setHistoryFilters(prev => ({ ...prev, ip: e.target.value }))}
+                placeholder="IP / 网段"
+                className="h-8 bg-card text-xs"
+              />
+              <Input
+                type="date"
+                value={historyFilters.from}
+                onChange={e => setHistoryFilters(prev => ({ ...prev, from: e.target.value }))}
+                className="h-8 bg-card text-xs"
+              />
+            </div>
+          )}
           {playbackSessions.length === 0 ? <EmptyState icon={History} text="暂无播放历史" /> : (
             <>
               {/* 移动端播放历史卡片视图 */}

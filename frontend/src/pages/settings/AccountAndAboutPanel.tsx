@@ -3,6 +3,7 @@ import { Monitor, Moon, Sun, Upload } from "lucide-react"
 import { AlertBanner } from "@/components/ui/alert-banner"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { HexgateLogo } from "@/components/HexgateLogo"
@@ -261,43 +262,51 @@ export default function AccountAndAboutPanel() {
 
       {/* About Hexgate */}
       <section className="space-y-2.5">
-        <div className="px-2 text-xs font-semibold text-muted-foreground">关于 Hexgate</div>
-        <div className="hg-inset-group divide-y divide-border">
+        <div className="px-2 text-xs font-semibold text-muted-foreground">关于</div>
+        <div className="hg-inset-group">
           <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4 p-4">
             <div className="flex min-w-0 items-center gap-3.5">
-              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] bg-gradient-to-br from-[var(--mdy-accent)] to-[#6d5dfc] text-white shadow-[0_6px_18px_color-mix(in_srgb,var(--mdy-accent)_32%,transparent)]">
-                <HexgateLogo className="h-6 w-6 text-white" />
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] bg-gradient-to-br from-[var(--mdy-accent)] to-[#6d5dfc] text-white shadow-[0_6px_18px_color-mix(in_srgb,var(--mdy-accent)_32%,transparent)]">
+                <HexgateLogo className="h-5 w-5 text-white" />
               </span>
               <div className="min-w-0">
-                <div className="text-[15px] font-semibold tracking-[-0.015em] text-foreground">Hexgate</div>
+                <div className="flex items-center gap-2">
+                  <span className="text-[14.5px] font-semibold tracking-[-0.015em] text-foreground">Hexgate</span>
+                  <Badge variant="primary" className="font-mono">v{CURRENT_VERSION}</Badge>
+                </div>
                 <div className="text-xs text-muted-foreground">多网盘存储 · Emby 302 直连与自动化媒体控制中心</div>
               </div>
             </div>
-            <Badge variant="primary" className="font-mono">
-              v{CURRENT_VERSION}
-            </Badge>
-          </div>
-
-          {visibleVersionHistory.length > 0 ? (
-            <div className="max-h-80 divide-y divide-border overflow-y-auto">
-              {visibleVersionHistory.map((item, index) => (
-                <div key={item.version} className="grid grid-cols-1 gap-2 px-4 py-3.5 sm:grid-cols-[136px_minmax(0,1fr)]">
-                  <div className="flex items-center gap-2 sm:flex-col sm:items-start sm:gap-1">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-xs font-semibold text-foreground">v{item.version}</span>
-                      {index === 0 && <Badge variant="success">当前</Badge>}
-                    </div>
-                    <span className="font-mono text-[11px] text-muted-foreground">{item.date}</span>
+            <Dialog>
+              <DialogTrigger asChild>
+                <Button variant="outline" size="xs">更新日志</Button>
+              </DialogTrigger>
+              <DialogContent className="max-w-xl">
+                <DialogHeader>
+                  <DialogTitle>Hexgate 更新日志</DialogTitle>
+                  <DialogDescription>当前运行版本 v{CURRENT_VERSION}</DialogDescription>
+                </DialogHeader>
+                {visibleVersionHistory.length > 0 ? (
+                  <div className="max-h-[60vh] divide-y divide-border overflow-y-auto rounded-xl border border-border bg-secondary/20">
+                    {visibleVersionHistory.map((item, index) => (
+                      <div key={item.version} className="grid grid-cols-1 gap-2 px-4 py-3 sm:grid-cols-[120px_minmax(0,1fr)]">
+                        <div className="flex items-center gap-2 sm:flex-col sm:items-start sm:gap-1">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-xs font-semibold text-foreground">v{item.version}</span>
+                            {index === 0 && <Badge variant="success">当前</Badge>}
+                          </div>
+                          <span className="font-mono text-[11px] text-muted-foreground">{item.date}</span>
+                        </div>
+                        <p className="text-[13px] leading-relaxed text-muted-foreground">{item.log}</p>
+                      </div>
+                    ))}
                   </div>
-                  <p className="text-[13px] leading-relaxed text-muted-foreground">{item.log}</p>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="px-4 py-3.5 text-xs text-muted-foreground">
-              暂无更新日志
-            </div>
-          )}
+                ) : (
+                  <div className="py-6 text-center text-xs text-muted-foreground">暂无更新日志</div>
+                )}
+              </DialogContent>
+            </Dialog>
+          </div>
         </div>
       </section>
     </div>

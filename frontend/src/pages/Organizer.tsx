@@ -1,12 +1,16 @@
 import { useEffect, useMemo, useState, useCallback } from "react"
+import { Clock, Pencil, Play, Plus, Square } from "lucide-react"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { EmptyState } from "@/components/ui/empty-state"
+import { Switch } from "@/components/ui/switch"
+import SlidePanel from "@/components/SlidePanel"
+import { AutoSaveStatus } from "@/components/AutoSaveStatus"
 import { useToast } from "@/lib/toast"
 import { apiFetch } from "@/lib/utils"
-import { Plus } from "lucide-react"
 import { getErrorMessage, hasActive115Cookie, hasActiveCloudStorage, listCloudDriverOptions } from "@/lib/config"
 import { useAutoSave } from "@/lib/autoSave"
 import { usePolling } from "@/lib/usePolling"
-import { AutoSaveStatus } from "@/components/AutoSaveStatus"
 import { defaultShareTransfer, defaultTask, noStrmTasks, organizerRecordFetchLimit } from "./organizer/constants"
 import { normalizeOrganizerConfig, normalizePublicHost } from "./organizer/config"
 import type { LocalMetadataConfig, OrganizerConfig, OrganizerRecord, OrganizerTask, ShareTransferConfig } from "./organizer/types"
@@ -16,9 +20,16 @@ import MetadataSettingsDialog from "./organizer/MetadataSettingsDialog"
 import RecordsPanel from "./organizer/RecordsPanel"
 import ReorganizeDialog from "./organizer/ReorganizeDialog"
 
+function localModeLabel(mode?: string) {
+  if (mode === "move") return "本地移动"
+  if (mode === "hardlink") return "本地硬链"
+  return "本地复制"
+}
+
 export default function OrganizerPage({ embedded = false }: { embedded?: boolean } = {}) {
   const [config, setConfig] = useState<OrganizerConfig | null>(null)
   const [loaded, setLoaded] = useState(false)
+  const [editingIndex, setEditingIndex] = useState<number | null>(null)
   const [metadataSettingsTask, setMetadataSettingsTask] = useState<number | null>(null)
   const [shareTransferDraft, setShareTransferDraft] = useState(defaultShareTransfer)
   const [running, setRunning] = useState(false)
@@ -27,7 +38,7 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
   const [records, setRecords] = useState<OrganizerRecord[]>([])
   const [recordsLoading, setRecordsLoading] = useState(false)
   const [reorganizeTarget, setReorganizeTarget] = useState<{ record: OrganizerRecord; records: OrganizerRecord[] } | null>(null)
-  const strmTasks = useMemo(() => Array.isArray(config?.strm?.tasks) ? config.strm.tasks : noStrmTasks, [config])
+  const strmTasks = useMemo(() => (Array.isArray(config?.strm?.tasks) ? config.strm.tasks : noStrmTasks), [config])
 
   const showMsg = useCallback((type: "success" | "error", text: string) => {
     toast({ text, variant: type })
@@ -119,10 +130,18 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
   }
 
   const addTask = useCallback(() => {
-    setConfig(prev => prev && ({
-      ...prev,
-      organizer: { ...prev.organizer, tasks: [...prev.organizer.tasks, { ...defaultTask, name: `整理任务 #${prev.organizer.tasks.length + 1}` }] },
-    }))
+    setConfig(prev => {
+      if (!prev) return prev
+      const nextIdx = prev.organizer.tasks.length
+      setEditingIndex(nextIdx)
+      return {
+        ...prev,
+        organizer: {
+          ...prev.organizer,
+          tasks: [...prev.organizer.tasks, { ...defaultTask, name: `整理任务 #${nextIdx + 1}` }],
+        },
+      }
+    })
   }, [])
 
   const removeTask = useCallback((index: number) => {
@@ -130,6 +149,11 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
       ...prev,
       organizer: { ...prev.organizer, tasks: prev.organizer.tasks.filter((_: OrganizerTask, i: number) => i !== index) },
     }))
+    setEditingIndex(prev => {
+      if (prev === null) return null
+      if (prev === index) return null
+      return prev > index ? prev - 1 : prev
+    })
   }, [])
 
   const persistConfig = async (draft: { config: OrganizerConfig; shareTransferDraft: ShareTransferConfig }) => {
@@ -149,7 +173,7 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
     if (data.reload_error) showMsg("error", `配置已保存，但热加载失败: ${data.reload_error}`)
   }
 
-  const autoSaveValue = useMemo(() => config ? { config, shareTransferDraft } : null, [config, shareTransferDraft])
+  const autoSaveValue = useMemo(() => (config ? { config, shareTransferDraft } : null), [config, shareTransferDraft])
   const autoSaveStatus = useAutoSave(autoSaveValue, async value => {
     if (value) await persistConfig(value)
   }, {
@@ -193,33 +217,33 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
   }, [showMsg])
 
   if (!config) {
-    return <div className="h-48 rounded-lg bg-muted animate-pulse" />
+    return <div className="h-48 animate-pulse rounded-2xl bg-muted" />
   }
 
   const tasks: OrganizerTask[] = config.organizer.tasks
+  const editingTask = editingIndex !== null ? tasks[editingIndex] ?? null : null
   const shareTransfer = { ...defaultShareTransfer, ...shareTransferDraft }
   const webhookKey = config.system?.webhook_api_key
   const encodedKey = webhookKey ? encodeURIComponent(webhookKey) : "<外部接口 API Key>"
   const publicHost = normalizePublicHost(config.system?.public_host ?? "")
   const apiPath = `${publicHost || ""}/api/share-transfer?key=${encodedKey}&link=<分享链接>`
-  const folderBrowseDisabledReason = hasActiveCloudStorage(config) ? "" : "未配置可用的 115 Cookie 账号或 WebDAV / OpenList 存储，无法浏览云端目录；你仍可手动输入路径。"
-  const shareFolderBrowseDisabledReason = hasActive115Cookie(config) ? "" : "未配置可用的 115 Cookie 账号，无法浏览目录；你仍可手动输入路径。"
+  const folderBrowseDisabledReason = hasActiveCloudStorage(config)
+    ? ""
+    : "未配置可用的 115 Cookie 账号或 WebDAV / OpenList 存储，无法浏览云端目录；你仍可手动输入路径。"
+  const shareFolderBrowseDisabledReason = hasActive115Cookie(config)
+    ? ""
+    : "未配置可用的 115 Cookie 账号，无法浏览目录；你仍可手动输入路径。"
   const driverOptions = listCloudDriverOptions(config)
 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         {embedded ? (
-          <div className="flex items-center gap-2.5">
-            <h3 className="text-[15px] font-semibold tracking-tight text-foreground">整理任务</h3>
-            <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
-              {tasks.length} 项
-            </span>
-          </div>
+          <span className="text-xs font-medium text-muted-foreground">
+            共 {tasks.length} 个识别整理任务
+          </span>
         ) : (
-          <div>
-            <h2 className="text-lg font-semibold tracking-tight text-foreground">识别整理</h2>
-          </div>
+          <h2 className="text-lg font-semibold tracking-tight text-foreground">识别整理</h2>
         )}
         <div className="flex flex-wrap items-center gap-2">
           <AutoSaveStatus status={autoSaveStatus} />
@@ -230,31 +254,122 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
             folderBrowseDisabledReason={shareFolderBrowseDisabledReason}
             showMsg={showMsg}
           />
-          <Button size="xs" variant="outline" onClick={addTask}><Plus className="h-3.5 w-3.5" />新增任务</Button>
+          <Button size="xs" onClick={addTask}>
+            <Plus className="h-3.5 w-3.5" />新建任务
+          </Button>
         </div>
       </div>
 
-      <div className="space-y-4">
-        {tasks.map((task, i) => (
+      {tasks.length === 0 ? (
+        <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-border bg-card/60 p-8 text-center">
+          <EmptyState title="暂无识别整理任务" className="border-0 bg-transparent p-0" />
+          <Button size="xs" variant="outline" onClick={addTask}>
+            <Plus className="h-3.5 w-3.5" />新建整理任务
+          </Button>
+        </div>
+      ) : (
+        <div className="hg-inset-group divide-y divide-border">
+          {tasks.map((task, i) => {
+            const isThisRunning = running && runningIndex === i
+            const destSummary = [task.movie_dest_path, task.tv_dest_path].filter(Boolean).join(" · ") || "未设目标目录"
+            return (
+              <div
+                key={i}
+                className="flex flex-col gap-3 px-4 py-3.5 transition-colors hover:bg-[var(--color-surface-hover)] sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-3">
+                  <Switch
+                    checked={task.enabled}
+                    onCheckedChange={v => updateTask(i, "enabled", v)}
+                    aria-label={`启用 ${task.name || `整理任务 #${i + 1}`}`}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate text-[13.5px] font-semibold text-foreground">
+                        {task.name || `整理任务 #${i + 1}`}
+                      </span>
+                      <Badge variant="primary">
+                        {task.task_type === "local" ? localModeLabel(task.local_mode) : (task.driver_name?.trim() || "云端整理")}
+                      </Badge>
+                      {task.task_type === "cloud" && task.auto_generate_strm && (
+                        <Badge variant="success">自动 STRM</Badge>
+                      )}
+                      {task.schedule && (
+                        <Badge variant="outline" className="gap-1">
+                          <Clock className="h-2.5 w-2.5" />
+                          {task.cron_expr || "定时"}
+                        </Badge>
+                      )}
+                      {task.dry_run && <Badge variant="warning">演练</Badge>}
+                      {!task.enabled && <Badge>已停用</Badge>}
+                    </div>
+                    <div className="mt-1 truncate font-mono text-xs text-muted-foreground">
+                      {task.source_path || "未选择来源目录"} → {destSummary}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center justify-end gap-1.5">
+                  {isThisRunning ? (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      className="border-destructive/30 text-destructive hover:bg-destructive/10"
+                      onClick={cancelTask}
+                    >
+                      <Square className="h-3 w-3" />
+                      停止
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => runTask(i)}
+                      disabled={running}
+                    >
+                      <Play className="h-3 w-3" />
+                      运行
+                    </Button>
+                  )}
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => setEditingIndex(i)}
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                    编辑
+                  </Button>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {/* Slide-over Edit Drawer */}
+      <SlidePanel
+        open={editingIndex !== null && editingTask !== null}
+        onClose={() => setEditingIndex(null)}
+        title={editingTask ? `编辑 · ${editingTask.name || `整理任务 #${(editingIndex ?? 0) + 1}`}` : "编辑整理任务"}
+        description="修改后自动保存生效，命名规则与定时配置位于高级选项"
+        width="560px"
+      >
+        {editingIndex !== null && editingTask && (
           <TaskCard
-            key={i}
-            index={i}
-            task={task}
+            index={editingIndex}
+            task={editingTask}
             driverOptions={driverOptions}
             strmTasks={strmTasks}
             folderBrowseDisabledReason={folderBrowseDisabledReason}
-            running={running}
-            runningIndex={runningIndex}
             onUpdateTask={updateTask}
             onUpdateTaskFields={updateTaskFields}
             onUpdateTaskMetadata={updateTaskMetadata}
-            onRunTask={runTask}
-            onCancelTask={cancelTask}
             onRemoveTask={removeTask}
             onOpenMetadataSettings={setMetadataSettingsTask}
+            onDone={() => setEditingIndex(null)}
           />
-        ))}
-      </div>
+        )}
+      </SlidePanel>
 
       <MetadataSettingsDialog
         taskIndex={metadataSettingsTask}

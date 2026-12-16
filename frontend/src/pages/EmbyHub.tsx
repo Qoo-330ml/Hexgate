@@ -1,47 +1,62 @@
 import { useNavigate, useSearchParams } from "react-router-dom"
-import { Settings } from "lucide-react"
+import { SlidersHorizontal } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { SegmentedControl } from "@/components/ui/segmented-control"
 import PlaybackMonitorPage from "@/pages/PlaybackMonitor"
+import DirectCachePanel from "@/pages/playback-monitor/DirectCachePanel"
+import MediaSegmentsPanel from "@/pages/emby/MediaSegmentsPanel"
 import UserListPage from "@/pages/UserList"
 
-type EmbyTab = "realtime" | "users"
+type EmbyTab = "realtime" | "users" | "cache" | "segments"
 
 export default function EmbyHub() {
   const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
-  const tab: EmbyTab = searchParams.get("tab") === "users" ? "users" : "realtime"
+  const rawTab = searchParams.get("tab")
+  const tab: EmbyTab =
+    rawTab === "users"
+      ? "users"
+      : rawTab === "cache"
+        ? "cache"
+        : rawTab === "segments"
+          ? "segments"
+          : "realtime"
 
   const setTab = (next: EmbyTab) => {
     setSearchParams({ tab: next }, { replace: true })
   }
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-3 sm:gap-4">
-        <div className="min-w-0">
-          <h1 className="text-[22px] sm:text-[26px] font-bold tracking-[-0.03em] text-foreground">Emby 媒体</h1>
-          <p className="mt-0.5 sm:mt-1 text-[12.5px] sm:text-[13px] text-muted-foreground">
-            统一查看实时播放活跃、Emby 用户与用户组生命周期
-          </p>
-        </div>
-        <div className="flex w-full sm:w-auto flex-wrap items-center gap-2">
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <h1 className="text-[21px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">Emby</h1>
           <SegmentedControl<EmbyTab>
             value={tab}
             onChange={setTab}
             options={[
-              { value: "realtime", label: "实时活跃与审计" },
-              { value: "users", label: "用户与用户组" },
+              { value: "realtime", label: "活跃与审计" },
+              { value: "cache", label: "直链缓存" },
+              { value: "segments", label: "片头片尾" },
+              { value: "users", label: "用户管理" },
             ]}
           />
-          <Button variant="outline" size="sm" className="rounded-full" onClick={() => navigate("/settings/emby")}>
-            <Settings className="h-3.5 w-3.5" />
-            风控与服务器设置
-          </Button>
         </div>
+        <Button variant="outline" size="sm" className="rounded-full" onClick={() => navigate("/settings/emby")}>
+          <SlidersHorizontal className="h-3.5 w-3.5" />
+          风控与接入
+        </Button>
       </div>
 
-      {tab === "realtime" ? <PlaybackMonitorPage mode="activity" /> : <UserListPage embedded />}
+      {tab === "realtime" ? (
+        <PlaybackMonitorPage mode="activity" />
+      ) : tab === "cache" ? (
+        <DirectCachePanel />
+      ) : tab === "segments" ? (
+        <MediaSegmentsPanel />
+      ) : (
+        <UserListPage embedded />
+      )}
     </div>
   )
 }

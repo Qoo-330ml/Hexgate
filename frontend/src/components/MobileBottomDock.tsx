@@ -1,5 +1,14 @@
 import { NavLink, useLocation } from "react-router-dom"
-import type { DockNavItem } from "@/components/DesktopBottomDock"
+import type { LucideIcon } from "lucide-react"
+
+export type DockNavItem = {
+  to: string
+  label: string
+  shortLabel: string
+  icon: LucideIcon
+  end?: boolean
+  mobilePrimary?: boolean
+}
 
 type MobileBottomDockProps = {
   items: DockNavItem[]

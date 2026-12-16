@@ -3,14 +3,9 @@ import { Link } from "react-router-dom"
 import {
   ArrowRight,
   CalendarClock,
-  CalendarPlus,
   Film,
   Play,
   ShieldAlert,
-  Sparkles,
-  Tv,
-  Users,
-  Workflow,
 } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -324,80 +319,58 @@ export default function DashboardPage() {
   }
 
   return (
-    <div className="space-y-6">
-      {/* Mediary Minimal Spacious Header */}
-      <div className="flex flex-wrap items-end justify-between gap-3 sm:gap-4">
-        <div>
-          <h1 className="text-[22px] sm:text-[26px] font-bold tracking-[-0.03em] text-foreground">
-            控制台总览
-          </h1>
-          <p className="mt-1 text-[12.5px] sm:text-[13px] text-muted-foreground">
-            多存储 302 直连引擎与 Emby 媒体管线实时态势
-          </p>
-        </div>
+    <div className="space-y-5">
+      {/* Compact Header: Title + Essential Health Status Only */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-[22px] sm:text-[26px] font-bold tracking-[-0.03em] text-foreground">
+          总览
+        </h1>
         <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground shadow-[var(--hg-shadow-card)]">
+          <Link
+            to="/settings/general"
+            className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs text-muted-foreground shadow-[var(--hg-shadow-card)] transition-colors hover:border-[var(--hg-hairline-strong)] hover:text-foreground"
+          >
             <span className={`h-2 w-2 rounded-full ${caddyRunning ? "bg-success animate-pulse" : "bg-destructive"}`} />
             Caddy <span className="font-mono font-medium text-foreground">{status?.caddy || "检测中"}</span>
-          </span>
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground shadow-[var(--hg-shadow-card)]">
+          </Link>
+          <Link
+            to="/emby"
+            className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs text-muted-foreground shadow-[var(--hg-shadow-card)] transition-colors hover:border-[var(--hg-hairline-strong)] hover:text-foreground"
+          >
             <span className={`h-2 w-2 rounded-full ${embyStats?.available ? "bg-success" : "bg-muted-foreground"}`} />
             Emby <span className="font-mono font-medium text-foreground">{embyStats?.available ? "在线" : "未连接"}</span>
-          </span>
-          <Button asChild size="sm" variant="outline" className="hidden sm:inline-flex">
-            <Link to="/discover">
-              <Sparkles className="h-3.5 w-3.5" />
-              订阅协作
-            </Link>
-          </Button>
-          <Button asChild size="sm" className="hidden sm:inline-flex">
-            <Link to="/pipeline?tab=strm">
-              <Workflow className="h-3.5 w-3.5" />
-              媒体管线
-            </Link>
-          </Button>
+          </Link>
         </div>
       </div>
 
-      {/* Mediary KPI Bento Grid */}
+      {/* Lightweight Emby Media Summary Strip */}
       <div className="hg-grid-matrix grid-cols-2 lg:grid-cols-4">
         {[
-          { label: "电影总数", icon: Film, value: embyStats?.available ? embyStats.movies.toLocaleString() : "-", unit: "部", tone: "bg-primary/14 text-primary" },
-          { label: "剧集总数", icon: Tv, value: embyStats?.available ? embyStats.series.toLocaleString() : "-", unit: "部", tone: "bg-[#7c6bff]/15 text-[#7c6bff]" },
-          { label: "Emby 用户", icon: Users, value: embyStats?.available ? embyStats.users.toLocaleString() : "-", unit: "位", tone: "bg-success/15 text-success" },
-          { label: "近 7 日入库", icon: CalendarPlus, value: embyStats ? String(embyStats.seven_days_added || 0) : "-", unit: "集", tone: "bg-warning/16 text-warning" },
-        ].map(item => {
-          const Icon = item.icon
-          return (
-            <div key={item.label} className="flex flex-col justify-between gap-3 p-4 sm:p-5">
-              <div className="flex items-center justify-between text-[12.5px] font-medium text-muted-foreground">
-                <span>{item.label}</span>
-                <span className={`flex h-7.5 w-7.5 items-center justify-center rounded-[10px] ${item.tone}`}>
-                  <Icon className="h-4 w-4" />
+          { label: "电影", value: embyStats?.available ? embyStats.movies.toLocaleString() : "-", unit: "部" },
+          { label: "剧集", value: embyStats?.available ? embyStats.series.toLocaleString() : "-", unit: "部" },
+          { label: "Emby 用户", value: embyStats?.available ? embyStats.users.toLocaleString() : "-", unit: "位" },
+          { label: "近 7 日入库", value: embyStats ? String(embyStats.seven_days_added || 0) : "-", unit: "集" },
+        ].map(item => (
+          <div key={item.label} className="flex items-baseline justify-between gap-2 px-4 py-3 sm:px-5 sm:py-3.5">
+            <span className="text-xs font-medium text-muted-foreground">{item.label}</span>
+            {embyLoading ? (
+              <Skeleton className="h-6 w-14" />
+            ) : (
+              <div className="flex items-baseline gap-1 tabular-nums">
+                <span className="text-[20px] sm:text-[22px] font-bold leading-none tracking-[-0.025em] text-foreground">
+                  {item.value}
                 </span>
+                <span className="text-[11px] text-muted-foreground">{item.unit}</span>
               </div>
-              {embyLoading ? (
-                <Skeleton className="h-7 w-20" />
-              ) : (
-                <div className="flex items-baseline gap-1.5">
-                  <span className="text-[24px] sm:text-[28px] font-bold leading-none tracking-[-0.03em] text-foreground tabular-nums">
-                    {item.value}
-                  </span>
-                  <span className="text-xs text-muted-foreground">{item.unit}</span>
-                </div>
-              )}
-            </div>
-          )
-        })}
+            )}
+          </div>
+        ))}
       </div>
 
-      {/* Host Telemetry */}
-      <SystemResourceCards />
-
-      {/* Mediary Bento 2-Col Stage: Active Playback + Heatmap | Scheduled Tasks Rail */}
+      {/* Primary Stage: Now Playing + Scheduled Tasks (Above the Fold) */}
       <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_340px]">
         <div className="min-w-0 space-y-5">
-          {/* Active Now Playing Cards (Mediary Style) */}
+          {/* Active Now Playing Cards */}
           <section className="overflow-hidden rounded-[18px] border border-border bg-card shadow-[var(--hg-shadow-card)]">
             <div className="flex h-12 items-center justify-between border-b border-border/80 px-4 sm:px-5">
               <div className="flex items-center gap-2 text-[14px] font-semibold tracking-[-0.015em] text-foreground">
@@ -408,7 +381,7 @@ export default function DashboardPage() {
                 </span>
               </div>
               <Link to="/emby" className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline">
-                进入 Emby 媒体 <ArrowRight className="h-3 w-3" />
+                进入 Emby <ArrowRight className="h-3 w-3" />
               </Link>
             </div>
 
@@ -561,6 +534,9 @@ export default function DashboardPage() {
           </section>
         </aside>
       </div>
+
+      {/* Secondary Tier: Host Resource Telemetry */}
+      <SystemResourceCards />
     </div>
   )
 }

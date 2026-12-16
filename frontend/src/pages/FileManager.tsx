@@ -1,5 +1,4 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { Link } from "react-router-dom"
 import {
   ArrowDownUp,
   ChevronRight,
@@ -32,7 +31,9 @@ import { SegmentedControl } from "@/components/ui/segmented-control"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableCell, TableHead, TableHeaderCell, TableRow, TableWrap } from "@/components/ui/table"
 import SlidePanel from "@/components/SlidePanel"
+import LocalRootsDrawer from "@/components/LocalRootsDrawer"
 import { getErrorMessage } from "@/lib/config"
+import { useUiModulePrefs } from "@/lib/uiModules"
 import { apiFetch } from "@/lib/utils"
 import { usePolling } from "@/lib/usePolling"
 
@@ -152,21 +153,8 @@ export default function FileManagerPage() {
   const [cacheState, setCacheState] = useState<{ cached: boolean; updatedAt?: string } | null>(null)
   const [rapidStatus, setRapidStatus] = useState<RapidTransferStatus | null>(null)
   const [uploadMonitorOpen, setUploadMonitorOpen] = useState(false)
-  const [floatingOffset, setFloatingOffset] = useState({ x: 0, y: 0 })
-  const floatingRef = useRef<HTMLDivElement | null>(null)
-  const suppressFloatingClickRef = useRef(false)
-  const floatingDragRef = useRef<{
-    pointerID: number
-    startX: number
-    startY: number
-    originX: number
-    originY: number
-    width: number
-    height: number
-    left: number
-    top: number
-    moved: boolean
-  } | null>(null)
+  const [localRootsOpen, setLocalRootsOpen] = useState(false)
+  const [uiModules] = useUiModulePrefs()
 
   const loadRoots = useCallback(async () => {
     const res = await apiFetch("/api/files/roots")
@@ -626,56 +614,8 @@ export default function FileManagerPage() {
   const canPaste = Boolean(clipboard && ((source === "local" && root) || (source === "cloud" && driverName)))
   const runningOperations = operations.filter(item => item.state === "running").length
 
-  const handleFloatingPointerDown = (event: React.PointerEvent<HTMLButtonElement>) => {
-    if (!event.isPrimary || event.button !== 0) return
-    const rect = floatingRef.current?.getBoundingClientRect()
-    if (!rect) return
-    event.currentTarget.setPointerCapture(event.pointerId)
-    floatingDragRef.current = {
-      pointerID: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      originX: floatingOffset.x,
-      originY: floatingOffset.y,
-      width: rect.width,
-      height: rect.height,
-      left: rect.left,
-      top: rect.top,
-      moved: false,
-    }
-  }
-
-  const handleFloatingPointerMove = (event: React.PointerEvent<HTMLButtonElement>) => {
-    const drag = floatingDragRef.current
-    if (!drag || drag.pointerID !== event.pointerId) return
-    const dx = event.clientX - drag.startX
-    const dy = event.clientY - drag.startY
-    if (!drag.moved && Math.hypot(dx, dy) < 4) return
-    drag.moved = true
-
-    let nextX = drag.originX + dx
-    let nextY = drag.originY + dy
-    const margin = 8
-    const nextLeft = drag.left + dx
-    const nextTop = drag.top + dy
-    const maxLeft = window.innerWidth - drag.width - margin
-    const maxTop = window.innerHeight - drag.height - margin
-
-    if (nextLeft < margin) nextX += margin - nextLeft
-    if (nextLeft > maxLeft) nextX -= nextLeft - maxLeft
-    if (nextTop < margin) nextY += margin - nextTop
-    if (nextTop > maxTop) nextY -= nextTop - maxTop
-    setFloatingOffset({ x: nextX, y: nextY })
-  }
-
-  const handleFloatingPointerEnd = (event: React.PointerEvent<HTMLButtonElement>) => {
-    const drag = floatingDragRef.current
-    if (!drag || drag.pointerID !== event.pointerId) return
-    suppressFloatingClickRef.current = drag.moved
-    floatingDragRef.current = null
-  }
-
   const is115Cloud = source === "cloud" && activeCloudStorage?.type === "115"
+  const showHexPoolShare = is115Cloud && uiModules.hexpool
   const [sharingHexPool, setSharingHexPool] = useState(false)
 
   const shareToHexPool = async (targets: ManagedFile[]) => {
@@ -706,39 +646,56 @@ export default function FileManagerPage() {
     }
   }
 
-  const toggleOperationMonitor = () => {
-    if (suppressFloatingClickRef.current) {
-      suppressFloatingClickRef.current = false
-      return
-    }
-    setOperationMonitorOpen(open => !open)
+  const allSelected = files.length > 0 && selected.size === files.length
+  const toggleSelectAll = () => {
+    if (allSelected) setSelected(new Set())
+    else setSelected(new Set(files.map(file => file.path)))
   }
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-3 sm:gap-4">
-        <div>
-          <h1 className="text-[22px] sm:text-[26px] font-bold tracking-[-0.03em] text-foreground">文件管理</h1>
-          <p className="mt-0.5 sm:mt-1 text-[12.5px] sm:text-[13px] text-muted-foreground">
-            统一浏览与操作本地目录及云端存储（115 / WebDAV / OpenList）文件
-          </p>
-        </div>
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-[21px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">文件管理</h1>
         <div className="flex flex-wrap items-center gap-2">
-          <Button asChild variant="outline" size="sm" className="rounded-full">
-            <Link to="/settings/pipeline">
-              <Settings className="h-3.5 w-3.5" />
-              本地根目录设置
-            </Link>
+          <Button variant="outline" size="sm" className="rounded-full" onClick={() => setLocalRootsOpen(true)}>
+            <Settings className="h-3.5 w-3.5" />
+            本地根目录
           </Button>
           <Button variant="outline" size="sm" className="rounded-full" onClick={openUploadMonitor}>
             <Eye className="h-3.5 w-3.5" />
             文件监控
           </Button>
+          {(runningOperations > 0 || operations.length > 0 || rapidStatus?.running) && (
+            <Button
+              variant={runningOperations > 0 || rapidStatus?.running ? "default" : "outline"}
+              size="sm"
+              className="rounded-full"
+              onClick={() => setOperationMonitorOpen(true)}
+            >
+              {runningOperations > 0 || rapidStatus?.running ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ArrowDownUp className="h-3.5 w-3.5" />
+              )}
+              操作记录
+              {(runningOperations > 0 || operations.length > 0) && (
+                <span className="ml-0.5 text-[11px] tabular-nums opacity-85">
+                  {runningOperations > 0 ? runningOperations : operations.length}
+                </span>
+              )}
+            </Button>
+          )}
           <Button variant="outline" size="sm" onClick={() => loadFiles(source === "cloud")}>
             <RefreshCw className="h-3.5 w-3.5" />刷新
           </Button>
         </div>
       </div>
+
+      <LocalRootsDrawer
+        open={localRootsOpen}
+        onClose={() => setLocalRootsOpen(false)}
+        onSaved={() => { void loadRoots() }}
+      />
 
       <SlidePanel
         open={uploadMonitorOpen}
@@ -808,57 +765,85 @@ export default function FileManagerPage() {
       </div>
 
       <Card className="bg-card">
-        <CardContent className="space-y-3 pt-4 sm:pt-6">
-          <div className="no-scrollbar flex items-center gap-1 overflow-x-auto whitespace-nowrap">
-            <Button variant="ghost" size="icon-sm" className="shrink-0" onClick={() => setPath("")} title="根目录"><Home className="h-3.5 w-3.5" /></Button>
-            {crumbs.map((crumb, index) => (
-              <button key={crumb.path || "root"} className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-xs text-muted-foreground hover:bg-accent" onClick={() => setPath(crumb.path)}>
-                {index > 0 && <ChevronRight className="h-3 w-3" />}{crumb.name}
-              </button>
-            ))}
-          </div>
-          {source === "cloud" && cacheState && (
-            <p className="text-xs text-muted-foreground">
-              {cacheState.cached ? "当前列表来自缓存" : "当前列表已从云端刷新并重新缓存"}
-              {cacheState.updatedAt ? ` · 缓存时间 ${new Date(cacheState.updatedAt).toLocaleString()}` : ""}
-            </p>
-          )}
-
-          <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="xs" onClick={makeDir} className="bg-card hover:bg-[var(--color-surface-hover)]"><FolderPlus className="h-3.5 w-3.5" />新建目录</Button>
-            <Button variant="outline" size="xs" disabled={selectedFiles.length !== 1} onClick={rename} className="bg-card hover:bg-[var(--color-surface-hover)]"><Pencil className="h-3.5 w-3.5" />重命名</Button>
-            <Button variant="outline" size="xs" disabled={!selectedFiles.length} onClick={() => transfer("move")} className="bg-card hover:bg-[var(--color-surface-hover)]"><Move className="h-3.5 w-3.5" />移动</Button>
-            <Button variant="outline" size="xs" disabled={!selectedFiles.length} onClick={() => transfer("copy")} className="bg-card hover:bg-[var(--color-surface-hover)]">
-              <Copy className="h-3.5 w-3.5" />复制文件
-            </Button>
-            <Button variant="outline" size="xs" disabled={!canPaste || pasting} onClick={pasteClipboard} className="bg-card hover:bg-[var(--color-surface-hover)]">
-              {pasting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ClipboardPaste className="h-3.5 w-3.5" />}
-              粘贴
-            </Button>
-            <Button variant="outline" size="xs" disabled={!selectedFiles.length} onClick={openOrganizeDialog} className="bg-card hover:bg-[var(--color-surface-hover)]">
-              <Sparkles className="h-3.5 w-3.5" />识别整理
-            </Button>
-            {is115Cloud && (
-              <Button
-                variant="outline"
-                size="xs"
-                disabled={!selectedFiles.length || sharingHexPool}
-                onClick={() => shareToHexPool(selectedFiles)}
-                className="bg-card hover:bg-[var(--color-surface-hover)]"
-                title="将选中的 115 视频文件或目录加入 HexPool 共享白名单并上报网关"
-              >
-                {sharingHexPool ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Share2 className="h-3.5 w-3.5" />}
-                共享到 HexPool
+        <CardContent className="space-y-3 pt-4 sm:pt-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto whitespace-nowrap">
+              <Button variant="ghost" size="icon-sm" className="shrink-0" onClick={() => setPath("")} title="根目录"><Home className="h-3.5 w-3.5" /></Button>
+              {crumbs.map((crumb, index) => (
+                <button key={crumb.path || "root"} className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-xs text-muted-foreground hover:bg-accent" onClick={() => setPath(crumb.path)}>
+                  {index > 0 && <ChevronRight className="h-3 w-3" />}{crumb.name}
+                </button>
+              ))}
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {source === "cloud" && cacheState && (
+                <span className="text-[11px] text-muted-foreground tabular-nums" title={cacheState.updatedAt ? `缓存时间 ${new Date(cacheState.updatedAt).toLocaleString()}` : undefined}>
+                  {cacheState.cached ? "缓存" : "已刷新"}
+                  {cacheState.updatedAt ? ` · ${new Date(cacheState.updatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
+                </span>
+              )}
+              <Button variant="outline" size="xs" onClick={makeDir} className="bg-card hover:bg-[var(--color-surface-hover)]">
+                <FolderPlus className="h-3.5 w-3.5" />新建目录
               </Button>
-            )}
-            <Button variant="destructive" size="xs" disabled={!selectedFiles.length} onClick={remove}><Trash2 className="h-3.5 w-3.5" />删除</Button>
-            {selectedFiles.length > 0 && <span className="self-center text-xs text-muted-foreground">已选择 {selectedFiles.length} 项</span>}
-            {clipboard && (
-              <span className="self-center text-xs text-muted-foreground">
-                已从 {clipboard.source === "cloud" ? clipboard.accountName : clipboard.rootName} 复制 {clipboard.files.length} 个文件
-              </span>
-            )}
+              {clipboard && (
+                <div className="inline-flex items-center gap-1">
+                  <Button variant="outline" size="xs" disabled={!canPaste || pasting} onClick={pasteClipboard} className="bg-card hover:bg-[var(--color-surface-hover)]">
+                    {pasting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ClipboardPaste className="h-3.5 w-3.5" />}
+                    粘贴 ({clipboard.files.length})
+                  </Button>
+                  <Button variant="ghost" size="icon-sm" className="h-7 w-7 text-muted-foreground" onClick={() => setClipboard(null)} title="清空剪贴板">
+                    <X className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              )}
+            </div>
           </div>
+
+          {selectedFiles.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-primary/25 bg-primary/5 px-3 py-2">
+              <span className="text-xs font-medium text-foreground">已选 {selectedFiles.length} 项</span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {selectedFiles.length === 1 && (
+                  <Button variant="outline" size="xs" onClick={rename} className="bg-card hover:bg-[var(--color-surface-hover)]">
+                    <Pencil className="h-3.5 w-3.5" />重命名
+                  </Button>
+                )}
+                <Button variant="outline" size="xs" onClick={() => transfer("move")} className="bg-card hover:bg-[var(--color-surface-hover)]">
+                  <Move className="h-3.5 w-3.5" />移动
+                </Button>
+                <Button variant="outline" size="xs" onClick={() => transfer("copy")} className="bg-card hover:bg-[var(--color-surface-hover)]">
+                  <Copy className="h-3.5 w-3.5" />复制
+                </Button>
+                <Button variant="outline" size="xs" onClick={openOrganizeDialog} className="bg-card hover:bg-[var(--color-surface-hover)]">
+                  <Sparkles className="h-3.5 w-3.5" />识别整理
+                </Button>
+                {showHexPoolShare && (
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={sharingHexPool}
+                    onClick={() => shareToHexPool(selectedFiles)}
+                    className="bg-card hover:bg-[var(--color-surface-hover)]"
+                    title="将选中的 115 视频文件或目录加入 HexPool 共享白名单并上报网关"
+                  >
+                    {sharingHexPool ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Share2 className="h-3.5 w-3.5" />}
+                    共享到 HexPool
+                  </Button>
+                )}
+                <Button variant="destructive" size="xs" onClick={remove}>
+                  <Trash2 className="h-3.5 w-3.5" />删除
+                </Button>
+              </div>
+              <Button
+                variant="ghost"
+                size="xs"
+                className="ml-auto text-muted-foreground"
+                onClick={() => setSelected(new Set())}
+              >
+                取消选择
+              </Button>
+            </div>
+          )}
 
           {loading ? (
             <div className="flex min-h-48 items-center justify-center text-sm text-muted-foreground"><Loader2 className="mr-2 h-4 w-4 animate-spin" />读取中</div>
@@ -903,7 +888,7 @@ export default function FileManagerPage() {
                         </div>
                       </div>
                     </button>
-                    {is115Cloud && (
+                    {showHexPoolShare && (
                       <Button
                         variant="ghost"
                         size="icon-sm"
@@ -925,11 +910,13 @@ export default function FileManagerPage() {
                   <Table>
                     <TableHead>
                       <TableRow>
-                        <TableHeaderCell className="w-10"><span className="sr-only">选择</span></TableHeaderCell>
+                        <TableHeaderCell className="w-10">
+                          <input type="checkbox" aria-label="全选" checked={allSelected} onChange={toggleSelectAll} />
+                        </TableHeaderCell>
                         <TableHeaderCell className="text-left">名称</TableHeaderCell>
                         <TableHeaderCell className="text-right">大小</TableHeaderCell>
                         <TableHeaderCell className="text-right">修改时间</TableHeaderCell>
-                        {is115Cloud && <TableHeaderCell className="w-24 text-right">协作共享</TableHeaderCell>}
+                        {showHexPoolShare && <TableHeaderCell className="w-24 text-right">协作共享</TableHeaderCell>}
                       </TableRow>
                     </TableHead>
                     <tbody>
@@ -944,7 +931,7 @@ export default function FileManagerPage() {
                           </TableCell>
                           <TableCell className="text-right text-xs text-muted-foreground">{file.is_dir ? "-" : formatSize(file.size)}</TableCell>
                           <TableCell className="text-right text-xs text-muted-foreground">{file.modified_at ? new Date(file.modified_at * 1000).toLocaleString() : "-"}</TableCell>
-                          {is115Cloud && (
+                          {showHexPoolShare && (
                             <TableCell className="text-right">
                               <Button
                                 variant="ghost"
@@ -1013,67 +1000,47 @@ export default function FileManagerPage() {
         </DialogContent>
       </Dialog>
 
-      <div
-        ref={floatingRef}
-        className="fixed bottom-[calc(var(--mobile-dock-clearance)+env(safe-area-inset-bottom,0px))] right-4 z-40 flex w-[min(92vw,360px)] flex-col items-end gap-2 md:bottom-[calc(var(--desktop-dock-clearance)-6px)]"
-        style={{ transform: `translate(${floatingOffset.x}px, ${floatingOffset.y}px)` }}
-      >
-        {operationMonitorOpen && (
-          <Card className="hg-glass w-full border-[var(--hg-hairline-strong)] shadow-[var(--hg-shadow-elevated)]">
-            <CardContent className="space-y-3 p-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-sm font-medium">文件操作状态</div>
-                <Button variant="ghost" size="icon-sm" onClick={() => setOperationMonitorOpen(false)} title="关闭">
-                  <X className="h-3.5 w-3.5" />
-                </Button>
+      <Dialog open={operationMonitorOpen} onOpenChange={setOperationMonitorOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>文件操作记录</DialogTitle>
+            <DialogDescription>最近 20 条文件管理与跨账号复制任务状态。</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2.5">
+            {rapidStatus?.running && (
+              <div className="rounded-lg border bg-muted/40 p-2.5 text-xs">
+                <div className="flex items-center gap-1 font-medium text-foreground">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />跨账号复制
+                </div>
+                <div className="mt-1 text-muted-foreground">
+                  {rapidStatus.processed}/{rapidStatus.total || "?"}，成功 {rapidStatus.transferred}，已存在 {rapidStatus.existed}，失败 {rapidStatus.failed}
+                </div>
+                {rapidStatus.message ? <div className="mt-1 text-muted-foreground">{rapidStatus.message}</div> : null}
               </div>
-              {rapidStatus?.running && (
-                <div className="rounded-md border bg-muted/40 p-2 text-xs">
-                  <div className="flex items-center gap-1 font-medium text-foreground">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />跨账号复制
-                  </div>
-                  <div className="mt-1 text-muted-foreground">
-                    {rapidStatus.processed}/{rapidStatus.total || "?"}，成功 {rapidStatus.transferred}，已存在 {rapidStatus.existed}，失败 {rapidStatus.failed}
-                  </div>
-                  {rapidStatus.message ? <div className="mt-1 text-muted-foreground">{rapidStatus.message}</div> : null}
-                </div>
-              )}
-              {operations.length === 0 && !rapidStatus?.running ? (
-                <div className="py-6 text-center text-xs text-muted-foreground">暂无文件操作</div>
-              ) : (
-                <div className="max-h-72 space-y-2 overflow-auto">
-                  {operations.map(item => (
-                    <div key={item.id} className="rounded-md border p-2 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-medium text-foreground">{item.title}</span>
-                        <span className={item.state === "error" ? "text-destructive" : item.state === "success" ? "text-emerald-600" : "text-muted-foreground"}>
-                          {item.state === "running" ? "执行中" : item.state === "success" ? "完成" : "失败"}
-                        </span>
-                      </div>
-                      <div className="mt-1 text-muted-foreground">{item.detail}</div>
+            )}
+            {operations.length === 0 && !rapidStatus?.running ? (
+              <div className="py-6 text-center text-xs text-muted-foreground">暂无文件操作</div>
+            ) : (
+              <div className="max-h-72 space-y-2 overflow-auto">
+                {operations.map(item => (
+                  <div key={item.id} className="rounded-lg border p-2.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-foreground">{item.title}</span>
+                      <span className={item.state === "error" ? "text-destructive" : item.state === "success" ? "text-emerald-600" : "text-muted-foreground"}>
+                        {item.state === "running" ? "执行中" : item.state === "success" ? "完成" : "失败"}
+                      </span>
                     </div>
-                  ))}
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        )}
-        <Button
-          size="icon"
-          variant={runningOperations ? "default" : "outline"}
-          onClick={toggleOperationMonitor}
-          onPointerDown={handleFloatingPointerDown}
-          onPointerMove={handleFloatingPointerMove}
-          onPointerUp={handleFloatingPointerEnd}
-          onPointerCancel={handleFloatingPointerEnd}
-          className={`h-12 w-12 rounded-full shadow-lg touch-none ${runningOperations ? "" : "bg-card hover:bg-[var(--color-surface-hover)]"}`}
-          title={`文件操作${runningOperations ? `，${runningOperations} 个执行中` : ""}`}
-          aria-label={`文件操作${runningOperations ? `，${runningOperations} 个执行中` : ""}`}
-        >
-          {runningOperations ? <Loader2 className="h-5 w-5 animate-spin" /> : <ArrowDownUp className="h-5 w-5" />}
-          {runningOperations > 0 && <span className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none text-destructive-foreground">{runningOperations}</span>}
-        </Button>
-      </div>
+                    <div className="mt-1 text-muted-foreground">{item.detail}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setOperationMonitorOpen(false)}>关闭</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

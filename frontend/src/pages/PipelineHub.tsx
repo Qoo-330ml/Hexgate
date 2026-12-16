@@ -1,7 +1,9 @@
-import { useNavigate, useSearchParams } from "react-router-dom"
-import { Settings } from "lucide-react"
+import { useState } from "react"
+import { useSearchParams } from "react-router-dom"
+import { SlidersHorizontal } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { SegmentedControl } from "@/components/ui/segmented-control"
+import PipelineDefaultsDrawer from "@/components/PipelineDefaultsDrawer"
 import StrmTaskPage from "@/pages/StrmTask"
 import OrganizerPage from "@/pages/Organizer"
 import UploadPage from "@/pages/Upload"
@@ -15,7 +17,7 @@ function parseTab(raw: string | null): PipelineTab {
 
 export default function PipelineHub() {
   const [searchParams, setSearchParams] = useSearchParams()
-  const navigate = useNavigate()
+  const [defaultsOpen, setDefaultsOpen] = useState(false)
   const tab = parseTab(searchParams.get("tab"))
 
   const setTab = (next: PipelineTab) => {
@@ -23,15 +25,10 @@ export default function PipelineHub() {
   }
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-3 sm:gap-4">
-        <div className="min-w-0">
-          <h1 className="text-[22px] sm:text-[26px] font-bold tracking-[-0.03em] text-foreground">媒体管线</h1>
-          <p className="mt-0.5 sm:mt-1 text-[12.5px] sm:text-[13px] text-muted-foreground">
-            集中执行与监控 STRM 生成、识别整理和本地上传任务
-          </p>
-        </div>
-        <div className="flex w-full sm:w-auto flex-wrap items-center gap-2">
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <h1 className="text-[21px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">媒体管线</h1>
           <SegmentedControl<PipelineTab>
             value={tab}
             onChange={setTab}
@@ -41,16 +38,18 @@ export default function PipelineHub() {
               { value: "upload", label: "上传监控" },
             ]}
           />
-          <Button variant="outline" size="sm" className="rounded-full" onClick={() => navigate("/settings/pipeline")}>
-            <Settings className="h-3.5 w-3.5" />
-            管线与刮削设置
-          </Button>
         </div>
+        <Button variant="outline" size="sm" className="rounded-full" onClick={() => setDefaultsOpen(true)}>
+          <SlidersHorizontal className="h-3.5 w-3.5" />
+          全局规则
+        </Button>
       </div>
 
       {tab === "strm" && <StrmTaskPage embedded />}
       {tab === "organizer" && <OrganizerPage embedded />}
       {tab === "upload" && <UploadPage embedded />}
+
+      <PipelineDefaultsDrawer open={defaultsOpen} onClose={() => setDefaultsOpen(false)} />
     </div>
   )
 }

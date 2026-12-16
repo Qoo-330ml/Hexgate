@@ -214,19 +214,19 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
   return (
     <div className="hg-grid-matrix grid-cols-1 sm:grid-cols-2 lg:grid-cols-4">
       {/* CPU */}
-      <div className="flex flex-col justify-between gap-2.5 p-4.5 transition-colors hover:bg-[var(--color-surface-hover)]">
+      <div className="flex flex-col justify-between gap-2 p-3.5 transition-colors hover:bg-[var(--color-surface-hover)]">
         <div className="flex items-center justify-between text-xs text-muted-foreground">
-          <span className="flex items-center gap-1.5 font-medium"><Cpu className="h-3.5 w-3.5" />CPU 负载</span>
+          <span className="flex items-center gap-1.5 font-medium"><Cpu className="h-3.5 w-3.5" />CPU</span>
           <span className="rounded-full bg-secondary px-2 py-0.5 text-[10.5px] font-medium tabular-nums">{systemStats ? `${systemStats.cpu.cores} 核` : "-"}</span>
         </div>
         {systemLoading ? (
-          <Skeleton className="h-6 w-20" />
+          <Skeleton className="h-5 w-16" />
         ) : (
           <>
-            <div className="text-[22px] font-bold leading-none tracking-[-0.025em] text-foreground tabular-nums">
+            <div className="text-[19px] font-bold leading-none tracking-[-0.025em] text-foreground tabular-nums">
               {systemStats ? `${systemStats.cpu.usage.toFixed(1)}%` : "-"}
             </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+            <div className="h-1 w-full overflow-hidden rounded-full bg-secondary">
               <div
                 className={`h-full rounded-full transition-all ${barColorClass(systemStats?.cpu.usage ?? 0)}`}
                 style={{ width: `${Math.min(100, systemStats?.cpu.usage ?? 0)}%` }}
@@ -237,24 +237,24 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
       </div>
 
       {/* Memory */}
-      <div className="flex flex-col justify-between gap-2.5 p-4.5 transition-colors hover:bg-[var(--color-surface-hover)]">
+      <div className="flex flex-col justify-between gap-2 p-3.5 transition-colors hover:bg-[var(--color-surface-hover)]">
         <div className="flex items-center justify-between text-xs text-muted-foreground">
-          <span className="flex items-center gap-1.5 font-medium"><MemoryStick className="h-3.5 w-3.5" />内存使用</span>
+          <span className="flex items-center gap-1.5 font-medium"><MemoryStick className="h-3.5 w-3.5" />内存</span>
           <span className="rounded-full bg-secondary px-2 py-0.5 text-[10.5px] font-medium tabular-nums">{systemStats ? `${systemStats.mem.used_percent.toFixed(0)}%` : "-"}</span>
         </div>
         {systemLoading ? (
-          <Skeleton className="h-6 w-24" />
+          <Skeleton className="h-5 w-20" />
         ) : (
           <>
             <div className="flex items-baseline justify-between gap-2">
-              <span className="text-[22px] font-bold leading-none tracking-[-0.025em] text-foreground tabular-nums">
+              <span className="text-[19px] font-bold leading-none tracking-[-0.025em] text-foreground tabular-nums">
                 {systemStats ? formatSize(systemStats.mem.used) : "-"}
               </span>
               <span className="truncate text-[11px] text-muted-foreground tabular-nums">
                 / {systemStats ? formatSize(systemStats.mem.total) : "-"}
               </span>
             </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+            <div className="h-1 w-full overflow-hidden rounded-full bg-secondary">
               <div
                 className={`h-full rounded-full transition-all ${barColorClass(systemStats?.mem.used_percent ?? 0)}`}
                 style={{ width: `${Math.min(100, systemStats?.mem.used_percent ?? 0)}%` }}
@@ -265,9 +265,9 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
       </div>
 
       {/* Disk */}
-      <div className="flex flex-col justify-between gap-2.5 p-4.5 transition-colors hover:bg-[var(--color-surface-hover)]">
+      <div className="flex flex-col justify-between gap-2 p-3.5 transition-colors hover:bg-[var(--color-surface-hover)]">
         <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium"><HardDrive className="h-3.5 w-3.5" />存储空间</span>
+          <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium"><HardDrive className="h-3.5 w-3.5" />磁盘</span>
           {diskPaths.length > 1 ? (
             <button
               type="button"
@@ -281,7 +281,7 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
           )}
         </div>
         {systemLoading ? (
-          <Skeleton className="h-6 w-24" />
+          <Skeleton className="h-5 w-20" />
         ) : pickingDisk ? (
           <div className="max-h-14 space-y-1 overflow-y-auto">
             {diskPaths.map(item => (
@@ -305,14 +305,14 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
         ) : (
           <>
             <div className="flex items-baseline justify-between gap-2">
-              <span className="text-[22px] font-bold leading-none tracking-[-0.025em] text-foreground tabular-nums">
+              <span className="text-[19px] font-bold leading-none tracking-[-0.025em] text-foreground tabular-nums">
                 {systemStats ? formatSize(systemStats.disk.used) : "-"}
               </span>
               <span className="truncate text-[11px] text-muted-foreground tabular-nums">
                 / {systemStats ? formatSize(systemStats.disk.total) : "-"} ({systemStats ? `${systemStats.disk.used_percent.toFixed(0)}%` : "-"})
               </span>
             </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+            <div className="h-1 w-full overflow-hidden rounded-full bg-secondary">
               <div
                 className={`h-full rounded-full transition-all ${barColorClass(systemStats?.disk.used_percent ?? 0)}`}
                 style={{ width: `${Math.min(100, systemStats?.disk.used_percent ?? 0)}%` }}
@@ -323,9 +323,9 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
       </div>
 
       {/* Network */}
-      <div className="flex flex-col justify-between gap-2 p-4.5 transition-colors hover:bg-[var(--color-surface-hover)]">
+      <div className="flex flex-col justify-between gap-1.5 p-3.5 transition-colors hover:bg-[var(--color-surface-hover)]">
         <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium"><Network className="h-3.5 w-3.5" />网络吞吐</span>
+          <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium"><Network className="h-3.5 w-3.5" />网络</span>
           <button
             type="button"
             onClick={() => setPickingNet(v => !v)}

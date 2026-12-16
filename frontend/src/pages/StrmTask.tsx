@@ -1,22 +1,34 @@
 import { useEffect, useState, useCallback } from "react"
+import { Link } from "react-router-dom"
+import { AlertTriangle, Clock, Pencil, Play, Plus, Square, Trash2 } from "lucide-react"
 import { AlertBanner } from "@/components/ui/alert-banner"
-import { Card, CardContent, CardHeader } from "@/components/ui/card"
+import { AdvancedSection } from "@/components/ui/advanced-section"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Switch } from "@/components/ui/switch"
-import { Link } from "react-router-dom"
-import { Separator } from "@/components/ui/separator"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { useToast } from "@/lib/toast"
-import { apiFetch } from "@/lib/utils"
-import { Play, Pencil, Plus, Trash2, AlertTriangle, Square, Clock } from "lucide-react"
+import { Separator } from "@/components/ui/separator"
+import { Switch } from "@/components/ui/switch"
+import SlidePanel from "@/components/SlidePanel"
 import SchedulePicker from "@/components/SchedulePicker"
 import RemoteFolderPicker from "@/components/RemoteFolderPicker"
-import { type ConfigData, type StrmTask, defaultConfig, getErrorMessage, hasActiveCloudStorage, listCloudDriverOptions, mergeDefaults } from "@/lib/config"
+import { AutoSaveStatus } from "@/components/AutoSaveStatus"
+import LifeEventsCard from "./strm/LifeEventsCard"
+import { useToast } from "@/lib/toast"
+import { apiFetch } from "@/lib/utils"
+import {
+  type ConfigData,
+  type StrmTask,
+  defaultConfig,
+  getErrorMessage,
+  hasActiveCloudStorage,
+  listCloudDriverOptions,
+  mergeDefaults,
+} from "@/lib/config"
 import { useAutoSave } from "@/lib/autoSave"
 import { usePolling } from "@/lib/usePolling"
-import { AutoSaveStatus } from "@/components/AutoSaveStatus"
 
 const defaultStrmTask: StrmTask = {
   name: "",
@@ -43,54 +55,27 @@ function sanitizeConfig(config: ConfigData): ConfigData {
 
 function normalizeStrmTasks(config: ConfigData): ConfigData {
   const normalized = structuredClone(config)
-  normalized.strm.tasks = normalized.strm.tasks.map((t: StrmTask) => ({ ...t, strm_format: t.strm_format || "pickcode", driver_name: t.driver_name ?? "" }))
+  normalized.strm.tasks = normalized.strm.tasks.map((t: StrmTask) => ({
+    ...t,
+    strm_format: t.strm_format || "pickcode",
+    driver_name: t.driver_name ?? "",
+  }))
   return normalized
-}
-
-function EditableName({ value, onSave }: { value: string; onSave: (name: string) => void }) {
-  const [editing, setEditing] = useState(false)
-  const [tempValue, setTempValue] = useState(value)
-
-  if (!editing) {
-    return (
-      <div className="flex min-w-0 items-center gap-1">
-        <span className="truncate text-sm text-foreground">{value || "未命名"}</span>
-        <button
-          type="button"
-          onClick={() => { setTempValue(value); setEditing(true) }}
-          className="shrink-0 rounded p-1 text-muted-foreground hover:bg-secondary hover:text-foreground transition-colors"
-          aria-label="编辑任务名"
-        >
-          <Pencil className="h-3.5 w-3.5" />
-        </button>
-      </div>
-    )
-  }
-
-  return (
-    <div className="flex min-w-0 items-center gap-1">
-      <Input
-        value={tempValue}
-        onChange={e => setTempValue(e.target.value)}
-        className="h-8 w-28 sm:w-32 min-w-0 text-xs focus-visible:ring-0 focus-visible:ring-offset-0"
-        autoFocus
-      />
-      <Button size="xs" className="shrink-0" onClick={() => { onSave(tempValue || value); setEditing(false) }}>
-        确定
-      </Button>
-    </div>
-  )
 }
 
 export default function StrmTaskPage({ embedded = false }: { embedded?: boolean } = {}) {
   const [config, setConfig] = useState<ConfigData>(defaultConfig)
   const [strmRunning, setStrmRunning] = useState(false)
   const [singleTaskRunning, setSingleTaskRunning] = useState<number | null>(null)
+  const [editingIndex, setEditingIndex] = useState<number | null>(null)
   const { toast } = useToast()
   const [polling, setPolling] = useState(0)
   const [loaded, setLoaded] = useState(false)
   const [strmMissing, setStrmMissing] = useState<string[]>([])
-  const folderBrowseDisabledReason = hasActiveCloudStorage(config) ? "" : "未配置可用的 115 Cookie 账号或 WebDAV / OpenList 存储，无法浏览云端目录；你仍可手动输入路径。"
+
+  const folderBrowseDisabledReason = hasActiveCloudStorage(config)
+    ? ""
+    : "未配置可用的 115 Cookie 账号或 WebDAV / OpenList 存储，无法浏览云端目录；你仍可手动输入路径。"
   const driverOptions = listCloudDriverOptions(config)
 
   const showMsg = useCallback((type: "success" | "error", text: string) => {
@@ -118,24 +103,29 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
 
   useEffect(() => {
     if (!loaded) return
-    apiFetch("/api/tasks/strm/check").then(r => r.ok ? r.json() : null).then(data => {
-      if (data) setStrmMissing(data.missing || [])
-    }).catch(() => undefined)
+    apiFetch("/api/tasks/strm/check")
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (data) setStrmMissing(data.missing || [])
+      })
+      .catch(() => undefined)
   }, [loaded])
 
   useEffect(() => {
-    apiFetch("/api/tasks/strm/status").then(r => r.ok ? r.json() : null).then(data => {
-      if (!data) return
-      setStrmRunning(Boolean(data.running))
-      if (!data.running) {
-        setSingleTaskRunning(null)
-      }
-    }).catch(() => undefined)
+    apiFetch("/api/tasks/strm/status")
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (!data) return
+        setStrmRunning(Boolean(data.running))
+        if (!data.running) {
+          setSingleTaskRunning(null)
+        }
+      })
+      .catch(() => undefined)
   }, [polling])
 
   usePolling(() => setPolling(p => p + 1), 2000, {
     enabled: strmRunning,
-    // 原实现首个 tick 在 2s 后；状态首拉由上面的 /api/tasks/strm/status effect 负责
     immediate: false,
   })
 
@@ -159,7 +149,10 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
     try {
       const res = await apiFetch(`/api/tasks/strm/${index}/run`, { method: "POST" })
       const data = await res.json()
-      if (res.status === 409) { showMsg("error", data.error); return }
+      if (res.status === 409) {
+        showMsg("error", data.error)
+        return
+      }
       if (!res.ok) throw new Error(data.error)
       setSingleTaskRunning(index)
       setStrmRunning(true)
@@ -183,12 +176,14 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
   }
 
   const addTask = () => {
+    const nextIndex = config.strm.tasks.length
     setConfig(prev => {
       const next = structuredClone(prev)
       const taskNumber = next.strm.tasks.length + 1
       next.strm.tasks = [...next.strm.tasks, { ...defaultStrmTask, name: `STRM任务${taskNumber}` }]
       return next
     })
+    setEditingIndex(nextIndex)
   }
 
   const removeTask = (index: number) => {
@@ -196,6 +191,11 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
       const next = structuredClone(prev)
       next.strm.tasks = next.strm.tasks.filter((_, i) => i !== index)
       return next
+    })
+    setEditingIndex(prev => {
+      if (prev === null) return null
+      if (prev === index) return null
+      return prev > index ? prev - 1 : prev
     })
   }
 
@@ -209,27 +209,25 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
 
   if (!loaded) {
     return (
-      <div className="space-y-6">
-        <div className="animate-pulse space-y-4">
-          <div className="h-8 w-48 bg-muted rounded" />
-          <div className="h-4 w-64 bg-muted rounded" />
-          <div className="h-[500px] bg-muted rounded-lg" />
+      <div className="space-y-4">
+        <div className="animate-pulse space-y-3">
+          <div className="h-7 w-40 rounded-lg bg-muted" />
+          <div className="h-52 rounded-2xl bg-muted" />
         </div>
       </div>
     )
   }
 
+  const editingTask = editingIndex !== null ? config.strm.tasks[editingIndex] ?? null : null
+  const defaultOutRoot = config.strm.output_dir || "/strm"
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {!embedded && (
         <>
           <div className="flex items-center justify-between gap-3">
-            <div>
-              <h2 className="text-lg font-semibold tracking-tight text-foreground">STRM 任务</h2>
-            </div>
-            <div className="flex items-center gap-2">
-              <AutoSaveStatus status={autoSaveStatus} />
-            </div>
+            <h2 className="text-lg font-semibold tracking-tight text-foreground">STRM 任务</h2>
+            <AutoSaveStatus status={autoSaveStatus} />
           </div>
           <Separator />
         </>
@@ -237,210 +235,305 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
 
       {strmMissing.length > 0 && (
         <AlertBanner variant="warning">
-          <div className="flex items-center gap-2 font-medium mb-1">
+          <div className="mb-1 flex items-center gap-2 font-medium">
             <AlertTriangle className="h-3.5 w-3.5" />
-            系统设置未完成，无法运行 STRM 生成任务
+            前置配置未完成，暂时无法运行 STRM 任务
           </div>
-          <ul className="list-disc list-inside space-y-0.5 ml-6">
+          <ul className="ml-6 list-disc list-inside space-y-0.5 text-xs">
             {strmMissing.map((m, i) => (
               <li key={i}>{m}</li>
             ))}
           </ul>
           <p className="mt-1.5 text-xs opacity-90">
             请前往{" "}
-            <Link to="/settings/general" className="underline underline-offset-2 font-medium">通用与网络</Link>
+            <Link to="/settings/general" className="font-medium underline underline-offset-2">基础与偏好</Link>
             {" "}或{" "}
-            <Link to="/settings/storage" className="underline underline-offset-2 font-medium">存储池与 115</Link>
-            {" "}完成配置后重试
+            <Link to="/settings/storage" className="font-medium underline underline-offset-2">存储池</Link>
+            {" "}完成后重试
           </p>
         </AlertBanner>
       )}
 
-      <section className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <h3 className="text-[15px] font-semibold tracking-tight text-foreground">STRM 任务列表</h3>
-            <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
-              {config.strm.tasks.length} 项
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            {embedded && <AutoSaveStatus status={autoSaveStatus} />}
-            <Button variant="outline" size="xs" onClick={addTask}>
-              <Plus className="h-3.5 w-3.5" />添加任务
-            </Button>
-          </div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-medium text-muted-foreground">
+            共 {config.strm.tasks.length} 个 STRM 任务 · 默认输出至{" "}
+            <span className="font-mono text-foreground">{defaultOutRoot}</span>
+          </span>
         </div>
+        <div className="flex items-center gap-2">
+          {embedded && <AutoSaveStatus status={autoSaveStatus} />}
+          <Button size="xs" onClick={addTask}>
+            <Plus className="h-3.5 w-3.5" />新建任务
+          </Button>
+        </div>
+      </div>
 
-        {config.strm.tasks.length === 0 && (
-          <p className="text-sm text-muted-foreground">暂未配置任务</p>
-        )}
-        {config.strm.tasks.map((task, i) => (
-            <Card key={i} className="w-full bg-card">
-              <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 sm:gap-3">
-                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                  <h5 className="font-medium text-sm whitespace-nowrap">任务 #{i + 1}</h5>
-                  <EditableName value={task.name} onSave={(name) => updateTask(i, "name", name)} />
-                  <label className="flex items-center gap-1.5 cursor-pointer">
-                    <Switch
-                      checked={task.enabled}
-                      onCheckedChange={v => updateTask(i, "enabled", v)}
-                    />
-                    <span className="text-xs text-muted-foreground whitespace-nowrap">启用</span>
-                  </label>
+      {config.strm.tasks.length === 0 ? (
+        <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-border bg-card/60 p-8 text-center">
+          <EmptyState title="暂无 STRM 生成任务" className="border-0 bg-transparent p-0" />
+          <Button size="xs" variant="outline" onClick={addTask}>
+            <Plus className="h-3.5 w-3.5" />新建第一个任务
+          </Button>
+        </div>
+      ) : (
+        <div className="hg-inset-group divide-y divide-border">
+          {config.strm.tasks.map((task, i) => {
+            const isThisRunning = singleTaskRunning === i && strmRunning
+            const outputPreview = task.output_dir?.trim() || `${defaultOutRoot}/${task.name || `STRM任务${i + 1}`}`
+            return (
+              <div
+                key={i}
+                className="flex flex-col gap-3 px-4 py-3.5 transition-colors hover:bg-[var(--color-surface-hover)] sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-3">
+                  <Switch
+                    checked={task.enabled}
+                    onCheckedChange={v => updateTask(i, "enabled", v)}
+                    aria-label={`启用 ${task.name || `任务 #${i + 1}`}`}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate text-[13.5px] font-semibold text-foreground">
+                        {task.name || `STRM 任务 #${i + 1}`}
+                      </span>
+                      <Badge variant="outline">
+                        {task.driver_name?.trim() || "默认存储"}
+                      </Badge>
+                      {task.schedule && (
+                        <Badge variant="primary" className="gap-1">
+                          <Clock className="h-2.5 w-2.5" />
+                          {task.cron_expr || "定时"}
+                        </Badge>
+                      )}
+                      {task.redirect_port && task.redirect_port !== 2083 && (
+                        <Badge variant="outline" className="font-mono">
+                          :{task.redirect_port}
+                        </Badge>
+                      )}
+                      {!task.enabled && <Badge>已停用</Badge>}
+                    </div>
+                    <div className="mt-1 truncate font-mono text-xs text-muted-foreground">
+                      {task.path || "未选择云端路径"} → {outputPreview}
+                    </div>
+                  </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  {singleTaskRunning === i && strmRunning ? (
+
+                <div className="flex shrink-0 items-center justify-end gap-1.5">
+                  {isThisRunning ? (
                     <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                      variant="outline"
+                      size="xs"
+                      className="border-destructive/30 text-destructive hover:bg-destructive/10"
                       onClick={handleCancelStrm}
-                      title="停止当前 STRM 任务"
                     >
-                      <Square className="h-3.5 w-3.5" />
+                      <Square className="h-3 w-3" />
+                      停止
                     </Button>
                   ) : (
                     <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      className="text-primary hover:bg-primary/10 hover:text-primary"
+                      variant="outline"
+                      size="xs"
                       onClick={() => handleGenSingleStrm(i)}
                       disabled={strmRunning || strmMissing.length > 0}
-                      title={strmMissing.length > 0 ? "系统设置未完成，无法运行" : `生成 ${task.name || `任务${i + 1}`} 的 strm`}
+                      title={strmMissing.length > 0 ? "前置配置未完成，无法运行" : "立即生成 STRM"}
                     >
-                      <Play className="h-3.5 w-3.5" />
+                      <Play className="h-3 w-3" />
+                      运行
                     </Button>
                   )}
-                  <Button variant="ghost" size="icon-sm" onClick={() => removeTask(i)}>
-                    <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => setEditingIndex(i)}
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                    编辑
                   </Button>
                 </div>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">媒体类型</Label>
-                    <Select value={task.media_type || "auto"} onValueChange={v => updateTask(i, "media_type", v)}>
-                      <SelectTrigger>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="auto">自动判断</SelectItem>
-                        <SelectItem value="movie">电影</SelectItem>
-                        <SelectItem value="tv">剧集</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">云存储源</Label>
-                    <Select
-                      value={task.driver_name?.trim() ? task.driver_name : "__default__"}
-                      onValueChange={v => updateTask(i, "driver_name", v === "__default__" ? "" : v)}
-                    >
-                      <SelectTrigger>
-                        <SelectValue placeholder="自动（默认存储）" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="__default__">自动（优先 115，否则默认云存储）</SelectItem>
-                        {driverOptions.map(opt => (
-                          <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
-                        ))}
-                        {task.driver_name?.trim() && !driverOptions.some(opt => opt.value === task.driver_name) && (
-                          <SelectItem value={task.driver_name}>{task.driver_name}（未匹配到已启用配置）</SelectItem>
-                        )}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">云端路径</Label>
-                    <RemoteFolderPicker
-                      value={task.path}
-                      driverName={task.driver_name || ""}
-                      placeholder="从云端根目录选择"
-                      browseDisabledReason={folderBrowseDisabledReason}
-                      onChange={path => updateTask(i, "path", path)}
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">输出子路径</Label>
-                    <Input
-                      value={task.output_dir}
-                      onChange={e => updateTask(i, "output_dir", e.target.value)}
-
-                    />
-                    <p className="text-xs text-muted-foreground">留空时自动使用 /strm/任务名</p>
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">文件冲突处理</Label>
-                    <Select value={task.mode || "skip"} onValueChange={v => updateTask(i, "mode", v)}>
-                      <SelectTrigger>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="skip">跳过已存在的文件</SelectItem>
-                        <SelectItem value="overwrite">覆盖已存在的文件</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">302端口</Label>
-                    <Input
-                      type="number"
-                      min={1}
-                      max={65535}
-                      value={task.redirect_port || 2083}
-                      onChange={e => updateTask(i, "redirect_port", Number(e.target.value) || 2083)}
-                    />
-                    <p className="text-xs text-muted-foreground">主 Emby 默认 2083；附加 Emby 使用分配端口，如 2077</p>
-                  </div>
-                </div>
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center gap-x-6 gap-y-2.5">
-                    <div className="flex items-center gap-2">
-                      <Switch
-                        checked={task.schedule}
-                        onCheckedChange={v => updateTask(i, "schedule", v)}
-                      />
-                      <Label className="text-xs flex items-center gap-1">
-                        <Clock className="h-3 w-3" />
-                        定时执行
-                      </Label>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Switch
-                        checked={task.download_metadata}
-                        onCheckedChange={v => updateTask(i, "download_metadata", v)}
-                      />
-                      <Label className="text-xs">下载元数据</Label>
-                    </div>
-                  </div>
-                  {task.schedule && (
-                    <SchedulePicker
-                      schedule={task.schedule}
-                      cronExpr={task.cron_expr || "0 */6 * * *"}
-                      onScheduleChange={v => updateTask(i, "schedule", v)}
-                      onCronExprChange={v => updateTask(i, "cron_expr", v)}
-                      noHeader
-                    />
-                  )}
-                </div>
-              </CardContent>
-            </Card>
-        ))}
-
-        <Separator />
-
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-card px-4 py-3 text-[13px]">
-          <span className="min-w-0 text-muted-foreground">
-            默认输出目录（<span className="break-all font-mono text-foreground">{config.strm.output_dir || "/strm"}</span>）与视频/元数据后缀规则已收拢至统一设置中心。
-          </span>
-          <Button asChild variant="outline" size="xs">
-            <Link to="/settings/pipeline">前往管线规则设置</Link>
-          </Button>
+              </div>
+            )
+          })}
         </div>
-      </section>
+      )}
 
+      <LifeEventsCard
+        config={config}
+        onUpdateLifeEvents={patch =>
+          setConfig(prev => ({
+            ...prev,
+            strm: {
+              ...prev.strm,
+              life_events: {
+                ...prev.strm.life_events,
+                ...patch,
+              },
+            },
+          }))
+        }
+      />
+
+      {/* Slide-over Edit Drawer */}
+      <SlidePanel
+        open={editingIndex !== null && editingTask !== null}
+        onClose={() => setEditingIndex(null)}
+        title={editingTask ? `编辑 · ${editingTask.name || `STRM 任务 #${(editingIndex ?? 0) + 1}`}` : "编辑 STRM 任务"}
+        description="修改后自动保存生效，高级选项按需展开"
+        width="520px"
+      >
+        {editingIndex !== null && editingTask && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <label className="flex cursor-pointer items-center gap-2 text-sm font-medium">
+                <Switch
+                  checked={editingTask.enabled}
+                  onCheckedChange={v => updateTask(editingIndex, "enabled", v)}
+                />
+                启用任务
+              </label>
+              <AutoSaveStatus status={autoSaveStatus} />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label>任务名称</Label>
+              <Input
+                value={editingTask.name}
+                onChange={e => updateTask(editingIndex, "name", e.target.value)}
+                placeholder={`STRM任务${editingIndex + 1}`}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label>云存储源</Label>
+              <Select
+                value={editingTask.driver_name?.trim() ? editingTask.driver_name : "__default__"}
+                onValueChange={v => updateTask(editingIndex, "driver_name", v === "__default__" ? "" : v)}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="自动（默认存储）" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__default__">自动（优先 115，否则默认云存储）</SelectItem>
+                  {driverOptions.map(opt => (
+                    <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
+                  ))}
+                  {editingTask.driver_name?.trim() && !driverOptions.some(opt => opt.value === editingTask.driver_name) && (
+                    <SelectItem value={editingTask.driver_name}>{editingTask.driver_name}（未匹配到已启用配置）</SelectItem>
+                  )}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label>云端来源目录</Label>
+              <RemoteFolderPicker
+                value={editingTask.path}
+                driverName={editingTask.driver_name || ""}
+                placeholder="从云端根目录选择"
+                browseDisabledReason={folderBrowseDisabledReason}
+                onChange={path => updateTask(editingIndex, "path", path)}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label>输出子路径</Label>
+              <Input
+                value={editingTask.output_dir}
+                onChange={e => updateTask(editingIndex, "output_dir", e.target.value)}
+                placeholder={`留空默认使用 ${defaultOutRoot}/${editingTask.name || "任务名"}`}
+                className="font-mono"
+              />
+            </div>
+
+            <AdvancedSection
+              title="高级选项"
+              summary={`端口 ${editingTask.redirect_port || 2083} · ${editingTask.mode === "overwrite" ? "覆盖" : "跳过"} · ${editingTask.schedule ? "已定时" : "手动"}`}
+              contentClassName="space-y-4"
+            >
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label className="text-xs">媒体类型</Label>
+                  <Select value={editingTask.media_type || "auto"} onValueChange={v => updateTask(editingIndex, "media_type", v)}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto">自动判断</SelectItem>
+                      <SelectItem value="movie">电影</SelectItem>
+                      <SelectItem value="tv">剧集</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-xs">文件冲突处理</Label>
+                  <Select value={editingTask.mode || "skip"} onValueChange={v => updateTask(editingIndex, "mode", v)}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="skip">跳过已存在</SelectItem>
+                      <SelectItem value="overwrite">覆盖已存在</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1.5 sm:col-span-2">
+                  <Label className="text-xs">302 跳转端口（主 Emby 默认 2083）</Label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={editingTask.redirect_port || 2083}
+                    onChange={e => updateTask(editingIndex, "redirect_port", Number(e.target.value) || 2083)}
+                    className="font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-secondary/25">
+                <label className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
+                  <span>同步下载元数据（字幕 / NFO / 海报）</span>
+                  <Switch
+                    checked={editingTask.download_metadata}
+                    onCheckedChange={v => updateTask(editingIndex, "download_metadata", v)}
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
+                  <span className="flex items-center gap-1.5">
+                    <Clock className="h-3.5 w-3.5 text-muted-foreground" />
+                    定时执行
+                  </span>
+                  <Switch
+                    checked={editingTask.schedule}
+                    onCheckedChange={v => updateTask(editingIndex, "schedule", v)}
+                  />
+                </label>
+              </div>
+
+              {editingTask.schedule && (
+                <SchedulePicker
+                  schedule={editingTask.schedule}
+                  cronExpr={editingTask.cron_expr || "0 */6 * * *"}
+                  onScheduleChange={v => updateTask(editingIndex, "schedule", v)}
+                  onCronExprChange={v => updateTask(editingIndex, "cron_expr", v)}
+                  noHeader
+                />
+              )}
+            </AdvancedSection>
+
+            <div className="flex items-center justify-between border-t border-border pt-4">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                onClick={() => removeTask(editingIndex)}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                删除任务
+              </Button>
+              <Button type="button" size="sm" onClick={() => setEditingIndex(null)}>
+                完成
+              </Button>
+            </div>
+          </div>
+        )}
+      </SlidePanel>
     </div>
   )
 }

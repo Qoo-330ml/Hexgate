@@ -75,9 +75,6 @@
   --dock-ink-hover: rgba(26, 26, 28, 0.96);
 
   /* Dock & Layout Geometry */
-  --desktop-dock-height: 58px;
-  --desktop-dock-item-size: 46px;
-  --desktop-dock-clearance: 102px;
   --mobile-dock-clearance: 92px;
   --ease-route: cubic-bezier(0.32, 0.72, 0, 1);
 
@@ -309,140 +306,8 @@
 }
 
 /* =========================================================
-   Mediary Liquid Glass Floating Bottom Dock (Desktop & Mobile)
+   Mobile Floating Liquid Glass Bottom Dock
    ========================================================= */
-.mdy-dock-host {
-  position: fixed;
-  left: 50%;
-  bottom: 20px;
-  transform: translateX(-50%);
-  z-index: 50;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  pointer-events: none;
-}
-
-.mdy-dock-pill {
-  pointer-events: auto;
-  position: relative;
-  display: flex;
-  align-items: center;
-  height: var(--desktop-dock-height);
-  padding: 6px;
-  gap: 4px;
-  border-radius: 999px;
-  background: var(--lg-dock-fill);
-  backdrop-filter: var(--lg-dock-filter);
-  -webkit-backdrop-filter: var(--lg-dock-filter);
-  box-shadow: var(--lg-dock-shadow);
-}
-
-.mdy-dock-lens {
-  position: absolute;
-  top: 6px;
-  left: 0;
-  height: var(--desktop-dock-item-size);
-  border-radius: 999px;
-  background: var(--lg-lens-fill);
-  box-shadow: var(--lg-lens-shadow);
-  transition:
-    transform 0.34s var(--ease-route),
-    width 0.34s var(--ease-route),
-    opacity 0.2s ease;
-  pointer-events: none;
-  z-index: 1;
-}
-
-.mdy-dock-item {
-  position: relative;
-  z-index: 2;
-  width: var(--desktop-dock-item-size);
-  height: var(--desktop-dock-item-size);
-  border-radius: 999px;
-  border: 0;
-  background: transparent;
-  color: var(--dock-ink);
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  cursor: pointer;
-  text-decoration: none;
-  transition: color 0.18s ease, transform 0.16s ease;
-}
-
-.mdy-dock-item:hover {
-  color: var(--dock-ink-hover);
-}
-
-.mdy-dock-item:active {
-  transform: scale(0.92);
-}
-
-.mdy-dock-item[data-active="true"] {
-  color: var(--mdy-accent);
-}
-
-.mdy-dock-tooltip {
-  position: absolute;
-  bottom: calc(100% + 12px);
-  left: 50%;
-  transform: translateX(-50%) translateY(4px);
-  padding: 5px 11px;
-  border-radius: 999px;
-  background: var(--lg-fill-strong);
-  backdrop-filter: blur(20px) saturate(1.5);
-  -webkit-backdrop-filter: blur(20px) saturate(1.5);
-  border: 1px solid var(--lg-border);
-  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.22);
-  color: var(--color-foreground);
-  font-size: 12px;
-  font-weight: 560;
-  white-space: nowrap;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.15s ease, transform 0.15s var(--ease-route);
-}
-
-.mdy-dock-item:hover .mdy-dock-tooltip,
-.mdy-dock-item:focus-visible .mdy-dock-tooltip,
-.mdy-dock-orb:hover .mdy-dock-tooltip,
-.mdy-dock-orb:focus-visible .mdy-dock-tooltip {
-  opacity: 1;
-  transform: translateX(-50%) translateY(0);
-}
-
-.mdy-dock-orb {
-  pointer-events: auto;
-  position: relative;
-  width: var(--desktop-dock-height);
-  height: var(--desktop-dock-height);
-  border-radius: 999px;
-  border: 0;
-  background: var(--lg-dock-fill);
-  backdrop-filter: var(--lg-dock-filter);
-  -webkit-backdrop-filter: var(--lg-dock-filter);
-  box-shadow: var(--lg-dock-shadow);
-  color: var(--dock-ink);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: color 0.18s ease, transform 0.18s ease;
-}
-
-.mdy-dock-orb:hover {
-  color: var(--mdy-accent);
-  transform: scale(1.04);
-}
-
-.mdy-dock-orb:active {
-  transform: scale(0.95);
-}
-
-/* Mobile Floating Liquid Glass Dock */
 .mdy-mobile-dock-pill {
   position: relative;
   display: grid;
@@ -499,7 +364,7 @@
 
 @media (min-width: 768px) {
   .mdy-sticky-save-bar {
-    bottom: calc(var(--desktop-dock-clearance) - 10px);
+    bottom: 16px;
   }
 }
 

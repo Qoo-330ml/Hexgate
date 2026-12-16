@@ -12,5 +12,4 @@ export const clientPresets = [
 ]
 
 export const userTableGridClass = "grid min-w-[700px] grid-cols-[22px_minmax(120px,1fr)_minmax(90px,0.55fr)_90px_120px_90px_124px] gap-2"
-export const playbackSessionCardClass = "!border !border-border bg-card rounded-[18px] shadow-[var(--hg-shadow-card)]"
 export const playbackPanelClass = "!border !border-border bg-card rounded-[18px] shadow-[var(--hg-shadow-card)]"

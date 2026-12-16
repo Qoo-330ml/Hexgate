@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ElementType } from "react"
-import { History, Radar, Smartphone } from "lucide-react"
+import { History, Radar, Smartphone, Zap } from "lucide-react"
 import { SegmentedControl } from "@/components/ui/segmented-control"
 import { useToast } from "@/lib/toast"
 import { apiFetch } from "@/lib/utils"
@@ -11,6 +11,7 @@ import type { ClientCandidate, EmbyUserAccount, MainSection } from "./playback-m
 import { sortUsers } from "./playback-monitor/format"
 import RealtimePanel from "./playback-monitor/RealtimePanel"
 import ClientsPanel from "./playback-monitor/ClientsPanel"
+import DirectCachePanel from "./playback-monitor/DirectCachePanel"
 import ActivityPanel, { type ActivityPanelHandle } from "./playback-monitor/ActivityPanel"
 
 export default function PlaybackMonitorPage({ mode = "full" }: { mode?: "full" | "activity" | "rules" } = {}) {
@@ -114,6 +115,7 @@ export default function PlaybackMonitorPage({ mode = "full" }: { mode?: "full" |
         ]
       : [
           { key: "activity", label: "用户活跃", icon: History },
+          { key: "cache", label: "直链缓存", icon: Zap },
           { key: "realtime", label: "IP 管控", icon: Radar },
           { key: "clients", label: "客户端管控", icon: Smartphone },
         ]
@@ -126,38 +128,46 @@ export default function PlaybackMonitorPage({ mode = "full" }: { mode?: "full" |
     )
   }
 
-  return (
-    <div className="space-y-5">
-      {mode === "full" ? (
-        <div className="flex flex-col gap-4 border-b border-border pb-4 lg:flex-row lg:items-start lg:justify-between">
-          <div className="min-w-0">
-            <h1 className="text-xl font-semibold tracking-[-0.02em] text-foreground">播放监控</h1>
-            <p className="mt-1 text-[13px] text-muted-foreground">多 IP 风控、客户端规则和播放审计集中在一个工作台。</p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <AutoSaveStatus status={autoSaveStatus} />
-          </div>
-        </div>
-      ) : (
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <SegmentedControl
-            value={activeSection}
-            options={mainSections.map(section => ({ value: section.key, label: section.label }))}
-            onChange={setActiveSection}
-            className="w-fit max-w-full overflow-x-auto"
-          />
+  if (mode === "rules") {
+    return (
+      <div className="space-y-4">
+        <div className="flex items-center justify-end">
           <AutoSaveStatus status={autoSaveStatus} />
         </div>
-      )}
-
-      {mode === "full" && (
-        <SegmentedControl
-          value={activeSection}
-          options={mainSections.map(section => ({ value: section.key, label: section.label }))}
-          onChange={setActiveSection}
-          className="w-fit max-w-full overflow-x-auto"
+        <RealtimePanel
+          config={config}
+          monitorRunning={monitorRunning}
+          sortedUsers={sortedUsers}
+          updateConfig={updateConfig}
         />
-      )}
+        <ClientsPanel
+          config={config}
+          clientCandidates={clientCandidates}
+          setClientCandidates={setClientCandidates}
+          updateConfig={updateConfig}
+        />
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-col gap-4 border-b border-border pb-4 lg:flex-row lg:items-start lg:justify-between">
+        <div className="min-w-0">
+          <h1 className="text-xl font-semibold tracking-[-0.02em] text-foreground">播放监控</h1>
+          <p className="mt-1 text-[13px] text-muted-foreground">多 IP 风控、客户端规则和播放审计集中在一个工作台。</p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <AutoSaveStatus status={autoSaveStatus} />
+        </div>
+      </div>
+
+      <SegmentedControl
+        value={activeSection}
+        options={mainSections.map(section => ({ value: section.key, label: section.label }))}
+        onChange={setActiveSection}
+        className="w-fit max-w-full overflow-x-auto"
+      />
 
       {activeSection === "realtime" && (
         <RealtimePanel
@@ -168,9 +178,9 @@ export default function PlaybackMonitorPage({ mode = "full" }: { mode?: "full" |
         />
       )}
 
-      {mode === "full" && (
-        <ActivityPanel ref={activityPanelRef} visible={activeSection === "activity"} embyUsers={embyUsers} />
-      )}
+      <ActivityPanel ref={activityPanelRef} visible={activeSection === "activity"} embyUsers={embyUsers} />
+
+      {activeSection === "cache" && <DirectCachePanel />}
 
       {activeSection === "clients" && (
         <ClientsPanel

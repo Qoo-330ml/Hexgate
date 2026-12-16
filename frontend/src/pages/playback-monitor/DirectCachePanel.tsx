@@ -162,178 +162,147 @@ export default function DirectCachePanel() {
 
   return (
     <div className="space-y-4">
-      {/* 顶部 Liquid Glass 概览卡 */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <div className="glass-surface rounded-2xl border border-border/60 p-4">
-          <div className="flex items-center justify-between text-xs text-muted-foreground">
-            <span>活跃直链缓存</span>
-            <Zap className="h-3.5 w-3.5 text-primary" />
-          </div>
-          <div className="mt-1.5 text-2xl font-bold tracking-tight tabular-nums text-foreground">
-            {data?.count ?? 0}
-          </div>
-          <div className="mt-1 text-[11px] text-muted-foreground">
-            {expiringSoonCount > 0 ? `${expiringSoonCount} 条将在 60s 内过期` : "302 秒开直链内存命中池"}
-          </div>
-        </div>
-
-        <div className="glass-surface rounded-2xl border border-border/60 p-4">
-          <div className="flex items-center justify-between text-xs text-muted-foreground">
-            <span>详情页预热</span>
-            <Flame className="h-3.5 w-3.5 text-amber-500" />
-          </div>
-          <div className="mt-1.5 flex items-center gap-2">
-            <span className="text-lg font-semibold text-foreground">
-              {data?.detail_preheat_enabled ? "已开启" : "已关闭"}
-            </span>
-            {data?.detail_preheat_enabled && (
-              <Badge variant="success" className="text-[11px]">
-                {data.detail_preheat_delay_ms}ms 防抖
-              </Badge>
-            )}
-          </div>
-          <div className="mt-1 text-[11px] text-muted-foreground">
-            打开 Emby 详情页后自动 SingleFlight 预取
-          </div>
-        </div>
-
-        <div className="glass-surface rounded-2xl border border-border/60 p-4">
-          <div className="flex items-center justify-between text-xs text-muted-foreground">
-            <span>默认缓存 TTL</span>
-            <Clock className="h-3.5 w-3.5 text-sky-500" />
-          </div>
-          <div className="mt-1.5 text-2xl font-bold tracking-tight tabular-nums text-foreground">
-            {data?.cache_ttl ?? 300}s
-          </div>
-          <div className="mt-1 text-[11px] text-muted-foreground">
-            自动按 115 链接过期时间动态裁剪安全余量
-          </div>
-        </div>
-
-        <div className="glass-surface rounded-2xl border border-border/60 p-4">
-          <div className="flex items-center justify-between text-xs text-muted-foreground">
-            <span>302 网关节点</span>
-            <Server className="h-3.5 w-3.5 text-emerald-500" />
-          </div>
-          <div className="mt-1.5 flex items-center gap-2">
-            <span className="text-2xl font-bold tracking-tight tabular-nums text-foreground">
-              {data?.reachable_endpoints ?? 0}/{data?.total_endpoints ?? 1}
-            </span>
-            <Badge variant={data?.available ? "success" : "default"}>
-              {data?.available ? "在线" : "未连接"}
-            </Badge>
-          </div>
-          <div className="mt-1 text-[11px] text-muted-foreground">
-            经本地 loopback 鉴权同步控制
-          </div>
-        </div>
+      {/* 紧凑单行网关与缓存状态条 */}
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-card px-3 py-1.5 text-xs text-muted-foreground">
+          <Zap className="h-3.5 w-3.5 text-primary" />
+          活跃缓存
+          <strong className="font-semibold text-foreground tabular-nums">{data?.count ?? 0}</strong>
+          {expiringSoonCount > 0 && (
+            <span className="text-[11px] text-warning">· {expiringSoonCount} 即将过期</span>
+          )}
+        </span>
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-card px-3 py-1.5 text-xs text-muted-foreground">
+          <Server className="h-3.5 w-3.5 text-emerald-500" />
+          302 网关
+          <strong className="font-semibold text-foreground tabular-nums">
+            {data?.reachable_endpoints ?? 0}/{data?.total_endpoints ?? 1}
+          </strong>
+          <span className={`h-1.5 w-1.5 rounded-full ${data?.available ? "bg-success" : "bg-muted-foreground/50"}`} />
+        </span>
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-card px-3 py-1.5 text-xs text-muted-foreground">
+          <Flame className="h-3.5 w-3.5 text-amber-500" />
+          详情页预热
+          <strong className="font-medium text-foreground">
+            {data?.detail_preheat_enabled ? `开 (${data.detail_preheat_delay_ms}ms)` : "关"}
+          </strong>
+        </span>
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-card px-3 py-1.5 text-xs text-muted-foreground">
+          <Clock className="h-3.5 w-3.5 text-sky-500" />
+          默认 TTL
+          <strong className="font-semibold text-foreground tabular-nums">{data?.cache_ttl ?? 300}s</strong>
+        </span>
       </div>
 
-      {/* 检索与操作栏 */}
-      <div className="glass-surface flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-border/60 p-3.5">
-        <div className="relative min-w-[220px] flex-1 max-w-md">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={query}
-            onChange={e => setQuery(e.target.value)}
-            placeholder="搜索片名、PickCode、账号、CDN 域名或客户端..."
-            className="h-9 pl-8 text-xs"
+      {/* 检索与操作栏 + 列表统一容器 */}
+      <div className="overflow-hidden rounded-[18px] border border-border bg-card shadow-[var(--hg-shadow-card)]">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-border/70 px-3.5 py-3 sm:px-4">
+          <div className="relative min-w-[200px] flex-1 max-w-md">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={query}
+              onChange={e => setQuery(e.target.value)}
+              placeholder="搜索片名、PickCode、账号、CDN 或客户端..."
+              className="h-9 pl-8 text-xs"
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => loadCache(false)}
+              disabled={refreshing}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+              刷新
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="border-destructive/30 text-destructive hover:bg-destructive/10"
+              onClick={handleClearAll}
+              disabled={clearingAll || (data?.count ?? 0) === 0}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              清空全部
+            </Button>
+          </div>
+        </div>
+
+        {/* 活跃缓存列表 */}
+        {loading ? (
+          <div className="h-44 animate-pulse bg-muted/30" />
+        ) : !data?.available ? (
+          <EmptyState
+            icon={<Server className="h-5 w-5" />}
+            title="302 播放网关暂不可达"
+            description="请确认 Caddy redir302 服务已启动（默认监听 127.0.0.1:2083）。"
+            className="border-0"
           />
-        </div>
-        <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => loadCache(false)}
-            disabled={refreshing}
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
-            刷新
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            className="border-destructive/30 text-destructive hover:bg-destructive/10"
-            onClick={handleClearAll}
-            disabled={clearingAll || (data?.count ?? 0) === 0}
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            清空全部
-          </Button>
-        </div>
+        ) : liveItems.length === 0 ? (
+          <EmptyState
+            icon={<HardDrive className="h-5 w-5" />}
+            title={query.trim() ? "未找到匹配的直链缓存" : "当前暂无活跃 302 直链缓存"}
+            description={query.trim() ? "尝试更换搜索关键字。" : "浏览 Emby 详情页预热或起播 115 影片时，直链会实时显示于此。"}
+            className="border-0"
+          />
+        ) : (
+          <div className="divide-y divide-border/70">
+            {liveItems.map(item => {
+              const expiringSoon = item.liveRemainingSec <= 60
+              return (
+                <div
+                  key={item.key}
+                  className="flex flex-col gap-2.5 px-4 py-3 transition-colors hover:bg-[var(--color-surface-hover)] sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate text-[13.5px] font-medium text-foreground">
+                        {item.file_name || item.source || item.key}
+                      </span>
+                      <Badge variant={expiringSoon ? "warning" : "success"} className="tabular-nums text-[11px]">
+                        TTL {formatTTL(item.liveRemainingSec)}
+                      </Badge>
+                      {item.account_name && (
+                        <Badge variant="default" className="text-[11px]">
+                          {item.account_name}
+                        </Badge>
+                      )}
+                      {item.driver_type && (
+                        <Badge variant="outline" className="text-[11px]">
+                          {item.driver_type}
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3.5 gap-y-0.5 font-mono text-[11px] text-muted-foreground">
+                      {item.pick_code ? (
+                        <span>pickcode: {item.pick_code}</span>
+                      ) : (
+                        <span className="max-w-md truncate">{item.source}</span>
+                      )}
+                      {item.cdn_host && <span>CDN: {item.cdn_host}</span>}
+                      {item.user_agent && <span className="max-w-[200px] truncate">UA: {item.user_agent}</span>}
+                      <span>生成 {formatClock(item.created_at)}</span>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center justify-end">
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      className="text-muted-foreground hover:text-destructive"
+                      onClick={() => handleDeleteOne(item.key)}
+                      disabled={deletingKey === item.key}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      失效
+                    </Button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
       </div>
-
-      {/* 活跃缓存列表 */}
-      {loading ? (
-        <div className="glass-surface h-48 animate-pulse rounded-2xl border border-border/60" />
-      ) : !data?.available ? (
-        <EmptyState
-          icon={<Server className="h-5 w-5" />}
-          title="302 播放网关暂不可达"
-          description="请确认 Caddy redir302 服务已启动（默认监听 127.0.0.1:2083）。启动后将自动展示活跃直链缓存。"
-        />
-      ) : liveItems.length === 0 ? (
-        <EmptyState
-          icon={<HardDrive className="h-5 w-5" />}
-          title={query.trim() ? "未找到匹配的直链缓存" : "当前暂无活跃 302 直链缓存"}
-          description={query.trim() ? "尝试更换搜索关键字，或清空筛选条件。" : "当用户浏览 Emby 详情页预热或起播 115 影片时，直链缓存会实时显示在此处。"}
-        />
-      ) : (
-        <div className="space-y-2.5">
-          {liveItems.map(item => {
-            const expiringSoon = item.liveRemainingSec <= 60
-            return (
-              <div
-                key={item.key}
-                className="glass-surface flex flex-col gap-3 rounded-2xl border border-border/60 p-4 transition-colors hover:border-border sm:flex-row sm:items-center sm:justify-between"
-              >
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="truncate text-[14px] font-semibold text-foreground">
-                      {item.file_name || item.source || item.key}
-                    </span>
-                    <Badge variant={expiringSoon ? "warning" : "success"} className="tabular-nums text-[11px]">
-                      TTL {formatTTL(item.liveRemainingSec)}
-                    </Badge>
-                    {item.account_name && (
-                      <Badge variant="default" className="text-[11px]">
-                        {item.account_name}
-                      </Badge>
-                    )}
-                    {item.driver_type && (
-                      <Badge variant="outline" className="text-[11px]">
-                        {item.driver_type}
-                      </Badge>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11.5px] text-muted-foreground">
-                    {item.pick_code ? (
-                      <span>pickcode: {item.pick_code}</span>
-                    ) : (
-                      <span className="truncate max-w-md">{item.source}</span>
-                    )}
-                    {item.cdn_host && <span>CDN: {item.cdn_host}</span>}
-                    {item.user_agent && <span className="truncate max-w-[220px]">UA: {item.user_agent}</span>}
-                    <span>生成: {formatClock(item.created_at)}</span>
-                  </div>
-                </div>
-                <div className="flex shrink-0 items-center justify-end">
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    className="text-muted-foreground hover:text-destructive"
-                    onClick={() => handleDeleteOne(item.key)}
-                    disabled={deletingKey === item.key}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    失效
-                  </Button>
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      )}
     </div>
   )
 }

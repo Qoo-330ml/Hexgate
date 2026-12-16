@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { Link } from "react-router-dom"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -20,13 +19,15 @@ import {
   Play,
   RefreshCw,
   Loader2,
-  Settings2,
+  Pencil,
+  Plus,
   Filter,
   Trash2,
   Square,
   Zap,
   RotateCcw,
 } from "lucide-react"
+import UploadTaskDrawer from "@/components/UploadTaskDrawer"
 import { getErrorMessage } from "@/lib/config"
 import UploadRecordStatus from "@/features/upload/UploadRecordStatus"
 import type { TaskProgress, UploadRecord, UploadTask } from "@/features/upload/types"
@@ -51,6 +52,8 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
   const [clearingRecords, setClearingRecords] = useState(false)
   const [retryingRecordId, setRetryingRecordId] = useState<number | null>(null)
   const [loading, setLoading] = useState(true)
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [editingTaskIndex, setEditingTaskIndex] = useState<number | null>(null)
 
   const fetchTasks = useCallback(async () => {
     try {
@@ -268,10 +271,8 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
           <Button variant="outline" size="xs" onClick={() => { fetchTasks(); fetchProgress(); fetchRecords(); }}>
             <RefreshCw className="h-3.5 w-3.5" /> 刷新
           </Button>
-          <Button asChild variant="outline" size="xs">
-            <Link to="/settings/pipeline">
-              <Settings2 className="h-3.5 w-3.5" /> 管理上传任务
-            </Link>
+          <Button size="xs" onClick={() => { setEditingTaskIndex(null); setDrawerOpen(true) }}>
+            <Plus className="h-3.5 w-3.5" /> 新建上传任务
           </Button>
         </div>
       </div>
@@ -292,7 +293,12 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
           </div>
         )}
         {tasks.length === 0 ? (
-          <EmptyState title="暂无上传任务，请前往「设置中心 → 媒体管线规则」添加上传任务" />
+          <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-border bg-card/60 p-8 text-center">
+            <EmptyState title="暂无上传监控任务" className="border-0 bg-transparent p-0" />
+            <Button size="xs" variant="outline" onClick={() => { setEditingTaskIndex(null); setDrawerOpen(true) }}>
+              <Plus className="h-3.5 w-3.5" /> 新建上传任务
+            </Button>
+          </div>
         ) : (
           <div className="space-y-3">
             {tasks.map((task) => {
@@ -379,6 +385,15 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
                             执行
                           </Button>
                         )}
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          disabled={isRunning}
+                          onClick={() => { setEditingTaskIndex(task.index); setDrawerOpen(true) }}
+                          title="编辑任务"
+                        >
+                          <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
+                        </Button>
                         <Button
                           variant="ghost"
                           size="xs"
@@ -574,6 +589,12 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
           )}
         </CardContent>
       </Card>
+      <UploadTaskDrawer
+        open={drawerOpen}
+        taskIndex={editingTaskIndex}
+        onClose={() => setDrawerOpen(false)}
+        onSaved={() => { void fetchTasks() }}
+      />
     </div>
   )
 }

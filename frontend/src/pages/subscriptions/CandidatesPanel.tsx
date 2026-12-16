@@ -154,41 +154,42 @@ export default function CandidatesPanel({ onDispatched, onEvaluateCandidate }: P
           <EmptyState
             icon={<DownloadCloud className="h-5 w-5" />}
             title="候选池暂无记录"
-            description="配置 PanSou / TG 频道后点击「拉取全部源 Feed」，或直接点击「投喂网盘链接」验证被动秒存闭环。"
+            description="配置源站后点击「拉取全部源 Feed」，或点击「投喂网盘链接」验证自动匹配。"
           />
         ) : (
-          <div className="space-y-2">
+          <div className="divide-y divide-border overflow-hidden rounded-xl border border-border">
             {candidates.map(c => (
-              <div key={c.id} className="rounded-lg border border-border/80 bg-card/50 p-3 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                    <Badge variant="outline">{c.provider || c.source_kind}</Badge>
-                    <Badge variant="default">{c.source_kind}</Badge>
-                    {c.tmdb_id ? <Badge variant="teal">TMDB #{c.tmdb_id}</Badge> : null}
-                    <span className="break-all text-[11px] text-muted-foreground">源：{c.source_instance_id || "-"}</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {onEvaluateCandidate && (
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        className="h-6 px-2 text-[11px]"
-                        onClick={() => onEvaluateCandidate(c)}
-                      >
-                        <FlaskConical className="h-3 w-3" />
-                        送入演练
-                      </Button>
-                    )}
-                    <span className="text-[11px] text-muted-foreground">
-                      {new Date(c.last_seen_at).toLocaleString()}
+              <div key={c.id} className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 text-xs transition-colors hover:bg-muted/25">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                      {c.provider || c.source_kind}
+                    </Badge>
+                    {c.tmdb_id ? (
+                      <Badge variant="teal" className="px-1.5 py-0 text-[10px]">#{c.tmdb_id}</Badge>
+                    ) : null}
+                    <span className="truncate font-medium text-foreground" title={c.title}>
+                      {c.title}
                     </span>
                   </div>
-                </div>
-                <p className="mt-1.5 font-medium text-foreground break-all">{c.title}</p>
-                {c.download_url && (
-                  <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
-                    {c.download_url}{c.receive_code ? ` · 提取码: ${c.receive_code}` : ""}
+                  <p className="truncate text-[11px] text-muted-foreground">
+                    <span>{c.source_instance_id || "-"}</span>
+                    <span> · {new Date(c.last_seen_at).toLocaleString()}</span>
+                    {c.download_url && (
+                      <span> · {c.download_url}{c.receive_code ? ` (${c.receive_code})` : ""}</span>
+                    )}
                   </p>
+                </div>
+                {onEvaluateCandidate && (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="h-7 shrink-0 px-2 text-[11px]"
+                    onClick={() => onEvaluateCandidate(c)}
+                  >
+                    <FlaskConical className="h-3 w-3" />
+                    演练
+                  </Button>
                 )}
               </div>
             ))}

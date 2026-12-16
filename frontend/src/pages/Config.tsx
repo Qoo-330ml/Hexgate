@@ -10,7 +10,8 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { SegmentedControl } from "@/components/ui/segmented-control"
 import { useToast } from "@/lib/toast"
 import { apiFetch, copyText } from "@/lib/utils"
-import { Loader2, Send, Plus, Trash2, X, Check, Copy, DatabaseZap, Pencil } from "lucide-react"
+import { Loader2, Send, Plus, Trash2, Check, Copy, DatabaseZap, Pencil } from "lucide-react"
+import { AdvancedSection } from "@/components/ui/advanced-section"
 import { type AdditionalEmbyServerConfig, type BarkNotification, type ConfigData, type ConfigValue, type EmailNotification, type ServerChanNotification, type WeChatWorkAppNotification, type WebhookNotification, defaultBarkNotification, defaultConfig, defaultEmailNotification, defaultServerChanNotification, defaultWeChatWorkAppNotification, defaultWebhookNotification, getErrorMessage, mergeDefaults, updateConfigByPath } from "@/lib/config"
 import { useAutoSave } from "@/lib/autoSave"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
@@ -74,48 +75,41 @@ function normalizePublicHost(host: string) {
 
 function EventSelector({ label, options, value, onChange }: { label: string; options: Array<{ key: string; label: string }>; value: string[]; onChange: (events: string[]) => void }) {
   const selected = value ?? []
-  const eventLabel = (key: string) => options.find(item => item.key === key)?.label ?? key
-  const addEvent = (key: string) => {
-    if (selected.includes(key)) return
-    onChange([...selected, key])
-  }
-  const removeEvent = (key: string) => {
-    onChange(selected.filter(item => item !== key))
+  const toggleEvent = (key: string) => {
+    if (selected.includes(key)) {
+      onChange(selected.filter(item => item !== key))
+    } else {
+      onChange([...selected, key])
+    }
   }
 
   return (
     <div className="space-y-2">
-      <Label>{label}</Label>
-      <div className="min-h-10 rounded-md bg-background/45 px-2 py-2">
-        <div className="flex flex-wrap items-center gap-2">
-          {selected.length === 0 && (
-            <span className="text-xs text-muted-foreground">未选择事件</span>
-          )}
-          {selected.map(event => (
-            <button
-              key={event}
-              type="button"
-              onClick={() => removeEvent(event)}
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-primary/25 bg-primary/10 px-2 text-xs text-primary transition-colors hover:bg-primary/15"
-            >
-              {eventLabel(event)}
-              <X className="h-3 w-3" />
-            </button>
-          ))}
-        </div>
+      <div className="flex items-center justify-between gap-2">
+        <Label>{label}</Label>
+        <span className="text-[11.5px] text-muted-foreground tabular-nums">
+          已选 {selected.length} / {options.length}
+        </span>
       </div>
       <div className="flex flex-wrap gap-2">
-        {options.map(event => (
-          <button
-            key={event.key}
-            type="button"
-            onClick={() => addEvent(event.key)}
-            disabled={selected.includes(event.key)}
-            className="h-7 rounded-md border px-2 text-xs text-foreground transition-colors hover:border-primary hover:text-primary disabled:cursor-default disabled:border-border disabled:bg-muted disabled:text-muted-foreground"
-          >
-            {event.label}
-          </button>
-        ))}
+        {options.map(event => {
+          const active = selected.includes(event.key)
+          return (
+            <button
+              key={event.key}
+              type="button"
+              onClick={() => toggleEvent(event.key)}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors cursor-pointer ${
+                active
+                  ? "border-primary/40 bg-primary/12 text-primary"
+                  : "border-border bg-background/60 text-muted-foreground hover:border-[var(--hg-hairline-strong)] hover:text-foreground"
+              }`}
+            >
+              {active && <Check className="h-3 w-3" />}
+              {event.label}
+            </button>
+          )
+        })}
       </div>
     </div>
   )
@@ -529,19 +523,19 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
       {currentTab === "system" && (
       <Card>
           <CardHeader>
-            <CardTitle>网络与外部接入</CardTitle>
-            <CardDescription>配置本机 302 跳转地址、外网访问域名、外部请求代理及公开接口密钥</CardDescription>
+            <CardTitle>网络与刮削接入</CardTitle>
+            <CardDescription>配置本机 302 跳转地址、外网访问域名、代理与 TMDB API Key</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <Label htmlFor="system_host">本机 IP 地址</Label>
                 <div className="flex gap-2">
                   <Input
                     id="system_host"
                     value={config.system.host}
                     onChange={e => updateConfig(["system", "host"], e.target.value)}
-                    placeholder="请输入本机 IP 地址"
+                    placeholder="用于生成 302 跳转地址，如 192.168.1.50"
                     className="flex-1"
                   />
                   <Button type="button" variant="outline" size="xs" onClick={detectHost} disabled={detectingHost}>
@@ -549,21 +543,28 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
                     自动探测
                   </Button>
                 </div>
-                <p className="text-xs text-muted-foreground">用于生成 302 跳转地址和 Caddy 管理端口绑定</p>
               </div>
-              <div className="space-y-2">
-                <Label htmlFor="system_public_host">外网域名地址</Label>
+              <div className="space-y-1.5">
+                <Label htmlFor="system_public_host">外网访问地址</Label>
                 <Input
                   id="system_public_host"
                   value={config.system.public_host}
                   onChange={e => updateConfig(["system", "public_host"], e.target.value)}
-                  placeholder="请输入外网域名或 IP:端口号"
+                  placeholder="可选，如 https://example.com:2084"
                 />
-                <p className="text-xs text-muted-foreground">用于生成外部 API 地址，请填写外网可访问的域名或 IP + 端口号，例如 http://example.com:2084 或 https://1.2.3.4:2084</p>
               </div>
-              <div className="space-y-2 sm:col-span-2">
-                <Label htmlFor="system_proxy">代理地址</Label>
-                <div className="flex flex-col gap-2 sm:flex-row">
+              <div className="space-y-1.5">
+                <Label htmlFor="tmdb_api_key_inline">TMDB API Key</Label>
+                <Input
+                  id="tmdb_api_key_inline"
+                  value={config.organizer?.tmdb_api_key ?? ""}
+                  onChange={e => updateConfig(["organizer", "tmdb_api_key"], e.target.value)}
+                  placeholder="用于识别整理与订阅海报抓取"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="system_proxy">出站 HTTP 代理</Label>
+                <div className="flex gap-2">
                   <Input
                     id="system_proxy"
                     value={config.system.proxy}
@@ -571,38 +572,60 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
                       updateConfig(["system", "proxy"], e.target.value)
                       setProxyTestResult(null)
                     }}
-                    placeholder="请输入代理地址"
+                    placeholder="留空直连，如 http://127.0.0.1:7890"
                     className="flex-1"
                   />
-                  <Button type="button" variant="outline" size="xs" onClick={testProxyLatency} disabled={testingProxy} className="sm:w-auto sm:shrink-0">
+                  <Button type="button" variant="outline" size="xs" onClick={testProxyLatency} disabled={testingProxy} className="shrink-0">
                     {testingProxy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : null}
-                    检测延迟
+                    测速
                   </Button>
                 </div>
-                <p className="text-xs text-muted-foreground">HTTP 代理地址，用于 TMDB、资源订阅头像、云端验证等外部请求，留空表示不使用代理</p>
                 {proxyTestResult && (
-                  <div className={`break-all rounded-xl border px-3.5 py-2.5 text-xs ${proxyTestResult.error ? "border-destructive/30 bg-destructive/10 text-destructive" : "border-success/30 bg-success/10 text-success"}`}>
-                    <div>代理节点：{proxyTestResult.proxy}</div>
-                    <div>
-                      检测延迟：{proxyTestResult.error ? "检测失败" : `${proxyTestResult.latency} ms`}
-                      {proxyTestResult.status_code ? `，HTTP ${proxyTestResult.status_code}` : ""}
-                    </div>
+                  <div className={`break-all rounded-xl border px-3 py-2 text-xs ${proxyTestResult.error ? "border-destructive/30 bg-destructive/10 text-destructive" : "border-success/30 bg-success/10 text-success"}`}>
+                    {proxyTestResult.error ? `检测失败：${proxyTestResult.error}` : `代理可用，延迟 ${proxyTestResult.latency} ms`}
+                    {proxyTestResult.status_code ? ` (HTTP ${proxyTestResult.status_code})` : ""}
                   </div>
                 )}
               </div>
-              <div className="space-y-2 sm:col-span-2">
-                <Label htmlFor="system_webhook_key">外部接口 API Key</Label>
-                <div className="flex gap-2">
+            </div>
+
+            <AdvancedSection
+              title="高级参数"
+              summary={`外部接口密钥${config.system.webhook_api_key ? "已配置" : "未配置"} · TMDB ${config.organizer?.language || "zh-CN"} / ${config.organizer?.region || "CN"}`}
+            >
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="space-y-1.5 sm:col-span-2">
+                  <Label htmlFor="system_webhook_key">外部接口 API Key</Label>
+                  <div className="flex gap-2">
+                    <Input
+                      id="system_webhook_key"
+                      value={config.system.webhook_api_key}
+                      onChange={e => updateConfig(["system", "webhook_api_key"], e.target.value)}
+                      placeholder="Emby Webhook 与分享转存公开接口共用"
+                    />
+                    <Button type="button" variant="outline" size="xs" onClick={() => updateConfig(["system", "webhook_api_key"], generateWebhookAPIKey())}>生成</Button>
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="tmdb_language_inline">TMDB 语言</Label>
                   <Input
-                    id="system_webhook_key"
-                    value={config.system.webhook_api_key}
-                    onChange={e => updateConfig(["system", "webhook_api_key"], e.target.value)}
-                    placeholder="Emby Webhook 与分享转存公开接口共用"
+                    id="tmdb_language_inline"
+                    value={config.organizer?.language ?? "zh-CN"}
+                    onChange={e => updateConfig(["organizer", "language"], e.target.value)}
+                    placeholder="zh-CN"
                   />
-                  <Button type="button" variant="outline" size="xs" onClick={() => updateConfig(["system", "webhook_api_key"], generateWebhookAPIKey())}>生成</Button>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="tmdb_region_inline">TMDB 地区</Label>
+                  <Input
+                    id="tmdb_region_inline"
+                    value={config.organizer?.region ?? "CN"}
+                    onChange={e => updateConfig(["organizer", "region"], e.target.value)}
+                    placeholder="CN"
+                  />
                 </div>
               </div>
-            </div>
+            </AdvancedSection>
           </CardContent>
       </Card>
       )}
@@ -612,20 +635,20 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
       <Card>
           <CardHeader>
             <CardTitle>主 Emby 服务器</CardTitle>
-            <CardDescription>连接主 Emby 实例以启用 302 直连播放、媒体库同步、影子库维护和 Webhook 联动</CardDescription>
+            <CardDescription>连接主 Emby 实例以启用 302 直连播放与媒体库同步</CardDescription>
           </CardHeader>
-          <CardContent className="space-y-5">
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_240px] lg:items-end">
-              <div className="space-y-2">
+          <CardContent className="space-y-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="space-y-1.5">
                 <Label htmlFor="emby_url">Emby 地址</Label>
                 <Input
                   id="emby_url"
                   value={config.emby.url}
                   onChange={e => updateConfig(["emby", "url"], e.target.value)}
-                  placeholder="请输入 Emby 服务器地址"
+                  placeholder="http://192.168.1.50:8096"
                 />
               </div>
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <Label htmlFor="emby_api_key">API 密钥</Label>
                 <Input
                   id="emby_api_key"
@@ -634,19 +657,7 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
                   placeholder="Emby 控制台 → 高级 → API 密钥"
                 />
               </div>
-              <div className="flex items-center justify-between gap-3 rounded-xl border border-border/75 bg-secondary/40 px-3.5 py-2.5 lg:min-h-[62px]">
-                <div className="min-w-0">
-                  <div className="text-[13px] font-medium text-foreground">Emby 影子库</div>
-                  <div className="text-[11.5px] text-muted-foreground">同步已入库剧集</div>
-                </div>
-                <Button type="button" variant="outline" size="xs" onClick={syncEmbyShadow} disabled={syncingEmbyShadow} className="shrink-0">
-                  {syncingEmbyShadow ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <DatabaseZap className="h-3.5 w-3.5" />}
-                  {syncingEmbyShadow ? "同步中" : "全量同步"}
-                </Button>
-              </div>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <Label htmlFor="emby_hexgate_strm_path">Hexgate STRM 路径</Label>
                 <Input
                   id="emby_hexgate_strm_path"
@@ -654,9 +665,8 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
                   onChange={e => updateConfig(["emby", "hexgate_strm_path"], e.target.value)}
                   placeholder="/strm"
                 />
-                <p className="text-xs text-muted-foreground">Hexgate 本机或容器内的 STRM 文件目录，配合 Emby STRM 路径填写之后可用于 Emby 刷新和删除同步时定位本地 .strm 文件</p>
               </div>
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <Label htmlFor="emby_emby_strm_path">Emby STRM 路径</Label>
                 <Input
                   id="emby_emby_strm_path"
@@ -664,101 +674,139 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
                   onChange={e => updateConfig(["emby", "emby_strm_path"], e.target.value)}
                   placeholder="/mnt/strm"
                 />
-                <p className="text-xs text-muted-foreground">Emby 媒体库里配置的对应 STRM 目录</p>
               </div>
             </div>
+
             <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/75 bg-secondary/30">
               <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
                 <div>
                   <div className="text-[13.5px] font-medium text-foreground">播放预热</div>
-                  <div className="text-xs text-muted-foreground">提前解析直链并缓存，缩短点击播放后的起播等待时间</div>
+                  <div className="text-xs text-muted-foreground">提前解析直链与下一集，缩短起播等待</div>
                 </div>
                 <Switch checked={config.emby.playback_preheat_enabled} onCheckedChange={v => updateConfig(["emby", "playback_preheat_enabled"], v)} />
               </label>
-              <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
-                <div>
-                  <div className="text-[13.5px] font-medium text-foreground">Emby 删除同步到 STRM</div>
-                  <div className="text-xs text-muted-foreground">在 Emby 内删除媒体条目时自动清理本地对应 .strm 文件</div>
-                </div>
-                <Switch checked={config.emby.delete_sync_enabled} onCheckedChange={v => updateConfig(["emby", "delete_sync_enabled"], v)} />
-              </label>
-              <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
-                <div>
-                  <div className="text-[13.5px] font-medium text-foreground">同步删除远端网盘源文件</div>
-                  <div className="text-xs text-muted-foreground">触发删除同步时一并清理 115 云端源文件，请谨慎开启</div>
-                </div>
-                <Switch checked={config.emby.delete_remote_115_enabled} onCheckedChange={v => updateConfig(["emby", "delete_remote_115_enabled"], v)} />
-              </label>
-              <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
-                <div>
-                  <div className="text-[13.5px] font-medium text-foreground">播放通知</div>
-                  <div className="text-xs text-muted-foreground">通过已启用的通知通道推送 Emby 播放开始与结束事件</div>
-                </div>
-                <Switch checked={config.emby.event_notify_enabled} onCheckedChange={v => updateConfig(["emby", "event_notify_enabled"], v)} />
-              </label>
-            </div>
-            <div className="space-y-2">
-              <div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
-                <Label>Emby Webhook 地址</Label>
-                <span className="text-xs text-muted-foreground">在 Emby Webhook/通知插件中使用 POST 请求填写，Content-Type 使用 application/json</span>
-              </div>
-              <div className="flex gap-2">
-                <Input readOnly value={embyWebhookPath} />
-                <Button type="button" variant="outline" size="icon-sm" onClick={copyEmbyWebhookPath} title="复制 Webhook 地址">
-                  {embyWebhookCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                </Button>
-              </div>
-            </div>
-          </CardContent>
-      </Card>
-      <Card>
-          <CardHeader className="flex flex-row items-center justify-between gap-3 space-y-0">
-            <div className="space-y-1">
-              <CardTitle>附加 Emby</CardTitle>
-              <CardDescription>为其他 Emby 实例分配独立 302 反代端口，在 STRM 任务中选择对应端口生成入口链接</CardDescription>
-            </div>
-            <Button type="button" variant="outline" size="xs" onClick={addAdditionalEmbyServer} className="shrink-0">
-              <Plus className="h-3.5 w-3.5" />添加
-            </Button>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="space-y-3">
-              {(config.emby.additional_servers ?? []).length === 0 ? (
-                <div className="rounded-xl border border-dashed border-border px-3 py-5 text-center text-xs text-muted-foreground">
-                  暂无附加 Emby
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-                  {(config.emby.additional_servers ?? []).map((server, index) => (
-                    <div key={index} className="space-y-3 rounded-xl border border-border/75 bg-secondary/30 p-4">
-                      <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3">
-                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                          <h5 className="whitespace-nowrap text-sm font-medium">Emby #{index + 1}</h5>
-                          <EditableAdditionalEmbyName
-                            value={server.name}
-                            fallback={`附加 Emby ${index + 1}`}
-                            onSave={name => updateAdditionalEmbyServer(index, "name", name)}
-                          />
-                          <label className="flex cursor-pointer items-center gap-1.5">
-                            <Switch checked={server.enabled} onCheckedChange={v => updateAdditionalEmbyServer(index, "enabled", v)} />
-                            <span className="whitespace-nowrap text-xs text-muted-foreground">启用</span>
-                          </label>
-                        </div>
-                        <Button type="button" variant="ghost" size="icon-sm" className="shrink-0" onClick={() => removeAdditionalEmbyServer(index)} title="删除附加 Emby">
-                          <Trash2 className="h-3.5 w-3.5 text-destructive" />
-                        </Button>
+              {config.emby.playback_preheat_enabled && (
+                <>
+                  <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+                    <div>
+                      <div className="text-[13px] font-medium text-foreground">详情页防抖预热</div>
+                      <div className="text-xs text-muted-foreground">打开 Emby 影片详情页时经 SingleFlight 防抖异步预取直链</div>
+                    </div>
+                    <Switch
+                      checked={config.emby.detail_preheat_enabled}
+                      onCheckedChange={v => updateConfig(["emby", "detail_preheat_enabled"], v)}
+                    />
+                  </label>
+                  {config.emby.detail_preheat_enabled && (
+                    <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3">
+                      <div>
+                        <div className="text-[13px] font-medium text-foreground">详情页预热延迟（毫秒）</div>
+                        <div className="text-xs text-muted-foreground">防抖等待时间（100–30000ms），过滤快速划过详情页</div>
                       </div>
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_120px]">
-                        <div className="space-y-1.5">
-                          <Label className="text-xs">Emby 地址</Label>
+                      <Input
+                        type="number"
+                        min={100}
+                        max={30000}
+                        step={100}
+                        className="h-8 w-28 text-right font-mono text-xs"
+                        value={config.emby.detail_preheat_delay_ms}
+                        onChange={e => {
+                          const raw = Number(e.target.value)
+                          const clamped = Number.isFinite(raw) ? Math.min(30000, Math.max(100, Math.round(raw))) : 800
+                          updateConfig(["emby", "detail_preheat_delay_ms"], clamped)
+                        }}
+                      />
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            <AdvancedSection
+              title="联动、Webhook 与附加 Emby"
+              summary={`附加 Emby ${config.emby.additional_servers?.length ?? 0} 个 · 删除同步${config.emby.delete_sync_enabled ? "已开" : "关闭"}`}
+              contentClassName="space-y-4"
+            >
+              <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/75 bg-secondary/25">
+                <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+                  <div>
+                    <div className="text-[13px] font-medium text-foreground">Emby 删除同步到 STRM</div>
+                    <div className="text-xs text-muted-foreground">删除 Emby 媒体条目时自动清理本地对应 .strm 文件</div>
+                  </div>
+                  <Switch checked={config.emby.delete_sync_enabled} onCheckedChange={v => updateConfig(["emby", "delete_sync_enabled"], v)} />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+                  <div>
+                    <div className="text-[13px] font-medium text-foreground">同步删除远端网盘源文件</div>
+                    <div className="text-xs text-muted-foreground">触发删除同步时一并清理 115 云端源文件（请谨慎开启）</div>
+                  </div>
+                  <Switch checked={config.emby.delete_remote_115_enabled} onCheckedChange={v => updateConfig(["emby", "delete_remote_115_enabled"], v)} />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+                  <div>
+                    <div className="text-[13px] font-medium text-foreground">Emby 播放事件通知</div>
+                    <div className="text-xs text-muted-foreground">通过已启用的通知通道推送播放开始与结束事件</div>
+                  </div>
+                  <Switch checked={config.emby.event_notify_enabled} onCheckedChange={v => updateConfig(["emby", "event_notify_enabled"], v)} />
+                </label>
+                <div className="flex items-center justify-between gap-3 px-4 py-3">
+                  <div>
+                    <div className="text-[13px] font-medium text-foreground">Emby 影子库全量同步</div>
+                    <div className="text-xs text-muted-foreground">手动同步已入库剧集索引供订阅去重</div>
+                  </div>
+                  <Button type="button" variant="outline" size="xs" onClick={syncEmbyShadow} disabled={syncingEmbyShadow} className="shrink-0">
+                    {syncingEmbyShadow ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <DatabaseZap className="h-3.5 w-3.5" />}
+                    {syncingEmbyShadow ? "同步中" : "全量同步"}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label>Emby Webhook 回调地址</Label>
+                <div className="flex gap-2">
+                  <Input readOnly value={embyWebhookPath} className="font-mono text-xs" />
+                  <Button type="button" variant="outline" size="icon-sm" onClick={copyEmbyWebhookPath} title="复制 Webhook 地址">
+                    {embyWebhookCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="space-y-3 pt-1">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[13px] font-medium text-foreground">附加 Emby 实例</div>
+                    <div className="text-xs text-muted-foreground">为副 Emby 分配 2077–2082 独立 302 反代端口</div>
+                  </div>
+                  <Button type="button" variant="outline" size="xs" onClick={addAdditionalEmbyServer} className="shrink-0">
+                    <Plus className="h-3.5 w-3.5" />添加
+                  </Button>
+                </div>
+                {(config.emby.additional_servers ?? []).length > 0 && (
+                  <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+                    {(config.emby.additional_servers ?? []).map((server, index) => (
+                      <div key={index} className="space-y-3 rounded-xl border border-border/75 bg-secondary/30 p-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                            <EditableAdditionalEmbyName
+                              value={server.name}
+                              fallback={`附加 Emby ${index + 1}`}
+                              onSave={name => updateAdditionalEmbyServer(index, "name", name)}
+                            />
+                            <label className="flex cursor-pointer items-center gap-1.5">
+                              <Switch checked={server.enabled} onCheckedChange={v => updateAdditionalEmbyServer(index, "enabled", v)} />
+                              <span className="whitespace-nowrap text-xs text-muted-foreground">启用</span>
+                            </label>
+                          </div>
+                          <Button type="button" variant="ghost" size="icon-sm" className="shrink-0" onClick={() => removeAdditionalEmbyServer(index)} title="删除附加 Emby">
+                            <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                          </Button>
+                        </div>
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[minmax(0,1fr)_104px]">
                           <Input
                             value={server.url}
                             onChange={e => updateAdditionalEmbyServer(index, "url", e.target.value)}
                             placeholder="http://192.168.1.50:8096"
                           />
-                        </div>
-                        <div className="space-y-1.5">
-                          <Label className="text-xs">302 端口</Label>
                           <Input
                             type="number"
                             min={2077}
@@ -768,21 +816,17 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
                             placeholder={String(2077 + index)}
                           />
                         </div>
-                      </div>
-                      <div className="space-y-1.5">
-                        <Label className="text-xs">API 密钥</Label>
                         <Input
                           value={server.api_key}
                           onChange={e => updateAdditionalEmbyServer(index, "api_key", e.target.value)}
-                          placeholder="Emby 控制台 → 高级 → API 密钥"
+                          placeholder="Emby API 密钥"
                         />
                       </div>
-                      <p className="text-xs text-muted-foreground">端口留空时保存后按 2077-2082 顺序自动分配；超出范围或重复端口不会生成反代入口。</p>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </AdvancedSection>
           </CardContent>
       </Card>
       </div>
@@ -856,38 +900,40 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
             />
 
             <div className="rounded-xl border border-border/75 bg-secondary/30 p-4">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h4 className="text-sm font-medium">邀请邮件 SMTP</h4>
-                  <p className="mt-1 text-xs text-muted-foreground">用户发送邀请链接时使用这里配置的发件邮箱。</p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">仅用于向新用户发送 Emby 邀请链接，未启用时自动收起</p>
                 </div>
-                <label className="flex items-center gap-2 text-sm">
+                <label className="flex cursor-pointer items-center gap-2 text-sm">
                   <Switch checked={config.notification.email?.enabled ?? false} onCheckedChange={v => updateEmailNotification("enabled", v)} />
                   启用
                 </label>
               </div>
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-                <div className="space-y-2">
-                  <Label>SMTP 主机</Label>
-                  <Input value={config.notification.email?.host ?? ""} onChange={e => updateEmailNotification("host", e.target.value)} placeholder="smtp.example.com" />
+              {config.notification.email?.enabled && (
+                <div className="mt-3.5 grid grid-cols-1 gap-3 border-t border-border/70 pt-3.5 md:grid-cols-2 xl:grid-cols-3">
+                  <div className="space-y-1.5">
+                    <Label>SMTP 主机</Label>
+                    <Input value={config.notification.email?.host ?? ""} onChange={e => updateEmailNotification("host", e.target.value)} placeholder="smtp.example.com" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>端口</Label>
+                    <Input value={config.notification.email?.port ?? "587"} onChange={e => updateEmailNotification("port", e.target.value)} placeholder="587" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>发件人</Label>
+                    <Input value={config.notification.email?.from ?? ""} onChange={e => updateEmailNotification("from", e.target.value)} placeholder="Hexgate <noreply@example.com>" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>账号</Label>
+                    <Input value={config.notification.email?.username ?? ""} onChange={e => updateEmailNotification("username", e.target.value)} placeholder="SMTP 用户名" />
+                  </div>
+                  <div className="space-y-1.5 md:col-span-2">
+                    <Label>密码 / 授权码</Label>
+                    <Input type="password" value={config.notification.email?.password ?? ""} onChange={e => updateEmailNotification("password", e.target.value)} placeholder="SMTP 密码或授权码" />
+                  </div>
                 </div>
-                <div className="space-y-2">
-                  <Label>端口</Label>
-                  <Input value={config.notification.email?.port ?? "587"} onChange={e => updateEmailNotification("port", e.target.value)} placeholder="587" />
-                </div>
-                <div className="space-y-2">
-                  <Label>发件人</Label>
-                  <Input value={config.notification.email?.from ?? ""} onChange={e => updateEmailNotification("from", e.target.value)} placeholder="Hexgate <noreply@example.com>" />
-                </div>
-                <div className="space-y-2">
-                  <Label>账号</Label>
-                  <Input value={config.notification.email?.username ?? ""} onChange={e => updateEmailNotification("username", e.target.value)} placeholder="SMTP 用户名" />
-                </div>
-                <div className="space-y-2 md:col-span-2">
-                  <Label>密码 / 授权码</Label>
-                  <Input type="password" value={config.notification.email?.password ?? ""} onChange={e => updateEmailNotification("password", e.target.value)} placeholder="SMTP 密码或授权码" />
-                </div>
-              </div>
+              )}
             </div>
 
             {notificationCards.length === 0 && (

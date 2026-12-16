@@ -3,6 +3,7 @@ import {
   CalendarDays,
   CalendarPlus,
   Infinity as InfinityIcon,
+  Link2,
   Loader2,
   Lock,
   Plus,
@@ -21,7 +22,9 @@ import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { SegmentedControl } from "@/components/ui/segmented-control"
 import { Switch } from "@/components/ui/switch"
+import { AdvancedSection } from "@/components/ui/advanced-section"
 import SlidePanel from "@/components/SlidePanel"
+import EmbyInvitesDialog from "@/pages/emby/EmbyInvitesDialog"
 import { useToast } from "@/lib/toast"
 import { apiQuery, queryKeys, useApiMutation, useApiQuery } from "@/lib/query"
 import { getErrorMessage } from "@/lib/config"
@@ -39,6 +42,7 @@ import {
 } from "./userListData"
 
 type Tab = "users" | "groups"
+type UserStatusFilter = "all" | "disabled" | "expired" | "never"
 type DetailTab = "overview" | "playback"
 type UserGroup = { id: string; name: string; members?: string[] }
 type Playback = {
@@ -95,6 +99,7 @@ function UserAvatar({ user }: { user: AdminUser }) {
 
 export default function UserListPage({ embedded = false }: { embedded?: boolean } = {}) {
   const [tab, setTab] = useState<Tab>("users")
+  const [statusFilter, setStatusFilter] = useState<UserStatusFilter>("all")
   const [searchQuery, setSearchQuery] = useState("")
   const embyUsersQuery = useApiQuery<{ data?: EmbyUser[] }>("/api/users/emby", {
     key: queryKeys.users.emby(),
@@ -115,6 +120,7 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
   const loading = embyUsersQuery.isPending
 
   const [busy, setBusy] = useState("")
+  const [invitesOpen, setInvitesOpen] = useState(false)
   const [detailUser, setDetailUser] = useState<AdminUser | null>(null)
   const [detailTab, setDetailTab] = useState<DetailTab>("overview")
   const [detailExpiry, setDetailExpiry] = useState("")
@@ -147,7 +153,13 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
 
   const allUsers = useMemo(() => normalizeAdminUsers(embyUsers), [embyUsers])
   const sortedUsers = useMemo(() => sortAdminUsers(allUsers), [allUsers])
-  const users = useMemo(() => filterAdminUsers(sortedUsers, searchQuery), [sortedUsers, searchQuery])
+  const users = useMemo(() => {
+    const searched = filterAdminUsers(sortedUsers, searchQuery)
+    if (statusFilter === "disabled") return searched.filter(u => u.is_disabled)
+    if (statusFilter === "expired") return searched.filter(u => u.is_expired && !u.never_expires)
+    if (statusFilter === "never") return searched.filter(u => u.never_expires)
+    return searched
+  }, [sortedUsers, searchQuery, statusFilter])
 
   const stats = useMemo(
     () => ({
@@ -371,28 +383,48 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
     )
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {embedded ? (
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <SegmentedControl<Tab>
-            value={tab}
-            options={[
-              { value: "users", label: "用户列表" },
-              { value: "groups", label: "用户组" },
-            ]}
-            onChange={setTab}
-          />
-          <Button
-            size="xs"
-            variant="outline"
-            onClick={() => {
-              void embyUsersQuery.refetch()
-              void groupsQuery.refetch()
-            }}
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            刷新
-          </Button>
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-muted/40 p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setTab("users")}
+              className={`rounded-full px-3 py-1 font-medium transition-colors ${
+                tab === "users" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              用户列表
+              <span className="ml-1 text-[11px] opacity-75 tabular-nums">{stats.total}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab("groups")}
+              className={`rounded-full px-3 py-1 font-medium transition-colors ${
+                tab === "groups" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              用户组
+              <span className="ml-1 text-[11px] opacity-75 tabular-nums">{groups.length}</span>
+            </button>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button size="xs" variant="outline" onClick={() => setInvitesOpen(true)}>
+              <Link2 className="h-3.5 w-3.5" />
+              邀请链接
+            </Button>
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => {
+                void embyUsersQuery.refetch()
+                void groupsQuery.refetch()
+              }}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              刷新
+            </Button>
+          </div>
         </div>
       ) : (
         <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4">
@@ -411,6 +443,10 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
               ]}
               onChange={setTab}
             />
+            <Button size="xs" variant="outline" onClick={() => setInvitesOpen(true)}>
+              <Link2 className="h-3.5 w-3.5" />
+              邀请链接
+            </Button>
             <Button
               size="xs"
               variant="outline"
@@ -427,26 +463,36 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
       )}
 
       {tab === "users" && (
-        <div className="space-y-5">
-          {/* Apple Elevated KPI Strip */}
-          <div className="hg-grid-matrix grid-cols-2 sm:grid-cols-4">
-            {[
-              { label: "总用户", value: stats.total, icon: Users, tone: "text-foreground" },
-              { label: "已封号", value: stats.disabled, icon: Lock, tone: stats.disabled ? "text-destructive" : "text-foreground" },
-              { label: "已到期", value: stats.expired, icon: CalendarDays, tone: stats.expired ? "text-warning" : "text-foreground" },
-              { label: "永不过期", value: stats.never, icon: InfinityIcon, tone: "text-foreground" },
-            ].map(item => {
+        <div className="space-y-3.5">
+          {/* 可点击状态筛选胶囊条 */}
+          <div className="flex flex-wrap items-center gap-2">
+            {(
+              [
+                { key: "all" as const, label: "全部", value: stats.total, icon: Users, tone: "text-foreground" },
+                { key: "disabled" as const, label: "已封号", value: stats.disabled, icon: Lock, tone: stats.disabled ? "text-destructive" : "text-foreground" },
+                { key: "expired" as const, label: "已到期", value: stats.expired, icon: CalendarDays, tone: stats.expired ? "text-warning" : "text-foreground" },
+                { key: "never" as const, label: "永不过期", value: stats.never, icon: InfinityIcon, tone: "text-foreground" },
+              ]
+            ).map(item => {
               const Icon = item.icon
+              const active = statusFilter === item.key
               return (
-                <div key={item.label} className="flex flex-col gap-2 p-4">
-                  <div className="flex items-center justify-between text-xs text-muted-foreground">
-                    <span>{item.label}</span>
-                    <Icon className="h-3.5 w-3.5 opacity-75" />
-                  </div>
-                  <div className={`text-[26px] font-bold leading-none tracking-[-0.03em] tabular-nums ${item.tone}`}>
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => setStatusFilter(item.key)}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs transition-colors ${
+                    active
+                      ? "border-primary/40 bg-primary/10 text-foreground"
+                      : "border-border/70 bg-card text-muted-foreground hover:border-border hover:text-foreground"
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5 opacity-75" />
+                  <span>{item.label}</span>
+                  <strong className={`font-semibold tabular-nums ${active ? "text-primary" : item.tone}`}>
                     {item.value}
-                  </div>
-                </div>
+                  </strong>
+                </button>
               )
             })}
           </div>
@@ -681,29 +727,6 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
                       </Button>
                     </div>
 
-                    <div className="space-y-2">
-                      <div className="flex flex-wrap gap-1.5">
-                        <Button size="xs" variant="destructive" onClick={() => groupRequest(`group:${group.id}`, `/api/users/emby/groups/${encodeURIComponent(group.id)}/disabled`, { method: "PUT", body: JSON.stringify({ disabled: true }) }, "成员已封号")}>封号</Button>
-                        <Button size="xs" variant="outline" onClick={() => groupRequest(`group:${group.id}`, `/api/users/emby/groups/${encodeURIComponent(group.id)}/disabled`, { method: "PUT", body: JSON.stringify({ disabled: false }) }, "成员已解封")}>解封</Button>
-                        <Button size="xs" variant="outline" onClick={() => applyGroup(group, "never")}>永不过期</Button>
-                        <Button size="xs" variant="outline" onClick={() => applyGroup(group, "clear")}>清到期</Button>
-                      </div>
-                      <div className="grid gap-2 sm:grid-cols-3">
-                        <div className="flex items-center gap-1.5">
-                          <Input className="h-8 min-w-0 flex-1" type="number" value={groupDays[group.id] || ""} onChange={e => setGroupDays(p => ({ ...p, [group.id]: e.target.value }))} placeholder="加天数" />
-                          <Button size="xs" variant="outline" className="h-8 shrink-0" onClick={() => applyGroup(group, "add")}>增加天数</Button>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <Input className="h-8 min-w-0 flex-1" type="date" value={groupDates[group.id] || ""} onChange={e => setGroupDates(p => ({ ...p, [group.id]: e.target.value }))} />
-                          <Button size="xs" variant="outline" className="h-8 shrink-0" onClick={() => applyGroup(group, "date")}>设到期</Button>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <Input className="h-8 min-w-0 flex-1" type="number" value={groupIPs[group.id] || ""} onChange={e => setGroupIPs(p => ({ ...p, [group.id]: e.target.value }))} placeholder="IP 阈值" />
-                          <Button size="xs" variant="outline" className="h-8 shrink-0" onClick={() => applyGroup(group, "ip")}>存 IP</Button>
-                        </div>
-                      </div>
-                    </div>
-
                     <div className="flex gap-2">
                       <Select value={groupMember[group.id] || ""} onValueChange={v => setGroupMember(p => ({ ...p, [group.id]: v }))}>
                         <SelectTrigger className="min-w-0 flex-1"><SelectValue placeholder="选择成员加入..." /></SelectTrigger>
@@ -755,6 +778,29 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
                         </button>
                       ))}
                     </div>
+
+                    <AdvancedSection title="批量管控操作" summary="封号 / 到期 / IP 阈值" contentClassName="space-y-2.5">
+                      <div className="flex flex-wrap gap-1.5">
+                        <Button size="xs" variant="destructive" onClick={() => groupRequest(`group:${group.id}`, `/api/users/emby/groups/${encodeURIComponent(group.id)}/disabled`, { method: "PUT", body: JSON.stringify({ disabled: true }) }, "成员已封号")}>批量封号</Button>
+                        <Button size="xs" variant="outline" onClick={() => groupRequest(`group:${group.id}`, `/api/users/emby/groups/${encodeURIComponent(group.id)}/disabled`, { method: "PUT", body: JSON.stringify({ disabled: false }) }, "成员已解封")}>批量解封</Button>
+                        <Button size="xs" variant="outline" onClick={() => applyGroup(group, "never")}>永不过期</Button>
+                        <Button size="xs" variant="outline" onClick={() => applyGroup(group, "clear")}>清除到期</Button>
+                      </div>
+                      <div className="grid gap-2 sm:grid-cols-3">
+                        <div className="flex items-center gap-1.5">
+                          <Input className="h-8 min-w-0 flex-1" type="number" value={groupDays[group.id] || ""} onChange={e => setGroupDays(p => ({ ...p, [group.id]: e.target.value }))} placeholder="加天数" />
+                          <Button size="xs" variant="outline" className="h-8 shrink-0" onClick={() => applyGroup(group, "add")}>增加</Button>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <Input className="h-8 min-w-0 flex-1" type="date" value={groupDates[group.id] || ""} onChange={e => setGroupDates(p => ({ ...p, [group.id]: e.target.value }))} />
+                          <Button size="xs" variant="outline" className="h-8 shrink-0" onClick={() => applyGroup(group, "date")}>设到期</Button>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <Input className="h-8 min-w-0 flex-1" type="number" value={groupIPs[group.id] || ""} onChange={e => setGroupIPs(p => ({ ...p, [group.id]: e.target.value }))} placeholder="IP 阈值" />
+                          <Button size="xs" variant="outline" className="h-8 shrink-0" onClick={() => applyGroup(group, "ip")}>存 IP</Button>
+                        </div>
+                      </div>
+                    </AdvancedSection>
                   </section>
                 )
               })}
@@ -927,6 +973,12 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
           </div>
         )}
       </SlidePanel>
+
+      <EmbyInvitesDialog
+        open={invitesOpen}
+        onClose={() => setInvitesOpen(false)}
+        groups={groups}
+      />
     </div>
   )
 }
