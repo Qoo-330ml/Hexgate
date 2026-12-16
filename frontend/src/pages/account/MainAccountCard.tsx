@@ -1,0 +1,220 @@
+/**
+ * 管理员主账号聚合卡：1 张主卡聚合 `main_cookies[]` 全部多端轮询 Cookie 槽位，
+ * 避免重复渲染多张相同容量的主账号大卡，底部以紧凑标签条直显各端状态与快速入口。
+ */
+import { memo, useState } from "react"
+import { Loader2, Plus, QrCode, RefreshCw, Settings } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { formatSize, type CookieEntry } from "@/lib/config"
+import type { AccountInfoData } from "@/features/account/types"
+import {
+  extract115UserID,
+  inferCookieAppLabel,
+  isSlotActive,
+} from "./cookieUtils"
+
+type MainAccountCardProps = {
+  mainCookies: CookieEntry[]
+  info: AccountInfoData | null
+  loading: boolean
+  onRenamePrimary: (name: string) => void
+  onRefreshInfo: () => void
+  onAddAndScan: () => void
+  onOpenCredentials: (expandedIndex?: number) => void
+}
+
+function formatVipExpire(expire: number): string | null {
+  if (!expire) return null
+  const date = new Date(expire * 1000)
+  if (date.getTime() <= Date.now()) return null
+  return date.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" })
+}
+
+const MainAccountCard = memo(function MainAccountCard({
+  mainCookies,
+  info,
+  loading,
+  onRenamePrimary,
+  onRefreshInfo,
+  onAddAndScan,
+  onOpenCredentials,
+}: MainAccountCardProps) {
+  const [editingName, setEditingName] = useState(false)
+  const [draftName, setDraftName] = useState("")
+
+  const primary = mainCookies[0]
+  const displayName = primary?.name?.trim() || info?.user_name || "管理员主账号"
+  const activeCount = mainCookies.filter(isSlotActive).length
+  const totalCount = mainCookies.length
+  const hasAnyCookie = mainCookies.some(c => Boolean(c.cookie?.trim()))
+  const uid = mainCookies.map(c => extract115UserID(c.cookie)).find(Boolean) || ""
+  const pct = info && info.total_size > 0 ? Math.min((info.used_size / info.total_size) * 100, 100) : 0
+  const barToneClass = pct >= 88 ? "bg-destructive" : pct >= 72 ? "bg-warning" : "bg-gradient-to-r from-primary to-teal-500"
+  const pctToneClass = pct >= 88 ? "text-destructive" : pct >= 72 ? "text-warning" : "text-teal-600 dark:text-teal-400"
+  const expireStr = info ? formatVipExpire(info.expire) : null
+
+  const commitName = () => {
+    const cleaned = draftName.trim()
+    if (cleaned && cleaned !== primary?.name) {
+      onRenamePrimary(cleaned)
+    }
+    setEditingName(false)
+  }
+
+  return (
+    <div className="overflow-hidden rounded-2xl border border-border/80 bg-card shadow-xs transition-all hover:border-border hover:shadow-sm">
+      <div className="grid grid-cols-1 items-center gap-4 px-4 py-3.5 lg:grid-cols-[minmax(215px,1.15fr)_minmax(195px,1fr)_auto]">
+        {/* Identity */}
+        <div className="flex min-w-0 items-center gap-3">
+          {info?.face ? (
+            <img src={info.face} alt="" className="h-9 w-9 shrink-0 rounded-xl border border-border/60 object-cover" />
+          ) : (
+            <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-primary text-[13px] font-bold tracking-tight text-primary-foreground">
+              115
+            </div>
+          )}
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {editingName ? (
+                <input
+                  value={draftName}
+                  onChange={e => setDraftName(e.target.value)}
+                  onBlur={commitName}
+                  onKeyDown={e => {
+                    if (e.key === "Enter") commitName()
+                    if (e.key === "Escape") setEditingName(false)
+                  }}
+                  autoFocus
+                  className="h-6 w-36 rounded-md border border-primary bg-background px-1.5 text-[13px] font-semibold text-foreground outline-none"
+                />
+              ) : (
+                <button
+                  type="button"
+                  title="点击修改主账号备注名"
+                  onClick={() => {
+                    setDraftName(primary?.name || displayName)
+                    setEditingName(true)
+                  }}
+                  className="-ml-1 max-w-full truncate rounded px-1 text-left text-[14px] font-semibold text-foreground transition-colors hover:bg-muted/70"
+                >
+                  {displayName}
+                </button>
+              )}
+              {info?.level_name && (
+                <span className="inline-flex h-[18px] items-center rounded-full bg-primary/10 px-2 text-[10.5px] font-semibold text-primary">
+                  {info.level_name}
+                </span>
+              )}
+              <span className={`inline-flex h-[18px] items-center rounded-full px-2 text-[10.5px] font-semibold tabular-nums ${
+                activeCount > 0 ? "bg-success/10 text-success" : "bg-destructive/10 text-destructive"
+              }`}>
+                {activeCount}/{totalCount} 在线
+              </span>
+            </div>
+            <div className="mt-0.5 flex items-center gap-1.5 truncate text-[11.5px] text-muted-foreground">
+              <span className="truncate">
+                {info ? `${info.user_name || "已登录"}${uid ? ` (UID ${uid})` : ""}` : (uid ? `UID ${uid}` : (hasAnyCookie ? "Cookie 已配置，未拉取信息" : "尚未配置主账号 Cookie"))}
+              </span>
+              {expireStr && <span className="shrink-0">· 到期 {expireStr}</span>}
+            </div>
+          </div>
+        </div>
+
+        {/* Capacity or compact prompt */}
+        {hasAnyCookie ? (
+          info ? (
+            <div className="min-w-0 space-y-1.5">
+              <div className="flex items-baseline justify-between gap-2 text-[11.5px] tabular-nums">
+                <span>
+                  <span className="font-semibold text-foreground">{formatSize(info.used_size)}</span>
+                  <span className="ml-1 text-[11px] text-muted-foreground">/ {formatSize(info.total_size)}</span>
+                </span>
+                <span className={`text-[11px] font-semibold ${pctToneClass}`}>{pct.toFixed(1)}%</span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                <div className={`h-full rounded-full transition-all duration-300 ${barToneClass}`} style={{ width: `${pct}%` }} />
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/25 px-2.5 py-1.5 text-[11.5px] text-muted-foreground">
+              <span>Cookie 已就绪，尚未拉取容量</span>
+              <Button variant="outline" size="xs" onClick={onRefreshInfo} disabled={loading} className="h-6 bg-card px-2 text-[11px]">
+                {loading ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+                获取信息
+              </Button>
+            </div>
+          )
+        ) : (
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-muted/20 px-2.5 py-1.5 text-[11.5px] text-muted-foreground">
+            <span>尚未配置管理员 115 Cookie</span>
+            <Button variant="outline" size="xs" onClick={onAddAndScan} className="h-6 border-primary/30 bg-primary/10 px-2 text-[11px] text-primary hover:bg-primary/15">
+              <QrCode className="h-3 w-3" />
+              扫码添加
+            </Button>
+          </div>
+        )}
+
+        {/* Quick Actions */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {hasAnyCookie && (
+            <Button variant="ghost" size="icon-sm" onClick={onRefreshInfo} disabled={loading} title="刷新主账号容量" className="h-7 w-7">
+              {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+            </Button>
+          )}
+          <Button variant="outline" size="xs" onClick={onAddAndScan} className="h-7 border-primary/30 bg-primary/10 px-2.5 text-[11.5px] font-medium text-primary hover:bg-primary/15">
+            <QrCode className="h-3.5 w-3.5" />
+            扫码加端
+          </Button>
+          <Button variant="outline" size="xs" onClick={() => onOpenCredentials(0)} className="h-7 bg-background/60 px-2.5 text-[11.5px]">
+            <Settings className="h-3.5 w-3.5" />
+            管理凭据 ({totalCount})
+          </Button>
+        </div>
+      </div>
+
+      {/* Bottom Multi-Cookie Slot Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 bg-muted/35 px-4 py-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+          <span className="mr-0.5 text-[11px] font-semibold text-muted-foreground">多端轮询 Cookie</span>
+          {mainCookies.map((slot, si) => {
+            const hasVal = Boolean(slot.cookie?.trim())
+            const appLabel = inferCookieAppLabel(slot.name, slot.cookie) || slot.name?.trim() || `Cookie #${si + 1}`
+            const dotClass = !hasVal ? "bg-warning" : slot.enabled ? "bg-success" : "bg-destructive"
+            const pillClass = !hasVal
+              ? "border-dashed border-border text-warning bg-transparent"
+              : slot.enabled
+                ? "border-border/80 bg-card text-foreground hover:border-primary/40 hover:text-primary"
+                : "border-border/60 bg-transparent text-muted-foreground opacity-65 hover:opacity-100"
+
+            return (
+              <button
+                key={`main-slot-${si}`}
+                type="button"
+                title={`${slot.name || `Cookie #${si + 1}`} · ${!hasVal ? "待填写" : slot.enabled ? "已启用" : "已禁用"} · 点击管理`}
+                onClick={() => onOpenCredentials(si)}
+                className={`inline-flex h-[23px] max-w-[180px] items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-all ${pillClass}`}
+              >
+                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+                <span className="truncate">{appLabel}</span>
+                <span className="shrink-0 rounded bg-muted px-1 font-mono text-[9.5px] leading-[15px] text-muted-foreground">
+                  {!hasVal ? "待填" : !slot.enabled ? "停用" : `#${si + 1}`}
+                </span>
+              </button>
+            )
+          })}
+          <button
+            type="button"
+            onClick={onAddAndScan}
+            className="inline-flex h-[23px] items-center gap-1 rounded-md border border-dashed border-border px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary"
+          >
+            <Plus className="h-3 w-3" />
+            添加 Cookie
+          </button>
+        </div>
+        <span className="hidden text-[11px] text-muted-foreground sm:inline">同账号多端自动轮询 · 异常自动降级</span>
+      </div>
+    </div>
+  )
+})
+
+export default MainAccountCard
