@@ -20,9 +20,13 @@ const (
 type Kind string
 
 const (
-	Kind115      Kind = "115"
-	KindWebDAV   Kind = "webdav"
-	KindOpenList Kind = "openlist"
+	Kind115        Kind = "115"
+	KindWebDAV     Kind = "webdav"
+	KindOpenList   Kind = "openlist"
+	Kind123Pan     Kind = "123pan"
+	KindGuangyaPan Kind = "guangyapan"
+	KindAlipan     Kind = "alipan"
+	KindCloud189   Kind = "cloud189"
 )
 
 // PluginCategory classifies an external plugin into one of Hexgate's three domains.
@@ -503,8 +507,9 @@ type StreamPoolConfig struct {
 	CoPlayCopy         bool              `json:"coplay_copy,omitempty"`
 	CoPlayCopyDir      string            `json:"coplay_copy_dir,omitempty"`
 	CoPlaySessionTTL   int               `json:"coplay_session_ttl,omitempty"`
-	UserKeyMap         map[string]string `json:"user_key_map,omitempty"`
-	SeedPickCodes      map[string]string `json:"seed_pick_codes,omitempty"`
+	UserKeyMap         map[string]string   `json:"user_key_map,omitempty"`
+	UserKeyGroups      map[string][]string `json:"user_key_groups,omitempty"`
+	SeedPickCodes      map[string]string   `json:"seed_pick_codes,omitempty"`
 	Extra              map[string]any    `json:"extra,omitempty"`
 }
 

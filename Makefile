@@ -18,6 +18,10 @@ DOWNLOADER_DIR := $(PROJECT_ROOT)/plugins/downloaders
 WEBDAV_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-webdav
 OPENLIST_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-openlist
 P115_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-115
+PAN123_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-123pan
+GUANGYA_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-guangyapan
+ALIPAN_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-alipan
+CLOUD189_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-cloud189
 PANSOU_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-pansou
 TG_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-tg
 ANIME_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-anime
@@ -83,7 +87,27 @@ $(P115_DRIVER_BIN): $(GO_SOURCES) drivers/115/go.mod pkg/vfsplugin/go.mod | chec
 	@mkdir -p $(DRIVER_DIR)
 	GOWORK=off $(GO) build -C drivers/115 -ldflags="$(SERVER_LDFLAGS)" -o $(P115_DRIVER_BIN) .
 
-build-drivers: $(WEBDAV_DRIVER_BIN) $(OPENLIST_DRIVER_BIN) $(P115_DRIVER_BIN)
+$(PAN123_DRIVER_BIN): $(GO_SOURCES) drivers/123pan/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译 123云盘 驱动插件 ==="
+	@mkdir -p $(DRIVER_DIR)
+	GOWORK=off $(GO) build -C drivers/123pan -ldflags="$(SERVER_LDFLAGS)" -o $(PAN123_DRIVER_BIN) .
+
+$(GUANGYA_DRIVER_BIN): $(GO_SOURCES) drivers/guangyapan/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译 光鸭云盘 驱动插件 ==="
+	@mkdir -p $(DRIVER_DIR)
+	GOWORK=off $(GO) build -C drivers/guangyapan -ldflags="$(SERVER_LDFLAGS)" -o $(GUANGYA_DRIVER_BIN) .
+
+$(ALIPAN_DRIVER_BIN): $(GO_SOURCES) drivers/alipan/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译 阿里云盘 驱动插件 ==="
+	@mkdir -p $(DRIVER_DIR)
+	GOWORK=off $(GO) build -C drivers/alipan -ldflags="$(SERVER_LDFLAGS)" -o $(ALIPAN_DRIVER_BIN) .
+
+$(CLOUD189_DRIVER_BIN): $(GO_SOURCES) drivers/cloud189/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译 天翼云盘 驱动插件 ==="
+	@mkdir -p $(DRIVER_DIR)
+	GOWORK=off $(GO) build -C drivers/cloud189 -ldflags="$(SERVER_LDFLAGS)" -o $(CLOUD189_DRIVER_BIN) .
+
+build-drivers: $(WEBDAV_DRIVER_BIN) $(OPENLIST_DRIVER_BIN) $(P115_DRIVER_BIN) $(PAN123_DRIVER_BIN) $(GUANGYA_DRIVER_BIN) $(ALIPAN_DRIVER_BIN) $(CLOUD189_DRIVER_BIN)
 
 $(PANSOU_SOURCE_BIN): $(GO_SOURCES) sources/pansou/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译 PanSou 网盘源插件 ==="
@@ -126,7 +150,7 @@ build-core: build-frontend $(CADDY_BIN) $(SERVER_BIN)
 # 校验内核依赖树不包含任何网盘驱动 SDK
 verify-core-deps:
 	@echo "=== 校验 cmd/server、cmd/caddy 与 cmd/hexpool 纯内核依赖树 ==="
-	@bad=$$(GOWORK=off $(GO) list -deps ./cmd/server ./cmd/caddy ./cmd/hexpool | grep -E "driver115|driver115open|webdav|openlist|aliyun-oss|crypt2go|aead/ecdh" || true); \
+	@bad=$$(GOWORK=off $(GO) list -deps ./cmd/server ./cmd/caddy ./cmd/hexpool | grep -E "driver115|driver115open|webdav|openlist|go-123pan|guangyaclient-go|aliyun-oss|crypt2go|aead/ecdh" || true); \
 	if [ -n "$$bad" ]; then \
 		echo "发现非内核驱动依赖:"; \
 		echo "$$bad"; \
@@ -142,6 +166,10 @@ test-all: | check-go
 	GOWORK=off $(GO) test -C drivers/webdav -count=1 ./...
 	GOWORK=off $(GO) test -C drivers/openlist -count=1 ./...
 	GOWORK=off $(GO) test -C drivers/115 -count=1 ./...
+	GOWORK=off $(GO) test -C drivers/123pan -count=1 ./...
+	GOWORK=off $(GO) test -C drivers/guangyapan -count=1 ./...
+	GOWORK=off $(GO) test -C drivers/alipan -count=1 ./...
+	GOWORK=off $(GO) test -C drivers/cloud189 -count=1 ./...
 	GOWORK=off $(GO) test -C sources/pansou -count=1 ./...
 	GOWORK=off $(GO) test -C sources/tg -count=1 ./...
 	GOWORK=off $(GO) test -C sources/anime -count=1 ./...
@@ -162,7 +190,7 @@ package-release: build-core build-drivers build-sources build-downloaders
 	cp $(PROJECT_ROOT)/data/config.example.yaml "$$stage/core/data/config.example.yaml"; \
 	cp -R $(PROJECT_ROOT)/frontend/dist "$$stage/core/frontend/dist"; \
 	tar -czf "$$out/hexgate-core-$$os-$$arch.tar.gz" -C "$$stage/core" .; \
-	for drv in webdav openlist 115; do \
+	for drv in webdav openlist 115 123pan guangyapan alipan cloud189; do \
 		tar -czf "$$out/hexgate-driver-$$drv-$$os-$$arch.tar.gz" -C "$(DRIVER_DIR)" "hexgate-driver-$$drv"; \
 	done; \
 	for src in pansou tg anime pt; do \

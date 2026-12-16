@@ -3,6 +3,7 @@ import {
   AppWindow,
   CheckCircle2,
   Cloud,
+  Copy,
   KeyRound,
   Loader2,
   Play,
@@ -17,7 +18,7 @@ import PluginAuthModal from "@/components/PluginAuthModal"
 import PluginSandboxFrame from "@/components/PluginSandboxFrame"
 import PluginSchemaForm from "@/components/PluginSchemaForm"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { SegmentedControl } from "@/components/ui/segmented-control"
@@ -35,7 +36,7 @@ import {
   type PluginManifest,
   type PluginSchemaField,
 } from "@/lib/config"
-import { apiFetch } from "@/lib/utils"
+import { apiFetch, copyText } from "@/lib/utils"
 import type { EmbyUserAccount } from "./types"
 
 export interface StoragePoolMeta {
@@ -86,8 +87,12 @@ const STREAM_MODE_FULL_LABELS: Record<string, string> = {
 const DRIVER_BADGE_COLORS: Record<string, string> = {
   openlist: "bg-primary",
   webdav: "bg-teal-600",
-  quark: "bg-violet-600",
+  "123pan": "bg-blue-600",
+  cloud189: "bg-indigo-600",
+  guangyapan: "bg-emerald-600",
+  alipan: "bg-amber-600",
   aliyundrive: "bg-amber-600",
+  quark: "bg-violet-600",
   baidu: "bg-sky-600",
 }
 
@@ -98,8 +103,11 @@ function getDriverBadgeColor(id: string) {
 function getDriverShort(id: string, displayName?: string) {
   if (id === "openlist") return "OL"
   if (id === "webdav") return "WD"
+  if (id === "123pan") return "123"
+  if (id === "cloud189") return "189"
+  if (id === "guangyapan") return "GY"
+  if (id === "alipan" || id === "aliyundrive") return "AL"
   if (id === "quark") return "QK"
-  if (id === "aliyundrive") return "AL"
   const src = (displayName || id).trim()
   return src.slice(0, 2).toUpperCase()
 }
@@ -113,6 +121,87 @@ function getSchemaFieldValue(inst: PluginInstance, field: PluginSchemaField): un
   const extraVal = inst.extra?.[field.key]
   if (extraVal !== undefined) return extraVal
   return field.default ?? (field.type === "boolean" ? false : "")
+}
+
+function collectManifestDefaultFields(manifest?: PluginManifest | null): PluginSchemaField[] {
+  if (!manifest) return []
+  const fields: PluginSchemaField[] = []
+  const seen = new Set<string>()
+  for (const section of manifest.settings_schema?.sections ?? []) {
+    for (const field of section.fields ?? []) {
+      if (field?.key && !seen.has(field.key)) {
+        seen.add(field.key)
+        fields.push(field)
+      }
+    }
+  }
+  for (const field of manifest.config_schema?.fields ?? []) {
+    if (field?.key && !seen.has(field.key)) {
+      seen.add(field.key)
+      fields.push(field)
+    }
+  }
+  return fields
+}
+
+function hasInstanceCredentials(inst: PluginInstance, pType: string): boolean {
+  const token = (inst.token ?? "").trim()
+  const extra = inst.extra ?? {}
+  const str = (key: string) => (typeof extra[key] === "string" ? extra[key].trim() : "")
+  if (token) return true
+  if (str("cookie") || str("refresh_token") || str("access_token")) return true
+  if (pType === "123pan" && str("client_id") && str("client_secret")) return true
+  if ((pType === "webdav" || pType === "openlist") && ((inst.username ?? "").trim() || (inst.password ?? "").trim())) return true
+  return false
+}
+
+function isInstanceUnconfigured(inst: PluginInstance, pType: string): boolean {
+  if (pType === "webdav" || pType === "openlist") {
+    return !(inst.base_url ?? "").trim()
+  }
+  if (pType === "123pan" || pType === "guangyapan" || pType === "alipan" || pType === "cloud189") {
+    return !hasInstanceCredentials(inst, pType)
+  }
+  return false
+}
+
+function buildAuthStartParams(inst?: PluginInstance | null): Record<string, unknown> {
+  if (!inst) return {}
+  const params: Record<string, unknown> = {}
+  if (inst.base_url?.trim()) params.base_url = inst.base_url.trim()
+  if (inst.insecure_tls) params.insecure_tls = true
+  const extra = inst.extra ?? {}
+  for (const key of ["device_id", "client_id", "client_secret", "api_url_address", "alipan_type"]) {
+    const val = extra[key]
+    if (typeof val === "string" && val.trim()) {
+      params[key] = val.trim()
+    }
+  }
+  return params
+}
+
+function formatActionValue(key: string, val: unknown): string {
+  if (val === null || val === undefined || val === "") return "-"
+  if (typeof val === "boolean") return val ? "是" : "否"
+  if (typeof val === "number") {
+    if (/(size|space|traffic)/i.test(key) && val >= 1024) {
+      const units = ["B", "KB", "MB", "GB", "TB", "PB"]
+      let n = val
+      let idx = 0
+      while (n >= 1024 && idx < units.length - 1) {
+        n /= 1024
+        idx += 1
+      }
+      return `${n.toFixed(n >= 100 ? 1 : 2)} ${units[idx]} (${val})`
+    }
+    return String(val)
+  }
+  if (typeof val === "string") return val
+  try {
+    return JSON.stringify(val, null, 2)
+  } catch {
+    return String(val)
+  }
 }
 
 export default function StoragePoolSection({
@@ -133,6 +222,12 @@ export default function StoragePoolSection({
   const [bindMenuIndex, setBindMenuIndex] = useState<number | null>(null)
   const [drawerState, setDrawerState] = useState<{ index: number; subTab: "config" | "policy" } | null>(null)
   const [pendingAction, setPendingAction] = useState<{ inst: PluginInstance; action: PluginActionSpec } | null>(null)
+  const [actionResultModal, setActionResultModal] = useState<{
+    title: string
+    instanceName: string
+    message: string
+    data: Record<string, unknown>
+  } | null>(null)
   const [pendingAuth, setPendingAuth] = useState<{ index: number; pluginId: string; flow: PluginAuthFlowSpec } | null>(null)
   const [sandboxTarget, setSandboxTarget] = useState<{ pluginId: string; instanceId: string; manifest: PluginManifest; title: string } | null>(null)
   const popoverContainerRef = useRef<HTMLDivElement>(null)
@@ -260,7 +355,7 @@ export default function StoragePoolSection({
       },
     }
 
-    for (const field of manifest?.config_schema?.fields ?? []) {
+    for (const field of collectManifestDefaultFields(manifest)) {
       if (field.default === undefined) continue
       if (STANDARD_INSTANCE_KEYS.has(field.key)) {
         ;(next as unknown as Record<string, unknown>)[field.key] = field.default
@@ -432,8 +527,17 @@ export default function StoragePoolSection({
       if (!res.ok) {
         throw new Error(data.error || `${action.title} 执行失败`)
       }
-      onNotify("success", data.message || `${action.title} 执行完成`)
+      const msg = data.message || `${action.title} 执行完成`
+      onNotify("success", msg)
       setPendingAction(null)
+      if (data.data && typeof data.data === "object" && !Array.isArray(data.data) && Object.keys(data.data as Record<string, unknown>).length > 0) {
+        setActionResultModal({
+          title: action.title,
+          instanceName: inst.name || pType,
+          message: msg,
+          data: data.data as Record<string, unknown>,
+        })
+      }
     } catch (err: unknown) {
       onNotify("error", getErrorMessage(err, `${action.title} 执行失败`))
     } finally {
@@ -464,6 +568,12 @@ export default function StoragePoolSection({
       }
       if (typeof result.refresh_token === "string" && result.refresh_token) {
         nextExtra.refresh_token = result.refresh_token
+      }
+      if (typeof result.device_id === "string" && result.device_id) {
+        nextExtra.device_id = result.device_id
+      }
+      if (typeof result.use_online_api === "boolean") {
+        nextExtra.use_online_api = result.use_online_api
       }
       const nextName = (cur.name || "").trim() || String(result.account_name || result.user_name || "")
       return {
@@ -502,8 +612,7 @@ export default function StoragePoolSection({
         if (filterType === "all") return true
         if (filterType === "issue") {
           const pType = normalizePluginType(inst.type) || "webdav"
-          const needsUrl = pType === "webdav" || pType === "openlist"
-          const unconfigured = needsUrl && !(inst.base_url ?? "").trim()
+          const unconfigured = isInstanceUnconfigured(inst, pType)
           return !inst.enabled || unconfigured || Boolean(testResults[index] && !testResults[index].ok)
         }
         return (normalizePluginType(inst.type) || "webdav") === filterType
@@ -617,8 +726,8 @@ export default function StoragePoolSection({
               const boundUsers = policy.bound_emby_users ?? []
               const availableUsers = embyUsers.filter(u => !boundUsers.some(b => b.id === u.emby_user_id))
               const needsUrl = pType === "webdav" || pType === "openlist"
-              const hasSecret = Boolean((inst.token ?? "").trim() || inst.extra?.cookie || inst.extra?.refresh_token || inst.extra?.access_token)
-              const isUnconfigured = needsUrl ? !(inst.base_url ?? "").trim() : false
+              const hasSecret = hasInstanceCredentials(inst, pType)
+              const isUnconfigured = isInstanceUnconfigured(inst, pType)
 
               const policyTags: string[] = []
               if ((policy.qps ?? 0) > 0) policyTags.push(`API ${policy.qps} QPS`)
@@ -1422,6 +1531,7 @@ export default function StoragePoolSection({
         open={Boolean(pendingAuth)}
         pluginId={pendingAuth?.pluginId || ""}
         flow={pendingAuth?.flow || null}
+        startParams={pendingAuth ? buildAuthStartParams(instances[pendingAuth.index]) : undefined}
         onClose={() => setPendingAuth(null)}
         onCompleted={result => {
           if (pendingAuth) {
@@ -1429,6 +1539,69 @@ export default function StoragePoolSection({
           }
         }}
       />
+
+      <Dialog open={Boolean(actionResultModal)} onOpenChange={open => { if (!open) setActionResultModal(null) }}>
+        <DialogContent className="bg-card sm:max-w-lg max-h-[85dvh] overflow-y-auto">
+          {actionResultModal && (
+            <>
+              <DialogHeader>
+                <DialogTitle>{actionResultModal.title}</DialogTitle>
+                <DialogDescription>
+                  {actionResultModal.instanceName} · {actionResultModal.message}
+                </DialogDescription>
+              </DialogHeader>
+              <div className="space-y-2 py-2">
+                {Object.entries(actionResultModal.data).map(([key, val]) => {
+                  const formatted = formatActionValue(key, val)
+                  const isComplex = typeof val === "object" && val !== null
+                  return (
+                    <div key={key} className="rounded-lg border border-border/70 bg-muted/35 px-3 py-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] font-medium text-muted-foreground">{key}</span>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          className="h-6 px-1.5 text-[11px]"
+                          onClick={() => {
+                            void copyText(typeof val === "string" || typeof val === "number" ? String(val) : formatted)
+                            onNotify("success", `已复制 ${key}`)
+                          }}
+                        >
+                          <Copy className="h-3 w-3" />
+                          复制
+                        </Button>
+                      </div>
+                      {isComplex ? (
+                        <pre className="mt-1.5 max-h-48 overflow-auto rounded bg-background/80 p-2 font-mono text-[11px] text-foreground">
+                          {formatted}
+                        </pre>
+                      ) : (
+                        <div className="mt-1 break-all font-mono text-xs text-foreground">{formatted}</div>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+              <DialogFooter>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    void copyText(JSON.stringify(actionResultModal.data, null, 2))
+                    onNotify("success", "已复制完整结果 JSON")
+                  }}
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  复制全部 JSON
+                </Button>
+                <Button size="sm" onClick={() => setActionResultModal(null)}>
+                  关闭
+                </Button>
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={Boolean(sandboxTarget)} onOpenChange={open => { if (!open) setSandboxTarget(null) }}>
         <DialogContent className="max-w-4xl border-0 bg-transparent p-0 shadow-none">
