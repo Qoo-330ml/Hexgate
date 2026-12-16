@@ -49,7 +49,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 RUN --mount=type=cache,target=/root/.cache/go-build \
     set -e; \
     mkdir -p /out/drivers /out/sources /out/downloaders && \
-    for drv in webdav openlist 115; do \
+    for drv in webdav openlist 115 123pan guangyapan alipan cloud189; do \
         (cd "drivers/${drv}" && GOWORK=off go mod download && \
          CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o "/out/drivers/hexgate-driver-${drv}" .); \
     done && \

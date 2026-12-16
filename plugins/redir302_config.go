@@ -181,9 +181,9 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 
 	downloadQPS := cfg.Cookies.DownloadQPS
 	var (
-		driverEntries  []*driverEntry
-		storageEntries []*driverEntry
-		poolInstances  []vfsplugin.InstanceConfig
+		driverEntries     []*driverEntry
+		storageEntries    []*driverEntry
+		poolInstances     []vfsplugin.InstanceConfig
 		seenPoolNames     = make(map[string]struct{})
 		userKeyMap        = make(map[string]string)   // embyUserID -> opaque userKey
 		poolUserKeyMap    = make(map[string]string)   // opaque userKey -> primary target instance ID (legacy compat)
