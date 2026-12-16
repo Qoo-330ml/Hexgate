@@ -302,7 +302,7 @@
 }
 
 .mdy-page-enter {
-  animation: mdy-page-fade 0.22s var(--ease-route) both;
+  animation: mdy-page-fade 0.22s var(--ease-route) backwards;
 }
 
 /* =========================================================

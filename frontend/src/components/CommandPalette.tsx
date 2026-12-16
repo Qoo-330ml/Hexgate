@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react"
+import { createPortal } from "react-dom"
 import { useNavigate } from "react-router-dom"
 import {
   Bell,
@@ -163,14 +164,15 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
 
   return (
     <>
-      {open && (
+      {open && createPortal(
         <div
+          data-ui-slot="dialog-overlay"
           className="fixed inset-0 z-[1300] flex items-start justify-center bg-black/48 px-3 pt-[8vh] sm:px-4 sm:pt-[12vh] backdrop-blur-md"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) onOpenChange(false)
           }}
         >
-          <div className="hg-glass w-full max-w-[560px] overflow-hidden rounded-[22px] border border-[var(--hg-hairline-strong)] text-popover-foreground shadow-[var(--hg-shadow-elevated)]">
+          <div data-ui-slot="dialog" className="hg-glass w-full max-w-[560px] overflow-hidden rounded-[22px] border border-[var(--hg-hairline-strong)] text-popover-foreground shadow-[var(--hg-shadow-elevated)]">
             <div className="flex h-13 items-center gap-2.5 sm:gap-3 border-b border-border px-4">
               <Search className="h-4 w-4 shrink-0 text-primary" />
               <input
@@ -231,7 +233,8 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
               <span className="font-mono">Hexgate Command</span>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
       <SmartLinkSubmitDialog open={linkDialogOpen} onOpenChange={setLinkDialogOpen} />
       <EpisodePlanDrawer open={planDrawerOpen} onOpenChange={setPlanDrawerOpen} />
