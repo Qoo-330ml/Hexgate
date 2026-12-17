@@ -427,19 +427,24 @@ func (c *dian115Client) doRaw(ctx context.Context, req *http.Request) (int, []by
 }
 
 func (c *dian115Client) GetPolicy(ctx context.Context) (*portalPolicy, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/portal/auth/policy", nil)
+	status, body, _, err := c.signedRequestRaw(ctx, http.MethodGet, "/api/portal/auth/policy", "/login", nil, false)
 	if err != nil {
 		return nil, err
-	}
-	c.applyCommonHeaders(req, "/login")
-	status, body, _, err := c.doRaw(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	if status < 200 || status >= 300 {
-		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "获取颠影认证策略失败 (HTTP %d)", status)
 	}
 	var out portalPolicy
+	_ = json.Unmarshal(body, &out)
+	if status < 200 || status >= 300 {
+		var env struct {
+			Code string `json:"code"`
+			Msg  string `json:"msg"`
+		}
+		_ = json.Unmarshal(body, &env)
+		detail := firstNonEmpty(env.Msg, env.Code)
+		if detail != "" {
+			return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "获取颠影认证策略失败 (HTTP %d: %s)", status, detail)
+		}
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "获取颠影认证策略失败 (HTTP %d)", status)
+	}
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "解析颠影认证策略失败: %v", err)
 	}

@@ -61,16 +61,6 @@ func newMockPortalServer(t *testing.T) (*mockPortalServer, *httptest.Server) {
 		}
 
 		switch r.URL.Path {
-		case "/api/portal/auth/policy":
-			m.mu.Lock()
-			ts := m.turnstileEnabled
-			m.mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"turnstile_enabled":  ts,
-				"turnstile_site_key": "",
-			})
-			return
-
 		case "/api/portal/auth/browser-challenge":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code":  "ok",
@@ -117,7 +107,18 @@ func newMockPortalServer(t *testing.T) (*mockPortalServer, *httptest.Server) {
 		// All other endpoints require valid ECDSA signature + browser cookie.
 		if !m.verifySignedHeaders(r) {
 			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": "browser_proof_invalid", "msg": "invalid signature"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "browser_proof_required", "msg": "browser proof required"})
+			return
+		}
+
+		if r.URL.Path == "/api/portal/auth/policy" && r.Method == http.MethodGet {
+			m.mu.Lock()
+			ts := m.turnstileEnabled
+			m.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"turnstile_enabled":  ts,
+				"turnstile_site_key": "",
+			})
 			return
 		}
 
