@@ -84,14 +84,17 @@ func resolve115DriverForStrmTask(cfg *gcfg.Config, rawDriver string) (string, st
 			if inst := cfg.FindPluginInstanceAny(raw); inst != nil && gcfg.NormalizePluginStorageType(inst.Type) != "115" {
 				return "", "", false
 			}
+			if acc := cfg.FindLogicalAll115Account(raw); acc != nil {
+				return raw, acc.Name, true
+			}
 		}
-		return raw, raw, true
+		return raw, gcfg.Strip115CookieAppSuffix(raw), true
 	}
 
 	// Empty DriverName uses the system default storage: 115 takes precedence when an active 115 cookie exists.
 	if cfg != nil {
-		if first := cfg.FirstActiveCookie(); first != nil {
-			name := strings.TrimSpace(first.Name)
+		if accounts := cfg.LogicalMain115Accounts(); len(accounts) > 0 {
+			name := strings.TrimSpace(accounts[0].Name)
 			if name == "" {
 				name = "默认主 115 账号"
 			}
@@ -111,16 +114,19 @@ func resolveCookieDisplayName(cfg *gcfg.Config, key string) string {
 	if cfg == nil {
 		return ""
 	}
+	if acc := cfg.FindLogicalAll115Account("cookie:" + key); acc != nil && strings.TrimSpace(acc.Name) != "" {
+		return acc.Name
+	}
 	if idx, err := strconv.Atoi(key); err == nil && idx >= 0 {
 		all := cfg.ActiveAllCookies()
 		if idx < len(all) {
-			if name := strings.TrimSpace(all[idx].Name); name != "" {
+			if name := gcfg.Strip115CookieAppSuffix(all[idx].Name); name != "" {
 				return name
 			}
 			return fmt.Sprintf("115 账号 #%d", idx+1)
 		}
 		if idx < len(cfg.Cookies.MainCookies) {
-			if name := strings.TrimSpace(cfg.Cookies.MainCookies[idx].Name); name != "" {
+			if name := gcfg.Strip115CookieAppSuffix(cfg.Cookies.MainCookies[idx].Name); name != "" {
 				return name
 			}
 			return fmt.Sprintf("主账号 #%d", idx+1)
@@ -128,10 +134,10 @@ func resolveCookieDisplayName(cfg *gcfg.Config, key string) string {
 	}
 	for _, entry := range cfg.ActiveAllCookies() {
 		if strings.EqualFold(strings.TrimSpace(entry.Name), key) {
-			return strings.TrimSpace(entry.Name)
+			return gcfg.Strip115CookieAppSuffix(entry.Name)
 		}
 	}
-	return key
+	return gcfg.Strip115CookieAppSuffix(key)
 }
 
 // collapseNestedPaths normalizes, deduplicates, and removes child paths already covered by a parent path.

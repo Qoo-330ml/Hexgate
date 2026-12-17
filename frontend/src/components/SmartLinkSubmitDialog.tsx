@@ -104,7 +104,7 @@ interface LinkInspectResponse {
   default_storage_id?: string
   default_save_path?: string
   available_downloaders: Array<{ id: string; name: string }>
-  available_storages: Array<{ id: string; supports_share: boolean; supports_offline: boolean }>
+  available_storages: Array<{ id: string; name?: string; supports_share: boolean; supports_offline: boolean }>
   warnings?: string[]
 }
 
@@ -532,7 +532,7 @@ export default function SmartLinkSubmitDialog({
                       <SelectContent>
                         {inspected.available_storages.map((st) => (
                           <SelectItem key={st.id} value={st.id}>
-                            {st.id}
+                            {st.name || st.id}
                           </SelectItem>
                         ))}
                       </SelectContent>

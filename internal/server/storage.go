@@ -43,14 +43,15 @@ func listConfiguredStorages(c *gin.Context) {
 		return
 	}
 	type storageSummary struct {
-		ID          string `json:"id"`
-		Name        string `json:"name"`
-		Type        string `json:"type"`
-		Enabled     bool   `json:"enabled"`
-		BaseURL     string `json:"base_url,omitempty"`
-		RootPath    string `json:"root_path,omitempty"`
-		StreamMode  string `json:"stream_mode,omitempty"`
-		InsecureTLS bool   `json:"insecure_tls,omitempty"`
+		ID          string   `json:"id"`
+		Name        string   `json:"name"`
+		Type        string   `json:"type"`
+		Enabled     bool     `json:"enabled"`
+		BaseURL     string   `json:"base_url,omitempty"`
+		RootPath    string   `json:"root_path,omitempty"`
+		StreamMode  string   `json:"stream_mode,omitempty"`
+		InsecureTLS bool     `json:"insecure_tls,omitempty"`
+		Aliases     []string `json:"aliases,omitempty"`
 	}
 	items := make([]storageSummary, 0, len(cfg.Plugins.Instances)+len(cfg.Cookies.MainCookies))
 	seen := make(map[string]struct{})
@@ -94,19 +95,13 @@ func listConfiguredStorages(c *gin.Context) {
 			InsecureTLS: inst.InsecureTLS,
 		})
 	}
-	for idx, mc := range cfg.Cookies.MainCookies {
-		if !mc.Enabled || strings.TrimSpace(mc.Cookie) == "" || strings.Contains(mc.Cookie, "请填写") {
-			continue
-		}
-		name := strings.TrimSpace(mc.Name)
-		if name == "" {
-			name = fmt.Sprintf("cookie#%d", idx+1)
-		}
+	for _, acc := range cfg.LogicalMain115Accounts() {
 		addItem(storageSummary{
-			ID:      name,
-			Name:    name,
+			ID:      acc.Name,
+			Name:    acc.Name,
 			Type:    "115",
 			Enabled: true,
+			Aliases: acc.Aliases,
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"storages": items})

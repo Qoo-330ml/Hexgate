@@ -9,6 +9,7 @@ import { Separator } from "@/components/ui/separator"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableCell, TableHead, TableHeaderCell, TableRow, TableWrap } from "@/components/ui/table"
 import { apiFetch } from "@/lib/utils"
+import { strip115CookieAppSuffix } from "@/lib/config"
 import { usePolling } from "@/lib/usePolling"
 import { uiStyles } from "@/lib/ui-style"
 import {
@@ -337,7 +338,7 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
                               </Badge>
                             )}
                             {task.driver_name?.trim() && (
-                              <Badge variant="outline">{task.driver_name.trim()}</Badge>
+                              <Badge variant="outline">{strip115CookieAppSuffix(task.driver_name) || task.driver_name.trim()}</Badge>
                             )}
                             {task.generate_strm && task.enabled && (
                               <Badge variant="blue">STRM</Badge>

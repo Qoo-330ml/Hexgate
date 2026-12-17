@@ -594,15 +594,35 @@ func findFolderBrowserDriverRefs(cfg *gcfg.Config, name string) []*gcfg.DualDriv
 	if cfg == nil {
 		return nil
 	}
-	if name != "" {
-		for i := range cfg.Cookies.MainCookies {
-			entry := &cfg.Cookies.MainCookies[i]
-			if entry.Name == name && entry.Enabled && strings.TrimSpace(entry.Cookie) != "" {
-				return []*gcfg.DualDriverRef{{
-					Name:   entry.Name,
-					Cookie: &gcfg.CookieRef{Name: entry.Name, Cookie: entry.Cookie},
-				}}
+	trimmed := strings.TrimSpace(name)
+	if trimmed != "" {
+		// Exact active cookie match first, followed by same-UID active sibling cookies for failover.
+		if acc := cfg.FindLogicalMain115Account(trimmed); acc != nil {
+			refs := make([]*gcfg.DualDriverRef, 0, len(acc.Entries))
+			seen := make(map[string]struct{}, len(acc.Entries))
+			addEntry := func(entry gcfg.CookieEntry) {
+				if strings.TrimSpace(entry.Cookie) == "" {
+					return
+				}
+				if _, dup := seen[entry.Cookie]; dup {
+					return
+				}
+				seen[entry.Cookie] = struct{}{}
+				displayName := strings.TrimSpace(entry.Name)
+				if displayName == "" {
+					displayName = acc.Name
+				}
+				refs = append(refs, &gcfg.DualDriverRef{
+					Name:   displayName,
+					Cookie: &gcfg.CookieRef{Name: displayName, Cookie: entry.Cookie},
+				})
 			}
+			// Prioritize the matched entry (which is exact-named if caller passed an exact cookie name).
+			addEntry(acc.Entry)
+			for _, entry := range acc.Entries {
+				addEntry(entry)
+			}
+			return refs
 		}
 		return nil
 	}

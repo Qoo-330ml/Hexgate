@@ -152,11 +152,12 @@ type searchMetaSource struct {
 }
 
 type searchMetaStorage struct {
-	ID                      string `json:"id"`
-	Name                    string `json:"name"`
-	Type                    string `json:"type"`
-	SupportsShareTransfer   bool   `json:"supports_share_transfer"`
-	SupportsOfflineDownload bool   `json:"supports_offline_download"`
+	ID                      string   `json:"id"`
+	Name                    string   `json:"name"`
+	Type                    string   `json:"type"`
+	SupportsShareTransfer   bool     `json:"supports_share_transfer"`
+	SupportsOfflineDownload bool     `json:"supports_offline_download"`
+	Aliases                 []string `json:"aliases,omitempty"`
 }
 
 type searchMetaDownloader struct {
@@ -985,7 +986,7 @@ func collectSearchMetaStorages(cfg *gcfg.Config, delivery sourceSearchDelivery) 
 	}
 	out := make([]searchMetaStorage, 0)
 	seen := make(map[string]struct{})
-	add := func(id, name, typ string) {
+	add := func(id, name, typ string, aliases []string) {
 		id = strings.TrimSpace(id)
 		name = firstNonEmpty(strings.TrimSpace(name), id)
 		if id == "" {
@@ -1005,23 +1006,17 @@ func collectSearchMetaStorages(cfg *gcfg.Config, delivery sourceSearchDelivery) 
 			Type:                    typ,
 			SupportsShareTransfer:   supportsShare,
 			SupportsOfflineDownload: supportsOffline,
+			Aliases:                 aliases,
 		})
 	}
 	for _, inst := range cfg.Plugins.Instances {
 		if !inst.Enabled || inst.NormalizedCategory() != "storage" {
 			continue
 		}
-		add(firstNonEmpty(inst.ID, inst.Name), inst.Name, inst.Type)
+		add(firstNonEmpty(inst.ID, inst.Name), inst.Name, inst.Type, nil)
 	}
-	for idx, mc := range cfg.Cookies.MainCookies {
-		if !mc.Enabled || strings.TrimSpace(mc.Cookie) == "" || strings.Contains(mc.Cookie, "请填写") {
-			continue
-		}
-		name := strings.TrimSpace(mc.Name)
-		if name == "" {
-			name = fmt.Sprintf("cookie#%d", idx+1)
-		}
-		add(name, name, string(vfsplugin.Kind115))
+	for _, acc := range cfg.LogicalMain115Accounts() {
+		add(acc.Name, acc.Name, string(vfsplugin.Kind115), acc.Aliases)
 	}
 	return out
 }

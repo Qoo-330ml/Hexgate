@@ -146,7 +146,25 @@ type TransferLog = {
   created_at: string
 }
 
-type Account115 = { id: string; name: string; role: string }
+type Account115 = {
+  id: string
+  name: string
+  role: string
+  uid?: string
+  cookie_count?: number
+  aliases?: string[]
+}
+
+function resolveAccount115Value(accounts: Account115[], rawValue: string | undefined): string {
+  const trimmed = (rawValue || "").trim()
+  if (!trimmed) return ""
+  const lower = trimmed.toLowerCase()
+  const exact = accounts.find(a => a.name.toLowerCase() === lower || a.id.toLowerCase() === lower)
+  if (exact) return exact.name
+  const aliased = accounts.find(a => a.aliases?.some(alias => alias.toLowerCase() === lower))
+  if (aliased) return aliased.name
+  return trimmed
+}
 
 const defaultConfig: HexPoolConfig = {
   enabled: false,
@@ -525,6 +543,9 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
         ? "未连接"
         : "未启用"
 
+  const resolvedReceiveDriver = resolveAccount115Value(accounts115, cfg.receive_driver)
+  const hasUnmatchedReceiveDriver =
+    resolvedReceiveDriver !== "" && !accounts115.some(a => a.name === resolvedReceiveDriver)
   const showAccountPicker = accounts115.length > 1 || Boolean(cfg.receive_driver)
 
   return (
@@ -1179,14 +1200,19 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
                 <div className="space-y-1">
                   <label className="text-muted-foreground">接收 115 账号</label>
                   <select
-                    value={cfg.receive_driver}
+                    value={resolvedReceiveDriver}
                     onChange={e => setCfg(prev => ({ ...prev, receive_driver: e.target.value }))}
                     className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
                   >
                     <option value="">默认主 115 账号</option>
                     {accounts115.map(a => (
-                      <option key={a.id} value={a.name}>{a.name} ({a.role})</option>
+                      <option key={a.id} value={a.name}>
+                        {a.name}（{a.role === "admin" ? "管理员" : a.role === "guest" ? "访客" : a.role}）
+                      </option>
                     ))}
+                    {hasUnmatchedReceiveDriver && (
+                      <option value={resolvedReceiveDriver}>{resolvedReceiveDriver}（未匹配到已启用账号）</option>
+                    )}
                   </select>
                 </div>
               )}

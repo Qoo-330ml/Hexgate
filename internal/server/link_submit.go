@@ -788,19 +788,41 @@ func populateInspectTargets(deps *sourceSearchDeps, resp *linkInspectResponse) {
 
 	shareStorageID := resolveEffective115StorageID(deps, "")
 	offlineStorageID := resolveEffectiveOfflineStorageID(deps, "")
-	if shareStorageID != "" {
+	allStorages := collectSearchMetaStorages(deps.cfg, deps.delivery)
+	addedStorage := make(map[string]struct{}, len(allStorages))
+	for _, st := range allStorages {
+		if !st.SupportsShareTransfer && !st.SupportsOfflineDownload {
+			continue
+		}
+		addedStorage[st.ID] = struct{}{}
 		resp.AvailableStorages = append(resp.AvailableStorages, map[string]any{
-			"id":               shareStorageID,
-			"supports_share":   true,
-			"supports_offline": offlineStorageID == shareStorageID,
+			"id":               st.ID,
+			"name":             st.Name,
+			"supports_share":   st.SupportsShareTransfer,
+			"supports_offline": st.SupportsOfflineDownload,
 		})
 	}
-	if offlineStorageID != "" && offlineStorageID != shareStorageID {
-		resp.AvailableStorages = append(resp.AvailableStorages, map[string]any{
-			"id":               offlineStorageID,
-			"supports_share":   false,
-			"supports_offline": true,
-		})
+	if shareStorageID != "" {
+		if _, ok := addedStorage[shareStorageID]; !ok {
+			addedStorage[shareStorageID] = struct{}{}
+			resp.AvailableStorages = append(resp.AvailableStorages, map[string]any{
+				"id":               shareStorageID,
+				"name":             shareStorageID,
+				"supports_share":   true,
+				"supports_offline": offlineStorageID == shareStorageID,
+			})
+		}
+	}
+	if offlineStorageID != "" {
+		if _, ok := addedStorage[offlineStorageID]; !ok {
+			addedStorage[offlineStorageID] = struct{}{}
+			resp.AvailableStorages = append(resp.AvailableStorages, map[string]any{
+				"id":               offlineStorageID,
+				"name":             offlineStorageID,
+				"supports_share":   false,
+				"supports_offline": true,
+			})
+		}
 	}
 	resp.DefaultStorageID = firstNonEmpty(shareStorageID, offlineStorageID)
 	if deps != nil && deps.cfg != nil {

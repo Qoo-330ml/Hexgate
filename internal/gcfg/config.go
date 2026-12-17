@@ -983,6 +983,13 @@ func (c *Config) FindDriverByName(name string) *DriverRef {
 			return &DriverRef{Type: "cookie", Name: entry.Name, Cookie: entry.Cookie}
 		}
 	}
+	if acc := c.FindLogicalMain115Account(name); acc != nil {
+		entryName := strings.TrimSpace(acc.Entry.Name)
+		if entryName == "" {
+			entryName = acc.Name
+		}
+		return &DriverRef{Type: "cookie", Name: entryName, Cookie: acc.Entry.Cookie}
+	}
 	return nil
 }
 
@@ -1021,6 +1028,16 @@ func (c *Config) FindDualDriverByName(name string) *DualDriverRef {
 	}
 
 	if cookieRef == nil {
+		if acc := c.FindLogicalMain115Account(name); acc != nil {
+			entryName := strings.TrimSpace(acc.Entry.Name)
+			if entryName == "" {
+				entryName = acc.Name
+			}
+			cookieRef = &CookieRef{Name: entryName, Cookie: acc.Entry.Cookie}
+		}
+	}
+
+	if cookieRef == nil {
 		return nil
 	}
 
@@ -1037,6 +1054,7 @@ func (c *Config) FindIdleDualDriverByName(name string, busy func(string) bool) *
 	}
 
 	selectedIdx := -1
+	var matchedLogical *Logical115Account
 	if strings.TrimSpace(name) == "" {
 		selectedIdx = 0
 	} else {
@@ -1047,13 +1065,44 @@ func (c *Config) FindIdleDualDriverByName(name string, busy func(string) bool) *
 			}
 		}
 		if selectedIdx < 0 {
-			return nil
+			matchedLogical = c.FindLogicalMain115Account(name)
+			if matchedLogical == nil {
+				return nil
+			}
+			for i := range active {
+				if active[i].Cookie == matchedLogical.Entry.Cookie &&
+					strings.EqualFold(strings.TrimSpace(active[i].Name), strings.TrimSpace(matchedLogical.Entry.Name)) {
+					selectedIdx = i
+					break
+				}
+			}
+			if selectedIdx < 0 {
+				return activeCookieRef(matchedLogical.Entry, 0)
+			}
 		}
 	}
 
 	selectedName := activeCookieDisplayName(active[selectedIdx], selectedIdx)
 	if busy == nil || !busy(selectedName) {
 		return activeCookieRef(active[selectedIdx], selectedIdx)
+	}
+	selectedUID := Extract115CookieUID(active[selectedIdx].Cookie)
+	if selectedUID != "" {
+		// Prefer another idle cookie belonging to the same 115 UID first.
+		for i, entry := range active {
+			if i == selectedIdx || Extract115CookieUID(entry.Cookie) != selectedUID {
+				continue
+			}
+			candidateName := activeCookieDisplayName(entry, i)
+			if !busy(candidateName) {
+				return activeCookieRef(entry, i)
+			}
+		}
+		// When the caller explicitly targeted a logical 115 account with a known UID,
+		// do not silently cross over to a completely different 115 UID.
+		if strings.TrimSpace(name) != "" {
+			return activeCookieRef(active[selectedIdx], selectedIdx)
+		}
 	}
 	for i, entry := range active {
 		candidateName := activeCookieDisplayName(entry, i)

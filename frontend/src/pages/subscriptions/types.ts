@@ -356,6 +356,7 @@ export type StorageOption = {
   name: string
   type: string
   enabled: boolean
+  aliases?: string[]
 }
 
 export type PluginSchemaPreset = {
@@ -755,6 +756,7 @@ export type SourceSearchMetaStorage = {
   type: string
   supports_share_transfer: boolean
   supports_offline_download: boolean
+  aliases?: string[]
 }
 
 export type SourceSearchMetaDownloader = {

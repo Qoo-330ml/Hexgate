@@ -109,9 +109,12 @@ func getHexPoolStatusHandler(c *gin.Context) {
 	accounts := make([]gin.H, 0)
 	for _, acc := range managed115Accounts(cfg) {
 		accounts = append(accounts, gin.H{
-			"id":   acc.ID,
-			"name": acc.Name,
-			"role": acc.Role,
+			"id":           acc.ID,
+			"name":         acc.Name,
+			"role":         acc.Role,
+			"uid":          acc.UID,
+			"cookie_count": acc.CookieCount,
+			"aliases":      acc.Aliases,
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{

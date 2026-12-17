@@ -193,8 +193,23 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
   const downloaders = useMemo(() => meta?.downloaders || [], [meta])
 
   const effectiveStorageID = useMemo(() => {
-    if (storageID && shareCapableStorages.some(s => s.id === storageID)) return storageID
-    return meta?.defaults.storage_id || shareCapableStorages[0]?.id || ""
+    const matchByIDOrAlias = (raw: string | undefined) => {
+      const target = (raw || "").trim().toLowerCase()
+      if (!target) return ""
+      const found = shareCapableStorages.find(
+        s =>
+          s.id.toLowerCase() === target ||
+          s.name.toLowerCase() === target ||
+          s.aliases?.some(alias => alias.toLowerCase() === target)
+      )
+      return found?.id || ""
+    }
+    return (
+      matchByIDOrAlias(storageID) ||
+      matchByIDOrAlias(meta?.defaults.storage_id) ||
+      shareCapableStorages[0]?.id ||
+      ""
+    )
   }, [storageID, shareCapableStorages, meta])
 
   const effectiveSavePath = useMemo(() => {

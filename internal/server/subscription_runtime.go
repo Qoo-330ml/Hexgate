@@ -367,6 +367,9 @@ func (b *serverDeliveryBackend) StorageProvider(storageID string) string {
 			return string(vfsplugin.Kind115)
 		}
 	}
+	if b.cfg.FindLogicalMain115Account(target) != nil {
+		return string(vfsplugin.Kind115)
+	}
 	return ""
 }
 

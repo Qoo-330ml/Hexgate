@@ -205,7 +205,15 @@ export default function SubscriptionDetailDrawer({
     setEditSeasons(Array.isArray(detail.seasons) ? [...detail.seasons].sort((a, b) => a - b) : [])
     setEditFollowFuture(Boolean(detail.follow_future))
     setEditUpgrade(Boolean(detail.upgrade_enabled))
-    setEditStorageId(detail.target_storage_id || "")
+    const rawStorageId = (detail.target_storage_id || "").trim()
+    const matchedStorage = rawStorageId
+      ? storages.find(st =>
+          st.id.toLowerCase() === rawStorageId.toLowerCase() ||
+          st.name.toLowerCase() === rawStorageId.toLowerCase() ||
+          st.aliases?.some(alias => alias.toLowerCase() === rawStorageId.toLowerCase())
+        )
+      : undefined
+    setEditStorageId(matchedStorage?.id || rawStorageId)
     setEditDeliveryOrder(
       Array.isArray(detail.delivery_order) && detail.delivery_order.length > 0
         ? [...detail.delivery_order]
@@ -227,7 +235,7 @@ export default function SubscriptionDetailDrawer({
         ) || detail.wanted_items[0]
       setSelectedWantedId(firstActionable ? firstActionable.id : 0)
     }
-  }, [detail, memory, rules, selectedWantedId])
+  }, [detail, memory, rules, selectedWantedId, storages])
 
   useEffect(() => {
     if (!open) {

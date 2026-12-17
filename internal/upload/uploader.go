@@ -294,6 +294,9 @@ func (u *Uploader) getDriverForTask(taskIndex int) (UploadDriver, error) {
 				return buildCookieDriver(active)
 			}
 		}
+		if acc := cfg.FindLogicalMain115Account(requested); acc != nil {
+			return buildCookieDriver(acc.Entry)
+		}
 		for _, openAcc := range activeOpenAccounts {
 			if strings.EqualFold(strings.TrimSpace(openAcc.Name), requested) {
 				return nil, fmt.Errorf("115 开放平台账号「%s」暂不支持文件上传，请改用 115 Cookie 账号或 WebDAV/OpenList 网盘存储", openAcc.Name)
@@ -2115,7 +2118,7 @@ func matchingUploadStrmTasksForDriver(cfg *gcfg.Config, remotePath string, uploa
 	filtered := make([]uploadStrmTaskMatch, 0, len(allMatches))
 	for _, match := range allMatches {
 		strmReq := strings.TrimSpace(match.Task.DriverName)
-		if strmReq != "" && uploadReq != "" && !strings.EqualFold(strmReq, uploadReq) {
+		if strmReq != "" && uploadReq != "" && !strings.EqualFold(strmReq, uploadReq) && (cfg == nil || !cfg.SameLogical115Account(strmReq, uploadReq)) {
 			continue
 		}
 		filtered = append(filtered, match)

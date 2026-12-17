@@ -169,7 +169,10 @@ export default function FileManagerPage() {
     const firstLocal = data.local_roots?.[0]?.name || ""
     const firstCloud = cloudList?.[0]?.id || ""
     setRoot(current => current || firstLocal)
-    setDriverName(current => current || firstCloud)
+    setDriverName(current => {
+      if (current && cloudList.some(item => item.id === current)) return current
+      return firstCloud
+    })
     if (!firstLocal && !firstCloud) {
       setLoading(false)
     }

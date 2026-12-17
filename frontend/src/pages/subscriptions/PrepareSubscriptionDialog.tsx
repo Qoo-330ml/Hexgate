@@ -66,7 +66,15 @@ export default function PrepareSubscriptionDialog({
     setSeasons(prepareData.seasons.map(s => s.season_number))
     setFollowFuture(prepareData.kind === "tv")
     setUpgradeEnabled(prepareData.smart_policy?.allow_upgrade ?? true)
-    setStorageId(prepareData.default_storage_id || storages[0]?.id || "")
+    const rawDefaultStorage = (prepareData.default_storage_id || "").trim()
+    const matchedStorage = rawDefaultStorage
+      ? storages.find(st =>
+          st.id.toLowerCase() === rawDefaultStorage.toLowerCase() ||
+          st.name.toLowerCase() === rawDefaultStorage.toLowerCase() ||
+          st.aliases?.some(alias => alias.toLowerCase() === rawDefaultStorage.toLowerCase())
+        )
+      : undefined
+    setStorageId(matchedStorage?.id || rawDefaultStorage || storages[0]?.id || "")
     setDeliveryOrder(
       prepareData.default_delivery_order && prepareData.default_delivery_order.length > 0
         ? [...prepareData.default_delivery_order]
