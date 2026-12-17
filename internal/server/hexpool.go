@@ -139,6 +139,10 @@ func putHexPoolConfigHandler(c *gin.Context) {
 	if strings.TrimSpace(req.ApplySecret) == "" {
 		req.ApplySecret = cfg.HexPool.ApplySecret
 	}
+	// Sharing scope is strictly locked to configured 115 STRM task paths and cannot be overridden.
+	req.PublishDriver = ""
+	req.PublishMode = ""
+	req.PublishDirs = nil
 	cfg.HexPool = req
 	if err := gcfg.Save(configPath, cfg); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -146,6 +150,7 @@ func putHexPoolConfigHandler(c *gin.Context) {
 	}
 	config = cfg
 	reloadHexPoolManager()
+	getHexPoolManager().TriggerAsyncSync()
 	c.JSON(http.StatusOK, gin.H{
 		"message": "HexPool 配置已保存",
 		"config":  cfg.HexPool,
@@ -254,6 +259,7 @@ func postHexPoolApplyStatusHandler(c *gin.Context) {
 	config = cfg
 	if cfg.HexPool.Enabled && cfg.HexPool.NodeToken != "" {
 		reloadHexPoolManager()
+		getHexPoolManager().TriggerAsyncSync()
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"node_id":   resp.NodeID,
@@ -325,6 +331,7 @@ func postHexPoolRegisterHandler(c *gin.Context) {
 	}
 	config = cfg
 	reloadHexPoolManager()
+	getHexPoolManager().TriggerAsyncSync()
 	c.JSON(http.StatusOK, gin.H{
 		"node_id": resp.NodeID,
 		"status":  resp.Status,
@@ -344,22 +351,9 @@ func postHexPoolPublishSyncHandler(c *gin.Context) {
 }
 
 func postHexPoolPublishPathsHandler(c *gin.Context) {
-	var req struct {
-		DriverName string   `json:"driver_name"`
-		Paths      []string `json:"paths"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
-		return
-	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Minute)
-	defer cancel()
-	summary, err := getHexPoolManager().PublishPaths(ctx, req.DriverName, req.Paths)
-	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error(), "summary": summary})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"summary": summary})
+	c.JSON(http.StatusForbidden, gin.H{
+		"error": "HexPool 共享范围已锁定为已配置的全部 115 STRM 任务路径，不支持手动添加共享路径",
+	})
 }
 
 func listHexPoolPublishedHandler(c *gin.Context) {
@@ -370,7 +364,7 @@ func listHexPoolPublishedHandler(c *gin.Context) {
 	q := strings.TrimSpace(c.Query("q"))
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "50"))
-	items, total, err := store.HexPool.ListPublished(store.DB, q, false, page, pageSize)
+	items, total, err := store.HexPool.ListPublished(store.DB, q, true, page, pageSize)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -379,62 +373,15 @@ func listHexPoolPublishedHandler(c *gin.Context) {
 }
 
 func toggleHexPoolPublishedHandler(c *gin.Context) {
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
-	if err != nil || id == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
-		return
-	}
-	var req struct {
-		Enabled bool `json:"enabled"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
-		return
-	}
-	item, err := store.HexPool.SetPublishedEnabled(store.DB, uint(id), req.Enabled)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
-		return
-	}
-	if !req.Enabled {
-		hasOther, hErr := store.HexPool.HasEnabledSHA1(store.DB, item.SHA1)
-		if hErr == nil && !hasOther {
-			_, _ = getHexPoolManager().GatewayClient().BatchDelete(c.Request.Context(), []string{item.SHA1})
-		}
-	} else {
-		_, _ = getHexPoolManager().GatewayClient().BatchUpsert(c.Request.Context(), []hexpoolproto.ResourceMetadata{{
-			SHA1:       item.SHA1,
-			FileSize:   item.FileSize,
-			FileName:   item.FileName,
-			MediaType:  item.MediaType,
-			TMDBID:     item.TMDBID,
-			TMDBTitle:  item.TMDBTitle,
-			TMDBYear:   item.TMDBYear,
-			Season:     item.Season,
-			Episode:    item.Episode,
-			Quality:    item.Quality,
-			Source:     item.Source,
-			VideoCodec: item.VideoCodec,
-		}})
-	}
-	c.JSON(http.StatusOK, gin.H{"item": item})
+	c.JSON(http.StatusForbidden, gin.H{
+		"error": "HexPool 共享范围已锁定为已配置的全部 115 STRM 任务路径，不支持手动停用或排除单个文件",
+	})
 }
 
 func deleteHexPoolPublishedHandler(c *gin.Context) {
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
-	if err != nil || id == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
-		return
-	}
-	item, err := store.HexPool.DeletePublished(store.DB, uint(id))
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
-		return
-	}
-	if hasOther, hErr := store.HexPool.HasEnabledSHA1(store.DB, item.SHA1); hErr == nil && !hasOther {
-		_, _ = getHexPoolManager().GatewayClient().BatchDelete(c.Request.Context(), []string{item.SHA1})
-	}
-	c.JSON(http.StatusOK, gin.H{"deleted": true, "sha1": item.SHA1})
+	c.JSON(http.StatusForbidden, gin.H{
+		"error": "HexPool 共享范围已锁定为已配置的全部 115 STRM 任务路径，不支持手动下架单个文件",
+	})
 }
 
 func browseHexPoolResourcesHandler(c *gin.Context) {

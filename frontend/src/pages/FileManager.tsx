@@ -17,7 +17,6 @@ import {
   RefreshCw,
   Search,
   Settings,
-  Share2,
   Sparkles,
   Trash2,
   X,
@@ -33,7 +32,6 @@ import { Table, TableCell, TableHead, TableHeaderCell, TableRow, TableWrap } fro
 import SlidePanel from "@/components/SlidePanel"
 import LocalRootsDrawer from "@/components/LocalRootsDrawer"
 import { getErrorMessage } from "@/lib/config"
-import { useUiModulePrefs } from "@/lib/uiModules"
 import { apiFetch } from "@/lib/utils"
 import { usePolling } from "@/lib/usePolling"
 
@@ -154,7 +152,6 @@ export default function FileManagerPage() {
   const [rapidStatus, setRapidStatus] = useState<RapidTransferStatus | null>(null)
   const [uploadMonitorOpen, setUploadMonitorOpen] = useState(false)
   const [localRootsOpen, setLocalRootsOpen] = useState(false)
-  const [uiModules] = useUiModulePrefs()
 
   const loadRoots = useCallback(async () => {
     const res = await apiFetch("/api/files/roots")
@@ -614,38 +611,6 @@ export default function FileManagerPage() {
   const canPaste = Boolean(clipboard && ((source === "local" && root) || (source === "cloud" && driverName)))
   const runningOperations = operations.filter(item => item.state === "running").length
 
-  const is115Cloud = source === "cloud" && activeCloudStorage?.type === "115"
-  const showHexPoolShare = is115Cloud && uiModules.hexpool
-  const [sharingHexPool, setSharingHexPool] = useState(false)
-
-  const shareToHexPool = async (targets: ManagedFile[]) => {
-    if (!is115Cloud || targets.length === 0) return
-    const label = targets.length === 1 ? targets[0].name : `${targets.length} 个项目`
-    const opID = startOperation("共享到 HexPool", `正在扫描 ${label}...`)
-    setSharingHexPool(true)
-    try {
-      const res = await apiFetch("/api/hexpool/publish/paths", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          driver_name: activeCloudStorage?.name || driverName,
-          paths: targets.map(f => f.path),
-        }),
-      })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.error || "共享到 HexPool 失败")
-      const scanned = data.summary?.scanned ?? 0
-      const upserted = data.summary?.upserted ?? 0
-      finishOperation(opID, "success", `${label}：扫描 ${scanned} 个视频，已上报网关 ${upserted} 条`)
-    } catch (err: unknown) {
-      const msg = getErrorMessage(err, "共享到 HexPool 失败")
-      finishOperation(opID, "error", msg)
-      alert(msg)
-    } finally {
-      setSharingHexPool(false)
-    }
-  }
-
   const allSelected = files.length > 0 && selected.size === files.length
   const toggleSelectAll = () => {
     if (allSelected) setSelected(new Set())
@@ -817,19 +782,6 @@ export default function FileManagerPage() {
                 <Button variant="outline" size="xs" onClick={openOrganizeDialog} className="bg-card hover:bg-[var(--color-surface-hover)]">
                   <Sparkles className="h-3.5 w-3.5" />识别整理
                 </Button>
-                {showHexPoolShare && (
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    disabled={sharingHexPool}
-                    onClick={() => shareToHexPool(selectedFiles)}
-                    className="bg-card hover:bg-[var(--color-surface-hover)]"
-                    title="将选中的 115 视频文件或目录加入 HexPool 共享白名单并上报网关"
-                  >
-                    {sharingHexPool ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Share2 className="h-3.5 w-3.5" />}
-                    共享到 HexPool
-                  </Button>
-                )}
                 <Button variant="destructive" size="xs" onClick={remove}>
                   <Trash2 className="h-3.5 w-3.5" />删除
                 </Button>
@@ -888,18 +840,6 @@ export default function FileManagerPage() {
                         </div>
                       </div>
                     </button>
-                    {showHexPoolShare && (
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        className="shrink-0"
-                        disabled={sharingHexPool}
-                        onClick={() => shareToHexPool([file])}
-                        title={file.is_dir ? "递归扫描该目录下所有视频并共享到 HexPool" : "共享该文件到 HexPool"}
-                      >
-                        <Share2 className="h-4 w-4" />
-                      </Button>
-                    )}
                   </div>
                 ))}
               </div>
@@ -916,7 +856,6 @@ export default function FileManagerPage() {
                         <TableHeaderCell className="text-left">名称</TableHeaderCell>
                         <TableHeaderCell className="text-right">大小</TableHeaderCell>
                         <TableHeaderCell className="text-right">修改时间</TableHeaderCell>
-                        {showHexPoolShare && <TableHeaderCell className="w-24 text-right">协作共享</TableHeaderCell>}
                       </TableRow>
                     </TableHead>
                     <tbody>
@@ -931,19 +870,6 @@ export default function FileManagerPage() {
                           </TableCell>
                           <TableCell className="text-right text-xs text-muted-foreground">{file.is_dir ? "-" : formatSize(file.size)}</TableCell>
                           <TableCell className="text-right text-xs text-muted-foreground">{file.modified_at ? new Date(file.modified_at * 1000).toLocaleString() : "-"}</TableCell>
-                          {showHexPoolShare && (
-                            <TableCell className="text-right">
-                              <Button
-                                variant="ghost"
-                                size="xs"
-                                disabled={sharingHexPool}
-                                onClick={() => shareToHexPool([file])}
-                                title={file.is_dir ? "递归扫描该目录下所有视频并共享到 HexPool" : "共享该文件到 HexPool"}
-                              >
-                                <Share2 className="h-3.5 w-3.5" />
-                              </Button>
-                            </TableCell>
-                          )}
                         </TableRow>
                       ))}
                     </tbody>

@@ -6,18 +6,15 @@ import {
   ChevronRight,
   CloudDownload,
   Folder,
-  FolderOpen,
-  FolderPlus,
   History,
-  Home,
   KeyRound,
   Loader2,
+  Lock,
   RefreshCw,
   Search,
   Settings,
   Share2,
   SlidersHorizontal,
-  Trash2,
   UserPlus,
   Wifi,
   WifiOff,
@@ -29,7 +26,6 @@ import { Input } from "@/components/ui/input"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { Switch } from "@/components/ui/switch"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { useToast } from "@/lib/toast"
 
 type HexPoolTab = "search" | "shares" | "logs" | "config"
@@ -43,9 +39,6 @@ type HexPoolConfig = {
   approval_status: string
   callback_url: string
   callback_secret: string
-  publish_driver: string
-  publish_mode: "organizer" | "dirs" | "manual"
-  publish_dirs: string[]
   auto_sync_interval_min: number
   assist_enabled: boolean
   assist_max_qps: number
@@ -55,6 +48,14 @@ type HexPoolConfig = {
   receive_driver: string
   receive_dir: string
   auto_pipeline: boolean
+}
+
+type ShareScope = {
+  task_index: number
+  task_name: string
+  task_enabled: boolean
+  driver_name: string
+  path: string
 }
 
 type HexPoolStatus = {
@@ -82,6 +83,7 @@ type HexPoolStatus = {
     daily_remaining: number
   }
   auto_sync_interval_min?: number
+  share_scopes?: ShareScope[]
   sync_running?: boolean
   last_sync_at?: string
   last_sync_error?: string
@@ -155,10 +157,7 @@ const defaultConfig: HexPoolConfig = {
   approval_status: "",
   callback_url: "",
   callback_secret: "",
-  publish_driver: "",
-  publish_mode: "dirs",
-  publish_dirs: [],
-  auto_sync_interval_min: 0,
+  auto_sync_interval_min: 360,
   assist_enabled: true,
   assist_max_qps: 0.2,
   assist_max_per_hour: 60,
@@ -223,17 +222,12 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
   const [receivingSha, setReceivingSha] = useState<string | null>(null)
   const searchSeqRef = useRef(0)
 
-  // Shares tab (file list collapsed by default)
+  // Shares tab (file list collapsed by default, scope locked to 115 STRM tasks)
   const [showSharesList, setShowSharesList] = useState(false)
   const [sharesFilter, setSharesFilter] = useState("")
   const [shares, setShares] = useState<PublishedFile[]>([])
   const [sharesLoading, setSharesLoading] = useState(false)
   const [syncing, setSyncing] = useState(false)
-  const [dirPickerOpen, setDirPickerOpen] = useState(false)
-  const [dirPickerPath, setDirPickerPath] = useState("")
-  const [dirPickerItems, setDirPickerItems] = useState<{ id?: string; name: string; path: string; is_dir: boolean; size?: number }[]>([])
-  const [dirPickerLoading, setDirPickerLoading] = useState(false)
-  const [publishingDir, setPublishingDir] = useState(false)
 
   // Logs tab
   const [logs, setLogs] = useState<TransferLog[]>([])
@@ -241,7 +235,7 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
   const [logsLoading, setLogsLoading] = useState(false)
 
   const isJoined = Boolean(status?.ws_connected || status?.approval_status === "approved" || (cfg.node_id && cfg.node_token))
-  const publishDirs = Array.isArray(cfg.publish_dirs) ? cfg.publish_dirs : []
+  const shareScopes = Array.isArray(status?.share_scopes) ? status.share_scopes : []
 
   const loadStatus = useCallback(async (syncConfig = true) => {
     try {
@@ -253,7 +247,9 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
         const merged: HexPoolConfig = {
           ...defaultConfig,
           ...(data.config || {}),
-          publish_dirs: Array.isArray(data.config?.publish_dirs) ? data.config.publish_dirs : [],
+          auto_sync_interval_min: Number(data.config?.auto_sync_interval_min) > 0
+            ? Number(data.config.auto_sync_interval_min)
+            : Number(data.status?.auto_sync_interval_min) || 360,
         }
         setCfg(merged)
       }
@@ -461,93 +457,6 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
     }
   }
 
-  const resolve115DriverID = useCallback(
-    (nameOrId: string) => {
-      const target = (nameOrId || "").trim()
-      if (!target) return accounts115[0]?.id || ""
-      const matched = accounts115.find(a => a.id === target || a.name === target)
-      return matched ? matched.id : ""
-    },
-    [accounts115]
-  )
-
-  const loadDirPicker = useCallback(
-    async (targetPath: string, refresh = false) => {
-      const driverID = resolve115DriverID(cfg.publish_driver)
-      if (!driverID) {
-        showToast("未找到可用 115 账号", "请先在存储管理中接入 115", "error")
-        return
-      }
-      setDirPickerLoading(true)
-      try {
-        const params = new URLSearchParams({ driver_name: driverID })
-        if (targetPath) params.set("path", targetPath)
-        if (refresh) params.set("refresh", "1")
-        const res = await apiFetch(`/api/files/cloud/list?${params.toString()}`)
-        const data = await res.json()
-        if (!res.ok) throw new Error(data.error || "读取目录失败")
-        setDirPickerItems(Array.isArray(data.files) ? data.files : [])
-        setDirPickerPath(targetPath)
-      } catch (e) {
-        showToast("读取 115 目录失败", String(e), "error")
-      } finally {
-        setDirPickerLoading(false)
-      }
-    },
-    [cfg.publish_driver, resolve115DriverID, showToast]
-  )
-
-  const openDirPicker = () => {
-    setDirPickerOpen(true)
-    void loadDirPicker("")
-  }
-
-  const addPublishDir = (dirPath: string) => {
-    const clean = dirPath.trim()
-    if (!clean) return
-    const next = Array.from(new Set([...publishDirs, clean]))
-    setCfg(prev => ({ ...prev, publish_mode: "dirs", publish_dirs: next }))
-    showToast("已添加共享目录", clean, "success")
-  }
-
-  const removePublishDir = (dirPath: string) => {
-    const next = publishDirs.filter(d => d !== dirPath)
-    setCfg(prev => ({ ...prev, publish_dirs: next }))
-  }
-
-  const handlePublishCurrentPickerDir = async (targetPath: string) => {
-    const clean = targetPath.trim()
-    if (!clean) {
-      showToast("请选择具体子目录", "避免直接扫描整个网盘根目录", "error")
-      return
-    }
-    setPublishingDir(true)
-    try {
-      const res = await apiFetch("/api/hexpool/publish/paths", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          driver_name: cfg.publish_driver || accounts115[0]?.name || "",
-          paths: [clean],
-        }),
-      })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.error || "共享失败")
-      showToast(
-        "目录已共享",
-        `扫描 ${data.summary?.scanned ?? 0} 个视频，上报 ${data.summary?.upserted ?? 0} 条`,
-        "success"
-      )
-      setDirPickerOpen(false)
-      await loadStatus(false)
-      if (showSharesList) await loadShares()
-    } catch (e) {
-      showToast("目录共享失败", String(e), "error")
-    } finally {
-      setPublishingDir(false)
-    }
-  }
-
   const handleSyncPublish = async () => {
     setSyncing(true)
     try {
@@ -557,7 +466,7 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
         body: JSON.stringify(cfg),
       })
       const saveData = await saveRes.json()
-      if (!saveRes.ok) throw new Error(saveData.error || "保存共享设置失败")
+      if (!saveRes.ok) throw new Error(saveData.error || "保存同步设置失败")
 
       const res = await apiFetch("/api/hexpool/publish/sync", { method: "POST" })
       const data = await res.json()
@@ -574,31 +483,6 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
       showToast("同步失败", String(e), "error")
     } finally {
       setSyncing(false)
-    }
-  }
-
-  const handleToggleShare = async (item: PublishedFile, enabled: boolean) => {
-    try {
-      const res = await apiFetch(`/api/hexpool/published/${item.id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled }),
-      })
-      if (!res.ok) throw new Error("更新失败")
-      await Promise.all([loadShares(), loadStatus(false)])
-    } catch (e) {
-      showToast("操作失败", String(e), "error")
-    }
-  }
-
-  const handleDeleteShare = async (item: PublishedFile) => {
-    try {
-      const res = await apiFetch(`/api/hexpool/published/${item.id}`, { method: "DELETE" })
-      if (!res.ok) throw new Error("下架失败")
-      showToast("已下架共享", item.file_name, "success")
-      await Promise.all([loadShares(), loadStatus(false)])
-    } catch (e) {
-      showToast("下架失败", String(e), "error")
     }
   }
 
@@ -641,7 +525,7 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
         ? "未连接"
         : "未启用"
 
-  const showAccountPicker = accounts115.length > 1 || Boolean(cfg.receive_driver) || Boolean(cfg.publish_driver)
+  const showAccountPicker = accounts115.length > 1 || Boolean(cfg.receive_driver)
 
   return (
     <div className="space-y-4">
@@ -885,7 +769,7 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
         </Card>
       )}
 
-      {/* Tab 2: My Shares */}
+      {/* Tab 2: My Shares (Locked to configured 115 STRM task paths) */}
       {activeTab === "shares" && (
         <Card>
           <CardHeader className="pb-3">
@@ -893,105 +777,78 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
               <div>
                 <CardTitle className="text-sm">共享范围与同步</CardTitle>
                 <CardDescription className="text-xs">
-                  仅授权共享的文件参与算签协作，PickCode 始终留在本地。
+                  共享范围自动锁定为已配置的全部 115 STRM 任务路径（含已暂停任务），不可手动选择或排除；PickCode 始终留在本地。
                 </CardDescription>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {cfg.publish_mode === "dirs" && (
-                  <Button size="sm" variant="outline" onClick={openDirPicker}>
-                    <FolderOpen className="mr-1.5 h-3.5 w-3.5" />
-                    选择目录
-                  </Button>
-                )}
                 <Button size="sm" onClick={handleSyncPublish} disabled={syncing}>
                   <RefreshCw className={cn("mr-1.5 h-3.5 w-3.5", syncing && "animate-spin")} />
-                  {syncing ? "同步中..." : "保存并同步"}
+                  {syncing ? "同步中..." : "保存并立即同步"}
                 </Button>
               </div>
             </div>
           </CardHeader>
           <CardContent className="space-y-4 text-xs">
-            <div className={cn("grid gap-3", showAccountPicker ? "md:grid-cols-3" : "md:grid-cols-2")}>
+            <div className="grid gap-3 md:grid-cols-2">
               <div className="space-y-1">
-                <label className="text-muted-foreground">共享方式</label>
-                <select
-                  value={cfg.publish_mode}
-                  onChange={e => setCfg(prev => ({ ...prev, publish_mode: e.target.value as HexPoolConfig["publish_mode"] }))}
-                  className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
-                >
-                  <option value="dirs">按指定 115 目录</option>
-                  <option value="organizer">已整理影片自动上报</option>
-                  <option value="manual">仅手动选择（在文件管理中共享）</option>
-                </select>
+                <label className="text-muted-foreground">共享范围策略</label>
+                <div className="flex h-9 items-center gap-2 rounded-md border border-border bg-muted/30 px-2.5 text-xs text-foreground">
+                  <Lock className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  <span className="truncate">自动锁定全部 115 STRM 任务路径（只读）</span>
+                </div>
               </div>
               <div className="space-y-1">
                 <label className="text-muted-foreground">定时自动对账</label>
                 <select
-                  value={cfg.auto_sync_interval_min || 0}
+                  value={cfg.auto_sync_interval_min || 360}
                   onChange={e => setCfg(prev => ({ ...prev, auto_sync_interval_min: Number(e.target.value) }))}
                   className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
                 >
-                  <option value={0}>关闭（仅手动同步）</option>
                   <option value={60}>每 1 小时</option>
-                  <option value={360}>每 6 小时（推荐）</option>
+                  <option value={360}>每 6 小时（默认）</option>
                   <option value={720}>每 12 小时</option>
                   <option value={1440}>每 24 小时</option>
                 </select>
               </div>
-              {showAccountPicker && (
-                <div className="space-y-1">
-                  <label className="text-muted-foreground">共享 115 账号</label>
-                  <select
-                    value={cfg.publish_driver}
-                    onChange={e => setCfg(prev => ({ ...prev, publish_driver: e.target.value }))}
-                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
-                  >
-                    <option value="">默认主 115 账号</option>
-                    {accounts115.map(a => (
-                      <option key={a.id} value={a.name}>{a.name} ({a.role})</option>
-                    ))}
-                  </select>
+            </div>
+
+            <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">
+                  当前生效的 115 STRM 共享路径（{shareScopes.length}）
+                </span>
+                <Badge variant="outline" className="gap-1 text-[11px]">
+                  <Lock className="h-3 w-3" />
+                  跟随 STRM 任务 · 不可自选
+                </Badge>
+              </div>
+              {shareScopes.length === 0 ? (
+                <p className="text-muted-foreground">
+                  暂未检测到已配置路径的 115 STRM 任务。前往 STRM 任务配置 115 目录后，将自动纳入 HexPool 共享范围。
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {shareScopes.map(scope => (
+                    <div
+                      key={`${scope.task_index}:${scope.driver_name}:${scope.path}`}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background px-2.5 py-2"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                        <span className="min-w-0 break-all font-mono text-xs text-foreground">{scope.path}</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant="outline">{scope.task_name}</Badge>
+                        <Badge variant="default">{scope.driver_name || "默认主 115 账号"}</Badge>
+                        {!scope.task_enabled && (
+                          <Badge variant="outline">STRM 已暂停（仍共享）</Badge>
+                        )}
+                      </div>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
-
-            {cfg.publish_mode === "dirs" && (
-              <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-muted-foreground">已选 115 共享目录</span>
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-1 text-primary hover:underline"
-                    onClick={openDirPicker}
-                  >
-                    <FolderPlus className="h-3.5 w-3.5" /> 添加目录
-                  </button>
-                </div>
-                {publishDirs.length === 0 ? (
-                  <p className="text-muted-foreground">暂未选择目录，点击「添加目录」勾选需要共享的影视文件夹。</p>
-                ) : (
-                  <div className="flex flex-wrap gap-1.5">
-                    {publishDirs.map(dir => (
-                      <span
-                        key={dir}
-                        className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs"
-                      >
-                        <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-                        <span className="min-w-0 break-all">{dir}</span>
-                        <button
-                          type="button"
-                          className="shrink-0 text-muted-foreground hover:text-destructive"
-                          onClick={() => removePublishDir(dir)}
-                          title="移除目录"
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
 
             {status?.last_sync_at && (
               <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
@@ -1003,7 +860,7 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
               </div>
             )}
 
-            {/* Collapsible Published File Management */}
+            {/* Collapsible Read-Only Published File List */}
             <div className="border-t border-border pt-3">
               <button
                 type="button"
@@ -1012,11 +869,10 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
               >
                 <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
                   {showSharesList ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
-                  <span className="truncate">管理已共享文件（{status?.published_count ?? shares.length}）</span>
+                  <span className="truncate">查看已共享文件（{status?.published_count ?? shares.length}）</span>
                 </span>
                 <span className="shrink-0 text-[11px] font-normal">
-                  <span className="sm:hidden">{showSharesList ? "收起" : "展开"}</span>
-                  <span className="hidden sm:inline">{showSharesList ? "收起" : "展开查看或单独下架"}</span>
+                  {showSharesList ? "收起" : "展开查看（只读）"}
                 </span>
               </button>
 
@@ -1034,7 +890,7 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
                       筛选
                     </Button>
                   </div>
-                  {/* 移动端已共享文件卡片 */}
+                  {/* 移动端已共享文件卡片（只读） */}
                   <div className="divide-y divide-border overflow-hidden rounded-lg border border-border md:hidden">
                     {sharesLoading ? (
                       <div className="px-3 py-6 text-center text-muted-foreground">加载中...</div>
@@ -1042,40 +898,34 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
                       <div className="px-3 py-6 text-center text-muted-foreground">暂无共享文件</div>
                     ) : (
                       shares.map(item => (
-                        <div key={item.id} className="space-y-2 p-3 text-xs">
+                        <div key={item.id} className="space-y-1.5 p-3 text-xs">
                           <div className="break-all font-medium text-foreground">{item.file_name}</div>
                           <div className="break-all font-mono text-[11px] text-muted-foreground">
                             {item.file_path || item.sha1}
                           </div>
-                          <div className="flex items-center justify-between gap-2 pt-0.5">
-                            <span className="font-mono text-muted-foreground">{formatBytes(item.file_size)}</span>
-                            <div className="flex items-center gap-2">
-                              <Switch checked={item.enabled} onCheckedChange={v => handleToggleShare(item, v)} />
-                              <Button variant="ghost" size="icon-sm" onClick={() => handleDeleteShare(item)} title="移除共享">
-                                <Trash2 className="h-3.5 w-3.5 text-destructive" />
-                              </Button>
-                            </div>
+                          <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-muted-foreground">
+                            <span>{item.driver_name || "默认主 115 账号"}</span>
+                            <span className="font-mono">{formatBytes(item.file_size)}</span>
                           </div>
                         </div>
                       ))
                     )}
                   </div>
-                  {/* 桌面端已共享文件表格 */}
+                  {/* 桌面端已共享文件表格（只读） */}
                   <div className="hidden overflow-x-auto rounded-md border border-border md:block">
                     <table className="w-full text-left text-xs">
                       <thead className="border-b border-border bg-muted/40 text-muted-foreground">
                         <tr>
                           <th className="px-3 py-2">文件</th>
-                          <th className="px-3 py-2">大小</th>
-                          <th className="px-3 py-2">启用</th>
-                          <th className="px-3 py-2 text-right">操作</th>
+                          <th className="px-3 py-2">115 账号</th>
+                          <th className="px-3 py-2 text-right">大小</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border">
                         {sharesLoading ? (
-                          <tr><td colSpan={4} className="px-3 py-6 text-center text-muted-foreground">加载中...</td></tr>
+                          <tr><td colSpan={3} className="px-3 py-6 text-center text-muted-foreground">加载中...</td></tr>
                         ) : shares.length === 0 ? (
-                          <tr><td colSpan={4} className="px-3 py-6 text-center text-muted-foreground">暂无共享文件</td></tr>
+                          <tr><td colSpan={3} className="px-3 py-6 text-center text-muted-foreground">暂无共享文件</td></tr>
                         ) : (
                           shares.map(item => (
                             <tr key={item.id} className="hover:bg-muted/20">
@@ -1083,15 +933,10 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
                                 <div className="font-medium">{item.file_name}</div>
                                 <div className="break-all font-mono text-[11px] text-muted-foreground">{item.file_path || item.sha1}</div>
                               </td>
-                              <td className="px-3 py-2 font-mono whitespace-nowrap">{formatBytes(item.file_size)}</td>
-                              <td className="px-3 py-2">
-                                <Switch checked={item.enabled} onCheckedChange={v => handleToggleShare(item, v)} />
+                              <td className="px-3 py-2 whitespace-nowrap text-muted-foreground">
+                                {item.driver_name || "默认主 115 账号"}
                               </td>
-                              <td className="px-3 py-2 text-right">
-                                <Button variant="ghost" size="sm" onClick={() => handleDeleteShare(item)} title="移除共享">
-                                  <Trash2 className="h-3.5 w-3.5 text-destructive" />
-                                </Button>
-                              </td>
+                              <td className="px-3 py-2 text-right font-mono whitespace-nowrap">{formatBytes(item.file_size)}</td>
                             </tr>
                           ))
                         )}
@@ -1448,121 +1293,6 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
           </CardContent>
         </Card>
       )}
-
-      {/* 115 Directory Picker Dialog */}
-      <Dialog open={dirPickerOpen} onOpenChange={setDirPickerOpen}>
-        <DialogContent className="max-w-xl">
-          <DialogHeader>
-            <DialogTitle>选择 115 共享目录</DialogTitle>
-            <DialogDescription>
-              点击进入子文件夹，将目录加入同步列表或立即共享。
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-3 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-2.5 py-1.5">
-              <div className="flex flex-wrap items-center gap-1 font-mono">
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-accent"
-                  onClick={() => loadDirPicker("")}
-                >
-                  <Home className="h-3.5 w-3.5" /> 根目录
-                </button>
-                {dirPickerPath
-                  .split("/")
-                  .filter(Boolean)
-                  .map((seg, idx, arr) => {
-                    const segPath = arr.slice(0, idx + 1).join("/")
-                    return (
-                      <button
-                        key={segPath}
-                        type="button"
-                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-accent"
-                        onClick={() => loadDirPicker(segPath)}
-                      >
-                        <ChevronRight className="h-3 w-3 text-muted-foreground" />
-                        {seg}
-                      </button>
-                    )
-                  })}
-              </div>
-              <Button
-                size="xs"
-                variant="ghost"
-                onClick={() => loadDirPicker(dirPickerPath, true)}
-                disabled={dirPickerLoading}
-              >
-                <RefreshCw className={cn("h-3.5 w-3.5", dirPickerLoading && "animate-spin")} />
-              </Button>
-            </div>
-
-            <div className="max-h-72 overflow-y-auto rounded-md border border-border divide-y divide-border">
-              {dirPickerLoading ? (
-                <div className="flex items-center justify-center py-8 text-muted-foreground">
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" /> 读取中...
-                </div>
-              ) : dirPickerItems.filter(it => it.is_dir).length === 0 ? (
-                <div className="py-8 text-center text-muted-foreground">
-                  当前目录下没有子文件夹
-                </div>
-              ) : (
-                dirPickerItems
-                  .filter(it => it.is_dir)
-                  .map(dir => (
-                    <div
-                      key={dir.id || dir.path}
-                      className="flex flex-col gap-2 px-3 py-2.5 hover:bg-muted/30 sm:flex-row sm:items-center sm:justify-between"
-                    >
-                      <button
-                        type="button"
-                        className="flex min-w-0 flex-1 items-center gap-2 text-left hover:text-primary"
-                        onClick={() => loadDirPicker(dir.path)}
-                      >
-                        <Folder className="h-4 w-4 shrink-0 text-amber-500" />
-                        <span className="truncate font-medium">{dir.name}</span>
-                      </button>
-                      <div className="flex shrink-0 items-center justify-end gap-1.5">
-                        <Button size="xs" variant="outline" onClick={() => addPublishDir(dir.path)}>
-                          加入列表
-                        </Button>
-                        <Button
-                          size="xs"
-                          disabled={publishingDir}
-                          onClick={() => handlePublishCurrentPickerDir(dir.path)}
-                        >
-                          立即共享
-                        </Button>
-                      </div>
-                    </div>
-                  ))
-              )}
-            </div>
-          </div>
-          <DialogFooter className="flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-            <div className="min-w-0 break-all text-xs text-muted-foreground">
-              当前：<span className="font-mono text-foreground">{dirPickerPath || "/"}</span>
-            </div>
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              {dirPickerPath && (
-                <>
-                  <Button size="sm" variant="outline" onClick={() => addPublishDir(dirPickerPath)}>
-                    加入当前目录
-                  </Button>
-                  <Button
-                    size="sm"
-                    disabled={publishingDir}
-                    onClick={() => handlePublishCurrentPickerDir(dirPickerPath)}
-                  >
-                    {publishingDir ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Share2 className="mr-1.5 h-3.5 w-3.5" />}
-                    立即共享
-                  </Button>
-                </>
-              )}
-              <Button size="sm" variant="ghost" onClick={() => setDirPickerOpen(false)}>关闭</Button>
-            </div>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   )
 }

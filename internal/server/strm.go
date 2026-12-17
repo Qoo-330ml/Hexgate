@@ -430,6 +430,9 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 	shouldNotifyEmby := !stats.Incremental || stats.Created > 0 || stats.Overwritten > 0 || stats.RemovedStrm > 0 || stats.MetadataDownloaded > 0
 	if shouldNotifyEmby {
 		notifyEmbyStrmGenerated(cfg, outputDir)
+		if resolved.StorageType == "" || strings.EqualFold(resolved.StorageType, "115") {
+			getHexPoolManager().TriggerAsyncSync()
+		}
 	}
 	emitStrmCompletionLog("success", taskIndex, task, outputDir, resolved.Name, resolved.StorageType, stats, nil)
 	return nil

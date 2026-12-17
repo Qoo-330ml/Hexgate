@@ -52,10 +52,10 @@ type HexPoolConfig struct {
 	ApprovalStatus       string   `yaml:"approval_status,omitempty" json:"approval_status,omitempty"` // "" | "pending" | "approved" | "rejected"
 	CallbackURL          string   `yaml:"callback_url,omitempty" json:"callback_url,omitempty"`
 	CallbackSecret       string   `yaml:"callback_secret,omitempty" json:"callback_secret,omitempty"`
-	PublishDriver        string   `yaml:"publish_driver,omitempty" json:"publish_driver,omitempty"`
-	PublishMode          string   `yaml:"publish_mode,omitempty" json:"publish_mode,omitempty"` // "organizer" | "dirs" | "manual"
-	PublishDirs          []string `yaml:"publish_dirs,omitempty" json:"publish_dirs,omitempty"`
-	AutoSyncIntervalMin  int      `yaml:"auto_sync_interval_min,omitempty" json:"auto_sync_interval_min,omitempty"` // 0 = disabled; >=15 minutes periodic reconcile
+	PublishDriver        string   `yaml:"publish_driver,omitempty" json:"publish_driver,omitempty"`                 // deprecated: sharing scope is locked to configured 115 STRM task paths
+	PublishMode          string   `yaml:"publish_mode,omitempty" json:"publish_mode,omitempty"`                     // deprecated: always "strm"
+	PublishDirs          []string `yaml:"publish_dirs,omitempty" json:"publish_dirs,omitempty"`                     // deprecated: derived from Strm.Tasks
+	AutoSyncIntervalMin  int      `yaml:"auto_sync_interval_min,omitempty" json:"auto_sync_interval_min,omitempty"` // default 360 minutes; clamped [15, 10080]
 	AssistEnabled        bool     `yaml:"assist_enabled" json:"assist_enabled"`
 	AssistMaxQPS         float64  `yaml:"assist_max_qps,omitempty" json:"assist_max_qps,omitempty"`
 	AssistMaxPerHour     int      `yaml:"assist_max_per_hour,omitempty" json:"assist_max_per_hour,omitempty"`
@@ -66,20 +66,17 @@ type HexPoolConfig struct {
 	AutoPipeline         bool     `yaml:"auto_pipeline" json:"auto_pipeline"`
 }
 
+// EffectivePublishMode returns the locked HexPool publishing mode ("strm").
+// Sharing scope is automatically derived from all configured 115 STRM task paths.
 func (c HexPoolConfig) EffectivePublishMode() string {
-	switch strings.ToLower(strings.TrimSpace(c.PublishMode)) {
-	case "organizer", "dirs", "manual":
-		return strings.ToLower(strings.TrimSpace(c.PublishMode))
-	default:
-		return "organizer"
-	}
+	return "strm"
 }
 
 // EffectiveAutoSyncIntervalMin returns the periodic publish reconcile interval in minutes.
-// 0 disables periodic background sync; positive values are clamped to [15, 10080].
+// Non-positive values default to 360 minutes (6 hours); positive values are clamped to [15, 10080].
 func (c HexPoolConfig) EffectiveAutoSyncIntervalMin() int {
 	if c.AutoSyncIntervalMin <= 0 {
-		return 0
+		return 360
 	}
 	if c.AutoSyncIntervalMin < 15 {
 		return 15

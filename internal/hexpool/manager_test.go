@@ -215,33 +215,30 @@ func TestHexPoolEndToEndStatus7ChallengeAndSecurityInvariants(t *testing.T) {
 		t.Fatalf("register target: %v", err)
 	}
 
-	// 3. Configure Source Manager A with an OrganizerRecord.
+	// 3. Configure Source Manager A with a 115 STRM task covering /电影.
 	srcStore := openTestHexgateStore(t)
-	srcStore.DB.Create(&database.OrganizerRecord{
-		TaskIndex:    0,
-		MediaType:    "movie",
-		OriginalName: "Interstellar.2014.2160p.mkv",
-		TargetName:   "Interstellar.2014.2160p.mkv",
-		TargetPath:   "/电影/Interstellar.2014.2160p.mkv",
-		PickCode:     "pc_secret_12345",
-		SHA1:         fullSHA1,
-		FileSize:     int64(len(payload)),
-		TMDBID:       157336,
-		TMDBTitle:    "星际穿越",
-		TMDBYear:     2014,
-	})
-
 	srcDriver := newFakeRapidDriver(cdnSrv.URL)
+	srcDriver.dirs["/电影"] = &vfs.File{ID: "cid_movies", Name: "电影", IsDirFlag: 1}
+	srcDriver.children["cid_movies"] = []vfs.File{
+		{
+			ID:       "f_interstellar",
+			Name:     "Interstellar.2014.2160p.mkv",
+			Size:     int64(len(payload)),
+			PickCode: "pc_secret_12345",
+			Sha1:     fullSHA1,
+		},
+	}
 	srcCfg := &gcfg.Config{
-		Organizer: gcfg.OrganizerConfig{
-			Tasks: []gcfg.OrganizerTask{{Name: "movie-org", DriverName: "115主盘"}},
+		Strm: gcfg.StrmConfig{
+			Tasks: []gcfg.StrmTask{
+				{Name: "movie-strm", Enabled: true, Path: "/电影", DriverName: "115主盘"},
+			},
 		},
 		HexPool: gcfg.HexPoolConfig{
 			Enabled:              true,
 			PoolURL:              gwSrvURL,
 			NodeID:               srcReg.NodeID,
 			NodeToken:            srcReg.NodeToken,
-			PublishMode:          "organizer",
 			AssistEnabled:        true,
 			AssistMaxQPS:         10,
 			AssistMaxPerHour:     10,
