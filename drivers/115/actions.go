@@ -630,13 +630,16 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 			return nil, map115Error("prepare save dir", err)
 		}
 		requestedIDs := paramStringSlice(params, "file_ids")
+		requestedNames := paramStringSlice(params, "file_names")
 		var (
 			snap    *sdkdriver.ShareSnapResp
 			fileIDs []string
 		)
 		if len(requestedIDs) > 0 {
 			fileIDs = requestedIDs
-			snap, _ = getRootShareSnap(i.driver, shareCode, receiveCode)
+			if len(requestedNames) == 0 {
+				snap, _ = getRootShareSnap(i.driver, shareCode, receiveCode)
+			}
 		} else {
 			snap, fileIDs, err = getRootShareSnapWithRetry(ctx, i.driver, shareCode, receiveCode)
 			if err != nil {
@@ -664,7 +667,7 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 				receivedIDs = []string{receiveResp.Data.FileID}
 			}
 		}
-		topLevel := extractShareTopLevelNames(snap)
+		topLevel := resolveShareTransferTopLevel(ctx, i.driver, shareCode, receiveCode, snap, requestedIDs, requestedNames)
 		return &vfsplugin.ActionResponse{
 			OK:      true,
 			Message: "分享转存完成",
@@ -1291,6 +1294,100 @@ func extractShareTopLevelNames(snap *sdkdriver.ShareSnapResp) []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+func cleanDistinctNames(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, item := range raw {
+		name := strings.TrimSpace(item)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func extractShareNamesByIDsFromSnap(snap *sdkdriver.ShareSnapResp, requestedIDs []string) ([]string, bool) {
+	if snap == nil || len(requestedIDs) == 0 {
+		return nil, false
+	}
+	want := make(map[string]bool, len(requestedIDs))
+	for _, id := range requestedIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			want[id] = true
+		}
+	}
+	if len(want) == 0 {
+		return nil, false
+	}
+	matchedIDs := make(map[string]bool, len(want))
+	names := make([]string, 0, len(want))
+	for _, item := range snap.Data.List {
+		name := strings.TrimSpace(item.FileName)
+		if name == "" {
+			continue
+		}
+		candidates := []string{
+			strings.TrimSpace(item.FileID),
+			strings.TrimSpace(item.FileIDAlt),
+			strings.TrimSpace(string(item.ID)),
+			strings.TrimSpace(string(item.CategoryID)),
+		}
+		for _, cid := range candidates {
+			if cid != "" && want[cid] {
+				matchedIDs[cid] = true
+				names = append(names, name)
+				break
+			}
+		}
+	}
+	return cleanDistinctNames(names), len(matchedIDs) == len(want)
+}
+
+// resolveShareTransferTopLevel computes the exact top-level file/folder names that will land
+// directly inside save_path after ShareReceive. When selective child file_ids are transferred,
+// 115 places those selected items directly in save_path rather than wrapping them in the share root folder.
+func resolveShareTransferTopLevel(ctx context.Context, drv *p115.Driver115, shareCode, receiveCode string, rootSnap *sdkdriver.ShareSnapResp, requestedIDs, requestedNames []string) []string {
+	if len(requestedIDs) == 0 {
+		return extractShareTopLevelNames(rootSnap)
+	}
+	if cleaned := cleanDistinctNames(requestedNames); len(cleaned) > 0 {
+		return cleaned
+	}
+	rootMatched, allInRoot := extractShareNamesByIDsFromSnap(rootSnap, requestedIDs)
+	if allInRoot && len(rootMatched) > 0 {
+		return rootMatched
+	}
+	if drv != nil {
+		if entries, _, err := list115ShareFilesRecursive(ctx, drv, shareCode, receiveCode, 4); err == nil && len(entries) > 0 {
+			want := make(map[string]bool, len(requestedIDs))
+			for _, id := range requestedIDs {
+				if id = strings.TrimSpace(id); id != "" {
+					want[id] = true
+				}
+			}
+			var found []string
+			for _, entry := range entries {
+				if want[strings.TrimSpace(entry.ID)] {
+					found = append(found, entry.Name)
+				}
+			}
+			if cleaned := cleanDistinctNames(found); len(cleaned) > 0 {
+				return cleaned
+			}
+		}
+	}
+	if len(rootMatched) > 0 {
+		return rootMatched
+	}
+	return extractShareTopLevelNames(rootSnap)
 }
 
 type shareListEntry struct {

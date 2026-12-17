@@ -141,10 +141,22 @@ type Uploader struct {
 	logger     *zap.SugaredLogger
 	store      *database.Store
 
-	mu         sync.Mutex
-	manifestMu sync.Mutex
-	running    map[int]context.CancelFunc
-	progress   map[int]*TaskProgress
+	mu                  sync.Mutex
+	manifestMu          sync.Mutex
+	running             map[int]context.CancelFunc
+	progress            map[int]*TaskProgress
+	strmRunner          func(ctx context.Context, taskIndex int, remotePaths []string) error
+	onUploadDirComplete func(ctx context.Context, driverName, remoteDir string)
+}
+
+func (u *Uploader) SetPostUploadHooks(
+	strmRunner func(ctx context.Context, taskIndex int, remotePaths []string) error,
+	onUploadDirComplete func(ctx context.Context, driverName, remoteDir string),
+) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.strmRunner = strmRunner
+	u.onUploadDirComplete = onUploadDirComplete
 }
 
 type remotePathIndex struct {
@@ -1784,12 +1796,26 @@ func (u *Uploader) generateStrmIfNeeded(ctx context.Context, drv UploadDriver, t
 	remotePath := uploadRemoteFilePath(task.RemotePath, relPath)
 	storageName, storageType := driverStorageMeta(drv)
 	matches := matchingUploadStrmTasksForDriver(cfg, remotePath, task, storageName, storageType)
+	u.mu.Lock()
+	strmRunner := u.strmRunner
+	onUploadDir := u.onUploadDirComplete
+	u.mu.Unlock()
+
 	if len(matches) == 0 {
+		if onUploadDir != nil {
+			go onUploadDir(context.Background(), firstNonEmptyUpload(storageName, task.DriverName), task.RemotePath)
+		}
 		u.logger.Warnf("[%s] 上传后的远程路径未匹配任何启用的 STRM 任务，跳过生成: %s", task.Name, remotePath)
 		return
 	}
 
 	for _, match := range matches {
+		if strmRunner != nil {
+			if err := strmRunner(ctx, match.Index, []string{remotePath}); err != nil {
+				u.logger.Warnf("[%s] 排队生成 STRM 失败，任务 #%d (%s): %v", task.Name, match.Index, match.Task.Name, err)
+			}
+			continue
+		}
 		resolvedName, resolvedType := resolveUploadStrmTargetStorage(cfg, match.Task, storageName, storageType)
 		taskPickCode := pickCode
 		if !isCustomVFSStorage(resolvedType) && strmTaskUsesPickCode(match.Task) && taskPickCode == "" {
@@ -1905,6 +1931,12 @@ func (u *Uploader) shouldDeferNormalUploadPickCode(task gcfg.UploadTask, pending
 }
 
 func (u *Uploader) runMatchedStrmTask(ctx context.Context, drv uploadStrmGenerateDriver, cfg *gcfg.Config, task gcfg.StrmTask, uploadTaskName string, taskIndex int, storageName, storageType string) error {
+	u.mu.Lock()
+	strmRunner := u.strmRunner
+	u.mu.Unlock()
+	if strmRunner != nil {
+		return strmRunner(ctx, taskIndex, nil)
+	}
 	outputDir := task.OutputDir
 	if outputDir == "" {
 		outputDir = cfg.Strm.OutputDir
@@ -2101,6 +2133,12 @@ func resolveUploadStrmTargetStorage(cfg *gcfg.Config, strmTask gcfg.StrmTask, fa
 }
 
 func matchingUploadStrmTasksForDriver(cfg *gcfg.Config, remotePath string, uploadTask gcfg.UploadTask, storageName, storageType string) []uploadStrmTaskMatch {
+	if cfg != nil && uploadTask.StrmTaskIndex > 0 && uploadTask.StrmTaskIndex < len(cfg.Strm.Tasks) {
+		explicit := cfg.Strm.Tasks[uploadTask.StrmTaskIndex]
+		if explicit.Enabled {
+			return []uploadStrmTaskMatch{{Index: uploadTask.StrmTaskIndex, Task: explicit}}
+		}
+	}
 	allMatches := matchingUploadStrmTasks(cfg, remotePath)
 	if len(allMatches) == 0 {
 		return nil
@@ -2130,6 +2168,15 @@ func isRemotePathWithin(path, root string) bool {
 	path = normalizeRemotePath(path)
 	root = normalizeRemotePath(root)
 	return root != "" && (path == root || strings.HasPrefix(path, root+"/"))
+}
+
+func firstNonEmptyUpload(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func formatCooldown(d time.Duration) string {

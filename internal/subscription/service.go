@@ -734,11 +734,17 @@ func (s *Service) SetSubscriptionPaused(id uint, paused bool) (*SubscriptionDeta
 }
 
 func (s *Service) DeleteSubscription(id uint) error {
+	if cleanup, ok := s.delivery.(SubscriptionCleanupBackend); ok && cleanup != nil {
+		cleanup.CancelSubscriptionInflight(context.Background(), id)
+	}
 	if s.store.EpisodeClaims != nil {
 		_ = s.store.EpisodeClaims.ReleaseBySubscription(s.store.DB, id)
 	}
 	if s.store.ScheduleObligations != nil {
 		_ = s.store.ScheduleObligations.DeleteBySubscription(s.store.DB, id)
+	}
+	if s.store.EpisodePlans != nil {
+		_ = s.store.EpisodePlans.DeleteBySubscription(s.store.DB, id)
 	}
 	return s.store.Subscriptions.DeleteSubscription(s.store.DB, id)
 }

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -73,9 +74,109 @@ func triggerHexPoolAutoPipeline(driverName, remoteDir, fileName string, item hex
 	if err != nil || cfg == nil {
 		return
 	}
-	idx, task, err := findOrganizerTaskBySourcePath(cfg, remoteDir)
-	if err != nil || !task.Enabled {
-		return
+	enqueueHexPoolPipelineJob(cfg, driverName, remoteDir, fileName, item)
+}
+
+func enqueueHexPoolPipelineJob(cfg *gcfg.Config, driverName, remoteDir, fileName string, item hexpool.ReceiveItemRequest) (uint, bool) {
+	if cfg == nil {
+		return 0, false
+	}
+	idx := -1
+	var task gcfg.OrganizerTask
+	if item.OrganizerTaskIndex != nil && *item.OrganizerTaskIndex >= 0 && *item.OrganizerTaskIndex < len(cfg.Organizer.Tasks) {
+		idx = *item.OrganizerTaskIndex
+		task = cfg.Organizer.Tasks[idx]
+	} else if matchedIdx, matchedTask, err := findOrganizerTaskBySourcePathForDriver(cfg, remoteDir, driverName); err == nil {
+		idx = matchedIdx
+		task = matchedTask
+	}
+	if idx < 0 || !task.Enabled {
+		return 0, false
+	}
+
+	mediaType := strings.ToLower(strings.TrimSpace(item.MediaType))
+	hasLockedIdentity := item.TMDBID > 0 && (mediaType == "movie" || mediaType == "tv")
+	trimmedFile := strings.TrimSpace(fileName)
+
+	if store != nil && trimmedFile != "" {
+		strmTasks := item.StrmTaskIndexes
+		if len(strmTasks) == 0 {
+			backend := &serverDeliveryBackend{cfg: cfg}
+			strmTasks = backend.resolvePlaybackStrmTasks(task, item.PlaybackStorageID, driverName)
+		}
+		autoOrganize := true
+		autoSTRM := cfg.Organizer.ShareTransfer.AutoGenerateStrm || len(strmTasks) > 0
+		origin := strings.TrimSpace(item.Origin)
+		if origin == "" {
+			origin = "hexpool"
+		}
+		pipeReq := shareTransferRequest{
+			SavePath:          remoteDir,
+			SubscriptionID:    item.SubscriptionID,
+			Origin:            origin,
+			OverwriteExisting: item.OverwriteExisting,
+		}
+		var seasonPtr *int
+		if hasLockedIdentity {
+			pipeReq.TMDBID = item.TMDBID
+			pipeReq.MediaType = mediaType
+			pipeReq.CanonicalTitle = strings.TrimSpace(item.TMDBTitle)
+			pipeReq.OriginalTitle = strings.TrimSpace(item.OriginalTitle)
+			pipeReq.Year = item.TMDBYear
+			if mediaType == "tv" && item.Season > 0 {
+				sn := item.Season
+				seasonPtr = &sn
+				pipeReq.SeasonNumber = seasonPtr
+			}
+		}
+		if pipeJob, pErr := buildMediaPipelineJob(pipeReq, idx, strmTasks, autoOrganize, autoSTRM); pErr == nil {
+			if cErr := store.CreateMediaPipelineJob(pipeJob); cErr == nil {
+				shortHash := strings.TrimSpace(item.SHA1)
+				if len(shortHash) > 8 {
+					shortHash = shortHash[:8]
+				}
+				shareCode := "hexpool"
+				if shortHash != "" {
+					shareCode = "hexpool:" + shortHash
+				}
+				snapID := recordPendingShareTransferTopLevel(idx, remoteDir, shareCode, "", pipeJob.ID, []string{trimmedFile})
+				if mErr := markMediaPipelineTransferred(pipeJob.ID, snapID, autoOrganize, autoSTRM); mErr == nil && snapID > 0 {
+					enqueuePostShareTransferFlow(postShareTransferJob{
+						PipelineJobID:    pipeJob.ID,
+						TaskIndex:        idx,
+						Task:             task,
+						StrmTasks:        strmTasks,
+						AutoOrganize:     true,
+						AutoGenerateStrm: autoSTRM,
+						TMDBID:           pipeReq.TMDBID,
+						MediaType:        pipeReq.MediaType,
+						SeasonNumber:     seasonPtr,
+						SnapshotID:       snapID,
+					})
+					ev := hexlog.New("info", "hexpool", "hexpool.rapid_organize").
+						Narrative("HexPool 秒传「%s」完成，已通过媒体流水线 #%d 触发整理任务 %s", trimmedFile, pipeJob.ID, formatLogTaskLabel(idx, task.Name)).
+						FlowLabeled("落地目录", "", remoteDir).
+						Group("联动",
+							hexlog.Mono("文件", trimmedFile),
+							hexlog.F("整理任务", formatLogTaskLabel(idx, task.Name)),
+							hexlog.Mono("保存目录", remoteDir),
+							hexlog.Mono("流水线", fmt.Sprintf("#%d", pipeJob.ID)),
+						)
+					if hasLockedIdentity {
+						ev.Group("锁定身份",
+							hexlog.F("类型", mediaType),
+							hexlog.Mono("TMDB", fmt.Sprintf("#%d", item.TMDBID)),
+						)
+					}
+					ev.Emit(store)
+					return pipeJob.ID, true
+				}
+			}
+		}
+	}
+
+	if hasLockedIdentity || orgService == nil {
+		return 0, false
 	}
 	if store != nil {
 		hexlog.New("info", "hexpool", "hexpool.rapid_organize").
@@ -89,10 +190,12 @@ func triggerHexPoolAutoPipeline(driverName, remoteDir, fileName string, item hex
 			Emit(store)
 	}
 	go func() {
-		_ = orgService.RunTask(context.Background(), idx)
+		result, err := runQueuedOrganizerTask(context.Background(), idx, nil)
+		if err == nil && task.AutoGenerateStrm && !task.DryRun && (len(result.StrmEntries) > 0 || len(result.StrmPaths) > 0) {
+			runOrganizerAutoStrm(idx, result)
+		}
 	}()
-	_ = driverName
-	_ = item
+	return 0, true
 }
 
 // ---- Admin API Handlers (/api/hexpool/...) ----
@@ -417,6 +520,13 @@ func receiveHexPoolResourcesHandler(c *gin.Context) {
 		FileSize      int64  `json:"file_size"`
 		ReceiveDriver string `json:"receive_driver"`
 		ReceiveDir    string `json:"receive_dir"`
+		MediaType     string `json:"media_type"`
+		TMDBID        int    `json:"tmdb_id"`
+		TMDBTitle     string `json:"tmdb_title"`
+		OriginalTitle string `json:"original_title"`
+		TMDBYear      int    `json:"tmdb_year"`
+		Season        int    `json:"season"`
+		Episode       int    `json:"episode"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
@@ -430,6 +540,13 @@ func receiveHexPoolResourcesHandler(c *gin.Context) {
 			FileSize:      req.FileSize,
 			ReceiveDriver: req.ReceiveDriver,
 			ReceiveDir:    req.ReceiveDir,
+			MediaType:     req.MediaType,
+			TMDBID:        req.TMDBID,
+			TMDBTitle:     req.TMDBTitle,
+			OriginalTitle: req.OriginalTitle,
+			TMDBYear:      req.TMDBYear,
+			Season:        req.Season,
+			Episode:       req.Episode,
 		}}
 	}
 	if len(items) == 0 {

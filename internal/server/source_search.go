@@ -293,6 +293,7 @@ type sourceDispatchRequest struct {
 	StorageID    string                    `json:"storage_id,omitempty"`
 	SavePath     string                    `json:"save_path,omitempty"`
 	FileIDs      []string                  `json:"file_ids,omitempty"`
+	FileNames    []string                  `json:"file_names,omitempty"`
 	DownloaderID string                    `json:"downloader_id,omitempty"`
 	Paused       bool                      `json:"paused,omitempty"`
 	MediaHint    *sourceDispatchMediaHint  `json:"media_hint,omitempty"`
@@ -716,7 +717,9 @@ func buildPipelineHintFromDispatch(hint *sourceDispatchMediaHint) subscription.M
 	out.CanonicalTitle = strings.TrimSpace(hint.CanonicalTitle)
 	out.OriginalTitle = strings.TrimSpace(hint.OriginalTitle)
 	out.Year = hint.Year
-	out.SeasonNumber = hint.SeasonNumber
+	if out.MediaType == "tv" && hint.SeasonNumber != nil && *hint.SeasonNumber > 0 {
+		out.SeasonNumber = hint.SeasonNumber
+	}
 	return out
 }
 
@@ -767,6 +770,7 @@ func dispatchShareTransfer(c *gin.Context, deps *sourceSearchDeps, req sourceDis
 		Provider:     firstNonEmpty(req.Item.Provider, string(vfsplugin.Kind115)),
 		SavePath:     savePath,
 		FileIDs:      req.FileIDs,
+		FileNames:    req.FileNames,
 		PipelineHint: buildPipelineHintFromDispatch(req.MediaHint),
 	})
 	if err != nil {
@@ -851,16 +855,24 @@ func dispatchCloudOffline(c *gin.Context, deps *sourceSearchDeps, req sourceDisp
 	callCtx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
 
+	pipeHint := buildPipelineHintFromDispatch(req.MediaHint)
 	taskID, err := deps.delivery.SubmitCloudOffline(callCtx, subscription.CloudOfflineRequest{
 		StorageID:    storageID,
 		URL:          rawURL,
 		SavePath:     savePath,
-		PipelineHint: buildPipelineHintFromDispatch(req.MediaHint),
+		PipelineHint: pipeHint,
 	})
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
+	manualOfflineTracker.Track(manualCloudOfflineEntry{
+		StorageID:    storageID,
+		TaskID:       taskID,
+		RawURL:       rawURL,
+		SavePath:     savePath,
+		PipelineHint: pipeHint,
+	})
 
 	if store != nil {
 		hexlog.New("info", "subscription", "source_search.cloud_offline").
@@ -1011,6 +1023,9 @@ func dispatchDownloaderSubmit(c *gin.Context, deps *sourceSearchDeps, req source
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "推送下载器失败: " + err.Error()})
 		return
+	}
+	if req.MediaHint != nil {
+		downloadCompleteOrganizer.RegisterHint(dlID, firstNonEmpty(resp.InfoHash, submitReq.InfoHash), buildPipelineHintFromDispatch(req.MediaHint))
 	}
 
 	dlName := dlID

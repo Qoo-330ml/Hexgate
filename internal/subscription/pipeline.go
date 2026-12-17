@@ -1416,31 +1416,50 @@ func (s *Service) PollCloudOfflineAttempts(ctx context.Context) (completed int, 
 
 	for i := range attempts {
 		att := &attempts[i]
+		sub, sErr := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, att.SubscriptionID)
+		if sErr != nil || sub == nil || sub.Status == database.SubscriptionStatusPaused {
+			continue
+		}
 		var unitIDs []uint
 		_ = json.Unmarshal([]byte(att.UnitsJSON), &unitIDs)
 
 		st, cErr := s.delivery.CheckCloudOffline(ctx, att.TargetStorageID, att.OfflineTaskID, att.RemotePath)
 		if cErr == nil && st.State == "completed" {
-			sub, sErr := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, att.SubscriptionID)
 			var media *database.MediaItem
-			if sErr == nil && sub != nil {
-				media, _ = s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
-			}
-			if sub != nil && media != nil && att.PipelineJobID == nil {
+			media, _ = s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
+			var pipeErr error
+			if media != nil && att.PipelineJobID == nil {
 				if offlinePipe, ok := s.delivery.(CloudOfflinePipelineBackend); ok {
 					var units []database.SubscriptionWantedItem
 					if len(unitIDs) > 0 {
 						_ = s.store.DB.Where("id IN ?", unitIDs).Find(&units).Error
 					}
-					if pipeJobID, pErr := offlinePipe.CompleteCloudOfflinePipeline(ctx, CloudOfflineCompleteRequest{
+					pipeJobID, pErr := offlinePipe.CompleteCloudOfflinePipeline(ctx, CloudOfflineCompleteRequest{
 						StorageID:    att.TargetStorageID,
 						TaskID:       att.OfflineTaskID,
 						ItemName:     strings.TrimSpace(st.Message),
 						PipelineHint: s.buildPipelineHint(sub, media, units),
-					}); pErr == nil && pipeJobID > 0 {
+					})
+					if pErr != nil {
+						pipeErr = pErr
+					} else if pipeJobID > 0 {
 						att.PipelineJobID = &pipeJobID
 					}
 				}
+			}
+			if pipeErr != nil {
+				att.Status = database.AttemptStatusFailed
+				att.Blacklisted = true
+				att.FailureReason = fmt.Sprintf("云端离线完成后触发整理流水线失败: %v", pipeErr)
+				_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
+				s.releaseWantedForImmediateFallback(unitIDs)
+				timedOut++
+				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+					SubscriptionID: att.SubscriptionID,
+					EventType:      "cloud_offline_pipeline_failed",
+					Summary:        att.FailureReason,
+				})
+				continue
 			}
 			att.Status = database.AttemptStatusImported
 			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
@@ -2564,6 +2583,12 @@ func (s *Service) buildPipelineHint(sub *database.Subscription, media *database.
 		StrmTaskIndexes:    unmarshalIntSlice(sub.StrmTaskIndexesJSON),
 		PlaybackStorageID:  strings.TrimSpace(sub.PlaybackStorageID),
 		Origin:             "subscription",
+	}
+	for _, u := range units {
+		if sel := decodeSelectionState(u.SelectionStateJSON); sel != nil && sel.UpgradePending {
+			hint.OverwriteExisting = true
+			break
+		}
 	}
 	if media.Kind == "tv" && len(units) > 0 {
 		commonSeason := 0

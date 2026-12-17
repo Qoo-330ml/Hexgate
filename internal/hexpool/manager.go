@@ -1133,17 +1133,25 @@ func (m *Manager) syncPublished(ctx context.Context, allowIncremental bool) (sum
 // ---- Target Node Receive Rapid-Transfer Flow ----
 
 type ReceiveItemRequest struct {
-	SHA1          string `json:"sha1"`
-	FileName      string `json:"file_name"`
-	FileSize      int64  `json:"file_size"`
-	ReceiveDriver string `json:"receive_driver,omitempty"`
-	ReceiveDir    string `json:"receive_dir,omitempty"`
-	MediaType     string `json:"media_type,omitempty"`
-	TMDBID        int    `json:"tmdb_id,omitempty"`
-	TMDBTitle     string `json:"tmdb_title,omitempty"`
-	TMDBYear      int    `json:"tmdb_year,omitempty"`
-	Season        int    `json:"season,omitempty"`
-	Episode       int    `json:"episode,omitempty"`
+	SHA1               string `json:"sha1"`
+	FileName           string `json:"file_name"`
+	FileSize           int64  `json:"file_size"`
+	ReceiveDriver      string `json:"receive_driver,omitempty"`
+	ReceiveDir         string `json:"receive_dir,omitempty"`
+	SubscriptionID     uint   `json:"subscription_id,omitempty"`
+	MediaType          string `json:"media_type,omitempty"`
+	TMDBID             int    `json:"tmdb_id,omitempty"`
+	TMDBTitle          string `json:"tmdb_title,omitempty"`
+	OriginalTitle      string `json:"original_title,omitempty"`
+	TMDBYear           int    `json:"tmdb_year,omitempty"`
+	Season             int    `json:"season,omitempty"`
+	Episode            int    `json:"episode,omitempty"`
+	Origin             string `json:"origin,omitempty"`
+	OrganizerTaskIndex *int   `json:"organizer_task_index,omitempty"`
+	StrmTaskIndexes    []int  `json:"strm_task_indexes,omitempty"`
+	PlaybackStorageID  string `json:"playback_storage_id,omitempty"`
+	OverwriteExisting  bool   `json:"overwrite_existing,omitempty"`
+	SkipAutoPipeline   bool   `json:"-"`
 }
 
 type ReceiveResult struct {
@@ -1395,7 +1403,7 @@ func (m *Manager) receiveFile(ctx context.Context, req ReceiveItemRequest, batch
 		res.FileID = created.ID
 		markCachedSHA1(created.ID)
 		record("success", "rapid", "direct", "")
-		if cfg.AutoPipeline && m.pipelineHook != nil {
+		if cfg.AutoPipeline && !req.SkipAutoPipeline && m.pipelineHook != nil {
 			m.pipelineHook(ctx, resolvedDriver, receiveDir, fileName, req)
 		}
 		return res
@@ -1421,7 +1429,7 @@ func (m *Manager) receiveFile(ctx context.Context, req ReceiveItemRequest, batch
 					res.HolderAlias = chResp.HolderNodeAlias
 					markCachedSHA1(created.ID)
 					record("success", "rapid", chResp.HolderNodeAlias, "")
-					if cfg.AutoPipeline && m.pipelineHook != nil {
+					if cfg.AutoPipeline && !req.SkipAutoPipeline && m.pipelineHook != nil {
 						m.pipelineHook(ctx, resolvedDriver, receiveDir, fileName, req)
 					}
 					return res

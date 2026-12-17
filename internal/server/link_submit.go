@@ -421,16 +421,24 @@ func submitLinkHandler(c *gin.Context) {
 		if savePath == "" && deps.cfg != nil {
 			savePath = strings.TrimSpace(deps.cfg.Organizer.ShareTransfer.SavePath)
 		}
+		pipeHint := buildPipelineHintFromDispatch(hint)
 		taskID, oErr := deps.delivery.SubmitCloudOffline(callCtx, subscription.CloudOfflineRequest{
 			StorageID:    storageID,
 			URL:          normURL,
 			SavePath:     savePath,
-			PipelineHint: buildPipelineHintFromDispatch(hint),
+			PipelineHint: pipeHint,
 		})
 		if oErr != nil {
 			c.JSON(http.StatusBadGateway, gin.H{"error": oErr.Error()})
 			return
 		}
+		manualOfflineTracker.Track(manualCloudOfflineEntry{
+			StorageID:    storageID,
+			TaskID:       taskID,
+			RawURL:       normURL,
+			SavePath:     savePath,
+			PipelineHint: pipeHint,
+		})
 		taskRef = "offline:" + taskID
 		dispatchMsg = fmt.Sprintf("已提交至 %s 云端离线下载", storageID)
 
@@ -486,6 +494,9 @@ func submitLinkHandler(c *gin.Context) {
 			return
 		}
 		infoHash = strings.ToLower(strings.TrimSpace(firstNonEmpty(resp.InfoHash, submitReq.InfoHash)))
+		if hint != nil && infoHash != "" {
+			downloadCompleteOrganizer.RegisterHint(dlID, infoHash, buildPipelineHintFromDispatch(hint))
+		}
 		if len(req.SelectedFileIndices) > 0 && infoHash != "" {
 			_, _ = deps.downloaders.SetFileSelection(callCtx, dlID, vfsplugin.DownloaderSelectFilesRequest{
 				InfoHash:        infoHash,
