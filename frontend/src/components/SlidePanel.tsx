@@ -69,15 +69,19 @@ export default function SlidePanel({ open, onClose, title, description, header, 
   return createPortal(
     <>
       <div
-        className={`fixed inset-0 z-[998] bg-black/32 backdrop-blur-xs transition-opacity duration-200 ${
-          open ? "opacity-100" : "pointer-events-none opacity-0"
+        aria-hidden={!open}
+        className={`fixed inset-0 z-[998] bg-black/32 backdrop-blur-xs transition-[opacity,visibility] duration-200 ${
+          open ? "visible opacity-100" : "invisible pointer-events-none opacity-0"
         }`}
       />
       <div
         ref={panelRef}
         data-ui-slot="slide-panel"
-        className={`fixed right-0 top-0 z-[999] flex h-dvh w-full max-w-full flex-col border-l border-[var(--hg-hairline-strong)] bg-background shadow-[var(--hg-shadow-elevated)] transition-transform duration-200 ease-out sm:max-w-[96vw] sm:rounded-l-2xl ${
-          open ? "translate-x-0" : "translate-x-full"
+        aria-hidden={!open}
+        className={`fixed right-0 top-0 z-[999] flex h-dvh w-full max-w-full flex-col bg-background transition-[transform,opacity,visibility,box-shadow] duration-200 ease-out sm:max-w-[96vw] sm:rounded-l-2xl ${
+          open
+            ? "visible translate-x-0 border-l border-[var(--hg-hairline-strong)] opacity-100 shadow-[var(--hg-shadow-elevated)]"
+            : "invisible pointer-events-none translate-x-full border-l-0 opacity-0 shadow-none"
         }`}
         style={{ width: resolvePanelWidth(width) }}
       >
