@@ -20,25 +20,32 @@ import { SegmentedControl } from "@/components/ui/segmented-control"
 import { Switch } from "@/components/ui/switch"
 import SlidePanel from "@/components/SlidePanel"
 import {
-  DEFAULT_DELIVERY_ORDER,
   DEFAULT_SMART_POLICY,
   DELIVERY_LABELS,
   LANGUAGE_PRESETS,
+  buildSourceIdsPayload,
   formatCountdown,
+  formatDefaultStorageOptionText,
   formatQualitySummary,
+  formatStorageCompactLabel,
+  formatStorageOptionLabel,
   parseWaitHoursInput,
+  resolveDefaultStorageOption,
+  resolveSelectedSourceIds,
+  resolveStorageOption,
   wantedCellClass,
   wantedStatusMeta,
 } from "./constants"
 import {
-  DeliveryOrderEditor,
   SeasonChipsPicker,
+  SourceChipsPicker,
   SubscriptionStatusBadge,
 } from "./SharedControls"
 import { formatScheduleDayLabel, formatShortAirDate, getLocalTodayString } from "./scheduleUtils"
 import type {
   PinnedShare,
   PrepareSeasonSummary,
+  PrepareSourceOption,
   RuleSetView,
   SmartMemoryView,
   SmartPolicy,
@@ -60,6 +67,8 @@ type Props = {
   attempts: SubscriptionAttempt[]
   rules: RuleSetView[]
   storages: StorageOption[]
+  defaultStorageId?: string
+  availableSources?: PrepareSourceOption[]
   memory: SmartMemoryView | null
   searchingSub: boolean
   watchingShare: boolean
@@ -151,6 +160,8 @@ export default function SubscriptionDetailDrawer({
   attempts,
   rules,
   storages,
+  defaultStorageId,
+  availableSources = [],
   memory,
   searchingSub,
   watchingShare,
@@ -184,7 +195,7 @@ export default function SubscriptionDetailDrawer({
   const [editFollowFuture, setEditFollowFuture] = useState(true)
   const [editUpgrade, setEditUpgrade] = useState(true)
   const [editStorageId, setEditStorageId] = useState("")
-  const [editDeliveryOrder, setEditDeliveryOrder] = useState<string[]>(DEFAULT_DELIVERY_ORDER)
+  const [editSourceIds, setEditSourceIds] = useState<string[]>([])
 
   // Hydrate inline policy & default selected episode when subscription changes
   useEffect(() => {
@@ -206,19 +217,9 @@ export default function SubscriptionDetailDrawer({
     setEditFollowFuture(Boolean(detail.follow_future))
     setEditUpgrade(Boolean(detail.upgrade_enabled))
     const rawStorageId = (detail.target_storage_id || "").trim()
-    const matchedStorage = rawStorageId
-      ? storages.find(st =>
-          st.id.toLowerCase() === rawStorageId.toLowerCase() ||
-          st.name.toLowerCase() === rawStorageId.toLowerCase() ||
-          st.aliases?.some(alias => alias.toLowerCase() === rawStorageId.toLowerCase())
-        )
-      : undefined
+    const matchedStorage = resolveStorageOption(storages, rawStorageId)
     setEditStorageId(matchedStorage?.id || rawStorageId)
-    setEditDeliveryOrder(
-      Array.isArray(detail.delivery_order) && detail.delivery_order.length > 0
-        ? [...detail.delivery_order]
-        : [...DEFAULT_DELIVERY_ORDER]
-    )
+    setEditSourceIds(resolveSelectedSourceIds(availableSources, detail.source_ids))
 
     // Keep existing selected wanted if still present; otherwise pick first actionable item
     const stillExists = detail.wanted_items.some(w => w.id === selectedWantedId)
@@ -235,7 +236,7 @@ export default function SubscriptionDetailDrawer({
         ) || detail.wanted_items[0]
       setSelectedWantedId(firstActionable ? firstActionable.id : 0)
     }
-  }, [detail, memory, rules, selectedWantedId, storages])
+  }, [detail, memory, rules, selectedWantedId, storages, availableSources])
 
   useEffect(() => {
     if (!open) {
@@ -324,14 +325,23 @@ export default function SubscriptionDetailDrawer({
     setNewShareCode("")
   }
 
+  const defaultStorage = useMemo(
+    () => resolveDefaultStorageOption(storages, defaultStorageId),
+    [storages, defaultStorageId]
+  )
+  const unmatchedEditStorage = Boolean(editStorageId && !resolveStorageOption(storages, editStorageId))
+  const noSourceSelected = availableSources.length > 0 && editSourceIds.length === 0
+
   const handleSaveInlinePolicy = async () => {
-    if (!detail) return
+    if (!detail || noSourceSelected) return
     const langs = editLangInput.split(",").map(s => s.trim()).filter(Boolean)
     const payload: Record<string, unknown> = {
       selection_mode: editMode,
       target_storage_id: editStorageId,
-      delivery_order: editDeliveryOrder,
       upgrade_enabled: editUpgrade,
+    }
+    if (availableSources.length > 0) {
+      payload.source_ids = buildSourceIdsPayload(availableSources, editSourceIds)
     }
     if (editMode === "rule") {
       if (editRuleId > 0) payload.rule_set_id = editRuleId
@@ -366,7 +376,7 @@ export default function SubscriptionDetailDrawer({
       title={detail ? `${detail.title} (${detail.year || "-"})` : "订阅详情"}
       description={
         detail
-          ? `TMDB #${detail.tmdb_id} · ${detail.selection_mode === "smart" ? "智能模式" : detail.rule_set_name || "规则组"} · ${detail.target_storage_id || "默认云盘"}`
+          ? `TMDB #${detail.tmdb_id} · ${detail.selection_mode === "smart" ? "智能模式" : detail.rule_set_name || "规则组"} · ${formatStorageCompactLabel(storages, detail.target_storage_id, defaultStorageId)}`
           : undefined
       }
     >
@@ -428,8 +438,8 @@ export default function SubscriptionDetailDrawer({
                 value: "policy",
                 label: (
                   <>
-                    <span className="sm:hidden">策略通道</span>
-                    <span className="hidden sm:inline">策略与获取通道</span>
+                    <span className="sm:hidden">策略配置</span>
+                    <span className="hidden sm:inline">策略与订阅源</span>
                   </>
                 ),
               },
@@ -881,7 +891,7 @@ export default function SubscriptionDetailDrawer({
           {tab === "policy" && (
             <div className="space-y-4 rounded-xl border border-border bg-card p-3.5 shadow-[var(--hg-shadow-card)]">
               <div>
-                <h3 className="font-semibold text-foreground">订阅策略与获取通道</h3>
+                <h3 className="font-semibold text-foreground">订阅策略与订阅源</h3>
                 <p className="mt-0.5 text-[11px] text-muted-foreground">
                   在侧栏内直接修改后点击保存，系统将即时重新对账并刷新等待中工单
                 </p>
@@ -923,10 +933,13 @@ export default function SubscriptionDetailDrawer({
                       value={editStorageId}
                       onChange={e => setEditStorageId(e.target.value)}
                     >
-                      <option value="">默认云盘</option>
+                      <option value="">{formatDefaultStorageOptionText(storages, defaultStorageId)}</option>
+                      {unmatchedEditStorage && (
+                        <option value={editStorageId}>{editStorageId}（已停用或未匹配）</option>
+                      )}
                       {storages.map(st => (
                         <option key={st.id} value={st.id}>
-                          {st.name} ({st.type})
+                          {formatStorageOptionLabel(st, st.id === defaultStorage?.id)}
                         </option>
                       ))}
                     </select>
@@ -942,10 +955,13 @@ export default function SubscriptionDetailDrawer({
                     value={editStorageId}
                     onChange={e => setEditStorageId(e.target.value)}
                   >
-                    <option value="">默认云盘</option>
+                    <option value="">{formatDefaultStorageOptionText(storages, defaultStorageId)}</option>
+                    {unmatchedEditStorage && (
+                      <option value={editStorageId}>{editStorageId}（已停用或未匹配）</option>
+                    )}
                     {storages.map(st => (
                       <option key={st.id} value={st.id}>
-                        {st.name} ({st.type})
+                        {formatStorageOptionLabel(st, st.id === defaultStorage?.id)}
                       </option>
                     ))}
                   </select>
@@ -1067,10 +1083,15 @@ export default function SubscriptionDetailDrawer({
                 </label>
               </div>
 
-              <DeliveryOrderEditor order={editDeliveryOrder} onChange={setEditDeliveryOrder} />
+              <SourceChipsPicker
+                sources={availableSources}
+                selected={editSourceIds}
+                onChange={setEditSourceIds}
+                label="订阅源（默认全选，取消勾选可仅使用指定源）"
+              />
 
               <div className="flex justify-end border-t border-border pt-3">
-                <Button size="sm" onClick={() => void handleSaveInlinePolicy()} disabled={savingPolicy}>
+                <Button size="sm" onClick={() => void handleSaveInlinePolicy()} disabled={savingPolicy || noSourceSelected}>
                   <Save className="h-3.5 w-3.5" />
                   {savingPolicy ? "保存对账中..." : "保存配置并立即对账"}
                 </Button>

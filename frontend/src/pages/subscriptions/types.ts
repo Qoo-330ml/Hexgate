@@ -102,6 +102,13 @@ export type PrepareSeasonSummary = {
   emby_owned: number
 }
 
+export type PrepareSourceOption = {
+  id: string
+  name: string
+  plugin_type: string
+  capabilities?: string[]
+}
+
 export type PrepareSubscriptionResult = {
   kind: "movie" | "tv"
   tmdb_id: number
@@ -123,6 +130,7 @@ export type PrepareSubscriptionResult = {
   smart_explanation: string
   default_storage_id: string
   default_delivery_order: string[]
+  available_sources?: PrepareSourceOption[]
 }
 
 export type EpisodeHint = {
@@ -356,6 +364,13 @@ export type StorageOption = {
   name: string
   type: string
   enabled: boolean
+  base_url?: string
+  root_path?: string
+  username?: string
+  uid?: string
+  cookie_count?: number
+  account_label?: string
+  is_default?: boolean
   aliases?: string[]
 }
 

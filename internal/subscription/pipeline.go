@@ -780,7 +780,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 	// only when higher-priority public channels (e.g. cloud_share) did not satisfy all gaps.
 	hpRank := deliveryOrderIndex(deliveryOrder, "hexpool_rapid")
 	_, supportsHexPool := s.delivery.(HexPoolDeliveryBackend)
-	hasHexPool := hpRank >= 0 && supportsHexPool
+	hasHexPool := hpRank >= 0 && supportsHexPool && s.hexpoolAllowedForSubscription(sub)
 	preHexPoolOrder := preHexPoolPublicOrder(deliveryOrder, hpRank)
 
 	if hasHexPool && len(preHexPoolOrder) > 0 {
@@ -1025,7 +1025,7 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 	deliveryOrder := s.effectiveDeliveryOrder(sub)
 	hpRank := deliveryOrderIndex(deliveryOrder, "hexpool_rapid")
 	_, supportsHexPool := s.delivery.(HexPoolDeliveryBackend)
-	hasHexPool := hpRank >= 0 && supportsHexPool
+	hasHexPool := hpRank >= 0 && supportsHexPool && s.hexpoolAllowedForSubscription(sub)
 	preHexPoolOrder := preHexPoolPublicOrder(deliveryOrder, hpRank)
 
 	if hasHexPool && len(preHexPoolOrder) > 0 {
@@ -2527,9 +2527,19 @@ func (s *Service) listCandidatesForMedia(media *database.MediaItem, seasons []da
 	}, limit)
 }
 
+func (s *Service) hexpoolAllowedForSubscription(sub *database.Subscription) bool {
+	if sub == nil {
+		return true
+	}
+	bound := unmarshalStringSlice(sub.SourceIDsJSON)
+	if len(bound) == 0 {
+		return true
+	}
+	return sliceContainsFold(bound, "hexpool") || sliceContainsFold(bound, "hexpool_rapid")
+}
+
 // filterCandidatesForSubscription restricts candidates to sources bound in sub.SourceIDsJSON
-// when explicit source bindings are configured (while keeping HexPool rapid-transfer candidates,
-// which are governed separately by delivery_order).
+// when explicit source bindings are configured (including HexPool when explicitly included/excluded).
 func (s *Service) filterCandidatesForSubscription(sub *database.Subscription, candidates []database.ResourceCandidate) []database.ResourceCandidate {
 	if sub == nil || len(candidates) == 0 {
 		return candidates
@@ -2538,6 +2548,7 @@ func (s *Service) filterCandidatesForSubscription(sub *database.Subscription, ca
 	if len(bound) == 0 {
 		return candidates
 	}
+	allowHexPool := s.hexpoolAllowedForSubscription(sub)
 	allowedIDs := make(map[string]struct{}, len(bound)+4)
 	for _, b := range bound {
 		if norm := strings.ToLower(strings.TrimSpace(b)); norm != "" {
@@ -2555,7 +2566,9 @@ func (s *Service) filterCandidatesForSubscription(sub *database.Subscription, ca
 	for _, cand := range candidates {
 		srcID := strings.ToLower(strings.TrimSpace(cand.SourceInstanceID))
 		if srcID == "hexpool" || strings.EqualFold(strings.TrimSpace(cand.SourceKind), "hexpool_rapid") {
-			out = append(out, cand)
+			if allowHexPool {
+				out = append(out, cand)
+			}
 			continue
 		}
 		if srcID != "" {

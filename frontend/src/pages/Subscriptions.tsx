@@ -42,12 +42,18 @@ import PrepareSubscriptionDialog from "./subscriptions/PrepareSubscriptionDialog
 import SchedulePanel from "./subscriptions/SchedulePanel"
 import StrategyAndEvalPanel, { type EvalPrefill } from "./subscriptions/StrategyAndEvalPanel"
 import SubscriptionDetailDrawer from "./subscriptions/SubscriptionDetailDrawer"
-import { TMDB_IMAGE_BASE, formatCountdown, subscriptionStatusMeta } from "./subscriptions/constants"
+import {
+  TMDB_IMAGE_BASE,
+  formatCountdown,
+  formatStorageCompactLabel,
+  subscriptionStatusMeta,
+} from "./subscriptions/constants"
 import { formatEpisodeLabel, formatShortAirDate, getLocalTodayString } from "./subscriptions/scheduleUtils"
 import type {
   DiscoverCard,
   HealthReport,
   PinnedShare,
+  PrepareSourceOption,
   PrepareSubscriptionResult,
   ResourceCandidate,
   RuleSetView,
@@ -61,8 +67,6 @@ import type {
 } from "./subscriptions/types"
 
 type SubscriptionsPageProps = {
-  embedded?: boolean
-  hubNav?: ReactNode
   settingsAction?: ReactNode
 }
 
@@ -78,7 +82,7 @@ function parseSubsViewMode(raw: unknown): SubsViewMode | null {
   return null
 }
 
-export default function SubscriptionsPage({ embedded = false, hubNav, settingsAction }: SubscriptionsPageProps = {}) {
+export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageProps = {}) {
   const { toast } = useToast()
   const navigate = useNavigate()
 
@@ -98,6 +102,8 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
   )
   const [loading, setLoading] = useState(true)
   const [storages, setStorages] = useState<StorageOption[]>([])
+  const [defaultStorageId, setDefaultStorageId] = useState("")
+  const [availableSources, setAvailableSources] = useState<PrepareSourceOption[]>([])
   const [rules, setRules] = useState<RuleSetView[]>([])
   const [memory, setMemory] = useState<SmartMemoryView | null>(null)
   const [schedulerEnabled, setSchedulerEnabled] = useState(true)
@@ -177,6 +183,11 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
         if (typeof d?.data?.scheduler_enabled === "boolean") {
           setSchedulerEnabled(d.data.scheduler_enabled)
         }
+        const resolvedDef = String(d?.data?.resolved_default_storage_id || d?.data?.default_storage_id || "").trim()
+        setDefaultStorageId(resolvedDef)
+        if (Array.isArray(d?.data?.available_sources)) {
+          setAvailableSources(d.data.available_sources as PrepareSourceOption[])
+        }
       }
       if (storageRes.ok) {
         const d = await storageRes.json()
@@ -187,6 +198,16 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
             name: String(s.name || s.id || ""),
             type: String(s.type || "storage"),
             enabled: Boolean(s.enabled ?? true),
+            base_url: typeof s.base_url === "string" ? s.base_url : undefined,
+            root_path: typeof s.root_path === "string" ? s.root_path : undefined,
+            username: typeof s.username === "string" ? s.username : undefined,
+            uid: typeof s.uid === "string" ? s.uid : undefined,
+            cookie_count: typeof s.cookie_count === "number" ? s.cookie_count : undefined,
+            account_label: typeof s.account_label === "string" ? s.account_label : undefined,
+            is_default: Boolean(s.is_default),
+            aliases: Array.isArray(s.aliases)
+              ? s.aliases.map(item => String(item || "").trim()).filter(Boolean)
+              : undefined,
           })).filter((s: StorageOption) => s.id && s.enabled)
         )
       }
@@ -300,7 +321,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
     seasons?: number[]
     follow_future: boolean
     target_storage_id: string
-    delivery_order: string[]
+    source_ids: string[]
     upgrade_enabled: boolean
     searchImmediately: boolean
   }) => {
@@ -319,7 +340,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
           seasons: formPayload.seasons,
           follow_future: formPayload.follow_future,
           target_storage_id: formPayload.target_storage_id,
-          delivery_order: formPayload.delivery_order,
+          source_ids: formPayload.source_ids,
           upgrade_enabled: formPayload.upgrade_enabled,
         }),
       })
@@ -696,9 +717,8 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 min-w-0">
           <h1 className="text-[22px] sm:text-[26px] font-bold tracking-[-0.03em] text-foreground">
-            {embedded ? "订阅与协作" : "资源订阅"}
+            资源订阅
           </h1>
-          {hubNav}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -1377,9 +1397,9 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                         {sub.title}
                       </h3>
                       <div className="mt-0.5 flex items-center justify-between gap-1.5 text-[11px] text-muted-foreground tabular-nums">
-                        <span className="truncate">
+                        <span className="truncate" title={formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}>
                           {sub.year > 0 ? `${sub.year} · ` : ""}
-                          {sub.target_storage_id || "默认云盘"}
+                          {formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}
                         </span>
                         <span className="shrink-0 font-medium">{donePct}%</span>
                       </div>
@@ -1474,9 +1494,9 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                             </span>
                             <span
                               className="inline-flex min-w-0 items-center truncate rounded-full border border-border bg-background/80 px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground"
-                              title={`目标云盘：${sub.target_storage_id || "未指定"}`}
+                              title={`目标云盘：${formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}`}
                             >
-                              {sub.target_storage_id || "默认云盘"}
+                              {formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}
                             </span>
                           </div>
                           {sub.year > 0 && (
@@ -1646,6 +1666,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
         prepareData={prepareData}
         rules={rules}
         storages={storages}
+        availableSources={availableSources}
         submitting={createSubmitting}
         onSubmit={submitCreateSubscription}
       />
@@ -1660,6 +1681,8 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
         attempts={attempts}
         rules={rules}
         storages={storages}
+        defaultStorageId={defaultStorageId}
+        availableSources={availableSources}
         memory={memory}
         searchingSub={searchingSub}
         watchingShare={watchingShare}

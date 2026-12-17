@@ -1,9 +1,12 @@
-import { ArrowDown, ArrowUp } from "lucide-react"
+import { Check, Zap } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { DELIVERY_LABELS, moveOrderStep } from "./constants"
-import type { PrepareSeasonSummary } from "./types"
+import {
+  sortSubscriptionSources,
+  subscriptionSourceTypeMeta,
+} from "./constants"
+import type { PrepareSeasonSummary, PrepareSourceOption } from "./types"
 
 export function SubscriptionStatusBadge({ status }: { status: string }) {
   switch (status) {
@@ -83,54 +86,183 @@ export function SeasonChipsPicker({
   )
 }
 
-export function DeliveryOrderEditor({
-  order,
+export function SourceChipsPicker({
+  sources,
+  selected,
   onChange,
-  label = "五级 Cloud-First 获取顺序",
+  label = "订阅源",
+  emptyHint = "当前未启用任何订阅源，可先创建订阅并在「源插件」或 HexPool 中启用",
 }: {
-  order: string[]
+  sources: PrepareSourceOption[]
+  selected: string[]
   onChange: (next: string[]) => void
   label?: string
+  emptyHint?: string
 }) {
+  const ordered = sortSubscriptionSources(sources)
+  const selectedSet = new Set(selected)
+  const allIds = ordered.map(s => s.id)
+  const selectedCount = ordered.filter(s => selectedSet.has(s.id)).length
+  const allSelected = ordered.length > 0 && selectedCount === ordered.length
+
+  // Group counts for quick category toggles when a category has multiple instances (e.g. multiple PT sites)
+  const multiGroups = (() => {
+    const map = new Map<string, { type: string; label: string; ids: string[] }>()
+    for (const src of ordered) {
+      const ptype = (src.plugin_type || "other").trim().toLowerCase()
+      const meta = subscriptionSourceTypeMeta(ptype)
+      const existing = map.get(ptype)
+      if (existing) {
+        existing.ids.push(src.id)
+      } else {
+        map.set(ptype, { type: ptype, label: meta.short, ids: [src.id] })
+      }
+    }
+    return Array.from(map.values()).filter(g => g.ids.length > 1)
+  })()
+
+  const toggleOne = (id: string) => {
+    if (selectedSet.has(id)) {
+      onChange(selected.filter(item => item !== id))
+    } else {
+      onChange([...selected, id])
+    }
+  }
+
+  const toggleGroup = (ids: string[]) => {
+    const allInGroupSelected = ids.every(id => selectedSet.has(id))
+    if (allInGroupSelected) {
+      const drop = new Set(ids)
+      onChange(selected.filter(id => !drop.has(id)))
+    } else {
+      const merged = new Set(selected)
+      for (const id of ids) merged.add(id)
+      onChange(allIds.filter(id => merged.has(id)))
+    }
+  }
+
   return (
-    <div className="space-y-1.5">
-      {label && <span className="text-xs font-medium text-foreground">{label}</span>}
-      <div className="space-y-1">
-        {order.map((step, idx) => (
-          <div
-            key={step}
-            className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/80 px-2.5 py-1.5 text-xs"
-          >
-            <span className="font-medium text-foreground">
-              {idx + 1}. {DELIVERY_LABELS[step] || step}
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-medium text-foreground">{label}</span>
+          {ordered.length > 0 && (
+            <span
+              className={cn(
+                "rounded-full px-2 py-0.5 text-[10px] font-medium tabular-nums",
+                selectedCount === 0
+                  ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                  : allSelected
+                    ? "bg-primary/10 text-primary"
+                    : "bg-secondary text-muted-foreground"
+              )}
+            >
+              {selectedCount === 0
+                ? "未选择"
+                : allSelected
+                  ? `全选 ${ordered.length}/${ordered.length}`
+                  : `已选 ${selectedCount}/${ordered.length}`}
             </span>
-            <div className="flex items-center gap-1">
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="h-6 w-6"
-                disabled={idx === 0}
-                onClick={() => onChange(moveOrderStep(order, idx, -1))}
-                title="上移"
-              >
-                <ArrowUp className="h-3 w-3" />
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="h-6 w-6"
-                disabled={idx === order.length - 1}
-                onClick={() => onChange(moveOrderStep(order, idx, 1))}
-                title="下移"
-              >
-                <ArrowDown className="h-3 w-3" />
-              </Button>
-            </div>
+          )}
+        </div>
+        {ordered.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {multiGroups.map(group => {
+              const count = group.ids.filter(id => selectedSet.has(id)).length
+              const active = count === group.ids.length
+              return (
+                <Button
+                  key={group.type}
+                  type="button"
+                  size="xs"
+                  variant={active ? "secondary" : "outline"}
+                  onClick={() => toggleGroup(group.ids)}
+                  title={active ? `点击取消全部 ${group.label}` : `点击全选 ${group.label}`}
+                >
+                  {group.label} {count}/{group.ids.length}
+                </Button>
+              )
+            })}
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={allSelected}
+              onClick={() => onChange(allIds)}
+            >
+              全选
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              disabled={selectedCount === 0}
+              onClick={() => onChange([])}
+            >
+              清空
+            </Button>
           </div>
-        ))}
+        )}
       </div>
+
+      {ordered.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-border/80 bg-muted/20 px-3 py-2 text-[11px] text-muted-foreground">
+          {emptyHint}
+        </div>
+      ) : (
+        <>
+          <div className="flex flex-wrap gap-1.5">
+            {ordered.map(src => {
+              const active = selectedSet.has(src.id)
+              const meta = subscriptionSourceTypeMeta(src.plugin_type)
+              const isHexPool = src.id.toLowerCase() === "hexpool" || src.plugin_type.toLowerCase() === "hexpool"
+              const showTypeTag = !isHexPool && !src.name.toLowerCase().includes(meta.short.toLowerCase())
+              return (
+                <button
+                  key={src.id}
+                  type="button"
+                  onClick={() => toggleOne(src.id)}
+                  title={`${meta.groupLabel} · ${src.name}（点击${active ? "取消" : "勾选"}）`}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer",
+                    active
+                      ? isHexPool
+                        ? "border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                        : "border-primary/45 bg-primary/10 text-foreground"
+                      : "border-border bg-background text-muted-foreground opacity-70 hover:border-primary/40 hover:opacity-100"
+                  )}
+                >
+                  {isHexPool ? (
+                    <Zap className="h-3 w-3 shrink-0" />
+                  ) : (
+                    <span
+                      className={cn(
+                        "flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border",
+                        active
+                          ? "border-primary bg-primary text-primary-foreground"
+                          : "border-muted-foreground/40 bg-transparent"
+                      )}
+                    >
+                      {active && <Check className="h-2.5 w-2.5" />}
+                    </span>
+                  )}
+                  {showTypeTag && (
+                    <span className={cn("rounded border px-1 py-0 text-[9.5px] leading-4", meta.badgeClass)}>
+                      {meta.short}
+                    </span>
+                  )}
+                  <span className="max-w-[140px] truncate">{src.name}</span>
+                </button>
+              )
+            })}
+          </div>
+          {selectedCount === 0 && (
+            <p className="text-[11px] text-amber-600 dark:text-amber-400">
+              请至少选择一个订阅源后再提交
+            </p>
+          )}
+        </>
+      )}
     </div>
   )
 }
