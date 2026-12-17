@@ -173,7 +173,7 @@ func (s *Service) evaluateUpgradeCandidates(
 	seasons []database.MediaSeason,
 	candidates []database.ResourceCandidate,
 ) (dispatched int, usedMethods []string, warnings []string) {
-	return s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, s.effectiveDeliveryOrder(sub))
+	return s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, s.effectiveDeliveryOrder(sub), true, -1)
 }
 
 func (s *Service) evaluateUpgradeCandidatesWithOrder(
@@ -183,11 +183,14 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 	seasons []database.MediaSeason,
 	candidates []database.ResourceCandidate,
 	deliveryOrder []string,
+	allowPaidLazyUnlock bool,
+	maxSourceRank int,
 ) (dispatched int, usedMethods []string, warnings []string) {
 	candidates = s.filterCandidatesForSubscription(sub, candidates)
 	if !sub.UpgradeEnabled || len(candidates) == 0 || len(deliveryOrder) == 0 {
 		return 0, nil, nil
 	}
+	sourceRankMap, _, customSourceOrder := s.subscriptionSourcePriorityMap(sub)
 
 	allWanted, err := s.store.Subscriptions.ListWantedBySubscription(s.store.DB, sub.ID, true)
 	if err != nil || len(allWanted) == 0 {
@@ -337,7 +340,18 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 			continue
 		}
 
-		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, s.downloaders != nil && s.resolveDownloaderID(sub) != "")
+		srcRank := 0
+		if customSourceOrder {
+			var matchedSrc bool
+			srcRank, matchedSrc = resolveCandidateSourceRank(cand, sourceRankMap)
+			if !matchedSrc {
+				continue
+			}
+			if maxSourceRank >= 0 && srcRank > maxSourceRank {
+				continue
+			}
+		}
+		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, s.downloaders != nil && s.resolveDownloaderID(sub) != "", allowPaidLazyUnlock)
 		if method == "" {
 			continue
 		}
@@ -349,6 +363,7 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 			matchedUnits: upgradeUnits,
 			method:       method,
 			tierRank:     tierRank,
+			sourceRank:   srcRank,
 		})
 	}
 
@@ -357,11 +372,21 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 	}
 
 	sort.Slice(scored, func(i, j int) bool {
+		if customSourceOrder && scored[i].sourceRank != scored[j].sourceRank {
+			return scored[i].sourceRank < scored[j].sourceRank
+		}
 		if scored[i].tierRank != scored[j].tierRank {
 			return scored[i].tierRank < scored[j].tierRank
 		}
 		if scored[i].verdict.Score != scored[j].verdict.Score {
 			return scored[i].verdict.Score > scored[j].verdict.Score
+		}
+		if len(scored[i].matchedUnits) != len(scored[j].matchedUnits) {
+			return len(scored[i].matchedUnits) > len(scored[j].matchedUnits)
+		}
+		ci, cj := candidateEffectiveUnlockCost(scored[i].cand), candidateEffectiveUnlockCost(scored[j].cand)
+		if ci != cj {
+			return ci < cj
 		}
 		return scored[i].cand.ID > scored[j].cand.ID
 	})

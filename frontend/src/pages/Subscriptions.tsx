@@ -52,7 +52,6 @@ import { formatEpisodeLabel, formatShortAirDate, getLocalTodayString } from "./s
 import type {
   DiscoverCard,
   HealthReport,
-  PinnedShare,
   PrepareSourceOption,
   PrepareSubscriptionResult,
   ResourceCandidate,
@@ -138,7 +137,6 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
   const [activities, setActivities] = useState<SubscriptionActivity[]>([])
   const [attempts, setAttempts] = useState<SubscriptionAttempt[]>([])
   const [searchingSub, setSearchingSub] = useState(false)
-  const [watchingShare, setWatchingShare] = useState(false)
   const [grabbingWantedId, setGrabbingWantedId] = useState<number>(0)
   const [reselectingWantedId, setReselectingWantedId] = useState<number>(0)
   const [restoringDeletionId, setRestoringDeletionId] = useState<number>(0)
@@ -494,40 +492,6 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
       notify("success", dismiss ? "已忽略提示" : `已将第 ${seasonNumber} 季扩展至至少 ${floor} 集`)
       setDetail(data.subscription)
       await loadBase(true)
-    } catch (err: unknown) {
-      notify("error", getErrorMessage(err))
-    }
-  }
-
-  const handleWatchSharesNow = async (subId: number) => {
-    setWatchingShare(true)
-    try {
-      const res = await apiFetch(`/api/subscriptions/${subId}/share-watch-now`, { method: "POST" })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.error || "固定分享追更失败")
-      notify(
-        "success",
-        `已检查 ${data.checked_shares || 0} 条分享链，增量秒存 ${data.transferred_units || 0} 单元${data.relinked_shares ? `（自动换链 ${data.relinked_shares} 条）` : ""}`
-      )
-      await Promise.all([openDetail(subId), loadBase(true)])
-    } catch (err: unknown) {
-      notify("error", getErrorMessage(err))
-    } finally {
-      setWatchingShare(false)
-    }
-  }
-
-  const handleSavePinnedShares = async (subId: number, nextShares: PinnedShare[]) => {
-    try {
-      const res = await apiFetch(`/api/subscriptions/${subId}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pinned_shares: nextShares }),
-      })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.error || "更新固定分享失败")
-      notify("success", "固定分享追更列表已更新")
-      await openDetail(subId)
     } catch (err: unknown) {
       notify("error", getErrorMessage(err))
     }
@@ -1685,7 +1649,6 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
         availableSources={availableSources}
         memory={memory}
         searchingSub={searchingSub}
-        watchingShare={watchingShare}
         grabbingWantedId={grabbingWantedId}
         reselectingWantedId={reselectingWantedId}
         restoringDeletionId={restoringDeletionId}
@@ -1694,8 +1657,6 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
         onTogglePause={togglePause}
         onRequestDelete={sub => setDeleteTarget({ id: sub.id, title: sub.title })}
         onEpisodeFloor={handleEpisodeFloor}
-        onWatchSharesNow={handleWatchSharesNow}
-        onSavePinnedShares={handleSavePinnedShares}
         onGrabWanted={handleGrabWantedNow}
         onReselectWanted={handleReselectWanted}
         onRestoreDeletion={handleRestoreUpgradeDeletion}

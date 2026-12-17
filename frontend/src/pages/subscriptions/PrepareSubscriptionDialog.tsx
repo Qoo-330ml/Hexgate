@@ -16,6 +16,7 @@ import {
   parseWaitHoursInput,
   resolveDefaultStorageOption,
   resolveStorageOption,
+  sortSubscriptionSources,
 } from "./constants"
 import { SeasonChipsPicker, SourceChipsPicker } from "./SharedControls"
 import type {
@@ -92,7 +93,7 @@ export default function PrepareSubscriptionDialog({
     const resolvedDefault = resolveDefaultStorageOption(storages, prepareData.default_storage_id)
     setStorageId(resolvedDefault?.id || "")
     const sourcesForInit = prepareData.available_sources ?? availableSources
-    setSelectedSourceIds(sourcesForInit.map(src => src.id))
+    setSelectedSourceIds(sortSubscriptionSources(sourcesForInit).map(src => src.id))
   }, [open, prepareData, rules, storages, availableSources])
 
   const waitHours = prepareData?.kind === "movie" ? smartPolicy.movie_wait_hours : smartPolicy.episode_wait_hours
@@ -151,7 +152,7 @@ export default function PrepareSubscriptionDialog({
               sources={effectiveSources}
               selected={selectedSourceIds}
               onChange={setSelectedSourceIds}
-              label="订阅源"
+              label="订阅源与优先级"
             />
 
             <div className="space-y-1.5">

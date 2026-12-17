@@ -61,26 +61,48 @@ test("resolves default storage by alias and formats clear cloud + account labels
   )
 })
 
-test("sorts subscription sources and maps all-selected vs partial selection payloads", () => {
+test("sorts subscription sources and preserves explicit click-order priority", () => {
   const sources: PrepareSourceOption[] = [
     { id: "pt-hd", name: "HDHome", plugin_type: "pt" },
     { id: "hexpool", name: "HexPool 协作池", plugin_type: "hexpool" },
     { id: "dian-1", name: "颠影 115", plugin_type: "dian115" },
+    { id: "pansou-1", name: "盘搜", plugin_type: "pansou" },
     { id: "tg-1", name: "TG 频道", plugin_type: "tg" },
+    { id: "future-plug", name: "新插件", plugin_type: "custom_cloud" },
   ]
 
+  // Default order: TG -> PanSou -> HexPool -> Dian115 -> future independent plugin -> PT.
   const ordered = sortSubscriptionSources(sources)
-  assert.deepEqual(ordered.map(s => s.id), ["tg-1", "dian-1", "hexpool", "pt-hd"])
+  assert.deepEqual(
+    ordered.map(s => s.id),
+    ["tg-1", "pansou-1", "hexpool", "dian-1", "future-plug", "pt-hd"]
+  )
 
-  // Empty bound list defaults to all sources selected.
-  assert.deepEqual(resolveSelectedSourceIds(sources, []), ["pt-hd", "hexpool", "dian-1", "tg-1"])
+  // Empty bound list defaults to all sources in recommended default order.
+  assert.deepEqual(
+    resolveSelectedSourceIds(sources, []),
+    ["tg-1", "pansou-1", "hexpool", "dian-1", "future-plug", "pt-hd"]
+  )
 
-  // Selecting all available sources produces [] (unrestricted).
-  assert.deepEqual(buildSourceIdsPayload(sources, ["tg-1", "dian-1", "hexpool", "pt-hd"]), [])
+  // Selecting all available sources in default order produces [] (unrestricted default).
+  assert.deepEqual(
+    buildSourceIdsPayload(sources, ["tg-1", "pansou-1", "hexpool", "dian-1", "future-plug", "pt-hd"]),
+    []
+  )
 
-  // Selecting a subset preserves exact selected IDs.
-  assert.deepEqual(buildSourceIdsPayload(sources, ["tg-1", "dian-1"]), ["dian-1", "tg-1"])
+  // Selecting all available sources in CUSTOM click order preserves the exact order!
+  assert.deepEqual(
+    buildSourceIdsPayload(sources, ["hexpool", "dian-1", "tg-1", "pansou-1", "future-plug", "pt-hd"]),
+    ["hexpool", "dian-1", "tg-1", "pansou-1", "future-plug", "pt-hd"]
+  )
 
-  // Resolving partial bound IDs matches plugin_type / hexpool_rapid alias too.
-  assert.deepEqual(resolveSelectedSourceIds(sources, ["tg-1", "hexpool_rapid"]), ["hexpool", "tg-1"])
+  // Selecting a subset preserves exact click order (first clicked = leftmost).
+  assert.deepEqual(buildSourceIdsPayload(sources, ["dian-1", "tg-1"]), ["dian-1", "tg-1"])
+
+  // Resolving explicit bound IDs preserves left-to-right order and supports hexpool_rapid alias.
+  assert.deepEqual(resolveSelectedSourceIds(sources, ["hexpool_rapid", "tg-1", "dian-1"]), [
+    "hexpool",
+    "tg-1",
+    "dian-1",
+  ])
 })

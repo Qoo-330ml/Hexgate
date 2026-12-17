@@ -7,9 +7,9 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/subscription/matcher"
 )
 
-// DefaultDeliveryOrder prefers public cloud share channels before falling back to private HexPool assist.
+// DefaultDeliveryOrder prefers free public cloud shares first, then falls back to private
+// HexPool assist, then paid lazy-unlock cloud shares (e.g. Dian115 points), before offline/PT.
 var DefaultDeliveryOrder = []string{
-	"pinned_share",
 	"cloud_share",
 	"hexpool_rapid",
 	"cloud_offline",

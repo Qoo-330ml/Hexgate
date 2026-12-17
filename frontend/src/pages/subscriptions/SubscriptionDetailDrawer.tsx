@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from "react"
 import {
   Calendar,
   Clock,
-  Link2,
   Pause,
   Play,
   RefreshCw,
@@ -43,7 +42,6 @@ import {
 } from "./SharedControls"
 import { formatScheduleDayLabel, formatShortAirDate, getLocalTodayString } from "./scheduleUtils"
 import type {
-  PinnedShare,
   PrepareSeasonSummary,
   PrepareSourceOption,
   RuleSetView,
@@ -71,7 +69,6 @@ type Props = {
   availableSources?: PrepareSourceOption[]
   memory: SmartMemoryView | null
   searchingSub: boolean
-  watchingShare: boolean
   grabbingWantedId: number
   reselectingWantedId: number
   restoringDeletionId: number
@@ -80,8 +77,6 @@ type Props = {
   onTogglePause: (sub: SubscriptionDetail) => Promise<void>
   onRequestDelete: (sub: SubscriptionDetail) => void
   onEpisodeFloor: (subId: number, seasonNumber: number, floor: number, dismiss: boolean) => Promise<void>
-  onWatchSharesNow: (subId: number) => Promise<void>
-  onSavePinnedShares: (subId: number, shares: PinnedShare[]) => Promise<void>
   onGrabWanted: (subId: number, wantedId: number) => Promise<void>
   onReselectWanted: (subId: number, wantedId: number) => Promise<void>
   onRestoreDeletion: (deletionId: number) => Promise<void>
@@ -164,7 +159,6 @@ export default function SubscriptionDetailDrawer({
   availableSources = [],
   memory,
   searchingSub,
-  watchingShare,
   grabbingWantedId,
   reselectingWantedId,
   restoringDeletionId,
@@ -173,8 +167,6 @@ export default function SubscriptionDetailDrawer({
   onTogglePause,
   onRequestDelete,
   onEpisodeFloor,
-  onWatchSharesNow,
-  onSavePinnedShares,
   onGrabWanted,
   onReselectWanted,
   onRestoreDeletion,
@@ -183,8 +175,6 @@ export default function SubscriptionDetailDrawer({
   const [tab, setTab] = useState<DrawerTab>("episodes")
   const [episodeViewMode, setEpisodeViewMode] = useState<"grid" | "schedule">("grid")
   const [selectedWantedId, setSelectedWantedId] = useState<number>(0)
-  const [newShareURL, setNewShareURL] = useState("")
-  const [newShareCode, setNewShareCode] = useState("")
 
   // Inline policy editor state (eliminates nested Edit Dialog)
   const [editMode, setEditMode] = useState<"smart" | "rule">("smart")
@@ -312,18 +302,6 @@ export default function SubscriptionDetailDrawer({
     }
     return items.sort((a, b) => b.ts - a.ts)
   }, [activities, attempts])
-
-  const handleAddPinnedShare = async () => {
-    if (!detail || !newShareURL.trim()) return
-    const current = detail.pinned_shares || []
-    const next: PinnedShare[] = [
-      ...current,
-      { url: newShareURL.trim(), receive_code: newShareCode.trim(), status: "active" },
-    ]
-    await onSavePinnedShares(detail.id, next)
-    setNewShareURL("")
-    setNewShareCode("")
-  }
 
   const defaultStorage = useMemo(
     () => resolveDefaultStorageOption(storages, defaultStorageId),
@@ -751,79 +729,9 @@ export default function SubscriptionDetailDrawer({
             </div>
           )}
 
-          {/* TAB 2: UNIFIED TIMELINE (ATTEMPTS + ACTIVITIES) & L1 PINNED SHARES */}
+          {/* TAB 2: UNIFIED TIMELINE (ATTEMPTS + ACTIVITIES) */}
           {tab === "timeline" && (
             <div className="space-y-4">
-              {/* L1 Pinned Share Incremental Watch */}
-              <div className="space-y-2.5 rounded-xl border border-border bg-card p-3.5 shadow-[var(--hg-shadow-card)]">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 font-semibold text-foreground">
-                    <Link2 className="h-3.5 w-3.5 text-primary" />
-                    L1 固定分享增量追更（{detail.pinned_shares?.length || 0}）
-                  </div>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    disabled={watchingShare || !(detail.pinned_shares && detail.pinned_shares.length > 0)}
-                    onClick={() => void onWatchSharesNow(detail.id)}
-                  >
-                    {watchingShare ? "追更中..." : "立即追更"}
-                  </Button>
-                </div>
-                {detail.pinned_shares && detail.pinned_shares.length > 0 ? (
-                  <div className="space-y-1.5">
-                    {detail.pinned_shares.map((sh, idx) => (
-                      <div key={`${sh.url}-${idx}`} className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/80 px-2.5 py-1.5">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <Badge variant={sh.status === "expired" || sh.status === "banned" ? "destructive" : "success"} className="text-[10px]">
-                              {sh.status || "active"}
-                            </Badge>
-                            {sh.provider && <Badge variant="outline" className="text-[10px]">{sh.provider}</Badge>}
-                            {sh.last_file_count ? <span className="text-[10px] text-muted-foreground">{sh.last_file_count} 文件</span> : null}
-                          </div>
-                          <p className="mt-0.5 truncate text-[11px] text-muted-foreground">{sh.url}</p>
-                        </div>
-                        <Button
-                          size="icon-sm"
-                          variant="ghost"
-                          className="h-6 w-6 text-rose-500 shrink-0"
-                          onClick={() => {
-                            const next = (detail.pinned_shares || []).filter((_, i) => i !== idx)
-                            void onSavePinnedShares(detail.id, next)
-                          }}
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </Button>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-[11px] text-muted-foreground">
-                    可绑定一条或多条网盘分享链接，定时仅挑缺集增量秒存，失效时自动换链。
-                  </p>
-                )}
-                <div className="flex flex-col gap-1.5 pt-1 sm:flex-row sm:items-center">
-                  <Input
-                    className="h-9 sm:h-8 w-full sm:flex-1 min-w-0 text-xs"
-                    placeholder="粘贴 115 分享链接（如 https://115cdn.com/s/xxxx?password=yyyy）"
-                    value={newShareURL}
-                    onChange={e => setNewShareURL(e.target.value)}
-                  />
-                  <div className="flex items-center gap-1.5 sm:shrink-0">
-                    <Input
-                      className="h-9 sm:h-8 flex-1 sm:w-24 sm:flex-none text-xs"
-                      placeholder="提取码"
-                      value={newShareCode}
-                      onChange={e => setNewShareCode(e.target.value)}
-                    />
-                    <Button size="xs" className="h-9 sm:h-8 shrink-0 px-3" disabled={!newShareURL.trim()} onClick={() => void handleAddPinnedShare()}>
-                      绑定
-                    </Button>
-                  </div>
-                </div>
-              </div>
-
               {/* Unified Timeline */}
               <div className="space-y-2.5 rounded-xl border border-border bg-card p-3.5 shadow-[var(--hg-shadow-card)]">
                 <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -1087,7 +995,7 @@ export default function SubscriptionDetailDrawer({
                 sources={availableSources}
                 selected={editSourceIds}
                 onChange={setEditSourceIds}
-                label="订阅源（默认全选，取消勾选可仅使用指定源）"
+                label="订阅源与优先级"
               />
 
               <div className="flex justify-end border-t border-border pt-3">

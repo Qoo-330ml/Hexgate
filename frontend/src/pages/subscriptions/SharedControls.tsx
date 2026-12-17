@@ -1,8 +1,9 @@
-import { Check, Zap } from "lucide-react"
+import { Zap } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
+  isDefaultSourceOrder,
   sortSubscriptionSources,
   subscriptionSourceTypeMeta,
 } from "./constants"
@@ -90,7 +91,7 @@ export function SourceChipsPicker({
   sources,
   selected,
   onChange,
-  label = "订阅源",
+  label = "订阅源与优先级",
   emptyHint = "当前未启用任何订阅源，可先创建订阅并在「源插件」或 HexPool 中启用",
 }: {
   sources: PrepareSourceOption[]
@@ -99,16 +100,28 @@ export function SourceChipsPicker({
   label?: string
   emptyHint?: string
 }) {
-  const ordered = sortSubscriptionSources(sources)
-  const selectedSet = new Set(selected)
-  const allIds = ordered.map(s => s.id)
-  const selectedCount = ordered.filter(s => selectedSet.has(s.id)).length
-  const allSelected = ordered.length > 0 && selectedCount === ordered.length
+  const defaultOrdered = sortSubscriptionSources(sources)
+  const sourceById = new Map(defaultOrdered.map(s => [s.id, s]))
+
+  // Preserve exact user click order for selected sources (left-to-right = priority 1, 2, 3...)
+  const normalizedSelected: string[] = []
+  const selectedRank = new Map<string, number>()
+  for (const id of selected) {
+    if (!sourceById.has(id) || selectedRank.has(id)) continue
+    selectedRank.set(id, normalizedSelected.length)
+    normalizedSelected.push(id)
+  }
+
+  const defaultAllIds = defaultOrdered.map(s => s.id)
+  const selectedSources = normalizedSelected.map(id => sourceById.get(id)!).filter(Boolean)
+  const unselectedSources = defaultOrdered.filter(s => !selectedRank.has(s.id))
+  const selectedCount = selectedSources.length
+  const isDefaultAll = isDefaultSourceOrder(defaultOrdered, normalizedSelected)
 
   // Group counts for quick category toggles when a category has multiple instances (e.g. multiple PT sites)
   const multiGroups = (() => {
     const map = new Map<string, { type: string; label: string; ids: string[] }>()
-    for (const src of ordered) {
+    for (const src of defaultOrdered) {
       const ptype = (src.plugin_type || "other").trim().toLowerCase()
       const meta = subscriptionSourceTypeMeta(ptype)
       const existing = map.get(ptype)
@@ -122,23 +135,72 @@ export function SourceChipsPicker({
   })()
 
   const toggleOne = (id: string) => {
-    if (selectedSet.has(id)) {
-      onChange(selected.filter(item => item !== id))
+    if (selectedRank.has(id)) {
+      onChange(normalizedSelected.filter(item => item !== id))
     } else {
-      onChange([...selected, id])
+      onChange([...normalizedSelected, id])
     }
   }
 
   const toggleGroup = (ids: string[]) => {
-    const allInGroupSelected = ids.every(id => selectedSet.has(id))
+    const allInGroupSelected = ids.every(id => selectedRank.has(id))
     if (allInGroupSelected) {
       const drop = new Set(ids)
-      onChange(selected.filter(id => !drop.has(id)))
+      onChange(normalizedSelected.filter(id => !drop.has(id)))
     } else {
-      const merged = new Set(selected)
-      for (const id of ids) merged.add(id)
-      onChange(allIds.filter(id => merged.has(id)))
+      const next = [...normalizedSelected]
+      for (const id of ids) {
+        if (!selectedRank.has(id)) next.push(id)
+      }
+      onChange(next)
     }
+  }
+
+  const renderChip = (src: PrepareSourceOption, rankIdx?: number) => {
+    const active = rankIdx !== undefined
+    const meta = subscriptionSourceTypeMeta(src.plugin_type)
+    const isHexPool = src.id.toLowerCase() === "hexpool" || src.plugin_type.toLowerCase() === "hexpool"
+    const showTypeTag = !isHexPool && !src.name.toLowerCase().includes(meta.short.toLowerCase())
+    return (
+      <button
+        key={src.id}
+        type="button"
+        onClick={() => toggleOne(src.id)}
+        title={
+          active
+            ? `优先级第 ${rankIdx + 1} · ${meta.groupLabel} · ${src.name}（点击取消）`
+            : `${meta.groupLabel} · ${src.name}（点击加入第 ${selectedCount + 1} 顺位）`
+        }
+        className={cn(
+          "inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer",
+          active
+            ? isHexPool
+              ? "border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+              : "border-primary/45 bg-primary/10 text-foreground"
+            : "border-dashed border-border bg-background text-muted-foreground opacity-75 hover:border-primary/40 hover:opacity-100"
+        )}
+      >
+        <span
+          className={cn(
+            "flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full border px-1 text-[10px] font-semibold tabular-nums leading-none",
+            active
+              ? isHexPool
+                ? "border-emerald-600 bg-emerald-600 text-white dark:border-emerald-500 dark:bg-emerald-500"
+                : "border-primary bg-primary text-primary-foreground"
+              : "border-muted-foreground/40 bg-transparent text-transparent"
+          )}
+        >
+          {active ? rankIdx + 1 : ""}
+        </span>
+        {isHexPool && <Zap className="h-3 w-3 shrink-0" />}
+        {showTypeTag && (
+          <span className={cn("rounded border px-1 py-0 text-[9.5px] leading-4", meta.badgeClass)}>
+            {meta.short}
+          </span>
+        )}
+        <span className="max-w-[140px] truncate">{src.name}</span>
+      </button>
+    )
   }
 
   return (
@@ -146,29 +208,29 @@ export function SourceChipsPicker({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <span className="text-xs font-medium text-foreground">{label}</span>
-          {ordered.length > 0 && (
+          {defaultOrdered.length > 0 && (
             <span
               className={cn(
                 "rounded-full px-2 py-0.5 text-[10px] font-medium tabular-nums",
                 selectedCount === 0
                   ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                  : allSelected
+                  : isDefaultAll
                     ? "bg-primary/10 text-primary"
-                    : "bg-secondary text-muted-foreground"
+                    : "bg-sky-500/15 text-sky-700 dark:text-sky-300"
               )}
             >
               {selectedCount === 0
                 ? "未选择"
-                : allSelected
-                  ? `全选 ${ordered.length}/${ordered.length}`
-                  : `已选 ${selectedCount}/${ordered.length}`}
+                : isDefaultAll
+                  ? `默认顺序 ${defaultOrdered.length}/${defaultOrdered.length}`
+                  : `自定义顺位 ${selectedCount}/${defaultOrdered.length}`}
             </span>
           )}
         </div>
-        {ordered.length > 0 && (
+        {defaultOrdered.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5">
             {multiGroups.map(group => {
-              const count = group.ids.filter(id => selectedSet.has(id)).length
+              const count = group.ids.filter(id => selectedRank.has(id)).length
               const active = count === group.ids.length
               return (
                 <Button
@@ -177,7 +239,7 @@ export function SourceChipsPicker({
                   size="xs"
                   variant={active ? "secondary" : "outline"}
                   onClick={() => toggleGroup(group.ids)}
-                  title={active ? `点击取消全部 ${group.label}` : `点击全选 ${group.label}`}
+                  title={active ? `点击取消全部 ${group.label}` : `点击追加全部 ${group.label} 到顺位末尾`}
                 >
                   {group.label} {count}/{group.ids.length}
                 </Button>
@@ -187,10 +249,11 @@ export function SourceChipsPicker({
               type="button"
               size="xs"
               variant="outline"
-              disabled={allSelected}
-              onClick={() => onChange(allIds)}
+              disabled={isDefaultAll}
+              onClick={() => onChange(defaultAllIds)}
+              title="按系统推荐顺序全选（免费分享 → HexPool → 颠影 → 动漫/PT）"
             >
-              全选
+              恢复默认
             </Button>
             <Button
               type="button"
@@ -198,6 +261,7 @@ export function SourceChipsPicker({
               variant="ghost"
               disabled={selectedCount === 0}
               onClick={() => onChange([])}
+              title="清空后从 1 开始按点击顺序依次排定优先级"
             >
               清空
             </Button>
@@ -205,60 +269,30 @@ export function SourceChipsPicker({
         )}
       </div>
 
-      {ordered.length === 0 ? (
+      {defaultOrdered.length === 0 ? (
         <div className="rounded-xl border border-dashed border-border/80 bg-muted/20 px-3 py-2 text-[11px] text-muted-foreground">
           {emptyHint}
         </div>
       ) : (
         <>
-          <div className="flex flex-wrap gap-1.5">
-            {ordered.map(src => {
-              const active = selectedSet.has(src.id)
-              const meta = subscriptionSourceTypeMeta(src.plugin_type)
-              const isHexPool = src.id.toLowerCase() === "hexpool" || src.plugin_type.toLowerCase() === "hexpool"
-              const showTypeTag = !isHexPool && !src.name.toLowerCase().includes(meta.short.toLowerCase())
-              return (
-                <button
-                  key={src.id}
-                  type="button"
-                  onClick={() => toggleOne(src.id)}
-                  title={`${meta.groupLabel} · ${src.name}（点击${active ? "取消" : "勾选"}）`}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer",
-                    active
-                      ? isHexPool
-                        ? "border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-                        : "border-primary/45 bg-primary/10 text-foreground"
-                      : "border-border bg-background text-muted-foreground opacity-70 hover:border-primary/40 hover:opacity-100"
-                  )}
-                >
-                  {isHexPool ? (
-                    <Zap className="h-3 w-3 shrink-0" />
-                  ) : (
-                    <span
-                      className={cn(
-                        "flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border",
-                        active
-                          ? "border-primary bg-primary text-primary-foreground"
-                          : "border-muted-foreground/40 bg-transparent"
-                      )}
-                    >
-                      {active && <Check className="h-2.5 w-2.5" />}
-                    </span>
-                  )}
-                  {showTypeTag && (
-                    <span className={cn("rounded border px-1 py-0 text-[9.5px] leading-4", meta.badgeClass)}>
-                      {meta.short}
-                    </span>
-                  )}
-                  <span className="max-w-[140px] truncate">{src.name}</span>
-                </button>
-              )
-            })}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {selectedSources.map((src, idx) => renderChip(src, idx))}
+            {selectedSources.length > 0 && unselectedSources.length > 0 && (
+              <span
+                aria-hidden="true"
+                className="mx-0.5 h-5 w-px bg-border/80"
+                title="左侧为已选优先级队列，右侧为未选源"
+              />
+            )}
+            {unselectedSources.map(src => renderChip(src))}
           </div>
-          {selectedCount === 0 && (
+          {selectedCount === 0 ? (
             <p className="text-[11px] text-amber-600 dark:text-amber-400">
-              请至少选择一个订阅源后再提交
+              请依次点击选择订阅源（第 1 个点选的排最左优先级最高）
+            </p>
+          ) : (
+            <p className="text-[10.5px] text-muted-foreground">
+              从左到右为抓取优先级（1 最高），点击已选可取消、点击右侧未选会追加到顺位末尾；可点「清空」后从 1 依次重排。
             </p>
           )}
         </>

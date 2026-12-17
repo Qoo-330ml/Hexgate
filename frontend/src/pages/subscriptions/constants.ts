@@ -273,12 +273,12 @@ export function subscriptionSourceTypeMeta(pluginType?: string): SubscriptionSou
         order: 1,
         badgeClass: "bg-sky-500/12 text-sky-600 dark:text-sky-400 border-sky-500/25",
       }
-    case "dian115":
+    case "pansou":
       return {
-        short: "颠影",
-        groupLabel: "颠影插件",
+        short: "盘搜",
+        groupLabel: "PanSou",
         order: 2,
-        badgeClass: "bg-violet-500/12 text-violet-600 dark:text-violet-400 border-violet-500/25",
+        badgeClass: "bg-blue-500/12 text-blue-600 dark:text-blue-400 border-blue-500/25",
       }
     case "hexpool":
       return {
@@ -287,32 +287,32 @@ export function subscriptionSourceTypeMeta(pluginType?: string): SubscriptionSou
         order: 3,
         badgeClass: "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border-emerald-500/25",
       }
-    case "pansou":
+    case "dian115":
       return {
-        short: "盘搜",
-        groupLabel: "PanSou",
+        short: "颠影",
+        groupLabel: "颠影插件",
         order: 4,
-        badgeClass: "bg-blue-500/12 text-blue-600 dark:text-blue-400 border-blue-500/25",
+        badgeClass: "bg-violet-500/12 text-violet-600 dark:text-violet-400 border-violet-500/25",
       }
     case "anime":
       return {
         short: "动漫",
         groupLabel: "动漫 BT",
-        order: 5,
+        order: 6,
         badgeClass: "bg-pink-500/12 text-pink-600 dark:text-pink-400 border-pink-500/25",
       }
     case "pt":
       return {
         short: "PT",
         groupLabel: "PT 站点",
-        order: 6,
+        order: 7,
         badgeClass: "bg-amber-500/12 text-amber-600 dark:text-amber-400 border-amber-500/25",
       }
     default:
       return {
-        short: norm ? norm.toUpperCase() : "源",
-        groupLabel: norm || "其他源",
-        order: 9,
+        short: norm ? norm.toUpperCase() : "插件",
+        groupLabel: norm || "其他插件",
+        order: 5,
         badgeClass: "bg-muted text-muted-foreground border-border",
       }
   }
@@ -327,26 +327,46 @@ export function sortSubscriptionSources(sources: PrepareSourceOption[]): Prepare
   })
 }
 
+export function isDefaultSourceOrder(
+  availableSources: PrepareSourceOption[],
+  selectedIds: string[]
+): boolean {
+  const defaultIds = sortSubscriptionSources(availableSources).map(s => s.id)
+  if (defaultIds.length === 0) return selectedIds.length === 0
+  if (selectedIds.length !== defaultIds.length) return false
+  return defaultIds.every((id, idx) => selectedIds[idx] === id)
+}
+
 export function resolveSelectedSourceIds(
   availableSources: PrepareSourceOption[],
   boundSourceIds?: string[]
 ): string[] {
   if (availableSources.length === 0) return []
+  const defaultOrdered = sortSubscriptionSources(availableSources)
   const bound = (boundSourceIds || []).map(s => s.trim().toLowerCase()).filter(Boolean)
   if (bound.length === 0) {
-    return availableSources.map(s => s.id)
+    return defaultOrdered.map(s => s.id)
   }
-  const boundSet = new Set(bound)
-  return availableSources
-    .filter(src => {
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const token of bound) {
+    for (const src of defaultOrdered) {
+      if (seen.has(src.id)) continue
       const id = src.id.trim().toLowerCase()
       const name = src.name.trim().toLowerCase()
       const ptype = src.plugin_type.trim().toLowerCase()
-      if (boundSet.has(id) || boundSet.has(name) || boundSet.has(ptype)) return true
-      if (id === "hexpool" && boundSet.has("hexpool_rapid")) return true
-      return false
-    })
-    .map(src => src.id)
+      const matched =
+        token === id ||
+        token === name ||
+        token === ptype ||
+        (id === "hexpool" && token === "hexpool_rapid")
+      if (matched) {
+        seen.add(src.id)
+        result.push(src.id)
+      }
+    }
+  }
+  return result
 }
 
 export function buildSourceIdsPayload(
@@ -354,10 +374,17 @@ export function buildSourceIdsPayload(
   selectedIds: string[]
 ): string[] {
   if (availableSources.length === 0) return []
-  const selectedSet = new Set(selectedIds.map(id => id.trim()).filter(Boolean))
-  const validSelected = availableSources.filter(s => selectedSet.has(s.id)).map(s => s.id)
-  if (validSelected.length === availableSources.length) {
+  const byId = new Map(availableSources.map(s => [s.id, s]))
+  const validOrdered: string[] = []
+  const seen = new Set<string>()
+  for (const rawId of selectedIds) {
+    const id = rawId.trim()
+    if (!id || seen.has(id) || !byId.has(id)) continue
+    seen.add(id)
+    validOrdered.push(id)
+  }
+  if (isDefaultSourceOrder(availableSources, validOrdered)) {
     return []
   }
-  return validSelected
+  return validOrdered
 }
