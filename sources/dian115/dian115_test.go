@@ -740,7 +740,7 @@ func TestFlexibleResourceDetailDecodingAndQuerySigFallback(t *testing.T) {
 								"resolution": "4K",
 								"video_codec": "H.265",
 								"frame_rate": 24,
-								"chn_sub": "内嵌"
+								"chn_sub": true
 							}
 						},
 						{
@@ -748,7 +748,8 @@ func TestFlexibleResourceDetailDecodingAndQuerySigFallback(t *testing.T) {
 							"status": "active",
 							"share_kind": "115",
 							"unlock_cost": 5,
-							"file_name": "广州风云 1-6集",
+							"file_name": "广州风云 - S01E01 - 第01集.4K.HEVC.mkv etc 6 files",
+							"episode_count": 6,
 							"file_list": "[\"广州风云.S01E01.mkv\"]",
 							"tag_decoded": []
 						}
@@ -791,6 +792,15 @@ func TestFlexibleResourceDetailDecodingAndQuerySigFallback(t *testing.T) {
 	}
 	if len(res.Items[1].FilesHint) != 1 || res.Items[1].FilesHint[0] != "广州风云.S01E01.mkv" {
 		t.Fatalf("unexpected decoded stringified file_list: %+v", res.Items[1].FilesHint)
+	}
+	if strings.Contains(strings.ToLower(res.Items[0].Title), "true") || !strings.Contains(res.Items[0].Title, "中字") {
+		t.Fatalf("expected boolean chn_sub to render as 中字 without literal true, got %q", res.Items[0].Title)
+	}
+	if !strings.Contains(res.Items[0].Title, "S01E01-E04") {
+		t.Fatalf("expected multi-episode range S01E01-E04 in title, got %q", res.Items[0].Title)
+	}
+	if !strings.Contains(res.Items[1].Title, "S01E01-E06") {
+		t.Fatalf("expected inferred range S01E01-E06 from episode_count=6 in title, got %q", res.Items[1].Title)
 	}
 	// Note: 1st resource-detail attempt fails sig, 2nd waits minInterval (~2s), while the 2 handshake calls do NOT wait 2s each.
 	if elapsed > 4500*time.Millisecond {

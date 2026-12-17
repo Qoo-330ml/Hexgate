@@ -344,6 +344,41 @@ func resolveShareSeason(sh portalShare, mediaType string, fallbackSeason int) in
 	return fallbackSeason
 }
 
+func resolveShareEpisodeRange(sh portalShare, baseTitle string) (minEp, maxEp int) {
+	if len(sh.Episodes) > 0 {
+		for _, ep := range sh.Episodes {
+			if ep <= 0 {
+				continue
+			}
+			if minEp == 0 || ep < minEp {
+				minEp = ep
+			}
+			if ep > maxEp {
+				maxEp = ep
+			}
+		}
+		if maxEp > minEp && minEp > 0 {
+			return minEp, maxEp
+		}
+	}
+	if count := int(sh.EpisodeCount); count > 1 {
+		lower := strings.ToLower(baseTitle)
+		if strings.Contains(lower, "e01") || strings.Contains(baseTitle, "第01集") || strings.Contains(baseTitle, "第1集") {
+			return 1, count
+		}
+	}
+	return 0, 0
+}
+
+func isLiteralBoolString(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "true", "false":
+		return true
+	default:
+		return false
+	}
+}
+
 func buildShareTitleAndSubtitle(res portalResource, sh portalShare, mediaType string, querySeason int) (string, string) {
 	resTitle := string(res.Title)
 	baseTitle := firstNonEmpty(string(sh.TitleOverride), string(sh.OfflineTitle), string(sh.FileName), string(sh.ResourceTitle), resTitle)
@@ -356,7 +391,7 @@ func buildShareTitleAndSubtitle(res portalResource, sh portalShare, mediaType st
 	var specs []string
 	addSpec := func(val string) {
 		v := strings.TrimSpace(val)
-		if v == "" {
+		if v == "" || isLiteralBoolString(v) {
 			return
 		}
 		if !strings.Contains(baseLower, strings.ToLower(v)) {
@@ -364,9 +399,16 @@ func buildShareTitleAndSubtitle(res portalResource, sh portalShare, mediaType st
 		}
 	}
 
+	minEp, maxEp := 0, 0
 	if mediaType == "tv" {
 		sNum := resolveShareSeason(sh, mediaType, querySeason)
-		if sNum > 0 {
+		minEp, maxEp = resolveShareEpisodeRange(sh, baseTitle)
+		if sNum > 0 && maxEp > minEp {
+			rangeTag := fmt.Sprintf("S%02dE%02d-E%02d", sNum, minEp, maxEp)
+			if !strings.Contains(baseLower, strings.ToLower(rangeTag)) {
+				specs = append(specs, rangeTag)
+			}
+		} else if sNum > 0 {
 			sTag := fmt.Sprintf("S%02d", sNum)
 			if !strings.Contains(baseLower, strings.ToLower(sTag)) && !strings.Contains(baseTitle, fmt.Sprintf("第%d季", sNum)) {
 				specs = append(specs, sTag)
@@ -381,8 +423,17 @@ func buildShareTitleAndSubtitle(res portalResource, sh portalShare, mediaType st
 	addSpec(sh.TagDecoded.FrameRate)
 
 	subtitleLabel := strings.TrimSpace(string(sh.SubtitleLabel))
-	if bool(sh.HasChineseSubtitle) || sh.TagDecoded.ChnSub != "" || strings.Contains(subtitleLabel, "中") {
-		subTag := firstNonEmpty(sh.TagDecoded.ChnSub, subtitleLabel, "中字")
+	chnSubRaw := strings.TrimSpace(sh.TagDecoded.ChnSub)
+	chnSubBool := strings.EqualFold(chnSubRaw, "true") || chnSubRaw == "1"
+	if bool(sh.HasChineseSubtitle) || chnSubBool || (chnSubRaw != "" && !strings.EqualFold(chnSubRaw, "false") && chnSubRaw != "0") || strings.Contains(subtitleLabel, "中") {
+		subTag := ""
+		if chnSubRaw != "" && !isLiteralBoolString(chnSubRaw) && chnSubRaw != "1" && chnSubRaw != "0" {
+			subTag = chnSubRaw
+		} else if strings.Contains(subtitleLabel, "中") {
+			subTag = subtitleLabel
+		} else {
+			subTag = "中字"
+		}
 		if !strings.Contains(baseLower, "中字") && !strings.Contains(baseLower, "中英") && !strings.Contains(baseLower, strings.ToLower(subTag)) {
 			specs = append(specs, subTag)
 		}
@@ -397,7 +448,9 @@ func buildShareTitleAndSubtitle(res portalResource, sh portalShare, mediaType st
 	if totalSizeHuman := strings.TrimSpace(string(sh.TotalSizeHuman)); totalSizeHuman != "" {
 		subParts = append(subParts, totalSizeHuman)
 	}
-	if int(sh.EpisodeCount) > 0 {
+	if maxEp > minEp {
+		subParts = append(subParts, fmt.Sprintf("第%d-%d集", minEp, maxEp))
+	} else if int(sh.EpisodeCount) > 0 {
 		subParts = append(subParts, fmt.Sprintf("%d 集", int(sh.EpisodeCount)))
 	} else if len(sh.FileList) > 0 {
 		subParts = append(subParts, fmt.Sprintf("%d 个文件", len(sh.FileList)))

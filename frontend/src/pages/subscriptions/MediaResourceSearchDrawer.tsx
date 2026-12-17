@@ -121,14 +121,14 @@ function formatSeasonEpBadge(item: ActiveSearchResultItem): string {
   const eps = item.parsed?.episodes || []
   if (s <= 0 && eps.length === 0) return ""
   const sStr = s > 0 ? `S${String(s).padStart(2, "0")}` : ""
-  if (item.parsed?.is_season_pack) {
-    return sStr ? `${sStr} 全季` : "全季"
+  if (eps.length > 1) {
+    return `${sStr}E${String(eps[0]).padStart(2, "0")}-E${String(eps[eps.length - 1]).padStart(2, "0")}`
   }
   if (eps.length === 1) {
     return `${sStr}E${String(eps[0]).padStart(2, "0")}`
   }
-  if (eps.length > 1) {
-    return `${sStr}E${String(eps[0]).padStart(2, "0")}-E${String(eps[eps.length - 1]).padStart(2, "0")}`
+  if (item.parsed?.is_season_pack) {
+    return sStr ? `${sStr} 全季` : "全季"
   }
   return sStr
 }
