@@ -150,19 +150,39 @@ function ExtensionsSettingsCombined({ initialTab = "general" }: { initialTab?: E
       options={[
         {
           value: "general",
-          label: sourceCounts ? `网盘与动漫源 (${sourceCounts.general})` : "网盘与动漫源",
+          label: (
+            <>
+              <span className="sm:hidden">网盘源{sourceCounts ? ` (${sourceCounts.general})` : ""}</span>
+              <span className="hidden sm:inline">{sourceCounts ? `网盘与动漫源 (${sourceCounts.general})` : "网盘与动漫源"}</span>
+            </>
+          ),
         },
         {
           value: "pt",
-          label: sourceCounts ? `PT 站点 (${sourceCounts.pt})` : "PT 站点",
+          label: (
+            <>
+              <span className="sm:hidden">PT{sourceCounts ? ` (${sourceCounts.pt})` : ""}</span>
+              <span className="hidden sm:inline">{sourceCounts ? `PT 站点 (${sourceCounts.pt})` : "PT 站点"}</span>
+            </>
+          ),
         },
         {
           value: "downloaders",
-          label: downloaderCount !== null ? `下载器与硬链 (${downloaderCount})` : "下载器与硬链",
+          label: (
+            <>
+              <span className="sm:hidden">下载器{downloaderCount !== null ? ` (${downloaderCount})` : ""}</span>
+              <span className="hidden sm:inline">{downloaderCount !== null ? `下载器与硬链 (${downloaderCount})` : "下载器与硬链"}</span>
+            </>
+          ),
         },
         {
           value: "hexpool",
-          label: "HexPool 协作",
+          label: (
+            <>
+              <span className="sm:hidden">HexPool</span>
+              <span className="hidden sm:inline">HexPool 协作</span>
+            </>
+          ),
         },
       ]}
       className="w-fit max-w-full overflow-x-auto"

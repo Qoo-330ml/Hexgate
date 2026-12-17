@@ -46,8 +46,8 @@ const TaskCard = memo(function TaskCard({
 }: TaskCardProps) {
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-3">
-        <label className="flex cursor-pointer items-center gap-2 text-sm font-medium">
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <label className="flex min-w-0 cursor-pointer items-center gap-2 whitespace-nowrap text-sm font-medium">
           <Switch checked={task.enabled} onCheckedChange={v => onUpdateTask(index, "enabled", v)} />
           启用任务
         </label>
@@ -58,6 +58,7 @@ const TaskCard = memo(function TaskCard({
             { value: "local", label: "本地整理" },
           ]}
           onChange={value => onUpdateTask(index, "task_type", value)}
+          className="shrink-0"
         />
       </div>
 
@@ -221,8 +222,8 @@ const TaskCard = memo(function TaskCard({
             <Switch checked={task.dry_run} onCheckedChange={v => onUpdateTask(index, "dry_run", v)} />
           </label>
           {task.task_type === "local" && (
-            <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
-              <label className="flex cursor-pointer items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-sm">
+              <label className="flex min-w-0 cursor-pointer items-center gap-2">
                 <Switch
                   checked={Boolean(task.metadata?.enabled)}
                   onCheckedChange={v => onUpdateTaskMetadata(index, "enabled", v)}
@@ -233,6 +234,7 @@ const TaskCard = memo(function TaskCard({
                 type="button"
                 size="xs"
                 variant="outline"
+                className="shrink-0"
                 onClick={() => onOpenMetadataSettings(index)}
               >
                 <Settings className="h-3.5 w-3.5" />

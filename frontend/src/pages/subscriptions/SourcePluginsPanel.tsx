@@ -1053,10 +1053,10 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
                     </button>
                   ))}
                 </div>
-                <div className="relative">
-                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+                <div className="relative w-full sm:w-auto">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
                   <Input
-                    className="h-7 w-40 pl-7.5 text-xs"
+                    className="h-8 sm:h-7 w-full sm:w-40 pl-7.5 text-xs"
                     placeholder="搜索名称或站点..."
                     value={generalSearch}
                     onChange={e => setGeneralSearch(e.target.value)}
@@ -1266,10 +1266,10 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
                       </button>
                     ))}
                   </div>
-                  <div className="relative">
-                    <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+                  <div className="relative w-full sm:w-auto">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
                     <Input
-                      className="h-7 w-40 pl-7.5 text-xs"
+                      className="h-8 sm:h-7 w-full sm:w-40 pl-7.5 text-xs"
                       placeholder="筛选站点..."
                       value={ptSearch}
                       onChange={e => setPtSearch(e.target.value)}
@@ -1569,7 +1569,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
         }}
         title={editingId ? `编辑：${name || "资源源"}` : `新增 ${selectedPlugin?.manifest.display_name || "资源源"}`}
         description="所有凭据仅保存在本机配置中"
-        width="max-w-xl"
+        width="576px"
       >
         <div className="flex flex-col gap-4 pb-2 text-xs">
           {/* Core Identity & Switch */}

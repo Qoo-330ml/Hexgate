@@ -261,7 +261,7 @@ export default function PrepareSubscriptionDialog({
                           <Input
                             type="number"
                             min={0}
-                            className="h-7 w-16 text-xs"
+                            className="h-8 w-20 px-2 py-1 text-center text-xs font-mono"
                             value={waitHours}
                             onChange={e => {
                               const v = parseWaitHoursInput(e.target.value)

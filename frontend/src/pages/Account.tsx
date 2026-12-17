@@ -785,7 +785,7 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
                     <ChevronDown className="h-3 w-3 opacity-80" />
                   </Button>
                   {addPluginMenuOpen && (
-                    <div className="absolute right-0 top-8 z-30 w-56 rounded-xl border border-border bg-card p-1.5 shadow-xl">
+                    <div className="absolute left-0 sm:left-auto sm:right-0 top-8 z-30 w-56 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-card p-1.5 shadow-xl">
                       <div className="px-2 py-1 text-[10.5px] font-semibold text-muted-foreground">选择已加载网盘驱动</div>
                       {storageMeta.availablePlugins.map(plug => (
                         <button

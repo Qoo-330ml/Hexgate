@@ -974,13 +974,13 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
                     {publishDirs.map(dir => (
                       <span
                         key={dir}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs"
+                        className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs"
                       >
-                        <Folder className="h-3.5 w-3.5 text-amber-500" />
-                        {dir}
+                        <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                        <span className="min-w-0 break-all">{dir}</span>
                         <button
                           type="button"
-                          className="text-muted-foreground hover:text-destructive"
+                          className="shrink-0 text-muted-foreground hover:text-destructive"
                           onClick={() => removePublishDir(dir)}
                           title="移除目录"
                         >
@@ -1008,13 +1008,16 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
               <button
                 type="button"
                 onClick={() => setShowSharesList(prev => !prev)}
-                className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+                className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted/50 hover:text-foreground"
               >
-                <span className="inline-flex items-center gap-1.5">
-                  {showSharesList ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                  管理已共享文件（{status?.published_count ?? shares.length}）
+                <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                  {showSharesList ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+                  <span className="truncate">管理已共享文件（{status?.published_count ?? shares.length}）</span>
                 </span>
-                <span className="text-[11px] font-normal">{showSharesList ? "收起" : "展开查看或单独下架"}</span>
+                <span className="shrink-0 text-[11px] font-normal">
+                  <span className="sm:hidden">{showSharesList ? "收起" : "展开"}</span>
+                  <span className="hidden sm:inline">{showSharesList ? "收起" : "展开查看或单独下架"}</span>
+                </span>
               </button>
 
               {showSharesList && (
@@ -1213,10 +1216,10 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
           </CardHeader>
           <CardContent className="space-y-4 text-xs">
             {/* Master Enable */}
-            <div className="flex items-center justify-between rounded-md border border-border px-3 py-2.5">
-              <div>
+            <div className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2.5">
+              <div className="min-w-0 flex-1">
                 <div className="font-medium">启用 HexPool</div>
-                <div className="text-[11px] text-muted-foreground">
+                <div className="text-[11px] text-muted-foreground break-words">
                   {isJoined ? `当前节点：${cfg.node_name || cfg.node_id}` : "接入网关后即可启用"}
                 </div>
               </div>
@@ -1345,16 +1348,16 @@ export default function HexPoolPage({ mode = "workspace" }: { mode?: "workspace"
             </div>
 
             <div className="space-y-2">
-              <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
-                <div>
+              <div className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2">
+                <div className="min-w-0 flex-1">
                   <div className="font-medium">允许协助圈内算签</div>
                   <div className="text-[11px] text-muted-foreground">低优先级后台执行，关闭后仅接收不协助</div>
                 </div>
                 <Switch checked={cfg.assist_enabled} onCheckedChange={v => setCfg(prev => ({ ...prev, assist_enabled: v }))} />
               </div>
 
-              <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
-                <div>
+              <div className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2">
+                <div className="min-w-0 flex-1">
                   <div className="font-medium">入盘后自动整理 / 生成 STRM</div>
                   <div className="text-[11px] text-muted-foreground">接收目录命中整理任务时自动触发整理</div>
                 </div>

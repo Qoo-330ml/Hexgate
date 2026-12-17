@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from "react"
+import { createPortal } from "react-dom"
 import {
   AppWindow,
   CheckCircle2,
@@ -803,11 +804,11 @@ export default function StoragePoolSection({
                       </div>
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-0.5">
+                    <div className="flex shrink-0 items-center gap-1 sm:gap-0.5">
                       <Button
                         variant="ghost"
                         size="icon-sm"
-                        className="h-6 w-6"
+                        className="h-7 w-7 sm:h-6 sm:w-6"
                         disabled={isTesting}
                         title="测试连接"
                         onClick={() => void testInstance(index)}
@@ -817,7 +818,7 @@ export default function StoragePoolSection({
                       <Button
                         variant="ghost"
                         size="icon-sm"
-                        className="h-6 w-6"
+                        className="h-7 w-7 sm:h-6 sm:w-6"
                         title="配置参数与宿主策略"
                         onClick={() => setDrawerState({ index, subTab: "config" })}
                       >
@@ -831,7 +832,7 @@ export default function StoragePoolSection({
                       <Button
                         variant="ghost"
                         size="icon-sm"
-                        className="h-6 w-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                        className="hidden sm:inline-flex h-6 w-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                         title="删除该实例"
                         onClick={() => removeInstance(index)}
                       >
@@ -969,7 +970,7 @@ export default function StoragePoolSection({
                       </button>
 
                       {bindMenuIndex === index && (
-                        <div className="absolute right-0 bottom-7 z-30 w-44 rounded-xl border border-border bg-card p-1.5 shadow-xl">
+                        <div className="absolute left-0 sm:left-auto sm:right-0 bottom-full mb-1.5 z-30 w-44 max-w-[calc(100vw-3rem)] rounded-xl border border-border bg-card p-1.5 shadow-xl">
                           {availableUsers.length > 0 ? (
                             <div className="flex max-h-48 flex-col gap-0.5 overflow-y-auto">
                               {availableUsers.map(u => {
@@ -1117,8 +1118,8 @@ export default function StoragePoolSection({
       </aside>
 
       {/* Slide-over Storage Instance Configuration Drawer */}
-      {drawerState && drawerInst && drawerManifest && (
-        <div className="fixed inset-0 z-50">
+      {drawerState && drawerInst && drawerManifest && createPortal(
+        <div className="fixed inset-0 z-[998]">
           <div
             className="absolute inset-0 bg-slate-950/35 backdrop-blur-[2px]"
             onClick={() => setDrawerState(null)}
@@ -1126,10 +1127,10 @@ export default function StoragePoolSection({
           <aside
             role="dialog"
             aria-label="网盘插件实例配置"
-            className="fixed inset-y-3 right-3 z-10 flex w-[min(540px,calc(100vw-24px))] flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-2xl"
+            className="fixed inset-0 sm:inset-y-3 sm:right-3 sm:left-auto z-10 flex w-full sm:w-[min(540px,calc(100vw-24px))] flex-col overflow-hidden sm:rounded-2xl border-l sm:border border-border bg-card shadow-2xl"
           >
             {/* Drawer Header */}
-            <div className="flex items-center justify-between gap-3 border-b border-border/80 px-4 py-3.5">
+            <div className="pt-safe flex items-center justify-between gap-3 border-b border-border/80 px-4 py-3.5">
               <div className="flex min-w-0 items-center gap-2.5">
                 <div className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg text-[11px] font-bold text-white ${getDriverBadgeColor(drawerType)}`}>
                   {getDriverShort(drawerType, drawerManifest.display_name)}
@@ -1156,17 +1157,33 @@ export default function StoragePoolSection({
             </div>
 
             {/* Sub-tab bar */}
-            <div className="flex items-center justify-between gap-2 border-b border-border/70 px-4 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-2.5">
               <SegmentedControl
                 value={drawerState.subTab}
                 options={[
-                  { value: "config", label: "连接与插件参数" },
-                  { value: "policy", label: "宿主限流与绑定" },
+                  {
+                    value: "config",
+                    label: (
+                      <>
+                        <span className="sm:hidden">连接参数</span>
+                        <span className="hidden sm:inline">连接与插件参数</span>
+                      </>
+                    ),
+                  },
+                  {
+                    value: "policy",
+                    label: (
+                      <>
+                        <span className="sm:hidden">限流与绑定</span>
+                        <span className="hidden sm:inline">宿主限流与绑定</span>
+                      </>
+                    ),
+                  },
                 ]}
                 onChange={v => setDrawerState(prev => (prev ? { ...prev, subTab: v as "config" | "policy" } : null))}
               />
               {testResults[drawerState.index] && (
-                <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                <span className={`inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
                   testResults[drawerState.index].ok
                     ? "bg-success/12 text-success"
                     : "bg-destructive/12 text-destructive"
@@ -1483,7 +1500,7 @@ export default function StoragePoolSection({
             </div>
 
             {/* Drawer Footer */}
-            <div className="flex items-center justify-between gap-2 border-t border-border/80 bg-muted/30 px-4 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/80 bg-muted/30 px-4 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom,0px))]">
               <Button
                 variant="ghost"
                 size="xs"
@@ -1493,7 +1510,7 @@ export default function StoragePoolSection({
                 <Trash2 className="h-3.5 w-3.5" />
                 删除实例
               </Button>
-              <div className="flex items-center gap-1.5">
+              <div className="ml-auto flex items-center gap-1.5">
                 <Button
                   variant="outline"
                   size="xs"
@@ -1510,7 +1527,8 @@ export default function StoragePoolSection({
               </div>
             </div>
           </aside>
-        </div>
+        </div>,
+        document.body
       )}
 
       <PluginActionModal

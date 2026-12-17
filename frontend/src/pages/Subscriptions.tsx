@@ -1001,12 +1001,12 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                       )}
                       <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/40 to-transparent" />
 
-                      <span className="absolute left-2 top-2 rounded-full border border-white/15 bg-black/55 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
+                      <span className="absolute left-1.5 top-1.5 sm:left-2 sm:top-2 rounded-full border border-white/15 bg-black/55 px-1.5 sm:px-2 py-0.5 text-[9.5px] sm:text-[10px] font-semibold text-white backdrop-blur-md">
                         {item.kind === "movie" ? "电影" : "剧集"}
                       </span>
 
                       {item.emby_episode_count ? (
-                        <span className="absolute right-2 top-2 rounded-full bg-emerald-500/85 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
+                        <span className="absolute right-1.5 top-1.5 sm:right-2 sm:top-2 rounded-full bg-emerald-500/85 px-1.5 sm:px-2 py-0.5 text-[9.5px] sm:text-[10px] font-semibold text-white backdrop-blur-md">
                           Emby {item.emby_episode_count}集
                         </span>
                       ) : null}
@@ -1106,9 +1106,9 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
               })}
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto">
               <Input
-                className="h-8 w-36 sm:w-44 text-xs"
+                className="h-8 min-w-0 flex-1 sm:w-44 sm:flex-none text-xs"
                 placeholder="筛选已订阅..."
                 value={localQuery}
                 onChange={e => setLocalQuery(e.target.value)}
@@ -1419,7 +1419,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                       void openDetail(sub.id)
                     }}
                     className={cn(
-                      "group relative flex gap-3.5 overflow-hidden rounded-[18px] border bg-card p-3.5 shadow-[var(--hg-shadow-card)] transition-all duration-200 cursor-pointer hover:-translate-y-0.5 hover:border-primary/35 hover:shadow-[0_10px_28px_rgba(0,0,0,0.08),0_2px_6px_rgba(0,0,0,0.04)] dark:hover:shadow-[0_14px_36px_rgba(0,0,0,0.55),0_0_0_1px_rgba(255,255,255,0.12)]",
+                      "group relative flex gap-2.5 sm:gap-3.5 overflow-hidden rounded-[18px] border bg-card p-2.5 sm:p-3.5 shadow-[var(--hg-shadow-card)] transition-all duration-200 cursor-pointer hover:-translate-y-0.5 hover:border-primary/35 hover:shadow-[0_10px_28px_rgba(0,0,0,0.08),0_2px_6px_rgba(0,0,0,0.04)] dark:hover:shadow-[0_14px_36px_rgba(0,0,0,0.55),0_0_0_1px_rgba(255,255,255,0.12)]",
                       isSelected ? "border-primary ring-2 ring-primary/25" : "border-border"
                     )}
                   >
@@ -1431,7 +1431,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                     />
 
                     {/* Poster with Frosted Status Pill */}
-                    <div className="relative h-[118px] w-[80px] shrink-0 overflow-hidden rounded-xl bg-muted shadow-[0_6px_16px_rgba(0,0,0,0.14)]">
+                    <div className="relative h-[98px] w-[66px] sm:h-[118px] sm:w-[80px] shrink-0 overflow-hidden rounded-xl bg-muted shadow-[0_6px_16px_rgba(0,0,0,0.14)]">
                       {sub.poster_path ? (
                         <img
                           src={`${TMDB_IMAGE_BASE}${sub.poster_path}`}
@@ -1464,7 +1464,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                           <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
                             <span
                               className={cn(
-                                "inline-flex max-w-[116px] shrink-0 items-center truncate rounded-full border px-2 py-0.5 text-[10.5px] font-medium",
+                                "inline-flex max-w-[92px] sm:max-w-[116px] shrink-0 items-center truncate rounded-full border px-2 py-0.5 text-[10.5px] font-medium",
                                 sub.selection_mode === "rule"
                                   ? "border-violet-500/25 bg-violet-500/10 text-violet-600 dark:text-violet-400"
                                   : "border-border bg-background/80 text-muted-foreground"
@@ -1571,27 +1571,27 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                           )}
                         </div>
 
-                        <div className="flex items-center justify-between pt-0.5 text-[11px] text-muted-foreground">
-                          <div className="flex items-center gap-2.5 tabular-nums">
+                        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 pt-0.5 text-[11px] text-muted-foreground">
+                          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
                             {sub.missing_units > 0 && (
-                              <span className="inline-flex items-center gap-1">
+                              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap">
                                 <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
                                 缺口 {sub.missing_units}
                               </span>
                             )}
                             {sub.waiting_units > 0 && (
-                              <span className="inline-flex items-center gap-1">
+                              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap">
                                 <span className="h-1.5 w-1.5 rounded-full bg-sky-500" />
                                 等待 {sub.waiting_units}
                               </span>
                             )}
                             {sub.missing_units === 0 && sub.waiting_units === 0 && (
-                              <span>目标已达标</span>
+                              <span className="whitespace-nowrap">目标已达标</span>
                             )}
                           </div>
 
                           <div
-                            className="flex items-center gap-0.5 opacity-85 transition-opacity sm:opacity-50 sm:group-hover:opacity-100"
+                            className="ml-auto flex shrink-0 items-center gap-0.5 opacity-85 transition-opacity sm:opacity-50 sm:group-hover:opacity-100"
                             onClick={e => e.stopPropagation()}
                           >
                             <Button

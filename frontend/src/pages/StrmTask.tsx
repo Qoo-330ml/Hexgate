@@ -255,10 +255,10 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-medium text-muted-foreground">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="text-xs font-medium text-muted-foreground break-words">
             共 {config.strm.tasks.length} 个 STRM 任务 · 默认输出至{" "}
-            <span className="font-mono text-foreground">{defaultOutRoot}</span>
+            <span className="break-all font-mono text-foreground">{defaultOutRoot}</span>
           </span>
         </div>
         <div className="flex items-center gap-2">

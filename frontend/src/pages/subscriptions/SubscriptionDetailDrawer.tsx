@@ -393,12 +393,21 @@ export default function SubscriptionDetailDrawer({
             value={tab}
             onChange={setTab}
             options={[
-              { value: "episodes", label: "分集与单集排障" },
+              {
+                value: "episodes",
+                label: (
+                  <>
+                    <span className="sm:hidden">分集排障</span>
+                    <span className="hidden sm:inline">分集与单集排障</span>
+                  </>
+                ),
+              },
               {
                 value: "timeline",
                 label: (
                   <span className="inline-flex items-center gap-1">
-                    投放流水 &amp; 分享
+                    <span className="sm:hidden">流水分享</span>
+                    <span className="hidden sm:inline">投放流水 &amp; 分享</span>
                     {unifiedTimeline.length > 0 && (
                       <span className="rounded-full bg-primary/12 px-1.5 text-[10px] font-semibold text-primary tabular-nums">
                         {unifiedTimeline.length}
@@ -407,7 +416,15 @@ export default function SubscriptionDetailDrawer({
                   </span>
                 ),
               },
-              { value: "policy", label: "策略与获取通道" },
+              {
+                value: "policy",
+                label: (
+                  <>
+                    <span className="sm:hidden">策略通道</span>
+                    <span className="hidden sm:inline">策略与获取通道</span>
+                  </>
+                ),
+              },
             ]}
             className="w-full justify-start overflow-x-auto"
           />
@@ -551,19 +568,24 @@ export default function SubscriptionDetailDrawer({
                                   type="button"
                                   onClick={() => setSelectedWantedId(w.id)}
                                   className={cn(
-                                    "flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-[11.5px] transition-colors cursor-pointer hover:bg-primary/[0.04]",
+                                    "flex w-full flex-col gap-1 px-2.5 py-2 text-left text-[11.5px] transition-colors cursor-pointer hover:bg-primary/[0.04] sm:flex-row sm:items-center sm:justify-between sm:gap-2",
                                     isSelected && "bg-primary/[0.08]"
                                   )}
                                 >
-                                  <div className="flex min-w-0 items-center gap-2">
-                                    <span className="w-10 shrink-0 font-mono font-semibold text-foreground tabular-nums">
-                                      {epLabel}
-                                    </span>
-                                    <span className="truncate text-foreground/90" title={w.episode_name || undefined}>
-                                      {w.episode_name || (detail.kind === "movie" ? detail.title : `第 ${w.episode_number} 集`)}
-                                    </span>
+                                  <div className="flex w-full min-w-0 items-center justify-between gap-2 sm:w-auto sm:flex-1">
+                                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                                      <span className="w-9 shrink-0 font-mono font-semibold text-foreground tabular-nums sm:w-10">
+                                        {epLabel}
+                                      </span>
+                                      <span className="min-w-0 flex-1 truncate text-foreground/90" title={w.episode_name || undefined}>
+                                        {w.episode_name || (detail.kind === "movie" ? detail.title : `第 ${w.episode_number} 集`)}
+                                      </span>
+                                    </div>
+                                    <Badge variant={stMeta.variant} className="shrink-0 text-[10px] sm:hidden">
+                                      {stMeta.label}
+                                    </Badge>
                                   </div>
-                                  <div className="flex shrink-0 items-center gap-2">
+                                  <div className="flex shrink-0 items-center gap-2 pl-11 sm:pl-0">
                                     <span
                                       className={cn(
                                         "text-[11px] tabular-nums",
@@ -572,7 +594,7 @@ export default function SubscriptionDetailDrawer({
                                     >
                                       {w.air_date ? formatScheduleDayLabel(w.air_date, todayStr) : "日期待定"}
                                     </span>
-                                    <Badge variant={stMeta.variant} className="text-[10px]">
+                                    <Badge variant={stMeta.variant} className="hidden text-[10px] sm:inline-flex">
                                       {stMeta.label}
                                     </Badge>
                                   </div>
@@ -763,30 +785,32 @@ export default function SubscriptionDetailDrawer({
                     可绑定一条或多条网盘分享链接，定时仅挑缺集增量秒存，失效时自动换链。
                   </p>
                 )}
-                <div className="flex flex-wrap gap-1.5 pt-1">
+                <div className="flex flex-col gap-1.5 pt-1 sm:flex-row sm:items-center">
                   <Input
-                    className="h-8 flex-1 min-w-[180px] text-xs"
+                    className="h-9 sm:h-8 w-full sm:flex-1 min-w-0 text-xs"
                     placeholder="粘贴 115 分享链接（如 https://115cdn.com/s/xxxx?password=yyyy）"
                     value={newShareURL}
                     onChange={e => setNewShareURL(e.target.value)}
                   />
-                  <Input
-                    className="h-8 w-24 text-xs"
-                    placeholder="提取码"
-                    value={newShareCode}
-                    onChange={e => setNewShareCode(e.target.value)}
-                  />
-                  <Button size="xs" className="h-8 px-3" disabled={!newShareURL.trim()} onClick={() => void handleAddPinnedShare()}>
-                    绑定
-                  </Button>
+                  <div className="flex items-center gap-1.5 sm:shrink-0">
+                    <Input
+                      className="h-9 sm:h-8 flex-1 sm:w-24 sm:flex-none text-xs"
+                      placeholder="提取码"
+                      value={newShareCode}
+                      onChange={e => setNewShareCode(e.target.value)}
+                    />
+                    <Button size="xs" className="h-9 sm:h-8 shrink-0 px-3" disabled={!newShareURL.trim()} onClick={() => void handleAddPinnedShare()}>
+                      绑定
+                    </Button>
+                  </div>
                 </div>
               </div>
 
               {/* Unified Timeline */}
               <div className="space-y-2.5 rounded-xl border border-border bg-card p-3.5 shadow-[var(--hg-shadow-card)]">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <h3 className="font-semibold text-foreground">统一投放与事件流水</h3>
-                  <span className="text-[11px] text-muted-foreground">
+                  <span className="text-[11px] text-muted-foreground tabular-nums">
                     投放尝试 {attempts.length} 条 · 事件 {activities.length} 条
                   </span>
                 </div>
@@ -814,10 +838,10 @@ export default function SubscriptionDetailDrawer({
                             {a.failure_reason && (
                               <p className="text-[11px] text-rose-600 dark:text-rose-400">原因：{a.failure_reason}</p>
                             )}
-                            <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10.5px] text-muted-foreground">
+                            <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5 text-[10.5px] text-muted-foreground">
                               {a.target_storage_id && <span>目标云盘：{a.target_storage_id}</span>}
-                              {a.remote_path && <span className="truncate max-w-[360px]">远端：{a.remote_path}</span>}
-                              {!a.remote_path && a.save_path && <span className="truncate max-w-[360px]">路径：{a.save_path}</span>}
+                              {a.remote_path && <span className="min-w-0 max-w-full break-all">远端：{a.remote_path}</span>}
+                              {!a.remote_path && a.save_path && <span className="min-w-0 max-w-full break-all">路径：{a.save_path}</span>}
                               {a.info_hash && <span className="font-mono">Hash:{a.info_hash.slice(0, 10)}</span>}
                             </div>
                           </div>

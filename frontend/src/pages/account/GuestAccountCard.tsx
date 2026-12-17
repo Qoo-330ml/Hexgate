@@ -194,12 +194,12 @@ const GuestAccountCard = memo(function GuestAccountCard({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-1 sm:gap-0.5">
           {anyCookie && (
             <Button
               variant="ghost"
               size="icon-sm"
-              className="h-6 w-6"
+              className="h-7 w-7 sm:h-6 sm:w-6"
               disabled={loading}
               title="刷新容量信息"
               onClick={() => onRefreshInfo(activeSlots[0]?.index ?? group.primaryIndex)}
@@ -210,7 +210,7 @@ const GuestAccountCard = memo(function GuestAccountCard({
           <Button
             variant="ghost"
             size="icon-sm"
-            className="h-6 w-6"
+            className="h-7 w-7 sm:h-6 sm:w-6"
             title="管理多端 Cookie 与清理策略"
             onClick={() => onOpenCredentials(group.primaryIndex, group.primaryIndex)}
           >
@@ -219,7 +219,7 @@ const GuestAccountCard = memo(function GuestAccountCard({
           <Button
             variant="ghost"
             size="icon-sm"
-            className="h-6 w-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+            className="h-7 w-7 sm:h-6 sm:w-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
             title={totalSlots > 1 ? `删除此小号（含 ${totalSlots} 条 Cookie）` : "删除此小号"}
             onClick={() => onRemoveGroup(group.indices)}
           >
@@ -394,7 +394,7 @@ const GuestAccountCard = memo(function GuestAccountCard({
           </button>
 
           {bindMenuOpen && (
-            <div className="absolute right-0 bottom-7 z-30 w-44 rounded-xl border border-border bg-card p-1.5 shadow-xl">
+            <div className="absolute left-0 sm:left-auto sm:right-0 bottom-full mb-1.5 z-30 w-44 max-w-[calc(100vw-3rem)] rounded-xl border border-border bg-card p-1.5 shadow-xl">
               {availableEmbyUsers.length > 0 ? (
                 <div className="flex max-h-48 flex-col gap-0.5 overflow-y-auto">
                   {availableEmbyUsers.map(user => {

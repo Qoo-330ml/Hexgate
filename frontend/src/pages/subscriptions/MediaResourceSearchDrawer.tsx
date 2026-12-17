@@ -680,30 +680,30 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
             {meta && (shareCapableStorages.length > 0 || downloaders.length > 0) && (
               <div className="border-t border-border/60 pt-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted-foreground">
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
                     {shareCapableStorages.length > 0 && (
-                      <span className="inline-flex items-center gap-1">
-                        <FolderOpen className="h-3.5 w-3.5 text-primary" />
-                        <span>115 转存：</span>
-                        <span className="font-mono text-foreground">{effectiveSavePath}</span>
+                      <span className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
+                        <FolderOpen className="h-3.5 w-3.5 shrink-0 text-primary" />
+                        <span className="shrink-0">115 转存：</span>
+                        <span className="min-w-0 break-all font-mono text-foreground">{effectiveSavePath}</span>
                         {savePathTriggersOrganize && (
-                          <Badge variant="success" className="text-[10px] px-1.5 py-0">自动整理</Badge>
+                          <Badge variant="success" className="shrink-0 text-[10px] px-1.5 py-0">自动整理</Badge>
                         )}
                       </span>
                     )}
                     {downloaders.length === 1 && (
-                      <span className="inline-flex items-center gap-1">
-                        <Download className="h-3.5 w-3.5 text-primary" />
-                        <span>下载器：</span>
-                        <span className="text-foreground">{downloaders[0].name}</span>
+                      <span className="inline-flex min-w-0 items-center gap-1">
+                        <Download className="h-3.5 w-3.5 shrink-0 text-primary" />
+                        <span className="shrink-0">下载器：</span>
+                        <span className="truncate text-foreground">{downloaders[0].name}</span>
                       </span>
                     )}
                     {downloaders.length > 1 && (
                       <label className="inline-flex items-center gap-1.5">
-                        <Download className="h-3.5 w-3.5 text-primary" />
-                        <span>下载器：</span>
+                        <Download className="h-3.5 w-3.5 shrink-0 text-primary" />
+                        <span className="shrink-0">下载器：</span>
                         <select
-                          className="h-6 rounded-md border border-input bg-background px-1.5 text-[11px] text-foreground"
+                          className="h-8 sm:h-6 rounded-md border border-input bg-background px-2 sm:px-1.5 text-xs sm:text-[11px] text-foreground"
                           value={effectiveDownloaderID}
                           onChange={e => persistDownloaderID(e.target.value)}
                         >
@@ -793,15 +793,15 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                     </button>
                   ))}
 
-                <div className="ml-auto flex items-center gap-1.5">
+                <div className="flex w-full items-center gap-1.5 sm:ml-auto sm:w-auto">
                   <Input
                     value={localKeyword}
                     onChange={e => setLocalKeyword(e.target.value)}
                     placeholder="结果内过滤..."
-                    className="h-7 w-28 sm:w-36 text-[11.5px]"
+                    className="h-9 sm:h-7 min-w-0 flex-1 sm:w-36 sm:flex-none text-xs sm:text-[11.5px]"
                   />
                   <select
-                    className="h-7 rounded-lg border border-input bg-card px-2 text-[11.5px]"
+                    className="h-9 sm:h-7 shrink-0 rounded-lg border border-input bg-card px-2 text-xs sm:text-[11.5px]"
                     value={sortBy}
                     onChange={e => setSortBy(e.target.value as SortBy)}
                   >

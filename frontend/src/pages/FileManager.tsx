@@ -766,8 +766,8 @@ export default function FileManagerPage() {
 
       <Card className="bg-card">
         <CardContent className="space-y-3 pt-4 sm:pt-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto whitespace-nowrap">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="no-scrollbar flex w-full min-w-0 items-center gap-1 overflow-x-auto whitespace-nowrap sm:w-auto sm:flex-1">
               <Button variant="ghost" size="icon-sm" className="shrink-0" onClick={() => setPath("")} title="根目录"><Home className="h-3.5 w-3.5" /></Button>
               {crumbs.map((crumb, index) => (
                 <button key={crumb.path || "root"} className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-xs text-muted-foreground hover:bg-accent" onClick={() => setPath(crumb.path)}>
@@ -775,7 +775,7 @@ export default function FileManagerPage() {
                 </button>
               ))}
             </div>
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="flex flex-wrap shrink-0 items-center justify-end gap-2">
               {source === "cloud" && cacheState && (
                 <span className="text-[11px] text-muted-foreground tabular-nums" title={cacheState.updatedAt ? `缓存时间 ${new Date(cacheState.updatedAt).toLocaleString()}` : undefined}>
                   {cacheState.cached ? "缓存" : "已刷新"}
@@ -981,10 +981,10 @@ export default function FileManagerPage() {
                   </SelectContent>
                 </Select>
                 {selectedOrganizerTask && organizerTasks[Number(selectedOrganizerTask)] && (
-                  <div className="rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">
-                    <div>电影目标：{organizerTasks[Number(selectedOrganizerTask)].movie_dest_path || "未配置"}</div>
-                    <div className="mt-1">剧集目标：{organizerTasks[Number(selectedOrganizerTask)].tv_dest_path || "未配置"}</div>
-                    <div className="mt-1">模式：{organizerTasks[Number(selectedOrganizerTask)].dry_run ? "演练，不实际改名移动" : "实际执行"}</div>
+                  <div className="rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground space-y-1">
+                    <div className="break-all">电影目标：{organizerTasks[Number(selectedOrganizerTask)].movie_dest_path || "未配置"}</div>
+                    <div className="break-all">剧集目标：{organizerTasks[Number(selectedOrganizerTask)].tv_dest_path || "未配置"}</div>
+                    <div>模式：{organizerTasks[Number(selectedOrganizerTask)].dry_run ? "演练，不实际改名移动" : "实际执行"}</div>
                   </div>
                 )}
               </>
@@ -1015,7 +1015,7 @@ export default function FileManagerPage() {
                 <div className="mt-1 text-muted-foreground">
                   {rapidStatus.processed}/{rapidStatus.total || "?"}，成功 {rapidStatus.transferred}，已存在 {rapidStatus.existed}，失败 {rapidStatus.failed}
                 </div>
-                {rapidStatus.message ? <div className="mt-1 text-muted-foreground">{rapidStatus.message}</div> : null}
+                {rapidStatus.message ? <div className="mt-1 break-all text-muted-foreground">{rapidStatus.message}</div> : null}
               </div>
             )}
             {operations.length === 0 && !rapidStatus?.running ? (
@@ -1030,7 +1030,7 @@ export default function FileManagerPage() {
                         {item.state === "running" ? "执行中" : item.state === "success" ? "完成" : "失败"}
                       </span>
                     </div>
-                    <div className="mt-1 text-muted-foreground">{item.detail}</div>
+                    <div className="mt-1 break-all text-muted-foreground">{item.detail}</div>
                   </div>
                 ))}
               </div>
