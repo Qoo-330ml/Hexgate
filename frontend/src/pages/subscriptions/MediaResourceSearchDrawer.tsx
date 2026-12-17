@@ -153,6 +153,8 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
   const [items, setItems] = useState<ActiveSearchResultItem[]>([])
   const [sourceStats, setSourceStats] = useState<ActiveSearchSourceStat[]>([])
   const [deduplicatedCount, setDeduplicatedCount] = useState(0)
+  const [filteredOutCount, setFilteredOutCount] = useState(0)
+  const [includeUnmatched, setIncludeUnmatched] = useState(false)
   const [hasSearched, setHasSearched] = useState(false)
   const searchSeqRef = useRef(0)
 
@@ -251,7 +253,8 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
     seasonOverride?: string,
     metaSnapshot?: SourceSearchMeta | null,
     disabledOverride?: Set<string>,
-    hexPoolOverride?: boolean
+    hexPoolOverride?: boolean,
+    includeUnmatchedOverride?: boolean
   ) => {
     const seq = ++searchSeqRef.current
     const q = (qOverride ?? targetMedia.title).trim()
@@ -264,6 +267,7 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
       ? activeMeta.sources.map(s => s.id).filter(id => !disabled.has(id))
       : undefined
     const wantHexPool = hexPoolOverride ?? includeHexPool
+    const wantUnmatched = includeUnmatchedOverride ?? includeUnmatched
 
     setSearching(true)
     setSearchError("")
@@ -273,9 +277,12 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           query: q,
+          original_title: targetMedia.original_title || undefined,
           source_ids: sourceIDs,
           include_hexpool: wantHexPool,
+          include_unmatched: wantUnmatched || undefined,
           tmdb_id: targetMedia.tmdb_id || 0,
+          douban_id: targetMedia.douban_id || undefined,
           kind: targetMedia.kind,
           year: targetMedia.year || 0,
           season: seasonNum > 0 ? seasonNum : undefined,
@@ -287,19 +294,21 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
       setItems(Array.isArray(data.items) ? data.items : [])
       setSourceStats(Array.isArray(data.source_stats) ? data.source_stats : [])
       setDeduplicatedCount(Number(data.deduplicated) || 0)
+      setFilteredOutCount(Number(data.filtered_count) || 0)
       setHasSearched(true)
     } catch (err: unknown) {
       if (seq !== searchSeqRef.current) return
       setSearchError(getErrorMessage(err, "搜源失败"))
       setItems([])
       setSourceStats([])
+      setFilteredOutCount(0)
       setHasSearched(true)
     } finally {
       if (seq === searchSeqRef.current) {
         setSearching(false)
       }
     }
-  }, [meta, disabledSources, includeHexPool])
+  }, [meta, disabledSources, includeHexPool, includeUnmatched])
 
   // Load meta & kick off search whenever drawer opens for a media card
   useEffect(() => {
@@ -317,6 +326,9 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
     setSortBy("recommended")
     setItems([])
     setSourceStats([])
+    setDeduplicatedCount(0)
+    setFilteredOutCount(0)
+    setIncludeUnmatched(false)
     setSearchError("")
     setHasSearched(false)
     setDoneMap({})
@@ -339,7 +351,7 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
         if (!cancelled) setMetaLoading(false)
       }
       if (!cancelled) {
-        void runSearch(media, media.title, "", loadedMeta, new Set(), Boolean(loadedMeta?.hexpool_enabled))
+        void runSearch(media, media.title, "", loadedMeta, new Set(), Boolean(loadedMeta?.hexpool_enabled), false)
       }
     }
     void init()
@@ -366,6 +378,10 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
 
   const hasFreeItems = useMemo(() => items.some(it => it.download_factor === 0), [items])
   const hasHRItems = useMemo(() => items.some(it => it.hit_and_run === true), [items])
+  const erroredSourceStats = useMemo(
+    () => sourceStats.filter(s => Boolean(s.error)),
+    [sourceStats]
+  )
 
   const filteredItems = useMemo(() => {
     const kw = localKeyword.trim().toLowerCase()
@@ -751,9 +767,55 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                           {stat.count}
                         </span>
                       )}
+                      {stat?.error && <AlertCircle className="h-3 w-3" />}
                     </button>
                   )
                 })()}
+              </div>
+            )}
+
+            {/* Inline source error details (visible on mobile without hover) */}
+            {erroredSourceStats.length > 0 && (
+              <div className="space-y-1 rounded-xl border border-destructive/30 bg-destructive/5 px-2.5 py-2 text-[11.5px] text-destructive">
+                {erroredSourceStats.map(stat => (
+                  <div key={stat.source_id} className="flex items-start gap-1.5 leading-relaxed">
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <div className="min-w-0 break-words">
+                      <span className="font-medium">{stat.source_name}</span>
+                      <span className="mx-1 opacity-60">·</span>
+                      <span>{stat.error}</span>
+                      {stat.latency_ms > 0 && (
+                        <span className="ml-1 text-[10.5px] opacity-70 tabular-nums">
+                          ({(stat.latency_ms / 1000).toFixed(1)}s)
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Filtered unrelated items notice + toggle */}
+            {hasSearched && !searching && (filteredOutCount > 0 || includeUnmatched) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+                <span>
+                  {includeUnmatched
+                    ? `已包含模糊/低相关结果（共 ${filteredOutCount} 条低相关项已置底排序）`
+                    : `已自动过滤 ${filteredOutCount} 条不相关结果`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !includeUnmatched
+                    setIncludeUnmatched(next)
+                    if (media) {
+                      void runSearch(media, queryText, seasonText, meta, disabledSources, includeHexPool, next)
+                    }
+                  }}
+                  className="font-medium text-primary hover:underline cursor-pointer"
+                >
+                  {includeUnmatched ? "恢复精准过滤" : "仍查看模糊结果"}
+                </button>
               </div>
             )}
 

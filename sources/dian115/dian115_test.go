@@ -654,3 +654,146 @@ func TestDian115EmailPasswordLoginAutoReloginAndAccountSwitch(t *testing.T) {
 		t.Fatalf("expected 4 login calls after explicit relogin action, got %d", mock.loginCalls)
 	}
 }
+
+func TestFlexibleResourceDetailDecodingAndQuerySigFallback(t *testing.T) {
+	var requireQuerySig bool
+	var mu sync.Mutex
+	var pubKey *ecdsa.PublicKey
+	const proof = "v2.flex-proof"
+	const browserCookie = "flex-browser-cookie"
+	const validTok = "eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOjF9.flex"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/portal/auth/browser-challenge":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "ok", "proof": proof, "ttl": 600})
+			return
+		case "/api/portal/auth/browser-session":
+			var body struct {
+				PublicJWK ecPublicJWK `json:"public_jwk"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			xb, _ := base64.RawURLEncoding.DecodeString(body.PublicJWK.X)
+			yb, _ := base64.RawURLEncoding.DecodeString(body.PublicJWK.Y)
+			mu.Lock()
+			pubKey = &ecdsa.PublicKey{Curve: elliptic.P256(), X: new(big.Int).SetBytes(xb), Y: new(big.Int).SetBytes(yb)}
+			mu.Unlock()
+			http.SetCookie(w, &http.Cookie{Name: "__Host-portal_browser", Value: browserCookie, Path: "/"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "ok", "server_time_ms": time.Now().UnixMilli(), "ttl": 1800})
+			return
+		case "/api/portal/resource-detail":
+			mu.Lock()
+			pk := pubKey
+			needQ := requireQuerySig
+			mu.Unlock()
+			signedPath := r.URL.Path
+			if needQ && r.URL.RawQuery != "" {
+				signedPath = r.URL.Path + "?" + r.URL.RawQuery
+			}
+			payload := strings.Join([]string{
+				"portal-browser-request/v1",
+				strings.ToUpper(r.Method),
+				signedPath,
+				r.Header.Get("X-Portal-Browser-Ts"),
+				r.Header.Get("X-Portal-Browser-Nonce"),
+			}, "\n")
+			sigBytes, _ := base64.RawURLEncoding.DecodeString(r.Header.Get("X-Portal-Browser-Sig"))
+			digest := sha256.Sum256([]byte(payload))
+			if pk == nil || len(sigBytes) != 64 || !ecdsa.Verify(pk, digest[:], new(big.Int).SetBytes(sigBytes[:32]), new(big.Int).SetBytes(sigBytes[32:])) {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": "browser_sig_invalid", "msg": "signature mismatch"})
+				return
+			}
+			// Return non-standard flexible JSON shapes wrapped under "data":
+			// object file_list, stringified ints/bools, numeric frame_rate, empty-array tag_decoded on 2nd share.
+			_, _ = w.Write([]byte(`{
+				"code": "ok",
+				"data": {
+					"resource": {
+						"id": "2001",
+						"title": "广州风云",
+						"media_type": "tv",
+						"tmdb_id": "233970",
+						"year": "2026"
+					},
+					"shares": [
+						{
+							"id": "8101",
+							"resource_id": "2001",
+							"status": "approved",
+							"share_kind": "115",
+							"unlock_cost": "8",
+							"is_unlocked": 0,
+							"total_size_bytes": "18135500000",
+							"total_size_human": "16.89 GB",
+							"file_name": "广州风云 1-4集",
+							"season": "1",
+							"seasons": ["1"],
+							"episodes": "1,2,3,4",
+							"episode_count": "4",
+							"has_chinese_subtitle": "1",
+							"file_list": [
+								{"name": "广州风云.S01E01.4K.mkv", "size": 4500000000},
+								{"file_name": "广州风云.S01E02.4K.mkv"}
+							],
+							"tag_decoded": {
+								"resolution": "4K",
+								"video_codec": "H.265",
+								"frame_rate": 24,
+								"chn_sub": "内嵌"
+							}
+						},
+						{
+							"id": 8102,
+							"status": "active",
+							"share_kind": "115",
+							"unlock_cost": 5,
+							"file_name": "广州风云 1-6集",
+							"file_list": "[\"广州风云.S01E01.mkv\"]",
+							"tag_decoded": []
+						}
+					]
+				}
+			}`))
+			return
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Enable query-included signature requirement to verify automatic fallback recovery.
+	requireQuerySig = true
+
+	inst := buildTestInstance(t, srv.URL, validTok, nil)
+	// Keep a realistic minInterval (2s) to verify cold-start handshake does NOT sleep 2s per handshake step.
+	inst.client.minInterval = 2 * time.Second
+
+	start := time.Now()
+	res, err := inst.SearchSources(context.Background(), vfsplugin.SourceSearchRequest{
+		Query:  "广州风云",
+		TMDBID: 233970,
+		Kind:   "tv",
+		Season: 1,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("SearchSources failed on flexible JSON + query-sig fallback: %v", err)
+	}
+	if len(res.Items) != 2 {
+		t.Fatalf("expected 2 decoded shares, got %d: %+v", len(res.Items), res.Items)
+	}
+	if len(res.Items[0].FilesHint) != 2 || res.Items[0].FilesHint[0] != "广州风云.S01E01.4K.mkv" {
+		t.Fatalf("unexpected decoded object file_list: %+v", res.Items[0].FilesHint)
+	}
+	if res.Items[0].SizeBytes != 18135500000 || res.Items[0].UnlockCost != 8 {
+		t.Fatalf("unexpected decoded flex numbers: size=%d cost=%d", res.Items[0].SizeBytes, res.Items[0].UnlockCost)
+	}
+	if len(res.Items[1].FilesHint) != 1 || res.Items[1].FilesHint[0] != "广州风云.S01E01.mkv" {
+		t.Fatalf("unexpected decoded stringified file_list: %+v", res.Items[1].FilesHint)
+	}
+	// Note: 1st resource-detail attempt fails sig, 2nd waits minInterval (~2s), while the 2 handshake calls do NOT wait 2s each.
+	if elapsed > 4500*time.Millisecond {
+		t.Fatalf("expected handshake pacing to stay well below stacked minInterval delays, took %v", elapsed)
+	}
+}

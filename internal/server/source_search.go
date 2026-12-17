@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 
@@ -26,7 +27,7 @@ import (
 const (
 	activeSearchDefaultLimit       = 30
 	activeSearchMaxLimit           = 100
-	activeSearchPerSourceTimeout   = 15 * time.Second
+	activeSearchPerSourceTimeout   = 30 * time.Second
 	activeSearchFanOutConcurrency  = 6
 	payloadTokenTTL                = 30 * time.Minute
 	payloadTokenMaxEntries         = 4096
@@ -177,26 +178,31 @@ type searchMetaDefaults struct {
 }
 
 type activeSourceSearchRequest struct {
-	Query          string   `json:"query"`
-	SourceIDs      []string `json:"source_ids,omitempty"`
-	IncludeHexPool *bool    `json:"include_hexpool,omitempty"`
-	TMDBID         int      `json:"tmdb_id,omitempty"`
-	IMDbID         string   `json:"imdb_id,omitempty"`
-	Kind           string   `json:"kind,omitempty"`
-	Year           int      `json:"year,omitempty"`
-	Season         int      `json:"season,omitempty"`
-	Episode        int      `json:"episode,omitempty"`
-	LimitPerSource int      `json:"limit_per_source,omitempty"`
+	Query            string   `json:"query"`
+	OriginalTitle    string   `json:"original_title,omitempty"`
+	Aliases          []string `json:"aliases,omitempty"`
+	SourceIDs        []string `json:"source_ids,omitempty"`
+	IncludeHexPool   *bool    `json:"include_hexpool,omitempty"`
+	IncludeUnmatched bool     `json:"include_unmatched,omitempty"`
+	TMDBID           int      `json:"tmdb_id,omitempty"`
+	IMDbID           string   `json:"imdb_id,omitempty"`
+	DoubanID         string   `json:"douban_id,omitempty"`
+	Kind             string   `json:"kind,omitempty"`
+	Year             int      `json:"year,omitempty"`
+	Season           int      `json:"season,omitempty"`
+	Episode          int      `json:"episode,omitempty"`
+	LimitPerSource   int      `json:"limit_per_source,omitempty"`
 }
 
 type activeSearchSourceStat struct {
-	SourceID   string   `json:"source_id"`
-	SourceName string   `json:"source_name"`
-	PluginType string   `json:"plugin_type"`
-	Count      int      `json:"count"`
-	LatencyMs  int64    `json:"latency_ms"`
-	Error      string   `json:"error,omitempty"`
-	Warnings   []string `json:"warnings,omitempty"`
+	SourceID      string   `json:"source_id"`
+	SourceName    string   `json:"source_name"`
+	PluginType    string   `json:"plugin_type"`
+	Count         int      `json:"count"`
+	FilteredCount int      `json:"filtered_count,omitempty"`
+	LatencyMs     int64    `json:"latency_ms"`
+	Error         string   `json:"error,omitempty"`
+	Warnings      []string `json:"warnings,omitempty"`
 }
 
 type activeSearchParsedMeta struct {
@@ -243,6 +249,7 @@ type activeSearchResultItem struct {
 	RequiresUnlock   bool                   `json:"requires_unlock,omitempty"`
 	UnlockCost       int                    `json:"unlock_cost,omitempty"`
 	Unlocked         bool                   `json:"unlocked,omitempty"`
+	RelevanceScore   int                    `json:"relevance_score,omitempty"`
 	Parsed           activeSearchParsedMeta `json:"parsed"`
 	Actions          []string               `json:"actions"` // e.g. ["share_transfer","share_preview"] | ["downloader_submit"] | ["cloud_offline","downloader_submit"] | ["hexpool_receive"] | ["copy_link"]
 }
@@ -511,14 +518,15 @@ func searchSourcesActiveHandler(c *gin.Context) {
 				resItems, callErr = deps.delivery.SearchHexPool(callCtx, req.TMDBID, req.Kind, req.Query)
 			} else {
 				resp, sErr := deps.sources.SearchSource(callCtx, task.sourceID, vfsplugin.SourceSearchRequest{
-					Query:   req.Query,
-					TMDBID:  req.TMDBID,
-					IMDbID:  strings.TrimSpace(req.IMDbID),
-					Kind:    req.Kind,
-					Year:    req.Year,
-					Season:  req.Season,
-					Episode: req.Episode,
-					Limit:   limit,
+					Query:    req.Query,
+					TMDBID:   req.TMDBID,
+					IMDbID:   strings.TrimSpace(req.IMDbID),
+					DoubanID: strings.TrimSpace(req.DoubanID),
+					Kind:     req.Kind,
+					Year:     req.Year,
+					Season:   req.Season,
+					Episode:  req.Episode,
+					Limit:    limit,
 				})
 				callErr = sErr
 				if resp != nil {
@@ -540,25 +548,48 @@ func searchSourcesActiveHandler(c *gin.Context) {
 	stats := make([]activeSearchSourceStat, 0, len(outcomes))
 	merged := make([]activeSearchResultItem, 0)
 	byFP := make(map[string]int)
-	rawTotal := 0
+	rawKept := 0
+	filteredTotal := 0
 
 	for _, out := range outcomes {
 		st := activeSearchSourceStat{
 			SourceID:   out.task.sourceID,
 			SourceName: out.task.sourceName,
 			PluginType: out.task.pluginType,
-			Count:      len(out.items),
 			LatencyMs:  out.latencyMs,
 			Warnings:   out.warnings,
 		}
 		if out.err != nil {
 			st.Error = out.err.Error()
+			if store != nil {
+				hexlog.New("warn", "subscription", "source_search.source_error").
+					Narrative("主动搜源「%s」在资源源 %s 查询失败：%v", firstNonEmpty(req.Query, fmt.Sprintf("TMDB #%d", req.TMDBID)), out.task.sourceName, out.err).
+					Group("搜源",
+						hexlog.F("资源源", out.task.sourceName),
+						hexlog.Mono("源类型", out.task.pluginType),
+						hexlog.Mono("关键词", req.Query),
+						hexlog.F("TMDB", fmt.Sprintf("%d", req.TMDBID)),
+						hexlog.F("耗时", fmt.Sprintf("%dms", out.latencyMs)),
+					).
+					Emit(store)
+			}
 		}
-		stats = append(stats, st)
 
 		for _, raw := range out.items {
-			rawTotal++
-			item := buildActiveSearchResultItem(out.task.sourceID, out.task.sourceName, out.task.pluginType, raw)
+			item, cand, parsed := buildActiveSearchResultItem(out.task.sourceID, out.task.sourceName, out.task.pluginType, raw)
+			relevant, relScore := evaluateActiveSearchRelevance(req, out.task.pluginType, raw, item, cand, parsed)
+			if !relevant {
+				st.FilteredCount++
+				filteredTotal++
+				if !req.IncludeUnmatched {
+					continue
+				}
+				relScore = 10
+			}
+			item.RelevanceScore = relScore
+			st.Count++
+			rawKept++
+
 			if existingIdx, dup := byFP[item.Fingerprint]; dup {
 				mergeDuplicateSearchResult(&merged[existingIdx], item)
 				continue
@@ -566,15 +597,17 @@ func searchSourcesActiveHandler(c *gin.Context) {
 			byFP[item.Fingerprint] = len(merged)
 			merged = append(merged, item)
 		}
+		stats = append(stats, st)
 	}
 
 	sortActiveSearchResults(merged)
 
 	c.JSON(http.StatusOK, gin.H{
-		"items":        merged,
-		"source_stats": stats,
-		"total":        len(merged),
-		"deduplicated": rawTotal - len(merged),
+		"items":          merged,
+		"source_stats":   stats,
+		"total":          len(merged),
+		"deduplicated":   rawKept - len(merged),
+		"filtered_count": filteredTotal,
 	})
 }
 
@@ -1313,7 +1346,7 @@ func normalizeURLForDedup(raw string) string {
 	return strings.ToLower(strings.TrimRight(u.Host+u.Path, "/"))
 }
 
-func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vfsplugin.SourceItem) activeSearchResultItem {
+func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vfsplugin.SourceItem) (activeSearchResultItem, matcher.CandidateInput, matcher.ParsedCandidate) {
 	kind := normalizeActiveSourceKind(raw)
 	provider := strings.TrimSpace(raw.Provider)
 	if provider == "" {
@@ -1324,7 +1357,7 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 	}
 
 	fp := computeActiveSearchFingerprint(kind, provider, raw)
-	parsed := matcher.ParseCandidate(matcher.CandidateInput{
+	cand := matcher.CandidateInput{
 		Fingerprint:    fp,
 		SourceKind:     kind,
 		Provider:       provider,
@@ -1341,7 +1374,8 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 		DownloadFactor: raw.DownloadFactor,
 		HitAndRun:      raw.HitAndRun,
 		FilesHint:      raw.FilesHint,
-	})
+	}
+	parsed := matcher.ParseCandidate(cand)
 
 	actions := make([]string, 0, 3)
 	dlURLForClient := strings.TrimSpace(raw.DownloadURL)
@@ -1436,7 +1470,251 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 			Year:              parsed.Year,
 		},
 		Actions: actions,
+	}, cand, parsed
+}
+
+var activeSearchSubtitleNoiseMarkers = []string{
+	"简介", "剧情", "评分", "主演", "演员", "导演", "编剧", "语言", "地区", "制片国家", "类型", "首播", "上映", "又名", "豆瓣", "imdb", "tmdb",
+}
+
+func containsCJKRunes(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+			return true
+		}
 	}
+	return false
+}
+
+func containsLatinRunes(s string) bool {
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeSpacedWords(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	lastSpace := true
+	for _, r := range raw {
+		if r >= 0xFF01 && r <= 0xFF5E {
+			r = r - 0xFEE0
+		} else if r == 0x3000 {
+			r = ' '
+		}
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			b.WriteRune(unicode.ToLower(r))
+			lastSpace = false
+		} else if !lastSpace {
+			b.WriteByte(' ')
+			lastSpace = true
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// extractSubtitleHeader trims long synopsis/metadata sections from Telegram-style subtitles
+// so keyword matching only considers actual title/alias headers.
+func extractSubtitleHeader(subtitle, pluginType string) string {
+	s := strings.TrimSpace(subtitle)
+	if s == "" {
+		return ""
+	}
+	if strings.EqualFold(pluginType, "pt") {
+		return s
+	}
+	if idx := strings.IndexAny(s, "\r\n"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	lower := strings.ToLower(s)
+	cut := len(s)
+	for _, marker := range activeSearchSubtitleNoiseMarkers {
+		if pos := strings.Index(lower, marker); pos >= 0 && pos < cut {
+			cut = pos
+		}
+	}
+	s = strings.TrimSpace(s[:cut])
+	if len([]rune(s)) > 80 {
+		return ""
+	}
+	return s
+}
+
+func collectActiveSearchAliases(req activeSourceSearchRequest) []string {
+	seen := make(map[string]struct{}, 4)
+	var out []string
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		norm := matcher.NormalizeTitle(raw)
+		if norm == "" {
+			return
+		}
+		if _, ok := seen[norm]; ok {
+			return
+		}
+		seen[norm] = struct{}{}
+		out = append(out, raw)
+	}
+	add(req.Query)
+	add(req.OriginalTitle)
+	for _, al := range req.Aliases {
+		add(al)
+	}
+	return out
+}
+
+func textMatchesAlias(text, alias string) bool {
+	aliasNorm := matcher.NormalizeTitle(alias)
+	if len([]rune(aliasNorm)) < 2 {
+		return false
+	}
+	if containsCJKRunes(aliasNorm) {
+		textNorm := matcher.NormalizeTitle(text)
+		return textNorm != "" && strings.Contains(textNorm, aliasNorm)
+	}
+	// For Latin/ASCII queries, prefer word-boundary matching to avoid "up" matching "super".
+	textWords := normalizeSpacedWords(text)
+	aliasWords := normalizeSpacedWords(alias)
+	if aliasWords != "" && textWords != "" {
+		if strings.Contains(" "+textWords+" ", " "+aliasWords+" ") {
+			return true
+		}
+	}
+	if len([]rune(aliasNorm)) >= 4 {
+		textNorm := matcher.NormalizeTitle(text)
+		if textNorm != "" && strings.Contains(textNorm, aliasNorm) {
+			return true
+		}
+	}
+	return false
+}
+
+// evaluateActiveSearchRelevance evaluates whether a candidate returned by a source plugin
+// actually matches the user's active search request, preventing noisy full-text matches
+// (such as Telegram CJK tokenization hits inside synopses) from polluting search results.
+func evaluateActiveSearchRelevance(
+	req activeSourceSearchRequest,
+	pluginType string,
+	raw vfsplugin.SourceItem,
+	item activeSearchResultItem,
+	cand matcher.CandidateInput,
+	parsed matcher.ParsedCandidate,
+) (bool, int) {
+	if item.SourceKind == "hexpool" {
+		return true, 100
+	}
+
+	cat := strings.ToLower(strings.TrimSpace(raw.Category))
+	if req.Kind == "movie" && cat == "tv" {
+		return false, 0
+	}
+	if req.Kind == "tv" && cat == "movie" {
+		return false, 0
+	}
+
+	// Exact external ID match wins; explicit conflict rejects.
+	if req.TMDBID > 0 && raw.TMDBID > 0 {
+		if req.TMDBID == raw.TMDBID {
+			if req.Kind == "movie" && cat != "movie" && (parsed.Season > 0 || len(parsed.Episodes) > 0 || parsed.IsSeasonPack) {
+				return false, 0
+			}
+			return true, 100
+		}
+		return false, 0
+	}
+	if req.IMDbID != "" && strings.TrimSpace(raw.IMDbID) != "" {
+		if strings.EqualFold(strings.TrimSpace(req.IMDbID), strings.TrimSpace(raw.IMDbID)) {
+			return true, 98
+		}
+		return false, 0
+	}
+	if req.DoubanID != "" && strings.TrimSpace(raw.DoubanID) != "" {
+		if strings.TrimSpace(req.DoubanID) == strings.TrimSpace(raw.DoubanID) {
+			return true, 96
+		}
+		return false, 0
+	}
+
+	aliases := collectActiveSearchAliases(req)
+	if len(aliases) == 0 {
+		return true, 70
+	}
+
+	// Level 1: strict identity matcher (handles trad/simp folding, title segmentation, year/season rules).
+	media := matcher.MediaIdentity{
+		Kind:          req.Kind,
+		TMDBID:        req.TMDBID,
+		IMDbID:        strings.TrimSpace(req.IMDbID),
+		DoubanID:      strings.TrimSpace(req.DoubanID),
+		Title:         req.Query,
+		OriginalTitle: strings.TrimSpace(req.OriginalTitle),
+		Aliases:       req.Aliases,
+		Year:          req.Year,
+	}
+	if m := matcher.MatchIdentity(media, cand, parsed); m.Matched {
+		score := int(m.Confidence*100 + 0.5)
+		if score < 72 {
+			score = 72
+		}
+		if score > 99 {
+			score = 99
+		}
+		return true, score
+	}
+
+	// Reject obvious year mismatches for unverified candidates.
+	if req.Year > 0 && parsed.Year > 0 {
+		if req.Kind == "movie" {
+			diff := parsed.Year - req.Year
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > 2 {
+				return false, 0
+			}
+		} else if req.Kind == "tv" {
+			if parsed.Year < req.Year-1 {
+				return false, 0
+			}
+		}
+	}
+
+	// Level 2: contiguous keyword presence in the title or short non-synopsis subtitle header.
+	subHeader := extractSubtitleHeader(raw.Subtitle, pluginType)
+	for _, al := range aliases {
+		if textMatchesAlias(raw.Title, al) {
+			return true, 65
+		}
+		if subHeader != "" && textMatchesAlias(subHeader, al) {
+			return true, 60
+		}
+	}
+
+	// Level 3: cross-script tolerance when caller searched only in CJK (without original_title)
+	// and a non-TG source (e.g. PT/BT/PanSou) returned a pure-English release title with no year/kind conflict.
+	if !strings.EqualFold(pluginType, "tg") {
+		hasCJKQuery := false
+		hasLatinQuery := false
+		for _, al := range aliases {
+			if containsCJKRunes(al) {
+				hasCJKQuery = true
+			}
+			if containsLatinRunes(al) {
+				hasLatinQuery = true
+			}
+		}
+		if hasCJKQuery && !hasLatinQuery && !containsCJKRunes(raw.Title) && !containsCJKRunes(subHeader) {
+			return true, 45
+		}
+	}
+
+	return false, 0
 }
 
 func mergeDuplicateSearchResult(dst *activeSearchResultItem, incoming activeSearchResultItem) {
@@ -1472,6 +1750,22 @@ func mergeDuplicateSearchResult(dst *activeSearchResultItem, incoming activeSear
 	}
 	if incoming.PublishedAt > dst.PublishedAt {
 		dst.PublishedAt = incoming.PublishedAt
+	}
+	if incoming.RelevanceScore > dst.RelevanceScore {
+		dst.RelevanceScore = incoming.RelevanceScore
+	}
+}
+
+func activeSearchRelevanceTier(score int) int {
+	switch {
+	case score >= 70:
+		return 0
+	case score >= 55:
+		return 1
+	case score >= 30:
+		return 2
+	default:
+		return 3
 	}
 }
 
@@ -1510,6 +1804,10 @@ func resolutionRank(res string) int {
 
 func sortActiveSearchResults(items []activeSearchResultItem) {
 	sort.SliceStable(items, func(i, j int) bool {
+		ti, tj := activeSearchRelevanceTier(items[i].RelevanceScore), activeSearchRelevanceTier(items[j].RelevanceScore)
+		if ti != tj {
+			return ti < tj
+		}
 		ri, rj := activeSearchKindRank(items[i]), activeSearchKindRank(items[j])
 		if ri != rj {
 			return ri < rj

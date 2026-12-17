@@ -47,7 +47,7 @@ func parseExternalID(raw string) (shareID int64, resourceID int64, ok bool) {
 }
 
 func (i *dian115Instance) rememberShare(sh portalShare, fallbackResourceID int64) {
-	rid := sh.ResourceID
+	rid := int64(sh.ResourceID)
 	if rid <= 0 {
 		rid = fallbackResourceID
 	}
@@ -59,13 +59,13 @@ func (i *dian115Instance) rememberShare(sh portalShare, fallbackResourceID int64
 	if len(i.knownShares) > 4096 {
 		i.knownShares = make(map[int64]knownShareMeta)
 	}
-	i.knownShares[sh.ID] = knownShareMeta{
-		ShareID:     sh.ID,
+	i.knownShares[int64(sh.ID)] = knownShareMeta{
+		ShareID:     int64(sh.ID),
 		ResourceID:  rid,
-		ShareKind:   strings.ToLower(strings.TrimSpace(sh.ShareKind)),
-		OfflineType: strings.ToLower(strings.TrimSpace(sh.OfflineType)),
-		UnlockCost:  sh.UnlockCost,
-		IsUnlocked:  sh.IsUnlocked,
+		ShareKind:   strings.ToLower(strings.TrimSpace(string(sh.ShareKind))),
+		OfflineType: strings.ToLower(strings.TrimSpace(string(sh.OfflineType))),
+		UnlockCost:  int(sh.UnlockCost),
+		IsUnlocked:  bool(sh.IsUnlocked),
 	}
 	i.knownMu.Unlock()
 }
@@ -116,13 +116,14 @@ func (i *dian115Instance) SearchSources(ctx context.Context, req vfsplugin.Sourc
 
 	items := make([]vfsplugin.SourceItem, 0, len(detail.Shares))
 	for _, sh := range detail.Shares {
-		if sh.ID <= 0 {
+		shareID := int64(sh.ID)
+		if shareID <= 0 {
 			continue
 		}
-		if st := strings.ToLower(strings.TrimSpace(sh.Status)); st != "" && st != "active" {
+		if isInactiveShareStatus(string(sh.Status)) {
 			continue
 		}
-		i.rememberShare(sh, detail.Resource.ID)
+		i.rememberShare(sh, int64(detail.Resource.ID))
 
 		sourceKind, provider := classifyPortalShare(sh)
 		if sourceKind == "" {
@@ -137,19 +138,19 @@ func (i *dian115Instance) SearchSources(ctx context.Context, req vfsplugin.Sourc
 			}
 		}
 
-		resID := sh.ResourceID
+		resID := int64(sh.ResourceID)
 		if resID <= 0 {
-			resID = detail.Resource.ID
+			resID = int64(detail.Resource.ID)
 		}
-		extID := formatExternalID(sh.ID, resID)
+		extID := formatExternalID(shareID, resID)
 
 		// Resolve already-cached link (0 API calls, 0 points).
 		downloadURL := ""
 		receiveCode := ""
 		ed2k := ""
-		unlocked := sh.IsUnlocked
+		unlocked := bool(sh.IsUnlocked)
 		requiresUnlock := true
-		unlockCost := sh.UnlockCost
+		unlockCost := int(sh.UnlockCost)
 		if unlockCost < 0 {
 			unlockCost = 0
 		}
@@ -157,13 +158,13 @@ func (i *dian115Instance) SearchSources(ctx context.Context, req vfsplugin.Sourc
 			unlockCost = 0
 		}
 
-		if cached, ok := i.store.GetUnlocked(sh.ID); ok {
+		if cached, ok := i.store.GetUnlocked(shareID); ok {
 			downloadURL = cached.URL
 			receiveCode = cached.ReceiveCode
 			unlocked = true
 			requiresUnlock = false
 			unlockCost = 0
-		} else if inlineURL, inlineRC := normalizeUnlockedLink(firstNonEmpty(sh.URL115, sh.URL), sh.ShareCode, sh.ReceiveCode); inlineURL != "" {
+		} else if inlineURL, inlineRC := normalizeUnlockedLink(firstNonEmpty(string(sh.URL115), string(sh.URL)), string(sh.ShareCode), string(sh.ReceiveCode)); inlineURL != "" {
 			downloadURL = inlineURL
 			receiveCode = inlineRC
 			unlocked = true
@@ -181,7 +182,7 @@ func (i *dian115Instance) SearchSources(ctx context.Context, req vfsplugin.Sourc
 		if len(sh.Episodes) == 1 && sh.Episodes[0] > 0 {
 			itemEpisode = sh.Episodes[0]
 		}
-		filesHint := sh.FileList
+		filesHint := []string(sh.FileList)
 		if len(filesHint) > 50 {
 			filesHint = filesHint[:50]
 		}
@@ -193,16 +194,16 @@ func (i *dian115Instance) SearchSources(ctx context.Context, req vfsplugin.Sourc
 			Category:       mediaType,
 			Title:          title,
 			Subtitle:       subtitle,
-			DetailURL:      i.client.baseURL + sharePagePath(sh.ID),
+			DetailURL:      i.client.baseURL + sharePagePath(shareID),
 			DownloadURL:    downloadURL,
 			ReceiveCode:    receiveCode,
 			ED2K:           ed2k,
-			IMDbID:         strings.TrimSpace(detail.Resource.IMDbID),
+			IMDbID:         strings.TrimSpace(string(detail.Resource.IMDbID)),
 			TMDBID:         req.TMDBID,
 			Season:         itemSeason,
 			Episode:        itemEpisode,
-			SizeBytes:      sh.TotalSizeBytes,
-			PublishedAt:    parsePortalTimestamp(sh.CreatedAt),
+			SizeBytes:      int64(sh.TotalSizeBytes),
+			PublishedAt:    parsePortalTimestamp(string(sh.CreatedAt)),
 			FilesHint:      filesHint,
 			RequiresUnlock: requiresUnlock,
 			UnlockCost:     unlockCost,
@@ -305,13 +306,22 @@ func buildPayloadResponse(resolvedURL, receiveCode string, costPoints int, alrea
 	}
 }
 
+func isInactiveShareStatus(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "expired", "deleted", "disabled", "rejected", "invalid", "removed", "banned", "hidden", "inactive":
+		return true
+	default:
+		return false
+	}
+}
+
 func classifyPortalShare(sh portalShare) (sourceKind string, provider string) {
-	sk := strings.ToLower(strings.TrimSpace(sh.ShareKind))
+	sk := strings.ToLower(strings.TrimSpace(string(sh.ShareKind)))
 	switch sk {
 	case "", "115":
 		return "cloud_share", "115"
 	case "offline":
-		ot := strings.ToLower(strings.TrimSpace(sh.OfflineType))
+		ot := strings.ToLower(strings.TrimSpace(string(sh.OfflineType)))
 		if ot == "ed2k" {
 			return "ed2k", "ed2k"
 		}
@@ -325,8 +335,8 @@ func resolveShareSeason(sh portalShare, mediaType string, fallbackSeason int) in
 	if mediaType != "tv" {
 		return 0
 	}
-	if sh.Season > 0 {
-		return sh.Season
+	if int(sh.Season) > 0 {
+		return int(sh.Season)
 	}
 	if len(sh.Seasons) == 1 && sh.Seasons[0] > 0 {
 		return sh.Seasons[0]
@@ -335,9 +345,10 @@ func resolveShareSeason(sh portalShare, mediaType string, fallbackSeason int) in
 }
 
 func buildShareTitleAndSubtitle(res portalResource, sh portalShare, mediaType string, querySeason int) (string, string) {
-	baseTitle := firstNonEmpty(sh.TitleOverride, sh.OfflineTitle, sh.FileName, sh.ResourceTitle, res.Title)
+	resTitle := string(res.Title)
+	baseTitle := firstNonEmpty(string(sh.TitleOverride), string(sh.OfflineTitle), string(sh.FileName), string(sh.ResourceTitle), resTitle)
 	if baseTitle == "" {
-		baseTitle = fmt.Sprintf("颠影资源 #%d", sh.ID)
+		baseTitle = fmt.Sprintf("颠影资源 #%d", int64(sh.ID))
 	}
 
 	// Append decoded technical specs missing from the raw title so Hexgate's matcher scores accurately.
@@ -369,8 +380,9 @@ func buildShareTitleAndSubtitle(res portalResource, sh portalShare, mediaType st
 	addSpec(sh.TagDecoded.AudioCodec)
 	addSpec(sh.TagDecoded.FrameRate)
 
-	if sh.HasChineseSubtitle || sh.TagDecoded.ChnSub != "" || strings.Contains(sh.SubtitleLabel, "中") {
-		subTag := firstNonEmpty(sh.TagDecoded.ChnSub, sh.SubtitleLabel, "中字")
+	subtitleLabel := strings.TrimSpace(string(sh.SubtitleLabel))
+	if bool(sh.HasChineseSubtitle) || sh.TagDecoded.ChnSub != "" || strings.Contains(subtitleLabel, "中") {
+		subTag := firstNonEmpty(sh.TagDecoded.ChnSub, subtitleLabel, "中字")
 		if !strings.Contains(baseLower, "中字") && !strings.Contains(baseLower, "中英") && !strings.Contains(baseLower, strings.ToLower(subTag)) {
 			specs = append(specs, subTag)
 		}
@@ -382,19 +394,19 @@ func buildShareTitleAndSubtitle(res portalResource, sh portalShare, mediaType st
 	}
 
 	var subParts []string
-	if sh.TotalSizeHuman != "" {
-		subParts = append(subParts, sh.TotalSizeHuman)
+	if totalSizeHuman := strings.TrimSpace(string(sh.TotalSizeHuman)); totalSizeHuman != "" {
+		subParts = append(subParts, totalSizeHuman)
 	}
-	if sh.EpisodeCount > 0 {
-		subParts = append(subParts, fmt.Sprintf("%d 集", sh.EpisodeCount))
+	if int(sh.EpisodeCount) > 0 {
+		subParts = append(subParts, fmt.Sprintf("%d 集", int(sh.EpisodeCount)))
 	} else if len(sh.FileList) > 0 {
 		subParts = append(subParts, fmt.Sprintf("%d 个文件", len(sh.FileList)))
 	}
-	if sh.SubtitleLabel != "" {
-		subParts = append(subParts, sh.SubtitleLabel)
+	if subtitleLabel != "" {
+		subParts = append(subParts, subtitleLabel)
 	}
-	if res.Title != "" && !strings.Contains(baseLower, strings.ToLower(res.Title)) {
-		subParts = append(subParts, res.Title)
+	if resTitle != "" && !strings.Contains(baseLower, strings.ToLower(resTitle)) {
+		subParts = append(subParts, resTitle)
 	}
 
 	return title, strings.Join(subParts, " · ")

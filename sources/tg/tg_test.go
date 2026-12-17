@@ -1225,3 +1225,61 @@ func TestFetchJoinedChannels5xxFallbackAndPartialResilience(t *testing.T) {
 		}
 	})
 }
+
+func TestSearchSourcesFiltersSynopsisNoise(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`
+<div class="tgme_widget_message_wrap">
+  <div class="tgme_widget_message" data-post="ShareCh/201">
+    <div class="tgme_widget_message_text">黑色月光 (2024) 更新至 25 集 已刮削 4K 28.2G<br/>评分: 9.0, 语言: 广州话 / 廣州話 | 简介: 与卓慧云的斗争愈演愈烈，成风的出现改变了人生。<br/>https://115cdn.com/s/noise201?password=8023</div>
+    <time datetime="2024-10-26T10:00:00+00:00"></time>
+  </div>
+</div>
+<div class="tgme_widget_message_wrap">
+  <div class="tgme_widget_message" data-post="ShareCh/202">
+    <div class="tgme_widget_message_text">广州风云 (2026) 第1-6集 4K<br/>https://115cdn.com/s/match202?password=1234</div>
+    <time datetime="2026-12-17T10:00:00+00:00"></time>
+  </div>
+</div>`))
+	}))
+	defer srv.Close()
+
+	plug := &TGSourcePlugin{}
+	plug.SetStateDir(t.TempDir())
+	defer func() {
+		if plug.historyStore != nil {
+			_ = plug.historyStore.Close()
+		}
+	}()
+	rawInst, err := plug.BuildInstance(context.Background(), vfsplugin.InstanceConfig{
+		ID:      "tg-noise-test",
+		Name:    "TG Noise Test",
+		Type:    "tg",
+		BaseURL: srv.URL,
+		Extra: map[string]any{
+			"channels":             "ShareCh",
+			"search_pages":         1,
+			"enable_history_index": false,
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildInstance: %v", err)
+	}
+	inst := rawInst.(*tgInstance)
+	defer inst.Close()
+
+	res, err := inst.SearchSources(context.Background(), vfsplugin.SourceSearchRequest{
+		Query: "广州风云",
+		Limit: 20,
+	})
+	if err != nil {
+		t.Fatalf("SearchSources: %v", err)
+	}
+	if len(res.Items) != 1 {
+		t.Fatalf("expected only 1 relevant item after filtering synopsis noise, got %d: %+v", len(res.Items), res.Items)
+	}
+	if !strings.Contains(res.Items[0].Title, "广州风云") {
+		t.Fatalf("expected 广州风云 item, got %+v", res.Items[0])
+	}
+}

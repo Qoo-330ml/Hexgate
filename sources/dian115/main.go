@@ -55,10 +55,10 @@ func (p *Dian115Plugin) Manifest() vfsplugin.Manifest {
 			vfsplugin.CapSourceCloudShare,
 		},
 		DefaultPolicy: &vfsplugin.HostPolicyDefaults{
-			APIQPS:         0.4,
-			MinIntervalSec: defaultMinIntervalSec,
-			JitterRatio:    0.25,
-			MaxConcurrent:  1,
+			APIQPS:         0.8,
+			MinIntervalSec: 1.0,
+			JitterRatio:    0.2,
+			MaxConcurrent:  2,
 		},
 		ConfigSchema: vfsplugin.SchemaForm{
 			Fields: []vfsplugin.SchemaField{

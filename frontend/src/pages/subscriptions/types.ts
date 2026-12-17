@@ -801,6 +801,7 @@ export type ActiveSearchSourceStat = {
   source_name: string
   plugin_type: string
   count: number
+  filtered_count?: number
   latency_ms: number
   error?: string
   warnings?: string[]
@@ -850,6 +851,7 @@ export type ActiveSearchResultItem = {
   requires_unlock?: boolean
   unlock_cost?: number
   unlocked?: boolean
+  relevance_score?: number
   parsed: ActiveSearchParsedMeta
   actions: string[]
 }

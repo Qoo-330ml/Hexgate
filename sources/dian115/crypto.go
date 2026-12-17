@@ -91,11 +91,17 @@ func randomNonceB64URL(n int) (string, error) {
 // signPortalRequest computes the IEEE P1363 (r||s 64-byte) ECDSA-P256-SHA256 signature
 // required by m.dian115.com's X-Portal-Browser-Sig header.
 func signPortalRequest(priv *ecdsa.PrivateKey, method, apiPath string, tsMs int64, nonce string) (string, error) {
+	return signPortalRequestWithQuery(priv, method, apiPath, tsMs, nonce, false)
+}
+
+func signPortalRequestWithQuery(priv *ecdsa.PrivateKey, method, apiPath string, tsMs int64, nonce string, includeQuery bool) (string, error) {
 	if priv == nil {
 		return "", fmt.Errorf("browser signing key is nil")
 	}
-	if idx := strings.IndexByte(apiPath, '?'); idx >= 0 {
-		apiPath = apiPath[:idx]
+	if !includeQuery {
+		if idx := strings.IndexByte(apiPath, '?'); idx >= 0 {
+			apiPath = apiPath[:idx]
+		}
 	}
 	payload := strings.Join([]string{
 		"portal-browser-request/v1",

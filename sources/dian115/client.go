@@ -63,53 +63,60 @@ type portalTagDecoded struct {
 }
 
 type portalShare struct {
-	ID                 int64            `json:"id"`
-	ResourceID         int64            `json:"resource_id"`
-	Status             string           `json:"status"`
-	ShareKind          string           `json:"share_kind"`   // "115" | "offline"
-	OfflineType        string           `json:"offline_type"` // "magnet" | "ed2k"
-	UnlockCost         int              `json:"unlock_cost"`
-	IsUnlocked         bool             `json:"is_unlocked"`
-	TotalSizeBytes     int64            `json:"total_size_bytes"`
-	TotalSizeHuman     string           `json:"total_size_human"`
-	TitleOverride      string           `json:"title_override"`
-	OfflineTitle       string           `json:"offline_title"`
-	FileName           string           `json:"file_name"`
-	ResourceTitle      string           `json:"resource_title"`
-	Season             int              `json:"season"`
-	Seasons            []int            `json:"seasons"`
-	SeasonsCSV         string           `json:"seasons_csv"`
-	Episodes           []int            `json:"episodes"`
-	EpisodeCount       int              `json:"episode_count"`
-	FileList           []string         `json:"file_list"`
-	FileExtension      string           `json:"file_extension"`
-	SubtitleLabel      string           `json:"subtitle_label"`
-	HasChineseSubtitle bool             `json:"has_chinese_subtitle"`
-	CreatedAt          string           `json:"created_at"`
+	ID                 flexInt64        `json:"id"`
+	ResourceID         flexInt64        `json:"resource_id"`
+	Status             flexString       `json:"status"`
+	ShareKind          flexString       `json:"share_kind"`   // "115" | "offline"
+	OfflineType        flexString       `json:"offline_type"` // "magnet" | "ed2k"
+	UnlockCost         flexInt          `json:"unlock_cost"`
+	IsUnlocked         flexBool         `json:"is_unlocked"`
+	TotalSizeBytes     flexInt64        `json:"total_size_bytes"`
+	TotalSizeHuman     flexString       `json:"total_size_human"`
+	TitleOverride      flexString       `json:"title_override"`
+	OfflineTitle       flexString       `json:"offline_title"`
+	FileName           flexString       `json:"file_name"`
+	ResourceTitle      flexString       `json:"resource_title"`
+	Season             flexInt          `json:"season"`
+	Seasons            flexIntSlice     `json:"seasons"`
+	SeasonsCSV         flexString       `json:"seasons_csv"`
+	Episodes           flexIntSlice     `json:"episodes"`
+	EpisodeCount       flexInt          `json:"episode_count"`
+	FileList           flexFileList     `json:"file_list"`
+	FileExtension      flexString       `json:"file_extension"`
+	SubtitleLabel      flexString       `json:"subtitle_label"`
+	HasChineseSubtitle flexBool         `json:"has_chinese_subtitle"`
+	CreatedAt          flexString       `json:"created_at"`
 	TagDecoded         portalTagDecoded `json:"tag_decoded"`
 	// Occasionally populated when already unlocked or inline
-	URL115      string `json:"url_115"`
-	URL         string `json:"url"`
-	ShareCode   string `json:"share_code"`
-	ReceiveCode string `json:"receive_code"`
+	URL115      flexString `json:"url_115"`
+	URL         flexString `json:"url"`
+	ShareCode   flexString `json:"share_code"`
+	ReceiveCode flexString `json:"receive_code"`
 }
 
 type portalResource struct {
-	ID            int64  `json:"id"`
-	Title         string `json:"title"`
-	OriginalTitle string `json:"original_title"`
-	MediaType     string `json:"media_type"`
-	TMDBID        int    `json:"tmdb_id"`
-	IMDbID        string `json:"imdb_id"`
-	Year          int    `json:"year"`
+	ID            flexInt64  `json:"id"`
+	Title         flexString `json:"title"`
+	OriginalTitle flexString `json:"original_title"`
+	MediaType     flexString `json:"media_type"`
+	TMDBID        flexInt    `json:"tmdb_id"`
+	IMDbID        flexString `json:"imdb_id"`
+	Year          flexInt    `json:"year"`
+}
+
+type portalResourceDetailData struct {
+	Resource         portalResource `json:"resource"`
+	Shares           []portalShare  `json:"shares"`
+	AvailableSeasons flexIntSlice   `json:"available_seasons"`
 }
 
 type portalResourceDetailResponse struct {
-	Code             string         `json:"code"`
-	Msg              string         `json:"msg"`
-	Resource         portalResource `json:"resource"`
-	Shares           []portalShare  `json:"shares"`
-	AvailableSeasons []int          `json:"available_seasons"`
+	Code             flexString                `json:"code"`
+	Msg              flexString                `json:"msg"`
+	Resource         portalResource            `json:"resource"`
+	Shares           []portalShare             `json:"shares"`
+	AvailableSeasons flexIntSlice              `json:"available_seasons"`
+	Data             *portalResourceDetailData `json:"data,omitempty"`
 }
 
 type portalUnlockResult struct {
@@ -145,10 +152,13 @@ type dian115Client struct {
 
 	reqMu             sync.Mutex
 	lastRequestAt     time.Time
+	lastHandshakeAt   time.Time
 	unlockTimestamps  []time.Time
 	riskCooldownUntil time.Time
 	riskCooldownMsg   string
 
+	handshakeMu      sync.Mutex
+	loginMu          sync.Mutex
 	authMu           sync.Mutex
 	hasManualToken   bool
 	portalToken      string
@@ -158,6 +168,7 @@ type dian115Client struct {
 	pubJWK           ecPublicJWK
 	serverOffsetMs   int64
 	sessionExpiresAt time.Time
+	signWithQuery    bool
 	lastKnownPoints  int
 	hasKnownPoints   bool
 }
@@ -288,7 +299,7 @@ func (c *dian115Client) adjustLastKnownPoints(delta int) {
 	c.authMu.Unlock()
 }
 
-func (c *dian115Client) waitRequestSlot(ctx context.Context) error {
+func (c *dian115Client) waitRequestSlot(ctx context.Context, isHandshake bool) error {
 	c.reqMu.Lock()
 	defer c.reqMu.Unlock()
 
@@ -299,6 +310,31 @@ func (c *dian115Client) waitRequestSlot(ctx context.Context) error {
 			rem = 1
 		}
 		return vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "颠影风控冷却中（剩余约 %d 秒）：%s", rem, c.riskCooldownMsg)
+	}
+
+	if isHandshake {
+		// Internal browser-challenge -> browser-session handshake mirrors immediate page-load JS calls.
+		// Apply a light human-like pacing instead of blocking for the full minInterval per handshake step,
+		// so cold-start searches don't blow past the active search timeout.
+		if c.minInterval > 0 && !c.lastHandshakeAt.IsZero() {
+			pace := 180 * time.Millisecond
+			if c.minInterval < pace {
+				pace = c.minInterval
+			}
+			jitter := time.Duration(rand.Int63n(int64(80*time.Millisecond) + 1))
+			target := c.lastHandshakeAt.Add(pace + jitter)
+			if wait := target.Sub(now); wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return vfsplugin.NewError(vfsplugin.ErrCodeCanceled, "请求已取消")
+				case <-timer.C:
+				}
+			}
+		}
+		c.lastHandshakeAt = c.now()
+		return nil
 	}
 
 	if c.minInterval > 0 && !c.lastRequestAt.IsZero() {
@@ -397,7 +433,11 @@ func (c *dian115Client) buildCookieHeader(portalTok, browserCookie string) strin
 }
 
 func (c *dian115Client) doRaw(ctx context.Context, req *http.Request) (int, []byte, http.Header, error) {
-	if err := c.waitRequestSlot(ctx); err != nil {
+	return c.doRawWithMode(ctx, req, false)
+}
+
+func (c *dian115Client) doRawWithMode(ctx context.Context, req *http.Request, isHandshake bool) (int, []byte, http.Header, error) {
+	if err := c.waitRequestSlot(ctx, isHandshake); err != nil {
 		return 0, nil, nil, err
 	}
 	resp, err := c.httpClient.Do(req)
@@ -459,13 +499,23 @@ func (c *dian115Client) ensureBrowserSession(ctx context.Context) error {
 	}
 	c.authMu.Unlock()
 
+	c.handshakeMu.Lock()
+	defer c.handshakeMu.Unlock()
+
+	c.authMu.Lock()
+	if c.browserProof != "" && c.browserCookie != "" && c.privKey != nil && c.now().Before(c.sessionExpiresAt) {
+		c.authMu.Unlock()
+		return nil
+	}
+	c.authMu.Unlock()
+
 	// Step 1: GET /api/portal/auth/browser-challenge
 	chalReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/portal/auth/browser-challenge", nil)
 	if err != nil {
 		return err
 	}
 	c.applyCommonHeaders(chalReq, "/me")
-	status, body, _, err := c.doRaw(ctx, chalReq)
+	status, body, _, err := c.doRawWithMode(ctx, chalReq, true)
 	if err != nil {
 		return err
 	}
@@ -499,7 +549,7 @@ func (c *dian115Client) ensureBrowserSession(ctx context.Context) error {
 	sessReq.Header.Set("Content-Type", "application/json")
 	sessReq.Header.Set("X-Portal-Browser-Proof", chalResp.Proof)
 
-	status, body, hdr, err := c.doRaw(ctx, sessReq)
+	status, body, hdr, err := c.doRawWithMode(ctx, sessReq, true)
 	if err != nil {
 		return err
 	}
@@ -637,6 +687,14 @@ func (c *dian115Client) ensureAuthToken(ctx context.Context) error {
 	if hasTok {
 		return nil
 	}
+	c.loginMu.Lock()
+	defer c.loginMu.Unlock()
+	c.authMu.Lock()
+	hasTok = c.portalToken != ""
+	c.authMu.Unlock()
+	if hasTok {
+		return nil
+	}
 	return c.loginWithCredentials(ctx)
 }
 
@@ -648,7 +706,9 @@ func (c *dian115Client) signedRequestRaw(ctx context.Context, method, pathWithQu
 	}
 
 	retriedProof := false
+	retriedQuerySig := false
 	retriedAuth := false
+	hasQuery := strings.Contains(pathWithQuery, "?")
 
 	for {
 		if err := c.ensureBrowserSession(ctx); err != nil {
@@ -661,6 +721,7 @@ func (c *dian115Client) signedRequestRaw(ctx context.Context, method, pathWithQu
 		browserCookie := c.browserCookie
 		priv := c.privKey
 		offsetMs := c.serverOffsetMs
+		includeQuery := c.signWithQuery
 		c.authMu.Unlock()
 
 		var bodyReader io.Reader
@@ -689,7 +750,7 @@ func (c *dian115Client) signedRequestRaw(ctx context.Context, method, pathWithQu
 		if err != nil {
 			return 0, nil, nil, err
 		}
-		sig, err := signPortalRequest(priv, method, pathWithQuery, tsMs, nonce)
+		sig, err := signPortalRequestWithQuery(priv, method, pathWithQuery, tsMs, nonce, includeQuery)
 		if err != nil {
 			return 0, nil, nil, err
 		}
@@ -710,6 +771,13 @@ func (c *dian115Client) signedRequestRaw(ctx context.Context, method, pathWithQu
 		_ = json.Unmarshal(body, &envelope)
 		codeLower := strings.ToLower(strings.TrimSpace(envelope.Code))
 
+		if hasQuery && (codeLower == "browser_sig_invalid" || codeLower == "browser_proof_invalid") && !retriedQuerySig {
+			retriedQuerySig = true
+			c.authMu.Lock()
+			c.signWithQuery = !includeQuery
+			c.authMu.Unlock()
+			continue
+		}
 		if isBrowserProofError(codeLower) && !retriedProof {
 			retriedProof = true
 			c.invalidateBrowserSession()
@@ -790,13 +858,29 @@ func (c *dian115Client) GetResourceDetail(ctx context.Context, mediaType string,
 	}
 	var out portalResourceDetailResponse
 	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "解析 resource-detail 失败: %v", err)
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "解析 resource-detail 失败 (HTTP %d): %v（片段：%s）", status, err, truncateBodySnippet(body, 180))
 	}
-	if status < 200 || status >= 300 {
-		if strings.EqualFold(out.Code, "not_found") {
-			return &portalResourceDetailResponse{Code: "ok", Shares: nil}, nil
+	// Support responses wrapped under {"code":"ok","data":{"resource":...,"shares":[...]}}.
+	if out.Data != nil {
+		if len(out.Shares) == 0 && len(out.Data.Shares) > 0 {
+			out.Shares = out.Data.Shares
 		}
-		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "查询颠影资源失败 (HTTP %d): %s", status, firstNonEmpty(out.Msg, out.Code))
+		if out.Resource.ID == 0 && out.Data.Resource.ID != 0 {
+			out.Resource = out.Data.Resource
+		} else if out.Resource.Title == "" && out.Data.Resource.Title != "" {
+			out.Resource = out.Data.Resource
+		}
+		if len(out.AvailableSeasons) == 0 && len(out.Data.AvailableSeasons) > 0 {
+			out.AvailableSeasons = out.Data.AvailableSeasons
+		}
+	}
+	codeStr := strings.TrimSpace(string(out.Code))
+	msgStr := strings.TrimSpace(string(out.Msg))
+	if strings.EqualFold(codeStr, "not_found") {
+		return &portalResourceDetailResponse{Code: "ok", Shares: nil}, nil
+	}
+	if status < 200 || status >= 300 || (codeStr != "" && !strings.EqualFold(codeStr, "ok")) {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "查询颠影资源失败 (HTTP %d): %s", status, firstNonEmpty(msgStr, codeStr, truncateBodySnippet(body, 120)))
 	}
 	return &out, nil
 }
