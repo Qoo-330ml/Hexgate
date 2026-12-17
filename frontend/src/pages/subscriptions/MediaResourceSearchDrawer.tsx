@@ -12,6 +12,7 @@ import {
   HardDrive,
   ListChecks,
   Loader2,
+  Lock,
   RefreshCw,
   Search,
   Settings,
@@ -181,6 +182,10 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
   const [previewFiles, setPreviewFiles] = useState<SharePreviewFile[]>([])
   const [previewSelected, setPreviewSelected] = useState<Set<string>>(new Set())
   const [previewSubmitting, setPreviewSubmitting] = useState(false)
+  const [unlockConfirm, setUnlockConfirm] = useState<{
+    item: ActiveSearchResultItem
+    action: "share_transfer" | "share_preview" | "cloud_offline" | "downloader_submit"
+  } | null>(null)
 
   const shareCapableStorages = useMemo(
     () => (meta?.storages || []).filter(s => s.supports_share_transfer),
@@ -398,6 +403,28 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
     }
   }
 
+  const applyUnlockedItemPatch = (fingerprint: string, unlockedURL?: string, receiveCode?: string) => {
+    const cleanURL = (unlockedURL || "").trim()
+    if (!cleanURL) return
+    const cleanRC = (receiveCode || "").trim()
+    const patch = (it: ActiveSearchResultItem): ActiveSearchResultItem => {
+      if (it.fingerprint !== fingerprint) return it
+      const nextActions = it.actions.includes("copy_link") ? it.actions : [...it.actions, "copy_link"]
+      return {
+        ...it,
+        download_url: cleanURL,
+        receive_code: cleanRC || it.receive_code,
+        ed2k: cleanURL.toLowerCase().startsWith("ed2k://") ? cleanURL : it.ed2k,
+        requires_unlock: false,
+        unlock_cost: 0,
+        unlocked: true,
+        actions: nextActions,
+      }
+    }
+    setItems(prev => prev.map(patch))
+    setPreviewItem(prev => (prev && prev.fingerprint === fingerprint ? patch(prev) : prev))
+  }
+
   const dispatchItem = async (
     item: ActiveSearchResultItem,
     action: "share_transfer" | "cloud_offline" | "downloader_submit" | "hexpool_receive",
@@ -437,6 +464,9 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || "执行失败")
+      if (data.unlocked_url) {
+        applyUnlockedItemPatch(item.fingerprint, data.unlocked_url, data.receive_code)
+      }
       toast({ variant: "success", text: data.message || "已提交" })
       setDoneMap(prev => ({
         ...prev,
@@ -458,7 +488,7 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
   }
 
   const openSharePreview = async (item: ActiveSearchResultItem) => {
-    if (!item.download_url) return
+    if (!item.download_url && !item.requires_unlock && !item.payload_token) return
     setPreviewItem(item)
     setPreviewLoading(true)
     setPreviewTitle(item.title)
@@ -470,12 +500,21 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           storage_id: effectiveStorageID || undefined,
-          share_url: item.download_url,
+          share_url: item.download_url || "",
           receive_code: item.receive_code || "",
+          source_instance_id: item.source_instance_id || undefined,
+          external_id: item.external_id || undefined,
+          payload_token: item.payload_token || undefined,
         }),
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || "读取分享文件列表失败")
+      if (data.share_url) {
+        applyUnlockedItemPatch(item.fingerprint, data.share_url, data.receive_code)
+        if (Number(data.cost_points) > 0) {
+          toast({ variant: "success", text: `已消耗 ${data.cost_points} 积分解锁分享链接` })
+        }
+      }
       const files: SharePreviewFile[] = Array.isArray(data.files) ? data.files : []
       setPreviewTitle(data.share_title || item.title)
       setPreviewFiles(files)
@@ -489,6 +528,33 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
       setPreviewItem(null)
     } finally {
       setPreviewLoading(false)
+    }
+  }
+
+  const requestActionWithUnlockGuard = (
+    item: ActiveSearchResultItem,
+    action: "share_transfer" | "share_preview" | "cloud_offline" | "downloader_submit"
+  ) => {
+    const needsPaidUnlock = Boolean(item.requires_unlock && !item.download_url && (item.unlock_cost ?? 0) > 0)
+    if (needsPaidUnlock) {
+      setUnlockConfirm({ item, action })
+      return
+    }
+    if (action === "share_preview") {
+      void openSharePreview(item)
+    } else {
+      void dispatchItem(item, action)
+    }
+  }
+
+  const handleConfirmUnlockAction = () => {
+    if (!unlockConfirm) return
+    const { item, action } = unlockConfirm
+    setUnlockConfirm(null)
+    if (action === "share_preview") {
+      void openSharePreview(item)
+    } else {
+      void dispatchItem(item, action)
     }
   }
 
@@ -953,6 +1019,8 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                 const canOffline = item.actions.includes("cloud_offline") && offlineCapableStorages.length > 0
                 const canHexPool = item.actions.includes("hexpool_receive")
                 const canCopy = item.actions.includes("copy_link") && Boolean(item.download_url || item.ed2k)
+                const isLocked = Boolean(item.requires_unlock && !item.download_url)
+                const unlockCost = isLocked ? (item.unlock_cost || 0) : 0
 
                 return (
                   <div
@@ -998,6 +1066,20 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                           {isFree && <Badge variant="success" className="text-[10.5px]">FREE</Badge>}
                           {isHalf && <Badge variant="blue" className="text-[10.5px]">{Math.round((item.download_factor || 0) * 100)}%</Badge>}
                           {item.hit_and_run && <Badge variant="destructive" className="text-[10.5px]">H&amp;R</Badge>}
+                          {isLocked && unlockCost > 0 && (
+                            <Badge variant="warning" className="gap-0.5 text-[10.5px]">
+                              <Lock className="h-2.5 w-2.5" />
+                              需解锁 · {unlockCost} 积分
+                            </Badge>
+                          )}
+                          {isLocked && unlockCost === 0 && (
+                            <Badge variant="outline" className="text-[10.5px]">
+                              {item.unlocked ? "已解锁 · 待取链" : "免费解锁"}
+                            </Badge>
+                          )}
+                          {!isLocked && item.unlocked && (
+                            <Badge variant="success" className="text-[10.5px]">已解锁</Badge>
+                          )}
                         </div>
 
                         {/* Title & subtitle */}
@@ -1039,14 +1121,16 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                             <Button
                               size="xs"
                               disabled={busyKey === `${item.fingerprint}:share_transfer`}
-                              onClick={() => void dispatchItem(item, "share_transfer")}
+                              onClick={() => requestActionWithUnlockGuard(item, "share_transfer")}
                             >
                               {busyKey === `${item.fingerprint}:share_transfer` ? (
                                 <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : isLocked && unlockCost > 0 ? (
+                                <Lock className="h-3 w-3" />
                               ) : (
                                 <HardDrive className="h-3 w-3" />
                               )}
-                              转存
+                              {isLocked ? (unlockCost > 0 ? `解锁转存 (-${unlockCost}分)` : "解锁转存") : "转存"}
                             </Button>
                           )}
 
@@ -1055,11 +1139,11 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                               size="xs"
                               variant="outline"
                               disabled={Boolean(busyKey)}
-                              onClick={() => void openSharePreview(item)}
-                              title="展开分享内文件列表，勾选指定文件/单集转存"
+                              onClick={() => requestActionWithUnlockGuard(item, "share_preview")}
+                              title={isLocked ? "先解锁分享链接，再展开文件列表勾选转存" : "展开分享内文件列表，勾选指定文件/单集转存"}
                             >
                               <ListChecks className="h-3 w-3" />
-                              挑文件
+                              {isLocked ? "解锁挑文件" : "挑文件"}
                             </Button>
                           )}
 
@@ -1083,14 +1167,14 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                               size="xs"
                               variant={can115Transfer ? "outline" : "default"}
                               disabled={busyKey === `${item.fingerprint}:downloader_submit`}
-                              onClick={() => void dispatchItem(item, "downloader_submit")}
+                              onClick={() => requestActionWithUnlockGuard(item, "downloader_submit")}
                             >
                               {busyKey === `${item.fingerprint}:downloader_submit` ? (
                                 <Loader2 className="h-3 w-3 animate-spin" />
                               ) : (
                                 <Download className="h-3 w-3" />
                               )}
-                              下载
+                              {isLocked ? (unlockCost > 0 ? `解锁下载 (-${unlockCost}分)` : "解锁下载") : "下载"}
                             </Button>
                           )}
 
@@ -1099,14 +1183,14 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                               size="xs"
                               variant={canDownload ? "outline" : "default"}
                               disabled={busyKey === `${item.fingerprint}:cloud_offline`}
-                              onClick={() => void dispatchItem(item, "cloud_offline")}
+                              onClick={() => requestActionWithUnlockGuard(item, "cloud_offline")}
                             >
                               {busyKey === `${item.fingerprint}:cloud_offline` ? (
                                 <Loader2 className="h-3 w-3 animate-spin" />
                               ) : (
                                 <CloudDownload className="h-3 w-3" />
                               )}
-                              115离线
+                              {isLocked ? (unlockCost > 0 ? `解锁离线 (-${unlockCost}分)` : "解锁离线") : "115离线"}
                             </Button>
                           )}
 
@@ -1257,6 +1341,39 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
             >
               {previewSubmitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <HardDrive className="h-3.5 w-3.5" />}
               转存选中 ({previewSelected.size})
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Paid Unlock Confirmation Dialog */}
+      <Dialog open={Boolean(unlockConfirm)} onOpenChange={v => { if (!v) setUnlockConfirm(null) }}>
+        <DialogContent className="max-w-md bg-card">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-1.5">
+              <Lock className="h-4 w-4 text-amber-500" />
+              确认消耗积分解锁资源
+            </DialogTitle>
+            <DialogDescription>
+              本次解锁将向来源站消耗 <span className="font-semibold text-foreground">{unlockConfirm?.item.unlock_cost ?? 0} 积分</span>。解锁成功后链接会自动缓存在本地，后续再次操作同一资源不会重复扣分。
+            </DialogDescription>
+          </DialogHeader>
+          {unlockConfirm && (
+            <div className="rounded-lg border border-border bg-background/60 p-3 text-xs space-y-1">
+              <p className="font-medium text-foreground break-words">{unlockConfirm.item.title}</p>
+              <p className="text-muted-foreground">
+                来源：{unlockConfirm.item.source_names.join(" / ")}
+                {unlockConfirm.item.size_bytes ? ` · 体积：${formatBytes(unlockConfirm.item.size_bytes)}` : ""}
+              </p>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setUnlockConfirm(null)}>
+              取消
+            </Button>
+            <Button size="sm" onClick={handleConfirmUnlockAction}>
+              <Lock className="h-3.5 w-3.5" />
+              确认解锁（-{unlockConfirm?.item.unlock_cost ?? 0} 积分）
             </Button>
           </DialogFooter>
         </DialogContent>

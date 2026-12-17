@@ -832,6 +832,9 @@ export type ActiveSearchResultItem = {
   download_factor?: number | null
   hit_and_run?: boolean | null
   online_holders?: number
+  requires_unlock?: boolean
+  unlock_cost?: number
+  unlocked?: boolean
   parsed: ActiveSearchParsedMeta
   actions: string[]
 }

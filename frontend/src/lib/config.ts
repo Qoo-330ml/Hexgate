@@ -445,6 +445,7 @@ const NON_STORAGE_PLUGIN_TYPES = new Set([
   "tg",
   "anime",
   "pt",
+  "dian115",
   "qbittorrent",
   "transmission",
 ])

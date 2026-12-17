@@ -240,14 +240,20 @@ type activeSearchResultItem struct {
 	DownloadFactor   *float64               `json:"download_factor,omitempty"`
 	HitAndRun        *bool                  `json:"hit_and_run,omitempty"`
 	OnlineHolders    int                    `json:"online_holders,omitempty"`
+	RequiresUnlock   bool                   `json:"requires_unlock,omitempty"`
+	UnlockCost       int                    `json:"unlock_cost,omitempty"`
+	Unlocked         bool                   `json:"unlocked,omitempty"`
 	Parsed           activeSearchParsedMeta `json:"parsed"`
 	Actions          []string               `json:"actions"` // e.g. ["share_transfer","share_preview"] | ["downloader_submit"] | ["cloud_offline","downloader_submit"] | ["hexpool_receive"] | ["copy_link"]
 }
 
 type sharePreviewRequest struct {
-	StorageID   string `json:"storage_id"`
-	ShareURL    string `json:"share_url"`
-	ReceiveCode string `json:"receive_code,omitempty"`
+	StorageID        string `json:"storage_id"`
+	ShareURL         string `json:"share_url"`
+	ReceiveCode      string `json:"receive_code,omitempty"`
+	SourceInstanceID string `json:"source_instance_id,omitempty"`
+	ExternalID       string `json:"external_id,omitempty"`
+	PayloadToken     string `json:"payload_token,omitempty"`
 }
 
 type sourceDispatchMediaHint struct {
@@ -584,6 +590,24 @@ func previewShareFilesHandler(c *gin.Context) {
 		return
 	}
 	req.ShareURL = strings.TrimSpace(req.ShareURL)
+	receiveCode := strings.TrimSpace(req.ReceiveCode)
+	var unlockedCost int
+	var alreadyUnlocked bool
+	if req.ShareURL == "" {
+		resolvedURL, resolvedCode, cost, already, uErr := resolveLazySourceLink(
+			c.Request.Context(), deps, req.SourceInstanceID, req.ExternalID, req.PayloadToken, true,
+		)
+		if uErr != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": uErr.Error()})
+			return
+		}
+		req.ShareURL = resolvedURL
+		if receiveCode == "" {
+			receiveCode = resolvedCode
+		}
+		unlockedCost = cost
+		alreadyUnlocked = already
+	}
 	if req.ShareURL == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "分享链接不能为空"})
 		return
@@ -596,7 +620,7 @@ func previewShareFilesHandler(c *gin.Context) {
 	callCtx, cancel := context.WithTimeout(c.Request.Context(), 25*time.Second)
 	defer cancel()
 
-	files, shareTitle, err := deps.delivery.ListShareFiles(callCtx, storageID, req.ShareURL, strings.TrimSpace(req.ReceiveCode))
+	files, shareTitle, err := deps.delivery.ListShareFiles(callCtx, storageID, req.ShareURL, receiveCode)
 	if err != nil {
 		status := http.StatusBadGateway
 		if errors.Is(err, subscription.ErrShareExpired) || errors.Is(err, subscription.ErrShareBanned) {
@@ -609,9 +633,13 @@ func previewShareFilesHandler(c *gin.Context) {
 		files = []subscription.ShareFileEntry{}
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"share_title": shareTitle,
-		"storage_id":  storageID,
-		"files":       files,
+		"share_title":      shareTitle,
+		"storage_id":       storageID,
+		"files":            files,
+		"share_url":        req.ShareURL,
+		"receive_code":     receiveCode,
+		"cost_points":      unlockedCost,
+		"already_unlocked": alreadyUnlocked,
 	})
 }
 
@@ -661,6 +689,24 @@ func buildPipelineHintFromDispatch(hint *sourceDispatchMediaHint) subscription.M
 
 func dispatchShareTransfer(c *gin.Context, deps *sourceSearchDeps, req sourceDispatchRequest) {
 	shareURL := strings.TrimSpace(req.Item.DownloadURL)
+	receiveCode := strings.TrimSpace(req.Item.ReceiveCode)
+	var unlockedCost int
+	var alreadyUnlocked bool
+	if shareURL == "" && (strings.TrimSpace(req.Item.PayloadToken) != "" || (strings.TrimSpace(req.Item.SourceInstanceID) != "" && strings.TrimSpace(req.Item.ExternalID) != "")) {
+		resolvedURL, resolvedCode, cost, already, uErr := resolveLazySourceLink(
+			c.Request.Context(), deps, req.Item.SourceInstanceID, req.Item.ExternalID, req.Item.PayloadToken, true,
+		)
+		if uErr != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": uErr.Error()})
+			return
+		}
+		shareURL = resolvedURL
+		if receiveCode == "" {
+			receiveCode = resolvedCode
+		}
+		unlockedCost = cost
+		alreadyUnlocked = already
+	}
 	if shareURL == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "分享链接不能为空"})
 		return
@@ -684,7 +730,7 @@ func dispatchShareTransfer(c *gin.Context, deps *sourceSearchDeps, req sourceDis
 	outcome, err := deps.delivery.TransferShare(callCtx, subscription.ShareTransferRequest{
 		StorageID:    storageID,
 		ShareURL:     shareURL,
-		ReceiveCode:  strings.TrimSpace(req.Item.ReceiveCode),
+		ReceiveCode:  receiveCode,
 		Provider:     firstNonEmpty(req.Item.Provider, string(vfsplugin.Kind115)),
 		SavePath:     savePath,
 		FileIDs:      req.FileIDs,
@@ -715,6 +761,9 @@ func dispatchShareTransfer(c *gin.Context, deps *sourceSearchDeps, req sourceDis
 	if outcome.AlreadyReceived {
 		msg = fmt.Sprintf("目标目录 %s 已存在该分享文件", outcome.SavePath)
 	}
+	if unlockedCost > 0 {
+		msg = fmt.Sprintf("已消耗 %d 积分解锁，%s", unlockedCost, msg)
+	}
 	if outcome.PipelineJobID > 0 {
 		msg += "，已进入自动整理队列"
 	}
@@ -726,6 +775,10 @@ func dispatchShareTransfer(c *gin.Context, deps *sourceSearchDeps, req sourceDis
 		"received_file_ids": outcome.ReceivedFileIDs,
 		"already_received":  outcome.AlreadyReceived,
 		"pipeline_job_id":   outcome.PipelineJobID,
+		"unlocked_url":      shareURL,
+		"receive_code":      receiveCode,
+		"cost_points":       unlockedCost,
+		"already_unlocked":  alreadyUnlocked,
 	})
 }
 
@@ -733,6 +786,20 @@ func dispatchCloudOffline(c *gin.Context, deps *sourceSearchDeps, req sourceDisp
 	rawURL := strings.TrimSpace(req.Item.DownloadURL)
 	if rawURL == "" {
 		rawURL = strings.TrimSpace(req.Item.ED2K)
+	}
+	var unlockedCost int
+	var alreadyUnlocked bool
+	if rawURL == "" && (strings.TrimSpace(req.Item.PayloadToken) != "" || (strings.TrimSpace(req.Item.SourceInstanceID) != "" && strings.TrimSpace(req.Item.ExternalID) != "")) {
+		resolvedURL, _, cost, already, uErr := resolveLazySourceLink(
+			c.Request.Context(), deps, req.Item.SourceInstanceID, req.Item.ExternalID, req.Item.PayloadToken, true,
+		)
+		if uErr != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": uErr.Error()})
+			return
+		}
+		rawURL = resolvedURL
+		unlockedCost = cost
+		alreadyUnlocked = already
 	}
 	if rawURL == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "缺少磁力或 ED2K 链接"})
@@ -773,12 +840,19 @@ func dispatchCloudOffline(c *gin.Context, deps *sourceSearchDeps, req sourceDisp
 			Emit(store)
 	}
 
+	msg := fmt.Sprintf("已提交至 %s 云端离线下载", storageID)
+	if unlockedCost > 0 {
+		msg = fmt.Sprintf("已消耗 %d 积分解锁，%s", unlockedCost, msg)
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"ok":        true,
-		"action":    "cloud_offline",
-		"message":   fmt.Sprintf("已提交至 %s 云端离线下载", storageID),
-		"task_id":   taskID,
-		"save_path": savePath,
+		"ok":               true,
+		"action":           "cloud_offline",
+		"message":          msg,
+		"task_id":          taskID,
+		"save_path":        savePath,
+		"unlocked_url":     rawURL,
+		"cost_points":      unlockedCost,
+		"already_unlocked": alreadyUnlocked,
 	})
 }
 
@@ -849,11 +923,12 @@ func dispatchDownloaderSubmit(c *gin.Context, deps *sourceSearchDeps, req source
 			return
 		}
 		payload, err := deps.sources.FetchSourcePayload(callCtx, sourceInstID, vfsplugin.SourcePayloadRequest{
-			ExternalID:  externalID,
-			DownloadURL: downloadURL,
+			ExternalID:      externalID,
+			DownloadURL:     downloadURL,
+			AllowPaidUnlock: true,
 		})
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": "拉取种子失败: " + err.Error()})
+			c.JSON(http.StatusBadGateway, gin.H{"error": "拉取种子/解锁链接失败: " + err.Error()})
 			return
 		}
 		if payload == nil {
@@ -863,9 +938,21 @@ func dispatchDownloaderSubmit(c *gin.Context, deps *sourceSearchDeps, req source
 		switch strings.ToLower(strings.TrimSpace(payload.Kind)) {
 		case "magnet":
 			submitReq.Kind = "magnet"
-			submitReq.Magnet = strings.TrimSpace(payload.Magnet)
+			submitReq.Magnet = firstNonEmpty(payload.Magnet, payload.URL)
 			if submitReq.InfoHash == "" {
 				submitReq.InfoHash = strings.TrimSpace(payload.InfoHash)
+			}
+		case "link":
+			u := strings.TrimSpace(payload.URL)
+			if strings.HasPrefix(strings.ToLower(u), "magnet:?") {
+				submitReq.Kind = "magnet"
+				submitReq.Magnet = u
+				if submitReq.InfoHash == "" {
+					submitReq.InfoHash = vfsplugin.ExtractMagnetInfoHash(u)
+				}
+			} else {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "该资源解锁后不是磁力/种子链接，请使用 115 转存或离线"})
+				return
 			}
 		case "torrent":
 			submitReq.Kind = "torrent"
@@ -877,9 +964,9 @@ func dispatchDownloaderSubmit(c *gin.Context, deps *sourceSearchDeps, req source
 			if strings.TrimSpace(payload.PayloadB64) != "" {
 				submitReq.Kind = "torrent"
 				submitReq.PayloadB64 = strings.TrimSpace(payload.PayloadB64)
-			} else if strings.TrimSpace(payload.Magnet) != "" {
+			} else if mag := firstNonEmpty(payload.Magnet, payload.URL); strings.HasPrefix(strings.ToLower(mag), "magnet:?") {
 				submitReq.Kind = "magnet"
-				submitReq.Magnet = strings.TrimSpace(payload.Magnet)
+				submitReq.Magnet = mag
 			} else {
 				c.JSON(http.StatusBadGateway, gin.H{"error": "无法识别源插件返回的种子载荷类型: " + payload.Kind})
 				return
@@ -964,6 +1051,58 @@ func dispatchHexPoolReceive(c *gin.Context, deps *sourceSearchDeps, req sourceDi
 }
 
 // ---- Helpers ----
+
+// resolveLazySourceLink unlocks a protected/lazy-unlock source item (e.g. Dian115 share/offline)
+// via FetchSourcePayload when the user initiates share_preview, share_transfer, or cloud_offline.
+func resolveLazySourceLink(
+	ctx context.Context,
+	deps *sourceSearchDeps,
+	sourceInstID, externalID, payloadToken string,
+	allowPaidUnlock bool,
+) (resolvedURL string, receiveCode string, costPoints int, alreadyUnlocked bool, err error) {
+	sourceInstID = strings.TrimSpace(sourceInstID)
+	externalID = strings.TrimSpace(externalID)
+	downloadURL := ""
+
+	if tok := strings.TrimSpace(payloadToken); tok != "" {
+		ref, ok := resolveSourcePayloadToken(tok)
+		if !ok {
+			return "", "", 0, false, fmt.Errorf("资源解锁令牌已过期，请重新点击搜索后再试")
+		}
+		if ref.SourceInstanceID != "" {
+			sourceInstID = ref.SourceInstanceID
+		}
+		if ref.ExternalID != "" {
+			externalID = ref.ExternalID
+		}
+		if ref.DownloadURL != "" {
+			downloadURL = ref.DownloadURL
+		}
+	}
+	if deps == nil || deps.sources == nil || sourceInstID == "" || externalID == "" {
+		return "", "", 0, false, fmt.Errorf("缺少源插件实例或资源标识，无法按需解锁")
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	payload, fErr := deps.sources.FetchSourcePayload(callCtx, sourceInstID, vfsplugin.SourcePayloadRequest{
+		ExternalID:      externalID,
+		DownloadURL:     downloadURL,
+		AllowPaidUnlock: allowPaidUnlock,
+	})
+	if fErr != nil {
+		return "", "", 0, false, fmt.Errorf("解锁资源链接失败: %w", fErr)
+	}
+	if payload == nil {
+		return "", "", 0, false, fmt.Errorf("源插件返回了空的解锁结果")
+	}
+	resolvedURL = firstNonEmpty(payload.URL, payload.Magnet)
+	if resolvedURL == "" {
+		return "", "", 0, false, fmt.Errorf("源插件解锁成功但未返回有效链接")
+	}
+	return resolvedURL, strings.TrimSpace(payload.ReceiveCode), payload.CostPoints, payload.AlreadyUnlocked, nil
+}
 
 func hasCapability(caps []vfsplugin.Capability, target vfsplugin.Capability) bool {
 	for _, cap := range caps {
@@ -1128,10 +1267,16 @@ func computeActiveSearchFingerprint(sourceKind, provider string, raw vfsplugin.S
 		if norm := normalizeURLForDedup(raw.DownloadURL); norm != "" {
 			return "share:" + strings.ToLower(provider) + ":" + norm
 		}
+		if ext := strings.TrimSpace(raw.ExternalID); ext != "" {
+			return "unlock:" + strings.ToLower(provider) + ":" + ext
+		}
 	case "ed2k":
 		if u := strings.ToLower(strings.TrimSpace(firstNonEmpty(raw.ED2K, raw.DownloadURL))); u != "" {
 			sum := sha256.Sum256([]byte(u))
 			return "ed2k:" + hex.EncodeToString(sum[:12])
+		}
+		if ext := strings.TrimSpace(raw.ExternalID); ext != "" {
+			return "unlock:ed2k:" + ext
 		}
 	case "magnet", "torrent":
 		ih := strings.ToLower(strings.TrimSpace(raw.InfoHash))
@@ -1202,6 +1347,12 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 	dlURLForClient := strings.TrimSpace(raw.DownloadURL)
 	payloadToken := ""
 
+	requiresUnlock := raw.RequiresUnlock && dlURLForClient == ""
+	unlockCost := raw.UnlockCost
+	if !requiresUnlock || raw.Unlocked {
+		unlockCost = 0
+	}
+
 	switch kind {
 	case "hexpool":
 		if strings.TrimSpace(raw.SHA1) != "" {
@@ -1211,17 +1362,23 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 		if is115ShareItem(kind, provider, raw.DownloadURL) {
 			actions = append(actions, "share_transfer", "share_preview")
 		}
-		if dlURLForClient != "" {
+		if requiresUnlock {
+			payloadToken = mintSourcePayloadToken(sourceID, raw.ExternalID, "")
+		} else if dlURLForClient != "" {
 			actions = append(actions, "copy_link")
 		}
 	case "ed2k":
 		actions = append(actions, "cloud_offline")
-		if dlURLForClient != "" || raw.ED2K != "" {
+		if requiresUnlock {
+			payloadToken = mintSourcePayloadToken(sourceID, raw.ExternalID, "")
+		} else if dlURLForClient != "" || raw.ED2K != "" {
 			actions = append(actions, "copy_link")
 		}
 	case "magnet":
 		actions = append(actions, "downloader_submit", "cloud_offline")
-		if dlURLForClient != "" {
+		if requiresUnlock {
+			payloadToken = mintSourcePayloadToken(sourceID, raw.ExternalID, "")
+		} else if dlURLForClient != "" {
 			actions = append(actions, "copy_link")
 		}
 	case "torrent":
@@ -1262,6 +1419,9 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 		DownloadFactor:   raw.DownloadFactor,
 		HitAndRun:        raw.HitAndRun,
 		OnlineHolders:    raw.OnlineHolders,
+		RequiresUnlock:   requiresUnlock,
+		UnlockCost:       unlockCost,
+		Unlocked:         raw.Unlocked,
 		Parsed: activeSearchParsedMeta{
 			Resolution:        parsed.Resolution,
 			SourceTier:        parsed.SourceTier,
@@ -1357,6 +1517,17 @@ func sortActiveSearchResults(items []activeSearchResultItem) {
 		resi, resj := resolutionRank(items[i].Parsed.Resolution), resolutionRank(items[j].Parsed.Resolution)
 		if resi != resj {
 			return resi > resj
+		}
+		// Prefer already-unlocked / zero-cost items over paid-unlock items at equal rank & resolution.
+		ci, cj := 0, 0
+		if items[i].RequiresUnlock {
+			ci = items[i].UnlockCost
+		}
+		if items[j].RequiresUnlock {
+			cj = items[j].UnlockCost
+		}
+		if ci != cj {
+			return ci < cj
 		}
 		si, sj := 0, 0
 		if items[i].Seeders != nil {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -519,5 +520,41 @@ func TestActiveSourceDispatchAndPreview(t *testing.T) {
 	}
 	if delStub.lastHexPool == nil || delStub.lastHexPool.SHA1 != "deadbeef1234" {
 		t.Fatalf("unexpected hexpool receive req: %+v", delStub.lastHexPool)
+	}
+
+	// 6. Dian115 lazy-unlock share_preview and share_transfer via payload_token
+	srcStub.payloads["dian115-1"] = &vfsplugin.SourcePayloadResponse{
+		Kind:        "link",
+		URL:         "https://115cdn.com/s/sw3dian9001?password=abcd",
+		ReceiveCode: "abcd",
+		CostPoints:  8,
+	}
+	unlockTok := mintSourcePayloadToken("dian115-1", "dian115:9001:1001", "")
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/sources/share-preview", bytes.NewBufferString(`{
+		"source_instance_id": "dian115-1",
+		"external_id": "dian115:9001:1001",
+		"payload_token": "`+unlockTok+`"
+	}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("lazy unlock share-preview failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if srcStub.lastPay == nil || !srcStub.lastPay.AllowPaidUnlock || srcStub.lastPay.ExternalID != "dian115:9001:1001" {
+		t.Fatalf("expected AllowPaidUnlock=true for interactive share-preview, got %+v", srcStub.lastPay)
+	}
+	if !strings.Contains(rec.Body.String(), `"sw3dian9001"`) && !strings.Contains(rec.Body.String(), "sw3dian9001") {
+		t.Fatalf("expected unlocked share_url in preview response, got %s", rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/sources/dispatch", bytes.NewBufferString(`{
+		"action": "share_transfer",
+		"item": {"title":"Inception 4K","provider":"115","source_instance_id":"dian115-1","external_id":"dian115:9001:1001","payload_token":"`+unlockTok+`"}
+	}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("lazy unlock share_transfer failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if delStub.lastTransfer == nil || !strings.Contains(delStub.lastTransfer.ShareURL, "sw3dian9001") || delStub.lastTransfer.ReceiveCode != "abcd" {
+		t.Fatalf("unexpected transferred URL after lazy unlock: %+v", delStub.lastTransfer)
 	}
 }

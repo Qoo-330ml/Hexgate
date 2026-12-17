@@ -224,15 +224,19 @@ func (s *Service) ingestSourceItemsBatch(sourceInstanceID string, items []vfsplu
 		parsed := matcher.ParseCandidate(matcher.CandidateInput{
 			SourceKind:     kind,
 			Provider:       prov,
+			Category:       it.Category,
 			Title:          it.Title,
 			Subtitle:       it.Subtitle,
 			IMDbID:         it.IMDbID,
 			DoubanID:       it.DoubanID,
 			TMDBID:         it.TMDBID,
+			SeasonHint:     it.Season,
+			EpisodeHint:    it.Episode,
 			SizeBytes:      it.SizeBytes,
 			Seeders:        it.Seeders,
 			DownloadFactor: it.DownloadFactor,
 			HitAndRun:      it.HitAndRun,
+			FilesHint:      it.FilesHint,
 		})
 
 		var pubAt *time.Time
@@ -241,6 +245,11 @@ func (s *Service) ingestSourceItemsBatch(sourceInstanceID string, items []vfsplu
 			pubAt = &t
 		}
 		exp := now.Add(14 * 24 * time.Hour)
+		requiresUnlock := it.RequiresUnlock && strings.TrimSpace(it.DownloadURL) == ""
+		unlockCost := it.UnlockCost
+		if !requiresUnlock || it.Unlocked {
+			unlockCost = 0
+		}
 		cand := &database.ResourceCandidate{
 			Fingerprint:      ComputeCandidateFingerprint(it),
 			SourceInstanceID: strings.TrimSpace(sourceInstanceID),
@@ -264,6 +273,8 @@ func (s *Service) ingestSourceItemsBatch(sourceInstanceID string, items []vfsplu
 			Leechers:         it.Leechers,
 			DownloadFactor:   it.DownloadFactor,
 			HitAndRun:        it.HitAndRun,
+			RequiresUnlock:   requiresUnlock,
+			UnlockCost:       unlockCost,
 			PublishedAt:      pubAt,
 			ObservedAt:       now,
 			ParsedJSON:       mustMarshalJSON(parsed, "{}"),
@@ -1677,7 +1688,8 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 		})
 	}
 
-	// Sort by Cloud-First tier priority first, then higher quality score (with series-group bonus), then more units covered.
+	// Sort by Cloud-First tier priority first, then higher quality score (with series-group bonus),
+	// then more units covered, then lower unlock point cost (prefer free/unlocked candidates).
 	sort.Slice(scored, func(i, j int) bool {
 		if scored[i].tierRank != scored[j].tierRank {
 			return scored[i].tierRank < scored[j].tierRank
@@ -1687,6 +1699,10 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 		}
 		if len(scored[i].matchedUnits) != len(scored[j].matchedUnits) {
 			return len(scored[i].matchedUnits) > len(scored[j].matchedUnits)
+		}
+		ci, cj := candidateEffectiveUnlockCost(scored[i].cand), candidateEffectiveUnlockCost(scored[j].cand)
+		if ci != cj {
+			return ci < cj
 		}
 		return scored[i].cand.ID > scored[j].cand.ID
 	})
@@ -1937,6 +1953,25 @@ func (s *Service) executeCloudDelivery(
 		return len(claimedIDs), nil
 
 	case "cloud_share":
+		// Two-stage lazy unlock: only resolve locked share links after ranking selects this candidate,
+		// and never unlock during dry-run.
+		if strings.TrimSpace(sc.cand.DownloadURL) == "" && candidateCanLazyUnlock(sc.cand) {
+			if s.isDryRun() {
+				costNote := ""
+				if sc.cand.UnlockCost > 0 {
+					costNote = fmt.Sprintf("，预计解锁消耗 %d 积分", sc.cand.UnlockCost)
+				}
+				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+					SubscriptionID: sub.ID,
+					EventType:      "dry_run_cloud_share",
+					Summary:        fmt.Sprintf("[演练] 命中待解锁网盘分享候选（%s，覆盖 %d 单元%s）: %s", sc.cand.Provider, len(units), costNote, sc.cand.Title),
+				})
+				return 0, nil
+			}
+			if uErr := s.resolveLazyCandidatePayload(ctx, sub, &sc.cand); uErr != nil {
+				return 0, uErr
+			}
+		}
 		var selectedFileIDs []string
 		// Pre-inspect share files when supported to allow selective episode transfer & detect expired links early.
 		entries, shareTitle, listErr := s.delivery.ListShareFiles(ctx, storageID, sc.cand.DownloadURL, sc.cand.ReceiveCode)
@@ -2056,6 +2091,27 @@ func (s *Service) executeCloudDelivery(
 		rawURL := sc.cand.DownloadURL
 		if rawURL == "" {
 			rawURL = sc.cand.ED2K
+		}
+		if rawURL == "" && candidateCanLazyUnlock(sc.cand) {
+			if s.isDryRun() {
+				costNote := ""
+				if sc.cand.UnlockCost > 0 {
+					costNote = fmt.Sprintf("，预计解锁消耗 %d 积分", sc.cand.UnlockCost)
+				}
+				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+					SubscriptionID: sub.ID,
+					EventType:      "dry_run_cloud_offline",
+					Summary:        fmt.Sprintf("[演练] 命中待解锁云离线候选（%d 单元%s）: %s", len(units), costNote, sc.cand.Title),
+				})
+				return 0, nil
+			}
+			if uErr := s.resolveLazyCandidatePayload(ctx, sub, &sc.cand); uErr != nil {
+				return 0, uErr
+			}
+			rawURL = sc.cand.DownloadURL
+			if rawURL == "" {
+				rawURL = sc.cand.ED2K
+			}
 		}
 		if rawURL == "" {
 			return 0, fmt.Errorf("离线候选缺少链接")
@@ -2620,7 +2676,7 @@ func resolveDeliveryMethodForCandidate(
 			}
 			return "hexpool_rapid", rank
 		case "cloud_share":
-			if cand.SourceKind != "cloud_share" || strings.TrimSpace(cand.DownloadURL) == "" {
+			if cand.SourceKind != "cloud_share" || (strings.TrimSpace(cand.DownloadURL) == "" && !candidateCanLazyUnlock(cand)) {
 				continue
 			}
 			if delivery != nil && storageID != "" && !delivery.SupportsShareTransfer(storageID) {
@@ -2631,7 +2687,8 @@ func resolveDeliveryMethodForCandidate(
 			}
 			return "cloud_share", rank
 		case "cloud_offline":
-			if cand.SourceKind != "magnet" && strings.TrimSpace(cand.ED2K) == "" {
+			isOfflineKind := cand.SourceKind == "magnet" || cand.SourceKind == "ed2k" || strings.TrimSpace(cand.ED2K) != ""
+			if !isOfflineKind || (strings.TrimSpace(cand.DownloadURL) == "" && strings.TrimSpace(cand.ED2K) == "" && !candidateCanLazyUnlock(cand)) {
 				continue
 			}
 			if delivery != nil && storageID != "" && !delivery.SupportsOfflineDownload(storageID) {
@@ -3023,6 +3080,58 @@ func (s *Service) fetchSourceWithDedup(
 		season = pending[0].SeasonNumber
 	}
 
+	// TMDB-indexed sources (like dian115) ignore title aliases; query once per distinct pending season
+	// so we never hammer the site with duplicate alias requests.
+	if strings.EqualFold(strings.TrimSpace(src.PluginType), "dian115") {
+		if media.TMDBID <= 0 {
+			return out
+		}
+		targetSeasons := []int{0}
+		if media.Kind == "tv" {
+			seenS := make(map[int]struct{})
+			targetSeasons = nil
+			for _, u := range pending {
+				sn := u.SeasonNumber
+				if sn <= 0 {
+					sn = 1
+				}
+				if _, dup := seenS[sn]; !dup {
+					seenS[sn] = struct{}{}
+					targetSeasons = append(targetSeasons, sn)
+				}
+			}
+			if len(targetSeasons) == 0 {
+				targetSeasons = []int{1}
+			}
+		}
+		primaryQuery := media.Title
+		if len(queries) > 0 && strings.TrimSpace(queries[0]) != "" {
+			primaryQuery = queries[0]
+		}
+		for _, sn := range targetSeasons {
+			req := vfsplugin.SourceSearchRequest{
+				Query:    primaryQuery,
+				TMDBID:   media.TMDBID,
+				IMDbID:   media.IMDbID,
+				DoubanID: media.DoubanID,
+				Kind:     media.Kind,
+				Year:     media.Year,
+				Season:   sn,
+				Limit:    60,
+			}
+			res, sErr := s.sources.SearchSource(ctx, src.ID, req)
+			if sErr != nil {
+				out.warnings = append(out.warnings, fmt.Sprintf("源 %s TMDB(%d) 查询失败: %v", src.Name, media.TMDBID, sErr))
+				continue
+			}
+			if res != nil {
+				out.warnings = append(out.warnings, res.Warnings...)
+				out.items = append(out.items, res.Items...)
+			}
+		}
+		return out
+	}
+
 	hasExactID := strings.TrimSpace(media.IMDbID) != "" || strings.TrimSpace(media.DoubanID) != ""
 	if isPTSourceDescriptor(src) && hasExactID {
 		primaryQuery := ""
@@ -3174,4 +3283,90 @@ func (s *Service) hydrateTorrentCandidateMetadata(ctx context.Context, cand *dat
 		_, _ = s.store.Subscriptions.UpsertCandidate(s.store.DB, cand)
 	}
 	return changed, nil
+}
+
+func candidateCanLazyUnlock(cand database.ResourceCandidate) bool {
+	return cand.RequiresUnlock &&
+		strings.TrimSpace(cand.SourceInstanceID) != "" &&
+		strings.TrimSpace(cand.ExternalID) != ""
+}
+
+func candidateEffectiveUnlockCost(cand database.ResourceCandidate) int {
+	if !cand.RequiresUnlock || strings.TrimSpace(cand.DownloadURL) != "" {
+		return 0
+	}
+	if cand.UnlockCost < 0 {
+		return 0
+	}
+	return cand.UnlockCost
+}
+
+// resolveLazyCandidatePayload unlocks a locked cloud share / offline candidate on demand via
+// FetchSourcePayload (with AllowPaidUnlock=false so the source plugin enforces its auto-unlock
+// toggle and point-budget guardrails) and persists the resolved URL back to resource_candidates.
+func (s *Service) resolveLazyCandidatePayload(ctx context.Context, sub *database.Subscription, cand *database.ResourceCandidate) error {
+	if cand == nil || !candidateCanLazyUnlock(*cand) {
+		return nil
+	}
+	if s.sources == nil {
+		return fmt.Errorf("资源源服务未初始化，无法按需解锁候选")
+	}
+	callCtx, cancel := context.WithTimeout(ctx, defaultSourceGrabTimeout)
+	defer cancel()
+
+	payload, err := s.sources.FetchSourcePayload(callCtx, cand.SourceInstanceID, vfsplugin.SourcePayloadRequest{
+		ExternalID:      cand.ExternalID,
+		DownloadURL:     cand.DownloadURL,
+		AllowPaidUnlock: false,
+	})
+	if err != nil {
+		if sub != nil && s.store != nil && s.store.Subscriptions != nil {
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: sub.ID,
+				EventType:      "lazy_unlock_skipped",
+				DedupeKey:      fmt.Sprintf("lazy_unlock:%d:%s", sub.ID, cand.Fingerprint),
+				Summary:        fmt.Sprintf("跳过待解锁候选（%s）: %v", cand.Title, err),
+			})
+		}
+		return err
+	}
+	if payload == nil {
+		return fmt.Errorf("资源源返回了空的解锁结果")
+	}
+
+	resolvedURL := strings.TrimSpace(payload.URL)
+	if resolvedURL == "" {
+		resolvedURL = strings.TrimSpace(payload.Magnet)
+	}
+	if resolvedURL == "" {
+		return fmt.Errorf("资源源解锁成功但未返回有效链接")
+	}
+
+	cand.DownloadURL = resolvedURL
+	if rc := strings.TrimSpace(payload.ReceiveCode); rc != "" {
+		cand.ReceiveCode = rc
+	}
+	if strings.HasPrefix(strings.ToLower(resolvedURL), "ed2k://") {
+		cand.ED2K = resolvedURL
+	}
+	cand.RequiresUnlock = false
+	cand.UnlockCost = 0
+
+	if s.store != nil && s.store.Subscriptions != nil {
+		if cand.ID > 0 {
+			_, _ = s.store.Subscriptions.UpsertCandidate(s.store.DB, cand)
+		}
+		if sub != nil {
+			costDesc := "0 积分（免费/已解锁缓存）"
+			if payload.CostPoints > 0 {
+				costDesc = fmt.Sprintf("消耗 %d 积分", payload.CostPoints)
+			}
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: sub.ID,
+				EventType:      "lazy_unlock_succeeded",
+				Summary:        fmt.Sprintf("已按需解锁候选（%s）: %s", costDesc, cand.Title),
+			})
+		}
+	}
+	return nil
 }
