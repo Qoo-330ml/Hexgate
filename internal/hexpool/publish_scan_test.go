@@ -182,8 +182,8 @@ func TestLiveStrmScopeScanMultiAccountAndDisabledTasks(t *testing.T) {
 	if len(st.ShareScopes) != 3 {
 		t.Fatalf("expected 3 115 STRM share scopes reported in status, got %+v", st.ShareScopes)
 	}
-	if st.AutoSyncIntervalMin != 360 {
-		t.Fatalf("expected default auto_sync_interval_min=360, got %d", st.AutoSyncIntervalMin)
+	if st.AutoSyncIntervalMin != 1440 {
+		t.Fatalf("expected default auto_sync_interval_min=1440, got %d", st.AutoSyncIntervalMin)
 	}
 
 	gwCli := NewGatewayClient(gwURL, statusResp.NodeToken, nil)

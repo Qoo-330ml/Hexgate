@@ -812,8 +812,8 @@ hexpool:
   callback_secret: ""
   # 共享范围自动锁定为 strm.tasks 中全部 115 路径（含已暂停任务），不可手工指定或排除
   # 圈内协助算签在启用 HexPool 时强制自动开启，不可关闭
-  # 共享索引自动复用 STRM 全量/增量扫描结果；仅对超 24 小时未被 STRM 刷新的目录执行低频兜底对账
-  auto_sync_interval_min: 360           # 兜底检查周期（默认 360 分钟），已有 STRM 同步的目录自动跳过
+  # 共享索引自动复用 STRM 全量/增量扫描结果；启动时自动做 6 小时防抖同步，仅对超 72 小时未被 STRM 刷新的目录执行低频兜底对账
+  auto_sync_interval_min: 1440          # 兜底检查周期（默认 1440 分钟 / 24 小时），已有 STRM 同步的目录自动跳过
   assist_max_qps: 0.2
   assist_max_per_hour: 60
   assist_max_per_day: 300

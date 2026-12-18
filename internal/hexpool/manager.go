@@ -234,12 +234,12 @@ func (m *Manager) reload(runInitialSync bool) {
 }
 
 func (m *Manager) runAutoSyncLoop(ctx context.Context, interval time.Duration, runInitialSync bool) {
-	runOnce := func(tag string) {
+	runOnce := func(tag string, staleAfter time.Duration) {
 		if m.syncInProgress.Load() {
 			return
 		}
 		syncCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
-		summary, err := m.SyncStaleScopes(syncCtx, 0)
+		summary, err := m.SyncStaleScopes(syncCtx, staleAfter)
 		cancel()
 		if m.logger != nil {
 			if err != nil {
@@ -262,7 +262,7 @@ func (m *Manager) runAutoSyncLoop(ctx context.Context, interval time.Duration, r
 			timer.Stop()
 			return
 		case <-timer.C:
-			runOnce("启动首次同步")
+			runOnce("启动首次同步", defaultStartupSyncMinAge)
 		}
 	}
 
@@ -276,7 +276,7 @@ func (m *Manager) runAutoSyncLoop(ctx context.Context, interval time.Duration, r
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			runOnce("兜底目录对账同步")
+			runOnce("兜底目录对账同步", 0)
 		}
 	}
 }

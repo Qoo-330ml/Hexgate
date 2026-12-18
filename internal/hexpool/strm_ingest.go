@@ -546,9 +546,16 @@ func (m *Manager) scanAndReconcileSingleScopeLocked(
 	return nil
 }
 
+const (
+	defaultHexPoolStaleScopeInterval = 72 * time.Hour
+	defaultStartupSyncMinAge         = 6 * time.Hour
+)
+
 // SyncStaleScopes is the low-frequency fallback reconciler.
 // It prunes files outside current STRM scopes / removed drivers, and ONLY scans 115 scopes
-// that have not been refreshed by a STRM task within staleAfter (default 24h).
+// that have not been refreshed by a STRM task within staleAfter (default 72h).
+// After restarts, when in-memory freshness timestamps are empty, it seeds per-scope freshness
+// from the latest local PublishedAt/UpdatedAt in SQLite to avoid redundant full scans.
 func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration) (summary *PublishSyncSummary, retErr error) {
 	if m.store == nil || m.store.DB == nil || m.store.HexPool == nil {
 		return nil, fmt.Errorf("store unavailable")
@@ -557,7 +564,7 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 		if m.fullReconcileInterval > 0 {
 			staleAfter = m.fullReconcileInterval
 		} else {
-			staleAfter = defaultHexPoolFullReconcileInterval
+			staleAfter = defaultHexPoolStaleScopeInterval
 		}
 	}
 
@@ -659,12 +666,19 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 			return summary, err
 		}
 		outOfScope := make([]database.HexPoolPublishedFile, 0)
+		dbLatestByDir := make(map[string]time.Time, len(validDirs))
 		for _, row := range existing {
 			inAny := false
+			rowTS := row.PublishedAt
+			if row.UpdatedAt.After(rowTS) {
+				rowTS = row.UpdatedAt
+			}
 			for _, dirPath := range validDirs {
 				if isPathInScope(row.FilePath, dirPath) {
 					inAny = true
-					break
+					if !rowTS.IsZero() && rowTS.After(dbLatestByDir[dirPath]) {
+						dbLatestByDir[dirPath] = rowTS
+					}
 				}
 			}
 			if !inAny {
@@ -680,6 +694,11 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 
 		staleDirs := make([]string, 0, len(validDirs))
 		for _, dirPath := range validDirs {
+			if m.scopeLastSyncedAt(resolvedName, dirPath).IsZero() {
+				if dbTS := dbLatestByDir[dirPath]; !dbTS.IsZero() {
+					m.markScopeSynced(resolvedName, dirPath, dbTS)
+				}
+			}
 			if !m.isScopeFresh(resolvedName, dirPath, now, staleAfter) {
 				staleDirs = append(staleDirs, dirPath)
 			}

@@ -55,7 +55,7 @@ type HexPoolConfig struct {
 	PublishDriver        string   `yaml:"publish_driver,omitempty" json:"publish_driver,omitempty"`                 // deprecated: sharing scope is locked to configured 115 STRM task paths
 	PublishMode          string   `yaml:"publish_mode,omitempty" json:"publish_mode,omitempty"`                     // deprecated: always "strm"
 	PublishDirs          []string `yaml:"publish_dirs,omitempty" json:"publish_dirs,omitempty"`                     // deprecated: derived from Strm.Tasks
-	AutoSyncIntervalMin  int      `yaml:"auto_sync_interval_min,omitempty" json:"auto_sync_interval_min,omitempty"` // default 360 minutes; clamped [15, 10080]
+	AutoSyncIntervalMin  int      `yaml:"auto_sync_interval_min,omitempty" json:"auto_sync_interval_min,omitempty"` // default 1440 minutes (24h); clamped [15, 10080]
 	AssistEnabled        bool     `yaml:"assist_enabled" json:"assist_enabled"`                                     // deprecated: always enabled when HexPool is enabled
 	AssistMaxQPS         float64  `yaml:"assist_max_qps,omitempty" json:"assist_max_qps,omitempty"`
 	AssistMaxPerHour     int      `yaml:"assist_max_per_hour,omitempty" json:"assist_max_per_hour,omitempty"`
@@ -78,11 +78,11 @@ func (c HexPoolConfig) EffectiveAssistEnabled() bool {
 	return c.Enabled
 }
 
-// EffectiveAutoSyncIntervalMin returns the periodic publish reconcile interval in minutes.
-// Non-positive values default to 360 minutes (6 hours); positive values are clamped to [15, 10080].
+// EffectiveAutoSyncIntervalMin returns the periodic fallback reconcile check interval in minutes.
+// Non-positive values default to 1440 minutes (24 hours); positive values are clamped to [15, 10080].
 func (c HexPoolConfig) EffectiveAutoSyncIntervalMin() int {
 	if c.AutoSyncIntervalMin <= 0 {
-		return 360
+		return 1440
 	}
 	if c.AutoSyncIntervalMin < 15 {
 		return 15

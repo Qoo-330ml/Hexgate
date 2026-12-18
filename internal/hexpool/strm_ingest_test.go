@@ -376,3 +376,106 @@ func TestStartTriggersInitialSyncOnce(t *testing.T) {
 		t.Fatalf("expected Reload without scope change not to rescan, got %d", drv.typedScanCalls)
 	}
 }
+
+func TestStartSyncDebouncesRecentRestartUsingDBTimestamps(t *testing.T) {
+	store := openTestHexgateStore(t)
+	gw := newFakeHexPoolGateway(t)
+	node := seedApprovedNode(gw, "node-restart-1", "Restart Node")
+
+	shaBoot := strings.Repeat("8", 40)
+	drv := &incrementalFakeDriver{
+		fakeRapidDriver: newFakeRapidDriver(""),
+		flatFiles: []vfs.File{
+			{
+				ID:       "f_restart",
+				CID:      "cid_movie",
+				Name:     "Restart.2026.2160p.mkv",
+				Path:     "/video/movie/Restart.2026.2160p.mkv",
+				Size:     4096,
+				PickCode: "pc_restart",
+				Sha1:     shaBoot,
+			},
+		},
+	}
+	drv.dirs["/video/movie"] = &vfs.File{ID: "cid_movie", Name: "movie", IsDirFlag: 1}
+
+	cfg := &gcfg.Config{
+		HexPool: gcfg.HexPoolConfig{
+			Enabled:   true,
+			PoolURL:   gw.URL(),
+			NodeID:    node.ID,
+			NodeToken: node.Token,
+		},
+		Strm: gcfg.StrmConfig{
+			Tasks: []gcfg.StrmTask{
+				{Name: "电影", Enabled: true, Path: "/video/movie", DriverName: "115主号"},
+			},
+		},
+	}
+
+	// 1. First boot on empty DB -> must scan once.
+	mgr1 := NewManager(ManagerOptions{
+		Store:        store,
+		ConfigLoader: func() *gcfg.Config { return cfg },
+		DriverProvider: func(driverName string) (RapidDriver, string, error) {
+			return drv, "115主号", nil
+		},
+	})
+	mgr1.startupSyncDelay = 15 * time.Millisecond
+	mgr1.Start()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if drv.typedScanCalls == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mgr1.Stop()
+	if drv.typedScanCalls != 1 {
+		t.Fatalf("expected 1 scan on first boot, got %d", drv.typedScanCalls)
+	}
+
+	// 2. Immediate restart (new Manager with empty in-memory scopeSyncedAt) within 6h -> must skip scan!
+	mgr2 := NewManager(ManagerOptions{
+		Store:        store,
+		ConfigLoader: func() *gcfg.Config { return cfg },
+		DriverProvider: func(driverName string) (RapidDriver, string, error) {
+			return drv, "115主号", nil
+		},
+	})
+	mgr2.startupSyncDelay = 15 * time.Millisecond
+	mgr2.Start()
+	time.Sleep(80 * time.Millisecond)
+	mgr2.Stop()
+	if drv.typedScanCalls != 1 {
+		t.Fatalf("expected recent restart to debounce startup scan, got %d scans", drv.typedScanCalls)
+	}
+
+	// 3. Restart after >6h (DB timestamps older than 6h) -> must scan again!
+	oldTS := time.Now().UTC().Add(-8 * time.Hour)
+	if err := store.DB.Table("hexpool_published_files").
+		Where("sha1 = ?", shaBoot).
+		Updates(map[string]any{"published_at": oldTS, "updated_at": oldTS}).Error; err != nil {
+		t.Fatalf("backdate published row: %v", err)
+	}
+	mgr3 := NewManager(ManagerOptions{
+		Store:        store,
+		ConfigLoader: func() *gcfg.Config { return cfg },
+		DriverProvider: func(driverName string) (RapidDriver, string, error) {
+			return drv, "115主号", nil
+		},
+	})
+	mgr3.startupSyncDelay = 15 * time.Millisecond
+	mgr3.Start()
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if drv.typedScanCalls == 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mgr3.Stop()
+	if drv.typedScanCalls != 2 {
+		t.Fatalf("expected restart after >6h to trigger startup scan, got %d scans", drv.typedScanCalls)
+	}
+}
