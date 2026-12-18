@@ -44,27 +44,41 @@ type DriverProvider func(driverName string) (RapidDriver, string, error)
 type ReceivePipelineHook func(ctx context.Context, driverName, remoteDir, fileName string, item ReceiveItemRequest)
 
 type ManagerOptions struct {
-	Store          *database.Store
-	ConfigLoader   func() *gcfg.Config
-	DriverProvider DriverProvider
-	CDNHTTPClient  *http.Client
-	GWHTTPClient   *http.Client
-	PipelineHook   ReceivePipelineHook
-	Logger         *zap.SugaredLogger
-	BatchPace      time.Duration
+	Store                *database.Store
+	ConfigLoader         func() *gcfg.Config
+	DriverProvider       DriverProvider
+	CDNHTTPClient        *http.Client
+	GWHTTPClient         *http.Client
+	PipelineHook         ReceivePipelineHook
+	Logger               *zap.SugaredLogger
+	BatchPace            time.Duration
+	ChallengePace        time.Duration
+	RateLimitMaxRetries  int
+	RateLimitBaseBackoff time.Duration
 }
 
-const defaultStartupSyncDelay = 10 * time.Second
+const (
+	defaultStartupSyncDelay     = 10 * time.Second
+	defaultReceiveChallengePace = 10 * time.Second
+	defaultRateLimitMaxRetries  = 3
+	defaultRateLimitBaseBackoff = 5500 * time.Millisecond
+)
 
 type Manager struct {
-	store          *database.Store
-	configLoader   func() *gcfg.Config
-	driverProvider DriverProvider
-	cdnClient      *http.Client
-	gwHTTPClient   *http.Client
-	pipelineHook   ReceivePipelineHook
-	logger         *zap.SugaredLogger
-	batchPace      time.Duration
+	store                *database.Store
+	configLoader         func() *gcfg.Config
+	driverProvider       DriverProvider
+	cdnClient            *http.Client
+	gwHTTPClient         *http.Client
+	pipelineHook         ReceivePipelineHook
+	logger               *zap.SugaredLogger
+	batchPace            time.Duration
+	challengePace        time.Duration
+	rateLimitMaxRetries  int
+	rateLimitBaseBackoff time.Duration
+
+	challengeGate   chan struct{}
+	nextChallengeAt time.Time
 
 	limiter   *AssistLimiter
 	urlCache  *DownloadURLCache
@@ -115,15 +129,35 @@ func NewManager(opts ManagerOptions) *Manager {
 	if pace <= 0 {
 		pace = 1500 * time.Millisecond
 	}
+	challengePace := opts.ChallengePace
+	if challengePace == 0 {
+		challengePace = defaultReceiveChallengePace
+	} else if challengePace < 0 {
+		challengePace = 0
+	}
+	rateLimitRetries := opts.RateLimitMaxRetries
+	if rateLimitRetries == 0 {
+		rateLimitRetries = defaultRateLimitMaxRetries
+	} else if rateLimitRetries < 0 {
+		rateLimitRetries = 0
+	}
+	rateLimitBackoff := opts.RateLimitBaseBackoff
+	if rateLimitBackoff <= 0 {
+		rateLimitBackoff = defaultRateLimitBaseBackoff
+	}
 	return &Manager{
-		store:          opts.Store,
-		configLoader:   opts.ConfigLoader,
-		driverProvider: opts.DriverProvider,
-		cdnClient:      cdnCli,
-		gwHTTPClient:   opts.GWHTTPClient,
-		pipelineHook:   opts.PipelineHook,
-		logger:         opts.Logger,
-		batchPace:      pace,
+		store:                opts.Store,
+		configLoader:         opts.ConfigLoader,
+		driverProvider:       opts.DriverProvider,
+		cdnClient:            cdnCli,
+		gwHTTPClient:         opts.GWHTTPClient,
+		pipelineHook:         opts.PipelineHook,
+		logger:               opts.Logger,
+		batchPace:            pace,
+		challengePace:        challengePace,
+		rateLimitMaxRetries:  rateLimitRetries,
+		rateLimitBaseBackoff: rateLimitBackoff,
+		challengeGate:        make(chan struct{}, 1),
 		limiter: NewAssistLimiter(
 			cfg.EffectiveAssistMaxQPS(),
 			cfg.EffectiveAssistMaxPerHour(),
@@ -1438,15 +1472,11 @@ func (m *Manager) receiveFile(ctx context.Context, req ReceiveItemRequest, batch
 	}
 
 	// Step 2: Handle 115 status=7 Range challenge via HexPool Gateway.
+	// Serialize and pace outbound challenges (default 10s between requests) to stay comfortably
+	// below peer assist QPS limits and automatically back off and retry on RATE_LIMITED.
 	var rangeErr *vfs.RapidUploadRangeRequiredError
 	if errors.As(err, &rangeErr) && rangeErr.SignKey != "" && rangeErr.SignCheck != "" {
-		buf := make([]byte, 8)
-		_, _ = rand.Read(buf)
-		chResp, gwErr := m.GatewayClient().RequestChallenge(ctx, hexpoolproto.ChallengeRequest{
-			RequestID: "req_" + hex.EncodeToString(buf),
-			SHA1:      shaNorm,
-			SignCheck: rangeErr.SignCheck,
-		})
+		chResp, gwErr := m.requestChallengeWithPacingAndRetry(ctx, shaNorm, rangeErr.SignCheck, fileName)
 		if gwErr == nil && chResp != nil {
 			if chResp.OK && chResp.SignVal != "" {
 				created, err = drv.RapidUploadBySHA1(ctx, targetDir.ID, fileName, req.FileSize, shaNorm, rangeErr.SignKey, chResp.SignVal)
@@ -1481,6 +1511,100 @@ func (m *Manager) receiveFile(ctx context.Context, req ReceiveItemRequest, batch
 	}
 	record("failed", "rapid", "", res.ErrorMessage)
 	return res
+}
+
+func (m *Manager) rateLimitBackoffDuration(attempt int) time.Duration {
+	base := m.rateLimitBaseBackoff
+	if base <= 0 {
+		base = defaultRateLimitBaseBackoff
+	}
+	step := 1500 * time.Millisecond
+	if half := base / 2; half < step {
+		step = half
+	}
+	if attempt <= 1 {
+		return base
+	}
+	return base + time.Duration(attempt-1)*step
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (m *Manager) requestChallengeWithPacingAndRetry(
+	ctx context.Context,
+	shaNorm, signCheck, fileName string,
+) (*hexpoolproto.ChallengeResponse, error) {
+	if m.challengeGate != nil {
+		select {
+		case m.challengeGate <- struct{}{}:
+			defer func() { <-m.challengeGate }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	maxRetries := m.rateLimitMaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+
+	var lastResp *hexpoolproto.ChallengeResponse
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if attempt == 0 {
+			if !m.nextChallengeAt.IsZero() {
+				if wait := time.Until(m.nextChallengeAt); wait > 0 {
+					if err := sleepWithContext(ctx, wait); err != nil {
+						return nil, err
+					}
+				}
+			}
+		} else {
+			backoff := m.rateLimitBackoffDuration(attempt)
+			if m.logger != nil {
+				m.logger.Infof("[HexPool] 协助节点限流 (RATE_LIMITED)，%v 后第 %d/%d 次重试: %s",
+					backoff.Round(100*time.Millisecond), attempt, maxRetries, fileName)
+			}
+			if err := sleepWithContext(ctx, backoff); err != nil {
+				return nil, err
+			}
+		}
+
+		buf := make([]byte, 8)
+		_, _ = rand.Read(buf)
+		chResp, gwErr := m.GatewayClient().RequestChallenge(ctx, hexpoolproto.ChallengeRequest{
+			RequestID: "req_" + hex.EncodeToString(buf),
+			SHA1:      shaNorm,
+			SignCheck: signCheck,
+		})
+
+		if gwErr == nil && chResp != nil &&
+			(chResp.OK || chResp.ErrorCode == hexpoolproto.ErrCodeRateLimited || chResp.ErrorCode == hexpoolproto.ErrCodeChallengeTimeout) {
+			if m.challengePace > 0 {
+				m.nextChallengeAt = time.Now().Add(m.challengePace)
+			}
+		}
+
+		if gwErr != nil {
+			return nil, gwErr
+		}
+		lastResp = chResp
+		if chResp == nil || chResp.OK || chResp.ErrorCode != hexpoolproto.ErrCodeRateLimited {
+			return chResp, nil
+		}
+	}
+	return lastResp, nil
 }
 
 type dirOnlyResolver interface {

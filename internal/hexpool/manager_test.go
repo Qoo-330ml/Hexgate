@@ -299,6 +299,7 @@ func TestHexPoolEndToEndStatus7ChallengeAndSecurityInvariants(t *testing.T) {
 		DriverProvider: func(driverName string) (RapidDriver, string, error) {
 			return dstDriver, driverName, nil
 		},
+		ChallengePace: 50 * time.Millisecond,
 	})
 
 	// E2E Test: Target triggers RapidUploadBySHA1 -> status=7 -> Gateway WS -> Source Range SHA1 -> Target 2nd submit succeeds!
@@ -511,5 +512,301 @@ func TestAssistAlwaysEnabledWhenHexPoolEnabled(t *testing.T) {
 	})
 	if respDisabled.ErrorCode != hexpoolproto.ErrCodeAssistDisabled {
 		t.Fatalf("expected ASSIST_DISABLED when HexPool is disabled, got %+v", respDisabled)
+	}
+}
+
+func TestReceiveChallengePacingAndSerialization(t *testing.T) {
+	if defMgr := NewManager(ManagerOptions{}); defMgr.challengePace != 10*time.Second {
+		t.Fatalf("expected default challengePace=10s, got %v", defMgr.challengePace)
+	}
+	var (
+		mu             sync.Mutex
+		inFlight       int
+		maxInFlight    int
+		challengeTimes []time.Time
+	)
+	gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/hexpool/v1/challenge" {
+			http.NotFound(w, r)
+			return
+		}
+		var req hexpoolproto.ChallengeRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		inFlight++
+		if inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		challengeTimes = append(challengeTimes, time.Now())
+		mu.Unlock()
+
+		time.Sleep(15 * time.Millisecond)
+
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+
+		_ = json.NewEncoder(w).Encode(hexpoolproto.ChallengeResponse{
+			RequestID:       req.RequestID,
+			OK:              true,
+			SignVal:         "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+			HolderNodeAlias: "Peer-A",
+		})
+	}))
+	defer gwSrv.Close()
+
+	store := openTestHexgateStore(t)
+	drv := newFakeRapidDriver("")
+	drv.requireRange = true
+	drv.expectedSignKey = "sk_pace"
+	drv.expectedSignChk = "0-1023"
+	drv.expectedSignVal = "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+
+	cfg := &gcfg.Config{
+		HexPool: gcfg.HexPoolConfig{
+			Enabled:       true,
+			PoolURL:       gwSrv.URL,
+			NodeID:        "node_dst",
+			NodeToken:     "tok_dst",
+			ReceiveDriver: "115接收盘",
+			ReceiveDir:    "/HexPool收件箱",
+		},
+	}
+	pace := 80 * time.Millisecond
+	mgr := NewManager(ManagerOptions{
+		Store:        store,
+		ConfigLoader: func() *gcfg.Config { return cfg },
+		DriverProvider: func(driverName string) (RapidDriver, string, error) {
+			return drv, driverName, nil
+		},
+		GWHTTPClient:  gwSrv.Client(),
+		ChallengePace: pace,
+	})
+
+	var wg sync.WaitGroup
+	results := make([]ReceiveResult, 3)
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			sha := strings.Repeat(fmt.Sprintf("%d", idx+1), 40)
+			results[idx] = mgr.ReceiveFile(context.Background(), ReceiveItemRequest{
+				SHA1:     sha,
+				FileName: fmt.Sprintf("Show.S01E0%d.mkv", idx+1),
+				FileSize: 4096,
+			})
+		}(i)
+	}
+	wg.Wait()
+
+	for i, res := range results {
+		if !res.OK || res.Method != "rapid" {
+			t.Fatalf("item %d expected rapid success, got %+v", i, res)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if maxInFlight != 1 {
+		t.Fatalf("expected outbound challenges to be serialized (maxInFlight=1), got %d", maxInFlight)
+	}
+	if len(challengeTimes) != 3 {
+		t.Fatalf("expected 3 challenge requests, got %d", len(challengeTimes))
+	}
+	for i := 1; i < len(challengeTimes); i++ {
+		gap := challengeTimes[i].Sub(challengeTimes[i-1])
+		// Account for timer jitter while ensuring consecutive challenges respect pace.
+		if gap < pace-15*time.Millisecond {
+			t.Fatalf("challenge #%d gap too short: got %v, want >= ~%v", i, gap, pace)
+		}
+	}
+}
+
+func TestReceiveChallengeRetryOnRateLimited(t *testing.T) {
+	var (
+		mu           sync.Mutex
+		attempts     int
+		requestIDs   = make(map[string]struct{})
+		attemptTimes []time.Time
+	)
+	gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req hexpoolproto.ChallengeRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		attempts++
+		cur := attempts
+		requestIDs[req.RequestID] = struct{}{}
+		attemptTimes = append(attemptTimes, time.Now())
+		mu.Unlock()
+
+		if cur <= 2 {
+			_ = json.NewEncoder(w).Encode(hexpoolproto.ChallengeResponse{
+				RequestID: req.RequestID,
+				OK:        false,
+				ErrorCode: hexpoolproto.ErrCodeRateLimited,
+				ErrorMsg:  "assist qps limit reached",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(hexpoolproto.ChallengeResponse{
+			RequestID:       req.RequestID,
+			OK:              true,
+			SignVal:         "1234567890ABCDEF1234567890ABCDEF12345678",
+			HolderNodeAlias: "Peer-Retry",
+		})
+	}))
+	defer gwSrv.Close()
+
+	store := openTestHexgateStore(t)
+	drv := newFakeRapidDriver("")
+	drv.requireRange = true
+	drv.expectedSignKey = "sk_retry"
+	drv.expectedSignChk = "0-1023"
+	drv.expectedSignVal = "1234567890ABCDEF1234567890ABCDEF12345678"
+
+	cfg := &gcfg.Config{
+		HexPool: gcfg.HexPoolConfig{
+			Enabled:       true,
+			PoolURL:       gwSrv.URL,
+			NodeID:        "node_dst",
+			NodeToken:     "tok_dst",
+			ReceiveDriver: "115接收盘",
+			ReceiveDir:    "/HexPool收件箱",
+		},
+	}
+	mgr := NewManager(ManagerOptions{
+		Store:        store,
+		ConfigLoader: func() *gcfg.Config { return cfg },
+		DriverProvider: func(driverName string) (RapidDriver, string, error) {
+			return drv, driverName, nil
+		},
+		GWHTTPClient:         gwSrv.Client(),
+		ChallengePace:        30 * time.Millisecond,
+		RateLimitMaxRetries:  3,
+		RateLimitBaseBackoff: 40 * time.Millisecond,
+	})
+
+	res := mgr.ReceiveFile(context.Background(), ReceiveItemRequest{
+		SHA1:     strings.Repeat("A", 40),
+		FileName: "Anime.S01E03.mkv",
+		FileSize: 4096,
+	})
+	if !res.OK || res.Method != "rapid" || res.HolderAlias != "Peer-Retry" {
+		t.Fatalf("expected retry to eventually succeed, got %+v", res)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if attempts != 3 {
+		t.Fatalf("expected 3 total attempts (2 RATE_LIMITED + 1 OK), got %d", attempts)
+	}
+	if len(requestIDs) != 3 {
+		t.Fatalf("expected fresh RequestID per retry, got %d unique IDs", len(requestIDs))
+	}
+	if gap1 := attemptTimes[1].Sub(attemptTimes[0]); gap1 < 30*time.Millisecond {
+		t.Fatalf("expected first retry backoff >= 30ms, got %v", gap1)
+	}
+	if gap2 := attemptTimes[2].Sub(attemptTimes[1]); gap2 < 45*time.Millisecond {
+		t.Fatalf("expected second retry backoff >= 45ms, got %v", gap2)
+	}
+}
+
+func TestReceiveChallengeRateLimitExhaustedAndContextCancel(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		attempts int
+	)
+	gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req hexpoolproto.ChallengeRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		attempts++
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(hexpoolproto.ChallengeResponse{
+			RequestID: req.RequestID,
+			OK:        false,
+			ErrorCode: hexpoolproto.ErrCodeRateLimited,
+			ErrorMsg:  "assist qps limit reached",
+		})
+	}))
+	defer gwSrv.Close()
+
+	store := openTestHexgateStore(t)
+	drv := newFakeRapidDriver("")
+	drv.requireRange = true
+	drv.expectedSignKey = "sk_exhaust"
+	drv.expectedSignChk = "0-1023"
+	drv.expectedSignVal = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+
+	cfg := &gcfg.Config{
+		HexPool: gcfg.HexPoolConfig{
+			Enabled:       true,
+			PoolURL:       gwSrv.URL,
+			NodeID:        "node_dst",
+			NodeToken:     "tok_dst",
+			ReceiveDriver: "115接收盘",
+			ReceiveDir:    "/HexPool收件箱",
+		},
+	}
+
+	// Case 1: Exhaust retries cleanly returns RATE_LIMITED.
+	mgr := NewManager(ManagerOptions{
+		Store:        store,
+		ConfigLoader: func() *gcfg.Config { return cfg },
+		DriverProvider: func(driverName string) (RapidDriver, string, error) {
+			return drv, driverName, nil
+		},
+		GWHTTPClient:         gwSrv.Client(),
+		ChallengePace:        10 * time.Millisecond,
+		RateLimitMaxRetries:  2,
+		RateLimitBaseBackoff: 15 * time.Millisecond,
+	})
+	res := mgr.ReceiveFile(context.Background(), ReceiveItemRequest{
+		SHA1:     strings.Repeat("B", 40),
+		FileName: "Anime.S01E04.mkv",
+		FileSize: 4096,
+	})
+	if res.OK || res.ErrorCode != hexpoolproto.ErrCodeRateLimited {
+		t.Fatalf("expected RATE_LIMITED after exhausting retries, got %+v", res)
+	}
+	mu.Lock()
+	gotAttempts := attempts
+	mu.Unlock()
+	if gotAttempts != 3 {
+		t.Fatalf("expected 3 attempts (initial + 2 retries), got %d", gotAttempts)
+	}
+
+	// Case 2: Context cancellation during backoff aborts promptly.
+	mgrCancel := NewManager(ManagerOptions{
+		Store:        store,
+		ConfigLoader: func() *gcfg.Config { return cfg },
+		DriverProvider: func(driverName string) (RapidDriver, string, error) {
+			return drv, driverName, nil
+		},
+		GWHTTPClient:         gwSrv.Client(),
+		ChallengePace:        10 * time.Millisecond,
+		RateLimitMaxRetries:  3,
+		RateLimitBaseBackoff: 5 * time.Second,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	resCancel := mgrCancel.ReceiveFile(ctx, ReceiveItemRequest{
+		SHA1:     strings.Repeat("C", 40),
+		FileName: "Anime.S01E05.mkv",
+		FileSize: 4096,
+	})
+	elapsed := time.Since(start)
+	if resCancel.OK {
+		t.Fatalf("expected failure on canceled context, got %+v", resCancel)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("expected prompt abort on context cancel, took %v", elapsed)
 	}
 }
