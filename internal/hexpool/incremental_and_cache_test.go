@@ -151,7 +151,15 @@ type incrementalFakeDriver struct {
 	infoByID       map[string]*vfs.File
 }
 
+func (f *incrementalFakeDriver) getTypedScanCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.typedScanCalls
+}
+
 func (f *incrementalFakeDriver) GetDirByPath(_ context.Context, p string) (*vfs.File, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if d, ok := f.dirs[p]; ok {
 		cp := *d
 		return &cp, nil
@@ -160,12 +168,17 @@ func (f *incrementalFakeDriver) GetDirByPath(_ context.Context, p string) (*vfs.
 }
 
 func (f *incrementalFakeDriver) ListFlatFilesWithPathsWithType(_ context.Context, _, _ string, _ int, fileType int, _ []string) ([]vfs.File, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.typedScanCalls++
 	f.lastFileType = fileType
-	return f.flatFiles, false, nil
+	files := append([]vfs.File(nil), f.flatFiles...)
+	return files, false, nil
 }
 
 func (f *incrementalFakeDriver) ListChanges(_ context.Context, cursor string) (*vfs.ChangePage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.changesCalls++
 	if cursor == "" {
 		return &vfs.ChangePage{Cursor: "100"}, nil
@@ -177,6 +190,8 @@ func (f *incrementalFakeDriver) ListChanges(_ context.Context, cursor string) (*
 }
 
 func (f *incrementalFakeDriver) GetFileInfo(_ context.Context, fileID string) (*vfs.File, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.getInfoCalls++
 	if info, ok := f.infoByID[fileID]; ok {
 		cp := *info

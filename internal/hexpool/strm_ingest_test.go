@@ -363,17 +363,17 @@ func TestStartTriggersInitialSyncOnce(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	if got := store.HexPool.CountEnabledPublished(store.DB); got != 1 {
-		t.Fatalf("expected startup sync to publish 1 file, got %d (typedScanCalls=%d)", got, drv.typedScanCalls)
+		t.Fatalf("expected startup sync to publish 1 file, got %d (typedScanCalls=%d)", got, drv.getTypedScanCalls())
 	}
-	if drv.typedScanCalls != 1 {
-		t.Fatalf("expected exactly 1 startup scan, got %d", drv.typedScanCalls)
+	if got := drv.getTypedScanCalls(); got != 1 {
+		t.Fatalf("expected exactly 1 startup scan, got %d", got)
 	}
 
 	// Plain Reload() without scope change must NOT trigger another sync.
 	mgr.Reload()
 	time.Sleep(50 * time.Millisecond)
-	if drv.typedScanCalls != 1 {
-		t.Fatalf("expected Reload without scope change not to rescan, got %d", drv.typedScanCalls)
+	if got := drv.getTypedScanCalls(); got != 1 {
+		t.Fatalf("expected Reload without scope change not to rescan, got %d", got)
 	}
 }
 
@@ -425,14 +425,14 @@ func TestStartSyncDebouncesRecentRestartUsingDBTimestamps(t *testing.T) {
 	mgr1.Start()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if drv.typedScanCalls == 1 {
+		if drv.getTypedScanCalls() == 1 && store.HexPool.CountEnabledPublished(store.DB) == 1 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	mgr1.Stop()
-	if drv.typedScanCalls != 1 {
-		t.Fatalf("expected 1 scan on first boot, got %d", drv.typedScanCalls)
+	if got := drv.getTypedScanCalls(); got != 1 {
+		t.Fatalf("expected 1 scan on first boot, got %d", got)
 	}
 
 	// 2. Immediate restart (new Manager with empty in-memory scopeSyncedAt) within 6h -> must skip scan!
@@ -447,8 +447,8 @@ func TestStartSyncDebouncesRecentRestartUsingDBTimestamps(t *testing.T) {
 	mgr2.Start()
 	time.Sleep(80 * time.Millisecond)
 	mgr2.Stop()
-	if drv.typedScanCalls != 1 {
-		t.Fatalf("expected recent restart to debounce startup scan, got %d scans", drv.typedScanCalls)
+	if got := drv.getTypedScanCalls(); got != 1 {
+		t.Fatalf("expected recent restart to debounce startup scan, got %d scans", got)
 	}
 
 	// 3. Restart after >6h (DB timestamps older than 6h) -> must scan again!
@@ -469,13 +469,13 @@ func TestStartSyncDebouncesRecentRestartUsingDBTimestamps(t *testing.T) {
 	mgr3.Start()
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if drv.typedScanCalls == 2 {
+		if drv.getTypedScanCalls() == 2 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	mgr3.Stop()
-	if drv.typedScanCalls != 2 {
-		t.Fatalf("expected restart after >6h to trigger startup scan, got %d scans", drv.typedScanCalls)
+	if got := drv.getTypedScanCalls(); got != 2 {
+		t.Fatalf("expected restart after >6h to trigger startup scan, got %d scans", got)
 	}
 }
