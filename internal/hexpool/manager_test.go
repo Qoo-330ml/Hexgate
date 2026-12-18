@@ -71,7 +71,7 @@ func newFakeRapidDriver(cdnURL string) *fakeRapidDriver {
 	return &fakeRapidDriver{
 		cdnURL: cdnURL,
 		dirs: map[string]*vfs.File{
-			"/":                         {ID: "0", Name: "/", IsDirFlag: 1},
+			"/":                          {ID: "0", Name: "/", IsDirFlag: 1},
 			gcfg.DefaultTransferInboxDir: {ID: "dir_rx", Name: "HexGate收件箱", IsDirFlag: 1},
 		},
 		children: map[string][]vfs.File{},
