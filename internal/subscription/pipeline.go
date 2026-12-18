@@ -1511,7 +1511,7 @@ func (s *Service) PollCloudOfflineAttempts(ctx context.Context) (completed int, 
 			if strings.HasPrefix(lowerPath, "magnet:") || strings.HasPrefix(lowerPath, "ed2k://") {
 				resolvedPath = ""
 			}
-			s.markUnitsFulfilledOrOrganizing(unitIDs, att.TargetStorageID, resolvedPath, att.PipelineJobID, snap)
+			s.markUnitsFulfilledOrOrganizing(unitIDs, att.TargetStorageID, resolvedPath, att.PipelineJobID, att.ID, snap)
 			s.releaseEpisodeClaimsByAttempt(att.ID)
 			completed++
 			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
@@ -2369,13 +2369,13 @@ func (s *Service) markTransferSucceeded(sub *database.Subscription, attempt *dat
 			remotePath = outcome.RemotePath
 		}
 	}
-	s.markUnitsFulfilledOrOrganizing(claimedIDs, attempt.TargetStorageID, remotePath, pipeID, quality)
+	s.markUnitsFulfilledOrOrganizing(claimedIDs, attempt.TargetStorageID, remotePath, pipeID, attempt.ID, quality)
 	s.releaseEpisodeClaimsByAttempt(attempt.ID)
 	s.releaseEpisodeClaimsByWantedIDs(claimedIDs)
 	_ = sub
 }
 
-func (s *Service) markUnitsFulfilledOrOrganizing(ids []uint, storageID, remotePath string, pipelineJobID *uint, quality matcher.QualitySnapshot) {
+func (s *Service) markUnitsFulfilledOrOrganizing(ids []uint, storageID, remotePath string, pipelineJobID *uint, attemptID uint, quality matcher.QualitySnapshot) {
 	now := s.now()
 	nextStatus := database.WantedStatusFulfilled
 	if pipelineJobID != nil && *pipelineJobID > 0 {
@@ -2402,6 +2402,9 @@ func (s *Service) markUnitsFulfilledOrOrganizing(ids []uint, storageID, remotePa
 	}
 	if nextStatus == database.WantedStatusFulfilled {
 		updates["fulfilled_at"] = &now
+		updates["active_attempt_id"] = nil
+	} else if attemptID > 0 {
+		updates["active_attempt_id"] = attemptID
 	}
 	if pipelineJobID != nil {
 		updates["pipeline_job_id"] = pipelineJobID

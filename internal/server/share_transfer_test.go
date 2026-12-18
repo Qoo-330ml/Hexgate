@@ -293,3 +293,49 @@ func TestPostShareTransferQueueSeparatesSnapshots(t *testing.T) {
 		t.Fatalf("snapshot jobs=%v, want one each for 1 and 2", got)
 	}
 }
+
+func TestFindOrganizerTaskBySourcePathForDriverSkipsLocalAndFallsBackToCloudInbox(t *testing.T) {
+	cfg := &gcfg.Config{
+		Organizer: gcfg.OrganizerConfig{
+			Tasks: []gcfg.OrganizerTask{
+				{
+					Name:       "误配本地任务",
+					Enabled:    true,
+					TaskType:   "local",
+					SourcePath: gcfg.DefaultTransferInboxDir,
+				},
+				{
+					Name:       "旧路径云端整理任务",
+					Enabled:    true,
+					TaskType:   "cloud",
+					SourcePath: "HexPool收件箱/网盘转存",
+					DriverName: "115-main",
+				},
+			},
+		},
+	}
+
+	idx, task, err := findOrganizerTaskBySourcePathForDriver(cfg, gcfg.DefaultTransferInboxDir, "115-main")
+	if err != nil {
+		t.Fatalf("expected cloud fallback task for unified inbox, got err=%v", err)
+	}
+	if idx != 1 || task.Name != "旧路径云端整理任务" {
+		t.Fatalf("expected index 1 cloud task, got idx=%d name=%q type=%q", idx, task.Name, task.TaskType)
+	}
+
+	onlyLocalCfg := &gcfg.Config{
+		Organizer: gcfg.OrganizerConfig{
+			Tasks: []gcfg.OrganizerTask{
+				{
+					Name:       "仅本地任务",
+					Enabled:    true,
+					TaskType:   "local",
+					SourcePath: gcfg.DefaultTransferInboxDir,
+				},
+			},
+		},
+	}
+	if _, _, err := findOrganizerTaskBySourcePathForDriver(onlyLocalCfg, gcfg.DefaultTransferInboxDir, "115-main"); err == nil {
+		t.Fatalf("expected error when only local organizer tasks exist")
+	}
+}

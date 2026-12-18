@@ -708,27 +708,21 @@ func (b *serverDeliveryBackend) TransferShare(ctx context.Context, req subscript
 		return nil, err
 	}
 
-	savePath := strings.TrimSpace(req.SavePath)
+	savePath := gcfg.DefaultTransferInboxDir
 	taskIndex := -1
 	var task gcfg.OrganizerTask
 	if req.PipelineHint.OrganizerTaskIndex != nil && *req.PipelineHint.OrganizerTaskIndex >= 0 && *req.PipelineHint.OrganizerTaskIndex < len(b.cfg.Organizer.Tasks) {
-		taskIndex = *req.PipelineHint.OrganizerTaskIndex
-		task = b.cfg.Organizer.Tasks[taskIndex]
-		if savePath == "" {
-			savePath = strings.TrimSpace(task.SourcePath)
+		candTask := b.cfg.Organizer.Tasks[*req.PipelineHint.OrganizerTaskIndex]
+		if !strings.EqualFold(strings.TrimSpace(candTask.TaskType), "local") {
+			taskIndex = *req.PipelineHint.OrganizerTaskIndex
+			task = candTask
 		}
 	}
-	if savePath == "" {
-		savePath = strings.TrimSpace(b.cfg.Organizer.ShareTransfer.SavePath)
-	}
-	if taskIndex < 0 && savePath != "" {
+	if taskIndex < 0 {
 		if idx, matched, findErr := findOrganizerTaskBySourcePathForDriver(b.cfg, savePath, driverName); findErr == nil {
 			taskIndex = idx
 			task = matched
 		}
-	}
-	if savePath == "" {
-		savePath = "/待整理"
 	}
 
 	params := map[string]any{
@@ -866,23 +860,20 @@ func (b *serverDeliveryBackend) resolvePlaybackStrmTasks(task gcfg.OrganizerTask
 }
 
 func (b *serverDeliveryBackend) resolveCloudOfflineTarget(storageID, reqSavePath string, hint subscription.MediaPipelineHint) (int, gcfg.OrganizerTask, string) {
-	savePath := strings.TrimSpace(reqSavePath)
+	savePath := gcfg.DefaultTransferInboxDir
 	taskIndex := -1
 	var task gcfg.OrganizerTask
 	if b.cfg == nil {
 		return taskIndex, task, savePath
 	}
 	if hint.OrganizerTaskIndex != nil && *hint.OrganizerTaskIndex >= 0 && *hint.OrganizerTaskIndex < len(b.cfg.Organizer.Tasks) {
-		taskIndex = *hint.OrganizerTaskIndex
-		task = b.cfg.Organizer.Tasks[taskIndex]
-		if savePath == "" {
-			savePath = strings.TrimSpace(task.SourcePath)
+		candTask := b.cfg.Organizer.Tasks[*hint.OrganizerTaskIndex]
+		if !strings.EqualFold(strings.TrimSpace(candTask.TaskType), "local") {
+			taskIndex = *hint.OrganizerTaskIndex
+			task = candTask
 		}
 	}
-	if savePath == "" {
-		savePath = strings.TrimSpace(b.cfg.Organizer.ShareTransfer.SavePath)
-	}
-	if taskIndex < 0 && savePath != "" {
+	if taskIndex < 0 {
 		_, driverName, _ := b.resolveStorageDriver(storageID)
 		if idx, matched, findErr := findOrganizerTaskBySourcePathForDriver(b.cfg, savePath, driverName); findErr == nil {
 			taskIndex = idx
@@ -2316,13 +2307,7 @@ func (b *serverDeliveryBackend) ReceiveHexPool(ctx context.Context, req subscrip
 	if b.cfg == nil || !b.cfg.HexPool.Enabled {
 		return nil, subscription.ErrDeliveryUnsup
 	}
-	savePath := strings.TrimSpace(req.SavePath)
-	if savePath == "" && req.PipelineHint.OrganizerTaskIndex != nil && *req.PipelineHint.OrganizerTaskIndex >= 0 && *req.PipelineHint.OrganizerTaskIndex < len(b.cfg.Organizer.Tasks) {
-		savePath = strings.TrimSpace(b.cfg.Organizer.Tasks[*req.PipelineHint.OrganizerTaskIndex].SourcePath)
-	}
-	if savePath == "" {
-		savePath = b.cfg.HexPool.EffectiveReceiveDir()
-	}
+	savePath := b.cfg.HexPool.EffectiveReceiveDir()
 	rxReq := hexpool.ReceiveItemRequest{
 		SHA1:               req.SHA1,
 		FileName:           req.FileName,

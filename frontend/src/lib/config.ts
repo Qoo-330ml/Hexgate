@@ -528,6 +528,8 @@ export const defaultEmailNotification: EmailNotification = {
   from: "",
 }
 
+export const DEFAULT_TRANSFER_INBOX_DIR = "/HexGate收件箱"
+
 export const defaultConfig: ConfigData = {
   cookies: {
     cache_ttl: 1800,
@@ -633,7 +635,7 @@ export const defaultConfig: ConfigData = {
     region: "CN",
     share_transfer: {
       enabled: false,
-      save_path: "",
+      save_path: DEFAULT_TRANSFER_INBOX_DIR,
       auto_organize: true,
       auto_generate_strm: true,
     },
@@ -825,7 +827,7 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       share_transfer: {
         ...((data?.organizer?.share_transfer ?? {}) as Record<string, unknown>),
         enabled: data?.organizer?.share_transfer?.enabled ?? defaultConfig.organizer.share_transfer.enabled,
-        save_path: data?.organizer?.share_transfer?.save_path ?? defaultConfig.organizer.share_transfer.save_path,
+        save_path: DEFAULT_TRANSFER_INBOX_DIR,
         auto_organize: data?.organizer?.share_transfer?.auto_organize ?? defaultConfig.organizer.share_transfer.auto_organize,
         auto_generate_strm: data?.organizer?.share_transfer?.auto_generate_strm ?? defaultConfig.organizer.share_transfer.auto_generate_strm,
       },

@@ -180,7 +180,7 @@ const defaultConfig: HexPoolConfig = {
   assist_max_per_day: 300,
   assist_max_concurrency: 2,
   receive_driver: "",
-  receive_dir: "/HexPool收件箱",
+  receive_dir: "/HexGate收件箱",
   auto_pipeline: false,
 }
 
@@ -987,37 +987,27 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
               )}
             </div>
 
-            {/* Receive Directory & Core Behavior */}
-            <div className={cn("grid gap-3", showAccountPicker ? "sm:grid-cols-2" : "grid-cols-1")}>
+            {/* Core Receive Account & Behavior */}
+            {showAccountPicker && (
               <div className="space-y-1">
-                <label className="text-muted-foreground">接收保存目录</label>
-                <Input
-                  value={cfg.receive_dir}
-                  onChange={e => setCfg(prev => ({ ...prev, receive_dir: e.target.value }))}
-                  placeholder="/HexPool收件箱"
-                />
+                <label className="text-muted-foreground">接收 115 账号</label>
+                <select
+                  value={resolvedReceiveDriver}
+                  onChange={e => setCfg(prev => ({ ...prev, receive_driver: e.target.value }))}
+                  className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                >
+                  <option value="">默认主 115 账号</option>
+                  {accounts115.map(a => (
+                    <option key={a.id} value={a.name}>
+                      {a.name}（{a.role === "admin" ? "管理员" : a.role === "guest" ? "访客" : a.role}）
+                    </option>
+                  ))}
+                  {hasUnmatchedReceiveDriver && (
+                    <option value={resolvedReceiveDriver}>{resolvedReceiveDriver}（未匹配到已启用账号）</option>
+                  )}
+                </select>
               </div>
-              {showAccountPicker && (
-                <div className="space-y-1">
-                  <label className="text-muted-foreground">接收 115 账号</label>
-                  <select
-                    value={resolvedReceiveDriver}
-                    onChange={e => setCfg(prev => ({ ...prev, receive_driver: e.target.value }))}
-                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
-                  >
-                    <option value="">默认主 115 账号</option>
-                    {accounts115.map(a => (
-                      <option key={a.id} value={a.name}>
-                        {a.name}（{a.role === "admin" ? "管理员" : a.role === "guest" ? "访客" : a.role}）
-                      </option>
-                    ))}
-                    {hasUnmatchedReceiveDriver && (
-                      <option value={resolvedReceiveDriver}>{resolvedReceiveDriver}（未匹配到已启用账号）</option>
-                    )}
-                  </select>
-                </div>
-              )}
-            </div>
+            )}
 
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2">

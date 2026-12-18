@@ -62,9 +62,13 @@ type HexPoolConfig struct {
 	AssistMaxPerDay      int      `yaml:"assist_max_per_day,omitempty" json:"assist_max_per_day,omitempty"`
 	AssistMaxConcurrency int      `yaml:"assist_max_concurrency,omitempty" json:"assist_max_concurrency,omitempty"`
 	ReceiveDriver        string   `yaml:"receive_driver,omitempty" json:"receive_driver,omitempty"`
-	ReceiveDir           string   `yaml:"receive_dir,omitempty" json:"receive_dir,omitempty"`
+	ReceiveDir           string   `yaml:"receive_dir,omitempty" json:"receive_dir,omitempty"` // deprecated: always locked to DefaultTransferInboxDir ("/HexGate收件箱")
 	AutoPipeline         bool     `yaml:"auto_pipeline" json:"auto_pipeline"`
 }
+
+// DefaultTransferInboxDir is the single fixed cloud inbox folder for all transfer methods
+// (115 share transfer, Dian115/TG/PanSou subscriptions, HexPool rapid receive, cloud offline, etc.).
+const DefaultTransferInboxDir = "/HexGate收件箱"
 
 // EffectivePublishMode returns the locked HexPool publishing mode ("strm").
 // Sharing scope is automatically derived from all configured 115 STRM task paths.
@@ -121,11 +125,9 @@ func (c HexPoolConfig) EffectiveAssistMaxConcurrency() int {
 	return c.AssistMaxConcurrency
 }
 
+// EffectiveReceiveDir returns the unified fixed cloud inbox directory for HexPool receives.
 func (c HexPoolConfig) EffectiveReceiveDir() string {
-	if strings.TrimSpace(c.ReceiveDir) == "" {
-		return "/HexPool收件箱"
-	}
-	return strings.TrimSpace(c.ReceiveDir)
+	return DefaultTransferInboxDir
 }
 
 // SubscriptionConfig holds global settings for the Cloud-First + PT resource subscription engine.
@@ -551,9 +553,14 @@ type OrganizerConfig struct {
 
 type OrganizerShareTransferConfig struct {
 	Enabled          bool   `yaml:"enabled" json:"enabled"`
-	SavePath         string `yaml:"save_path" json:"save_path"`
+	SavePath         string `yaml:"save_path" json:"save_path"` // deprecated: always locked to DefaultTransferInboxDir ("/HexGate收件箱")
 	AutoOrganize     bool   `yaml:"auto_organize" json:"auto_organize"`
 	AutoGenerateStrm bool   `yaml:"auto_generate_strm" json:"auto_generate_strm"`
+}
+
+// EffectiveSavePath returns the unified fixed cloud inbox directory for share transfers.
+func (c OrganizerShareTransferConfig) EffectiveSavePath() string {
+	return DefaultTransferInboxDir
 }
 
 type OrganizerTask struct {
@@ -1379,6 +1386,8 @@ func (c *Config) applyDefaults() {
 		c.Organizer.ShareTransfer.AutoOrganize = true
 		c.Organizer.ShareTransfer.AutoGenerateStrm = true
 	}
+	c.Organizer.ShareTransfer.SavePath = DefaultTransferInboxDir
+	c.HexPool.ReceiveDir = DefaultTransferInboxDir
 	for i := range c.Organizer.Tasks {
 		if c.Organizer.Tasks[i].TaskType == "" {
 			c.Organizer.Tasks[i].TaskType = "cloud"

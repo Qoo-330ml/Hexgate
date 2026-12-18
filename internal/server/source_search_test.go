@@ -261,10 +261,10 @@ func TestActiveSourceSearchMeta(t *testing.T) {
 	if !resp.HexPoolEnabled {
 		t.Fatalf("expected hexpool_enabled=true")
 	}
-	if resp.Defaults.StorageID != "主号115" || resp.Defaults.DownloaderID != "qb-main" || resp.Defaults.SavePath != "/待整理" {
+	if resp.Defaults.StorageID != "主号115" || resp.Defaults.DownloaderID != "qb-main" || resp.Defaults.SavePath != gcfg.DefaultTransferInboxDir {
 		t.Fatalf("unexpected defaults: %+v", resp.Defaults)
 	}
-	if len(resp.Defaults.OrganizerSourcePaths) != 1 || resp.Defaults.OrganizerSourcePaths[0] != "/待整理" {
+	if len(resp.Defaults.OrganizerSourcePaths) != 2 || resp.Defaults.OrganizerSourcePaths[0] != "/待整理" || resp.Defaults.OrganizerSourcePaths[1] != gcfg.DefaultTransferInboxDir {
 		t.Fatalf("unexpected organizer_source_paths: %+v", resp.Defaults.OrganizerSourcePaths)
 	}
 }

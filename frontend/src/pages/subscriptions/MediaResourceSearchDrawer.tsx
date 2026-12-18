@@ -21,10 +21,9 @@ import {
   Zap,
 } from "lucide-react"
 import { apiFetch, cn, copyText } from "@/lib/utils"
-import { getErrorMessage } from "@/lib/config"
+import { DEFAULT_TRANSFER_INBOX_DIR, getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
 import SlidePanel from "@/components/SlidePanel"
-import RemoteFolderPicker from "@/components/RemoteFolderPicker"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -49,7 +48,6 @@ type KindFilter = "all" | "115" | "torrent" | "magnet" | "hexpool" | "other_clou
 type SortBy = "recommended" | "size" | "seeders" | "newest"
 
 const PREF_STORAGE_KEY = "hexgate:active-search:storage_id"
-const PREF_SAVE_PATH_KEY = "hexgate:active-search:save_path"
 const PREF_DOWNLOADER_KEY = "hexgate:active-search:downloader_id"
 
 const VIDEO_EXT_RE = /\.(mkv|mp4|avi|mov|wmv|flv|ts|m2ts|rmvb|webm|iso)$/i
@@ -169,7 +167,6 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
 
   // Target delivery preferences (persisted in localStorage)
   const [storageID, setStorageID] = useState(() => localStorage.getItem(PREF_STORAGE_KEY) || "")
-  const [savePath, setSavePath] = useState(() => localStorage.getItem(PREF_SAVE_PATH_KEY) || "")
   const [downloaderID, setDownloaderID] = useState(() => localStorage.getItem(PREF_DOWNLOADER_KEY) || "")
   const [showTargetConfig, setShowTargetConfig] = useState(false)
 
@@ -220,8 +217,8 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
   }, [storageID, shareCapableStorages, meta])
 
   const effectiveSavePath = useMemo(() => {
-    return savePath.trim() || meta?.defaults.save_path || "/待整理"
-  }, [savePath, meta])
+    return meta?.defaults.save_path || DEFAULT_TRANSFER_INBOX_DIR
+  }, [meta])
 
   const effectiveDownloaderID = useMemo(() => {
     if (downloaderID && downloaders.some(d => d.id === downloaderID)) return downloaderID
@@ -237,10 +234,6 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
   const persistStorageID = (val: string) => {
     setStorageID(val)
     try { localStorage.setItem(PREF_STORAGE_KEY, val) } catch { /* ignore */ }
-  }
-  const persistSavePath = (val: string) => {
-    setSavePath(val)
-    try { localStorage.setItem(PREF_SAVE_PATH_KEY, val) } catch { /* ignore */ }
   }
   const persistDownloaderID = (val: string) => {
     setDownloaderID(val)
@@ -858,7 +851,7 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                       </label>
                     )}
                   </div>
-                  {shareCapableStorages.length > 0 && (
+                  {shareCapableStorages.length > 1 && (
                     <Button
                       type="button"
                       variant="ghost"
@@ -867,37 +860,24 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                       onClick={() => setShowTargetConfig(v => !v)}
                     >
                       <SlidersHorizontal className="h-3 w-3" />
-                      {showTargetConfig ? "收起目录" : "修改转存目录"}
+                      {showTargetConfig ? "收起账号" : "切换 115 账号"}
                     </Button>
                   )}
                 </div>
 
-                {showTargetConfig && shareCapableStorages.length > 0 && (
-                  <div className="mt-2.5 grid gap-2.5 rounded-xl border border-border/80 bg-background/70 p-2.5 sm:grid-cols-2">
-                    {shareCapableStorages.length > 1 && (
-                      <div className="space-y-1">
-                        <div className="text-[11px] font-medium text-muted-foreground">115 账号</div>
-                        <select
-                          className="h-8 w-full rounded-lg border border-input bg-card px-2.5 text-xs text-foreground"
-                          value={effectiveStorageID}
-                          onChange={e => persistStorageID(e.target.value)}
-                        >
-                          {shareCapableStorages.map(st => (
-                            <option key={st.id} value={st.id}>{st.name}</option>
-                          ))}
-                        </select>
-                      </div>
-                    )}
-                    <div className={cn("space-y-1", shareCapableStorages.length <= 1 && "sm:col-span-2")}>
-                      <div className="text-[11px] font-medium text-muted-foreground">
-                        115 转存 / 离线目录（匹配整理源目录时将自动整理与生成 STRM）
-                      </div>
-                      <RemoteFolderPicker
-                        value={effectiveSavePath}
-                        driverName={effectiveStorageID}
-                        placeholder="选择 115 保存目录"
-                        onChange={p => persistSavePath(p)}
-                      />
+                {showTargetConfig && shareCapableStorages.length > 1 && (
+                  <div className="mt-2.5 rounded-xl border border-border/80 bg-background/70 p-2.5">
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-medium text-muted-foreground">115 账号</div>
+                      <select
+                        className="h-8 w-full rounded-lg border border-input bg-card px-2.5 text-xs text-foreground"
+                        value={effectiveStorageID}
+                        onChange={e => persistStorageID(e.target.value)}
+                      >
+                        {shareCapableStorages.map(st => (
+                          <option key={st.id} value={st.id}>{st.name}</option>
+                        ))}
+                      </select>
                     </div>
                   </div>
                 )}

@@ -1627,7 +1627,7 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 	if err := json.Unmarshal([]byte(att.QualityJSON), &qual); err != nil || qual.Version == 0 {
 		qual = matcher.QualitySnapshot{Version: matcher.SnapshotVersion}
 	}
-	s.markUnitsFulfilledOrOrganizing(activeUnitIDs, att.TargetStorageID, remotePath, pipeID, qual)
+	s.markUnitsFulfilledOrOrganizing(activeUnitIDs, att.TargetStorageID, remotePath, pipeID, att.ID, qual)
 	s.releaseEpisodeClaimsByAttempt(att.ID)
 	s.releaseEpisodeClaimsByWantedIDs(activeUnitIDs)
 

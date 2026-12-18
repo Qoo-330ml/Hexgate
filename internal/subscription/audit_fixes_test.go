@@ -137,6 +137,83 @@ func TestPollOrganizingWantedSkipsPausedSubscription(t *testing.T) {
 	}
 }
 
+func TestCloudShareOrganizeFailureBlacklistsAttemptAndPreventsLoop(t *testing.T) {
+	svc, store := newTestService(t, nil)
+	backend := &fakeUpgradeAuditBackend{
+		jobState: PipelineJobState{
+			Status:       database.MediaPipelineStatusFailed,
+			Stage:        database.MediaPipelineStageOrganize,
+			ErrorMessage: "ORGANIZE_FAILED: simulated error",
+		},
+	}
+	svc.delivery = backend
+
+	media := &database.MediaItem{TMDBID: 605, Kind: "tv", Title: "Loop Guard Show", Year: 2026}
+	_ = store.DB.Create(media).Error
+	sub := &database.Subscription{MediaItemID: media.ID, Status: database.SubscriptionStatusActive}
+	_ = store.Subscriptions.SaveSubscription(store.DB, sub)
+
+	w := database.SubscriptionWantedItem{
+		SubscriptionID: sub.ID,
+		MediaItemID:    media.ID,
+		Kind:           "episode",
+		SeasonNumber:   1,
+		EpisodeNumber:  7,
+		InScope:        true,
+		Status:         database.WantedStatusWanted,
+	}
+	_ = store.Subscriptions.SaveWantedItems(store.DB, []database.SubscriptionWantedItem{w})
+	var savedWanted database.SubscriptionWantedItem
+	if err := store.DB.Where("subscription_id = ?", sub.ID).First(&savedWanted).Error; err != nil {
+		t.Fatalf("load wanted: %v", err)
+	}
+
+	att := &database.SubscriptionAttempt{
+		SubscriptionID:       sub.ID,
+		CandidateFingerprint: "fp-cloud-share-loop-guard",
+		DeliveryMethod:       "cloud_share",
+		TargetStorageID:      "Qoo",
+		Status:               database.AttemptStatusSubmitting,
+	}
+	if err := store.Subscriptions.CreateAttempt(store.DB, att); err != nil {
+		t.Fatalf("create attempt: %v", err)
+	}
+
+	svc.markTransferSucceeded(sub, att, []uint{savedWanted.ID}, &ShareTransferOutcome{
+		SavePath:      "/HexGate收件箱",
+		RemotePath:    "/HexGate收件箱",
+		PipelineJobID: 88,
+	}, matcher.QualitySnapshot{Version: matcher.SnapshotVersion, Resolution: "2160p"})
+
+	var organizing database.SubscriptionWantedItem
+	if err := store.DB.First(&organizing, savedWanted.ID).Error; err != nil {
+		t.Fatalf("reload organizing wanted: %v", err)
+	}
+	if organizing.Status != database.WantedStatusOrganizing || organizing.ActiveAttemptID == nil || *organizing.ActiveAttemptID != att.ID {
+		t.Fatalf("expected wanted unit in organizing with active_attempt_id=%d, got status=%s active_attempt_id=%v", att.ID, organizing.Status, organizing.ActiveAttemptID)
+	}
+
+	rep, err := svc.PollOrganizingWanted(context.Background())
+	if err != nil {
+		t.Fatalf("PollOrganizingWanted error: %v", err)
+	}
+	if rep.Reverted != 1 {
+		t.Fatalf("expected 1 reverted unit, got %+v", rep)
+	}
+
+	var reloadedAtt database.SubscriptionAttempt
+	if err := store.DB.First(&reloadedAtt, att.ID).Error; err != nil {
+		t.Fatalf("reload attempt: %v", err)
+	}
+	if reloadedAtt.Status != database.AttemptStatusFailed || !reloadedAtt.Blacklisted {
+		t.Fatalf("expected failed+blacklisted attempt after organize failure, got status=%s blacklisted=%v", reloadedAtt.Status, reloadedAtt.Blacklisted)
+	}
+	bl, err := store.Subscriptions.IsCandidateBlacklisted(store.DB, sub.ID, att.CandidateFingerprint)
+	if err != nil || !bl {
+		t.Fatalf("expected candidate fingerprint to be blacklisted to prevent 5m retry loop, bl=%v err=%v", bl, err)
+	}
+}
+
 func TestReconcileSubscriptionChecksMovieEmbyAndBackfillsEmbySynced(t *testing.T) {
 	svc, store := newTestService(t, nil)
 	backend := &fakeUpgradeAuditBackend{movieInEmby: true}

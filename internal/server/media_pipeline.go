@@ -259,16 +259,26 @@ func runPostShareTransferFlow(pipelineJobID uint, taskIndex int, task gcfg.Organ
 	var strmPaths []string
 	var strmEntries []strm.MediaEntry
 	if runOrganizer {
+		effectiveSourcePath := task.SourcePath
+		sourcePathOverride := ""
+		if snapshotID > 0 && store != nil {
+			if snap, sErr := store.GetShareTransferSnapshot(snapshotID); sErr == nil && snap != nil && strings.TrimSpace(snap.SavePath) != "" {
+				if clean115Path(snap.SavePath) != clean115Path(task.SourcePath) {
+					effectiveSourcePath = strings.TrimSpace(snap.SavePath)
+					sourcePathOverride = effectiveSourcePath
+				}
+			}
+		}
 		taskLabel := formatLogTaskLabel(taskIndex, task.Name)
 		hexlog.New("info", "organizer", "pipeline.organize_start").
-			Narrative("分享转存完成，已启动识别整理任务 %s（来源：%s）", taskLabel, firstNonEmpty(task.SourcePath, "-")).
+			Narrative("分享转存完成，已启动识别整理任务 %s（来源：%s）", taskLabel, firstNonEmpty(effectiveSourcePath, "-")).
 			Group("流水线",
 				hexlog.F("整理任务", taskLabel),
-				hexlog.Mono("来源目录", task.SourcePath),
+				hexlog.Mono("来源目录", effectiveSourcePath),
 				hexlog.Mono("流水线 ID", fmt.Sprintf("#%d", pipelineJobID)),
 			).
 			Emit(store)
-		hint := organizer.MediaHint{PipelineJobID: pipelineJobID, TMDBID: tmdbID, MediaType: mediaType, SeasonNumber: seasonNumber, SnapshotID: snapshotID}
+		hint := organizer.MediaHint{PipelineJobID: pipelineJobID, TMDBID: tmdbID, MediaType: mediaType, SeasonNumber: seasonNumber, SnapshotID: snapshotID, SourcePathOverride: sourcePathOverride}
 		result, err := runQueuedOrganizerTask(ctx, taskIndex, &hint)
 		if err != nil {
 			var contextErr *organizer.MediaContextError

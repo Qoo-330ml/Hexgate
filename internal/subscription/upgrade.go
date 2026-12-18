@@ -69,19 +69,26 @@ func (s *Service) PollOrganizingWanted(ctx context.Context) (*OrganizingPollRepo
 
 		sel := decodeSelectionState(w.SelectionStateJSON)
 		rollbackUnit := func(reason string, blacklistAttempt bool) {
-			if blacklistAttempt && w.ActiveAttemptID != nil && *w.ActiveAttemptID > 0 {
+			if blacklistAttempt {
 				failMsg := strings.TrimSpace(reason)
 				if failMsg == "" {
 					failMsg = "媒体流水线整理/STRM 失败"
 				}
-				_ = s.store.DB.Model(&database.SubscriptionAttempt{}).
-					Where("id = ?", *w.ActiveAttemptID).
-					Updates(map[string]any{
-						"status":         database.AttemptStatusFailed,
-						"blacklisted":    true,
-						"failure_reason": failMsg,
-						"updated_at":     now,
-					}).Error
+				attemptUpdates := map[string]any{
+					"status":         database.AttemptStatusFailed,
+					"blacklisted":    true,
+					"failure_reason": failMsg,
+					"updated_at":     now,
+				}
+				if w.ActiveAttemptID != nil && *w.ActiveAttemptID > 0 {
+					_ = s.store.DB.Model(&database.SubscriptionAttempt{}).
+						Where("id = ?", *w.ActiveAttemptID).
+						Updates(attemptUpdates).Error
+				} else if w.PipelineJobID != nil && *w.PipelineJobID > 0 {
+					_ = s.store.DB.Model(&database.SubscriptionAttempt{}).
+						Where("pipeline_job_id = ?", *w.PipelineJobID).
+						Updates(attemptUpdates).Error
+				}
 			}
 			if sel != nil && sel.UpgradePending && sel.UpgradeFromQuality != nil {
 				// Safe zero-loss rollback: restore previous fulfilled baseline, old cloud file untouched.
@@ -175,6 +182,7 @@ func (s *Service) PollOrganizingWanted(ctx context.Context) (*OrganizingPollRepo
 				"current_file_path":    newPath,
 				"fulfilled_at":         &now,
 				"selection_state_json": nextSelJSON,
+				"active_attempt_id":    nil,
 				"updated_at":           now,
 			}
 			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(updates).Error

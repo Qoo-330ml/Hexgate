@@ -1333,7 +1333,7 @@ func (m *Manager) receiveFile(ctx context.Context, req ReceiveItemRequest, batch
 		return ReceiveResult{OK: false, Method: "failed", ErrorMessage: "file_name and file_size are required"}
 	}
 	driverName := firstNonEmpty(req.ReceiveDriver, cfg.ReceiveDriver)
-	receiveDir := firstNonEmpty(req.ReceiveDir, cfg.EffectiveReceiveDir())
+	receiveDir := cfg.EffectiveReceiveDir()
 
 	res := ReceiveResult{
 		FileName:  fileName,

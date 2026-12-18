@@ -540,15 +540,24 @@ export default function SmartLinkSubmitDialog({
                   </div>
                 )}
 
-                <div className="space-y-1">
-                  <Label className="text-xs">保存路径（可选）</Label>
-                  <Input
-                    value={savePath}
-                    onChange={(e) => setSavePath(e.target.value)}
-                    placeholder={inspected.default_save_path || "/待整理"}
-                    className="h-9 text-xs font-mono"
-                  />
-                </div>
+                {target === "downloader" ? (
+                  <div className="space-y-1">
+                    <Label className="text-xs">保存路径（可选）</Label>
+                    <Input
+                      value={savePath}
+                      onChange={(e) => setSavePath(e.target.value)}
+                      placeholder="留空使用下载器默认路径"
+                      className="h-9 text-xs font-mono"
+                    />
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    <Label className="text-xs">网盘收件箱</Label>
+                    <div className="flex h-9 items-center rounded-md border border-border/60 bg-muted/30 px-3 text-xs font-mono text-muted-foreground">
+                      {inspected.default_save_path || "/HexGate收件箱"}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {target === "downloader" && (

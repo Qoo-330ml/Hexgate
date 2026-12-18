@@ -51,13 +51,14 @@ type RunResult struct {
 }
 
 type MediaHint struct {
-	Context           MediaContext
-	TMDBID            int
-	MediaType         string
-	SeasonNumber      *int
-	SnapshotID        uint
-	PipelineJobID     uint
-	OverwriteExisting bool
+	Context            MediaContext
+	TMDBID             int
+	MediaType          string
+	SeasonNumber       *int
+	SnapshotID         uint
+	PipelineJobID      uint
+	OverwriteExisting  bool
+	SourcePathOverride string
 }
 
 func (hint *MediaHint) effectiveContext() MediaContext {
@@ -117,6 +118,9 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 	task := cfg.Organizer.Tasks[index]
 	if !task.Enabled {
 		return RunResult{}, fmt.Errorf("任务未启用: %s", task.Name)
+	}
+	if task.TaskType != "local" && hint != nil && strings.TrimSpace(hint.SourcePathOverride) != "" {
+		task.SourcePath = strings.TrimSpace(hint.SourcePathOverride)
 	}
 	if task.SourcePath == "" {
 		return RunResult{}, fmt.Errorf("任务 %s 缺少来源目录", task.Name)

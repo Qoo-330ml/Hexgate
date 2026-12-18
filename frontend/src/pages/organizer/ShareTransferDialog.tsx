@@ -19,8 +19,7 @@ import { Switch } from "@/components/ui/switch"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Check, Copy, Loader2, Play, Share2 } from "lucide-react"
 import { apiFetch, copyText } from "@/lib/utils"
-import { getErrorMessage } from "@/lib/config"
-import RemoteFolderPicker from "@/components/RemoteFolderPicker"
+import { DEFAULT_TRANSFER_INBOX_DIR, getErrorMessage } from "@/lib/config"
 import type { ShareTransferConfig } from "./types"
 
 type ShareTransferDialogProps = {
@@ -30,8 +29,6 @@ type ShareTransferDialogProps = {
   onUpdateShareTransfer: <K extends keyof ShareTransferConfig>(field: K, value: ShareTransferConfig[K]) => void
   /** 原页面里的 const apiPath */
   apiPath: string
-  /** 原页面里的 const folderBrowseDisabledReason */
-  folderBrowseDisabledReason: string
   /** 原页面里的 showMsg */
   showMsg: (type: "success" | "error", text: string) => void
 }
@@ -40,7 +37,6 @@ export default function ShareTransferDialog({
   shareTransfer,
   onUpdateShareTransfer,
   apiPath,
-  folderBrowseDisabledReason,
   showMsg,
 }: ShareTransferDialogProps) {
   const [transferLink, setTransferLink] = useState("")
@@ -64,7 +60,6 @@ export default function ShareTransferDialog({
         method: "POST",
         body: JSON.stringify({
           link: transferLink,
-          save_path: shareTransfer.save_path,
         }),
       })
       const data = await res.json()
@@ -86,19 +81,12 @@ export default function ShareTransferDialog({
       <DialogContent className="bg-card">
         <DialogHeader>
           <DialogTitle>分享转存</DialogTitle>
-          <DialogDescription>接收网盘分享链接到指定来源目录（由具备分享转存能力的插件执行），随后自动识别整理并生成 STRM。</DialogDescription>
+          <DialogDescription>
+            所有云端分享转存、订阅秒存与 HexPool 秒传均统一落入 <span className="font-mono text-foreground">{DEFAULT_TRANSFER_INBOX_DIR}</span>，随后自动识别整理并生成 STRM。
+          </DialogDescription>
         </DialogHeader>
         <div className="grid grid-cols-1 gap-4 [&>*]:min-w-0">
           <label className="flex items-center gap-2 text-sm"><Switch checked={shareTransfer.enabled} onCheckedChange={v => onUpdateShareTransfer("enabled", v)} />启用分享转存接口</label>
-          <div className="space-y-2">
-            <Label>保存到来源目录</Label>
-            <RemoteFolderPicker
-              value={shareTransfer.save_path}
-              placeholder="从 115 根目录选择"
-              browseDisabledReason={folderBrowseDisabledReason}
-              onChange={path => onUpdateShareTransfer("save_path", path)}
-            />
-          </div>
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="flex items-center gap-2 text-sm"><Switch checked={shareTransfer.auto_organize} onCheckedChange={v => onUpdateShareTransfer("auto_organize", v)} />转存后识别整理</label>
             <label className="flex items-center gap-2 text-sm"><Switch checked={shareTransfer.auto_generate_strm} onCheckedChange={v => onUpdateShareTransfer("auto_generate_strm", v)} />整理后生成 STRM</label>

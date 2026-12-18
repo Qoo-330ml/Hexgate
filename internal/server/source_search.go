@@ -31,7 +31,7 @@ const (
 	activeSearchFanOutConcurrency  = 6
 	payloadTokenTTL                = 30 * time.Minute
 	payloadTokenMaxEntries         = 4096
-	activeSearchDefaultSavePath    = "/待整理"
+	activeSearchDefaultSavePath    = gcfg.DefaultTransferInboxDir
 	activeSearchDefaultDispatchTag = "Hexgate"
 )
 
@@ -353,25 +353,25 @@ func getSourceSearchMetaHandler(c *gin.Context) {
 		defaultStorage = storages[0].ID
 	}
 
-	defaultSavePath := activeSearchDefaultSavePath
-	defaultHexPoolSavePath := ""
+	defaultSavePath := gcfg.DefaultTransferInboxDir
+	defaultHexPoolSavePath := gcfg.DefaultTransferInboxDir
 	defaultDownloader := ""
 	autoOrganize := false
 	autoGenerateStrm := false
 	orgSourcePaths := make([]string, 0)
 	if deps.cfg != nil {
-		if sp := strings.TrimSpace(deps.cfg.Organizer.ShareTransfer.SavePath); sp != "" {
-			defaultSavePath = sp
-		}
+		defaultSavePath = deps.cfg.Organizer.ShareTransfer.EffectiveSavePath()
 		defaultHexPoolSavePath = deps.cfg.HexPool.EffectiveReceiveDir()
 		defaultDownloader = strings.TrimSpace(deps.cfg.Subscription.DefaultDownloaderID)
 		autoOrganize = deps.cfg.Organizer.ShareTransfer.AutoOrganize
 		autoGenerateStrm = deps.cfg.Organizer.ShareTransfer.AutoGenerateStrm
 		seenOrg := make(map[string]struct{})
+		hasEnabledCloudTask := false
 		for _, task := range deps.cfg.Organizer.Tasks {
-			if !task.Enabled {
+			if !task.Enabled || strings.EqualFold(strings.TrimSpace(task.TaskType), "local") {
 				continue
 			}
+			hasEnabledCloudTask = true
 			sp := strings.TrimSpace(task.SourcePath)
 			if sp == "" {
 				continue
@@ -379,6 +379,11 @@ func getSourceSearchMetaHandler(c *gin.Context) {
 			if _, ok := seenOrg[sp]; !ok {
 				seenOrg[sp] = struct{}{}
 				orgSourcePaths = append(orgSourcePaths, sp)
+			}
+		}
+		if hasEnabledCloudTask {
+			if _, ok := seenOrg[defaultSavePath]; !ok {
+				orgSourcePaths = append(orgSourcePaths, defaultSavePath)
 			}
 		}
 	}
@@ -753,13 +758,7 @@ func dispatchShareTransfer(c *gin.Context, deps *sourceSearchDeps, req sourceDis
 		c.JSON(http.StatusBadRequest, gin.H{"error": "未找到支持分享转存的 115 存储账号"})
 		return
 	}
-	savePath := strings.TrimSpace(req.SavePath)
-	if savePath == "" && deps.cfg != nil {
-		savePath = strings.TrimSpace(deps.cfg.Organizer.ShareTransfer.SavePath)
-	}
-	if savePath == "" {
-		savePath = activeSearchDefaultSavePath
-	}
+	savePath := gcfg.DefaultTransferInboxDir
 
 	callCtx, cancel := context.WithTimeout(c.Request.Context(), 45*time.Second)
 	defer cancel()
@@ -931,10 +930,7 @@ func dispatchCloudOffline(c *gin.Context, deps *sourceSearchDeps, req sourceDisp
 		c.JSON(http.StatusBadRequest, gin.H{"error": "未找到支持云端离线的 115 存储账号"})
 		return
 	}
-	savePath := strings.TrimSpace(req.SavePath)
-	if savePath == "" && deps.cfg != nil {
-		savePath = strings.TrimSpace(deps.cfg.Organizer.ShareTransfer.SavePath)
-	}
+	savePath := gcfg.DefaultTransferInboxDir
 
 	callCtx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
@@ -1161,7 +1157,7 @@ func dispatchHexPoolReceive(c *gin.Context, deps *sourceSearchDeps, req sourceDi
 		SHA1:         sha1Hex,
 		FileName:     strings.TrimSpace(req.Item.Title),
 		FileSize:     req.Item.SizeBytes,
-		SavePath:     strings.TrimSpace(req.SavePath),
+		SavePath:     gcfg.DefaultTransferInboxDir,
 		PipelineHint: buildPipelineHintFromDispatch(req.MediaHint),
 	})
 	if err != nil {

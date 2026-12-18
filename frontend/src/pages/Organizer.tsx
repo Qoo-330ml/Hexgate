@@ -10,7 +10,7 @@ import SmartLinkSubmitDialog from "@/components/SmartLinkSubmitDialog"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
 import { useToast } from "@/lib/toast"
 import { apiFetch } from "@/lib/utils"
-import { formatCloudDriverDisplayName, getErrorMessage, hasActive115Cookie, hasActiveCloudStorage, listCloudDriverOptions } from "@/lib/config"
+import { formatCloudDriverDisplayName, getErrorMessage, hasActiveCloudStorage, listCloudDriverOptions } from "@/lib/config"
 import { useAutoSave } from "@/lib/autoSave"
 import { usePolling } from "@/lib/usePolling"
 import { defaultShareTransfer, defaultTask, noStrmTasks, organizerRecordFetchLimit } from "./organizer/constants"
@@ -235,9 +235,6 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
   const folderBrowseDisabledReason = hasActiveCloudStorage(config)
     ? ""
     : "未配置可用的 115 Cookie 账号或 WebDAV / OpenList 存储，无法浏览云端目录；你仍可手动输入路径。"
-  const shareFolderBrowseDisabledReason = hasActive115Cookie(config)
-    ? ""
-    : "未配置可用的 115 Cookie 账号，无法浏览目录；你仍可手动输入路径。"
   const driverOptions = listCloudDriverOptions(config)
 
   return (
@@ -277,7 +274,6 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
             shareTransfer={shareTransfer}
             onUpdateShareTransfer={updateShareTransfer}
             apiPath={apiPath}
-            folderBrowseDisabledReason={shareFolderBrowseDisabledReason}
             showMsg={showMsg}
           />
           <Button size="xs" onClick={addTask}>

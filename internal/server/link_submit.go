@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
+	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/Qoo-330ml/Hexgate/internal/subscription"
@@ -380,12 +381,7 @@ func submitLinkHandler(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "未找到支持分享转存的 115 存储账号"})
 			return
 		}
-		if savePath == "" && deps.cfg != nil {
-			savePath = strings.TrimSpace(deps.cfg.Organizer.ShareTransfer.SavePath)
-		}
-		if savePath == "" {
-			savePath = activeSearchDefaultSavePath
-		}
+		savePath = gcfg.DefaultTransferInboxDir
 		outcome, tErr := deps.delivery.TransferShare(callCtx, subscription.ShareTransferRequest{
 			StorageID:    storageID,
 			ShareURL:     normURL,
@@ -418,9 +414,7 @@ func submitLinkHandler(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "未找到支持云端离线的 115 存储账号"})
 			return
 		}
-		if savePath == "" && deps.cfg != nil {
-			savePath = strings.TrimSpace(deps.cfg.Organizer.ShareTransfer.SavePath)
-		}
+		savePath = gcfg.DefaultTransferInboxDir
 		pipeHint := buildPipelineHintFromDispatch(hint)
 		taskID, oErr := deps.delivery.SubmitCloudOffline(callCtx, subscription.CloudOfflineRequest{
 			StorageID:    storageID,
@@ -836,11 +830,7 @@ func populateInspectTargets(deps *sourceSearchDeps, resp *linkInspectResponse) {
 		}
 	}
 	resp.DefaultStorageID = firstNonEmpty(shareStorageID, offlineStorageID)
-	if deps != nil && deps.cfg != nil {
-		resp.DefaultSavePath = firstNonEmpty(strings.TrimSpace(deps.cfg.Organizer.ShareTransfer.SavePath), activeSearchDefaultSavePath)
-	} else {
-		resp.DefaultSavePath = activeSearchDefaultSavePath
-	}
+	resp.DefaultSavePath = gcfg.DefaultTransferInboxDir
 
 	switch resp.Kind {
 	case "cloud_share":

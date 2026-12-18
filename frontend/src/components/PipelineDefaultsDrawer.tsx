@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react"
 import { Loader2 } from "lucide-react"
 import SlidePanel from "@/components/SlidePanel"
-import RemoteFolderPicker from "@/components/RemoteFolderPicker"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -12,9 +11,9 @@ import { apiFetch } from "@/lib/utils"
 import {
   type ConfigData,
   type ConfigValue,
+  DEFAULT_TRANSFER_INBOX_DIR,
   defaultConfig,
   getErrorMessage,
-  hasActiveCloudStorage,
   mergeDefaults,
   updateConfigByPath,
 } from "@/lib/config"
@@ -82,10 +81,6 @@ export default function PipelineDefaultsDrawer({ open, onClose }: PipelineDefaul
       setSaving(false)
     }
   }
-
-  const folderBrowseDisabledReason = hasActiveCloudStorage(config)
-    ? ""
-    : "未配置可用的 115 Cookie 或 WebDAV / OpenList 存储，仍可手动输入路径。"
 
   return (
     <SlidePanel
@@ -166,14 +161,9 @@ export default function PipelineDefaultsDrawer({ open, onClose }: PipelineDefaul
               </label>
               {config.organizer.share_transfer.enabled && (
                 <>
-                  <div className="space-y-1.5 p-3.5">
-                    <Label>默认转存目标目录</Label>
-                    <RemoteFolderPicker
-                      value={config.organizer.share_transfer.save_path}
-                      placeholder="/待整理"
-                      browseDisabledReason={folderBrowseDisabledReason}
-                      onChange={path => updateConfig(["organizer", "share_transfer", "save_path"], path)}
-                    />
+                  <div className="flex items-center justify-between gap-3 p-3.5 text-xs text-muted-foreground">
+                    <span>统一转存收件箱</span>
+                    <span className="font-mono text-foreground">{DEFAULT_TRANSFER_INBOX_DIR}</span>
                   </div>
                   <label className="flex cursor-pointer items-center justify-between gap-4 p-3.5 text-sm">
                     <span>转存后自动识别整理</span>

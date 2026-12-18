@@ -84,13 +84,19 @@ func enqueueHexPoolPipelineJob(cfg *gcfg.Config, driverName, remoteDir, fileName
 	idx := -1
 	var task gcfg.OrganizerTask
 	if item.OrganizerTaskIndex != nil && *item.OrganizerTaskIndex >= 0 && *item.OrganizerTaskIndex < len(cfg.Organizer.Tasks) {
-		idx = *item.OrganizerTaskIndex
-		task = cfg.Organizer.Tasks[idx]
-	} else if matchedIdx, matchedTask, err := findOrganizerTaskBySourcePathForDriver(cfg, remoteDir, driverName); err == nil {
-		idx = matchedIdx
-		task = matchedTask
+		candTask := cfg.Organizer.Tasks[*item.OrganizerTaskIndex]
+		if !strings.EqualFold(strings.TrimSpace(candTask.TaskType), "local") {
+			idx = *item.OrganizerTaskIndex
+			task = candTask
+		}
 	}
-	if idx < 0 || !task.Enabled {
+	if idx < 0 {
+		if matchedIdx, matchedTask, err := findOrganizerTaskBySourcePathForDriver(cfg, remoteDir, driverName); err == nil {
+			idx = matchedIdx
+			task = matchedTask
+		}
+	}
+	if idx < 0 || !task.Enabled || strings.EqualFold(strings.TrimSpace(task.TaskType), "local") {
 		return 0, false
 	}
 

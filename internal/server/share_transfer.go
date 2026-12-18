@@ -306,10 +306,7 @@ func runShareTransfer(ctx context.Context, req shareTransferRequest, requireAPIK
 		}
 	}
 
-	savePath := strings.TrimSpace(req.SavePath)
-	if savePath == "" {
-		savePath = strings.TrimSpace(st.SavePath)
-	}
+	savePath := gcfg.DefaultTransferInboxDir
 	taskIndex, task, err := findOrganizerTaskBySourcePath(cfg, savePath)
 	if err != nil {
 		return shareTransferResult{}, err
@@ -660,29 +657,51 @@ func findOrganizerTaskBySourcePathForDriver(cfg *gcfg.Config, savePath, driverNa
 		return -1, gcfg.OrganizerTask{}, fmt.Errorf("保存路径不能为空")
 	}
 	wantDriver := strings.TrimSpace(driverName)
-	fallbackIdx := -1
-	var fallbackTask gcfg.OrganizerTask
-	for i, task := range cfg.Organizer.Tasks {
-		if clean115Path(task.SourcePath) != normalized {
-			continue
-		}
-		taskDriver := strings.TrimSpace(task.DriverName)
-		if wantDriver != "" {
-			if strings.EqualFold(taskDriver, wantDriver) {
-				return i, task, nil
-			}
-			if taskDriver == "" && fallbackIdx < 0 {
-				fallbackIdx = i
-				fallbackTask = task
-			}
-			continue
-		}
-		return i, task, nil
+	isCloudTask := func(task gcfg.OrganizerTask) bool {
+		return !strings.EqualFold(strings.TrimSpace(task.TaskType), "local")
 	}
-	if fallbackIdx >= 0 {
-		return fallbackIdx, fallbackTask, nil
+	matchByDriver := func(requireExactPath bool) (int, gcfg.OrganizerTask, bool) {
+		fallbackIdx := -1
+		var fallbackTask gcfg.OrganizerTask
+		for i, task := range cfg.Organizer.Tasks {
+			if !isCloudTask(task) {
+				continue
+			}
+			if requireExactPath {
+				if clean115Path(task.SourcePath) != normalized {
+					continue
+				}
+			} else if !task.Enabled {
+				continue
+			}
+			taskDriver := strings.TrimSpace(task.DriverName)
+			if wantDriver != "" {
+				if strings.EqualFold(taskDriver, wantDriver) {
+					return i, task, true
+				}
+				if taskDriver == "" && fallbackIdx < 0 {
+					fallbackIdx = i
+					fallbackTask = task
+				}
+				continue
+			}
+			return i, task, true
+		}
+		if fallbackIdx >= 0 {
+			return fallbackIdx, fallbackTask, true
+		}
+		return -1, gcfg.OrganizerTask{}, false
 	}
-	return -1, gcfg.OrganizerTask{}, fmt.Errorf("保存路径必须是识别整理任务的来源目录: %s", savePath)
+
+	if idx, task, ok := matchByDriver(true); ok {
+		return idx, task, nil
+	}
+	if normalized == clean115Path(gcfg.DefaultTransferInboxDir) {
+		if idx, task, ok := matchByDriver(false); ok {
+			return idx, task, nil
+		}
+	}
+	return -1, gcfg.OrganizerTask{}, fmt.Errorf("未找到可用的云端识别整理任务处理目录: %s", savePath)
 }
 
 func parse115ShareLink(raw string) (string, string, error) {

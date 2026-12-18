@@ -103,13 +103,12 @@ func TestAssistSingleflightCoalescesConcurrentDownloadInfo(t *testing.T) {
 func TestConsecutiveSingleReceiveReusesShortTTLCache(t *testing.T) {
 	store := openTestHexgateStore(t)
 	drv := newFakeRapidDriver("")
-	drv.dirs["/HexPool"] = &vfs.File{ID: "dir_hp", Name: "HexPool", IsDirFlag: 1}
-	drv.children["dir_hp"] = []vfs.File{}
+	drv.children["dir_rx"] = []vfs.File{}
 
 	cfg := &gcfg.Config{
 		HexPool: gcfg.HexPoolConfig{
 			Enabled:    true,
-			ReceiveDir: "/HexPool",
+			ReceiveDir: gcfg.DefaultTransferInboxDir,
 		},
 	}
 	mgr := NewManager(ManagerOptions{
