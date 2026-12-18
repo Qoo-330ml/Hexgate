@@ -39,17 +39,17 @@ func (f *fakeSourceCatalog) FetchSourcePayload(ctx context.Context, instanceID s
 }
 
 type fakeDeliveryBackend struct {
-	provider        string
-	shareFilesByURL map[string][]ShareFileEntry
-	shareErrByURL   map[string]error
-	transferReqs    []ShareTransferRequest
-	offlineReqs           []CloudOfflineRequest
-	offlineStatus         CloudOfflineStatus
-	offlineCompleteReqs   []CloudOfflineCompleteRequest
-	offlineCompleteJobID  uint
-	stageReqs             []StageUploadRequest
-	stageErr        error
-	onStageUpload   func(req StageUploadRequest)
+	provider             string
+	shareFilesByURL      map[string][]ShareFileEntry
+	shareErrByURL        map[string]error
+	transferReqs         []ShareTransferRequest
+	offlineReqs          []CloudOfflineRequest
+	offlineStatus        CloudOfflineStatus
+	offlineCompleteReqs  []CloudOfflineCompleteRequest
+	offlineCompleteJobID uint
+	stageReqs            []StageUploadRequest
+	stageErr             error
+	onStageUpload        func(req StageUploadRequest)
 }
 
 func (f *fakeDeliveryBackend) StorageProvider(string) string     { return f.provider }
