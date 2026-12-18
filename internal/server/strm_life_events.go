@@ -517,7 +517,7 @@ func pollStrmLifeEventsNowHandler(c *gin.Context) {
 	defer cancel()
 	results := poll115LifeEventsOnce(ctx, cfg)
 	c.JSON(http.StatusOK, gin.H{
-		"message": "生活事件轮询完成",
+		"message": "已完成 115 变动检查",
 		"results": results,
 	})
 }
@@ -536,15 +536,15 @@ func resetStrmLifeEventsCursorHandler(c *gin.Context) {
 	if accountKey != "" {
 		gen := currentBindingGenerationForAccount(accountKey)
 		if err := store.StrmLifeEvents.ResetCursorForGeneration(store.DB, accountKey, gen); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "重置游标失败: " + err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "重置监听起点失败: " + err.Error()})
 			return
 		}
 		strmIncrementalTracker.InvalidateDriver(accountKey)
 		hexlog.New("info", "strm", "strm.life_event_cursor_reset").
-			Narrative("已重置 115 账号「%s」的生活事件游标为最新位点", accountKey).
-			Group("生活事件", hexlog.F("账号", accountKey), hexlog.Mono("绑定代际", fmt.Sprintf("#%d", gen))).
+			Narrative("已重置 115 账号「%s」的变动监听起点为最新位置", accountKey).
+			Group("变动监听", hexlog.F("账号", accountKey), hexlog.Mono("防串号版本", fmt.Sprintf("#%d", gen))).
 			Emit(store)
-		c.JSON(http.StatusOK, gin.H{"message": "已重置游标，下次轮询将以最新事件为起点"})
+		c.JSON(http.StatusOK, gin.H{"message": "已重置监听起点，下次检查将从当前最新动态开始"})
 		return
 	}
 
@@ -555,7 +555,7 @@ func resetStrmLifeEventsCursorHandler(c *gin.Context) {
 		strmIncrementalTracker.InvalidateDriver(st.AccountKey)
 	}
 	hexlog.New("info", "strm", "strm.life_event_cursor_reset").
-		Narrative("已重置全部 115 账号的生活事件游标为最新位点").
+		Narrative("已重置全部 115 账号的变动监听起点为最新位置").
 		Emit(store)
-	c.JSON(http.StatusOK, gin.H{"message": "已重置全部账号游标"})
+	c.JSON(http.StatusOK, gin.H{"message": "已重置全部账号的监听起点"})
 }

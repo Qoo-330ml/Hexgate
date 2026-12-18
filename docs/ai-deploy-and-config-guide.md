@@ -540,7 +540,7 @@ ip_location:
   cache_ttl: 86400
 ```
 
-### 5.7 STRM 生成与 115 生活事件增量同步（`strm`）
+### 5.7 STRM 生成与 115 网盘变动监听（`strm`）
 
 ```yaml
 strm:
@@ -579,9 +579,9 @@ strm:
     - ".jpg"
     - ".jpeg"
     - ".png"
-  life_events:                          # 115 生活事件增量游标轮询（近实时增量生成 STRM，无需全量扫盘）
+  life_events:                          # 115 网盘变动定时监听（按变动增量更新 STRM，无需全盘扫描）
     enabled: false
-    poll_interval_seconds: 15           # 范围 5–3600，默认 15
+    poll_interval_seconds: 1800         # 范围 60–86400，默认 1800（30 分钟）
     error_backoff_seconds: 30           # 范围 10–3600，默认 30
     init_mode: "latest"
   tasks:

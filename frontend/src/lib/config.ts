@@ -624,7 +624,7 @@ export const defaultConfig: ConfigData = {
     metadata_exts: [".ass", ".srt", ".ssa", ".sub", ".idx", ".vtt", ".nfo", ".jpg", ".jpeg", ".png"],
     life_events: {
       enabled: false,
-      poll_interval_seconds: 15,
+      poll_interval_seconds: 1800,
       error_backoff_seconds: 30,
       init_mode: "latest",
     },

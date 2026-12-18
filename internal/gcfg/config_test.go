@@ -367,3 +367,18 @@ func TestFindIdleDualDriverByNameAvoidsBusyUnnamedFirstCookie(t *testing.T) {
 		t.Fatalf("ref = %#v, want admin#2", ref)
 	}
 }
+
+func TestStrmLifeEventsPollIntervalDefaultsAndBounds(t *testing.T) {
+	if got := (StrmLifeEventsConfig{}).EffectivePollIntervalSeconds(); got != 1800 {
+		t.Fatalf("default EffectivePollIntervalSeconds = %d, want 1800", got)
+	}
+	if got := (StrmLifeEventsConfig{PollIntervalSeconds: 15}).EffectivePollIntervalSeconds(); got != 60 {
+		t.Fatalf("min clamp EffectivePollIntervalSeconds = %d, want 60", got)
+	}
+	if got := (StrmLifeEventsConfig{PollIntervalSeconds: 100000}).EffectivePollIntervalSeconds(); got != 86400 {
+		t.Fatalf("max clamp EffectivePollIntervalSeconds = %d, want 86400", got)
+	}
+	if got := (StrmLifeEventsConfig{PollIntervalSeconds: 600}).EffectivePollIntervalSeconds(); got != 600 {
+		t.Fatalf("custom EffectivePollIntervalSeconds = %d, want 600", got)
+	}
+}

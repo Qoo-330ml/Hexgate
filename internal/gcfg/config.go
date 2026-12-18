@@ -484,7 +484,7 @@ type StrmConfig struct {
 	LifeEvents   StrmLifeEventsConfig `yaml:"life_events,omitempty" json:"life_events,omitempty"`
 }
 
-// StrmLifeEventsConfig 控制 115 生活事件（/behavior/detail）增量游标轮询器。
+// StrmLifeEventsConfig 控制 115 网盘变动（/behavior/detail）增量游标轮询器。
 type StrmLifeEventsConfig struct {
 	Enabled             bool   `yaml:"enabled" json:"enabled"`
 	PollIntervalSeconds int    `yaml:"poll_interval_seconds,omitempty" json:"poll_interval_seconds,omitempty"`
@@ -494,13 +494,13 @@ type StrmLifeEventsConfig struct {
 
 func (c StrmLifeEventsConfig) EffectivePollIntervalSeconds() int {
 	if c.PollIntervalSeconds <= 0 {
-		return 15
+		return 1800
 	}
-	if c.PollIntervalSeconds < 5 {
-		return 5
+	if c.PollIntervalSeconds < 60 {
+		return 60
 	}
-	if c.PollIntervalSeconds > 3600 {
-		return 3600
+	if c.PollIntervalSeconds > 86400 {
+		return 86400
 	}
 	return c.PollIntervalSeconds
 }
