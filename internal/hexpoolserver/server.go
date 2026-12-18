@@ -1268,13 +1268,72 @@ func (s *Server) handleAdminOverview(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
+type nodeUploadStats struct {
+	UploadedCount  int64
+	UploadedBytes  int64
+	LastUploadedAt *time.Time
+}
+
+func parseSQLiteTimestamp(raw string) *time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			utc := t.UTC()
+			return &utc
+		}
+	}
+	return nil
+}
+
+func (s *Server) queryNodeUploadStats() map[string]nodeUploadStats {
+	type statsRow struct {
+		NodeID         string `gorm:"column:node_id"`
+		UploadedCount  int64  `gorm:"column:uploaded_count"`
+		UploadedBytes  int64  `gorm:"column:uploaded_bytes"`
+		LastUploadedAt string `gorm:"column:last_uploaded_at"`
+	}
+	var rows []statsRow
+	_ = s.db.Table("hexpool_resource_holders AS h").
+		Select("h.node_id AS node_id, COUNT(h.sha1) AS uploaded_count, COALESCE(SUM(r.file_size), 0) AS uploaded_bytes, COALESCE(MAX(h.uploaded_at), '') AS last_uploaded_at").
+		Joins("LEFT JOIN hexpool_resources AS r ON r.sha1 = h.sha1").
+		Group("h.node_id").
+		Scan(&rows).Error
+
+	out := make(map[string]nodeUploadStats, len(rows))
+	for _, row := range rows {
+		out[row.NodeID] = nodeUploadStats{
+			UploadedCount:  row.UploadedCount,
+			UploadedBytes:  row.UploadedBytes,
+			LastUploadedAt: parseSQLiteTimestamp(row.LastUploadedAt),
+		}
+	}
+	return out
+}
+
 func (s *Server) handleAdminListNodes(c *gin.Context) {
 	var nodes []GatewayNode
 	_ = s.db.Order("created_at DESC").Find(&nodes).Error
 	onlineSnaps := s.hub.onlineSnapshots()
+	uploadStats := s.queryNodeUploadStats()
 	type nodeView struct {
 		GatewayNode
-		Online bool `json:"online"`
+		Online         bool       `json:"online"`
+		UploadedCount  int64      `json:"uploaded_count"`
+		UploadedBytes  int64      `json:"uploaded_bytes"`
+		LastUploadedAt *time.Time `json:"last_uploaded_at,omitempty"`
 	}
 	items := make([]nodeView, 0, len(nodes))
 	for _, n := range nodes {
@@ -1283,7 +1342,14 @@ func (s *Server) handleAdminListNodes(c *gin.Context) {
 			t := liveSeen
 			n.LastSeenAt = &t
 		}
-		items = append(items, nodeView{GatewayNode: n, Online: isOnline})
+		st := uploadStats[n.NodeID]
+		items = append(items, nodeView{
+			GatewayNode:    n,
+			Online:         isOnline,
+			UploadedCount:  st.UploadedCount,
+			UploadedBytes:  st.UploadedBytes,
+			LastUploadedAt: st.LastUploadedAt,
+		})
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items})
 }

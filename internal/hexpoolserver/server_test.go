@@ -961,3 +961,121 @@ func TestGatewayPeriodicNodeCheckAndLastSeen(t *testing.T) {
 		t.Fatalf("expected adminConsoleHTML to include 最近在线 and 立即检测在线")
 	}
 }
+
+func TestGatewayAdminListNodesUploadStats(t *testing.T) {
+	gw, err := NewServer(Options{
+		DBPath:     ":memory:",
+		AdminToken: "admin-stats",
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	defer gw.Close()
+	ts := httptest.NewServer(gw.Handler())
+	defer ts.Close()
+
+	adminHdr := map[string]string{"X-Admin-Token": "admin-stats"}
+	_, invData := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/invites", map[string]any{"max_uses": 5}, adminHdr)
+	var inv GatewayInviteCode
+	_ = json.Unmarshal(invData, &inv)
+
+	register := func(name string) hexpoolproto.RegisterNodeResponse {
+		r, d := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/register", hexpoolproto.RegisterNodeRequest{
+			InviteCode: inv.Code,
+			NodeName:   name,
+		}, nil)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("register %s failed: %d %s", name, r.StatusCode, string(d))
+		}
+		var out hexpoolproto.RegisterNodeResponse
+		_ = json.Unmarshal(d, &out)
+		return out
+	}
+
+	nodeA := register("Node-A")
+	nodeB := register("Node-B")
+	nodeEmpty := register("Node-Empty")
+
+	sha1 := "1111111111111111111111111111111111111111"
+	sha2 := "2222222222222222222222222222222222222222"
+	sha3 := "3333333333333333333333333333333333333333"
+
+	// Node-A uploads sha1 (1000 bytes) + sha2 (2500 bytes), and re-upserts sha1 (must not double count).
+	resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+		Items: []hexpoolproto.ResourceMetadata{
+			{SHA1: sha1, FileSize: 1000, FileName: "A.mkv"},
+			{SHA1: sha2, FileSize: 2500, FileName: "B.mkv"},
+			{SHA1: sha1, FileSize: 1000, FileName: "A.mkv"},
+		},
+	}, map[string]string{"Authorization": "Bearer " + nodeA.NodeToken})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("nodeA upsert failed: %d %s", resp.StatusCode, string(data))
+	}
+
+	// Node-B uploads sha2 (shared with Node-A, 2500 bytes) + sha3 (4000 bytes).
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+		Items: []hexpoolproto.ResourceMetadata{
+			{SHA1: sha2, FileSize: 2500, FileName: "B.mkv"},
+			{SHA1: sha3, FileSize: 4000, FileName: "C.mkv"},
+		},
+	}, map[string]string{"Authorization": "Bearer " + nodeB.NodeToken})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("nodeB upsert failed: %d %s", resp.StatusCode, string(data))
+	}
+
+	type nodeItem struct {
+		NodeID         string     `json:"node_id"`
+		UploadedCount  int64      `json:"uploaded_count"`
+		UploadedBytes  int64      `json:"uploaded_bytes"`
+		LastUploadedAt *time.Time `json:"last_uploaded_at"`
+	}
+	fetchNodes := func() map[string]nodeItem {
+		r, d := doJSONReq(t, http.MethodGet, ts.URL+"/hexpool/admin/api/nodes", nil, adminHdr)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("list nodes failed: %d %s", r.StatusCode, string(d))
+		}
+		var body struct {
+			Items []nodeItem `json:"items"`
+		}
+		if err := json.Unmarshal(d, &body); err != nil {
+			t.Fatalf("unmarshal nodes: %v (%s)", err, string(d))
+		}
+		out := make(map[string]nodeItem, len(body.Items))
+		for _, it := range body.Items {
+			out[it.NodeID] = it
+		}
+		return out
+	}
+
+	nodes := fetchNodes()
+	if got := nodes[nodeA.NodeID]; got.UploadedCount != 2 || got.UploadedBytes != 3500 || got.LastUploadedAt == nil {
+		t.Fatalf("unexpected nodeA stats: %+v", got)
+	}
+	if got := nodes[nodeB.NodeID]; got.UploadedCount != 2 || got.UploadedBytes != 6500 || got.LastUploadedAt == nil {
+		t.Fatalf("unexpected nodeB stats: %+v", got)
+	}
+	if got := nodes[nodeEmpty.NodeID]; got.UploadedCount != 0 || got.UploadedBytes != 0 || got.LastUploadedAt != nil {
+		t.Fatalf("unexpected nodeEmpty stats: %+v", got)
+	}
+
+	// Node-A deletes sha2 -> Node-A drops to 1 / 1000, Node-B stays 2 / 6500.
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-delete", hexpoolproto.BatchDeleteRequest{
+		SHA1s: []string{sha2},
+	}, map[string]string{"Authorization": "Bearer " + nodeA.NodeToken})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("nodeA delete failed: %d %s", resp.StatusCode, string(data))
+	}
+
+	nodes = fetchNodes()
+	if got := nodes[nodeA.NodeID]; got.UploadedCount != 1 || got.UploadedBytes != 1000 || got.LastUploadedAt == nil {
+		t.Fatalf("unexpected nodeA stats after delete: %+v", got)
+	}
+	if got := nodes[nodeB.NodeID]; got.UploadedCount != 2 || got.UploadedBytes != 6500 || got.LastUploadedAt == nil {
+		t.Fatalf("unexpected nodeB stats after nodeA delete: %+v", got)
+	}
+
+	// Console HTML renders the uploaded resources column.
+	if !strings.Contains(adminConsoleHTML, "已上传资源") || !strings.Contains(adminConsoleHTML, "renderUploadedStats") {
+		t.Fatalf("expected adminConsoleHTML to include 已上传资源 and renderUploadedStats")
+	}
+}

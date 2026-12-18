@@ -338,6 +338,20 @@ function renderLastSeen(n) {
   }
   return '<span title="' + esc(exact) + '">' + esc(fmtRelativeTime(n.last_seen_at)) + '</span><div class="sub mono">' + esc(exact) + '</div>';
 }
+function renderUploadedStats(n) {
+  const cnt = Number(n.uploaded_count || 0);
+  const bytes = Number(n.uploaded_bytes || 0);
+  if (cnt <= 0) {
+    return '<span class="sub">0 个</span>';
+  }
+  const meta = [fmtBytes(bytes)];
+  let titleAttr = '';
+  if (n.last_uploaded_at) {
+    meta.push('最近 ' + fmtRelativeTime(n.last_uploaded_at));
+    titleAttr = ' title="最近上传: ' + esc(fmtDateTime(n.last_uploaded_at)) + '"';
+  }
+  return '<strong' + titleAttr + '>' + cnt.toLocaleString('zh-CN') + ' 个</strong><div class="sub mono"' + titleAttr + '>' + esc(meta.join(' · ')) + '</div>';
+}
 function render() {
   const panel = document.getElementById('panel');
   if (currentTab === 'nodes') {
@@ -348,6 +362,7 @@ function render() {
       '<td><span class="dot ' + (n.online ? 'on' : '') + '"></span><strong>' + esc(n.node_name) + '</strong><div class="sub mono">' + esc(n.node_id) + '</div></td>' +
       '<td><span class="pill ' + esc(n.status) + '">' + esc(n.status) + '</span></td>' +
       '<td>' + renderLastSeen(n) + '</td>' +
+      '<td>' + renderUploadedStats(n) + '</td>' +
       '<td>' + esc(n.note || '-') + '</td>' +
       '<td>' + (n.assist_success_count || 0) + ' / ' + (n.assist_fail_count || 0) + '</td>' +
       '<td class="row-actions">' +
@@ -359,7 +374,7 @@ function render() {
       '<div class="sub">自动在线检测：<strong>' + esc(intervalText) + '</strong> · 上次检测：' + esc(lastCheckText) + '</div>' +
       '<button id="checkNodesBtn" onclick="checkNodesNow()">立即检测在线</button>' +
       '</div>' +
-      '<table><thead><tr><th>节点名称 / ID</th><th>状态</th><th>最近在线</th><th>申请备注</th><th>协助成功/失败</th><th>操作</th></tr></thead><tbody>' + (rows || '<tr><td colspan="6" class="sub">暂无节点</td></tr>') + '</tbody></table>';
+      '<table><thead><tr><th>节点名称 / ID</th><th>状态</th><th>最近在线</th><th>已上传资源</th><th>申请备注</th><th>协助成功/失败</th><th>操作</th></tr></thead><tbody>' + (rows || '<tr><td colspan="7" class="sub">暂无节点</td></tr>') + '</tbody></table>';
   } else if (currentTab === 'invites') {
     const rows = cache.invites.map(inv => '<tr>' +
       '<td class="mono">' + esc(inv.code) + '</td>' +
