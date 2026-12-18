@@ -305,3 +305,74 @@ func TestSyncStaleScopesSkipsStrmRefreshedAndScansPausedOnly(t *testing.T) {
 		t.Fatalf("expected 0 additional scans when all scopes are fresh, got scanCalls=%d sum=%+v", drv.typedScanCalls, sum2)
 	}
 }
+
+func TestStartTriggersInitialSyncOnce(t *testing.T) {
+	store := openTestHexgateStore(t)
+	gw := newFakeHexPoolGateway(t)
+	node := seedApprovedNode(gw, "node-startup-1", "Startup Node")
+
+	shaBoot := strings.Repeat("7", 40)
+	drv := &incrementalFakeDriver{
+		fakeRapidDriver: newFakeRapidDriver(""),
+		flatFiles: []vfs.File{
+			{
+				ID:       "f_boot",
+				CID:      "cid_movie",
+				Name:     "Boot.2026.2160p.mkv",
+				Path:     "/video/movie/Boot.2026.2160p.mkv",
+				Size:     4096,
+				PickCode: "pc_boot",
+				Sha1:     shaBoot,
+			},
+		},
+	}
+	drv.dirs["/video/movie"] = &vfs.File{ID: "cid_movie", Name: "movie", IsDirFlag: 1}
+
+	cfg := &gcfg.Config{
+		HexPool: gcfg.HexPoolConfig{
+			Enabled:             true,
+			PoolURL:             gw.URL(),
+			NodeID:              node.ID,
+			NodeToken:           node.Token,
+			AutoSyncIntervalMin: 360,
+		},
+		Strm: gcfg.StrmConfig{
+			Tasks: []gcfg.StrmTask{
+				{Name: "电影", Enabled: true, Path: "/video/movie", DriverName: "115主号"},
+			},
+		},
+	}
+
+	mgr := NewManager(ManagerOptions{
+		Store:        store,
+		ConfigLoader: func() *gcfg.Config { return cfg },
+		DriverProvider: func(driverName string) (RapidDriver, string, error) {
+			return drv, "115主号", nil
+		},
+	})
+	mgr.startupSyncDelay = 15 * time.Millisecond
+
+	mgr.Start()
+	defer mgr.Stop()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if store.HexPool.CountEnabledPublished(store.DB) == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := store.HexPool.CountEnabledPublished(store.DB); got != 1 {
+		t.Fatalf("expected startup sync to publish 1 file, got %d (typedScanCalls=%d)", got, drv.typedScanCalls)
+	}
+	if drv.typedScanCalls != 1 {
+		t.Fatalf("expected exactly 1 startup scan, got %d", drv.typedScanCalls)
+	}
+
+	// Plain Reload() without scope change must NOT trigger another sync.
+	mgr.Reload()
+	time.Sleep(50 * time.Millisecond)
+	if drv.typedScanCalls != 1 {
+		t.Fatalf("expected Reload without scope change not to rescan, got %d", drv.typedScanCalls)
+	}
+}

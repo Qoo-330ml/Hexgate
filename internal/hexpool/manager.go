@@ -54,6 +54,8 @@ type ManagerOptions struct {
 	BatchPace      time.Duration
 }
 
+const defaultStartupSyncDelay = 10 * time.Second
+
 type Manager struct {
 	store          *database.Store
 	configLoader   func() *gcfg.Config
@@ -90,6 +92,7 @@ type Manager struct {
 	dirSync               map[string]*hexpoolDirSyncState
 	scopeSyncedAt         map[string]time.Time
 	fullReconcileInterval time.Duration
+	startupSyncDelay      time.Duration
 
 	tasksMu sync.RWMutex
 	tasks   map[string]*ReceiveTaskStatus
@@ -156,7 +159,7 @@ func (m *Manager) GatewayClient() *GatewayClient {
 }
 
 func (m *Manager) Start() {
-	m.Reload()
+	m.reload(true)
 }
 
 func (m *Manager) Stop() {
@@ -174,6 +177,10 @@ func (m *Manager) Stop() {
 }
 
 func (m *Manager) Reload() {
+	m.reload(false)
+}
+
+func (m *Manager) reload(runInitialSync bool) {
 	fullCfg := m.currentFullConfig()
 	cfg := gcfg.HexPoolConfig{}
 	if fullCfg != nil {
@@ -210,7 +217,7 @@ func (m *Manager) Reload() {
 
 	var syncCtx context.Context
 	intervalMin := cfg.EffectiveAutoSyncIntervalMin()
-	if intervalMin > 0 {
+	if intervalMin > 0 || runInitialSync {
 		var syncCancel context.CancelFunc
 		syncCtx, syncCancel = context.WithCancel(context.Background())
 		m.autoSyncCancel = syncCancel
@@ -219,14 +226,46 @@ func (m *Manager) Reload() {
 
 	go m.runWSLoop(ctx, strings.TrimSpace(cfg.PoolURL), strings.TrimSpace(cfg.NodeToken))
 	if syncCtx != nil {
-		go m.runAutoSyncLoop(syncCtx, time.Duration(intervalMin)*time.Minute)
+		go m.runAutoSyncLoop(syncCtx, time.Duration(intervalMin)*time.Minute, runInitialSync)
 	}
-	if scopeChanged {
+	if scopeChanged && !runInitialSync {
 		m.TriggerAsyncSync()
 	}
 }
 
-func (m *Manager) runAutoSyncLoop(ctx context.Context, interval time.Duration) {
+func (m *Manager) runAutoSyncLoop(ctx context.Context, interval time.Duration, runInitialSync bool) {
+	runOnce := func(tag string) {
+		if m.syncInProgress.Load() {
+			return
+		}
+		syncCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+		summary, err := m.SyncStaleScopes(syncCtx, 0)
+		cancel()
+		if m.logger != nil {
+			if err != nil {
+				m.logger.Warnf("[HexPool] %s失败: %v", tag, err)
+			} else if summary != nil && (summary.Scanned > 0 || summary.Pruned > 0 || summary.Upserted > 0 || summary.RemovedFromGateway > 0) {
+				m.logger.Infof("[HexPool] %s完成: 扫描=%d 下架失效=%d 上报网关=%d 网关移除=%d",
+					tag, summary.Scanned, summary.Pruned, summary.Upserted, summary.RemovedFromGateway)
+			}
+		}
+	}
+
+	if runInitialSync {
+		delay := m.startupSyncDelay
+		if delay <= 0 {
+			delay = defaultStartupSyncDelay
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			runOnce("启动首次同步")
+		}
+	}
+
 	if interval <= 0 {
 		return
 	}
@@ -237,19 +276,7 @@ func (m *Manager) runAutoSyncLoop(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if !m.syncInProgress.Load() {
-				syncCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
-				summary, err := m.SyncStaleScopes(syncCtx, 0)
-				cancel()
-				if m.logger != nil {
-					if err != nil {
-						m.logger.Warnf("[HexPool] 兜底目录对账同步失败: %v", err)
-					} else if summary != nil && (summary.Scanned > 0 || summary.Pruned > 0 || summary.Upserted > 0 || summary.RemovedFromGateway > 0) {
-						m.logger.Infof("[HexPool] 兜底目录对账同步完成: 扫描=%d 下架失效=%d 上报网关=%d 网关移除=%d",
-							summary.Scanned, summary.Pruned, summary.Upserted, summary.RemovedFromGateway)
-					}
-				}
-			}
+			runOnce("兜底目录对账同步")
 		}
 	}
 }
