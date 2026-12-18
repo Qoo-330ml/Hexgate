@@ -72,7 +72,7 @@ const PRIMARY_FIELD_KEYS: Record<string, Set<string>> = {
   pansou: new Set(["base_url", "token", "cloud_types"]),
   anime: new Set(["site", "subgroups", "exclude_keywords"]),
   tg: new Set(["channels", "cloud_types"]),
-  dian115: new Set(["base_url", "username", "password", "auto_unlock_paid", "daily_point_budget", "signin_mode"]),
+  dian115: new Set(["base_url", "username", "password", "auto_unlock_paid", "daily_point_budget", "auto_signin", "signin_mode"]),
   pt: new Set(["site_id", "base_url", "token", "passkey", "rss_url"]),
 }
 
@@ -91,6 +91,17 @@ function maskRSSURL(raw: string): string {
 function getExtraString(inst: PluginInstance, key: string): string {
   const val = inst.extra?.[key]
   return typeof val === "string" ? val.trim() : ""
+}
+
+function getExtraBool(inst: PluginInstance, key: string): boolean {
+  const val = inst.extra?.[key]
+  if (typeof val === "boolean") return val
+  if (typeof val === "number") return val !== 0
+  if (typeof val === "string") {
+    const lower = val.trim().toLowerCase()
+    return lower === "true" || lower === "1" || lower === "yes" || lower === "on"
+  }
+  return false
 }
 
 function animeSiteLabel(site: string): string {
@@ -1161,12 +1172,16 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
                 {filteredGeneralInstances.map(inst => {
                   const meta = sourceTypeMeta(inst.type)
                   const isAnime = inst.type === "anime"
+                  const isDian115 = inst.type === "dian115"
+                  const dian115AutoSignin = isDian115 && getExtraBool(inst, "auto_signin")
+                  const dian115SigninMode = isDian115 && getExtraString(inst, "signin_mode").toLowerCase() === "lucky" ? "幸运" : "普通"
                   const animeSite = isAnime ? getExtraString(inst, "site") || "mikan" : ""
                   const subgroups = isAnime ? getExtraString(inst, "subgroups") : ""
                   const demand = feedDemandById.get(inst.id)
                   const subtitleParts = [
                     inst.base_url || (isAnime ? animeSiteLabel(animeSite) : ""),
                     subgroups ? `字幕组：${subgroups}` : "",
+                    dian115AutoSignin ? `每日 08:05 自动签到（${dian115SigninMode}）` : "",
                     inst.enabled && demand
                       ? demand.should_poll
                         ? "巡检中"
@@ -1192,6 +1207,11 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
                             <Badge variant={isAnime ? "blue" : "outline"} className="px-1.5 py-0 text-[10px]">
                               {isAnime ? animeSiteLabel(animeSite) : meta.label}
                             </Badge>
+                            {dian115AutoSignin && (
+                              <Badge variant="success" className="px-1.5 py-0 text-[10px]">
+                                自动签到
+                              </Badge>
+                            )}
                           </div>
                           <p
                             className="mt-0.5 truncate text-[11px] text-muted-foreground"

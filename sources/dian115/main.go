@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	"math/rand"
 	"net/http"
 	neturl "net/url"
 	"strconv"
@@ -137,19 +136,19 @@ func (p *Dian115Plugin) Manifest() vfsplugin.Manifest {
 					Help:    "开启后同时返回颠影站内的 115 分享与离线（磁力/ED2K）资源",
 				},
 				{
+					Key:     "auto_signin",
+					Label:   "每日自动签到",
+					Type:    "boolean",
+					Default: false,
+					Help:    "开启后由 Hexgate 每日 08:05 自动签到（重启漏签时自动补签），并记录系统日志与通知",
+				},
+				{
 					Key:     "signin_mode",
 					Label:   "签到模式",
 					Type:    "select",
 					Default: "normal",
 					Options: []string{"normal", "lucky"},
 					Help:    "normal 普通签到（稳定） / lucky 幸运签到（随机波动）",
-				},
-				{
-					Key:     "auto_signin",
-					Label:   "每日自动签到",
-					Type:    "boolean",
-					Default: false,
-					Help:    "开启后在插件运行期间每日 08:00 后自动执行一次签到（错峰防风控）",
 				},
 				{
 					Key:     "min_interval_sec",
@@ -276,10 +275,6 @@ func (p *Dian115Plugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceC
 		signinMode:           signinMode,
 		autoSignin:           extraBoolDefault(cfg.Extra, "auto_signin", false),
 		knownShares:          make(map[int64]knownShareMeta),
-		stopCh:               make(chan struct{}),
-	}
-	if inst.autoSignin {
-		inst.startAutoSigninLoop()
 	}
 	return inst, nil
 }
@@ -298,65 +293,15 @@ type dian115Instance struct {
 
 	knownMu     sync.RWMutex
 	knownShares map[int64]knownShareMeta
-
-	stopOnce sync.Once
-	stopCh   chan struct{}
 }
 
 func (i *dian115Instance) Close() error {
-	i.stopOnce.Do(func() {
-		if i.stopCh != nil {
-			close(i.stopCh)
-		}
-	})
 	if i.client != nil && i.client.httpClient != nil {
 		if tr, ok := i.client.httpClient.Transport.(*http.Transport); ok && tr != nil {
 			tr.CloseIdleConnections()
 		}
 	}
 	return nil
-}
-
-func (i *dian115Instance) startAutoSigninLoop() {
-	go func() {
-		// Stagger initial check by 15..75 seconds after startup.
-		initDelay := time.Duration(15+rand.Intn(60)) * time.Second
-		timer := time.NewTimer(initDelay)
-		defer timer.Stop()
-		for {
-			select {
-			case <-i.stopCh:
-				return
-			case <-timer.C:
-				i.maybeAutoSignin()
-				timer.Reset(30 * time.Minute)
-			}
-		}
-	}()
-}
-
-func (i *dian115Instance) maybeAutoSignin() {
-	now := i.client.now()
-	loc, err := time.LoadLocation("Asia/Shanghai")
-	if err != nil {
-		loc = time.FixedZone("CST", 8*3600)
-	}
-	localNow := now.In(loc)
-	if localNow.Hour() < 8 {
-		return
-	}
-	today := localNow.Format("2006-01-02")
-	lastDate, _ := i.store.GetCheckinState()
-	if lastDate == today {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	defer cancel()
-	res, err := i.client.Signin(ctx, i.signinMode)
-	if err != nil {
-		return
-	}
-	i.store.SaveCheckinResult(today, res.Message)
 }
 
 func (i *dian115Instance) LoginCheck(ctx context.Context) error {
@@ -422,6 +367,23 @@ func (i *dian115Instance) DiagnoseSource(ctx context.Context) (*vfsplugin.Source
 		Message: fmt.Sprintf("%s · 今日已消耗 %d 积分 · 本地缓存 %d 条", autoDesc, todaySpent, i.store.UnlockedCount()),
 	})
 
+	signinModeLabel := "普通"
+	if i.signinMode == "lucky" {
+		signinModeLabel = "幸运"
+	}
+	signinDesc := fmt.Sprintf("每日自动签到：关闭（模式：%s）", signinModeLabel)
+	if i.autoSignin {
+		signinDesc = fmt.Sprintf("每日自动签到：开启（08:05 · %s模式）", signinModeLabel)
+	}
+	if lastDate, lastRes := i.store.GetCheckinState(); lastDate != "" {
+		signinDesc = fmt.Sprintf("%s · 最近签到 %s（%s）", signinDesc, lastDate, firstNonEmpty(lastRes, "已签到"))
+	}
+	checks = append(checks, vfsplugin.DiagnoseCheck{
+		Name:    "signin",
+		OK:      true,
+		Message: signinDesc,
+	})
+
 	return &vfsplugin.SourceDiagnoseResponse{
 		OK:        true,
 		LatencyMs: latency,
@@ -437,12 +399,25 @@ func (i *dian115Instance) ExecuteAction(ctx context.Context, actionID string, pa
 		if mode == "" {
 			mode = i.signinMode
 		}
+		today := shanghaiDateKey(i.client.now())
+		if extraBoolDefault(params, "skip_if_done_today", false) {
+			if lastDate, lastRes := i.store.GetCheckinState(); lastDate == today {
+				return &vfsplugin.ActionResponse{
+					OK:      true,
+					Message: firstNonEmpty(lastRes, "今日已签到"),
+					Data: map[string]any{
+						"already_signed": true,
+						"skipped_local":  true,
+						"mode":           mode,
+						"date":           today,
+					},
+				}, nil
+			}
+		}
 		res, err := i.client.Signin(ctx, mode)
 		if err != nil {
 			return nil, err
 		}
-		today := shanghaiDateKey(i.client.now())
-		i.store.SaveCheckinResult(today, res.Message)
 
 		pointsBalance := res.PointsBalance
 		streak := res.ConsecutiveSignin
@@ -458,11 +433,13 @@ func (i *dian115Instance) ExecuteAction(ctx context.Context, actionID string, pa
 		if pointsBalance > 0 && !strings.Contains(msg, "当前积分") {
 			msg = fmt.Sprintf("%s，当前积分 %d", msg, pointsBalance)
 		}
+		i.store.SaveCheckinResult(today, msg)
 		return &vfsplugin.ActionResponse{
 			OK:      true,
 			Message: msg,
 			Data: map[string]any{
 				"already_signed":     res.AlreadySigned,
+				"skipped_local":      false,
 				"points_delta":       res.PointsDelta,
 				"points_balance":     pointsBalance,
 				"consecutive_signin": streak,

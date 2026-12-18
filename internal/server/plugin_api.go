@@ -395,8 +395,30 @@ func executePluginActionHandler(c *gin.Context) {
 	}
 	resp, err := client.ExecuteAction(c.Request.Context(), rpcCfg.ID, actionID, req.Params)
 	if err != nil {
+		if pluginID == "dian115" && (strings.EqualFold(actionID, "checkin") || strings.EqualFold(actionID, "signin")) {
+			mode := pluginExtraString(req.Params, "mode")
+			if mode == "" && inst != nil {
+				mode = pluginExtraString(inst.Extra, "signin_mode")
+			}
+			label := rpcCfg.Name
+			if strings.TrimSpace(label) == "" {
+				label = rpcCfg.ID
+			}
+			emitDian115SigninLog(label, mode, "手动签到", nil, err)
+		}
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
+	}
+	if pluginID == "dian115" && (strings.EqualFold(actionID, "checkin") || strings.EqualFold(actionID, "signin")) {
+		mode := pluginExtraString(req.Params, "mode")
+		if mode == "" && inst != nil {
+			mode = pluginExtraString(inst.Extra, "signin_mode")
+		}
+		label := rpcCfg.Name
+		if strings.TrimSpace(label) == "" {
+			label = rpcCfg.ID
+		}
+		emitDian115SigninLog(label, mode, "手动签到", resp, nil)
 	}
 	if pluginID == "pt" && strings.EqualFold(actionID, "discover_rss") && resp != nil && resp.OK {
 		overwritePK := false

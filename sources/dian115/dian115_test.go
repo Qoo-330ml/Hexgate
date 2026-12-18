@@ -26,6 +26,7 @@ type mockPortalServer struct {
 	unlockCalls      int
 	detailCalls      int
 	loginCalls       int
+	signinCalls      int
 	lastLoginEmail   string
 	forceStatus      int
 	forceBody        string
@@ -275,6 +276,7 @@ func newMockPortalServer(t *testing.T) (*mockPortalServer, *httptest.Server) {
 
 		case "/api/portal/signin":
 			m.mu.Lock()
+			m.signinCalls++
 			already := m.signedInToday
 			if !already {
 				m.signedInToday = true
@@ -805,5 +807,67 @@ func TestFlexibleResourceDetailDecodingAndQuerySigFallback(t *testing.T) {
 	// Note: 1st resource-detail attempt fails sig, 2nd waits minInterval (~2s), while the 2 handshake calls do NOT wait 2s each.
 	if elapsed > 4500*time.Millisecond {
 		t.Fatalf("expected handshake pacing to stay well below stacked minInterval delays, took %v", elapsed)
+	}
+}
+
+func TestDian115CheckinSkipIfDoneTodayAndDiagnoseStatus(t *testing.T) {
+	mock, srv := newMockPortalServer(t)
+	defer srv.Close()
+
+	inst := buildTestInstance(t, srv.URL, mock.validToken, map[string]any{
+		"auto_signin": true,
+		"signin_mode": "lucky",
+	})
+
+	// 1. First checkin with skip_if_done_today=true calls remote /api/portal/signin.
+	act1, err := inst.ExecuteAction(context.Background(), "checkin", map[string]any{
+		"skip_if_done_today": true,
+	})
+	if err != nil || !act1.OK {
+		t.Fatalf("first checkin failed: %+v err=%v", act1, err)
+	}
+	if act1.Data["already_signed"] != false || act1.Data["skipped_local"] != false {
+		t.Fatalf("expected fresh remote checkin on first run, got %+v", act1.Data)
+	}
+	if mock.signinCalls != 1 {
+		t.Fatalf("expected 1 remote signin call, got %d", mock.signinCalls)
+	}
+
+	// 2. Repeat checkin with skip_if_done_today=true hits local state cache without network call.
+	act2, err := inst.ExecuteAction(context.Background(), "checkin", map[string]any{
+		"skip_if_done_today": true,
+	})
+	if err != nil || !act2.OK {
+		t.Fatalf("second skipped checkin failed: %+v err=%v", act2, err)
+	}
+	if act2.Data["already_signed"] != true || act2.Data["skipped_local"] != true {
+		t.Fatalf("expected local skip on second checkin, got %+v", act2.Data)
+	}
+	if mock.signinCalls != 1 {
+		t.Fatalf("expected no additional remote signin call when skipped locally, got %d", mock.signinCalls)
+	}
+
+	// 3. Explicit manual checkin (skip_if_done_today=false) still queries remote endpoint.
+	act3, err := inst.ExecuteAction(context.Background(), "checkin", nil)
+	if err != nil || !act3.OK || act3.Data["already_signed"] != true || act3.Data["skipped_local"] != false {
+		t.Fatalf("expected remote already_signed response on manual checkin, got %+v err=%v", act3, err)
+	}
+	if mock.signinCalls != 2 {
+		t.Fatalf("expected 2 total remote signin calls, got %d", mock.signinCalls)
+	}
+
+	// 4. DiagnoseSource includes auto_signin status and last checkin info.
+	diag, err := inst.DiagnoseSource(context.Background())
+	if err != nil || !diag.OK {
+		t.Fatalf("DiagnoseSource failed: %+v err=%v", diag, err)
+	}
+	foundSigninCheck := false
+	for _, chk := range diag.Checks {
+		if chk.Name == "signin" && strings.Contains(chk.Message, "每日自动签到：开启") && strings.Contains(chk.Message, "幸运模式") {
+			foundSigninCheck = true
+		}
+	}
+	if !foundSigninCheck {
+		t.Fatalf("expected diagnose signin check with enabled lucky mode, got %+v", diag.Checks)
 	}
 }

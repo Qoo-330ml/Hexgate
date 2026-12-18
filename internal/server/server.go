@@ -168,9 +168,20 @@ func Run(opts Options) {
 	startHexPoolManager()
 	go func() {
 		time.Sleep(5 * time.Second)
+		if latestCfg, loadErr := gcfg.Load(configPath); loadErr == nil && latestCfg != nil {
+			warmCtx, warmCancel := context.WithTimeout(context.Background(), 20*time.Second)
+			reconcilePluginInstances(warmCtx, *latestCfg)
+			warmCancel()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		autoFillPTRSSForInstances(ctx, nil, false)
+	}()
+	go func() {
+		time.Sleep(15 * time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		maybeRunDian115StartupCatchup(ctx)
 	}()
 
 	go func() {
