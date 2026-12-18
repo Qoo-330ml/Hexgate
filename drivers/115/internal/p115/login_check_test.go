@@ -1,7 +1,10 @@
 package p115
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -237,5 +240,241 @@ func TestLoginCheckBlockedDuringRateLimitCooldown(t *testing.T) {
 	}
 	if statusHits.Load() != 1 || navHits.Load() != 1 {
 		t.Fatalf("cooldown must block all LoginCheck HTTP requests, got status=%d nav=%d", statusHits.Load(), navHits.Load())
+	}
+}
+
+func statusHTTPResponse(code int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: code,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewBufferString(body)),
+	}
+}
+
+func TestLoginCheckGetUserAuthKickoutFailsAndDoesNotCache(t *testing.T) {
+	origClientFactory := newSDKHTTPClient
+	defer func() {
+		newSDKHTTPClient = origClientFactory
+		ClearLoginCheckCache()
+	}()
+	ClearLoginCheckCache()
+
+	var statusHits, navHits atomic.Int32
+	newSDKHTTPClient = func(string) *http.Client {
+		return &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case strings.Contains(req.URL.Host, "my.115.com") && req.URL.Query().Get("ac") == "status":
+					statusHits.Add(1)
+					return jsonHTTPResponse(`{"state":true}`), nil
+				case strings.Contains(req.URL.Host, "my.115.com") && req.URL.Query().Get("ac") == "nav":
+					navHits.Add(1)
+					return jsonHTTPResponse(`{"state":false,"errno":990001,"error":"请重新登录"}`), nil
+				default:
+					return jsonHTTPResponse(`{"state":true,"data":{"android":{"version_code":"39.1.1"}}}`), nil
+				}
+			}),
+		}
+	}
+
+	cookie := "UID=77889901_A1_1710000000; CID=cid1; SEID=seid1; KID=kid1"
+	quotaKey := QuotaKeyForCookie(cookie, "getuser-kickout-test")
+	resetBudgetForTest(quotaKey)
+	defer resetBudgetForTest(quotaKey)
+
+	d := &Driver115{cookie: cookie, accountName: "getuser-kickout-test"}
+	err := d.LoginCheck()
+	if err == nil {
+		t.Fatalf("expected LoginCheck to fail when GetUser returns kickout errno 990001")
+	}
+	if !errors.Is(err, sdkdriver.ErrExpiredCookie) && !errors.Is(err, sdkdriver.ErrNotLogin) {
+		t.Fatalf("expected ErrExpiredCookie or ErrNotLogin, got %v", err)
+	}
+	if _, ok := lookupLoginCheckCache(loginCheckCacheKey(cookie, "")); ok {
+		t.Fatalf("kickout on GetUser must not leave a positive LoginCheck cache entry")
+	}
+	if statusHits.Load() != 1 || navHits.Load() != 1 {
+		t.Fatalf("expected status=1 nav=1, got status=%d nav=%d", statusHits.Load(), navHits.Load())
+	}
+}
+
+func TestLoginCheckGetUserRateLimitFailsWithCooldownAndDoesNotCache(t *testing.T) {
+	origClientFactory := newSDKHTTPClient
+	defer func() {
+		newSDKHTTPClient = origClientFactory
+		ClearLoginCheckCache()
+	}()
+	ClearLoginCheckCache()
+
+	newSDKHTTPClient = func(string) *http.Client {
+		return &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case strings.Contains(req.URL.Host, "my.115.com") && req.URL.Query().Get("ac") == "status":
+					return jsonHTTPResponse(`{"state":true}`), nil
+				case strings.Contains(req.URL.Host, "my.115.com") && req.URL.Query().Get("ac") == "nav":
+					return statusHTTPResponse(http.StatusMethodNotAllowed, `<html>405 Not Allowed</html>`), nil
+				default:
+					return jsonHTTPResponse(`{"state":true,"data":{"android":{"version_code":"39.1.1"}}}`), nil
+				}
+			}),
+		}
+	}
+
+	cookie := "UID=77889902_A1_1710000000; CID=cid1; SEID=seid1; KID=kid1"
+	quotaKey := QuotaKeyForCookie(cookie, "getuser-405-test")
+	resetBudgetForTest(quotaKey)
+	defer resetBudgetForTest(quotaKey)
+
+	d := &Driver115{cookie: cookie, accountName: "getuser-405-test"}
+	err := d.LoginCheck()
+	if !errors.Is(err, ErrRateLimitCooldown) {
+		t.Fatalf("expected ErrRateLimitCooldown when GetUser triggers HTTP 405, got %v", err)
+	}
+	if _, ok := lookupLoginCheckCache(loginCheckCacheKey(cookie, "")); ok {
+		t.Fatalf("405 on GetUser must not populate positive LoginCheck cache")
+	}
+}
+
+func TestLoginCheckGetUserTransientErrorSkipsPositiveCache(t *testing.T) {
+	origClientFactory := newSDKHTTPClient
+	defer func() {
+		newSDKHTTPClient = origClientFactory
+		ClearLoginCheckCache()
+	}()
+	ClearLoginCheckCache()
+
+	var statusHits, navHits atomic.Int32
+	newSDKHTTPClient = func(string) *http.Client {
+		return &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case strings.Contains(req.URL.Host, "my.115.com") && req.URL.Query().Get("ac") == "status":
+					statusHits.Add(1)
+					return jsonHTTPResponse(`{"state":true}`), nil
+				case strings.Contains(req.URL.Host, "my.115.com") && req.URL.Query().Get("ac") == "nav":
+					if navHits.Add(1) == 1 {
+						return statusHTTPResponse(http.StatusInternalServerError, `upstream error`), nil
+					}
+					return jsonHTTPResponse(`{"state":true,"data":{"user_id":77889903,"user_name":"RecoveredUser"}}`), nil
+				default:
+					return jsonHTTPResponse(`{"state":true,"data":{"android":{"version_code":"39.1.1"}}}`), nil
+				}
+			}),
+		}
+	}
+
+	cookie := "UID=77889903_A1_1710000000; CID=cid1; SEID=seid1; KID=kid1"
+	quotaKey := QuotaKeyForCookie(cookie, "getuser-500-test")
+	resetBudgetForTest(quotaKey)
+	defer resetBudgetForTest(quotaKey)
+
+	d := &Driver115{cookie: cookie, accountName: "getuser-500-test"}
+	if err := d.LoginCheck(); err != nil {
+		t.Fatalf("transient GetUser 500 should still allow LoginCheck when CookieCheck succeeded, got %v", err)
+	}
+	if _, ok := lookupLoginCheckCache(loginCheckCacheKey(cookie, "")); ok {
+		t.Fatalf("transient GetUser failure must skip writing positive cache")
+	}
+
+	// Next call probes live, recovers user_name, and populates cache.
+	if err := d.LoginCheck(); err != nil {
+		t.Fatalf("second LoginCheck failed: %v", err)
+	}
+	if d.GetUserName() != "RecoveredUser" {
+		t.Fatalf("expected user_name RecoveredUser after live retry, got %q", d.GetUserName())
+	}
+	if statusHits.Load() != 2 || navHits.Load() != 2 {
+		t.Fatalf("expected status=2 nav=2, got status=%d nav=%d", statusHits.Load(), navHits.Load())
+	}
+}
+
+func TestLoginCheckCacheHitRebuildsClientWhenCookieOrProxyChanges(t *testing.T) {
+	origClientFactory := newSDKHTTPClient
+	defer func() {
+		newSDKHTTPClient = origClientFactory
+		ClearLoginCheckCache()
+	}()
+	ClearLoginCheckCache()
+
+	var statusHits, navHits atomic.Int32
+	var seenProxies []string
+	newSDKHTTPClient = func(proxy string) *http.Client {
+		seenProxies = append(seenProxies, proxy)
+		return &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case strings.Contains(req.URL.Host, "my.115.com") && req.URL.Query().Get("ac") == "status":
+					statusHits.Add(1)
+					return jsonHTTPResponse(`{"state":true}`), nil
+				case strings.Contains(req.URL.Host, "my.115.com") && req.URL.Query().Get("ac") == "nav":
+					n := navHits.Add(1)
+					if n == 1 {
+						return jsonHTTPResponse(`{"state":true,"data":{"user_id":77889911,"user_name":"UserA"}}`), nil
+					}
+					return jsonHTTPResponse(`{"state":true,"data":{"user_id":77889922,"user_name":"UserB"}}`), nil
+				default:
+					return jsonHTTPResponse(`{"state":true,"data":{"android":{"version_code":"39.1.1"}}}`), nil
+				}
+			}),
+		}
+	}
+
+	cookieA := "UID=77889911_A1_1710000000; CID=cidA; SEID=seidA; KID=kidA"
+	cookieB := "UID=77889922_A1_1710000000; CID=cidB; SEID=seidB; KID=kidB"
+	resetBudgetForTest(QuotaKeyForCookie(cookieA, "reuse-a"))
+	resetBudgetForTest(QuotaKeyForCookie(cookieB, "reuse-b"))
+	defer resetBudgetForTest(QuotaKeyForCookie(cookieA, "reuse-a"))
+	defer resetBudgetForTest(QuotaKeyForCookie(cookieB, "reuse-b"))
+
+	// Warm cache for cookieA on d, and cookieB (without proxy and with proxy) on helper drivers.
+	d := &Driver115{cookie: cookieA, accountName: "reuse-a"}
+	if err := d.LoginCheck(); err != nil {
+		t.Fatalf("cookieA LoginCheck failed: %v", err)
+	}
+	cliA := d.client
+
+	dWarmB := &Driver115{cookie: cookieB, accountName: "reuse-b"}
+	if err := dWarmB.LoginCheck(); err != nil {
+		t.Fatalf("cookieB LoginCheck failed: %v", err)
+	}
+	dWarmBProxy := &Driver115{cookie: cookieB, accountName: "reuse-b", proxy: "http://127.0.0.1:8888"}
+	if err := dWarmBProxy.LoginCheck(); err != nil {
+		t.Fatalf("cookieB proxy LoginCheck failed: %v", err)
+	}
+	hitsBeforeReuse := statusHits.Load()
+
+	// Reuse d with cookieB via FromJSON: cache hit must rebuild d.client and update user metadata.
+	rawB, _ := json.Marshal(map[string]string{"cookie": cookieB})
+	if err := d.FromJSON(rawB); err != nil {
+		t.Fatalf("FromJSON failed: %v", err)
+	}
+	if err := d.LoginCheck(); err != nil {
+		t.Fatalf("reused driver cookieB LoginCheck failed: %v", err)
+	}
+	if statusHits.Load() != hitsBeforeReuse {
+		t.Fatalf("expected cache hit on reused driver, statusHits grew from %d to %d", hitsBeforeReuse, statusHits.Load())
+	}
+	if d.client == nil || d.client == cliA {
+		t.Fatalf("expected d.client to be rebuilt when cookie changed on reused Driver115")
+	}
+	if d.GetUserID() != "77889922" || d.GetUserName() != "UserB" {
+		t.Fatalf("expected updated metadata for UserB, got uid=%q name=%q", d.GetUserID(), d.GetUserName())
+	}
+	cliB := d.client
+
+	// Now change proxy via SetProxy on the same Driver115: cache hit for (cookieB, proxy) must rebuild d.client too.
+	d.SetProxy("http://127.0.0.1:8888")
+	if err := d.LoginCheck(); err != nil {
+		t.Fatalf("reused driver proxy LoginCheck failed: %v", err)
+	}
+	if statusHits.Load() != hitsBeforeReuse {
+		t.Fatalf("expected cache hit on proxy change, statusHits grew from %d to %d", hitsBeforeReuse, statusHits.Load())
+	}
+	if d.client == nil || d.client == cliB {
+		t.Fatalf("expected d.client to be rebuilt when proxy changed on reused Driver115")
+	}
+	if len(seenProxies) == 0 || seenProxies[len(seenProxies)-1] != "http://127.0.0.1:8888" {
+		t.Fatalf("expected rebuilt client to use new proxy, seenProxies=%v", seenProxies)
 	}
 }

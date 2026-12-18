@@ -267,3 +267,52 @@ func TestDisableRuntimeCookieProtectsSoleMainOnRiskBlock(t *testing.T) {
 		t.Fatalf("expected legacy-main-0-admin#1 disabled, got %v", disabled)
 	}
 }
+
+func TestSyncStreamPoolKeepsAccountsDuringRateLimitCooldown(t *testing.T) {
+	plug := NewPlugin115(t.TempDir(), nil)
+	defer plug.Close()
+
+	mainCookie := "UID=99887766_A1_1700000001;CID=c1;SEID=s1;KID=k1"
+	guestCookie := "UID=99887766_I1_1700000002;CID=c2;SEID=s2;KID=k2"
+	quotaKey := p115.QuotaKeyForCookie(mainCookie, "cooldown-main")
+	if dur := p115.RecordAccountRateLimited(quotaKey); dur <= 0 {
+		t.Fatalf("expected positive cooldown duration, got %v", dur)
+	}
+
+	// Do NOT set skip_login_check: mirrors production redir302_config.go SyncStreamPool calls.
+	cfg := vfsplugin.StreamPoolConfig{
+		Instances: []vfsplugin.InstanceConfig{
+			{
+				ID:      "inst-main-cd",
+				Name:    "cooldown-main",
+				Type:    "115",
+				Enabled: true,
+				Token:   mainCookie,
+			},
+			{
+				ID:      "inst-guest-cd",
+				Name:    "cooldown-guest",
+				Type:    "115",
+				Enabled: true,
+				Token:   guestCookie,
+				Extra:   map[string]any{"role": "guest"},
+			},
+		},
+	}
+
+	if err := plug.SyncStreamPool(context.Background(), cfg); err != nil {
+		t.Fatalf("SyncStreamPool failed during cooldown: %v", err)
+	}
+
+	plug.poolMu.RLock()
+	defer plug.poolMu.RUnlock()
+	if len(plug.driverEntries) != 1 {
+		t.Fatalf("expected main account retained in pool during cooldown, got %d entries", len(plug.driverEntries))
+	}
+	if plug.driverEntries[0].driver == nil || plug.driverEntries[0].driver.GetUserID() != "99887766" {
+		t.Fatalf("expected main driver initialized via InitClients during cooldown, got uid=%q", plug.driverEntries[0].driver.GetUserID())
+	}
+	if len(plug.guestEntries) != 1 {
+		t.Fatalf("expected guest account retained in pool during cooldown, got %d entries", len(plug.guestEntries))
+	}
+}

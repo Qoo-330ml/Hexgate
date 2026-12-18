@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
@@ -389,10 +390,15 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 			d.InitClients(cookie)
 		} else {
 			if err := d.LoginCheck(); err != nil {
-				if is115SecurityBlockFailure(err) {
-					disabledDetected = append(disabledDetected, firstNonEmptyString(instCfg.ID, name))
+				if errors.Is(err, p115.ErrRateLimitCooldown) {
+					log.Printf("[115-plugin] 账号 %s 处于限流冷却期，跳过 LoginCheck 并保留播放池", name)
+					d.InitClients(cookie)
+				} else {
+					if is115SecurityBlockFailure(err) {
+						disabledDetected = append(disabledDetected, firstNonEmptyString(instCfg.ID, name))
+					}
+					continue
 				}
-				continue
 			}
 		}
 

@@ -267,8 +267,9 @@ func (d *Driver115) invalidateDirCache() {
 }
 
 type Driver115 struct {
-	client      *sdkdriver.Pan115Client
-	cookie      string
+	client         *sdkdriver.Pan115Client
+	clientCacheKey string
+	cookie         string
 	userID      string
 	userName    string
 	appVer      string
@@ -517,12 +518,27 @@ func (d *Driver115) LoginCheckFresh() error {
 	return d.loginCheck(true)
 }
 
+func isLoginCheckAuthOrBlockErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, sdkdriver.ErrNotLogin) ||
+		errors.Is(err, sdkdriver.ErrBadCookie) ||
+		errors.Is(err, sdkdriver.ErrExpiredCookie) ||
+		errors.Is(err, sdkdriver.ErrDoesLoggedOut) ||
+		errors.Is(err, sdkdriver.ErrSessionExited) ||
+		errors.Is(err, sdkdriver.ErrCredentialInvalid) ||
+		errors.Is(err, sdkdriver.ErrRiskBlocked) ||
+		errors.Is(err, sdkdriver.ErrRateLimited)
+}
+
 func (d *Driver115) loginCheck(forceFresh bool) error {
 	d.mu.RLock()
 	cookie := d.cookie
 	proxy := d.proxy
 	accountName := d.accountName
 	existingCli := d.client
+	existingClientCacheKey := d.clientCacheKey
 	d.mu.RUnlock()
 
 	var cr sdkdriver.Credential
@@ -541,14 +557,15 @@ func (d *Driver115) loginCheck(forceFresh bool) error {
 	cacheKey := loginCheckCacheKey(cookie, proxy)
 	if !forceFresh {
 		if cached, ok := lookupLoginCheckCache(cacheKey); ok {
-			if existingCli == nil {
+			clientSwitched := existingClientCacheKey != cacheKey
+			if existingCli == nil || clientSwitched {
 				d.InitClients(cookie)
 			}
 			d.mu.Lock()
 			if cached.userID != "" {
 				d.userID = cached.userID
 			}
-			if cached.userName != "" {
+			if clientSwitched || cached.userName != "" {
 				d.userName = cached.userName
 			}
 			if cached.appVer != "" {
@@ -583,9 +600,23 @@ func (d *Driver115) loginCheck(forceFresh bool) error {
 	}
 
 	userName := ""
+	getUserFailed := false
 	budget.recordUsage(1)
 	if userInfo, err := cli.GetUser(); err == nil {
 		userName = userInfo.UserName
+	} else {
+		getUserFailed = true
+		if isLoginCheckAuthOrBlockErr(err) {
+			deleteLoginCheckCache(cacheKey)
+			closeSDKClientIdle(cli)
+			return fmt.Errorf("cookie user check failed: %w", err)
+		}
+		if cooldownErr := budget.checkCooldown(); cooldownErr != nil {
+			deleteLoginCheckCache(cacheKey)
+			closeSDKClientIdle(cli)
+			return fmt.Errorf("cookie user check triggered rate-limit cooldown: %w", cooldownErr)
+		}
+		log.Warnf("115 GetUser 获取用户信息失败（CookieCheck 已通过，跳过正缓存）：%v", err)
 	}
 
 	appVer := fetchLatestAppVerForClient(cli)
@@ -598,6 +629,7 @@ func (d *Driver115) loginCheck(forceFresh bool) error {
 	d.mu.Lock()
 	oldCli := d.client
 	d.client = cli
+	d.clientCacheKey = cacheKey
 	d.userID = normalizedUID
 	if userName != "" {
 		d.userName = userName
@@ -613,13 +645,17 @@ func (d *Driver115) loginCheck(forceFresh bool) error {
 		closeSDKClientIdle(oldCli)
 	}
 
-	storeLoginCheckCache(cacheKey, cachedLoginCheckEntry{
-		quotaKey:   quotaKey,
-		userID:     normalizedUID,
-		userName:   finalUserName,
-		appVer:     appVer,
-		verifiedAt: loginCheckNow(),
-	})
+	if !getUserFailed && budget.checkCooldown() == nil {
+		storeLoginCheckCache(cacheKey, cachedLoginCheckEntry{
+			quotaKey:   quotaKey,
+			userID:     normalizedUID,
+			userName:   finalUserName,
+			appVer:     appVer,
+			verifiedAt: loginCheckNow(),
+		})
+	} else {
+		deleteLoginCheckCache(cacheKey)
+	}
 
 	log.Infof("115 Cookie 登录状态校验通过：用户「%s」（客户端 %s）", finalUserName, appVer)
 	return nil
@@ -3146,6 +3182,7 @@ func (d *Driver115) InitClients(cookie string) {
 	d.mu.Lock()
 	oldCli := d.client
 	d.client = cli
+	d.clientCacheKey = loginCheckCacheKey(cookie, proxy)
 	d.userID = normalizedUID
 	d.appVer = appVer
 	qps := d.qps
