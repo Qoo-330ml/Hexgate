@@ -1079,3 +1079,206 @@ func TestGatewayAdminListNodesUploadStats(t *testing.T) {
 		t.Fatalf("expected adminConsoleHTML to include 已上传资源 and renderUploadedStats")
 	}
 }
+
+func TestGatewayAdminNodeDetailAssistsAndRequests(t *testing.T) {
+	gw, err := NewServer(Options{
+		DBPath:             ":memory:",
+		AdminToken:         "admin-detail",
+		PerHolderTimeout:   2 * time.Second,
+		TotalChallengeTime: 5 * time.Second,
+		ChallengeCooldown:  10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	defer gw.Close()
+	ts := httptest.NewServer(gw.Handler())
+	defer ts.Close()
+
+	adminHdr := map[string]string{"X-Admin-Token": "admin-detail"}
+	_, invData := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/invites", map[string]any{"max_uses": 5}, adminHdr)
+	var inv GatewayInviteCode
+	_ = json.Unmarshal(invData, &inv)
+
+	register := func(name string) hexpoolproto.RegisterNodeResponse {
+		r, d := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/register", hexpoolproto.RegisterNodeRequest{
+			InviteCode: inv.Code,
+			NodeName:   name,
+		}, nil)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("register %s failed: %d %s", name, r.StatusCode, string(d))
+		}
+		var out hexpoolproto.RegisterNodeResponse
+		_ = json.Unmarshal(d, &out)
+		return out
+	}
+
+	nodeA := register("Node-A")
+	nodeB := register("Node-B")
+	nodeOffline := register("Node-Offline")
+
+	shaOK := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	shaFail := "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+
+	// Node-A uploads shaOK; Node-Offline uploads shaFail (stays offline so requests fail).
+	doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+		Items: []hexpoolproto.ResourceMetadata{{
+			SHA1:      shaOK,
+			FileSize:  2048000,
+			FileName:  "Dune.2021.2160p.mkv",
+			MediaType: "movie",
+			TMDBID:    438631,
+			TMDBTitle: "沙丘",
+			TMDBYear:  2021,
+		}},
+	}, map[string]string{"Authorization": "Bearer " + nodeA.NodeToken})
+	doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+		Items: []hexpoolproto.ResourceMetadata{{
+			SHA1:      shaFail,
+			FileSize:  1024000,
+			FileName:  "Interstellar.2014.mkv",
+			MediaType: "movie",
+			TMDBID:    157336,
+			TMDBTitle: "星际穿越",
+			TMDBYear:  2014,
+		}},
+	}, map[string]string{"Authorization": "Bearer " + nodeOffline.NodeToken})
+
+	wsA := dialWS(t, ts.URL, nodeA.NodeToken)
+	defer wsA.Close()
+	go func() {
+		for {
+			var msg hexpoolproto.WSMessage
+			if err := websocket.JSON.Receive(wsA, &msg); err != nil {
+				return
+			}
+			if msg.Type == hexpoolproto.WSTypeChallengeReq {
+				_ = websocket.JSON.Send(wsA, hexpoolproto.WSMessage{
+					Type:      hexpoolproto.WSTypeChallengeResp,
+					RequestID: msg.RequestID,
+					OK:        true,
+					SignVal:   "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+				})
+			}
+		}
+	}()
+	time.Sleep(60 * time.Millisecond)
+
+	// Node-B requests shaOK (assisted by Node-A -> ok) and shaFail (offline -> failed).
+	resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+		RequestID: "req_detail_ok",
+		SHA1:      shaOK,
+		SignCheck: "0-65535",
+	}, map[string]string{"Authorization": "Bearer " + nodeB.NodeToken})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("challenge ok failed: %d %s", resp.StatusCode, string(data))
+	}
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+		RequestID: "req_detail_fail",
+		SHA1:      shaFail,
+		SignCheck: "0-65535",
+	}, map[string]string{"Authorization": "Bearer " + nodeB.NodeToken})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("challenge fail status: %d %s", resp.StatusCode, string(data))
+	}
+
+	// Delete shaFail from Node-Offline so it gets pruned as orphan; audit snapshot must still preserve filename/title.
+	doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-delete", hexpoolproto.BatchDeleteRequest{
+		SHA1s: []string{shaFail},
+	}, map[string]string{"Authorization": "Bearer " + nodeOffline.NodeToken})
+
+	type auditItem struct {
+		RequestID         string `json:"request_id"`
+		RequesterNodeID   string `json:"requester_node_id"`
+		RequesterNodeName string `json:"requester_node_name"`
+		HolderNodeID      string `json:"holder_node_id"`
+		HolderNodeName    string `json:"holder_node_name"`
+		SHA1              string `json:"sha1"`
+		FileName          string `json:"file_name"`
+		TMDBTitle         string `json:"tmdb_title"`
+		FileSize          int64  `json:"file_size"`
+		Status            string `json:"status"`
+		ErrorCode         string `json:"error_code"`
+	}
+	type detailResp struct {
+		Node struct {
+			NodeID              string `json:"node_id"`
+			UploadedCount       int64  `json:"uploaded_count"`
+			UploadedBytes       int64  `json:"uploaded_bytes"`
+			AssistSuccessCount  int64  `json:"assist_success_count"`
+			RequestSuccessCount int64  `json:"request_success_count"`
+			RequestFailCount    int64  `json:"request_fail_count"`
+		} `json:"node"`
+		AssistedTotal  int64       `json:"assisted_total"`
+		Assisted       []auditItem `json:"assisted"`
+		RequestedTotal int64       `json:"requested_total"`
+		Requested      []auditItem `json:"requested"`
+		UploadedTotal  int64       `json:"uploaded_total"`
+		Resources      []struct {
+			SHA1      string `json:"sha1"`
+			FileName  string `json:"file_name"`
+			TMDBTitle string `json:"tmdb_title"`
+			FileSize  int64  `json:"file_size"`
+		} `json:"resources"`
+	}
+
+	// 1. Check Node-A detail (assisted Node-B on Dune, uploaded Dune).
+	rA, dA := doJSONReq(t, http.MethodGet, ts.URL+"/hexpool/admin/api/nodes/"+nodeA.NodeID+"/detail", nil, adminHdr)
+	if rA.StatusCode != http.StatusOK {
+		t.Fatalf("nodeA detail failed: %d %s", rA.StatusCode, string(dA))
+	}
+	var detA detailResp
+	if err := json.Unmarshal(dA, &detA); err != nil {
+		t.Fatalf("unmarshal nodeA detail: %v", err)
+	}
+	if detA.AssistedTotal != 1 || len(detA.Assisted) != 1 {
+		t.Fatalf("expected 1 assisted audit for nodeA, got %+v", detA)
+	}
+	if detA.Assisted[0].RequesterNodeID != nodeB.NodeID || detA.Assisted[0].RequesterNodeName != "Node-B" ||
+		detA.Assisted[0].FileName != "Dune.2021.2160p.mkv" || detA.Assisted[0].TMDBTitle != "沙丘" || detA.Assisted[0].FileSize != 2048000 {
+		t.Fatalf("unexpected nodeA assisted item: %+v", detA.Assisted[0])
+	}
+	if detA.RequestedTotal != 0 || detA.UploadedTotal != 1 || len(detA.Resources) != 1 || detA.Resources[0].FileName != "Dune.2021.2160p.mkv" {
+		t.Fatalf("unexpected nodeA requested/resources: %+v", detA)
+	}
+
+	// 2. Check Node-B detail (requested Dune ok via Node-A, requested Interstellar failed even after orphan prune).
+	rB, dB := doJSONReq(t, http.MethodGet, ts.URL+"/hexpool/admin/api/nodes/"+nodeB.NodeID+"/detail", nil, adminHdr)
+	if rB.StatusCode != http.StatusOK {
+		t.Fatalf("nodeB detail failed: %d %s", rB.StatusCode, string(dB))
+	}
+	var detB detailResp
+	if err := json.Unmarshal(dB, &detB); err != nil {
+		t.Fatalf("unmarshal nodeB detail: %v", err)
+	}
+	if detB.Node.RequestSuccessCount != 1 || detB.Node.RequestFailCount != 1 {
+		t.Fatalf("expected nodeB request counts 1/1, got %+v", detB.Node)
+	}
+	if detB.AssistedTotal != 0 || detB.RequestedTotal != 2 || len(detB.Requested) != 2 {
+		t.Fatalf("expected nodeB assisted=0 requested=2, got %+v", detB)
+	}
+	byReqID := map[string]auditItem{}
+	for _, it := range detB.Requested {
+		byReqID[it.RequestID] = it
+	}
+	if okItem := byReqID["req_detail_ok"]; okItem.Status != "ok" || okItem.HolderNodeID != nodeA.NodeID || okItem.HolderNodeName != "Node-A" || okItem.TMDBTitle != "沙丘" {
+		t.Fatalf("unexpected ok requested item: %+v", okItem)
+	}
+	if failItem := byReqID["req_detail_fail"]; failItem.Status != "failed" || failItem.ErrorCode != hexpoolproto.ErrCodeNoOnlineHolder ||
+		failItem.FileName != "Interstellar.2014.mkv" || failItem.TMDBTitle != "星际穿越" {
+		t.Fatalf("unexpected failed requested item: %+v", failItem)
+	}
+
+	// 3. Unknown node returns 404.
+	r404, _ := doJSONReq(t, http.MethodGet, ts.URL+"/hexpool/admin/api/nodes/node_does_not_exist/detail", nil, adminHdr)
+	if r404.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown node detail, got %d", r404.StatusCode)
+	}
+
+	// 4. Console HTML includes node detail modal and assist/request tabs.
+	for _, needle := range []string{"openNodeDetail", "协助了什么", "请求了什么", "已上传资源"} {
+		if !strings.Contains(adminConsoleHTML, needle) {
+			t.Fatalf("expected adminConsoleHTML to include %q", needle)
+		}
+	}
+}

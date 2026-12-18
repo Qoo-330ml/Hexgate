@@ -138,9 +138,21 @@ const adminConsoleHTML = `<!DOCTYPE html>
   .sub { color: var(--muted); font-size: 12px; }
   .online-text { color: #4ade80; font-weight: 500; }
   .panel-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
-  .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: none; align-items: center; justify-content: center; padding: 16px; }
+  .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: none; align-items: center; justify-content: center; padding: 16px; z-index: 100; }
   .modal-bg.show { display: flex; }
   .modal { width: 100%; max-width: 380px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
+  .modal.modal-lg { max-width: 920px; max-height: 86vh; display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+  .modal-hd { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 20px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  .modal-hd-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .modal-hd h2 { margin: 0; font-size: 16px; }
+  .modal-body { padding: 16px 20px 20px; overflow-y: auto; flex: 1; }
+  .detail-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .detail-stat { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .detail-stat .k { color: var(--muted); font-size: 11px; }
+  .detail-stat .v { font-size: 16px; font-weight: 600; margin-top: 4px; }
+  .link-btn { background: none; border: none; padding: 0; color: var(--text); font: inherit; text-align: left; cursor: pointer; display: inline-flex; align-items: center; }
+  .link-btn:hover { color: var(--accent); text-decoration: underline; }
+  .table-wrap { overflow-x: auto; }
   .modal h2 { margin: 0 0 12px; font-size: 16px; }
   .modal input { width: 100%; margin-bottom: 10px; }
   .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
@@ -184,9 +196,27 @@ const adminConsoleHTML = `<!DOCTYPE html>
     </div>
   </form>
 </div>
+<div class="modal-bg" id="nodeDetailModal" onclick="if(event.target===this)closeNodeDetail()">
+  <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="ndTitle">
+    <div class="modal-hd">
+      <div class="modal-hd-title">
+        <span id="ndDot" class="dot"></span>
+        <h2 id="ndTitle">节点详情</h2>
+        <span id="ndStatus" class="pill"></span>
+        <span id="ndId" class="sub mono"></span>
+      </div>
+      <div class="row-actions">
+        <button id="ndRefreshBtn" onclick="reloadNodeDetail()">刷新</button>
+        <button onclick="closeNodeDetail()">关闭</button>
+      </div>
+    </div>
+    <div class="modal-body" id="ndBody">正在加载节点详情...</div>
+  </div>
+</div>
 <script>
 let currentTab = 'nodes';
 let cache = { overview: null, nodes: [], invites: [], resources: [], audits: [] };
+let detailState = { nodeId: '', tab: 'assisted', data: null, loading: false, error: '' };
 
 function showMsg(text, ok) {
   const el = document.getElementById('msg');
@@ -352,6 +382,158 @@ function renderUploadedStats(n) {
   }
   return '<strong' + titleAttr + '>' + cnt.toLocaleString('zh-CN') + ' 个</strong><div class="sub mono"' + titleAttr + '>' + esc(meta.join(' · ')) + '</div>';
 }
+function fmtTmdbEpisode(r) {
+  if (!r || !r.tmdb_id) return '';
+  return 'TMDB ' + r.tmdb_id + (r.season ? (' S' + String(r.season).padStart(2,'0') + 'E' + String(r.episode).padStart(2,'0')) : '');
+}
+function renderAuditResource(a) {
+  const title = a.tmdb_title || a.file_name || '';
+  const ep = fmtTmdbEpisode(a);
+  const meta = [];
+  if (ep) meta.push(ep);
+  if (a.file_size) meta.push(fmtBytes(a.file_size));
+  if (a.sha1) meta.push(String(a.sha1).slice(0, 12) + '…');
+  if (!title) {
+    return '<span class="mono">' + esc(a.sha1 || '-') + '</span>';
+  }
+  const subName = (a.tmdb_title && a.file_name && a.tmdb_title !== a.file_name) ? ('<div class="sub mono">' + esc(a.file_name) + '</div>') : '';
+  return '<strong>' + esc(title) + '</strong>' + subName + '<div class="sub mono">' + esc(meta.join(' · ')) + '</div>';
+}
+function renderPeerNode(nodeId, nodeName) {
+  if (!nodeId) return '<span class="sub">-</span>';
+  const label = nodeName || nodeId;
+  return '<button type="button" class="link-btn" onclick="openNodeDetail(\'' + esc(nodeId) + '\')"><strong>' + esc(label) + '</strong></button>' +
+    (nodeName ? '<div class="sub mono">' + esc(nodeId) + '</div>' : '');
+}
+function renderAuditRows(items, peerRole) {
+  if (!items || !items.length) {
+    return '<tr><td colspan="5" class="sub">暂无记录</td></tr>';
+  }
+  return items.map(a => {
+    const peerCell = peerRole === 'requester'
+      ? renderPeerNode(a.requester_node_id, a.requester_node_name)
+      : renderPeerNode(a.holder_node_id, a.holder_node_name);
+    const exact = fmtDateTime(a.created_at);
+    return '<tr>' +
+      '<td title="' + esc(exact) + '"><div>' + esc(fmtRelativeTime(a.created_at)) + '</div><div class="sub mono">' + esc(exact) + '</div></td>' +
+      '<td>' + peerCell + '</td>' +
+      '<td>' + renderAuditResource(a) + '</td>' +
+      '<td><span class="pill ' + esc(a.status) + '">' + esc(a.status) + (a.error_code ? (' · ' + esc(a.error_code)) : '') + '</span></td>' +
+      '<td class="mono">' + (a.latency_ms || 0) + ' ms</td>' +
+    '</tr>';
+  }).join('');
+}
+function renderNodeDetailModal() {
+  const modal = document.getElementById('nodeDetailModal');
+  const body = document.getElementById('ndBody');
+  const titleEl = document.getElementById('ndTitle');
+  const statusEl = document.getElementById('ndStatus');
+  const dotEl = document.getElementById('ndDot');
+  const idEl = document.getElementById('ndId');
+  if (!detailState.nodeId) {
+    modal.className = 'modal-bg';
+    return;
+  }
+  modal.className = 'modal-bg show';
+  const fallbackNode = cache.nodes.find(x => x.node_id === detailState.nodeId);
+  const n = (detailState.data && detailState.data.node) || fallbackNode;
+  titleEl.textContent = n ? n.node_name : detailState.nodeId;
+  idEl.textContent = detailState.nodeId;
+  dotEl.className = 'dot ' + (n && n.online ? 'on' : '');
+  statusEl.className = 'pill ' + (n ? esc(n.status) : '');
+  statusEl.textContent = n ? n.status : '';
+  if (detailState.loading && !detailState.data) {
+    body.innerHTML = '<div class="sub">正在加载节点明细...</div>';
+    return;
+  }
+  if (detailState.error) {
+    body.innerHTML = '<div class="msg show err">' + esc(detailState.error) + '</div>';
+    return;
+  }
+  const d = detailState.data;
+  if (!d || !d.node) {
+    body.innerHTML = '<div class="sub">暂无节点详情</div>';
+    return;
+  }
+  const node = d.node;
+  const assisted = d.assisted || [];
+  const requested = d.requested || [];
+  const resources = d.resources || [];
+  const assistedTotal = d.assisted_total ?? assisted.length;
+  const requestedTotal = d.requested_total ?? requested.length;
+  const uploadedTotal = d.uploaded_total ?? node.uploaded_count ?? resources.length;
+
+  let tabContent = '';
+  if (detailState.tab === 'assisted') {
+    const hint = assistedTotal > assisted.length ? '<div class="sub" style="margin-bottom:8px">显示最近 ' + assisted.length + ' 条，共 ' + assistedTotal + ' 条协助记录</div>' : '';
+    tabContent = hint + '<div class="table-wrap"><table><thead><tr><th>时间</th><th>请求方节点</th><th>协助资源</th><th>结果</th><th>耗时</th></tr></thead><tbody>' + renderAuditRows(assisted, 'requester') + '</tbody></table></div>';
+  } else if (detailState.tab === 'requested') {
+    const hint = requestedTotal > requested.length ? '<div class="sub" style="margin-bottom:8px">显示最近 ' + requested.length + ' 条，共 ' + requestedTotal + ' 条请求记录</div>' : '';
+    tabContent = hint + '<div class="table-wrap"><table><thead><tr><th>时间</th><th>协助节点</th><th>请求资源</th><th>结果</th><th>耗时</th></tr></thead><tbody>' + renderAuditRows(requested, 'holder') + '</tbody></table></div>';
+  } else {
+    const hint = uploadedTotal > resources.length ? '<div class="sub" style="margin-bottom:8px">显示最近上传 ' + resources.length + ' 条，共 ' + uploadedTotal + ' 条资源</div>' : '';
+    const rRows = resources.map(r => '<tr>' +
+      '<td><strong>' + esc(r.tmdb_title || r.file_name || r.sha1) + '</strong>' + (r.file_name && r.tmdb_title && r.file_name !== r.tmdb_title ? '<div class="sub mono">' + esc(r.file_name) + '</div>' : '') + '</td>' +
+      '<td>' + esc(fmtTmdbEpisode(r) || '-') + '</td>' +
+      '<td>' + fmtBytes(r.file_size) + '</td>' +
+      '<td title="' + esc(fmtDateTime(r.uploaded_at)) + '">' + esc(fmtRelativeTime(r.uploaded_at)) + '</td>' +
+      '<td class="mono">' + esc(r.sha1).slice(0, 12) + '…</td>' +
+    '</tr>').join('');
+    tabContent = hint + '<div class="table-wrap"><table><thead><tr><th>资源名</th><th>TMDB / 集数</th><th>大小</th><th>上传时间</th><th>SHA1</th></tr></thead><tbody>' + (rRows || '<tr><td colspan="5" class="sub">该节点暂未上传资源</td></tr>') + '</tbody></table></div>';
+  }
+
+  body.innerHTML =
+    '<div class="detail-stats">' +
+      '<div class="detail-stat"><div class="k">已上传资源</div><div class="v">' + Number(node.uploaded_count || 0).toLocaleString('zh-CN') + ' 个</div><div class="sub mono">' + fmtBytes(node.uploaded_bytes || 0) + '</div></div>' +
+      '<div class="detail-stat"><div class="k">协助算签（成功 / 失败）</div><div class="v">' + (node.assist_success_count || 0) + ' / ' + (node.assist_fail_count || 0) + '</div><div class="sub">审计记录 ' + assistedTotal + ' 条</div></div>' +
+      '<div class="detail-stat"><div class="k">发起请求（成功 / 失败）</div><div class="v">' + (node.request_success_count || 0) + ' / ' + (node.request_fail_count || 0) + '</div><div class="sub">审计记录 ' + requestedTotal + ' 条</div></div>' +
+      '<div class="detail-stat"><div class="k">最近在线</div><div class="v" style="font-size:14px">' + renderLastSeen(node) + '</div></div>' +
+    '</div>' +
+    '<div class="tabs">' +
+      '<div class="tab ' + (detailState.tab === 'assisted' ? 'active' : '') + '" onclick="switchNodeDetailTab(\'assisted\')">协助了什么 (' + assistedTotal + ')</div>' +
+      '<div class="tab ' + (detailState.tab === 'requested' ? 'active' : '') + '" onclick="switchNodeDetailTab(\'requested\')">请求了什么 (' + requestedTotal + ')</div>' +
+      '<div class="tab ' + (detailState.tab === 'resources' ? 'active' : '') + '" onclick="switchNodeDetailTab(\'resources\')">已上传资源 (' + uploadedTotal + ')</div>' +
+    '</div>' +
+    tabContent;
+}
+function switchNodeDetailTab(tab) {
+  detailState.tab = tab;
+  renderNodeDetailModal();
+}
+async function openNodeDetail(nodeId, defaultTab) {
+  detailState = { nodeId, tab: defaultTab || detailState.tab || 'assisted', data: null, loading: true, error: '' };
+  renderNodeDetailModal();
+  await reloadNodeDetail();
+}
+async function reloadNodeDetail() {
+  if (!detailState.nodeId) return;
+  const targetId = detailState.nodeId;
+  detailState.loading = true;
+  detailState.error = '';
+  const btn = document.getElementById('ndRefreshBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const data = await api('/hexpool/admin/api/nodes/' + encodeURIComponent(targetId) + '/detail?limit=50');
+    if (detailState.nodeId !== targetId) return;
+    detailState.data = data;
+    detailState.loading = false;
+    renderNodeDetailModal();
+  } catch (e) {
+    if (detailState.nodeId !== targetId) return;
+    detailState.loading = false;
+    detailState.error = '加载节点详情失败: ' + e.message;
+    renderNodeDetailModal();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+function closeNodeDetail() {
+  detailState = { nodeId: '', tab: 'assisted', data: null, loading: false, error: '' };
+  renderNodeDetailModal();
+}
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && detailState.nodeId) closeNodeDetail();
+});
 function render() {
   const panel = document.getElementById('panel');
   if (currentTab === 'nodes') {
@@ -359,22 +541,23 @@ function render() {
     const intervalText = fmtInterval(ov.node_check_interval_sec);
     const lastCheckText = ov.last_node_check_at ? (fmtRelativeTime(ov.last_node_check_at) + '（' + fmtDateTime(ov.last_node_check_at) + '）') : '等待首次定时检测';
     const rows = cache.nodes.map(n => '<tr>' +
-      '<td><span class="dot ' + (n.online ? 'on' : '') + '"></span><strong>' + esc(n.node_name) + '</strong><div class="sub mono">' + esc(n.node_id) + '</div></td>' +
+      '<td><button type="button" class="link-btn" onclick="openNodeDetail(\'' + esc(n.node_id) + '\',\'assisted\')"><span class="dot ' + (n.online ? 'on' : '') + '"></span><strong>' + esc(n.node_name) + '</strong></button><div class="sub mono">' + esc(n.node_id) + '</div></td>' +
       '<td><span class="pill ' + esc(n.status) + '">' + esc(n.status) + '</span></td>' +
       '<td>' + renderLastSeen(n) + '</td>' +
       '<td>' + renderUploadedStats(n) + '</td>' +
       '<td>' + esc(n.note || '-') + '</td>' +
-      '<td>' + (n.assist_success_count || 0) + ' / ' + (n.assist_fail_count || 0) + '</td>' +
+      '<td><div>协助 ' + (n.assist_success_count || 0) + ' / ' + (n.assist_fail_count || 0) + '</div><div class="sub">请求 ' + (n.request_success_count || 0) + ' / ' + (n.request_fail_count || 0) + '</div></td>' +
       '<td class="row-actions">' +
+        '<button onclick="openNodeDetail(\'' + esc(n.node_id) + '\',\'assisted\')">详情</button>' +
         (n.status === 'pending' ? '<button class="good" onclick="nodeAction(\'' + esc(n.node_id) + '\',\'approve\')">批准接入</button><button class="danger" onclick="nodeAction(\'' + esc(n.node_id) + '\',\'reject\')">拒绝</button>' : '') +
         (n.status === 'approved' ? '<button class="danger" onclick="nodeAction(\'' + esc(n.node_id) + '\',\'revoke\')">吊销</button>' : '') +
         ((n.status === 'revoked' || n.status === 'rejected') ? '<button class="primary" onclick="nodeAction(\'' + esc(n.node_id) + '\',\'enable\')">重新启用</button>' : '') +
       '</td></tr>').join('');
     panel.innerHTML = '<div class="panel-bar">' +
-      '<div class="sub">自动在线检测：<strong>' + esc(intervalText) + '</strong> · 上次检测：' + esc(lastCheckText) + '</div>' +
+      '<div class="sub">自动在线检测：<strong>' + esc(intervalText) + '</strong> · 上次检测：' + esc(lastCheckText) + ' · 点击节点名称可查看协助/请求明细</div>' +
       '<button id="checkNodesBtn" onclick="checkNodesNow()">立即检测在线</button>' +
       '</div>' +
-      '<table><thead><tr><th>节点名称 / ID</th><th>状态</th><th>最近在线</th><th>已上传资源</th><th>申请备注</th><th>协助成功/失败</th><th>操作</th></tr></thead><tbody>' + (rows || '<tr><td colspan="7" class="sub">暂无节点</td></tr>') + '</tbody></table>';
+      '<table><thead><tr><th>节点名称 / ID</th><th>状态</th><th>最近在线</th><th>已上传资源</th><th>申请备注</th><th>协助 / 请求</th><th>操作</th></tr></thead><tbody>' + (rows || '<tr><td colspan="7" class="sub">暂无节点</td></tr>') + '</tbody></table>';
   } else if (currentTab === 'invites') {
     const rows = cache.invites.map(inv => '<tr>' +
       '<td class="mono">' + esc(inv.code) + '</td>' +
@@ -397,12 +580,12 @@ function render() {
     panel.innerHTML = '<table><thead><tr><th>资源名</th><th>TMDB / 集数</th><th>大小</th><th>在线/总持有人</th><th>SHA1</th></tr></thead><tbody>' + (rows || '<tr><td colspan="5" class="sub">暂无共享资源</td></tr>') + '</tbody></table>';
   } else {
     const rows = cache.audits.map(a => '<tr>' +
-      '<td class="mono">' + esc(a.request_id) + '</td>' +
-      '<td class="mono">' + esc(a.requester_node_id) + ' → ' + esc(a.holder_node_id || '-') + '</td>' +
-      '<td class="mono">' + esc(a.sha1).slice(0,12) + '…</td>' +
+      '<td title="' + esc(fmtDateTime(a.created_at)) + '"><div>' + esc(fmtRelativeTime(a.created_at)) + '</div><div class="sub mono">' + esc(a.request_id) + '</div></td>' +
+      '<td>' + renderPeerNode(a.requester_node_id, a.requester_node_name) + '<div class="sub">↓ 请求协助</div>' + renderPeerNode(a.holder_node_id, a.holder_node_name) + '</td>' +
+      '<td>' + renderAuditResource(a) + '</td>' +
       '<td><span class="pill ' + esc(a.status) + '">' + esc(a.status) + (a.error_code ? (' · ' + esc(a.error_code)) : '') + '</span></td>' +
-      '<td>' + (a.latency_ms || 0) + ' ms</td></tr>').join('');
-    panel.innerHTML = '<table><thead><tr><th>Request ID</th><th>请求 → 协助节点</th><th>SHA1</th><th>结果</th><th>耗时</th></tr></thead><tbody>' + (rows || '<tr><td colspan="5" class="sub">暂无审计记录</td></tr>') + '</tbody></table>';
+      '<td class="mono">' + (a.latency_ms || 0) + ' ms</td></tr>').join('');
+    panel.innerHTML = '<table><thead><tr><th>时间 / Request ID</th><th>请求 → 协助节点</th><th>资源</th><th>结果</th><th>耗时</th></tr></thead><tbody>' + (rows || '<tr><td colspan="5" class="sub">暂无审计记录</td></tr>') + '</tbody></table>';
   }
 }
 refreshAll();

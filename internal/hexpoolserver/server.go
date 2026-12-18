@@ -237,6 +237,7 @@ func (s *Server) buildRouter() *gin.Engine {
 		admin.GET("/overview", s.handleAdminOverview)
 		admin.GET("/nodes", s.handleAdminListNodes)
 		admin.POST("/nodes/check", s.handleAdminCheckNodes)
+		admin.GET("/nodes/:node_id/detail", s.handleAdminNodeDetail)
 		admin.POST("/nodes/:node_id/approve", s.handleAdminApproveNode)
 		admin.POST("/nodes/:node_id/reject", s.handleAdminRejectNode)
 		admin.POST("/nodes/:node_id/revoke", s.handleAdminRevokeNode)
@@ -881,10 +882,13 @@ func (s *Server) handleChallenge(c *gin.Context) {
 		return
 	}
 
+	var auditRes GatewayResource
+	_ = s.db.Select("file_name, tmdb_title").Where("sha1 = ?", sha1Norm).First(&auditRes).Error
+
 	var holders []GatewayResourceHolder
 	_ = s.db.Where("sha1 = ? AND node_id <> ?", sha1Norm, requester.NodeID).Find(&holders).Error
 	if len(holders) == 0 {
-		s.recordAudit(reqID, requester.NodeID, "", sha1Norm, "failed", hexpoolproto.ErrCodeNoOnlineHolder, time.Since(startTime))
+		s.recordAudit(reqID, requester.NodeID, "", sha1Norm, auditRes.FileName, auditRes.TMDBTitle, "failed", hexpoolproto.ErrCodeNoOnlineHolder, time.Since(startTime))
 		c.JSON(http.StatusOK, hexpoolproto.ChallengeResponse{
 			RequestID: reqID,
 			OK:        false,
@@ -938,7 +942,7 @@ func (s *Server) handleChallenge(c *gin.Context) {
 		})
 	}
 	if len(candidates) == 0 {
-		s.recordAudit(reqID, requester.NodeID, "", sha1Norm, "failed", hexpoolproto.ErrCodeNoOnlineHolder, time.Since(startTime))
+		s.recordAudit(reqID, requester.NodeID, "", sha1Norm, auditRes.FileName, auditRes.TMDBTitle, "failed", hexpoolproto.ErrCodeNoOnlineHolder, time.Since(startTime))
 		c.JSON(http.StatusOK, hexpoolproto.ChallengeResponse{
 			RequestID: reqID,
 			OK:        false,
@@ -1044,7 +1048,7 @@ func (s *Server) handleChallenge(c *gin.Context) {
 					"assist_success_count": gorm.Expr("assist_success_count + 1"),
 					"last_assist_at":       &now,
 				}).Error
-				s.recordAudit(reqID, requester.NodeID, cand.node.NodeID, sha1Norm, "ok", "", time.Since(startTime))
+				s.recordAudit(reqID, requester.NodeID, cand.node.NodeID, sha1Norm, auditRes.FileName, auditRes.TMDBTitle, "ok", "", time.Since(startTime))
 				c.JSON(http.StatusOK, hexpoolproto.ChallengeResponse{
 					RequestID:       reqID,
 					OK:              true,
@@ -1092,7 +1096,7 @@ func (s *Server) handleChallenge(c *gin.Context) {
 		_ = s.db.Model(&GatewayNode{}).Where("node_id = ?", cand.node.NodeID).Updates(nodeUpdates).Error
 	}
 
-	s.recordAudit(reqID, requester.NodeID, "", sha1Norm, "failed", lastErrCode, time.Since(startTime))
+	s.recordAudit(reqID, requester.NodeID, "", sha1Norm, auditRes.FileName, auditRes.TMDBTitle, "failed", lastErrCode, time.Since(startTime))
 	c.JSON(http.StatusOK, hexpoolproto.ChallengeResponse{
 		RequestID: reqID,
 		OK:        false,
@@ -1131,12 +1135,14 @@ func (s *Server) callWebhookChallenge(ctx context.Context, node GatewayNode, req
 	return out, nil
 }
 
-func (s *Server) recordAudit(reqID, requesterID, holderID, sha1, status, errCode string, dur time.Duration) {
+func (s *Server) recordAudit(reqID, requesterID, holderID, sha1, fileName, tmdbTitle, status, errCode string, dur time.Duration) {
 	_ = s.db.Create(&GatewayChallengeAudit{
 		RequestID:       reqID,
 		RequesterNodeID: requesterID,
 		HolderNodeID:    holderID,
 		SHA1:            sha1,
+		FileName:        strings.TrimSpace(fileName),
+		TMDBTitle:       strings.TrimSpace(tmdbTitle),
 		Status:          status,
 		ErrorCode:       errCode,
 		LatencyMs:       dur.Milliseconds(),
@@ -1323,35 +1329,240 @@ func (s *Server) queryNodeUploadStats() map[string]nodeUploadStats {
 	return out
 }
 
+type nodeRequestStats struct {
+	SuccessCount int64
+	FailCount    int64
+}
+
+type adminNodeView struct {
+	GatewayNode
+	Online              bool       `json:"online"`
+	UploadedCount       int64      `json:"uploaded_count"`
+	UploadedBytes       int64      `json:"uploaded_bytes"`
+	LastUploadedAt      *time.Time `json:"last_uploaded_at,omitempty"`
+	RequestSuccessCount int64      `json:"request_success_count"`
+	RequestFailCount    int64      `json:"request_fail_count"`
+}
+
+type challengeAuditView struct {
+	GatewayChallengeAudit
+	RequesterNodeName string `json:"requester_node_name,omitempty"`
+	HolderNodeName    string `json:"holder_node_name,omitempty"`
+	TMDBID            int    `json:"tmdb_id,omitempty"`
+	Season            int    `json:"season,omitempty"`
+	Episode           int    `json:"episode,omitempty"`
+	FileSize          int64  `json:"file_size,omitempty"`
+}
+
+type nodeUploadedResourceView struct {
+	SHA1       string     `json:"sha1"`
+	FileName   string     `json:"file_name"`
+	FileSize   int64      `json:"file_size"`
+	MediaType  string     `json:"media_type,omitempty"`
+	TMDBID     int        `json:"tmdb_id,omitempty"`
+	TMDBTitle  string     `json:"tmdb_title,omitempty"`
+	TMDBYear   int        `json:"tmdb_year,omitempty"`
+	Season     int        `json:"season,omitempty"`
+	Episode    int        `json:"episode,omitempty"`
+	UploadedAt *time.Time `json:"uploaded_at,omitempty"`
+}
+
+func (s *Server) queryNodeRequestStats() map[string]nodeRequestStats {
+	type statsRow struct {
+		NodeID       string `gorm:"column:node_id"`
+		SuccessCount int64  `gorm:"column:success_count"`
+		FailCount    int64  `gorm:"column:fail_count"`
+	}
+	var rows []statsRow
+	_ = s.db.Table("hexpool_challenge_audits").
+		Select("requester_node_id AS node_id, SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS success_count, SUM(CASE WHEN status <> 'ok' THEN 1 ELSE 0 END) AS fail_count").
+		Group("requester_node_id").
+		Scan(&rows).Error
+
+	out := make(map[string]nodeRequestStats, len(rows))
+	for _, row := range rows {
+		out[row.NodeID] = nodeRequestStats{
+			SuccessCount: row.SuccessCount,
+			FailCount:    row.FailCount,
+		}
+	}
+	return out
+}
+
+func (s *Server) enrichChallengeAudits(audits []GatewayChallengeAudit) []challengeAuditView {
+	out := make([]challengeAuditView, 0, len(audits))
+	if len(audits) == 0 {
+		return out
+	}
+	nodeIDSet := make(map[string]struct{}, len(audits)*2)
+	shaSet := make(map[string]struct{}, len(audits))
+	for _, a := range audits {
+		if a.RequesterNodeID != "" {
+			nodeIDSet[a.RequesterNodeID] = struct{}{}
+		}
+		if a.HolderNodeID != "" {
+			nodeIDSet[a.HolderNodeID] = struct{}{}
+		}
+		if a.SHA1 != "" {
+			shaSet[a.SHA1] = struct{}{}
+		}
+	}
+
+	nodeNames := make(map[string]string, len(nodeIDSet))
+	if len(nodeIDSet) > 0 {
+		nodeIDs := make([]string, 0, len(nodeIDSet))
+		for id := range nodeIDSet {
+			nodeIDs = append(nodeIDs, id)
+		}
+		var nodes []GatewayNode
+		_ = s.db.Select("node_id, node_name").Where("node_id IN ?", nodeIDs).Find(&nodes).Error
+		for _, n := range nodes {
+			nodeNames[n.NodeID] = n.NodeName
+		}
+	}
+
+	resBySHA := make(map[string]GatewayResource, len(shaSet))
+	if len(shaSet) > 0 {
+		shas := make([]string, 0, len(shaSet))
+		for sha := range shaSet {
+			shas = append(shas, sha)
+		}
+		var resources []GatewayResource
+		_ = s.db.Select("sha1, file_name, file_size, tmdb_id, tmdb_title, season, episode").Where("sha1 IN ?", shas).Find(&resources).Error
+		for _, r := range resources {
+			resBySHA[r.SHA1] = r
+		}
+	}
+
+	for _, a := range audits {
+		v := challengeAuditView{
+			GatewayChallengeAudit: a,
+			RequesterNodeName:     nodeNames[a.RequesterNodeID],
+			HolderNodeName:        nodeNames[a.HolderNodeID],
+		}
+		if r, ok := resBySHA[a.SHA1]; ok {
+			if v.FileName == "" {
+				v.FileName = r.FileName
+			}
+			if v.TMDBTitle == "" {
+				v.TMDBTitle = r.TMDBTitle
+			}
+			v.TMDBID = r.TMDBID
+			v.Season = r.Season
+			v.Episode = r.Episode
+			v.FileSize = r.FileSize
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func (s *Server) buildAdminNodeView(n GatewayNode, onlineSnaps map[string]time.Time, uploadStats map[string]nodeUploadStats, reqStats map[string]nodeRequestStats) adminNodeView {
+	liveSeen, isOnline := onlineSnaps[n.NodeID]
+	if isOnline && !liveSeen.IsZero() && (n.LastSeenAt == nil || liveSeen.After(*n.LastSeenAt)) {
+		t := liveSeen
+		n.LastSeenAt = &t
+	}
+	up := uploadStats[n.NodeID]
+	rq := reqStats[n.NodeID]
+	return adminNodeView{
+		GatewayNode:         n,
+		Online:              isOnline,
+		UploadedCount:       up.UploadedCount,
+		UploadedBytes:       up.UploadedBytes,
+		LastUploadedAt:      up.LastUploadedAt,
+		RequestSuccessCount: rq.SuccessCount,
+		RequestFailCount:    rq.FailCount,
+	}
+}
+
 func (s *Server) handleAdminListNodes(c *gin.Context) {
 	var nodes []GatewayNode
 	_ = s.db.Order("created_at DESC").Find(&nodes).Error
 	onlineSnaps := s.hub.onlineSnapshots()
 	uploadStats := s.queryNodeUploadStats()
-	type nodeView struct {
-		GatewayNode
-		Online         bool       `json:"online"`
-		UploadedCount  int64      `json:"uploaded_count"`
-		UploadedBytes  int64      `json:"uploaded_bytes"`
-		LastUploadedAt *time.Time `json:"last_uploaded_at,omitempty"`
-	}
-	items := make([]nodeView, 0, len(nodes))
+	reqStats := s.queryNodeRequestStats()
+	items := make([]adminNodeView, 0, len(nodes))
 	for _, n := range nodes {
-		liveSeen, isOnline := onlineSnaps[n.NodeID]
-		if isOnline && !liveSeen.IsZero() && (n.LastSeenAt == nil || liveSeen.After(*n.LastSeenAt)) {
-			t := liveSeen
-			n.LastSeenAt = &t
-		}
-		st := uploadStats[n.NodeID]
-		items = append(items, nodeView{
-			GatewayNode:    n,
-			Online:         isOnline,
-			UploadedCount:  st.UploadedCount,
-			UploadedBytes:  st.UploadedBytes,
-			LastUploadedAt: st.LastUploadedAt,
-		})
+		items = append(items, s.buildAdminNodeView(n, onlineSnaps, uploadStats, reqStats))
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items})
+}
+
+func (s *Server) handleAdminNodeDetail(c *gin.Context) {
+	nodeID := strings.TrimSpace(c.Param("node_id"))
+	var node GatewayNode
+	if err := s.db.Where("node_id = ?", nodeID).First(&node).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "node not found"})
+		return
+	}
+
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+
+	onlineSnaps := s.hub.onlineSnapshots()
+	uploadStats := s.queryNodeUploadStats()
+	reqStats := s.queryNodeRequestStats()
+	view := s.buildAdminNodeView(node, onlineSnaps, uploadStats, reqStats)
+
+	var assistedTotal int64
+	s.db.Model(&GatewayChallengeAudit{}).Where("holder_node_id = ?", nodeID).Count(&assistedTotal)
+	var assistedRows []GatewayChallengeAudit
+	_ = s.db.Where("holder_node_id = ?", nodeID).Order("created_at DESC").Limit(limit).Find(&assistedRows).Error
+
+	var requestedTotal int64
+	s.db.Model(&GatewayChallengeAudit{}).Where("requester_node_id = ?", nodeID).Count(&requestedTotal)
+	var requestedRows []GatewayChallengeAudit
+	_ = s.db.Where("requester_node_id = ?", nodeID).Order("created_at DESC").Limit(limit).Find(&requestedRows).Error
+
+	type holderResRow struct {
+		SHA1       string `gorm:"column:sha1"`
+		FileName   string `gorm:"column:file_name"`
+		FileSize   int64  `gorm:"column:file_size"`
+		MediaType  string `gorm:"column:media_type"`
+		TMDBID     int    `gorm:"column:tmdb_id"`
+		TMDBTitle  string `gorm:"column:tmdb_title"`
+		TMDBYear   int    `gorm:"column:tmdb_year"`
+		Season     int    `gorm:"column:season"`
+		Episode    int    `gorm:"column:episode"`
+		UploadedAt string `gorm:"column:uploaded_at"`
+	}
+	var rawResources []holderResRow
+	_ = s.db.Table("hexpool_resource_holders AS h").
+		Select("h.sha1 AS sha1, COALESCE(r.file_name, '') AS file_name, COALESCE(r.file_size, 0) AS file_size, COALESCE(r.media_type, '') AS media_type, COALESCE(r.tmdb_id, 0) AS tmdb_id, COALESCE(r.tmdb_title, '') AS tmdb_title, COALESCE(r.tmdb_year, 0) AS tmdb_year, COALESCE(r.season, 0) AS season, COALESCE(r.episode, 0) AS episode, COALESCE(h.uploaded_at, '') AS uploaded_at").
+		Joins("LEFT JOIN hexpool_resources AS r ON r.sha1 = h.sha1").
+		Where("h.node_id = ?", nodeID).
+		Order("h.uploaded_at DESC").
+		Limit(limit).
+		Scan(&rawResources).Error
+
+	resources := make([]nodeUploadedResourceView, 0, len(rawResources))
+	for _, r := range rawResources {
+		resources = append(resources, nodeUploadedResourceView{
+			SHA1:       r.SHA1,
+			FileName:   r.FileName,
+			FileSize:   r.FileSize,
+			MediaType:  r.MediaType,
+			TMDBID:     r.TMDBID,
+			TMDBTitle:  r.TMDBTitle,
+			TMDBYear:   r.TMDBYear,
+			Season:     r.Season,
+			Episode:    r.Episode,
+			UploadedAt: parseSQLiteTimestamp(r.UploadedAt),
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"node":            view,
+		"assisted_total":  assistedTotal,
+		"assisted":        s.enrichChallengeAudits(assistedRows),
+		"requested_total": requestedTotal,
+		"requested":       s.enrichChallengeAudits(requestedRows),
+		"uploaded_total":  view.UploadedCount,
+		"resources":       resources,
+	})
 }
 
 func (s *Server) handleAdminCheckNodes(c *gin.Context) {
@@ -1480,7 +1691,7 @@ func (s *Server) handleAdminListAudits(c *gin.Context) {
 	}
 	var audits []GatewayChallengeAudit
 	_ = s.db.Order("created_at DESC").Limit(limit).Find(&audits).Error
-	c.JSON(http.StatusOK, gin.H{"items": audits})
+	c.JSON(http.StatusOK, gin.H{"items": s.enrichChallengeAudits(audits)})
 }
 
 func (s *Server) acquireInFlightRequestID(reqID string) bool {

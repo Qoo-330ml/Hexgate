@@ -86,6 +86,8 @@ type GatewayChallengeAudit struct {
 	RequesterNodeID string    `gorm:"index:idx_gw_audit_requester;size:64" json:"requester_node_id"`
 	HolderNodeID    string    `gorm:"index:idx_gw_audit_holder;size:64" json:"holder_node_id"`
 	SHA1            string    `gorm:"index:idx_gw_audit_sha1;size:40" json:"sha1"`
+	FileName        string    `gorm:"size:512" json:"file_name,omitempty"`
+	TMDBTitle       string    `gorm:"size:512" json:"tmdb_title,omitempty"`
 	Status          string    `gorm:"size:32" json:"status"` // ok | failed
 	ErrorCode       string    `gorm:"size:64" json:"error_code"`
 	LatencyMs       int64     `json:"latency_ms"`
