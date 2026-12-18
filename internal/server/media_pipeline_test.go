@@ -158,8 +158,8 @@ func TestEnqueueHexPoolPipelineJobCreatesLockedPipelineAndSnapshot(t *testing.T)
 }
 
 func TestCompleteCloudOfflinePipelineCreatesLockedJobAndMatchesMagnetHash(t *testing.T) {
-	if got := extractMagnetInfoHash("magnet:?xt=urn:btih:ABCDEF0123456789&tr=http://tracker"); got != "abcdef0123456789" {
-		t.Fatalf("extractMagnetInfoHash = %q, want abcdef0123456789", got)
+	if got := extractMagnetInfoHash("magnet:?xt=urn:btih:ABCDEF0123456789ABCDEF0123456789ABCDEF01&tr=http://tracker"); got != "abcdef0123456789abcdef0123456789abcdef01" {
+		t.Fatalf("extractMagnetInfoHash = %q, want abcdef0123456789abcdef0123456789abcdef01", got)
 	}
 
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})

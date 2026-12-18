@@ -397,7 +397,7 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 				continue
 			}
 		}
-		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, s.downloaders != nil && s.resolveDownloaderID(sub) != "", allowPaidLazyUnlock)
+		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, s.downloaders != nil && s.resolveDownloaderID(sub) != "", allowPaidLazyUnlock, s.resolveSourcePluginType(cand.SourceInstanceID))
 		if method == "" {
 			continue
 		}

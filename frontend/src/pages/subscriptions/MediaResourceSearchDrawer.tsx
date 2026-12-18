@@ -453,6 +453,7 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
         action,
         item: {
           source_instance_id: item.source_instance_id,
+          plugin_type: item.plugin_type,
           external_id: item.external_id,
           source_kind: item.source_kind,
           provider: item.provider,

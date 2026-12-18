@@ -31,19 +31,21 @@ func (resp *LoginResp) Err(respBody ...string) error {
 }
 
 type BasicResp struct {
-	Errno   StringInt `json:"errno,omitempty"`
-	ErrNo   int       `json:"errNo,omitempty"`
-	Error   string    `json:"error,omitempty"`
-	State   bool      `json:"state,omitempty"`
-	Errtype string    `json:"errtype,omitempty"`
-	Msg     string    `json:"msg,omitempty"`
+	Errno    StringInt `json:"errno,omitempty"`
+	ErrNo    int       `json:"errNo,omitempty"`
+	ErrCode  StringInt `json:"errcode,omitempty"`
+	Error    string    `json:"error,omitempty"`
+	ErrorMsg string    `json:"error_msg,omitempty"`
+	State    bool      `json:"state,omitempty"`
+	Errtype  string    `json:"errtype,omitempty"`
+	Msg      string    `json:"msg,omitempty"`
 }
 
 func (resp *BasicResp) Err(respBody ...string) error {
 	if resp.State {
 		return nil
 	}
-	nonZeroCode := findNonZero(int(resp.Errno), resp.ErrNo)
+	nonZeroCode := findNonZero(int(resp.Errno), resp.ErrNo, int(resp.ErrCode))
 	if len(respBody) > 0 {
 		return GetErr(nonZeroCode, respBody[0])
 	}

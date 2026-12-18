@@ -16,6 +16,8 @@ func TestDetect115JSONKickout(t *testing.T) {
 		wantHit  bool
 	}{
 		{"numeric 990001", `{"state":false,"errno":990001,"error":"请重新登录"}`, 990001, true},
+		{"errcode 990001", `{"state":false,"errno":0,"errcode":990001,"error_msg":"请重新登录"}`, 990001, true},
+		{"string errcode 990001", `{"state":false,"errcode":"990001","error_msg":"请重新登录"}`, 990001, true},
 		{"string 99", `{"state":false,"errNo":"99","message":"登录已过期"}`, 99, true},
 		{"code 40101035", `{"state":false,"code":40101035,"msg":"账号已在其他设备登录"}`, 40101035, true},
 		{"state true ignored", `{"state":true,"errno":990001}`, 0, false},

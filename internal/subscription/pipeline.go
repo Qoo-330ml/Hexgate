@@ -1769,7 +1769,7 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 				continue
 			}
 		}
-		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, s.downloaders != nil && s.resolveDownloaderID(sub) != "", allowPaidLazyUnlock)
+		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, s.downloaders != nil && s.resolveDownloaderID(sub) != "", allowPaidLazyUnlock, s.resolveSourcePluginType(cand.SourceInstanceID))
 		if method == "" {
 			continue
 		}
@@ -2197,11 +2197,9 @@ func (s *Service) executeCloudDelivery(
 		return len(claimedIDs), nil
 
 	case "cloud_offline":
-		rawURL := sc.cand.DownloadURL
-		if rawURL == "" {
-			rawURL = sc.cand.ED2K
-		}
-		if rawURL == "" && candidateCanLazyUnlock(sc.cand) {
+		srcPluginType := s.resolveSourcePluginType(sc.cand.SourceInstanceID)
+		rawURL := cloudOfflineURLForCandidate(sc.cand, srcPluginType)
+		if rawURL == "" && sc.cand.SourceKind != "torrent" && !strings.EqualFold(srcPluginType, "pt") && candidateCanLazyUnlock(sc.cand) {
 			if s.isDryRun() {
 				costNote := ""
 				if sc.cand.UnlockCost > 0 {
@@ -2217,10 +2215,7 @@ func (s *Service) executeCloudDelivery(
 			if uErr := s.resolveLazyCandidatePayload(ctx, sub, &sc.cand); uErr != nil {
 				return 0, uErr
 			}
-			rawURL = sc.cand.DownloadURL
-			if rawURL == "" {
-				rawURL = sc.cand.ED2K
-			}
+			rawURL = cloudOfflineURLForCandidate(sc.cand, srcPluginType)
 		}
 		if rawURL == "" {
 			return 0, fmt.Errorf("离线候选缺少链接")
@@ -2985,6 +2980,78 @@ func (s *Service) rememberGrabbedMutableShare(sub *database.Subscription, media 
 	}
 }
 
+func (s *Service) resolveSourcePluginType(sourceInstanceID string) string {
+	id := strings.TrimSpace(sourceInstanceID)
+	if id == "" {
+		return ""
+	}
+	if s.sources != nil {
+		for _, src := range s.sources.ListActiveSources() {
+			if strings.EqualFold(strings.TrimSpace(src.ID), id) {
+				return strings.ToLower(strings.TrimSpace(src.PluginType))
+			}
+		}
+	}
+	if cfg := s.currentConfig(); cfg != nil {
+		if inst := cfg.FindPluginInstance(id); inst != nil {
+			return strings.ToLower(strings.TrimSpace(inst.Type))
+		}
+	}
+	return ""
+}
+
+func isPublicTorrentCloudOfflineCandidate(sourcePluginType, provider string) bool {
+	pt := strings.ToLower(strings.TrimSpace(sourcePluginType))
+	if pt == "pt" {
+		return false
+	}
+	if pt == "anime" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "mikan", "nyaa", "dmhy", "acgrip", "anime":
+		return true
+	default:
+		return false
+	}
+}
+
+func cloudOfflineURLForCandidate(cand database.ResourceCandidate, sourcePluginType string) string {
+	if strings.EqualFold(strings.TrimSpace(sourcePluginType), "pt") {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(cand.SourceKind)) {
+	case "magnet":
+		if u := strings.TrimSpace(cand.DownloadURL); u != "" {
+			return u
+		}
+		if h := vfsplugin.NormalizeInfoHash(cand.InfoHash); h != "" {
+			return "magnet:?xt=urn:btih:" + h
+		}
+	case "ed2k":
+		if u := strings.TrimSpace(cand.ED2K); u != "" {
+			return u
+		}
+		if u := strings.TrimSpace(cand.DownloadURL); u != "" {
+			return u
+		}
+	case "torrent":
+		// Public BT anime indexers (Mikan/Nyaa/etc.) provide public InfoHashes that can
+		// be submitted to cloud offline downloaders as magnet links without needing a local
+		// BT client. Private PT trackers are intentionally excluded to honor private rules.
+		if isPublicTorrentCloudOfflineCandidate(sourcePluginType, cand.Provider) {
+			if h := vfsplugin.NormalizeInfoHash(cand.InfoHash); h != "" {
+				return "magnet:?xt=urn:btih:" + h
+			}
+		}
+		return ""
+	}
+	if ed2k := strings.TrimSpace(cand.ED2K); ed2k != "" {
+		return ed2k
+	}
+	return ""
+}
+
 func resolveDeliveryMethodForCandidate(
 	cand database.ResourceCandidate,
 	order []string,
@@ -2993,6 +3060,7 @@ func resolveDeliveryMethodForCandidate(
 	storageID string,
 	hasDownloader bool,
 	allowPaidLazyUnlock bool,
+	sourcePluginType string,
 ) (string, int) {
 	isPaidLazy := candidateRequiresPaidUnlock(cand)
 	if isPaidLazy && !allowPaidLazyUnlock {
@@ -3034,8 +3102,11 @@ func resolveDeliveryMethodForCandidate(
 			}
 			return "cloud_share", rank * 2
 		case "cloud_offline":
-			isOfflineKind := cand.SourceKind == "magnet" || cand.SourceKind == "ed2k" || strings.TrimSpace(cand.ED2K) != ""
-			if !isOfflineKind || (strings.TrimSpace(cand.DownloadURL) == "" && strings.TrimSpace(cand.ED2K) == "" && !candidateCanLazyUnlock(cand)) {
+			hasDirectOfflineURL := cloudOfflineURLForCandidate(cand, sourcePluginType) != ""
+			isLazyOffline := (cand.SourceKind == "magnet" || cand.SourceKind == "ed2k") &&
+				!strings.EqualFold(strings.TrimSpace(sourcePluginType), "pt") &&
+				candidateCanLazyUnlock(cand)
+			if !hasDirectOfflineURL && !isLazyOffline {
 				continue
 			}
 			if delivery != nil && storageID != "" && !delivery.SupportsOfflineDownload(storageID) {

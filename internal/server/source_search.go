@@ -274,6 +274,7 @@ type sourceDispatchMediaHint struct {
 
 type sourceDispatchItemPayload struct {
 	SourceInstanceID string `json:"source_instance_id,omitempty"`
+	PluginType       string `json:"plugin_type,omitempty"`
 	ExternalID       string `json:"external_id,omitempty"`
 	SourceKind       string `json:"source_kind,omitempty"`
 	Provider         string `json:"provider,omitempty"`
@@ -819,14 +820,97 @@ func dispatchShareTransfer(c *gin.Context, deps *sourceSearchDeps, req sourceDis
 	})
 }
 
-func dispatchCloudOffline(c *gin.Context, deps *sourceSearchDeps, req sourceDispatchRequest) {
-	rawURL := strings.TrimSpace(req.Item.DownloadURL)
-	if rawURL == "" {
-		rawURL = strings.TrimSpace(req.Item.ED2K)
+func resolveAuthoritativeSourcePluginType(deps *sourceSearchDeps, sourceInstanceID string) string {
+	id := strings.TrimSpace(sourceInstanceID)
+	if id == "" || deps == nil {
+		return ""
 	}
+	if deps.sources != nil {
+		for _, src := range deps.sources.ListActiveSources() {
+			if strings.EqualFold(strings.TrimSpace(src.ID), id) {
+				return strings.ToLower(strings.TrimSpace(src.PluginType))
+			}
+		}
+	}
+	if deps.cfg != nil {
+		if inst := deps.cfg.FindPluginInstance(id); inst != nil {
+			return strings.ToLower(strings.TrimSpace(inst.Type))
+		}
+	}
+	return ""
+}
+
+func isPublicTorrentCloudOfflineItem(pluginType, provider string) bool {
+	pt := strings.ToLower(strings.TrimSpace(pluginType))
+	if pt == "pt" {
+		return false
+	}
+	if pt == "anime" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "mikan", "nyaa", "dmhy", "acgrip", "anime":
+		return true
+	default:
+		return false
+	}
+}
+
+func effectiveCloudOfflinePluginType(deps *sourceSearchDeps, item sourceDispatchItemPayload) string {
+	if strings.EqualFold(strings.TrimSpace(item.PluginType), "pt") {
+		return "pt"
+	}
+	if auth := resolveAuthoritativeSourcePluginType(deps, item.SourceInstanceID); auth != "" {
+		return auth
+	}
+	return strings.ToLower(strings.TrimSpace(item.PluginType))
+}
+
+func resolveCloudOfflineDispatchURL(item sourceDispatchItemPayload, pluginType string) string {
+	if strings.EqualFold(strings.TrimSpace(pluginType), "pt") {
+		return ""
+	}
+	sourceKind := strings.ToLower(strings.TrimSpace(item.SourceKind))
+	rawURL := strings.TrimSpace(item.DownloadURL)
+	lowerURL := strings.ToLower(rawURL)
+	if sourceKind == "torrent" {
+		if isPublicTorrentCloudOfflineItem(pluginType, item.Provider) {
+			if h := vfsplugin.NormalizeInfoHash(item.InfoHash); h != "" {
+				return "magnet:?xt=urn:btih:" + h
+			}
+		}
+		return ""
+	}
+	if strings.HasPrefix(lowerURL, "magnet:?") || strings.HasPrefix(lowerURL, "ed2k://") {
+		return rawURL
+	}
+	if ed2k := strings.TrimSpace(item.ED2K); ed2k != "" {
+		return ed2k
+	}
+	if rawURL != "" {
+		return rawURL
+	}
+	if sourceKind == "magnet" {
+		if h := vfsplugin.NormalizeInfoHash(item.InfoHash); h != "" {
+			return "magnet:?xt=urn:btih:" + h
+		}
+	}
+	return ""
+}
+
+func dispatchCloudOffline(c *gin.Context, deps *sourceSearchDeps, req sourceDispatchRequest) {
+	pluginType := effectiveCloudOfflinePluginType(deps, req.Item)
+	if pluginType == "pt" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "私站 PT 资源禁止使用云端离线"})
+		return
+	}
+	sourceKind := strings.ToLower(strings.TrimSpace(req.Item.SourceKind))
+	rawURL := resolveCloudOfflineDispatchURL(req.Item, pluginType)
 	var unlockedCost int
 	var alreadyUnlocked bool
-	if rawURL == "" && (strings.TrimSpace(req.Item.PayloadToken) != "" || (strings.TrimSpace(req.Item.SourceInstanceID) != "" && strings.TrimSpace(req.Item.ExternalID) != "")) {
+	// Never fall back to resolveLazySourceLink for torrent items (whose payload_token may hold a
+	// redacted PT torrent URL with passkey).
+	if rawURL == "" && sourceKind != "torrent" && (strings.TrimSpace(req.Item.PayloadToken) != "" || (strings.TrimSpace(req.Item.SourceInstanceID) != "" && strings.TrimSpace(req.Item.ExternalID) != "")) {
 		resolvedURL, _, cost, already, uErr := resolveLazySourceLink(
 			c.Request.Context(), deps, req.Item.SourceInstanceID, req.Item.ExternalID, req.Item.PayloadToken, true,
 		)
@@ -839,7 +923,7 @@ func dispatchCloudOffline(c *gin.Context, deps *sourceSearchDeps, req sourceDisp
 		alreadyUnlocked = already
 	}
 	if rawURL == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "缺少磁力或 ED2K 链接"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "缺少可用的磁力、ED2K 或公开 BT InfoHash"})
 		return
 	}
 	storageID := resolveEffectiveOfflineStorageID(deps, req.StorageID)
@@ -1432,6 +1516,11 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 		}
 	case "torrent":
 		actions = append(actions, "downloader_submit")
+		// Public BT sources (e.g. anime/Mikan/Nyaa) with a known InfoHash can also be
+		// delivered via cloud offline (magnet synthesis); private PT remains downloader-only.
+		if isPublicTorrentCloudOfflineItem(pluginType, provider) && vfsplugin.NormalizeInfoHash(raw.InfoHash) != "" {
+			actions = append(actions, "cloud_offline")
+		}
 		// Redact PT download URLs (which may contain passkey/downhash) behind a short-lived token.
 		if strings.EqualFold(pluginType, "pt") {
 			payloadToken = mintSourcePayloadToken(sourceID, raw.ExternalID, dlURLForClient)

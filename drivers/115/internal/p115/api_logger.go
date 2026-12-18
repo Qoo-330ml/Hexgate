@@ -96,15 +96,17 @@ func detect115JSONKickout(raw []byte) (int, bool) {
 		!bytes.Contains(trimmed, []byte("990001")) && !bytes.Contains(trimmed, []byte("40101035")) {
 		return 0, false
 	}
-	if !bytes.Contains(trimmed, []byte("errno")) && !bytes.Contains(trimmed, []byte("errNo")) && !bytes.Contains(trimmed, []byte("code")) {
+	if !bytes.Contains(trimmed, []byte("errno")) && !bytes.Contains(trimmed, []byte("errNo")) &&
+		!bytes.Contains(trimmed, []byte("errcode")) && !bytes.Contains(trimmed, []byte("code")) {
 		return 0, false
 	}
 
 	var probe struct {
-		State  *bool           `json:"state"`
-		ErrNo  json.RawMessage `json:"errno"`
-		ErrNo2 json.RawMessage `json:"errNo"`
-		Code   json.RawMessage `json:"code"`
+		State   *bool           `json:"state"`
+		ErrNo   json.RawMessage `json:"errno"`
+		ErrNo2  json.RawMessage `json:"errNo"`
+		ErrCode json.RawMessage `json:"errcode"`
+		Code    json.RawMessage `json:"code"`
 	}
 	if err := json.Unmarshal(trimmed, &probe); err != nil {
 		return 0, false
@@ -112,7 +114,7 @@ func detect115JSONKickout(raw []byte) (int, bool) {
 	if probe.State != nil && *probe.State {
 		return 0, false
 	}
-	for _, rawCode := range []json.RawMessage{probe.ErrNo, probe.ErrNo2, probe.Code} {
+	for _, rawCode := range []json.RawMessage{probe.ErrNo, probe.ErrNo2, probe.ErrCode, probe.Code} {
 		if code, ok := parseJSONIntCode(rawCode); ok && is115KickoutErrno(code) {
 			return code, true
 		}

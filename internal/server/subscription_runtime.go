@@ -771,6 +771,11 @@ func (b *serverDeliveryBackend) SubmitCloudOffline(ctx context.Context, req subs
 		})
 	}
 	if err != nil {
+		if prov != "123pan" && prov != "guangyapan" && isOfflineTaskExistedError(err) {
+			if h := vfsplugin.ExtractMagnetInfoHash(req.URL); h != "" {
+				return h, nil
+			}
+		}
 		return "", err
 	}
 	if resp != nil {
@@ -782,8 +787,52 @@ func (b *serverDeliveryBackend) SubmitCloudOffline(ctx context.Context, req subs
 				return strings.TrimSpace(fmt.Sprint(rawID)), nil
 			}
 		}
+		if h := firstReturnedOfflineHash(resp); h != "" {
+			return h, nil
+		}
+	}
+	if h := vfsplugin.ExtractMagnetInfoHash(req.URL); h != "" {
+		return h, nil
 	}
 	return fmt.Sprintf("offline-%d", time.Now().UnixNano()), nil
+}
+
+func isOfflineTaskExistedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "offline task existed") ||
+		strings.Contains(lower, `"errcode":10008`) ||
+		strings.Contains(lower, `"errcode":"10008"`) ||
+		strings.Contains(err.Error(), "任务已经存在")
+}
+
+func firstReturnedOfflineHash(resp *vfsplugin.ActionResponse) string {
+	if resp == nil || resp.Data == nil {
+		return ""
+	}
+	raw, ok := resp.Data["hashes"]
+	if !ok || raw == nil {
+		return ""
+	}
+	switch v := raw.(type) {
+	case []string:
+		for _, item := range v {
+			if h := vfsplugin.NormalizeInfoHash(item); h != "" {
+				return h
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				if h := vfsplugin.NormalizeInfoHash(s); h != "" {
+					return h
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // CompleteCloudOfflinePipeline creates a locked MediaPipelineJob + ShareTransferSnapshot once a
@@ -866,16 +915,28 @@ func (b *serverDeliveryBackend) CompleteCloudOfflinePipeline(ctx context.Context
 }
 
 func extractMagnetInfoHash(rawURL string) string {
-	lower := strings.ToLower(strings.TrimSpace(rawURL))
-	idx := strings.Index(lower, "xt=urn:btih:")
-	if idx < 0 {
-		return ""
+	return vfsplugin.ExtractMagnetInfoHash(rawURL)
+}
+
+func offlineTaskMatches(taskID, rawURL, taskInfoHash, taskURL string) bool {
+	targetHash := vfsplugin.NormalizeInfoHash(taskID)
+	if targetHash == "" {
+		targetHash = vfsplugin.ExtractMagnetInfoHash(rawURL)
 	}
-	rest := lower[idx+len("xt=urn:btih:"):]
-	if amp := strings.IndexByte(rest, '&'); amp >= 0 {
-		rest = rest[:amp]
+	if targetHash != "" {
+		gotHash := vfsplugin.NormalizeInfoHash(taskInfoHash)
+		if gotHash == "" {
+			gotHash = vfsplugin.ExtractMagnetInfoHash(taskURL)
+		}
+		if gotHash != "" {
+			return gotHash == targetHash
+		}
 	}
-	return strings.TrimSpace(rest)
+	needle := strings.ToLower(strings.TrimSpace(rawURL))
+	if needle == "" {
+		return false
+	}
+	return strings.ToLower(strings.TrimSpace(taskURL)) == needle
 }
 
 func (b *serverDeliveryBackend) CheckCloudOffline(ctx context.Context, storageID, taskID, rawURL string) (subscription.CloudOfflineStatus, error) {
@@ -951,9 +1012,6 @@ func (b *serverDeliveryBackend) CheckCloudOffline(ctx context.Context, storageID
 	}
 
 	// Default 115 offline_list polling across up to 5 pages so queues > 1 page are never missed.
-	needle := strings.ToLower(strings.TrimSpace(rawURL))
-	needleHash := extractMagnetInfoHash(rawURL)
-	cleanTaskID := strings.TrimSpace(taskID)
 	for page := 1; page <= 5; page++ {
 		resp, err := drv.ExecuteAction(ctx, "offline_list", map[string]any{"page": page})
 		if err != nil {
@@ -980,16 +1038,7 @@ func (b *serverDeliveryBackend) CheckCloudOffline(ctx context.Context, storageID
 			break
 		}
 		for _, t := range tasks {
-			tURL := strings.ToLower(strings.TrimSpace(t.URL))
-			matched := false
-			if cleanTaskID != "" && !strings.HasPrefix(cleanTaskID, "offline-") && strings.EqualFold(strings.TrimSpace(t.InfoHash), cleanTaskID) {
-				matched = true
-			} else if needle == "" || tURL == needle {
-				matched = true
-			} else if needleHash != "" && (strings.EqualFold(strings.TrimSpace(t.InfoHash), needleHash) || extractMagnetInfoHash(t.URL) == needleHash) {
-				matched = true
-			}
-			if !matched {
+			if !offlineTaskMatches(taskID, rawURL, t.InfoHash, t.URL) {
 				continue
 			}
 			switch t.Status {
