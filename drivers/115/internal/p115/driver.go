@@ -270,17 +270,17 @@ type Driver115 struct {
 	client         *sdkdriver.Pan115Client
 	clientCacheKey string
 	cookie         string
-	userID      string
-	userName    string
-	appVer      string
-	userAgent   string
-	accountName string
-	proxy       string
-	proxyTr     *http.Transport
-	proxyHTTP   *http.Client
-	proxyStream *http.Client
-	apiLimiter  *priorityLimiter
-	qps         float64
+	userID         string
+	userName       string
+	appVer         string
+	userAgent      string
+	accountName    string
+	proxy          string
+	proxyTr        *http.Transport
+	proxyHTTP      *http.Client
+	proxyStream    *http.Client
+	apiLimiter     *priorityLimiter
+	qps            float64
 	// androidHealth 是 Android 取链接口的按账号熔断状态，只保护降级策略，不影响其他接口。
 	androidHealth    androidAPIHealth
 	dirCache         sync.Map

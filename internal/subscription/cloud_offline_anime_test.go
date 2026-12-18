@@ -145,8 +145,8 @@ func TestPrivatePTTorrentExcludedFromCloudOffline(t *testing.T) {
 	free := 0.0
 	noHR := false
 	sum, err := svc.IngestSourceItems(context.Background(), "pt-mteam", []vfsplugin.SourceItem{{
-		ExternalID:     "pt-99102",
-		SourceKind:     "torrent",
+		ExternalID: "pt-99102",
+		SourceKind: "torrent",
 		// Even if provider string matches a public whitelist name, authoritative PluginType == "pt" must block it.
 		Provider:       "mikan",
 		Category:       "movie",
