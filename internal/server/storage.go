@@ -24,10 +24,22 @@ type resolvedServerDriver struct {
 }
 
 func resolveServerDualDriver(cfg *gcfg.Config, requestedName string) (*resolvedServerDriver, error) {
-	res, err := dualdriver.ResolveConfiguredDriver(cfg, requestedName, dualdriver.ResolveOptions{
+	return resolveServerDualDriverWithOptions(cfg, requestedName, dualdriver.ResolveOptions{
 		AllowDefault:  true,
 		IsBusyAccount: playbackstate.HasActiveAccount,
 	})
+}
+
+func resolveServerDualDriverLazy(cfg *gcfg.Config, requestedName string) (*resolvedServerDriver, error) {
+	return resolveServerDualDriverWithOptions(cfg, requestedName, dualdriver.ResolveOptions{
+		AllowDefault:   true,
+		SkipLoginCheck: true,
+		IsBusyAccount:  playbackstate.HasActiveAccount,
+	})
+}
+
+func resolveServerDualDriverWithOptions(cfg *gcfg.Config, requestedName string, opts dualdriver.ResolveOptions) (*resolvedServerDriver, error) {
+	res, err := dualdriver.ResolveConfiguredDriver(cfg, requestedName, opts)
 	if err != nil {
 		return nil, err
 	}

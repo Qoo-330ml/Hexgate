@@ -621,6 +621,7 @@ func buildShareTransferDriver(cfg *gcfg.Config, driverName string) (*dualdriver.
 	res, err := dualdriver.ResolveConfiguredDriver(cfg, driverName, dualdriver.ResolveOptions{
 		AllowDefault:         true,
 		SkipPluginLoginCheck: true,
+		SkipLoginCheck:       true,
 		IsBusyAccount:        playbackstate.HasActiveAccount,
 	})
 	if err != nil {

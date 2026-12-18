@@ -149,6 +149,7 @@ func RecordAccountRateLimited(accountName string) time.Duration {
 	if strings.TrimSpace(accountName) == "" {
 		return 0
 	}
+	InvalidateLoginCheckCache(accountName)
 	return getOrCreateAccountBudget(accountName).recordRateLimit()
 }
 
@@ -232,6 +233,34 @@ func (s *accountBudgetState) acquire(priority bool) error {
 	}
 	s.used++
 	return nil
+}
+
+// checkCooldown 检查账号是否正处于 405/429 风控冷却期，不消耗预算。
+func (s *accountBudgetState) checkCooldown() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.currentTime()
+	s.rolloverLocked(now)
+	if !s.cooldownUntil.IsZero() && now.Before(s.cooldownUntil) {
+		remaining := s.cooldownUntil.Sub(now).Round(time.Second)
+		return fmt.Errorf("%w（约 %s 后恢复）", ErrRateLimitCooldown, remaining)
+	}
+	return nil
+}
+
+// recordUsage 将实际发出的 115 HTTP 请求（例如在线 LoginCheck）计入当日预算统计。
+func (s *accountBudgetState) recordUsage(n int) {
+	if s == nil || n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.currentTime()
+	s.rolloverLocked(now)
+	s.used += n
 }
 
 func (s *accountBudgetState) recordRateLimit() time.Duration {

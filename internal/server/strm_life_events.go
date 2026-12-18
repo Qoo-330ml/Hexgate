@@ -197,9 +197,12 @@ func (p *strmLifeEventPoller) loop(ctx context.Context, wakeup <-chan struct{}) 
 	}
 }
 
+var resolveLifeEventDriver = resolveServerDualDriverLazy
+
 type lifeEventAccountGroup struct {
 	accountKey string
 	driverName string
+	resolved   *resolvedServerDriver
 	taskIdxs   []int
 }
 
@@ -208,13 +211,28 @@ func collectLifeEvent115AccountGroups(cfg *gcfg.Config) []lifeEventAccountGroup 
 		return nil
 	}
 	groupsByKey := make(map[string]*lifeEventAccountGroup)
+	resolvedByDriver := make(map[string]*resolvedServerDriver)
+	failedDrivers := make(map[string]bool)
 	order := make([]string, 0)
 	for i, task := range cfg.Strm.Tasks {
 		if !task.Enabled || strings.TrimSpace(task.Path) == "" {
 			continue
 		}
-		resolved, err := resolveServerDualDriver(cfg, task.DriverName)
-		if err != nil || resolved == nil || !strings.EqualFold(resolved.StorageType, "115") {
+		driverKey := strings.TrimSpace(task.DriverName)
+		resolved, cached := resolvedByDriver[driverKey]
+		if !cached {
+			if failedDrivers[driverKey] {
+				continue
+			}
+			var err error
+			resolved, err = resolveLifeEventDriver(cfg, task.DriverName)
+			if err != nil || resolved == nil {
+				failedDrivers[driverKey] = true
+				continue
+			}
+			resolvedByDriver[driverKey] = resolved
+		}
+		if !strings.EqualFold(resolved.StorageType, "115") {
 			continue
 		}
 		key := strings.TrimSpace(resolved.Name)
@@ -226,6 +244,7 @@ func collectLifeEvent115AccountGroups(cfg *gcfg.Config) []lifeEventAccountGroup 
 			g = &lifeEventAccountGroup{
 				accountKey: key,
 				driverName: task.DriverName,
+				resolved:   resolved,
 			}
 			groupsByKey[key] = g
 			order = append(order, key)
@@ -264,7 +283,11 @@ func pollSingle115AccountLifeEvents(ctx context.Context, cfg *gcfg.Config, group
 		BindingGeneration: gen,
 	}
 
-	resolved, err := resolveServerDualDriver(cfg, group.driverName)
+	resolved := group.resolved
+	var err error
+	if resolved == nil || resolved.Driver == nil {
+		resolved, err = resolveLifeEventDriver(cfg, group.driverName)
+	}
 	if err != nil || resolved == nil || resolved.Driver == nil {
 		if err == nil {
 			err = fmt.Errorf("无法解析 115 驱动 %s", group.accountKey)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -416,11 +417,112 @@ func (m *Driver115Mgr) DelDriver(uid string) {
 	delete(m.drivers, uid)
 }
 
+const loginCheckCacheTTL = 5 * time.Minute
+
+type cachedLoginCheckEntry struct {
+	quotaKey   string
+	userID     string
+	userName   string
+	appVer     string
+	verifiedAt time.Time
+}
+
+var loginCheckCache = struct {
+	sync.RWMutex
+	entries map[string]cachedLoginCheckEntry
+	now     func() time.Time
+}{
+	entries: make(map[string]cachedLoginCheckEntry),
+	now:     time.Now,
+}
+
+var newSDKHTTPClient = sdkHTTPClient
+
+func loginCheckNow() time.Time {
+	loginCheckCache.RLock()
+	fn := loginCheckCache.now
+	loginCheckCache.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+func loginCheckCacheKey(cookie, proxy string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(cookie) + "\x00" + strings.TrimSpace(proxy)))
+	return hex.EncodeToString(sum[:])
+}
+
+func lookupLoginCheckCache(cacheKey string) (cachedLoginCheckEntry, bool) {
+	now := loginCheckNow()
+	loginCheckCache.RLock()
+	entry, ok := loginCheckCache.entries[cacheKey]
+	loginCheckCache.RUnlock()
+	if !ok {
+		return cachedLoginCheckEntry{}, false
+	}
+	if now.Sub(entry.verifiedAt) >= loginCheckCacheTTL {
+		loginCheckCache.Lock()
+		if cur, exists := loginCheckCache.entries[cacheKey]; exists && now.Sub(cur.verifiedAt) >= loginCheckCacheTTL {
+			delete(loginCheckCache.entries, cacheKey)
+		}
+		loginCheckCache.Unlock()
+		return cachedLoginCheckEntry{}, false
+	}
+	return entry, true
+}
+
+func storeLoginCheckCache(cacheKey string, entry cachedLoginCheckEntry) {
+	loginCheckCache.Lock()
+	loginCheckCache.entries[cacheKey] = entry
+	loginCheckCache.Unlock()
+}
+
+func deleteLoginCheckCache(cacheKey string) {
+	loginCheckCache.Lock()
+	delete(loginCheckCache.entries, cacheKey)
+	loginCheckCache.Unlock()
+}
+
+// InvalidateLoginCheckCache evicts cached positive LoginCheck results for the given 115 account or quota key.
+func InvalidateLoginCheckCache(accountOrQuotaKey string) {
+	raw := strings.TrimSpace(accountOrQuotaKey)
+	if raw == "" {
+		return
+	}
+	canonical := ResolveAccountQuotaKey(raw)
+	loginCheckCache.Lock()
+	for k, entry := range loginCheckCache.entries {
+		if strings.EqualFold(entry.quotaKey, raw) || (canonical != "" && strings.EqualFold(entry.quotaKey, canonical)) {
+			delete(loginCheckCache.entries, k)
+		}
+	}
+	loginCheckCache.Unlock()
+}
+
+// ClearLoginCheckCache clears all cached LoginCheck results (intended for tests or full credential reloads).
+func ClearLoginCheckCache() {
+	loginCheckCache.Lock()
+	loginCheckCache.entries = make(map[string]cachedLoginCheckEntry)
+	loginCheckCache.Unlock()
+}
+
 func (d *Driver115) LoginCheck() error {
+	return d.loginCheck(false)
+}
+
+// LoginCheckFresh bypasses the short-TTL positive verification cache and probes 115 live,
+// while still respecting active 405/429 rate-limit cooldown protection.
+func (d *Driver115) LoginCheckFresh() error {
+	return d.loginCheck(true)
+}
+
+func (d *Driver115) loginCheck(forceFresh bool) error {
 	d.mu.RLock()
 	cookie := d.cookie
 	proxy := d.proxy
 	accountName := d.accountName
+	existingCli := d.client
 	d.mu.RUnlock()
 
 	var cr sdkdriver.Credential
@@ -428,9 +530,38 @@ func (d *Driver115) LoginCheck() error {
 		return fmt.Errorf("cookie parse failed: %w", err)
 	}
 
+	quotaKey := QuotaKeyForCookie(cookie, accountName)
+	RegisterAccountQuotaAlias(accountName, quotaKey)
+
+	budget := getOrCreateAccountBudget(quotaKey)
+	if err := budget.checkCooldown(); err != nil {
+		return fmt.Errorf("cookie check skipped during cooldown: %w", err)
+	}
+
+	cacheKey := loginCheckCacheKey(cookie, proxy)
+	if !forceFresh {
+		if cached, ok := lookupLoginCheckCache(cacheKey); ok {
+			if existingCli == nil {
+				d.InitClients(cookie)
+			}
+			d.mu.Lock()
+			if cached.userID != "" {
+				d.userID = cached.userID
+			}
+			if cached.userName != "" {
+				d.userName = cached.userName
+			}
+			if cached.appVer != "" {
+				d.appVer = cached.appVer
+			}
+			d.mu.Unlock()
+			return nil
+		}
+	}
+
 	// WithClient 必须放在 UA 之前：WithClient 会替换 resty client，先设的 UA 头会丢。
 	opts := []sdkdriver.Option{
-		sdkdriver.WithClient(sdkHTTPClient(proxy)),
+		sdkdriver.WithClient(newSDKHTTPClient(proxy)),
 		sdkdriver.UA(sdkdriver.UA115Disk),
 	}
 	cli := sdkdriver.New(opts...).ImportCredential(&cr)
@@ -442,16 +573,17 @@ func (d *Driver115) LoginCheck() error {
 
 	cli.Client.SetHeader("Referer", "https://115.com/")
 
-	quotaKey := QuotaKeyForCookie(cookie, accountName)
-	RegisterAccountQuotaAlias(accountName, quotaKey)
 	attachRestyMiddleware(cli, accountName, quotaKey)
 
+	budget.recordUsage(1)
 	if err := cli.CookieCheck(); err != nil {
+		deleteLoginCheckCache(cacheKey)
 		closeSDKClientIdle(cli)
 		return fmt.Errorf("cookie check failed: %w", err)
 	}
 
 	userName := ""
+	budget.recordUsage(1)
 	if userInfo, err := cli.GetUser(); err == nil {
 		userName = userInfo.UserName
 	}
@@ -480,6 +612,14 @@ func (d *Driver115) LoginCheck() error {
 	if oldCli != nil && oldCli != cli {
 		closeSDKClientIdle(oldCli)
 	}
+
+	storeLoginCheckCache(cacheKey, cachedLoginCheckEntry{
+		quotaKey:   quotaKey,
+		userID:     normalizedUID,
+		userName:   finalUserName,
+		appVer:     appVer,
+		verifiedAt: loginCheckNow(),
+	})
 
 	log.Infof("115 Cookie 登录状态校验通过：用户「%s」（客户端 %s）", finalUserName, appVer)
 	return nil
@@ -2977,7 +3117,7 @@ func (d *Driver115) InitClients(cookie string) {
 	}
 
 	opts := []sdkdriver.Option{
-		sdkdriver.WithClient(sdkHTTPClient(proxy)),
+		sdkdriver.WithClient(newSDKHTTPClient(proxy)),
 		sdkdriver.UA(sdkdriver.UA115Disk),
 	}
 	cli := sdkdriver.New(opts...).ImportCredential(&cr)

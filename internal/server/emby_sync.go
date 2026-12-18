@@ -1951,6 +1951,7 @@ func buildDeleteDualDriver(cfg *gcfg.Config, driverName string) (*dualdriver.Dua
 	res, err := dualdriver.ResolveConfiguredDriver(cfg, driverName, dualdriver.ResolveOptions{
 		AllowDefault:         true,
 		SkipPluginLoginCheck: true,
+		SkipLoginCheck:       true,
 	})
 	if err != nil {
 		return nil, err

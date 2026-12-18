@@ -58,6 +58,7 @@ func (l *apiEventLogger) restyAfterResponse(c *resty.Client, resp *resty.Respons
 	statusCode := resp.StatusCode()
 	if statusCode == http.StatusOK {
 		if errCode, ok := detect115JSONKickout(resp.Body()); ok {
+			InvalidateLoginCheckCache(l.quotaKey)
 			notifyCookieFailure(l.accountName, fmt.Sprintf("115 登录失效 (errno=%d)", errCode))
 		}
 		return nil
@@ -70,9 +71,11 @@ func (l *apiEventLogger) restyAfterResponse(c *resty.Client, resp *resty.Respons
 		body = body[:500]
 	}
 	if statusCode == http.StatusMethodNotAllowed || statusCode == http.StatusTooManyRequests {
+		InvalidateLoginCheckCache(l.quotaKey)
 		_ = RecordAccountRateLimited(l.quotaKey)
 	}
 	if shouldDisableCookieResponse(statusCode, body) {
+		InvalidateLoginCheckCache(l.quotaKey)
 		notifyCookieFailure(l.accountName, fmt.Sprintf("HTTP %d %s", statusCode, shortBlockReason(body)))
 	}
 	return nil

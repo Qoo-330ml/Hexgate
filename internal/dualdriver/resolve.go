@@ -13,8 +13,11 @@ import (
 type ResolveOptions struct {
 	// AllowDefault permits resolving a default driver when requestedName is empty.
 	AllowDefault bool
-	// SkipLoginCheck skips dd.LoginCheck() on non-115 plugin drivers (used by callers that check lazily).
+	// SkipPluginLoginCheck skips dd.LoginCheck() on non-115 plugin drivers (used by callers that check lazily).
 	SkipPluginLoginCheck bool
+	// SkipLoginCheck skips dd.LoginCheck() on both non-115 plugin drivers and 115 Cookie drivers
+	// (used by background pollers and lazy callers where the 115 instance already initializes its SDK client).
+	SkipLoginCheck bool
 	// PreferIdle prefers non-busy 115 accounts using IsBusyAccount when selecting a 115 Cookie driver.
 	IsBusyAccount func(string) bool
 	// Fallback115Name is used when a matched CookieEntry has an empty Name.
@@ -46,7 +49,7 @@ func ResolveConfiguredDriver(cfg *gcfg.Config, requestedName string, opts Resolv
 		if err != nil {
 			return nil, fmt.Errorf("初始化存储驱动失败 [%s]: %w", inst.Name, err)
 		}
-		if !opts.SkipPluginLoginCheck {
+		if !opts.SkipPluginLoginCheck && !opts.SkipLoginCheck {
 			if err := dd.LoginCheck(); err != nil {
 				return nil, fmt.Errorf("网盘连接检查失败 [%s]: %w", inst.Name, err)
 			}
@@ -81,8 +84,10 @@ func ResolveConfiguredDriver(cfg *gcfg.Config, requestedName string, opts Resolv
 		if err != nil {
 			return nil, err
 		}
-		if err := dd.LoginCheck(); err != nil {
-			return nil, fmt.Errorf("115 Cookie 登录失败 [%s]: %w", name, err)
+		if !opts.SkipLoginCheck {
+			if err := dd.LoginCheck(); err != nil {
+				return nil, fmt.Errorf("115 Cookie 登录失败 [%s]: %w", name, err)
+			}
 		}
 		cacheKey := fmt.Sprintf("cookie:%d", index)
 		if index < 0 {

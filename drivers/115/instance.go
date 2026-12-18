@@ -169,7 +169,13 @@ func (i *instance115) LoginCheck(_ context.Context) error {
 	if i.driver == nil {
 		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "115 driver uninitialized")
 	}
-	if err := i.driver.LoginCheck(); err != nil {
+	var err error
+	if strings.HasPrefix(strings.TrimSpace(i.cfg.ID), "__probe__-") {
+		err = i.driver.LoginCheckFresh()
+	} else {
+		err = i.driver.LoginCheck()
+	}
+	if err != nil {
 		return map115Error("115 login check", err)
 	}
 	return nil
