@@ -176,9 +176,9 @@ var accountFatalDownloadErrors = []error{
 }
 
 // cookieUncertainDownloadErrors 是“可能是账号侧问题、但换一个接口仍可能成功”的错误：
-// SDK 的 ErrExpiredCookie 判定过宽（响应体含 "cookie"，或 code 401/403/99 都会命中），
-// Android 端点单独异常时 Chrome 通常仍可用，因此允许降级到 Chrome，
-// 但不计入熔断失败（避免把账号侧问题误判成 Android 接口故障）。
+// SDK 的 ErrExpiredCookie 判定较宽（响应体含 "cookie" 或 HTTP 401/403 都会命中；明确的 99/990001
+// 已归类到 ErrNotLogin 走 accountFatalDownloadErrors），Android 端点单独异常时 Chrome 通常仍可用，
+// 因此允许降级到 Chrome，但不计入熔断失败（避免把账号侧问题误判成 Android 接口故障）。
 var cookieUncertainDownloadErrors = []error{
 	sdkdriver.ErrExpiredCookie,
 }

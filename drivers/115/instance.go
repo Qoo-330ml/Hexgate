@@ -30,6 +30,17 @@ type instance115 struct {
 	isGuest bool
 }
 
+const default115APIQPS = 1.0
+
+func resolve115QPS(extra map[string]any, fallback float64, keys ...string) float64 {
+	for _, key := range keys {
+		if qps := extraFloat(extra, key); qps > 0 {
+			return qps
+		}
+	}
+	return fallback
+}
+
 func newInstance115(plugin *Plugin115, cfg vfsplugin.InstanceConfig) (vfsplugin.Instance, error) {
 	if strings.EqualFold(extraString(cfg.Extra, "auth_mode"), "open115") ||
 		(extractCookie(cfg) == "" && extraString(cfg.Extra, "refresh_token") != "") {
@@ -51,6 +62,7 @@ func newInstance115(plugin *Plugin115, cfg vfsplugin.InstanceConfig) (vfsplugin.
 	if err := drv.FromJSON(raw); err != nil {
 		return nil, map115Error("parse 115 cookie", err)
 	}
+	drv.SetQPS(resolve115QPS(cfg.Extra, default115APIQPS, "api_qps", "qps", "download_qps"))
 	// Always initialize the underlying SDK client so List/Stat/Upload/ResolveStream work
 	// immediately after lazy UpsertInstance without requiring an explicit LoginCheck first.
 	drv.InitClients(cookie)

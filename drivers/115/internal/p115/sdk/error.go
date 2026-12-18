@@ -161,11 +161,17 @@ func GetErr(code int, respBody ...string) error {
 func classifyResponseError(code int, body string) error {
 	lower := strings.ToLower(body)
 	switch {
-	case strings.Contains(lower, "errors.aliyun.com") || strings.Contains(lower, "<title>405</title>") || strings.Contains(body, "访问被阻断"):
+	case strings.Contains(lower, "errors.aliyun.com") || strings.Contains(lower, "<title>405</title>") ||
+		strings.Contains(body, "访问被阻断") || strings.Contains(body, "访问的URL可能对网站造成安全威胁"):
 		return ErrRiskBlocked
-	case code == 429 || strings.Contains(body, "请求过于频繁") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many requests"):
+	case code == 429 || strings.Contains(body, "请求过于频繁") || strings.Contains(body, "频率限制") ||
+		strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many requests"):
 		return ErrRateLimited
-	case code == 401 || code == 403 || code == 99 || code == 990001 || strings.Contains(body, "登录已失效") || strings.Contains(lower, "not login") || strings.Contains(lower, "cookie"):
+	case code == 40101035:
+		return ErrDoesLoggedOut
+	case code == 99 || code == 990001:
+		return ErrNotLogin
+	case code == 401 || code == 403 || strings.Contains(body, "登录已失效") || strings.Contains(lower, "not login") || strings.Contains(lower, "cookie"):
 		return ErrExpiredCookie
 	default:
 		return nil

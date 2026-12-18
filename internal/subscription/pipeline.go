@@ -681,6 +681,7 @@ func (s *Service) RunActiveSearchTick(ctx context.Context) ([]SearchDispatchRepo
 // SearchAndDispatchSubscription runs L1 pinned-share check, active source search,
 // candidate matching/ranking, and Cloud-First L2/L3 delivery for a single subscription.
 func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptionID uint, force bool) (*SearchDispatchReport, error) {
+	ctx = withShareListMemo(ctx)
 	sub, err := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, subscriptionID)
 	if err != nil {
 		return nil, err
@@ -714,7 +715,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 			targetProvider = s.delivery.StorageProvider(targetStorageID)
 		}
 		if providerSupportsMutableShareLink(targetProvider) {
-			sw, swErr := s.watchPinnedSharesForSubscription(ctx, sub, media, seasons, false)
+			sw, swErr := s.watchPinnedSharesForSubscription(ctx, sub, media, seasons, false, false, nil)
 			if swErr != nil {
 				report.Warnings = append(report.Warnings, fmt.Sprintf("历史分享自动复查异常: %v", swErr))
 			} else if sw != nil {
@@ -967,6 +968,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 // GrabWantedItemNow manually triggers immediate dispatch for a specific wanted item
 // (optionally forcing a specific candidate_id from the candidate pool).
 func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedID, candidateID uint) (*SearchDispatchReport, error) {
+	ctx = withShareListMemo(ctx)
 	sub, err := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, subscriptionID)
 	if err != nil {
 		return nil, err
@@ -1111,7 +1113,9 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 // RunPinnedShareWatch inspects L1 pinned share links for one subscription (subscriptionID > 0)
 // or all active subscriptions (subscriptionID == 0), transferring only missing episodes.
 func (s *Service) RunPinnedShareWatch(ctx context.Context, subscriptionID uint) (*ShareWatchReport, error) {
+	ctx = withShareListMemo(ctx)
 	report := &ShareWatchReport{}
+	forceCheck := subscriptionID > 0
 	var subs []database.Subscription
 	if subscriptionID > 0 {
 		sub, err := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, subscriptionID)
@@ -1127,10 +1131,14 @@ func (s *Service) RunPinnedShareWatch(ctx context.Context, subscriptionID uint) 
 		}
 	}
 
+	throttledStorages := make(map[string]bool)
 	for i := range subs {
 		sub := &subs[i]
 		shares := unmarshalPinnedShares(sub.PinnedSharesJSON)
 		if len(shares) == 0 {
+			continue
+		}
+		if storageID := s.resolveTargetStorageID(sub); storageID != "" && throttledStorages[storageID] {
 			continue
 		}
 		media, err := s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
@@ -1138,7 +1146,7 @@ func (s *Service) RunPinnedShareWatch(ctx context.Context, subscriptionID uint) 
 			continue
 		}
 		seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, media.ID)
-		subRep, err := s.watchPinnedSharesForSubscription(ctx, sub, media, seasons, true)
+		subRep, err := s.watchPinnedSharesForSubscription(ctx, sub, media, seasons, true, forceCheck, throttledStorages)
 		if err != nil {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("%s: %v", media.Title, err))
 			continue
@@ -1154,7 +1162,7 @@ func (s *Service) RunPinnedShareWatch(ctx context.Context, subscriptionID uint) 
 	return report, nil
 }
 
-func (s *Service) watchPinnedSharesForSubscription(ctx context.Context, sub *database.Subscription, media *database.MediaItem, seasons []database.MediaSeason, allowRelink bool) (*ShareWatchReport, error) {
+func (s *Service) watchPinnedSharesForSubscription(ctx context.Context, sub *database.Subscription, media *database.MediaItem, seasons []database.MediaSeason, allowRelink bool, forceCheck bool, throttledStorages map[string]bool) (*ShareWatchReport, error) {
 	rep := &ShareWatchReport{}
 	if s.delivery == nil {
 		return rep, nil
@@ -1167,6 +1175,9 @@ func (s *Service) watchPinnedSharesForSubscription(ctx context.Context, sub *dat
 	if storageID == "" || !s.delivery.SupportsShareTransfer(storageID) {
 		return rep, nil
 	}
+	if throttledStorages != nil && throttledStorages[storageID] {
+		return rep, nil
+	}
 	storageProvider := s.delivery.StorageProvider(storageID)
 
 	pending, err := s.pendingWantedItems(sub.ID)
@@ -1176,7 +1187,9 @@ func (s *Service) watchPinnedSharesForSubscription(ctx context.Context, sub *dat
 
 	sharesChanged := false
 	allDead := true
-	nowStr := s.now().Format(time.RFC3339)
+	storageThrottled := false
+	now := s.now()
+	nowStr := now.Format(time.RFC3339)
 
 	for idx := range shares {
 		sh := &shares[idx]
@@ -1193,11 +1206,25 @@ func (s *Service) watchPinnedSharesForSubscription(ctx context.Context, sub *dat
 		}
 
 		allDead = false
+		if !forceCheck && !providerSupportsMutableShareLink(shProvider) && strings.TrimSpace(sh.LastCheckedAt) != "" {
+			if lastChecked, pErr := time.Parse(time.RFC3339, strings.TrimSpace(sh.LastCheckedAt)); pErr == nil && now.Sub(lastChecked) < staticPinnedShareRecheckInterval {
+				continue
+			}
+		}
+
 		rep.CheckedShares++
-		entries, shareTitle, listErr := s.delivery.ListShareFiles(ctx, storageID, sh.URL, sh.ReceiveCode)
-		sh.LastCheckedAt = nowStr
-		sharesChanged = true
+		entries, shareTitle, listErr := s.listShareFilesCached(ctx, storageID, shProvider, sh.URL, sh.ReceiveCode, forceCheck)
 		if listErr != nil {
+			if isCloudStorageThrottleError(listErr) {
+				storageThrottled = true
+				if throttledStorages != nil {
+					throttledStorages[storageID] = true
+				}
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("固定分享列举触发存储限流/预算保护，暂停本轮剩余检查(%s): %v", sh.URL, listErr))
+				break
+			}
+			sh.LastCheckedAt = nowStr
+			sharesChanged = true
 			if errors.Is(listErr, ErrShareExpired) || errors.Is(listErr, ErrShareBanned) {
 				if errors.Is(listErr, ErrShareBanned) {
 					sh.Status = "banned"
@@ -1215,6 +1242,8 @@ func (s *Service) watchPinnedSharesForSubscription(ctx context.Context, sub *dat
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("固定分享列举失败(%s): %v", sh.URL, listErr))
 			continue
 		}
+		sh.LastCheckedAt = nowStr
+		sharesChanged = true
 
 		sh.Status = "active"
 		sh.LastFileCount = len(entries)
@@ -1281,6 +1310,13 @@ func (s *Service) watchPinnedSharesForSubscription(ctx context.Context, sub *dat
 				EventType:      "pinned_share_failed",
 				Summary:        fmt.Sprintf("固定分享增量转存失败: %v", tErr),
 			})
+			if isCloudStorageThrottleError(tErr) {
+				storageThrottled = true
+				if throttledStorages != nil {
+					throttledStorages[storageID] = true
+				}
+				break
+			}
 			continue
 		}
 
@@ -1299,7 +1335,7 @@ func (s *Service) watchPinnedSharesForSubscription(ctx context.Context, sub *dat
 	}
 
 	// Check if every share for this provider is now dead -> attempt auto-relink if enabled.
-	if allowRelink && s.shareAutoRelinkEnabled() && len(pending) > 0 {
+	if allowRelink && !storageThrottled && s.shareAutoRelinkEnabled() && len(pending) > 0 {
 		hasAlive := false
 		for _, sh := range shares {
 			if sh.Status != "expired" && sh.Status != "banned" {
@@ -1320,7 +1356,7 @@ func (s *Service) watchPinnedSharesForSubscription(ctx context.Context, sub *dat
 				sub.PinnedSharesJSON = mustMarshalJSON(shares, "[]")
 				_ = s.store.Subscriptions.SaveSubscription(s.store.DB, sub)
 				// Run one immediate follow-up watch on the newly linked share.
-				followUp, _ := s.watchPinnedSharesForSubscription(ctx, sub, media, seasons, false)
+				followUp, _ := s.watchPinnedSharesForSubscription(ctx, sub, media, seasons, false, true, throttledStorages)
 				if followUp != nil {
 					rep.TransferredUnits += followUp.TransferredUnits
 				}
@@ -1516,6 +1552,7 @@ func (s *Service) PollCloudOfflineAttempts(ctx context.Context) (completed int, 
 // ---- Passive Match Hook & Candidate Ranking/Delivery ----
 
 func (s *Service) runPassiveMatchForCandidates(ctx context.Context, candidates []database.ResourceCandidate) (int, []string) {
+	ctx = withShareListMemo(ctx)
 	subs, err := s.store.Subscriptions.ListSubscriptions(s.store.DB, database.SubscriptionStatusActive)
 	if err != nil {
 		return 0, nil
@@ -2077,7 +2114,7 @@ func (s *Service) executeCloudDelivery(
 		}
 		var selectedFileIDs []string
 		// Pre-inspect share files when supported to allow selective episode transfer & detect expired links early.
-		entries, shareTitle, listErr := s.delivery.ListShareFiles(ctx, storageID, sc.cand.DownloadURL, sc.cand.ReceiveCode)
+		entries, shareTitle, listErr := s.listShareFilesCached(ctx, storageID, sc.cand.Provider, sc.cand.DownloadURL, sc.cand.ReceiveCode, false)
 		if listErr != nil {
 			if errors.Is(listErr, ErrShareExpired) || errors.Is(listErr, ErrShareBanned) {
 				_ = s.store.Subscriptions.CreateAttempt(s.store.DB, &database.SubscriptionAttempt{
@@ -2931,6 +2968,161 @@ func providerSupportsMutableShareLink(provider string) bool {
 		return false
 	}
 	return true
+}
+
+const (
+	staticShareListCacheTTL          = 6 * time.Hour
+	staticShareListNegativeTTL       = 30 * time.Minute
+	staticShareListMaxEntries        = 256
+	staticPinnedShareRecheckInterval = 12 * time.Hour
+)
+
+type cachedShareListEntry struct {
+	entries    []ShareFileEntry
+	shareTitle string
+	err        error
+	expiresAt  time.Time
+}
+
+type shareListMemoKey struct{}
+type bypassStaticShareCacheKey struct{}
+
+type shareListMemo struct {
+	mu    sync.Mutex
+	items map[string]cachedShareListEntry
+}
+
+func withShareListMemo(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Value(shareListMemoKey{}).(*shareListMemo); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, shareListMemoKey{}, &shareListMemo{
+		items: make(map[string]cachedShareListEntry),
+	})
+}
+
+// WithBypassStaticShareCache marks a context so process-level static share_list caches
+// perform a live refresh (used by explicit manual pinned-share checks).
+func WithBypassStaticShareCache(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, bypassStaticShareCacheKey{}, true)
+}
+
+// ShouldBypassStaticShareCache reports whether ctx requested bypassing static share_list caches.
+func ShouldBypassStaticShareCache(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(bypassStaticShareCacheKey{}).(bool)
+	return v
+}
+
+func shareListCacheKey(storageID, shareURL, receiveCode string) string {
+	return strings.ToLower(strings.TrimSpace(storageID)) + "|" + strings.TrimSpace(shareURL) + "|" + strings.TrimSpace(receiveCode)
+}
+
+func cloneShareFileEntries(src []ShareFileEntry) []ShareFileEntry {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]ShareFileEntry, len(src))
+	copy(out, src)
+	return out
+}
+
+func isStatic115ShareProvider(provider, storageProvider, shareURL string) bool {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	if p == "" {
+		p = strings.ToLower(strings.TrimSpace(storageProvider))
+	}
+	if p == "" {
+		p = inferProviderFromURL(shareURL)
+	}
+	return p == "115"
+}
+
+func isCacheableShareListError(err error) bool {
+	return errors.Is(err, ErrShareExpired) || errors.Is(err, ErrShareBanned)
+}
+
+func (s *Service) listShareFilesCached(ctx context.Context, storageID, provider, shareURL, receiveCode string, bypassStaticCache bool) ([]ShareFileEntry, string, error) {
+	if s.delivery == nil {
+		return nil, "", ErrDeliveryUnsup
+	}
+	key := shareListCacheKey(storageID, shareURL, receiveCode)
+	now := s.now()
+	isStatic := isStatic115ShareProvider(provider, s.delivery.StorageProvider(storageID), shareURL)
+
+	if !bypassStaticCache {
+		if memo, ok := ctx.Value(shareListMemoKey{}).(*shareListMemo); ok && memo != nil {
+			memo.mu.Lock()
+			if hit, exists := memo.items[key]; exists {
+				memo.mu.Unlock()
+				return cloneShareFileEntries(hit.entries), hit.shareTitle, hit.err
+			}
+			memo.mu.Unlock()
+		}
+		if isStatic {
+			s.shareListCacheMu.Lock()
+			if hit, exists := s.shareListCache[key]; exists && now.Before(hit.expiresAt) {
+				s.shareListCacheMu.Unlock()
+				return cloneShareFileEntries(hit.entries), hit.shareTitle, hit.err
+			}
+			s.shareListCacheMu.Unlock()
+		}
+	}
+
+	callCtx := ctx
+	if bypassStaticCache {
+		callCtx = WithBypassStaticShareCache(ctx)
+	}
+	entries, shareTitle, err := s.delivery.ListShareFiles(callCtx, storageID, shareURL, receiveCode)
+
+	cacheable := err == nil || isCacheableShareListError(err)
+	if cacheable {
+		ttl := staticShareListCacheTTL
+		if err != nil {
+			ttl = staticShareListNegativeTTL
+		}
+		entry := cachedShareListEntry{
+			entries:    cloneShareFileEntries(entries),
+			shareTitle: shareTitle,
+			err:        err,
+			expiresAt:  now.Add(ttl),
+		}
+		if memo, ok := ctx.Value(shareListMemoKey{}).(*shareListMemo); ok && memo != nil {
+			memo.mu.Lock()
+			memo.items[key] = entry
+			memo.mu.Unlock()
+		}
+		if isStatic {
+			s.shareListCacheMu.Lock()
+			if s.shareListCache == nil {
+				s.shareListCache = make(map[string]cachedShareListEntry)
+			}
+			if len(s.shareListCache) >= staticShareListMaxEntries {
+				for k, v := range s.shareListCache {
+					if !now.Before(v.expiresAt) {
+						delete(s.shareListCache, k)
+					}
+				}
+				if len(s.shareListCache) >= staticShareListMaxEntries {
+					for k := range s.shareListCache {
+						delete(s.shareListCache, k)
+						break
+					}
+				}
+			}
+			s.shareListCache[key] = entry
+			s.shareListCacheMu.Unlock()
+		}
+	}
+	return cloneShareFileEntries(entries), shareTitle, err
 }
 
 // rememberGrabbedMutableShare records a successfully transferred TV share link on providers

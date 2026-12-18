@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
 type fakeIncrementalStrmDriver struct {
@@ -17,6 +18,7 @@ type fakeIncrementalStrmDriver struct {
 	lastFileType   int
 	changesCalls   int
 	nextPage       *vfs.ChangePage
+	nextErr        error
 	treeFiles      []vfs.File
 }
 
@@ -43,6 +45,9 @@ func (f *fakeIncrementalStrmDriver) ListChanges(_ context.Context, cursor string
 	f.changesCalls++
 	if cursor == "" {
 		return &vfs.ChangePage{Cursor: "500"}, nil
+	}
+	if f.nextErr != nil {
+		return nil, f.nextErr
 	}
 	return f.nextPage, nil
 }
@@ -152,5 +157,59 @@ func TestStrmIncrementalTrackerLifecycle(t *testing.T) {
 	_, handled, err = tracker.TryIncrementalSync(context.Background(), drv, "115-main", "/video", outDir, true, task, cfg, noopLog)
 	if err != nil || handled {
 		t.Fatalf("expected handled=false fallback on dir rename, got handled=%v err=%v", handled, err)
+	}
+}
+
+func TestStrmIncrementalRateLimitAndNonMediaDeleteDoNotFallback(t *testing.T) {
+	outDir := t.TempDir()
+	drv := &fakeIncrementalStrmDriver{
+		treeFiles: []vfs.File{
+			{ID: "cid_s1", CID: "cid_root", Name: "Show", Path: "video/Show", IsDirFlag: 1},
+			{ID: "f1", CID: "cid_s1", Name: "Show.S01E01.mkv", Path: "video/Show/Show.S01E01.mkv", PickCode: "pc_e1"},
+		},
+	}
+	task := TaskConfig{Name: "TV", Path: "/video", Mode: "skip", StrmFormat: "pickcode"}
+	cfg := GenConfig{RedirectHost: "http://127.0.0.1:2083", MediaExtMap: map[string]bool{".mkv": true, ".mp4": true}}
+	noopLog := func(string, ...interface{}) {}
+
+	startCursor := CaptureStartCursor(context.Background(), drv)
+	stats, err := GenerateForPath(context.Background(), drv, "/video", outDir, task, cfg, noopLog)
+	if err != nil {
+		t.Fatalf("GenerateForPath failed: %v", err)
+	}
+	tracker := NewIncrementalTracker(24 * time.Hour)
+	tracker.RecordFullSyncBaseline("115-main", "/video", outDir, startCursor, stats)
+
+	// 1. Rate-limit / cooldown error on ListChanges must return handled=true + err (NO full-scan fallback).
+	drv.nextErr = vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "115 限流冷却中")
+	_, handled, err := tracker.TryIncrementalSync(context.Background(), drv, "115-main", "/video", outDir, true, task, cfg, noopLog)
+	if !handled || err == nil {
+		t.Fatalf("expected handled=true with rate-limit error to prevent full-scan fallback, got handled=%v err=%v", handled, err)
+	}
+	drv.nextErr = nil
+
+	// 2. Deleting an unindexed non-media file (.nfo / .jpg / .srt) inside a tracked dir must stay incremental.
+	drv.nextPage = &vfs.ChangePage{
+		Cursor: "525",
+		Changes: []vfs.Change{
+			{EventID: 525, Kind: vfs.ChangeRemoved, RemoteID: "f_nfo", ParentID: "cid_s1", Name: "Show.S01E01.nfo"},
+			{EventID: 526, Kind: vfs.ChangeRemoved, RemoteID: "f_jpg", ParentID: "cid_s1", Name: "poster.jpg"},
+		},
+	}
+	inc, handled, err := tracker.TryIncrementalSync(context.Background(), drv, "115-main", "/video", outDir, true, task, cfg, noopLog)
+	if err != nil || !handled || inc == nil || !inc.Incremental {
+		t.Fatalf("expected non-media deletions to stay incremental, got inc=%+v handled=%v err=%v", inc, handled, err)
+	}
+
+	// 3. Deleting an unindexed media file (.mkv) inside a tracked dir still falls back safely.
+	drv.nextPage = &vfs.ChangePage{
+		Cursor: "530",
+		Changes: []vfs.Change{
+			{EventID: 530, Kind: vfs.ChangeRemoved, RemoteID: "f_unknown_mkv", ParentID: "cid_s1", Name: "Show.S01E99.mkv"},
+		},
+	}
+	_, handled, err = tracker.TryIncrementalSync(context.Background(), drv, "115-main", "/video", outDir, true, task, cfg, noopLog)
+	if err != nil || handled {
+		t.Fatalf("expected unindexed media file deletion to trigger fallback, got handled=%v err=%v", handled, err)
 	}
 }

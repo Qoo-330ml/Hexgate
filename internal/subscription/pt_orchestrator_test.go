@@ -3,6 +3,7 @@ package subscription
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -482,4 +483,154 @@ func TestPhase3PTTrialPromotionHRGuardHardlinkStageAndLandingBrake(t *testing.T)
 	}
 	_ = detail
 	_ = store
+}
+
+func TestPollPTAttemptsUploadFailureBackoffAndExhaustion(t *testing.T) {
+	localDownloads := t.TempDir()
+	localStaging := filepath.Join(t.TempDir(), "staging")
+
+	meta := &fakeMetaProvider{
+		details: map[int]*organizer.TMDBSubscriptionDetails{
+			70099: {
+				Kind:             "movie",
+				TMDBID:           70099,
+				Title:            "盗梦空间",
+				OriginalTitle:    "Inception",
+				Year:             2010,
+				OriginalLanguage: "en",
+				Status:           "Released",
+				ReleaseDate:      "2010-07-16",
+			},
+		},
+	}
+	svc, store := newTestService(t, meta)
+
+	cfg := &gcfg.Config{
+		Organizer: gcfg.OrganizerConfig{TMDBAPIKey: "demo"},
+		Subscription: gcfg.SubscriptionConfig{
+			Enabled:                   true,
+			DefaultStorageID:          "115-main",
+			DefaultDownloaderID:       "qb-backoff",
+			StagingDir:                localStaging,
+			CleanupStagingAfterUpload: true,
+			DownloaderPathMappings: []gcfg.DownloaderPathMapping{
+				{DownloaderID: "qb-backoff", RemotePrefix: "/downloads", LocalPrefix: localDownloads},
+			},
+		},
+	}
+	svc.cfgGetter = func() *gcfg.Config { return cfg }
+
+	dl := newFakeDownloaderCatalog()
+	dl.downloaders = []DownloaderInstanceDescriptor{{ID: "qb-backoff", Name: "qB Backoff", PluginType: "qbittorrent"}}
+	delivery := &fakeDeliveryBackend{provider: "115", stageErr: errors.New("temporary upload failure")}
+	svc.SetDownloaderCatalog(dl)
+	svc.SetDeliveryBackend(delivery)
+
+	baseNow := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	svc.SetNowFunc(func() time.Time { return curNow })
+
+	detail, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind:          "movie",
+		TMDBID:        70099,
+		SelectionMode: "smart",
+		DeliveryOrder: []string{"pt_upload"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSubscription: %v", err)
+	}
+
+	hash := "cccccccccccccccccccccccccccccccccccccccc"
+	seed := 50
+	free := 0.0
+	if _, err := svc.IngestSourceItems(context.Background(), "pt-1", []vfsplugin.SourceItem{{
+		ExternalID:     "inc-1",
+		SourceKind:     "magnet",
+		Provider:       "siteA",
+		Title:          "Inception.2010.2160p.WEB-DL.H265.CHS-A",
+		DownloadURL:    "magnet:?xt=urn:btih:" + hash,
+		InfoHash:       hash,
+		TMDBID:         70099,
+		Seeders:        &seed,
+		DownloadFactor: &free,
+	}}, true); err != nil {
+		t.Fatalf("IngestSourceItems: %v", err)
+	}
+
+	seedFile := filepath.Join(localDownloads, "Inception.2010.2160p.mkv")
+	if err := os.WriteFile(seedFile, []byte("inception-bytes"), 0o644); err != nil {
+		t.Fatalf("write seed file: %v", err)
+	}
+	dl.tasks[hash].Progress = 1.0
+	dl.tasks[hash].State = "seeding"
+	dl.tasks[hash].SavePath = "/downloads"
+	dl.tasks[hash].Files = []vfsplugin.DownloaderFile{{Index: 0, Name: "Inception.2010.2160p.mkv", Size: 15, Progress: 1.0, Selected: true}}
+
+	// Attempt 1 fails -> 5m backoff.
+	rep1, err := svc.PollPTAttempts(context.Background())
+	if err != nil || rep1.StagedUploaded != 0 || len(delivery.stageReqs) != 1 {
+		t.Fatalf("expected 1 failed upload attempt, rep=%+v calls=%d err=%v", rep1, len(delivery.stageReqs), err)
+	}
+
+	// Polling 1m and 4m later must NOT call UploadStagedDir again!
+	curNow = baseNow.Add(1 * time.Minute)
+	_, _ = svc.PollPTAttempts(context.Background())
+	curNow = baseNow.Add(4 * time.Minute)
+	_, _ = svc.PollPTAttempts(context.Background())
+	if len(delivery.stageReqs) != 1 {
+		t.Fatalf("expected backoff to suppress 1m/4m retries, got %d upload calls", len(delivery.stageReqs))
+	}
+
+	// At +5m -> retry 2 runs and fails -> 10m backoff (next at +15m).
+	curNow = baseNow.Add(5 * time.Minute)
+	_, _ = svc.PollPTAttempts(context.Background())
+	if len(delivery.stageReqs) != 2 {
+		t.Fatalf("expected retry 2 at +5m, got %d calls", len(delivery.stageReqs))
+	}
+	curNow = baseNow.Add(14 * time.Minute)
+	_, _ = svc.PollPTAttempts(context.Background())
+	if len(delivery.stageReqs) != 2 {
+		t.Fatalf("expected 10m backoff after retry 2, got %d calls", len(delivery.stageReqs))
+	}
+
+	// Retry 3 hits 115 rate limit -> backoff floored at >= 30m (next at +45m).
+	delivery.stageErr = vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "115 rate limit exceeded")
+	curNow = baseNow.Add(15 * time.Minute)
+	_, _ = svc.PollPTAttempts(context.Background())
+	if len(delivery.stageReqs) != 3 {
+		t.Fatalf("expected retry 3 at +15m, got %d calls", len(delivery.stageReqs))
+	}
+	curNow = baseNow.Add(40 * time.Minute)
+	_, _ = svc.PollPTAttempts(context.Background())
+	if len(delivery.stageReqs) != 3 {
+		t.Fatalf("expected >=30m backoff on rate-limit error, got %d calls at +25m", len(delivery.stageReqs))
+	}
+
+	// Exhaust remaining retries up to maxPTUploadRetries.
+	for i := 4; i <= maxPTUploadRetries; i++ {
+		curNow = curNow.Add(5 * time.Hour)
+		_, _ = svc.PollPTAttempts(context.Background())
+	}
+	if len(delivery.stageReqs) != maxPTUploadRetries {
+		t.Fatalf("expected exactly %d total upload attempts before exhaustion, got %d", maxPTUploadRetries, len(delivery.stageReqs))
+	}
+
+	// Further polls after exhaustion must never upload again.
+	curNow = curNow.Add(24 * time.Hour)
+	_, _ = svc.PollPTAttempts(context.Background())
+	if len(delivery.stageReqs) != maxPTUploadRetries {
+		t.Fatalf("expected no uploads after exhaustion, got %d", len(delivery.stageReqs))
+	}
+
+	attempts, err := store.Subscriptions.ListAttemptsBySubscription(store.DB, detail.ID, 10)
+	if err != nil || len(attempts) == 0 {
+		t.Fatalf("load attempts: %v", err)
+	}
+	if attempts[0].Status != database.AttemptStatusFailed || attempts[0].UploadRetryCount != maxPTUploadRetries {
+		t.Fatalf("expected failed attempt with UploadRetryCount=%d, got status=%s count=%d", maxPTUploadRetries, attempts[0].Status, attempts[0].UploadRetryCount)
+	}
+	after, err := svc.GetSubscriptionDetail(detail.ID)
+	if err != nil || len(after.WantedItems) != 1 || after.WantedItems[0].Status != database.WantedStatusWanted {
+		t.Fatalf("expected wanted unit restored from uploading to wanted after exhaustion, got %+v err=%v", after.WantedItems, err)
+	}
 }

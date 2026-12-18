@@ -602,6 +602,26 @@ func runQueuedStrmTask(ctx context.Context, taskIndex int) error {
 	}
 }
 
+func runQueuedIncrementalStrmTask(ctx context.Context, taskIndex int) error {
+	loggedWait := false
+	for {
+		err := runStrmTaskIncrementalBlocking(ctx, taskIndex)
+		if !isTaskAlreadyRunningError(err) {
+			return err
+		}
+		if !loggedWait {
+			hexlog.New("info", "strm", "strm.life_event_wait").
+				Narrative("已有 STRM 任务正在运行，生活事件触发的增量 STRM（任务 #%d）正在排队等待", taskIndex).
+				Group("排队", hexlog.Mono("STRM 任务", fmt.Sprintf("#%d", taskIndex))).
+				Emit(store)
+			loggedWait = true
+		}
+		if err := sleepOrDone(ctx, 5*time.Second); err != nil {
+			return err
+		}
+	}
+}
+
 func isTaskAlreadyRunningError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "正在运行")
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
@@ -68,5 +69,30 @@ func TestUploaderResolveAndEnsureDirUsesGetFileByPath(t *testing.T) {
 	}
 	if drv.getByPathCalls != 1 || drv.listCalls != 0 {
 		t.Fatalf("expected 1 GetFileByPath and 0 ListFiles, got getByPath=%d list=%d", drv.getByPathCalls, drv.listCalls)
+	}
+}
+
+type mockExportTrackingUploadDriver struct {
+	mockUploadPathDriver
+	exportCalls int
+}
+
+func (m *mockExportTrackingUploadDriver) ExportDirTree(_ context.Context, _ string, _ time.Duration) ([]string, error) {
+	m.exportCalls++
+	return []string{"/video/Show"}, nil
+}
+
+func TestBuildRemotePathIndexSkipsExportDirTree(t *testing.T) {
+	u := &Uploader{}
+	drv := &mockExportTrackingUploadDriver{}
+	idx, err := u.buildRemotePathIndex(context.Background(), drv, "/video", "cid_root")
+	if err != nil {
+		t.Fatalf("buildRemotePathIndex failed: %v", err)
+	}
+	if drv.exportCalls != 0 {
+		t.Fatalf("buildRemotePathIndex must not invoke dead ExportDirTree, got %d calls", drv.exportCalls)
+	}
+	if gotID, ok := idx.getDirID("/video"); !ok || gotID != "cid_root" {
+		t.Fatalf("expected root dir ID cached as cid_root, got id=%q ok=%v", gotID, ok)
 	}
 }

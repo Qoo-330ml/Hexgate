@@ -37,6 +37,8 @@ type Service struct {
 	mountRootsProvider   func() []string
 	learnedMappingsMu    sync.RWMutex
 	learnedPathMappings  []gcfg.DownloaderPathMapping
+	shareListCacheMu     sync.Mutex
+	shareListCache       map[string]cachedShareListEntry
 }
 
 func NewService(store *database.Store, meta MetadataProvider, cfgGetter ConfigProvider) *Service {

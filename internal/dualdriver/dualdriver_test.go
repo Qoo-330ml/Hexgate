@@ -321,3 +321,35 @@ func TestDualDriverListChangesGetDirByPathAndTypeFilter(t *testing.T) {
 		t.Fatalf("unexpected ChangePage: %+v", page)
 	}
 }
+
+type stubCountingLongActionVFSDriver struct {
+	stubLongActionVFSDriver
+	actions []string
+}
+
+func (s *stubCountingLongActionVFSDriver) ExecuteAction(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error) {
+	s.actions = append(s.actions, actionID)
+	return s.stubLongActionVFSDriver.ExecuteAction(ctx, actionID, params)
+}
+
+func (s *stubCountingLongActionVFSDriver) ExecuteActionLong(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error) {
+	s.actions = append(s.actions, actionID)
+	return s.stubLongActionVFSDriver.ExecuteActionLong(ctx, actionID, params)
+}
+
+func TestExportStrmDirTreeEntriesWithTypeAbortsFallbackOnRateLimit(t *testing.T) {
+	stub := &stubCountingLongActionVFSDriver{
+		stubLongActionVFSDriver: stubLongActionVFSDriver{
+			stubVFSDriver: stubVFSDriver{kind: vfs.Kind115, name: "acc115"},
+			err:           vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "115 限流冷却中"),
+		},
+	}
+	d := NewVFSDriver(stub)
+	_, err := d.ExportStrmDirTreeEntriesWithType(context.Background(), "cid_root", "/video", 30*time.Second, 4)
+	if err == nil {
+		t.Fatal("expected rate-limit error to propagate")
+	}
+	if len(stub.actions) != 1 || stub.actions[0] != "export_strm_dir_tree" {
+		t.Fatalf("expected NO fallback export after rate limit, got actions=%v", stub.actions)
+	}
+}

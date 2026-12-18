@@ -372,13 +372,6 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 		} else if poolDailyBudget > 0 {
 			p115.SetAccountDailyBudget(quotaKey, poolDailyBudget)
 		}
-		if qps := extraFloat(instCfg.Extra, "download_qps"); qps > 0 {
-			d.SetQPS(qps)
-		} else if qps := extraFloat(instCfg.Extra, "qps"); qps > 0 {
-			d.SetQPS(qps)
-		} else if poolQPS := extraFloat(cfg.Extra, "download_qps"); poolQPS > 0 {
-			d.SetQPS(poolQPS)
-		}
 		raw, _ := json.Marshal(map[string]string{"cookie": cookie})
 		if err := d.FromJSON(raw); err != nil {
 			if is115SecurityBlockFailure(err) {
@@ -386,6 +379,8 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 			}
 			continue
 		}
+		poolFallbackQPS := resolve115QPS(cfg.Extra, default115APIQPS, "download_qps", "api_qps", "qps")
+		d.SetQPS(resolve115QPS(instCfg.Extra, poolFallbackQPS, "download_qps", "qps", "api_qps"))
 		if skipLoginCheck || extraBool(instCfg.Extra, "skip_login_check") {
 			d.InitClients(cookie)
 		} else {

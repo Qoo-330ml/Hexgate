@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -314,5 +316,173 @@ func TestSyncStreamPoolKeepsAccountsDuringRateLimitCooldown(t *testing.T) {
 	}
 	if len(plug.guestEntries) != 1 {
 		t.Fatalf("expected guest account retained in pool during cooldown, got %d entries", len(plug.guestEntries))
+	}
+}
+
+func TestNewInstance115AppliesDefaultAndConfiguredQPS(t *testing.T) {
+	plug := NewPlugin115(t.TempDir(), nil)
+	defer plug.Close()
+
+	instDefault, err := newInstance115(plug, vfsplugin.InstanceConfig{
+		ID:      "inst-default-qps",
+		Name:    "qps-default",
+		Type:    "115",
+		Enabled: true,
+		Token:   "UID=66778801_A1_1710000000; CID=c1; SEID=s1; KID=k1",
+	})
+	if err != nil {
+		t.Fatalf("newInstance115 default failed: %v", err)
+	}
+	uDefault := instDefault.(instance115Uploader)
+	defer uDefault.Close()
+	if got := uDefault.driver.GetQPS(); got != default115APIQPS {
+		t.Fatalf("expected default QPS=%v, got %v", default115APIQPS, got)
+	}
+
+	instCustom, err := newInstance115(plug, vfsplugin.InstanceConfig{
+		ID:      "inst-custom-qps",
+		Name:    "qps-custom",
+		Type:    "115",
+		Enabled: true,
+		Token:   "UID=66778802_A1_1710000000; CID=c1; SEID=s1; KID=k1",
+		Extra:   map[string]any{"api_qps": 2.5},
+	})
+	if err != nil {
+		t.Fatalf("newInstance115 custom failed: %v", err)
+	}
+	uCustom := instCustom.(instance115Uploader)
+	defer uCustom.Close()
+	if got := uCustom.driver.GetQPS(); got != 2.5 {
+		t.Fatalf("expected custom QPS=2.5, got %v", got)
+	}
+}
+
+type blockingLookupAdapter struct {
+	mu                sync.Mutex
+	sourceCalls       atomic.Int32
+	guestLookupCounts map[string]int
+	transferCalls     atomic.Int32
+	started           chan struct{}
+	release           chan struct{}
+	startOnce         sync.Once
+}
+
+func (b *blockingLookupAdapter) GetFileInfo(_ context.Context, _ string, path string) (*models.File, error) {
+	b.sourceCalls.Add(1)
+	return &models.File{
+		ID:       "src-1",
+		Name:     "movie.mkv",
+		Path:     clean115Path(path),
+		Size:     4096,
+		Sha1:     "ABCDEF1234",
+		PickCode: "pc-src",
+	}, nil
+}
+
+func (b *blockingLookupAdapter) GetAccountFileInfo(_ context.Context, accountName, _ string) (*models.File, error) {
+	b.mu.Lock()
+	b.guestLookupCounts[accountName]++
+	b.mu.Unlock()
+	if accountName == "target-g1" {
+		b.startOnce.Do(func() {
+			close(b.started)
+			<-b.release
+		})
+	}
+	return nil, errors.New("not found")
+}
+
+func (b *blockingLookupAdapter) EnsureDir(_ context.Context, _, dirPath string) (*models.File, error) {
+	return &models.File{ID: "dir-1", Name: "Hexgate", Path: clean115Path(dirPath), IsDirFlag: 1}, nil
+}
+
+func (b *blockingLookupAdapter) InstantTransferToAccount(_ context.Context, opts InstantTransferOptions) (*models.File, error) {
+	b.transferCalls.Add(1)
+	return &models.File{
+		ID:       "fid-new",
+		Name:     opts.Filename,
+		Size:     opts.Size,
+		Sha1:     opts.Sha1,
+		PickCode: "pc-new",
+	}, nil
+}
+
+func (b *blockingLookupAdapter) GetDownloadInfo(_ context.Context, accountName, pickCode, _ string) (*models.DownloadInfo, error) {
+	return &models.DownloadInfo{
+		URL:      "https://cdn.example.test/" + accountName + "/" + pickCode + ".mkv?t=1999999999",
+		FileName: "movie.mkv",
+		PickCode: pickCode,
+	}, nil
+}
+
+func TestInstantTransferCoalescesLookupsAndSkipsPublicPoolRemoteFanout(t *testing.T) {
+	plug := NewPlugin115(t.TempDir(), nil)
+	defer plug.Close()
+
+	plug.poolMu.Lock()
+	plug.guestEntries = []*poolGuestEntry{
+		{name: "target-g1", uid: "5001"},
+		{name: "pub-g2", uid: "5002"},
+		{name: "pub-g3", uid: "5003"},
+		{name: "pub-g4", uid: "5004"},
+	}
+	plug.poolMu.Unlock()
+
+	adapter := &blockingLookupAdapter{
+		guestLookupCounts: make(map[string]int),
+		started:           make(chan struct{}),
+		release:           make(chan struct{}),
+	}
+
+	const concurrency = 5
+	var wg sync.WaitGroup
+	errs := make(chan error, concurrency)
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := plug.getRedirectUrlByInstantTransferWithAdapter(
+				context.Background(),
+				adapter,
+				"main",
+				[]*poolGuestEntry{{name: "target-g1", uid: "5001"}},
+				"/Movies/movie.mkv",
+				"movie.mkv",
+				"Infuse/8",
+			)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if res == nil || res.targetURL == "" {
+				errs <- errors.New("empty url")
+			}
+		}()
+	}
+
+	<-adapter.started
+	time.Sleep(20 * time.Millisecond)
+	close(adapter.release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent instant transfer failed: %v", err)
+	}
+
+	if adapter.sourceCalls.Load() != 1 {
+		t.Fatalf("expected singleflight source GetFileInfo=1, got %d", adapter.sourceCalls.Load())
+	}
+	if adapter.transferCalls.Load() != 1 {
+		t.Fatalf("expected singleflight InstantTransferToAccount=1, got %d", adapter.transferCalls.Load())
+	}
+	adapter.mu.Lock()
+	defer adapter.mu.Unlock()
+	if adapter.guestLookupCounts["target-g1"] != 1 {
+		t.Fatalf("expected target-g1 lookup coalesced to 1, got %d", adapter.guestLookupCounts["target-g1"])
+	}
+	for _, extraGuest := range []string{"pub-g2", "pub-g3", "pub-g4"} {
+		if adapter.guestLookupCounts[extraGuest] != 0 {
+			t.Fatalf("must not remotely probe uncached public pool guest %s, got %d calls", extraGuest, adapter.guestLookupCounts[extraGuest])
+		}
 	}
 }

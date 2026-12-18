@@ -64,7 +64,7 @@ const (
 	FileOrderBySize = "file_size"
 	FileOrderByName = "file_name"
 
-	FileListLimit = int64(56)
+	FileListLimit = int64(MaxDirPageLimit)
 )
 
 // GetFileOption get file options
@@ -165,7 +165,7 @@ func DefaultGetFileOptions() *GetFileOption {
 	return &GetFileOption{
 		order:    FileOrderByTime,
 		asc:      "1",
-		pageSize: int64(56),
+		pageSize: FileListLimit,
 		offset:   int64(0),
 		showDir:  "1",
 		apiURL:   ApiFileList,

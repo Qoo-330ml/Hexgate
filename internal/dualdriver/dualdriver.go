@@ -3,7 +3,6 @@ package dualdriver
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -359,7 +358,7 @@ func (d *DualDriver) ExportStrmDirTreeEntriesWithType(ctx context.Context, dirID
 					return out, nil
 				}
 			}
-			if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			if err != nil && vfs.ShouldAbortFallback(err) {
 				return nil, err
 			}
 		}

@@ -47,10 +47,6 @@ type uploadStrmGenerateDriver interface {
 	ExportDirTreeEntries(ctx context.Context, dirID, rootPath string, timeout time.Duration) ([]vfs.File, error)
 }
 
-type dirTreeExporter interface {
-	ExportDirTree(ctx context.Context, dirID string, timeout time.Duration) ([]string, error)
-}
-
 type rapidUploadCapability interface {
 	SupportsRapidUpload() bool
 }
@@ -160,7 +156,6 @@ func (u *Uploader) SetPostUploadHooks(
 }
 
 type remotePathIndex struct {
-	treeDirs      map[string]bool
 	dirIDCache    map[string]string
 	childrenCache map[string]map[string]*vfs.File
 	checkedDirs   map[string]bool
@@ -168,7 +163,6 @@ type remotePathIndex struct {
 
 func newRemotePathIndex(rootPath, rootDirID string) *remotePathIndex {
 	idx := &remotePathIndex{
-		treeDirs:      make(map[string]bool),
 		dirIDCache:    make(map[string]string),
 		childrenCache: make(map[string]map[string]*vfs.File),
 		checkedDirs:   make(map[string]bool),
@@ -194,42 +188,6 @@ func (i *remotePathIndex) getDirID(path string) (string, bool) {
 	path = normalizeRemotePath(path)
 	dirID, ok := i.dirIDCache[path]
 	return dirID, ok
-}
-
-func (i *remotePathIndex) loadTree(paths []string) {
-	for _, p := range paths {
-		clean := normalizeRemotePath(p)
-		if clean == "" {
-			continue
-		}
-		cur := clean
-		for {
-			i.treeDirs[cur] = true
-			if cur == "" {
-				break
-			}
-			parent := filepath.Dir(cur)
-			parent = normalizeRemotePath(parent)
-			if parent == cur || parent == "." {
-				if parent != "" {
-					i.treeDirs[parent] = true
-				}
-				break
-			}
-			cur = parent
-		}
-	}
-}
-
-func (i *remotePathIndex) mayContainDir(path string) bool {
-	path = normalizeRemotePath(path)
-	if path == "" {
-		return true
-	}
-	if len(i.treeDirs) == 0 {
-		return true
-	}
-	return i.treeDirs[path]
 }
 
 func (i *remotePathIndex) markChecked(path string) {
@@ -584,23 +542,10 @@ func (u *Uploader) listRemoteFiles(ctx context.Context, d UploadDriver, dirID st
 	return result, nil
 }
 
-func (u *Uploader) buildRemotePathIndex(ctx context.Context, d UploadDriver, rootRemotePath, rootDirID string) (*remotePathIndex, error) {
-	idx := newRemotePathIndex(rootRemotePath, rootDirID)
-	_, storageType := driverStorageMeta(d)
-	if isCustomVFSStorage(storageType) {
-		return idx, nil
-	}
-	exporter, ok := d.(dirTreeExporter)
-	if !ok {
-		return idx, nil
-	}
-
-	paths, err := exporter.ExportDirTree(ctx, rootDirID, 5*time.Minute)
-	if err != nil {
-		return idx, err
-	}
-	idx.loadTree(paths)
-	return idx, nil
+func (u *Uploader) buildRemotePathIndex(_ context.Context, _ UploadDriver, rootRemotePath, rootDirID string) (*remotePathIndex, error) {
+	// 目标目录与子目录在上传阶段按需通过 ensureRemoteDir / listRemoteChildren 懒加载并缓存，
+	// 不再每次上传或单文件重试都触发重型 115 ExportDirTree 全库导出。
+	return newRemotePathIndex(rootRemotePath, rootDirID), nil
 }
 
 func groupIndexedFilesByDir(files []indexedFile, remoteRoot string) map[string][]indexedFile {

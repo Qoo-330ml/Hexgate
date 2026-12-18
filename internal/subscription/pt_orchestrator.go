@@ -918,6 +918,9 @@ func (s *Service) PollPTAttempts(ctx context.Context) (*PTPollReport, error) {
 		if att.InfoHash == "" || att.DownloaderID == "" {
 			continue
 		}
+		if att.Status == database.AttemptStatusActive && att.NextUploadRetry != nil && now.Before(*att.NextUploadRetry) {
+			continue
+		}
 
 		// High-frequency poll uses include_files=false to avoid unnecessary disk IO on downloader.
 		task, tErr := s.downloaders.GetTorrent(ctx, att.DownloaderID, vfsplugin.DownloaderGetRequest{
@@ -1389,12 +1392,21 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 	if !localReadable {
 		reason := fmt.Sprintf("下载已完成但宿主机落点不可读（%s -> %s），暂停上传等待修复挂载", savePath, localSaveDir)
 		s.recordLandingBrake(att.DownloaderID, localSaveDir, reason)
+		nextRetry := s.now().Add(ptNonUploadFailureCooldown)
+		att.NextUploadRetry = &nextRetry
+		att.FailureReason = reason
+		_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
 		return false, fmt.Errorf("%w: %s", ErrLandingBrake, reason)
 	}
 	s.clearLandingBrake(att.DownloaderID, localSaveDir)
 
 	if len(sourceFiles) == 0 {
-		return false, fmt.Errorf("未在落点目录找到可上传的媒体文件: %s", localSaveDir)
+		reason := fmt.Sprintf("未在落点目录找到可上传的媒体文件: %s", localSaveDir)
+		nextRetry := s.now().Add(ptNonUploadFailureCooldown)
+		att.NextUploadRetry = &nextRetry
+		att.FailureReason = reason
+		_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
+		return false, errors.New(reason)
 	}
 
 	stagingRoot, autoStaging := s.resolveStagingRoot(localSaveDir)
@@ -1541,14 +1553,44 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 	}
 	outcome, uErr := s.delivery.UploadStagedDir(ctx, uploadReq)
 	if uErr != nil {
-		att.Status = database.AttemptStatusActive // allow retry on next poll
+		nowRetry := s.now()
+		att.UploadRetryCount++
+		if att.UploadRetryCount >= maxPTUploadRetries {
+			att.Status = database.AttemptStatusFailed
+			att.NextUploadRetry = nil
+			att.FailureReason = fmt.Sprintf("PT 暂存上传连续失败 %d 次已停止自动重试（原做种文件完好）: %v", att.UploadRetryCount, uErr)
+			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
+			s.releaseEpisodeClaimsByAttempt(att.ID)
+			if len(activeUnitIDs) > 0 {
+				nextSearch := nowRetry.Add(24 * time.Hour)
+				_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).
+					Where("id IN ? AND status = ?", activeUnitIDs, database.WantedStatusUploading).
+					Updates(map[string]any{
+						"status":            database.WantedStatusWanted,
+						"active_attempt_id": nil,
+						"next_search_at":    &nextSearch,
+						"updated_at":        nowRetry,
+					}).Error
+			}
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: sub.ID,
+				EventType:      "pt_upload_exhausted",
+				DedupeKey:      fmt.Sprintf("pt_upload_exhausted:%d:%d", sub.ID, att.ID),
+				Summary:        att.FailureReason,
+			})
+			return false, uErr
+		}
+		delay := ptUploadRetryBackoff(att.UploadRetryCount, uErr)
+		nextRetry := nowRetry.Add(delay)
+		att.Status = database.AttemptStatusActive // retry after exponential backoff
+		att.NextUploadRetry = &nextRetry
 		att.FailureReason = uErr.Error()
 		_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
 		_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 			SubscriptionID: sub.ID,
 			EventType:      "pt_upload_failed",
 			DedupeKey:      fmt.Sprintf("pt_upload_fail:%d:%d", sub.ID, att.ID),
-			Summary:        fmt.Sprintf("PT 暂存上传至云盘失败（保留暂存待重试）: %v", uErr),
+			Summary:        fmt.Sprintf("PT 暂存上传至云盘失败（第 %d/%d 次，%s 后退避重试，原做种文件完好）: %v", att.UploadRetryCount, maxPTUploadRetries, delay.Round(time.Minute), uErr),
 		})
 		return false, uErr
 	}
@@ -1561,6 +1603,8 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 	}
 
 	att.FailureReason = ""
+	att.UploadRetryCount = 0
+	att.NextUploadRetry = nil
 	if autoDeleteSeed && att.OwnedByHexgate {
 		att.Status = database.AttemptStatusCleanupPending
 	} else {
@@ -1901,4 +1945,71 @@ func copyFilePreservingSource(src, dst string) error {
 		return err
 	}
 	return out.Sync()
+}
+
+const (
+	maxPTUploadRetries         = 12
+	ptUploadRetryBaseBackoff   = 5 * time.Minute
+	ptUploadRetryMaxBackoff    = 4 * time.Hour
+	ptUploadThrottleMinBackoff = 30 * time.Minute
+	ptNonUploadFailureCooldown = 15 * time.Minute
+)
+
+func isCloudStorageThrottleError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrQuotaExceeded) {
+		return true
+	}
+	var pe *vfsplugin.PluginError
+	if errors.As(err, &pe) && pe != nil {
+		switch pe.Code {
+		case vfsplugin.ErrCodeRateLimited, vfsplugin.ErrCodeRiskBlocked, vfsplugin.ErrCodeAuth:
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"rate limit",
+		"too many requests",
+		"429",
+		"频率",
+		"过于频繁",
+		"冷却",
+		"预算",
+		"budget",
+		"风控",
+		"安全威胁",
+		"阻断",
+		"risk_blocked",
+		"quota",
+		"空间不足",
+		"cookie",
+		"未登录",
+		"not login",
+		"auth_required",
+	} {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func ptUploadRetryBackoff(retryCount int, err error) time.Duration {
+	if retryCount < 1 {
+		retryCount = 1
+	}
+	delay := ptUploadRetryBaseBackoff
+	for i := 1; i < retryCount && delay < ptUploadRetryMaxBackoff; i++ {
+		delay *= 2
+	}
+	if delay > ptUploadRetryMaxBackoff {
+		delay = ptUploadRetryMaxBackoff
+	}
+	if isCloudStorageThrottleError(err) && delay < ptUploadThrottleMinBackoff {
+		delay = ptUploadThrottleMinBackoff
+	}
+	return delay
 }

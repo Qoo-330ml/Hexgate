@@ -239,6 +239,8 @@ type SubscriptionAttempt struct {
 	ReplacedAttemptID    *uint      `gorm:"index:idx_attempts_replaced" json:"replaced_attempt_id"`
 	LastDownloadedBytes  int64      `json:"last_downloaded_bytes"`
 	StalledSince         *time.Time `json:"stalled_since"`
+	UploadRetryCount     int        `json:"upload_retry_count"`
+	NextUploadRetry      *time.Time `json:"next_upload_retry,omitempty"`
 	QualityJSON          string     `gorm:"type:text" json:"quality_json"`
 	FailureReason        string     `gorm:"size:512" json:"failure_reason"`
 	Blacklisted          bool       `gorm:"index:idx_attempts_blacklisted" json:"blacklisted"`

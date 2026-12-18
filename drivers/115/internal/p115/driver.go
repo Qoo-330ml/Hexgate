@@ -151,6 +151,13 @@ func (d *Driver115) GetAccountName() string {
 	return v
 }
 
+func (d *Driver115) GetQPS() float64 {
+	d.mu.RLock()
+	v := d.qps
+	d.mu.RUnlock()
+	return v
+}
+
 func (d *Driver115) GetUserID() string {
 	d.mu.RLock()
 	v := d.userID
@@ -242,6 +249,9 @@ func (d *Driver115) directHTTPClient(streaming bool) *http.Client {
 }
 
 func (d *Driver115) waitDirectAPILimit(ctx context.Context) error {
+	if err := getOrCreateAccountBudget(d.GetQuotaKey()).acquire(false); err != nil {
+		return err
+	}
 	d.mu.RLock()
 	limiter := d.apiLimiter
 	d.mu.RUnlock()
@@ -249,6 +259,31 @@ func (d *Driver115) waitDirectAPILimit(ctx context.Context) error {
 		return nil
 	}
 	return limiter.Wait(ctx)
+}
+
+// observeDirectHTTPResponse feeds direct-HTTP responses through the same cooldown/kickout
+// inspection as resty SDK calls and returns a typed error on rate-limit, risk-block, or auth failure.
+func (d *Driver115) observeDirectHTTPResponse(statusCode int, body []byte) error {
+	_, accountName := d.currentCookieAndAccount()
+	observe115HTTPResponse(accountName, d.GetQuotaKey(), statusCode, body)
+	if isRisk, _, hit := detect115ResponseRateLimitOrRisk(body); hit {
+		if isRisk {
+			return fmt.Errorf("%w (HTTP %d)", sdkdriver.ErrRiskBlocked, statusCode)
+		}
+		return fmt.Errorf("%w (HTTP %d)", sdkdriver.ErrRateLimited, statusCode)
+	}
+	switch statusCode {
+	case http.StatusMethodNotAllowed:
+		return fmt.Errorf("%w (HTTP 405)", sdkdriver.ErrRiskBlocked)
+	case http.StatusTooManyRequests:
+		return fmt.Errorf("%w (HTTP 429)", sdkdriver.ErrRateLimited)
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return fmt.Errorf("%w (HTTP %d)", sdkdriver.ErrExpiredCookie, statusCode)
+	}
+	if code, ok := detect115JSONKickout(body); ok {
+		return fmt.Errorf("%w (errno=%d)", sdkdriver.ErrNotLogin, code)
+	}
+	return nil
 }
 
 func (d *Driver115) currentCookieAndAccount() (string, string) {
@@ -779,27 +814,7 @@ func (d *Driver115) getSDKClientBG() (*sdkdriver.Pan115Client, error) {
 }
 
 func (d *Driver115) ListFiles(ctx context.Context, dirID string) ([]models.File, error) {
-	if dirID == "" {
-		dirID = "0"
-	}
-
-	client, err := d.getSDKClient(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("sdk client not initialized: %w", err)
-	}
-
-	sdkFiles, err := client.List(dirID)
-	if err != nil {
-		return nil, fmt.Errorf("list files failed: %w", err)
-	}
-	if sdkFiles == nil {
-		return nil, nil
-	}
-	result := make([]models.File, 0, len(*sdkFiles))
-	for _, f := range *sdkFiles {
-		result = append(result, sdkFileToModel(f))
-	}
-	return result, nil
+	return d.ListWithLimit(ctx, dirID, sdkdriver.MaxDirPageLimit)
 }
 
 func (d *Driver115) ListFilesSearch(ctx context.Context, dirID, searchValue string) ([]models.File, error) {
@@ -861,6 +876,9 @@ func (d *Driver115) ExportDirTree(ctx context.Context, dirID string, timeout tim
 
 		result, err := d.httpGetExportDirStatus(ctx, exportID)
 		if err != nil {
+			if skipExportDirTreeHTTPFallback(ctx, err) {
+				return nil, fmt.Errorf("查询 115 目录树导出状态中止: %w", err)
+			}
 			log.Warnf("查询 115 目录树导出状态失败，将继续重试：%v", err)
 			continue
 		}
@@ -1175,7 +1193,7 @@ func (d *Driver115) walkFlatTreeEntriesWithType(
 		if err != nil {
 			return false, fmt.Errorf("sdk client not initialized: %w", err)
 		}
-		pageFiles, rawCount, totalCount, nextOffset, err := client.ListFlatPageWithType(dirID, offset, sdkdriver.MaxDirPageLimit, fileType)
+		pageFiles, rawCount, totalCount, nextOffset, err := client.ListFlatPageWithTypeContext(ctx, dirID, offset, sdkdriver.MaxDirPageLimit, fileType)
 		if err != nil {
 			return false, fmt.Errorf("扁平拉取文件列表失败 (offset=%d): %w", offset, err)
 		}
@@ -1364,7 +1382,7 @@ func (d *Driver115) WalkDownloadDirEntries(ctx context.Context, dirPickCode, roo
 	if flatErr == nil {
 		return nil
 	}
-	if emitted > 0 || errors.Is(flatErr, context.Canceled) || errors.Is(flatErr, context.DeadlineExceeded) {
+	if emitted > 0 || skipExportDirTreeHTTPFallback(ctx, flatErr) {
 		return flatErr
 	}
 	log.Warnf("扁平遍历下载目录失败，回退常规目录列表：%v", flatErr)
@@ -1449,7 +1467,7 @@ func (d *Driver115) ListFilesByDirPickCode(ctx context.Context, dirPickCode stri
 				flatErr = err
 				break
 			}
-			pageFiles, rawCount, totalCount, nextOffset, err := client.ListFlatPage(dirID, offset, sdkdriver.MaxDirPageLimit)
+			pageFiles, rawCount, totalCount, nextOffset, err := client.ListFlatPageWithTypeContext(ctx, dirID, offset, sdkdriver.MaxDirPageLimit, 0)
 			if err != nil {
 				flatErr = err
 				break
@@ -1468,7 +1486,7 @@ func (d *Driver115) ListFilesByDirPickCode(ctx context.Context, dirPickCode stri
 		if flatErr == nil {
 			return result, nil
 		}
-		if errors.Is(flatErr, context.Canceled) || errors.Is(flatErr, context.DeadlineExceeded) {
+		if skipExportDirTreeHTTPFallback(ctx, flatErr) {
 			return nil, flatErr
 		}
 		log.Warnf("按目录 PickCode 扁平拉取文件失败，回退常规目录列表：%v", flatErr)
@@ -1533,6 +1551,9 @@ func (d *Driver115) httpExportDir(ctx context.Context, fileID string) (int, erro
 	}
 	logDirectHTTPEvent("export_dir", "export", "POST", endpoint, resp.StatusCode, time.Since(start), resp.StatusCode == 200, "", accountName)
 	log.Debugf("115 目录树导出接口响应（%s）：%s", endpoint, string(body[:min(len(body), 500)]))
+	if obsErr := d.observeDirectHTTPResponse(resp.StatusCode, body); obsErr != nil {
+		return 0, fmt.Errorf("%s export_dir blocked: %w", endpoint, obsErr)
+	}
 
 	if !looksLikeJSON(body) {
 		return 0, fmt.Errorf("%s returned non-json status=%d body=%q", endpoint, resp.StatusCode, string(body[:min(len(body), 120)]))
@@ -1588,6 +1609,8 @@ func (d *Driver115) enrichExportDirTreeEntries(ctx context.Context, rootID, root
 			}
 		}
 		return entries, nil
+	} else if skipExportDirTreeHTTPFallback(ctx, err) {
+		return nil, err
 	}
 
 	dirIDs := map[string]string{rootPath: rootID}
@@ -1655,6 +1678,9 @@ func (d *Driver115) enrichExportDirTreeEntries(ctx context.Context, rootID, root
 		parent := strings.Trim(filepath.Clean(filepath.Dir(path)), "/")
 		parentID, err := resolveDirID(parent)
 		if err != nil {
+			if skipExportDirTreeHTTPFallback(ctx, err) {
+				return entries, err
+			}
 			entries = append(entries, models.File{Path: path, Name: filepath.Base(path)})
 			continue
 		}
@@ -1662,6 +1688,9 @@ func (d *Driver115) enrichExportDirTreeEntries(ctx context.Context, rootID, root
 		if !ok {
 			files, err = d.ListFiles(ctx, parentID)
 			if err != nil {
+				if skipExportDirTreeHTTPFallback(ctx, err) {
+					return entries, err
+				}
 				entries = append(entries, models.File{Path: path, Name: filepath.Base(path)})
 				continue
 			}
@@ -1807,9 +1836,12 @@ func (d *Driver115) walkDownloadDirPages(ctx context.Context, endpoint, pickCode
 		if readErr != nil {
 			readErrMsg = readErr.Error()
 		}
-		logDirectHTTPEvent("download_content", "download", "GET", endpoint, resp.StatusCode, time.Since(start), resp.StatusCode == 200 && readErr == nil, readErrMsg, d.accountName)
+		logDirectHTTPEvent("download_content", "download", "GET", endpoint, resp.StatusCode, time.Since(start), resp.StatusCode == 200 && readErr == nil, readErrMsg, accountName)
 		if readErr != nil {
 			return fmt.Errorf("down dir response read failed: %w", readErr)
+		}
+		if obsErr := d.observeDirectHTTPResponse(resp.StatusCode, body); obsErr != nil {
+			return fmt.Errorf("down dir blocked: %w", obsErr)
 		}
 
 		var parsed struct {
@@ -1934,8 +1966,12 @@ func (d *Driver115) skimFiles(ctx context.Context, ids []string) (map[string]ski
 		body, readErr := httpx.ReadAllLimited(resp.Body, httpx.MaxResponseBytes)
 		_ = resp.Body.Close()
 		if readErr != nil {
-			logDirectHTTPEvent("file_info", "file", "POST", endpoint, resp.StatusCode, time.Since(startedAt), false, readErr.Error(), d.accountName)
+			logDirectHTTPEvent("file_info", "file", "POST", endpoint, resp.StatusCode, time.Since(startedAt), false, readErr.Error(), accountName)
 			return nil, fmt.Errorf("files/file response read failed for file_id=%s: %w", id, readErr)
+		}
+		if obsErr := d.observeDirectHTTPResponse(resp.StatusCode, body); obsErr != nil {
+			logDirectHTTPEvent("file_info", "file", "POST", endpoint, resp.StatusCode, time.Since(startedAt), false, obsErr.Error(), accountName)
+			return nil, fmt.Errorf("files/file blocked for file_id=%s: %w", id, obsErr)
 		}
 		var parsed struct {
 			State bool   `json:"state"`
@@ -1955,7 +1991,7 @@ func (d *Driver115) skimFiles(ctx context.Context, ids []string) (map[string]ski
 		} else if !success {
 			errorMessage = fmt.Sprintf("files/file failed for file_id=%s: status=%d errno=%d error=%s", id, resp.StatusCode, parsed.ErrNo, parsed.Error)
 		}
-		logDirectHTTPEvent("file_info", "file", "POST", endpoint, resp.StatusCode, time.Since(startedAt), success, errorMessage, d.accountName)
+		logDirectHTTPEvent("file_info", "file", "POST", endpoint, resp.StatusCode, time.Since(startedAt), success, errorMessage, accountName)
 		if parseErr != nil {
 			return nil, fmt.Errorf("files/file response decode failed for file_id=%s: %w", id, parseErr)
 		}
@@ -2109,6 +2145,9 @@ func (d *Driver115) httpGetExportDirStatus(ctx context.Context, exportID int) (*
 		return nil, fmt.Errorf("%s response read failed: %w", url, readErr)
 	}
 	logDirectHTTPEvent("export_status", "export", "GET", url, resp.StatusCode, time.Since(start), resp.StatusCode == 200, "", accountName)
+	if obsErr := d.observeDirectHTTPResponse(resp.StatusCode, body); obsErr != nil {
+		return nil, fmt.Errorf("%s export_dir_progress blocked: %w", url, obsErr)
+	}
 
 	if !looksLikeJSON(body) {
 		return nil, fmt.Errorf("%s returned non-json status=%d body=%q", url, resp.StatusCode, string(body[:min(len(body), 120)]))
@@ -2166,12 +2205,20 @@ func looksLikeJSON(body []byte) bool {
 	return false
 }
 
-// skipExportDirTreeHTTPFallback 判断 SDK 目录树下载失败后是否不应再回退手写 HTTP 取链。
+// skipExportDirTreeHTTPFallback 判断失败后是否不应继续回退更重的 115 接口或重试循环。
 func skipExportDirTreeHTTPFallback(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
 	}
-	if ctx.Err() != nil || errors.Is(err, context.Canceled) || isTimeoutError(err) {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	if errors.Is(err, context.Canceled) || isTimeoutError(err) {
+		return true
+	}
+	if errors.Is(err, ErrDailyBudgetExceeded) || errors.Is(err, ErrRateLimitCooldown) ||
+		errors.Is(err, sdkdriver.ErrRateLimited) || errors.Is(err, sdkdriver.ErrRiskBlocked) ||
+		errors.Is(err, sdkdriver.ErrExpiredCookie) {
 		return true
 	}
 	msg := err.Error()
@@ -2396,20 +2443,34 @@ func (d *Driver115) ListWithLimit(ctx context.Context, dirID string, limit int) 
 	if dirID == "" {
 		dirID = "0"
 	}
-	client, err := d.getSDKClient(ctx)
-	if err != nil {
-		return nil, err
+	pageSize := int64(limit)
+	if pageSize <= 0 || pageSize > sdkdriver.MaxDirPageLimit {
+		pageSize = sdkdriver.MaxDirPageLimit
 	}
-	sdkFiles, err := client.ListWithLimit(dirID, int64(limit))
-	if err != nil {
-		return nil, fmt.Errorf("list files with limit failed: %w", err)
-	}
-	if sdkFiles == nil {
-		return nil, nil
-	}
-	result := make([]models.File, 0, len(*sdkFiles))
-	for _, f := range *sdkFiles {
-		result = append(result, sdkFileToModel(f))
+	result := make([]models.File, 0, 64)
+	var offset int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		client, err := d.getSDKClient(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("sdk client not initialized: %w", err)
+		}
+		pageFiles, rawCount, totalCount, nextOffset, err := client.ListPageWithMetaContext(ctx, dirID, offset, pageSize)
+		if err != nil {
+			return nil, fmt.Errorf("list files failed: %w", err)
+		}
+		if rawCount == 0 {
+			break
+		}
+		for _, f := range pageFiles {
+			result = append(result, sdkFileToModel(f))
+		}
+		if nextOffset <= offset || nextOffset >= totalCount {
+			break
+		}
+		offset = nextOffset
 	}
 	return result, nil
 }
@@ -2422,7 +2483,7 @@ func (d *Driver115) ListPage(ctx context.Context, dirID string, offset, limit in
 	if err != nil {
 		return nil, err
 	}
-	sdkFiles, err := client.ListPage(dirID, int64(offset), int64(limit))
+	sdkFiles, err := client.ListPageContext(ctx, dirID, int64(offset), int64(limit))
 	if err != nil {
 		return nil, fmt.Errorf("list files page failed: %w", err)
 	}
@@ -2527,6 +2588,8 @@ func (d *Driver115) getFileByPath(ctx context.Context, targetPath string, useCac
 			d.dirCache.Store(cleanPath, cid)
 			return &models.File{ID: cid, IsDirFlag: 1, Name: filepath.Base(cleanPath)}, nil
 		}
+	} else if skipExportDirTreeHTTPFallback(ctx, err) {
+		return nil, fmt.Errorf("DirName2CID failed: %w", err)
 	}
 
 	parentPath, fileName := filepath.Split(cleanPath)
@@ -2539,18 +2602,38 @@ func (d *Driver115) getFileByPath(ctx context.Context, targetPath string, useCac
 	}
 
 	parentID := "0"
+	parentFromCache := false
 	if parentPath != "" {
-		parentResp, parentErr := client.DirName2CID(parentPath)
-		if parentErr != nil {
-			return nil, fmt.Errorf("DirName2CID parent failed: %w", parentErr)
+		if useCache {
+			if cid, ok := d.dirCache.Load(parentPath); ok {
+				if folderID, _ := cid.(string); folderID != "" && folderID != "0" {
+					parentID = folderID
+					parentFromCache = true
+				}
+			}
 		}
-		parentID = string(parentResp.CategoryID)
-		if parentID == "" || parentID == "0" {
-			return nil, fmt.Errorf("parent folder not found: %s", parentPath)
+		if !parentFromCache {
+			parentClient, cliErr := d.getSDKClient(ctx)
+			if cliErr != nil {
+				return nil, fmt.Errorf("sdk client not initialized: %w", cliErr)
+			}
+			parentResp, parentErr := parentClient.DirName2CID(parentPath)
+			if parentErr != nil {
+				return nil, fmt.Errorf("DirName2CID parent failed: %w", parentErr)
+			}
+			parentID = string(parentResp.CategoryID)
+			if parentID == "" || parentID == "0" {
+				return nil, fmt.Errorf("parent folder not found: %s", parentPath)
+			}
+			d.dirCache.Store(parentPath, parentID)
 		}
 	}
 
-	searchResp, searchErr := client.Search(&sdkdriver.SearchOption{
+	searchClient, cliErr := d.getSDKClient(ctx)
+	if cliErr != nil {
+		return nil, fmt.Errorf("sdk client not initialized: %w", cliErr)
+	}
+	searchResp, searchErr := searchClient.Search(&sdkdriver.SearchOption{
 		SearchValue: fileName,
 		Cid:         parentID,
 		Limit:       1150,
@@ -2584,6 +2667,9 @@ func (d *Driver115) getFileByPath(ctx context.Context, targetPath string, useCac
 	// fall back to a single direct parent directory listing before reporting not found.
 	dirFiles, dirErr := d.ListFiles(ctx, parentID)
 	if dirErr != nil {
+		if parentFromCache && errors.Is(dirErr, sdkdriver.ErrDirNotFound) {
+			d.dirCache.Delete(parentPath)
+		}
 		if searchErr != nil {
 			return nil, fmt.Errorf("file lookup failed: %w", searchErr)
 		}

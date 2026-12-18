@@ -20,6 +20,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/subscription"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
+	"golang.org/x/sync/singleflight"
 )
 
 type actionStorageDriver interface {
@@ -503,7 +504,108 @@ func mapSharePluginError(err error) error {
 	return err
 }
 
-func (b *serverDeliveryBackend) ListShareFiles(ctx context.Context, storageID, shareURL, receiveCode string) ([]subscription.ShareFileEntry, string, error) {
+const (
+	serverStatic115ShareListTTL        = 6 * time.Hour
+	serverStatic115ShareListNegTTL     = 30 * time.Minute
+	serverStatic115ShareListMaxEntries = 512
+)
+
+type cachedServerShareList struct {
+	entries    []subscription.ShareFileEntry
+	shareTitle string
+	err        error
+	expiresAt  time.Time
+}
+
+type serverStaticShareListCache struct {
+	mu      sync.Mutex
+	entries map[string]cachedServerShareList
+	group   singleflight.Group
+	nowFn   func() time.Time
+}
+
+var static115ShareListCache = &serverStaticShareListCache{
+	entries: make(map[string]cachedServerShareList),
+	nowFn:   time.Now,
+}
+
+func (c *serverStaticShareListCache) now() time.Time {
+	if c != nil && c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
+}
+
+func resetStatic115ShareListCacheForTest() {
+	static115ShareListCache.mu.Lock()
+	static115ShareListCache.entries = make(map[string]cachedServerShareList)
+	static115ShareListCache.nowFn = time.Now
+	static115ShareListCache.mu.Unlock()
+}
+
+func cloneServerShareEntries(src []subscription.ShareFileEntry) []subscription.ShareFileEntry {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]subscription.ShareFileEntry, len(src))
+	copy(out, src)
+	return out
+}
+
+func isStatic115ShareListTarget(provider, shareURL string) bool {
+	if strings.EqualFold(strings.TrimSpace(provider), "115") {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(shareURL))
+	return strings.Contains(lower, "115.com/s/") ||
+		strings.Contains(lower, "115cdn.com/s/") ||
+		strings.Contains(lower, "anxia.com/s/")
+}
+
+func (c *serverStaticShareListCache) get(key string, now time.Time) (cachedServerShareList, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	item, ok := c.entries[key]
+	if !ok {
+		return cachedServerShareList{}, false
+	}
+	if !now.Before(item.expiresAt) {
+		delete(c.entries, key)
+		return cachedServerShareList{}, false
+	}
+	return item, true
+}
+
+func (c *serverStaticShareListCache) set(key string, item cachedServerShareList, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]cachedServerShareList)
+	}
+	if len(c.entries) >= serverStatic115ShareListMaxEntries {
+		for k, v := range c.entries {
+			if !now.Before(v.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= serverStatic115ShareListMaxEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range c.entries {
+				if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(c.entries, oldestKey)
+			}
+		}
+	}
+	c.entries[key] = item
+}
+
+func (b *serverDeliveryBackend) listShareFilesLive(ctx context.Context, storageID, shareURL, receiveCode string) ([]subscription.ShareFileEntry, string, error) {
 	drv, _, err := b.resolveStorageDriver(storageID)
 	if err != nil {
 		return nil, "", err
@@ -529,6 +631,72 @@ func (b *serverDeliveryBackend) ListShareFiles(ctx context.Context, storageID, s
 		return nil, shareTitle, fmt.Errorf("解析分享文件列表失败: %w", err)
 	}
 	return entries, shareTitle, nil
+}
+
+func (b *serverDeliveryBackend) ListShareFiles(ctx context.Context, storageID, shareURL, receiveCode string) ([]subscription.ShareFileEntry, string, error) {
+	return listShareFilesWithCache(ctx, static115ShareListCache, storageID, b.StorageProvider(storageID), shareURL, receiveCode, func(callCtx context.Context) ([]subscription.ShareFileEntry, string, error) {
+		return b.listShareFilesLive(callCtx, storageID, shareURL, receiveCode)
+	})
+}
+
+func listShareFilesWithCache(
+	ctx context.Context,
+	cache *serverStaticShareListCache,
+	storageID, provider, shareURL, receiveCode string,
+	fetchFn func(context.Context) ([]subscription.ShareFileEntry, string, error),
+) ([]subscription.ShareFileEntry, string, error) {
+	if cache == nil || !isStatic115ShareListTarget(provider, shareURL) {
+		return fetchFn(ctx)
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
+	cacheKey := strings.ToLower(strings.TrimSpace(storageID)) + "|" + strings.TrimSpace(shareURL) + "|" + strings.TrimSpace(receiveCode)
+	bypass := subscription.ShouldBypassStaticShareCache(ctx)
+	if !bypass {
+		if hit, ok := cache.get(cacheKey, cache.now()); ok {
+			return cloneServerShareEntries(hit.entries), hit.shareTitle, hit.err
+		}
+	}
+
+	sfKey := cacheKey
+	if bypass {
+		sfKey = "bypass|" + cacheKey
+	}
+	resAny, _, _ := cache.group.Do(sfKey, func() (any, error) {
+		now := cache.now()
+		if !bypass {
+			if hit, ok := cache.get(cacheKey, now); ok {
+				return hit, nil
+			}
+		}
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		callCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 45*time.Second)
+		defer cancel()
+		entries, shareTitle, err := fetchFn(callCtx)
+		result := cachedServerShareList{
+			entries:    cloneServerShareEntries(entries),
+			shareTitle: shareTitle,
+			err:        err,
+		}
+		if err == nil || errors.Is(err, subscription.ErrShareExpired) || errors.Is(err, subscription.ErrShareBanned) {
+			ttl := serverStatic115ShareListTTL
+			if err != nil {
+				ttl = serverStatic115ShareListNegTTL
+			}
+			nowAfter := cache.now()
+			result.expiresAt = nowAfter.Add(ttl)
+			cache.set(cacheKey, result, nowAfter)
+		}
+		return result, nil
+	})
+	res, _ := resAny.(cachedServerShareList)
+	return cloneServerShareEntries(res.entries), res.shareTitle, res.err
 }
 
 func (b *serverDeliveryBackend) TransferShare(ctx context.Context, req subscription.ShareTransferRequest) (*subscription.ShareTransferOutcome, error) {
@@ -725,7 +893,7 @@ func (b *serverDeliveryBackend) resolveCloudOfflineTarget(storageID, reqSavePath
 }
 
 func (b *serverDeliveryBackend) SubmitCloudOffline(ctx context.Context, req subscription.CloudOfflineRequest) (string, error) {
-	drv, _, err := b.resolveStorageDriver(req.StorageID)
+	drv, resolvedName, err := b.resolveStorageDriver(req.StorageID)
 	if err != nil {
 		return "", err
 	}
@@ -777,6 +945,9 @@ func (b *serverDeliveryBackend) SubmitCloudOffline(ctx context.Context, req subs
 			}
 		}
 		return "", err
+	}
+	if prov != "123pan" && prov != "guangyapan" {
+		cloudOffline115Cache.invalidate(canonicalOfflineListCacheKey(resolvedName, req.StorageID))
 	}
 	if resp != nil {
 		if tid := strings.TrimSpace(resp.TaskID); tid != "" {
@@ -939,8 +1110,193 @@ func offlineTaskMatches(taskID, rawURL, taskInfoHash, taskURL string) bool {
 	return strings.ToLower(strings.TrimSpace(taskURL)) == needle
 }
 
+const cloudOffline115CacheTTL = 25 * time.Second
+
+type cloudOffline115Task struct {
+	InfoHash string  `json:"info_hash"`
+	URL      string  `json:"url"`
+	Status   int     `json:"status"`
+	Percent  float64 `json:"percentDone"`
+	Name     string  `json:"name"`
+}
+
+type cloudOffline115Snapshot struct {
+	fetchedAt time.Time
+	pages     [][]cloudOffline115Task
+	exhausted bool
+}
+
+type cloudOffline115Bucket struct {
+	mu       sync.Mutex
+	snapshot *cloudOffline115Snapshot
+}
+
+type cloudOffline115ListCache struct {
+	mu      sync.Mutex
+	ttl     time.Duration
+	nowFn   func() time.Time
+	buckets map[string]*cloudOffline115Bucket
+}
+
+func newCloudOffline115ListCache(ttl time.Duration) *cloudOffline115ListCache {
+	if ttl <= 0 {
+		ttl = cloudOffline115CacheTTL
+	}
+	return &cloudOffline115ListCache{
+		ttl:     ttl,
+		nowFn:   time.Now,
+		buckets: make(map[string]*cloudOffline115Bucket),
+	}
+}
+
+func (c *cloudOffline115ListCache) bucket(key string) *cloudOffline115Bucket {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.buckets == nil {
+		c.buckets = make(map[string]*cloudOffline115Bucket)
+	}
+	b, ok := c.buckets[key]
+	if !ok {
+		b = &cloudOffline115Bucket{}
+		c.buckets[key] = b
+	}
+	return b
+}
+
+func (c *cloudOffline115ListCache) invalidate(key string) {
+	if c == nil || key == "" {
+		return
+	}
+	b := c.bucket(key)
+	b.mu.Lock()
+	b.snapshot = nil
+	b.mu.Unlock()
+}
+
+func (c *cloudOffline115ListCache) getPage(
+	ctx context.Context,
+	key string,
+	page int,
+	fetchFn func(ctx context.Context, page int) ([]cloudOffline115Task, error),
+) ([]cloudOffline115Task, bool, error) {
+	if page < 1 {
+		return nil, true, nil
+	}
+	b := c.bucket(key)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	now := time.Now()
+	if c.nowFn != nil {
+		now = c.nowFn()
+	}
+	if b.snapshot == nil || now.Sub(b.snapshot.fetchedAt) >= c.ttl {
+		b.snapshot = &cloudOffline115Snapshot{fetchedAt: now}
+	}
+	snap := b.snapshot
+	if page <= len(snap.pages) {
+		return snap.pages[page-1], snap.exhausted && page == len(snap.pages), nil
+	}
+	if snap.exhausted {
+		return nil, true, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
+	// Fill any intermediate page gap sequentially so pages[page-1] always aligns with page.
+	for nextPage := len(snap.pages) + 1; nextPage <= page; nextPage++ {
+		tasks, err := fetchFn(ctx, nextPage)
+		if err != nil {
+			if len(snap.pages) == 0 {
+				b.snapshot = nil
+			}
+			return nil, false, err
+		}
+		if len(tasks) == 0 {
+			snap.exhausted = true
+			return nil, true, nil
+		}
+		snap.pages = append(snap.pages, tasks)
+		if len(tasks) < 20 {
+			snap.exhausted = true
+			if nextPage < page {
+				return nil, true, nil
+			}
+		}
+	}
+	return snap.pages[page-1], snap.exhausted, nil
+}
+
+var cloudOffline115Cache = newCloudOffline115ListCache(cloudOffline115CacheTTL)
+
+func canonicalOfflineListCacheKey(resolvedName, storageID string) string {
+	if k := strings.ToLower(strings.TrimSpace(resolvedName)); k != "" {
+		return k
+	}
+	if k := strings.ToLower(strings.TrimSpace(storageID)); k != "" {
+		return k
+	}
+	return "default"
+}
+
+func fetch115OfflineListPage(ctx context.Context, drv actionStorageDriver, page int) ([]cloudOffline115Task, error) {
+	resp, err := drv.ExecuteAction(vfs.WithBackgroundPriority(ctx), "offline_list", map[string]any{"page": page})
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil || resp.Data["tasks"] == nil {
+		return nil, nil
+	}
+	rawTasks, err := json.Marshal(resp.Data["tasks"])
+	if err != nil {
+		return nil, fmt.Errorf("序列化云端离线任务列表失败: %w", err)
+	}
+	var tasks []cloudOffline115Task
+	if err := json.Unmarshal(rawTasks, &tasks); err != nil {
+		return nil, fmt.Errorf("解析云端离线任务列表失败: %w", err)
+	}
+	return tasks, nil
+}
+
+func check115CloudOfflineWithCache(
+	ctx context.Context,
+	drv actionStorageDriver,
+	cacheKey, taskID, rawURL string,
+	cache *cloudOffline115ListCache,
+) (subscription.CloudOfflineStatus, error) {
+	if cache == nil {
+		cache = cloudOffline115Cache
+	}
+	for page := 1; page <= 5; page++ {
+		tasks, exhausted, err := cache.getPage(ctx, cacheKey, page, func(fetchCtx context.Context, p int) ([]cloudOffline115Task, error) {
+			return fetch115OfflineListPage(fetchCtx, drv, p)
+		})
+		if err != nil {
+			return subscription.CloudOfflineStatus{}, err
+		}
+		for _, t := range tasks {
+			if !offlineTaskMatches(taskID, rawURL, t.InfoHash, t.URL) {
+				continue
+			}
+			switch t.Status {
+			case 2:
+				return subscription.CloudOfflineStatus{State: "completed", Percent: 100, Message: t.Name}, nil
+			case -1:
+				return subscription.CloudOfflineStatus{State: "failed", Percent: t.Percent, Message: "云端离线失败"}, nil
+			default:
+				return subscription.CloudOfflineStatus{State: "running", Percent: t.Percent, Message: t.Name}, nil
+			}
+		}
+		if exhausted || len(tasks) < 20 {
+			break
+		}
+	}
+	return subscription.CloudOfflineStatus{State: "pending"}, nil
+}
+
 func (b *serverDeliveryBackend) CheckCloudOffline(ctx context.Context, storageID, taskID, rawURL string) (subscription.CloudOfflineStatus, error) {
-	drv, _, err := b.resolveStorageDriver(storageID)
+	drv, resolvedName, err := b.resolveStorageDriver(storageID)
 	if err != nil {
 		return subscription.CloudOfflineStatus{}, err
 	}
@@ -1011,50 +1367,10 @@ func (b *serverDeliveryBackend) CheckCloudOffline(ctx context.Context, storageID
 		return subscription.CloudOfflineStatus{State: "pending"}, nil
 	}
 
-	// Default 115 offline_list polling across up to 5 pages so queues > 1 page are never missed.
-	for page := 1; page <= 5; page++ {
-		resp, err := drv.ExecuteAction(ctx, "offline_list", map[string]any{"page": page})
-		if err != nil {
-			return subscription.CloudOfflineStatus{}, err
-		}
-		if resp == nil || resp.Data["tasks"] == nil {
-			break
-		}
-		rawTasks, err := json.Marshal(resp.Data["tasks"])
-		if err != nil {
-			return subscription.CloudOfflineStatus{}, fmt.Errorf("序列化云端离线任务列表失败: %w", err)
-		}
-		var tasks []struct {
-			InfoHash string  `json:"info_hash"`
-			URL      string  `json:"url"`
-			Status   int     `json:"status"`
-			Percent  float64 `json:"percentDone"`
-			Name     string  `json:"name"`
-		}
-		if err := json.Unmarshal(rawTasks, &tasks); err != nil {
-			return subscription.CloudOfflineStatus{}, fmt.Errorf("解析云端离线任务列表失败: %w", err)
-		}
-		if len(tasks) == 0 {
-			break
-		}
-		for _, t := range tasks {
-			if !offlineTaskMatches(taskID, rawURL, t.InfoHash, t.URL) {
-				continue
-			}
-			switch t.Status {
-			case 2:
-				return subscription.CloudOfflineStatus{State: "completed", Percent: 100, Message: t.Name}, nil
-			case -1:
-				return subscription.CloudOfflineStatus{State: "failed", Percent: t.Percent, Message: "云端离线失败"}, nil
-			default:
-				return subscription.CloudOfflineStatus{State: "running", Percent: t.Percent, Message: t.Name}, nil
-			}
-		}
-		if len(tasks) < 20 {
-			break
-		}
-	}
-	return subscription.CloudOfflineStatus{State: "pending"}, nil
+	// Default 115 offline_list polling across up to 5 pages using a short-TTL per-account shared snapshot
+	// so K subscription attempts + M manual tasks in the same poll cycle never cause 5*(K+M) N+1 requests.
+	cacheKey := canonicalOfflineListCacheKey(resolvedName, storageID)
+	return check115CloudOfflineWithCache(ctx, drv, cacheKey, taskID, rawURL, cloudOffline115Cache)
 }
 
 func (b *serverDeliveryBackend) resolveCloudOrganizerTaskForUpload(req subscription.StageUploadRequest) (int, gcfg.OrganizerTask, string) {

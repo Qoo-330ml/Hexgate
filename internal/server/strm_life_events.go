@@ -376,14 +376,11 @@ func pollSingle115AccountLifeEvents(ctx context.Context, cfg *gcfg.Config, group
 	// 触发该 115 账号下所有绑定 STRM 任务的增量同步：
 	// 1. 不再提前 MarkProcessedBatch（否则下游 strmIncrementalTracker 的 FilterUnprocessedEvents
 	//    会把刚拉到的事件全部当作“已处理”吞掉导致 0 变更）；由各任务消费后按任务作用域各自落账；
-	// 2. 使用排队执行而非全局单槽 TryLock，避免同一账号配置多个 STRM 任务时除第 1 个外全部饥饿丢事件。
+	// 2. 通过按 taskIndex 去重合并的单 worker 调度器排队执行增量同步（allowIncremental=true），
+	//    避免同一账号下多任务饥饿，也防止连续轮询周期堆积出 N 份重复的全量扫描 goroutine。
 	triggered := append([]int(nil), group.taskIdxs...)
 	if len(triggered) > 0 {
-		go func(taskIdxs []int) {
-			for _, taskIdx := range taskIdxs {
-				_ = runQueuedStrmTask(context.Background(), taskIdx)
-			}
-		}(triggered)
+		lifeEventDispatcher.Enqueue(triggered)
 	}
 
 	st.BindingGeneration = gen
@@ -405,21 +402,69 @@ func pollSingle115AccountLifeEvents(ctx context.Context, cfg *gcfg.Config, group
 	return res
 }
 
-func tryStartLifeEventStrmSync(taskIndex int) bool {
-	strmMu.Lock()
-	if strmRunning {
-		strmMu.Unlock()
-		return false
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	strmRunning = true
-	strmTaskIdx = taskIndex
-	strmCancel = cancel
-	strmMu.Unlock()
-
-	go runScheduledStrmGeneration(ctx, taskIndex)
-	return true
+type lifeEventStrmDispatcher struct {
+	mu      sync.Mutex
+	running bool
+	pending map[int]struct{}
+	order   []int
+	runTask func(ctx context.Context, taskIndex int) error
 }
+
+func newLifeEventStrmDispatcher(runTask func(ctx context.Context, taskIndex int) error) *lifeEventStrmDispatcher {
+	return &lifeEventStrmDispatcher{
+		pending: make(map[int]struct{}),
+		runTask: runTask,
+	}
+}
+
+func (d *lifeEventStrmDispatcher) Enqueue(taskIdxs []int) {
+	if d == nil || len(taskIdxs) == 0 {
+		return
+	}
+	d.mu.Lock()
+	if d.pending == nil {
+		d.pending = make(map[int]struct{})
+	}
+	added := false
+	for _, idx := range taskIdxs {
+		if _, exists := d.pending[idx]; exists {
+			continue
+		}
+		d.pending[idx] = struct{}{}
+		d.order = append(d.order, idx)
+		added = true
+	}
+	if !added || d.running {
+		d.mu.Unlock()
+		return
+	}
+	d.running = true
+	d.mu.Unlock()
+
+	go d.drain()
+}
+
+func (d *lifeEventStrmDispatcher) drain() {
+	for {
+		d.mu.Lock()
+		if len(d.order) == 0 {
+			d.running = false
+			d.mu.Unlock()
+			return
+		}
+		taskIdx := d.order[0]
+		d.order = d.order[1:]
+		delete(d.pending, taskIdx)
+		runFn := d.runTask
+		d.mu.Unlock()
+
+		if runFn != nil {
+			_ = runFn(context.Background(), taskIdx)
+		}
+	}
+}
+
+var lifeEventDispatcher = newLifeEventStrmDispatcher(runQueuedIncrementalStrmTask)
 
 func recordLifeEventPollFailure(accountKey string, gen int64, err error) {
 	if store == nil || store.DB == nil || store.StrmLifeEvents == nil || err == nil {

@@ -1,6 +1,7 @@
 package sdk
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -44,7 +45,7 @@ func (c *Pan115Client) ListWithLimit(dirID string, limit int64, opts ...ListOpti
 	if isCalledByAlistV3() {
 		return nil, ErrorNotSupportAlist
 	}
-	if limit > MaxDirPageLimit {
+	if limit <= 0 || limit > MaxDirPageLimit {
 		limit = MaxDirPageLimit
 	}
 
@@ -69,6 +70,10 @@ func (c *Pan115Client) ListWithLimit(dirID string, limit int64, opts ...ListOpti
 		}
 		result, err := GetFiles(req, dirID, getFilesOpts...)
 		if err != nil {
+			if errors.Is(err, ErrRateLimited) || errors.Is(err, ErrRiskBlocked) ||
+				errors.Is(err, ErrNotLogin) || errors.Is(err, ErrExpiredCookie) {
+				return nil, err
+			}
 			apiTry++
 			if apiTry < len(apiURLs) {
 				continue
@@ -96,6 +101,36 @@ func (c *Pan115Client) ListWithLimit(dirID string, limit int64, opts ...ListOpti
 
 // ListPage list files and directories with page
 func (c *Pan115Client) ListPage(dirID string, offset, limit int64, opts ...ListOption) (*[]File, error) {
+	return c.ListPageContext(context.Background(), dirID, offset, limit, opts...)
+}
+
+// ListPageContext lists a single page of files and directories with context cancellation support.
+func (c *Pan115Client) ListPageContext(ctx context.Context, dirID string, offset, limit int64, opts ...ListOption) (*[]File, error) {
+	files, _, _, _, err := c.ListPageWithMetaContext(ctx, dirID, offset, limit, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &files, nil
+}
+
+// ListPageWithMetaContext fetches a single directory page (show_dir=1) and returns the converted files,
+// raw page item count, total count reported by 115, and the next offset.
+func (c *Pan115Client) ListPageWithMetaContext(ctx context.Context, dirID string, offset, limit int64, opts ...ListOption) ([]File, int, int64, int64, error) {
+	if isCalledByAlistV3() {
+		return nil, 0, 0, offset, ErrorNotSupportAlist
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, 0, offset, err
+	}
+	if limit <= 0 || limit > MaxDirPageLimit {
+		limit = MaxDirPageLimit
+	}
+	if offset < 0 {
+		offset = 0
+	}
 	o := DefaultListOptions()
 	if len(opts) > 0 {
 		for _, opt := range opts {
@@ -104,8 +139,7 @@ func (c *Pan115Client) ListPage(dirID string, offset, limit int64, opts ...ListO
 	}
 
 	apiURLs := o.ApiURLs
-	var files []File
-	req := c.NewRequest().ForceContentType("application/json;charset=UTF-8")
+	req := c.NewRequest().SetContext(ctx).ForceContentType("application/json;charset=UTF-8")
 	getFilesOpts := []GetFileOptions{
 		WithApiURL(apiURLs[0]),
 		WithLimit(limit),
@@ -113,29 +147,47 @@ func (c *Pan115Client) ListPage(dirID string, offset, limit int64, opts ...ListO
 	}
 	result, err := GetFiles(req, dirID, getFilesOpts...)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, offset, err
 	}
-	if int64(result.Count) <= offset {
-		return &files, nil
+	totalCount := int64(result.Count)
+	if totalCount <= offset {
+		return []File{}, 0, totalCount, offset, nil
 	}
+	rawCount := len(result.Files)
+	files := make([]File, 0, rawCount)
 	for _, fileInfo := range result.Files {
 		files = append(files, *(&File{}).from(&fileInfo))
 	}
-	return &files, nil
+	nextOffset := int64(result.Offset) + limit
+	if nextOffset <= offset {
+		nextOffset = offset + int64(rawCount)
+	}
+	return files, rawCount, totalCount, nextOffset, nil
 }
 
 // ListFlatPage fetches a single page of descendant files under dirID using show_dir=0
 // (flat recursive file listing without folders). It returns the non-directory files on the page,
 // the raw item count returned by 115, total count reported by 115, and the next offset.
 func (c *Pan115Client) ListFlatPage(dirID string, offset, limit int64) ([]File, int, int64, int64, error) {
-	return c.ListFlatPageWithType(dirID, offset, limit, 0)
+	return c.ListFlatPageWithTypeContext(context.Background(), dirID, offset, limit, 0)
 }
 
 // ListFlatPageWithType is like ListFlatPage but optionally passes 115's server-side `type` filter
 // (e.g., 4 = video) to skip non-matching files before pagination.
 func (c *Pan115Client) ListFlatPageWithType(dirID string, offset, limit int64, fileType int) ([]File, int, int64, int64, error) {
+	return c.ListFlatPageWithTypeContext(context.Background(), dirID, offset, limit, fileType)
+}
+
+// ListFlatPageWithTypeContext is like ListFlatPageWithType with context cancellation support.
+func (c *Pan115Client) ListFlatPageWithTypeContext(ctx context.Context, dirID string, offset, limit int64, fileType int) ([]File, int, int64, int64, error) {
 	if isCalledByAlistV3() {
 		return nil, 0, 0, offset, ErrorNotSupportAlist
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, 0, offset, err
 	}
 	if limit <= 0 || limit > MaxDirPageLimit {
 		limit = MaxDirPageLimit
@@ -143,7 +195,7 @@ func (c *Pan115Client) ListFlatPageWithType(dirID string, offset, limit int64, f
 	if offset < 0 {
 		offset = 0
 	}
-	req := c.NewRequest().ForceContentType("application/json;charset=UTF-8")
+	req := c.NewRequest().SetContext(ctx).ForceContentType("application/json;charset=UTF-8")
 	opts := []GetFileOptions{
 		WithApiURL(ApiFileList),
 		WithShowDirEnable(false),

@@ -2,11 +2,13 @@ package p115
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -312,5 +314,133 @@ func TestFlatScanTypeFilterDirPickCodeCacheAndGetDirByPath(t *testing.T) {
 	}
 	if getIDCalls != 2 || searchCalls != 0 {
 		t.Fatalf("expected 2 getid calls (1 hit + 1 miss) and 0 search calls, got getid=%d search=%d", getIDCalls, searchCalls)
+	}
+}
+
+func TestListFilesUses1150PageLimitAndEnforcesPerPageBudget(t *testing.T) {
+	cookie := "UID=8822001_A1_1710000000; CID=c1; SEID=s1; KID=k1"
+	quotaKey := QuotaKeyForCookie(cookie, "list-1150-test")
+	resetBudgetForTest(quotaKey)
+	defer resetBudgetForTest(quotaKey)
+
+	var pageCalls atomic.Int32
+	mockHTTP := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			call := pageCalls.Add(1)
+			q := r.URL.Query()
+			if q.Get("limit") != "1150" {
+				t.Errorf("expected limit=1150, got %q", q.Get("limit"))
+			}
+			if call == 1 {
+				// Simulate rate-limit cooldown tripping before page 2 is fetched.
+				return jsonHTTPResponse(`{"state":true,"cid":"dir_big","count":1151,"offset":0,"limit":1150,"data":[{"fid":"f1","cid":"dir_big","n":"a.mkv","s":10,"pc":"pc1"}]}`), nil
+			}
+			return jsonHTTPResponse(`{"state":true,"cid":"dir_big","count":1151,"offset":1150,"limit":1150,"data":[{"fid":"f2","cid":"dir_big","n":"b.mkv","s":20,"pc":"pc2"}]}`), nil
+		}),
+	}
+	drv := &Driver115{
+		client:      sdkdriver.New(sdkdriver.WithClient(mockHTTP)),
+		cookie:      cookie,
+		accountName: "list-1150-test",
+	}
+
+	files, err := drv.ListFiles(context.Background(), "dir_big")
+	if err != nil {
+		t.Fatalf("ListFiles failed: %v", err)
+	}
+	if len(files) != 2 || pageCalls.Load() != 2 {
+		t.Fatalf("expected 2 files across 2 pages, got len=%d pages=%d", len(files), pageCalls.Load())
+	}
+	if snap := GetAccountBudgetSnapshot(quotaKey); snap.Used != 2 {
+		t.Fatalf("expected budget Used=2 (charged per page), got %d", snap.Used)
+	}
+
+	// Now cap background budget to 1 request (dailyBudget=2 -> 70% cutoff=1) and verify page 2 aborts.
+	resetBudgetForTest(quotaKey)
+	SetAccountDailyBudget(quotaKey, 2)
+	pageCalls.Store(0)
+	_, err = drv.ListFiles(context.Background(), "dir_big")
+	if !errors.Is(err, ErrDailyBudgetExceeded) {
+		t.Fatalf("expected page 2 to abort with ErrDailyBudgetExceeded, got %v", err)
+	}
+	if pageCalls.Load() != 1 {
+		t.Fatalf("expected page 2 not to hit network after budget cutoff, got calls=%d", pageCalls.Load())
+	}
+}
+
+func TestWalkDownloadDirAndListByPickCodeAbortFallbackOnRateLimitOrBudget(t *testing.T) {
+	cookie := "UID=8822002_A1_1710000000; CID=c1; SEID=s1; KID=k1"
+	quotaKey := QuotaKeyForCookie(cookie, "abort-fallback-test")
+	resetBudgetForTest(quotaKey)
+	defer resetBudgetForTest(quotaKey)
+
+	var downfilesCalls, skimCalls atomic.Int32
+	mockHTTP := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			u := r.URL.String()
+			switch {
+			case strings.Contains(u, "/app/chrome/downfolders"):
+				return jsonHTTPResponse(`{"state":true,"errno":0,"data":{"has_next_page":false,"count":0,"list":[]}}`), nil
+			case strings.Contains(u, "/app/chrome/downfiles"):
+				downfilesCalls.Add(1)
+				return jsonHTTPResponse(`{"state":true,"errno":0,"data":{"has_next_page":false,"count":0,"list":[]}}`), nil
+			case strings.Contains(u, "/files/file"):
+				skimCalls.Add(1)
+				return jsonHTTPResponse(`{"state":true,"errno":0,"data":[]}`), nil
+			case strings.Contains(u, "webapi.115.com/files"):
+				return jsonHTTPResponse(`{"state":false,"errno":429,"error":"请求过于频繁"}`), nil
+			default:
+				return jsonHTTPResponse(`{"state":true}`), nil
+			}
+		}),
+	}
+	drv := &Driver115{
+		client:      sdkdriver.New(sdkdriver.WithClient(mockHTTP)),
+		cookie:      cookie,
+		accountName: "abort-fallback-test",
+		proxy:       "mock",
+		proxyHTTP:   mockHTTP,
+	}
+
+	if err := drv.WalkDownloadDirEntries(context.Background(), "a1234567", "1001", "/media", func(models.File) error { return nil }); err == nil {
+		t.Fatalf("expected WalkDownloadDirEntries to fail on 429 rate limit")
+	}
+	if _, err := drv.ListFilesByDirPickCode(context.Background(), "a1234567"); err == nil {
+		t.Fatalf("expected ListFilesByDirPickCode to fail on 429 rate limit")
+	}
+	if downfilesCalls.Load() != 0 || skimCalls.Load() != 0 {
+		t.Fatalf("must not fall back to downfiles/skimFiles on rate limit, got downfiles=%d skim=%d", downfilesCalls.Load(), skimCalls.Load())
+	}
+}
+
+func TestAndroidDownload990001StopsWithoutChromeFallback(t *testing.T) {
+	err990001 := sdkdriver.GetErr(990001, `{"state":false,"errno":990001,"error":"请重新登录"}`)
+	if !errors.Is(err990001, sdkdriver.ErrNotLogin) {
+		t.Fatalf("expected errno 990001 to map to ErrNotLogin, got %v", err990001)
+	}
+	err99 := sdkdriver.GetErr(99, `{"state":false,"errno":99,"error":"登录已失效"}`)
+	if !errors.Is(err99, sdkdriver.ErrNotLogin) {
+		t.Fatalf("expected errno 99 to map to ErrNotLogin, got %v", err99)
+	}
+
+	drv := &Driver115{}
+	var chromeCalls atomic.Int32
+	_, err := drv.fetchDownloadInfo(
+		context.Background(),
+		"pc_dead",
+		sdkdriver.UA115Disk,
+		func(context.Context, string, string) (*sdkdriver.DownloadInfo, error) {
+			return nil, err990001
+		},
+		func(context.Context, string, string) (*sdkdriver.DownloadInfo, error) {
+			chromeCalls.Add(1)
+			return &sdkdriver.DownloadInfo{Url: sdkdriver.FileDownloadUrl{Url: "https://cdn.example.test/should-not-run.mkv"}}, nil
+		},
+	)
+	if !errors.Is(err, sdkdriver.ErrNotLogin) {
+		t.Fatalf("expected ErrNotLogin from fetchDownloadInfo, got %v", err)
+	}
+	if chromeCalls.Load() != 0 {
+		t.Fatalf("expected 0 Chrome fallback calls on 990001 kickout, got %d", chromeCalls.Load())
 	}
 }

@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
@@ -158,5 +160,70 @@ func TestResolveServerDualDriverLazySkipsLoginCheck(t *testing.T) {
 	}
 	if apiHits.Load() != 0 {
 		t.Fatalf("resolveServerDualDriverLazy must skip LoginCheck, got %d OpenList API calls", apiHits.Load())
+	}
+}
+
+func TestLifeEventStrmDispatcherCoalescesDuplicateTasks(t *testing.T) {
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	doneCh := make(chan int, 16)
+
+	var (
+		mu       sync.Mutex
+		execSeq  []int
+		firstHit bool
+	)
+	disp := newLifeEventStrmDispatcher(func(_ context.Context, taskIndex int) error {
+		mu.Lock()
+		execSeq = append(execSeq, taskIndex)
+		isFirst := !firstHit && taskIndex == 0
+		if isFirst {
+			firstHit = true
+		}
+		mu.Unlock()
+
+		if isFirst {
+			close(firstStarted)
+			<-releaseFirst
+		}
+		doneCh <- taskIndex
+		return nil
+	})
+
+	disp.Enqueue([]int{0, 1})
+	select {
+	case <-firstStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first task to start")
+	}
+
+	// Simulate 5 rapid life-event poll ticks while task 0 is still running.
+	// Task 1 is already pending (must stay coalesced to 1 run); task 0 is running so it
+	// should coalesce into at most 1 follow-up pass after the current run finishes.
+	for i := 0; i < 5; i++ {
+		disp.Enqueue([]int{0, 1})
+	}
+	close(releaseFirst)
+
+	for i := 0; i < 3; i++ {
+		select {
+		case <-doneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for coalesced task #%d", i+1)
+		}
+	}
+
+	// Ensure no extra uncoalesced runs arrive.
+	select {
+	case extra := <-doneCh:
+		t.Fatalf("unexpected extra uncoalesced execution for task %d", extra)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	mu.Lock()
+	got := append([]int(nil), execSeq...)
+	mu.Unlock()
+	if len(got) != 3 || got[0] != 0 || got[1] != 1 || got[2] != 0 {
+		t.Fatalf("expected coalesced execution order [0 1 0], got %v", got)
 	}
 }

@@ -40,8 +40,10 @@ func (f *fakeSourceCatalog) FetchSourcePayload(ctx context.Context, instanceID s
 
 type fakeDeliveryBackend struct {
 	provider             string
+	providerByStorage    map[string]string
 	shareFilesByURL      map[string][]ShareFileEntry
 	shareErrByURL        map[string]error
+	listShareCalls       map[string]int
 	transferReqs         []ShareTransferRequest
 	offlineReqs          []CloudOfflineRequest
 	offlineStatus        CloudOfflineStatus
@@ -52,12 +54,23 @@ type fakeDeliveryBackend struct {
 	onStageUpload        func(req StageUploadRequest)
 }
 
-func (f *fakeDeliveryBackend) StorageProvider(string) string     { return f.provider }
+func (f *fakeDeliveryBackend) StorageProvider(storageID string) string {
+	if f.providerByStorage != nil {
+		if p, ok := f.providerByStorage[storageID]; ok {
+			return p
+		}
+	}
+	return f.provider
+}
 func (f *fakeDeliveryBackend) SupportsShareTransfer(string) bool { return true }
 func (f *fakeDeliveryBackend) SupportsOfflineDownload(string) bool {
 	return true
 }
 func (f *fakeDeliveryBackend) ListShareFiles(_ context.Context, _, shareURL, _ string) ([]ShareFileEntry, string, error) {
+	if f.listShareCalls == nil {
+		f.listShareCalls = make(map[string]int)
+	}
+	f.listShareCalls[shareURL]++
 	if err, ok := f.shareErrByURL[shareURL]; ok {
 		return nil, "", err
 	}
@@ -474,4 +487,258 @@ func TestPollCloudOfflineCompletedTriggersLockedPipeline(t *testing.T) {
 	if dbWanted.PipelineJobID == nil || *dbWanted.PipelineJobID != 555 {
 		t.Fatalf("expected wanted PipelineJobID = 555, got %v", dbWanted.PipelineJobID)
 	}
+}
+
+type hexPoolTestDeliveryBackend struct {
+	fakeDeliveryBackend
+	hexPoolSearchCalls int
+}
+
+var _ HexPoolDeliveryBackend = (*hexPoolTestDeliveryBackend)(nil)
+
+func (h *hexPoolTestDeliveryBackend) SearchHexPool(context.Context, int, string, string) ([]vfsplugin.SourceItem, error) {
+	h.hexPoolSearchCalls++
+	return nil, nil
+}
+
+func (h *hexPoolTestDeliveryBackend) ReceiveHexPool(context.Context, HexPoolRapidRequest) (*ShareTransferOutcome, error) {
+	return nil, ErrDeliveryUnsup
+}
+
+func TestCloudShareListDeduplicatedAcrossHexPoolPhases(t *testing.T) {
+	meta := &fakeMetaProvider{
+		details: map[int]*organizer.TMDBSubscriptionDetails{
+			96100: {
+				Kind:             "tv",
+				TMDBID:           96100,
+				Title:            "测试剧集",
+				Year:             2025,
+				OriginalLanguage: "zh",
+				Status:           "Returning Series",
+				Seasons: []organizer.TMDBSubscriptionSeason{
+					{
+						SeasonNumber: 1,
+						Name:         "第 1 季",
+						EpisodeCount: 2,
+						Episodes: []organizer.TMDBSubscriptionEpisode{
+							{Number: 1, AirDate: "2025-01-01"},
+							{Number: 2, AirDate: "2025-01-02"},
+						},
+					},
+				},
+			},
+		},
+	}
+	svc, st := newTestService(t, meta)
+	// E01 is already owned so only E02 is missing.
+	if err := st.DB.Create(&database.EmbyShadowEpisode{
+		TMDBID:        96100,
+		SeasonNumber:  1,
+		EpisodeNumber: 1,
+		SeriesName:    "测试剧集",
+	}).Error; err != nil {
+		t.Fatalf("seed emby shadow: %v", err)
+	}
+
+	cfg := &gcfg.Config{
+		Organizer: gcfg.OrganizerConfig{TMDBAPIKey: "demo"},
+		Subscription: gcfg.SubscriptionConfig{
+			Enabled:          true,
+			DefaultStorageID: "115-main",
+		},
+	}
+	svc.cfgGetter = func() *gcfg.Config { return cfg }
+
+	curNow := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	svc.SetNowFunc(func() time.Time { return curNow })
+
+	shareURL := "https://115.com/s/sw3staticonlyep1?password=abcd"
+	del := &hexPoolTestDeliveryBackend{
+		fakeDeliveryBackend: fakeDeliveryBackend{
+			provider: "115",
+			shareFilesByURL: map[string][]ShareFileEntry{
+				// Only contains E01, so E02 gets cloud_share_no_wanted_match in Phase 3a
+				// and triggers Phase 3b (HexPool + full deliveryOrder re-evaluation).
+				shareURL: {
+					{ID: "f1", Name: "测试剧集.S01E01.2160p.WEB-DL.mkv", Path: "/测试剧集/测试剧集.S01E01.2160p.WEB-DL.mkv", Size: 2 << 30},
+				},
+			},
+		},
+	}
+	svc.SetDeliveryBackend(del)
+
+	detail, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind:            "tv",
+		TMDBID:          96100,
+		Seasons:         []int{1},
+		TargetStorageID: "115-main",
+		DeliveryOrder:   []string{"cloud_share", "hexpool_rapid", "cloud_offline"},
+	})
+	if err != nil {
+		t.Fatalf("create sub: %v", err)
+	}
+
+	if _, err := svc.IngestSourceItems(context.Background(), "pansou-1", []vfsplugin.SourceItem{{
+		ExternalID:  "ps-115-1",
+		SourceKind:  "cloud_share",
+		Provider:    "115",
+		Title:       "测试剧集 S01E01-E02 2160p WEB-DL 中字",
+		DownloadURL: shareURL,
+		ReceiveCode: "abcd",
+		TMDBID:      96100,
+	}}, false); err != nil {
+		t.Fatalf("ingest candidate: %v", err)
+	}
+
+	rep1, err := svc.SearchAndDispatchSubscription(context.Background(), detail.ID, true)
+	if err != nil {
+		t.Fatalf("round 1 search: %v", err)
+	}
+	if rep1.MatchedItems < 2 {
+		t.Fatalf("expected candidate evaluated in both Phase 3a and Phase 3b (MatchedItems>=2), got %+v", rep1)
+	}
+	if del.hexPoolSearchCalls != 1 {
+		t.Fatalf("expected Phase 3b HexPool fallback to run once, got %d", del.hexPoolSearchCalls)
+	}
+	if got := del.listShareCalls[shareURL]; got != 1 {
+		t.Fatalf("expected 115 share_list called exactly once across Phase 3a + Phase 3b, got %d", got)
+	}
+
+	// Second search 30 minutes later: static 115 share is still cached for 6h -> 0 extra calls.
+	curNow = curNow.Add(30 * time.Minute)
+	if _, err := svc.SearchAndDispatchSubscription(context.Background(), detail.ID, true); err != nil {
+		t.Fatalf("round 2 search: %v", err)
+	}
+	if got := del.listShareCalls[shareURL]; got != 1 {
+		t.Fatalf("expected static 115 share_list cached across searches within 6h, got %d calls", got)
+	}
+}
+
+func TestPinned115ShareWatchDefersStaticRecheckAndAbortsOnThrottle(t *testing.T) {
+	meta := &fakeMetaProvider{
+		details: map[int]*organizer.TMDBSubscriptionDetails{
+			96201: {
+				Kind: "tv", TMDBID: 96201, Title: "剧集A", Year: 2025, Status: "Returning Series",
+				Seasons: []organizer.TMDBSubscriptionSeason{{SeasonNumber: 1, EpisodeCount: 2, Episodes: []organizer.TMDBSubscriptionEpisode{{Number: 1, AirDate: "2025-01-01"}, {Number: 2, AirDate: "2025-01-02"}}}},
+			},
+			96202: {
+				Kind: "tv", TMDBID: 96202, Title: "剧集B", Year: 2025, Status: "Returning Series",
+				Seasons: []organizer.TMDBSubscriptionSeason{{SeasonNumber: 1, EpisodeCount: 2, Episodes: []organizer.TMDBSubscriptionEpisode{{Number: 1, AirDate: "2025-01-01"}, {Number: 2, AirDate: "2025-01-02"}}}},
+			},
+			96203: {
+				Kind: "tv", TMDBID: 96203, Title: "剧集C", Year: 2025, Status: "Returning Series",
+				Seasons: []organizer.TMDBSubscriptionSeason{{SeasonNumber: 1, EpisodeCount: 2, Episodes: []organizer.TMDBSubscriptionEpisode{{Number: 1, AirDate: "2025-01-01"}, {Number: 2, AirDate: "2025-01-02"}}}},
+			},
+		},
+	}
+	svc, _ := newTestService(t, meta)
+	cfg := &gcfg.Config{
+		Organizer: gcfg.OrganizerConfig{TMDBAPIKey: "demo"},
+		Subscription: gcfg.SubscriptionConfig{
+			Enabled:          true,
+			DefaultStorageID: "115-main",
+			ShareAutoRelink:  true,
+		},
+	}
+	svc.cfgGetter = func() *gcfg.Config { return cfg }
+
+	baseNow := time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	svc.SetNowFunc(func() time.Time { return curNow })
+
+	url115A := "https://115.com/s/sw3pinA?password=1111"
+	url115B := "https://115.com/s/sw3pinB?password=2222"
+	urlQuark := "https://pan.quark.cn/s/pinQ"
+
+	del := &fakeDeliveryBackend{
+		providerByStorage: map[string]string{
+			"115-main": "115",
+			"quark-1":  "quark",
+		},
+		shareFilesByURL: map[string][]ShareFileEntry{
+			url115A:  {{ID: "x1", Name: "无关预告.mkv", Path: "/无关预告.mkv", Size: 1 << 20}},
+			url115B:  {{ID: "x2", Name: "无关预告.mkv", Path: "/无关预告.mkv", Size: 1 << 20}},
+			urlQuark: {{ID: "x3", Name: "无关预告.mkv", Path: "/无关预告.mkv", Size: 1 << 20}},
+		},
+	}
+	svc.SetDeliveryBackend(del)
+
+	subA, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind: "tv", TMDBID: 96201, Seasons: []int{1}, TargetStorageID: "115-main",
+		PinnedShares: []PinnedShare{{URL: url115A, ReceiveCode: "1111", Provider: "115", Status: "active"}},
+	})
+	if err != nil {
+		t.Fatalf("create subA: %v", err)
+	}
+	subB, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind: "tv", TMDBID: 96202, Seasons: []int{1}, TargetStorageID: "115-main",
+		PinnedShares: []PinnedShare{{URL: url115B, ReceiveCode: "2222", Provider: "115", Status: "active"}},
+	})
+	if err != nil {
+		t.Fatalf("create subB: %v", err)
+	}
+	if _, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind: "tv", TMDBID: 96203, Seasons: []int{1}, TargetStorageID: "quark-1",
+		PinnedShares: []PinnedShare{{URL: urlQuark, Provider: "quark", Status: "active"}},
+	}); err != nil {
+		t.Fatalf("create subC: %v", err)
+	}
+
+	// T0: initial background watch checks all 3 shares once.
+	if _, err := svc.RunPinnedShareWatch(context.Background(), 0); err != nil {
+		t.Fatalf("T0 watch: %v", err)
+	}
+	if del.listShareCalls[url115A] != 1 || del.listShareCalls[url115B] != 1 || del.listShareCalls[urlQuark] != 1 {
+		t.Fatalf("unexpected T0 calls: %+v", del.listShareCalls)
+	}
+
+	// T0+10m and T0+6h: static 115 shares are deferred (0 extra calls), mutable quark keeps checking.
+	curNow = baseNow.Add(10 * time.Minute)
+	if rep, err := svc.RunPinnedShareWatch(context.Background(), 0); err != nil || rep.RelinkedShares != 0 {
+		t.Fatalf("T0+10m watch: rep=%+v err=%v", rep, err)
+	}
+	curNow = baseNow.Add(6 * time.Hour)
+	if rep, err := svc.RunPinnedShareWatch(context.Background(), 0); err != nil || rep.RelinkedShares != 0 {
+		t.Fatalf("T0+6h watch: rep=%+v err=%v", rep, err)
+	}
+	if del.listShareCalls[url115A] != 1 || del.listShareCalls[url115B] != 1 {
+		t.Fatalf("expected static 115 shares deferred before 12h, got calls=%+v", del.listShareCalls)
+	}
+	if del.listShareCalls[urlQuark] != 3 {
+		t.Fatalf("expected mutable quark share checked every tick (3), got %d", del.listShareCalls[urlQuark])
+	}
+
+	// Manual watch for subA at T0+6h forces immediate live recheck on url115A.
+	if _, err := svc.RunPinnedShareWatch(context.Background(), subA.ID); err != nil {
+		t.Fatalf("manual watch subA: %v", err)
+	}
+	if del.listShareCalls[url115A] != 2 {
+		t.Fatalf("expected manual watch to force recheck url115A (2), got %d", del.listShareCalls[url115A])
+	}
+
+	// T0+12h+1m: subB becomes due and is checked; subA was checked at T0+6h so still deferred!
+	curNow = baseNow.Add(12*time.Hour + time.Minute)
+	if _, err := svc.RunPinnedShareWatch(context.Background(), 0); err != nil {
+		t.Fatalf("T0+12h watch: %v", err)
+	}
+	if del.listShareCalls[url115A] != 2 || del.listShareCalls[url115B] != 2 {
+		t.Fatalf("expected subB due at +12h and subA still deferred, calls=%+v", del.listShareCalls)
+	}
+
+	// Throttle circuit-breaker: when the first due 115 subscription hits rate limit at +25h,
+	// the second 115 subscription on the same storage is aborted immediately (total 115 calls +1, not +2).
+	curNow = baseNow.Add(25 * time.Hour)
+	beforeThrottleTotal := del.listShareCalls[url115A] + del.listShareCalls[url115B]
+	del.shareErrByURL = map[string]error{
+		url115A: vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "115 rate limit"),
+		url115B: vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "115 rate limit"),
+	}
+	if _, err := svc.RunPinnedShareWatch(context.Background(), 0); err != nil {
+		t.Fatalf("throttled watch: %v", err)
+	}
+	afterThrottleTotal := del.listShareCalls[url115A] + del.listShareCalls[url115B]
+	if afterThrottleTotal != beforeThrottleTotal+1 {
+		t.Fatalf("expected only 1 115 call before same-storage rate-limit circuit breaker aborted remaining subscriptions, before=%d after=%d calls=%+v", beforeThrottleTotal, afterThrottleTotal, del.listShareCalls)
+	}
+	_ = subB
 }

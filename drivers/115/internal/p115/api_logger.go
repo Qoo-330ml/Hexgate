@@ -55,30 +55,119 @@ func (l *apiEventLogger) restyAfterResponse(c *resty.Client, resp *resty.Respons
 	if resp == nil || resp.Request == nil {
 		return nil
 	}
-	statusCode := resp.StatusCode()
+	observe115HTTPResponse(l.accountName, l.quotaKey, resp.StatusCode(), resp.Body())
+	return nil
+}
+
+// observe115HTTPResponse unifies response inspection for both SDK (resty) and direct-HTTP
+// 115 endpoints so 405/429, HTTP 200 JSON rate-limit/risk-block, and kickout errors always
+// record account cooldown, invalidate positive LoginCheck caches, and notify cookie failure.
+func observe115HTTPResponse(accountName, quotaKey string, statusCode int, raw []byte) {
+	quotaKey = strings.TrimSpace(quotaKey)
+	if quotaKey == "" {
+		quotaKey = strings.TrimSpace(accountName)
+	}
 	if statusCode == http.StatusOK {
-		if errCode, ok := detect115JSONKickout(resp.Body()); ok {
-			InvalidateLoginCheckCache(l.quotaKey)
-			notifyCookieFailure(l.accountName, fmt.Sprintf("115 登录失效 (errno=%d)", errCode))
+		if errCode, ok := detect115JSONKickout(raw); ok {
+			InvalidateLoginCheckCache(quotaKey)
+			notifyCookieFailure(accountName, fmt.Sprintf("115 登录失效 (errno=%d)", errCode))
+			return
 		}
-		return nil
+		if isRisk, reason, ok := detect115ResponseRateLimitOrRisk(raw); ok {
+			InvalidateLoginCheckCache(quotaKey)
+			_ = RecordAccountRateLimited(quotaKey)
+			if isRisk && strings.Contains(strings.ToLower(reason), "errors.aliyun.com") {
+				notifyCookieFailure(accountName, "HTTP 200 阿里云阻断页")
+			}
+		}
+		return
 	}
 	if statusCode < 400 {
-		return nil
+		return
 	}
-	body := string(resp.Body())
+	body := string(raw)
 	if len(body) > 500 {
 		body = body[:500]
 	}
-	if statusCode == http.StatusMethodNotAllowed || statusCode == http.StatusTooManyRequests {
-		InvalidateLoginCheckCache(l.quotaKey)
-		_ = RecordAccountRateLimited(l.quotaKey)
+	isRateOrRisk := statusCode == http.StatusMethodNotAllowed || statusCode == http.StatusTooManyRequests
+	if !isRateOrRisk {
+		_, _, isRateOrRisk = detect115ResponseRateLimitOrRisk(raw)
+	}
+	if isRateOrRisk {
+		InvalidateLoginCheckCache(quotaKey)
+		_ = RecordAccountRateLimited(quotaKey)
 	}
 	if shouldDisableCookieResponse(statusCode, body) {
-		InvalidateLoginCheckCache(l.quotaKey)
-		notifyCookieFailure(l.accountName, fmt.Sprintf("HTTP %d %s", statusCode, shortBlockReason(body)))
+		InvalidateLoginCheckCache(quotaKey)
+		notifyCookieFailure(accountName, fmt.Sprintf("HTTP %d %s", statusCode, shortBlockReason(body)))
 	}
-	return nil
+}
+
+// detect115ResponseRateLimitOrRisk detects 115 rate-limit or security-block signals even when
+// 115 returns HTTP 200 JSON (e.g. {"state":false,"error":"请求过于频繁"}) or an Aliyun WAF block page.
+func detect115ResponseRateLimitOrRisk(raw []byte) (isRisk bool, reason string, hit bool) {
+	if len(raw) == 0 || len(raw) > maxJSONAuthSniffBytes {
+		return false, "", false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false, "", false
+	}
+
+	// Fast HTML/plain-text risk block check (e.g. Aliyun WAF 405 block page served as 200/405).
+	if trimmed[0] != '{' {
+		sample := string(trimmed[:min(len(trimmed), 1024)])
+		lower := strings.ToLower(sample)
+		if strings.Contains(lower, "errors.aliyun.com") || strings.Contains(lower, "<title>405</title>") || is115SecurityBlockMessage(sample) {
+			return true, sample, true
+		}
+		if is115RateLimitMessage(sample) {
+			return false, sample, true
+		}
+		return false, "", false
+	}
+
+	// Fast byte pre-check for JSON: skip unmarshaling on normal successful JSON responses.
+	if !bytes.Contains(trimmed, []byte("false")) && !bytes.Contains(trimmed, []byte("429")) &&
+		!bytes.Contains(trimmed, []byte("errors.aliyun.com")) && !bytes.Contains(trimmed, []byte("访问被阻断")) &&
+		!bytes.Contains(trimmed, []byte("请求过于频繁")) && !bytes.Contains(trimmed, []byte("频率限制")) {
+		return false, "", false
+	}
+
+	var probe struct {
+		State    *bool           `json:"state"`
+		ErrNo    json.RawMessage `json:"errno"`
+		ErrNo2   json.RawMessage `json:"errNo"`
+		ErrCode  json.RawMessage `json:"errcode"`
+		Code     json.RawMessage `json:"code"`
+		Error    string          `json:"error"`
+		ErrorMsg string          `json:"error_msg"`
+		Message  string          `json:"message"`
+		Msg      string          `json:"msg"`
+	}
+	if err := json.Unmarshal(trimmed, &probe); err != nil {
+		return false, "", false
+	}
+	if probe.State != nil && *probe.State {
+		return false, "", false
+	}
+
+	combinedMsg := strings.TrimSpace(strings.Join([]string{probe.Error, probe.ErrorMsg, probe.Message, probe.Msg}, " "))
+	if combinedMsg != "" {
+		lower := strings.ToLower(combinedMsg)
+		if strings.Contains(lower, "errors.aliyun.com") || is115SecurityBlockMessage(combinedMsg) {
+			return true, combinedMsg, true
+		}
+		if is115RateLimitMessage(combinedMsg) {
+			return false, combinedMsg, true
+		}
+	}
+	for _, rawCode := range []json.RawMessage{probe.ErrNo, probe.ErrNo2, probe.ErrCode, probe.Code} {
+		if code, ok := parseJSONIntCode(rawCode); ok && code == http.StatusTooManyRequests {
+			return false, "errno=429", true
+		}
+	}
+	return false, "", false
 }
 
 // detect115JSONKickout 轻量嗅探 HTTP 200 JSON 响应体中的 115 登录失效 / 踢下线错误码

@@ -142,6 +142,9 @@ func (d *Driver115) ChatFileSnapIDs(ctx context.Context, contactID, mid string) 
 		}
 		resp, err := d.chatHistory(ctx, contactID, chatHistoryPath, 30)
 		if err != nil {
+			if skipExportDirTreeHTTPFallback(ctx, err) {
+				return nil, fmt.Errorf("读取聊天记录中止: %w", err)
+			}
 			lastErr = err
 			continue
 		}
@@ -270,6 +273,9 @@ func (d *Driver115) chatForm(ctx context.Context, method, endpoint string, form 
 	raw, readErr := httpx.ReadAllLimited(resp.Body, httpx.MaxResponseBytes)
 	if readErr != nil {
 		return nil, fmt.Errorf("聊天接口响应读取失败: %w", readErr)
+	}
+	if obsErr := d.observeDirectHTTPResponse(resp.StatusCode, raw); obsErr != nil {
+		return nil, fmt.Errorf("聊天接口受阻: %w", obsErr)
 	}
 	var parsed map[string]any
 	if err := json.Unmarshal(raw, &parsed); err != nil {

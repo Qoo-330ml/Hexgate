@@ -335,6 +335,16 @@ func guestFileKey(driverName, path string) string {
 	return driverName + "|" + clean115Path(path)
 }
 
+func (s *stateStore) GetGuestFile(driverName, path string) (guestFileRecord, bool) {
+	if s == nil || strings.TrimSpace(driverName) == "" || strings.TrimSpace(path) == "" {
+		return guestFileRecord{}, false
+	}
+	s.mu.RLock()
+	rec, ok := s.guestFiles[guestFileKey(driverName, path)]
+	s.mu.RUnlock()
+	return rec, ok && rec.FileID != ""
+}
+
 func (s *stateStore) UpsertGuestFile(rec guestFileRecord) {
 	if s == nil || rec.DriverName == "" || rec.Path == "" || rec.FileID == "" {
 		return
