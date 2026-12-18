@@ -14,6 +14,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"github.com/Qoo-330ml/Hexgate/pkg/hexpoolproto"
+	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
 func TestInferVideoMetaFromPath(t *testing.T) {
@@ -346,6 +347,7 @@ type flatCapableFakeDriver struct {
 	listCalls     int
 	flatBgSeen    bool
 	flatExtsSeen  []string
+	lastMaxFiles  int
 }
 
 func (f *flatCapableFakeDriver) ListFiles(ctx context.Context, cid string) ([]vfs.File, error) {
@@ -355,6 +357,7 @@ func (f *flatCapableFakeDriver) ListFiles(ctx context.Context, cid string) ([]vf
 
 func (f *flatCapableFakeDriver) ListFlatFilesWithPaths(ctx context.Context, dirID, rootPath string, maxFiles int, extensions []string) ([]vfs.File, bool, error) {
 	f.flatCalls++
+	f.lastMaxFiles = maxFiles
 	if vfs.IsBackgroundPriority(ctx) {
 		f.flatBgSeen = true
 	}
@@ -447,5 +450,148 @@ func TestFlatDirScanFastPathAndBFSHallback(t *testing.T) {
 	}
 	if ok, err := store.HexPool.HasEnabledSHA1(store.DB, sha2Hex); err != nil || ok {
 		t.Fatalf("expected BFS fallback video NOT to be published, ok=%v err=%v", ok, err)
+	}
+}
+
+type incrementalFlatCapableDriver struct {
+	*flatCapableFakeDriver
+	changeCalls int
+	nextPage    *vfs.ChangePage
+	nextErr     error
+}
+
+func (d *incrementalFlatCapableDriver) ListChanges(_ context.Context, cursor string) (*vfs.ChangePage, error) {
+	d.changeCalls++
+	if cursor == "" {
+		return &vfs.ChangePage{Cursor: "cur-100"}, nil
+	}
+	if d.nextErr != nil {
+		return nil, d.nextErr
+	}
+	return d.nextPage, nil
+}
+
+func TestHexPoolTruncatedScanPreservesCursorAndAbortsOnRateLimit(t *testing.T) {
+	store := openTestHexgateStore(t)
+	h1 := sha1.Sum([]byte("truncated-ep1"))
+	sha1Hex := strings.ToUpper(hex.EncodeToString(h1[:]))
+
+	baseDrv := newFakeRapidDriver("")
+	baseDrv.dirs["/video/剧集"] = &vfs.File{ID: "cid_tv", Name: "剧集", IsDirFlag: 1}
+	drv := &incrementalFlatCapableDriver{
+		flatCapableFakeDriver: &flatCapableFakeDriver{
+			fakeRapidDriver: baseDrv,
+			flatTruncated:   true,
+			flatFiles: []vfs.File{
+				{
+					ID:       "f1",
+					CID:      "cid_s1",
+					Name:     "Show.S01E01.mkv",
+					Path:     "video/剧集/Show (2026)/Season 01/Show.S01E01.mkv",
+					Size:     4096,
+					PickCode: "pc1",
+					Sha1:     sha1Hex,
+				},
+			},
+		},
+	}
+
+	cfg := &gcfg.Config{
+		Strm: gcfg.StrmConfig{
+			Tasks: []gcfg.StrmTask{
+				{Name: "剧集 STRM", Enabled: true, Path: "/video/剧集", DriverName: "main-115"},
+			},
+		},
+	}
+	mgr := NewManager(ManagerOptions{
+		Store:        store,
+		ConfigLoader: func() *gcfg.Config { return cfg },
+		DriverProvider: func(name string) (RapidDriver, string, error) {
+			return drv, "main-115", nil
+		},
+	})
+
+	// 1. Initial truncated full scan must STILL preserve incremental dirSyncState cursor.
+	sum1, err := mgr.SyncPublishedIncremental(context.Background())
+	if err != nil {
+		t.Fatalf("initial SyncPublishedIncremental failed: %v", err)
+	}
+	if !sum1.Truncated || drv.flatCalls != 1 {
+		t.Fatalf("expected truncated=true and 1 flat scan, got sum=%+v flatCalls=%d", sum1, drv.flatCalls)
+	}
+
+	// 2. Next incremental sync must use ListChanges(cur-100) with 0 extra full flat scans.
+	drv.nextPage = &vfs.ChangePage{Cursor: "cur-100"}
+	sum2, err := mgr.SyncPublishedIncremental(context.Background())
+	if err != nil || !sum2.Incremental {
+		t.Fatalf("expected incremental noop on 2nd sync despite prior truncation, got sum=%+v err=%v", sum2, err)
+	}
+	if drv.flatCalls != 1 {
+		t.Fatalf("expected 0 extra full flat scans on 2nd sync, got flatCalls=%d", drv.flatCalls)
+	}
+
+	// 3. Rate-limit error on ListChanges must abort without falling back to a full flat scan.
+	drv.nextErr = vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "115 限流冷却中")
+	if _, err := mgr.SyncPublishedIncremental(context.Background()); err == nil {
+		t.Fatalf("expected rate-limit error to propagate")
+	}
+	if drv.flatCalls != 1 {
+		t.Fatalf("rate-limit on ListChanges must NOT trigger full flat scan fallback, got flatCalls=%d", drv.flatCalls)
+	}
+}
+
+func TestHexPoolScanExceeds2000WithoutTruncation(t *testing.T) {
+	store := openTestHexgateStore(t)
+
+	const totalFiles = 2500
+	files := make([]vfs.File, 0, totalFiles)
+	for i := 0; i < totalFiles; i++ {
+		sum := sha1.Sum([]byte(fmt.Sprintf("large-lib-video-%05d", i)))
+		files = append(files, vfs.File{
+			ID:       fmt.Sprintf("f_%d", i),
+			CID:      "cid_movies",
+			Name:     fmt.Sprintf("Movie.%05d.2025.2160p.mkv", i),
+			Path:     fmt.Sprintf("video/movie/Movie.%05d.2025.2160p.mkv", i),
+			Size:     1024 * 1024 * 500,
+			PickCode: fmt.Sprintf("pc_%05d", i),
+			Sha1:     strings.ToUpper(hex.EncodeToString(sum[:])),
+		})
+	}
+
+	baseDrv := newFakeRapidDriver("")
+	baseDrv.dirs["/video/movie"] = &vfs.File{ID: "cid_movies", Name: "movie", IsDirFlag: 1}
+	drv := &flatCapableFakeDriver{
+		fakeRapidDriver: baseDrv,
+		flatFiles:       files,
+		lastMaxFiles:    -1,
+	}
+
+	cfg := &gcfg.Config{
+		Strm: gcfg.StrmConfig{
+			Tasks: []gcfg.StrmTask{
+				{Name: "电影", Enabled: true, Path: "/video/movie", DriverName: "main-115"},
+			},
+		},
+	}
+	mgr := NewManager(ManagerOptions{
+		Store:        store,
+		ConfigLoader: func() *gcfg.Config { return cfg },
+		DriverProvider: func(name string) (RapidDriver, string, error) {
+			return drv, "main-115", nil
+		},
+	})
+
+	sum, err := mgr.SyncPublished(context.Background())
+	if err != nil {
+		t.Fatalf("SyncPublished failed: %v", err)
+	}
+	if drv.lastMaxFiles != 0 {
+		t.Fatalf("expected flat scanner to be called with maxFiles=0 (no cap), got %d", drv.lastMaxFiles)
+	}
+	if sum.Truncated {
+		t.Fatalf("expected Truncated=false for %d videos, got summary=%+v", totalFiles, sum)
+	}
+	if sum.Scanned != totalFiles || sum.LocalEnabled != totalFiles {
+		t.Fatalf("expected Scanned=%d LocalEnabled=%d, got summary=%+v", totalFiles, totalFiles, sum)
 	}
 }

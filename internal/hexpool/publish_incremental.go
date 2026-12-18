@@ -101,7 +101,13 @@ func (m *Manager) tryIncrementalDirsSync(
 
 	bgCtx := vfs.WithBackgroundPriority(ctx)
 	page, err := poller.ListChanges(bgCtx, state.cursor)
-	if err != nil || page == nil || page.Truncated {
+	if err != nil {
+		if vfs.ShouldAbortFallback(err) {
+			return true, err
+		}
+		return false, nil
+	}
+	if page == nil || page.Truncated {
 		return false, nil
 	}
 
@@ -157,7 +163,10 @@ func (m *Manager) tryIncrementalDirsSync(
 			if pub := findPublishedForDriver(ch.Sha1); pub != nil {
 				toRemoveSHA1s[pub.SHA1] = pub.ID
 			} else if parentInScope && strings.TrimSpace(ch.Sha1) == "" {
-				// Deleted inside shared tree without SHA1 info; trigger full reconcile.
+				if strings.TrimSpace(ch.Name) != "" && !isShareableVideoFile(ch.Name) {
+					break
+				}
+				// Deleted video inside shared tree without SHA1 info; trigger full reconcile.
 				return false, nil
 			}
 		case vfs.ChangeAdded, vfs.ChangeMoved, vfs.ChangeRenamed:
@@ -195,7 +204,13 @@ func (m *Manager) tryIncrementalDirsSync(
 		}
 		for _, pending := range toUpsert {
 			info, ferr := fetcher.GetFileInfo(bgCtx, pending.change.RemoteID)
-			if ferr != nil || info == nil || info.IsDir() || info.Size <= 0 {
+			if ferr != nil {
+				if vfs.ShouldAbortFallback(ferr) {
+					return true, ferr
+				}
+				return false, nil
+			}
+			if info == nil || info.IsDir() || info.Size <= 0 {
 				return false, nil
 			}
 			pickCode := strings.TrimSpace(firstNonEmpty(info.PickCode, pending.change.PickCode))

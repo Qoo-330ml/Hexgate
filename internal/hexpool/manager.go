@@ -88,6 +88,7 @@ type Manager struct {
 	lastSyncError         string
 	lastSyncSummary       *PublishSyncSummary
 	dirSync               map[string]*hexpoolDirSyncState
+	scopeSyncedAt         map[string]time.Time
 	fullReconcileInterval time.Duration
 
 	tasksMu sync.RWMutex
@@ -237,19 +238,15 @@ func (m *Manager) runAutoSyncLoop(ctx context.Context, interval time.Duration) {
 			return
 		case <-ticker.C:
 			if !m.syncInProgress.Load() {
-				syncCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-				summary, err := m.SyncPublishedIncremental(syncCtx)
+				syncCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+				summary, err := m.SyncStaleScopes(syncCtx, 0)
 				cancel()
 				if m.logger != nil {
 					if err != nil {
-						m.logger.Warnf("[HexPool] 定时目录对账同步失败: %v", err)
-					} else if summary != nil {
-						modeTag := "全量"
-						if summary.Incremental {
-							modeTag = "增量"
-						}
-						m.logger.Infof("[HexPool] 定时目录对账同步完成(%s): 扫描=%d 下架失效=%d 上报网关=%d 网关移除=%d",
-							modeTag, summary.Scanned, summary.Pruned, summary.Upserted, summary.RemovedFromGateway)
+						m.logger.Warnf("[HexPool] 兜底目录对账同步失败: %v", err)
+					} else if summary != nil && (summary.Scanned > 0 || summary.Pruned > 0 || summary.Upserted > 0 || summary.RemovedFromGateway > 0) {
+						m.logger.Infof("[HexPool] 兜底目录对账同步完成: 扫描=%d 下架失效=%d 上报网关=%d 网关移除=%d",
+							summary.Scanned, summary.Pruned, summary.Upserted, summary.RemovedFromGateway)
 					}
 				}
 			}
@@ -328,7 +325,7 @@ func (m *Manager) Status() StatusSnapshot {
 		WSConnectedAt:       connAt,
 		PublishedCount:      pubCount,
 		TodayAssists:        todayAssists,
-		AssistEnabled:       cfg.AssistEnabled,
+		AssistEnabled:       cfg.EffectiveAssistEnabled(),
 		AssistQuota:         m.limiter.Snapshot(),
 		AutoSyncIntervalMin: cfg.EffectiveAutoSyncIntervalMin(),
 		ShareScopes:         scopes,
@@ -538,7 +535,7 @@ func (m *Manager) HandleChallenge(ctx context.Context, req hexpoolproto.Challeng
 		}
 	}
 
-	if !cfg.Enabled || !cfg.AssistEnabled {
+	if !cfg.Enabled || !cfg.EffectiveAssistEnabled() {
 		resp.ErrorCode = hexpoolproto.ErrCodeAssistDisabled
 		resp.ErrorMsg = "node assist is disabled"
 		return resp
@@ -918,19 +915,15 @@ func (m *Manager) TriggerAsyncSync() {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
-		summary, err := m.SyncPublishedIncremental(ctx)
+		summary, err := m.SyncStaleScopes(ctx, 0)
 		if m.logger != nil {
 			if err != nil {
-				m.logger.Warnf("[HexPool] STRM 联动同步失败: %v", err)
-			} else if summary != nil {
-				modeTag := "全量"
-				if summary.Incremental {
-					modeTag = "增量"
-				}
-				m.logger.Infof("[HexPool] STRM 联动同步完成(%s): 扫描=%d 下架失效=%d 上报网关=%d 网关移除=%d",
-					modeTag, summary.Scanned, summary.Pruned, summary.Upserted, summary.RemovedFromGateway)
+				m.logger.Warnf("[HexPool] 共享范围同步失败: %v", err)
+			} else if summary != nil && (summary.Scanned > 0 || summary.Pruned > 0 || summary.Upserted > 0 || summary.RemovedFromGateway > 0) {
+				m.logger.Infof("[HexPool] 共享范围同步完成: 扫描=%d 下架失效=%d 上报网关=%d 网关移除=%d",
+					summary.Scanned, summary.Pruned, summary.Upserted, summary.RemovedFromGateway)
 			}
 		}
 	}()
@@ -1058,6 +1051,9 @@ func (m *Manager) syncPublished(ctx context.Context, allowIncremental bool) (sum
 				if incErr != nil {
 					return summary, incErr
 				}
+				for _, dirPath := range validDirs {
+					m.markScopeSynced(resolvedName, dirPath, now)
+				}
 				continue
 			}
 		}
@@ -1100,16 +1096,21 @@ func (m *Manager) syncPublished(ctx context.Context, allowIncremental bool) (sum
 			if err := m.reconcileStalePublished(ctx, cfg, resolvedName, nil, seenSHA1s, summary); err != nil {
 				return summary, err
 			}
-			if startCursor != "" && len(knownDirs) > 0 {
-				m.setDirSyncState(resolvedName, &hexpoolDirSyncState{
-					driverName:     resolvedName,
-					dirsKey:        buildPublishDirsKey(validDirs),
-					cursor:         startCursor,
-					lastFullSyncAt: now,
-					knownDirs:      knownDirs,
-				})
-			}
-		} else {
+		}
+		// Keep the incremental cursor even if a driver reports truncation so large libraries
+		// still use 1-request incremental syncs instead of full-scanning every tick.
+		for _, dirPath := range validDirs {
+			m.markScopeSynced(resolvedName, dirPath, now)
+		}
+		if startCursor != "" && len(knownDirs) > 0 {
+			m.setDirSyncState(resolvedName, &hexpoolDirSyncState{
+				driverName:     resolvedName,
+				dirsKey:        buildPublishDirsKey(validDirs),
+				cursor:         startCursor,
+				lastFullSyncAt: now,
+				knownDirs:      knownDirs,
+			})
+		} else if driverTruncated {
 			m.deleteDirSyncState(resolvedName)
 		}
 	}

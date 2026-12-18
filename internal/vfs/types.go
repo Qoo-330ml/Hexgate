@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
@@ -21,6 +22,45 @@ const (
 
 // StreamMode controls how redir302 delivers a resolved media stream.
 type StreamMode string
+
+// ShouldAbortFallback reports whether an upstream error (rate limit, cooldown, daily budget,
+// risk block, auth expiration, cancellation, or timeout) should stop callers from falling back
+// to a heavier scan/list operation that would amplify upstream pressure.
+func ShouldAbortFallback(err error) bool {
+	if err == nil {
+		return false
+	}
+	if vfsplugin.IsRateLimited(err) ||
+		vfsplugin.IsRiskBlocked(err) ||
+		vfsplugin.IsAuthExpired(err) ||
+		vfsplugin.IsCanceled(err) ||
+		vfsplugin.IsTimeout(err) {
+		return true
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	return strings.Contains(msg, "限流") ||
+		strings.Contains(msg, "冷却") ||
+		strings.Contains(msg, "风控") ||
+		strings.Contains(msg, "访问被阻断") ||
+		strings.Contains(msg, "安全威胁") ||
+		strings.Contains(msg, "未登录") ||
+		strings.Contains(msg, "日配额") ||
+		strings.Contains(msg, "每日预算") ||
+		strings.Contains(lower, "rate limit") ||
+		strings.Contains(lower, "rate_limited") ||
+		strings.Contains(lower, "too many requests") ||
+		strings.Contains(lower, "cooldown") ||
+		strings.Contains(lower, "daily budget") ||
+		strings.Contains(lower, "risk_blocked") ||
+		strings.Contains(lower, "risk blocked") ||
+		strings.Contains(lower, "http 405") ||
+		strings.Contains(lower, "status 405") ||
+		strings.Contains(lower, "405 not allowed") ||
+		strings.Contains(lower, "http 429") ||
+		strings.Contains(lower, "status 429") ||
+		strings.Contains(lower, "429 too many")
+}
 
 const (
 	StreamModeRedirect StreamMode = "redirect"

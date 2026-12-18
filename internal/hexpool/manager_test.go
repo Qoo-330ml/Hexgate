@@ -468,3 +468,48 @@ func TestStartReceiveBatchReusesDirAndListCache(t *testing.T) {
 		t.Fatalf("expected 2 rapid upload calls (Ep02 + Ep03), got %d", drv.rapidUploadCalls)
 	}
 }
+
+func TestAssistAlwaysEnabledWhenHexPoolEnabled(t *testing.T) {
+	store := openTestHexgateStore(t)
+	cfg := &gcfg.Config{
+		HexPool: gcfg.HexPoolConfig{
+			Enabled:       true,
+			AssistEnabled: false, // legacy config value must be ignored once HexPool is enabled
+		},
+	}
+	mgr := NewManager(ManagerOptions{
+		Store:        store,
+		ConfigLoader: func() *gcfg.Config { return cfg },
+	})
+
+	if st := mgr.Status(); !st.AssistEnabled {
+		t.Fatalf("expected Status().AssistEnabled=true when HexPool is enabled, got false")
+	}
+
+	// HandleChallenge should proceed past the assist-enabled check (failing on NOT_SHARED, not ASSIST_DISABLED).
+	resp := mgr.HandleChallenge(context.Background(), hexpoolproto.ChallengeRequest{
+		RequestID: "req_legacy_assist_false",
+		SHA1:      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		SignCheck: "0-1023",
+	})
+	if resp.ErrorCode == hexpoolproto.ErrCodeAssistDisabled {
+		t.Fatalf("expected assist to remain enabled when HexPool is enabled, got %+v", resp)
+	}
+	if resp.ErrorCode != hexpoolproto.ErrCodeNotShared {
+		t.Fatalf("expected NOT_SHARED after passing assist check, got %+v", resp)
+	}
+
+	// When HexPool itself is disabled, assist is inactive and returns ASSIST_DISABLED.
+	cfg.HexPool.Enabled = false
+	if st := mgr.Status(); st.AssistEnabled {
+		t.Fatalf("expected Status().AssistEnabled=false when HexPool is disabled, got true")
+	}
+	respDisabled := mgr.HandleChallenge(context.Background(), hexpoolproto.ChallengeRequest{
+		RequestID: "req_hexpool_disabled",
+		SHA1:      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		SignCheck: "0-1023",
+	})
+	if respDisabled.ErrorCode != hexpoolproto.ErrCodeAssistDisabled {
+		t.Fatalf("expected ASSIST_DISABLED when HexPool is disabled, got %+v", respDisabled)
+	}
+}

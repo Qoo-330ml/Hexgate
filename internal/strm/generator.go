@@ -83,6 +83,17 @@ type MediaEntry struct {
 	PipelineJobID uint   `json:"pipeline_job_id,omitempty"`
 }
 
+// ObservedFile carries cloud file metadata already fetched during STRM scanning
+// so downstream consumers (e.g., HexPool) can reuse it without re-scanning 115.
+type ObservedFile struct {
+	RemoteID string `json:"remote_id,omitempty"`
+	Path     string `json:"path"`
+	Name     string `json:"name,omitempty"`
+	PickCode string `json:"pick_code,omitempty"`
+	Size     int64  `json:"size,omitempty"`
+	Sha1     string `json:"sha1,omitempty"`
+}
+
 type GenConfig struct {
 	RedirectHost   string
 	APIDelayMs     int
@@ -121,6 +132,10 @@ type GenerateStats struct {
 	RootCID             string            `json:"-"`
 	DirMap              map[string]string `json:"-"`
 	FileMap             map[string]string `json:"-"`
+	ObservedFullScope   bool              `json:"-"`
+	ObservedAdded       []ObservedFile    `json:"-"`
+	ObservedRemoved     []string          `json:"-"`
+	ObservedRemovedSHA  []string          `json:"-"`
 }
 
 func expectedStrmPaths(allMedia []MediaEntry, cleanRoot string, stripPrefix int) []string {
@@ -402,6 +417,7 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 
 	seen := make(map[string]bool)
 	allMedia := make([]MediaEntry, 0, len(entries))
+	observed := make([]ObservedFile, 0, len(entries))
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			stats.Failed++
@@ -428,6 +444,11 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 		if isCustomStorage && entry.StorageName == "" {
 			entry.StorageName = strings.TrimSpace(task.StorageName)
 		}
+		obs := ObservedFile{
+			Path:     entry.Path,
+			Name:     filepath.Base(entry.Path),
+			PickCode: strings.TrimSpace(entry.PickCode),
+		}
 		if preferPickCode && entry.PickCode == "" {
 			file, err := drv.GetFileByPath(ctx, entry.Path)
 			if err != nil {
@@ -441,11 +462,24 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 				continue
 			}
 			entry.PickCode = file.PickCode
+			obs.RemoteID = strings.TrimSpace(file.ID)
+			if strings.TrimSpace(file.Name) != "" {
+				obs.Name = strings.TrimSpace(file.Name)
+			}
+			obs.PickCode = strings.TrimSpace(file.PickCode)
+			obs.Size = file.Size
+			obs.Sha1 = strings.TrimSpace(file.Sha1)
 		}
 		allMedia = append(allMedia, entry)
+		if !isCustomStorage {
+			observed = append(observed, obs)
+		}
 	}
 
 	stats.MediaTotal = len(allMedia)
+	if len(observed) > 0 {
+		stats.ObservedAdded = observed
+	}
 	log("本次增量媒体文件 %d 个", len(allMedia))
 
 	created, skipped, overwritten, failed, written := WriteStrmFilesDetailed(cfg.RedirectHost, task.Mode, task.StripPrefix, allMedia, outputDir, cleanRoot, preferPickCode, log)
@@ -899,6 +933,7 @@ func GenerateForPath(ctx context.Context, drv StrmDriver, rootPath, outputDir st
 		}
 		log("常规同步完成，共 %d 个条目", len(treeFiles))
 		allFiles = make([]MediaEntry, 0, len(treeFiles))
+		observed := make([]ObservedFile, 0, len(treeFiles))
 		for _, f := range treeFiles {
 			cleanP := cleanRemotePath(f.Path)
 			if f.IsDir() {
@@ -916,10 +951,24 @@ func GenerateForPath(ctx context.Context, drv StrmDriver, rootPath, outputDir st
 				stats.FileMap[f.ID] = cleanP
 			}
 			allFiles = append(allFiles, MediaEntry{Path: f.Path, PickCode: f.PickCode})
+			obsName := strings.TrimSpace(f.Name)
+			if obsName == "" && cleanP != "" {
+				obsName = filepath.Base(cleanP)
+			}
+			observed = append(observed, ObservedFile{
+				RemoteID: strings.TrimSpace(f.ID),
+				Path:     f.Path,
+				Name:     obsName,
+				PickCode: strings.TrimSpace(f.PickCode),
+				Size:     f.Size,
+				Sha1:     strings.TrimSpace(f.Sha1),
+			})
 		}
 		if len(allFiles) == 0 {
 			return stats, fmt.Errorf("115 常规同步返回空列表，已停止生成以避免空跑")
 		}
+		stats.ObservedFullScope = true
+		stats.ObservedAdded = observed
 	} else {
 		exporter, ok := drv.(DirTreeExporter)
 		if !ok {

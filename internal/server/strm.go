@@ -13,6 +13,7 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
+	"github.com/Qoo-330ml/Hexgate/internal/hexpool"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
 )
 
@@ -80,6 +81,14 @@ func generateStrm(c *gin.Context) {
 }
 
 func runStrmTaskBlocking(ctx context.Context, taskIndex int) error {
+	return runStrmTaskBlockingWithOptions(ctx, taskIndex, false)
+}
+
+func runStrmTaskIncrementalBlocking(ctx context.Context, taskIndex int) error {
+	return runStrmTaskBlockingWithOptions(ctx, taskIndex, true)
+}
+
+func runStrmTaskBlockingWithOptions(ctx context.Context, taskIndex int, allowIncremental bool) error {
 	strmMu.Lock()
 	if strmRunning {
 		strmMu.Unlock()
@@ -93,7 +102,7 @@ func runStrmTaskBlocking(ctx context.Context, taskIndex int) error {
 
 	defer cancel()
 	defer finishStrmGeneration()
-	return runStrmTask(ctx, taskIndex)
+	return runStrmTaskWithOptions(ctx, taskIndex, nil, allowIncremental)
 }
 
 func runStrmTaskForPathsBlocking(ctx context.Context, taskIndex int, paths []string) error {
@@ -445,9 +454,33 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 		} else {
 			notifyEmbyStrmGenerated(cfg, outputDir)
 		}
-		if resolved.StorageType == "" || strings.EqualFold(resolved.StorageType, "115") {
-			getHexPoolManager().TriggerAsyncSync()
+	}
+	if (resolved.StorageType == "" || strings.EqualFold(resolved.StorageType, "115")) && strings.TrimSpace(task.Path) != "" {
+		observed := make([]hexpool.StrmObservedFile, 0, len(stats.ObservedAdded))
+		for _, obs := range stats.ObservedAdded {
+			observed = append(observed, hexpool.StrmObservedFile{
+				RemoteID: obs.RemoteID,
+				Path:     obs.Path,
+				Name:     obs.Name,
+				PickCode: obs.PickCode,
+				Size:     obs.Size,
+				Sha1:     obs.Sha1,
+			})
 		}
+		var rapidDrv hexpool.RapidDriver
+		if rd, ok := any(drv).(hexpool.RapidDriver); ok {
+			rapidDrv = rd
+		}
+		getHexPoolManager().TriggerStrmSync(hexpool.StrmSyncInput{
+			DriverName:   resolved.Name,
+			ScopePath:    task.Path,
+			Driver:       rapidDrv,
+			FullScope:    stats.ObservedFullScope,
+			Incremental:  stats.Incremental,
+			Added:        observed,
+			RemovedPaths: stats.ObservedRemoved,
+			RemovedSHA1s: stats.ObservedRemovedSHA,
+		})
 	}
 	emitStrmCompletionLog("success", taskIndex, task, outputDir, resolved.Name, resolved.StorageType, stats, nil)
 	return nil

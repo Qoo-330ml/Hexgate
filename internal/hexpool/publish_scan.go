@@ -13,11 +13,12 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"github.com/Qoo-330ml/Hexgate/pkg/hexpoolproto"
+	"gorm.io/gorm"
 )
 
 const (
 	maxScanDepth      = 12
-	maxScanVideoFiles = 2000
+	upsertTxBatchSize = 500
 )
 
 var (
@@ -197,7 +198,7 @@ type scanQueueItem struct {
 
 // scan115PathRecursive scans a single 115 file or directory (recursively up to maxScanDepth)
 // using BackgroundPriority and upserts discovered video files into local HexPoolPublishedFile allowlist.
-// It returns truncated=true if scanning stopped early due to maxScanVideoFiles.
+// It passes maxFiles=0 (no artificial cap) to flat scanners and propagates driver-reported truncation if any.
 func (m *Manager) scan115PathRecursive(
 	ctx context.Context,
 	drv RapidDriver,
@@ -240,7 +241,7 @@ func (m *Manager) scan115PathRecursive(
 		return false, fmt.Errorf("115 路径 %s 不存在", cleanPath)
 	}
 
-	upsertFile := func(f vfs.File, fullPath string) {
+	upsertFileWithDB := func(db *gorm.DB, f vfs.File, fullPath string) {
 		if f.IsDir() || !isShareableVideoFile(f.Name) {
 			summary.Skipped++
 			return
@@ -274,7 +275,7 @@ func (m *Manager) scan115PathRecursive(
 			PublishedAt:   now,
 			Enabled:       true,
 		}
-		if uerr := m.store.HexPool.UpsertPublished(m.store.DB, item); uerr == nil {
+		if uerr := m.store.HexPool.UpsertPublished(db, item); uerr == nil {
 			summary.Scanned++
 			if seenSHA1s != nil {
 				seenSHA1s[shaNorm] = struct{}{}
@@ -282,6 +283,9 @@ func (m *Manager) scan115PathRecursive(
 		} else {
 			summary.Skipped++
 		}
+	}
+	upsertFile := func(f vfs.File, fullPath string) {
+		upsertFileWithDB(m.store.DB, f, fullPath)
 	}
 
 	if !entry.IsDir() {
@@ -300,10 +304,6 @@ func (m *Manager) scan115PathRecursive(
 		knownDirs[rootCID] = cleanPath
 	}
 
-	if summary.Scanned >= maxScanVideoFiles {
-		return true, nil
-	}
-
 	recordChildDir := func(child vfs.File, fullPath string) {
 		if knownDirs == nil {
 			return
@@ -315,74 +315,75 @@ func (m *Manager) scan115PathRecursive(
 		}
 	}
 
+	ingestFlatBatch := func(flatFiles []vfs.File) error {
+		for start := 0; start < len(flatFiles); start += upsertTxBatchSize {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			end := start + upsertTxBatchSize
+			if end > len(flatFiles) {
+				end = len(flatFiles)
+			}
+			chunk := flatFiles[start:end]
+			if err := m.store.DB.Transaction(func(tx *gorm.DB) error {
+				for _, child := range chunk {
+					fullPath := normalizeDirPath(child.Path)
+					if fullPath == "" || fullPath == "/" {
+						fullPath = path.Join(cleanPath, child.Name)
+					}
+					recordChildDir(child, fullPath)
+					upsertFileWithDB(tx, child, fullPath)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	// Prefer low-request flat scanning (115 show_dir=0 + downfolders path map).
 	// When supported, pass type=4 (video) so 115 skips NFO/posters/subtitles server-side.
+	// Pass maxFiles=0 so large libraries are scanned completely without an artificial cap.
 	// Do not fall back to per-directory BFS when flat scanning fails, as that amplifies API/rate-limit pressure.
 	if typedScanner, ok := drv.(FlatDirTypedScanner); ok {
-		remaining := maxScanVideoFiles - summary.Scanned
 		flatFiles, flatTruncated, flatErr := typedScanner.ListFlatFilesWithPathsWithType(
 			bgCtx,
 			rootCID,
 			cleanPath,
-			remaining,
+			0,
 			fileType115Video,
 			shareableVideoExtensions,
 		)
 		if flatErr != nil {
 			return false, fmt.Errorf("扁平扫描目录 %s 失败: %w", cleanPath, flatErr)
 		}
-		truncated := flatTruncated
-		for _, child := range flatFiles {
-			if summary.Scanned >= maxScanVideoFiles {
-				truncated = true
-				break
-			}
-			fullPath := normalizeDirPath(child.Path)
-			if fullPath == "" || fullPath == "/" {
-				fullPath = path.Join(cleanPath, child.Name)
-			}
-			recordChildDir(child, fullPath)
-			upsertFile(child, fullPath)
+		if err := ingestFlatBatch(flatFiles); err != nil {
+			return false, err
 		}
-		return truncated, nil
+		return flatTruncated, nil
 	}
 	if flatScanner, ok := drv.(FlatDirScanner); ok {
-		remaining := maxScanVideoFiles - summary.Scanned
 		flatFiles, flatTruncated, flatErr := flatScanner.ListFlatFilesWithPaths(
 			bgCtx,
 			rootCID,
 			cleanPath,
-			remaining,
+			0,
 			shareableVideoExtensions,
 		)
 		if flatErr != nil {
 			return false, fmt.Errorf("扁平扫描目录 %s 失败: %w", cleanPath, flatErr)
 		}
-		truncated := flatTruncated
-		for _, child := range flatFiles {
-			if summary.Scanned >= maxScanVideoFiles {
-				truncated = true
-				break
-			}
-			fullPath := normalizeDirPath(child.Path)
-			if fullPath == "" || fullPath == "/" {
-				fullPath = path.Join(cleanPath, child.Name)
-			}
-			recordChildDir(child, fullPath)
-			upsertFile(child, fullPath)
+		if err := ingestFlatBatch(flatFiles); err != nil {
+			return false, err
 		}
-		return truncated, nil
+		return flatTruncated, nil
 	}
 
 	visited := map[string]struct{}{rootCID: {}}
 	queue := []scanQueueItem{{cid: rootCID, path: cleanPath, depth: 0}}
-	truncated := false
 
 	for len(queue) > 0 {
-		if summary.Scanned >= maxScanVideoFiles {
-			truncated = true
-			break
-		}
 		select {
 		case <-ctx.Done():
 			return false, ctx.Err()
@@ -417,11 +418,7 @@ func (m *Manager) scan115PathRecursive(
 				continue
 			}
 			upsertFile(child, childPath)
-			if summary.Scanned >= maxScanVideoFiles {
-				truncated = true
-				break
-			}
 		}
 	}
-	return truncated, nil
+	return false, nil
 }

@@ -9,11 +9,9 @@ import {
   History,
   KeyRound,
   Loader2,
-  Lock,
   RefreshCw,
   Search,
   Settings,
-  Share2,
   SlidersHorizontal,
   UserPlus,
   Wifi,
@@ -28,7 +26,7 @@ import { Badge } from "@/components/ui/badge"
 import { Switch } from "@/components/ui/switch"
 import { useToast } from "@/lib/toast"
 
-type HexPoolTab = "search" | "shares" | "logs" | "config"
+type HexPoolTab = "search" | "logs" | "config"
 
 type HexPoolConfig = {
   enabled: boolean
@@ -265,6 +263,7 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
         const merged: HexPoolConfig = {
           ...defaultConfig,
           ...(data.config || {}),
+          assist_enabled: true,
           auto_sync_interval_min: Number(data.config?.auto_sync_interval_min) > 0
             ? Number(data.config.auto_sync_interval_min)
             : Number(data.status?.auto_sync_interval_min) || 360,
@@ -374,7 +373,7 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
   }, [tab, loadLogs])
 
   useEffect(() => {
-    if (tab === "shares" && showSharesList) {
+    if (tab === "config" && showSharesList) {
       void loadShares()
     }
   }, [tab, showSharesList, loadShares])
@@ -382,7 +381,7 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
   const handleSaveConfig = async (overrideCfg?: HexPoolConfig) => {
     setSaving(true)
     try {
-      const payload = overrideCfg ?? cfg
+      const payload = { ...(overrideCfg ?? cfg), assist_enabled: true }
       const res = await apiFetch("/api/hexpool/config", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -478,14 +477,6 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
   const handleSyncPublish = async () => {
     setSyncing(true)
     try {
-      const saveRes = await apiFetch("/api/hexpool/config", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(cfg),
-      })
-      const saveData = await saveRes.json()
-      if (!saveRes.ok) throw new Error(saveData.error || "保存同步设置失败")
-
       const res = await apiFetch("/api/hexpool/publish/sync", { method: "POST" })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || "同步失败")
@@ -529,7 +520,6 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
   const tabs: { id: HexPoolTab; label: string; icon: typeof Search }[] = [
     { id: "config", label: "接入与设置", icon: Settings },
     { id: "search", label: "资源搜索", icon: Search },
-    { id: "shares", label: "我的共享", icon: Share2 },
     { id: "logs", label: "传输记录", icon: History },
   ]
 
@@ -596,7 +586,7 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
               {status?.today_assists ?? 0} / {status?.assist_quota?.daily_limit ?? cfg.assist_max_per_day}
             </div>
             <div className="mt-1 text-xs text-muted-foreground">
-              小时剩余 {status?.assist_quota?.hourly_remaining ?? cfg.assist_max_per_hour} · {status?.assist_enabled ? "协助已开启" : "协助已关闭"}
+              小时剩余 {status?.assist_quota?.hourly_remaining ?? cfg.assist_max_per_hour} · {status?.assist_enabled ? "协助已开启" : "未启用 HexPool"}
             </div>
           </CardContent>
         </Card>
@@ -782,188 +772,7 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
         </Card>
       )}
 
-      {/* Tab 2: My Shares (Locked to configured 115 STRM task paths) */}
-      {activeTab === "shares" && (
-        <Card>
-          <CardHeader className="pb-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <CardTitle className="text-sm">共享范围与同步</CardTitle>
-                <CardDescription className="text-xs">
-                  共享范围自动锁定为已配置的全部 115 STRM 任务路径（含已暂停任务），不可手动选择或排除；PickCode 始终留在本地。
-                </CardDescription>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button size="sm" onClick={handleSyncPublish} disabled={syncing}>
-                  <RefreshCw className={cn("mr-1.5 h-3.5 w-3.5", syncing && "animate-spin")} />
-                  {syncing ? "同步中..." : "保存并立即同步"}
-                </Button>
-              </div>
-            </div>
-          </CardHeader>
-          <CardContent className="space-y-4 text-xs">
-            <div className="grid gap-3 md:grid-cols-2">
-              <div className="space-y-1">
-                <label className="text-muted-foreground">共享范围策略</label>
-                <div className="flex h-9 items-center gap-2 rounded-md border border-border bg-muted/30 px-2.5 text-xs text-foreground">
-                  <Lock className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                  <span className="truncate">自动锁定全部 115 STRM 任务路径（只读）</span>
-                </div>
-              </div>
-              <div className="space-y-1">
-                <label className="text-muted-foreground">定时自动对账</label>
-                <select
-                  value={cfg.auto_sync_interval_min || 360}
-                  onChange={e => setCfg(prev => ({ ...prev, auto_sync_interval_min: Number(e.target.value) }))}
-                  className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
-                >
-                  <option value={60}>每 1 小时</option>
-                  <option value={360}>每 6 小时（默认）</option>
-                  <option value={720}>每 12 小时</option>
-                  <option value={1440}>每 24 小时</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium text-foreground">
-                  当前生效的 115 STRM 共享路径（{shareScopes.length}）
-                </span>
-                <Badge variant="outline" className="gap-1 text-[11px]">
-                  <Lock className="h-3 w-3" />
-                  跟随 STRM 任务 · 不可自选
-                </Badge>
-              </div>
-              {shareScopes.length === 0 ? (
-                <p className="text-muted-foreground">
-                  暂未检测到已配置路径的 115 STRM 任务。前往 STRM 任务配置 115 目录后，将自动纳入 HexPool 共享范围。
-                </p>
-              ) : (
-                <div className="space-y-1.5">
-                  {shareScopes.map(scope => (
-                    <div
-                      key={`${scope.task_index}:${scope.driver_name}:${scope.path}`}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background px-2.5 py-2"
-                    >
-                      <div className="flex min-w-0 items-center gap-2">
-                        <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-                        <span className="min-w-0 break-all font-mono text-xs text-foreground">{scope.path}</span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge variant="outline">{scope.task_name}</Badge>
-                        <Badge variant="default">{scope.driver_name || "默认主 115 账号"}</Badge>
-                        {!scope.task_enabled && (
-                          <Badge variant="outline">STRM 已暂停（仍共享）</Badge>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {status?.last_sync_at && (
-              <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                <span>上次同步：{formatTime(status.last_sync_at)}</span>
-                {status.last_sync_summary && (
-                  <span>（扫描 {status.last_sync_summary.scanned} · 上报 {status.last_sync_summary.upserted}）</span>
-                )}
-                {status.last_sync_error && <span className="text-destructive">异常：{status.last_sync_error}</span>}
-              </div>
-            )}
-
-            {/* Collapsible Read-Only Published File List */}
-            <div className="border-t border-border pt-3">
-              <button
-                type="button"
-                onClick={() => setShowSharesList(prev => !prev)}
-                className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted/50 hover:text-foreground"
-              >
-                <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
-                  {showSharesList ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
-                  <span className="truncate">查看已共享文件（{status?.published_count ?? shares.length}）</span>
-                </span>
-                <span className="shrink-0 text-[11px] font-normal">
-                  {showSharesList ? "收起" : "展开查看（只读）"}
-                </span>
-              </button>
-
-              {showSharesList && (
-                <div className="mt-3 space-y-2.5">
-                  <div className="flex items-center gap-2">
-                    <Input
-                      value={sharesFilter}
-                      onChange={e => setSharesFilter(e.target.value)}
-                      onKeyDown={e => e.key === "Enter" && void loadShares()}
-                      placeholder="按文件名筛选已共享项..."
-                      className="min-w-0 flex-1 sm:max-w-xs"
-                    />
-                    <Button size="sm" variant="outline" className="shrink-0" onClick={() => void loadShares()} disabled={sharesLoading}>
-                      筛选
-                    </Button>
-                  </div>
-                  {/* 移动端已共享文件卡片（只读） */}
-                  <div className="divide-y divide-border overflow-hidden rounded-lg border border-border md:hidden">
-                    {sharesLoading ? (
-                      <div className="px-3 py-6 text-center text-muted-foreground">加载中...</div>
-                    ) : shares.length === 0 ? (
-                      <div className="px-3 py-6 text-center text-muted-foreground">暂无共享文件</div>
-                    ) : (
-                      shares.map(item => (
-                        <div key={item.id} className="space-y-1.5 p-3 text-xs">
-                          <div className="break-all font-medium text-foreground">{item.file_name}</div>
-                          <div className="break-all font-mono text-[11px] text-muted-foreground">
-                            {item.file_path || item.sha1}
-                          </div>
-                          <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-muted-foreground">
-                            <span>{item.driver_name || "默认主 115 账号"}</span>
-                            <span className="font-mono">{formatBytes(item.file_size)}</span>
-                          </div>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                  {/* 桌面端已共享文件表格（只读） */}
-                  <div className="hidden overflow-x-auto rounded-md border border-border md:block">
-                    <table className="w-full text-left text-xs">
-                      <thead className="border-b border-border bg-muted/40 text-muted-foreground">
-                        <tr>
-                          <th className="px-3 py-2">文件</th>
-                          <th className="px-3 py-2">115 账号</th>
-                          <th className="px-3 py-2 text-right">大小</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border">
-                        {sharesLoading ? (
-                          <tr><td colSpan={3} className="px-3 py-6 text-center text-muted-foreground">加载中...</td></tr>
-                        ) : shares.length === 0 ? (
-                          <tr><td colSpan={3} className="px-3 py-6 text-center text-muted-foreground">暂无共享文件</td></tr>
-                        ) : (
-                          shares.map(item => (
-                            <tr key={item.id} className="hover:bg-muted/20">
-                              <td className="px-3 py-2">
-                                <div className="font-medium">{item.file_name}</div>
-                                <div className="break-all font-mono text-[11px] text-muted-foreground">{item.file_path || item.sha1}</div>
-                              </td>
-                              <td className="px-3 py-2 whitespace-nowrap text-muted-foreground">
-                                {item.driver_name || "默认主 115 账号"}
-                              </td>
-                              <td className="px-3 py-2 text-right font-mono whitespace-nowrap">{formatBytes(item.file_size)}</td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
-            </div>
-          </CardContent>
-        </Card>
-      )}
-
-      {/* Tab 3: Logs */}
+      {/* Tab 2: Logs */}
       {activeTab === "logs" && (
         <Card>
           <CardHeader className="pb-3">
@@ -1213,18 +1022,149 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2">
                 <div className="min-w-0 flex-1">
-                  <div className="font-medium">允许协助圈内算签</div>
-                  <div className="text-[11px] text-muted-foreground">低优先级后台执行，关闭后仅接收不协助</div>
-                </div>
-                <Switch checked={cfg.assist_enabled} onCheckedChange={v => setCfg(prev => ({ ...prev, assist_enabled: v }))} />
-              </div>
-
-              <div className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2">
-                <div className="min-w-0 flex-1">
                   <div className="font-medium">入盘后自动整理 / 生成 STRM</div>
                   <div className="text-[11px] text-muted-foreground">接收目录命中整理任务时自动触发整理</div>
                 </div>
                 <Switch checked={cfg.auto_pipeline} onCheckedChange={v => setCfg(prev => ({ ...prev, auto_pipeline: v }))} />
+              </div>
+            </div>
+
+            {/* Sharing Status & Sync (Reuses STRM scans automatically) */}
+            <div className="space-y-2.5 rounded-md border border-border p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium">共享范围（自动复用 STRM 同步）</div>
+                  <div className="text-[11px] text-muted-foreground">
+                    已纳入 {shareScopes.length} 个 115 STRM 目录 · 已共享 {(status?.published_count ?? 0).toLocaleString("zh-CN")} 个文件；未定时目录每日低频兜底，PickCode 始终留在本地
+                  </div>
+                </div>
+                <Button size="sm" variant="outline" onClick={handleSyncPublish} disabled={syncing}>
+                  <RefreshCw className={cn("mr-1.5 h-3.5 w-3.5", syncing && "animate-spin")} />
+                  {syncing ? "同步中..." : "立即同步"}
+                </Button>
+              </div>
+
+              {status?.last_sync_at && (
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                  <span>上次同步：{formatTime(status.last_sync_at)}</span>
+                  {status.last_sync_summary && (
+                    <span>（扫描 {status.last_sync_summary.scanned} · 上报 {status.last_sync_summary.upserted}）</span>
+                  )}
+                  {status.last_sync_error && <span className="text-destructive">异常：{status.last_sync_error}</span>}
+                </div>
+              )}
+
+              <div className="border-t border-border/60 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowSharesList(prev => !prev)}
+                  className="flex w-full items-center justify-between gap-2 rounded-md px-1.5 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+                >
+                  <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                    {showSharesList ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+                    <span className="truncate">查看生效目录与已共享文件</span>
+                  </span>
+                  <span className="shrink-0 text-[11px] font-normal">
+                    {showSharesList ? "收起" : "展开（只读）"}
+                  </span>
+                </button>
+
+                {showSharesList && (
+                  <div className="mt-2.5 space-y-3">
+                    {shareScopes.length === 0 ? (
+                      <p className="text-muted-foreground">
+                        暂未检测到已配置路径的 115 STRM 任务。前往 STRM 任务配置 115 目录后，将自动纳入 HexPool 共享范围。
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {shareScopes.map(scope => (
+                          <div
+                            key={`${scope.task_index}:${scope.driver_name}:${scope.path}`}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/20 px-2.5 py-1.5"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                              <span className="min-w-0 break-all font-mono text-xs text-foreground">{scope.path}</span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Badge variant="outline">{scope.task_name}</Badge>
+                              <Badge variant="default">{scope.driver_name || "默认主 115 账号"}</Badge>
+                              {!scope.task_enabled && (
+                                <Badge variant="outline">STRM 已暂停（仍共享）</Badge>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="space-y-2 border-t border-border/60 pt-2.5">
+                      <div className="flex items-center gap-2">
+                        <Input
+                          value={sharesFilter}
+                          onChange={e => setSharesFilter(e.target.value)}
+                          onKeyDown={e => e.key === "Enter" && void loadShares()}
+                          placeholder="按文件名筛选已共享项..."
+                          className="min-w-0 flex-1 sm:max-w-xs"
+                        />
+                        <Button size="sm" variant="outline" className="shrink-0" onClick={() => void loadShares()} disabled={sharesLoading}>
+                          筛选
+                        </Button>
+                      </div>
+                      <div className="divide-y divide-border overflow-hidden rounded-lg border border-border md:hidden">
+                        {sharesLoading ? (
+                          <div className="px-3 py-5 text-center text-muted-foreground">加载中...</div>
+                        ) : shares.length === 0 ? (
+                          <div className="px-3 py-5 text-center text-muted-foreground">暂无共享文件</div>
+                        ) : (
+                          shares.map(item => (
+                            <div key={item.id} className="space-y-1 p-2.5 text-xs">
+                              <div className="break-all font-medium text-foreground">{item.file_name}</div>
+                              <div className="break-all font-mono text-[11px] text-muted-foreground">
+                                {item.file_path || item.sha1}
+                              </div>
+                              <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-muted-foreground">
+                                <span>{item.driver_name || "默认主 115 账号"}</span>
+                                <span className="font-mono">{formatBytes(item.file_size)}</span>
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                      <div className="hidden overflow-x-auto rounded-md border border-border md:block">
+                        <table className="w-full text-left text-xs">
+                          <thead className="border-b border-border bg-muted/40 text-muted-foreground">
+                            <tr>
+                              <th className="px-3 py-2">文件</th>
+                              <th className="px-3 py-2">115 账号</th>
+                              <th className="px-3 py-2 text-right">大小</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border">
+                            {sharesLoading ? (
+                              <tr><td colSpan={3} className="px-3 py-5 text-center text-muted-foreground">加载中...</td></tr>
+                            ) : shares.length === 0 ? (
+                              <tr><td colSpan={3} className="px-3 py-5 text-center text-muted-foreground">暂无共享文件</td></tr>
+                            ) : (
+                              shares.map(item => (
+                                <tr key={item.id} className="hover:bg-muted/20">
+                                  <td className="px-3 py-2">
+                                    <div className="font-medium">{item.file_name}</div>
+                                    <div className="break-all font-mono text-[11px] text-muted-foreground">{item.file_path || item.sha1}</div>
+                                  </td>
+                                  <td className="px-3 py-2 whitespace-nowrap text-muted-foreground">
+                                    {item.driver_name || "默认主 115 账号"}
+                                  </td>
+                                  <td className="px-3 py-2 text-right font-mono whitespace-nowrap">{formatBytes(item.file_size)}</td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 

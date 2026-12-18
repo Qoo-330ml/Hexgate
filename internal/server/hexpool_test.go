@@ -74,7 +74,7 @@ func TestPutHexPoolConfigStripsManualPublishScopeFields(t *testing.T) {
 		"publish_driver": "custom-115",
 		"publish_dirs": ["/custom/dir"],
 		"auto_sync_interval_min": 60,
-		"assist_enabled": true
+		"assist_enabled": false
 	}`
 	req := httptest.NewRequest(http.MethodPut, "/api/hexpool/config", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -93,11 +93,17 @@ func TestPutHexPoolConfigStripsManualPublishScopeFields(t *testing.T) {
 	if resp.Config.PublishMode != "" || resp.Config.PublishDriver != "" || len(resp.Config.PublishDirs) != 0 {
 		t.Fatalf("expected manual publish scope fields stripped, got %+v", resp.Config)
 	}
+	if !resp.Config.AssistEnabled {
+		t.Fatalf("expected assist_enabled forced true in response, got %+v", resp.Config)
+	}
 	saved, err := gcfg.Load(tmpCfgPath)
 	if err != nil {
 		t.Fatalf("reload config: %v", err)
 	}
 	if saved.HexPool.PublishMode != "" || saved.HexPool.PublishDriver != "" || len(saved.HexPool.PublishDirs) != 0 {
 		t.Fatalf("expected manual publish scope fields stripped in saved yaml, got %+v", saved.HexPool)
+	}
+	if !saved.HexPool.AssistEnabled {
+		t.Fatalf("expected assist_enabled forced true in saved yaml, got %+v", saved.HexPool)
 	}
 }

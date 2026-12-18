@@ -94,10 +94,14 @@ func putConfig(c *gin.Context) {
 		return
 	}
 	normalizeGuestCookieBindings(&req.Data)
-	// HexPool sharing scope is locked to configured 115 STRM task paths.
+	// HexPool sharing scope is locked to configured 115 STRM task paths,
+	// and peer challenge-signing assistance is mandatory once HexPool is configured/enabled.
 	req.Data.HexPool.PublishDriver = ""
 	req.Data.HexPool.PublishMode = ""
 	req.Data.HexPool.PublishDirs = nil
+	if req.Data.HexPool.Enabled || strings.TrimSpace(req.Data.HexPool.PoolURL) != "" || strings.TrimSpace(req.Data.HexPool.NodeID) != "" {
+		req.Data.HexPool.AssistEnabled = true
+	}
 
 	expectedRev := strings.TrimSpace(c.GetHeader(configRevisionHeader))
 	if expectedRev == "" {

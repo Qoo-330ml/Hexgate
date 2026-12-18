@@ -258,10 +258,20 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 
 	startTime := time.Now()
 	page, err := poller.ListChanges(vfs.WithBackgroundPriority(ctx), cursor)
-	if err != nil || page == nil || page.Truncated {
-		if err != nil && log != nil {
+	if err != nil {
+		if vfs.ShouldAbortFallback(err) {
+			if log != nil {
+				log("增量事件拉取受限/中止，跳过全量回退以免放大请求: %v", err)
+			}
+			return nil, true, err
+		}
+		if log != nil {
 			log("增量事件拉取失败，回退全量同步: %v", err)
-		} else if page != nil && page.Truncated && log != nil {
+		}
+		return nil, false, nil
+	}
+	if page == nil || page.Truncated {
+		if page != nil && page.Truncated && log != nil {
 			log("增量事件游标已截断，回退全量同步")
 		}
 		return nil, false, nil
@@ -293,7 +303,9 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 
 	addedMediaByPath := make(map[string]MediaEntry)
 	addedMetaByPath := make(map[string]MediaEntry)
+	observedAddedByPath := make(map[string]ObservedFile)
 	removedMediaPaths := make(map[string]struct{})
+	removedSHA1s := make(map[string]struct{})
 	consumedChanges := make([]vfs.Change, 0, len(activeChanges))
 
 	for _, ch := range activeChanges {
@@ -330,10 +342,18 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 				if IsMediaFile(filepath.Base(oldPath), cfg.MediaExtMap) {
 					removedMediaPaths[oldPath] = struct{}{}
 					delete(addedMediaByPath, oldPath)
+					delete(observedAddedByPath, oldPath)
+					if sha := strings.TrimSpace(ch.Sha1); sha != "" {
+						removedSHA1s[sha] = struct{}{}
+					}
 				}
 			} else if parentInScope {
+				if strings.TrimSpace(ch.Name) != "" && !IsMediaFile(ch.Name, cfg.MediaExtMap) {
+					// 仅索引视频时，未索引的非媒体文件（如 .nfo/.jpg/.srt/.tmp）删除无需回退全量同步。
+					break
+				}
 				if log != nil {
-					log("检测到未索引文件删除 (%s)，回退全量同步", ch.Name)
+					log("检测到未索引媒体文件删除 (%s)，回退全量同步", ch.Name)
 				}
 				return nil, false, nil
 			}
@@ -348,6 +368,12 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 					if IsMediaFile(filepath.Base(oldPath), cfg.MediaExtMap) {
 						removedMediaPaths[oldPath] = struct{}{}
 						delete(addedMediaByPath, oldPath)
+						delete(observedAddedByPath, oldPath)
+						if !parentInScope {
+							if sha := strings.TrimSpace(ch.Sha1); sha != "" {
+								removedSHA1s[sha] = struct{}{}
+							}
+						}
 					}
 				}
 			}
@@ -361,11 +387,25 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 						Path:     newPath,
 						PickCode: strings.TrimSpace(ch.PickCode),
 					}
+					observedAddedByPath[newPath] = ObservedFile{
+						RemoteID: strings.TrimSpace(ch.RemoteID),
+						Path:     newPath,
+						Name:     strings.TrimSpace(ch.Name),
+						PickCode: strings.TrimSpace(ch.PickCode),
+						Sha1:     strings.TrimSpace(ch.Sha1),
+					}
 					delete(removedMediaPaths, newPath)
+					if sha := strings.TrimSpace(ch.Sha1); sha != "" {
+						delete(removedSHA1s, sha)
+					}
 				} else if task.DownloadMetadata && IsMediaFile(ch.Name, cfg.MetadataExtMap) {
 					addedMetaByPath[newPath] = MediaEntry{
 						Path:     newPath,
 						PickCode: strings.TrimSpace(ch.PickCode),
+					}
+				} else if ch.Kind == vfs.ChangeRenamed {
+					if sha := strings.TrimSpace(ch.Sha1); sha != "" {
+						removedSHA1s[sha] = struct{}{}
 					}
 				}
 			}
@@ -422,6 +462,24 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 			stats.Overwritten = genStats.Overwritten
 			stats.Failed = genStats.Failed
 			stats.Written = genStats.Written
+			for _, obs := range genStats.ObservedAdded {
+				normP := cleanRemotePath(obs.Path)
+				if cur, exists := observedAddedByPath[normP]; exists {
+					if cur.RemoteID == "" {
+						cur.RemoteID = obs.RemoteID
+					}
+					if cur.PickCode == "" {
+						cur.PickCode = obs.PickCode
+					}
+					if cur.Size <= 0 {
+						cur.Size = obs.Size
+					}
+					if cur.Sha1 == "" {
+						cur.Sha1 = obs.Sha1
+					}
+					observedAddedByPath[normP] = cur
+				}
+			}
 		}
 		if genErr != nil {
 			return stats, true, genErr
@@ -459,6 +517,25 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 					log("增量清理已删除源对应的 STRM: %s", relPath)
 				}
 			}
+		}
+	}
+
+	if len(observedAddedByPath) > 0 {
+		stats.ObservedAdded = make([]ObservedFile, 0, len(observedAddedByPath))
+		for _, obs := range observedAddedByPath {
+			stats.ObservedAdded = append(stats.ObservedAdded, obs)
+		}
+	}
+	if len(removedMediaPaths) > 0 {
+		stats.ObservedRemoved = make([]string, 0, len(removedMediaPaths))
+		for remPath := range removedMediaPaths {
+			stats.ObservedRemoved = append(stats.ObservedRemoved, remPath)
+		}
+	}
+	if len(removedSHA1s) > 0 {
+		stats.ObservedRemovedSHA = make([]string, 0, len(removedSHA1s))
+		for sha := range removedSHA1s {
+			stats.ObservedRemovedSHA = append(stats.ObservedRemovedSHA, sha)
 		}
 	}
 

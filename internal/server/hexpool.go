@@ -220,9 +220,11 @@ func getHexPoolStatusHandler(c *gin.Context) {
 			"aliases":      acc.Aliases,
 		})
 	}
+	hexCfg := cfg.HexPool
+	hexCfg.AssistEnabled = true
 	c.JSON(http.StatusOK, gin.H{
 		"status":       st,
-		"config":       cfg.HexPool,
+		"config":       hexCfg,
 		"accounts_115": accounts,
 	})
 }
@@ -249,6 +251,8 @@ func putHexPoolConfigHandler(c *gin.Context) {
 	req.PublishDriver = ""
 	req.PublishMode = ""
 	req.PublishDirs = nil
+	// Joining HexPool requires reciprocating challenge-signing assistance; cannot be disabled.
+	req.AssistEnabled = true
 	cfg.HexPool = req
 	if err := gcfg.Save(configPath, cfg); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -357,6 +361,7 @@ func postHexPoolApplyStatusHandler(c *gin.Context) {
 	if resp.Status == hexpoolproto.NodeStatusApproved && strings.TrimSpace(resp.NodeToken) != "" {
 		cfg.HexPool.NodeToken = strings.TrimSpace(resp.NodeToken)
 		cfg.HexPool.Enabled = true
+		cfg.HexPool.AssistEnabled = true
 	}
 	if err := gcfg.Save(configPath, cfg); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -425,6 +430,7 @@ func postHexPoolRegisterHandler(c *gin.Context) {
 	cfg.HexPool.NodeToken = resp.NodeToken
 	cfg.HexPool.ApprovalStatus = resp.Status
 	cfg.HexPool.Enabled = true
+	cfg.HexPool.AssistEnabled = true
 	if strings.TrimSpace(req.CallbackURL) != "" {
 		cfg.HexPool.CallbackURL = strings.TrimSpace(req.CallbackURL)
 	}
@@ -446,7 +452,7 @@ func postHexPoolRegisterHandler(c *gin.Context) {
 }
 
 func postHexPoolPublishSyncHandler(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Minute)
 	defer cancel()
 	summary, err := getHexPoolManager().SyncPublished(ctx)
 	if err != nil {

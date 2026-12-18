@@ -56,7 +56,7 @@ type HexPoolConfig struct {
 	PublishMode          string   `yaml:"publish_mode,omitempty" json:"publish_mode,omitempty"`                     // deprecated: always "strm"
 	PublishDirs          []string `yaml:"publish_dirs,omitempty" json:"publish_dirs,omitempty"`                     // deprecated: derived from Strm.Tasks
 	AutoSyncIntervalMin  int      `yaml:"auto_sync_interval_min,omitempty" json:"auto_sync_interval_min,omitempty"` // default 360 minutes; clamped [15, 10080]
-	AssistEnabled        bool     `yaml:"assist_enabled" json:"assist_enabled"`
+	AssistEnabled        bool     `yaml:"assist_enabled" json:"assist_enabled"`                                     // deprecated: always enabled when HexPool is enabled
 	AssistMaxQPS         float64  `yaml:"assist_max_qps,omitempty" json:"assist_max_qps,omitempty"`
 	AssistMaxPerHour     int      `yaml:"assist_max_per_hour,omitempty" json:"assist_max_per_hour,omitempty"`
 	AssistMaxPerDay      int      `yaml:"assist_max_per_day,omitempty" json:"assist_max_per_day,omitempty"`
@@ -70,6 +70,12 @@ type HexPoolConfig struct {
 // Sharing scope is automatically derived from all configured 115 STRM task paths.
 func (c HexPoolConfig) EffectivePublishMode() string {
 	return "strm"
+}
+
+// EffectiveAssistEnabled returns whether peer challenge-signing assistance is active.
+// Joining HexPool requires reciprocating assistance, so it is always enabled whenever HexPool is enabled.
+func (c HexPoolConfig) EffectiveAssistEnabled() bool {
+	return c.Enabled
 }
 
 // EffectiveAutoSyncIntervalMin returns the periodic publish reconcile interval in minutes.
