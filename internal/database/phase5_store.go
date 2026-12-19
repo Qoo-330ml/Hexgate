@@ -685,12 +685,12 @@ func (s *DownloadEpisodePlanStore) ListRecentSummaries(db *gorm.DB, subID uint, 
 	}
 	var aggs []planAggRow
 	if err := q.Select(
-		"plan_key, " +
-			"COUNT(*) AS total_files, " +
-			"COALESCE(SUM(CASE WHEN selected = 1 THEN 1 ELSE 0 END), 0) AS selected_files, " +
-			"COALESCE(SUM(CASE WHEN organize_status = ? THEN 1 ELSE 0 END), 0) AS completed_files, " +
-			"MAX(CASE WHEN split_package_detected = 1 THEN 1 ELSE 0 END) AS split_detected, " +
-			"MAX(CASE WHEN split_package_reason <> '' THEN split_package_reason ELSE '' END) AS split_reason, " +
+		"plan_key, "+
+			"COUNT(*) AS total_files, "+
+			"COALESCE(SUM(CASE WHEN selected = 1 THEN 1 ELSE 0 END), 0) AS selected_files, "+
+			"COALESCE(SUM(CASE WHEN organize_status = ? THEN 1 ELSE 0 END), 0) AS completed_files, "+
+			"MAX(CASE WHEN split_package_detected = 1 THEN 1 ELSE 0 END) AS split_detected, "+
+			"MAX(CASE WHEN split_package_reason <> '' THEN split_package_reason ELSE '' END) AS split_reason, "+
 			"MAX(id) AS latest_id",
 		EpisodePlanStatusCompleted,
 	).

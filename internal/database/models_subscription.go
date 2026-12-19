@@ -180,40 +180,40 @@ func (SubscriptionWantedItem) TableName() string { return "subscription_wanted_i
 
 // ResourceCandidate is the unified candidate pool shared by HexPool, cloud share sources, and PT sources.
 type ResourceCandidate struct {
-	ID               uint       `gorm:"primaryKey" json:"id"`
-	Fingerprint      string     `gorm:"size:128;not null;uniqueIndex:uniq_resource_candidate_fp" json:"fingerprint"`
-	SourceInstanceID string     `gorm:"size:128;index:idx_candidates_source" json:"source_instance_id"`
-	SourceKind       string     `gorm:"size:32;not null;index:idx_candidates_kind" json:"source_kind"`
-	Provider         string     `gorm:"size:64;index:idx_candidates_provider" json:"provider"`
-	Category         string     `gorm:"size:32" json:"category"`
-	ExternalID       string     `gorm:"size:256" json:"external_id"`
+	ID                uint       `gorm:"primaryKey" json:"id"`
+	Fingerprint       string     `gorm:"size:128;not null;uniqueIndex:uniq_resource_candidate_fp" json:"fingerprint"`
+	SourceInstanceID  string     `gorm:"size:128;index:idx_candidates_source" json:"source_instance_id"`
+	SourceKind        string     `gorm:"size:32;not null;index:idx_candidates_kind" json:"source_kind"`
+	Provider          string     `gorm:"size:64;index:idx_candidates_provider" json:"provider"`
+	Category          string     `gorm:"size:32" json:"category"`
+	ExternalID        string     `gorm:"size:256" json:"external_id"`
 	Title             string     `gorm:"size:512;not null" json:"title"`
 	Subtitle          string     `gorm:"size:512" json:"subtitle"`
 	CompactSearchText string     `gorm:"size:1024;default:''" json:"-"`
 	DetailURL         string     `gorm:"size:1024" json:"detail_url"`
-	DownloadURL      string     `gorm:"size:2048" json:"download_url"`
-	ReceiveCode      string     `gorm:"size:64" json:"receive_code"`
-	SHA1             string     `gorm:"size:64;index:idx_candidates_sha1" json:"sha1"`
-	ED2K             string     `gorm:"size:2048" json:"ed2k"`
-	InfoHash         string     `gorm:"size:64;index:idx_candidates_info_hash" json:"info_hash"`
-	IMDbID           string     `gorm:"size:32;index:idx_candidates_imdb" json:"imdb_id"`
-	DoubanID         string     `gorm:"size:32;index:idx_candidates_douban" json:"douban_id"`
-	TMDBID           int        `gorm:"index:idx_candidates_tmdb" json:"tmdb_id"`
-	SizeBytes        int64      `json:"size_bytes"`
-	Seeders          *int       `json:"seeders"`
-	Leechers         *int       `json:"leechers"`
-	DownloadFactor   *float64   `json:"download_factor"`
-	HitAndRun        *bool      `json:"hit_and_run"`
-	RequiresUnlock   bool       `json:"requires_unlock"`
-	UnlockCost       int        `json:"unlock_cost"`
-	PublishedAt      *time.Time `gorm:"index:idx_candidates_published" json:"published_at"`
-	ObservedAt       time.Time  `gorm:"index:idx_candidates_observed" json:"observed_at"`
-	ParsedJSON       string     `gorm:"type:text" json:"parsed_json"`
-	ParseVersion     int        `json:"parse_version"`
-	LastSeenAt       time.Time  `json:"last_seen_at"`
-	ExpiresAt        *time.Time `gorm:"index:idx_candidates_expires" json:"expires_at"`
-	CreatedAt        time.Time  `gorm:"autoCreateTime" json:"created_at"`
-	UpdatedAt        time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+	DownloadURL       string     `gorm:"size:2048" json:"download_url"`
+	ReceiveCode       string     `gorm:"size:64" json:"receive_code"`
+	SHA1              string     `gorm:"size:64;index:idx_candidates_sha1" json:"sha1"`
+	ED2K              string     `gorm:"size:2048" json:"ed2k"`
+	InfoHash          string     `gorm:"size:64;index:idx_candidates_info_hash" json:"info_hash"`
+	IMDbID            string     `gorm:"size:32;index:idx_candidates_imdb" json:"imdb_id"`
+	DoubanID          string     `gorm:"size:32;index:idx_candidates_douban" json:"douban_id"`
+	TMDBID            int        `gorm:"index:idx_candidates_tmdb" json:"tmdb_id"`
+	SizeBytes         int64      `json:"size_bytes"`
+	Seeders           *int       `json:"seeders"`
+	Leechers          *int       `json:"leechers"`
+	DownloadFactor    *float64   `json:"download_factor"`
+	HitAndRun         *bool      `json:"hit_and_run"`
+	RequiresUnlock    bool       `json:"requires_unlock"`
+	UnlockCost        int        `json:"unlock_cost"`
+	PublishedAt       *time.Time `gorm:"index:idx_candidates_published" json:"published_at"`
+	ObservedAt        time.Time  `gorm:"index:idx_candidates_observed" json:"observed_at"`
+	ParsedJSON        string     `gorm:"type:text" json:"parsed_json"`
+	ParseVersion      int        `json:"parse_version"`
+	LastSeenAt        time.Time  `json:"last_seen_at"`
+	ExpiresAt         *time.Time `gorm:"index:idx_candidates_expires" json:"expires_at"`
+	CreatedAt         time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt         time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
 }
 
 func (ResourceCandidate) TableName() string { return "resource_candidates" }

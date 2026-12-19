@@ -2163,13 +2163,13 @@ type subscriptionWorker struct {
 }
 
 var (
-	subWorkerMu              sync.Mutex
-	subWorker                *subscriptionWorker
-	subscriptionTickMu       sync.Mutex
-	subscriptionPTPollMu     sync.Mutex
-	subscriptionMetaRefreshMu sync.Mutex
-	subscriptionFeedPollMu   sync.Mutex
-	subscriptionShareWatchMu sync.Mutex
+	subWorkerMu                sync.Mutex
+	subWorker                  *subscriptionWorker
+	subscriptionTickMu         sync.Mutex
+	subscriptionPTPollMu       sync.Mutex
+	subscriptionMetaRefreshMu  sync.Mutex
+	subscriptionFeedPollMu     sync.Mutex
+	subscriptionShareWatchMu   sync.Mutex
 	subscriptionActiveSearchMu sync.Mutex
 )
 

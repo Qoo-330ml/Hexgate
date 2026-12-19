@@ -30,12 +30,12 @@ var (
 	hlgFallbackWordRE        = regexp.MustCompile(`(?:^|[\s._\-\[\(])hlg(?:$|[\s._\-\]\)])`)
 	subtitleSanitizeReplacer = strings.NewReplacer("/", " ", "\\", " ", "|", " ", "｜", " ")
 	zhSubRE                  = regexp.MustCompile(`(?i)(?:中字|简繁|繁简|简中|繁中|双语|雙語|特效字幕|内封中|內封中|内嵌中|內嵌中|中英|chs|cht|zh[\-_]?(?:cn|tw|hk|hans|hant)\b|chinese[\s._-]*sub)`)
-	enSubRE      = regexp.MustCompile(`(?i)(?:英字|中英|双语|雙語|\beng[\s._-]*sub|\benglish[\s._-]*sub)`)
-	jaSubRE      = regexp.MustCompile(`(?i)(?:日字|日中|\bjpn[\s._-]*sub|\bjapanese[\s._-]*sub)`)
-	zhAudioRE    = regexp.MustCompile(`(?i)(?:国语|國語|国配|國配|国粤|國粵|粤语|粵語|普通话|台配|中配|mandarin|cantonese)`)
-	enAudioRE    = regexp.MustCompile(`(?i)(?:英语|英語|英配|english[\s._-]*audio)`)
-	jaAudioRE    = regexp.MustCompile(`(?i)(?:日语|日語|日配|japanese[\s._-]*audio)`)
-	platformPATs = []struct {
+	enSubRE                  = regexp.MustCompile(`(?i)(?:英字|中英|双语|雙語|\beng[\s._-]*sub|\benglish[\s._-]*sub)`)
+	jaSubRE                  = regexp.MustCompile(`(?i)(?:日字|日中|\bjpn[\s._-]*sub|\bjapanese[\s._-]*sub)`)
+	zhAudioRE                = regexp.MustCompile(`(?i)(?:国语|國語|国配|國配|国粤|國粵|粤语|粵語|普通话|台配|中配|mandarin|cantonese)`)
+	enAudioRE                = regexp.MustCompile(`(?i)(?:英语|英語|英配|english[\s._-]*audio)`)
+	jaAudioRE                = regexp.MustCompile(`(?i)(?:日语|日語|日配|japanese[\s._-]*audio)`)
+	platformPATs             = []struct {
 		id string
 		re *regexp.Regexp
 	}{
