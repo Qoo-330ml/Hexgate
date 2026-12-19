@@ -122,9 +122,10 @@ func (s *Service) hydrateMediaHint(hint *MediaHint) (*MediaHint, error) {
 		return nil, fmt.Errorf("加载媒体流水线任务 %d 失败: %w", hint.PipelineJobID, err)
 	}
 	loaded := &MediaHint{
-		PipelineJobID:     job.ID,
-		SnapshotID:        job.SnapshotID,
-		OverwriteExisting: job.OverwriteExisting,
+		PipelineJobID:      job.ID,
+		SnapshotID:         job.SnapshotID,
+		OverwriteExisting:  job.OverwriteExisting,
+		SourcePathOverride: hint.SourcePathOverride,
 		Context: MediaContext{
 			Version:            1,
 			Mode:               MediaIdentityMode(job.IdentityMode),

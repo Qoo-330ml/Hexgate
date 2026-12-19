@@ -314,11 +314,12 @@ func runShareTransfer(ctx context.Context, req shareTransferRequest, requireAPIK
 	if !task.Enabled {
 		return shareTransferResult{}, fmt.Errorf("保存路径匹配的识别整理任务未启用: %s", savePath)
 	}
+	autoGenerateStrm := st.AutoGenerateStrm || task.AutoGenerateStrm
 	var strmTasks []int
-	if st.AutoGenerateStrm {
+	if autoGenerateStrm {
 		strmTasks = matchingStrmTaskIndexes(cfg, task)
 	}
-	pipelineJob, err := buildMediaPipelineJob(req, taskIndex, strmTasks, st.AutoOrganize, st.AutoGenerateStrm)
+	pipelineJob, err := buildMediaPipelineJob(req, taskIndex, strmTasks, st.AutoOrganize, autoGenerateStrm)
 	if err != nil {
 		return shareTransferResult{}, err
 	}
@@ -387,7 +388,7 @@ func runShareTransfer(ctx context.Context, req shareTransferRequest, requireAPIK
 	}
 	result.StrmTasks = strmTasks
 
-	emitShareTransferCompletionLog(result, task.Name, requestedFiles, st.AutoOrganize, st.AutoGenerateStrm)
+	emitShareTransferCompletionLog(result, task.Name, requestedFiles, st.AutoOrganize, autoGenerateStrm)
 	snapshotID := recordPendingShareTransferTopLevel(taskIndex, savePath, shareCode, receiveCode, pipelineJob.ID, topLevel)
 	autoOrganize := st.AutoOrganize && snapshotID != 0
 	if st.AutoOrganize && !autoOrganize {
@@ -396,17 +397,17 @@ func runShareTransfer(ctx context.Context, req shareTransferRequest, requireAPIK
 			Group("转存", hexlog.Mono("分享码", shareCode), hexlog.Mono("保存目录", savePath), hexlog.Mono("流水线", fmt.Sprintf("#%d", pipelineJob.ID))).
 			Emit(store)
 	}
-	if err := markMediaPipelineTransferred(pipelineJob.ID, snapshotID, st.AutoOrganize, st.AutoGenerateStrm); err != nil {
+	if err := markMediaPipelineTransferred(pipelineJob.ID, snapshotID, st.AutoOrganize, autoGenerateStrm); err != nil {
 		return shareTransferResult{}, err
 	}
 
-	if (autoOrganize || st.AutoGenerateStrm) && !(st.AutoOrganize && snapshotID == 0) {
+	if (autoOrganize || autoGenerateStrm) && !(st.AutoOrganize && snapshotID == 0) {
 		enqueuePostShareTransferFlow(postShareTransferJob{
 			TaskIndex:        taskIndex,
 			Task:             task,
 			StrmTasks:        result.StrmTasks,
 			AutoOrganize:     autoOrganize,
-			AutoGenerateStrm: st.AutoGenerateStrm,
+			AutoGenerateStrm: autoGenerateStrm,
 			SnapshotID:       snapshotID,
 			PipelineJobID:    pipelineJob.ID,
 		})

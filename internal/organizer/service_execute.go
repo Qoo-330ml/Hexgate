@@ -206,11 +206,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			destID = dest.ID
 		}
 		fileIDs := make([]string, 0, len(actions))
-		resolved := make([]struct {
-			path   string
-			action organizerAction
-			file   *vfs.File
-		}, 0, len(actions))
+		resolved := make([]resolvedMoveItem, 0, len(actions))
 		mergedTVRoot := false
 		if len(actions) == 1 && actions[0].MoveRoot && (strings.HasPrefix(group.Resource, "tv:") || strings.HasPrefix(group.Resource, "movie:")) {
 			currentPath := renamedPaths.apply(actions[0].Path)
@@ -226,6 +222,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				continue
 			}
 			if merge {
+				var mergedPrimarySrc *vfs.File
 				// For movie root merges, check target conflict against the actual primary video file
 				// instead of comparing a directory node against the target video file.
 				if strings.HasPrefix(group.Resource, "movie:") && actions[0].TargetPath != "" {
@@ -245,6 +242,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 						}
 					}
 					if primarySrc != nil {
+						mergedPrimarySrc = primarySrc
 						recordIdentityOnce(actions[0].RecordID, primarySrc)
 					}
 					if existing != nil && existing.ID != "" {
@@ -284,11 +282,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				for _, child := range children {
 					fileIDs = append(fileIDs, child.ID)
 				}
-				resolved = append(resolved, struct {
-					path   string
-					action organizerAction
-					file   *vfs.File
-				}{path: currentPath, action: actions[0], file: nil})
+				resolved = append(resolved, resolvedMoveItem{path: currentPath, action: actions[0], file: nil, strmFile: mergedPrimarySrc})
 				mergedTarget := sourcePath(actions[0].DestPath, filepath.Base(currentPath))
 				s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.merge_dir").
 					Narrative("目标库已存在%s《%s》的目录，将直接把 %d 个子项合并迁入", mediaKind, firstNonEmptyOrg(mediaTitle, filepath.Base(currentPath)), len(children)).
@@ -401,11 +395,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				}
 			}
 			fileIDs = append(fileIDs, file.ID)
-			resolved = append(resolved, struct {
-				path   string
-				action organizerAction
-				file   *vfs.File
-			}{path: currentPath, action: action, file: file})
+			resolved = append(resolved, resolvedMoveItem{path: currentPath, action: action, file: file, strmFile: compareFile})
 		}
 		if len(dupDeletes) > 0 {
 			dupIDs := make([]string, 0, len(dupDeletes))
@@ -577,7 +567,11 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				values["current_path"] = item.action.TargetPath
 			}
 			if currentPath, ok := values["current_path"].(string); ok && currentPath != "" {
-				strmEntries = append(strmEntries, movedStrmEntry(currentPath, item.file))
+				entryFile := item.strmFile
+				if entryFile == nil {
+					entryFile = item.file
+				}
+				strmEntries = append(strmEntries, movedStrmEntry(currentPath, entryFile))
 				s.markEpisodePlanStatus(item.action.EpisodePlanID, database.EpisodePlanStatusCompleted, currentPath, "")
 			}
 			s.updateOrganizerRecord(item.action.RecordID, values)
@@ -604,11 +598,14 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 	return strmEntries, nil
 }
 
-func firstResolvedPath(items []struct {
-	path   string
-	action organizerAction
-	file   *vfs.File
-}) string {
+type resolvedMoveItem struct {
+	path     string
+	action   organizerAction
+	file     *vfs.File
+	strmFile *vfs.File
+}
+
+func firstResolvedPath(items []resolvedMoveItem) string {
 	for _, item := range items {
 		if strings.TrimSpace(item.path) != "" {
 			return item.path

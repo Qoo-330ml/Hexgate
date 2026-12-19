@@ -16,6 +16,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/hexpool"
+	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/Qoo-330ml/Hexgate/pkg/hexpoolproto"
 )
 
@@ -111,7 +112,7 @@ func enqueueHexPoolPipelineJob(cfg *gcfg.Config, driverName, remoteDir, fileName
 			strmTasks = backend.resolvePlaybackStrmTasks(task, item.PlaybackStorageID, driverName)
 		}
 		autoOrganize := true
-		autoSTRM := cfg.Organizer.ShareTransfer.AutoGenerateStrm || len(strmTasks) > 0
+		autoSTRM := cfg.Organizer.ShareTransfer.AutoGenerateStrm || task.AutoGenerateStrm || len(strmTasks) > 0
 		origin := strings.TrimSpace(item.Origin)
 		if origin == "" {
 			origin = "hexpool"
@@ -196,8 +197,12 @@ func enqueueHexPoolPipelineJob(cfg *gcfg.Config, driverName, remoteDir, fileName
 			Emit(store)
 	}
 	go func() {
-		result, err := runQueuedOrganizerTask(context.Background(), idx, nil)
-		if err == nil && task.AutoGenerateStrm && !task.DryRun && (len(result.StrmEntries) > 0 || len(result.StrmPaths) > 0) {
+		var hint *organizer.MediaHint
+		if clean115Path(remoteDir) != "" && clean115Path(remoteDir) != clean115Path(task.SourcePath) {
+			hint = &organizer.MediaHint{SourcePathOverride: strings.TrimSpace(remoteDir)}
+		}
+		result, err := runQueuedOrganizerTask(context.Background(), idx, hint)
+		if err == nil && (task.AutoGenerateStrm || cfg.Organizer.ShareTransfer.AutoGenerateStrm) && !task.DryRun && (len(result.StrmEntries) > 0 || len(result.StrmPaths) > 0) {
 			runOrganizerAutoStrm(idx, result)
 		}
 	}()

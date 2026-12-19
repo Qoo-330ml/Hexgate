@@ -36,7 +36,8 @@ func TestHydrateMediaHintUsesPersistedPipelineIdentity(t *testing.T) {
 	service := &Service{store: &database.Store{DB: db, MediaPipelineJobs: database.NewMediaPipelineJobStore()}}
 
 	hint, err := service.hydrateMediaHint(&MediaHint{
-		PipelineJobID: job.ID,
+		PipelineJobID:      job.ID,
+		SourcePathOverride: "/HexGate收件箱",
 		Context: MediaContext{
 			Mode:      MediaIdentityLocked,
 			MediaType: "movie",
@@ -49,6 +50,9 @@ func TestHydrateMediaHintUsesPersistedPipelineIdentity(t *testing.T) {
 	context := hint.effectiveContext()
 	if context.MediaType != "tv" || context.TMDBID != 106449 || context.CanonicalTitle != "凡人修仙传" || hint.SnapshotID != 898 {
 		t.Fatalf("hint was not loaded from durable job: %+v", hint)
+	}
+	if hint.SourcePathOverride != "/HexGate收件箱" {
+		t.Fatalf("SourcePathOverride = %q, want /HexGate收件箱", hint.SourcePathOverride)
 	}
 }
 

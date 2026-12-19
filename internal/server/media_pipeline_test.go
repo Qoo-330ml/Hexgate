@@ -72,6 +72,7 @@ func TestSTRMEntriesForMediaPipelineRetainLockedIdentity(t *testing.T) {
 		PipelineJobID: 77,
 		Status:        "success",
 		CurrentPath:   "video/剧集/订阅剧名 (2020)/Season 1/订阅剧名 - S01E02.mkv",
+		PickCode:      "pc-ep02",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +81,7 @@ func TestSTRMEntriesForMediaPipelineRetainLockedIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].MediaType != "tv" || entries[0].TMDBID != 106449 || entries[0].PipelineJobID != 77 {
+	if len(entries) != 1 || entries[0].MediaType != "tv" || entries[0].TMDBID != 106449 || entries[0].PipelineJobID != 77 || entries[0].PickCode != "pc-ep02" {
 		t.Fatalf("typed STRM entries = %+v", entries)
 	}
 }
@@ -233,5 +234,85 @@ func TestCompleteCloudOfflinePipelineCreatesLockedJobAndMatchesMagnetHash(t *tes
 	}
 	if snap.PipelineJobID != job.ID || snap.TopLevelJSON != `["Dune.Part.Two.2024.2160p"]` {
 		t.Fatalf("unexpected offline snapshot: %+v", snap)
+	}
+}
+
+func TestEnqueueHexPoolPipelineJobHonorsOrganizerAutoGenerateStrm(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&database.MediaPipelineJob{}, &database.ShareTransferSnapshot{}, &database.SystemLog{}); err != nil {
+		t.Fatal(err)
+	}
+	originalStore := store
+	defer func() { store = originalStore }()
+	store = &database.Store{
+		DB:                db,
+		MediaPipelineJobs: database.NewMediaPipelineJobStore(),
+		ShareTransfers:    database.NewShareTransferSnapshotStore(),
+		SystemLogs:        database.NewSystemLogStore(),
+	}
+
+	origQueue := shareTransferPostQueue
+	shareTransferPostQueueMu.Lock()
+	shareTransferPostQueue = newPostShareTransferQueue(func(job postShareTransferJob) {})
+	shareTransferPostQueueMu.Unlock()
+	defer func() {
+		shareTransferPostQueueMu.Lock()
+		shareTransferPostQueue = origQueue
+		shareTransferPostQueueMu.Unlock()
+	}()
+
+	cfg := &gcfg.Config{
+		Organizer: gcfg.OrganizerConfig{
+			ShareTransfer: gcfg.OrganizerShareTransferConfig{
+				AutoGenerateStrm: false,
+			},
+			Tasks: []gcfg.OrganizerTask{{
+				Name:             "云整理",
+				Enabled:          true,
+				DriverName:       "115-main",
+				SourcePath:       "/待整理",
+				MovieDestPath:    "/影音/链接文件/电影",
+				TVDestPath:       "/影音/链接文件/剧集",
+				AutoGenerateStrm: true,
+				StrmTaskIndex:    0,
+			}},
+		},
+		Strm: gcfg.StrmConfig{
+			Tasks: []gcfg.StrmTask{{
+				Name:       "影音库",
+				Enabled:    true,
+				DriverName: "115-main",
+				Path:       "/影音/链接文件",
+			}},
+		},
+	}
+
+	jobID, ok := enqueueHexPoolPipelineJob(cfg, "115-main", gcfg.DefaultTransferInboxDir, "Test.Movie.2024.mkv", hexpool.ReceiveItemRequest{
+		SHA1:     "ABCDEF1234567890ABCDEF1234567890ABCDEF12",
+		FileName: "Test.Movie.2024.mkv",
+		FileSize: 2048,
+	})
+	if !ok || jobID == 0 {
+		t.Fatalf("expected HexPool pipeline job created, ok=%v jobID=%d", ok, jobID)
+	}
+	job, err := store.GetMediaPipelineJob(jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !job.AutoGenerateSTRM {
+		t.Fatalf("expected job.AutoGenerateSTRM=true when organizer task has auto_generate_strm=true")
+	}
+	if job.STRMTaskIndexesJSON != "[0]" {
+		t.Fatalf("STRMTaskIndexesJSON = %q, want \"[0]\"", job.STRMTaskIndexesJSON)
+	}
+	snap, err := store.GetShareTransferSnapshot(job.SnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.SavePath != clean115Path(gcfg.DefaultTransferInboxDir) {
+		t.Fatalf("snapshot SavePath = %q, want %q", snap.SavePath, clean115Path(gcfg.DefaultTransferInboxDir))
 	}
 }

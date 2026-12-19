@@ -193,9 +193,16 @@ func runPostShareTransferJob(job postShareTransferJob) {
 		return
 	}
 	var strmTasks []int
-	if err := json.Unmarshal([]byte(pipeline.STRMTaskIndexesJSON), &strmTasks); err != nil {
-		markMediaPipelineFailed(pipeline.ID, pipeline.Stage, "PIPELINE_CONTEXT_INVALID", err, true)
-		return
+	if raw := strings.TrimSpace(pipeline.STRMTaskIndexesJSON); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &strmTasks); err != nil {
+			markMediaPipelineFailed(pipeline.ID, pipeline.Stage, "PIPELINE_CONTEXT_INVALID", err, true)
+			return
+		}
+	}
+	task := cfg.Organizer.Tasks[pipeline.OrganizerTaskIndex]
+	autoGenerateSTRM := pipeline.AutoGenerateSTRM || task.AutoGenerateStrm
+	if autoGenerateSTRM && len(strmTasks) == 0 {
+		strmTasks = matchingStrmTaskIndexes(cfg, task)
 	}
 	now := time.Now()
 	if err := store.UpdateMediaPipelineJob(pipeline.ID, map[string]any{
@@ -216,11 +223,11 @@ func runPostShareTransferJob(job postShareTransferJob) {
 	runPostShareTransferFlow(
 		pipeline.ID,
 		pipeline.OrganizerTaskIndex,
-		cfg.Organizer.Tasks[pipeline.OrganizerTaskIndex],
+		task,
 		strmTasks,
 		runOrganizer,
 		pipeline.AutoOrganize,
-		pipeline.AutoGenerateSTRM,
+		autoGenerateSTRM,
 		pipeline.TMDBID,
 		pipeline.MediaType,
 		pipeline.SeasonNumber,
@@ -388,6 +395,7 @@ func strmEntriesForMediaPipeline(pipelineJobID uint, mediaType string, tmdbID in
 		}
 		entries = append(entries, strm.MediaEntry{
 			Path:          path,
+			PickCode:      strings.TrimSpace(record.PickCode),
 			MediaType:     mediaType,
 			TMDBID:        tmdbID,
 			PipelineJobID: pipelineJobID,
