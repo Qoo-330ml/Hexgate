@@ -414,9 +414,26 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 		strmFormat = "pickcode"
 	}
 	preferPickCode := !isCustomStorage && strmFormat == "pickcode"
+	conflictMode := normalizeConflictMode(task.Mode)
+	canSkipExistingStrmLookup := func(entryPath string) bool {
+		if conflictMode == "overwrite" {
+			return false
+		}
+		relPath := RelativeOutputPath(entryPath, cleanRoot, task.StripPrefix)
+		if relPath == "" || filepath.Ext(relPath) == "" {
+			return false
+		}
+		_, strmFullPath, err := resolveStrmOutputPath(relPath, outputDir)
+		if err != nil {
+			return false
+		}
+		_, err = os.Stat(strmFullPath)
+		return err == nil
+	}
 
 	seen := make(map[string]bool, len(entries))
 	normalizedEntries := make([]MediaEntry, 0, len(entries))
+	skipExistingByPath := make(map[string]bool)
 	missingByParent := make(map[string]int)
 	for _, entry := range entries {
 		entry.Path = cleanRemotePath(entry.Path)
@@ -442,6 +459,10 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 		}
 		normalizedEntries = append(normalizedEntries, entry)
 		if preferPickCode && entry.PickCode == "" {
+			if canSkipExistingStrmLookup(entry.Path) {
+				skipExistingByPath[entry.Path] = true
+				continue
+			}
 			if parentDir := remoteDir(entry.Path); parentDir != "" {
 				missingByParent[parentDir]++
 			}
@@ -454,10 +475,15 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 
 	allMedia := make([]MediaEntry, 0, len(normalizedEntries))
 	observed := make([]ObservedFile, 0, len(normalizedEntries))
+	abortedByUpstream := false
 	for _, entry := range normalizedEntries {
 		if err := ctx.Err(); err != nil {
 			stats.Failed++
 			return stats, err
+		}
+		if skipExistingByPath[entry.Path] {
+			allMedia = append(allMedia, entry)
+			continue
 		}
 		obs := ObservedFile{
 			Path:     entry.Path,
@@ -468,8 +494,22 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 			parentDir := remoteDir(entry.Path)
 			if parentDir != "" && !listedParentTried[parentDir] && (missingByParent[parentDir] >= 2 || task.DownloadMetadata) {
 				listedParentTried[parentDir] = true
-				if dirFile, dErr := drv.GetFileByPath(ctx, parentDir); dErr == nil && dirFile != nil && dirFile.IsDir() {
-					if children, lErr := drv.ListFiles(ctx, dirFile.ID); lErr == nil && len(children) > 0 {
+				dirFile, dErr := drv.GetFileByPath(ctx, parentDir)
+				if dErr != nil && vfs.ShouldAbortFallback(dErr) {
+					stats.Failed++
+					abortedByUpstream = true
+					log("检测到云端限流/日预算或风控阻断，提前中止增量 PickCode 查询：%v", dErr)
+					break
+				}
+				if dErr == nil && dirFile != nil && dirFile.IsDir() {
+					children, lErr := drv.ListFiles(ctx, dirFile.ID)
+					if lErr != nil && vfs.ShouldAbortFallback(lErr) {
+						stats.Failed++
+						abortedByUpstream = true
+						log("检测到云端限流/日预算或风控阻断，提前中止增量 PickCode 查询：%v", lErr)
+						break
+					}
+					if lErr == nil && len(children) > 0 {
 						listedDirChildren[parentDir] = children
 						for i := range children {
 							ch := children[i]
@@ -486,6 +526,11 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 				if err != nil {
 					stats.Failed++
 					log("获取 PickCode 失败 %s：%v", entry.Path, err)
+					if vfs.ShouldAbortFallback(err) {
+						abortedByUpstream = true
+						log("检测到云端限流/日预算或风控阻断，提前中止增量 PickCode 查询：%v", err)
+						break
+					}
 					continue
 				}
 				if file != nil {
@@ -529,7 +574,7 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 		SavePickCodesToDB(allMedia, log)
 	}
 
-	if task.DownloadMetadata && len(allMedia) > 0 && len(cfg.MetadataExtMap) > 0 {
+	if !abortedByUpstream && task.DownloadMetadata && len(allMedia) > 0 && len(cfg.MetadataExtMap) > 0 {
 		metaSeen := make(map[string]bool)
 		var metaFiles []MediaEntry
 		checkedDirs := make(map[string]bool)

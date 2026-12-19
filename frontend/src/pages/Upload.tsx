@@ -343,6 +343,21 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
                             {task.generate_strm && task.enabled && (
                               <Badge variant="blue">STRM</Badge>
                             )}
+                            {task.delete_after_upload && (
+                              <Badge variant="warning" title="上传成功或云端 SHA1 一致后删除本地文件并清理空子目录">
+                                传完清理
+                              </Badge>
+                            )}
+                            {task.include_exts && task.include_exts.length > 0 && (
+                              <Badge variant="outline" title={`仅上传: ${task.include_exts.join(", ")}`}>
+                                仅含 {task.include_exts.length} 类后缀
+                              </Badge>
+                            )}
+                            {task.exclude_exts && task.exclude_exts.length > 0 && (
+                              <Badge variant="outline" title={`排除: ${task.exclude_exts.join(", ")}`}>
+                                排除 {task.exclude_exts.length} 类后缀
+                              </Badge>
+                            )}
                             {isRunning && (
                               <Badge variant="blue">运行中</Badge>
                             )}

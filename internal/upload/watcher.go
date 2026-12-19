@@ -3,6 +3,7 @@ package upload
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -16,11 +17,20 @@ import (
 type watchedUploadTask struct {
 	index        int
 	absLocalPath string
+	includeExts  map[string]struct{}
+	excludeExts  map[string]struct{}
+}
+
+type pendingUploadBatch struct {
+	lastEvent time.Time
+	paths     map[string]struct{}
+	fullScan  bool
 }
 
 const (
-	recentFileStatTTL     = 2 * time.Second
-	recentFileCacheMaxLen = 2048
+	recentFileStatTTL          = 2 * time.Second
+	recentFileCacheMaxLen      = 2048
+	watcherMaxIncrementalPaths = 5000
 )
 
 type Watcher struct {
@@ -37,7 +47,7 @@ type Watcher struct {
 	tasksLoaded     bool
 	recentFilePaths map[string]time.Time
 
-	pending  map[int]time.Time
+	pending  map[int]*pendingUploadBatch
 	debounce time.Duration
 	coalesce time.Duration
 	canRun   func() bool
@@ -49,7 +59,7 @@ func NewWatcher(configPath string, logger *zap.SugaredLogger, uploader *Uploader
 		logger:          logger,
 		uploader:        uploader,
 		recentFilePaths: make(map[string]time.Time),
-		pending:         make(map[int]time.Time),
+		pending:         make(map[int]*pendingUploadBatch),
 		debounce:        5 * time.Second,
 		coalesce:        10 * time.Second,
 	}
@@ -275,6 +285,8 @@ func (w *Watcher) refreshWatchedTasksLocked(cfg *gcfg.Config) {
 		tasks = append(tasks, watchedUploadTask{
 			index:        i,
 			absLocalPath: absLocal,
+			includeExts:  uploadExtSet(task.IncludeExts),
+			excludeExts:  uploadExtSet(task.ExcludeExts),
 		})
 	}
 	w.watchedTasks = tasks
@@ -282,6 +294,10 @@ func (w *Watcher) refreshWatchedTasksLocked(cfg *gcfg.Config) {
 }
 
 func (w *Watcher) findTaskIndices(localPath string) []int {
+	return w.findMatchingTaskIndices(localPath, false)
+}
+
+func (w *Watcher) findMatchingTaskIndices(localPath string, checkExtFilter bool) []int {
 	w.mu.Lock()
 	loaded := w.tasksLoaded
 	tasks := w.watchedTasks
@@ -310,9 +326,13 @@ func (w *Watcher) findTaskIndices(localPath string) []int {
 	}
 	var indices []int
 	for _, task := range tasks {
-		if absPath == task.absLocalPath || isSubPath(task.absLocalPath, absPath) {
-			indices = append(indices, task.index)
+		if absPath != task.absLocalPath && !isSubPath(task.absLocalPath, absPath) {
+			continue
 		}
+		if checkExtFilter && !matchesUploadExtFilter(absPath, task.includeExts, task.excludeExts) {
+			continue
+		}
+		indices = append(indices, task.index)
 	}
 
 	return indices
@@ -331,12 +351,12 @@ func (w *Watcher) RemoveTaskIndex(deletedIdx int) {
 	defer w.mu.Unlock()
 
 	delete(w.pending, deletedIdx)
-	next := make(map[int]time.Time, len(w.pending))
-	for idx, ts := range w.pending {
+	next := make(map[int]*pendingUploadBatch, len(w.pending))
+	for idx, batch := range w.pending {
 		if idx > deletedIdx {
-			next[idx-1] = ts
+			next[idx-1] = batch
 		} else {
-			next[idx] = ts
+			next[idx] = batch
 		}
 	}
 	w.pending = next
@@ -402,16 +422,20 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 			return
 		}
 
-		taskIndices := w.findTaskIndices(event.Name)
+		taskIndices := w.findMatchingTaskIndices(event.Name, true)
 		if len(taskIndices) == 0 {
 			return
 		}
 
+		absPath, err := filepath.Abs(event.Name)
+		if err != nil {
+			absPath = event.Name
+		}
 		now := time.Now()
 		w.mu.Lock()
 		w.recordRecentFileLocked(event.Name, now)
 		for _, taskIdx := range taskIndices {
-			w.pending[taskIdx] = now
+			w.recordPendingPathLocked(taskIdx, absPath, now)
 		}
 		w.mu.Unlock()
 		for _, taskIdx := range taskIndices {
@@ -421,7 +445,7 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 	}
 
 	if event.Has(fsnotify.Write) {
-		taskIndices := w.findTaskIndices(event.Name)
+		taskIndices := w.findMatchingTaskIndices(event.Name, true)
 		if len(taskIndices) == 0 {
 			return
 		}
@@ -438,12 +462,74 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 			}
 		}
 
+		absPath, err := filepath.Abs(event.Name)
+		if err != nil {
+			absPath = event.Name
+		}
 		w.mu.Lock()
 		w.recordRecentFileLocked(event.Name, now)
 		for _, taskIdx := range taskIndices {
-			w.pending[taskIdx] = now
+			w.recordPendingPathLocked(taskIdx, absPath, now)
 		}
 		w.mu.Unlock()
+	}
+}
+
+func (w *Watcher) recordPendingPathLocked(taskIdx int, absPath string, now time.Time) {
+	batch := w.pending[taskIdx]
+	if batch == nil {
+		batch = &pendingUploadBatch{
+			lastEvent: now,
+			paths:     make(map[string]struct{}, 4),
+		}
+		w.pending[taskIdx] = batch
+	} else {
+		batch.lastEvent = now
+	}
+	if batch.fullScan {
+		return
+	}
+	if absPath == "" {
+		batch.fullScan = true
+		batch.paths = nil
+		return
+	}
+	if batch.paths == nil {
+		batch.paths = make(map[string]struct{}, 4)
+	}
+	batch.paths[absPath] = struct{}{}
+	if len(batch.paths) > watcherMaxIncrementalPaths {
+		batch.fullScan = true
+		batch.paths = nil
+	}
+}
+
+func (w *Watcher) requeuePendingBatchLocked(taskIdx int, batch *pendingUploadBatch, now time.Time) {
+	if batch == nil {
+		return
+	}
+	existing := w.pending[taskIdx]
+	if existing == nil {
+		batch.lastEvent = now
+		w.pending[taskIdx] = batch
+		return
+	}
+	existing.lastEvent = now
+	if existing.fullScan || batch.fullScan {
+		existing.fullScan = true
+		existing.paths = nil
+		return
+	}
+	if existing.paths == nil {
+		existing.paths = make(map[string]struct{}, len(batch.paths))
+	}
+	for p := range batch.paths {
+		existing.paths[p] = struct{}{}
+		if len(existing.paths) > watcherMaxIncrementalPaths {
+			existing.fullScan = true
+			existing.paths = nil
+			return
+		}
 	}
 }
 
@@ -505,10 +591,14 @@ func (w *Watcher) queueTaskForPath(path string) {
 		return
 	}
 
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		absPath = path
+	}
 	now := time.Now()
 	w.mu.Lock()
 	for _, taskIdx := range taskIndices {
-		w.pending[taskIdx] = now
+		w.recordPendingPathLocked(taskIdx, absPath, now)
 	}
 	w.mu.Unlock()
 }
@@ -541,29 +631,57 @@ func (w *Watcher) dispatchPending() {
 		return
 	}
 
+	type readyTask struct {
+		idx   int
+		batch *pendingUploadBatch
+	}
 	w.mu.Lock()
 	now := time.Now()
-	var toRun []int
-	for idx, t := range w.pending {
-		if now.Sub(t) >= w.coalesce {
-			toRun = append(toRun, idx)
+	var toRun []readyTask
+	for idx, batch := range w.pending {
+		if batch == nil {
+			delete(w.pending, idx)
+			continue
+		}
+		if now.Sub(batch.lastEvent) >= w.coalesce {
+			toRun = append(toRun, readyTask{idx: idx, batch: batch})
 			delete(w.pending, idx)
 		}
 	}
 	w.mu.Unlock()
 
-	for _, idx := range toRun {
+	sort.Slice(toRun, func(i, j int) bool {
+		return toRun[i].idx < toRun[j].idx
+	})
+
+	for _, item := range toRun {
+		idx := item.idx
+		batch := item.batch
 		if w.uploader.IsRunning(idx) {
 			w.logger.Infof("上传任务 #%d 正在运行中，延后本次文件监控触发", idx)
 			w.mu.Lock()
-			w.pending[idx] = time.Now()
+			w.requeuePendingBatchLocked(idx, batch, time.Now())
 			w.mu.Unlock()
 			continue
 		}
 
-		w.logger.Infof("文件监控自动触发上传任务 #%d", idx)
-		if err := w.uploader.RunTask(idx); err != nil {
-			w.logger.Warnf("自动触发上传任务 #%d 失败: %v", idx, err)
+		if batch.fullScan || len(batch.paths) == 0 {
+			w.logger.Infof("文件监控自动触发上传任务 #%d（全量扫描）", idx)
+			if err := w.uploader.RunTask(idx); err != nil {
+				w.logger.Warnf("自动触发上传任务 #%d 失败: %v", idx, err)
+			}
+			continue
+		}
+
+		paths := make([]string, 0, len(batch.paths))
+		for p := range batch.paths {
+			paths = append(paths, p)
+		}
+		sort.Strings(paths)
+
+		w.logger.Infof("文件监控增量触发上传任务 #%d（%d 个变更路径）", idx, len(paths))
+		if err := w.uploader.RunTaskForPaths(idx, paths); err != nil {
+			w.logger.Warnf("增量触发上传任务 #%d 失败: %v", idx, err)
 		}
 	}
 }

@@ -758,17 +758,51 @@ type FileManagerRoot struct {
 }
 
 type UploadTask struct {
-	Name          string `yaml:"name" json:"name"`
-	Enabled       bool   `yaml:"enabled" json:"enabled"`
-	LocalPath     string `yaml:"local_path" json:"local_path"`
-	RemotePath    string `yaml:"remote_path" json:"remote_path"`
-	ConflictMode  string `yaml:"conflict_mode" json:"conflict_mode"`
-	DriverName    string `yaml:"driver_name" json:"driver_name"`
-	CookieName    string `yaml:"cookie_name" json:"cookie_name"`
-	Watch         bool   `yaml:"watch" json:"watch"`
-	RapidUpload   bool   `yaml:"rapid_upload" json:"rapid_upload"`
-	GenerateStrm  bool   `yaml:"generate_strm" json:"generate_strm"`
-	StrmTaskIndex int    `yaml:"strm_task_index" json:"strm_task_index"`
+	Name              string   `yaml:"name" json:"name"`
+	Enabled           bool     `yaml:"enabled" json:"enabled"`
+	LocalPath         string   `yaml:"local_path" json:"local_path"`
+	RemotePath        string   `yaml:"remote_path" json:"remote_path"`
+	ConflictMode      string   `yaml:"conflict_mode" json:"conflict_mode"`
+	DriverName        string   `yaml:"driver_name" json:"driver_name"`
+	CookieName        string   `yaml:"cookie_name" json:"cookie_name"`
+	Watch             bool     `yaml:"watch" json:"watch"`
+	RapidUpload       bool     `yaml:"rapid_upload" json:"rapid_upload"`
+	GenerateStrm      bool     `yaml:"generate_strm" json:"generate_strm"`
+	StrmTaskIndex     int      `yaml:"strm_task_index" json:"strm_task_index"`
+	IncludeExts       []string `yaml:"include_exts,omitempty" json:"include_exts,omitempty"`
+	ExcludeExts       []string `yaml:"exclude_exts,omitempty" json:"exclude_exts,omitempty"`
+	DeleteAfterUpload bool     `yaml:"delete_after_upload,omitempty" json:"delete_after_upload,omitempty"`
+}
+
+// NormalizeExtList trims, lowercases, prefixes with '.', and deduplicates extension lists.
+func NormalizeExtList(exts []string) []string {
+	if len(exts) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(exts))
+	out := make([]string, 0, len(exts))
+	for _, raw := range exts {
+		for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n'
+		}) {
+			ext := strings.ToLower(strings.TrimSpace(part))
+			if ext == "" {
+				continue
+			}
+			if !strings.HasPrefix(ext, ".") {
+				ext = "." + ext
+			}
+			if _, ok := seen[ext]; ok {
+				continue
+			}
+			seen[ext] = struct{}{}
+			out = append(out, ext)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func isPlaceholder(s string) bool {
@@ -1349,6 +1383,8 @@ func (c *Config) applyDefaults() {
 		if c.Upload.Tasks[i].ConflictMode == "" {
 			c.Upload.Tasks[i].ConflictMode = "skip"
 		}
+		c.Upload.Tasks[i].IncludeExts = NormalizeExtList(c.Upload.Tasks[i].IncludeExts)
+		c.Upload.Tasks[i].ExcludeExts = NormalizeExtList(c.Upload.Tasks[i].ExcludeExts)
 	}
 	if len(c.FileManager.LocalRoots) == 0 {
 		c.FileManager.LocalRoots = []FileManagerRoot{

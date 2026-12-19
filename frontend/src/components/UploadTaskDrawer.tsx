@@ -23,6 +23,23 @@ import {
 
 type UploadTaskConfig = ConfigData["upload"]["tasks"][number]
 
+const VIDEO_EXT_PRESET = [".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".ts", ".m2ts", ".rmvb", ".webm", ".iso"]
+const METADATA_EXT_PRESET = [".nfo", ".jpg", ".jpeg", ".png", ".webp", ".srt", ".ass", ".ssa", ".sub", ".sup", ".txt"]
+
+function parseExtInput(raw: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const token of raw.split(/[,;\s]+/)) {
+    const trimmed = token.trim().toLowerCase()
+    if (!trimmed) continue
+    const ext = trimmed.startsWith(".") ? trimmed : `.${trimmed}`
+    if (seen.has(ext)) continue
+    seen.add(ext)
+    out.push(ext)
+  }
+  return out
+}
+
 const emptyTask = (nextNumber: number): UploadTaskConfig => ({
   name: `上传任务 ${nextNumber}`,
   enabled: true,
@@ -34,6 +51,9 @@ const emptyTask = (nextNumber: number): UploadTaskConfig => ({
   rapid_upload: true,
   generate_strm: false,
   strm_task_index: -1,
+  include_exts: [],
+  exclude_exts: [],
+  delete_after_upload: false,
 })
 
 type UploadTaskDrawerProps = {
@@ -47,6 +67,8 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
   const { toast } = useToast()
   const [config, setConfig] = useState<ConfigData>(defaultConfig)
   const [draft, setDraft] = useState<UploadTaskConfig>(() => emptyTask(1))
+  const [includeExtsText, setIncludeExtsText] = useState("")
+  const [excludeExtsText, setExcludeExtsText] = useState("")
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
 
@@ -64,9 +86,14 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
         if (!active) return
         setConfig(merged)
         if (taskIndex !== null && merged.upload.tasks[taskIndex]) {
-          setDraft({ ...merged.upload.tasks[taskIndex] })
+          const existing = { ...merged.upload.tasks[taskIndex] }
+          setDraft(existing)
+          setIncludeExtsText((existing.include_exts ?? []).join(", "))
+          setExcludeExtsText((existing.exclude_exts ?? []).join(", "))
         } else {
           setDraft(emptyTask(merged.upload.tasks.length + 1))
+          setIncludeExtsText("")
+          setExcludeExtsText("")
         }
       })
       .catch(err => {
@@ -101,11 +128,17 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
     }
     setSaving(true)
     try {
+      const normalizedTask: UploadTaskConfig = {
+        ...draft,
+        include_exts: parseExtInput(includeExtsText),
+        exclude_exts: parseExtInput(excludeExtsText),
+        delete_after_upload: Boolean(draft.delete_after_upload),
+      }
       const nextTasks = [...config.upload.tasks]
       if (taskIndex !== null && nextTasks[taskIndex]) {
-        nextTasks[taskIndex] = { ...draft, name: draft.name.trim() || `上传任务 ${taskIndex + 1}` }
+        nextTasks[taskIndex] = { ...normalizedTask, name: draft.name.trim() || `上传任务 ${taskIndex + 1}` }
       } else {
-        nextTasks.push({ ...draft, name: draft.name.trim() || `上传任务 ${nextTasks.length + 1}` })
+        nextTasks.push({ ...normalizedTask, name: draft.name.trim() || `上传任务 ${nextTasks.length + 1}` })
       }
       const nextConfig: ConfigData = {
         ...config,
@@ -210,24 +243,87 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
               <span>上传后自动生成 STRM</span>
               <Switch checked={draft.generate_strm} onCheckedChange={v => patch({ generate_strm: v })} />
             </label>
+            <label className="flex cursor-pointer items-center justify-between gap-3 px-4 py-3 text-sm">
+              <div>
+                <div>传完删除本地文件</div>
+                <div className="text-[11px] text-muted-foreground">
+                  仅在上传成功或云端 SHA1 一致后删除本地文件/硬链并清理空子目录
+                </div>
+              </div>
+              <Switch checked={Boolean(draft.delete_after_upload)} onCheckedChange={v => patch({ delete_after_upload: v })} />
+            </label>
           </div>
 
           <AdvancedSection
             title="高级选项"
-            summary={`冲突策略：${draft.conflict_mode === "overwrite" ? "覆盖" : "跳过已存在"}`}
+            summary={[
+              `冲突策略：${draft.conflict_mode === "overwrite" ? "覆盖" : "跳过已存在"}`,
+              parseExtInput(includeExtsText).length > 0 ? `白名单 ${parseExtInput(includeExtsText).length} 项` : "",
+              parseExtInput(excludeExtsText).length > 0 ? `黑名单 ${parseExtInput(excludeExtsText).length} 项` : "",
+            ].filter(Boolean).join(" · ")}
           >
-            <div className="space-y-1.5">
-              <Label>远端同名文件冲突处理</Label>
-              <Select
-                value={draft.conflict_mode || "skip"}
-                onValueChange={v => patch({ conflict_mode: v })}
-              >
-                <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="skip">跳过已存在文件</SelectItem>
-                  <SelectItem value="overwrite">覆盖已存在文件</SelectItem>
-                </SelectContent>
-              </Select>
+            <div className="space-y-4">
+              <div className="space-y-1.5">
+                <Label>远端同名文件冲突处理</Label>
+                <Select
+                  value={draft.conflict_mode || "skip"}
+                  onValueChange={v => patch({ conflict_mode: v })}
+                >
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="skip">跳过已存在文件</SelectItem>
+                    <SelectItem value="overwrite">覆盖已存在文件</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <Label>仅上传以下后缀（白名单，留空则不限制）</Label>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="h-6 px-2 text-[11px]"
+                    onClick={() => setIncludeExtsText(VIDEO_EXT_PRESET.join(", "))}
+                  >
+                    填入常见视频
+                  </Button>
+                </div>
+                <Input
+                  value={includeExtsText}
+                  onChange={e => setIncludeExtsText(e.target.value)}
+                  placeholder=".mkv, .mp4, .ts, .iso"
+                  className="font-mono text-xs"
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  逗号或空格分隔；配置后仅监控并上传匹配后缀的文件，忽略其他杂项。
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <Label>排除以下后缀（黑名单，优先级高于白名单）</Label>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="h-6 px-2 text-[11px]"
+                    onClick={() => setExcludeExtsText(METADATA_EXT_PRESET.join(", "))}
+                  >
+                    排除刮削/字幕
+                  </Button>
+                </div>
+                <Input
+                  value={excludeExtsText}
+                  onChange={e => setExcludeExtsText(e.target.value)}
+                  placeholder=".nfo, .jpg, .png, .srt"
+                  className="font-mono text-xs"
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  黑名单中的文件不会触发监控、也不会被上传。
+                </p>
+              </div>
             </div>
           </AdvancedSection>
 

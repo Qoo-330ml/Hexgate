@@ -198,6 +198,9 @@ export interface UploadTask {
   rapid_upload: boolean
   generate_strm: boolean
   strm_task_index: number
+  include_exts?: string[]
+  exclude_exts?: string[]
+  delete_after_upload?: boolean
 }
 
 export interface FileManagerRoot {
@@ -483,6 +486,9 @@ const defaultUploadTask: UploadTask = {
   rapid_upload: true,
   generate_strm: false,
   strm_task_index: -1,
+  include_exts: [],
+  exclude_exts: [],
+  delete_after_upload: false,
 }
 
 export const defaultBarkNotification: BarkNotification = {
@@ -834,7 +840,13 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       tasks: data?.organizer?.tasks ?? [],
     },
     upload: {
-      tasks: data.upload?.tasks?.map(e => ({ ...defaultUploadTask, ...e })) ?? [],
+      tasks: data.upload?.tasks?.map(e => ({
+        ...defaultUploadTask,
+        ...e,
+        include_exts: Array.isArray(e?.include_exts) ? e.include_exts : [],
+        exclude_exts: Array.isArray(e?.exclude_exts) ? e.exclude_exts : [],
+        delete_after_upload: Boolean(e?.delete_after_upload),
+      })) ?? [],
     },
     file_manager: {
       local_roots: data.file_manager?.local_roots ?? defaultConfig.file_manager.local_roots,
