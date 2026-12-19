@@ -59,7 +59,10 @@ func parseRemoteIP(remoteAddr string) net.IP {
 	return net.ParseIP(raw)
 }
 
-const embyHostDNSCacheTTL = 60 * time.Second
+const (
+	embyHostDNSCacheTTL = 60 * time.Second
+	embyHostDNSErrorTTL = 3 * time.Second
+)
 
 func (r *Redir302) lookupEmbyHostIPs(host string) []netip.Addr {
 	now := time.Now()
@@ -73,7 +76,9 @@ func (r *Redir302) lookupEmbyHostIPs(host string) []netip.Addr {
 
 	ips, err := net.LookupIP(host)
 	var addrs []netip.Addr
+	ttl := embyHostDNSErrorTTL
 	if err == nil {
+		ttl = embyHostDNSCacheTTL
 		addrs = make([]netip.Addr, 0, len(ips))
 		for _, ip := range ips {
 			if addr, ok := netip.AddrFromSlice(ip); ok {
@@ -84,7 +89,7 @@ func (r *Redir302) lookupEmbyHostIPs(host string) []netip.Addr {
 	r.embyHostDNSMu.Lock()
 	r.embyHostDNSHost = host
 	r.embyHostDNSIPs = addrs
-	r.embyHostDNSExpiresAt = now.Add(embyHostDNSCacheTTL)
+	r.embyHostDNSExpiresAt = now.Add(ttl)
 	r.embyHostDNSMu.Unlock()
 	return addrs
 }

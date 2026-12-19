@@ -345,7 +345,7 @@ func (d *Driver) resolveEffectiveRoot(ctx context.Context) (int64, error) {
 		case d.rootPath == "/" || d.rootPath == "":
 			id = 0
 		default:
-			entry, err := d.walkPathFrom(fctx, 0, "/", d.rootPath)
+			entry, err := d.walkPathFrom(fctx, 0, "/", d.rootPath, false)
 			if err != nil {
 				return 0, err
 			}
@@ -438,10 +438,10 @@ func (d *Driver) StatByPath(ctx context.Context, cleanPath string) (*vfsplugin.E
 			Ref:   strconv.FormatInt(rootID, 10),
 		}, nil
 	}
-	return d.walkPathFrom(ctx, rootID, "/", clean)
+	return d.walkPathFrom(ctx, rootID, "/", clean, true)
 }
 
-func (d *Driver) walkPathFrom(ctx context.Context, startID int64, startPath, targetClean string) (*vfsplugin.Entry, error) {
+func (d *Driver) walkPathFrom(ctx context.Context, startID int64, startPath, targetClean string, cacheEntries bool) (*vfsplugin.Entry, error) {
 	parts := strings.Split(strings.TrimPrefix(vfsplugin.CleanPath(targetClean), "/"), "/")
 	curID := startID
 	curPath := vfsplugin.CleanPath(startPath)
@@ -453,17 +453,22 @@ func (d *Driver) walkPathFrom(ctx context.Context, startID int64, startPath, tar
 		}
 		nextPath := vfsplugin.CleanPath(path.Join(curPath, seg))
 
-		// Fast path: check cached intermediate directory IDs; for the final segment, check full Entry cache.
-		if idx < len(parts)-1 {
-			if cachedStr, ok := d.cache.GetID(nextPath); ok {
-				if cachedID, err := parseFileID(cachedStr); err == nil {
-					curID = cachedID
-					curPath = nextPath
-					continue
+		// Fast path: check cached intermediate directory entries; for the final segment, check full Entry cache.
+		if cacheEntries {
+			if idx < len(parts)-1 {
+				if cached, ok := d.cache.Get(nextPath); ok {
+					if !cached.IsDir {
+						return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "路径中间节点不是目录: %s", nextPath)
+					}
+					if cachedID, err := parseFileID(cached.ID); err == nil {
+						curID = cachedID
+						curPath = nextPath
+						continue
+					}
 				}
+			} else if cached, ok := d.cache.Get(nextPath); ok {
+				return &cached, nil
 			}
-		} else if cached, ok := d.cache.Get(nextPath); ok {
-			return &cached, nil
 		}
 
 		items, err := d.listAllDir(ctx, curID)
@@ -481,7 +486,9 @@ func (d *Driver) walkPathFrom(ctx context.Context, startID int64, startPath, tar
 				matched = &copied
 			}
 		}
-		d.cache.PutBatch(batch)
+		if cacheEntries {
+			d.cache.PutBatch(batch)
+		}
 
 		if matched == nil {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "文件或目录不存在: %s", targetClean)
@@ -592,6 +599,9 @@ func (d *Driver) Move(ctx context.Context, dstDirRef string, refs ...string) err
 		end := min(start+100, len(ids))
 		if err := d.client.File.Move(ctx, ids[start:end], dstID); err != nil {
 			d.persistTokenIfChanged()
+			if start > 0 {
+				d.clearPathCache()
+			}
 			return wrapAPIError("移动文件失败", err)
 		}
 	}
@@ -621,6 +631,7 @@ func (d *Driver) Copy(ctx context.Context, dstDirRef string, refs ...string) err
 			return wrapAPIError("复制文件失败", err)
 		}
 		d.persistTokenIfChanged()
+		d.clearPathCache()
 		return nil
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
@@ -651,6 +662,7 @@ func (d *Driver) Copy(ctx context.Context, dstDirRef string, refs ...string) err
 	}
 	wg.Wait()
 	d.persistTokenIfChanged()
+	d.clearPathCache()
 	return firstErr
 }
 
@@ -690,6 +702,9 @@ func (d *Driver) Delete(ctx context.Context, refs ...string) error {
 		end := min(start+100, len(ids))
 		if err := d.client.File.Trash(ctx, ids[start:end]); err != nil {
 			d.persistTokenIfChanged()
+			if start > 0 {
+				d.clearPathCache()
+			}
 			return wrapAPIError("删除文件失败", err)
 		}
 	}
@@ -751,6 +766,7 @@ func (d *Driver) ExportTreeEntries(ctx context.Context, dirRef, rootPath string,
 		return nil, err
 	}
 	basePath := strings.TrimSpace(rootPath)
+	canCachePaths := resolvedPath != "" && (basePath == "" || vfsplugin.CleanPath(basePath) == resolvedPath)
 	if basePath == "" {
 		basePath = resolvedPath
 	}
@@ -780,8 +796,14 @@ func (d *Driver) ExportTreeEntries(ctx context.Context, dirRef, rootPath string,
 		dirEntries := make([]vfsplugin.Entry, 0, len(items))
 		for _, f := range items {
 			e := fileInfoToEntry(f, cur.path)
-			dirEntries = append(dirEntries, e)
 			out = append(out, e)
+			if canCachePaths {
+				dirEntries = append(dirEntries, e)
+			} else {
+				idOnly := e
+				idOnly.Path = ""
+				dirEntries = append(dirEntries, idOnly)
+			}
 			if e.IsDir {
 				queue = append(queue, queueItem{id: f.FileID, path: e.Path})
 			}
@@ -854,7 +876,7 @@ func (d *Driver) ResolveStream(ctx context.Context, ref, _ string) (*vfsplugin.S
 	if d.useDirectLink && !d.isDirectLinkDisabled(fileID) {
 		if u, uErr := d.client.Link.URL(ctx, fileID); uErr == nil && strings.TrimSpace(u) != "" {
 			downloadURL = strings.TrimSpace(u)
-		} else if uErr != nil && !errors.Is(uErr, context.Canceled) && !errors.Is(uErr, context.DeadlineExceeded) && !pan123.IsRateLimited(uErr) {
+		} else if isDeterministic123DirectLinkDisabledErr(uErr) {
 			d.markDirectLinkDisabled(fileID)
 		}
 	}
@@ -994,6 +1016,21 @@ func (d *Driver) ExecuteAction(ctx context.Context, actionID string, params map[
 	default:
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeUnsupported, "不支持的操作: %s", actionID)
 	}
+}
+
+func isDeterministic123DirectLinkDisabledErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || pan123.IsRateLimited(err) {
+		return false
+	}
+	var apiErr *pan123.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	// Do not negatively cache direct-link disablement on auth, rate-limit, risk-block, or 5xx errors.
+	if apiErr.Code == 401 || apiErr.Code == 429 || apiErr.Code == 5113 || (apiErr.Code >= 500 && apiErr.Code < 600) {
+		return false
+	}
+	return true
 }
 
 func (d *Driver) resolveIDs(ctx context.Context, refs []string) ([]int64, error) {

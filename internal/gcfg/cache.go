@@ -6,7 +6,10 @@ import (
 	"reflect"
 	"sync"
 	"syscall"
+	"time"
 )
+
+var timeType = reflect.TypeOf(time.Time{})
 
 type configFileSig struct {
 	modTimeNano int64
@@ -105,6 +108,10 @@ func typeContainsRefs(t reflect.Type) bool {
 }
 
 func computeTypeContainsRefs(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if t == timeType {
+		// time.Time holds an immutable shared *time.Location pointer; value-copying is safe and preserves it.
+		return false
+	}
 	switch t.Kind() {
 	case reflect.Ptr, reflect.Map, reflect.Slice, reflect.Interface, reflect.Chan, reflect.Func, reflect.UnsafePointer:
 		return true
@@ -188,10 +195,12 @@ func cloneInto(dst, src reflect.Value) {
 		}
 		dst.Set(cp)
 	case reflect.Struct:
+		// Copy the entire struct first so unexported value fields (e.g. opaque stdlib types) are never zeroed.
+		dst.Set(src)
 		n := src.NumField()
 		for i := 0; i < n; i++ {
 			fDst := dst.Field(i)
-			if !fDst.CanSet() {
+			if !fDst.CanSet() || !typeContainsRefs(fDst.Type()) {
 				continue
 			}
 			cloneInto(fDst, src.Field(i))

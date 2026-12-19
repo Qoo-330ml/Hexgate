@@ -82,54 +82,66 @@ func (cb *CircuitBreaker) RecordFailure(source string, statusCode int, errMsg st
 	if cb == nil || cb.store == nil || cb.store.DB == nil || cb.store.MediaSegments == nil {
 		return nil
 	}
-	prev, _ := cb.store.MediaSegments.GetCircuitState(cb.store.DB, source)
-	failures := 1
-	var lastSuccess *time.Time
-	if prev != nil {
-		failures = prev.ConsecutiveFailures + 1
-		lastSuccess = prev.LastSuccessAt
-	}
-
-	category := classifyFailureCategory(statusCode)
-	var openUntil *time.Time
-	switch category {
-	case CircuitCategoryAuth:
-		t := now.Add(authOpenWindow)
-		openUntil = &t
-	case CircuitCategoryRateLimit:
-		win := rateLimitDefaultWindow
-		if retryAfter > win {
-			win = retryAfter
-		}
-		if win > 60*time.Minute {
-			win = 60 * time.Minute
-		}
-		t := now.Add(win)
-		openUntil = &t
-	default:
-		if failures >= transientFailureThreshold {
-			win := transientBackoff(failures)
-			t := now.Add(win)
-			openUntil = &t
-		}
-	}
-
 	if len(errMsg) > 500 {
 		errMsg = errMsg[:500]
 	}
-	failTime := now
-	st := &database.SegmentSourceCircuitState{
-		Source:              source,
-		Category:            category,
-		ConsecutiveFailures: failures,
-		OpenUntil:           openUntil,
-		LastError:           strings.TrimSpace(errMsg),
-		LastStatusCode:      statusCode,
-		LastFailureAt:       &failTime,
-		LastSuccessAt:       lastSuccess,
-		UpdatedAt:           now,
-	}
-	_ = cb.store.MediaSegments.UpsertCircuitState(cb.store.DB, st)
+	cleanErr := strings.TrimSpace(errMsg)
+	st, _ := cb.store.MediaSegments.UpdateCircuitStateAtomic(cb.store.DB, source, func(prev *database.SegmentSourceCircuitState) *database.SegmentSourceCircuitState {
+		failures := 1
+		var lastSuccess *time.Time
+		if prev != nil {
+			failures = prev.ConsecutiveFailures + 1
+			lastSuccess = prev.LastSuccessAt
+		}
+
+		category := classifyFailureCategory(statusCode)
+		var openUntil *time.Time
+		switch category {
+		case CircuitCategoryAuth:
+			t := now.Add(authOpenWindow)
+			openUntil = &t
+		case CircuitCategoryRateLimit:
+			win := rateLimitDefaultWindow
+			if retryAfter > win {
+				win = retryAfter
+			}
+			if win > 60*time.Minute {
+				win = 60 * time.Minute
+			}
+			t := now.Add(win)
+			openUntil = &t
+		default:
+			if failures >= transientFailureThreshold {
+				win := transientBackoff(failures)
+				t := now.Add(win)
+				openUntil = &t
+			}
+		}
+
+		// 绝不因并发瞬态错误覆写/缩短另一进程已打开的更长熔断窗口（如 401/429 的 30m/10m 熔断）。
+		if prev != nil && prev.OpenUntil != nil && prev.OpenUntil.After(now) {
+			if openUntil == nil || prev.OpenUntil.After(*openUntil) {
+				t := *prev.OpenUntil
+				openUntil = &t
+				if prev.Category != "" && category == CircuitCategoryTransient {
+					category = prev.Category
+				}
+			}
+		}
+
+		failTime := now
+		return &database.SegmentSourceCircuitState{
+			Source:              source,
+			Category:            category,
+			ConsecutiveFailures: failures,
+			OpenUntil:           openUntil,
+			LastError:           cleanErr,
+			LastStatusCode:      statusCode,
+			LastFailureAt:       &failTime,
+			LastSuccessAt:       lastSuccess,
+			UpdatedAt:           now,
+		}
+	})
 	return st
 }
 

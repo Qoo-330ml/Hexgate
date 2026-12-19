@@ -140,10 +140,18 @@ type qbInstance struct {
 	cachedFreeSpace int64
 
 	filesMu        sync.RWMutex
-	completedFiles map[string][]vfsplugin.DownloaderFile
+	completedFiles map[string]qbCompletedFilesEntry
 }
 
-const qbMaxCompletedFilesCache = 2000
+type qbCompletedFilesEntry struct {
+	files     []vfsplugin.DownloaderFile
+	expiresAt time.Time
+}
+
+const (
+	qbMaxCompletedFilesCache = 2000
+	qbCompletedFilesCacheTTL = 15 * time.Minute
+)
 
 func drainAndClose(rc io.ReadCloser) {
 	if rc == nil {
@@ -239,6 +247,9 @@ func (q *qbInstance) LoginCheck(ctx context.Context) error {
 }
 
 func (q *qbInstance) fetchFreeSpaceViaSync(ctx context.Context) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	q.syncMu.Lock()
 	if ch := q.syncInFlight; ch != nil {
 		q.syncMu.Unlock()
@@ -257,67 +268,84 @@ func (q *qbInstance) fetchFreeSpaceViaSync(ctx context.Context) (int64, error) {
 	rid := q.syncRID
 	q.syncMu.Unlock()
 
-	var (
+	type syncRes struct {
 		freeSpace int64
-		syncErr   error
-		nextRID   = rid
-		hasFree   bool
-	)
-	defer func() {
-		q.syncMu.Lock()
-		if syncErr == nil {
-			if nextRID > 0 {
-				q.syncRID = nextRID
+		err       error
+	}
+	resCh := make(chan syncRes, 1)
+	rpcCtx, rpcCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+
+	go func() {
+		defer rpcCancel()
+		var (
+			freeSpace int64
+			syncErr   error
+			nextRID   = rid
+			hasFree   bool
+		)
+		defer func() {
+			q.syncMu.Lock()
+			if syncErr == nil {
+				if nextRID > 0 {
+					q.syncRID = nextRID
+				}
+				if hasFree {
+					q.cachedFreeSpace = freeSpace
+				} else {
+					freeSpace = q.cachedFreeSpace
+				}
 			}
-			if hasFree {
-				q.cachedFreeSpace = freeSpace
-			} else {
-				freeSpace = q.cachedFreeSpace
+			q.syncLastErr = syncErr
+			if q.syncInFlight == inFlight {
+				q.syncInFlight = nil
 			}
+			close(inFlight)
+			q.syncMu.Unlock()
+			resCh <- syncRes{freeSpace: freeSpace, err: syncErr}
+		}()
+
+		endpoint := q.baseURL + "/api/v2/sync/maindata?rid=" + strconv.FormatInt(rid, 10)
+		mainResp, err := q.doAuthRequest(rpcCtx, func() (*http.Request, error) {
+			return http.NewRequestWithContext(rpcCtx, http.MethodGet, endpoint, nil)
+		})
+		if err != nil {
+			syncErr = err
+			return
 		}
-		q.syncLastErr = syncErr
-		if q.syncInFlight == inFlight {
-			q.syncInFlight = nil
+		defer drainAndClose(mainResp.Body)
+		if mainResp.StatusCode != http.StatusOK {
+			syncErr = vfsplugin.NewError(vfsplugin.ErrCodeInternal, "查询 qBittorrent maindata 失败: HTTP %d", mainResp.StatusCode)
+			return
 		}
-		close(inFlight)
-		q.syncMu.Unlock()
+		var md struct {
+			RID         int64 `json:"rid"`
+			ServerState *struct {
+				FreeSpaceOnDisk *int64 `json:"free_space_on_disk"`
+			} `json:"server_state"`
+		}
+		if err := json.NewDecoder(io.LimitReader(mainResp.Body, 64<<20)).Decode(&md); err != nil {
+			syncErr = err
+			return
+		}
+		if md.RID > 0 {
+			nextRID = md.RID
+		}
+		if md.ServerState != nil && md.ServerState.FreeSpaceOnDisk != nil {
+			freeSpace = *md.ServerState.FreeSpaceOnDisk
+			hasFree = true
+		} else {
+			q.syncMu.Lock()
+			freeSpace = q.cachedFreeSpace
+			q.syncMu.Unlock()
+		}
 	}()
 
-	endpoint := q.baseURL + "/api/v2/sync/maindata?rid=" + strconv.FormatInt(rid, 10)
-	mainResp, err := q.doAuthRequest(ctx, func() (*http.Request, error) {
-		return http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	})
-	if err != nil {
-		syncErr = err
-		return 0, err
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case res := <-resCh:
+		return res.freeSpace, res.err
 	}
-	defer drainAndClose(mainResp.Body)
-	if mainResp.StatusCode != http.StatusOK {
-		syncErr = vfsplugin.NewError(vfsplugin.ErrCodeInternal, "查询 qBittorrent maindata 失败: HTTP %d", mainResp.StatusCode)
-		return 0, syncErr
-	}
-	var md struct {
-		RID         int64 `json:"rid"`
-		ServerState *struct {
-			FreeSpaceOnDisk *int64 `json:"free_space_on_disk"`
-		} `json:"server_state"`
-	}
-	if err := json.NewDecoder(io.LimitReader(mainResp.Body, 64<<20)).Decode(&md); err != nil {
-		syncErr = err
-		return 0, err
-	}
-	if md.RID > 0 {
-		nextRID = md.RID
-	}
-	if md.ServerState != nil && md.ServerState.FreeSpaceOnDisk != nil {
-		freeSpace = *md.ServerState.FreeSpaceOnDisk
-		hasFree = true
-	} else {
-		q.syncMu.Lock()
-		freeSpace = q.cachedFreeSpace
-		q.syncMu.Unlock()
-	}
-	return freeSpace, nil
 }
 
 func (q *qbInstance) GetDownloaderStatus(ctx context.Context) (*vfsplugin.DownloaderStatusResponse, error) {
@@ -490,6 +518,10 @@ func (q *qbInstance) SubmitDownload(ctx context.Context, req vfsplugin.Downloade
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "qBittorrent 添加任务失败: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
+	if infoHash != "" {
+		q.invalidateCompletedFiles(infoHash)
+	}
+
 	// Best-effort poll back up to 5 times to read canonical name from qB.
 	name := parsedName
 	if infoHash != "" {
@@ -616,14 +648,15 @@ func (q *qbInstance) GetTorrent(ctx context.Context, req vfsplugin.DownloaderGet
 }
 
 func (q *qbInstance) getCachedCompletedFiles(hash string) ([]vfsplugin.DownloaderFile, bool) {
+	now := time.Now()
 	q.filesMu.RLock()
 	cached, ok := q.completedFiles[hash]
 	q.filesMu.RUnlock()
-	if !ok {
+	if !ok || (!cached.expiresAt.IsZero() && now.After(cached.expiresAt)) {
 		return nil, false
 	}
-	out := make([]vfsplugin.DownloaderFile, len(cached))
-	copy(out, cached)
+	out := make([]vfsplugin.DownloaderFile, len(cached.files))
+	copy(out, cached.files)
 	return out, true
 }
 
@@ -638,14 +671,25 @@ func (q *qbInstance) setCachedCompletedFiles(hash string, files []vfsplugin.Down
 	}
 	cp := make([]vfsplugin.DownloaderFile, len(files))
 	copy(cp, files)
+	now := time.Now()
 	q.filesMu.Lock()
 	if q.completedFiles == nil {
-		q.completedFiles = make(map[string][]vfsplugin.DownloaderFile)
+		q.completedFiles = make(map[string]qbCompletedFilesEntry)
 	}
 	if len(q.completedFiles) >= qbMaxCompletedFilesCache {
-		q.completedFiles = make(map[string][]vfsplugin.DownloaderFile)
+		for k, v := range q.completedFiles {
+			if !v.expiresAt.IsZero() && now.After(v.expiresAt) {
+				delete(q.completedFiles, k)
+			}
+		}
+		if len(q.completedFiles) >= qbMaxCompletedFilesCache {
+			q.completedFiles = make(map[string]qbCompletedFilesEntry)
+		}
 	}
-	q.completedFiles[hash] = cp
+	q.completedFiles[hash] = qbCompletedFilesEntry{
+		files:     cp,
+		expiresAt: now.Add(qbCompletedFilesCacheTTL),
+	}
 	q.filesMu.Unlock()
 }
 
@@ -674,20 +718,13 @@ func (q *qbInstance) ListTasks(ctx context.Context, req vfsplugin.DownloaderList
 		}
 	}
 	requiredTags := make(map[string]struct{}, len(req.Tags))
-	firstTag := ""
 	for _, tg := range req.Tags {
 		if s := strings.TrimSpace(tg); s != "" {
-			if firstTag == "" {
-				firstTag = s
-			}
 			requiredTags[strings.ToLower(s)] = struct{}{}
 		}
 	}
-	// Pass first tag to qBittorrent server-side ?tag= filter (supported since WebAPI v2.8.3+);
-	// client-side containsAllTags below still handles multi-tag intersection and legacy qB.
-	if firstTag != "" && len(req.Hashes) == 0 {
-		vals.Set("tag", firstTag)
-	}
+	// Note: qBittorrent server-side ?tag= is case-sensitive, so keep tag filtering client-side
+	// via containsAllTags to preserve case-insensitive and multi-tag matching semantics.
 	endpoint := q.baseURL + "/api/v2/torrents/info"
 	if encoded := vals.Encode(); encoded != "" {
 		endpoint += "?" + encoded
@@ -1101,8 +1138,8 @@ func (q *qbInstance) ResumeTasks(ctx context.Context, req vfsplugin.DownloaderHa
 		endpoints = []string{"/api/v2/torrents/resume", "/api/v2/torrents/start"}
 	}
 	used, err := q.postHashesEndpoints(ctx, req.Hashes, endpoints, "恢复任务")
-	if err == nil && !legacyFirst && used == 1 {
-		q.useLegacyPauseResume.Store(true)
+	if err == nil && used == 1 {
+		q.useLegacyPauseResume.Store(!legacyFirst)
 	}
 	return err
 }
@@ -1115,8 +1152,8 @@ func (q *qbInstance) PauseTasks(ctx context.Context, req vfsplugin.DownloaderHas
 		endpoints = []string{"/api/v2/torrents/pause", "/api/v2/torrents/stop"}
 	}
 	used, err := q.postHashesEndpoints(ctx, req.Hashes, endpoints, "暂停任务")
-	if err == nil && !legacyFirst && used == 1 {
-		q.useLegacyPauseResume.Store(true)
+	if err == nil && used == 1 {
+		q.useLegacyPauseResume.Store(!legacyFirst)
 	}
 	return err
 }
@@ -1598,6 +1635,7 @@ func (q *qbInstance) RecheckTask(ctx context.Context, req vfsplugin.DownloaderHa
 	if resp.StatusCode >= 400 {
 		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "触发任务校验失败: HTTP %d", resp.StatusCode)
 	}
+	q.invalidateCompletedFiles(hash)
 	return nil
 }
 

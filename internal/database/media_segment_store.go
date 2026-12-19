@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gorm.io/gorm"
@@ -27,12 +28,13 @@ type MediaSegmentStats struct {
 }
 
 const (
-	mediaSegmentItemCacheMax     = 4096
-	mediaSegmentItemHitTTL       = 30 * time.Second
-	mediaSegmentItemMissTTL      = 3 * time.Second
-	mediaSegmentSeasonMarksTTL   = 15 * time.Second
-	mediaSegmentCircuitStateTTL  = 10 * time.Second
-	mediaSegmentBatchQueryChunk  = 400
+	mediaSegmentItemCacheMax              = 4096
+	mediaSegmentItemHitTTL                = 30 * time.Second
+	mediaSegmentItemMissTTL               = 3 * time.Second
+	mediaSegmentSeasonMarksTTL            = 15 * time.Second
+	mediaSegmentCircuitStateTTL           = 3 * time.Second
+	mediaSegmentCrossProcessCheckInterval = 1 * time.Second
+	mediaSegmentBatchQueryChunk           = 400
 )
 
 type cachedMediaItemSegments struct {
@@ -59,6 +61,51 @@ type MediaSegmentStore struct {
 
 	circuitMu    sync.RWMutex
 	circuitCache map[string]cachedMediaCircuitState
+
+	lastVersionCheckNano atomic.Int64
+	versionMu            sync.Mutex
+	versionDB            *gorm.DB
+	versionValue         int64
+	versionCheckedAt     time.Time
+}
+
+// syncExternalWrites 周期性检查 SQLite PRAGMA data_version，感知另一进程（如 server 与 caddy/redir302）
+// 写入的手工片头标记或熔断状态，并在检测到跨进程写变更时立即清空本进程内存缓存。
+func (s *MediaSegmentStore) syncExternalWrites(db *gorm.DB, now time.Time) {
+	if s == nil || db == nil {
+		return
+	}
+	nowNano := now.UnixNano()
+	if last := s.lastVersionCheckNano.Load(); last > 0 && nowNano-last < int64(mediaSegmentCrossProcessCheckInterval) {
+		return
+	}
+	s.versionMu.Lock()
+	defer s.versionMu.Unlock()
+	if s.versionDB == db && !s.versionCheckedAt.IsZero() && now.Sub(s.versionCheckedAt) < mediaSegmentCrossProcessCheckInterval {
+		return
+	}
+	var dv int64
+	if err := db.Raw("PRAGMA data_version").Scan(&dv).Error; err != nil {
+		return
+	}
+	changed := s.versionDB == db && s.versionValue != 0 && dv != 0 && dv != s.versionValue
+	s.versionDB = db
+	s.versionValue = dv
+	s.versionCheckedAt = now
+	s.lastVersionCheckNano.Store(nowNano)
+	if changed {
+		s.itemMu.Lock()
+		clear(s.itemCache)
+		s.itemMu.Unlock()
+		s.marksMu.Lock()
+		s.marksLoaded = false
+		s.marks = nil
+		s.marksDB = nil
+		s.marksMu.Unlock()
+		s.circuitMu.Lock()
+		clear(s.circuitCache)
+		s.circuitMu.Unlock()
+	}
 }
 
 func NewMediaSegmentStore() *MediaSegmentStore {
@@ -219,6 +266,7 @@ func (s *MediaSegmentStore) ListByItemID(db *gorm.DB, itemID string) ([]MediaSeg
 		return nil, nil
 	}
 	now := time.Now()
+	s.syncExternalWrites(db, now)
 	s.itemMu.RLock()
 	if entry, ok := s.itemCache[itemID]; ok && entry.db == db && now.Before(entry.expiresAt) {
 		var out []MediaSegment
@@ -451,6 +499,7 @@ func (s *MediaSegmentStore) ListSeasonIntroMarks(db *gorm.DB) ([]MediaSeasonIntr
 
 func (s *MediaSegmentStore) getCachedSeasonIntroMarks(db *gorm.DB) ([]MediaSeasonIntroMark, error) {
 	now := time.Now()
+	s.syncExternalWrites(db, now)
 	s.marksMu.RLock()
 	if s.marksLoaded && s.marksDB == db && now.Before(s.marksExpiresAt) {
 		rows := s.marks
@@ -547,6 +596,7 @@ func (s *MediaSegmentStore) GetCircuitState(db *gorm.DB, source string) (*Segmen
 		return nil, nil
 	}
 	now := time.Now()
+	s.syncExternalWrites(db, now)
 	s.circuitMu.RLock()
 	if entry, ok := s.circuitCache[source]; ok && entry.db == db && now.Before(entry.expiresAt) {
 		cp := cloneCircuitState(entry.state)
@@ -623,6 +673,63 @@ func (s *MediaSegmentStore) UpsertCircuitState(db *gorm.DB, st *SegmentSourceCir
 		s.circuitMu.Unlock()
 	}
 	return err
+}
+
+// UpdateCircuitStateAtomic 在 SQLite 事务中绕过本地缓存直接读取最新熔断记录并原子更新，
+// 防止多进程（server 与 caddy/redir302）并发失败时用过期的本地缓存覆写或抹除已打开的熔断窗口。
+func (s *MediaSegmentStore) UpdateCircuitStateAtomic(
+	db *gorm.DB,
+	source string,
+	mutate func(prev *SegmentSourceCircuitState) *SegmentSourceCircuitState,
+) (*SegmentSourceCircuitState, error) {
+	if db == nil || mutate == nil {
+		return nil, nil
+	}
+	source = strings.ToLower(strings.TrimSpace(source))
+	if source == "" {
+		return nil, errors.New("source is required")
+	}
+	var next *SegmentSourceCircuitState
+	err := RetryTransactionOnBusy(contextFromDB(db), db, func(tx *gorm.DB) error {
+		var prev SegmentSourceCircuitState
+		var prevPtr *SegmentSourceCircuitState
+		qErr := tx.Where("source = ?", source).First(&prev).Error
+		if qErr == nil {
+			prevPtr = &prev
+		} else if !errors.Is(qErr, gorm.ErrRecordNotFound) {
+			return qErr
+		}
+		updated := mutate(prevPtr)
+		if updated == nil {
+			next = prevPtr
+			return nil
+		}
+		updated.Source = source
+		if err := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "source"}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"category", "consecutive_failures", "open_until",
+				"last_error", "last_status_code", "last_failure_at", "last_success_at", "updated_at",
+			}),
+		}).Create(updated).Error; err != nil {
+			return err
+		}
+		next = cloneCircuitState(updated)
+		return nil
+	})
+	if err == nil && next != nil {
+		s.circuitMu.Lock()
+		if s.circuitCache == nil {
+			s.circuitCache = make(map[string]cachedMediaCircuitState, 4)
+		}
+		s.circuitCache[source] = cachedMediaCircuitState{
+			db:        db,
+			state:     cloneCircuitState(next),
+			expiresAt: time.Now().Add(mediaSegmentCircuitStateTTL),
+		}
+		s.circuitMu.Unlock()
+	}
+	return next, err
 }
 
 func (s *MediaSegmentStore) ResetCircuitState(db *gorm.DB, source string) error {

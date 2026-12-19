@@ -16,7 +16,12 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
+
+type pendingCloudDeleter interface {
+	Delete(ctx context.Context, fileIDs ...string) error
+}
 
 const (
 	defaultBatchDeleteLimitFiles = 50
@@ -281,7 +286,8 @@ func runDuePendingDeletionsFiltered(ctx context.Context, cfg *gcfg.Config, enfor
 			}
 			continue
 		}
-		for start := 0; start < len(b.items); start += cloudDeleteChunkSize {
+		abortedDriver := false
+		for start := 0; start < len(b.items) && !abortedDriver; start += cloudDeleteChunkSize {
 			if ctx.Err() != nil {
 				if len(allRemovedStrmPaths) > 0 {
 					notifyEmbyPathsRemovedBatch(allRemovedStrmPaths)
@@ -298,18 +304,47 @@ func runDuePendingDeletionsFiltered(ctx context.Context, cfg *gcfg.Config, enfor
 				fileIDs = append(fileIDs, strings.TrimSpace(item.RemoteFileID))
 			}
 			if batchErr := drv.Delete(ctx, fileIDs...); batchErr != nil {
-				// Batch failed (e.g. one invalid file ID): fall back per item so valid deletions still succeed.
-				for _, item := range chunk {
+				if ctx.Err() != nil || vfs.ShouldAbortFallback(batchErr) {
+					// Upstream auth / rate-limit / 115 risk control error: abort fallback immediately
+					// instead of amplifying 1 failed batch call into 50 per-item calls.
+					for _, rem := range b.items[start:] {
+						_ = store.UpdatePendingDeletion(rem.ID, map[string]any{
+							"status":        database.PendingDeletionStatusFailed,
+							"error_message": batchErr.Error(),
+						})
+					}
+					abortedDriver = true
+					break
+				}
+				// Partial/item-level failure (e.g. one invalid file ID): fall back per item reusing drv.
+				for i, item := range chunk {
 					if ctx.Err() != nil {
 						if len(allRemovedStrmPaths) > 0 {
 							notifyEmbyPathsRemovedBatch(allRemovedStrmPaths)
 						}
 						return purged, ctx.Err()
 					}
-					removedPaths, err := executePendingDeletionDeferredNotify(ctx, cfg, item)
+					removedPaths, err := executePendingDeletionWithDriver(ctx, cfg, drv, item)
 					if err == nil {
 						purged++
 						allRemovedStrmPaths = append(allRemovedStrmPaths, removedPaths...)
+						continue
+					}
+					if vfs.ShouldAbortFallback(err) {
+						for _, rem := range chunk[i+1:] {
+							_ = store.UpdatePendingDeletion(rem.ID, map[string]any{
+								"status":        database.PendingDeletionStatusFailed,
+								"error_message": err.Error(),
+							})
+						}
+						for _, rem := range b.items[end:] {
+							_ = store.UpdatePendingDeletion(rem.ID, map[string]any{
+								"status":        database.PendingDeletionStatusFailed,
+								"error_message": err.Error(),
+							})
+						}
+						abortedDriver = true
+						break
 					}
 				}
 				continue
@@ -344,19 +379,26 @@ func executePendingDeletion(ctx context.Context, cfg *gcfg.Config, item *databas
 }
 
 func executePendingDeletionDeferredNotify(ctx context.Context, cfg *gcfg.Config, item *database.PendingDeletion) ([]string, error) {
+	return executePendingDeletionWithDriver(ctx, cfg, nil, item)
+}
+
+func executePendingDeletionWithDriver(ctx context.Context, cfg *gcfg.Config, drv pendingCloudDeleter, item *database.PendingDeletion) ([]string, error) {
 	if item == nil {
 		return nil, nil
 	}
 	// 只按 File ID 删云端，先删云端成功再更新台账状态（借鉴 MovieClaw cloud-storage.md §10）。
 	fileID := strings.TrimSpace(item.RemoteFileID)
 	if fileID != "" {
-		drv, err := buildDeleteDualDriver(cfg, item.DriverName)
-		if err != nil {
-			_ = store.UpdatePendingDeletion(item.ID, map[string]any{
-				"status":        database.PendingDeletionStatusFailed,
-				"error_message": err.Error(),
-			})
-			return nil, err
+		if drv == nil {
+			var err error
+			drv, err = buildDeleteDualDriver(cfg, item.DriverName)
+			if err != nil {
+				_ = store.UpdatePendingDeletion(item.ID, map[string]any{
+					"status":        database.PendingDeletionStatusFailed,
+					"error_message": err.Error(),
+				})
+				return nil, err
+			}
 		}
 		if err := drv.Delete(ctx, fileID); err != nil {
 			_ = store.UpdatePendingDeletion(item.ID, map[string]any{

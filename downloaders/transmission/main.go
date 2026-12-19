@@ -127,10 +127,12 @@ type trInstance struct {
 	cachedOrder  []int
 	lastFullSync time.Time
 	lastSync     time.Time
+	cacheGen     uint64
 }
 
 const (
 	trListCoalesceTTL = 1200 * time.Millisecond
+	trDeltaMaxGap     = 30 * time.Second
 	trFullSyncMaxAge  = 5 * time.Minute
 )
 
@@ -144,6 +146,7 @@ func drainAndClose(rc io.ReadCloser) {
 
 func (t *trInstance) invalidateListCache() {
 	t.listMu.Lock()
+	t.cacheGen++
 	t.lastSync = time.Time{}
 	t.lastFullSync = time.Time{}
 	t.listMu.Unlock()
@@ -364,6 +367,7 @@ func (t *trInstance) SubmitDownload(ctx context.Context, req vfsplugin.Downloade
 		}, nil
 	}
 	if res.TorrentAdded != nil {
+		t.invalidateListCache()
 		if err := applyPostAdd(res.TorrentAdded); err != nil {
 			return nil, fmt.Errorf("提交种子成功但应用标签/限速失败: %w", err)
 		}
@@ -523,69 +527,97 @@ func (t *trInstance) fetchBaseTorrentsCached(ctx context.Context) ([]trTorrentJS
 	}
 	inFlight := make(chan struct{})
 	t.listInFlight = inFlight
-	useDelta := t.cachedByID != nil && !t.lastFullSync.IsZero() && now.Sub(t.lastFullSync) < trFullSyncMaxAge
+	gen := t.cacheGen
+	useDelta := t.cachedByID != nil &&
+		!t.lastSync.IsZero() && now.Sub(t.lastSync) < trDeltaMaxGap &&
+		!t.lastFullSync.IsZero() && now.Sub(t.lastFullSync) < trFullSyncMaxAge
 	t.listMu.Unlock()
 
-	args := map[string]any{"fields": trBaseListFields}
-	if useDelta {
-		args["ids"] = "recently-active"
+	type rpcResult struct {
+		snap []trTorrentJSON
+		err  error
 	}
-	var out struct {
-		Torrents []trTorrentJSON `json:"torrents"`
-		Removed  []int           `json:"removed"`
-	}
-	err := t.callRPC(ctx, "torrent-get", args, &out)
+	resCh := make(chan rpcResult, 1)
+	rpcCtx, rpcCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 
-	t.listMu.Lock()
-	t.listLastErr = err
-	var snap []trTorrentJSON
-	if err == nil {
-		doneAt := time.Now()
-		if !useDelta || t.cachedByID == nil {
-			nextMap := make(map[int]trTorrentJSON, len(out.Torrents))
-			nextOrder := make([]int, 0, len(out.Torrents))
-			for _, rt := range out.Torrents {
-				nextMap[rt.ID] = rt
-				nextOrder = append(nextOrder, rt.ID)
-			}
-			t.cachedByID = nextMap
-			t.cachedOrder = nextOrder
-			t.lastFullSync = doneAt
-		} else {
-			if len(out.Removed) > 0 {
-				removedSet := make(map[int]struct{}, len(out.Removed))
-				for _, id := range out.Removed {
-					delete(t.cachedByID, id)
-					removedSet[id] = struct{}{}
-				}
-				kept := t.cachedOrder[:0]
-				for _, id := range t.cachedOrder {
-					if _, rm := removedSet[id]; !rm {
-						kept = append(kept, id)
+	go func() {
+		defer rpcCancel()
+		args := map[string]any{"fields": trBaseListFields}
+		if useDelta {
+			args["ids"] = "recently-active"
+		}
+		var out struct {
+			Torrents []trTorrentJSON `json:"torrents"`
+			Removed  []int           `json:"removed"`
+		}
+		err := t.callRPC(rpcCtx, "torrent-get", args, &out)
+
+		t.listMu.Lock()
+		t.listLastErr = err
+		var snap []trTorrentJSON
+		if err == nil {
+			doneAt := time.Now()
+			if t.cacheGen == gen {
+				if !useDelta || t.cachedByID == nil {
+					nextMap := make(map[int]trTorrentJSON, len(out.Torrents))
+					nextOrder := make([]int, 0, len(out.Torrents))
+					for _, rt := range out.Torrents {
+						nextMap[rt.ID] = rt
+						nextOrder = append(nextOrder, rt.ID)
+					}
+					t.cachedByID = nextMap
+					t.cachedOrder = nextOrder
+					t.lastFullSync = doneAt
+				} else {
+					if len(out.Removed) > 0 {
+						removedSet := make(map[int]struct{}, len(out.Removed))
+						for _, id := range out.Removed {
+							delete(t.cachedByID, id)
+							removedSet[id] = struct{}{}
+						}
+						kept := t.cachedOrder[:0]
+						for _, id := range t.cachedOrder {
+							if _, rm := removedSet[id]; !rm {
+								kept = append(kept, id)
+							}
+						}
+						t.cachedOrder = kept
+					}
+					for _, rt := range out.Torrents {
+						if _, exists := t.cachedByID[rt.ID]; !exists {
+							t.cachedOrder = append(t.cachedOrder, rt.ID)
+						}
+						t.cachedByID[rt.ID] = rt
 					}
 				}
-				t.cachedOrder = kept
-			}
-			for _, rt := range out.Torrents {
-				if _, exists := t.cachedByID[rt.ID]; !exists {
-					t.cachedOrder = append(t.cachedOrder, rt.ID)
-				}
-				t.cachedByID[rt.ID] = rt
+				t.lastSync = doneAt
+				snap = t.snapshotCachedTorrentsLocked()
+			} else if !useDelta {
+				// A mutation invalidated cache while this full sync was in flight; return the fetched
+				// snapshot to current callers without writing stale pre-mutation state into cache.
+				snap = append([]trTorrentJSON(nil), out.Torrents...)
+			} else if t.cachedByID != nil {
+				snap = t.snapshotCachedTorrentsLocked()
 			}
 		}
-		t.lastSync = doneAt
-		snap = t.snapshotCachedTorrentsLocked()
-	}
-	if t.listInFlight == inFlight {
-		t.listInFlight = nil
-	}
-	close(inFlight)
-	t.listMu.Unlock()
+		if t.listInFlight == inFlight {
+			t.listInFlight = nil
+		}
+		close(inFlight)
+		t.listMu.Unlock()
 
-	if err != nil {
-		return nil, err
+		resCh <- rpcResult{snap: snap, err: err}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-resCh:
+		if res.err != nil {
+			return nil, res.err
+		}
+		return res.snap, nil
 	}
-	return snap, nil
 }
 
 func (t *trInstance) listTasksWithOptions(ctx context.Context, req vfsplugin.DownloaderListRequest, includeTrackers, includePeers bool) (*vfsplugin.DownloaderListResponse, error) {
@@ -974,12 +1006,15 @@ func (t *trInstance) UpdateTags(ctx context.Context, req vfsplugin.DownloaderTag
 		}
 		b.hashes = append(b.hashes, task.InfoHash)
 	}
-	for _, key := range order {
+	for idx, key := range order {
 		b := batches[key]
 		if err := t.callRPC(ctx, "torrent-set", map[string]any{
 			"ids":    b.hashes,
 			"labels": b.labels,
 		}, nil); err != nil {
+			if idx > 0 {
+				t.invalidateListCache()
+			}
 			return err
 		}
 	}
@@ -1022,7 +1057,11 @@ func (t *trInstance) SetTaskLimits(ctx context.Context, req vfsplugin.Downloader
 	if len(args) <= 1 {
 		return nil
 	}
-	return t.callRPC(ctx, "torrent-set", args, nil)
+	if err := t.callRPC(ctx, "torrent-set", args, nil); err != nil {
+		return err
+	}
+	t.invalidateListCache()
+	return nil
 }
 
 func (t *trInstance) SetTaskOptions(ctx context.Context, req vfsplugin.DownloaderTaskOptionsRequest) error {
@@ -1046,6 +1085,9 @@ func (t *trInstance) SetTaskOptions(ctx context.Context, req vfsplugin.Downloade
 			"ids":                ids,
 			"sequentialDownload": *req.SequentialDownload,
 		}, nil); err != nil {
+			if applied {
+				t.invalidateListCache()
+			}
 			return err
 		}
 		applied = true
@@ -1053,6 +1095,7 @@ func (t *trInstance) SetTaskOptions(ctx context.Context, req vfsplugin.Downloade
 	if !applied {
 		return vfsplugin.NewError(vfsplugin.ErrCodeUnsupported, "Transmission 仅支持强制开始与顺序下载，不支持首尾块优先 / 超级做种 / AutoTMM")
 	}
+	t.invalidateListCache()
 	return nil
 }
 
@@ -1074,7 +1117,11 @@ func (t *trInstance) SetQueuePosition(ctx context.Context, req vfsplugin.Downloa
 	default:
 		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "不支持的队列操作: %s", req.Action)
 	}
-	return t.callRPC(ctx, method, map[string]any{"ids": ids}, nil)
+	if err := t.callRPC(ctx, method, map[string]any{"ids": ids}, nil); err != nil {
+		return err
+	}
+	t.invalidateListCache()
+	return nil
 }
 
 func (t *trInstance) SetShareLimits(ctx context.Context, req vfsplugin.DownloaderShareLimitsRequest) error {
@@ -1110,7 +1157,11 @@ func (t *trInstance) SetShareLimits(ctx context.Context, req vfsplugin.Downloade
 	if len(args) <= 1 {
 		return nil
 	}
-	return t.callRPC(ctx, "torrent-set", args, nil)
+	if err := t.callRPC(ctx, "torrent-set", args, nil); err != nil {
+		return err
+	}
+	t.invalidateListCache()
+	return nil
 }
 
 func (t *trInstance) ManageTrackers(ctx context.Context, req vfsplugin.DownloaderTrackersRequest) error {
@@ -1130,10 +1181,14 @@ func (t *trInstance) ManageTrackers(ctx context.Context, req vfsplugin.Downloade
 		if len(clean) == 0 {
 			return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "至少需要提供一个 Tracker URL")
 		}
-		return t.callRPC(ctx, "torrent-set", map[string]any{
+		if err := t.callRPC(ctx, "torrent-set", map[string]any{
 			"ids":        []string{hash},
 			"trackerAdd": clean,
-		}, nil)
+		}, nil); err != nil {
+			return err
+		}
+		t.invalidateListCache()
+		return nil
 	case "remove", "edit":
 		var out struct {
 			Torrents []trTorrentJSON `json:"torrents"`
@@ -1164,10 +1219,14 @@ func (t *trInstance) ManageTrackers(ctx context.Context, req vfsplugin.Downloade
 			if len(removeIDs) == 0 {
 				return vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "未找到匹配的 Tracker")
 			}
-			return t.callRPC(ctx, "torrent-set", map[string]any{
+			if err := t.callRPC(ctx, "torrent-set", map[string]any{
 				"ids":           []string{hash},
 				"trackerRemove": removeIDs,
-			}, nil)
+			}, nil); err != nil {
+				return err
+			}
+			t.invalidateListCache()
+			return nil
 		}
 		oldU := strings.TrimSpace(req.OldURL)
 		newU := strings.TrimSpace(req.NewURL)
@@ -1183,10 +1242,14 @@ func (t *trInstance) ManageTrackers(ctx context.Context, req vfsplugin.Downloade
 		if len(replacePairs) == 0 {
 			return vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "未找到待修改的 Tracker")
 		}
-		return t.callRPC(ctx, "torrent-set", map[string]any{
+		if err := t.callRPC(ctx, "torrent-set", map[string]any{
 			"ids":            []string{hash},
 			"trackerReplace": replacePairs,
-		}, nil)
+		}, nil); err != nil {
+			return err
+		}
+		t.invalidateListCache()
+		return nil
 	default:
 		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "不支持的 Tracker 操作: %s", req.Action)
 	}
@@ -1298,7 +1361,11 @@ func (t *trInstance) RecheckTask(ctx context.Context, req vfsplugin.DownloaderHa
 	if hash == "" {
 		return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "info_hash 不能为空")
 	}
-	return t.callRPC(ctx, "torrent-verify", map[string]any{"ids": []string{hash}}, nil)
+	if err := t.callRPC(ctx, "torrent-verify", map[string]any{"ids": []string{hash}}, nil); err != nil {
+		return err
+	}
+	t.invalidateListCache()
+	return nil
 }
 
 func (t *trInstance) SetLocation(ctx context.Context, req vfsplugin.DownloaderMoveRequest) error {

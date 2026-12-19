@@ -685,7 +685,7 @@ func (d *Driver) resolveEffectiveRoot(ctx context.Context) (string, error) {
 		case d.rootPath == "" || d.rootPath == "/":
 			id = defaultRoot
 		default:
-			entry, err := d.walkPathFrom(fctx, defaultRoot, "/", d.rootPath)
+			entry, err := d.walkPathFrom(fctx, defaultRoot, "/", d.rootPath, false)
 			if err != nil {
 				return "", err
 			}
@@ -824,10 +824,10 @@ func (d *Driver) StatByPath(ctx context.Context, cleanPath string) (*vfsplugin.E
 			Ref:   rootID,
 		}, nil
 	}
-	return d.walkPathFrom(ctx, rootID, "/", clean)
+	return d.walkPathFrom(ctx, rootID, "/", clean, true)
 }
 
-func (d *Driver) walkPathFrom(ctx context.Context, startID, startPath, targetClean string) (*vfsplugin.Entry, error) {
+func (d *Driver) walkPathFrom(ctx context.Context, startID, startPath, targetClean string, cacheEntries bool) (*vfsplugin.Entry, error) {
 	parts := strings.Split(strings.TrimPrefix(vfsplugin.CleanPath(targetClean), "/"), "/")
 	curID := startID
 	curPath := vfsplugin.CleanPath(startPath)
@@ -838,14 +838,19 @@ func (d *Driver) walkPathFrom(ctx context.Context, startID, startPath, targetCle
 			continue
 		}
 		nextPath := vfsplugin.CleanPath(path.Join(curPath, seg))
-		if idx < len(parts)-1 {
-			if cached, ok := d.cache.Get(nextPath); ok && cached.IsDir {
-				curID = cached.ID
-				curPath = nextPath
-				continue
+		if cacheEntries {
+			if idx < len(parts)-1 {
+				if cached, ok := d.cache.Get(nextPath); ok {
+					if !cached.IsDir {
+						return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "路径中间节点不是目录: %s", nextPath)
+					}
+					curID = cached.ID
+					curPath = nextPath
+					continue
+				}
+			} else if cached, ok := d.cache.Get(nextPath); ok {
+				return &cached, nil
 			}
-		} else if cached, ok := d.cache.Get(nextPath); ok {
-			return &cached, nil
 		}
 
 		folders, files, err := d.listDirRaw(ctx, curID)
@@ -871,7 +876,9 @@ func (d *Driver) walkPathFrom(ctx context.Context, startID, startPath, targetCle
 				matched = &cp
 			}
 		}
-		d.cache.PutBatch(batch)
+		if cacheEntries {
+			d.cache.PutBatch(batch)
+		}
 
 		if matched == nil {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "文件或目录不存在: %s", targetClean)
@@ -1056,7 +1063,11 @@ func (d *Driver) Copy(ctx context.Context, dstDirRef string, refs ...string) err
 	if err != nil {
 		return err
 	}
-	return d.runBatchTask(ctx, "COPY", dst.ID, refs)
+	if err := d.runBatchTask(ctx, "COPY", dst.ID, refs); err != nil {
+		return err
+	}
+	d.clearCaches()
+	return nil
 }
 
 func (d *Driver) Rename(ctx context.Context, ref, newName string) error {
@@ -1161,6 +1172,7 @@ func (d *Driver) ExportTreeEntries(ctx context.Context, dirRef, rootPath string,
 		return nil, err
 	}
 	basePath := strings.TrimSpace(rootPath)
+	canCachePaths := resolvedPath != "" && (basePath == "" || vfsplugin.CleanPath(basePath) == resolvedPath)
 	if basePath == "" {
 		basePath = resolvedPath
 	}
@@ -1188,14 +1200,26 @@ func (d *Driver) ExportTreeEntries(ctx context.Context, dirRef, rootPath string,
 		dirEntries := make([]vfsplugin.Entry, 0, len(folders)+len(files))
 		for _, fld := range folders {
 			e := folder189ToEntry(fld, cur.path)
-			dirEntries = append(dirEntries, e)
 			out = append(out, e)
+			if canCachePaths {
+				dirEntries = append(dirEntries, e)
+			} else {
+				idOnly := e
+				idOnly.Path = ""
+				dirEntries = append(dirEntries, idOnly)
+			}
 			queue = append(queue, qItem{id: e.ID, path: e.Path})
 		}
 		for _, f := range files {
 			e := file189ToEntry(f, cur.id, cur.path)
-			dirEntries = append(dirEntries, e)
 			out = append(out, e)
+			if canCachePaths {
+				dirEntries = append(dirEntries, e)
+			} else {
+				idOnly := e
+				idOnly.Path = ""
+				dirEntries = append(dirEntries, idOnly)
+			}
 		}
 		d.cache.PutBatch(dirEntries)
 	}

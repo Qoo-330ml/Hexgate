@@ -1,6 +1,7 @@
 package mediasegments
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -200,9 +201,13 @@ func MergeChaptersJSON(body []byte, segments []ResolvedSegment) ([]byte, bool) {
 	}
 	var chapters []map[string]any
 	if found {
-		rawChapters := body[valStart:valEnd]
+		rawChapters := bytes.TrimSpace(body[valStart:valEnd])
 		if len(rawChapters) > 0 && rawChapters[0] == '[' {
-			_ = json.Unmarshal(rawChapters, &chapters)
+			if err := json.Unmarshal(rawChapters, &chapters); err != nil {
+				return body, false
+			}
+		} else if !bytes.Equal(rawChapters, []byte("null")) {
+			return body, false
 		}
 	}
 	merged, changed := mergeChaptersSlice(chapters, segments)
@@ -382,6 +387,17 @@ func MergeChaptersIntoMap(payload map[string]any, segments []ResolvedSegment) bo
 }
 
 func mergeChaptersSlice(chapters []map[string]any, segments []ResolvedSegment) ([]map[string]any, bool) {
+	// 过滤掉上游可能包含的 null 章节元素，防止后续写 ChapterIndex 触发 nil map panic。
+	if len(chapters) > 0 {
+		clean := chapters[:0]
+		for _, ch := range chapters {
+			if ch != nil {
+				clean = append(clean, ch)
+			}
+		}
+		chapters = clean
+	}
+
 	hasMarker := func(markerType string) bool {
 		for _, ch := range chapters {
 			if mt, _ := ch["MarkerType"].(string); strings.EqualFold(mt, markerType) {

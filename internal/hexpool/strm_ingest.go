@@ -796,11 +796,14 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 		anyScanned = true
 		summary.Incremental = false
 
+		// 先扫描该驱动下全部过期目录并汇总 driverSeenSHA1s，再对未截断目录执行 prune，
+		// 避免同一网盘内文件跨目录移动（从过期目录 B 移到过期目录 A）时被旧快照误删或本地禁享/网关脱同步。
+		driverSeenSHA1s := make(map[string]struct{})
+		nonTruncatedDirs := make([]string, 0, len(staleDirs))
 		for _, dirPath := range staleDirs {
-			seenSHA1s := make(map[string]struct{})
 			var dirItems []database.HexPoolPublishedFile
 			dirSummary := &PublishSyncSummary{}
-			trunc, serr := m.scan115PathRecursive(ctx, grp.drv, resolvedName, dirPath, "strm", now, filter, dirSummary, seenSHA1s, nil, &dirItems)
+			trunc, serr := m.scan115PathRecursive(ctx, grp.drv, resolvedName, dirPath, "strm", now, filter, dirSummary, driverSeenSHA1s, nil, &dirItems)
 			summary.Scanned += dirSummary.Scanned
 			summary.Skipped += dirSummary.Skipped
 			if serr != nil {
@@ -814,21 +817,26 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 			}
 			if trunc {
 				summary.Truncated = true
+				m.markScopeSynced(resolvedName, dirPath, now)
 			} else {
-				// 复用本次已加载的 keptExisting 过滤本目录存量行，免去每个过期目录重复全表 SELECT。
-				scopedRows := make([]database.HexPoolPublishedFile, 0)
-				for _, row := range keptExisting {
-					if isPathInScope(row.FilePath, dirPath) {
-						scopedRows = append(scopedRows, row)
-					}
+				nonTruncatedDirs = append(nonTruncatedDirs, dirPath)
+			}
+		}
+
+		for _, dirPath := range nonTruncatedDirs {
+			// 复用本次已加载的 keptExisting 过滤本目录存量行，并用 driverSeenSHA1s 豁免跨目录移入同盘其他目录的文件。
+			scopedRows := make([]database.HexPoolPublishedFile, 0)
+			for _, row := range keptExisting {
+				if isPathInScope(row.FilePath, dirPath) {
+					scopedRows = append(scopedRows, row)
 				}
-				if len(scopedRows) > 0 {
-					gwCtx, gwCancel := m.deriveGatewayPhaseContext(ctx, syncStart)
-					err := m.prunePublishedRows(gwCtx, cfg, scopedRows, seenSHA1s, summary)
-					gwCancel()
-					if err != nil {
-						return summary, err
-					}
+			}
+			if len(scopedRows) > 0 {
+				gwCtx, gwCancel := m.deriveGatewayPhaseContext(ctx, syncStart)
+				err := m.prunePublishedRows(gwCtx, cfg, scopedRows, driverSeenSHA1s, summary)
+				gwCancel()
+				if err != nil {
+					return summary, err
 				}
 			}
 			m.markScopeSynced(resolvedName, dirPath, now)

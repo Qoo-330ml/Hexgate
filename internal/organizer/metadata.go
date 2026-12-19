@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
@@ -143,7 +144,9 @@ type personAlternativeNames struct {
 type fanartResponse map[string]json.RawMessage
 
 type fanartCacheEntry struct {
-	payload fanartResponse
+	payload   fanartResponse
+	notFound  bool
+	expiresAt time.Time
 }
 
 type fanartImage struct {
@@ -236,11 +239,12 @@ func scrapeMetadata(ctx context.Context, tmdb *TMDBClient, cfg gcfg.LocalMetadat
 
 func (c *TMDBClient) metadataDetails(ctx context.Context, mediaType string, id int) (*metadataDetails, error) {
 	cacheKey := fmt.Sprintf("%s:%d", mediaType, id)
+	now := c.nowTime()
 	c.cacheMu.RLock()
-	cached := c.metadataCache[cacheKey]
+	cached, ok := c.metadataCache[cacheKey]
 	c.cacheMu.RUnlock()
-	if cached != nil {
-		return cached, nil
+	if ok && cached.details != nil && now.Before(cached.expiresAt) {
+		return cached.details, nil
 	}
 	q := url.Values{}
 	q.Set("api_key", c.apiKey)
@@ -251,22 +255,37 @@ func (c *TMDBClient) metadataDetails(ctx context.Context, mediaType string, id i
 	if err := c.doRequest(ctx, fmt.Sprintf("/3/%s/%d?%s", mediaType, id, q.Encode()), &details); err != nil {
 		return nil, fmt.Errorf("获取 TMDB 元数据失败: %w", err)
 	}
+	nowAfter := c.nowTime()
 	c.cacheMu.Lock()
 	if c.metadataCache == nil {
-		c.metadataCache = make(map[string]*metadataDetails)
+		c.metadataCache = make(map[string]tmdbMetadataCacheEntry)
 	}
-	c.metadataCache[cacheKey] = &details
+	if len(c.metadataCache) >= tmdbMaxCacheEntries {
+		for k, v := range c.metadataCache {
+			if !nowAfter.Before(v.expiresAt) {
+				delete(c.metadataCache, k)
+			}
+		}
+		if len(c.metadataCache) >= tmdbMaxCacheEntries {
+			clear(c.metadataCache)
+		}
+	}
+	c.metadataCache[cacheKey] = tmdbMetadataCacheEntry{
+		details:   &details,
+		expiresAt: nowAfter.Add(tmdbMetadataCacheTTL),
+	}
 	c.cacheMu.Unlock()
 	return &details, nil
 }
 
 func (c *TMDBClient) episodeMetadata(ctx context.Context, id, season, episode int) (*episodeMetadata, error) {
 	cacheKey := fmt.Sprintf("%d:%d:%d", id, season, episode)
+	now := c.nowTime()
 	c.cacheMu.RLock()
-	cached := c.episodeCache[cacheKey]
+	cached, ok := c.episodeCache[cacheKey]
 	c.cacheMu.RUnlock()
-	if cached != nil {
-		return cached, nil
+	if ok && cached.details != nil && now.Before(cached.expiresAt) {
+		return cached.details, nil
 	}
 	q := url.Values{}
 	q.Set("api_key", c.apiKey)
@@ -276,29 +295,55 @@ func (c *TMDBClient) episodeMetadata(ctx context.Context, id, season, episode in
 	if err := c.doRequest(ctx, fmt.Sprintf("/3/tv/%d/season/%d/episode/%d?%s", id, season, episode, q.Encode()), &details); err != nil {
 		return nil, fmt.Errorf("获取 TMDB 分集元数据失败: %w", err)
 	}
+	nowAfter := c.nowTime()
 	c.cacheMu.Lock()
 	if c.episodeCache == nil {
-		c.episodeCache = make(map[string]*episodeMetadata)
+		c.episodeCache = make(map[string]tmdbEpisodeCacheEntry)
 	}
-	c.episodeCache[cacheKey] = &details
+	if len(c.episodeCache) >= tmdbMaxCacheEntries {
+		for k, v := range c.episodeCache {
+			if !nowAfter.Before(v.expiresAt) {
+				delete(c.episodeCache, k)
+			}
+		}
+		if len(c.episodeCache) >= tmdbMaxCacheEntries {
+			clear(c.episodeCache)
+		}
+	}
+	c.episodeCache[cacheKey] = tmdbEpisodeCacheEntry{
+		details:   &details,
+		expiresAt: nowAfter.Add(tmdbEpisodeCacheTTL),
+	}
 	c.cacheMu.Unlock()
 	return &details, nil
 }
 
 func (c *TMDBClient) isShowNFOWritten(path string) bool {
+	now := c.nowTime()
 	c.cacheMu.RLock()
-	defer c.cacheMu.RUnlock()
-	_, ok := c.writtenShowNFO[path]
-	return ok
+	expiresAt, ok := c.writtenShowNFO[path]
+	c.cacheMu.RUnlock()
+	return ok && now.Before(expiresAt)
 }
 
 func (c *TMDBClient) markShowNFOWritten(path string) {
+	now := c.nowTime()
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
 	if c.writtenShowNFO == nil {
-		c.writtenShowNFO = make(map[string]struct{})
+		c.writtenShowNFO = make(map[string]time.Time)
 	}
-	c.writtenShowNFO[path] = struct{}{}
+	if len(c.writtenShowNFO) >= tmdbMaxCacheEntries {
+		for k, exp := range c.writtenShowNFO {
+			if !now.Before(exp) {
+				delete(c.writtenShowNFO, k)
+			}
+		}
+		if len(c.writtenShowNFO) >= tmdbMaxCacheEntries {
+			clear(c.writtenShowNFO)
+		}
+	}
+	c.writtenShowNFO[path] = now.Add(tmdbWrittenShowNFOTTL)
 }
 
 func writeMetadataNFO(ctx context.Context, tmdb *TMDBClient, details *metadataDetails, match *TMDBMatch, videoPath string, parsed ParsedName) error {
@@ -384,14 +429,15 @@ func localizedActors(ctx context.Context, tmdb *TMDBClient, cast []metadataCast)
 	// Collect unique uncached person IDs that need localization.
 	missingIDs := make([]int, 0, len(cast))
 	seenMissing := make(map[int]struct{})
+	now := tmdb.nowTime()
 	for _, person := range cast {
 		if containsCJK(person.Name) || person.ID <= 0 {
 			continue
 		}
 		tmdb.cacheMu.RLock()
-		_, cached := tmdb.personNameCache[person.ID]
+		entry, cached := tmdb.personNameCache[person.ID]
 		tmdb.cacheMu.RUnlock()
-		if cached {
+		if cached && now.Before(entry.expiresAt) {
 			continue
 		}
 		if _, dup := seenMissing[person.ID]; !dup {
@@ -447,11 +493,12 @@ func localizedActors(ctx context.Context, tmdb *TMDBClient, cast []metadataCast)
 }
 
 func (c *TMDBClient) localizedPersonName(ctx context.Context, id int) string {
+	now := c.nowTime()
 	c.cacheMu.RLock()
 	cached, ok := c.personNameCache[id]
 	c.cacheMu.RUnlock()
-	if ok {
-		return cached
+	if ok && now.Before(cached.expiresAt) {
+		return cached.name
 	}
 	q := url.Values{}
 	q.Set("api_key", c.apiKey)
@@ -479,11 +526,25 @@ func (c *TMDBClient) localizedPersonName(ctx context.Context, id int) string {
 			}
 		}
 	}
+	nowAfter := c.nowTime()
 	c.cacheMu.Lock()
 	if c.personNameCache == nil {
-		c.personNameCache = make(map[int]string)
+		c.personNameCache = make(map[int]tmdbPersonNameCacheEntry)
 	}
-	c.personNameCache[id] = name
+	if len(c.personNameCache) >= tmdbMaxCacheEntries {
+		for k, v := range c.personNameCache {
+			if !nowAfter.Before(v.expiresAt) {
+				delete(c.personNameCache, k)
+			}
+		}
+		if len(c.personNameCache) >= tmdbMaxCacheEntries {
+			clear(c.personNameCache)
+		}
+	}
+	c.personNameCache[id] = tmdbPersonNameCacheEntry{
+		name:      name,
+		expiresAt: nowAfter.Add(tmdbPersonNameCacheTTL),
+	}
 	c.cacheMu.Unlock()
 	return name
 }
@@ -545,10 +606,15 @@ func downloadFanartImages(ctx context.Context, tmdb *TMDBClient, cfg gcfg.LocalM
 
 func (c *TMDBClient) fetchFanartPayload(ctx context.Context, kind string, id int, apiKey string) (fanartResponse, error) {
 	cacheKey := fmt.Sprintf("%s:%d", kind, id)
+	now := c.nowTime()
 	c.cacheMu.RLock()
-	if entry, ok := c.fanartCache[cacheKey]; ok && entry != nil {
+	if entry, ok := c.fanartCache[cacheKey]; ok && entry != nil && now.Before(entry.expiresAt) {
 		payload := entry.payload
+		notFound := entry.notFound
 		c.cacheMu.RUnlock()
+		if notFound {
+			return nil, fmt.Errorf("Fanart.tv HTTP %d", http.StatusNotFound)
+		}
 		return payload, nil
 	}
 	c.cacheMu.RUnlock()
@@ -563,6 +629,29 @@ func (c *TMDBClient) fetchFanartPayload(ctx context.Context, kind string, id int
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		nowAfter := c.nowTime()
+		c.cacheMu.Lock()
+		if c.fanartCache == nil {
+			c.fanartCache = make(map[string]*fanartCacheEntry)
+		}
+		if len(c.fanartCache) >= tmdbMaxCacheEntries {
+			for k, v := range c.fanartCache {
+				if v == nil || !nowAfter.Before(v.expiresAt) {
+					delete(c.fanartCache, k)
+				}
+			}
+			if len(c.fanartCache) >= tmdbMaxCacheEntries {
+				clear(c.fanartCache)
+			}
+		}
+		c.fanartCache[cacheKey] = &fanartCacheEntry{
+			notFound:  true,
+			expiresAt: nowAfter.Add(tmdbFanartNotFoundTTL),
+		}
+		c.cacheMu.Unlock()
+		return nil, fmt.Errorf("Fanart.tv HTTP %d", resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("Fanart.tv HTTP %d", resp.StatusCode)
 	}
@@ -570,11 +659,25 @@ func (c *TMDBClient) fetchFanartPayload(ctx context.Context, kind string, id int
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return nil, err
 	}
+	nowAfter := c.nowTime()
 	c.cacheMu.Lock()
 	if c.fanartCache == nil {
 		c.fanartCache = make(map[string]*fanartCacheEntry)
 	}
-	c.fanartCache[cacheKey] = &fanartCacheEntry{payload: payload}
+	if len(c.fanartCache) >= tmdbMaxCacheEntries {
+		for k, v := range c.fanartCache {
+			if v == nil || !nowAfter.Before(v.expiresAt) {
+				delete(c.fanartCache, k)
+			}
+		}
+		if len(c.fanartCache) >= tmdbMaxCacheEntries {
+			clear(c.fanartCache)
+		}
+	}
+	c.fanartCache[cacheKey] = &fanartCacheEntry{
+		payload:   payload,
+		expiresAt: nowAfter.Add(tmdbFanartCacheTTL),
+	}
 	c.cacheMu.Unlock()
 	return payload, nil
 }
@@ -635,10 +738,28 @@ func writeXMLFile(path string, value any) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	return os.WriteFile(path, append([]byte(xml.Header), data...), 0644)
+	tmp, err := os.CreateTemp(dir, ".nfo-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.Write(append([]byte(xml.Header), data...)); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0644); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }
 
 func metadataGenreNames(details *metadataDetails) []string {

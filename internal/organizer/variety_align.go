@@ -59,9 +59,10 @@ func (c *TMDBClient) GetSeasonEpisodes(ctx context.Context, tmdbID, seasonNumber
 		return nil, fmt.Errorf("invalid tmdb season request")
 	}
 	cacheKey := fmt.Sprintf("%d:%d:%s", tmdbID, seasonNumber, c.language)
+	now := c.nowTime()
 	c.cacheMu.RLock()
-	if cached, ok := c.seasonEpisodesCache[cacheKey]; ok {
-		out := append([]TMDBEpisodeSummary(nil), cached...)
+	if cached, ok := c.seasonEpisodesCache[cacheKey]; ok && now.Before(cached.expiresAt) {
+		out := append([]TMDBEpisodeSummary(nil), cached.episodes...)
 		c.cacheMu.RUnlock()
 		return out, nil
 	}
@@ -92,11 +93,25 @@ func (c *TMDBClient) GetSeasonEpisodes(ctx context.Context, tmdbID, seasonNumber
 			AirDate: strings.TrimSpace(e.AirDate),
 		})
 	}
+	nowAfter := c.nowTime()
 	c.cacheMu.Lock()
 	if c.seasonEpisodesCache == nil {
-		c.seasonEpisodesCache = make(map[string][]TMDBEpisodeSummary)
+		c.seasonEpisodesCache = make(map[string]tmdbSeasonEpisodesCacheEntry)
 	}
-	c.seasonEpisodesCache[cacheKey] = append([]TMDBEpisodeSummary(nil), out...)
+	if len(c.seasonEpisodesCache) >= tmdbMaxCacheEntries {
+		for k, v := range c.seasonEpisodesCache {
+			if !nowAfter.Before(v.expiresAt) {
+				delete(c.seasonEpisodesCache, k)
+			}
+		}
+		if len(c.seasonEpisodesCache) >= tmdbMaxCacheEntries {
+			clear(c.seasonEpisodesCache)
+		}
+	}
+	c.seasonEpisodesCache[cacheKey] = tmdbSeasonEpisodesCacheEntry{
+		episodes:  append([]TMDBEpisodeSummary(nil), out...),
+		expiresAt: nowAfter.Add(tmdbSeasonEpisodesCacheTTL),
+	}
 	c.cacheMu.Unlock()
 	return out, nil
 }

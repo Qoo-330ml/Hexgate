@@ -205,63 +205,66 @@ func (i *panSouInstance) FetchFeed(ctx context.Context, req vfsplugin.SourceFeed
 		items []vfsplugin.SourceItem
 		err   error
 	}
-	results := make([]kwResult, len(keywords))
-	if len(keywords) == 1 {
-		res, err := i.SearchSources(ctx, vfsplugin.SourceSearchRequest{Query: keywords[0], Limit: perKw})
-		if err != nil {
-			results[0].err = err
-		} else if res != nil {
-			results[0].items = res.Items
-		}
-	} else {
-		workers := len(keywords)
-		if workers > 4 {
-			workers = 4
-		}
-		sem := make(chan struct{}, workers)
-		var wg sync.WaitGroup
-		for idx, kw := range keywords {
-			wg.Add(1)
-			go func(pos int, keyword string) {
-				defer wg.Done()
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-ctx.Done():
-					results[pos].err = ctx.Err()
-					return
-				}
-				res, err := i.SearchSources(ctx, vfsplugin.SourceSearchRequest{Query: keyword, Limit: perKw})
-				if err != nil {
-					results[pos].err = err
-				} else if res != nil {
-					results[pos].items = res.Items
-				}
-			}(idx, kw)
-		}
-		wg.Wait()
-	}
-
 	seen := make(map[string]struct{}, limit)
 	out := make([]vfsplugin.SourceItem, 0, limit)
 	var warnings []string
-	for idx, kw := range keywords {
-		r := results[idx]
-		if r.err != nil {
-			warnings = append(warnings, fmt.Sprintf("关键词 %q 拉取失败: %v", kw, r.err))
-			continue
+
+	// Process keywords in small bounded waves (max 2 concurrent) so we keep latency low while
+	// preserving early exit once len(out) >= limit instead of firing all keywords unconditionally.
+	const waveSize = 2
+	for start := 0; start < len(keywords); start += waveSize {
+		end := start + waveSize
+		if end > len(keywords) {
+			end = len(keywords)
 		}
-		for _, item := range r.items {
-			if req.SinceUnix > 0 && item.PublishedAt > 0 && item.PublishedAt < req.SinceUnix {
+		wave := keywords[start:end]
+		results := make([]kwResult, len(wave))
+		if len(wave) == 1 {
+			res, err := i.SearchSources(ctx, vfsplugin.SourceSearchRequest{Query: wave[0], Limit: perKw})
+			if err != nil {
+				results[0].err = err
+			} else if res != nil {
+				results[0].items = res.Items
+			}
+		} else {
+			var wg sync.WaitGroup
+			for pos, kw := range wave {
+				wg.Add(1)
+				go func(idx int, keyword string) {
+					defer wg.Done()
+					if ctx.Err() != nil {
+						results[idx].err = ctx.Err()
+						return
+					}
+					res, err := i.SearchSources(ctx, vfsplugin.SourceSearchRequest{Query: keyword, Limit: perKw})
+					if err != nil {
+						results[idx].err = err
+					} else if res != nil {
+						results[idx].items = res.Items
+					}
+				}(pos, kw)
+			}
+			wg.Wait()
+		}
+
+		for pos, kw := range wave {
+			r := results[pos]
+			if r.err != nil {
+				warnings = append(warnings, fmt.Sprintf("关键词 %q 拉取失败: %v", kw, r.err))
 				continue
 			}
-			if _, ok := seen[item.ExternalID]; ok {
-				continue
-			}
-			seen[item.ExternalID] = struct{}{}
-			out = append(out, item)
-			if len(out) >= limit {
-				return &vfsplugin.SourceItemsResponse{Items: out, Warnings: warnings}, nil
+			for _, item := range r.items {
+				if req.SinceUnix > 0 && item.PublishedAt > 0 && item.PublishedAt < req.SinceUnix {
+					continue
+				}
+				if _, ok := seen[item.ExternalID]; ok {
+					continue
+				}
+				seen[item.ExternalID] = struct{}{}
+				out = append(out, item)
+				if len(out) >= limit {
+					return &vfsplugin.SourceItemsResponse{Items: out, Warnings: warnings}, nil
+				}
 			}
 		}
 	}
@@ -450,35 +453,84 @@ func (f *panSouFlexInt64) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type panSouFlexString string
+
+func (f *panSouFlexString) UnmarshalJSON(data []byte) error {
+	b := bytes.TrimSpace(data)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		*f = ""
+		return nil
+	}
+	if b[0] == '"' {
+		var s string
+		if err := json.Unmarshal(b, &s); err == nil {
+			*f = panSouFlexString(s)
+			return nil
+		}
+	}
+	// Accept JSON numbers / booleans transparently (e.g. Unix timestamps, numeric passwords).
+	if b[0] != '{' && b[0] != '[' {
+		*f = panSouFlexString(string(b))
+		return nil
+	}
+	*f = ""
+	return nil
+}
+
 type panSouRawItem struct {
-	URL         string          `json:"url"`
-	Link        string          `json:"link"`
-	DownloadURL string          `json:"download_url"`
-	Password    string          `json:"password"`
-	Pwd         string          `json:"pwd"`
-	Code        string          `json:"code"`
-	ReceiveCode string          `json:"receive_code"`
-	Note        string          `json:"note"`
-	Title       string          `json:"title"`
-	Name        string          `json:"name"`
-	Source      string          `json:"source"`
-	Channel     string          `json:"channel"`
-	Site        string          `json:"site"`
-	Datetime    string          `json:"datetime"`
-	Time        string          `json:"time"`
-	CreatedAt   string          `json:"created_at"`
-	PublishedAt string          `json:"published_at"`
-	Type        string          `json:"type"`
-	CloudType   string          `json:"cloud_type"`
-	Provider    string          `json:"provider"`
-	Size        panSouFlexInt64 `json:"size"`
-	SizeBytes   panSouFlexInt64 `json:"size_bytes"`
-	Links       []panSouRawItem `json:"links"`
+	URL         panSouFlexString `json:"url"`
+	Link        panSouFlexString `json:"link"`
+	DownloadURL panSouFlexString `json:"download_url"`
+	Password    panSouFlexString `json:"password"`
+	Pwd         panSouFlexString `json:"pwd"`
+	Code        panSouFlexString `json:"code"`
+	ReceiveCode panSouFlexString `json:"receive_code"`
+	Note        panSouFlexString `json:"note"`
+	Title       panSouFlexString `json:"title"`
+	Name        panSouFlexString `json:"name"`
+	Source      panSouFlexString `json:"source"`
+	Channel     panSouFlexString `json:"channel"`
+	Site        panSouFlexString `json:"site"`
+	Datetime    panSouFlexString `json:"datetime"`
+	Time        panSouFlexString `json:"time"`
+	CreatedAt   panSouFlexString `json:"created_at"`
+	PublishedAt panSouFlexString `json:"published_at"`
+	Type        panSouFlexString `json:"type"`
+	CloudType   panSouFlexString `json:"cloud_type"`
+	Provider    panSouFlexString `json:"provider"`
+	Size        panSouFlexInt64  `json:"size"`
+	SizeBytes   panSouFlexInt64  `json:"size_bytes"`
+	Links       []panSouRawItem  `json:"links"`
 }
 
 type panSouData struct {
 	MergedByType map[string][]panSouRawItem `json:"merged_by_type"`
 	Results      []panSouRawItem            `json:"results"`
+}
+
+func (d *panSouData) UnmarshalJSON(data []byte) error {
+	b := bytes.TrimSpace(data)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		return nil
+	}
+	// Tolerate PanSou deployments returning "data": [] or non-object placeholders on empty results.
+	if b[0] == '[' {
+		var items []panSouRawItem
+		if err := json.Unmarshal(b, &items); err == nil {
+			d.Results = items
+		}
+		return nil
+	}
+	if b[0] != '{' {
+		return nil
+	}
+	type alias panSouData
+	var aux alias
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	*d = panSouData(aux)
+	return nil
 }
 
 type panSouEnvelope struct {
@@ -497,18 +549,18 @@ func firstNonEmptyStr(vals ...string) string {
 }
 
 func (r *panSouRawItem) toRecord(fallbackProvider string) panSouRecord {
-	prov := firstNonEmptyStr(r.Type, r.CloudType, r.Provider, fallbackProvider)
+	prov := firstNonEmptyStr(string(r.Type), string(r.CloudType), string(r.Provider), fallbackProvider)
 	size := int64(r.Size)
 	if size <= 0 {
 		size = int64(r.SizeBytes)
 	}
 	return panSouRecord{
-		URL:       firstNonEmptyStr(r.URL, r.Link, r.DownloadURL),
-		Password:  firstNonEmptyStr(r.Password, r.Pwd, r.Code, r.ReceiveCode),
-		Note:      firstNonEmptyStr(r.Note, r.Title, r.Name),
-		Title:     firstNonEmptyStr(r.Title, r.Name, r.Note),
-		Source:    firstNonEmptyStr(r.Source, r.Channel, r.Site),
-		Datetime:  firstNonEmptyStr(r.Datetime, r.Time, r.CreatedAt, r.PublishedAt),
+		URL:       firstNonEmptyStr(string(r.URL), string(r.Link), string(r.DownloadURL)),
+		Password:  firstNonEmptyStr(string(r.Password), string(r.Pwd), string(r.Code), string(r.ReceiveCode)),
+		Note:      firstNonEmptyStr(string(r.Note), string(r.Title), string(r.Name)),
+		Title:     firstNonEmptyStr(string(r.Title), string(r.Name), string(r.Note)),
+		Source:    firstNonEmptyStr(string(r.Source), string(r.Channel), string(r.Site)),
+		Datetime:  firstNonEmptyStr(string(r.Datetime), string(r.Time), string(r.CreatedAt), string(r.PublishedAt)),
 		Provider:  prov,
 		SizeBytes: size,
 	}
@@ -518,12 +570,12 @@ func appendTypedResults(dst []panSouRecord, arr []panSouRawItem) []panSouRecord 
 	for idx := range arr {
 		obj := &arr[idx]
 		if len(obj.Links) > 0 {
-			baseTitle := firstNonEmptyStr(obj.Title, obj.Note, obj.Name)
-			baseTime := firstNonEmptyStr(obj.Datetime, obj.Time, obj.PublishedAt)
-			baseSrc := firstNonEmptyStr(obj.Channel, obj.Source)
+			baseTitle := firstNonEmptyStr(string(obj.Title), string(obj.Note), string(obj.Name))
+			baseTime := firstNonEmptyStr(string(obj.Datetime), string(obj.Time), string(obj.PublishedAt))
+			baseSrc := firstNonEmptyStr(string(obj.Channel), string(obj.Source))
 			for lIdx := range obj.Links {
 				lObj := &obj.Links[lIdx]
-				rec := lObj.toRecord(firstNonEmptyStr(lObj.Type, lObj.CloudType))
+				rec := lObj.toRecord(firstNonEmptyStr(string(lObj.Type), string(lObj.CloudType)))
 				if rec.Title == "" {
 					rec.Title = baseTitle
 				}
@@ -542,7 +594,7 @@ func appendTypedResults(dst []panSouRecord, arr []panSouRawItem) []panSouRecord 
 			}
 			continue
 		}
-		rec := obj.toRecord(firstNonEmptyStr(obj.Type, obj.CloudType, obj.Provider))
+		rec := obj.toRecord(firstNonEmptyStr(string(obj.Type), string(obj.CloudType), string(obj.Provider)))
 		if rec.URL != "" {
 			dst = append(dst, rec)
 		}

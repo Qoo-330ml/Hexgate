@@ -151,6 +151,13 @@ func (m *downloadCompleteOrganizerMonitor) prune(dlPrefix string, liveKeys map[s
 		}
 	}
 	for k, entry := range m.hintsByKey {
+		// Never discard TMDB hints for torrents that are still actively downloading (>48h slow torrents).
+		if _, alive := liveKeys[k]; alive {
+			continue
+		}
+		if st, tracked := m.states[k]; tracked && !st.lastSeen.IsZero() && !st.lastSeen.Before(cutoff) {
+			continue
+		}
 		if !entry.recordedAt.IsZero() && entry.recordedAt.Before(cutoff) {
 			delete(m.hintsByKey, k)
 		}

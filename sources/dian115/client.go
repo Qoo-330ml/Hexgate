@@ -968,35 +968,53 @@ func (c *dian115Client) GetResourceDetail(ctx context.Context, mediaType string,
 		c.detailInflight[key] = call
 		c.detailMu.Unlock()
 
-		resp, err := c.fetchResourceDetailUncached(ctx, key)
-
-		c.detailMu.Lock()
-		call.resp = resp
-		call.err = err
-		close(call.done)
-		delete(c.detailInflight, key)
-		if err == nil && resp != nil {
-			if c.detailCache == nil {
-				c.detailCache = make(map[string]cachedResourceDetail)
-			}
-			nowAfter := c.now()
-			if len(c.detailCache) >= maxDetailCacheEntries {
-				for k, v := range c.detailCache {
-					if !nowAfter.Before(v.expiresAt) {
-						delete(c.detailCache, k)
+		fetchCtx, fetchCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		go func() {
+			defer fetchCancel()
+			var (
+				resp *portalResourceDetailResponse
+				err  error
+			)
+			defer func() {
+				if r := recover(); r != nil {
+					err = vfsplugin.NewError(vfsplugin.ErrCodeInternal, "resource-detail panic: %v", r)
+				}
+				c.detailMu.Lock()
+				call.resp = resp
+				call.err = err
+				delete(c.detailInflight, key)
+				if err == nil && resp != nil {
+					if c.detailCache == nil {
+						c.detailCache = make(map[string]cachedResourceDetail)
+					}
+					nowAfter := c.now()
+					if len(c.detailCache) >= maxDetailCacheEntries {
+						for k, v := range c.detailCache {
+							if !nowAfter.Before(v.expiresAt) {
+								delete(c.detailCache, k)
+							}
+						}
+						if len(c.detailCache) >= maxDetailCacheEntries {
+							clear(c.detailCache)
+						}
+					}
+					c.detailCache[key] = cachedResourceDetail{
+						resp:      resp,
+						expiresAt: nowAfter.Add(c.detailCacheTTL),
 					}
 				}
-				if len(c.detailCache) >= maxDetailCacheEntries {
-					clear(c.detailCache)
-				}
-			}
-			c.detailCache[key] = cachedResourceDetail{
-				resp:      resp,
-				expiresAt: nowAfter.Add(c.detailCacheTTL),
-			}
+				close(call.done)
+				c.detailMu.Unlock()
+			}()
+			resp, err = c.fetchResourceDetailUncached(fetchCtx, key)
+		}()
+
+		select {
+		case <-call.done:
+			return call.resp, call.err
+		case <-ctx.Done():
+			return nil, vfsplugin.NewError(vfsplugin.ErrCodeCanceled, "请求已取消")
 		}
-		c.detailMu.Unlock()
-		return resp, err
 	}
 
 	return c.fetchResourceDetailUncached(ctx, key)

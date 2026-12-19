@@ -350,26 +350,35 @@ func (s *SubscriptionStore) ClaimWantedItems(db *gorm.DB, ids []uint, allowedSta
 		return nil, nil
 	}
 	var claimed []uint
-	err := db.Transaction(func(tx *gorm.DB) error {
-		var eligible []uint
-		if err := tx.Model(&SubscriptionWantedItem{}).
-			Where("id IN ? AND in_scope = ? AND status IN ?", ids, true, allowedStatuses).
-			Pluck("id", &eligible).Error; err != nil {
-			return err
-		}
-		if len(eligible) == 0 {
-			return nil
-		}
+	const chunkSize = 200
+	err := RetryTransactionOnBusy(contextFromDB(db), db, func(tx *gorm.DB) error {
+		claimed = claimed[:0]
 		now := time.Now().UTC()
-		if err := tx.Model(&SubscriptionWantedItem{}).
-			Where("id IN ? AND in_scope = ? AND status IN ?", eligible, true, allowedStatuses).
-			Updates(map[string]any{
-				"status":     nextStatus,
-				"updated_at": now,
-			}).Error; err != nil {
-			return err
+		for start := 0; start < len(ids); start += chunkSize {
+			end := start + chunkSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+			chunk := ids[start:end]
+			var eligible []uint
+			if err := tx.Model(&SubscriptionWantedItem{}).
+				Where("id IN ? AND in_scope = ? AND status IN ?", chunk, true, allowedStatuses).
+				Pluck("id", &eligible).Error; err != nil {
+				return err
+			}
+			if len(eligible) == 0 {
+				continue
+			}
+			if err := tx.Model(&SubscriptionWantedItem{}).
+				Where("id IN ? AND in_scope = ? AND status IN ?", eligible, true, allowedStatuses).
+				Updates(map[string]any{
+					"status":     nextStatus,
+					"updated_at": now,
+				}).Error; err != nil {
+				return err
+			}
+			claimed = append(claimed, eligible...)
 		}
-		claimed = eligible
 		return nil
 	})
 	return claimed, err
@@ -506,36 +515,40 @@ func (s *SubscriptionStore) UpsertCandidatesBatch(db *gorm.DB, items []*Resource
 		return nil, nil
 	}
 
-	// 事务外分片预加载已有记录，减少 SQLite 写锁持有时间。
-	existingMap := make(map[string]ResourceCandidate, len(order))
+	// 事务内分片预加载并合并，避免并发 TOCTOU 唯一键冲突及 SQLITE_BUSY 重试时残留脏 ID。
+	var finalByFP map[string]*ResourceCandidate
 	const chunkSize = 200
-	for start := 0; start < len(order); start += chunkSize {
-		end := start + chunkSize
-		if end > len(order) {
-			end = len(order)
-		}
-		var rows []ResourceCandidate
-		if err := db.Where("fingerprint IN ?", order[start:end]).Find(&rows).Error; err != nil {
-			return nil, err
-		}
-		for _, r := range rows {
-			existingMap[r.Fingerprint] = r
-		}
-	}
-
-	toInsert := make([]*ResourceCandidate, 0, len(order))
-	toUpdate := make([]*ResourceCandidate, 0, len(existingMap))
-	for _, fp := range order {
-		c := byFP[fp]
-		if ex, ok := existingMap[fp]; ok {
-			mergeCandidateWithExisting(c, &ex, now)
-			toUpdate = append(toUpdate, c)
-		} else {
-			toInsert = append(toInsert, c)
-		}
-	}
-
 	err := RetryTransactionOnBusy(contextFromDB(db), db, func(tx *gorm.DB) error {
+		existingMap := make(map[string]ResourceCandidate, len(order))
+		for start := 0; start < len(order); start += chunkSize {
+			end := start + chunkSize
+			if end > len(order) {
+				end = len(order)
+			}
+			var rows []ResourceCandidate
+			if err := tx.Where("fingerprint IN ?", order[start:end]).Find(&rows).Error; err != nil {
+				return err
+			}
+			for _, r := range rows {
+				existingMap[r.Fingerprint] = r
+			}
+		}
+
+		attemptByFP := make(map[string]*ResourceCandidate, len(order))
+		toInsert := make([]*ResourceCandidate, 0, len(order))
+		toUpdate := make([]*ResourceCandidate, 0, len(existingMap))
+		for _, fp := range order {
+			cp := *byFP[fp]
+			cp.ID = 0
+			if ex, ok := existingMap[fp]; ok {
+				mergeCandidateWithExisting(&cp, &ex, now)
+				toUpdate = append(toUpdate, &cp)
+			} else {
+				toInsert = append(toInsert, &cp)
+			}
+			attemptByFP[fp] = &cp
+		}
+
 		if len(toInsert) > 0 {
 			if err := tx.CreateInBatches(toInsert, 100).Error; err != nil {
 				return err
@@ -546,6 +559,7 @@ func (s *SubscriptionStore) UpsertCandidatesBatch(db *gorm.DB, items []*Resource
 				return err
 			}
 		}
+		finalByFP = attemptByFP
 		return nil
 	})
 	if err != nil {
@@ -554,7 +568,7 @@ func (s *SubscriptionStore) UpsertCandidatesBatch(db *gorm.DB, items []*Resource
 
 	out := make([]*ResourceCandidate, 0, len(order))
 	for _, fp := range order {
-		out = append(out, byFP[fp])
+		out = append(out, finalByFP[fp])
 	}
 	return out, nil
 }

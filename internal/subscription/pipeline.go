@@ -3990,9 +3990,10 @@ func (s *Service) fetchSourceWithDedup(
 		season = pending[0].SeasonNumber
 	}
 
-	// TMDB-indexed sources (like dian115) ignore title aliases; query once per distinct pending season
+	// TMDB-indexed sources (like dian115 / hdhive) ignore title aliases; query once per distinct pending season
 	// so we never hammer the site with duplicate alias requests.
-	if strings.EqualFold(strings.TrimSpace(src.PluginType), "dian115") {
+	switch strings.ToLower(strings.TrimSpace(src.PluginType)) {
+	case "dian115", "hdhive":
 		if media.TMDBID <= 0 {
 			return out
 		}

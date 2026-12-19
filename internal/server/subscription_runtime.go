@@ -1125,9 +1125,10 @@ type cloudOffline115Snapshot struct {
 }
 
 type cloudOfflinePageCall struct {
-	done  chan struct{}
-	tasks []cloudOffline115Task
-	err   error
+	done        chan struct{}
+	tasks       []cloudOffline115Task
+	err         error
+	invalidated bool
 }
 
 type cloudOffline115Bucket struct {
@@ -1241,38 +1242,56 @@ func (c *cloudOffline115ListCache) getPage(
 		b.inflight[nextPage] = call
 		b.mu.Unlock()
 
-		// 网络 RPC 完全在无锁状态下执行，避免阻塞并发查询或 SubmitCloudOffline 的即时 invalidate。
-		tasks, err := fetchFn(ctx, nextPage)
-
-		b.mu.Lock()
-		if b.inflight[nextPage] == call {
-			delete(b.inflight, nextPage)
-		}
-		call.tasks = tasks
-		call.err = err
-		invalidated := b.generation != gen || b.snapshot != snap
-		if err != nil {
-			if !invalidated && len(snap.pages) == 0 {
-				b.snapshot = nil
-			}
-		} else if !invalidated {
-			if len(tasks) == 0 {
-				snap.exhausted = true
-			} else if len(snap.pages) == nextPage-1 {
-				snap.pages = append(snap.pages, tasks)
-				if len(tasks) < 20 {
-					snap.exhausted = true
+		// 网络 RPC 完全在无锁且隔离取消的上下文中执行，避免单个调用方取消连坐其他等待者或阻塞 SubmitCloudOffline 的即时 invalidate。
+		fetchCtx, fetchCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		go func(p int, expectedGen uint64, expectedSnap *cloudOffline115Snapshot, cCall *cloudOfflinePageCall) {
+			defer fetchCancel()
+			var (
+				tasks []cloudOffline115Task
+				err   error
+			)
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("cloud offline list panic: %v", r)
 				}
-			}
-		}
-		close(call.done)
-		b.mu.Unlock()
+				b.mu.Lock()
+				if b.inflight[p] == cCall {
+					delete(b.inflight, p)
+				}
+				cCall.tasks = tasks
+				cCall.err = err
+				invalidated := b.generation != expectedGen || b.snapshot != expectedSnap
+				cCall.invalidated = invalidated
+				if err != nil {
+					if !invalidated && len(expectedSnap.pages) == 0 {
+						b.snapshot = nil
+					}
+				} else if !invalidated {
+					if len(tasks) == 0 {
+						expectedSnap.exhausted = true
+					} else if len(expectedSnap.pages) == p-1 {
+						expectedSnap.pages = append(expectedSnap.pages, tasks)
+						if len(tasks) < 20 {
+							expectedSnap.exhausted = true
+						}
+					}
+				}
+				close(cCall.done)
+				b.mu.Unlock()
+			}()
+			tasks, err = fetchFn(fetchCtx, p)
+		}(nextPage, gen, snap, call)
 
-		if err != nil {
-			return nil, false, err
+		select {
+		case <-call.done:
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
 		}
-		if invalidated && nextPage == page {
-			return tasks, len(tasks) < 20, nil
+		if call.err != nil {
+			return nil, false, call.err
+		}
+		if call.invalidated && nextPage == page {
+			return call.tasks, len(call.tasks) < 20, nil
 		}
 	}
 }
@@ -2168,6 +2187,7 @@ var (
 	subscriptionTickMu         sync.Mutex
 	subscriptionPTPollMu       sync.Mutex
 	subscriptionMetaRefreshMu  sync.Mutex
+	subscriptionDiscoveryMu    sync.Mutex
 	subscriptionFeedPollMu     sync.Mutex
 	subscriptionShareWatchMu   sync.Mutex
 	subscriptionActiveSearchMu sync.Mutex
@@ -2239,7 +2259,11 @@ func runManualPTPoll(reqCtx context.Context, pollFn func(context.Context) (*subs
 }
 
 func (w *subscriptionWorker) loop(ctx context.Context) {
-	defer close(w.stopped)
+	var wg sync.WaitGroup
+	defer func() {
+		wg.Wait()
+		close(w.stopped)
+	}()
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
 
@@ -2316,9 +2340,11 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 				}()
 			}
 
-			// 重负载网络/上传车道：各阶段独立 TryLock + 异步 goroutine，单阶段耗时不阻塞其余调度，且重叠 tick 自动跳过不堆积。
+			// 重负载网络/上传车道：PT 轮询与元数据刷新独立异步执行；资源发现（被动→置顶→主动）在同一发现车道内严格串行，防止抢跑与重复搜索/解锁。
 			if subscriptionPTPollMu.TryLock() {
+				wg.Add(1)
 				go func(s *subscription.Service) {
+					defer wg.Done()
 					defer subscriptionPTPollMu.Unlock()
 					if ptRep, ptErr := s.PollPTAttempts(ctx); ptErr == nil && ptRep != nil && (ptRep.StagedUploaded > 0 || ptRep.TrialPromoted > 0 || ptRep.LandingBraked > 0) {
 						if ptRep.LandingBraked > 0 {
@@ -2340,58 +2366,74 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 
 			if subscriptionDue(now, lastMetaRefresh, 1*time.Hour) && subscriptionMetaRefreshMu.TryLock() {
 				lastMetaRefresh = now
+				wg.Add(1)
 				go func(s *subscription.Service) {
+					defer wg.Done()
 					defer subscriptionMetaRefreshMu.Unlock()
 					_, _ = s.RefreshDueMetadata(ctx, false)
 				}(svc)
 			}
 
-			if subscriptionDue(now, lastFeedPoll, feedEvery) && subscriptionFeedPollMu.TryLock() {
-				lastFeedPoll = now
-				go func(s *subscription.Service) {
-					defer subscriptionFeedPollMu.Unlock()
-					if sum, fErr := s.PollAllSourceFeeds(ctx); fErr == nil && sum != nil && sum.Dispatched > 0 {
-						hexlog.New("info", "subscription", "sub.feed_hit").
-							Narrative("被动订阅源巡检命中：本次拉取 %d 条资源并自动投递 %d 个订阅单元", sum.Upserted, sum.Dispatched).
-							Metric("自动投递", fmt.Sprintf("%d 单元", sum.Dispatched), "good").
-							Metric("拉取入池", fmt.Sprintf("%d 条", sum.Upserted)).
-							Emit(store)
+			feedDue := subscriptionDue(now, lastFeedPoll, feedEvery)
+			shareDue := subscriptionDue(now, lastShareWatch, shareEvery)
+			activeDue := subscriptionDue(now, lastActiveTick, searchEvery)
+			if (feedDue || shareDue || activeDue) && subscriptionDiscoveryMu.TryLock() {
+				if feedDue {
+					lastFeedPoll = now
+				}
+				if shareDue {
+					lastShareWatch = now
+				}
+				if activeDue {
+					lastActiveTick = now
+				}
+				wg.Add(1)
+				go func(s *subscription.Service, runFeed, runShare, runActive bool) {
+					defer wg.Done()
+					defer subscriptionDiscoveryMu.Unlock()
+					if runFeed && ctx.Err() == nil && subscriptionFeedPollMu.TryLock() {
+						func() {
+							defer subscriptionFeedPollMu.Unlock()
+							if sum, fErr := s.PollAllSourceFeeds(ctx); fErr == nil && sum != nil && sum.Dispatched > 0 {
+								hexlog.New("info", "subscription", "sub.feed_hit").
+									Narrative("被动订阅源巡检命中：本次拉取 %d 条资源并自动投递 %d 个订阅单元", sum.Upserted, sum.Dispatched).
+									Metric("自动投递", fmt.Sprintf("%d 单元", sum.Dispatched), "good").
+									Metric("拉取入池", fmt.Sprintf("%d 条", sum.Upserted)).
+									Emit(store)
+							}
+						}()
 					}
-				}(svc)
-			}
-
-			if subscriptionDue(now, lastShareWatch, shareEvery) && subscriptionShareWatchMu.TryLock() {
-				lastShareWatch = now
-				go func(s *subscription.Service) {
-					defer subscriptionShareWatchMu.Unlock()
-					if rep, sErr := s.RunPinnedShareWatch(ctx, 0); sErr == nil && rep != nil && rep.TransferredUnits > 0 {
-						hexlog.New("info", "subscription", "sub.share_watch").
-							Narrative("固定分享增量追更命中：自动转存 %d 个新单元，更换失效链接 %d 条", rep.TransferredUnits, rep.RelinkedShares).
-							Metric("自动转存", fmt.Sprintf("%d 单元", rep.TransferredUnits), "good").
-							Metric("自动换链", fmt.Sprintf("%d 条", rep.RelinkedShares)).
-							Emit(store)
+					if runShare && ctx.Err() == nil && subscriptionShareWatchMu.TryLock() {
+						func() {
+							defer subscriptionShareWatchMu.Unlock()
+							if rep, sErr := s.RunPinnedShareWatch(ctx, 0); sErr == nil && rep != nil && rep.TransferredUnits > 0 {
+								hexlog.New("info", "subscription", "sub.share_watch").
+									Narrative("固定分享增量追更命中：自动转存 %d 个新单元，更换失效链接 %d 条", rep.TransferredUnits, rep.RelinkedShares).
+									Metric("自动转存", fmt.Sprintf("%d 单元", rep.TransferredUnits), "good").
+									Metric("自动换链", fmt.Sprintf("%d 条", rep.RelinkedShares)).
+									Emit(store)
+							}
+						}()
 					}
-				}(svc)
-			}
-
-			if subscriptionDue(now, lastActiveTick, searchEvery) && subscriptionActiveSearchMu.TryLock() {
-				lastActiveTick = now
-				go func(s *subscription.Service) {
-					defer subscriptionActiveSearchMu.Unlock()
-					if reps, aErr := s.RunActiveSearchTick(ctx); aErr == nil && len(reps) > 0 {
-						total := 0
-						for _, r := range reps {
-							total += r.DispatchedUnits
-						}
-						if total > 0 {
-							hexlog.New("info", "subscription", "sub.backfill_hit").
-								Narrative("订阅主动补漏搜索命中：共检索 %d 部作品，成功投递 %d 个缺失单元", len(reps), total).
-								Metric("成功投递", fmt.Sprintf("%d 单元", total), "good").
-								Metric("检索作品", fmt.Sprintf("%d 部", len(reps))).
-								Emit(store)
-						}
+					if runActive && ctx.Err() == nil && subscriptionActiveSearchMu.TryLock() {
+						func() {
+							defer subscriptionActiveSearchMu.Unlock()
+							if reps, aErr := s.RunActiveSearchTick(ctx); aErr == nil && len(reps) > 0 {
+								total := 0
+								for _, r := range reps {
+									total += r.DispatchedUnits
+								}
+								if total > 0 {
+									hexlog.New("info", "subscription", "sub.backfill_hit").
+										Narrative("订阅主动补漏搜索命中：共检索 %d 部作品，成功投递 %d 个缺失单元", len(reps), total).
+										Metric("成功投递", fmt.Sprintf("%d 单元", total), "good").
+										Metric("检索作品", fmt.Sprintf("%d 部", len(reps))).
+										Emit(store)
+								}
+							}
+						}()
 					}
-				}(svc)
+				}(svc, feedDue, shareDue, activeDue)
 			}
 		}
 	}

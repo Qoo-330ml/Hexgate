@@ -230,55 +230,53 @@ func (s *ScheduleObligationStore) UpsertObligationsBatch(
 		now = time.Now().UTC()
 	}
 
-	var existingList []SubscriptionScheduleObligation
-	if err := db.Where("subscription_id = ?", subID).Find(&existingList).Error; err != nil {
-		return nil, err
-	}
 	type seKey struct {
 		season  int
 		episode int
 	}
-	existingBySE := make(map[seKey]*SubscriptionScheduleObligation, len(existingList))
-	for i := range existingList {
-		row := existingList[i]
-		existingBySE[seKey{season: row.SeasonNumber, episode: row.EpisodeNumber}] = &row
-	}
-
-	var toInsert []*SubscriptionScheduleObligation
-	var toUpdate []*SubscriptionScheduleObligation
-	updatedKeys := make(map[seKey]struct{}, len(inputs))
-
-	for i := range inputs {
-		in := inputs[i]
-		in.SubscriptionID = subID
-		normalizeObligationInput(&in)
-		k := seKey{season: in.SeasonNumber, episode: in.EpisodeNumber}
-		if ex, ok := existingBySE[k]; ok {
-			changed, rescheduled := applyObligationUpdate(ex, &in, now, reason)
-			if changed {
-				if _, seen := updatedKeys[k]; !seen {
-					updatedKeys[k] = struct{}{}
-					toUpdate = append(toUpdate, ex)
-				}
-			}
-			if rescheduled {
-				rescheduledRows = append(rescheduledRows, *ex)
-			}
-		} else {
-			if strings.TrimSpace(in.RescheduleHistoryJSON) == "" {
-				in.RescheduleHistoryJSON = "[]"
-			}
-			created := in
-			existingBySE[k] = &created
-			toInsert = append(toInsert, &created)
-		}
-	}
-
-	if len(toInsert) == 0 && len(toUpdate) == 0 {
-		return rescheduledRows, nil
-	}
-
 	err = RetryTransactionOnBusy(contextFromDB(db), db, func(tx *gorm.DB) error {
+		var existingList []SubscriptionScheduleObligation
+		if err := tx.Where("subscription_id = ?", subID).Find(&existingList).Error; err != nil {
+			return err
+		}
+		existingBySE := make(map[seKey]*SubscriptionScheduleObligation, len(existingList))
+		for i := range existingList {
+			row := existingList[i]
+			existingBySE[seKey{season: row.SeasonNumber, episode: row.EpisodeNumber}] = &row
+		}
+
+		var attemptRescheduled []SubscriptionScheduleObligation
+		var toInsert []*SubscriptionScheduleObligation
+		var toUpdate []*SubscriptionScheduleObligation
+		updatedKeys := make(map[seKey]struct{}, len(inputs))
+
+		for i := range inputs {
+			in := inputs[i]
+			in.ID = 0
+			in.SubscriptionID = subID
+			normalizeObligationInput(&in)
+			k := seKey{season: in.SeasonNumber, episode: in.EpisodeNumber}
+			if ex, ok := existingBySE[k]; ok {
+				changed, rescheduled := applyObligationUpdate(ex, &in, now, reason)
+				if changed {
+					if _, seen := updatedKeys[k]; !seen {
+						updatedKeys[k] = struct{}{}
+						toUpdate = append(toUpdate, ex)
+					}
+				}
+				if rescheduled {
+					attemptRescheduled = append(attemptRescheduled, *ex)
+				}
+			} else {
+				if strings.TrimSpace(in.RescheduleHistoryJSON) == "" {
+					in.RescheduleHistoryJSON = "[]"
+				}
+				created := in
+				existingBySE[k] = &created
+				toInsert = append(toInsert, &created)
+			}
+		}
+
 		if len(toInsert) > 0 {
 			if err := tx.CreateInBatches(toInsert, 100).Error; err != nil {
 				return err
@@ -289,6 +287,7 @@ func (s *ScheduleObligationStore) UpsertObligationsBatch(
 				return err
 			}
 		}
+		rescheduledRows = attemptRescheduled
 		return nil
 	})
 	return rescheduledRows, err

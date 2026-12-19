@@ -44,8 +44,8 @@ func notifyMediaSegmentBackfill() {
 
 const (
 	segmentBackfillBatchSize    = 8
-	segmentBackfillConcurrency  = 4
-	segmentBackfillActiveDelay  = 250 * time.Millisecond
+	segmentBackfillConcurrency  = 2
+	segmentBackfillActiveDelay  = 1500 * time.Millisecond
 	segmentBackfillRetryDelay   = 3 * time.Second
 	segmentBackfillIdleInterval = 30 * time.Second
 )

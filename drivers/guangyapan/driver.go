@@ -65,6 +65,7 @@ type Driver struct {
 	statePath    string
 
 	authMu        sync.RWMutex
+	refreshToken  string // stored outside client.RefreshTokenValue so SDK never mutates tokens under authMu.RLock
 	stateMu       sync.Mutex
 	lastSavedPair string
 
@@ -90,7 +91,9 @@ func NewDriver(cfg Config) (*Driver, error) {
 		deviceID = guangyaclient.GenerateDID()
 	}
 
-	cli := guangyaclient.NewClient(accessTok, refreshTok, deviceID)
+	// Keep RefreshTokenValue empty on the SDK client so guangyaclient-go never triggers
+	// unsynchronized auto-refresh under authMu.RLock; Driver manages 401 refresh exclusively.
+	cli := guangyaclient.NewClient(accessTok, "", deviceID)
 	if cfg.HTTPClient != nil {
 		cli.HTTP = cfg.HTTPClient
 	} else {
@@ -123,6 +126,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 		id:           strings.TrimSpace(cfg.ID),
 		name:         strings.TrimSpace(cfg.Name),
 		client:       cli,
+		refreshToken: refreshTok,
 		rootPath:     vfsplugin.CleanPath(cfg.RootPath),
 		rootFolderID: strings.TrimSpace(cfg.RootFolderID),
 		streamMode:   mode,
@@ -154,26 +158,27 @@ func (d *Driver) loadCachedState() {
 	if st.AccessToken != "" && d.client.Token == "" {
 		d.client.Token = st.AccessToken
 	}
-	if st.RefreshToken != "" && d.client.RefreshTokenValue == "" {
-		d.client.RefreshTokenValue = st.RefreshToken
+	if st.RefreshToken != "" && d.refreshToken == "" {
+		d.refreshToken = st.RefreshToken
 	}
 	if st.AccessToken != "" && !st.TokenExpiresAt.IsZero() && time.Now().Before(st.TokenExpiresAt) {
 		d.client.Token = st.AccessToken
 		d.client.TokenExpiresAt = st.TokenExpiresAt
 		if st.RefreshToken != "" {
-			d.client.RefreshTokenValue = st.RefreshToken
+			d.refreshToken = st.RefreshToken
 		}
 	}
 	if st.DeviceID != "" && d.client.DeviceID == "" {
 		d.client.DeviceID = st.DeviceID
 	}
-	d.lastSavedPair = d.client.Token + "|" + d.client.RefreshTokenValue
+	d.client.RefreshTokenValue = ""
+	d.lastSavedPair = d.client.Token + "|" + d.refreshToken
 }
 
 func (d *Driver) snapshotStateLocked() guangyaTokenState {
 	return guangyaTokenState{
 		AccessToken:    d.client.Token,
-		RefreshToken:   d.client.RefreshTokenValue,
+		RefreshToken:   d.refreshToken,
 		DeviceID:       d.client.DeviceID,
 		TokenExpiresAt: d.client.TokenExpiresAt,
 	}
@@ -211,10 +216,23 @@ func (d *Driver) tokenNeedsRefreshLocked() bool {
 	if strings.TrimSpace(d.client.Token) == "" {
 		return true
 	}
-	if strings.TrimSpace(d.client.RefreshTokenValue) != "" && !d.client.TokenExpiresAt.IsZero() && time.Until(d.client.TokenExpiresAt) <= guangyaTokenRefreshMargin {
+	if strings.TrimSpace(d.refreshToken) != "" && !d.client.TokenExpiresAt.IsZero() && time.Until(d.client.TokenExpiresAt) <= guangyaTokenRefreshMargin {
 		return true
 	}
 	return false
+}
+
+func (d *Driver) refreshTokenLocked() error {
+	if strings.TrimSpace(d.refreshToken) == "" {
+		return vfsplugin.NewError(vfsplugin.ErrCodeAuth, "光鸭云盘未配置有效令牌")
+	}
+	d.client.RefreshTokenValue = d.refreshToken
+	_, err := d.client.RefreshToken(d.refreshToken)
+	if rotated := strings.TrimSpace(d.client.RefreshTokenValue); rotated != "" {
+		d.refreshToken = rotated
+	}
+	d.client.RefreshTokenValue = ""
+	return err
 }
 
 func (d *Driver) ensureToken() error {
@@ -230,11 +248,7 @@ func (d *Driver) ensureToken() error {
 		d.authMu.Unlock()
 		return nil
 	}
-	if strings.TrimSpace(d.client.RefreshTokenValue) == "" {
-		d.authMu.Unlock()
-		return vfsplugin.NewError(vfsplugin.ErrCodeAuth, "光鸭云盘未配置有效令牌")
-	}
-	_, err := d.client.RefreshToken("")
+	err := d.refreshTokenLocked()
 	st := d.snapshotStateLocked()
 	d.authMu.Unlock()
 	if err != nil {
@@ -244,18 +258,61 @@ func (d *Driver) ensureToken() error {
 	return nil
 }
 
+func (d *Driver) forceRefreshIfTokenMatches(failedToken string) (bool, error) {
+	d.authMu.Lock()
+	if strings.TrimSpace(d.refreshToken) == "" {
+		d.authMu.Unlock()
+		return false, nil
+	}
+	// Another goroutine already refreshed the access token while we waited for authMu.Lock().
+	if d.client.Token != failedToken && strings.TrimSpace(d.client.Token) != "" {
+		d.authMu.Unlock()
+		return true, nil
+	}
+	err := d.refreshTokenLocked()
+	st := d.snapshotStateLocked()
+	d.authMu.Unlock()
+	if err != nil {
+		return false, wrapGuangyaErr("刷新光鸭访问令牌失败", err)
+	}
+	d.persistStateSnapshot(st)
+	return true, nil
+}
+
+func isGuangyaHTTP401(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "HTTP 401") || strings.Contains(strings.ToLower(msg), "unauthorized")
+}
+
 // withGuangyaClient ensures a valid token and executes fn under authMu.RLock so concurrent API calls
 // run in parallel while never racing with RefreshToken mutations inside guangyaclient-go.
+// If the upstream returns HTTP 401, a single exclusive refresh is performed and fn is retried once.
 func withGuangyaClient[T any](d *Driver, fn func() (T, error)) (T, error) {
 	if err := d.ensureToken(); err != nil {
 		var zero T
 		return zero, err
 	}
 	d.authMu.RLock()
+	tokenUsed := d.client.Token
+	hasRefresh := strings.TrimSpace(d.refreshToken) != ""
 	val, err := fn()
-	st := d.snapshotStateLocked()
 	d.authMu.RUnlock()
-	d.persistStateSnapshot(st)
+
+	if err != nil && hasRefresh && isGuangyaHTTP401(err) {
+		refreshed, rErr := d.forceRefreshIfTokenMatches(tokenUsed)
+		if rErr != nil {
+			var zero T
+			return zero, rErr
+		}
+		if refreshed {
+			d.authMu.RLock()
+			val, err = fn()
+			d.authMu.RUnlock()
+		}
+	}
 	return val, err
 }
 
@@ -314,7 +371,7 @@ func (d *Driver) resolveEffectiveRoot(ctx context.Context) (string, error) {
 		case d.rootPath == "" || d.rootPath == "/":
 			id = ""
 		default:
-			entry, err := d.walkPathFrom(fctx, "", "/", d.rootPath)
+			entry, err := d.walkPathFrom(fctx, "", "/", d.rootPath, false)
 			if err != nil {
 				return "", err
 			}
@@ -424,10 +481,10 @@ func (d *Driver) StatByPath(ctx context.Context, cleanPath string) (*vfsplugin.E
 			Ref:   rootID,
 		}, nil
 	}
-	return d.walkPathFrom(ctx, rootID, "/", clean)
+	return d.walkPathFrom(ctx, rootID, "/", clean, true)
 }
 
-func (d *Driver) walkPathFrom(ctx context.Context, startID, startPath, targetClean string) (*vfsplugin.Entry, error) {
+func (d *Driver) walkPathFrom(ctx context.Context, startID, startPath, targetClean string, cacheEntries bool) (*vfsplugin.Entry, error) {
 	parts := strings.Split(strings.TrimPrefix(vfsplugin.CleanPath(targetClean), "/"), "/")
 	curID := startID
 	curPath := vfsplugin.CleanPath(startPath)
@@ -438,14 +495,19 @@ func (d *Driver) walkPathFrom(ctx context.Context, startID, startPath, targetCle
 			continue
 		}
 		nextPath := vfsplugin.CleanPath(path.Join(curPath, seg))
-		if idx < len(parts)-1 {
-			if cachedID, ok := d.cache.GetID(nextPath); ok {
-				curID = cachedID
-				curPath = nextPath
-				continue
+		if cacheEntries {
+			if idx < len(parts)-1 {
+				if cached, ok := d.cache.Get(nextPath); ok {
+					if !cached.IsDir {
+						return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "路径中间节点不是目录: %s", nextPath)
+					}
+					curID = cached.ID
+					curPath = nextPath
+					continue
+				}
+			} else if cached, ok := d.cache.Get(nextPath); ok {
+				return &cached, nil
 			}
-		} else if cached, ok := d.cache.Get(nextPath); ok {
-			return &cached, nil
 		}
 
 		items, err := d.listAllInDir(ctx, curID)
@@ -462,7 +524,9 @@ func (d *Driver) walkPathFrom(ctx context.Context, startID, startPath, targetCle
 				matched = &cp
 			}
 		}
-		d.cache.PutBatch(batch)
+		if cacheEntries {
+			d.cache.PutBatch(batch)
+		}
 
 		if matched == nil {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "文件或目录不存在: %s", targetClean)
@@ -596,7 +660,11 @@ func (d *Driver) Copy(ctx context.Context, dstDirRef string, refs ...string) err
 	if err != nil {
 		return wrapGuangyaErr("复制文件失败", err)
 	}
-	return checkRespCode(resp.Code, resp.Msg, "复制文件失败")
+	if err := checkRespCode(resp.Code, resp.Msg, "复制文件失败"); err != nil {
+		return err
+	}
+	d.clearPathCache()
+	return nil
 }
 
 func (d *Driver) Rename(ctx context.Context, ref, newName string) error {
@@ -680,6 +748,7 @@ func (d *Driver) ExportTreeEntries(ctx context.Context, dirRef, rootPath string,
 		return nil, err
 	}
 	basePath := strings.TrimSpace(rootPath)
+	canCachePaths := resolvedPath != "" && (basePath == "" || vfsplugin.CleanPath(basePath) == resolvedPath)
 	if basePath == "" {
 		basePath = resolvedPath
 	}
@@ -707,8 +776,14 @@ func (d *Driver) ExportTreeEntries(ctx context.Context, dirRef, rootPath string,
 		dirEntries := make([]vfsplugin.Entry, 0, len(items))
 		for _, it := range items {
 			e := fileItemToEntry(it, cur.path)
-			dirEntries = append(dirEntries, e)
 			out = append(out, e)
+			if canCachePaths {
+				dirEntries = append(dirEntries, e)
+			} else {
+				idOnly := e
+				idOnly.Path = ""
+				dirEntries = append(dirEntries, idOnly)
+			}
 			if e.IsDir {
 				queue = append(queue, qItem{id: it.FileID, path: e.Path})
 			}

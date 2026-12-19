@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
@@ -392,9 +393,9 @@ func TestReplaceWeChatWorkAppMenuDeletesBeforeCreate(t *testing.T) {
 }
 
 func TestSendSupportsMultipleTargets(t *testing.T) {
-	calls := 0
+	var calls atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
+		calls.Add(1)
 		if r.URL.Path == "/cgi-bin/gettoken" {
 			_, _ = w.Write([]byte(`{"errcode":0,"errmsg":"ok","access_token":"token123"}`))
 			return
@@ -432,8 +433,8 @@ func TestSendSupportsMultipleTargets(t *testing.T) {
 	if err := sender.Send(context.Background(), cfg, Message{Title: "标题", Content: "内容"}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
-	if calls != 5 {
-		t.Fatalf("calls = %d, want 5", calls)
+	if got := calls.Load(); got != 5 {
+		t.Fatalf("calls = %d, want 5", got)
 	}
 }
 

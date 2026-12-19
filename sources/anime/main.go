@@ -264,11 +264,14 @@ func (p *animePlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceCon
 }
 
 type cachedRSSFeed struct {
-	etag         string
-	lastModified string
-	rawCount     int
-	items        []vfsplugin.SourceItem
-	fetchedAt    time.Time
+	etag            string
+	lastModified    string
+	rawCount        int
+	items           []vfsplugin.SourceItem
+	complete        bool
+	hasFullRawCount bool
+	cachedLimit     int
+	fetchedAt       time.Time
 }
 
 type animeInstance struct {
@@ -519,6 +522,11 @@ type rssItem struct {
 }
 
 func (a *animeInstance) parseRSSStream(r io.Reader, limit int, countAll bool) (int, []vfsplugin.SourceItem, error) {
+	rawCount, out, _, err := a.parseRSSStreamDetailed(r, limit, countAll)
+	return rawCount, out, err
+}
+
+func (a *animeInstance) parseRSSStreamDetailed(r io.Reader, limit int, countAll bool) (int, []vfsplugin.SourceItem, bool, error) {
 	dec := xml.NewDecoder(r)
 	rawCount := 0
 	initCap := 16
@@ -527,6 +535,7 @@ func (a *animeInstance) parseRSSStream(r io.Reader, limit int, countAll bool) (i
 	}
 	out := make([]vfsplugin.SourceItem, 0, initCap)
 	sawRSS := false
+	truncated := false
 
 	for {
 		tok, err := dec.Token()
@@ -534,7 +543,7 @@ func (a *animeInstance) parseRSSStream(r io.Reader, limit int, countAll bool) (i
 			break
 		}
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, false, err
 		}
 		se, ok := tok.(xml.StartElement)
 		if !ok {
@@ -547,19 +556,21 @@ func (a *animeInstance) parseRSSStream(r io.Reader, limit int, countAll bool) (i
 		if se.Name.Local != "item" {
 			continue
 		}
-		rawCount++
 		if limit > 0 && len(out) >= limit {
+			truncated = true
 			if !countAll {
 				break
 			}
+			rawCount++
 			if err := dec.Skip(); err != nil {
-				return 0, nil, err
+				return 0, nil, false, err
 			}
 			continue
 		}
+		rawCount++
 		var ri rssItem
 		if err := dec.DecodeElement(&ri, &se); err != nil {
-			return 0, nil, err
+			return 0, nil, false, err
 		}
 		if !a.matchesFilter(ri) {
 			continue
@@ -569,14 +580,11 @@ func (a *animeInstance) parseRSSStream(r io.Reader, limit int, countAll bool) (i
 			continue
 		}
 		out = append(out, item)
-		if !countAll && limit > 0 && len(out) >= limit {
-			break
-		}
 	}
 	if !sawRSS {
-		return 0, nil, fmt.Errorf("missing <rss> root element")
+		return 0, nil, false, fmt.Errorf("missing <rss> root element")
 	}
-	return rawCount, out, nil
+	return rawCount, out, truncated, nil
 }
 
 func (a *animeInstance) fetchAndParseRSS(ctx context.Context, targetURL string, limit int, countAll bool) (int, []vfsplugin.SourceItem, error) {
@@ -588,13 +596,17 @@ func (a *animeInstance) fetchAndParseRSS(ctx context.Context, targetURL string, 
 	}
 	a.rssCacheMu.RUnlock()
 
+	canUseCache := hasCached &&
+		(cached.complete || (limit > 0 && cached.cachedLimit >= limit)) &&
+		(!countAll || cached.hasFullRawCount)
+
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return 0, nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "创建请求失败: %v", err)
 	}
 	httpReq.Header.Set("User-Agent", a.userAgent)
 	httpReq.Header.Set("Accept", "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8")
-	if hasCached {
+	if canUseCache {
 		if cached.etag != "" {
 			httpReq.Header.Set("If-None-Match", cached.etag)
 		}
@@ -609,7 +621,7 @@ func (a *animeInstance) fetchAndParseRSS(ctx context.Context, targetURL string, 
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotModified && hasCached {
+	if resp.StatusCode == http.StatusNotModified && canUseCache {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		items := cached.items
 		if limit > 0 && len(items) > limit {
@@ -632,7 +644,7 @@ func (a *animeInstance) fetchAndParseRSS(ctx context.Context, targetURL string, 
 		return 0, nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "站点返回 HTTP %d", resp.StatusCode)
 	}
 
-	rawCount, out, err := a.parseRSSStream(io.LimitReader(resp.Body, 16*1024*1024), limit, countAll)
+	rawCount, out, truncated, err := a.parseRSSStreamDetailed(io.LimitReader(resp.Body, 16*1024*1024), limit, countAll)
 	if err != nil {
 		return 0, nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "解析 RSS XML 失败（请检查地址、镜像或代理是否返回了验证页）: %v", err)
 	}
@@ -642,21 +654,40 @@ func (a *animeInstance) fetchAndParseRSS(ctx context.Context, targetURL string, 
 	etag := strings.TrimSpace(resp.Header.Get("ETag"))
 	lastMod := strings.TrimSpace(resp.Header.Get("Last-Modified"))
 	if etag != "" || lastMod != "" {
+		complete := !truncated
+		hasFullRawCount := complete || countAll
 		stored := make([]vfsplugin.SourceItem, len(out))
 		copy(stored, out)
 		a.rssCacheMu.Lock()
 		if a.rssCache == nil {
 			a.rssCache = make(map[string]cachedRSSFeed)
 		}
-		if len(a.rssCache) >= 64 {
-			clear(a.rssCache)
+		existing, existed := a.rssCache[targetURL]
+		sameValidator := existed && existing.etag == etag && existing.lastModified == lastMod
+		shouldStore := true
+		if sameValidator {
+			if existing.complete && !complete {
+				shouldStore = false
+			} else if !complete && existing.cachedLimit > limit {
+				shouldStore = false
+			} else if existing.hasFullRawCount && !hasFullRawCount && existing.cachedLimit >= limit {
+				shouldStore = false
+			}
 		}
-		a.rssCache[targetURL] = cachedRSSFeed{
-			etag:         etag,
-			lastModified: lastMod,
-			rawCount:     rawCount,
-			items:        stored,
-			fetchedAt:    time.Now(),
+		if shouldStore {
+			if len(a.rssCache) >= 64 && !existed {
+				clear(a.rssCache)
+			}
+			a.rssCache[targetURL] = cachedRSSFeed{
+				etag:            etag,
+				lastModified:    lastMod,
+				rawCount:        rawCount,
+				items:           stored,
+				complete:        complete,
+				hasFullRawCount: hasFullRawCount,
+				cachedLimit:     limit,
+				fetchedAt:       time.Now(),
+			}
 		}
 		a.rssCacheMu.Unlock()
 	}

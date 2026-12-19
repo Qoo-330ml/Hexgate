@@ -21,22 +21,83 @@ var tmdbAPIHosts = []string{
 	"https://api.tmdb.org",
 }
 
+const (
+	tmdbSearchCacheTTL         = 15 * time.Minute
+	tmdbSearchNotFoundTTL      = 2 * time.Minute
+	tmdbByIDCacheTTL           = 20 * time.Minute
+	tmdbSeasonEpisodesCacheTTL = 15 * time.Minute
+	tmdbMetadataCacheTTL       = 30 * time.Minute
+	tmdbEpisodeCacheTTL        = 30 * time.Minute
+	tmdbPersonNameCacheTTL     = 6 * time.Hour
+	tmdbFanartCacheTTL         = 30 * time.Minute
+	tmdbFanartNotFoundTTL      = 10 * time.Minute
+	tmdbWrittenShowNFOTTL      = 5 * time.Minute
+	tmdbMaxCacheEntries        = 2048
+)
+
+type tmdbHTTPStatusError struct {
+	StatusCode int
+}
+
+func (e *tmdbHTTPStatusError) Error() string {
+	return fmt.Sprintf("http %d", e.StatusCode)
+}
+
+func shouldRetryTMDBAlternateHost(statusCode int) bool {
+	// Only fail over to secondary host for upstream server errors (5xx),
+	// never for deterministic client errors (400/401/403/404) or rate limits (429).
+	return statusCode >= 500
+}
+
 type TMDBClient struct {
 	apiKey              string
 	language            string
 	region              string
 	client              *http.Client
+	now                 func() time.Time
 	hostMu              sync.RWMutex
 	activeHost          string
 	cacheMu             sync.RWMutex
 	cache               map[tmdbSearchCacheKey]tmdbSearchCacheEntry
-	byIDCache           map[tmdbByIDCacheKey]*TMDBMatch
-	seasonEpisodesCache map[string][]TMDBEpisodeSummary
-	metadataCache       map[string]*metadataDetails
-	episodeCache        map[string]*episodeMetadata
-	personNameCache     map[int]string
+	byIDCache           map[tmdbByIDCacheKey]tmdbByIDCacheEntry
+	seasonEpisodesCache map[string]tmdbSeasonEpisodesCacheEntry
+	metadataCache       map[string]tmdbMetadataCacheEntry
+	episodeCache        map[string]tmdbEpisodeCacheEntry
+	personNameCache     map[int]tmdbPersonNameCacheEntry
 	fanartCache         map[string]*fanartCacheEntry
-	writtenShowNFO      map[string]struct{}
+	writtenShowNFO      map[string]time.Time
+}
+
+func (c *TMDBClient) nowTime() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+type tmdbByIDCacheEntry struct {
+	match     *TMDBMatch
+	expiresAt time.Time
+}
+
+type tmdbSeasonEpisodesCacheEntry struct {
+	episodes  []TMDBEpisodeSummary
+	expiresAt time.Time
+}
+
+type tmdbMetadataCacheEntry struct {
+	details   *metadataDetails
+	expiresAt time.Time
+}
+
+type tmdbEpisodeCacheEntry struct {
+	details   *episodeMetadata
+	expiresAt time.Time
+}
+
+type tmdbPersonNameCacheEntry struct {
+	name      string
+	expiresAt time.Time
 }
 
 type tmdbByIDCacheKey struct {
@@ -81,8 +142,9 @@ type tmdbSearchCacheKey struct {
 }
 
 type tmdbSearchCacheEntry struct {
-	Match *TMDBMatch
-	Err   error
+	Match     *TMDBMatch
+	Err       error
+	ExpiresAt time.Time
 }
 
 type tmdbSearchResp struct {
@@ -134,7 +196,7 @@ func NewTMDBClient(apiKey, language, region string) *TMDBClient {
 		region:    region,
 		client:    &http.Client{Timeout: 15 * time.Second},
 		cache:     make(map[tmdbSearchCacheKey]tmdbSearchCacheEntry),
-		byIDCache: make(map[tmdbByIDCacheKey]*TMDBMatch),
+		byIDCache: make(map[tmdbByIDCacheKey]tmdbByIDCacheEntry),
 	}
 }
 
@@ -316,16 +378,18 @@ func (c *TMDBClient) GetByID(ctx context.Context, mediaType string, id int) (*TM
 
 func (c *TMDBClient) cachedByID(mediaType string, id int) (*TMDBMatch, bool) {
 	key := tmdbByIDCacheKey{MediaType: mediaType, ID: id, Language: c.language}
+	now := c.nowTime()
 	c.cacheMu.RLock()
-	defer c.cacheMu.RUnlock()
 	if c.byIDCache == nil {
+		c.cacheMu.RUnlock()
 		return nil, false
 	}
 	entry, ok := c.byIDCache[key]
-	if !ok || entry == nil {
+	c.cacheMu.RUnlock()
+	if !ok || entry.match == nil || !now.Before(entry.expiresAt) {
 		return nil, false
 	}
-	return cloneTMDBMatch(entry), true
+	return cloneTMDBMatch(entry.match), true
 }
 
 func (c *TMDBClient) storeByIDCache(mediaType string, id int, match *TMDBMatch) {
@@ -337,12 +401,26 @@ func (c *TMDBClient) storeByIDCache(mediaType string, id int, match *TMDBMatch) 
 	base.Score = 0
 	base.Confidence = ""
 	base.AmbiguousCount = 0
+	now := c.nowTime()
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
 	if c.byIDCache == nil {
-		c.byIDCache = make(map[tmdbByIDCacheKey]*TMDBMatch)
+		c.byIDCache = make(map[tmdbByIDCacheKey]tmdbByIDCacheEntry)
 	}
-	c.byIDCache[key] = base
+	if len(c.byIDCache) >= tmdbMaxCacheEntries {
+		for k, v := range c.byIDCache {
+			if !now.Before(v.expiresAt) {
+				delete(c.byIDCache, k)
+			}
+		}
+		if len(c.byIDCache) >= tmdbMaxCacheEntries {
+			clear(c.byIDCache)
+		}
+	}
+	c.byIDCache[key] = tmdbByIDCacheEntry{
+		match:     base,
+		expiresAt: now.Add(tmdbByIDCacheTTL),
+	}
 }
 
 func applyCachedTMDBMatch(dst *TMDBMatch, cached *TMDBMatch) {
@@ -389,25 +467,50 @@ func (c *TMDBClient) search(ctx context.Context, mediaType, title string, year i
 }
 
 func (c *TMDBClient) cachedSearch(key tmdbSearchCacheKey) (*TMDBMatch, error, bool) {
+	now := c.nowTime()
 	c.cacheMu.RLock()
-	defer c.cacheMu.RUnlock()
 	if c.cache == nil {
+		c.cacheMu.RUnlock()
 		return nil, nil, false
 	}
 	entry, ok := c.cache[key]
-	if !ok {
+	c.cacheMu.RUnlock()
+	if !ok || !now.Before(entry.ExpiresAt) {
 		return nil, nil, false
 	}
 	return cloneTMDBMatch(entry.Match), entry.Err, true
 }
 
 func (c *TMDBClient) storeSearchCache(key tmdbSearchCacheKey, match *TMDBMatch, err error) {
+	ttl := tmdbSearchCacheTTL
+	if err != nil {
+		// Never cache transient errors (429/5xx/network/ctx canceled); only short-cache deterministic no-match.
+		if !errors.Is(err, errTMDBNoMatch) {
+			return
+		}
+		ttl = tmdbSearchNotFoundTTL
+	}
+	now := c.nowTime()
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
 	if c.cache == nil {
 		c.cache = make(map[tmdbSearchCacheKey]tmdbSearchCacheEntry)
 	}
-	c.cache[key] = tmdbSearchCacheEntry{Match: cloneTMDBMatch(match), Err: err}
+	if len(c.cache) >= tmdbMaxCacheEntries {
+		for k, v := range c.cache {
+			if !now.Before(v.ExpiresAt) {
+				delete(c.cache, k)
+			}
+		}
+		if len(c.cache) >= tmdbMaxCacheEntries {
+			clear(c.cache)
+		}
+	}
+	c.cache[key] = tmdbSearchCacheEntry{
+		Match:     cloneTMDBMatch(match),
+		Err:       err,
+		ExpiresAt: now.Add(ttl),
+	}
 }
 
 func cloneTMDBMatch(match *TMDBMatch) *TMDBMatch {
@@ -653,6 +756,9 @@ func (c *TMDBClient) details(ctx context.Context, mediaType string, id int, lang
 func (c *TMDBClient) doRequest(ctx context.Context, pathAndQuery string, result interface{}) error {
 	var lastErr error
 	for _, host := range c.getActiveHosts() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		fullURL := host + pathAndQuery
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
 		if err != nil {
@@ -662,11 +768,18 @@ func (c *TMDBClient) doRequest(ctx context.Context, pathAndQuery string, result 
 		resp, err := c.client.Do(req)
 		if err != nil {
 			lastErr = err
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			resp.Body.Close()
-			lastErr = fmt.Errorf("http %d", resp.StatusCode)
+			statusErr := &tmdbHTTPStatusError{StatusCode: resp.StatusCode}
+			lastErr = statusErr
+			if !shouldRetryTMDBAlternateHost(resp.StatusCode) {
+				return fmt.Errorf("tmdb request failed: %w", statusErr)
+			}
 			continue
 		}
 		if err := json.NewDecoder(resp.Body).Decode(result); err != nil {

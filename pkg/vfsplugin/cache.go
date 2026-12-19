@@ -3,6 +3,7 @@ package vfsplugin
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net/http"
 	"sync"
@@ -279,14 +280,19 @@ func (c *EntryCache) evictIfNeededLocked(nowNano int64) {
 	}
 }
 
+const defaultFlightTimeout = 5 * time.Minute
+
 type flightCall[T any] struct {
-	done chan struct{}
-	val  T
-	err  error
+	done     chan struct{}
+	val      T
+	err      error
+	waiters  int
+	cancelFn context.CancelFunc
 }
 
 // FlightGroup coalesces concurrent calls for the same key so only one execution runs in flight.
-// Waiting callers still honor their own context cancellation.
+// Waiting callers still honor their own context cancellation, while the shared flight stays alive
+// until all waiters have left or the flight completes.
 type FlightGroup[T any] struct {
 	mu    sync.Mutex
 	calls map[string]*flightCall[T]
@@ -294,33 +300,63 @@ type FlightGroup[T any] struct {
 
 // Do executes fn at most once for concurrent callers sharing key and returns the shared result.
 func (g *FlightGroup[T]) Do(ctx context.Context, key string, fn func(context.Context) (T, error)) (T, error) {
+	if err := ctx.Err(); err != nil {
+		var zero T
+		return zero, err
+	}
+
 	g.mu.Lock()
 	if g.calls == nil {
 		g.calls = make(map[string]*flightCall[T])
 	}
-	if c, ok := g.calls[key]; ok {
+	c, ok := g.calls[key]
+	if ok {
+		c.waiters++
 		g.mu.Unlock()
-		select {
-		case <-c.done:
-			return c.val, c.err
-		case <-ctx.Done():
-			var zero T
-			return zero, ctx.Err()
+	} else {
+		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultFlightTimeout)
+		c = &flightCall[T]{
+			done:     make(chan struct{}),
+			waiters:  1,
+			cancelFn: cancel,
 		}
-	}
-	c := &flightCall[T]{done: make(chan struct{})}
-	g.calls[key] = c
-	g.mu.Unlock()
-
-	defer func() {
-		g.mu.Lock()
-		delete(g.calls, key)
+		g.calls[key] = c
 		g.mu.Unlock()
-		close(c.done)
-	}()
 
-	c.val, c.err = fn(ctx)
-	return c.val, c.err
+		go func() {
+			completed := false
+			defer func() {
+				if r := recover(); r != nil {
+					c.err = fmt.Errorf("flight panic: %v", r)
+				} else if !completed && c.err == nil {
+					c.err = fmt.Errorf("flight aborted unexpectedly")
+				}
+				c.cancelFn()
+				g.mu.Lock()
+				if g.calls[key] == c {
+					delete(g.calls, key)
+				}
+				g.mu.Unlock()
+				close(c.done)
+			}()
+			c.val, c.err = fn(flightCtx)
+			completed = true
+		}()
+	}
+
+	select {
+	case <-c.done:
+		return c.val, c.err
+	case <-ctx.Done():
+		g.mu.Lock()
+		c.waiters--
+		if c.waiters <= 0 {
+			c.cancelFn()
+		}
+		g.mu.Unlock()
+		var zero T
+		return zero, ctx.Err()
+	}
 }
 
 // NewPooledTransport clones http.DefaultTransport with raised per-host keep-alive pools so
