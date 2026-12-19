@@ -321,7 +321,7 @@ export function HexPoolConfigTab({
                 className="w-full rounded-md border border-input bg-background px-2.5 py-2 font-mono text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               />
               <div className="text-[11px] text-muted-foreground">
-                支持目录名（如 <span className="font-mono">私密</span>、<span className="font-mono">课程</span>）或绝对路径前缀（如 <span className="font-mono">/影音/私人录像</span>）；保存后自动下架该目录已上报记录。如需整项排除，也可在 STRM 任务编辑抽屉关闭「加入 HexPool 共享池」。
+                支持目录名（如 <span className="font-mono">私密</span>、<span className="font-mono">课程</span>）或绝对路径前缀（如 <span className="font-mono">/影音/私人录像</span>）；保存后自动下架该目录已上报记录。如需整项排除，也可在 STRM 任务「高级选项」中关闭「加入 HexPool 共享池」。
               </div>
             </div>
 

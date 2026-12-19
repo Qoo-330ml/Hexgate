@@ -460,24 +460,9 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
               />
             </div>
 
-            <div className="rounded-xl border border-border bg-secondary/25 px-3.5 py-2.5">
-              <label className="flex cursor-pointer items-center justify-between gap-3 text-sm">
-                <div className="min-w-0 flex-1">
-                  <div className="font-medium text-foreground">加入 HexPool 共享池</div>
-                  <div className="text-[11px] text-muted-foreground">
-                    关闭后仅用于生成 STRM，不上报至 HexPool（适合私人视频、学习课程等非影视目录）
-                  </div>
-                </div>
-                <Switch
-                  checked={!editingTask.hexpool_exclude}
-                  onCheckedChange={v => updateTask(editingIndex, "hexpool_exclude", !v)}
-                />
-              </label>
-            </div>
-
             <AdvancedSection
               title="高级选项"
-              summary={`端口 ${editingTask.redirect_port || 2083} · ${editingTask.mode === "overwrite" ? "覆盖" : "跳过"} · ${editingTask.schedule ? "已定时" : "手动"}`}
+              summary={`端口 ${editingTask.redirect_port || 2083} · ${editingTask.mode === "overwrite" ? "覆盖" : "跳过"} · ${editingTask.schedule ? "已定时" : "手动"}${editingTask.hexpool_exclude ? " · 不入 HexPool" : ""}`}
               contentClassName="space-y-4"
             >
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -521,6 +506,18 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
                   <Switch
                     checked={editingTask.download_metadata}
                     onCheckedChange={v => updateTask(editingIndex, "download_metadata", v)}
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
+                  <div className="min-w-0 flex-1">
+                    <div>加入 HexPool 共享池</div>
+                    <div className="text-[11px] text-muted-foreground">
+                      关闭后仅用于生成 STRM，不上报至 HexPool（适合私人视频、学习课程等非影视目录）
+                    </div>
+                  </div>
+                  <Switch
+                    checked={!editingTask.hexpool_exclude}
+                    onCheckedChange={v => updateTask(editingIndex, "hexpool_exclude", !v)}
                   />
                 </label>
                 <label className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
