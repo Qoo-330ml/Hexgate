@@ -2,6 +2,7 @@ package upload
 
 import (
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -10,6 +11,77 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"github.com/Qoo-330ml/Hexgate/pkg/strmpath"
 )
+
+type uploadDirFilter struct {
+	names       map[string]struct{}
+	relPrefixes []string
+}
+
+func newUploadDirFilter(dirs []string) uploadDirFilter {
+	normalized := gcfg.NormalizeDirRuleList(dirs)
+	if len(normalized) == 0 {
+		return uploadDirFilter{}
+	}
+	f := uploadDirFilter{}
+	for _, rule := range normalized {
+		lower := strings.ToLower(rule)
+		if strings.Contains(lower, "/") {
+			f.relPrefixes = append(f.relPrefixes, lower)
+			continue
+		}
+		if f.names == nil {
+			f.names = make(map[string]struct{}, len(normalized))
+		}
+		f.names[lower] = struct{}{}
+	}
+	return f
+}
+
+func (f uploadDirFilter) empty() bool {
+	return len(f.names) == 0 && len(f.relPrefixes) == 0
+}
+
+func (f uploadDirFilter) matchesRel(relPath string, isDir bool) bool {
+	if f.empty() {
+		return false
+	}
+	cleaned := strings.Trim(filepath.ToSlash(strings.TrimSpace(relPath)), "/")
+	if cleaned == "" || cleaned == "." {
+		return false
+	}
+	dirRel := cleaned
+	if !isDir {
+		dirRel = path.Dir(cleaned)
+		if dirRel == "." || dirRel == "/" || dirRel == "" {
+			return false
+		}
+	}
+	lowerDir := strings.ToLower(dirRel)
+	if len(f.names) > 0 {
+		for _, seg := range strings.Split(lowerDir, "/") {
+			if _, excluded := f.names[seg]; excluded {
+				return true
+			}
+		}
+	}
+	for _, prefix := range f.relPrefixes {
+		if lowerDir == prefix || strings.HasPrefix(lowerDir, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (f uploadDirFilter) matchesAbs(absRoot, absPath string, isDir bool) bool {
+	if f.empty() {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absPath)
+	if err != nil || rel == "." || rel == "" || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return false
+	}
+	return f.matchesRel(rel, isDir)
+}
 
 func uploadExtSet(exts []string) map[string]struct{} {
 	normalized := gcfg.NormalizeExtList(exts)
@@ -42,40 +114,45 @@ func shouldAbortUploadBatch(err error) bool {
 }
 
 func (u *Uploader) scanLocalFilesForTask(task gcfg.UploadTask) ([]FileEntry, error) {
-	return u.scanLocalFilesWithFilter(task.LocalPath, uploadExtSet(task.IncludeExts), uploadExtSet(task.ExcludeExts))
+	return u.scanLocalFilesWithFilter(task.LocalPath, uploadExtSet(task.IncludeExts), uploadExtSet(task.ExcludeExts), newUploadDirFilter(task.ExcludeDirs))
 }
 
-func (u *Uploader) scanLocalFilesWithFilter(localPath string, includeExts, excludeExts map[string]struct{}) ([]FileEntry, error) {
+func (u *Uploader) scanLocalFilesWithFilter(localPath string, includeExts, excludeExts map[string]struct{}, excludeDirs uploadDirFilter) ([]FileEntry, error) {
 	var entries []FileEntry
 
-	err := filepath.Walk(localPath, func(path string, info os.FileInfo, err error) error {
+	err := filepath.Walk(localPath, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			return nil
 		}
+		relPath, err := filepath.Rel(localPath, p)
+		if err != nil {
+			return err
+		}
 		if info.IsDir() {
+			if relPath != "." && excludeDirs.matchesRel(relPath, true) {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		if isIgnoredUploadFile(path) {
+		if excludeDirs.matchesRel(relPath, false) {
 			return nil
 		}
-		if !matchesUploadExtFilter(path, includeExts, excludeExts) {
+		if isIgnoredUploadFile(p) {
 			return nil
 		}
-
-		relPath, err := filepath.Rel(localPath, path)
-		if err != nil {
-			return err
+		if !matchesUploadExtFilter(p, includeExts, excludeExts) {
+			return nil
 		}
 
 		entries = append(entries, FileEntry{
 			RelPath: relPath,
-			AbsPath: path,
+			AbsPath: p,
 			Size:    info.Size(),
 			ModTime: info.ModTime(),
 			Status:  StatusPending,
@@ -93,6 +170,7 @@ func (u *Uploader) scanLocalPathsForTask(task gcfg.UploadTask, targetPaths []str
 	}
 	includeExts := uploadExtSet(task.IncludeExts)
 	excludeExts := uploadExtSet(task.ExcludeExts)
+	excludeDirs := newUploadDirFilter(task.ExcludeDirs)
 
 	seen := make(map[string]struct{}, len(targetPaths))
 	var entries []FileEntry
@@ -112,6 +190,9 @@ func (u *Uploader) scanLocalPathsForTask(task gcfg.UploadTask, targetPaths []str
 		}
 		relPath, relErr := filepath.Rel(absRoot, absFile)
 		if relErr != nil || relPath == "." || strings.HasPrefix(relPath, "..") || filepath.IsAbs(relPath) {
+			return
+		}
+		if excludeDirs.matchesRel(relPath, false) {
 			return
 		}
 		seen[absFile] = struct{}{}
@@ -144,11 +225,20 @@ func (u *Uploader) scanLocalPathsForTask(task gcfg.UploadTask, targetPaths []str
 			continue
 		}
 		if info.IsDir() {
+			if absPath != absRoot && excludeDirs.matchesAbs(absRoot, absPath, true) {
+				continue
+			}
 			_ = filepath.Walk(absPath, func(walkPath string, walkInfo os.FileInfo, walkErr error) error {
 				if walkErr != nil || walkInfo == nil {
 					return nil
 				}
-				if walkInfo.Mode()&os.ModeSymlink != 0 || walkInfo.IsDir() {
+				if walkInfo.Mode()&os.ModeSymlink != 0 {
+					return nil
+				}
+				if walkInfo.IsDir() {
+					if walkPath != absRoot && excludeDirs.matchesAbs(absRoot, walkPath, true) {
+						return filepath.SkipDir
+					}
 					return nil
 				}
 				addFile(walkPath, walkInfo)

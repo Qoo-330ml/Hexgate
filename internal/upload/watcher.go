@@ -19,6 +19,7 @@ type watchedUploadTask struct {
 	absLocalPath string
 	includeExts  map[string]struct{}
 	excludeExts  map[string]struct{}
+	excludeDirs  uploadDirFilter
 }
 
 type pendingUploadBatch struct {
@@ -170,9 +171,20 @@ func (w *Watcher) addWatchPaths() error {
 				w.logger.Warnf("监控路径不是目录，跳过: %s", localPath)
 				continue
 			}
+			absLocal, absErr := filepath.Abs(localPath)
+			if absErr != nil {
+				absLocal = localPath
+			}
+			dirFilter := newUploadDirFilter(task.ExcludeDirs)
 			filepath.Walk(localPath, func(path string, info os.FileInfo, err error) error {
 				if err != nil || info == nil || !info.IsDir() {
 					return nil
+				}
+				if path != localPath {
+					absDir, err := filepath.Abs(path)
+					if err == nil && dirFilter.matchesAbs(absLocal, absDir, true) {
+						return filepath.SkipDir
+					}
 				}
 				desiredPaths[path] = true
 				return nil
@@ -287,6 +299,7 @@ func (w *Watcher) refreshWatchedTasksLocked(cfg *gcfg.Config) {
 			absLocalPath: absLocal,
 			includeExts:  uploadExtSet(task.IncludeExts),
 			excludeExts:  uploadExtSet(task.ExcludeExts),
+			excludeDirs:  newUploadDirFilter(task.ExcludeDirs),
 		})
 	}
 	w.watchedTasks = tasks
@@ -294,10 +307,10 @@ func (w *Watcher) refreshWatchedTasksLocked(cfg *gcfg.Config) {
 }
 
 func (w *Watcher) findTaskIndices(localPath string) []int {
-	return w.findMatchingTaskIndices(localPath, false)
+	return w.findMatchingTaskIndices(localPath, false, false)
 }
 
-func (w *Watcher) findMatchingTaskIndices(localPath string, checkExtFilter bool) []int {
+func (w *Watcher) findMatchingTaskIndices(localPath string, isDir bool, checkExtFilter bool) []int {
 	w.mu.Lock()
 	loaded := w.tasksLoaded
 	tasks := w.watchedTasks
@@ -329,7 +342,10 @@ func (w *Watcher) findMatchingTaskIndices(localPath string, checkExtFilter bool)
 		if absPath != task.absLocalPath && !isSubPath(task.absLocalPath, absPath) {
 			continue
 		}
-		if checkExtFilter && !matchesUploadExtFilter(absPath, task.includeExts, task.excludeExts) {
+		if task.excludeDirs.matchesAbs(task.absLocalPath, absPath, isDir) {
+			continue
+		}
+		if checkExtFilter && !isDir && !matchesUploadExtFilter(absPath, task.includeExts, task.excludeExts) {
 			continue
 		}
 		indices = append(indices, task.index)
@@ -416,13 +432,17 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 		}
 
 		if info.IsDir() {
+			taskIndices := w.findMatchingTaskIndices(event.Name, true, false)
+			if len(taskIndices) == 0 {
+				return
+			}
 			w.watchDirectoryTree(event.Name)
-			w.queueTaskForPath(event.Name)
+			w.queueTaskIndicesForPath(taskIndices, event.Name)
 			w.logger.Infof("检测到新目录: %s", event.Name)
 			return
 		}
 
-		taskIndices := w.findMatchingTaskIndices(event.Name, true)
+		taskIndices := w.findMatchingTaskIndices(event.Name, false, true)
 		if len(taskIndices) == 0 {
 			return
 		}
@@ -445,7 +465,7 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 	}
 
 	if event.Has(fsnotify.Write) {
-		taskIndices := w.findMatchingTaskIndices(event.Name, true)
+		taskIndices := w.findMatchingTaskIndices(event.Name, false, true)
 		if len(taskIndices) == 0 {
 			return
 		}
@@ -571,7 +591,13 @@ func (w *Watcher) watchDirectoryTree(root string) {
 		existing[path] = true
 	}
 	if err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info == nil || !info.IsDir() || existing[path] {
+		if err != nil || info == nil || !info.IsDir() {
+			return nil
+		}
+		if len(w.findMatchingTaskIndices(path, true, false)) == 0 {
+			return filepath.SkipDir
+		}
+		if existing[path] {
 			return nil
 		}
 		if err := fw.Add(path); err != nil {
@@ -586,7 +612,11 @@ func (w *Watcher) watchDirectoryTree(root string) {
 }
 
 func (w *Watcher) queueTaskForPath(path string) {
-	taskIndices := w.findTaskIndices(path)
+	taskIndices := w.findMatchingTaskIndices(path, true, false)
+	w.queueTaskIndicesForPath(taskIndices, path)
+}
+
+func (w *Watcher) queueTaskIndicesForPath(taskIndices []int, path string) {
 	if len(taskIndices) == 0 {
 		return
 	}

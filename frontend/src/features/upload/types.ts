@@ -13,6 +13,7 @@ export interface UploadTask {
   strm_task_index: number
   include_exts?: string[]
   exclude_exts?: string[]
+  exclude_dirs?: string[]
   delete_after_upload?: boolean
   running: boolean
 }

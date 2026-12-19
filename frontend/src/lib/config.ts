@@ -200,6 +200,7 @@ export interface UploadTask {
   strm_task_index: number
   include_exts?: string[]
   exclude_exts?: string[]
+  exclude_dirs?: string[]
   delete_after_upload?: boolean
 }
 
@@ -488,6 +489,7 @@ const defaultUploadTask: UploadTask = {
   strm_task_index: -1,
   include_exts: [],
   exclude_exts: [],
+  exclude_dirs: [],
   delete_after_upload: false,
 }
 
@@ -845,6 +847,7 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
         ...e,
         include_exts: Array.isArray(e?.include_exts) ? e.include_exts : [],
         exclude_exts: Array.isArray(e?.exclude_exts) ? e.exclude_exts : [],
+        exclude_dirs: Array.isArray(e?.exclude_dirs) ? e.exclude_dirs : [],
         delete_after_upload: Boolean(e?.delete_after_upload),
       })) ?? [],
     },

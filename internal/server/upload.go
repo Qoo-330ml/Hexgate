@@ -34,6 +34,7 @@ func getUploadTasks(c *gin.Context) {
 		StrmTaskIndex     int      `json:"strm_task_index"`
 		IncludeExts       []string `json:"include_exts,omitempty"`
 		ExcludeExts       []string `json:"exclude_exts,omitempty"`
+		ExcludeDirs       []string `json:"exclude_dirs,omitempty"`
 		DeleteAfterUpload bool     `json:"delete_after_upload,omitempty"`
 		Running           bool     `json:"running"`
 	}
@@ -55,6 +56,7 @@ func getUploadTasks(c *gin.Context) {
 			StrmTaskIndex:     t.StrmTaskIndex,
 			IncludeExts:       t.IncludeExts,
 			ExcludeExts:       t.ExcludeExts,
+			ExcludeDirs:       t.ExcludeDirs,
 			DeleteAfterUpload: t.DeleteAfterUpload,
 			Running:           uploader.IsRunning(i),
 		})

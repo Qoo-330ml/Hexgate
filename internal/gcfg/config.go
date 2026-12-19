@@ -771,6 +771,7 @@ type UploadTask struct {
 	StrmTaskIndex     int      `yaml:"strm_task_index" json:"strm_task_index"`
 	IncludeExts       []string `yaml:"include_exts,omitempty" json:"include_exts,omitempty"`
 	ExcludeExts       []string `yaml:"exclude_exts,omitempty" json:"exclude_exts,omitempty"`
+	ExcludeDirs       []string `yaml:"exclude_dirs,omitempty" json:"exclude_dirs,omitempty"`
 	DeleteAfterUpload bool     `yaml:"delete_after_upload,omitempty" json:"delete_after_upload,omitempty"`
 }
 
@@ -797,6 +798,53 @@ func NormalizeExtList(exts []string) []string {
 			}
 			seen[ext] = struct{}{}
 			out = append(out, ext)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// NormalizeDirRuleList trims, normalizes slash separators, and deduplicates directory exclusion rules.
+func NormalizeDirRuleList(dirs []string) []string {
+	if len(dirs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(dirs))
+	out := make([]string, 0, len(dirs))
+	for _, raw := range dirs {
+		for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == ';' || r == '\n' || r == '\r'
+		}) {
+			cleaned := strings.ReplaceAll(strings.TrimSpace(part), "\\", "/")
+			cleaned = strings.Trim(cleaned, "/")
+			if cleaned == "" || cleaned == "." {
+				continue
+			}
+			segs := make([]string, 0, 4)
+			valid := true
+			for _, seg := range strings.Split(cleaned, "/") {
+				seg = strings.TrimSpace(seg)
+				if seg == "" || seg == "." {
+					continue
+				}
+				if seg == ".." {
+					valid = false
+					break
+				}
+				segs = append(segs, seg)
+			}
+			if !valid || len(segs) == 0 {
+				continue
+			}
+			rule := strings.Join(segs, "/")
+			key := strings.ToLower(rule)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, rule)
 		}
 	}
 	if len(out) == 0 {
@@ -1385,6 +1433,7 @@ func (c *Config) applyDefaults() {
 		}
 		c.Upload.Tasks[i].IncludeExts = NormalizeExtList(c.Upload.Tasks[i].IncludeExts)
 		c.Upload.Tasks[i].ExcludeExts = NormalizeExtList(c.Upload.Tasks[i].ExcludeExts)
+		c.Upload.Tasks[i].ExcludeDirs = NormalizeDirRuleList(c.Upload.Tasks[i].ExcludeDirs)
 	}
 	if len(c.FileManager.LocalRoots) == 0 {
 		c.FileManager.LocalRoots = []FileManagerRoot{

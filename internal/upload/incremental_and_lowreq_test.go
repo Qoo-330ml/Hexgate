@@ -595,3 +595,119 @@ strm:
 		t.Fatalf("expected onUploadDirComplete deduplicated to 1 call, got %d", got)
 	}
 }
+
+func TestExcludeDirsInScannerAndWatcher(t *testing.T) {
+	root := t.TempDir()
+	mustWrite := func(rel string) string {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return full
+	}
+
+	bdmvStream := mustWrite("MovieA/BDMV/STREAM/00001.m2ts")
+	eaDirFile := mustWrite("ShowB/@eaDir/ep01.mkv")
+	extrasFile := mustWrite("Movies/Extras/behind.mkv")
+	keepNamedBDMV := mustWrite("BDMV.mkv")
+	keepShow := mustWrite("ShowB/S01/ep01.mkv")
+
+	task := gcfg.UploadTask{
+		LocalPath:   root,
+		IncludeExts: []string{".mkv", ".m2ts"},
+		ExcludeDirs: []string{"BDMV", "@eaDir", "Movies/Extras"},
+	}
+
+	u := NewUploader("", zap.NewNop().Sugar())
+
+	// Full scan must exclude BDMV, @eaDir, and Movies/Extras, while keeping BDMV.mkv and ShowB/S01/ep01.mkv.
+	fullEntries, err := u.scanLocalFilesForTask(task)
+	if err != nil {
+		t.Fatalf("scanLocalFilesForTask failed: %v", err)
+	}
+	gotFull := make([]string, 0, len(fullEntries))
+	for _, e := range fullEntries {
+		gotFull = append(gotFull, filepath.ToSlash(e.RelPath))
+	}
+	if len(gotFull) != 2 || gotFull[0] != "BDMV.mkv" || gotFull[1] != "ShowB/S01/ep01.mkv" {
+		t.Fatalf("unexpected full scan entries: %v", gotFull)
+	}
+
+	// Incremental path scan must also skip excluded directories and files under them.
+	incEntries, err := u.scanLocalPathsForTask(task, []string{
+		filepath.Join(root, "MovieA", "BDMV"),
+		bdmvStream,
+		eaDirFile,
+		extrasFile,
+		keepNamedBDMV,
+		filepath.Join(root, "ShowB"),
+	})
+	if err != nil {
+		t.Fatalf("scanLocalPathsForTask failed: %v", err)
+	}
+	gotInc := make([]string, 0, len(incEntries))
+	for _, e := range incEntries {
+		gotInc = append(gotInc, filepath.ToSlash(e.RelPath))
+	}
+	if len(gotInc) != 2 || gotInc[0] != "BDMV.mkv" || gotInc[1] != "ShowB/S01/ep01.mkv" {
+		t.Fatalf("unexpected incremental scan entries: %v", gotInc)
+	}
+
+	// Watcher must not watch excluded directories and must ignore events inside excluded directories.
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	cfgYAML := fmt.Sprintf(`upload:
+  tasks:
+    - name: filtered-dirs
+      enabled: true
+      local_path: %q
+      remote_path: /video
+      watch: true
+      include_exts: [".mkv", ".m2ts"]
+      exclude_dirs: ["BDMV", "@eaDir", "Movies/Extras"]
+`, root)
+	if err := os.WriteFile(configPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	w := NewWatcher(configPath, zap.NewNop().Sugar(), nil)
+	if err := w.Start(); err != nil {
+		t.Fatalf("watcher Start failed: %v", err)
+	}
+	defer w.Stop()
+
+	for _, watched := range w.fw.WatchList() {
+		rel, relErr := filepath.Rel(root, watched)
+		if relErr != nil {
+			continue
+		}
+		slashed := strings.ToLower(filepath.ToSlash(rel))
+		if strings.Contains(slashed, "bdmv") || strings.Contains(slashed, "@eadir") || strings.HasPrefix(slashed, "movies/extras") {
+			t.Fatalf("excluded directory should not be watched: %s", watched)
+		}
+	}
+
+	// Events inside excluded dirs (or creating excluded dir) must not queue task.
+	w.handleEvent(fsnotify.Event{Name: filepath.Join(root, "MovieA", "BDMV"), Op: fsnotify.Create})
+	w.handleEvent(fsnotify.Event{Name: bdmvStream, Op: fsnotify.Create})
+	w.handleEvent(fsnotify.Event{Name: eaDirFile, Op: fsnotify.Write})
+	w.handleEvent(fsnotify.Event{Name: extrasFile, Op: fsnotify.Create})
+	w.mu.Lock()
+	if len(w.pending) != 0 {
+		w.mu.Unlock()
+		t.Fatalf("events under excluded dirs should not queue task, got pending=%v", w.pending)
+	}
+	w.mu.Unlock()
+
+	// File named BDMV.mkv at root and ShowB/S01/ep01.mkv must still queue normally.
+	w.handleEvent(fsnotify.Event{Name: keepNamedBDMV, Op: fsnotify.Create})
+	w.handleEvent(fsnotify.Event{Name: keepShow, Op: fsnotify.Create})
+	w.mu.Lock()
+	batch := w.pending[0]
+	w.mu.Unlock()
+	if batch == nil || batch.fullScan || len(batch.paths) != 2 {
+		t.Fatalf("expected 2 non-excluded paths queued, got %+v", batch)
+	}
+}

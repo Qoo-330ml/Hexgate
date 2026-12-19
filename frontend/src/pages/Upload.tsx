@@ -358,6 +358,11 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
                                 排除 {task.exclude_exts.length} 类后缀
                               </Badge>
                             )}
+                            {task.exclude_dirs && task.exclude_dirs.length > 0 && (
+                              <Badge variant="outline" title={`排除目录: ${task.exclude_dirs.join(", ")}`}>
+                                排除 {task.exclude_dirs.length} 个目录
+                              </Badge>
+                            )}
                             {isRunning && (
                               <Badge variant="blue">运行中</Badge>
                             )}

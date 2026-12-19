@@ -932,7 +932,7 @@ func (u *Uploader) skipFileFromUploadManifest(ctx context.Context, drv UploadDri
 }
 
 func (u *Uploader) scanLocalFiles(localPath string) ([]FileEntry, error) {
-	return u.scanLocalFilesWithFilter(localPath, nil, nil)
+	return u.scanLocalFilesWithFilter(localPath, nil, nil, uploadDirFilter{})
 }
 
 func (u *Uploader) pendingFilesAfterUploadHistory(ctx context.Context, drv UploadDriver, taskIndex int, task gcfg.UploadTask, localFiles []FileEntry, manifest *uploadManifest) []indexedFile {

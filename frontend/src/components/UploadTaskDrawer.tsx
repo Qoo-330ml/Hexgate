@@ -25,6 +25,7 @@ type UploadTaskConfig = ConfigData["upload"]["tasks"][number]
 
 const VIDEO_EXT_PRESET = [".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".ts", ".m2ts", ".rmvb", ".webm", ".iso"]
 const METADATA_EXT_PRESET = [".nfo", ".jpg", ".jpeg", ".png", ".webp", ".srt", ".ass", ".ssa", ".sub", ".sup", ".txt"]
+const EXCLUDE_DIR_PRESET = ["BDMV", "CERTIFICATE", "@eaDir", "#recycle", "extrafanart", "extrathumbs"]
 
 function parseExtInput(raw: string): string[] {
   const seen = new Set<string>()
@@ -36,6 +37,26 @@ function parseExtInput(raw: string): string[] {
     if (seen.has(ext)) continue
     seen.add(ext)
     out.push(ext)
+  }
+  return out
+}
+
+function parseDirRuleInput(raw: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const token of raw.split(/[,;\n\r]+/)) {
+    const cleaned = token
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^\/+|\/+$/g, "")
+    if (!cleaned || cleaned === ".") continue
+    const segs = cleaned.split("/").map(s => s.trim()).filter(s => s && s !== ".")
+    if (segs.length === 0 || segs.includes("..")) continue
+    const rule = segs.join("/")
+    const key = rule.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(rule)
   }
   return out
 }
@@ -53,6 +74,7 @@ const emptyTask = (nextNumber: number): UploadTaskConfig => ({
   strm_task_index: -1,
   include_exts: [],
   exclude_exts: [],
+  exclude_dirs: [],
   delete_after_upload: false,
 })
 
@@ -69,6 +91,7 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
   const [draft, setDraft] = useState<UploadTaskConfig>(() => emptyTask(1))
   const [includeExtsText, setIncludeExtsText] = useState("")
   const [excludeExtsText, setExcludeExtsText] = useState("")
+  const [excludeDirsText, setExcludeDirsText] = useState("")
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
 
@@ -90,10 +113,12 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
           setDraft(existing)
           setIncludeExtsText((existing.include_exts ?? []).join(", "))
           setExcludeExtsText((existing.exclude_exts ?? []).join(", "))
+          setExcludeDirsText((existing.exclude_dirs ?? []).join(", "))
         } else {
           setDraft(emptyTask(merged.upload.tasks.length + 1))
           setIncludeExtsText("")
           setExcludeExtsText("")
+          setExcludeDirsText("")
         }
       })
       .catch(err => {
@@ -132,6 +157,7 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
         ...draft,
         include_exts: parseExtInput(includeExtsText),
         exclude_exts: parseExtInput(excludeExtsText),
+        exclude_dirs: parseDirRuleInput(excludeDirsText),
         delete_after_upload: Boolean(draft.delete_after_upload),
       }
       const nextTasks = [...config.upload.tasks]
@@ -260,6 +286,7 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
               `冲突策略：${draft.conflict_mode === "overwrite" ? "覆盖" : "跳过已存在"}`,
               parseExtInput(includeExtsText).length > 0 ? `白名单 ${parseExtInput(includeExtsText).length} 项` : "",
               parseExtInput(excludeExtsText).length > 0 ? `黑名单 ${parseExtInput(excludeExtsText).length} 项` : "",
+              parseDirRuleInput(excludeDirsText).length > 0 ? `排除目录 ${parseDirRuleInput(excludeDirsText).length} 项` : "",
             ].filter(Boolean).join(" · ")}
           >
             <div className="space-y-4">
@@ -322,6 +349,30 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
                 />
                 <p className="text-[11px] text-muted-foreground">
                   黑名单中的文件不会触发监控、也不会被上传。
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <Label>排除目录（目录名或相对路径）</Label>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="h-6 px-2 text-[11px]"
+                    onClick={() => setExcludeDirsText(EXCLUDE_DIR_PRESET.join(", "))}
+                  >
+                    排除原盘/系统目录
+                  </Button>
+                </div>
+                <Input
+                  value={excludeDirsText}
+                  onChange={e => setExcludeDirsText(e.target.value)}
+                  placeholder="BDMV, CERTIFICATE, @eaDir, #recycle, extrafanart"
+                  className="font-mono text-xs"
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  逗号或分号分隔；填目录名可全局排除任意层级的同名目录，填相对路径（如 Movies/Extras）可精确排除子树，同时跳过目录监听。
                 </p>
               </div>
             </div>
