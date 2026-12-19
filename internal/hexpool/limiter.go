@@ -213,6 +213,8 @@ func (c *DownloadURLCache) Get(driverName, pickCode, ua string) (*vfs.DownloadIn
 const (
 	maxDynamicDownloadURLTTL   = 45 * time.Minute
 	downloadURLExpirySafetyGap = 5 * time.Minute
+	maxDownloadURLEntries      = 1024
+	maxReceiveDirCacheEntries  = 256
 )
 
 func computeDownloadURLExpiry(rawURL string, now time.Time, fallbackTTL time.Duration) time.Time {
@@ -248,14 +250,28 @@ func (c *DownloadURLCache) Set(driverName, pickCode, ua string, info *vfs.Downlo
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
-	if len(c.entries) > 512 {
-		for k, v := range c.entries {
-			if now.After(v.expiresAt) {
-				delete(c.entries, k)
+	k := c.key(driverName, pickCode, ua)
+	if len(c.entries) >= maxDownloadURLEntries {
+		if _, exists := c.entries[k]; !exists {
+			for ek, v := range c.entries {
+				if now.After(v.expiresAt) {
+					delete(c.entries, ek)
+				}
+			}
+			if len(c.entries) >= maxDownloadURLEntries {
+				evictTarget := maxDownloadURLEntries / 10
+				evicted := 0
+				for ek := range c.entries {
+					delete(c.entries, ek)
+					evicted++
+					if evicted >= evictTarget {
+						break
+					}
+				}
 			}
 		}
 	}
-	c.entries[c.key(driverName, pickCode, ua)] = downloadURLCacheEntry{
+	c.entries[k] = downloadURLCacheEntry{
 		info: &vfs.DownloadInfo{
 			URL:    info.URL,
 			Header: cloneHeader(info.Header),
@@ -323,10 +339,31 @@ func (c *receiveDirCache) SetDir(key string, dir *vfs.File) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := time.Now()
+	if len(c.dirs) >= maxReceiveDirCacheEntries {
+		if _, exists := c.dirs[key]; !exists {
+			for ek, v := range c.dirs {
+				if now.After(v.expiresAt) {
+					delete(c.dirs, ek)
+				}
+			}
+			if len(c.dirs) >= maxReceiveDirCacheEntries {
+				evictTarget := maxReceiveDirCacheEntries / 4
+				evicted := 0
+				for ek := range c.dirs {
+					delete(c.dirs, ek)
+					evicted++
+					if evicted >= evictTarget {
+						break
+					}
+				}
+			}
+		}
+	}
 	cp := *dir
 	c.dirs[key] = cachedReceiveDir{
 		dir:       &cp,
-		expiresAt: time.Now().Add(c.ttl),
+		expiresAt: now.Add(c.ttl),
 	}
 }
 
@@ -362,13 +399,34 @@ func (c *receiveDirCache) SetSHA1Map(listKey string, items map[string]string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := time.Now()
+	if len(c.existing) >= maxReceiveDirCacheEntries {
+		if _, exists := c.existing[listKey]; !exists {
+			for ek, v := range c.existing {
+				if now.After(v.expiresAt) {
+					delete(c.existing, ek)
+				}
+			}
+			if len(c.existing) >= maxReceiveDirCacheEntries {
+				evictTarget := maxReceiveDirCacheEntries / 4
+				evicted := 0
+				for ek := range c.existing {
+					delete(c.existing, ek)
+					evicted++
+					if evicted >= evictTarget {
+						break
+					}
+				}
+			}
+		}
+	}
 	copied := make(map[string]string, len(items))
 	for k, v := range items {
 		copied[k] = v
 	}
 	c.existing[listKey] = cachedReceiveSHA1s{
 		items:     copied,
-		expiresAt: time.Now().Add(c.ttl),
+		expiresAt: now.Add(c.ttl),
 	}
 }
 

@@ -455,9 +455,10 @@ func recheckEmbySegmentsHandler(c *gin.Context) {
 		}
 	}
 
+	existingByItem, _ := store.MediaSegments.ListByItemIDs(store.DB, targetIDs)
 	enqueued := 0
 	for _, itemID := range targetIDs {
-		existing, _ := store.MediaSegments.ListByItemID(store.DB, itemID)
+		existing := existingByItem[itemID]
 		job := &database.SegmentBackfillQueue{
 			ItemID:      itemID,
 			Reason:      "manual_recheck",

@@ -141,18 +141,18 @@ func (m *Manager) pushPublishedItemsToGateway(
 	return nil
 }
 
-func (m *Manager) upsertObservedVideoWithDB(
-	db *gorm.DB,
+func prepareObservedVideo(
 	driverName string,
 	fullPath string,
 	fileName string,
 	fileSize int64,
 	pickCode string,
 	rawSHA1 string,
+	publishOrigin string,
 	now time.Time,
 	filter *PublishFilter,
 	summary *PublishSyncSummary,
-) (*database.HexPoolPublishedFile, bool) {
+) (database.HexPoolPublishedFile, bool) {
 	cleanPath := normalizeDirPath(fullPath)
 	name := strings.TrimSpace(fileName)
 	if name == "" && cleanPath != "" {
@@ -160,19 +160,19 @@ func (m *Manager) upsertObservedVideoWithDB(
 	}
 	if !isShareableVideoFile(name) {
 		summary.Skipped++
-		return nil, false
+		return database.HexPoolPublishedFile{}, false
 	}
 	if fileSize <= 0 || strings.TrimSpace(pickCode) == "" {
 		summary.Skipped++
-		return nil, false
+		return database.HexPoolPublishedFile{}, false
 	}
 	shaNorm, err := hexpoolproto.ValidateSHA1(rawSHA1)
 	if err != nil {
 		summary.Skipped++
-		return nil, false
+		return database.HexPoolPublishedFile{}, false
 	}
 	meta := inferVideoMetaFromPath(cleanPath, name)
-	item := &database.HexPoolPublishedFile{
+	item := database.HexPoolPublishedFile{
 		DriverName:    strings.TrimSpace(driverName),
 		SHA1:          shaNorm,
 		FileSize:      fileSize,
@@ -187,18 +187,37 @@ func (m *Manager) upsertObservedVideoWithDB(
 		Quality:       meta.Quality,
 		Source:        meta.Source,
 		VideoCodec:    meta.VideoCodec,
-		PublishOrigin: "strm",
+		PublishOrigin: publishOrigin,
 		PublishedAt:   now,
 		Enabled:       true,
 	}
 	if filter != nil {
-		filter.EnrichItem(item)
+		filter.EnrichItem(&item)
 		if !filter.AllowFile(cleanPath, name, fileSize, meta, item.TMDBID) {
 			summary.Skipped++
-			return nil, false
+			return database.HexPoolPublishedFile{}, false
 		}
 	}
-	if uerr := m.store.HexPool.UpsertPublished(db, item); uerr != nil {
+	return item, true
+}
+
+func (m *Manager) upsertObservedVideoWithDB(
+	db *gorm.DB,
+	driverName string,
+	fullPath string,
+	fileName string,
+	fileSize int64,
+	pickCode string,
+	rawSHA1 string,
+	now time.Time,
+	filter *PublishFilter,
+	summary *PublishSyncSummary,
+) (*database.HexPoolPublishedFile, bool) {
+	item, ok := prepareObservedVideo(driverName, fullPath, fileName, fileSize, pickCode, rawSHA1, "strm", now, filter, summary)
+	if !ok {
+		return nil, false
+	}
+	if uerr := m.store.HexPool.UpsertPublished(db, &item); uerr != nil {
 		summary.Skipped++
 		return nil, false
 	}
@@ -207,7 +226,7 @@ func (m *Manager) upsertObservedVideoWithDB(
 		return nil, false
 	}
 	summary.Scanned++
-	return item, true
+	return &item, true
 }
 
 func (m *Manager) upsertObservedVideo(
@@ -328,6 +347,7 @@ func (m *Manager) IngestStrmSync(ctx context.Context, input StrmSyncInput) (summ
 	if input.FullScope {
 		seenSHA1s := make(map[string]struct{}, len(input.Added))
 		upsertedItems := make([]database.HexPoolPublishedFile, 0, len(input.Added))
+		batchBuf := make([]database.HexPoolPublishedFile, 0, upsertTxBatchSize)
 		for start := 0; start < len(input.Added); start += upsertTxBatchSize {
 			if err := ctx.Err(); err != nil {
 				return summary, err
@@ -336,25 +356,33 @@ func (m *Manager) IngestStrmSync(ctx context.Context, input StrmSyncInput) (summ
 			if end > len(input.Added) {
 				end = len(input.Added)
 			}
-			chunk := input.Added[start:end]
-			if err := m.store.DB.Transaction(func(tx *gorm.DB) error {
-				for _, obs := range chunk {
-					fullPath := normalizeDirPath(obs.Path)
-					if fullPath == "" || !isPathInScope(fullPath, scopePath) {
-						continue
-					}
-					item, ok := m.upsertObservedVideoWithDB(tx, driverName, fullPath, obs.Name, obs.Size, obs.PickCode, obs.Sha1, now, filter, summary)
-					if !ok {
-						continue
-					}
-					if _, dup := seenSHA1s[item.SHA1]; !dup {
-						seenSHA1s[item.SHA1] = struct{}{}
-						upsertedItems = append(upsertedItems, *item)
-					}
+			batchBuf = batchBuf[:0]
+			for _, obs := range input.Added[start:end] {
+				fullPath := normalizeDirPath(obs.Path)
+				if fullPath == "" || !isPathInScope(fullPath, scopePath) {
+					continue
 				}
-				return nil
-			}); err != nil {
+				if item, ok := prepareObservedVideo(driverName, fullPath, obs.Name, obs.Size, obs.PickCode, obs.Sha1, "strm", now, filter, summary); ok {
+					batchBuf = append(batchBuf, item)
+				}
+			}
+			if len(batchBuf) == 0 {
+				continue
+			}
+			persisted, err := m.store.HexPool.UpsertPublishedBatch(m.store.DB, batchBuf)
+			if err != nil {
 				return summary, err
+			}
+			for _, item := range persisted {
+				if !item.Enabled {
+					summary.Skipped++
+					continue
+				}
+				summary.Scanned++
+				if _, dup := seenSHA1s[item.SHA1]; !dup {
+					seenSHA1s[item.SHA1] = struct{}{}
+					upsertedItems = append(upsertedItems, item)
+				}
 			}
 		}
 
@@ -567,7 +595,8 @@ func (m *Manager) scanAndReconcileSingleScopeLocked(
 	}
 
 	seenSHA1s := make(map[string]struct{})
-	truncated, err := m.scan115PathRecursive(ctx, drv, resolvedName, scopePath, "strm", now, filter, summary, seenSHA1s, nil)
+	var scannedItems []database.HexPoolPublishedFile
+	truncated, err := m.scan115PathRecursive(ctx, drv, resolvedName, scopePath, "strm", now, filter, summary, seenSHA1s, nil, &scannedItems)
 	if err != nil {
 		return err
 	}
@@ -588,7 +617,7 @@ func (m *Manager) scanAndReconcileSingleScopeLocked(
 			return perr
 		}
 	}
-	if err := m.pushEnabledToGateway(ctx, cfg, summary); err != nil {
+	if err := m.pushPublishedItemsToGateway(ctx, cfg, scannedItems, summary); err != nil {
 		return err
 	}
 	m.markScopeSynced(resolvedName, scopePath, now)
@@ -704,6 +733,8 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 	sort.Strings(driverNames)
 
 	anyScanned := false
+	scannedPushSeen := make(map[string]struct{})
+	var scannedPushItems []database.HexPoolPublishedFile
 	for _, resolvedName := range driverNames {
 		grp := groupsByName[resolvedName]
 		validDirs := collapseNestedPaths(grp.paths)
@@ -717,6 +748,7 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 			return summary, err
 		}
 		outOfScope := make([]database.HexPoolPublishedFile, 0)
+		keptExisting := make([]database.HexPoolPublishedFile, 0, len(existing))
 		dbLatestByDir := make(map[string]time.Time, len(validDirs))
 		for _, row := range existing {
 			inAny := false
@@ -734,6 +766,8 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 			}
 			if !inAny || !filter.AllowPublishedRow(row) {
 				outOfScope = append(outOfScope, row)
+			} else {
+				keptExisting = append(keptExisting, row)
 			}
 		}
 		if len(outOfScope) > 0 {
@@ -764,31 +798,37 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 
 		for _, dirPath := range staleDirs {
 			seenSHA1s := make(map[string]struct{})
+			var dirItems []database.HexPoolPublishedFile
 			dirSummary := &PublishSyncSummary{}
-			trunc, serr := m.scan115PathRecursive(ctx, grp.drv, resolvedName, dirPath, "strm", now, filter, dirSummary, seenSHA1s, nil)
+			trunc, serr := m.scan115PathRecursive(ctx, grp.drv, resolvedName, dirPath, "strm", now, filter, dirSummary, seenSHA1s, nil, &dirItems)
 			summary.Scanned += dirSummary.Scanned
 			summary.Skipped += dirSummary.Skipped
 			if serr != nil {
 				return summary, serr
 			}
+			for _, item := range dirItems {
+				if _, dup := scannedPushSeen[item.SHA1]; !dup {
+					scannedPushSeen[item.SHA1] = struct{}{}
+					scannedPushItems = append(scannedPushItems, item)
+				}
+			}
 			if trunc {
 				summary.Truncated = true
 			} else {
-				curRows, lerr := m.store.HexPool.ListEnabledPublishedByOrigins(m.store.DB, resolvedName, nil)
-				if lerr != nil {
-					return summary, lerr
-				}
+				// 复用本次已加载的 keptExisting 过滤本目录存量行，免去每个过期目录重复全表 SELECT。
 				scopedRows := make([]database.HexPoolPublishedFile, 0)
-				for _, row := range curRows {
+				for _, row := range keptExisting {
 					if isPathInScope(row.FilePath, dirPath) {
 						scopedRows = append(scopedRows, row)
 					}
 				}
-				gwCtx, gwCancel := m.deriveGatewayPhaseContext(ctx, syncStart)
-				err := m.prunePublishedRows(gwCtx, cfg, scopedRows, seenSHA1s, summary)
-				gwCancel()
-				if err != nil {
-					return summary, err
+				if len(scopedRows) > 0 {
+					gwCtx, gwCancel := m.deriveGatewayPhaseContext(ctx, syncStart)
+					err := m.prunePublishedRows(gwCtx, cfg, scopedRows, seenSHA1s, summary)
+					gwCancel()
+					if err != nil {
+						return summary, err
+					}
 				}
 			}
 			m.markScopeSynced(resolvedName, dirPath, now)
@@ -804,12 +844,11 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 		didWork = true
 	}
 
-	if anyScanned {
-		if err := m.pushEnabledToGateway(gwCtx, cfg, summary); err != nil {
+	if anyScanned && len(scannedPushItems) > 0 {
+		if err := m.pushPublishedItemsToGateway(gwCtx, cfg, scannedPushItems, summary); err != nil {
 			return summary, err
 		}
-	} else {
-		summary.LocalEnabled = int(m.store.HexPool.CountEnabledPublished(m.store.DB))
 	}
+	summary.LocalEnabled = int(m.store.HexPool.CountEnabledPublished(m.store.DB))
 	return summary, nil
 }

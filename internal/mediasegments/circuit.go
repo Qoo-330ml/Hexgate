@@ -14,9 +14,10 @@ const (
 	CircuitCategoryRateLimit = "rate_limit"
 	CircuitCategoryAuth      = "auth"
 
-	transientFailureThreshold = 3
-	authOpenWindow            = 30 * time.Minute
-	rateLimitDefaultWindow    = 10 * time.Minute
+	transientFailureThreshold    = 3
+	authOpenWindow               = 30 * time.Minute
+	rateLimitDefaultWindow       = 10 * time.Minute
+	healthySuccessPersistWindow  = 30 * time.Second
 )
 
 // CircuitBreaker 为 introdb / todb 等外部片头数据源独立维护熔断状态。
@@ -46,9 +47,26 @@ func (cb *CircuitBreaker) RecordSuccess(source string, now time.Time) {
 	if cb == nil || cb.store == nil || cb.store.DB == nil || cb.store.MediaSegments == nil {
 		return
 	}
+	source = strings.ToLower(strings.TrimSpace(source))
+	if source == "" {
+		return
+	}
+	// 当数据源已处于健康关闭态且距上次成功落库未满 30 秒时，跳过重复 SQLite 写入。
+	if prev, err := cb.store.MediaSegments.GetCircuitState(cb.store.DB, source); err == nil && prev != nil {
+		if prev.ConsecutiveFailures == 0 &&
+			prev.OpenUntil == nil &&
+			prev.Category == "" &&
+			prev.LastStatusCode == http.StatusOK &&
+			prev.LastSuccessAt != nil {
+			elapsed := now.Sub(*prev.LastSuccessAt)
+			if elapsed >= 0 && elapsed < healthySuccessPersistWindow {
+				return
+			}
+		}
+	}
 	t := now
 	_ = cb.store.MediaSegments.UpsertCircuitState(cb.store.DB, &database.SegmentSourceCircuitState{
-		Source:              strings.ToLower(strings.TrimSpace(source)),
+		Source:              source,
 		Category:            "",
 		ConsecutiveFailures: 0,
 		OpenUntil:           nil,

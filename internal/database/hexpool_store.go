@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // HexPoolPublishedFile is the local explicit allowlist of cloud files authorized for
@@ -94,6 +95,218 @@ func (s *HexPoolStore) UpsertPublished(db *gorm.DB, item *HexPoolPublishedFile) 
 		return err
 	}
 	return db.Create(item).Error
+}
+
+const (
+	hexPoolSQLInChunkSize     = 400
+	hexPoolUpsertRowBatchSize = 45 // 45 rows * 21 cols = 945 bind vars (< SQLite 999 legacy limit)
+)
+
+// UpsertPublishedBatch upserts a slice of published files in bulk while preserving the exact
+// conflict semantics of UpsertPublished (user_disabled override, existing TMDB metadata when
+// incoming tmdb_id==0, and existing publish_origin when incoming is empty).
+// Returns the deduplicated, merged items actually persisted (caller can inspect item.Enabled).
+func (s *HexPoolStore) UpsertPublishedBatch(db *gorm.DB, items []HexPoolPublishedFile) ([]HexPoolPublishedFile, error) {
+	if db == nil || len(items) == 0 {
+		return nil, nil
+	}
+
+	type pubKey struct {
+		driver string
+		sha1   string
+	}
+	// Deduplicate within the batch using last-wins semantics (matching sequential UpsertPublished).
+	dedupIndex := make(map[pubKey]int, len(items))
+	merged := make([]HexPoolPublishedFile, 0, len(items))
+	for _, item := range items {
+		item.SHA1 = strings.ToUpper(strings.TrimSpace(item.SHA1))
+		item.DriverName = strings.TrimSpace(item.DriverName)
+		item.PublishOrigin = strings.ToLower(strings.TrimSpace(item.PublishOrigin))
+		k := pubKey{driver: item.DriverName, sha1: item.SHA1}
+		if idx, exists := dedupIndex[k]; exists {
+			prev := merged[idx]
+			if item.TMDBID == 0 && prev.TMDBID != 0 {
+				item.TMDBID = prev.TMDBID
+				if prev.TMDBTitle != "" {
+					item.TMDBTitle = prev.TMDBTitle
+				}
+				if prev.TMDBYear != 0 {
+					item.TMDBYear = prev.TMDBYear
+				}
+				if prev.MediaType != "" {
+					item.MediaType = prev.MediaType
+				}
+			}
+			if item.PublishOrigin == "" && prev.PublishOrigin != "" {
+				item.PublishOrigin = prev.PublishOrigin
+			}
+			merged[idx] = item
+		} else {
+			dedupIndex[k] = len(merged)
+			merged = append(merged, item)
+		}
+	}
+
+	// Group indices by driver_name so we can bulk-fetch existing conflict rows via (driver_name, sha1 IN ...).
+	byDriver := make(map[string][]int, 2)
+	for i := range merged {
+		byDriver[merged[i].DriverName] = append(byDriver[merged[i].DriverName], i)
+	}
+
+	type existingMeta struct {
+		ID            uint
+		DriverName    string
+		SHA1          string
+		UserDisabled  bool
+		TMDBID        int
+		TMDBTitle     string
+		TMDBYear      int
+		MediaType     string
+		PublishOrigin string
+		CreatedAt     time.Time
+	}
+
+	now := time.Now()
+	err := db.Transaction(func(tx *gorm.DB) error {
+		for driverName, idxs := range byDriver {
+			for start := 0; start < len(idxs); start += hexPoolSQLInChunkSize {
+				end := start + hexPoolSQLInChunkSize
+				if end > len(idxs) {
+					end = len(idxs)
+				}
+				chunkIdxs := idxs[start:end]
+				sha1s := make([]string, len(chunkIdxs))
+				for i, idx := range chunkIdxs {
+					sha1s[i] = merged[idx].SHA1
+				}
+				var existingRows []existingMeta
+				if err := tx.Model(&HexPoolPublishedFile{}).
+					Select("id, driver_name, sha1, user_disabled, tmdb_id, tmdb_title, tmdb_year, media_type, publish_origin, created_at").
+					Where("driver_name = ? AND sha1 IN ?", driverName, sha1s).
+					Find(&existingRows).Error; err != nil {
+					return err
+				}
+				if len(existingRows) == 0 {
+					continue
+				}
+				existingBySHA1 := make(map[string]existingMeta, len(existingRows))
+				for _, r := range existingRows {
+					existingBySHA1[r.SHA1] = r
+				}
+				for _, idx := range chunkIdxs {
+					ex, ok := existingBySHA1[merged[idx].SHA1]
+					if !ok {
+						continue
+					}
+					item := &merged[idx]
+					item.ID = ex.ID
+					item.CreatedAt = ex.CreatedAt
+					if ex.UserDisabled {
+						item.UserDisabled = true
+						item.Enabled = false
+					}
+					if item.TMDBID == 0 {
+						item.TMDBID = ex.TMDBID
+						if ex.TMDBTitle != "" {
+							item.TMDBTitle = ex.TMDBTitle
+						}
+						if ex.TMDBYear != 0 {
+							item.TMDBYear = ex.TMDBYear
+						}
+						if ex.MediaType != "" {
+							item.MediaType = ex.MediaType
+						}
+					}
+					if item.PublishOrigin == "" && ex.PublishOrigin != "" {
+						item.PublishOrigin = ex.PublishOrigin
+					}
+				}
+			}
+		}
+
+		for i := range merged {
+			if merged[i].CreatedAt.IsZero() {
+				merged[i].CreatedAt = now
+			}
+			merged[i].UpdatedAt = now
+		}
+
+		return tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "driver_name"}, {Name: "sha1"}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"file_size", "file_name", "file_path", "pick_code",
+				"media_type", "tmdb_id", "tmdb_title", "tmdb_year",
+				"season", "episode", "quality", "source", "video_codec",
+				"publish_origin", "published_at", "enabled", "user_disabled", "updated_at",
+			}),
+		}).CreateInBatches(&merged, hexPoolUpsertRowBatchSize).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	return merged, nil
+}
+
+// FindOtherEnabledSHA1Set returns the subset of sha1s that still have at least one
+// enabled row whose ID is not in excludeIDs.
+func (s *HexPoolStore) FindOtherEnabledSHA1Set(db *gorm.DB, sha1s []string, excludeIDs map[uint]struct{}) (map[string]struct{}, error) {
+	out := make(map[string]struct{})
+	if db == nil || len(sha1s) == 0 {
+		return out, nil
+	}
+	type row struct {
+		ID   uint
+		SHA1 string
+	}
+	for start := 0; start < len(sha1s); start += hexPoolSQLInChunkSize {
+		end := start + hexPoolSQLInChunkSize
+		if end > len(sha1s) {
+			end = len(sha1s)
+		}
+		var rows []row
+		if err := db.Model(&HexPoolPublishedFile{}).
+			Select("id, sha1").
+			Where("enabled = ? AND sha1 IN ?", true, sha1s[start:end]).
+			Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			if _, excluded := excludeIDs[r.ID]; excluded {
+				continue
+			}
+			out[strings.ToUpper(strings.TrimSpace(r.SHA1))] = struct{}{}
+		}
+	}
+	return out, nil
+}
+
+// DisablePublishedBatch marks all rows with the given IDs as enabled=false in chunked SQL updates.
+func (s *HexPoolStore) DisablePublishedBatch(db *gorm.DB, ids []uint) (int64, error) {
+	if db == nil || len(ids) == 0 {
+		return 0, nil
+	}
+	var total int64
+	now := time.Now()
+	err := db.Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(ids); start += hexPoolSQLInChunkSize {
+			end := start + hexPoolSQLInChunkSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+			res := tx.Model(&HexPoolPublishedFile{}).
+				Where("id IN ?", ids[start:end]).
+				Updates(map[string]any{
+					"enabled":    false,
+					"updated_at": now,
+				})
+			if res.Error != nil {
+				return res.Error
+			}
+			total += res.RowsAffected
+		}
+		return nil
+	})
+	return total, err
 }
 
 func (s *HexPoolStore) FindEnabledBySHA1(db *gorm.DB, sha1 string) (*HexPoolPublishedFile, error) {

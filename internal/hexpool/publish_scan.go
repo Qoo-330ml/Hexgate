@@ -12,8 +12,6 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
-	"github.com/Qoo-330ml/Hexgate/pkg/hexpoolproto"
-	"gorm.io/gorm"
 )
 
 const (
@@ -48,8 +46,9 @@ var (
 	reYear          = regexp.MustCompile(`(?:^|[\s.(\[_-])((?:19|20)\d{2})(?:$|[\s.)\]_-])`)
 	reQuality       = regexp.MustCompile(`(?i)\b(2160p|4k|uhd|1080p|1080i|720p|480p)\b`)
 	reSource        = regexp.MustCompile(`(?i)\b(remux|blu-?ray|bdrip|web-?dl|webrip|hdtv|dvdrip)\b`)
-	reCodec         = regexp.MustCompile(`(?i)\b(hevc|h\.?265|x265|h\.?264|avc|x264|av1)\b`)
-	reCleanSuffix   = regexp.MustCompile(`(?i)(?:\bS\d{1,2}E\d{1,4}\b|\bEP?\d{1,3}\b|\b(?:2160p|4k|uhd|1080p|720p|remux|blu-?ray|web-?dl|webrip|hevc|x265|h\.?265|x264|h\.?264|avc|hdr\d*|dv|ddp[\d.]*|aac|dts|atmos)\b).*$`)
+	reCodec            = regexp.MustCompile(`(?i)\b(hevc|h\.?265|x265|h\.?264|avc|x264|av1)\b`)
+	reCleanSuffix      = regexp.MustCompile(`(?i)(?:\bS\d{1,2}E\d{1,4}\b|\bEP?\d{1,3}\b|\b(?:2160p|4k|uhd|1080p|720p|remux|blu-?ray|web-?dl|webrip|hevc|x265|h\.?265|x264|h\.?264|avc|hdr\d*|dv|ddp[\d.]*|aac|dts|atmos)\b).*$`)
+	titleTokenReplacer = strings.NewReplacer(".", " ", "_", " ", "[", " ", "]", " ", "(", " ", ")", " ")
 )
 
 func normalizeDirPath(p string) string {
@@ -171,7 +170,7 @@ func cleanTitleToken(raw string) string {
 	if idx := reYear.FindStringIndex(s); idx != nil && idx[0] > 0 {
 		s = s[:idx[0]]
 	}
-	s = strings.NewReplacer(".", " ", "_", " ", "[", " ", "]", " ", "(", " ", ")", " ").Replace(s)
+	s = titleTokenReplacer.Replace(s)
 	s = strings.Join(strings.Fields(s), " ")
 	return strings.Trim(s, "- ")
 }
@@ -210,6 +209,7 @@ func (m *Manager) scan115PathRecursive(
 	summary *PublishSyncSummary,
 	seenSHA1s map[string]struct{},
 	knownDirs map[string]string,
+	collectedItems ...*[]database.HexPoolPublishedFile,
 ) (bool, error) {
 	cleanPath := normalizeDirPath(targetPath)
 	if cleanPath == "" {
@@ -245,66 +245,54 @@ func (m *Manager) scan115PathRecursive(
 		return false, fmt.Errorf("115 路径 %s 不存在", cleanPath)
 	}
 
-	upsertFileWithDB := func(db *gorm.DB, f vfs.File, fullPath string) {
-		if f.IsDir() || !isShareableVideoFile(f.Name) {
-			summary.Skipped++
-			return
+	var collectedOut *[]database.HexPoolPublishedFile
+	if len(collectedItems) > 0 {
+		collectedOut = collectedItems[0]
+	}
+
+	flushBatch := func(batch []database.HexPoolPublishedFile) error {
+		if len(batch) == 0 {
+			return nil
 		}
-		if f.Size <= 0 || strings.TrimSpace(f.PickCode) == "" {
-			summary.Skipped++
-			return
+		persisted, uerr := m.store.HexPool.UpsertPublishedBatch(m.store.DB, batch)
+		if uerr != nil {
+			return uerr
 		}
-		shaNorm, serr := hexpoolproto.ValidateSHA1(f.Sha1)
-		if serr != nil {
-			summary.Skipped++
-			return
-		}
-		meta := inferVideoMetaFromPath(fullPath, f.Name)
-		item := &database.HexPoolPublishedFile{
-			DriverName:    resolvedDriverName,
-			SHA1:          shaNorm,
-			FileSize:      f.Size,
-			FileName:      f.Name,
-			FilePath:      fullPath,
-			PickCode:      strings.TrimSpace(f.PickCode),
-			MediaType:     meta.MediaType,
-			TMDBTitle:     meta.Title,
-			TMDBYear:      meta.Year,
-			Season:        meta.Season,
-			Episode:       meta.Episode,
-			Quality:       meta.Quality,
-			Source:        meta.Source,
-			VideoCodec:    meta.VideoCodec,
-			PublishOrigin: publishOrigin,
-			PublishedAt:   now,
-			Enabled:       true,
-		}
-		if filter != nil {
-			filter.EnrichItem(item)
-			if !filter.AllowFile(fullPath, f.Name, f.Size, meta, item.TMDBID) {
-				summary.Skipped++
-				return
-			}
-		}
-		if uerr := m.store.HexPool.UpsertPublished(db, item); uerr == nil {
+		for _, item := range persisted {
 			if !item.Enabled {
 				summary.Skipped++
-				return
+				continue
 			}
 			summary.Scanned++
+			isNewSeen := true
 			if seenSHA1s != nil {
-				seenSHA1s[shaNorm] = struct{}{}
+				if _, dup := seenSHA1s[item.SHA1]; dup {
+					isNewSeen = false
+				} else {
+					seenSHA1s[item.SHA1] = struct{}{}
+				}
 			}
-		} else {
-			summary.Skipped++
+			if collectedOut != nil && isNewSeen {
+				*collectedOut = append(*collectedOut, item)
+			}
 		}
+		return nil
 	}
-	upsertFile := func(f vfs.File, fullPath string) {
-		upsertFileWithDB(m.store.DB, f, fullPath)
+
+	prepareScanFile := func(f vfs.File, fullPath string) (database.HexPoolPublishedFile, bool) {
+		if f.IsDir() {
+			summary.Skipped++
+			return database.HexPoolPublishedFile{}, false
+		}
+		return prepareObservedVideo(resolvedDriverName, fullPath, f.Name, f.Size, f.PickCode, f.Sha1, publishOrigin, now, filter, summary)
 	}
 
 	if !entry.IsDir() {
-		upsertFile(*entry, cleanPath)
+		if item, ok := prepareScanFile(*entry, cleanPath); ok {
+			if ferr := flushBatch([]database.HexPoolPublishedFile{item}); ferr != nil {
+				summary.Skipped++
+			}
+		}
 		return false, nil
 	}
 
@@ -331,6 +319,7 @@ func (m *Manager) scan115PathRecursive(
 	}
 
 	ingestFlatBatch := func(flatFiles []vfs.File) error {
+		batchBuf := make([]database.HexPoolPublishedFile, 0, upsertTxBatchSize)
 		for start := 0; start < len(flatFiles); start += upsertTxBatchSize {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -339,18 +328,18 @@ func (m *Manager) scan115PathRecursive(
 			if end > len(flatFiles) {
 				end = len(flatFiles)
 			}
-			chunk := flatFiles[start:end]
-			if err := m.store.DB.Transaction(func(tx *gorm.DB) error {
-				for _, child := range chunk {
-					fullPath := normalizeDirPath(child.Path)
-					if fullPath == "" || fullPath == "/" {
-						fullPath = path.Join(cleanPath, child.Name)
-					}
-					recordChildDir(child, fullPath)
-					upsertFileWithDB(tx, child, fullPath)
+			batchBuf = batchBuf[:0]
+			for _, child := range flatFiles[start:end] {
+				fullPath := normalizeDirPath(child.Path)
+				if fullPath == "" || fullPath == "/" {
+					fullPath = path.Join(cleanPath, child.Name)
 				}
-				return nil
-			}); err != nil {
+				recordChildDir(child, fullPath)
+				if item, ok := prepareScanFile(child, fullPath); ok {
+					batchBuf = append(batchBuf, item)
+				}
+			}
+			if err := flushBatch(batchBuf); err != nil {
 				return err
 			}
 		}
@@ -397,6 +386,7 @@ func (m *Manager) scan115PathRecursive(
 
 	visited := map[string]struct{}{rootCID: {}}
 	queue := []scanQueueItem{{cid: rootCID, path: cleanPath, depth: 0}}
+	bfsBatch := make([]database.HexPoolPublishedFile, 0, upsertTxBatchSize)
 
 	for len(queue) > 0 {
 		select {
@@ -435,8 +425,19 @@ func (m *Manager) scan115PathRecursive(
 				}
 				continue
 			}
-			upsertFile(child, childPath)
+			if item, ok := prepareScanFile(child, childPath); ok {
+				bfsBatch = append(bfsBatch, item)
+				if len(bfsBatch) >= upsertTxBatchSize {
+					if err := flushBatch(bfsBatch); err != nil {
+						return false, err
+					}
+					bfsBatch = bfsBatch[:0]
+				}
+			}
 		}
+	}
+	if err := flushBatch(bfsBatch); err != nil {
+		return false, err
 	}
 	return false, nil
 }

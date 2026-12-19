@@ -3,6 +3,7 @@ package database
 import (
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -25,9 +26,130 @@ type MediaSegmentStats struct {
 	PendingQueue  int64 `json:"pending_queue"`
 }
 
-type MediaSegmentStore struct{}
+const (
+	mediaSegmentItemCacheMax     = 4096
+	mediaSegmentItemHitTTL       = 30 * time.Second
+	mediaSegmentItemMissTTL      = 3 * time.Second
+	mediaSegmentSeasonMarksTTL   = 15 * time.Second
+	mediaSegmentCircuitStateTTL  = 10 * time.Second
+	mediaSegmentBatchQueryChunk  = 400
+)
 
-func NewMediaSegmentStore() *MediaSegmentStore { return &MediaSegmentStore{} }
+type cachedMediaItemSegments struct {
+	db        *gorm.DB
+	rows      []MediaSegment
+	expiresAt time.Time
+}
+
+type cachedMediaCircuitState struct {
+	db        *gorm.DB
+	state     *SegmentSourceCircuitState
+	expiresAt time.Time
+}
+
+type MediaSegmentStore struct {
+	itemMu    sync.RWMutex
+	itemCache map[string]cachedMediaItemSegments
+
+	marksMu        sync.RWMutex
+	marksDB        *gorm.DB
+	marksLoaded    bool
+	marksExpiresAt time.Time
+	marks          []MediaSeasonIntroMark
+
+	circuitMu    sync.RWMutex
+	circuitCache map[string]cachedMediaCircuitState
+}
+
+func NewMediaSegmentStore() *MediaSegmentStore {
+	return &MediaSegmentStore{
+		itemCache:    make(map[string]cachedMediaItemSegments, 256),
+		circuitCache: make(map[string]cachedMediaCircuitState, 4),
+	}
+}
+
+func (s *MediaSegmentStore) InvalidateItemCache(itemID string) {
+	if s == nil {
+		return
+	}
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		return
+	}
+	s.itemMu.Lock()
+	if s.itemCache != nil {
+		delete(s.itemCache, itemID)
+	}
+	s.itemMu.Unlock()
+}
+
+func (s *MediaSegmentStore) InvalidateSeasonMarksCache() {
+	if s == nil {
+		return
+	}
+	s.marksMu.Lock()
+	s.marksLoaded = false
+	s.marks = nil
+	s.marksDB = nil
+	s.marksMu.Unlock()
+}
+
+func (s *MediaSegmentStore) putItemCacheLocked(db *gorm.DB, itemID string, rows []MediaSegment, now time.Time) {
+	if s.itemCache == nil {
+		s.itemCache = make(map[string]cachedMediaItemSegments, 256)
+	}
+	if _, exists := s.itemCache[itemID]; !exists && len(s.itemCache) >= mediaSegmentItemCacheMax {
+		for k, entry := range s.itemCache {
+			if !now.Before(entry.expiresAt) {
+				delete(s.itemCache, k)
+			}
+		}
+		if len(s.itemCache) >= mediaSegmentItemCacheMax {
+			evictTarget := mediaSegmentItemCacheMax / 10
+			if evictTarget < 1 {
+				evictTarget = 1
+			}
+			for k := range s.itemCache {
+				delete(s.itemCache, k)
+				evictTarget--
+				if evictTarget <= 0 {
+					break
+				}
+			}
+		}
+	}
+	ttl := mediaSegmentItemMissTTL
+	var cp []MediaSegment
+	if len(rows) > 0 {
+		ttl = mediaSegmentItemHitTTL
+		cp = make([]MediaSegment, len(rows))
+		copy(cp, rows)
+	}
+	s.itemCache[itemID] = cachedMediaItemSegments{
+		db:        db,
+		rows:      cp,
+		expiresAt: now.Add(ttl),
+	}
+}
+
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
+}
+
+func cloneCircuitState(st *SegmentSourceCircuitState) *SegmentSourceCircuitState {
+	if st == nil {
+		return nil
+	}
+	cp := *st
+	cp.OpenUntil = cloneTimePtr(st.OpenUntil)
+	cp.LastFailureAt = cloneTimePtr(st.LastFailureAt)
+	cp.LastSuccessAt = cloneTimePtr(st.LastSuccessAt)
+	return &cp
+}
 
 func (s *MediaSegmentStore) UpsertSegment(db *gorm.DB, seg *MediaSegment) error {
 	if db == nil || seg == nil {
@@ -41,7 +163,7 @@ func (s *MediaSegmentStore) UpsertSegment(db *gorm.DB, seg *MediaSegment) error 
 	if seg.CheckedAt.IsZero() {
 		seg.CheckedAt = time.Now()
 	}
-	return db.Clauses(clause.OnConflict{
+	err := db.Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "item_id"}, {Name: "segment_type"}},
 		DoUpdates: clause.AssignmentColumns([]string{
 			"series_id", "series_key", "series_name", "episode_name",
@@ -50,6 +172,10 @@ func (s *MediaSegmentStore) UpsertSegment(db *gorm.DB, seg *MediaSegment) error 
 			"status", "anomaly_reason", "checked_at", "updated_at",
 		}),
 	}).Create(seg).Error
+	if err == nil {
+		s.InvalidateItemCache(seg.ItemID)
+	}
+	return err
 }
 
 func (s *MediaSegmentStore) ReplaceItemSegments(db *gorm.DB, itemID string, segments []MediaSegment) error {
@@ -60,7 +186,7 @@ func (s *MediaSegmentStore) ReplaceItemSegments(db *gorm.DB, itemID string, segm
 	if itemID == "" {
 		return nil
 	}
-	return db.Transaction(func(tx *gorm.DB) error {
+	err := db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("item_id = ?", itemID).Delete(&MediaSegment{}).Error; err != nil {
 			return err
 		}
@@ -78,17 +204,112 @@ func (s *MediaSegmentStore) ReplaceItemSegments(db *gorm.DB, itemID string, segm
 		}
 		return nil
 	})
+	if err == nil {
+		s.InvalidateItemCache(itemID)
+	}
+	return err
 }
 
 func (s *MediaSegmentStore) ListByItemID(db *gorm.DB, itemID string) ([]MediaSegment, error) {
 	if db == nil {
 		return nil, nil
 	}
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		return nil, nil
+	}
+	now := time.Now()
+	s.itemMu.RLock()
+	if entry, ok := s.itemCache[itemID]; ok && entry.db == db && now.Before(entry.expiresAt) {
+		var out []MediaSegment
+		if len(entry.rows) > 0 {
+			out = make([]MediaSegment, len(entry.rows))
+			copy(out, entry.rows)
+		}
+		s.itemMu.RUnlock()
+		return out, nil
+	}
+	s.itemMu.RUnlock()
+
 	var rows []MediaSegment
-	err := db.Where("item_id = ?", strings.TrimSpace(itemID)).
+	err := db.Where("item_id = ?", itemID).
 		Order("start_ms ASC, id ASC").
 		Find(&rows).Error
-	return rows, err
+	if err != nil {
+		return nil, err
+	}
+
+	s.itemMu.Lock()
+	s.putItemCacheLocked(db, itemID, rows, now)
+	s.itemMu.Unlock()
+	return rows, nil
+}
+
+// ListByItemIDs 批量读取多个条目的缓存分段，优先命中内存缓存，仅对未命中条目发起分块 IN 查询并回填缓存。
+func (s *MediaSegmentStore) ListByItemIDs(db *gorm.DB, itemIDs []string) (map[string][]MediaSegment, error) {
+	result := make(map[string][]MediaSegment, len(itemIDs))
+	if db == nil || len(itemIDs) == 0 {
+		return result, nil
+	}
+
+	now := time.Now()
+	missing := make([]string, 0, len(itemIDs))
+	seen := make(map[string]struct{}, len(itemIDs))
+
+	s.itemMu.RLock()
+	for _, rawID := range itemIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		if entry, ok := s.itemCache[id]; ok && entry.db == db && now.Before(entry.expiresAt) {
+			if len(entry.rows) > 0 {
+				cp := make([]MediaSegment, len(entry.rows))
+				copy(cp, entry.rows)
+				result[id] = cp
+			}
+			continue
+		}
+		missing = append(missing, id)
+	}
+	s.itemMu.RUnlock()
+
+	if len(missing) == 0 {
+		return result, nil
+	}
+
+	fetched := make(map[string][]MediaSegment, len(missing))
+	for start := 0; start < len(missing); start += mediaSegmentBatchQueryChunk {
+		end := start + mediaSegmentBatchQueryChunk
+		if end > len(missing) {
+			end = len(missing)
+		}
+		var rows []MediaSegment
+		if err := db.Where("item_id IN ?", missing[start:end]).
+			Order("item_id ASC, start_ms ASC, id ASC").
+			Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			fetched[row.ItemID] = append(fetched[row.ItemID], row)
+		}
+	}
+
+	fillNow := time.Now()
+	s.itemMu.Lock()
+	for _, id := range missing {
+		rows := fetched[id]
+		s.putItemCacheLocked(db, id, rows, fillNow)
+		if len(rows) > 0 {
+			result[id] = rows
+		}
+	}
+	s.itemMu.Unlock()
+	return result, nil
 }
 
 func (s *MediaSegmentStore) ListSegments(db *gorm.DB, q MediaSegmentQuery) ([]MediaSegment, int64, error) {
@@ -207,12 +428,16 @@ func (s *MediaSegmentStore) UpsertSeasonIntroMark(db *gorm.DB, mark *MediaSeason
 	if mark.IntroEndMs <= mark.IntroStartMs {
 		return errors.New("intro_end_ms must be greater than intro_start_ms")
 	}
-	return db.Clauses(clause.OnConflict{
+	err := db.Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "series_key"}, {Name: "season_number"}, {Name: "from_episode"}},
 		DoUpdates: clause.AssignmentColumns([]string{
 			"series_name", "tmdb_id", "intro_start_ms", "intro_end_ms", "note", "updated_at",
 		}),
 	}).Create(mark).Error
+	if err == nil {
+		s.InvalidateSeasonMarksCache()
+	}
+	return err
 }
 
 func (s *MediaSegmentStore) ListSeasonIntroMarks(db *gorm.DB) ([]MediaSeasonIntroMark, error) {
@@ -224,11 +449,38 @@ func (s *MediaSegmentStore) ListSeasonIntroMarks(db *gorm.DB) ([]MediaSeasonIntr
 	return rows, err
 }
 
+func (s *MediaSegmentStore) getCachedSeasonIntroMarks(db *gorm.DB) ([]MediaSeasonIntroMark, error) {
+	now := time.Now()
+	s.marksMu.RLock()
+	if s.marksLoaded && s.marksDB == db && now.Before(s.marksExpiresAt) {
+		rows := s.marks
+		s.marksMu.RUnlock()
+		return rows, nil
+	}
+	s.marksMu.RUnlock()
+
+	rows, err := s.ListSeasonIntroMarks(db)
+	if err != nil {
+		return nil, err
+	}
+	s.marksMu.Lock()
+	s.marksDB = db
+	s.marks = rows
+	s.marksLoaded = true
+	s.marksExpiresAt = time.Now().Add(mediaSegmentSeasonMarksTTL)
+	s.marksMu.Unlock()
+	return rows, nil
+}
+
 func (s *MediaSegmentStore) DeleteSeasonIntroMark(db *gorm.DB, id uint) error {
 	if db == nil || id == 0 {
 		return nil
 	}
-	return db.Where("id = ?", id).Delete(&MediaSeasonIntroMark{}).Error
+	err := db.Where("id = ?", id).Delete(&MediaSeasonIntroMark{}).Error
+	if err == nil {
+		s.InvalidateSeasonMarksCache()
+	}
+	return err
 }
 
 // MatchSeasonIntroMark 返回给定剧集、季、集数命中的手工片头季标：
@@ -248,26 +500,40 @@ func (s *MediaSegmentStore) MatchSeasonIntroMark(db *gorm.DB, seriesKeys []strin
 		return nil, nil
 	}
 
-	tx := db.Model(&MediaSeasonIntroMark{}).
-		Where("season_number = ? AND from_episode <= ?", seasonNumber, episodeNumber)
-	switch {
-	case len(cleanKeys) > 0 && tmdbID > 0:
-		tx = tx.Where("(series_key IN ? OR tmdb_id = ?)", cleanKeys, tmdbID)
-	case len(cleanKeys) > 0:
-		tx = tx.Where("series_key IN ?", cleanKeys)
-	default:
-		tx = tx.Where("tmdb_id = ?", tmdbID)
-	}
-
-	var mark MediaSeasonIntroMark
-	err := tx.Order("from_episode DESC, updated_at DESC").First(&mark).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
-	if err != nil {
+	marks, err := s.getCachedSeasonIntroMarks(db)
+	if err != nil || len(marks) == 0 {
 		return nil, err
 	}
-	return &mark, nil
+
+	var best *MediaSeasonIntroMark
+	for i := range marks {
+		m := &marks[i]
+		if m.SeasonNumber != seasonNumber || m.FromEpisode > episodeNumber {
+			continue
+		}
+		matched := tmdbID > 0 && m.TMDBID == tmdbID
+		if !matched && len(cleanKeys) > 0 {
+			for _, k := range cleanKeys {
+				if m.SeriesKey == k {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			continue
+		}
+		if best == nil ||
+			m.FromEpisode > best.FromEpisode ||
+			(m.FromEpisode == best.FromEpisode && m.UpdatedAt.After(best.UpdatedAt)) {
+			best = m
+		}
+	}
+	if best == nil {
+		return nil, nil
+	}
+	cp := *best
+	return &cp, nil
 }
 
 // --- Circuit Breaker State ---
@@ -276,14 +542,47 @@ func (s *MediaSegmentStore) GetCircuitState(db *gorm.DB, source string) (*Segmen
 	if db == nil {
 		return nil, nil
 	}
+	source = strings.ToLower(strings.TrimSpace(source))
+	if source == "" {
+		return nil, nil
+	}
+	now := time.Now()
+	s.circuitMu.RLock()
+	if entry, ok := s.circuitCache[source]; ok && entry.db == db && now.Before(entry.expiresAt) {
+		cp := cloneCircuitState(entry.state)
+		s.circuitMu.RUnlock()
+		return cp, nil
+	}
+	s.circuitMu.RUnlock()
+
 	var st SegmentSourceCircuitState
-	err := db.Where("source = ?", strings.ToLower(strings.TrimSpace(source))).First(&st).Error
+	err := db.Where("source = ?", source).First(&st).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		s.circuitMu.Lock()
+		if s.circuitCache == nil {
+			s.circuitCache = make(map[string]cachedMediaCircuitState, 4)
+		}
+		s.circuitCache[source] = cachedMediaCircuitState{
+			db:        db,
+			state:     nil,
+			expiresAt: time.Now().Add(mediaSegmentCircuitStateTTL),
+		}
+		s.circuitMu.Unlock()
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	s.circuitMu.Lock()
+	if s.circuitCache == nil {
+		s.circuitCache = make(map[string]cachedMediaCircuitState, 4)
+	}
+	s.circuitCache[source] = cachedMediaCircuitState{
+		db:        db,
+		state:     cloneCircuitState(&st),
+		expiresAt: time.Now().Add(mediaSegmentCircuitStateTTL),
+	}
+	s.circuitMu.Unlock()
 	return &st, nil
 }
 
@@ -304,13 +603,26 @@ func (s *MediaSegmentStore) UpsertCircuitState(db *gorm.DB, st *SegmentSourceCir
 	if st.Source == "" {
 		return errors.New("source is required")
 	}
-	return db.Clauses(clause.OnConflict{
+	err := db.Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "source"}},
 		DoUpdates: clause.AssignmentColumns([]string{
 			"category", "consecutive_failures", "open_until",
 			"last_error", "last_status_code", "last_failure_at", "last_success_at", "updated_at",
 		}),
 	}).Create(st).Error
+	if err == nil {
+		s.circuitMu.Lock()
+		if s.circuitCache == nil {
+			s.circuitCache = make(map[string]cachedMediaCircuitState, 4)
+		}
+		s.circuitCache[st.Source] = cachedMediaCircuitState{
+			db:        db,
+			state:     cloneCircuitState(st),
+			expiresAt: time.Now().Add(mediaSegmentCircuitStateTTL),
+		}
+		s.circuitMu.Unlock()
+	}
+	return err
 }
 
 func (s *MediaSegmentStore) ResetCircuitState(db *gorm.DB, source string) error {

@@ -153,22 +153,158 @@ func ResolveForItem(store *database.Store, meta ItemMeta, upstream []EmbySegment
 	}
 }
 
+// EmbyItemHead 仅提取 Emby BaseItemDto 中用于解析片头片尾的轻量元数据字段，
+// 避免在剧集详情与列表热路径中把庞大的 MediaSources/People/Overview 全量反序列化为 map[string]any。
+type EmbyItemHead struct {
+	ID                string            `json:"Id"`
+	Type              string            `json:"Type"`
+	Name              string            `json:"Name"`
+	SeriesID          string            `json:"SeriesId"`
+	SeriesName        string            `json:"SeriesName"`
+	ParentIndexNumber int               `json:"ParentIndexNumber"`
+	IndexNumber       int               `json:"IndexNumber"`
+	RunTimeTicks      int64             `json:"RunTimeTicks"`
+	ProviderIds       map[string]string `json:"ProviderIds"`
+}
+
+// ParseEmbyItemHead 从单条 Emby BaseItemDto JSON 中提取轻量元数据头。
+func ParseEmbyItemHead(raw []byte) (EmbyItemHead, bool) {
+	if len(raw) == 0 {
+		return EmbyItemHead{}, false
+	}
+	return parseEmbyItemHeadFast(raw)
+}
+
+func hasInjectableSegments(segments []ResolvedSegment) bool {
+	for _, seg := range segments {
+		if seg.Status != StatusOK || seg.EndMs <= seg.StartMs {
+			continue
+		}
+		if seg.SegmentType == TypeIntro || seg.SegmentType == TypeCredits {
+			return true
+		}
+	}
+	return false
+}
+
 // MergeChaptersJSON 在 Emby 单条目 JSON 的 Chapters 数组中注入 IntroStart / IntroEnd / CreditsStart 跳过标记。
+// 通过线性字节扫描直接定位顶层 "Chapters" 值区间，仅反序列化/序列化 Chapters 数组并原位拼接，
+// 避免反序列化或重编码庞大的 MediaSources / People / Overview 字段。
 func MergeChaptersJSON(body []byte, segments []ResolvedSegment) ([]byte, bool) {
-	if len(body) == 0 || len(segments) == 0 {
+	if len(body) == 0 || !hasInjectableSegments(segments) {
 		return body, false
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
+	valStart, valEnd, closeBrace, hasAnyField, found, ok := findTopLevelJSONField(body, "Chapters")
+	if !ok {
 		return body, false
 	}
-	if !MergeChaptersIntoMap(payload, segments) {
+	var chapters []map[string]any
+	if found {
+		rawChapters := body[valStart:valEnd]
+		if len(rawChapters) > 0 && rawChapters[0] == '[' {
+			_ = json.Unmarshal(rawChapters, &chapters)
+		}
+	}
+	merged, changed := mergeChaptersSlice(chapters, segments)
+	if !changed {
 		return body, false
 	}
-	out, err := json.Marshal(payload)
+	chaptersRaw, err := json.Marshal(merged)
 	if err != nil {
 		return body, false
 	}
+
+	if found {
+		out := make([]byte, 0, len(body)-(valEnd-valStart)+len(chaptersRaw))
+		out = append(out, body[:valStart]...)
+		out = append(out, chaptersRaw...)
+		out = append(out, body[valEnd:]...)
+		return out, true
+	}
+
+	prefix := `,"Chapters":`
+	if !hasAnyField {
+		prefix = `"Chapters":`
+	}
+	out := make([]byte, 0, len(body)+len(prefix)+len(chaptersRaw))
+	out = append(out, body[:closeBrace]...)
+	out = append(out, prefix...)
+	out = append(out, chaptersRaw...)
+	out = append(out, body[closeBrace:]...)
+	return out, true
+}
+
+// MergeChaptersIntoItemsListRaw 为 Emby 剧集列表 / NextUp / Resume 等 {"Items": [...]} 响应批量注入 Chapters 标记。
+// 单遍扫描定位 Items 元素字节切片并提取轻量 EmbyItemHead，仅对真正需要修改 Chapters 的元素做局部字节拼接，
+// 未命中的电影/剧集与外层字段按原始字节直拷（零反序列化、零 compact 重扫描）。
+func MergeChaptersIntoItemsListRaw(body []byte, resolveBatch func(heads []EmbyItemHead) [][]ResolvedSegment) ([]byte, bool) {
+	if len(body) == 0 || resolveBatch == nil {
+		return body, false
+	}
+	itemsStart, itemsEnd, _, _, found, ok := findTopLevelJSONField(body, "Items")
+	if !ok || !found {
+		return body, false
+	}
+	itemsSlice := body[itemsStart:itemsEnd]
+	spans, ok := scanJSONArrayElementSpans(itemsSlice)
+	if !ok || len(spans) == 0 {
+		return body, false
+	}
+
+	heads := make([]EmbyItemHead, len(spans))
+	for i, sp := range spans {
+		if h, ok := parseEmbyItemHeadFast(itemsSlice[sp[0]:sp[1]]); ok {
+			heads[i] = h
+		}
+	}
+
+	segsByIdx := resolveBatch(heads)
+	if len(segsByIdx) == 0 {
+		return body, false
+	}
+
+	var replaced [][]byte
+	anyChanged := false
+	deltaBytes := 0
+	limit := len(spans)
+	if len(segsByIdx) < limit {
+		limit = len(segsByIdx)
+	}
+	for i := 0; i < limit; i++ {
+		if !hasInjectableSegments(segsByIdx[i]) {
+			continue
+		}
+		rawItem := itemsSlice[spans[i][0]:spans[i][1]]
+		if mergedItem, changed := MergeChaptersJSON(rawItem, segsByIdx[i]); changed {
+			if replaced == nil {
+				replaced = make([][]byte, len(spans))
+			}
+			replaced[i] = mergedItem
+			deltaBytes += len(mergedItem) - len(rawItem)
+			anyChanged = true
+		}
+	}
+	if !anyChanged {
+		return body, false
+	}
+
+	outSize := len(body) + deltaBytes
+	if outSize < len(body) {
+		outSize = len(body)
+	}
+	out := make([]byte, 0, outSize)
+	cursor := 0
+	for i, sp := range spans {
+		if replaced[i] == nil {
+			continue
+		}
+		absStart := itemsStart + sp[0]
+		absEnd := itemsStart + sp[1]
+		out = append(out, body[cursor:absStart]...)
+		out = append(out, replaced[i]...)
+		cursor = absEnd
+	}
+	out = append(out, body[cursor:]...)
 	return out, true
 }
 
@@ -177,32 +313,45 @@ func MergeChaptersIntoItemsListJSON(body []byte, resolveFn func(item map[string]
 	if len(body) == 0 || resolveFn == nil {
 		return body, false
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(body, &envelope); err != nil || envelope == nil {
 		return body, false
 	}
-	items, ok := payload["Items"].([]any)
-	if !ok || len(items) == 0 {
+	itemsRaw, ok := envelope["Items"]
+	if !ok || len(itemsRaw) == 0 || string(itemsRaw) == "null" {
 		return body, false
 	}
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(itemsRaw, &rawItems); err != nil || len(rawItems) == 0 {
+		return body, false
+	}
+
 	anyChanged := false
-	for _, elem := range items {
-		itemMap, ok := elem.(map[string]any)
-		if !ok || itemMap == nil {
+	for i, raw := range rawItems {
+		var itemMap map[string]any
+		if err := json.Unmarshal(raw, &itemMap); err != nil || itemMap == nil {
 			continue
 		}
 		segs := resolveFn(itemMap)
-		if len(segs) == 0 {
+		if !hasInjectableSegments(segs) {
 			continue
 		}
 		if MergeChaptersIntoMap(itemMap, segs) {
-			anyChanged = true
+			if encoded, err := json.Marshal(itemMap); err == nil {
+				rawItems[i] = encoded
+				anyChanged = true
+			}
 		}
 	}
 	if !anyChanged {
 		return body, false
 	}
-	out, err := json.Marshal(payload)
+	newItemsRaw, err := json.Marshal(rawItems)
+	if err != nil {
+		return body, false
+	}
+	envelope["Items"] = newItemsRaw
+	out, err := json.Marshal(envelope)
 	if err != nil {
 		return body, false
 	}
@@ -212,18 +361,27 @@ func MergeChaptersIntoItemsListJSON(body []byte, resolveFn func(item map[string]
 // MergeChaptersIntoMap 原地将片头片尾分段合并入单条 Emby BaseItemDto 的 Chapters 字段。
 // 手工季标（source=manual）会覆盖已有的 IntroStart/IntroEnd；自动源仅在缺少对应 MarkerType 时补齐。
 func MergeChaptersIntoMap(payload map[string]any, segments []ResolvedSegment) bool {
-	if payload == nil || len(segments) == 0 {
+	if payload == nil || !hasInjectableSegments(segments) {
 		return false
 	}
 	var chapters []map[string]any
 	if existing, ok := payload["Chapters"].([]any); ok {
+		chapters = make([]map[string]any, 0, len(existing)+3)
 		for _, elem := range existing {
 			if m, ok := elem.(map[string]any); ok {
 				chapters = append(chapters, m)
 			}
 		}
 	}
+	merged, changed := mergeChaptersSlice(chapters, segments)
+	if !changed {
+		return false
+	}
+	payload["Chapters"] = merged
+	return true
+}
 
+func mergeChaptersSlice(chapters []map[string]any, segments []ResolvedSegment) ([]map[string]any, bool) {
 	hasMarker := func(markerType string) bool {
 		for _, ch := range chapters {
 			if mt, _ := ch["MarkerType"].(string); strings.EqualFold(mt, markerType) {
@@ -289,7 +447,7 @@ func MergeChaptersIntoMap(payload map[string]any, segments []ResolvedSegment) bo
 		}
 	}
 	if !changed {
-		return false
+		return chapters, false
 	}
 
 	sort.SliceStable(chapters, func(i, j int) bool {
@@ -300,6 +458,5 @@ func MergeChaptersIntoMap(payload map[string]any, segments []ResolvedSegment) bo
 	for i := range chapters {
 		chapters[i]["ChapterIndex"] = i
 	}
-	payload["Chapters"] = chapters
-	return true
+	return chapters, true
 }

@@ -890,31 +890,37 @@ func (m *Manager) prunePublishedRows(
 	}
 
 	disableLocalRows := func(ids []uint) {
-		for _, id := range ids {
-			if _, err := m.store.HexPool.SetPublishedEnabled(m.store.DB, id, false); err == nil {
-				summary.Pruned++
-			}
+		if len(ids) == 0 {
+			return
+		}
+		if n, err := m.store.HexPool.DisablePublishedBatch(m.store.DB, ids); err == nil {
+			summary.Pruned += int(n)
 		}
 	}
 
 	gatewayEnabled := cfg.Enabled && strings.TrimSpace(cfg.PoolURL) != "" && strings.TrimSpace(cfg.NodeToken) != ""
 	if !gatewayEnabled {
+		allIDs := make([]uint, 0, len(seenRowID))
 		for _, sha := range candidateSHA1s {
-			disableLocalRows(rowsBySHA1[sha])
+			allIDs = append(allIDs, rowsBySHA1[sha]...)
 		}
+		disableLocalRows(allIDs)
 		return nil
 	}
 
+	otherEnabled, _ := m.store.HexPool.FindOtherEnabledSHA1Set(m.store.DB, candidateSHA1s, seenRowID)
 	gatewayDeleteSHA1s := make([]string, 0, len(candidateSHA1s))
+	localOnlyDisableIDs := make([]uint, 0)
 	for _, sha := range candidateSHA1s {
 		ids := rowsBySHA1[sha]
 		// Only remove from gateway if no other enabled allowlist row on this node still holds the same SHA1.
-		if hasOther, hErr := m.store.HexPool.HasOtherEnabledSHA1(m.store.DB, sha, ids); hErr == nil && hasOther {
-			disableLocalRows(ids)
+		if _, hasOther := otherEnabled[sha]; hasOther {
+			localOnlyDisableIDs = append(localOnlyDisableIDs, ids...)
 			continue
 		}
 		gatewayDeleteSHA1s = append(gatewayDeleteSHA1s, sha)
 	}
+	disableLocalRows(localOnlyDisableIDs)
 
 	if len(gatewayDeleteSHA1s) == 0 {
 		return nil
@@ -923,9 +929,11 @@ func (m *Manager) prunePublishedRows(
 	gw := m.GatewayClient()
 	return m.deleteSHA1sAdaptive(ctx, gw, gatewayDeleteSHA1s, func(chunk []string, deleted int) {
 		summary.RemovedFromGateway += deleted
+		chunkIDs := make([]uint, 0, len(chunk))
 		for _, sha := range chunk {
-			disableLocalRows(rowsBySHA1[sha])
+			chunkIDs = append(chunkIDs, rowsBySHA1[sha]...)
 		}
+		disableLocalRows(chunkIDs)
 	})
 }
 
@@ -1330,11 +1338,14 @@ func (m *Manager) StartReceiveBatch(items []ReceiveItemRequest) *ReceiveTaskStat
 
 	go func() {
 		batchCache := newReceiveBatchCache()
-		for idx, item := range items {
-			if idx > 0 {
+		prevWasRemote := false
+		for _, item := range items {
+			if prevWasRemote && m.batchPace > 0 {
 				time.Sleep(m.batchPace)
 			}
 			res := m.receiveFile(context.Background(), item, batchCache)
+			// 仅当前一项实际触达远端网盘时才节流休眠；命中本地已存在缓存时立即处理下一项。
+			prevWasRemote = !res.Existed
 			m.tasksMu.Lock()
 			st.Completed++
 			if res.OK {

@@ -113,6 +113,12 @@ func (m *Manager) tryIncrementalDirsSync(
 	if page == nil || page.Truncated {
 		return false, nil
 	}
+	if len(page.Changes) == 0 {
+		if strings.TrimSpace(page.Cursor) != "" {
+			state.cursor = strings.TrimSpace(page.Cursor)
+		}
+		return true, nil
+	}
 
 	// Work on a copy of knownDirs so we only commit updates if incremental handling succeeds.
 	nextDirs := make(map[string]string, len(state.knownDirs))

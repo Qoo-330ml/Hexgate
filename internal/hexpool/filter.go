@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
@@ -63,6 +64,8 @@ type PublishFilter struct {
 	minFileSizeBytes    int64
 	excludeSamples      bool
 	onlyRecognizedMedia bool
+	db                  *gorm.DB
+	hintsOnce           sync.Once
 	organizerBySHA1     map[string]organizerTMDBHint
 	organizerByPath     map[string]organizerTMDBHint
 }
@@ -126,6 +129,7 @@ func newPublishFilter(cfg gcfg.HexPoolConfig, db *gorm.DB) *PublishFilter {
 		minFileSizeBytes:    cfg.EffectiveMinFileSizeBytes(),
 		excludeSamples:      cfg.ExcludeSamples,
 		onlyRecognizedMedia: cfg.OnlyRecognizedMedia,
+		db:                  db,
 	}
 	for _, entry := range NormalizeExcludeDirs(cfg.ExcludeDirs) {
 		lower := strings.ToLower(entry)
@@ -138,10 +142,18 @@ func newPublishFilter(cfg gcfg.HexPoolConfig, db *gorm.DB) *PublishFilter {
 			f.excludeDirNames[lower] = struct{}{}
 		}
 	}
-	if db != nil && db.Migrator().HasTable(&database.OrganizerRecord{}) {
-		f.loadOrganizerHints(db)
-	}
 	return f
+}
+
+func (f *PublishFilter) ensureOrganizerHints() {
+	if f == nil || f.db == nil {
+		return
+	}
+	f.hintsOnce.Do(func() {
+		if f.db.Migrator().HasTable(&database.OrganizerRecord{}) {
+			f.loadOrganizerHints(f.db)
+		}
+	})
 }
 
 func (f *PublishFilter) loadOrganizerHints(db *gorm.DB) {
@@ -195,6 +207,7 @@ func (f *PublishFilter) LookupOrganizerHint(shaNorm, fullPath string) (organizer
 	if f == nil {
 		return organizerTMDBHint{}, false
 	}
+	f.ensureOrganizerHints()
 	if sha := strings.ToUpper(strings.TrimSpace(shaNorm)); sha != "" && len(f.organizerBySHA1) > 0 {
 		if hint, ok := f.organizerBySHA1[sha]; ok && hint.TMDBID > 0 {
 			return hint, true

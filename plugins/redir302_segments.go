@@ -416,6 +416,37 @@ func fetchSeriesProviderIDsFromEmby(ctx context.Context, embyURL, apiKey, series
 	}, true
 }
 
+// itemMetaFromEmbyHead 直接从轻量 EmbyItemHead 构造 ItemMeta，并结合缓存的父 Series ProviderIds，
+// 避免将整条 Emby BaseItemDto 反序列化为 map[string]any。
+func (r *Redir302) itemMetaFromEmbyHead(ctx context.Context, head mediasegments.EmbyItemHead, fallbackItemID string) (mediasegments.ItemMeta, bool) {
+	itemID := firstNonEmptyString(strings.TrimSpace(head.ID), fallbackItemID)
+	itemType := strings.TrimSpace(head.Type)
+	if itemType != "" && !strings.EqualFold(itemType, "Episode") {
+		return mediasegments.ItemMeta{ItemID: itemID, ItemType: itemType}, false
+	}
+	meta := mediasegments.ItemMeta{
+		ItemID:        itemID,
+		ItemType:      itemType,
+		EpisodeName:   strings.TrimSpace(head.Name),
+		SeriesID:      strings.TrimSpace(head.SeriesID),
+		SeriesName:    strings.TrimSpace(head.SeriesName),
+		SeasonNumber:  head.ParentIndexNumber,
+		EpisodeNumber: head.IndexNumber,
+		RunTimeMs:     head.RunTimeTicks / mediasegments.TicksPerMillisecond,
+	}
+	if len(head.ProviderIds) > 0 {
+		meta.IMDBID = mediasegments.NormalizeIMDBID(lookupProviderIgnoreCase(head.ProviderIds, "Imdb"))
+		meta.TMDBID = parsePositiveInt(lookupProviderIgnoreCase(head.ProviderIds, "Tmdb"))
+		meta.TVDBID = parsePositiveInt(lookupProviderIgnoreCase(head.ProviderIds, "Tvdb"))
+	}
+	if meta.SeriesID != "" {
+		r.applySeriesProviderIDs(ctx, r.getEmbyURL(), r.getEmbyAPIKey(), &meta)
+	}
+	meta.SeriesKey = meta.CanonicalSeriesKey()
+	complete := strings.EqualFold(meta.ItemType, "Episode") && meta.SeriesID != "" && meta.SeasonNumber > 0 && meta.EpisodeNumber > 0
+	return meta, complete
+}
+
 // itemMetaFromEmbyMap 直接从已拉取的 Emby BaseItemDto JSON 构造 ItemMeta，并结合缓存的父 Series ProviderIds。
 func (r *Redir302) itemMetaFromEmbyMap(ctx context.Context, item map[string]any, fallbackItemID string) (mediasegments.ItemMeta, bool) {
 	itemID := firstNonEmptyString(jsonStringField(item, "Id"), fallbackItemID)
@@ -541,11 +572,10 @@ func (r *Redir302) proxyEmbyDetailWithChapters(w http.ResponseWriter, req *http.
 		return false, nil
 	}
 	if resp.StatusCode == http.StatusOK && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json") {
-		var payload map[string]any
-		if err := json.Unmarshal(body, &payload); err == nil && payload != nil {
-			itemType := jsonStringField(payload, "Type")
+		if head, ok := mediasegments.ParseEmbyItemHead(body); ok {
+			itemType := strings.TrimSpace(head.Type)
 			if itemType == "" || strings.EqualFold(itemType, "Episode") {
-				meta, complete := r.itemMetaFromEmbyMap(req.Context(), payload, itemID)
+				meta, complete := r.itemMetaFromEmbyHead(req.Context(), head, itemID)
 				if !complete {
 					meta = r.resolveSegmentItemMeta(req.Context(), itemID)
 				}
@@ -556,8 +586,8 @@ func (r *Redir302) proxyEmbyDetailWithChapters(w http.ResponseWriter, req *http.
 							resolved = mediasegments.ResolveForItem(r.store, meta, nil, time.Now())
 						}
 					}
-					if len(resolved.Segments) > 0 && mediasegments.MergeChaptersIntoMap(payload, resolved.Segments) {
-						if merged, err := json.Marshal(payload); err == nil {
+					if len(resolved.Segments) > 0 {
+						if merged, changed := mediasegments.MergeChaptersJSON(body, resolved.Segments); changed {
 							body = merged
 							resp.Header.Del("Content-Encoding")
 							resp.Header.Del("ETag")
@@ -622,19 +652,40 @@ func (r *Redir302) proxyEmbyItemsListWithChapters(w http.ResponseWriter, req *ht
 		var toBackfill []mediasegments.ItemMeta
 		const maxListBackfillPerReq = 40
 
-		merged, changed := mediasegments.MergeChaptersIntoItemsListJSON(body, func(item map[string]any) []mediasegments.ResolvedSegment {
-			if !strings.EqualFold(jsonStringField(item, "Type"), "Episode") {
+		merged, changed := mediasegments.MergeChaptersIntoItemsListRaw(body, func(heads []mediasegments.EmbyItemHead) [][]mediasegments.ResolvedSegment {
+			episodeIDs := make([]string, 0, len(heads))
+			for i := range heads {
+				if !strings.EqualFold(strings.TrimSpace(heads[i].Type), "Episode") {
+					continue
+				}
+				if id := strings.TrimSpace(heads[i].ID); id != "" {
+					episodeIDs = append(episodeIDs, id)
+				}
+			}
+			if len(episodeIDs) == 0 {
 				return nil
 			}
-			meta, _ := r.itemMetaFromEmbyMap(req.Context(), item, "")
-			if meta.ItemID == "" {
-				return nil
+			// 一次性批量预热本页全部剧集的缓存分段，把 N 次 SQLite 单查合并为最多 1 次 IN 查询
+			_, _ = r.store.MediaSegments.ListByItemIDs(r.store.DB, episodeIDs)
+
+			out := make([][]mediasegments.ResolvedSegment, len(heads))
+			for i := range heads {
+				if !strings.EqualFold(strings.TrimSpace(heads[i].Type), "Episode") {
+					continue
+				}
+				meta, _ := r.itemMetaFromEmbyHead(req.Context(), heads[i], "")
+				if meta.ItemID == "" {
+					continue
+				}
+				resolved := mediasegments.ResolveForItem(r.store, meta, nil, now)
+				if resolved.NeedsBackfill && len(toBackfill) < maxListBackfillPerReq {
+					toBackfill = append(toBackfill, meta)
+				}
+				if len(resolved.Segments) > 0 {
+					out[i] = resolved.Segments
+				}
 			}
-			resolved := mediasegments.ResolveForItem(r.store, meta, nil, now)
-			if resolved.NeedsBackfill && len(toBackfill) < maxListBackfillPerReq {
-				toBackfill = append(toBackfill, meta)
-			}
-			return resolved.Segments
+			return out
 		})
 		if len(toBackfill) > 0 {
 			go func(items []mediasegments.ItemMeta) {
