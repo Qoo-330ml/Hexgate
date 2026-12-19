@@ -36,7 +36,7 @@ type hexpoolDirSyncState struct {
 	knownDirs      map[string]string // dirID -> normalized path
 }
 
-func buildPublishDirsKey(dirs []string) string {
+func buildPublishDirsKey(dirs []string, filterKey string) string {
 	norm := make([]string, 0, len(dirs))
 	for _, d := range dirs {
 		if p := normalizeDirPath(d); p != "" {
@@ -44,6 +44,9 @@ func buildPublishDirsKey(dirs []string) string {
 		}
 	}
 	sort.Strings(norm)
+	if filterKey != "" {
+		norm = append(norm, "filter="+filterKey)
+	}
 	return strings.Join(norm, "\x00")
 }
 
@@ -85,7 +88,7 @@ func (m *Manager) tryIncrementalDirsSync(
 		return false, nil
 	}
 	state := m.getDirSyncState(resolvedName)
-	dirsKey := buildPublishDirsKey(validDirs)
+	dirsKey := buildPublishDirsKey(validDirs, FilterFingerprint(cfg))
 	reconcileInterval := m.fullReconcileInterval
 	if reconcileInterval <= 0 {
 		reconcileInterval = defaultHexPoolFullReconcileInterval
@@ -117,6 +120,8 @@ func (m *Manager) tryIncrementalDirsSync(
 		nextDirs[k] = v
 	}
 
+	filter := newPublishFilter(cfg, m.store.DB)
+
 	type pendingUpsert struct {
 		change   vfs.Change
 		fullPath string
@@ -146,7 +151,10 @@ func (m *Manager) tryIncrementalDirsSync(
 			switch ch.Kind {
 			case vfs.ChangeDirCreated:
 				if parentInScope && ch.RemoteID != "" && strings.TrimSpace(ch.Name) != "" {
-					nextDirs[ch.RemoteID] = normalizeDirPath(path.Join(parentPath, ch.Name))
+					newDirPath := normalizeDirPath(path.Join(parentPath, ch.Name))
+					if !filter.ShouldExcludeDir(newDirPath) {
+						nextDirs[ch.RemoteID] = newDirPath
+					}
 				}
 			case vfs.ChangeMoved, vfs.ChangeRenamed, vfs.ChangeRemoved:
 				if selfInScope || parentInScope {
@@ -173,6 +181,12 @@ func (m *Manager) tryIncrementalDirsSync(
 			if parentInScope {
 				if isShareableVideoFile(ch.Name) {
 					fullPath := normalizeDirPath(path.Join(parentPath, ch.Name))
+					if filter.ShouldExcludeDir(path.Dir(fullPath)) {
+						if pub := findPublishedForDriver(ch.Sha1); pub != nil {
+							toRemoveSHA1s[pub.SHA1] = pub.ID
+						}
+						break
+					}
 					toUpsert = append(toUpsert, pendingUpsert{change: ch, fullPath: fullPath})
 					if shaNorm, serr := hexpoolproto.ValidateSHA1(ch.Sha1); serr == nil {
 						delete(toRemoveSHA1s, shaNorm)
@@ -242,7 +256,19 @@ func (m *Manager) tryIncrementalDirsSync(
 				PublishedAt:   now,
 				Enabled:       true,
 			}
+			filter.EnrichItem(item)
+			if !filter.AllowFile(fullPath, fileName, info.Size, meta, item.TMDBID) {
+				summary.Skipped++
+				if pub := findPublishedForDriver(shaNorm); pub != nil {
+					toRemoveSHA1s[pub.SHA1] = pub.ID
+				}
+				continue
+			}
 			if uerr := m.store.HexPool.UpsertPublished(m.store.DB, item); uerr != nil {
+				summary.Skipped++
+				continue
+			}
+			if !item.Enabled {
 				summary.Skipped++
 				continue
 			}

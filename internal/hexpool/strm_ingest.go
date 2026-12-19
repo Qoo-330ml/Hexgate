@@ -151,6 +151,7 @@ func (m *Manager) upsertObservedVideoWithDB(
 	pickCode string,
 	rawSHA1 string,
 	now time.Time,
+	filter *PublishFilter,
 	summary *PublishSyncSummary,
 ) (*database.HexPoolPublishedFile, bool) {
 	cleanPath := normalizeDirPath(fullPath)
@@ -191,7 +192,18 @@ func (m *Manager) upsertObservedVideoWithDB(
 		PublishedAt:   now,
 		Enabled:       true,
 	}
+	if filter != nil {
+		filter.EnrichItem(item)
+		if !filter.AllowFile(cleanPath, name, fileSize, meta, item.TMDBID) {
+			summary.Skipped++
+			return nil, false
+		}
+	}
 	if uerr := m.store.HexPool.UpsertPublished(db, item); uerr != nil {
+		summary.Skipped++
+		return nil, false
+	}
+	if !item.Enabled {
 		summary.Skipped++
 		return nil, false
 	}
@@ -207,9 +219,35 @@ func (m *Manager) upsertObservedVideo(
 	pickCode string,
 	rawSHA1 string,
 	now time.Time,
+	filter *PublishFilter,
 	summary *PublishSyncSummary,
 ) (*database.HexPoolPublishedFile, bool) {
-	return m.upsertObservedVideoWithDB(m.store.DB, driverName, fullPath, fileName, fileSize, pickCode, rawSHA1, now, summary)
+	return m.upsertObservedVideoWithDB(m.store.DB, driverName, fullPath, fileName, fileSize, pickCode, rawSHA1, now, filter, summary)
+}
+
+func isScopeAllowedByActiveStrmTasks(fullCfg *gcfg.Config, driverName, scopePath string) bool {
+	if fullCfg == nil || len(fullCfg.Strm.Tasks) == 0 {
+		return true
+	}
+	scopes := ResolveStrmShareScopes(fullCfg)
+	if len(scopes) == 0 {
+		return false
+	}
+	dn := strings.ToLower(strings.TrimSpace(driverName))
+	for _, sc := range scopes {
+		if !isPathInScope(scopePath, sc.Path) {
+			continue
+		}
+		if dn == "" || strings.TrimSpace(sc.DriverName) == "" || strings.TrimSpace(sc.requestDriver) == "" {
+			return true
+		}
+		if strings.EqualFold(strings.TrimSpace(sc.DriverName), dn) ||
+			strings.EqualFold(strings.TrimSpace(sc.requestDriver), dn) ||
+			strings.EqualFold(gcfg.Strip115CookieAppSuffix(sc.DriverName), gcfg.Strip115CookieAppSuffix(dn)) {
+			return true
+		}
+	}
+	return false
 }
 
 // TriggerStrmSync delivers a completed 115 STRM task's observed files/deltas to HexPool
@@ -245,7 +283,11 @@ func (m *Manager) IngestStrmSync(ctx context.Context, input StrmSyncInput) (summ
 	if m.store == nil || m.store.DB == nil || m.store.HexPool == nil {
 		return nil, fmt.Errorf("store unavailable")
 	}
-	cfg := m.currentConfig()
+	fullCfg := m.currentFullConfig()
+	cfg := gcfg.HexPoolConfig{}
+	if fullCfg != nil {
+		cfg = fullCfg.HexPool
+	}
 	if !cfg.Enabled || strings.TrimSpace(cfg.PoolURL) == "" || strings.TrimSpace(cfg.NodeToken) == "" {
 		return nil, nil
 	}
@@ -254,6 +296,13 @@ func (m *Manager) IngestStrmSync(ctx context.Context, input StrmSyncInput) (summ
 	driverName := strings.TrimSpace(input.DriverName)
 	if scopePath == "" {
 		return nil, nil
+	}
+	if !isScopeAllowedByActiveStrmTasks(fullCfg, driverName, scopePath) {
+		return &PublishSyncSummary{Incremental: !input.FullScope}, nil
+	}
+	filter := newPublishFilter(cfg, m.store.DB)
+	if filter.ShouldExcludeDir(scopePath) {
+		return &PublishSyncSummary{Incremental: !input.FullScope}, nil
 	}
 
 	// Non-pickcode full STRM run (e.g., ExportDirTree path-only mode) lacks SHA1/Size;
@@ -295,7 +344,7 @@ func (m *Manager) IngestStrmSync(ctx context.Context, input StrmSyncInput) (summ
 					if fullPath == "" || !isPathInScope(fullPath, scopePath) {
 						continue
 					}
-					item, ok := m.upsertObservedVideoWithDB(tx, driverName, fullPath, obs.Name, obs.Size, obs.PickCode, obs.Sha1, now, summary)
+					item, ok := m.upsertObservedVideoWithDB(tx, driverName, fullPath, obs.Name, obs.Size, obs.PickCode, obs.Sha1, now, filter, summary)
 					if !ok {
 						continue
 					}
@@ -346,7 +395,7 @@ func (m *Manager) IngestStrmSync(ctx context.Context, input StrmSyncInput) (summ
 		}
 		// Scope was never synced into HexPool yet (e.g., HexPool enabled after STRM built its baseline):
 		// bootstrap just this scope once so subsequent 0-change ticks cost 0 requests.
-		if err := m.scanAndReconcileSingleScopeLocked(ctx, cfg, input.Driver, driverName, scopePath, now, summary); err != nil {
+		if err := m.scanAndReconcileSingleScopeLocked(ctx, cfg, input.Driver, driverName, scopePath, now, filter, summary); err != nil {
 			return summary, err
 		}
 		summary.Incremental = false
@@ -373,7 +422,7 @@ func (m *Manager) IngestStrmSync(ctx context.Context, input StrmSyncInput) (summ
 		}
 		if obs.Size > 0 && strings.TrimSpace(obs.PickCode) != "" {
 			if _, serr := hexpoolproto.ValidateSHA1(obs.Sha1); serr == nil {
-				if item, ok := m.upsertObservedVideo(driverName, fullPath, name, obs.Size, obs.PickCode, obs.Sha1, now, summary); ok {
+				if item, ok := m.upsertObservedVideo(driverName, fullPath, name, obs.Size, obs.PickCode, obs.Sha1, now, filter, summary); ok {
 					addedSHA1s[item.SHA1] = struct{}{}
 					changedItems = append(changedItems, *item)
 				}
@@ -388,7 +437,7 @@ func (m *Manager) IngestStrmSync(ctx context.Context, input StrmSyncInput) (summ
 	if len(needLookup) > 0 {
 		if len(needLookup) > maxIncrementalFileInfoLookups {
 			// Too many individual GetFileInfo calls; a single flat scan of this scope is cheaper.
-			if err := m.scanAndReconcileSingleScopeLocked(ctx, cfg, input.Driver, driverName, scopePath, now, summary); err != nil {
+			if err := m.scanAndReconcileSingleScopeLocked(ctx, cfg, input.Driver, driverName, scopePath, now, filter, summary); err != nil {
 				return summary, err
 			}
 			summary.Incremental = false
@@ -435,7 +484,7 @@ func (m *Manager) IngestStrmSync(ctx context.Context, input StrmSyncInput) (summ
 			rawSHA1 := firstNonEmpty(info.Sha1, obs.Sha1)
 			fileName := firstNonEmpty(info.Name, obs.Name)
 			fullPath := normalizeDirPath(path.Join(path.Dir(obs.Path), fileName))
-			if item, ok := m.upsertObservedVideo(resolvedName, fullPath, fileName, info.Size, pickCode, rawSHA1, now, summary); ok {
+			if item, ok := m.upsertObservedVideo(resolvedName, fullPath, fileName, info.Size, pickCode, rawSHA1, now, filter, summary); ok {
 				addedSHA1s[item.SHA1] = struct{}{}
 				changedItems = append(changedItems, *item)
 			}
@@ -497,6 +546,7 @@ func (m *Manager) scanAndReconcileSingleScopeLocked(
 	driverName string,
 	scopePath string,
 	now time.Time,
+	filter *PublishFilter,
 	summary *PublishSyncSummary,
 ) error {
 	resolvedName := strings.TrimSpace(driverName)
@@ -518,7 +568,7 @@ func (m *Manager) scanAndReconcileSingleScopeLocked(
 	}
 
 	seenSHA1s := make(map[string]struct{})
-	truncated, err := m.scan115PathRecursive(ctx, drv, resolvedName, scopePath, "strm", now, summary, seenSHA1s, nil)
+	truncated, err := m.scan115PathRecursive(ctx, drv, resolvedName, scopePath, "strm", now, filter, summary, seenSHA1s, nil)
 	if err != nil {
 		return err
 	}
@@ -586,6 +636,7 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 	}
 	summary = &PublishSyncSummary{Incremental: true}
 	now := time.Now().UTC()
+	filter := newPublishFilter(cfg, m.store.DB)
 
 	scopes := ResolveStrmShareScopes(fullCfg)
 	if len(scopes) == 0 {
@@ -681,7 +732,7 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 					}
 				}
 			}
-			if !inAny {
+			if !inAny || !filter.AllowPublishedRow(row) {
 				outOfScope = append(outOfScope, row)
 			}
 		}
@@ -714,7 +765,7 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 		for _, dirPath := range staleDirs {
 			seenSHA1s := make(map[string]struct{})
 			dirSummary := &PublishSyncSummary{}
-			trunc, serr := m.scan115PathRecursive(ctx, grp.drv, resolvedName, dirPath, "strm", now, dirSummary, seenSHA1s, nil)
+			trunc, serr := m.scan115PathRecursive(ctx, grp.drv, resolvedName, dirPath, "strm", now, filter, dirSummary, seenSHA1s, nil)
 			summary.Scanned += dirSummary.Scanned
 			summary.Skipped += dirSummary.Skipped
 			if serr != nil {

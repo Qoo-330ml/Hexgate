@@ -206,6 +206,7 @@ func (m *Manager) scan115PathRecursive(
 	targetPath string,
 	publishOrigin string,
 	now time.Time,
+	filter *PublishFilter,
 	summary *PublishSyncSummary,
 	seenSHA1s map[string]struct{},
 	knownDirs map[string]string,
@@ -213,6 +214,9 @@ func (m *Manager) scan115PathRecursive(
 	cleanPath := normalizeDirPath(targetPath)
 	if cleanPath == "" {
 		return false, fmt.Errorf("共享路径不能为空")
+	}
+	if filter != nil && filter.ShouldExcludeDir(cleanPath) {
+		return false, nil
 	}
 	bgCtx := vfs.WithBackgroundPriority(ctx)
 
@@ -275,7 +279,18 @@ func (m *Manager) scan115PathRecursive(
 			PublishedAt:   now,
 			Enabled:       true,
 		}
+		if filter != nil {
+			filter.EnrichItem(item)
+			if !filter.AllowFile(fullPath, f.Name, f.Size, meta, item.TMDBID) {
+				summary.Skipped++
+				return
+			}
+		}
 		if uerr := m.store.HexPool.UpsertPublished(db, item); uerr == nil {
+			if !item.Enabled {
+				summary.Skipped++
+				return
+			}
 			summary.Scanned++
 			if seenSHA1s != nil {
 				seenSHA1s[shaNorm] = struct{}{}
@@ -399,6 +414,9 @@ func (m *Manager) scan115PathRecursive(
 		for _, child := range list {
 			childPath := path.Join(cur.path, child.Name)
 			if child.IsDir() {
+				if filter != nil && filter.ShouldExcludeDir(childPath) {
+					continue
+				}
 				if cur.depth < maxScanDepth {
 					childCID := strings.TrimSpace(child.ID)
 					if childCID != "" {

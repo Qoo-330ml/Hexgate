@@ -262,6 +262,10 @@ func putHexPoolConfigHandler(c *gin.Context) {
 	req.PublishDriver = ""
 	req.PublishMode = ""
 	req.PublishDirs = nil
+	req.ExcludeDirs = hexpool.NormalizeExcludeDirs(req.ExcludeDirs)
+	if req.MinFileSizeMB < 0 {
+		req.MinFileSizeMB = 0
+	}
 	// Joining HexPool requires reciprocating challenge-signing assistance; cannot be disabled.
 	req.AssistEnabled = true
 	cfg.HexPool = req
@@ -487,23 +491,91 @@ func listHexPoolPublishedHandler(c *gin.Context) {
 	q := strings.TrimSpace(c.Query("q"))
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "50"))
-	items, total, err := store.HexPool.ListPublished(store.DB, q, true, page, pageSize)
+	status := strings.ToLower(strings.TrimSpace(c.Query("status")))
+	if status == "" {
+		if strings.EqualFold(c.Query("include_disabled"), "true") || c.Query("include_disabled") == "1" {
+			status = "all"
+		} else {
+			status = "enabled"
+		}
+	}
+	items, total, err := store.HexPool.ListPublishedByStatus(store.DB, q, status, page, pageSize)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "page_size": pageSize})
+	disabledCount := store.HexPool.CountUserDisabledPublished(store.DB)
+	c.JSON(http.StatusOK, gin.H{
+		"items":          items,
+		"total":          total,
+		"disabled_count": disabledCount,
+		"page":           page,
+		"page_size":      pageSize,
+	})
 }
 
 func toggleHexPoolPublishedHandler(c *gin.Context) {
-	c.JSON(http.StatusForbidden, gin.H{
-		"error": "HexPool 共享范围已锁定为已配置的全部 115 STRM 任务路径，不支持手动停用或排除单个文件",
+	if store == nil || store.DB == nil || store.HexPool == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database not initialized"})
+		return
+	}
+	idVal, err := strconv.ParseUint(strings.TrimSpace(c.Param("id")), 10, 64)
+	if err != nil || idVal == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的文件 ID"})
+		return
+	}
+	var req struct {
+		Enabled      *bool `json:"enabled"`
+		UserDisabled *bool `json:"user_disabled"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+	var disabled bool
+	switch {
+	case req.UserDisabled != nil:
+		disabled = *req.UserDisabled
+	case req.Enabled != nil:
+		disabled = !*req.Enabled
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请指定 enabled 或 user_disabled 字段"})
+		return
+	}
+
+	item, err := getHexPoolManager().SetPublishedUserDisabled(c.Request.Context(), uint(idVal), disabled)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error(), "item": item})
+		return
+	}
+	msg := "已恢复共享并同步至 HexPool"
+	if disabled {
+		msg = "已下架并屏蔽该文件（后续扫描不会重新入池）"
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"item":    item,
+		"message": msg,
 	})
 }
 
 func deleteHexPoolPublishedHandler(c *gin.Context) {
-	c.JSON(http.StatusForbidden, gin.H{
-		"error": "HexPool 共享范围已锁定为已配置的全部 115 STRM 任务路径，不支持手动下架单个文件",
+	if store == nil || store.DB == nil || store.HexPool == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database not initialized"})
+		return
+	}
+	idVal, err := strconv.ParseUint(strings.TrimSpace(c.Param("id")), 10, 64)
+	if err != nil || idVal == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的文件 ID"})
+		return
+	}
+	item, err := getHexPoolManager().SetPublishedUserDisabled(c.Request.Context(), uint(idVal), true)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error(), "item": item})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"item":    item,
+		"message": "已下架并屏蔽该文件（后续扫描不会重新入池）",
 	})
 }
 

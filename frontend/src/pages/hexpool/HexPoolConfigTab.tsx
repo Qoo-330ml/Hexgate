@@ -1,11 +1,14 @@
 import { useState, type Dispatch, type SetStateAction } from "react"
 import {
+  Ban,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Folder,
   KeyRound,
   RefreshCw,
+  RotateCcw,
+  ShieldCheck,
   SlidersHorizontal,
   UserPlus,
 } from "lucide-react"
@@ -32,17 +35,22 @@ type HexPoolConfigTabProps = {
   status: HexPoolStatus | null
   accounts115: Account115[]
   shareScopes: ShareScope[]
+  excludedScopes: ShareScope[]
   isJoined: boolean
   saving: boolean
   joining: boolean
   syncing: boolean
   showSharesList: boolean
   sharesFilter: string
+  sharesStatus: "enabled" | "disabled"
   shares: PublishedFile[]
   sharesLoading: boolean
+  togglingShareId: number | null
   onToggleSharesList: () => void
   onSharesFilterChange: (value: string) => void
+  onSharesStatusChange: (value: "enabled" | "disabled") => void
   onLoadShares: () => void
+  onToggleShareDisabled: (item: PublishedFile, disable: boolean) => void
   onSyncPublish: () => void
   onSaveConfig: () => void
   onApplyJoin: (note: string) => Promise<void>
@@ -50,23 +58,35 @@ type HexPoolConfigTabProps = {
   onInviteRegister: (code: string) => Promise<boolean>
 }
 
+const MIN_SIZE_PRESETS = [
+  { label: "不限", mb: 0 },
+  { label: "50 MB", mb: 50 },
+  { label: "100 MB（推荐）", mb: 100 },
+  { label: "300 MB", mb: 300 },
+]
+
 export function HexPoolConfigTab({
   cfg,
   setCfg,
   status,
   accounts115,
   shareScopes,
+  excludedScopes,
   isJoined,
   saving,
   joining,
   syncing,
   showSharesList,
   sharesFilter,
+  sharesStatus,
   shares,
   sharesLoading,
+  togglingShareId,
   onToggleSharesList,
   onSharesFilterChange,
+  onSharesStatusChange,
   onLoadShares,
+  onToggleShareDisabled,
   onSyncPublish,
   onSaveConfig,
   onApplyJoin,
@@ -249,7 +269,11 @@ export function HexPoolConfigTab({
             <div className="min-w-0 flex-1">
               <div className="font-medium">共享范围（自动复用 STRM 同步）</div>
               <div className="text-[11px] text-muted-foreground">
-                已纳入 {shareScopes.length} 个 115 STRM 目录 · 已共享 {(status?.published_count ?? 0).toLocaleString("zh-CN")} 个文件；未定时目录每日低频兜底，PickCode 始终留在本地
+                已纳入 {shareScopes.length} 个 115 STRM 目录
+                {excludedScopes.length > 0 ? `（已排除 ${excludedScopes.length} 个任务）` : ""}
+                {" · "}已共享 {(status?.published_count ?? 0).toLocaleString("zh-CN")} 个文件
+                {(status?.user_disabled_count ?? 0) > 0 ? `（手动屏蔽 ${status?.user_disabled_count} 个）` : ""}
+                ；PickCode 始终留在本地
               </div>
             </div>
             <Button size="sm" variant="outline" onClick={onSyncPublish} disabled={syncing}>
@@ -268,6 +292,97 @@ export function HexPoolConfigTab({
             </div>
           )}
 
+          {/* Sharing Filter & Media Purity Gates */}
+          <div className="space-y-3 border-t border-border/60 pt-3">
+            <div className="flex items-center gap-1.5 font-medium text-foreground">
+              <ShieldCheck className="h-3.5 w-3.5 text-primary" />
+              <span>共享过滤与纯净度门控</span>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-muted-foreground">排除目录名或路径前缀（每行一个）</label>
+              <textarea
+                rows={3}
+                value={(cfg.exclude_dirs ?? []).join("\n")}
+                onChange={e => {
+                  const raw = e.target.value
+                  setCfg(prev => ({
+                    ...prev,
+                    exclude_dirs: raw === "" ? [] : raw.split(/\r?\n/),
+                  }))
+                }}
+                onBlur={() => {
+                  setCfg(prev => ({
+                    ...prev,
+                    exclude_dirs: (prev.exclude_dirs ?? []).map(v => v.trim()).filter(Boolean),
+                  }))
+                }}
+                placeholder={"私密\n学习课程\nBDMV\n/影音/私人录像"}
+                className="w-full rounded-md border border-input bg-background px-2.5 py-2 font-mono text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              />
+              <div className="text-[11px] text-muted-foreground">
+                支持目录名（如 <span className="font-mono">私密</span>、<span className="font-mono">课程</span>）或绝对路径前缀（如 <span className="font-mono">/影音/私人录像</span>）；保存后自动下架该目录已上报记录。如需整项排除，也可在 STRM 任务编辑抽屉关闭「加入 HexPool 共享池」。
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-muted-foreground">最小入池文件体积（MB，0 表示不限）</label>
+                <div className="flex flex-wrap items-center gap-1">
+                  {MIN_SIZE_PRESETS.map(p => (
+                    <button
+                      key={p.mb}
+                      type="button"
+                      onClick={() => setCfg(prev => ({ ...prev, min_file_size_mb: p.mb }))}
+                      className={cn(
+                        "rounded border px-2 py-0.5 text-[11px] transition-colors",
+                        (cfg.min_file_size_mb ?? 0) === p.mb
+                          ? "border-primary bg-primary/10 font-medium text-primary"
+                          : "border-border text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <Input
+                type="number"
+                min={0}
+                value={cfg.min_file_size_mb ?? 0}
+                onChange={e => setCfg(prev => ({ ...prev, min_file_size_mb: Math.max(0, Number(e.target.value) || 0) }))}
+                className="max-w-[180px] font-mono"
+              />
+            </div>
+
+            <div className="divide-y divide-border rounded-md border border-border bg-muted/15">
+              <label className="flex cursor-pointer items-center justify-between gap-3 px-3 py-2">
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium text-foreground">排除样片 / 预告片 / 蓝光杂项</div>
+                  <div className="text-[11px] text-muted-foreground">
+                    自动过滤 Sample、Trailer、Extras、Featurettes、BDMV 等非正片碎片
+                  </div>
+                </div>
+                <Switch
+                  checked={Boolean(cfg.exclude_samples)}
+                  onCheckedChange={v => setCfg(prev => ({ ...prev, exclude_samples: v }))}
+                />
+              </label>
+              <label className="flex cursor-pointer items-center justify-between gap-3 px-3 py-2">
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium text-foreground">仅共享可识别影视资源</div>
+                  <div className="text-[11px] text-muted-foreground">
+                    仅入池符合电影/剧集命名规范或已关联整理器 TMDB 记录的文件，自动拦截个人录像、手机视频、录屏与网课
+                  </div>
+                </div>
+                <Switch
+                  checked={Boolean(cfg.only_recognized_media)}
+                  onCheckedChange={v => setCfg(prev => ({ ...prev, only_recognized_media: v }))}
+                />
+              </label>
+            </div>
+          </div>
+
           <div className="border-t border-border/60 pt-2">
             <button
               type="button"
@@ -279,13 +394,13 @@ export function HexPoolConfigTab({
                 <span className="truncate">查看生效目录与已共享文件</span>
               </span>
               <span className="shrink-0 text-[11px] font-normal">
-                {showSharesList ? "收起" : "展开（只读）"}
+                {showSharesList ? "收起" : "展开管理"}
               </span>
             </button>
 
             {showSharesList && (
               <div className="mt-2.5 space-y-3">
-                {shareScopes.length === 0 ? (
+                {shareScopes.length === 0 && excludedScopes.length === 0 ? (
                   <p className="text-muted-foreground">
                     暂未检测到已配置路径的 115 STRM 任务。前往 STRM 任务配置 115 目录后，将自动纳入 HexPool 共享范围。
                   </p>
@@ -293,7 +408,7 @@ export function HexPoolConfigTab({
                   <div className="space-y-1.5">
                     {shareScopes.map(scope => (
                       <div
-                        key={`${scope.task_index}:${scope.driver_name}:${scope.path}`}
+                        key={`inc:${scope.task_index}:${scope.driver_name}:${scope.path}`}
                         className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/20 px-2.5 py-1.5"
                       >
                         <div className="flex min-w-0 items-center gap-2">
@@ -309,37 +424,95 @@ export function HexPoolConfigTab({
                         </div>
                       </div>
                     ))}
+                    {excludedScopes.map(scope => (
+                      <div
+                        key={`exc:${scope.task_index}:${scope.driver_name}:${scope.path}`}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed border-border bg-muted/10 px-2.5 py-1.5 opacity-75"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                          <span className="min-w-0 break-all font-mono text-xs text-muted-foreground line-through">{scope.path}</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge variant="outline">{scope.task_name}</Badge>
+                          <Badge variant="outline">已排除共享</Badge>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 )}
 
                 <div className="space-y-2 border-t border-border/60 pt-2.5">
-                  <div className="flex items-center gap-2">
-                    <Input
-                      value={sharesFilter}
-                      onChange={e => onSharesFilterChange(e.target.value)}
-                      onKeyDown={e => e.key === "Enter" && onLoadShares()}
-                      placeholder="按文件名筛选已共享项..."
-                      className="min-w-0 flex-1 sm:max-w-xs"
-                    />
-                    <Button size="sm" variant="outline" className="shrink-0" onClick={onLoadShares} disabled={sharesLoading}>
-                      筛选
-                    </Button>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex rounded-md border border-border bg-muted/30 p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => onSharesStatusChange("enabled")}
+                        className={cn(
+                          "rounded px-2.5 py-1 font-medium transition-colors",
+                          sharesStatus === "enabled" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        已共享 ({(status?.published_count ?? 0).toLocaleString("zh-CN")})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onSharesStatusChange("disabled")}
+                        className={cn(
+                          "rounded px-2.5 py-1 font-medium transition-colors",
+                          sharesStatus === "disabled" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        已手动屏蔽 ({(status?.user_disabled_count ?? 0).toLocaleString("zh-CN")})
+                      </button>
+                    </div>
+                    <div className="flex min-w-0 flex-1 items-center gap-2 sm:max-w-xs">
+                      <Input
+                        value={sharesFilter}
+                        onChange={e => onSharesFilterChange(e.target.value)}
+                        onKeyDown={e => e.key === "Enter" && onLoadShares()}
+                        placeholder="按文件名/路径筛选..."
+                        className="min-w-0 flex-1"
+                      />
+                      <Button size="sm" variant="outline" className="shrink-0" onClick={onLoadShares} disabled={sharesLoading}>
+                        筛选
+                      </Button>
+                    </div>
                   </div>
                   <div className="divide-y divide-border overflow-hidden rounded-lg border border-border md:hidden">
                     {sharesLoading ? (
                       <div className="px-3 py-5 text-center text-muted-foreground">加载中...</div>
                     ) : shares.length === 0 ? (
-                      <div className="px-3 py-5 text-center text-muted-foreground">暂无共享文件</div>
+                      <div className="px-3 py-5 text-center text-muted-foreground">
+                        {sharesStatus === "disabled" ? "暂无手动屏蔽的文件" : "暂无共享文件"}
+                      </div>
                     ) : (
                       shares.map(item => (
-                        <div key={item.id} className="space-y-1 p-2.5 text-xs">
+                        <div key={item.id} className="space-y-1.5 p-2.5 text-xs">
                           <div className="break-all font-medium text-foreground">{item.file_name}</div>
                           <div className="break-all font-mono text-[11px] text-muted-foreground">
                             {item.file_path || item.sha1}
                           </div>
                           <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-muted-foreground">
-                            <span>{item.driver_name || "默认主 115 账号"}</span>
-                            <span className="font-mono">{formatBytes(item.file_size)}</span>
+                            <span>{item.driver_name || "默认主 115 账号"} · {formatBytes(item.file_size)}</span>
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={togglingShareId === item.id}
+                              onClick={() => onToggleShareDisabled(item, sharesStatus === "enabled")}
+                            >
+                              {sharesStatus === "enabled" ? (
+                                <>
+                                  <Ban className="mr-1 h-3 w-3" />
+                                  屏蔽
+                                </>
+                              ) : (
+                                <>
+                                  <RotateCcw className="mr-1 h-3 w-3" />
+                                  恢复
+                                </>
+                              )}
+                            </Button>
                           </div>
                         </div>
                       ))
@@ -352,13 +525,18 @@ export function HexPoolConfigTab({
                           <th className="px-3 py-2">文件</th>
                           <th className="px-3 py-2">115 账号</th>
                           <th className="px-3 py-2 text-right">大小</th>
+                          <th className="px-3 py-2 text-right">操作</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border">
                         {sharesLoading ? (
-                          <tr><td colSpan={3} className="px-3 py-5 text-center text-muted-foreground">加载中...</td></tr>
+                          <tr><td colSpan={4} className="px-3 py-5 text-center text-muted-foreground">加载中...</td></tr>
                         ) : shares.length === 0 ? (
-                          <tr><td colSpan={3} className="px-3 py-5 text-center text-muted-foreground">暂无共享文件</td></tr>
+                          <tr>
+                            <td colSpan={4} className="px-3 py-5 text-center text-muted-foreground">
+                              {sharesStatus === "disabled" ? "暂无手动屏蔽的文件" : "暂无共享文件"}
+                            </td>
+                          </tr>
                         ) : (
                           shares.map(item => (
                             <tr key={item.id} className="hover:bg-muted/20">
@@ -370,6 +548,27 @@ export function HexPoolConfigTab({
                                 {item.driver_name || "默认主 115 账号"}
                               </td>
                               <td className="px-3 py-2 text-right font-mono whitespace-nowrap">{formatBytes(item.file_size)}</td>
+                              <td className="px-3 py-2 text-right whitespace-nowrap">
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  className={sharesStatus === "enabled" ? "text-muted-foreground hover:text-destructive" : "text-primary"}
+                                  disabled={togglingShareId === item.id}
+                                  onClick={() => onToggleShareDisabled(item, sharesStatus === "enabled")}
+                                >
+                                  {sharesStatus === "enabled" ? (
+                                    <>
+                                      <Ban className="mr-1 h-3 w-3" />
+                                      下架屏蔽
+                                    </>
+                                  ) : (
+                                    <>
+                                      <RotateCcw className="mr-1 h-3 w-3" />
+                                      恢复共享
+                                    </>
+                                  )}
+                                </Button>
+                              </td>
                             </tr>
                           ))
                         )}

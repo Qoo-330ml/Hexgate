@@ -30,6 +30,7 @@ type HexPoolPublishedFile struct {
 	PublishOrigin string    `gorm:"index:idx_hexpool_pub_origin;size:24" json:"publish_origin"` // "strm" (legacy: "dirs" | "organizer" | "manual" | "")
 	PublishedAt   time.Time `json:"published_at"`
 	Enabled       bool      `gorm:"index:idx_hexpool_pub_enabled" json:"enabled"`
+	UserDisabled  bool      `gorm:"index:idx_hexpool_pub_user_disabled" json:"user_disabled"`
 	CreatedAt     time.Time `gorm:"autoCreateTime" json:"created_at"`
 	UpdatedAt     time.Time `gorm:"autoUpdateTime" json:"updated_at"`
 }
@@ -68,6 +69,10 @@ func (s *HexPoolStore) UpsertPublished(db *gorm.DB, item *HexPoolPublishedFile) 
 	if err == nil {
 		item.ID = existing.ID
 		item.CreatedAt = existing.CreatedAt
+		if existing.UserDisabled {
+			item.UserDisabled = true
+			item.Enabled = false
+		}
 		if item.TMDBID == 0 {
 			item.TMDBID = existing.TMDBID
 			if existing.TMDBTitle != "" {
@@ -102,6 +107,14 @@ func (s *HexPoolStore) FindEnabledBySHA1(db *gorm.DB, sha1 string) (*HexPoolPubl
 }
 
 func (s *HexPoolStore) ListPublished(db *gorm.DB, q string, enabledOnly bool, page, pageSize int) ([]HexPoolPublishedFile, int64, error) {
+	status := "all"
+	if enabledOnly {
+		status = "enabled"
+	}
+	return s.ListPublishedByStatus(db, q, status, page, pageSize)
+}
+
+func (s *HexPoolStore) ListPublishedByStatus(db *gorm.DB, q string, status string, page, pageSize int) ([]HexPoolPublishedFile, int64, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -109,12 +122,19 @@ func (s *HexPoolStore) ListPublished(db *gorm.DB, q string, enabledOnly bool, pa
 		pageSize = 50
 	}
 	tx := db.Model(&HexPoolPublishedFile{})
-	if enabledOnly {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "enabled":
+		tx = tx.Where("enabled = ?", true)
+	case "disabled":
+		tx = tx.Where("user_disabled = ?", true)
+	case "all":
+		tx = tx.Where("enabled = ? OR user_disabled = ?", true, true)
+	default:
 		tx = tx.Where("enabled = ?", true)
 	}
 	if s := strings.TrimSpace(q); s != "" {
 		like := "%" + s + "%"
-		tx = tx.Where("file_name LIKE ? OR tmdb_title LIKE ? OR sha1 LIKE ?", like, like, like)
+		tx = tx.Where("file_name LIKE ? OR file_path LIKE ? OR tmdb_title LIKE ? OR sha1 LIKE ?", like, like, like, like)
 	}
 	var total int64
 	if err := tx.Count(&total).Error; err != nil {
@@ -169,12 +189,31 @@ func (s *HexPoolStore) CountEnabledPublished(db *gorm.DB) int64 {
 	return count
 }
 
+func (s *HexPoolStore) CountUserDisabledPublished(db *gorm.DB) int64 {
+	var count int64
+	db.Model(&HexPoolPublishedFile{}).Where("user_disabled = ?", true).Count(&count)
+	return count
+}
+
 func (s *HexPoolStore) SetPublishedEnabled(db *gorm.DB, id uint, enabled bool) (*HexPoolPublishedFile, error) {
 	var item HexPoolPublishedFile
 	if err := db.First(&item, id).Error; err != nil {
 		return nil, err
 	}
 	item.Enabled = enabled
+	if err := db.Save(&item).Error; err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+func (s *HexPoolStore) SetPublishedUserDisabled(db *gorm.DB, id uint, disabled bool) (*HexPoolPublishedFile, error) {
+	var item HexPoolPublishedFile
+	if err := db.First(&item, id).Error; err != nil {
+		return nil, err
+	}
+	item.UserDisabled = disabled
+	item.Enabled = !disabled
 	if err := db.Save(&item).Error; err != nil {
 		return nil, err
 	}

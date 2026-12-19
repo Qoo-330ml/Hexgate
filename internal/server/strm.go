@@ -455,7 +455,7 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 			notifyEmbyStrmGenerated(cfg, outputDir)
 		}
 	}
-	if (resolved.StorageType == "" || strings.EqualFold(resolved.StorageType, "115")) && strings.TrimSpace(task.Path) != "" {
+	if (resolved.StorageType == "" || strings.EqualFold(resolved.StorageType, "115")) && strings.TrimSpace(task.Path) != "" && !task.HexPoolExclude {
 		observed := make([]hexpool.StrmObservedFile, 0, len(stats.ObservedAdded))
 		for _, obs := range stats.ObservedAdded {
 			observed = append(observed, hexpool.StrmObservedFile{

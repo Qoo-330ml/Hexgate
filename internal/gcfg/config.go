@@ -55,6 +55,10 @@ type HexPoolConfig struct {
 	PublishDriver        string   `yaml:"publish_driver,omitempty" json:"publish_driver,omitempty"`                 // deprecated: sharing scope is locked to configured 115 STRM task paths
 	PublishMode          string   `yaml:"publish_mode,omitempty" json:"publish_mode,omitempty"`                     // deprecated: always "strm"
 	PublishDirs          []string `yaml:"publish_dirs,omitempty" json:"publish_dirs,omitempty"`                     // deprecated: derived from Strm.Tasks
+	ExcludeDirs          []string `yaml:"exclude_dirs,omitempty" json:"exclude_dirs,omitempty"`                     // optional directory names or path prefixes excluded from HexPool sharing
+	MinFileSizeMB        int      `yaml:"min_file_size_mb,omitempty" json:"min_file_size_mb,omitempty"`             // optional minimum video size in MB (0 = unlimited)
+	ExcludeSamples       bool     `yaml:"exclude_samples,omitempty" json:"exclude_samples,omitempty"`               // skip sample/trailer/featurette/BDMV clutter
+	OnlyRecognizedMedia  bool     `yaml:"only_recognized_media,omitempty" json:"only_recognized_media,omitempty"`   // only publish recognizable movie/TV media or organizer-matched TMDB files
 	AutoSyncIntervalMin  int      `yaml:"auto_sync_interval_min,omitempty" json:"auto_sync_interval_min,omitempty"` // default 1440 minutes (24h); clamped [15, 10080]
 	AssistEnabled        bool     `yaml:"assist_enabled" json:"assist_enabled"`                                     // deprecated: always enabled when HexPool is enabled
 	AssistMaxQPS         float64  `yaml:"assist_max_qps,omitempty" json:"assist_max_qps,omitempty"`
@@ -80,6 +84,14 @@ func (c HexPoolConfig) EffectivePublishMode() string {
 // Joining HexPool requires reciprocating assistance, so it is always enabled whenever HexPool is enabled.
 func (c HexPoolConfig) EffectiveAssistEnabled() bool {
 	return c.Enabled
+}
+
+// EffectiveMinFileSizeBytes returns the minimum publishable file size in bytes (0 = no limit).
+func (c HexPoolConfig) EffectiveMinFileSizeBytes() int64 {
+	if c.MinFileSizeMB <= 0 {
+		return 0
+	}
+	return int64(c.MinFileSizeMB) * 1024 * 1024
 }
 
 // EffectiveAutoSyncIntervalMin returns the periodic fallback reconcile check interval in minutes.
@@ -541,6 +553,7 @@ type StrmTask struct {
 	RedirectPort     int    `yaml:"redirect_port" json:"redirect_port"`
 	DriverName       string `yaml:"driver_name" json:"driver_name"`
 	DownloadMetadata bool   `yaml:"download_metadata" json:"download_metadata"`
+	HexPoolExclude   bool   `yaml:"hexpool_exclude,omitempty" json:"hexpool_exclude,omitempty"`
 }
 
 type OrganizerConfig struct {

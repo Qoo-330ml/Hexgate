@@ -9,6 +9,10 @@ export type HexPoolConfig = {
   approval_status: string
   callback_url: string
   callback_secret: string
+  exclude_dirs?: string[]
+  min_file_size_mb?: number
+  exclude_samples?: boolean
+  only_recognized_media?: boolean
   auto_sync_interval_min: number
   assist_enabled: boolean
   assist_max_qps: number
@@ -24,6 +28,7 @@ export type ShareScope = {
   task_index: number
   task_name: string
   task_enabled: boolean
+  excluded?: boolean
   driver_name: string
   path: string
 }
@@ -38,6 +43,7 @@ export type HexPoolStatus = {
   ws_last_error?: string
   ws_connected_at?: string
   published_count: number
+  user_disabled_count?: number
   pool_total_resources?: number
   pool_online_resources?: number
   today_assists: number
@@ -54,6 +60,7 @@ export type HexPoolStatus = {
   }
   auto_sync_interval_min?: number
   share_scopes?: ShareScope[]
+  excluded_scopes?: ShareScope[]
   sync_running?: boolean
   last_sync_at?: string
   last_sync_error?: string
@@ -100,6 +107,7 @@ export type PublishedFile = {
   episode?: number
   publish_origin?: string
   enabled: boolean
+  user_disabled?: boolean
   published_at: string
 }
 
@@ -134,6 +142,10 @@ export const defaultConfig: HexPoolConfig = {
   approval_status: "",
   callback_url: "",
   callback_secret: "",
+  exclude_dirs: [],
+  min_file_size_mb: 0,
+  exclude_samples: false,
+  only_recognized_media: false,
   auto_sync_interval_min: 360,
   assist_enabled: true,
   assist_max_qps: 0.2,

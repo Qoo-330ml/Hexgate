@@ -14,20 +14,34 @@ type ShareScope struct {
 	TaskIndex     int    `json:"task_index"`
 	TaskName      string `json:"task_name"`
 	TaskEnabled   bool   `json:"task_enabled"`
+	Excluded      bool   `json:"excluded,omitempty"`
 	DriverName    string `json:"driver_name"`
 	Path          string `json:"path"`
 	requestDriver string
 }
 
-// ResolveStrmShareScopes derives all 115 sharing scopes from configured STRM tasks.
-// Both enabled and disabled STRM tasks with a non-empty path on 115 storage are included;
-// non-115 storage plugins (WebDAV / OpenList / Quark / etc.) are automatically skipped.
+// ResolveStrmShareScopes derives all active 115 sharing scopes from configured STRM tasks.
+// Both enabled and disabled STRM tasks with a non-empty path on 115 storage are included unless
+// explicitly marked HexPoolExclude=true; non-115 storage plugins (WebDAV / OpenList / Quark / etc.)
+// are automatically skipped.
 func ResolveStrmShareScopes(cfg *gcfg.Config) []ShareScope {
+	return resolveStrmShareScopesFiltered(cfg, false)
+}
+
+// ResolveExcludedStrmShareScopes returns 115 STRM tasks that the user explicitly excluded from HexPool.
+func ResolveExcludedStrmShareScopes(cfg *gcfg.Config) []ShareScope {
+	return resolveStrmShareScopesFiltered(cfg, true)
+}
+
+func resolveStrmShareScopesFiltered(cfg *gcfg.Config, wantExcluded bool) []ShareScope {
 	if cfg == nil || len(cfg.Strm.Tasks) == 0 {
 		return nil
 	}
 	scopes := make([]ShareScope, 0, len(cfg.Strm.Tasks))
 	for idx, task := range cfg.Strm.Tasks {
+		if task.HexPoolExclude != wantExcluded {
+			continue
+		}
 		normPath := normalizeDirPath(task.Path)
 		if normPath == "" {
 			continue
@@ -44,6 +58,7 @@ func ResolveStrmShareScopes(cfg *gcfg.Config) []ShareScope {
 			TaskIndex:     idx,
 			TaskName:      taskName,
 			TaskEnabled:   task.Enabled,
+			Excluded:      task.HexPoolExclude,
 			DriverName:    displayDriver,
 			Path:          normPath,
 			requestDriver: reqDriver,
@@ -178,16 +193,20 @@ func collapseNestedPaths(paths []string) []string {
 	return collapsed
 }
 
-// ShareScopesKey returns a deterministic fingerprint of all 115 STRM sharing scopes.
+// ShareScopesKey returns a deterministic fingerprint of all 115 STRM sharing scopes
+// and publish filter settings.
 func ShareScopesKey(cfg *gcfg.Config) string {
-	scopes := ResolveStrmShareScopes(cfg)
-	if len(scopes) == 0 {
+	if cfg == nil {
 		return ""
 	}
-	parts := make([]string, 0, len(scopes))
+	scopes := ResolveStrmShareScopes(cfg)
+	parts := make([]string, 0, len(scopes)+1)
 	for _, sc := range scopes {
 		parts = append(parts, sc.requestDriver+"\x00"+sc.Path)
 	}
 	sort.Strings(parts)
+	if fp := FilterFingerprint(cfg.HexPool); fp != "" {
+		parts = append(parts, "filter\x00"+fp)
+	}
 	return strings.Join(parts, "\n")
 }

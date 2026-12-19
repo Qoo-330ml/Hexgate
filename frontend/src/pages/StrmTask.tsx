@@ -45,6 +45,7 @@ const defaultStrmTask: StrmTask = {
   media_type: "auto",
   redirect_port: 2083,
   download_metadata: false,
+  hexpool_exclude: false,
 }
 
 function sanitizeConfig(config: ConfigData): ConfigData {
@@ -316,6 +317,9 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
                           :{task.redirect_port}
                         </Badge>
                       )}
+                      {task.hexpool_exclude && (
+                        <Badge variant="outline">不共享至 HexPool</Badge>
+                      )}
                       {!task.enabled && <Badge>已停用</Badge>}
                     </div>
                     <div className="mt-1 truncate font-mono text-xs text-muted-foreground">
@@ -454,6 +458,21 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
                 placeholder={`留空默认使用 ${defaultOutRoot}/${editingTask.name || "任务名"}`}
                 className="font-mono"
               />
+            </div>
+
+            <div className="rounded-xl border border-border bg-secondary/25 px-3.5 py-2.5">
+              <label className="flex cursor-pointer items-center justify-between gap-3 text-sm">
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium text-foreground">加入 HexPool 共享池</div>
+                  <div className="text-[11px] text-muted-foreground">
+                    关闭后仅用于生成 STRM，不上报至 HexPool（适合私人视频、学习课程等非影视目录）
+                  </div>
+                </div>
+                <Switch
+                  checked={!editingTask.hexpool_exclude}
+                  onCheckedChange={v => updateTask(editingIndex, "hexpool_exclude", !v)}
+                />
+              </label>
             </div>
 
             <AdvancedSection

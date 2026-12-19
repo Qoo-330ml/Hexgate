@@ -325,6 +325,7 @@ type StatusSnapshot struct {
 	WSLastError         string              `json:"ws_last_error,omitempty"`
 	WSConnectedAt       *time.Time          `json:"ws_connected_at,omitempty"`
 	PublishedCount      int64               `json:"published_count"`
+	UserDisabledCount   int64               `json:"user_disabled_count,omitempty"`
 	PoolTotalResources  *int64              `json:"pool_total_resources,omitempty"`
 	PoolOnlineResources *int64              `json:"pool_online_resources,omitempty"`
 	TodayAssists        int64               `json:"today_assists"`
@@ -332,6 +333,7 @@ type StatusSnapshot struct {
 	AssistQuota         AssistQuotaSnapshot `json:"assist_quota"`
 	AutoSyncIntervalMin int                 `json:"auto_sync_interval_min"`
 	ShareScopes         []ShareScope        `json:"share_scopes"`
+	ExcludedScopes      []ShareScope        `json:"excluded_scopes,omitempty"`
 	SyncRunning         bool                `json:"sync_running"`
 	LastSyncAt          *time.Time          `json:"last_sync_at,omitempty"`
 	LastSyncError       string              `json:"last_sync_error,omitempty"`
@@ -363,9 +365,10 @@ func (m *Manager) Status() StatusSnapshot {
 	}
 	m.syncStatMu.RUnlock()
 
-	var pubCount, todayAssists int64
+	var pubCount, userDisabledCount, todayAssists int64
 	if m.store != nil && m.store.DB != nil && m.store.HexPool != nil {
 		pubCount = m.store.HexPool.CountEnabledPublished(m.store.DB)
+		userDisabledCount = m.store.HexPool.CountUserDisabledPublished(m.store.DB)
 		now := time.Now()
 		dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 		todayAssists = m.store.HexPool.CountAssistsSince(m.store.DB, dayStart)
@@ -375,6 +378,7 @@ func (m *Manager) Status() StatusSnapshot {
 	if scopes == nil {
 		scopes = []ShareScope{}
 	}
+	excludedScopes := ResolveExcludedStrmShareScopes(fullCfg)
 	return StatusSnapshot{
 		Enabled:             cfg.Enabled,
 		PoolURL:             cfg.PoolURL,
@@ -385,11 +389,13 @@ func (m *Manager) Status() StatusSnapshot {
 		WSLastError:         lastErr,
 		WSConnectedAt:       connAt,
 		PublishedCount:      pubCount,
+		UserDisabledCount:   userDisabledCount,
 		TodayAssists:        todayAssists,
 		AssistEnabled:       cfg.EffectiveAssistEnabled(),
 		AssistQuota:         m.limiter.Snapshot(),
 		AutoSyncIntervalMin: cfg.EffectiveAutoSyncIntervalMin(),
 		ShareScopes:         scopes,
+		ExcludedScopes:      excludedScopes,
 		SyncRunning:         m.syncInProgress.Load(),
 		LastSyncAt:          lastSyncAt,
 		LastSyncError:       lastSyncErr,
@@ -1034,6 +1040,7 @@ func (m *Manager) syncPublished(ctx context.Context, allowIncremental bool) (sum
 	}
 	summary = &PublishSyncSummary{}
 	now := time.Now().UTC()
+	filter := newPublishFilter(cfg, m.store.DB)
 
 	scopes := ResolveStrmShareScopes(fullCfg)
 	if len(scopes) == 0 {
@@ -1136,7 +1143,7 @@ func (m *Manager) syncPublished(ctx context.Context, allowIncremental bool) (sum
 		driverTruncated := false
 
 		for _, dirPath := range validDirs {
-			trunc, serr := m.scan115PathRecursive(ctx, grp.drv, resolvedName, dirPath, "strm", now, driverSummary, seenSHA1s, knownDirs)
+			trunc, serr := m.scan115PathRecursive(ctx, grp.drv, resolvedName, dirPath, "strm", now, filter, driverSummary, seenSHA1s, knownDirs)
 			if serr != nil {
 				summary.Scanned += driverSummary.Scanned
 				summary.Skipped += driverSummary.Skipped
@@ -1166,7 +1173,7 @@ func (m *Manager) syncPublished(ctx context.Context, allowIncremental bool) (sum
 		if startCursor != "" && len(knownDirs) > 0 {
 			m.setDirSyncState(resolvedName, &hexpoolDirSyncState{
 				driverName:     resolvedName,
-				dirsKey:        buildPublishDirsKey(validDirs),
+				dirsKey:        buildPublishDirsKey(validDirs, FilterFingerprint(cfg)),
 				cursor:         startCursor,
 				lastFullSyncAt: now,
 				knownDirs:      knownDirs,
@@ -1190,6 +1197,49 @@ func (m *Manager) syncPublished(ctx context.Context, allowIncremental bool) (sum
 		summary.LocalEnabled = int(m.store.HexPool.CountEnabledPublished(m.store.DB))
 	}
 	return summary, nil
+}
+
+// SetPublishedUserDisabled manually excludes (disabled=true) or restores (disabled=false) a single
+// published file, persisting the user override across subsequent rescans and syncing the delta to the gateway.
+func (m *Manager) SetPublishedUserDisabled(ctx context.Context, id uint, disabled bool) (*database.HexPoolPublishedFile, error) {
+	if m.store == nil || m.store.DB == nil || m.store.HexPool == nil {
+		return nil, fmt.Errorf("store unavailable")
+	}
+	item, err := m.store.HexPool.SetPublishedUserDisabled(m.store.DB, id, disabled)
+	if err != nil {
+		return nil, err
+	}
+	cfg := m.currentConfig()
+	if !cfg.Enabled || strings.TrimSpace(cfg.PoolURL) == "" || strings.TrimSpace(cfg.NodeToken) == "" {
+		return item, nil
+	}
+	gw := m.GatewayClient()
+	shaNorm := strings.ToUpper(strings.TrimSpace(item.SHA1))
+	if disabled {
+		if hasOther, hErr := m.store.HexPool.HasEnabledSHA1(m.store.DB, shaNorm); hErr == nil && !hasOther {
+			if _, delErr := gw.BatchDelete(ctx, []string{shaNorm}); delErr != nil {
+				return item, delErr
+			}
+		}
+	} else {
+		if _, upErr := gw.BatchUpsert(ctx, []hexpoolproto.ResourceMetadata{{
+			SHA1:       shaNorm,
+			FileSize:   item.FileSize,
+			FileName:   item.FileName,
+			MediaType:  item.MediaType,
+			TMDBID:     item.TMDBID,
+			TMDBTitle:  item.TMDBTitle,
+			TMDBYear:   item.TMDBYear,
+			Season:     item.Season,
+			Episode:    item.Episode,
+			Quality:    item.Quality,
+			Source:     item.Source,
+			VideoCodec: item.VideoCodec,
+		}}); upErr != nil {
+			return item, upErr
+		}
+	}
+	return item, nil
 }
 
 // ---- Target Node Receive Rapid-Transfer Flow ----

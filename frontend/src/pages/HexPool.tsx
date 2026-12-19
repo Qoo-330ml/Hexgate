@@ -53,11 +53,13 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
   const [receivingSha, setReceivingSha] = useState<string | null>(null)
   const searchSeqRef = useRef(0)
 
-  // Shares viewer (collapsed by default, scope locked to 115 STRM tasks)
+  // Shares viewer (collapsed by default, scope derived from 115 STRM tasks)
   const [showSharesList, setShowSharesList] = useState(false)
   const [sharesFilter, setSharesFilter] = useState("")
+  const [sharesStatus, setSharesStatus] = useState<"enabled" | "disabled">("enabled")
   const [shares, setShares] = useState<PublishedFile[]>([])
   const [sharesLoading, setSharesLoading] = useState(false)
+  const [togglingShareId, setTogglingShareId] = useState<number | null>(null)
   const [syncing, setSyncing] = useState(false)
 
   // Logs tab
@@ -67,6 +69,7 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
 
   const isJoined = Boolean(status?.ws_connected || status?.approval_status === "approved" || (cfg.node_id && cfg.node_token))
   const shareScopes = Array.isArray(status?.share_scopes) ? status.share_scopes : []
+  const excludedScopes = Array.isArray(status?.excluded_scopes) ? status.excluded_scopes : []
 
   const loadStatus = useCallback(async (syncConfig = true) => {
     try {
@@ -78,6 +81,10 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
         const merged: HexPoolConfig = {
           ...defaultConfig,
           ...(data.config || {}),
+          exclude_dirs: Array.isArray(data.config?.exclude_dirs) ? data.config.exclude_dirs : [],
+          min_file_size_mb: Number(data.config?.min_file_size_mb) > 0 ? Number(data.config.min_file_size_mb) : 0,
+          exclude_samples: Boolean(data.config?.exclude_samples),
+          only_recognized_media: Boolean(data.config?.only_recognized_media),
           assist_enabled: true,
           auto_sync_interval_min: Number(data.config?.auto_sync_interval_min) > 0
             ? Number(data.config.auto_sync_interval_min)
@@ -147,10 +154,10 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
     setPoolLoading(false)
   }
 
-  const loadShares = useCallback(async (q = sharesFilter) => {
+  const loadShares = useCallback(async (q = sharesFilter, st: "enabled" | "disabled" = sharesStatus) => {
     setSharesLoading(true)
     try {
-      const params = new URLSearchParams({ page_size: "100" })
+      const params = new URLSearchParams({ page_size: "100", status: st })
       if (q.trim()) params.set("q", q.trim())
       const res = await apiFetch(`/api/hexpool/published?${params.toString()}`)
       const data = await res.json()
@@ -161,7 +168,26 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
     } finally {
       setSharesLoading(false)
     }
-  }, [sharesFilter, showToast])
+  }, [sharesFilter, sharesStatus, showToast])
+
+  const handleToggleShareDisabled = async (item: PublishedFile, disable: boolean) => {
+    setTogglingShareId(item.id)
+    try {
+      const res = await apiFetch(`/api/hexpool/published/${item.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: !disable }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "更新文件共享状态失败")
+      showToast(disable ? "已下架并屏蔽" : "已恢复共享", item.file_name, "success")
+      await Promise.all([loadStatus(false), loadShares(sharesFilter, sharesStatus)])
+    } catch (e) {
+      showToast("操作失败", String(e), "error")
+    } finally {
+      setTogglingShareId(null)
+    }
+  }
 
   const loadLogs = useCallback(async () => {
     setLogsLoading(true)
@@ -196,7 +222,13 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
   const handleSaveConfig = async (overrideCfg?: HexPoolConfig) => {
     setSaving(true)
     try {
-      const payload = { ...(overrideCfg ?? cfg), assist_enabled: true }
+      const base = overrideCfg ?? cfg
+      const payload = {
+        ...base,
+        exclude_dirs: (base.exclude_dirs ?? []).map(v => v.trim()).filter(Boolean),
+        min_file_size_mb: Math.max(0, Number(base.min_file_size_mb) || 0),
+        assist_enabled: true,
+      }
       const res = await apiFetch("/api/hexpool/config", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -453,17 +485,25 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
           status={status}
           accounts115={accounts115}
           shareScopes={shareScopes}
+          excludedScopes={excludedScopes}
           isJoined={isJoined}
           saving={saving}
           joining={joining}
           syncing={syncing}
           showSharesList={showSharesList}
           sharesFilter={sharesFilter}
+          sharesStatus={sharesStatus}
           shares={shares}
           sharesLoading={sharesLoading}
+          togglingShareId={togglingShareId}
           onToggleSharesList={() => setShowSharesList(prev => !prev)}
           onSharesFilterChange={setSharesFilter}
-          onLoadShares={() => void loadShares()}
+          onSharesStatusChange={next => {
+            setSharesStatus(next)
+            void loadShares(sharesFilter, next)
+          }}
+          onLoadShares={() => void loadShares(sharesFilter, sharesStatus)}
+          onToggleShareDisabled={(item, disable) => void handleToggleShareDisabled(item, disable)}
           onSyncPublish={() => void handleSyncPublish()}
           onSaveConfig={() => void handleSaveConfig()}
           onApplyJoin={handleApplyJoin}
