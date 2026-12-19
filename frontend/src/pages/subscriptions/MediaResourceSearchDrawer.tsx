@@ -1,35 +1,29 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
-import {
-  AlertCircle,
-  Check,
-  CloudDownload,
-  Copy,
-  Download,
-  ExternalLink,
-  Film,
-  FolderOpen,
-  HardDrive,
-  ListChecks,
-  Loader2,
-  Lock,
-  RefreshCw,
-  Search,
-  Settings,
-  SlidersHorizontal,
-  Tv,
-  Zap,
-} from "lucide-react"
-import { apiFetch, cn, copyText } from "@/lib/utils"
+import { Film, Loader2, Search, Settings, Tv } from "lucide-react"
+import { apiFetch, copyText } from "@/lib/utils"
 import { DEFAULT_TRANSFER_INBOX_DIR, getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
 import SlidePanel from "@/components/SlidePanel"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
-import { Input } from "@/components/ui/input"
 import { TMDB_IMAGE_BASE } from "./constants"
+import { PaidUnlockConfirmDialog, SharePreviewTransferDialog } from "./MediaResourceSearchDialogs"
+import { SearchControlCard, SearchLocalFilterBar } from "./MediaResourceSearchFilters"
+import MediaResourceSearchResultCard from "./MediaResourceSearchResultCard"
+import {
+  countSearchKinds,
+  filterAndSortSearchItems,
+  patchUnlockedSearchItem,
+  PREF_DOWNLOADER_KEY,
+  PREF_STORAGE_KEY,
+  VIDEO_EXT_RE,
+  type DispatchAction,
+  type GuardedAction,
+  type KindFilter,
+  type SortBy,
+  type UnlockConfirmState,
+} from "./mediaResourceSearchUtils"
 import type {
   ActiveSearchResultItem,
   ActiveSearchSourceStat,
@@ -42,93 +36,6 @@ type Props = {
   media: DiscoverCard | null
   open: boolean
   onClose: () => void
-}
-
-type KindFilter = "all" | "115" | "torrent" | "magnet" | "hexpool" | "other_cloud"
-type SortBy = "recommended" | "size" | "seeders" | "newest"
-
-const PREF_STORAGE_KEY = "hexgate:active-search:storage_id"
-const PREF_DOWNLOADER_KEY = "hexgate:active-search:downloader_id"
-
-const VIDEO_EXT_RE = /\.(mkv|mp4|avi|mov|wmv|flv|ts|m2ts|rmvb|webm|iso)$/i
-
-function formatBytes(bytes?: number): string {
-  if (!bytes || bytes <= 0) return ""
-  const units = ["B", "KB", "MB", "GB", "TB"]
-  let v = bytes
-  let idx = 0
-  while (v >= 1024 && idx < units.length - 1) {
-    v /= 1024
-    idx++
-  }
-  return `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${units[idx]}`
-}
-
-function formatPublished(ts?: number): string {
-  if (!ts || ts <= 0) return ""
-  const ms = ts > 1e12 ? ts : ts * 1000
-  const d = new Date(ms)
-  if (Number.isNaN(d.getTime())) return ""
-  const m = String(d.getMonth() + 1).padStart(2, "0")
-  const day = String(d.getDate()).padStart(2, "0")
-  return `${d.getFullYear()}-${m}-${day}`
-}
-
-function providerLabel(item: ActiveSearchResultItem): string {
-  const p = (item.provider || "").toLowerCase()
-  if (item.source_kind === "hexpool") return "HexPool 秒传"
-  if (item.source_kind === "cloud_share") {
-    switch (p) {
-      case "115":
-        return "115 分享"
-      case "quark":
-        return "夸克网盘"
-      case "aliyun":
-        return "阿里云盘"
-      case "baidu":
-        return "百度网盘"
-      case "123":
-        return "123 云盘"
-      case "uc":
-        return "UC 网盘"
-      case "xunlei":
-        return "迅雷云盘"
-      default:
-        return item.provider ? `${item.provider} 分享` : "网盘分享"
-    }
-  }
-  if (item.source_kind === "ed2k") return "ED2K"
-  if (item.source_kind === "magnet") return "磁力"
-  if (item.source_kind === "torrent") {
-    return item.plugin_type === "pt" ? `PT · ${item.source_name}` : item.source_name || "BT 种子"
-  }
-  return item.provider || item.source_kind
-}
-
-function classifyKind(item: ActiveSearchResultItem): Exclude<KindFilter, "all"> {
-  if (item.source_kind === "hexpool") return "hexpool"
-  if (item.source_kind === "cloud_share") {
-    return item.provider?.toLowerCase() === "115" ? "115" : "other_cloud"
-  }
-  if (item.source_kind === "torrent") return "torrent"
-  return "magnet"
-}
-
-function formatSeasonEpBadge(item: ActiveSearchResultItem): string {
-  const s = item.parsed?.season || 0
-  const eps = item.parsed?.episodes || []
-  if (s <= 0 && eps.length === 0) return ""
-  const sStr = s > 0 ? `S${String(s).padStart(2, "0")}` : ""
-  if (eps.length > 1) {
-    return `${sStr}E${String(eps[0]).padStart(2, "0")}-E${String(eps[eps.length - 1]).padStart(2, "0")}`
-  }
-  if (eps.length === 1) {
-    return `${sStr}E${String(eps[0]).padStart(2, "0")}`
-  }
-  if (item.parsed?.is_season_pack) {
-    return sStr ? `${sStr} 全季` : "全季"
-  }
-  return sStr
 }
 
 export default function MediaResourceSearchDrawer({ media, open, onClose }: Props) {
@@ -181,18 +88,15 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
   const [previewFiles, setPreviewFiles] = useState<SharePreviewFile[]>([])
   const [previewSelected, setPreviewSelected] = useState<Set<string>>(new Set())
   const [previewSubmitting, setPreviewSubmitting] = useState(false)
-  const [unlockConfirm, setUnlockConfirm] = useState<{
-    item: ActiveSearchResultItem
-    action: "share_transfer" | "share_preview" | "cloud_offline" | "downloader_submit"
-  } | null>(null)
+  const [unlockConfirm, setUnlockConfirm] = useState<UnlockConfirmState | null>(null)
 
   const shareCapableStorages = useMemo(
     () => (meta?.storages || []).filter(s => s.supports_share_transfer),
-    [meta]
+    [meta],
   )
   const offlineCapableStorages = useMemo(
     () => (meta?.storages || []).filter(s => s.supports_offline_download),
-    [meta]
+    [meta],
   )
   const downloaders = useMemo(() => meta?.downloaders || [], [meta])
 
@@ -204,7 +108,7 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
         s =>
           s.id.toLowerCase() === target ||
           s.name.toLowerCase() === target ||
-          s.aliases?.some(alias => alias.toLowerCase() === target)
+          s.aliases?.some(alias => alias.toLowerCase() === target),
       )
       return found?.id || ""
     }
@@ -216,9 +120,10 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
     )
   }, [storageID, shareCapableStorages, meta])
 
-  const effectiveSavePath = useMemo(() => {
-    return meta?.defaults.save_path || DEFAULT_TRANSFER_INBOX_DIR
-  }, [meta])
+  const effectiveSavePath = useMemo(
+    () => meta?.defaults.save_path || DEFAULT_TRANSFER_INBOX_DIR,
+    [meta],
+  )
 
   const effectiveDownloaderID = useMemo(() => {
     if (downloaderID && downloaders.some(d => d.id === downloaderID)) return downloaderID
@@ -247,7 +152,7 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
     metaSnapshot?: SourceSearchMeta | null,
     disabledOverride?: Set<string>,
     hexPoolOverride?: boolean,
-    includeUnmatchedOverride?: boolean
+    includeUnmatchedOverride?: boolean,
   ) => {
     const seq = ++searchSeqRef.current
     const q = (qOverride ?? targetMedia.title).trim()
@@ -303,7 +208,6 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
     }
   }, [meta, disabledSources, includeHexPool, includeUnmatched])
 
-  // Load meta & kick off search whenever drawer opens for a media card
   useEffect(() => {
     if (!open || !media) return
     let cancelled = false
@@ -354,50 +258,24 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
     }
   }, [open, media?.tmdb_id, media?.kind, media?.title])
 
-  const kindCounts = useMemo(() => {
-    const counts: Record<KindFilter, number> = {
-      all: items.length,
-      "115": 0,
-      torrent: 0,
-      magnet: 0,
-      hexpool: 0,
-      other_cloud: 0,
-    }
-    for (const it of items) {
-      counts[classifyKind(it)]++
-    }
-    return counts
-  }, [items])
-
+  const kindCounts = useMemo(() => countSearchKinds(items), [items])
   const hasFreeItems = useMemo(() => items.some(it => it.download_factor === 0), [items])
   const hasHRItems = useMemo(() => items.some(it => it.hit_and_run === true), [items])
-  const erroredSourceStats = useMemo(
-    () => sourceStats.filter(s => Boolean(s.error)),
-    [sourceStats]
+  const erroredSourceStats = useMemo(() => sourceStats.filter(s => Boolean(s.error)), [sourceStats])
+
+  const filteredItems = useMemo(
+    () =>
+      filterAndSortSearchItems(items, {
+        kindFilter,
+        resFilter,
+        onlyChineseSub,
+        onlyFree,
+        excludeHR,
+        localKeyword,
+        sortBy,
+      }),
+    [items, kindFilter, resFilter, onlyChineseSub, onlyFree, excludeHR, localKeyword, sortBy],
   )
-
-  const filteredItems = useMemo(() => {
-    const kw = localKeyword.trim().toLowerCase()
-    const list = items.filter(it => {
-      if (kindFilter !== "all" && classifyKind(it) !== kindFilter) return false
-      if (resFilter && it.parsed?.resolution !== resFilter) return false
-      if (onlyChineseSub && !(it.parsed?.subtitle_languages || []).includes("zh")) return false
-      if (onlyFree && it.download_factor !== 0) return false
-      if (excludeHR && it.hit_and_run === true) return false
-      if (kw) {
-        const hay = `${it.title} ${it.subtitle || ""} ${it.source_names.join(" ")} ${it.provider}`.toLowerCase()
-        if (!hay.includes(kw)) return false
-      }
-      return true
-    })
-
-    if (sortBy === "recommended") return list
-    return [...list].sort((a, b) => {
-      if (sortBy === "size") return (b.size_bytes || 0) - (a.size_bytes || 0)
-      if (sortBy === "seeders") return (b.seeders || 0) - (a.seeders || 0)
-      return (b.published_at || 0) - (a.published_at || 0)
-    })
-  }, [items, kindFilter, resFilter, onlyChineseSub, onlyFree, excludeHR, localKeyword, sortBy])
 
   const buildMediaHint = () => {
     if (!media) return undefined
@@ -415,29 +293,14 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
   const applyUnlockedItemPatch = (fingerprint: string, unlockedURL?: string, receiveCode?: string) => {
     const cleanURL = (unlockedURL || "").trim()
     if (!cleanURL) return
-    const cleanRC = (receiveCode || "").trim()
-    const patch = (it: ActiveSearchResultItem): ActiveSearchResultItem => {
-      if (it.fingerprint !== fingerprint) return it
-      const nextActions = it.actions.includes("copy_link") ? it.actions : [...it.actions, "copy_link"]
-      return {
-        ...it,
-        download_url: cleanURL,
-        receive_code: cleanRC || it.receive_code,
-        ed2k: cleanURL.toLowerCase().startsWith("ed2k://") ? cleanURL : it.ed2k,
-        requires_unlock: false,
-        unlock_cost: 0,
-        unlocked: true,
-        actions: nextActions,
-      }
-    }
-    setItems(prev => prev.map(patch))
-    setPreviewItem(prev => (prev && prev.fingerprint === fingerprint ? patch(prev) : prev))
+    setItems(prev => prev.map(it => patchUnlockedSearchItem(it, fingerprint, cleanURL, receiveCode)))
+    setPreviewItem(prev => (prev ? patchUnlockedSearchItem(prev, fingerprint, cleanURL, receiveCode) : prev))
   }
 
   const dispatchItem = async (
     item: ActiveSearchResultItem,
-    action: "share_transfer" | "cloud_offline" | "downloader_submit" | "hexpool_receive",
-    fileIDs?: string[]
+    action: DispatchAction,
+    fileIDs?: string[],
   ) => {
     const key = `${item.fingerprint}:${action}`
     setBusyKey(key)
@@ -528,7 +391,6 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
       const files: SharePreviewFile[] = Array.isArray(data.files) ? data.files : []
       setPreviewTitle(data.share_title || item.title)
       setPreviewFiles(files)
-      // Pre-select video files by default when present, otherwise all non-dir files.
       const nonDirs = files.filter(f => !f.is_dir)
       const videos = nonDirs.filter(f => VIDEO_EXT_RE.test(f.name))
       const initial = (videos.length > 0 ? videos : nonDirs).map(f => f.id)
@@ -541,10 +403,7 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
     }
   }
 
-  const requestActionWithUnlockGuard = (
-    item: ActiveSearchResultItem,
-    action: "share_transfer" | "share_preview" | "cloud_offline" | "downloader_submit"
-  ) => {
+  const requestActionWithUnlockGuard = (item: ActiveSearchResultItem, action: GuardedAction) => {
     const needsPaidUnlock = Boolean(item.requires_unlock && !item.download_url && (item.unlock_cost ?? 0) > 0)
     if (needsPaidUnlock) {
       setUnlockConfirm({ item, action })
@@ -611,6 +470,7 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
   }
 
   const noSearchableSources = !metaLoading && meta !== null && meta.sources.length === 0 && !meta.hexpool_enabled
+  const nonDirPreviewFiles = useMemo(() => previewFiles.filter(f => !f.is_dir), [previewFiles])
 
   const drawerHeader = media ? (
     <div className="flex min-w-0 items-center gap-3">
@@ -647,8 +507,6 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
     </div>
   ) : undefined
 
-  const nonDirPreviewFiles = useMemo(() => previewFiles.filter(f => !f.is_dir), [previewFiles])
-
   return (
     <>
       <SlidePanel
@@ -659,348 +517,76 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
         width="860px"
       >
         <div className="space-y-4">
-          {/* 1. Search Refinement & Source Selector */}
-          <div className="rounded-2xl border border-border bg-card/70 p-3 space-y-2.5">
-            <form
-              className="flex flex-wrap items-center gap-2"
-              onSubmit={e => {
-                e.preventDefault()
-                if (media) void runSearch(media, queryText, seasonText)
-              }}
-            >
-              <div className="relative flex-1 min-w-[180px]">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  value={queryText}
-                  onChange={e => setQueryText(e.target.value)}
-                  placeholder="搜索关键词..."
-                  className="h-8 pl-8 text-xs"
-                />
-              </div>
-              {media?.kind === "tv" && (
-                <Input
-                  value={seasonText}
-                  onChange={e => setSeasonText(e.target.value)}
-                  placeholder="季号(如1)"
-                  className="h-8 w-24 text-xs"
-                  title="可选：按指定季数搜源，并在转存时附带季号"
-                />
-              )}
-              {media?.original_title && media.original_title !== media.title && (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  className="h-8 text-[11px]"
-                  onClick={() => {
-                    const nextQ = queryText === media.original_title ? media.title : media.original_title!
-                    setQueryText(nextQ)
-                    if (media) void runSearch(media, nextQ, seasonText)
-                  }}
-                >
-                  {queryText === media.original_title ? "切中文名" : "用原名搜"}
-                </Button>
-              )}
-              <Button type="submit" size="sm" className="h-8 px-3 text-xs" disabled={searching || noSearchableSources}>
-                {searching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-                {searching ? "搜源中..." : "搜索"}
-              </Button>
-            </form>
+          <SearchControlCard
+            media={media}
+            meta={meta}
+            queryText={queryText}
+            seasonText={seasonText}
+            searching={searching}
+            noSearchableSources={noSearchableSources}
+            disabledSources={disabledSources}
+            includeHexPool={includeHexPool}
+            sourceStats={sourceStats}
+            erroredSourceStats={erroredSourceStats}
+            hasSearched={hasSearched}
+            filteredOutCount={filteredOutCount}
+            includeUnmatched={includeUnmatched}
+            shareCapableStorages={shareCapableStorages}
+            downloaders={downloaders}
+            effectiveStorageID={effectiveStorageID}
+            effectiveSavePath={effectiveSavePath}
+            effectiveDownloaderID={effectiveDownloaderID}
+            savePathTriggersOrganize={savePathTriggersOrganize}
+            showTargetConfig={showTargetConfig}
+            onChangeQuery={setQueryText}
+            onChangeSeason={setSeasonText}
+            onSubmitSearch={() => {
+              if (media) void runSearch(media, queryText, seasonText)
+            }}
+            onToggleOriginalTitle={() => {
+              if (!media?.original_title) return
+              const nextQ = queryText === media.original_title ? media.title : media.original_title
+              setQueryText(nextQ)
+              void runSearch(media, nextQ, seasonText)
+            }}
+            onToggleSourceChip={toggleSourceChip}
+            onToggleIncludeUnmatched={() => {
+              const next = !includeUnmatched
+              setIncludeUnmatched(next)
+              if (media) {
+                void runSearch(media, queryText, seasonText, meta, disabledSources, includeHexPool, next)
+              }
+            }}
+            onSelectDownloader={persistDownloaderID}
+            onSelectStorage={persistStorageID}
+            onToggleTargetConfig={() => setShowTargetConfig(v => !v)}
+          />
 
-            {/* Source chips + live stats */}
-            {meta && (meta.sources.length > 0 || meta.hexpool_enabled) && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                {meta.sources.map(src => {
-                  const enabled = !disabledSources.has(src.id)
-                  const stat = sourceStats.find(s => s.source_id === src.id)
-                  return (
-                    <button
-                      key={src.id}
-                      type="button"
-                      onClick={() => toggleSourceChip(src.id)}
-                      title={stat?.error ? `错误：${stat.error}` : stat ? `耗时 ${stat.latency_ms}ms，命中 ${stat.count} 条` : `点击切换是否搜索 ${src.name}`}
-                      className={cn(
-                        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
-                        enabled
-                          ? stat?.error
-                            ? "border-destructive/40 bg-destructive/10 text-destructive"
-                            : "border-primary/35 bg-primary/10 text-primary"
-                          : "border-border bg-secondary/50 text-muted-foreground opacity-60 line-through"
-                      )}
-                    >
-                      <span>{src.name}</span>
-                      {stat && !stat.error && (
-                        <span className="rounded-full bg-background/80 px-1.5 text-[10px] text-foreground tabular-nums">
-                          {stat.count}
-                        </span>
-                      )}
-                      {stat?.error && <AlertCircle className="h-3 w-3" />}
-                    </button>
-                  )
-                })}
-                {meta.hexpool_enabled && (() => {
-                  const stat = sourceStats.find(s => s.source_id === "hexpool")
-                  return (
-                    <button
-                      type="button"
-                      onClick={() => toggleSourceChip("hexpool")}
-                      title={stat?.error ? `错误：${stat.error}` : stat ? `耗时 ${stat.latency_ms}ms，命中 ${stat.count} 条` : "切换 HexPool 协作秒传"}
-                      className={cn(
-                        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
-                        includeHexPool
-                          ? stat?.error
-                            ? "border-destructive/40 bg-destructive/10 text-destructive"
-                            : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                          : "border-border bg-secondary/50 text-muted-foreground opacity-60 line-through"
-                      )}
-                    >
-                      <Zap className="h-3 w-3" />
-                      <span>HexPool</span>
-                      {stat && !stat.error && (
-                        <span className="rounded-full bg-background/80 px-1.5 text-[10px] text-foreground tabular-nums">
-                          {stat.count}
-                        </span>
-                      )}
-                      {stat?.error && <AlertCircle className="h-3 w-3" />}
-                    </button>
-                  )
-                })()}
-              </div>
-            )}
-
-            {/* Inline source error details (visible on mobile without hover) */}
-            {erroredSourceStats.length > 0 && (
-              <div className="space-y-1 rounded-xl border border-destructive/30 bg-destructive/5 px-2.5 py-2 text-[11.5px] text-destructive">
-                {erroredSourceStats.map(stat => (
-                  <div key={stat.source_id} className="flex items-start gap-1.5 leading-relaxed">
-                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <div className="min-w-0 break-words">
-                      <span className="font-medium">{stat.source_name}</span>
-                      <span className="mx-1 opacity-60">·</span>
-                      <span>{stat.error}</span>
-                      {stat.latency_ms > 0 && (
-                        <span className="ml-1 text-[10.5px] opacity-70 tabular-nums">
-                          ({(stat.latency_ms / 1000).toFixed(1)}s)
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Filtered unrelated items notice + toggle */}
-            {hasSearched && !searching && (filteredOutCount > 0 || includeUnmatched) && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1.5 text-[11px] text-muted-foreground">
-                <span>
-                  {includeUnmatched
-                    ? `已包含模糊/低相关结果（共 ${filteredOutCount} 条低相关项已置底排序）`
-                    : `已自动过滤 ${filteredOutCount} 条不相关结果`}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = !includeUnmatched
-                    setIncludeUnmatched(next)
-                    if (media) {
-                      void runSearch(media, queryText, seasonText, meta, disabledSources, includeHexPool, next)
-                    }
-                  }}
-                  className="font-medium text-primary hover:underline cursor-pointer"
-                >
-                  {includeUnmatched ? "恢复精准过滤" : "仍查看模糊结果"}
-                </button>
-              </div>
-            )}
-
-            {/* Compact target bar (115 save path + downloader selector) */}
-            {meta && (shareCapableStorages.length > 0 || downloaders.length > 0) && (
-              <div className="border-t border-border/60 pt-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted-foreground">
-                  <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-                    {shareCapableStorages.length > 0 && (
-                      <span className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
-                        <FolderOpen className="h-3.5 w-3.5 shrink-0 text-primary" />
-                        <span className="shrink-0">115 转存：</span>
-                        <span className="min-w-0 break-all font-mono text-foreground">{effectiveSavePath}</span>
-                        {savePathTriggersOrganize && (
-                          <Badge variant="success" className="shrink-0 text-[10px] px-1.5 py-0">自动整理</Badge>
-                        )}
-                      </span>
-                    )}
-                    {downloaders.length === 1 && (
-                      <span className="inline-flex min-w-0 items-center gap-1">
-                        <Download className="h-3.5 w-3.5 shrink-0 text-primary" />
-                        <span className="shrink-0">下载器：</span>
-                        <span className="truncate text-foreground">{downloaders[0].name}</span>
-                      </span>
-                    )}
-                    {downloaders.length > 1 && (
-                      <label className="inline-flex items-center gap-1.5">
-                        <Download className="h-3.5 w-3.5 shrink-0 text-primary" />
-                        <span className="shrink-0">下载器：</span>
-                        <select
-                          className="h-8 sm:h-6 rounded-md border border-input bg-background px-2 sm:px-1.5 text-xs sm:text-[11px] text-foreground"
-                          value={effectiveDownloaderID}
-                          onChange={e => persistDownloaderID(e.target.value)}
-                        >
-                          {downloaders.map(d => (
-                            <option key={d.id} value={d.id}>{d.name}</option>
-                          ))}
-                        </select>
-                      </label>
-                    )}
-                  </div>
-                  {shareCapableStorages.length > 1 && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      className="h-6 px-2 text-[11px]"
-                      onClick={() => setShowTargetConfig(v => !v)}
-                    >
-                      <SlidersHorizontal className="h-3 w-3" />
-                      {showTargetConfig ? "收起账号" : "切换 115 账号"}
-                    </Button>
-                  )}
-                </div>
-
-                {showTargetConfig && shareCapableStorages.length > 1 && (
-                  <div className="mt-2.5 rounded-xl border border-border/80 bg-background/70 p-2.5">
-                    <div className="space-y-1">
-                      <div className="text-[11px] font-medium text-muted-foreground">115 账号</div>
-                      <select
-                        className="h-8 w-full rounded-lg border border-input bg-card px-2.5 text-xs text-foreground"
-                        value={effectiveStorageID}
-                        onChange={e => persistStorageID(e.target.value)}
-                      >
-                        {shareCapableStorages.map(st => (
-                          <option key={st.id} value={st.id}>{st.name}</option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* 2. Local Filter & Sort Bar */}
           {items.length > 0 && (
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {(
-                  [
-                    { key: "all", label: "全部" },
-                    { key: "115", label: "115 分享" },
-                    { key: "torrent", label: "PT / BT" },
-                    { key: "magnet", label: "磁力 / ED2K" },
-                    { key: "hexpool", label: "HexPool" },
-                    { key: "other_cloud", label: "其他网盘" },
-                  ] as { key: KindFilter; label: string }[]
-                )
-                  .filter(opt => opt.key === "all" || kindCounts[opt.key] > 0)
-                  .map(opt => (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      onClick={() => setKindFilter(opt.key)}
-                      className={cn(
-                        "inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-colors cursor-pointer",
-                        kindFilter === opt.key
-                          ? "bg-[var(--mdy-btn-primary)] text-[var(--mdy-btn-on-primary)] shadow-xs"
-                          : "bg-secondary text-muted-foreground hover:text-foreground"
-                      )}
-                    >
-                      <span>{opt.label}</span>
-                      <span className="text-[10.5px] opacity-80 tabular-nums">{kindCounts[opt.key]}</span>
-                    </button>
-                  ))}
-
-                <div className="flex w-full items-center gap-1.5 sm:ml-auto sm:w-auto">
-                  <Input
-                    value={localKeyword}
-                    onChange={e => setLocalKeyword(e.target.value)}
-                    placeholder="结果内过滤..."
-                    className="h-9 sm:h-7 min-w-0 flex-1 sm:w-36 sm:flex-none text-xs sm:text-[11.5px]"
-                  />
-                  <select
-                    className="h-9 sm:h-7 shrink-0 rounded-lg border border-input bg-card px-2 text-xs sm:text-[11.5px]"
-                    value={sortBy}
-                    onChange={e => setSortBy(e.target.value as SortBy)}
-                  >
-                    <option value="recommended">综合推荐</option>
-                    <option value="size">体积最大</option>
-                    <option value="seeders">做种最多</option>
-                    <option value="newest">最新发布</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => setResFilter(v => v === "2160p" ? "" : "2160p")}
-                  className={cn(
-                    "rounded-md border px-2 py-0.5 font-medium transition-colors cursor-pointer",
-                    resFilter === "2160p" ? "border-primary bg-primary/12 text-primary" : "border-border text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  4K
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setResFilter(v => v === "1080p" ? "" : "1080p")}
-                  className={cn(
-                    "rounded-md border px-2 py-0.5 font-medium transition-colors cursor-pointer",
-                    resFilter === "1080p" ? "border-primary bg-primary/12 text-primary" : "border-border text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  1080p
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setOnlyChineseSub(v => !v)}
-                  className={cn(
-                    "rounded-md border px-2 py-0.5 font-medium transition-colors cursor-pointer",
-                    onlyChineseSub ? "border-primary bg-primary/12 text-primary" : "border-border text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  仅中字
-                </button>
-                {hasFreeItems && (
-                  <button
-                    type="button"
-                    onClick={() => setOnlyFree(v => !v)}
-                    className={cn(
-                      "rounded-md border px-2 py-0.5 font-medium transition-colors cursor-pointer",
-                      onlyFree ? "border-emerald-500 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300" : "border-border text-muted-foreground hover:text-foreground"
-                    )}
-                  >
-                    仅 Free
-                  </button>
-                )}
-                {hasHRItems && (
-                  <button
-                    type="button"
-                    onClick={() => setExcludeHR(v => !v)}
-                    className={cn(
-                      "rounded-md border px-2 py-0.5 font-medium transition-colors cursor-pointer",
-                      excludeHR ? "border-amber-500 bg-amber-500/12 text-amber-700 dark:text-amber-300" : "border-border text-muted-foreground hover:text-foreground"
-                    )}
-                  >
-                    排除 H&amp;R
-                  </button>
-                )}
-                <span className="ml-auto text-muted-foreground tabular-nums">
-                  显示 {filteredItems.length} / {items.length} 条
-                  {deduplicatedCount > 0 ? `（已去重 ${deduplicatedCount} 条）` : ""}
-                </span>
-              </div>
-            </div>
+            <SearchLocalFilterBar
+              kindFilter={kindFilter}
+              kindCounts={kindCounts}
+              localKeyword={localKeyword}
+              sortBy={sortBy}
+              resFilter={resFilter}
+              onlyChineseSub={onlyChineseSub}
+              onlyFree={onlyFree}
+              excludeHR={excludeHR}
+              hasFreeItems={hasFreeItems}
+              hasHRItems={hasHRItems}
+              filteredCount={filteredItems.length}
+              totalCount={items.length}
+              deduplicatedCount={deduplicatedCount}
+              onChangeKindFilter={setKindFilter}
+              onChangeLocalKeyword={setLocalKeyword}
+              onChangeSortBy={setSortBy}
+              onToggleResFilter={res => setResFilter(v => (v === res ? "" : res))}
+              onToggleChineseSub={() => setOnlyChineseSub(v => !v)}
+              onToggleFree={() => setOnlyFree(v => !v)}
+              onToggleExcludeHR={() => setExcludeHR(v => !v)}
+            />
           )}
 
-          {/* 3. Results Body */}
           {noSearchableSources ? (
             <EmptyState
               icon={<Settings className="h-5 w-5" />}
@@ -1049,378 +635,47 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
             </EmptyState>
           ) : (
             <div className="space-y-2">
-              {filteredItems.map(item => {
-                const doneLabel = doneMap[item.fingerprint]
-                const seLabel = formatSeasonEpBadge(item)
-                const sizeText = formatBytes(item.size_bytes)
-                const pubText = formatPublished(item.published_at)
-                const isFree = item.download_factor === 0
-                const isHalf = item.download_factor !== null && item.download_factor !== undefined && item.download_factor > 0 && item.download_factor < 1
-                const can115Transfer = item.actions.includes("share_transfer") && shareCapableStorages.length > 0
-                const can115Preview = item.actions.includes("share_preview") && shareCapableStorages.length > 0
-                const canDownload = item.actions.includes("downloader_submit") && downloaders.length > 0
-                const canOffline = item.actions.includes("cloud_offline") && offlineCapableStorages.length > 0
-                const canHexPool = item.actions.includes("hexpool_receive")
-                const canCopy = item.actions.includes("copy_link") && Boolean(item.download_url || item.ed2k)
-                const isLocked = Boolean(item.requires_unlock && !item.download_url)
-                const unlockCost = isLocked ? (item.unlock_cost || 0) : 0
-
-                return (
-                  <div
-                    key={item.fingerprint}
-                    className="rounded-xl border border-border/85 bg-card/65 p-3 transition-colors hover:border-primary/35"
-                  >
-                    <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between">
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        {/* Badges row */}
-                        <div className="flex flex-wrap items-center gap-1">
-                          <Badge
-                            variant={
-                              item.source_kind === "hexpool"
-                                ? "success"
-                                : item.source_kind === "cloud_share" && item.provider?.toLowerCase() === "115"
-                                  ? "primary"
-                                  : item.source_kind === "torrent"
-                                    ? "blue"
-                                    : "outline"
-                            }
-                            className="text-[10.5px]"
-                          >
-                            {providerLabel(item)}
-                          </Badge>
-                          {item.parsed?.resolution && (
-                            <Badge variant="teal" className="text-[10.5px]">{item.parsed.resolution}</Badge>
-                          )}
-                          {item.parsed?.source_tier && (
-                            <Badge variant="outline" className="text-[10.5px] uppercase">{item.parsed.source_tier}</Badge>
-                          )}
-                          {item.parsed?.hdr_formats?.map(h => (
-                            <Badge key={h} variant="warning" className="text-[10.5px]">{h}</Badge>
-                          ))}
-                          {item.parsed?.video_codec && (
-                            <Badge variant="default" className="text-[10.5px] uppercase">{item.parsed.video_codec}</Badge>
-                          )}
-                          {(item.parsed?.subtitle_languages || []).includes("zh") && (
-                            <Badge variant="success" className="text-[10.5px]">中字</Badge>
-                          )}
-                          {seLabel && (
-                            <Badge variant="outline" className="text-[10.5px]">{seLabel}</Badge>
-                          )}
-                          {isFree && <Badge variant="success" className="text-[10.5px]">FREE</Badge>}
-                          {isHalf && <Badge variant="blue" className="text-[10.5px]">{Math.round((item.download_factor || 0) * 100)}%</Badge>}
-                          {item.hit_and_run && <Badge variant="destructive" className="text-[10.5px]">H&amp;R</Badge>}
-                          {isLocked && unlockCost > 0 && (
-                            <Badge variant="warning" className="gap-0.5 text-[10.5px]">
-                              <Lock className="h-2.5 w-2.5" />
-                              需解锁 · {unlockCost} 积分
-                            </Badge>
-                          )}
-                          {isLocked && unlockCost === 0 && (
-                            <Badge variant="outline" className="text-[10.5px]">
-                              {item.unlocked ? "已解锁 · 待取链" : "免费解锁"}
-                            </Badge>
-                          )}
-                          {!isLocked && item.unlocked && (
-                            <Badge variant="success" className="text-[10.5px]">已解锁</Badge>
-                          )}
-                        </div>
-
-                        {/* Title & subtitle */}
-                        <p className="break-words text-[13px] font-medium leading-snug text-foreground">
-                          {item.title}
-                        </p>
-                        {item.subtitle && item.subtitle !== item.title && (
-                          <p className="break-words text-[11.5px] text-muted-foreground">
-                            {item.subtitle}
-                          </p>
-                        )}
-
-                        {/* Meta line */}
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
-                          <span>来源：{item.source_names.join(" / ")}</span>
-                          {sizeText && <span>体积：{sizeText}</span>}
-                          {item.seeders !== null && item.seeders !== undefined && (
-                            <span>
-                              做种：{item.seeders}
-                              {item.leechers !== null && item.leechers !== undefined ? ` / 下载 ${item.leechers}` : ""}
-                            </span>
-                          )}
-                          {pubText && <span>{pubText}</span>}
-                          {item.receive_code && <span className="font-mono">提取码：{item.receive_code}</span>}
-                        </div>
-                      </div>
-
-                      {/* Direct Actions */}
-                      <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:flex-col sm:items-end">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {doneLabel && (
-                            <Badge variant="success" className="gap-1 text-[11px]">
-                              <Check className="h-3 w-3" />
-                              {doneLabel}
-                            </Badge>
-                          )}
-
-                          {can115Transfer && (
-                            <Button
-                              size="xs"
-                              disabled={busyKey === `${item.fingerprint}:share_transfer`}
-                              onClick={() => requestActionWithUnlockGuard(item, "share_transfer")}
-                            >
-                              {busyKey === `${item.fingerprint}:share_transfer` ? (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              ) : isLocked && unlockCost > 0 ? (
-                                <Lock className="h-3 w-3" />
-                              ) : (
-                                <HardDrive className="h-3 w-3" />
-                              )}
-                              {isLocked ? (unlockCost > 0 ? `解锁转存 (-${unlockCost}分)` : "解锁转存") : "转存"}
-                            </Button>
-                          )}
-
-                          {can115Preview && (
-                            <Button
-                              size="xs"
-                              variant="outline"
-                              disabled={Boolean(busyKey)}
-                              onClick={() => requestActionWithUnlockGuard(item, "share_preview")}
-                              title={isLocked ? "先解锁分享链接，再展开文件列表勾选转存" : "展开分享内文件列表，勾选指定文件/单集转存"}
-                            >
-                              <ListChecks className="h-3 w-3" />
-                              {isLocked ? "解锁挑文件" : "挑文件"}
-                            </Button>
-                          )}
-
-                          {canHexPool && (
-                            <Button
-                              size="xs"
-                              disabled={busyKey === `${item.fingerprint}:hexpool_receive`}
-                              onClick={() => void dispatchItem(item, "hexpool_receive")}
-                            >
-                              {busyKey === `${item.fingerprint}:hexpool_receive` ? (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              ) : (
-                                <Zap className="h-3 w-3" />
-                              )}
-                              秒传
-                            </Button>
-                          )}
-
-                          {canDownload && (
-                            <Button
-                              size="xs"
-                              variant={can115Transfer ? "outline" : "default"}
-                              disabled={busyKey === `${item.fingerprint}:downloader_submit`}
-                              onClick={() => requestActionWithUnlockGuard(item, "downloader_submit")}
-                            >
-                              {busyKey === `${item.fingerprint}:downloader_submit` ? (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              ) : (
-                                <Download className="h-3 w-3" />
-                              )}
-                              {isLocked ? (unlockCost > 0 ? `解锁下载 (-${unlockCost}分)` : "解锁下载") : "下载"}
-                            </Button>
-                          )}
-
-                          {canOffline && (
-                            <Button
-                              size="xs"
-                              variant={canDownload ? "outline" : "default"}
-                              disabled={busyKey === `${item.fingerprint}:cloud_offline`}
-                              onClick={() => requestActionWithUnlockGuard(item, "cloud_offline")}
-                            >
-                              {busyKey === `${item.fingerprint}:cloud_offline` ? (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              ) : (
-                                <CloudDownload className="h-3 w-3" />
-                              )}
-                              {isLocked ? (unlockCost > 0 ? `解锁离线 (-${unlockCost}分)` : "解锁离线") : "115离线"}
-                            </Button>
-                          )}
-
-                          {!can115Transfer && !canDownload && !canOffline && !canHexPool && item.actions.includes("downloader_submit") && (
-                            <Button
-                              size="xs"
-                              variant="outline"
-                              onClick={() => { onClose(); navigate("/settings/extensions") }}
-                            >
-                              未配下载器
-                            </Button>
-                          )}
-                        </div>
-
-                        {(canCopy || item.detail_url) && (
-                          <div className="flex items-center gap-1">
-                            {canCopy && (
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                className="h-6 px-1.5 text-[11px] text-muted-foreground"
-                                onClick={() => void handleCopyItemLink(item)}
-                                title="复制链接"
-                              >
-                                <Copy className="h-3 w-3" />
-                                复制
-                              </Button>
-                            )}
-                            {item.detail_url && (
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                className="h-6 px-1.5 text-[11px] text-muted-foreground"
-                                asChild
-                              >
-                                <a href={item.detail_url} target="_blank" rel="noreferrer">
-                                  <ExternalLink className="h-3 w-3" />
-                                  原页
-                                </a>
-                              </Button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                )
-              })}
+              {filteredItems.map(item => (
+                <MediaResourceSearchResultCard
+                  key={item.fingerprint}
+                  item={item}
+                  doneLabel={doneMap[item.fingerprint]}
+                  busyKey={busyKey}
+                  hasShareStorages={shareCapableStorages.length > 0}
+                  hasOfflineStorages={offlineCapableStorages.length > 0}
+                  hasDownloaders={downloaders.length > 0}
+                  onGuardedAction={requestActionWithUnlockGuard}
+                  onHexPoolReceive={target => void dispatchItem(target, "hexpool_receive")}
+                  onCopyLink={target => void handleCopyItemLink(target)}
+                  onGoConfigureExtensions={() => {
+                    onClose()
+                    navigate("/settings/extensions")
+                  }}
+                />
+              ))}
             </div>
           )}
         </div>
       </SlidePanel>
 
-      {/* 115 Share Selective File Transfer Dialog */}
-      <Dialog open={Boolean(previewItem)} onOpenChange={v => { if (!v) setPreviewItem(null) }}>
-        <DialogContent className="max-w-xl bg-card">
-          <DialogHeader>
-            <DialogTitle className="truncate">挑选 115 分享文件</DialogTitle>
-            <DialogDescription className="truncate">
-              {previewTitle || previewItem?.title} · 将转存至 <span className="font-mono">{effectiveSavePath}</span>
-            </DialogDescription>
-          </DialogHeader>
+      <SharePreviewTransferDialog
+        previewItem={previewItem}
+        previewTitle={previewTitle}
+        effectiveSavePath={effectiveSavePath}
+        previewLoading={previewLoading}
+        previewSubmitting={previewSubmitting}
+        nonDirPreviewFiles={nonDirPreviewFiles}
+        previewSelected={previewSelected}
+        onClose={() => setPreviewItem(null)}
+        onChangeSelected={setPreviewSelected}
+        onConfirmTransfer={() => void handleConfirmPreviewTransfer()}
+      />
 
-          {previewLoading ? (
-            <div className="flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground">
-              <Loader2 className="h-4 w-4 animate-spin text-primary" />
-              正在读取分享文件列表...
-            </div>
-          ) : nonDirPreviewFiles.length === 0 ? (
-            <div className="py-8 text-center text-xs text-muted-foreground">
-              未解析到可选文件，可以直接使用「转存」保存整个分享。
-            </div>
-          ) : (
-            <div className="space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-1.5">
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    onClick={() => setPreviewSelected(new Set(nonDirPreviewFiles.map(f => f.id)))}
-                  >
-                    全选 ({nonDirPreviewFiles.length})
-                  </Button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    onClick={() => setPreviewSelected(new Set(nonDirPreviewFiles.filter(f => VIDEO_EXT_RE.test(f.name)).map(f => f.id)))}
-                  >
-                    仅选视频
-                  </Button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    onClick={() => setPreviewSelected(new Set())}
-                  >
-                    清空
-                  </Button>
-                </div>
-                <span className="text-muted-foreground tabular-nums">已选 {previewSelected.size} 项</span>
-              </div>
-
-              <div className="max-h-72 space-y-1 overflow-y-auto rounded-xl border border-border bg-background/60 p-2">
-                {nonDirPreviewFiles.map(f => {
-                  const checked = previewSelected.has(f.id)
-                  return (
-                    <label
-                      key={f.id}
-                      className="flex items-center gap-2.5 rounded-lg px-2 py-1.5 text-xs hover:bg-secondary/60 cursor-pointer"
-                    >
-                      <input
-                        type="checkbox"
-                        className="h-3.5 w-3.5 shrink-0 rounded border-border accent-primary"
-                        checked={checked}
-                        onChange={e => {
-                          const val = e.target.checked
-                          setPreviewSelected(prev => {
-                            const next = new Set(prev)
-                            if (val) next.add(f.id)
-                            else next.delete(f.id)
-                            return next
-                          })
-                        }}
-                      />
-                      <span className="min-w-0 flex-1 break-all text-foreground" title={f.path || f.name}>
-                        {f.path && f.path !== `/${f.name}` ? f.path : f.name}
-                      </span>
-                      <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
-                        {formatBytes(f.size)}
-                      </span>
-                    </label>
-                  )
-                })}
-              </div>
-            </div>
-          )}
-
-          <DialogFooter>
-            <Button variant="outline" size="sm" onClick={() => setPreviewItem(null)}>
-              取消
-            </Button>
-            <Button
-              size="sm"
-              disabled={previewLoading || previewSubmitting || previewSelected.size === 0}
-              onClick={() => void handleConfirmPreviewTransfer()}
-            >
-              {previewSubmitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <HardDrive className="h-3.5 w-3.5" />}
-              转存选中 ({previewSelected.size})
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Paid Unlock Confirmation Dialog */}
-      <Dialog open={Boolean(unlockConfirm)} onOpenChange={v => { if (!v) setUnlockConfirm(null) }}>
-        <DialogContent className="max-w-md bg-card">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-1.5">
-              <Lock className="h-4 w-4 text-amber-500" />
-              确认消耗积分解锁资源
-            </DialogTitle>
-            <DialogDescription>
-              本次解锁将向来源站消耗 <span className="font-semibold text-foreground">{unlockConfirm?.item.unlock_cost ?? 0} 积分</span>。解锁成功后链接会自动缓存在本地，后续再次操作同一资源不会重复扣分。
-            </DialogDescription>
-          </DialogHeader>
-          {unlockConfirm && (
-            <div className="rounded-lg border border-border bg-background/60 p-3 text-xs space-y-1">
-              <p className="font-medium text-foreground break-words">{unlockConfirm.item.title}</p>
-              <p className="text-muted-foreground">
-                来源：{unlockConfirm.item.source_names.join(" / ")}
-                {unlockConfirm.item.size_bytes ? ` · 体积：${formatBytes(unlockConfirm.item.size_bytes)}` : ""}
-              </p>
-            </div>
-          )}
-          <DialogFooter>
-            <Button variant="outline" size="sm" onClick={() => setUnlockConfirm(null)}>
-              取消
-            </Button>
-            <Button size="sm" onClick={handleConfirmUnlockAction}>
-              <Lock className="h-3.5 w-3.5" />
-              确认解锁（-{unlockConfirm?.item.unlock_cost ?? 0} 积分）
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <PaidUnlockConfirmDialog
+        unlockConfirm={unlockConfirm}
+        onClose={() => setUnlockConfirm(null)}
+        onConfirm={handleConfirmUnlockAction}
+      />
     </>
   )
 }

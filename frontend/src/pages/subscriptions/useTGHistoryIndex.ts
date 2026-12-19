@@ -1,0 +1,148 @@
+import { useCallback, useEffect, useState } from "react"
+import { apiFetch } from "@/lib/utils"
+import { getErrorMessage } from "@/lib/config"
+import { useToast } from "@/lib/toast"
+import type { HistoryStatusPayload } from "./SourceAuxDialogs"
+import type { PluginInstance } from "./types"
+
+export function useTGHistoryIndex() {
+  const { toast } = useToast()
+  const [target, setTarget] = useState<PluginInstance | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [data, setData] = useState<HistoryStatusPayload | null>(null)
+  const [backfillPages, setBackfillPages] = useState("20")
+  const [backfillReset, setBackfillReset] = useState(false)
+
+  const fetchStatus = useCallback(
+    async (inst: PluginInstance, silent = false) => {
+      if (!silent) setLoading(true)
+      try {
+        const res = await apiFetch(
+          `/api/plugins/${encodeURIComponent(inst.type)}/instances/${encodeURIComponent(inst.id)}/actions/history_status`,
+          { method: "POST", body: JSON.stringify({}) },
+        )
+        const json = await res.json().catch(() => ({}))
+        if (!res.ok) {
+          throw new Error(json.error || `读取历史索引状态失败 (HTTP ${res.status})`)
+        }
+        const payload = (json.data || {}) as HistoryStatusPayload
+        setData(payload)
+        if (!silent && payload.default_backfill_pages && payload.default_backfill_pages > 0) {
+          setBackfillPages(String(payload.default_backfill_pages))
+        }
+      } catch (err) {
+        if (!silent) {
+          toast({ variant: "error", text: getErrorMessage(err, "读取历史索引状态失败") })
+        }
+      } finally {
+        if (!silent) setLoading(false)
+      }
+    },
+    [toast],
+  )
+
+  const openDialog = useCallback(
+    (inst: PluginInstance) => {
+      setTarget(inst)
+      setData(null)
+      setBackfillReset(false)
+      void fetchStatus(inst, false)
+    },
+    [fetchStatus],
+  )
+
+  useEffect(() => {
+    if (!target) return
+    const isBackfilling = Boolean(data?.backfill?.running)
+    const isRealtimeActive = Boolean(
+      data?.realtime?.enabled &&
+      data.realtime.state !== "stopped" &&
+      data.realtime.state !== "disabled",
+    )
+    if (!isBackfilling && !isRealtimeActive) return
+    const intervalMs = isBackfilling ? 2000 : 4000
+    const timer = window.setInterval(() => {
+      void fetchStatus(target, true)
+    }, intervalMs)
+    return () => window.clearInterval(timer)
+  }, [target, data?.backfill?.running, data?.realtime?.enabled, data?.realtime?.state, fetchStatus])
+
+  const startBackfill = useCallback(async () => {
+    if (!target) return
+    setBusy(true)
+    try {
+      const pages = Math.max(1, Math.min(200, Number(backfillPages) || 20))
+      const res = await apiFetch(
+        `/api/plugins/${encodeURIComponent(target.type)}/instances/${encodeURIComponent(target.id)}/actions/start_backfill`,
+        { method: "POST", body: JSON.stringify({ max_pages: pages, reset: backfillReset }) },
+      )
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(json.error || `启动历史回溯失败 (HTTP ${res.status})`)
+      toast({ variant: "success", text: json.message || "已启动后台历史回溯" })
+      await fetchStatus(target, true)
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "启动历史回溯失败") })
+    } finally {
+      setBusy(false)
+    }
+  }, [target, backfillPages, backfillReset, toast, fetchStatus])
+
+  const stopBackfill = useCallback(async () => {
+    if (!target) return
+    setBusy(true)
+    try {
+      const res = await apiFetch(
+        `/api/plugins/${encodeURIComponent(target.type)}/instances/${encodeURIComponent(target.id)}/actions/stop_backfill`,
+        { method: "POST", body: JSON.stringify({}) },
+      )
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(json.error || `停止回溯失败 (HTTP ${res.status})`)
+      toast({ variant: "info", text: json.message || "已发送停止信号" })
+      await fetchStatus(target, true)
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "停止回溯失败") })
+    } finally {
+      setBusy(false)
+    }
+  }, [target, toast, fetchStatus])
+
+  const clearIndex = useCallback(async () => {
+    if (!target) return
+    if (!window.confirm(`确定清空「${target.name}」的本地历史索引记录与回溯游标吗？`)) return
+    setBusy(true)
+    try {
+      const res = await apiFetch(
+        `/api/plugins/${encodeURIComponent(target.type)}/instances/${encodeURIComponent(target.id)}/actions/clear_history`,
+        { method: "POST", body: JSON.stringify({ all: false }) },
+      )
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(json.error || `清空历史索引失败 (HTTP ${res.status})`)
+      toast({ variant: "success", text: json.message || "已清空本地历史索引" })
+      await fetchStatus(target, true)
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "清空历史索引失败") })
+    } finally {
+      setBusy(false)
+    }
+  }, [target, toast, fetchStatus])
+
+  return {
+    target,
+    loading,
+    busy,
+    data,
+    backfillPages,
+    backfillReset,
+    setBackfillPages,
+    setBackfillReset,
+    openDialog,
+    closeDialog: () => setTarget(null),
+    refresh: () => {
+      if (target) void fetchStatus(target, false)
+    },
+    startBackfill,
+    stopBackfill,
+    clearIndex,
+  }
+}
