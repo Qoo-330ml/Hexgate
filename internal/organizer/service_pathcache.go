@@ -13,21 +13,23 @@ import (
 var errOrganizerDirNotFound = errors.New("directory not found")
 
 type organizerPathCache struct {
-	drv         organizerRemoteDriver
-	filesByPath map[string]*vfs.File
-	dirIDs      map[string]string
-	listedDirs  map[string]bool
-	dirErrors   map[string]error
+	drv           organizerRemoteDriver
+	filesByPath   map[string]*vfs.File
+	childrenByDir map[string]map[string]*vfs.File
+	dirIDs        map[string]string
+	listedDirs    map[string]bool
+	dirErrors     map[string]error
 }
 
 func newOrganizerPathCache(drv organizerRemoteDriver) *organizerPathCache {
 	root := &vfs.File{ID: "0", IsDirFlag: 1, Name: "/"}
 	cache := &organizerPathCache{
-		drv:         drv,
-		filesByPath: make(map[string]*vfs.File),
-		dirIDs:      make(map[string]string),
-		listedDirs:  make(map[string]bool),
-		dirErrors:   make(map[string]error),
+		drv:           drv,
+		filesByPath:   make(map[string]*vfs.File),
+		childrenByDir: make(map[string]map[string]*vfs.File),
+		dirIDs:        make(map[string]string),
+		listedDirs:    make(map[string]bool),
+		dirErrors:     make(map[string]error),
 	}
 	cache.cacheFile("", root)
 	return cache
@@ -48,6 +50,15 @@ func (c *organizerPathCache) cacheFile(path string, file *vfs.File) {
 	cp := *file
 	cp.Path = clean
 	c.filesByPath[clean] = &cp
+	if clean != "" {
+		parent := remoteDir(clean)
+		bucket := c.childrenByDir[parent]
+		if bucket == nil {
+			bucket = make(map[string]*vfs.File)
+			c.childrenByDir[parent] = bucket
+		}
+		bucket[clean] = &cp
+	}
 	if cp.IsDir() && cp.ID != "" {
 		c.dirIDs[clean] = cp.ID
 	}
@@ -128,12 +139,13 @@ func (c *organizerPathCache) cachedDirectChildren(dirPath string) ([]vfs.File, b
 	if !c.listedDirs[clean] {
 		return nil, false
 	}
-	var children []vfs.File
-	for p, f := range c.filesByPath {
-		if p == "" || f == nil {
-			continue
-		}
-		if remoteDir(p) == clean {
+	bucket := c.childrenByDir[clean]
+	if len(bucket) == 0 {
+		return nil, true
+	}
+	children := make([]vfs.File, 0, len(bucket))
+	for _, f := range bucket {
+		if f != nil {
 			children = append(children, *f)
 		}
 	}
@@ -327,6 +339,11 @@ func (c *organizerPathCache) moveCachedPath(oldPath, newPath string, file *vfs.F
 	newClean := cleanRemotePath(newPath)
 	delete(c.filesByPath, oldClean)
 	delete(c.dirIDs, oldClean)
+	if oldClean != "" {
+		if parentBucket := c.childrenByDir[remoteDir(oldClean)]; parentBucket != nil {
+			delete(parentBucket, oldClean)
+		}
+	}
 	if strings.HasPrefix(file.ID, "/") {
 		slashNew := "/" + newClean
 		if newClean == "" {
@@ -340,7 +357,7 @@ func (c *organizerPathCache) moveCachedPath(oldPath, newPath string, file *vfs.F
 		} else {
 			file.CID = "/" + parent
 		}
-		if oldClean != "" {
+		if oldClean != "" && oldClean != newClean {
 			prefix := oldClean + "/"
 			for k := range c.filesByPath {
 				if strings.HasPrefix(k, prefix) {
@@ -352,12 +369,60 @@ func (c *organizerPathCache) moveCachedPath(oldPath, newPath string, file *vfs.F
 					delete(c.dirIDs, k)
 				}
 			}
+			delete(c.childrenByDir, oldClean)
+			for k := range c.childrenByDir {
+				if strings.HasPrefix(k, prefix) {
+					delete(c.childrenByDir, k)
+				}
+			}
 			delete(c.listedDirs, oldClean)
 			for k := range c.listedDirs {
 				if strings.HasPrefix(k, prefix) {
 					delete(c.listedDirs, k)
 				}
 			}
+		}
+	} else if file.IsDir() && oldClean != "" && oldClean != newClean {
+		// For ID-based drivers (e.g. 115), child IDs remain valid when a directory moves;
+		// relocate cached descendants and listedDirs from oldClean/... to newClean/... to avoid extra ListFiles RPCs.
+		prefix := oldClean + "/"
+		var movedFiles []*vfs.File
+		var movedPaths []string
+		for k, f := range c.filesByPath {
+			if strings.HasPrefix(k, prefix) {
+				movedPaths = append(movedPaths, newClean+"/"+strings.TrimPrefix(k, prefix))
+				movedFiles = append(movedFiles, f)
+				delete(c.filesByPath, k)
+			}
+		}
+		for k := range c.dirIDs {
+			if strings.HasPrefix(k, prefix) {
+				delete(c.dirIDs, k)
+			}
+		}
+		delete(c.childrenByDir, oldClean)
+		for k := range c.childrenByDir {
+			if strings.HasPrefix(k, prefix) {
+				delete(c.childrenByDir, k)
+			}
+		}
+		wasListed := c.listedDirs[oldClean]
+		delete(c.listedDirs, oldClean)
+		var movedListed []string
+		for k := range c.listedDirs {
+			if strings.HasPrefix(k, prefix) {
+				movedListed = append(movedListed, newClean+"/"+strings.TrimPrefix(k, prefix))
+				delete(c.listedDirs, k)
+			}
+		}
+		if wasListed {
+			c.listedDirs[newClean] = true
+		}
+		for _, k := range movedListed {
+			c.listedDirs[k] = true
+		}
+		for i, f := range movedFiles {
+			c.cacheFile(movedPaths[i], f)
 		}
 	}
 	c.cacheFile(newClean, file)
@@ -370,4 +435,10 @@ func (c *organizerPathCache) deletePath(path string) {
 	clean := cleanRemotePath(path)
 	delete(c.filesByPath, clean)
 	delete(c.dirIDs, clean)
+	if clean != "" {
+		if parentBucket := c.childrenByDir[remoteDir(clean)]; parentBucket != nil {
+			delete(parentBucket, clean)
+		}
+		delete(c.childrenByDir, clean)
+	}
 }

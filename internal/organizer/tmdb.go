@@ -26,13 +26,23 @@ type TMDBClient struct {
 	language            string
 	region              string
 	client              *http.Client
+	hostMu              sync.RWMutex
 	activeHost          string
 	cacheMu             sync.RWMutex
 	cache               map[tmdbSearchCacheKey]tmdbSearchCacheEntry
+	byIDCache           map[tmdbByIDCacheKey]*TMDBMatch
 	seasonEpisodesCache map[string][]TMDBEpisodeSummary
 	metadataCache       map[string]*metadataDetails
 	episodeCache        map[string]*episodeMetadata
 	personNameCache     map[int]string
+	fanartCache         map[string]*fanartCacheEntry
+	writtenShowNFO      map[string]struct{}
+}
+
+type tmdbByIDCacheKey struct {
+	MediaType string
+	ID        int
+	Language  string
 }
 
 type TMDBMatch struct {
@@ -119,11 +129,12 @@ func NewTMDBClient(apiKey, language, region string) *TMDBClient {
 		region = "CN"
 	}
 	return &TMDBClient{
-		apiKey:   apiKey,
-		language: language,
-		region:   region,
-		client:   &http.Client{Timeout: 15 * time.Second},
-		cache:    make(map[tmdbSearchCacheKey]tmdbSearchCacheEntry),
+		apiKey:    apiKey,
+		language:  language,
+		region:    region,
+		client:    &http.Client{Timeout: 15 * time.Second},
+		cache:     make(map[tmdbSearchCacheKey]tmdbSearchCacheEntry),
+		byIDCache: make(map[tmdbByIDCacheKey]*TMDBMatch),
 	}
 }
 
@@ -135,7 +146,20 @@ func (c *TMDBClient) SetProxy(proxy string) error {
 	if err != nil {
 		return err
 	}
-	c.client.Transport = &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.Proxy = http.ProxyURL(proxyURL)
+	if tr.MaxIdleConnsPerHost < 10 {
+		tr.MaxIdleConnsPerHost = 10
+	}
+	if prev, ok := c.client.Transport.(*http.Transport); ok && prev != nil && prev != http.DefaultTransport {
+		prev.CloseIdleConnections()
+	}
+	c.client.Transport = tr
 	return nil
 }
 
@@ -196,8 +220,9 @@ func (c *TMDBClient) SearchOptions(ctx context.Context, mediaType, title string,
 	if err := c.doRequest(ctx, u.String(), &decoded); err != nil {
 		return nil, err
 	}
-	matches := make([]TMDBMatch, 0, len(decoded.Results))
-	for _, result := range decoded.Results {
+	matches := make([]TMDBMatch, len(decoded.Results))
+	var missing []int
+	for i, result := range decoded.Results {
 		match := TMDBMatch{ID: result.ID, Type: mediaType, Score: result.Popularity + result.VoteAverage}
 		if mediaType == "movie" {
 			match.Title = result.Title
@@ -206,12 +231,46 @@ func (c *TMDBClient) SearchOptions(ctx context.Context, mediaType, title string,
 			match.Title = result.Name
 			match.Year = parseYear(result.FirstAirDate)
 		}
-		if title, year, details := c.localizedTitle(ctx, mediaType, result.ID); title != "" {
-			match.Title = title
-			match.Year = year
-			fillTMDBDetails(&match, details)
+		if cached, ok := c.cachedByID(mediaType, result.ID); ok {
+			applyCachedTMDBMatch(&match, cached)
+		} else {
+			missing = append(missing, i)
 		}
-		matches = append(matches, match)
+		matches[i] = match
+	}
+
+	if len(missing) > 0 {
+		const maxConcurrency = 6
+		workers := maxConcurrency
+		if len(missing) < workers {
+			workers = len(missing)
+		}
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for _, idx := range missing {
+			if ctx.Err() != nil {
+				break
+			}
+			i := idx
+			resultID := decoded.Results[i].ID
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				if title, year, details := c.localizedTitle(ctx, mediaType, resultID); title != "" {
+					matches[i].Title = title
+					matches[i].Year = year
+					fillTMDBDetails(&matches[i], details)
+					c.storeByIDCache(mediaType, resultID, &matches[i])
+				}
+			}()
+		}
+		wg.Wait()
 	}
 	return matches, nil
 }
@@ -226,6 +285,9 @@ func (c *TMDBClient) GetByID(ctx context.Context, mediaType string, id int) (*TM
 	if id <= 0 {
 		return nil, fmt.Errorf("invalid tmdb id")
 	}
+	if cached, ok := c.cachedByID(mediaType, id); ok {
+		return cached, nil
+	}
 	title, year, details := c.localizedTitle(ctx, mediaType, id)
 	if title == "" || details == nil {
 		var err error
@@ -238,7 +300,64 @@ func (c *TMDBClient) GetByID(ctx context.Context, mediaType string, id int) (*TM
 	}
 	match := &TMDBMatch{ID: id, Title: title, Year: year, Type: mediaType}
 	fillTMDBDetails(match, details)
+	c.storeByIDCache(mediaType, id, match)
 	return match, nil
+}
+
+func (c *TMDBClient) cachedByID(mediaType string, id int) (*TMDBMatch, bool) {
+	key := tmdbByIDCacheKey{MediaType: mediaType, ID: id, Language: c.language}
+	c.cacheMu.RLock()
+	defer c.cacheMu.RUnlock()
+	if c.byIDCache == nil {
+		return nil, false
+	}
+	entry, ok := c.byIDCache[key]
+	if !ok || entry == nil {
+		return nil, false
+	}
+	return cloneTMDBMatch(entry), true
+}
+
+func (c *TMDBClient) storeByIDCache(mediaType string, id int, match *TMDBMatch) {
+	if match == nil || id <= 0 {
+		return
+	}
+	key := tmdbByIDCacheKey{MediaType: mediaType, ID: id, Language: c.language}
+	base := cloneTMDBMatch(match)
+	base.Score = 0
+	base.Confidence = ""
+	base.AmbiguousCount = 0
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	if c.byIDCache == nil {
+		c.byIDCache = make(map[tmdbByIDCacheKey]*TMDBMatch)
+	}
+	c.byIDCache[key] = base
+}
+
+func applyCachedTMDBMatch(dst *TMDBMatch, cached *TMDBMatch) {
+	if dst == nil || cached == nil {
+		return
+	}
+	if cached.Title != "" {
+		dst.Title = cached.Title
+	}
+	if cached.Year > 0 {
+		dst.Year = cached.Year
+	}
+	dst.Runtime = cached.Runtime
+	dst.OriginalLanguage = cached.OriginalLanguage
+	dst.GenreIDs = append([]int(nil), cached.GenreIDs...)
+	dst.OriginCountry = append([]string(nil), cached.OriginCountry...)
+	if cached.Seasons != nil {
+		dst.Seasons = make([]TMDBSeasonSummary, len(cached.Seasons))
+		for i, s := range cached.Seasons {
+			if s.Episodes != nil {
+				s.Episodes = append([]TMDBEpisodeSummary(nil), s.Episodes...)
+			}
+			dst.Seasons[i] = s
+		}
+	}
 }
 
 func (c *TMDBClient) search(ctx context.Context, mediaType, title string, year int) (*TMDBMatch, error) {
@@ -364,21 +483,28 @@ func (c *TMDBClient) searchOne(ctx context.Context, mediaType, title string, yea
 		Score:          best.Popularity + best.VoteAverage,
 		AmbiguousCount: countSameTitleYearMatches(decoded, mediaType, title, year),
 	}
-	bestTitle, bestYear, details := c.localizedTitle(ctx, mediaType, best.ID)
-	if bestTitle != "" {
-		match.Title = bestTitle
-		match.Year = bestYear
+	if cached, ok := c.cachedByID(mediaType, best.ID); ok {
+		applyCachedTMDBMatch(match, cached)
 	} else {
-		if mediaType == "movie" {
-			match.Title = best.Title
-			match.Year = parseYear(best.ReleaseDate)
+		bestTitle, bestYear, details := c.localizedTitle(ctx, mediaType, best.ID)
+		if bestTitle != "" {
+			match.Title = bestTitle
+			match.Year = bestYear
 		} else {
-			match.Title = best.Name
-			match.Year = parseYear(best.FirstAirDate)
+			if mediaType == "movie" {
+				match.Title = best.Title
+				match.Year = parseYear(best.ReleaseDate)
+			} else {
+				match.Title = best.Name
+				match.Year = parseYear(best.FirstAirDate)
+			}
 		}
-	}
-	if details != nil {
-		fillTMDBDetails(match, details)
+		if details != nil {
+			fillTMDBDetails(match, details)
+			if bestTitle != "" {
+				c.storeByIDCache(mediaType, best.ID, match)
+			}
+		}
 	}
 	match.Confidence = inferMatchConfidence(match, title, year)
 	return match, nil
@@ -539,17 +665,42 @@ func (c *TMDBClient) doRequest(ctx context.Context, pathAndQuery string, result 
 			continue
 		}
 		resp.Body.Close()
+		c.hostMu.Lock()
 		c.activeHost = host
+		c.hostMu.Unlock()
 		return nil
 	}
 	return fmt.Errorf("tmdb request failed (tried all hosts): %w", lastErr)
 }
 
 func (c *TMDBClient) getActiveHosts() []string {
-	if c.activeHost != "" {
-		return []string{c.activeHost}
+	c.hostMu.RLock()
+	active := c.activeHost
+	c.hostMu.RUnlock()
+	if active == "" {
+		return tmdbAPIHosts
 	}
-	return tmdbAPIHosts
+	inConfigured := false
+	for _, h := range tmdbAPIHosts {
+		if h == active {
+			inConfigured = true
+			break
+		}
+	}
+	if !inConfigured {
+		return []string{active}
+	}
+	if len(tmdbAPIHosts) <= 1 {
+		return []string{active}
+	}
+	hosts := make([]string, 0, len(tmdbAPIHosts))
+	hosts = append(hosts, active)
+	for _, h := range tmdbAPIHosts {
+		if h != active {
+			hosts = append(hosts, h)
+		}
+	}
+	return hosts
 }
 
 func (d *tmdbDetailsResp) localizedAndOriginalTitle(mediaType string) (string, string) {
@@ -605,20 +756,20 @@ func stripCJKTrailingSeasonNumber(title string) string {
 	return strings.TrimSpace(string(runes[:i+1]))
 }
 
+var tmdbAliasTitles = map[string][]string{
+	"toukyouguuru":                       {"Tokyo Ghoul"},
+	"wanpanman":                          {"One Punch Man"},
+	"mobusaiko100":                       {"Mob Psycho 100"},
+	"omoidewatookunosora":                {"Dareka no Manazashi", "Someone's Gaze"},
+	"kimitonaminoninareru":               {"Kimi to Nami ni Noretara", "Ride Your Wave"},
+	"eigatakagisan":                      {"Eiga Takagi san", "Teasing Master Takagi-san: The Movie", "Teasing Master Takagi-san Movie", "Karakai Jouzu no Takagi-san Movie"},
+	"rurounikenshinmeijikenkakuromantan": {"Rurouni Kenshin"},
+	"ryoumatheprinceoftennis":            {"The Prince of Tennis", "Tennis no Ouji-sama"},
+	"theeternallove":                     {"Shuang Shi Chong Fei", "双世宠妃"},
+}
+
 func tmdbAliasTitleCandidates(title string) []string {
-	normalized := normalizedTMDBTitle(title)
-	aliases := map[string][]string{
-		"toukyouguuru":                       {"Tokyo Ghoul"},
-		"wanpanman":                          {"One Punch Man"},
-		"mobusaiko100":                       {"Mob Psycho 100"},
-		"omoidewatookunosora":                {"Dareka no Manazashi", "Someone's Gaze"},
-		"kimitonaminoninareru":               {"Kimi to Nami ni Noretara", "Ride Your Wave"},
-		"eigatakagisan":                      {"Eiga Takagi san", "Teasing Master Takagi-san: The Movie", "Teasing Master Takagi-san Movie", "Karakai Jouzu no Takagi-san Movie"},
-		"rurounikenshinmeijikenkakuromantan": {"Rurouni Kenshin"},
-		"ryoumatheprinceoftennis":            {"The Prince of Tennis", "Tennis no Ouji-sama"},
-		"theeternallove":                     {"Shuang Shi Chong Fei", "双世宠妃"},
-	}
-	return aliases[normalized]
+	return tmdbAliasTitles[normalizedTMDBTitle(title)]
 }
 
 func extractCJKTitle(title string) string {

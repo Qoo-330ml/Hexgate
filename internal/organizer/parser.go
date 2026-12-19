@@ -185,13 +185,14 @@ func stripKnownMediaExtension(name string) string {
 func normalizeFullWidthDigits(s string) string {
 	var b strings.Builder
 	changed := false
-	for _, r := range s {
+	for i, r := range s {
 		if r >= '０' && r <= '９' {
 			if !changed {
 				b.Grow(len(s))
+				b.WriteString(s[:i])
 				changed = true
 			}
-			b.WriteRune('0' + (r - '０'))
+			b.WriteByte(byte('0' + (r - '０')))
 			continue
 		}
 		if changed {
@@ -201,17 +202,7 @@ func normalizeFullWidthDigits(s string) string {
 	if !changed {
 		return s
 	}
-	// Rebuild from start if first full-width digit wasn't at index 0
-	var out strings.Builder
-	out.Grow(len(s))
-	for _, r := range s {
-		if r >= '０' && r <= '９' {
-			out.WriteRune('0' + (r - '０'))
-		} else {
-			out.WriteRune(r)
-		}
-	}
-	return out.String()
+	return b.String()
 }
 
 func ParseMediaName(name string) ParsedName {
@@ -481,12 +472,32 @@ func extractYear(base, clean string) int {
 	return 0
 }
 
-func parseChineseNumeralSeason(raw string) int {
-	digits := map[rune]int{
-		'零': 0, '〇': 0,
-		'一': 1, '二': 2, '两': 2, '兩': 2, '三': 3, '四': 4,
-		'五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
+func chineseNumeralDigit(r rune) int {
+	switch r {
+	case '一':
+		return 1
+	case '二', '两', '兩':
+		return 2
+	case '三':
+		return 3
+	case '四':
+		return 4
+	case '五':
+		return 5
+	case '六':
+		return 6
+	case '七':
+		return 7
+	case '八':
+		return 8
+	case '九':
+		return 9
+	default:
+		return 0
 	}
+}
+
+func parseChineseNumeralSeason(raw string) int {
 	runes := []rune(strings.TrimSpace(raw))
 	if len(runes) == 0 {
 		return 0
@@ -495,23 +506,23 @@ func parseChineseNumeralSeason(raw string) int {
 		if runes[0] == '十' {
 			return 10
 		}
-		return digits[runes[0]]
+		return chineseNumeralDigit(runes[0])
 	}
 	if runes[0] == '十' && len(runes) == 2 {
-		if d := digits[runes[1]]; d > 0 {
+		if d := chineseNumeralDigit(runes[1]); d > 0 {
 			return 10 + d
 		}
 		return 0
 	}
 	if len(runes) == 2 && runes[1] == '十' {
-		if d := digits[runes[0]]; d > 0 {
+		if d := chineseNumeralDigit(runes[0]); d > 0 {
 			return d * 10
 		}
 		return 0
 	}
 	if len(runes) == 3 && runes[1] == '十' {
-		hi := digits[runes[0]]
-		lo := digits[runes[2]]
+		hi := chineseNumeralDigit(runes[0])
+		lo := chineseNumeralDigit(runes[2])
 		if hi > 0 && lo > 0 {
 			return hi*10 + lo
 		}
@@ -1021,11 +1032,25 @@ func parseEpisodePartNumber(s string) int {
 		n, _ := strconv.Atoi(s)
 		return n
 	}
-	values := map[rune]int{'i': 1, 'v': 5, 'x': 10, 'l': 50, 'c': 100, 'd': 500, 'm': 1000}
 	total, prev := 0, 0
 	for i := len(s) - 1; i >= 0; i-- {
-		v := values[unicode.ToLower(rune(s[i]))]
-		if v == 0 {
+		var v int
+		switch s[i] {
+		case 'i', 'I':
+			v = 1
+		case 'v', 'V':
+			v = 5
+		case 'x', 'X':
+			v = 10
+		case 'l', 'L':
+			v = 50
+		case 'c', 'C':
+			v = 100
+		case 'd', 'D':
+			v = 500
+		case 'm', 'M':
+			v = 1000
+		default:
 			return 0
 		}
 		if v < prev {
@@ -1189,8 +1214,8 @@ func isFansubTailToken(token string) bool {
 	}
 }
 
-func normalizeLooseSeparators(s string) string {
-	replacer := strings.NewReplacer(
+var (
+	looseSeparatorReplacer = strings.NewReplacer(
 		"_", " ",
 		".", " ",
 		"-", " ",
@@ -1203,7 +1228,26 @@ func normalizeLooseSeparators(s string) string {
 		"（", " ",
 		"）", " ",
 	)
-	return strings.TrimSpace(multiSpaceRe.ReplaceAllString(replacer.Replace(s), " "))
+	basicSeparatorReplacer = strings.NewReplacer(
+		"_", " ",
+		".", " ",
+		"-", " ",
+	)
+	safe115NameReplacer = strings.NewReplacer(
+		"/", " ",
+		"\\", " ",
+		":", " -",
+		"*", " ",
+		"?", " ",
+		"\"", "'",
+		"<", " ",
+		">", " ",
+		"|", " ",
+	)
+)
+
+func normalizeLooseSeparators(s string) string {
+	return strings.TrimSpace(multiSpaceRe.ReplaceAllString(looseSeparatorReplacer.Replace(s), " "))
 }
 
 func countLatinTitleWords(s string) int {
@@ -1620,18 +1664,27 @@ func removeDecorativeBrackets(s string) string {
 }
 
 func leadingBracket(s string) (string, int, bool) {
-	pairs := map[rune]rune{'[': ']', '(': ')', '（': '）', '【': '】'}
-	runes := []rune(s)
-	if len(runes) == 0 {
+	if s == "" {
 		return "", 0, false
 	}
-	close, ok := pairs[runes[0]]
-	if !ok {
+	openRune, openSize := utf8.DecodeRuneInString(s)
+	var closeRune rune
+	switch openRune {
+	case '[':
+		closeRune = ']'
+	case '(':
+		closeRune = ')'
+	case '（':
+		closeRune = '）'
+	case '【':
+		closeRune = '】'
+	default:
 		return "", 0, false
 	}
-	for i := 1; i < len(runes); i++ {
-		if runes[i] == close {
-			return strings.TrimSpace(string(runes[1:i])), len(string(runes[:i+1])), true
+	rest := s[openSize:]
+	for i, r := range rest {
+		if r == closeRune {
+			return strings.TrimSpace(rest[:i]), openSize + i + utf8.RuneLen(closeRune), true
 		}
 	}
 	return "", 0, false
@@ -1641,6 +1694,75 @@ func isYearToken(s string) bool {
 	s = strings.TrimSpace(s)
 	return yearRe.MatchString(s) && len([]rune(s)) == 4
 }
+
+var (
+	decorativeBracketTokenSet = map[string]struct{}{
+		"测试": {}, "新片": {}, "新番": {}, "港片": {}, "美剧": {}, "新剧": {}, "修正": {}, "重制": {}, "导演剪辑": {}, "典藏": {}, "收藏版": {},
+		"sp": {}, "ova": {}, "bdmv": {}, "imax": {}, "4k": {}, "3d": {}, "remux": {},
+		"无广告": {}, "无水印": {}, "无台标": {}, "纯净版": {}, "纯净": {}, "极速": {}, "独家": {}, "抢先": {}, "全网首发": {}, "全网最快": {},
+		"完整版": {}, "高码率": {}, "无删减": {}, "未删减": {}, "高清版": {}, "超清版": {}, "蓝光": {}, "首发": {}, "热播推荐": {}, "强烈推荐": {},
+		"精校中字": {}, "官中": {}, "生肉": {}, "熟肉": {}, "中字": {}, "双语": {}, "国语": {}, "粤语": {}, "韩语": {}, "日语": {},
+	}
+	leadingTitleLabelSet = map[string]struct{}{
+		"测试": {}, "新片": {}, "新番": {}, "港片": {}, "美剧": {}, "新剧": {}, "修正": {}, "重制": {},
+		"导演剪辑": {}, "典藏": {}, "收藏版": {}, "推荐": {}, "人人影视": {}, "人人": {},
+		"sp": {}, "ova": {}, "bdmv": {}, "imax": {}, "4k": {}, "3d": {}, "remux": {},
+		"必看": {}, "修正版": {}, "最新高清": {}, "修正音轨": {},
+	}
+	titleNoiseExactSet = map[string]struct{}{
+		"国产剧": {}, "港剧": {}, "台剧": {}, "韩剧": {}, "日剧": {}, "美剧": {}, "英剧": {}, "动画": {}, "电影": {}, "全集": {}, "高清": {},
+		"最新": {}, "复制": {}, "请删除": {}, "待校对": {}, "中文标题": {}, "未删减": {}, "网首发": {}, "首发": {}, "组": {},
+		"热血推荐": {}, "神作": {}, "催泪弹": {}, "燃爆": {}, "催泪": {}, "搞笑": {}, "神作预定": {}, "新番": {}, "网飞": {},
+		"bd": {}, "end": {}, "final": {}, "完": {}, "完结": {}, "hd": {}, "uhd": {}, "remux": {}, "repack": {}, "proper": {},
+		"hdtv": {}, "bluray": {}, "webrip": {}, "web": {}, "dl": {}, "hevc": {}, "aac": {}, "ddp": {}, "dd": {},
+		"ac3": {}, "eac3": {}, "opus": {}, "flac": {}, "dts": {}, "ma": {}, "atmos": {}, "truehd": {},
+		"web-dl": {}, "web.dl": {}, "10bit": {}, "mkv": {}, "mp4": {}, "avi": {}, "ts": {},
+		"h264": {}, "h265": {}, "x264": {}, "x265": {}, "avc": {}, "hdr": {}, "hdr10": {}, "imax": {}, "amzn": {}, "nf": {}, "hmax": {},
+	}
+	qualityOrCodecTokenSet = map[string]struct{}{
+		"bd": {}, "p": {}, "bluray": {}, "hd": {}, "web": {}, "dl": {}, "hdtv": {}, "dvd": {}, "remux": {}, "proper": {}, "repack": {},
+		"amzn": {}, "imax": {}, "hevc": {}, "aac": {}, "dts": {}, "ddp": {}, "truehd": {}, "atmos": {},
+		"x264": {}, "x265": {}, "h264": {}, "h265": {}, "ac3": {}, "eac3": {}, "eng": {}, "chs": {}, "cht": {}, "sub": {},
+	}
+	noiseExactTokenSet = map[string]struct{}{
+		"国产剧": {}, "港剧": {}, "台剧": {}, "韩剧": {}, "日剧": {}, "美剧": {}, "英剧": {}, "动画": {}, "电影": {}, "全集": {}, "高清": {},
+		"第": {}, "季": {}, "集": {}, "话": {}, "全": {},
+		"最新": {}, "复制": {}, "请删除": {}, "待校对": {}, "中文标题": {}, "未删减": {}, "网首发": {}, "首发": {}, "组": {}, "发烧友": {},
+		"yeah": {}, "sbr": {}, "cmct": {}, "asmo": {}, "ntb": {}, "hd": {}, "uhd": {}, "remux": {}, "repack": {}, "proper": {},
+		"dsnp": {}, "dvdrip": {}, "xvid": {}, "hdtv": {}, "bluray": {}, "webrip": {}, "web": {}, "dl": {}, "2hd": {}, "k4u": {},
+		"合并": {}, "全网首发": {}, "ep": {}, "r": {}, "dts": {}, "ma": {}, "atmos": {}, "aac": {}, "truehd": {}, "hevc": {},
+		"web-dl": {}, "web.dl": {}, "hdctv": {}, "10bit": {}, "mkv": {}, "mp4": {}, "avi": {}, "ts": {}, "m2ts": {}, "mov": {},
+		"4k4u": {}, "yyds": {}, "avc": {}, "remastered": {},
+		"hdr": {}, "imax": {}, "amzn": {}, "netflix": {}, "disney": {}, "amazon": {}, "prime": {},
+	}
+	noiseSubstringTokens = []string{
+		"国产剧", "港剧", "台剧", "韩剧", "日剧", "美剧", "英剧", "动画", "电影", "全集", "高清", "第", "季", "集", "话", "全",
+		"最新", "复制", "请删除", "待校对", "中文标题", "未删减", "网首发", "首发", "组", "发烧友",
+		"yeah", "sbr", "cmct", "asmo", "ntb", "hd", "uhd", "remux", "repack", "proper",
+		"dsnp", "dvdrip", "xvid", "hdtv", "bluray", "webrip", "web", "dl", "2hd", "k4u",
+		"合并", "全网首发", "ep", "r", "dts", "ma", "atmos", "aac", "truehd", "hevc",
+		"web-dl", "web.dl", "hdctv", "10bit", "mkv", "mp4", "avi", "ts", "m2ts", "mov",
+		"4k4u", "yyds", "avc", "remastered",
+		"hdr", "imax", "amzn", "netflix", "disney", "amazon", "prime",
+	}
+	subtitleOrLanguageTokens = []string{
+		"字幕", "中字", "英字", "双语", "国语", "粤语", "英语", "韩语", "日语", "内嵌", "外挂", "硬字幕", "软字幕", "chs", "cht", "eng", "sub", "subbed",
+	}
+	onlyNoisePrefixes = []string{
+		"hdtv", "web", "bluray", "bdrip", "dvd", "remux", "proper", "repack", "amzn", "imax", "ngb", "abc", "x264", "x265", "h264", "h265",
+	}
+	defaultNoiseWords = []string{
+		"中英双字", "中英字幕", "内嵌中字", "英语中字", "简繁英字幕", "简繁字幕", "简繁英", "简繁",
+		"中字", "英字", "字幕", "全", "全集", "高清", "完整版", "未删减", "剧场版",
+		"电影版", "加长版", "导演剪辑版", "BD", "HD", "HDTV", "WEB", "WEB-DL",
+		"BluRay", "Blu-Ray", "DVD", "DVDRip", "BDRip", "REMUX", "PROPER", "REPACK",
+		"国英双语", "双语", "原声", "配音版", "台配", "大陆版", "港版", "台版",
+		"韩语硬字幕", "软字幕", "硬字幕", "内嵌字幕", "外挂字幕", "无字幕",
+		"IMAX", "AMZN", "NGB", "ABC", "H264", "H265", "x264", "x265", "HEVC",
+		"猴王初问世", "话", "集", "季", "第01", "第02", "第03", "第04", "第05", "第06", "第07", "第08", "第09",
+		"第", "季", "国语", "粤语", "英语", "韩语", "硬",
+	}
+)
 
 func isDecorativeBracketContent(s string) bool {
 	s = strings.TrimSpace(s)
@@ -1659,18 +1781,9 @@ func isDecorativeBracketContent(s string) bool {
 			return true
 		}
 	}
-	decorative := []string{
-		"测试", "新片", "新番", "港片", "美剧", "新剧", "修正", "重制", "导演剪辑", "典藏", "收藏版",
-		"sp", "ova", "bdmv", "imax", "4k", "3d", "remux",
-		"无广告", "无水印", "无台标", "纯净版", "纯净", "极速", "独家", "抢先", "全网首发", "全网最快",
-		"完整版", "高码率", "无删减", "未删减", "高清版", "超清版", "蓝光", "首发", "热播推荐", "强烈推荐",
-		"精校中字", "官中", "生肉", "熟肉", "中字", "双语", "国语", "粤语", "韩语", "日语",
-	}
 	lower := strings.ToLower(s)
-	for _, token := range decorative {
-		if lower == token {
-			return true
-		}
+	if _, ok := decorativeBracketTokenSet[lower]; ok {
+		return true
 	}
 	if strings.Contains(lower, "www.") || strings.Contains(lower, ".com") || strings.Contains(lower, ".org") || strings.Contains(lower, ".net") || strings.Contains(lower, "公众号") || strings.HasSuffix(s, "字幕组") || strings.HasSuffix(s, "压制组") {
 		return true
@@ -1777,14 +1890,8 @@ func stripLeadingTitleLabels(s string) string {
 
 func isLeadingTitleLabel(token string) bool {
 	token = strings.Trim(token, "_.-[]()（）【】《》=+@!！")
-	labels := []string{"测试", "新片", "新番", "港片", "美剧", "新剧", "修正", "重制", "导演剪辑", "典藏", "收藏版", "推荐", "人人影视", "人人", "sp", "ova", "bdmv", "imax", "4k", "3d", "remux", "必看", "修正版", "最新高清", "修正音轨"}
-	lower := strings.ToLower(token)
-	for _, label := range labels {
-		if lower == label {
-			return true
-		}
-	}
-	return false
+	_, ok := leadingTitleLabelSet[strings.ToLower(token)]
+	return ok
 }
 
 func isTitleNoiseToken(token string) bool {
@@ -1799,19 +1906,14 @@ func isTitleNoiseToken(token string) bool {
 	if isAllDigits(token) || lower == "x" {
 		return false
 	}
-	if len([]rune(token)) == 1 && !containsCJK(token) {
+	if utf8.RuneCountInString(token) == 1 && !containsCJK(token) {
 		return true
 	}
-	if isLeadingTitleLabel(token) {
+	if _, ok := leadingTitleLabelSet[lower]; ok {
 		return true
 	}
-	exact := []string{"国产剧", "港剧", "台剧", "韩剧", "日剧", "美剧", "英剧", "动画", "电影", "全集", "高清", "最新", "复制", "请删除", "待校对", "中文标题", "未删减", "网首发", "首发", "组", "热血推荐", "神作", "催泪弹", "燃爆", "催泪", "搞笑", "神作预定", "新番", "网飞", "bd", "end", "final", "完", "完结", "hd", "uhd", "remux", "repack", "proper", "hdtv", "bluray", "webrip", "web", "dl", "hevc", "aac", "ddp", "dd", "ac3", "eac3", "opus", "flac", "dts", "ma", "atmos", "truehd", "web-dl", "web.dl", "10bit", "mkv", "mp4", "avi", "ts", "h264", "h265", "x264", "x265", "avc", "hdr", "hdr10", "imax", "amzn", "nf", "hmax"}
-	for _, item := range exact {
-		if lower == item {
-			return true
-		}
-	}
-	return false
+	_, ok := titleNoiseExactSet[lower]
+	return ok
 }
 
 func filterNoiseTokens(title string) string {
@@ -1848,14 +1950,8 @@ func extractLatinParts(base string) []string {
 }
 
 func isQualityOrCodecToken(token string) bool {
-	lower := strings.ToLower(token)
-	qualityTokens := []string{"bd", "p", "bluray", "hd", "web", "dl", "hdtv", "dvd", "remux", "proper", "repack", "amzn", "imax", "hevc", "aac", "dts", "ddp", "truehd", "atmos", "x264", "x265", "h264", "h265", "ac3", "eac3", "eng", "chs", "cht", "sub"}
-	for _, t := range qualityTokens {
-		if lower == t {
-			return true
-		}
-	}
-	return false
+	_, ok := qualityOrCodecTokenSet[strings.ToLower(token)]
+	return ok
 }
 
 func extractCJKParts(base string) []string {
@@ -1873,21 +1969,13 @@ func extractCJKParts(base string) []string {
 }
 
 func isNoiseWord(token string) bool {
-	lower := strings.ToLower(token)
-	noiseTokens := []string{"国产剧", "港剧", "台剧", "韩剧", "日剧", "美剧", "英剧", "动画", "电影", "全集", "高清", "第", "季", "集", "话", "全",
-		"最新", "复制", "请删除", "待校对", "中文标题", "未删减", "网首发", "首发", "组", "发烧友",
-		"yeah", "sbr", "cmct", "asmo", "ntb", "hd", "uhd", "remux", "repack", "proper",
-		"dsnp", "dvdrip", "xvid", "hdtv", "bluray", "webrip", "web", "dl", "2hd", "k4u",
-		"合并", "全网首发", "ep", "r", "dts", "ma", "atmos", "aac", "truehd", "hevc",
-		"web-dl", "web.dl", "hdctv", "10bit", "mkv", "mp4", "avi", "ts", "m2ts", "mov",
-		"4k4u", "yyds", "xvid", "avc", "asmo", "ntb", "cmct", "remastered",
-		"hdr", "imax", "amzn", "netflix", "disney", "amazon", "prime"}
 	if len(token) == 1 {
 		return true
 	}
 	if len(token) == 2 && !containsCJK(token) {
 		return true
 	}
+	lower := strings.ToLower(token)
 	if len(token) == 3 && (strings.HasPrefix(lower, "s0") || strings.HasPrefix(lower, "s1") || strings.HasPrefix(lower, "e0") || strings.HasPrefix(lower, "e1")) {
 		return true
 	}
@@ -1903,8 +1991,11 @@ func isNoiseWord(token string) bool {
 			return true
 		}
 	}
-	for _, t := range noiseTokens {
-		if lower == t || strings.Contains(lower, t) {
+	if _, ok := noiseExactTokenSet[lower]; ok {
+		return true
+	}
+	for _, t := range noiseSubstringTokens {
+		if strings.Contains(lower, t) {
 			return true
 		}
 	}
@@ -1913,8 +2004,7 @@ func isNoiseWord(token string) bool {
 
 func isSubtitleOrLanguageToken(token string) bool {
 	lower := strings.ToLower(token)
-	subtitleTokens := []string{"字幕", "中字", "英字", "双语", "国语", "粤语", "英语", "韩语", "日语", "内嵌", "外挂", "硬字幕", "软字幕", "chs", "cht", "eng", "sub", "subbed"}
-	for _, t := range subtitleTokens {
+	for _, t := range subtitleOrLanguageTokens {
 		if strings.Contains(lower, t) {
 			return true
 		}
@@ -1950,11 +2040,10 @@ func isOnlyNoise(title string) bool {
 		return true
 	}
 	titleLower := strings.ToLower(title)
-	noisePrefixes := []string{"hdtv", "web", "bluray", "bdrip", "dvd", "remux", "proper", "repack", "amzn", "imax", "ngb", "abc", "x264", "x265", "h264", "h265"}
 	words := strings.Fields(titleLower)
 	for _, word := range words {
 		isNoise := false
-		for _, prefix := range noisePrefixes {
+		for _, prefix := range onlyNoisePrefixes {
 			if word == prefix || strings.HasSuffix(word, prefix) {
 				isNoise = true
 				break
@@ -2011,24 +2100,14 @@ func cleanCJKTitle(base string) string {
 }
 
 func noiseWords() []string {
-	return []string{
-		"中英双字", "中英字幕", "内嵌中字", "英语中字", "简繁英字幕", "简繁字幕", "简繁英", "简繁",
-		"中字", "英字", "字幕", "全", "全集", "高清", "完整版", "未删减", "剧场版",
-		"电影版", "加长版", "导演剪辑版", "BD", "HD", "HDTV", "WEB", "WEB-DL",
-		"BluRay", "Blu-Ray", "DVD", "DVDRip", "BDRip", "REMUX", "PROPER", "REPACK",
-		"国英双语", "双语", "原声", "配音版", "台配", "大陆版", "港版", "台版",
-		"韩语硬字幕", "软字幕", "硬字幕", "内嵌字幕", "外挂字幕", "无字幕",
-		"IMAX", "AMZN", "NGB", "ABC", "H264", "H265", "x264", "x265", "HEVC",
-		"猴王初问世", "话", "集", "季", "第01", "第02", "第03", "第04", "第05", "第06", "第07", "第08", "第09",
-		"第", "季", "国语", "粤语", "英语", "韩语", "硬",
-	}
+	return defaultNoiseWords
 }
 
 func parseQuality(lower string) string {
 	switch {
-	case strings.Contains(lower, "4320p") || containsWord(lower, "8k"):
+	case strings.Contains(lower, "4320p") || containsWordLower(lower, "8k"):
 		return "4320p"
-	case strings.Contains(lower, "2160p") || containsWord(lower, "4k") || strings.Contains(lower, "ultra hd") || containsWord(lower, "uhd"):
+	case strings.Contains(lower, "2160p") || containsWordLower(lower, "4k") || strings.Contains(lower, "ultra hd") || containsWordLower(lower, "uhd"):
 		return "2160p"
 	case strings.Contains(lower, "1080p"):
 		return "1080p"
@@ -2049,11 +2128,11 @@ func parseSource(lower string) string {
 		return "BluRay"
 	case strings.Contains(lower, "blu ray") || strings.Contains(lower, "bluray"):
 		return "BluRay"
-	case containsWord(lower, "bd"):
+	case containsWordLower(lower, "bd"):
 		return "BluRay"
 	case strings.Contains(lower, "bd720p") || strings.Contains(lower, "bd1080p") || strings.Contains(lower, "bdrip"):
 		return "BDRip"
-	case containsWord(lower, "uhd"):
+	case containsWordLower(lower, "uhd"):
 		return "UHD"
 	case strings.Contains(lower, "web dl") || strings.Contains(lower, "web-dl") || strings.Contains(lower, "web.dl"):
 		return "WEB-DL"
@@ -2070,11 +2149,11 @@ func parseSource(lower string) string {
 
 func parseReleaseType(lower string) string {
 	switch {
-	case containsWord(lower, "remux"):
+	case containsWordLower(lower, "remux"):
 		return "Remux"
-	case containsWord(lower, "proper"):
+	case containsWordLower(lower, "proper"):
 		return "PROPER"
-	case containsWord(lower, "repack"):
+	case containsWordLower(lower, "repack"):
 		return "REPACK"
 	default:
 		return ""
@@ -2083,11 +2162,11 @@ func parseReleaseType(lower string) string {
 
 func parseVideoCodec(lower string) string {
 	switch {
-	case containsWord(lower, "hevc") || containsWord(lower, "h265") || strings.Contains(lower, "h 265") || strings.Contains(lower, "h.265") || strings.Contains(lower, "x265"):
+	case containsWordLower(lower, "hevc") || containsWordLower(lower, "h265") || strings.Contains(lower, "h 265") || strings.Contains(lower, "h.265") || strings.Contains(lower, "x265"):
 		return "HEVC"
-	case containsWord(lower, "h264") || strings.Contains(lower, "h 264") || strings.Contains(lower, "h.264") || strings.Contains(lower, "x264") || containsWord(lower, "avc"):
+	case containsWordLower(lower, "h264") || strings.Contains(lower, "h 264") || strings.Contains(lower, "h.264") || strings.Contains(lower, "x264") || containsWordLower(lower, "avc"):
 		return "H.264"
-	case containsWord(lower, "av1"):
+	case containsWordLower(lower, "av1"):
 		return "AV1"
 	default:
 		return ""
@@ -2103,20 +2182,20 @@ func parseHDRFormats(lower string) []string {
 	} else if containsDolbyVisionProfile(lower, "8") {
 		formats = append(formats, "Dolby Vision P8")
 	}
-	if containsWord(lower, "dovi") || containsWord(lower, "dv") || strings.Contains(lower, "dolby vision") {
+	if containsWordLower(lower, "dovi") || containsWordLower(lower, "dv") || strings.Contains(lower, "dolby vision") {
 		formats = append(formats, "Dolby Vision")
 	}
-	if containsWord(lower, "hdr10+") || strings.Contains(lower, "hdr10 plus") || containsWord(lower, "hdr10plus") {
+	if containsWordLower(lower, "hdr10+") || strings.Contains(lower, "hdr10 plus") || containsWordLower(lower, "hdr10plus") {
 		formats = append(formats, "HDR10+")
 	} else if strings.Contains(lower, "hdr vivid") || strings.Contains(lower, "hdr.vivid") || strings.Contains(lower, "hdr-vivid") {
 		formats = append(formats, "HDR Vivid")
-	} else if containsWord(lower, "hdr10") {
+	} else if containsWordLower(lower, "hdr10") {
 		formats = append(formats, "HDR10")
-	} else if containsWord(lower, "hlg") {
+	} else if containsWordLower(lower, "hlg") {
 		formats = append(formats, "HLG")
-	} else if containsWord(lower, "sdr") {
+	} else if containsWordLower(lower, "sdr") {
 		formats = append(formats, "SDR")
-	} else if containsWord(lower, "hdr") {
+	} else if containsWordLower(lower, "hdr") {
 		formats = append(formats, "HDR")
 	}
 	return uniqueStrings(formats)
@@ -2124,12 +2203,13 @@ func parseHDRFormats(lower string) []string {
 
 func parseAudioCodecs(lower string) []string {
 	var codecs []string
-	hasAtmos := containsWord(lower, "atmos") || strings.Contains(lower, "全景声")
+	hasAtmos := containsWordLower(lower, "atmos") || strings.Contains(lower, "全景声")
 	hasDTSX := strings.Contains(lower, "dts:x") || strings.Contains(lower, "dts-x") || strings.Contains(lower, "dts x")
 	hasDTSHD := !hasDTSX && (strings.Contains(lower, "dts hd ma") || strings.Contains(lower, "dts-hd ma") || strings.Contains(lower, "dts.hd ma") || strings.Contains(lower, "dts-hd.ma") || strings.Contains(lower, "dts.hd.ma") || strings.Contains(lower, "dts hd") || strings.Contains(lower, "dts-hd") || strings.Contains(lower, "dts.hd"))
-	hasTrueHDAtmos := containsWord(lower, "truehd") && hasAtmos
-	hasDDP := containsWord(lower, "ddp") || strings.Contains(lower, "ddp2") || strings.Contains(lower, "ddp5") || strings.Contains(lower, "ddp7") || strings.Contains(lower, "dd+")
-	hasEAC3 := containsWord(lower, "eac3") || strings.Contains(lower, "e ac3") || strings.Contains(lower, "e-ac3")
+	hasTrueHD := containsWordLower(lower, "truehd")
+	hasTrueHDAtmos := hasTrueHD && hasAtmos
+	hasDDP := containsWordLower(lower, "ddp") || strings.Contains(lower, "ddp2") || strings.Contains(lower, "ddp5") || strings.Contains(lower, "ddp7") || strings.Contains(lower, "dd+")
+	hasEAC3 := containsWordLower(lower, "eac3") || strings.Contains(lower, "e ac3") || strings.Contains(lower, "e-ac3")
 	hasDDPAtmos := (hasDDP || hasEAC3) && hasAtmos
 	if hasDTSX {
 		codecs = append(codecs, "DTS:X")
@@ -2139,10 +2219,10 @@ func parseAudioCodecs(lower string) []string {
 	}
 	if hasDTSHD {
 		codecs = append(codecs, "DTS-HD MA")
-	} else if !hasDTSX && containsWord(lower, "dts") {
+	} else if !hasDTSX && containsWordLower(lower, "dts") {
 		codecs = append(codecs, "DTS")
 	}
-	if containsWord(lower, "truehd") && !hasTrueHDAtmos {
+	if hasTrueHD && !hasTrueHDAtmos {
 		codecs = append(codecs, "TrueHD")
 	}
 	if hasDDPAtmos {
@@ -2150,22 +2230,22 @@ func parseAudioCodecs(lower string) []string {
 	}
 	if !hasDDPAtmos && hasDDP {
 		codecs = append(codecs, "DDP")
-	} else if !hasDDP && (containsWord(lower, "dd") || strings.Contains(lower, "dd2") || strings.Contains(lower, "dd5") || strings.Contains(lower, "dd7")) {
+	} else if !hasDDP && (containsWordLower(lower, "dd") || strings.Contains(lower, "dd2") || strings.Contains(lower, "dd5") || strings.Contains(lower, "dd7")) {
 		codecs = append(codecs, "DD")
 	}
 	if !hasDDPAtmos && !hasDDP && hasEAC3 {
 		codecs = append(codecs, "E-AC3")
 	}
-	if containsWord(lower, "flac") {
+	if containsWordLower(lower, "flac") {
 		codecs = append(codecs, "FLAC")
 	}
-	if containsWord(lower, "aac") {
+	if containsWordLower(lower, "aac") {
 		codecs = append(codecs, "AAC")
 	}
-	if containsWord(lower, "ac3") && !hasEAC3 {
+	if containsWordLower(lower, "ac3") && !hasEAC3 {
 		codecs = append(codecs, "AC3")
 	}
-	if containsWord(lower, "opus") {
+	if containsWordLower(lower, "opus") {
 		codecs = append(codecs, "Opus")
 	}
 	if hasAtmos && !hasTrueHDAtmos && !hasDDPAtmos {
@@ -2209,10 +2289,10 @@ func parseSubtitles(base, lower string) []string {
 	if strings.Contains(base, "SRT") || strings.Contains(base, "srt") {
 		subtitles = append(subtitles, "SRT")
 	}
-	if strings.Contains(base, "中字") || strings.Contains(base, "中英") || strings.Contains(base, "简中") || strings.Contains(base, "简体") || strings.Contains(base, "简繁") || strings.Contains(base, "简日") || containsWord(lower, "chs") {
+	if strings.Contains(base, "中字") || strings.Contains(base, "中英") || strings.Contains(base, "简中") || strings.Contains(base, "简体") || strings.Contains(base, "简繁") || strings.Contains(base, "简日") || containsWordLower(lower, "chs") {
 		subtitles = append(subtitles, "CHS")
 	}
-	if strings.Contains(base, "繁中") || strings.Contains(base, "繁体") || strings.Contains(base, "简繁") || strings.Contains(base, "繁日") || containsWord(lower, "cht") {
+	if strings.Contains(base, "繁中") || strings.Contains(base, "繁体") || strings.Contains(base, "简繁") || strings.Contains(base, "繁日") || containsWordLower(lower, "cht") {
 		subtitles = append(subtitles, "CHT")
 	}
 	if strings.Contains(base, "英字") || strings.Contains(base, "英文字幕") || strings.Contains(base, "中英") || strings.Contains(base, "简繁英") {
@@ -2221,7 +2301,7 @@ func parseSubtitles(base, lower string) []string {
 	if strings.Contains(base, "官中") {
 		subtitles = append(subtitles, "官方中字")
 	}
-	if containsWord(lower, "subbed") || containsWord(lower, "sub") {
+	if containsWordLower(lower, "subbed") || containsWordLower(lower, "sub") {
 		subtitles = append(subtitles, "SUB")
 	}
 	return uniqueStrings(subtitles)
@@ -2231,7 +2311,7 @@ func parseColorDepth(lower string) string {
 	switch {
 	case colorBit12Re.MatchString(lower):
 		return "12-bit"
-	case colorBit10Re.MatchString(lower) || containsWord(lower, "ma10p") || containsWord(lower, "hi10p"):
+	case colorBit10Re.MatchString(lower) || containsWordLower(lower, "ma10p") || containsWordLower(lower, "hi10p"):
 		return "10-bit"
 	case colorBit8Re.MatchString(lower):
 		return "8-bit"
@@ -2262,20 +2342,36 @@ func parseCustomAttributes(base, lower string) []string {
 }
 
 func containsDolbyVisionProfile(lower, profile string) bool {
-	patterns := []string{
-		"dolby vision p" + profile,
-		"dolby.vision.p" + profile,
-		"dv p" + profile,
-		"dv.p" + profile,
-		"dovi p" + profile,
-		"dovi.p" + profile,
+	switch profile {
+	case "7":
+		return strings.Contains(lower, "dolby vision p7") ||
+			strings.Contains(lower, "dolby.vision.p7") ||
+			strings.Contains(lower, "dv p7") ||
+			strings.Contains(lower, "dv.p7") ||
+			strings.Contains(lower, "dovi p7") ||
+			strings.Contains(lower, "dovi.p7")
+	case "5":
+		return strings.Contains(lower, "dolby vision p5") ||
+			strings.Contains(lower, "dolby.vision.p5") ||
+			strings.Contains(lower, "dv p5") ||
+			strings.Contains(lower, "dv.p5") ||
+			strings.Contains(lower, "dovi p5") ||
+			strings.Contains(lower, "dovi.p5")
+	case "8":
+		return strings.Contains(lower, "dolby vision p8") ||
+			strings.Contains(lower, "dolby.vision.p8") ||
+			strings.Contains(lower, "dv p8") ||
+			strings.Contains(lower, "dv.p8") ||
+			strings.Contains(lower, "dovi p8") ||
+			strings.Contains(lower, "dovi.p8")
+	default:
+		return strings.Contains(lower, "dolby vision p"+profile) ||
+			strings.Contains(lower, "dolby.vision.p"+profile) ||
+			strings.Contains(lower, "dv p"+profile) ||
+			strings.Contains(lower, "dv.p"+profile) ||
+			strings.Contains(lower, "dovi p"+profile) ||
+			strings.Contains(lower, "dovi.p"+profile)
 	}
-	for _, pattern := range patterns {
-		if strings.Contains(lower, pattern) {
-			return true
-		}
-	}
-	return false
 }
 
 func parseReleaseGroup(base string) string {
@@ -2320,8 +2416,13 @@ func containsWord(s, word string) bool {
 	if word == "" || len(s) < len(word) {
 		return false
 	}
-	ls := strings.ToLower(s)
-	lw := strings.ToLower(word)
+	return containsWordLower(strings.ToLower(s), strings.ToLower(word))
+}
+
+func containsWordLower(ls, lw string) bool {
+	if lw == "" || len(ls) < len(lw) {
+		return false
+	}
 	for offset := 0; offset <= len(ls)-len(lw); {
 		idx := strings.Index(ls[offset:], lw)
 		if idx < 0 {
@@ -2348,28 +2449,36 @@ func containsWord(s, word string) bool {
 }
 
 func uniqueStrings(values []string) []string {
-	seen := make(map[string]bool, len(values))
+	if len(values) == 0 {
+		return nil
+	}
+	if len(values) == 1 {
+		if values[0] == "" {
+			return nil
+		}
+		return values
+	}
+	seen := make(map[string]struct{}, len(values))
 	out := make([]string, 0, len(values))
 	for _, v := range values {
-		if v == "" || seen[v] {
+		if v == "" {
 			continue
 		}
-		seen[v] = true
+		if _, ok := seen[v]; ok {
+			continue
+		}
+		seen[v] = struct{}{}
 		out = append(out, v)
 	}
 	return out
 }
 
 func normalizeSeparators(s string) string {
-	s = strings.ReplaceAll(s, "_", " ")
-	s = strings.ReplaceAll(s, ".", " ")
-	s = strings.ReplaceAll(s, "-", " ")
-	return strings.TrimSpace(multiSpaceRe.ReplaceAllString(s, " "))
+	return strings.TrimSpace(multiSpaceRe.ReplaceAllString(basicSeparatorReplacer.Replace(s), " "))
 }
 
 func safe115Name(s string) string {
-	replacer := strings.NewReplacer("/", " ", "\\", " ", ":", " -", "*", " ", "?", " ", "\"", "'", "<", " ", ">", " ", "|", " ")
-	return strings.TrimSpace(multiSpaceRe.ReplaceAllString(replacer.Replace(s), " "))
+	return strings.TrimSpace(multiSpaceRe.ReplaceAllString(safe115NameReplacer.Replace(s), " "))
 }
 
 func isVideoFile(name string, extMap map[string]bool) bool {

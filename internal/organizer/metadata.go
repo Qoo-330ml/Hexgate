@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
@@ -141,6 +142,10 @@ type personAlternativeNames struct {
 
 type fanartResponse map[string]json.RawMessage
 
+type fanartCacheEntry struct {
+	payload fanartResponse
+}
+
 type fanartImage struct {
 	URL  string `json:"url"`
 	Lang string `json:"lang"`
@@ -176,31 +181,53 @@ func scrapeMetadata(ctx context.Context, tmdb *TMDBClient, cfg gcfg.LocalMetadat
 	if match.Type == "tv" {
 		rootDir = filepath.Dir(rootDir)
 	}
-	downloads := []struct {
-		enabled bool
-		path    string
-		name    string
-	}{
-		{cfg.Poster, details.PosterPath, "poster.jpg"},
-		{cfg.Backdrop, details.BackdropPath, "fanart.jpg"},
+	type imageDownload struct {
+		url        string
+		targetPath string
 	}
-	if cfg.Logo && len(details.Images.Logos) > 0 {
-		downloads = append(downloads, struct {
-			enabled bool
-			path    string
-			name    string
-		}{true, details.Images.Logos[0].FilePath, "logo.png"})
-	}
-	for _, item := range downloads {
-		if !item.enabled || item.path == "" {
-			continue
+	var pendingImages []imageDownload
+	addImage := func(enabled bool, relPath, name string) {
+		if !enabled || relPath == "" {
+			return
 		}
-		if err := downloadMetadataImage(ctx, tmdb.client, tmdbImageBaseURL+item.path, filepath.Join(rootDir, item.name)); err != nil {
+		targetPath := filepath.Join(rootDir, name)
+		if _, err := os.Stat(targetPath); err == nil {
+			return
+		}
+		pendingImages = append(pendingImages, imageDownload{
+			url:        tmdbImageBaseURL + relPath,
+			targetPath: targetPath,
+		})
+	}
+	addImage(cfg.Poster, details.PosterPath, "poster.jpg")
+	addImage(cfg.Backdrop, details.BackdropPath, "fanart.jpg")
+	if cfg.Logo && len(details.Images.Logos) > 0 {
+		addImage(true, details.Images.Logos[0].FilePath, "logo.png")
+	}
+	if len(pendingImages) == 1 {
+		if err := downloadMetadataImage(ctx, tmdb.client, pendingImages[0].url, pendingImages[0].targetPath); err != nil {
 			return err
+		}
+	} else if len(pendingImages) > 1 {
+		errs := make([]error, len(pendingImages))
+		var wg sync.WaitGroup
+		for i, item := range pendingImages {
+			i, item := i, item
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[i] = downloadMetadataImage(ctx, tmdb.client, item.url, item.targetPath)
+			}()
+		}
+		wg.Wait()
+		for _, dlErr := range errs {
+			if dlErr != nil {
+				return dlErr
+			}
 		}
 	}
 	if cfg.Banner || cfg.Thumb || cfg.Disc {
-		if err := downloadFanartImages(ctx, tmdb.client, cfg, match, details, rootDir); err != nil {
+		if err := downloadFanartImages(ctx, tmdb, cfg, match, details, rootDir); err != nil {
 			return err
 		}
 	}
@@ -258,31 +285,52 @@ func (c *TMDBClient) episodeMetadata(ctx context.Context, id, season, episode in
 	return &details, nil
 }
 
+func (c *TMDBClient) isShowNFOWritten(path string) bool {
+	c.cacheMu.RLock()
+	defer c.cacheMu.RUnlock()
+	_, ok := c.writtenShowNFO[path]
+	return ok
+}
+
+func (c *TMDBClient) markShowNFOWritten(path string) {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	if c.writtenShowNFO == nil {
+		c.writtenShowNFO = make(map[string]struct{})
+	}
+	c.writtenShowNFO[path] = struct{}{}
+}
+
 func writeMetadataNFO(ctx context.Context, tmdb *TMDBClient, details *metadataDetails, match *TMDBMatch, videoPath string, parsed ParsedName) error {
-	actors := localizedActors(ctx, tmdb, details.Credits.Cast)
-	directors := crewNames(details.Credits.Crew, "Director")
 	if match.Type == "tv" {
-		showNFO := nfoVideo{
-			XMLName:       xml.Name{Local: "tvshow"},
-			Title:         firstNonEmptyMetadata(details.Name, match.Title),
-			OriginalTitle: details.OriginalName,
-			Plot:          details.Overview,
-			Tagline:       details.Tagline,
-			Year:          parseYear(details.FirstAirDate),
-			Premiered:     details.FirstAirDate,
-			Runtime:       firstInt(details.EpisodeRunTime),
-			Rating:        details.VoteAverage,
-			Genres:        metadataGenreNames(details),
-			Countries:     metadataCountryNames(details),
-			Directors:     directors,
-			Actors:        actors,
-			UniqueIDs:     []nfoUniqueID{{Type: "tmdb", Default: true, Value: strconv.Itoa(match.ID)}},
-		}
-		if details.ExternalIDs.TVDBID > 0 {
-			showNFO.UniqueIDs = append(showNFO.UniqueIDs, nfoUniqueID{Type: "tvdb", Value: strconv.Itoa(details.ExternalIDs.TVDBID)})
-		}
-		if err := writeXMLFile(filepath.Join(filepath.Dir(filepath.Dir(videoPath)), "tvshow.nfo"), showNFO); err != nil {
-			return err
+		showTitle := firstNonEmptyMetadata(details.Name, match.Title)
+		showNFOPath := filepath.Join(filepath.Dir(filepath.Dir(videoPath)), "tvshow.nfo")
+		if !tmdb.isShowNFOWritten(showNFOPath) {
+			actors := localizedActors(ctx, tmdb, details.Credits.Cast)
+			directors := crewNames(details.Credits.Crew, "Director")
+			showNFO := nfoVideo{
+				XMLName:       xml.Name{Local: "tvshow"},
+				Title:         showTitle,
+				OriginalTitle: details.OriginalName,
+				Plot:          details.Overview,
+				Tagline:       details.Tagline,
+				Year:          parseYear(details.FirstAirDate),
+				Premiered:     details.FirstAirDate,
+				Runtime:       firstInt(details.EpisodeRunTime),
+				Rating:        details.VoteAverage,
+				Genres:        metadataGenreNames(details),
+				Countries:     metadataCountryNames(details),
+				Directors:     directors,
+				Actors:        actors,
+				UniqueIDs:     []nfoUniqueID{{Type: "tmdb", Default: true, Value: strconv.Itoa(match.ID)}},
+			}
+			if details.ExternalIDs.TVDBID > 0 {
+				showNFO.UniqueIDs = append(showNFO.UniqueIDs, nfoUniqueID{Type: "tvdb", Value: strconv.Itoa(details.ExternalIDs.TVDBID)})
+			}
+			if err := writeXMLFile(showNFOPath, showNFO); err != nil {
+				return err
+			}
+			tmdb.markShowNFOWritten(showNFOPath)
 		}
 		episode, err := tmdb.episodeMetadata(ctx, match.ID, parsed.Season, parsed.Episode)
 		if err != nil {
@@ -295,7 +343,7 @@ func writeMetadataNFO(ctx context.Context, tmdb *TMDBClient, details *metadataDe
 		}
 		return writeXMLFile(strings.TrimSuffix(videoPath, filepath.Ext(videoPath))+".nfo", nfoEpisode{
 			Title:     episode.Name,
-			ShowTitle: showNFO.Title,
+			ShowTitle: showTitle,
 			Season:    parsed.Season,
 			Episode:   parsed.Episode,
 			Plot:      episode.Overview,
@@ -306,6 +354,8 @@ func writeMetadataNFO(ctx context.Context, tmdb *TMDBClient, details *metadataDe
 			UniqueIDs: uniqueIDs,
 		})
 	}
+	actors := localizedActors(ctx, tmdb, details.Credits.Cast)
+	directors := crewNames(details.Credits.Crew, "Director")
 	return writeXMLFile(strings.TrimSuffix(videoPath, filepath.Ext(videoPath))+".nfo", nfoVideo{
 		XMLName:       xml.Name{Local: "movie"},
 		Title:         firstNonEmptyMetadata(details.Title, match.Title),
@@ -328,6 +378,57 @@ func localizedActors(ctx context.Context, tmdb *TMDBClient, cast []metadataCast)
 	if len(cast) > 20 {
 		cast = cast[:20]
 	}
+	if len(cast) == 0 {
+		return nil
+	}
+	// Collect unique uncached person IDs that need localization.
+	missingIDs := make([]int, 0, len(cast))
+	seenMissing := make(map[int]struct{})
+	for _, person := range cast {
+		if containsCJK(person.Name) || person.ID <= 0 {
+			continue
+		}
+		tmdb.cacheMu.RLock()
+		_, cached := tmdb.personNameCache[person.ID]
+		tmdb.cacheMu.RUnlock()
+		if cached {
+			continue
+		}
+		if _, dup := seenMissing[person.ID]; !dup {
+			seenMissing[person.ID] = struct{}{}
+			missingIDs = append(missingIDs, person.ID)
+		}
+	}
+	if len(missingIDs) == 1 {
+		tmdb.localizedPersonName(ctx, missingIDs[0])
+	} else if len(missingIDs) > 1 {
+		const maxPersonConcurrency = 6
+		workers := maxPersonConcurrency
+		if len(missingIDs) < workers {
+			workers = len(missingIDs)
+		}
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for _, id := range missingIDs {
+			if ctx.Err() != nil {
+				break
+			}
+			personID := id
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				tmdb.localizedPersonName(ctx, personID)
+			}()
+		}
+		wg.Wait()
+	}
+
 	actors := make([]nfoActor, 0, len(cast))
 	for _, person := range cast {
 		name := person.Name
@@ -387,7 +488,32 @@ func (c *TMDBClient) localizedPersonName(ctx context.Context, id int) string {
 	return name
 }
 
-func downloadFanartImages(ctx context.Context, client *http.Client, cfg gcfg.LocalMetadataConfig, match *TMDBMatch, details *metadataDetails, rootDir string) error {
+func downloadFanartImages(ctx context.Context, tmdb *TMDBClient, cfg gcfg.LocalMetadataConfig, match *TMDBMatch, details *metadataDetails, rootDir string) error {
+	type fanartChoice struct {
+		enabled bool
+		keys    []string
+		name    string
+	}
+	allChoices := []fanartChoice{
+		{cfg.Banner, []string{"moviebanner", "tvbanner"}, "banner.jpg"},
+		{cfg.Thumb, []string{"moviethumb", "tvthumb"}, "thumb.jpg"},
+		{cfg.Disc, []string{"moviedisc"}, "disc.png"},
+	}
+	// Check disk existence first to avoid unnecessary Fanart.tv API requests.
+	var needed []fanartChoice
+	for _, choice := range allChoices {
+		if !choice.enabled {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(rootDir, choice.name)); err == nil {
+			continue
+		}
+		needed = append(needed, choice)
+	}
+	if len(needed) == 0 {
+		return nil
+	}
+
 	if strings.TrimSpace(cfg.FanartAPIKey) == "" {
 		return fmt.Errorf("横幅图、缩略图和光盘图需要配置 Fanart.tv API Key")
 	}
@@ -400,45 +526,57 @@ func downloadFanartImages(ctx context.Context, client *http.Client, cfg gcfg.Loc
 			return fmt.Errorf("TMDB 未返回 TVDB ID，无法获取 Fanart.tv 图片")
 		}
 	}
-	reqURL := fmt.Sprintf("%s/%s/%d?api_key=%s", fanartAPIBaseURL, kind, id, url.QueryEscape(cfg.FanartAPIKey))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+
+	payload, err := tmdb.fetchFanartPayload(ctx, kind, id, cfg.FanartAPIKey)
 	if err != nil {
 		return err
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("Fanart.tv HTTP %d", resp.StatusCode)
-	}
-	var payload fanartResponse
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return err
-	}
-	choices := []struct {
-		enabled bool
-		keys    []string
-		name    string
-	}{
-		{cfg.Banner, []string{"moviebanner", "tvbanner"}, "banner.jpg"},
-		{cfg.Thumb, []string{"moviethumb", "tvthumb"}, "thumb.jpg"},
-		{cfg.Disc, []string{"moviedisc"}, "disc.png"},
-	}
-	for _, choice := range choices {
-		if !choice.enabled {
-			continue
-		}
+	for _, choice := range needed {
 		imageURL := firstFanartURL(payload, choice.keys...)
 		if imageURL == "" {
 			continue
 		}
-		if err := downloadMetadataImage(ctx, client, imageURL, filepath.Join(rootDir, choice.name)); err != nil {
+		if err := downloadMetadataImage(ctx, tmdb.client, imageURL, filepath.Join(rootDir, choice.name)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (c *TMDBClient) fetchFanartPayload(ctx context.Context, kind string, id int, apiKey string) (fanartResponse, error) {
+	cacheKey := fmt.Sprintf("%s:%d", kind, id)
+	c.cacheMu.RLock()
+	if entry, ok := c.fanartCache[cacheKey]; ok && entry != nil {
+		payload := entry.payload
+		c.cacheMu.RUnlock()
+		return payload, nil
+	}
+	c.cacheMu.RUnlock()
+
+	reqURL := fmt.Sprintf("%s/%s/%d?api_key=%s", fanartAPIBaseURL, kind, id, url.QueryEscape(apiKey))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("Fanart.tv HTTP %d", resp.StatusCode)
+	}
+	var payload fanartResponse
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, err
+	}
+	c.cacheMu.Lock()
+	if c.fanartCache == nil {
+		c.fanartCache = make(map[string]*fanartCacheEntry)
+	}
+	c.fanartCache[cacheKey] = &fanartCacheEntry{payload: payload}
+	c.cacheMu.Unlock()
+	return payload, nil
 }
 
 func firstFanartURL(payload fanartResponse, keys ...string) string {

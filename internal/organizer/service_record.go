@@ -17,10 +17,14 @@ import (
 const failedRecordFileName = "organizer_failed_records.txt"
 
 func (s *Service) createOrganizerRecord(taskIndex int, task gcfg.OrganizerTask, mediaType, originalName, originalPath string, parsed ParsedName, match *TMDBMatch, targetName, targetPath, status, message string) uint {
-	return s.createPipelineOrganizerRecord(taskIndex, task, mediaType, originalName, originalPath, parsed, match, targetName, targetPath, status, message, 0)
+	return s.createPipelineOrganizerRecordWithSize(taskIndex, task, mediaType, originalName, originalPath, 0, parsed, match, targetName, targetPath, status, message, 0)
 }
 
 func (s *Service) createPipelineOrganizerRecord(taskIndex int, task gcfg.OrganizerTask, mediaType, originalName, originalPath string, parsed ParsedName, match *TMDBMatch, targetName, targetPath, status, message string, pipelineJobID uint) uint {
+	return s.createPipelineOrganizerRecordWithSize(taskIndex, task, mediaType, originalName, originalPath, 0, parsed, match, targetName, targetPath, status, message, pipelineJobID)
+}
+
+func (s *Service) createPipelineOrganizerRecordWithSize(taskIndex int, task gcfg.OrganizerTask, mediaType, originalName, originalPath string, fileSize int64, parsed ParsedName, match *TMDBMatch, targetName, targetPath, status, message string, pipelineJobID uint) uint {
 	if status == "failed" {
 		s.recordOrganizerFailure("failed", originalName, originalPath, message)
 	}
@@ -41,6 +45,7 @@ func (s *Service) createPipelineOrganizerRecord(taskIndex int, task gcfg.Organiz
 		CurrentPath:  cleanPath(originalPath),
 		TargetName:   targetName,
 		TargetPath:   cleanPath(targetPath),
+		FileSize:     fileSize,
 		Season:       parsed.Season,
 		Episode:      parsed.Episode,
 		Quality:      parsed.Quality,

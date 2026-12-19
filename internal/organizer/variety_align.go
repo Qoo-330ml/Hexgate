@@ -161,6 +161,161 @@ func (c *TMDBClient) EnrichVarietySeasons(ctx context.Context, match *TMDBMatch,
 	}
 }
 
+type seasonAirDateIndex struct {
+	seasonNumber int
+	episodes     []TMDBEpisodeSummary
+	byDate       map[string][]TMDBEpisodeSummary
+}
+
+func buildSeasonAirDateIndex(seasonNumber int, episodes []TMDBEpisodeSummary) seasonAirDateIndex {
+	byDate := make(map[string][]TMDBEpisodeSummary, len(episodes))
+	for _, ep := range episodes {
+		if ep.AirDate != "" {
+			byDate[ep.AirDate] = append(byDate[ep.AirDate], ep)
+		}
+	}
+	return seasonAirDateIndex{
+		seasonNumber: seasonNumber,
+		episodes:     episodes,
+		byDate:       byDate,
+	}
+}
+
+func (idx seasonAirDateIndex) match(airDate string) []TMDBEpisodeSummary {
+	if len(idx.byDate) == 0 || airDate == "" {
+		return nil
+	}
+	if exact := idx.byDate[airDate]; len(exact) > 0 {
+		return exact
+	}
+	target, err := time.Parse("2006-01-02", airDate)
+	if err != nil {
+		return nil
+	}
+	prev := target.AddDate(0, 0, -1).Format("2006-01-02")
+	next := target.AddDate(0, 0, 1).Format("2006-01-02")
+	prevEps := idx.byDate[prev]
+	nextEps := idx.byDate[next]
+	switch {
+	case len(prevEps) == 0 && len(nextEps) == 0:
+		return nil
+	case len(prevEps) > 0 && len(nextEps) == 0:
+		return prevEps
+	case len(prevEps) == 0 && len(nextEps) > 0:
+		return nextEps
+	default:
+		near := make([]TMDBEpisodeSummary, 0, len(prevEps)+len(nextEps))
+		for _, ep := range idx.episodes {
+			if ep.AirDate == prev || ep.AirDate == next {
+				near = append(near, ep)
+			}
+		}
+		return near
+	}
+}
+
+type showAirDateIndex struct {
+	seasons  []seasonAirDateIndex
+	bySeason map[int]seasonAirDateIndex
+}
+
+func buildShowAirDateIndex(seasons []TMDBSeasonSummary) *showAirDateIndex {
+	if len(seasons) == 0 {
+		return nil
+	}
+	out := &showAirDateIndex{
+		seasons:  make([]seasonAirDateIndex, 0, len(seasons)),
+		bySeason: make(map[int]seasonAirDateIndex, len(seasons)),
+	}
+	for _, s := range seasons {
+		if len(s.Episodes) == 0 {
+			continue
+		}
+		idx := buildSeasonAirDateIndex(s.Number, s.Episodes)
+		out.seasons = append(out.seasons, idx)
+		out.bySeason[s.Number] = idx
+	}
+	return out
+}
+
+func (s *showAirDateIndex) findSeasonByAirDate(airDate string) (int, bool) {
+	if s == nil {
+		return 0, false
+	}
+	for _, season := range s.seasons {
+		if season.seasonNumber <= 0 {
+			continue
+		}
+		if len(season.match(airDate)) > 0 {
+			return season.seasonNumber, true
+		}
+	}
+	return 0, false
+}
+
+func (s *showAirDateIndex) findSingleEpisodeByAirDate(preferredSeason int, airDate string) (int, int, bool) {
+	if s == nil {
+		return 0, 0, false
+	}
+	if preferredSeason > 0 {
+		if season, ok := s.bySeason[preferredSeason]; ok {
+			if matched := season.match(airDate); len(matched) > 0 {
+				return season.seasonNumber, matched[0].Number, true
+			}
+		}
+	} else {
+		for _, season := range s.seasons {
+			if matched := season.match(airDate); len(matched) > 0 {
+				return season.seasonNumber, matched[0].Number, true
+			}
+		}
+	}
+	for _, season := range s.seasons {
+		if season.seasonNumber <= 0 {
+			continue
+		}
+		if matched := season.match(airDate); len(matched) > 0 {
+			return season.seasonNumber, matched[0].Number, true
+		}
+	}
+	return 0, 0, false
+}
+
+func (s *showAirDateIndex) findExplicitSPEpisodeByAirDate(preferredSeason int, airDate string) (int, int, bool) {
+	if s == nil {
+		return 0, 0, false
+	}
+	checkSeason := func(season seasonAirDateIndex) (int, int, bool) {
+		if season.seasonNumber <= 0 {
+			return 0, 0, false
+		}
+		matched := season.match(airDate)
+		if len(matched) == 1 && tmdbTitleExplicitSP.MatchString(matched[0].Name) {
+			return season.seasonNumber, matched[0].Number, true
+		}
+		return 0, 0, false
+	}
+	if preferredSeason > 0 {
+		if season, ok := s.bySeason[preferredSeason]; ok {
+			if sn, en, ok := checkSeason(season); ok {
+				return sn, en, true
+			}
+		}
+	} else {
+		for _, season := range s.seasons {
+			if sn, en, ok := checkSeason(season); ok {
+				return sn, en, true
+			}
+		}
+	}
+	for _, season := range s.seasons {
+		if sn, en, ok := checkSeason(season); ok {
+			return sn, en, true
+		}
+	}
+	return 0, 0, false
+}
+
 type varietySeasonProfile struct {
 	hasEpisodes     bool
 	episodeCount    int
@@ -169,6 +324,7 @@ type varietySeasonProfile struct {
 	tmdbPilotIsE01  bool
 	specialPilotEp  int
 	episodes        []TMDBEpisodeSummary
+	airDateIdx      seasonAirDateIndex
 }
 
 func analyzeSeasonProfile(match *TMDBMatch, seasonNum int) varietySeasonProfile {
@@ -282,6 +438,11 @@ func alignEpisodesWithMatch(episodes []ParsedName, match *TMDBMatch) []ParsedNam
 		return normalized
 	}
 
+	var dateIdx *showAirDateIndex
+	if match != nil && len(match.Seasons) > 0 {
+		dateIdx = buildShowAirDateIndex(match.Seasons)
+	}
+
 	// 1. 预处理：年份季映射、纯日期季号反查、衍生变体标记 ArchiveToExtras（样片/预告不归入 extras）
 	for i := range normalized {
 		ep := &normalized[i]
@@ -304,7 +465,7 @@ func alignEpisodesWithMatch(episodes []ParsedName, match *TMDBMatch) []ParsedNam
 			}
 			// 若只有 AirDate 而无显式季号，先按 AirDate 在已加载季里反查，再按年份反查
 			if ep.AirDate != "" && (!ep.SeasonExplicit || ep.Season <= 0) {
-				if foundSeason, ok := findSeasonByAirDate(match.Seasons, ep.AirDate); ok {
+				if foundSeason, ok := dateIdx.findSeasonByAirDate(ep.AirDate); ok {
 					ep.Season = foundSeason
 					ep.SeasonExplicit = true
 				} else if y := parseYear(ep.AirDate); y > 0 {
@@ -316,7 +477,7 @@ func alignEpisodesWithMatch(episodes []ParsedName, match *TMDBMatch) []ParsedNam
 			}
 			// 日综/特别篇扶正：若带 AirDate 的 SP 在 TMDB 常规季当日有精确收录且剧集标题本身含 SP/特番/特别篇，视为 TMDB 正规剧集
 			if ep.ContentKind == ContentKindExtra && ep.EpisodePart == "special" && ep.AirDate != "" && ep.Episode == 0 {
-				if sNum, eNum, ok := findExplicitSPEpisodeByAirDate(match.Seasons, ep.Season, ep.AirDate); ok {
+				if sNum, eNum, ok := dateIdx.findExplicitSPEpisodeByAirDate(ep.Season, ep.AirDate); ok {
 					ep.Season = sNum
 					ep.SeasonExplicit = true
 					ep.Episode = eNum
@@ -355,8 +516,8 @@ func alignEpisodesWithMatch(episodes []ParsedName, match *TMDBMatch) []ParsedNam
 		ep := &normalized[i]
 		if ep.ContentKind == ContentKindExtra || ShouldSkipEpisode(*ep) {
 			// 顺手为带 AirDate 却无 Episode 的衍生变体补全归属集号（仅用于 extras 文件名可读性）
-			if ep.Episode <= 0 && ep.AirDate != "" && match != nil {
-				if sNum, eNum, ok := findSingleEpisodeByAirDate(match.Seasons, ep.Season, ep.AirDate); ok {
+			if ep.Episode <= 0 && ep.AirDate != "" && dateIdx != nil {
+				if sNum, eNum, ok := dateIdx.findSingleEpisodeByAirDate(ep.Season, ep.AirDate); ok {
 					if ep.Season <= 0 {
 						ep.Season = sNum
 					}
@@ -376,6 +537,11 @@ func alignEpisodesWithMatch(episodes []ParsedName, match *TMDBMatch) []ParsedNam
 	for _, sNum := range seasonOrder {
 		idxs := seasonGroups[sNum]
 		prof := analyzeSeasonProfile(match, sNum)
+		if dateIdx != nil {
+			if idx, ok := dateIdx.bySeason[sNum]; ok {
+				prof.airDateIdx = idx
+			}
+		}
 		alignSeasonGroup(normalized, idxs, sNum, prof)
 	}
 
@@ -418,7 +584,12 @@ func alignSeasonGroup(normalized []ParsedName, idxs []int, seasonNum int, prof v
 		}
 		for _, d := range dateKeys {
 			group := byDate[d]
-			dayEps := matchTMDBEpisodesByAirDate(prof.episodes, d)
+			var dayEps []TMDBEpisodeSummary
+			if len(prof.airDateIdx.byDate) > 0 {
+				dayEps = prof.airDateIdx.match(d)
+			} else {
+				dayEps = matchTMDBEpisodesByAirDate(prof.episodes, d)
+			}
 			if len(dayEps) == 0 {
 				continue
 			}
@@ -791,6 +962,9 @@ func findExplicitSPEpisodeByAirDate(seasons []TMDBSeasonSummary, preferredSeason
 }
 
 func matchTMDBEpisodesByAirDate(episodes []TMDBEpisodeSummary, airDate string) []TMDBEpisodeSummary {
+	if len(episodes) == 0 || airDate == "" {
+		return nil
+	}
 	var exact []TMDBEpisodeSummary
 	for _, ep := range episodes {
 		if ep.AirDate == airDate {
@@ -804,17 +978,11 @@ func matchTMDBEpisodesByAirDate(episodes []TMDBEpisodeSummary, airDate string) [
 	if err != nil {
 		return nil
 	}
+	prev := target.AddDate(0, 0, -1).Format("2006-01-02")
+	next := target.AddDate(0, 0, 1).Format("2006-01-02")
 	var near []TMDBEpisodeSummary
 	for _, ep := range episodes {
-		if ep.AirDate == "" {
-			continue
-		}
-		t, err := time.Parse("2006-01-02", ep.AirDate)
-		if err != nil {
-			continue
-		}
-		diff := target.Sub(t).Hours() / 24.0
-		if diff >= -1.0 && diff <= 1.0 {
+		if ep.AirDate == prev || ep.AirDate == next {
 			near = append(near, ep)
 		}
 	}

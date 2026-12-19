@@ -102,6 +102,7 @@ func (s *Service) Status() RunStatus {
 }
 
 func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint *MediaHint) (RunResult, error) {
+	ctx = withOrganizerRunCache(ctx)
 	startTime := time.Now()
 	var err error
 	hint, err = s.hydrateMediaHint(hint)

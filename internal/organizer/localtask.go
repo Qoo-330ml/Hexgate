@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
@@ -152,17 +153,7 @@ type localRunStats struct {
 
 func (s *Service) createLocalOrganizerRecord(ctx context.Context, taskIndex int, task gcfg.OrganizerTask, mediaType, originalName, originalPath string, fileSize int64, parsed ParsedName, match *TMDBMatch, targetName, targetPath, status, message string) uint {
 	hint := localMediaHintFromContext(ctx)
-	id := s.createPipelineOrganizerRecord(taskIndex, task, mediaType, originalName, originalPath, parsed, match, targetName, targetPath, status, message, hint.pipelineJobID())
-	if id > 0 && fileSize > 0 {
-		values := map[string]any{"file_size": fileSize}
-		if match != nil && match.ID > 0 {
-			if review := EvaluateMatchSanity(match, mediaType, fileSize); review != "" {
-				values["review_reason"] = review
-			}
-		}
-		s.updateOrganizerRecord(id, values)
-	}
-	return id
+	return s.createPipelineOrganizerRecordWithSize(taskIndex, task, mediaType, originalName, originalPath, fileSize, parsed, match, targetName, targetPath, status, message, hint.pipelineJobID())
 }
 
 func appendLocalStrmEntry(ctx context.Context, stats *localRunStats, destPath string, _ int64, mediaType string, match *TMDBMatch) {
@@ -332,6 +323,7 @@ func (s *Service) RunLocalTaskAndHint(ctx context.Context, index int, hint *Medi
 }
 
 func (s *Service) runLocalTaskWithResultAndHint(ctx context.Context, index int, hint *MediaHint) (RunResult, error) {
+	ctx = withOrganizerRunCache(ctx)
 	startTime := time.Now()
 	hydratedHint, err := s.hydrateMediaHint(hint)
 	if err != nil {
@@ -1175,7 +1167,7 @@ func (s *Service) filterPendingLocalEntries(taskIndex int, videos []localFileEnt
 
 func (s *Service) processLocalSeasonVideos(ctx context.Context, tmdb *TMDBClient, task *gcfg.OrganizerTask, fileOp localOpFunc, match *TMDBMatch, showDir string, season int, videos []localFileEntry, taskIndex int, stats *localRunStats, mediaType string) {
 	hint := localMediaHintFromContext(ctx)
-	epPlans := s.loadEpisodePlanIndex(hint.pipelineJobID())
+	epPlans := s.loadEpisodePlanIndexCtx(ctx, hint.pipelineJobID())
 	episodes := make([]ParsedName, 0, len(videos))
 	matchedPlans := make([]*database.DownloadEpisodePlan, len(videos))
 	sort.Slice(videos, func(i, j int) bool { return videos[i].Name < videos[j].Name })
@@ -1211,6 +1203,12 @@ func (s *Service) processLocalSeasonVideos(ctx context.Context, tmdb *TMDBClient
 			break
 		}
 	}
+
+	type pendingMetadataScrape struct {
+		destPath string
+		parsed   ParsedName
+	}
+	var pendingScrapes []pendingMetadataScrape
 
 	showTitle := movieBaseName(match)
 	for i, video := range videos {
@@ -1329,7 +1327,41 @@ func (s *Service) processLocalSeasonVideos(ctx context.Context, tmdb *TMDBClient
 			).
 			Files(hexlog.FileDetail{Name: newName, From: video.Path, To: destPath, SizeBytes: video.Size, Status: "ok"}))
 		s.createLocalOrganizerRecord(ctx, taskIndex, *task, mediaType, video.Name, video.Path, video.Size, ep, match, newName, destPath, "success", localOpName(task.LocalMode))
-		s.scrapeLocalMetadata(ctx, tmdb, *task, match, destPath, ep)
+		if task.Metadata.Enabled {
+			pendingScrapes = append(pendingScrapes, pendingMetadataScrape{destPath: destPath, parsed: ep})
+		}
+	}
+	if len(pendingScrapes) > 0 {
+		// Prime show-level metadata (details, tvshow.nfo, show artwork, Fanart.tv) once
+		// before scraping remaining episodes concurrently.
+		s.scrapeLocalMetadata(ctx, tmdb, *task, match, pendingScrapes[0].destPath, pendingScrapes[0].parsed)
+		if len(pendingScrapes) > 1 {
+			const maxScrapeConcurrency = 5
+			workers := maxScrapeConcurrency
+			if len(pendingScrapes)-1 < workers {
+				workers = len(pendingScrapes) - 1
+			}
+			sem := make(chan struct{}, workers)
+			var wg sync.WaitGroup
+			for _, item := range pendingScrapes[1:] {
+				if ctx.Err() != nil {
+					break
+				}
+				item := item
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					select {
+					case sem <- struct{}{}:
+						defer func() { <-sem }()
+					case <-ctx.Done():
+						return
+					}
+					s.scrapeLocalMetadata(ctx, tmdb, *task, match, item.destPath, item.parsed)
+				}()
+			}
+			wg.Wait()
+		}
 	}
 }
 

@@ -21,7 +21,7 @@ func (s *Service) executePlan(ctx context.Context, drv *dualdriver.DualDriver, p
 	if pathCache == nil {
 		pathCache = newOrganizerPathCache(drv)
 	}
-	renamedPaths := make(map[string]string)
+	renamedPaths := newRenamedPathTracker()
 	var strmEntries []strm.MediaEntry
 
 	for _, group := range plan.groupedActions() {
@@ -40,16 +40,27 @@ func (s *Service) executePlan(ctx context.Context, drv *dualdriver.DualDriver, p
 	return uniqueCleanStrmEntries(strmEntries), nil
 }
 
-func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDriver, group organizerActionGroup, stats *runStats, pathCache *organizerPathCache, renamedPaths map[string]string) ([]strm.MediaEntry, error) {
+func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDriver, group organizerActionGroup, stats *runStats, pathCache *organizerPathCache, renamedPaths *renamedPathTracker) ([]strm.MediaEntry, error) {
 	mediaKind, mediaTitle := hexlog.ParseMediaResource(group.Resource)
 	var strmEntries []strm.MediaEntry
 	renameFiles := make(map[string]string)
 	renameActions := make([]organizerAction, 0)
+	identityUpdated := make(map[uint]string)
+	recordIdentityOnce := func(recordID uint, file *vfs.File) {
+		if recordID == 0 || file == nil || file.ID == "" || file.IsDir() {
+			return
+		}
+		if prevID, ok := identityUpdated[recordID]; ok && prevID == file.ID {
+			return
+		}
+		s.updateOrganizerRecordIdentity(recordID, file)
+		identityUpdated[recordID] = file.ID
+	}
 	for _, action := range group.Actions {
 		if action.Kind != "rename" {
 			continue
 		}
-		currentPath := applyRenamedPath(action.Path, renamedPaths)
+		currentPath := renamedPaths.apply(action.Path)
 		file := pathCache.getFile(currentPath)
 		if file == nil || file.ID == "" {
 			found, err := pathCache.resolveFile(ctx, currentPath)
@@ -65,7 +76,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			}
 			file = found
 		}
-		s.updateOrganizerRecordIdentity(action.RecordID, file)
+		recordIdentityOnce(action.RecordID, file)
 		if file.Name == action.NewName {
 			continue
 		}
@@ -98,7 +109,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			return len(renameActions[i].Path) > len(renameActions[j].Path)
 		})
 		for _, action := range renameActions {
-			currentPath := applyRenamedPath(action.Path, renamedPaths)
+			currentPath := renamedPaths.apply(action.Path)
 			file := pathCache.getFile(currentPath)
 			if file == nil || file.ID == "" {
 				found, err := pathCache.resolveFile(ctx, currentPath)
@@ -126,9 +137,10 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				}
 			}
 			pathCache.moveCachedPath(currentPath, newPath, file)
-			renamedPaths[action.Path] = newPath
+			isDir := file.IsDir()
+			renamedPaths.record(action.Path, newPath, isDir)
 			if action.MoveRoot {
-				renamedPaths[currentPath] = newPath
+				renamedPaths.record(currentPath, newPath, isDir)
 			}
 			stats.renamed++
 			s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "renamed", "current_path": newPath, "message": ""})
@@ -201,7 +213,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 		}, 0, len(actions))
 		mergedTVRoot := false
 		if len(actions) == 1 && actions[0].MoveRoot && (strings.HasPrefix(group.Resource, "tv:") || strings.HasPrefix(group.Resource, "movie:")) {
-			currentPath := applyRenamedPath(actions[0].Path, renamedPaths)
+			currentPath := renamedPaths.apply(actions[0].Path)
 			mergeDest, children, merge, err := pathCache.prepareTVRootMerge(ctx, currentPath, actions[0].DestPath)
 			if err != nil {
 				stats.failed++
@@ -233,7 +245,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 						}
 					}
 					if primarySrc != nil {
-						s.updateOrganizerRecordIdentity(actions[0].RecordID, primarySrc)
+						recordIdentityOnce(actions[0].RecordID, primarySrc)
 					}
 					if existing != nil && existing.ID != "" {
 						sameID := primarySrc != nil && existing.ID == primarySrc.ID
@@ -295,7 +307,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			if mergedTVRoot {
 				break
 			}
-			currentPath := applyRenamedPath(action.Path, renamedPaths)
+			currentPath := renamedPaths.apply(action.Path)
 			file := pathCache.getFile(currentPath)
 			if file == nil || file.ID == "" {
 				found, err := pathCache.resolveFile(ctx, currentPath)
@@ -313,14 +325,14 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			}
 			compareFile := file
 			if file.IsDir() && action.MovieVideoPath != "" {
-				videoPath := applyRenamedPath(action.MovieVideoPath, renamedPaths)
+				videoPath := renamedPaths.apply(action.MovieVideoPath)
 				if vf := pathCache.getFile(videoPath); vf != nil && !vf.IsDir() {
 					compareFile = vf
 				} else if vf, vErr := pathCache.resolveFile(ctx, videoPath); vErr == nil && vf != nil && !vf.IsDir() {
 					compareFile = vf
 				}
 			}
-			s.updateOrganizerRecordIdentity(action.RecordID, compareFile)
+			recordIdentityOnce(action.RecordID, compareFile)
 			if action.TargetPath != "" {
 				existing, err := pathCache.existingFile(ctx, action.TargetPath)
 				if err != nil {
@@ -689,6 +701,55 @@ func joinRemotePath(root, name string) string {
 	return root + "/" + name
 }
 
+type renamedPathTracker struct {
+	exact map[string]string
+	dirs  map[string]string
+}
+
+func newRenamedPathTracker() *renamedPathTracker {
+	return &renamedPathTracker{
+		exact: make(map[string]string),
+		dirs:  make(map[string]string),
+	}
+}
+
+func (t *renamedPathTracker) record(oldPath, newPath string, isDir bool) {
+	if t == nil {
+		return
+	}
+	t.exact[oldPath] = newPath
+	if isDir {
+		trimmed := strings.TrimRight(oldPath, "/")
+		if trimmed != "" {
+			t.dirs[trimmed] = newPath
+		}
+	}
+}
+
+func (t *renamedPathTracker) apply(path string) string {
+	if t == nil {
+		return path
+	}
+	if next, ok := t.exact[path]; ok {
+		return next
+	}
+	if len(t.dirs) == 0 {
+		return path
+	}
+	cur := path
+	for {
+		idx := strings.LastIndexByte(cur, '/')
+		if idx <= 0 {
+			break
+		}
+		cur = cur[:idx]
+		if next, ok := t.dirs[cur]; ok {
+			return strings.TrimRight(next, "/") + path[len(cur):]
+		}
+	}
+	return path
+}
+
 func applyRenamedPath(path string, renamed map[string]string) string {
 	if next, ok := renamed[path]; ok {
 		return next
@@ -717,37 +778,4 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	case <-timer.C:
 		return nil
 	}
-}
-
-func ensureDir(ctx context.Context, drv *dualdriver.DualDriver, path string) (*vfs.File, error) {
-	clean := strings.Trim(filepath.Clean(path), "/")
-	if clean == "" || clean == "." {
-		return &vfs.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
-	}
-	parts := strings.Split(clean, "/")
-	parentID := "0"
-	currentPath := ""
-	var current *vfs.File
-	for _, part := range parts {
-		currentPath = sourcePath(currentPath, part)
-		existing, err := drv.GetFileByPath(ctx, currentPath)
-		if err == nil {
-			if !existing.IsDir() {
-				return nil, fmt.Errorf("路径已存在但不是目录: %s", currentPath)
-			}
-			parentID = existing.ID
-			current = existing
-			continue
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		created, err := drv.MakeDir(ctx, parentID, part)
-		if err != nil {
-			return nil, err
-		}
-		parentID = created.ID
-		current = created
-	}
-	return current, nil
 }

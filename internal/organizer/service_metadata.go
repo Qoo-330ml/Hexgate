@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
+	"unicode/utf8"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
@@ -16,27 +18,69 @@ type downloadHistoryHint struct {
 	MediaType string
 }
 
-func normalizeForMatch(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	s = strings.ReplaceAll(s, ".", " ")
-	s = strings.ReplaceAll(s, "_", " ")
-	return s
+type organizerRunCacheKey struct{}
+
+type organizerRunCache struct {
+	mu            sync.Mutex
+	historyByType map[string]*downloadHistoryHintIndex
+	episodePlans  map[uint]*episodePlanIndex
 }
 
-func (s *Service) lookupDownloadHistoryHint(fileName, mediaType string) *downloadHistoryHint {
-	if s == nil || s.store == nil || s.store.DB == nil {
-		return nil
+func withOrganizerRunCache(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	wantType := normalizedMediaType(mediaType)
-	normalizedFile := normalizeForMatch(fileName)
-	baseFile := strings.TrimSpace(filepath.Base(fileName))
-	normalizedBase := normalizeForMatch(baseFile)
-	if len([]rune(normalizedFile)) < 4 && len([]rune(normalizedBase)) < 4 {
-		return nil
+	if _, ok := ctx.Value(organizerRunCacheKey{}).(*organizerRunCache); ok {
+		return ctx
 	}
+	return context.WithValue(ctx, organizerRunCacheKey{}, &organizerRunCache{
+		historyByType: make(map[string]*downloadHistoryHintIndex, 2),
+		episodePlans:  make(map[uint]*episodePlanIndex, 2),
+	})
+}
 
-	// 1. Check recent locked MediaPipelineJobs & their ShareTransferSnapshots for an exact top-level or file match.
-	if s.store.DB.Migrator().HasTable(&database.MediaPipelineJob{}) && s.store.DB.Migrator().HasTable(&database.ShareTransferSnapshot{}) {
+func organizerRunCacheFromContext(ctx context.Context) *organizerRunCache {
+	if ctx == nil {
+		return nil
+	}
+	cache, _ := ctx.Value(organizerRunCacheKey{}).(*organizerRunCache)
+	return cache
+}
+
+type rankedHistoryHint struct {
+	rank int
+	hint downloadHistoryHint
+}
+
+type normalizedHistoryTitle struct {
+	normTitle string
+	hint      downloadHistoryHint
+}
+
+type downloadHistoryHintIndex struct {
+	snapshotExactLower map[string]rankedHistoryHint
+	snapshotNormTop    map[string]rankedHistoryHint
+	snapshotNormFile   map[string]rankedHistoryHint
+	attemptTitles      []normalizedHistoryTitle
+	legacyTitles       []normalizedHistoryTitle
+}
+
+var matchNormalizeReplacer = strings.NewReplacer(".", " ", "_", " ")
+
+func normalizeForMatch(s string) string {
+	return matchNormalizeReplacer.Replace(strings.ToLower(strings.TrimSpace(s)))
+}
+
+func (s *Service) loadDownloadHistoryHintIndex(wantType string) *downloadHistoryHintIndex {
+	idx := &downloadHistoryHintIndex{}
+	if s == nil || s.store == nil || s.store.DB == nil {
+		return idx
+	}
+	db := s.store.DB
+	migrator := db.Migrator()
+
+	// 1. Preload recent locked MediaPipelineJobs & ShareTransferSnapshots once and decode JSON once.
+	if migrator.HasTable(&database.MediaPipelineJob{}) && migrator.HasTable(&database.ShareTransferSnapshot{}) {
 		type pipelineSnapshotRow struct {
 			TMDBID       int    `gorm:"column:tmdb_id"`
 			MediaType    string `gorm:"column:media_type"`
@@ -44,34 +88,74 @@ func (s *Service) lookupDownloadHistoryHint(fileName, mediaType string) *downloa
 			FilesJSON    string `gorm:"column:files_json"`
 		}
 		var rows []pipelineSnapshotRow
-		tx := s.store.DB.Table("share_transfer_snapshots AS s").
+		tx := db.Table("share_transfer_snapshots AS s").
 			Select("j.tmdb_id, j.media_type, s.top_level_json, s.files_json").
 			Joins("JOIN media_pipeline_jobs AS j ON j.id = s.pipeline_job_id").
 			Where("j.tmdb_id > 0 AND j.media_type IN ?", []string{"movie", "tv"})
 		if wantType != "" {
 			tx = tx.Where("j.media_type = ?", wantType)
 		}
-		if err := tx.Order("s.created_at DESC, s.id DESC").Limit(200).Find(&rows).Error; err == nil {
-			for _, row := range rows {
-				if snapshotRowMatchesFile(row.TopLevelJSON, row.FilesJSON, baseFile, normalizedBase, normalizedFile) {
-					return &downloadHistoryHint{TMDBID: row.TMDBID, MediaType: row.MediaType}
+		if err := tx.Order("s.created_at DESC, s.id DESC").Limit(200).Find(&rows).Error; err == nil && len(rows) > 0 {
+			idx.snapshotExactLower = make(map[string]rankedHistoryHint, len(rows)*2)
+			idx.snapshotNormTop = make(map[string]rankedHistoryHint, len(rows))
+			idx.snapshotNormFile = make(map[string]rankedHistoryHint, len(rows)*2)
+			for rank, row := range rows {
+				hint := downloadHistoryHint{TMDBID: row.TMDBID, MediaType: row.MediaType}
+				if topLevel, err := decodeStringList(row.TopLevelJSON); err == nil {
+					for _, top := range topLevel {
+						trimmed := strings.Trim(top, "/")
+						if trimmed == "" {
+							continue
+						}
+						lower := strings.ToLower(trimmed)
+						if _, exists := idx.snapshotExactLower[lower]; !exists {
+							idx.snapshotExactLower[lower] = rankedHistoryHint{rank: rank, hint: hint}
+						}
+						norm := normalizeForMatch(trimmed)
+						if norm != "" {
+							if _, exists := idx.snapshotNormTop[norm]; !exists {
+								idx.snapshotNormTop[norm] = rankedHistoryHint{rank: rank, hint: hint}
+							}
+						}
+					}
+				}
+				if strings.TrimSpace(row.FilesJSON) != "" {
+					var files []shareTransferOriginalFile
+					if err := json.Unmarshal([]byte(row.FilesJSON), &files); err == nil {
+						for _, f := range files {
+							name := strings.TrimSpace(f.Name)
+							if name == "" {
+								continue
+							}
+							lower := strings.ToLower(name)
+							if _, exists := idx.snapshotExactLower[lower]; !exists {
+								idx.snapshotExactLower[lower] = rankedHistoryHint{rank: rank, hint: hint}
+							}
+							norm := normalizeForMatch(name)
+							if norm != "" {
+								if _, exists := idx.snapshotNormFile[norm]; !exists {
+									idx.snapshotNormFile[norm] = rankedHistoryHint{rank: rank, hint: hint}
+								}
+							}
+						}
+					}
 				}
 			}
 		}
 	}
 
-	// 2. Check recent subscription delivery attempts linked to a resource candidate title and TMDB media item.
-	if s.store.DB.Migrator().HasTable(&database.SubscriptionAttempt{}) &&
-		s.store.DB.Migrator().HasTable(&database.ResourceCandidate{}) &&
-		s.store.DB.Migrator().HasTable(&database.Subscription{}) &&
-		s.store.DB.Migrator().HasTable(&database.MediaItem{}) {
+	// 2. Preload recent subscription delivery attempts linked to resource candidate title and TMDB media item.
+	if migrator.HasTable(&database.SubscriptionAttempt{}) &&
+		migrator.HasTable(&database.ResourceCandidate{}) &&
+		migrator.HasTable(&database.Subscription{}) &&
+		migrator.HasTable(&database.MediaItem{}) {
 		type attemptHistoryRow struct {
 			TMDBID         int    `gorm:"column:tmdb_id"`
 			MediaType      string `gorm:"column:media_type"`
 			CandidateTitle string `gorm:"column:candidate_title"`
 		}
 		var rows []attemptHistoryRow
-		tx := s.store.DB.Table("subscription_attempts AS a").
+		tx := db.Table("subscription_attempts AS a").
 			Select("m.tmdb_id AS tmdb_id, m.kind AS media_type, c.title AS candidate_title").
 			Joins("JOIN subscriptions AS sub ON sub.id = a.subscription_id").
 			Joins("JOIN media_items AS m ON m.id = sub.media_item_id").
@@ -80,51 +164,160 @@ func (s *Service) lookupDownloadHistoryHint(fileName, mediaType string) *downloa
 		if wantType != "" {
 			tx = tx.Where("m.kind = ?", wantType)
 		}
-		if err := tx.Order("a.created_at DESC, a.id DESC").Limit(200).Find(&rows).Error; err == nil {
+		if err := tx.Order("a.created_at DESC, a.id DESC").Limit(200).Find(&rows).Error; err == nil && len(rows) > 0 {
+			idx.attemptTitles = make([]normalizedHistoryTitle, 0, len(rows))
 			for _, row := range rows {
-				if titleMatchesFileName(row.CandidateTitle, normalizedFile) {
-					return &downloadHistoryHint{TMDBID: row.TMDBID, MediaType: row.MediaType}
+				norm := normalizeForMatch(row.CandidateTitle)
+				if utf8.RuneCountInString(norm) < 4 {
+					continue
 				}
+				idx.attemptTitles = append(idx.attemptTitles, normalizedHistoryTitle{
+					normTitle: norm,
+					hint:      downloadHistoryHint{TMDBID: row.TMDBID, MediaType: row.MediaType},
+				})
 			}
 		}
 	}
 
-	// 3. Legacy download_history table fallback when present.
-	if s.store.DB.Migrator().HasTable("download_history") {
+	// 3. Preload legacy download_history table when present.
+	if migrator.HasTable("download_history") {
 		type downloadHistoryRow struct {
 			TMDBID       int    `gorm:"column:tmdb_id"`
 			MediaType    string `gorm:"column:media_type"`
 			TorrentTitle string `gorm:"column:torrent_title"`
 		}
 		var rows []downloadHistoryRow
-		tx := s.store.DB.Table("download_history").
+		tx := db.Table("download_history").
 			Where("tmdb_id > 0 AND torrent_title != ''")
 		if wantType != "" {
 			tx = tx.Where("media_type = ?", wantType)
 		}
-		if err := tx.
-			Order("created_at DESC").
-			Limit(200).
-			Find(&rows).Error; err == nil {
+		if err := tx.Order("created_at DESC").Limit(200).Find(&rows).Error; err == nil && len(rows) > 0 {
+			idx.legacyTitles = make([]normalizedHistoryTitle, 0, len(rows))
 			for _, row := range rows {
-				if titleMatchesFileName(row.TorrentTitle, normalizedFile) {
-					return &downloadHistoryHint{TMDBID: row.TMDBID, MediaType: row.MediaType}
+				norm := normalizeForMatch(row.TorrentTitle)
+				if utf8.RuneCountInString(norm) < 4 {
+					continue
 				}
+				idx.legacyTitles = append(idx.legacyTitles, normalizedHistoryTitle{
+					normTitle: norm,
+					hint:      downloadHistoryHint{TMDBID: row.TMDBID, MediaType: row.MediaType},
+				})
+			}
+		}
+	}
+	return idx
+}
+
+func (idx *downloadHistoryHintIndex) lookup(fileName string) *downloadHistoryHint {
+	if idx == nil {
+		return nil
+	}
+	normalizedFile := normalizeForMatch(fileName)
+	baseFile := strings.TrimSpace(filepath.Base(fileName))
+	normalizedBase := normalizeForMatch(baseFile)
+	fileRunes := utf8.RuneCountInString(normalizedFile)
+	baseRunes := utf8.RuneCountInString(normalizedBase)
+	if fileRunes < 4 && baseRunes < 4 {
+		return nil
+	}
+
+	// 1. O(1) snapshot lookup preserving most-recent row precedence.
+	bestRank := -1
+	var bestHint downloadHistoryHint
+	consider := func(entry rankedHistoryHint, ok bool) {
+		if !ok {
+			return
+		}
+		if bestRank < 0 || entry.rank < bestRank {
+			bestRank = entry.rank
+			bestHint = entry.hint
+		}
+	}
+	if len(idx.snapshotExactLower) > 0 {
+		if entry, ok := idx.snapshotExactLower[strings.ToLower(baseFile)]; ok {
+			consider(entry, true)
+		}
+		if entry, ok := idx.snapshotNormTop[normalizedBase]; ok {
+			consider(entry, true)
+		}
+		if entry, ok := idx.snapshotNormTop[normalizedFile]; ok {
+			consider(entry, true)
+		}
+		if entry, ok := idx.snapshotNormFile[normalizedBase]; ok {
+			consider(entry, true)
+		}
+		if bestRank >= 0 {
+			h := bestHint
+			return &h
+		}
+	}
+
+	// 2. Pre-normalized subscription attempt titles.
+	if fileRunes >= 4 {
+		for _, entry := range idx.attemptTitles {
+			if strings.Contains(normalizedFile, entry.normTitle) || (fileRunes >= 8 && strings.Contains(entry.normTitle, normalizedFile)) {
+				h := entry.hint
+				return &h
+			}
+		}
+		// 3. Pre-normalized legacy download_history titles.
+		for _, entry := range idx.legacyTitles {
+			if strings.Contains(normalizedFile, entry.normTitle) || (fileRunes >= 8 && strings.Contains(entry.normTitle, normalizedFile)) {
+				h := entry.hint
+				return &h
 			}
 		}
 	}
 	return nil
 }
 
+func (s *Service) lookupDownloadHistoryHint(fileName, mediaType string) *downloadHistoryHint {
+	return s.lookupDownloadHistoryHintCtx(context.Background(), fileName, mediaType)
+}
+
+func (s *Service) lookupDownloadHistoryHintCtx(ctx context.Context, fileName, mediaType string) *downloadHistoryHint {
+	if s == nil || s.store == nil || s.store.DB == nil {
+		return nil
+	}
+	wantType := normalizedMediaType(mediaType)
+	normalizedFile := normalizeForMatch(fileName)
+	baseFile := strings.TrimSpace(filepath.Base(fileName))
+	normalizedBase := normalizeForMatch(baseFile)
+	if utf8.RuneCountInString(normalizedFile) < 4 && utf8.RuneCountInString(normalizedBase) < 4 {
+		return nil
+	}
+
+	if runCache := organizerRunCacheFromContext(ctx); runCache != nil {
+		runCache.mu.Lock()
+		idx, ok := runCache.historyByType[wantType]
+		runCache.mu.Unlock()
+		if !ok {
+			loaded := s.loadDownloadHistoryHintIndex(wantType)
+			runCache.mu.Lock()
+			if existing, exists := runCache.historyByType[wantType]; exists {
+				idx = existing
+			} else {
+				runCache.historyByType[wantType] = loaded
+				idx = loaded
+			}
+			runCache.mu.Unlock()
+		}
+		return idx.lookup(fileName)
+	}
+	return s.loadDownloadHistoryHintIndex(wantType).lookup(fileName)
+}
+
 func titleMatchesFileName(rawTitle, normalizedFile string) bool {
-	if len([]rune(normalizedFile)) < 4 {
+	fileRunes := utf8.RuneCountInString(normalizedFile)
+	if fileRunes < 4 {
 		return false
 	}
 	normalizedTitle := normalizeForMatch(rawTitle)
-	if len([]rune(normalizedTitle)) < 4 {
+	if utf8.RuneCountInString(normalizedTitle) < 4 {
 		return false
 	}
-	return strings.Contains(normalizedFile, normalizedTitle) || (len([]rune(normalizedFile)) >= 8 && strings.Contains(normalizedTitle, normalizedFile))
+	return strings.Contains(normalizedFile, normalizedTitle) || (fileRunes >= 8 && strings.Contains(normalizedTitle, normalizedFile))
 }
 
 func snapshotRowMatchesFile(topLevelJSON, filesJSON, baseFile, normalizedBase, normalizedFile string) bool {
@@ -202,7 +395,7 @@ func (s *Service) resolveMediaMatch(ctx context.Context, tmdb *TMDBClient, media
 		}
 	}
 	if hint == nil && s.store != nil && s.store.DB != nil {
-		if dbHint := s.lookupDownloadHistoryHint(fileName, mediaType); dbHint != nil {
+		if dbHint := s.lookupDownloadHistoryHintCtx(ctx, fileName, mediaType); dbHint != nil {
 			match, err := tmdb.GetByID(ctx, dbHint.MediaType, dbHint.TMDBID)
 			if err == nil {
 				match.Confidence = ConfidenceHistory

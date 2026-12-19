@@ -408,7 +408,7 @@ func (s *Service) planMovieDirectoryResource(ctx context.Context, tmdb *TMDBClie
 		return err
 	}
 	overwrite := hint != nil && hint.OverwriteExisting
-	epPlans := s.loadEpisodePlanIndex(hint.pipelineJobID())
+	epPlans := s.loadEpisodePlanIndexCtx(ctx, hint.pipelineJobID())
 	var epPlanID uint
 	if epPlan := epPlans.match(video.Path, video.Name); epPlan != nil {
 		if !epPlan.Selected {
@@ -458,7 +458,7 @@ func (s *Service) planTVDirectoryResource(ctx context.Context, tmdb *TMDBClient,
 	resource := "tv:" + baseName
 	mediaContext := hint.effectiveContext()
 	overwrite := hint != nil && hint.OverwriteExisting
-	epPlans := s.loadEpisodePlanIndex(hint.pipelineJobID())
+	epPlans := s.loadEpisodePlanIndexCtx(ctx, hint.pipelineJobID())
 	episodes := make([]ParsedName, 0, len(videos))
 	matchedPlans := make([]*database.DownloadEpisodePlan, len(videos))
 	for i, video := range videos {
@@ -585,7 +585,7 @@ func (s *Service) planMovieFile(ctx context.Context, tmdb *TMDBClient, taskIndex
 		return err
 	}
 	overwrite := hint != nil && hint.OverwriteExisting
-	epPlans := s.loadEpisodePlanIndex(hint.pipelineJobID())
+	epPlans := s.loadEpisodePlanIndexCtx(ctx, hint.pipelineJobID())
 	var epPlanID uint
 	if epPlan := epPlans.match(file.Path, file.Name); epPlan != nil {
 		if !epPlan.Selected {
@@ -617,7 +617,7 @@ func (s *Service) planTVFile(ctx context.Context, tmdb *TMDBClient, taskIndex in
 	mediaContext := hint.effectiveContext()
 	overwrite := hint != nil && hint.OverwriteExisting
 	parsed := applySeasonFallback(file, ParseMediaName(file.Name), mediaContext)
-	epPlans := s.loadEpisodePlanIndex(hint.pipelineJobID())
+	epPlans := s.loadEpisodePlanIndexCtx(ctx, hint.pipelineJobID())
 	epPlan := epPlans.match(file.Path, file.Name)
 	if epPlan != nil {
 		if !epPlan.Selected {
@@ -691,6 +691,31 @@ func (s *Service) planTVFile(ctx context.Context, tmdb *TMDBClient, taskIndex in
 type episodePlanIndex struct {
 	byPath map[string]*database.DownloadEpisodePlan
 	byBase map[string]*database.DownloadEpisodePlan
+}
+
+func (s *Service) loadEpisodePlanIndexCtx(ctx context.Context, pipelineJobID uint) *episodePlanIndex {
+	if s == nil || s.store == nil || s.store.DB == nil || s.store.EpisodePlans == nil || pipelineJobID == 0 {
+		return nil
+	}
+	if runCache := organizerRunCacheFromContext(ctx); runCache != nil {
+		runCache.mu.Lock()
+		idx, ok := runCache.episodePlans[pipelineJobID]
+		runCache.mu.Unlock()
+		if ok {
+			return idx
+		}
+		loaded := s.loadEpisodePlanIndex(pipelineJobID)
+		runCache.mu.Lock()
+		if existing, exists := runCache.episodePlans[pipelineJobID]; exists {
+			idx = existing
+		} else {
+			runCache.episodePlans[pipelineJobID] = loaded
+			idx = loaded
+		}
+		runCache.mu.Unlock()
+		return idx
+	}
+	return s.loadEpisodePlanIndex(pipelineJobID)
 }
 
 func (s *Service) loadEpisodePlanIndex(pipelineJobID uint) *episodePlanIndex {

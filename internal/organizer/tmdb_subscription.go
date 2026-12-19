@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // TMDBDiscoverItem is a lightweight search result card for subscription discovery.
@@ -281,16 +282,15 @@ func (c *TMDBClient) FetchSubscriptionDetails(ctx context.Context, kind string, 
 	det.Studios = cleanStringValues(studios)
 
 	// Collect raw aliases from CN/HK/TW/SG/US/GB alternative titles and zh/en translations.
-	allowedRegions := map[string]bool{"CN": true, "HK": true, "TW": true, "SG": true, "US": true, "GB": true, "JP": true, "KR": true}
 	var aliases []string
 	aliases = append(aliases, det.Title, det.OriginalTitle)
 	for _, at := range raw.AlternativeTitles.Titles {
-		if allowedRegions[strings.ToUpper(at.ISO)] {
+		if tmdbSubscriptionAllowedRegions[strings.ToUpper(at.ISO)] {
 			aliases = append(aliases, at.Title)
 		}
 	}
 	for _, at := range raw.AlternativeTitles.Results {
-		if allowedRegions[strings.ToUpper(at.ISO)] {
+		if tmdbSubscriptionAllowedRegions[strings.ToUpper(at.ISO)] {
 			aliases = append(aliases, at.Title)
 		}
 	}
@@ -307,47 +307,76 @@ func (c *TMDBClient) FetchSubscriptionDetails(ctx context.Context, kind string, 
 			if s.SeasonNumber <= 0 {
 				continue
 			}
-			season := TMDBSubscriptionSeason{
+			det.Seasons = append(det.Seasons, TMDBSubscriptionSeason{
 				SeasonNumber: s.SeasonNumber,
 				Name:         strings.TrimSpace(s.Name),
 				AirDate:      s.AirDate,
 				EpisodeCount: s.EpisodeCount,
-			}
-			if eps, err := c.fetchSeasonEpisodes(ctx, tmdbID, s.SeasonNumber); err == nil && len(eps) > 0 {
-				season.Episodes = eps
-				if len(eps) > season.EpisodeCount {
-					season.EpisodeCount = len(eps)
+			})
+		}
+		if len(det.Seasons) == 1 {
+			if eps, err := c.fetchSeasonEpisodes(ctx, tmdbID, det.Seasons[0].SeasonNumber); err == nil && len(eps) > 0 {
+				det.Seasons[0].Episodes = eps
+				if len(eps) > det.Seasons[0].EpisodeCount {
+					det.Seasons[0].EpisodeCount = len(eps)
 				}
 			}
-			det.Seasons = append(det.Seasons, season)
+		} else if len(det.Seasons) > 1 {
+			const maxSeasonConcurrency = 5
+			workers := maxSeasonConcurrency
+			if len(det.Seasons) < workers {
+				workers = len(det.Seasons)
+			}
+			sem := make(chan struct{}, workers)
+			var wg sync.WaitGroup
+			for i := range det.Seasons {
+				if ctx.Err() != nil {
+					break
+				}
+				idx := i
+				seasonNum := det.Seasons[idx].SeasonNumber
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					select {
+					case sem <- struct{}{}:
+						defer func() { <-sem }()
+					case <-ctx.Done():
+						return
+					}
+					if eps, err := c.fetchSeasonEpisodes(ctx, tmdbID, seasonNum); err == nil && len(eps) > 0 {
+						det.Seasons[idx].Episodes = eps
+						if len(eps) > det.Seasons[idx].EpisodeCount {
+							det.Seasons[idx].EpisodeCount = len(eps)
+						}
+					}
+				}()
+			}
+			wg.Wait()
 		}
 	}
 
 	return det, nil
 }
 
+var tmdbSubscriptionAllowedRegions = map[string]bool{
+	"CN": true, "HK": true, "TW": true, "SG": true,
+	"US": true, "GB": true, "JP": true, "KR": true,
+}
+
 func (c *TMDBClient) fetchSeasonEpisodes(ctx context.Context, tmdbID, seasonNumber int) ([]TMDBSubscriptionEpisode, error) {
-	q := url.Values{}
-	q.Set("api_key", c.apiKey)
-	q.Set("language", c.language)
-	var raw struct {
-		Episodes []struct {
-			EpisodeNumber int    `json:"episode_number"`
-			Name          string `json:"name"`
-			AirDate       string `json:"air_date"`
-		} `json:"episodes"`
-	}
-	if err := c.doRequest(ctx, fmt.Sprintf("/3/tv/%d/season/%d?%s", tmdbID, seasonNumber, q.Encode()), &raw); err != nil {
+	summaries, err := c.GetSeasonEpisodes(ctx, tmdbID, seasonNumber)
+	if err != nil {
 		return nil, err
 	}
-	eps := make([]TMDBSubscriptionEpisode, 0, len(raw.Episodes))
-	for _, e := range raw.Episodes {
-		if e.EpisodeNumber <= 0 {
+	eps := make([]TMDBSubscriptionEpisode, 0, len(summaries))
+	for _, e := range summaries {
+		if e.Number <= 0 {
 			continue
 		}
 		eps = append(eps, TMDBSubscriptionEpisode{
-			Number:  e.EpisodeNumber,
-			Name:    strings.TrimSpace(e.Name),
+			Number:  e.Number,
+			Name:    e.Name,
 			AirDate: e.AirDate,
 		})
 	}
