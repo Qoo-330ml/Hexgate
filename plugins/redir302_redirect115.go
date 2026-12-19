@@ -364,12 +364,16 @@ func (r *Redir302) redirectStreamUncached(ctx context.Context, preferred *driver
 	if unchanged {
 		cacheTTL = redirectRefreshUnchangedTTL
 	}
+	resolvedFileName := firstNonEmptyString(res.FileName, extractFileNameFromDirectURL(res.URL))
+	if resolvedFileName == "" && req.Ref != "" && !strings.HasPrefix(req.Ref, embyPickCodeCachePrefix) {
+		resolvedFileName = extractFileNameFromPath(req.Ref)
+	}
 	r.downloadCache.Store(cacheKey, &downloadURLCacheEntry{
 		url:         res.URL,
 		createdAt:   now,
 		expiresAt:   now.Add(cacheTTL),
 		header:      res.Header,
-		fileName:    res.FileName,
+		fileName:    resolvedFileName,
 		driverName:  accountName,
 		driverType:  driverType,
 		accountName: accountName,
@@ -389,7 +393,7 @@ func (r *Redir302) redirectStreamUncached(ctx context.Context, preferred *driver
 		url:         res.URL,
 		header:      res.Header,
 		trace:       trace,
-		fileName:    res.FileName,
+		fileName:    resolvedFileName,
 		driverType:  driverType,
 		accountName: accountName,
 	}
@@ -428,12 +432,16 @@ func (r *Redir302) redirectWithTestHooks(ctx context.Context, preferred *driverE
 		}
 		driverType := firstNonEmptyString(res.DriverType, entryDriverType(e), "cookie")
 		accountName := firstNonEmptyString(res.Account, e.name)
+		resolvedFileName := firstNonEmptyString(res.FileName, extractFileNameFromDirectURL(res.URL))
+		if resolvedFileName == "" && req.Ref != "" && !strings.HasPrefix(req.Ref, embyPickCodeCachePrefix) {
+			resolvedFileName = extractFileNameFromPath(req.Ref)
+		}
 		r.downloadCache.Store(cacheKey, &downloadURLCacheEntry{
 			url:         res.URL,
 			createdAt:   now,
 			expiresAt:   now.Add(cacheTTL),
 			header:      res.Header,
-			fileName:    res.FileName,
+			fileName:    resolvedFileName,
 			driverName:  e.name,
 			driverType:  driverType,
 			accountName: accountName,
@@ -452,7 +460,7 @@ func (r *Redir302) redirectWithTestHooks(ctx context.Context, preferred *driverE
 			url:         res.URL,
 			header:      res.Header,
 			trace:       trace,
-			fileName:    res.FileName,
+			fileName:    resolvedFileName,
 			driverType:  driverType,
 			accountName: accountName,
 		}

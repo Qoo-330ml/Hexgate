@@ -78,6 +78,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 		foundStandardSource := false
 		if source115 := extractPlaybackInfo115SourceForMediaSource(body, stdHost, requestedMSID); source115 != "" {
 			foundStandardSource = true
+			r.recordPlaybackInfoSourceTitles(body, stdHost)
 			if requestedMSID == "" {
 				r.embyPathCache.Store("emby:"+itemID, source115)
 				r.rememberEmbySource(itemID, source115)
@@ -773,8 +774,15 @@ func (r *Redir302) fetchEmbyItem115Source(ctx context.Context, itemID, mediaSour
 	}
 
 	var item struct {
-		MediaSources []struct {
+		Name              string `json:"Name"`
+		Type              string `json:"Type"`
+		SeriesName        string `json:"SeriesName"`
+		ParentIndexNumber int    `json:"ParentIndexNumber"`
+		IndexNumber       int    `json:"IndexNumber"`
+		ProductionYear    int    `json:"ProductionYear"`
+		MediaSources      []struct {
 			ID   string `json:"Id"`
+			Name string `json:"Name"`
 			Path string `json:"Path"`
 		} `json:"MediaSources"`
 	}
@@ -787,6 +795,19 @@ func (r *Redir302) fetchEmbyItem115Source(ctx context.Context, itemID, mediaSour
 		debugLogf("[hexgate·302] %s Emby 媒体 %s 无可用 MediaSources\n", time.Now().Format("15:04:05"), itemID)
 		return ""
 	}
+
+	itemDisplayName := formatEmbyItemDisplayName(item.Name, item.SeriesName, item.ParentIndexNumber, item.IndexNumber, item.ProductionYear)
+	stdHost := r.getStandardSTRMHost()
+	for _, candidate := range item.MediaSources {
+		if src := extract115SourceFromString(candidate.Path, stdHost); src != "" {
+			if itemDisplayName != "" {
+				r.storeSourceTitle(src, itemDisplayName, true)
+			} else if msName := cleanEmbyMediaSourceName(candidate.Name); msName != "" {
+				r.storeSourceTitle(src, msName, false)
+			}
+		}
+	}
+
 	if requireRequestedSource && strings.TrimSpace(mediaSourceID) == "" && len(item.MediaSources) > 1 {
 		debugLogf("[hexgate·302] %s Emby 媒体 %s 存在多个 MediaSources 且请求未指定 MediaSourceId\n", time.Now().Format("15:04:05"), itemID)
 		return ""
@@ -810,12 +831,86 @@ func (r *Redir302) fetchEmbyItem115Source(ctx context.Context, itemID, mediaSour
 	}
 
 	msURL := mediaSource.Path
-	source115 := extract115SourceFromString(msURL, r.getStandardSTRMHost())
+	source115 := extract115SourceFromString(msURL, stdHost)
 	if source115 == "" {
 		debugLogf("[hexgate·302] %s Emby 媒体 %s 的 MediaSource 不含 path 或 pickcode 参数：%s\n", time.Now().Format("15:04:05"), itemID, msURL)
 		return ""
 	}
 	return source115
+}
+
+func formatEmbyItemDisplayName(name, seriesName string, season, episode, year int) string {
+	name = strings.TrimSpace(name)
+	seriesName = strings.TrimSpace(seriesName)
+	if seriesName != "" {
+		code := ""
+		switch {
+		case season > 0 && episode > 0:
+			code = fmt.Sprintf("S%02dE%02d", season, episode)
+		case episode > 0:
+			code = fmt.Sprintf("E%02d", episode)
+		case season > 0:
+			code = fmt.Sprintf("S%02d", season)
+		}
+		if code != "" {
+			if name != "" && !strings.EqualFold(name, seriesName) && !strings.Contains(strings.ToLower(name), strings.ToLower(code)) {
+				return fmt.Sprintf("%s %s · %s", seriesName, code, name)
+			}
+			return fmt.Sprintf("%s %s", seriesName, code)
+		}
+		if name != "" && !strings.EqualFold(name, seriesName) {
+			return fmt.Sprintf("%s · %s", seriesName, name)
+		}
+		return seriesName
+	}
+	if name == "" {
+		return ""
+	}
+	if year > 0 && !strings.Contains(name, strconv.Itoa(year)) {
+		return fmt.Sprintf("%s (%d)", name, year)
+	}
+	return name
+}
+
+func cleanEmbyMediaSourceName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	lower := strings.ToLower(name)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "pickcode:") {
+		return ""
+	}
+	return name
+}
+
+func (r *Redir302) recordPlaybackInfoSourceTitles(body []byte, standardHost string) {
+	if r == nil || len(body) == 0 {
+		return
+	}
+	var payload struct {
+		MediaSources []struct {
+			Name            string `json:"Name"`
+			Path            string `json:"Path"`
+			DirectStreamURL string `json:"DirectStreamUrl"`
+			TranscodingURL  string `json:"TranscodingUrl"`
+		} `json:"MediaSources"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return
+	}
+	for _, ms := range payload.MediaSources {
+		msName := cleanEmbyMediaSourceName(ms.Name)
+		if msName == "" {
+			continue
+		}
+		for _, candidate := range []string{ms.Path, ms.DirectStreamURL, ms.TranscodingURL} {
+			if src := extract115SourceFromString(candidate, standardHost); src != "" {
+				r.storeSourceTitle(src, msName, false)
+				break
+			}
+		}
+	}
 }
 
 func (r *Redir302) getMediaSourceId(path string) string {

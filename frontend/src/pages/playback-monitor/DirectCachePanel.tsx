@@ -11,6 +11,7 @@ import { getErrorMessage } from "@/lib/config"
 
 interface DirectCacheItem {
   key: string
+  display_name?: string
   file_name: string
   source: string
   pick_code?: string
@@ -103,6 +104,7 @@ export default function DirectCachePanel() {
     const q = query.trim().toLowerCase()
     if (!q) return list
     return list.filter(item =>
+      (item.display_name || "").toLowerCase().includes(q) ||
       (item.file_name || "").toLowerCase().includes(q) ||
       (item.pick_code || "").toLowerCase().includes(q) ||
       (item.source || "").toLowerCase().includes(q) ||
@@ -250,6 +252,11 @@ export default function DirectCachePanel() {
           <div className="divide-y divide-border/70">
             {liveItems.map(item => {
               const expiringSoon = item.liveRemainingSec <= 60
+              const primaryTitle = item.display_name || item.file_name || item.source || item.key
+              const secondaryFileName =
+                item.display_name && item.file_name && item.display_name !== item.file_name
+                  ? item.file_name
+                  : ""
               return (
                 <div
                   key={item.key}
@@ -258,7 +265,7 @@ export default function DirectCachePanel() {
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="max-w-full break-all line-clamp-2 sm:truncate text-[13.5px] font-medium text-foreground">
-                        {item.file_name || item.source || item.key}
+                        {primaryTitle}
                       </span>
                       <Badge variant={expiringSoon ? "warning" : "success"} className="tabular-nums text-[11px]">
                         TTL {formatTTL(item.liveRemainingSec)}
@@ -274,6 +281,11 @@ export default function DirectCachePanel() {
                         </Badge>
                       )}
                     </div>
+                    {secondaryFileName && (
+                      <div className="max-w-full truncate text-[12px] text-muted-foreground" title={secondaryFileName}>
+                        {secondaryFileName}
+                      </div>
+                    )}
                     <div className="flex flex-wrap items-center gap-x-3.5 gap-y-0.5 font-mono text-[11px] text-muted-foreground">
                       {item.pick_code ? (
                         <span className="max-w-full truncate">pickcode: {item.pick_code}</span>

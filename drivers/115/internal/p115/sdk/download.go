@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
+	"path"
 	"strings"
 	"time"
 
@@ -129,6 +131,9 @@ func (c *Pan115Client) DownloadWithUAContext(ctx context.Context, pickCode, ua s
 		if info.FileSize < 0 {
 			return nil, ErrDownloadEmpty
 		}
+		if strings.TrimSpace(info.FileName) == "" {
+			info.FileName = extractFileNameFromDownloadURL(info.Url.Url)
+		}
 		info.Header = buildDownloadHeaders(resp.Request.Header, resp.Cookies())
 		return info, nil
 	}
@@ -169,13 +174,24 @@ func (c *Pan115Client) DownloadWithUAByAndroidAPIContext(ctx context.Context, pi
 	}
 
 	infoResp := struct {
-		URL string `json:"url"`
+		URL      string `json:"url"`
+		FileName string `json:"file_name"`
+		FN       string `json:"fn"`
 	}{}
 	if err := json.Unmarshal(bytes, &infoResp); err != nil {
 		return nil, err
 	}
 
+	fileName := strings.TrimSpace(infoResp.FileName)
+	if fileName == "" {
+		fileName = strings.TrimSpace(infoResp.FN)
+	}
+	if fileName == "" {
+		fileName = extractFileNameFromDownloadURL(infoResp.URL)
+	}
+
 	info := DownloadInfo{
+		FileName: fileName,
 		Url: FileDownloadUrl{
 			Url: infoResp.URL,
 		},
@@ -184,6 +200,26 @@ func (c *Pan115Client) DownloadWithUAByAndroidAPIContext(ctx context.Context, pi
 	}
 
 	return &info, nil
+}
+
+func extractFileNameFromDownloadURL(rawURL string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return ""
+	}
+	u, err := neturl.Parse(rawURL)
+	if err != nil || u.Path == "" || strings.HasSuffix(u.Path, "/") {
+		return ""
+	}
+	base := strings.TrimSpace(path.Base(u.Path))
+	if base == "" || base == "." || base == ".." || base == "/" {
+		return ""
+	}
+	ext := strings.TrimSpace(path.Ext(base))
+	if len(ext) < 2 || len(ext) > 10 || base == ext {
+		return ""
+	}
+	return base
 }
 
 // Download get download info with pickcode

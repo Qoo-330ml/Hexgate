@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	neturl "net/url"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +31,12 @@ type downloadRefreshEntry struct {
 
 type timedStringEntry struct {
 	value     string
+	expiresAt time.Time
+}
+
+type sourceTitleEntry struct {
+	title     string
+	rich      bool
 	expiresAt time.Time
 }
 
@@ -70,6 +77,7 @@ func (r *Redir302) cleanMemoryCaches(now time.Time) {
 	r.cleanDownloadRefreshCache(now)
 	r.cleanTimedStringCache(&r.embyItemUserCache, now)
 	r.cleanTimedStringCache(&r.sourceUserCache, now)
+	r.cleanSourceTitleCache(now)
 }
 
 func (r *Redir302) cleanDownloadCache(now time.Time) {
@@ -430,6 +438,131 @@ func loadTimedString(cache *sync.Map, key string) (string, bool) {
 	return entry.value, true
 }
 
+func canonicalSourceTitleKey(source string) string {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return ""
+	}
+	if storageName, storagePath, ok := embyStorageFromCacheValue(source); ok {
+		return "storage:" + strings.TrimSpace(storageName) + ":" + normalizeStorageStreamPath(storagePath)
+	}
+	if pickCode, ok := strings.CutPrefix(source, "__pickcode:"); ok {
+		pickCode = strings.TrimSpace(pickCode)
+		if pickCode != "" {
+			return embyPickCodeCachePrefix + pickCode
+		}
+	}
+	return source
+}
+
+func (r *Redir302) storeSourceTitle(source, title string, rich bool) {
+	if r == nil {
+		return
+	}
+	key := canonicalSourceTitleKey(source)
+	title = strings.TrimSpace(title)
+	if key == "" || title == "" {
+		return
+	}
+	now := time.Now()
+	if !rich {
+		if raw, ok := r.sourceTitleCache.Load(key); ok {
+			if existing, ok := raw.(*sourceTitleEntry); ok && existing != nil && existing.rich && now.Before(existing.expiresAt) {
+				return
+			}
+		}
+	}
+	r.sourceTitleCache.Store(key, &sourceTitleEntry{
+		title:     title,
+		rich:      rich,
+		expiresAt: now.Add(sourceTitleCacheTTL),
+	})
+}
+
+func (r *Redir302) loadSourceTitle(source string) string {
+	if r == nil {
+		return ""
+	}
+	key := canonicalSourceTitleKey(source)
+	if key == "" {
+		return ""
+	}
+	raw, ok := r.sourceTitleCache.Load(key)
+	if !ok {
+		return ""
+	}
+	entry, ok := raw.(*sourceTitleEntry)
+	if !ok || entry == nil || time.Now().After(entry.expiresAt) {
+		r.sourceTitleCache.Delete(key)
+		return ""
+	}
+	return entry.title
+}
+
+func (r *Redir302) cleanSourceTitleCache(now time.Time) {
+	count := 0
+	r.sourceTitleCache.Range(func(k, v any) bool {
+		entry, ok := v.(*sourceTitleEntry)
+		if !ok || entry == nil || now.After(entry.expiresAt) {
+			r.sourceTitleCache.Delete(k)
+			return true
+		}
+		count++
+		if count > maxShortCacheEntries {
+			r.sourceTitleCache.Delete(k)
+		}
+		return true
+	})
+}
+
+func extractFileNameFromDirectURL(rawURL string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return ""
+	}
+	u, err := neturl.Parse(rawURL)
+	if err != nil || u.Path == "" || strings.HasSuffix(u.Path, "/") {
+		return ""
+	}
+	base := strings.TrimSpace(path.Base(u.Path))
+	if base == "" || base == "." || base == ".." || base == "/" {
+		return ""
+	}
+	ext := strings.TrimSpace(path.Ext(base))
+	if len(ext) < 2 || len(ext) > 10 || base == ext {
+		return ""
+	}
+	return base
+}
+
+func extractFileNameFromPath(rawPath string) string {
+	p := strings.TrimSpace(rawPath)
+	if p == "" || strings.HasPrefix(p, "pickcode:") || strings.HasPrefix(p, "__pickcode:") || strings.HasPrefix(p, "id:") {
+		return ""
+	}
+	if strings.HasPrefix(p, "storage:") {
+		if _, storagePath, ok := embyStorageFromCacheValue(p); ok {
+			p = storagePath
+		} else {
+			rest := strings.TrimPrefix(p, "storage:")
+			if idx := strings.Index(rest, ":/"); idx >= 0 {
+				p = rest[idx+1:]
+			} else if idx := strings.Index(rest, ":"); idx >= 0 {
+				p = rest[idx+1:]
+			}
+		}
+	}
+	if strings.HasPrefix(p, "id:") || strings.HasSuffix(p, "/") {
+		return ""
+	}
+	p = strings.ReplaceAll(p, "\\", "/")
+	base := strings.TrimSpace(path.Base(p))
+	if base == "" || base == "." || base == ".." || base == "/" {
+		return ""
+	}
+	return base
+}
+
 type downloadURLCacheEntry struct {
 	url         string
 	createdAt   time.Time
@@ -445,6 +578,7 @@ type downloadURLCacheEntry struct {
 // DirectCacheItem 描述一条活跃 302 直链缓存的可视化摘要（脱敏，不暴露完整签名直链）。
 type DirectCacheItem struct {
 	Key             string    `json:"key"`
+	DisplayName     string    `json:"display_name,omitempty"`
 	FileName        string    `json:"file_name"`
 	Source          string    `json:"source"`
 	PickCode        string    `json:"pick_code,omitempty"`
@@ -502,9 +636,15 @@ func (r *Redir302) listDirectCacheEntries(now time.Time) []DirectCacheItem {
 		if ttlRem < 0 {
 			ttlRem = 0
 		}
+		fileName := firstNonEmptyString(entry.fileName, extractFileNameFromDirectURL(entry.url))
+		if fileName == "" && pickCode == "" {
+			fileName = extractFileNameFromPath(source)
+		}
+		displayName := r.loadSourceTitle(source)
 		items = append(items, DirectCacheItem{
 			Key:             cacheKey,
-			FileName:        entry.fileName,
+			DisplayName:     displayName,
+			FileName:        fileName,
 			Source:          source,
 			PickCode:        pickCode,
 			UserAgent:       ua,

@@ -7,13 +7,16 @@ import (
 	"io"
 	"net/http"
 	neturl "net/url"
+	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
@@ -62,6 +65,7 @@ func redir302AdminEndpoints(cfg *gcfg.Config) []string {
 
 type directCacheItemView struct {
 	Key             string    `json:"key"`
+	DisplayName     string    `json:"display_name,omitempty"`
 	FileName        string    `json:"file_name"`
 	Source          string    `json:"source"`
 	PickCode        string    `json:"pick_code,omitempty"`
@@ -171,11 +175,20 @@ func getPlaybackDirectCacheHandler(c *gin.Context) {
 			}
 			seenKeys[item.Key] = struct{}{}
 			item.Endpoint = base
-			if q != "" && !directCacheItemMatchesQuery(item, q) {
-				continue
-			}
 			items = append(items, item)
 		}
+	}
+
+	enrichDirectCacheItemsFromDB(items, store)
+
+	if q != "" {
+		filtered := items[:0]
+		for _, item := range items {
+			if directCacheItemMatchesQuery(item, q) {
+				filtered = append(filtered, item)
+			}
+		}
+		items = filtered
 	}
 
 	sort.Slice(items, func(i, j int) bool {
@@ -198,8 +211,223 @@ func getPlaybackDirectCacheHandler(c *gin.Context) {
 	})
 }
 
+func directCacheBaseName(rawPath string) string {
+	p := strings.TrimSpace(rawPath)
+	if p == "" || strings.HasPrefix(p, "pickcode:") || strings.HasPrefix(p, "__pickcode:") || strings.HasPrefix(p, "id:") {
+		return ""
+	}
+	if strings.HasPrefix(p, "storage:") {
+		rest := strings.TrimPrefix(p, "storage:")
+		if idx := strings.Index(rest, ":/"); idx >= 0 {
+			p = rest[idx+1:]
+		} else if idx := strings.Index(rest, ":"); idx >= 0 {
+			p = rest[idx+1:]
+		}
+	}
+	if strings.HasPrefix(p, "id:") || strings.HasSuffix(p, "/") {
+		return ""
+	}
+	p = strings.ReplaceAll(p, "\\", "/")
+	base := strings.TrimSpace(path.Base(p))
+	if base == "" || base == "." || base == ".." || base == "/" {
+		return ""
+	}
+	return base
+}
+
+func formatOrganizerDisplayName(title string, year, season, episode int) string {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return ""
+	}
+	switch {
+	case season > 0 && episode > 0:
+		return fmt.Sprintf("%s S%02dE%02d", title, season, episode)
+	case episode > 0:
+		return fmt.Sprintf("%s E%02d", title, episode)
+	case season > 0:
+		return fmt.Sprintf("%s S%02d", title, season)
+	case year > 0 && !strings.Contains(title, strconv.Itoa(year)):
+		return fmt.Sprintf("%s (%d)", title, year)
+	default:
+		return title
+	}
+}
+
+func enrichDirectCacheItemsFromDB(items []directCacheItemView, st *database.Store) {
+	if len(items) == 0 {
+		return
+	}
+	pickCodeSet := make(map[string]struct{})
+	pickCodes := make([]string, 0, len(items))
+	for i := range items {
+		if strings.TrimSpace(items[i].FileName) == "" && strings.TrimSpace(items[i].PickCode) == "" {
+			items[i].FileName = directCacheBaseName(items[i].Source)
+		}
+		pc := strings.TrimSpace(items[i].PickCode)
+		if pc == "" {
+			continue
+		}
+		if strings.TrimSpace(items[i].DisplayName) != "" && strings.TrimSpace(items[i].FileName) != "" {
+			continue
+		}
+		if _, exists := pickCodeSet[pc]; !exists {
+			pickCodeSet[pc] = struct{}{}
+			pickCodes = append(pickCodes, pc)
+		}
+	}
+	if len(pickCodes) == 0 || st == nil || st.DB == nil {
+		return
+	}
+
+	displayByPC := make(map[string]string, len(pickCodes))
+	fileByPC := make(map[string]string, len(pickCodes))
+
+	// 1. 整理记录（兼具刮削片名与目标/原始文件名）
+	type orgRow struct {
+		PickCode     string
+		TMDBTitle    string
+		TMDBYear     int
+		Season       int
+		Episode      int
+		TargetName   string
+		OriginalName string
+	}
+	var orgRows []orgRow
+	if err := st.DB.Table("organizer_records").
+		Select("pick_code, tmdb_title, tmdb_year, season, episode, target_name, original_name").
+		Where("pick_code IN ?", pickCodes).
+		Order("updated_at DESC").
+		Find(&orgRows).Error; err == nil {
+		for _, row := range orgRows {
+			pc := strings.TrimSpace(row.PickCode)
+			if pc == "" {
+				continue
+			}
+			if _, ok := displayByPC[pc]; !ok {
+				if dn := formatOrganizerDisplayName(row.TMDBTitle, row.TMDBYear, row.Season, row.Episode); dn != "" {
+					displayByPC[pc] = dn
+				}
+			}
+			if _, ok := fileByPC[pc]; !ok {
+				if fn := strings.TrimSpace(row.TargetName); fn != "" {
+					fileByPC[pc] = fn
+				} else if fn := strings.TrimSpace(row.OriginalName); fn != "" {
+					fileByPC[pc] = fn
+				}
+			}
+		}
+	}
+
+	missingFilePCs := func() []string {
+		out := make([]string, 0, len(pickCodes))
+		for _, pc := range pickCodes {
+			if fileByPC[pc] == "" {
+				out = append(out, pc)
+			}
+		}
+		return out
+	}
+
+	// 2. 本地 115 文件索引表 files
+	if rem := missingFilePCs(); len(rem) > 0 {
+		type fileRow struct {
+			PickCode string
+			Name     string
+			Path     string
+		}
+		var rows []fileRow
+		if err := st.DB.Table("files").
+			Select("pick_code, name, path").
+			Where("pick_code IN ?", rem).
+			Order("updated_at DESC").
+			Find(&rows).Error; err == nil {
+			for _, row := range rows {
+				pc := strings.TrimSpace(row.PickCode)
+				if pc == "" || fileByPC[pc] != "" {
+					continue
+				}
+				if fn := strings.TrimSpace(row.Name); fn != "" {
+					fileByPC[pc] = fn
+				} else if fn := directCacheBaseName(row.Path); fn != "" {
+					fileByPC[pc] = fn
+				}
+			}
+		}
+	}
+
+	// 3. 远端文件缓存表 remote_file_cache
+	if rem := missingFilePCs(); len(rem) > 0 {
+		type remoteRow struct {
+			PickCode string
+			Name     string
+			Path     string
+		}
+		var rows []remoteRow
+		if err := st.DB.Table("remote_file_cache").
+			Select("pick_code, name, path").
+			Where("pick_code IN ?", rem).
+			Order("updated_at DESC").
+			Find(&rows).Error; err == nil {
+			for _, row := range rows {
+				pc := strings.TrimSpace(row.PickCode)
+				if pc == "" || fileByPC[pc] != "" {
+					continue
+				}
+				if fn := strings.TrimSpace(row.Name); fn != "" {
+					fileByPC[pc] = fn
+				} else if fn := directCacheBaseName(row.Path); fn != "" {
+					fileByPC[pc] = fn
+				}
+			}
+		}
+	}
+
+	// 4. 路径-PickCode 映射表 path_pickcode
+	if rem := missingFilePCs(); len(rem) > 0 {
+		type ppRow struct {
+			PickCode string
+			Path     string
+		}
+		var rows []ppRow
+		if err := st.DB.Table("path_pickcode").
+			Select("pick_code, path").
+			Where("pick_code IN ?", rem).
+			Order("updated_at DESC").
+			Find(&rows).Error; err == nil {
+			for _, row := range rows {
+				pc := strings.TrimSpace(row.PickCode)
+				if pc == "" || fileByPC[pc] != "" {
+					continue
+				}
+				if fn := directCacheBaseName(row.Path); fn != "" {
+					fileByPC[pc] = fn
+				}
+			}
+		}
+	}
+
+	for i := range items {
+		pc := strings.TrimSpace(items[i].PickCode)
+		if pc == "" {
+			continue
+		}
+		if strings.TrimSpace(items[i].DisplayName) == "" {
+			if dn := displayByPC[pc]; dn != "" {
+				items[i].DisplayName = dn
+			}
+		}
+		if strings.TrimSpace(items[i].FileName) == "" {
+			if fn := fileByPC[pc]; fn != "" {
+				items[i].FileName = fn
+			}
+		}
+	}
+}
+
 func directCacheItemMatchesQuery(item directCacheItemView, q string) bool {
-	return strings.Contains(strings.ToLower(item.FileName), q) ||
+	return strings.Contains(strings.ToLower(item.DisplayName), q) ||
+		strings.Contains(strings.ToLower(item.FileName), q) ||
 		strings.Contains(strings.ToLower(item.PickCode), q) ||
 		strings.Contains(strings.ToLower(item.Source), q) ||
 		strings.Contains(strings.ToLower(item.AccountName), q) ||

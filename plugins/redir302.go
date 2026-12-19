@@ -98,6 +98,7 @@ const (
 	maxAdminCacheInvalidateBytes   = 64 << 10
 	maxEmbyAPIResponseBytes        = 16 << 20
 	timedUserCacheTTL              = 6 * time.Hour
+	sourceTitleCacheTTL            = 24 * time.Hour
 )
 
 type Redir302 struct {
@@ -176,6 +177,7 @@ type Redir302 struct {
 	userExpiryCache        sync.Map
 	embyItemUserCache      sync.Map
 	sourceUserCache        sync.Map
+	sourceTitleCache       sync.Map
 	playbackLogCache       sync.Map
 	embyTokenAuthCache     sync.Map
 	strmSignKeyOnce        sync.Once

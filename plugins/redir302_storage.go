@@ -222,6 +222,7 @@ func (r *Redir302) resolveStorageStream(ctx context.Context, entry *driverEntry,
 		cloned.Mode = mode
 		cloned.DriverType = resolvedType
 		cloned.Header = cloneHTTPHeader(res.Header)
+		cloned.FileName = firstNonEmptyString(cloned.FileName, extractFileNameFromDirectURL(cloned.URL), extractFileNameFromPath(normPath))
 
 		if ttl := storageCacheTTL(&cloned); ttl > 0 {
 			now := time.Now()
