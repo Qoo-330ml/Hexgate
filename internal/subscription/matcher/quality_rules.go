@@ -24,8 +24,12 @@ var (
 		"HDR10+": {"HDR10"},
 	}
 
-	dvP5RE       = regexp.MustCompile(`(?i)(?:\bdv[\s._-]*p5\b|\bdovi[\s._-]*p5\b|profile[\s._-]*5\b|\bp5\b.*(?:dv|dovi|dolby))`)
-	zhSubRE      = regexp.MustCompile(`(?i)(?:中字|简繁|繁简|简中|繁中|双语|雙語|特效字幕|内封中|內封中|内嵌中|內嵌中|中英|chs|cht|zh[\-_]?(?:cn|tw|hk|hans|hant)\b|chinese[\s._-]*sub)`)
+	dvP5RE                   = regexp.MustCompile(`(?i)(?:\bdv[\s._-]*p5\b|\bdovi[\s._-]*p5\b|profile[\s._-]*5\b|\bp5\b.*(?:dv|dovi|dolby))`)
+	hdrFallbackWordRE        = regexp.MustCompile(`(?:^|[\s._\-\[\(])hdr(?:$|[\s._\-\]\)])`)
+	dvFallbackWordRE         = regexp.MustCompile(`(?:^|[\s._\-\[\(])(?:dv|dovi|dolby[\s._-]*vision)(?:$|[\s._\-\]\)])`)
+	hlgFallbackWordRE        = regexp.MustCompile(`(?:^|[\s._\-\[\(])hlg(?:$|[\s._\-\]\)])`)
+	subtitleSanitizeReplacer = strings.NewReplacer("/", " ", "\\", " ", "|", " ", "｜", " ")
+	zhSubRE                  = regexp.MustCompile(`(?i)(?:中字|简繁|繁简|简中|繁中|双语|雙語|特效字幕|内封中|內封中|内嵌中|內嵌中|中英|chs|cht|zh[\-_]?(?:cn|tw|hk|hans|hant)\b|chinese[\s._-]*sub)`)
 	enSubRE      = regexp.MustCompile(`(?i)(?:英字|中英|双语|雙語|\beng[\s._-]*sub|\benglish[\s._-]*sub)`)
 	jaSubRE      = regexp.MustCompile(`(?i)(?:日字|日中|\bjpn[\s._-]*sub|\bjapanese[\s._-]*sub)`)
 	zhAudioRE    = regexp.MustCompile(`(?i)(?:国语|國語|国配|國配|国粤|國粵|粤语|粵語|普通话|台配|中配|mandarin|cantonese)`)
@@ -65,21 +69,26 @@ func sanitizeSubtitleForParse(sub string) string {
 	if sub == "" {
 		return ""
 	}
-	replacer := strings.NewReplacer("/", " ", "\\", " ", "|", " ", "｜", " ")
-	return strings.TrimSpace(replacer.Replace(sub))
+	return strings.TrimSpace(subtitleSanitizeReplacer.Replace(sub))
 }
 
 // ParseCandidate extracts normalized identity and quality attributes from CandidateInput.
 func ParseCandidate(cand CandidateInput) ParsedCandidate {
 	p := organizer.ParseMediaName(cand.Title)
 	sanitizedSub := sanitizeSubtitleForParse(cand.Subtitle)
+	var ps organizer.ParsedName
+	hasPS := false
+	if sanitizedSub != "" {
+		ps = organizer.ParseMediaName(sanitizedSub)
+		hasPS = true
+	}
 	combined := strings.TrimSpace(cand.Title + " " + cand.Subtitle)
 	lowerCombined := strings.ToLower(combined)
 
-	season, episodes, isPack, maxEp := extractEpisodesFromText(cand.Title, cand.Subtitle, cand.SeasonHint, cand.EpisodeHint)
+	season, episodes, isPack, maxEp := extractEpisodesFromParsed(cand.Title, cand.Subtitle, p, ps, hasPS, cand.SeasonHint, cand.EpisodeHint)
 	year := p.Year
-	if year == 0 && sanitizedSub != "" {
-		year = organizer.ParseMediaName(sanitizedSub).Year
+	if year == 0 && hasPS {
+		year = ps.Year
 	}
 
 	hdrs := canonicalHDRList(p.HDRFormats)
@@ -107,8 +116,7 @@ func ParseCandidate(cand CandidateInput) ParsedCandidate {
 		if p.ContentKind == organizer.ContentKindExtra {
 			// 主标题本身明确标注为衍生单集（如 Plus / Extra / Pure / VIP），绝不被副标题中的“含花絮”洗白
 			isVarietyExtra = true
-		} else if sanitizedSub != "" {
-			ps := organizer.ParseMediaName(sanitizedSub)
+		} else if hasPS {
 			if ps.ContentKind == organizer.ContentKindExtra {
 				// 剥离“含花絮/含未播花絮/附加更版”等附带声明后，若副标题主体仍含衍生词（如“会员加更版 | 含未播花絮”），仍拦截
 				strippedSub := sanitizeSubtitleForParse(includesBonusPackRE.ReplaceAllString(cand.Subtitle, " "))
@@ -127,7 +135,7 @@ func ParseCandidate(cand CandidateInput) ParsedCandidate {
 	}
 
 	return ParsedCandidate{
-		TitleSegments:     extractTitleSegments(cand.Title, cand.Subtitle),
+		TitleSegments:     extractTitleSegmentsWithParsed(cand.Title, cand.Subtitle, p, ps, hasPS),
 		Year:              year,
 		YearRange:         hasMovieYearRange(cand.Title),
 		Season:            season,
@@ -623,13 +631,13 @@ func detectHDRFallback(lower string) []string {
 	var out []string
 	if strings.Contains(lower, "hdr10+") {
 		out = append(out, "HDR10+")
-	} else if strings.Contains(lower, "hdr10") || regexp.MustCompile(`(?:^|[\s._\-\[\(])hdr(?:$|[\s._\-\]\)])`).MatchString(lower) {
+	} else if strings.Contains(lower, "hdr10") || hdrFallbackWordRE.MatchString(lower) {
 		out = append(out, "HDR10")
 	}
-	if regexp.MustCompile(`(?:^|[\s._\-\[\(])(?:dv|dovi|dolby[\s._-]*vision)(?:$|[\s._\-\]\)])`).MatchString(lower) {
+	if dvFallbackWordRE.MatchString(lower) {
 		out = append(out, "DV")
 	}
-	if regexp.MustCompile(`(?:^|[\s._\-\[\(])hlg(?:$|[\s._\-\]\)])`).MatchString(lower) {
+	if hlgFallbackWordRE.MatchString(lower) {
 		out = append(out, "HLG")
 	}
 	sort.Strings(out)

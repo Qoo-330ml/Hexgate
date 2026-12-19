@@ -49,6 +49,21 @@ func (s *SubscriptionStore) ListMediaItemsByIDs(db *gorm.DB, ids []uint) (map[ui
 	return result, nil
 }
 
+func (s *SubscriptionStore) ListMediaItemsByTMDBIDs(db *gorm.DB, kind string, tmdbIDs []int) (map[int]MediaItem, error) {
+	result := make(map[int]MediaItem, len(tmdbIDs))
+	if len(tmdbIDs) == 0 {
+		return result, nil
+	}
+	var items []MediaItem
+	if err := db.Where("kind = ? AND tmdb_id IN ?", kind, tmdbIDs).Find(&items).Error; err != nil {
+		return nil, err
+	}
+	for _, it := range items {
+		result[it.TMDBID] = it
+	}
+	return result, nil
+}
+
 func (s *SubscriptionStore) UpsertMediaItem(db *gorm.DB, item *MediaItem) (*MediaItem, error) {
 	var existing MediaItem
 	err := db.Where("kind = ? AND tmdb_id = ?", item.Kind, item.TMDBID).First(&existing).Error
@@ -224,6 +239,21 @@ func (s *SubscriptionStore) GetSubscriptionByMediaItemID(db *gorm.DB, mediaItemI
 	return &sub, nil
 }
 
+func (s *SubscriptionStore) ListSubscriptionsByMediaItemIDs(db *gorm.DB, mediaItemIDs []uint) (map[uint]Subscription, error) {
+	result := make(map[uint]Subscription, len(mediaItemIDs))
+	if len(mediaItemIDs) == 0 {
+		return result, nil
+	}
+	var subs []Subscription
+	if err := db.Where("media_item_id IN ?", mediaItemIDs).Find(&subs).Error; err != nil {
+		return nil, err
+	}
+	for _, sub := range subs {
+		result[sub.MediaItemID] = sub
+	}
+	return result, nil
+}
+
 func (s *SubscriptionStore) ListSubscriptions(db *gorm.DB, status string) ([]Subscription, error) {
 	var subs []Subscription
 	q := db.Model(&Subscription{})
@@ -319,23 +349,27 @@ func (s *SubscriptionStore) ClaimWantedItems(db *gorm.DB, ids []uint, allowedSta
 	if len(ids) == 0 || len(allowedStatuses) == 0 {
 		return nil, nil
 	}
-	claimed := make([]uint, 0, len(ids))
+	var claimed []uint
 	err := db.Transaction(func(tx *gorm.DB) error {
-		now := time.Now().UTC()
-		for _, id := range ids {
-			res := tx.Model(&SubscriptionWantedItem{}).
-				Where("id = ? AND in_scope = ? AND status IN ?", id, true, allowedStatuses).
-				Updates(map[string]any{
-					"status":     nextStatus,
-					"updated_at": now,
-				})
-			if res.Error != nil {
-				return res.Error
-			}
-			if res.RowsAffected == 1 {
-				claimed = append(claimed, id)
-			}
+		var eligible []uint
+		if err := tx.Model(&SubscriptionWantedItem{}).
+			Where("id IN ? AND in_scope = ? AND status IN ?", ids, true, allowedStatuses).
+			Pluck("id", &eligible).Error; err != nil {
+			return err
 		}
+		if len(eligible) == 0 {
+			return nil
+		}
+		now := time.Now().UTC()
+		if err := tx.Model(&SubscriptionWantedItem{}).
+			Where("id IN ? AND in_scope = ? AND status IN ?", eligible, true, allowedStatuses).
+			Updates(map[string]any{
+				"status":     nextStatus,
+				"updated_at": now,
+			}).Error; err != nil {
+			return err
+		}
+		claimed = eligible
 		return nil
 	})
 	return claimed, err
@@ -343,24 +377,31 @@ func (s *SubscriptionStore) ClaimWantedItems(db *gorm.DB, ids []uint, allowedSta
 
 // ---- Candidates ----
 
-func (s *SubscriptionStore) UpsertCandidate(db *gorm.DB, c *ResourceCandidate) (*ResourceCandidate, error) {
-	var existing ResourceCandidate
-	err := db.Where("fingerprint = ?", c.Fingerprint).First(&existing).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		if c.ObservedAt.IsZero() {
-			c.ObservedAt = time.Now().UTC()
-		}
-		if c.LastSeenAt.IsZero() {
-			c.LastSeenAt = c.ObservedAt
-		}
-		if err := db.Create(c).Error; err != nil {
-			return nil, err
-		}
-		return c, nil
+var compactKeywordReplacer = strings.NewReplacer(".", "", "_", "", "-", "", ":", "", "：", "", "/", "", " ", "", "\t", "")
+
+func buildCandidateCompactSearchText(title, subtitle string) string {
+	t := compactCandidateSQLKeyword(title)
+	sub := compactCandidateSQLKeyword(subtitle)
+	if sub == "" {
+		return t
 	}
-	if err != nil {
-		return nil, err
+	if t == "" {
+		return sub
 	}
+	return t + "\n" + sub
+}
+
+func normalizeCandidateForWrite(c *ResourceCandidate) {
+	if c.IMDbID != "" {
+		c.IMDbID = strings.ToLower(strings.TrimSpace(c.IMDbID))
+	}
+	if c.InfoHash != "" {
+		c.InfoHash = strings.ToLower(strings.TrimSpace(c.InfoHash))
+	}
+	c.CompactSearchText = buildCandidateCompactSearchText(c.Title, c.Subtitle)
+}
+
+func mergeCandidateWithExisting(c *ResourceCandidate, existing *ResourceCandidate, now time.Time) {
 	c.ID = existing.ID
 	c.CreatedAt = existing.CreatedAt
 	// Preserve first observation time so release prediction never leaks future info.
@@ -400,12 +441,122 @@ func (s *SubscriptionStore) UpsertCandidate(db *gorm.DB, c *ResourceCandidate) (
 		c.UnlockCost = 0
 	}
 	if c.LastSeenAt.IsZero() {
-		c.LastSeenAt = time.Now().UTC()
+		c.LastSeenAt = now
 	}
+	normalizeCandidateForWrite(c)
+}
+
+func (s *SubscriptionStore) UpsertCandidate(db *gorm.DB, c *ResourceCandidate) (*ResourceCandidate, error) {
+	normalizeCandidateForWrite(c)
+	var existing ResourceCandidate
+	err := db.Where("fingerprint = ?", c.Fingerprint).First(&existing).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		if c.ObservedAt.IsZero() {
+			c.ObservedAt = time.Now().UTC()
+		}
+		if c.LastSeenAt.IsZero() {
+			c.LastSeenAt = c.ObservedAt
+		}
+		if err := db.Create(c).Error; err != nil {
+			return nil, err
+		}
+		return c, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	mergeCandidateWithExisting(c, &existing, time.Now().UTC())
 	if err := db.Save(c).Error; err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+// UpsertCandidatesBatch 批量预加载既有指纹并在单个事务内写入新候选与更新既有候选，
+// 消除 RSS 轮询和主动搜索逐条 SELECT + autocommit 写入产生的写锁抖动。
+func (s *SubscriptionStore) UpsertCandidatesBatch(db *gorm.DB, items []*ResourceCandidate) ([]*ResourceCandidate, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	now := time.Now().UTC()
+	// 批内按 fingerprint 去重，保留最后一条并合并必要字段。
+	order := make([]string, 0, len(items))
+	byFP := make(map[string]*ResourceCandidate, len(items))
+	for _, raw := range items {
+		if raw == nil || raw.Fingerprint == "" {
+			continue
+		}
+		c := *raw
+		if c.ObservedAt.IsZero() {
+			c.ObservedAt = now
+		}
+		if c.LastSeenAt.IsZero() {
+			c.LastSeenAt = c.ObservedAt
+		}
+		normalizeCandidateForWrite(&c)
+		if prev, ok := byFP[c.Fingerprint]; ok {
+			mergeCandidateWithExisting(&c, prev, now)
+			byFP[c.Fingerprint] = &c
+		} else {
+			order = append(order, c.Fingerprint)
+			byFP[c.Fingerprint] = &c
+		}
+	}
+	if len(order) == 0 {
+		return nil, nil
+	}
+
+	// 事务外分片预加载已有记录，减少 SQLite 写锁持有时间。
+	existingMap := make(map[string]ResourceCandidate, len(order))
+	const chunkSize = 200
+	for start := 0; start < len(order); start += chunkSize {
+		end := start + chunkSize
+		if end > len(order) {
+			end = len(order)
+		}
+		var rows []ResourceCandidate
+		if err := db.Where("fingerprint IN ?", order[start:end]).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			existingMap[r.Fingerprint] = r
+		}
+	}
+
+	toInsert := make([]*ResourceCandidate, 0, len(order))
+	toUpdate := make([]*ResourceCandidate, 0, len(existingMap))
+	for _, fp := range order {
+		c := byFP[fp]
+		if ex, ok := existingMap[fp]; ok {
+			mergeCandidateWithExisting(c, &ex, now)
+			toUpdate = append(toUpdate, c)
+		} else {
+			toInsert = append(toInsert, c)
+		}
+	}
+
+	err := RetryTransactionOnBusy(contextFromDB(db), db, func(tx *gorm.DB) error {
+		if len(toInsert) > 0 {
+			if err := tx.CreateInBatches(toInsert, 100).Error; err != nil {
+				return err
+			}
+		}
+		for _, c := range toUpdate {
+			if err := tx.Save(c).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]*ResourceCandidate, 0, len(order))
+	for _, fp := range order {
+		out = append(out, byFP[fp])
+	}
+	return out, nil
 }
 
 func (s *SubscriptionStore) ListCandidates(db *gorm.DB, query string, sourceKind string, tmdbID int, limit int) ([]ResourceCandidate, error) {
@@ -515,10 +666,16 @@ func (s *SubscriptionStore) UpsertNotice(db *gorm.DB, notice *SubscriptionNotice
 // ---- Attempts & Scheduling Queries ----
 
 func (s *SubscriptionStore) CreateAttempt(db *gorm.DB, att *SubscriptionAttempt) error {
+	if att.InfoHash != "" {
+		att.InfoHash = strings.ToLower(strings.TrimSpace(att.InfoHash))
+	}
 	return db.Create(att).Error
 }
 
 func (s *SubscriptionStore) SaveAttempt(db *gorm.DB, att *SubscriptionAttempt) error {
+	if att.InfoHash != "" {
+		att.InfoHash = strings.ToLower(strings.TrimSpace(att.InfoHash))
+	}
 	return db.Save(att).Error
 }
 
@@ -570,11 +727,11 @@ func (s *SubscriptionStore) FindOwnedPackAttempt(db *gorm.DB, subscriptionID uin
 	}
 	var att SubscriptionAttempt
 	err := db.Where(
-		"subscription_id = ? AND delivery_method = ? AND owned_by_hexgate = ? AND LOWER(info_hash) = ? AND status IN ?",
+		"subscription_id = ? AND delivery_method = ? AND owned_by_hexgate = ? AND info_hash IN ? AND status IN ?",
 		subscriptionID,
 		"pt_upload",
 		true,
-		hash,
+		[]string{hash, strings.ToUpper(hash)},
 		[]string{AttemptStatusActive, AttemptStatusCompleted, AttemptStatusImported, AttemptStatusRetained, AttemptStatusCleanupPending},
 	).Order("id DESC").First(&att).Error
 	if err != nil {
@@ -592,10 +749,10 @@ func (s *SubscriptionStore) FindActiveAttemptByHash(db *gorm.DB, subscriptionID 
 	}
 	var att SubscriptionAttempt
 	err := db.Where(
-		"subscription_id = ? AND delivery_method = ? AND LOWER(info_hash) = ? AND status IN ?",
+		"subscription_id = ? AND delivery_method = ? AND info_hash IN ? AND status IN ?",
 		subscriptionID,
 		"pt_upload",
-		hash,
+		[]string{hash, strings.ToUpper(hash)},
 		[]string{AttemptStatusSubmitting, AttemptStatusActive, AttemptStatusTrial, AttemptStatusReplacementPending, AttemptStatusUploading},
 	).Order("id DESC").First(&att).Error
 	if err != nil {
@@ -627,6 +784,67 @@ func (s *SubscriptionStore) IsCandidateBlacklisted(db *gorm.DB, subscriptionID u
 	return count > 0, err
 }
 
+// ListBlacklistedFingerprints 一次性加载某订阅的全部黑名单候选指纹，消除候选循环中的 N+1 查询。
+func (s *SubscriptionStore) ListBlacklistedFingerprints(db *gorm.DB, subscriptionID uint) (map[string]struct{}, error) {
+	out := make(map[string]struct{})
+	if db == nil || subscriptionID == 0 {
+		return out, nil
+	}
+	var fps []string
+	if err := db.Model(&SubscriptionAttempt{}).
+		Where("subscription_id = ? AND blacklisted = ? AND candidate_fingerprint <> ''", subscriptionID, true).
+		Distinct().
+		Pluck("candidate_fingerprint", &fps).Error; err != nil {
+		return nil, err
+	}
+	for _, fp := range fps {
+		if fp != "" {
+			out[fp] = struct{}{}
+		}
+	}
+	return out, nil
+}
+
+// ListDeliveredKeysForSubscription 一次性加载某订阅已提交/完成/待清理的指纹与小写 info_hash 集合，
+// 避免分段补全评估循环对每个候选执行单独 COUNT(*)。
+func (s *SubscriptionStore) ListDeliveredKeysForSubscription(db *gorm.DB, subscriptionID uint) (map[string]struct{}, map[string]struct{}, error) {
+	fps := make(map[string]struct{})
+	hashes := make(map[string]struct{})
+	if db == nil || subscriptionID == 0 {
+		return fps, hashes, nil
+	}
+	var rows []struct {
+		CandidateFingerprint string `gorm:"column:candidate_fingerprint"`
+		InfoHash             string `gorm:"column:info_hash"`
+	}
+	deliveredStatuses := []string{
+		AttemptStatusSubmitting,
+		AttemptStatusActive,
+		AttemptStatusTrial,
+		AttemptStatusReplacementPending,
+		AttemptStatusUploading,
+		AttemptStatusCompleted,
+		AttemptStatusImported,
+		AttemptStatusRetained,
+		AttemptStatusCleanupPending,
+	}
+	if err := db.Model(&SubscriptionAttempt{}).
+		Select("candidate_fingerprint, info_hash").
+		Where("subscription_id = ? AND status IN ?", subscriptionID, deliveredStatuses).
+		Scan(&rows).Error; err != nil {
+		return nil, nil, err
+	}
+	for _, r := range rows {
+		if fp := strings.TrimSpace(r.CandidateFingerprint); fp != "" {
+			fps[fp] = struct{}{}
+		}
+		if h := strings.ToLower(strings.TrimSpace(r.InfoHash)); h != "" {
+			hashes[h] = struct{}{}
+		}
+	}
+	return fps, hashes, nil
+}
+
 func (s *SubscriptionStore) GetCandidateByID(db *gorm.DB, id uint) (*ResourceCandidate, error) {
 	var c ResourceCandidate
 	if err := db.First(&c, id).Error; err != nil {
@@ -648,8 +866,7 @@ func compactCandidateSQLKeyword(raw string) string {
 	if s == "" {
 		return ""
 	}
-	replacer := strings.NewReplacer(".", "", "_", "", "-", "", ":", "", "：", "", "/", "", " ", "", "\t", "")
-	return replacer.Replace(s)
+	return compactKeywordReplacer.Replace(s)
 }
 
 func containsCJKRunes(s string) bool {
@@ -682,6 +899,8 @@ func (s *SubscriptionStore) ListRecentCandidates(db *gorm.DB, limit int) ([]Reso
 
 // ListCandidatesForMedia queries unexpired candidates matching the media's IDs or normalized titles/aliases
 // across the entire candidate pool, merged with recent candidates so high-volume feeds never crowd out matches.
+// ID 精确查询与关键词匹配分离执行，保证 TMDB/IMDb/Douban 命中 B-tree 索引；关键词优先匹配预计算的 compact_search_text 列，
+// 避免对已入库行执行 14 层嵌套 REPLACE() 函数调用。
 func (s *SubscriptionStore) ListCandidatesForMedia(db *gorm.DB, filter MediaCandidateFilter, limit int) ([]ResourceCandidate, error) {
 	if limit <= 0 {
 		limit = 1000
@@ -703,24 +922,62 @@ func (s *SubscriptionStore) ListCandidatesForMedia(db *gorm.DB, filter MediaCand
 	imdbCol := db.NamingStrategy.ColumnName("", "IMDbID")
 	doubanCol := db.NamingStrategy.ColumnName("", "DoubanID")
 
-	var conds []string
-	var args []any
-	if filter.TMDBID > 0 {
-		conds = append(conds, tmdbCol+" = ?")
-		args = append(args, filter.TMDBID)
-	}
-	if imdb := strings.ToLower(strings.TrimSpace(filter.IMDbID)); imdb != "" {
-		conds = append(conds, "LOWER("+imdbCol+") = ?")
-		args = append(args, imdb)
-	}
-	if douban := strings.TrimSpace(filter.DoubanID); douban != "" {
-		conds = append(conds, doubanCol+" = ?")
-		args = append(args, douban)
+	seenID := make(map[uint]struct{}, limit)
+	out := make([]ResourceCandidate, 0, min(limit, 256))
+	appendUnique := func(rows []ResourceCandidate) {
+		for _, c := range rows {
+			if _, dup := seenID[c.ID]; dup {
+				continue
+			}
+			seenID[c.ID] = struct{}{}
+			out = append(out, c)
+		}
 	}
 
+	hasFilter := false
+	// 1. 分离执行可命中索引的外部 ID 精确查询（避免与 LIKE 合并在同一个 OR 里导致索引完全失效）。
+	if filter.TMDBID > 0 {
+		hasFilter = true
+		var rows []ResourceCandidate
+		if err := base().Where(tmdbCol+" = ?", filter.TMDBID).
+			Order("last_seen_at DESC, id DESC").
+			Limit(limit).
+			Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		appendUnique(rows)
+	}
+	if imdb := strings.ToLower(strings.TrimSpace(filter.IMDbID)); imdb != "" {
+		hasFilter = true
+		var rows []ResourceCandidate
+		if err := base().Where(imdbCol+" IN ?", []string{imdb, strings.ToUpper(imdb)}).
+			Order("last_seen_at DESC, id DESC").
+			Limit(limit).
+			Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		appendUnique(rows)
+	}
+	if douban := strings.TrimSpace(filter.DoubanID); douban != "" {
+		hasFilter = true
+		var rows []ResourceCandidate
+		if err := base().Where(doubanCol+" = ?", douban).
+			Order("last_seen_at DESC, id DESC").
+			Limit(limit).
+			Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		appendUnique(rows)
+	}
+
+	// 2. 标题关键词查询：已写入 compact_search_text 的行直接单列 LIKE；仅对历史未填充行回退 REPLACE()。
 	const compactTitleExpr = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(title), '.', ''), '_', ''), '-', ''), ':', ''), '：', ''), '/', ''), ' ', '')"
 	const compactSubExpr = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(subtitle), '.', ''), '_', ''), '-', ''), ':', ''), '：', ''), '/', ''), ' ', '')"
 	seenKW := map[string]struct{}{}
+	var compactConds []string
+	var compactArgs []any
+	var legacyConds []string
+	var legacyArgs []any
 	for _, rawTitle := range filter.Titles {
 		kw := compactCandidateSQLKeyword(rawTitle)
 		if kw == "" {
@@ -739,48 +996,41 @@ func (s *SubscriptionStore) ListCandidatesForMedia(db *gorm.DB, filter MediaCand
 		}
 		seenKW[kw] = struct{}{}
 		pattern := "%" + escapeSQLLike(kw) + "%"
-		conds = append(conds, compactTitleExpr+` LIKE ? ESCAPE '\'`, compactSubExpr+` LIKE ? ESCAPE '\'`)
-		args = append(args, pattern, pattern)
+		compactConds = append(compactConds, `compact_search_text LIKE ? ESCAPE '\'`)
+		compactArgs = append(compactArgs, pattern)
+		legacyConds = append(legacyConds, compactTitleExpr+` LIKE ? ESCAPE '\'`, compactSubExpr+` LIKE ? ESCAPE '\'`)
+		legacyArgs = append(legacyArgs, pattern, pattern)
 	}
 
-	var matched []ResourceCandidate
-	if len(conds) > 0 {
-		if err := base().Where("("+strings.Join(conds, " OR ")+")", args...).
+	if len(compactConds) > 0 {
+		hasFilter = true
+		whereSQL := "((compact_search_text <> '' AND (" + strings.Join(compactConds, " OR ") + ")) OR (compact_search_text = '' AND (" + strings.Join(legacyConds, " OR ") + ")))"
+		allArgs := make([]any, 0, len(compactArgs)+len(legacyArgs))
+		allArgs = append(allArgs, compactArgs...)
+		allArgs = append(allArgs, legacyArgs...)
+		var rows []ResourceCandidate
+		if err := base().Where(whereSQL, allArgs...).
 			Order("last_seen_at DESC, id DESC").
 			Limit(limit).
-			Find(&matched).Error; err != nil {
+			Find(&rows).Error; err != nil {
 			return nil, err
 		}
+		appendUnique(rows)
 	}
 
+	// 3. 近期安全池（利用 idx_candidates_last_seen 索引顺序扫描前 300 条，无 filesort）。
 	var recent []ResourceCandidate
 	recentCap := recentSafetyLimit
-	if len(conds) == 0 {
+	if !hasFilter {
 		recentCap = limit
 	}
 	if err := base().Order("last_seen_at DESC, id DESC").Limit(recentCap).Find(&recent).Error; err != nil {
-		if len(matched) > 0 {
-			return matched, nil
+		if len(out) > 0 {
+			return out, nil
 		}
 		return nil, err
 	}
-
-	if len(matched) == 0 {
-		return recent, nil
-	}
-	seenID := make(map[uint]struct{}, len(matched)+len(recent))
-	out := make([]ResourceCandidate, 0, len(matched)+len(recent))
-	for _, c := range matched {
-		seenID[c.ID] = struct{}{}
-		out = append(out, c)
-	}
-	for _, c := range recent {
-		if _, ok := seenID[c.ID]; ok {
-			continue
-		}
-		seenID[c.ID] = struct{}{}
-		out = append(out, c)
-	}
+	appendUnique(recent)
 	return out, nil
 }
 

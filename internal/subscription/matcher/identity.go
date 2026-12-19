@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 )
@@ -32,8 +33,16 @@ var (
 	cjkUpToEpRE          = regexp.MustCompile(`(?:更至|更新至|至)\s*第?\s*(\d{1,4})\s*[集话話期]`)
 	cjkNumSeasonRE       = regexp.MustCompile(`第\s*([一二三四五六七八九十两兩]{1,3})\s*季`)
 	completePackRE       = regexp.MustCompile(`(?i)(?:\bcomplete\b|全集|全季|合集|整季)`)
-	includesBonusPackRE  = regexp.MustCompile(`(?:含|附|带)\s*(?:未播|独家|精彩|完整)?\s*(?:加更|花絮|纯享|先导|特辑|衍生|番外|会员)(?:版|篇|集)?`)
-	subtitleParenAliasRE = regexp.MustCompile(`[（(]([^()（）]{2,40})[)）]`)
+	includesBonusPackRE      = regexp.MustCompile(`(?:含|附|带)\s*(?:未播|独家|精彩|完整)?\s*(?:加更|花絮|纯享|先导|特辑|衍生|番外|会员)(?:版|篇|集)?`)
+	subtitleParenAliasRE     = regexp.MustCompile(`[（(]([^()（）]{2,40})[)）]`)
+	heuristicSegmentReplacer = strings.NewReplacer(".", " ", "_", " ", "[", " ", "]", " ", "(", " ", ")", " ", "【", " ", "】", " ", "（", " ", "）", " ")
+	cnSeasonDigits           = map[rune]int{
+		'一': 1, '二': 2, '两': 2, '兩': 2, '三': 3, '四': 4,
+		'五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
+	}
+	unicodeRomanSeasons = map[rune]int{
+		'Ⅱ': 2, 'Ⅲ': 3, 'Ⅳ': 4, 'Ⅴ': 5, 'Ⅵ': 6,
+	}
 )
 
 // Common traditional-to-simplified Chinese folding pairs for frequent film/TV title characters.
@@ -137,11 +146,17 @@ func NormalizeTitle(s string) string {
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	for _, r := range strings.ToLower(s) {
-		if simp, ok := tradToSimp[r]; ok {
-			r = simp
+	for _, r := range s {
+		if r >= 'A' && r <= 'Z' {
+			r += 'a' - 'A'
+		} else if r >= utf8.RuneSelf {
+			r = unicode.ToLower(r)
+			if simp, ok := tradToSimp[r]; ok {
+				r = simp
+			}
 		}
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') ||
+			(r >= utf8.RuneSelf && (unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul))) {
 			b.WriteRune(r)
 		}
 	}
@@ -150,9 +165,21 @@ func NormalizeTitle(s string) string {
 
 // extractTitleSegments produces candidate title segments from both boundary heuristics and organizer.ParseMediaName.
 func extractTitleSegments(title, subtitle string) []string {
+	var p, ps organizer.ParsedName
+	if title != "" {
+		p = organizer.ParseMediaName(title)
+	}
+	hasPS := false
+	if sanitized := sanitizeSubtitleForParse(subtitle); sanitized != "" {
+		ps = organizer.ParseMediaName(sanitized)
+		hasPS = true
+	}
+	return extractTitleSegmentsWithParsed(title, subtitle, p, ps, hasPS)
+}
+
+func extractTitleSegmentsWithParsed(title, subtitle string, p, ps organizer.ParsedName, hasPS bool) []string {
 	var raw []string
 	if title != "" {
-		p := organizer.ParseMediaName(title)
 		if t := strings.TrimSpace(p.Title); t != "" {
 			raw = append(raw, t)
 		}
@@ -164,13 +191,19 @@ func extractTitleSegments(title, subtitle string) []string {
 		}
 	}
 	if subtitle != "" {
+		trimmedSub := strings.TrimSpace(subtitle)
 		// PT Chinese subtitles often separate title from release notes by "/", "|", " - ", or "[".
-		for _, piece := range splitSubtitleHead(subtitle) {
+		for idx, piece := range splitSubtitleHead(subtitle) {
 			if seg := heuristicSegment(piece); seg != "" {
 				raw = append(raw, seg)
 			}
-			p := organizer.ParseMediaName(sanitizeSubtitleForParse(piece))
-			if t := strings.TrimSpace(p.Title); t != "" {
+			var pieceParsed organizer.ParsedName
+			if idx == 0 && hasPS && piece == trimmedSub {
+				pieceParsed = ps
+			} else {
+				pieceParsed = organizer.ParseMediaName(sanitizeSubtitleForParse(piece))
+			}
+			if t := strings.TrimSpace(pieceParsed.Title); t != "" {
 				raw = append(raw, t)
 			}
 		}
@@ -216,8 +249,7 @@ func heuristicSegment(input string) string {
 		}
 		s = strings.TrimSpace(s[end+1:])
 	}
-	replacer := strings.NewReplacer(".", " ", "_", " ", "[", " ", "]", " ", "(", " ", ")", " ", "【", " ", "】", " ", "（", " ", "）", " ")
-	tokens := strings.Fields(replacer.Replace(s))
+	tokens := strings.Fields(heuristicSegmentReplacer.Replace(s))
 	kept := make([]string, 0, len(tokens))
 	for i, tok := range tokens {
 		if i > 0 && segmentBoundaryRE.MatchString(tok) {
@@ -293,10 +325,6 @@ func extractCJKNumSeason(text string) int {
 }
 
 func parseChineseSeasonNumber(raw string) int {
-	digits := map[rune]int{
-		'一': 1, '二': 2, '两': 2, '兩': 2, '三': 3, '四': 4,
-		'五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
-	}
 	runes := []rune(strings.TrimSpace(raw))
 	if len(runes) == 0 {
 		return 0
@@ -305,23 +333,23 @@ func parseChineseSeasonNumber(raw string) int {
 		if runes[0] == '十' {
 			return 10
 		}
-		return digits[runes[0]]
+		return cnSeasonDigits[runes[0]]
 	}
 	if runes[0] == '十' && len(runes) == 2 {
-		if d := digits[runes[1]]; d > 0 {
+		if d := cnSeasonDigits[runes[1]]; d > 0 {
 			return 10 + d
 		}
 		return 0
 	}
 	if len(runes) == 2 && runes[1] == '十' {
-		if d := digits[runes[0]]; d > 0 {
+		if d := cnSeasonDigits[runes[0]]; d > 0 {
 			return d * 10
 		}
 		return 0
 	}
 	if len(runes) == 3 && runes[1] == '十' {
-		hi := digits[runes[0]]
-		lo := digits[runes[2]]
+		hi := cnSeasonDigits[runes[0]]
+		lo := cnSeasonDigits[runes[2]]
 		if hi > 0 && lo > 0 {
 			return hi*10 + lo
 		}
@@ -356,11 +384,8 @@ func extractSeasonFromParentDirs(path string) int {
 }
 
 func extractUnicodeRomanSeason(text string) int {
-	roman := map[rune]int{
-		'Ⅱ': 2, 'Ⅲ': 3, 'Ⅳ': 4, 'Ⅴ': 5, 'Ⅵ': 6,
-	}
 	for _, r := range text {
-		if s, ok := roman[r]; ok {
+		if s, ok := unicodeRomanSeasons[r]; ok {
 			return s
 		}
 	}
@@ -369,8 +394,18 @@ func extractUnicodeRomanSeason(text string) int {
 
 // extractEpisodesFromText parses single episode, episode ranges, and season-pack indicators.
 func extractEpisodesFromText(title, subtitle string, seasonHint, episodeHint int) (season int, episodes []int, isPack bool, maxEpHint int) {
-	combined := strings.TrimSpace(title + " " + subtitle)
 	p := organizer.ParseMediaName(title)
+	var ps organizer.ParsedName
+	hasPS := false
+	if sanitized := sanitizeSubtitleForParse(subtitle); sanitized != "" {
+		ps = organizer.ParseMediaName(sanitized)
+		hasPS = true
+	}
+	return extractEpisodesFromParsed(title, subtitle, p, ps, hasPS, seasonHint, episodeHint)
+}
+
+func extractEpisodesFromParsed(title, subtitle string, p, ps organizer.ParsedName, hasPS bool, seasonHint, episodeHint int) (season int, episodes []int, isPack bool, maxEpHint int) {
+	combined := strings.TrimSpace(title + " " + subtitle)
 	if p.SeasonExplicit {
 		season = p.Season
 	}
@@ -381,8 +416,7 @@ func extractEpisodesFromText(title, subtitle string, seasonHint, episodeHint int
 		season = extractCJKNumSeason(title)
 	}
 	if season == 0 && subtitle != "" {
-		ps := organizer.ParseMediaName(sanitizeSubtitleForParse(subtitle))
-		if ps.SeasonExplicit {
+		if hasPS && ps.SeasonExplicit {
 			season = ps.Season
 		}
 		if season == 0 {
@@ -464,8 +498,8 @@ func extractEpisodesFromText(title, subtitle string, seasonHint, episodeHint int
 
 	if len(epSet) == 0 {
 		ep := p.Episode
-		if ep == 0 && subtitle != "" {
-			ep = organizer.ParseMediaName(sanitizeSubtitleForParse(subtitle)).Episode
+		if ep == 0 && hasPS {
+			ep = ps.Episode
 		}
 		if ep == 0 && episodeHint > 0 {
 			ep = episodeHint
@@ -505,8 +539,67 @@ func extractEpisodesFromText(title, subtitle string, seasonHint, episodeHint int
 	return season, episodes, isPack, maxEpHint
 }
 
+type seasonCombo struct {
+	season int
+	norm   string
+}
+
+type aliasSeasonMatch struct {
+	raw    string
+	season int
+}
+
+// PreparedMediaIdentity caches pre-normalized aliases and season-name combos so matching
+// hundreds of candidates against the same MediaIdentity avoids redundant normalization work.
+type PreparedMediaIdentity struct {
+	Media        MediaIdentity
+	aliases      []normAlias
+	seasonCombos map[string]aliasSeasonMatch
+}
+
+// PrepareMediaIdentity precomputes normalized aliases, rune counts, and alias+season combos.
+func PrepareMediaIdentity(media MediaIdentity) PreparedMediaIdentity {
+	aliases := collectNormalizedAliases(media)
+	var combos []seasonCombo
+	for sn, sname := range media.SeasonNames {
+		ns := NormalizeTitle(sname)
+		if ns == "" {
+			continue
+		}
+		if strings.HasPrefix(ns, "season") || strings.HasPrefix(ns, "第") {
+			continue
+		}
+		combos = append(combos, seasonCombo{season: sn, norm: ns})
+	}
+	var comboMap map[string]aliasSeasonMatch
+	if len(combos) > 0 && len(aliases) > 0 {
+		// Sort combos deterministically by season number so map population is stable.
+		sort.Slice(combos, func(i, j int) bool { return combos[i].season < combos[j].season })
+		comboMap = make(map[string]aliasSeasonMatch, len(aliases)*len(combos))
+		for _, al := range aliases {
+			for _, sc := range combos {
+				key := al.norm + sc.norm
+				if _, exists := comboMap[key]; !exists {
+					comboMap[key] = aliasSeasonMatch{raw: al.raw, season: sc.season}
+				}
+			}
+		}
+	}
+	return PreparedMediaIdentity{
+		Media:        media,
+		aliases:      aliases,
+		seasonCombos: comboMap,
+	}
+}
+
 // MatchIdentity performs pure Level 1 identity matching (conservative: prefer miss over silent mismatch).
 func MatchIdentity(media MediaIdentity, cand CandidateInput, parsed ParsedCandidate) IdentityMatch {
+	return MatchPreparedIdentity(PrepareMediaIdentity(media), cand, parsed)
+}
+
+// MatchPreparedIdentity performs Level 1 identity matching using precomputed normalized aliases.
+func MatchPreparedIdentity(pm PreparedMediaIdentity, cand CandidateInput, parsed ParsedCandidate) IdentityMatch {
+	media := pm.Media
 	// 1. Category coarse reject (never exclude documentary/anime because movies/TV often live there).
 	cat := strings.ToLower(strings.TrimSpace(cand.Category))
 	if media.Kind == "movie" && cat == "tv" {
@@ -573,28 +666,10 @@ func MatchIdentity(media MediaIdentity, cand CandidateInput, parsed ParsedCandid
 		idConflict = true
 	}
 
-	// 4. Collect normalized aliases from media identity.
-	aliases := collectNormalizedAliases(media)
+	// 4. Use precomputed normalized aliases from prepared media identity.
+	aliases := pm.aliases
 	if len(aliases) == 0 || len(parsed.TitleSegments) == 0 {
 		return IdentityMatch{RejectReason: "no_aliases_or_segments"}
-	}
-
-	// Build normalized season-name list for alias+seasonName exact equation (e.g. variety shows).
-	type seasonCombo struct {
-		season int
-		norm   string
-	}
-	var seasonCombos []seasonCombo
-	for sn, sname := range media.SeasonNames {
-		ns := NormalizeTitle(sname)
-		if ns == "" {
-			continue
-		}
-		// Skip generic season names like "第1季" or "Season 1".
-		if strings.HasPrefix(ns, "season") || strings.HasPrefix(ns, "第") {
-			continue
-		}
-		seasonCombos = append(seasonCombos, seasonCombo{season: sn, norm: ns})
 	}
 
 	bestCov := 0.0
@@ -608,26 +683,23 @@ func MatchIdentity(media MediaIdentity, cand CandidateInput, parsed ParsedCandid
 		if segNorm == "" {
 			continue
 		}
-		segRunes := len([]rune(segNorm))
+		// 4a. Season-name combo equation: O(1) lookup against precomputed alias+seasonName keys.
+		if len(pm.seasonCombos) > 0 {
+			if hit, ok := pm.seasonCombos[segNorm]; ok {
+				bestCov = 1.0
+				bestAlias = hit.raw
+				bestBy = "alias_season_name"
+				bestSeasonFromCombo = hit.season
+				break
+			}
+		}
+
+		segRunes := utf8.RuneCountInString(segNorm)
 
 		for _, al := range aliases {
-			alRunes := len([]rune(al.norm))
+			alRunes := al.runes
 			if alRunes == 0 {
 				continue
-			}
-
-			// 4a. Season-name combo equation: seg == alias + seasonName (exact equality).
-			for _, sc := range seasonCombos {
-				if segNorm == al.norm+sc.norm {
-					bestCov = 1.0
-					bestAlias = al.raw
-					bestBy = "alias_season_name"
-					bestSeasonFromCombo = sc.season
-					break
-				}
-			}
-			if bestBy == "alias_season_name" {
-				break
 			}
 
 			// 4b. Coverage check: alias must be contained in segment (or vice versa for exact prefix)
@@ -657,9 +729,6 @@ func MatchIdentity(media MediaIdentity, cand CandidateInput, parsed ParsedCandid
 				bestAlias = al.raw
 				bestBy = "alias_coverage"
 			}
-		}
-		if bestBy == "alias_season_name" {
-			break
 		}
 	}
 
@@ -722,8 +791,9 @@ func finalizeUnitMatch(media MediaIdentity, parsed ParsedCandidate, m IdentityMa
 }
 
 type normAlias struct {
-	raw  string
-	norm string
+	raw   string
+	norm  string
+	runes int
 }
 
 func collectNormalizedAliases(media MediaIdentity) []normAlias {
@@ -743,7 +813,7 @@ func collectNormalizedAliases(media MediaIdentity) []normAlias {
 			continue
 		}
 		seen[norm] = true
-		out = append(out, normAlias{raw: raw, norm: norm})
+		out = append(out, normAlias{raw: raw, norm: norm, runes: utf8.RuneCountInString(norm)})
 	}
 	return out
 }

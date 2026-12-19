@@ -3,6 +3,7 @@ package database
 import (
 	"errors"
 	"strings"
+	"sync"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -11,27 +12,45 @@ import (
 const BindingGenerationGlobalScope = "115:global"
 
 // BindingGenerationStore 管理 115 账号与 STRM 任务的单调递增绑定代际号（含全局高水位）。
-type BindingGenerationStore struct{}
+type BindingGenerationStore struct {
+	highWaterCache sync.Map // map[*gorm.DB]int64
+}
 
 func NewBindingGenerationStore() *BindingGenerationStore { return &BindingGenerationStore{} }
 
 // HighWater 返回全局单调递增高水位（至少为 1）。
+// 高水位仅在账号重绑或显式 Bump 时单调递增，按 *gorm.DB 缓存在内存中，避免每次 pickcode 读写都查询 SQLite。
 func (s *BindingGenerationStore) HighWater(db *gorm.DB) (int64, error) {
 	if db == nil {
 		return 1, nil
 	}
+	if cached, ok := s.highWaterCache.Load(db); ok {
+		if v, ok := cached.(int64); ok && v >= 1 {
+			return v, nil
+		}
+	}
 	var st BindingGenerationState
 	err := db.Where("scope_key = ?", BindingGenerationGlobalScope).First(&st).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		s.highWaterCache.Store(db, int64(1))
 		return 1, nil
 	}
 	if err != nil {
 		return 1, err
 	}
-	if st.Generation < 1 {
-		return 1, nil
+	gen := st.Generation
+	if gen < 1 {
+		gen = 1
 	}
-	return st.Generation, nil
+	s.highWaterCache.Store(db, gen)
+	return gen, nil
+}
+
+// InvalidateHighWaterCache 清除指定 db 实例的内存高水位缓存。
+func (s *BindingGenerationStore) InvalidateHighWaterCache(db *gorm.DB) {
+	if db != nil {
+		s.highWaterCache.Delete(db)
+	}
 }
 
 // CurrentGeneration 查询指定 scope 的当前绑定代际号，若不存在则返回当前全局高水位。
@@ -181,6 +200,11 @@ func (s *BindingGenerationStore) EnsureAndCheck(
 		}
 		return nil
 	})
+	if err == nil && generation >= 1 {
+		if prev, ok := s.highWaterCache.Load(db); !ok || generation > prev.(int64) {
+			s.highWaterCache.Store(db, generation)
+		}
+	}
 	return generation, bumped, err
 }
 
@@ -243,6 +267,9 @@ func (s *BindingGenerationStore) Bump(db *gorm.DB, scopeKey, reason string) (int
 		}
 		return nil
 	})
+	if err == nil && nextGen >= 1 {
+		s.highWaterCache.Store(db, nextGen)
+	}
 	return nextGen, err
 }
 

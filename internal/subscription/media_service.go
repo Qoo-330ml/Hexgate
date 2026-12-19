@@ -287,6 +287,47 @@ func (s *Service) Discover(ctx context.Context, query, kind string, year int) ([
 		}
 	}
 
+	// Batch-load MediaItems, Subscriptions, and Emby shadow episode counts in O(1) queries
+	// instead of 3 queries per card.
+	movieTMDBIDs := make([]int, 0, len(items))
+	tvTMDBIDs := make([]int, 0, len(items))
+	for _, it := range items {
+		if it.TMDBID <= 0 {
+			continue
+		}
+		if it.Kind == "tv" {
+			tvTMDBIDs = append(tvTMDBIDs, it.TMDBID)
+		} else if it.Kind == "movie" {
+			movieTMDBIDs = append(movieTMDBIDs, it.TMDBID)
+		}
+	}
+	mediaByKindTMDB := make(map[string]database.MediaItem, len(items))
+	mediaIDs := make([]uint, 0, len(items))
+	if len(movieTMDBIDs) > 0 {
+		if movies, err := s.store.Subscriptions.ListMediaItemsByTMDBIDs(s.store.DB, "movie", movieTMDBIDs); err == nil {
+			for tid, m := range movies {
+				mediaByKindTMDB[fmt.Sprintf("movie:%d", tid)] = m
+				mediaIDs = append(mediaIDs, m.ID)
+			}
+		}
+	}
+	if len(tvTMDBIDs) > 0 {
+		if tvs, err := s.store.Subscriptions.ListMediaItemsByTMDBIDs(s.store.DB, "tv", tvTMDBIDs); err == nil {
+			for tid, m := range tvs {
+				mediaByKindTMDB[fmt.Sprintf("tv:%d", tid)] = m
+				mediaIDs = append(mediaIDs, m.ID)
+			}
+		}
+	}
+	var subsByMediaID map[uint]database.Subscription
+	if len(mediaIDs) > 0 {
+		subsByMediaID, _ = s.store.Subscriptions.ListSubscriptionsByMediaItemIDs(s.store.DB, mediaIDs)
+	}
+	var embyCountByTMDB map[int]int
+	if len(tvTMDBIDs) > 0 && s.store.EmbyShadowEpisodes != nil {
+		embyCountByTMDB, _ = s.store.EmbyShadowEpisodes.CountByTMDBIDs(s.store.DB, tvTMDBIDs)
+	}
+
 	cards := make([]DiscoverCard, 0, len(items))
 	for _, it := range items {
 		card := DiscoverCard{
@@ -304,17 +345,15 @@ func (s *Service) Discover(ctx context.Context, query, kind string, year int) ([
 			GenreIDs:         it.GenreIDs,
 			VoteAverage:      it.VoteAverage,
 		}
-		if media, err := s.store.Subscriptions.GetMediaItemByTMDB(s.store.DB, it.Kind, it.TMDBID); err == nil && media != nil {
-			if sub, err := s.store.Subscriptions.GetSubscriptionByMediaItemID(s.store.DB, media.ID); err == nil && sub != nil {
+		if media, ok := mediaByKindTMDB[fmt.Sprintf("%s:%d", it.Kind, it.TMDBID)]; ok {
+			if sub, ok2 := subsByMediaID[media.ID]; ok2 {
 				card.Subscribed = true
 				card.SubscriptionID = sub.ID
 				card.SubscriptionState = sub.Status
 			}
 		}
-		if it.Kind == "tv" && s.store.EmbyShadowEpisodes != nil {
-			if eps, err := s.store.EmbyShadowEpisodes.ListEpisodes(s.store.DB, it.TMDBID, 0); err == nil {
-				card.EmbyEpisodeCount = len(eps)
-			}
+		if it.Kind == "tv" && embyCountByTMDB != nil {
+			card.EmbyEpisodeCount = embyCountByTMDB[it.TMDBID]
 		}
 		cards = append(cards, card)
 	}

@@ -381,11 +381,17 @@ func (s *Service) evaluateEpisodePartFollowupWithOrder(
 	}
 
 	ident := mediaIdentityFromDB(media, seasons)
+	prepIdent := matcher.PrepareMediaIdentity(ident)
 	storageID := s.resolveTargetStorageID(sub)
 	storageProvider := ""
 	if s.delivery != nil && storageID != "" {
 		storageProvider = s.delivery.StorageProvider(storageID)
 	}
+	hasDownloader := s.downloaders != nil && s.resolveDownloaderID(sub) != ""
+	resolveSourceType := s.newSourcePluginTypeResolver()
+	ptVerifyMeta := s.ptVerifyRSSMetadata()
+	blacklistedFPs, _ := s.store.Subscriptions.ListBlacklistedFingerprints(s.store.DB, sub.ID)
+	deliveredFPs, deliveredHashes, _ := s.store.Subscriptions.ListDeliveredKeysForSubscription(s.store.DB, sub.ID)
 	lockedBySeason := map[int]string{}
 	for _, w := range partUnits {
 		if _, ok := lockedBySeason[w.SeasonNumber]; !ok {
@@ -421,11 +427,18 @@ func (s *Service) evaluateEpisodePartFollowupWithOrder(
 	const maxPartDetailHydrations = 3
 	for idx := range candidates {
 		cand := candidates[idx]
-		if bl, _ := s.store.Subscriptions.IsCandidateBlacklisted(s.store.DB, sub.ID, cand.Fingerprint); bl {
+		if _, bl := blacklistedFPs[cand.Fingerprint]; bl {
 			continue
 		}
-		if s.hasDeliveredCandidateForSubscription(sub.ID, cand.Fingerprint, cand.InfoHash) {
-			continue
+		if cand.Fingerprint != "" {
+			if _, ok := deliveredFPs[cand.Fingerprint]; ok {
+				continue
+			}
+		}
+		if cand.InfoHash != "" {
+			if _, ok := deliveredHashes[strings.ToLower(strings.TrimSpace(cand.InfoHash))]; ok {
+				continue
+			}
 		}
 		candIn := matcher.CandidateInput{
 			SourceKind:     cand.SourceKind,
@@ -440,11 +453,11 @@ func (s *Service) evaluateEpisodePartFollowupWithOrder(
 			DownloadFactor: cand.DownloadFactor,
 			HitAndRun:      cand.HitAndRun,
 		}
-		parsed := decodeOrParseCandidate(cand, candIn)
+		parsed := decodeOrParseCandidateWithCtx(ctx, cand, candIn)
 		if parsed.IsSeasonPack || parsed.EpisodePartNum <= 0 {
 			continue
 		}
-		idMatch := matcher.MatchIdentity(ident, candIn, parsed)
+		idMatch := matcher.MatchPreparedIdentity(prepIdent, candIn, parsed)
 		if !idMatch.Matched || idMatch.IDConflict {
 			continue
 		}
@@ -466,7 +479,7 @@ func (s *Service) evaluateEpisodePartFollowupWithOrder(
 		var verdict matcher.RuleVerdict
 		if spec != nil {
 			verdict = matcher.EvaluateRuleSet(candIn, parsed, *spec)
-			if needsRuleDetailHydration(cand, *spec, verdict) && detailHydrations < maxPartDetailHydrations && s.ptVerifyRSSMetadata() {
+			if needsRuleDetailHydration(cand, *spec, verdict) && detailHydrations < maxPartDetailHydrations && ptVerifyMeta {
 				detailHydrations++
 				if hydrated, hErr := s.hydrateTorrentCandidateMetadata(ctx, &cand); hErr == nil && hydrated {
 					candidates[idx] = cand
@@ -486,7 +499,7 @@ func (s *Service) evaluateEpisodePartFollowupWithOrder(
 			if !ok || !matcher.Watchable(ident, parsed, smartPolicy.WatchableLanguages) {
 				continue
 			}
-			if cand.SourceKind == "torrent" && (cand.Seeders == nil || cand.HitAndRun == nil) && detailHydrations < maxPartDetailHydrations && s.ptVerifyRSSMetadata() {
+			if cand.SourceKind == "torrent" && (cand.Seeders == nil || cand.HitAndRun == nil) && detailHydrations < maxPartDetailHydrations && ptVerifyMeta {
 				detailHydrations++
 				if hydrated, hErr := s.hydrateTorrentCandidateMetadata(ctx, &cand); hErr == nil && hydrated {
 					candidates[idx] = cand
@@ -517,7 +530,7 @@ func (s *Service) evaluateEpisodePartFollowupWithOrder(
 				continue
 			}
 		}
-		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, s.downloaders != nil && s.resolveDownloaderID(sub) != "", allowPaidLazyUnlock, s.resolveSourcePluginType(cand.SourceInstanceID))
+		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, hasDownloader, allowPaidLazyUnlock, resolveSourceType(cand.SourceInstanceID))
 		if method == "" {
 			continue
 		}

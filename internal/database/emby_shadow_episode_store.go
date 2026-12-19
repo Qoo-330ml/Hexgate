@@ -159,6 +159,29 @@ func (s *EmbyShadowEpisodeStore) SeriesIDsByTMDB(db *gorm.DB, tmdbID int) ([]str
 	return ids, err
 }
 
+// CountByTMDBIDs 批量统计一组 TMDBID 在影子库中的集数，避免 Discover 列表出现 N+1 查询。
+func (s *EmbyShadowEpisodeStore) CountByTMDBIDs(db *gorm.DB, tmdbIDs []int) (map[int]int, error) {
+	out := make(map[int]int, len(tmdbIDs))
+	if db == nil || len(tmdbIDs) == 0 {
+		return out, nil
+	}
+	var rows []struct {
+		TMDBID int `gorm:"column:tmdb_id"`
+		Cnt    int `gorm:"column:cnt"`
+	}
+	if err := db.Model(&EmbyShadowEpisode{}).
+		Select("tmdb_id, COUNT(*) AS cnt").
+		Where("tmdb_id IN ?", tmdbIDs).
+		Group("tmdb_id").
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		out[r.TMDBID] = r.Cnt
+	}
+	return out, nil
+}
+
 func (s *EmbyShadowEpisodeStore) Count(db *gorm.DB) (int64, error) {
 	var count int64
 	err := db.Model(&EmbyShadowEpisode{}).Count(&count).Error

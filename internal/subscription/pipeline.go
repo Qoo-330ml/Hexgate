@@ -197,7 +197,7 @@ func (s *Service) ingestSourceItemsBatch(sourceInstanceID string, items []vfsplu
 		return summary, nil, nil
 	}
 	now := s.now()
-	stored := make([]database.ResourceCandidate, 0, len(items))
+	batch := make([]*database.ResourceCandidate, 0, len(items))
 
 	for _, it := range items {
 		if strings.TrimSpace(it.Title) == "" && strings.TrimSpace(it.DownloadURL) == "" {
@@ -250,7 +250,7 @@ func (s *Service) ingestSourceItemsBatch(sourceInstanceID string, items []vfsplu
 		if !requiresUnlock || it.Unlocked {
 			unlockCost = 0
 		}
-		cand := &database.ResourceCandidate{
+		batch = append(batch, &database.ResourceCandidate{
 			Fingerprint:      ComputeCandidateFingerprint(it),
 			SourceInstanceID: strings.TrimSpace(sourceInstanceID),
 			SourceKind:       kind,
@@ -281,10 +281,28 @@ func (s *Service) ingestSourceItemsBatch(sourceInstanceID string, items []vfsplu
 			ParseVersion:     candidateParseVersion,
 			LastSeenAt:       now,
 			ExpiresAt:        &exp,
+		})
+	}
+	if len(batch) == 0 {
+		return summary, nil, nil
+	}
+	savedBatch, err := s.store.Subscriptions.UpsertCandidatesBatch(s.store.DB, batch)
+	if err == nil {
+		stored := make([]database.ResourceCandidate, 0, len(savedBatch))
+		for _, sc := range savedBatch {
+			if sc != nil {
+				stored = append(stored, *sc)
+			}
 		}
-		saved, err := s.store.Subscriptions.UpsertCandidate(s.store.DB, cand)
-		if err != nil {
-			summary.Warnings = append(summary.Warnings, fmt.Sprintf("候选入池失败(%s): %v", it.Title, err))
+		summary.Upserted = len(stored)
+		return summary, stored, nil
+	}
+	// Fallback to per-item upsert if batch transaction failed so partial items still succeed.
+	stored := make([]database.ResourceCandidate, 0, len(batch))
+	for _, cand := range batch {
+		saved, sErr := s.store.Subscriptions.UpsertCandidate(s.store.DB, cand)
+		if sErr != nil {
+			summary.Warnings = append(summary.Warnings, fmt.Sprintf("候选入池失败(%s): %v", cand.Title, sErr))
 			continue
 		}
 		summary.Upserted++
@@ -465,6 +483,25 @@ func (s *Service) EvaluateSourceFeedDemand() []SourceFeedDemand {
 		accByID[src.ID] = &demandAcc{}
 	}
 
+	subIDs := make([]uint, 0, len(subs))
+	for i := range subs {
+		subIDs = append(subIDs, subs[i].ID)
+	}
+	allWantedRows, wantedErr := s.store.Subscriptions.ListWantedBySubscriptions(s.store.DB, subIDs, true)
+	wantedBySub := make(map[uint][]database.SubscriptionWantedItem, len(subs))
+	if wantedErr == nil {
+		for _, w := range allWantedRows {
+			wantedBySub[w.SubscriptionID] = append(wantedBySub[w.SubscriptionID], w)
+		}
+	}
+
+	var (
+		ruleSetsByID   map[uint]database.SubscriptionRuleSet
+		ruleSetsLoaded bool
+		smartDefaults  matcher.SmartPolicy
+		smartLoaded    bool
+	)
+
 	now := s.now()
 	for i := range subs {
 		sub := &subs[i]
@@ -472,7 +509,16 @@ func (s *Service) EvaluateSourceFeedDemand() []SourceFeedDemand {
 		if len(referenced) == 0 {
 			continue
 		}
-		needsFeed, wakeDate := s.subscriptionNeedsPassiveFeed(sub, now)
+		needsFeed, wakeDate := s.subscriptionNeedsPassiveFeedWithCache(
+			sub,
+			now,
+			wantedBySub[sub.ID],
+			wantedErr,
+			&ruleSetsByID,
+			&ruleSetsLoaded,
+			&smartDefaults,
+			&smartLoaded,
+		)
 		for _, src := range referenced {
 			acc := accByID[src.ID]
 			acc.referenced++
@@ -548,7 +594,23 @@ func (s *Service) subscriptionNeedsPassiveFeed(sub *database.Subscription, now t
 		return false, ""
 	}
 	wanted, err := s.store.Subscriptions.ListWantedBySubscription(s.store.DB, sub.ID, true)
-	if err != nil {
+	return s.subscriptionNeedsPassiveFeedWithCache(sub, now, wanted, err, nil, nil, nil, nil)
+}
+
+func (s *Service) subscriptionNeedsPassiveFeedWithCache(
+	sub *database.Subscription,
+	now time.Time,
+	wanted []database.SubscriptionWantedItem,
+	wantedErr error,
+	ruleSetsByID *map[uint]database.SubscriptionRuleSet,
+	ruleSetsLoaded *bool,
+	smartDefaults *matcher.SmartPolicy,
+	smartLoaded *bool,
+) (bool, string) {
+	if sub == nil {
+		return false, ""
+	}
+	if wantedErr != nil {
 		// Fail-open on DB read error.
 		return true, ""
 	}
@@ -594,13 +656,24 @@ func (s *Service) subscriptionNeedsPassiveFeed(sub *database.Subscription, now t
 		}
 	}
 
-	if sub.UpgradeEnabled && len(fulfilledUnits) > 0 && s.subscriptionHasPendingUpgrade(sub, fulfilledUnits) {
+	if sub.UpgradeEnabled && len(fulfilledUnits) > 0 && s.subscriptionHasPendingUpgradeWithCache(sub, fulfilledUnits, ruleSetsByID, ruleSetsLoaded, smartDefaults, smartLoaded) {
 		return true, ""
 	}
 	return false, earliestWake
 }
 
 func (s *Service) subscriptionHasPendingUpgrade(sub *database.Subscription, fulfilledUnits []database.SubscriptionWantedItem) bool {
+	return s.subscriptionHasPendingUpgradeWithCache(sub, fulfilledUnits, nil, nil, nil, nil)
+}
+
+func (s *Service) subscriptionHasPendingUpgradeWithCache(
+	sub *database.Subscription,
+	fulfilledUnits []database.SubscriptionWantedItem,
+	ruleSetsByID *map[uint]database.SubscriptionRuleSet,
+	ruleSetsLoaded *bool,
+	smartDefaults *matcher.SmartPolicy,
+	smartLoaded *bool,
+) bool {
 	// Extract fulfilled units that actually carry a recognizable quality snapshot
 	// (matching evaluateUpgradeCandidatesWithOrder eligibility).
 	snaps := make([]matcher.QualitySnapshot, 0, len(fulfilledUnits))
@@ -622,8 +695,27 @@ func (s *Service) subscriptionHasPendingUpgrade(sub *database.Subscription, fulf
 		if sub.RuleSetID == nil || *sub.RuleSetID == 0 {
 			return false
 		}
-		rs, err := s.store.Subscriptions.GetRuleSetByID(s.store.DB, *sub.RuleSetID)
-		if err != nil || rs == nil {
+		var rs *database.SubscriptionRuleSet
+		if ruleSetsByID != nil && ruleSetsLoaded != nil {
+			if !*ruleSetsLoaded {
+				*ruleSetsLoaded = true
+				*ruleSetsByID = make(map[uint]database.SubscriptionRuleSet)
+				if rows, err := s.store.Subscriptions.ListRuleSets(s.store.DB); err == nil {
+					for _, row := range rows {
+						(*ruleSetsByID)[row.ID] = row
+					}
+				}
+			}
+			if found, ok := (*ruleSetsByID)[*sub.RuleSetID]; ok {
+				cp := found
+				rs = &cp
+			}
+		} else {
+			if loaded, err := s.store.Subscriptions.GetRuleSetByID(s.store.DB, *sub.RuleSetID); err == nil {
+				rs = loaded
+			}
+		}
+		if rs == nil {
 			return false
 		}
 		view, err := decodeRuleSetStrict(*rs)
@@ -639,7 +731,16 @@ func (s *Service) subscriptionHasPendingUpgrade(sub *database.Subscription, fulf
 	}
 
 	smartPolicy := matcher.DefaultSmartPolicy()
-	if mem, err := s.GetSmartMemory(); err == nil {
+	if smartDefaults != nil && smartLoaded != nil {
+		if !*smartLoaded {
+			*smartLoaded = true
+			*smartDefaults = smartPolicy
+			if mem, err := s.GetSmartMemory(); err == nil {
+				*smartDefaults = mem.Defaults
+			}
+		}
+		smartPolicy = *smartDefaults
+	} else if mem, err := s.GetSmartMemory(); err == nil {
 		smartPolicy = mem.Defaults
 	}
 	if strings.TrimSpace(sub.SmartPolicyJSON) != "" && sub.SmartPolicyJSON != "{}" {
@@ -821,6 +922,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 		if err != nil {
 			return report, err
 		}
+		rememberMediaCandidates(ctx, media.ID, candidates)
 		publicMatched := 0
 		if len(pending) > 0 {
 			matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, pending, candidates, false, prePhaseOrder, prePhaseAllowPaid, prePhaseMaxSourceRank)
@@ -864,6 +966,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 			if err != nil {
 				return report, err
 			}
+			rememberMediaCandidates(ctx, media.ID, candidates)
 			if needHexPoolForPending {
 				matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, pending, candidates, false, deliveryOrder, true, -1)
 				report.MatchedItems += matched
@@ -898,6 +1001,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 		if err != nil {
 			return report, err
 		}
+		rememberMediaCandidates(ctx, media.ID, candidates)
 		if len(pending) > 0 {
 			matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, pending, candidates, false, deliveryOrder, true, -1)
 			report.MatchedItems = matched
@@ -1583,6 +1687,30 @@ func (s *Service) runPassiveMatchForCandidates(ctx context.Context, candidates [
 	if err != nil {
 		return 0, nil
 	}
+	upSubs, _ := s.store.Subscriptions.ListUpgradeEnabledSubscriptions(s.store.DB)
+
+	// Batch preload MediaItems and MediaSeasons across all active + upgrade subscriptions
+	// to eliminate 2*N per-subscription DB queries on every passive ingest batch.
+	mediaIDSet := make(map[uint]struct{}, len(subs)+len(upSubs))
+	mediaIDs := make([]uint, 0, len(subs)+len(upSubs))
+	addMediaID := func(id uint) {
+		if id == 0 {
+			return
+		}
+		if _, ok := mediaIDSet[id]; !ok {
+			mediaIDSet[id] = struct{}{}
+			mediaIDs = append(mediaIDs, id)
+		}
+	}
+	for i := range subs {
+		addMediaID(subs[i].MediaItemID)
+	}
+	for i := range upSubs {
+		addMediaID(upSubs[i].MediaItemID)
+	}
+	mediaByID, _ := s.store.Subscriptions.ListMediaItemsByIDs(s.store.DB, mediaIDs)
+	seasonsByMediaID, _ := s.store.Subscriptions.ListMediaSeasonsByMediaIDs(s.store.DB, mediaIDs)
+
 	seenSub := make(map[uint]bool, len(subs))
 	totalDispatched := 0
 	var warnings []string
@@ -1593,11 +1721,12 @@ func (s *Service) runPassiveMatchForCandidates(ctx context.Context, candidates [
 			continue
 		}
 		seenSub[sub.ID] = true
-		media, mErr := s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
-		if mErr != nil {
+		mediaVal, ok := mediaByID[sub.MediaItemID]
+		if !ok {
 			continue
 		}
-		seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, media.ID)
+		media := &mediaVal
+		seasons := seasonsByMediaID[media.ID]
 		dispatched := 0
 		if pending, pErr := s.pendingWantedItems(sub.ID); pErr == nil && len(pending) > 0 {
 			_, d, _, warns := s.evaluateAndDispatchCandidates(ctx, sub, media, seasons, pending, filtered, false)
@@ -1619,27 +1748,26 @@ func (s *Service) runPassiveMatchForCandidates(ctx context.Context, candidates [
 		}
 	}
 	// Also inspect completed subscriptions that have upgrade_enabled=true so high-spec releases upgrade seamlessly.
-	if upSubs, uErr := s.store.Subscriptions.ListUpgradeEnabledSubscriptions(s.store.DB); uErr == nil {
-		for i := range upSubs {
-			sub := &upSubs[i]
-			if seenSub[sub.ID] {
-				continue
-			}
-			filtered := s.filterCandidatesForSubscription(sub, candidates)
-			if len(filtered) == 0 {
-				continue
-			}
-			media, mErr := s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
-			if mErr != nil {
-				continue
-			}
-			seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, media.ID)
-			d, _, warns := s.evaluateUpgradeCandidates(ctx, sub, media, seasons, filtered)
-			totalDispatched += d
-			warnings = append(warnings, warns...)
-			if d > 0 {
-				s.recomputeStatusNow(sub, media, seasons)
-			}
+	for i := range upSubs {
+		sub := &upSubs[i]
+		if seenSub[sub.ID] {
+			continue
+		}
+		filtered := s.filterCandidatesForSubscription(sub, candidates)
+		if len(filtered) == 0 {
+			continue
+		}
+		mediaVal, ok := mediaByID[sub.MediaItemID]
+		if !ok {
+			continue
+		}
+		media := &mediaVal
+		seasons := seasonsByMediaID[media.ID]
+		d, _, warns := s.evaluateUpgradeCandidates(ctx, sub, media, seasons, filtered)
+		totalDispatched += d
+		warnings = append(warnings, warns...)
+		if d > 0 {
+			s.recomputeStatusNow(sub, media, seasons)
 		}
 	}
 	return totalDispatched, warnings
@@ -1687,11 +1815,16 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 	sourceRankMap, _, customSourceOrder := s.subscriptionSourcePriorityMap(sub)
 
 	ident := mediaIdentityFromDB(media, seasons)
+	prepIdent := matcher.PrepareMediaIdentity(ident)
 	storageID := s.resolveTargetStorageID(sub)
 	storageProvider := ""
 	if s.delivery != nil && storageID != "" {
 		storageProvider = s.delivery.StorageProvider(storageID)
 	}
+	hasDownloader := s.downloaders != nil && s.resolveDownloaderID(sub) != ""
+	resolveSourceType := s.newSourcePluginTypeResolver()
+	ptVerifyMeta := s.ptVerifyRSSMetadata()
+	blacklistedFPs, _ := s.store.Subscriptions.ListBlacklistedFingerprints(s.store.DB, sub.ID)
 
 	allWanted, _ := s.store.Subscriptions.ListWantedBySubscription(s.store.DB, sub.ID, true)
 	importLead := estimateImportLeadTime(allWanted)
@@ -1730,12 +1863,16 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 
 	scored := make([]scoredCandidate, 0, 16)
 	rawTitleByUnit := map[uint]string{}
+	type episodeEvidenceMax struct {
+		maxEp int
+		title string
+	}
+	observedEvidence := map[int]episodeEvidenceMax{}
 	detailHydrations := 0
 	const maxDetailHydrationsPerEval = 3
 	for idx := range candidates {
 		cand := candidates[idx]
-		blacklisted, _ := s.store.Subscriptions.IsCandidateBlacklisted(s.store.DB, sub.ID, cand.Fingerprint)
-		if blacklisted {
+		if _, bl := blacklistedFPs[cand.Fingerprint]; bl {
 			continue
 		}
 		candIn := matcher.CandidateInput{
@@ -1751,14 +1888,28 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 			DownloadFactor: cand.DownloadFactor,
 			HitAndRun:      cand.HitAndRun,
 		}
-		parsed := decodeOrParseCandidate(cand, candIn)
-		idMatch := matcher.MatchIdentity(ident, candIn, parsed)
+		parsed := decodeOrParseCandidateWithCtx(ctx, cand, candIn)
+		idMatch := matcher.MatchPreparedIdentity(prepIdent, candIn, parsed)
 		if !idMatch.Matched || idMatch.IDConflict {
 			continue
 		}
 
-		// Collect domestic drama episode evidence whenever a candidate announces higher episode numbers.
-		s.collectEpisodeEvidenceFromParsed(sub, seasons, parsed, cand.Title)
+		// Accumulate highest observed episode per season in memory; flush once after the loop.
+		if media.Kind == "tv" {
+			sn := parsed.Season
+			if sn <= 0 {
+				sn = 1
+			}
+			maxEp := parsed.MaxEpisodeHint
+			for _, ep := range parsed.Episodes {
+				if ep > maxEp {
+					maxEp = ep
+				}
+			}
+			if maxEp > observedEvidence[sn].maxEp {
+				observedEvidence[sn] = episodeEvidenceMax{maxEp: maxEp, title: cand.Title}
+			}
+		}
 
 		units := matchCandidateToPendingUnits(media.Kind, cand, parsed, idMatch, seasons, pending)
 		if len(units) == 0 {
@@ -1771,7 +1922,7 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 		if spec != nil {
 			verdict = matcher.EvaluateRuleSet(candIn, parsed, *spec)
 			needsHydration := needsRuleDetailHydration(cand, *spec, verdict)
-			if needsHydration && detailHydrations < maxDetailHydrationsPerEval && s.ptVerifyRSSMetadata() {
+			if needsHydration && detailHydrations < maxDetailHydrationsPerEval && ptVerifyMeta {
 				detailHydrations++
 				if hydrated, hErr := s.hydrateTorrentCandidateMetadata(ctx, &cand); hErr == nil && hydrated {
 					candidates[idx] = cand
@@ -1800,7 +1951,7 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 				}
 				continue
 			}
-			if cand.SourceKind == "torrent" && (cand.Seeders == nil || cand.HitAndRun == nil) && detailHydrations < maxDetailHydrationsPerEval && s.ptVerifyRSSMetadata() {
+			if cand.SourceKind == "torrent" && (cand.Seeders == nil || cand.HitAndRun == nil) && detailHydrations < maxDetailHydrationsPerEval && ptVerifyMeta {
 				detailHydrations++
 				if hydrated, hErr := s.hydrateTorrentCandidateMetadata(ctx, &cand); hErr == nil && hydrated {
 					candidates[idx] = cand
@@ -1836,7 +1987,7 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 				continue
 			}
 		}
-		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, s.downloaders != nil && s.resolveDownloaderID(sub) != "", allowPaidLazyUnlock, s.resolveSourcePluginType(cand.SourceInstanceID))
+		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, hasDownloader, allowPaidLazyUnlock, resolveSourceType(cand.SourceInstanceID))
 		if method == "" {
 			continue
 		}
@@ -1852,6 +2003,23 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 			tierRank:     tierRank,
 			sourceRank:   srcRank,
 		})
+	}
+	if len(observedEvidence) > 0 {
+		existingEv := unmarshalEpisodeEvidence(sub.EpisodeEvidenceJSON)
+		updatedAny := false
+		for sn, obs := range observedEvidence {
+			if obs.maxEp <= existingEv[sn].SiteEpisode {
+				continue
+			}
+			if err := s.RecordEpisodeEvidence(sub.ID, sn, obs.maxEp, obs.title, 0); err == nil {
+				updatedAny = true
+			}
+		}
+		if updatedAny {
+			if refreshed, err := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, sub.ID); err == nil {
+				sub.EpisodeEvidenceJSON = refreshed.EpisodeEvidenceJSON
+			}
+		}
 	}
 
 	// Sort by explicit custom source priority first (when sub.SourceIDsJSON is ordered),
@@ -1905,10 +2073,14 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 					facts = cached
 				} else {
 					if !historyLoaded {
-						historyPool, _ = s.listCandidatesForMedia(media, seasons, 1000)
+						if memoPool, ok := lookupMediaCandidates(ctx, media.ID); ok {
+							historyPool = memoPool
+						} else {
+							historyPool, _ = s.listCandidatesForMedia(media, seasons, 1000)
+						}
 						historyLoaded = true
 					}
-					facts = collectReleaseFacts(ident, w.SeasonNumber, historyPool)
+					facts = collectReleaseFactsWithCtx(ctx, prepIdent, w.SeasonNumber, historyPool)
 					historyBySeason[w.SeasonNumber] = facts
 				}
 			}
@@ -2355,8 +2527,8 @@ func (s *Service) executeCloudDelivery(
 
 		s.stampActivePartsOnWanted(claimedIDs, sc, nil, units)
 		now := s.now()
-		for _, id := range claimedIDs {
-			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", id).Updates(map[string]any{
+		if len(claimedIDs) > 0 {
+			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", claimedIDs).Updates(map[string]any{
 				"active_attempt_id": attempt.ID,
 				"grabbed_at":        &now,
 				"updated_at":        now,
@@ -3028,8 +3200,10 @@ type shareListMemoKey struct{}
 type bypassStaticShareCacheKey struct{}
 
 type shareListMemo struct {
-	mu    sync.Mutex
-	items map[string]cachedShareListEntry
+	mu        sync.Mutex
+	items     map[string]cachedShareListEntry
+	parsed    map[string]matcher.ParsedCandidate
+	mediaPool map[uint][]database.ResourceCandidate
 }
 
 func withShareListMemo(ctx context.Context) context.Context {
@@ -3040,8 +3214,63 @@ func withShareListMemo(ctx context.Context) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, shareListMemoKey{}, &shareListMemo{
-		items: make(map[string]cachedShareListEntry),
+		items:     make(map[string]cachedShareListEntry),
+		parsed:    make(map[string]matcher.ParsedCandidate, 64),
+		mediaPool: make(map[uint][]database.ResourceCandidate, 4),
 	})
+}
+
+func rememberMediaCandidates(ctx context.Context, mediaID uint, candidates []database.ResourceCandidate) {
+	if ctx == nil || mediaID == 0 {
+		return
+	}
+	memo, ok := ctx.Value(shareListMemoKey{}).(*shareListMemo)
+	if !ok || memo == nil {
+		return
+	}
+	memo.mu.Lock()
+	memo.mediaPool[mediaID] = candidates
+	memo.mu.Unlock()
+}
+
+func lookupMediaCandidates(ctx context.Context, mediaID uint) ([]database.ResourceCandidate, bool) {
+	if ctx == nil || mediaID == 0 {
+		return nil, false
+	}
+	memo, ok := ctx.Value(shareListMemoKey{}).(*shareListMemo)
+	if !ok || memo == nil {
+		return nil, false
+	}
+	memo.mu.Lock()
+	cands, found := memo.mediaPool[mediaID]
+	memo.mu.Unlock()
+	return cands, found
+}
+
+func decodeOrParseCandidateWithCtx(ctx context.Context, cand database.ResourceCandidate, in matcher.CandidateInput) matcher.ParsedCandidate {
+	if ctx == nil {
+		return decodeOrParseCandidate(cand, in)
+	}
+	memo, ok := ctx.Value(shareListMemoKey{}).(*shareListMemo)
+	if !ok || memo == nil {
+		return decodeOrParseCandidate(cand, in)
+	}
+	key := cand.Fingerprint
+	if key == "" {
+		key = cand.Title + "\x00" + cand.Subtitle
+	}
+	memo.mu.Lock()
+	if p, hit := memo.parsed[key]; hit {
+		memo.mu.Unlock()
+		return p
+	}
+	memo.mu.Unlock()
+
+	p := decodeOrParseCandidate(cand, in)
+	memo.mu.Lock()
+	memo.parsed[key] = p
+	memo.mu.Unlock()
+	return p
 }
 
 // WithBypassStaticShareCache marks a context so process-level static share_list caches
@@ -3209,6 +3438,34 @@ func (s *Service) rememberGrabbedMutableShare(sub *database.Subscription, media 
 	sub.PinnedSharesJSON = mustMarshalJSON(next, "[]")
 	if s.store != nil && s.store.Subscriptions != nil {
 		_ = s.store.Subscriptions.SaveSubscription(s.store.DB, sub)
+	}
+}
+
+func (s *Service) newSourcePluginTypeResolver() func(sourceInstanceID string) string {
+	cache := map[string]string{}
+	if s.sources != nil {
+		for _, src := range s.sources.ListActiveSources() {
+			if id := strings.ToLower(strings.TrimSpace(src.ID)); id != "" {
+				cache[id] = strings.ToLower(strings.TrimSpace(src.PluginType))
+			}
+		}
+	}
+	return func(sourceInstanceID string) string {
+		id := strings.ToLower(strings.TrimSpace(sourceInstanceID))
+		if id == "" {
+			return ""
+		}
+		if pt, ok := cache[id]; ok {
+			return pt
+		}
+		pt := ""
+		if cfg := s.currentConfig(); cfg != nil {
+			if inst := cfg.FindPluginInstance(sourceInstanceID); inst != nil {
+				pt = strings.ToLower(strings.TrimSpace(inst.Type))
+			}
+		}
+		cache[id] = pt
+		return pt
 	}
 }
 

@@ -306,12 +306,18 @@ func (s *Service) UpdateSmartMemory(view SmartMemoryView) (*SmartMemoryView, err
 // ---- Rule Sets ----
 
 func (s *Service) ListRuleSets() ([]RuleSetView, error) {
-	if err := s.EnsureDefaultRuleSets(); err != nil {
-		return nil, err
-	}
 	rows, err := s.store.Subscriptions.ListRuleSets(s.store.DB)
 	if err != nil {
 		return nil, err
+	}
+	if len(rows) == 0 {
+		if err := s.EnsureDefaultRuleSets(); err != nil {
+			return nil, err
+		}
+		rows, err = s.store.Subscriptions.ListRuleSets(s.store.DB)
+		if err != nil {
+			return nil, err
+		}
 	}
 	out := make([]RuleSetView, 0, len(rows))
 	for _, r := range rows {
@@ -1115,15 +1121,41 @@ func (s *Service) IngestAndEvaluateCandidate(cand matcher.CandidateInput) (*data
 	if err != nil {
 		return saved, nil, err
 	}
+	if len(subs) == 0 {
+		return saved, nil, nil
+	}
 	mem, _ := s.GetSmartMemory()
+
+	mediaIDs := make([]uint, 0, len(subs))
+	needRuleSets := false
+	for _, sub := range subs {
+		if sub.MediaItemID > 0 {
+			mediaIDs = append(mediaIDs, sub.MediaItemID)
+		}
+		if sub.SelectionMode == database.SelectionModeRule && sub.RuleSetID != nil {
+			needRuleSets = true
+		}
+	}
+	mediaByID, _ := s.store.Subscriptions.ListMediaItemsByIDs(s.store.DB, mediaIDs)
+	seasonsByMediaID, _ := s.store.Subscriptions.ListMediaSeasonsByMediaIDs(s.store.DB, mediaIDs)
+	var ruleSetByID map[uint]database.SubscriptionRuleSet
+	if needRuleSets {
+		if ruleRows, rErr := s.store.Subscriptions.ListRuleSets(s.store.DB); rErr == nil {
+			ruleSetByID = make(map[uint]database.SubscriptionRuleSet, len(ruleRows))
+			for _, rr := range ruleRows {
+				ruleSetByID[rr.ID] = rr
+			}
+		}
+	}
 
 	var results []CandidateEvaluationResult
 	for _, sub := range subs {
-		media, err := s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
-		if err != nil {
+		mediaVal, ok := mediaByID[sub.MediaItemID]
+		if !ok {
 			continue
 		}
-		seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, media.ID)
+		media := &mediaVal
+		seasons := seasonsByMediaID[media.ID]
 		identity := mediaIdentityFromDB(media, seasons)
 		idMatch := matcher.MatchIdentity(identity, cand, parsed)
 		if !idMatch.Matched || idMatch.IDConflict {
@@ -1149,8 +1181,8 @@ func (s *Service) IngestAndEvaluateCandidate(cand matcher.CandidateInput) (*data
 			Parsed:         parsed,
 		}
 		if sub.SelectionMode == database.SelectionModeRule && sub.RuleSetID != nil {
-			if ruleRow, err := s.store.Subscriptions.GetRuleSetByID(s.store.DB, *sub.RuleSetID); err == nil {
-				rv := decodeRuleSet(*ruleRow)
+			if ruleRow, ok := ruleSetByID[*sub.RuleSetID]; ok {
+				rv := decodeRuleSet(ruleRow)
 				v := matcher.EvaluateRuleSet(cand, parsed, rv.Spec)
 				eval.Verdict = &v
 			}
@@ -1516,17 +1548,13 @@ func (s *Service) refreshWaitingUnitsOnPolicyChange(sub *database.Subscription, 
 		waitHrs = nextPol.MovieWaitHours
 	}
 
+	resetIDs := make([]uint, 0, len(wanted))
 	for _, w := range wanted {
 		if w.Status != database.WantedStatusWaiting && w.Status != database.WantedStatusAwaitingSubtitles {
 			continue
 		}
 		if fullReset || (w.Status == database.WantedStatusWaiting && (waitHrs <= 0 || isBackfillRelease(media.Kind, w.AirDate, now))) {
-			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(map[string]any{
-				"status":               database.WantedStatusWanted,
-				"selection_state_json": "",
-				"next_search_at":       &now,
-				"updated_at":           now,
-			}).Error
+			resetIDs = append(resetIDs, w.ID)
 			continue
 		}
 		if w.Status != database.WantedStatusWaiting {
@@ -1534,12 +1562,7 @@ func (s *Service) refreshWaitingUnitsOnPolicyChange(sub *database.Subscription, 
 		}
 		sel := decodeSelectionState(w.SelectionStateJSON)
 		if sel == nil || sel.AnchorAt == nil || sel.AnchorAt.IsZero() {
-			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(map[string]any{
-				"status":               database.WantedStatusWanted,
-				"selection_state_json": "",
-				"next_search_at":       &now,
-				"updated_at":           now,
-			}).Error
+			resetIDs = append(resetIDs, w.ID)
 			continue
 		}
 		deadline := sel.AnchorAt.UTC().Add(time.Duration(waitHrs) * time.Hour)
@@ -1547,12 +1570,7 @@ func (s *Service) refreshWaitingUnitsOnPolicyChange(sub *database.Subscription, 
 			deadline = sel.Prediction.End.UTC()
 		}
 		if !now.Before(deadline) {
-			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(map[string]any{
-				"status":               database.WantedStatusWanted,
-				"selection_state_json": "",
-				"next_search_at":       &now,
-				"updated_at":           now,
-			}).Error
+			resetIDs = append(resetIDs, w.ID)
 			continue
 		}
 		expImport := deadline.Add(importLead)
@@ -1569,6 +1587,14 @@ func (s *Service) refreshWaitingUnitsOnPolicyChange(sub *database.Subscription, 
 		_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(map[string]any{
 			"selection_state_json": encodeSelectionState(sel),
 			"next_search_at":       &nextCheck,
+			"updated_at":           now,
+		}).Error
+	}
+	if len(resetIDs) > 0 {
+		_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", resetIDs).Updates(map[string]any{
+			"status":               database.WantedStatusWanted,
+			"selection_state_json": "",
+			"next_search_at":       &now,
 			"updated_at":           now,
 		}).Error
 	}

@@ -96,6 +96,8 @@ func (s *Service) SyncScheduleObligations(
 
 	epNames := buildEpisodeNameMap(seasons)
 	platform := extractPrimaryPlatform(media.StudiosJSON)
+	batch := make([]database.SubscriptionScheduleObligation, 0, len(wanted))
+	wantedIDByKey := make(map[unitKey]uint, len(wanted))
 	for _, w := range wanted {
 		if !w.InScope {
 			continue
@@ -115,27 +117,36 @@ func (s *Service) SyncScheduleObligations(
 		} else if airDate <= todayStr {
 			status = database.ScheduleObligationStatusAired
 		}
-		epName := epNames[unitKey{Season: w.SeasonNumber, Episode: w.EpisodeNumber}]
-		saved, rescheduled, err := s.store.ScheduleObligations.UpsertObligation(s.store.DB, &database.SubscriptionScheduleObligation{
+		key := unitKey{Season: w.SeasonNumber, Episode: w.EpisodeNumber}
+		wantedIDByKey[key] = w.ID
+		batch = append(batch, database.SubscriptionScheduleObligation{
 			SubscriptionID: sub.ID,
 			MediaItemID:    media.ID,
 			SeasonNumber:   w.SeasonNumber,
 			EpisodeNumber:  w.EpisodeNumber,
-			EpisodeName:    epName,
+			EpisodeName:    epNames[key],
 			AirDate:        airDate,
 			AirAt:          airAt,
 			Platform:       platform,
 			Confidence:     "tmdb",
 			Status:         status,
-		}, now, "metadata_refresh")
-		if err == nil && rescheduled && saved != nil {
-			wID := w.ID
+		})
+	}
+	rescheduledRows, err := s.store.ScheduleObligations.UpsertObligationsBatch(s.store.DB, sub.ID, batch, now, "metadata_refresh")
+	if err == nil {
+		for _, saved := range rescheduledRows {
+			key := unitKey{Season: saved.SeasonNumber, Episode: saved.EpisodeNumber}
+			var wIDPtr *uint
+			if id := wantedIDByKey[key]; id > 0 {
+				wID := id
+				wIDPtr = &wID
+			}
 			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 				SubscriptionID: sub.ID,
-				WantedItemID:   &wID,
+				WantedItemID:   wIDPtr,
 				EventType:      "schedule_rescheduled",
-				DedupeKey:      fmt.Sprintf("ep_resched:%d:s%de%d:%s", sub.ID, w.SeasonNumber, w.EpisodeNumber, saved.AirDate),
-				Summary:        fmt.Sprintf("排播改期 S%02dE%02d：%s → %s（累计改期 %d 次）", w.SeasonNumber, w.EpisodeNumber, saved.PreviousAirDate, saved.AirDate, saved.RescheduledCount),
+				DedupeKey:      fmt.Sprintf("ep_resched:%d:s%de%d:%s", sub.ID, saved.SeasonNumber, saved.EpisodeNumber, saved.AirDate),
+				Summary:        fmt.Sprintf("排播改期 S%02dE%02d：%s → %s（累计改期 %d 次）", saved.SeasonNumber, saved.EpisodeNumber, saved.PreviousAirDate, saved.AirDate, saved.RescheduledCount),
 			})
 		}
 	}

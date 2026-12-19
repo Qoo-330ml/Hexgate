@@ -6,7 +6,6 @@ import (
 	"errors"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -42,15 +41,14 @@ func BuildLogAnomalyFingerprint(category, action, message string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-type LogAnomalyThrottleStore struct {
-	mu sync.Mutex
-}
+type LogAnomalyThrottleStore struct{}
 
 func NewLogAnomalyThrottleStore() *LogAnomalyThrottleStore { return &LogAnomalyThrottleStore{} }
 
 // Evaluate 判断该异常指纹当前是否允许发送告警通知：
 // - 首次触发或冷却期已过：允许发送，并返回上一冷却周期内被折叠的同类告警条数 suppressedBefore；
 // - 处于冷却期内：累加 suppressed_count 并抑制发送，返回 allow=false。
+// 使用 SQLite 事务与忙等待重试代替 Go 全局锁，避免数据库写争用时阻塞所有并发错误日志协程。
 func (s *LogAnomalyThrottleStore) Evaluate(
 	db *gorm.DB,
 	fingerprint, category, sampleTitle string,
@@ -73,63 +71,67 @@ func (s *LogAnomalyThrottleStore) Evaluate(
 		title = string([]rune(title)[:200])
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	allow = true
+	txErr := RetryTransactionOnBusy(contextFromDB(db), db, func(tx *gorm.DB) error {
+		allow = true
+		suppressedBefore = 0
 
-	var rec LogAnomalyThrottle
-	findErr := db.Where("fingerprint = ?", fp).First(&rec).Error
-	if errors.Is(findErr, gorm.ErrRecordNotFound) {
-		rec = LogAnomalyThrottle{
-			Fingerprint:     fp,
-			Category:        cat,
-			SampleTitle:     title,
-			SuppressedCount: 0,
-			FirstSeenAt:     now,
-			LastSeenAt:      now,
-			LastNotifiedAt:  now,
-			CooldownUntil:   now.Add(cooldown),
-			UpdatedAt:       now,
+		var rec LogAnomalyThrottle
+		findErr := tx.Where("fingerprint = ?", fp).First(&rec).Error
+		if errors.Is(findErr, gorm.ErrRecordNotFound) {
+			rec = LogAnomalyThrottle{
+				Fingerprint:     fp,
+				Category:        cat,
+				SampleTitle:     title,
+				SuppressedCount: 0,
+				FirstSeenAt:     now,
+				LastSeenAt:      now,
+				LastNotifiedAt:  now,
+				CooldownUntil:   now.Add(cooldown),
+				UpdatedAt:       now,
+			}
+			createErr := tx.Create(&rec).Error
+			if createErr == nil {
+				return nil
+			}
+			// 并发首次插入唯一键冲突时回退为读取现有记录并按正常冷却路径更新。
+			if reReadErr := tx.Where("fingerprint = ?", fp).First(&rec).Error; reReadErr != nil {
+				return createErr
+			}
+		} else if findErr != nil {
+			return findErr
 		}
-		if createErr := db.Create(&rec).Error; createErr != nil {
-			return true, 0, createErr
-		}
-		return true, 0, nil
-	}
-	if findErr != nil {
-		return true, 0, findErr
-	}
 
-	if now.Before(rec.CooldownUntil) {
-		rec.SuppressedCount++
-		rec.LastSeenAt = now
-		if title != "" {
-			rec.SampleTitle = title
+		if now.Before(rec.CooldownUntil) {
+			rec.SuppressedCount++
+			rec.LastSeenAt = now
+			if title != "" {
+				rec.SampleTitle = title
+			}
+			rec.UpdatedAt = now
+			allow = false
+			suppressedBefore = rec.SuppressedCount
+			return tx.Model(&rec).Updates(map[string]any{
+				"suppressed_count": rec.SuppressedCount,
+				"last_seen_at":     rec.LastSeenAt,
+				"sample_title":     rec.SampleTitle,
+				"updated_at":       rec.UpdatedAt,
+			}).Error
 		}
-		rec.UpdatedAt = now
-		if saveErr := db.Model(&rec).Updates(map[string]any{
-			"suppressed_count": rec.SuppressedCount,
-			"last_seen_at":     rec.LastSeenAt,
-			"sample_title":     rec.SampleTitle,
-			"updated_at":       rec.UpdatedAt,
-		}).Error; saveErr != nil {
-			return false, rec.SuppressedCount, saveErr
-		}
-		return false, rec.SuppressedCount, nil
-	}
 
-	suppressedBefore = rec.SuppressedCount
-	if saveErr := db.Model(&rec).Updates(map[string]any{
-		"category":         cat,
-		"sample_title":     title,
-		"suppressed_count": 0,
-		"last_seen_at":     now,
-		"last_notified_at": now,
-		"cooldown_until":   now.Add(cooldown),
-		"updated_at":       now,
-	}).Error; saveErr != nil {
-		return true, suppressedBefore, saveErr
-	}
-	return true, suppressedBefore, nil
+		allow = true
+		suppressedBefore = rec.SuppressedCount
+		return tx.Model(&rec).Updates(map[string]any{
+			"category":         cat,
+			"sample_title":     title,
+			"suppressed_count": 0,
+			"last_seen_at":     now,
+			"last_notified_at": now,
+			"cooldown_until":   now.Add(cooldown),
+			"updated_at":       now,
+		}).Error
+	})
+	return allow, suppressedBefore, txErr
 }
 
 func (s *LogAnomalyThrottleStore) ListRecent(db *gorm.DB, limit int) ([]LogAnomalyThrottle, error) {

@@ -18,6 +18,17 @@ var baselineCustomIndexes = []string{
 	`CREATE INDEX IF NOT EXISTS idx_system_logs_category_created ON system_logs(category, created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_system_logs_level_created ON system_logs(level, created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_system_logs_visible_created ON system_logs(created_at) WHERE category <> 'playback_route'`,
+	`CREATE INDEX IF NOT EXISTS idx_candidates_last_seen ON resource_candidates(last_seen_at DESC, id DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_candidates_created ON resource_candidates(created_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_attempts_sub_bl_fp ON subscription_attempts(subscription_id, blacklisted, candidate_fingerprint)`,
+	`CREATE INDEX IF NOT EXISTS idx_attempts_sub_method_hash ON subscription_attempts(subscription_id, delivery_method, info_hash)`,
+	`CREATE INDEX IF NOT EXISTS idx_activities_sub_dedupe_updated ON subscription_activities(subscription_id, dedupe_key, updated_at DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_activities_sub_updated ON subscription_activities(subscription_id, updated_at DESC, id DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_activities_created ON subscription_activities(created_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_organizer_records_tmdb_type_status ON organizer_records(tmdb_id, media_type, status, updated_at DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_upload_records_created ON upload_records(created_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_strm_task_records_created ON strm_task_records(created_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_transfer_logs_created ON transfer_logs(created_at)`,
 }
 
 // RepairCurrentSchema ensures all current tables, columns, and indexes exist

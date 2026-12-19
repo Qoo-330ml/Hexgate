@@ -187,9 +187,10 @@ type ResourceCandidate struct {
 	Provider         string     `gorm:"size:64;index:idx_candidates_provider" json:"provider"`
 	Category         string     `gorm:"size:32" json:"category"`
 	ExternalID       string     `gorm:"size:256" json:"external_id"`
-	Title            string     `gorm:"size:512;not null" json:"title"`
-	Subtitle         string     `gorm:"size:512" json:"subtitle"`
-	DetailURL        string     `gorm:"size:1024" json:"detail_url"`
+	Title             string     `gorm:"size:512;not null" json:"title"`
+	Subtitle          string     `gorm:"size:512" json:"subtitle"`
+	CompactSearchText string     `gorm:"size:1024;default:''" json:"-"`
+	DetailURL         string     `gorm:"size:1024" json:"detail_url"`
 	DownloadURL      string     `gorm:"size:2048" json:"download_url"`
 	ReceiveCode      string     `gorm:"size:64" json:"receive_code"`
 	SHA1             string     `gorm:"size:64;index:idx_candidates_sha1" json:"sha1"`

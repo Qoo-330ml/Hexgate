@@ -137,10 +137,24 @@ func (s *MediaSegmentStore) Stats(db *gorm.DB) (MediaSegmentStats, error) {
 	if db == nil {
 		return st, nil
 	}
-	_ = db.Model(&MediaSegment{}).Count(&st.TotalSegments).Error
-	_ = db.Model(&MediaSegment{}).Where("status = ?", "ok").Count(&st.OKCount).Error
-	_ = db.Model(&MediaSegment{}).Where("status = ?", "missing").Count(&st.MissingCount).Error
-	_ = db.Model(&MediaSegment{}).Where("status = ?", "anomaly").Count(&st.AnomalyCount).Error
+	var agg struct {
+		Total   int64
+		OK      int64
+		Missing int64
+		Anomaly int64
+	}
+	_ = db.Model(&MediaSegment{}).
+		Select(
+			"COUNT(*) AS total, " +
+				"COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0) AS ok, " +
+				"COALESCE(SUM(CASE WHEN status = 'missing' THEN 1 ELSE 0 END), 0) AS missing, " +
+				"COALESCE(SUM(CASE WHEN status = 'anomaly' THEN 1 ELSE 0 END), 0) AS anomaly",
+		).
+		Scan(&agg).Error
+	st.TotalSegments = agg.Total
+	st.OKCount = agg.OK
+	st.MissingCount = agg.Missing
+	st.AnomalyCount = agg.Anomaly
 	_ = db.Model(&MediaSeasonIntroMark{}).Count(&st.ManualMarks).Error
 	_ = db.Model(&SegmentBackfillQueue{}).Where("status IN ?", []string{"pending", "processing"}).Count(&st.PendingQueue).Error
 	return st, nil

@@ -43,6 +43,11 @@ func (s *Service) PollOrganizingWanted(ctx context.Context) (*OrganizingPollRepo
 	now := s.now()
 
 	subStatusCache := make(map[uint]string)
+	type cachedPipelineJobResult struct {
+		state PipelineJobState
+		err   error
+	}
+	jobStateCache := make(map[uint]cachedPipelineJobResult)
 	for i := range items {
 		w := items[i]
 		if w.PipelineJobID == nil || *w.PipelineJobID == 0 {
@@ -61,9 +66,18 @@ func (s *Service) PollOrganizingWanted(ctx context.Context) (*OrganizingPollRepo
 			continue
 		}
 		rep.Checked++
-		state, cErr := upgrader.CheckMediaPipelineJob(ctx, *w.PipelineJobID)
+		jobID := *w.PipelineJobID
+		jobRes, jobCached := jobStateCache[jobID]
+		if !jobCached {
+			st, err := upgrader.CheckMediaPipelineJob(ctx, jobID)
+			jobRes = cachedPipelineJobResult{state: st, err: err}
+			jobStateCache[jobID] = jobRes
+		}
+		state, cErr := jobRes.state, jobRes.err
 		if cErr != nil {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("查询整理流水线 #%d 失败: %v", *w.PipelineJobID, cErr))
+			if !jobCached {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("查询整理流水线 #%d 失败: %v", jobID, cErr))
+			}
 			continue
 		}
 
@@ -284,11 +298,16 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 	}
 
 	ident := mediaIdentityFromDB(media, seasons)
+	prepIdent := matcher.PrepareMediaIdentity(ident)
 	storageID := s.resolveTargetStorageID(sub)
 	storageProvider := ""
 	if s.delivery != nil && storageID != "" {
 		storageProvider = s.delivery.StorageProvider(storageID)
 	}
+	hasDownloader := s.downloaders != nil && s.resolveDownloaderID(sub) != ""
+	resolveSourceType := s.newSourcePluginTypeResolver()
+	ptVerifyMeta := s.ptVerifyRSSMetadata()
+	blacklistedFPs, _ := s.store.Subscriptions.ListBlacklistedFingerprints(s.store.DB, sub.ID)
 
 	var ruleView *RuleSetView
 	if sub.SelectionMode == database.SelectionModeRule {
@@ -319,7 +338,7 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 	const maxUpgradeDetailHydrations = 3
 	for idx := range candidates {
 		cand := candidates[idx]
-		if bl, _ := s.store.Subscriptions.IsCandidateBlacklisted(s.store.DB, sub.ID, cand.Fingerprint); bl {
+		if _, bl := blacklistedFPs[cand.Fingerprint]; bl {
 			continue
 		}
 		candIn := matcher.CandidateInput{
@@ -335,8 +354,8 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 			DownloadFactor: cand.DownloadFactor,
 			HitAndRun:      cand.HitAndRun,
 		}
-		parsed := decodeOrParseCandidate(cand, candIn)
-		idMatch := matcher.MatchIdentity(ident, candIn, parsed)
+		parsed := decodeOrParseCandidateWithCtx(ctx, cand, candIn)
+		idMatch := matcher.MatchPreparedIdentity(prepIdent, candIn, parsed)
 		if !idMatch.Matched || idMatch.IDConflict {
 			continue
 		}
@@ -352,7 +371,7 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 				continue
 			}
 			verdict = matcher.EvaluateRuleSet(candIn, parsed, ruleView.Spec)
-			if needsRuleDetailHydration(cand, ruleView.Spec, verdict) && detailHydrations < maxUpgradeDetailHydrations && s.ptVerifyRSSMetadata() {
+			if needsRuleDetailHydration(cand, ruleView.Spec, verdict) && detailHydrations < maxUpgradeDetailHydrations && ptVerifyMeta {
 				detailHydrations++
 				if hydrated, hErr := s.hydrateTorrentCandidateMetadata(ctx, &cand); hErr == nil && hydrated {
 					candidates[idx] = cand
@@ -372,7 +391,7 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 			if !ok || !matcher.Watchable(ident, parsed, smartPolicy.WatchableLanguages) {
 				continue
 			}
-			if cand.SourceKind == "torrent" && (cand.Seeders == nil || cand.HitAndRun == nil) && detailHydrations < maxUpgradeDetailHydrations && s.ptVerifyRSSMetadata() {
+			if cand.SourceKind == "torrent" && (cand.Seeders == nil || cand.HitAndRun == nil) && detailHydrations < maxUpgradeDetailHydrations && ptVerifyMeta {
 				detailHydrations++
 				if hydrated, hErr := s.hydrateTorrentCandidateMetadata(ctx, &cand); hErr == nil && hydrated {
 					candidates[idx] = cand
@@ -417,7 +436,7 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 				continue
 			}
 		}
-		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, s.downloaders != nil && s.resolveDownloaderID(sub) != "", allowPaidLazyUnlock, s.resolveSourcePluginType(cand.SourceInstanceID))
+		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, hasDownloader, allowPaidLazyUnlock, resolveSourceType(cand.SourceInstanceID))
 		if method == "" {
 			continue
 		}

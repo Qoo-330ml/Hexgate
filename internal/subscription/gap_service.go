@@ -6,10 +6,30 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
+	"gorm.io/gorm"
 )
+
+var organizerRecordTableCache sync.Map // map[*gorm.DB]bool
+
+func hasOrganizerRecordTable(db *gorm.DB) bool {
+	if db == nil {
+		return false
+	}
+	if v, ok := organizerRecordTableCache.Load(db); ok {
+		return v.(bool)
+	}
+	has := db.Migrator().HasTable(&database.OrganizerRecord{})
+	// Only cache true; if a test migrates OrganizerRecord later on the same *gorm.DB,
+	// we want it to be detected immediately.
+	if has {
+		organizerRecordTableCache.Store(db, true)
+	}
+	return has
+}
 
 const (
 	maxEpisodeFloor         = 2000
@@ -223,7 +243,7 @@ func (s *Service) ReconcileSubscription(sub *database.Subscription, media *datab
 	}
 
 	orgOwned := map[unitKey]string{}
-	if media.TMDBID > 0 && s.store.DB != nil && s.store.DB.Migrator().HasTable(&database.OrganizerRecord{}) {
+	if media.TMDBID > 0 && s.store.DB != nil && hasOrganizerRecordTable(s.store.DB) {
 		var orgRows []database.OrganizerRecord
 		if err := s.store.DB.Where("tmdb_id = ? AND media_type = ? AND status = ?", media.TMDBID, media.Kind, "success").
 			Order("updated_at DESC, id DESC").Limit(500).Find(&orgRows).Error; err == nil {
@@ -474,29 +494,35 @@ func (s *Service) RecordEpisodeEvidence(subscriptionID uint, seasonNumber, siteE
 	if err != nil {
 		return err
 	}
+	evidence := unmarshalEpisodeEvidence(sub.EpisodeEvidenceJSON)
+	if evidence == nil {
+		evidence = map[int]EpisodeEvidence{}
+	}
+	ev := evidence[seasonNumber]
+	changed := false
+	if siteEp > ev.SiteEpisode {
+		ev.SiteEpisode = siteEp
+		ev.SiteTitle = siteTitle
+		changed = true
+	}
+	if doubanCount > ev.DoubanCount {
+		ev.DoubanCount = doubanCount
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	evidence[seasonNumber] = ev
+	sub.EpisodeEvidenceJSON = mustMarshalJSON(evidence, "{}")
+	if err := s.store.Subscriptions.SaveSubscription(s.store.DB, sub); err != nil {
+		return err
+	}
 	media, err := s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
 	if err != nil {
 		return err
 	}
 	seasons, err := s.store.Subscriptions.ListMediaSeasons(s.store.DB, media.ID)
 	if err != nil {
-		return err
-	}
-	evidence := unmarshalEpisodeEvidence(sub.EpisodeEvidenceJSON)
-	if evidence == nil {
-		evidence = map[int]EpisodeEvidence{}
-	}
-	ev := evidence[seasonNumber]
-	if siteEp > ev.SiteEpisode {
-		ev.SiteEpisode = siteEp
-		ev.SiteTitle = siteTitle
-	}
-	if doubanCount > ev.DoubanCount {
-		ev.DoubanCount = doubanCount
-	}
-	evidence[seasonNumber] = ev
-	sub.EpisodeEvidenceJSON = mustMarshalJSON(evidence, "{}")
-	if err := s.store.Subscriptions.SaveSubscription(s.store.DB, sub); err != nil {
 		return err
 	}
 	wanted, err := s.store.Subscriptions.ListWantedBySubscription(s.store.DB, sub.ID, false)

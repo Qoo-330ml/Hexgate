@@ -1,6 +1,7 @@
 package subscription
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -75,7 +76,16 @@ func collectReleaseFacts(
 	seasonNumber int,
 	candidates []database.ResourceCandidate,
 ) []matcher.ReleaseFact {
-	if ident.Kind != "tv" || len(candidates) == 0 {
+	return collectReleaseFactsWithCtx(nil, matcher.PrepareMediaIdentity(ident), seasonNumber, candidates)
+}
+
+func collectReleaseFactsWithCtx(
+	ctx context.Context,
+	prepIdent matcher.PreparedMediaIdentity,
+	seasonNumber int,
+	candidates []database.ResourceCandidate,
+) []matcher.ReleaseFact {
+	if prepIdent.Media.Kind != "tv" || len(candidates) == 0 {
 		return nil
 	}
 	facts := make([]matcher.ReleaseFact, 0, 16)
@@ -96,12 +106,8 @@ func collectReleaseFacts(
 			DownloadFactor: cand.DownloadFactor,
 			HitAndRun:      cand.HitAndRun,
 		}
-		parsed := decodeOrParseCandidate(cand, candIn)
+		parsed := decodeOrParseCandidateWithCtx(ctx, cand, candIn)
 		if parsed.IsSeasonPack || len(parsed.Episodes) != 1 {
-			continue
-		}
-		idMatch := matcher.MatchIdentity(ident, candIn, parsed)
-		if !idMatch.Matched || idMatch.IDConflict {
 			continue
 		}
 		candSeason := parsed.Season
@@ -109,6 +115,10 @@ func collectReleaseFacts(
 			candSeason = 1
 		}
 		if seasonNumber > 0 && candSeason != seasonNumber {
+			continue
+		}
+		idMatch := matcher.MatchPreparedIdentity(prepIdent, candIn, parsed)
+		if !idMatch.Matched || idMatch.IDConflict {
 			continue
 		}
 		r, s, ok := matcher.QualityVector(parsed.Resolution, parsed.SourceTier)

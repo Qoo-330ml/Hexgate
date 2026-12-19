@@ -743,8 +743,8 @@ func (s *Service) executePTDelivery(
 			}
 		}
 		s.stampActivePartsOnWanted(claimedIDs, sc, selectedNames, units)
-		for _, uid := range claimedIDs {
-			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", uid).Updates(map[string]any{
+		if len(claimedIDs) > 0 {
+			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", claimedIDs).Updates(map[string]any{
 				"active_attempt_id": attempt.ID,
 				"active_info_hash":  attempt.InfoHash,
 				"grabbed_at":        &now,
@@ -1134,7 +1134,9 @@ func (s *Service) startParallelTrialReplacement(ctx context.Context, oldAtt *dat
 		return false
 	}
 	ident := mediaIdentityFromDB(media, seasons)
+	prepIdent := matcher.PrepareMediaIdentity(ident)
 	storageID := s.resolveTargetStorageID(sub)
+	blacklistedFPs, _ := s.store.Subscriptions.ListBlacklistedFingerprints(s.store.DB, sub.ID)
 
 	// Load subscription rule set or smart policy so trial replacements obey H&R, FreeOnly, MinSeeders, Watchable, etc.
 	var ruleView *RuleSetView
@@ -1170,7 +1172,7 @@ func (s *Service) startParallelTrialReplacement(ctx context.Context, oldAtt *dat
 		if cand.Fingerprint == oldAtt.CandidateFingerprint || (oldAtt.InfoHash != "" && strings.EqualFold(cand.InfoHash, oldAtt.InfoHash)) {
 			continue
 		}
-		if bl, _ := s.store.Subscriptions.IsCandidateBlacklisted(s.store.DB, sub.ID, cand.Fingerprint); bl {
+		if _, bl := blacklistedFPs[cand.Fingerprint]; bl {
 			continue
 		}
 		candIn := matcher.CandidateInput{
@@ -1186,8 +1188,8 @@ func (s *Service) startParallelTrialReplacement(ctx context.Context, oldAtt *dat
 			DownloadFactor: cand.DownloadFactor,
 			HitAndRun:      cand.HitAndRun,
 		}
-		parsed := decodeOrParseCandidate(cand, candIn)
-		idMatch := matcher.MatchIdentity(ident, candIn, parsed)
+		parsed := decodeOrParseCandidateWithCtx(ctx, cand, candIn)
+		idMatch := matcher.MatchPreparedIdentity(prepIdent, candIn, parsed)
 		if !idMatch.Matched || idMatch.IDConflict {
 			continue
 		}
@@ -1257,8 +1259,8 @@ func (s *Service) promoteTrialAttempt(ctx context.Context, trialAtt *database.Su
 	var unitIDs []uint
 	_ = json.Unmarshal([]byte(trialAtt.UnitsJSON), &unitIDs)
 	now := s.now()
-	for _, uid := range unitIDs {
-		_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", uid).Updates(map[string]any{
+	if len(unitIDs) > 0 {
+		_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", unitIDs).Updates(map[string]any{
 			"active_attempt_id": trialAtt.ID,
 			"active_info_hash":  trialAtt.InfoHash,
 			"updated_at":        now,

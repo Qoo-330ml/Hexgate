@@ -60,53 +60,42 @@ type ScheduleObligationStore struct{}
 
 func NewScheduleObligationStore() *ScheduleObligationStore { return &ScheduleObligationStore{} }
 
-// UpsertObligation creates or updates one episode obligation. When an existing record's
-// air_date changes (non-empty -> different non-empty), it appends a reschedule event,
-// increments RescheduledCount, preserves PreviousAirDate/PreviousAirAt, and returns rescheduled=true.
-func (s *ScheduleObligationStore) UpsertObligation(
-	db *gorm.DB,
-	in *SubscriptionScheduleObligation,
-	now time.Time,
-	reason string,
-) (*SubscriptionScheduleObligation, bool, error) {
-	if db == nil || in == nil {
-		return nil, false, gorm.ErrInvalidDB
+func timePtrEqual(a, b *time.Time) bool {
+	if a == nil && b == nil {
+		return true
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
+	if a == nil || b == nil {
+		return false
 	}
+	return a.Equal(*b)
+}
+
+func normalizeObligationInput(in *SubscriptionScheduleObligation) {
 	in.AirDate = strings.TrimSpace(in.AirDate)
 	in.Platform = strings.TrimSpace(in.Platform)
+	in.EpisodeName = strings.TrimSpace(in.EpisodeName)
 	if strings.TrimSpace(in.Confidence) == "" {
 		in.Confidence = "tmdb"
 	}
 	if strings.TrimSpace(in.Status) == "" {
 		in.Status = ScheduleObligationStatusScheduled
 	}
+}
 
-	var existing SubscriptionScheduleObligation
-	err := db.Where(
-		"subscription_id = ? AND season_number = ? AND episode_number = ?",
-		in.SubscriptionID, in.SeasonNumber, in.EpisodeNumber,
-	).First(&existing).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		if strings.TrimSpace(in.RescheduleHistoryJSON) == "" {
-			in.RescheduleHistoryJSON = "[]"
-		}
-		if err := db.Create(in).Error; err != nil {
-			return nil, false, err
-		}
-		return in, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-
-	rescheduled := false
+// applyObligationUpdate merges incoming obligation fields onto existing in memory.
+// Returns changed=true only when at least one persisted column actually changed,
+// eliminating unconditional WAL commits on unchanged episodes.
+func applyObligationUpdate(
+	existing *SubscriptionScheduleObligation,
+	in *SubscriptionScheduleObligation,
+	now time.Time,
+	reason string,
+) (changed bool, rescheduled bool) {
 	oldDate := strings.TrimSpace(existing.AirDate)
 	newDate := in.AirDate
 	if oldDate != "" && newDate != "" && oldDate != newDate {
 		rescheduled = true
+		changed = true
 		existing.PreviousAirDate = oldDate
 		existing.PreviousAirAt = existing.AirAt
 		existing.RescheduledCount++
@@ -133,37 +122,176 @@ func (s *ScheduleObligationStore) UpsertObligation(
 		}
 	}
 
-	if newDate != "" {
+	if newDate != "" && existing.AirDate != newDate {
 		existing.AirDate = newDate
+		changed = true
 	}
-	if in.AirAt != nil {
+	if in.AirAt != nil && !timePtrEqual(existing.AirAt, in.AirAt) {
 		existing.AirAt = in.AirAt
+		changed = true
 	}
-	if strings.TrimSpace(in.EpisodeName) != "" {
-		existing.EpisodeName = strings.TrimSpace(in.EpisodeName)
+	if in.EpisodeName != "" && existing.EpisodeName != in.EpisodeName {
+		existing.EpisodeName = in.EpisodeName
+		changed = true
 	}
-	if in.Platform != "" {
+	if in.Platform != "" && existing.Platform != in.Platform {
 		existing.Platform = in.Platform
+		changed = true
 	}
-	if in.Confidence != "" {
+	if in.Confidence != "" && existing.Confidence != in.Confidence {
 		existing.Confidence = in.Confidence
+		changed = true
 	}
+	nextStatus := existing.Status
 	if !rescheduled {
 		if in.Status == ScheduleObligationStatusFulfilled {
-			existing.Status = ScheduleObligationStatusFulfilled
+			nextStatus = ScheduleObligationStatusFulfilled
 		} else if existing.Status != ScheduleObligationStatusRescheduled || in.Status == ScheduleObligationStatusAired {
-			existing.Status = in.Status
+			nextStatus = in.Status
 		}
 	} else if in.Status == ScheduleObligationStatusFulfilled {
-		existing.Status = ScheduleObligationStatusFulfilled
+		nextStatus = ScheduleObligationStatusFulfilled
 	}
-	existing.MediaItemID = in.MediaItemID
-	existing.UpdatedAt = now
+	if existing.Status != nextStatus {
+		existing.Status = nextStatus
+		changed = true
+	}
+	if existing.MediaItemID != in.MediaItemID {
+		existing.MediaItemID = in.MediaItemID
+		changed = true
+	}
+	if changed {
+		existing.UpdatedAt = now
+	}
+	return changed, rescheduled
+}
 
+// UpsertObligation creates or updates one episode obligation. When an existing record's
+// air_date changes (non-empty -> different non-empty), it appends a reschedule event,
+// increments RescheduledCount, preserves PreviousAirDate/PreviousAirAt, and returns rescheduled=true.
+func (s *ScheduleObligationStore) UpsertObligation(
+	db *gorm.DB,
+	in *SubscriptionScheduleObligation,
+	now time.Time,
+	reason string,
+) (*SubscriptionScheduleObligation, bool, error) {
+	if db == nil || in == nil {
+		return nil, false, gorm.ErrInvalidDB
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	normalizeObligationInput(in)
+
+	var existing SubscriptionScheduleObligation
+	err := db.Where(
+		"subscription_id = ? AND season_number = ? AND episode_number = ?",
+		in.SubscriptionID, in.SeasonNumber, in.EpisodeNumber,
+	).First(&existing).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		if strings.TrimSpace(in.RescheduleHistoryJSON) == "" {
+			in.RescheduleHistoryJSON = "[]"
+		}
+		if err := db.Create(in).Error; err != nil {
+			return nil, false, err
+		}
+		return in, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+
+	changed, rescheduled := applyObligationUpdate(&existing, in, now, reason)
+	if !changed {
+		return &existing, false, nil
+	}
 	if err := db.Save(&existing).Error; err != nil {
 		return nil, false, err
 	}
 	return &existing, rescheduled, nil
+}
+
+// UpsertObligationsBatch 一次性加载订阅下全部已有排期义务，在内存中 diff 跳过无变更行，
+// 仅将新增或变更行打包进单次事务写入，彻底消除每集 1 SELECT + 1 WAL 提交的写放大。
+func (s *ScheduleObligationStore) UpsertObligationsBatch(
+	db *gorm.DB,
+	subID uint,
+	inputs []SubscriptionScheduleObligation,
+	now time.Time,
+	reason string,
+) (rescheduledRows []SubscriptionScheduleObligation, err error) {
+	if db == nil {
+		return nil, gorm.ErrInvalidDB
+	}
+	if subID == 0 || len(inputs) == 0 {
+		return nil, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	var existingList []SubscriptionScheduleObligation
+	if err := db.Where("subscription_id = ?", subID).Find(&existingList).Error; err != nil {
+		return nil, err
+	}
+	type seKey struct {
+		season  int
+		episode int
+	}
+	existingBySE := make(map[seKey]*SubscriptionScheduleObligation, len(existingList))
+	for i := range existingList {
+		row := existingList[i]
+		existingBySE[seKey{season: row.SeasonNumber, episode: row.EpisodeNumber}] = &row
+	}
+
+	var toInsert []*SubscriptionScheduleObligation
+	var toUpdate []*SubscriptionScheduleObligation
+	updatedKeys := make(map[seKey]struct{}, len(inputs))
+
+	for i := range inputs {
+		in := inputs[i]
+		in.SubscriptionID = subID
+		normalizeObligationInput(&in)
+		k := seKey{season: in.SeasonNumber, episode: in.EpisodeNumber}
+		if ex, ok := existingBySE[k]; ok {
+			changed, rescheduled := applyObligationUpdate(ex, &in, now, reason)
+			if changed {
+				if _, seen := updatedKeys[k]; !seen {
+					updatedKeys[k] = struct{}{}
+					toUpdate = append(toUpdate, ex)
+				}
+			}
+			if rescheduled {
+				rescheduledRows = append(rescheduledRows, *ex)
+			}
+		} else {
+			if strings.TrimSpace(in.RescheduleHistoryJSON) == "" {
+				in.RescheduleHistoryJSON = "[]"
+			}
+			created := in
+			existingBySE[k] = &created
+			toInsert = append(toInsert, &created)
+		}
+	}
+
+	if len(toInsert) == 0 && len(toUpdate) == 0 {
+		return rescheduledRows, nil
+	}
+
+	err = RetryTransactionOnBusy(contextFromDB(db), db, func(tx *gorm.DB) error {
+		if len(toInsert) > 0 {
+			if err := tx.CreateInBatches(toInsert, 100).Error; err != nil {
+				return err
+			}
+		}
+		for _, row := range toUpdate {
+			if err := tx.Save(row).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return rescheduledRows, err
 }
 
 func (s *ScheduleObligationStore) ListBySubscription(db *gorm.DB, subID uint) ([]SubscriptionScheduleObligation, error) {
@@ -542,55 +670,75 @@ func (s *DownloadEpisodePlanStore) ListRecentSummaries(db *gorm.DB, subID uint, 
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
+	type planAggRow struct {
+		PlanKey        string `gorm:"column:plan_key"`
+		TotalFiles     int    `gorm:"column:total_files"`
+		SelectedFiles  int    `gorm:"column:selected_files"`
+		CompletedFiles int    `gorm:"column:completed_files"`
+		SplitDetected  int    `gorm:"column:split_detected"`
+		SplitReason    string `gorm:"column:split_reason"`
+		LatestID       uint   `gorm:"column:latest_id"`
+	}
 	q := db.Model(&DownloadEpisodePlan{})
 	if subID > 0 {
 		q = q.Where("subscription_id = ?", subID)
 	}
-	var all []DownloadEpisodePlan
-	if err := q.Order("updated_at DESC, id ASC").Limit(limit * 30).Find(&all).Error; err != nil {
+	var aggs []planAggRow
+	if err := q.Select(
+		"plan_key, " +
+			"COUNT(*) AS total_files, " +
+			"COALESCE(SUM(CASE WHEN selected = 1 THEN 1 ELSE 0 END), 0) AS selected_files, " +
+			"COALESCE(SUM(CASE WHEN organize_status = ? THEN 1 ELSE 0 END), 0) AS completed_files, " +
+			"MAX(CASE WHEN split_package_detected = 1 THEN 1 ELSE 0 END) AS split_detected, " +
+			"MAX(CASE WHEN split_package_reason <> '' THEN split_package_reason ELSE '' END) AS split_reason, " +
+			"MAX(id) AS latest_id",
+		EpisodePlanStatusCompleted,
+	).
+		Group("plan_key").
+		Order("MAX(updated_at) DESC, MAX(id) DESC").
+		Limit(limit).
+		Scan(&aggs).Error; err != nil {
 		return nil, err
 	}
-	order := make([]string, 0, limit)
-	byKey := make(map[string]*EpisodePlanSummary)
-	for _, row := range all {
-		sum, ok := byKey[row.PlanKey]
-		if !ok {
-			if len(order) >= limit {
-				continue
-			}
-			sum = &EpisodePlanSummary{
-				PlanKey:        row.PlanKey,
-				SubscriptionID: row.SubscriptionID,
-				AttemptID:      row.AttemptID,
-				PipelineJobID:  row.PipelineJobID,
-				TMDBID:         row.TMDBID,
-				MediaType:      row.MediaType,
-				MediaTitle:     row.MediaTitle,
-				UpdatedAt:      row.UpdatedAt,
-			}
-			byKey[row.PlanKey] = sum
-			order = append(order, row.PlanKey)
-		}
-		sum.TotalFiles++
-		if row.Selected {
-			sum.SelectedFiles++
-		}
-		if row.OrganizeStatus == EpisodePlanStatusCompleted {
-			sum.CompletedFiles++
-		}
-		if row.SplitPackageDetected {
-			sum.SplitPackageDetected = true
-			if sum.SplitPackageReason == "" && row.SplitPackageReason != "" {
-				sum.SplitPackageReason = row.SplitPackageReason
-			}
-		}
-		if row.UpdatedAt.After(sum.UpdatedAt) {
-			sum.UpdatedAt = row.UpdatedAt
+	if len(aggs) == 0 {
+		return []EpisodePlanSummary{}, nil
+	}
+
+	latestIDs := make([]uint, 0, len(aggs))
+	for _, a := range aggs {
+		if a.LatestID > 0 {
+			latestIDs = append(latestIDs, a.LatestID)
 		}
 	}
-	out := make([]EpisodePlanSummary, 0, len(order))
-	for _, k := range order {
-		out = append(out, *byKey[k])
+	var sampleRows []DownloadEpisodePlan
+	if len(latestIDs) > 0 {
+		if err := db.Where("id IN ?", latestIDs).Find(&sampleRows).Error; err != nil {
+			return nil, err
+		}
+	}
+	byID := make(map[uint]DownloadEpisodePlan, len(sampleRows))
+	for _, r := range sampleRows {
+		byID[r.ID] = r
+	}
+
+	out := make([]EpisodePlanSummary, 0, len(aggs))
+	for _, a := range aggs {
+		row := byID[a.LatestID]
+		out = append(out, EpisodePlanSummary{
+			PlanKey:              a.PlanKey,
+			SubscriptionID:       row.SubscriptionID,
+			AttemptID:            row.AttemptID,
+			PipelineJobID:        row.PipelineJobID,
+			TMDBID:               row.TMDBID,
+			MediaType:            row.MediaType,
+			MediaTitle:           row.MediaTitle,
+			TotalFiles:           a.TotalFiles,
+			SelectedFiles:        a.SelectedFiles,
+			CompletedFiles:       a.CompletedFiles,
+			SplitPackageDetected: a.SplitDetected > 0,
+			SplitPackageReason:   a.SplitReason,
+			UpdatedAt:            row.UpdatedAt,
+		})
 	}
 	return out, nil
 }

@@ -37,9 +37,12 @@ func (s *RemoteFileCacheStore) GetByPath(db *gorm.DB, driverName, path string) (
 
 func (s *RemoteFileCacheStore) ListFilesUnderPath(db *gorm.DB, driverName, path string) ([]RemoteFileCache, error) {
 	var files []RemoteFileCache
+	// 使用 [path+"/", path+"0") 范围扫描（ASCII '/'=47, '0'=48），命中 (driver_name, path) 唯一索引，
+	// 避免 substr(path, 1, length(?)) = ? 导致索引失效与全表扫描。
 	prefix := path + "/"
-	if err := db.Where("driver_name = ? AND is_dir = ? AND file_id <> ? AND (path = ? OR substr(path, 1, length(?)) = ?)",
-		driverName, false, "", path, prefix, prefix).
+	upper := path + "0"
+	if err := db.Where("driver_name = ? AND is_dir = ? AND file_id <> ? AND (path = ? OR (path >= ? AND path < ?))",
+		driverName, false, "", path, prefix, upper).
 		Order("modified_at ASC, file_id ASC").
 		Find(&files).Error; err != nil {
 		return nil, err
