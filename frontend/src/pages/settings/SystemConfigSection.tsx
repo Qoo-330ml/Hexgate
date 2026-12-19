@@ -1,9 +1,11 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { Loader2 } from "lucide-react"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { Switch } from "@/components/ui/switch"
+import { Textarea } from "@/components/ui/textarea"
 import { AdvancedSection } from "@/components/ui/advanced-section"
 import { apiFetch } from "@/lib/utils"
 import { type ConfigData, type ConfigValue, getErrorMessage } from "@/lib/config"
@@ -15,10 +17,58 @@ type SystemConfigSectionProps = {
   showMsg: (type: "success" | "error", text: string) => void
 }
 
+const PRIVATE_RANGES_TOKEN = "private_ranges"
+
+function splitTrustedProxyTokens(raw: string): string[] {
+  return raw
+    .split(/[\s,;]+/)
+    .map(item => item.trim())
+    .filter(item => item.length > 0 && item.toLowerCase() !== PRIVATE_RANGES_TOKEN && item.toLowerCase() !== "private")
+}
+
 export function SystemConfigSection({ config, updateConfig, showMsg }: SystemConfigSectionProps) {
   const [detectingHost, setDetectingHost] = useState(false)
   const [testingProxy, setTestingProxy] = useState(false)
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null)
+
+  const trustedProxies = Array.isArray(config.system.trusted_proxies) ? config.system.trusted_proxies : []
+  const trustPrivateRanges = trustedProxies.some(item => {
+    const lower = item.trim().toLowerCase()
+    return lower === PRIVATE_RANGES_TOKEN || lower === "private"
+  })
+  const customTrustedProxies = trustedProxies.filter(item => {
+    const lower = item.trim().toLowerCase()
+    return lower !== PRIVATE_RANGES_TOKEN && lower !== "private"
+  })
+  const customTrustedProxiesKey = customTrustedProxies.join("\n")
+  const [customTrustedProxiesText, setCustomTrustedProxiesText] = useState(customTrustedProxiesKey)
+
+  useEffect(() => {
+    setCustomTrustedProxiesText(prev =>
+      splitTrustedProxyTokens(prev).join("\n") === customTrustedProxiesKey ? prev : customTrustedProxiesKey,
+    )
+  }, [customTrustedProxiesKey])
+
+  const commitTrustedProxies = (nextTrustPrivate: boolean, nextCustom: string[]) => {
+    const merged: string[] = []
+    const seen = new Set<string>()
+    for (const item of nextCustom) {
+      const trimmed = item.trim()
+      if (!trimmed) continue
+      const key = trimmed.toLowerCase()
+      if (key === PRIVATE_RANGES_TOKEN || key === "private" || seen.has(key)) continue
+      seen.add(key)
+      merged.push(trimmed)
+    }
+    if (nextTrustPrivate) {
+      merged.push(PRIVATE_RANGES_TOKEN)
+    }
+    updateConfig(["system", "trusted_proxies"], merged)
+  }
+
+  const trustedProxySummary = trustedProxies.length > 0
+    ? `可信代理 ${trustedProxies.length} 项`
+    : "可信代理未启用"
 
   const detectHost = async () => {
     setDetectingHost(true)
@@ -144,9 +194,38 @@ export function SystemConfigSection({ config, updateConfig, showMsg }: SystemCon
 
         <AdvancedSection
           title="高级参数"
-          summary={`外部接口密钥${config.system.webhook_api_key ? "已配置" : "未配置"} · TMDB ${config.organizer?.language || "zh-CN"} / ${config.organizer?.region || "CN"}`}
+          summary={`${trustedProxySummary} · 外部接口密钥${config.system.webhook_api_key ? "已配置" : "未配置"} · TMDB ${config.organizer?.language || "zh-CN"} / ${config.organizer?.region || "CN"}`}
         >
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="space-y-3 sm:col-span-2 rounded-xl border border-border/60 bg-muted/20 p-3.5">
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-1">
+                  <Label htmlFor="system_trust_private_proxies">信任私网前置代理（private_ranges）</Label>
+                  <p className="text-xs text-muted-foreground">
+                    仅当直连来源命中可信代理时，Hexgate 才从右向左剥离 X-Forwarded-For 并将单一真实客户端 IP 注入下游（Lux / Emby / Jellyfin）；未命中时忽略请求自带的 XFF，直接使用 remote_ip。
+                  </p>
+                </div>
+                <Switch
+                  id="system_trust_private_proxies"
+                  checked={trustPrivateRanges}
+                  onCheckedChange={checked => commitTrustedProxies(checked, splitTrustedProxyTokens(customTrustedProxiesText))}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="system_trusted_proxies">指定前置可信代理 IP / CIDR</Label>
+                <Textarea
+                  id="system_trusted_proxies"
+                  rows={2}
+                  value={customTrustedProxiesText}
+                  onChange={e => {
+                    const text = e.target.value
+                    setCustomTrustedProxiesText(text)
+                    commitTrustedProxies(trustPrivateRanges, splitTrustedProxyTokens(text))
+                  }}
+                  placeholder="例如：192.168.10.6/32（每行或逗号分隔，仅信任指定 Lucky / Nginx / Caddy 节点时填写）"
+                />
+              </div>
+            </div>
             <div className="space-y-1.5 sm:col-span-2">
               <Label htmlFor="system_webhook_key">外部接口 API Key</Label>
               <div className="flex items-center gap-2">

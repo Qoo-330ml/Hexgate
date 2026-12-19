@@ -95,7 +95,7 @@ func (r *Redir302) fetchUpstreamMediaSegments(ctx context.Context, req *http.Req
 	}
 	proxyReq.Header = req.Header.Clone()
 	proxyReq.Header.Del("Accept-Encoding")
-	proxyReq.Header.Del("Forwarded")
+	r.applyForwardedClientHeaders(proxyReq.Header, req)
 	proxyReq.Host = upstreamURL.Host
 
 	resp, err := embyAPIHTTPClient.Do(proxyReq)
@@ -314,7 +314,7 @@ func (r *Redir302) proxyEmbyDetailWithChapters(w http.ResponseWriter, req *http.
 	}
 	proxyReq.Header = req.Header.Clone()
 	proxyReq.Header.Del("Accept-Encoding")
-	proxyReq.Header.Del("Forwarded")
+	r.applyForwardedClientHeaders(proxyReq.Header, req)
 	proxyReq.Host = upstreamURL.Host
 
 	resp, err := embyAPIHTTPClient.Do(proxyReq)

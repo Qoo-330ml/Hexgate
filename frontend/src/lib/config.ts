@@ -346,6 +346,7 @@ export interface ConfigData {
     host: string
     public_host: string
     proxy: string
+    trusted_proxies: string[]
     webhook_api_key: string
   }
   emby: {
@@ -572,6 +573,7 @@ export const defaultConfig: ConfigData = {
     host: "",
     public_host: "",
     proxy: "",
+    trusted_proxies: [],
     webhook_api_key: "",
   },
   emby: {
@@ -748,6 +750,9 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       host: data?.system?.host ?? defaultConfig.system.host,
       public_host: data?.system?.public_host ?? defaultConfig.system.public_host,
       proxy: data?.system?.proxy ?? defaultConfig.system.proxy,
+      trusted_proxies: Array.isArray(data?.system?.trusted_proxies)
+        ? data.system.trusted_proxies.map(item => String(item).trim()).filter(Boolean)
+        : defaultConfig.system.trusted_proxies,
       webhook_api_key: data?.system?.webhook_api_key ?? defaultConfig.system.webhook_api_key,
     },
     emby: {

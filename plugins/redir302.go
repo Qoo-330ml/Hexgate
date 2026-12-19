@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -121,26 +122,30 @@ type Redir302 struct {
 	EmbyUserID                 string   `json:"emby_user_id,omitempty"`
 	StandardSTRMHost           string   `json:"standard_strm_host,omitempty"`
 	LockStandardSTRMHost       bool     `json:"lock_standard_strm_host,omitempty"`
+	TrustedProxies             []string `json:"trusted_proxies,omitempty"`
+	LockTrustedProxies         bool     `json:"lock_trusted_proxies,omitempty"`
 
-	logger           *zap.Logger
-	stateMu          sync.RWMutex
-	driverEntries    []*driverEntry
-	storageEntries   []*driverEntry
-	userKeyMap       map[string]string // embyUserID -> opaque userKey passed to plugins
-	poolResolver     streamPoolResolver
-	poolCfg          *vfsplugin.StreamPoolConfig
-	poolSyncMu       sync.Mutex
-	poolSynced       bool
-	poolSyncedSock   string
-	poolSyncedBootID string
-	stickyMap        sync.Map
-	cdnClient        *http.Client
-	cancelClean      context.CancelFunc
-	store            *database.Store
-	configMu         sync.Mutex
-	proxyTransportMu sync.Mutex
-	proxyTransport   *http.Transport
-	configModTime    time.Time
+	logger               *zap.Logger
+	stateMu              sync.RWMutex
+	driverEntries        []*driverEntry
+	storageEntries       []*driverEntry
+	userKeyMap           map[string]string // embyUserID -> opaque userKey passed to plugins
+	trustedProxyPrefixes []netip.Prefix
+	trustedProxyCompiled bool
+	poolResolver         streamPoolResolver
+	poolCfg              *vfsplugin.StreamPoolConfig
+	poolSyncMu           sync.Mutex
+	poolSynced           bool
+	poolSyncedSock       string
+	poolSyncedBootID     string
+	stickyMap            sync.Map
+	cdnClient            *http.Client
+	cancelClean          context.CancelFunc
+	store                *database.Store
+	configMu             sync.Mutex
+	proxyTransportMu     sync.Mutex
+	proxyTransport       *http.Transport
+	configModTime        time.Time
 	// configCookieFingerprints 是上一次配置重载时的 Cookie 集合快照。
 	configCookieFingerprints map[string]struct{}
 	userAccountsLoadedAt     time.Time
@@ -227,6 +232,7 @@ func (r *Redir302) Provision(ctx caddy.Context) error {
 			zap.String("emby_url", r.EmbyURL),
 			zap.Int("driver_entries", len(r.driverEntries)))
 	}
+	r.compileTrustedProxies()
 
 	if r.StickyTTL <= 0 {
 		r.StickyTTL = 14400

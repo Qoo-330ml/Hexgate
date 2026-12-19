@@ -43,6 +43,13 @@ system:
   host: ""
   public_host: ""
   proxy: ""
+  # 前置可信反代列表（如 Lucky / Nginx / Caddy），支持单 IP、CIDR 或 private_ranges（显式信任私网）
+  # 仅当直连来源命中此列表时才从右向左剥离 X-Forwarded-For；留空则忽略请求自带的 XFF，直接使用 remote_ip
+  trusted_proxies: []
+  # 示例：
+  # trusted_proxies:
+  #   - "192.168.10.6/32"
+  #   - "private_ranges"
   # 外部接口统一 API Key，用于 Emby Webhook 和分享转存公开接口
   webhook_api_key: ""
 

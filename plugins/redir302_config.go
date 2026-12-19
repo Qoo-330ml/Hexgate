@@ -99,6 +99,9 @@ func (r *Redir302) applyConfigValues(cfg *gcfg.Config) {
 	if !r.LockStandardSTRMHost {
 		r.StandardSTRMHost = standardSTRMHost(cfg.System.Host)
 	}
+	if !r.LockTrustedProxies {
+		r.setTrustedProxiesLocked(cfg.System.TrustedProxies)
+	}
 	if r.CacheTTL <= 0 {
 		r.CacheTTL = cfg.Cookies.CacheTTL
 	}
@@ -1137,6 +1140,13 @@ func (r *Redir302) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				r.NoRedirectPolicy = true
 			case "allowed_referer":
 				r.AllowedReferer = d.RemainingArgs()
+			case "trusted_proxies":
+				args := d.RemainingArgs()
+				if len(args) == 0 {
+					return d.Err("missing trusted proxy IP/CIDR or private_ranges")
+				}
+				r.TrustedProxies = append(r.TrustedProxies, args...)
+				r.LockTrustedProxies = true
 			}
 		}
 	}

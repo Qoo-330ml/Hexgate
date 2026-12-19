@@ -149,31 +149,26 @@ func (r *Redir302) proxyEmby(w http.ResponseWriter, req *http.Request) error {
 	if err != nil {
 		return err
 	}
-	clientIP := r.requestClientIP(req)
-	proxy := httputil.NewSingleHostReverseProxy(upstreamURL)
-	originalDirector := proxy.Director
-	proxy.Director = func(proxyReq *http.Request) {
-		originalDirector(proxyReq)
-		proxyReq.URL.Path = req.URL.Path
-		proxyReq.URL.RawPath = req.URL.RawPath
-		proxyReq.URL.RawQuery = req.URL.RawQuery
-		// 智能决定转发给上游的 Host 头：
-		// - WebSocket 握手请求以及非公网 HTTPS 上游（HTTP、IP、localhost、容器名、内网后缀）保留客户端原始 Host，
-		//   避免下游校验 Host == Origin 触发 400 origin-mismatch；
-		// - 公网 HTTPS 域名上游的普通 HTTP 请求使用 upstreamURL.Host，兼容 Cloudflare / 多站点 Nginx 虚拟主机；
-		// - HTTPS 上游的 TLS SNI 始终由 proxyReq.URL.Host（upstreamURL.Host）决定。
-		proxyReq.Host = resolveEmbyProxyHost(req, upstreamURL)
-		proxyReq.Header.Del("Accept-Encoding")
-		proxyReq.Header.Del("Forwarded")
-		if clientIP != "" {
-			proxyReq.Header.Set("X-Real-Ip", clientIP)
-			proxyReq.Header.Set("X-Forwarded-For", clientIP)
-		} else {
-			proxyReq.Header.Del("X-Real-Ip")
-			proxyReq.Header.Del("X-Forwarded-For")
-		}
+	// 使用 Rewrite 而非 Director，避免 Go 标准库 httputil.ReverseProxy 在 Director 之后
+	// 自动将 req.RemoteAddr 追加到 X-Forwarded-For（否则会输出 "<公网IP>, <前置代理IP>"），
+	// 使普通 HTTP 反代、Emby 播放上报与 WebSocket 握手均向下游输出单一可信真实客户端 IP。
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(upstreamURL)
+			pr.Out.URL.Path = pr.In.URL.Path
+			pr.Out.URL.RawPath = pr.In.URL.RawPath
+			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
+			// 智能决定转发给上游的 Host 头：
+			// - WebSocket 握手请求以及非公网 HTTPS 上游（HTTP、IP、localhost、容器名、内网后缀）保留客户端原始 Host，
+			//   避免下游校验 Host == Origin 触发 400 origin-mismatch；
+			// - 公网 HTTPS 域名上游的普通 HTTP 请求使用 upstreamURL.Host，兼容 Cloudflare / 多站点 Nginx 虚拟主机；
+			// - HTTPS 上游的 TLS SNI 始终由 pr.Out.URL.Host（upstreamURL.Host）决定。
+			pr.Out.Host = resolveEmbyProxyHost(pr.In, upstreamURL)
+			pr.Out.Header.Del("Accept-Encoding")
+			r.applyForwardedClientHeaders(pr.Out.Header, pr.In)
+		},
+		Transport: r.embyProxyHTTPTransport(),
 	}
-	proxy.Transport = r.embyProxyHTTPTransport()
 	var proxyErr error
 	proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, err error) {
 		proxyErr = err
@@ -300,14 +295,7 @@ func (r *Redir302) forwardPlaybackProgressAsync(w http.ResponseWriter, req *http
 		return true
 	}
 	header := req.Header.Clone()
-	header.Del("Forwarded")
-	if clientIP := r.requestClientIP(req); clientIP != "" {
-		header.Set("X-Real-Ip", clientIP)
-		header.Set("X-Forwarded-For", clientIP)
-	} else {
-		header.Del("X-Real-Ip")
-		header.Del("X-Forwarded-For")
-	}
+	r.applyForwardedClientHeaders(header, req)
 	method := req.Method
 	requestURI := req.URL.RequestURI()
 	go func() {

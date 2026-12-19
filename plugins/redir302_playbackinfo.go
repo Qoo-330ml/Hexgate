@@ -56,14 +56,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 	}
 	proxyReq.Header = req.Header.Clone()
 	proxyReq.Header.Del("Accept-Encoding")
-	proxyReq.Header.Del("Forwarded")
-	if clientIP != "" {
-		proxyReq.Header.Set("X-Real-Ip", clientIP)
-		proxyReq.Header.Set("X-Forwarded-For", clientIP)
-	} else {
-		proxyReq.Header.Del("X-Real-Ip")
-		proxyReq.Header.Del("X-Forwarded-For")
-	}
+	r.applyForwardedClientHeaders(proxyReq.Header, req)
 	proxyReq.Host = upstreamURL.Host
 
 	resp, err := embyAPIHTTPClient.Do(proxyReq)
@@ -182,7 +175,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 		if playbackRequest {
 			rewritten, changed = r.rewriteAndSignPlaybackInfoSTRMURLs(body, req, stdHost, userID)
 		} else {
-			rewritten, changed = rewritePlaybackInfoSTRMURLs(body, req, stdHost)
+			rewritten, changed = r.rewritePlaybackInfoSTRMURLsWithScheme(body, req, stdHost)
 		}
 		if changed {
 			body = rewritten
@@ -373,13 +366,7 @@ func (r *Redir302) resolveExpiredNoticeURL(req *http.Request, selected *driverEn
 			return targetURL, fileName, "expired_notice:" + trace
 		}
 	}
-	scheme := req.Header.Get("X-Forwarded-Proto")
-	if scheme == "" {
-		scheme = "http"
-		if req.TLS != nil {
-			scheme = "https"
-		}
-	}
+	scheme := r.requestScheme(req)
 	return scheme + "://" + req.Host + expiredNoticePath, expiredNoticeFileName, "expired_notice:local"
 }
 
@@ -499,12 +486,12 @@ func embyPathFromCacheValue(value string) (string, bool) {
 	return value, true
 }
 
-func rewritePlaybackInfoSTRMURLs(body []byte, req *http.Request, standardHost string) ([]byte, bool) {
+func (r *Redir302) rewritePlaybackInfoSTRMURLsWithScheme(body []byte, req *http.Request, standardHost string) ([]byte, bool) {
 	var payload any
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return body, false
 	}
-	changed := rewriteSTRMURLValues(payload, req, standardHost, nil)
+	changed := rewriteSTRMURLValuesWithScheme(payload, req, r.requestScheme(req), standardHost, nil)
 	if !changed {
 		return body, false
 	}
@@ -523,7 +510,7 @@ func (r *Redir302) rewriteAndSignPlaybackInfoSTRMURLs(body []byte, req *http.Req
 	signer := func(u string) string {
 		return r.signSTRMURL(u, userID)
 	}
-	changed := rewriteSTRMURLValues(payload, req, standardHost, signer)
+	changed := rewriteSTRMURLValuesWithScheme(payload, req, r.requestScheme(req), standardHost, signer)
 	if !changed {
 		return body, false
 	}
@@ -656,13 +643,13 @@ func rewriteSTRMURLValuesToDirectURL(v any, standardHost, matchSource, directURL
 	return changed
 }
 
-func rewriteSTRMURLValues(v any, req *http.Request, standardHost string, sign func(string) string) bool {
+func rewriteSTRMURLValuesWithScheme(v any, req *http.Request, scheme, standardHost string, sign func(string) string) bool {
 	changed := false
 	switch x := v.(type) {
 	case map[string]any:
 		for key, val := range x {
 			if s, ok := val.(string); ok && (key == "Path" || key == "DirectStreamUrl" || key == "TranscodingUrl") {
-				if rewritten, ok := rewriteSTRMURLHost(s, req, standardHost); ok {
+				if rewritten, ok := rewriteSTRMURLHostWithScheme(s, req, scheme, standardHost); ok {
 					if sign != nil {
 						rewritten = sign(rewritten)
 					}
@@ -677,13 +664,13 @@ func rewriteSTRMURLValues(v any, req *http.Request, standardHost string, sign fu
 				}
 				continue
 			}
-			if rewriteSTRMURLValues(val, req, standardHost, sign) {
+			if rewriteSTRMURLValuesWithScheme(val, req, scheme, standardHost, sign) {
 				changed = true
 			}
 		}
 	case []any:
 		for _, item := range x {
-			if rewriteSTRMURLValues(item, req, standardHost, sign) {
+			if rewriteSTRMURLValuesWithScheme(item, req, scheme, standardHost, sign) {
 				changed = true
 			}
 		}
@@ -691,7 +678,7 @@ func rewriteSTRMURLValues(v any, req *http.Request, standardHost string, sign fu
 	return changed
 }
 
-func rewriteSTRMURLHost(rawURL string, req *http.Request, standardHost string) (string, bool) {
+func rewriteSTRMURLHostWithScheme(rawURL string, req *http.Request, scheme, standardHost string) (string, bool) {
 	u, err := neturl.Parse(rawURL)
 	if err != nil || u.Scheme == "" || u.Host == "" || u.Path != standardSTRMPath {
 		return rawURL, false
@@ -703,12 +690,11 @@ func rewriteSTRMURLHost(rawURL string, req *http.Request, standardHost string) (
 	if q.Get("path") == "" && q.Get("pickcode") == "" {
 		return rawURL, false
 	}
-	scheme := "http"
-	if req.TLS != nil {
-		scheme = "https"
-	}
-	if forwardedProto := req.Header.Get("X-Forwarded-Proto"); forwardedProto == "http" || forwardedProto == "https" {
-		scheme = forwardedProto
+	if scheme == "" {
+		scheme = "http"
+		if req.TLS != nil {
+			scheme = "https"
+		}
 	}
 	if u.Scheme == scheme && u.Host == req.Host {
 		return rawURL, false

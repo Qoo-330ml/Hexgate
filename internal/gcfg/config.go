@@ -315,11 +315,12 @@ type Open115Entry struct {
 }
 
 type SystemConfig struct {
-	Host          string `yaml:"host" json:"host"`
-	PublicHost    string `yaml:"public_host" json:"public_host"`
-	Proxy         string `yaml:"proxy" json:"proxy"`
-	WebhookAPIKey string `yaml:"webhook_api_key" json:"webhook_api_key"`
-	ShortcutToken string `yaml:"shortcut_token" json:"shortcut_token"`
+	Host           string   `yaml:"host" json:"host"`
+	PublicHost     string   `yaml:"public_host" json:"public_host"`
+	Proxy          string   `yaml:"proxy" json:"proxy"`
+	TrustedProxies []string `yaml:"trusted_proxies,omitempty" json:"trusted_proxies,omitempty"`
+	WebhookAPIKey  string   `yaml:"webhook_api_key" json:"webhook_api_key"`
+	ShortcutToken  string   `yaml:"shortcut_token" json:"shortcut_token"`
 }
 
 type EmbyConfig struct {
@@ -1397,6 +1398,7 @@ func (c *Config) applyDefaults() {
 	if c.EmbyMonitor.IPv6PrefixLength <= 0 || c.EmbyMonitor.IPv6PrefixLength > 128 {
 		c.EmbyMonitor.IPv6PrefixLength = 64
 	}
+	c.System.TrustedProxies = NormalizeTrustedProxies(c.System.TrustedProxies)
 	if c.EmbyMonitor.ConcurrentStream.MaxStreams <= 0 {
 		c.EmbyMonitor.ConcurrentStream.MaxStreams = 1
 	}

@@ -93,6 +93,11 @@ func putConfig(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
 		return
 	}
+	req.Data.System.TrustedProxies = gcfg.NormalizeTrustedProxies(req.Data.System.TrustedProxies)
+	if err := gcfg.ValidateTrustedProxies(req.Data.System.TrustedProxies); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "前置可信代理格式无效: " + err.Error()})
+		return
+	}
 	normalizeGuestCookieBindings(&req.Data)
 	// HexPool sharing scope is locked to configured 115 STRM task paths,
 	// and peer challenge-signing assistance is mandatory once HexPool is configured/enabled.

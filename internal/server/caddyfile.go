@@ -39,10 +39,13 @@ func EnsureCaddyfile(opts CaddyfileOptions) error {
 		logDir = filepath.Join(configDir, "log")
 	}
 
+	cfg, _ := gcfg.Load(configAbs)
+	serversBlock := caddyfileServersBlock(cfg)
+
 	caddyfileContent := fmt.Sprintf(`# 此文件由 hexgate-server 自动创建，一般无需手动修改
 # redir302 会通过 config_file 读取 config.yaml，并按 emby.url 反代到 Emby
 {
-	admin localhost:2019
+	admin localhost:2019%s
 	log {
 		output file %s {
 			roll_size 20mb
@@ -80,8 +83,8 @@ func EnsureCaddyfile(opts CaddyfileOptions) error {
 		}
 	}
 }
-`, strconv.Quote(filepath.Join(logDir, "caddy.log")), strconv.Quote(filepath.Join(logDir, "access.log")), strconv.Quote(configAbs))
-	caddyfileContent += additionalEmbyCaddyfileBlocks(configAbs, logDir)
+`, serversBlock, strconv.Quote(filepath.Join(logDir, "caddy.log")), strconv.Quote(filepath.Join(logDir, "access.log")), strconv.Quote(configAbs))
+	caddyfileContent += additionalEmbyCaddyfileBlocks(cfg, configAbs, logDir)
 
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {
 		return fmt.Errorf("create caddyfile directory: %w", err)
@@ -92,14 +95,28 @@ func EnsureCaddyfile(opts CaddyfileOptions) error {
 	return nil
 }
 
+func caddyfileServersBlock(cfg *gcfg.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	args := gcfg.CaddyfileTrustedProxyArgs(cfg.System.TrustedProxies)
+	if len(args) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(`
+	servers {
+		trusted_proxies static %s
+		trusted_proxies_strict
+	}`, strings.Join(args, " "))
+}
+
 const (
 	additionalEmbyPortStart = 2077
 	additionalEmbyPortEnd   = 2082
 )
 
-func additionalEmbyCaddyfileBlocks(configPath, logDir string) string {
-	cfg, err := gcfg.Load(configPath)
-	if err != nil || cfg == nil {
+func additionalEmbyCaddyfileBlocks(cfg *gcfg.Config, configPath, logDir string) string {
+	if cfg == nil {
 		return ""
 	}
 	var b strings.Builder

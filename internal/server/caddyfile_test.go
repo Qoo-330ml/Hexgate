@@ -5,6 +5,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
+	_ "github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	_ "github.com/caddyserver/caddy/v2/modules/logging"
+
+	_ "github.com/Qoo-330ml/Hexgate/plugins"
 )
 
 func TestEnsureCaddyfileWritesCaddyRuntimeLog(t *testing.T) {
@@ -47,6 +54,60 @@ func TestEnsureCaddyfileWritesCaddyRuntimeLog(t *testing.T) {
 	}
 	if strings.Contains(content, "coplay_copy_allowed") {
 		t.Fatalf("did not expect legacy coplay_copy_allowed directive, got:\n%s", content)
+	}
+	if strings.Contains(content, "trusted_proxies") {
+		t.Fatalf("did not expect trusted_proxies when unconfigured, got:\n%s", content)
+	}
+}
+
+func TestEnsureCaddyfileWritesTrustedProxiesAndParsesWithCaddy(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	outputPath := filepath.Join(dir, "Caddyfile")
+	logDir := filepath.Join(dir, "log")
+
+	if err := os.WriteFile(configPath, []byte(`
+system:
+  trusted_proxies:
+    - "192.168.10.6"
+    - "private_ranges"
+    - "invalid-entry"
+emby:
+  url: http://emby.test
+`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := EnsureCaddyfile(CaddyfileOptions{
+		ConfigPath: configPath,
+		OutputPath: outputPath,
+		LogDir:     logDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	body, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(body)
+
+	for _, want := range []string{
+		"servers {",
+		"trusted_proxies static 192.168.10.6/32 private_ranges",
+		"trusted_proxies_strict",
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("expected %q in Caddyfile, got:\n%s", want, content)
+		}
+	}
+	if strings.Contains(content, "invalid-entry") {
+		t.Fatalf("invalid trusted proxy entry must not be emitted into Caddyfile:\n%s", content)
+	}
+
+	adapter := caddyfile.Adapter{ServerType: httpcaddyfile.ServerType{}}
+	if _, _, err := adapter.Adapt(body, nil); err != nil {
+		t.Fatalf("generated Caddyfile failed Caddy adapter validation: %v\n%s", err, content)
 	}
 }
 

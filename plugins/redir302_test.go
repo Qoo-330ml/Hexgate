@@ -1449,22 +1449,30 @@ func TestOpaqueUserKeyPreservesPerUserAffinity(t *testing.T) {
 }
 
 func TestRequestClientIPPrefersProxyHeaders(t *testing.T) {
-	r := &Redir302{}
-
+	// 未配置 trusted_proxies 时，忽略请求自带的 X-Forwarded-For / X-Real-Ip，直接使用 remote_ip。
+	untrusted := &Redir302{}
 	req := httptest.NewRequest(http.MethodGet, "http://hexgate.local/emby/Videos/1/Stream", nil)
 	req.RemoteAddr = "192.168.10.6:12345"
 	req.Header.Set("X-Real-Ip", "104.224.157.218")
 	req.Header.Set("X-Forwarded-For", "180.164.8.134, 192.168.10.6")
+	if got := untrusted.requestClientIP(req); got != "192.168.10.6" {
+		t.Fatalf("expected RemoteAddr when trusted_proxies is empty, got %q", got)
+	}
+
+	// 显式信任 Lucky 192.168.10.6/32 时，优先从右向左剥离 X-Forwarded-For，忽略伪造左侧值与 X-Real-Ip。
+	r := &Redir302{TrustedProxies: []string{"192.168.10.6/32"}}
+	req.Header.Set("X-Forwarded-For", "1.1.1.1, 180.164.8.134, 192.168.10.6")
+	if got := r.requestClientIP(req); got != "180.164.8.134" {
+		t.Fatalf("expected right-to-left stripped X-Forwarded-For IP, got %q", got)
+	}
+
+	// 仅在缺失 X-Forwarded-For 时才回退 X-Real-Ip。
+	req.Header.Del("X-Forwarded-For")
 	if got := r.requestClientIP(req); got != "104.224.157.218" {
-		t.Fatalf("expected X-Real-Ip, got %q", got)
+		t.Fatalf("expected X-Real-Ip fallback when XFF absent, got %q", got)
 	}
 
 	req.Header.Del("X-Real-Ip")
-	if got := r.requestClientIP(req); got != "180.164.8.134" {
-		t.Fatalf("expected first X-Forwarded-For IP, got %q", got)
-	}
-
-	req.Header.Del("X-Forwarded-For")
 	if got := r.requestClientIP(req); got != "192.168.10.6" {
 		t.Fatalf("expected RemoteAddr fallback, got %q", got)
 	}
