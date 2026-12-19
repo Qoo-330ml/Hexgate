@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,6 +23,12 @@ import (
 	guangyaclient "github.com/BugGeeker/guangyaclient-go"
 
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
+)
+
+const (
+	// Refresh proactively ahead of guangyaclient-go's internal expiry check so concurrent
+	// requests never enter the SDK's unsynchronized RefreshToken path.
+	guangyaTokenRefreshMargin = 5 * time.Minute
 )
 
 // Config configures a GuangYaPan driver backed by github.com/BugGeeker/guangyaclient-go.
@@ -59,12 +64,17 @@ type Driver struct {
 	insecureTLS  bool
 	statePath    string
 
+	authMu        sync.RWMutex
+	stateMu       sync.Mutex
+	lastSavedPair string
+
 	mu            sync.RWMutex
-	pathIDCache   map[string]string
-	idNameCache   map[string]string
+	cache         *vfsplugin.EntryCache
 	resolvedRoot  bool
 	effectiveRoot string
-	lastSavedPair string
+
+	rootFlight vfsplugin.FlightGroup[string]
+	listFlight vfsplugin.FlightGroup[[]guangyaclient.FileItem]
 }
 
 // NewDriver constructs a GuangYaPan plugin instance.
@@ -84,15 +94,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 	if cfg.HTTPClient != nil {
 		cli.HTTP = cfg.HTTPClient
 	} else {
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		if cfg.InsecureTLS {
-			if transport.TLSClientConfig == nil {
-				transport.TLSClientConfig = &tls.Config{}
-			} else {
-				transport.TLSClientConfig = transport.TLSClientConfig.Clone()
-			}
-			transport.TLSClientConfig.InsecureSkipVerify = true
-		}
+		transport := vfsplugin.NewPooledTransport(cfg.InsecureTLS)
 		cli.HTTP = &http.Client{Timeout: 60 * time.Second, Transport: transport}
 	}
 
@@ -126,8 +128,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 		streamMode:   mode,
 		insecureTLS:  cfg.InsecureTLS,
 		statePath:    statePath,
-		pathIDCache:  make(map[string]string),
-		idNameCache:  make(map[string]string),
+		cache:        vfsplugin.NewEntryCache(vfsplugin.DefaultEntryCacheTTL, vfsplugin.DefaultEntryCacheMaxEntries),
 	}
 	d.loadCachedState()
 	return d, nil
@@ -169,27 +170,27 @@ func (d *Driver) loadCachedState() {
 	d.lastSavedPair = d.client.Token + "|" + d.client.RefreshTokenValue
 }
 
-func (d *Driver) persistStateIfChanged() {
-	if d.statePath == "" {
-		return
-	}
-	pair := d.client.Token + "|" + d.client.RefreshTokenValue
-	if pair == "|" {
-		return
-	}
-	d.mu.Lock()
-	if pair == d.lastSavedPair {
-		d.mu.Unlock()
-		return
-	}
-	d.lastSavedPair = pair
-	d.mu.Unlock()
-
-	st := guangyaTokenState{
+func (d *Driver) snapshotStateLocked() guangyaTokenState {
+	return guangyaTokenState{
 		AccessToken:    d.client.Token,
 		RefreshToken:   d.client.RefreshTokenValue,
 		DeviceID:       d.client.DeviceID,
 		TokenExpiresAt: d.client.TokenExpiresAt,
+	}
+}
+
+func (d *Driver) persistStateSnapshot(st guangyaTokenState) {
+	if d.statePath == "" {
+		return
+	}
+	pair := st.AccessToken + "|" + st.RefreshToken
+	if pair == "|" {
+		return
+	}
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	if pair == d.lastSavedPair {
+		return
 	}
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
@@ -200,22 +201,62 @@ func (d *Driver) persistStateIfChanged() {
 	}
 	tmp := d.statePath + ".tmp"
 	if err := os.WriteFile(tmp, raw, 0o600); err == nil {
-		_ = os.Rename(tmp, d.statePath)
+		if os.Rename(tmp, d.statePath) == nil {
+			d.lastSavedPair = pair
+		}
 	}
 }
 
+func (d *Driver) tokenNeedsRefreshLocked() bool {
+	if strings.TrimSpace(d.client.Token) == "" {
+		return true
+	}
+	if strings.TrimSpace(d.client.RefreshTokenValue) != "" && !d.client.TokenExpiresAt.IsZero() && time.Until(d.client.TokenExpiresAt) <= guangyaTokenRefreshMargin {
+		return true
+	}
+	return false
+}
+
 func (d *Driver) ensureToken() error {
-	if strings.TrimSpace(d.client.Token) != "" {
+	d.authMu.RLock()
+	needRefresh := d.tokenNeedsRefreshLocked()
+	d.authMu.RUnlock()
+	if !needRefresh {
+		return nil
+	}
+
+	d.authMu.Lock()
+	if !d.tokenNeedsRefreshLocked() {
+		d.authMu.Unlock()
 		return nil
 	}
 	if strings.TrimSpace(d.client.RefreshTokenValue) == "" {
+		d.authMu.Unlock()
 		return vfsplugin.NewError(vfsplugin.ErrCodeAuth, "光鸭云盘未配置有效令牌")
 	}
-	if _, err := d.client.RefreshToken(""); err != nil {
+	_, err := d.client.RefreshToken("")
+	st := d.snapshotStateLocked()
+	d.authMu.Unlock()
+	if err != nil {
 		return wrapGuangyaErr("刷新光鸭访问令牌失败", err)
 	}
-	d.persistStateIfChanged()
+	d.persistStateSnapshot(st)
 	return nil
+}
+
+// withGuangyaClient ensures a valid token and executes fn under authMu.RLock so concurrent API calls
+// run in parallel while never racing with RefreshToken mutations inside guangyaclient-go.
+func withGuangyaClient[T any](d *Driver, fn func() (T, error)) (T, error) {
+	if err := d.ensureToken(); err != nil {
+		var zero T
+		return zero, err
+	}
+	d.authMu.RLock()
+	val, err := fn()
+	st := d.snapshotStateLocked()
+	d.authMu.RUnlock()
+	d.persistStateSnapshot(st)
+	return val, err
 }
 
 func (d *Driver) Kind() vfsplugin.Kind { return vfsplugin.Kind("guangyapan") }
@@ -225,12 +266,7 @@ func (d *Driver) LoginCheck(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return wrapGuangyaErr("请求已取消", err)
 	}
-	if err := d.ensureToken(); err != nil {
-		return err
-	}
-	_, err := d.client.UserInfo()
-	d.persistStateIfChanged()
-	if err != nil {
+	if _, err := withGuangyaClient(d, d.client.UserInfo); err != nil {
 		return wrapGuangyaErr("光鸭云盘登录校验失败", err)
 	}
 	return nil
@@ -240,11 +276,7 @@ func (d *Driver) GetSpaceInfo(ctx context.Context) (*vfsplugin.SpaceInfo, error)
 	if err := ctx.Err(); err != nil {
 		return nil, wrapGuangyaErr("请求已取消", err)
 	}
-	if err := d.ensureToken(); err != nil {
-		return nil, err
-	}
-	assets, err := d.client.GetAssets()
-	d.persistStateIfChanged()
+	assets, err := withGuangyaClient(d, d.client.GetAssets)
 	if err != nil {
 		return nil, wrapGuangyaErr("获取光鸭空间信息失败", err)
 	}
@@ -266,37 +298,39 @@ func (d *Driver) resolveEffectiveRoot(ctx context.Context) (string, error) {
 	}
 	d.mu.RUnlock()
 
-	if d.rootFolderID != "" {
-		d.mu.Lock()
-		d.effectiveRoot = d.rootFolderID
-		d.resolvedRoot = true
-		d.pathIDCache["/"] = d.rootFolderID
-		d.mu.Unlock()
-		return d.rootFolderID, nil
-	}
+	return d.rootFlight.Do(ctx, "root", func(fctx context.Context) (string, error) {
+		d.mu.RLock()
+		if d.resolvedRoot {
+			id := d.effectiveRoot
+			d.mu.RUnlock()
+			return id, nil
+		}
+		d.mu.RUnlock()
 
-	if d.rootPath == "" || d.rootPath == "/" {
-		d.mu.Lock()
-		d.effectiveRoot = ""
-		d.resolvedRoot = true
-		d.pathIDCache["/"] = ""
-		d.mu.Unlock()
-		return "", nil
-	}
+		var id string
+		switch {
+		case d.rootFolderID != "":
+			id = d.rootFolderID
+		case d.rootPath == "" || d.rootPath == "/":
+			id = ""
+		default:
+			entry, err := d.walkPathFrom(fctx, "", "/", d.rootPath)
+			if err != nil {
+				return "", err
+			}
+			if !entry.IsDir {
+				return "", vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "配置的根路径不是目录: %s", d.rootPath)
+			}
+			id = entry.ID
+		}
 
-	entry, err := d.walkPathFrom(ctx, "", "/", d.rootPath)
-	if err != nil {
-		return "", err
-	}
-	if !entry.IsDir {
-		return "", vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "配置的根路径不是目录: %s", d.rootPath)
-	}
-	d.mu.Lock()
-	d.effectiveRoot = entry.ID
-	d.resolvedRoot = true
-	d.pathIDCache["/"] = entry.ID
-	d.mu.Unlock()
-	return entry.ID, nil
+		d.mu.Lock()
+		d.effectiveRoot = id
+		d.resolvedRoot = true
+		d.mu.Unlock()
+		d.cache.SetRootID(id)
+		return id, nil
+	})
 }
 
 func (d *Driver) resolveRef(ctx context.Context, ref string) (string, string, error) {
@@ -312,10 +346,7 @@ func (d *Driver) resolveRef(ctx context.Context, ref string) (string, string, er
 		return trimmed, "", nil
 	}
 	clean := vfsplugin.CleanPath(trimmed)
-	d.mu.RLock()
-	cached, ok := d.pathIDCache[clean]
-	d.mu.RUnlock()
-	if ok {
+	if cached, ok := d.cache.GetID(clean); ok {
 		return cached, clean, nil
 	}
 	entry, err := d.StatByPath(ctx, clean)
@@ -326,32 +357,32 @@ func (d *Driver) resolveRef(ctx context.Context, ref string) (string, string, er
 }
 
 func (d *Driver) listAllInDir(ctx context.Context, parentID string) ([]guangyaclient.FileItem, error) {
-	if err := d.ensureToken(); err != nil {
-		return nil, err
-	}
-	const pageSize = 100
-	var all []guangyaclient.FileItem
-	for page := 0; page < 500; page++ {
-		if err := ctx.Err(); err != nil {
-			return nil, wrapGuangyaErr("列目录已取消", err)
+	return d.listFlight.Do(ctx, parentID, func(fctx context.Context) ([]guangyaclient.FileItem, error) {
+		const pageSize = 100
+		var all []guangyaclient.FileItem
+		for page := 0; page < 500; page++ {
+			if err := fctx.Err(); err != nil {
+				return nil, wrapGuangyaErr("列目录已取消", err)
+			}
+			resp, err := withGuangyaClient(d, func() (guangyaclient.FileListResponse, error) {
+				return d.client.FSFiles(parentID, page, pageSize, 3, 1, nil, nil, nil, false)
+			})
+			if err != nil {
+				return nil, wrapGuangyaErr("获取光鸭文件列表失败", err)
+			}
+			if err := checkRespCode(resp.Code, resp.Msg, "获取光鸭文件列表失败"); err != nil {
+				return nil, err
+			}
+			all = append(all, resp.Data.List...)
+			if len(resp.Data.List) < pageSize {
+				break
+			}
+			if resp.Data.Total > 0 && len(all) >= resp.Data.Total {
+				break
+			}
 		}
-		resp, err := d.client.FSFiles(parentID, page, pageSize, 3, 1, nil, nil, nil, false)
-		d.persistStateIfChanged()
-		if err != nil {
-			return nil, wrapGuangyaErr("获取光鸭文件列表失败", err)
-		}
-		if err := checkRespCode(resp.Code, resp.Msg, "获取光鸭文件列表失败"); err != nil {
-			return nil, err
-		}
-		all = append(all, resp.Data.List...)
-		if len(resp.Data.List) < pageSize {
-			break
-		}
-		if resp.Data.Total > 0 && len(all) >= resp.Data.Total {
-			break
-		}
-	}
-	return all, nil
+		return all, nil
+	})
 }
 
 func (d *Driver) List(ctx context.Context, dirRef string) ([]vfsplugin.Entry, error) {
@@ -365,24 +396,21 @@ func (d *Driver) List(ctx context.Context, dirRef string) ([]vfsplugin.Entry, er
 	}
 
 	entries := make([]vfsplugin.Entry, 0, len(items))
-	d.mu.Lock()
 	for _, it := range items {
-		e := fileItemToEntry(it, basePath)
-		entries = append(entries, e)
-		if basePath != "" && e.Path != "" {
-			d.pathIDCache[e.Path] = it.FileID
-		}
-		if it.FileName != "" {
-			d.idNameCache[it.FileID] = it.FileName
-		}
+		entries = append(entries, fileItemToEntry(it, basePath))
 	}
-	d.mu.Unlock()
+	d.cache.PutBatch(entries)
 	sortEntries(entries)
 	return entries, nil
 }
 
 func (d *Driver) StatByPath(ctx context.Context, cleanPath string) (*vfsplugin.Entry, error) {
 	clean := vfsplugin.CleanPath(cleanPath)
+	if clean != "/" {
+		if cached, ok := d.cache.Get(clean); ok {
+			return &cached, nil
+		}
+	}
 	rootID, err := d.resolveEffectiveRoot(ctx)
 	if err != nil {
 		return nil, err
@@ -411,43 +439,38 @@ func (d *Driver) walkPathFrom(ctx context.Context, startID, startPath, targetCle
 		}
 		nextPath := vfsplugin.CleanPath(path.Join(curPath, seg))
 		if idx < len(parts)-1 {
-			d.mu.RLock()
-			cachedID, ok := d.pathIDCache[nextPath]
-			d.mu.RUnlock()
-			if ok {
+			if cachedID, ok := d.cache.GetID(nextPath); ok {
 				curID = cachedID
 				curPath = nextPath
 				continue
 			}
+		} else if cached, ok := d.cache.Get(nextPath); ok {
+			return &cached, nil
 		}
 
 		items, err := d.listAllInDir(ctx, curID)
 		if err != nil {
 			return nil, err
 		}
-		var matched *guangyaclient.FileItem
-		d.mu.Lock()
+		batch := make([]vfsplugin.Entry, 0, len(items))
+		var matched *vfsplugin.Entry
 		for i := range items {
-			it := &items[i]
-			p := vfsplugin.CleanPath(path.Join(curPath, it.FileName))
-			d.pathIDCache[p] = it.FileID
-			if it.FileName != "" {
-				d.idNameCache[it.FileID] = it.FileName
-			}
-			if it.FileName == seg {
-				matched = it
+			e := fileItemToEntry(items[i], curPath)
+			batch = append(batch, e)
+			if e.Name == seg {
+				cp := e
+				matched = &cp
 			}
 		}
-		d.mu.Unlock()
+		d.cache.PutBatch(batch)
 
 		if matched == nil {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "文件或目录不存在: %s", targetClean)
 		}
-		e := fileItemToEntry(*matched, curPath)
-		current = &e
-		curID = matched.FileID
+		current = matched
+		curID = matched.ID
 		curPath = nextPath
-		if idx < len(parts)-1 && !e.IsDir {
+		if idx < len(parts)-1 && !matched.IsDir {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "路径中间节点不是目录: %s", nextPath)
 		}
 	}
@@ -461,15 +484,16 @@ func (d *Driver) StatByID(ctx context.Context, id string) (*vfsplugin.Entry, err
 	if err := ctx.Err(); err != nil {
 		return nil, wrapGuangyaErr("请求已取消", err)
 	}
-	if err := d.ensureToken(); err != nil {
-		return nil, err
-	}
 	cleanID := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(id), "id:"))
 	if cleanID == "" {
 		return d.StatByPath(ctx, "/")
 	}
-	resp, err := d.client.FSDetail(cleanID)
-	d.persistStateIfChanged()
+	if cached, ok := d.cache.GetByID(cleanID); ok {
+		return &cached, nil
+	}
+	resp, err := withGuangyaClient(d, func() (guangyaclient.FileDetailResponse, error) {
+		return d.client.FSDetail(cleanID)
+	})
 	if err != nil {
 		return nil, wrapGuangyaErr("查询光鸭文件详情失败", err)
 	}
@@ -477,7 +501,7 @@ func (d *Driver) StatByID(ctx context.Context, id string) (*vfsplugin.Entry, err
 		return nil, err
 	}
 	fi := resp.Data.FileInfo
-	return &vfsplugin.Entry{
+	entry := vfsplugin.Entry{
 		ID:         fi.FileID,
 		ParentID:   fi.ParentID,
 		Name:       fi.FileName,
@@ -488,7 +512,9 @@ func (d *Driver) StatByID(ctx context.Context, id string) (*vfsplugin.Entry, err
 		Hash:       firstNonEmpty(fi.MD5, fi.GCID),
 		Ref:        fi.FileID,
 		ThumbURL:   fi.Thumbnail,
-	}, nil
+	}
+	d.cache.Put(entry)
+	return &entry, nil
 }
 
 func (d *Driver) MakeDir(ctx context.Context, parentRef, dirName string) (*vfsplugin.Entry, error) {
@@ -500,11 +526,9 @@ func (d *Driver) MakeDir(ctx context.Context, parentRef, dirName string) (*vfspl
 	if err != nil {
 		return nil, err
 	}
-	if err := d.ensureToken(); err != nil {
-		return nil, err
-	}
-	resp, err := d.client.FSCreateDir(cleanName, parentID, false)
-	d.persistStateIfChanged()
+	resp, err := withGuangyaClient(d, func() (guangyaclient.FSCreateDirResponse, error) {
+		return d.client.FSCreateDir(cleanName, parentID, false)
+	})
 	if err != nil {
 		return nil, wrapGuangyaErr("创建目录失败", err)
 	}
@@ -514,11 +538,8 @@ func (d *Driver) MakeDir(ctx context.Context, parentRef, dirName string) (*vfspl
 	fullPath := ""
 	if parentPath != "" {
 		fullPath = vfsplugin.CleanPath(path.Join(parentPath, cleanName))
-		d.mu.Lock()
-		d.pathIDCache[fullPath] = resp.Data.FileID
-		d.mu.Unlock()
 	}
-	return &vfsplugin.Entry{
+	entry := vfsplugin.Entry{
 		ID:         resp.Data.FileID,
 		ParentID:   resp.Data.ParentID,
 		Name:       firstNonEmpty(resp.Data.FileName, cleanName),
@@ -527,7 +548,9 @@ func (d *Driver) MakeDir(ctx context.Context, parentRef, dirName string) (*vfspl
 		ModTime:    normalizeUnixSec(resp.Data.UTime),
 		CreateTime: normalizeUnixSec(resp.Data.CTime),
 		Ref:        resp.Data.FileID,
-	}, nil
+	}
+	d.cache.Put(entry)
+	return &entry, nil
 }
 
 func (d *Driver) Move(ctx context.Context, dstDirRef string, refs ...string) error {
@@ -542,11 +565,9 @@ func (d *Driver) Move(ctx context.Context, dstDirRef string, refs ...string) err
 	if err != nil {
 		return err
 	}
-	if err := d.ensureToken(); err != nil {
-		return err
-	}
-	resp, err := d.client.FSMove(ids, dstID)
-	d.persistStateIfChanged()
+	resp, err := withGuangyaClient(d, func() (guangyaclient.FileTaskResponse, error) {
+		return d.client.FSMove(ids, dstID)
+	})
 	if err != nil {
 		return wrapGuangyaErr("移动文件失败", err)
 	}
@@ -569,11 +590,9 @@ func (d *Driver) Copy(ctx context.Context, dstDirRef string, refs ...string) err
 	if err != nil {
 		return err
 	}
-	if err := d.ensureToken(); err != nil {
-		return err
-	}
-	resp, err := d.client.FSCopy(ids, dstID)
-	d.persistStateIfChanged()
+	resp, err := withGuangyaClient(d, func() (guangyaclient.FileTaskResponse, error) {
+		return d.client.FSCopy(ids, dstID)
+	})
 	if err != nil {
 		return wrapGuangyaErr("复制文件失败", err)
 	}
@@ -589,11 +608,9 @@ func (d *Driver) Rename(ctx context.Context, ref, newName string) error {
 	if err != nil {
 		return err
 	}
-	if err := d.ensureToken(); err != nil {
-		return err
-	}
-	resp, err := d.client.FSRename(id, cleanName)
-	d.persistStateIfChanged()
+	resp, err := withGuangyaClient(d, func() (guangyaclient.EmptyResponse, error) {
+		return d.client.FSRename(id, cleanName)
+	})
 	if err != nil {
 		return wrapGuangyaErr("重命名失败", err)
 	}
@@ -612,11 +629,9 @@ func (d *Driver) Delete(ctx context.Context, refs ...string) error {
 	if err != nil {
 		return err
 	}
-	if err := d.ensureToken(); err != nil {
-		return err
-	}
-	resp, err := d.client.FSRecycle(ids)
-	d.persistStateIfChanged()
+	resp, err := withGuangyaClient(d, func() (guangyaclient.EmptyResponse, error) {
+		return d.client.FSRecycle(ids)
+	})
 	if err != nil {
 		return wrapGuangyaErr("删除文件失败", err)
 	}
@@ -632,17 +647,15 @@ func (d *Driver) Search(ctx context.Context, keyword, dirRef string) ([]vfsplugi
 	if kw == "" {
 		return nil, nil
 	}
-	if err := d.ensureToken(); err != nil {
-		return nil, err
-	}
 	parentID := ""
 	if strings.TrimSpace(dirRef) != "" {
 		if id, _, err := d.resolveRef(ctx, dirRef); err == nil {
 			parentID = id
 		}
 	}
-	resp, err := d.client.SearchFiles(kw, 0, 100, parentID)
-	d.persistStateIfChanged()
+	resp, err := withGuangyaClient(d, func() (guangyaclient.FileListResponse, error) {
+		return d.client.SearchFiles(kw, 0, 100, parentID)
+	})
 	if err != nil {
 		return nil, wrapGuangyaErr("搜索文件失败", err)
 	}
@@ -691,13 +704,16 @@ func (d *Driver) ExportTreeEntries(ctx context.Context, dirRef, rootPath string,
 		if err != nil {
 			return nil, err
 		}
+		dirEntries := make([]vfsplugin.Entry, 0, len(items))
 		for _, it := range items {
 			e := fileItemToEntry(it, cur.path)
+			dirEntries = append(dirEntries, e)
 			out = append(out, e)
 			if e.IsDir {
 				queue = append(queue, qItem{id: it.FileID, path: e.Path})
 			}
 		}
+		d.cache.PutBatch(dirEntries)
 	}
 	return out, nil
 }
@@ -711,9 +727,6 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 	if err != nil {
 		return err
 	}
-	if err := d.ensureToken(); err != nil {
-		return err
-	}
 
 	tmp, err := os.CreateTemp("", "hexgate-guangya-upload-*")
 	if err != nil {
@@ -725,8 +738,14 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 		_ = os.Remove(tmpPath)
 	}()
 
-	h := md5.New()
-	written, err := io.Copy(io.MultiWriter(tmp, h), reader)
+	var dst io.Writer = tmp
+	var hasher interface{ Sum([]byte) []byte }
+	if fileSize <= 0 || fileSize < 1024*1024 {
+		h := md5.New()
+		dst = io.MultiWriter(tmp, h)
+		hasher = h
+	}
+	written, err := io.Copy(dst, reader)
 	if err != nil {
 		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "读取上传流失败: %v", err)
 	}
@@ -735,12 +754,13 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 		fileSize = written
 	}
 	md5Hex := ""
-	if fileSize < 1024*1024 {
-		md5Hex = hex.EncodeToString(h.Sum(nil))
+	if hasher != nil && fileSize < 1024*1024 {
+		md5Hex = hex.EncodeToString(hasher.Sum(nil))
 	}
 
-	tokResp, err := d.client.UploadToken(cleanName, fileSize, parentID, md5Hex)
-	d.persistStateIfChanged()
+	tokResp, err := withGuangyaClient(d, func() (guangyaclient.UploadTokenResponse, error) {
+		return d.client.UploadToken(cleanName, fileSize, parentID, md5Hex)
+	})
 	if err != nil {
 		return wrapGuangyaErr("获取光鸭上传令牌失败", err)
 	}
@@ -752,7 +772,9 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "光鸭上传令牌缺少 taskId")
 	}
 
-	flashResp, err := d.client.CheckCanFlashUpload(taskID, tmpPath)
+	flashResp, err := withGuangyaClient(d, func() (guangyaclient.FlashUploadResponse, error) {
+		return d.client.CheckCanFlashUpload(taskID, tmpPath)
+	})
 	if err != nil {
 		return wrapGuangyaErr("检查光鸭秒传失败", err)
 	}
@@ -765,7 +787,11 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 		if ct == "" {
 			ct = "application/octet-stream"
 		}
-		if _, err := d.client.CDNUpload(tmpPath, tokResp.Data, ct, 5*1024*1024); err != nil {
+		_, err = withGuangyaClient(d, func() (struct{}, error) {
+			_, cErr := d.client.CDNUpload(tmpPath, tokResp.Data, ct, 5*1024*1024)
+			return struct{}{}, cErr
+		})
+		if err != nil {
 			return wrapGuangyaErr("上传文件分片到光鸭 OSS 失败", err)
 		}
 	}
@@ -778,7 +804,9 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 			case <-time.After(2 * time.Second):
 			}
 		}
-		infoResp, err := d.client.UploadInfo(taskID)
+		infoResp, err := withGuangyaClient(d, func() (guangyaclient.UploadInfoResponse, error) {
+			return d.client.UploadInfo(taskID)
+		})
 		if err != nil {
 			return wrapGuangyaErr("查询光鸭上传状态失败", err)
 		}
@@ -805,12 +833,10 @@ func (d *Driver) ResolveStream(ctx context.Context, ref, _ string) (*vfsplugin.S
 	if fileID == "" {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "无效的光鸭文件标识")
 	}
-	if err := d.ensureToken(); err != nil {
-		return nil, err
-	}
 
-	resp, err := d.client.DownloadURL(fileID)
-	d.persistStateIfChanged()
+	resp, err := withGuangyaClient(d, func() (guangyaclient.DownloadURLResponse, error) {
+		return d.client.DownloadURL(fileID)
+	})
 	if err != nil {
 		return nil, wrapGuangyaErr("获取光鸭下载直链失败", err)
 	}
@@ -827,9 +853,7 @@ func (d *Driver) ResolveStream(ctx context.Context, ref, _ string) (*vfsplugin.S
 	}
 	fileName := baseNameFromPath(resolvedPath)
 	if fileName == "" {
-		d.mu.RLock()
-		fileName = d.idNameCache[fileID]
-		d.mu.RUnlock()
+		fileName, _ = d.cache.GetName(fileID)
 	}
 	return &vfsplugin.StreamResolution{
 		URL:         u,
@@ -859,17 +883,13 @@ func (d *Driver) ExecuteAction(ctx context.Context, actionID string, params map[
 	if err := ctx.Err(); err != nil {
 		return nil, wrapGuangyaErr("请求已取消", err)
 	}
-	if err := d.ensureToken(); err != nil {
-		return nil, err
-	}
 	switch strings.TrimSpace(actionID) {
 	case "account_info":
-		user, err := d.client.UserInfo()
-		d.persistStateIfChanged()
+		user, err := withGuangyaClient(d, d.client.UserInfo)
 		if err != nil {
 			return nil, wrapGuangyaErr("获取光鸭用户信息失败", err)
 		}
-		assets, aErr := d.client.GetAssets()
+		assets, aErr := withGuangyaClient(d, d.client.GetAssets)
 		data := map[string]any{
 			"sub":          user.Subject,
 			"name":         user.Name,
@@ -901,8 +921,9 @@ func (d *Driver) ExecuteAction(ctx context.Context, actionID string, params map[
 			}
 		}
 		newName := extraString(params, "new_name")
-		resp, err := d.client.CloudCreateTask(nil, rawURL, parentID, newName)
-		d.persistStateIfChanged()
+		resp, err := withGuangyaClient(d, func() (guangyaclient.CloudCreateTaskResponse, error) {
+			return d.client.CloudCreateTask(nil, rawURL, parentID, newName)
+		})
 		if err != nil {
 			return nil, wrapGuangyaErr("提交光鸭云添加任务失败", err)
 		}
@@ -927,8 +948,9 @@ func (d *Driver) ExecuteAction(ctx context.Context, actionID string, params map[
 				limit = n
 			}
 		}
-		resp, err := d.client.CloudTaskList(1, limit, nil, taskIDs)
-		d.persistStateIfChanged()
+		resp, err := withGuangyaClient(d, func() (guangyaclient.CloudTaskListResponse, error) {
+			return d.client.CloudTaskList(1, limit, nil, taskIDs)
+		})
 		if err != nil {
 			return nil, wrapGuangyaErr("查询光鸭离线任务失败", err)
 		}
@@ -972,15 +994,7 @@ func (d *Driver) resolveIDAnys(ctx context.Context, refs []string) ([]any, error
 }
 
 func (d *Driver) clearPathCache() {
-	d.mu.Lock()
-	rootID := d.effectiveRoot
-	resolved := d.resolvedRoot
-	d.pathIDCache = make(map[string]string)
-	d.idNameCache = make(map[string]string)
-	if resolved {
-		d.pathIDCache["/"] = rootID
-	}
-	d.mu.Unlock()
+	d.cache.Clear()
 }
 
 func fileItemToEntry(it guangyaclient.FileItem, parentPath string) vfsplugin.Entry {

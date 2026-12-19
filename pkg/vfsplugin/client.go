@@ -126,14 +126,17 @@ func (c *Client) doJSONWithClient(ctx context.Context, cli *http.Client, method,
 		return decodeErrorResponse(resp)
 	}
 	if respBody == nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(respBody)
+	err = json.NewDecoder(resp.Body).Decode(respBody)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	return err
 }
 
 func decodeErrorResponse(resp *http.Response) error {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	if err == nil {
 		var env errorEnvelope
 		if json.Unmarshal(raw, &env) == nil && strings.TrimSpace(env.Error.Message) != "" {
@@ -321,12 +324,12 @@ func (c *Client) ExportTreeEntries(ctx context.Context, instanceID, dirRef, root
 	scanner.Buffer(make([]byte, 0, 64<<10), 16<<20)
 	var out []Entry
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+		rawLine := bytes.TrimSpace(scanner.Bytes())
+		if len(rawLine) == 0 {
 			continue
 		}
 		var frame exportTreeFrame
-		if err := json.Unmarshal([]byte(line), &frame); err != nil {
+		if err := json.Unmarshal(rawLine, &frame); err != nil {
 			return nil, fmt.Errorf("decode export-tree frame: %w", err)
 		}
 		if frame.Error != nil {

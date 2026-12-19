@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,6 +21,14 @@ import (
 	pan123 "github.com/okatu-loli/go-123pan"
 
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
+)
+
+const (
+	// Refresh slightly ahead of go-123pan's internal 10m safety margin so concurrent callers
+	// never trigger go-123pan's unsynchronized RefreshToken path (which risks the 3-token kick-off).
+	pan123TokenRefreshMargin = 15 * time.Minute
+	pan123DirectNegTTL       = 5 * time.Minute
+	pan123DirectNegMax       = 4096
 )
 
 // Config configures a 123pan OpenAPI driver backed by github.com/okatu-loli/go-123pan.
@@ -62,11 +69,17 @@ type Driver struct {
 	statePath     string
 
 	mu            sync.RWMutex
-	pathIDCache   map[string]int64
-	idNameCache   map[int64]string
+	cache         *vfsplugin.EntryCache
 	resolvedRoot  bool
 	effectiveRoot int64
 	lastSavedTok  string
+
+	authFlight vfsplugin.FlightGroup[struct{}]
+	rootFlight vfsplugin.FlightGroup[int64]
+	listFlight vfsplugin.FlightGroup[[]pan123.FileInfo]
+
+	directNegMu sync.RWMutex
+	directNeg   map[int64]int64
 }
 
 // NewDriver validates config and constructs a 123pan plugin instance.
@@ -90,15 +103,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 		hasRootID = true
 	}
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if cfg.InsecureTLS {
-		if transport.TLSClientConfig == nil {
-			transport.TLSClientConfig = &tls.Config{}
-		} else {
-			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
-		}
-		transport.TLSClientConfig.InsecureSkipVerify = true
-	}
+	transport := vfsplugin.NewPooledTransport(cfg.InsecureTLS)
 	httpCli := &http.Client{Timeout: 60 * time.Second, Transport: transport}
 
 	opts := []pan123.Option{
@@ -152,11 +157,76 @@ func NewDriver(cfg Config) (*Driver, error) {
 		streamMode:    mode,
 		insecureTLS:   cfg.InsecureTLS,
 		statePath:     statePath,
-		pathIDCache:   make(map[string]int64),
-		idNameCache:   make(map[int64]string),
+		cache:         vfsplugin.NewEntryCache(vfsplugin.DefaultEntryCacheTTL, vfsplugin.DefaultEntryCacheMaxEntries),
+		directNeg:     make(map[int64]int64),
 	}
 	d.loadCachedToken()
 	return d, nil
+}
+
+func (d *Driver) ensureToken(ctx context.Context) error {
+	if d.staticToken {
+		return nil
+	}
+	tok, exp := d.client.TokenInfo()
+	if tok != "" && (exp.IsZero() || time.Until(exp) > pan123TokenRefreshMargin) {
+		return nil
+	}
+	_, err := d.authFlight.Do(ctx, "token", func(fctx context.Context) (struct{}, error) {
+		t, e := d.client.TokenInfo()
+		if t != "" && (e.IsZero() || time.Until(e) > pan123TokenRefreshMargin) {
+			return struct{}{}, nil
+		}
+		if _, err := d.client.RefreshToken(fctx); err != nil {
+			return struct{}{}, err
+		}
+		d.persistTokenIfChanged()
+		return struct{}{}, nil
+	})
+	return err
+}
+
+func (d *Driver) isDirectLinkDisabled(fileID int64) bool {
+	now := time.Now().UnixNano()
+	d.directNegMu.RLock()
+	exp, ok := d.directNeg[fileID]
+	d.directNegMu.RUnlock()
+	return ok && now <= exp
+}
+
+func (d *Driver) markDirectLinkDisabled(fileID int64) {
+	now := time.Now()
+	exp := now.Add(pan123DirectNegTTL).UnixNano()
+	d.directNegMu.Lock()
+	if len(d.directNeg) >= pan123DirectNegMax {
+		nowNano := now.UnixNano()
+		for k, v := range d.directNeg {
+			if nowNano > v {
+				delete(d.directNeg, k)
+			}
+		}
+		if len(d.directNeg) >= pan123DirectNegMax {
+			clear(d.directNeg)
+		}
+	}
+	d.directNeg[fileID] = exp
+	d.directNegMu.Unlock()
+}
+
+func (d *Driver) listAllDir(ctx context.Context, dirID int64) ([]pan123.FileInfo, error) {
+	if err := d.ensureToken(ctx); err != nil {
+		return nil, wrapAPIError("123云盘令牌刷新失败", err)
+	}
+	key := strconv.FormatInt(dirID, 10)
+	items, err := d.listFlight.Do(ctx, key, func(fctx context.Context) ([]pan123.FileInfo, error) {
+		files, err := d.client.File.ListAll(fctx, dirID)
+		d.persistTokenIfChanged()
+		return files, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 func hashKey(s string) string {
@@ -224,6 +294,9 @@ func (d *Driver) Kind() vfsplugin.Kind { return vfsplugin.Kind("123pan") }
 func (d *Driver) AccountName() string  { return d.name }
 
 func (d *Driver) LoginCheck(ctx context.Context) error {
+	if err := d.ensureToken(ctx); err != nil {
+		return wrapAPIError("123云盘登录校验失败", err)
+	}
 	_, err := d.client.User.Info(ctx)
 	d.persistTokenIfChanged()
 	if err != nil {
@@ -233,6 +306,9 @@ func (d *Driver) LoginCheck(ctx context.Context) error {
 }
 
 func (d *Driver) GetSpaceInfo(ctx context.Context) (*vfsplugin.SpaceInfo, error) {
+	if err := d.ensureToken(ctx); err != nil {
+		return nil, wrapAPIError("获取 123云盘空间信息失败", err)
+	}
 	info, err := d.client.User.Info(ctx)
 	d.persistTokenIfChanged()
 	if err != nil {
@@ -253,41 +329,43 @@ func (d *Driver) resolveEffectiveRoot(ctx context.Context) (int64, error) {
 	}
 	d.mu.RUnlock()
 
-	if d.hasRootID {
-		d.mu.Lock()
-		d.effectiveRoot = d.rootFolderID
-		d.resolvedRoot = true
-		d.pathIDCache["/"] = d.rootFolderID
-		d.mu.Unlock()
-		return d.rootFolderID, nil
-	}
+	return d.rootFlight.Do(ctx, "root", func(fctx context.Context) (int64, error) {
+		d.mu.RLock()
+		if d.resolvedRoot {
+			id := d.effectiveRoot
+			d.mu.RUnlock()
+			return id, nil
+		}
+		d.mu.RUnlock()
 
-	if d.rootPath == "/" || d.rootPath == "" {
-		d.mu.Lock()
-		d.effectiveRoot = 0
-		d.resolvedRoot = true
-		d.pathIDCache["/"] = 0
-		d.mu.Unlock()
-		return 0, nil
-	}
+		var id int64
+		switch {
+		case d.hasRootID:
+			id = d.rootFolderID
+		case d.rootPath == "/" || d.rootPath == "":
+			id = 0
+		default:
+			entry, err := d.walkPathFrom(fctx, 0, "/", d.rootPath)
+			if err != nil {
+				return 0, err
+			}
+			if !entry.IsDir {
+				return 0, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "配置的根路径不是目录: %s", d.rootPath)
+			}
+			parsedID, err := parseFileID(entry.ID)
+			if err != nil {
+				return 0, err
+			}
+			id = parsedID
+		}
 
-	entry, err := d.walkPathFrom(ctx, 0, "/", d.rootPath)
-	if err != nil {
-		return 0, err
-	}
-	if !entry.IsDir {
-		return 0, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "配置的根路径不是目录: %s", d.rootPath)
-	}
-	id, err := parseFileID(entry.ID)
-	if err != nil {
-		return 0, err
-	}
-	d.mu.Lock()
-	d.effectiveRoot = id
-	d.resolvedRoot = true
-	d.pathIDCache["/"] = id
-	d.mu.Unlock()
-	return id, nil
+		d.mu.Lock()
+		d.effectiveRoot = id
+		d.resolvedRoot = true
+		d.mu.Unlock()
+		d.cache.SetRootID(strconv.FormatInt(id, 10))
+		return id, nil
+	})
 }
 
 func (d *Driver) resolveDirRef(ctx context.Context, ref string) (int64, string, error) {
@@ -300,11 +378,10 @@ func (d *Driver) resolveDirRef(ctx context.Context, ref string) (int64, string, 
 		return id, "", nil
 	}
 	clean := vfsplugin.CleanPath(trimmed)
-	d.mu.RLock()
-	cachedID, ok := d.pathIDCache[clean]
-	d.mu.RUnlock()
-	if ok {
-		return cachedID, clean, nil
+	if cachedStr, ok := d.cache.GetID(clean); ok {
+		if id, err := parseFileID(cachedStr); err == nil {
+			return id, clean, nil
+		}
 	}
 	entry, err := d.StatByPath(ctx, clean)
 	if err != nil {
@@ -327,31 +404,27 @@ func (d *Driver) List(ctx context.Context, dirRef string) ([]vfsplugin.Entry, er
 	if err != nil {
 		return nil, err
 	}
-	files, err := d.client.File.ListAll(ctx, dirID)
-	d.persistTokenIfChanged()
+	files, err := d.listAllDir(ctx, dirID)
 	if err != nil {
 		return nil, wrapAPIError("列目录失败", err)
 	}
 
 	entries := make([]vfsplugin.Entry, 0, len(files))
-	d.mu.Lock()
 	for _, f := range files {
-		entry := fileInfoToEntry(f, basePath)
-		entries = append(entries, entry)
-		if basePath != "" && entry.Path != "" {
-			d.pathIDCache[entry.Path] = f.FileID
-		}
-		if f.Filename != "" {
-			d.idNameCache[f.FileID] = f.Filename
-		}
+		entries = append(entries, fileInfoToEntry(f, basePath))
 	}
-	d.mu.Unlock()
+	d.cache.PutBatch(entries)
 	sortEntries(entries)
 	return entries, nil
 }
 
 func (d *Driver) StatByPath(ctx context.Context, cleanPath string) (*vfsplugin.Entry, error) {
 	clean := vfsplugin.CleanPath(cleanPath)
+	if clean != "/" {
+		if cached, ok := d.cache.Get(clean); ok {
+			return &cached, nil
+		}
+	}
 	rootID, err := d.resolveEffectiveRoot(ctx)
 	if err != nil {
 		return nil, err
@@ -380,48 +453,47 @@ func (d *Driver) walkPathFrom(ctx context.Context, startID int64, startPath, tar
 		}
 		nextPath := vfsplugin.CleanPath(path.Join(curPath, seg))
 
-		// Fast path: check cached intermediate directory IDs except for the final segment
-		// (we still need full metadata for the final target).
+		// Fast path: check cached intermediate directory IDs; for the final segment, check full Entry cache.
 		if idx < len(parts)-1 {
-			d.mu.RLock()
-			cachedID, ok := d.pathIDCache[nextPath]
-			d.mu.RUnlock()
-			if ok {
-				curID = cachedID
-				curPath = nextPath
-				continue
+			if cachedStr, ok := d.cache.GetID(nextPath); ok {
+				if cachedID, err := parseFileID(cachedStr); err == nil {
+					curID = cachedID
+					curPath = nextPath
+					continue
+				}
 			}
+		} else if cached, ok := d.cache.Get(nextPath); ok {
+			return &cached, nil
 		}
 
-		items, err := d.client.File.ListAll(ctx, curID)
-		d.persistTokenIfChanged()
+		items, err := d.listAllDir(ctx, curID)
 		if err != nil {
 			return nil, wrapAPIError("路径解析失败", err)
 		}
 
-		var matched *pan123.FileInfo
-		d.mu.Lock()
+		batch := make([]vfsplugin.Entry, 0, len(items))
+		var matched *vfsplugin.Entry
 		for i := range items {
-			item := &items[i]
-			itemPath := vfsplugin.CleanPath(path.Join(curPath, item.Filename))
-			d.pathIDCache[itemPath] = item.FileID
-			if item.Filename != "" {
-				d.idNameCache[item.FileID] = item.Filename
-			}
-			if item.Filename == seg {
-				matched = item
+			e := fileInfoToEntry(items[i], curPath)
+			batch = append(batch, e)
+			if e.Name == seg {
+				copied := e
+				matched = &copied
 			}
 		}
-		d.mu.Unlock()
+		d.cache.PutBatch(batch)
 
 		if matched == nil {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "文件或目录不存在: %s", targetClean)
 		}
-		e := fileInfoToEntry(*matched, curPath)
-		current = &e
-		curID = matched.FileID
+		current = matched
+		nextID, err := parseFileID(matched.ID)
+		if err != nil {
+			return nil, err
+		}
+		curID = nextID
 		curPath = nextPath
-		if idx < len(parts)-1 && !matchedIsDir(matched.Type) {
+		if idx < len(parts)-1 && !matched.IsDir {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "路径中间节点不是目录: %s", nextPath)
 		}
 	}
@@ -436,6 +508,13 @@ func (d *Driver) StatByID(ctx context.Context, id string) (*vfsplugin.Entry, err
 	if err != nil {
 		return nil, err
 	}
+	idKey := strconv.FormatInt(fileID, 10)
+	if cached, ok := d.cache.GetByID(idKey); ok {
+		return &cached, nil
+	}
+	if err := d.ensureToken(ctx); err != nil {
+		return nil, wrapAPIError("查询文件详情失败", err)
+	}
 	detail, err := d.client.File.Detail(ctx, fileID)
 	d.persistTokenIfChanged()
 	if err != nil {
@@ -445,7 +524,7 @@ func (d *Driver) StatByID(ctx context.Context, id string) (*vfsplugin.Entry, err
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "文件已在回收站: %s", id)
 	}
 	idStr := strconv.FormatInt(detail.FileID, 10)
-	return &vfsplugin.Entry{
+	entry := vfsplugin.Entry{
 		ID:         idStr,
 		ParentID:   strconv.FormatInt(detail.ParentFileID, 10),
 		Name:       detail.Filename,
@@ -455,7 +534,9 @@ func (d *Driver) StatByID(ctx context.Context, id string) (*vfsplugin.Entry, err
 		ModTime:    parse123Time(detail.CreateAt),
 		Hash:       detail.Etag,
 		Ref:        idStr,
-	}, nil
+	}
+	d.cache.Put(entry)
+	return &entry, nil
 }
 
 func (d *Driver) MakeDir(ctx context.Context, parentRef, dirName string) (*vfsplugin.Entry, error) {
@@ -467,6 +548,9 @@ func (d *Driver) MakeDir(ctx context.Context, parentRef, dirName string) (*vfspl
 	if err != nil {
 		return nil, err
 	}
+	if err := d.ensureToken(ctx); err != nil {
+		return nil, wrapAPIError("创建目录失败", err)
+	}
 	dirID, err := d.client.File.Mkdir(ctx, parentID, cleanName)
 	d.persistTokenIfChanged()
 	if err != nil {
@@ -476,18 +560,17 @@ func (d *Driver) MakeDir(ctx context.Context, parentRef, dirName string) (*vfspl
 	fullPath := ""
 	if parentPath != "" {
 		fullPath = vfsplugin.CleanPath(path.Join(parentPath, cleanName))
-		d.mu.Lock()
-		d.pathIDCache[fullPath] = dirID
-		d.mu.Unlock()
 	}
-	return &vfsplugin.Entry{
+	entry := vfsplugin.Entry{
 		ID:       idStr,
 		ParentID: strconv.FormatInt(parentID, 10),
 		Name:     cleanName,
 		Path:     fullPath,
 		IsDir:    true,
 		Ref:      idStr,
-	}, nil
+	}
+	d.cache.Put(entry)
+	return &entry, nil
 }
 
 func (d *Driver) Move(ctx context.Context, dstDirRef string, refs ...string) error {
@@ -501,6 +584,9 @@ func (d *Driver) Move(ctx context.Context, dstDirRef string, refs ...string) err
 	ids, err := d.resolveIDs(ctx, refs)
 	if err != nil {
 		return err
+	}
+	if err := d.ensureToken(ctx); err != nil {
+		return wrapAPIError("移动文件失败", err)
 	}
 	for start := 0; start < len(ids); start += 100 {
 		end := min(start+100, len(ids))
@@ -526,14 +612,46 @@ func (d *Driver) Copy(ctx context.Context, dstDirRef string, refs ...string) err
 	if err != nil {
 		return err
 	}
-	for _, id := range ids {
-		if _, err := d.client.File.Copy(ctx, id, dstID); err != nil {
+	if err := d.ensureToken(ctx); err != nil {
+		return wrapAPIError("复制文件失败", err)
+	}
+	if len(ids) == 1 {
+		if _, err := d.client.File.Copy(ctx, ids[0], dstID); err != nil {
 			d.persistTokenIfChanged()
 			return wrapAPIError("复制文件失败", err)
 		}
+		d.persistTokenIfChanged()
+		return nil
 	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, min(4, len(ids)))
+	var wg sync.WaitGroup
+	var errOnce sync.Once
+	var firstErr error
+	for _, id := range ids {
+		if workerCtx.Err() != nil {
+			break
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(fileID int64) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if workerCtx.Err() != nil {
+				return
+			}
+			if _, err := d.client.File.Copy(workerCtx, fileID, dstID); err != nil {
+				errOnce.Do(func() {
+					firstErr = wrapAPIError("复制文件失败", err)
+					cancel()
+				})
+			}
+		}(id)
+	}
+	wg.Wait()
 	d.persistTokenIfChanged()
-	return nil
+	return firstErr
 }
 
 func (d *Driver) Rename(ctx context.Context, ref, newName string) error {
@@ -544,6 +662,9 @@ func (d *Driver) Rename(ctx context.Context, ref, newName string) error {
 	fileID, err := d.resolveAnyRef(ctx, ref)
 	if err != nil {
 		return err
+	}
+	if err := d.ensureToken(ctx); err != nil {
+		return wrapAPIError("重命名失败", err)
 	}
 	err = d.client.File.Rename(ctx, fileID, cleanName)
 	d.persistTokenIfChanged()
@@ -561,6 +682,9 @@ func (d *Driver) Delete(ctx context.Context, refs ...string) error {
 	ids, err := d.resolveIDs(ctx, refs)
 	if err != nil {
 		return err
+	}
+	if err := d.ensureToken(ctx); err != nil {
+		return wrapAPIError("删除文件失败", err)
 	}
 	for start := 0; start < len(ids); start += 100 {
 		end := min(start+100, len(ids))
@@ -585,6 +709,9 @@ func (d *Driver) Search(ctx context.Context, keyword, dirRef string) ([]vfsplugi
 		if err == nil {
 			parentID = id
 		}
+	}
+	if err := d.ensureToken(ctx); err != nil {
+		return nil, wrapAPIError("搜索文件失败", err)
 	}
 	var entries []vfsplugin.Entry
 	req := &pan123.FileListRequest{
@@ -646,18 +773,20 @@ func (d *Driver) ExportTreeEntries(ctx context.Context, dirRef, rootPath string,
 		cur := queue[0]
 		queue = queue[1:]
 
-		items, err := d.client.File.ListAll(ctx, cur.id)
-		d.persistTokenIfChanged()
+		items, err := d.listAllDir(ctx, cur.id)
 		if err != nil {
 			return nil, wrapAPIError("导出目录树失败", err)
 		}
+		dirEntries := make([]vfsplugin.Entry, 0, len(items))
 		for _, f := range items {
 			e := fileInfoToEntry(f, cur.path)
+			dirEntries = append(dirEntries, e)
 			out = append(out, e)
 			if e.IsDir {
 				queue = append(queue, queueItem{id: f.FileID, path: e.Path})
 			}
 		}
+		d.cache.PutBatch(dirEntries)
 	}
 	return out, nil
 }
@@ -670,6 +799,9 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 	parentID, _, err := d.resolveDirRef(ctx, dstDirRef)
 	if err != nil {
 		return err
+	}
+	if err := d.ensureToken(ctx); err != nil {
+		return wrapAPIError("上传文件到 123云盘失败", err)
 	}
 
 	// If caller already provides io.ReaderAt + valid size, upload directly without temp spooling.
@@ -714,11 +846,16 @@ func (d *Driver) ResolveStream(ctx context.Context, ref, _ string) (*vfsplugin.S
 	if err != nil {
 		return nil, err
 	}
+	if err := d.ensureToken(ctx); err != nil {
+		return nil, wrapAPIError("获取 123云盘下载链接失败", err)
+	}
 
 	var downloadURL string
-	if d.useDirectLink {
+	if d.useDirectLink && !d.isDirectLinkDisabled(fileID) {
 		if u, uErr := d.client.Link.URL(ctx, fileID); uErr == nil && strings.TrimSpace(u) != "" {
 			downloadURL = strings.TrimSpace(u)
+		} else if uErr != nil && !errors.Is(uErr, context.Canceled) && !errors.Is(uErr, context.DeadlineExceeded) && !pan123.IsRateLimited(uErr) {
+			d.markDirectLinkDisabled(fileID)
 		}
 	}
 	if downloadURL == "" {
@@ -737,9 +874,7 @@ func (d *Driver) ResolveStream(ctx context.Context, ref, _ string) (*vfsplugin.S
 	}
 	fileName := baseNameFromPath(resolvedPath)
 	if fileName == "" {
-		d.mu.RLock()
-		fileName = d.idNameCache[fileID]
-		d.mu.RUnlock()
+		fileName, _ = d.cache.GetName(strconv.FormatInt(fileID, 10))
 	}
 	return &vfsplugin.StreamResolution{
 		URL:         downloadURL,
@@ -768,6 +903,9 @@ func baseNameFromPath(p string) string {
 func (d *Driver) ExecuteAction(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error) {
 	switch strings.TrimSpace(actionID) {
 	case "account_info":
+		if err := d.ensureToken(ctx); err != nil {
+			return nil, wrapAPIError("获取账号信息失败", err)
+		}
 		info, err := d.client.User.Info(ctx)
 		d.persistTokenIfChanged()
 		if err != nil {
@@ -803,6 +941,9 @@ func (d *Driver) ExecuteAction(ctx context.Context, actionID string, params map[
 			}
 			req.DirID = dirID
 		}
+		if err := d.ensureToken(ctx); err != nil {
+			return nil, wrapAPIError("创建离线下载任务失败", err)
+		}
 		taskID, err := d.client.Offline.Download(ctx, req)
 		d.persistTokenIfChanged()
 		if err != nil {
@@ -820,6 +961,9 @@ func (d *Driver) ExecuteAction(ctx context.Context, actionID string, params map[
 		taskID, err := strconv.ParseInt(rawTaskID, 10, 64)
 		if err != nil || taskID <= 0 {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "请提供有效的数字离线任务 ID")
+		}
+		if err := d.ensureToken(ctx); err != nil {
+			return nil, wrapAPIError("查询离线下载进度失败", err)
 		}
 		proc, err := d.client.Offline.Process(ctx, taskID)
 		d.persistTokenIfChanged()
@@ -865,15 +1009,7 @@ func (d *Driver) resolveIDs(ctx context.Context, refs []string) ([]int64, error)
 }
 
 func (d *Driver) clearPathCache() {
-	d.mu.Lock()
-	rootID := d.effectiveRoot
-	resolved := d.resolvedRoot
-	d.pathIDCache = make(map[string]int64)
-	d.idNameCache = make(map[int64]string)
-	if resolved {
-		d.pathIDCache["/"] = rootID
-	}
-	d.mu.Unlock()
+	d.cache.Clear()
 }
 
 func parseExplicitID(ref string) (int64, bool) {

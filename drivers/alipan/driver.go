@@ -6,7 +6,6 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -111,7 +110,8 @@ type Driver struct {
 	statePath     string
 	httpClient    *http.Client
 
-	authMu       sync.Mutex
+	refreshMu    sync.Mutex
+	authMu       sync.RWMutex
 	accessToken  string
 	refreshToken string
 
@@ -119,10 +119,13 @@ type Driver struct {
 	driveID       string
 	userID        string
 	nickName      string
-	pathIDCache   map[string]string
-	idNameCache   map[string]string
+	cache         *vfsplugin.EntryCache
 	resolvedRoot  bool
 	effectiveRoot string
+
+	driveFlight vfsplugin.FlightGroup[string]
+	rootFlight  vfsplugin.FlightGroup[string]
+	listFlight  vfsplugin.FlightGroup[[]alipanFile]
 }
 
 // NewDriver validates configuration and constructs an Aliyundrive OpenAPI plugin instance.
@@ -154,15 +157,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 		mode = vfsplugin.StreamModeProxy
 	}
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if cfg.InsecureTLS {
-		if transport.TLSClientConfig == nil {
-			transport.TLSClientConfig = &tls.Config{}
-		} else {
-			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
-		}
-		transport.TLSClientConfig.InsecureSkipVerify = true
-	}
+	transport := vfsplugin.NewPooledTransport(cfg.InsecureTLS)
 
 	stateDir := strings.TrimSpace(cfg.StateDir)
 	if stateDir == "" {
@@ -200,8 +195,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 		httpClient:    &http.Client{Timeout: 60 * time.Second, Transport: transport},
 		accessToken:   accessTok,
 		refreshToken:  refreshTok,
-		pathIDCache:   make(map[string]string),
-		idNameCache:   make(map[string]string),
+		cache:         vfsplugin.NewEntryCache(vfsplugin.DefaultEntryCacheTTL, vfsplugin.DefaultEntryCacheMaxEntries),
 	}
 	d.loadCachedState()
 	return d, nil
@@ -238,14 +232,11 @@ func (d *Driver) loadCachedState() {
 	}
 }
 
-func (d *Driver) persistStateLocked() {
+func (d *Driver) persistState(st alipanTokenState) {
 	if d.statePath == "" {
 		return
 	}
-	raw, err := json.MarshalIndent(alipanTokenState{
-		RefreshToken: d.refreshToken,
-		AccessToken:  d.accessToken,
-	}, "", "  ")
+	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return
 	}
@@ -280,23 +271,33 @@ func getJWTSub(token string) (string, error) {
 }
 
 func (d *Driver) getAccessToken() string {
-	d.authMu.Lock()
-	defer d.authMu.Unlock()
-	return d.accessToken
+	d.authMu.RLock()
+	tok := d.accessToken
+	d.authMu.RUnlock()
+	return tok
 }
 
-func (d *Driver) refreshTokenNow(ctx context.Context) error {
-	d.authMu.Lock()
-	defer d.authMu.Unlock()
+func (d *Driver) refreshTokenNow(ctx context.Context, failedAccessToken string) error {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
 
-	if strings.TrimSpace(d.refreshToken) == "" {
+	d.authMu.RLock()
+	curAccess := d.accessToken
+	curRefresh := d.refreshToken
+	d.authMu.RUnlock()
+
+	// Double-check: another concurrent caller already rotated the token while we waited.
+	if curAccess != "" && curAccess != failedAccessToken {
+		return nil
+	}
+	if strings.TrimSpace(curRefresh) == "" {
 		return vfsplugin.NewError(vfsplugin.ErrCodeAuth, "阿里云盘未配置 refresh_token，无法刷新访问令牌")
 	}
 
 	var newRefresh, newAccess string
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		newRefresh, newAccess, err = d.doRefreshTokenLocked(ctx)
+		newRefresh, newAccess, err = d.doRefreshToken(ctx, curRefresh)
 		if err == nil {
 			break
 		}
@@ -307,22 +308,30 @@ func (d *Driver) refreshTokenNow(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+
+	d.authMu.Lock()
 	if newRefresh != "" {
 		d.refreshToken = newRefresh
 	}
 	d.accessToken = newAccess
-	d.persistStateLocked()
+	st := alipanTokenState{
+		RefreshToken: d.refreshToken,
+		AccessToken:  d.accessToken,
+	}
+	d.authMu.Unlock()
+
+	d.persistState(st)
 	return nil
 }
 
-func (d *Driver) doRefreshTokenLocked(ctx context.Context) (string, string, error) {
+func (d *Driver) doRefreshToken(ctx context.Context, curRefresh string) (string, string, error) {
 	if d.useOnlineAPI && d.apiURLAddress != "" && (d.clientID == "" || d.clientSecret == "") {
 		u, err := url.Parse(d.apiURLAddress)
 		if err != nil {
 			return "", "", vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "在线刷新 API 地址无效: %v", err)
 		}
 		q := u.Query()
-		q.Set("refresh_ui", d.refreshToken)
+		q.Set("refresh_ui", curRefresh)
 		q.Set("server_use", "true")
 		driverTxt := "alicloud_qr"
 		if strings.EqualFold(d.alipanType, "alipanTV") {
@@ -339,7 +348,7 @@ func (d *Driver) doRefreshTokenLocked(ctx context.Context) (string, string, erro
 		if err != nil {
 			return "", "", vfsplugin.NewError(vfsplugin.ErrCodeAuth, "调用在线刷新 API 失败: %v", err)
 		}
-		defer resp.Body.Close()
+		defer vfsplugin.DrainAndClose(resp.Body)
 		var out struct {
 			RefreshToken string `json:"refresh_token"`
 			AccessToken  string `json:"access_token"`
@@ -365,7 +374,7 @@ func (d *Driver) doRefreshTokenLocked(ctx context.Context) (string, string, erro
 		"client_id":     d.clientID,
 		"client_secret": d.clientSecret,
 		"grant_type":    "refresh_token",
-		"refresh_token": d.refreshToken,
+		"refresh_token": curRefresh,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.baseURL+"/oauth/access_token", bytes.NewReader(payload))
 	if err != nil {
@@ -376,13 +385,15 @@ func (d *Driver) doRefreshTokenLocked(ctx context.Context) (string, string, erro
 	if err != nil {
 		return "", "", vfsplugin.NewError(vfsplugin.ErrCodeAuth, "刷新阿里云盘令牌失败: %v", err)
 	}
-	defer resp.Body.Close()
+	defer vfsplugin.DrainAndClose(resp.Body)
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return "", "", err
 	}
 	var e alipanErrResp
-	_ = json.Unmarshal(raw, &e)
+	if resp.StatusCode >= 400 || bytes.Contains(raw, []byte(`"code"`)) {
+		_ = json.Unmarshal(raw, &e)
+	}
 	if e.Code != "" {
 		return "", "", vfsplugin.NewError(vfsplugin.ErrCodeAuth, "刷新阿里云盘令牌失败: %s (%s)", e.Message, e.Code)
 	}
@@ -397,7 +408,7 @@ func (d *Driver) doRefreshTokenLocked(ctx context.Context) (string, string, erro
 		return "", "", vfsplugin.NewError(vfsplugin.ErrCodeAuth, "阿里云盘刷新返回空 access_token")
 	}
 	// Verify JWT subject matches (ported from OpenList aliyundrive_open).
-	if curSub, err1 := getJWTSub(d.refreshToken); err1 == nil && curSub != "" {
+	if curSub, err1 := getJWTSub(curRefresh); err1 == nil && curSub != "" {
 		if newSub, err2 := getJWTSub(out.RefreshToken); err2 == nil && newSub != "" && curSub != newSub {
 			return "", "", vfsplugin.NewError(vfsplugin.ErrCodeAuth, "refresh_token 账号 sub 不一致")
 		}
@@ -410,10 +421,12 @@ func (d *Driver) request(ctx context.Context, uri string, body any, out any) (*a
 }
 
 func (d *Driver) requestWithRetry(ctx context.Context, uri string, body any, out any, retried bool) (*alipanErrResp, error) {
-	if d.getAccessToken() == "" {
-		if err := d.refreshTokenNow(ctx); err != nil {
+	tok := d.getAccessToken()
+	if tok == "" {
+		if err := d.refreshTokenNow(ctx, ""); err != nil {
 			return nil, err
 		}
+		tok = d.getAccessToken()
 	}
 	var reqBody io.Reader
 	if body != nil {
@@ -427,24 +440,26 @@ func (d *Driver) requestWithRetry(ctx context.Context, uri string, body any, out
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+d.getAccessToken())
+	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
 		return nil, wrapAlipanErr("请求阿里云盘 API 失败", err)
 	}
-	defer resp.Body.Close()
+	defer vfsplugin.DrainAndClose(resp.Body)
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, wrapAlipanErr("读取阿里云盘响应失败", err)
 	}
 
 	var apiErr alipanErrResp
-	_ = json.Unmarshal(raw, &apiErr)
+	if resp.StatusCode >= 400 || bytes.Contains(raw, []byte(`"code"`)) {
+		_ = json.Unmarshal(raw, &apiErr)
+	}
 	if apiErr.Code != "" || resp.StatusCode >= 400 {
 		if !retried && (apiErr.Code == "AccessTokenInvalid" || apiErr.Code == "AccessTokenExpired" || apiErr.Code == "I400JD" || resp.StatusCode == http.StatusUnauthorized) {
-			if rErr := d.refreshTokenNow(ctx); rErr != nil {
+			if rErr := d.refreshTokenNow(ctx, tok); rErr != nil {
 				return &apiErr, rErr
 			}
 			return d.requestWithRetry(ctx, uri, body, out, true)
@@ -469,37 +484,47 @@ func (d *Driver) ensureDriveID(ctx context.Context) (string, error) {
 	}
 	d.mu.RUnlock()
 
-	var info struct {
-		UserID          string `json:"user_id"`
-		NickName        string `json:"nick_name"`
-		Name            string `json:"name"`
-		DefaultDriveID  string `json:"default_drive_id"`
-		ResourceDriveID string `json:"resource_drive_id"`
-		BackupDriveID   string `json:"backup_drive_id"`
-	}
-	if _, err := d.request(ctx, "/adrive/v1.0/user/getDriveInfo", map[string]any{}, &info); err != nil {
-		return "", err
-	}
+	return d.driveFlight.Do(ctx, "drive_id", func(fctx context.Context) (string, error) {
+		d.mu.RLock()
+		if d.driveID != "" {
+			id := d.driveID
+			d.mu.RUnlock()
+			return id, nil
+		}
+		d.mu.RUnlock()
 
-	var picked string
-	switch d.driveType {
-	case "resource":
-		picked = firstNonEmpty(info.ResourceDriveID, info.DefaultDriveID, info.BackupDriveID)
-	case "backup":
-		picked = firstNonEmpty(info.BackupDriveID, info.DefaultDriveID, info.ResourceDriveID)
-	default:
-		picked = firstNonEmpty(info.DefaultDriveID, info.ResourceDriveID, info.BackupDriveID)
-	}
-	if picked == "" {
-		return "", vfsplugin.NewError(vfsplugin.ErrCodeInternal, "未能获取阿里云盘 drive_id")
-	}
+		var info struct {
+			UserID          string `json:"user_id"`
+			NickName        string `json:"nick_name"`
+			Name            string `json:"name"`
+			DefaultDriveID  string `json:"default_drive_id"`
+			ResourceDriveID string `json:"resource_drive_id"`
+			BackupDriveID   string `json:"backup_drive_id"`
+		}
+		if _, err := d.request(fctx, "/adrive/v1.0/user/getDriveInfo", map[string]any{}, &info); err != nil {
+			return "", err
+		}
 
-	d.mu.Lock()
-	d.driveID = picked
-	d.userID = info.UserID
-	d.nickName = firstNonEmpty(info.NickName, info.Name)
-	d.mu.Unlock()
-	return picked, nil
+		var picked string
+		switch d.driveType {
+		case "resource":
+			picked = firstNonEmpty(info.ResourceDriveID, info.DefaultDriveID, info.BackupDriveID)
+		case "backup":
+			picked = firstNonEmpty(info.BackupDriveID, info.DefaultDriveID, info.ResourceDriveID)
+		default:
+			picked = firstNonEmpty(info.DefaultDriveID, info.ResourceDriveID, info.BackupDriveID)
+		}
+		if picked == "" {
+			return "", vfsplugin.NewError(vfsplugin.ErrCodeInternal, "未能获取阿里云盘 drive_id")
+		}
+
+		d.mu.Lock()
+		d.driveID = picked
+		d.userID = info.UserID
+		d.nickName = firstNonEmpty(info.NickName, info.Name)
+		d.mu.Unlock()
+		return picked, nil
+	})
 }
 
 func (d *Driver) Kind() vfsplugin.Kind { return vfsplugin.Kind("alipan") }
@@ -535,41 +560,43 @@ func (d *Driver) resolveEffectiveRoot(ctx context.Context) (string, error) {
 	}
 	d.mu.RUnlock()
 
-	if _, err := d.ensureDriveID(ctx); err != nil {
-		return "", err
-	}
+	return d.rootFlight.Do(ctx, "root", func(fctx context.Context) (string, error) {
+		d.mu.RLock()
+		if d.resolvedRoot {
+			id := d.effectiveRoot
+			d.mu.RUnlock()
+			return id, nil
+		}
+		d.mu.RUnlock()
 
-	if d.rootFolderID != "" {
+		if _, err := d.ensureDriveID(fctx); err != nil {
+			return "", err
+		}
+
+		var id string
+		switch {
+		case d.rootFolderID != "":
+			id = d.rootFolderID
+		case d.rootPath == "" || d.rootPath == "/":
+			id = "root"
+		default:
+			entry, err := d.walkPathFrom(fctx, "root", "/", d.rootPath)
+			if err != nil {
+				return "", err
+			}
+			if !entry.IsDir {
+				return "", vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "配置的根路径不是目录: %s", d.rootPath)
+			}
+			id = entry.ID
+		}
+
 		d.mu.Lock()
-		d.effectiveRoot = d.rootFolderID
+		d.effectiveRoot = id
 		d.resolvedRoot = true
-		d.pathIDCache["/"] = d.rootFolderID
 		d.mu.Unlock()
-		return d.rootFolderID, nil
-	}
-
-	if d.rootPath == "" || d.rootPath == "/" {
-		d.mu.Lock()
-		d.effectiveRoot = "root"
-		d.resolvedRoot = true
-		d.pathIDCache["/"] = "root"
-		d.mu.Unlock()
-		return "root", nil
-	}
-
-	entry, err := d.walkPathFrom(ctx, "root", "/", d.rootPath)
-	if err != nil {
-		return "", err
-	}
-	if !entry.IsDir {
-		return "", vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "配置的根路径不是目录: %s", d.rootPath)
-	}
-	d.mu.Lock()
-	d.effectiveRoot = entry.ID
-	d.resolvedRoot = true
-	d.pathIDCache["/"] = entry.ID
-	d.mu.Unlock()
-	return entry.ID, nil
+		d.cache.SetRootID(id)
+		return id, nil
+	})
 }
 
 func (d *Driver) resolveRef(ctx context.Context, ref string) (string, string, error) {
@@ -585,10 +612,7 @@ func (d *Driver) resolveRef(ctx context.Context, ref string) (string, string, er
 		return trimmed, "", nil
 	}
 	clean := vfsplugin.CleanPath(trimmed)
-	d.mu.RLock()
-	cached, ok := d.pathIDCache[clean]
-	d.mu.RUnlock()
-	if ok {
+	if cached, ok := d.cache.GetID(clean); ok {
 		return cached, clean, nil
 	}
 	entry, err := d.StatByPath(ctx, clean)
@@ -603,31 +627,33 @@ func (d *Driver) listFilesByParent(ctx context.Context, parentID string) ([]alip
 	if err != nil {
 		return nil, err
 	}
-	marker := "first"
-	var out []alipanFile
-	for marker != "" {
-		if marker == "first" {
-			marker = ""
+	return d.listFlight.Do(ctx, driveID+":"+parentID, func(fctx context.Context) ([]alipanFile, error) {
+		marker := "first"
+		var out []alipanFile
+		for marker != "" {
+			if marker == "first" {
+				marker = ""
+			}
+			var resp struct {
+				Items      []alipanFile `json:"items"`
+				NextMarker string       `json:"next_marker"`
+			}
+			_, err := d.request(fctx, "/adrive/v1.0/openFile/list", map[string]any{
+				"drive_id":        driveID,
+				"limit":           200,
+				"marker":          marker,
+				"order_by":        "name",
+				"order_direction": "ASC",
+				"parent_file_id":  parentID,
+			}, &resp)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, resp.Items...)
+			marker = resp.NextMarker
 		}
-		var resp struct {
-			Items      []alipanFile `json:"items"`
-			NextMarker string       `json:"next_marker"`
-		}
-		_, err := d.request(ctx, "/adrive/v1.0/openFile/list", map[string]any{
-			"drive_id":        driveID,
-			"limit":           200,
-			"marker":          marker,
-			"order_by":        "name",
-			"order_direction": "ASC",
-			"parent_file_id":  parentID,
-		}, &resp)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, resp.Items...)
-		marker = resp.NextMarker
-	}
-	return out, nil
+		return out, nil
+	})
 }
 
 func (d *Driver) List(ctx context.Context, dirRef string) ([]vfsplugin.Entry, error) {
@@ -641,24 +667,21 @@ func (d *Driver) List(ctx context.Context, dirRef string) ([]vfsplugin.Entry, er
 	}
 
 	entries := make([]vfsplugin.Entry, 0, len(items))
-	d.mu.Lock()
 	for _, f := range items {
-		e := alipanFileToEntry(f, basePath)
-		entries = append(entries, e)
-		if basePath != "" && e.Path != "" {
-			d.pathIDCache[e.Path] = f.FileID
-		}
-		if e.Name != "" {
-			d.idNameCache[f.FileID] = e.Name
-		}
+		entries = append(entries, alipanFileToEntry(f, basePath))
 	}
-	d.mu.Unlock()
+	d.cache.PutBatch(entries)
 	sortEntries(entries)
 	return entries, nil
 }
 
 func (d *Driver) StatByPath(ctx context.Context, cleanPath string) (*vfsplugin.Entry, error) {
 	clean := vfsplugin.CleanPath(cleanPath)
+	if clean != "/" {
+		if cached, ok := d.cache.Get(clean); ok {
+			return &cached, nil
+		}
+	}
 	rootID, err := d.resolveEffectiveRoot(ctx)
 	if err != nil {
 		return nil, err
@@ -687,43 +710,38 @@ func (d *Driver) walkPathFrom(ctx context.Context, startID, startPath, targetCle
 		}
 		nextPath := vfsplugin.CleanPath(path.Join(curPath, seg))
 		if idx < len(parts)-1 {
-			d.mu.RLock()
-			cachedID, ok := d.pathIDCache[nextPath]
-			d.mu.RUnlock()
-			if ok {
+			if cachedID, ok := d.cache.GetID(nextPath); ok {
 				curID = cachedID
 				curPath = nextPath
 				continue
 			}
+		} else if cached, ok := d.cache.Get(nextPath); ok {
+			return &cached, nil
 		}
 
 		items, err := d.listFilesByParent(ctx, curID)
 		if err != nil {
 			return nil, err
 		}
-		var matched *alipanFile
-		d.mu.Lock()
+		batch := make([]vfsplugin.Entry, 0, len(items))
+		var matched *vfsplugin.Entry
 		for i := range items {
-			it := &items[i]
-			name := firstNonEmpty(it.Name, it.FileName)
-			d.pathIDCache[vfsplugin.CleanPath(path.Join(curPath, name))] = it.FileID
-			if name != "" {
-				d.idNameCache[it.FileID] = name
-			}
-			if name == seg {
-				matched = it
+			e := alipanFileToEntry(items[i], curPath)
+			batch = append(batch, e)
+			if e.Name == seg {
+				copied := e
+				matched = &copied
 			}
 		}
-		d.mu.Unlock()
+		d.cache.PutBatch(batch)
 
 		if matched == nil {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "文件或目录不存在: %s", targetClean)
 		}
-		e := alipanFileToEntry(*matched, curPath)
-		current = &e
-		curID = matched.FileID
+		current = matched
+		curID = matched.ID
 		curPath = nextPath
-		if idx < len(parts)-1 && !e.IsDir {
+		if idx < len(parts)-1 && !matched.IsDir {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "路径中间节点不是目录: %s", nextPath)
 		}
 	}
@@ -734,13 +752,16 @@ func (d *Driver) walkPathFrom(ctx context.Context, startID, startPath, targetCle
 }
 
 func (d *Driver) StatByID(ctx context.Context, id string) (*vfsplugin.Entry, error) {
-	driveID, err := d.ensureDriveID(ctx)
-	if err != nil {
-		return nil, err
-	}
 	cleanID := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(id), "id:"))
 	if cleanID == "" || cleanID == "root" {
 		return d.StatByPath(ctx, "/")
+	}
+	if cached, ok := d.cache.GetByID(cleanID); ok {
+		return &cached, nil
+	}
+	driveID, err := d.ensureDriveID(ctx)
+	if err != nil {
+		return nil, err
 	}
 	var f alipanFile
 	if _, err := d.request(ctx, "/adrive/v1.0/openFile/get", map[string]any{
@@ -750,6 +771,7 @@ func (d *Driver) StatByID(ctx context.Context, id string) (*vfsplugin.Entry, err
 		return nil, err
 	}
 	e := alipanFileToEntry(f, "")
+	d.cache.Put(e)
 	return &e, nil
 }
 
@@ -783,12 +805,42 @@ func (d *Driver) MakeDir(ctx context.Context, parentRef, dirName string) (*vfspl
 		f.Name = cleanName
 	}
 	e := alipanFileToEntry(f, parentPath)
-	if e.Path != "" {
-		d.mu.Lock()
-		d.pathIDCache[e.Path] = e.ID
-		d.mu.Unlock()
-	}
+	d.cache.Put(e)
 	return &e, nil
+}
+
+func (d *Driver) runConcurrentRefs(ctx context.Context, refs []string, fn func(context.Context, string) error) error {
+	if len(refs) == 1 {
+		return fn(ctx, refs[0])
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, min(3, len(refs)))
+	var wg sync.WaitGroup
+	var errOnce sync.Once
+	var firstErr error
+	for _, r := range refs {
+		if workerCtx.Err() != nil {
+			break
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(ref string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if workerCtx.Err() != nil {
+				return
+			}
+			if err := fn(workerCtx, ref); err != nil {
+				errOnce.Do(func() {
+					firstErr = err
+					cancel()
+				})
+			}
+		}(r)
+	}
+	wg.Wait()
+	return firstErr
 }
 
 func (d *Driver) Move(ctx context.Context, dstDirRef string, refs ...string) error {
@@ -803,22 +855,21 @@ func (d *Driver) Move(ctx context.Context, dstDirRef string, refs ...string) err
 	if err != nil {
 		return err
 	}
-	for _, ref := range refs {
-		srcID, _, err := d.resolveRef(ctx, ref)
-		if err != nil {
-			return err
+	err = d.runConcurrentRefs(ctx, refs, func(fctx context.Context, ref string) error {
+		srcID, _, rErr := d.resolveRef(fctx, ref)
+		if rErr != nil {
+			return rErr
 		}
-		if _, err := d.request(ctx, "/adrive/v1.0/openFile/move", map[string]any{
+		_, rErr = d.request(fctx, "/adrive/v1.0/openFile/move", map[string]any{
 			"drive_id":          driveID,
 			"file_id":           srcID,
 			"to_parent_file_id": dstID,
 			"check_name_mode":   "ignore",
-		}, nil); err != nil {
-			return err
-		}
-	}
+		}, nil)
+		return rErr
+	})
 	d.clearPathCache()
-	return nil
+	return err
 }
 
 func (d *Driver) Copy(ctx context.Context, dstDirRef string, refs ...string) error {
@@ -833,21 +884,19 @@ func (d *Driver) Copy(ctx context.Context, dstDirRef string, refs ...string) err
 	if err != nil {
 		return err
 	}
-	for _, ref := range refs {
-		srcID, _, err := d.resolveRef(ctx, ref)
-		if err != nil {
-			return err
+	return d.runConcurrentRefs(ctx, refs, func(fctx context.Context, ref string) error {
+		srcID, _, rErr := d.resolveRef(fctx, ref)
+		if rErr != nil {
+			return rErr
 		}
-		if _, err := d.request(ctx, "/adrive/v1.0/openFile/copy", map[string]any{
+		_, rErr = d.request(fctx, "/adrive/v1.0/openFile/copy", map[string]any{
 			"drive_id":          driveID,
 			"file_id":           srcID,
 			"to_parent_file_id": dstID,
 			"auto_rename":       false,
-		}, nil); err != nil {
-			return err
-		}
-	}
-	return nil
+		}, nil)
+		return rErr
+	})
 }
 
 func (d *Driver) Rename(ctx context.Context, ref, newName string) error {
@@ -886,20 +935,19 @@ func (d *Driver) Delete(ctx context.Context, refs ...string) error {
 	if d.removeWay == "delete" {
 		uri = "/adrive/v1.0/openFile/delete"
 	}
-	for _, ref := range refs {
-		fileID, _, err := d.resolveRef(ctx, ref)
-		if err != nil {
-			return err
+	err = d.runConcurrentRefs(ctx, refs, func(fctx context.Context, ref string) error {
+		fileID, _, rErr := d.resolveRef(fctx, ref)
+		if rErr != nil {
+			return rErr
 		}
-		if _, err := d.request(ctx, uri, map[string]any{
+		_, rErr = d.request(fctx, uri, map[string]any{
 			"drive_id": driveID,
 			"file_id":  fileID,
-		}, nil); err != nil {
-			return err
-		}
-	}
+		}, nil)
+		return rErr
+	})
 	d.clearPathCache()
-	return nil
+	return err
 }
 
 func (d *Driver) Search(ctx context.Context, keyword, _ string) ([]vfsplugin.Entry, error) {
@@ -964,13 +1012,16 @@ func (d *Driver) ExportTreeEntries(ctx context.Context, dirRef, rootPath string,
 		if err != nil {
 			return nil, err
 		}
+		dirEntries := make([]vfsplugin.Entry, 0, len(items))
 		for _, f := range items {
 			e := alipanFileToEntry(f, cur.path)
+			dirEntries = append(dirEntries, e)
 			out = append(out, e)
 			if e.IsDir {
 				queue = append(queue, qItem{id: f.FileID, path: e.Path})
 			}
 		}
+		d.cache.PutBatch(dirEntries)
 	}
 	return out, nil
 }
@@ -1043,23 +1094,41 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 		return err
 	}
 
-	tmp, err := os.CreateTemp("", "hexgate-alipan-upload-*")
-	if err != nil {
-		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "创建上传临时文件失败: %v", err)
-	}
-	tmpPath := tmp.Name()
-	defer func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-	}()
+	var (
+		srcReaderAt io.ReaderAt
+		fullSHA1Hex string
+	)
+	if ra, ok := reader.(io.ReaderAt); ok && fileSize >= 0 {
+		srcReaderAt = ra
+	} else {
+		tmp, err := os.CreateTemp("", "hexgate-alipan-upload-*")
+		if err != nil {
+			return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "创建上传临时文件失败: %v", err)
+		}
+		tmpPath := tmp.Name()
+		defer func() {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}()
 
-	fullSHA1 := sha1.New()
-	written, err := io.Copy(io.MultiWriter(tmp, fullSHA1), reader)
-	if err != nil {
-		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "缓冲上传流失败: %v", err)
-	}
-	if fileSize <= 0 {
-		fileSize = written
+		var dst io.Writer = tmp
+		var hasher interface{ Sum([]byte) []byte }
+		if d.rapidUpload && (fileSize <= 0 || fileSize > 100*1024) {
+			h := sha1.New()
+			dst = io.MultiWriter(tmp, h)
+			hasher = h
+		}
+		written, err := io.Copy(dst, reader)
+		if err != nil {
+			return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "缓冲上传流失败: %v", err)
+		}
+		if fileSize <= 0 {
+			fileSize = written
+		}
+		if hasher != nil {
+			fullSHA1Hex = strings.ToUpper(hex.EncodeToString(hasher.Sum(nil)))
+		}
+		srcReaderAt = tmp
 	}
 
 	partSize := calAlipanPartSize(fileSize)
@@ -1081,7 +1150,7 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 	tryRapid := d.rapidUpload && fileSize > 100*1024
 	if tryRapid {
 		head := make([]byte, min(int64(1024), fileSize))
-		if _, rErr := tmp.ReadAt(head, 0); rErr == nil || errors.Is(rErr, io.EOF) {
+		if _, rErr := srcReaderAt.ReadAt(head, 0); rErr == nil || errors.Is(rErr, io.EOF) {
 			pre := sha1.Sum(head)
 			createBody["size"] = fileSize
 			createBody["pre_hash"] = strings.ToUpper(hex.EncodeToString(pre[:]))
@@ -1093,13 +1162,20 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 	if err != nil {
 		if tryRapid && apiErr != nil && apiErr.Code == "PreHashMatched" {
 			delete(createBody, "pre_hash")
-			proof, pErr := calAlipanProofCode(d.getAccessToken(), tmp, fileSize)
+			if fullSHA1Hex == "" {
+				h := sha1.New()
+				if _, hErr := io.Copy(h, io.NewSectionReader(srcReaderAt, 0, fileSize)); hErr != nil {
+					return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "计算秒传 SHA1 失败: %v", hErr)
+				}
+				fullSHA1Hex = strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
+			}
+			proof, pErr := calAlipanProofCode(d.getAccessToken(), srcReaderAt, fileSize)
 			if pErr != nil {
 				return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "计算秒传校验码失败: %v", pErr)
 			}
 			createBody["proof_version"] = "v1"
 			createBody["content_hash_name"] = "sha1"
-			createBody["content_hash"] = strings.ToUpper(hex.EncodeToString(fullSHA1.Sum(nil)))
+			createBody["content_hash"] = fullSHA1Hex
 			createBody["proof_code"] = proof
 			if _, err = d.request(ctx, "/adrive/v1.0/openFile/create", createBody, &createResp); err != nil {
 				return err
@@ -1116,7 +1192,7 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 			if length < 0 {
 				length = 0
 			}
-			sr := io.NewSectionReader(tmp, offset, length)
+			sr := io.NewSectionReader(srcReaderAt, offset, length)
 			req, err := http.NewRequestWithContext(ctx, http.MethodPut, part.UploadURL, sr)
 			if err != nil {
 				return err
@@ -1126,7 +1202,7 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 			if err != nil {
 				return wrapAlipanErr(fmt.Sprintf("上传分片 %d 失败", i+1), err)
 			}
-			_ = resp.Body.Close()
+			vfsplugin.DrainAndClose(resp.Body)
 			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusConflict {
 				return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "上传分片 %d 返回 HTTP %d", i+1, resp.StatusCode)
 			}
@@ -1174,9 +1250,7 @@ func (d *Driver) ResolveStream(ctx context.Context, ref, _ string) (*vfsplugin.S
 	}
 	fileName := baseNameFromPath(resolvedPath)
 	if fileName == "" {
-		d.mu.RLock()
-		fileName = d.idNameCache[fileID]
-		d.mu.RUnlock()
+		fileName, _ = d.cache.GetName(fileID)
 	}
 	return &vfsplugin.StreamResolution{
 		URL:         u,
@@ -1234,15 +1308,7 @@ func (d *Driver) ExecuteAction(ctx context.Context, actionID string, _ map[strin
 }
 
 func (d *Driver) clearPathCache() {
-	d.mu.Lock()
-	rootID := d.effectiveRoot
-	resolved := d.resolvedRoot
-	d.pathIDCache = make(map[string]string)
-	d.idNameCache = make(map[string]string)
-	if resolved {
-		d.pathIDCache["/"] = rootID
-	}
-	d.mu.Unlock()
+	d.cache.Clear()
 }
 
 func alipanFileToEntry(f alipanFile, parentPath string) vfsplugin.Entry {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -171,17 +170,26 @@ type Driver struct {
 	httpClient       *http.Client
 	noRedirectClient *http.Client
 
-	authMu       sync.Mutex
+	refreshMu    sync.Mutex
+	authMu       sync.RWMutex
 	accessToken  string
 	refreshToken string
 	session      *userSessionResp
 	familyID     string
 
 	mu            sync.RWMutex
-	pathCache     map[string]vfsplugin.Entry
-	idMetaCache   map[string]vfsplugin.Entry
+	cache         *vfsplugin.EntryCache
 	resolvedRoot  bool
 	effectiveRoot string
+
+	familyFlight vfsplugin.FlightGroup[string]
+	rootFlight   vfsplugin.FlightGroup[string]
+	listFlight   vfsplugin.FlightGroup[cloud189DirListing]
+}
+
+type cloud189DirListing struct {
+	folders []cloud189Folder
+	files   []cloud189File
 }
 
 // NewDriver constructs a Cloud189 PC-protocol plugin instance.
@@ -205,15 +213,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 		uploadURL = defaultCloud189UploadURL
 	}
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if cfg.InsecureTLS {
-		if transport.TLSClientConfig == nil {
-			transport.TLSClientConfig = &tls.Config{}
-		} else {
-			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
-		}
-		transport.TLSClientConfig.InsecureSkipVerify = true
-	}
+	transport := vfsplugin.NewPooledTransport(cfg.InsecureTLS)
 
 	mode := vfsplugin.StreamModeRedirect
 	if strings.EqualFold(strings.TrimSpace(cfg.StreamMode), string(vfsplugin.StreamModeProxy)) {
@@ -259,8 +259,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 		},
 		accessToken:  accessTok,
 		refreshToken: refreshTok,
-		pathCache:    make(map[string]vfsplugin.Entry),
-		idMetaCache:  make(map[string]vfsplugin.Entry),
+		cache:        vfsplugin.NewEntryCache(vfsplugin.DefaultEntryCacheTTL, vfsplugin.DefaultEntryCacheMaxEntries),
 	}
 	d.loadCachedState()
 	return d, nil
@@ -291,14 +290,11 @@ func (d *Driver) loadCachedState() {
 	}
 }
 
-func (d *Driver) persistStateLocked() {
+func (d *Driver) persistState(st cloud189TokenState) {
 	if d.statePath == "" {
 		return
 	}
-	raw, err := json.MarshalIndent(cloud189TokenState{
-		AccessToken:  d.accessToken,
-		RefreshToken: d.refreshToken,
-	}, "", "  ")
+	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return
 	}
@@ -312,41 +308,85 @@ func (d *Driver) persistStateLocked() {
 }
 
 func (d *Driver) ensureSession(ctx context.Context) error {
-	d.authMu.Lock()
-	hasSess := d.session != nil && d.session.SessionKey != ""
-	d.authMu.Unlock()
+	d.authMu.RLock()
+	hasSess := d.session != nil && (d.session.SessionKey != "" || d.session.FamilySessionKey != "")
+	d.authMu.RUnlock()
 	if hasSess {
 		return nil
 	}
-	return d.refreshSession(ctx)
+	return d.refreshSession(ctx, "")
 }
 
-func (d *Driver) refreshSession(ctx context.Context) error {
-	d.authMu.Lock()
-	defer d.authMu.Unlock()
-	return d.refreshSessionLocked(ctx, 0)
-}
+func (d *Driver) refreshSession(ctx context.Context, failedSessionKey string) error {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
 
-func (d *Driver) refreshSessionLocked(ctx context.Context, depth int) error {
-	if depth > 2 {
-		return vfsplugin.NewError(vfsplugin.ErrCodeAuth, "天翼云盘会话刷新重试次数过多")
+	d.authMu.RLock()
+	curSess := d.session
+	curAccess := d.accessToken
+	curRefresh := d.refreshToken
+	d.authMu.RUnlock()
+
+	// Double-check: another concurrent caller already established/rotated the session.
+	if curSess != nil && (curSess.SessionKey != "" || curSess.FamilySessionKey != "") {
+		if failedSessionKey == "" || (curSess.SessionKey != failedSessionKey && curSess.FamilySessionKey != failedSessionKey) {
+			return nil
+		}
 	}
-	if d.accessToken == "" {
-		if err := d.refreshAccessTokenLocked(ctx); err != nil {
-			return err
+
+	sess, newAccess, newRefresh, err := d.fetchSession(ctx, curAccess, curRefresh, 0)
+	if err != nil {
+		return err
+	}
+
+	d.authMu.Lock()
+	d.session = sess
+	tokenChanged := false
+	if newAccess != "" && newAccess != d.accessToken {
+		d.accessToken = newAccess
+		tokenChanged = true
+	}
+	if newRefresh != "" && newRefresh != d.refreshToken {
+		d.refreshToken = newRefresh
+		tokenChanged = true
+	}
+	st := cloud189TokenState{
+		AccessToken:  d.accessToken,
+		RefreshToken: d.refreshToken,
+	}
+	d.authMu.Unlock()
+
+	if tokenChanged {
+		d.persistState(st)
+	}
+	return nil
+}
+
+func (d *Driver) fetchSession(ctx context.Context, accessTok, refreshTok string, depth int) (*userSessionResp, string, string, error) {
+	if depth > 2 {
+		return nil, accessTok, refreshTok, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "天翼云盘会话刷新重试次数过多")
+	}
+	if accessTok == "" {
+		na, nr, err := d.fetchRefreshedAccessToken(ctx, refreshTok)
+		if err != nil {
+			return nil, accessTok, refreshTok, err
+		}
+		accessTok = na
+		if nr != "" {
+			refreshTok = nr
 		}
 	}
 	params := clientSuffix()
 	params["returnType"] = "JSON"
 	params["appId"] = cloud189AppID
-	params["accessToken"] = d.accessToken
+	params["accessToken"] = accessTok
 	reqURL, err := addQueryParams(d.apiURL+"/getSessionForPC.action", params)
 	if err != nil {
-		return err
+		return nil, accessTok, refreshTok, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return err
+		return nil, accessTok, refreshTok, err
 	}
 	req.Header.Set("Accept", "application/json;charset=UTF-8")
 	req.Header.Set("Referer", defaultCloud189WebURL)
@@ -354,59 +394,62 @@ func (d *Driver) refreshSessionLocked(ctx context.Context, depth int) error {
 
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		return wrap189Err("刷新天翼云盘会话失败", err)
+		return nil, accessTok, refreshTok, wrap189Err("刷新天翼云盘会话失败", err)
 	}
-	defer resp.Body.Close()
+	defer vfsplugin.DrainAndClose(resp.Body)
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return wrap189Err("读取天翼云盘会话响应失败", err)
+		return nil, accessTok, refreshTok, wrap189Err("读取天翼云盘会话响应失败", err)
 	}
 
 	var apiErr cloud189RespErr
 	_ = json.Unmarshal(raw, &apiErr)
 	if apiErr.HasError() {
 		if fmt.Sprint(apiErr.ResCode) == "UserInvalidOpenToken" || strings.Contains(string(raw), "UserInvalidOpenToken") {
-			if err := d.refreshAccessTokenLocked(ctx); err != nil {
-				return err
+			na, nr, rErr := d.fetchRefreshedAccessToken(ctx, refreshTok)
+			if rErr != nil {
+				return nil, accessTok, refreshTok, rErr
 			}
-			return d.refreshSessionLocked(ctx, depth+1)
+			if nr != "" {
+				refreshTok = nr
+			}
+			return d.fetchSession(ctx, na, refreshTok, depth+1)
 		}
-		return vfsplugin.NewError(vfsplugin.ErrCodeAuth, "刷新天翼云盘会话失败: %s", apiErr.Error())
+		return nil, accessTok, refreshTok, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "刷新天翼云盘会话失败: %s", apiErr.Error())
 	}
 
 	var sess userSessionResp
 	if err := json.Unmarshal(raw, &sess); err != nil {
-		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "解析天翼云盘会话失败: %v", err)
+		return nil, accessTok, refreshTok, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "解析天翼云盘会话失败: %v", err)
 	}
 	if sess.SessionKey == "" && sess.FamilySessionKey == "" {
-		return vfsplugin.NewError(vfsplugin.ErrCodeAuth, "天翼云盘未返回有效 sessionKey")
+		return nil, accessTok, refreshTok, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "天翼云盘未返回有效 sessionKey")
 	}
-	d.session = &sess
-	return nil
+	return &sess, accessTok, refreshTok, nil
 }
 
-func (d *Driver) refreshAccessTokenLocked(ctx context.Context) error {
-	if strings.TrimSpace(d.refreshToken) == "" {
-		return vfsplugin.NewError(vfsplugin.ErrCodeAuth, "天翼云盘未配置 refresh_token，请重新扫码登录")
+func (d *Driver) fetchRefreshedAccessToken(ctx context.Context, refreshTok string) (string, string, error) {
+	if strings.TrimSpace(refreshTok) == "" {
+		return "", "", vfsplugin.NewError(vfsplugin.ErrCodeAuth, "天翼云盘未配置 refresh_token，请重新扫码登录")
 	}
 	form := url.Values{
 		"clientId":     {cloud189AppID},
-		"refreshToken": {d.refreshToken},
+		"refreshToken": {refreshTok},
 		"grantType":    {"refresh_token"},
 		"format":       {"json"},
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.authURL+"/api/oauth2/refreshToken.do", strings.NewReader(form.Encode()))
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json;charset=UTF-8")
 
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		return wrap189Err("刷新天翼云盘令牌失败", err)
+		return "", "", wrap189Err("刷新天翼云盘令牌失败", err)
 	}
-	defer resp.Body.Close()
+	defer vfsplugin.DrainAndClose(resp.Body)
 
 	var out struct {
 		AccessToken  string `json:"accessToken"`
@@ -415,17 +458,12 @@ func (d *Driver) refreshAccessTokenLocked(ctx context.Context) error {
 		Msg          string `json:"msg"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return vfsplugin.NewError(vfsplugin.ErrCodeAuth, "解析天翼令牌刷新响应失败: %v", err)
+		return "", "", vfsplugin.NewError(vfsplugin.ErrCodeAuth, "解析天翼令牌刷新响应失败: %v", err)
 	}
 	if out.Result != 0 || out.AccessToken == "" {
-		return vfsplugin.NewError(vfsplugin.ErrCodeAuth, "天翼令牌已失效，请重新扫码登录: %s (result=%d)", out.Msg, out.Result)
+		return "", "", vfsplugin.NewError(vfsplugin.ErrCodeAuth, "天翼令牌已失效，请重新扫码登录: %s (result=%d)", out.Msg, out.Result)
 	}
-	d.accessToken = out.AccessToken
-	if out.RefreshToken != "" {
-		d.refreshToken = out.RefreshToken
-	}
-	d.persistStateLocked()
-	return nil
+	return out.AccessToken, out.RefreshToken, nil
 }
 
 func (d *Driver) signedRequest(ctx context.Context, method, fullURL string, query map[string]string, form url.Values, encParams encryptedParams, out any, useFamily bool) ([]byte, error) {
@@ -437,9 +475,9 @@ func (d *Driver) signedRequestRetry(ctx context.Context, method, fullURL string,
 		return nil, err
 	}
 
-	d.authMu.Lock()
+	d.authMu.RLock()
 	sess := d.session
-	d.authMu.Unlock()
+	d.authMu.RUnlock()
 	if sess == nil {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "天翼云盘会话未初始化")
 	}
@@ -497,7 +535,7 @@ func (d *Driver) signedRequestRetry(ctx context.Context, method, fullURL string,
 	if err != nil {
 		return nil, wrap189Err("请求天翼云盘接口失败", err)
 	}
-	defer resp.Body.Close()
+	defer vfsplugin.DrainAndClose(resp.Body)
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, wrap189Err("读取天翼云盘响应失败", err)
@@ -505,7 +543,7 @@ func (d *Driver) signedRequestRetry(ctx context.Context, method, fullURL string,
 
 	rawStr := string(raw)
 	if !retried && (strings.Contains(rawStr, "InvalidSessionKey") || strings.Contains(rawStr, "userSessionBO is null") || resp.StatusCode == http.StatusUnauthorized) {
-		if rErr := d.refreshSession(ctx); rErr != nil {
+		if rErr := d.refreshSession(ctx, sessionKey); rErr != nil {
 			return nil, rErr
 		}
 		return d.signedRequestRetry(ctx, method, fullURL, query, form, encParams, out, useFamily, true)
@@ -534,29 +572,39 @@ func (d *Driver) ensureFamilyID(ctx context.Context) (string, error) {
 	if !d.isFamily {
 		return "", nil
 	}
-	d.authMu.Lock()
+	d.authMu.RLock()
 	fid := d.familyID
-	d.authMu.Unlock()
+	d.authMu.RUnlock()
 	if fid != "" {
 		return fid, nil
 	}
-	var resp struct {
-		FamilyInfoResp []struct {
-			FamilyID   int64  `json:"familyId"`
-			RemarkName string `json:"remarkName"`
-		} `json:"familyInfoResp"`
-	}
-	if _, err := d.signedRequest(ctx, http.MethodGet, d.apiURL+"/family/manage/getFamilyList.action", nil, nil, nil, &resp, true); err != nil {
-		return "", err
-	}
-	if len(resp.FamilyInfoResp) == 0 {
-		return "", vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "未找到可用家庭云，请在配置中指定 family_id")
-	}
-	fid = strconv.FormatInt(resp.FamilyInfoResp[0].FamilyID, 10)
-	d.authMu.Lock()
-	d.familyID = fid
-	d.authMu.Unlock()
-	return fid, nil
+	return d.familyFlight.Do(ctx, "family_id", func(fctx context.Context) (string, error) {
+		d.authMu.RLock()
+		if d.familyID != "" {
+			id := d.familyID
+			d.authMu.RUnlock()
+			return id, nil
+		}
+		d.authMu.RUnlock()
+
+		var resp struct {
+			FamilyInfoResp []struct {
+				FamilyID   int64  `json:"familyId"`
+				RemarkName string `json:"remarkName"`
+			} `json:"familyInfoResp"`
+		}
+		if _, err := d.signedRequest(fctx, http.MethodGet, d.apiURL+"/family/manage/getFamilyList.action", nil, nil, nil, &resp, true); err != nil {
+			return "", err
+		}
+		if len(resp.FamilyInfoResp) == 0 {
+			return "", vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "未找到可用家庭云，请在配置中指定 family_id")
+		}
+		id := strconv.FormatInt(resp.FamilyInfoResp[0].FamilyID, 10)
+		d.authMu.Lock()
+		d.familyID = id
+		d.authMu.Unlock()
+		return id, nil
+	})
 }
 
 func (d *Driver) Kind() vfsplugin.Kind { return vfsplugin.Kind("cloud189") }
@@ -611,43 +659,49 @@ func (d *Driver) resolveEffectiveRoot(ctx context.Context) (string, error) {
 	}
 	d.mu.RUnlock()
 
-	if d.isFamily {
-		if _, err := d.ensureFamilyID(ctx); err != nil {
-			return "", err
+	return d.rootFlight.Do(ctx, "root", func(fctx context.Context) (string, error) {
+		d.mu.RLock()
+		if d.resolvedRoot {
+			id := d.effectiveRoot
+			d.mu.RUnlock()
+			return id, nil
 		}
-	}
+		d.mu.RUnlock()
 
-	defaultRoot := "-11"
-	if d.isFamily {
-		defaultRoot = ""
-	}
-	if d.rootFolderID != "" {
+		if d.isFamily {
+			if _, err := d.ensureFamilyID(fctx); err != nil {
+				return "", err
+			}
+		}
+
+		defaultRoot := "-11"
+		if d.isFamily {
+			defaultRoot = ""
+		}
+		var id string
+		switch {
+		case d.rootFolderID != "":
+			id = d.rootFolderID
+		case d.rootPath == "" || d.rootPath == "/":
+			id = defaultRoot
+		default:
+			entry, err := d.walkPathFrom(fctx, defaultRoot, "/", d.rootPath)
+			if err != nil {
+				return "", err
+			}
+			if !entry.IsDir {
+				return "", vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "配置的根路径不是目录: %s", d.rootPath)
+			}
+			id = entry.ID
+		}
+
 		d.mu.Lock()
-		d.effectiveRoot = d.rootFolderID
+		d.effectiveRoot = id
 		d.resolvedRoot = true
 		d.mu.Unlock()
-		return d.rootFolderID, nil
-	}
-	if d.rootPath == "" || d.rootPath == "/" {
-		d.mu.Lock()
-		d.effectiveRoot = defaultRoot
-		d.resolvedRoot = true
-		d.mu.Unlock()
-		return defaultRoot, nil
-	}
-
-	entry, err := d.walkPathFrom(ctx, defaultRoot, "/", d.rootPath)
-	if err != nil {
-		return "", err
-	}
-	if !entry.IsDir {
-		return "", vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "配置的根路径不是目录: %s", d.rootPath)
-	}
-	d.mu.Lock()
-	d.effectiveRoot = entry.ID
-	d.resolvedRoot = true
-	d.mu.Unlock()
-	return entry.ID, nil
+		d.cache.SetRootID(id)
+		return id, nil
+	})
 }
 
 func (d *Driver) resolveRef(ctx context.Context, ref string) (vfsplugin.Entry, string, error) {
@@ -661,19 +715,13 @@ func (d *Driver) resolveRef(ctx context.Context, ref string) (vfsplugin.Entry, s
 	}
 	if strings.HasPrefix(trimmed, "id:") || (!strings.HasPrefix(trimmed, "/") && !strings.Contains(trimmed, "/")) {
 		id := strings.TrimSpace(strings.TrimPrefix(trimmed, "id:"))
-		d.mu.RLock()
-		cached, ok := d.idMetaCache[id]
-		d.mu.RUnlock()
-		if ok {
+		if cached, ok := d.cache.GetByID(id); ok {
 			return cached, cached.Path, nil
 		}
 		return vfsplugin.Entry{ID: id, Ref: id}, "", nil
 	}
 	clean := vfsplugin.CleanPath(trimmed)
-	d.mu.RLock()
-	cached, ok := d.pathCache[clean]
-	d.mu.RUnlock()
-	if ok {
+	if cached, ok := d.cache.Get(clean); ok {
 		return cached, clean, nil
 	}
 	entry, err := d.StatByPath(ctx, clean)
@@ -688,44 +736,50 @@ func (d *Driver) listDirRaw(ctx context.Context, folderID string) ([]cloud189Fol
 	if err != nil {
 		return nil, nil, err
 	}
-	fullURL := d.apiURL + "/listFiles.action"
-	if d.isFamily {
-		fullURL = d.apiURL + "/family/file/listFiles.action"
-	}
-
-	const pageSize = 500
-	var folders []cloud189Folder
-	var files []cloud189File
-	for pageNum := 1; pageNum <= 200; pageNum++ {
-		q := map[string]string{
-			"folderId":   folderID,
-			"fileType":   "0",
-			"mediaAttr":  "0",
-			"iconOption": "5",
-			"pageNum":    strconv.Itoa(pageNum),
-			"pageSize":   strconv.Itoa(pageSize),
-		}
+	res, err := d.listFlight.Do(ctx, fid+":"+folderID, func(fctx context.Context) (cloud189DirListing, error) {
+		fullURL := d.apiURL + "/listFiles.action"
 		if d.isFamily {
-			q["familyId"] = fid
-			q["orderBy"] = "1"
-			q["descending"] = "false"
-		} else {
-			q["recursive"] = "0"
-			q["orderBy"] = "filename"
-			q["descending"] = "false"
+			fullURL = d.apiURL + "/family/file/listFiles.action"
 		}
-		var resp cloud189FilesResp
-		if _, err := d.signedRequest(ctx, http.MethodGet, fullURL, q, nil, nil, &resp, d.isFamily); err != nil {
-			return nil, nil, err
+
+		const pageSize = 500
+		var folders []cloud189Folder
+		var files []cloud189File
+		for pageNum := 1; pageNum <= 200; pageNum++ {
+			q := map[string]string{
+				"folderId":   folderID,
+				"fileType":   "0",
+				"mediaAttr":  "0",
+				"iconOption": "5",
+				"pageNum":    strconv.Itoa(pageNum),
+				"pageSize":   strconv.Itoa(pageSize),
+			}
+			if d.isFamily {
+				q["familyId"] = fid
+				q["orderBy"] = "1"
+				q["descending"] = "false"
+			} else {
+				q["recursive"] = "0"
+				q["orderBy"] = "filename"
+				q["descending"] = "false"
+			}
+			var resp cloud189FilesResp
+			if _, err := d.signedRequest(fctx, http.MethodGet, fullURL, q, nil, nil, &resp, d.isFamily); err != nil {
+				return cloud189DirListing{}, err
+			}
+			folders = append(folders, resp.FileListAO.FolderList...)
+			files = append(files, resp.FileListAO.FileList...)
+			got := len(resp.FileListAO.FolderList) + len(resp.FileListAO.FileList)
+			if got == 0 || got < pageSize {
+				break
+			}
 		}
-		folders = append(folders, resp.FileListAO.FolderList...)
-		files = append(files, resp.FileListAO.FileList...)
-		got := len(resp.FileListAO.FolderList) + len(resp.FileListAO.FileList)
-		if got == 0 || got < pageSize {
-			break
-		}
+		return cloud189DirListing{folders: folders, files: files}, nil
+	})
+	if err != nil {
+		return nil, nil, err
 	}
-	return folders, files, nil
+	return res.folders, res.files, nil
 }
 
 func (d *Driver) List(ctx context.Context, dirRef string) ([]vfsplugin.Entry, error) {
@@ -739,30 +793,24 @@ func (d *Driver) List(ctx context.Context, dirRef string) ([]vfsplugin.Entry, er
 	}
 
 	entries := make([]vfsplugin.Entry, 0, len(folders)+len(files))
-	d.mu.Lock()
 	for _, fld := range folders {
-		e := folder189ToEntry(fld, basePath)
-		entries = append(entries, e)
-		d.idMetaCache[e.ID] = e
-		if e.Path != "" {
-			d.pathCache[e.Path] = e
-		}
+		entries = append(entries, folder189ToEntry(fld, basePath))
 	}
 	for _, f := range files {
-		e := file189ToEntry(f, entryRef.ID, basePath)
-		entries = append(entries, e)
-		d.idMetaCache[e.ID] = e
-		if e.Path != "" {
-			d.pathCache[e.Path] = e
-		}
+		entries = append(entries, file189ToEntry(f, entryRef.ID, basePath))
 	}
-	d.mu.Unlock()
+	d.cache.PutBatch(entries)
 	sortEntries(entries)
 	return entries, nil
 }
 
 func (d *Driver) StatByPath(ctx context.Context, cleanPath string) (*vfsplugin.Entry, error) {
 	clean := vfsplugin.CleanPath(cleanPath)
+	if clean != "/" {
+		if cached, ok := d.cache.Get(clean); ok {
+			return &cached, nil
+		}
+	}
 	rootID, err := d.resolveEffectiveRoot(ctx)
 	if err != nil {
 		return nil, err
@@ -791,14 +839,13 @@ func (d *Driver) walkPathFrom(ctx context.Context, startID, startPath, targetCle
 		}
 		nextPath := vfsplugin.CleanPath(path.Join(curPath, seg))
 		if idx < len(parts)-1 {
-			d.mu.RLock()
-			cached, ok := d.pathCache[nextPath]
-			d.mu.RUnlock()
-			if ok && cached.IsDir {
+			if cached, ok := d.cache.Get(nextPath); ok && cached.IsDir {
 				curID = cached.ID
 				curPath = nextPath
 				continue
 			}
+		} else if cached, ok := d.cache.Get(nextPath); ok {
+			return &cached, nil
 		}
 
 		folders, files, err := d.listDirRaw(ctx, curID)
@@ -806,12 +853,11 @@ func (d *Driver) walkPathFrom(ctx context.Context, startID, startPath, targetCle
 			return nil, err
 		}
 
+		batch := make([]vfsplugin.Entry, 0, len(folders)+len(files))
 		var matched *vfsplugin.Entry
-		d.mu.Lock()
 		for _, fld := range folders {
 			e := folder189ToEntry(fld, curPath)
-			d.idMetaCache[e.ID] = e
-			d.pathCache[e.Path] = e
+			batch = append(batch, e)
 			if e.Name == seg {
 				cp := e
 				matched = &cp
@@ -819,14 +865,13 @@ func (d *Driver) walkPathFrom(ctx context.Context, startID, startPath, targetCle
 		}
 		for _, f := range files {
 			e := file189ToEntry(f, curID, curPath)
-			d.idMetaCache[e.ID] = e
-			d.pathCache[e.Path] = e
+			batch = append(batch, e)
 			if e.Name == seg {
 				cp := e
 				matched = &cp
 			}
 		}
-		d.mu.Unlock()
+		d.cache.PutBatch(batch)
 
 		if matched == nil {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "文件或目录不存在: %s", targetClean)
@@ -849,12 +894,8 @@ func (d *Driver) StatByID(ctx context.Context, id string) (*vfsplugin.Entry, err
 	if cleanID == "" {
 		return d.StatByPath(ctx, "/")
 	}
-	d.mu.RLock()
-	cached, ok := d.idMetaCache[cleanID]
-	d.mu.RUnlock()
-	if ok {
-		cp := cached
-		return &cp, nil
+	if cached, ok := d.cache.GetByID(cleanID); ok {
+		return &cached, nil
 	}
 	var resp struct {
 		ID         cloud189String `json:"id"`
@@ -881,9 +922,7 @@ func (d *Driver) StatByID(ctx context.Context, id string) (*vfsplugin.Entry, err
 		Hash:       resp.MD5,
 		Ref:        firstNonEmpty(string(resp.ID), cleanID),
 	}
-	d.mu.Lock()
-	d.idMetaCache[e.ID] = e
-	d.mu.Unlock()
+	d.cache.Put(e)
 	return &e, nil
 }
 
@@ -921,12 +960,7 @@ func (d *Driver) MakeDir(ctx context.Context, parentRef, dirName string) (*vfspl
 	if e.Name == "" {
 		e.Name = cleanName
 	}
-	d.mu.Lock()
-	d.idMetaCache[e.ID] = e
-	if e.Path != "" {
-		d.pathCache[e.Path] = e
-	}
-	d.mu.Unlock()
+	d.cache.Put(e)
 	return &e, nil
 }
 
@@ -1151,14 +1185,19 @@ func (d *Driver) ExportTreeEntries(ctx context.Context, dirRef, rootPath string,
 		if err != nil {
 			return nil, err
 		}
+		dirEntries := make([]vfsplugin.Entry, 0, len(folders)+len(files))
 		for _, fld := range folders {
 			e := folder189ToEntry(fld, cur.path)
+			dirEntries = append(dirEntries, e)
 			out = append(out, e)
 			queue = append(queue, qItem{id: e.ID, path: e.Path})
 		}
 		for _, f := range files {
-			out = append(out, file189ToEntry(f, cur.id, cur.path))
+			e := file189ToEntry(f, cur.id, cur.path)
+			dirEntries = append(dirEntries, e)
+			out = append(out, e)
 		}
+		d.cache.PutBatch(dirEntries)
 	}
 	return out, nil
 }
@@ -1177,22 +1216,28 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 		return err
 	}
 
-	tmp, err := os.CreateTemp("", "hexgate-cloud189-upload-*")
-	if err != nil {
-		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "创建上传临时文件失败: %v", err)
-	}
-	tmpPath := tmp.Name()
-	defer func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-	}()
+	var srcReaderAt io.ReaderAt
+	if ra, ok := reader.(io.ReaderAt); ok && fileSize >= 0 {
+		srcReaderAt = ra
+	} else {
+		tmp, err := os.CreateTemp("", "hexgate-cloud189-upload-*")
+		if err != nil {
+			return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "创建上传临时文件失败: %v", err)
+		}
+		tmpPath := tmp.Name()
+		defer func() {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}()
 
-	written, err := io.Copy(tmp, reader)
-	if err != nil {
-		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "缓冲上传流失败: %v", err)
-	}
-	if fileSize <= 0 {
-		fileSize = written
+		written, err := io.Copy(tmp, reader)
+		if err != nil {
+			return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "缓冲上传流失败: %v", err)
+		}
+		if fileSize <= 0 {
+			fileSize = written
+		}
+		srcReaderAt = tmp
 	}
 
 	sliceSize := cloud189PartSize(fileSize)
@@ -1211,7 +1256,7 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 			length = 0
 		}
 		partHash := md5.New()
-		sr := io.NewSectionReader(tmp, offset, length)
+		sr := io.NewSectionReader(srcReaderAt, offset, length)
 		if _, err := io.Copy(io.MultiWriter(fullMD5, partHash), sr); err != nil {
 			return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "计算分片 MD5 失败: %v", err)
 		}
@@ -1279,7 +1324,7 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 			}
 			offset := int64(i) * sliceSize
 			length := min(sliceSize, fileSize-offset)
-			sr := io.NewSectionReader(tmp, offset, length)
+			sr := io.NewSectionReader(srcReaderAt, offset, length)
 			putReq, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, sr)
 			if err != nil {
 				return err
@@ -1292,7 +1337,7 @@ func (d *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 			if err != nil {
 				return wrap189Err(fmt.Sprintf("上传分片 %d 失败", i+1), err)
 			}
-			_ = putResp.Body.Close()
+			vfsplugin.DrainAndClose(putResp.Body)
 			if putResp.StatusCode < 200 || putResp.StatusCode >= 300 {
 				return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "上传分片 %d 返回 HTTP %d", i+1, putResp.StatusCode)
 			}
@@ -1353,7 +1398,7 @@ func (d *Driver) ResolveStream(ctx context.Context, ref, _ string) (*vfsplugin.S
 	if err == nil {
 		hopResp, hopErr := d.noRedirectClient.Do(hopReq)
 		if hopErr == nil {
-			_ = hopResp.Body.Close()
+			vfsplugin.DrainAndClose(hopResp.Body)
 			if hopResp.StatusCode == http.StatusFound || hopResp.StatusCode == http.StatusMovedPermanently || hopResp.StatusCode == http.StatusTemporaryRedirect {
 				if loc := strings.TrimSpace(hopResp.Header.Get("Location")); loc != "" {
 					finalURL = loc
@@ -1425,13 +1470,13 @@ func (d *Driver) ExecuteAction(ctx context.Context, actionID string, _ map[strin
 		}
 	}
 
-	d.authMu.Lock()
+	d.authMu.RLock()
 	loginName := ""
 	if d.session != nil {
 		loginName = d.session.LoginName
 	}
 	fid := d.familyID
-	d.authMu.Unlock()
+	d.authMu.RUnlock()
 	if fid == "" {
 		fid = recommendedFamilyID
 	}
@@ -1469,10 +1514,7 @@ func (d *Driver) ExecuteAction(ctx context.Context, actionID string, _ map[strin
 }
 
 func (d *Driver) clearCaches() {
-	d.mu.Lock()
-	d.pathCache = make(map[string]vfsplugin.Entry)
-	d.idMetaCache = make(map[string]vfsplugin.Entry)
-	d.mu.Unlock()
+	d.cache.Clear()
 }
 
 func normalize189Name(s string) string {
