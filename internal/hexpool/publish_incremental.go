@@ -278,63 +278,21 @@ func (m *Manager) tryIncrementalDirsSync(
 	}
 
 	if len(toRemoveSHA1s) > 0 {
-		prunedSHA1s := make([]string, 0, len(toRemoveSHA1s))
+		removeRows := make([]database.HexPoolPublishedFile, 0, len(toRemoveSHA1s))
 		for sha, id := range toRemoveSHA1s {
-			if _, uerr := m.store.HexPool.SetPublishedEnabled(m.store.DB, id, false); uerr == nil {
-				summary.Pruned++
-				prunedSHA1s = append(prunedSHA1s, sha)
-			}
+			removeRows = append(removeRows, database.HexPoolPublishedFile{
+				ID:   id,
+				SHA1: sha,
+			})
 		}
-		if len(prunedSHA1s) > 0 && cfg.Enabled && strings.TrimSpace(cfg.PoolURL) != "" && strings.TrimSpace(cfg.NodeToken) != "" {
-			gw := m.GatewayClient()
-			for i := 0; i < len(prunedSHA1s); i += hexpoolproto.MaxBatchSize {
-				end := i + hexpoolproto.MaxBatchSize
-				if end > len(prunedSHA1s) {
-					end = len(prunedSHA1s)
-				}
-				remRes, rerr := gw.BatchDelete(ctx, prunedSHA1s[i:end])
-				if rerr != nil {
-					return true, rerr
-				}
-				if remRes != nil {
-					summary.RemovedFromGateway += remRes.Deleted
-				}
-			}
+		if rerr := m.prunePublishedRows(ctx, cfg, removeRows, nil, summary); rerr != nil {
+			return true, rerr
 		}
 	}
 
-	if len(changedItems) > 0 && cfg.Enabled && strings.TrimSpace(cfg.PoolURL) != "" && strings.TrimSpace(cfg.NodeToken) != "" {
-		gw := m.GatewayClient()
-		for i := 0; i < len(changedItems); i += hexpoolproto.MaxBatchSize {
-			end := i + hexpoolproto.MaxBatchSize
-			if end > len(changedItems) {
-				end = len(changedItems)
-			}
-			batch := make([]hexpoolproto.ResourceMetadata, 0, end-i)
-			for _, p := range changedItems[i:end] {
-				batch = append(batch, hexpoolproto.ResourceMetadata{
-					SHA1:       p.SHA1,
-					FileSize:   p.FileSize,
-					FileName:   p.FileName,
-					MediaType:  p.MediaType,
-					TMDBID:     p.TMDBID,
-					TMDBTitle:  p.TMDBTitle,
-					TMDBYear:   p.TMDBYear,
-					Season:     p.Season,
-					Episode:    p.Episode,
-					Quality:    p.Quality,
-					Source:     p.Source,
-					VideoCodec: p.VideoCodec,
-				})
-			}
-			res, perr := gw.BatchUpsert(ctx, batch)
-			if perr != nil {
-				return true, perr
-			}
-			if res != nil {
-				summary.Upserted += res.Upserted
-				summary.Skipped += res.Skipped
-			}
+	if len(changedItems) > 0 {
+		if perr := m.pushPublishedItemsToGateway(ctx, cfg, changedItems, summary); perr != nil {
+			return true, perr
 		}
 	}
 

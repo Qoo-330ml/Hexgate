@@ -467,7 +467,7 @@ func postHexPoolRegisterHandler(c *gin.Context) {
 }
 
 func postHexPoolPublishSyncHandler(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Minute)
 	defer cancel()
 	summary, err := getHexPoolManager().SyncPublished(ctx)
 	if err != nil {

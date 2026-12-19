@@ -175,12 +175,28 @@ func (s *HexPoolStore) ListEnabledPublishedExcludingDrivers(db *gorm.DB, keepDri
 }
 
 func (s *HexPoolStore) HasEnabledSHA1(db *gorm.DB, sha1 string) (bool, error) {
+	return s.HasOtherEnabledSHA1(db, sha1, nil)
+}
+
+func (s *HexPoolStore) HasOtherEnabledSHA1(db *gorm.DB, sha1 string, excludeIDs []uint) (bool, error) {
 	var count int64
-	err := db.Model(&HexPoolPublishedFile{}).Where("sha1 = ? AND enabled = ?", strings.ToUpper(strings.TrimSpace(sha1)), true).Count(&count).Error
+	tx := db.Model(&HexPoolPublishedFile{}).Where("sha1 = ? AND enabled = ?", strings.ToUpper(strings.TrimSpace(sha1)), true)
+	if len(excludeIDs) > 0 {
+		tx = tx.Where("id NOT IN ?", excludeIDs)
+	}
+	err := tx.Count(&count).Error
 	if err != nil {
 		return false, err
 	}
 	return count > 0, nil
+}
+
+func (s *HexPoolStore) GetPublishedByID(db *gorm.DB, id uint) (*HexPoolPublishedFile, error) {
+	var item HexPoolPublishedFile
+	if err := db.First(&item, id).Error; err != nil {
+		return nil, err
+	}
+	return &item, nil
 }
 
 func (s *HexPoolStore) CountEnabledPublished(db *gorm.DB) int64 {

@@ -22,9 +22,20 @@ type GatewayClient struct {
 	httpClient *http.Client
 }
 
+// GatewayHTTPStatusError represents a non-2xx HTTP response returned by the HexPool gateway.
+type GatewayHTTPStatusError struct {
+	Path       string
+	StatusCode int
+	Message    string
+}
+
+func (e *GatewayHTTPStatusError) Error() string {
+	return fmt.Sprintf("gateway %s returned %d: %s", e.Path, e.StatusCode, e.Message)
+}
+
 func NewGatewayClient(baseURL, nodeToken string, client *http.Client) *GatewayClient {
 	if client == nil {
-		client = &http.Client{Timeout: 40 * time.Second}
+		client = &http.Client{Timeout: 60 * time.Second}
 	}
 	return &GatewayClient{
 		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
@@ -79,7 +90,11 @@ func (c *GatewayClient) doJSON(ctx context.Context, method, path string, reqBody
 		if msg == "" {
 			msg = strings.TrimSpace(string(body))
 		}
-		return fmt.Errorf("gateway %s returned %d: %s", path, resp.StatusCode, msg)
+		return &GatewayHTTPStatusError{
+			Path:       path,
+			StatusCode: resp.StatusCode,
+			Message:    msg,
+		}
 	}
 	if respOut != nil && len(body) > 0 {
 		if err := json.Unmarshal(body, respOut); err != nil {

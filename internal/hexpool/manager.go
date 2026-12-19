@@ -44,17 +44,21 @@ type DriverProvider func(driverName string) (RapidDriver, string, error)
 type ReceivePipelineHook func(ctx context.Context, driverName, remoteDir, fileName string, item ReceiveItemRequest)
 
 type ManagerOptions struct {
-	Store                *database.Store
-	ConfigLoader         func() *gcfg.Config
-	DriverProvider       DriverProvider
-	CDNHTTPClient        *http.Client
-	GWHTTPClient         *http.Client
-	PipelineHook         ReceivePipelineHook
-	Logger               *zap.SugaredLogger
-	BatchPace            time.Duration
-	ChallengePace        time.Duration
-	RateLimitMaxRetries  int
-	RateLimitBaseBackoff time.Duration
+	Store                    *database.Store
+	ConfigLoader             func() *gcfg.Config
+	DriverProvider           DriverProvider
+	CDNHTTPClient            *http.Client
+	GWHTTPClient             *http.Client
+	PipelineHook             ReceivePipelineHook
+	Logger                   *zap.SugaredLogger
+	BatchPace                time.Duration
+	ChallengePace            time.Duration
+	RateLimitMaxRetries      int
+	RateLimitBaseBackoff     time.Duration
+	GatewayBatchTimeout      time.Duration
+	GatewayBatchMaxAttempts  int
+	GatewayBatchRetryBackoff time.Duration
+	GatewayPhaseMinTimeout   time.Duration
 }
 
 const (
@@ -65,17 +69,21 @@ const (
 )
 
 type Manager struct {
-	store                *database.Store
-	configLoader         func() *gcfg.Config
-	driverProvider       DriverProvider
-	cdnClient            *http.Client
-	gwHTTPClient         *http.Client
-	pipelineHook         ReceivePipelineHook
-	logger               *zap.SugaredLogger
-	batchPace            time.Duration
-	challengePace        time.Duration
-	rateLimitMaxRetries  int
-	rateLimitBaseBackoff time.Duration
+	store                    *database.Store
+	configLoader             func() *gcfg.Config
+	driverProvider           DriverProvider
+	cdnClient                *http.Client
+	gwHTTPClient             *http.Client
+	pipelineHook             ReceivePipelineHook
+	logger                   *zap.SugaredLogger
+	batchPace                time.Duration
+	challengePace            time.Duration
+	rateLimitMaxRetries      int
+	rateLimitBaseBackoff     time.Duration
+	gatewayBatchTimeout      time.Duration
+	gatewayBatchMaxAttempts  int
+	gatewayBatchRetryBackoff time.Duration
+	gatewayPhaseMinTimeout   time.Duration
 
 	challengeGate   chan struct{}
 	nextChallengeAt time.Time
@@ -146,18 +154,22 @@ func NewManager(opts ManagerOptions) *Manager {
 		rateLimitBackoff = defaultRateLimitBaseBackoff
 	}
 	return &Manager{
-		store:                opts.Store,
-		configLoader:         opts.ConfigLoader,
-		driverProvider:       opts.DriverProvider,
-		cdnClient:            cdnCli,
-		gwHTTPClient:         opts.GWHTTPClient,
-		pipelineHook:         opts.PipelineHook,
-		logger:               opts.Logger,
-		batchPace:            pace,
-		challengePace:        challengePace,
-		rateLimitMaxRetries:  rateLimitRetries,
-		rateLimitBaseBackoff: rateLimitBackoff,
-		challengeGate:        make(chan struct{}, 1),
+		store:                    opts.Store,
+		configLoader:             opts.ConfigLoader,
+		driverProvider:           opts.DriverProvider,
+		cdnClient:                cdnCli,
+		gwHTTPClient:             opts.GWHTTPClient,
+		pipelineHook:             opts.PipelineHook,
+		logger:                   opts.Logger,
+		batchPace:                pace,
+		challengePace:            challengePace,
+		rateLimitMaxRetries:      rateLimitRetries,
+		rateLimitBaseBackoff:     rateLimitBackoff,
+		gatewayBatchTimeout:      opts.GatewayBatchTimeout,
+		gatewayBatchMaxAttempts:  opts.GatewayBatchMaxAttempts,
+		gatewayBatchRetryBackoff: opts.GatewayBatchRetryBackoff,
+		gatewayPhaseMinTimeout:   opts.GatewayPhaseMinTimeout,
+		challengeGate:            make(chan struct{}, 1),
 		limiter: NewAssistLimiter(
 			cfg.EffectiveAssistMaxQPS(),
 			cfg.EffectiveAssistMaxPerHour(),
@@ -272,7 +284,7 @@ func (m *Manager) runAutoSyncLoop(ctx context.Context, interval time.Duration, r
 		if m.syncInProgress.Load() {
 			return
 		}
-		syncCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+		syncCtx, cancel := context.WithTimeout(ctx, 25*time.Minute)
 		summary, err := m.SyncStaleScopes(syncCtx, staleAfter)
 		cancel()
 		if m.logger != nil {
@@ -837,39 +849,7 @@ func (m *Manager) pushEnabledToGateway(ctx context.Context, cfg gcfg.HexPoolConf
 	summary.LocalEnabled = len(enabledList)
 
 	// Push enabled items to gateway in chunks of <= 200 (never sending PickCode!).
-	if cfg.Enabled && strings.TrimSpace(cfg.PoolURL) != "" && strings.TrimSpace(cfg.NodeToken) != "" && len(enabledList) > 0 {
-		gw := m.GatewayClient()
-		for i := 0; i < len(enabledList); i += hexpoolproto.MaxBatchSize {
-			end := i + hexpoolproto.MaxBatchSize
-			if end > len(enabledList) {
-				end = len(enabledList)
-			}
-			batch := make([]hexpoolproto.ResourceMetadata, 0, end-i)
-			for _, p := range enabledList[i:end] {
-				batch = append(batch, hexpoolproto.ResourceMetadata{
-					SHA1:       p.SHA1,
-					FileSize:   p.FileSize,
-					FileName:   p.FileName,
-					MediaType:  p.MediaType,
-					TMDBID:     p.TMDBID,
-					TMDBTitle:  p.TMDBTitle,
-					TMDBYear:   p.TMDBYear,
-					Season:     p.Season,
-					Episode:    p.Episode,
-					Quality:    p.Quality,
-					Source:     p.Source,
-					VideoCodec: p.VideoCodec,
-				})
-			}
-			res, err := gw.BatchUpsert(ctx, batch)
-			if err != nil {
-				return err
-			}
-			summary.Upserted += res.Upserted
-			summary.Skipped += res.Skipped
-		}
-	}
-	return nil
+	return m.pushPublishedItemsToGateway(ctx, cfg, enabledList, summary)
 }
 
 func (m *Manager) prunePublishedRows(
@@ -882,45 +862,71 @@ func (m *Manager) prunePublishedRows(
 	if m.store == nil || m.store.DB == nil || m.store.HexPool == nil || len(rows) == 0 {
 		return nil
 	}
-	prunedSHA1s := make([]string, 0)
-	prunedSet := make(map[string]struct{})
+
+	// Group candidate rows by SHA1 without mutating local DB yet so that if gateway
+	// BatchDelete fails mid-way, un-deleted entries remain enabled locally and will be
+	// retried cleanly on the next sync instead of leaving orphaned records on the gateway.
+	rowsBySHA1 := make(map[string][]uint)
+	seenRowID := make(map[uint]struct{}, len(rows))
+	candidateSHA1s := make([]string, 0, len(rows))
 	for _, row := range rows {
+		if _, dupID := seenRowID[row.ID]; dupID {
+			continue
+		}
 		shaNorm := strings.ToUpper(strings.TrimSpace(row.SHA1))
 		if keepSHA1s != nil {
 			if _, alive := keepSHA1s[shaNorm]; alive {
 				continue
 			}
 		}
-		if _, err := m.store.HexPool.SetPublishedEnabled(m.store.DB, row.ID, false); err != nil {
-			continue
+		seenRowID[row.ID] = struct{}{}
+		if _, exists := rowsBySHA1[shaNorm]; !exists {
+			candidateSHA1s = append(candidateSHA1s, shaNorm)
 		}
-		summary.Pruned++
-		// Only remove from gateway if no other enabled allowlist row on this node still holds the same SHA1.
-		if hasOther, hErr := m.store.HexPool.HasEnabledSHA1(m.store.DB, shaNorm); hErr == nil && !hasOther {
-			if _, dup := prunedSet[shaNorm]; !dup {
-				prunedSet[shaNorm] = struct{}{}
-				prunedSHA1s = append(prunedSHA1s, shaNorm)
+		rowsBySHA1[shaNorm] = append(rowsBySHA1[shaNorm], row.ID)
+	}
+	if len(candidateSHA1s) == 0 {
+		return nil
+	}
+
+	disableLocalRows := func(ids []uint) {
+		for _, id := range ids {
+			if _, err := m.store.HexPool.SetPublishedEnabled(m.store.DB, id, false); err == nil {
+				summary.Pruned++
 			}
 		}
 	}
 
-	if len(prunedSHA1s) > 0 && cfg.Enabled && strings.TrimSpace(cfg.PoolURL) != "" && strings.TrimSpace(cfg.NodeToken) != "" {
-		gw := m.GatewayClient()
-		for i := 0; i < len(prunedSHA1s); i += hexpoolproto.MaxBatchSize {
-			end := i + hexpoolproto.MaxBatchSize
-			if end > len(prunedSHA1s) {
-				end = len(prunedSHA1s)
-			}
-			delRes, delErr := gw.BatchDelete(ctx, prunedSHA1s[i:end])
-			if delErr != nil {
-				return delErr
-			}
-			if delRes != nil {
-				summary.RemovedFromGateway += delRes.Deleted
-			}
+	gatewayEnabled := cfg.Enabled && strings.TrimSpace(cfg.PoolURL) != "" && strings.TrimSpace(cfg.NodeToken) != ""
+	if !gatewayEnabled {
+		for _, sha := range candidateSHA1s {
+			disableLocalRows(rowsBySHA1[sha])
 		}
+		return nil
 	}
-	return nil
+
+	gatewayDeleteSHA1s := make([]string, 0, len(candidateSHA1s))
+	for _, sha := range candidateSHA1s {
+		ids := rowsBySHA1[sha]
+		// Only remove from gateway if no other enabled allowlist row on this node still holds the same SHA1.
+		if hasOther, hErr := m.store.HexPool.HasOtherEnabledSHA1(m.store.DB, sha, ids); hErr == nil && hasOther {
+			disableLocalRows(ids)
+			continue
+		}
+		gatewayDeleteSHA1s = append(gatewayDeleteSHA1s, sha)
+	}
+
+	if len(gatewayDeleteSHA1s) == 0 {
+		return nil
+	}
+
+	gw := m.GatewayClient()
+	return m.deleteSHA1sAdaptive(ctx, gw, gatewayDeleteSHA1s, func(chunk []string, deleted int) {
+		summary.RemovedFromGateway += deleted
+		for _, sha := range chunk {
+			disableLocalRows(rowsBySHA1[sha])
+		}
+	})
 }
 
 func (m *Manager) reconcileStalePublished(
@@ -982,7 +988,7 @@ func (m *Manager) TriggerAsyncSync() {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 		defer cancel()
 		summary, err := m.SyncStaleScopes(ctx, 0)
 		if m.logger != nil {
@@ -1039,7 +1045,8 @@ func (m *Manager) syncPublished(ctx context.Context, allowIncremental bool) (sum
 		cfg = fullCfg.HexPool
 	}
 	summary = &PublishSyncSummary{}
-	now := time.Now().UTC()
+	syncStart := time.Now()
+	now := syncStart.UTC()
 	filter := newPublishFilter(cfg, m.store.DB)
 
 	scopes := ResolveStrmShareScopes(fullCfg)
@@ -1161,7 +1168,10 @@ func (m *Manager) syncPublished(ctx context.Context, allowIncremental bool) (sum
 
 		// Safety guard: only reconcile & prune stale entries when the full directory scan completed without truncation.
 		if !driverTruncated {
-			if err := m.reconcileStalePublished(ctx, cfg, resolvedName, nil, seenSHA1s, summary); err != nil {
+			gwCtx, gwCancel := m.deriveGatewayPhaseContext(ctx, syncStart)
+			err := m.reconcileStalePublished(gwCtx, cfg, resolvedName, nil, seenSHA1s, summary)
+			gwCancel()
+			if err != nil {
 				return summary, err
 			}
 		}
@@ -1184,12 +1194,14 @@ func (m *Manager) syncPublished(ctx context.Context, allowIncremental bool) (sum
 	}
 
 	// Prune any enabled published entries belonging to 115 drivers that no longer have any STRM task.
-	if err := m.reconcileRemovedDrivers(ctx, cfg, driverNames, summary); err != nil {
+	gwCtx, gwCancel := m.deriveGatewayPhaseContext(ctx, syncStart)
+	defer gwCancel()
+	if err := m.reconcileRemovedDrivers(gwCtx, cfg, driverNames, summary); err != nil {
 		return summary, err
 	}
 
 	if anyFullScan {
-		if err := m.pushEnabledToGateway(ctx, cfg, summary); err != nil {
+		if err := m.pushEnabledToGateway(gwCtx, cfg, summary); err != nil {
 			return summary, err
 		}
 	} else {
@@ -1205,41 +1217,40 @@ func (m *Manager) SetPublishedUserDisabled(ctx context.Context, id uint, disable
 	if m.store == nil || m.store.DB == nil || m.store.HexPool == nil {
 		return nil, fmt.Errorf("store unavailable")
 	}
-	item, err := m.store.HexPool.SetPublishedUserDisabled(m.store.DB, id, disabled)
+	existing, err := m.store.HexPool.GetPublishedByID(m.store.DB, id)
 	if err != nil {
 		return nil, err
 	}
 	cfg := m.currentConfig()
-	if !cfg.Enabled || strings.TrimSpace(cfg.PoolURL) == "" || strings.TrimSpace(cfg.NodeToken) == "" {
-		return item, nil
-	}
-	gw := m.GatewayClient()
-	shaNorm := strings.ToUpper(strings.TrimSpace(item.SHA1))
-	if disabled {
-		if hasOther, hErr := m.store.HexPool.HasEnabledSHA1(m.store.DB, shaNorm); hErr == nil && !hasOther {
-			if _, delErr := gw.BatchDelete(ctx, []string{shaNorm}); delErr != nil {
-				return item, delErr
+	if cfg.Enabled && strings.TrimSpace(cfg.PoolURL) != "" && strings.TrimSpace(cfg.NodeToken) != "" {
+		gw := m.GatewayClient()
+		shaNorm := strings.ToUpper(strings.TrimSpace(existing.SHA1))
+		if disabled {
+			if hasOther, hErr := m.store.HexPool.HasOtherEnabledSHA1(m.store.DB, shaNorm, []uint{existing.ID}); hErr == nil && !hasOther {
+				if _, delErr := m.batchDeleteWithRetry(ctx, gw, []string{shaNorm}); delErr != nil {
+					return existing, delErr
+				}
+			}
+		} else {
+			if _, upErr := m.batchUpsertWithRetry(ctx, gw, []hexpoolproto.ResourceMetadata{{
+				SHA1:       shaNorm,
+				FileSize:   existing.FileSize,
+				FileName:   existing.FileName,
+				MediaType:  existing.MediaType,
+				TMDBID:     existing.TMDBID,
+				TMDBTitle:  existing.TMDBTitle,
+				TMDBYear:   existing.TMDBYear,
+				Season:     existing.Season,
+				Episode:    existing.Episode,
+				Quality:    existing.Quality,
+				Source:     existing.Source,
+				VideoCodec: existing.VideoCodec,
+			}}); upErr != nil {
+				return existing, upErr
 			}
 		}
-	} else {
-		if _, upErr := gw.BatchUpsert(ctx, []hexpoolproto.ResourceMetadata{{
-			SHA1:       shaNorm,
-			FileSize:   item.FileSize,
-			FileName:   item.FileName,
-			MediaType:  item.MediaType,
-			TMDBID:     item.TMDBID,
-			TMDBTitle:  item.TMDBTitle,
-			TMDBYear:   item.TMDBYear,
-			Season:     item.Season,
-			Episode:    item.Episode,
-			Quality:    item.Quality,
-			Source:     item.Source,
-			VideoCodec: item.VideoCodec,
-		}}); upErr != nil {
-			return item, upErr
-		}
 	}
-	return item, nil
+	return m.store.HexPool.SetPublishedUserDisabled(m.store.DB, id, disabled)
 }
 
 // ---- Target Node Receive Rapid-Transfer Flow ----

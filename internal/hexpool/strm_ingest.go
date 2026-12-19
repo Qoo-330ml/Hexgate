@@ -130,13 +130,12 @@ func (m *Manager) pushPublishedItemsToGateway(
 				VideoCodec: p.VideoCodec,
 			})
 		}
-		res, err := gw.BatchUpsert(ctx, batch)
+		err := m.upsertChunkAdaptive(ctx, gw, batch, func(upserted, skipped int) {
+			summary.Upserted += upserted
+			summary.Skipped += skipped
+		})
 		if err != nil {
 			return err
-		}
-		if res != nil {
-			summary.Upserted += res.Upserted
-			summary.Skipped += res.Skipped
 		}
 	}
 	return nil
@@ -258,7 +257,7 @@ func (m *Manager) TriggerStrmSync(input StrmSyncInput) {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 		defer cancel()
 		summary, err := m.IngestStrmSync(ctx, input)
 		if m.logger != nil {
@@ -635,7 +634,8 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 		cfg = fullCfg.HexPool
 	}
 	summary = &PublishSyncSummary{Incremental: true}
-	now := time.Now().UTC()
+	syncStart := time.Now()
+	now := syncStart.UTC()
 	filter := newPublishFilter(cfg, m.store.DB)
 
 	scopes := ResolveStrmShareScopes(fullCfg)
@@ -784,7 +784,10 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 						scopedRows = append(scopedRows, row)
 					}
 				}
-				if err := m.prunePublishedRows(ctx, cfg, scopedRows, seenSHA1s, summary); err != nil {
+				gwCtx, gwCancel := m.deriveGatewayPhaseContext(ctx, syncStart)
+				err := m.prunePublishedRows(gwCtx, cfg, scopedRows, seenSHA1s, summary)
+				gwCancel()
+				if err != nil {
 					return summary, err
 				}
 			}
@@ -792,7 +795,9 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 		}
 	}
 
-	if err := m.reconcileRemovedDrivers(ctx, cfg, driverNames, summary); err != nil {
+	gwCtx, gwCancel := m.deriveGatewayPhaseContext(ctx, syncStart)
+	defer gwCancel()
+	if err := m.reconcileRemovedDrivers(gwCtx, cfg, driverNames, summary); err != nil {
 		return summary, err
 	}
 	if summary.Pruned > 0 {
@@ -800,7 +805,7 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 	}
 
 	if anyScanned {
-		if err := m.pushEnabledToGateway(ctx, cfg, summary); err != nil {
+		if err := m.pushEnabledToGateway(gwCtx, cfg, summary); err != nil {
 			return summary, err
 		}
 	} else {
