@@ -9,10 +9,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
@@ -234,8 +237,18 @@ func inspectLinkHandler(c *gin.Context) {
 	resp.ParsedEpisode = parsedOrg.Episode
 	resp.ParsedQuality = firstNonEmpty(parsedOrg.Quality, parsedCand.Resolution)
 	hasEpisodeFiles := false
+	videoFileCount := 0
 	for _, f := range resp.Files {
+		if isInspectVideoFile(f.Name) {
+			videoFileCount++
+		}
 		fp := organizer.ParseMediaName(f.Name)
+		if resp.ParsedTitle == "" && fp.Title != "" {
+			resp.ParsedTitle = fp.Title
+		}
+		if resp.ParsedYear == 0 && fp.Year > 0 {
+			resp.ParsedYear = fp.Year
+		}
 		if fp.Season > 0 || fp.Episode > 0 {
 			hasEpisodeFiles = true
 			if resp.ParsedSeason == 0 && fp.Season > 0 {
@@ -244,10 +257,10 @@ func inspectLinkHandler(c *gin.Context) {
 			if resp.ParsedQuality == "" && fp.Quality != "" {
 				resp.ParsedQuality = fp.Quality
 			}
-			break
 		}
 	}
-	if resp.ParsedSeason > 0 || resp.ParsedEpisode > 0 || hasEpisodeFiles || parsedCand.IsSeasonPack || len(resp.Files) > 2 {
+	strongTV := resp.ParsedSeason > 0 || resp.ParsedEpisode > 0 || hasEpisodeFiles || parsedCand.IsSeasonPack || videoFileCount > 2
+	if strongTV {
 		resp.ParsedMediaType = "tv"
 	} else {
 		resp.ParsedMediaType = "movie"
@@ -256,11 +269,16 @@ func inspectLinkHandler(c *gin.Context) {
 	// Best-effort TMDB recognition preview
 	if resp.ParsedTitle != "" {
 		cands, tmdbErr := linkTMDBDiscoverFn(callCtx, deps, resp.ParsedMediaType, resp.ParsedTitle, resp.ParsedYear)
+		if tmdbErr == nil && len(cands) == 0 && strings.TrimSpace(parsedOrg.AlternateTitle) != "" &&
+			!strings.EqualFold(strings.TrimSpace(parsedOrg.AlternateTitle), strings.TrimSpace(resp.ParsedTitle)) {
+			cands, tmdbErr = linkTMDBDiscoverFn(callCtx, deps, resp.ParsedMediaType, strings.TrimSpace(parsedOrg.AlternateTitle), resp.ParsedYear)
+		}
 		if tmdbErr != nil {
 			resp.Warnings = append(resp.Warnings, "TMDB 识别预览暂不可用: "+tmdbErr.Error())
 		} else {
 			resp.TMDBCandidates = cands
-			if len(cands) > 0 && cands[0].Kind != "" {
+			// Never downgrade a strong TV signal (S01/E01/multi-episode pack) to movie based on fuzzy TMDB hits.
+			if !strongTV && len(cands) > 0 && cands[0].Kind != "" {
 				resp.ParsedMediaType = cands[0].Kind
 			}
 		}
@@ -278,9 +296,12 @@ func inspectLinkHandler(c *gin.Context) {
 		}
 		var topTMDB int
 		var topTitle string
-		if len(resp.TMDBCandidates) > 0 {
-			topTMDB = resp.TMDBCandidates[0].TMDBID
-			topTitle = resp.TMDBCandidates[0].Title
+		for _, cand := range resp.TMDBCandidates {
+			if cand.Kind == "" || strings.EqualFold(cand.Kind, resp.ParsedMediaType) {
+				topTMDB = cand.TMDBID
+				topTitle = cand.Title
+				break
+			}
 		}
 		if plan, pErr := organizer.BuildDownloadEpisodePlan(organizer.EpisodePlanBuildInput{
 			PlanKey:    "link-preview:" + firstNonEmpty(resp.InfoHash, strconv.FormatInt(time.Now().UnixMilli(), 10)),
@@ -737,24 +758,202 @@ func validatePublicLinkHost(host string) error {
 	return nil
 }
 
+var inspectVideoExts = map[string]struct{}{
+	".mkv": {}, ".mp4": {}, ".avi": {}, ".ts": {}, ".m2ts": {},
+	".mov": {}, ".wmv": {}, ".flv": {}, ".webm": {}, ".rmvb": {},
+	".iso": {}, ".strm": {}, ".m4v": {}, ".mpg": {}, ".mpeg": {},
+}
+
+func isInspectVideoFile(name string) bool {
+	ext := strings.ToLower(strings.TrimSpace(filepath.Ext(name)))
+	_, ok := inspectVideoExts[ext]
+	return ok
+}
+
+type tmdbDiscoverSearchFn func(ctx context.Context, kind, query string, year int) ([]organizer.TMDBDiscoverItem, error)
+
 func searchLinkTMDBMatches(ctx context.Context, deps *sourceSearchDeps, mediaType, query string, year int) ([]linkTMDBCandidate, error) {
 	if deps == nil || deps.cfg == nil || strings.TrimSpace(deps.cfg.Organizer.TMDBAPIKey) == "" {
 		return []linkTMDBCandidate{}, nil
 	}
 	tmdb := organizer.NewTMDBClient(deps.cfg.Organizer.TMDBAPIKey, deps.cfg.Organizer.Language, deps.cfg.Organizer.Region)
 	_ = tmdb.SetProxy(deps.cfg.System.Proxy)
-	items, err := tmdb.DiscoverSearch(ctx, "", query, year)
-	if err != nil && year > 0 {
-		items, err = tmdb.DiscoverSearch(ctx, "", query, 0)
+
+	wantKind := strings.ToLower(strings.TrimSpace(mediaType))
+	if wantKind != "movie" && wantKind != "tv" {
+		wantKind = ""
 	}
-	if err != nil {
+
+	var pinned []linkTMDBCandidate
+	if wantKind != "" && store != nil && store.DB != nil && store.OrganizerCorrections != nil {
+		if corrs, corrErr := store.FindOrganizerCorrections(normalizeLinkTMDBTitle(query), year, wantKind); corrErr == nil {
+			for _, corr := range corrs {
+				if corr.CorrectedTMDBID <= 0 {
+					continue
+				}
+				if m, getErr := tmdb.GetByID(ctx, wantKind, corr.CorrectedTMDBID); getErr == nil && m != nil {
+					pinned = append(pinned, linkTMDBCandidate{
+						Kind:          wantKind,
+						TMDBID:        m.ID,
+						Title:         firstNonEmpty(m.Title, corr.CorrectedTitle),
+						Year:          m.Year,
+						OriginCountry: m.OriginCountry,
+					})
+					break
+				}
+			}
+		}
+	}
+
+	cands, err := searchLinkTMDBWithDiscover(ctx, wantKind, query, year, tmdb.DiscoverSearch, func(dCtx context.Context, q, k string) (*organizer.DoubanSubject, error) {
+		return organizer.NewDoubanClient().SearchSubject(dCtx, q, k)
+	})
+	if err != nil && len(pinned) == 0 {
 		return nil, err
 	}
+	if len(pinned) == 0 {
+		return cands, nil
+	}
+
 	out := make([]linkTMDBCandidate, 0, 5)
-	for _, it := range items {
+	seen := make(map[string]struct{}, 6)
+	appendUnique := func(c linkTMDBCandidate) {
 		if len(out) >= 5 {
-			break
+			return
 		}
+		key := fmt.Sprintf("%s:%d", strings.ToLower(strings.TrimSpace(c.Kind)), c.TMDBID)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, c)
+	}
+	for _, c := range pinned {
+		appendUnique(c)
+	}
+	for _, c := range cands {
+		appendUnique(c)
+	}
+	return out, nil
+}
+
+func searchLinkTMDBWithDiscover(
+	ctx context.Context,
+	wantKind, query string,
+	year int,
+	discoverFn tmdbDiscoverSearchFn,
+	doubanLookup func(ctx context.Context, query, mediaType string) (*organizer.DoubanSubject, error),
+) ([]linkTMDBCandidate, error) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return []linkTMDBCandidate{}, nil
+	}
+
+	var (
+		collected []organizer.TMDBDiscoverItem
+		lastErr   error
+	)
+
+	runSearch := func(kind, q string, y int) {
+		items, err := discoverFn(ctx, kind, q, y)
+		if err != nil {
+			lastErr = err
+			return
+		}
+		if len(items) > 0 {
+			collected = append(collected, items...)
+		}
+	}
+
+	if wantKind == "tv" || wantKind == "movie" {
+		// 1. Prefer targeted mediaType + year search so TMDB applies year / first_air_date_year filtering.
+		if year > 0 {
+			runSearch(wantKind, query, year)
+		}
+		// 2. Fallback to targeted mediaType without year (handles +/-1 year offset or missing TMDB air date).
+		if len(collected) == 0 {
+			runSearch(wantKind, query, 0)
+		}
+		// 3. Optional Douban disambiguation for CJK titles when TMDB targeted search found nothing.
+		if len(collected) == 0 && doubanLookup != nil && hasLinkCJK(query) {
+			if subj, dErr := doubanLookup(ctx, query, wantKind); dErr == nil && subj != nil {
+				searchYear := year
+				if searchYear <= 0 && subj.Year > 0 {
+					searchYear = subj.Year
+				}
+				for _, alt := range []string{subj.OriginalTitle, subj.Title} {
+					alt = strings.TrimSpace(alt)
+					if alt == "" || normalizeLinkTMDBTitle(alt) == normalizeLinkTMDBTitle(query) {
+						continue
+					}
+					if searchYear > 0 {
+						runSearch(wantKind, alt, searchYear)
+					}
+					if len(collected) == 0 {
+						runSearch(wantKind, alt, 0)
+					}
+					if len(collected) > 0 {
+						break
+					}
+				}
+			}
+		}
+		// 4. Last-resort multi search only when targeted mediaType search returned zero results.
+		if len(collected) == 0 {
+			runSearch("", query, 0)
+		}
+	} else {
+		runSearch("", query, 0)
+	}
+
+	if len(collected) == 0 && lastErr != nil {
+		return nil, lastErr
+	}
+
+	return rankLinkTMDBCandidates(collected, wantKind, query, year), nil
+}
+
+func rankLinkTMDBCandidates(items []organizer.TMDBDiscoverItem, wantKind, query string, year int) []linkTMDBCandidate {
+	if len(items) == 0 {
+		return []linkTMDBCandidate{}
+	}
+	normQuery := normalizeLinkTMDBTitle(query)
+	type scoredItem struct {
+		item  organizer.TMDBDiscoverItem
+		score float64
+		idx   int
+	}
+	dedup := make(map[string]scoredItem, len(items))
+	for i, it := range items {
+		kind := strings.ToLower(strings.TrimSpace(it.Kind))
+		if kind != "movie" && kind != "tv" {
+			continue
+		}
+		score := scoreLinkTMDBItem(it, kind, wantKind, normQuery, year, i)
+		key := fmt.Sprintf("%s:%d", kind, it.TMDBID)
+		if prev, exists := dedup[key]; !exists || score > prev.score {
+			it.Kind = kind
+			dedup[key] = scoredItem{item: it, score: score, idx: i}
+		}
+	}
+	ranked := make([]scoredItem, 0, len(dedup))
+	for _, s := range dedup {
+		ranked = append(ranked, s)
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].score != ranked[j].score {
+			return ranked[i].score > ranked[j].score
+		}
+		return ranked[i].idx < ranked[j].idx
+	})
+
+	limit := len(ranked)
+	if limit > 5 {
+		limit = 5
+	}
+	out := make([]linkTMDBCandidate, 0, limit)
+	for _, r := range ranked[:limit] {
+		it := r.item
 		out = append(out, linkTMDBCandidate{
 			Kind:          it.Kind,
 			TMDBID:        it.TMDBID,
@@ -768,8 +967,67 @@ func searchLinkTMDBMatches(ctx context.Context, deps *sourceSearchDeps, mediaTyp
 			OriginCountry: it.OriginCountries,
 		})
 	}
-	_ = mediaType
-	return out, nil
+	return out
+}
+
+func scoreLinkTMDBItem(it organizer.TMDBDiscoverItem, kind, wantKind, normQuery string, year, index int) float64 {
+	score := 0.0
+	if wantKind != "" && kind == wantKind {
+		score += 500
+	}
+	if normQuery != "" {
+		normTitle := normalizeLinkTMDBTitle(it.Title)
+		normOrig := normalizeLinkTMDBTitle(it.OriginalTitle)
+		switch {
+		case normTitle == normQuery || normOrig == normQuery:
+			score += 250
+		case strings.Contains(normTitle, normQuery) || strings.Contains(normOrig, normQuery):
+			score += 110
+		case (normTitle != "" && strings.Contains(normQuery, normTitle)) || (normOrig != "" && strings.Contains(normQuery, normOrig)):
+			score += 60
+		}
+	}
+	if year > 0 && it.Year > 0 {
+		diff := it.Year - year
+		if diff < 0 {
+			diff = -diff
+		}
+		switch {
+		case diff == 0:
+			score += 200
+		case diff == 1:
+			score += 80
+		case diff >= 5:
+			score -= 60
+		}
+	}
+	// Preserve mild TMDB relevance & popularity ordering as tie-breaker only.
+	score += 40.0 / float64(index+1)
+	pop := it.Popularity
+	if pop > 50 {
+		pop = 50
+	}
+	score += pop*0.2 + it.VoteAverage
+	return score
+}
+
+func normalizeLinkTMDBTitle(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.Is(unicode.Han, r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func hasLinkCJK(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
 }
 
 func populateInspectTargets(deps *sourceSearchDeps, resp *linkInspectResponse) {

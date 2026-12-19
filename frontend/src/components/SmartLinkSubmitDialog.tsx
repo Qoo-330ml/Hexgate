@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import {
   AlertTriangle,
   CheckCircle2,
@@ -13,6 +13,7 @@ import {
   Share2,
   Sparkles,
   Tv,
+  Zap,
 } from "lucide-react"
 import SlidePanel from "@/components/SlidePanel"
 import { Badge } from "@/components/ui/badge"
@@ -138,6 +139,59 @@ function formatBytes(bytes: number): string {
   return `${val.toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`
 }
 
+interface SourceSearchMetaLite {
+  storages?: Array<{
+    id: string
+    name?: string
+    supports_share_transfer?: boolean
+    supports_offline_download?: boolean
+  }>
+  defaults?: {
+    storage_id?: string
+    save_path?: string
+    auto_organize?: boolean
+    auto_generate_strm?: boolean
+  }
+}
+
+interface Detected115Share {
+  url: string
+  receiveCode: string
+}
+
+const SHARE_115_URL_RE = /https?:\/\/(?:[\w.-]+\.)?(?:115\.com|115cdn\.com|anxia\.com)\/s\/[A-Za-z0-9]+[^\s]*/i
+const SHARE_RECEIVE_CODE_RE = /(?:访问码|提取码|密码|password|code)[：:\s=]+([A-Za-z0-9]{4,8})/i
+
+function detect115ShareInput(rawInput: string, explicitCode: string): Detected115Share | null {
+  const trimmed = rawInput.trim()
+  if (!trimmed) return null
+  const lower = trimmed.toLowerCase()
+  if (lower.includes("magnet:?") || lower.includes("ed2k://")) return null
+  const urlMatch = trimmed.match(SHARE_115_URL_RE)
+  if (!urlMatch) return null
+  const url = urlMatch[0]
+  let code = explicitCode.trim()
+  if (!code) {
+    const codeMatch = trimmed.match(SHARE_RECEIVE_CODE_RE)
+    if (codeMatch?.[1]) {
+      code = codeMatch[1]
+    } else {
+      try {
+        const parsed = new URL(url)
+        code = (
+          parsed.searchParams.get("password") ||
+          parsed.searchParams.get("pwd") ||
+          parsed.searchParams.get("receive_code") ||
+          ""
+        ).trim()
+      } catch {
+        // ignore malformed URL
+      }
+    }
+  }
+  return { url, receiveCode: code }
+}
+
 const KIND_LABELS: Record<string, string> = {
   magnet: "磁力链接",
   ed2k: "ED2K 电驴",
@@ -156,8 +210,9 @@ export default function SmartLinkSubmitDialog({
   const [receiveCode, setReceiveCode] = useState("")
   const [inspecting, setInspecting] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [quickSubmitting, setQuickSubmitting] = useState(false)
   const [inspected, setInspected] = useState<LinkInspectResponse | null>(null)
-  const [selectedTMDBIdx, setSelectedTMDBIdx] = useState<number>(0)
+  const [selectedTMDBIdx, setSelectedTMDBIdx] = useState<number>(-1)
   const [target, setTarget] = useState<string>("")
   const [downloaderID, setDownloaderID] = useState<string>("")
   const [storageID, setStorageID] = useState<string>("")
@@ -165,14 +220,108 @@ export default function SmartLinkSubmitDialog({
   const [createSub, setCreateSub] = useState<boolean>(false)
   const [paused, setPaused] = useState<boolean>(false)
   const [planItems, setPlanItems] = useState<EpisodePlanItem[]>([])
+  const [metaLoaded, setMetaLoaded] = useState<boolean>(false)
+  const [shareStorages, setShareStorages] = useState<Array<{ id: string; name?: string }>>([])
+  const [defaultInboxPath, setDefaultInboxPath] = useState<string>("/HexGate收件箱")
+  const [sharePipelineFlags, setSharePipelineFlags] = useState<{ autoOrganize: boolean; autoStrm: boolean }>({
+    autoOrganize: false,
+    autoStrm: false,
+  })
+
+  useEffect(() => {
+    if (!open) return
+    if (initialInput) {
+      setRawInput(initialInput)
+    }
+    let cancelled = false
+    apiQuery<SourceSearchMetaLite>("/api/sources/search-meta")
+      .then((meta) => {
+        if (cancelled) return
+        const available = (meta.storages || [])
+          .filter((s) => s.supports_share_transfer)
+          .map((s) => ({ id: s.id, name: s.name || s.id }))
+        setShareStorages(available)
+        const defStorage = meta.defaults?.storage_id || available[0]?.id || ""
+        setStorageID((prev) => prev || defStorage)
+        if (meta.defaults?.save_path) {
+          setDefaultInboxPath(meta.defaults.save_path)
+        }
+        setSharePipelineFlags({
+          autoOrganize: Boolean(meta.defaults?.auto_organize),
+          autoStrm: Boolean(meta.defaults?.auto_generate_strm),
+        })
+        setMetaLoaded(true)
+      })
+      .catch(() => {
+        if (!cancelled) setMetaLoaded(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, initialInput])
+
+  const detected115 = useMemo(
+    () => detect115ShareInput(rawInput, receiveCode),
+    [rawInput, receiveCode],
+  )
 
   const selectedTMDB = useMemo(() => {
-    if (!inspected || inspected.tmdb_candidates.length === 0) return null
-    return inspected.tmdb_candidates[selectedTMDBIdx] ?? inspected.tmdb_candidates[0]
+    if (!inspected || selectedTMDBIdx < 0 || selectedTMDBIdx >= inspected.tmdb_candidates.length) {
+      return null
+    }
+    return inspected.tmdb_candidates[selectedTMDBIdx] ?? null
   }, [inspected, selectedTMDBIdx])
 
   const selectedCount = useMemo(() => planItems.filter((it) => it.selected).length, [planItems])
   const planSummary = useMemo(() => summarizeEpisodePlanRows(planItems), [planItems])
+
+  const handleInputChange = (next: string) => {
+    setRawInput(next)
+    if (inspected) {
+      setInspected(null)
+      setPlanItems([])
+      setSelectedTMDBIdx(-1)
+      setCreateSub(false)
+    }
+  }
+
+  const handleDirect115Transfer = async () => {
+    const share = detected115
+    if (!share) {
+      toast({ variant: "error", text: "未检测到有效的 115 分享链接" })
+      return
+    }
+    setQuickSubmitting(true)
+    try {
+      const effectiveStorageID = storageID || shareStorages[0]?.id || undefined
+      const data = await apiQuery<{
+        ok: boolean
+        message: string
+        target: string
+        plan_key?: string
+        subscription_id?: number
+        warning?: string
+      }>("/api/link/submit", {
+        method: "POST",
+        body: JSON.stringify({
+          url: share.url,
+          receive_code: share.receiveCode || undefined,
+          target: "share_transfer",
+          storage_id: effectiveStorageID,
+        }),
+      })
+      toast({
+        variant: "success",
+        text: data.warning ? `${data.message}（${data.warning}）` : data.message,
+      })
+      onSubmitted?.({ target: data.target, plan_key: data.plan_key, subscription_id: data.subscription_id })
+      onOpenChange(false)
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "115 直接转存失败，请检查链接或存储配置") })
+    } finally {
+      setQuickSubmitting(false)
+    }
+  }
 
   const handleInspect = async () => {
     const trimmed = rawInput.trim()
@@ -187,13 +336,22 @@ export default function SmartLinkSubmitDialog({
         body: JSON.stringify({
           input: trimmed,
           receive_code: receiveCode.trim() || undefined,
+          storage_id: storageID || undefined,
         }),
       })
       setInspected(data)
       if (data.receive_code && !receiveCode.trim()) {
         setReceiveCode(data.receive_code)
       }
-      setSelectedTMDBIdx(0)
+      // Only auto-select a TMDB candidate when its media type matches parsed_media_type;
+      // otherwise leave unlocked (-1) so downstream full organizer handles recognition.
+      const matchedIdx = data.tmdb_candidates.findIndex(
+        (c) => !data.parsed_media_type || c.kind === data.parsed_media_type,
+      )
+      setSelectedTMDBIdx(matchedIdx)
+      if (matchedIdx < 0) {
+        setCreateSub(false)
+      }
       setTarget(data.recommended_target || data.targets.find((t) => t.available)?.target || "downloader")
       setDownloaderID(data.default_downloader_id || data.available_downloaders[0]?.id || "")
       setStorageID(data.default_storage_id || data.available_storages[0]?.id || "")
@@ -229,6 +387,10 @@ export default function SmartLinkSubmitDialog({
     )
   }
 
+  const toggleAllItems = (nextSelected: boolean) => {
+    setPlanItems((prev) => prev.map((it) => ({ ...it, selected: nextSelected })))
+  }
+
   const toggleAllExtras = (nextSelected: boolean) => {
     setPlanItems((prev) =>
       prev.map((it) =>
@@ -239,18 +401,29 @@ export default function SmartLinkSubmitDialog({
 
   const handleSubmit = async () => {
     if (!inspected) return
+    if (planItems.length > 0 && selectedCount === 0) {
+      toast({ variant: "error", text: "请至少勾选 1 个文件，或直接使用整包直转" })
+      return
+    }
     setSubmitting(true)
     try {
+      const fileByIndex = new Map<number, LinkInspectFile>()
+      inspected.files.forEach((f) => fileByIndex.set(f.index, f))
       const selectedFileIndices: number[] = []
       const selectedFileIDs: string[] = []
       planItems.forEach((it, idx) => {
         if (!it.selected) return
         selectedFileIndices.push(it.file_index)
-        const f = inspected.files[idx]
+        const f = fileByIndex.get(it.file_index) ?? inspected.files[idx]
         if (f?.file_id) {
           selectedFileIDs.push(f.file_id)
         }
       })
+
+      // For 115 share transfers, when every file in the share remains selected, omit
+      // selected_file_ids so 115 transfers the root folder intact instead of flattening files.
+      const isPartialShareSelection =
+        target === "share_transfer" && planItems.length > 0 && selectedCount < planItems.length
 
       const data = await apiQuery<{
         ok: boolean
@@ -270,8 +443,10 @@ export default function SmartLinkSubmitDialog({
           storage_id: target !== "downloader" ? storageID : undefined,
           save_path: savePath.trim() || undefined,
           paused,
-          selected_file_ids: selectedFileIDs.length > 0 ? selectedFileIDs : undefined,
-          selected_file_indices: selectedFileIndices.length > 0 ? selectedFileIndices : undefined,
+          selected_file_ids:
+            isPartialShareSelection && selectedFileIDs.length > 0 ? selectedFileIDs : undefined,
+          selected_file_indices:
+            target === "downloader" && selectedFileIndices.length > 0 ? selectedFileIndices : undefined,
           media_hint: selectedTMDB
             ? {
                 tmdb_id: selectedTMDB.tmdb_id,
@@ -282,7 +457,7 @@ export default function SmartLinkSubmitDialog({
                 season_number: inspected.parsed_season || undefined,
               }
             : undefined,
-          create_subscription: createSub,
+          create_subscription: Boolean(createSub && selectedTMDB),
           episode_plans: planItems.length > 0 ? planItems : undefined,
         }),
       })
@@ -305,7 +480,7 @@ export default function SmartLinkSubmitDialog({
       open={open}
       onClose={() => onOpenChange(false)}
       title="智能链接探测与提交"
-      description="支持磁力链、ED2K、.torrent 直链与 115 分享文案，自动识别 TMDB 并预览三坐标选集"
+      description="115 分享支持免探测一键直转；也支持磁力链、ED2K、.torrent 探测与高级挑集"
       width="672px"
     >
       <div className="space-y-5">
@@ -319,7 +494,7 @@ export default function SmartLinkSubmitDialog({
               id="smart-link-input"
               rows={3}
               value={rawInput}
-              onChange={(e) => setRawInput(e.target.value)}
+              onChange={(e) => handleInputChange(e.target.value)}
               placeholder="magnet:?xt=urn:btih:... / ed2k://|file|... / https://.../xxx.torrent / https://115cdn.com/s/... 访问码: abcd"
               className="w-full rounded-xl border border-input bg-background/70 px-3 py-2 text-xs font-mono leading-relaxed focus:outline-none focus:ring-2 focus:ring-primary/40"
             />
@@ -328,15 +503,108 @@ export default function SmartLinkSubmitDialog({
             <Input
               value={receiveCode}
               onChange={(e) => setReceiveCode(e.target.value)}
-              placeholder="提取码（可选，115 文案自动提取）"
+              placeholder={detected115?.receiveCode ? `已自动提取：${detected115.receiveCode}` : "提取码（可选，115 文案自动提取）"}
               className="h-9 w-full sm:w-56 text-xs"
             />
-            <Button size="sm" onClick={handleInspect} disabled={inspecting} className="w-full sm:w-auto shrink-0 gap-1.5">
-              {inspecting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
-              {inspecting ? "正在探测..." : "探测解析"}
-            </Button>
+            {detected115 ? (
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <Button
+                  size="sm"
+                  onClick={handleDirect115Transfer}
+                  disabled={quickSubmitting || inspecting || (metaLoaded && shareStorages.length === 0)}
+                  className="w-full sm:w-auto shrink-0 gap-1.5"
+                >
+                  {quickSubmitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />}
+                  {quickSubmitting ? "正在直转..." : "一键直接转存"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={handleInspect}
+                  disabled={inspecting || quickSubmitting}
+                  className="w-full sm:w-auto shrink-0 gap-1.5"
+                >
+                  {inspecting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+                  {inspecting ? "正在探测..." : "高级探测（挑集/建订阅）"}
+                </Button>
+              </div>
+            ) : (
+              <Button size="sm" onClick={handleInspect} disabled={inspecting} className="w-full sm:w-auto shrink-0 gap-1.5">
+                {inspecting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+                {inspecting ? "正在探测..." : "探测解析"}
+              </Button>
+            )}
           </div>
         </div>
+
+        {/* Fast direct 115 transfer panel (zero extra 115 probe requests) */}
+        {detected115 && !inspected && (
+          <div className="rounded-2xl border border-primary/35 bg-primary/5 p-4 space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="primary" className="gap-1">
+                <Share2 className="h-3 w-3" />
+                115 分享快速直转
+              </Badge>
+              <Badge variant="success" className="text-[10px]">
+                零探测请求
+              </Badge>
+              {detected115.receiveCode && (
+                <Badge variant="outline" className="font-mono text-[10px]">
+                  提取码：{detected115.receiveCode}
+                </Badge>
+              )}
+              {sharePipelineFlags.autoOrganize && (
+                <Badge variant="teal" className="text-[10px]">
+                  自动识别整理
+                </Badge>
+              )}
+              {sharePipelineFlags.autoStrm && (
+                <Badge variant="outline" className="text-[10px]">
+                  自动生成 STRM
+                </Badge>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground leading-relaxed">
+              默认直接整包转存至网盘收件箱，不递归扫描分享目录也不提前锁定 TMDB，交由后端完整识别重命名引擎自动归档；如需挑集转存或顺手建追更订阅，可点击上方「高级探测」。
+            </p>
+            {metaLoaded && shareStorages.length === 0 ? (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-300 flex items-start gap-1.5">
+                <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                <span>尚未配置支持分享转存的 115 存储账号，请先在存储配置中添加 115 驱动。</span>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <Label className="text-xs">目标网盘账号</Label>
+                  {shareStorages.length > 1 ? (
+                    <Select value={storageID} onValueChange={setStorageID}>
+                      <SelectTrigger className="h-9 text-xs">
+                        <SelectValue placeholder="选择 115 存储" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {shareStorages.map((st) => (
+                          <SelectItem key={st.id} value={st.id}>
+                            {st.name || st.id}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  ) : (
+                    <div className="flex h-9 items-center rounded-md border border-border/60 bg-background/60 px-3 text-xs text-foreground">
+                      {shareStorages[0]?.name || shareStorages[0]?.id || "默认 115 存储"}
+                    </div>
+                  )}
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs">网盘收件箱</Label>
+                  <div className="flex h-9 items-center rounded-md border border-border/60 bg-muted/30 px-3 text-xs font-mono text-muted-foreground">
+                    {defaultInboxPath}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Inspect Result */}
         {inspected && (
@@ -381,18 +649,42 @@ export default function SmartLinkSubmitDialog({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-medium text-muted-foreground flex items-center gap-1.5">
                     <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" />
-                    TMDB 识别预览（点击切换匹配项）
+                    TMDB 识别预览（点击切换或取消锁定）
                   </span>
-                  <label className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={createSub}
-                      onChange={(e) => setCreateSub(e.target.checked)}
-                      className="shrink-0 rounded border-input accent-primary"
-                    />
-                    同时创建追更订阅
-                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={selectedTMDBIdx < 0 ? "default" : "outline"}
+                      className="h-6 px-2 text-[10.5px]"
+                      onClick={() => {
+                        setSelectedTMDBIdx(-1)
+                        setCreateSub(false)
+                      }}
+                    >
+                      不锁定（交由整理器识别）
+                    </Button>
+                    <label
+                      className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs select-none ${
+                        selectedTMDB ? "cursor-pointer" : "opacity-50 cursor-not-allowed"
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={!selectedTMDB}
+                        checked={Boolean(createSub && selectedTMDB)}
+                        onChange={(e) => setCreateSub(e.target.checked)}
+                        className="shrink-0 rounded border-input accent-primary"
+                      />
+                      同时创建追更订阅
+                    </label>
+                  </div>
                 </div>
+                {selectedTMDBIdx < 0 && (
+                  <div className="rounded-xl border border-border/60 bg-muted/30 px-3 py-1.5 text-[11px] text-muted-foreground">
+                    当前未锁定 TMDB，提交后将由后端完整识别重命名流水线自动匹配。
+                  </div>
+                )}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {inspected.tmdb_candidates.map((cand, idx) => {
                     const active = idx === selectedTMDBIdx
@@ -400,7 +692,14 @@ export default function SmartLinkSubmitDialog({
                       <button
                         key={`${cand.kind}-${cand.tmdb_id}`}
                         type="button"
-                        onClick={() => setSelectedTMDBIdx(idx)}
+                        onClick={() => {
+                          if (active) {
+                            setSelectedTMDBIdx(-1)
+                            setCreateSub(false)
+                          } else {
+                            setSelectedTMDBIdx(idx)
+                          }
+                        }}
                         className={`text-left rounded-xl border p-2.5 transition-all ${
                           active
                             ? "border-primary/70 bg-primary/10 shadow-sm"
@@ -449,6 +748,15 @@ export default function SmartLinkSubmitDialog({
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      className="h-6 px-2 text-[10.5px]"
+                      onClick={() => toggleAllItems(selectedCount < planItems.length)}
+                    >
+                      {selectedCount < planItems.length ? "全选" : "全不选"}
+                    </Button>
                     {planSummary.extrasCount > 0 && (
                       <Button
                         type="button"
@@ -652,11 +960,28 @@ export default function SmartLinkSubmitDialog({
             </div>
 
             {/* Footer submit */}
-            <div className="flex items-center justify-end gap-2 pt-2">
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
               <Button variant="outline" size="sm" onClick={() => onOpenChange(false)}>
                 取消
               </Button>
-              <Button size="sm" onClick={handleSubmit} disabled={submitting || !target} className="gap-1.5">
+              {inspected.kind === "cloud_share" && detected115 && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleDirect115Transfer}
+                  disabled={quickSubmitting || submitting}
+                  className="gap-1.5"
+                >
+                  {quickSubmitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />}
+                  忽略探测直接整包转存
+                </Button>
+              )}
+              <Button
+                size="sm"
+                onClick={handleSubmit}
+                disabled={submitting || quickSubmitting || !target || (planItems.length > 0 && selectedCount === 0)}
+                className="gap-1.5"
+              >
                 {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
                 {submitting ? "提交中..." : "确认提交"}
               </Button>
@@ -664,10 +989,10 @@ export default function SmartLinkSubmitDialog({
           </div>
         )}
 
-        {!inspected && (
+        {!inspected && !detected115 && (
           <div className="rounded-2xl border border-dashed border-border/70 p-6 text-center text-xs text-muted-foreground space-y-2">
             <CheckCircle2 className="h-6 w-6 mx-auto text-primary/60" />
-            <div>支持直接粘贴一整段 115 分享文案（自动提取链接与访问码），或粘贴磁力链 / ED2K / .torrent URL。</div>
+            <div>支持直接粘贴一整段 115 分享文案（免探测一键直转，自动提取访问码），或粘贴磁力链 / ED2K / .torrent URL。</div>
           </div>
         )}
       </div>
