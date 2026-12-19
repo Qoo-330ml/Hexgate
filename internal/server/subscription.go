@@ -32,6 +32,16 @@ func newSubscriptionServiceForRequest() (*subscription.Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newSubscriptionServiceWithConfig(cfg)
+}
+
+func newSubscriptionServiceWithConfig(cfg *gcfg.Config) (*subscription.Service, error) {
+	if store == nil {
+		return nil, errors.New("数据库未初始化")
+	}
+	if cfg == nil {
+		return nil, errors.New("配置未初始化")
+	}
 	var tmdbClient *organizer.TMDBClient
 	if strings.TrimSpace(cfg.Organizer.TMDBAPIKey) != "" {
 		tmdbClient = organizer.NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)

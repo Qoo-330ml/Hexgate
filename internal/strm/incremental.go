@@ -238,7 +238,7 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 		}
 		return nil, false, nil
 	}
-	// Snapshot state maps outside lock so polling and I/O never block other tasks.
+	// 仅读取轻量标量字段后立即释放锁，避免在零变更或无关事件轮询时克隆上万条 dirMap/fileMap。
 	cursor := state.cursor
 	cleanRoot := state.cleanRoot
 	effectiveGen := bindingGeneration
@@ -246,14 +246,6 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 		effectiveGen = state.bindingGeneration
 	}
 	persistence := t.persistence
-	nextDirs := make(map[string]string, len(state.dirMap))
-	for k, v := range state.dirMap {
-		nextDirs[k] = v
-	}
-	nextFiles := make(map[string]string, len(state.fileMap))
-	for k, v := range state.fileMap {
-		nextFiles[k] = v
-	}
 	t.mu.Unlock()
 
 	startTime := time.Now()
@@ -300,6 +292,80 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 			}
 		}
 	}
+
+	advanceCursorOnly := func() (*GenerateStats, bool, error) {
+		nextCursor := strings.TrimSpace(page.Cursor)
+		if nextCursor == "" {
+			nextCursor = cursor
+		}
+		t.mu.Lock()
+		if cur, ok := t.states[key]; ok && cur != nil {
+			cur.cursor = nextCursor
+			if effectiveGen > 0 {
+				cur.bindingGeneration = effectiveGen
+			}
+		}
+		t.mu.Unlock()
+		if persistence != nil && strings.TrimSpace(driverName) != "" {
+			_ = persistence.SaveCursorState(strings.TrimSpace(driverName), effectiveGen, nextCursor, 0)
+		}
+		if log != nil {
+			log("增量事件检查完成：无目标目录变更（仅 1 次请求，跳过全量扫描）")
+		}
+		return &GenerateStats{
+			Incremental: true,
+			Duration:    time.Since(startTime).Round(time.Millisecond),
+		}, true, nil
+	}
+
+	// Fast path 1: 本次轮询完全无待处理事件，零 map 克隆直接推进游标。
+	if len(activeChanges) == 0 {
+		return advanceCursorOnly()
+	}
+
+	// Fast path 2: 先在锁内 O(len(activeChanges)) 检查是否有任意事件落在本任务子树中；
+	// 仅在真正命中本任务子树时才克隆 dirMap/fileMap，避免同账号多任务间互相触发全量 map 拷贝。
+	t.mu.Lock()
+	curState := t.states[key]
+	if curState == nil || curState.rootCID == "" {
+		t.mu.Unlock()
+		return nil, false, nil
+	}
+	touchesSubtree := false
+	for _, ch := range activeChanges {
+		if ch.IsDir {
+			if _, ok := curState.dirMap[ch.ParentID]; ok {
+				touchesSubtree = true
+				break
+			}
+			if _, ok := curState.dirMap[ch.RemoteID]; ok {
+				touchesSubtree = true
+				break
+			}
+			continue
+		}
+		if _, ok := curState.fileMap[ch.RemoteID]; ok {
+			touchesSubtree = true
+			break
+		}
+		if _, ok := curState.dirMap[ch.ParentID]; ok {
+			touchesSubtree = true
+			break
+		}
+	}
+	if !touchesSubtree {
+		t.mu.Unlock()
+		return advanceCursorOnly()
+	}
+	nextDirs := make(map[string]string, len(curState.dirMap))
+	for k, v := range curState.dirMap {
+		nextDirs[k] = v
+	}
+	nextFiles := make(map[string]string, len(curState.fileMap))
+	for k, v := range curState.fileMap {
+		nextFiles[k] = v
+	}
+	t.mu.Unlock()
 
 	addedMediaByPath := make(map[string]MediaEntry)
 	addedMetaByPath := make(map[string]MediaEntry)
@@ -566,6 +632,7 @@ func (t *IncrementalTracker) RecordAddedEntries(driverName, rootPath, outputDir 
 	defer cancel()
 	resolvedDirs := make(map[string]string)
 	resolvedFiles := make(map[string]string)
+	checkedParents := make(map[string]bool)
 	for _, entry := range entries {
 		p := cleanRemotePath(entry.Path)
 		if mapped, ok := remapEntryPathToRoot(p, cleanRoot); ok {
@@ -573,11 +640,16 @@ func (t *IncrementalTracker) RecordAddedEntries(driverName, rootPath, outputDir 
 		} else {
 			continue
 		}
+		parent := cleanRemotePath(filepath.Dir(p))
 		if f, err := drv.GetFileByPath(ctx, p); err == nil && f != nil && f.ID != "" && !f.IsDir() {
 			resolvedFiles[f.ID] = p
+			if f.CID != "" && parent != "" && parent != "." {
+				resolvedDirs[f.CID] = parent
+				checkedParents[parent] = true
+			}
 		}
-		parent := cleanRemotePath(filepath.Dir(p))
-		if parent != "" && parent != "." {
+		if parent != "" && parent != "." && !checkedParents[parent] {
+			checkedParents[parent] = true
 			if d, err := drv.GetFileByPath(ctx, parent); err == nil && d != nil && d.ID != "" && d.IsDir() {
 				resolvedDirs[d.ID] = parent
 			}

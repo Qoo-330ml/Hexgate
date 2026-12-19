@@ -110,6 +110,55 @@ func (s *UploadRecordStore) GetLatestReusableForTarget(db *gorm.DB, taskName, dr
 	return s.getLatestReusable(db, taskName, driverName, filePath, remotePath, true, fileSize)
 }
 
+// ListLatestReusableForTarget 批量查询多个本地路径对应的最新可复用上传记录，消除大目录上传时的 N+1 查询。
+func (s *UploadRecordStore) ListLatestReusableForTarget(db *gorm.DB, taskName, driverName, remotePath string, fileSizes map[string]int64) (map[string]*UploadRecord, error) {
+	result := make(map[string]*UploadRecord)
+	if db == nil || len(fileSizes) == 0 {
+		return result, nil
+	}
+	paths := make([]string, 0, len(fileSizes))
+	for p := range fileSizes {
+		paths = append(paths, p)
+	}
+	wantRemote := normalizeUploadRecordRemotePath(remotePath)
+	wantDriver := strings.TrimSpace(driverName)
+
+	const chunkSize = 200
+	for start := 0; start < len(paths); start += chunkSize {
+		end := start + chunkSize
+		if end > len(paths) {
+			end = len(paths)
+		}
+		var records []UploadRecord
+		err := db.Where(
+			"task_name = ? AND file_path IN ? AND sha1 <> ? AND (status = ? OR (status = ? AND message LIKE ?))",
+			taskName, paths[start:end], "", "uploaded", "skipped", "%SHA1匹配%",
+		).Order("created_at DESC, id DESC").Find(&records).Error
+		if err != nil {
+			return nil, err
+		}
+		for i := range records {
+			r := records[i]
+			if _, exists := result[r.FilePath]; exists {
+				continue
+			}
+			wantSize, ok := fileSizes[r.FilePath]
+			if !ok || r.FileSize != wantSize {
+				continue
+			}
+			if normalizeUploadRecordRemotePath(r.RemotePath) != wantRemote {
+				continue
+			}
+			if wantDriver != "" && !strings.EqualFold(strings.TrimSpace(r.DriverName), wantDriver) {
+				continue
+			}
+			cp := r
+			result[r.FilePath] = &cp
+		}
+	}
+	return result, nil
+}
+
 func (s *UploadRecordStore) getLatestReusable(db *gorm.DB, taskName, driverName, filePath, remotePath string, matchRemote bool, fileSize int64) (*UploadRecord, error) {
 	var records []UploadRecord
 	err := db.Where(

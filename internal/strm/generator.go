@@ -415,14 +415,10 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 	}
 	preferPickCode := !isCustomStorage && strmFormat == "pickcode"
 
-	seen := make(map[string]bool)
-	allMedia := make([]MediaEntry, 0, len(entries))
-	observed := make([]ObservedFile, 0, len(entries))
+	seen := make(map[string]bool, len(entries))
+	normalizedEntries := make([]MediaEntry, 0, len(entries))
+	missingByParent := make(map[string]int)
 	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			stats.Failed++
-			return stats, err
-		}
 		entry.Path = cleanRemotePath(entry.Path)
 		if entry.Path == "" {
 			continue
@@ -444,17 +440,57 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 		if isCustomStorage && entry.StorageName == "" {
 			entry.StorageName = strings.TrimSpace(task.StorageName)
 		}
+		normalizedEntries = append(normalizedEntries, entry)
+		if preferPickCode && entry.PickCode == "" {
+			if parentDir := remoteDir(entry.Path); parentDir != "" {
+				missingByParent[parentDir]++
+			}
+		}
+	}
+
+	listedDirChildren := make(map[string][]vfs.File)
+	listedParentTried := make(map[string]bool)
+	resolvedFilesByPath := make(map[string]*vfs.File)
+
+	allMedia := make([]MediaEntry, 0, len(normalizedEntries))
+	observed := make([]ObservedFile, 0, len(normalizedEntries))
+	for _, entry := range normalizedEntries {
+		if err := ctx.Err(); err != nil {
+			stats.Failed++
+			return stats, err
+		}
 		obs := ObservedFile{
 			Path:     entry.Path,
 			Name:     filepath.Base(entry.Path),
 			PickCode: strings.TrimSpace(entry.PickCode),
 		}
 		if preferPickCode && entry.PickCode == "" {
-			file, err := drv.GetFileByPath(ctx, entry.Path)
-			if err != nil {
-				stats.Failed++
-				log("获取 PickCode 失败 %s：%v", entry.Path, err)
-				continue
+			parentDir := remoteDir(entry.Path)
+			if parentDir != "" && !listedParentTried[parentDir] && (missingByParent[parentDir] >= 2 || task.DownloadMetadata) {
+				listedParentTried[parentDir] = true
+				if dirFile, dErr := drv.GetFileByPath(ctx, parentDir); dErr == nil && dirFile != nil && dirFile.IsDir() {
+					if children, lErr := drv.ListFiles(ctx, dirFile.ID); lErr == nil && len(children) > 0 {
+						listedDirChildren[parentDir] = children
+						for i := range children {
+							ch := children[i]
+							resolvedFilesByPath[joinRemotePath(parentDir, ch.Name)] = &ch
+						}
+					}
+				}
+			}
+
+			file := resolvedFilesByPath[entry.Path]
+			if file == nil {
+				var err error
+				file, err = drv.GetFileByPath(ctx, entry.Path)
+				if err != nil {
+					stats.Failed++
+					log("获取 PickCode 失败 %s：%v", entry.Path, err)
+					continue
+				}
+				if file != nil {
+					resolvedFilesByPath[entry.Path] = file
+				}
 			}
 			if file == nil || file.IsDir() {
 				stats.Failed++
@@ -503,13 +539,18 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 				continue
 			}
 			checkedDirs[parentDir] = true
-			dirFile, dErr := drv.GetFileByPath(ctx, parentDir)
-			if dErr != nil || dirFile == nil || !dirFile.IsDir() {
-				continue
-			}
-			children, lErr := drv.ListFiles(ctx, dirFile.ID)
-			if lErr != nil {
-				continue
+			children, cached := listedDirChildren[parentDir]
+			if !cached {
+				dirFile, dErr := drv.GetFileByPath(ctx, parentDir)
+				if dErr != nil || dirFile == nil || !dirFile.IsDir() {
+					continue
+				}
+				var lErr error
+				children, lErr = drv.ListFiles(ctx, dirFile.ID)
+				if lErr != nil {
+					continue
+				}
+				listedDirChildren[parentDir] = children
 			}
 			for _, ch := range children {
 				if ch.IsDir() || !IsMediaFile(ch.Name, cfg.MetadataExtMap) {

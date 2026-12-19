@@ -860,6 +860,10 @@ func (b *serverDeliveryBackend) resolvePlaybackStrmTasks(task gcfg.OrganizerTask
 }
 
 func (b *serverDeliveryBackend) resolveCloudOfflineTarget(storageID, reqSavePath string, hint subscription.MediaPipelineHint) (int, gcfg.OrganizerTask, string) {
+	return b.resolveCloudOfflineTargetWithDriver(storageID, "", reqSavePath, hint)
+}
+
+func (b *serverDeliveryBackend) resolveCloudOfflineTargetWithDriver(storageID, resolvedDriverName, reqSavePath string, hint subscription.MediaPipelineHint) (int, gcfg.OrganizerTask, string) {
 	savePath := gcfg.DefaultTransferInboxDir
 	taskIndex := -1
 	var task gcfg.OrganizerTask
@@ -874,7 +878,10 @@ func (b *serverDeliveryBackend) resolveCloudOfflineTarget(storageID, reqSavePath
 		}
 	}
 	if taskIndex < 0 {
-		_, driverName, _ := b.resolveStorageDriver(storageID)
+		driverName := strings.TrimSpace(resolvedDriverName)
+		if driverName == "" {
+			_, driverName, _ = b.resolveStorageDriver(storageID)
+		}
 		if idx, matched, findErr := findOrganizerTaskBySourcePathForDriver(b.cfg, savePath, driverName); findErr == nil {
 			taskIndex = idx
 			task = matched
@@ -889,7 +896,7 @@ func (b *serverDeliveryBackend) SubmitCloudOffline(ctx context.Context, req subs
 		return "", err
 	}
 	dirID := "0"
-	_, _, savePath := b.resolveCloudOfflineTarget(req.StorageID, req.SavePath, req.PipelineHint)
+	_, _, savePath := b.resolveCloudOfflineTargetWithDriver(req.StorageID, resolvedName, req.SavePath, req.PipelineHint)
 	if savePath != "" && savePath != "/" {
 		if vfsDrv, ok := drv.(vfs.Driver); ok {
 			entry, statErr := ensureRemoteDirPath(ctx, vfsDrv, savePath)
@@ -1003,7 +1010,8 @@ func (b *serverDeliveryBackend) CompleteCloudOfflinePipeline(ctx context.Context
 	if b.cfg == nil || store == nil {
 		return 0, nil
 	}
-	taskIndex, task, savePath := b.resolveCloudOfflineTarget(req.StorageID, req.SavePath, req.PipelineHint)
+	_, driverName, _ := b.resolveStorageDriver(req.StorageID)
+	taskIndex, task, savePath := b.resolveCloudOfflineTargetWithDriver(req.StorageID, driverName, req.SavePath, req.PipelineHint)
 	if taskIndex < 0 || !task.Enabled {
 		return 0, nil
 	}
@@ -1011,7 +1019,6 @@ func (b *serverDeliveryBackend) CompleteCloudOfflinePipeline(ctx context.Context
 	if itemName == "" {
 		return 0, fmt.Errorf("云端离线完成但驱动未返回落地文件名，无法安全构建锁定快照")
 	}
-	_, driverName, _ := b.resolveStorageDriver(req.StorageID)
 	strmTasks := req.PipelineHint.StrmTaskIndexes
 	if len(strmTasks) == 0 {
 		strmTasks = b.resolvePlaybackStrmTasks(task, req.PipelineHint.PlaybackStorageID, driverName)
@@ -1117,9 +1124,17 @@ type cloudOffline115Snapshot struct {
 	exhausted bool
 }
 
+type cloudOfflinePageCall struct {
+	done  chan struct{}
+	tasks []cloudOffline115Task
+	err   error
+}
+
 type cloudOffline115Bucket struct {
-	mu       sync.Mutex
-	snapshot *cloudOffline115Snapshot
+	mu         sync.Mutex
+	generation uint64
+	snapshot   *cloudOffline115Snapshot
+	inflight   map[int]*cloudOfflinePageCall
 }
 
 type cloudOffline115ListCache struct {
@@ -1148,7 +1163,9 @@ func (c *cloudOffline115ListCache) bucket(key string) *cloudOffline115Bucket {
 	}
 	b, ok := c.buckets[key]
 	if !ok {
-		b = &cloudOffline115Bucket{}
+		b = &cloudOffline115Bucket{
+			inflight: make(map[int]*cloudOfflinePageCall),
+		}
 		c.buckets[key] = b
 	}
 	return b
@@ -1160,6 +1177,7 @@ func (c *cloudOffline115ListCache) invalidate(key string) {
 	}
 	b := c.bucket(key)
 	b.mu.Lock()
+	b.generation++
 	b.snapshot = nil
 	b.mu.Unlock()
 }
@@ -1174,49 +1192,89 @@ func (c *cloudOffline115ListCache) getPage(
 		return nil, true, nil
 	}
 	b := c.bucket(key)
-	b.mu.Lock()
-	defer b.mu.Unlock()
 
-	now := time.Now()
-	if c.nowFn != nil {
-		now = c.nowFn()
-	}
-	if b.snapshot == nil || now.Sub(b.snapshot.fetchedAt) >= c.ttl {
-		b.snapshot = &cloudOffline115Snapshot{fetchedAt: now}
-	}
-	snap := b.snapshot
-	if page <= len(snap.pages) {
-		return snap.pages[page-1], snap.exhausted && page == len(snap.pages), nil
-	}
-	if snap.exhausted {
-		return nil, true, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
-	}
-
-	// Fill any intermediate page gap sequentially so pages[page-1] always aligns with page.
-	for nextPage := len(snap.pages) + 1; nextPage <= page; nextPage++ {
-		tasks, err := fetchFn(ctx, nextPage)
-		if err != nil {
-			if len(snap.pages) == 0 {
-				b.snapshot = nil
-			}
+	for {
+		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
-		if len(tasks) == 0 {
-			snap.exhausted = true
+
+		b.mu.Lock()
+		now := time.Now()
+		if c.nowFn != nil {
+			now = c.nowFn()
+		}
+		if b.snapshot == nil || now.Sub(b.snapshot.fetchedAt) >= c.ttl {
+			b.generation++
+			b.snapshot = &cloudOffline115Snapshot{fetchedAt: now}
+		}
+		snap := b.snapshot
+		gen := b.generation
+		if page <= len(snap.pages) {
+			res := snap.pages[page-1]
+			exh := snap.exhausted && page == len(snap.pages)
+			b.mu.Unlock()
+			return res, exh, nil
+		}
+		if snap.exhausted {
+			b.mu.Unlock()
 			return nil, true, nil
 		}
-		snap.pages = append(snap.pages, tasks)
-		if len(tasks) < 20 {
-			snap.exhausted = true
-			if nextPage < page {
-				return nil, true, nil
+
+		nextPage := len(snap.pages) + 1
+		if b.inflight == nil {
+			b.inflight = make(map[int]*cloudOfflinePageCall)
+		}
+		if existing, waiting := b.inflight[nextPage]; waiting {
+			b.mu.Unlock()
+			select {
+			case <-existing.done:
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			}
+			if existing.err != nil {
+				return nil, false, existing.err
+			}
+			continue
+		}
+
+		call := &cloudOfflinePageCall{done: make(chan struct{})}
+		b.inflight[nextPage] = call
+		b.mu.Unlock()
+
+		// 网络 RPC 完全在无锁状态下执行，避免阻塞并发查询或 SubmitCloudOffline 的即时 invalidate。
+		tasks, err := fetchFn(ctx, nextPage)
+
+		b.mu.Lock()
+		if b.inflight[nextPage] == call {
+			delete(b.inflight, nextPage)
+		}
+		call.tasks = tasks
+		call.err = err
+		invalidated := b.generation != gen || b.snapshot != snap
+		if err != nil {
+			if !invalidated && len(snap.pages) == 0 {
+				b.snapshot = nil
+			}
+		} else if !invalidated {
+			if len(tasks) == 0 {
+				snap.exhausted = true
+			} else if len(snap.pages) == nextPage-1 {
+				snap.pages = append(snap.pages, tasks)
+				if len(tasks) < 20 {
+					snap.exhausted = true
+				}
 			}
 		}
+		close(call.done)
+		b.mu.Unlock()
+
+		if err != nil {
+			return nil, false, err
+		}
+		if invalidated && nextPage == page {
+			return tasks, len(tasks) < 20, nil
+		}
 	}
-	return snap.pages[page-1], snap.exhausted, nil
 }
 
 var cloudOffline115Cache = newCloudOffline115ListCache(cloudOffline115CacheTTL)
@@ -1785,10 +1843,11 @@ func (b *serverDeliveryBackend) uploadStagedDirDirectly(
 				Emit(store)
 		} else {
 			outcome.PipelineJobID = pipeJob.ID
+			recs := make([]database.OrganizerRecord, 0, len(uploadedEntries))
 			for _, item := range uploadedEntries {
 				pf := item.plan
 				targetPath := strings.Trim(strings.TrimSpace(pf.RemoteTargetPath), "/")
-				rec := &database.OrganizerRecord{
+				recs = append(recs, database.OrganizerRecord{
 					TaskIndex:          taskIndex,
 					TaskName:           task.Name,
 					PipelineJobID:      pipeJob.ID,
@@ -1810,13 +1869,26 @@ func (b *serverDeliveryBackend) uploadStagedDirDirectly(
 					IdentityConfidence: pf.Confidence,
 					FileSize:           item.fileSize,
 					Message:            "PT 硬链直传已规范命名",
-				}
-				if rErr := store.CreateOrganizerRecord(rec); rErr != nil {
-					hexlog.New("warn", "subscription", "sub.pt_direct_record_failed").
-						Narrative("写入 PT 硬链直传整理记录失败：「%s」", pf.RemoteFileName).
-						Group("文件", hexlog.Mono("文件名", pf.RemoteFileName)).
-						Error(rErr).
-						Emit(store)
+				})
+			}
+			if len(recs) > 0 {
+				if store.DB != nil {
+					if rErr := store.DB.CreateInBatches(&recs, 100).Error; rErr != nil {
+						hexlog.New("warn", "subscription", "sub.pt_direct_record_failed").
+							Narrative("批量写入 PT 硬链直传整理记录失败（共 %d 条）", len(recs)).
+							Error(rErr).
+							Emit(store)
+					}
+				} else {
+					for i := range recs {
+						if rErr := store.CreateOrganizerRecord(&recs[i]); rErr != nil {
+							hexlog.New("warn", "subscription", "sub.pt_direct_record_failed").
+								Narrative("写入 PT 硬链直传整理记录失败：「%s」", recs[i].TargetName).
+								Group("文件", hexlog.Mono("文件名", recs[i].TargetName)).
+								Error(rErr).
+								Emit(store)
+						}
+					}
 				}
 			}
 			if mErr := markMediaPipelineTransferred(pipeJob.ID, 0, false, autoSTRM); mErr != nil {
@@ -1950,44 +2022,88 @@ func (b *serverDeliveryBackend) CancelSubscriptionInflight(ctx context.Context, 
 	if store == nil || subscriptionID == 0 {
 		return
 	}
+	jobIDSet := make(map[uint]struct{})
 	if jobs, err := store.ListActiveMediaPipelineJobsBySubscription(subscriptionID); err == nil {
 		for _, job := range jobs {
-			_ = store.UpdateMediaPipelineJob(job.ID, map[string]any{
-				"status":        database.MediaPipelineStatusCancelled,
-				"error_code":    "SUBSCRIPTION_DELETED",
-				"error_message": "所属订阅已被删除，已取消在途媒体流水线",
-			})
-			_ = store.FailShareTransferSnapshotsByPipelineJob(job.ID)
+			if job.ID > 0 {
+				jobIDSet[job.ID] = struct{}{}
+			}
 		}
 	}
 	// Also release any active snapshots bound via wanted items whose pipeline job had SubscriptionID=0 (legacy).
 	if store.DB != nil {
-		var wanted []database.SubscriptionWantedItem
-		if err := store.DB.Where("subscription_id = ? AND pipeline_job_id IS NOT NULL AND pipeline_job_id > 0", subscriptionID).Find(&wanted).Error; err == nil {
-			for _, w := range wanted {
-				if w.PipelineJobID != nil && *w.PipelineJobID > 0 {
-					_ = store.UpdateMediaPipelineJob(*w.PipelineJobID, map[string]any{
-						"status":        database.MediaPipelineStatusCancelled,
-						"error_code":    "SUBSCRIPTION_DELETED",
-						"error_message": "所属订阅已被删除，已取消在途媒体流水线",
-					})
-					_ = store.FailShareTransferSnapshotsByPipelineJob(*w.PipelineJobID)
+		var wantedJobIDs []uint
+		if err := store.DB.Model(&database.SubscriptionWantedItem{}).
+			Where("subscription_id = ? AND pipeline_job_id IS NOT NULL AND pipeline_job_id > 0", subscriptionID).
+			Pluck("pipeline_job_id", &wantedJobIDs).Error; err == nil {
+			for _, id := range wantedJobIDs {
+				if id > 0 {
+					jobIDSet[id] = struct{}{}
 				}
 			}
 		}
+	}
+
+	if len(jobIDSet) > 0 {
+		jobIDs := make([]uint, 0, len(jobIDSet))
+		for id := range jobIDSet {
+			jobIDs = append(jobIDs, id)
+		}
+		if store.DB != nil {
+			_ = store.DB.Model(&database.MediaPipelineJob{}).
+				Where("id IN ?", jobIDs).
+				Updates(map[string]any{
+					"status":        database.MediaPipelineStatusCancelled,
+					"error_code":    "SUBSCRIPTION_DELETED",
+					"error_message": "所属订阅已被删除，已取消在途媒体流水线",
+				}).Error
+			_ = store.DB.Model(&database.ShareTransferSnapshot{}).
+				Where("pipeline_job_id IN ? AND status IN ?", jobIDs, []string{"pending", "processing"}).
+				Update("status", "failed").Error
+		} else {
+			for _, id := range jobIDs {
+				_ = store.UpdateMediaPipelineJob(id, map[string]any{
+					"status":        database.MediaPipelineStatusCancelled,
+					"error_code":    "SUBSCRIPTION_DELETED",
+					"error_message": "所属订阅已被删除，已取消在途媒体流水线",
+				})
+				_ = store.FailShareTransferSnapshotsByPipelineJob(id)
+			}
+		}
+	}
+
+	if store.DB != nil {
 		var attempts []database.SubscriptionAttempt
-		if err := store.DB.Where("subscription_id = ? AND method = ? AND owned_by_hexgate = ? AND info_hash != '' AND status IN ?",
-			subscriptionID, "pt_upload", true,
-			[]string{database.AttemptStatusSubmitting, database.AttemptStatusActive, database.AttemptStatusTrial, database.AttemptStatusReplacementPending}).
+		if err := store.DB.Select("downloader_id", "info_hash").
+			Where("subscription_id = ? AND method = ? AND owned_by_hexgate = ? AND info_hash != '' AND status IN ?",
+				subscriptionID, "pt_upload", true,
+				[]string{database.AttemptStatusSubmitting, database.AttemptStatusActive, database.AttemptStatusTrial, database.AttemptStatusReplacementPending}).
 			Find(&attempts).Error; err == nil && len(attempts) > 0 {
-			dlBackend := &serverDownloaderCatalog{cfg: b.cfg}
+			hashesByDL := make(map[string][]string)
+			seenHashByDL := make(map[string]map[string]struct{})
 			for _, att := range attempts {
-				if strings.TrimSpace(att.DownloaderID) != "" && strings.TrimSpace(att.InfoHash) != "" {
-					_, _ = dlBackend.DeleteTasks(ctx, att.DownloaderID, vfsplugin.DownloaderDeleteRequest{
-						Hashes:      []string{att.InfoHash},
-						DeleteFiles: true,
-					})
+				dlID := strings.TrimSpace(att.DownloaderID)
+				hash := strings.TrimSpace(att.InfoHash)
+				if dlID == "" || hash == "" {
+					continue
 				}
+				seen := seenHashByDL[dlID]
+				if seen == nil {
+					seen = make(map[string]struct{})
+					seenHashByDL[dlID] = seen
+				}
+				if _, dup := seen[hash]; dup {
+					continue
+				}
+				seen[hash] = struct{}{}
+				hashesByDL[dlID] = append(hashesByDL[dlID], hash)
+			}
+			dlBackend := &serverDownloaderCatalog{cfg: b.cfg}
+			for dlID, hashes := range hashesByDL {
+				_, _ = dlBackend.DeleteTasks(ctx, dlID, vfsplugin.DownloaderDeleteRequest{
+					Hashes:      hashes,
+					DeleteFiles: true,
+				})
 			}
 		}
 	}
@@ -2047,10 +2163,14 @@ type subscriptionWorker struct {
 }
 
 var (
-	subWorkerMu          sync.Mutex
-	subWorker            *subscriptionWorker
-	subscriptionTickMu   sync.Mutex
-	subscriptionPTPollMu sync.Mutex
+	subWorkerMu              sync.Mutex
+	subWorker                *subscriptionWorker
+	subscriptionTickMu       sync.Mutex
+	subscriptionPTPollMu     sync.Mutex
+	subscriptionMetaRefreshMu sync.Mutex
+	subscriptionFeedPollMu   sync.Mutex
+	subscriptionShareWatchMu sync.Mutex
+	subscriptionActiveSearchMu sync.Mutex
 )
 
 func startSubscriptionWorker() {
@@ -2140,7 +2260,7 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 			if err != nil || store == nil {
 				continue
 			}
-			svc, err := newSubscriptionServiceForRequest()
+			svc, err := newSubscriptionServiceWithConfig(cfg)
 			if err != nil {
 				continue
 			}
@@ -2160,87 +2280,105 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 			shareEvery := time.Duration(maxInt(cfg.Subscription.ShareWatchIntervalMinutes, 10)) * time.Minute
 			searchEvery := time.Duration(maxInt(cfg.Subscription.ActiveSearchIntervalMin, 5)) * time.Minute
 
-			if !subscriptionTickMu.TryLock() {
-				continue
-			}
-			func() {
-				defer subscriptionTickMu.Unlock()
-				_ = svc.RecoverStuckDeliveries(ctx)
-				if now.Sub(lastOfflineChk) >= 2*time.Minute {
-					lastOfflineChk = now
-					if _, timedOut, _ := svc.PollCloudOfflineAttempts(ctx); timedOut > 0 {
-						hexlog.New("error", "subscription", "sub.cloud_offline_failed").
-							Narrative("有 %d 个订阅云端离线任务失败或超时，已拉黑并释放工单回退后续通道", timedOut).
-							Metric("失败/超时", fmt.Sprintf("%d 项", timedOut), "bad").
-							Emit(store)
-					}
-				}
-				if orgRep, oErr := svc.PollOrganizingWanted(ctx); oErr == nil && orgRep != nil {
-					if orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 {
-						hexlog.New("success", "subscription", "sub.verify_done").
-							Narrative("订阅入库验证完成：新满足 %d 个订阅单元，并将 %d 个洗版旧文件转入延迟回收站", orgRep.Fulfilled, orgRep.UpgradesRecycled).
-							Metric("新入库", fmt.Sprintf("%d 单元", orgRep.Fulfilled), "good").
-							Metric("洗版回收", fmt.Sprintf("%d 个", orgRep.UpgradesRecycled)).
-							Emit(store)
-					}
-					if orgRep.Reverted > 0 {
-						hexlog.New("error", "subscription", "sub.upgrade_reverted").
-							Narrative("检测到 %d 个订阅单元整理/洗版失败，已自动回退并无损保留原版本", orgRep.Reverted).
-							Metric("回退单元", fmt.Sprintf("%d 个", orgRep.Reverted), "bad").
-							Emit(store)
-					} else if len(orgRep.Warnings) > 0 {
-						hexlog.New("error", "subscription", "sub.verify_warning").
-							Narrative("订阅入库/洗版验证出现异常：%s", strings.Join(orgRep.Warnings, "；")).
-							Emit(store)
-					}
-				}
-				if subscriptionPTPollMu.TryLock() {
-					func() {
-						defer subscriptionPTPollMu.Unlock()
-						if ptRep, ptErr := svc.PollPTAttempts(ctx); ptErr == nil && ptRep != nil && (ptRep.StagedUploaded > 0 || ptRep.TrialPromoted > 0 || ptRep.LandingBraked > 0) {
-							if ptRep.LandingBraked > 0 {
-								hexlog.New("error", "subscription", "sub.pt_landing_brake").
-									Narrative("PT 下载落点安全刹车已触发（发现 %d 处异常挂载），已暂停自动换源以保护流量", ptRep.LandingBraked).
-									Metric("异常挂载", fmt.Sprintf("%d 处", ptRep.LandingBraked), "bad").
-									Emit(store)
-							} else {
-								hexlog.New("info", "subscription", "sub.pt_poll").
-									Narrative("PT 下载队列巡检完成：入云 %d 项、试用晋升 %d 项、保种清理 %d 项", ptRep.StagedUploaded, ptRep.TrialPromoted, ptRep.SeedCleaned).
-									Metric("入云", fmt.Sprintf("%d", ptRep.StagedUploaded), "good").
-									Metric("晋升", fmt.Sprintf("%d", ptRep.TrialPromoted)).
-									Metric("清理", fmt.Sprintf("%d", ptRep.SeedCleaned)).
-									Emit(store)
-							}
+			// 轻量状态收敛车道（同步快速完成，永不被 PT 上传/主动搜索阻塞）
+			if subscriptionTickMu.TryLock() {
+				func() {
+					defer subscriptionTickMu.Unlock()
+					_ = svc.RecoverStuckDeliveries(ctx)
+					if now.Sub(lastOfflineChk) >= 2*time.Minute {
+						lastOfflineChk = now
+						if _, timedOut, _ := svc.PollCloudOfflineAttempts(ctx); timedOut > 0 {
+							hexlog.New("error", "subscription", "sub.cloud_offline_failed").
+								Narrative("有 %d 个订阅云端离线任务失败或超时，已拉黑并释放工单回退后续通道", timedOut).
+								Metric("失败/超时", fmt.Sprintf("%d 项", timedOut), "bad").
+								Emit(store)
 						}
-					}()
-				}
-				if subscriptionDue(now, lastMetaRefresh, 1*time.Hour) {
-					lastMetaRefresh = now
-					_, _ = svc.RefreshDueMetadata(ctx, false)
-				}
-				if subscriptionDue(now, lastFeedPoll, feedEvery) {
-					lastFeedPoll = now
-					if sum, fErr := svc.PollAllSourceFeeds(ctx); fErr == nil && sum != nil && sum.Dispatched > 0 {
+					}
+					if orgRep, oErr := svc.PollOrganizingWanted(ctx); oErr == nil && orgRep != nil {
+						if orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 {
+							hexlog.New("success", "subscription", "sub.verify_done").
+								Narrative("订阅入库验证完成：新满足 %d 个订阅单元，并将 %d 个洗版旧文件转入延迟回收站", orgRep.Fulfilled, orgRep.UpgradesRecycled).
+								Metric("新入库", fmt.Sprintf("%d 单元", orgRep.Fulfilled), "good").
+								Metric("洗版回收", fmt.Sprintf("%d 个", orgRep.UpgradesRecycled)).
+								Emit(store)
+						}
+						if orgRep.Reverted > 0 {
+							hexlog.New("error", "subscription", "sub.upgrade_reverted").
+								Narrative("检测到 %d 个订阅单元整理/洗版失败，已自动回退并无损保留原版本", orgRep.Reverted).
+								Metric("回退单元", fmt.Sprintf("%d 个", orgRep.Reverted), "bad").
+								Emit(store)
+						} else if len(orgRep.Warnings) > 0 {
+							hexlog.New("error", "subscription", "sub.verify_warning").
+								Narrative("订阅入库/洗版验证出现异常：%s", strings.Join(orgRep.Warnings, "；")).
+								Emit(store)
+						}
+					}
+				}()
+			}
+
+			// 重负载网络/上传车道：各阶段独立 TryLock + 异步 goroutine，单阶段耗时不阻塞其余调度，且重叠 tick 自动跳过不堆积。
+			if subscriptionPTPollMu.TryLock() {
+				go func(s *subscription.Service) {
+					defer subscriptionPTPollMu.Unlock()
+					if ptRep, ptErr := s.PollPTAttempts(ctx); ptErr == nil && ptRep != nil && (ptRep.StagedUploaded > 0 || ptRep.TrialPromoted > 0 || ptRep.LandingBraked > 0) {
+						if ptRep.LandingBraked > 0 {
+							hexlog.New("error", "subscription", "sub.pt_landing_brake").
+								Narrative("PT 下载落点安全刹车已触发（发现 %d 处异常挂载），已暂停自动换源以保护流量", ptRep.LandingBraked).
+								Metric("异常挂载", fmt.Sprintf("%d 处", ptRep.LandingBraked), "bad").
+								Emit(store)
+						} else {
+							hexlog.New("info", "subscription", "sub.pt_poll").
+								Narrative("PT 下载队列巡检完成：入云 %d 项、试用晋升 %d 项、保种清理 %d 项", ptRep.StagedUploaded, ptRep.TrialPromoted, ptRep.SeedCleaned).
+								Metric("入云", fmt.Sprintf("%d", ptRep.StagedUploaded), "good").
+								Metric("晋升", fmt.Sprintf("%d", ptRep.TrialPromoted)).
+								Metric("清理", fmt.Sprintf("%d", ptRep.SeedCleaned)).
+								Emit(store)
+						}
+					}
+				}(svc)
+			}
+
+			if subscriptionDue(now, lastMetaRefresh, 1*time.Hour) && subscriptionMetaRefreshMu.TryLock() {
+				lastMetaRefresh = now
+				go func(s *subscription.Service) {
+					defer subscriptionMetaRefreshMu.Unlock()
+					_, _ = s.RefreshDueMetadata(ctx, false)
+				}(svc)
+			}
+
+			if subscriptionDue(now, lastFeedPoll, feedEvery) && subscriptionFeedPollMu.TryLock() {
+				lastFeedPoll = now
+				go func(s *subscription.Service) {
+					defer subscriptionFeedPollMu.Unlock()
+					if sum, fErr := s.PollAllSourceFeeds(ctx); fErr == nil && sum != nil && sum.Dispatched > 0 {
 						hexlog.New("info", "subscription", "sub.feed_hit").
 							Narrative("被动订阅源巡检命中：本次拉取 %d 条资源并自动投递 %d 个订阅单元", sum.Upserted, sum.Dispatched).
 							Metric("自动投递", fmt.Sprintf("%d 单元", sum.Dispatched), "good").
 							Metric("拉取入池", fmt.Sprintf("%d 条", sum.Upserted)).
 							Emit(store)
 					}
-				}
-				if subscriptionDue(now, lastShareWatch, shareEvery) {
-					lastShareWatch = now
-					if rep, sErr := svc.RunPinnedShareWatch(ctx, 0); sErr == nil && rep != nil && rep.TransferredUnits > 0 {
+				}(svc)
+			}
+
+			if subscriptionDue(now, lastShareWatch, shareEvery) && subscriptionShareWatchMu.TryLock() {
+				lastShareWatch = now
+				go func(s *subscription.Service) {
+					defer subscriptionShareWatchMu.Unlock()
+					if rep, sErr := s.RunPinnedShareWatch(ctx, 0); sErr == nil && rep != nil && rep.TransferredUnits > 0 {
 						hexlog.New("info", "subscription", "sub.share_watch").
 							Narrative("固定分享增量追更命中：自动转存 %d 个新单元，更换失效链接 %d 条", rep.TransferredUnits, rep.RelinkedShares).
 							Metric("自动转存", fmt.Sprintf("%d 单元", rep.TransferredUnits), "good").
 							Metric("自动换链", fmt.Sprintf("%d 条", rep.RelinkedShares)).
 							Emit(store)
 					}
-				}
-				if subscriptionDue(now, lastActiveTick, searchEvery) {
-					lastActiveTick = now
-					if reps, aErr := svc.RunActiveSearchTick(ctx); aErr == nil && len(reps) > 0 {
+				}(svc)
+			}
+
+			if subscriptionDue(now, lastActiveTick, searchEvery) && subscriptionActiveSearchMu.TryLock() {
+				lastActiveTick = now
+				go func(s *subscription.Service) {
+					defer subscriptionActiveSearchMu.Unlock()
+					if reps, aErr := s.RunActiveSearchTick(ctx); aErr == nil && len(reps) > 0 {
 						total := 0
 						for _, r := range reps {
 							total += r.DispatchedUnits
@@ -2253,8 +2391,8 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 								Emit(store)
 						}
 					}
-				}
-			}()
+				}(svc)
+			}
 		}
 	}
 }

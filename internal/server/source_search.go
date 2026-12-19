@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 
@@ -558,6 +559,8 @@ func searchSourcesActiveHandler(c *gin.Context) {
 	rawKept := 0
 	filteredTotal := 0
 
+	preparedQuery := prepareActiveSearchQuery(req)
+
 	for _, out := range outcomes {
 		st := activeSearchSourceStat{
 			SourceID:   out.task.sourceID,
@@ -583,8 +586,8 @@ func searchSourcesActiveHandler(c *gin.Context) {
 		}
 
 		for _, raw := range out.items {
-			item, cand, parsed := buildActiveSearchResultItem(out.task.sourceID, out.task.sourceName, out.task.pluginType, raw)
-			relevant, relScore := evaluateActiveSearchRelevance(req, out.task.pluginType, raw, item, cand, parsed)
+			item, cand, parsed, pendingToken := buildActiveSearchResultItem(out.task.sourceID, out.task.sourceName, out.task.pluginType, raw)
+			relevant, relScore := evaluateActiveSearchRelevancePrepared(preparedQuery, out.task.pluginType, raw, item, cand, parsed)
 			if !relevant {
 				st.FilteredCount++
 				filteredTotal++
@@ -600,6 +603,9 @@ func searchSourcesActiveHandler(c *gin.Context) {
 			if existingIdx, dup := byFP[item.Fingerprint]; dup {
 				mergeDuplicateSearchResult(&merged[existingIdx], item)
 				continue
+			}
+			if pendingToken != nil {
+				item.PayloadToken = mintSourcePayloadToken(pendingToken.sourceID, pendingToken.externalID, pendingToken.downloadURL)
 			}
 			byFP[item.Fingerprint] = len(merged)
 			merged = append(merged, item)
@@ -1441,7 +1447,13 @@ func normalizeURLForDedup(raw string) string {
 	return strings.ToLower(strings.TrimRight(u.Host+u.Path, "/"))
 }
 
-func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vfsplugin.SourceItem) (activeSearchResultItem, matcher.CandidateInput, matcher.ParsedCandidate) {
+type pendingSourcePayloadToken struct {
+	sourceID    string
+	externalID  string
+	downloadURL string
+}
+
+func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vfsplugin.SourceItem) (activeSearchResultItem, matcher.CandidateInput, matcher.ParsedCandidate, *pendingSourcePayloadToken) {
 	kind := normalizeActiveSourceKind(raw)
 	provider := strings.TrimSpace(raw.Provider)
 	if provider == "" {
@@ -1474,7 +1486,7 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 
 	actions := make([]string, 0, 3)
 	dlURLForClient := strings.TrimSpace(raw.DownloadURL)
-	payloadToken := ""
+	var pendingToken *pendingSourcePayloadToken
 
 	requiresUnlock := raw.RequiresUnlock && dlURLForClient == ""
 	unlockCost := raw.UnlockCost
@@ -1492,21 +1504,21 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 			actions = append(actions, "share_transfer", "share_preview")
 		}
 		if requiresUnlock {
-			payloadToken = mintSourcePayloadToken(sourceID, raw.ExternalID, "")
+			pendingToken = &pendingSourcePayloadToken{sourceID: sourceID, externalID: raw.ExternalID}
 		} else if dlURLForClient != "" {
 			actions = append(actions, "copy_link")
 		}
 	case "ed2k":
 		actions = append(actions, "cloud_offline")
 		if requiresUnlock {
-			payloadToken = mintSourcePayloadToken(sourceID, raw.ExternalID, "")
+			pendingToken = &pendingSourcePayloadToken{sourceID: sourceID, externalID: raw.ExternalID}
 		} else if dlURLForClient != "" || raw.ED2K != "" {
 			actions = append(actions, "copy_link")
 		}
 	case "magnet":
 		actions = append(actions, "downloader_submit", "cloud_offline")
 		if requiresUnlock {
-			payloadToken = mintSourcePayloadToken(sourceID, raw.ExternalID, "")
+			pendingToken = &pendingSourcePayloadToken{sourceID: sourceID, externalID: raw.ExternalID}
 		} else if dlURLForClient != "" {
 			actions = append(actions, "copy_link")
 		}
@@ -1519,10 +1531,10 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 		}
 		// Redact PT download URLs (which may contain passkey/downhash) behind a short-lived token.
 		if strings.EqualFold(pluginType, "pt") {
-			payloadToken = mintSourcePayloadToken(sourceID, raw.ExternalID, dlURLForClient)
+			pendingToken = &pendingSourcePayloadToken{sourceID: sourceID, externalID: raw.ExternalID, downloadURL: dlURLForClient}
 			dlURLForClient = ""
 		} else if dlURLForClient != "" {
-			payloadToken = mintSourcePayloadToken(sourceID, raw.ExternalID, dlURLForClient)
+			pendingToken = &pendingSourcePayloadToken{sourceID: sourceID, externalID: raw.ExternalID, downloadURL: dlURLForClient}
 		}
 	}
 
@@ -1540,7 +1552,6 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 		Subtitle:         strings.TrimSpace(raw.Subtitle),
 		DetailURL:        strings.TrimSpace(raw.DetailURL),
 		DownloadURL:      dlURLForClient,
-		PayloadToken:     payloadToken,
 		ReceiveCode:      strings.TrimSpace(raw.ReceiveCode),
 		SHA1:             strings.TrimSpace(raw.SHA1),
 		ED2K:             strings.TrimSpace(raw.ED2K),
@@ -1570,7 +1581,7 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 			Year:              parsed.Year,
 		},
 		Actions: actions,
-	}, cand, parsed
+	}, cand, parsed, pendingToken
 }
 
 var activeSearchSubtitleNoiseMarkers = []string{
@@ -1695,6 +1706,80 @@ func textMatchesAlias(text, alias string) bool {
 	return false
 }
 
+type preparedActiveSearchAlias struct {
+	norm        string
+	runeLen     int
+	isCJK       bool
+	spacedQuery string // " " + words + " " when non-empty
+}
+
+type preparedActiveSearchQuery struct {
+	req           activeSourceSearchRequest
+	aliases       []preparedActiveSearchAlias
+	hasCJKQuery   bool
+	hasLatinQuery bool
+	preparedMedia matcher.PreparedMediaIdentity
+}
+
+func prepareActiveSearchQuery(req activeSourceSearchRequest) preparedActiveSearchQuery {
+	rawAliases := collectActiveSearchAliases(req)
+	pq := preparedActiveSearchQuery{
+		req:     req,
+		aliases: make([]preparedActiveSearchAlias, 0, len(rawAliases)),
+	}
+	for _, al := range rawAliases {
+		if containsCJKRunes(al) {
+			pq.hasCJKQuery = true
+		}
+		if containsLatinRunes(al) {
+			pq.hasLatinQuery = true
+		}
+		norm := matcher.NormalizeTitle(al)
+		pa := preparedActiveSearchAlias{
+			norm:    norm,
+			runeLen: utf8.RuneCountInString(norm),
+			isCJK:   containsCJKRunes(norm),
+		}
+		if !pa.isCJK {
+			if words := normalizeSpacedWords(al); words != "" {
+				pa.spacedQuery = " " + words + " "
+			}
+		}
+		pq.aliases = append(pq.aliases, pa)
+	}
+	if len(pq.aliases) > 0 {
+		pq.preparedMedia = matcher.PrepareMediaIdentity(matcher.MediaIdentity{
+			Kind:          req.Kind,
+			TMDBID:        req.TMDBID,
+			IMDbID:        strings.TrimSpace(req.IMDbID),
+			DoubanID:      strings.TrimSpace(req.DoubanID),
+			Title:         req.Query,
+			OriginalTitle: strings.TrimSpace(req.OriginalTitle),
+			Aliases:       req.Aliases,
+			Year:          req.Year,
+		})
+	}
+	return pq
+}
+
+func preparedTextMatchesAlias(textNorm, textSpaced string, al preparedActiveSearchAlias) bool {
+	if al.runeLen < 2 {
+		return false
+	}
+	if al.isCJK {
+		return textNorm != "" && strings.Contains(textNorm, al.norm)
+	}
+	if al.spacedQuery != "" && textSpaced != "" {
+		if strings.Contains(textSpaced, al.spacedQuery) {
+			return true
+		}
+	}
+	if al.runeLen >= 4 && textNorm != "" && strings.Contains(textNorm, al.norm) {
+		return true
+	}
+	return false
+}
+
 // evaluateActiveSearchRelevance evaluates whether a candidate returned by a source plugin
 // actually matches the user's active search request, preventing noisy full-text matches
 // (such as Telegram CJK tokenization hits inside synopses) from polluting search results.
@@ -1706,6 +1791,18 @@ func evaluateActiveSearchRelevance(
 	cand matcher.CandidateInput,
 	parsed matcher.ParsedCandidate,
 ) (bool, int) {
+	return evaluateActiveSearchRelevancePrepared(prepareActiveSearchQuery(req), pluginType, raw, item, cand, parsed)
+}
+
+func evaluateActiveSearchRelevancePrepared(
+	pq preparedActiveSearchQuery,
+	pluginType string,
+	raw vfsplugin.SourceItem,
+	item activeSearchResultItem,
+	cand matcher.CandidateInput,
+	parsed matcher.ParsedCandidate,
+) (bool, int) {
+	req := pq.req
 	if item.SourceKind == "hexpool" {
 		return true, 100
 	}
@@ -1741,23 +1838,12 @@ func evaluateActiveSearchRelevance(
 		return false, 0
 	}
 
-	aliases := collectActiveSearchAliases(req)
-	if len(aliases) == 0 {
+	if len(pq.aliases) == 0 {
 		return true, 70
 	}
 
-	// Level 1: strict identity matcher (handles trad/simp folding, title segmentation, year/season rules).
-	media := matcher.MediaIdentity{
-		Kind:          req.Kind,
-		TMDBID:        req.TMDBID,
-		IMDbID:        strings.TrimSpace(req.IMDbID),
-		DoubanID:      strings.TrimSpace(req.DoubanID),
-		Title:         req.Query,
-		OriginalTitle: strings.TrimSpace(req.OriginalTitle),
-		Aliases:       req.Aliases,
-		Year:          req.Year,
-	}
-	if m := matcher.MatchIdentity(media, cand, parsed); m.Matched {
+	// Level 1: strict identity matcher using precompiled media identity.
+	if m := matcher.MatchPreparedIdentity(pq.preparedMedia, cand, parsed); m.Matched {
 		score := int(m.Confidence*100 + 0.5)
 		if score < 72 {
 			score = 72
@@ -1786,12 +1872,26 @@ func evaluateActiveSearchRelevance(
 	}
 
 	// Level 2: contiguous keyword presence in the title or short non-synopsis subtitle header.
+	// Normalize title/subtitle once across all aliases.
 	subHeader := extractSubtitleHeader(raw.Subtitle, pluginType)
-	for _, al := range aliases {
-		if textMatchesAlias(raw.Title, al) {
+	titleNorm := matcher.NormalizeTitle(raw.Title)
+	titleSpaced := ""
+	if words := normalizeSpacedWords(raw.Title); words != "" {
+		titleSpaced = " " + words + " "
+	}
+	subNorm := ""
+	subSpaced := ""
+	if subHeader != "" {
+		subNorm = matcher.NormalizeTitle(subHeader)
+		if words := normalizeSpacedWords(subHeader); words != "" {
+			subSpaced = " " + words + " "
+		}
+	}
+	for _, al := range pq.aliases {
+		if preparedTextMatchesAlias(titleNorm, titleSpaced, al) {
 			return true, 65
 		}
-		if subHeader != "" && textMatchesAlias(subHeader, al) {
+		if subHeader != "" && preparedTextMatchesAlias(subNorm, subSpaced, al) {
 			return true, 60
 		}
 	}
@@ -1799,17 +1899,7 @@ func evaluateActiveSearchRelevance(
 	// Level 3: cross-script tolerance when caller searched only in CJK (without original_title)
 	// and a non-TG source (e.g. PT/BT/PanSou) returned a pure-English release title with no year/kind conflict.
 	if !strings.EqualFold(pluginType, "tg") {
-		hasCJKQuery := false
-		hasLatinQuery := false
-		for _, al := range aliases {
-			if containsCJKRunes(al) {
-				hasCJKQuery = true
-			}
-			if containsLatinRunes(al) {
-				hasLatinQuery = true
-			}
-		}
-		if hasCJKQuery && !hasLatinQuery && !containsCJKRunes(raw.Title) && !containsCJKRunes(subHeader) {
+		if pq.hasCJKQuery && !pq.hasLatinQuery && !containsCJKRunes(raw.Title) && !containsCJKRunes(subHeader) {
 			return true, 45
 		}
 	}

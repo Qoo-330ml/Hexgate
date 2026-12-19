@@ -13,6 +13,16 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 )
 
+type watchedUploadTask struct {
+	index        int
+	absLocalPath string
+}
+
+const (
+	recentFileStatTTL     = 2 * time.Second
+	recentFileCacheMaxLen = 2048
+)
+
 type Watcher struct {
 	configPath string
 	logger     *zap.SugaredLogger
@@ -23,6 +33,10 @@ type Watcher struct {
 	running bool
 	stopCh  chan struct{}
 
+	watchedTasks    []watchedUploadTask
+	tasksLoaded     bool
+	recentFilePaths map[string]time.Time
+
 	pending  map[int]time.Time
 	debounce time.Duration
 	coalesce time.Duration
@@ -31,12 +45,13 @@ type Watcher struct {
 
 func NewWatcher(configPath string, logger *zap.SugaredLogger, uploader *Uploader) *Watcher {
 	return &Watcher{
-		configPath: configPath,
-		logger:     logger,
-		uploader:   uploader,
-		pending:    make(map[int]time.Time),
-		debounce:   5 * time.Second,
-		coalesce:   10 * time.Second,
+		configPath:      configPath,
+		logger:          logger,
+		uploader:        uploader,
+		recentFilePaths: make(map[string]time.Time),
+		pending:         make(map[int]time.Time),
+		debounce:        5 * time.Second,
+		coalesce:        10 * time.Second,
 	}
 }
 
@@ -118,6 +133,8 @@ func (w *Watcher) addWatchPaths() error {
 	}
 
 	w.mu.Lock()
+	w.refreshWatchedTasksLocked(cfg)
+	w.recentFilePaths = make(map[string]time.Time)
 	fw := w.fw
 	running := w.running
 	w.mu.Unlock()
@@ -240,22 +257,61 @@ func (w *Watcher) findTaskIndex(localPath string) int {
 	return indices[0]
 }
 
-func (w *Watcher) findTaskIndices(localPath string) []int {
-	cfg, err := gcfg.Load(w.configPath)
-	if err != nil {
-		return nil
+func (w *Watcher) refreshWatchedTasksLocked(cfg *gcfg.Config) {
+	if cfg == nil {
+		w.watchedTasks = nil
+		w.tasksLoaded = false
+		return
 	}
-
-	absPath, _ := filepath.Abs(localPath)
-	var indices []int
+	tasks := make([]watchedUploadTask, 0, len(cfg.Upload.Tasks))
 	for i, task := range cfg.Upload.Tasks {
 		if !task.Enabled || !task.Watch || task.LocalPath == "" {
 			continue
 		}
+		absLocal, err := filepath.Abs(task.LocalPath)
+		if err != nil {
+			continue
+		}
+		tasks = append(tasks, watchedUploadTask{
+			index:        i,
+			absLocalPath: absLocal,
+		})
+	}
+	w.watchedTasks = tasks
+	w.tasksLoaded = true
+}
 
-		absLocal, _ := filepath.Abs(task.LocalPath)
-		if absPath == absLocal || isSubPath(absLocal, absPath) {
-			indices = append(indices, i)
+func (w *Watcher) findTaskIndices(localPath string) []int {
+	w.mu.Lock()
+	loaded := w.tasksLoaded
+	tasks := w.watchedTasks
+	w.mu.Unlock()
+
+	if !loaded {
+		cfg, err := gcfg.Load(w.configPath)
+		if err != nil {
+			return nil
+		}
+		w.mu.Lock()
+		if !w.tasksLoaded {
+			w.refreshWatchedTasksLocked(cfg)
+		}
+		tasks = w.watchedTasks
+		w.mu.Unlock()
+	}
+
+	if len(tasks) == 0 {
+		return nil
+	}
+
+	absPath, err := filepath.Abs(localPath)
+	if err != nil {
+		return nil
+	}
+	var indices []int
+	for _, task := range tasks {
+		if absPath == task.absLocalPath || isSubPath(task.absLocalPath, absPath) {
+			indices = append(indices, task.index)
 		}
 	}
 
@@ -284,6 +340,20 @@ func (w *Watcher) RemoveTaskIndex(deletedIdx int) {
 		}
 	}
 	w.pending = next
+
+	if w.tasksLoaded {
+		nextTasks := make([]watchedUploadTask, 0, len(w.watchedTasks))
+		for _, task := range w.watchedTasks {
+			if task.index == deletedIdx {
+				continue
+			}
+			if task.index > deletedIdx {
+				task.index--
+			}
+			nextTasks = append(nextTasks, task)
+		}
+		w.watchedTasks = nextTasks
+	}
 }
 
 func (w *Watcher) eventLoop(fw *fsnotify.Watcher, stopCh <-chan struct{}) {
@@ -311,6 +381,7 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 		if w.fw != nil {
 			w.fw.Remove(event.Name)
 		}
+		delete(w.recentFilePaths, event.Name)
 		w.mu.Unlock()
 	}
 
@@ -338,6 +409,7 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 
 		now := time.Now()
 		w.mu.Lock()
+		w.recordRecentFileLocked(event.Name, now)
 		for _, taskIdx := range taskIndices {
 			w.pending[taskIdx] = now
 		}
@@ -349,11 +421,6 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 	}
 
 	if event.Has(fsnotify.Write) {
-		info, err := os.Stat(event.Name)
-		if err != nil || info.IsDir() {
-			return
-		}
-
 		taskIndices := w.findTaskIndices(event.Name)
 		if len(taskIndices) == 0 {
 			return
@@ -361,11 +428,48 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 
 		now := time.Now()
 		w.mu.Lock()
+		knownFile := w.isRecentFileLocked(event.Name, now)
+		w.mu.Unlock()
+
+		if !knownFile {
+			info, err := os.Stat(event.Name)
+			if err != nil || info.IsDir() {
+				return
+			}
+		}
+
+		w.mu.Lock()
+		w.recordRecentFileLocked(event.Name, now)
 		for _, taskIdx := range taskIndices {
 			w.pending[taskIdx] = now
 		}
 		w.mu.Unlock()
 	}
+}
+
+func (w *Watcher) isRecentFileLocked(path string, now time.Time) bool {
+	if len(w.recentFilePaths) == 0 {
+		return false
+	}
+	ts, ok := w.recentFilePaths[path]
+	return ok && now.Sub(ts) <= recentFileStatTTL
+}
+
+func (w *Watcher) recordRecentFileLocked(path string, now time.Time) {
+	if w.recentFilePaths == nil {
+		w.recentFilePaths = make(map[string]time.Time)
+	}
+	if len(w.recentFilePaths) >= recentFileCacheMaxLen {
+		for k, ts := range w.recentFilePaths {
+			if now.Sub(ts) > recentFileStatTTL {
+				delete(w.recentFilePaths, k)
+			}
+		}
+		if len(w.recentFilePaths) >= recentFileCacheMaxLen {
+			w.recentFilePaths = make(map[string]time.Time)
+		}
+	}
+	w.recentFilePaths[path] = now
 }
 
 func (w *Watcher) watchDirectoryTree(root string) {
