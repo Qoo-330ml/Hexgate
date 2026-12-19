@@ -106,6 +106,7 @@ func syncEmbyShadow(ctx context.Context, full bool) (embyShadowSyncResult, error
 		for _, item := range items {
 			seenItemIDs[item.ID] = struct{}{}
 		}
+		fetchSeriesIDs := make([]string, 0, len(updatedSeries))
 		for _, s := range updatedSeries {
 			seriesID := strings.TrimSpace(s.ID)
 			if seriesID == "" {
@@ -116,16 +117,61 @@ func syncEmbyShadow(ctx context.Context, full bool) (embyShadowSyncResult, error
 			if tmdbID <= 0 {
 				continue
 			}
-			seriesEpisodes, err := client.TVEpisodesBySeriesIDForShadow(ctx, seriesID)
-			if err != nil {
-				return result, fmt.Errorf("补拉变更剧集 %s 分集失败: %w", seriesID, err)
+			fetchSeriesIDs = append(fetchSeriesIDs, seriesID)
+		}
+		if len(fetchSeriesIDs) > 0 {
+			const shadowSeriesConcurrency = 6
+			workers := len(fetchSeriesIDs)
+			if workers > shadowSeriesConcurrency {
+				workers = shadowSeriesConcurrency
 			}
-			for _, ep := range seriesEpisodes {
-				if _, dup := seenItemIDs[ep.ID]; dup {
-					continue
+			batchResults := make([][]emby.EpisodeLibraryItem, len(fetchSeriesIDs))
+			fetchCtx, cancelFetch := context.WithCancel(ctx)
+			defer cancelFetch()
+
+			var (
+				firstErrMu sync.Mutex
+				firstErr   error
+				wg         sync.WaitGroup
+			)
+			sem := make(chan struct{}, workers)
+			for i, sid := range fetchSeriesIDs {
+				if fetchCtx.Err() != nil {
+					break
 				}
-				seenItemIDs[ep.ID] = struct{}{}
-				items = append(items, ep)
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(idx int, seriesID string) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					if fetchCtx.Err() != nil {
+						return
+					}
+					seriesEpisodes, err := client.TVEpisodesBySeriesIDForShadow(fetchCtx, seriesID)
+					if err != nil {
+						firstErrMu.Lock()
+						if firstErr == nil {
+							firstErr = fmt.Errorf("补拉变更剧集 %s 分集失败: %w", seriesID, err)
+							cancelFetch()
+						}
+						firstErrMu.Unlock()
+						return
+					}
+					batchResults[idx] = seriesEpisodes
+				}(i, sid)
+			}
+			wg.Wait()
+			if firstErr != nil {
+				return result, firstErr
+			}
+			for _, seriesEpisodes := range batchResults {
+				for _, ep := range seriesEpisodes {
+					if _, dup := seenItemIDs[ep.ID]; dup {
+						continue
+					}
+					seenItemIDs[ep.ID] = struct{}{}
+					items = append(items, ep)
+				}
 			}
 		}
 	}

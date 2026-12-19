@@ -81,12 +81,12 @@ func searchOrganizerTMDB(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	tmdb := organizer.NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
-	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
+	tmdb, proxyErr := getSharedTMDBClient(cfg)
+	if proxyErr != nil {
 		hexlog.New("warn", "organizer", "organizer.proxy_invalid").
 			Narrative("TMDB 搜索代理配置无效，已跳过代理直接请求").
 			Group("代理", hexlog.Mono("配置值", cfg.System.Proxy)).
-			Error(err).
+			Error(proxyErr).
 			Emit(store)
 	}
 	results, err := tmdb.SearchOptions(c.Request.Context(), mediaType, query, year)

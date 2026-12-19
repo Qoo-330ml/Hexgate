@@ -442,15 +442,12 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 	shouldNotifyEmby := !stats.Incremental || stats.Created > 0 || stats.Overwritten > 0 || stats.RemovedStrm > 0 || stats.MetadataDownloaded > 0
 	if shouldNotifyEmby {
 		if stats.Incremental && len(stats.Written) > 0 {
-			notifiedDirs := make(map[string]bool)
+			dirs := make([]string, 0, len(stats.Written))
 			for _, w := range stats.Written {
 				fullPath := filepath.Join(outputDir, filepath.FromSlash(w.StrmRelPath))
-				dir := filepath.Dir(fullPath)
-				if !notifiedDirs[dir] {
-					notifiedDirs[dir] = true
-					notifyEmbyStrmGenerated(cfg, dir)
-				}
+				dirs = append(dirs, filepath.Dir(fullPath))
 			}
+			notifyEmbyStrmGeneratedBatch(cfg, dirs)
 		} else {
 			notifyEmbyStrmGenerated(cfg, outputDir)
 		}

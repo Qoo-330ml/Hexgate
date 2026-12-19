@@ -344,22 +344,44 @@ func (d *DualDriver) ExportStrmDirTreeEntriesWithType(ctx context.Context, dirID
 			if timeout > 0 {
 				params["timeout_seconds"] = int(timeout.Seconds())
 			}
-			resp, err := d.executeLongAction(ctx, "export_strm_dir_tree", params)
-			if err == nil && resp != nil && resp.Data != nil {
-				raw, _ := json.Marshal(resp.Data["entries"])
-				var entries []vfsplugin.Entry
-				if uerr := json.Unmarshal(raw, &entries); uerr == nil {
-					out := make([]vfs.File, 0, len(entries))
-					for i := range entries {
-						if f := vfs.PluginEntryToFile(&entries[i]); f != nil {
+			if typed, ok := d.vfsDriver.(vfs.TypedActionRunner); ok {
+				var env struct {
+					OK   bool `json:"ok"`
+					Data *struct {
+						Entries []vfsplugin.Entry `json:"entries"`
+					} `json:"data"`
+				}
+				err := typed.ExecuteActionLongInto(ctx, "export_strm_dir_tree", params, &env)
+				if err == nil && env.Data != nil {
+					out := make([]vfs.File, 0, len(env.Data.Entries))
+					for i := range env.Data.Entries {
+						if f := vfs.PluginEntryToFile(&env.Data.Entries[i]); f != nil {
 							out = append(out, *f)
 						}
 					}
 					return out, nil
 				}
-			}
-			if err != nil && vfs.ShouldAbortFallback(err) {
-				return nil, err
+				if err != nil && vfs.ShouldAbortFallback(err) {
+					return nil, err
+				}
+			} else {
+				resp, err := d.executeLongAction(ctx, "export_strm_dir_tree", params)
+				if err == nil && resp != nil && resp.Data != nil {
+					raw, _ := json.Marshal(resp.Data["entries"])
+					var entries []vfsplugin.Entry
+					if uerr := json.Unmarshal(raw, &entries); uerr == nil {
+						out := make([]vfs.File, 0, len(entries))
+						for i := range entries {
+							if f := vfs.PluginEntryToFile(&entries[i]); f != nil {
+								out = append(out, *f)
+							}
+						}
+						return out, nil
+					}
+				}
+				if err != nil && vfs.ShouldAbortFallback(err) {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -471,12 +493,34 @@ func (d *DualDriver) WalkDownloadDirEntries(ctx context.Context, dirPickCode, ro
 	if d == nil || d.vfsDriver == nil {
 		return fmt.Errorf("存储驱动不可用")
 	}
+	params := map[string]any{
+		"dir_pick_code": dirPickCode,
+		"root_id":       rootID,
+		"root_path":     rootPath,
+	}
+	if typed, ok := d.vfsDriver.(vfs.TypedActionRunner); ok {
+		var env struct {
+			Data *struct {
+				Entries []vfsplugin.Entry `json:"entries"`
+			} `json:"data"`
+		}
+		if err := typed.ExecuteActionLongInto(ctx, "walk_download_dir", params, &env); err != nil {
+			return err
+		}
+		if env.Data == nil {
+			return nil
+		}
+		for i := range env.Data.Entries {
+			if f := vfs.PluginEntryToFile(&env.Data.Entries[i]); f != nil {
+				if err := consume(*f); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
 	if _, ok := d.vfsDriver.(vfs.ActionRunner); ok {
-		resp, err := d.executeLongAction(ctx, "walk_download_dir", map[string]any{
-			"dir_pick_code": dirPickCode,
-			"root_id":       rootID,
-			"root_path":     rootPath,
-		})
+		resp, err := d.executeLongAction(ctx, "walk_download_dir", params)
 		if err != nil {
 			return err
 		}
@@ -530,6 +574,27 @@ func (d *DualDriver) ListFlatFilesWithPathsWithType(ctx context.Context, dirID, 
 	if len(extensions) > 0 {
 		params["extensions"] = extensions
 	}
+	if typed, ok := d.vfsDriver.(vfs.TypedActionRunner); ok {
+		var env struct {
+			Data *struct {
+				Entries   []vfsplugin.Entry `json:"entries"`
+				Truncated bool              `json:"truncated"`
+			} `json:"data"`
+		}
+		if err := typed.ExecuteActionLongInto(ctx, "list_flat_files", params, &env); err != nil {
+			return nil, false, err
+		}
+		if env.Data == nil {
+			return nil, false, nil
+		}
+		files := make([]vfs.File, 0, len(env.Data.Entries))
+		for i := range env.Data.Entries {
+			if f := vfs.PluginEntryToFile(&env.Data.Entries[i]); f != nil {
+				files = append(files, *f)
+			}
+		}
+		return files, env.Data.Truncated, nil
+	}
 	resp, err := d.executeLongAction(ctx, "list_flat_files", params)
 	if err != nil {
 		return nil, false, err
@@ -571,12 +636,31 @@ func (d *DualDriver) getDirByPath(ctx context.Context, targetPath string, fresh 
 		return nil, fmt.Errorf("存储驱动不可用")
 	}
 	if d.vfsDriver.Kind() == vfs.Kind115 {
+		params := map[string]any{
+			"path":       targetPath,
+			"fresh":      fresh,
+			"background": vfs.IsBackgroundPriority(ctx),
+		}
+		if typed, ok := d.vfsDriver.(vfs.TypedActionRunner); ok {
+			var env struct {
+				Data *struct {
+					Entry *vfsplugin.Entry `json:"entry"`
+				} `json:"data"`
+			}
+			if err := typed.ExecuteActionInto(ctx, "get_dir_by_path", params, &env); err != nil {
+				return nil, err
+			}
+			if env.Data == nil || env.Data.Entry == nil {
+				return nil, fmt.Errorf("目录不存在: %s", targetPath)
+			}
+			f := vfs.PluginEntryToFile(env.Data.Entry)
+			if f == nil || f.ID == "" {
+				return nil, fmt.Errorf("目录不存在: %s", targetPath)
+			}
+			return f, nil
+		}
 		if runner, ok := d.vfsDriver.(vfs.ActionRunner); ok {
-			resp, err := runner.ExecuteAction(ctx, "get_dir_by_path", map[string]any{
-				"path":       targetPath,
-				"fresh":      fresh,
-				"background": vfs.IsBackgroundPriority(ctx),
-			})
+			resp, err := runner.ExecuteAction(ctx, "get_dir_by_path", params)
 			if err != nil {
 				return nil, err
 			}
@@ -613,14 +697,27 @@ func (d *DualDriver) ListChanges(ctx context.Context, cursor string) (*vfs.Chang
 	if d.vfsDriver.Kind() != vfs.Kind115 {
 		return nil, fmt.Errorf("当前存储驱动不支持增量事件拉取")
 	}
+	params := map[string]any{
+		"cursor":     strings.TrimSpace(cursor),
+		"background": vfs.IsBackgroundPriority(ctx),
+	}
+	if typed, ok := d.vfsDriver.(vfs.TypedActionRunner); ok {
+		var env struct {
+			Data *vfs.ChangePage `json:"data"`
+		}
+		if err := typed.ExecuteActionInto(ctx, "list_changes", params, &env); err != nil {
+			return nil, err
+		}
+		if env.Data == nil {
+			return &vfs.ChangePage{Cursor: strings.TrimSpace(cursor)}, nil
+		}
+		return env.Data, nil
+	}
 	runner, ok := d.vfsDriver.(vfs.ActionRunner)
 	if !ok {
 		return nil, fmt.Errorf("当前存储驱动不支持扩展动作: list_changes")
 	}
-	resp, err := runner.ExecuteAction(ctx, "list_changes", map[string]any{
-		"cursor":     strings.TrimSpace(cursor),
-		"background": vfs.IsBackgroundPriority(ctx),
-	})
+	resp, err := runner.ExecuteAction(ctx, "list_changes", params)
 	if err != nil {
 		return nil, err
 	}
@@ -642,42 +739,74 @@ func (d *DualDriver) RapidUploadBySHA1(ctx context.Context, dirID, fileName stri
 	if d == nil || d.vfsDriver == nil {
 		return nil, fmt.Errorf("存储驱动不可用")
 	}
-	if runner, ok := d.vfsDriver.(vfs.ActionRunner); ok && d.vfsDriver.Kind() == vfs.Kind115 {
-		resp, err := runner.ExecuteAction(ctx, "rapid_upload", map[string]any{
+	if d.vfsDriver.Kind() == vfs.Kind115 {
+		params := map[string]any{
 			"dir_id":    dirID,
 			"file_name": fileName,
 			"file_size": fileSize,
 			"sha1":      sha1Value,
 			"sign_key":  rangeSignKey,
 			"sign_val":  rangeSignValue,
-		})
-		if err != nil {
-			return nil, err
 		}
-		if resp == nil {
-			return nil, fmt.Errorf("SHA1 秒传响应为空")
-		}
-		if reqRange, _ := resp.Data["range_required"].(bool); reqRange {
-			signKey, _ := resp.Data["sign_key"].(string)
-			signCheck, _ := resp.Data["sign_check"].(string)
-			return nil, &vfs.RapidUploadRangeRequiredError{SignKey: signKey, SignCheck: signCheck}
-		}
-		if !resp.OK {
-			msg := strings.TrimSpace(resp.Message)
-			if msg == "" {
-				msg = "SHA1 秒传未命中"
+		if typed, ok := d.vfsDriver.(vfs.TypedActionRunner); ok {
+			var env struct {
+				OK      bool   `json:"ok"`
+				Message string `json:"message"`
+				Data    *struct {
+					RangeRequired bool             `json:"range_required"`
+					SignKey       string           `json:"sign_key"`
+					SignCheck     string           `json:"sign_check"`
+					File          *vfsplugin.Entry `json:"file"`
+				} `json:"data"`
 			}
-			return nil, fmt.Errorf("%s", msg)
+			if err := typed.ExecuteActionInto(ctx, "rapid_upload", params, &env); err != nil {
+				return nil, err
+			}
+			if env.Data != nil && env.Data.RangeRequired {
+				return nil, &vfs.RapidUploadRangeRequiredError{SignKey: env.Data.SignKey, SignCheck: env.Data.SignCheck}
+			}
+			if !env.OK {
+				msg := strings.TrimSpace(env.Message)
+				if msg == "" {
+					msg = "SHA1 秒传未命中"
+				}
+				return nil, fmt.Errorf("%s", msg)
+			}
+			if env.Data == nil || env.Data.File == nil || (env.Data.File.Name == "" && env.Data.File.Ref == "") {
+				return nil, fmt.Errorf("SHA1 秒传响应缺少文件信息")
+			}
+			return vfs.PluginEntryToFile(env.Data.File), nil
 		}
-		raw, err := json.Marshal(resp.Data["file"])
-		if err != nil {
-			return nil, fmt.Errorf("解析 SHA1 秒传响应失败: %w", err)
+		if runner, ok := d.vfsDriver.(vfs.ActionRunner); ok {
+			resp, err := runner.ExecuteAction(ctx, "rapid_upload", params)
+			if err != nil {
+				return nil, err
+			}
+			if resp == nil {
+				return nil, fmt.Errorf("SHA1 秒传响应为空")
+			}
+			if reqRange, _ := resp.Data["range_required"].(bool); reqRange {
+				signKey, _ := resp.Data["sign_key"].(string)
+				signCheck, _ := resp.Data["sign_check"].(string)
+				return nil, &vfs.RapidUploadRangeRequiredError{SignKey: signKey, SignCheck: signCheck}
+			}
+			if !resp.OK {
+				msg := strings.TrimSpace(resp.Message)
+				if msg == "" {
+					msg = "SHA1 秒传未命中"
+				}
+				return nil, fmt.Errorf("%s", msg)
+			}
+			raw, err := json.Marshal(resp.Data["file"])
+			if err != nil {
+				return nil, fmt.Errorf("解析 SHA1 秒传响应失败: %w", err)
+			}
+			var entry vfsplugin.Entry
+			if err := json.Unmarshal(raw, &entry); err != nil || (entry.Name == "" && entry.Ref == "") {
+				return nil, fmt.Errorf("SHA1 秒传响应缺少文件信息")
+			}
+			return vfs.PluginEntryToFile(&entry), nil
 		}
-		var entry vfsplugin.Entry
-		if err := json.Unmarshal(raw, &entry); err != nil || (entry.Name == "" && entry.Ref == "") {
-			return nil, fmt.Errorf("SHA1 秒传响应缺少文件信息")
-		}
-		return vfs.PluginEntryToFile(&entry), nil
 	}
 	return nil, fmt.Errorf("当前存储驱动不支持 SHA1 秒传")
 }

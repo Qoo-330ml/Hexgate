@@ -14,7 +14,6 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/notification"
-	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 	"github.com/Qoo-330ml/Hexgate/internal/subscription"
 )
@@ -160,8 +159,7 @@ func handleWeChatWorkSearchOrHelp(cfg *gcfg.Config, app gcfg.WeChatWorkAppNotifi
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	tmdb := organizer.NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
-	_ = tmdb.SetProxy(cfg.System.Proxy)
+	tmdb, _ := getSharedTMDBClient(cfg)
 	results, err := tmdb.SearchOptions(ctx, "movie", query, 0)
 	if len(results) == 0 {
 		if tvResults, tvErr := tmdb.SearchOptions(ctx, "tv", query, 0); tvErr == nil && len(tvResults) > 0 {

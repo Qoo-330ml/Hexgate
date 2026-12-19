@@ -11,7 +11,6 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
-	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/Qoo-330ml/Hexgate/internal/subscription"
 )
 
@@ -467,13 +466,12 @@ func dispatchMCPToolCall(ctx context.Context, name string, args map[string]any) 
 		if err != nil {
 			return nil, err
 		}
-		tmdb := organizer.NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
-		_ = tmdb.SetProxy(cfg.System.Proxy)
+		tmdb, _ := getSharedTMDBClient(cfg)
 		results, err := tmdb.SearchOptions(ctx, mediaType, query, year)
 		if err == nil && len(results) > 0 {
 			return gin.H{"results": results}, nil
 		}
-		doubanSubj, dErr := organizer.NewDoubanClient().SearchSubject(ctx, query, mediaType)
+		doubanSubj, dErr := getSharedDoubanClient().SearchSubject(ctx, query, mediaType)
 		if dErr == nil && doubanSubj != nil {
 			return gin.H{"results": results, "douban_hint": doubanSubj}, nil
 		}

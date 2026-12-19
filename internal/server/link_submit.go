@@ -776,8 +776,7 @@ func searchLinkTMDBMatches(ctx context.Context, deps *sourceSearchDeps, mediaTyp
 	if deps == nil || deps.cfg == nil || strings.TrimSpace(deps.cfg.Organizer.TMDBAPIKey) == "" {
 		return []linkTMDBCandidate{}, nil
 	}
-	tmdb := organizer.NewTMDBClient(deps.cfg.Organizer.TMDBAPIKey, deps.cfg.Organizer.Language, deps.cfg.Organizer.Region)
-	_ = tmdb.SetProxy(deps.cfg.System.Proxy)
+	tmdb, _ := getSharedTMDBClient(deps.cfg)
 
 	wantKind := strings.ToLower(strings.TrimSpace(mediaType))
 	if wantKind != "movie" && wantKind != "tv" {
@@ -806,7 +805,7 @@ func searchLinkTMDBMatches(ctx context.Context, deps *sourceSearchDeps, mediaTyp
 	}
 
 	cands, err := searchLinkTMDBWithDiscover(ctx, wantKind, query, year, tmdb.DiscoverSearch, func(dCtx context.Context, q, k string) (*organizer.DoubanSubject, error) {
-		return organizer.NewDoubanClient().SearchSubject(dCtx, q, k)
+		return getSharedDoubanClient().SearchSubject(dCtx, q, k)
 	})
 	if err != nil && len(pinned) == 0 {
 		return nil, err

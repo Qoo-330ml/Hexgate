@@ -26,6 +26,8 @@ var baselineCustomIndexes = []string{
 	`CREATE INDEX IF NOT EXISTS idx_activities_sub_updated ON subscription_activities(subscription_id, updated_at DESC, id DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_activities_created ON subscription_activities(created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_organizer_records_tmdb_type_status ON organizer_records(tmdb_id, media_type, status, updated_at DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_organizer_records_pick_code ON organizer_records(pick_code, updated_at DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_remote_file_cache_pick_code ON remote_file_cache(pick_code, updated_at DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_upload_records_created ON upload_records(created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_strm_task_records_created ON strm_task_records(created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_transfer_logs_created ON transfer_logs(created_at)`,

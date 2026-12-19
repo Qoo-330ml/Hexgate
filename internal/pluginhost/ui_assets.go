@@ -25,7 +25,7 @@ func (m *Manager) LookupPluginManifest(ctx context.Context, pluginID string) (*v
 	if err != nil {
 		return nil, err
 	}
-	manifest, err := client.Manifest(ctx)
+	manifest, err := m.getOrFetchManifest(ctx, id, client)
 	if err != nil {
 		return nil, err
 	}
@@ -46,7 +46,7 @@ func (m *Manager) ResolveUIAsset(ctx context.Context, pluginID, rawAssetPath str
 	if err != nil {
 		return nil, err
 	}
-	manifest, err := client.Manifest(ctx)
+	manifest, err := m.getOrFetchManifest(ctx, id, client)
 	if err != nil {
 		return nil, err
 	}

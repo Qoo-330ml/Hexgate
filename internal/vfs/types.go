@@ -150,6 +150,13 @@ type LongActionRunner interface {
 	ExecuteActionLong(ctx context.Context, actionID string, params map[string]any) (*vfsplugin.ActionResponse, error)
 }
 
+// TypedActionRunner executes plugin actions and decodes responses directly into caller-supplied typed
+// envelopes, avoiding map[string]any allocations and triple JSON encode/decode on large tree exports.
+type TypedActionRunner interface {
+	ExecuteActionInto(ctx context.Context, actionID string, params map[string]any, out any) error
+	ExecuteActionLongInto(ctx context.Context, actionID string, params map[string]any, out any) error
+}
+
 // RapidUploadRangeRequiredError indicates a storage plugin requires a byte-range SHA1 challenge.
 type RapidUploadRangeRequiredError struct {
 	SignKey   string

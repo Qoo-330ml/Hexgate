@@ -68,7 +68,7 @@ type RemoteFileCache struct {
 	IsDir      bool      `json:"is_dir"`
 	Size       int64     `json:"size"`
 	ModifiedAt int64     `json:"modified_at"`
-	PickCode   string    `gorm:"size:128" json:"pick_code"`
+	PickCode   string    `gorm:"index:idx_remote_file_cache_pick_code;size:128" json:"pick_code"`
 	SHA1       string    `gorm:"size:64" json:"sha1"`
 	UpdatedAt  time.Time `gorm:"autoUpdateTime" json:"updated_at"`
 }
@@ -177,7 +177,7 @@ type OrganizerRecord struct {
 	OriginalPath       string    `gorm:"index:idx_organizer_records_original_path;size:1024" json:"original_path"`
 	CurrentPath        string    `gorm:"index:idx_organizer_records_current_path;size:1024" json:"current_path"`
 	RemoteFileID       string    `gorm:"size:32" json:"remote_file_id"`
-	PickCode           string    `gorm:"size:64" json:"pick_code"`
+	PickCode           string    `gorm:"index:idx_organizer_records_pick_code;size:64" json:"pick_code"`
 	SHA1               string    `gorm:"size:64" json:"sha1"`
 	FileSize           int64     `json:"file_size"`
 	TargetName         string    `gorm:"size:512" json:"target_name"`

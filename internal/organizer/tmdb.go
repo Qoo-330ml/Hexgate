@@ -163,6 +163,16 @@ func (c *TMDBClient) SetProxy(proxy string) error {
 	return nil
 }
 
+// CloseIdleConnections releases idle sockets held by any dedicated proxy transport.
+func (c *TMDBClient) CloseIdleConnections() {
+	if c == nil || c.client == nil {
+		return
+	}
+	if prev, ok := c.client.Transport.(*http.Transport); ok && prev != nil && prev != http.DefaultTransport {
+		prev.CloseIdleConnections()
+	}
+}
+
 func (c *TMDBClient) SearchMovie(ctx context.Context, title string, year int) (*TMDBMatch, error) {
 	return c.search(ctx, "movie", title, year)
 }

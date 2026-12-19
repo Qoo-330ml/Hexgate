@@ -27,15 +27,73 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/notification"
 )
 
+const (
+	embyMediaFoldersCacheTTL = 60 * time.Second
+	strmDeleteBatchWindow    = 400 * time.Millisecond
+	strmDeleteBatchMaxSize   = 100
+)
+
 type strmDeleteWatcher struct {
 	configPath string
 	fw         *fsnotify.Watcher
 	stopCh     chan struct{}
+	debounce   time.Duration
+	maxBatch   int
+	onFlush    func([]string)
+}
+
+type embyMediaFoldersCacheEntry struct {
+	folders   []emby.MediaFolder
+	expiresAt time.Time
+}
+
+type embyMediaFoldersCache struct {
+	mu      sync.RWMutex
+	entries map[string]embyMediaFoldersCacheEntry
+}
+
+func newEmbyMediaFoldersCache() *embyMediaFoldersCache {
+	return &embyMediaFoldersCache{entries: map[string]embyMediaFoldersCacheEntry{}}
+}
+
+func (c *embyMediaFoldersCache) key(urlStr, apiKey string) string {
+	return strings.TrimRight(strings.TrimSpace(urlStr), "/") + "\x00" + strings.TrimSpace(apiKey)
+}
+
+func (c *embyMediaFoldersCache) get(ctx context.Context, client *emby.Client, urlStr, apiKey string, forceRefresh bool) ([]emby.MediaFolder, error) {
+	k := c.key(urlStr, apiKey)
+	now := time.Now()
+	if !forceRefresh {
+		c.mu.RLock()
+		entry, ok := c.entries[k]
+		c.mu.RUnlock()
+		if ok && now.Before(entry.expiresAt) {
+			return entry.folders, nil
+		}
+	}
+	folders, err := client.MediaFolders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	c.entries[k] = embyMediaFoldersCacheEntry{
+		folders:   folders,
+		expiresAt: time.Now().Add(embyMediaFoldersCacheTTL),
+	}
+	c.mu.Unlock()
+	return folders, nil
+}
+
+func (c *embyMediaFoldersCache) invalidateAll() {
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
 }
 
 var embyStrmWatcher *strmDeleteWatcher
 var embyNextPreheatCache sync.Map
 var embyPlaybackEventDedupe = newEmbyPlaybackEventDedupe()
+var embyFoldersCache = newEmbyMediaFoldersCache()
 
 type embyNextPreheatEntry struct {
 	expiresAt time.Time
@@ -84,7 +142,14 @@ func newStrmDeleteWatcher(configPath string) (*strmDeleteWatcher, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &strmDeleteWatcher{configPath: configPath, fw: fw, stopCh: make(chan struct{})}, nil
+	return &strmDeleteWatcher{
+		configPath: configPath,
+		fw:         fw,
+		stopCh:     make(chan struct{}),
+		debounce:   strmDeleteBatchWindow,
+		maxBatch:   strmDeleteBatchMaxSize,
+		onFlush:    notifyEmbyPathsRemovedBatch,
+	}, nil
 }
 
 func (w *strmDeleteWatcher) stop() {
@@ -99,8 +164,8 @@ func (w *strmDeleteWatcher) reload() error {
 	}
 	desired := map[string]bool{}
 	for _, dir := range strmOutputDirs(cfg) {
-		_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-			if err == nil && info != nil && info.IsDir() {
+		_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+			if err == nil && d != nil && d.IsDir() {
 				desired[path] = true
 			}
 			return nil
@@ -124,12 +189,75 @@ func (w *strmDeleteWatcher) reload() error {
 }
 
 func (w *strmDeleteWatcher) loop() {
+	debounce := w.debounce
+	if debounce <= 0 {
+		debounce = strmDeleteBatchWindow
+	}
+	maxBatch := w.maxBatch
+	if maxBatch <= 0 {
+		maxBatch = strmDeleteBatchMaxSize
+	}
+	flushFn := w.onFlush
+	if flushFn == nil {
+		flushFn = notifyEmbyPathsRemovedBatch
+	}
+
+	// Single background flusher prevents unbounded goroutine storms on bulk deletes.
+	batchCh := make(chan []string, 32)
+	go func() {
+		for batch := range batchCh {
+			if len(batch) > 0 {
+				flushFn(batch)
+			}
+		}
+	}()
+	defer close(batchCh)
+
+	var (
+		pending    []string
+		pendingSet = make(map[string]struct{})
+		timer      *time.Timer
+		timerCh    <-chan time.Time
+	)
+
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerCh = nil
+		}
+	}
+
+	flush := func() {
+		stopTimer()
+		if len(pending) == 0 {
+			return
+		}
+		batch := pending
+		pending = nil
+		clear(pendingSet)
+		select {
+		case batchCh <- batch:
+		default:
+			go flushFn(batch)
+		}
+	}
+
 	for {
 		select {
 		case <-w.stopCh:
+			flush()
 			return
+		case <-timerCh:
+			flush()
 		case event, ok := <-w.fw.Events:
 			if !ok {
+				flush()
 				return
 			}
 			if event.Has(fsnotify.Create) {
@@ -144,7 +272,24 @@ func (w *strmDeleteWatcher) loop() {
 			}
 			if event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename) {
 				if strings.EqualFold(filepath.Ext(event.Name), ".strm") {
-					go notifyEmbyPathRemoved(event.Name)
+					if _, exists := pendingSet[event.Name]; !exists {
+						pendingSet[event.Name] = struct{}{}
+						pending = append(pending, event.Name)
+					}
+					if len(pending) >= maxBatch {
+						flush()
+					} else if timer == nil {
+						timer = time.NewTimer(debounce)
+						timerCh = timer.C
+					} else {
+						if !timer.Stop() {
+							select {
+							case <-timer.C:
+							default:
+							}
+						}
+						timer.Reset(debounce)
+					}
 				}
 			}
 		case err, ok := <-w.fw.Errors:
@@ -185,39 +330,155 @@ func notifyEmbyStrmGenerated(cfg *gcfg.Config, outputDir string) {
 	}
 }
 
+func notifyEmbyStrmGeneratedBatch(cfg *gcfg.Config, outputDirs []string) {
+	if len(outputDirs) == 0 {
+		return
+	}
+	embyPaths := make([]string, 0, len(outputDirs))
+	seen := make(map[string]struct{}, len(outputDirs))
+	for _, dir := range outputDirs {
+		p := strings.TrimSpace(hexgatePathToEmby(cfg, dir))
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		embyPaths = append(embyPaths, p)
+	}
+	if len(embyPaths) == 0 {
+		return
+	}
+	if err := notifyEmbyMediaUpdatedBatch(cfg, embyPaths, "Created"); err != nil {
+		hexlog.New("warn", "emby", "emby.refresh_failed").
+			Narrative("批量通知 Emby 刷新 %d 个媒体库目录失败", len(embyPaths)).
+			Group("路径", hexlog.Mono("首条路径", embyPaths[0]), hexlog.F("目录数", strconv.Itoa(len(embyPaths)))).
+			Error(err).
+			Emit(store)
+	}
+}
+
 func notifyEmbyPathRemoved(hexgatePath string) {
+	notifyEmbyPathsRemovedBatch([]string{hexgatePath})
+}
+
+func notifyEmbyPathsRemovedBatch(hexgatePaths []string) {
+	if len(hexgatePaths) == 0 {
+		return
+	}
 	cfg, err := gcfg.Load(configPath)
 	if err != nil {
 		return
 	}
-	embyPath := hexgatePathToEmby(cfg, hexgatePath)
-	if err := notifyEmbyMediaUpdated(cfg, embyPath, "Deleted"); err != nil {
+	embyPaths := make([]string, 0, len(hexgatePaths))
+	seen := make(map[string]struct{}, len(hexgatePaths))
+	for _, hp := range hexgatePaths {
+		p := strings.TrimSpace(hexgatePathToEmby(cfg, hp))
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		embyPaths = append(embyPaths, p)
+	}
+	if len(embyPaths) == 0 {
+		return
+	}
+	if err := notifyEmbyMediaUpdatedBatch(cfg, embyPaths, "Deleted"); err != nil {
 		hexlog.New("warn", "emby", "emby.delete_notify_failed").
-			Narrative("通知 Emby 移除媒体「%s」失败", hexlog.PathLeaf(firstNonEmpty(embyPath, hexgatePath))).
-			Group("路径", hexlog.Mono("Emby 路径", firstNonEmpty(embyPath, hexgatePath))).
+			Narrative("通知 Emby 移除媒体「%s」失败", hexlog.PathLeaf(firstNonEmpty(embyPaths[0], hexgatePaths[0]))).
+			Group("路径", hexlog.Mono("Emby 路径", firstNonEmpty(embyPaths[0], hexgatePaths[0])), hexlog.F("路径数", strconv.Itoa(len(embyPaths)))).
 			Error(err).
 			Emit(store)
 	}
 }
 
 func notifyEmbyMediaUpdated(cfg *gcfg.Config, embyPath, updateType string) error {
+	if strings.TrimSpace(embyPath) == "" {
+		client := emby.NewClient(cfg.Emby.URL, cfg.Emby.APIKey)
+		if !client.Configured() {
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return client.RefreshLibrary(ctx)
+	}
+	return notifyEmbyMediaUpdatedBatch(cfg, []string{embyPath}, updateType)
+}
+
+func notifyEmbyMediaUpdatedBatch(cfg *gcfg.Config, embyPaths []string, updateType string) error {
 	client := emby.NewClient(cfg.Emby.URL, cfg.Emby.APIKey)
 	if !client.Configured() {
 		return nil
 	}
+	deduped := make([]string, 0, len(embyPaths))
+	seen := make(map[string]struct{}, len(embyPaths))
+	for _, p := range embyPaths {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		deduped = append(deduped, trimmed)
+	}
+	if len(deduped) == 0 {
+		return nil
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if strings.TrimSpace(embyPath) != "" {
-		folders, err := client.MediaFolders(ctx)
-		if err != nil {
-			return fmt.Errorf("查询 Emby 媒体库目录失败: %w", err)
-		}
-		if !embyPathMatchesLibrary(embyPath, folders) {
-			return fmt.Errorf("路径 %s 不在任何已配置的 Emby 媒体库内", embyPath)
-		}
-		return client.MediaUpdated(ctx, embyPath, updateType)
+
+	folders, err := embyFoldersCache.get(ctx, client, cfg.Emby.URL, cfg.Emby.APIKey, false)
+	if err != nil {
+		return fmt.Errorf("查询 Emby 媒体库目录失败: %w", err)
 	}
-	return client.RefreshLibrary(ctx)
+
+	matched := make([]emby.MediaUpdateItem, 0, len(deduped))
+	var unmatched []string
+	for _, p := range deduped {
+		if embyPathMatchesLibrary(p, folders) {
+			matched = append(matched, emby.MediaUpdateItem{Path: p, UpdateType: updateType})
+		} else {
+			unmatched = append(unmatched, p)
+		}
+	}
+
+	// If any path missed the cached MediaFolders list, refresh once before rejecting.
+	if len(unmatched) > 0 {
+		if freshFolders, refreshErr := embyFoldersCache.get(ctx, client, cfg.Emby.URL, cfg.Emby.APIKey, true); refreshErr == nil {
+			var stillUnmatched []string
+			for _, p := range unmatched {
+				if embyPathMatchesLibrary(p, freshFolders) {
+					matched = append(matched, emby.MediaUpdateItem{Path: p, UpdateType: updateType})
+				} else {
+					stillUnmatched = append(stillUnmatched, p)
+				}
+			}
+			unmatched = stillUnmatched
+		}
+	}
+
+	if len(matched) == 0 {
+		return fmt.Errorf("路径 %s 不在任何已配置的 Emby 媒体库内", unmatched[0])
+	}
+
+	const chunkSize = 100
+	for start := 0; start < len(matched); start += chunkSize {
+		end := start + chunkSize
+		if end > len(matched) {
+			end = len(matched)
+		}
+		if err := client.MediaUpdatedBatch(ctx, matched[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func embyPathMatchesLibrary(path string, folders []emby.MediaFolder) bool {

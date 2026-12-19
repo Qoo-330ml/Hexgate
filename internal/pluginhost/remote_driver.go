@@ -153,6 +153,22 @@ func (r *RemoteVFSDriver) ExecuteActionLong(ctx context.Context, actionID string
 	})
 }
 
+// ExecuteActionInto invokes a manifest action and decodes the wire JSON directly into out.
+func (r *RemoteVFSDriver) ExecuteActionInto(ctx context.Context, actionID string, params map[string]any, out any) error {
+	_, err := withClientRetryMode(r, ctx, callOpts{}, func(c *vfsplugin.Client) (struct{}, error) {
+		return struct{}{}, c.ExecuteActionInto(ctx, r.cfg.ID, actionID, params, out)
+	})
+	return err
+}
+
+// ExecuteActionLongInto invokes a long-running manifest action and decodes the wire JSON directly into out.
+func (r *RemoteVFSDriver) ExecuteActionLongInto(ctx context.Context, actionID string, params map[string]any, out any) error {
+	_, err := withClientRetryMode(r, ctx, callOpts{}, func(c *vfsplugin.Client) (struct{}, error) {
+		return struct{}{}, c.ExecuteActionLongInto(ctx, r.cfg.ID, actionID, params, out)
+	})
+	return err
+}
+
 // Close releases idle HTTP connections held by this driver's CDN client.
 func (r *RemoteVFSDriver) Close() error {
 	if r == nil || r.cdnClient == nil {

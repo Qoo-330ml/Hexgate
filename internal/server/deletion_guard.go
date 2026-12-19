@@ -211,21 +211,141 @@ func runDuePendingDeletionsFiltered(ctx context.Context, cfg *gcfg.Config, enfor
 			return 0, err
 		}
 	}
+	// Group items with cloud RemoteFileID by driver so cloud deletes execute in batches
+	// instead of 1 RPC per file, falling back to per-item execution if a batch fails.
 	purged := 0
+	var allRemovedStrmPaths []string
+
+	type driverBatch struct {
+		driverName string
+		items      []*database.PendingDeletion
+	}
+	batchesByDriver := make(map[string]*driverBatch)
+	var batchOrder []string
+	var localOnly []*database.PendingDeletion
+
 	for i := range items {
+		item := &items[i]
+		if strings.TrimSpace(item.RemoteFileID) == "" {
+			localOnly = append(localOnly, item)
+			continue
+		}
+		drvKey := strings.TrimSpace(item.DriverName)
+		b, ok := batchesByDriver[drvKey]
+		if !ok {
+			b = &driverBatch{driverName: drvKey}
+			batchesByDriver[drvKey] = b
+			batchOrder = append(batchOrder, drvKey)
+		}
+		b.items = append(b.items, item)
+	}
+
+	for _, item := range localOnly {
 		if ctx.Err() != nil {
+			if len(allRemovedStrmPaths) > 0 {
+				notifyEmbyPathsRemovedBatch(allRemovedStrmPaths)
+			}
 			return purged, ctx.Err()
 		}
-		if err := executePendingDeletion(ctx, cfg, &items[i]); err == nil {
+		removedPaths, err := executePendingDeletionDeferredNotify(ctx, cfg, item)
+		if err == nil {
 			purged++
+			allRemovedStrmPaths = append(allRemovedStrmPaths, removedPaths...)
 		}
+	}
+
+	const cloudDeleteChunkSize = 50
+	for _, drvKey := range batchOrder {
+		if ctx.Err() != nil {
+			if len(allRemovedStrmPaths) > 0 {
+				notifyEmbyPathsRemovedBatch(allRemovedStrmPaths)
+			}
+			return purged, ctx.Err()
+		}
+		b := batchesByDriver[drvKey]
+		if len(b.items) == 1 {
+			removedPaths, err := executePendingDeletionDeferredNotify(ctx, cfg, b.items[0])
+			if err == nil {
+				purged++
+				allRemovedStrmPaths = append(allRemovedStrmPaths, removedPaths...)
+			}
+			continue
+		}
+		drv, drvErr := buildDeleteDualDriver(cfg, b.driverName)
+		if drvErr != nil {
+			for _, item := range b.items {
+				_ = store.UpdatePendingDeletion(item.ID, map[string]any{
+					"status":        database.PendingDeletionStatusFailed,
+					"error_message": drvErr.Error(),
+				})
+			}
+			continue
+		}
+		for start := 0; start < len(b.items); start += cloudDeleteChunkSize {
+			if ctx.Err() != nil {
+				if len(allRemovedStrmPaths) > 0 {
+					notifyEmbyPathsRemovedBatch(allRemovedStrmPaths)
+				}
+				return purged, ctx.Err()
+			}
+			end := start + cloudDeleteChunkSize
+			if end > len(b.items) {
+				end = len(b.items)
+			}
+			chunk := b.items[start:end]
+			fileIDs := make([]string, 0, len(chunk))
+			for _, item := range chunk {
+				fileIDs = append(fileIDs, strings.TrimSpace(item.RemoteFileID))
+			}
+			if batchErr := drv.Delete(ctx, fileIDs...); batchErr != nil {
+				// Batch failed (e.g. one invalid file ID): fall back per item so valid deletions still succeed.
+				for _, item := range chunk {
+					if ctx.Err() != nil {
+						if len(allRemovedStrmPaths) > 0 {
+							notifyEmbyPathsRemovedBatch(allRemovedStrmPaths)
+						}
+						return purged, ctx.Err()
+					}
+					removedPaths, err := executePendingDeletionDeferredNotify(ctx, cfg, item)
+					if err == nil {
+						purged++
+						allRemovedStrmPaths = append(allRemovedStrmPaths, removedPaths...)
+					}
+				}
+				continue
+			}
+			for _, item := range chunk {
+				_ = store.UpdatePendingDeletion(item.ID, map[string]any{
+					"status":        database.PendingDeletionStatusPurged,
+					"error_message": "",
+				})
+				removedPaths := cleanupStrmAndCacheForRemotePath(cfg, item.DriverName, item.RemotePath, item.LocalPath)
+				allRemovedStrmPaths = append(allRemovedStrmPaths, removedPaths...)
+				hexlog.New("success", "emby", "emby.recycle_purged").
+					Narrative("延迟回收已彻底清理云端文件「%s」（驱动：%s，联动清理 STRM %d 个）", hexlog.PathLeaf(item.RemotePath), firstNonEmpty(item.DriverName, "默认"), len(removedPaths)).
+					Group("凭据", hexlog.F("存储驱动", firstNonEmpty(item.DriverName, "默认")), hexlog.Mono("路径", item.RemotePath), hexlog.Mono("FileID", firstNonEmpty(strings.TrimSpace(item.RemoteFileID), "无"))).
+					Emit(store)
+				purged++
+			}
+		}
+	}
+	if len(allRemovedStrmPaths) > 0 {
+		notifyEmbyPathsRemovedBatch(allRemovedStrmPaths)
 	}
 	return purged, nil
 }
 
 func executePendingDeletion(ctx context.Context, cfg *gcfg.Config, item *database.PendingDeletion) error {
+	removedPaths, err := executePendingDeletionDeferredNotify(ctx, cfg, item)
+	if len(removedPaths) > 0 {
+		notifyEmbyPathsRemovedBatch(removedPaths)
+	}
+	return err
+}
+
+func executePendingDeletionDeferredNotify(ctx context.Context, cfg *gcfg.Config, item *database.PendingDeletion) ([]string, error) {
 	if item == nil {
-		return nil
+		return nil, nil
 	}
 	// 只按 File ID 删云端，先删云端成功再更新台账状态（借鉴 MovieClaw cloud-storage.md §10）。
 	fileID := strings.TrimSpace(item.RemoteFileID)
@@ -236,27 +356,27 @@ func executePendingDeletion(ctx context.Context, cfg *gcfg.Config, item *databas
 				"status":        database.PendingDeletionStatusFailed,
 				"error_message": err.Error(),
 			})
-			return err
+			return nil, err
 		}
 		if err := drv.Delete(ctx, fileID); err != nil {
 			_ = store.UpdatePendingDeletion(item.ID, map[string]any{
 				"status":        database.PendingDeletionStatusFailed,
 				"error_message": err.Error(),
 			})
-			return err
+			return nil, err
 		}
 	}
 	_ = store.UpdatePendingDeletion(item.ID, map[string]any{
 		"status":        database.PendingDeletionStatusPurged,
 		"error_message": "",
 	})
-	// Clean up associated local .strm files, PathPickCode cache, and notify Emby so no dead entries remain.
-	removedStrms := cleanupStrmAndEmbyForRemotePath(cfg, item.DriverName, item.RemotePath, item.LocalPath)
+	// Clean up associated local .strm files and PathPickCode cache; caller batches Emby notifications.
+	removedPaths := cleanupStrmAndCacheForRemotePath(cfg, item.DriverName, item.RemotePath, item.LocalPath)
 	hexlog.New("success", "emby", "emby.recycle_purged").
-		Narrative("延迟回收已彻底清理云端文件「%s」（驱动：%s，联动清理 STRM %d 个）", hexlog.PathLeaf(item.RemotePath), firstNonEmpty(item.DriverName, "默认"), removedStrms).
+		Narrative("延迟回收已彻底清理云端文件「%s」（驱动：%s，联动清理 STRM %d 个）", hexlog.PathLeaf(item.RemotePath), firstNonEmpty(item.DriverName, "默认"), len(removedPaths)).
 		Group("凭据", hexlog.F("存储驱动", firstNonEmpty(item.DriverName, "默认")), hexlog.Mono("路径", item.RemotePath), hexlog.Mono("FileID", firstNonEmpty(fileID, "无"))).
 		Emit(store)
-	return nil
+	return removedPaths, nil
 }
 
 // resolveLocalStrmPathsForRemotePath maps a cloud/local media path to any matching generated .strm files.
@@ -309,6 +429,14 @@ func resolveLocalStrmPathsForRemotePath(cfg *gcfg.Config, driverName, remotePath
 }
 
 func cleanupStrmAndEmbyForRemotePath(cfg *gcfg.Config, driverName, remotePath, explicitLocalPaths string) int {
+	removedPaths := cleanupStrmAndCacheForRemotePath(cfg, driverName, remotePath, explicitLocalPaths)
+	if len(removedPaths) > 0 {
+		notifyEmbyPathsRemovedBatch(removedPaths)
+	}
+	return len(removedPaths)
+}
+
+func cleanupStrmAndCacheForRemotePath(cfg *gcfg.Config, driverName, remotePath, explicitLocalPaths string) []string {
 	candidates := make([]string, 0, 4)
 	seen := make(map[string]bool)
 	appendCandidate := func(p string) {
@@ -325,15 +453,14 @@ func cleanupStrmAndEmbyForRemotePath(cfg *gcfg.Config, driverName, remotePath, e
 	for _, p := range resolveLocalStrmPathsForRemotePath(cfg, driverName, remotePath) {
 		appendCandidate(p)
 	}
-	removed := 0
+	var removedPaths []string
 	for _, strmPath := range candidates {
 		if !strings.EqualFold(filepath.Ext(strmPath), ".strm") {
 			continue
 		}
 		if info, err := os.Stat(strmPath); err == nil && !info.IsDir() {
 			if rmErr := os.Remove(strmPath); rmErr == nil {
-				removed++
-				notifyEmbyPathRemoved(strmPath)
+				removedPaths = append(removedPaths, strmPath)
 			}
 		}
 	}
@@ -341,5 +468,5 @@ func cleanupStrmAndEmbyForRemotePath(cfg *gcfg.Config, driverName, remotePath, e
 		cleanRemote := "/" + strings.Trim(strings.TrimSpace(strings.ReplaceAll(remotePath, "\\", "/")), "/")
 		_ = store.DB.Where("path IN ?", []string{cleanRemote, strings.TrimPrefix(cleanRemote, "/")}).Delete(&database.PathPickCode{}).Error
 	}
-	return removed
+	return removedPaths
 }

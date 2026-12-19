@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
@@ -44,10 +45,9 @@ func newSubscriptionServiceWithConfig(cfg *gcfg.Config) (*subscription.Service, 
 	}
 	var tmdbClient *organizer.TMDBClient
 	if strings.TrimSpace(cfg.Organizer.TMDBAPIKey) != "" {
-		tmdbClient = organizer.NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
-		_ = tmdbClient.SetProxy(cfg.System.Proxy)
+		tmdbClient, _ = getSharedTMDBClient(cfg)
 	}
-	doubanClient := organizer.NewDoubanClient()
+	doubanClient := getSharedDoubanClient()
 	meta := subscription.NewDefaultMetadataProvider(tmdbClient, doubanClient)
 	svc := subscription.NewService(store, meta, func() *gcfg.Config { return cfg })
 	svc.SetSourceCatalog(&serverSourceCatalog{cfg: cfg})
@@ -801,26 +801,62 @@ func listDownloaderTasksHandler(c *gin.Context) {
 		DownloaderName string                   `json:"downloader_name"`
 		Task           vfsplugin.DownloaderTask `json:"task"`
 	}
-	var all []downloaderTaskEntry
-	var warnings []string
-
+	filtered := make([]subscription.DownloaderInstanceDescriptor, 0, len(downloaders))
 	for _, dl := range downloaders {
 		if targetID != "" && !strings.EqualFold(dl.ID, targetID) && !strings.EqualFold(dl.Name, targetID) {
 			continue
 		}
-		res, lErr := cat.ListTasks(c.Request.Context(), dl.ID, vfsplugin.DownloaderListRequest{Category: category})
-		if lErr != nil {
-			warnings = append(warnings, dl.Name+": "+lErr.Error())
-			continue
+		filtered = append(filtered, dl)
+	}
+
+	type dlTasksResult struct {
+		entries []downloaderTaskEntry
+		warning string
+	}
+	results := make([]dlTasksResult, len(filtered))
+	const maxListConcurrency = 6
+	workers := len(filtered)
+	if workers > maxListConcurrency {
+		workers = maxListConcurrency
+	}
+	if workers > 0 {
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for i, dl := range filtered {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(idx int, ref subscription.DownloaderInstanceDescriptor) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				res, lErr := cat.ListTasks(c.Request.Context(), ref.ID, vfsplugin.DownloaderListRequest{Category: category})
+				if lErr != nil {
+					results[idx] = dlTasksResult{warning: ref.Name + ": " + lErr.Error()}
+					return
+				}
+				if res != nil && len(res.Tasks) > 0 {
+					entries := make([]downloaderTaskEntry, 0, len(res.Tasks))
+					for _, t := range res.Tasks {
+						entries = append(entries, downloaderTaskEntry{
+							DownloaderID:   ref.ID,
+							DownloaderName: ref.Name,
+							Task:           t,
+						})
+					}
+					results[idx] = dlTasksResult{entries: entries}
+				}
+			}(i, dl)
 		}
-		if res != nil {
-			for _, t := range res.Tasks {
-				all = append(all, downloaderTaskEntry{
-					DownloaderID:   dl.ID,
-					DownloaderName: dl.Name,
-					Task:           t,
-				})
-			}
+		wg.Wait()
+	}
+
+	var all []downloaderTaskEntry
+	var warnings []string
+	for _, r := range results {
+		if r.warning != "" {
+			warnings = append(warnings, r.warning)
+		}
+		if len(r.entries) > 0 {
+			all = append(all, r.entries...)
 		}
 	}
 	if all == nil {

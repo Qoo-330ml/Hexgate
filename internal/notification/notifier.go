@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -120,21 +121,54 @@ func (s *Sender) Send(ctx context.Context, cfg gcfg.NotificationConfig, msg Mess
 	if len(targets) == 0 {
 		return errors.New("未配置可用的通知通道")
 	}
-	var errs []string
-	for _, target := range targets {
-		var err error
-		switch target.kind {
+
+	dispatch := func(t target) error {
+		switch t.kind {
 		case "bark":
-			err = s.sendBark(ctx, target.bark, msg)
+			return s.sendBark(ctx, t.bark, msg)
 		case "webhook":
-			err = s.sendWebhook(ctx, target.webhook, msg)
+			return s.sendWebhook(ctx, t.webhook, msg)
 		case "serverchan":
-			err = s.sendServerChan(ctx, target.serverChan, msg)
+			return s.sendServerChan(ctx, t.serverChan, msg)
 		case "wechat_work_app":
-			err = s.sendWeChatWorkApp(ctx, target.wechatWorkApp, msg)
+			return s.sendWeChatWorkApp(ctx, t.wechatWorkApp, msg)
+		default:
+			return nil
 		}
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", target.label(), err))
+	}
+
+	if len(targets) == 1 {
+		if err := dispatch(targets[0]); err != nil {
+			return fmt.Errorf("%s: %v", targets[0].label(), err)
+		}
+		return nil
+	}
+
+	const maxNotifyConcurrency = 6
+	workers := len(targets)
+	if workers > maxNotifyConcurrency {
+		workers = maxNotifyConcurrency
+	}
+	targetErrs := make([]string, len(targets))
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for i, tgt := range targets {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, t target) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := dispatch(t); err != nil {
+				targetErrs[idx] = fmt.Sprintf("%s: %v", t.label(), err)
+			}
+		}(i, tgt)
+	}
+	wg.Wait()
+
+	var errs []string
+	for _, e := range targetErrs {
+		if e != "" {
+			errs = append(errs, e)
 		}
 	}
 	if len(errs) > 0 {
@@ -563,7 +597,10 @@ func (s *Sender) postRawJSON(ctx context.Context, endpoint string, body []byte) 
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}

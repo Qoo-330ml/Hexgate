@@ -23,6 +23,16 @@ import (
 
 const redir302AdminTimeout = 3 * time.Second
 
+// Shared pooled HTTP client for local redir302 admin endpoints.
+var redir302AdminHTTPClient = &http.Client{
+	Timeout: redir302AdminTimeout,
+	Transport: &http.Transport{
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     60 * time.Second,
+	},
+}
+
 // redir302AdminEndpointsOverride allows unit tests to inject mock redir302 endpoints.
 var (
 	redir302AdminOverrideMu sync.RWMutex
@@ -91,27 +101,38 @@ type redir302DirectCacheResp struct {
 
 func invalidateAllRedir302Caches(cfg *gcfg.Config) int {
 	endpoints := redir302AdminEndpoints(cfg)
-	client := &http.Client{Timeout: redir302AdminTimeout}
+	if len(endpoints) == 0 {
+		return 0
+	}
+	results := make([]int, len(endpoints))
+	var wg sync.WaitGroup
+	for i, base := range endpoints {
+		wg.Add(1)
+		go func(idx int, ep string) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), redir302AdminTimeout)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodDelete, strings.TrimRight(ep, "/")+"/admin/direct-cache", nil)
+			if err != nil {
+				return
+			}
+			resp, err := redir302AdminHTTPClient.Do(req)
+			if err != nil {
+				return
+			}
+			var out struct {
+				Removed int `json:"removed"`
+			}
+			_ = json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&out)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+			_ = resp.Body.Close()
+			results[idx] = out.Removed
+		}(i, base)
+	}
+	wg.Wait()
 	removed := 0
-	for _, base := range endpoints {
-		ctx, cancel := context.WithTimeout(context.Background(), redir302AdminTimeout)
-		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, strings.TrimRight(base, "/")+"/admin/direct-cache", nil)
-		if err != nil {
-			cancel()
-			continue
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			cancel()
-			continue
-		}
-		var out struct {
-			Removed int `json:"removed"`
-		}
-		_ = json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&out)
-		resp.Body.Close()
-		cancel()
-		removed += out.Removed
+	for _, n := range results {
+		removed += n
 	}
 	return removed
 }
@@ -121,7 +142,6 @@ func getPlaybackDirectCacheHandler(c *gin.Context) {
 	endpoints := redir302AdminEndpoints(cfg)
 	q := strings.ToLower(strings.TrimSpace(c.Query("q")))
 
-	client := &http.Client{Timeout: redir302AdminTimeout}
 	items := make([]directCacheItemView, 0)
 	reachable := 0
 	cacheTTL := 300
@@ -137,44 +157,61 @@ func getPlaybackDirectCacheHandler(c *gin.Context) {
 		detailPreheatDelayMs = cfg.Emby.EffectiveDetailPreheatDelayMs()
 	}
 
+	type endpointFetchResult struct {
+		base   string
+		ok     bool
+		parsed redir302DirectCacheResp
+	}
+	fetched := make([]endpointFetchResult, len(endpoints))
+	var wg sync.WaitGroup
+	for i, base := range endpoints {
+		wg.Add(1)
+		go func(idx int, ep string) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(c.Request.Context(), redir302AdminTimeout)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(ep, "/")+"/admin/direct-cache", nil)
+			if err != nil {
+				return
+			}
+			resp, err := redir302AdminHTTPClient.Do(req)
+			if err != nil {
+				return
+			}
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+			_ = resp.Body.Close()
+			if readErr != nil || resp.StatusCode != http.StatusOK {
+				return
+			}
+			var parsed redir302DirectCacheResp
+			if json.Unmarshal(body, &parsed) != nil {
+				return
+			}
+			fetched[idx] = endpointFetchResult{base: ep, ok: true, parsed: parsed}
+		}(i, base)
+	}
+	wg.Wait()
+
 	seenKeys := make(map[string]struct{})
-	for _, base := range endpoints {
-		ctx, cancel := context.WithTimeout(c.Request.Context(), redir302AdminTimeout)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/admin/direct-cache", nil)
-		if err != nil {
-			cancel()
-			continue
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			cancel()
-			continue
-		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		resp.Body.Close()
-		cancel()
-		if readErr != nil || resp.StatusCode != http.StatusOK {
-			continue
-		}
-		var parsed redir302DirectCacheResp
-		if json.Unmarshal(body, &parsed) != nil {
+	for _, res := range fetched {
+		if !res.ok {
 			continue
 		}
 		reachable++
-		if parsed.CacheTTL > 0 {
-			cacheTTL = parsed.CacheTTL
+		if res.parsed.CacheTTL > 0 {
+			cacheTTL = res.parsed.CacheTTL
 		}
-		playbackPreheat = parsed.PlaybackPreheat
-		detailPreheatEnabled = parsed.DetailPreheatEnabled
-		if parsed.DetailPreheatDelayMs > 0 {
-			detailPreheatDelayMs = parsed.DetailPreheatDelayMs
+		playbackPreheat = res.parsed.PlaybackPreheat
+		detailPreheatEnabled = res.parsed.DetailPreheatEnabled
+		if res.parsed.DetailPreheatDelayMs > 0 {
+			detailPreheatDelayMs = res.parsed.DetailPreheatDelayMs
 		}
-		for _, item := range parsed.Items {
+		for _, item := range res.parsed.Items {
 			if _, dup := seenKeys[item.Key]; dup {
 				continue
 			}
 			seenKeys[item.Key] = struct{}{}
-			item.Endpoint = base
+			item.Endpoint = res.base
 			items = append(items, item)
 		}
 	}
@@ -452,34 +489,49 @@ func deletePlaybackDirectCacheHandler(c *gin.Context) {
 		}
 	}
 
-	client := &http.Client{Timeout: redir302AdminTimeout}
+	type deleteResult struct {
+		reachable bool
+		removed   int
+	}
+	results := make([]deleteResult, len(endpoints))
+	var wg sync.WaitGroup
+	for i, base := range endpoints {
+		wg.Add(1)
+		go func(idx int, ep string) {
+			defer wg.Done()
+			targetURL := strings.TrimRight(ep, "/") + "/admin/direct-cache"
+			if key != "" {
+				targetURL += "?key=" + neturl.QueryEscape(key)
+			}
+			ctx, cancel := context.WithTimeout(c.Request.Context(), redir302AdminTimeout)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodDelete, targetURL, nil)
+			if err != nil {
+				return
+			}
+			resp, err := redir302AdminHTTPClient.Do(req)
+			if err != nil {
+				return
+			}
+			var out struct {
+				Removed int `json:"removed"`
+			}
+			_ = json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&out)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				results[idx] = deleteResult{reachable: true, removed: out.Removed}
+			}
+		}(i, base)
+	}
+	wg.Wait()
+
 	removed := 0
 	reachable := 0
-	for _, base := range endpoints {
-		targetURL := strings.TrimRight(base, "/") + "/admin/direct-cache"
-		if key != "" {
-			targetURL += "?key=" + neturl.QueryEscape(key)
-		}
-		ctx, cancel := context.WithTimeout(c.Request.Context(), redir302AdminTimeout)
-		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, targetURL, nil)
-		if err != nil {
-			cancel()
-			continue
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			cancel()
-			continue
-		}
-		var out struct {
-			Removed int `json:"removed"`
-		}
-		_ = json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&out)
-		resp.Body.Close()
-		cancel()
-		if resp.StatusCode == http.StatusOK {
+	for _, r := range results {
+		if r.reachable {
 			reachable++
-			removed += out.Removed
+			removed += r.removed
 		}
 	}
 

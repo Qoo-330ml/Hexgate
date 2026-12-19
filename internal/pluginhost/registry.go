@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
@@ -190,81 +191,132 @@ func (m *Manager) ReconcileInstances(ctx context.Context, instances []vfsplugin.
 	}
 	m.mu.Unlock()
 
-	for _, rem := range toRemove {
-		if rem.driver != nil {
-			rem.driver.Close()
+	const reconcileConcurrency = 6
+	runBounded := func(n int, fn func(int)) {
+		if n <= 0 {
+			return
 		}
-		if cli := m.runningClient(rem.pluginType); cli != nil {
-			delCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			_ = cli.DeleteInstance(delCtx, rem.instanceID)
-			cancel()
+		if n == 1 {
+			fn(0)
+			return
 		}
+		workers := n
+		if workers > reconcileConcurrency {
+			workers = reconcileConcurrency
+		}
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(idx int) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				fn(idx)
+			}(i)
+		}
+		wg.Wait()
 	}
 
+	type deleteTask struct {
+		driver     *RemoteVFSDriver
+		pluginType string
+		instanceID string
+	}
+	seenDeletes := make(map[string]struct{}, len(toRemove)+len(desiredAll))
+	deleteTasks := make([]deleteTask, 0, len(toRemove))
+	for _, rem := range toRemove {
+		key := NormalizePluginType(rem.pluginType) + ":" + rem.instanceID
+		seenDeletes[key] = struct{}{}
+		deleteTasks = append(deleteTasks, deleteTask{
+			driver:     rem.driver,
+			pluginType: rem.pluginType,
+			instanceID: rem.instanceID,
+		})
+	}
 	// Also delete explicitly disabled instances from running plugins even if never acquired in registry.
 	for _, inst := range desiredAll {
 		if inst.Enabled {
 			continue
 		}
-		if cli := m.runningClient(inst.Type); cli != nil {
+		key := NormalizePluginType(inst.Type) + ":" + inst.ID
+		if _, dup := seenDeletes[key]; dup {
+			continue
+		}
+		seenDeletes[key] = struct{}{}
+		deleteTasks = append(deleteTasks, deleteTask{
+			pluginType: inst.Type,
+			instanceID: inst.ID,
+		})
+	}
+	runBounded(len(deleteTasks), func(i int) {
+		task := deleteTasks[i]
+		if task.driver != nil {
+			task.driver.Close()
+		}
+		if cli := m.runningClient(task.pluginType); cli != nil {
 			delCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			_ = cli.DeleteInstance(delCtx, inst.ID)
+			_ = cli.DeleteInstance(delCtx, task.instanceID)
 			cancel()
 		}
-	}
+	})
 
-	// Refresh enabled instances in registry and push config to already-running plugins.
+	// Refresh enabled instances in registry and push config to already-running plugins concurrently.
+	enabledList := make([]vfsplugin.InstanceConfig, 0, len(desiredEnabled))
 	for _, inst := range desiredEnabled {
+		enabledList = append(enabledList, inst)
+	}
+	runBounded(len(enabledList), func(i int) {
+		inst := enabledList[i]
 		var pol HostPolicy
 		if policies != nil {
 			pol = policies[inst.ID]
 		}
+		markSynced := func(cli *vfsplugin.Client, knownBootID string, apply func(bootID, socketPath string)) {
+			upCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			if err := cli.UpsertInstance(upCtx, inst); err != nil {
+				return
+			}
+			bootID := knownBootID
+			if bootID == "" {
+				if h, hErr := cli.Health(upCtx); hErr == nil && h != nil {
+					bootID = h.BootID
+				}
+			}
+			if bootID != "" {
+				apply(bootID, cli.SocketPath())
+			}
+		}
+
 		if isSourcePluginType(inst.Type) {
 			src, err := m.AcquireSourceClient(inst, pol)
 			if err != nil {
-				continue
+				return
 			}
-			if cli := m.runningClient(inst.Type); cli != nil {
-				upCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				if err := cli.UpsertInstance(upCtx, inst); err == nil {
-					if h, hErr := cli.Health(upCtx); hErr == nil && h != nil {
-						src.markSynced(h.BootID, cli.SocketPath())
-					}
-				}
-				cancel()
+			if cli, bootID := m.runningClientWithBootID(inst.Type); cli != nil {
+				markSynced(cli, bootID, src.markSynced)
 			}
-			continue
+			return
 		}
 		if isDownloaderPluginType(inst.Type) {
 			dl, err := m.AcquireDownloaderClient(inst, pol)
 			if err != nil {
-				continue
+				return
 			}
-			if cli := m.runningClient(inst.Type); cli != nil {
-				upCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				if err := cli.UpsertInstance(upCtx, inst); err == nil {
-					if h, hErr := cli.Health(upCtx); hErr == nil && h != nil {
-						dl.markSynced(h.BootID, cli.SocketPath())
-					}
-				}
-				cancel()
+			if cli, bootID := m.runningClientWithBootID(inst.Type); cli != nil {
+				markSynced(cli, bootID, dl.markSynced)
 			}
-			continue
+			return
 		}
 		drv, err := m.AcquireDriver(inst, pol)
 		if err != nil {
-			continue
+			return
 		}
-		if cli := m.runningClient(inst.Type); cli != nil {
-			upCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			if err := cli.UpsertInstance(upCtx, inst); err == nil {
-				if h, hErr := cli.Health(upCtx); hErr == nil && h != nil {
-					drv.markSynced(h.BootID, cli.SocketPath())
-				}
-			}
-			cancel()
+		if cli, bootID := m.runningClientWithBootID(inst.Type); cli != nil {
+			markSynced(cli, bootID, drv.markSynced)
 		}
-	}
+	})
 }
 
 // CloseAllDrivers clears the host driver registry and releases all cached CDN HTTP transports.
@@ -308,18 +360,28 @@ func isDownloaderPluginType(pluginType string) bool {
 }
 
 func (m *Manager) runningClient(pluginType string) *vfsplugin.Client {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.runningClientLocked(pluginType)
+	cli, _ := m.runningClientWithBootID(pluginType)
+	return cli
 }
 
 func (m *Manager) runningClientLocked(pluginType string) *vfsplugin.Client {
+	cli, _ := m.runningClientWithBootIDLocked(pluginType)
+	return cli
+}
+
+func (m *Manager) runningClientWithBootID(pluginType string) (*vfsplugin.Client, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.runningClientWithBootIDLocked(pluginType)
+}
+
+func (m *Manager) runningClientWithBootIDLocked(pluginType string) (*vfsplugin.Client, string) {
 	id := NormalizePluginType(pluginType)
 	if proc := m.procs[id]; proc != nil && proc.client != nil && (proc.adopted || isProcessAlive(proc.doneCh)) {
-		return proc.client
+		return proc.client, proc.bootID
 	}
 	if ext := m.extClients[id]; ext != nil && ext.client != nil {
-		return ext.client
+		return ext.client, ext.bootID
 	}
-	return nil
+	return nil, ""
 }

@@ -42,33 +42,62 @@ func notifyMediaSegmentBackfill() {
 	}
 }
 
+const (
+	segmentBackfillBatchSize    = 8
+	segmentBackfillConcurrency  = 4
+	segmentBackfillActiveDelay  = 250 * time.Millisecond
+	segmentBackfillRetryDelay   = 3 * time.Second
+	segmentBackfillIdleInterval = 30 * time.Second
+)
+
+func nextSegmentBackfillInterval(processed, batchSize int) time.Duration {
+	if processed >= batchSize && batchSize > 0 {
+		return segmentBackfillActiveDelay
+	}
+	if processed > 0 {
+		return segmentBackfillRetryDelay
+	}
+	return segmentBackfillIdleInterval
+}
+
 func runMediaSegmentBackfillLoop(ctx context.Context) {
 	if store != nil && store.DB != nil && store.MediaSegments != nil {
 		_ = store.MediaSegments.RecoverStaleProcessingBackfill(store.DB, time.Now().Add(-2*time.Minute))
 	}
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
+	timer := time.NewTimer(segmentBackfillRetryDelay)
+	defer timer.Stop()
+	resetTimer := func(d time.Duration) {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(d)
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-segmentBackfillWakeCh:
-			drainMediaSegmentBackfillBatch(ctx, 8)
-		case <-ticker.C:
-			drainMediaSegmentBackfillBatch(ctx, 8)
+			processed := drainMediaSegmentBackfillBatch(ctx, segmentBackfillBatchSize)
+			resetTimer(nextSegmentBackfillInterval(processed, segmentBackfillBatchSize))
+		case <-timer.C:
+			processed := drainMediaSegmentBackfillBatch(ctx, segmentBackfillBatchSize)
+			resetTimer(nextSegmentBackfillInterval(processed, segmentBackfillBatchSize))
 		}
 	}
 }
 
 func drainMediaSegmentBackfillBatch(ctx context.Context, maxJobs int) int {
-	if store == nil || store.DB == nil || store.MediaSegments == nil {
+	if store == nil || store.DB == nil || store.MediaSegments == nil || maxJobs <= 0 {
 		return 0
 	}
 	cfg, err := gcfg.Load(configPath)
 	if err != nil || cfg == nil || !cfg.Emby.MediaSegments.IsEnabled() {
 		return 0
 	}
-	processed := 0
+	jobs := make([]*database.SegmentBackfillQueue, 0, maxJobs)
 	for i := 0; i < maxJobs; i++ {
 		if ctx.Err() != nil {
 			break
@@ -77,10 +106,33 @@ func drainMediaSegmentBackfillBatch(ctx context.Context, maxJobs int) int {
 		if err != nil || job == nil {
 			break
 		}
-		processMediaSegmentBackfillJob(ctx, cfg, job)
-		processed++
+		jobs = append(jobs, job)
 	}
-	return processed
+	if len(jobs) == 0 {
+		return 0
+	}
+	if len(jobs) == 1 {
+		processMediaSegmentBackfillJob(ctx, cfg, jobs[0])
+		return 1
+	}
+
+	workers := len(jobs)
+	if workers > segmentBackfillConcurrency {
+		workers = segmentBackfillConcurrency
+	}
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for _, job := range jobs {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(j *database.SegmentBackfillQueue) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			processMediaSegmentBackfillJob(ctx, cfg, j)
+		}(job)
+	}
+	wg.Wait()
+	return len(jobs)
 }
 
 func processMediaSegmentBackfillJob(ctx context.Context, cfg *gcfg.Config, job *database.SegmentBackfillQueue) {

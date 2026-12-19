@@ -496,7 +496,10 @@ func (c *Client) postImage(ctx context.Context, path string, body []byte, conten
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("Emby HTTP %d", resp.StatusCode)
 	}
@@ -507,12 +510,40 @@ func (c *Client) RefreshLibrary(ctx context.Context) error {
 	return c.post(ctx, "/Library/Refresh", nil)
 }
 
+// MediaUpdateItem represents a single path update item for Emby's /Library/Media/Updated endpoint.
+type MediaUpdateItem struct {
+	Path       string `json:"Path"`
+	UpdateType string `json:"UpdateType"`
+}
+
 func (c *Client) MediaUpdated(ctx context.Context, path, updateType string) error {
+	return c.MediaUpdatedBatch(ctx, []MediaUpdateItem{{
+		Path:       path,
+		UpdateType: updateType,
+	}})
+}
+
+// MediaUpdatedBatch sends multiple path update notifications to Emby in a single HTTP request.
+func (c *Client) MediaUpdatedBatch(ctx context.Context, updates []MediaUpdateItem) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	filtered := make([]MediaUpdateItem, 0, len(updates))
+	for _, u := range updates {
+		p := strings.TrimSpace(u.Path)
+		if p == "" {
+			continue
+		}
+		filtered = append(filtered, MediaUpdateItem{
+			Path:       p,
+			UpdateType: u.UpdateType,
+		})
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
 	payload := map[string]any{
-		"Updates": []map[string]string{{
-			"Path":       path,
-			"UpdateType": updateType,
-		}},
+		"Updates": filtered,
 	}
 	return c.post(ctx, "/Library/Media/Updated", payload)
 }

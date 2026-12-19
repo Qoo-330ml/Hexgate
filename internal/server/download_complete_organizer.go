@@ -20,22 +20,29 @@ const (
 	downloadCompleteRecentWindow = 15 * time.Minute
 	downloadCompletePollTimeout  = 45 * time.Second
 	downloadCompleteHexgateTag   = "Hexgate"
+	downloadCompleteStateTTL     = 48 * time.Hour
 )
 
 type downloadTorrentWatchState struct {
 	incomplete bool
 	handled    bool
+	lastSeen   time.Time
+}
+
+type downloadHintEntry struct {
+	hint       subscription.MediaPipelineHint
+	recordedAt time.Time
 }
 
 type downloadCompleteOrganizerMonitor struct {
 	mu         sync.Mutex
 	states     map[string]downloadTorrentWatchState // key: downloaderID:hash
-	hintsByKey map[string]subscription.MediaPipelineHint
+	hintsByKey map[string]downloadHintEntry
 }
 
 var downloadCompleteOrganizer = &downloadCompleteOrganizerMonitor{
 	states:     make(map[string]downloadTorrentWatchState),
-	hintsByKey: make(map[string]subscription.MediaPipelineHint),
+	hintsByKey: make(map[string]downloadHintEntry),
 }
 
 type manualCloudOfflineEntry struct {
@@ -98,14 +105,15 @@ func (m *downloadCompleteOrganizerMonitor) RegisterHint(downloaderID, infoHash s
 		return
 	}
 	key := dlID + ":" + hash
+	now := time.Now()
 	m.mu.Lock()
 	if m.hintsByKey == nil {
-		m.hintsByKey = make(map[string]subscription.MediaPipelineHint)
+		m.hintsByKey = make(map[string]downloadHintEntry)
 	}
-	m.hintsByKey[key] = hint
+	m.hintsByKey[key] = downloadHintEntry{hint: hint, recordedAt: now}
 	// Mark as incomplete so completion triggers immediately even if observed first time as completed.
 	if st, ok := m.states[key]; !ok || !st.handled {
-		m.states[key] = downloadTorrentWatchState{incomplete: true, handled: false}
+		m.states[key] = downloadTorrentWatchState{incomplete: true, handled: false, lastSeen: now}
 	}
 	m.mu.Unlock()
 }
@@ -113,11 +121,40 @@ func (m *downloadCompleteOrganizerMonitor) RegisterHint(downloaderID, infoHash s
 func (m *downloadCompleteOrganizerMonitor) popHint(key string) (subscription.MediaPipelineHint, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	h, ok := m.hintsByKey[key]
+	entry, ok := m.hintsByKey[key]
 	if ok {
 		delete(m.hintsByKey, key)
 	}
-	return h, ok
+	return entry.hint, ok
+}
+
+// prune removes disappeared torrent watch states for a successfully polled downloader
+// and expires stale hints/states beyond downloadCompleteStateTTL to prevent unbounded growth.
+func (m *downloadCompleteOrganizerMonitor) prune(dlPrefix string, liveKeys map[string]struct{}, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prefix := strings.ToLower(strings.TrimSpace(dlPrefix)) + ":"
+	cutoff := now.Add(-downloadCompleteStateTTL)
+	for k, st := range m.states {
+		if strings.HasPrefix(k, prefix) {
+			if _, alive := liveKeys[k]; !alive {
+				// Keep very recently registered hint states briefly until the torrent appears in ListTasks.
+				if h, hasHint := m.hintsByKey[k]; hasHint && now.Sub(h.recordedAt) < 10*time.Minute {
+					continue
+				}
+				delete(m.states, k)
+				continue
+			}
+		}
+		if !st.lastSeen.IsZero() && st.lastSeen.Before(cutoff) {
+			delete(m.states, k)
+		}
+	}
+	for k, entry := range m.hintsByKey {
+		if !entry.recordedAt.IsZero() && entry.recordedAt.Before(cutoff) {
+			delete(m.hintsByKey, k)
+		}
+	}
 }
 
 func registerDownloadCompleteOrganizerScheduler() {
@@ -162,22 +199,56 @@ func pollDownloaderCompletionsForOrganize() {
 		return
 	}
 	now := time.Now()
-	for _, dl := range activeDownloaders {
+	type dlPollResult struct {
+		dlID  string
+		tasks []vfsplugin.DownloaderTask
+		ok    bool
+	}
+	pollResults := make([]dlPollResult, len(activeDownloaders))
+	const maxDLPollConcurrency = 6
+	workers := len(activeDownloaders)
+	if workers > maxDLPollConcurrency {
+		workers = maxDLPollConcurrency
+	}
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for i, dl := range activeDownloaders {
 		if ctx.Err() != nil {
-			return
+			break
 		}
-		listResp, lErr := dlCat.ListTasks(ctx, dl.ID, vfsplugin.DownloaderListRequest{
-			Tags: []string{downloadCompleteHexgateTag},
-		})
-		if lErr != nil || listResp == nil || len(listResp.Tasks) == 0 {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, dlID string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			listResp, lErr := dlCat.ListTasks(ctx, dlID, vfsplugin.DownloaderListRequest{
+				Tags: []string{downloadCompleteHexgateTag},
+			})
+			if lErr != nil || listResp == nil {
+				return
+			}
+			pollResults[idx] = dlPollResult{
+				dlID:  dlID,
+				tasks: listResp.Tasks,
+				ok:    true,
+			}
+		}(i, dl.ID)
+	}
+	wg.Wait()
+
+	for _, res := range pollResults {
+		if !res.ok {
 			continue
 		}
-		for _, t := range listResp.Tasks {
+		dlIDLower := strings.ToLower(strings.TrimSpace(res.dlID))
+		liveKeys := make(map[string]struct{}, len(res.tasks))
+		for _, t := range res.tasks {
 			hash := strings.ToLower(strings.TrimSpace(t.InfoHash))
 			if hash == "" {
 				continue
 			}
-			key := strings.ToLower(strings.TrimSpace(dl.ID)) + ":" + hash
+			key := dlIDLower + ":" + hash
+			liveKeys[key] = struct{}{}
 			isComplete := strings.EqualFold(t.State, "completed") || strings.EqualFold(t.State, "seeding") || t.Progress >= 0.999
 			shouldTrigger, _ := downloadCompleteOrganizer.observe(key, isComplete, now)
 			if !shouldTrigger {
@@ -221,13 +292,16 @@ func pollDownloaderCompletionsForOrganize() {
 					if task.AutoGenerateStrm && !task.DryRun && (len(result.StrmEntries) > 0 || len(result.StrmPaths) > 0) {
 						runOrganizerAutoStrm(idx, result)
 					} else if task.TaskType == "local" && len(result.StrmPaths) > 0 {
+						dirs := make([]string, 0, len(result.StrmPaths))
 						for _, p := range result.StrmPaths {
-							notifyEmbyStrmGenerated(cfg, filepath.Dir(p))
+							dirs = append(dirs, filepath.Dir(p))
 						}
+						notifyEmbyStrmGeneratedBatch(cfg, dirs)
 					}
 				}
 			}(taskIdx, orgHint, t.Name)
 		}
+		downloadCompleteOrganizer.prune(dlIDLower, liveKeys, now)
 	}
 }
 
@@ -308,19 +382,23 @@ func (m *downloadCompleteOrganizerMonitor) observe(key string, complete bool, no
 	defer m.mu.Unlock()
 	state, seen := m.states[key]
 	if state.handled {
+		state.lastSeen = now
+		m.states[key] = state
 		return false, true
 	}
 	if !complete {
-		m.states[key] = downloadTorrentWatchState{incomplete: true, handled: false}
+		m.states[key] = downloadTorrentWatchState{incomplete: true, handled: false, lastSeen: now}
 		return false, false
 	}
 	// Completed torrent.
 	if !seen {
 		// First observation: only treat as "just finished" when completion is recent,
 		// so historical completed torrents don't all fire after restart.
-		m.states[key] = downloadTorrentWatchState{incomplete: false, handled: true}
+		m.states[key] = downloadTorrentWatchState{incomplete: false, handled: true, lastSeen: now}
 		return false, true
 	}
+	state.lastSeen = now
+	m.states[key] = state
 	if state.incomplete {
 		return true, false
 	}
@@ -334,6 +412,7 @@ func (m *downloadCompleteOrganizerMonitor) markHandled(key string) {
 	state := m.states[key]
 	state.incomplete = false
 	state.handled = true
+	state.lastSeen = time.Now()
 	m.states[key] = state
 }
 

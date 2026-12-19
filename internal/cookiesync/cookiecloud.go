@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin/ptcatalog"
@@ -37,6 +38,50 @@ type BrowserCookie struct {
 type CookieCloudData struct {
 	CookieData map[string][]BrowserCookie `json:"cookie_data"`
 	UpdateTime string                     `json:"update_time,omitempty"`
+}
+
+var (
+	cookieCloudClientMu    sync.Mutex
+	cookieCloudClients     = map[string]*http.Client{}
+	cookieCloudClientOrder []string
+)
+
+const maxCookieCloudClientCache = 8
+
+func getCookieCloudHTTPClient(proxyURL string) *http.Client {
+	key := strings.TrimSpace(proxyURL)
+	cookieCloudClientMu.Lock()
+	defer cookieCloudClientMu.Unlock()
+	if c, ok := cookieCloudClients[key]; ok {
+		return c
+	}
+	if len(cookieCloudClientOrder) >= maxCookieCloudClientCache {
+		oldest := cookieCloudClientOrder[0]
+		cookieCloudClientOrder = cookieCloudClientOrder[1:]
+		if oldClient, ok := cookieCloudClients[oldest]; ok {
+			if tr, ok := oldClient.Transport.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
+			delete(cookieCloudClients, oldest)
+		}
+	}
+	transport := &http.Transport{
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     60 * time.Second,
+	}
+	if key != "" {
+		if pu, pErr := url.Parse(key); pErr == nil && pu.Scheme != "" && pu.Host != "" {
+			transport.Proxy = http.ProxyURL(pu)
+		}
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   20 * time.Second,
+	}
+	cookieCloudClients[key] = client
+	cookieCloudClientOrder = append(cookieCloudClientOrder, key)
+	return client
 }
 
 // FetchCookieCloud downloads and decrypts cookies from a CookieCloud server.
@@ -65,19 +110,7 @@ func FetchCookieCloud(ctx context.Context, serverURL, uuid, password, proxyURL s
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "Hexgate-CookieSync/1.0")
 
-	transport := &http.Transport{
-		MaxIdleConns:    4,
-		IdleConnTimeout: 30 * time.Second,
-	}
-	if p := strings.TrimSpace(proxyURL); p != "" {
-		if pu, pErr := url.Parse(p); pErr == nil && pu.Scheme != "" && pu.Host != "" {
-			transport.Proxy = http.ProxyURL(pu)
-		}
-	}
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   20 * time.Second,
-	}
+	client := getCookieCloudHTTPClient(proxyURL)
 
 	resp, err := client.Do(req)
 	if err != nil {

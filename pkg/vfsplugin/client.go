@@ -416,6 +416,19 @@ func (c *Client) ExecuteActionLong(ctx context.Context, instanceID, actionID str
 	return &resp, nil
 }
 
+// ExecuteActionInto runs a custom action and decodes the JSON envelope directly into out,
+// avoiding intermediate map[string]any allocations and double JSON round-trips.
+func (c *Client) ExecuteActionInto(ctx context.Context, instanceID, actionID string, params map[string]any, out any) error {
+	path := c.instanceEndpoint(instanceID, "actions/"+neturl.PathEscape(actionID))
+	return c.doJSON(ctx, http.MethodPost, path, ActionRequest{Params: params}, out)
+}
+
+// ExecuteActionLongInto runs a long-running custom action and decodes the JSON envelope directly into out.
+func (c *Client) ExecuteActionLongInto(ctx context.Context, instanceID, actionID string, params map[string]any, out any) error {
+	path := c.instanceEndpoint(instanceID, "actions/"+neturl.PathEscape(actionID))
+	return c.doJSONLong(ctx, http.MethodPost, path, ActionRequest{Params: params}, out)
+}
+
 // ExecutePluginAction runs a plugin-wide action (not bound to a specific configured instance).
 func (c *Client) ExecutePluginAction(ctx context.Context, actionID string, params map[string]any) (*ActionResponse, error) {
 	var resp ActionResponse

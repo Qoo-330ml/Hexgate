@@ -43,10 +43,12 @@ type managedProcess struct {
 }
 
 type cachedExternalClient struct {
-	socketPath string
-	bootID     string
-	client     *vfsplugin.Client
-	lastCheck  time.Time
+	socketPath  string
+	bootID      string
+	client      *vfsplugin.Client
+	lastCheck   time.Time
+	manifest    vfsplugin.Manifest
+	hasManifest bool
 }
 
 // Manager discovers, launches, monitors, and connects to external Go VFS plugin processes.
@@ -564,6 +566,41 @@ func (m *Manager) ListLoadedManifests() []vfsplugin.Manifest {
 	return out
 }
 
+// getOrFetchManifest returns the cached Manifest for an active managed/external plugin
+// when the client pointer matches, avoiding redundant UDS RPCs on hot paths.
+func (m *Manager) getOrFetchManifest(ctx context.Context, id string, client *vfsplugin.Client) (*vfsplugin.Manifest, error) {
+	id = NormalizePluginType(id)
+	m.mu.Lock()
+	if proc := m.procs[id]; proc != nil && proc.client == client && proc.manifest.ID != "" {
+		cp := proc.manifest
+		m.mu.Unlock()
+		return &cp, nil
+	}
+	if ext := m.extClients[id]; ext != nil && ext.client == client && ext.hasManifest && ext.manifest.ID != "" {
+		cp := ext.manifest
+		m.mu.Unlock()
+		return &cp, nil
+	}
+	m.mu.Unlock()
+
+	manifest, err := client.Manifest(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if manifest != nil && manifest.ID != "" {
+		m.mu.Lock()
+		if proc := m.procs[id]; proc != nil && proc.client == client {
+			proc.manifest = *manifest
+		}
+		if ext := m.extClients[id]; ext != nil && ext.client == client {
+			ext.manifest = *manifest
+			ext.hasManifest = true
+		}
+		m.mu.Unlock()
+	}
+	return manifest, nil
+}
+
 // DiscoverPlugins inspects all configured binaries, running processes, and external sockets,
 // starting discovered binaries on demand to collect live Manifest metadata.
 func (m *Manager) DiscoverPlugins(ctx context.Context) []PluginDescriptor {
@@ -590,33 +627,53 @@ func (m *Manager) DiscoverPlugins(ctx context.Context) []PluginDescriptor {
 	}
 	sort.Strings(ids)
 
-	out := make([]PluginDescriptor, 0, len(ids))
-	for _, id := range ids {
-		desc := PluginDescriptor{
-			ID:         id,
-			BinaryPath: bins[id],
-			Manifest:   vfsplugin.Manifest{ID: id, DisplayName: displayLabel(id), APIVersion: vfsplugin.APIVersion},
-		}
-		client, err := m.EnsureClient(ctx, id)
-		if err != nil {
-			desc.Error = err.Error()
-			out = append(out, desc)
-			continue
-		}
-		manifest, mErr := client.Manifest(ctx)
-		if mErr != nil {
-			desc.Error = mErr.Error()
-			out = append(out, desc)
-			continue
-		}
-		desc.Running = true
-		desc.SocketPath = client.SocketPath()
-		if extSock, ok := extSockets[id]; ok && desc.SocketPath == "" {
-			desc.SocketPath = extSock
-		}
-		desc.Manifest = manifestVal(manifest)
-		out = append(out, desc)
+	out := make([]PluginDescriptor, len(ids))
+	if len(ids) == 0 {
+		return out
 	}
+
+	const maxWorkers = 6
+	workers := len(ids)
+	if workers > maxWorkers {
+		workers = maxWorkers
+	}
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+
+	for i, id := range ids {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, pluginID string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			desc := PluginDescriptor{
+				ID:         pluginID,
+				BinaryPath: bins[pluginID],
+				Manifest:   vfsplugin.Manifest{ID: pluginID, DisplayName: displayLabel(pluginID), APIVersion: vfsplugin.APIVersion},
+			}
+			client, err := m.EnsureClient(ctx, pluginID)
+			if err != nil {
+				desc.Error = err.Error()
+				out[idx] = desc
+				return
+			}
+			manifest, mErr := m.getOrFetchManifest(ctx, pluginID, client)
+			if mErr != nil {
+				desc.Error = mErr.Error()
+				out[idx] = desc
+				return
+			}
+			desc.Running = true
+			desc.SocketPath = client.SocketPath()
+			if extSock, ok := extSockets[pluginID]; ok && desc.SocketPath == "" {
+				desc.SocketPath = extSock
+			}
+			desc.Manifest = manifestVal(manifest)
+			out[idx] = desc
+		}(i, id)
+	}
+	wg.Wait()
 	return out
 }
 
@@ -630,7 +687,7 @@ func (m *Manager) TestEphemeralInstance(ctx context.Context, cfg vfsplugin.Insta
 	if err != nil {
 		return 0, vfsplugin.Manifest{}, err
 	}
-	manifest, _ := client.Manifest(ctx)
+	manifest, _ := m.getOrFetchManifest(ctx, pluginType, client)
 
 	testCfg := cfg
 	testCfg.Type = pluginType

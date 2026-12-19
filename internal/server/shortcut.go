@@ -12,7 +12,6 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
-	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 )
 
 func generateShortcutToken() (string, error) {
@@ -106,11 +105,10 @@ func handleShortcutSearch(c *gin.Context) {
 	}
 	year, _ := strconv.Atoi(strings.TrimSpace(c.Query("year")))
 
-	tmdb := organizer.NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
-	_ = tmdb.SetProxy(cfg.System.Proxy)
+	tmdb, _ := getSharedTMDBClient(cfg)
 	results, searchErr := tmdb.SearchOptions(c.Request.Context(), mediaType, query, year)
 	if (searchErr != nil || len(results) == 0) && len(query) > 0 {
-		if subj, dErr := organizer.NewDoubanClient().SearchSubject(c.Request.Context(), query, mediaType); dErr == nil && subj != nil {
+		if subj, dErr := getSharedDoubanClient().SearchSubject(c.Request.Context(), query, mediaType); dErr == nil && subj != nil {
 			c.JSON(http.StatusOK, gin.H{"results": results, "douban_hint": subj})
 			return
 		}
