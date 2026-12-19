@@ -61,6 +61,35 @@ function parseDirRuleInput(raw: string): string[] {
   return out
 }
 
+function parseCooldownMinutesInput(raw: string): number[] {
+  const out: number[] = []
+  for (const token of raw.split(/[,;\s]+/)) {
+    const trimmed = token.trim()
+    if (!trimmed) continue
+    const num = Math.floor(Number(trimmed))
+    if (!Number.isFinite(num) || num <= 0) continue
+    out.push(Math.min(num, 24 * 60))
+    if (out.length >= 10) break
+  }
+  return out
+}
+
+function normalizeRapidCooldownMode(mode?: string): "deferred" | "immediate" | "rapid_only" {
+  switch ((mode || "").trim().toLowerCase()) {
+    case "immediate":
+    case "none":
+    case "off":
+    case "disabled":
+      return "immediate"
+    case "rapid_only":
+    case "rapid-only":
+    case "only_rapid":
+      return "rapid_only"
+    default:
+      return "deferred"
+  }
+}
+
 const emptyTask = (nextNumber: number): UploadTaskConfig => ({
   name: `上传任务 ${nextNumber}`,
   enabled: true,
@@ -76,6 +105,8 @@ const emptyTask = (nextNumber: number): UploadTaskConfig => ({
   exclude_exts: [],
   exclude_dirs: [],
   delete_after_upload: false,
+  rapid_cooldown_mode: "deferred",
+  rapid_cooldown_minutes: [],
 })
 
 type UploadTaskDrawerProps = {
@@ -92,6 +123,7 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
   const [includeExtsText, setIncludeExtsText] = useState("")
   const [excludeExtsText, setExcludeExtsText] = useState("")
   const [excludeDirsText, setExcludeDirsText] = useState("")
+  const [cooldownMinutesText, setCooldownMinutesText] = useState("")
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
 
@@ -110,15 +142,20 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
         setConfig(merged)
         if (taskIndex !== null && merged.upload.tasks[taskIndex]) {
           const existing = { ...merged.upload.tasks[taskIndex] }
-          setDraft(existing)
+          setDraft({
+            ...existing,
+            rapid_cooldown_mode: normalizeRapidCooldownMode(existing.rapid_cooldown_mode),
+          })
           setIncludeExtsText((existing.include_exts ?? []).join(", "))
           setExcludeExtsText((existing.exclude_exts ?? []).join(", "))
           setExcludeDirsText((existing.exclude_dirs ?? []).join(", "))
+          setCooldownMinutesText((existing.rapid_cooldown_minutes ?? []).join(", "))
         } else {
           setDraft(emptyTask(merged.upload.tasks.length + 1))
           setIncludeExtsText("")
           setExcludeExtsText("")
           setExcludeDirsText("")
+          setCooldownMinutesText("")
         }
       })
       .catch(err => {
@@ -153,12 +190,15 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
     }
     setSaving(true)
     try {
+      const rapidMode = normalizeRapidCooldownMode(draft.rapid_cooldown_mode)
       const normalizedTask: UploadTaskConfig = {
         ...draft,
         include_exts: parseExtInput(includeExtsText),
         exclude_exts: parseExtInput(excludeExtsText),
         exclude_dirs: parseDirRuleInput(excludeDirsText),
         delete_after_upload: Boolean(draft.delete_after_upload),
+        rapid_cooldown_mode: rapidMode,
+        rapid_cooldown_minutes: rapidMode === "deferred" ? parseCooldownMinutesInput(cooldownMinutesText) : [],
       }
       const nextTasks = [...config.upload.tasks]
       if (taskIndex !== null && nextTasks[taskIndex]) {
@@ -284,12 +324,60 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
             title="高级选项"
             summary={[
               `冲突策略：${draft.conflict_mode === "overwrite" ? "覆盖" : "跳过已存在"}`,
+              !isCustomStorage && draft.rapid_upload
+                ? `秒传未命中：${
+                    normalizeRapidCooldownMode(draft.rapid_cooldown_mode) === "immediate"
+                      ? "立即转普通上传"
+                      : normalizeRapidCooldownMode(draft.rapid_cooldown_mode) === "rapid_only"
+                        ? "仅秒传"
+                        : parseCooldownMinutesInput(cooldownMinutesText).length > 0
+                          ? `延迟冷却(${parseCooldownMinutesInput(cooldownMinutesText).join("/")}m)`
+                          : "延迟冷却(30/90m)"
+                  }`
+                : "",
               parseExtInput(includeExtsText).length > 0 ? `白名单 ${parseExtInput(includeExtsText).length} 项` : "",
               parseExtInput(excludeExtsText).length > 0 ? `黑名单 ${parseExtInput(excludeExtsText).length} 项` : "",
               parseDirRuleInput(excludeDirsText).length > 0 ? `排除目录 ${parseDirRuleInput(excludeDirsText).length} 项` : "",
             ].filter(Boolean).join(" · ")}
           >
             <div className="space-y-4">
+              {!isCustomStorage && draft.rapid_upload && (
+                <div className="space-y-3 rounded-lg border border-border/70 bg-secondary/20 p-3">
+                  <div className="space-y-1.5">
+                    <Label>秒传未命中处理策略</Label>
+                    <Select
+                      value={normalizeRapidCooldownMode(draft.rapid_cooldown_mode)}
+                      onValueChange={v => patch({ rapid_cooldown_mode: v })}
+                    >
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="deferred">延迟冷却重试（默认 30/90 分钟，单文件独立计时不阻塞队列）</SelectItem>
+                        <SelectItem value="immediate">免冷却，队尾立即转普通上传</SelectItem>
+                        <SelectItem value="rapid_only">仅秒传（未命中跳过普通上传）</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <p className="text-[11px] text-muted-foreground">
+                      批量及实时监控均会优先放行后续可秒传文件；冷却中的文件独立计时，不会阻塞队列中的其他资源。
+                    </p>
+                  </div>
+
+                  {normalizeRapidCooldownMode(draft.rapid_cooldown_mode) === "deferred" && (
+                    <div className="space-y-1.5">
+                      <Label>自定义冷却间隔（分钟，留空默认 30, 90）</Label>
+                      <Input
+                        value={cooldownMinutesText}
+                        onChange={e => setCooldownMinutesText(e.target.value)}
+                        placeholder="30, 90"
+                        className="font-mono text-xs"
+                      />
+                      <p className="text-[11px] text-muted-foreground">
+                        逗号或空格分隔多轮等待分钟数（例如 15, 60）；每轮复用本地 SHA1 缓存，不重复读盘。
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="space-y-1.5">
                 <Label>远端同名文件冲突处理</Label>
                 <Select

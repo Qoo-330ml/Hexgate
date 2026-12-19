@@ -687,11 +687,19 @@ func (d *DualDriver) SupportsRapidUpload() bool {
 }
 
 func (d *DualDriver) UploadFile(ctx context.Context, dirID, localPath string) (*vfs.UploadResult, error) {
+	return d.UploadFileWithHash(ctx, dirID, localPath, "", true)
+}
+
+func (d *DualDriver) UploadFileWithoutPickCode(ctx context.Context, dirID, localPath string) (*vfs.UploadResult, error) {
+	return d.UploadFileWithHash(ctx, dirID, localPath, "", false)
+}
+
+func (d *DualDriver) UploadFileWithHash(ctx context.Context, dirID, localPath, sha1Hex string, resolvePickCode bool) (*vfs.UploadResult, error) {
 	if d == nil || d.vfsDriver == nil {
 		return nil, fmt.Errorf("存储驱动不可用")
 	}
 	if _, ok := d.vfsDriver.(vfs.ActionRunner); ok && d.vfsDriver.Kind() == vfs.Kind115 {
-		return uploadLocalViaPluginAction(ctx, d, dirID, localPath, true)
+		return uploadLocalViaPluginAction(ctx, d, dirID, localPath, sha1Hex, resolvePickCode)
 	}
 	f, err := os.Open(localPath)
 	if err != nil {
@@ -718,24 +726,23 @@ func (d *DualDriver) UploadFile(ctx context.Context, dirID, localPath string) (*
 	}, nil
 }
 
-func (d *DualDriver) UploadFileWithoutPickCode(ctx context.Context, dirID, localPath string) (*vfs.UploadResult, error) {
-	if d != nil && d.vfsDriver != nil {
-		if _, ok := d.vfsDriver.(vfs.ActionRunner); ok && d.vfsDriver.Kind() == vfs.Kind115 {
-			return uploadLocalViaPluginAction(ctx, d, dirID, localPath, false)
-		}
-	}
-	return d.UploadFile(ctx, dirID, localPath)
+func (d *DualDriver) TryRapidUpload(ctx context.Context, dirID, localPath string) (*vfs.UploadResult, bool, error) {
+	return d.TryRapidUploadWithHash(ctx, dirID, localPath, "")
 }
 
-func (d *DualDriver) TryRapidUpload(ctx context.Context, dirID, localPath string) (*vfs.UploadResult, bool, error) {
+func (d *DualDriver) TryRapidUploadWithHash(ctx context.Context, dirID, localPath, sha1Hex string) (*vfs.UploadResult, bool, error) {
 	if d == nil || d.vfsDriver == nil {
 		return nil, false, fmt.Errorf("存储驱动不可用")
 	}
 	if _, ok := d.vfsDriver.(vfs.ActionRunner); ok && d.vfsDriver.Kind() == vfs.Kind115 {
-		resp, err := d.executeLongAction(ctx, "rapid_upload", map[string]any{
+		params := map[string]any{
 			"dir_id":     dirID,
 			"local_path": localPath,
-		})
+		}
+		if sha1Trim := strings.ToUpper(strings.TrimSpace(sha1Hex)); sha1Trim != "" {
+			params["sha1"] = sha1Trim
+		}
+		resp, err := d.executeLongAction(ctx, "rapid_upload", params)
 		if err != nil {
 			return nil, false, err
 		}
@@ -812,12 +819,16 @@ func (d *DualDriver) GetAccountName() string {
 	return d.vfsDriver.AccountName()
 }
 
-func uploadLocalViaPluginAction(ctx context.Context, d *DualDriver, dirID, localPath string, resolvePickCode bool) (*vfs.UploadResult, error) {
-	resp, err := d.executeLongAction(ctx, "upload_local", map[string]any{
+func uploadLocalViaPluginAction(ctx context.Context, d *DualDriver, dirID, localPath, sha1Hex string, resolvePickCode bool) (*vfs.UploadResult, error) {
+	params := map[string]any{
 		"dir_id":           dirID,
 		"local_path":       localPath,
 		"resolve_pickcode": resolvePickCode,
-	})
+	}
+	if sha1Trim := strings.ToUpper(strings.TrimSpace(sha1Hex)); sha1Trim != "" {
+		params["sha1"] = sha1Trim
+	}
+	resp, err := d.executeLongAction(ctx, "upload_local", params)
 	if err != nil {
 		return nil, err
 	}

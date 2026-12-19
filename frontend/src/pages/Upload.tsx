@@ -332,9 +332,28 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
                               </Badge>
                             )}
                             {task.rapid_upload && task.enabled && (
-                              <Badge variant="teal">
+                              <Badge
+                                variant="teal"
+                                title={
+                                  task.rapid_cooldown_mode === "immediate"
+                                    ? "秒传未命中时不冷却，推迟到本批队尾立即转普通上传"
+                                    : task.rapid_cooldown_mode === "rapid_only"
+                                      ? "仅尝试秒传，未命中时跳过普通上传"
+                                      : `秒传未命中后独立延迟冷却重试（${
+                                          task.rapid_cooldown_minutes && task.rapid_cooldown_minutes.length > 0
+                                            ? task.rapid_cooldown_minutes.join("/")
+                                            : "30/90"
+                                        } 分钟），不阻塞队列其他文件`
+                                }
+                              >
                                 <Zap className="h-3 w-3" />
-                                秒传
+                                {task.rapid_cooldown_mode === "immediate"
+                                  ? "秒传·免冷却"
+                                  : task.rapid_cooldown_mode === "rapid_only"
+                                    ? "仅秒传"
+                                    : task.rapid_cooldown_minutes && task.rapid_cooldown_minutes.length > 0
+                                      ? `秒传·${task.rapid_cooldown_minutes.join("/")}m`
+                                      : "秒传"}
                               </Badge>
                             )}
                             {task.driver_name?.trim() && (

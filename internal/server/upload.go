@@ -20,45 +20,49 @@ func getUploadTasks(c *gin.Context) {
 	}
 
 	type TaskItem struct {
-		Index             int      `json:"index"`
-		Name              string   `json:"name"`
-		Enabled           bool     `json:"enabled"`
-		LocalPath         string   `json:"local_path"`
-		RemotePath        string   `json:"remote_path"`
-		ConflictMode      string   `json:"conflict_mode"`
-		DriverName        string   `json:"driver_name"`
-		CookieName        string   `json:"cookie_name"`
-		Watch             bool     `json:"watch"`
-		RapidUpload       bool     `json:"rapid_upload"`
-		GenerateStrm      bool     `json:"generate_strm"`
-		StrmTaskIndex     int      `json:"strm_task_index"`
-		IncludeExts       []string `json:"include_exts,omitempty"`
-		ExcludeExts       []string `json:"exclude_exts,omitempty"`
-		ExcludeDirs       []string `json:"exclude_dirs,omitempty"`
-		DeleteAfterUpload bool     `json:"delete_after_upload,omitempty"`
-		Running           bool     `json:"running"`
+		Index                int      `json:"index"`
+		Name                 string   `json:"name"`
+		Enabled              bool     `json:"enabled"`
+		LocalPath            string   `json:"local_path"`
+		RemotePath           string   `json:"remote_path"`
+		ConflictMode         string   `json:"conflict_mode"`
+		DriverName           string   `json:"driver_name"`
+		CookieName           string   `json:"cookie_name"`
+		Watch                bool     `json:"watch"`
+		RapidUpload          bool     `json:"rapid_upload"`
+		GenerateStrm         bool     `json:"generate_strm"`
+		StrmTaskIndex        int      `json:"strm_task_index"`
+		IncludeExts          []string `json:"include_exts,omitempty"`
+		ExcludeExts          []string `json:"exclude_exts,omitempty"`
+		ExcludeDirs          []string `json:"exclude_dirs,omitempty"`
+		DeleteAfterUpload    bool     `json:"delete_after_upload,omitempty"`
+		RapidCooldownMode    string   `json:"rapid_cooldown_mode,omitempty"`
+		RapidCooldownMinutes []int    `json:"rapid_cooldown_minutes,omitempty"`
+		Running              bool     `json:"running"`
 	}
 
 	var tasks []TaskItem
 	for i, t := range cfg.Upload.Tasks {
 		tasks = append(tasks, TaskItem{
-			Index:             i,
-			Name:              t.Name,
-			Enabled:           t.Enabled,
-			LocalPath:         t.LocalPath,
-			RemotePath:        t.RemotePath,
-			ConflictMode:      t.ConflictMode,
-			DriverName:        t.DriverName,
-			CookieName:        t.CookieName,
-			Watch:             t.Watch,
-			RapidUpload:       t.RapidUpload,
-			GenerateStrm:      t.GenerateStrm,
-			StrmTaskIndex:     t.StrmTaskIndex,
-			IncludeExts:       t.IncludeExts,
-			ExcludeExts:       t.ExcludeExts,
-			ExcludeDirs:       t.ExcludeDirs,
-			DeleteAfterUpload: t.DeleteAfterUpload,
-			Running:           uploader.IsRunning(i),
+			Index:                i,
+			Name:                 t.Name,
+			Enabled:              t.Enabled,
+			LocalPath:            t.LocalPath,
+			RemotePath:           t.RemotePath,
+			ConflictMode:         t.ConflictMode,
+			DriverName:           t.DriverName,
+			CookieName:           t.CookieName,
+			Watch:                t.Watch,
+			RapidUpload:          t.RapidUpload,
+			GenerateStrm:         t.GenerateStrm,
+			StrmTaskIndex:        t.StrmTaskIndex,
+			IncludeExts:          t.IncludeExts,
+			ExcludeExts:          t.ExcludeExts,
+			ExcludeDirs:          t.ExcludeDirs,
+			DeleteAfterUpload:    t.DeleteAfterUpload,
+			RapidCooldownMode:    gcfg.NormalizeRapidCooldownMode(t.RapidCooldownMode, t.RapidCooldownMinutes),
+			RapidCooldownMinutes: gcfg.NormalizeRapidCooldownMinutes(t.RapidCooldownMinutes),
+			Running:              uploader.IsRunning(i),
 		})
 	}
 

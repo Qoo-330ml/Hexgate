@@ -40,6 +40,14 @@ type uploadWithoutPickCodeDriver interface {
 	UploadFileWithoutPickCode(ctx context.Context, dirID, localPath string) (*vfs.UploadResult, error)
 }
 
+type rapidUploadWithHashDriver interface {
+	TryRapidUploadWithHash(ctx context.Context, dirID, localPath, sha1Hex string) (*vfs.UploadResult, bool, error)
+}
+
+type uploadWithHashDriver interface {
+	UploadFileWithHash(ctx context.Context, dirID, localPath, sha1Hex string, resolvePickCode bool) (*vfs.UploadResult, error)
+}
+
 type uploadStrmGenerateDriver interface {
 	UploadDriver
 	GetFileByPath(ctx context.Context, path string) (*vfs.File, error)
@@ -112,6 +120,16 @@ type uploadStrmCandidate struct {
 	PickCode    string
 }
 
+type deferredRapidUpload struct {
+	FileIndex   int
+	File        FileEntry
+	TargetDirID string
+	LocalSHA1   string
+	LocalED2K   string
+	NextRound   int
+	RetryAt     time.Time
+}
+
 type uploadManifest struct {
 	Version     int                            `json:"version"`
 	Entries     map[string]uploadManifestEntry `json:"entries"`
@@ -146,6 +164,20 @@ type TaskProgress struct {
 	EndTime   *time.Time  `json:"end_time"`
 }
 
+type runningTaskInbox struct {
+	paths   []string
+	pathSet map[string]struct{}
+	notify  chan struct{}
+	closed  bool
+}
+
+func newRunningTaskInbox() *runningTaskInbox {
+	return &runningTaskInbox{
+		pathSet: make(map[string]struct{}),
+		notify:  make(chan struct{}, 1),
+	}
+}
+
 type Uploader struct {
 	configPath string
 	logger     *zap.SugaredLogger
@@ -154,6 +186,7 @@ type Uploader struct {
 	mu                  sync.Mutex
 	manifestMu          sync.Mutex
 	running             map[int]context.CancelFunc
+	inboxes             map[int]*runningTaskInbox
 	progress            map[int]*TaskProgress
 	strmRunner          func(ctx context.Context, taskIndex int, remotePaths []string) error
 	onUploadDirComplete func(ctx context.Context, driverName, remoteDir string)
@@ -217,8 +250,73 @@ func NewUploader(configPath string, logger *zap.SugaredLogger) *Uploader {
 		configPath: configPath,
 		logger:     logger,
 		running:    make(map[int]context.CancelFunc),
+		inboxes:    make(map[int]*runningTaskInbox),
 		progress:   make(map[int]*TaskProgress),
 	}
+}
+
+func (u *Uploader) enqueueRunningTaskPathsLocked(taskIndex int, paths []string) bool {
+	if len(paths) == 0 || u.inboxes == nil {
+		return false
+	}
+	inbox := u.inboxes[taskIndex]
+	if inbox == nil || inbox.closed {
+		return false
+	}
+	added := false
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if _, exists := inbox.pathSet[p]; exists {
+			continue
+		}
+		inbox.pathSet[p] = struct{}{}
+		inbox.paths = append(inbox.paths, p)
+		added = true
+	}
+	if added {
+		select {
+		case inbox.notify <- struct{}{}:
+		default:
+		}
+	}
+	return true
+}
+
+func (u *Uploader) drainRunningTaskInbox(inbox *runningTaskInbox) []string {
+	if inbox == nil {
+		return nil
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(inbox.paths) == 0 {
+		return nil
+	}
+	out := inbox.paths
+	inbox.paths = nil
+	clear(inbox.pathSet)
+	return out
+}
+
+func (u *Uploader) tryFinalizeTaskInbox(taskIndex int, inbox *runningTaskInbox) []string {
+	if inbox == nil {
+		return nil
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(inbox.paths) > 0 {
+		out := inbox.paths
+		inbox.paths = nil
+		clear(inbox.pathSet)
+		return out
+	}
+	inbox.closed = true
+	if u.inboxes != nil && u.inboxes[taskIndex] == inbox {
+		delete(u.inboxes, taskIndex)
+	}
+	return nil
 }
 
 func (u *Uploader) SetStore(store *database.Store) {
@@ -940,6 +1038,10 @@ func (u *Uploader) pendingFilesAfterUploadHistory(ctx context.Context, drv Uploa
 }
 
 func (u *Uploader) pendingFilesAfterUploadHistoryWithConfig(ctx context.Context, drv UploadDriver, cfg *gcfg.Config, taskIndex int, task gcfg.UploadTask, localFiles []FileEntry, manifest *uploadManifest) []indexedFile {
+	return u.pendingFilesAfterUploadHistoryOffset(ctx, drv, cfg, taskIndex, task, localFiles, 0, manifest)
+}
+
+func (u *Uploader) pendingFilesAfterUploadHistoryOffset(ctx context.Context, drv UploadDriver, cfg *gcfg.Config, taskIndex int, task gcfg.UploadTask, localFiles []FileEntry, indexOffset int, manifest *uploadManifest) []indexedFile {
 	if task.GenerateStrm && cfg == nil {
 		if loaded, err := u.reloadConfig(); err == nil {
 			cfg = loaded
@@ -956,7 +1058,8 @@ func (u *Uploader) pendingFilesAfterUploadHistoryWithConfig(ctx context.Context,
 	}
 
 	needDBCheck := make([]indexedFile, 0, len(localFiles))
-	for i, lf := range localFiles {
+	for idx, lf := range localFiles {
+		i := indexOffset + idx
 		if err := ctx.Err(); err != nil {
 			u.flushBatchedStrmPaths(ctx, task, strmRunner, batchedStrm)
 			return needDBCheck
@@ -1126,6 +1229,13 @@ func (u *Uploader) startTask(taskIndex int, targetPaths []string) error {
 
 	u.mu.Lock()
 	if _, exists := u.running[taskIndex]; exists {
+		if len(targetPaths) > 0 && u.enqueueRunningTaskPathsLocked(taskIndex, targetPaths) {
+			u.mu.Unlock()
+			if u.logger != nil {
+				u.logger.Infof("[%s] 任务运行中，已将 %d 个增量路径动态并入当前队列（不等待冷却中文件）", task.Name, len(targetPaths))
+			}
+			return nil
+		}
 		u.mu.Unlock()
 		return fmt.Errorf("任务 %q 正在运行中", task.Name)
 	}
@@ -1163,17 +1273,35 @@ func (u *Uploader) startTask(taskIndex int, targetPaths []string) error {
 
 	u.mu.Lock()
 	if _, exists := u.running[taskIndex]; exists {
+		if len(targetPaths) > 0 && u.enqueueRunningTaskPathsLocked(taskIndex, targetPaths) {
+			u.mu.Unlock()
+			if u.logger != nil {
+				u.logger.Infof("[%s] 任务运行中，已将 %d 个增量路径动态并入当前队列（不等待冷却中文件）", task.Name, len(targetPaths))
+			}
+			return nil
+		}
 		u.mu.Unlock()
 		return fmt.Errorf("任务 %q 正在运行中", task.Name)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	inbox := newRunningTaskInbox()
 	progress := &TaskProgress{
 		TaskName:  task.Name,
 		Running:   true,
 		StartTime: timePtr(time.Now()),
 	}
+	if u.running == nil {
+		u.running = make(map[int]context.CancelFunc)
+	}
+	if u.inboxes == nil {
+		u.inboxes = make(map[int]*runningTaskInbox)
+	}
+	if u.progress == nil {
+		u.progress = make(map[int]*TaskProgress)
+	}
 	u.running[taskIndex] = cancel
+	u.inboxes[taskIndex] = inbox
 	u.progress[taskIndex] = progress
 	u.mu.Unlock()
 
@@ -1183,6 +1311,10 @@ func (u *Uploader) startTask(taskIndex int, targetPaths []string) error {
 				u.cancelPendingFiles(taskIndex)
 			}
 			u.mu.Lock()
+			inbox.closed = true
+			if u.inboxes[taskIndex] == inbox {
+				delete(u.inboxes, taskIndex)
+			}
 			progress.Running = false
 			now := time.Now()
 			progress.EndTime = &now
@@ -1334,6 +1466,10 @@ func (u *Uploader) executeTaskFiles(ctx context.Context, taskIndex int, task gcf
 	// fatal error: concurrent map read and map write（运行时不可 recover）。
 	u.mu.Lock()
 	progress := u.progress[taskIndex]
+	var inbox *runningTaskInbox
+	if u.inboxes != nil {
+		inbox = u.inboxes[taskIndex]
+	}
 	u.mu.Unlock()
 	if progress == nil {
 		u.logger.Warnf("[%s] 任务进度已不存在，跳过执行", task.Name)
@@ -1372,10 +1508,28 @@ func (u *Uploader) executeTaskFiles(ctx context.Context, taskIndex int, task gcf
 		}
 	}
 
-	pendingFiles := u.pendingFilesAfterUploadHistoryWithConfig(ctx, d, taskCfg, taskIndex, task, localFiles, manifest)
+	pendingFiles := u.pendingFilesAfterUploadHistoryOffset(ctx, d, taskCfg, taskIndex, task, localFiles, 0, manifest)
 	if len(pendingFiles) == 0 {
-		u.logger.Infof("[%s] 本地文件均已有成功上传记录，无需检查远程目录", task.Name)
-		return
+		if extra := u.tryFinalizeTaskInbox(taskIndex, inbox); len(extra) == 0 {
+			u.logger.Infof("[%s] 本地文件均已有成功上传记录，无需检查远程目录", task.Name)
+			return
+		} else {
+			scanned, scanErr := u.scanLocalPathsForTask(task, extra)
+			if scanErr != nil || len(scanned) == 0 {
+				u.logger.Infof("[%s] 本地文件均已有成功上传记录，无需检查远程目录", task.Name)
+				return
+			}
+			u.mu.Lock()
+			offset := len(progress.Files)
+			progress.Files = append(progress.Files, scanned...)
+			progress.Total = len(progress.Files)
+			u.mu.Unlock()
+			pendingFiles = u.pendingFilesAfterUploadHistoryOffset(ctx, d, taskCfg, taskIndex, task, scanned, offset, manifest)
+			if len(pendingFiles) == 0 {
+				u.logger.Infof("[%s] 本地文件均已有成功上传记录，无需检查远程目录", task.Name)
+				return
+			}
+		}
 	}
 
 	remoteIndex, err := u.buildRemotePathIndex(ctx, d, task.RemotePath, dirID)
@@ -1384,26 +1538,51 @@ func (u *Uploader) executeTaskFiles(ctx context.Context, taskIndex int, task gcf
 		remoteIndex = newRemotePathIndex(task.RemotePath, dirID)
 	}
 
-	localGroups := groupIndexedFilesByDir(pendingFiles, task.RemotePath)
-	processedPending := 0
 	var normalUploadStrm []uploadStrmCandidate
+	var deferredRapid []deferredRapidUpload
 	triggeredDirHooks := make(map[string]struct{})
 	deferNormalUploadPickCode := u.shouldDeferNormalUploadPickCodeWithConfig(taskCfg, task, pendingFiles)
 	abortedByUpstream := false
 
-	for _, remoteDir := range sortedRemoteDirs(localGroups) {
-		if err := ctx.Err(); err != nil {
-			u.logger.Infof("[%s] 上传任务已取消: %v", task.Name, err)
-			return
+	processPendingBatch := func(batch []indexedFile) bool {
+		if len(batch) == 0 {
+			return false
 		}
-		remoteDirID, ok := remoteIndex.getDirID(remoteDir)
-		if !ok {
-			var err error
-			remoteDirID, err = u.ensureRemoteDir(ctx, d, remoteIndex, remoteDir)
+		localGroups := groupIndexedFilesByDir(batch, task.RemotePath)
+		processedPending := 0
+		for _, remoteDir := range sortedRemoteDirs(localGroups) {
+			if err := ctx.Err(); err != nil {
+				u.logger.Infof("[%s] 上传任务已取消: %v", task.Name, err)
+				return true
+			}
+			remoteDirID, ok := remoteIndex.getDirID(remoteDir)
+			if !ok {
+				var err error
+				remoteDirID, err = u.ensureRemoteDir(ctx, d, remoteIndex, remoteDir)
+				if err != nil {
+					u.logger.Warnf("[%s] 创建/定位远程目录失败 %s: %v", task.Name, remoteDir, err)
+					for _, item := range localGroups[remoteDir] {
+						msg := fmt.Sprintf("创建/定位远程目录失败: %v", err)
+						u.updateFileProgress(taskIndex, item.Index, StatusFailed, msg)
+						u.incrementTaskFailed(taskIndex)
+						u.recordUploadForTask(task, filepath.Base(item.File.RelPath), item.File.AbsPath, task.RemotePath, item.File.Size, "", "", "failed", "", msg)
+					}
+					if shouldAbortUploadBatch(err) {
+						abortedByUpstream = true
+						u.logger.Warnf("[%s] 检测到云端限流/日预算或风控阻断，提前中止本轮剩余上传: %v", task.Name, err)
+						u.markRemainingPendingAborted(taskIndex, "触发云端限流/日预算保护，已中止本轮剩余上传")
+						return true
+					}
+					continue
+				}
+				remoteIndex.cacheDirID(remoteDir, remoteDirID)
+			}
+
+			remoteFiles, err := u.listRemoteChildren(ctx, d, remoteDirID, remoteIndex, remoteDir)
 			if err != nil {
-				u.logger.Warnf("[%s] 创建/定位远程目录失败 %s: %v", task.Name, remoteDir, err)
+				u.logger.Errorf("[%s] 列出远程目录失败，跳过该目录以防重复上传 %s: %v", task.Name, remoteDir, err)
 				for _, item := range localGroups[remoteDir] {
-					msg := fmt.Sprintf("创建/定位远程目录失败: %v", err)
+					msg := fmt.Sprintf("列出远程目录失败: %v", err)
 					u.updateFileProgress(taskIndex, item.Index, StatusFailed, msg)
 					u.incrementTaskFailed(taskIndex)
 					u.recordUploadForTask(task, filepath.Base(item.File.RelPath), item.File.AbsPath, task.RemotePath, item.File.Size, "", "", "failed", "", msg)
@@ -1412,67 +1591,124 @@ func (u *Uploader) executeTaskFiles(ctx context.Context, taskIndex int, task gcf
 					abortedByUpstream = true
 					u.logger.Warnf("[%s] 检测到云端限流/日预算或风控阻断，提前中止本轮剩余上传: %v", task.Name, err)
 					u.markRemainingPendingAborted(taskIndex, "触发云端限流/日预算保护，已中止本轮剩余上传")
-					break
+					return true
 				}
 				continue
 			}
-			remoteIndex.cacheDirID(remoteDir, remoteDirID)
-		}
+			remoteIndex.markChecked(remoteDir)
 
-		remoteFiles, err := u.listRemoteChildren(ctx, d, remoteDirID, remoteIndex, remoteDir)
-		if err != nil {
-			u.logger.Errorf("[%s] 列出远程目录失败，跳过该目录以防重复上传 %s: %v", task.Name, remoteDir, err)
 			for _, item := range localGroups[remoteDir] {
-				msg := fmt.Sprintf("列出远程目录失败: %v", err)
-				u.updateFileProgress(taskIndex, item.Index, StatusFailed, msg)
-				u.incrementTaskFailed(taskIndex)
-				u.recordUploadForTask(task, filepath.Base(item.File.RelPath), item.File.AbsPath, task.RemotePath, item.File.Size, "", "", "failed", "", msg)
-			}
-			if shouldAbortUploadBatch(err) {
-				abortedByUpstream = true
-				u.logger.Warnf("[%s] 检测到云端限流/日预算或风控阻断，提前中止本轮剩余上传: %v", task.Name, err)
-				u.markRemainingPendingAborted(taskIndex, "触发云端限流/日预算保护，已中止本轮剩余上传")
-				break
-			}
-			continue
-		}
-		remoteIndex.markChecked(remoteDir)
-
-		for _, item := range localGroups[remoteDir] {
-			if err := ctx.Err(); err != nil {
-				u.logger.Infof("[%s] 上传任务已取消: %v", task.Name, err)
-				return
-			}
-			candidate, abortErr := u.processFileWithConfigAndHooks(ctx, d, taskCfg, taskIndex, item.Index, item.File, remoteDirID, task, remoteFiles, deferNormalUploadPickCode, manifest, triggeredDirHooks)
-			if candidate != nil {
-				normalUploadStrm = append(normalUploadStrm, *candidate)
-			}
-			if abortErr != nil {
-				abortedByUpstream = true
-				u.logger.Warnf("[%s] 检测到云端限流/日预算或风控阻断，提前中止本轮剩余上传: %v", task.Name, abortErr)
-				u.markRemainingPendingAborted(taskIndex, "触发云端限流/日预算保护，已中止本轮剩余上传")
-				break
-			}
-			processedPending++
-			if processedPending < len(pendingFiles) {
-				if err := sleepWithContext(ctx, uploadFileInterval); err != nil {
+				if err := ctx.Err(); err != nil {
 					u.logger.Infof("[%s] 上传任务已取消: %v", task.Name, err)
-					return
+					return true
+				}
+				candidate, deferredItem, abortErr := u.processFileWithDefer(ctx, d, taskCfg, taskIndex, item.Index, item.File, remoteDirID, task, remoteFiles, deferNormalUploadPickCode, manifest, triggeredDirHooks, true)
+				if candidate != nil {
+					normalUploadStrm = append(normalUploadStrm, *candidate)
+				}
+				if deferredItem != nil {
+					deferredRapid = append(deferredRapid, *deferredItem)
+				}
+				if abortErr != nil {
+					abortedByUpstream = true
+					u.logger.Warnf("[%s] 检测到云端限流/日预算或风控阻断，提前中止本轮剩余上传: %v", task.Name, abortErr)
+					u.markRemainingPendingAborted(taskIndex, "触发云端限流/日预算保护，已中止本轮剩余上传")
+					return true
+				}
+				processedPending++
+				if processedPending < len(batch) {
+					if err := sleepWithContext(ctx, uploadFileInterval); err != nil {
+						u.logger.Infof("[%s] 上传任务已取消: %v", task.Name, err)
+						return true
+					}
 				}
 			}
 		}
-		if abortedByUpstream {
-			break
+		return false
+	}
+
+	ingestDynamicPaths := func(paths []string) bool {
+		if len(paths) == 0 {
+			return false
+		}
+		scanned, scanErr := u.scanLocalPathsForTask(task, paths)
+		if scanErr != nil {
+			u.logger.Warnf("[%s] 扫描动态并入路径失败: %v", task.Name, scanErr)
+			return false
+		}
+		if len(scanned) == 0 {
+			return false
+		}
+		fresh := make([]FileEntry, 0, len(scanned))
+		for _, lf := range scanned {
+			if isFileAlreadyDeferred(deferredRapid, lf) {
+				continue
+			}
+			fresh = append(fresh, lf)
+		}
+		if len(fresh) == 0 {
+			return false
+		}
+		u.mu.Lock()
+		offset := len(progress.Files)
+		progress.Files = append(progress.Files, fresh...)
+		progress.Total = len(progress.Files)
+		u.mu.Unlock()
+		u.logger.Infof("[%s] 已动态并入 %d 个新文件，立即执行秒传/上传（不等待冷却中文件）", task.Name, len(fresh))
+		incomingPending := u.pendingFilesAfterUploadHistoryOffset(ctx, d, taskCfg, taskIndex, task, fresh, offset, manifest)
+		if len(incomingPending) == 0 {
+			return false
+		}
+		return processPendingBatch(incomingPending)
+	}
+
+	if processPendingBatch(pendingFiles) {
+		if ctx.Err() != nil {
+			return
 		}
 	}
 
-	if !abortedByUpstream {
+	for !abortedByUpstream && ctx.Err() == nil {
+		if extra := u.drainRunningTaskInbox(inbox); len(extra) > 0 {
+			if ingestDynamicPaths(extra) {
+				if ctx.Err() != nil {
+					return
+				}
+				continue
+			}
+		}
+		if len(deferredRapid) > 0 {
+			abortedByUpstream = u.processDeferredRapidUploads(ctx, d, taskCfg, taskIndex, task, &deferredRapid, &normalUploadStrm, deferNormalUploadPickCode, manifest, triggeredDirHooks, inbox, ingestDynamicPaths)
+			if ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		if extra := u.tryFinalizeTaskInbox(taskIndex, inbox); len(extra) > 0 {
+			if ingestDynamicPaths(extra) && ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		break
+	}
+
+	if !abortedByUpstream && len(normalUploadStrm) > 0 {
 		u.generateStrmForNormalUploadsWithConfigAndHooks(ctx, d, taskCfg, task, normalUploadStrm, triggeredDirHooks)
 	}
 
 	total, completed, skipped, failed := u.progressCounters(taskIndex)
 	u.logger.Infof("[%s] 上传任务完成: 总计=%d, 上传=%d, 跳过=%d, 失败=%d",
 		task.Name, total, completed, skipped, failed)
+}
+
+func isFileAlreadyDeferred(queue []deferredRapidUpload, lf FileEntry) bool {
+	for _, item := range queue {
+		if item.File.RelPath == lf.RelPath && item.File.Size == lf.Size && item.File.ModTime.Equal(lf.ModTime) {
+			return true
+		}
+	}
+	return false
 }
 
 // progressCounters 在锁内取计数快照，避免与 CancelTask 等并发写入产生数据竞争。
@@ -1718,18 +1954,23 @@ func (u *Uploader) processFileWithConfig(ctx context.Context, d UploadDriver, cf
 }
 
 func (u *Uploader) processFileWithConfigAndHooks(ctx context.Context, d UploadDriver, cfg *gcfg.Config, taskIndex int, fileIndex int, lf FileEntry, dirID string, task gcfg.UploadTask, remoteFiles map[string]*vfs.File, deferNormalUploadPickCode bool, manifest *uploadManifest, triggeredDirHooks map[string]struct{}) (*uploadStrmCandidate, error) {
+	candidate, _, abortErr := u.processFileWithDefer(ctx, d, cfg, taskIndex, fileIndex, lf, dirID, task, remoteFiles, deferNormalUploadPickCode, manifest, triggeredDirHooks, false)
+	return candidate, abortErr
+}
+
+func (u *Uploader) processFileWithDefer(ctx context.Context, d UploadDriver, cfg *gcfg.Config, taskIndex int, fileIndex int, lf FileEntry, dirID string, task gcfg.UploadTask, remoteFiles map[string]*vfs.File, deferNormalUploadPickCode bool, manifest *uploadManifest, triggeredDirHooks map[string]struct{}, allowDefer bool) (*uploadStrmCandidate, *deferredRapidUpload, error) {
 	// 同 executeTask：map 读取必须持锁，字段写入已在下面各自加锁。
 	u.mu.Lock()
 	progress := u.progress[taskIndex]
 	u.mu.Unlock()
 	if progress == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	u.updateFileProgress(taskIndex, fileIndex, StatusUploading, "")
 	if err := ctx.Err(); err != nil {
 		u.updateFileProgress(taskIndex, fileIndex, StatusCanceled, "任务已取消")
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	localSHA1, localED2K, err := u.calcFileHashesCached(manifest, task, lf)
@@ -1738,7 +1979,7 @@ func (u *Uploader) processFileWithConfigAndHooks(ctx context.Context, d UploadDr
 		u.incrementTaskFailed(taskIndex)
 		u.logger.Errorf("[%s] 计算SHA1失败 %s: %v", task.Name, lf.RelPath, err)
 		u.recordUploadForTask(task, filepath.Base(lf.RelPath), lf.AbsPath, task.RemotePath, lf.Size, "", "", "failed", "", fmt.Sprintf("计算SHA1失败: %v", err))
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	if stat, statErr := os.Stat(lf.AbsPath); statErr != nil || stat.Size() != lf.Size || (!lf.ModTime.IsZero() && !stat.ModTime().Equal(lf.ModTime)) {
@@ -1747,7 +1988,7 @@ func (u *Uploader) processFileWithConfigAndHooks(ctx context.Context, d UploadDr
 		progress.Skipped++
 		u.mu.Unlock()
 		u.logger.Infof("[%s] 跳过（文件仍在写入中）: %s", task.Name, lf.RelPath)
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	u.mu.Lock()
@@ -1770,7 +2011,7 @@ func (u *Uploader) processFileWithConfigAndHooks(ctx context.Context, d UploadDr
 			u.maybeFlushUploadManifest(task.LocalPath, manifest)
 			u.cleanupLocalFileAfterUpload(task, lf)
 			u.generateStrmIfNeededWithConfigAndHooks(ctx, d, cfg, task, lf.RelPath, dirID, fileName, rf.PickCode, triggeredDirHooks)
-			return nil, nil
+			return nil, nil, nil
 		}
 
 		if conflictMode == "skip" {
@@ -1783,7 +2024,7 @@ func (u *Uploader) processFileWithConfigAndHooks(ctx context.Context, d UploadDr
 			u.recordUploadForTask(task, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, "", "skipped", "", "远程存在同名文件(冲突策略:跳过)")
 			u.rememberUploadedFile(manifest, task, lf, localSHA1, "skipped", localED2K)
 			u.maybeFlushUploadManifest(task.LocalPath, manifest)
-			return nil, nil
+			return nil, nil, nil
 		}
 
 		if conflictMode == "overwrite" {
@@ -1794,9 +2035,9 @@ func (u *Uploader) processFileWithConfigAndHooks(ctx context.Context, d UploadDr
 				u.logger.Errorf("[%s] 删除远程旧文件失败 %s: %v", task.Name, lf.RelPath, err)
 				u.recordUploadForTask(task, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, "", "failed", "", fmt.Sprintf("删除远程旧文件失败: %v", err))
 				if shouldAbortUploadBatch(err) {
-					return nil, err
+					return nil, nil, err
 				}
-				return nil, nil
+				return nil, nil, nil
 			}
 			delete(remoteFiles, fileName)
 			u.logger.Infof("[%s] 已删除远程旧文件: %s (ID=%s)", task.Name, fileName, rf.ID)
@@ -1807,46 +2048,104 @@ func (u *Uploader) processFileWithConfigAndHooks(ctx context.Context, d UploadDr
 
 	var uploadResult *vfs.UploadResult
 	if task.RapidUpload && supportsRapidUpload(d) {
-		uploadResult, err = u.tryRapidUploadWithCooldowns(ctx, d, taskIndex, fileIndex, task.Name, lf, targetDirID)
-		if err != nil {
-			u.updateFileProgress(taskIndex, fileIndex, StatusFailed, fmt.Sprintf("秒传失败: %v", err))
-			u.mu.Lock()
-			progress.Failed++
-			u.mu.Unlock()
-			u.logger.Errorf("[%s] 秒传失败 %s: %v", task.Name, lf.RelPath, err)
-			u.recordUpload(task.Name, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, "failed", "rapid", fmt.Sprintf("秒传失败: %v", err))
-			if shouldAbortUploadBatch(err) {
-				return nil, err
+		rapidMode, cooldowns := resolveRapidCooldownPolicy(task)
+		if allowDefer {
+			// 批量任务第一轮仅做一次秒传探测，未命中直接推迟至队尾，绝不原地阻塞后续可秒传文件。
+			msg := "秒传尝试中"
+			if rapidMode == gcfg.UploadRapidCooldownDeferred && len(cooldowns) > 0 {
+				msg = fmt.Sprintf("秒传尝试中（第 1/%d 轮）", len(cooldowns)+1)
 			}
-			return nil, nil
+			u.updateFileProgress(taskIndex, fileIndex, StatusUploading, msg)
+			u.logger.Infof("[%s] %s: %s", task.Name, msg, lf.RelPath)
+			res, ok, rapidErr := tryRapidUploadOnce(ctx, d, targetDirID, lf.AbsPath, localSHA1)
+			if rapidErr != nil {
+				u.updateFileProgress(taskIndex, fileIndex, StatusFailed, fmt.Sprintf("秒传失败: %v", rapidErr))
+				u.incrementTaskFailed(taskIndex)
+				u.logger.Errorf("[%s] 秒传失败 %s: %v", task.Name, lf.RelPath, rapidErr)
+				u.recordUploadForTask(task, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, localED2K, "failed", "rapid", fmt.Sprintf("秒传失败: %v", rapidErr))
+				if shouldAbortUploadBatch(rapidErr) {
+					return nil, nil, rapidErr
+				}
+				return nil, nil, nil
+			}
+			if ok {
+				uploadResult = res
+			} else if rapidMode == gcfg.UploadRapidCooldownRapidOnly {
+				u.markRapidOnlySkipped(taskIndex, fileIndex, task, lf, localSHA1, localED2K)
+				return nil, nil, nil
+			} else {
+				deferred := &deferredRapidUpload{
+					FileIndex:   fileIndex,
+					File:        lf,
+					TargetDirID: targetDirID,
+					LocalSHA1:   localSHA1,
+					LocalED2K:   localED2K,
+					NextRound:   0,
+				}
+				if rapidMode == gcfg.UploadRapidCooldownDeferred && len(cooldowns) > 0 {
+					deferred.RetryAt = time.Now().Add(cooldowns[0])
+					deferMsg := fmt.Sprintf("秒传未命中，已移至队尾（%s 后重试）", formatCooldown(cooldowns[0]))
+					u.updateFileProgress(taskIndex, fileIndex, StatusPending, deferMsg)
+					u.logger.Infof("[%s] %s: %s", task.Name, deferMsg, lf.RelPath)
+				} else {
+					deferMsg := "秒传未命中，已移至队尾等待普通上传"
+					u.updateFileProgress(taskIndex, fileIndex, StatusPending, deferMsg)
+					u.logger.Infof("[%s] %s: %s", task.Name, deferMsg, lf.RelPath)
+				}
+				return nil, deferred, nil
+			}
+		} else {
+			uploadResult, err = u.tryRapidUploadWithPolicy(ctx, d, taskIndex, fileIndex, task, lf, targetDirID, localSHA1)
+			if err != nil {
+				u.updateFileProgress(taskIndex, fileIndex, StatusFailed, fmt.Sprintf("秒传失败: %v", err))
+				u.incrementTaskFailed(taskIndex)
+				u.logger.Errorf("[%s] 秒传失败 %s: %v", task.Name, lf.RelPath, err)
+				u.recordUploadForTask(task, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, localED2K, "failed", "rapid", fmt.Sprintf("秒传失败: %v", err))
+				if shouldAbortUploadBatch(err) {
+					return nil, nil, err
+				}
+				return nil, nil, nil
+			}
+			if uploadResult == nil && rapidMode == gcfg.UploadRapidCooldownRapidOnly {
+				u.markRapidOnlySkipped(taskIndex, fileIndex, task, lf, localSHA1, localED2K)
+				return nil, nil, nil
+			}
 		}
 	}
 
 	if uploadResult == nil {
 		u.updateFileProgress(taskIndex, fileIndex, StatusUploading, "普通上传中")
-		if deferNormalUploadPickCode {
-			if noPickDrv, ok := d.(uploadWithoutPickCodeDriver); ok {
-				uploadResult, err = noPickDrv.UploadFileWithoutPickCode(ctx, targetDirID, lf.AbsPath)
-			} else {
-				uploadResult, err = d.UploadFile(ctx, targetDirID, lf.AbsPath)
-			}
-		} else {
-			uploadResult, err = d.UploadFile(ctx, targetDirID, lf.AbsPath)
-		}
+		uploadResult, err = uploadFileNormal(ctx, d, targetDirID, lf.AbsPath, localSHA1, deferNormalUploadPickCode)
 	}
 	if err != nil {
 		u.updateFileProgress(taskIndex, fileIndex, StatusFailed, fmt.Sprintf("上传失败: %v", err))
-		u.mu.Lock()
-		progress.Failed++
-		u.mu.Unlock()
+		u.incrementTaskFailed(taskIndex)
 		u.logger.Errorf("[%s] 上传失败 %s: %v", task.Name, lf.RelPath, err)
-		u.recordUpload(task.Name, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, "failed", "", fmt.Sprintf("上传失败: %v", err))
+		u.recordUploadForTask(task, fileName, lf.AbsPath, task.RemotePath, lf.Size, localSHA1, localED2K, "failed", "", fmt.Sprintf("上传失败: %v", err))
 		if shouldAbortUploadBatch(err) {
-			return nil, err
+			return nil, nil, err
 		}
-		return nil, nil
+		return nil, nil, nil
 	}
 
+	candidate := u.finishUploadSuccess(ctx, d, cfg, taskIndex, fileIndex, task, lf, targetDirID, localSHA1, localED2K, uploadResult, manifest, triggeredDirHooks)
+	return candidate, nil, nil
+}
+
+func (u *Uploader) markRapidOnlySkipped(taskIndex, fileIndex int, task gcfg.UploadTask, lf FileEntry, localSHA1, localED2K string) {
+	const msg = "秒传未命中（仅秒传模式，已跳过普通上传）"
+	u.updateFileProgress(taskIndex, fileIndex, StatusSkipped, msg)
+	u.mu.Lock()
+	if progress := u.progress[taskIndex]; progress != nil {
+		progress.Skipped++
+	}
+	u.mu.Unlock()
+	u.logger.Infof("[%s] %s: %s", task.Name, msg, lf.RelPath)
+	u.recordUploadForTask(task, filepath.Base(lf.RelPath), lf.AbsPath, task.RemotePath, lf.Size, localSHA1, localED2K, "skipped", "rapid", msg)
+}
+
+func (u *Uploader) finishUploadSuccess(ctx context.Context, d UploadDriver, cfg *gcfg.Config, taskIndex, fileIndex int, task gcfg.UploadTask, lf FileEntry, targetDirID, localSHA1, localED2K string, uploadResult *vfs.UploadResult, manifest *uploadManifest, triggeredDirHooks map[string]struct{}) *uploadStrmCandidate {
+	fileName := filepath.Base(lf.RelPath)
 	uploadType := "normal"
 	statusMsg := "上传成功"
 	if uploadResult != nil && uploadResult.IsRapid {
@@ -1856,7 +2155,9 @@ func (u *Uploader) processFileWithConfigAndHooks(ctx context.Context, d UploadDr
 
 	u.updateFileProgress(taskIndex, fileIndex, StatusUploaded, statusMsg)
 	u.mu.Lock()
-	progress.Completed++
+	if progress := u.progress[taskIndex]; progress != nil {
+		progress.Completed++
+	}
 	u.mu.Unlock()
 	u.logger.Infof("[%s] %s: %s", task.Name, statusMsg, lf.RelPath)
 	pickCode := ""
@@ -1874,38 +2175,228 @@ func (u *Uploader) processFileWithConfigAndHooks(ctx context.Context, d UploadDr
 			TargetDirID: targetDirID,
 			FileName:    fileName,
 			PickCode:    pickCode,
-		}, nil
+		}
 	}
 	u.generateStrmIfNeededWithConfigAndHooks(ctx, d, cfg, task, lf.RelPath, targetDirID, fileName, pickCode, triggeredDirHooks)
-	return nil, nil
+	return nil
 }
 
-func (u *Uploader) tryRapidUploadWithCooldowns(ctx context.Context, d UploadDriver, taskIndex int, fileIndex int, taskName string, lf FileEntry, dirID string) (*vfs.UploadResult, error) {
-	const attemptsPerRound = 3
-	totalRounds := len(rapidUploadCooldowns) + 1
+func (u *Uploader) processDeferredRapidUploads(
+	ctx context.Context,
+	d UploadDriver,
+	cfg *gcfg.Config,
+	taskIndex int,
+	task gcfg.UploadTask,
+	queuePtr *[]deferredRapidUpload,
+	normalUploadStrm *[]uploadStrmCandidate,
+	deferNormalUploadPickCode bool,
+	manifest *uploadManifest,
+	triggeredDirHooks map[string]struct{},
+	inbox *runningTaskInbox,
+	ingestDynamicPaths func([]string) bool,
+) bool {
+	rapidMode, cooldowns := resolveRapidCooldownPolicy(task)
+	var wakeCh <-chan struct{}
+	if inbox != nil {
+		wakeCh = inbox.notify
+	}
 
-	for round := 0; round < totalRounds; round++ {
-		for attempt := 1; attempt <= attemptsPerRound; attempt++ {
-			msg := fmt.Sprintf("秒传尝试中（第 %d/%d 轮，第 %d/%d 次）", round+1, totalRounds, attempt, attemptsPerRound)
-			u.updateFileProgress(taskIndex, fileIndex, StatusUploading, msg)
-			u.logger.Infof("[%s] %s: %s", taskName, msg, lf.RelPath)
+	for len(*queuePtr) > 0 {
+		if err := ctx.Err(); err != nil {
+			u.logger.Infof("[%s] 上传任务已取消: %v", task.Name, err)
+			return false
+		}
 
-			result, ok, err := d.TryRapidUpload(ctx, dirID, lf.AbsPath)
-			if err != nil {
-				u.updateFileProgress(taskIndex, fileIndex, StatusUploading, fmt.Sprintf("%s 失败: %v", msg, err))
-				u.logger.Warnf("[%s] %s 失败: %s: %v", taskName, msg, lf.RelPath, err)
-				return nil, err
-			}
-			if ok {
-				return result, nil
+		// 先消费动态并入的新文件，确保新资源优先尝试秒传、绝不被冷却中文件阻塞。
+		if extra := u.drainRunningTaskInbox(inbox); len(extra) > 0 && ingestDynamicPaths != nil {
+			if ingestDynamicPaths(extra) {
+				return ctx.Err() == nil
 			}
 		}
 
-		if round < len(rapidUploadCooldowns) {
-			cooldown := rapidUploadCooldowns[round]
-			msg := fmt.Sprintf("秒传未命中，冷却 %s 后重试", formatCooldown(cooldown))
-			u.updateFileProgress(taskIndex, fileIndex, StatusUploading, msg)
-			u.logger.Infof("[%s] %s: %s", taskName, msg, lf.RelPath)
+		queue := *queuePtr
+		if len(queue) == 0 {
+			break
+		}
+
+		// 选取最早到期的队尾项（若均无需等待则保持 FIFO 顺序）。
+		bestIdx := 0
+		for i := 1; i < len(queue); i++ {
+			if queue[i].RetryAt.Before(queue[bestIdx].RetryAt) {
+				bestIdx = i
+			}
+		}
+		item := queue[bestIdx]
+		*queuePtr = append(queue[:bestIdx], queue[bestIdx+1:]...)
+
+		if wait := time.Until(item.RetryAt); wait > 0 {
+			// 休眠前先将已完成普通上传的 STRM 与本地缓存落盘，避免被冷却期延迟。
+			if normalUploadStrm != nil && len(*normalUploadStrm) > 0 {
+				u.generateStrmForNormalUploadsWithConfigAndHooks(ctx, d, cfg, task, *normalUploadStrm, triggeredDirHooks)
+				*normalUploadStrm = nil
+			}
+			if manifest != nil && manifest.dirty {
+				u.saveUploadManifest(task.LocalPath, manifest)
+			}
+
+			waitMsg := fmt.Sprintf("秒传冷却等待中（剩余 %s）", formatCooldown(wait.Round(time.Second)))
+			u.updateFileProgress(taskIndex, item.FileIndex, StatusPending, waitMsg)
+			u.logger.Infof("[%s] %s: %s", task.Name, waitMsg, item.File.RelPath)
+			woken, err := sleepWithContextOrWake(ctx, wait, wakeCh)
+			if err != nil {
+				u.logger.Infof("[%s] 上传任务已取消: %v", task.Name, err)
+				return false
+			}
+			if woken {
+				// 冷却尚未到期，放回队列并立即优先处理新并入文件。
+				*queuePtr = append(*queuePtr, item)
+				continue
+			}
+		}
+
+		if stat, statErr := os.Stat(item.File.AbsPath); statErr != nil || stat.Size() != item.File.Size || (!item.File.ModTime.IsZero() && !stat.ModTime().Equal(item.File.ModTime)) {
+			u.updateFileProgress(taskIndex, item.FileIndex, StatusSkipped, "文件已变更或不存在，跳过本次上传")
+			u.mu.Lock()
+			if progress := u.progress[taskIndex]; progress != nil {
+				progress.Skipped++
+			}
+			u.mu.Unlock()
+			u.logger.Infof("[%s] 队尾任务跳过（文件已变更或不存在）: %s", task.Name, item.File.RelPath)
+			continue
+		}
+
+		fileName := filepath.Base(item.File.RelPath)
+
+		// 延迟冷却模式：仍有冷却轮次时先重试一次秒传（复用已缓存 SHA1，无需重复读盘）。
+		if rapidMode == gcfg.UploadRapidCooldownDeferred && item.NextRound < len(cooldowns) {
+			roundNum := item.NextRound + 2
+			totalRounds := len(cooldowns) + 1
+			msg := fmt.Sprintf("秒传冷却重试中（第 %d/%d 轮）", roundNum, totalRounds)
+			u.updateFileProgress(taskIndex, item.FileIndex, StatusUploading, msg)
+			u.logger.Infof("[%s] %s: %s", task.Name, msg, item.File.RelPath)
+
+			res, ok, err := tryRapidUploadOnce(ctx, d, item.TargetDirID, item.File.AbsPath, item.LocalSHA1)
+			if err != nil {
+				u.updateFileProgress(taskIndex, item.FileIndex, StatusFailed, fmt.Sprintf("秒传失败: %v", err))
+				u.incrementTaskFailed(taskIndex)
+				u.logger.Errorf("[%s] 秒传失败 %s: %v", task.Name, item.File.RelPath, err)
+				u.recordUploadForTask(task, fileName, item.File.AbsPath, task.RemotePath, item.File.Size, item.LocalSHA1, item.LocalED2K, "failed", "rapid", fmt.Sprintf("秒传失败: %v", err))
+				if shouldAbortUploadBatch(err) {
+					u.logger.Warnf("[%s] 检测到云端限流/日预算或风控阻断，提前中止本轮剩余上传: %v", task.Name, err)
+					u.markRemainingPendingAborted(taskIndex, "触发云端限流/日预算保护，已中止本轮剩余上传")
+					return true
+				}
+				continue
+			}
+			if ok {
+				u.finishUploadSuccess(ctx, d, cfg, taskIndex, item.FileIndex, task, item.File, item.TargetDirID, item.LocalSHA1, item.LocalED2K, res, manifest, triggeredDirHooks)
+				continue
+			}
+
+			item.NextRound++
+			if item.NextRound < len(cooldowns) {
+				nextCooldown := cooldowns[item.NextRound]
+				item.RetryAt = time.Now().Add(nextCooldown)
+				deferMsg := fmt.Sprintf("秒传未命中，已重新排入队尾（%s 后重试）", formatCooldown(nextCooldown))
+				u.updateFileProgress(taskIndex, item.FileIndex, StatusPending, deferMsg)
+				u.logger.Infof("[%s] %s: %s", task.Name, deferMsg, item.File.RelPath)
+				*queuePtr = append(*queuePtr, item)
+				continue
+			}
+		}
+
+		// 冷却轮次用尽或立即回退模式：转普通上传。
+		u.updateFileProgress(taskIndex, item.FileIndex, StatusUploading, "秒传未命中，普通上传中")
+		u.logger.Infof("[%s] 秒传未命中，转普通上传: %s", task.Name, item.File.RelPath)
+		uploadResult, err := uploadFileNormal(ctx, d, item.TargetDirID, item.File.AbsPath, item.LocalSHA1, deferNormalUploadPickCode)
+		if err != nil {
+			u.updateFileProgress(taskIndex, item.FileIndex, StatusFailed, fmt.Sprintf("上传失败: %v", err))
+			u.incrementTaskFailed(taskIndex)
+			u.logger.Errorf("[%s] 上传失败 %s: %v", task.Name, item.File.RelPath, err)
+			u.recordUploadForTask(task, fileName, item.File.AbsPath, task.RemotePath, item.File.Size, item.LocalSHA1, item.LocalED2K, "failed", "", fmt.Sprintf("上传失败: %v", err))
+			if shouldAbortUploadBatch(err) {
+				u.logger.Warnf("[%s] 检测到云端限流/日预算或风控阻断，提前中止本轮剩余上传: %v", task.Name, err)
+				u.markRemainingPendingAborted(taskIndex, "触发云端限流/日预算保护，已中止本轮剩余上传")
+				return true
+			}
+			continue
+		}
+
+		if candidate := u.finishUploadSuccess(ctx, d, cfg, taskIndex, item.FileIndex, task, item.File, item.TargetDirID, item.LocalSHA1, item.LocalED2K, uploadResult, manifest, triggeredDirHooks); candidate != nil && normalUploadStrm != nil {
+			*normalUploadStrm = append(*normalUploadStrm, *candidate)
+		}
+		if len(*queuePtr) > 0 {
+			if _, err := sleepWithContextOrWake(ctx, uploadFileInterval, wakeCh); err != nil {
+				u.logger.Infof("[%s] 上传任务已取消: %v", task.Name, err)
+				return false
+			}
+		}
+	}
+
+	return false
+}
+
+func resolveRapidCooldownPolicy(task gcfg.UploadTask) (string, []time.Duration) {
+	mode := gcfg.NormalizeRapidCooldownMode(task.RapidCooldownMode, task.RapidCooldownMinutes)
+	if mode != gcfg.UploadRapidCooldownDeferred {
+		return mode, nil
+	}
+	if mins := gcfg.NormalizeRapidCooldownMinutes(task.RapidCooldownMinutes); len(mins) > 0 {
+		out := make([]time.Duration, 0, len(mins))
+		for _, m := range mins {
+			out = append(out, time.Duration(m)*time.Minute)
+		}
+		return mode, out
+	}
+	return mode, rapidUploadCooldowns
+}
+
+func tryRapidUploadOnce(ctx context.Context, d UploadDriver, dirID, localPath, localSHA1 string) (*vfs.UploadResult, bool, error) {
+	if hDrv, ok := d.(rapidUploadWithHashDriver); ok {
+		return hDrv.TryRapidUploadWithHash(ctx, dirID, localPath, localSHA1)
+	}
+	return d.TryRapidUpload(ctx, dirID, localPath)
+}
+
+func uploadFileNormal(ctx context.Context, d UploadDriver, dirID, localPath, localSHA1 string, deferPickCode bool) (*vfs.UploadResult, error) {
+	if hDrv, ok := d.(uploadWithHashDriver); ok {
+		return hDrv.UploadFileWithHash(ctx, dirID, localPath, localSHA1, !deferPickCode)
+	}
+	if deferPickCode {
+		if noPickDrv, ok := d.(uploadWithoutPickCodeDriver); ok {
+			return noPickDrv.UploadFileWithoutPickCode(ctx, dirID, localPath)
+		}
+	}
+	return d.UploadFile(ctx, dirID, localPath)
+}
+
+func (u *Uploader) tryRapidUploadWithPolicy(ctx context.Context, d UploadDriver, taskIndex int, fileIndex int, task gcfg.UploadTask, lf FileEntry, dirID string, localSHA1 string) (*vfs.UploadResult, error) {
+	_, cooldowns := resolveRapidCooldownPolicy(task)
+	totalRounds := len(cooldowns) + 1
+
+	for round := 0; round < totalRounds; round++ {
+		msg := fmt.Sprintf("秒传尝试中（第 %d/%d 轮）", round+1, totalRounds)
+		if totalRounds == 1 {
+			msg = "秒传尝试中"
+		}
+		u.updateFileProgress(taskIndex, fileIndex, StatusUploading, msg)
+		u.logger.Infof("[%s] %s: %s", task.Name, msg, lf.RelPath)
+
+		result, ok, err := tryRapidUploadOnce(ctx, d, dirID, lf.AbsPath, localSHA1)
+		if err != nil {
+			u.updateFileProgress(taskIndex, fileIndex, StatusUploading, fmt.Sprintf("%s 失败: %v", msg, err))
+			u.logger.Warnf("[%s] %s 失败: %s: %v", task.Name, msg, lf.RelPath, err)
+			return nil, err
+		}
+		if ok {
+			return result, nil
+		}
+
+		if round < len(cooldowns) {
+			cooldown := cooldowns[round]
+			waitMsg := fmt.Sprintf("秒传未命中，冷却 %s 后重试", formatCooldown(cooldown))
+			u.updateFileProgress(taskIndex, fileIndex, StatusUploading, waitMsg)
+			u.logger.Infof("[%s] %s: %s", task.Name, waitMsg, lf.RelPath)
 			if err := sleepWithContext(ctx, cooldown); err != nil {
 				return nil, err
 			}
@@ -1913,7 +2404,7 @@ func (u *Uploader) tryRapidUploadWithCooldowns(ctx context.Context, d UploadDriv
 	}
 
 	u.updateFileProgress(taskIndex, fileIndex, StatusUploading, "秒传未命中，转普通上传")
-	u.logger.Infof("[%s] 秒传多轮未命中，转普通上传: %s", taskName, lf.RelPath)
+	u.logger.Infof("[%s] 秒传未命中，转普通上传: %s", task.Name, lf.RelPath)
 	return nil, nil
 }
 
@@ -2503,6 +2994,9 @@ func firstNonEmptyUpload(values ...string) string {
 }
 
 func formatCooldown(d time.Duration) string {
+	if d <= 0 {
+		return "0s"
+	}
 	if d%time.Hour == 0 {
 		return fmt.Sprintf("%d 小时", int(d/time.Hour))
 	}
@@ -2513,13 +3007,23 @@ func formatCooldown(d time.Duration) string {
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
+	_, err := sleepWithContextOrWake(ctx, d, nil)
+	return err
+}
+
+func sleepWithContextOrWake(ctx context.Context, d time.Duration, wakeCh <-chan struct{}) (bool, error) {
+	if d <= 0 {
+		return false, ctx.Err()
+	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return false, ctx.Err()
+	case <-wakeCh:
+		return true, nil
 	case <-timer.C:
-		return nil
+		return false, nil
 	}
 }
 

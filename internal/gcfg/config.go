@@ -771,21 +771,68 @@ type FileManagerRoot struct {
 }
 
 type UploadTask struct {
-	Name              string   `yaml:"name" json:"name"`
-	Enabled           bool     `yaml:"enabled" json:"enabled"`
-	LocalPath         string   `yaml:"local_path" json:"local_path"`
-	RemotePath        string   `yaml:"remote_path" json:"remote_path"`
-	ConflictMode      string   `yaml:"conflict_mode" json:"conflict_mode"`
-	DriverName        string   `yaml:"driver_name" json:"driver_name"`
-	CookieName        string   `yaml:"cookie_name" json:"cookie_name"`
-	Watch             bool     `yaml:"watch" json:"watch"`
-	RapidUpload       bool     `yaml:"rapid_upload" json:"rapid_upload"`
-	GenerateStrm      bool     `yaml:"generate_strm" json:"generate_strm"`
-	StrmTaskIndex     int      `yaml:"strm_task_index" json:"strm_task_index"`
-	IncludeExts       []string `yaml:"include_exts,omitempty" json:"include_exts,omitempty"`
-	ExcludeExts       []string `yaml:"exclude_exts,omitempty" json:"exclude_exts,omitempty"`
-	ExcludeDirs       []string `yaml:"exclude_dirs,omitempty" json:"exclude_dirs,omitempty"`
-	DeleteAfterUpload bool     `yaml:"delete_after_upload,omitempty" json:"delete_after_upload,omitempty"`
+	Name                 string   `yaml:"name" json:"name"`
+	Enabled              bool     `yaml:"enabled" json:"enabled"`
+	LocalPath            string   `yaml:"local_path" json:"local_path"`
+	RemotePath           string   `yaml:"remote_path" json:"remote_path"`
+	ConflictMode         string   `yaml:"conflict_mode" json:"conflict_mode"`
+	DriverName           string   `yaml:"driver_name" json:"driver_name"`
+	CookieName           string   `yaml:"cookie_name" json:"cookie_name"`
+	Watch                bool     `yaml:"watch" json:"watch"`
+	RapidUpload          bool     `yaml:"rapid_upload" json:"rapid_upload"`
+	GenerateStrm         bool     `yaml:"generate_strm" json:"generate_strm"`
+	StrmTaskIndex        int      `yaml:"strm_task_index" json:"strm_task_index"`
+	IncludeExts          []string `yaml:"include_exts,omitempty" json:"include_exts,omitempty"`
+	ExcludeExts          []string `yaml:"exclude_exts,omitempty" json:"exclude_exts,omitempty"`
+	ExcludeDirs          []string `yaml:"exclude_dirs,omitempty" json:"exclude_dirs,omitempty"`
+	DeleteAfterUpload    bool     `yaml:"delete_after_upload,omitempty" json:"delete_after_upload,omitempty"`
+	RapidCooldownMode    string   `yaml:"rapid_cooldown_mode,omitempty" json:"rapid_cooldown_mode,omitempty"`
+	RapidCooldownMinutes []int    `yaml:"rapid_cooldown_minutes,omitempty" json:"rapid_cooldown_minutes,omitempty"`
+}
+
+const (
+	UploadRapidCooldownImmediate = "immediate"
+	UploadRapidCooldownDeferred  = "deferred"
+	UploadRapidCooldownRapidOnly = "rapid_only"
+)
+
+// NormalizeRapidCooldownMinutes filters non-positive durations and caps to a reasonable upper bound.
+func NormalizeRapidCooldownMinutes(minutes []int) []int {
+	if len(minutes) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(minutes))
+	for _, m := range minutes {
+		if m <= 0 {
+			continue
+		}
+		if m > 24*60 {
+			m = 24 * 60
+		}
+		out = append(out, m)
+		if len(out) >= 10 {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// NormalizeRapidCooldownMode normalizes rapid upload miss handling mode.
+// Empty mode defaults to "deferred" (non-blocking per-file cooldown retry, 30m + 90m by default).
+func NormalizeRapidCooldownMode(mode string, _ []int) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case UploadRapidCooldownImmediate, "none", "off", "disabled":
+		return UploadRapidCooldownImmediate
+	case UploadRapidCooldownDeferred, "cooldown", "delay", "delayed":
+		return UploadRapidCooldownDeferred
+	case UploadRapidCooldownRapidOnly, "rapid-only", "only_rapid":
+		return UploadRapidCooldownRapidOnly
+	default:
+		return UploadRapidCooldownDeferred
+	}
 }
 
 // NormalizeExtList trims, lowercases, prefixes with '.', and deduplicates extension lists.
@@ -1447,6 +1494,10 @@ func (c *Config) applyDefaults() {
 		c.Upload.Tasks[i].IncludeExts = NormalizeExtList(c.Upload.Tasks[i].IncludeExts)
 		c.Upload.Tasks[i].ExcludeExts = NormalizeExtList(c.Upload.Tasks[i].ExcludeExts)
 		c.Upload.Tasks[i].ExcludeDirs = NormalizeDirRuleList(c.Upload.Tasks[i].ExcludeDirs)
+		c.Upload.Tasks[i].RapidCooldownMinutes = NormalizeRapidCooldownMinutes(c.Upload.Tasks[i].RapidCooldownMinutes)
+		if strings.TrimSpace(c.Upload.Tasks[i].RapidCooldownMode) != "" || len(c.Upload.Tasks[i].RapidCooldownMinutes) > 0 {
+			c.Upload.Tasks[i].RapidCooldownMode = NormalizeRapidCooldownMode(c.Upload.Tasks[i].RapidCooldownMode, c.Upload.Tasks[i].RapidCooldownMinutes)
+		}
 	}
 	if len(c.FileManager.LocalRoots) == 0 {
 		c.FileManager.LocalRoots = []FileManagerRoot{

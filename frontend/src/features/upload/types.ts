@@ -15,6 +15,8 @@ export interface UploadTask {
   exclude_exts?: string[]
   exclude_dirs?: string[]
   delete_after_upload?: boolean
+  rapid_cooldown_mode?: string
+  rapid_cooldown_minutes?: number[]
   running: boolean
 }
 

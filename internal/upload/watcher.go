@@ -688,6 +688,17 @@ func (w *Watcher) dispatchPending() {
 		idx := item.idx
 		batch := item.batch
 		if w.uploader.IsRunning(idx) {
+			if !batch.fullScan && len(batch.paths) > 0 {
+				paths := make([]string, 0, len(batch.paths))
+				for p := range batch.paths {
+					paths = append(paths, p)
+				}
+				sort.Strings(paths)
+				if err := w.uploader.RunTaskForPaths(idx, paths); err == nil {
+					w.logger.Infof("上传任务 #%d 运行中，已动态并入 %d 个增量变更路径", idx, len(paths))
+					continue
+				}
+			}
 			w.logger.Infof("上传任务 #%d 正在运行中，延后本次文件监控触发", idx)
 			w.mu.Lock()
 			w.requeuePendingBatchLocked(idx, batch, time.Now())

@@ -203,6 +203,8 @@ export interface UploadTask {
   exclude_exts?: string[]
   exclude_dirs?: string[]
   delete_after_upload?: boolean
+  rapid_cooldown_mode?: string
+  rapid_cooldown_minutes?: number[]
 }
 
 export interface FileManagerRoot {
@@ -493,6 +495,8 @@ const defaultUploadTask: UploadTask = {
   exclude_exts: [],
   exclude_dirs: [],
   delete_after_upload: false,
+  rapid_cooldown_mode: "deferred",
+  rapid_cooldown_minutes: [],
 }
 
 export const defaultBarkNotification: BarkNotification = {
@@ -852,6 +856,10 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
         exclude_exts: Array.isArray(e?.exclude_exts) ? e.exclude_exts : [],
         exclude_dirs: Array.isArray(e?.exclude_dirs) ? e.exclude_dirs : [],
         delete_after_upload: Boolean(e?.delete_after_upload),
+        rapid_cooldown_mode: typeof e?.rapid_cooldown_mode === "string" && e.rapid_cooldown_mode.trim() ? e.rapid_cooldown_mode.trim() : "deferred",
+        rapid_cooldown_minutes: Array.isArray(e?.rapid_cooldown_minutes)
+          ? e.rapid_cooldown_minutes.filter((n): n is number => typeof n === "number" && Number.isFinite(n) && n > 0)
+          : [],
       })) ?? [],
     },
     file_manager: {
