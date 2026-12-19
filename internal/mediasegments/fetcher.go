@@ -9,15 +9,56 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 )
 
-const maxSegmentResponseBytes = 2 << 20
+const (
+	maxSegmentResponseBytes    = 2 << 20
+	syntheticCreditsDurationMs = 60 * 1000
+)
 
-// Fetcher 从 IntroDB 与 TODB 双源按熔断窗口拉取剧集片头片尾时间段。
+var (
+	proxyTransportMu    sync.Mutex
+	proxyTransportCache = map[string]*http.Transport{}
+)
+
+// NewHTTPClient 构造复用连接池且支持 system.proxy 的片头数据源 HTTP 客户端。
+func NewHTTPClient(proxyURL string, timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
+	trimmedProxy := strings.TrimSpace(proxyURL)
+
+	proxyTransportMu.Lock()
+	tr, ok := proxyTransportCache[trimmedProxy]
+	if !ok {
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+			tr = dt.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+		tr.MaxIdleConnsPerHost = 16
+		tr.IdleConnTimeout = 90 * time.Second
+		if trimmedProxy != "" {
+			if pu, err := url.Parse(trimmedProxy); err == nil && pu.Scheme != "" && pu.Host != "" {
+				tr.Proxy = http.ProxyURL(pu)
+			}
+		}
+		proxyTransportCache[trimmedProxy] = tr
+	}
+	proxyTransportMu.Unlock()
+
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}
+}
+
+// Fetcher 从 IntroDB 与 TheIntroDB v4 双源按熔断窗口拉取剧集片头片尾时间段。
 type Fetcher struct {
 	cfg     gcfg.EmbyMediaSegmentsConfig
 	client  *http.Client
@@ -27,7 +68,7 @@ type Fetcher struct {
 
 func NewFetcher(cfg gcfg.EmbyMediaSegmentsConfig, store *database.Store, client *http.Client) *Fetcher {
 	if client == nil {
-		client = &http.Client{Timeout: 8 * time.Second}
+		client = NewHTTPClient("", 8*time.Second)
 	}
 	return &Fetcher{
 		cfg:     cfg,
@@ -35,6 +76,10 @@ func NewFetcher(cfg gcfg.EmbyMediaSegmentsConfig, store *database.Store, client 
 		breaker: NewCircuitBreaker(store),
 		nowFn:   time.Now,
 	}
+}
+
+func NewFetcherWithProxy(cfg gcfg.EmbyMediaSegmentsConfig, store *database.Store, proxyURL string, timeout time.Duration) *Fetcher {
+	return NewFetcher(cfg, store, NewHTTPClient(proxyURL, timeout))
 }
 
 // FetchResult 描述单次双源抓取的结果与可重试错误状态。
@@ -45,7 +90,59 @@ type FetchResult struct {
 	TransientError error
 }
 
-// FetchEpisodeSegments 按优先级拉取 IntroDB -> TODB，并将结果合并且完成异常校验。
+// PersistFetchResult 将外部拉取结果统一落库（成功分段或 missing 哨兵行），供网关热路径与后台 worker 共用。
+func PersistFetchResult(store *database.Store, meta ItemMeta, res FetchResult, now time.Time) (savedSegments bool, wroteMissing bool) {
+	if store == nil || store.DB == nil || store.MediaSegments == nil || strings.TrimSpace(meta.ItemID) == "" {
+		return false, false
+	}
+	if len(res.Segments) > 0 {
+		rows := make([]database.MediaSegment, 0, len(res.Segments))
+		for _, seg := range res.Segments {
+			rows = append(rows, database.MediaSegment{
+				ItemID:        meta.ItemID,
+				SegmentType:   seg.SegmentType,
+				SeriesID:      meta.SeriesID,
+				SeriesKey:     meta.CanonicalSeriesKey(),
+				SeriesName:    meta.SeriesName,
+				EpisodeName:   meta.EpisodeName,
+				IMDBID:        meta.IMDBID,
+				TMDBID:        meta.TMDBID,
+				SeasonNumber:  meta.SeasonNumber,
+				EpisodeNumber: meta.EpisodeNumber,
+				StartMs:       seg.StartMs,
+				EndMs:         seg.EndMs,
+				Source:        seg.Source,
+				Confidence:    seg.Confidence,
+				Status:        seg.Status,
+				AnomalyReason: seg.AnomalyReason,
+				CheckedAt:     now,
+			})
+		}
+		_ = store.MediaSegments.ReplaceItemSegments(store.DB, meta.ItemID, rows)
+		return true, false
+	}
+	if len(res.TriedSources) > 0 && res.TransientError == nil {
+		_ = store.MediaSegments.UpsertSegment(store.DB, &database.MediaSegment{
+			ItemID:        meta.ItemID,
+			SegmentType:   TypeIntro,
+			SeriesID:      meta.SeriesID,
+			SeriesKey:     meta.CanonicalSeriesKey(),
+			SeriesName:    meta.SeriesName,
+			EpisodeName:   meta.EpisodeName,
+			IMDBID:        meta.IMDBID,
+			TMDBID:        meta.TMDBID,
+			SeasonNumber:  meta.SeasonNumber,
+			EpisodeNumber: meta.EpisodeNumber,
+			Source:        "none",
+			Status:        StatusMissing,
+			CheckedAt:     now,
+		})
+		return false, true
+	}
+	return false, false
+}
+
+// FetchEpisodeSegments 按优先级拉取 IntroDB -> TheIntroDB v4，并将结果合并且完成异常校验。
 func (f *Fetcher) FetchEpisodeSegments(ctx context.Context, meta ItemMeta) FetchResult {
 	res := FetchResult{}
 	if !meta.CanFetchExternal() {
@@ -54,8 +151,8 @@ func (f *Fetcher) FetchEpisodeSegments(ctx context.Context, meta ItemMeta) Fetch
 	now := f.nowFn()
 	byType := make(map[string]ResolvedSegment)
 
-	// 1. 主源 IntroDB（支持 IMDB ID，亦兼容 TMDB ID）
-	if f.cfg.IsIntroDBEnabled() && (NormalizeIMDBID(meta.IMDBID) != "" || meta.TMDBID > 0) {
+	// 1. 主源 IntroDB（api.introdb.app/segments 强制要求 imdb_id，仅在存在 imdb_id 时调用，避免 400 误触发熔断）
+	if f.cfg.IsIntroDBEnabled() && NormalizeIMDBID(meta.IMDBID) != "" {
 		if ok, _ := f.breaker.Allow(SourceIntroDB, now); ok {
 			res.TriedSources = append(res.TriedSources, SourceIntroDB)
 			segs, err := f.fetchFromIntroDB(ctx, meta, now)
@@ -71,14 +168,14 @@ func (f *Fetcher) FetchEpisodeSegments(ctx context.Context, meta ItemMeta) Fetch
 		}
 	}
 
-	// 2. 备源 TODB（当主源未覆盖全部关键类型或主源熔断时补齐）
+	// 2. 备源 TheIntroDB v4（当主源未覆盖全部关键类型、无 imdb_id 或主源熔断时补齐）
 	needsMore := len(byType) == 0
 	if !needsMore {
 		_, hasIntro := byType[TypeIntro]
 		_, hasCredits := byType[TypeCredits]
 		needsMore = !hasIntro || !hasCredits
 	}
-	if needsMore && f.cfg.IsTODBEnabled() && (meta.TMDBID > 0 || NormalizeIMDBID(meta.IMDBID) != "") {
+	if needsMore && f.cfg.IsTODBEnabled() && (meta.TVDBID > 0 || meta.TMDBID > 0 || NormalizeIMDBID(meta.IMDBID) != "") {
 		if ok, _ := f.breaker.Allow(SourceTODB, now); ok {
 			res.TriedSources = append(res.TriedSources, SourceTODB)
 			segs, err := f.fetchFromTODB(ctx, meta, now)
@@ -108,14 +205,13 @@ func (f *Fetcher) FetchEpisodeSegments(ctx context.Context, meta ItemMeta) Fetch
 }
 
 func (f *Fetcher) fetchFromIntroDB(ctx context.Context, meta ItemMeta, now time.Time) ([]ResolvedSegment, error) {
+	imdb := NormalizeIMDBID(meta.IMDBID)
+	if imdb == "" {
+		return nil, nil
+	}
 	base := f.cfg.EffectiveIntroDBBaseURL()
 	q := url.Values{}
-	if imdb := NormalizeIMDBID(meta.IMDBID); imdb != "" {
-		q.Set("imdb_id", imdb)
-	}
-	if meta.TMDBID > 0 {
-		q.Set("tmdb_id", strconv.Itoa(meta.TMDBID))
-	}
+	q.Set("imdb_id", imdb)
 	q.Set("season", strconv.Itoa(meta.SeasonNumber))
 	q.Set("episode", strconv.Itoa(meta.EpisodeNumber))
 	endpoint := base + "/segments?" + q.Encode()
@@ -151,21 +247,33 @@ func (f *Fetcher) fetchFromIntroDB(ctx context.Context, meta ItemMeta, now time.
 	}
 
 	f.breaker.RecordSuccess(SourceIntroDB, now)
-	return parseExternalSegmentPayload(body, meta.ItemID, SourceIntroDB), nil
+	return parseExternalSegmentPayloadWithRuntime(body, meta.ItemID, SourceIntroDB, meta.RunTimeMs), nil
+}
+
+func buildTODBEndpoint(base string, meta ItemMeta) string {
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	path := "/v4/media"
+	lower := strings.ToLower(base)
+	if strings.HasSuffix(lower, "/v4") || strings.HasSuffix(lower, "/v3") || strings.HasSuffix(lower, "/v2") {
+		path = "/media"
+	}
+	q := url.Values{}
+	switch {
+	case meta.TVDBID > 0:
+		q.Set("tvdbId", strconv.Itoa(meta.TVDBID))
+	case meta.TMDBID > 0:
+		q.Set("tmdbId", strconv.Itoa(meta.TMDBID))
+	case NormalizeIMDBID(meta.IMDBID) != "":
+		q.Set("imdbId", NormalizeIMDBID(meta.IMDBID))
+	}
+	q.Set("season", strconv.Itoa(meta.SeasonNumber))
+	q.Set("episode", strconv.Itoa(meta.EpisodeNumber))
+	return base + path + "?" + q.Encode()
 }
 
 func (f *Fetcher) fetchFromTODB(ctx context.Context, meta ItemMeta, now time.Time) ([]ResolvedSegment, error) {
 	base := f.cfg.EffectiveTODBBaseURL()
-	q := url.Values{}
-	if meta.TMDBID > 0 {
-		q.Set("tmdb_id", strconv.Itoa(meta.TMDBID))
-	}
-	if imdb := NormalizeIMDBID(meta.IMDBID); imdb != "" {
-		q.Set("imdb_id", imdb)
-	}
-	q.Set("season", strconv.Itoa(meta.SeasonNumber))
-	q.Set("episode", strconv.Itoa(meta.EpisodeNumber))
-	endpoint := base + "/v1/media?" + q.Encode()
+	endpoint := buildTODBEndpoint(base, meta)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -202,11 +310,15 @@ func (f *Fetcher) fetchFromTODB(ctx context.Context, meta ItemMeta, now time.Tim
 	}
 
 	f.breaker.RecordSuccess(SourceTODB, now)
-	return parseExternalSegmentPayload(body, meta.ItemID, SourceTODB), nil
+	return parseExternalSegmentPayloadWithRuntime(body, meta.ItemID, SourceTODB, meta.RunTimeMs), nil
 }
 
-// parseExternalSegmentPayload 兼容 IntroDB 与 TODB 的对象格式（intro/recap/outro/credits/preview）与数组格式（segments/items）。
+// parseExternalSegmentPayload 兼容 IntroDB 与 TheIntroDB v4 的对象格式、数组格式与 null 边界。
 func parseExternalSegmentPayload(body []byte, itemID, source string) []ResolvedSegment {
+	return parseExternalSegmentPayloadWithRuntime(body, itemID, source, 0)
+}
+
+func parseExternalSegmentPayloadWithRuntime(body []byte, itemID, source string, runTimeMs int64) []ResolvedSegment {
 	var raw map[string]any
 	if err := json.Unmarshal(body, &raw); err != nil || len(raw) == 0 {
 		return nil
@@ -242,28 +354,33 @@ func parseExternalSegmentPayload(body []byte, itemID, source string) []ResolvedS
 	}
 
 	// 格式 A: 顶层直接包含 start_ms / end_ms（单段 Intro 响应）
-	if sMs, eMs, conf, ok := extractRangeObject(raw); ok {
-		segType := TypeIntro
-		if t, _ := raw["type"].(string); strings.TrimSpace(t) != "" {
-			segType = t
-		}
-		addSeg(segType, sMs, eMs, conf)
+	topType := TypeIntro
+	if t, _ := raw["type"].(string); strings.TrimSpace(t) != "" && NormalizeSegmentType(t) != "" {
+		topType = t
+	}
+	if sMs, eMs, conf, ok := extractRangeObject(raw, topType, runTimeMs); ok {
+		addSeg(topType, sMs, eMs, conf)
 	}
 
-	// 格式 B: 按类型命名的字段 {"intro": {...}, "recap": {...}, "outro": {...}, "credits": {...}, "preview": {...}}
+	// 格式 B: 按类型命名的字段 {"intro": {...} | [...], "recap": ..., "outro": ..., "credits": ..., "preview": ...}
 	for _, key := range []string{"recap", "intro", "credits", "outro", "preview"} {
 		val, exists := raw[key]
 		if !exists || val == nil {
 			continue
 		}
 		if obj, ok := val.(map[string]any); ok {
-			if sMs, eMs, conf, ok := extractRangeObject(obj); ok {
+			if sMs, eMs, conf, ok := extractRangeObject(obj, key, runTimeMs); ok {
 				addSeg(key, sMs, eMs, conf)
 			}
-		} else if list, ok := val.([]any); ok && len(list) > 0 {
-			if obj, ok := list[0].(map[string]any); ok {
-				if sMs, eMs, conf, ok := extractRangeObject(obj); ok {
+		} else if list, ok := val.([]any); ok {
+			for _, elem := range list {
+				obj, ok := elem.(map[string]any)
+				if !ok {
+					continue
+				}
+				if sMs, eMs, conf, ok := extractRangeObject(obj, key, runTimeMs); ok {
 					addSeg(key, sMs, eMs, conf)
+					break
 				}
 			}
 		}
@@ -284,7 +401,7 @@ func parseExternalSegmentPayload(body []byte, itemID, source string) []ResolvedS
 			if rawType == "" {
 				continue
 			}
-			if sMs, eMs, conf, ok := extractRangeObject(obj); ok {
+			if sMs, eMs, conf, ok := extractRangeObject(obj, rawType, runTimeMs); ok {
 				addSeg(rawType, sMs, eMs, conf)
 			}
 		}
@@ -293,11 +410,40 @@ func parseExternalSegmentPayload(body []byte, itemID, source string) []ResolvedS
 	return out
 }
 
-func extractRangeObject(obj map[string]any) (startMs, endMs int64, confidence float64, ok bool) {
+// extractRangeObject 解析时间区间，并兼容 TheIntroDB v4 用 null 表示片头从 0 开始或片尾直至结尾的语义。
+func extractRangeObject(obj map[string]any, segType string, runTimeMs int64) (startMs, endMs int64, confidence float64, ok bool) {
 	confidence = floatField(obj, "confidence")
-	if start, hasS := numberField(obj, "start_ms"); hasS {
-		if end, hasE := numberField(obj, "end_ms"); hasE {
-			return int64(start), int64(end), confidence, true
+	norm := NormalizeSegmentType(segType)
+
+	resolveNullBounds := func(startVal float64, hasStart, startKeyPresent bool, endVal float64, hasEnd, endKeyPresent bool, scale float64) (int64, int64, bool) {
+		if hasStart && hasEnd {
+			return int64(startVal * scale), int64(endVal * scale), true
+		}
+		// start_ms: null 且 end_ms > 0 => 从 0 开始（TheIntroDB v4 常见于片头/前情）
+		if !hasStart && startKeyPresent && hasEnd {
+			e := int64(endVal * scale)
+			if e > 0 {
+				return 0, e, true
+			}
+		}
+		// start_ms > 0 且 end_ms: null => 持续到片尾（TheIntroDB v4 常见于 credits/outro）
+		if hasStart && !hasEnd && endKeyPresent {
+			s := int64(startVal * scale)
+			if s >= 0 {
+				if runTimeMs > s {
+					return s, runTimeMs, true
+				}
+				if norm == TypeCredits {
+					return s, s + syntheticCreditsDurationMs, true
+				}
+			}
+		}
+		return 0, 0, false
+	}
+
+	if s, hasS, sKey, e, hasE, eKey := pairFields(obj, "start_ms", "end_ms"); sKey || eKey {
+		if sMs, eMs, matched := resolveNullBounds(s, hasS, sKey, e, hasE, eKey, 1); matched {
+			return sMs, eMs, confidence, true
 		}
 	}
 	if start, hasS := numberField(obj, "StartTicks"); hasS {
@@ -310,13 +456,21 @@ func extractRangeObject(obj map[string]any) (startMs, endMs int64, confidence fl
 		{"start_seconds", "end_seconds"},
 		{"start", "end"},
 	} {
-		if start, hasS := numberField(obj, pair[0]); hasS {
-			if end, hasE := numberField(obj, pair[1]); hasE {
-				return int64(start * 1000), int64(end * 1000), confidence, true
+		if s, hasS, sKey, e, hasE, eKey := pairFields(obj, pair[0], pair[1]); sKey || eKey {
+			if sMs, eMs, matched := resolveNullBounds(s, hasS, sKey, e, hasE, eKey, 1000); matched {
+				return sMs, eMs, confidence, true
 			}
 		}
 	}
 	return 0, 0, 0, false
+}
+
+func pairFields(obj map[string]any, startKey, endKey string) (start float64, hasStart, startPresent bool, end float64, hasEnd, endPresent bool) {
+	_, startPresent = obj[startKey]
+	_, endPresent = obj[endKey]
+	start, hasStart = numberField(obj, startKey)
+	end, hasEnd = numberField(obj, endKey)
+	return
 }
 
 func numberField(obj map[string]any, key string) (float64, bool) {

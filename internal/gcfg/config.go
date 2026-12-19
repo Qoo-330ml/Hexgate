@@ -343,7 +343,7 @@ type EmbyConfig struct {
 	MediaSegments             EmbyMediaSegmentsConfig      `yaml:"media_segments,omitempty" json:"media_segments,omitempty"`
 }
 
-// EmbyMediaSegmentsConfig 控制 Emby 网关 /MediaSegments/{item_id} 片头片尾透明注入与双源回填。
+// EmbyMediaSegmentsConfig 控制 Emby 网关片头片尾透明注入（Chapters + /MediaSegments）与双源回填。
 type EmbyMediaSegmentsConfig struct {
 	Enabled        *bool  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 	IntroDBEnabled *bool  `yaml:"introdb_enabled,omitempty" json:"introdb_enabled,omitempty"`
@@ -351,11 +351,20 @@ type EmbyMediaSegmentsConfig struct {
 	TODBEnabled    bool   `yaml:"todb_enabled,omitempty" json:"todb_enabled,omitempty"`
 	TODBBaseURL    string `yaml:"todb_base_url,omitempty" json:"todb_base_url,omitempty"`
 	TODBAPIKey     string `yaml:"todb_api_key,omitempty" json:"todb_api_key,omitempty"`
-	MergeChapters  bool   `yaml:"merge_chapters,omitempty" json:"merge_chapters,omitempty"`
+	MergeChapters  *bool  `yaml:"merge_chapters,omitempty" json:"merge_chapters,omitempty"`
 }
 
 func (c EmbyMediaSegmentsConfig) IsEnabled() bool {
 	return c.Enabled == nil || *c.Enabled
+}
+
+// IsMergeChaptersEnabled 控制是否在 Emby 条目详情与剧集列表的 Chapters 中注入 IntroStart/IntroEnd/CreditsStart。
+// Emby 原生客户端（官方 App / Web / Infuse / VidHub / SenPlayer 等）依赖 Chapters 标记显示跳过按钮，因此默认开启。
+func (c EmbyMediaSegmentsConfig) IsMergeChaptersEnabled() bool {
+	if !c.IsEnabled() {
+		return false
+	}
+	return c.MergeChapters == nil || *c.MergeChapters
 }
 
 func (c EmbyMediaSegmentsConfig) IsIntroDBEnabled() bool {

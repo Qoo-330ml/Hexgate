@@ -500,14 +500,14 @@ emby:
       url: "http://192.168.1.11:8096"
       api_key: ""
       port: 2077                        # 可选：指定 2077–2082，留空按顺序分配
-  media_segments:                       # 片头片尾跳过透明注入（/MediaSegments/{item_id}）
+  media_segments:                       # 片头片尾跳过透明注入（Emby Chapters 标记 + /MediaSegments/{item_id}）
     enabled: true                       # 默认 true
-    introdb_enabled: true               # 默认 true
+    introdb_enabled: true               # 默认 true（使用剧集 IMDb ID 查询 api.introdb.app）
     introdb_base_url: "https://api.introdb.app"
-    todb_enabled: false                 # TheIntroDB 辅源
+    todb_enabled: false                 # TheIntroDB v4 辅源（支持 TVDB/TMDB/IMDb）
     todb_base_url: "https://api.theintrodb.org"
     todb_api_key: ""
-    merge_chapters: false
+    merge_chapters: true                # 默认 true：将 IntroStart/IntroEnd/CreditsStart 注入 Emby Chapters（Emby 原生客户端必需）
 ```
 
 ### 5.6 Emby 播放风控与 IP 归属地（`emby_monitor` / `ip_location`）

@@ -22,6 +22,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
+	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
@@ -190,6 +191,12 @@ type Redir302 struct {
 	detailPreheatMissCache sync.Map
 	segmentItemMetaCache   sync.Map
 	segmentMetaGroup       singleflight.Group
+	seriesMetaCache        sync.Map
+	seriesMetaGroup        singleflight.Group
+	segmentFetchGroup      singleflight.Group
+	mediaSegmentsCfg       *gcfg.EmbyMediaSegmentsConfig
+	systemProxy            string
+	segmentHTTPClient      *http.Client
 }
 
 //go:embed expired_notice.mp4
@@ -200,7 +207,7 @@ const standardSTRMPath = "/strm/api/302"
 func (*Redir302) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
 		ID:  "http.handlers.redir302",
-		New: func() caddy.Module { return &Redir302{CacheTTL: 300, DetailPreheat: true, DetailPreheatDelayMs: 800} },
+		New: func() caddy.Module { return &Redir302{CacheTTL: 300, DetailPreheat: true, DetailPreheatDelayMs: 800, MediaSegmentsMergeChapters: true} },
 	}
 }
 
@@ -369,14 +376,21 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 			r.scheduleDetailPagePreheat(itemID, effectiveUID, selected, clientIP, userAgent)
 		}
 		if req.Method == http.MethodGet && r.getMediaSegmentsEnabled() {
-			r.enqueueDetailViewSegmentBackfill(itemID)
 			if r.getMediaSegmentsMergeChapters() {
 				if handled, err := r.proxyEmbyDetailWithChapters(w, req, itemID); handled || err != nil {
 					return err
 				}
+			} else {
+				r.enqueueDetailViewSegmentBackfill(itemID)
 			}
 		}
 		return r.proxyEmbyOrNext(w, req, next)
+	}
+
+	if req.Method == http.MethodGet && r.getMediaSegmentsEnabled() && r.getMediaSegmentsMergeChapters() && matchEmbyEpisodeListRequest(req) {
+		if handled, err := r.proxyEmbyItemsListWithChapters(w, req); handled || err != nil {
+			return err
+		}
 	}
 
 	if matches := embyItemRe.FindStringSubmatch(req.URL.Path); matches != nil {

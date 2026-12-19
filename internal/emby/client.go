@@ -1599,9 +1599,12 @@ type ItemDetailMeta struct {
 	EpisodeNumber int
 	IMDBID        string
 	TMDBID        int
+	TVDBID        int
+	RunTimeMs     int64
 }
 
-// ItemDetailMetadata 查询单个 Emby 条目及其所属剧集的 IMDB / TMDB ProviderIds 与季集号。
+// ItemDetailMetadata 查询单个 Emby 条目及其所属剧集的 IMDB / TMDB / TVDB ProviderIds 与季集号。
+// 对于 Episode，必须优先采用父 Series 的剧集级 ProviderIds，避免单集自身 ID 覆盖剧集 ID 导致外部源 404 或季标失配。
 func (c *Client) ItemDetailMetadata(ctx context.Context, itemID string) (*ItemDetailMeta, error) {
 	itemID = strings.TrimSpace(itemID)
 	if itemID == "" {
@@ -1613,7 +1616,7 @@ func (c *Client) ItemDetailMetadata(ctx context.Context, itemID string) (*ItemDe
 	}
 	q := req.URL.Query()
 	q.Set("Ids", itemID)
-	q.Set("Fields", "ProviderIds,SeriesId,SeriesName,ParentIndexNumber,IndexNumber")
+	q.Set("Fields", "ProviderIds,SeriesId,SeriesName,ParentIndexNumber,IndexNumber,RunTimeTicks")
 	req.URL.RawQuery = q.Encode()
 	req.Header.Set("X-Emby-Token", c.apiKey)
 	resp, err := c.do(req)
@@ -1633,6 +1636,7 @@ func (c *Client) ItemDetailMetadata(ctx context.Context, itemID string) (*ItemDe
 			SeriesName        string            `json:"SeriesName"`
 			ParentIndexNumber int               `json:"ParentIndexNumber"`
 			IndexNumber       int               `json:"IndexNumber"`
+			RunTimeTicks      int64             `json:"RunTimeTicks"`
 			ProviderIds       map[string]string `json:"ProviderIds"`
 		} `json:"Items"`
 	}
@@ -1653,19 +1657,20 @@ func (c *Client) ItemDetailMetadata(ctx context.Context, itemID string) (*ItemDe
 		EpisodeNumber: it.IndexNumber,
 		IMDBID:        providerIDIgnoreCase(it.ProviderIds, "Imdb"),
 		TMDBID:        parseIntSafe(providerIDIgnoreCase(it.ProviderIds, "Tmdb")),
+		TVDBID:        parseIntSafe(providerIDIgnoreCase(it.ProviderIds, "Tvdb")),
+		RunTimeMs:     it.RunTimeTicks / 10_000,
 	}
-	// Episode 本身的 ProviderIds 往往缺少剧集级 IMDB/TMDB，需要向上查 Series
-	if strings.EqualFold(meta.Type, "Episode") && meta.SeriesID != "" && (meta.IMDBID == "" || meta.TMDBID == 0) {
+	// Episode 在 Emby 中往往自带「单集级」IMDb/TMDB ID，必须始终查询父 Series 并优先采用剧集级 ID
+	if strings.EqualFold(meta.Type, "Episode") && meta.SeriesID != "" {
 		if seriesMeta, err := c.ItemProviderIDs(ctx, meta.SeriesID); err == nil && seriesMeta != nil {
-			if meta.IMDBID == "" {
-				if imdb := providerIDIgnoreCase(seriesMeta.ProviderIDs, "Imdb"); imdb != "" {
-					meta.IMDBID = imdb
-				}
+			if imdb := providerIDIgnoreCase(seriesMeta.ProviderIDs, "Imdb"); imdb != "" {
+				meta.IMDBID = imdb
 			}
-			if meta.TMDBID == 0 {
-				if tmdb := parseIntSafe(providerIDIgnoreCase(seriesMeta.ProviderIDs, "Tmdb")); tmdb > 0 {
-					meta.TMDBID = tmdb
-				}
+			if tmdb := parseIntSafe(providerIDIgnoreCase(seriesMeta.ProviderIDs, "Tmdb")); tmdb > 0 {
+				meta.TMDBID = tmdb
+			}
+			if tvdb := parseIntSafe(providerIDIgnoreCase(seriesMeta.ProviderIDs, "Tvdb")); tvdb > 0 {
+				meta.TVDBID = tvdb
 			}
 		}
 	}

@@ -33,11 +33,13 @@ type ItemMeta struct {
 	EpisodeName   string
 	IMDBID        string
 	TMDBID        int
+	TVDBID        int
 	SeasonNumber  int
 	EpisodeNumber int
+	RunTimeMs     int64
 }
 
-// CanonicalSeriesKey 生成稳定的剧集标识，优先 tmdb -> imdb -> emby series_id。
+// CanonicalSeriesKey 生成稳定的剧集标识，优先 tmdb -> imdb -> tvdb -> emby series_id。
 func (m ItemMeta) CanonicalSeriesKey() string {
 	if strings.TrimSpace(m.SeriesKey) != "" {
 		return strings.TrimSpace(m.SeriesKey)
@@ -48,6 +50,9 @@ func (m ItemMeta) CanonicalSeriesKey() string {
 	if imdb := NormalizeIMDBID(m.IMDBID); imdb != "" {
 		return "imdb:" + imdb
 	}
+	if m.TVDBID > 0 {
+		return fmt.Sprintf("tvdb:%d", m.TVDBID)
+	}
 	if sid := strings.TrimSpace(m.SeriesID); sid != "" {
 		return "emby:" + sid
 	}
@@ -56,8 +61,8 @@ func (m ItemMeta) CanonicalSeriesKey() string {
 
 // CandidateSeriesKeys 返回该条目可能命中的全部 series_key（用于匹配手工季标）。
 func (m ItemMeta) CandidateSeriesKeys() []string {
-	seen := make(map[string]struct{}, 4)
-	out := make([]string, 0, 4)
+	seen := make(map[string]struct{}, 5)
+	out := make([]string, 0, 5)
 	add := func(v string) {
 		v = strings.TrimSpace(v)
 		if v == "" {
@@ -76,6 +81,9 @@ func (m ItemMeta) CandidateSeriesKeys() []string {
 	if imdb := NormalizeIMDBID(m.IMDBID); imdb != "" {
 		add("imdb:" + imdb)
 	}
+	if m.TVDBID > 0 {
+		add(fmt.Sprintf("tvdb:%d", m.TVDBID))
+	}
 	if sid := strings.TrimSpace(m.SeriesID); sid != "" {
 		add("emby:" + sid)
 	}
@@ -86,7 +94,7 @@ func (m ItemMeta) CanFetchExternal() bool {
 	if m.SeasonNumber <= 0 || m.EpisodeNumber <= 0 {
 		return false
 	}
-	return NormalizeIMDBID(m.IMDBID) != "" || m.TMDBID > 0
+	return NormalizeIMDBID(m.IMDBID) != "" || m.TMDBID > 0 || m.TVDBID > 0
 }
 
 // NormalizeIMDBID 规范化 IMDB ID（小写，保证 tt 前缀）。

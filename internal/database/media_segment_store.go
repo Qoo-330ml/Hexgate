@@ -132,6 +132,31 @@ func (s *MediaSegmentStore) ListAnomalyItemIDs(db *gorm.DB, limit int) ([]MediaS
 	return rows, err
 }
 
+func (s *MediaSegmentStore) ListMissingItemIDs(db *gorm.DB, limit int) ([]MediaSegment, error) {
+	if db == nil {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	var rows []MediaSegment
+	err := db.Where("status = ?", "missing").Order("updated_at DESC").Limit(limit).Find(&rows).Error
+	return rows, err
+}
+
+func (s *MediaSegmentStore) RecoverStaleProcessingBackfill(db *gorm.DB, olderThan time.Time) error {
+	if db == nil {
+		return nil
+	}
+	return db.Model(&SegmentBackfillQueue{}).
+		Where("status = ? AND updated_at < ?", "processing", olderThan).
+		Updates(map[string]any{
+			"status":        "pending",
+			"next_retry_at": time.Now(),
+			"updated_at":    time.Now(),
+		}).Error
+}
+
 func (s *MediaSegmentStore) Stats(db *gorm.DB) (MediaSegmentStats, error) {
 	var st MediaSegmentStats
 	if db == nil {

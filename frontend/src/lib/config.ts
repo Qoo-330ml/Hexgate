@@ -604,7 +604,7 @@ export const defaultConfig: ConfigData = {
       todb_enabled: false,
       todb_base_url: "https://api.theintrodb.org",
       todb_api_key: "",
-      merge_chapters: false,
+      merge_chapters: true,
     },
   },
   emby_monitor: {

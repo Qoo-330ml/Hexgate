@@ -95,7 +95,10 @@ func (r *Redir302) applyConfigValues(cfg *gcfg.Config) {
 	r.DetailPreheatDelayMs = cfg.Emby.EffectiveDetailPreheatDelayMs()
 	segEnabled := cfg.Emby.MediaSegments.IsEnabled()
 	r.MediaSegmentsEnabled = &segEnabled
-	r.MediaSegmentsMergeChapters = cfg.Emby.MediaSegments.MergeChapters
+	r.MediaSegmentsMergeChapters = cfg.Emby.MediaSegments.IsMergeChaptersEnabled()
+	segCfgCopy := cfg.Emby.MediaSegments
+	r.mediaSegmentsCfg = &segCfgCopy
+	r.systemProxy = strings.TrimSpace(cfg.System.Proxy)
 	if !r.LockStandardSTRMHost {
 		r.StandardSTRMHost = standardSTRMHost(cfg.System.Host)
 	}

@@ -18,6 +18,7 @@ import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { SegmentedControl } from "@/components/ui/segmented-control"
+import { Switch } from "@/components/ui/switch"
 import { apiQuery, useApiMutation, useApiQuery } from "@/lib/query"
 import { useServerEvent } from "@/lib/sse"
 import { useToast } from "@/lib/toast"
@@ -42,6 +43,16 @@ interface CircuitView {
   remaining_seconds: number
   last_error?: string
   last_status_code?: number
+}
+
+interface SegmentConfigView {
+  enabled: boolean
+  introdb_enabled: boolean
+  introdb_base_url: string
+  todb_enabled: boolean
+  todb_base_url: string
+  todb_api_key_set?: boolean
+  merge_chapters: boolean
 }
 
 interface MediaSegmentRow {
@@ -138,6 +149,7 @@ export default function MediaSegmentsPanel() {
   const statusQuery = useApiQuery<{
     stats?: SegmentStats
     circuits?: CircuitView[]
+    config?: SegmentConfigView
   }>("/api/emby/segments/status", {
     key: STATUS_KEY,
     staleTime: 0,
@@ -176,12 +188,21 @@ export default function MediaSegmentsPanel() {
   useServerEvent(["emby"], refreshAll)
 
   const recheckMutation = useApiMutation(
-    (payload: { item_id?: string; anomalies_only?: boolean }) =>
+    (payload: { item_id?: string; anomalies_only?: boolean; missing_only?: boolean }) =>
       apiQuery<{ enqueued?: number }>("/api/emby/segments/recheck", {
         method: "POST",
         body: JSON.stringify(payload),
       }),
     { invalidate: [STATUS_KEY, itemsQueryKey] }
+  )
+
+  const updateConfigMutation = useApiMutation(
+    (payload: Partial<Pick<SegmentConfigView, "enabled" | "merge_chapters" | "introdb_enabled" | "todb_enabled">>) =>
+      apiQuery<{ config?: SegmentConfigView }>("/api/emby/segments/config", {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }),
+    { invalidate: [STATUS_KEY] }
   )
 
   const resetCircuitMutation = useApiMutation(
@@ -215,13 +236,42 @@ export default function MediaSegmentsPanel() {
     pending_queue: 0,
   }
   const circuits = statusQuery.data?.circuits || []
+  const segConfig: SegmentConfigView = statusQuery.data?.config || {
+    enabled: true,
+    introdb_enabled: true,
+    introdb_base_url: "https://api.introdb.app",
+    todb_enabled: false,
+    todb_base_url: "https://api.theintrodb.org",
+    merge_chapters: true,
+  }
   const items = itemsQuery.data?.items || []
   const marks = marksQuery.data?.items || []
+
+  const handleToggleConfig = async (
+    patch: Partial<Pick<SegmentConfigView, "enabled" | "merge_chapters" | "introdb_enabled" | "todb_enabled">>,
+    successText: string
+  ) => {
+    try {
+      await updateConfigMutation.mutateAsync(patch)
+      toast({ variant: "success", text: successText })
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "更新片头片尾配置失败") })
+    }
+  }
 
   const handleRecheckAnomalies = async () => {
     try {
       const res = await recheckMutation.mutateAsync({ anomalies_only: true })
       toast({ variant: "success", text: `已将 ${res.enqueued ?? 0} 条异常分段加入重检队列` })
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "提交重检失败") })
+    }
+  }
+
+  const handleRecheckMissing = async () => {
+    try {
+      const res = await recheckMutation.mutateAsync({ missing_only: true })
+      toast({ variant: "success", text: `已将 ${res.enqueued ?? 0} 条缺失记录加入重检队列` })
     } catch (err) {
       toast({ variant: "error", text: getErrorMessage(err, "提交重检失败") })
     }
@@ -288,6 +338,28 @@ export default function MediaSegmentsPanel() {
 
   return (
     <div className="space-y-4">
+      {/* Chapters 未开启风险提示 */}
+      {segConfig.enabled && !segConfig.merge_chapters && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-warning/50 bg-warning/10 px-4 py-3 text-xs">
+          <div className="flex items-start gap-2.5 text-foreground">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+            <div>
+              <div className="font-semibold">Chapters 章节标记注入未开启</div>
+              <div className="mt-0.5 text-muted-foreground">
+                Emby 官方客户端 / Infuse / VidHub / SenPlayer 依赖 Chapters 中的 IntroStart / CreditsStart 标记显示跳过按钮，当前配置可能导致片头片尾不生效。
+              </div>
+            </div>
+          </div>
+          <Button
+            size="xs"
+            onClick={() => void handleToggleConfig({ merge_chapters: true }, "已开启 Chapters 章节标记注入")}
+            disabled={updateConfigMutation.isPending}
+          >
+            立即开启 Chapters 注入
+          </Button>
+        </div>
+      )}
+
       {/* 顶部 KPI 概览条 */}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
         {[
@@ -348,7 +420,7 @@ export default function MediaSegmentsPanel() {
           ))}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             size="xs"
             variant="outline"
@@ -358,11 +430,57 @@ export default function MediaSegmentsPanel() {
             <RotateCcw className="h-3.5 w-3.5" />
             重检异常 ({stats.anomaly_count})
           </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            onClick={() => void handleRecheckMissing()}
+            disabled={recheckMutation.isPending || stats.missing_count === 0}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            重检缺失 ({stats.missing_count})
+          </Button>
           <Button size="xs" variant="outline" onClick={refreshAll}>
             <RefreshCw className="h-3.5 w-3.5" />
             刷新
           </Button>
         </div>
+      </div>
+
+      {/* 快捷配置开关条 */}
+      <div className="hg-glass rounded-2xl border border-border/70 px-4 py-3 flex flex-wrap items-center gap-x-6 gap-y-2.5 text-xs">
+        <label className="flex cursor-pointer items-center gap-2">
+          <Switch
+            checked={segConfig.enabled}
+            disabled={updateConfigMutation.isPending}
+            onCheckedChange={v => void handleToggleConfig({ enabled: v }, v ? "已开启片头片尾跳过" : "已关闭片头片尾跳过")}
+          />
+          <span className="font-medium text-foreground">片头片尾总开关</span>
+        </label>
+        <label className="flex cursor-pointer items-center gap-2">
+          <Switch
+            checked={segConfig.merge_chapters}
+            disabled={updateConfigMutation.isPending || !segConfig.enabled}
+            onCheckedChange={v => void handleToggleConfig({ merge_chapters: v }, v ? "已开启 Chapters 注入" : "已关闭 Chapters 注入")}
+          />
+          <span className="font-medium text-foreground">Chapters 注入</span>
+          <span className="text-[11px] text-muted-foreground hidden sm:inline">（Emby 客户端必需）</span>
+        </label>
+        <label className="flex cursor-pointer items-center gap-2">
+          <Switch
+            checked={segConfig.introdb_enabled}
+            disabled={updateConfigMutation.isPending || !segConfig.enabled}
+            onCheckedChange={v => void handleToggleConfig({ introdb_enabled: v }, v ? "已开启 IntroDB" : "已关闭 IntroDB")}
+          />
+          <span className="text-foreground">IntroDB</span>
+        </label>
+        <label className="flex cursor-pointer items-center gap-2">
+          <Switch
+            checked={segConfig.todb_enabled}
+            disabled={updateConfigMutation.isPending || !segConfig.enabled}
+            onCheckedChange={v => void handleToggleConfig({ todb_enabled: v }, v ? "已开启 TheIntroDB v4" : "已关闭 TheIntroDB v4")}
+          />
+          <span className="text-foreground">TheIntroDB v4</span>
+        </label>
       </div>
 
       {/* 子视图切换 */}

@@ -43,16 +43,19 @@ func notifyMediaSegmentBackfill() {
 }
 
 func runMediaSegmentBackfillLoop(ctx context.Context) {
-	ticker := time.NewTicker(8 * time.Second)
+	if store != nil && store.DB != nil && store.MediaSegments != nil {
+		_ = store.MediaSegments.RecoverStaleProcessingBackfill(store.DB, time.Now().Add(-2*time.Minute))
+	}
+	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-segmentBackfillWakeCh:
-			drainMediaSegmentBackfillBatch(ctx, 5)
+			drainMediaSegmentBackfillBatch(ctx, 8)
 		case <-ticker.C:
-			drainMediaSegmentBackfillBatch(ctx, 3)
+			drainMediaSegmentBackfillBatch(ctx, 8)
 		}
 	}
 }
@@ -97,8 +100,9 @@ func processMediaSegmentBackfillJob(ctx context.Context, cfg *gcfg.Config, job *
 		EpisodeNumber: job.EpisodeNumber,
 	}
 
-	// 若入队时缺少 IMDB/TMDB/季集号，向 Emby 补全单条目元数据
-	if (!meta.CanFetchExternal() || meta.SeriesName == "") && embyConfigured(cfg) {
+	// 若入队时缺少外部标识、剧名、时长，或本次为手动重检（修正历史误存的分集 ProviderIds），向 Emby 重新补全剧集级元数据
+	needMetadataRefresh := !meta.CanFetchExternal() || meta.SeriesName == "" || meta.RunTimeMs == 0 || job.Reason == "manual_recheck"
+	if needMetadataRefresh && embyConfigured(cfg) {
 		embyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		detail, err := emby.NewClient(cfg.Emby.URL, cfg.Emby.APIKey).ItemDetailMetadata(embyCtx, job.ItemID)
 		cancel()
@@ -121,6 +125,12 @@ func processMediaSegmentBackfillJob(ctx context.Context, cfg *gcfg.Config, job *
 			if detail.TMDBID > 0 {
 				meta.TMDBID = detail.TMDBID
 			}
+			if detail.TVDBID > 0 {
+				meta.TVDBID = detail.TVDBID
+			}
+			if detail.RunTimeMs > 0 {
+				meta.RunTimeMs = detail.RunTimeMs
+			}
 			if detail.SeasonNumber > 0 {
 				meta.SeasonNumber = detail.SeasonNumber
 			}
@@ -132,40 +142,23 @@ func processMediaSegmentBackfillJob(ctx context.Context, cfg *gcfg.Config, job *
 	}
 
 	if !meta.CanFetchExternal() {
-		_ = store.MediaSegments.CompleteBackfill(store.DB, job.ItemID, "done", "no imdb/tmdb episode identifiers", time.Time{})
+		_ = store.MediaSegments.CompleteBackfill(store.DB, job.ItemID, "done", "no imdb/tmdb/tvdb episode identifiers", time.Time{})
 		return
 	}
 
-	fetcher := mediasegments.NewFetcher(cfg.Emby.MediaSegments, store, segmentHTTPClientForTest)
+	var fetcher *mediasegments.Fetcher
+	if segmentHTTPClientForTest != nil {
+		fetcher = mediasegments.NewFetcher(cfg.Emby.MediaSegments, store, segmentHTTPClientForTest)
+	} else {
+		fetcher = mediasegments.NewFetcherWithProxy(cfg.Emby.MediaSegments, store, cfg.System.Proxy, 10*time.Second)
+	}
 	fetchCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	res := fetcher.FetchEpisodeSegments(fetchCtx, meta)
 	cancel()
 
 	now := time.Now()
-	if len(res.Segments) > 0 {
-		rows := make([]database.MediaSegment, 0, len(res.Segments))
-		for _, seg := range res.Segments {
-			rows = append(rows, database.MediaSegment{
-				ItemID:        meta.ItemID,
-				SegmentType:   seg.SegmentType,
-				SeriesID:      meta.SeriesID,
-				SeriesKey:     meta.CanonicalSeriesKey(),
-				SeriesName:    meta.SeriesName,
-				EpisodeName:   meta.EpisodeName,
-				IMDBID:        meta.IMDBID,
-				TMDBID:        meta.TMDBID,
-				SeasonNumber:  meta.SeasonNumber,
-				EpisodeNumber: meta.EpisodeNumber,
-				StartMs:       seg.StartMs,
-				EndMs:         seg.EndMs,
-				Source:        seg.Source,
-				Confidence:    seg.Confidence,
-				Status:        seg.Status,
-				AnomalyReason: seg.AnomalyReason,
-				CheckedAt:     now,
-			})
-		}
-		_ = store.MediaSegments.ReplaceItemSegments(store.DB, meta.ItemID, rows)
+	savedSegments, wroteMissing := mediasegments.PersistFetchResult(store, meta, res, now)
+	if savedSegments {
 		_ = store.MediaSegments.CompleteBackfill(store.DB, job.ItemID, "done", "", time.Time{})
 		PublishServerEvent("emby", map[string]any{"event": "media_segments_updated"})
 		return
@@ -180,23 +173,7 @@ func processMediaSegmentBackfillJob(ctx context.Context, cfg *gcfg.Config, job *
 		return
 	}
 
-	if len(res.TriedSources) > 0 && res.TransientError == nil {
-		// 源明确返回无数据，记录 missing 哨兵行避免反复重复拉取
-		_ = store.MediaSegments.UpsertSegment(store.DB, &database.MediaSegment{
-			ItemID:        meta.ItemID,
-			SegmentType:   mediasegments.TypeIntro,
-			SeriesID:      meta.SeriesID,
-			SeriesKey:     meta.CanonicalSeriesKey(),
-			SeriesName:    meta.SeriesName,
-			EpisodeName:   meta.EpisodeName,
-			IMDBID:        meta.IMDBID,
-			TMDBID:        meta.TMDBID,
-			SeasonNumber:  meta.SeasonNumber,
-			EpisodeNumber: meta.EpisodeNumber,
-			Source:        "none",
-			Status:        mediasegments.StatusMissing,
-			CheckedAt:     now,
-		})
+	if wroteMissing {
 		_ = store.MediaSegments.CompleteBackfill(store.DB, job.ItemID, "done", "", time.Time{})
 		PublishServerEvent("emby", map[string]any{"event": "media_segments_updated"})
 		return
@@ -333,7 +310,74 @@ func getEmbySegmentsStatusHandler(c *gin.Context) {
 			"introdb_base_url": segCfg.EffectiveIntroDBBaseURL(),
 			"todb_enabled":     segCfg.IsTODBEnabled(),
 			"todb_base_url":    segCfg.EffectiveTODBBaseURL(),
-			"merge_chapters":   segCfg.MergeChapters,
+			"todb_api_key_set": strings.TrimSpace(segCfg.TODBAPIKey) != "",
+			"merge_chapters":   segCfg.IsMergeChaptersEnabled(),
+		},
+	})
+}
+
+func updateEmbySegmentsConfigHandler(c *gin.Context) {
+	var req struct {
+		Enabled        *bool   `json:"enabled"`
+		IntroDBEnabled *bool   `json:"introdb_enabled"`
+		IntroDBBaseURL *string `json:"introdb_base_url"`
+		TODBEnabled    *bool   `json:"todb_enabled"`
+		TODBBaseURL    *string `json:"todb_base_url"`
+		TODBAPIKey     *string `json:"todb_api_key"`
+		MergeChapters  *bool   `json:"merge_chapters"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+
+	cfg, err := gcfg.Load(configPath)
+	if err != nil || cfg == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "读取配置失败"})
+		return
+	}
+	if req.Enabled != nil {
+		v := *req.Enabled
+		cfg.Emby.MediaSegments.Enabled = &v
+	}
+	if req.IntroDBEnabled != nil {
+		v := *req.IntroDBEnabled
+		cfg.Emby.MediaSegments.IntroDBEnabled = &v
+	}
+	if req.IntroDBBaseURL != nil {
+		cfg.Emby.MediaSegments.IntroDBBaseURL = strings.TrimSpace(*req.IntroDBBaseURL)
+	}
+	if req.TODBEnabled != nil {
+		cfg.Emby.MediaSegments.TODBEnabled = *req.TODBEnabled
+	}
+	if req.TODBBaseURL != nil {
+		cfg.Emby.MediaSegments.TODBBaseURL = strings.TrimSpace(*req.TODBBaseURL)
+	}
+	if req.TODBAPIKey != nil {
+		cfg.Emby.MediaSegments.TODBAPIKey = strings.TrimSpace(*req.TODBAPIKey)
+	}
+	if req.MergeChapters != nil {
+		v := *req.MergeChapters
+		cfg.Emby.MediaSegments.MergeChapters = &v
+	}
+
+	if err := gcfg.Save(configPath, cfg); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "保存片头片尾配置失败: " + err.Error()})
+		return
+	}
+	segCfg := cfg.Emby.MediaSegments
+	PublishServerEvent("emby", map[string]any{"event": "media_segments_config_updated"})
+	PublishServerEvent("config", map[string]any{"source": "media_segments"})
+	c.JSON(http.StatusOK, gin.H{
+		"message": "片头片尾配置已更新",
+		"config": gin.H{
+			"enabled":          segCfg.IsEnabled(),
+			"introdb_enabled":  segCfg.IsIntroDBEnabled(),
+			"introdb_base_url": segCfg.EffectiveIntroDBBaseURL(),
+			"todb_enabled":     segCfg.IsTODBEnabled(),
+			"todb_base_url":    segCfg.EffectiveTODBBaseURL(),
+			"todb_api_key_set": strings.TrimSpace(segCfg.TODBAPIKey) != "",
+			"merge_chapters":   segCfg.IsMergeChaptersEnabled(),
 		},
 	})
 }
@@ -367,6 +411,7 @@ func recheckEmbySegmentsHandler(c *gin.Context) {
 		ItemID        string   `json:"item_id"`
 		ItemIDs       []string `json:"item_ids"`
 		AnomaliesOnly bool     `json:"anomalies_only"`
+		MissingOnly   bool     `json:"missing_only"`
 	}
 	_ = c.ShouldBindJSON(&req)
 
@@ -388,7 +433,18 @@ func recheckEmbySegmentsHandler(c *gin.Context) {
 		addID(id)
 	}
 
-	if req.AnomaliesOnly || len(targetIDs) == 0 {
+	if req.MissingOnly {
+		missingRows, err := store.MediaSegments.ListMissingItemIDs(store.DB, 200)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "查询缺失分段失败"})
+			return
+		}
+		for _, seg := range missingRows {
+			addID(seg.ItemID)
+		}
+	}
+
+	if req.AnomaliesOnly || (!req.MissingOnly && len(targetIDs) == 0) {
 		anomalies, err := store.MediaSegments.ListAnomalyItemIDs(store.DB, 200)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "查询异常分段失败"})

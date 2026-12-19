@@ -81,6 +81,7 @@ func setupPhase4TestEnv(t *testing.T, embyURL, introDBURL string) (*gin.Engine, 
 	admin.POST("/emby/invites", createEmbyInviteHandler)
 	admin.DELETE("/emby/invites/:code", deleteEmbyInviteHandler)
 	admin.GET("/emby/segments/status", getEmbySegmentsStatusHandler)
+	admin.PUT("/emby/segments/config", updateEmbySegmentsConfigHandler)
 	admin.GET("/emby/segments/items", listEmbySegmentsHandler)
 	admin.POST("/emby/segments/recheck", recheckEmbySegmentsHandler)
 	admin.POST("/emby/segments/circuit/:source/reset", resetEmbySegmentCircuitHandler)
@@ -331,5 +332,108 @@ func TestPhase4MediaSegmentsAdminAndBackfillWorker(t *testing.T) {
 	_ = json.Unmarshal(recStatus.Body.Bytes(), &stResp)
 	if stResp.Stats.OKCount != 1 || stResp.Stats.ManualMarks != 1 {
 		t.Fatalf("unexpected segment status stats: %+v", stResp.Stats)
+	}
+}
+
+func TestPhase4MediaSegmentsConfigUpdateMissingRecheckAndSeriesRefresh(t *testing.T) {
+	var seenIntroDBIMDB string
+	fakeIntroDB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenIntroDBIMDB = r.URL.Query().Get("imdb_id")
+		if seenIntroDBIMDB != "tt0903747" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"intro":{"start_ms":5000,"end_ms":88000,"confidence":0.95}}`))
+	}))
+	defer fakeIntroDB.Close()
+
+	fakeEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/Items") && r.URL.Query().Get("Ids") == "ep-missing":
+			// Episode has stale/episode-level IMDb tt8888888, parent series has tt0903747
+			_, _ = w.Write([]byte(`{"Items":[{"Id":"ep-missing","Type":"Episode","Name":"Pilot","SeriesId":"s-bb","SeriesName":"Breaking Bad","ParentIndexNumber":1,"IndexNumber":1,"RunTimeTicks":30000000000,"ProviderIds":{"Imdb":"tt8888888","Tmdb":"999999"}}]}`))
+		case strings.HasSuffix(r.URL.Path, "/Items") && r.URL.Query().Get("Ids") == "s-bb":
+			_, _ = w.Write([]byte(`{"Items":[{"Id":"s-bb","Type":"Series","Name":"Breaking Bad","ProviderIds":{"Imdb":"tt0903747","Tmdb":"1396","Tvdb":"81189"}}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer fakeEmby.Close()
+
+	router, cleanup := setupPhase4TestEnv(t, fakeEmby.URL, fakeIntroDB.URL)
+	defer cleanup()
+	segmentHTTPClientForTest = fakeIntroDB.Client()
+
+	// 1. Default status has merge_chapters = true
+	recStatus := httptest.NewRecorder()
+	router.ServeHTTP(recStatus, httptest.NewRequest(http.MethodGet, "/api/emby/segments/status", nil))
+	var st1 struct {
+		Config struct {
+			MergeChapters bool `json:"merge_chapters"`
+			TODBEnabled   bool `json:"todb_enabled"`
+		} `json:"config"`
+	}
+	_ = json.Unmarshal(recStatus.Body.Bytes(), &st1)
+	if !st1.Config.MergeChapters || st1.Config.TODBEnabled {
+		t.Fatalf("expected default merge_chapters=true, todb_enabled=false; got %+v", st1.Config)
+	}
+
+	// 2. PUT /api/emby/segments/config persists updates
+	cfgReq := httptest.NewRequest(http.MethodPut, "/api/emby/segments/config",
+		bytes.NewBufferString(`{"merge_chapters":false,"todb_enabled":true}`))
+	cfgReq.Header.Set("Content-Type", "application/json")
+	recCfg := httptest.NewRecorder()
+	router.ServeHTTP(recCfg, cfgReq)
+	if recCfg.Code != http.StatusOK {
+		t.Fatalf("update config failed (%d): %s", recCfg.Code, recCfg.Body.String())
+	}
+	loadedCfg, err := gcfg.Load(configPath)
+	if err != nil {
+		t.Fatalf("load saved config: %v", err)
+	}
+	if loadedCfg.Emby.MediaSegments.IsMergeChaptersEnabled() || !loadedCfg.Emby.MediaSegments.IsTODBEnabled() {
+		t.Fatalf("expected saved config merge_chapters=false, todb_enabled=true")
+	}
+
+	// Restore todb_enabled=false so only fake IntroDB is queried below
+	cfgReq2 := httptest.NewRequest(http.MethodPut, "/api/emby/segments/config",
+		bytes.NewBufferString(`{"merge_chapters":true,"todb_enabled":false}`))
+	cfgReq2.Header.Set("Content-Type", "application/json")
+	recCfg2 := httptest.NewRecorder()
+	router.ServeHTTP(recCfg2, cfgReq2)
+
+	// 3. Seed a missing row with bad episode IMDb ID and run missing_only recheck
+	_ = store.MediaSegments.UpsertSegment(store.DB, &database.MediaSegment{
+		ItemID: "ep-missing", SegmentType: "intro", SeriesID: "s-bb", SeriesName: "Breaking Bad",
+		IMDBID: "tt8888888", SeasonNumber: 1, EpisodeNumber: 1, Source: "none", Status: "missing",
+	})
+	recheckReq := httptest.NewRequest(http.MethodPost, "/api/emby/segments/recheck",
+		bytes.NewBufferString(`{"missing_only":true}`))
+	recheckReq.Header.Set("Content-Type", "application/json")
+	recRecheck := httptest.NewRecorder()
+	router.ServeHTTP(recRecheck, recheckReq)
+	if recRecheck.Code != http.StatusOK {
+		t.Fatalf("recheck missing failed (%d): %s", recRecheck.Code, recRecheck.Body.String())
+	}
+	var rcResp struct {
+		Enqueued int `json:"enqueued"`
+	}
+	_ = json.Unmarshal(recRecheck.Body.Bytes(), &rcResp)
+	if rcResp.Enqueued != 1 {
+		t.Fatalf("expected 1 missing item enqueued, got %d", rcResp.Enqueued)
+	}
+
+	processed := drainMediaSegmentBackfillBatch(context.Background(), 5)
+	if processed != 1 {
+		t.Fatalf("expected 1 job processed, got %d", processed)
+	}
+	if seenIntroDBIMDB != "tt0903747" {
+		t.Fatalf("expected manual_recheck to refresh Series IMDb tt0903747, got %q", seenIntroDBIMDB)
+	}
+	rows, _ := store.MediaSegments.ListByItemID(store.DB, "ep-missing")
+	if len(rows) != 1 || rows[0].Status != "ok" || rows[0].EndMs != 88000 {
+		t.Fatalf("expected ep-missing upgraded to ok 5000..88000, got %+v", rows)
 	}
 }

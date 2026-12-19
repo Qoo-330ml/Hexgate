@@ -127,6 +127,7 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	admin.DELETE("/emby/invites/:code", deleteEmbyInviteHandler)
 
 	admin.GET("/emby/segments/status", getEmbySegmentsStatusHandler)
+	admin.PUT("/emby/segments/config", updateEmbySegmentsConfigHandler)
 	admin.GET("/emby/segments/items", listEmbySegmentsHandler)
 	admin.POST("/emby/segments/recheck", recheckEmbySegmentsHandler)
 	admin.POST("/emby/segments/circuit/:source/reset", resetEmbySegmentCircuitHandler)

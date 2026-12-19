@@ -70,6 +70,9 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 		return true, err
 	}
 	if resp.StatusCode == http.StatusOK && strings.Contains(resp.Header.Get("Content-Type"), "json") {
+		if r.getMediaSegmentsEnabled() {
+			r.enqueuePlaybackSegmentBackfill(itemID)
+		}
 		if token := embyTokenFromRequest(req); token != "" && embyURL != "" {
 			if ok, verifiedUID := r.verifyEmbyRequestAuthWithHint(req.Context(), req, userID); ok && verifiedUID != "" {
 				userID = verifiedUID

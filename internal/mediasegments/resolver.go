@@ -153,7 +153,7 @@ func ResolveForItem(store *database.Store, meta ItemMeta, upstream []EmbySegment
 	}
 }
 
-// MergeChaptersJSON 为不原生支持 /MediaSegments 的兼容客户端，按需在 Emby 条目 JSON 的 Chapters 数组中注入跳过标记。
+// MergeChaptersJSON 在 Emby 单条目 JSON 的 Chapters 数组中注入 IntroStart / IntroEnd / CreditsStart 跳过标记。
 func MergeChaptersJSON(body []byte, segments []ResolvedSegment) ([]byte, bool) {
 	if len(body) == 0 || len(segments) == 0 {
 		return body, false
@@ -162,7 +162,59 @@ func MergeChaptersJSON(body []byte, segments []ResolvedSegment) ([]byte, bool) {
 	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
 		return body, false
 	}
+	if !MergeChaptersIntoMap(payload, segments) {
+		return body, false
+	}
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return body, false
+	}
+	return out, true
+}
 
+// MergeChaptersIntoItemsListJSON 为 Emby 剧集列表 / NextUp / Resume 等 {"Items": [...]} 响应批量注入 Chapters 标记。
+func MergeChaptersIntoItemsListJSON(body []byte, resolveFn func(item map[string]any) []ResolvedSegment) ([]byte, bool) {
+	if len(body) == 0 || resolveFn == nil {
+		return body, false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
+		return body, false
+	}
+	items, ok := payload["Items"].([]any)
+	if !ok || len(items) == 0 {
+		return body, false
+	}
+	anyChanged := false
+	for _, elem := range items {
+		itemMap, ok := elem.(map[string]any)
+		if !ok || itemMap == nil {
+			continue
+		}
+		segs := resolveFn(itemMap)
+		if len(segs) == 0 {
+			continue
+		}
+		if MergeChaptersIntoMap(itemMap, segs) {
+			anyChanged = true
+		}
+	}
+	if !anyChanged {
+		return body, false
+	}
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return body, false
+	}
+	return out, true
+}
+
+// MergeChaptersIntoMap 原地将片头片尾分段合并入单条 Emby BaseItemDto 的 Chapters 字段。
+// 手工季标（source=manual）会覆盖已有的 IntroStart/IntroEnd；自动源仅在缺少对应 MarkerType 时补齐。
+func MergeChaptersIntoMap(payload map[string]any, segments []ResolvedSegment) bool {
+	if payload == nil || len(segments) == 0 {
+		return false
+	}
 	var chapters []map[string]any
 	if existing, ok := payload["Chapters"].([]any); ok {
 		for _, elem := range existing {
@@ -180,14 +232,32 @@ func MergeChaptersJSON(body []byte, segments []ResolvedSegment) ([]byte, bool) {
 		}
 		return false
 	}
+	removeMarker := func(markerType string) bool {
+		filtered := chapters[:0]
+		removed := false
+		for _, ch := range chapters {
+			if mt, _ := ch["MarkerType"].(string); strings.EqualFold(mt, markerType) {
+				removed = true
+				continue
+			}
+			filtered = append(filtered, ch)
+		}
+		chapters = filtered
+		return removed
+	}
 
 	changed := false
 	for _, seg := range segments {
 		if seg.Status != StatusOK || seg.EndMs <= seg.StartMs {
 			continue
 		}
+		isManual := seg.Source == SourceManual
 		switch seg.SegmentType {
 		case TypeIntro:
+			if isManual {
+				removeMarker("IntroStart")
+				removeMarker("IntroEnd")
+			}
 			if !hasMarker("IntroStart") {
 				chapters = append(chapters, map[string]any{
 					"StartPositionTicks": seg.StartMs * TicksPerMillisecond,
@@ -205,6 +275,9 @@ func MergeChaptersJSON(body []byte, segments []ResolvedSegment) ([]byte, bool) {
 				changed = true
 			}
 		case TypeCredits:
+			if isManual {
+				removeMarker("CreditsStart")
+			}
 			if !hasMarker("CreditsStart") {
 				chapters = append(chapters, map[string]any{
 					"StartPositionTicks": seg.StartMs * TicksPerMillisecond,
@@ -216,7 +289,7 @@ func MergeChaptersJSON(body []byte, segments []ResolvedSegment) ([]byte, bool) {
 		}
 	}
 	if !changed {
-		return body, false
+		return false
 	}
 
 	sort.SliceStable(chapters, func(i, j int) bool {
@@ -224,10 +297,9 @@ func MergeChaptersJSON(body []byte, segments []ResolvedSegment) ([]byte, bool) {
 		tj, _ := numberField(chapters[j], "StartPositionTicks")
 		return ti < tj
 	})
-	payload["Chapters"] = chapters
-	out, err := json.Marshal(payload)
-	if err != nil {
-		return body, false
+	for i := range chapters {
+		chapters[i]["ChapterIndex"] = i
 	}
-	return out, true
+	payload["Chapters"] = chapters
+	return true
 }

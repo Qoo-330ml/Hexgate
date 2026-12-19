@@ -188,3 +188,116 @@ func TestResolvePrecedenceAndChapterMerge(t *testing.T) {
 		t.Fatalf("expected 4 chapters (1 original + IntroStart + IntroEnd + CreditsStart), got %d", len(decoded.Chapters))
 	}
 }
+
+func TestFetcherSkipsIntroDBWithoutIMDBAndUsesTODBV4NullableBounds(t *testing.T) {
+	st := newTestStore(t)
+	var introCalls atomic.Int32
+	introSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		introCalls.Add(1)
+		http.Error(w, `{"error":"Invalid query params."}`, http.StatusBadRequest)
+	}))
+	defer introSrv.Close()
+
+	var gotPath, gotTVDB, gotSeason, gotEpisode string
+	todbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotTVDB = r.URL.Query().Get("tvdbId")
+		gotSeason = r.URL.Query().Get("season")
+		gotEpisode = r.URL.Query().Get("episode")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"intro":[{"start_ms":null,"end_ms":85000,"confidence":0.9}],"outro":[{"start_ms":2400000,"end_ms":null,"confidence":0.85}]}`))
+	}))
+	defer todbSrv.Close()
+
+	enabled := true
+	cfg := gcfg.EmbyMediaSegmentsConfig{
+		Enabled:        &enabled,
+		IntroDBEnabled: &enabled,
+		IntroDBBaseURL: introSrv.URL,
+		TODBEnabled:    true,
+		TODBBaseURL:    todbSrv.URL,
+	}
+
+	fetcher := NewFetcher(cfg, st, todbSrv.Client())
+	res := fetcher.FetchEpisodeSegments(context.Background(), ItemMeta{
+		ItemID:        "ep-v4",
+		TMDBID:        1396,
+		TVDBID:        81189,
+		RunTimeMs:     2580000,
+		SeasonNumber:  1,
+		EpisodeNumber: 2,
+	})
+	if res.TransientError != nil {
+		t.Fatalf("unexpected error: %v", res.TransientError)
+	}
+	if introCalls.Load() != 0 {
+		t.Fatalf("expected introdb to be skipped when imdb_id is empty, got %d calls", introCalls.Load())
+	}
+	if gotPath != "/v4/media" || gotTVDB != "81189" || gotSeason != "1" || gotEpisode != "2" {
+		t.Fatalf("unexpected TODB v4 request: path=%q tvdbId=%q season=%q episode=%q", gotPath, gotTVDB, gotSeason, gotEpisode)
+	}
+	if len(res.Segments) != 2 {
+		t.Fatalf("expected 2 segments from TODB v4, got %+v", res.Segments)
+	}
+	if res.Segments[0].SegmentType != TypeIntro || res.Segments[0].StartMs != 0 || res.Segments[0].EndMs != 85000 {
+		t.Fatalf("expected nullable start_ms=null normalized to 0..85000, got %+v", res.Segments[0])
+	}
+	if res.Segments[1].SegmentType != TypeCredits || res.Segments[1].StartMs != 2400000 || res.Segments[1].EndMs != 2580000 {
+		t.Fatalf("expected nullable end_ms=null normalized to runtime 2580000, got %+v", res.Segments[1])
+	}
+}
+
+func TestManualMarkOverwritesExistingIntroChaptersAndItemsListMerge(t *testing.T) {
+	rawItem := []byte(`{"Id":"ep-10","Chapters":[{"StartPositionTicks":50000000,"MarkerType":"IntroStart","Name":"Old Intro"},{"StartPositionTicks":600000000,"MarkerType":"IntroEnd","Name":"Old Intro End"},{"StartPositionTicks":1200000000,"MarkerType":"Chapter","Name":"Act 2"}]}`)
+	merged, changed := MergeChaptersJSON(rawItem, []ResolvedSegment{
+		{SegmentType: TypeIntro, StartMs: 10000, EndMs: 95000, Source: SourceManual, Status: StatusOK},
+		{SegmentType: TypeCredits, StartMs: 2500000, EndMs: 2600000, Source: SourceIntroDB, Status: StatusOK},
+	})
+	if !changed {
+		t.Fatalf("expected manual mark to overwrite existing intro markers")
+	}
+	var decoded struct {
+		Chapters []map[string]any `json:"Chapters"`
+	}
+	if err := json.Unmarshal(merged, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(decoded.Chapters) != 4 {
+		t.Fatalf("expected 4 chapters (Act 2 + replaced IntroStart/IntroEnd + CreditsStart), got %d: %+v", len(decoded.Chapters), decoded.Chapters)
+	}
+	var introStartTicks int64
+	for i, ch := range decoded.Chapters {
+		if int(ch["ChapterIndex"].(float64)) != i {
+			t.Fatalf("expected sequential ChapterIndex %d, got %v", i, ch["ChapterIndex"])
+		}
+		if ch["MarkerType"] == "IntroStart" {
+			introStartTicks = int64(ch["StartPositionTicks"].(float64))
+		}
+	}
+	if introStartTicks != 10000*TicksPerMillisecond {
+		t.Fatalf("expected overwritten IntroStart ticks %d, got %d", 10000*TicksPerMillisecond, introStartTicks)
+	}
+
+	rawList := []byte(`{"Items":[{"Id":"ep-1","Type":"Episode","Chapters":[]},{"Id":"mv-1","Type":"Movie","Chapters":[]}]}`)
+	mergedList, listChanged := MergeChaptersIntoItemsListJSON(rawList, func(item map[string]any) []ResolvedSegment {
+		if item["Id"] == "ep-1" {
+			return []ResolvedSegment{{SegmentType: TypeIntro, StartMs: 5000, EndMs: 90000, Source: SourceIntroDB, Status: StatusOK}}
+		}
+		return nil
+	})
+	if !listChanged {
+		t.Fatalf("expected items list merge to mark changed")
+	}
+	var listDecoded struct {
+		Items []struct {
+			ID       string           `json:"Id"`
+			Chapters []map[string]any `json:"Chapters"`
+		} `json:"Items"`
+	}
+	if err := json.Unmarshal(mergedList, &listDecoded); err != nil {
+		t.Fatalf("unmarshal list: %v", err)
+	}
+	if len(listDecoded.Items) != 2 || len(listDecoded.Items[0].Chapters) != 2 || len(listDecoded.Items[1].Chapters) != 0 {
+		t.Fatalf("unexpected merged list chapters: %+v", listDecoded.Items)
+	}
+}

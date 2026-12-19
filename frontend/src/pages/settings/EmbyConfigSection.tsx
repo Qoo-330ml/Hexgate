@@ -214,6 +214,77 @@ export function EmbyConfigSection({
             )}
           </div>
 
+          <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/75 bg-secondary/30">
+            <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+              <div>
+                <div className="text-[13.5px] font-medium text-foreground">片头片尾跳过</div>
+                <div className="text-xs text-muted-foreground">通过 302 网关按需拉取片头片尾并透明注入 Emby，无需安装 Emby 插件</div>
+              </div>
+              <Switch
+                checked={config.emby.media_segments.enabled}
+                onCheckedChange={v => updateConfig(["emby", "media_segments", "enabled"], v)}
+              />
+            </label>
+            {config.emby.media_segments.enabled && (
+              <>
+                <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+                  <div>
+                    <div className="text-[13px] font-medium text-foreground">Chapters 章节标记注入（Emby 客户端必需）</div>
+                    <div className="text-xs text-muted-foreground">将 IntroStart / IntroEnd / CreditsStart 注入剧集详情与列表响应，Emby 官方端 / Infuse / VidHub 等依赖此项</div>
+                  </div>
+                  <Switch
+                    checked={config.emby.media_segments.merge_chapters}
+                    onCheckedChange={v => updateConfig(["emby", "media_segments", "merge_chapters"], v)}
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+                  <div>
+                    <div className="text-[13px] font-medium text-foreground">IntroDB 主源</div>
+                    <div className="text-xs text-muted-foreground">免费公共源（api.introdb.app），使用剧集 IMDb ID 查询</div>
+                  </div>
+                  <Switch
+                    checked={config.emby.media_segments.introdb_enabled}
+                    onCheckedChange={v => updateConfig(["emby", "media_segments", "introdb_enabled"], v)}
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+                  <div>
+                    <div className="text-[13px] font-medium text-foreground">TheIntroDB v4 辅源</div>
+                    <div className="text-xs text-muted-foreground">支持 TVDB / TMDB / IMDb 查询，可在 IntroDB 未命中或剧集缺少 IMDb ID 时补全</div>
+                  </div>
+                  <Switch
+                    checked={config.emby.media_segments.todb_enabled}
+                    onCheckedChange={v => updateConfig(["emby", "media_segments", "todb_enabled"], v)}
+                  />
+                </label>
+                {config.emby.media_segments.todb_enabled && (
+                  <div className="grid grid-cols-1 gap-3 px-4 py-3 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <Label htmlFor="todb_base_url" className="text-xs text-muted-foreground">TheIntroDB 地址</Label>
+                      <Input
+                        id="todb_base_url"
+                        className="h-8 text-xs font-mono"
+                        value={config.emby.media_segments.todb_base_url}
+                        onChange={e => updateConfig(["emby", "media_segments", "todb_base_url"], e.target.value)}
+                        placeholder="https://api.theintrodb.org"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="todb_api_key" className="text-xs text-muted-foreground">TheIntroDB API Key（可选）</Label>
+                      <Input
+                        id="todb_api_key"
+                        className="h-8 text-xs font-mono"
+                        value={config.emby.media_segments.todb_api_key}
+                        onChange={e => updateConfig(["emby", "media_segments", "todb_api_key"], e.target.value)}
+                        placeholder="留空走公共接口"
+                      />
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
           <AdvancedSection
             title="联动、Webhook 与附加 Emby"
             summary={`附加 Emby ${config.emby.additional_servers?.length ?? 0} 个 · 删除同步${config.emby.delete_sync_enabled ? "已开" : "关闭"}`}

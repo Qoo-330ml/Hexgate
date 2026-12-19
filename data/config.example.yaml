@@ -81,6 +81,15 @@ emby:
     - "library.new"
     - "library.deleted"
     - "library.scan"
+  # 片头片尾跳过：网关透明注入 Emby Chapters（IntroStart/IntroEnd/CreditsStart）与 /MediaSegments
+  media_segments:
+    enabled: true
+    merge_chapters: true
+    introdb_enabled: true
+    introdb_base_url: "https://api.introdb.app"
+    todb_enabled: false
+    todb_base_url: "https://api.theintrodb.org"
+    todb_api_key: ""
 
 emby_monitor:
   # 监控 Emby 正在播放的会话，检测同账号多 IP/网段并发并禁用对应用户
