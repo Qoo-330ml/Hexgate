@@ -11,24 +11,67 @@ import (
 // flexInt decodes JSON integers, floats, numeric strings, empty strings, or null.
 type flexInt int
 
+func unquoteSimpleJSONString(trimmed []byte) (string, bool) {
+	if len(trimmed) < 2 || trimmed[0] != '"' || trimmed[len(trimmed)-1] != '"' {
+		return "", false
+	}
+	inner := trimmed[1 : len(trimmed)-1]
+	if bytes.IndexByte(inner, '\\') >= 0 {
+		return "", false
+	}
+	return string(inner), true
+}
+
+func parseASCIIInt64(b []byte) (int64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if b[0] == '-' {
+		neg = true
+		i = 1
+		if len(b) == 1 {
+			return 0, false
+		}
+	}
+	var n uint64
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		if n > (1<<63-1)/10 {
+			return 0, false
+		}
+		n = n*10 + uint64(c-'0')
+	}
+	if neg {
+		if n > 1<<63 {
+			return 0, false
+		}
+		return -int64(n), true
+	}
+	if n > 1<<63-1 {
+		return 0, false
+	}
+	return int64(n), true
+}
+
 func (f *flexInt) UnmarshalJSON(data []byte) error {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		*f = 0
 		return nil
 	}
-	var n int
-	if err := json.Unmarshal(trimmed, &n); err == nil {
-		*f = flexInt(n)
-		return nil
-	}
-	var fl float64
-	if err := json.Unmarshal(trimmed, &fl); err == nil {
-		*f = flexInt(int(fl))
-		return nil
-	}
-	var s string
-	if err := json.Unmarshal(trimmed, &s); err == nil {
+	if trimmed[0] == '"' {
+		s, ok := unquoteSimpleJSONString(trimmed)
+		if !ok {
+			if err := json.Unmarshal(trimmed, &s); err != nil {
+				*f = 0
+				return nil
+			}
+		}
 		s = strings.TrimSpace(s)
 		if s == "" {
 			*f = 0
@@ -45,6 +88,14 @@ func (f *flexInt) UnmarshalJSON(data []byte) error {
 		*f = 0
 		return nil
 	}
+	if iv, ok := parseASCIIInt64(trimmed); ok {
+		*f = flexInt(iv)
+		return nil
+	}
+	if fv, err := strconv.ParseFloat(string(trimmed), 64); err == nil {
+		*f = flexInt(int(fv))
+		return nil
+	}
 	*f = 0
 	return nil
 }
@@ -58,18 +109,14 @@ func (f *flexInt64) UnmarshalJSON(data []byte) error {
 		*f = 0
 		return nil
 	}
-	var n int64
-	if err := json.Unmarshal(trimmed, &n); err == nil {
-		*f = flexInt64(n)
-		return nil
-	}
-	var fl float64
-	if err := json.Unmarshal(trimmed, &fl); err == nil {
-		*f = flexInt64(int64(fl))
-		return nil
-	}
-	var s string
-	if err := json.Unmarshal(trimmed, &s); err == nil {
+	if trimmed[0] == '"' {
+		s, ok := unquoteSimpleJSONString(trimmed)
+		if !ok {
+			if err := json.Unmarshal(trimmed, &s); err != nil {
+				*f = 0
+				return nil
+			}
+		}
 		s = strings.TrimSpace(s)
 		if s == "" {
 			*f = 0
@@ -86,6 +133,14 @@ func (f *flexInt64) UnmarshalJSON(data []byte) error {
 		*f = 0
 		return nil
 	}
+	if iv, ok := parseASCIIInt64(trimmed); ok {
+		*f = flexInt64(iv)
+		return nil
+	}
+	if fv, err := strconv.ParseFloat(string(trimmed), 64); err == nil {
+		*f = flexInt64(int64(fv))
+		return nil
+	}
 	*f = 0
 	return nil
 }
@@ -99,24 +154,32 @@ func (f *flexBool) UnmarshalJSON(data []byte) error {
 		*f = false
 		return nil
 	}
-	var b bool
-	if err := json.Unmarshal(trimmed, &b); err == nil {
-		*f = flexBool(b)
+	switch {
+	case bytes.Equal(trimmed, []byte("true")), bytes.Equal(trimmed, []byte("1")):
+		*f = true
+		return nil
+	case bytes.Equal(trimmed, []byte("false")), bytes.Equal(trimmed, []byte("0")):
+		*f = false
 		return nil
 	}
-	var n int
-	if err := json.Unmarshal(trimmed, &n); err == nil {
-		*f = flexBool(n != 0)
-		return nil
-	}
-	var s string
-	if err := json.Unmarshal(trimmed, &s); err == nil {
+	if trimmed[0] == '"' {
+		s, ok := unquoteSimpleJSONString(trimmed)
+		if !ok {
+			if err := json.Unmarshal(trimmed, &s); err != nil {
+				*f = false
+				return nil
+			}
+		}
 		switch strings.ToLower(strings.TrimSpace(s)) {
 		case "1", "true", "yes", "on":
 			*f = true
 		default:
 			*f = false
 		}
+		return nil
+	}
+	if iv, ok := parseASCIIInt64(trimmed); ok {
+		*f = flexBool(iv != 0)
 		return nil
 	}
 	*f = false
@@ -132,23 +195,30 @@ func (f *flexString) UnmarshalJSON(data []byte) error {
 		*f = ""
 		return nil
 	}
-	var s string
-	if err := json.Unmarshal(trimmed, &s); err == nil {
-		*f = flexString(s)
-		return nil
-	}
-	var n json.Number
-	if err := json.Unmarshal(trimmed, &n); err == nil {
-		*f = flexString(n.String())
-		return nil
-	}
-	var b bool
-	if err := json.Unmarshal(trimmed, &b); err == nil {
-		if b {
-			*f = "true"
-		} else {
-			*f = ""
+	if trimmed[0] == '"' {
+		if s, ok := unquoteSimpleJSONString(trimmed); ok {
+			*f = flexString(s)
+			return nil
 		}
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			*f = flexString(s)
+			return nil
+		}
+		*f = ""
+		return nil
+	}
+	if bytes.Equal(trimmed, []byte("true")) {
+		*f = "true"
+		return nil
+	}
+	if bytes.Equal(trimmed, []byte("false")) {
+		*f = ""
+		return nil
+	}
+	c := trimmed[0]
+	if (c >= '0' && c <= '9') || c == '-' {
+		*f = flexString(trimmed)
 		return nil
 	}
 	*f = ""
@@ -164,51 +234,70 @@ func (f *flexIntSlice) UnmarshalJSON(data []byte) error {
 		*f = nil
 		return nil
 	}
-	var arr []flexInt
-	if err := json.Unmarshal(trimmed, &arr); err == nil {
-		out := make([]int, 0, len(arr))
-		for _, v := range arr {
-			out = append(out, int(v))
+	if trimmed[0] == '[' {
+		var direct []int
+		if err := json.Unmarshal(trimmed, &direct); err == nil {
+			*f = direct
+			return nil
 		}
-		*f = out
+		var arr []flexInt
+		if err := json.Unmarshal(trimmed, &arr); err == nil {
+			out := make([]int, len(arr))
+			for idx, v := range arr {
+				out[idx] = int(v)
+			}
+			*f = out
+			return nil
+		}
+		*f = nil
 		return nil
 	}
-	var single int
-	if err := json.Unmarshal(trimmed, &single); err == nil {
-		*f = []int{single}
+	if trimmed[0] != '"' {
+		if iv, ok := parseASCIIInt64(trimmed); ok {
+			*f = []int{int(iv)}
+			return nil
+		}
+		*f = nil
 		return nil
 	}
-	var s string
-	if err := json.Unmarshal(trimmed, &s); err == nil {
-		s = strings.TrimSpace(s)
-		if s == "" {
+	s, ok := unquoteSimpleJSONString(trimmed)
+	if !ok {
+		if err := json.Unmarshal(trimmed, &s); err != nil {
 			*f = nil
 			return nil
 		}
-		if strings.HasPrefix(s, "[") {
-			var nested []flexInt
-			if err := json.Unmarshal([]byte(s), &nested); err == nil {
-				out := make([]int, 0, len(nested))
-				for _, v := range nested {
-					out = append(out, int(v))
-				}
-				*f = out
-				return nil
-			}
-		}
-		parts := strings.FieldsFunc(s, func(r rune) bool {
-			return r == ',' || r == ';' || r == ' ' || r == '/'
-		})
-		out := make([]int, 0, len(parts))
-		for _, p := range parts {
-			if iv, err := strconv.Atoi(strings.TrimSpace(p)); err == nil {
-				out = append(out, iv)
-			}
-		}
-		*f = out
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		*f = nil
 		return nil
 	}
-	*f = nil
+	if strings.HasPrefix(s, "[") {
+		var direct []int
+		if err := json.Unmarshal([]byte(s), &direct); err == nil {
+			*f = direct
+			return nil
+		}
+		var nested []flexInt
+		if err := json.Unmarshal([]byte(s), &nested); err == nil {
+			out := make([]int, len(nested))
+			for idx, v := range nested {
+				out[idx] = int(v)
+			}
+			*f = out
+			return nil
+		}
+	}
+	parts := strings.FieldsFunc(s, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '/'
+	})
+	out := make([]int, 0, len(parts))
+	for _, p := range parts {
+		if iv, err := strconv.Atoi(strings.TrimSpace(p)); err == nil {
+			out = append(out, iv)
+		}
+	}
+	*f = out
 	return nil
 }
 
@@ -223,6 +312,17 @@ func (f *flexFileList) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	if trimmed[0] == '[' {
+		var direct []string
+		if err := json.Unmarshal(trimmed, &direct); err == nil {
+			out := direct[:0]
+			for _, s := range direct {
+				if s = strings.TrimSpace(s); s != "" {
+					out = append(out, s)
+				}
+			}
+			*f = out
+			return nil
+		}
 		var rawItems []json.RawMessage
 		if err := json.Unmarshal(trimmed, &rawItems); err != nil {
 			*f = nil
@@ -234,8 +334,13 @@ func (f *flexFileList) UnmarshalJSON(data []byte) error {
 			if len(e) == 0 || bytes.Equal(e, []byte("null")) {
 				continue
 			}
-			var s string
-			if err := json.Unmarshal(e, &s); err == nil {
+			if e[0] == '"' {
+				s, ok := unquoteSimpleJSONString(e)
+				if !ok {
+					if err := json.Unmarshal(e, &s); err != nil {
+						continue
+					}
+				}
 				if s = strings.TrimSpace(s); s != "" {
 					out = append(out, s)
 				}
@@ -272,8 +377,9 @@ func (f *flexFileList) UnmarshalJSON(data []byte) error {
 				return nil
 			}
 		}
-		var out []string
-		for _, line := range strings.Split(s, "\n") {
+		lines := strings.Split(s, "\n")
+		out := make([]string, 0, len(lines))
+		for _, line := range lines {
 			if line = strings.TrimSpace(line); line != "" {
 				out = append(out, line)
 			}

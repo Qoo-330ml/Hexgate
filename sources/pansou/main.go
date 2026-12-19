@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
@@ -76,6 +78,10 @@ func (p *PanSouPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceCo
 		timeout = time.Duration(rawTimeout) * time.Second
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 32
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.ForceAttemptHTTP2 = true
 	if cfg.InsecureTLS {
 		if tr.TLSClientConfig == nil {
 			tr.TLSClientConfig = &tls.Config{}
@@ -116,6 +122,7 @@ type panSouInstance struct {
 	cloudTypes   []string
 	feedKeywords []string
 	client       *http.Client
+	preferGET    atomic.Bool
 }
 
 func (i *panSouInstance) Close() error {
@@ -193,16 +200,58 @@ func (i *panSouInstance) FetchFeed(ctx context.Context, req vfsplugin.SourceFeed
 	if perKw < 10 {
 		perKw = 10
 	}
-	seen := make(map[string]struct{})
+
+	type kwResult struct {
+		items []vfsplugin.SourceItem
+		err   error
+	}
+	results := make([]kwResult, len(keywords))
+	if len(keywords) == 1 {
+		res, err := i.SearchSources(ctx, vfsplugin.SourceSearchRequest{Query: keywords[0], Limit: perKw})
+		if err != nil {
+			results[0].err = err
+		} else if res != nil {
+			results[0].items = res.Items
+		}
+	} else {
+		workers := len(keywords)
+		if workers > 4 {
+			workers = 4
+		}
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for idx, kw := range keywords {
+			wg.Add(1)
+			go func(pos int, keyword string) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					results[pos].err = ctx.Err()
+					return
+				}
+				res, err := i.SearchSources(ctx, vfsplugin.SourceSearchRequest{Query: keyword, Limit: perKw})
+				if err != nil {
+					results[pos].err = err
+				} else if res != nil {
+					results[pos].items = res.Items
+				}
+			}(idx, kw)
+		}
+		wg.Wait()
+	}
+
+	seen := make(map[string]struct{}, limit)
 	out := make([]vfsplugin.SourceItem, 0, limit)
 	var warnings []string
-	for _, kw := range keywords {
-		res, err := i.SearchSources(ctx, vfsplugin.SourceSearchRequest{Query: kw, Limit: perKw})
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("关键词 %q 拉取失败: %v", kw, err))
+	for idx, kw := range keywords {
+		r := results[idx]
+		if r.err != nil {
+			warnings = append(warnings, fmt.Sprintf("关键词 %q 拉取失败: %v", kw, r.err))
 			continue
 		}
-		for _, item := range res.Items {
+		for _, item := range r.items {
 			if req.SinceUnix > 0 && item.PublishedAt > 0 && item.PublishedAt < req.SinceUnix {
 				continue
 			}
@@ -212,9 +261,6 @@ func (i *panSouInstance) FetchFeed(ctx context.Context, req vfsplugin.SourceFeed
 			seen[item.ExternalID] = struct{}{}
 			out = append(out, item)
 			if len(out) >= limit {
-				if len(out) == 0 && len(warnings) == len(keywords) {
-					return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "PanSou 所有 Feed 关键词拉取均失败: %s", strings.Join(warnings, "; "))
-				}
 				return &vfsplugin.SourceItemsResponse{Items: out, Warnings: warnings}, nil
 			}
 		}
@@ -267,18 +313,50 @@ func (i *panSouInstance) SearchSources(ctx context.Context, req vfsplugin.Source
 	return &vfsplugin.SourceItemsResponse{Items: items}, nil
 }
 
-func (i *panSouInstance) queryPanSou(ctx context.Context, kw string, providers []string) ([]byte, error) {
-	payload := map[string]any{
-		"kw":  kw,
-		"res": "merge",
-		"src": "all",
-	}
-	if len(providers) > 0 {
-		payload["cloud_types"] = providers
-	}
-	rawBody, _ := json.Marshal(payload)
+type panSouSearchReqBody struct {
+	KW         string   `json:"kw"`
+	Res        string   `json:"res"`
+	Src        string   `json:"src"`
+	CloudTypes []string `json:"cloud_types,omitempty"`
+}
 
+func (i *panSouInstance) queryPanSouGET(ctx context.Context, endpoint, kw string, providers []string) ([]byte, error) {
+	q := neturl.Values{}
+	q.Set("kw", kw)
+	q.Set("res", "merge")
+	if len(providers) > 0 {
+		q.Set("cloud_types", strings.Join(providers, ","))
+	}
+	getReq, gErr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+q.Encode(), nil)
+	if gErr != nil {
+		return nil, gErr
+	}
+	i.applyAuthHeaders(getReq)
+	getResp, gErr := i.client.Do(getReq)
+	if gErr != nil {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "请求 PanSou 失败: %v", gErr)
+	}
+	defer getResp.Body.Close()
+	if getResp.StatusCode >= 400 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(getResp.Body, 8<<10))
+		return nil, mapHTTPStatusError(getResp.StatusCode, "PanSou 搜索返回错误")
+	}
+	return io.ReadAll(io.LimitReader(getResp.Body, 8<<20))
+}
+
+func (i *panSouInstance) queryPanSou(ctx context.Context, kw string, providers []string) ([]byte, error) {
 	endpoint := i.baseURL + "/api/search"
+	if i.preferGET.Load() {
+		return i.queryPanSouGET(ctx, endpoint, kw, providers)
+	}
+
+	rawBody, _ := json.Marshal(panSouSearchReqBody{
+		KW:         kw,
+		Res:        "merge",
+		Src:        "all",
+		CloudTypes: providers,
+	})
+
 	postReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
 	if err != nil {
 		return nil, err
@@ -302,28 +380,14 @@ func (i *panSouInstance) queryPanSou(ctx context.Context, kw string, providers [
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "请求 PanSou 失败: %v", err)
 	}
 
-	// Fallback to GET /api/search?kw=... only when endpoint rejects POST with 405/404.
+	// Fallback to GET /api/search?kw=... only when endpoint rejects POST with 405/404,
+	// and remember GET preference to avoid a wasted POST round-trip on subsequent queries.
 	if postStatus == http.StatusMethodNotAllowed || postStatus == http.StatusNotFound {
-		q := neturl.Values{}
-		q.Set("kw", kw)
-		q.Set("res", "merge")
-		if len(providers) > 0 {
-			q.Set("cloud_types", strings.Join(providers, ","))
+		body, gErr := i.queryPanSouGET(ctx, endpoint, kw, providers)
+		if gErr == nil {
+			i.preferGET.Store(true)
 		}
-		getReq, gErr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+q.Encode(), nil)
-		if gErr != nil {
-			return nil, gErr
-		}
-		i.applyAuthHeaders(getReq)
-		getResp, gErr := i.client.Do(getReq)
-		if gErr != nil {
-			return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "请求 PanSou 失败: %v", gErr)
-		}
-		defer getResp.Body.Close()
-		if getResp.StatusCode >= 400 {
-			return nil, mapHTTPStatusError(getResp.StatusCode, "PanSou 搜索返回错误")
-		}
-		return io.ReadAll(io.LimitReader(getResp.Body, 8<<20))
+		return body, gErr
 	}
 	return nil, mapHTTPStatusError(postStatus, "PanSou 搜索返回错误")
 }
@@ -363,32 +427,160 @@ type panSouRecord struct {
 	SizeBytes int64
 }
 
+type panSouFlexInt64 int64
+
+func (f *panSouFlexInt64) UnmarshalJSON(data []byte) error {
+	b := bytes.TrimSpace(data)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		*f = 0
+		return nil
+	}
+	if b[0] == '"' && len(b) >= 2 && b[len(b)-1] == '"' {
+		b = bytes.TrimSpace(b[1 : len(b)-1])
+	}
+	if n, err := strconv.ParseInt(string(b), 10, 64); err == nil && n > 0 {
+		*f = panSouFlexInt64(n)
+		return nil
+	}
+	if fl, err := strconv.ParseFloat(string(b), 64); err == nil && fl > 0 {
+		*f = panSouFlexInt64(int64(fl))
+		return nil
+	}
+	*f = 0
+	return nil
+}
+
+type panSouRawItem struct {
+	URL         string          `json:"url"`
+	Link        string          `json:"link"`
+	DownloadURL string          `json:"download_url"`
+	Password    string          `json:"password"`
+	Pwd         string          `json:"pwd"`
+	Code        string          `json:"code"`
+	ReceiveCode string          `json:"receive_code"`
+	Note        string          `json:"note"`
+	Title       string          `json:"title"`
+	Name        string          `json:"name"`
+	Source      string          `json:"source"`
+	Channel     string          `json:"channel"`
+	Site        string          `json:"site"`
+	Datetime    string          `json:"datetime"`
+	Time        string          `json:"time"`
+	CreatedAt   string          `json:"created_at"`
+	PublishedAt string          `json:"published_at"`
+	Type        string          `json:"type"`
+	CloudType   string          `json:"cloud_type"`
+	Provider    string          `json:"provider"`
+	Size        panSouFlexInt64 `json:"size"`
+	SizeBytes   panSouFlexInt64 `json:"size_bytes"`
+	Links       []panSouRawItem `json:"links"`
+}
+
+type panSouData struct {
+	MergedByType map[string][]panSouRawItem `json:"merged_by_type"`
+	Results      []panSouRawItem            `json:"results"`
+}
+
+type panSouEnvelope struct {
+	Data         *panSouData                `json:"data"`
+	MergedByType map[string][]panSouRawItem `json:"merged_by_type"`
+	Results      []panSouRawItem            `json:"results"`
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func (r *panSouRawItem) toRecord(fallbackProvider string) panSouRecord {
+	prov := firstNonEmptyStr(r.Type, r.CloudType, r.Provider, fallbackProvider)
+	size := int64(r.Size)
+	if size <= 0 {
+		size = int64(r.SizeBytes)
+	}
+	return panSouRecord{
+		URL:       firstNonEmptyStr(r.URL, r.Link, r.DownloadURL),
+		Password:  firstNonEmptyStr(r.Password, r.Pwd, r.Code, r.ReceiveCode),
+		Note:      firstNonEmptyStr(r.Note, r.Title, r.Name),
+		Title:     firstNonEmptyStr(r.Title, r.Name, r.Note),
+		Source:    firstNonEmptyStr(r.Source, r.Channel, r.Site),
+		Datetime:  firstNonEmptyStr(r.Datetime, r.Time, r.CreatedAt, r.PublishedAt),
+		Provider:  prov,
+		SizeBytes: size,
+	}
+}
+
+func appendTypedResults(dst []panSouRecord, arr []panSouRawItem) []panSouRecord {
+	for idx := range arr {
+		obj := &arr[idx]
+		if len(obj.Links) > 0 {
+			baseTitle := firstNonEmptyStr(obj.Title, obj.Note, obj.Name)
+			baseTime := firstNonEmptyStr(obj.Datetime, obj.Time, obj.PublishedAt)
+			baseSrc := firstNonEmptyStr(obj.Channel, obj.Source)
+			for lIdx := range obj.Links {
+				lObj := &obj.Links[lIdx]
+				rec := lObj.toRecord(firstNonEmptyStr(lObj.Type, lObj.CloudType))
+				if rec.Title == "" {
+					rec.Title = baseTitle
+				}
+				if rec.Note == "" {
+					rec.Note = baseTitle
+				}
+				if rec.Datetime == "" {
+					rec.Datetime = baseTime
+				}
+				if rec.Source == "" {
+					rec.Source = baseSrc
+				}
+				if rec.URL != "" {
+					dst = append(dst, rec)
+				}
+			}
+			continue
+		}
+		rec := obj.toRecord(firstNonEmptyStr(obj.Type, obj.CloudType, obj.Provider))
+		if rec.URL != "" {
+			dst = append(dst, rec)
+		}
+	}
+	return dst
+}
+
 func parsePanSouPayload(raw []byte, allowProviders []string) ([]vfsplugin.SourceItem, error) {
-	var root map[string]any
-	if err := json.Unmarshal(raw, &root); err != nil {
+	var env panSouEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "PanSou 返回非 JSON 响应: %v", err)
 	}
 
-	allowed := make(map[string]struct{}, len(allowProviders))
-	for _, p := range allowProviders {
-		if norm := normalizeProvider(p); norm != "" {
-			allowed[norm] = struct{}{}
+	var allowed map[string]struct{}
+	if len(allowProviders) > 0 {
+		allowed = make(map[string]struct{}, len(allowProviders))
+		for _, p := range allowProviders {
+			if norm := normalizeProvider(p); norm != "" {
+				allowed[norm] = struct{}{}
+			}
 		}
 	}
 
-	var records []panSouRecord
-	collectMerged := func(m map[string]any) {
-		for cloudKey, val := range m {
-			arr, ok := val.([]any)
-			if !ok {
-				continue
-			}
-			for _, elem := range arr {
-				obj, ok := elem.(map[string]any)
-				if !ok {
-					continue
-				}
-				rec := extractRecord(obj, cloudKey)
+	estCap := len(env.Results)
+	for _, list := range env.MergedByType {
+		estCap += len(list)
+	}
+	if env.Data != nil {
+		estCap += len(env.Data.Results)
+		for _, list := range env.Data.MergedByType {
+			estCap += len(list)
+		}
+	}
+	records := make([]panSouRecord, 0, estCap)
+	collectMerged := func(m map[string][]panSouRawItem) {
+		for cloudKey, arr := range m {
+			for idx := range arr {
+				rec := arr[idx].toRecord(cloudKey)
 				if rec.URL != "" {
 					records = append(records, rec)
 				}
@@ -396,19 +588,19 @@ func parsePanSouPayload(raw []byte, allowProviders []string) ([]vfsplugin.Source
 		}
 	}
 
-	if dataObj, ok := root["data"].(map[string]any); ok {
-		if merged, ok := dataObj["merged_by_type"].(map[string]any); ok {
-			collectMerged(merged)
+	if env.Data != nil {
+		if len(env.Data.MergedByType) > 0 {
+			collectMerged(env.Data.MergedByType)
 		}
-		if results, ok := dataObj["results"].([]any); ok {
-			records = append(records, extractResultsArray(results)...)
+		if len(env.Data.Results) > 0 {
+			records = appendTypedResults(records, env.Data.Results)
 		}
 	}
-	if merged, ok := root["merged_by_type"].(map[string]any); ok {
-		collectMerged(merged)
+	if len(env.MergedByType) > 0 {
+		collectMerged(env.MergedByType)
 	}
-	if results, ok := root["results"].([]any); ok {
-		records = append(records, extractResultsArray(results)...)
+	if len(env.Results) > 0 {
+		records = appendTypedResults(records, env.Results)
 	}
 
 	seen := make(map[string]struct{}, len(records))
@@ -425,7 +617,7 @@ func parsePanSouPayload(raw []byte, allowProviders []string) ([]vfsplugin.Source
 		}
 		receiveCode := strings.TrimSpace(rec.Password)
 		if receiveCode == "" {
-			receiveCode = extractReceiveCode(rec.URL, rec.Note+" "+rec.Title)
+			receiveCode = extractReceiveCode(rec.URL, rec.Note, rec.Title)
 		}
 		title := strings.TrimSpace(rec.Note)
 		if title == "" {
@@ -459,75 +651,17 @@ func parsePanSouPayload(raw []byte, allowProviders []string) ([]vfsplugin.Source
 			SizeBytes:   rec.SizeBytes,
 			PublishedAt: parseFlexibleTime(rec.Datetime),
 		}
-		if strings.HasPrefix(strings.ToLower(rec.URL), "ed2k://") {
+		if len(rec.URL) >= 7 && strings.EqualFold(rec.URL[:7], "ed2k://") {
 			item.ED2K = rec.URL
 		}
-		if hash := vfsplugin.ExtractMagnetInfoHash(rec.URL); hash != "" {
-			item.InfoHash = hash
+		if kind == "magnet" {
+			if hash := vfsplugin.ExtractMagnetInfoHash(rec.URL); hash != "" {
+				item.InfoHash = hash
+			}
 		}
 		out = append(out, item)
 	}
 	return out, nil
-}
-
-func extractResultsArray(arr []any) []panSouRecord {
-	var out []panSouRecord
-	for _, elem := range arr {
-		obj, ok := elem.(map[string]any)
-		if !ok {
-			continue
-		}
-		baseTitle := firstStr(obj, "title", "note", "name")
-		baseTime := firstStr(obj, "datetime", "time", "published_at")
-		baseSrc := firstStr(obj, "channel", "source")
-		if links, ok := obj["links"].([]any); ok && len(links) > 0 {
-			for _, l := range links {
-				lObj, ok := l.(map[string]any)
-				if !ok {
-					continue
-				}
-				rec := extractRecord(lObj, firstStr(lObj, "type", "cloud_type"))
-				if rec.Title == "" {
-					rec.Title = baseTitle
-				}
-				if rec.Note == "" {
-					rec.Note = baseTitle
-				}
-				if rec.Datetime == "" {
-					rec.Datetime = baseTime
-				}
-				if rec.Source == "" {
-					rec.Source = baseSrc
-				}
-				if rec.URL != "" {
-					out = append(out, rec)
-				}
-			}
-			continue
-		}
-		rec := extractRecord(obj, firstStr(obj, "type", "cloud_type", "provider"))
-		if rec.URL != "" {
-			out = append(out, rec)
-		}
-	}
-	return out
-}
-
-func extractRecord(obj map[string]any, fallbackProvider string) panSouRecord {
-	prov := firstStr(obj, "type", "cloud_type", "provider")
-	if prov == "" {
-		prov = strings.TrimSpace(fallbackProvider)
-	}
-	return panSouRecord{
-		URL:       firstStr(obj, "url", "link", "download_url"),
-		Password:  firstStr(obj, "password", "pwd", "code", "receive_code"),
-		Note:      firstStr(obj, "note", "title", "name"),
-		Title:     firstStr(obj, "title", "name", "note"),
-		Source:    firstStr(obj, "source", "channel", "site"),
-		Datetime:  firstStr(obj, "datetime", "time", "created_at", "published_at"),
-		Provider:  prov,
-		SizeBytes: firstInt64(obj, "size", "size_bytes"),
-	}
 }
 
 func classifyLink(rawURL, hint string) (provider string, sourceKind string) {
@@ -599,18 +733,43 @@ func normalizeProvider(raw string) string {
 	}
 }
 
-func extractReceiveCode(rawURL, text string) string {
-	if m := pwdParamRE.FindStringSubmatch(rawURL); len(m) == 2 {
-		return m[1]
+func extractReceiveCode(rawURL, note, title string) string {
+	if strings.IndexByte(rawURL, '=') >= 0 {
+		if m := pwdParamRE.FindStringSubmatch(rawURL); len(m) == 2 {
+			return m[1]
+		}
 	}
-	if m := pwdFragmentRE.FindStringSubmatch(rawURL); len(m) == 2 {
-		return m[1]
+	if strings.IndexByte(rawURL, '#') >= 0 {
+		if m := pwdFragmentRE.FindStringSubmatch(rawURL); len(m) == 2 {
+			return m[1]
+		}
 	}
-	sanitized := archivePwdRE.ReplaceAllString(text, " ")
-	if m := pwdLabelRE.FindStringSubmatch(sanitized); len(m) == 2 {
+	var text string
+	switch {
+	case note == "":
+		text = title
+	case title == "" || title == note:
+		text = note
+	default:
+		text = note + " " + title
+	}
+	if text == "" {
+		return ""
+	}
+	if strings.Contains(text, "解压") || strings.Contains(text, "压缩") || strings.Contains(strings.ToLower(text), "unzip") {
+		text = archivePwdRE.ReplaceAllString(text, " ")
+	}
+	if m := pwdLabelRE.FindStringSubmatch(text); len(m) == 2 {
 		return m[1]
 	}
 	return ""
+}
+
+var panSouTimeLayouts = [...]string{
+	time.RFC3339,
+	"2006-01-02T15:04:05",
+	"2006-01-02 15:04:05",
+	"2006-01-02",
 }
 
 func parseFlexibleTime(raw string) int64 {
@@ -618,19 +777,15 @@ func parseFlexibleTime(raw string) int64 {
 	if raw == "" {
 		return 0
 	}
-	if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
-		if n > 1e12 {
-			return n / 1000
+	if raw[0] >= '0' && raw[0] <= '9' && !strings.ContainsAny(raw, "-:T ") {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+			if n > 1e12 {
+				return n / 1000
+			}
+			return n
 		}
-		return n
 	}
-	layouts := []string{
-		time.RFC3339,
-		"2006-01-02T15:04:05",
-		"2006-01-02 15:04:05",
-		"2006-01-02",
-	}
-	for _, layout := range layouts {
+	for _, layout := range panSouTimeLayouts {
 		if t, err := time.Parse(layout, raw); err == nil {
 			return t.Unix()
 		}
@@ -638,45 +793,17 @@ func parseFlexibleTime(raw string) int64 {
 	return 0
 }
 
-func firstStr(m map[string]any, keys ...string) string {
-	for _, k := range keys {
-		if v, ok := m[k]; ok {
-			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s)
-			}
-		}
-	}
-	// If the last key is not present in m and looks like a direct fallback value, return it only when explicitly passed as non-key.
-	return ""
-}
-
-func firstInt64(m map[string]any, keys ...string) int64 {
-	for _, k := range keys {
-		switch v := m[k].(type) {
-		case float64:
-			if v > 0 {
-				return int64(v)
-			}
-		case int64:
-			if v > 0 {
-				return v
-			}
-		case string:
-			if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n > 0 {
-				return n
-			}
-		}
-	}
-	return 0
-}
-
 func hashKey(parts ...string) string {
-	h := sha256.New()
+	var stackBuf [256]byte
+	buf := stackBuf[:0]
 	for _, p := range parts {
-		_, _ = h.Write([]byte(strings.TrimSpace(p)))
-		_, _ = h.Write([]byte{0})
+		buf = append(buf, strings.TrimSpace(p)...)
+		buf = append(buf, 0)
 	}
-	return hex.EncodeToString(h.Sum(nil))[:24]
+	sum := sha256.Sum256(buf)
+	var hexBuf [24]byte
+	hex.Encode(hexBuf[:], sum[:12])
+	return string(hexBuf[:])
 }
 
 func extraString(extra map[string]any, key string) string {

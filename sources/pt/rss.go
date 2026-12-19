@@ -79,12 +79,28 @@ func (p *ptInstance) discoverPasskeyWithReason(ctx context.Context, force bool) 
 		p.rssMu.Lock()
 		cached := p.discoveredPasskey
 		triedAt := p.passkeyTriedAt
+		inFlight := p.passkeyInFlight
 		p.rssMu.Unlock()
 		if cached != "" {
 			return cached, true, "", false
 		}
 		// Retry passkey discovery at most once every 30 minutes if unavailable.
 		if !triedAt.IsZero() && time.Since(triedAt) < 30*time.Minute {
+			return "", false, "", false
+		}
+		// Coalesce concurrent cold-start passkey discoveries instead of hitting usercp.php twice.
+		if inFlight != nil {
+			select {
+			case <-ctx.Done():
+				return "", false, ctx.Err().Error(), false
+			case <-inFlight:
+			}
+			p.rssMu.Lock()
+			cached = p.discoveredPasskey
+			p.rssMu.Unlock()
+			if cached != "" {
+				return cached, true, "", false
+			}
 			return "", false, "", false
 		}
 	}
@@ -94,6 +110,43 @@ func (p *ptInstance) discoverPasskeyWithReason(ctx context.Context, force bool) 
 		}
 		return "", false, "", false
 	}
+
+	var myFlight chan struct{}
+	if !force {
+		p.rssMu.Lock()
+		if p.discoveredPasskey != "" {
+			cached := p.discoveredPasskey
+			p.rssMu.Unlock()
+			return cached, true, "", false
+		}
+		if ch := p.passkeyInFlight; ch != nil {
+			p.rssMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return "", false, ctx.Err().Error(), false
+			case <-ch:
+			}
+			p.rssMu.Lock()
+			cached := p.discoveredPasskey
+			p.rssMu.Unlock()
+			if cached != "" {
+				return cached, true, "", false
+			}
+			return "", false, "", false
+		}
+		myFlight = make(chan struct{})
+		p.passkeyInFlight = myFlight
+		p.rssMu.Unlock()
+		defer func() {
+			p.rssMu.Lock()
+			if p.passkeyInFlight == myFlight {
+				p.passkeyInFlight = nil
+			}
+			close(myFlight)
+			p.rssMu.Unlock()
+		}()
+	}
+
 	pk, reason, confirmed := p.discoverPasskeyFromPath(ctx, "/usercp.php")
 	if pk == "" {
 		pk2, reason2, confirmed2 := p.discoverPasskeyFromPath(ctx, "/getrss.php")
@@ -418,10 +471,7 @@ func (p *ptInstance) fetchRSSFeed(ctx context.Context, rssURL string, req vfsplu
 		p.rssMu.Unlock()
 	}
 
-	loc, err := time.LoadLocation(p.siteCfg.Timezone)
-	if err != nil {
-		loc = time.FixedZone("CST", 8*3600)
-	}
+	loc := p.location()
 
 	limit := req.Limit
 	out := make([]vfsplugin.SourceItem, 0, len(doc.Channel.Items))

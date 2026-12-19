@@ -145,10 +145,7 @@ func (p *ptInstance) queryMTeamAPI(ctx context.Context, body map[string]any) (*v
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "M-Team API 错误 [%s]: %s", parsed.Code, parsed.Message)
 	}
 
-	loc, err := time.LoadLocation(p.siteCfg.Timezone)
-	if err != nil {
-		loc = time.FixedZone("CST", 8*3600)
-	}
+	loc := p.location()
 	webBase := strings.TrimRight(p.baseURL, "/")
 	items := make([]vfsplugin.SourceItem, 0, len(parsed.Data.Data))
 	for _, row := range parsed.Data.Data {

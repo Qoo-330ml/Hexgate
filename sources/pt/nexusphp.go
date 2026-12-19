@@ -117,7 +117,6 @@ func (p *ptInstance) fetchNexusList(ctx context.Context, targetURL string, limit
 		}
 	}
 
-	bodyLower := strings.ToLower(string(raw))
 	doc, err := html.Parse(bytes.NewReader(raw))
 	if err != nil {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "解析 HTML 失败: %v", err)
@@ -125,6 +124,7 @@ func (p *ptInstance) fetchNexusList(ctx context.Context, targetURL string, limit
 
 	table := findTorrentsTable(doc, p.siteCfg.Selectors.TableClass)
 	if table == nil {
+		bodyLower := strings.ToLower(string(raw))
 		for _, hint := range p.siteCfg.AuthHints {
 			if hint != "" && strings.Contains(bodyLower, strings.ToLower(hint)) {
 				return nil, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "未发现种子表格且检测到登录提示（%s），请检查 Cookie", hint)
@@ -133,10 +133,7 @@ func (p *ptInstance) fetchNexusList(ctx context.Context, targetURL string, limit
 		return []vfsplugin.SourceItem{}, nil
 	}
 
-	loc, err := time.LoadLocation(p.siteCfg.Timezone)
-	if err != nil {
-		loc = time.FixedZone("CST", 8*3600)
-	}
+	loc := p.location()
 
 	rows := collectDirectTableRows(table)
 	out := make([]vfsplugin.SourceItem, 0, len(rows))
@@ -544,8 +541,17 @@ func hasClassWord(classAttr, needle string) bool {
 	if classAttr == "" || needle == "" {
 		return false
 	}
-	for _, word := range strings.Fields(classAttr) {
-		if word == needle {
+	n := len(classAttr)
+	i := 0
+	for i < n {
+		for i < n && (classAttr[i] == ' ' || classAttr[i] == '\t' || classAttr[i] == '\n' || classAttr[i] == '\r' || classAttr[i] == '\f') {
+			i++
+		}
+		start := i
+		for i < n && classAttr[i] != ' ' && classAttr[i] != '\t' && classAttr[i] != '\n' && classAttr[i] != '\r' && classAttr[i] != '\f' {
+			i++
+		}
+		if i > start && classAttr[start:i] == needle {
 			return true
 		}
 	}

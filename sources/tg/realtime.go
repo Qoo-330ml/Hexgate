@@ -261,8 +261,7 @@ func (rm *realtimeMonitor) HandleTGMessage(ctx context.Context, entities tg.Enti
 	}
 
 	if rm.history != nil {
-		_, _ = rm.history.UpsertItems(ctx, channelKey, label, items)
-		_ = rm.history.UpdateCursor(ctx, channelCursorUpdate{
+		_, _ = rm.history.UpsertItemsAndUpdateCursor(ctx, channelKey, label, items, channelCursorUpdate{
 			ChannelKey:   channelKey,
 			ChannelLabel: label,
 			NewestMsgID:  msg.ID,
@@ -280,7 +279,7 @@ func (rm *realtimeMonitor) HandleTGMessage(ctx context.Context, entities tg.Enti
 			rm.bufferOrder = append(rm.bufferOrder, it.ExternalID)
 		}
 		rm.bufferByID[it.ExternalID] = it
-		rm.recent = append([]realtimeEventSummary{{
+		ev := realtimeEventSummary{
 			Channel:     label,
 			Title:       it.Title,
 			Provider:    it.Provider,
@@ -288,10 +287,12 @@ func (rm *realtimeMonitor) HandleTGMessage(ctx context.Context, entities tg.Enti
 			DetailURL:   it.DetailURL,
 			IsEdit:      isEdit,
 			CapturedAt:  now,
-		}}, rm.recent...)
-	}
-	if len(rm.recent) > realtimeMaxRecentItems {
-		rm.recent = rm.recent[:realtimeMaxRecentItems]
+		}
+		if len(rm.recent) < realtimeMaxRecentItems {
+			rm.recent = append(rm.recent, realtimeEventSummary{})
+		}
+		copy(rm.recent[1:], rm.recent[:len(rm.recent)-1])
+		rm.recent[0] = ev
 	}
 	for len(rm.bufferOrder) > realtimeMaxBufferItems {
 		evict := rm.bufferOrder[0]

@@ -216,6 +216,10 @@ func (p *Dian115Plugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceC
 	}
 
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 32
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.ForceAttemptHTTP2 = true
 	if cfg.InsecureTLS {
 		if tr.TLSClientConfig == nil {
 			tr.TLSClientConfig = &tls.Config{}

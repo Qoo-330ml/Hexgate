@@ -252,11 +252,16 @@ func (p *ptPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig
 		ua = "Mozilla/5.0 (compatible; Hexgate-PT/1.0)"
 	}
 
-	transport := &http.Transport{
-		MaxIdleConns:        16,
-		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout:     60 * time.Second,
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: cfg.InsecureTLS},
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 32
+	transport.MaxIdleConnsPerHost = 16
+	transport.IdleConnTimeout = 90 * time.Second
+	transport.ForceAttemptHTTP2 = true
+	if cfg.InsecureTLS {
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{}
+		}
+		transport.TLSClientConfig.InsecureSkipVerify = true
 	}
 	if rawProxy := strings.TrimSpace(extraString(cfg.Extra, "proxy_url")); rawProxy != "" &&
 		!strings.EqualFold(rawProxy, "direct") && !strings.EqualFold(rawProxy, "none") {
@@ -264,6 +269,13 @@ func (p *ptPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig
 			transport.Proxy = http.ProxyURL(parsedProxy)
 		}
 	}
+
+	siteLoc, locErr := time.LoadLocation(siteCfg.Timezone)
+	if locErr != nil {
+		siteLoc = time.FixedZone("CST", 8*3600)
+	}
+	trimmedBase := strings.TrimRight(baseURL, "/")
+	parsedBase, _ := neturl.Parse(trimmedBase)
 
 	token := strings.TrimSpace(cfg.Token)
 	rssURL := strings.TrimSpace(extraString(cfg.Extra, "rss_url"))
@@ -278,9 +290,11 @@ func (p *ptPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig
 			Name:       cfg.Name,
 		},
 		siteCfg:                 siteCfg,
+		siteLoc:                 siteLoc,
+		parsedBaseURL:           parsedBase,
 		customAdapter:           customPkg,
 		customSettings:          customSettings,
-		baseURL:                 strings.TrimRight(baseURL, "/"),
+		baseURL:                 trimmedBase,
 		apiURL:                  strings.TrimRight(apiURL, "/"),
 		authorization:           strings.TrimSpace(extraString(cfg.Extra, "authorization")),
 		passkey:                 passkey,
@@ -318,6 +332,8 @@ func (p *ptPlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceConfig
 type ptInstance struct {
 	vfsplugin.BaseNonStorageInstance
 	siteCfg                 SiteConfig
+	siteLoc                 *time.Location
+	parsedBaseURL           *neturl.URL
 	customAdapter           *ptadapter.AdapterPackage
 	customSettings          map[string]string
 	baseURL                 string
@@ -333,14 +349,74 @@ type ptInstance struct {
 	client                  *http.Client
 
 	announcementMu            sync.Mutex
+	announcementInFlight      chan struct{}
+	announcementLastErr       error
 	lastAnnouncementConfirmAt time.Time
 
 	rssMu             sync.Mutex
+	passkeyInFlight   chan struct{}
 	discoveredPasskey string
 	passkeyTriedAt    time.Time
 	rssCachedURL      string
 	rssETag           string
 	rssLastModified   string
+}
+
+var (
+	tzCacheMu sync.RWMutex
+	tzCache   = map[string]*time.Location{}
+	cstLoc    = time.FixedZone("CST", 8*3600)
+)
+
+func loadCachedLocation(tz string) *time.Location {
+	tz = strings.TrimSpace(tz)
+	if tz == "" {
+		return cstLoc
+	}
+	tzCacheMu.RLock()
+	if loc, ok := tzCache[tz]; ok {
+		tzCacheMu.RUnlock()
+		return loc
+	}
+	tzCacheMu.RUnlock()
+
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		loc = cstLoc
+	}
+	tzCacheMu.Lock()
+	tzCache[tz] = loc
+	tzCacheMu.Unlock()
+	return loc
+}
+
+func (p *ptInstance) location() *time.Location {
+	if p != nil && p.siteLoc != nil {
+		return p.siteLoc
+	}
+	if p != nil {
+		return loadCachedLocation(p.siteCfg.Timezone)
+	}
+	return cstLoc
+}
+
+func (p *ptInstance) resolveBaseURL(href string) string {
+	href = strings.TrimSpace(href)
+	if href == "" {
+		return ""
+	}
+	if len(href) >= 7 && (strings.EqualFold(href[:7], "http://") || (len(href) >= 8 && strings.EqualFold(href[:8], "https://"))) {
+		return href
+	}
+	base := p.parsedBaseURL
+	if base == nil {
+		return resolveURL(p.baseURL, href)
+	}
+	rel, err := neturl.Parse(href)
+	if err != nil {
+		return href
+	}
+	return base.ResolveReference(rel).String()
 }
 
 func (p *ptInstance) Close() error {

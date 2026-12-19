@@ -26,7 +26,20 @@ const (
 	hardMaxUnlocksPerMin    = 6
 	defaultRiskCooldownSec  = 60
 	maxResponseBodyBytes    = 4 << 20 // 4 MiB
+	defaultDetailCacheTTL   = 30 * time.Second
+	maxDetailCacheEntries   = 256
 )
+
+type cachedResourceDetail struct {
+	resp      *portalResourceDetailResponse
+	expiresAt time.Time
+}
+
+type detailInflightCall struct {
+	done chan struct{}
+	resp *portalResourceDetailResponse
+	err  error
+}
 
 type portalPolicy struct {
 	TurnstileEnabled bool   `json:"turnstile_enabled"`
@@ -171,6 +184,11 @@ type dian115Client struct {
 	signWithQuery    bool
 	lastKnownPoints  int
 	hasKnownPoints   bool
+
+	detailCacheTTL time.Duration
+	detailMu       sync.Mutex
+	detailCache    map[string]cachedResourceDetail
+	detailInflight map[string]*detailInflightCall
 }
 
 func newDian115Client(baseURL, rawToken, email, password string, httpClient *http.Client, store *stateStore, minInterval time.Duration, maxUnlocksPerMin int) *dian115Client {
@@ -204,6 +222,9 @@ func newDian115Client(baseURL, rawToken, email, password string, httpClient *htt
 		maxUnlocksPerMin: maxUnlocksPerMin,
 		riskCooldown:     defaultRiskCooldownSec * time.Second,
 		nowFn:            time.Now,
+		detailCacheTTL:   defaultDetailCacheTTL,
+		detailCache:      make(map[string]cachedResourceDetail),
+		detailInflight:   make(map[string]*detailInflightCall),
 	}
 }
 
@@ -301,21 +322,26 @@ func (c *dian115Client) adjustLastKnownPoints(delta int) {
 
 func (c *dian115Client) waitRequestSlot(ctx context.Context, isHandshake bool) error {
 	c.reqMu.Lock()
-	defer c.reqMu.Unlock()
-
 	now := c.now()
 	if now.Before(c.riskCooldownUntil) {
-		rem := int(time.Until(c.riskCooldownUntil).Seconds())
+		rem := int(c.riskCooldownUntil.Sub(now).Seconds())
 		if rem < 1 {
 			rem = 1
 		}
-		return vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "颠影风控冷却中（剩余约 %d 秒）：%s", rem, c.riskCooldownMsg)
+		msg := c.riskCooldownMsg
+		c.reqMu.Unlock()
+		return vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "颠影风控冷却中（剩余约 %d 秒）：%s", rem, msg)
 	}
+
+	var wait time.Duration
+	var reservedTarget time.Time
+	var prevSlot time.Time
 
 	if isHandshake {
 		// Internal browser-challenge -> browser-session handshake mirrors immediate page-load JS calls.
-		// Apply a light human-like pacing instead of blocking for the full minInterval per handshake step,
-		// so cold-start searches don't blow past the active search timeout.
+		// Reserve a lightly spaced slot under lock and sleep outside the mutex so cooldown checks
+		// and cancellations never stall behind another goroutine's wait.
+		prevSlot = c.lastHandshakeAt
 		if c.minInterval > 0 && !c.lastHandshakeAt.IsZero() {
 			pace := 180 * time.Millisecond
 			if c.minInterval < pace {
@@ -323,38 +349,74 @@ func (c *dian115Client) waitRequestSlot(ctx context.Context, isHandshake bool) e
 			}
 			jitter := time.Duration(rand.Int63n(int64(80*time.Millisecond) + 1))
 			target := c.lastHandshakeAt.Add(pace + jitter)
-			if wait := target.Sub(now); wait > 0 {
-				timer := time.NewTimer(wait)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return vfsplugin.NewError(vfsplugin.ErrCodeCanceled, "请求已取消")
-				case <-timer.C:
-				}
+			if target.After(now) {
+				wait = target.Sub(now)
+				reservedTarget = target
+				c.lastHandshakeAt = target
+			} else {
+				c.lastHandshakeAt = now
 			}
+		} else {
+			c.lastHandshakeAt = now
 		}
-		c.lastHandshakeAt = c.now()
+	} else {
+		prevSlot = c.lastRequestAt
+		if c.minInterval > 0 && !c.lastRequestAt.IsZero() {
+			jitter := time.Duration(0)
+			if c.minInterval >= 500*time.Millisecond {
+				// Add 0..20% positive jitter to avoid robotic fixed intervals.
+				jitter = time.Duration(rand.Int63n(int64(c.minInterval/5) + 1))
+			}
+			target := c.lastRequestAt.Add(c.minInterval + jitter)
+			if target.After(now) {
+				wait = target.Sub(now)
+				reservedTarget = target
+				c.lastRequestAt = target
+			} else {
+				c.lastRequestAt = now
+			}
+		} else {
+			c.lastRequestAt = now
+		}
+	}
+	c.reqMu.Unlock()
+
+	if wait <= 0 {
 		return nil
 	}
 
-	if c.minInterval > 0 && !c.lastRequestAt.IsZero() {
-		jitter := time.Duration(0)
-		if c.minInterval >= 500*time.Millisecond {
-			// Add 0..20% positive jitter to avoid robotic fixed intervals.
-			jitter = time.Duration(rand.Int63n(int64(c.minInterval/5) + 1))
-		}
-		target := c.lastRequestAt.Add(c.minInterval + jitter)
-		if wait := target.Sub(now); wait > 0 {
-			timer := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return vfsplugin.NewError(vfsplugin.ErrCodeCanceled, "请求已取消")
-			case <-timer.C:
+	timer := time.NewTimer(wait)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		c.reqMu.Lock()
+		if isHandshake {
+			if c.lastHandshakeAt.Equal(reservedTarget) {
+				c.lastHandshakeAt = prevSlot
+			}
+		} else {
+			if c.lastRequestAt.Equal(reservedTarget) {
+				c.lastRequestAt = prevSlot
 			}
 		}
+		c.reqMu.Unlock()
+		return vfsplugin.NewError(vfsplugin.ErrCodeCanceled, "请求已取消")
+	case <-timer.C:
 	}
-	c.lastRequestAt = c.now()
+
+	// Re-check risk cooldown after sleeping in case another request tripped 429/403 while we waited.
+	c.reqMu.Lock()
+	wakeNow := c.now()
+	if wakeNow.Before(c.riskCooldownUntil) {
+		rem := int(c.riskCooldownUntil.Sub(wakeNow).Seconds())
+		if rem < 1 {
+			rem = 1
+		}
+		msg := c.riskCooldownMsg
+		c.reqMu.Unlock()
+		return vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "颠影风控冷却中（剩余约 %d 秒）：%s", rem, msg)
+	}
+	c.reqMu.Unlock()
 	return nil
 }
 
@@ -471,8 +533,6 @@ func (c *dian115Client) GetPolicy(ctx context.Context) (*portalPolicy, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out portalPolicy
-	_ = json.Unmarshal(body, &out)
 	if status < 200 || status >= 300 {
 		var env struct {
 			Code string `json:"code"`
@@ -485,6 +545,7 @@ func (c *dian115Client) GetPolicy(ctx context.Context) (*portalPolicy, error) {
 		}
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "获取颠影认证策略失败 (HTTP %d)", status)
 	}
+	var out portalPolicy
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "解析颠影认证策略失败: %v", err)
 	}
@@ -674,10 +735,43 @@ func (c *dian115Client) relogin(ctx context.Context) error {
 	c.portalToken = ""
 	c.hasManualToken = false
 	c.authMu.Unlock()
+	c.clearDetailCache()
 	if c.store != nil {
 		c.store.ClearAuthToken()
 	}
 	return c.loginWithCredentials(ctx)
+}
+
+func (c *dian115Client) clearDetailCache() {
+	c.detailMu.Lock()
+	if len(c.detailCache) > 0 {
+		clear(c.detailCache)
+	}
+	c.detailMu.Unlock()
+}
+
+// isFastOKEnvelope checks if a 2xx JSON object begins with `"code":"ok"`, avoiding
+// a full-body json.Unmarshal scan on large resource-detail responses just to inspect
+// the status envelope before the caller unmarshals the full struct.
+func isFastOKEnvelope(body []byte) bool {
+	b := bytes.TrimLeft(body, " \t\r\n")
+	if len(b) < 13 || b[0] != '{' {
+		return false
+	}
+	b = bytes.TrimLeft(b[1:], " \t\r\n")
+	if !bytes.HasPrefix(b, []byte(`"code"`)) {
+		return false
+	}
+	b = bytes.TrimLeft(b[6:], " \t\r\n")
+	if len(b) == 0 || b[0] != ':' {
+		return false
+	}
+	b = bytes.TrimLeft(b[1:], " \t\r\n")
+	if !bytes.HasPrefix(b, []byte(`"ok"`)) {
+		return false
+	}
+	rest := bytes.TrimLeft(b[4:], " \t\r\n")
+	return len(rest) > 0 && (rest[0] == ',' || rest[0] == '}')
 }
 
 func (c *dian115Client) ensureAuthToken(ctx context.Context) error {
@@ -764,6 +858,10 @@ func (c *dian115Client) signedRequestRaw(ctx context.Context, method, pathWithQu
 			return status, body, hdr, err
 		}
 
+		if status >= 200 && status < 300 && isFastOKEnvelope(body) {
+			return status, body, hdr, nil
+		}
+
 		var envelope struct {
 			Code string `json:"code"`
 			Msg  string `json:"msg"`
@@ -846,6 +944,65 @@ func (c *dian115Client) GetResourceDetail(ctx context.Context, mediaType string,
 		season = 1
 	}
 	key := encodeResourceKey("tmdb", mt, int64(tmdbID), season)
+
+	if c.detailCacheTTL > 0 {
+		now := c.now()
+		c.detailMu.Lock()
+		if entry, ok := c.detailCache[key]; ok && now.Before(entry.expiresAt) {
+			c.detailMu.Unlock()
+			return entry.resp, nil
+		}
+		if call, inflight := c.detailInflight[key]; inflight {
+			c.detailMu.Unlock()
+			select {
+			case <-call.done:
+				return call.resp, call.err
+			case <-ctx.Done():
+				return nil, vfsplugin.NewError(vfsplugin.ErrCodeCanceled, "请求已取消")
+			}
+		}
+		call := &detailInflightCall{done: make(chan struct{})}
+		if c.detailInflight == nil {
+			c.detailInflight = make(map[string]*detailInflightCall)
+		}
+		c.detailInflight[key] = call
+		c.detailMu.Unlock()
+
+		resp, err := c.fetchResourceDetailUncached(ctx, key)
+
+		c.detailMu.Lock()
+		call.resp = resp
+		call.err = err
+		close(call.done)
+		delete(c.detailInflight, key)
+		if err == nil && resp != nil {
+			if c.detailCache == nil {
+				c.detailCache = make(map[string]cachedResourceDetail)
+			}
+			nowAfter := c.now()
+			if len(c.detailCache) >= maxDetailCacheEntries {
+				for k, v := range c.detailCache {
+					if !nowAfter.Before(v.expiresAt) {
+						delete(c.detailCache, k)
+					}
+				}
+				if len(c.detailCache) >= maxDetailCacheEntries {
+					clear(c.detailCache)
+				}
+			}
+			c.detailCache[key] = cachedResourceDetail{
+				resp:      resp,
+				expiresAt: nowAfter.Add(c.detailCacheTTL),
+			}
+		}
+		c.detailMu.Unlock()
+		return resp, err
+	}
+
+	return c.fetchResourceDetailUncached(ctx, key)
+}
+
+func (c *dian115Client) fetchResourceDetailUncached(ctx context.Context, key string) (*portalResourceDetailResponse, error) {
 	path := "/api/portal/resource-detail?key=" + neturl.QueryEscape(key)
 	referer := "/r/" + key
 

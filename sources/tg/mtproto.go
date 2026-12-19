@@ -535,6 +535,7 @@ type mtprotoManager struct {
 	runCancel context.CancelFunc
 	doneCh    chan struct{}
 
+	dialogsMu     sync.Mutex
 	cacheMu       sync.RWMutex
 	peerCache     map[string]resolvedPeer
 	dialogsByID   map[int64]resolvedPeer
@@ -1129,24 +1130,41 @@ func (m *mtprotoManager) resolveTarget(ctx context.Context, api *tg.Client, targ
 	case channelKindID:
 		m.cacheMu.RLock()
 		cached, ok := m.dialogsByID[target.ChannelID]
-		fresh := time.Since(m.dialogsLoaded) < 5*time.Minute
+		fresh := !m.dialogsLoaded.IsZero() && time.Since(m.dialogsLoaded) < 5*time.Minute
 		m.cacheMu.RUnlock()
 		if ok {
 			resolved = cached
-		} else if !fresh || !ok {
-			_, byID, err := fetchJoinedChannels(ctx, api)
-			if err != nil {
-				return resolvedPeer{}, fmt.Errorf("拉取已加入对话失败: %w", err)
-			}
-			m.cacheMu.Lock()
-			m.dialogsByID = byID
-			m.dialogsLoaded = time.Now()
-			m.cacheMu.Unlock()
-			found, exists := byID[target.ChannelID]
-			if !exists {
+		} else if !fresh {
+			m.dialogsMu.Lock()
+			m.cacheMu.RLock()
+			cached, ok = m.dialogsByID[target.ChannelID]
+			fresh = !m.dialogsLoaded.IsZero() && time.Since(m.dialogsLoaded) < 5*time.Minute
+			m.cacheMu.RUnlock()
+			if ok {
+				m.dialogsMu.Unlock()
+				resolved = cached
+			} else if !fresh {
+				_, byID, err := fetchJoinedChannels(ctx, api)
+				if err != nil {
+					m.dialogsMu.Unlock()
+					return resolvedPeer{}, fmt.Errorf("拉取已加入对话失败: %w", err)
+				}
+				m.cacheMu.Lock()
+				m.dialogsByID = byID
+				m.dialogsLoaded = time.Now()
+				m.cacheMu.Unlock()
+				m.dialogsMu.Unlock()
+				found, exists := byID[target.ChannelID]
+				if !exists {
+					return resolvedPeer{}, fmt.Errorf("未在已加入对话中找到频道 %s，请确认当前账号已加入", target.Display)
+				}
+				resolved = found
+			} else {
+				m.dialogsMu.Unlock()
 				return resolvedPeer{}, fmt.Errorf("未在已加入对话中找到频道 %s，请确认当前账号已加入", target.Display)
 			}
-			resolved = found
+		} else {
+			return resolvedPeer{}, fmt.Errorf("未在已加入对话中找到频道 %s，请确认当前账号已加入", target.Display)
 		}
 
 	case channelKindInvite:
@@ -1719,12 +1737,13 @@ func parseMTProtoMessages(channelLabel, username string, channelID int64, msgs [
 			detailURL = fmt.Sprintf("https://t.me/c/%d/%d", channelID, msg.ID)
 		}
 
+		rcCtx := prepareReceiveCodeContext(plainText)
 		for _, u := range rawURLs {
 			provider, kind := classifyLink(u)
 			if provider == "" {
 				continue
 			}
-			code := extractReceiveCode(u, plainText)
+			code := rcCtx.extract(u)
 			extID := hashKey(channelLabel, postID, provider, u)
 			item := vfsplugin.SourceItem{
 				ExternalID:  extID,

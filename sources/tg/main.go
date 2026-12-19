@@ -588,6 +588,8 @@ func (i *tgInstance) SearchSources(ctx context.Context, req vfsplugin.SourceSear
 		return true
 	}
 
+	preparedVariants := prepareTGVariants(variants)
+
 	// 1. Query local historical SQLite index first (millisecond latency, resilient to TG tokenization).
 	localHits := 0
 	if i.history != nil {
@@ -603,7 +605,7 @@ func (i *tgInstance) SearchSources(ctx context.Context, req vfsplugin.SourceSear
 		})
 		if hErr == nil {
 			for _, it := range histItems {
-				score, ok := scoreSearchItem(it, req, variants, 10)
+				score, ok := scoreSearchItemPrepared(it, req, preparedVariants, 10)
 				if addCandidate(it, score, ok) {
 					localHits++
 				}
@@ -636,7 +638,7 @@ func (i *tgInstance) SearchSources(ctx context.Context, req vfsplugin.SourceSear
 	} else if onlineRes != nil {
 		warnings = append(warnings, onlineRes.Warnings...)
 		for _, it := range onlineRes.Items {
-			score, ok := scoreSearchItem(it, req, variants, 20)
+			score, ok := scoreSearchItemPrepared(it, req, preparedVariants, 20)
 			if addCandidate(it, score, ok) {
 				onlineMatchedCount++
 			}
@@ -651,7 +653,7 @@ func (i *tgInstance) SearchSources(ctx context.Context, req vfsplugin.SourceSear
 				onlineFailedAll = false
 				warnings = append(warnings, fbRes.Warnings...)
 				for _, it := range fbRes.Items {
-					score, ok := scoreSearchItem(it, req, variants, 12)
+					score, ok := scoreSearchItemPrepared(it, req, preparedVariants, 12)
 					if addCandidate(it, score, ok) {
 						onlineMatchedCount++
 					}
@@ -664,12 +666,24 @@ func (i *tgInstance) SearchSources(ctx context.Context, req vfsplugin.SourceSear
 	if globalErr != nil {
 		warnings = append(warnings, fmt.Sprintf("全局跨频道搜索提示: %v", globalErr))
 	} else if len(globalHits) > 0 {
-		for _, gh := range globalHits {
-			if i.history != nil && len(gh.items) > 0 {
-				_, _ = i.history.UpsertItems(ctx, gh.channelKey, gh.channelLabel, gh.items)
+		if i.history != nil {
+			batches := make([]channelUpsertBatch, 0, len(globalHits))
+			for _, gh := range globalHits {
+				if len(gh.items) > 0 {
+					batches = append(batches, channelUpsertBatch{
+						ChannelKey:   gh.channelKey,
+						ChannelLabel: gh.channelLabel,
+						Items:        gh.items,
+					})
+				}
 			}
+			if len(batches) > 0 {
+				_, _ = i.history.UpsertChannelBatches(ctx, batches)
+			}
+		}
+		for _, gh := range globalHits {
 			for _, it := range gh.items {
-				score, ok := scoreSearchItem(it, req, variants, 16)
+				score, ok := scoreSearchItemPrepared(it, req, preparedVariants, 16)
 				addCandidate(it, score, ok)
 			}
 		}
@@ -733,6 +747,59 @@ func compactSearchText(raw string) string {
 	return strings.ReplaceAll(normalizeSearchText(raw), " ", "")
 }
 
+type preparedTGVariant struct {
+	norm       string
+	compact    string
+	hasCompact bool
+}
+
+func prepareTGVariants(variants []string) []preparedTGVariant {
+	if len(variants) == 0 {
+		return nil
+	}
+	out := make([]preparedTGVariant, 0, len(variants))
+	for _, v := range variants {
+		nv := normalizeSearchText(v)
+		if nv == "" {
+			continue
+		}
+		cv := strings.ReplaceAll(nv, " ", "")
+		out = append(out, preparedTGVariant{
+			norm:       nv,
+			compact:    cv,
+			hasCompact: len([]rune(cv)) >= 2,
+		})
+	}
+	return out
+}
+
+func matchPreparedTGVariants(text string, variants []preparedTGVariant) int {
+	if len(variants) == 0 {
+		return -1
+	}
+	nt := normalizeSearchText(text)
+	if nt == "" {
+		return -1
+	}
+	var ct string
+	ctReady := false
+	for idx, v := range variants {
+		if strings.Contains(nt, v.norm) {
+			return idx
+		}
+		if v.hasCompact {
+			if !ctReady {
+				ct = strings.ReplaceAll(nt, " ", "")
+				ctReady = true
+			}
+			if strings.Contains(ct, v.compact) {
+				return idx
+			}
+		}
+	}
+	return -1
+}
+
 func textMatchesTGVariant(text, variant string) bool {
 	nv := normalizeSearchText(variant)
 	if nv == "" {
@@ -756,6 +823,10 @@ func textMatchesTGVariant(text, variant string) bool {
 }
 
 func scoreSearchItem(it vfsplugin.SourceItem, req vfsplugin.SourceSearchRequest, variants []string, base int) (int, bool) {
+	return scoreSearchItemPrepared(it, req, prepareTGVariants(variants), base)
+}
+
+func scoreSearchItemPrepared(it vfsplugin.SourceItem, req vfsplugin.SourceSearchRequest, variants []preparedTGVariant, base int) (int, bool) {
 	score := base
 	hasConstraint := len(variants) > 0 || req.TMDBID > 0 || strings.TrimSpace(req.IMDbID) != "" || strings.TrimSpace(req.DoubanID) != ""
 	if !hasConstraint {
@@ -774,22 +845,16 @@ func scoreSearchItem(it vfsplugin.SourceItem, req vfsplugin.SourceSearchRequest,
 		score += 100
 		matched = true
 	}
-	for idx, v := range variants {
-		if textMatchesTGVariant(it.Title, v) {
-			score += max(15, 45-idx*12)
-			matched = true
-			break
-		}
+	if idx := matchPreparedTGVariants(it.Title, variants); idx >= 0 {
+		score += max(15, 45-idx*12)
+		matched = true
 	}
 	if !matched {
 		subHeader := extractTGSubtitleHeader(it.Subtitle)
 		if subHeader != "" {
-			for idx, v := range variants {
-				if textMatchesTGVariant(subHeader, v) {
-					score += max(10, 26-idx*8)
-					matched = true
-					break
-				}
+			if idx := matchPreparedTGVariants(subHeader, variants); idx >= 0 {
+				score += max(10, 26-idx*8)
+				matched = true
 			}
 		}
 	}
@@ -910,15 +975,19 @@ func (i *tgInstance) collectChannels(ctx context.Context, query string, allowPro
 	var warnings []string
 	failedCount := 0
 
+	var upsertBatches []channelUpsertBatch
 	for _, r := range results {
 		if r.err != nil {
 			failedCount++
 			warnings = append(warnings, fmt.Sprintf("频道 %s 拉取失败: %v", r.channel, r.err))
 			continue
 		}
-		// Incrementally persist every fetched channel's items into the local SQLite history index.
 		if i.history != nil && len(r.items) > 0 {
-			_, _ = i.history.UpsertItems(ctx, r.channelKey, r.channel, r.items)
+			upsertBatches = append(upsertBatches, channelUpsertBatch{
+				ChannelKey:   r.channelKey,
+				ChannelLabel: r.channel,
+				Items:        r.items,
+			})
 		}
 		for _, item := range r.items {
 			if sinceUnix > 0 && item.PublishedAt > 0 && item.PublishedAt < sinceUnix {
@@ -935,6 +1004,10 @@ func (i *tgInstance) collectChannels(ctx context.Context, query string, allowPro
 			seen[item.ExternalID] = struct{}{}
 			out = append(out, item)
 		}
+	}
+	// Commit all fetched channels into the local SQLite history index in a single transaction.
+	if i.history != nil && len(upsertBatches) > 0 {
+		_, _ = i.history.UpsertChannelBatches(ctx, upsertBatches)
 	}
 	if len(out) == 0 && failedCount == len(i.targets) {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "所有 Telegram 频道拉取均失败: %s", strings.Join(warnings, "; "))
@@ -1111,12 +1184,13 @@ func parseTelegramChannelHTMLPage(channel, doc string) channelPageResult {
 			detailURL = "https://t.me/" + postID
 		}
 
+		rcCtx := prepareReceiveCodeContext(plainText)
 		for _, u := range rawURLs {
 			provider, kind := classifyLink(u)
 			if provider == "" {
 				continue
 			}
-			code := extractReceiveCode(u, plainText)
+			code := rcCtx.extract(u)
 			extID := hashKey(channel, postID, provider, u)
 			item := vfsplugin.SourceItem{
 				ExternalID:  extID,
@@ -1296,15 +1370,42 @@ func normalizeProvider(raw string) string {
 	}
 }
 
-func extractReceiveCode(rawURL, text string) string {
+type receiveCodeContext struct {
+	text         string
+	sanitized    string
+	sanitizedSet bool
+	multiURL     bool
+	multiURLSet  bool
+}
+
+func prepareReceiveCodeContext(text string) receiveCodeContext {
+	return receiveCodeContext{text: text}
+}
+
+func (c *receiveCodeContext) getSanitized() string {
+	if !c.sanitizedSet {
+		c.sanitized = archivePwdRE.ReplaceAllString(c.text, " ")
+		c.sanitizedSet = true
+	}
+	return c.sanitized
+}
+
+func (c *receiveCodeContext) isMultiURL() bool {
+	if !c.multiURLSet {
+		c.multiURL = len(plainURLRE.FindAllString(c.getSanitized(), 2)) > 1
+		c.multiURLSet = true
+	}
+	return c.multiURL
+}
+
+func (c *receiveCodeContext) extract(rawURL string) string {
 	if m := pwdParamRE.FindStringSubmatch(rawURL); len(m) == 2 {
 		return m[1]
 	}
 	if m := pwdFragmentRE.FindStringSubmatch(rawURL); len(m) == 2 {
 		return m[1]
 	}
-	// Strip archive/unzip passwords so they are never mistaken for cloud share receive codes.
-	sanitized := archivePwdRE.ReplaceAllString(text, " ")
+	sanitized := c.getSanitized()
 	// Prefer the local window right around rawURL so multi-link posts don't cross-contaminate codes.
 	if idx := strings.Index(sanitized, rawURL); idx >= 0 {
 		after := sanitized[idx+len(rawURL):]
@@ -1319,13 +1420,18 @@ func extractReceiveCode(rawURL, text string) string {
 		}
 	}
 	// Only fall back to full message when there is at most one URL in the post.
-	if len(plainURLRE.FindAllString(sanitized, 2)) > 1 {
+	if c.isMultiURL() {
 		return ""
 	}
 	if m := pwdLabelRE.FindStringSubmatch(sanitized); len(m) == 2 {
 		return m[1]
 	}
 	return ""
+}
+
+func extractReceiveCode(rawURL, text string) string {
+	ctx := prepareReceiveCodeContext(text)
+	return ctx.extract(rawURL)
 }
 
 func parseChannelList(raw string) []string {

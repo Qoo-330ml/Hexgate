@@ -33,9 +33,26 @@ type persistedState struct {
 }
 
 type stateStore struct {
-	mu   sync.Mutex
-	path string
-	data persistedState
+	mu           sync.RWMutex
+	path         string
+	data         persistedState
+	unlockedByID map[int64]UnlockedShareRecord
+}
+
+var (
+	shanghaiLocOnce sync.Once
+	shanghaiLoc     *time.Location
+)
+
+func shanghaiLocation() *time.Location {
+	shanghaiLocOnce.Do(func() {
+		loc, err := time.LoadLocation("Asia/Shanghai")
+		if err != nil {
+			loc = time.FixedZone("CST", 8*3600)
+		}
+		shanghaiLoc = loc
+	})
+	return shanghaiLoc
 }
 
 func newStateStore(stateDir, instanceID string) *stateStore {
@@ -44,6 +61,7 @@ func newStateStore(stateDir, instanceID string) *stateStore {
 			Unlocked:   make(map[string]UnlockedShareRecord),
 			DailySpent: make(map[string]int),
 		},
+		unlockedByID: make(map[int64]UnlockedShareRecord),
 	}
 	cleanDir := strings.TrimSpace(stateDir)
 	if cleanDir != "" {
@@ -91,7 +109,20 @@ func (s *stateStore) loadLocked() {
 	if parsed.DailySpent == nil {
 		parsed.DailySpent = make(map[string]int)
 	}
+	byID := make(map[int64]UnlockedShareRecord, len(parsed.Unlocked))
+	for k, rec := range parsed.Unlocked {
+		id := rec.ShareID
+		if id <= 0 {
+			if parsedID, parseErr := strconv.ParseInt(strings.TrimSpace(k), 10, 64); parseErr == nil {
+				id = parsedID
+			}
+		}
+		if id > 0 && strings.TrimSpace(rec.URL) != "" {
+			byID[id] = rec
+		}
+	}
 	s.data = parsed
+	s.unlockedByID = byID
 }
 
 func (s *stateStore) saveLocked() {
@@ -99,7 +130,7 @@ func (s *stateStore) saveLocked() {
 		return
 	}
 	_ = os.MkdirAll(filepath.Dir(s.path), 0o755)
-	raw, err := json.MarshalIndent(s.data, "", "  ")
+	raw, err := json.Marshal(s.data)
 	if err != nil {
 		return
 	}
@@ -111,20 +142,16 @@ func (s *stateStore) saveLocked() {
 }
 
 func shanghaiDateKey(now time.Time) string {
-	loc, err := time.LoadLocation("Asia/Shanghai")
-	if err != nil {
-		loc = time.FixedZone("CST", 8*3600)
-	}
-	return now.In(loc).Format("2006-01-02")
+	return now.In(shanghaiLocation()).Format("2006-01-02")
 }
 
 func (s *stateStore) GetUnlocked(shareID int64) (UnlockedShareRecord, bool) {
 	if shareID <= 0 {
 		return UnlockedShareRecord{}, false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rec, ok := s.data.Unlocked[strconv.FormatInt(shareID, 10)]
+	s.mu.RLock()
+	rec, ok := s.unlockedByID[shareID]
+	s.mu.RUnlock()
 	if !ok || strings.TrimSpace(rec.URL) == "" {
 		return UnlockedShareRecord{}, false
 	}
@@ -140,10 +167,14 @@ func (s *stateStore) SaveUnlocked(rec UnlockedShareRecord, now time.Time) {
 	if s.data.Unlocked == nil {
 		s.data.Unlocked = make(map[string]UnlockedShareRecord)
 	}
+	if s.unlockedByID == nil {
+		s.unlockedByID = make(map[int64]UnlockedShareRecord)
+	}
 	if rec.UnlockedAt == 0 {
 		rec.UnlockedAt = now.Unix()
 	}
 	s.data.Unlocked[strconv.FormatInt(rec.ShareID, 10)] = rec
+	s.unlockedByID[rec.ShareID] = rec
 	if rec.CostPoints > 0 {
 		if s.data.DailySpent == nil {
 			s.data.DailySpent = make(map[string]int)
@@ -165,14 +196,14 @@ func (s *stateStore) pruneDailySpentLocked(now time.Time) {
 }
 
 func (s *stateStore) TodaySpent(now time.Time) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.data.DailySpent[shanghaiDateKey(now)]
 }
 
 func (s *stateStore) UnlockedCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return len(s.data.Unlocked)
 }
 
@@ -181,13 +212,14 @@ func (s *stateStore) ClearUnlocked() int {
 	defer s.mu.Unlock()
 	n := len(s.data.Unlocked)
 	s.data.Unlocked = make(map[string]UnlockedShareRecord)
+	s.unlockedByID = make(map[int64]UnlockedShareRecord)
 	s.saveLocked()
 	return n
 }
 
 func (s *stateStore) GetCheckinState() (lastDate, lastResult string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.data.LastCheckinDate, s.data.LastCheckinResult
 }
 
@@ -200,14 +232,14 @@ func (s *stateStore) SaveCheckinResult(dateKey, result string) {
 }
 
 func (s *stateStore) GetSavedAuthToken() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return strings.TrimSpace(s.data.AuthToken)
 }
 
 func (s *stateStore) GetSavedAuthTokenFor(email string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	tok := strings.TrimSpace(s.data.AuthToken)
 	if tok == "" {
 		return ""

@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
@@ -30,8 +31,9 @@ const (
 )
 
 var (
-	mikanHashRE = regexp.MustCompile(`(?i)/([0-9a-f]{40})\.torrent(?:[?#]|$)`)
-	sizeRE      = regexp.MustCompile(`(?i)^\s*([0-9]+(?:\.[0-9]+)?)\s*([kmgtpe]?i?b)\s*$`)
+	mikanHashRE     = regexp.MustCompile(`(?i)/([0-9a-f]{40})\.torrent(?:[?#]|$)`)
+	animeFreeFactor = 0.0
+	animeNoHR       = false
 )
 
 type sitePreset struct {
@@ -194,9 +196,10 @@ func (p *animePlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceCon
 	}
 
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.MaxIdleConns = 16
-	tr.MaxIdleConnsPerHost = 8
-	tr.IdleConnTimeout = 60 * time.Second
+	tr.MaxIdleConns = 32
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.ForceAttemptHTTP2 = true
 	if cfg.InsecureTLS {
 		if tr.TLSClientConfig == nil {
 			tr.TLSClientConfig = &tls.Config{}
@@ -243,6 +246,7 @@ func (p *animePlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceCon
 		providerLabel:   providerLabel,
 		proxySource:     proxySource,
 		userAgent:       "Hexgate-AnimeBT/1.0",
+		rssCache:        make(map[string]cachedRSSFeed),
 		client: &http.Client{
 			Transport: tr,
 			Timeout:   timeout,
@@ -259,6 +263,14 @@ func (p *animePlugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceCon
 	}, nil
 }
 
+type cachedRSSFeed struct {
+	etag         string
+	lastModified string
+	rawCount     int
+	items        []vfsplugin.SourceItem
+	fetchedAt    time.Time
+}
+
 type animeInstance struct {
 	vfsplugin.BaseNonStorageInstance
 	site            string
@@ -273,6 +285,9 @@ type animeInstance struct {
 	proxySource     string
 	userAgent       string
 	client          *http.Client
+
+	rssCacheMu sync.RWMutex
+	rssCache   map[string]cachedRSSFeed
 }
 
 func (a *animeInstance) Close() error {
@@ -298,7 +313,7 @@ func (a *animeInstance) LoginCheck(ctx context.Context) error {
 func (a *animeInstance) DiagnoseSource(ctx context.Context) (*vfsplugin.SourceDiagnoseResponse, error) {
 	start := time.Now()
 	targetURL := a.buildFeedURL()
-	rawCount, items, err := a.fetchAndParseRSS(ctx, targetURL, 10)
+	rawCount, items, err := a.fetchAndParseRSS(ctx, targetURL, 10, true)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
 		return &vfsplugin.SourceDiagnoseResponse{
@@ -331,7 +346,7 @@ func (a *animeInstance) FetchFeed(ctx context.Context, req vfsplugin.SourceFeedR
 	if limit <= 0 {
 		limit = 50
 	}
-	_, items, err := a.fetchAndParseRSS(ctx, a.buildFeedURL(), limit)
+	_, items, err := a.fetchAndParseRSS(ctx, a.buildFeedURL(), limit, false)
 	if err != nil {
 		return nil, err
 	}
@@ -357,7 +372,7 @@ func (a *animeInstance) SearchSources(ctx context.Context, req vfsplugin.SourceS
 		limit = 40
 	}
 	targetURL := a.buildSearchURL(q)
-	_, items, err := a.fetchAndParseRSS(ctx, targetURL, limit)
+	_, items, err := a.fetchAndParseRSS(ctx, targetURL, limit, false)
 	if err != nil {
 		return nil, err
 	}
@@ -473,16 +488,6 @@ func (a *animeInstance) buildSearchURL(query string) string {
 	}
 }
 
-type rssDocument struct {
-	XMLName xml.Name   `xml:"rss"`
-	Channel rssChannel `xml:"channel"`
-}
-
-type rssChannel struct {
-	Title string    `xml:"title"`
-	Items []rssItem `xml:"item"`
-}
-
 type mikanTorrentMeta struct {
 	Link          string `xml:"link"`
 	ContentLength string `xml:"contentLength"`
@@ -496,64 +501,66 @@ type rssEnclosure struct {
 }
 
 type rssItem struct {
-	Title       string            `xml:"title"`
-	GUID        string            `xml:"guid"`
-	Link        string            `xml:"link"`
-	Author      string            `xml:"author"`
-	PubDate     string            `xml:"pubDate"`
-	Description string            `xml:"description"`
-	Category    []string          `xml:"category"`
-	Enclosure   []rssEnclosure    `xml:"enclosure"`
-	Torrent     *mikanTorrentMeta `xml:"torrent"`
+	Title     string            `xml:"title"`
+	GUID      string            `xml:"guid"`
+	Link      string            `xml:"link"`
+	Author    string            `xml:"author"`
+	PubDate   string            `xml:"pubDate"`
+	Category  []string          `xml:"category"`
+	Enclosure []rssEnclosure    `xml:"enclosure"`
+	Torrent   *mikanTorrentMeta `xml:"torrent"`
 	// Nyaa namespace elements (xmlns:nyaa="https://nyaa.si/xmlns/nyaa")
 	NyaaSeeders    string `xml:"seeders"`
 	NyaaLeechers   string `xml:"leechers"`
-	NyaaDownloads  string `xml:"downloads"`
 	NyaaInfoHash   string `xml:"infoHash"`
 	NyaaCategoryID string `xml:"categoryId"`
 	NyaaCategory   string `xml:"https://nyaa.si/xmlns/nyaa category"`
 	NyaaSize       string `xml:"size"`
-	NyaaTrusted    string `xml:"trusted"`
-	NyaaRemake     string `xml:"remake"`
 }
 
-func (a *animeInstance) fetchAndParseRSS(ctx context.Context, targetURL string, limit int) (int, []vfsplugin.SourceItem, error) {
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return 0, nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "创建请求失败: %v", err)
+func (a *animeInstance) parseRSSStream(r io.Reader, limit int, countAll bool) (int, []vfsplugin.SourceItem, error) {
+	dec := xml.NewDecoder(r)
+	rawCount := 0
+	initCap := 16
+	if limit > 0 && limit < 128 {
+		initCap = limit
 	}
-	httpReq.Header.Set("User-Agent", a.userAgent)
-	httpReq.Header.Set("Accept", "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8")
+	out := make([]vfsplugin.SourceItem, 0, initCap)
+	sawRSS := false
 
-	resp, err := a.client.Do(httpReq)
-	if err != nil {
-		return 0, nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "请求 %s RSS 失败: %v", a.preset.DisplayName, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return 0, nil, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "站点拒绝访问: HTTP %d（可尝试切换镜像或配置代理）", resp.StatusCode)
-	}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return 0, nil, vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "触发站点限流: HTTP 429")
-	}
-	if resp.StatusCode >= 400 {
-		return 0, nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "站点返回 HTTP %d", resp.StatusCode)
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
-	if err != nil {
-		return 0, nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "读取 RSS 响应失败: %v", err)
-	}
-
-	var doc rssDocument
-	if err := xml.Unmarshal(raw, &doc); err != nil {
-		return 0, nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "解析 RSS XML 失败（请检查地址、镜像或代理是否返回了验证页）: %v", err)
-	}
-
-	rawCount := len(doc.Channel.Items)
-	out := make([]vfsplugin.SourceItem, 0, min(rawCount, max(limit, 16)))
-	for _, ri := range doc.Channel.Items {
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return 0, nil, err
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		if se.Name.Local == "rss" {
+			sawRSS = true
+			continue
+		}
+		if se.Name.Local != "item" {
+			continue
+		}
+		rawCount++
+		if limit > 0 && len(out) >= limit {
+			if !countAll {
+				break
+			}
+			if err := dec.Skip(); err != nil {
+				return 0, nil, err
+			}
+			continue
+		}
+		var ri rssItem
+		if err := dec.DecodeElement(&ri, &se); err != nil {
+			return 0, nil, err
+		}
 		if !a.matchesFilter(ri) {
 			continue
 		}
@@ -562,14 +569,104 @@ func (a *animeInstance) fetchAndParseRSS(ctx context.Context, targetURL string, 
 			continue
 		}
 		out = append(out, item)
-		if limit > 0 && len(out) >= limit {
+		if !countAll && limit > 0 && len(out) >= limit {
 			break
 		}
+	}
+	if !sawRSS {
+		return 0, nil, fmt.Errorf("missing <rss> root element")
+	}
+	return rawCount, out, nil
+}
+
+func (a *animeInstance) fetchAndParseRSS(ctx context.Context, targetURL string, limit int, countAll bool) (int, []vfsplugin.SourceItem, error) {
+	var cached cachedRSSFeed
+	var hasCached bool
+	a.rssCacheMu.RLock()
+	if a.rssCache != nil {
+		cached, hasCached = a.rssCache[targetURL]
+	}
+	a.rssCacheMu.RUnlock()
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return 0, nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "创建请求失败: %v", err)
+	}
+	httpReq.Header.Set("User-Agent", a.userAgent)
+	httpReq.Header.Set("Accept", "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8")
+	if hasCached {
+		if cached.etag != "" {
+			httpReq.Header.Set("If-None-Match", cached.etag)
+		}
+		if cached.lastModified != "" {
+			httpReq.Header.Set("If-Modified-Since", cached.lastModified)
+		}
+	}
+
+	resp, err := a.client.Do(httpReq)
+	if err != nil {
+		return 0, nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "请求 %s RSS 失败: %v", a.preset.DisplayName, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotModified && hasCached {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		items := cached.items
+		if limit > 0 && len(items) > limit {
+			items = items[:limit]
+		}
+		cloned := make([]vfsplugin.SourceItem, len(items))
+		copy(cloned, items)
+		return cached.rawCount, cloned, nil
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
+		return 0, nil, vfsplugin.NewError(vfsplugin.ErrCodeAuth, "站点拒绝访问: HTTP %d（可尝试切换镜像或配置代理）", resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
+		return 0, nil, vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "触发站点限流: HTTP 429")
+	}
+	if resp.StatusCode >= 400 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
+		return 0, nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "站点返回 HTTP %d", resp.StatusCode)
+	}
+
+	rawCount, out, err := a.parseRSSStream(io.LimitReader(resp.Body, 16*1024*1024), limit, countAll)
+	if err != nil {
+		return 0, nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "解析 RSS XML 失败（请检查地址、镜像或代理是否返回了验证页）: %v", err)
+	}
+	// Drain any remaining unread bytes cleanly if early-stopped so HTTP keep-alive can reuse the connection.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256<<10))
+
+	etag := strings.TrimSpace(resp.Header.Get("ETag"))
+	lastMod := strings.TrimSpace(resp.Header.Get("Last-Modified"))
+	if etag != "" || lastMod != "" {
+		stored := make([]vfsplugin.SourceItem, len(out))
+		copy(stored, out)
+		a.rssCacheMu.Lock()
+		if a.rssCache == nil {
+			a.rssCache = make(map[string]cachedRSSFeed)
+		}
+		if len(a.rssCache) >= 64 {
+			clear(a.rssCache)
+		}
+		a.rssCache[targetURL] = cachedRSSFeed{
+			etag:         etag,
+			lastModified: lastMod,
+			rawCount:     rawCount,
+			items:        stored,
+			fetchedAt:    time.Now(),
+		}
+		a.rssCacheMu.Unlock()
 	}
 	return rawCount, out, nil
 }
 
 func (a *animeInstance) matchesFilter(ri rssItem) bool {
+	if len(a.subgroups) == 0 && len(a.excludeKeywords) == 0 {
+		return true
+	}
 	haystack := strings.ToLower(strings.TrimSpace(ri.Title + " " + ri.Author))
 	if len(a.subgroups) > 0 {
 		matched := false
@@ -602,7 +699,8 @@ func (a *animeInstance) convertRSSItem(ri rssItem) vfsplugin.SourceItem {
 		}
 		if u := strings.TrimSpace(enc.URL); u != "" {
 			encType := strings.ToLower(strings.TrimSpace(enc.Type))
-			if strings.Contains(encType, "bittorrent") || strings.HasPrefix(strings.ToLower(u), "magnet:?") || strings.Contains(strings.ToLower(u), ".torrent") {
+			uLower := strings.ToLower(u)
+			if strings.Contains(encType, "bittorrent") || strings.HasPrefix(uLower, "magnet:?") || strings.Contains(uLower, ".torrent") {
 				dlURL = u
 				break
 			}
@@ -623,17 +721,18 @@ func (a *animeInstance) convertRSSItem(ri rssItem) vfsplugin.SourceItem {
 		}
 	}
 
+	guidTrimmed := strings.TrimSpace(ri.GUID)
+	linkTrimmed := strings.TrimSpace(ri.Link)
+	guidIsHTTP := len(guidTrimmed) >= 4 && strings.EqualFold(guidTrimmed[:4], "http")
 	detailURL := ""
-	if a.site == siteNyaa {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ri.GUID)), "http") {
-			detailURL = strings.TrimSpace(ri.GUID)
-		}
+	if a.site == siteNyaa && guidIsHTTP {
+		detailURL = guidTrimmed
 	}
-	if detailURL == "" && strings.TrimSpace(ri.Link) != "" && strings.TrimSpace(ri.Link) != dlURL {
-		detailURL = strings.TrimSpace(ri.Link)
+	if detailURL == "" && linkTrimmed != "" && linkTrimmed != dlURL {
+		detailURL = linkTrimmed
 	}
-	if detailURL == "" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(ri.GUID)), "http") {
-		detailURL = strings.TrimSpace(ri.GUID)
+	if detailURL == "" && guidIsHTTP {
+		detailURL = guidTrimmed
 	}
 
 	// Size resolution across Mikan (<torrent><contentLength>), enclosure length, and Nyaa (<nyaa:size>).
@@ -645,7 +744,7 @@ func (a *animeInstance) convertRSSItem(ri rssItem) vfsplugin.SourceItem {
 	}
 
 	sourceKind := "torrent"
-	if strings.HasPrefix(strings.ToLower(dlURL), "magnet:?") {
+	if len(dlURL) >= 8 && strings.EqualFold(dlURL[:8], "magnet:?") {
 		sourceKind = "magnet"
 	}
 
@@ -677,11 +776,7 @@ func (a *animeInstance) convertRSSItem(ri rssItem) vfsplugin.SourceItem {
 		pubAt = parseFlexiblePubDate(ri.Torrent.PubDate)
 	}
 
-	// Public BT trackers have no download ratio or H&R penalties.
-	freeFactor := 0.0
-	noHR := false
-
-	extID := strings.TrimSpace(ri.GUID)
+	extID := guidTrimmed
 	if extID == "" {
 		extID = infoHash
 	}
@@ -691,7 +786,7 @@ func (a *animeInstance) convertRSSItem(ri rssItem) vfsplugin.SourceItem {
 	}
 
 	subtitle := strings.TrimSpace(ri.Author)
-	if subtitle == "" && strings.TrimSpace(ri.NyaaCategory) != "" {
+	if subtitle == "" {
 		subtitle = strings.TrimSpace(ri.NyaaCategory)
 	}
 
@@ -709,8 +804,8 @@ func (a *animeInstance) convertRSSItem(ri rssItem) vfsplugin.SourceItem {
 		Seeders:        seeders,
 		Leechers:       leechers,
 		PublishedAt:    pubAt,
-		DownloadFactor: &freeFactor,
-		HitAndRun:      &noHR,
+		DownloadFactor: &animeFreeFactor,
+		HitAndRun:      &animeNoHR,
 	}
 }
 
@@ -776,15 +871,33 @@ func parsePositiveInt64(raw string) int64 {
 }
 
 func parseHumanSizeBytes(raw string) int64 {
-	m := sizeRE.FindStringSubmatch(raw)
-	if len(m) != 3 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
 		return 0
 	}
-	val, err := strconv.ParseFloat(m[1], 64)
+	numEnd := 0
+	dotSeen := false
+	for numEnd < len(s) {
+		c := s[numEnd]
+		if c >= '0' && c <= '9' {
+			numEnd++
+			continue
+		}
+		if c == '.' && !dotSeen && numEnd > 0 {
+			dotSeen = true
+			numEnd++
+			continue
+		}
+		break
+	}
+	if numEnd == 0 || s[numEnd-1] == '.' {
+		return 0
+	}
+	val, err := strconv.ParseFloat(s[:numEnd], 64)
 	if err != nil || val <= 0 {
 		return 0
 	}
-	unit := strings.ToLower(m[2])
+	unit := strings.ToLower(strings.TrimSpace(s[numEnd:]))
 	var mult float64
 	switch unit {
 	case "b":
@@ -811,26 +924,27 @@ func parseHumanSizeBytes(raw string) int64 {
 	return int64(math.Round(val * mult))
 }
 
+var animePubDateLayouts = [...]string{
+	time.RFC1123Z,
+	time.RFC1123,
+	time.RFC822Z,
+	time.RFC822,
+	time.RFC3339,
+	time.RFC3339Nano,
+	"2006-01-02T15:04:05.999999999",
+	"2006-01-02T15:04:05",
+	"2006-01-02 15:04:05 -0700",
+	"2006-01-02 15:04:05",
+	"Mon, 2 Jan 2006 15:04:05 -0700",
+	"Mon, 2 Jan 2006 15:04:05 MST",
+}
+
 func parseFlexiblePubDate(raw string) int64 {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0
 	}
-	layouts := []string{
-		time.RFC1123Z,
-		time.RFC1123,
-		time.RFC822Z,
-		time.RFC822,
-		time.RFC3339,
-		time.RFC3339Nano,
-		"2006-01-02T15:04:05.999999999",
-		"2006-01-02T15:04:05",
-		"2006-01-02 15:04:05 -0700",
-		"2006-01-02 15:04:05",
-		"Mon, 2 Jan 2006 15:04:05 -0700",
-		"Mon, 2 Jan 2006 15:04:05 MST",
-	}
-	for _, layout := range layouts {
+	for _, layout := range animePubDateLayouts {
 		if ts, err := time.Parse(layout, s); err == nil {
 			return ts.UTC().Unix()
 		}

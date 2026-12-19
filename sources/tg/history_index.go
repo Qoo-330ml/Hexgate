@@ -29,9 +29,17 @@ var (
 )
 
 type historyIndexStore struct {
-	mu     sync.Mutex
-	db     *sql.DB
-	dbPath string
+	mu         sync.RWMutex
+	db         *sql.DB
+	readDB     *sql.DB
+	dbPath     string
+	ftsEnabled bool
+}
+
+type channelUpsertBatch struct {
+	ChannelKey   string
+	ChannelLabel string
+	Items        []vfsplugin.SourceItem
 }
 
 type channelCursorState struct {
@@ -88,12 +96,12 @@ func openHistoryIndex(stateDir string) (*historyIndexStore, error) {
 		return nil, fmt.Errorf("创建索引目录失败: %w", err)
 	}
 	dbPath := filepath.Join(dir, historyIndexDBName)
-	dsn := dbPath + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+	dsn := dbPath + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("打开历史索引库失败: %w", err)
 	}
-	// SQLite WAL works best with a single writer/connection inside a plugin process.
+	// Single writer connection for SQLite WAL writes.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
@@ -105,7 +113,23 @@ func openHistoryIndex(stateDir string) (*historyIndexStore, error) {
 		_ = db.Close()
 		return nil, err
 	}
+
+	readDSN := dbPath + "?mode=ro&_pragma=busy_timeout(5000)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=query_only(ON)"
+	if rdb, rErr := sql.Open("sqlite", readDSN); rErr == nil {
+		rdb.SetMaxOpenConns(4)
+		rdb.SetMaxIdleConns(4)
+		store.readDB = rdb
+	} else {
+		store.readDB = db
+	}
 	return store, nil
+}
+
+func (s *historyIndexStore) queryDB() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
 }
 
 func (s *historyIndexStore) Close() error {
@@ -114,12 +138,20 @@ func (s *historyIndexStore) Close() error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.db == nil {
-		return nil
+	var firstErr error
+	if s.readDB != nil && s.readDB != s.db {
+		if err := s.readDB.Close(); err != nil {
+			firstErr = err
+		}
 	}
-	err := s.db.Close()
-	s.db = nil
-	return err
+	s.readDB = nil
+	if s.db != nil {
+		if err := s.db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		s.db = nil
+	}
+	return firstErr
 }
 
 func (s *historyIndexStore) initSchema() error {
@@ -164,11 +196,70 @@ CREATE TABLE IF NOT EXISTS tg_channel_cursors (
 	if err != nil {
 		return fmt.Errorf("初始化历史索引表失败: %w", err)
 	}
+	s.initFTS5()
 	return nil
+}
+
+func (s *historyIndexStore) initFTS5() {
+	const ftsDDL = `
+CREATE VIRTUAL TABLE IF NOT EXISTS tg_history_fts USING fts5(
+	search_text,
+	content='tg_history_items',
+	content_rowid='rowid',
+	tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS tg_history_items_ai AFTER INSERT ON tg_history_items BEGIN
+	INSERT INTO tg_history_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS tg_history_items_ad AFTER DELETE ON tg_history_items BEGIN
+	INSERT INTO tg_history_fts(tg_history_fts, rowid, search_text) VALUES ('delete', old.rowid, old.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS tg_history_items_au AFTER UPDATE OF search_text ON tg_history_items BEGIN
+	INSERT INTO tg_history_fts(tg_history_fts, rowid, search_text) VALUES ('delete', old.rowid, old.search_text);
+	INSERT INTO tg_history_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+END;
+`
+	if _, err := s.db.Exec(ftsDDL); err != nil {
+		s.ftsEnabled = false
+		return
+	}
+	var itemCount, ftsCount int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM tg_history_items`).Scan(&itemCount)
+	if itemCount > 0 {
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM tg_history_fts_docsize`).Scan(&ftsCount)
+		if ftsCount < itemCount {
+			if _, err := s.db.Exec(`INSERT INTO tg_history_fts(tg_history_fts) VALUES('rebuild')`); err != nil {
+				s.ftsEnabled = false
+				return
+			}
+		}
+	}
+	s.ftsEnabled = true
 }
 
 func (s *historyIndexStore) UpsertItems(ctx context.Context, channelKey, channelLabel string, items []vfsplugin.SourceItem) (int, error) {
 	if s == nil || len(items) == 0 {
+		return 0, nil
+	}
+	return s.UpsertChannelBatches(ctx, []channelUpsertBatch{{
+		ChannelKey:   channelKey,
+		ChannelLabel: channelLabel,
+		Items:        items,
+	}})
+}
+
+func (s *historyIndexStore) UpsertChannelBatches(ctx context.Context, batches []channelUpsertBatch) (int, error) {
+	if s == nil || len(batches) == 0 {
+		return 0, nil
+	}
+	hasItems := false
+	for _, b := range batches {
+		if len(b.Items) > 0 {
+			hasItems = true
+			break
+		}
+	}
+	if !hasItems {
 		return 0, nil
 	}
 	s.mu.Lock()
@@ -187,87 +278,10 @@ func (s *historyIndexStore) UpsertItems(ctx context.Context, channelKey, channel
 		}
 	}()
 
-	checkStmt, err := tx.PrepareContext(ctx, `SELECT 1 FROM tg_history_items WHERE external_id = ?`)
+	inserted, err := upsertBatchesInTx(ctx, tx, batches)
 	if err != nil {
-		return 0, err
+		return inserted, err
 	}
-	defer checkStmt.Close()
-
-	upsertStmt, err := tx.PrepareContext(ctx, `
-INSERT INTO tg_history_items (
-	external_id, channel_key, channel_label, msg_id, title, search_text,
-	provider, share_url, receive_code, detail_url, published_at,
-	tmdb_id, imdb_id, douban_id, item_json, indexed_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(external_id) DO UPDATE SET
-	channel_key = excluded.channel_key,
-	channel_label = excluded.channel_label,
-	msg_id = CASE WHEN excluded.msg_id > 0 THEN excluded.msg_id ELSE tg_history_items.msg_id END,
-	title = excluded.title,
-	search_text = excluded.search_text,
-	provider = excluded.provider,
-	share_url = excluded.share_url,
-	receive_code = CASE WHEN excluded.receive_code != '' THEN excluded.receive_code ELSE tg_history_items.receive_code END,
-	detail_url = CASE WHEN excluded.detail_url != '' THEN excluded.detail_url ELSE tg_history_items.detail_url END,
-	published_at = CASE WHEN excluded.published_at > 0 THEN excluded.published_at ELSE tg_history_items.published_at END,
-	tmdb_id = CASE WHEN excluded.tmdb_id > 0 THEN excluded.tmdb_id ELSE tg_history_items.tmdb_id END,
-	imdb_id = CASE WHEN excluded.imdb_id != '' THEN excluded.imdb_id ELSE tg_history_items.imdb_id END,
-	douban_id = CASE WHEN excluded.douban_id != '' THEN excluded.douban_id ELSE tg_history_items.douban_id END,
-	item_json = excluded.item_json,
-	indexed_at = excluded.indexed_at
-`)
-	if err != nil {
-		return 0, err
-	}
-	defer upsertStmt.Close()
-
-	now := time.Now().Unix()
-	inserted := 0
-	for _, it := range items {
-		extID := strings.TrimSpace(it.ExternalID)
-		if extID == "" {
-			continue
-		}
-		var exists int
-		if scanErr := checkStmt.QueryRowContext(ctx, extID).Scan(&exists); scanErr == sql.ErrNoRows {
-			inserted++
-		}
-		rawJSON, mErr := json.Marshal(it)
-		if mErr != nil {
-			continue
-		}
-		msgID := extractMsgIDFromDetailURL(it.DetailURL)
-		searchText := buildItemSearchText(it, channelLabel)
-		ck := strings.TrimSpace(channelKey)
-		if ck == "" {
-			ck = "unknown"
-		}
-		cl := strings.TrimSpace(channelLabel)
-		if cl == "" {
-			cl = ck
-		}
-		if _, err := upsertStmt.ExecContext(ctx,
-			extID,
-			ck,
-			cl,
-			msgID,
-			it.Title,
-			searchText,
-			normalizeProvider(it.Provider),
-			it.DownloadURL,
-			it.ReceiveCode,
-			it.DetailURL,
-			it.PublishedAt,
-			it.TMDBID,
-			strings.ToLower(strings.TrimSpace(it.IMDbID)),
-			strings.TrimSpace(it.DoubanID),
-			string(rawJSON),
-			now,
-		); err != nil {
-			return inserted, err
-		}
-	}
-
 	if err := tx.Commit(); err != nil {
 		return inserted, err
 	}
@@ -275,18 +289,167 @@ ON CONFLICT(external_id) DO UPDATE SET
 	return inserted, nil
 }
 
-func (s *historyIndexStore) GetCursor(ctx context.Context, channelKey string) (channelCursorState, bool, error) {
+func (s *historyIndexStore) UpsertItemsAndUpdateCursor(ctx context.Context, channelKey, channelLabel string, items []vfsplugin.SourceItem, upd channelCursorUpdate) (int, error) {
 	if s == nil {
-		return channelCursorState{}, false, nil
+		return 0, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
+		return 0, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	inserted := 0
+	if len(items) > 0 {
+		inserted, err = upsertBatchesInTx(ctx, tx, []channelUpsertBatch{{
+			ChannelKey:   channelKey,
+			ChannelLabel: channelLabel,
+			Items:        items,
+		}})
+		if err != nil {
+			return inserted, err
+		}
+	}
+	if strings.TrimSpace(upd.ChannelKey) != "" {
+		if err := updateCursorInExec(ctx, tx, upd); err != nil {
+			return inserted, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return inserted, err
+	}
+	tx = nil
+	return inserted, nil
+}
+
+func upsertBatchesInTx(ctx context.Context, tx *sql.Tx, batches []channelUpsertBatch) (int, error) {
+	insertStmt, err := tx.PrepareContext(ctx, `
+INSERT OR IGNORE INTO tg_history_items (
+	external_id, channel_key, channel_label, msg_id, title, search_text,
+	provider, share_url, receive_code, detail_url, published_at,
+	tmdb_id, imdb_id, douban_id, item_json, indexed_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`)
+	if err != nil {
+		return 0, err
+	}
+	defer insertStmt.Close()
+
+	var updateStmt *sql.Stmt
+	defer func() {
+		if updateStmt != nil {
+			_ = updateStmt.Close()
+		}
+	}()
+
+	now := time.Now().Unix()
+	inserted := 0
+	for _, batch := range batches {
+		if len(batch.Items) == 0 {
+			continue
+		}
+		ck := strings.TrimSpace(batch.ChannelKey)
+		if ck == "" {
+			ck = "unknown"
+		}
+		cl := strings.TrimSpace(batch.ChannelLabel)
+		if cl == "" {
+			cl = ck
+		}
+		for _, it := range batch.Items {
+			extID := strings.TrimSpace(it.ExternalID)
+			if extID == "" {
+				continue
+			}
+			rawJSON, mErr := json.Marshal(it)
+			if mErr != nil {
+				continue
+			}
+			msgID := extractMsgIDFromDetailURL(it.DetailURL)
+			searchText := buildItemSearchText(it, cl)
+			prov := normalizeProvider(it.Provider)
+			imdb := strings.ToLower(strings.TrimSpace(it.IMDbID))
+			douban := strings.TrimSpace(it.DoubanID)
+
+			res, err := insertStmt.ExecContext(ctx,
+				extID, ck, cl, msgID, it.Title, searchText,
+				prov, it.DownloadURL, it.ReceiveCode, it.DetailURL,
+				it.PublishedAt, it.TMDBID, imdb, douban, string(rawJSON), now,
+			)
+			if err != nil {
+				return inserted, err
+			}
+			if affected, _ := res.RowsAffected(); affected > 0 {
+				inserted++
+				continue
+			}
+			if updateStmt == nil {
+				updateStmt, err = tx.PrepareContext(ctx, `
+UPDATE tg_history_items SET
+	channel_key = ?,
+	channel_label = ?,
+	msg_id = CASE WHEN ? > 0 THEN ? ELSE msg_id END,
+	title = ?,
+	search_text = ?,
+	provider = ?,
+	share_url = ?,
+	receive_code = CASE WHEN ? != '' THEN ? ELSE receive_code END,
+	detail_url = CASE WHEN ? != '' THEN ? ELSE detail_url END,
+	published_at = CASE WHEN ? > 0 THEN ? ELSE published_at END,
+	tmdb_id = CASE WHEN ? > 0 THEN ? ELSE tmdb_id END,
+	imdb_id = CASE WHEN ? != '' THEN ? ELSE imdb_id END,
+	douban_id = CASE WHEN ? != '' THEN ? ELSE douban_id END,
+	item_json = ?,
+	indexed_at = ?
+WHERE external_id = ?
+`)
+				if err != nil {
+					return inserted, err
+				}
+			}
+			if _, err := updateStmt.ExecContext(ctx,
+				ck, cl,
+				msgID, msgID,
+				it.Title, searchText, prov, it.DownloadURL,
+				it.ReceiveCode, it.ReceiveCode,
+				it.DetailURL, it.DetailURL,
+				it.PublishedAt, it.PublishedAt,
+				it.TMDBID, it.TMDBID,
+				imdb, imdb,
+				douban, douban,
+				string(rawJSON), now,
+				extID,
+			); err != nil {
+				return inserted, err
+			}
+		}
+	}
+	return inserted, nil
+}
+
+func (s *historyIndexStore) GetCursor(ctx context.Context, channelKey string) (channelCursorState, bool, error) {
+	if s == nil {
+		return channelCursorState{}, false, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	qdb := s.queryDB()
+	if qdb == nil {
 		return channelCursorState{}, false, nil
 	}
 	var st channelCursorState
 	var exhausted int
-	err := s.db.QueryRowContext(ctx, `
+	err := qdb.QueryRowContext(ctx, `
 SELECT channel_key, channel_label, oldest_msg_id, newest_msg_id, scanned_messages, exhausted, last_backfill_at, last_error
 FROM tg_channel_cursors WHERE channel_key = ?
 `, strings.TrimSpace(channelKey)).Scan(
@@ -303,6 +466,11 @@ FROM tg_channel_cursors WHERE channel_key = ?
 	return st, true, nil
 }
 
+type sqlQueryExecer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
 func (s *historyIndexStore) UpdateCursor(ctx context.Context, upd channelCursorUpdate) error {
 	if s == nil || strings.TrimSpace(upd.ChannelKey) == "" {
 		return nil
@@ -312,11 +480,14 @@ func (s *historyIndexStore) UpdateCursor(ctx context.Context, upd channelCursorU
 	if s.db == nil {
 		return nil
 	}
+	return updateCursorInExec(ctx, s.db, upd)
+}
 
+func updateCursorInExec(ctx context.Context, execer sqlQueryExecer, upd channelCursorUpdate) error {
 	var oldMin, oldMax, oldScanned, oldExhausted int
 	var oldLastAt int64
 	var oldLabel, oldErr string
-	rowErr := s.db.QueryRowContext(ctx, `
+	rowErr := execer.QueryRowContext(ctx, `
 SELECT channel_label, oldest_msg_id, newest_msg_id, scanned_messages, exhausted, last_backfill_at, last_error
 FROM tg_channel_cursors WHERE channel_key = ?
 `, upd.ChannelKey).Scan(&oldLabel, &oldMin, &oldMax, &oldScanned, &oldExhausted, &oldLastAt, &oldErr)
@@ -356,7 +527,7 @@ FROM tg_channel_cursors WHERE channel_key = ?
 	}
 
 	if rowErr == sql.ErrNoRows {
-		_, err := s.db.ExecContext(ctx, `
+		_, err := execer.ExecContext(ctx, `
 INSERT INTO tg_channel_cursors (
 	channel_key, channel_label, oldest_msg_id, newest_msg_id,
 	scanned_messages, exhausted, last_backfill_at, last_error
@@ -367,7 +538,7 @@ INSERT INTO tg_channel_cursors (
 	if rowErr != nil {
 		return rowErr
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := execer.ExecContext(ctx, `
 UPDATE tg_channel_cursors SET
 	channel_label = ?,
 	oldest_msg_id = ?,
@@ -405,15 +576,21 @@ func (s *historyIndexStore) ResetCursors(ctx context.Context, channelKeys []stri
 	return err
 }
 
+func ftsTrigramQuote(s string) string {
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+}
+
 func (s *historyIndexStore) Search(ctx context.Context, opts historySearchOptions) ([]vfsplugin.SourceItem, error) {
 	if s == nil {
 		return nil, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	qdb := s.queryDB()
+	if qdb == nil {
 		return nil, nil
 	}
+	useFTS := s.ftsEnabled
 
 	limit := opts.Limit
 	if limit <= 0 {
@@ -469,7 +646,7 @@ func (s *historyIndexStore) Search(ctx context.Context, opts historySearchOption
 		}
 		sqlStr := "SELECT external_id, item_json FROM tg_history_items" + where + " ORDER BY published_at DESC LIMIT ?"
 		args = append(args, rowLimit)
-		rows, err := s.db.QueryContext(ctx, sqlStr, args...)
+		rows, err := qdb.QueryContext(ctx, sqlStr, args...)
 		if err != nil {
 			return err
 		}
@@ -479,13 +656,15 @@ func (s *historyIndexStore) Search(ctx context.Context, opts historySearchOption
 			if err := rows.Scan(&extID, &itemJSON); err != nil {
 				continue
 			}
+			// Skip JSON unmarshaling if this item is already matched with an equal or higher score.
+			if prev, ok := results[extID]; ok && prev.score >= boost {
+				continue
+			}
 			var item vfsplugin.SourceItem
 			if err := json.Unmarshal([]byte(itemJSON), &item); err != nil {
 				continue
 			}
-			if prev, ok := results[extID]; !ok || boost > prev.score {
-				results[extID] = scoredItem{item: item, score: boost}
-			}
+			results[extID] = scoredItem{item: item, score: boost}
 		}
 		return rows.Err()
 	}
@@ -523,25 +702,45 @@ func (s *historyIndexStore) Search(ctx context.Context, opts historySearchOption
 			boost = 20
 		}
 
-		// Exact normalized substring match
-		if err := runQuery("search_text LIKE ? ESCAPE '\\'", []any{"%" + escapeLike(norm) + "%"}, boost+10, limit*2); err != nil {
-			return nil, err
+		// Exact normalized substring match (FTS5 trigram when >= 3 runes, LIKE fallback for 1-2 runes)
+		if useFTS && len([]rune(norm)) >= 3 {
+			if err := runQuery("rowid IN (SELECT rowid FROM tg_history_fts WHERE tg_history_fts MATCH ?)", []any{ftsTrigramQuote(norm)}, boost+10, limit*2); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := runQuery("search_text LIKE ? ESCAPE '\\'", []any{"%" + escapeLike(norm) + "%"}, boost+10, limit*2); err != nil {
+				return nil, err
+			}
 		}
 
 		// Tokenized AND match (handles space/punctuation differences like "三体 2023" matching "三体 (2023)")
 		tokens := strings.Fields(norm)
 		if len(tokens) > 1 {
-			var tokConds []string
+			var ftsParts []string
+			var likeConds []string
 			var tokArgs []any
 			for _, tk := range tokens {
-				if len([]rune(tk)) == 0 {
+				nRunes := len([]rune(tk))
+				if nRunes == 0 {
 					continue
 				}
-				tokConds = append(tokConds, "search_text LIKE ? ESCAPE '\\'")
-				tokArgs = append(tokArgs, "%"+escapeLike(tk)+"%")
+				if useFTS && nRunes >= 3 {
+					ftsParts = append(ftsParts, ftsTrigramQuote(tk))
+				} else {
+					likeConds = append(likeConds, "search_text LIKE ? ESCAPE '\\'")
+					tokArgs = append(tokArgs, "%"+escapeLike(tk)+"%")
+				}
 			}
-			if len(tokConds) > 0 {
-				if err := runQuery("("+strings.Join(tokConds, " AND ")+")", tokArgs, boost, limit*2); err != nil {
+			var combinedConds []string
+			var combinedArgs []any
+			if len(ftsParts) > 0 {
+				combinedConds = append(combinedConds, "rowid IN (SELECT rowid FROM tg_history_fts WHERE tg_history_fts MATCH ?)")
+				combinedArgs = append(combinedArgs, strings.Join(ftsParts, " AND "))
+			}
+			combinedConds = append(combinedConds, likeConds...)
+			combinedArgs = append(combinedArgs, tokArgs...)
+			if len(combinedConds) > 0 {
+				if err := runQuery("("+strings.Join(combinedConds, " AND ")+")", combinedArgs, boost, limit*2); err != nil {
 					return nil, err
 				}
 			}
@@ -583,9 +782,10 @@ func (s *historyIndexStore) Stats(ctx context.Context, filterChannelKeys []strin
 	if s == nil {
 		return &historyIndexStats{ProviderCounts: map[string]int{}}, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	qdb := s.queryDB()
+	if qdb == nil {
 		return &historyIndexStats{ProviderCounts: map[string]int{}}, nil
 	}
 
@@ -606,7 +806,7 @@ func (s *historyIndexStore) Stats(ctx context.Context, filterChannelKeys []strin
 	}
 
 	var minPub, maxPub sql.NullInt64
-	if err := s.db.QueryRowContext(ctx,
+	if err := qdb.QueryRowContext(ctx,
 		"SELECT COUNT(*), COUNT(DISTINCT channel_key), MIN(CASE WHEN published_at > 0 THEN published_at END), MAX(published_at) FROM tg_history_items"+where,
 		args...,
 	).Scan(&st.TotalItems, &st.TotalChannels, &minPub, &maxPub); err != nil {
@@ -619,7 +819,7 @@ func (s *historyIndexStore) Stats(ctx context.Context, filterChannelKeys []strin
 		st.NewestPublished = maxPub.Int64
 	}
 
-	pRows, err := s.db.QueryContext(ctx, "SELECT provider, COUNT(*) FROM tg_history_items"+where+" GROUP BY provider", args...)
+	pRows, err := qdb.QueryContext(ctx, "SELECT provider, COUNT(*) FROM tg_history_items"+where+" GROUP BY provider", args...)
 	if err == nil {
 		defer pRows.Close()
 		for pRows.Next() {
@@ -634,7 +834,7 @@ func (s *historyIndexStore) Stats(ctx context.Context, filterChannelKeys []strin
 	// Per-channel item counts merged with cursor state.
 	itemCounts := make(map[string]int)
 	labelsByKey := make(map[string]string)
-	cRows, err := s.db.QueryContext(ctx, "SELECT channel_key, MAX(channel_label), COUNT(*) FROM tg_history_items"+where+" GROUP BY channel_key", args...)
+	cRows, err := qdb.QueryContext(ctx, "SELECT channel_key, MAX(channel_label), COUNT(*) FROM tg_history_items"+where+" GROUP BY channel_key", args...)
 	if err == nil {
 		defer cRows.Close()
 		for cRows.Next() {
@@ -648,7 +848,7 @@ func (s *historyIndexStore) Stats(ctx context.Context, filterChannelKeys []strin
 	}
 
 	cursorMap := make(map[string]channelCursorState)
-	curRows, err := s.db.QueryContext(ctx, `
+	curRows, err := qdb.QueryContext(ctx, `
 SELECT channel_key, channel_label, oldest_msg_id, newest_msg_id, scanned_messages, exhausted, last_backfill_at, last_error
 FROM tg_channel_cursors`+where, args...)
 	if err == nil {

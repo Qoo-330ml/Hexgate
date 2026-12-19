@@ -46,26 +46,35 @@ func parseExternalID(raw string) (shareID int64, resourceID int64, ok bool) {
 	return sid, rid, true
 }
 
-func (i *dian115Instance) rememberShare(sh portalShare, fallbackResourceID int64) {
-	rid := int64(sh.ResourceID)
-	if rid <= 0 {
-		rid = fallbackResourceID
+func (i *dian115Instance) rememberShares(shares []portalShare, fallbackResourceID int64) {
+	if len(shares) == 0 {
+		return
 	}
 	i.knownMu.Lock()
 	if i.knownShares == nil {
-		i.knownShares = make(map[int64]knownShareMeta)
+		i.knownShares = make(map[int64]knownShareMeta, len(shares))
 	}
 	// Keep memory bounded.
-	if len(i.knownShares) > 4096 {
-		i.knownShares = make(map[int64]knownShareMeta)
+	if len(i.knownShares)+len(shares) > 4096 {
+		i.knownShares = make(map[int64]knownShareMeta, len(shares))
 	}
-	i.knownShares[int64(sh.ID)] = knownShareMeta{
-		ShareID:     int64(sh.ID),
-		ResourceID:  rid,
-		ShareKind:   strings.ToLower(strings.TrimSpace(string(sh.ShareKind))),
-		OfflineType: strings.ToLower(strings.TrimSpace(string(sh.OfflineType))),
-		UnlockCost:  int(sh.UnlockCost),
-		IsUnlocked:  bool(sh.IsUnlocked),
+	for _, sh := range shares {
+		shareID := int64(sh.ID)
+		if shareID <= 0 || isInactiveShareStatus(string(sh.Status)) {
+			continue
+		}
+		rid := int64(sh.ResourceID)
+		if rid <= 0 {
+			rid = fallbackResourceID
+		}
+		i.knownShares[shareID] = knownShareMeta{
+			ShareID:     shareID,
+			ResourceID:  rid,
+			ShareKind:   strings.ToLower(strings.TrimSpace(string(sh.ShareKind))),
+			OfflineType: strings.ToLower(strings.TrimSpace(string(sh.OfflineType))),
+			UnlockCost:  int(sh.UnlockCost),
+			IsUnlocked:  bool(sh.IsUnlocked),
+		}
 	}
 	i.knownMu.Unlock()
 }
@@ -114,7 +123,9 @@ func (i *dian115Instance) SearchSources(ctx context.Context, req vfsplugin.Sourc
 		}
 	}
 
-	items := make([]vfsplugin.SourceItem, 0, len(detail.Shares))
+	i.rememberShares(detail.Shares, int64(detail.Resource.ID))
+
+	items := make([]vfsplugin.SourceItem, 0, min(len(detail.Shares), limit))
 	for _, sh := range detail.Shares {
 		shareID := int64(sh.ID)
 		if shareID <= 0 {
@@ -123,7 +134,6 @@ func (i *dian115Instance) SearchSources(ctx context.Context, req vfsplugin.Sourc
 		if isInactiveShareStatus(string(sh.Status)) {
 			continue
 		}
-		i.rememberShare(sh, int64(detail.Resource.ID))
 
 		sourceKind, provider := classifyPortalShare(sh)
 		if sourceKind == "" {
@@ -465,19 +475,20 @@ func buildShareTitleAndSubtitle(res portalResource, sh portalShare, mediaType st
 	return title, strings.Join(subParts, " · ")
 }
 
+var portalTimeLayouts = [...]string{
+	time.RFC3339,
+	time.RFC3339Nano,
+	"2006-01-02 15:04:05",
+	"2006-01-02T15:04:05",
+	"2006-01-02",
+}
+
 func parsePortalTimestamp(raw string) int64 {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0
 	}
-	layouts := []string{
-		time.RFC3339,
-		time.RFC3339Nano,
-		"2006-01-02 15:04:05",
-		"2006-01-02T15:04:05",
-		"2006-01-02",
-	}
-	for _, layout := range layouts {
+	for _, layout := range portalTimeLayouts {
 		if t, err := time.Parse(layout, s); err == nil {
 			return t.Unix()
 		}

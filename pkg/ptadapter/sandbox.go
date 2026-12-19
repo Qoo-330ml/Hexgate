@@ -3,16 +3,19 @@ package ptadapter
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	neturl "net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +39,71 @@ var forbiddenManualHeaders = map[string]struct{}{
 	"authorization":       {},
 	"x-api-key":           {},
 	"proxy-authorization": {},
+}
+
+const (
+	maxCompiledPrograms  = 256
+	maxCompiledSelectors = 512
+)
+
+var (
+	defaultSandboxTransport = func() *http.Transport {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.MaxIdleConns = 64
+		tr.MaxIdleConnsPerHost = 16
+		tr.IdleConnTimeout = 90 * time.Second
+		tr.ForceAttemptHTTP2 = true
+		return tr
+	}()
+
+	programCacheMu sync.RWMutex
+	programCache   = make(map[[32]byte]*goja.Program)
+
+	selectorCacheMu sync.RWMutex
+	selectorCache   = make(map[string]cascadia.Selector)
+)
+
+func getCompiledProgram(id, script string) (*goja.Program, error) {
+	sum := sha256.Sum256([]byte(script))
+	programCacheMu.RLock()
+	if prog, ok := programCache[sum]; ok {
+		programCacheMu.RUnlock()
+		return prog, nil
+	}
+	programCacheMu.RUnlock()
+
+	prog, err := goja.Compile(id+".js", script, false)
+	if err != nil {
+		return nil, err
+	}
+	programCacheMu.Lock()
+	if len(programCache) >= maxCompiledPrograms {
+		clear(programCache)
+	}
+	programCache[sum] = prog
+	programCacheMu.Unlock()
+	return prog, nil
+}
+
+func compileCSSSelector(selector string) (cascadia.Selector, error) {
+	selectorCacheMu.RLock()
+	if sel, ok := selectorCache[selector]; ok {
+		selectorCacheMu.RUnlock()
+		return sel, nil
+	}
+	selectorCacheMu.RUnlock()
+
+	sel, err := cascadia.Compile(selector)
+	if err != nil {
+		return nil, err
+	}
+	selectorCacheMu.Lock()
+	if len(selectorCache) >= maxCompiledSelectors {
+		clear(selectorCache)
+	}
+	selectorCache[selector] = sel
+	selectorCacheMu.Unlock()
+	return sel, nil
 }
 
 // RuntimeOptions 控制沙箱单次执行的 HTTP 客户端、基础地址与安全超时。
@@ -90,7 +158,7 @@ func newSandboxHTTPState(pkg *AdapterPackage, opts RuntimeOptions) *sandboxHTTPS
 		transport = baseClient.Transport
 	}
 	if transport == nil {
-		transport = http.DefaultTransport
+		transport = defaultSandboxTransport
 	}
 
 	st := &sandboxHTTPState{
@@ -387,7 +455,11 @@ func Execute(ctx context.Context, pkg *AdapterPackage, operation string, input E
 		return nil, err
 	}
 
-	if _, err := vm.RunString(pkg.Script); err != nil {
+	prog, err := getCompiledProgram(pkg.ID, pkg.Script)
+	if err != nil {
+		return nil, sanitizeScriptError(err)
+	}
+	if _, err := vm.RunProgram(prog); err != nil {
 		return nil, sanitizeScriptError(err)
 	}
 
@@ -448,6 +520,9 @@ func ExecuteItems(ctx context.Context, pkg *AdapterPackage, operation string, in
 			raw = inner
 		}
 	}
+	if items, ok := decodeAdapterItemsDirect(raw); ok {
+		return items, nil
+	}
 	b, err := json.Marshal(raw)
 	if err != nil {
 		return nil, fmt.Errorf("序列化脚本返回列表失败: %w", err)
@@ -464,6 +539,9 @@ func ExecuteDownload(ctx context.Context, pkg *AdapterPackage, input ExecutionIn
 	raw, err := Execute(ctx, pkg, "download", input, opts)
 	if err != nil {
 		return nil, err
+	}
+	if out, ok := decodeAdapterDownloadDirect(raw); ok {
+		return out, nil
 	}
 	b, err := json.Marshal(raw)
 	if err != nil {
@@ -482,6 +560,9 @@ func ExecuteProfile(ctx context.Context, pkg *AdapterPackage, opts RuntimeOption
 	if err != nil {
 		return nil, err
 	}
+	if out, ok := decodeAdapterProfileDirect(raw); ok {
+		return out, nil
+	}
 	b, err := json.Marshal(raw)
 	if err != nil {
 		return nil, fmt.Errorf("序列化站点资料失败: %w", err)
@@ -491,6 +572,192 @@ func ExecuteProfile(ctx context.Context, pkg *AdapterPackage, opts RuntimeOption
 		return nil, fmt.Errorf("profile 返回格式不符合契约: %w", err)
 	}
 	return &out, nil
+}
+
+func mapGetString(m map[string]any, key string) (string, bool) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return "", true
+	}
+	s, ok := v.(string)
+	return s, ok
+}
+
+func mapGetBool(m map[string]any, key string) (bool, bool) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return false, true
+	}
+	b, ok := v.(bool)
+	return b, ok
+}
+
+func mapGetInt64(m map[string]any, key string) (int64, bool) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0, true
+	}
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
+			return 0, false
+		}
+		return int64(n), true
+	default:
+		return 0, false
+	}
+}
+
+func mapGetFloat64(m map[string]any, key string) (float64, bool) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0, true
+	}
+	switch n := v.(type) {
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return 0, false
+		}
+		return n, true
+	case int64:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	default:
+		return 0, false
+	}
+}
+
+func decodeAdapterItemsDirect(raw any) ([]AdapterItem, bool) {
+	if raw == nil {
+		return []AdapterItem{}, true
+	}
+	slice, ok := raw.([]any)
+	if !ok {
+		return nil, false
+	}
+	items := make([]AdapterItem, 0, len(slice))
+	for _, elem := range slice {
+		if elem == nil {
+			items = append(items, AdapterItem{})
+			continue
+		}
+		m, ok := elem.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		var it AdapterItem
+		var ok1 bool
+		if it.TorrentID, ok1 = mapGetString(m, "torrent_id"); !ok1 {
+			return nil, false
+		}
+		if it.Title, ok1 = mapGetString(m, "title"); !ok1 {
+			return nil, false
+		}
+		if it.Subtitle, ok1 = mapGetString(m, "subtitle"); !ok1 {
+			return nil, false
+		}
+		if it.PageURL, ok1 = mapGetString(m, "page_url"); !ok1 {
+			return nil, false
+		}
+		if it.DownloadURL, ok1 = mapGetString(m, "download_url"); !ok1 {
+			return nil, false
+		}
+		if it.SizeBytes, ok1 = mapGetInt64(m, "size_bytes"); !ok1 {
+			return nil, false
+		}
+		var seeders, leechers int64
+		if seeders, ok1 = mapGetInt64(m, "seeders"); !ok1 {
+			return nil, false
+		}
+		if leechers, ok1 = mapGetInt64(m, "leechers"); !ok1 {
+			return nil, false
+		}
+		it.Seeders = int(seeders)
+		it.Leechers = int(leechers)
+		if it.PublishTime, ok1 = mapGetString(m, "publish_time"); !ok1 {
+			return nil, false
+		}
+		if it.IMDbID, ok1 = mapGetString(m, "imdb_id"); !ok1 {
+			return nil, false
+		}
+		if it.Free, ok1 = mapGetBool(m, "free"); !ok1 {
+			return nil, false
+		}
+		if it.FreeFactor, ok1 = mapGetFloat64(m, "free_factor"); !ok1 {
+			return nil, false
+		}
+		if it.HR, ok1 = mapGetBool(m, "hr"); !ok1 {
+			return nil, false
+		}
+		if it.Category, ok1 = mapGetString(m, "category"); !ok1 {
+			return nil, false
+		}
+		items = append(items, it)
+	}
+	return items, true
+}
+
+func decodeAdapterDownloadDirect(raw any) (*AdapterDownloadResult, bool) {
+	if raw == nil {
+		return &AdapterDownloadResult{}, true
+	}
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	var out AdapterDownloadResult
+	var ok1 bool
+	if out.TorrentBase64, ok1 = mapGetString(m, "torrent_base64"); !ok1 {
+		return nil, false
+	}
+	if out.DownloadURL, ok1 = mapGetString(m, "download_url"); !ok1 {
+		return nil, false
+	}
+	if out.FileName, ok1 = mapGetString(m, "file_name"); !ok1 {
+		return nil, false
+	}
+	return &out, true
+}
+
+func decodeAdapterProfileDirect(raw any) (*AdapterProfile, bool) {
+	if raw == nil {
+		return &AdapterProfile{}, true
+	}
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	var out AdapterProfile
+	var ok1 bool
+	if out.Username, ok1 = mapGetString(m, "username"); !ok1 {
+		return nil, false
+	}
+	if out.UserLevel, ok1 = mapGetString(m, "user_level"); !ok1 {
+		return nil, false
+	}
+	if out.UploadedBytes, ok1 = mapGetInt64(m, "uploaded_bytes"); !ok1 {
+		return nil, false
+	}
+	if out.DownloadedBytes, ok1 = mapGetInt64(m, "downloaded_bytes"); !ok1 {
+		return nil, false
+	}
+	if out.Ratio, ok1 = mapGetFloat64(m, "ratio"); !ok1 {
+		return nil, false
+	}
+	if out.Bonus, ok1 = mapGetFloat64(m, "bonus"); !ok1 {
+		return nil, false
+	}
+	var unread int64
+	if unread, ok1 = mapGetInt64(m, "unread_messages"); !ok1 {
+		return nil, false
+	}
+	out.UnreadMessages = int(unread)
+	return &out, true
 }
 
 func registerSandboxBuiltins(ctx context.Context, vm *goja.Runtime, st *sandboxHTTPState) error {
@@ -595,7 +862,7 @@ func registerSandboxBuiltins(ctx context.Context, vm *goja.Runtime, st *sandboxH
 		if err != nil {
 			panic(vm.NewGoError(errors.New("failed to parse HTML")))
 		}
-		sel, err := cascadia.Compile(selector)
+		sel, err := compileCSSSelector(selector)
 		if err != nil {
 			panic(vm.NewGoError(fmt.Errorf("invalid CSS selector %q", selector)))
 		}
@@ -682,22 +949,54 @@ func buildHTMLSelectionArray(vm *goja.Runtime, nodes []*html.Node) goja.Value {
 
 func buildHTMLNodeObject(vm *goja.Runtime, n *html.Node) *goja.Object {
 	obj := vm.NewObject()
-	attrs := make(map[string]string, len(n.Attr))
-	for _, a := range n.Attr {
-		attrs[a.Key] = a.Val
-	}
-	var htmlBuf bytes.Buffer
-	_ = html.Render(&htmlBuf, n)
-	_ = obj.Set("text", strings.TrimSpace(extractNodeText(n)))
-	_ = obj.Set("html", htmlBuf.String())
-	_ = obj.Set("attrs", attrs)
+
+	var (
+		textReady  bool
+		textVal    goja.Value
+		htmlReady  bool
+		htmlVal    goja.Value
+		attrsReady bool
+		attrsVal   goja.Value
+	)
+
+	_ = obj.DefineAccessorProperty("text", vm.ToValue(func(goja.FunctionCall) goja.Value {
+		if !textReady {
+			textVal = vm.ToValue(strings.TrimSpace(extractNodeText(n)))
+			textReady = true
+		}
+		return textVal
+	}), nil, goja.FLAG_TRUE, goja.FLAG_TRUE)
+
+	_ = obj.DefineAccessorProperty("html", vm.ToValue(func(goja.FunctionCall) goja.Value {
+		if !htmlReady {
+			var htmlBuf bytes.Buffer
+			_ = html.Render(&htmlBuf, n)
+			htmlVal = vm.ToValue(htmlBuf.String())
+			htmlReady = true
+		}
+		return htmlVal
+	}), nil, goja.FLAG_TRUE, goja.FLAG_TRUE)
+
+	_ = obj.DefineAccessorProperty("attrs", vm.ToValue(func(goja.FunctionCall) goja.Value {
+		if !attrsReady {
+			attrs := make(map[string]string, len(n.Attr))
+			for _, a := range n.Attr {
+				attrs[a.Key] = a.Val
+			}
+			attrsVal = vm.ToValue(attrs)
+			attrsReady = true
+		}
+		return attrsVal
+	}), nil, goja.FLAG_TRUE, goja.FLAG_TRUE)
+
 	_ = obj.Set("select", func(call goja.FunctionCall) goja.Value {
 		if len(call.Arguments) < 1 {
 			return vm.ToValue([]any{})
 		}
-		subSel, err := cascadia.Compile(call.Argument(0).String())
+		selector := call.Argument(0).String()
+		subSel, err := compileCSSSelector(selector)
 		if err != nil {
-			panic(vm.NewGoError(fmt.Errorf("invalid CSS selector %q", call.Argument(0).String())))
+			panic(vm.NewGoError(fmt.Errorf("invalid CSS selector %q", selector)))
 		}
 		return buildHTMLSelectionArray(vm, subSel.MatchAll(n))
 	})

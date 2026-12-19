@@ -172,21 +172,75 @@ func hasVerificationChallenge(body string) bool {
 }
 
 func (p *ptInstance) tryConfirmMandatoryAnnouncement(ctx context.Context, pageResp *http.Response, body string) (bool, error) {
+	// Fast path: coalesce concurrent/recent requests BEFORE parsing multi-MB HTML.
+	p.announcementMu.Lock()
+	if !p.lastAnnouncementConfirmAt.IsZero() && time.Since(p.lastAnnouncementConfirmAt) < 8*time.Second {
+		p.announcementMu.Unlock()
+		return true, nil
+	}
+	if ch := p.announcementInFlight; ch != nil {
+		p.announcementMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-ch:
+		}
+		p.announcementMu.Lock()
+		confirmed := !p.lastAnnouncementConfirmAt.IsZero() && time.Since(p.lastAnnouncementConfirmAt) < 8*time.Second
+		lastErr := p.announcementLastErr
+		p.announcementMu.Unlock()
+		return confirmed, lastErr
+	}
+	p.announcementMu.Unlock()
+
 	action := p.resolveAnnouncementConfirmAction(pageResp, body)
 	if action == nil {
 		return false, nil
 	}
 
+	// Acquire in-flight slot (double-check in case another goroutine started while we parsed HTML).
 	p.announcementMu.Lock()
-	defer p.announcementMu.Unlock()
-
-	// Coalesce concurrent requests hitting the same announcement within a short window.
 	if !p.lastAnnouncementConfirmAt.IsZero() && time.Since(p.lastAnnouncementConfirmAt) < 8*time.Second {
+		p.announcementMu.Unlock()
 		return true, nil
 	}
+	if ch := p.announcementInFlight; ch != nil {
+		p.announcementMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-ch:
+		}
+		p.announcementMu.Lock()
+		confirmed := !p.lastAnnouncementConfirmAt.IsZero() && time.Since(p.lastAnnouncementConfirmAt) < 8*time.Second
+		lastErr := p.announcementLastErr
+		p.announcementMu.Unlock()
+		return confirmed, lastErr
+	}
+	inFlight := make(chan struct{})
+	p.announcementInFlight = inFlight
+	p.announcementMu.Unlock()
+
+	var confirmErr error
+	confirmed := false
+	defer func() {
+		p.announcementMu.Lock()
+		if confirmed {
+			p.lastAnnouncementConfirmAt = time.Now()
+			p.announcementLastErr = nil
+		} else {
+			p.announcementLastErr = confirmErr
+		}
+		if p.announcementInFlight == inFlight {
+			p.announcementInFlight = nil
+		}
+		close(inFlight)
+		p.announcementMu.Unlock()
+	}()
 
 	if !p.isTrustedOrigin(action.URL) {
-		return false, fmt.Errorf("refusing untrusted announcement confirm url: %s", action.URL)
+		confirmErr = fmt.Errorf("refusing untrusted announcement confirm url: %s", action.URL)
+		return false, confirmErr
 	}
 
 	method := strings.ToUpper(strings.TrimSpace(action.Method))
@@ -220,7 +274,8 @@ func (p *ptInstance) tryConfirmMandatoryAnnouncement(ctx context.Context, pageRe
 
 	req, err := http.NewRequestWithContext(ctx, method, reqURL, reqBody)
 	if err != nil {
-		return false, err
+		confirmErr = err
+		return false, confirmErr
 	}
 	p.applyHeaders(req)
 	if pageResp != nil && pageResp.Request != nil && pageResp.Request.URL != nil {
@@ -235,16 +290,22 @@ func (p *ptInstance) tryConfirmMandatoryAnnouncement(ctx context.Context, pageRe
 
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return false, err
+		confirmErr = err
+		return false, confirmErr
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode >= 400 {
-		return false, fmt.Errorf("announcement confirm returned HTTP %d", resp.StatusCode)
+		confirmErr = fmt.Errorf("announcement confirm returned HTTP %d", resp.StatusCode)
+		return false, confirmErr
 	}
 
-	p.lastAnnouncementConfirmAt = time.Now()
-	summary := extractAnnouncementSummary(body)
+	confirmed = true
+	snippet := body
+	if len(snippet) > 64*1024 {
+		snippet = snippet[:64*1024]
+	}
+	summary := extractAnnouncementSummary(snippet)
 	if summary != "" {
 		fmt.Fprintf(os.Stderr, "[hexgate·pt] 已自动确认站点「%s」的强制公告（%s %s，摘要：%s）\n", p.siteCfg.ID, method, reqURL, summary)
 	} else {
