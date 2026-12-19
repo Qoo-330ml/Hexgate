@@ -382,21 +382,27 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 
 	if itemID, ok := matchEmbyVideoRequest(req.URL.Path); ok {
 		debugLogf("[hexgate·302] %s 拦截 Emby 播放流 item=%s\n", time.Now().Format("15:04:05"), itemID)
+		cachedItemUID := ""
+		if embyUserID == "" {
+			if uid, ok := loadTimedString(&r.embyItemUserCache, clientIP+"|"+itemID); ok {
+				cachedItemUID = uid
+			}
+		}
 		if r.getEmbyURL() != "" {
-			authOK, verifiedUID := r.verifyEmbyRequestAuth(req.Context(), req)
+			authOK, verifiedUID := r.verifyEmbyRequestAuthWithHint(req.Context(), req, cachedItemUID)
 			if !authOK {
 				return r.proxyEmbyOrNext(w, req, next)
 			}
 			if verifiedUID != "" {
 				embyUserID = verifiedUID
 				selected = r.pickDriverForEmbyUser(clientIP, embyUserID)
+			} else if embyUserID != "" {
+				embyUserID = ""
+				selected = r.pickDriverForEmbyUser(clientIP, "")
 			}
-		}
-		if embyUserID == "" {
-			if cachedUserID, ok := loadTimedString(&r.embyItemUserCache, clientIP+"|"+itemID); ok {
-				embyUserID = cachedUserID
-				selected = r.pickDriverForEmbyUser(clientIP, embyUserID)
-			}
+		} else if embyUserID == "" && cachedItemUID != "" {
+			embyUserID = cachedItemUID
+			selected = r.pickDriverForEmbyUser(clientIP, embyUserID)
 		}
 		if r.isEmbyUserExpired(embyUserID) {
 			if targetURL, fileName, trace := r.resolveExpiredNoticeURL(req, selected); targetURL != "" {

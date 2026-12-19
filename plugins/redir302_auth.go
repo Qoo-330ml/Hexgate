@@ -102,7 +102,7 @@ func embyTokenFromRequest(req *http.Request) string {
 		return ""
 	}
 	q := req.URL.Query()
-	for _, key := range []string{"api_key", "ApiKey", "X-Emby-Token", "x-emby-token"} {
+	for _, key := range []string{"api_key", "ApiKey", "apikey", "X-Emby-Token", "x-emby-token", "X-MediaBrowser-Token", "x-mediabrowser-token"} {
 		if v := strings.TrimSpace(q.Get(key)); v != "" {
 			return v
 		}
@@ -140,12 +140,48 @@ func embyAuthParamFromHeader(value, targetKey string) string {
 	return ""
 }
 
+func embyDeviceIDFromRequest(req *http.Request) string {
+	if req == nil {
+		return ""
+	}
+	q := req.URL.Query()
+	for _, key := range []string{"DeviceId", "deviceId", "deviceid", "X-Emby-Device-Id", "x-emby-device-id"} {
+		if v := strings.TrimSpace(q.Get(key)); v != "" {
+			return v
+		}
+	}
+	if v := strings.TrimSpace(req.Header.Get("X-Emby-Device-Id")); v != "" {
+		return v
+	}
+	for _, key := range []string{"X-Emby-Authorization", "X-MediaBrowser-Authorization", "Authorization"} {
+		if v := embyAuthParamFromHeader(req.Header.Get(key), "DeviceId"); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func isSafeEmbyUserID(userID string) bool {
+	id := strings.TrimSpace(userID)
+	if id == "" || strings.EqualFold(id, "me") {
+		return false
+	}
+	if strings.Contains(id, "..") || strings.ContainsAny(id, "/\\?# \t\r\n") {
+		return false
+	}
+	return true
+}
+
 func tokenCacheKey(embyURL, token string) string {
 	sum := sha256.Sum256([]byte(embyURL + "\x00" + token))
 	return hex.EncodeToString(sum[:])
 }
 
 func (r *Redir302) verifyEmbyRequestAuth(ctx context.Context, req *http.Request) (bool, string) {
+	return r.verifyEmbyRequestAuthWithHint(ctx, req, "")
+}
+
+func (r *Redir302) verifyEmbyRequestAuthWithHint(ctx context.Context, req *http.Request, hintUserID string) (bool, string) {
 	embyURL := strings.TrimRight(r.getEmbyURL(), "/")
 	if embyURL == "" {
 		return false, ""
@@ -154,23 +190,57 @@ func (r *Redir302) verifyEmbyRequestAuth(ctx context.Context, req *http.Request)
 	if token == "" {
 		return false, ""
 	}
+	claimedUID := embyUserIDFromRequest(req)
 	adminKey := r.getEmbyAPIKey()
 	if adminKey != "" && subtle.ConstantTimeCompare([]byte(token), []byte(adminKey)) == 1 {
-		return true, embyUserIDFromRequest(req)
+		return true, firstNonEmptyString(claimedUID, hintUserID)
 	}
-	return r.verifyEmbyToken(ctx, embyURL, token)
+	candidateUID := firstNonEmptyString(claimedUID, hintUserID)
+	deviceID := embyDeviceIDFromRequest(req)
+	return r.verifyEmbyToken(ctx, embyURL, token, candidateUID, deviceID)
 }
 
-func (r *Redir302) verifyEmbyToken(ctx context.Context, embyURL, token string) (bool, string) {
+func (r *Redir302) verifyEmbyToken(ctx context.Context, embyURL, token, candidateUserID, deviceID string) (bool, string) {
 	cacheKey := tokenCacheKey(embyURL, token)
 	now := time.Now()
+	previousUserID := ""
 	if cached, ok := r.embyTokenAuthCache.Load(cacheKey); ok {
-		if entry, _ := cached.(*embyTokenAuthCacheEntry); entry != nil && now.Before(entry.expiresAt) {
-			return entry.valid, entry.userID
+		if entry, _ := cached.(*embyTokenAuthCacheEntry); entry != nil {
+			if now.Before(entry.expiresAt) {
+				if entry.valid && entry.userID == "" && isSafeEmbyUserID(candidateUserID) {
+					checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					outcome, uid := probeEmbyUserByID(checkCtx, embyURL, token, candidateUserID)
+					cancel()
+					switch outcome {
+					case embyAuthProbeValid:
+						r.embyTokenAuthCache.Store(cacheKey, &embyTokenAuthCacheEntry{
+							valid:     true,
+							userID:    uid,
+							expiresAt: now.Add(embyTokenValidCacheTTL),
+						})
+						return true, uid
+					case embyAuthProbeUnauthorized:
+						r.embyTokenAuthCache.Store(cacheKey, &embyTokenAuthCacheEntry{
+							valid:     false,
+							userID:    "",
+							expiresAt: now.Add(embyTokenInvalidCacheTTL),
+						})
+						return false, ""
+					}
+				}
+				return entry.valid, entry.userID
+			}
+			if entry.valid && entry.userID != "" {
+				previousUserID = entry.userID
+			}
 		}
 	}
 
-	valid, userID, cacheable := queryEmbyTokenIdentity(ctx, embyURL, token)
+	if candidateUserID == "" {
+		candidateUserID = previousUserID
+	}
+
+	valid, userID, cacheable := queryEmbyTokenIdentity(ctx, embyURL, token, candidateUserID, deviceID)
 	if cacheable {
 		ttl := embyTokenInvalidCacheTTL
 		if valid {
@@ -185,19 +255,206 @@ func (r *Redir302) verifyEmbyToken(ctx context.Context, embyURL, token string) (
 	return valid, userID
 }
 
-func queryEmbyTokenIdentity(ctx context.Context, embyURL, token string) (valid bool, userID string, cacheable bool) {
+type embyAuthProbeOutcome int
+
+const (
+	embyAuthProbeInconclusive embyAuthProbeOutcome = iota
+	embyAuthProbeValid
+	embyAuthProbeUnauthorized
+	embyAuthProbeTransportError
+)
+
+func queryEmbyTokenIdentity(ctx context.Context, embyURL, token, candidateUserID, deviceID string) (valid bool, userID string, cacheable bool) {
 	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	// User session token check: returns authenticated User Id (cannot be spoofed via ?UserId=).
-	meReq, err := http.NewRequestWithContext(checkCtx, http.MethodGet, embyURL+"/emby/Users/Me", nil)
-	if err != nil {
+	// 1. Emby-native & Jellyfin: verify token + candidate UserId together via GET /emby/Users/{id}.
+	//    Non-admin tokens receive 200 only for their own UserId and 403 for any spoofed UserId.
+	if isSafeEmbyUserID(candidateUserID) {
+		outcome, uid := probeEmbyUserByID(checkCtx, embyURL, token, candidateUserID)
+		switch outcome {
+		case embyAuthProbeValid:
+			return true, uid, true
+		case embyAuthProbeUnauthorized:
+			return false, "", true
+		case embyAuthProbeTransportError:
+			return false, "", false
+		}
+	}
+
+	// 2. Emby-native & Jellyfin: verify token via GET /emby/Sessions and extract UserId when unambiguous.
+	outcome, uid := probeEmbySessions(checkCtx, embyURL, token, deviceID)
+	switch outcome {
+	case embyAuthProbeValid:
+		return true, uid, true
+	case embyAuthProbeUnauthorized:
+		return false, "", true
+	case embyAuthProbeTransportError:
 		return false, "", false
+	}
+
+	// 3. Emby-native & Jellyfin fallback for non-admin tokens when /Sessions is restricted (403):
+	//    GET /emby/System/Endpoint only requires [Authenticated], returning 200 for any valid token and 401 otherwise.
+	epOutcome := probeEmbySystemEndpoint(checkCtx, embyURL, token)
+	switch epOutcome {
+	case embyAuthProbeValid:
+		return true, "", true
+	case embyAuthProbeUnauthorized:
+		return false, "", true
+	case embyAuthProbeTransportError:
+		return false, "", false
+	}
+
+	// 4. Jellyfin compatibility fallback: GET /emby/Users/Me (never reached on Emby 4.8+, where
+	//    /emby/Users/Me does not exist and throws 500 FormatException).
+	meOutcome, meUID := probeEmbyUsersMe(checkCtx, embyURL, token)
+	switch meOutcome {
+	case embyAuthProbeValid:
+		return true, meUID, true
+	case embyAuthProbeUnauthorized:
+		return false, "", true
+	default:
+		return false, "", false
+	}
+}
+
+func probeEmbyUserByID(ctx context.Context, embyURL, token, candidateUserID string) (embyAuthProbeOutcome, string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, embyURL+"/emby/Users/"+neturl.PathEscape(strings.TrimSpace(candidateUserID)), nil)
+	if err != nil {
+		return embyAuthProbeInconclusive, ""
+	}
+	req.Header.Set("X-Emby-Token", token)
+	resp, err := embyAPIHTTPClient.Do(req)
+	if err != nil {
+		return embyAuthProbeTransportError, ""
+	}
+	body, _ := readLimitedBody(resp.Body, 256<<10)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK {
+		var user struct {
+			ID string `json:"Id"`
+		}
+		if json.Unmarshal(body, &user) == nil && strings.TrimSpace(user.ID) != "" {
+			return embyAuthProbeValid, strings.TrimSpace(user.ID)
+		}
+		return embyAuthProbeInconclusive, ""
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return embyAuthProbeUnauthorized, ""
+	}
+	return embyAuthProbeInconclusive, ""
+}
+
+func probeEmbySessions(ctx context.Context, embyURL, token, deviceID string) (embyAuthProbeOutcome, string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, embyURL+"/emby/Sessions", nil)
+	if err != nil {
+		return embyAuthProbeInconclusive, ""
+	}
+	req.Header.Set("X-Emby-Token", token)
+	resp, err := embyAPIHTTPClient.Do(req)
+	if err != nil {
+		return embyAuthProbeTransportError, ""
+	}
+	body, _ := readLimitedBody(resp.Body, 512<<10)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK {
+		var sessions []struct {
+			UserID   string `json:"UserId"`
+			DeviceID string `json:"DeviceId"`
+		}
+		if json.Unmarshal(body, &sessions) != nil {
+			return embyAuthProbeInconclusive, ""
+		}
+		return embyAuthProbeValid, resolveUserIDFromEmbySessions(sessions, deviceID)
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return embyAuthProbeUnauthorized, ""
+	}
+	return embyAuthProbeInconclusive, ""
+}
+
+func resolveUserIDFromEmbySessions(sessions []struct {
+	UserID   string `json:"UserId"`
+	DeviceID string `json:"DeviceId"`
+}, deviceID string) string {
+	targetDevice := strings.TrimSpace(deviceID)
+	if targetDevice != "" {
+		matchedUID := ""
+		for _, s := range sessions {
+			if !strings.EqualFold(strings.TrimSpace(s.DeviceID), targetDevice) {
+				continue
+			}
+			uid := strings.TrimSpace(s.UserID)
+			if uid == "" {
+				continue
+			}
+			if matchedUID == "" {
+				matchedUID = uid
+			} else if matchedUID != uid {
+				matchedUID = ""
+				break
+			}
+		}
+		if matchedUID != "" {
+			return matchedUID
+		}
+	}
+
+	soleUID := ""
+	for _, s := range sessions {
+		uid := strings.TrimSpace(s.UserID)
+		if uid == "" {
+			continue
+		}
+		if soleUID == "" {
+			soleUID = uid
+		} else if soleUID != uid {
+			return ""
+		}
+	}
+	return soleUID
+}
+
+func probeEmbySystemEndpoint(ctx context.Context, embyURL, token string) embyAuthProbeOutcome {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, embyURL+"/emby/System/Endpoint", nil)
+	if err != nil {
+		return embyAuthProbeInconclusive
+	}
+	req.Header.Set("X-Emby-Token", token)
+	resp, err := embyAPIHTTPClient.Do(req)
+	if err != nil {
+		return embyAuthProbeTransportError
+	}
+	body, _ := readLimitedBody(resp.Body, 64<<10)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK {
+		var ep struct {
+			IsLocal     *bool `json:"IsLocal"`
+			IsInNetwork *bool `json:"IsInNetwork"`
+		}
+		if json.Unmarshal(body, &ep) == nil && (ep.IsLocal != nil || ep.IsInNetwork != nil) {
+			return embyAuthProbeValid
+		}
+		return embyAuthProbeInconclusive
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return embyAuthProbeUnauthorized
+	}
+	return embyAuthProbeInconclusive
+}
+
+func probeEmbyUsersMe(ctx context.Context, embyURL, token string) (embyAuthProbeOutcome, string) {
+	meReq, err := http.NewRequestWithContext(ctx, http.MethodGet, embyURL+"/emby/Users/Me", nil)
+	if err != nil {
+		return embyAuthProbeInconclusive, ""
 	}
 	meReq.Header.Set("X-Emby-Token", token)
 	resp, err := embyAPIHTTPClient.Do(meReq)
 	if err != nil {
-		return false, "", false
+		return embyAuthProbeTransportError, ""
 	}
 	body, _ := readLimitedBody(resp.Body, 256<<10)
 	_ = resp.Body.Close()
@@ -207,14 +464,14 @@ func queryEmbyTokenIdentity(ctx context.Context, embyURL, token string) (valid b
 			ID string `json:"Id"`
 		}
 		if json.Unmarshal(body, &me) == nil && strings.TrimSpace(me.ID) != "" {
-			return true, strings.TrimSpace(me.ID), true
+			return embyAuthProbeValid, strings.TrimSpace(me.ID)
 		}
-		return false, "", false
+		return embyAuthProbeInconclusive, ""
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return false, "", true
+		return embyAuthProbeUnauthorized, ""
 	}
-	return false, "", false
+	return embyAuthProbeInconclusive, ""
 }
 
 func (r *Redir302) strmSignKey() []byte {
@@ -314,7 +571,7 @@ func redactURLForLog(u *neturl.URL) string {
 	cp := *u
 	q := cp.Query()
 	changed := false
-	for _, key := range []string{"api_key", "ApiKey", "X-Emby-Token", "x-emby-token", "sig"} {
+	for _, key := range []string{"api_key", "ApiKey", "apikey", "X-Emby-Token", "x-emby-token", "X-MediaBrowser-Token", "x-mediabrowser-token", "sig"} {
 		if q.Has(key) {
 			q.Set(key, "[REDACTED]")
 			changed = true

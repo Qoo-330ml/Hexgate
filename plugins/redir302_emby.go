@@ -36,7 +36,7 @@ func embyUserIDFromRequest(req *http.Request) string {
 			return value
 		}
 	}
-	for _, key := range []string{"X-Emby-Authorization", "X-MediaBrowser-Authorization"} {
+	for _, key := range []string{"X-Emby-Authorization", "X-MediaBrowser-Authorization", "Authorization"} {
 		if value := embyUserIDFromAuthorization(req.Header.Get(key)); value != "" {
 			return value
 		}

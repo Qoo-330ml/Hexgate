@@ -78,7 +78,7 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 	}
 	if resp.StatusCode == http.StatusOK && strings.Contains(resp.Header.Get("Content-Type"), "json") {
 		if token := embyTokenFromRequest(req); token != "" && embyURL != "" {
-			if ok, verifiedUID := r.verifyEmbyRequestAuth(req.Context(), req); ok && verifiedUID != "" {
+			if ok, verifiedUID := r.verifyEmbyRequestAuthWithHint(req.Context(), req, userID); ok && verifiedUID != "" {
 				userID = verifiedUID
 			}
 		}
