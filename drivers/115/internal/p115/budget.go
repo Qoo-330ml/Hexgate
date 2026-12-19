@@ -9,9 +9,9 @@ import (
 )
 
 const (
-	// DefaultDailyBudget 是单账号默认的每日 115 API 请求预算（借鉴 MovieClaw cloud-storage.md §8）。
-	DefaultDailyBudget = 8000
-	// BackgroundBudgetCutoffRatio 表示后台任务消耗到每日预算的 70% 时自动让路，余量留给播放取链。
+	// DefaultDailyBudget 是单账号默认的每日 115 API 请求预算（<=0 表示不限制每日额度）。
+	DefaultDailyBudget = 0
+	// BackgroundBudgetCutoffRatio 表示当显式配置每日预算（>0）时，后台任务消耗到每日预算的 70% 时自动让路，余量留给播放取链。
 	BackgroundBudgetCutoffRatio = 0.70
 )
 
@@ -132,13 +132,13 @@ func getOrCreateAccountBudget(accountName string) *accountBudgetState {
 	return state
 }
 
-// SetAccountDailyBudget 配置指定 115 账号的每日请求预算（<=0 时恢复默认 8000）。
+// SetAccountDailyBudget 配置指定 115 账号的每日请求预算（<=0 表示不限制每日额度）。
 func SetAccountDailyBudget(accountName string, budget int) {
 	state := getOrCreateAccountBudget(accountName)
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if budget <= 0 {
-		state.dailyBudget = DefaultDailyBudget
+		state.dailyBudget = 0
 	} else {
 		state.dailyBudget = budget
 	}
@@ -201,7 +201,7 @@ func (s *accountBudgetState) rolloverLocked(now time.Time) {
 func (s *accountBudgetState) backgroundLimitLocked() int {
 	budget := s.dailyBudget
 	if budget <= 0 {
-		budget = DefaultDailyBudget
+		return 0
 	}
 	limit := int(float64(budget) * BackgroundBudgetCutoffRatio)
 	if limit < 1 {
@@ -211,6 +211,7 @@ func (s *accountBudgetState) backgroundLimitLocked() int {
 }
 
 // acquire 检查并扣减一次 115 API 调用配额。
+// 当 dailyBudget <= 0 时不限制每日额度，仅累加计数并保留 405/429 风控冷却保护；
 // priority=true（播放取链）不受 70% 后台水位和冷却期阻断，确保用户看片不受影响。
 func (s *accountBudgetState) acquire(priority bool) error {
 	if s == nil {
@@ -226,8 +227,7 @@ func (s *accountBudgetState) acquire(priority bool) error {
 			remaining := s.cooldownUntil.Sub(now).Round(time.Second)
 			return fmt.Errorf("%w（约 %s 后恢复）", ErrRateLimitCooldown, remaining)
 		}
-		bgLimit := s.backgroundLimitLocked()
-		if s.used >= bgLimit {
+		if bgLimit := s.backgroundLimitLocked(); bgLimit > 0 && s.used >= bgLimit {
 			return fmt.Errorf("%w（%d/%d）", ErrDailyBudgetExceeded, s.used, s.dailyBudget)
 		}
 	}
@@ -301,6 +301,6 @@ func (s *accountBudgetState) snapshot() BudgetSnapshot {
 		BackgroundLimit:   bgLimit,
 		CooldownUntil:     s.cooldownUntil,
 		RateLimitStrikes:  s.rateLimitStrikes,
-		BackgroundBlocked: inCooldown || s.used >= bgLimit,
+		BackgroundBlocked: inCooldown || (bgLimit > 0 && s.used >= bgLimit),
 	}
 }

@@ -151,20 +151,22 @@ func afterConfigSaved(cfg gcfg.Config) {
 	}
 	reconcile115BindingGenerations(&cfg)
 	reconcilePluginInstances(context.Background(), cfg)
-	if cfg.Cookies.DailyBudget > 0 {
-		names := make([]string, 0, len(cfg.ActiveAllCookies()))
-		for _, c := range cfg.ActiveAllCookies() {
-			if strings.TrimSpace(c.Name) != "" {
-				names = append(names, strings.TrimSpace(c.Name))
-			}
+	dailyBudget := cfg.Cookies.DailyBudget
+	if dailyBudget < 0 {
+		dailyBudget = 0
+	}
+	names := make([]string, 0, len(cfg.ActiveAllCookies()))
+	for _, c := range cfg.ActiveAllCookies() {
+		if strings.TrimSpace(c.Name) != "" {
+			names = append(names, strings.TrimSpace(c.Name))
 		}
-		if len(names) > 0 {
-			if client, err := pluginhost.Default().EnsureClient(context.Background(), "115"); err == nil {
-				_, _ = client.ExecutePluginAction(context.Background(), "set_daily_budget", map[string]any{
-					"account_names": names,
-					"daily_budget":  cfg.Cookies.DailyBudget,
-				})
-			}
+	}
+	if len(names) > 0 {
+		if client, err := pluginhost.Default().EnsureClient(context.Background(), "115"); err == nil {
+			_, _ = client.ExecutePluginAction(context.Background(), "set_daily_budget", map[string]any{
+				"account_names": names,
+				"daily_budget":  dailyBudget,
+			})
 		}
 	}
 	if watcher != nil {

@@ -360,9 +360,8 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 		}
 	}
 
-	poolExtra := map[string]any{}
-	if cfg.Cookies.DailyBudget > 0 {
-		poolExtra["daily_budget"] = cfg.Cookies.DailyBudget
+	poolExtra := map[string]any{
+		"daily_budget": max(0, cfg.Cookies.DailyBudget),
 	}
 	if cfg.Cookies.DownloadQPS > 0 {
 		poolExtra["download_qps"] = cfg.Cookies.DownloadQPS

@@ -112,6 +112,18 @@ func TestUDSPlugin115PluginActionsAndAuthURL(t *testing.T) {
 	if err != nil || !budResp.OK {
 		t.Fatalf("budget_snapshots failed: %+v err=%v", budResp, err)
 	}
+	if _, err := client.ExecutePluginAction(ctx, "set_daily_budget", map[string]any{
+		"account_name": "acct-test",
+		"daily_budget": 0,
+	}); err != nil {
+		t.Fatalf("set_daily_budget unlimited reset error: %v", err)
+	}
+	budResp, err = client.ExecutePluginAction(ctx, "budget_snapshots", map[string]any{
+		"account_name": "acct-test",
+	})
+	if err != nil || !budResp.OK {
+		t.Fatalf("budget_snapshots after unlimited reset failed: %+v err=%v", budResp, err)
+	}
 
 	if _, err := client.ExecutePluginAction(ctx, "debug_mode", map[string]any{"enabled": true}); err != nil {
 		t.Fatalf("debug_mode enable failed: %v", err)

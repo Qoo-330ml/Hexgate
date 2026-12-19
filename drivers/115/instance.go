@@ -55,8 +55,10 @@ func newInstance115(plugin *Plugin115, cfg vfsplugin.InstanceConfig) (vfsplugin.
 	if proxy := strings.TrimSpace(extraString(cfg.Extra, "proxy")); proxy != "" {
 		drv.SetProxy(proxy)
 	}
-	if budget := extraInt(cfg.Extra, "daily_budget"); budget > 0 {
-		p115.SetAccountDailyBudget(p115.QuotaKeyForCookie(cookie, cfg.Name), budget)
+	if cfg.Extra != nil {
+		if _, hasBudget := cfg.Extra["daily_budget"]; hasBudget {
+			p115.SetAccountDailyBudget(p115.QuotaKeyForCookie(cookie, cfg.Name), extraInt(cfg.Extra, "daily_budget"))
+		}
 	}
 	raw, _ := json.Marshal(map[string]string{"cookie": cookie})
 	if err := drv.FromJSON(raw); err != nil {

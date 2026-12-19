@@ -229,6 +229,13 @@ func wechatWorkBudgets() string {
 	lines := make([]string, 0, len(snapshots))
 	for _, s := range snapshots {
 		status := "正常"
+		if s.DailyBudget <= 0 {
+			if s.BackgroundBlocked {
+				status = "风控冷却中"
+			}
+			lines = append(lines, fmt.Sprintf("%s：已用 %d（不限额度）| %s", s.AccountName, s.Used, status))
+			continue
+		}
 		if s.BackgroundBlocked {
 			status = "后台已让路/冷却"
 		}

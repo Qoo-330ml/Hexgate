@@ -343,6 +343,7 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 		skipLoginCheck, _ = cfg.Extra["skip_login_check"].(bool)
 	}
 	poolDailyBudget := extraInt(cfg.Extra, "daily_budget")
+	_, hasPoolDailyBudget := cfg.Extra["daily_budget"]
 
 	if len(cfg.SeedPickCodes) > 0 && p.state != nil {
 		p.state.SeedPickCodes(cfg.SeedPickCodes)
@@ -367,9 +368,9 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 			d.SetProxy(proxy)
 		}
 		quotaKey := p115.QuotaKeyForCookie(cookie, name)
-		if budget := extraInt(instCfg.Extra, "daily_budget"); budget > 0 {
-			p115.SetAccountDailyBudget(quotaKey, budget)
-		} else if poolDailyBudget > 0 {
+		if _, hasInstBudget := instCfg.Extra["daily_budget"]; hasInstBudget {
+			p115.SetAccountDailyBudget(quotaKey, extraInt(instCfg.Extra, "daily_budget"))
+		} else if hasPoolDailyBudget {
 			p115.SetAccountDailyBudget(quotaKey, poolDailyBudget)
 		}
 		raw, _ := json.Marshal(map[string]string{"cookie": cookie})
