@@ -192,6 +192,7 @@ type UploadInitResp struct {
 
 type UploadOSSParams struct {
 	SHA1     string `json:"-"`
+	FileSize int64  `json:"-"`
 	Bucket   string `json:"bucket"`
 	Object   string `json:"object"`
 	Callback struct {

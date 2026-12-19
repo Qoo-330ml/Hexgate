@@ -317,10 +317,17 @@ type Driver115 struct {
 	apiLimiter     *priorityLimiter
 	qps            float64
 	// androidHealth 是 Android 取链接口的按账号熔断状态，只保护降级策略，不影响其他接口。
-	androidHealth    androidAPIHealth
-	dirCache         sync.Map
-	dirPickCodeCache sync.Map
-	mu               sync.RWMutex
+	androidHealth     androidAPIHealth
+	dirCache          sync.Map
+	dirPickCodeCache  sync.Map
+	uploadDigestCache sync.Map
+	mu                sync.RWMutex
+}
+
+type cachedUploadDigest struct {
+	size        int64
+	modTimeNano int64
+	sha1Upper   string
 }
 
 func (d *Driver115) SetQPS(qps float64) {
@@ -2735,14 +2742,14 @@ func (d *Driver115) DownloadInfoWithUA(ctx context.Context, pickCode string, ua 
 }
 
 func (d *Driver115) UploadFile(ctx context.Context, dirID, localPath string) (*models.UploadResult, error) {
-	return d.uploadFile(ctx, dirID, localPath, true)
+	return d.UploadFileWithHash(ctx, dirID, localPath, "", true)
 }
 
 func (d *Driver115) UploadFileWithoutPickCode(ctx context.Context, dirID, localPath string) (*models.UploadResult, error) {
-	return d.uploadFile(ctx, dirID, localPath, false)
+	return d.UploadFileWithHash(ctx, dirID, localPath, "", false)
 }
 
-func (d *Driver115) uploadFile(ctx context.Context, dirID, localPath string, resolvePickCode bool) (*models.UploadResult, error) {
+func (d *Driver115) UploadFileWithHash(ctx context.Context, dirID, localPath, sha1Hint string, resolvePickCode bool) (*models.UploadResult, error) {
 	client, err := d.getSDKClient(ctx)
 	if err != nil {
 		return nil, err
@@ -2757,7 +2764,12 @@ func (d *Driver115) uploadFile(ctx context.Context, dirID, localPath string, res
 		return nil, fmt.Errorf("stat file failed: %w", err)
 	}
 
-	result, err := d.uploadWithoutRapid(client, dirID, info.Name(), info.Size(), f, resolvePickCode)
+	sha1Upper, err := d.resolveUploadFileSHA1(localPath, info, f, sha1Hint)
+	if err != nil {
+		return nil, err
+	}
+
+	result, err := d.uploadWithoutRapidWithSHA1(client, dirID, info.Name(), info.Size(), sha1Upper, f, resolvePickCode)
 	if err != nil {
 		return nil, fmt.Errorf("upload failed: %w", err)
 	}
@@ -2765,6 +2777,10 @@ func (d *Driver115) uploadFile(ctx context.Context, dirID, localPath string, res
 }
 
 func (d *Driver115) TryRapidUpload(ctx context.Context, dirID, localPath string) (*models.UploadResult, bool, error) {
+	return d.TryRapidUploadWithHash(ctx, dirID, localPath, "")
+}
+
+func (d *Driver115) TryRapidUploadWithHash(ctx context.Context, dirID, localPath, sha1Hint string) (*models.UploadResult, bool, error) {
 	client, err := d.getSDKClient(ctx)
 	if err != nil {
 		return nil, false, err
@@ -2779,16 +2795,12 @@ func (d *Driver115) TryRapidUpload(ctx context.Context, dirID, localPath string)
 		return nil, false, fmt.Errorf("stat file failed: %w", err)
 	}
 
-	h := sha1.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return nil, false, fmt.Errorf("calculate sha1 failed: %w", err)
-	}
-	sha1Str := hex.EncodeToString(h.Sum(nil))
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, false, fmt.Errorf("seek file failed: %w", err)
+	sha1Upper, err := d.resolveUploadFileSHA1(localPath, info, f, sha1Hint)
+	if err != nil {
+		return nil, false, err
 	}
 
-	fastInfo, ok, err := d.tryRapidUpload(client, dirID, info.Name(), info.Size(), f)
+	fastInfo, ok, err := d.tryRapidUploadWithSHA1(client, dirID, info.Name(), info.Size(), sha1Upper, f)
 	if err != nil {
 		return nil, false, err
 	}
@@ -2800,7 +2812,7 @@ func (d *Driver115) TryRapidUpload(ctx context.Context, dirID, localPath string)
 		Msg:      "rapid upload success",
 		FileName: info.Name(),
 		FileSize: info.Size(),
-		Sha1:     sha1Str,
+		Sha1:     strings.ToLower(sha1Upper),
 		IsRapid:  true,
 	}
 	if fastInfo != nil {
@@ -2812,15 +2824,65 @@ func (d *Driver115) TryRapidUpload(ctx context.Context, dirID, localPath string)
 	return result, true, nil
 }
 
-func (d *Driver115) tryRapidUpload(client *sdkdriver.Pan115Client, dirID, fileName string, fileSize int64, r io.ReadSeeker) (*sdkdriver.UploadInitResp, bool, error) {
+func isValidSHA1Hex(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *Driver115) resolveUploadFileSHA1(localPath string, info os.FileInfo, r io.ReadSeeker, sha1Hint string) (string, error) {
+	cleanedHint := strings.ToUpper(strings.TrimSpace(sha1Hint))
+	if isValidSHA1Hex(cleanedHint) {
+		if d != nil && localPath != "" && info != nil {
+			d.uploadDigestCache.Store(localPath, cachedUploadDigest{
+				size:        info.Size(),
+				modTimeNano: info.ModTime().UnixNano(),
+				sha1Upper:   cleanedHint,
+			})
+		}
+		return cleanedHint, nil
+	}
+	if d != nil && localPath != "" && info != nil {
+		if raw, ok := d.uploadDigestCache.Load(localPath); ok {
+			if cached, ok := raw.(cachedUploadDigest); ok && cached.size == info.Size() && cached.modTimeNano == info.ModTime().UnixNano() && isValidSHA1Hex(cached.sha1Upper) {
+				return cached.sha1Upper, nil
+			}
+		}
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return "", fmt.Errorf("seek file failed: %w", err)
+	}
+	h := sha1.New()
+	buf := make([]byte, 256*1024)
+	if _, err := io.CopyBuffer(h, r, buf); err != nil {
+		return "", fmt.Errorf("calculate sha1 failed: %w", err)
+	}
+	sha1Upper := strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return "", fmt.Errorf("seek file failed: %w", err)
+	}
+	if d != nil && localPath != "" && info != nil {
+		d.uploadDigestCache.Store(localPath, cachedUploadDigest{
+			size:        info.Size(),
+			modTimeNano: info.ModTime().UnixNano(),
+			sha1Upper:   sha1Upper,
+		})
+	}
+	return sha1Upper, nil
+}
+
+func (d *Driver115) tryRapidUploadWithSHA1(client *sdkdriver.Pan115Client, dirID, fileName string, fileSize int64, sha1Upper string, r io.ReadSeeker) (*sdkdriver.UploadInitResp, bool, error) {
 	if ok, err := client.UploadAvailable(); err != nil || !ok {
 		return nil, false, err
 	}
-	digest, err := client.GetDigestResult(r)
-	if err != nil {
-		return nil, false, err
-	}
-	fastInfo, err := client.RapidUpload(digest.Size, fileName, dirID, digest.PreID, digest.QuickID, r)
+	fastInfo, err := client.RapidUpload(fileSize, fileName, dirID, "", sha1Upper, r)
 	if err != nil {
 		return nil, false, err
 	}
@@ -2832,7 +2894,7 @@ func (d *Driver115) tryRapidUpload(client *sdkdriver.Pan115Client, dirID, fileNa
 	return fastInfo, false, nil
 }
 
-func (d *Driver115) uploadWithoutRapid(client *sdkdriver.Pan115Client, dirID, fileName string, fileSize int64, r io.ReadSeeker, resolvePickCode bool) (*models.UploadResult, error) {
+func (d *Driver115) uploadWithoutRapidWithSHA1(client *sdkdriver.Pan115Client, dirID, fileName string, fileSize int64, sha1Upper string, r io.ReadSeeker, resolvePickCode bool) (*models.UploadResult, error) {
 	ok, err := client.UploadAvailable()
 	if err != nil {
 		return nil, err
@@ -2840,11 +2902,7 @@ func (d *Driver115) uploadWithoutRapid(client *sdkdriver.Pan115Client, dirID, fi
 	if !ok {
 		return nil, fmt.Errorf("115 upload unavailable")
 	}
-	digest, err := client.GetDigestResult(r)
-	if err != nil {
-		return nil, err
-	}
-	fastInfo, err := client.RapidUpload(digest.Size, fileName, dirID, digest.PreID, digest.QuickID, r)
+	fastInfo, err := client.RapidUpload(fileSize, fileName, dirID, "", sha1Upper, r)
 	if err != nil {
 		return nil, err
 	}
@@ -2857,7 +2915,7 @@ func (d *Driver115) uploadWithoutRapid(client *sdkdriver.Pan115Client, dirID, fi
 			FileName: fileName,
 			FileSize: fileSize,
 			PickCode: fastInfo.PickCode,
-			Sha1:     digest.QuickID,
+			Sha1:     sha1Upper,
 			IsRapid:  true,
 		}
 		if fastInfo.FileID != 0 {
@@ -2873,17 +2931,19 @@ func (d *Driver115) uploadWithoutRapid(client *sdkdriver.Pan115Client, dirID, fi
 		Msg:      "upload success",
 		FileName: fileName,
 		FileSize: fileSize,
-		Sha1:     digest.QuickID,
+		Sha1:     sha1Upper,
 	}
+	var uploaded *sdkdriver.File
 	if !resolvePickCode {
-		if err := client.UploadByOSSWithoutCheck(&fastInfo.UploadOSSParams, r); err != nil {
+		uploaded, err = client.UploadByOSSWithoutCheckFallback(&fastInfo.UploadOSSParams, r, dirID, fileName)
+		if err != nil {
 			return nil, err
 		}
-		return result, nil
-	}
-	uploaded, err := client.UploadByOSSResult(&fastInfo.UploadOSSParams, r, dirID, fileName)
-	if err != nil {
-		return nil, err
+	} else {
+		uploaded, err = client.UploadByOSSResult(&fastInfo.UploadOSSParams, r, dirID, fileName)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if uploaded != nil {
 		result.FileID = uploaded.FileID

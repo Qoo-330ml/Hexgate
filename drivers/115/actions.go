@@ -689,7 +689,8 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 			dirID = "0"
 		}
 		if localPath := paramString(params, "local_path"); localPath != "" {
-			res, ok, err := i.driver.TryRapidUpload(ctx, dirID, localPath)
+			sha1Hint := strings.ToUpper(strings.TrimSpace(paramString(params, "sha1")))
+			res, ok, err := i.driver.TryRapidUploadWithHash(ctx, dirID, localPath, sha1Hint)
 			if err != nil {
 				return nil, map115Error("rapid upload local", err)
 			}
@@ -750,15 +751,8 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 				resolvePickCode = b
 			}
 		}
-		var (
-			res *models.UploadResult
-			err error
-		)
-		if resolvePickCode {
-			res, err = i.driver.UploadFile(ctx, dirID, localPath)
-		} else {
-			res, err = i.driver.UploadFileWithoutPickCode(ctx, dirID, localPath)
-		}
+		sha1Hint := strings.ToUpper(strings.TrimSpace(paramString(params, "sha1")))
+		res, err := i.driver.UploadFileWithHash(ctx, dirID, localPath, sha1Hint, resolvePickCode)
 		if err != nil {
 			return nil, map115Error("upload local file", err)
 		}
