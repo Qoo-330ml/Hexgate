@@ -31,6 +31,43 @@ func TestExtract115SourceFromStringParsesStorageSTRM(t *testing.T) {
 	}
 }
 
+func TestExtract115SourceFromStringPrefersPickCodeOverPath(t *testing.T) {
+	raw := "http://127.0.0.1:2083/strm/api/302?pickcode=abc123456&path=%2F%E5%BD%B1%E9%9F%B3%2FDune.mkv"
+	got := extract115SourceFromString(raw, "127.0.0.1:2083")
+	pickCode, ok := embyPickCodeFromCacheValue(got)
+	if !ok || pickCode != "abc123456" {
+		t.Fatalf("expected pickcode priority when both pickcode and path are present, got=%q pickCode=%q ok=%v", got, pickCode, ok)
+	}
+	if _, isPlainPath := embyPathFromCacheValue(got); isPlainPath {
+		t.Fatalf("pickcode cache value should not be treated as plain 115 path: %q", got)
+	}
+
+	// Falls back to path when pickcode is absent or blank.
+	pathOnly := "http://127.0.0.1:2083/strm/api/302?path=%2F%E5%BD%B1%E9%9F%B3%2FDune.mkv"
+	if gotPath := extract115SourceFromString(pathOnly, "127.0.0.1:2083"); gotPath != "/影音/Dune.mkv" {
+		t.Fatalf("expected path fallback when pickcode is absent, got=%q", gotPath)
+	}
+
+	// Storage URLs still keep storage priority even if a stray pickcode is present.
+	storageRaw := "http://127.0.0.1:2083/strm/api/302?storage=quark-box&pickcode=ignored&path=%2FMovies%2FDune.mkv"
+	if gotStorage := extract115SourceFromString(storageRaw, "127.0.0.1:2083"); gotStorage != embyStorageCacheValue("quark-box", "/Movies/Dune.mkv") {
+		t.Fatalf("expected storage priority over pickcode, got=%q", gotStorage)
+	}
+
+	// PlaybackInfo payload with both pickcode and path should resolve to pickcode.
+	payload := map[string]any{
+		"MediaSources": []any{
+			map[string]any{
+				"Id":   "ms-1",
+				"Path": raw,
+			},
+		},
+	}
+	if found := find115SourceInPlaybackInfo(payload, "127.0.0.1:2083"); found != embyPickCodeCacheValue("abc123456") {
+		t.Fatalf("expected PlaybackInfo to prefer pickcode, got=%q", found)
+	}
+}
+
 func TestRedir302ServeStorageWebDAVProxyProtectsAuth(t *testing.T) {
 	var seenAuth string
 	var seenRange string

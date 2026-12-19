@@ -471,11 +471,11 @@ func extract115SourceFromString(raw string, standardHost string) string {
 			return embyStorageCacheValue(storage, path)
 		}
 	}
-	if path := u.Query().Get("path"); path != "" {
-		return path
-	}
 	if pickCode := strings.TrimSpace(u.Query().Get("pickcode")); pickCode != "" {
 		return embyPickCodeCacheValue(pickCode)
+	}
+	if path := u.Query().Get("path"); path != "" {
+		return path
 	}
 	return ""
 }
