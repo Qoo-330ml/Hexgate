@@ -2,6 +2,9 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -416,6 +419,67 @@ func TestEmbyPlaybackEventDedupeUsesUnnotifiedStateChanges(t *testing.T) {
 	rememberEmbyPlaybackEvent("playback.pause", payload, now.Add(2*time.Second))
 	if !shouldNotifyEmbyPlaybackEvent("playback.resume", payload, now.Add(3*time.Second)) {
 		t.Fatal("expected resume after observed pause to notify")
+	}
+}
+
+func TestNotifyEmbyMediaUpdatedUsesVirtualFoldersForLuxCompat(t *testing.T) {
+	var updatedPayload struct {
+		Updates []struct {
+			Path       string `json:"Path"`
+			UpdateType string `json:"UpdateType"`
+		} `json:"Updates"`
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/Library/VirtualFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"ItemId":    "lib-anime",
+					"Name":      "动漫节目",
+					"Locations": []string{"/strm/media/动漫", "/strm/media/电视剧/国漫"},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/Library/MediaFolders":
+			// 模拟 Lux 返回前 100 条子目录分页，不含目标剧集路径
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"TotalRecordCount": 2016,
+				"Items": []map[string]any{
+					{"Id": "child-1", "Name": "00 -01 -00 (2023)", "Path": "/strm/media/电影/动画电影/00 -01 -00 (2023)"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/Library/Media/Updated":
+			if err := json.NewDecoder(r.Body).Decode(&updatedPayload); err != nil {
+				t.Fatalf("decode MediaUpdated payload: %v", err)
+			}
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	cfg := &gcfg.Config{
+		Emby: gcfg.EmbyConfig{
+			URL:    server.URL,
+			APIKey: "test-token",
+		},
+	}
+	targetPath := "/strm/media/电视剧/国漫/师兄啊师兄 (2023)/Season 1"
+	if err := notifyEmbyMediaUpdated(cfg, targetPath, "Created"); err != nil {
+		t.Fatalf("notifyEmbyMediaUpdated() error = %v", err)
+	}
+	if len(updatedPayload.Updates) != 1 || updatedPayload.Updates[0].Path != targetPath || updatedPayload.Updates[0].UpdateType != "Created" {
+		t.Fatalf("MediaUpdated payload = %+v", updatedPayload)
+	}
+
+	// 库外路径仍应被拦截，不触发 /Library/Media/Updated
+	updatedPayload.Updates = nil
+	if err := notifyEmbyMediaUpdated(cfg, "/strm/outside/unknown", "Created"); err == nil {
+		t.Fatal("expected error for path outside configured libraries")
+	}
+	if len(updatedPayload.Updates) != 0 {
+		t.Fatalf("unexpected MediaUpdated call for outside path: %+v", updatedPayload)
 	}
 }
 
