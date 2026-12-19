@@ -743,7 +743,14 @@ func pollPTAttemptsNowHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	rep, err := svc.PollPTAttempts(c.Request.Context())
+	rep, busy, err := runManualPTPoll(c.Request.Context(), svc.PollPTAttempts)
+	if c.Request.Context().Err() != nil {
+		return
+	}
+	if busy {
+		c.JSON(http.StatusConflict, gin.H{"error": "PT 巡检正在执行中，请稍候"})
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return

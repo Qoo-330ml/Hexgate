@@ -135,12 +135,46 @@ var knownMediaExtensions = map[string]bool{
 	".vtt": true, ".idx": true, ".nfo": true, ".torrent": true,
 }
 
-func stripKnownMediaExtension(name string) string {
-	// 兼容 RSS / 种子双语标题中的 "中文名 / English Title"（两侧带空格的斜杠不是目录分隔符）
-	if strings.Contains(name, " / ") {
-		name = strings.ReplaceAll(name, " / ", " ")
+// LooksLikeMediaPath reports whether name appears to be a filesystem path or media filename
+// (as opposed to an RSS/PT release title that happens to contain "/" such as "动作/动画/奇幻").
+func LooksLikeMediaPath(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return false
 	}
-	base := filepath.Base(name)
+	if strings.Contains(trimmed, "\\") {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "./") || strings.HasPrefix(trimmed, "../") {
+		return true
+	}
+	// Windows drive letter path with forward slash, e.g. C:/Media/...
+	if len(trimmed) >= 3 &&
+		((trimmed[0] >= 'a' && trimmed[0] <= 'z') || (trimmed[0] >= 'A' && trimmed[0] <= 'Z')) &&
+		trimmed[1] == ':' && trimmed[2] == '/' {
+		return true
+	}
+	if ext := strings.ToLower(filepath.Ext(trimmed)); ext != "" && knownMediaExtensions[ext] {
+		return true
+	}
+	return false
+}
+
+func stripKnownMediaExtension(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return ""
+	}
+	if !LooksLikeMediaPath(trimmed) {
+		// 非文件系统路径的 RSS / PT 标题常包含 "/"（如 "中文名 / English"、"动作/动画/奇幻"、"演员A/演员B"），
+		// 不能交给 filepath.Base 截断导致前面的剧名、季号和集号全部丢失。
+		return strings.ReplaceAll(trimmed, "/", " ")
+	}
+	// 兼容带扩展名的双语标题中的 "中文名 / English Title"（两侧带空格的斜杠不是目录分隔符）
+	if strings.Contains(trimmed, " / ") {
+		trimmed = strings.ReplaceAll(trimmed, " / ", " ")
+	}
+	base := filepath.Base(trimmed)
 	ext := strings.ToLower(filepath.Ext(base))
 	if ext != "" && knownMediaExtensions[ext] {
 		return strings.TrimSuffix(base, filepath.Ext(base))

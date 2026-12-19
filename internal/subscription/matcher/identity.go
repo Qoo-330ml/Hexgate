@@ -330,6 +330,9 @@ func parseChineseSeasonNumber(raw string) int {
 }
 
 func extractSeasonFromParentDirs(path string) int {
+	if !organizer.LooksLikeMediaPath(path) {
+		return 0
+	}
 	norm := strings.ReplaceAll(path, "\\", "/")
 	idx := strings.LastIndex(norm, "/")
 	if idx <= 0 {

@@ -289,3 +289,41 @@ func TestParseCandidateFansubBracketedEpisodeAndIdentity(t *testing.T) {
 		t.Fatalf("expected S03E14 from parent dir season, got S=%d E=%v", dirEp.Season, dirEp.Episodes)
 	}
 }
+
+func TestParseCandidate_PTTitleWithSlashesNotTruncatedAsPath(t *testing.T) {
+	// Real HHWEB PT title where subtitle is appended inside Title and contains unspaced "/"
+	// in genre/cast lists ("动作/动画/奇幻", "钱文青/李诗萌/青泯邑"). Must NOT be truncated by filepath.Base
+	// and must NOT be misclassified as a season pack.
+	rawTitle := "A Record of a Mortals Journey to Immortality S01 2020 2160p WEB-DL H.265 HDR AAC-HHWEB[凡人修仙传 / A Mortal's Journey: Fighting in Mulan Grassland | 第205集 | 4K HDR | 类型: 动作/动画/奇幻 | 主演: 钱文青/李诗萌/青泯邑"
+	p := ParseCandidate(CandidateInput{
+		SourceKind: "torrent",
+		Title:      rawTitle,
+	})
+	if p.Season != 1 {
+		t.Fatalf("expected Season=1, got %d (parsed=%+v)", p.Season, p)
+	}
+	if len(p.Episodes) != 1 || p.Episodes[0] != 205 {
+		t.Fatalf("expected Episodes=[205], got %v (parsed=%+v)", p.Episodes, p)
+	}
+	if p.IsSeasonPack {
+		t.Fatalf("single-episode PT title with '/' must not be classified as season pack: %+v", p)
+	}
+	if p.Resolution != "2160p" || p.SourceTier != "web-dl" || p.VideoCodec != "hevc" {
+		t.Fatalf("expected 2160p/web-dl/hevc preserved, got res=%q src=%q codec=%q", p.Resolution, p.SourceTier, p.VideoCodec)
+	}
+	if p.Year != 2020 {
+		t.Fatalf("expected Year=2020, got %d", p.Year)
+	}
+
+	media := MediaIdentity{
+		Kind:          "tv",
+		Title:         "凡人修仙传",
+		OriginalTitle: "凡人修仙传",
+		Year:          2020,
+		Aliases:       []string{"A Record of a Mortal's Journey to Immortality", "A Record of a Mortals Journey to Immortality"},
+	}
+	m := MatchIdentity(media, CandidateInput{SourceKind: "torrent", Title: rawTitle}, p)
+	if !m.Matched || m.Season != 1 || len(m.Episodes) != 1 || m.Episodes[0] != 205 {
+		t.Fatalf("expected MatchIdentity S01E205 match, got %+v", m)
+	}
+}

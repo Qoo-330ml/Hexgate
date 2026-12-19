@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/subscription"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 	"github.com/gin-gonic/gin"
@@ -180,5 +181,69 @@ func TestUnwrapActionStorageDriver_ExposesUnderlyingVFSAndLongAction(t *testing.
 		ExecuteActionLong(context.Context, string, map[string]any) (*vfsplugin.ActionResponse, error)
 	}); !ok {
 		t.Fatalf("expected unwrapped driver to satisfy ExecuteActionLong")
+	}
+}
+
+func TestRunManualPTPoll_DetachesFromRequestCancelAndSerializes(t *testing.T) {
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var sawCtxErr error
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rep, busy, err := runManualPTPoll(reqCtx, func(ctx context.Context) (*subscription.PTPollReport, error) {
+			close(started)
+			<-release
+			sawCtxErr = ctx.Err()
+			return &subscription.PTPollReport{CheckedAttempts: 1, StagedUploaded: 1}, nil
+		})
+		if busy || err != nil || rep == nil || rep.StagedUploaded != 1 {
+			t.Errorf("unexpected first poll result: rep=%+v busy=%v err=%v", rep, busy, err)
+		}
+	}()
+
+	<-started
+	// Cancel the HTTP request context mid-flight (simulating client disconnect / proxy timeout).
+	cancelReq()
+
+	// Concurrent manual poll must report busy without invoking pollFn.
+	calledConcurrent := false
+	_, busy, err := runManualPTPoll(context.Background(), func(ctx context.Context) (*subscription.PTPollReport, error) {
+		calledConcurrent = true
+		return &subscription.PTPollReport{}, nil
+	})
+	if err != nil || !busy || calledConcurrent {
+		t.Fatalf("expected concurrent poll to be rejected as busy, busy=%v called=%v err=%v", busy, calledConcurrent, err)
+	}
+
+	close(release)
+	<-done
+
+	if sawCtxErr != nil {
+		t.Fatalf("expected detached PT poll context to ignore HTTP request cancel, got %v", sawCtxErr)
+	}
+
+	// When a worker context exists, graceful shutdown cancels subscriptionDetachedContext.
+	workerCtx, cancelWorker := context.WithCancel(context.Background())
+	subWorkerMu.Lock()
+	prevWorker := subWorker
+	subWorker = &subscriptionWorker{ctx: workerCtx, cancel: cancelWorker}
+	subWorkerMu.Unlock()
+	defer func() {
+		subWorkerMu.Lock()
+		subWorker = prevWorker
+		subWorkerMu.Unlock()
+	}()
+
+	detached := subscriptionDetachedContext(context.Background())
+	if detached.Err() != nil {
+		t.Fatalf("expected active worker context, got %v", detached.Err())
+	}
+	cancelWorker()
+	if detached.Err() != context.Canceled {
+		t.Fatalf("expected worker shutdown to cancel detached context, got %v", detached.Err())
 	}
 }

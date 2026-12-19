@@ -2041,36 +2041,47 @@ func ensureRemoteDirPath(ctx context.Context, drv vfs.Driver, cleanPath string) 
 
 type subscriptionWorker struct {
 	mu      sync.Mutex
+	ctx     context.Context
 	cancel  context.CancelFunc
 	stopped chan struct{}
 }
 
 var (
-	subWorker          *subscriptionWorker
-	subscriptionTickMu sync.Mutex
+	subWorkerMu          sync.Mutex
+	subWorker            *subscriptionWorker
+	subscriptionTickMu   sync.Mutex
+	subscriptionPTPollMu sync.Mutex
 )
 
 func startSubscriptionWorker() {
+	subWorkerMu.Lock()
 	if subWorker != nil {
+		subWorkerMu.Unlock()
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &subscriptionWorker{
+		ctx:     ctx,
 		cancel:  cancel,
 		stopped: make(chan struct{}),
 	}
 	subWorker = w
+	subWorkerMu.Unlock()
 	go w.loop(ctx)
 }
 
 func stopSubscriptionWorker() {
-	if subWorker == nil {
+	subWorkerMu.Lock()
+	w := subWorker
+	subWorker = nil
+	subWorkerMu.Unlock()
+	if w == nil {
 		return
 	}
-	subWorker.mu.Lock()
-	cancel := subWorker.cancel
-	stopped := subWorker.stopped
-	subWorker.mu.Unlock()
+	w.mu.Lock()
+	cancel := w.cancel
+	stopped := w.stopped
+	w.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
@@ -2080,7 +2091,31 @@ func stopSubscriptionWorker() {
 		case <-time.After(3 * time.Second):
 		}
 	}
-	subWorker = nil
+}
+
+// subscriptionDetachedContext returns a context decoupled from HTTP request cancellation
+// (so browser disconnects or proxy timeouts do not abort in-flight cloud uploads) while
+// still honoring graceful server shutdown when the subscription worker is active.
+func subscriptionDetachedContext(reqCtx context.Context) context.Context {
+	subWorkerMu.Lock()
+	w := subWorker
+	subWorkerMu.Unlock()
+	if w != nil && w.ctx != nil {
+		return w.ctx
+	}
+	if reqCtx != nil {
+		return context.WithoutCancel(reqCtx)
+	}
+	return context.Background()
+}
+
+func runManualPTPoll(reqCtx context.Context, pollFn func(context.Context) (*subscription.PTPollReport, error)) (*subscription.PTPollReport, bool, error) {
+	if !subscriptionPTPollMu.TryLock() {
+		return nil, true, nil
+	}
+	defer subscriptionPTPollMu.Unlock()
+	rep, err := pollFn(subscriptionDetachedContext(reqCtx))
+	return rep, false, err
 }
 
 func (w *subscriptionWorker) loop(ctx context.Context) {
@@ -2159,20 +2194,25 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 							Emit(store)
 					}
 				}
-				if ptRep, ptErr := svc.PollPTAttempts(ctx); ptErr == nil && ptRep != nil && (ptRep.StagedUploaded > 0 || ptRep.TrialPromoted > 0 || ptRep.LandingBraked > 0) {
-					if ptRep.LandingBraked > 0 {
-						hexlog.New("error", "subscription", "sub.pt_landing_brake").
-							Narrative("PT 下载落点安全刹车已触发（发现 %d 处异常挂载），已暂停自动换源以保护流量", ptRep.LandingBraked).
-							Metric("异常挂载", fmt.Sprintf("%d 处", ptRep.LandingBraked), "bad").
-							Emit(store)
-					} else {
-						hexlog.New("info", "subscription", "sub.pt_poll").
-							Narrative("PT 下载队列巡检完成：入云 %d 项、试用晋升 %d 项、保种清理 %d 项", ptRep.StagedUploaded, ptRep.TrialPromoted, ptRep.SeedCleaned).
-							Metric("入云", fmt.Sprintf("%d", ptRep.StagedUploaded), "good").
-							Metric("晋升", fmt.Sprintf("%d", ptRep.TrialPromoted)).
-							Metric("清理", fmt.Sprintf("%d", ptRep.SeedCleaned)).
-							Emit(store)
-					}
+				if subscriptionPTPollMu.TryLock() {
+					func() {
+						defer subscriptionPTPollMu.Unlock()
+						if ptRep, ptErr := svc.PollPTAttempts(ctx); ptErr == nil && ptRep != nil && (ptRep.StagedUploaded > 0 || ptRep.TrialPromoted > 0 || ptRep.LandingBraked > 0) {
+							if ptRep.LandingBraked > 0 {
+								hexlog.New("error", "subscription", "sub.pt_landing_brake").
+									Narrative("PT 下载落点安全刹车已触发（发现 %d 处异常挂载），已暂停自动换源以保护流量", ptRep.LandingBraked).
+									Metric("异常挂载", fmt.Sprintf("%d 处", ptRep.LandingBraked), "bad").
+									Emit(store)
+							} else {
+								hexlog.New("info", "subscription", "sub.pt_poll").
+									Narrative("PT 下载队列巡检完成：入云 %d 项、试用晋升 %d 项、保种清理 %d 项", ptRep.StagedUploaded, ptRep.TrialPromoted, ptRep.SeedCleaned).
+									Metric("入云", fmt.Sprintf("%d", ptRep.StagedUploaded), "good").
+									Metric("晋升", fmt.Sprintf("%d", ptRep.TrialPromoted)).
+									Metric("清理", fmt.Sprintf("%d", ptRep.SeedCleaned)).
+									Emit(store)
+							}
+						}
+					}()
 				}
 				if subscriptionDue(now, lastMetaRefresh, 1*time.Hour) {
 					lastMetaRefresh = now

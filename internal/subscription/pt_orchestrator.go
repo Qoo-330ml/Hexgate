@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"syscall"
@@ -1979,8 +1980,13 @@ const (
 	ptNonUploadFailureCooldown = 15 * time.Minute
 )
 
+var pluginInstanceURLRE = regexp.MustCompile(`(?i)https?://unix/v1/instances/[^\s"']+`)
+
 func isCloudStorageThrottleError(err error) bool {
 	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	if errors.Is(err, ErrQuotaExceeded) {
@@ -1993,7 +1999,9 @@ func isCloudStorageThrottleError(err error) bool {
 			return true
 		}
 	}
-	msg := strings.ToLower(err.Error())
+	// Strip plugin UDS URL (e.g. http://unix/v1/instances/115-cookie-xxx/actions/upload_local)
+	// so instance IDs containing "cookie" / "429" / etc. never trigger false throttle backoffs.
+	msg := strings.ToLower(pluginInstanceURLRE.ReplaceAllString(err.Error(), ""))
 	for _, kw := range []string{
 		"rate limit",
 		"too many requests",

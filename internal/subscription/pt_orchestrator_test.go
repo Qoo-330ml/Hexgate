@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -632,5 +633,31 @@ func TestPollPTAttemptsUploadFailureBackoffAndExhaustion(t *testing.T) {
 	after, err := svc.GetSubscriptionDetail(detail.ID)
 	if err != nil || len(after.WantedItems) != 1 || after.WantedItems[0].Status != database.WantedStatusWanted {
 		t.Fatalf("expected wanted unit restored from uploading to wanted after exhaustion, got %+v err=%v", after.WantedItems, err)
+	}
+}
+
+func TestCloudStorageThrottleErrorIgnoresPluginInstanceURLAndCancel(t *testing.T) {
+	cancelErr := fmt.Errorf(`云盘本地上传失败(凡人修仙传 - S01E205.mp4): Post "http://unix/v1/instances/115-cookie-c6cde891dd5c/actions/upload_local": %w`, context.Canceled)
+	if isCloudStorageThrottleError(cancelErr) {
+		t.Fatalf("context.Canceled on 115-cookie-* instance URL must not be treated as throttle error")
+	}
+	if d := ptUploadRetryBackoff(1, cancelErr); d != ptUploadRetryBaseBackoff {
+		t.Fatalf("expected %v backoff for context.Canceled, got %v", ptUploadRetryBaseBackoff, d)
+	}
+
+	eofErr := errors.New(`云盘本地上传失败(凡人修仙传 - S01E205.mp4): Post "http://unix/v1/instances/115-cookie-c6cde891dd5c/actions/upload_local": unexpected EOF`)
+	if isCloudStorageThrottleError(eofErr) {
+		t.Fatalf("EOF on 115-cookie-* instance URL must not falsely match keyword 'cookie'")
+	}
+	if d := ptUploadRetryBackoff(1, eofErr); d != ptUploadRetryBaseBackoff {
+		t.Fatalf("expected %v backoff for EOF, got %v", ptUploadRetryBaseBackoff, d)
+	}
+
+	realCookieErr := errors.New(`云盘本地上传失败(凡人修仙传 - S01E205.mp4): Post "http://unix/v1/instances/115-cookie-c6cde891dd5c/actions/upload_local": 115 cookie 已失效`)
+	if !isCloudStorageThrottleError(realCookieErr) {
+		t.Fatalf("real cookie error must still be classified as throttle/auth error")
+	}
+	if d := ptUploadRetryBackoff(1, realCookieErr); d != ptUploadThrottleMinBackoff {
+		t.Fatalf("expected %v backoff for real cookie error, got %v", ptUploadThrottleMinBackoff, d)
 	}
 }
