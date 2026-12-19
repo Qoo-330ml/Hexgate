@@ -1,0 +1,188 @@
+import { useEffect, useRef, useState } from "react"
+import { ChevronDown, Loader2, LogIn, PlugZap, Plus, RefreshCw } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { SegmentedControl } from "@/components/ui/segmented-control"
+import { AutoSaveStatus } from "@/components/AutoSaveStatus"
+import type { AutoSaveStatus as AutoSaveStatusValue } from "@/lib/autoSave"
+import type { StoragePoolMeta } from "./StoragePoolSection"
+
+type AccountPoolToolbarProps = {
+  embedded: boolean
+  autoSaveStatus: AutoSaveStatusValue
+  activePoolTab: "115" | "storages"
+  onTabChange: (tab: "115" | "storages") => void
+  active115AccountCount: number
+  pluginCount: number
+  mainOnlineCount: number
+  mainTotalCount: number
+  guestGroupCount: number
+  onlineSlotCount: number
+  totalSlotCount: number
+  refreshingAll: boolean
+  signingInAll: boolean
+  storageMeta: StoragePoolMeta
+  storageInstanceCount: number
+  onRefreshAll115: () => void
+  onSignInAll: () => void
+  onAddGuestCookie: () => void
+  onTestAllStorages: () => void
+  onAddStorageInstance: (pluginId: string) => void
+}
+
+export function AccountPoolToolbar({
+  embedded,
+  autoSaveStatus,
+  activePoolTab,
+  onTabChange,
+  active115AccountCount,
+  pluginCount,
+  mainOnlineCount,
+  mainTotalCount,
+  guestGroupCount,
+  onlineSlotCount,
+  totalSlotCount,
+  refreshingAll,
+  signingInAll,
+  storageMeta,
+  storageInstanceCount,
+  onRefreshAll115,
+  onSignInAll,
+  onAddGuestCookie,
+  onTestAllStorages,
+  onAddStorageInstance,
+}: AccountPoolToolbarProps) {
+  const [addPluginMenuOpen, setAddPluginMenuOpen] = useState(false)
+  const addPluginMenuRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!addPluginMenuOpen) return
+    const handleOutside = (e: MouseEvent) => {
+      if (addPluginMenuRef.current && !addPluginMenuRef.current.contains(e.target as Node)) {
+        setAddPluginMenuOpen(false)
+      }
+    }
+    document.addEventListener("mousedown", handleOutside)
+    return () => document.removeEventListener("mousedown", handleOutside)
+  }, [addPluginMenuOpen])
+
+  return (
+    <section className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-border/80 bg-card px-3 py-2 shadow-xs">
+      <div className="flex flex-wrap items-center gap-2.5">
+        <SegmentedControl
+          value={activePoolTab}
+          options={[
+            { value: "115", label: `115 网盘号池 (${active115AccountCount})` },
+            { value: "storages", label: `网盘插件中心 (${pluginCount})` },
+          ]}
+          onChange={v => {
+            onTabChange(v as "115" | "storages")
+            setAddPluginMenuOpen(false)
+          }}
+        />
+
+        <div className="hidden items-center gap-1.5 pl-1 text-xs text-muted-foreground tabular-nums sm:flex">
+          {activePoolTab === "115" ? (
+            <>
+              <span>主号 <strong className="font-semibold text-foreground">{mainOnlineCount}/{mainTotalCount}</strong> Cookie</span>
+              <span>·</span>
+              <span>独立小号 <strong className="font-semibold text-foreground">{guestGroupCount}</strong></span>
+              <span>·</span>
+              <span>轮询槽位 <strong className="font-semibold text-foreground">{onlineSlotCount}/{totalSlotCount}</strong></span>
+            </>
+          ) : (
+            <>
+              <span>在线驱动 <strong className="font-semibold text-foreground">{storageMeta.runningDrivers}/{storageMeta.totalDrivers}</strong></span>
+              <span>·</span>
+              <span>启用实例 <strong className="font-semibold text-foreground">{pluginCount}</strong></span>
+              <span>·</span>
+              <span>已测通 <strong className="font-semibold text-foreground">{storageMeta.connectedCount}</strong></span>
+            </>
+          )}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        {embedded && <AutoSaveStatus status={autoSaveStatus} />}
+        {activePoolTab === "115" ? (
+          <>
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={refreshingAll}
+              onClick={onRefreshAll115}
+              className="h-7 bg-background/60 px-2.5 text-[11.5px]"
+            >
+              {refreshingAll ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+              刷新容量
+            </Button>
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={signingInAll}
+              onClick={onSignInAll}
+              className="h-7 bg-background/60 px-2.5 text-[11.5px]"
+            >
+              {signingInAll ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <LogIn className="h-3.5 w-3.5" />}
+              一键全签到
+            </Button>
+            <Button
+              size="xs"
+              onClick={onAddGuestCookie}
+              className="h-7 px-2.5 text-[11.5px]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              添加小号
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={storageMeta.testingAll || storageInstanceCount === 0}
+              onClick={onTestAllStorages}
+              className="h-7 bg-background/60 px-2.5 text-[11.5px]"
+            >
+              {storageMeta.testingAll ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />}
+              全部测试连接
+            </Button>
+            <div ref={addPluginMenuRef} className="relative">
+              <Button
+                size="xs"
+                disabled={storageMeta.availablePlugins.length === 0}
+                onClick={() => setAddPluginMenuOpen(prev => !prev)}
+                className="h-7 px-2.5 text-[11.5px]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                添加存储实例
+                <ChevronDown className="h-3 w-3 opacity-80" />
+              </Button>
+              {addPluginMenuOpen && (
+                <div className="absolute left-0 sm:left-auto sm:right-0 top-8 z-30 w-56 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-card p-1.5 shadow-xl">
+                  <div className="px-2 py-1 text-[10.5px] font-semibold text-muted-foreground">选择已加载网盘驱动</div>
+                  {storageMeta.availablePlugins.map(plug => (
+                    <button
+                      key={plug.id}
+                      type="button"
+                      onClick={() => {
+                        onAddStorageInstance(plug.id)
+                        setAddPluginMenuOpen(false)
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-primary/10"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-semibold text-foreground">{plug.display_name || plug.id}</div>
+                        <div className="text-[10px] text-muted-foreground">v{plug.version}</div>
+                      </div>
+                      <span className="shrink-0 text-[11px] font-semibold text-primary">＋ 添加</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </section>
+  )
+}
