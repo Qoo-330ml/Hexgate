@@ -148,6 +148,9 @@ type Redir302 struct {
 	proxyTransportMu     sync.Mutex
 	proxyTransport       *http.Transport
 	configModTime        time.Time
+	configCheckInterval  time.Duration
+	configLastCheckNano  atomic.Int64
+	configModTimeNano    atomic.Int64
 	// configCookieFingerprints 是上一次配置重载时的 Cookie 集合快照。
 	configCookieFingerprints map[string]struct{}
 	userAccountsLoadedAt     time.Time
@@ -157,7 +160,18 @@ type Redir302 struct {
 	downloadCacheLastClean atomic.Int64
 	downloadCacheWrites    atomic.Int32
 	downloadCacheCleaning  atomic.Bool
-	lastIssuedURL          sync.Map
+	// 轻量高频缓存清理节流时间戳，消除每次写入全表 Range 扫描。
+	lastIssuedLastClean  atomic.Int64
+	lastIssuedWrites     atomic.Int32
+	userExpiryLastClean  atomic.Int64
+	bgRefreshLastClean   atomic.Int64
+	playbackLogLastClean atomic.Int64
+	tokenAuthLastClean   atomic.Int64
+	embyHostDNSMu        sync.Mutex
+	embyHostDNSHost      string
+	embyHostDNSIPs       []netip.Addr
+	embyHostDNSExpiresAt time.Time
+	lastIssuedURL        sync.Map
 	embyPathCache          sync.Map
 	pathPickCodeCache      sync.Map
 	pathFailureCache       sync.Map
@@ -428,7 +442,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		}
 		if r.isEmbyUserExpired(embyUserID) {
 			if targetURL, fileName, trace := r.resolveExpiredNoticeURL(req, selected); targetURL != "" {
-				r.logPlaybackEvent("Emby expired", itemID, clientIP, entryName(selected), trace, "")
+				r.logPlaybackEventAsync("Emby expired", itemID, clientIP, entryName(selected), trace, "")
 				r.redirectCDN(w, req, targetURL, fileName, nil)
 				return nil
 			}
@@ -440,16 +454,17 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		}
 
 		mediaSourceID := requestedEmbyMediaSourceID(req)
-		source115 := ""
-		if mediaSourceID == "" {
-			source115 = r.lookupFreshEmbySource(itemID)
-		}
+		source115 := r.lookupFreshEmbySourceForMediaSource(itemID, mediaSourceID)
 		embyQueried := false
 		if source115 == "" && r.canQueryEmbyItemSource() {
 			embyQueried = true
 			source115 = r.fetchEmbyItem115Source(req.Context(), itemID, mediaSourceID, true)
 			if source115 != "" {
-				r.storeEmbySource(itemID, source115)
+				if mediaSourceID != "" {
+					r.rememberEmbySourceForMediaSource(itemID, mediaSourceID, source115)
+				} else {
+					r.storeEmbySource(itemID, source115)
+				}
 			}
 		}
 		if source115 == "" && !embyQueried {
@@ -496,7 +511,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 			if leaseAccount != "" {
 				r.markPlaybackLease(leaseAccount, sourceKey, clientIP, userAgent)
 			}
-			r.logPlaybackEvent("Emby direct", source115, clientIP, firstNonEmptyString(entryName(dlEntry), leaseAccount), resolvedDriverType, accountName)
+			r.logPlaybackEventAsync("Emby direct", source115, clientIP, firstNonEmptyString(entryName(dlEntry), leaseAccount), resolvedDriverType, accountName)
 			debugLogf("[hexgate·302] %s Emby 直链重定向 item=%s source=%s trace=%s -> %s\n",
 				time.Now().Format("15:04:05"), itemID, source115, trace, safeCDNURLForLog(targetURL))
 			r.logger.Info("Emby 播放已 302 重定向至直链", zap.String("item_id", itemID), zap.String("source", source115), zap.String("trace", trace))
@@ -544,7 +559,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 			}
 			if expiredUID != "" {
 				if targetURL, fileName, trace := r.resolveExpiredNoticeURL(req, selected); targetURL != "" {
-					r.logPlaybackEvent("STRM expired", "存储="+storageName+" 路径="+filePath, clientIP, storageName, trace, "")
+					r.logPlaybackEventAsync("STRM expired", "存储="+storageName+" 路径="+filePath, clientIP, storageName, trace, "")
 					r.redirectCDN(w, req, targetURL, fileName, nil)
 					return nil
 				}
@@ -578,7 +593,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		}
 		if expiredUID != "" {
 			if targetURL, fileName, trace := r.resolveExpiredNoticeURL(req, selected); targetURL != "" {
-				r.logPlaybackEvent("STRM expired", "PickCode="+pickCode, clientIP, entryName(selected), trace, "")
+				r.logPlaybackEventAsync("STRM expired", "PickCode="+pickCode, clientIP, entryName(selected), trace, "")
 				r.redirectCDN(w, req, targetURL, fileName, nil)
 				return nil
 			}
@@ -641,7 +656,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		}
 		if expiredUID != "" {
 			if targetURL, fileName, trace := r.resolveExpiredNoticeURL(req, selected); targetURL != "" {
-				r.logPlaybackEvent("STRM expired", "路径="+filePath, clientIP, entryName(selected), trace, "")
+				r.logPlaybackEventAsync("STRM expired", "路径="+filePath, clientIP, entryName(selected), trace, "")
 				r.redirectCDN(w, req, targetURL, fileName, nil)
 				return nil
 			}

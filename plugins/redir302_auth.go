@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	neturl "net/url"
 	"os"
 	"path/filepath"
@@ -58,6 +59,36 @@ func parseRemoteIP(remoteAddr string) net.IP {
 	return net.ParseIP(raw)
 }
 
+const embyHostDNSCacheTTL = 60 * time.Second
+
+func (r *Redir302) lookupEmbyHostIPs(host string) []netip.Addr {
+	now := time.Now()
+	r.embyHostDNSMu.Lock()
+	if r.embyHostDNSHost == host && now.Before(r.embyHostDNSExpiresAt) {
+		cached := r.embyHostDNSIPs
+		r.embyHostDNSMu.Unlock()
+		return cached
+	}
+	r.embyHostDNSMu.Unlock()
+
+	ips, err := net.LookupIP(host)
+	var addrs []netip.Addr
+	if err == nil {
+		addrs = make([]netip.Addr, 0, len(ips))
+		for _, ip := range ips {
+			if addr, ok := netip.AddrFromSlice(ip); ok {
+				addrs = append(addrs, addr.Unmap())
+			}
+		}
+	}
+	r.embyHostDNSMu.Lock()
+	r.embyHostDNSHost = host
+	r.embyHostDNSIPs = addrs
+	r.embyHostDNSExpiresAt = now.Add(embyHostDNSCacheTTL)
+	r.embyHostDNSMu.Unlock()
+	return addrs
+}
+
 func (r *Redir302) isDirectEmbyServerRequest(req *http.Request) bool {
 	if req == nil {
 		return false
@@ -87,11 +118,14 @@ func (r *Redir302) isDirectEmbyServerRequest(req *http.Request) bool {
 	if hostIP := net.ParseIP(host); hostIP != nil {
 		return hostIP.Equal(remoteIP)
 	}
-	if ips, err := net.LookupIP(host); err == nil {
-		for _, ip := range ips {
-			if ip.Equal(remoteIP) {
-				return true
-			}
+	remoteAddr, ok := netip.AddrFromSlice(remoteIP)
+	if !ok {
+		return false
+	}
+	remoteAddr = remoteAddr.Unmap()
+	for _, ip := range r.lookupEmbyHostIPs(host) {
+		if ip == remoteAddr {
+			return true
 		}
 	}
 	return false
@@ -251,6 +285,7 @@ func (r *Redir302) verifyEmbyToken(ctx context.Context, embyURL, token, candidat
 			userID:    userID,
 			expiresAt: now.Add(ttl),
 		})
+		r.maybeCleanEmbyTokenAuthCache(now)
 	}
 	return valid, userID
 }

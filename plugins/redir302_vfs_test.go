@@ -296,6 +296,7 @@ func TestResolvePlaybackInfoDirectURLAndPrewarmForStorage(t *testing.T) {
 	}
 
 	beforeHits := openHits
+	// Already resolved above with CacheTTLSec > 0, so prewarming the same path+UA hits downloadCache (0 upstream calls).
 	r.runPrewarmEmbyRedirectURL(
 		context.Background(),
 		"item-openlist-1",
@@ -305,8 +306,22 @@ func TestResolvePlaybackInfoDirectURLAndPrewarmForStorage(t *testing.T) {
 		"",
 		"Infuse/8",
 	)
+	if openHits != beforeHits {
+		t.Fatalf("expected warm prewarm to hit downloadCache without upstream call, delta=%d", openHits-beforeHits)
+	}
+
+	// Prewarming a cold path should still hit OpenList storage directly once and populate cache.
+	r.runPrewarmEmbyRedirectURL(
+		context.Background(),
+		"item-openlist-2",
+		embyStorageCacheValue("quark-ol", "/Movie2.mkv"),
+		nil,
+		"127.0.0.1",
+		"",
+		"Infuse/8",
+	)
 	if openHits != beforeHits+1 {
-		t.Fatalf("expected prewarm to hit OpenList storage directly once, delta=%d", openHits-beforeHits)
+		t.Fatalf("expected cold prewarm to hit OpenList storage directly once, delta=%d", openHits-beforeHits)
 	}
 }
 

@@ -116,10 +116,23 @@ func (r *Redir302) resolveItemSourceForDetailPreheat(ctx context.Context, itemID
 }
 
 func (r *Redir302) hasWarmDirectCacheForSource(source115, clientIP, userKey, userAgent string) bool {
-	if pickCode, ok := embyPickCodeFromCacheValue(source115); ok {
-		_, hit := r.getDownloadCacheEntry(pickCodeDownloadCacheKey(pickCode, userAgent))
+	if storageName, storagePath, ok := embyStorageFromCacheValue(source115); ok {
+		normPath := normalizeStorageStreamPath(storagePath)
+		if normPath == "" {
+			return false
+		}
+		_, hit := r.getDownloadCacheEntry(storageStreamCacheKey(storageName, normPath, userAgent))
 		return hit
 	}
-	_, hit := r.getDownloadCacheEntry(pathDownloadCacheKey(source115, clientIP, userKey, userAgent, r.CoPlayCopy))
+	normUA := normalizeUserAgent(userAgent)
+	if pickCode, ok := embyPickCodeFromCacheValue(source115); ok {
+		cacheKey := pickCodeDownloadCacheKey(pickCode, normUA)
+		if userKey != "" {
+			cacheKey += "|uk=" + userKey
+		}
+		_, hit := r.getDownloadCacheEntry(cacheKey)
+		return hit
+	}
+	_, hit := r.getDownloadCacheEntry(pathDownloadCacheKey(source115, clientIP, userKey, normUA, r.CoPlayCopy))
 	return hit
 }

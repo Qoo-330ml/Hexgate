@@ -9,9 +9,18 @@ import (
 
 	"go.uber.org/zap"
 	"golang.org/x/time/rate"
-
-	"github.com/Qoo-330ml/Hexgate/internal/database"
 )
+
+var defaultCDNRelayHTTPClient = func() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 128
+	tr.MaxIdleConnsPerHost = 32
+	tr.IdleConnTimeout = 90 * time.Second
+	return &http.Client{
+		Transport:     tr,
+		CheckRedirect: stripCrossOriginCredentials,
+	}
+}()
 
 // outboundGuard 懒初始化 CDN 反代整流器：全局 QPS 与单链接并发槽都在这里。
 func (r *Redir302) outboundGuard() *cdnOutboundGuard {
@@ -37,21 +46,20 @@ func (r *Redir302) acquireReadSlot(accountName, sourceKey, clientIP, userAgent s
 }
 
 func (r *Redir302) relayHTTPClient() *http.Client {
-	base := http.DefaultClient
 	if r != nil {
 		r.stateMu.RLock()
 		cdn := r.cdnClient
 		r.stateMu.RUnlock()
 		if cdn != nil {
-			base = cdn
+			if cdn.CheckRedirect != nil {
+				return cdn
+			}
+			cloned := *cdn
+			cloned.CheckRedirect = stripCrossOriginCredentials
+			return &cloned
 		}
 	}
-	if base.CheckRedirect != nil {
-		return base
-	}
-	cloned := *base
-	cloned.CheckRedirect = stripCrossOriginCredentials
-	return &cloned
+	return defaultCDNRelayHTTPClient
 }
 
 // fetchCDNResponse 发一次上游 CDN 请求。403 时预读响应体用于归因（body 由调用方负责写出），
@@ -112,7 +120,7 @@ func (r *Redir302) proxyCDNWithClient(w http.ResponseWriter, req *http.Request, 
 		proxyReq, reqErr := http.NewRequestWithContext(req.Context(), req.Method, cdnURL, nil)
 		if reqErr != nil {
 			r.logger.Error("构造 CDN 代理请求失败", zap.Error(reqErr))
-			database.LogApiEvent(database.EventCDNProxy, database.CategoryCDN, req.Method, truncateCDNURL(cdnURL), "", "", http.StatusInternalServerError, time.Since(start).Milliseconds(), false, reqErr.Error(), clientIP, nil)
+			logCDNProxyAsync(req.Method, cdnURL, http.StatusInternalServerError, time.Since(start).Milliseconds(), false, reqErr.Error(), clientIP, nil)
 			http.Error(w, "proxy request error", http.StatusInternalServerError)
 			return
 		}
@@ -121,7 +129,7 @@ func (r *Redir302) proxyCDNWithClient(w http.ResponseWriter, req *http.Request, 
 		resp, peekedBody, err = r.fetchCDNResponse(cdnClient, proxyReq)
 		if err != nil {
 			r.logger.Error("请求上游 CDN 失败", zap.Error(err))
-			database.LogApiEvent(database.EventCDNProxy, database.CategoryCDN, req.Method, truncateCDNURL(cdnURL), "", "", http.StatusBadGateway, time.Since(start).Milliseconds(), false, err.Error(), clientIP, nil)
+			logCDNProxyAsync(req.Method, cdnURL, http.StatusBadGateway, time.Since(start).Milliseconds(), false, err.Error(), clientIP, nil)
 			http.Error(w, "CDN proxy error", http.StatusBadGateway)
 			return
 		}
@@ -172,7 +180,7 @@ func (r *Redir302) proxyCDNWithClient(w http.ResponseWriter, req *http.Request, 
 		zap.Bool("retried", refreshed))
 
 	isSuccess := resp.StatusCode >= 200 && resp.StatusCode < 400
-	database.LogApiEvent(database.EventCDNProxy, database.CategoryCDN, req.Method, truncateCDNURL(cdnURL), "", "", resp.StatusCode, time.Since(start).Milliseconds(), isSuccess, "", clientIP, map[string]any{
+	logCDNProxyAsync(req.Method, cdnURL, resp.StatusCode, time.Since(start).Milliseconds(), isSuccess, "", clientIP, map[string]any{
 		"content_type":   resp.Header.Get("Content-Type"),
 		"content_length": resp.Header.Get("Content-Length"),
 		"range":          req.Header.Get("Range"),

@@ -148,6 +148,9 @@ func TestWebDAVDriverOperationsAndUDSPlugin(t *testing.T) {
 	if res.URL != srv.URL+"/dav/Media/Movies/Test%20Film.mkv" && res.URL != srv.URL+"/dav/Media/Movies/Test Film.mkv" {
 		t.Fatalf("unexpected stream URL: %q", res.URL)
 	}
+	if res.CacheTTLSec <= 0 {
+		t.Fatalf("expected positive CacheTTLSec for WebDAV stream resolution, got %d", res.CacheTTLSec)
+	}
 }
 
 func TestWebDAVMultiPropstatAndDirDelete(t *testing.T) {

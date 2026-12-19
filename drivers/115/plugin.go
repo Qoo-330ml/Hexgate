@@ -93,8 +93,17 @@ type Plugin115 struct {
 	downloadCacheWrites    atomic.Int32
 	downloadCacheCleaning  atomic.Bool
 	lastIssuedURL          sync.Map
+	lastIssuedLastClean    atomic.Int64
+	lastIssuedWrites       atomic.Int32
+	lastIssuedCleaning     atomic.Bool
 	pathFailureCache       sync.Map
+	pathFailureLastClean   atomic.Int64
+	pathFailureWrites      atomic.Int32
+	pathFailureCleaning    atomic.Bool
 	backgroundRefreshAt    sync.Map
+	bgRefreshLastClean     atomic.Int64
+	bgRefreshWrites        atomic.Int32
+	bgRefreshCleaning      atomic.Bool
 	coPlayDirCache         sync.Map
 	guestDirCache          sync.Map
 	instantRedirectCache   sync.Map
@@ -203,6 +212,7 @@ func (p *Plugin115) startBackgroundLoop() {
 				p.cleanDownloadCache(now)
 				p.cleanLastIssuedDownloadURLs(now)
 				p.cleanPathFailureCache(now)
+				p.cleanAuxiliaryCaches(now)
 				p.cleanExpiredCoPlayCopies(ctx)
 				p.cleanGuestPoolBySpace(ctx)
 				if p.state != nil {

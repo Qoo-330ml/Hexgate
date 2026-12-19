@@ -145,6 +145,9 @@ func TestOpenListDriverLoginResolveAndUDSPlugin(t *testing.T) {
 	if res.Mode != vfsplugin.StreamModeProxy {
 		t.Fatalf("expected StreamModeProxy when custom Referer header required, got %s", res.Mode)
 	}
+	if res.CacheTTLSec <= 0 {
+		t.Fatalf("expected positive CacheTTLSec for OpenList stream resolution, got %d", res.CacheTTLSec)
+	}
 }
 
 func TestOpenListHeaderStringAndUpstreamUAProxy(t *testing.T) {

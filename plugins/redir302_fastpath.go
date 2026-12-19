@@ -104,13 +104,7 @@ func (r *Redir302) claimBackgroundRefresh(cacheKey string, now time.Time) bool {
 		}
 	}
 	r.backgroundRefreshAt.Store(cacheKey, now)
-	// 顺手清理过期记录，避免 key 无限增长。
-	r.backgroundRefreshAt.Range(func(k, v any) bool {
-		if at, _ := v.(time.Time); !at.IsZero() && now.Sub(at) > 2*swrRefreshInterval {
-			r.backgroundRefreshAt.Delete(k)
-		}
-		return true
-	})
+	r.maybeCleanBackgroundRefresh(now)
 	return true
 }
 
@@ -135,43 +129,82 @@ func (r *Redir302) spawnBackgroundRefresh(groupKey string, fetch func(context.Co
 	}()
 }
 
-// lookupFreshEmbySource 读取「Emby item → 115 源」快路径缓存。
-func (r *Redir302) lookupFreshEmbySource(itemID string) string {
+func embySourceCacheKey(itemID, mediaSourceID string) string {
+	itemID = strings.TrimSpace(itemID)
 	if itemID == "" {
 		return ""
 	}
-	source, _ := loadTimedString(&r.embySourceCache, itemID)
+	mediaSourceID = strings.ToLower(strings.TrimSpace(mediaSourceID))
+	if mediaSourceID == "" {
+		return itemID
+	}
+	return itemID + "|ms:" + mediaSourceID
+}
+
+// lookupFreshEmbySource 读取「Emby item → 115 源」快路径缓存。
+func (r *Redir302) lookupFreshEmbySource(itemID string) string {
+	return r.lookupFreshEmbySourceForMediaSource(itemID, "")
+}
+
+// lookupFreshEmbySourceForMediaSource 按 (itemID, mediaSourceID) 读取快路径缓存，
+// 避免带 MediaSourceId 的 Range 请求每次绕过缓存回源 Emby。
+func (r *Redir302) lookupFreshEmbySourceForMediaSource(itemID, mediaSourceID string) string {
+	key := embySourceCacheKey(itemID, mediaSourceID)
+	if key == "" {
+		return ""
+	}
+	source, _ := loadTimedString(&r.embySourceCache, key)
 	return source
 }
 
 // rememberEmbySource 记录快路径缓存，供同一次播放会话的后续请求直接命中。
 func (r *Redir302) rememberEmbySource(itemID, source115 string) {
-	if itemID == "" || source115 == "" {
+	r.rememberEmbySourceForMediaSource(itemID, "", source115)
+}
+
+// rememberEmbySourceForMediaSource 按 (itemID, mediaSourceID) 记录快路径缓存。
+func (r *Redir302) rememberEmbySourceForMediaSource(itemID, mediaSourceID, source115 string) {
+	key := embySourceCacheKey(itemID, mediaSourceID)
+	if key == "" || source115 == "" {
 		return
 	}
-	storeTimedString(&r.embySourceCache, itemID, source115, embySourceCacheTTL)
+	storeTimedString(&r.embySourceCache, key, source115, embySourceCacheTTL)
 }
 
-// cdnRedirectLogEntry 是一条待异步写入的 CDN 重定向日志。
+// cdnRedirectLogEntry 是一条待异步写入的 CDN 重定向或代理日志。
 type cdnRedirectLogEntry struct {
-	method   string
-	cdnURL   string
-	duration int64
-	clientIP string
-	meta     map[string]any
+	eventType string
+	method    string
+	cdnURL    string
+	status    int
+	duration  int64
+	success   bool
+	errMsg    string
+	clientIP  string
+	meta      map[string]any
 }
 
-// cdnRedirectLogQueue 把 302 日志从请求路径上摘下来：一次起播常伴随 3~8 个 Range 请求，
+// cdnRedirectLogQueue 把 302 与 CDN 反代日志从请求路径上摘下来：一次起播常伴随 3~8 个 Range 请求，
 // 每个都同步写一次 SQLite 既慢又容易在突发时互相阻塞。
 var cdnRedirectLogQueue = make(chan cdnRedirectLogEntry, 1024)
 
 func init() {
 	go func() {
 		for entry := range cdnRedirectLogQueue {
+			evType := entry.eventType
+			if evType == "" {
+				evType = database.EventCDNRedirect
+			}
+			status := entry.status
+			success := entry.success
+			if status == 0 && evType == database.EventCDNRedirect {
+				status = http.StatusFound
+				success = true
+			}
 			database.LogApiEvent(
-				database.EventCDNRedirect, database.CategoryCDN,
+				evType, database.CategoryCDN,
 				entry.method, truncateCDNURL(entry.cdnURL),
-				"", "", http.StatusFound, entry.duration, true, "", entry.clientIP, entry.meta,
+				"", "", status, entry.duration, success, entry.errMsg, entry.clientIP, entry.meta,
 			)
 		}
 	}()
@@ -179,8 +212,30 @@ func init() {
 
 // logCDNRedirectAsync 入队一条 302 日志；队列满时直接丢弃，绝不阻塞重定向。
 func logCDNRedirectAsync(entry cdnRedirectLogEntry) {
+	if entry.eventType == "" {
+		entry.eventType = database.EventCDNRedirect
+	}
+	if entry.status == 0 && entry.eventType == database.EventCDNRedirect {
+		entry.status = http.StatusFound
+		entry.success = true
+	}
 	select {
 	case cdnRedirectLogQueue <- entry:
 	default:
 	}
+}
+
+// logCDNProxyAsync 入队一条 CDN 反代日志；队列满时直接丢弃，避免 SQLite 写锁拖慢首帧吐流。
+func logCDNProxyAsync(method, cdnURL string, status int, duration int64, success bool, errMsg, clientIP string, meta map[string]any) {
+	logCDNRedirectAsync(cdnRedirectLogEntry{
+		eventType: database.EventCDNProxy,
+		method:    method,
+		cdnURL:    cdnURL,
+		status:    status,
+		duration:  duration,
+		success:   success,
+		errMsg:    errMsg,
+		clientIP:  clientIP,
+		meta:      meta,
+	})
 }

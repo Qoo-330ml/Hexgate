@@ -44,30 +44,60 @@ func configurePluginHostForConfigFile(configFile string) {
 	})
 }
 
+const defaultConfigCheckInterval = 1 * time.Second
+
+func (r *Redir302) effectiveConfigCheckInterval() time.Duration {
+	if r.configCheckInterval > 0 {
+		return r.configCheckInterval
+	}
+	if r.configCheckInterval < 0 || testing.Testing() {
+		return 0
+	}
+	return defaultConfigCheckInterval
+}
+
 func (r *Redir302) loadConfigFromFile(force bool) (*gcfg.Config, error) {
 	if r.ConfigFile == "" {
 		return nil, nil
+	}
+
+	now := time.Now()
+	nowNano := now.UnixNano()
+	if !force {
+		if interval := r.effectiveConfigCheckInterval(); interval > 0 {
+			if lastCheck := r.configLastCheckNano.Load(); lastCheck > 0 && nowNano-lastCheck < int64(interval) {
+				return nil, nil
+			}
+		}
 	}
 
 	stat, err := os.Stat(r.ConfigFile)
 	if err != nil {
 		return nil, err
 	}
+	modNano := stat.ModTime().UnixNano()
+	if !force {
+		if prevMod := r.configModTimeNano.Load(); prevMod != 0 && modNano <= prevMod {
+			r.configLastCheckNano.Store(nowNano)
+			return nil, nil
+		}
+	}
 
 	r.configMu.Lock()
+	defer r.configMu.Unlock()
 	if !force && !r.configModTime.IsZero() && !stat.ModTime().After(r.configModTime) {
-		r.configMu.Unlock()
+		r.configLastCheckNano.Store(time.Now().UnixNano())
 		return nil, nil
 	}
-	r.configMu.Unlock()
 
 	cfg, err := gcfg.Load(r.ConfigFile)
 	if err != nil {
 		return nil, err
 	}
 
-	r.configMu.Lock()
 	r.configModTime = stat.ModTime()
+	r.configModTimeNano.Store(modNano)
+	r.configLastCheckNano.Store(time.Now().UnixNano())
 	previousDrivers := r.snapshotDriverEntries()
 	previousPoolCfg := r.poolCfg
 	r.applyConfigValues(cfg)
@@ -75,7 +105,6 @@ func (r *Redir302) loadConfigFromFile(force bool) (*gcfg.Config, error) {
 	if purged := r.purgeCachesForConfigCookieChanges(cfg, previousDrivers, previousPoolCfg); purged > 0 && r.logger != nil {
 		r.logger.Info("配置重载后已清理失效直链缓存", zap.Int("entries", purged))
 	}
-	r.configMu.Unlock()
 
 	return cfg, nil
 }

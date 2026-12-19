@@ -65,6 +65,13 @@ type Manager struct {
 	sources     map[string]*registeredSource
 	downloaders map[string]*registeredDownloader
 	buildMu     sync.Mutex
+
+	socketsCacheMu   sync.Mutex
+	socketsCachePath string
+	socketsCacheMod  time.Time
+	socketsCacheSize int64
+	socketsCacheAt   time.Time
+	socketsCacheData map[string]string
 }
 
 var (
@@ -203,6 +210,11 @@ func (m *Manager) Configure(opts Options) {
 	}
 	if strings.TrimSpace(opts.SocketsFile) != "" {
 		m.socketsFile = opts.SocketsFile
+		m.socketsCacheMu.Lock()
+		m.socketsCachePath = ""
+		m.socketsCacheAt = time.Time{}
+		m.socketsCacheData = nil
+		m.socketsCacheMu.Unlock()
 	}
 	if opts.Logger != nil {
 		m.logf = opts.Logger
@@ -262,6 +274,9 @@ func (m *Manager) InvalidateClient(pluginType string, failed *vfsplugin.Client) 
 		}
 	}
 	m.mu.Unlock()
+	m.socketsCacheMu.Lock()
+	m.socketsCacheAt = time.Time{}
+	m.socketsCacheMu.Unlock()
 	for _, c := range toClose {
 		c.CloseIdleConnections()
 	}
@@ -348,7 +363,21 @@ func (m *Manager) EnsureClientWithBootID(ctx context.Context, pluginType string)
 	m.mu.Lock()
 	extSock := strings.TrimSpace(m.external[id])
 	cachedExt := m.extClients[id]
+	var cachedExtLastCheck time.Time
+	var cachedExtBootID string
+	var cachedExtClient *vfsplugin.Client
+	if cachedExt != nil {
+		cachedExtLastCheck = cachedExt.lastCheck
+		cachedExtBootID = cachedExt.bootID
+		cachedExtClient = cachedExt.client
+	}
 	proc := m.procs[id]
+	var procBootID string
+	var procLastCheck time.Time
+	if proc != nil {
+		procBootID = proc.bootID
+		procLastCheck = proc.lastCheck
+	}
 	m.mu.Unlock()
 
 	if extSock != "" {
@@ -360,35 +389,54 @@ func (m *Manager) EnsureClientWithBootID(ctx context.Context, pluginType string)
 
 	if proc != nil && proc.client != nil {
 		if !proc.adopted && isProcessAlive(proc.doneCh) {
-			m.mu.Lock()
-			bootID := proc.bootID
-			m.mu.Unlock()
-			return proc.client, bootID, nil
+			return proc.client, procBootID, nil
 		}
 		if proc.adopted {
+			if time.Since(procLastCheck) < externalClientHealthTTL {
+				return proc.client, procBootID, nil
+			}
+			lk := m.startLockFor("adopted:" + id)
+			lk.Lock()
 			m.mu.Lock()
-			lastCheck := proc.lastCheck
-			bootID := proc.bootID
-			m.mu.Unlock()
-			if time.Since(lastCheck) < externalClientHealthTTL {
-				return proc.client, bootID, nil
-			}
-			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			h, err := proc.client.Health(probeCtx)
-			cancel()
-			if err == nil && h != nil {
-				m.mu.Lock()
-				if cur := m.procs[id]; cur == proc {
-					cur.lastCheck = time.Now()
-					if h.BootID != "" {
-						cur.bootID = h.BootID
-					}
-				}
+			cur := m.procs[id]
+			if cur != nil && cur.adopted && cur.client != nil && time.Since(cur.lastCheck) < externalClientHealthTTL {
+				c := cur.client
+				b := cur.bootID
 				m.mu.Unlock()
-				return proc.client, h.BootID, nil
+				lk.Unlock()
+				return c, b, nil
 			}
-			m.InvalidateClient(id, proc.client)
+			m.mu.Unlock()
+			if cur == proc {
+				probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				h, err := proc.client.Health(probeCtx)
+				cancel()
+				if err == nil && h != nil {
+					bootID := h.BootID
+					if bootID == "" {
+						bootID = procBootID
+					}
+					m.mu.Lock()
+					if curNow := m.procs[id]; curNow == proc {
+						curNow.lastCheck = time.Now()
+						if bootID != "" {
+							curNow.bootID = bootID
+						}
+					}
+					m.mu.Unlock()
+					lk.Unlock()
+					return proc.client, bootID, nil
+				}
+				m.InvalidateClient(id, proc.client)
+			}
+			lk.Unlock()
 		}
+	}
+
+	// Fast path for Caddy / external host attaching via sockets.json:
+	// reuse the healthy cached external client without re-reading sockets.json on every request.
+	if cachedExtClient != nil && time.Since(cachedExtLastCheck) < externalClientHealthTTL {
+		return cachedExtClient, cachedExtBootID, nil
 	}
 
 	// Check sockets.json (e.g. caddy attaching to plugins started by hexgate-server).
@@ -426,23 +474,6 @@ func (m *Manager) ensureCachedExternalClient(ctx context.Context, id, sock strin
 		if time.Since(lastCheck) < externalClientHealthTTL {
 			return cached.client, cachedBootID, nil
 		}
-		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		h, err := cached.client.Health(probeCtx)
-		cancel()
-		if err == nil && h != nil {
-			bootID := h.BootID
-			if bootID == "" {
-				bootID = sock
-			}
-			m.mu.Lock()
-			if cur := m.extClients[id]; cur == cached {
-				cur.lastCheck = time.Now()
-				cur.bootID = bootID
-			}
-			m.mu.Unlock()
-			return cached.client, bootID, nil
-		}
-		m.InvalidateClient(id, cached.client)
 	}
 
 	lk := m.startLockFor("ext:" + id)
@@ -450,13 +481,35 @@ func (m *Manager) ensureCachedExternalClient(ctx context.Context, id, sock strin
 	defer lk.Unlock()
 
 	m.mu.Lock()
-	if cur := m.extClients[id]; cur != nil && cur.socketPath == sock && cur.client != nil && time.Since(cur.lastCheck) < externalClientHealthTTL {
+	cur := m.extClients[id]
+	if cur != nil && cur.socketPath == sock && cur.client != nil && time.Since(cur.lastCheck) < externalClientHealthTTL {
 		client := cur.client
 		bootID := cur.bootID
 		m.mu.Unlock()
 		return client, bootID, nil
 	}
 	m.mu.Unlock()
+
+	// Singleflight health probe on the existing client before tearing it down.
+	if cur != nil && cur.socketPath == sock && cur.client != nil {
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		h, err := cur.client.Health(probeCtx)
+		cancel()
+		if err == nil && h != nil {
+			bootID := h.BootID
+			if bootID == "" {
+				bootID = sock
+			}
+			m.mu.Lock()
+			if curNow := m.extClients[id]; curNow == cur {
+				curNow.lastCheck = time.Now()
+				curNow.bootID = bootID
+			}
+			m.mu.Unlock()
+			return cur.client, bootID, nil
+		}
+		m.InvalidateClient(id, cur.client)
+	}
 
 	client := vfsplugin.NewClient(sock)
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -965,6 +1018,8 @@ func (m *Manager) writeSocketsFileLocked(sockets map[string]string) error {
 	return os.Rename(tmp, m.socketsFile)
 }
 
+const socketsFileStatTTL = 1 * time.Second
+
 func (m *Manager) lookupSocketFromFile(pluginID string) string {
 	m.mu.Lock()
 	file := m.socketsFile
@@ -972,6 +1027,38 @@ func (m *Manager) lookupSocketFromFile(pluginID string) string {
 	if strings.TrimSpace(file) == "" {
 		return ""
 	}
+
+	now := time.Now()
+	m.socketsCacheMu.Lock()
+	if m.socketsCachePath == file && !m.socketsCacheAt.IsZero() && now.Sub(m.socketsCacheAt) < socketsFileStatTTL {
+		sock := strings.TrimSpace(m.socketsCacheData[pluginID])
+		m.socketsCacheMu.Unlock()
+		return sock
+	}
+	prevMod := m.socketsCacheMod
+	prevSize := m.socketsCacheSize
+	samePath := m.socketsCachePath == file && m.socketsCacheData != nil
+	m.socketsCacheMu.Unlock()
+
+	info, err := os.Stat(file)
+	if err != nil {
+		m.socketsCacheMu.Lock()
+		m.socketsCachePath = file
+		m.socketsCacheMod = time.Time{}
+		m.socketsCacheSize = 0
+		m.socketsCacheData = nil
+		m.socketsCacheAt = now
+		m.socketsCacheMu.Unlock()
+		return ""
+	}
+	if samePath && info.ModTime().Equal(prevMod) && info.Size() == prevSize {
+		m.socketsCacheMu.Lock()
+		m.socketsCacheAt = now
+		sock := strings.TrimSpace(m.socketsCacheData[pluginID])
+		m.socketsCacheMu.Unlock()
+		return sock
+	}
+
 	raw, err := os.ReadFile(file)
 	if err != nil {
 		return ""
@@ -980,6 +1067,13 @@ func (m *Manager) lookupSocketFromFile(pluginID string) string {
 	if err := json.Unmarshal(raw, &sockets); err != nil {
 		return ""
 	}
+	m.socketsCacheMu.Lock()
+	m.socketsCachePath = file
+	m.socketsCacheMod = info.ModTime()
+	m.socketsCacheSize = info.Size()
+	m.socketsCacheData = sockets
+	m.socketsCacheAt = now
+	m.socketsCacheMu.Unlock()
 	return strings.TrimSpace(sockets[pluginID])
 }
 

@@ -84,6 +84,9 @@ func NewRemoteVFSDriverWithPolicy(mgr *Manager, cfg vfsplugin.InstanceConfig, po
 	}
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 32
+	transport.IdleConnTimeout = 90 * time.Second
 	if cfg.InsecureTLS {
 		if transport.TLSClientConfig == nil {
 			transport.TLSClientConfig = &tls.Config{}

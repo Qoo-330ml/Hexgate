@@ -64,6 +64,8 @@ func NewDriver(cfg Config) (*Driver, error) {
 	cleanBase := strings.TrimRight(parsed.String(), "/")
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 64
+	transport.MaxIdleConnsPerHost = 16
 	if cfg.InsecureTLS {
 		if transport.TLSClientConfig == nil {
 			transport.TLSClientConfig = &tls.Config{}
@@ -404,6 +406,7 @@ func (o *Driver) ResolveStream(ctx context.Context, ref, userAgent string) (*vfs
 		Ref:         rel,
 		Header:      hdr,
 		Mode:        mode,
+		CacheTTLSec: 180,
 		InsecureTLS: o.insecureTLS,
 	}, nil
 }

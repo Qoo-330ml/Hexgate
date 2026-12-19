@@ -1000,7 +1000,7 @@ func (p *Plugin115) recordLastIssuedDownloadURLForAccount(accountName, cacheKey,
 		current, ok := p.lastIssuedURL.Load(cacheKey)
 		if !ok {
 			if _, loaded := p.lastIssuedURL.LoadOrStore(cacheKey, next); !loaded {
-				p.cleanLastIssuedDownloadURLs(now)
+				p.maybeCleanLastIssuedDownloadURLs(now)
 				return
 			}
 			continue
@@ -1015,7 +1015,7 @@ func (p *Plugin115) recordLastIssuedDownloadURLForAccount(accountName, cacheKey,
 			}
 		}
 		if p.lastIssuedURL.CompareAndSwap(cacheKey, current, next) {
-			p.cleanLastIssuedDownloadURLs(now)
+			p.maybeCleanLastIssuedDownloadURLs(now)
 			return
 		}
 	}
@@ -1078,12 +1078,7 @@ func (p *Plugin115) claimBackgroundRefresh(cacheKey string, now time.Time) bool 
 		}
 	}
 	p.backgroundRefreshAt.Store(cacheKey, now)
-	p.backgroundRefreshAt.Range(func(k, v any) bool {
-		if at, _ := v.(time.Time); !at.IsZero() && now.Sub(at) > 2*swrRefreshInterval {
-			p.backgroundRefreshAt.Delete(k)
-		}
-		return true
-	})
+	p.maybeCleanBackgroundRefresh(now)
 	return true
 }
 
@@ -1148,7 +1143,22 @@ func (p *Plugin115) maybeCleanDownloadCache(now time.Time) {
 	p.cleanDownloadCache(now)
 }
 
+func (p *Plugin115) maybeCleanLastIssuedDownloadURLs(now time.Time) {
+	writes := p.lastIssuedWrites.Add(1)
+	last := p.lastIssuedLastClean.Load()
+	if writes < downloadCacheCleanWriteBurst && now.UnixNano()-last < int64(downloadCacheCleanInterval) {
+		return
+	}
+	if !p.lastIssuedCleaning.CompareAndSwap(false, true) {
+		return
+	}
+	defer p.lastIssuedCleaning.Store(false)
+	p.cleanLastIssuedDownloadURLs(now)
+}
+
 func (p *Plugin115) cleanLastIssuedDownloadURLs(now time.Time) {
+	p.lastIssuedLastClean.Store(now.UnixNano())
+	p.lastIssuedWrites.Store(0)
 	count := 0
 	p.lastIssuedURL.Range(func(k, v any) bool {
 		record, ok := v.(*downloadURLLastIssued)
@@ -1159,6 +1169,36 @@ func (p *Plugin115) cleanLastIssuedDownloadURLs(now time.Time) {
 		count++
 		if count > maxDownloadCacheEntries {
 			p.lastIssuedURL.Delete(k)
+		}
+		return true
+	})
+}
+
+func (p *Plugin115) maybeCleanBackgroundRefresh(now time.Time) {
+	writes := p.bgRefreshWrites.Add(1)
+	last := p.bgRefreshLastClean.Load()
+	if writes < downloadCacheCleanWriteBurst && now.UnixNano()-last < int64(downloadCacheCleanInterval) {
+		return
+	}
+	if !p.bgRefreshCleaning.CompareAndSwap(false, true) {
+		return
+	}
+	defer p.bgRefreshCleaning.Store(false)
+	p.cleanBackgroundRefresh(now)
+}
+
+func (p *Plugin115) cleanBackgroundRefresh(now time.Time) {
+	p.bgRefreshLastClean.Store(now.UnixNano())
+	p.bgRefreshWrites.Store(0)
+	count := 0
+	p.backgroundRefreshAt.Range(func(k, v any) bool {
+		if at, _ := v.(time.Time); at.IsZero() || now.Sub(at) > 2*swrRefreshInterval {
+			p.backgroundRefreshAt.Delete(k)
+			return true
+		}
+		count++
+		if count > maxShortCacheEntries {
+			p.backgroundRefreshAt.Delete(k)
 		}
 		return true
 	})
@@ -1183,14 +1223,30 @@ func (p *Plugin115) cachePathFailure(cacheKey string, err error) {
 	if err == nil {
 		return
 	}
+	now := time.Now()
 	p.pathFailureCache.Store(cacheKey, &pathFailureCacheEntry{
 		err:       err,
-		expiresAt: time.Now().Add(30 * time.Second),
+		expiresAt: now.Add(30 * time.Second),
 	})
-	p.cleanPathFailureCache(time.Now())
+	p.maybeCleanPathFailureCache(now)
+}
+
+func (p *Plugin115) maybeCleanPathFailureCache(now time.Time) {
+	writes := p.pathFailureWrites.Add(1)
+	last := p.pathFailureLastClean.Load()
+	if writes < downloadCacheCleanWriteBurst && now.UnixNano()-last < int64(downloadCacheCleanInterval) {
+		return
+	}
+	if !p.pathFailureCleaning.CompareAndSwap(false, true) {
+		return
+	}
+	defer p.pathFailureCleaning.Store(false)
+	p.cleanPathFailureCache(now)
 }
 
 func (p *Plugin115) cleanPathFailureCache(now time.Time) {
+	p.pathFailureLastClean.Store(now.UnixNano())
+	p.pathFailureWrites.Store(0)
 	count := 0
 	p.pathFailureCache.Range(func(k, v any) bool {
 		entry, ok := v.(*pathFailureCacheEntry)
@@ -1201,6 +1257,83 @@ func (p *Plugin115) cleanPathFailureCache(now time.Time) {
 		count++
 		if count > maxShortCacheEntries {
 			p.pathFailureCache.Delete(k)
+		}
+		return true
+	})
+}
+
+func (p *Plugin115) cleanAuxiliaryCaches(now time.Time) {
+	p.cleanBackgroundRefresh(now)
+
+	count := 0
+	p.instantRedirectCache.Range(func(k, v any) bool {
+		entry, ok := v.(*instantRedirectCacheEntry)
+		if !ok || entry == nil || now.After(entry.expireAt) {
+			p.instantRedirectCache.CompareAndDelete(k, v)
+			return true
+		}
+		count++
+		if count > maxDownloadCacheEntries {
+			p.instantRedirectCache.CompareAndDelete(k, v)
+		}
+		return true
+	})
+
+	count = 0
+	p.instantSourceCache.Range(func(k, v any) bool {
+		entry, ok := v.(*instantSourceCacheEntry)
+		if !ok || entry == nil || now.After(entry.expireAt) {
+			p.instantSourceCache.CompareAndDelete(k, v)
+			return true
+		}
+		count++
+		if count > maxShortCacheEntries {
+			p.instantSourceCache.CompareAndDelete(k, v)
+		}
+		return true
+	})
+
+	count = 0
+	p.instantSourceDLCache.Range(func(k, v any) bool {
+		entry, ok := v.(*instantSourceDownloadCacheEntry)
+		if !ok || entry == nil || now.After(entry.expireAt) {
+			p.instantSourceDLCache.CompareAndDelete(k, v)
+			return true
+		}
+		count++
+		if count > maxShortCacheEntries {
+			p.instantSourceDLCache.CompareAndDelete(k, v)
+		}
+		return true
+	})
+
+	count = 0
+	p.accountLeaseMap.Range(func(k, v any) bool {
+		exp, ok := v.(time.Time)
+		if !ok || now.After(exp) {
+			p.accountLeaseMap.CompareAndDelete(k, v)
+			return true
+		}
+		count++
+		if count > maxShortCacheEntries {
+			p.accountLeaseMap.CompareAndDelete(k, v)
+		}
+		return true
+	})
+
+	capSyncMap(&p.coPlayDirCache, maxShortCacheEntries)
+	capSyncMap(&p.guestDirCache, maxShortCacheEntries)
+}
+
+func capSyncMap(m *sync.Map, limit int) {
+	if m == nil || limit <= 0 {
+		return
+	}
+	count := 0
+	m.Range(func(k, v any) bool {
+		count++
+		if count > limit {
+			m.CompareAndDelete(k, v)
 		}
 		return true
 	})

@@ -305,7 +305,7 @@ func (r *Redir302) serveStorageStream(w http.ResponseWriter, req *http.Request, 
 	}
 	r.markPlaybackLease(entry.name, sourceKey, clientIP, userAgent)
 
-	r.logPlaybackEvent("STRM", "存储="+storageName+" 路径="+normPath, clientIP, entry.name, storageType, entry.name)
+	r.logPlaybackEventAsync("STRM", "存储="+storageName+" 路径="+normPath, clientIP, entry.name, storageType, entry.name)
 
 	if res.Mode == vfsplugin.StreamModeProxy {
 		client := r.relayHTTPClient()

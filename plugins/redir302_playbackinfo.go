@@ -78,116 +78,105 @@ func (r *Redir302) rewriteEmbyPlaybackInfo(w http.ResponseWriter, req *http.Requ
 				userID = verifiedUID
 			}
 		}
-		foundStandardSource := false
-		if source115 := extractPlaybackInfo115SourceForMediaSource(body, stdHost, requestedMSID); source115 != "" {
-			foundStandardSource = true
-			r.recordPlaybackInfoSourceTitles(body, stdHost)
-			if requestedMSID == "" {
-				r.embyPathCache.Store("emby:"+itemID, source115)
-				r.rememberEmbySource(itemID, source115)
-				if r.store != nil {
-					go r.store.SetEmbyPath(itemID, source115)
-				}
-			}
-			if userID != "" {
-				storeTimedString(&r.sourceUserCache, clientIP+"|"+source115, userID, timedUserCacheTTL)
-			}
-			expiredPlayback := playbackRequest && r.isEmbyUserExpired(userID)
-			expiredNoticeRewritten := false
-			if expiredPlayback {
-				if directURL, fileName, trace := r.resolveExpiredNoticeURL(req, selected); directURL != "" {
-					if rewritten, changed := rewritePlaybackInfoSTRMURLsToDirectURL(body, stdHost, directURL); changed {
-						body = rewritten
-						expiredNoticeRewritten = true
-						resp.Header.Del("Content-Encoding")
-						resp.Header.Del("Content-Length")
-						resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
-						if fileName != "" {
-							resp.Header.Set("Content-Disposition", buildContentDisposition(fileName))
-						}
-						r.logger.Info("已将到期用户的 PlaybackInfo 改写为提示视频",
-							zap.String("item", itemID),
-							zap.String("user_id", userID),
-							zap.String("trace", trace))
-					}
-				}
-				if !expiredNoticeRewritten {
-					if pipeline != nil {
-						pipeline.cancel()
-					}
-					r.logger.Warn("到期提示视频重定向不可用，已拦截 PlaybackInfo",
-						zap.String("user_id", userID),
-						zap.String("item", itemID))
-					http.Error(w, "账号已到期，禁止播放", http.StatusForbidden)
-					return true, nil
-				}
-			}
-			if !expiredNoticeRewritten {
-				if !playbackRequest {
-					if preheat {
-						r.prewarmEmbyRedirectURL(itemID, source115, selected, clientIP, userID, userAgent)
-					}
+		if doc, ok := parsePlaybackInfoDoc(body); ok {
+			foundStandardSource := false
+			if source115 := doc.extract115Source(stdHost, requestedMSID); source115 != "" {
+				foundStandardSource = true
+				doc.recordSourceTitlesAndMediaSources(r, itemID, stdHost)
+				if requestedMSID == "" {
+					r.storeEmbySource(itemID, source115)
 				} else {
-					forceRefresh := r.shouldRefreshPlaybackInfoCDN(clientIP, source115, userAgent)
-					usedPipeline := pipeline != nil && pipeline.source == source115 && !forceRefresh
-					if pipeline != nil && !usedPipeline {
-						pipeline.cancel()
-					}
-
-					var directURL, fileName, trace string
-					if usedPipeline {
-						result := pipeline.wait(req.Context())
-						directURL, fileName, trace = result.url, result.fileName, result.trace
-					} else {
-						directURL, fileName, trace = r.resolvePlaybackInfoDirectURL(req.Context(), source115, selected, clientIP, userID, userAgent, forceRefresh)
-					}
-					if directURL != "" {
-						if rewritten, changed := rewritePlaybackInfoMatchingSTRMURLsToDirectURL(body, stdHost, source115, directURL); changed {
-							body = rewritten
-							resp.Header.Del("Content-Encoding")
-							resp.Header.Del("Content-Length")
-							resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+					r.rememberEmbySourceForMediaSource(itemID, requestedMSID, source115)
+				}
+				if userID != "" {
+					storeTimedString(&r.sourceUserCache, clientIP+"|"+source115, userID, timedUserCacheTTL)
+				}
+				expiredPlayback := playbackRequest && r.isEmbyUserExpired(userID)
+				expiredNoticeRewritten := false
+				if expiredPlayback {
+					if directURL, fileName, trace := r.resolveExpiredNoticeURL(req, selected); directURL != "" {
+						if doc.rewriteSTRMURLsToDirectURL(stdHost, "", directURL) {
+							expiredNoticeRewritten = true
 							if fileName != "" {
 								resp.Header.Set("Content-Disposition", buildContentDisposition(fileName))
 							}
-							debugLogf("[hexgate·302] %s PlaybackInfo 已改写为直链 item=%s source=%s trace=%s pipeline=%t -> %s\n",
-								time.Now().Format("15:04:05"), itemID, source115, trace, usedPipeline, safeCDNURLForLog(directURL))
-							r.logger.Info("已将 PlaybackInfo 中的 STRM 改写为直链",
+							r.logger.Info("已将到期用户的 PlaybackInfo 改写为提示视频",
 								zap.String("item", itemID),
-								zap.String("source", source115),
-								zap.String("trace", trace),
-								zap.Bool("pipelined", usedPipeline))
+								zap.String("user_id", userID),
+								zap.String("trace", trace))
 						}
-					} else if preheat && !usedPipeline && trace != "storage_proxy" {
-						r.prewarmEmbyRedirectURL(itemID, source115, selected, clientIP, userID, userAgent)
+					}
+					if !expiredNoticeRewritten {
+						if pipeline != nil {
+							pipeline.cancel()
+						}
+						r.logger.Warn("到期提示视频重定向不可用，已拦截 PlaybackInfo",
+							zap.String("user_id", userID),
+							zap.String("item", itemID))
+						http.Error(w, "账号已到期，禁止播放", http.StatusForbidden)
+						return true, nil
+					}
+				}
+				if !expiredNoticeRewritten {
+					if !playbackRequest {
+						if preheat {
+							r.prewarmEmbyRedirectURL(itemID, source115, selected, clientIP, userID, userAgent)
+						}
+					} else {
+						forceRefresh := r.shouldRefreshPlaybackInfoCDN(clientIP, source115, userAgent)
+						usedPipeline := pipeline != nil && pipeline.source == source115 && !forceRefresh
+						if pipeline != nil && !usedPipeline {
+							pipeline.cancel()
+						}
+
+						var directURL, fileName, trace string
+						if usedPipeline {
+							result := pipeline.wait(req.Context())
+							directURL, fileName, trace = result.url, result.fileName, result.trace
+						} else {
+							directURL, fileName, trace = r.resolvePlaybackInfoDirectURL(req.Context(), source115, selected, clientIP, userID, userAgent, forceRefresh)
+						}
+						if directURL != "" {
+							if doc.rewriteSTRMURLsToDirectURL(stdHost, source115, directURL) {
+								if fileName != "" {
+									resp.Header.Set("Content-Disposition", buildContentDisposition(fileName))
+								}
+								debugLogf("[hexgate·302] %s PlaybackInfo 已改写为直链 item=%s source=%s trace=%s pipeline=%t -> %s\n",
+									time.Now().Format("15:04:05"), itemID, source115, trace, usedPipeline, safeCDNURLForLog(directURL))
+								r.logger.Info("已将 PlaybackInfo 中的 STRM 改写为直链",
+									zap.String("item", itemID),
+									zap.String("source", source115),
+									zap.String("trace", trace),
+									zap.Bool("pipelined", usedPipeline))
+							}
+						} else if preheat && !usedPipeline && trace != "storage_proxy" {
+							r.prewarmEmbyRedirectURL(itemID, source115, selected, clientIP, userID, userAgent)
+						}
 					}
 				}
 			}
-		}
-		if !foundStandardSource {
-			if rewritten, changed := rewriteNonStandardPlaybackInfoSTRMToEmby(body, stdHost); changed {
+			if !foundStandardSource {
+				if doc.rewriteNonStandardSTRMToEmby(stdHost) {
+					debugLogf("[hexgate·302] %s PlaybackInfo 非标准 STRM 改写回 Emby item=%s\n", time.Now().Format("15:04:05"), itemID)
+					r.logger.Info("已将非标准 STRM 的 PlaybackInfo 改写回 Emby 代理", zap.String("item", itemID))
+				}
+			}
+			var signer func(string) string
+			if playbackRequest {
+				signer = func(u string) string {
+					return r.signSTRMURL(u, userID)
+				}
+			}
+			if doc.rewriteSTRMURLsWithScheme(r, req, stdHost, signer) {
+				debugLogf("[hexgate·302] %s PlaybackInfo 重写主机地址 item=%s host=%s\n", time.Now().Format("15:04:05"), itemID, req.Host)
+				r.logger.Info("已重写 PlaybackInfo 中的 STRM 主机地址", zap.String("item", itemID), zap.String("host", req.Host))
+			}
+			if rewritten, changed := doc.marshal(body); changed {
 				body = rewritten
 				resp.Header.Del("Content-Encoding")
 				resp.Header.Del("Content-Length")
 				resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
-				debugLogf("[hexgate·302] %s PlaybackInfo 非标准 STRM 改写回 Emby item=%s\n", time.Now().Format("15:04:05"), itemID)
-				r.logger.Info("已将非标准 STRM 的 PlaybackInfo 改写回 Emby 代理", zap.String("item", itemID))
 			}
-		}
-		var rewritten []byte
-		var changed bool
-		if playbackRequest {
-			rewritten, changed = r.rewriteAndSignPlaybackInfoSTRMURLs(body, req, stdHost, userID)
-		} else {
-			rewritten, changed = r.rewritePlaybackInfoSTRMURLsWithScheme(body, req, stdHost)
-		}
-		if changed {
-			body = rewritten
-			resp.Header.Del("Content-Encoding")
-			resp.Header.Del("Content-Length")
-			resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
-			debugLogf("[hexgate·302] %s PlaybackInfo 重写主机地址 item=%s host=%s\n", time.Now().Format("15:04:05"), itemID, req.Host)
-			r.logger.Info("已重写 PlaybackInfo 中的 STRM 主机地址", zap.String("item", itemID), zap.String("host", req.Host))
 		}
 	}
 
@@ -209,9 +198,9 @@ func (r *Redir302) storeEmbySource(itemID, source115 string) {
 	if itemID == "" || source115 == "" {
 		return
 	}
-	r.embyPathCache.Store("emby:"+itemID, source115)
+	prev, loaded := r.embyPathCache.Swap("emby:"+itemID, source115)
 	r.rememberEmbySource(itemID, source115)
-	if r.store != nil {
+	if r.store != nil && (!loaded || prev != source115) {
 		go r.store.SetEmbyPath(itemID, source115)
 	}
 }
@@ -350,12 +339,7 @@ func (r *Redir302) isEmbyUserExpired(userID string) bool {
 		expired = database.EmbyUserAccountExpired(*account, now)
 	}
 	r.userExpiryCache.Store(userID, &userExpiryCacheEntry{expired: expired, expiresAt: now.Add(embyUserExpiryCacheTTL)})
-	r.userExpiryCache.Range(func(k, v any) bool {
-		if entry, _ := v.(*userExpiryCacheEntry); entry == nil || now.After(entry.expiresAt) {
-			r.userExpiryCache.Delete(k)
-		}
-		return true
-	})
+	r.maybeCleanUserExpiryCache(now)
 	return expired
 }
 
@@ -386,14 +370,80 @@ func extractPlaybackInfo115Source(body []byte, standardHost string) string {
 	return extractPlaybackInfo115SourceForMediaSource(body, standardHost, "")
 }
 
-func extractPlaybackInfo115SourceForMediaSource(body []byte, standardHost, mediaSourceID string) string {
+var playbackInfoURLKeys = [3]string{"Path", "DirectStreamUrl", "TranscodingUrl"}
+
+type playbackInfoDoc struct {
+	rawTop     map[string]json.RawMessage
+	rawSources []map[string]json.RawMessage
+	fallback   any
+	changed    bool
+}
+
+func parsePlaybackInfoDoc(body []byte) (*playbackInfoDoc, bool) {
+	if len(body) == 0 {
+		return nil, false
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err == nil && top != nil {
+		if rawMS, ok := top["MediaSources"]; ok && len(rawMS) > 0 {
+			var sources []map[string]json.RawMessage
+			if err := json.Unmarshal(rawMS, &sources); err == nil && sources != nil {
+				return &playbackInfoDoc{
+					rawTop:     top,
+					rawSources: sources,
+				}, true
+			}
+		}
+	}
 	var payload any
 	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, false
+	}
+	return &playbackInfoDoc{fallback: payload}, true
+}
+
+func rawJSONString(m map[string]json.RawMessage, key string) (string, bool) {
+	raw, ok := m[key]
+	if !ok || len(raw) < 2 || raw[0] != '"' {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func marshalRawJSONString(s string) json.RawMessage {
+	b, _ := json.Marshal(s)
+	return json.RawMessage(b)
+}
+
+func (d *playbackInfoDoc) extract115Source(standardHost, mediaSourceID string) string {
+	mediaSourceID = strings.TrimSpace(mediaSourceID)
+	if d.rawSources != nil {
+		for _, ms := range d.rawSources {
+			if mediaSourceID != "" {
+				id, _ := rawJSONString(ms, "Id")
+				if !strings.EqualFold(strings.TrimSpace(id), mediaSourceID) {
+					continue
+				}
+			}
+			for _, key := range playbackInfoURLKeys {
+				if s, ok := rawJSONString(ms, key); ok {
+					if src := extract115SourceFromString(s, standardHost); src != "" {
+						return src
+					}
+				}
+			}
+			if mediaSourceID != "" {
+				return ""
+			}
+		}
 		return ""
 	}
-	mediaSourceID = strings.TrimSpace(mediaSourceID)
 	if mediaSourceID != "" {
-		if m, ok := payload.(map[string]any); ok {
+		if m, ok := d.fallback.(map[string]any); ok {
 			if sources, ok := m["MediaSources"].([]any); ok {
 				for _, item := range sources {
 					if ms, ok := item.(map[string]any); ok {
@@ -406,7 +456,7 @@ func extractPlaybackInfo115SourceForMediaSource(body []byte, standardHost, media
 		}
 		return ""
 	}
-	if m, ok := payload.(map[string]any); ok {
+	if m, ok := d.fallback.(map[string]any); ok {
 		if sources, ok := m["MediaSources"].([]any); ok {
 			for _, item := range sources {
 				if src := find115SourceInPlaybackInfo(item, standardHost); src != "" {
@@ -415,7 +465,167 @@ func extractPlaybackInfo115SourceForMediaSource(body []byte, standardHost, media
 			}
 		}
 	}
-	return find115SourceInPlaybackInfo(payload, standardHost)
+	return find115SourceInPlaybackInfo(d.fallback, standardHost)
+}
+
+func (d *playbackInfoDoc) recordSourceTitlesAndMediaSources(r *Redir302, itemID, standardHost string) {
+	if r == nil || d.rawSources == nil {
+		return
+	}
+	for _, ms := range d.rawSources {
+		msID, _ := rawJSONString(ms, "Id")
+		msNameRaw, _ := rawJSONString(ms, "Name")
+		msName := cleanEmbyMediaSourceName(msNameRaw)
+		for _, key := range playbackInfoURLKeys {
+			s, ok := rawJSONString(ms, key)
+			if !ok {
+				continue
+			}
+			if src := extract115SourceFromString(s, standardHost); src != "" {
+				if msName != "" {
+					r.storeSourceTitle(src, msName, false)
+				}
+				if itemID != "" && strings.TrimSpace(msID) != "" {
+					r.rememberEmbySourceForMediaSource(itemID, msID, src)
+				}
+				break
+			}
+		}
+	}
+}
+
+func (d *playbackInfoDoc) rewriteSTRMURLsToDirectURL(standardHost, matchSource, directURL string) bool {
+	if directURL == "" {
+		return false
+	}
+	if d.rawSources != nil {
+		var encoded json.RawMessage
+		changed := false
+		for _, ms := range d.rawSources {
+			for _, key := range playbackInfoURLKeys {
+				s, ok := rawJSONString(ms, key)
+				if !ok {
+					continue
+				}
+				if extracted := extract115SourceFromString(s, standardHost); extracted != "" && (matchSource == "" || extracted == matchSource) {
+					if encoded == nil {
+						encoded = marshalRawJSONString(directURL)
+					}
+					ms[key] = encoded
+					changed = true
+				}
+			}
+		}
+		if changed {
+			d.changed = true
+		}
+		return changed
+	}
+	changed := rewriteSTRMURLValuesToDirectURL(d.fallback, standardHost, matchSource, directURL)
+	if changed {
+		d.changed = true
+	}
+	return changed
+}
+
+func (d *playbackInfoDoc) rewriteNonStandardSTRMToEmby(standardHost string) bool {
+	if d.rawSources != nil {
+		changed := false
+		for _, ms := range d.rawSources {
+			pathVal, ok := rawJSONString(ms, "Path")
+			if !ok || !isNonStandardSTRMPlaybackPath(pathVal, standardHost) {
+				continue
+			}
+			fallback := ""
+			for _, key := range [2]string{"DirectStreamUrl", "TranscodingUrl"} {
+				if v, ok := rawJSONString(ms, key); ok && isEmbyPlaybackURL(v) {
+					fallback = v
+					break
+				}
+			}
+			if fallback != "" {
+				ms["Path"] = marshalRawJSONString(fallback)
+				changed = true
+			}
+		}
+		if changed {
+			d.changed = true
+		}
+		return changed
+	}
+	changed := rewriteNonStandardPlaybackInfoValues(d.fallback, standardHost)
+	if changed {
+		d.changed = true
+	}
+	return changed
+}
+
+func (d *playbackInfoDoc) rewriteSTRMURLsWithScheme(r *Redir302, req *http.Request, standardHost string, sign func(string) string) bool {
+	scheme := r.requestScheme(req)
+	if d.rawSources != nil {
+		changed := false
+		for _, ms := range d.rawSources {
+			for _, key := range playbackInfoURLKeys {
+				s, ok := rawJSONString(ms, key)
+				if !ok {
+					continue
+				}
+				if rewritten, ok := rewriteSTRMURLHostWithScheme(s, req, scheme, standardHost); ok {
+					if sign != nil {
+						rewritten = sign(rewritten)
+					}
+					ms[key] = marshalRawJSONString(rewritten)
+					changed = true
+				} else if sign != nil && extract115SourceFromString(s, standardHost) != "" {
+					signed := sign(s)
+					if signed != s {
+						ms[key] = marshalRawJSONString(signed)
+						changed = true
+					}
+				}
+			}
+		}
+		if changed {
+			d.changed = true
+		}
+		return changed
+	}
+	changed := rewriteSTRMURLValuesWithScheme(d.fallback, req, scheme, standardHost, sign)
+	if changed {
+		d.changed = true
+	}
+	return changed
+}
+
+func (d *playbackInfoDoc) marshal(orig []byte) ([]byte, bool) {
+	if !d.changed {
+		return orig, false
+	}
+	if d.rawSources != nil {
+		msRaw, err := json.Marshal(d.rawSources)
+		if err != nil {
+			return orig, false
+		}
+		d.rawTop["MediaSources"] = json.RawMessage(msRaw)
+		out, err := json.Marshal(d.rawTop)
+		if err != nil {
+			return orig, false
+		}
+		return out, true
+	}
+	out, err := json.Marshal(d.fallback)
+	if err != nil {
+		return orig, false
+	}
+	return out, true
+}
+
+func extractPlaybackInfo115SourceForMediaSource(body []byte, standardHost, mediaSourceID string) string {
+	doc, ok := parsePlaybackInfoDoc(body)
+	if !ok {
+		return ""
+	}
+	return doc.extract115Source(standardHost, mediaSourceID)
 }
 
 func find115SourceInPlaybackInfo(v any, standardHost string) string {
@@ -491,38 +701,28 @@ func embyPathFromCacheValue(value string) (string, bool) {
 }
 
 func (r *Redir302) rewritePlaybackInfoSTRMURLsWithScheme(body []byte, req *http.Request, standardHost string) ([]byte, bool) {
-	var payload any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	doc, ok := parsePlaybackInfoDoc(body)
+	if !ok {
 		return body, false
 	}
-	changed := rewriteSTRMURLValuesWithScheme(payload, req, r.requestScheme(req), standardHost, nil)
-	if !changed {
+	if !doc.rewriteSTRMURLsWithScheme(r, req, standardHost, nil) {
 		return body, false
 	}
-	rewritten, err := json.Marshal(payload)
-	if err != nil {
-		return body, false
-	}
-	return rewritten, true
+	return doc.marshal(body)
 }
 
 func (r *Redir302) rewriteAndSignPlaybackInfoSTRMURLs(body []byte, req *http.Request, standardHost, userID string) ([]byte, bool) {
-	var payload any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	doc, ok := parsePlaybackInfoDoc(body)
+	if !ok {
 		return body, false
 	}
 	signer := func(u string) string {
 		return r.signSTRMURL(u, userID)
 	}
-	changed := rewriteSTRMURLValuesWithScheme(payload, req, r.requestScheme(req), standardHost, signer)
-	if !changed {
+	if !doc.rewriteSTRMURLsWithScheme(r, req, standardHost, signer) {
 		return body, false
 	}
-	rewritten, err := json.Marshal(payload)
-	if err != nil {
-		return body, false
-	}
-	return rewritten, true
+	return doc.marshal(body)
 }
 
 func rewritePlaybackInfoSTRMURLsToDirectURL(body []byte, standardHost string, directURL string) ([]byte, bool) {
@@ -533,35 +733,25 @@ func rewritePlaybackInfoMatchingSTRMURLsToDirectURL(body []byte, standardHost, m
 	if directURL == "" {
 		return body, false
 	}
-	var payload any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	doc, ok := parsePlaybackInfoDoc(body)
+	if !ok {
 		return body, false
 	}
-	changed := rewriteSTRMURLValuesToDirectURL(payload, standardHost, matchSource, directURL)
-	if !changed {
+	if !doc.rewriteSTRMURLsToDirectURL(standardHost, matchSource, directURL) {
 		return body, false
 	}
-	rewritten, err := json.Marshal(payload)
-	if err != nil {
-		return body, false
-	}
-	return rewritten, true
+	return doc.marshal(body)
 }
 
 func rewriteNonStandardPlaybackInfoSTRMToEmby(body []byte, standardHost string) ([]byte, bool) {
-	var payload any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	doc, ok := parsePlaybackInfoDoc(body)
+	if !ok {
 		return body, false
 	}
-	changed := rewriteNonStandardPlaybackInfoValues(payload, standardHost)
-	if !changed {
+	if !doc.rewriteNonStandardSTRMToEmby(standardHost) {
 		return body, false
 	}
-	rewritten, err := json.Marshal(payload)
-	if err != nil {
-		return body, false
-	}
-	return rewritten, true
+	return doc.marshal(body)
 }
 
 func rewriteNonStandardPlaybackInfoValues(v any, standardHost string) bool {
@@ -803,6 +993,9 @@ func (r *Redir302) fetchEmbyItem115Source(ctx context.Context, itemID, mediaSour
 	stdHost := r.getStandardSTRMHost()
 	for _, candidate := range item.MediaSources {
 		if src := extract115SourceFromString(candidate.Path, stdHost); src != "" {
+			if strings.TrimSpace(candidate.ID) != "" {
+				r.rememberEmbySourceForMediaSource(itemID, candidate.ID, src)
+			}
 			if itemDisplayName != "" {
 				r.storeSourceTitle(src, itemDisplayName, true)
 			} else if msName := cleanEmbyMediaSourceName(candidate.Name); msName != "" {

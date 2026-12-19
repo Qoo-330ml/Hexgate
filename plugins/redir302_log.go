@@ -5,19 +5,38 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
 
-func (r *Redir302) logPlaybackEvent(stage, source, clientIP, driverName, channel, accountName string) {
+type queuedPlaybackLog struct {
+	store *database.Store
+	event *hexlog.Event
+}
+
+// playbackEventLogQueue 将 302 播放事件日志从 HTTP 热路径摘除，避免首帧重定向被 SQLite 写锁阻塞。
+var playbackEventLogQueue = make(chan queuedPlaybackLog, 512)
+
+func init() {
+	go func() {
+		for item := range playbackEventLogQueue {
+			if item.store != nil && item.event != nil {
+				item.event.Emit(item.store)
+			}
+		}
+	}()
+}
+
+func (r *Redir302) buildPlaybackLogEvent(stage, source, clientIP, driverName, accountName string) *hexlog.Event {
 	if r.store == nil {
-		return
+		return nil
 	}
 	if strings.TrimSpace(stage) == "STRM" {
-		return
+		return nil
 	}
 	now := time.Now()
 	if !r.shouldLogPlaybackEvent(stage, source, clientIP, now) {
-		return
+		return nil
 	}
 	category := "playback_route"
 	action := playbackStageAction(stage)
@@ -28,25 +47,40 @@ func (r *Redir302) logPlaybackEvent(stage, source, clientIP, driverName, channel
 	}
 	if strings.EqualFold(strings.TrimSpace(stage), "Emby prepare") {
 		category = "playback"
-		hexlog.New("info", category, "playback.preheat").
+		return hexlog.New("info", category, "playback.preheat").
 			Narrative("已预热播放直链「%s」（存储账号：%s）", leaf, firstNonEmptyString(account, "默认")).
 			Group("预热",
 				hexlog.Mono("路径", source),
 				hexlog.F("存储账号", firstNonEmptyString(account, "默认")),
 				hexlog.Mono("客户端 IP", clientIP),
-			).
-			Emit(r.store)
-		return
+			)
 	}
-	hexlog.New("info", category, "playback.route").
+	return hexlog.New("info", category, "playback.route").
 		Narrative("%s「%s」（经 %s）", action, leaf, firstNonEmptyString(account, "默认")).
 		Group("路由",
 			hexlog.F("阶段", action),
 			hexlog.Mono("来源", playbackSourceLabel(source)),
 			hexlog.F("存储账号", firstNonEmptyString(account, "默认")),
 			hexlog.Mono("客户端 IP", clientIP),
-		).
-		Emit(r.store)
+		)
+}
+
+func (r *Redir302) logPlaybackEvent(stage, source, clientIP, driverName, channel, accountName string) {
+	ev := r.buildPlaybackLogEvent(stage, source, clientIP, driverName, accountName)
+	if ev != nil {
+		ev.Emit(r.store)
+	}
+}
+
+func (r *Redir302) logPlaybackEventAsync(stage, source, clientIP, driverName, channel, accountName string) {
+	ev := r.buildPlaybackLogEvent(stage, source, clientIP, driverName, accountName)
+	if ev == nil {
+		return
+	}
+	select {
+	case playbackEventLogQueue <- queuedPlaybackLog{store: r.store, event: ev}:
+	default:
+	}
 }
 
 func playback115AccountName(driverName, accountName string) string {
@@ -107,12 +141,7 @@ func (r *Redir302) shouldLogPlaybackEvent(stage, source, clientIP string, now ti
 		}
 	}
 	r.playbackLogCache.Store(key, now)
-	r.playbackLogCache.Range(func(k, v any) bool {
-		if last, ok := v.(time.Time); ok && now.Sub(last) > playbackLogDedupeTTL*2 {
-			r.playbackLogCache.Delete(k)
-		}
-		return true
-	})
+	r.maybeCleanPlaybackLogCache(now)
 	return true
 }
 

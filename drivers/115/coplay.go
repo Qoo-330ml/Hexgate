@@ -262,7 +262,7 @@ func (p *Plugin115) ensureCoPlayCopyWithDriver(ctx context.Context, entry *poolD
 
 	cloneName := coPlayCloneName(source.Name, slot)
 	clonePath := strings.Trim(filepath.Join(targetDirPath, cloneName), "/")
-	if existing, err := p.findCoPlayCopy(ctx, drv, targetDirID, cloneName, source); err == nil && existing != nil && existing.PickCode != "" {
+	if existing := findCoPlayCopyInFiles(existingFiles, cloneName, source); existing != nil && existing.PickCode != "" {
 		p.scheduleCoPlayCopyCleanup(entry, existing.ID, clonePath, coPlayCopyTTL)
 		return clonePath, existing, nil
 	}
@@ -337,16 +337,23 @@ func (p *Plugin115) removeCoPlaySessionsForCopy(path string) {
 	p.coPlayMu.Unlock()
 }
 
+func findCoPlayCopyInFiles(files []models.File, cloneName string, source *models.File) *models.File {
+	for i := range files {
+		if files[i].Name == cloneName && fileMatchesSource(files[i], source) {
+			cp := files[i]
+			return &cp
+		}
+	}
+	return nil
+}
+
 func (p *Plugin115) findCoPlayCopy(ctx context.Context, drv coPlayFileOperator, targetDirID, cloneName string, source *models.File) (*models.File, error) {
 	files, err := drv.ListFiles(ctx, targetDirID)
 	if err != nil {
 		return nil, err
 	}
-	for i := range files {
-		f := &files[i]
-		if f.Name == cloneName && fileMatchesSource(*f, source) {
-			return f, nil
-		}
+	if found := findCoPlayCopyInFiles(files, cloneName, source); found != nil {
+		return found, nil
 	}
 	return nil, fmt.Errorf("coplay copy not found: %s", cloneName)
 }

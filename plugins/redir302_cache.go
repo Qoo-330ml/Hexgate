@@ -77,7 +77,15 @@ func (r *Redir302) cleanMemoryCaches(now time.Time) {
 	r.cleanDownloadRefreshCache(now)
 	r.cleanTimedStringCache(&r.embyItemUserCache, now)
 	r.cleanTimedStringCache(&r.sourceUserCache, now)
+	r.cleanTimedStringCache(&r.embySourceCache, now)
+	r.cleanTimedStringCache(&r.detailPreheatMissCache, now)
 	r.cleanSourceTitleCache(now)
+	r.cleanUserExpiryCache(now)
+	r.cleanBackgroundRefreshCache(now)
+	r.cleanPlaybackLogCache(now)
+	r.cleanEmbyTokenAuthCache(now)
+	r.cleanSegmentItemMetaCache(now)
+	r.cleanSeriesMetaCache(now)
 }
 
 func (r *Redir302) cleanDownloadCache(now time.Time) {
@@ -145,6 +153,8 @@ func (r *Redir302) storeDownloadCacheEntry(cacheKey string, entry *downloadURLCa
 }
 
 func (r *Redir302) cleanLastIssuedDownloadURLs(now time.Time) {
+	r.lastIssuedLastClean.Store(now.UnixNano())
+	r.lastIssuedWrites.Store(0)
 	count := 0
 	r.lastIssuedURL.Range(func(k, v any) bool {
 		record, ok := v.(*downloadURLLastIssued)
@@ -155,6 +165,161 @@ func (r *Redir302) cleanLastIssuedDownloadURLs(now time.Time) {
 		count++
 		if count > maxDownloadCacheEntries {
 			r.lastIssuedURL.Delete(k)
+		}
+		return true
+	})
+}
+
+func (r *Redir302) maybeCleanLastIssuedDownloadURLs(now time.Time) {
+	writes := r.lastIssuedWrites.Add(1)
+	last := r.lastIssuedLastClean.Load()
+	nowNano := now.UnixNano()
+	if writes < downloadCacheCleanWriteBurst && nowNano-last < int64(downloadCacheCleanInterval) {
+		return
+	}
+	if !r.lastIssuedLastClean.CompareAndSwap(last, nowNano) {
+		return
+	}
+	r.cleanLastIssuedDownloadURLs(now)
+}
+
+func (r *Redir302) cleanUserExpiryCache(now time.Time) {
+	r.userExpiryLastClean.Store(now.UnixNano())
+	count := 0
+	r.userExpiryCache.Range(func(k, v any) bool {
+		if entry, _ := v.(*userExpiryCacheEntry); entry == nil || now.After(entry.expiresAt) {
+			r.userExpiryCache.Delete(k)
+			return true
+		}
+		count++
+		if count > maxShortCacheEntries {
+			r.userExpiryCache.Delete(k)
+		}
+		return true
+	})
+}
+
+func (r *Redir302) maybeCleanUserExpiryCache(now time.Time) {
+	last := r.userExpiryLastClean.Load()
+	nowNano := now.UnixNano()
+	if last != 0 && nowNano-last < int64(embyUserExpiryCacheTTL) {
+		return
+	}
+	if !r.userExpiryLastClean.CompareAndSwap(last, nowNano) {
+		return
+	}
+	r.cleanUserExpiryCache(now)
+}
+
+func (r *Redir302) cleanBackgroundRefreshCache(now time.Time) {
+	r.bgRefreshLastClean.Store(now.UnixNano())
+	count := 0
+	r.backgroundRefreshAt.Range(func(k, v any) bool {
+		if at, _ := v.(time.Time); at.IsZero() || now.Sub(at) > 2*swrRefreshInterval {
+			r.backgroundRefreshAt.Delete(k)
+			return true
+		}
+		count++
+		if count > maxShortCacheEntries {
+			r.backgroundRefreshAt.Delete(k)
+		}
+		return true
+	})
+}
+
+func (r *Redir302) maybeCleanBackgroundRefresh(now time.Time) {
+	last := r.bgRefreshLastClean.Load()
+	nowNano := now.UnixNano()
+	if last != 0 && nowNano-last < int64(swrRefreshInterval) {
+		return
+	}
+	if !r.bgRefreshLastClean.CompareAndSwap(last, nowNano) {
+		return
+	}
+	r.cleanBackgroundRefreshCache(now)
+}
+
+func (r *Redir302) cleanPlaybackLogCache(now time.Time) {
+	r.playbackLogLastClean.Store(now.UnixNano())
+	count := 0
+	r.playbackLogCache.Range(func(k, v any) bool {
+		if last, ok := v.(time.Time); !ok || now.Sub(last) > playbackLogDedupeTTL*2 {
+			r.playbackLogCache.Delete(k)
+			return true
+		}
+		count++
+		if count > maxShortCacheEntries {
+			r.playbackLogCache.Delete(k)
+		}
+		return true
+	})
+}
+
+func (r *Redir302) maybeCleanPlaybackLogCache(now time.Time) {
+	last := r.playbackLogLastClean.Load()
+	nowNano := now.UnixNano()
+	if last != 0 && nowNano-last < int64(playbackLogDedupeTTL) {
+		return
+	}
+	if !r.playbackLogLastClean.CompareAndSwap(last, nowNano) {
+		return
+	}
+	r.cleanPlaybackLogCache(now)
+}
+
+func (r *Redir302) cleanEmbyTokenAuthCache(now time.Time) {
+	r.tokenAuthLastClean.Store(now.UnixNano())
+	count := 0
+	r.embyTokenAuthCache.Range(func(k, v any) bool {
+		if entry, _ := v.(*embyTokenAuthCacheEntry); entry == nil || now.After(entry.expiresAt) {
+			r.embyTokenAuthCache.Delete(k)
+			return true
+		}
+		count++
+		if count > maxShortCacheEntries {
+			r.embyTokenAuthCache.Delete(k)
+		}
+		return true
+	})
+}
+
+func (r *Redir302) maybeCleanEmbyTokenAuthCache(now time.Time) {
+	last := r.tokenAuthLastClean.Load()
+	nowNano := now.UnixNano()
+	if last != 0 && nowNano-last < int64(embyTokenValidCacheTTL) {
+		return
+	}
+	if !r.tokenAuthLastClean.CompareAndSwap(last, nowNano) {
+		return
+	}
+	r.cleanEmbyTokenAuthCache(now)
+}
+
+func (r *Redir302) cleanSegmentItemMetaCache(now time.Time) {
+	count := 0
+	r.segmentItemMetaCache.Range(func(k, v any) bool {
+		if entry, ok := v.(segmentMetaCacheEntry); !ok || now.After(entry.expiresAt) {
+			r.segmentItemMetaCache.Delete(k)
+			return true
+		}
+		count++
+		if count > maxShortCacheEntries {
+			r.segmentItemMetaCache.Delete(k)
+		}
+		return true
+	})
+}
+
+func (r *Redir302) cleanSeriesMetaCache(now time.Time) {
+	count := 0
+	r.seriesMetaCache.Range(func(k, v any) bool {
+		if entry, ok := v.(seriesProviderCacheEntry); !ok || now.After(entry.expiresAt) {
+			r.seriesMetaCache.Delete(k)
+			return true
+		}
+		count++
+		if count > maxShortCacheEntries {
+			r.seriesMetaCache.Delete(k)
 		}
 		return true
 	})
@@ -187,7 +352,7 @@ func (r *Redir302) recordLastIssuedDownloadURLForAccount(accountName, cacheKey, 
 		current, ok := r.lastIssuedURL.Load(cacheKey)
 		if !ok {
 			if _, loaded := r.lastIssuedURL.LoadOrStore(cacheKey, next); !loaded {
-				r.cleanLastIssuedDownloadURLs(now)
+				r.maybeCleanLastIssuedDownloadURLs(now)
 				return
 			}
 			continue
@@ -202,7 +367,7 @@ func (r *Redir302) recordLastIssuedDownloadURLForAccount(accountName, cacheKey, 
 			}
 		}
 		if r.lastIssuedURL.CompareAndSwap(cacheKey, current, next) {
-			r.cleanLastIssuedDownloadURLs(now)
+			r.maybeCleanLastIssuedDownloadURLs(now)
 			return
 		}
 	}
