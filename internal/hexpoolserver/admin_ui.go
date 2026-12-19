@@ -271,6 +271,19 @@ async function nodeAction(nodeId, action) {
     await refreshAll();
   } catch (e) { showMsg(e.message, false); }
 }
+async function deleteNode(nodeId) {
+  const n = cache.nodes.find(x => x.node_id === nodeId);
+  const label = n ? (n.node_name + ' (' + nodeId + ')') : nodeId;
+  if (!window.confirm('确认永久删除节点 ' + label + '？\n此操作不可恢复，同时会清理该节点的持仓记录。')) {
+    return;
+  }
+  try {
+    const res = await api('/hexpool/admin/api/nodes/' + encodeURIComponent(nodeId), { method: 'DELETE' });
+    if (detailState.nodeId === nodeId) closeNodeDetail();
+    showMsg('已删除节点 ' + nodeId + (res.removed_holders ? ('（清理持仓 ' + res.removed_holders + ' 条）') : ''), true);
+    await refreshAll();
+  } catch (e) { showMsg(e.message, false); }
+}
 async function checkNodesNow() {
   const btn = document.getElementById('checkNodesBtn');
   if (btn) { btn.disabled = true; btn.textContent = '检测中...'; }
@@ -438,7 +451,10 @@ function renderNodeDetailModal() {
   const fallbackNode = cache.nodes.find(x => x.node_id === detailState.nodeId);
   const n = (detailState.data && detailState.data.node) || fallbackNode;
   titleEl.textContent = n ? n.node_name : detailState.nodeId;
-  idEl.textContent = detailState.nodeId;
+  const metaParts = [detailState.nodeId];
+  if (n && n.apply_ip) metaParts.push('IP ' + n.apply_ip);
+  if (n && n.created_at) metaParts.push('创建于 ' + fmtDateTime(n.created_at));
+  idEl.textContent = metaParts.join(' · ');
   dotEl.className = 'dot ' + (n && n.online ? 'on' : '');
   statusEl.className = 'pill ' + (n ? esc(n.status) : '');
   statusEl.textContent = n ? n.status : '';
@@ -540,8 +556,15 @@ function render() {
     const ov = cache.overview || {};
     const intervalText = fmtInterval(ov.node_check_interval_sec);
     const lastCheckText = ov.last_node_check_at ? (fmtRelativeTime(ov.last_node_check_at) + '（' + fmtDateTime(ov.last_node_check_at) + '）') : '等待首次定时检测';
-    const rows = cache.nodes.map(n => '<tr>' +
-      '<td><button type="button" class="link-btn" onclick="openNodeDetail(\'' + esc(n.node_id) + '\',\'assisted\')"><span class="dot ' + (n.online ? 'on' : '') + '"></span><strong>' + esc(n.node_name) + '</strong></button><div class="sub mono">' + esc(n.node_id) + '</div></td>' +
+    const rows = cache.nodes.map(n => {
+      const subParts = [n.node_id];
+      if (n.apply_ip) subParts.push('IP: ' + n.apply_ip);
+      const createdExact = n.created_at ? fmtDateTime(n.created_at) : '';
+      return '<tr>' +
+      '<td><button type="button" class="link-btn" onclick="openNodeDetail(\'' + esc(n.node_id) + '\',\'assisted\')"><span class="dot ' + (n.online ? 'on' : '') + '"></span><strong>' + esc(n.node_name) + '</strong></button>' +
+        '<div class="sub mono">' + esc(subParts.join(' · ')) + '</div>' +
+        (createdExact ? '<div class="sub mono">创建: ' + esc(createdExact) + '</div>' : '') +
+      '</td>' +
       '<td><span class="pill ' + esc(n.status) + '">' + esc(n.status) + '</span></td>' +
       '<td>' + renderLastSeen(n) + '</td>' +
       '<td>' + renderUploadedStats(n) + '</td>' +
@@ -549,10 +572,11 @@ function render() {
       '<td><div>协助 ' + (n.assist_success_count || 0) + ' / ' + (n.assist_fail_count || 0) + '</div><div class="sub">请求 ' + (n.request_success_count || 0) + ' / ' + (n.request_fail_count || 0) + '</div></td>' +
       '<td class="row-actions">' +
         '<button onclick="openNodeDetail(\'' + esc(n.node_id) + '\',\'assisted\')">详情</button>' +
-        (n.status === 'pending' ? '<button class="good" onclick="nodeAction(\'' + esc(n.node_id) + '\',\'approve\')">批准接入</button><button class="danger" onclick="nodeAction(\'' + esc(n.node_id) + '\',\'reject\')">拒绝</button>' : '') +
+        (n.status === 'pending' ? '<button class="good" onclick="nodeAction(\'' + esc(n.node_id) + '\',\'approve\')">批准接入</button><button class="danger" onclick="nodeAction(\'' + esc(n.node_id) + '\',\'reject\')">拒绝</button><button class="danger" onclick="deleteNode(\'' + esc(n.node_id) + '\')">删除</button>' : '') +
         (n.status === 'approved' ? '<button class="danger" onclick="nodeAction(\'' + esc(n.node_id) + '\',\'revoke\')">吊销</button>' : '') +
-        ((n.status === 'revoked' || n.status === 'rejected') ? '<button class="primary" onclick="nodeAction(\'' + esc(n.node_id) + '\',\'enable\')">重新启用</button>' : '') +
-      '</td></tr>').join('');
+        ((n.status === 'revoked' || n.status === 'rejected') ? '<button class="primary" onclick="nodeAction(\'' + esc(n.node_id) + '\',\'enable\')">重新启用</button><button class="danger" onclick="deleteNode(\'' + esc(n.node_id) + '\')">删除</button>' : '') +
+      '</td></tr>';
+    }).join('');
     panel.innerHTML = '<div class="panel-bar">' +
       '<div class="sub">自动在线检测：<strong>' + esc(intervalText) + '</strong> · 上次检测：' + esc(lastCheckText) + ' · 点击节点名称可查看协助/请求明细</div>' +
       '<button id="checkNodesBtn" onclick="checkNodesNow()">立即检测在线</button>' +

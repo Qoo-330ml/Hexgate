@@ -1276,9 +1276,237 @@ func TestGatewayAdminNodeDetailAssistsAndRequests(t *testing.T) {
 	}
 
 	// 4. Console HTML includes node detail modal and assist/request tabs.
-	for _, needle := range []string{"openNodeDetail", "协助了什么", "请求了什么", "已上传资源"} {
+	for _, needle := range []string{"openNodeDetail", "协助了什么", "请求了什么", "已上传资源", "deleteNode", "apply_ip"} {
 		if !strings.Contains(adminConsoleHTML, needle) {
 			t.Fatalf("expected adminConsoleHTML to include %q", needle)
 		}
+	}
+}
+
+func TestNodeNameConflictAndApplyIP(t *testing.T) {
+	gw, err := NewServer(Options{
+		DBPath:           ":memory:",
+		AdminToken:       "admin_secret",
+		ApplyMaxRequests: 20,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer gw.Close()
+	ts := httptest.NewServer(gw.Handler())
+	defer ts.Close()
+	adminHdr := map[string]string{"X-Admin-Token": "admin_secret"}
+
+	// 1. First apply records client IP from X-Forwarded-For.
+	resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/apply", hexpoolproto.ApplyNodeRequest{
+		NodeName: "皮蛋粥 nas",
+		Note:     "主 NAS",
+	}, map[string]string{"X-Forwarded-For": "203.0.113.10, 10.0.0.1"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first apply failed: %d %s", resp.StatusCode, string(data))
+	}
+	var first hexpoolproto.ApplyNodeResponse
+	_ = json.Unmarshal(data, &first)
+
+	// Verify apply_ip appears in admin list.
+	_, listData := doJSONReq(t, http.MethodGet, ts.URL+"/hexpool/admin/api/nodes", nil, adminHdr)
+	var listResp struct {
+		Items []struct {
+			NodeID  string `json:"node_id"`
+			ApplyIP string `json:"apply_ip"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(listData, &listResp)
+	if len(listResp.Items) != 1 || listResp.Items[0].ApplyIP != "203.0.113.10" {
+		t.Fatalf("expected apply_ip=203.0.113.10, got %+v", listResp.Items)
+	}
+
+	// 2. Duplicate name (case/whitespace variant) while pending -> 409 Conflict.
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/apply", hexpoolproto.ApplyNodeRequest{
+		NodeName: "  皮蛋粥   NAS  ",
+	}, nil)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for duplicate pending name, got %d %s", resp.StatusCode, string(data))
+	}
+
+	// 3. Approve node, then duplicate name while approved -> 409 Conflict.
+	resp, _ = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/nodes/"+first.NodeID+"/approve", nil, adminHdr)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve failed: %d", resp.StatusCode)
+	}
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/apply", hexpoolproto.ApplyNodeRequest{
+		NodeName: "皮蛋粥 nas",
+	}, nil)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for duplicate approved name, got %d %s", resp.StatusCode, string(data))
+	}
+
+	// 4. Register via invite code with duplicate name -> 409 Conflict and invite is NOT consumed.
+	_, invData := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/invites", map[string]any{"max_uses": 1}, adminHdr)
+	var inv struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(invData, &inv)
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/register", hexpoolproto.RegisterNodeRequest{
+		InviteCode: inv.Code,
+		NodeName:   "皮蛋粥 NAS",
+	}, nil)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for duplicate invite register, got %d %s", resp.StatusCode, string(data))
+	}
+	// Invite should still work with a distinct name.
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/register", hexpoolproto.RegisterNodeRequest{
+		InviteCode: inv.Code,
+		NodeName:   "另一个节点",
+	}, map[string]string{"X-Real-IP": "198.51.100.22"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected invite still valid with unique name, got %d %s", resp.StatusCode, string(data))
+	}
+
+	// 5. Revoking first node allows a new node with the same name, and prevents re-enabling the revoked duplicate.
+	resp, _ = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/nodes/"+first.NodeID+"/revoke", nil, adminHdr)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("revoke failed: %d", resp.StatusCode)
+	}
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/apply", hexpoolproto.ApplyNodeRequest{
+		NodeName: "皮蛋粥 nas",
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected reapply after revoke to succeed, got %d %s", resp.StatusCode, string(data))
+	}
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/nodes/"+first.NodeID+"/enable", nil, adminHdr)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 when re-enabling node whose name conflicts with active/pending node, got %d %s", resp.StatusCode, string(data))
+	}
+}
+
+func TestNodeApplyRateLimit(t *testing.T) {
+	gw, err := NewServer(Options{
+		DBPath:           ":memory:",
+		AdminToken:       "admin_secret",
+		ApplyMaxRequests: 2,
+		ApplyWindow:      time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer gw.Close()
+	ts := httptest.NewServer(gw.Handler())
+	defer ts.Close()
+
+	ipHdr := map[string]string{"X-Forwarded-For": "203.0.113.55"}
+	for i, name := range []string{"Node-1", "Node-2"} {
+		resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/apply", hexpoolproto.ApplyNodeRequest{
+			NodeName: name,
+		}, ipHdr)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("apply %d failed: %d %s", i+1, resp.StatusCode, string(data))
+		}
+	}
+	resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/apply", hexpoolproto.ApplyNodeRequest{
+		NodeName: "Node-3",
+	}, ipHdr)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 3rd apply from same IP, got %d %s", resp.StatusCode, string(data))
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After header on 429 response")
+	}
+
+	// Different IP is still allowed.
+	resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/apply", hexpoolproto.ApplyNodeRequest{
+		NodeName: "Node-Other-IP",
+	}, map[string]string{"X-Forwarded-For": "203.0.113.99"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected other IP to succeed, got %d %s", resp.StatusCode, string(data))
+	}
+}
+
+func TestAdminDeleteNodeAndOrphanCleanup(t *testing.T) {
+	gw, err := NewServer(Options{
+		DBPath:     ":memory:",
+		AdminToken: "admin_secret",
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer gw.Close()
+	ts := httptest.NewServer(gw.Handler())
+	defer ts.Close()
+	adminHdr := map[string]string{"X-Admin-Token": "admin_secret"}
+
+	_, invData := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/invites", map[string]any{"max_uses": 5}, adminHdr)
+	var inv struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(invData, &inv)
+
+	register := func(name string) hexpoolproto.RegisterNodeResponse {
+		resp, body := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/register", hexpoolproto.RegisterNodeRequest{
+			InviteCode: inv.Code,
+			NodeName:   name,
+		}, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("register %s failed: %d %s", name, resp.StatusCode, string(body))
+		}
+		var out hexpoolproto.RegisterNodeResponse
+		_ = json.Unmarshal(body, &out)
+		return out
+	}
+
+	nodeKeep := register("Keep-NAS")
+	nodeDel := register("Delete-NAS")
+
+	shaShared := "1111111111111111111111111111111111111111"
+	shaOnlyDel := "2222222222222222222222222222222222222222"
+
+	doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+		Items: []hexpoolproto.ResourceMetadata{
+			{SHA1: shaShared, FileSize: 1000, FileName: "shared.mkv"},
+		},
+	}, map[string]string{"Authorization": "Bearer " + nodeKeep.NodeToken})
+	doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+		Items: []hexpoolproto.ResourceMetadata{
+			{SHA1: shaShared, FileSize: 1000, FileName: "shared.mkv"},
+			{SHA1: shaOnlyDel, FileSize: 2000, FileName: "only_del.mkv"},
+		},
+	}, map[string]string{"Authorization": "Bearer " + nodeDel.NodeToken})
+
+	// 1. Approved node cannot be deleted directly.
+	resp, data := doJSONReq(t, http.MethodDelete, ts.URL+"/hexpool/admin/api/nodes/"+nodeDel.NodeID, nil, adminHdr)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 deleting approved node, got %d %s", resp.StatusCode, string(data))
+	}
+
+	// 2. Revoke then delete succeeds and removes holders + orphan resources.
+	resp, _ = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/nodes/"+nodeDel.NodeID+"/revoke", nil, adminHdr)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("revoke failed: %d", resp.StatusCode)
+	}
+	resp, data = doJSONReq(t, http.MethodDelete, ts.URL+"/hexpool/admin/api/nodes/"+nodeDel.NodeID, nil, adminHdr)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete revoked node failed: %d %s", resp.StatusCode, string(data))
+	}
+	var delResp struct {
+		Deleted        bool  `json:"deleted"`
+		RemovedHolders int64 `json:"removed_holders"`
+	}
+	_ = json.Unmarshal(data, &delResp)
+	if !delResp.Deleted || delResp.RemovedHolders != 2 {
+		t.Fatalf("unexpected delete response: %+v", delResp)
+	}
+
+	// 3. Verify orphan resource was pruned while shared resource remains.
+	var resKeepCount, resOrphanCount int64
+	gw.db.Model(&GatewayResource{}).Where("sha1 = ?", shaShared).Count(&resKeepCount)
+	gw.db.Model(&GatewayResource{}).Where("sha1 = ?", shaOnlyDel).Count(&resOrphanCount)
+	if resKeepCount != 1 || resOrphanCount != 0 {
+		t.Fatalf("expected shared=1 orphan=0, got shared=%d orphan=%d", resKeepCount, resOrphanCount)
+	}
+
+	// 4. Deleting again returns 404.
+	resp, _ = doJSONReq(t, http.MethodDelete, ts.URL+"/hexpool/admin/api/nodes/"+nodeDel.NodeID, nil, adminHdr)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting already deleted node, got %d", resp.StatusCode)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	neturl "net/url"
@@ -42,6 +43,8 @@ type Options struct {
 	ResetAdminPassword    bool
 	LoginMaxFailures      int
 	LoginWindow           time.Duration
+	ApplyMaxRequests      int
+	ApplyWindow           time.Duration
 	PerHolderTimeout      time.Duration
 	TotalChallengeTime    time.Duration
 	ChallengeCooldown     time.Duration
@@ -67,6 +70,7 @@ type Server struct {
 	adminToken             string
 	generatedAdminPassword string
 	loginLimiter           *loginRateLimiter
+	applyLimiter           *loginRateLimiter
 	perHolderTimeout       time.Duration
 	totalChallengeTime     time.Duration
 	challengeCooldown      time.Duration
@@ -133,11 +137,21 @@ func NewServer(opts Options) (*Server, error) {
 		cli = newWebhookHTTPClient(perHolder, opts.AllowPrivateCallbacks)
 	}
 
+	applyMax := opts.ApplyMaxRequests
+	if applyMax <= 0 {
+		applyMax = defaultApplyMaxRequests
+	}
+	applyWindow := opts.ApplyWindow
+	if applyWindow <= 0 {
+		applyWindow = defaultApplyWindow
+	}
+
 	s := &Server{
 		db:                    db,
 		hub:                   newWSHub(),
 		adminToken:            strings.TrimSpace(opts.AdminToken),
 		loginLimiter:          newLoginRateLimiter(opts.LoginMaxFailures, opts.LoginWindow),
+		applyLimiter:          newLoginRateLimiter(applyMax, applyWindow),
 		perHolderTimeout:      perHolder,
 		totalChallengeTime:    totalTime,
 		challengeCooldown:     cooldown,
@@ -242,6 +256,7 @@ func (s *Server) buildRouter() *gin.Engine {
 		admin.POST("/nodes/:node_id/reject", s.handleAdminRejectNode)
 		admin.POST("/nodes/:node_id/revoke", s.handleAdminRevokeNode)
 		admin.POST("/nodes/:node_id/enable", s.handleAdminEnableNode)
+		admin.DELETE("/nodes/:node_id", s.handleAdminDeleteNode)
 		admin.GET("/invites", s.handleAdminListInvites)
 		admin.POST("/invites", s.handleAdminCreateInvite)
 		admin.DELETE("/invites/:code", s.handleAdminRevokeInvite)
@@ -335,7 +350,77 @@ func currentNode(c *gin.Context) *GatewayNode {
 
 // ---- Node Onboarding Handlers ----
 
+var errNodeNameConflict = errors.New("node name already in use")
+
+func normalizeNodeNameKey(name string) string {
+	fields := strings.Fields(strings.TrimSpace(name))
+	return strings.ToLower(strings.Join(fields, " "))
+}
+
+func extractClientIP(c *gin.Context) string {
+	for _, hdr := range []string{"CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"} {
+		val := strings.TrimSpace(c.GetHeader(hdr))
+		if val == "" {
+			continue
+		}
+		if hdr == "X-Forwarded-For" {
+			if idx := strings.IndexByte(val, ','); idx >= 0 {
+				val = strings.TrimSpace(val[:idx])
+			}
+		}
+		if val != "" {
+			return val
+		}
+	}
+	if ip := strings.TrimSpace(c.ClientIP()); ip != "" {
+		return ip
+	}
+	return "unknown"
+}
+
+func findActiveNodeNameConflict(tx *gorm.DB, name string, excludeNodeID string) (*GatewayNode, error) {
+	key := normalizeNodeNameKey(name)
+	if key == "" {
+		return nil, nil
+	}
+	var existing []GatewayNode
+	q := tx.Select("node_id", "node_name", "status").
+		Where("status IN ?", []string{hexpoolproto.NodeStatusApproved, hexpoolproto.NodeStatusPending})
+	if excludeNodeID != "" {
+		q = q.Where("node_id <> ?", excludeNodeID)
+	}
+	if err := q.Find(&existing).Error; err != nil {
+		return nil, err
+	}
+	for i := range existing {
+		if normalizeNodeNameKey(existing[i].NodeName) == key {
+			return &existing[i], nil
+		}
+	}
+	return nil, nil
+}
+
+func conflictNodeNameMessage(name string, existing *GatewayNode) string {
+	if existing != nil && existing.Status == hexpoolproto.NodeStatusPending {
+		return fmt.Sprintf("节点名称「%s」已有待审批申请，请勿重复提交或更换节点名称", name)
+	}
+	return fmt.Sprintf("节点名称「%s」已被现有节点使用，请更换其他节点名称后再试", name)
+}
+
 func (s *Server) handleNodeApply(c *gin.Context) {
+	clientIP := extractClientIP(c)
+	if allowed, retryAfter := s.applyLimiter.allow(clientIP); !allowed {
+		secs := int(retryAfter.Seconds())
+		if secs < 1 {
+			secs = 1
+		}
+		c.Header("Retry-After", fmt.Sprintf("%d", secs))
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error": fmt.Sprintf("提交接入申请过于频繁，请 %d 秒后重试", secs),
+		})
+		return
+	}
+
 	var req hexpoolproto.ApplyNodeRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
@@ -345,6 +430,16 @@ func (s *Server) handleNodeApply(c *gin.Context) {
 	if name == "" {
 		name = "Hexgate-" + randomHexToken(3)
 	}
+	if conflict, err := findActiveNodeNameConflict(s.db, name, ""); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	} else if conflict != nil {
+		s.applyLimiter.recordFailure(clientIP)
+		log.Printf("[HexPool] 拒绝重名接入申请: name=%q ip=%s conflict_node=%s(%s)", name, clientIP, conflict.NodeID, conflict.Status)
+		c.JSON(http.StatusConflict, gin.H{"error": conflictNodeNameMessage(name, conflict)})
+		return
+	}
+
 	nodeID := "node_" + randomHexToken(8)
 	applySecret := "apply_" + randomHexToken(16)
 	cbURL := strings.TrimSpace(req.CallbackURL)
@@ -359,6 +454,7 @@ func (s *Server) handleNodeApply(c *gin.Context) {
 		NodeName:        name,
 		Status:          hexpoolproto.NodeStatusPending,
 		Note:            strings.TrimSpace(req.Note),
+		ApplyIP:         clientIP,
 		ApplySecretHash: hashSecret(applySecret),
 		CallbackURL:     cbURL,
 		CallbackSecret:  strings.TrimSpace(req.CallbackSecret),
@@ -367,6 +463,8 @@ func (s *Server) handleNodeApply(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	s.applyLimiter.recordFailure(clientIP)
+	log.Printf("[HexPool] 收到节点接入申请: node_id=%s name=%q ip=%s note=%q", nodeID, name, clientIP, node.Note)
 	c.JSON(http.StatusOK, hexpoolproto.ApplyNodeResponse{
 		NodeID:      nodeID,
 		Status:      node.Status,
@@ -429,7 +527,10 @@ func (s *Server) handleNodeRegister(c *gin.Context) {
 		}
 	}
 
+	clientIP := extractClientIP(c)
+
 	var resp hexpoolproto.RegisterNodeResponse
+	var conflictMsg string
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		var inv GatewayInviteCode
 		if err := tx.Where("code = ?", codeStr).First(&inv).Error; err != nil {
@@ -444,6 +545,12 @@ func (s *Server) handleNodeRegister(c *gin.Context) {
 		if inv.MaxUses > 0 && inv.UsedCount >= inv.MaxUses {
 			return fmt.Errorf("invite code usage limit reached")
 		}
+		if conflict, cerr := findActiveNodeNameConflict(tx, name, ""); cerr != nil {
+			return cerr
+		} else if conflict != nil {
+			conflictMsg = conflictNodeNameMessage(name, conflict)
+			return errNodeNameConflict
+		}
 
 		nodeID := "node_" + randomHexToken(8)
 		nodeToken := "hpt_" + randomHexToken(24)
@@ -451,6 +558,7 @@ func (s *Server) handleNodeRegister(c *gin.Context) {
 			NodeID:         nodeID,
 			NodeName:       name,
 			Status:         hexpoolproto.NodeStatusApproved,
+			ApplyIP:        clientIP,
 			NodeTokenHash:  hashSecret(nodeToken),
 			CallbackURL:    cbURL,
 			CallbackSecret: strings.TrimSpace(req.CallbackSecret),
@@ -470,6 +578,10 @@ func (s *Server) handleNodeRegister(c *gin.Context) {
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, errNodeNameConflict) {
+			c.JSON(http.StatusConflict, gin.H{"error": conflictMsg})
+			return
+		}
 		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 		return
 	}
@@ -1625,6 +1737,15 @@ func (s *Server) handleAdminEnableNode(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "node not found"})
 		return
 	}
+	if conflict, err := findActiveNodeNameConflict(s.db, node.NodeName, node.NodeID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	} else if conflict != nil {
+		c.JSON(http.StatusConflict, gin.H{
+			"error": fmt.Sprintf("存在同名的活跃/待审节点（%s），无法重新启用重复节点", conflict.NodeID),
+		})
+		return
+	}
 	updates := map[string]any{"status": hexpoolproto.NodeStatusApproved}
 	if node.NodeTokenHash == "" {
 		token := "hpt_" + randomHexToken(24)
@@ -1633,6 +1754,46 @@ func (s *Server) handleAdminEnableNode(c *gin.Context) {
 	}
 	_ = s.db.Model(&GatewayNode{}).Where("id = ?", node.ID).Updates(updates).Error
 	c.JSON(http.StatusOK, gin.H{"node_id": node.NodeID, "status": hexpoolproto.NodeStatusApproved})
+}
+
+func (s *Server) handleAdminDeleteNode(c *gin.Context) {
+	nodeID := strings.TrimSpace(c.Param("node_id"))
+	var node GatewayNode
+	if err := s.db.Where("node_id = ?", nodeID).First(&node).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "node not found"})
+		return
+	}
+	if node.Status == hexpoolproto.NodeStatusApproved {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "节点当前为已批准状态，请先吊销后再删除"})
+		return
+	}
+	s.hub.disconnect(nodeID)
+
+	var removedHolders int64
+	if err := s.db.Transaction(func(tx *gorm.DB) error {
+		res := tx.Where("node_id = ?", nodeID).Delete(&GatewayResourceHolder{})
+		if res.Error != nil {
+			return res.Error
+		}
+		removedHolders = res.RowsAffected
+		if err := tx.Delete(&node).Error; err != nil {
+			return err
+		}
+		if removedHolders > 0 {
+			if err := tx.Exec("DELETE FROM hexpool_resources WHERE NOT EXISTS (SELECT 1 FROM hexpool_resource_holders h WHERE h.sha1 = hexpool_resources.sha1)").Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"node_id":         nodeID,
+		"deleted":         true,
+		"removed_holders": removedHolders,
+	})
 }
 
 func (s *Server) handleAdminListInvites(c *gin.Context) {

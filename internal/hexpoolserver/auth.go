@@ -17,12 +17,14 @@ import (
 )
 
 const (
-	adminSessionCookieName = "hexpool_admin_session"
-	adminSessionTTL        = 7 * 24 * time.Hour
-	pbkdf2Iterations       = 210000
-	pbkdf2KeyLen           = 32
-	defaultLoginMaxFails   = 10
-	defaultLoginWindow     = 5 * time.Minute
+	adminSessionCookieName  = "hexpool_admin_session"
+	adminSessionTTL         = 7 * 24 * time.Hour
+	pbkdf2Iterations        = 210000
+	pbkdf2KeyLen            = 32
+	defaultLoginMaxFails    = 10
+	defaultLoginWindow      = 5 * time.Minute
+	defaultApplyMaxRequests = 5
+	defaultApplyWindow      = 10 * time.Minute
 )
 
 type loginRateLimiter struct {

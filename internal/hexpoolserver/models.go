@@ -18,6 +18,7 @@ type GatewayNode struct {
 	NodeName           string     `gorm:"size:128" json:"node_name"`
 	Status             string     `gorm:"index:idx_gw_nodes_status;size:32" json:"status"` // pending|approved|rejected|revoked
 	Note               string     `gorm:"size:512" json:"note"`
+	ApplyIP            string     `gorm:"size:64" json:"apply_ip,omitempty"`
 	NodeTokenHash      string     `gorm:"index:idx_gw_nodes_token_hash;size:64" json:"-"`
 	ApplySecretHash    string     `gorm:"size:64" json:"-"`
 	ClaimableNodeToken string     `gorm:"size:128" json:"-"` // Cleared immediately after one-time claim via apply-status
