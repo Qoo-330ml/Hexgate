@@ -13,7 +13,6 @@ import {
   type HexPoolStatus,
   type HexPoolTab,
   type PoolResource,
-  type PublishedFile,
   type TransferLog,
 } from "./hexpool/hexPoolTypes"
 import { HexPoolSearchTab } from "./hexpool/HexPoolSearchTab"
@@ -53,13 +52,6 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
   const [receivingSha, setReceivingSha] = useState<string | null>(null)
   const searchSeqRef = useRef(0)
 
-  // Shares viewer (collapsed by default, scope derived from 115 STRM tasks)
-  const [showSharesList, setShowSharesList] = useState(false)
-  const [sharesFilter, setSharesFilter] = useState("")
-  const [sharesStatus, setSharesStatus] = useState<"enabled" | "disabled">("enabled")
-  const [shares, setShares] = useState<PublishedFile[]>([])
-  const [sharesLoading, setSharesLoading] = useState(false)
-  const [togglingShareId, setTogglingShareId] = useState<number | null>(null)
   const [syncing, setSyncing] = useState(false)
 
   // Logs tab
@@ -154,41 +146,6 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
     setPoolLoading(false)
   }
 
-  const loadShares = useCallback(async (q = sharesFilter, st: "enabled" | "disabled" = sharesStatus) => {
-    setSharesLoading(true)
-    try {
-      const params = new URLSearchParams({ page_size: "100", status: st })
-      if (q.trim()) params.set("q", q.trim())
-      const res = await apiFetch(`/api/hexpool/published?${params.toString()}`)
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.error || "加载共享列表失败")
-      setShares(Array.isArray(data.items) ? data.items : [])
-    } catch (e) {
-      showToast("加载共享列表失败", String(e), "error")
-    } finally {
-      setSharesLoading(false)
-    }
-  }, [sharesFilter, sharesStatus, showToast])
-
-  const handleToggleShareDisabled = async (item: PublishedFile, disable: boolean) => {
-    setTogglingShareId(item.id)
-    try {
-      const res = await apiFetch(`/api/hexpool/published/${item.id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: !disable }),
-      })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.error || "更新文件共享状态失败")
-      showToast(disable ? "已下架并屏蔽" : "已恢复共享", item.file_name, "success")
-      await Promise.all([loadStatus(false), loadShares(sharesFilter, sharesStatus)])
-    } catch (e) {
-      showToast("操作失败", String(e), "error")
-    } finally {
-      setTogglingShareId(null)
-    }
-  }
-
   const loadLogs = useCallback(async () => {
     setLogsLoading(true)
     try {
@@ -212,12 +169,6 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
   useEffect(() => {
     if (tab === "logs") void loadLogs()
   }, [tab, loadLogs])
-
-  useEffect(() => {
-    if (tab === "config" && showSharesList) {
-      void loadShares()
-    }
-  }, [tab, showSharesList, loadShares])
 
   const handleSaveConfig = async (overrideCfg?: HexPoolConfig) => {
     setSaving(true)
@@ -335,7 +286,6 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
         "success"
       )
       await loadStatus(false)
-      if (showSharesList) await loadShares()
     } catch (e) {
       showToast("同步失败", String(e), "error")
     } finally {
@@ -490,20 +440,6 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
           saving={saving}
           joining={joining}
           syncing={syncing}
-          showSharesList={showSharesList}
-          sharesFilter={sharesFilter}
-          sharesStatus={sharesStatus}
-          shares={shares}
-          sharesLoading={sharesLoading}
-          togglingShareId={togglingShareId}
-          onToggleSharesList={() => setShowSharesList(prev => !prev)}
-          onSharesFilterChange={setSharesFilter}
-          onSharesStatusChange={next => {
-            setSharesStatus(next)
-            void loadShares(sharesFilter, next)
-          }}
-          onLoadShares={() => void loadShares(sharesFilter, sharesStatus)}
-          onToggleShareDisabled={(item, disable) => void handleToggleShareDisabled(item, disable)}
           onSyncPublish={() => void handleSyncPublish()}
           onSaveConfig={() => void handleSaveConfig()}
           onApplyJoin={handleApplyJoin}

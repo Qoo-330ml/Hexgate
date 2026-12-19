@@ -1,13 +1,11 @@
 import { useState, type Dispatch, type SetStateAction } from "react"
 import {
-  Ban,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Folder,
   KeyRound,
   RefreshCw,
-  RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
   UserPlus,
@@ -19,13 +17,11 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Badge } from "@/components/ui/badge"
 import { Switch } from "@/components/ui/switch"
 import {
-  formatBytes,
   formatTime,
   resolveAccount115Value,
   type Account115,
   type HexPoolConfig,
   type HexPoolStatus,
-  type PublishedFile,
   type ShareScope,
 } from "./hexPoolTypes"
 
@@ -40,17 +36,6 @@ type HexPoolConfigTabProps = {
   saving: boolean
   joining: boolean
   syncing: boolean
-  showSharesList: boolean
-  sharesFilter: string
-  sharesStatus: "enabled" | "disabled"
-  shares: PublishedFile[]
-  sharesLoading: boolean
-  togglingShareId: number | null
-  onToggleSharesList: () => void
-  onSharesFilterChange: (value: string) => void
-  onSharesStatusChange: (value: "enabled" | "disabled") => void
-  onLoadShares: () => void
-  onToggleShareDisabled: (item: PublishedFile, disable: boolean) => void
   onSyncPublish: () => void
   onSaveConfig: () => void
   onApplyJoin: (note: string) => Promise<void>
@@ -76,17 +61,6 @@ export function HexPoolConfigTab({
   saving,
   joining,
   syncing,
-  showSharesList,
-  sharesFilter,
-  sharesStatus,
-  shares,
-  sharesLoading,
-  togglingShareId,
-  onToggleSharesList,
-  onSharesFilterChange,
-  onSharesStatusChange,
-  onLoadShares,
-  onToggleShareDisabled,
   onSyncPublish,
   onSaveConfig,
   onApplyJoin,
@@ -95,6 +69,7 @@ export function HexPoolConfigTab({
 }: HexPoolConfigTabProps) {
   const [joinMethod, setJoinMethod] = useState<"invite" | "apply">("invite")
   const [showRejoin, setShowRejoin] = useState(false)
+  const [showShareScopes, setShowShareScopes] = useState(false)
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [applyNote, setApplyNote] = useState("")
   const [inviteCode, setInviteCode] = useState("")
@@ -271,9 +246,7 @@ export function HexPoolConfigTab({
               <div className="text-[11px] text-muted-foreground">
                 已纳入 {shareScopes.length} 个 115 STRM 目录
                 {excludedScopes.length > 0 ? `（已排除 ${excludedScopes.length} 个任务）` : ""}
-                {" · "}已共享 {(status?.published_count ?? 0).toLocaleString("zh-CN")} 个文件
-                {(status?.user_disabled_count ?? 0) > 0 ? `（手动屏蔽 ${status?.user_disabled_count} 个）` : ""}
-                ；PickCode 始终留在本地
+                {" · "}已共享 {(status?.published_count ?? 0).toLocaleString("zh-CN")} 个文件；PickCode 始终留在本地
               </div>
             </div>
             <Button size="sm" variant="outline" onClick={onSyncPublish} disabled={syncing}>
@@ -386,20 +359,20 @@ export function HexPoolConfigTab({
           <div className="border-t border-border/60 pt-2">
             <button
               type="button"
-              onClick={onToggleSharesList}
+              onClick={() => setShowShareScopes(prev => !prev)}
               className="flex w-full items-center justify-between gap-2 rounded-md px-1.5 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/50 hover:text-foreground"
             >
               <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
-                {showSharesList ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
-                <span className="truncate">查看生效目录与已共享文件</span>
+                {showShareScopes ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+                <span className="truncate">查看生效目录</span>
               </span>
               <span className="shrink-0 text-[11px] font-normal">
-                {showSharesList ? "收起" : "展开管理"}
+                {showShareScopes ? "收起" : "展开"}
               </span>
             </button>
 
-            {showSharesList && (
-              <div className="mt-2.5 space-y-3">
+            {showShareScopes && (
+              <div className="mt-2.5">
                 {shareScopes.length === 0 && excludedScopes.length === 0 ? (
                   <p className="text-muted-foreground">
                     暂未检测到已配置路径的 115 STRM 任务。前往 STRM 任务配置 115 目录后，将自动纳入 HexPool 共享范围。
@@ -441,141 +414,6 @@ export function HexPoolConfigTab({
                     ))}
                   </div>
                 )}
-
-                <div className="space-y-2 border-t border-border/60 pt-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="inline-flex rounded-md border border-border bg-muted/30 p-0.5 text-[11px]">
-                      <button
-                        type="button"
-                        onClick={() => onSharesStatusChange("enabled")}
-                        className={cn(
-                          "rounded px-2.5 py-1 font-medium transition-colors",
-                          sharesStatus === "enabled" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
-                        )}
-                      >
-                        已共享 ({(status?.published_count ?? 0).toLocaleString("zh-CN")})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onSharesStatusChange("disabled")}
-                        className={cn(
-                          "rounded px-2.5 py-1 font-medium transition-colors",
-                          sharesStatus === "disabled" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
-                        )}
-                      >
-                        已手动屏蔽 ({(status?.user_disabled_count ?? 0).toLocaleString("zh-CN")})
-                      </button>
-                    </div>
-                    <div className="flex min-w-0 flex-1 items-center gap-2 sm:max-w-xs">
-                      <Input
-                        value={sharesFilter}
-                        onChange={e => onSharesFilterChange(e.target.value)}
-                        onKeyDown={e => e.key === "Enter" && onLoadShares()}
-                        placeholder="按文件名/路径筛选..."
-                        className="min-w-0 flex-1"
-                      />
-                      <Button size="sm" variant="outline" className="shrink-0" onClick={onLoadShares} disabled={sharesLoading}>
-                        筛选
-                      </Button>
-                    </div>
-                  </div>
-                  <div className="divide-y divide-border overflow-hidden rounded-lg border border-border md:hidden">
-                    {sharesLoading ? (
-                      <div className="px-3 py-5 text-center text-muted-foreground">加载中...</div>
-                    ) : shares.length === 0 ? (
-                      <div className="px-3 py-5 text-center text-muted-foreground">
-                        {sharesStatus === "disabled" ? "暂无手动屏蔽的文件" : "暂无共享文件"}
-                      </div>
-                    ) : (
-                      shares.map(item => (
-                        <div key={item.id} className="space-y-1.5 p-2.5 text-xs">
-                          <div className="break-all font-medium text-foreground">{item.file_name}</div>
-                          <div className="break-all font-mono text-[11px] text-muted-foreground">
-                            {item.file_path || item.sha1}
-                          </div>
-                          <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-muted-foreground">
-                            <span>{item.driver_name || "默认主 115 账号"} · {formatBytes(item.file_size)}</span>
-                            <Button
-                              size="xs"
-                              variant="outline"
-                              disabled={togglingShareId === item.id}
-                              onClick={() => onToggleShareDisabled(item, sharesStatus === "enabled")}
-                            >
-                              {sharesStatus === "enabled" ? (
-                                <>
-                                  <Ban className="mr-1 h-3 w-3" />
-                                  屏蔽
-                                </>
-                              ) : (
-                                <>
-                                  <RotateCcw className="mr-1 h-3 w-3" />
-                                  恢复
-                                </>
-                              )}
-                            </Button>
-                          </div>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                  <div className="hidden overflow-x-auto rounded-md border border-border md:block">
-                    <table className="w-full text-left text-xs">
-                      <thead className="border-b border-border bg-muted/40 text-muted-foreground">
-                        <tr>
-                          <th className="px-3 py-2">文件</th>
-                          <th className="px-3 py-2">115 账号</th>
-                          <th className="px-3 py-2 text-right">大小</th>
-                          <th className="px-3 py-2 text-right">操作</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border">
-                        {sharesLoading ? (
-                          <tr><td colSpan={4} className="px-3 py-5 text-center text-muted-foreground">加载中...</td></tr>
-                        ) : shares.length === 0 ? (
-                          <tr>
-                            <td colSpan={4} className="px-3 py-5 text-center text-muted-foreground">
-                              {sharesStatus === "disabled" ? "暂无手动屏蔽的文件" : "暂无共享文件"}
-                            </td>
-                          </tr>
-                        ) : (
-                          shares.map(item => (
-                            <tr key={item.id} className="hover:bg-muted/20">
-                              <td className="px-3 py-2">
-                                <div className="font-medium">{item.file_name}</div>
-                                <div className="break-all font-mono text-[11px] text-muted-foreground">{item.file_path || item.sha1}</div>
-                              </td>
-                              <td className="px-3 py-2 whitespace-nowrap text-muted-foreground">
-                                {item.driver_name || "默认主 115 账号"}
-                              </td>
-                              <td className="px-3 py-2 text-right font-mono whitespace-nowrap">{formatBytes(item.file_size)}</td>
-                              <td className="px-3 py-2 text-right whitespace-nowrap">
-                                <Button
-                                  size="xs"
-                                  variant="ghost"
-                                  className={sharesStatus === "enabled" ? "text-muted-foreground hover:text-destructive" : "text-primary"}
-                                  disabled={togglingShareId === item.id}
-                                  onClick={() => onToggleShareDisabled(item, sharesStatus === "enabled")}
-                                >
-                                  {sharesStatus === "enabled" ? (
-                                    <>
-                                      <Ban className="mr-1 h-3 w-3" />
-                                      下架屏蔽
-                                    </>
-                                  ) : (
-                                    <>
-                                      <RotateCcw className="mr-1 h-3 w-3" />
-                                      恢复共享
-                                    </>
-                                  )}
-                                </Button>
-                              </td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
               </div>
             )}
           </div>
