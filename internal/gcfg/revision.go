@@ -47,7 +47,7 @@ func LoadWithRevision(path string) (*Config, string, error) {
 	)
 	err := withConfigLock(path, func() error {
 		var loadErr error
-		cfg, loadErr = load(path)
+		cfg, loadErr = loadUncached(path)
 		if loadErr != nil {
 			return loadErr
 		}

@@ -180,19 +180,32 @@ func listLocalManagedFiles(c *gin.Context) {
 }
 
 func list115ManagedFiles(c *gin.Context) {
-	remote, err := resolveManagedCloudDriver(c.Query("driver_name"))
+	driverName := c.Query("driver_name")
+	currentPath := clean115ManagedPath(c.Query("path"))
+	query := strings.TrimSpace(c.Query("query"))
+	refresh := c.Query("refresh") == "1" || strings.EqualFold(c.Query("refresh"), "true")
+
+	cfg, err := gcfg.Load(configPath)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	currentPath := clean115ManagedPath(c.Query("path"))
-	query := strings.TrimSpace(c.Query("query"))
-	refresh := c.Query("refresh") == "1" || strings.EqualFold(c.Query("refresh"), "true")
 	if !refresh {
-		if files, updatedAt, ok := loadManaged115FileCache(remote.CacheKey, currentPath, query); ok {
-			c.JSON(http.StatusOK, gin.H{"files": files, "cached": true, "updated_at": updatedAt, "storage_type": remote.Type})
+		ident, idErr := resolveManagedCloudIdentityWithConfig(cfg, driverName)
+		if idErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": idErr.Error()})
 			return
 		}
+		if files, updatedAt, ok := loadManaged115FileCache(ident.CacheKey, currentPath, query); ok {
+			c.JSON(http.StatusOK, gin.H{"files": files, "cached": true, "updated_at": updatedAt, "storage_type": ident.StorageType})
+			return
+		}
+	}
+
+	remote, err := resolveManagedCloudDriverWithConfig(cfg, driverName)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
 	}
 
 	current, err := resolveManagedCloudFolderForList(c.Request.Context(), remote.Driver, remote.CacheKey, currentPath, refresh)
@@ -1120,9 +1133,6 @@ func managed115Driver(name string) (*dualdriver.DualDriver, string, error) {
 	drv, err := dualdriver.NewCookie115DualDriver(account.Name, account.Entry.Cookie, cfg.Cookies.QPS, "")
 	if err != nil {
 		return nil, "", err
-	}
-	if err := drv.LoginCheck(); err != nil {
-		return nil, "", fmt.Errorf("115 登录失败: %w", err)
 	}
 	return drv, account.Name, nil
 }

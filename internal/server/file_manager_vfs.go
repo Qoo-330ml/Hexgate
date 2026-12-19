@@ -80,6 +80,26 @@ func managedCloudStorages(cfg *gcfg.Config) []gin.H {
 	return items
 }
 
+func resolveManagedCloudIdentityWithConfig(cfg *gcfg.Config, requestedName string) (*dualdriver.ResolvedIdentity, error) {
+	raw := strings.TrimSpace(requestedName)
+	if raw != "" && !strings.HasPrefix(raw, "storage:") && !strings.HasPrefix(raw, "plugin:") {
+		if cfg != nil {
+			if inst := cfg.FindPluginInstance(raw); inst == nil || gcfg.NormalizePluginStorageType(inst.Type) == string(vfs.Kind115) {
+				if acc := findManaged115Account(cfg, raw); acc != nil {
+					return &dualdriver.ResolvedIdentity{
+						CacheKey:    acc.ID,
+						Name:        acc.Name,
+						StorageType: string(vfs.Kind115),
+					}, nil
+				}
+			}
+		}
+	}
+	return dualdriver.ResolveConfiguredIdentity(cfg, requestedName, dualdriver.ResolveOptions{
+		AllowDefault: true,
+	})
+}
+
 func resolveManagedCloudDriver(requestedName string) (*managedCloudDriver, error) {
 	cfg, err := gcfg.Load(configPath)
 	if err != nil {
@@ -98,9 +118,6 @@ func resolveManagedCloudDriverWithConfig(cfg *gcfg.Config, requestedName string)
 					if err != nil {
 						return nil, err
 					}
-					if err := dd.LoginCheck(); err != nil {
-						return nil, fmt.Errorf("115 Cookie 登录失败 [%s]: %w", acc.Name, err)
-					}
 					return &managedCloudDriver{
 						Driver:   dd,
 						CacheKey: acc.ID,
@@ -112,7 +129,8 @@ func resolveManagedCloudDriverWithConfig(cfg *gcfg.Config, requestedName string)
 		}
 	}
 	res, err := dualdriver.ResolveConfiguredDriver(cfg, requestedName, dualdriver.ResolveOptions{
-		AllowDefault: true,
+		AllowDefault:   true,
+		SkipLoginCheck: true,
 	})
 	if err != nil {
 		return nil, err

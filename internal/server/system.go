@@ -351,22 +351,24 @@ func getSystemStats(c *gin.Context) {
 		mountPoint = diskInfo.Path
 	}
 
-	netCounters, _ := psnet.IOCounters(false)
-	var netBytesSent, netBytesRecv uint64
-	if len(netCounters) > 0 {
-		netBytesSent = netCounters[0].BytesSent
-		netBytesRecv = netCounters[0].BytesRecv
+	type systemNetInterface struct {
+		Name      string `json:"name"`
+		BytesSent uint64 `json:"bytes_sent"`
+		BytesRecv uint64 `json:"bytes_recv"`
 	}
 	netInterfaceCounters, _ := psnet.IOCounters(true)
-	netInterfaces := make([]gin.H, 0, len(netInterfaceCounters))
+	var netBytesSent, netBytesRecv uint64
+	netInterfaces := make([]systemNetInterface, 0, len(netInterfaceCounters))
 	for _, counter := range netInterfaceCounters {
+		netBytesSent += counter.BytesSent
+		netBytesRecv += counter.BytesRecv
 		if counter.Name == "" {
 			continue
 		}
-		netInterfaces = append(netInterfaces, gin.H{
-			"name":       counter.Name,
-			"bytes_sent": counter.BytesSent,
-			"bytes_recv": counter.BytesRecv,
+		netInterfaces = append(netInterfaces, systemNetInterface{
+			Name:      counter.Name,
+			BytesSent: counter.BytesSent,
+			BytesRecv: counter.BytesRecv,
 		})
 	}
 

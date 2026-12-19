@@ -54,6 +54,12 @@ const (
 	riskActionDisable    = "disable_user"
 )
 
+type sessionEnrichState struct {
+	itemID   string
+	attempts int
+	done     bool
+}
+
 type Monitor struct {
 	emby      *emby.Client
 	location  *iplocation.Service
@@ -69,8 +75,10 @@ type Monitor struct {
 
 	mu             sync.Mutex
 	activeSessions map[string]SessionState
+	enrichState    map[string]sessionEnrichState
 	handledUsers   map[string]time.Time
 	handledRisks   map[string]time.Time
+	lastRiskPrune  time.Time
 	sessionErr     sessionErrorState
 	cancel         context.CancelFunc
 }
@@ -152,6 +160,7 @@ func New(cfg gcfg.EmbyMonitorConfig, embyClient *emby.Client, location *iplocati
 			return embyClient.StopSession(ctx, sessionID)
 		},
 		activeSessions: make(map[string]SessionState),
+		enrichState:    make(map[string]sessionEnrichState),
 		handledUsers:   make(map[string]time.Time),
 		handledRisks:   make(map[string]time.Time),
 	}
@@ -301,12 +310,13 @@ func (m *Monitor) process(ctx context.Context) {
 	for id, state := range m.activeSessions {
 		if _, ok := current[id]; !ok {
 			delete(m.activeSessions, id)
-			m.emitEvent(buildPlaybackEndEvent(state, time.Since(state.StartedAt).Truncate(time.Second)))
+			delete(m.enrichState, id)
 			ended = append(ended, state)
 		}
 	}
 	m.mu.Unlock()
 	for _, state := range ended {
+		m.emitEvent(buildPlaybackEndEvent(state, time.Since(state.StartedAt).Truncate(time.Second)))
 		m.emitPlaybackSession("end", state)
 	}
 
@@ -342,14 +352,22 @@ func (m *Monitor) recordStart(ctx context.Context, session emby.Session) {
 	}
 	state.PositionTicks, state.RunTimeTicks, state.ProgressPercent = playbackProgress(session)
 	m.enrichPlaybackInfo(&state)
+	threshold := m.riskThreshold(state.UserID, cfg)
 
 	m.mu.Lock()
 	m.activeSessions[session.ID] = state
-	m.emitEvent(buildPlaybackStartEvent(state))
-	shouldDisable, count := m.shouldDisableLocked(state, cfg)
-	threshold := m.riskThresholdLocked(state.UserID, cfg)
+	if m.enrichState == nil {
+		m.enrichState = make(map[string]sessionEnrichState)
+	}
+	m.enrichState[session.ID] = sessionEnrichState{
+		itemID:   state.ItemID,
+		attempts: 1,
+		done:     state.Source != "" && state.Driver != "",
+	}
+	shouldDisable, count := m.shouldDisableWithThresholdLocked(state, cfg, threshold)
 	m.mu.Unlock()
 
+	m.emitEvent(buildPlaybackStartEvent(state))
 	if shouldDisable {
 		m.handleConcurrentIPRisk(state, count, threshold, cfg)
 	}
@@ -358,22 +376,82 @@ func (m *Monitor) recordStart(ctx context.Context, session emby.Session) {
 
 func (m *Monitor) updatePlaybackState(id string, session emby.Session) {
 	position, runtime, percent := playbackProgress(session)
+	media := mediaName(session.NowPlayingItem)
+	source := mediaPath(session.NowPlayingItem)
+	poster := m.posterURL(session.NowPlayingItem)
+	itemID := session.NowPlayingItem.ID
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	state, ok := m.activeSessions[id]
 	if !ok {
+		m.mu.Unlock()
 		return
 	}
-	state.Media = mediaName(session.NowPlayingItem)
-	if source := mediaPath(session.NowPlayingItem); source != "" {
+	itemChanged := itemID != "" && itemID != state.ItemID
+	if itemChanged {
+		state.ItemID = itemID
+		state.Driver = ""
+	}
+	state.Media = media
+	if source != "" {
 		state.Source = source
 	}
-	state.PosterURL = m.posterURL(session.NowPlayingItem)
+	state.PosterURL = poster
 	state.PositionTicks = position
 	state.RunTimeTicks = runtime
 	state.ProgressPercent = percent
-	m.enrichPlaybackInfo(&state)
-	m.activeSessions[id] = state
+
+	if m.enrichState == nil {
+		m.enrichState = make(map[string]sessionEnrichState)
+	}
+	es := m.enrichState[id]
+	if itemChanged || es.itemID != state.ItemID {
+		es = sessionEnrichState{itemID: state.ItemID}
+	}
+	needEnrich := m.info != nil && !es.done && es.attempts < 3 && (state.Source == "" || state.Driver == "")
+	if !needEnrich {
+		m.activeSessions[id] = state
+		m.enrichState[id] = es
+		m.mu.Unlock()
+		return
+	}
+	snapshot := state
+	m.mu.Unlock()
+
+	// Run external/DB playback info lookup outside m.mu to avoid blocking Status() and dashboard APIs.
+	m.enrichPlaybackInfo(&snapshot)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.activeSessions[id]
+	if !ok {
+		return
+	}
+	cur.Media = media
+	if snapshot.Source != "" {
+		cur.Source = snapshot.Source
+	} else if source != "" {
+		cur.Source = source
+	}
+	if snapshot.Driver != "" {
+		cur.Driver = snapshot.Driver
+	} else if itemChanged {
+		cur.Driver = ""
+	}
+	if itemChanged {
+		cur.ItemID = itemID
+	}
+	cur.PosterURL = poster
+	cur.PositionTicks = position
+	cur.RunTimeTicks = runtime
+	cur.ProgressPercent = percent
+	m.activeSessions[id] = cur
+
+	es.attempts++
+	if cur.Source != "" && cur.Driver != "" {
+		es.done = true
+	}
+	m.enrichState[id] = es
 }
 
 func (m *Monitor) enrichPlaybackInfo(state *SessionState) {
@@ -483,6 +561,10 @@ func clientRuleMatches(session SessionState, matches []string) bool {
 }
 
 func (m *Monitor) shouldDisableLocked(state SessionState, cfg gcfg.EmbyMonitorConfig) (bool, int) {
+	return m.shouldDisableWithThresholdLocked(state, cfg, m.riskThresholdLocked(state.UserID, cfg))
+}
+
+func (m *Monitor) shouldDisableWithThresholdLocked(state SessionState, cfg gcfg.EmbyMonitorConfig, threshold int) (bool, int) {
 	if isWhitelisted(state.UserName, cfg.Whitelist) || state.UserID == "" || state.Network == "" {
 		return false, 0
 	}
@@ -493,14 +575,21 @@ func (m *Monitor) shouldDisableLocked(state SessionState, cfg gcfg.EmbyMonitorCo
 		}
 	}
 	count := len(networks)
-	threshold := m.riskThresholdLocked(state.UserID, cfg)
 	if count < threshold {
 		return false, count
 	}
-	if last, ok := m.handledUsers[state.UserID]; ok && time.Since(last) < 10*time.Minute {
+	now := time.Now()
+	if len(m.handledUsers) > 64 {
+		for uid, ts := range m.handledUsers {
+			if now.Sub(ts) >= 10*time.Minute {
+				delete(m.handledUsers, uid)
+			}
+		}
+	}
+	if last, ok := m.handledUsers[state.UserID]; ok && now.Sub(last) < 10*time.Minute {
 		return false, count
 	}
-	m.handledUsers[state.UserID] = time.Now()
+	m.handledUsers[state.UserID] = now
 	return true, count
 }
 
@@ -508,6 +597,22 @@ func (m *Monitor) riskThresholdLocked(userID string, cfg gcfg.EmbyMonitorConfig)
 	threshold := cfg.AlertThreshold
 	if m.threshold != nil {
 		if custom := m.threshold(userID); custom > 0 {
+			threshold = custom
+		}
+	}
+	if threshold <= 0 {
+		threshold = 2
+	}
+	return threshold
+}
+
+func (m *Monitor) riskThreshold(userID string, cfg gcfg.EmbyMonitorConfig) int {
+	m.mu.Lock()
+	fn := m.threshold
+	m.mu.Unlock()
+	threshold := cfg.AlertThreshold
+	if fn != nil {
+		if custom := fn(userID); custom > 0 {
 			threshold = custom
 		}
 	}
@@ -751,10 +856,13 @@ func (m *Monitor) riskRecentlyHandled(key string, cooldown time.Duration) bool {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for handledKey, handledAt := range m.handledRisks {
-		if now.Sub(handledAt) > 30*time.Minute {
-			delete(m.handledRisks, handledKey)
+	if len(m.handledRisks) > 64 || (len(m.handledRisks) > 0 && now.Sub(m.lastRiskPrune) > time.Minute) {
+		for handledKey, handledAt := range m.handledRisks {
+			if now.Sub(handledAt) > 30*time.Minute {
+				delete(m.handledRisks, handledKey)
+			}
 		}
+		m.lastRiskPrune = now
 	}
 	if handledAt, ok := m.handledRisks[key]; ok && now.Sub(handledAt) < cooldown {
 		return true

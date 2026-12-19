@@ -28,7 +28,17 @@ var defaultIP138Headers = http.Header{
 	"User-Agent": {"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_14_2) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36"},
 }
 
-const dbCacheTTL = 24 * time.Hour
+const (
+	dbCacheTTL            = 24 * time.Hour
+	maxMemoryCacheEntries = 4096
+	reportRetryCooldown   = 15 * time.Minute
+	maxIP138BodyBytes     = 512 * 1024
+)
+
+type cacheEntry struct {
+	info      Info
+	expiresAt time.Time
+}
 
 type Info struct {
 	Provider  string    `json:"provider"`
@@ -44,13 +54,15 @@ type Info struct {
 }
 
 type Service struct {
-	cfg    gcfg.IPLocationConfig
-	client *http.Client
-	store  *database.Store
-	hiofd  *iphiofd.HiofdIpClient
+	cfg       gcfg.IPLocationConfig
+	client    *http.Client
+	transport http.RoundTripper
+	store     *database.Store
+	hiofd     *iphiofd.HiofdIpClient
 
-	mu    sync.Mutex
-	cache map[string]Info
+	mu             sync.RWMutex
+	cache          map[string]cacheEntry
+	reportCooldown map[string]time.Time
 }
 
 func NewService(cfg gcfg.IPLocationConfig, stores ...*database.Store) *Service {
@@ -58,11 +70,21 @@ func NewService(cfg gcfg.IPLocationConfig, stores ...*database.Store) *Service {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
+	var tr http.RoundTripper
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		cloned := dt.Clone()
+		if cloned.MaxIdleConnsPerHost < 8 {
+			cloned.MaxIdleConnsPerHost = 8
+		}
+		tr = cloned
+	}
 	service := &Service{
-		cfg:    cfg,
-		client: &http.Client{Timeout: timeout},
-		hiofd:  iphiofd.NewHiofdIpClient(),
-		cache:  make(map[string]Info),
+		cfg:            cfg,
+		transport:      tr,
+		client:         &http.Client{Timeout: timeout, Transport: tr},
+		hiofd:          iphiofd.NewHiofdIpClient(),
+		cache:          make(map[string]cacheEntry),
+		reportCooldown: make(map[string]time.Time),
 	}
 	if len(stores) > 0 {
 		service.store = stores[0]
@@ -74,6 +96,7 @@ func (s *Service) SetStore(store *database.Store) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.store = store
+	clear(s.cache)
 }
 
 func (s *Service) UpdateConfig(cfg gcfg.IPLocationConfig) {
@@ -84,8 +107,21 @@ func (s *Service) UpdateConfig(cfg gcfg.IPLocationConfig) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	s.client.Timeout = timeout
-	s.cache = make(map[string]Info)
+	s.client = &http.Client{Timeout: timeout, Transport: s.transport}
+	s.cache = make(map[string]cacheEntry)
+	s.reportCooldown = make(map[string]time.Time)
+}
+
+func (s *Service) currentConfig() gcfg.IPLocationConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg
+}
+
+func (s *Service) currentClient() *http.Client {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.client
 }
 
 func (s *Service) Lookup(ctx context.Context, ip string) Info {
@@ -94,18 +130,17 @@ func (s *Service) Lookup(ctx context.Context, ip string) Info {
 		return Info{Provider: "none", IP: ip, Formatted: "未知位置", QueriedAt: time.Now()}
 	}
 
+	if cached, ok := s.cached(ip); ok {
+		return cached
+	}
 	if cached, ok := s.cachedFromDB(ip); ok {
 		return cached
 	}
-	if s.currentStore() == nil {
-		if cached, ok := s.cached(ip); ok {
-			return cached
-		}
-	}
 
+	cfg := s.currentConfig()
 	var info Info
 	var err error
-	if s.cfg.UseGeoCache {
+	if cfg.UseGeoCache {
 		info, err = s.lookupSharedLibrary(ctx, ip)
 		if err == nil && info.Formatted != "" && info.Formatted != "未知位置" {
 			_ = s.saveCache(info, true)
@@ -117,7 +152,7 @@ func (s *Service) Lookup(ctx context.Context, ip string) Info {
 			info = Info{Provider: "none", IP: ip, Formatted: "解析失败", QueriedAt: time.Now()}
 		} else {
 			_ = s.saveCache(info, false)
-			go s.reportSharedLibrary(context.Background(), info)
+			s.maybeReportSharedLibrary(info)
 		}
 		return info
 	}
@@ -127,7 +162,7 @@ func (s *Service) Lookup(ctx context.Context, ip string) Info {
 		info = Info{Provider: "none", IP: ip, Formatted: "解析失败", QueriedAt: time.Now()}
 	} else {
 		_ = s.saveCache(info, false)
-		go s.reportSharedLibrary(context.Background(), info)
+		s.maybeReportSharedLibrary(info)
 	}
 	return info
 }
@@ -137,7 +172,8 @@ func (s *Service) cachedFromDB(ip string) (Info, bool) {
 	if store == nil {
 		return Info{}, false
 	}
-	cache, err := store.GetValidIPLocationCache(ip, time.Now())
+	now := time.Now()
+	cache, err := store.GetValidIPLocationCache(ip, now)
 	if err != nil {
 		if err != gorm.ErrRecordNotFound {
 			// Best-effort cache lookup: failures should not block online lookup.
@@ -145,35 +181,106 @@ func (s *Service) cachedFromDB(ip string) (Info, bool) {
 		return Info{}, false
 	}
 	info := infoFromCache(cache)
-	s.setCache(ip, info)
+	s.setCacheWithExpiry(ip, info, cache.ExpiresAt)
 	if cache.UploadedAt == nil {
-		go s.reportSharedLibrary(context.Background(), info)
+		s.maybeReportSharedLibrary(info)
 	}
 	return info, true
 }
 
-func (s *Service) cached(ip string) (Info, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	info, ok := s.cache[ip]
-	if !ok {
-		return Info{}, false
-	}
-	ttl := time.Duration(s.cfg.CacheTTLSeconds) * time.Second
+func (s *Service) memoryCacheTTL(cfg gcfg.IPLocationConfig) time.Duration {
+	ttl := time.Duration(cfg.CacheTTLSeconds) * time.Second
 	if ttl <= 0 {
 		ttl = time.Hour
 	}
-	if time.Since(info.QueriedAt) > ttl {
-		delete(s.cache, ip)
+	return ttl
+}
+
+func (s *Service) cached(ip string) (Info, bool) {
+	now := time.Now()
+	s.mu.RLock()
+	entry, ok := s.cache[ip]
+	s.mu.RUnlock()
+	if !ok {
 		return Info{}, false
 	}
-	return info, true
+	if !entry.expiresAt.IsZero() && now.After(entry.expiresAt) {
+		s.mu.Lock()
+		if cur, exists := s.cache[ip]; exists && !cur.expiresAt.IsZero() && now.After(cur.expiresAt) {
+			delete(s.cache, ip)
+		}
+		s.mu.Unlock()
+		return Info{}, false
+	}
+	return entry.info, true
 }
 
 func (s *Service) setCache(ip string, info Info) {
+	s.setCacheWithExpiry(ip, info, time.Time{})
+}
+
+func (s *Service) setCacheWithExpiry(ip string, info Info, dbExpiresAt time.Time) {
+	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.cache[ip] = info
+	expiresAt := now.Add(s.memoryCacheTTL(s.cfg))
+	if !dbExpiresAt.IsZero() && dbExpiresAt.Before(expiresAt) {
+		expiresAt = dbExpiresAt
+	}
+	if len(s.cache) >= maxMemoryCacheEntries {
+		if _, exists := s.cache[ip]; !exists {
+			for k, v := range s.cache {
+				if !v.expiresAt.IsZero() && now.After(v.expiresAt) {
+					delete(s.cache, k)
+				}
+			}
+			if len(s.cache) >= maxMemoryCacheEntries {
+				evictTarget := maxMemoryCacheEntries / 10
+				evicted := 0
+				for k := range s.cache {
+					delete(s.cache, k)
+					evicted++
+					if evicted >= evictTarget {
+						break
+					}
+				}
+			}
+		}
+	}
+	s.cache[ip] = cacheEntry{info: info, expiresAt: expiresAt}
+}
+
+func (s *Service) maybeReportSharedLibrary(info Info) {
+	if info.IP == "" || info.Provider == "none" {
+		return
+	}
+	baseURL, _ := sharedLibraryConfig(s.currentConfig())
+	if baseURL == "" {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	if s.reportCooldown == nil {
+		s.reportCooldown = make(map[string]time.Time)
+	}
+	if last, ok := s.reportCooldown[info.IP]; ok && now.Sub(last) < reportRetryCooldown {
+		s.mu.Unlock()
+		return
+	}
+	if len(s.reportCooldown) >= maxMemoryCacheEntries {
+		for k, ts := range s.reportCooldown {
+			if now.Sub(ts) >= reportRetryCooldown {
+				delete(s.reportCooldown, k)
+			}
+		}
+		if len(s.reportCooldown) >= maxMemoryCacheEntries {
+			clear(s.reportCooldown)
+		}
+	}
+	s.reportCooldown[info.IP] = now
+	s.mu.Unlock()
+
+	go s.reportSharedLibrary(context.Background(), info)
 }
 
 func (s *Service) saveCache(info Info, uploaded bool) error {
@@ -238,7 +345,7 @@ func (s *Service) lookupIP138(ctx context.Context, ip string) (Info, error) {
 			req.Header.Add(k, v)
 		}
 	}
-	resp, err := s.client.Do(req)
+	resp, err := s.currentClient().Do(req)
 	if err != nil {
 		return Info{}, fmt.Errorf("请求 IP138 失败: %w", err)
 	}
@@ -246,11 +353,7 @@ func (s *Service) lookupIP138(ctx context.Context, ip string) (Info, error) {
 	if resp.StatusCode != http.StatusOK {
 		return Info{}, fmt.Errorf("IP138 HTTP %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return Info{}, err
-	}
-	doc, err := html.Parse(strings.NewReader(string(body)))
+	doc, err := html.Parse(io.LimitReader(resp.Body, maxIP138BodyBytes))
 	if err != nil {
 		return Info{}, err
 	}
@@ -268,7 +371,7 @@ func (s *Service) lookupIP138(ctx context.Context, ip string) (Info, error) {
 }
 
 func (s *Service) lookupSharedLibrary(ctx context.Context, ip string) (Info, error) {
-	baseURL, apiKey := sharedLibraryConfig(s.cfg)
+	baseURL, apiKey := sharedLibraryConfig(s.currentConfig())
 	if baseURL == "" {
 		return Info{}, fmt.Errorf("自建库地址未配置")
 	}
@@ -279,7 +382,7 @@ func (s *Service) lookupSharedLibrary(ctx context.Context, ip string) (Info, err
 	if apiKey != "" {
 		req.Header.Set("X-API-Key", apiKey)
 	}
-	resp, err := s.client.Do(req)
+	resp, err := s.currentClient().Do(req)
 	if err != nil {
 		return Info{}, err
 	}
@@ -321,7 +424,7 @@ func (s *Service) lookupHiofd(ctx context.Context, ip string) (Info, error) {
 	if err := ctx.Err(); err != nil {
 		return Info{}, err
 	}
-	timeout := s.cfg.TimeoutSeconds
+	timeout := s.currentConfig().TimeoutSeconds
 	if timeout <= 0 {
 		timeout = 10
 	}
@@ -351,7 +454,7 @@ func (s *Service) lookupHiofd(ctx context.Context, ip string) (Info, error) {
 }
 
 func (s *Service) reportSharedLibrary(ctx context.Context, info Info) {
-	baseURL, apiKey := sharedLibraryConfig(s.cfg)
+	baseURL, apiKey := sharedLibraryConfig(s.currentConfig())
 	if baseURL == "" || info.IP == "" || info.Provider == "none" {
 		return
 	}
@@ -375,7 +478,7 @@ func (s *Service) reportSharedLibrary(ctx context.Context, info Info) {
 	if apiKey != "" {
 		req.Header.Set("X-API-Key", apiKey)
 	}
-	resp, err := s.client.Do(req)
+	resp, err := s.currentClient().Do(req)
 	if err != nil {
 		return
 	}
@@ -389,8 +492,8 @@ func (s *Service) reportSharedLibrary(ctx context.Context, info Info) {
 }
 
 func (s *Service) currentStore() *database.Store {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.store
 }
 

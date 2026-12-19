@@ -1600,10 +1600,10 @@ func (c *Config) applyDefaults() {
 }
 
 func Load(path string) (*Config, error) {
-	return load(path)
+	return loadCached(path)
 }
 
-func load(path string) (*Config, error) {
+func loadUncached(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("读取配置文件失败: %w\n  请确保 config.yaml 存在于 %s", err, path)
@@ -1624,7 +1624,7 @@ func Save(path string, cfg *Config) error {
 
 func Update(path string, update func(*Config) error) error {
 	return withConfigLock(path, func() error {
-		cfg, err := load(path)
+		cfg, err := loadUncached(path)
 		if err != nil {
 			return err
 		}
@@ -1678,5 +1678,6 @@ func save(path string, cfg *Config) error {
 	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("替换配置文件失败: %w", err)
 	}
+	InvalidateCache(path)
 	return nil
 }

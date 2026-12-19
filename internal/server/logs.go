@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"fmt"
 	"net/http"
 	"sort"
@@ -139,6 +140,11 @@ func (p logListParams) listQuery() *gorm.DB {
 }
 
 func (p logListParams) countByLevel() (map[string]int64, error) {
+	counts, _, err := p.countByLevelWithRaw()
+	return counts, err
+}
+
+func (p logListParams) countByLevelWithRaw() (map[string]int64, map[string]int64, error) {
 	// 统计当前分类 + 搜索条件下各级别的真实分布，忽略 level 筛选本身。
 	noLevel := p
 	noLevel.level = ""
@@ -153,7 +159,7 @@ func (p logListParams) countByLevel() (map[string]int64, error) {
 		Select("level, count(*) as count").
 		Group("level").
 		Find(&rows).Error; err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	counts := map[string]int64{
@@ -162,14 +168,31 @@ func (p logListParams) countByLevel() (map[string]int64, error) {
 		"warn":    0,
 		"error":   0,
 	}
+	rawCounts := make(map[string]int64, len(rows))
 	for _, r := range rows {
+		rawCounts[r.Level] += r.Count
 		lvl := strings.ToLower(strings.TrimSpace(r.Level))
 		if lvl == "warning" {
 			lvl = "warn"
 		}
 		counts[lvl] += r.Count
 	}
-	return counts, nil
+	return counts, rawCounts, nil
+}
+
+func totalFromRawLevelCounts(rawCounts map[string]int64, levelFilter string) int64 {
+	levels := logLevelsForFilter(levelFilter)
+	var total int64
+	if len(levels) == 0 {
+		for _, count := range rawCounts {
+			total += count
+		}
+		return total
+	}
+	for _, level := range levels {
+		total += rawCounts[level]
+	}
+	return total
 }
 
 type apiLogEntry struct {
@@ -212,13 +235,25 @@ func getLogs(c *gin.Context) {
 	var total int64
 	var levelCounts map[string]int64
 	if includeTotal {
-		// 总数与列表复用同一份过滤条件（含搜索时间窗口）。
-		if err := params.filterQuery().Count(&total).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
-		if counts, err := params.countByLevel(); err == nil {
+		if params.afterID == 0 {
+			// 非增量查询时，单次 GROUP BY level 同时产出 level_counts 与过滤后的精确 total，
+			// 避免对同一分类+搜索窗口执行两次全量聚合扫描。
+			counts, rawCounts, err := params.countByLevelWithRaw()
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
 			levelCounts = counts
+			total = totalFromRawLevelCounts(rawCounts, params.level)
+		} else {
+			// 增量拉取（after_id > 0）下 total 仅计增量窗口，level_counts 统计全量窗口，分开查询。
+			if err := params.filterQuery().Count(&total).Error; err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
+			if counts, err := params.countByLevel(); err == nil {
+				levelCounts = counts
+			}
 		}
 	}
 
@@ -339,18 +374,20 @@ func exportLogs(c *gin.Context) {
 		return
 	}
 
-	var b strings.Builder
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="hexgate-logs-%s.log"`, stamp))
+	c.Header("Content-Type", "text/plain; charset=utf-8")
+	c.Status(http.StatusOK)
+	bw := bufio.NewWriterSize(c.Writer, 32*1024)
 	for i, e := range entries {
 		if i > 0 {
-			b.WriteString("\n\n")
+			_, _ = bw.WriteString("\n\n")
 		}
-		b.WriteString(hexlog.FormatNarrativeEntry(e.CreatedAt, e.Level, e.Category, e.Message, e.Metadata))
+		_, _ = bw.WriteString(hexlog.FormatNarrativeEntry(e.CreatedAt, e.Level, e.Category, e.Message, e.Metadata))
 	}
 	if len(entries) > 0 {
-		b.WriteByte('\n')
+		_ = bw.WriteByte('\n')
 	}
-	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="hexgate-logs-%s.log"`, stamp))
-	c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(b.String()))
+	_ = bw.Flush()
 }
 
 // logPageAnchor 是一页首行的定位锚点（与排序键 (created_at, id) 对应）。
@@ -498,6 +535,7 @@ func getLogCategories(c *gin.Context) {
 
 func clearLogs(c *gin.Context) {
 	store.DB.Exec("DELETE FROM system_logs")
+	invalidateEmbyHeatmapCache()
 	hexlog.New("info", "system", "system.logs_cleared").
 		Narrative("已清空系统历史日志，记录从此刻重新开始").
 		Group("操作", hexlog.F("来源", "管理面板")).

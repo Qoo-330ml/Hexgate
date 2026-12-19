@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -259,67 +260,153 @@ func getEmbyMonitorStatus(c *gin.Context) {
 	})
 }
 
-func getEmbyPlaybackHeatmap(c *gin.Context) {
-	weeks := 12
-	now := time.Now()
+const embyHeatmapCacheTTL = 60 * time.Second
+
+type embyHeatmapPoint struct {
+	Date  string `json:"date"`
+	Hour  int    `json:"hour"`
+	Count int    `json:"count"`
+}
+
+type embyHeatmapWeek struct {
+	StartDate string `json:"start_date"`
+	EndDate   string `json:"end_date"`
+}
+
+type embyHeatmapPayload struct {
+	Points   []embyHeatmapPoint `json:"points"`
+	Weeks    []embyHeatmapWeek  `json:"weeks"`
+	Total    int                `json:"total"`
+	MaxCount int                `json:"max_count"`
+}
+
+type embyHeatmapCacheEntry struct {
+	db        *gorm.DB
+	startUnix int64
+	expiresAt time.Time
+	payload   []byte
+}
+
+var (
+	embyHeatmapCacheMu sync.RWMutex
+	embyHeatmapCache   embyHeatmapCacheEntry
+)
+
+func invalidateEmbyHeatmapCache() {
+	embyHeatmapCacheMu.Lock()
+	embyHeatmapCache = embyHeatmapCacheEntry{}
+	embyHeatmapCacheMu.Unlock()
+}
+
+func computeEmbyPlaybackHeatmapJSON(db *gorm.DB, now time.Time) ([]byte, error) {
+	const (
+		weeks     = 12
+		totalDays = weeks * 7
+	)
 	currentWeekStart := now.AddDate(0, 0, -int(now.Weekday()+6)%7)
 	currentWeekStart = time.Date(currentWeekStart.Year(), currentWeekStart.Month(), currentWeekStart.Day(), 0, 0, 0, 0, currentWeekStart.Location())
 	start := currentWeekStart.AddDate(0, 0, -(weeks-1)*7)
 	end := currentWeekStart.AddDate(0, 0, 7)
 
-	var logs []database.SystemLog
-	if err := store.DB.
+	type heatmapLogRow struct {
+		CreatedAt time.Time
+	}
+	var logs []heatmapLogRow
+	if err := db.Model(&database.SystemLog{}).
 		Select("created_at").
 		Where("category = ?", "playback").
 		Where("message LIKE ?", "播放 (开始)%").
 		Where("created_at >= ?", start).
 		Where("created_at < ?", end).
-		Order("created_at ASC").
 		Find(&logs).Error; err != nil {
+		return nil, err
+	}
+
+	var buckets [totalDays * 24]int
+	startUTC := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, time.UTC)
+	total := 0
+	maxCount := 0
+	for _, entry := range logs {
+		total++
+		t := entry.CreatedAt
+		dayUTC := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+		dayIdx := int(dayUTC.Sub(startUTC) / (24 * time.Hour))
+		if dayIdx < 0 || dayIdx >= totalDays {
+			continue
+		}
+		idx := dayIdx*24 + t.Hour()
+		buckets[idx]++
+		if buckets[idx] > maxCount {
+			maxCount = buckets[idx]
+		}
+	}
+
+	items := make([]embyHeatmapPoint, totalDays*24)
+	dayLabels := make([]string, totalDays)
+	pos := 0
+	for day := 0; day < totalDays; day++ {
+		dateStr := start.AddDate(0, 0, day).Format("2006-01-02")
+		dayLabels[day] = dateStr
+		base := day * 24
+		for hour := 0; hour < 24; hour++ {
+			items[pos] = embyHeatmapPoint{
+				Date:  dateStr,
+				Hour:  hour,
+				Count: buckets[base+hour],
+			}
+			pos++
+		}
+	}
+
+	weekItems := make([]embyHeatmapWeek, weeks)
+	for week := 0; week < weeks; week++ {
+		weekItems[week] = embyHeatmapWeek{
+			StartDate: dayLabels[week*7],
+			EndDate:   dayLabels[week*7+6],
+		}
+	}
+
+	return json.Marshal(embyHeatmapPayload{
+		Points:   items,
+		Weeks:    weekItems,
+		Total:    total,
+		MaxCount: maxCount,
+	})
+}
+
+func getEmbyPlaybackHeatmap(c *gin.Context) {
+	now := time.Now()
+	currentWeekStart := now.AddDate(0, 0, -int(now.Weekday()+6)%7)
+	currentWeekStart = time.Date(currentWeekStart.Year(), currentWeekStart.Month(), currentWeekStart.Day(), 0, 0, 0, 0, currentWeekStart.Location())
+	startUnix := currentWeekStart.AddDate(0, 0, -(12-1)*7).Unix()
+	refresh := c.Query("refresh") == "1" || strings.EqualFold(c.Query("refresh"), "true")
+
+	if !refresh {
+		embyHeatmapCacheMu.RLock()
+		cached := embyHeatmapCache
+		embyHeatmapCacheMu.RUnlock()
+		if cached.db == store.DB && cached.startUnix == startUnix && now.Before(cached.expiresAt) && len(cached.payload) > 0 {
+			c.Data(http.StatusOK, "application/json; charset=utf-8", cached.payload)
+			return
+		}
+	}
+
+	payload, err := computeEmbyPlaybackHeatmapJSON(store.DB, now)
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	counts := make(map[string]int, weeks*7*24)
-	total := 0
-	maxCount := 0
-	for _, log := range logs {
-		key := log.CreatedAt.Format("2006-01-02-15")
-		counts[key]++
-		total++
-		if counts[key] > maxCount {
-			maxCount = counts[key]
-		}
+	embyHeatmapCacheMu.Lock()
+	embyHeatmapCache = embyHeatmapCacheEntry{
+		db:        store.DB,
+		startUnix: startUnix,
+		expiresAt: now.Add(embyHeatmapCacheTTL),
+		payload:   payload,
 	}
+	embyHeatmapCacheMu.Unlock()
 
-	items := make([]gin.H, 0, weeks*7*24)
-	for day := 0; day < weeks*7; day++ {
-		date := start.AddDate(0, 0, day)
-		for hour := 0; hour < 24; hour++ {
-			key := date.Add(time.Duration(hour) * time.Hour).Format("2006-01-02-15")
-			items = append(items, gin.H{
-				"date":  date.Format("2006-01-02"),
-				"hour":  hour,
-				"count": counts[key],
-			})
-		}
-	}
-
-	weekItems := make([]gin.H, 0, weeks)
-	for week := 0; week < weeks; week++ {
-		weekStart := start.AddDate(0, 0, week*7)
-		weekItems = append(weekItems, gin.H{
-			"start_date": weekStart.Format("2006-01-02"),
-			"end_date":   weekStart.AddDate(0, 0, 6).Format("2006-01-02"),
-		})
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"points":    items,
-		"weeks":     weekItems,
-		"total":     total,
-		"max_count": maxCount,
-	})
+	c.Data(http.StatusOK, "application/json; charset=utf-8", payload)
 }
 
 func listEmbyRiskEvents(c *gin.Context) {

@@ -24,6 +24,13 @@ type ResolveOptions struct {
 	Fallback115Name string
 }
 
+// ResolvedIdentity identifies a configured cloud storage driver purely from config without RPC or network checks.
+type ResolvedIdentity struct {
+	Name        string
+	StorageType string
+	CacheKey    string
+}
+
 // ResolvedDriver is the single canonical result of resolving a configured cloud storage driver.
 type ResolvedDriver struct {
 	Driver      *DualDriver
@@ -32,74 +39,19 @@ type ResolvedDriver struct {
 	CacheKey    string
 }
 
-// ResolveConfiguredDriver resolves a storage driver from unified Plugins.Instances (non-115) or 115 MainCookies.
-// Supported requestedName formats:
-//   - "storage:<id|name>" or "plugin:<id|name>": strictly resolves a non-115 storage plugin instance.
-//   - "cookie:<index|name>": strictly resolves a 115 Cookie account.
-//   - "<id|name>": checks non-115 storage plugin instance first, then 115 Cookie account.
-//   - "": when AllowDefault is true, picks an active 115 Cookie account or else the first enabled storage plugin.
-func ResolveConfiguredDriver(cfg *gcfg.Config, requestedName string, opts ResolveOptions) (*ResolvedDriver, error) {
+type resolvedSelection struct {
+	isPlugin bool
+	inst     gcfg.PluginInstance
+	cName    string
+	cVal     string
+	cIndex   int
+}
+
+func selectConfiguredDriver(cfg *gcfg.Config, requestedName string, opts ResolveOptions) (resolvedSelection, error) {
 	if cfg == nil {
-		return nil, fmt.Errorf("配置不能为空")
+		return resolvedSelection{}, fmt.Errorf("配置不能为空")
 	}
 	raw := strings.TrimSpace(requestedName)
-
-	buildPlugin := func(inst gcfg.PluginInstance) (*ResolvedDriver, error) {
-		dd, err := NewPluginInstanceDualDriver(inst)
-		if err != nil {
-			return nil, fmt.Errorf("初始化存储驱动失败 [%s]: %w", inst.Name, err)
-		}
-		if !opts.SkipPluginLoginCheck && !opts.SkipLoginCheck {
-			if err := dd.LoginCheck(); err != nil {
-				return nil, fmt.Errorf("网盘连接检查失败 [%s]: %w", inst.Name, err)
-			}
-		}
-		displayName := strings.TrimSpace(inst.Name)
-		if displayName == "" {
-			displayName = strings.TrimSpace(inst.ID)
-		}
-		return &ResolvedDriver{
-			Driver:      dd,
-			Name:        displayName,
-			StorageType: gcfg.NormalizePluginStorageType(inst.Type),
-			CacheKey:    "storage:" + displayName,
-		}, nil
-	}
-
-	buildCookie := func(rawName, rawCookie string, index int) (*ResolvedDriver, error) {
-		if strings.TrimSpace(rawCookie) == "" {
-			return nil, fmt.Errorf("没有可用的 115 Cookie 账号")
-		}
-		name := strings.TrimSpace(rawName)
-		if name == "" {
-			if opts.Fallback115Name != "" {
-				name = opts.Fallback115Name
-			} else if index >= 0 {
-				name = fmt.Sprintf("主账号 #%d", index+1)
-			} else {
-				name = "115"
-			}
-		}
-		dd, err := NewCookie115DualDriver(name, rawCookie, cfg.Cookies.QPS, "")
-		if err != nil {
-			return nil, err
-		}
-		if !opts.SkipLoginCheck {
-			if err := dd.LoginCheck(); err != nil {
-				return nil, fmt.Errorf("115 Cookie 登录失败 [%s]: %w", name, err)
-			}
-		}
-		cacheKey := fmt.Sprintf("cookie:%d", index)
-		if index < 0 {
-			cacheKey = "cookie:" + name
-		}
-		return &ResolvedDriver{
-			Driver:      dd,
-			Name:        name,
-			StorageType: string(vfs.Kind115),
-			CacheKey:    cacheKey,
-		}, nil
-	}
 
 	findCookieByIndexOrName := func(key string) (string, string, int, bool) {
 		k := strings.TrimSpace(key)
@@ -168,40 +120,134 @@ func ResolveConfiguredDriver(cfg *gcfg.Config, requestedName string, opts Resolv
 	if strings.HasPrefix(raw, "storage:") || strings.HasPrefix(raw, "plugin:") {
 		key := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(raw, "storage:"), "plugin:"))
 		if inst := cfg.FindPluginInstance(key); inst != nil && gcfg.NormalizePluginStorageType(inst.Type) != string(vfs.Kind115) {
-			return buildPlugin(*inst)
+			return resolvedSelection{isPlugin: true, inst: *inst}, nil
 		}
-		return nil, fmt.Errorf("指定的网盘存储不可用: %s", key)
+		return resolvedSelection{}, fmt.Errorf("指定的网盘存储不可用: %s", key)
 	}
 
 	// 2. Explicit cookie prefix
 	if strings.HasPrefix(raw, "cookie:") {
 		key := strings.TrimSpace(strings.TrimPrefix(raw, "cookie:"))
 		if cName, cVal, idx, ok := findCookieByIndexOrName(key); ok {
-			return buildCookie(cName, cVal, idx)
+			return resolvedSelection{cName: cName, cVal: cVal, cIndex: idx}, nil
 		}
-		return nil, fmt.Errorf("没有可用的 115 Cookie 账号: %s", raw)
+		return resolvedSelection{}, fmt.Errorf("没有可用的 115 Cookie 账号: %s", raw)
 	}
 
 	// 3. Explicit unprefixed name/ID
 	if raw != "" {
 		if inst := cfg.FindPluginInstance(raw); inst != nil && gcfg.NormalizePluginStorageType(inst.Type) != string(vfs.Kind115) {
-			return buildPlugin(*inst)
+			return resolvedSelection{isPlugin: true, inst: *inst}, nil
 		}
 		if cName, cVal, idx, ok := findCookieRef(raw); ok {
-			return buildCookie(cName, cVal, idx)
+			return resolvedSelection{cName: cName, cVal: cVal, cIndex: idx}, nil
 		}
-		return nil, fmt.Errorf("指定的网盘存储不可用: %s", raw)
+		return resolvedSelection{}, fmt.Errorf("指定的网盘存储不可用: %s", raw)
 	}
 
 	// 4. Empty name: only resolve default when explicitly allowed
 	if !opts.AllowDefault {
-		return nil, fmt.Errorf("未指定网盘存储驱动")
+		return resolvedSelection{}, fmt.Errorf("未指定网盘存储驱动")
 	}
 	if cName, cVal, idx, ok := findCookieRef(""); ok {
-		return buildCookie(cName, cVal, idx)
+		return resolvedSelection{cName: cName, cVal: cVal, cIndex: idx}, nil
 	}
 	if inst := cfg.FirstActiveStoragePlugin(); inst != nil {
-		return buildPlugin(*inst)
+		return resolvedSelection{isPlugin: true, inst: *inst}, nil
 	}
-	return nil, fmt.Errorf("没有可用的 115 Cookie 账号或 WebDAV/OpenList 网盘存储")
+	return resolvedSelection{}, fmt.Errorf("没有可用的 115 Cookie 账号或 WebDAV/OpenList 网盘存储")
+}
+
+func identityFromSelection(sel resolvedSelection, opts ResolveOptions) (*ResolvedIdentity, error) {
+	if sel.isPlugin {
+		displayName := strings.TrimSpace(sel.inst.Name)
+		if displayName == "" {
+			displayName = strings.TrimSpace(sel.inst.ID)
+		}
+		return &ResolvedIdentity{
+			Name:        displayName,
+			StorageType: gcfg.NormalizePluginStorageType(sel.inst.Type),
+			CacheKey:    "storage:" + displayName,
+		}, nil
+	}
+	if strings.TrimSpace(sel.cVal) == "" {
+		return nil, fmt.Errorf("没有可用的 115 Cookie 账号")
+	}
+	name := strings.TrimSpace(sel.cName)
+	if name == "" {
+		if opts.Fallback115Name != "" {
+			name = opts.Fallback115Name
+		} else if sel.cIndex >= 0 {
+			name = fmt.Sprintf("主账号 #%d", sel.cIndex+1)
+		} else {
+			name = "115"
+		}
+	}
+	cacheKey := fmt.Sprintf("cookie:%d", sel.cIndex)
+	if sel.cIndex < 0 {
+		cacheKey = "cookie:" + name
+	}
+	return &ResolvedIdentity{
+		Name:        name,
+		StorageType: string(vfs.Kind115),
+		CacheKey:    cacheKey,
+	}, nil
+}
+
+// ResolveConfiguredIdentity resolves storage name, type, and cache key purely from config (0 RPCs, 0 network calls).
+func ResolveConfiguredIdentity(cfg *gcfg.Config, requestedName string, opts ResolveOptions) (*ResolvedIdentity, error) {
+	sel, err := selectConfiguredDriver(cfg, requestedName, opts)
+	if err != nil {
+		return nil, err
+	}
+	return identityFromSelection(sel, opts)
+}
+
+// ResolveConfiguredDriver resolves a storage driver from unified Plugins.Instances (non-115) or 115 MainCookies.
+// Supported requestedName formats:
+//   - "storage:<id|name>" or "plugin:<id|name>": strictly resolves a non-115 storage plugin instance.
+//   - "cookie:<index|name>": strictly resolves a 115 Cookie account.
+//   - "<id|name>": checks non-115 storage plugin instance first, then 115 Cookie account.
+//   - "": when AllowDefault is true, picks an active 115 Cookie account or else the first enabled storage plugin.
+func ResolveConfiguredDriver(cfg *gcfg.Config, requestedName string, opts ResolveOptions) (*ResolvedDriver, error) {
+	sel, err := selectConfiguredDriver(cfg, requestedName, opts)
+	if err != nil {
+		return nil, err
+	}
+	ident, err := identityFromSelection(sel, opts)
+	if err != nil {
+		return nil, err
+	}
+	if sel.isPlugin {
+		dd, err := NewPluginInstanceDualDriver(sel.inst)
+		if err != nil {
+			return nil, fmt.Errorf("初始化存储驱动失败 [%s]: %w", sel.inst.Name, err)
+		}
+		if !opts.SkipPluginLoginCheck && !opts.SkipLoginCheck {
+			if err := dd.LoginCheck(); err != nil {
+				return nil, fmt.Errorf("网盘连接检查失败 [%s]: %w", sel.inst.Name, err)
+			}
+		}
+		return &ResolvedDriver{
+			Driver:      dd,
+			Name:        ident.Name,
+			StorageType: ident.StorageType,
+			CacheKey:    ident.CacheKey,
+		}, nil
+	}
+	dd, err := NewCookie115DualDriver(ident.Name, sel.cVal, cfg.Cookies.QPS, "")
+	if err != nil {
+		return nil, err
+	}
+	if !opts.SkipLoginCheck {
+		if err := dd.LoginCheck(); err != nil {
+			return nil, fmt.Errorf("115 Cookie 登录失败 [%s]: %w", ident.Name, err)
+		}
+	}
+	return &ResolvedDriver{
+		Driver:      dd,
+		Name:        ident.Name,
+		StorageType: ident.StorageType,
+		CacheKey:    ident.CacheKey,
+	}, nil
 }

@@ -1443,6 +1443,9 @@ func (c *Client) StopSession(ctx context.Context, sessionID string) (StopSession
 
 	result := StopSessionResult{}
 	for _, endpoint := range endpoints {
+		if ctx.Err() != nil {
+			return result, ctx.Err()
+		}
 		attempt := StopSessionAttempt{Method: strings.TrimPrefix(endpoint.path, "/")}
 		if err := c.post(ctx, endpoint.path, endpoint.payload); err != nil {
 			attempt.Error = err.Error()
@@ -1452,7 +1455,9 @@ func (c *Client) StopSession(ctx context.Context, sessionID string) (StopSession
 		attempt.OK = true
 		result.Attempts = append(result.Attempts, attempt)
 		result.OK = true
-		time.Sleep(1200 * time.Millisecond)
+		if err := sleepWithContext(ctx, 1200*time.Millisecond); err != nil {
+			return result, err
+		}
 		active, verifyErr := c.sessionActive(ctx, sessionID)
 		if verifyErr != nil {
 			result.Verified = false
@@ -1463,7 +1468,9 @@ func (c *Client) StopSession(ctx context.Context, sessionID string) (StopSession
 			result.SessionStopped = true
 			return result, nil
 		}
-		time.Sleep(300 * time.Millisecond)
+		if err := sleepWithContext(ctx, 300*time.Millisecond); err != nil {
+			return result, err
+		}
 	}
 
 	active, verifyErr := c.sessionActive(ctx, sessionID)
@@ -1488,6 +1495,20 @@ func (c *Client) sessionActive(ctx context.Context, sessionID string) (bool, err
 		}
 	}
 	return false, nil
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (c *Client) SetUserDisabled(ctx context.Context, userID string, disabled bool) error {
