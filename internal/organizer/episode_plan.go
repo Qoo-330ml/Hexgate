@@ -90,8 +90,8 @@ func BuildDownloadEpisodePlan(input EpisodePlanBuildInput) (*EpisodePlanBuildRes
 
 	sourceSeasons := make(map[int]struct{})
 	canonicalSeasons := make(map[int]struct{})
-	type coordKey struct{ s, e int }
-	canonicalDupes := make(map[coordKey][]int) // canonical coord -> item indices
+	type coordKey struct{ s, e, part int }
+	canonicalDupes := make(map[coordKey][]int) // canonical coord (+ part) -> item indices
 
 	// Sort seasons ascending if SeasonEpisodes provided, for absolute-episode mapping.
 	orderedSeasons := make([]int, 0, len(input.SeasonEpisodes))
@@ -143,15 +143,17 @@ func BuildDownloadEpisodePlan(input EpisodePlanBuildInput) (*EpisodePlanBuildRes
 		}
 
 		// TV coordinate derivation
-		// Check parent directory for season hint when filename lacks explicit season marker.
+		// Check parent directory for season hint when filename lacks explicit season marker,
+		// and recognize bare numeric episode filenames (e.g. "Season 1/01.mp4").
+		parsed = ApplyTVPathContext(parsed, cleanPath)
 		dirSeason := parseSeasonFromPathDirs(cleanPath)
 		srcSeason := parsed.Season
-		if srcSeason == 0 {
+		if !parsed.SeasonExplicit {
 			if dirSeason > 0 {
 				srcSeason = dirSeason
 			} else if input.SeasonHint > 0 {
 				srcSeason = input.SeasonHint
-			} else if parsed.Episode > 0 {
+			} else if srcSeason == 0 && parsed.Episode > 0 {
 				srcSeason = 1
 			}
 		}
@@ -176,14 +178,59 @@ func BuildDownloadEpisodePlan(input EpisodePlanBuildInput) (*EpisodePlanBuildRes
 		item.SourceSeason = srcSeason
 		item.SourceEpisode = srcEpisode
 
-		if ShouldSkipEpisode(parsed) || srcEpisode <= 0 {
+		if isHardSampleOrTrailer(baseName) {
 			item.Selected = false
 			item.OrganizeStatus = database.EpisodePlanStatusSkipped
-			if ShouldSkipEpisode(parsed) {
-				item.Note = "非正片附加内容（花絮/SP/PV），默认跳过"
-			} else {
-				item.Note = "未解析出集数，请手动确认"
+			item.Note = "样片/预告，默认跳过"
+			res.Items = append(res.Items, item)
+			continue
+		}
+
+		// 方案 B：综艺/剧集衍生变体（加更/纯享/Plus/VIP/花絮/Extra 等）默认选中并标注归入 extras 目录，不参与正片集数去重
+		if ShouldArchiveToExtras(parsed, baseName) {
+			label := strings.TrimSpace(parsed.VariantLabel)
+			if label == "" {
+				label = "衍生内容"
 			}
+			item.CanonicalSeason = srcSeason
+			item.CanonicalEpisode = srcEpisode
+			item.LibrarySeason = srcSeason
+			item.LibraryEpisode = srcEpisode
+			item.Selected = true
+			item.OrganizeStatus = database.EpisodePlanStatusPlanned
+			item.Note = fmt.Sprintf("衍生内容（%s），将归入 extras 目录", label)
+			res.Items = append(res.Items, item)
+			continue
+		}
+
+		if ShouldSkipEpisode(parsed) {
+			item.Selected = false
+			item.OrganizeStatus = database.EpisodePlanStatusSkipped
+			item.Note = "非正片附加内容（花絮/SP/PV），默认跳过"
+			res.Items = append(res.Items, item)
+			continue
+		}
+
+		// 先导片（E00）或纯日期期号综艺允许保留规划，入库阶段由 TMDB 季画像精准对齐
+		if srcEpisode <= 0 {
+			if parsed.ContentKind == ContentKindPilot || parsed.AirDate != "" {
+				item.CanonicalSeason = srcSeason
+				item.CanonicalEpisode = 0
+				item.LibrarySeason = srcSeason
+				item.LibraryEpisode = 0
+				item.Selected = true
+				item.OrganizeStatus = database.EpisodePlanStatusPlanned
+				if parsed.AirDate != "" {
+					item.Note = fmt.Sprintf("日期期号（%s），入库时按 TMDB 播出日对齐", parsed.AirDate)
+				} else {
+					item.Note = "先导片（E00），入库时按 TMDB 对齐"
+				}
+				res.Items = append(res.Items, item)
+				continue
+			}
+			item.Selected = false
+			item.OrganizeStatus = database.EpisodePlanStatusSkipped
+			item.Note = "未解析出集数，请手动确认"
 			res.Items = append(res.Items, item)
 			continue
 		}
@@ -191,12 +238,18 @@ func BuildDownloadEpisodePlan(input EpisodePlanBuildInput) (*EpisodePlanBuildRes
 		// Canonical coordinate: map absolute episode numbers across TMDB seasons when applicable.
 		canSeason, canEpisode := mapCanonicalCoordinate(srcSeason, srcEpisode, parsed.SeasonExplicit || dirSeason > 0, orderedSeasons, input.SeasonEpisodes)
 
-		// Detect Part/Cour split marker in path (e.g., "Part 2", "Cour 2").
-		partMatch := splitPartCourRe.FindStringSubmatch(cleanPath)
-		if len(partMatch) > 0 {
-			addReason("检测到拆季/Part 标记，请核对入库季集偏移")
-			item.SplitPackageDetected = true
-			item.SplitPackageReason = "检测到拆季/Part 标记"
+		// Detect Part/Cour split marker in directory path (or filename when not a single-episode part).
+		partTarget := cleanPath
+		if parsed.EpisodePart == "part" && parsed.EpisodePartNum > 0 {
+			partTarget = filepath.Dir(cleanPath)
+		}
+		if partTarget != "." && partTarget != "/" {
+			partMatch := splitPartCourRe.FindStringSubmatch(partTarget)
+			if len(partMatch) > 0 {
+				addReason("检测到拆季/Part 标记，请核对入库季集偏移")
+				item.SplitPackageDetected = true
+				item.SplitPackageReason = "检测到拆季/Part 标记"
+			}
 		}
 
 		if canSeason != srcSeason || canEpisode != srcEpisode {
@@ -222,6 +275,11 @@ func BuildDownloadEpisodePlan(input EpisodePlanBuildInput) (*EpisodePlanBuildRes
 		item.LibraryEpisode = libEpisode
 		item.Selected = true
 		item.OrganizeStatus = database.EpisodePlanStatusPlanned
+		partKey := 0
+		if parsed.EpisodePart == "part" && parsed.EpisodePartNum > 0 {
+			partKey = parsed.EpisodePartNum
+			item.Note = fmt.Sprintf("分段正片（Part %d）", partKey)
+		}
 
 		if srcSeason > 0 {
 			sourceSeasons[srcSeason] = struct{}{}
@@ -229,7 +287,7 @@ func BuildDownloadEpisodePlan(input EpisodePlanBuildInput) (*EpisodePlanBuildRes
 		if canSeason > 0 {
 			canonicalSeasons[canSeason] = struct{}{}
 		}
-		canonicalDupes[coordKey{s: canSeason, e: canEpisode}] = append(canonicalDupes[coordKey{s: canSeason, e: canEpisode}], i)
+		canonicalDupes[coordKey{s: canSeason, e: canEpisode, part: partKey}] = append(canonicalDupes[coordKey{s: canSeason, e: canEpisode, part: partKey}], i)
 		res.Items = append(res.Items, item)
 	}
 
@@ -298,7 +356,67 @@ func BuildDownloadEpisodePlan(input EpisodePlanBuildInput) (*EpisodePlanBuildRes
 			res.SelectedCount++
 		}
 	}
+	EnrichDownloadEpisodePlans(res.Items)
 	return res, nil
+}
+
+// EnrichDownloadEpisodePlans populates transient UI metadata fields (ContentKind,
+// EpisodePartNum, VariantLabel, AirDate, ArchiveTarget) from file paths and notes
+// without requiring database schema changes.
+func EnrichDownloadEpisodePlans(items []database.DownloadEpisodePlan) {
+	for i := range items {
+		EnrichDownloadEpisodePlanItem(&items[i])
+	}
+}
+
+// EnrichDownloadEpisodePlanItem populates transient variety/part/extras metadata for one plan row.
+func EnrichDownloadEpisodePlanItem(item *database.DownloadEpisodePlan) {
+	if item == nil {
+		return
+	}
+	cleanPath := strings.TrimSpace(strings.ReplaceAll(item.FilePath, "\\", "/"))
+	baseName := filepath.Base(cleanPath)
+	ext := strings.ToLower(filepath.Ext(baseName))
+	if !episodePlanExts[ext] {
+		item.ContentKind = ""
+		item.ArchiveTarget = "skip"
+		return
+	}
+
+	parsed := ParseMediaName(baseName)
+	if parsed.EpisodePart == "part" && parsed.EpisodePartNum > 0 {
+		item.EpisodePartNum = parsed.EpisodePartNum
+	}
+	if parsed.AirDate != "" {
+		item.AirDate = parsed.AirDate
+	}
+	if parsed.VariantLabel != "" {
+		item.VariantLabel = parsed.VariantLabel
+	}
+
+	normTarget := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(item.TargetPath), "\\", "/"))
+	targetInExtras := strings.Contains(normTarget, "/extras/") || strings.HasPrefix(normTarget, "extras/")
+
+	switch {
+	case isHardSampleOrTrailer(baseName):
+		item.ContentKind = ContentKindSample
+		item.ArchiveTarget = "skip"
+	case targetInExtras || ShouldArchiveToExtras(parsed, baseName) || strings.Contains(item.Note, "extras"):
+		item.ContentKind = ContentKindExtra
+		item.ArchiveTarget = "extras"
+		if item.VariantLabel == "" {
+			item.VariantLabel = "衍生内容"
+		}
+	case parsed.ContentKind == ContentKindPilot || (item.SourceEpisode == 0 && strings.Contains(item.Note, "先导片")):
+		item.ContentKind = ContentKindPilot
+		item.ArchiveTarget = "main"
+	case ShouldSkipEpisode(parsed):
+		item.ContentKind = ContentKindExtra
+		item.ArchiveTarget = "skip"
+	default:
+		item.ContentKind = ContentKindMain
+		item.ArchiveTarget = "main"
+	}
 }
 
 func parseSeasonFromPathDirs(cleanPath string) int {

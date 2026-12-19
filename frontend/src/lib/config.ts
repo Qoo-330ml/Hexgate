@@ -1160,3 +1160,10 @@ export function formatSize(bytes: number): string {
   const i = Math.floor(Math.log(bytes) / Math.log(1024))
   return (bytes / Math.pow(1024, i)).toFixed(2) + " " + units[i]
 }
+
+export function normalizePublicHost(host: string): string {
+  const trimmed = host.trim()
+  if (!trimmed) return ""
+  if (/^https?:\/\//i.test(trimmed)) return trimmed.replace(/\/+$/, "")
+  return `http://${trimmed.replace(/\/+$/, "")}`
+}

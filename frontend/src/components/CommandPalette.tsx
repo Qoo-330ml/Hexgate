@@ -22,7 +22,6 @@ import {
   Workflow,
   type LucideIcon,
 } from "lucide-react"
-import SmartLinkSubmitDialog from "@/components/SmartLinkSubmitDialog"
 import EpisodePlanDrawer from "@/components/EpisodePlanDrawer"
 import { useTheme } from "@/lib/theme"
 import { cn } from "@/lib/utils"
@@ -39,14 +38,14 @@ type CommandItem = {
 type CommandPaletteProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
+  onOpenLinkSubmit?: () => void
 }
 
-export default function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
+export default function CommandPalette({ open, onOpenChange, onOpenLinkSubmit }: CommandPaletteProps) {
   const navigate = useNavigate()
   const { colorMode, setColorMode } = useTheme()
   const [query, setQuery] = useState("")
   const [selectedIndex, setSelectedIndex] = useState(0)
-  const [linkDialogOpen, setLinkDialogOpen] = useState(false)
   const [planDrawerOpen, setPlanDrawerOpen] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
 
@@ -86,7 +85,7 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
         keywords: "link inspect submit magnet ed2k torrent 115 链接 磁力 离线 分享 解析",
         run: () => {
           onOpenChange(false)
-          setLinkDialogOpen(true)
+          onOpenLinkSubmit?.()
         },
       },
       {
@@ -112,7 +111,7 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
         },
       },
     ]
-  }, [isDark, navigate, onOpenChange, setColorMode])
+  }, [isDark, navigate, onOpenChange, onOpenLinkSubmit, setColorMode])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -237,7 +236,6 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
         </div>,
         document.body
       )}
-      <SmartLinkSubmitDialog open={linkDialogOpen} onOpenChange={setLinkDialogOpen} />
       <EpisodePlanDrawer open={planDrawerOpen} onOpenChange={setPlanDrawerOpen} />
     </>
   )

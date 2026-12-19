@@ -21,17 +21,19 @@ var (
 	// Reject multi-year movie collections such as "The Fast And The Furious 2001-2023".
 	movieYearRangeRE = regexp.MustCompile(`(?:\b|[^\d])((?:19|20)\d{2})\s*[-–—~～]\s*((?:19|20)\d{2})(?:\b|[^\d])`)
 	// Token boundary marking where title segment ends in scene/PT naming.
-	segmentBoundaryRE = regexp.MustCompile(`(?i)^(?:(?:19|20)\d{2}|s\d{1,3}(?:e\d{1,3})?|season\d{1,3}|ep?\d{1,3}|2160p|1080p|720p|480p|4k|uhd|web[\-_.]?dl|webrip|blu[\-_.]?ray|bdrip|remux|hdtv|x264|x265|h264|h265|hevc|avc|hdr10\+?|hdr|dv|dovi|complete|全\d+[集话話])$`)
+	segmentBoundaryRE = regexp.MustCompile(`(?i)^(?:(?:19|20)\d{2}|(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])期?|(?:19|20)\d{2}[.\-_](?:0[1-9]|1[0-2])[.\-_](?:0[1-9]|[12]\d|3[01])|s\d{1,3}(?:e\d{1,3})?|season\d{1,3}|ep?\d{1,3}|2160p|1080p|720p|480p|4k|uhd|web[\-_.]?dl|webrip|blu[\-_.]?ray|bdrip|remux|hdtv|x264|x265|h264|h265|hevc|avc|hdr10\+?|hdr|dv|dovi|complete|全\d{1,4}[集话話期]|全季.*|全集.*|合集|第\d{1,4}[集话話期](?:[上中下])?|第[一二三四五六七八九十两兩]{1,3}[期集话話])$`)
 	// Episode range patterns like S01E01-E06, S01E01-06, E01-E05, EP01-12, 第1-8集.
 	// Require tight hyphen/tilde (no space before bare digit) so "S01E01 - 12 Hours" isn't treated as a range.
-	seRangeRE      = regexp.MustCompile(`(?i)s(\d{1,3})[\s._-]*e(\d{1,3})(?:\s*[-~至]\s*e(\d{1,3})|[-~至](\d{1,3}))(?:$|[\s._\-\])】])`)
-	epRangeOnlyRE  = regexp.MustCompile(`(?i)(?:^|[\s._-])(?:e|ep)[\s._-]*(\d{1,3})(?:\s*[-~至]\s*(?:e|ep)(\d{1,3})|[-~至](\d{1,3}))(?:$|[\s._\-\])】])`)
-	specialEp0RE   = regexp.MustCompile(`(?i)(?:s\d{1,3}[\s._-]*)?ep?0{2}\b`)
-	cjkEpRangeRE   = regexp.MustCompile(`第\s*(\d{1,4})\s*[-~至]\s*(\d{1,4})\s*[集话話]`)
-	cjkTotalEpRE   = regexp.MustCompile(`全\s*(\d{1,4})\s*[集话話]`)
-	cjkUpToEpRE    = regexp.MustCompile(`(?:更至|更新至|至)\s*第?\s*(\d{1,4})\s*[集话話]`)
-	cjkNumSeasonRE = regexp.MustCompile(`第\s*([一二三四五六七八九十两兩]{1,3})\s*[季期]`)
-	completePackRE = regexp.MustCompile(`(?i)(?:\bcomplete\b|全集|全季|合集|整季)`)
+	seRangeRE            = regexp.MustCompile(`(?i)s(\d{1,3})[\s._-]*e(\d{1,3})(?:\s*[-~至]\s*e(\d{1,3})|[-~至](\d{1,3}))(?:$|[\s._\-\])】])`)
+	epRangeOnlyRE        = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:e|ep)[\s._-]*(\d{1,3})(?:\s*[-~至]\s*(?:e|ep)(\d{1,3})|[-~至](\d{1,3}))(?:$|[^A-Za-z0-9])`)
+	specialEp0RE         = regexp.MustCompile(`(?i)(?:s\d{1,3}[\s._-]*)?ep?0{2}\b`)
+	cjkEpRangeRE         = regexp.MustCompile(`第\s*(\d{1,4})\s*[-~至]\s*(\d{1,4})\s*[集话話期]`)
+	cjkTotalEpRE         = regexp.MustCompile(`全\s*(\d{1,4})\s*[集话話期]`)
+	cjkUpToEpRE          = regexp.MustCompile(`(?:更至|更新至|至)\s*第?\s*(\d{1,4})\s*[集话話期]`)
+	cjkNumSeasonRE       = regexp.MustCompile(`第\s*([一二三四五六七八九十两兩]{1,3})\s*季`)
+	completePackRE       = regexp.MustCompile(`(?i)(?:\bcomplete\b|全集|全季|合集|整季)`)
+	includesBonusPackRE  = regexp.MustCompile(`(?:含|附|带)\s*(?:未播|独家|精彩|完整)?\s*(?:加更|花絮|纯享|先导|特辑|衍生|番外|会员)(?:版|篇|集)?`)
+	subtitleParenAliasRE = regexp.MustCompile(`[（(]([^()（）]{2,40})[)）]`)
 )
 
 // Common traditional-to-simplified Chinese folding pairs for frequent film/TV title characters.
@@ -167,7 +169,7 @@ func extractTitleSegments(title, subtitle string) []string {
 			if seg := heuristicSegment(piece); seg != "" {
 				raw = append(raw, seg)
 			}
-			p := organizer.ParseMediaName(piece)
+			p := organizer.ParseMediaName(sanitizeSubtitleForParse(piece))
 			if t := strings.TrimSpace(p.Title); t != "" {
 				raw = append(raw, t)
 			}
@@ -258,6 +260,14 @@ func splitSubtitleHead(sub string) []string {
 			rest := strings.TrimSpace(sub[idx+len(sep):])
 			if rest != "" {
 				parts = append(parts, rest)
+			}
+		}
+	}
+	for _, m := range subtitleParenAliasRE.FindAllStringSubmatch(sub, -1) {
+		if len(m) > 1 {
+			inner := strings.TrimSpace(m[1])
+			if inner != "" {
+				parts = append(parts, inner)
 			}
 		}
 	}
@@ -368,7 +378,7 @@ func extractEpisodesFromText(title, subtitle string, seasonHint, episodeHint int
 		season = extractCJKNumSeason(title)
 	}
 	if season == 0 && subtitle != "" {
-		ps := organizer.ParseMediaName(subtitle)
+		ps := organizer.ParseMediaName(sanitizeSubtitleForParse(subtitle))
 		if ps.SeasonExplicit {
 			season = ps.Season
 		}
@@ -390,38 +400,43 @@ func extractEpisodesFromText(title, subtitle string, seasonHint, episodeHint int
 		}
 	}
 
-	if idx := seRangeRE.FindStringSubmatchIndex(combined); len(idx) >= 10 {
-		tail := strings.ToLower(combined[idx[1]:])
-		if !strings.HasPrefix(tail, "bit") && !strings.HasPrefix(tail, ".1") && !strings.HasPrefix(tail, ".0") {
-			s, _ := strconv.Atoi(combined[idx[2]:idx[3]])
-			a, _ := strconv.Atoi(combined[idx[4]:idx[5]])
-			bStr := ""
-			if idx[6] >= 0 && idx[7] >= 0 {
-				bStr = combined[idx[6]:idx[7]]
-			} else if idx[8] >= 0 && idx[9] >= 0 {
-				bStr = combined[idx[8]:idx[9]]
+	// 若主标题已明确解析为单集分段（例如 S09E01-1 / S09E01-2），不要把 -1/-2 误当成连集范围 E01-E02
+	isSingleEpPart := p.EpisodePart == "part" && p.EpisodePartNum > 0 && p.Episode > 0
+
+	if !isSingleEpPart {
+		if idx := seRangeRE.FindStringSubmatchIndex(combined); len(idx) >= 10 {
+			tail := strings.ToLower(combined[idx[1]:])
+			if !strings.HasPrefix(tail, "bit") && !strings.HasPrefix(tail, ".1") && !strings.HasPrefix(tail, ".0") {
+				s, _ := strconv.Atoi(combined[idx[2]:idx[3]])
+				a, _ := strconv.Atoi(combined[idx[4]:idx[5]])
+				bStr := ""
+				if idx[6] >= 0 && idx[7] >= 0 {
+					bStr = combined[idx[6]:idx[7]]
+				} else if idx[8] >= 0 && idx[9] >= 0 {
+					bStr = combined[idx[8]:idx[9]]
+				}
+				b, _ := strconv.Atoi(bStr)
+				if s > 0 && season == 0 {
+					season = s
+				}
+				if b > a && b-a <= 200 {
+					addRange(a, b)
+				}
 			}
-			b, _ := strconv.Atoi(bStr)
-			if s > 0 && season == 0 {
-				season = s
-			}
-			if b > a && b-a <= 200 {
-				addRange(a, b)
-			}
-		}
-	} else if idx := epRangeOnlyRE.FindStringSubmatchIndex(combined); len(idx) >= 8 {
-		tail := strings.ToLower(combined[idx[1]:])
-		if !strings.HasPrefix(tail, "bit") && !strings.HasPrefix(tail, ".1") && !strings.HasPrefix(tail, ".0") {
-			a, _ := strconv.Atoi(combined[idx[2]:idx[3]])
-			bStr := ""
-			if idx[4] >= 0 && idx[5] >= 0 {
-				bStr = combined[idx[4]:idx[5]]
-			} else if idx[6] >= 0 && idx[7] >= 0 {
-				bStr = combined[idx[6]:idx[7]]
-			}
-			b, _ := strconv.Atoi(bStr)
-			if b > a && b-a <= 200 {
-				addRange(a, b)
+		} else if idx := epRangeOnlyRE.FindStringSubmatchIndex(combined); len(idx) >= 8 {
+			tail := strings.ToLower(combined[idx[1]:])
+			if !strings.HasPrefix(tail, "bit") && !strings.HasPrefix(tail, ".1") && !strings.HasPrefix(tail, ".0") {
+				a, _ := strconv.Atoi(combined[idx[2]:idx[3]])
+				bStr := ""
+				if idx[4] >= 0 && idx[5] >= 0 {
+					bStr = combined[idx[4]:idx[5]]
+				} else if idx[6] >= 0 && idx[7] >= 0 {
+					bStr = combined[idx[6]:idx[7]]
+				}
+				b, _ := strconv.Atoi(bStr)
+				if b > a && b-a <= 200 {
+					addRange(a, b)
+				}
 			}
 		}
 	}
@@ -447,7 +462,7 @@ func extractEpisodesFromText(title, subtitle string, seasonHint, episodeHint int
 	if len(epSet) == 0 {
 		ep := p.Episode
 		if ep == 0 && subtitle != "" {
-			ep = organizer.ParseMediaName(subtitle).Episode
+			ep = organizer.ParseMediaName(sanitizeSubtitleForParse(subtitle)).Episode
 		}
 		if ep == 0 && episodeHint > 0 {
 			ep = episodeHint
@@ -501,6 +516,15 @@ func MatchIdentity(media MediaIdentity, cand CandidateInput, parsed ParsedCandid
 	// 2. Movie multi-year anthology/collection guard (e.g., "Fast & Furious 2001-2023").
 	if media.Kind == "movie" && parsed.YearRange {
 		return IdentityMatch{RejectReason: "movie_year_range_collection"}
+	}
+
+	// 2b. Variety extra standalone release guard (e.g., 加更版/纯享版/VIP/Plus single release must not fulfill a main episode).
+	if media.Kind == "tv" && parsed.IsVarietyExtra && !parsed.IsSeasonPack {
+		label := strings.TrimSpace(parsed.VariantLabel)
+		if label == "" {
+			label = "extra"
+		}
+		return IdentityMatch{RejectReason: "variety_extra_variant:" + label}
 	}
 
 	// 3. External ID check: exact match wins; mismatch flags id_conflict without hard veto.

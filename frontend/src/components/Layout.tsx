@@ -3,6 +3,7 @@ import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom"
 import {
   FolderOpen,
   LayoutDashboard,
+  Link2,
   Moon,
   ScrollText,
   Search,
@@ -19,6 +20,7 @@ import { useUiModulePrefs } from "@/lib/uiModules"
 import { HexgateLogo } from "@/components/HexgateLogo"
 import AccountMenu from "@/components/AccountMenu"
 import CommandPalette from "@/components/CommandPalette"
+import SmartLinkSubmitDialog from "@/components/SmartLinkSubmitDialog"
 import MobileBottomDock, { type DockNavItem } from "@/components/MobileBottomDock"
 
 const defaultProfile: ProfileData = {
@@ -40,6 +42,7 @@ export default function Layout() {
   const { colorMode, setColorMode } = useTheme()
   const [modulePrefs] = useUiModulePrefs()
   const [cmdkOpen, setCmdkOpen] = useState(false)
+  const [linkSubmitOpen, setLinkSubmitOpen] = useState(false)
   const [profile, setProfile] = useState<ProfileData>(defaultProfile)
 
   const isDark =
@@ -143,6 +146,16 @@ export default function Layout() {
               </kbd>
             </button>
 
+            <button
+              type="button"
+              onClick={() => setLinkSubmitOpen(true)}
+              className="flex h-8 w-8 items-center justify-center rounded-full border border-border bg-card text-muted-foreground transition-colors hover:border-[var(--hg-hairline-strong)] hover:bg-[hsl(var(--bg-card-hover))] hover:text-foreground cursor-pointer"
+              aria-label="链接提交（磁力 / ED2K / 种子 / 115 分享）"
+              title="链接提交（磁力 / ED2K / 种子 / 115 分享）"
+            >
+              <Link2 className="h-3.5 w-3.5" />
+            </button>
+
             <NavLink
               to="/files"
               className={({ isActive }) =>
@@ -203,7 +216,19 @@ export default function Layout() {
       {/* Mobile Bottom Dock Only */}
       <MobileBottomDock items={navItems} />
 
-      <CommandPalette open={cmdkOpen} onOpenChange={setCmdkOpen} />
+      <CommandPalette
+        open={cmdkOpen}
+        onOpenChange={setCmdkOpen}
+        onOpenLinkSubmit={() => setLinkSubmitOpen(true)}
+      />
+
+      <SmartLinkSubmitDialog
+        open={linkSubmitOpen}
+        onOpenChange={setLinkSubmitOpen}
+        onSubmitted={res => {
+          window.dispatchEvent(new CustomEvent("hexgate:link-submitted", { detail: res }))
+        }}
+      />
     </div>
   )
 }

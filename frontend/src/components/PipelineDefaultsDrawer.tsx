@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { Loader2 } from "lucide-react"
+import { Check, Copy, Loader2 } from "lucide-react"
 import SlidePanel from "@/components/SlidePanel"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -7,7 +7,7 @@ import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import { AdvancedSection } from "@/components/ui/advanced-section"
 import { useToast } from "@/lib/toast"
-import { apiFetch } from "@/lib/utils"
+import { apiFetch, copyText } from "@/lib/utils"
 import {
   type ConfigData,
   type ConfigValue,
@@ -15,19 +15,22 @@ import {
   defaultConfig,
   getErrorMessage,
   mergeDefaults,
+  normalizePublicHost,
   updateConfigByPath,
 } from "@/lib/config"
 
 type PipelineDefaultsDrawerProps = {
   open: boolean
   onClose: () => void
+  onSaved?: (config: ConfigData) => void
 }
 
-export default function PipelineDefaultsDrawer({ open, onClose }: PipelineDefaultsDrawerProps) {
+export default function PipelineDefaultsDrawer({ open, onClose, onSaved }: PipelineDefaultsDrawerProps) {
   const { toast } = useToast()
   const [config, setConfig] = useState<ConfigData>(defaultConfig)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [apiPathCopied, setAPIPathCopied] = useState(false)
 
   useEffect(() => {
     if (!open) return
@@ -74,11 +77,27 @@ export default function PipelineDefaultsDrawer({ open, onClose }: PipelineDefaul
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.error || "保存失败")
       toast({ text: "管线全局规则已保存", variant: "success" })
+      onSaved?.(config)
       onClose()
     } catch (err) {
       toast({ text: getErrorMessage(err, "保存管线规则失败"), variant: "error" })
     } finally {
       setSaving(false)
+    }
+  }
+
+  const webhookKey = config.system.webhook_api_key
+  const encodedKey = webhookKey ? encodeURIComponent(webhookKey) : "<外部接口 API Key>"
+  const publicHost = normalizePublicHost(config.system.public_host)
+  const shareTransferAPIPath = `${publicHost || ""}/api/share-transfer?key=${encodedKey}&link=<分享链接>`
+
+  const copyShareTransferAPIPath = async () => {
+    try {
+      await copyText(shareTransferAPIPath)
+      setAPIPathCopied(true)
+      setTimeout(() => setAPIPathCopied(false), 1600)
+    } catch (err) {
+      toast({ text: getErrorMessage(err, "复制失败"), variant: "error" })
     }
   }
 
@@ -152,7 +171,7 @@ export default function PipelineDefaultsDrawer({ open, onClose }: PipelineDefaul
               <label className="flex cursor-pointer items-center justify-between gap-4 p-3.5 text-sm">
                 <div>
                   <div className="font-medium text-foreground">启用分享转存自动化</div>
-                  <div className="text-xs text-muted-foreground">支持通过整理页或外部接口自动转存 115 分享链接</div>
+                  <div className="text-xs text-muted-foreground">支持通过顶栏「链接提交」或外部接口自动转存 115 分享链接</div>
                 </div>
                 <Switch
                   checked={config.organizer.share_transfer.enabled}
@@ -179,6 +198,25 @@ export default function PipelineDefaultsDrawer({ open, onClose }: PipelineDefaul
                       onCheckedChange={v => updateConfig(["organizer", "share_transfer", "auto_generate_strm"], v)}
                     />
                   </label>
+                  <div className="space-y-2 p-3.5">
+                    <div className="flex flex-col gap-0.5">
+                      <Label className="text-xs font-medium text-foreground">外部转存接口</Label>
+                      <span className="text-[11px] text-muted-foreground">GET 直接拼接参数；POST 可提交 JSON：{"{ link, key }"}</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Input readOnly value={shareTransferAPIPath} className="min-w-0 flex-1 font-mono text-xs" />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="icon"
+                        onClick={copyShareTransferAPIPath}
+                        title="复制接口地址"
+                        className="shrink-0 bg-card hover:bg-[var(--color-surface-hover)]"
+                      >
+                        {apiPathCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      </Button>
+                    </div>
+                  </div>
                 </>
               )}
             </div>

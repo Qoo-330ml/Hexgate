@@ -242,6 +242,13 @@ type WantedSelectionState struct {
 	UpgradeFromQuality   *matcher.QualitySnapshot `json:"upgrade_from_quality,omitempty"`
 	UpgradeTargetQuality *matcher.QualitySnapshot `json:"upgrade_target_quality,omitempty"`
 	PendingDeletionID    uint                     `json:"pending_deletion_id,omitempty"`
+
+	// Multi-part episode tracking (e.g. variety shows published as separate Part1/Part2/Part3 releases).
+	// PartFollowupPending NEVER triggers OverwriteExisting or PendingDeletion of earlier parts.
+	FulfilledParts      []int      `json:"fulfilled_parts,omitempty"`
+	ActivePartNums      []int      `json:"active_part_nums,omitempty"`
+	PartFollowupPending bool       `json:"part_followup_pending,omitempty"`
+	PartWindowUntil     *time.Time `json:"part_window_until,omitempty"`
 }
 
 type WantedItemView struct {

@@ -239,6 +239,10 @@ export type WantedSelectionState = {
   upgrade_from_quality?: QualitySnapshot
   upgrade_target_quality?: QualitySnapshot
   pending_deletion_id?: number
+  fulfilled_parts?: number[]
+  active_part_nums?: number[]
+  part_followup_pending?: boolean
+  part_window_until?: string
 }
 
 export type WantedItemView = {
@@ -348,6 +352,9 @@ export type CandidateEvalMatch = {
     is_dv_p5?: boolean
     subtitle_languages?: string[]
     release_group?: string
+    episode_part_num?: number
+    is_variety_extra?: boolean
+    variant_label?: string
   }
   verdict?: {
     accepted: boolean

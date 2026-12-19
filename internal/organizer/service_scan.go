@@ -417,22 +417,35 @@ func (s *Service) processTVFolder(ctx context.Context, drv *dualdriver.DualDrive
 	for _, item := range videoItems {
 		episodes = append(episodes, ParseMediaName(item.Name))
 	}
+	tmdb.EnrichVarietySeasons(ctx, match, episodes)
 	episodes = NormalizeEpisodeSequenceForMatch(episodes, match)
 	for i, item := range videoItems {
 		ep := episodes[i]
-		if ShouldSkipEpisode(ep) {
+		if isHardSampleOrTrailer(item.Name) {
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_extra").
+				Narrative("已跳过样片/预告「%s」", item.Name).
+				Group("文件", hexlog.Mono("名称", item.Name)))
+			continue
+		}
+		archiveExtra := ShouldArchiveToExtras(ep, item.Name)
+		if !archiveExtra && ShouldSkipEpisode(ep) {
 			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_extra").
 				Narrative("已跳过非正片附加内容「%s」", item.Name).
 				Group("文件", hexlog.Mono("名称", item.Name)))
 			continue
 		}
-		if !isParsedEpisode(ep, item.Name) {
+		if !archiveExtra && !isParsedEpisode(ep, item.Name) {
 			s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.skip_unparsed_episode").
 				Narrative("未能从文件名「%s」识别集数，已跳过", item.Name).
 				Group("文件", hexlog.Mono("名称", item.Name)))
 			continue
 		}
-		newName := FormatEpisodeFileNameWithFields(match, ep, filepath.Ext(item.Name), task.TVNamingFields)
+		var newName string
+		if archiveExtra {
+			newName = FormatExtraFileNameWithFields(match, ep, filepath.Ext(item.Name), task.TVNamingFields)
+		} else {
+			newName = FormatEpisodeFileNameWithFields(match, ep, filepath.Ext(item.Name), task.TVNamingFields)
+		}
 		if item.Name != newName {
 			if err := drv.Rename(ctx, item.ID, newName); err != nil {
 				s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.rename_failed").
@@ -481,22 +494,35 @@ func (s *Service) processSeasonDir(ctx context.Context, drv *dualdriver.DualDriv
 		}
 		episodes = append(episodes, parsed)
 	}
+	tmdb.EnrichVarietySeasons(ctx, match, episodes)
 	episodes = NormalizeEpisodeSequenceForMatch(episodes, match)
 	for i, file := range videoFiles {
 		ep := episodes[i]
-		if ShouldSkipEpisode(ep) {
+		if isHardSampleOrTrailer(file.Name) {
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_extra").
+				Narrative("已跳过样片/预告「%s」", file.Name).
+				Group("文件", hexlog.Mono("名称", file.Name)))
+			continue
+		}
+		archiveExtra := ShouldArchiveToExtras(ep, file.Name)
+		if !archiveExtra && ShouldSkipEpisode(ep) {
 			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_extra").
 				Narrative("已跳过非正片附加内容「%s」", file.Name).
 				Group("文件", hexlog.Mono("名称", file.Name)))
 			continue
 		}
-		if !isParsedEpisode(ep, file.Name) {
+		if !archiveExtra && !isParsedEpisode(ep, file.Name) {
 			s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.skip_unparsed_episode").
 				Narrative("未能从文件名「%s」识别集数，已跳过", file.Name).
 				Group("文件", hexlog.Mono("名称", file.Name)))
 			continue
 		}
-		newName := FormatEpisodeFileNameWithFields(match, ep, filepath.Ext(file.Name), task.TVNamingFields)
+		var newName string
+		if archiveExtra {
+			newName = FormatExtraFileNameWithFields(match, ep, filepath.Ext(file.Name), task.TVNamingFields)
+		} else {
+			newName = FormatEpisodeFileNameWithFields(match, ep, filepath.Ext(file.Name), task.TVNamingFields)
+		}
 		if file.Name != newName {
 			if err := drv.Rename(ctx, file.ID, newName); err != nil {
 				s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.rename_failed").

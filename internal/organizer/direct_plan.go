@@ -138,16 +138,17 @@ func PlanDirectTargets(ctx context.Context, input DirectTargetInput) (*DirectTar
 	parsedList := make([]ParsedName, len(input.Files))
 	for i, src := range input.Files {
 		fileName := filepath.Base(src)
-		ep := ParseMediaName(fileName)
+		ep := ApplyTVPathContext(ParseMediaName(fileName), src)
 		if !ep.SeasonExplicit && !hasExplicitSeasonMarker(fileName) {
-			if dirSeason := parseSeasonFromPathDirs(strings.ReplaceAll(src, "\\", "/")); dirSeason > 0 {
-				ep.Season = dirSeason
-				ep.SeasonExplicit = true
-			} else if input.SeasonHint != nil && *input.SeasonHint > 0 && ep.Season <= 1 {
+			if input.SeasonHint != nil && *input.SeasonHint > 0 && ep.Season <= 1 {
 				ep.Season = *input.SeasonHint
 			}
 		}
 		parsedList[i] = ep
+	}
+	if input.TMDBAPIKey != "" && needsVarietyTMDBProfile(match, parsedList) {
+		client := NewTMDBClient(input.TMDBAPIKey, input.Language, input.Region)
+		client.EnrichVarietySeasons(ctx, match, parsedList)
 	}
 	episodes := NormalizeEpisodeSequenceForMatch(parsedList, match)
 
@@ -155,7 +156,23 @@ func PlanDirectTargets(ctx context.Context, input DirectTargetInput) (*DirectTar
 	for i, src := range input.Files {
 		fileName := filepath.Base(src)
 		ep := episodes[i]
-		if ShouldSkipEpisode(ep) {
+		if isHardSampleOrTrailer(fileName) {
+			plan.Files = append(plan.Files, DirectTargetFile{
+				SourcePath: src,
+				Skip:       true,
+				SkipReason: "样片/预告附加内容",
+				MediaType:  mediaType,
+				TMDBID:     match.ID,
+				TMDBTitle:  match.Title,
+				TMDBYear:   match.Year,
+				Season:     ep.Season,
+				Episode:    ep.Episode,
+				Confidence: match.Confidence,
+			})
+			continue
+		}
+		archiveExtra := ShouldArchiveToExtras(ep, fileName)
+		if !archiveExtra && (ShouldSkipEpisode(ep) || isExtraOrSampleVideo(fileName)) {
 			plan.Files = append(plan.Files, DirectTargetFile{
 				SourcePath: src,
 				Skip:       true,
@@ -170,7 +187,7 @@ func PlanDirectTargets(ctx context.Context, input DirectTargetInput) (*DirectTar
 			})
 			continue
 		}
-		if !isParsedEpisode(ep, fileName) {
+		if !archiveExtra && !isParsedEpisode(ep, fileName) {
 			plan.Files = append(plan.Files, DirectTargetFile{
 				SourcePath: src,
 				Skip:       true,
@@ -183,9 +200,15 @@ func PlanDirectTargets(ctx context.Context, input DirectTargetInput) (*DirectTar
 			})
 			continue
 		}
-		newName := FormatEpisodeFileNameWithFields(match, ep, filepath.Ext(fileName), input.Task.TVNamingFields)
-		seasonPath := cleanRemotePath(sourcePath(sourcePath(categoryPath, baseName), seasonDirName(ep.Season)))
-		remoteTarget := cleanRemotePath(sourcePath(seasonPath, newName))
+		var newName, targetDir string
+		if archiveExtra {
+			newName = FormatExtraFileNameWithFields(match, ep, filepath.Ext(fileName), input.Task.TVNamingFields)
+			targetDir = cleanRemotePath(sourcePath(sourcePath(categoryPath, baseName), "extras"))
+		} else {
+			newName = FormatEpisodeFileNameWithFields(match, ep, filepath.Ext(fileName), input.Task.TVNamingFields)
+			targetDir = cleanRemotePath(sourcePath(sourcePath(categoryPath, baseName), seasonDirName(ep.Season)))
+		}
+		remoteTarget := cleanRemotePath(sourcePath(targetDir, newName))
 		if _, dup := seenTargets[strings.ToLower(remoteTarget)]; dup {
 			return nil, fmt.Errorf("剧集目标路径冲突: %s", remoteTarget)
 		}
@@ -193,7 +216,7 @@ func PlanDirectTargets(ctx context.Context, input DirectTargetInput) (*DirectTar
 		plan.Files = append(plan.Files, DirectTargetFile{
 			SourcePath:       src,
 			StageRelPath:     relativeUnderRoot(destRoot, remoteTarget),
-			RemoteDir:        seasonPath,
+			RemoteDir:        targetDir,
 			RemoteFileName:   newName,
 			RemoteTargetPath: remoteTarget,
 			MediaType:        mediaType,

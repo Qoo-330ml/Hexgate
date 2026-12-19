@@ -50,7 +50,8 @@ func decodeSelectionState(raw string) *WantedSelectionState {
 		return nil
 	}
 	if st.Phase == "" && st.AnchorAt == nil && st.WaitUntil == nil && st.ExpectedImportAt == nil &&
-		st.Reason == "" && st.Prediction == nil && !st.UpgradePending && st.PendingDeletionID == 0 {
+		st.Reason == "" && st.Prediction == nil && !st.UpgradePending && st.PendingDeletionID == 0 &&
+		len(st.FulfilledParts) == 0 && len(st.ActivePartNums) == 0 && !st.PartFollowupPending && st.PartWindowUntil == nil {
 		return nil
 	}
 	return &st

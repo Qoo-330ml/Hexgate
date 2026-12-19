@@ -63,6 +63,9 @@ type ParsedCandidate struct {
 	AudioLanguages    []string `json:"audio_languages,omitempty"`
 	Platforms         []string `json:"platforms,omitempty"` // e.g. "nf","amzn","atvp","dsnp"
 	ReleaseGroup      string   `json:"release_group,omitempty"`
+	IsVarietyExtra    bool     `json:"is_variety_extra,omitempty"`
+	VariantLabel      string   `json:"variant_label,omitempty"`
+	EpisodePartNum    int      `json:"episode_part_num,omitempty"`
 }
 
 // IdentityMatch is the output of Level 1 identity matching.

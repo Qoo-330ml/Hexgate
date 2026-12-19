@@ -4,12 +4,10 @@ import {
   AlertTriangle,
   ArrowUpCircle,
   Calendar,
-  CheckCircle2,
   CheckSquare,
   Clock,
   Film,
   LayoutGrid,
-  Link2,
   Pause,
   Play,
   Plus,
@@ -34,8 +32,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { SegmentedControl } from "@/components/ui/segmented-control"
-import { Switch } from "@/components/ui/switch"
-import SmartLinkSubmitDialog from "@/components/SmartLinkSubmitDialog"
+import SlidePanel from "@/components/SlidePanel"
 import CandidatesPanel from "./subscriptions/CandidatesPanel"
 import MediaResourceSearchDrawer from "./subscriptions/MediaResourceSearchDrawer"
 import PrepareSubscriptionDialog from "./subscriptions/PrepareSubscriptionDialog"
@@ -115,6 +112,7 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
   const [cardSearchingId, setCardSearchingId] = useState<number>(0)
 
   // Discover state
+  const [discoverOpen, setDiscoverOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState("")
   const [searchKind, setSearchKind] = useState<string>("multi")
   const [searching, setSearching] = useState(false)
@@ -148,7 +146,6 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
 
   // Candidate -> Matcher prefill
   const [evalPrefill, setEvalPrefill] = useState<EvalPrefill | null>(null)
-  const [linkSubmitOpen, setLinkSubmitOpen] = useState(false)
 
   const notify = useCallback((variant: "success" | "error", text: string) => {
     toast({ variant, text })
@@ -235,6 +232,14 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
     },
     activeTab === "subs"
   )
+
+  useEffect(() => {
+    const onLinkSubmitted = () => {
+      void loadBase(true)
+    }
+    window.addEventListener("hexgate:link-submitted", onLinkSubmitted)
+    return () => window.removeEventListener("hexgate:link-submitted", onLinkSubmitted)
+  }, [loadBase])
 
   const fetchDiscover = async (qRaw: string) => {
     const q = qRaw.trim()
@@ -676,90 +681,27 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
   const visibleDiscoverResults = showAllDiscover ? discoverResults : discoverResults.slice(0, 9)
 
   return (
-    <div className="space-y-3.5">
-      {/* Compact Hero Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 min-w-0">
-          <h1 className="text-[22px] sm:text-[26px] font-bold tracking-[-0.03em] text-foreground">
-            资源订阅
-          </h1>
-        </div>
+    <div className="space-y-3">
+      {/* Minimal Single-Row Header */}
+      <div className="flex items-center justify-between gap-2">
+        <h1 className="shrink-0 text-[22px] sm:text-[26px] font-bold tracking-[-0.03em] text-foreground">
+          资源订阅
+        </h1>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {health && (
-            <button
-              type="button"
-              onClick={() => setHealthExpanded(true)}
-              className={cn(
-                "inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium shadow-xs transition-all cursor-pointer",
-                health.status === "error"
-                  ? "border-destructive/35 bg-destructive/10 text-destructive hover:bg-destructive/15"
-                  : health.status === "warn"
-                    ? "border-warning/35 bg-warning/10 text-amber-700 dark:text-amber-300 hover:bg-warning/15"
-                    : "border-emerald-500/30 bg-card text-foreground hover:border-emerald-500/50 hover:bg-emerald-500/[0.06]"
-              )}
-              title="查看全链路联合体检明细"
-            >
-              {health.status === "ok" ? (
-                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
-              ) : health.status === "warn" ? (
-                <AlertTriangle className="h-3.5 w-3.5 text-amber-500 shrink-0" />
-              ) : (
-                <ShieldAlert className="h-3.5 w-3.5 text-rose-500 shrink-0" />
-              )}
-              <span>{health.status === "ok" ? "链路正常" : health.status === "warn" ? "链路预警" : "链路异常"}</span>
-              <span className="font-mono text-[11px] font-semibold tabular-nums">
-                {healthOkCount}/{health.checks.length}
-              </span>
-            </button>
-          )}
-
-          <div
-            className={cn(
-              "inline-flex h-8 items-center gap-2 rounded-full border pl-2.5 pr-1.5 text-xs transition-colors",
-              schedulerEnabled
-                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                : "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300"
-            )}
-            title="控制订阅后台巡检：PT 完成自动整理、RSS/TG 轮询与定时补搜"
-          >
-            <span className="relative flex h-2 w-2 shrink-0">
-              {schedulerEnabled && (
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-60" />
-              )}
-              <span
-                className={cn(
-                  "relative inline-flex h-2 w-2 rounded-full",
-                  schedulerEnabled ? "bg-emerald-500" : "bg-amber-500"
-                )}
-              />
-            </span>
-            <span className="font-medium whitespace-nowrap">
-              {schedulerEnabled ? "巡检中" : "已暂停"}
-            </span>
-            <Switch
-              checked={schedulerEnabled}
-              disabled={schedulerSaving}
-              onCheckedChange={checked => void handleToggleScheduler(checked)}
-            />
-          </div>
-
+        <div className="flex shrink-0 items-center gap-1.5">
           <Button
-            variant="outline"
-            size="xs"
-            className="h-8 gap-1.5 rounded-full px-3 text-xs"
-            onClick={() => setLinkSubmitOpen(true)}
-            title="智能解析磁力、ED2K、种子或 115 分享链接并一键派发"
+            size="sm"
+            className="h-8 rounded-full px-3 text-xs"
+            onClick={() => setDiscoverOpen(true)}
           >
-            <Link2 className="h-3.5 w-3.5" />
-            链接提交
+            <Plus className="h-3.5 w-3.5" />
+            订阅
           </Button>
-
           {settingsAction}
         </div>
       </div>
 
-      {/* Compact Health Alert Strip only when degraded */}
+      {/* Compact Health Alert Strip only when degraded / unconfigured */}
       {health && health.status !== "ok" && (
         <div
           className={cn(
@@ -783,68 +725,72 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
         </div>
       )}
 
+      {/* Compact Paused Scheduler Alert only when paused */}
+      {!schedulerEnabled && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs">
+          <div className="flex items-center gap-2 min-w-0 text-amber-700 dark:text-amber-300">
+            <Pause className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">后台自动巡检已暂停，仅保留手动触发</span>
+          </div>
+          <Button
+            variant="ghost"
+            size="xs"
+            className="shrink-0 h-6 px-2 text-amber-700 dark:text-amber-300"
+            disabled={schedulerSaving}
+            onClick={() => void handleToggleScheduler(true)}
+          >
+            立即开启
+          </Button>
+        </div>
+      )}
+
       {/* Sub-view Switcher */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <SegmentedControl<WorkspaceTab>
-          value={activeTab}
-          onChange={setActiveTab}
-          options={[
-            {
-              value: "subs",
-              label: (
-                <span className="inline-flex items-center gap-1.5">
-                  追更列表
-                  <span className="rounded-full bg-primary/12 px-1.5 py-0.2 text-[10.5px] font-semibold text-primary tabular-nums">
-                    {subscriptions.length}
+      <div className="flex items-center justify-between gap-2.5">
+        <div className="min-w-0 max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          <SegmentedControl<WorkspaceTab>
+            value={activeTab}
+            onChange={setActiveTab}
+            options={[
+              {
+                value: "subs",
+                label: (
+                  <span className="inline-flex items-center gap-1.5">
+                    追更列表
+                    <span className="rounded-full bg-primary/12 px-1.5 py-0.2 text-[10.5px] font-semibold text-primary tabular-nums">
+                      {subscriptions.length}
+                    </span>
                   </span>
-                </span>
-              ),
-            },
-            {
-              value: "schedule",
-              label: (
-                <span className="inline-flex items-center gap-1">
-                  <Calendar className="h-3.5 w-3.5" />
-                  更新日历
-                </span>
-              ),
-            },
-            { value: "candidates", label: "候选池" },
-            {
-              value: "strategy",
-              label: (
-                <span className="inline-flex items-center gap-1.5">
-                  策略规则
-                  <span className="rounded-full bg-secondary px-1.5 text-[10px] text-muted-foreground tabular-nums">
-                    {rules.length}
+                ),
+              },
+              {
+                value: "schedule",
+                label: (
+                  <span className="inline-flex items-center gap-1">
+                    <Calendar className="h-3.5 w-3.5" />
+                    更新日历
                   </span>
-                </span>
-              ),
-            },
-          ]}
-        />
+                ),
+              },
+              { value: "candidates", label: "候选池" },
+              {
+                value: "strategy",
+                label: (
+                  <span className="inline-flex items-center gap-1.5">
+                    策略规则
+                    <span className="rounded-full bg-secondary px-1.5 text-[10px] text-muted-foreground tabular-nums">
+                      {rules.length}
+                    </span>
+                  </span>
+                ),
+              },
+            ]}
+          />
+        </div>
 
         {activeTab === "subs" && (
-          <div className="flex items-center gap-1.5">
-            <span className="hidden sm:inline-flex items-center text-[11.5px] text-muted-foreground tabular-nums mr-1">
-              入库 {triageStats.fulfilled}/{triageStats.total} ({triageStats.rate}%)
-            </span>
-            <Button
-              variant={batchMode ? "default" : "outline"}
-              size="xs"
-              className="h-8"
-              onClick={() => {
-                setBatchMode(v => !v)
-                setSelectedIds(new Set())
-              }}
-            >
-              <CheckSquare className="h-3.5 w-3.5" />
-              批量
-            </Button>
-            <Button variant="ghost" size="icon-sm" className="h-8 w-8" onClick={() => void loadBase()} disabled={loading} title="刷新订阅状态">
-              <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
-            </Button>
-          </div>
+          <span className="hidden md:inline-flex shrink-0 items-center text-[11.5px] text-muted-foreground tabular-nums">
+            入库 {triageStats.fulfilled}/{triageStats.total} ({triageStats.rate}%)
+          </span>
         )}
       </div>
 
@@ -878,175 +824,17 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
           onMemoryLoaded={setMemory}
           onRulesChanged={() => loadBase(true)}
           evalPrefill={evalPrefill}
+          schedulerEnabled={schedulerEnabled}
+          schedulerSaving={schedulerSaving}
+          onToggleScheduler={checked => void handleToggleScheduler(checked)}
         />
       )}
 
       {activeTab === "subs" && (
-        <div className="space-y-3">
-          {/* Spotlight Discover Bar (Inline quick-search chips, no duplicate hint paragraph) */}
-          <form
-            onSubmit={handleDiscover}
-            className="flex flex-col gap-2 rounded-2xl border border-[var(--hg-hairline-strong)] bg-card p-1.5 pl-3 shadow-[var(--hg-shadow-card)] transition-all focus-within:border-primary/60 focus-within:ring-4 focus-within:ring-primary/12 sm:flex-row sm:items-center"
-          >
-            <div className="flex min-w-0 flex-1 items-center gap-2">
-              <Search className="h-4 w-4 shrink-0 text-primary" />
-              <input
-                type="text"
-                className="h-8 w-full min-w-0 bg-transparent text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none"
-                placeholder="输入片名、TMDB ID（如 tv:1399）或豆瓣链接检索影视，可订阅或直接搜资源..."
-                value={searchQuery}
-                onChange={e => setSearchQuery(e.target.value)}
-              />
-              {(searchQuery || discoverResults.length > 0) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearchQuery("")
-                    setDiscoverResults([])
-                  }}
-                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground cursor-pointer"
-                  title="清空搜索"
-                  aria-label="清空搜索"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-1.5 sm:justify-end">
-              <div className="inline-flex items-center rounded-[10px] bg-secondary p-0.5">
-                {[
-                  { key: "multi", label: "全部" },
-                  { key: "tv", label: "剧集" },
-                  { key: "movie", label: "电影" },
-                ].map(opt => (
-                  <button
-                    key={opt.key}
-                    type="button"
-                    onClick={() => setSearchKind(opt.key)}
-                    className={cn(
-                      "rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-all cursor-pointer",
-                      searchKind === opt.key
-                        ? "bg-card text-foreground shadow-xs"
-                        : "text-muted-foreground hover:text-foreground"
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-              <Button
-                type="submit"
-                size="sm"
-                className="h-8 rounded-xl px-3.5 text-xs"
-                disabled={searching || !searchQuery.trim()}
-              >
-                <Search className="h-3.5 w-3.5" />
-                {searching ? "检索中..." : "检索"}
-              </Button>
-            </div>
-          </form>
-
-          {discoverResults.length > 0 && (
-            <div className="rounded-[20px] border border-border bg-card p-4 shadow-[var(--hg-shadow-elevated)] space-y-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-semibold text-foreground">
-                  检索到 {discoverResults.length} 条影视结果 · 已与 Emby 影子库对账
-                </span>
-                <div className="flex items-center gap-2">
-                  {discoverResults.length > 9 && (
-                    <Button variant="outline" size="xs" className="rounded-full" onClick={() => setShowAllDiscover(v => !v)}>
-                      {showAllDiscover ? "仅看前 9 条" : `展开全部 ${discoverResults.length} 条`}
-                    </Button>
-                  )}
-                  <Button variant="ghost" size="xs" className="rounded-full" onClick={() => setDiscoverResults([])}>
-                    收起结果
-                  </Button>
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
-                {visibleDiscoverResults.map(item => (
-                  <div
-                    key={`${item.kind}-${item.tmdb_id}`}
-                    className="group flex flex-col"
-                  >
-                    <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[14px] border border-border bg-muted shadow-[0_8px_20px_rgba(0,0,0,0.16)] transition-transform duration-200 group-hover:-translate-y-1">
-                      {item.poster_path ? (
-                        <img
-                          src={`${TMDB_IMAGE_BASE}${item.poster_path}`}
-                          alt={item.title}
-                          loading="lazy"
-                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
-                        />
-                      ) : (
-                        <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[var(--mdy-accent)]/20 to-[#6d5dfc]/20 text-muted-foreground">
-                          {item.kind === "movie" ? <Film className="h-7 w-7" /> : <Tv className="h-7 w-7" />}
-                        </div>
-                      )}
-                      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/40 to-transparent" />
-
-                      <span className="absolute left-1.5 top-1.5 sm:left-2 sm:top-2 rounded-full border border-white/15 bg-black/55 px-1.5 sm:px-2 py-0.5 text-[9.5px] sm:text-[10px] font-semibold text-white backdrop-blur-md">
-                        {item.kind === "movie" ? "电影" : "剧集"}
-                      </span>
-
-                      {item.emby_episode_count ? (
-                        <span className="absolute right-1.5 top-1.5 sm:right-2 sm:top-2 rounded-full bg-emerald-500/85 px-1.5 sm:px-2 py-0.5 text-[9.5px] sm:text-[10px] font-semibold text-white backdrop-blur-md">
-                          Emby {item.emby_episode_count}集
-                        </span>
-                      ) : null}
-
-                      <div className="absolute inset-x-2 bottom-2 flex items-center gap-1.5">
-                        {item.subscribed && item.subscription_id ? (
-                          <Button
-                            size="xs"
-                            variant="secondary"
-                            className="h-7 flex-1 rounded-lg bg-white/90 text-[11px] font-semibold text-slate-900 hover:bg-white"
-                            onClick={() => void openDetail(item.subscription_id!)}
-                          >
-                            已订阅
-                          </Button>
-                        ) : (
-                          <Button
-                            size="xs"
-                            className="h-7 flex-1 rounded-lg text-[11px] font-semibold"
-                            onClick={() => void openPrepare(item.kind, item.tmdb_id)}
-                          >
-                            <Plus className="h-3 w-3" />
-                            订阅
-                          </Button>
-                        )}
-                        <Button
-                          size="icon-sm"
-                          variant="secondary"
-                          className="h-7 w-7 shrink-0 rounded-lg border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
-                          title="多源搜资源"
-                          onClick={() => setSearchDrawerMedia(item)}
-                        >
-                          <Search className="h-3.5 w-3.5" />
-                        </Button>
-                      </div>
-                    </div>
-
-                    <div className="mt-2 min-w-0 px-0.5">
-                      <h4 className="truncate text-[13px] font-semibold text-foreground" title={item.title}>
-                        {item.title}
-                      </h4>
-                      <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
-                        {item.year > 0 && <span>{item.year}</span>}
-                        {item.original_language && (
-                          <span className="uppercase opacity-80">{item.original_language}</span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Compact Single-Row Status Pills + Local Filter & View Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
+        <div className="space-y-2.5">
+          {/* Single-Row Scrollable Status Pills + Unified Compact Toolbar */}
+          <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               {[
                 { key: "all" as const, label: "全部", count: triageStats.allCount },
                 { key: "active" as const, label: "追更中", count: triageStats.active, dot: "bg-emerald-500" },
@@ -1074,7 +862,7 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
                     onClick={() => setStatusFilter(item.key)}
                     title={item.hint}
                     className={cn(
-                      "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-all cursor-pointer tabular-nums",
+                      "inline-flex h-8 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-all cursor-pointer tabular-nums",
                       active
                         ? "border-primary bg-primary/10 text-primary"
                         : "border-border bg-card text-muted-foreground hover:border-[var(--hg-hairline-strong)] hover:text-foreground"
@@ -1090,15 +878,15 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
               })}
             </div>
 
-            <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto">
+            <div className="flex w-full items-center gap-1.5 lg:w-auto">
               <Input
-                className="h-8 min-w-0 flex-1 sm:w-44 sm:flex-none text-xs"
+                className="h-8 min-w-0 flex-1 lg:w-44 lg:flex-none text-xs"
                 placeholder="筛选已订阅..."
                 value={localQuery}
                 onChange={e => setLocalQuery(e.target.value)}
               />
               <select
-                className="h-8 rounded-xl border border-input bg-[hsl(var(--bg-input))] px-2.5 text-xs text-foreground outline-none transition-colors hover:border-[var(--hg-hairline-strong)] focus:border-primary"
+                className="h-8 shrink-0 rounded-xl border border-input bg-[hsl(var(--bg-input))] px-2 text-xs text-foreground outline-none transition-colors hover:border-[var(--hg-hairline-strong)] focus:border-primary"
                 value={sortMode}
                 onChange={e => setSortMode(e.target.value as SortMode)}
               >
@@ -1107,7 +895,7 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
                 <option value="progress">完成度</option>
               </select>
               <div
-                className="inline-flex h-8 items-center rounded-xl border border-border bg-card p-0.5"
+                className="inline-flex h-8 shrink-0 items-center rounded-xl border border-border bg-card p-0.5"
                 role="group"
                 aria-label="视图切换"
               >
@@ -1115,7 +903,7 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
                   type="button"
                   onClick={() => handleViewModeChange("poster")}
                   className={cn(
-                    "inline-flex h-6.5 items-center gap-1 rounded-[9px] px-2 text-[11.5px] font-medium transition-all cursor-pointer",
+                    "inline-flex h-6.5 items-center gap-1 rounded-[9px] px-1.5 text-[11.5px] font-medium transition-all cursor-pointer",
                     viewMode === "poster"
                       ? "bg-[hsl(var(--bg-card-elevated))] text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground"
@@ -1128,7 +916,7 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
                   type="button"
                   onClick={() => handleViewModeChange("card")}
                   className={cn(
-                    "inline-flex h-6.5 items-center gap-1 rounded-[9px] px-2 text-[11.5px] font-medium transition-all cursor-pointer",
+                    "inline-flex h-6.5 items-center gap-1 rounded-[9px] px-1.5 text-[11.5px] font-medium transition-all cursor-pointer",
                     viewMode === "card"
                       ? "bg-[hsl(var(--bg-card-elevated))] text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground"
@@ -1138,6 +926,30 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
                   <Rows3 className="h-3.5 w-3.5" />
                 </button>
               </div>
+              <Button
+                variant={batchMode ? "default" : "outline"}
+                size="icon-sm"
+                className="h-8 w-8 shrink-0"
+                onClick={() => {
+                  setBatchMode(v => !v)
+                  setSelectedIds(new Set())
+                }}
+                title={batchMode ? "退出批量操作" : "批量操作"}
+                aria-label={batchMode ? "退出批量操作" : "批量操作"}
+              >
+                <CheckSquare className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="h-8 w-8 shrink-0"
+                onClick={() => void loadBase()}
+                disabled={loading}
+                title="刷新订阅状态"
+                aria-label="刷新订阅状态"
+              >
+                <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+              </Button>
             </div>
           </div>
 
@@ -1209,10 +1021,17 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
               title={subscriptions.length === 0 ? "暂无资源订阅" : "当前筛选下暂无订阅"}
               description={
                 subscriptions.length === 0
-                  ? "在上方搜索任意电影或剧集（支持片名 / TMDB ID / 豆瓣链接）即可创建 Cloud-First 自动追更订阅。"
-                  : "尝试切换到「全部订阅」或清空片名筛选词查看完整列表。"
+                  ? "点击「+ 订阅」搜索任意电影或剧集（支持片名 / TMDB ID / 豆瓣链接），即可创建 Cloud-First 自动追更订阅。"
+                  : "尝试切换到「全部」或清空片名筛选词查看完整列表。"
               }
-            />
+            >
+              {subscriptions.length === 0 && (
+                <Button size="sm" className="rounded-full" onClick={() => setDiscoverOpen(true)}>
+                  <Plus className="h-3.5 w-3.5" />
+                  搜索并订阅影视
+                </Button>
+              )}
+            </EmptyState>
           ) : viewMode === "poster" ? (
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
               {filteredSubscriptions.map(sub => {
@@ -1622,6 +1441,182 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
         </div>
       )}
 
+      {/* Search & Subscribe Drawer (rendered before prepare/search drawers so nested dialogs stack above it) */}
+      <SlidePanel
+        open={discoverOpen}
+        onClose={() => setDiscoverOpen(false)}
+        title="搜索并订阅影视"
+        description="支持片名、TMDB ID（如 tv:1399）或豆瓣链接检索，自动与 Emby 对账"
+        width="760px"
+      >
+        <div className="space-y-4">
+          <form
+            onSubmit={handleDiscover}
+            className="flex flex-col gap-2 rounded-2xl border border-[var(--hg-hairline-strong)] bg-card p-1.5 pl-3 shadow-[var(--hg-shadow-card)] transition-all focus-within:border-primary/60 focus-within:ring-4 focus-within:ring-primary/12 sm:flex-row sm:items-center"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <Search className="h-4 w-4 shrink-0 text-primary" />
+              <input
+                type="text"
+                autoFocus
+                className="h-8 w-full min-w-0 bg-transparent text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none"
+                placeholder="输入片名、TMDB ID（如 tv:1399）或豆瓣链接..."
+                value={searchQuery}
+                onChange={e => setSearchQuery(e.target.value)}
+              />
+              {(searchQuery || discoverResults.length > 0) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery("")
+                    setDiscoverResults([])
+                  }}
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground cursor-pointer"
+                  title="清空搜索"
+                  aria-label="清空搜索"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-1.5 sm:justify-end">
+              <div className="inline-flex items-center rounded-[10px] bg-secondary p-0.5">
+                {[
+                  { key: "multi", label: "全部" },
+                  { key: "tv", label: "剧集" },
+                  { key: "movie", label: "电影" },
+                ].map(opt => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => setSearchKind(opt.key)}
+                    className={cn(
+                      "rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-all cursor-pointer",
+                      searchKind === opt.key
+                        ? "bg-card text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <Button
+                type="submit"
+                size="sm"
+                className="h-8 rounded-xl px-3.5 text-xs"
+                disabled={searching || !searchQuery.trim()}
+              >
+                <Search className="h-3.5 w-3.5" />
+                {searching ? "检索中..." : "检索"}
+              </Button>
+            </div>
+          </form>
+
+          {discoverResults.length > 0 ? (
+            <div className="space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-foreground">
+                  检索到 {discoverResults.length} 条影视结果 · 已与 Emby 影子库对账
+                </span>
+                {discoverResults.length > 9 && (
+                  <Button variant="outline" size="xs" className="rounded-full" onClick={() => setShowAllDiscover(v => !v)}>
+                    {showAllDiscover ? "仅看前 9 条" : `展开全部 ${discoverResults.length} 条`}
+                  </Button>
+                )}
+              </div>
+              <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3">
+                {visibleDiscoverResults.map(item => (
+                  <div
+                    key={`${item.kind}-${item.tmdb_id}`}
+                    className="group flex flex-col"
+                  >
+                    <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[14px] border border-border bg-muted shadow-[0_8px_20px_rgba(0,0,0,0.16)] transition-transform duration-200 group-hover:-translate-y-1">
+                      {item.poster_path ? (
+                        <img
+                          src={`${TMDB_IMAGE_BASE}${item.poster_path}`}
+                          alt={item.title}
+                          loading="lazy"
+                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[var(--mdy-accent)]/20 to-[#6d5dfc]/20 text-muted-foreground">
+                          {item.kind === "movie" ? <Film className="h-7 w-7" /> : <Tv className="h-7 w-7" />}
+                        </div>
+                      )}
+                      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/40 to-transparent" />
+
+                      <span className="absolute left-1.5 top-1.5 sm:left-2 sm:top-2 rounded-full border border-white/15 bg-black/55 px-1.5 sm:px-2 py-0.5 text-[9.5px] sm:text-[10px] font-semibold text-white backdrop-blur-md">
+                        {item.kind === "movie" ? "电影" : "剧集"}
+                      </span>
+
+                      {item.emby_episode_count ? (
+                        <span className="absolute right-1.5 top-1.5 sm:right-2 sm:top-2 rounded-full bg-emerald-500/85 px-1.5 sm:px-2 py-0.5 text-[9.5px] sm:text-[10px] font-semibold text-white backdrop-blur-md">
+                          Emby {item.emby_episode_count}集
+                        </span>
+                      ) : null}
+
+                      <div className="absolute inset-x-2 bottom-2 flex items-center gap-1.5">
+                        {item.subscribed && item.subscription_id ? (
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            className="h-7 flex-1 rounded-lg bg-white/90 text-[11px] font-semibold text-slate-900 hover:bg-white"
+                            onClick={() => {
+                              setDiscoverOpen(false)
+                              void openDetail(item.subscription_id!)
+                            }}
+                          >
+                            已订阅
+                          </Button>
+                        ) : (
+                          <Button
+                            size="xs"
+                            className="h-7 flex-1 rounded-lg text-[11px] font-semibold"
+                            onClick={() => void openPrepare(item.kind, item.tmdb_id)}
+                          >
+                            <Plus className="h-3 w-3" />
+                            订阅
+                          </Button>
+                        )}
+                        <Button
+                          size="icon-sm"
+                          variant="secondary"
+                          className="h-7 w-7 shrink-0 rounded-lg border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
+                          title="多源搜资源"
+                          onClick={() => setSearchDrawerMedia(item)}
+                        >
+                          <Search className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    </div>
+
+                    <div className="mt-2 min-w-0 px-0.5">
+                      <h4 className="truncate text-[13px] font-semibold text-foreground" title={item.title}>
+                        {item.title}
+                      </h4>
+                      <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
+                        {item.year > 0 && <span>{item.year}</span>}
+                        {item.original_language && (
+                          <span className="uppercase opacity-80">{item.original_language}</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <EmptyState
+              icon={<Search className="h-6 w-6" />}
+              title="输入关键词开始检索"
+              description="可直接输入片名、TMDB ID（如 tv:1399 或 movie:603）或豆瓣链接，查到后可一键追更订阅或直接多源搜资源。"
+            />
+          )}
+        </div>
+      </SlidePanel>
+
       {/* Pre-flight Prepare & Create Dialog */}
       <PrepareSubscriptionDialog
         open={prepareOpen}
@@ -1752,14 +1747,6 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      {/* Smart Link Inspect & Submit SlidePanel */}
-      <SmartLinkSubmitDialog
-        open={linkSubmitOpen}
-        onOpenChange={setLinkSubmitOpen}
-        onSubmitted={() => {
-          void loadBase(true)
-        }}
-      />
     </div>
   )
 }

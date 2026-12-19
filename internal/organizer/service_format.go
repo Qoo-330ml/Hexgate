@@ -34,9 +34,16 @@ func FormatEpisodeFileName(match *TMDBMatch, parsed ParsedName, ext string) stri
 
 func FormatEpisodeFileNameWithFields(match *TMDBMatch, parsed ParsedName, ext string, fields []string) string {
 	episodeName := fmt.Sprintf("S%02dE%02d", parsed.Season, parsed.Episode)
+	if parsed.EpisodeEnd > parsed.Episode {
+		episodeName = fmt.Sprintf("S%02dE%02d-E%02d", parsed.Season, parsed.Episode, parsed.EpisodeEnd)
+	}
 	// 剧集文件名不包含年份
 	name := safe115Name(match.Title)
-	return joinNameParts(append([]string{name, episodeName}, mediaTagsForFields(parsed, fields)...)...) + ext
+	parts := []string{name, episodeName}
+	if parsed.KeepEpisodePart && parsed.EpisodePartNum > 0 {
+		parts = append(parts, fmt.Sprintf("part%d", parsed.EpisodePartNum))
+	}
+	return joinNameParts(append(parts, mediaTagsForFields(parsed, fields)...)...) + ext
 }
 
 func mediaTags(parsed ParsedName) []string {

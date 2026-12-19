@@ -390,12 +390,13 @@ func (s *Service) RecomputeSubscriptionStatus(
 	}
 	hasOpen := false
 	inScopeCount := 0
+	now := s.now()
 	for _, w := range wanted {
 		if !w.InScope {
 			continue
 		}
 		inScopeCount++
-		if w.Status != database.WantedStatusFulfilled {
+		if w.Status != database.WantedStatusFulfilled || hasActivePartFollowupWindow(w, now) {
 			hasOpen = true
 			break
 		}

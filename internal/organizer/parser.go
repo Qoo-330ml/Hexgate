@@ -12,41 +12,56 @@ import (
 )
 
 var (
-	yearRe                = regexp.MustCompile(`\b(19\d{2}|20\d{2})\b`)
-	seasonEpisodeRe       = regexp.MustCompile(`(?i)(?:s|season[\s._-]*)(\d{1,4})[\s._-]*(?:e|ep|episode[\s._-]*)(\d{1,3})`)
-	seasonEpisodeNoERe    = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(（【])(?:s|season[\s._-]*)(\d{1,4})[\s._-]+(\d{1,3})(?:v\d)?(?:[\s._\-\]\)）】]|$)`)
-	seasonOnlyRe          = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(（【])(?:s|season[\s._-]*)(\d{1,4})(?:[\s._\-\]\)）】]|$)`)
-	ordinalSeasonRe       = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(（【])(\d{1,2})(?:st|nd|rd|th)[\s._-]+season(?:[\s._\-\]\)）】]|$)`)
-	explicitEpisodeRe     = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(（【])(?:e|ep|episode)[\s._-]*(\d{1,3})(?:v\d)?(?:[\s._\-\]\)）】]|$)`)
-	cjkEpisodeRe          = regexp.MustCompile(`第\s*(\d{1,4})\s*[集话話]`)
-	cjkSeasonEpisodeRe    = regexp.MustCompile(`第\s*(\d{1,4})\s*[季期].*?第\s*(\d{1,4})\s*[集话話]`)
-	cjkSeasonEpisodeReRev = regexp.MustCompile(`(\d{1,4})\s*[集话話].*?(\d{1,4})\s*[季期]`)
-	cjkSeasonOnlyRe       = regexp.MustCompile(`第\s*(\d{1,4})\s*[季期]`)
-	cjkNumSeasonRe        = regexp.MustCompile(`第\s*([一二三四五六七八九十两兩]{1,3})\s*[季期]`)
-	cjkEpisodeRangeRe     = regexp.MustCompile(`第\s*\d{1,4}\s*[-~至]\s*\d{1,4}\s*[集话話]`)
-	cjkTotalOrRangeEpRe   = regexp.MustCompile(`(?:全|共|更至|更新至|至|[-~～])\s*\d{1,4}\s*[集话話]`)
-	cjkBareEpisodeRe      = regexp.MustCompile(`(\d{1,3})\s*[集话話]`)
-	bracketEpisodeTokenRe = regexp.MustCompile(`(?i)^(\d{2,3})(?:v\d|[\s._-]*(?:end|fin|final|完|完结))?$`)
-	numericRangeRe        = regexp.MustCompile(`(?i)(?:^|[\s._\[\(（【|])(\d{1,4})\s*[-~～至]\s*(\d{1,4})(?:fin|end|完)?(?:$|[\s._\]\)）】|])`)
-	episodeSuffixRe       = regexp.MustCompile(`(?i)^[\s._-]*(part|extra|special|bonus)[\s._-]*(\d{1,3}|[ivxlcdm]+)\b`)
-	qualityTokenRe        = regexp.MustCompile(`(?i)\b(\d{3,4}x\d{3,4}|bd|2160p|1080p|720p|480p|4k|8k|ultra\s?hd|uhd|blu\s?ray|bdrip|web\s?dl|webrip|hdtv|hdr10?|dv|dovi|x264|x265|h\s?264|h\s?265|hevc|aac|dts(?:\s?hd)?|ddp?5?\s?1|truehd|atmos|remux|proper|repack|rarbg|yts)\b`)
-	bracketRe             = regexp.MustCompile(`[\[\(（【].*?[\]\)）】]`)
-	angleBracketRe        = regexp.MustCompile(`《[^《》]*》`)
-	equalsRe              = regexp.MustCompile(`=+`)
-	websiteRe             = regexp.MustCompile(`\[www\.[^\]]+\]`)
-	multiSpaceRe          = regexp.MustCompile(`\s+`)
-	dateRe                = regexp.MustCompile(`\b(\d{2})[\.-](\d{2})[\.-](\d{4})\b`)
-	resolutionTokenRe     = regexp.MustCompile(`^\d{3,4}x\d{3,4}$`)
-	chineseTypeRe         = regexp.MustCompile(`(国产剧|港剧|台剧|韩剧|日剧|美剧|英剧|动画|电影)`)
-	episodeNumberOnlyRe   = regexp.MustCompile(`\b(\d{1,3})\s*[集话話]\b`)
-	moviePartRe           = regexp.MustCompile(`(?i)(?:^|[\s._-])(part)[\s._-]*(\d{1,3})(?:\b|$)`)
-	tmdbTagRe             = regexp.MustCompile(`(?i)(?:\{tmdb-\d+\}|\[tmdb=\d+\])`)
-	leadingNoiseTokenRe   = regexp.MustCompile(`^[!！=+\s._-]*[\p{Han}A-Za-z0-9]+[!！=+\s._-]+`)
-	leadingSitePrefixRe   = regexp.MustCompile(`^(?i)(?:www\.[^\s]+|复制)[\s._-]*`)
+	yearRe                     = regexp.MustCompile(`\b(19\d{2}|20\d{2})\b`)
+	seasonEpisodeRe            = regexp.MustCompile(`(?i)(?:s|season[\s._-]*)(\d{1,4})[\s._-]*(?:e|ep|episode[\s._-]*)(\d{1,3})`)
+	seasonEpisodeNoERe         = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(（【])(?:s|season[\s._-]*)(\d{1,4})[\s._-]+(\d{1,3})(?:v\d)?(?:[\s._\-\]\)）】]|$)`)
+	seasonXEpisodeRe           = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(（【])(\d{1,2})x(\d{2,3})(?:[\s._\-\[\]\(\)（）【】x]|$)`)
+	multiEpisodeTailRe         = regexp.MustCompile(`(?i)^(?:\s*[-~～&+]\s*)?(?:e|ep)(\d{1,3})(?:[\s._\-\[\]\(\)（）【】&+]|$)`)
+	multiEpisodeBareTailRe     = regexp.MustCompile(`^(?:\s*[-~～]\s*)(\d{2,3})(?:[\s._\-\[\]\(\)（）【】]|$)`)
+	multiEpisodeXTailRe        = regexp.MustCompile(`(?i)^x(\d{2,3})(?:[\s._\-\[\]\(\)（）【】x]|$)`)
+	bareNumericEpisodeRe       = regexp.MustCompile(`(?i)^(\d{1,3})(?:v\d)?$`)
+	leadingNumericBeforeTechRe = regexp.MustCompile(`(?i)^(\d{1,3})(?:v\d)?[\s._-]+(.+)$`)
+	hyphenNumericTitleRe       = regexp.MustCompile(`^\d+(?:-\d+)+$`)
+	versionedEpisodeRe         = regexp.MustCompile(`(?i)^(\d{1,4})(?:v\d+)?$`)
+	halfEpisodeTokenRe         = regexp.MustCompile(`(?i)^(?:e|ep)?(\d{1,3})\.5(?:v\d)?$`)
+	singleLetterHyphenRe       = regexp.MustCompile(`(?i)(?:^|[\s._])([a-z])-([a-z]{2,})|([a-z]{2,})-([a-z])(?:$|[\s._!！?？])`)
+	dottedAcronymRe            = regexp.MustCompile(`(?i)(?:^|[\s._-])(?:[a-z]\.){2,}[a-z](?:\.|$|[\s_-])`)
+	miniseriesPartRe           = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(（【])(?:part|pt)[\s._-]*(\d{1,2}|[ivx]{1,4})(?:$|[\s._\-\]\)）】])`)
+	seasonOnlyRe               = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(（【])(?:s|season[\s._-]*)(\d{1,4})(?:[\s._\-\]\)）】]|$)`)
+	ordinalSeasonRe            = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(（【])(\d{1,2})(?:st|nd|rd|th)[\s._-]+season(?:[\s._\-\]\)）】]|$)`)
+	explicitEpisodeRe          = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(（【])(?:e|ep|episode)[\s._-]*(\d{1,3})(?:v\d)?(?:[\s._\-\[\]\(\)（）【】]|$)`)
+	cjkEpisodeRe               = regexp.MustCompile(`第\s*(\d{1,4})\s*[集话話]`)
+	cjkNumEpisodeRe            = regexp.MustCompile(`第\s*([一二三四五六七八九十两兩]{1,3})\s*[集话話回]`)
+	cjkSeasonEpisodeRe         = regexp.MustCompile(`第\s*(\d{1,4})\s*[季期].*?第\s*(\d{1,4})\s*[集话話]`)
+	cjkSeasonEpisodeReRev      = regexp.MustCompile(`(\d{1,4})\s*[集话話].*?(\d{1,4})\s*[季期]`)
+	cjkSeasonOnlyRe            = regexp.MustCompile(`第\s*(\d{1,4})\s*[季期]`)
+	cjkNumSeasonRe             = regexp.MustCompile(`第\s*([一二三四五六七八九十两兩]{1,3})\s*[季期]`)
+	cjkEpisodeRangeRe          = regexp.MustCompile(`第\s*(\d{1,4})\s*[-~～至]\s*(\d{1,4})\s*[集话話]`)
+	trailingTVEpisodeRe        = regexp.MustCompile(`(?i)[\s._-]+(0\d|[1-9]\d{1,2})(?:v\d)?$`)
+	cjkTotalOrRangeEpRe        = regexp.MustCompile(`(?:全|共|更至|更新至|至|[-~～])\s*\d{1,4}\s*[集话話]`)
+	cjkBareEpisodeRe           = regexp.MustCompile(`(\d{1,3})\s*[集话話]`)
+	bracketEpisodeTokenRe      = regexp.MustCompile(`(?i)^(\d{2,3})(?:v\d|[\s._-]*(?:end|fin|final|完|完结))?$`)
+	numericRangeRe             = regexp.MustCompile(`(?i)(?:^|[\s._\[\(（【|])(\d{1,4})\s*[-~～至]\s*(\d{1,4})(?:fin|end|完)?(?:$|[\s._\]\)）】|])`)
+	episodeSuffixRe            = regexp.MustCompile(`(?i)^[\s._-]*(part|extra|special|bonus)[\s._-]*(\d{1,3}|[ivxlcdm]+)\b`)
+	qualityTokenRe             = regexp.MustCompile(`(?i)\b(\d{3,4}x\d{3,4}|bd|2160p|1080p|720p|480p|4k|8k|ultra\s?hd|uhd|blu\s?ray|bdrip|web\s?dl|webrip|hdtv|hdr10?|dv|dovi|x264|x265|h\s?264|h\s?265|hevc|aac|dts(?:\s?hd)?|ddp?5?\s?1|truehd|atmos|remux|proper|repack|rarbg|yts)\b`)
+	bracketRe                  = regexp.MustCompile(`[\[\(（【].*?[\]\)）】]`)
+	angleBracketRe             = regexp.MustCompile(`《[^《》]*》|『[^『』]*』|「[^「」]*」`)
+	leadingPromoBannerRe       = regexp.MustCompile(`^[★☆✦✧◆◇●○※]+[^★☆✦✧◆◇●○※\s._-]*[★☆✦✧◆◇●○※]*[\s._-]*`)
+	equalsRe                   = regexp.MustCompile(`=+`)
+	websiteRe                  = regexp.MustCompile(`\[www\.[^\]]+\]`)
+	multiSpaceRe               = regexp.MustCompile(`\s+`)
+	dateRe                     = regexp.MustCompile(`\b(\d{2})[\.-](\d{2})[\.-](\d{4})\b`)
+	resolutionTokenRe          = regexp.MustCompile(`^\d{3,4}x\d{3,4}$`)
+	chineseTypeRe              = regexp.MustCompile(`(国产剧|港剧|台剧|韩剧|日剧|美剧|英剧|动画|电影)`)
+	episodeNumberOnlyRe        = regexp.MustCompile(`\b(\d{1,3})\s*[集话話]\b`)
+	moviePartRe                = regexp.MustCompile(`(?i)(?:^|[\s._-])(part|cd|disc|disk)[\s._-]*(\d{1,2})(?:\b|$)`)
+	tmdbTagRe                  = regexp.MustCompile(`(?i)(?:\{tmdb-\d+\}|\[tmdb=\d+\])`)
+	leadingNoiseTokenRe        = regexp.MustCompile(`^[!！=+\s._-]*[\p{Han}A-Za-z0-9]+[!！=+\s._-]+`)
+	leadingSitePrefixRe        = regexp.MustCompile(`^(?i)(?:www\.[^\s]+|复制|(?:更多|最新|高清)?(?:资源|电影|剧集|影视)?(?:请?关注|加|搜|联系)?(?:公众号|vx|wx|qq|tg)[^\s._\-\[\(（【]*|更多资源[^\s._\-\[\(（【]*)[\s._-]*`)
 )
 
 var (
-	seasonDirectoryNameRe           = regexp.MustCompile(`(?i)^(?:s|season|saison|staffel)[\s._-]*(\d{1,4})$`)
+	seasonDirectoryNameRe           = regexp.MustCompile(`(?i)^(?:s|season|saison|staffel|temporada|stagione|시즌|シーズン)[\s._-]*(\d{1,4})$`)
 	chineseSeasonDirectoryNameRe    = regexp.MustCompile(`^第\s*(\d{1,4})\s*[季期]$`)
 	chineseNumSeasonDirectoryNameRe = regexp.MustCompile(`^第\s*([一二三四五六七八九十两兩]{1,3})\s*[季期]$`)
 )
@@ -79,30 +94,36 @@ func isSeasonDirectoryName(name string) bool {
 }
 
 type ParsedName struct {
-	Title          string
-	AlternateTitle string
-	Year           int
-	Season         int
-	SeasonExplicit bool
-	Episode        int
-	EpisodeSuffix  string
-	EpisodePart    string
-	EpisodePartNum int
-	MoviePart      string
-	Quality        string
-	Source         string
-	ReleaseType    string
-	VideoCodec     string
-	HDRFormats     []string
-	AudioCodec     string
-	AudioCodecs    []string
-	AudioChannels  string
-	AudioLanguages []string
-	Subtitles      []string
-	ReleaseGroup   string
-	ColorDepth     string
-	FrameRate      string
-	CustomAttrs    []string
+	Title           string
+	AlternateTitle  string
+	Year            int
+	Season          int
+	SeasonExplicit  bool
+	Episode         int
+	EpisodeEnd      int
+	EpisodeSuffix   string
+	EpisodePart     string
+	EpisodePartNum  int
+	AirDate         string
+	ContentKind     string
+	VariantLabel    string
+	KeepEpisodePart bool
+	ArchiveToExtras bool
+	MoviePart       string
+	Quality         string
+	Source          string
+	ReleaseType     string
+	VideoCodec      string
+	HDRFormats      []string
+	AudioCodec      string
+	AudioCodecs     []string
+	AudioChannels   string
+	AudioLanguages  []string
+	Subtitles       []string
+	ReleaseGroup    string
+	ColorDepth      string
+	FrameRate       string
+	CustomAttrs     []string
 }
 
 var knownMediaExtensions = map[string]bool{
@@ -115,6 +136,10 @@ var knownMediaExtensions = map[string]bool{
 }
 
 func stripKnownMediaExtension(name string) string {
+	// 兼容 RSS / 种子双语标题中的 "中文名 / English Title"（两侧带空格的斜杠不是目录分隔符）
+	if strings.Contains(name, " / ") {
+		name = strings.ReplaceAll(name, " / ", " ")
+	}
 	base := filepath.Base(name)
 	ext := strings.ToLower(filepath.Ext(base))
 	if ext != "" && knownMediaExtensions[ext] {
@@ -123,8 +148,40 @@ func stripKnownMediaExtension(name string) string {
 	return base
 }
 
+func normalizeFullWidthDigits(s string) string {
+	var b strings.Builder
+	changed := false
+	for _, r := range s {
+		if r >= '０' && r <= '９' {
+			if !changed {
+				b.Grow(len(s))
+				changed = true
+			}
+			b.WriteRune('0' + (r - '０'))
+			continue
+		}
+		if changed {
+			b.WriteRune(r)
+		}
+	}
+	if !changed {
+		return s
+	}
+	// Rebuild from start if first full-width digit wasn't at index 0
+	var out strings.Builder
+	out.Grow(len(s))
+	for _, r := range s {
+		if r >= '０' && r <= '９' {
+			out.WriteRune('0' + (r - '０'))
+		} else {
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
+}
+
 func ParseMediaName(name string) ParsedName {
-	base := stripKnownMediaExtension(name)
+	base := normalizeFullWidthDigits(stripKnownMediaExtension(name))
 	base = strings.TrimSpace(tmdbTagRe.ReplaceAllString(base, " "))
 	clean := normalizeSeparators(base)
 	technical := strings.ToLower(strings.ReplaceAll(base, "_", " "))
@@ -150,9 +207,16 @@ func ParseMediaName(name string) ParsedName {
 	parsed.Year = extractYear(base, clean)
 
 	parsed.Season, parsed.Episode, parsed.SeasonExplicit = extractSeasonEpisode(base)
-	if parsed.Season > 0 {
-		parsed.EpisodeSuffix, parsed.EpisodePart, parsed.EpisodePartNum = extractEpisodeSuffix(base)
+	parsed.EpisodeEnd = extractMultiEpisodeEnd(base, parsed.Episode)
+	hasEpHint := parsed.Season > 0 || parsed.Episode > 0 || hasExplicitEpisodeMarker(base)
+	airDate, airDateYear, airDateLoc := extractAirDate(base, hasEpHint)
+	if airDate != "" {
+		parsed.AirDate = airDate
+		if parsed.Year == 0 && airDateYear > 0 {
+			parsed.Year = airDateYear
+		}
 	}
+	extractVarietyMarkers(base, &parsed, airDateLoc)
 
 	parsed.Title = extractTitle(base, clean, parsed.Season, parsed.Episode, parsed.Year)
 	if match := moviePartRe.FindStringSubmatch(base); len(match) > 2 {
@@ -212,22 +276,31 @@ func NormalizeEpisodeSequence(episodes []ParsedName) []ParsedName {
 			j++
 		}
 
-		maxPartPosition := 0
+		// 仅对正片（非衍生）分段计算密集位次，避免“上(1)+下(3)”中间空出集号
+		mainGroup := make([]int, 0, j-i)
 		for _, idx := range indexes[i:j] {
-			ep := normalized[idx]
-			if ep.EpisodePart == "part" && ep.EpisodePartNum > 1 && ep.EpisodePartNum-1 > maxPartPosition {
-				maxPartPosition = ep.EpisodePartNum - 1
+			if ShouldSkipEpisode(normalized[idx]) {
+				continue
 			}
+			mainGroup = append(mainGroup, idx)
 		}
 
 		maxPosition := 0
-		for _, idx := range indexes[i:j] {
-			position := episodeSegmentPosition(normalized[idx], maxPartPosition)
-			normalized[idx].Episode = episode + offsetBySeries[key] + position
-			normalized[idx].EpisodeSuffix = ""
-			if position > maxPosition {
-				maxPosition = position
+		if len(mainGroup) > 1 {
+			sort.SliceStable(mainGroup, func(a, b int) bool {
+				return normalized[mainGroup[a]].EpisodePartNum < normalized[mainGroup[b]].EpisodePartNum
+			})
+			for rank, idx := range mainGroup {
+				normalized[idx].Episode = episode + offsetBySeries[key] + rank
+				normalized[idx].EpisodeSuffix = ""
+				if rank > maxPosition {
+					maxPosition = rank
+				}
 			}
+		} else if len(mainGroup) == 1 {
+			idx := mainGroup[0]
+			normalized[idx].Episode = episode + offsetBySeries[key]
+			normalized[idx].EpisodeSuffix = ""
 		}
 		offsetBySeries[key] += maxPosition
 		i = j
@@ -236,23 +309,17 @@ func NormalizeEpisodeSequence(episodes []ParsedName) []ParsedName {
 	return normalized
 }
 
-// NormalizeEpisodeSequenceForMatch applies source naming conventions to the
-// season numbering exposed by TMDB. Some releases use a broadcast year as a
-// season label, while a multi-season anime pack may split one TMDB season into
-// two source batches.
+// NormalizeEpisodeSequenceForMatch applies source naming conventions and 4-tier variety alignment
+// to the season/episode numbering exposed by TMDB.
 func NormalizeEpisodeSequenceForMatch(episodes []ParsedName, match *TMDBMatch) []ParsedName {
-	normalized := NormalizeEpisodeSequence(episodes)
-	if len(normalized) == 0 || match == nil || len(match.Seasons) == 0 {
-		return normalized
+	if len(episodes) == 0 {
+		return make([]ParsedName, 0)
+	}
+	if match == nil || len(match.Seasons) == 0 {
+		return NormalizeEpisodeSequence(episodes)
 	}
 
-	for i := range normalized {
-		if season := normalized[i].Season; season >= 1900 && season <= 2200 {
-			if target, ok := tmdbSeasonForYear(match.Seasons, season); ok {
-				normalized[i].Season = target.Number
-			}
-		}
-	}
+	normalized := alignEpisodesWithMatch(episodes, match)
 
 	regularSeasons := tmdbRegularSeasons(match.Seasons)
 	if len(regularSeasons) != 1 {
@@ -265,7 +332,7 @@ func NormalizeEpisodeSequenceForMatch(episodes []ParsedName, match *TMDBMatch) [
 
 	groups := make(map[string][]int)
 	for i, parsed := range normalized {
-		if parsed.Season <= 0 || parsed.Episode <= 0 {
+		if parsed.Season <= 0 || parsed.Episode <= 0 || ShouldSkipEpisode(parsed) {
 			continue
 		}
 		groups[episodeSequenceKey(parsed)] = append(groups[episodeSequenceKey(parsed)], i)
@@ -295,7 +362,7 @@ func NormalizeEpisodeSequenceForMatch(episodes []ParsedName, match *TMDBMatch) [
 		offset := target.EpisodeCount - maxEpisode
 		for _, index := range indexes {
 			normalized[index].Season = target.Number
-			normalized[index].Episode += offset
+			shiftEpisodeNumber(&normalized[index], normalized[index].Episode+offset)
 		}
 	}
 
@@ -356,8 +423,11 @@ func episodeSegmentPosition(parsed ParsedName, maxPartPosition int) int {
 }
 
 func ShouldSkipEpisode(parsed ParsedName) bool {
+	if parsed.ContentKind == ContentKindExtra || parsed.ContentKind == ContentKindSample {
+		return true
+	}
 	switch parsed.EpisodePart {
-	case "extra", "special", "bonus":
+	case "extra", "special", "bonus", "sample":
 		return true
 	default:
 		return false
@@ -416,26 +486,26 @@ func parseChineseNumeralSeason(raw string) int {
 }
 
 func extractExplicitSeason(base string) (int, bool) {
-	if m := cjkSeasonOnlyRe.FindStringSubmatch(base); len(m) > 1 {
+	if m := cjkStrictSeasonOnlyRe.FindStringSubmatch(base); len(m) > 1 {
 		season, err := strconv.Atoi(m[1])
 		if err == nil {
 			return season, true
 		}
 	}
-	if m := cjkNumSeasonRe.FindStringSubmatch(base); len(m) > 1 {
+	if m := cjkStrictNumSeasonRe.FindStringSubmatch(base); len(m) > 1 {
 		if season := parseChineseNumeralSeason(m[1]); season > 0 {
-			return season, true
-		}
-	}
-	if m := seasonOnlyRe.FindStringSubmatch(base); len(m) > 1 {
-		season, err := strconv.Atoi(m[1])
-		if err == nil {
 			return season, true
 		}
 	}
 	if m := ordinalSeasonRe.FindStringSubmatch(base); len(m) > 1 {
 		season, err := strconv.Atoi(m[1])
 		if err == nil && season > 0 {
+			return season, true
+		}
+	}
+	if m := seasonOnlyRe.FindStringSubmatch(base); len(m) > 1 {
+		season, err := strconv.Atoi(m[1])
+		if err == nil {
 			return season, true
 		}
 	}
@@ -450,6 +520,12 @@ func extractSeasonEpisode(base string) (int, int, bool) {
 	}
 
 	if m := seasonEpisodeNoERe.FindStringSubmatch(base); len(m) > 2 {
+		season, _ := strconv.Atoi(m[1])
+		episode, _ := strconv.Atoi(m[2])
+		return season, episode, true
+	}
+
+	if m := seasonXEpisodeRe.FindStringSubmatch(base); len(m) > 2 {
 		season, _ := strconv.Atoi(m[1])
 		episode, _ := strconv.Atoi(m[2])
 		return season, episode, true
@@ -473,13 +549,44 @@ func extractSeasonEpisode(base string) (int, int, bool) {
 	if m := explicitEpisodeRe.FindStringSubmatch(base); len(m) > 1 {
 		episode, _ = strconv.Atoi(m[1])
 		hasEpisode = true
+	} else if m := cjkEpisodeRangeRe.FindStringSubmatch(base); len(m) > 2 {
+		startEp, _ := strconv.Atoi(m[1])
+		endEp, _ := strconv.Atoi(m[2])
+		if startEp > 0 && endEp > startEp && endEp-startEp <= 3 {
+			episode = startEp
+			hasEpisode = true
+		}
 	} else if m := cjkEpisodeRe.FindStringSubmatch(base); len(m) > 1 {
 		episode, _ = strconv.Atoi(m[1])
 		hasEpisode = true
+	} else if m := cjkNumEpisodeRe.FindStringSubmatch(base); len(m) > 1 {
+		if ep := parseChineseNumeralSeason(m[1]); ep > 0 {
+			episode = ep
+			hasEpisode = true
+		}
 	} else if ep, ok := extractStandaloneCJKEpisode(base); ok {
 		episode, hasEpisode = ep, true
-	} else if ep, ok := extractLooseEpisodeBeforeTechnicalTags(base); ok {
-		episode, hasEpisode = ep, true
+	} else {
+		// 先剥离完整播出日期（如 2024.11.07 / 2024-11-07 / 2024年11月07日 / 20241107），避免日期末尾的日份被误当成散装集号 E07
+		noDateBase := airDateSepRe.ReplaceAllString(base, " ")
+		noDateBase = airDateCJKRe.ReplaceAllString(noDateBase, " ")
+		noDateBase = airDate8Re.ReplaceAllString(noDateBase, " ")
+		if ep, ok := extractLooseEpisodeBeforeTechnicalTags(noDateBase); ok {
+			episode, hasEpisode = ep, true
+		}
+	}
+
+	// 处理“第X期”：
+	// - 若没有显式季号但已有其它集号（如日漫 “[某某番 第三期][08]”），则“第X期”作为季号；
+	// - 否则（如综艺 “再见爱人.第4季.第03期上” 或 “种地吧.第1期上”），“第X期”作为集号。
+	if periodNum, _ := extractCJKPeriodNumber(base); periodNum > 0 {
+		if !hasSeason && hasEpisode {
+			explicitSeason = periodNum
+			hasSeason = true
+		} else if !hasEpisode {
+			episode = periodNum
+			hasEpisode = true
+		}
 	}
 
 	if hasEpisode {
@@ -532,30 +639,291 @@ func seasonDirectoryNumber(name string) (int, bool) {
 	return 0, false
 }
 
+func extractMultiEpisodeEnd(base string, startEp int) int {
+	if startEp <= 0 {
+		return 0
+	}
+	isXFormat := false
+	loc := seasonEpisodeRe.FindStringIndex(base)
+	if len(loc) == 0 {
+		loc = seasonXEpisodeRe.FindStringIndex(base)
+		isXFormat = len(loc) > 0
+	}
+	if len(loc) == 0 {
+		loc = explicitEpisodeRe.FindStringIndex(base)
+	}
+	if len(loc) == 0 {
+		if m := cjkEpisodeRangeRe.FindStringSubmatch(base); len(m) > 2 {
+			s, _ := strconv.Atoi(m[1])
+			e, _ := strconv.Atoi(m[2])
+			if s == startEp && e > s && e-s <= 3 {
+				return e
+			}
+		}
+		return 0
+	}
+	pos := loc[1]
+	// explicitEpisodeRe / seasonXEpisodeRe may include a single trailing delimiter; step back so tail markers match.
+	if pos > 0 && pos <= len(base) {
+		switch base[pos-1] {
+		case '-', '~', '&', '+', 'x', 'X':
+			pos--
+		}
+	}
+	endEp := startEp
+	for pos < len(base) {
+		sub := multiEpisodeTailRe.FindStringSubmatchIndex(base[pos:])
+		if len(sub) < 4 {
+			if isXFormat {
+				sub = multiEpisodeXTailRe.FindStringSubmatchIndex(base[pos:])
+			} else {
+				sub = multiEpisodeBareTailRe.FindStringSubmatchIndex(base[pos:])
+			}
+		}
+		if len(sub) < 4 {
+			break
+		}
+		nextEp, err := strconv.Atoi(base[pos+sub[2] : pos+sub[3]])
+		if err != nil || nextEp <= endEp || nextEp > startEp+4 {
+			break
+		}
+		endEp = nextEp
+		pos += sub[3]
+	}
+	if endEp > startEp {
+		return endEp
+	}
+	return 0
+}
+
+// parseBareNumericEpisode parses bare numeric filenames such as "01.mp4", "12.mkv", "005.mp4", "14v2.mkv",
+// or leading numeric filenames followed immediately by technical tags such as "03.1080p.NF.WEB-DL.mkv"
+// when the caller already knows the file lives in a TV/season directory context.
+func parseBareNumericEpisode(fileName string) (int, bool) {
+	stem := strings.TrimSpace(stripKnownMediaExtension(fileName))
+	if m := bareNumericEpisodeRe.FindStringSubmatch(stem); len(m) >= 2 {
+		ep, err := strconv.Atoi(m[1])
+		if err != nil || ep <= 0 || ep > 999 || ep == 480 || ep == 720 {
+			return 0, false
+		}
+		return ep, true
+	}
+	if m := leadingNumericBeforeTechRe.FindStringSubmatch(stem); len(m) >= 3 {
+		ep, err := strconv.Atoi(m[1])
+		if err != nil || ep <= 0 || ep > 999 || ep == 264 || ep == 265 || ep == 480 || ep == 720 {
+			return 0, false
+		}
+		restFields := strings.Fields(normalizeLooseSeparators(m[2]))
+		if len(restFields) > 0 && (isTechnicalStartToken(restFields[0]) || isQualityOrCodecToken(restFields[0])) {
+			return ep, true
+		}
+	}
+	return 0, false
+}
+
+// applyBareNumericEpisode sets Episode (and fallback Season) when fileName is a bare numeric
+// episode like "01.mp4" or "14v2.mkv", and clears Title if it was just that bare episode number.
+func applyBareNumericEpisode(parsed *ParsedName, fileName string, fallbackSeason int, markSeasonExplicit bool) {
+	if parsed.Episode != 0 || ShouldSkipEpisode(*parsed) || parsed.AirDate != "" || parsed.ContentKind == ContentKindPilot {
+		return
+	}
+	ep, ok := parseBareNumericEpisode(fileName)
+	if !ok {
+		return
+	}
+	parsed.Episode = ep
+	if parsed.Season <= 0 {
+		if fallbackSeason > 0 {
+			parsed.Season = fallbackSeason
+			if markSeasonExplicit {
+				parsed.SeasonExplicit = true
+			}
+		} else {
+			parsed.Season = 1
+		}
+	}
+	if parsed.ContentKind == "" {
+		parsed.ContentKind = ContentKindMain
+	}
+	if parsed.Title != "" {
+		if m := versionedEpisodeRe.FindStringSubmatch(strings.TrimSpace(parsed.Title)); len(m) > 1 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n == ep {
+				parsed.Title = ""
+			}
+		}
+	}
+}
+
+// applyTVMiniseriesPart handles TV miniseries files whose episode is only labeled as
+// "Part 03" or "Pt.IV" (without SxxExx), mapping Part N -> S01E0N.
+func applyTVMiniseriesPart(parsed *ParsedName, fileName string) {
+	if parsed.Episode != 0 || ShouldSkipEpisode(*parsed) || parsed.AirDate != "" || parsed.ContentKind == ContentKindPilot {
+		return
+	}
+	stem := strings.TrimSpace(stripKnownMediaExtension(fileName))
+	loc := miniseriesPartRe.FindStringSubmatchIndex(stem)
+	if len(loc) < 4 {
+		return
+	}
+	num := parseEpisodePartNumber(stem[loc[2]:loc[3]])
+	if num <= 0 || num > 30 {
+		return
+	}
+	parsed.Episode = num
+	if parsed.Season <= 0 {
+		parsed.Season = 1
+	}
+	if parsed.ContentKind == "" {
+		parsed.ContentKind = ContentKindMain
+	}
+	parsed.MoviePart = ""
+	if loc[0] > 0 {
+		if cleanTitle := extractPrimaryTitle(stem[:loc[0]], parsed.Year); cleanTitle != "" {
+			parsed.Title = cleanTitle
+		}
+	}
+}
+
+// applyTrailingTVEpisode handles TV filenames that place technical tags at the front
+// and end with a bare 2-3 digit episode number (e.g. "【4K高码】三体 01.mp4").
+func applyTrailingTVEpisode(parsed *ParsedName, fileName string) {
+	if parsed.Episode != 0 || ShouldSkipEpisode(*parsed) || parsed.AirDate != "" || parsed.ContentKind == ContentKindPilot {
+		return
+	}
+	stem := strings.TrimSpace(stripKnownMediaExtension(fileName))
+	if cjkTotalOrRangeEpRe.MatchString(stem) || cjkEpisodeRangeRe.MatchString(stem) || numericRangeRe.MatchString(stem) || completeSeasonPackRe.MatchString(stem) {
+		return
+	}
+	loc := trailingTVEpisodeRe.FindStringSubmatchIndex(stem)
+	if len(loc) < 4 {
+		return
+	}
+	ep, err := strconv.Atoi(stem[loc[2]:loc[3]])
+	if err != nil || ep <= 0 || ep > 300 || ep == 264 || ep == 265 {
+		return
+	}
+	prefix := strings.TrimSpace(stem[:loc[0]])
+	if prefix == "" || (!containsCJK(prefix) && countLatinTitleWords(prefix) < 1) {
+		return
+	}
+	prefixFields := strings.Fields(normalizeLooseSeparators(prefix))
+	if len(prefixFields) > 0 && isTechnicalNumberPrefix(prefixFields[len(prefixFields)-1]) {
+		return
+	}
+	parsed.Episode = ep
+	if parsed.Season <= 0 {
+		parsed.Season = 1
+	}
+	if parsed.ContentKind == "" {
+		parsed.ContentKind = ContentKindMain
+	}
+	if parsed.Title != "" {
+		parsed.Title = stripParsedEpisodeFromTitle(parsed.Title, parsed.Season, parsed.Episode)
+	}
+}
+
+// ApplyTVPathContext enriches a parsed TV episode with parent directory season fallback
+// (when Season is not explicitly marked in the filename) and bare numeric episode filenames
+// (e.g. "漫长的季节/Season 1/01.mp4").
+func ApplyTVPathContext(parsed ParsedName, filePath string) ParsedName {
+	cleanPath := strings.TrimSpace(strings.ReplaceAll(filePath, "\\", "/"))
+	if strings.Contains(cleanPath, " / ") {
+		cleanPath = strings.ReplaceAll(cleanPath, " / ", " ")
+	}
+	fileName := filepath.Base(cleanPath)
+	dirSeason := 0
+	if !parsed.SeasonExplicit && !hasExplicitSeasonMarker(fileName) {
+		if dirSeason = parseSeasonFromPathDirs(cleanPath); dirSeason > 0 {
+			parsed.Season = dirSeason
+			parsed.SeasonExplicit = true
+		}
+	}
+	applyBareNumericEpisode(&parsed, fileName, dirSeason, dirSeason > 0)
+	applyTVMiniseriesPart(&parsed, fileName)
+	applyTrailingTVEpisode(&parsed, fileName)
+	if strings.TrimSpace(parsed.Title) == "" {
+		if dirTitle := extractShowTitleFromPathDirs(cleanPath); dirTitle != "" {
+			parsed.Title = dirTitle
+		}
+	}
+	return parsed
+}
+
+// extractShowTitleFromPathDirs backfills a missing TV title from the nearest meaningful
+// non-season ancestor directory (e.g. "오징어 게임/시즌 2/07.2160p.NF.WEB-DL.mkv" -> "오징어 게임").
+func extractShowTitleFromPathDirs(cleanPath string) string {
+	dir := filepath.Dir(cleanPath)
+	for i := 0; i < 4 && dir != "" && dir != "." && dir != "/"; i++ {
+		base := strings.TrimSpace(filepath.Base(dir))
+		parent := filepath.Dir(dir)
+		if base == "" || base == "." || base == "/" {
+			break
+		}
+		if !isSeasonDirectoryName(base) && !isGenericMediaContainerDir(base) {
+			if parsedDir := ParseMediaName(base); strings.TrimSpace(parsedDir.Title) != "" {
+				return strings.TrimSpace(parsedDir.Title)
+			}
+			cleaned := strings.TrimSpace(normalizeSeparators(removeDecorativeBrackets(stripLeadingNoise(base))))
+			if cleaned != "" && !isAllDigits(cleaned) {
+				return cleaned
+			}
+		}
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ""
+}
+
+func isGenericMediaContainerDir(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "specials", "extras", "extra", "bonus", "featurettes", "sp", "ova",
+		"tv", "tv shows", "shows", "series", "drama", "anime", "variety", "video", "videos", "media", "downloads", "download",
+		"剧集", "电视剧", "综艺", "动漫", "番剧", "电影", "纪录片", "下载", "待整理":
+		return true
+	default:
+		return false
+	}
+}
+
 func hasExplicitSeasonMarker(name string) bool {
 	return seasonEpisodeRe.MatchString(name) ||
 		seasonEpisodeNoERe.MatchString(name) ||
+		seasonXEpisodeRe.MatchString(name) ||
 		seasonOnlyRe.MatchString(name) ||
 		ordinalSeasonRe.MatchString(name) ||
 		cjkSeasonEpisodeRe.MatchString(name) ||
 		cjkSeasonEpisodeReRev.MatchString(name) ||
-		cjkSeasonOnlyRe.MatchString(name) ||
-		cjkNumSeasonRe.MatchString(name)
+		cjkStrictSeasonOnlyRe.MatchString(name) ||
+		cjkStrictNumSeasonRe.MatchString(name)
 }
 
-// hasExplicitEpisodeMarker 判断文件名里是否显式写了集号（E01 / EP01 / 第1集，含 E00）。
+// hasExplicitEpisodeMarker 判断文件名里是否显式写了集号（E01 / EP01 / 第1集 / 第1期，含 E00）。
 // 与 hasExplicitSeasonMarker 分开，是因为 S03 这类只有季号的名称不是单集文件。
 func hasExplicitEpisodeMarker(name string) bool {
+	if m := cjkEpisodeRangeRe.FindStringSubmatch(name); len(m) > 2 {
+		s, _ := strconv.Atoi(m[1])
+		e, _ := strconv.Atoi(m[2])
+		if s > 0 && e > s && e-s <= 3 {
+			return true
+		}
+	}
 	return seasonEpisodeRe.MatchString(name) ||
 		seasonEpisodeNoERe.MatchString(name) ||
+		seasonXEpisodeRe.MatchString(name) ||
 		cjkSeasonEpisodeRe.MatchString(name) ||
 		cjkSeasonEpisodeReRev.MatchString(name) ||
 		explicitEpisodeRe.MatchString(name) ||
-		cjkEpisodeRe.MatchString(name)
+		cjkEpisodeRe.MatchString(name) ||
+		cjkNumEpisodeRe.MatchString(name) ||
+		cjkPeriodNumRe.MatchString(name) ||
+		cjkPeriodChineseRe.MatchString(name)
 }
 
 // isEpisodeName 判断文件名能否按剧集处理。
-// 除常规 S01E01 之外，季 0（S00 特典）与集 0（E00 先导/预告）也算剧集：
+// 除常规 S01E01 之外，季 0（S00 特典）与集 0（E00 先导/预告）以及纯日期综艺也算剧集：
 // 若把它们当电影，整理器会拿综艺/剧集的名称去查 TMDB 电影，查不到后
 // 报「tmdb no movie match」，整批记录为失败。
 func isEpisodeName(name string) bool {
@@ -566,6 +934,12 @@ func isEpisodeName(name string) bool {
 // 与「S03E00 这种显式集号」，避免调用方重复解析文件名。
 func isParsedEpisode(parsed ParsedName, name string) bool {
 	if parsed.Episode > 0 {
+		return true
+	}
+	if parsed.AirDate != "" {
+		return true
+	}
+	if parsed.ContentKind == ContentKindPilot {
 		return true
 	}
 	return parsed.Season > 0 && hasExplicitEpisodeMarker(name)
@@ -594,6 +968,10 @@ func normalizeEpisodeSuffix(kind, number string) string {
 	switch kind {
 	case "part":
 		kind = "Part"
+	case "cd":
+		kind = "CD"
+	case "disc", "disk":
+		kind = "Disc"
 	case "extra":
 		kind = "Extra"
 	case "special":
@@ -698,10 +1076,12 @@ func extractBracketedAnimeEpisode(base string) (int, bool) {
 		if techIdx >= len(restFields) {
 			continue
 		}
-		if isNumericUnitToken(restFields[techIdx]) {
+		nextBracketed := strings.HasPrefix(rest, "[") || strings.HasPrefix(rest, "【") || strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "（")
+		if isNumericUnitToken(restFields[techIdx]) && !(nextBracketed && strings.EqualFold(strings.Trim(restFields[techIdx], "_.-[]()（）【】《》=+@!！"), "gb")) {
 			continue
 		}
-		if isTechnicalStartToken(restFields[techIdx]) || isFansubTailToken(restFields[techIdx]) {
+		if isTechnicalStartToken(restFields[techIdx]) || isFansubTailToken(restFields[techIdx]) ||
+			(techIdx+1 < len(restFields) && (isTechnicalStartToken(restFields[techIdx+1]) || isFansubTailToken(restFields[techIdx+1]))) {
 			return ep, true
 		}
 	}
@@ -826,6 +1206,7 @@ func isTechnicalStartToken(token string) bool {
 	case "bd", "4k", "8k", "uhd", "2160p", "1080p", "720p", "480p",
 		"web", "webdl", "webrip", "hdtv", "bluray", "bdrip", "bdremux", "tvrip", "dvdrip",
 		"hevc", "avc", "av1", "x264", "x265", "h264", "h265",
+		"ma10p", "hi10p", "ma444p", "hi444p", "hi444pp",
 		"mp4", "mkv", "avi", "ts", "10bit", "8bit", "12bit",
 		"baha", "bilibili", "bglobal", "crunchyroll", "cr", "nf", "netflix", "amzn", "abema", "sentai", "hidive":
 		return true
@@ -860,10 +1241,12 @@ func extractTitle(base, clean string, season, episode, year int) string {
 	title = qualityTokenRe.ReplaceAllString(title, " ")
 	title = seasonEpisodeRe.ReplaceAllString(title, " ")
 	title = seasonEpisodeNoERe.ReplaceAllString(title, " ")
+	title = seasonXEpisodeRe.ReplaceAllString(title, " ")
 	title = seasonOnlyRe.ReplaceAllString(title, " ")
 	title = ordinalSeasonRe.ReplaceAllString(title, " ")
 	title = explicitEpisodeRe.ReplaceAllString(title, " ")
 	title = cjkEpisodeRe.ReplaceAllString(title, " ")
+	title = cjkNumEpisodeRe.ReplaceAllString(title, " ")
 	title = cjkSeasonEpisodeRe.ReplaceAllString(title, " ")
 	title = cjkSeasonEpisodeReRev.ReplaceAllString(title, " ")
 	title = cjkSeasonOnlyRe.ReplaceAllString(title, " ")
@@ -926,10 +1309,11 @@ func stripParsedEpisodeFromTitle(title string, season, episode int) string {
 		return title
 	}
 	last := strings.Trim(words[len(words)-1], "_.-[]()（）【】《》=+@!！")
-	if !isAllDigits(last) {
+	m := versionedEpisodeRe.FindStringSubmatch(last)
+	if len(m) < 2 {
 		return title
 	}
-	n, _ := strconv.Atoi(last)
+	n, _ := strconv.Atoi(m[1])
 	if n != episode {
 		return title
 	}
@@ -944,7 +1328,17 @@ func extractPrimaryTitle(base string, year int) string {
 	}
 
 	prefix = removeDecorativeBrackets(prefix)
+	if raw := strings.Trim(strings.TrimSpace(prefix), "._ "); hyphenNumericTitleRe.MatchString(raw) {
+		return raw
+	}
+	// 保留 "K-ON!" / "X-Men" / "WALL-E" / "S.H.I.E.L.D." 这类单字母连字符或点分缩写英文片名，防止拆开后被当成噪声丢弃
+	preservedSingleHyphen := singleLetterHyphenRe.MatchString(prefix) || dottedAcronymRe.MatchString(prefix)
 	prefix = normalizeSeparators(prefix)
+	if preservedSingleHyphen && !containsCJK(prefix) {
+		if title := leadingLatinTitleKeepLeadingSingle(prefix); title != "" {
+			return title
+		}
+	}
 	prefix = stripLeadingNoise(prefix)
 	prefix = removeNoiseWordsFromTitle(prefix)
 	prefix = stripLeadingTitleLabels(prefix)
@@ -958,7 +1352,73 @@ func extractPrimaryTitle(base string, year int) string {
 	if title := leadingLatinTitle(prefix); title != "" {
 		return title
 	}
+	if title := leadingUnicodeTitle(prefix); title != "" {
+		return title
+	}
 	return ""
+}
+
+func hasNonASCIILetter(s string) bool {
+	for _, r := range s {
+		if r > 127 && unicode.IsLetter(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func leadingUnicodeTitle(s string) string {
+	var tokens []string
+	for _, raw := range strings.Fields(s) {
+		token := strings.Trim(raw, "_.-[]()（）【】《》=+@!！")
+		if token == "" || isTitleNoiseToken(token) || isSubtitleOrLanguageToken(token) || isQualityOrCodecToken(token) {
+			if len(tokens) > 0 {
+				break
+			}
+			continue
+		}
+		if hasNonASCIILetter(token) {
+			tokens = append(tokens, token)
+			continue
+		}
+		if len(tokens) > 0 {
+			break
+		}
+	}
+	return strings.Join(tokens, " ")
+}
+
+func leadingLatinTitleKeepLeadingSingle(s string) string {
+	fields := strings.Fields(s)
+	var tokens []string
+	for i, raw := range fields {
+		w := strings.Trim(raw, "_.-[]()（）【】《》=+@!！")
+		if w == "" || isQualityOrCodecToken(w) || isSubtitleOrLanguageToken(w) {
+			if len(tokens) > 0 {
+				break
+			}
+			continue
+		}
+		if len([]rune(w)) == 1 && hasASCIILetter(w) &&
+			((i+1 < len(fields) && hasASCIILetter(fields[i+1])) || (len(tokens) > 0 && hasASCIILetter(tokens[len(tokens)-1]))) {
+			tokens = append(tokens, w)
+			continue
+		}
+		if isTitleNoiseToken(w) {
+			if len(tokens) > 0 {
+				break
+			}
+			continue
+		}
+		if hasASCIILetter(w) || isAllDigits(w) {
+			tokens = append(tokens, w)
+			continue
+		}
+		if len(tokens) > 0 {
+			break
+		}
+	}
+	return strings.Join(tokens, " ")
 }
 
 func leadingNumericTitle(s string, year int) string {
@@ -975,14 +1435,52 @@ func leadingNumericTitle(s string, year int) string {
 			return ""
 		}
 	}
-	return token
+	if len(fields) == 1 {
+		return token
+	}
+	// 如 "2001 A Space Odyssey" / "86 Eighty Six"：保留数字开头的完整英文片名，防止把片名截成 "2001"
+	tokens := []string{token}
+	for i := 1; i < len(fields); i++ {
+		w := strings.Trim(fields[i], "_.-[]()（）【】《》=+@!！")
+		if w == "" || isQualityOrCodecToken(w) || isSubtitleOrLanguageToken(w) {
+			break
+		}
+		lower := strings.ToLower(w)
+		if isTitleNoiseToken(w) {
+			if (lower == "a" || lower == "i") && i+1 < len(fields) && hasASCIILetter(fields[i+1]) && !isTitleNoiseToken(fields[i+1]) {
+				tokens = append(tokens, w)
+				continue
+			}
+			if isLatinTitleContinuationAfter(w, tokens[len(tokens)-1]) {
+				tokens = append(tokens, w)
+				continue
+			}
+			break
+		}
+		if hasASCIILetter(w) || isAllDigits(w) {
+			tokens = append(tokens, w)
+			continue
+		}
+		break
+	}
+	return strings.Join(tokens, " ")
 }
 
 func titlePrefix(base string, year int) string {
 	base = stripLeadingPrefixTags(base)
 	cut := len(base)
-	for _, re := range []*regexp.Regexp{seasonEpisodeRe, seasonEpisodeNoERe, seasonOnlyRe, cjkSeasonEpisodeRe, cjkSeasonEpisodeReRev, cjkSeasonOnlyRe, cjkEpisodeRe, explicitEpisodeRe, qualityTokenRe} {
+	for _, re := range []*regexp.Regexp{
+		seasonEpisodeRe, seasonEpisodeNoERe, seasonXEpisodeRe, ordinalSeasonRe, seasonOnlyRe,
+		cjkSeasonEpisodeRe, cjkSeasonEpisodeReRev, cjkSeasonOnlyRe, cjkStrictNumSeasonRe, cjkEpisodeRangeRe, cjkEpisodeRe, cjkNumEpisodeRe,
+		cjkPeriodNumRe, cjkPeriodChineseRe,
+		explicitEpisodeRe, airDateSepRe, airDateCJKRe, airDate8Re, qualityTokenRe,
+	} {
 		if loc := re.FindStringIndex(base); len(loc) > 0 && loc[0] < cut {
+			cut = loc[0]
+		}
+	}
+	for _, re := range []*regexp.Regexp{pilotKeywordRe, cjkVariantRe, ovaOadRe} {
+		if loc := re.FindStringIndex(base); len(loc) > 0 && loc[0] > 0 && loc[0] < cut {
 			cut = loc[0]
 		}
 	}
@@ -1027,6 +1525,9 @@ func stripLeadingNoise(s string) string {
 		if m := leadingSitePrefixRe.FindString(s); m != "" {
 			s = strings.TrimSpace(s[len(m):])
 		}
+		if m := leadingPromoBannerRe.FindString(s); m != "" {
+			s = strings.TrimSpace(s[len(m):])
+		}
 		if before == s {
 			return s
 		}
@@ -1035,16 +1536,18 @@ func stripLeadingNoise(s string) string {
 
 func extractLeadingBookTitle(s string) string {
 	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(s, "《") {
-		return ""
-	}
-	end := strings.Index(s, "》")
-	if end <= 0 {
-		return ""
-	}
-	title := strings.TrimSpace(s[len("《"):end])
-	if containsCJK(title) && !isNoiseWord(title) {
-		return title
+	for _, pair := range [][2]string{{"《", "》"}, {"『", "』"}, {"「", "」"}} {
+		if !strings.HasPrefix(s, pair[0]) {
+			continue
+		}
+		end := strings.Index(s, pair[1])
+		if end <= len(pair[0]) {
+			continue
+		}
+		title := strings.TrimSpace(s[len(pair[0]):end])
+		if containsCJK(title) && !isNoiseWord(title) {
+			return title
+		}
 	}
 	return ""
 }
@@ -1078,7 +1581,7 @@ func removeDecorativeBrackets(s string) string {
 		return " "
 	})
 	return angleBracketRe.ReplaceAllStringFunc(s, func(match string) string {
-		return " " + strings.Trim(match, "《》") + " "
+		return " " + strings.Trim(match, "《》『』「」") + " "
 	})
 }
 
@@ -1122,12 +1625,21 @@ func isDecorativeBracketContent(s string) bool {
 			return true
 		}
 	}
-	decorative := []string{"测试", "新片", "新番", "港片", "美剧", "新剧", "修正", "重制", "导演剪辑", "典藏", "收藏版", "sp", "ova", "bdmv", "imax", "4k", "3d", "remux"}
+	decorative := []string{
+		"测试", "新片", "新番", "港片", "美剧", "新剧", "修正", "重制", "导演剪辑", "典藏", "收藏版",
+		"sp", "ova", "bdmv", "imax", "4k", "3d", "remux",
+		"无广告", "无水印", "无台标", "纯净版", "纯净", "极速", "独家", "抢先", "全网首发", "全网最快",
+		"完整版", "高码率", "无删减", "未删减", "高清版", "超清版", "蓝光", "首发", "热播推荐", "强烈推荐",
+		"精校中字", "官中", "生肉", "熟肉", "中字", "双语", "国语", "粤语", "韩语", "日语",
+	}
 	lower := strings.ToLower(s)
 	for _, token := range decorative {
 		if lower == token {
 			return true
 		}
+	}
+	if strings.Contains(lower, "www.") || strings.Contains(lower, ".com") || strings.Contains(lower, ".org") || strings.Contains(lower, ".net") || strings.Contains(lower, "公众号") || strings.HasSuffix(s, "字幕组") || strings.HasSuffix(s, "压制组") {
+		return true
 	}
 	return false
 }
@@ -1135,8 +1647,13 @@ func isDecorativeBracketContent(s string) bool {
 func removeNoiseWordsFromTitle(s string) string {
 	words := strings.Fields(s)
 	out := make([]string, 0, len(words))
-	for _, word := range words {
+	for i, word := range words {
 		if isLeadingTitleLabel(word) || isTitleNoiseToken(word) || isSubtitleOrLanguageToken(word) {
+			lower := strings.ToLower(strings.Trim(word, "_.-[]()（）【】《》=+@!！"))
+			if (lower == "a" || lower == "i") && i+1 < len(words) && hasASCIILetter(words[i+1]) && !isTitleNoiseToken(words[i+1]) {
+				out = append(out, word)
+				continue
+			}
 			if len(out) > 0 && isLatinTitleContinuationAfter(word, out[len(out)-1]) {
 				out = append(out, word)
 			}
@@ -1176,9 +1693,15 @@ func leadingCJKTitle(s string) string {
 
 func leadingLatinTitle(s string) string {
 	var tokens []string
-	for _, token := range strings.Fields(s) {
-		token = strings.Trim(token, "_.-[]()（）【】《》=+@!！")
+	fields := strings.Fields(s)
+	for i, raw := range fields {
+		token := strings.Trim(raw, "_.-[]()（）【】《》=+@!！")
 		if token == "" || isTitleNoiseToken(token) || isSubtitleOrLanguageToken(token) || isAllDigits(token) || isQualityOrCodecToken(token) {
+			lower := strings.ToLower(token)
+			if (lower == "a" || lower == "i") && i+1 < len(fields) && hasASCIILetter(fields[i+1]) && !isTitleNoiseToken(fields[i+1]) {
+				tokens = append(tokens, token)
+				continue
+			}
 			if len(tokens) > 0 && isLatinTitleContinuationAfter(token, tokens[len(tokens)-1]) {
 				tokens = append(tokens, token)
 				continue
@@ -1549,8 +2072,10 @@ func parseHDRFormats(lower string) []string {
 	if containsWord(lower, "dovi") || containsWord(lower, "dv") || strings.Contains(lower, "dolby vision") {
 		formats = append(formats, "Dolby Vision")
 	}
-	if containsWord(lower, "hdr10+") || strings.Contains(lower, "hdr10 plus") {
+	if containsWord(lower, "hdr10+") || strings.Contains(lower, "hdr10 plus") || containsWord(lower, "hdr10plus") {
 		formats = append(formats, "HDR10+")
+	} else if strings.Contains(lower, "hdr vivid") || strings.Contains(lower, "hdr.vivid") || strings.Contains(lower, "hdr-vivid") {
+		formats = append(formats, "HDR Vivid")
 	} else if containsWord(lower, "hdr10") {
 		formats = append(formats, "HDR10")
 	} else if containsWord(lower, "hlg") {
@@ -1567,15 +2092,18 @@ func parseAudioCodecs(lower string) []string {
 	var codecs []string
 	hasAtmos := containsWord(lower, "atmos") || strings.Contains(lower, "全景声")
 	hasDTSX := strings.Contains(lower, "dts:x") || strings.Contains(lower, "dts-x") || strings.Contains(lower, "dts x")
+	hasDTSHD := !hasDTSX && (strings.Contains(lower, "dts hd ma") || strings.Contains(lower, "dts-hd ma") || strings.Contains(lower, "dts.hd ma") || strings.Contains(lower, "dts-hd.ma") || strings.Contains(lower, "dts.hd.ma") || strings.Contains(lower, "dts hd") || strings.Contains(lower, "dts-hd") || strings.Contains(lower, "dts.hd"))
 	hasTrueHDAtmos := containsWord(lower, "truehd") && hasAtmos
-	hasDDPAtmos := (containsWord(lower, "ddp") || containsWord(lower, "eac3") || strings.Contains(lower, "e ac3")) && hasAtmos
+	hasDDP := containsWord(lower, "ddp") || strings.Contains(lower, "ddp2") || strings.Contains(lower, "ddp5") || strings.Contains(lower, "ddp7") || strings.Contains(lower, "dd+")
+	hasEAC3 := containsWord(lower, "eac3") || strings.Contains(lower, "e ac3") || strings.Contains(lower, "e-ac3")
+	hasDDPAtmos := (hasDDP || hasEAC3) && hasAtmos
 	if hasDTSX {
 		codecs = append(codecs, "DTS:X")
 	}
 	if hasTrueHDAtmos {
 		codecs = append(codecs, "TrueHD Atmos")
 	}
-	if !hasDTSX && (strings.Contains(lower, "dts hd ma") || strings.Contains(lower, "dts-hd ma") || strings.Contains(lower, "dts.hd ma") || strings.Contains(lower, "dts hd") || strings.Contains(lower, "dts-hd") || strings.Contains(lower, "dts.hd")) {
+	if hasDTSHD {
 		codecs = append(codecs, "DTS-HD MA")
 	} else if !hasDTSX && containsWord(lower, "dts") {
 		codecs = append(codecs, "DTS")
@@ -1586,18 +2114,21 @@ func parseAudioCodecs(lower string) []string {
 	if hasDDPAtmos {
 		codecs = append(codecs, "DDP Atmos")
 	}
-	if !hasDDPAtmos && (containsWord(lower, "ddp") || strings.Contains(lower, "ddp5") || strings.Contains(lower, "ddp7") || strings.Contains(lower, "dd+")) {
+	if !hasDDPAtmos && hasDDP {
 		codecs = append(codecs, "DDP")
-	} else if containsWord(lower, "dd") || strings.Contains(lower, "dd5") || strings.Contains(lower, "dd7") {
+	} else if !hasDDP && (containsWord(lower, "dd") || strings.Contains(lower, "dd2") || strings.Contains(lower, "dd5") || strings.Contains(lower, "dd7")) {
 		codecs = append(codecs, "DD")
 	}
-	if !hasDDPAtmos && (containsWord(lower, "eac3") || strings.Contains(lower, "e ac3")) {
+	if !hasDDPAtmos && !hasDDP && hasEAC3 {
 		codecs = append(codecs, "E-AC3")
+	}
+	if containsWord(lower, "flac") {
+		codecs = append(codecs, "FLAC")
 	}
 	if containsWord(lower, "aac") {
 		codecs = append(codecs, "AAC")
 	}
-	if containsWord(lower, "ac3") {
+	if containsWord(lower, "ac3") && !hasEAC3 {
 		codecs = append(codecs, "AC3")
 	}
 	if containsWord(lower, "opus") {
@@ -1605,12 +2136,6 @@ func parseAudioCodecs(lower string) []string {
 	}
 	if hasAtmos && !hasTrueHDAtmos && !hasDDPAtmos {
 		codecs = append(codecs, "Atmos")
-	}
-	if containsWord(lower, "dts") && !hasDTSX {
-		codecs = append(codecs, "DTS")
-	}
-	if containsWord(lower, "dd") {
-		codecs = append(codecs, "DD")
 	}
 	return uniqueStrings(codecs)
 }
@@ -1627,7 +2152,7 @@ func parseAudioChannels(lower string) string {
 
 func parseAudioLanguages(base string) []string {
 	var langs []string
-	if strings.Contains(base, "国英") || strings.Contains(base, "国语") || strings.Contains(base, "普通话") || strings.Contains(base, "国语") || strings.Contains(base, "公映国语") {
+	if strings.Contains(base, "国英") || strings.Contains(base, "国粤") || strings.Contains(base, "国台") || strings.Contains(base, "国日") || strings.Contains(base, "国语") || strings.Contains(base, "普通话") || strings.Contains(base, "公映国语") {
 		langs = append(langs, "国语")
 	}
 	if strings.Contains(base, "粤语") || strings.Contains(base, "粤") {
@@ -1672,7 +2197,7 @@ func parseColorDepth(lower string) string {
 	switch {
 	case colorBit12Re.MatchString(lower):
 		return "12-bit"
-	case colorBit10Re.MatchString(lower):
+	case colorBit10Re.MatchString(lower) || containsWord(lower, "ma10p") || containsWord(lower, "hi10p"):
 		return "10-bit"
 	case colorBit8Re.MatchString(lower):
 		return "8-bit"
@@ -1720,24 +2245,29 @@ func containsDolbyVisionProfile(lower, profile string) bool {
 }
 
 func parseReleaseGroup(base string) string {
-	base = tmdbTagRe.ReplaceAllString(base, "")
-	base = bracketRe.ReplaceAllString(base, "")
-	idx := strings.LastIndex(base, "-")
-	if idx < 0 || idx == len(base)-1 {
-		return ""
+	raw := strings.TrimSpace(tmdbTagRe.ReplaceAllString(base, ""))
+	cleaned := bracketRe.ReplaceAllString(raw, "")
+	if idx := strings.LastIndex(cleaned, "-"); idx >= 0 && idx < len(cleaned)-1 {
+		group := strings.TrimSpace(cleaned[idx+1:])
+		if dot := strings.Index(group, "."); dot > 0 {
+			group = group[:dot]
+		}
+		if group != "" && !strings.Contains(group, " ") && !isAllDigits(group) {
+			switch strings.ToLower(group) {
+			case "dl", "hd", "web", "bluray", "bdrip", "dts", "hevc", "x264", "x265":
+			default:
+				return safe115Name(group)
+			}
+		}
 	}
-	group := strings.TrimSpace(base[idx+1:])
-	if dot := strings.Index(group, "."); dot > 0 {
-		group = group[:dot]
+	// 番剧/字幕组前置方括号发布组（如 "[VCB-Studio] Frieren [01]..."）
+	if content, end, ok := leadingBracket(raw); ok && end < len(raw) && strings.TrimSpace(raw[end:]) != "" {
+		content = strings.TrimSpace(content)
+		if content != "" && !strings.Contains(content, " ") && !isYearToken(content) && !isDecorativeBracketContent(content) && !isAllDigits(content) && !cjkEpisodeRe.MatchString(content) && !cjkSeasonEpisodeRe.MatchString(content) && !qualityTokenRe.MatchString(content) {
+			return safe115Name(content)
+		}
 	}
-	if group == "" || strings.Contains(group, " ") {
-		return ""
-	}
-	switch strings.ToLower(group) {
-	case "dl", "hd", "web", "bluray", "bdrip", "dts", "hevc", "x264", "x265":
-		return ""
-	}
-	return safe115Name(group)
+	return ""
 }
 
 func isWordDelimiter(r rune) bool {

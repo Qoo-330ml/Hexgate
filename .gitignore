@@ -40,8 +40,13 @@ test_real_config.yaml
 /plugins/downloaders/
 # Local plugin build binaries
 /drivers/115/115
+/drivers/123pan/123pan
+/drivers/alipan/alipan
+/drivers/cloud189/cloud189
+/drivers/guangyapan/guangyapan
 /drivers/openlist/openlist
 /drivers/webdav/webdav
+/sources/anime/anime
 /sources/http/http
 /sources/pansou/pansou
 /sources/pt/pt

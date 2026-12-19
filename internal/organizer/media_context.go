@@ -156,17 +156,20 @@ func ancestorSeasonDirNumber(node *treeNode) (int, bool) {
 // preferring an explicit ancestor season directory (e.g. "Season 2") and otherwise
 // falling back to the locked MediaContext.SeasonNumber.
 func applySeasonFallback(node *treeNode, parsed ParsedName, mediaContext MediaContext) ParsedName {
-	if parsed.SeasonExplicit || hasExplicitSeasonMarker(nodeNameOrEmpty(node)) {
-		return parsed
+	fileName := nodeNameOrEmpty(node)
+	dirSeason, hasDirSeason := ancestorSeasonDirNumber(node)
+	if !parsed.SeasonExplicit && !hasExplicitSeasonMarker(fileName) {
+		if hasDirSeason && dirSeason > 0 {
+			parsed.Season = dirSeason
+			parsed.SeasonExplicit = true
+		} else if mediaContext.SeasonNumber != nil && *mediaContext.SeasonNumber > 0 && parsed.Season <= 1 {
+			parsed.Season = *mediaContext.SeasonNumber
+		}
 	}
-	if dirSeason, ok := ancestorSeasonDirNumber(node); ok && dirSeason > 0 {
-		parsed.Season = dirSeason
-		parsed.SeasonExplicit = true
-		return parsed
-	}
-	if mediaContext.SeasonNumber != nil && *mediaContext.SeasonNumber > 0 && parsed.Season <= 1 {
-		parsed.Season = *mediaContext.SeasonNumber
-		return parsed
+	if hasDirSeason || mediaContext.MediaType == "tv" {
+		applyBareNumericEpisode(&parsed, fileName, dirSeason, hasDirSeason && dirSeason > 0)
+		applyTVMiniseriesPart(&parsed, fileName)
+		applyTrailingTVEpisode(&parsed, fileName)
 	}
 	return parsed
 }

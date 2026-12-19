@@ -22,16 +22,17 @@ var tmdbAPIHosts = []string{
 }
 
 type TMDBClient struct {
-	apiKey          string
-	language        string
-	region          string
-	client          *http.Client
-	activeHost      string
-	cacheMu         sync.RWMutex
-	cache           map[tmdbSearchCacheKey]tmdbSearchCacheEntry
-	metadataCache   map[string]*metadataDetails
-	episodeCache    map[string]*episodeMetadata
-	personNameCache map[int]string
+	apiKey              string
+	language            string
+	region              string
+	client              *http.Client
+	activeHost          string
+	cacheMu             sync.RWMutex
+	cache               map[tmdbSearchCacheKey]tmdbSearchCacheEntry
+	seasonEpisodesCache map[string][]TMDBEpisodeSummary
+	metadataCache       map[string]*metadataDetails
+	episodeCache        map[string]*episodeMetadata
+	personNameCache     map[int]string
 }
 
 type TMDBMatch struct {
@@ -49,11 +50,18 @@ type TMDBMatch struct {
 	Seasons          []TMDBSeasonSummary
 }
 
+type TMDBEpisodeSummary struct {
+	Number  int
+	Name    string
+	AirDate string
+}
+
 type TMDBSeasonSummary struct {
 	Number       int
 	Name         string
 	AirDateYear  int
 	EpisodeCount int
+	Episodes     []TMDBEpisodeSummary
 }
 
 type tmdbSearchCacheKey struct {
@@ -279,7 +287,13 @@ func cloneTMDBMatch(match *TMDBMatch) *TMDBMatch {
 	}
 	cloned := *match
 	if match.Seasons != nil {
-		cloned.Seasons = append([]TMDBSeasonSummary(nil), match.Seasons...)
+		cloned.Seasons = make([]TMDBSeasonSummary, len(match.Seasons))
+		for i, s := range match.Seasons {
+			if s.Episodes != nil {
+				s.Episodes = append([]TMDBEpisodeSummary(nil), s.Episodes...)
+			}
+			cloned.Seasons[i] = s
+		}
 	}
 	if match.GenreIDs != nil {
 		cloned.GenreIDs = append([]int(nil), match.GenreIDs...)

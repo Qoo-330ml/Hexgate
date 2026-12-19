@@ -59,16 +59,27 @@ var (
 	}
 )
 
+// sanitizeSubtitleForParse neutralizes path separators in PT subtitles (e.g. "舞台纯享合集/未删减版 | 杜比音效")
+// so organizer.ParseMediaName does not treat "/" as a directory separator and drop the prefix.
+func sanitizeSubtitleForParse(sub string) string {
+	if sub == "" {
+		return ""
+	}
+	replacer := strings.NewReplacer("/", " ", "\\", " ", "|", " ", "｜", " ")
+	return strings.TrimSpace(replacer.Replace(sub))
+}
+
 // ParseCandidate extracts normalized identity and quality attributes from CandidateInput.
 func ParseCandidate(cand CandidateInput) ParsedCandidate {
 	p := organizer.ParseMediaName(cand.Title)
+	sanitizedSub := sanitizeSubtitleForParse(cand.Subtitle)
 	combined := strings.TrimSpace(cand.Title + " " + cand.Subtitle)
 	lowerCombined := strings.ToLower(combined)
 
 	season, episodes, isPack, maxEp := extractEpisodesFromText(cand.Title, cand.Subtitle, cand.SeasonHint, cand.EpisodeHint)
 	year := p.Year
-	if year == 0 && cand.Subtitle != "" {
-		year = organizer.ParseMediaName(cand.Subtitle).Year
+	if year == 0 && sanitizedSub != "" {
+		year = organizer.ParseMediaName(sanitizedSub).Year
 	}
 
 	hdrs := canonicalHDRList(p.HDRFormats)
@@ -89,6 +100,32 @@ func ParseCandidate(cand CandidateInput) ParsedCandidate {
 		releaseGroup = extractReleaseGroupFallback(cand.Title)
 	}
 
+	isVarietyExtra := false
+	variantLabel := p.VariantLabel
+	partNum := p.EpisodePartNum
+	if !isPack {
+		if p.ContentKind == organizer.ContentKindExtra {
+			// 主标题本身明确标注为衍生单集（如 Plus / Extra / Pure / VIP），绝不被副标题中的“含花絮”洗白
+			isVarietyExtra = true
+		} else if sanitizedSub != "" {
+			ps := organizer.ParseMediaName(sanitizedSub)
+			if ps.ContentKind == organizer.ContentKindExtra {
+				// 剥离“含花絮/含未播花絮/附加更版”等附带声明后，若副标题主体仍含衍生词（如“会员加更版 | 含未播花絮”），仍拦截
+				strippedSub := sanitizeSubtitleForParse(includesBonusPackRE.ReplaceAllString(cand.Subtitle, " "))
+				psStripped := organizer.ParseMediaName(strippedSub)
+				if psStripped.ContentKind == organizer.ContentKindExtra {
+					isVarietyExtra = true
+					if psStripped.VariantLabel != "" {
+						variantLabel = psStripped.VariantLabel
+					}
+				}
+			}
+			if partNum == 0 && ps.EpisodePart == "part" {
+				partNum = ps.EpisodePartNum
+			}
+		}
+	}
+
 	return ParsedCandidate{
 		TitleSegments:     extractTitleSegments(cand.Title, cand.Subtitle),
 		Year:              year,
@@ -106,6 +143,9 @@ func ParseCandidate(cand CandidateInput) ParsedCandidate {
 		AudioLanguages:    audioLangs,
 		Platforms:         platforms,
 		ReleaseGroup:      releaseGroup,
+		IsVarietyExtra:    isVarietyExtra,
+		VariantLabel:      variantLabel,
+		EpisodePartNum:    partNum,
 	}
 }
 

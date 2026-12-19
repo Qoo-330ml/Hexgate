@@ -893,7 +893,7 @@ func (s *Service) processLocalTVFile(ctx context.Context, tmdb *TMDBClient, task
 		return
 	}
 	parsed := ParseMediaName(file.Name)
-	if ShouldSkipEpisode(parsed) {
+	if isHardSampleOrTrailer(file.Name) || (ShouldSkipEpisode(parsed) && !ShouldArchiveToExtras(parsed, file.Name)) {
 		stats.skipped++
 		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_extra").
 			Narrative("已跳过非正片附加内容「%s」", file.Name).
@@ -1181,8 +1181,12 @@ func (s *Service) processLocalSeasonVideos(ctx context.Context, tmdb *TMDBClient
 	sort.Slice(videos, func(i, j int) bool { return videos[i].Name < videos[j].Name })
 	for i, v := range videos {
 		parsed := ParseMediaName(v.Name)
+		if season > 0 {
+			applyBareNumericEpisode(&parsed, v.Name, season, true)
+		}
 		if season > 1 && parsed.Season == 1 && parsed.Episode > 0 && !parsed.SeasonExplicit && !hasExplicitSeasonMarker(v.Name) {
 			parsed.Season = season
+			parsed.SeasonExplicit = true
 		}
 		if epPlan := epPlans.match(v.Path, v.Name); epPlan != nil {
 			matchedPlans[i] = epPlan
@@ -1197,6 +1201,7 @@ func (s *Service) processLocalSeasonVideos(ctx context.Context, tmdb *TMDBClient
 		episodes = append(episodes, parsed)
 	}
 	sourceEpisodes := append([]ParsedName(nil), episodes...)
+	tmdb.EnrichVarietySeasons(ctx, match, episodes)
 	episodes = NormalizeEpisodeSequenceForMatch(episodes, match)
 
 	destinationSeason := season
@@ -1225,7 +1230,18 @@ func (s *Service) processLocalSeasonVideos(ctx context.Context, tmdb *TMDBClient
 				ep.Episode = epPlan.LibraryEpisode
 			}
 		}
-		if ShouldSkipEpisode(ep) || isExtraOrSampleVideo(video.Name) {
+		if isHardSampleOrTrailer(video.Name) {
+			stats.skipped++
+			if epPlan != nil {
+				s.markEpisodePlanStatus(epPlan.ID, database.EpisodePlanStatusSkipped, "", "样片/预告已跳过")
+			}
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_extra").
+				Narrative("已跳过样片/预告「%s」（所属剧集《%s》）", video.Name, showTitle).
+				Group("文件", hexlog.Mono("路径", video.Path)))
+			continue
+		}
+		archiveExtra := ShouldArchiveToExtras(ep, video.Name)
+		if !archiveExtra && (ShouldSkipEpisode(ep) || isExtraOrSampleVideo(video.Name)) {
 			stats.skipped++
 			if epPlan != nil {
 				s.markEpisodePlanStatus(epPlan.ID, database.EpisodePlanStatusSkipped, "", "非正片附加内容")
@@ -1238,7 +1254,7 @@ func (s *Service) processLocalSeasonVideos(ctx context.Context, tmdb *TMDBClient
 		if ep.Season <= 0 && !hasExplicitSeasonMarker(video.Name) {
 			ep.Season = season
 		}
-		if !isParsedEpisode(ep, video.Name) && (epPlan == nil || epPlan.LibraryEpisode <= 0) {
+		if !archiveExtra && !isParsedEpisode(ep, video.Name) && (epPlan == nil || epPlan.LibraryEpisode <= 0) {
 			stats.skipped++
 			s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.skip_unparsed_episode").
 				Narrative("未能从文件名「%s」中识别集数，已跳过（所属剧集《%s》）", video.Name, showTitle).
@@ -1246,14 +1262,21 @@ func (s *Service) processLocalSeasonVideos(ctx context.Context, tmdb *TMDBClient
 			continue
 		}
 
-		itemSeason := destinationSeason
-		if ep.Season > 0 {
-			itemSeason = ep.Season
-		}
-		seasonLabel := seasonDirName(itemSeason)
-		destDir := filepath.Join(showDir, seasonLabel)
 		ext := filepath.Ext(video.Name)
-		newName := FormatEpisodeFileNameWithFields(match, ep, ext, task.TVNamingFields)
+		var seasonLabel, destDir, newName string
+		if archiveExtra {
+			seasonLabel = "extras"
+			destDir = filepath.Join(showDir, "extras")
+			newName = FormatExtraFileNameWithFields(match, ep, ext, task.TVNamingFields)
+		} else {
+			itemSeason := destinationSeason
+			if ep.Season > 0 {
+				itemSeason = ep.Season
+			}
+			seasonLabel = seasonDirName(itemSeason)
+			destDir = filepath.Join(showDir, seasonLabel)
+			newName = FormatEpisodeFileNameWithFields(match, ep, ext, task.TVNamingFields)
+		}
 		destPath := filepath.Join(destDir, newName)
 
 		if task.DryRun {

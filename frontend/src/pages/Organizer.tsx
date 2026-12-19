@@ -1,22 +1,21 @@
 import { useEffect, useMemo, useState, useCallback } from "react"
-import { Clock, Layers, Link2, Pencil, Play, Plus, Square } from "lucide-react"
+import { Clock, Layers, Pencil, Play, Plus, Square } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Switch } from "@/components/ui/switch"
 import SlidePanel from "@/components/SlidePanel"
 import EpisodePlanDrawer from "@/components/EpisodePlanDrawer"
-import SmartLinkSubmitDialog from "@/components/SmartLinkSubmitDialog"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
 import { useToast } from "@/lib/toast"
 import { apiFetch } from "@/lib/utils"
 import { formatCloudDriverDisplayName, getErrorMessage, hasActiveCloudStorage, listCloudDriverOptions } from "@/lib/config"
 import { useAutoSave } from "@/lib/autoSave"
 import { usePolling } from "@/lib/usePolling"
-import { defaultShareTransfer, defaultTask, noStrmTasks, organizerRecordFetchLimit } from "./organizer/constants"
-import { normalizeOrganizerConfig, normalizePublicHost } from "./organizer/config"
-import type { LocalMetadataConfig, OrganizerConfig, OrganizerRecord, OrganizerTask, ShareTransferConfig } from "./organizer/types"
-import ShareTransferDialog from "./organizer/ShareTransferDialog"
+import { useServerEvent } from "@/lib/sse"
+import { defaultTask, noStrmTasks, organizerRecordFetchLimit } from "./organizer/constants"
+import { normalizeOrganizerConfig } from "./organizer/config"
+import type { LocalMetadataConfig, OrganizerConfig, OrganizerRecord, OrganizerTask } from "./organizer/types"
 import TaskCard from "./organizer/TaskCard"
 import MetadataSettingsDialog from "./organizer/MetadataSettingsDialog"
 import RecordsPanel from "./organizer/RecordsPanel"
@@ -28,12 +27,12 @@ function localModeLabel(mode?: string) {
   return "本地复制"
 }
 
-export default function OrganizerPage({ embedded = false }: { embedded?: boolean } = {}) {
+export default function OrganizerPage({ embedded = false, configVersion = 0 }: { embedded?: boolean; configVersion?: number } = {}) {
   const [config, setConfig] = useState<OrganizerConfig | null>(null)
   const [loaded, setLoaded] = useState(false)
+  const [configResetKey, setConfigResetKey] = useState(0)
   const [editingIndex, setEditingIndex] = useState<number | null>(null)
   const [metadataSettingsTask, setMetadataSettingsTask] = useState<number | null>(null)
-  const [shareTransferDraft, setShareTransferDraft] = useState(defaultShareTransfer)
   const [running, setRunning] = useState(false)
   const [runningIndex, setRunningIndex] = useState<number | null>(null)
   const { toast } = useToast()
@@ -42,7 +41,7 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
   const [reorganizeTarget, setReorganizeTarget] = useState<{ record: OrganizerRecord; records: OrganizerRecord[] } | null>(null)
   const [episodePlanOpen, setEpisodePlanOpen] = useState(false)
   const [initialPlanKey, setInitialPlanKey] = useState<string | undefined>(undefined)
-  const [linkSubmitOpen, setLinkSubmitOpen] = useState(false)
+  const [planCount, setPlanCount] = useState(0)
   const strmTasks = useMemo(() => (Array.isArray(config?.strm?.tasks) ? config.strm.tasks : noStrmTasks), [config])
 
   const showMsg = useCallback((type: "success" | "error", text: string) => {
@@ -61,14 +60,14 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
         if (!active) return
         const raw = normalizeOrganizerConfig(data.data)
         setConfig(raw)
-        setShareTransferDraft(raw.organizer.share_transfer)
+        setConfigResetKey(prev => prev + 1)
         setLoaded(true)
       })
       .catch(err => {
         if (active) showMsg("error", getErrorMessage(err, "加载整理配置失败"))
       })
     return () => { active = false }
-  }, [showMsg])
+  }, [showMsg, configVersion])
 
   const fetchRecords = useCallback(async () => {
     setRecordsLoading(true)
@@ -84,10 +83,42 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
     }
   }, [showMsg])
 
+  const fetchPlanCount = useCallback(async () => {
+    try {
+      const res = await apiFetch("/api/organizer/plans")
+      if (!res.ok) return
+      const data = await res.json().catch(() => ({}))
+      setPlanCount(Array.isArray(data.plans) ? data.plans.length : 0)
+    } catch {
+      // Ignore transient plan summary lookup failures.
+    }
+  }, [])
+
   useEffect(() => {
-    const start = setTimeout(() => fetchRecords(), 0)
+    const start = setTimeout(() => {
+      void fetchRecords()
+      void fetchPlanCount()
+    }, 0)
     return () => clearTimeout(start)
-  }, [fetchRecords])
+  }, [fetchRecords, fetchPlanCount])
+
+  useServerEvent(["downloads"], () => {
+    void fetchPlanCount()
+  })
+
+  useEffect(() => {
+    const onLinkSubmitted = (event: Event) => {
+      const detail = (event as CustomEvent<{ plan_key?: string }>).detail
+      void fetchRecords()
+      void fetchPlanCount()
+      if (detail?.plan_key) {
+        setInitialPlanKey(detail.plan_key)
+        setEpisodePlanOpen(true)
+      }
+    }
+    window.addEventListener("hexgate:link-submitted", onLinkSubmitted)
+    return () => window.removeEventListener("hexgate:link-submitted", onLinkSubmitted)
+  }, [fetchPlanCount, fetchRecords])
 
   usePolling(
     () =>
@@ -130,10 +161,6 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
 
   const closeMetadataSettings = useCallback(() => setMetadataSettingsTask(null), [])
 
-  const updateShareTransfer = <K extends keyof ShareTransferConfig>(field: K, value: ShareTransferConfig[K]) => {
-    setShareTransferDraft(prev => ({ ...defaultShareTransfer, ...prev, [field]: value }))
-  }
-
   const addTask = useCallback(() => {
     setConfig(prev => {
       if (!prev) return prev
@@ -161,14 +188,7 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
     })
   }, [])
 
-  const persistConfig = async (draft: { config: OrganizerConfig; shareTransferDraft: ShareTransferConfig }) => {
-    const nextConfig = {
-      ...draft.config,
-      organizer: {
-        ...draft.config.organizer,
-        share_transfer: { ...defaultShareTransfer, ...draft.shareTransferDraft },
-      },
-    }
+  const persistConfig = async (nextConfig: OrganizerConfig) => {
     const res = await apiFetch("/api/config", {
       method: "PUT",
       body: JSON.stringify({ data: nextConfig }),
@@ -178,11 +198,11 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
     if (data.reload_error) showMsg("error", `配置已保存，但热加载失败: ${data.reload_error}`)
   }
 
-  const autoSaveValue = useMemo(() => (config ? { config, shareTransferDraft } : null), [config, shareTransferDraft])
-  const autoSaveStatus = useAutoSave(autoSaveValue, async value => {
+  const autoSaveStatus = useAutoSave(config, async value => {
     if (value) await persistConfig(value)
   }, {
     enabled: loaded,
+    resetKey: configResetKey,
     onError: err => showMsg("error", getErrorMessage(err)),
   })
 
@@ -227,11 +247,6 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
 
   const tasks: OrganizerTask[] = config.organizer.tasks
   const editingTask = editingIndex !== null ? tasks[editingIndex] ?? null : null
-  const shareTransfer = { ...defaultShareTransfer, ...shareTransferDraft }
-  const webhookKey = config.system?.webhook_api_key
-  const encodedKey = webhookKey ? encodeURIComponent(webhookKey) : "<外部接口 API Key>"
-  const publicHost = normalizePublicHost(config.system?.public_host ?? "")
-  const apiPath = `${publicHost || ""}/api/share-transfer?key=${encodedKey}&link=<分享链接>`
   const folderBrowseDisabledReason = hasActiveCloudStorage(config)
     ? ""
     : "未配置可用的 115 Cookie 账号或 WebDAV / OpenList 存储，无法浏览云端目录；你仍可手动输入路径。"
@@ -249,33 +264,23 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
         )}
         <div className="flex flex-wrap items-center gap-2">
           <AutoSaveStatus status={autoSaveStatus} />
-          <Button
-            size="xs"
-            variant="outline"
-            onClick={() => {
-              setInitialPlanKey(undefined)
-              setEpisodePlanOpen(true)
-            }}
-            title="查看或微调三坐标（源→入库→TMDB 规范）逐集整理计划"
-          >
-            <Layers className="h-3.5 w-3.5" />
-            整理计划
-          </Button>
-          <Button
-            size="xs"
-            variant="outline"
-            onClick={() => setLinkSubmitOpen(true)}
-            title="解析磁力、种子、ED2K 或 115 分享链接并生成整理计划"
-          >
-            <Link2 className="h-3.5 w-3.5" />
-            链接提交
-          </Button>
-          <ShareTransferDialog
-            shareTransfer={shareTransfer}
-            onUpdateShareTransfer={updateShareTransfer}
-            apiPath={apiPath}
-            showMsg={showMsg}
-          />
+          {planCount > 0 && (
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => {
+                setInitialPlanKey(undefined)
+                setEpisodePlanOpen(true)
+              }}
+              title="查看或微调三坐标（源→入库→TMDB 规范）逐集整理计划"
+            >
+              <Layers className="h-3.5 w-3.5" />
+              整理计划
+              <Badge variant="default" className="ml-0.5 px-1.5 py-0 text-[10px]">
+                {planCount}
+              </Badge>
+            </Button>
+          )}
           <Button size="xs" onClick={addTask}>
             <Plus className="h-3.5 w-3.5" />新建任务
           </Button>
@@ -420,18 +425,7 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
         open={episodePlanOpen}
         onOpenChange={setEpisodePlanOpen}
         initialPlanKey={initialPlanKey}
-      />
-
-      <SmartLinkSubmitDialog
-        open={linkSubmitOpen}
-        onOpenChange={setLinkSubmitOpen}
-        onSubmitted={res => {
-          void fetchRecords()
-          if (res.plan_key) {
-            setInitialPlanKey(res.plan_key)
-            setEpisodePlanOpen(true)
-          }
-        }}
+        onPlansCountChange={setPlanCount}
       />
     </div>
   )

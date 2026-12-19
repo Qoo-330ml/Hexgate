@@ -25,9 +25,12 @@ import {
   buildSourceIdsPayload,
   formatCountdown,
   formatDefaultStorageOptionText,
+  formatPartNumsLong,
+  formatPartWindowRemaining,
   formatQualitySummary,
   formatStorageCompactLabel,
   formatStorageOptionLabel,
+  getWantedPartSummary,
   parseWaitHoursInput,
   resolveDefaultStorageOption,
   resolveSelectedSourceIds,
@@ -251,6 +254,20 @@ export default function SubscriptionDetailDrawer({
     return detail.wanted_items.find(w => w.id === selectedWantedId) || detail.wanted_items[0]
   }, [detail, selectedWantedId])
 
+  const selectedPartSummary = useMemo(
+    () => getWantedPartSummary(selectedWanted?.selection_state),
+    [selectedWanted]
+  )
+
+  const activePartFollowupCount = useMemo(() => {
+    if (!detail) return 0
+    return detail.wanted_items.filter(w => {
+      if (!w.in_scope) return false
+      const ps = getWantedPartSummary(w.selection_state)
+      return ps.isFollowupPending || ps.isWindowActive
+    }).length
+  }, [detail])
+
   const availableSeasons = useMemo<PrepareSeasonSummary[]>(() => {
     if (!detail || detail.kind !== "tv") return []
     if (detail.available_seasons && detail.available_seasons.length > 0) {
@@ -368,6 +385,9 @@ export default function SubscriptionDetailDrawer({
               <SubscriptionStatusBadge status={detail.status} />
               {detail.follow_future && <Badge variant="teal">追新开启</Badge>}
               {detail.upgrade_enabled && <Badge variant="outline">无痛洗版</Badge>}
+              {activePartFollowupCount > 0 && (
+                <Badge variant="blue">多 Part 追更 ({activePartFollowupCount} 集)</Badge>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
               <Button size="xs" onClick={() => void onSearchNow(detail.id)} disabled={searchingSub}>
@@ -500,12 +520,22 @@ export default function SubscriptionDetailDrawer({
                             const isSelected = selectedWanted?.id === w.id
                             const todayStr = getLocalTodayString()
                             const shortDate = w.air_date ? formatShortAirDate(w.air_date, todayStr) : ""
+                            const partSummary = getWantedPartSummary(w.selection_state)
                             const tipParts = [
                               detail.kind === "movie"
                                 ? "电影正片"
                                 : `S${String(w.season_number).padStart(2, "0")}E${String(w.episode_number).padStart(2, "0")}`,
                               w.episode_name,
                               w.air_date ? `播出：${w.air_date}` : "",
+                              partSummary.fulfilledParts.length > 0
+                                ? `已入库：${formatPartNumsLong(partSummary.fulfilledParts)}`
+                                : "",
+                              partSummary.activeParts.length > 0
+                                ? `追更中：${formatPartNumsLong(partSummary.activeParts)}`
+                                : "",
+                              partSummary.isWindowActive
+                                ? `后续 Part 观察期（${formatPartWindowRemaining(partSummary.windowUntil)}）`
+                                : "",
                             ].filter(Boolean)
                             return (
                               <button
@@ -514,11 +544,20 @@ export default function SubscriptionDetailDrawer({
                                 title={tipParts.join(" · ")}
                                 onClick={() => setSelectedWantedId(w.id)}
                                 className={cn(
-                                  "flex flex-col items-center rounded-lg border px-2.5 py-1 text-[11px] font-semibold tabular-nums transition-all cursor-pointer",
+                                  "relative flex flex-col items-center rounded-lg border px-2.5 py-1 text-[11px] font-semibold tabular-nums transition-all cursor-pointer",
                                   wantedCellClass(w.status, w.in_scope),
+                                  partSummary.isWindowActive && w.status === "fulfilled" && "border-sky-500/60",
                                   isSelected && "ring-2 ring-primary ring-offset-1 ring-offset-background"
                                 )}
                               >
+                                {(partSummary.isFollowupPending || partSummary.isWindowActive) && (
+                                  <span
+                                    className={cn(
+                                      "absolute -top-1 -right-1 h-2 w-2 rounded-full ring-2 ring-background",
+                                      partSummary.isFollowupPending ? "bg-sky-500 animate-pulse" : "bg-sky-400"
+                                    )}
+                                  />
+                                )}
                                 <span>
                                   {grabbingWantedId === w.id
                                     ? "..."
@@ -527,11 +566,15 @@ export default function SubscriptionDetailDrawer({
                                       : `E${String(w.episode_number).padStart(2, "0")}`}
                                   {w.status === "failed" ? "!" : ""}
                                 </span>
-                                {shortDate && (
+                                {partSummary.compactLabel ? (
+                                  <span className="text-[9px] font-medium leading-tight opacity-90">
+                                    {partSummary.compactLabel}
+                                  </span>
+                                ) : shortDate ? (
                                   <span className="text-[9px] font-normal opacity-75 leading-tight">
                                     {shortDate}
                                   </span>
-                                )}
+                                ) : null}
                               </button>
                             )
                           })}
@@ -554,6 +597,7 @@ export default function SubscriptionDetailDrawer({
                             {items.map(w => {
                               const isSelected = selectedWanted?.id === w.id
                               const stMeta = wantedStatusMeta(w.status, w.in_scope)
+                              const partSummary = getWantedPartSummary(w.selection_state)
                               const epLabel = detail.kind === "movie"
                                 ? "正片"
                                 : `E${String(w.episode_number).padStart(2, "0")}`
@@ -576,6 +620,11 @@ export default function SubscriptionDetailDrawer({
                                       <span className="min-w-0 flex-1 truncate text-foreground/90" title={w.episode_name || undefined}>
                                         {w.episode_name || (detail.kind === "movie" ? detail.title : `第 ${w.episode_number} 集`)}
                                       </span>
+                                      {partSummary.compactLabel && (
+                                        <Badge variant={partSummary.isFollowupPending ? "blue" : "outline"} className="shrink-0 px-1.5 py-0 text-[10px]">
+                                          {partSummary.compactLabel}
+                                        </Badge>
+                                      )}
                                     </div>
                                     <Badge variant={stMeta.variant} className="shrink-0 text-[10px] sm:hidden">
                                       {stMeta.label}
@@ -590,6 +639,11 @@ export default function SubscriptionDetailDrawer({
                                     >
                                       {w.air_date ? formatScheduleDayLabel(w.air_date, todayStr) : "日期待定"}
                                     </span>
+                                    {partSummary.isWindowActive && !partSummary.isFollowupPending && (
+                                      <Badge variant="blue" className="hidden text-[10px] sm:inline-flex">
+                                        追更观察
+                                      </Badge>
+                                    )}
                                     <Badge variant={stMeta.variant} className="hidden text-[10px] sm:inline-flex">
                                       {stMeta.label}
                                     </Badge>
@@ -623,6 +677,18 @@ export default function SubscriptionDetailDrawer({
                         <Badge variant={wantedStatusMeta(selectedWanted.status, selectedWanted.in_scope).variant}>
                           {wantedStatusMeta(selectedWanted.status, selectedWanted.in_scope).label}
                         </Badge>
+                        {selectedPartSummary.fulfilledParts.length > 0 && (
+                          <Badge variant="success">
+                            已入库 {selectedPartSummary.fulfilledLabel}
+                          </Badge>
+                        )}
+                        {selectedPartSummary.isFollowupPending && (
+                          <Badge variant="blue">
+                            {selectedPartSummary.activeParts.length > 0
+                              ? `追更 ${selectedPartSummary.activeLabel} 中`
+                              : "追更后续分段中"}
+                          </Badge>
+                        )}
                         {selectedWanted.emby_synced && <Badge variant="success">Emby 已对齐</Badge>}
                       </div>
                       {selectedWanted.air_date && (
@@ -651,7 +717,68 @@ export default function SubscriptionDetailDrawer({
                         )}
                       </div>
 
-                      {selectedWanted.selection_state && (
+                      {selectedPartSummary.hasPartTracking && (
+                        <div className="space-y-1.5 rounded-lg border border-sky-500/30 bg-sky-500/[0.06] p-2.5 text-[11px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-foreground">
+                              同集多 Part 堆叠追更
+                            </span>
+                            {selectedPartSummary.windowUntil && (
+                              <span className="inline-flex items-center gap-1 text-[10.5px] text-sky-700 dark:text-sky-300">
+                                <Clock className="h-3 w-3" />
+                                后续分段观察期：{formatPartWindowRemaining(selectedPartSummary.windowUntil)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {Array.from(
+                              new Set([
+                                1,
+                                2,
+                                ...selectedPartSummary.fulfilledParts,
+                                ...selectedPartSummary.activeParts,
+                                ...(selectedPartSummary.fulfilledParts.length >= 2 ||
+                                selectedPartSummary.activeParts.some(p => p >= 3)
+                                  ? [3]
+                                  : []),
+                              ])
+                            )
+                              .sort((a, b) => a - b)
+                              .map(partNum => {
+                                const isDone = selectedPartSummary.fulfilledParts.includes(partNum)
+                                const isActive = selectedPartSummary.activeParts.includes(partNum)
+                                return (
+                                  <span
+                                    key={partNum}
+                                    className={cn(
+                                      "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium",
+                                      isDone
+                                        ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                        : isActive
+                                          ? "border-sky-500/45 bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                                          : "border-dashed border-border bg-background/60 text-muted-foreground"
+                                    )}
+                                  >
+                                    Part {partNum}
+                                    <span className="text-[9.5px] opacity-85">
+                                      {isDone ? "已入库" : isActive ? "抓取整理中" : "待发现"}
+                                    </span>
+                                  </span>
+                                )
+                              })}
+                          </div>
+                          <p className="text-[10.5px] text-muted-foreground">
+                            已入库分段保留原文件，后续分段自动按 <code className="font-mono">- partN</code> 堆叠入库，不会触发旧段覆盖或删除。
+                          </p>
+                        </div>
+                      )}
+
+                      {selectedWanted.selection_state &&
+                        (selectedWanted.selection_state.reason ||
+                          selectedWanted.selection_state.best_candidate_title ||
+                          selectedWanted.selection_state.wait_until ||
+                          selectedWanted.selection_state.expected_import_at ||
+                          selectedWanted.selection_state.prediction) && (
                         <div className="space-y-1 rounded-lg border border-border/70 bg-background/80 p-2 text-[11px]">
                           {selectedWanted.selection_state.reason && (
                             <p className="text-foreground">{selectedWanted.selection_state.reason}</p>

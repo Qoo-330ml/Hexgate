@@ -729,6 +729,19 @@ func (s *Service) executePTDelivery(
 	_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
 
 	if !isTrial {
+		var selectedNames []string
+		if len(torrentFiles) > 0 {
+			selIdx := map[int]bool{}
+			for _, idx := range preselectedIndices {
+				selIdx[idx] = true
+			}
+			for _, tf := range torrentFiles {
+				if len(selIdx) == 0 || selIdx[tf.Index] {
+					selectedNames = append(selectedNames, tf.Path)
+				}
+			}
+		}
+		s.stampActivePartsOnWanted(claimedIDs, sc, selectedNames, units)
 		for _, uid := range claimedIDs {
 			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", uid).Updates(map[string]any{
 				"active_attempt_id": attempt.ID,
@@ -1563,14 +1576,25 @@ func (s *Service) handleCompletedPTAttempt(ctx context.Context, att *database.Su
 			s.releaseEpisodeClaimsByAttempt(att.ID)
 			if len(activeUnitIDs) > 0 {
 				nextSearch := nowRetry.Add(24 * time.Hour)
-				_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).
-					Where("id IN ? AND status = ?", activeUnitIDs, database.WantedStatusUploading).
-					Updates(map[string]any{
-						"status":            database.WantedStatusWanted,
-						"active_attempt_id": nil,
-						"next_search_at":    &nextSearch,
-						"updated_at":        nowRetry,
-					}).Error
+				var uploadingItems []database.SubscriptionWantedItem
+				if qErr := s.store.DB.Where("id IN ? AND status = ?", activeUnitIDs, database.WantedStatusUploading).Find(&uploadingItems).Error; qErr == nil {
+					var normalIDs []uint
+					for _, ui := range uploadingItems {
+						if !s.revertPartFollowupUnit(ui, nowRetry) {
+							normalIDs = append(normalIDs, ui.ID)
+						}
+					}
+					if len(normalIDs) > 0 {
+						_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).
+							Where("id IN ? AND status = ?", normalIDs, database.WantedStatusUploading).
+							Updates(map[string]any{
+								"status":            database.WantedStatusWanted,
+								"active_attempt_id": nil,
+								"next_search_at":    &nextSearch,
+								"updated_at":        nowRetry,
+							}).Error
+					}
+				}
 			}
 			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 				SubscriptionID: sub.ID,

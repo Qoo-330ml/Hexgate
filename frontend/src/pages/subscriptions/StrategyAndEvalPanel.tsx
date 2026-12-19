@@ -34,6 +34,9 @@ type Props = {
   onMemoryLoaded: (mem: SmartMemoryView) => void
   onRulesChanged: () => Promise<void>
   evalPrefill?: EvalPrefill | null
+  schedulerEnabled?: boolean
+  schedulerSaving?: boolean
+  onToggleScheduler?: (nextEnabled: boolean) => void
 }
 
 type RuleDraft = {
@@ -104,6 +107,9 @@ export default function StrategyAndEvalPanel({
   onMemoryLoaded,
   onRulesChanged,
   evalPrefill,
+  schedulerEnabled = true,
+  schedulerSaving = false,
+  onToggleScheduler,
 }: Props) {
   const { toast } = useToast()
 
@@ -445,7 +451,39 @@ export default function StrategyAndEvalPanel({
   )
 
   return (
-    <div className="grid gap-4 lg:grid-cols-12">
+    <div className="space-y-4">
+      {onToggleScheduler && (
+        <div className="flex items-center justify-between gap-4 rounded-2xl border border-border bg-card px-4 py-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="relative flex h-2.5 w-2.5 shrink-0">
+              {schedulerEnabled && (
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-60" />
+              )}
+              <span
+                className={cn(
+                  "relative inline-flex h-2.5 w-2.5 rounded-full",
+                  schedulerEnabled ? "bg-emerald-500" : "bg-amber-500"
+                )}
+              />
+            </span>
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-foreground">
+                后台自动巡检（{schedulerEnabled ? "运行中" : "已暂停"}）
+              </div>
+              <div className="text-xs text-muted-foreground">
+                自动执行 PT 完成入云整理、RSS/TG 轮询与定时缺口补搜
+              </div>
+            </div>
+          </div>
+          <Switch
+            checked={schedulerEnabled}
+            disabled={schedulerSaving}
+            onCheckedChange={checked => onToggleScheduler(checked)}
+          />
+        </div>
+      )}
+
+      <div className="grid gap-4 lg:grid-cols-12">
       {/* Left: Accordion Rule Sets */}
       <Card className="lg:col-span-7">
         <CardHeader className="pb-3">
@@ -728,7 +766,22 @@ export default function StrategyAndEvalPanel({
                     evalMatches.map(m => (
                       <div key={m.subscription_id} className="space-y-1 rounded-xl border border-border bg-background/70 p-2.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="min-w-0 break-words font-medium text-foreground">命中：《{m.media_title}》</span>
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span className="min-w-0 break-words font-medium text-foreground">命中：《{m.media_title}》</span>
+                            {m.parsed.episode_part_num && m.parsed.episode_part_num > 0 ? (
+                              <Badge variant="blue" className="shrink-0 px-1.5 py-0 text-[10px]">
+                                Part {m.parsed.episode_part_num}
+                              </Badge>
+                            ) : null}
+                            {m.parsed.is_variety_extra ? (
+                              <Badge
+                                variant="outline"
+                                className="shrink-0 border-violet-500/35 bg-violet-500/10 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
+                              >
+                                extras{m.parsed.variant_label ? ` · ${m.parsed.variant_label}` : ""}
+                              </Badge>
+                            ) : null}
+                          </div>
                           <Badge variant="outline" className="shrink-0 text-[10px]">
                             {m.identity.matched_by} · 覆盖率 {Math.round((m.identity.coverage || 0) * 100)}%
                           </Badge>
@@ -752,6 +805,7 @@ export default function StrategyAndEvalPanel({
             </CardContent>
           )}
         </Card>
+      </div>
       </div>
     </div>
   )

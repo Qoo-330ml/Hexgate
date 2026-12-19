@@ -475,6 +475,7 @@ func (s *Service) planTVDirectoryResource(ctx context.Context, tmdb *TMDBClient,
 		}
 		episodes = append(episodes, ep)
 	}
+	tmdb.EnrichVarietySeasons(ctx, match, episodes)
 	episodes = NormalizeEpisodeSequenceForMatch(episodes, match)
 	for i, video := range videos {
 		ep := episodes[i]
@@ -493,6 +494,38 @@ func (s *Service) planTVDirectoryResource(ctx context.Context, tmdb *TMDBClient,
 			if epPlan.LibraryEpisode > 0 {
 				ep.Episode = epPlan.LibraryEpisode
 			}
+		}
+		if isHardSampleOrTrailer(video.Name) {
+			stats.skipped++
+			if epPlan != nil {
+				s.markEpisodePlanStatus(epPlan.ID, database.EpisodePlanStatusSkipped, "", "样片/预告已跳过")
+			}
+			s.createPipelineOrganizerRecord(taskIndex, task, "tv", video.Name, video.Path, ep, match, "", "", "skipped", "样片/预告已跳过", hint.pipelineJobID())
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_extra").
+				Narrative("已跳过样片/预告「%s」（所属剧集《%s》）", video.Name, baseName).
+				Group("文件", hexlog.Mono("路径", video.Path)))
+			continue
+		}
+		if ShouldArchiveToExtras(ep, video.Name) {
+			var epPlanID uint
+			if epPlan != nil {
+				epPlanID = epPlan.ID
+			}
+			newName := FormatExtraFileNameWithFields(match, ep, filepath.Ext(video.Name), task.TVNamingFields)
+			extrasDir := sourcePath(sourcePath(categoryPath, baseName), "extras")
+			targetPath := sourcePath(extrasDir, newName)
+			recordID := s.createPipelineOrganizerRecord(taskIndex, task, "tv", video.Name, video.Path, ep, match, newName, targetPath, "planned", "综艺/剧集衍生归入 extras", hint.pipelineJobID())
+			if video.Name != newName {
+				plan.Actions = append(plan.Actions, organizerAction{Kind: "rename", Resource: resource, RecordID: recordID, EpisodePlanID: epPlanID, Path: video.Path, NewName: newName, Label: video.Name, TargetPath: targetPath})
+			}
+			plan.Actions = append(plan.Actions, organizerAction{Kind: "move", Resource: resource, RecordID: recordID, EpisodePlanID: epPlanID, Path: video.Path, DestPath: extrasDir, Label: video.Name, TargetPath: targetPath, OverwriteExisting: overwrite})
+			if task.DryRun {
+				s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dryrun_plan").
+					Narrative("【演练】计划将衍生内容「%s」归档至《%s》extras", video.Name, baseName).
+					FlowLabeled("演练目标", video.Path, targetPath).
+					Group("媒体", hexlog.F("类型", "衍生"), hexlog.F("匹配", fmt.Sprintf("TMDB #%d", match.ID)), hexlog.F("目标文件", newName)))
+			}
+			continue
 		}
 		if ShouldSkipEpisode(ep) || isExtraOrSampleVideo(video.Name) {
 			stats.skipped++
@@ -600,7 +633,7 @@ func (s *Service) planTVFile(ctx context.Context, tmdb *TMDBClient, taskIndex in
 			parsed.Episode = epPlan.LibraryEpisode
 		}
 	}
-	if ShouldSkipEpisode(parsed) {
+	if isHardSampleOrTrailer(file.Name) || (ShouldSkipEpisode(parsed) && !ShouldArchiveToExtras(parsed, file.Name)) {
 		if epPlan != nil {
 			s.markEpisodePlanStatus(epPlan.ID, database.EpisodePlanStatusSkipped, "", "非正片附加内容")
 		}
@@ -612,6 +645,7 @@ func (s *Service) planTVFile(ctx context.Context, tmdb *TMDBClient, taskIndex in
 		s.createPipelineOrganizerRecord(taskIndex, task, "tv", file.Name, file.Path, parsed, nil, "", "", "failed", err.Error(), hint.pipelineJobID())
 		return err
 	}
+	tmdb.EnrichVarietySeasons(ctx, match, []ParsedName{parsed})
 	parsed = NormalizeEpisodeSequenceForMatch([]ParsedName{parsed}, match)[0]
 	if epPlan != nil {
 		if epPlan.LibrarySeason > 0 {
@@ -631,17 +665,24 @@ func (s *Service) planTVFile(ctx context.Context, tmdb *TMDBClient, taskIndex in
 	baseName := movieBaseName(match)
 	categoryPath := categoryDestPath(tvDestPath, match, policy)
 	resource := "tv:" + baseName
-	newName := FormatEpisodeFileNameWithFields(match, parsed, filepath.Ext(file.Name), task.TVNamingFields)
-	seasonPath := sourcePath(sourcePath(categoryPath, baseName), seasonDirName(parsed.Season))
-	recordID := s.createPipelineOrganizerRecord(taskIndex, task, "tv", file.Name, file.Path, parsed, match, newName, sourcePath(seasonPath, newName), "planned", "", hint.pipelineJobID())
-	if file.Name != newName {
-		plan.Actions = append(plan.Actions, organizerAction{Kind: "rename", Resource: resource, RecordID: recordID, EpisodePlanID: epPlanID, Path: file.Path, NewName: newName, Label: file.Name, TargetPath: sourcePath(seasonPath, newName)})
+	var newName, destDir string
+	if ShouldArchiveToExtras(parsed, file.Name) {
+		newName = FormatExtraFileNameWithFields(match, parsed, filepath.Ext(file.Name), task.TVNamingFields)
+		destDir = sourcePath(sourcePath(categoryPath, baseName), "extras")
+	} else {
+		newName = FormatEpisodeFileNameWithFields(match, parsed, filepath.Ext(file.Name), task.TVNamingFields)
+		destDir = sourcePath(sourcePath(categoryPath, baseName), seasonDirName(parsed.Season))
 	}
-	plan.Actions = append(plan.Actions, organizerAction{Kind: "move", Resource: resource, RecordID: recordID, EpisodePlanID: epPlanID, Path: file.Path, DestPath: seasonPath, Label: file.Name, TargetPath: sourcePath(seasonPath, newName), OverwriteExisting: overwrite})
+	targetPath := sourcePath(destDir, newName)
+	recordID := s.createPipelineOrganizerRecord(taskIndex, task, "tv", file.Name, file.Path, parsed, match, newName, targetPath, "planned", "", hint.pipelineJobID())
+	if file.Name != newName {
+		plan.Actions = append(plan.Actions, organizerAction{Kind: "rename", Resource: resource, RecordID: recordID, EpisodePlanID: epPlanID, Path: file.Path, NewName: newName, Label: file.Name, TargetPath: targetPath})
+	}
+	plan.Actions = append(plan.Actions, organizerAction{Kind: "move", Resource: resource, RecordID: recordID, EpisodePlanID: epPlanID, Path: file.Path, DestPath: destDir, Label: file.Name, TargetPath: targetPath, OverwriteExisting: overwrite})
 	if task.DryRun {
 		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dryrun_plan").
-			Narrative("【演练】计划将剧集「%s」归档至《%s》%s", file.Name, baseName, seasonDirName(parsed.Season)).
-			FlowLabeled("演练目标", file.Path, sourcePath(seasonPath, newName)).
+			Narrative("【演练】计划将剧集「%s」归档至《%s》%s", file.Name, baseName, filepath.Base(destDir)).
+			FlowLabeled("演练目标", file.Path, targetPath).
 			Group("媒体", hexlog.F("类型", "剧集"), hexlog.F("匹配", fmt.Sprintf("TMDB #%d", match.ID)), hexlog.F("目标文件", newName)))
 	}
 	return nil

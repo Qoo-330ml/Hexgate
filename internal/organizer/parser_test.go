@@ -164,7 +164,7 @@ func TestParseMediaNameExplicitEpisodeWithYear(t *testing.T) {
 func TestFormatMovieFileNameKeepsMediaTags(t *testing.T) {
 	parsed := ParseMediaName("午夜处刑人 (1983) - 2160p.Ultra HD BluRay.Remux.DoVi.HDR10.HEVC.DTS-HD MA 5.1-Gimy.mkv")
 	got := FormatMovieFileNameWithFields(&TMDBMatch{Title: parsed.Title, Year: parsed.Year}, parsed, ".mkv", []string{"quality", "source", "release_type", "hdr", "video_codec", "audio_codec", "audio_channels"})
-	want := "午夜处刑人 (1983) - 2160p - UHD BluRay - Remux - Dolby Vision - HDR10 - HEVC - DTS-HD MA - DTS - 5.1.mkv"
+	want := "午夜处刑人 (1983) - 2160p - UHD BluRay - Remux - Dolby Vision - HDR10 - HEVC - DTS-HD MA - 5.1.mkv"
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -233,7 +233,7 @@ func TestNormalizeEpisodeSequenceConvertsPartAndExtraToTMDBEpisodeNumbers(t *tes
 		"种地吧 - S01E06.mp4",
 	}
 	for i, parsed := range episodes {
-		if parsed.Title != "Become Farmer" || parsed.Year != 2023 || parsed.Season != 1 {
+		if parsed.Title != "Become a Farmer" || parsed.Year != 2023 || parsed.Season != 1 {
 			t.Fatalf("unexpected parse: %+v", parsed)
 		}
 		if want[i] == "SKIP" {
@@ -500,7 +500,7 @@ func TestUserProvidedFilenames_AudioAndTitleParsing(t *testing.T) {
 			wantVideo:    "H.264",
 			wantAudio:    "DTS-HD MA",
 			wantChannels: "5.1",
-			wantCodecs:   []string{"DTS-HD MA", "DTS"},
+			wantCodecs:   []string{"DTS-HD MA"},
 		},
 		{
 			name:         "沙丘 DDP 5.1",
@@ -548,7 +548,7 @@ func TestUserProvidedFilenames_AudioAndTitleParsing(t *testing.T) {
 			wantVideo:    "H.264",
 			wantAudio:    "DTS-HD MA",
 			wantChannels: "5.1",
-			wantCodecs:   []string{"DTS-HD MA", "DTS"},
+			wantCodecs:   []string{"DTS-HD MA"},
 		},
 		// ----- 第2批：20 个新文件名 -----
 		{
@@ -655,7 +655,7 @@ func TestUserProvidedFilenames_AudioAndTitleParsing(t *testing.T) {
 			wantVideo:    "H.264",
 			wantAudio:    "DTS-HD MA",
 			wantChannels: "5.1",
-			wantCodecs:   []string{"DTS-HD MA", "DTS"},
+			wantCodecs:   []string{"DTS-HD MA"},
 		},
 		{
 			name:         "速度与激情5 REMUX DTS-HD MA 5.1",
@@ -667,7 +667,7 @@ func TestUserProvidedFilenames_AudioAndTitleParsing(t *testing.T) {
 			wantVideo:    "H.264",
 			wantAudio:    "DTS-HD MA",
 			wantChannels: "5.1",
-			wantCodecs:   []string{"DTS-HD MA", "DTS"},
+			wantCodecs:   []string{"DTS-HD MA"},
 		},
 		{
 			name:         "指环王1 UHD BluRay TrueHD 7.1 Atmos",
@@ -715,7 +715,7 @@ func TestUserProvidedFilenames_AudioAndTitleParsing(t *testing.T) {
 			wantVideo:    "H.264",
 			wantAudio:    "DTS-HD MA",
 			wantChannels: "5.1",
-			wantCodecs:   []string{"DTS-HD MA", "DTS"},
+			wantCodecs:   []string{"DTS-HD MA"},
 		},
 		{
 			name:         "黑客帝国 TrueHD 7.1 Atmos",

@@ -44,10 +44,3 @@ export function normalizeOrganizerConfig(data: unknown): OrganizerConfig {
     },
   }
 }
-
-export function normalizePublicHost(host: string) {
-  const trimmed = host.trim()
-  if (!trimmed) return ""
-  if (/^https?:\/\//i.test(trimmed)) return trimmed.replace(/\/+$/, "")
-  return `http://${trimmed.replace(/\/+$/, "")}`
-}

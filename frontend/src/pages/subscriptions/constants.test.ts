@@ -4,13 +4,20 @@ import test from "node:test"
 import {
   buildSourceIdsPayload,
   formatDefaultStorageOptionText,
+  formatPartWindowRemaining,
   formatStorageCompactLabel,
   formatStorageIdentity,
   formatStorageOptionLabel,
+  getWantedPartSummary,
   resolveDefaultStorageOption,
   resolveSelectedSourceIds,
   sortSubscriptionSources,
 } from "./constants.ts"
+import {
+  formatSEWithPart,
+  resolveEpisodePlanDisplayMeta,
+  summarizeEpisodePlanRows,
+} from "../../lib/episodePlanTags.ts"
 import type { PrepareSourceOption, StorageOption } from "./types.ts"
 
 const sampleStorages: StorageOption[] = [
@@ -105,4 +112,98 @@ test("sorts subscription sources and preserves explicit click-order priority", (
     "tg-1",
     "dian-1",
   ])
+})
+
+test("summarizes multi-part subscription follow-up state and window countdown", () => {
+  const now = Date.parse("2026-12-19T08:00:00Z")
+  const s1 = getWantedPartSummary(
+    {
+      fulfilled_parts: [1],
+      active_part_nums: [2],
+      part_followup_pending: true,
+      part_window_until: "2026-12-22T20:00:00Z",
+    },
+    now
+  )
+  assert.deepEqual(s1.fulfilledParts, [1])
+  assert.deepEqual(s1.activeParts, [2])
+  assert.equal(s1.compactLabel, "P1→P2")
+  assert.equal(s1.isFollowupPending, true)
+  assert.equal(s1.isWindowActive, true)
+  assert.equal(formatPartWindowRemaining("2026-12-22T20:00:00Z", now), "剩余 3 天 12 小时")
+
+  const s2 = getWantedPartSummary(
+    {
+      fulfilled_parts: [2, 1, 2],
+      part_window_until: "2026-12-19T12:30:00Z",
+    },
+    now
+  )
+  assert.deepEqual(s2.fulfilledParts, [1, 2])
+  assert.equal(s2.compactLabel, "P1/P2")
+  assert.equal(s2.isWindowActive, true)
+  assert.equal(formatPartWindowRemaining("2026-12-19T12:30:00Z", now), "剩余 4h30m")
+
+  const s3 = getWantedPartSummary(
+    {
+      fulfilled_parts: [1, 2, 3],
+      part_window_until: "2026-12-25T00:00:00Z",
+    },
+    now
+  )
+  assert.equal(s3.compactLabel, "P1/P2/P3")
+  assert.equal(s3.isWindowActive, false)
+})
+
+test("resolves Part/extras/pilot/air-date display tags and category summary for episode plans", () => {
+  const rows = [
+    {
+      file_path: "Who.is.the.Murderer.S09E01.Part1.2160p.mkv",
+      source_season: 9,
+      source_episode: 1,
+      selected: true,
+      episode_part_num: 1,
+      content_kind: "main",
+      archive_target: "main",
+      note: "分段正片（Part 1）",
+    },
+    {
+      file_path: "Who.is.the.Murderer.S09E01.Part2.2160p.mkv",
+      source_season: 9,
+      source_episode: 1,
+      selected: true,
+      note: "分段正片（Part 2）",
+    },
+    {
+      file_path: "Divas.Hit.the.Road.S05E03.Plus.1080p.mkv",
+      source_season: 5,
+      source_episode: 3,
+      selected: true,
+      note: "衍生内容（加更），将归入 extras 目录",
+    },
+    {
+      file_path: "Sisters.Who.Make.Waves.S05E00.Pilot.1080p.mkv",
+      source_season: 5,
+      source_episode: 0,
+      selected: true,
+      content_kind: "pilot",
+      note: "先导片（E00），入库时按 TMDB 对齐",
+    },
+  ]
+
+  const m2 = resolveEpisodePlanDisplayMeta(rows[1])
+  assert.equal(m2.partNum, 2)
+  assert.equal(m2.isExtras, false)
+  assert.equal(formatSEWithPart(9, 1, m2.partNum), "S09E01 · P2")
+
+  const m3 = resolveEpisodePlanDisplayMeta(rows[2])
+  assert.equal(m3.isExtras, true)
+  assert.equal(m3.variantLabel, "加更")
+  assert.equal(m3.isNeutralNote, true)
+
+  const summary = summarizeEpisodePlanRows(rows)
+  assert.equal(summary.partCount, 2)
+  assert.equal(summary.extrasCount, 1)
+  assert.equal(summary.selectedExtrasCount, 1)
+  assert.equal(summary.pilotOrDateCount, 1)
 })

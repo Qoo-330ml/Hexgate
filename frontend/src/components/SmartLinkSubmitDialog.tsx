@@ -22,6 +22,11 @@ import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { apiQuery } from "@/lib/query"
 import { getErrorMessage } from "@/lib/config"
+import {
+  formatSEWithPart,
+  resolveEpisodePlanDisplayMeta,
+  summarizeEpisodePlanRows,
+} from "@/lib/episodePlanTags"
 import { useToast } from "@/lib/toast"
 
 export interface LinkInspectFile {
@@ -61,9 +66,15 @@ export interface EpisodePlanItem {
   canonical_episode: number
   selected: boolean
   organize_status?: string
+  target_path?: string
   split_package_detected?: boolean
   split_package_reason?: string
   note?: string
+  content_kind?: string
+  episode_part_num?: number
+  variant_label?: string
+  air_date?: string
+  archive_target?: string
 }
 
 interface LinkInspectTargetOption {
@@ -127,11 +138,6 @@ function formatBytes(bytes: number): string {
   return `${val.toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`
 }
 
-function formatSE(s: number, e: number): string {
-  if (s <= 0 && e <= 0) return "-"
-  return `S${String(Math.max(0, s)).padStart(2, "0")}E${String(Math.max(0, e)).padStart(2, "0")}`
-}
-
 const KIND_LABELS: Record<string, string> = {
   magnet: "磁力链接",
   ed2k: "ED2K 电驴",
@@ -166,6 +172,7 @@ export default function SmartLinkSubmitDialog({
   }, [inspected, selectedTMDBIdx])
 
   const selectedCount = useMemo(() => planItems.filter((it) => it.selected).length, [planItems])
+  const planSummary = useMemo(() => summarizeEpisodePlanRows(planItems), [planItems])
 
   const handleInspect = async () => {
     const trimmed = rawInput.trim()
@@ -219,6 +226,14 @@ export default function SmartLinkSubmitDialog({
   const toggleItem = (idx: number) => {
     setPlanItems((prev) =>
       prev.map((it, i) => (i === idx ? { ...it, selected: !it.selected } : it)),
+    )
+  }
+
+  const toggleAllExtras = (nextSelected: boolean) => {
+    setPlanItems((prev) =>
+      prev.map((it) =>
+        resolveEpisodePlanDisplayMeta(it).isExtras ? { ...it, selected: nextSelected } : it,
+      ),
     )
   }
 
@@ -414,16 +429,44 @@ export default function SmartLinkSubmitDialog({
             {planItems.length > 0 && (
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-muted-foreground flex items-center gap-1.5">
-                    <FileVideo className="h-3.5 w-3.5 shrink-0" />
-                    三坐标选集计划（已选 {selectedCount} / {planItems.length}）
-                  </span>
-                  {inspected.episode_plan?.split_package_detected && (
-                    <Badge variant="warning" className="shrink-0 gap-1">
-                      <AlertTriangle className="h-3 w-3" />
-                      检测到拆季/混包
-                    </Badge>
-                  )}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs font-medium text-muted-foreground flex items-center gap-1.5">
+                      <FileVideo className="h-3.5 w-3.5 shrink-0" />
+                      三坐标选集计划（已选 {selectedCount} / {planItems.length}）
+                    </span>
+                    {planSummary.partCount > 0 && (
+                      <Badge variant="blue" className="text-[10px]">
+                        分段 {planSummary.partCount}
+                      </Badge>
+                    )}
+                    {planSummary.extrasCount > 0 && (
+                      <Badge
+                        variant="outline"
+                        className="border-violet-500/35 bg-violet-500/10 text-[10px] text-violet-700 dark:text-violet-300"
+                      >
+                        extras {planSummary.selectedExtrasCount}/{planSummary.extrasCount}
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {planSummary.extrasCount > 0 && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className="h-6 px-2 text-[10.5px]"
+                        onClick={() => toggleAllExtras(planSummary.selectedExtrasCount < planSummary.extrasCount)}
+                      >
+                        {planSummary.selectedExtrasCount < planSummary.extrasCount ? "全选 extras" : "取消 extras"}
+                      </Button>
+                    )}
+                    {inspected.episode_plan?.split_package_detected && (
+                      <Badge variant="warning" className="shrink-0 gap-1">
+                        <AlertTriangle className="h-3 w-3" />
+                        检测到拆季/混包
+                      </Badge>
+                    )}
+                  </div>
                 </div>
                 {inspected.episode_plan?.split_package_reasons && inspected.episode_plan.split_package_reasons.length > 0 && (
                   <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
@@ -431,7 +474,9 @@ export default function SmartLinkSubmitDialog({
                   </div>
                 )}
                 <div className="max-h-56 overflow-y-auto rounded-xl border border-border/60 divide-y divide-border/50 bg-background/40">
-                  {planItems.map((it, idx) => (
+                  {planItems.map((it, idx) => {
+                    const meta = resolveEpisodePlanDisplayMeta(it)
+                    return (
                     <label
                       key={`${it.file_index}-${it.file_path}`}
                       className="flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-muted/30 cursor-pointer"
@@ -443,21 +488,54 @@ export default function SmartLinkSubmitDialog({
                         className="rounded border-input accent-primary shrink-0"
                       />
                       <div className="min-w-0 flex-1">
-                        <div className="truncate font-mono text-[11px]">{it.file_path}</div>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <div className="truncate font-mono text-[11px]">{it.file_path}</div>
+                          {meta.partNum > 0 && (
+                            <Badge variant="blue" className="shrink-0 px-1.5 py-0 text-[10px]">
+                              Part {meta.partNum}
+                            </Badge>
+                          )}
+                          {meta.isExtras && (
+                            <Badge
+                              variant="outline"
+                              className="shrink-0 border-violet-500/35 bg-violet-500/10 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
+                            >
+                              extras{meta.variantLabel && meta.variantLabel !== "衍生内容" ? ` · ${meta.variantLabel}` : ""}
+                            </Badge>
+                          )}
+                          {meta.isPilot && (
+                            <Badge variant="teal" className="shrink-0 px-1.5 py-0 text-[10px]">
+                              先导片
+                            </Badge>
+                          )}
+                          {meta.airDate && (
+                            <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px] font-mono">
+                              {meta.airDate}
+                            </Badge>
+                          )}
+                        </div>
                         <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-[10px] text-muted-foreground">
                           <span>{formatBytes(it.file_size)}</span>
                           {inspected.parsed_media_type !== "movie" && (
-                            <>
-                              <span>· 源 {formatSE(it.source_season, it.source_episode)}</span>
-                              <span>→ 入库 {formatSE(it.library_season, it.library_episode)}</span>
-                              <span>→ TMDB {formatSE(it.canonical_season, it.canonical_episode)}</span>
-                            </>
+                            meta.isExtras ? (
+                              <span className="text-violet-600 dark:text-violet-300">→ extras/</span>
+                            ) : (
+                              <>
+                                <span>· 源 {formatSEWithPart(it.source_season, it.source_episode, meta.partNum)}</span>
+                                <span>→ 入库 {formatSEWithPart(it.library_season, it.library_episode, meta.partNum)}</span>
+                                <span>→ TMDB {formatSEWithPart(it.canonical_season, it.canonical_episode, meta.partNum)}</span>
+                              </>
+                            )
                           )}
-                          {it.note && <span className="text-amber-500">· {it.note}</span>}
+                          {it.note && (
+                            <span className={meta.isNeutralNote ? "text-muted-foreground" : "text-amber-500"}>
+                              · {it.note}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </label>
-                  ))}
+                  )})}
                 </div>
               </div>
             )}

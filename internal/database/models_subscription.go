@@ -399,6 +399,11 @@ type DownloadEpisodePlan struct {
 	SplitPackageDetected bool      `gorm:"not null;default:false" json:"split_package_detected"`
 	SplitPackageReason   string    `gorm:"size:256" json:"split_package_reason"`
 	Note                 string    `gorm:"size:512" json:"note"`
+	ContentKind          string    `gorm:"-" json:"content_kind,omitempty"`
+	EpisodePartNum       int       `gorm:"-" json:"episode_part_num,omitempty"`
+	VariantLabel         string    `gorm:"-" json:"variant_label,omitempty"`
+	AirDate              string    `gorm:"-" json:"air_date,omitempty"`
+	ArchiveTarget        string    `gorm:"-" json:"archive_target,omitempty"`
 	CreatedAt            time.Time `gorm:"autoCreateTime" json:"created_at"`
 	UpdatedAt            time.Time `gorm:"autoUpdateTime" json:"updated_at"`
 }

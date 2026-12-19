@@ -112,6 +112,16 @@ func (s *Service) PollOrganizingWanted(ctx context.Context) (*OrganizingPollRepo
 					EventType:      "upgrade_failed_reverted",
 					Summary:        fmt.Sprintf("洗版整理/STRM 失败（%s），已无损回退保留原云端版本，旧文件未受影响", reason),
 				})
+			} else if sel != nil && sel.PartFollowupPending {
+				s.revertPartFollowupUnit(w, now)
+				rep.Reverted++
+				touchedSubs[w.SubscriptionID] = true
+				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+					SubscriptionID: w.SubscriptionID,
+					WantedItemID:   &w.ID,
+					EventType:      "part_followup_failed_reverted",
+					Summary:        fmt.Sprintf("同集分片整理/STRM 失败（%s），已无损保留已有分片 %s", reason, formatPartListLabel(sel.FulfilledParts)),
+				})
 			} else {
 				_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(map[string]any{
 					"status":            database.WantedStatusWanted,
@@ -175,6 +185,8 @@ func (s *Service) PollOrganizingWanted(ctx context.Context) (*OrganizingPollRepo
 					Reason:            formatUpgradeCompletedReason(sel, deletionID),
 					PendingDeletionID: deletionID,
 				})
+			} else if committed := commitPartStateOnFulfilled(sel, newPath, now); committed != nil {
+				nextSelJSON = encodeSelectionState(committed)
 			}
 
 			updates := map[string]any{

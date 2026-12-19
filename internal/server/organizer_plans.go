@@ -23,6 +23,7 @@ func listOrganizerEpisodePlansHandler(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
+		organizer.EnrichDownloadEpisodePlans(items)
 		splitDetected := false
 		splitReason := ""
 		selectedCount := 0
@@ -128,6 +129,7 @@ func previewOrganizerEpisodePlanHandler(c *gin.Context) {
 			return
 		}
 		if saved, err := store.EpisodePlans.ListByPlanKey(store.DB, planKey); err == nil {
+			organizer.EnrichDownloadEpisodePlans(saved)
 			result.Items = saved
 		}
 		PublishServerEvent("downloads", map[string]any{"action": "episode_plan_saved", "plan_key": planKey})
@@ -160,6 +162,7 @@ func patchOrganizerEpisodePlanHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	organizer.EnrichDownloadEpisodePlans(updated)
 	PublishServerEvent("downloads", map[string]any{"action": "episode_plan_updated", "plan_key": planKey})
 	c.JSON(http.StatusOK, gin.H{
 		"plan_key": planKey,

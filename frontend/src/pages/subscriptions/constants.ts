@@ -1,4 +1,10 @@
-import type { PrepareSourceOption, QualitySnapshot, SmartPolicy, StorageOption } from "./types"
+import type {
+  PrepareSourceOption,
+  QualitySnapshot,
+  SmartPolicy,
+  StorageOption,
+  WantedSelectionState,
+} from "./types"
 
 export const DEFAULT_SMART_POLICY: SmartPolicy = {
   target_resolution: "2160p",
@@ -387,4 +393,96 @@ export function buildSourceIdsPayload(
     return []
   }
   return validOrdered
+}
+
+export type WantedPartSummary = {
+  fulfilledParts: number[]
+  activeParts: number[]
+  hasPartTracking: boolean
+  isFollowupPending: boolean
+  windowUntil: string
+  isWindowActive: boolean
+  compactLabel: string
+  fulfilledLabel: string
+  activeLabel: string
+}
+
+export function normalizePartNums(parts?: number[]): number[] {
+  if (!Array.isArray(parts) || parts.length === 0) return []
+  const uniq = new Set<number>()
+  for (const p of parts) {
+    const n = Math.floor(Number(p))
+    if (Number.isFinite(n) && n > 0 && n <= 20) {
+      uniq.add(n)
+    }
+  }
+  return Array.from(uniq).sort((a, b) => a - b)
+}
+
+export function formatPartNumsShort(parts: number[]): string {
+  if (parts.length === 0) return ""
+  return parts.map(p => `P${p}`).join("/")
+}
+
+export function formatPartNumsLong(parts: number[]): string {
+  if (parts.length === 0) return ""
+  return parts.map(p => `Part ${p}`).join(" / ")
+}
+
+export function formatPartWindowRemaining(iso?: string, nowMs: number = Date.now()): string {
+  if (!iso) return ""
+  const target = new Date(iso).getTime()
+  if (Number.isNaN(target)) return ""
+  const diffMin = Math.round((target - nowMs) / 60000)
+  if (diffMin <= 0) return "窗口已到期"
+  if (diffMin < 60) return `剩余 ${diffMin} 分钟`
+  const hours = Math.floor(diffMin / 60)
+  if (hours < 24) {
+    const mins = diffMin % 60
+    return `剩余 ${hours}h${mins > 0 ? `${mins}m` : ""}`
+  }
+  const days = Math.floor(hours / 24)
+  const remHours = hours % 24
+  return `剩余 ${days} 天${remHours > 0 ? ` ${remHours} 小时` : ""}`
+}
+
+export function getWantedPartSummary(
+  state?: WantedSelectionState,
+  nowMs: number = Date.now()
+): WantedPartSummary {
+  const fulfilledParts = normalizePartNums(state?.fulfilled_parts)
+  const activeParts = normalizePartNums(state?.active_part_nums).filter(p => !fulfilledParts.includes(p))
+  const isFollowupPending = Boolean(state?.part_followup_pending)
+  const windowUntil = (state?.part_window_until || "").trim()
+  const windowTs = windowUntil ? new Date(windowUntil).getTime() : NaN
+  const isWindowActive =
+    Boolean(windowUntil) &&
+    !Number.isNaN(windowTs) &&
+    windowTs > nowMs &&
+    (isFollowupPending || (fulfilledParts.length > 0 && fulfilledParts.length < 3))
+  const hasPartTracking = fulfilledParts.length > 0 || activeParts.length > 0 || isFollowupPending || isWindowActive
+
+  const fulfilledLabel = formatPartNumsShort(fulfilledParts)
+  const activeLabel = formatPartNumsShort(activeParts)
+
+  let compactLabel = ""
+  if (fulfilledParts.length > 0 && activeParts.length > 0) {
+    compactLabel = `${fulfilledLabel}→${activeLabel}`
+  } else if (fulfilledParts.length > 0) {
+    compactLabel = fulfilledLabel
+  } else if (activeParts.length > 0) {
+    compactLabel = activeLabel
+  }
+
+  return {
+    fulfilledParts,
+    activeParts,
+    hasPartTracking,
+    isFollowupPending,
+    windowUntil,
+    isWindowActive,
+    compactLabel,
+    fulfilledLabel,
+    activeLabel,
+  }
 }

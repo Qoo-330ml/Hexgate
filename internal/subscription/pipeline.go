@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	candidateParseVersion = 3
+	candidateParseVersion = 4
 	// defaultPassiveFeedAirLeadDays wakes sleeping subscriptions this many calendar days
 	// ahead of the next episode/movie air date to absorb timezone offsets and early leaks.
 	defaultPassiveFeedAirLeadDays = 1
@@ -560,6 +560,9 @@ func (s *Service) subscriptionNeedsPassiveFeed(sub *database.Subscription, now t
 	for _, w := range wanted {
 		switch w.Status {
 		case database.WantedStatusFulfilled:
+			if hasActivePartFollowupWindow(w, now) {
+				return true, ""
+			}
 			fulfilledUnits = append(fulfilledUnits, w)
 		case database.WantedStatusGrabbed,
 			database.WantedStatusDownloading,
@@ -733,7 +736,8 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 	if err != nil {
 		return report, err
 	}
-	if len(pending) == 0 && !sub.UpgradeEnabled {
+	hasPartFollowup := s.subscriptionHasActivePartFollowup(sub.ID)
+	if len(pending) == 0 && !sub.UpgradeEnabled && !hasPartFollowup {
 		s.recomputeStatusNow(sub, media, seasons)
 		return report, nil
 	}
@@ -828,6 +832,13 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 			}
 			report.Warnings = append(report.Warnings, warns...)
 		}
+		if pfDispatched, pfMethods, pfWarns := s.evaluateEpisodePartFollowupWithOrder(ctx, sub, media, seasons, candidates, prePhaseOrder, prePhaseAllowPaid, prePhaseMaxSourceRank); pfDispatched > 0 || len(pfWarns) > 0 {
+			report.DispatchedUnits += pfDispatched
+			for _, m := range pfMethods {
+				report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+			}
+			report.Warnings = append(report.Warnings, pfWarns...)
+		}
 		publicUpgradeDispatched := 0
 		if sub.UpgradeEnabled {
 			upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, prePhaseOrder, prePhaseAllowPaid, prePhaseMaxSourceRank)
@@ -845,8 +856,9 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 			return report, err
 		}
 		needHexPoolForPending := len(pending) > 0 && !(s.isDryRun() && publicMatched >= len(pending))
+		needHexPoolForPart := s.subscriptionHasActivePartFollowup(sub.ID)
 		needHexPoolForUpgrade := sub.UpgradeEnabled && publicUpgradeDispatched == 0 && (force || len(pending) == 0)
-		if needHexPoolForPending || needHexPoolForUpgrade {
+		if needHexPoolForPending || needHexPoolForPart || needHexPoolForUpgrade {
 			s.searchHexPoolIntoPool(ctx, media, report)
 			candidates, err = s.listCandidatesForMedia(media, seasons, 1000)
 			if err != nil {
@@ -860,6 +872,13 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 					report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
 				}
 				report.Warnings = append(report.Warnings, warns...)
+			}
+			if pfDispatched, pfMethods, pfWarns := s.evaluateEpisodePartFollowupWithOrder(ctx, sub, media, seasons, candidates, deliveryOrder, true, -1); pfDispatched > 0 || len(pfWarns) > 0 {
+				report.DispatchedUnits += pfDispatched
+				for _, m := range pfMethods {
+					report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+				}
+				report.Warnings = append(report.Warnings, pfWarns...)
 			}
 			if needHexPoolForUpgrade {
 				upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, deliveryOrder, true, -1)
@@ -887,6 +906,13 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 				report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
 			}
 			report.Warnings = append(report.Warnings, warns...)
+		}
+		if pfDispatched, pfMethods, pfWarns := s.evaluateEpisodePartFollowupWithOrder(ctx, sub, media, seasons, candidates, deliveryOrder, true, -1); pfDispatched > 0 || len(pfWarns) > 0 {
+			report.DispatchedUnits += pfDispatched
+			for _, m := range pfMethods {
+				report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+			}
+			report.Warnings = append(report.Warnings, pfWarns...)
 		}
 		if sub.UpgradeEnabled {
 			upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, deliveryOrder, true, -1)
@@ -1578,6 +1604,10 @@ func (s *Service) runPassiveMatchForCandidates(ctx context.Context, candidates [
 			dispatched += d
 			warnings = append(warnings, warns...)
 		}
+		if d, _, warns := s.evaluateEpisodePartFollowup(ctx, sub, media, seasons, filtered); d > 0 || len(warns) > 0 {
+			dispatched += d
+			warnings = append(warnings, warns...)
+		}
 		if sub.UpgradeEnabled {
 			d, _, warns := s.evaluateUpgradeCandidates(ctx, sub, media, seasons, filtered)
 			dispatched += d
@@ -2084,6 +2114,7 @@ func (s *Service) executeCloudDelivery(
 			})
 			return 0, hpErr
 		}
+		s.stampActivePartsOnWanted(claimedIDs, sc, nil, units)
 		s.markTransferSucceeded(sub, attempt, claimedIDs, outcome, qualSnap)
 		_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 			SubscriptionID: sub.ID,
@@ -2224,6 +2255,7 @@ func (s *Service) executeCloudDelivery(
 			return 0, tErr
 		}
 
+		s.stampActivePartsOnWanted(claimedIDs, sc, selectedFileNames, units)
 		s.markTransferSucceeded(sub, attempt, claimedIDs, outcome, qualSnap)
 		s.rememberGrabbedMutableShare(sub, media, sc.cand.Provider, sc.cand.DownloadURL, sc.cand.ReceiveCode)
 		_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
@@ -2321,6 +2353,7 @@ func (s *Service) executeCloudDelivery(
 		_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
 		s.bindEpisodeClaims(epClaimIDs, attempt.ID, taskID)
 
+		s.stampActivePartsOnWanted(claimedIDs, sc, nil, units)
 		now := s.now()
 		for _, id := range claimedIDs {
 			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", id).Updates(map[string]any{
@@ -2413,15 +2446,17 @@ func (s *Service) markUnitsFulfilledOrOrganizing(ids []uint, storageID, remotePa
 
 	if nextStatus == database.WantedStatusFulfilled {
 		// Direct completion (without async organizer pipeline): recycle any superseded cloud file now,
-		// and clear stale waiting state for non-upgrade completions.
+		// commit multi-part episode progress, and clear stale waiting state for non-upgrade completions.
 		s.maybeFinalizeDirectUpgrade(context.Background(), ids, remotePath)
 		var items []database.SubscriptionWantedItem
 		if err := s.store.DB.Where("id IN ?", ids).Find(&items).Error; err == nil {
 			for _, it := range items {
 				sel := decodeSelectionState(it.SelectionStateJSON)
-				if sel != nil && !sel.UpgradePending && sel.PendingDeletionID == 0 {
-					_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", it.ID).Update("selection_state_json", "").Error
+				if sel != nil && (sel.UpgradePending || sel.PendingDeletionID > 0) {
+					continue
 				}
+				committed := commitPartStateOnFulfilled(sel, remotePath, now)
+				_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", it.ID).Update("selection_state_json", encodeSelectionState(committed)).Error
 			}
 		}
 	}
@@ -2453,6 +2488,8 @@ func (s *Service) releaseWantedForImmediateFallback(ids []uint) {
 		sel := decodeSelectionState(it.SelectionStateJSON)
 		if sel != nil && sel.UpgradePending {
 			upgradeIDs = append(upgradeIDs, it.ID)
+		} else if sel != nil && sel.PartFollowupPending {
+			s.revertPartFollowupUnit(it, now)
 		} else {
 			normalIDs = append(normalIDs, it.ID)
 		}

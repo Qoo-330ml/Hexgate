@@ -18,6 +18,7 @@ function parseTab(raw: string | null): PipelineTab {
 export default function PipelineHub() {
   const [searchParams, setSearchParams] = useSearchParams()
   const [defaultsOpen, setDefaultsOpen] = useState(false)
+  const [configVersion, setConfigVersion] = useState(0)
   const tab = parseTab(searchParams.get("tab"))
 
   const setTab = (next: PipelineTab) => {
@@ -63,11 +64,15 @@ export default function PipelineHub() {
         </Button>
       </div>
 
-      {tab === "strm" && <StrmTaskPage embedded />}
-      {tab === "organizer" && <OrganizerPage embedded />}
+      {tab === "strm" && <StrmTaskPage embedded configVersion={configVersion} />}
+      {tab === "organizer" && <OrganizerPage embedded configVersion={configVersion} />}
       {tab === "upload" && <UploadPage embedded />}
 
-      <PipelineDefaultsDrawer open={defaultsOpen} onClose={() => setDefaultsOpen(false)} />
+      <PipelineDefaultsDrawer
+        open={defaultsOpen}
+        onClose={() => setDefaultsOpen(false)}
+        onSaved={() => setConfigVersion(v => v + 1)}
+      />
     </div>
   )
 }

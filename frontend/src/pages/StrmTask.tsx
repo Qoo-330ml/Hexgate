@@ -65,7 +65,7 @@ function normalizeStrmTasks(config: ConfigData): ConfigData {
   return normalized
 }
 
-export default function StrmTaskPage({ embedded = false }: { embedded?: boolean } = {}) {
+export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { embedded?: boolean; configVersion?: number } = {}) {
   const [config, setConfig] = useState<ConfigData>(defaultConfig)
   const [strmRunning, setStrmRunning] = useState(false)
   const [singleTaskRunning, setSingleTaskRunning] = useState<number | null>(null)
@@ -73,6 +73,7 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
   const { toast } = useToast()
   const [polling, setPolling] = useState(0)
   const [loaded, setLoaded] = useState(false)
+  const [configResetKey, setConfigResetKey] = useState(0)
   const [strmMissing, setStrmMissing] = useState<string[]>([])
 
   const folderBrowseDisabledReason = hasActiveCloudStorage(config)
@@ -95,13 +96,14 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
       .then(data => {
         if (!active) return
         setConfig(normalizeStrmTasks(mergeDefaults(data.data)))
+        setConfigResetKey(prev => prev + 1)
         setLoaded(true)
       })
       .catch(err => {
         if (active) showMsg("error", getErrorMessage(err, "加载 STRM 配置失败"))
       })
     return () => { active = false }
-  }, [showMsg])
+  }, [showMsg, configVersion])
 
   useEffect(() => {
     if (!loaded) return
@@ -144,6 +146,7 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
 
   const autoSaveStatus = useAutoSave(config, persistConfig, {
     enabled: loaded,
+    resetKey: configResetKey,
     onError: err => showMsg("error", getErrorMessage(err)),
   })
 
