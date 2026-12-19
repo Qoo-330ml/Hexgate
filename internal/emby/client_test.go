@@ -313,3 +313,152 @@ func TestSeriesUpdatedAfterSendsMinDateLastSaved(t *testing.T) {
 		t.Fatalf("items = %#v", items)
 	}
 }
+
+func TestMediaFoldersPrefersVirtualFoldersAndCollectsPathInfos(t *testing.T) {
+	legacyCalled := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Library/VirtualFolders":
+			if r.Header.Get("X-Emby-Token") != "token" {
+				t.Fatalf("X-Emby-Token = %q, want token", r.Header.Get("X-Emby-Token"))
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"ItemId":    "lib-anime",
+					"Name":      "动漫节目",
+					"Locations": []string{"/strm/media/动漫", "/strm/media/电视剧/国漫"},
+					"LibraryOptions": map[string]any{
+						"PathInfos": []map[string]any{
+							{"Path": "/strm/media/电视剧/国漫"},
+							{"Path": "/strm/media/电视剧/日番"},
+						},
+					},
+				},
+				{
+					"Id":        "lib-movies",
+					"Name":      "华语电影",
+					"Locations": []string{"/strm/media/电影/华语电影"},
+				},
+			})
+		case "/Library/MediaFolders":
+			legacyCalled = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"TotalRecordCount": 2016,
+				"Items": []map[string]any{
+					{"Id": "sub-1", "Name": "00 -01 -00 (2023)", "Path": "/strm/media/电影/动画电影/00 -01 -00 (2023)"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	folders, err := NewClient(server.URL, "token").MediaFolders(context.Background())
+	if err != nil {
+		t.Fatalf("MediaFolders() error = %v", err)
+	}
+	if legacyCalled {
+		t.Fatal("expected /Library/MediaFolders not to be called when /Library/VirtualFolders succeeds with paths")
+	}
+	if len(folders) != 2 {
+		t.Fatalf("len(folders) = %d, want 2: %#v", len(folders), folders)
+	}
+	if folders[0].ID != "lib-anime" || folders[0].Name != "动漫节目" || folders[0].Path != "/strm/media/动漫" {
+		t.Fatalf("folders[0] = %#v", folders[0])
+	}
+	wantPaths := []string{"/strm/media/动漫", "/strm/media/电视剧/国漫", "/strm/media/电视剧/日番"}
+	if len(folders[0].Paths) != len(wantPaths) {
+		t.Fatalf("folders[0].Paths = %#v, want %#v", folders[0].Paths, wantPaths)
+	}
+	for i := range wantPaths {
+		if folders[0].Paths[i] != wantPaths[i] {
+			t.Fatalf("folders[0].Paths[%d] = %q, want %q", i, folders[0].Paths[i], wantPaths[i])
+		}
+	}
+	if folders[1].ID != "lib-movies" || folders[1].Path != "/strm/media/电影/华语电影" {
+		t.Fatalf("folders[1] = %#v", folders[1])
+	}
+}
+
+func TestMediaFoldersFallsBackToLegacyWhenVirtualFoldersUnavailable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Library/VirtualFolders":
+			http.NotFound(w, r)
+		case "/Library/MediaFolders":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{
+						"Id":                "lib-1",
+						"Name":              "电影",
+						"Locations":         []string{"/media/movies"},
+						"PhysicalLocations": []string{"/media/movies", "/media/movies-4k"},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	folders, err := NewClient(server.URL, "token").MediaFolders(context.Background())
+	if err != nil {
+		t.Fatalf("MediaFolders() error = %v", err)
+	}
+	if len(folders) != 1 || folders[0].ID != "lib-1" {
+		t.Fatalf("folders = %#v", folders)
+	}
+	if len(folders[0].Paths) != 2 || folders[0].Paths[0] != "/media/movies" || folders[0].Paths[1] != "/media/movies-4k" {
+		t.Fatalf("folders[0].Paths = %#v", folders[0].Paths)
+	}
+}
+
+func TestMediaFoldersFallsBackToLegacyWhenVirtualFoldersLackPaths(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Library/VirtualFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"ItemId": "lib-1", "Name": "电影"},
+			})
+		case "/Library/MediaFolders":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{"Id": "lib-1", "Name": "电影", "Path": "/media/movies"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	folders, err := NewClient(server.URL, "token").MediaFolders(context.Background())
+	if err != nil {
+		t.Fatalf("MediaFolders() error = %v", err)
+	}
+	if len(folders) != 1 || folders[0].Path != "/media/movies" {
+		t.Fatalf("folders = %#v", folders)
+	}
+}
+
+func TestMediaFoldersRespectsCanceledContextWithoutFallback(t *testing.T) {
+	legacyCalled := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/Library/MediaFolders" {
+			legacyCalled = true
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := NewClient(server.URL, "token").MediaFolders(ctx); err == nil {
+		t.Fatal("expected error for canceled context")
+	}
+	if legacyCalled {
+		t.Fatal("expected /Library/MediaFolders not to be called when context is canceled")
+	}
+}
