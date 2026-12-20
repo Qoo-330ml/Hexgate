@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -2191,6 +2192,8 @@ var (
 	subscriptionFeedPollMu     sync.Mutex
 	subscriptionShareWatchMu   sync.Mutex
 	subscriptionActiveSearchMu sync.Mutex
+	subscriptionSearchingMu    sync.Mutex
+	subscriptionSearching      = map[uint]bool{}
 )
 
 func startSubscriptionWorker() {
@@ -2256,6 +2259,118 @@ func runManualPTPoll(reqCtx context.Context, pollFn func(context.Context) (*subs
 	defer subscriptionPTPollMu.Unlock()
 	rep, err := pollFn(subscriptionDetachedContext(reqCtx))
 	return rep, false, err
+}
+
+func tryMarkSubscriptionSearching(id uint) bool {
+	if id == 0 {
+		return false
+	}
+	subscriptionSearchingMu.Lock()
+	defer subscriptionSearchingMu.Unlock()
+	if subscriptionSearching[id] {
+		return false
+	}
+	subscriptionSearching[id] = true
+	return true
+}
+
+func unmarkSubscriptionSearching(id uint) {
+	if id == 0 {
+		return
+	}
+	subscriptionSearchingMu.Lock()
+	delete(subscriptionSearching, id)
+	subscriptionSearchingMu.Unlock()
+}
+
+func isSubscriptionSearching(id uint) bool {
+	if id == 0 {
+		return false
+	}
+	subscriptionSearchingMu.Lock()
+	defer subscriptionSearchingMu.Unlock()
+	return subscriptionSearching[id]
+}
+
+func listSearchingSubscriptionIDs() []uint {
+	subscriptionSearchingMu.Lock()
+	defer subscriptionSearchingMu.Unlock()
+	if len(subscriptionSearching) == 0 {
+		return []uint{}
+	}
+	ids := make([]uint, 0, len(subscriptionSearching))
+	for id := range subscriptionSearching {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+// triggerSubscriptionSearchAsync launches a detached background search for subscriptionID.
+// Returns (queued=true, alreadyRunning=false) when a new background run is started,
+// or (queued=false, alreadyRunning=true) when a search for the same subscription is already in flight.
+func triggerSubscriptionSearchAsync(
+	reqCtx context.Context,
+	subscriptionID uint,
+	title string,
+	searchFn func(context.Context, uint) (*subscription.SearchDispatchReport, error),
+) (queued bool, alreadyRunning bool) {
+	if subscriptionID == 0 || searchFn == nil {
+		return false, false
+	}
+	if !tryMarkSubscriptionSearching(subscriptionID) {
+		return false, true
+	}
+	bgCtx := subscriptionDetachedContext(reqCtx)
+	PublishServerEvent("subscriptions", map[string]any{
+		"action":          "search_started",
+		"subscription_id": subscriptionID,
+	})
+	go func() {
+		var (
+			rep *subscription.SearchDispatchReport
+			err error
+		)
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("后台搜源异常中止: %v", r)
+			}
+			unmarkSubscriptionSearching(subscriptionID)
+			resolvedTitle := strings.TrimSpace(title)
+			if rep != nil && strings.TrimSpace(rep.Title) != "" {
+				resolvedTitle = strings.TrimSpace(rep.Title)
+			}
+			evDetail := map[string]any{
+				"action":          "search_finished",
+				"subscription_id": subscriptionID,
+				"title":           resolvedTitle,
+			}
+			if err != nil {
+				evDetail["error"] = err.Error()
+				if store != nil && !errors.Is(err, context.Canceled) {
+					hexlog.New("warn", "subscription", "sub.search_failed").
+						Narrative("订阅《%s》后台搜源失败：%v", resolvedTitle, err).
+						Emit(store)
+				}
+			} else if rep != nil {
+				evDetail["queried_sources"] = rep.QueriedSources
+				evDetail["fetched_items"] = rep.FetchedItems
+				evDetail["matched_items"] = rep.MatchedItems
+				evDetail["dispatched_units"] = rep.DispatchedUnits
+				if store != nil {
+					hexlog.New("info", "subscription", "sub.search_done").
+						Narrative("订阅《%s》后台搜源完成：检索 %d 个源（%d 条结果，命中 %d 条），投递 %d 单元",
+							resolvedTitle, rep.QueriedSources, rep.FetchedItems, rep.MatchedItems, rep.DispatchedUnits).
+						Metric("命中候选", fmt.Sprintf("%d 条", rep.MatchedItems)).
+						Metric("已投递", fmt.Sprintf("%d 单元", rep.DispatchedUnits), "good").
+						Emit(store)
+				}
+			}
+			PublishServerEvent("subscriptions", evDetail)
+		}()
+		rep, err = searchFn(bgCtx, subscriptionID)
+	}()
+	return true, false
 }
 
 func (w *subscriptionWorker) loop(ctx context.Context) {

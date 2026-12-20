@@ -76,7 +76,11 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
     toast({ variant, text })
   }, [toast])
 
-  const ws = useSubscriptionsWorkspace(activeTab, notify)
+  const closeDiscover = useCallback(() => {
+    setDiscoverOpen(false)
+  }, [])
+
+  const ws = useSubscriptionsWorkspace(activeTab, notify, closeDiscover)
 
   return (
     <div className="space-y-3">
@@ -277,7 +281,7 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
             viewMode={viewMode}
             batchMode={ws.batchMode}
             selectedIds={ws.selectedIds}
-            cardSearchingId={ws.cardSearchingId}
+            searchingIds={ws.searchingIds}
             storages={ws.storages}
             defaultStorageId={ws.defaultStorageId}
             onOpenDiscover={openDiscover}
@@ -337,7 +341,10 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
             defaultStorageId={ws.defaultStorageId}
             availableSources={ws.availableSources}
             memory={ws.memory}
-            searchingSub={ws.detailState.searchingSub}
+            searchingSub={
+              ws.detailState.searchingSub ||
+              Boolean(ws.detailState.detail && ws.searchingIds.has(ws.detailState.detail.id))
+            }
             grabbingWantedId={ws.detailState.grabbingWantedId}
             reselectingWantedId={ws.detailState.reselectingWantedId}
             restoringDeletionId={ws.detailState.restoringDeletionId}

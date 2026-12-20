@@ -31,7 +31,7 @@ type Props = {
   viewMode: "poster" | "card"
   batchMode: boolean
   selectedIds: Set<number>
-  cardSearchingId: number
+  searchingIds: Set<number>
   storages: StorageOption[]
   defaultStorageId: string
   onOpenDiscover: () => void
@@ -49,7 +49,7 @@ export default function SubscriptionCardsGrid({
   viewMode,
   batchMode,
   selectedIds,
-  cardSearchingId,
+  searchingIds,
   storages,
   defaultStorageId,
   onOpenDiscover,
@@ -92,9 +92,12 @@ export default function SubscriptionCardsGrid({
           const stMeta = subscriptionStatusMeta(sub.status)
           const isWaitingLive = sub.waiting_units > 0 && Boolean(sub.next_expected_import_at)
           const isSelected = selectedIds.has(sub.id)
+          const isSearching = searchingIds.has(sub.id)
 
           let liveHint = ""
-          if (isWaitingLive) {
+          if (isSearching) {
+            liveHint = "后台搜源中..."
+          } else if (isWaitingLive) {
             liveHint = `预计 ${formatCountdown(sub.next_expected_import_at)}`
           } else if (sub.upgrading_units) {
             liveHint = `洗版 ${sub.upgrading_units} 集`
@@ -170,12 +173,12 @@ export default function SubscriptionCardsGrid({
                   >
                     <button
                       type="button"
-                      title="立即搜源"
-                      disabled={cardSearchingId === sub.id}
+                      title={isSearching ? "后台搜源中..." : "立即搜源"}
+                      disabled={isSearching}
                       onClick={() => onSearchNow(sub)}
                       className="flex h-8 w-8 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-[var(--mdy-btn-primary)] cursor-pointer"
                     >
-                      <Zap className={cn("h-3.5 w-3.5", cardSearchingId === sub.id && "animate-pulse")} />
+                      <Zap className={cn("h-3.5 w-3.5", isSearching && "animate-pulse")} />
                     </button>
                     <button
                       type="button"
@@ -249,6 +252,7 @@ export default function SubscriptionCardsGrid({
         const stMeta = subscriptionStatusMeta(sub.status)
         const isWaitingLive = sub.waiting_units > 0 && Boolean(sub.next_expected_import_at)
         const isSelected = selectedIds.has(sub.id)
+        const isSearching = searchingIds.has(sub.id)
         const ambientTint = isWaitingLive
           ? "from-sky-500/[0.08] via-transparent to-transparent"
           : sub.upgrading_units
@@ -339,7 +343,12 @@ export default function SubscriptionCardsGrid({
 
                 {/* Actionable live hint */}
                 <div className="mt-1.5 min-h-[22px] flex items-center">
-                  {isWaitingLive ? (
+                  {isSearching ? (
+                    <span className="inline-flex max-w-full items-center gap-1 rounded-lg bg-primary/12 px-2 py-0.5 text-[11px] font-semibold text-primary">
+                      <Zap className="h-3 w-3 shrink-0 animate-pulse" />
+                      <span className="truncate">后台搜源中...</span>
+                    </span>
+                  ) : isWaitingLive ? (
                     <span className="inline-flex max-w-full items-center gap-1 rounded-lg bg-sky-500/12 px-2 py-0.5 text-[11px] font-semibold text-sky-600 dark:text-sky-400">
                       <Clock className="h-3 w-3 shrink-0" />
                       <span className="truncate">预计入库：{formatCountdown(sub.next_expected_import_at)}</span>
@@ -445,11 +454,11 @@ export default function SubscriptionCardsGrid({
                       variant="ghost"
                       size="icon-sm"
                       className="h-7 w-7 sm:h-6.5 sm:w-6.5"
-                      title="立即搜源"
-                      disabled={cardSearchingId === sub.id}
+                      title={isSearching ? "后台搜源中..." : "立即搜源"}
+                      disabled={isSearching}
                       onClick={() => onSearchNow(sub)}
                     >
-                      <Zap className={cn("h-3.5 w-3.5 sm:h-3 sm:w-3", cardSearchingId === sub.id && "animate-pulse text-primary")} />
+                      <Zap className={cn("h-3.5 w-3.5 sm:h-3 sm:w-3", isSearching && "animate-pulse text-primary")} />
                     </Button>
                     <Button
                       variant="ghost"

@@ -68,7 +68,14 @@ export default function PrepareSubscriptionDialog({
   const [upgradeEnabled, setUpgradeEnabled] = useState(true)
   const [storageId, setStorageId] = useState("")
   const [selectedSourceIds, setSelectedSourceIds] = useState<string[]>([])
+  const [submittingAction, setSubmittingAction] = useState<"create_only" | "create_and_search" | null>(null)
   const initializedKeyRef = useRef("")
+
+  useEffect(() => {
+    if (!submitting || !open) {
+      setSubmittingAction(null)
+    }
+  }, [submitting, open])
 
   const effectiveSources = prepareData?.available_sources ?? availableSources
   const defaultStorage = resolveDefaultStorageOption(storages, prepareData?.default_storage_id)
@@ -102,7 +109,8 @@ export default function PrepareSubscriptionDialog({
   const selectedStorage = storageId ? resolveStorageOption(storages, storageId) : undefined
 
   const triggerSubmit = (searchImmediately: boolean) => {
-    if (!prepareData || noSourceSelected) return
+    if (!prepareData || noSourceSelected || submitting) return
+    setSubmittingAction(searchImmediately ? "create_and_search" : "create_only")
     void onSubmit({
       selection_mode: mode,
       rule_set_id: mode === "rule" && ruleId > 0 ? ruleId : undefined,
@@ -333,20 +341,20 @@ export default function PrepareSubscriptionDialog({
         )}
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>取消</Button>
+          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={submitting}>取消</Button>
           <Button
             variant="secondary"
             onClick={() => triggerSubmit(false)}
             disabled={preparing || !prepareData || submitting || noSourceSelected}
           >
-            {submitting ? "创建中..." : "仅创建订阅"}
+            {submitting && submittingAction === "create_only" ? "创建中..." : "仅创建订阅"}
           </Button>
           <Button
             onClick={() => triggerSubmit(true)}
             disabled={preparing || !prepareData || submitting || noSourceSelected}
           >
             <Zap className="h-3.5 w-3.5" />
-            {submitting ? "处理中..." : "创建并立即搜源"}
+            {submitting && submittingAction === "create_and_search" ? "创建中..." : "创建并立即搜源"}
           </Button>
         </DialogFooter>
       </DialogContent>

@@ -218,7 +218,10 @@ func listSubscriptionsHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"subscriptions": items})
+	c.JSON(http.StatusOK, gin.H{
+		"subscriptions": items,
+		"searching_ids": listSearchingSubscriptionIDs(),
+	})
 }
 
 func getSubscriptionScheduleHandler(c *gin.Context) {
@@ -269,7 +272,10 @@ func createSubscriptionHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	var req subscription.CreateSubscriptionRequest
+	var req struct {
+		subscription.CreateSubscriptionRequest
+		SearchImmediately bool `json:"search_immediately"`
+	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请求参数格式无效"})
 		return
@@ -277,12 +283,38 @@ func createSubscriptionHandler(c *gin.Context) {
 	if req.Origin == "" {
 		req.Origin = "web"
 	}
-	detail, reused, err := svc.CreateSubscription(c.Request.Context(), req)
+	detail, reused, err := svc.CreateSubscription(c.Request.Context(), req.CreateSubscriptionRequest)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"subscription": detail, "reused": reused})
+	searchQueued := false
+	searchRunning := false
+	if detail != nil && detail.ID > 0 {
+		PublishServerEvent("subscriptions", map[string]any{
+			"action":          "created",
+			"subscription_id": detail.ID,
+		})
+		searchRunning = isSubscriptionSearching(detail.ID)
+		if req.SearchImmediately {
+			queued, alreadyRunning := triggerSubscriptionSearchAsync(
+				c.Request.Context(),
+				detail.ID,
+				detail.Title,
+				func(ctx context.Context, id uint) (*subscription.SearchDispatchReport, error) {
+					return svc.SearchAndDispatchSubscription(ctx, id, true)
+				},
+			)
+			searchQueued = queued
+			searchRunning = queued || alreadyRunning
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"subscription":   detail,
+		"reused":         reused,
+		"search_queued":  searchQueued,
+		"search_running": searchRunning,
+	})
 }
 
 func getSubscriptionDetailHandler(c *gin.Context) {
@@ -304,7 +336,10 @@ func getSubscriptionDetailHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"subscription": detail})
+	c.JSON(http.StatusOK, gin.H{
+		"subscription": detail,
+		"searching":    isSubscriptionSearching(id),
+	})
 }
 
 func updateSubscriptionHandler(c *gin.Context) {
@@ -654,11 +689,52 @@ func searchSubscriptionNowHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	asyncMode := strings.EqualFold(strings.TrimSpace(c.Query("async")), "1") ||
+		strings.EqualFold(strings.TrimSpace(c.Query("async")), "true")
+	if asyncMode {
+		detail, dErr := svc.GetSubscriptionDetail(id)
+		if dErr != nil {
+			if errors.Is(dErr, gorm.ErrRecordNotFound) {
+				c.JSON(http.StatusNotFound, gin.H{"error": "订阅不存在"})
+				return
+			}
+			c.JSON(http.StatusInternalServerError, gin.H{"error": dErr.Error()})
+			return
+		}
+		queued, alreadyRunning := triggerSubscriptionSearchAsync(
+			c.Request.Context(),
+			id,
+			detail.Title,
+			func(ctx context.Context, subID uint) (*subscription.SearchDispatchReport, error) {
+				return svc.SearchAndDispatchSubscription(ctx, subID, true)
+			},
+		)
+		c.JSON(http.StatusAccepted, gin.H{
+			"queued":          queued,
+			"already_running": alreadyRunning,
+			"subscription_id": id,
+		})
+		return
+	}
+	if !tryMarkSubscriptionSearching(id) {
+		c.JSON(http.StatusConflict, gin.H{"error": "该订阅正在后台搜源中，请稍候"})
+		return
+	}
+	defer unmarkSubscriptionSearching(id)
 	rep, err := svc.SearchAndDispatchSubscription(c.Request.Context(), id, true)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	PublishServerEvent("subscriptions", map[string]any{
+		"action":           "search_finished",
+		"subscription_id":  id,
+		"title":            rep.Title,
+		"queried_sources":  rep.QueriedSources,
+		"fetched_items":    rep.FetchedItems,
+		"matched_items":    rep.MatchedItems,
+		"dispatched_units": rep.DispatchedUnits,
+	})
 	c.JSON(http.StatusOK, rep)
 }
 

@@ -134,6 +134,12 @@ export default function SubscriptionDetailDrawer({
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 pb-3">
             <div className="flex flex-wrap items-center gap-1.5">
               <SubscriptionStatusBadge status={detail.status} />
+              {searchingSub && (
+                <Badge variant="blue" className="gap-1">
+                  <Zap className="h-3 w-3 animate-pulse" />
+                  后台搜源中
+                </Badge>
+              )}
               {detail.follow_future && <Badge variant="teal">追新开启</Badge>}
               {detail.upgrade_enabled && <Badge variant="outline">无痛洗版</Badge>}
               {activePartFollowupCount > 0 && (

@@ -247,3 +247,91 @@ func TestRunManualPTPoll_DetachesFromRequestCancelAndSerializes(t *testing.T) {
 		t.Fatalf("expected worker shutdown to cancel detached context, got %v", detached.Err())
 	}
 }
+
+func TestTriggerSubscriptionSearchAsync_NonBlockingDetachedAndDeduplicated(t *testing.T) {
+	prevBus := defaultEventBus
+	defaultEventBus = NewEventBus(0)
+	t.Cleanup(func() { defaultEventBus = prevBus })
+
+	_, ch, unsub := defaultEventBus.Subscribe([]string{"subscriptions"})
+	defer unsub()
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var sawCtxErr error
+
+	const subID uint = 9001
+	queued, alreadyRunning := triggerSubscriptionSearchAsync(reqCtx, subID, "测试剧集", func(ctx context.Context, id uint) (*subscription.SearchDispatchReport, error) {
+		close(started)
+		<-release
+		sawCtxErr = ctx.Err()
+		return &subscription.SearchDispatchReport{
+			SubscriptionID:  id,
+			Title:           "测试剧集",
+			QueriedSources:  3,
+			FetchedItems:    12,
+			MatchedItems:    4,
+			DispatchedUnits: 2,
+		}, nil
+	})
+	if !queued || alreadyRunning {
+		t.Fatalf("expected first trigger queued=true alreadyRunning=false, got queued=%v alreadyRunning=%v", queued, alreadyRunning)
+	}
+
+	<-started
+	// Cancel caller HTTP request immediately — background search must continue unaffected.
+	cancelReq()
+
+	if !isSubscriptionSearching(subID) {
+		t.Fatalf("expected subscription %d to be marked searching while running", subID)
+	}
+	ids := listSearchingSubscriptionIDs()
+	found := false
+	for _, id := range ids {
+		if id == subID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected %d in listSearchingSubscriptionIDs(), got %v", subID, ids)
+	}
+
+	// Duplicate trigger while in-flight must be deduplicated.
+	dupCalled := false
+	q2, running2 := triggerSubscriptionSearchAsync(context.Background(), subID, "测试剧集", func(ctx context.Context, id uint) (*subscription.SearchDispatchReport, error) {
+		dupCalled = true
+		return &subscription.SearchDispatchReport{}, nil
+	})
+	if q2 || !running2 || dupCalled {
+		t.Fatalf("expected duplicate trigger to be skipped: queued=%v alreadyRunning=%v dupCalled=%v", q2, running2, dupCalled)
+	}
+
+	close(release)
+
+	// Wait for search_finished SSE event and verify searching state is cleared.
+	deadline := time.After(3 * time.Second)
+	var finishedEv *ServerChangeEvent
+	for finishedEv == nil {
+		select {
+		case ev := <-ch:
+			if ev.Detail != nil && ev.Detail["action"] == "search_finished" {
+				copyEv := ev
+				finishedEv = &copyEv
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for search_finished SSE event")
+		}
+	}
+
+	if sawCtxErr != nil {
+		t.Fatalf("expected detached context not to be cancelled by request cancel, got %v", sawCtxErr)
+	}
+	if isSubscriptionSearching(subID) {
+		t.Fatalf("expected searching flag cleared after completion")
+	}
+	if finishedEv.Detail["matched_items"] != 4 || finishedEv.Detail["dispatched_units"] != 2 {
+		t.Fatalf("unexpected search_finished detail: %+v", finishedEv.Detail)
+	}
+}

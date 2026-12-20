@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { apiFetch } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { usePolling } from "@/lib/usePolling"
-import { useServerEvent } from "@/lib/sse"
+import { useServerEvent, type ServerChangeEvent } from "@/lib/sse"
 import { useSubscriptionDetail } from "./useSubscriptionDetail"
 import type {
   HealthReport,
@@ -44,6 +44,7 @@ export type TriageStats = {
 export function useSubscriptionsWorkspace(
   activeTab: WorkspaceTab,
   notify: (variant: "success" | "error", text: string) => void,
+  onSubscriptionCreated?: () => void,
 ) {
   const [scheduleRefreshSignal, setScheduleRefreshSignal] = useState(0)
   const [health, setHealth] = useState<HealthReport | null>(null)
@@ -64,7 +65,43 @@ export function useSubscriptionsWorkspace(
   const [batchMode, setBatchMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
   const [batchWorking, setBatchWorking] = useState(false)
-  const [cardSearchingId, setCardSearchingId] = useState<number>(0)
+  const [searchingIds, setSearchingIds] = useState<Set<number>>(() => new Set())
+  const pendingBgSearchesRef = useRef<Map<number, { title: string; startedAt: number }>>(new Map())
+
+  const registerBgSearch = useCallback((subId: number, title: string) => {
+    if (!subId) return
+    pendingBgSearchesRef.current.set(subId, { title, startedAt: Date.now() })
+    setSearchingIds(prev => {
+      if (prev.has(subId)) return prev
+      const next = new Set(prev)
+      next.add(subId)
+      return next
+    })
+  }, [])
+
+  const syncSearchingIdsFromServer = useCallback((rawIds: unknown, requestedAt: number) => {
+    if (!Array.isArray(rawIds)) return
+    const next = new Set<number>()
+    for (const raw of rawIds) {
+      const id = Number(raw)
+      if (Number.isFinite(id) && id > 0) next.add(id)
+    }
+    const finishedFallback: Array<{ id: number; title: string }> = []
+    for (const [id, meta] of pendingBgSearchesRef.current.entries()) {
+      if (next.has(id)) continue
+      if (meta.startedAt > requestedAt) {
+        // Ignore stale GET responses that started before this background search was queued.
+        next.add(id)
+      } else {
+        pendingBgSearchesRef.current.delete(id)
+        finishedFallback.push({ id, title: meta.title })
+      }
+    }
+    setSearchingIds(next)
+    for (const item of finishedFallback) {
+      notify("success", `《${item.title}》后台搜源已完成`)
+    }
+  }, [notify])
 
   // Prepare / Create modal
   const [prepareOpen, setPrepareOpen] = useState(false)
@@ -79,6 +116,7 @@ export function useSubscriptionsWorkspace(
 
   const loadBase = useCallback(async (silent = false) => {
     if (!silent) setLoading(true)
+    const requestedAt = Date.now()
     try {
       const [subRes, healthRes, ruleRes, storageRes, settingsRes] = await Promise.all([
         apiFetch("/api/subscriptions?status=all"),
@@ -90,6 +128,7 @@ export function useSubscriptionsWorkspace(
       if (subRes.ok) {
         const d = await subRes.json()
         setSubscriptions(Array.isArray(d.subscriptions) ? d.subscriptions : [])
+        syncSearchingIdsFromServer(d.searching_ids, requestedAt)
         setScheduleRefreshSignal(n => n + 1)
       }
       if (healthRes.ok) {
@@ -139,10 +178,11 @@ export function useSubscriptionsWorkspace(
     } finally {
       if (!silent) setLoading(false)
     }
-  }, [notify])
+  }, [notify, syncSearchingIdsFromServer])
 
   // 轻量轮询/SSE 刷新：仅拉取动态变化的订阅列表与体检摘要，避免每 30s 重复拉取规则/存储/静态设置
   const loadSubscriptionsOnly = useCallback(async (silent = true, signal?: AbortSignal) => {
+    const requestedAt = Date.now()
     try {
       const [subRes, healthRes] = await Promise.all([
         apiFetch("/api/subscriptions?status=all", { signal }),
@@ -153,6 +193,7 @@ export function useSubscriptionsWorkspace(
         const d = await subRes.json()
         if (!signal?.aborted) {
           setSubscriptions(Array.isArray(d.subscriptions) ? d.subscriptions : [])
+          syncSearchingIdsFromServer(d.searching_ids, requestedAt)
           if (activeTab === "schedule") {
             setScheduleRefreshSignal(n => n + 1)
           }
@@ -166,16 +207,16 @@ export function useSubscriptionsWorkspace(
       if (err instanceof DOMException && err.name === "AbortError") return
       if (!silent) notify("error", getErrorMessage(err))
     }
-  }, [activeTab, notify])
+  }, [activeTab, notify, syncSearchingIdsFromServer])
 
   const refreshBaseSilent = useCallback(() => loadSubscriptionsOnly(true), [loadSubscriptionsOnly])
-  const detailState = useSubscriptionDetail(notify, refreshBaseSilent)
+  const detailState = useSubscriptionDetail(notify, refreshBaseSilent, registerBgSearch)
 
   useEffect(() => {
     void loadBase()
   }, [loadBase])
 
-  // Fallback silent poll every 30s + immediate SSE invalidation (lightweight 2-endpoint refresh)
+  // Fallback silent poll every 30s + fast 3s poll while background searches are active
   usePolling(
     async signal => {
       await loadSubscriptionsOnly(true, signal)
@@ -183,12 +224,58 @@ export function useSubscriptionsWorkspace(
     30_000,
     { enabled: activeTab === "subs", immediate: false },
   )
+  usePolling(
+    async signal => {
+      await loadSubscriptionsOnly(true, signal)
+      if (!signal?.aborted) {
+        await detailState.refreshOpenDetailSilent()
+      }
+    },
+    3_000,
+    { enabled: searchingIds.size > 0, immediate: false },
+  )
   useServerEvent(
     ["subscriptions", "downloads"],
-    () => {
+    (ev: ServerChangeEvent) => {
+      const detail = ev.detail
+      const action = typeof detail?.action === "string" ? detail.action : ""
+      const eventSubId = typeof detail?.subscription_id === "number" ? detail.subscription_id : 0
+      if (action === "search_started" && eventSubId > 0) {
+        setSearchingIds(prev => {
+          if (prev.has(eventSubId)) return prev
+          const next = new Set(prev)
+          next.add(eventSubId)
+          return next
+        })
+      } else if (action === "search_finished" && eventSubId > 0) {
+        setSearchingIds(prev => {
+          if (!prev.has(eventSubId)) return prev
+          const next = new Set(prev)
+          next.delete(eventSubId)
+          return next
+        })
+        const tracked = pendingBgSearchesRef.current.get(eventSubId)
+        if (tracked) {
+          pendingBgSearchesRef.current.delete(eventSubId)
+          const title = (typeof detail?.title === "string" && detail.title.trim()) || tracked.title
+          const errMsg = typeof detail?.error === "string" ? detail.error.trim() : ""
+          if (errMsg) {
+            notify("error", `《${title}》后台搜源失败：${errMsg}`)
+          } else {
+            const queried = Number(detail?.queried_sources || 0)
+            const matched = Number(detail?.matched_items || 0)
+            const dispatched = Number(detail?.dispatched_units || 0)
+            notify(
+              "success",
+              `《${title}》后台搜源完成：检索 ${queried} 个源，命中 ${matched} 条，投递 ${dispatched} 单元`,
+            )
+          }
+        }
+      }
       void loadSubscriptionsOnly(true)
+      void detailState.refreshOpenDetailSilent()
     },
-    activeTab === "subs",
+    true,
   )
 
   useEffect(() => {
@@ -248,32 +335,32 @@ export function useSubscriptionsWorkspace(
           target_storage_id: formPayload.target_storage_id,
           source_ids: formPayload.source_ids,
           upgrade_enabled: formPayload.upgrade_enabled,
+          search_immediately: formPayload.searchImmediately,
         }),
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || "创建订阅失败")
 
       const subId: number | undefined = data.subscription?.id
-      if (formPayload.searchImmediately && subId) {
-        const searchRes = await apiFetch(`/api/subscriptions/${subId}/search-now`, { method: "POST" })
-        const searchData = await searchRes.json().catch(() => ({}))
-        if (searchRes.ok) {
-          notify(
-            "success",
-            `已创建《${prepareData.title}》并立即搜源：命中 ${searchData.matched_items || 0} 条，投递 ${searchData.dispatched_units || 0} 单元`,
-          )
-        } else {
-          notify("success", `已创建《${prepareData.title}》（立即搜源提示：${searchData.error || "稍后自动重试"}）`)
-        }
+      const bgSearchRunning = Boolean(formPayload.searchImmediately && subId && data.search_running !== false)
+      if (bgSearchRunning && subId) {
+        registerBgSearch(subId, prepareData.title)
+        notify(
+          "success",
+          data.reused
+            ? `已复用现有订阅《${prepareData.title}》，后台正在搜源`
+            : `已创建订阅《${prepareData.title}》，后台正在搜源`,
+        )
       } else {
         notify("success", data.reused ? `已复用现有订阅《${prepareData.title}》` : `已创建订阅《${prepareData.title}》`)
       }
 
       setPrepareOpen(false)
       setDiscoverClearSignal(n => n + 1)
-      await loadBase()
+      onSubscriptionCreated?.()
+      void loadBase(true)
       if (subId) {
-        void detailState.openDetail(subId)
+        void detailState.openDetail(subId, { initialSearching: bgSearchRunning })
       }
     } catch (err: unknown) {
       notify("error", getErrorMessage(err))
@@ -317,21 +404,27 @@ export function useSubscriptionsWorkspace(
   }
 
   const handleCardSearchNow = async (sub: SubscriptionSummary) => {
-    setCardSearchingId(sub.id)
+    registerBgSearch(sub.id, sub.title)
     try {
-      const res = await apiFetch(`/api/subscriptions/${sub.id}/search-now`, { method: "POST" })
-      const data = await res.json()
+      const res = await apiFetch(`/api/subscriptions/${sub.id}/search-now?async=1`, { method: "POST" })
+      const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.error || "立即搜源失败")
       notify(
         "success",
-        `《${sub.title}》已检索 ${data.queried_sources || 0} 个源，命中 ${data.matched_items || 0} 条，投递 ${data.dispatched_units || 0} 单元`,
+        data.already_running
+          ? `《${sub.title}》正在后台搜源中，完成后将自动更新`
+          : `已开始后台搜源《${sub.title}》，完成后将自动更新`,
       )
-      await loadBase(true)
-      detailState.reloadIfOpen(sub.id)
+      void loadSubscriptionsOnly(true)
     } catch (err: unknown) {
+      pendingBgSearchesRef.current.delete(sub.id)
+      setSearchingIds(prev => {
+        if (!prev.has(sub.id)) return prev
+        const next = new Set(prev)
+        next.delete(sub.id)
+        return next
+      })
       notify("error", getErrorMessage(err))
-    } finally {
-      setCardSearchingId(0)
     }
   }
 
@@ -344,15 +437,21 @@ export function useSubscriptionsWorkspace(
       for (const id of ids) {
         const endpoint =
           action === "search"
-            ? `/api/subscriptions/${id}/search-now`
+            ? `/api/subscriptions/${id}/search-now?async=1`
             : `/api/subscriptions/${id}/${action}`
         const res = await apiFetch(endpoint, { method: "POST" })
-        if (res.ok) okCount++
+        if (res.ok) {
+          okCount++
+          if (action === "search") {
+            const sub = subscriptions.find(s => s.id === id)
+            registerBgSearch(id, sub?.title || `订阅 #${id}`)
+          }
+        }
       }
       notify(
         "success",
         action === "search"
-          ? `已完成 ${okCount}/${ids.length} 部订阅的批量搜源`
+          ? `已启动 ${okCount}/${ids.length} 部订阅的后台搜源`
           : action === "pause"
             ? `已批量暂停 ${okCount}/${ids.length} 部订阅`
             : `已批量恢复 ${okCount}/${ids.length} 部订阅`,
@@ -510,7 +609,7 @@ export function useSubscriptionsWorkspace(
     selectedIds,
     setSelectedIds,
     batchWorking,
-    cardSearchingId,
+    searchingIds,
     prepareOpen,
     setPrepareOpen,
     preparing,
