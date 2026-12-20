@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	neturl "net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -46,18 +47,44 @@ type tmdbConfig struct {
 }
 
 type tmdbSettingsView struct {
-	APIKeySet      bool   `json:"api_key_set"`
-	APIKeyMasked   string `json:"api_key_masked"`
-	APIBase        string `json:"api_base"`
-	ImageBase      string `json:"image_base"`
-	PosterBaseURL  string `json:"poster_base_url"`
-	Proxy          string `json:"proxy"`
-	TotalTitles    int64  `json:"total_titles"`
-	CachedOK       int64  `json:"cached_ok"`
-	CachedNotFound int64  `json:"cached_not_found"`
-	CachedError    int64  `json:"cached_error"`
-	PendingCount   int64  `json:"pending_count"`
-	QueueLen       int    `json:"queue_len"`
+	APIKeySet             bool   `json:"api_key_set"`
+	APIKeyMasked          string `json:"api_key_masked"`
+	APIBase               string `json:"api_base"`
+	ImageBase             string `json:"image_base"`
+	PosterBaseURL         string `json:"poster_base_url"`
+	Proxy                 string `json:"proxy"`
+	TotalTitles           int64  `json:"total_titles"`
+	CachedOK              int64  `json:"cached_ok"`
+	CachedNotFound        int64  `json:"cached_not_found"`
+	CachedError           int64  `json:"cached_error"`
+	PendingCount          int64  `json:"pending_count"`
+	QueueLen              int    `json:"queue_len"`
+	UnmatchedFiles        int64  `json:"unmatched_files"`
+	UnmatchedTitles       int64  `json:"unmatched_titles"`
+	ResolverRunning       bool   `json:"resolver_running"`
+	ResolverMatched       int64  `json:"resolver_matched"`
+	ResolverNotFound      int64  `json:"resolver_not_found"`
+	ResolverError         int64  `json:"resolver_error"`
+	ResolverInherited     int64  `json:"resolver_inherited"`
+	ResolverResolvedFiles int64  `json:"resolver_resolved_files"`
+}
+
+var tmdbAPIKeyParamRe = regexp.MustCompile(`(?i)(api_key=)[^&\s"']+`)
+
+func sanitizeTMDBError(raw, apiKey string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = tmdbAPIKeyParamRe.ReplaceAllString(s, "${1}***")
+	key := strings.TrimSpace(apiKey)
+	if key != "" {
+		s = strings.ReplaceAll(s, key, "***")
+		if escaped := neturl.QueryEscape(key); escaped != "" && escaped != key {
+			s = strings.ReplaceAll(s, escaped, "***")
+		}
+	}
+	return s
 }
 
 func normalizeMediaType(raw string, season, episode int) string {
@@ -408,10 +435,11 @@ func (s *Server) fetchAndCacheTMDB(ctx context.Context, mediaType string, tmdbID
 
 	resp, err := cli.Do(req)
 	if err != nil {
+		cleanErr := sanitizeTMDBError(err.Error(), cfg.APIKey)
 		entry.Status = "error"
-		entry.LastError = truncateStr(err.Error(), 240)
+		entry.LastError = truncateStr(cleanErr, 240)
 		s.saveTMDBCacheEntry(&entry)
-		return &entry, err
+		return &entry, errors.New(cleanErr)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
@@ -424,7 +452,7 @@ func (s *Server) fetchAndCacheTMDB(ctx context.Context, mediaType string, tmdbID
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		entry.Status = "error"
-		entry.LastError = truncateStr(fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))), 240)
+		entry.LastError = truncateStr(sanitizeTMDBError(fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))), cfg.APIKey), 240)
 		s.saveTMDBCacheEntry(&entry)
 		return &entry, fmt.Errorf("TMDB HTTP %d", resp.StatusCode)
 	}
@@ -523,19 +551,28 @@ func (s *Server) buildTMDBSettingsView() tmdbSettingsView {
 	if s.tmdbQueue != nil {
 		queueLen = len(s.tmdbQueue)
 	}
+	unmatchedFiles, unmatchedTitles, resMatched, resNotFound, resError := s.queryTMDBResolverStats()
 	return tmdbSettingsView{
-		APIKeySet:      strings.TrimSpace(cfg.APIKey) != "",
-		APIKeyMasked:   maskSecret(cfg.APIKey),
-		APIBase:        cfg.APIBase,
-		ImageBase:      cfg.ImageBase,
-		PosterBaseURL:  resolvePosterBaseURL(cfg.ImageBase),
-		Proxy:          cfg.Proxy,
-		TotalTitles:    totalTitles,
-		CachedOK:       cachedOK,
-		CachedNotFound: cachedNotFound,
-		CachedError:    cachedError,
-		PendingCount:   pending,
-		QueueLen:       queueLen,
+		APIKeySet:             strings.TrimSpace(cfg.APIKey) != "",
+		APIKeyMasked:          maskSecret(cfg.APIKey),
+		APIBase:               cfg.APIBase,
+		ImageBase:             cfg.ImageBase,
+		PosterBaseURL:         resolvePosterBaseURL(cfg.ImageBase),
+		Proxy:                 cfg.Proxy,
+		TotalTitles:           totalTitles,
+		CachedOK:              cachedOK,
+		CachedNotFound:        cachedNotFound,
+		CachedError:           cachedError,
+		PendingCount:          pending,
+		QueueLen:              queueLen,
+		UnmatchedFiles:        unmatchedFiles,
+		UnmatchedTitles:       unmatchedTitles,
+		ResolverRunning:       s.isTMDBResolverRunning(),
+		ResolverMatched:       resMatched,
+		ResolverNotFound:      resNotFound,
+		ResolverError:         resError,
+		ResolverInherited:     s.tmdbResolverInherited.Load(),
+		ResolverResolvedFiles: s.tmdbResolverResolved.Load(),
 	}
 }
 
@@ -623,9 +660,15 @@ func (s *Server) handleAdminUpdateTMDBSettings(c *gin.Context) {
 	s.tmdbCfg = next
 	s.tmdbCfgMu.Unlock()
 
+	connChanged := next.APIKey != cur.APIKey || next.APIBase != cur.APIBase || next.Proxy != cur.Proxy
 	queued := 0
 	if strings.TrimSpace(next.APIKey) != "" {
-		queued = s.enqueueMissingTMDBTitles(false, 100)
+		if connChanged {
+			_ = s.db.Where("status = ?", "error").Delete(&GatewayTMDBCache{}).Error
+			_ = s.db.Where("status = ?", "error").Delete(&GatewayTMDBSearchCache{}).Error
+		}
+		queued = s.enqueueMissingTMDBTitles(false, tmdbSyncQueueBufferSize)
+		s.triggerTMDBResolver(false)
 	}
 
 	view := s.buildTMDBSettingsView()
@@ -699,7 +742,7 @@ func (s *Server) handleAdminTestTMDBSettings(c *gin.Context) {
 	resp, err := cli.Do(httpReq)
 	latencyMs := time.Since(start).Milliseconds()
 	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "连接 TMDB 失败: " + err.Error(), "latency_ms": latencyMs})
+		c.JSON(http.StatusBadGateway, gin.H{"error": "连接 TMDB 失败: " + sanitizeTMDBError(err.Error(), apiKey), "latency_ms": latencyMs})
 		return
 	}
 	defer resp.Body.Close()
@@ -735,14 +778,40 @@ func (s *Server) enqueueMissingTMDBTitles(force bool, limit int) int {
 		TMDBID   int    `gorm:"column:tmdb_id"`
 	}
 	var rows []titleRow
-	_ = s.db.Raw(`
-		SELECT `+normalizedMediaTypeSQL("r")+` AS norm_type, r.tmdb_id AS tmdb_id
-		FROM hexpool_resources AS r
-		WHERE r.tmdb_id > 0
-		GROUP BY norm_type, r.tmdb_id
-		ORDER BY MAX(r.updated_at) DESC
-		LIMIT ?
-	`, limit).Scan(&rows).Error
+	normExpr := normalizedMediaTypeSQL("r")
+	if force {
+		_ = s.db.Raw(`
+			SELECT `+normExpr+` AS norm_type, r.tmdb_id AS tmdb_id
+			FROM hexpool_resources AS r
+			WHERE r.tmdb_id > 0
+			GROUP BY norm_type, r.tmdb_id
+			ORDER BY MAX(r.updated_at) DESC
+			LIMIT ?
+		`, limit).Scan(&rows).Error
+	} else {
+		now := time.Now().UTC()
+		okCutoff := now.Add(-tmdbOKCacheTTL)
+		nfCutoff := now.Add(-tmdbNotFoundCacheTTL)
+		errCutoff := now.Add(-tmdbErrorCacheTTL)
+		_ = s.db.Raw(`
+			SELECT t.norm_type, t.tmdb_id
+			FROM (
+				SELECT `+normExpr+` AS norm_type, r.tmdb_id AS tmdb_id, MAX(r.updated_at) AS latest_at
+				FROM hexpool_resources AS r
+				WHERE r.tmdb_id > 0
+				GROUP BY norm_type, r.tmdb_id
+			) AS t
+			LEFT JOIN hexpool_tmdb_cache AS c
+				ON c.media_type = t.norm_type AND c.tmdb_id = t.tmdb_id
+			WHERE c.id IS NULL
+				OR (c.status = 'ok' AND c.fetched_at < ?)
+				OR (c.status = 'not_found' AND c.fetched_at < ?)
+				OR (c.status = 'error' AND c.fetched_at < ?)
+				OR c.status NOT IN ('ok', 'not_found', 'error')
+			ORDER BY t.latest_at DESC
+			LIMIT ?
+		`, okCutoff, nfCutoff, errCutoff, limit).Scan(&rows).Error
+	}
 	keys := make([]tmdbKey, 0, len(rows))
 	for _, r := range rows {
 		keys = append(keys, tmdbKey{MediaType: r.NormType, TMDBID: r.TMDBID})
@@ -759,6 +828,8 @@ func (s *Server) handleAdminSyncTMDB(c *gin.Context) {
 		Force bool `json:"force"`
 	}
 	_ = c.ShouldBindJSON(&req)
+	// Explicit sync always clears previous transient error cache so failed posters retry immediately.
+	_ = s.db.Where("status = ?", "error").Delete(&GatewayTMDBCache{}).Error
 	queued := s.enqueueMissingTMDBTitles(req.Force, tmdbSyncQueueBufferSize)
 	view := s.buildTMDBSettingsView()
 	c.JSON(http.StatusOK, gin.H{

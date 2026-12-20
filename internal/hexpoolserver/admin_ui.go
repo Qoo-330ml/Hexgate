@@ -755,7 +755,8 @@ const adminConsoleHTML = `<!DOCTYPE html>
     <div id="tmdbModalMsg" class="msg" style="margin:12px 0 0"></div>
     <div class="modal-actions">
       <button type="button" id="tmdbTestBtn" onclick="testTmdbSettings()">测试连接</button>
-      <button type="button" id="tmdbSyncBtn" onclick="syncTmdbNow()">立即补全海报</button>
+      <button type="button" id="tmdbSyncBtn" onclick="syncTmdbNow()">补全海报</button>
+      <button type="button" id="tmdbResolveBtn" onclick="resolveUnmatchedNow(false)">识别未归整</button>
       <span style="flex:1"></span>
       <button type="button" onclick="closeTmdbModal()">关闭</button>
       <button class="primary" type="submit" id="tmdbSaveBtn">保存设置</button>
@@ -813,6 +814,7 @@ let resState = {
   posterBaseUrl: 'https://image.tmdb.org/t/p/w342',
   tmdbConfigured: false,
   pendingMetadata: 0,
+  resolverRunning: false,
   autoPollCount: 0,
   autoPollTimer: null,
   seq: 0,
@@ -957,6 +959,7 @@ async function loadResourcesTab(silent) {
     if (data.poster_base_url) resState.posterBaseUrl = data.poster_base_url;
     resState.tmdbConfigured = Boolean(data.tmdb_configured);
     resState.pendingMetadata = Number(data.pending_metadata_count || 0);
+    resState.resolverRunning = Boolean(data.resolver_running);
     resState.loading = false;
     if (currentTab === 'resources') render();
 
@@ -1124,12 +1127,20 @@ function showTmdbModalMsg(text, ok) {
 function renderTmdbStats(s) {
   const box = document.getElementById('tmdbStatsBox');
   if (!box || !s) return;
-  box.innerHTML =
-    '<span>池内影视：<strong>' + (s.total_titles || 0) + '</strong> 部</span>' +
-    '<span>已缓存海报：<strong>' + (s.cached_ok || 0) + '</strong></span>' +
-    '<span>待补全：<strong>' + (s.pending_count || 0) + '</strong></span>' +
-    (s.cached_not_found ? '<span>未找到：<strong>' + s.cached_not_found + '</strong></span>' : '') +
-    (s.queue_len ? '<span>队列中：<strong>' + s.queue_len + '</strong></span>' : '');
+  const parts = [
+    '<span>池内影视：<strong>' + Number(s.total_titles || 0).toLocaleString('zh-CN') + '</strong> 部</span>',
+    '<span>已缓存海报：<strong>' + Number(s.cached_ok || 0).toLocaleString('zh-CN') + '</strong></span>',
+    '<span>待补全：<strong>' + Number(s.pending_count || 0).toLocaleString('zh-CN') + '</strong></span>',
+  ];
+  if (s.cached_error) parts.push('<span>海报报错：<strong>' + Number(s.cached_error).toLocaleString('zh-CN') + '</strong></span>');
+  if (s.cached_not_found) parts.push('<span>未找到：<strong>' + Number(s.cached_not_found).toLocaleString('zh-CN') + '</strong></span>');
+  if (s.queue_len) parts.push('<span>海报队列：<strong>' + Number(s.queue_len).toLocaleString('zh-CN') + '</strong></span>');
+  if (s.unmatched_files || s.resolver_matched || s.resolver_running) {
+    parts.push('<span>未识别文件：<strong>' + Number(s.unmatched_files || 0).toLocaleString('zh-CN') + '</strong>（' + Number(s.unmatched_titles || 0).toLocaleString('zh-CN') + ' 部片名）</span>');
+    if (s.resolver_matched) parts.push('<span>已反查归整：<strong>' + Number(s.resolver_matched).toLocaleString('zh-CN') + '</strong> 部</span>');
+    if (s.resolver_running) parts.push('<span>识别状态：<strong style="color:var(--ok)">后台运行中</strong></span>');
+  }
+  box.innerHTML = parts.join('');
 }
 async function openTmdbModal() {
   document.getElementById('tmdbModal').className = 'modal-bg show';
@@ -1233,7 +1244,39 @@ async function syncTmdbNow() {
     showTmdbModalMsg(e.message || '触发补全失败', false);
   } finally {
     btn.disabled = false;
-    btn.textContent = '立即补全海报';
+    btn.textContent = '补全海报';
+  }
+}
+async function resolveUnmatchedNow(fromBanner) {
+  const btn = document.getElementById(fromBanner ? 'bannerResolveBtn' : 'tmdbResolveBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '识别中...';
+  }
+  if (!fromBanner) showTmdbModalMsg('', true);
+  try {
+    const res = await api('/hexpool/admin/api/tmdb/resolve-unmatched', {
+      method: 'POST',
+      body: JSON.stringify({ retry_errors: true }),
+    });
+    if (res.settings) {
+      renderTmdbStats(res.settings);
+      resState.unmatchedCount = Number(res.settings.unmatched_files || 0);
+      resState.resolverRunning = Boolean(res.settings.resolver_running);
+    }
+    const text = res.message || '已触发后台识别未归整片源';
+    if (!fromBanner) showTmdbModalMsg(text, true);
+    showMsg(text, true);
+    await refreshAll();
+  } catch (e) {
+    const errText = e.message || '触发识别失败';
+    if (!fromBanner) showTmdbModalMsg(errText, false);
+    showMsg(errText, false);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = fromBanner ? '启动后台识别 TMDB' : '识别未归整';
+    }
   }
 }
 
@@ -1731,17 +1774,34 @@ function renderResourcesPanel() {
     '</div>';
 
   let bannerHtml = '';
-  if (!useListMode && !resState.loading && !resState.error) {
-    if (!resState.tmdbConfigured && !(resState.wallItems || []).some(x => x.poster_path)) {
-      bannerHtml = '<div class="wall-banner warn">' +
-        '<span>尚未配置 TMDB API Key，当前以默认藏书票封面展示。配置后将自动拉取并本地缓存高清海报、评分与中文简介。</span>' +
-        '<button type="button" class="sm primary" onclick="openTmdbModal()">配置 TMDB</button>' +
+  if (!resState.loading && !resState.error) {
+    if (resState.mediaType === 'unmatched' && resState.unmatchedCount > 0) {
+      bannerHtml = '<div class="wall-banner' + (resState.resolverRunning ? '' : ' warn') + '">' +
+        '<span>' + (resState.resolverRunning
+          ? ('后台正在按片名与年份自动反查 TMDB ID（剩余 ' + Number(resState.unmatchedCount).toLocaleString('zh-CN') + ' 个文件），识别出的作品会自动归整到海报墙。')
+          : ('网关支持按片名 + 年份本地同名继承及联网反查 TMDB ID，归整后将自动出现在海报墙中。')) + '</span>' +
+        '<div class="row-actions">' +
+          '<button type="button" id="bannerResolveBtn" class="sm primary" onclick="resolveUnmatchedNow(true)">启动后台识别 TMDB</button>' +
+          '<button type="button" class="sm" onclick="openTmdbModal()">TMDB 设置</button>' +
+        '</div>' +
       '</div>';
-    } else if (resState.tmdbConfigured && resState.pendingMetadata > 0) {
-      bannerHtml = '<div class="wall-banner">' +
-        '<span>正在后台补全本页 ' + resState.pendingMetadata + ' 部作品的 TMDB 海报与评分，稍后自动刷新...</span>' +
-        '<button type="button" class="sm" onclick="loadResourcesTab()">立即刷新</button>' +
-      '</div>';
+    } else if (!useListMode) {
+      if (!resState.tmdbConfigured && !(resState.wallItems || []).some(x => x.poster_path)) {
+        bannerHtml = '<div class="wall-banner warn">' +
+          '<span>尚未配置 TMDB API Key，当前以默认藏书票封面展示。配置后将自动拉取并本地缓存高清海报、评分与中文简介。</span>' +
+          '<button type="button" class="sm primary" onclick="openTmdbModal()">配置 TMDB</button>' +
+        '</div>';
+      } else if (resState.tmdbConfigured && resState.pendingMetadata > 0) {
+        bannerHtml = '<div class="wall-banner">' +
+          '<span>正在后台补全本页 ' + resState.pendingMetadata + ' 部作品的 TMDB 海报与评分，稍后自动刷新...</span>' +
+          '<button type="button" class="sm" onclick="loadResourcesTab()">立即刷新</button>' +
+        '</div>';
+      } else if (resState.resolverRunning && resState.unmatchedCount > 0) {
+        bannerHtml = '<div class="wall-banner">' +
+          '<span>后台正在持续识别未归整片源（剩余 ' + Number(resState.unmatchedCount).toLocaleString('zh-CN') + ' 个文件），识别后将自动加入海报墙。</span>' +
+          '<button type="button" class="sm" onclick="refreshAll()">刷新统计</button>' +
+        '</div>';
+      }
     }
   }
 
@@ -1779,7 +1839,7 @@ function renderResourcesPanel() {
         '</div>' +
       '</div>'
     ) : '';
-    return introHtml + filterBarHtml +
+    return introHtml + filterBarHtml + bannerHtml +
       '<div class="card"><div class="table-wrap"><table><thead><tr><th>资源名</th><th>TMDB / 集数</th><th>规格 / 大小</th><th>在线 / 总持有人</th><th>SHA1</th></tr></thead><tbody>' +
       (rows || '<tr><td colspan="5" class="sub">' + (resState.mediaType === 'unmatched' ? '没有未识别 TMDB 的文件' : '暂无符合条件的资源') + '</td></tr>') +
       '</tbody></table></div>' + pager + '</div>';

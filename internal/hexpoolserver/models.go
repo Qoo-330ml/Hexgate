@@ -144,6 +144,22 @@ type GatewayTMDBCache struct {
 
 func (GatewayTMDBCache) TableName() string { return "hexpool_tmdb_cache" }
 
+type GatewayTMDBSearchCache struct {
+	ID           uint      `gorm:"primaryKey" json:"id"`
+	MediaType    string    `gorm:"uniqueIndex:idx_gw_tmdb_search_key;size:16" json:"media_type"` // movie | tv
+	NormTitle    string    `gorm:"uniqueIndex:idx_gw_tmdb_search_key;size:512" json:"norm_title"`
+	RawTitle     string    `gorm:"size:512" json:"raw_title"`
+	TMDBYear     int       `gorm:"uniqueIndex:idx_gw_tmdb_search_key" json:"tmdb_year"`
+	TMDBID       int       `gorm:"index:idx_gw_tmdb_search_id" json:"tmdb_id"`
+	MatchedTitle string    `gorm:"size:512" json:"matched_title"`
+	Status       string    `gorm:"index:idx_gw_tmdb_search_status;size:24" json:"status"` // matched | not_found | error
+	LastError    string    `gorm:"size:256" json:"last_error,omitempty"`
+	FetchedAt    time.Time `gorm:"index:idx_gw_tmdb_search_fetched" json:"fetched_at"`
+	UpdatedAt    time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (GatewayTMDBSearchCache) TableName() string { return "hexpool_tmdb_search_cache" }
+
 func openGatewayDB(dbPath string) (*gorm.DB, error) {
 	dbPath = strings.TrimSpace(dbPath)
 	if dbPath == "" {
@@ -176,8 +192,10 @@ func openGatewayDB(dbPath string) (*gorm.DB, error) {
 		&GatewayAdminSession{},
 		&GatewaySetting{},
 		&GatewayTMDBCache{},
+		&GatewayTMDBSearchCache{},
 	); err != nil {
 		return nil, fmt.Errorf("migrate gateway db: %w", err)
 	}
+	_ = db.Exec("CREATE INDEX IF NOT EXISTS idx_gw_resources_title_year_tmdb ON hexpool_resources(tmdb_title, tmdb_year, tmdb_id);").Error
 	return db, nil
 }

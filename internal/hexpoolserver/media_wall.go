@@ -303,6 +303,7 @@ func (s *Server) handleAdminMediaWall(c *gin.Context) {
 			"poster_base_url":        posterBaseURL,
 			"tmdb_configured":        tmdbConfigured,
 			"pending_metadata_count": 0,
+			"resolver_running":       s.isTMDBResolverRunning(),
 		})
 		return
 	}
@@ -357,6 +358,7 @@ func (s *Server) handleAdminMediaWall(c *gin.Context) {
 			"poster_base_url":        posterBaseURL,
 			"tmdb_configured":        tmdbConfigured,
 			"pending_metadata_count": 0,
+			"resolver_running":       s.isTMDBResolverRunning(),
 		})
 		return
 	}
@@ -409,6 +411,7 @@ func (s *Server) handleAdminMediaWall(c *gin.Context) {
 			"poster_base_url":        posterBaseURL,
 			"tmdb_configured":        tmdbConfigured,
 			"pending_metadata_count": 0,
+			"resolver_running":       s.isTMDBResolverRunning(),
 		})
 		return
 	}
@@ -473,6 +476,7 @@ func (s *Server) handleAdminMediaWall(c *gin.Context) {
 		"poster_base_url":        posterBaseURL,
 		"tmdb_configured":        tmdbConfigured,
 		"pending_metadata_count": len(missingKeys),
+		"resolver_running":       s.isTMDBResolverRunning(),
 	})
 }
 

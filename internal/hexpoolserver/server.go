@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -112,6 +113,13 @@ type Server struct {
 	tmdbInFlightMu   sync.Mutex
 	tmdbInFlight     map[tmdbKey]struct{}
 
+	tmdbResolverWakeCh    chan struct{}
+	tmdbResolverMu        sync.Mutex
+	tmdbResolverRunning   bool
+	tmdbResolverInherited atomic.Int64
+	tmdbResolverResolved  atomic.Int64
+	tmdbResolverDelay     time.Duration
+
 	bgCancel context.CancelFunc
 	bgWG     sync.WaitGroup
 
@@ -167,6 +175,13 @@ func NewServer(opts Options) (*Server, error) {
 	if tmdbDelay < 0 {
 		tmdbDelay = 0
 	}
+	resolverDelay := opts.TMDBFetchDelay
+	if resolverDelay == 0 && opts.TMDBHTTPClient == nil {
+		resolverDelay = defaultTMDBResolverDelay
+	}
+	if resolverDelay < 0 {
+		resolverDelay = 0
+	}
 
 	s := &Server{
 		db:                    db,
@@ -193,10 +208,12 @@ func NewServer(opts Options) (*Server, error) {
 			ImageBase: normalizeTMDBImageBase(opts.TMDBImageBase),
 			Proxy:     strings.TrimSpace(opts.TMDBProxy),
 		},
-		tmdbCustomClient: opts.TMDBHTTPClient,
-		tmdbFetchDelay:   tmdbDelay,
-		tmdbQueue:        make(chan tmdbKey, tmdbSyncQueueBufferSize),
-		tmdbInFlight:     make(map[tmdbKey]struct{}),
+		tmdbCustomClient:   opts.TMDBHTTPClient,
+		tmdbFetchDelay:     tmdbDelay,
+		tmdbQueue:          make(chan tmdbKey, tmdbSyncQueueBufferSize),
+		tmdbInFlight:       make(map[tmdbKey]struct{}),
+		tmdbResolverWakeCh: make(chan struct{}, 1),
+		tmdbResolverDelay:  resolverDelay,
 	}
 	if err := s.loadTMDBConfigFromDB(); err != nil {
 		_ = s.Close()
@@ -215,6 +232,11 @@ func NewServer(opts Options) (*Server, error) {
 	go func() {
 		defer s.bgWG.Done()
 		s.runTMDBWorker(bgCtx)
+	}()
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		s.runTMDBResolverWorker(bgCtx)
 	}()
 	if s.nodeCheckInterval > 0 {
 		s.bgWG.Add(1)
@@ -308,6 +330,7 @@ func (s *Server) buildRouter() *gin.Engine {
 		admin.PUT("/settings/tmdb", s.handleAdminUpdateTMDBSettings)
 		admin.POST("/settings/tmdb/test", s.handleAdminTestTMDBSettings)
 		admin.POST("/tmdb/sync", s.handleAdminSyncTMDB)
+		admin.POST("/tmdb/resolve-unmatched", s.handleAdminResolveUnmatchedTMDB)
 		admin.GET("/audits", s.handleAdminListAudits)
 	}
 
@@ -701,6 +724,7 @@ func (s *Server) handleBatchUpsert(c *gin.Context) {
 	now := time.Now().UTC()
 	upserted := 0
 	skipped := 0
+	hasUnmatchedWithTitle := false
 	var newTMDBKeys []tmdbKey
 	for _, item := range req.Items {
 		sha1Norm, err := hexpoolproto.ValidateSHA1(item.SHA1)
@@ -727,7 +751,8 @@ func (s *Server) handleBatchUpsert(c *gin.Context) {
 
 		// Preserve existing TMDB metadata if incoming record has blanks.
 		var existing GatewayResource
-		if err := s.db.Where("sha1 = ?", sha1Norm).First(&existing).Error; err == nil {
+		existingFound := s.db.Where("sha1 = ?", sha1Norm).First(&existing).Error == nil
+		if existingFound {
 			if res.MediaType == "" {
 				res.MediaType = existing.MediaType
 			}
@@ -755,6 +780,17 @@ func (s *Server) handleBatchUpsert(c *gin.Context) {
 			if res.VideoCodec == "" {
 				res.VideoCodec = existing.VideoCodec
 			}
+		}
+
+		// Instant local inheritance for unmatched items sharing title+year with already-known titles.
+		if res.TMDBID <= 0 && res.TMDBTitle != "" {
+			normType := normalizeMediaType(res.MediaType, res.Season, res.Episode)
+			if inherited := s.lookupInheritedTMDBIDForUpsert(normType, res.TMDBTitle, res.TMDBYear); inherited > 0 {
+				res.TMDBID = inherited
+			}
+		}
+
+		if existingFound {
 			res.ID = existing.ID
 			res.CreatedAt = existing.CreatedAt
 			if err := s.db.Save(&res).Error; err != nil {
@@ -787,11 +823,16 @@ func (s *Server) handleBatchUpsert(c *gin.Context) {
 				MediaType: normalizeMediaType(res.MediaType, res.Season, res.Episode),
 				TMDBID:    res.TMDBID,
 			})
+		} else if res.TMDBTitle != "" {
+			hasUnmatchedWithTitle = true
 		}
 		upserted++
 	}
 	if len(newTMDBKeys) > 0 && s.isTMDBConfigured() {
 		s.enqueueTMDBFetch(newTMDBKeys, false)
+	}
+	if hasUnmatchedWithTitle && s.isTMDBConfigured() {
+		s.triggerTMDBResolver(false)
 	}
 
 	c.JSON(http.StatusOK, hexpoolproto.BatchUpsertResponse{

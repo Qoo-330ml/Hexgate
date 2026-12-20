@@ -648,3 +648,312 @@ func TestTMDBSettingsCacheAndSync(t *testing.T) {
 		t.Fatalf("expected api key cleared, got %+v", putResp.Settings)
 	}
 }
+
+func TestTMDBLocalInheritanceAndDisambiguation(t *testing.T) {
+	gw, err := NewServer(Options{
+		DBPath:     ":memory:",
+		AdminToken: "inherit-admin",
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	defer gw.Close()
+	ts := httptest.NewServer(gw.Handler())
+	defer ts.Close()
+
+	_, nodeToken := registerTestNode(t, ts.URL, "inherit-admin", "NAS-Inherit")
+	adminHeaders := map[string]string{"X-Admin-Token": "inherit-admin"}
+
+	shaUnmatchedTV := strings.Repeat("A", 40)
+	shaMatchedTV := strings.Repeat("B", 40)
+	shaDune1984 := strings.Repeat("C", 40)
+	shaDune2021 := strings.Repeat("D", 40)
+	shaDuneNoYear := strings.Repeat("E", 40)
+	shaInterstellarMatched := strings.Repeat("F", 40)
+	shaInterstellarNoYear := strings.Repeat("1", 40)
+	shaLaterUpsertTV := strings.Repeat("2", 40)
+
+	// Upload unmatched resource FIRST, then matched resources so initial upsert cannot inherit yet.
+	upsertNodeResources(t, ts.URL, nodeToken, []hexpoolproto.ResourceMetadata{
+		{
+			SHA1:      shaUnmatchedTV,
+			FileName:  "庆余年.S01E02.mkv",
+			FileSize:  2_000_000_000,
+			MediaType: "tv",
+			TMDBID:    0,
+			TMDBTitle: "庆余年",
+			TMDBYear:  2019,
+			Season:    1,
+			Episode:   2,
+		},
+		{
+			SHA1:      shaDuneNoYear,
+			FileName:  "沙丘.mkv",
+			FileSize:  5_000_000_000,
+			MediaType: "movie",
+			TMDBID:    0,
+			TMDBTitle: "沙丘",
+			TMDBYear:  0,
+		},
+		{
+			SHA1:      shaInterstellarNoYear,
+			FileName:  "星际穿越.mkv",
+			FileSize:  8_000_000_000,
+			MediaType: "movie",
+			TMDBID:    0,
+			TMDBTitle: "星际穿越",
+			TMDBYear:  0,
+		},
+	})
+
+	// Now upload matched references (including two different Dune years for ambiguity test).
+	upsertNodeResources(t, ts.URL, nodeToken, []hexpoolproto.ResourceMetadata{
+		{
+			SHA1:      shaMatchedTV,
+			FileName:  "庆余年.S01E01.mkv",
+			FileSize:  2_000_000_000,
+			MediaType: "tv",
+			TMDBID:    95605,
+			TMDBTitle: "庆余年",
+			TMDBYear:  2019,
+			Season:    1,
+			Episode:   1,
+		},
+		{
+			SHA1:      shaDune1984,
+			FileName:  "Dune.1984.mkv",
+			FileSize:  4_000_000_000,
+			MediaType: "movie",
+			TMDBID:    841,
+			TMDBTitle: "沙丘",
+			TMDBYear:  1984,
+		},
+		{
+			SHA1:      shaDune2021,
+			FileName:  "Dune.2021.mkv",
+			FileSize:  9_000_000_000,
+			MediaType: "movie",
+			TMDBID:    438631,
+			TMDBTitle: "沙丘",
+			TMDBYear:  2021,
+		},
+		{
+			SHA1:      shaInterstellarMatched,
+			FileName:  "Interstellar.2014.mkv",
+			FileSize:  12_000_000_000,
+			MediaType: "movie",
+			TMDBID:    157336,
+			TMDBTitle: "星际穿越",
+			TMDBYear:  2014,
+		},
+	})
+
+	// Trigger resolve-unmatched even without TMDB API key -> runs local inheritance!
+	resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/tmdb/resolve-unmatched", map[string]any{}, adminHeaders)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("resolve-unmatched failed: %d %s", resp.StatusCode, string(data))
+	}
+	var resBody struct {
+		InheritedFiles  int64 `json:"inherited_files"`
+		InheritedGroups int64 `json:"inherited_groups"`
+	}
+	_ = json.Unmarshal(data, &resBody)
+	if resBody.InheritedFiles != 2 || resBody.InheritedGroups != 2 {
+		t.Fatalf("expected 2 inherited files across 2 groups, got %+v", resBody)
+	}
+
+	var rTV, rDune, rInter GatewayResource
+	if err := gw.db.Where("sha1 = ?", shaUnmatchedTV).First(&rTV).Error; err != nil {
+		t.Fatalf("query rTV: %v", err)
+	}
+	if err := gw.db.Where("sha1 = ?", shaDuneNoYear).First(&rDune).Error; err != nil {
+		t.Fatalf("query rDune: %v", err)
+	}
+	if err := gw.db.Where("sha1 = ?", shaInterstellarNoYear).First(&rInter).Error; err != nil {
+		t.Fatalf("query rInter: %v", err)
+	}
+	if rTV.TMDBID != 95605 {
+		t.Fatalf("expected 庆余年 S01E02 to inherit 95605, got %d", rTV.TMDBID)
+	}
+	if rInter.TMDBID != 157336 {
+		t.Fatalf("expected unambiguous 星际穿越 (year=0) to inherit 157336, got %d", rInter.TMDBID)
+	}
+	if rDune.TMDBID != 0 {
+		t.Fatalf("expected ambiguous 沙丘 (year=0) NOT to inherit, got %d", rDune.TMDBID)
+	}
+
+	// Subsequent batch-upsert with tmdb_id=0 and matching title+year should inherit immediately on ingest!
+	upsertNodeResources(t, ts.URL, nodeToken, []hexpoolproto.ResourceMetadata{
+		{
+			SHA1:      shaLaterUpsertTV,
+			FileName:  "庆余年.S01E03.mkv",
+			FileSize:  2_100_000_000,
+			MediaType: "tv",
+			TMDBID:    0,
+			TMDBTitle: "庆余年",
+			TMDBYear:  2019,
+			Season:    1,
+			Episode:   3,
+		},
+	})
+	var rLater GatewayResource
+	_ = gw.db.Where("sha1 = ?", shaLaterUpsertTV).First(&rLater).Error
+	if rLater.TMDBID != 95605 {
+		t.Fatalf("expected real-time upsert inheritance to set 95605, got %d", rLater.TMDBID)
+	}
+}
+
+func TestTMDBSearchResolverAndErrorSanitization(t *testing.T) {
+	var snookerQueries atomic.Int32
+	var onePieceQueries atomic.Int32
+	const secretKey = "super-secret-tmdb-key-9988"
+
+	fakeTMDB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("api_key") != secretKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/3/search/tv":
+			q := r.URL.Query().Get("query")
+			y := r.URL.Query().Get("first_air_date_year")
+			if q == "海贼王" && y == "1999" {
+				onePieceQueries.Add(1)
+				// TMDB zh-CN returns official title "航海王" for alias query "海贼王"
+				_, _ = w.Write([]byte(`{"results":[{"id":37854,"name":"航海王","original_name":"ワンピース","first_air_date":"1999-10-20","poster_path":"/onepiece.jpg","overview":"寻找大秘宝","vote_average":8.7,"vote_count":4500}]}`))
+				return
+			}
+			if q == "哆啦A梦" && y == "1979" {
+				_, _ = w.Write([]byte(`{"results":[{"id":65733,"name":"哆啦A梦","original_name":"ドラえもん","first_air_date":"1979-04-02","poster_path":"/doraemon.jpg","overview":"来自未来的蓝胖子","vote_average":8.1,"vote_count":800}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"results":[]}`))
+		case "/3/search/movie":
+			q := r.URL.Query().Get("query")
+			if strings.Contains(q, "奥利弗") {
+				snookerQueries.Add(1)
+				// Return an unrelated movie to prove year=0 strict matching rejects false positives
+				_, _ = w.Write([]byte(`{"results":[{"id":999001,"title":"Totally Unrelated Movie","release_date":"2020-01-01","vote_count":50}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"results":[]}`))
+		case "/3/movie/603":
+			_, _ = w.Write([]byte(`{"id":603,"title":"黑客帝国","release_date":"1999-03-31","poster_path":"/matrix.jpg","vote_average":8.2}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer fakeTMDB.Close()
+
+	// Verify sanitizeTMDBError never leaks api_key
+	rawErr := `Get "https://api.themoviedb.org/3/tv/123?api_key=` + secretKey + `&language=zh-CN": dial tcp timeout`
+	sanitized := sanitizeTMDBError(rawErr, secretKey)
+	if strings.Contains(sanitized, secretKey) || !strings.Contains(sanitized, "api_key=***") {
+		t.Fatalf("sanitizeTMDBError leaked key or failed to mask: %s", sanitized)
+	}
+
+	gw, err := NewServer(Options{
+		DBPath:         ":memory:",
+		AdminToken:     "resolve-admin",
+		TMDBAPIBase:    fakeTMDB.URL + "/3",
+		TMDBHTTPClient: fakeTMDB.Client(),
+		TMDBFetchDelay: 2 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	defer gw.Close()
+	ts := httptest.NewServer(gw.Handler())
+	defer ts.Close()
+
+	_, nodeToken := registerTestNode(t, ts.URL, "resolve-admin", "NAS-Resolve")
+	adminHeaders := map[string]string{"X-Admin-Token": "resolve-admin"}
+
+	shaOP1 := strings.Repeat("3", 40)
+	shaOP2 := strings.Repeat("4", 40)
+	shaDora := strings.Repeat("5", 40)
+	shaSnooker := strings.Repeat("6", 40)
+	shaMatrix := strings.Repeat("7", 40)
+
+	upsertNodeResources(t, ts.URL, nodeToken, []hexpoolproto.ResourceMetadata{
+		{SHA1: shaOP1, FileName: "OnePiece.S01E01.mkv", FileSize: 1_000_000_000, MediaType: "tv", TMDBID: 0, TMDBTitle: "海贼王", TMDBYear: 1999, Season: 1, Episode: 1},
+		{SHA1: shaOP2, FileName: "OnePiece.S01E02.mkv", FileSize: 1_000_000_000, MediaType: "tv", TMDBID: 0, TMDBTitle: "海贼王", TMDBYear: 1999, Season: 1, Episode: 2},
+		{SHA1: shaDora, FileName: "Doraemon.S01E01.mkv", FileSize: 500_000_000, MediaType: "tv", TMDBID: 0, TMDBTitle: "哆啦A梦", TMDBYear: 1979, Season: 1, Episode: 1},
+		{SHA1: shaSnooker, FileName: "奥利弗·莱恩斯VS阿什利·卡蒂 - 清流.mp4", FileSize: 300_000_000, MediaType: "movie", TMDBID: 0, TMDBTitle: "奥利弗·莱恩斯VS阿什利·卡蒂 - 清流.mp4", TMDBYear: 0},
+		{SHA1: shaMatrix, FileName: "The.Matrix.1999.mkv", FileSize: 9_000_000_000, MediaType: "movie", TMDBID: 603, TMDBTitle: "The Matrix", TMDBYear: 1999},
+	})
+
+	// Seed a fresh status='error' cache row for movie 603 to verify settings update / sync retries it immediately.
+	gw.saveTMDBCacheEntry(&GatewayTMDBCache{
+		MediaType: "movie",
+		TMDBID:    603,
+		Status:    "error",
+		LastError: "old network failure",
+		FetchedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	})
+
+	// Configure TMDB API key -> clears error cache, retries movie 603, AND automatically triggers background resolver!
+	resp, data := doJSONReq(t, http.MethodPut, ts.URL+"/hexpool/admin/api/settings/tmdb", map[string]any{
+		"api_key":  secretKey,
+		"api_base": fakeTMDB.URL + "/3",
+	}, adminHeaders)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("put tmdb settings failed: %d %s", resp.StatusCode, string(data))
+	}
+
+	// Wait until resolver finishes matching 海贼王 (2 files), 哆啦A梦 (1 file), caching snooker as not_found, AND retrying movie 603 to ok.
+	if !waitForCondition(t, 4*time.Second, func() bool {
+		_, d := doJSONReq(t, http.MethodGet, ts.URL+"/hexpool/admin/api/settings/tmdb", nil, adminHeaders)
+		var v tmdbSettingsView
+		_ = json.Unmarshal(d, &v)
+		return v.TotalTitles == 3 && v.CachedOK == 3 && v.UnmatchedFiles == 1 && v.ResolverMatched == 2 && v.ResolverNotFound == 1 && !v.ResolverRunning
+	}) {
+		_, d := doJSONReq(t, http.MethodGet, ts.URL+"/hexpool/admin/api/settings/tmdb", nil, adminHeaders)
+		t.Fatalf("resolver did not reach expected state: %s", string(d))
+	}
+
+	// Verify both One Piece episodes were updated with ONLY 1 search request, and poster was hydrated directly from search.
+	if onePieceQueries.Load() != 1 {
+		t.Fatalf("expected deduplicated 1 search query for 海贼王, got %d", onePieceQueries.Load())
+	}
+	var op1, op2, snk GatewayResource
+	_ = gw.db.Where("sha1 = ?", shaOP1).First(&op1).Error
+	_ = gw.db.Where("sha1 = ?", shaOP2).First(&op2).Error
+	_ = gw.db.Where("sha1 = ?", shaSnooker).First(&snk).Error
+	if op1.TMDBID != 37854 || op2.TMDBID != 37854 {
+		t.Fatalf("expected both One Piece episodes resolved to 37854, got %d and %d", op1.TMDBID, op2.TMDBID)
+	}
+	if snk.TMDBID != 0 {
+		t.Fatalf("expected snooker clip to remain unmatched (0), got %d", snk.TMDBID)
+	}
+
+	// Verify media wall already shows 航海王 with poster /onepiece.jpg
+	resp, data = doJSONReq(t, http.MethodGet, ts.URL+"/hexpool/admin/api/media-wall?q=航海王", nil, adminHeaders)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("media-wall query failed: %d %s", resp.StatusCode, string(data))
+	}
+	var wallResp struct {
+		Items []mediaWallCardView `json:"items"`
+		Total int64               `json:"total"`
+	}
+	_ = json.Unmarshal(data, &wallResp)
+	if wallResp.Total != 1 || len(wallResp.Items) != 1 || wallResp.Items[0].PosterPath != "/onepiece.jpg" || wallResp.Items[0].FileCount != 2 {
+		t.Fatalf("expected 航海王 on poster wall with 2 files and poster, got %+v", wallResp)
+	}
+
+	// Re-trigger resolve-unmatched without retry_not_found -> cached snooker clip must NOT re-query TMDB!
+	snookerBefore := snookerQueries.Load()
+	resp, _ = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/tmdb/resolve-unmatched", map[string]any{
+		"retry_errors":    true,
+		"retry_not_found": false,
+	}, adminHeaders)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("re-trigger resolve-unmatched failed: %d", resp.StatusCode)
+	}
+	time.Sleep(120 * time.Millisecond)
+	if snookerQueries.Load() != snookerBefore {
+		t.Fatalf("expected cached not_found clip not to be re-queried, before=%d after=%d", snookerBefore, snookerQueries.Load())
+	}
+}
