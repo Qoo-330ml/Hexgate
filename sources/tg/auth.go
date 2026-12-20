@@ -371,6 +371,7 @@ func (i *tgInstance) ExecuteAction(ctx context.Context, actionID string, params 
 
 	case "history_status":
 		rtSnap := i.realtime.Snapshot()
+		syncSnap := i.syncLatest.Snapshot()
 		if i.history == nil {
 			return &vfsplugin.ActionResponse{
 				OK:      true,
@@ -379,6 +380,7 @@ func (i *tgInstance) ExecuteAction(ctx context.Context, actionID string, params 
 					"enabled":  false,
 					"backfill": i.backfill.Snapshot(),
 					"realtime": rtSnap,
+					"sync":     syncSnap,
 				},
 			}, nil
 		}
@@ -391,6 +393,8 @@ func (i *tgInstance) ExecuteAction(ctx context.Context, actionID string, params 
 		if prog.Running {
 			msg = fmt.Sprintf("回溯进行中（%d/%d 频道 · 已翻 %d 页 · 新增 %d 条）· 历史库总计 %d 条",
 				prog.CompletedChannels, prog.TotalChannels, prog.PagesFetched, prog.ItemsIndexed, stats.TotalItems)
+		} else if syncSnap.Running {
+			msg = fmt.Sprintf("正在增量同步最新消息 · 历史库总计 %d 条（%d 个频道）", stats.TotalItems, stats.TotalChannels)
 		}
 		return &vfsplugin.ActionResponse{
 			OK:      true,
@@ -402,6 +406,30 @@ func (i *tgInstance) ExecuteAction(ctx context.Context, actionID string, params 
 				"stats":                  stats,
 				"backfill":               prog,
 				"realtime":               rtSnap,
+				"sync":                   syncSnap,
+			},
+		}, nil
+
+	case "sync_latest":
+		if i.history == nil {
+			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "当前实例未启用本地历史索引库，请先开启「启用本地历史索引库」并保存")
+		}
+		maxPages := extraInt(params, "max_pages")
+		syncSnap, syncErr := i.runSyncLatest(ctx, "manual", maxPages)
+		if syncErr != nil && syncSnap.LastNewItems == 0 {
+			return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "增量同步最新消息失败: %v", syncErr)
+		}
+		stats, _ := i.history.Stats(ctx, nil)
+		msg := fmt.Sprintf("增量同步完成：检查 %d 个频道，新增 %d 条资源", len(i.targets), syncSnap.LastNewItems)
+		if len(syncSnap.Warnings) > 0 {
+			msg += fmt.Sprintf("（%d 个频道告警）", len(syncSnap.Warnings))
+		}
+		return &vfsplugin.ActionResponse{
+			OK:      true,
+			Message: msg,
+			Data: map[string]any{
+				"sync":  syncSnap,
+				"stats": stats,
 			},
 		}, nil
 

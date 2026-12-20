@@ -11,6 +11,7 @@ export function useTGHistoryIndex() {
   const [target, setTarget] = useState<PluginInstance | null>(null)
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [syncing, setSyncing] = useState(false)
   const [data, setData] = useState<HistoryStatusPayload | null>(null)
   const [backfillPages, setBackfillPages] = useState("20")
   const [backfillReset, setBackfillReset] = useState(false)
@@ -56,6 +57,7 @@ export function useTGHistoryIndex() {
   )
 
   const isBackfilling = Boolean(data?.backfill?.running)
+  const isSyncing = Boolean(data?.sync?.running)
   const isRealtimeActive = Boolean(
     data?.realtime?.enabled &&
     data.realtime.state !== "stopped" &&
@@ -67,11 +69,11 @@ export function useTGHistoryIndex() {
       if (!target) return
       return fetchStatus(target, true, signal)
     },
-    isBackfilling ? 2000 : 4000,
+    isBackfilling || isSyncing ? 2000 : 4000,
     {
-      enabled: Boolean(target) && (isBackfilling || isRealtimeActive),
+      enabled: Boolean(target) && (isBackfilling || isSyncing || isRealtimeActive),
       immediate: false,
-      restartKey: `${target?.id ?? ""}:${isBackfilling ? "bf" : "rt"}`,
+      restartKey: `${target?.id ?? ""}:${isBackfilling ? "bf" : isSyncing ? "sync" : "rt"}`,
     },
   )
 
@@ -114,6 +116,25 @@ export function useTGHistoryIndex() {
     }
   }, [target, toast, fetchStatus])
 
+  const syncLatest = useCallback(async () => {
+    if (!target) return
+    setSyncing(true)
+    try {
+      const res = await apiFetch(
+        `/api/plugins/${encodeURIComponent(target.type)}/instances/${encodeURIComponent(target.id)}/actions/sync_latest`,
+        { method: "POST", body: JSON.stringify({}) },
+      )
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(json.error || `追新同步失败 (HTTP ${res.status})`)
+      toast({ variant: "success", text: json.message || "增量追新完成" })
+      await fetchStatus(target, true)
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "追新同步失败") })
+    } finally {
+      setSyncing(false)
+    }
+  }, [target, toast, fetchStatus])
+
   const clearIndex = useCallback(async () => {
     if (!target) return
     if (!window.confirm(`确定清空「${target.name}」的本地历史索引记录与回溯游标吗？`)) return
@@ -138,6 +159,7 @@ export function useTGHistoryIndex() {
     target,
     loading,
     busy,
+    syncing,
     data,
     backfillPages,
     backfillReset,
@@ -150,6 +172,7 @@ export function useTGHistoryIndex() {
     },
     startBackfill,
     stopBackfill,
+    syncLatest,
     clearIndex,
   }
 }

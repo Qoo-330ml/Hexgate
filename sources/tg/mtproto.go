@@ -526,8 +526,10 @@ type mtprotoManager struct {
 	store    *session.StorageMemory
 	timeout  time.Duration
 
-	realtime        *realtimeMonitor
-	realtimeTargets []channelTarget
+	realtime         *realtimeMonitor
+	realtimeTargets  []channelTarget
+	onRealtimePrimed func(ctx context.Context)
+	onChannelGap     func(ctx context.Context, channelID int64)
 
 	connectMu sync.Mutex
 	mu        sync.Mutex
@@ -571,6 +573,14 @@ func (m *mtprotoManager) AttachRealtime(rm *realtimeMonitor, targets []channelTa
 	}
 	m.realtime = rm
 	m.realtimeTargets = append([]channelTarget(nil), targets...)
+}
+
+func (m *mtprotoManager) SetRealtimeCallbacks(onPrimed func(ctx context.Context), onChannelGap func(ctx context.Context, channelID int64)) {
+	if m == nil {
+		return
+	}
+	m.onRealtimePrimed = onPrimed
+	m.onChannelGap = onChannelGap
 }
 
 func (m *mtprotoManager) currentDoneCh() chan struct{} {
@@ -654,6 +664,7 @@ func (m *mtprotoManager) EnsureAPI(ctx context.Context) (*tg.Client, error) {
 	}
 	m.mu.Unlock()
 
+	runCtx, cancel := context.WithCancel(context.Background())
 	var gaps *updates.Manager
 	var updateHandler telegram.UpdateHandler
 	if m.realtime != nil && m.realtime.enabled {
@@ -679,16 +690,25 @@ func (m *mtprotoManager) EnsureAPI(ctx context.Context) (*tg.Client, error) {
 		gaps = updates.New(updates.Config{
 			Handler:                         dispatcher,
 			MaxChannelDifferenceConcurrency: 4,
+			OnChannelGap: func(gap updates.ChannelGap) {
+				m.realtime.HandleChannelGap(runCtx, gap, m.lookupPeerByID)
+				if m.onChannelGap != nil && gap.ChannelID > 0 {
+					go m.onChannelGap(runCtx, gap.ChannelID)
+				}
+			},
+			OnChannelInaccessible: func(channelID int64) {
+				m.realtime.markChannelInaccessible(channelID)
+			},
 		})
 		updateHandler = gaps
 	}
 
 	client, err := newGotdClient(m.apiID, m.apiHash, m.store, m.proxyURL, updateHandler)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 
-	runCtx, cancel := context.WithCancel(context.Background())
 	readyCh := make(chan *tg.Client, 1)
 	errCh := make(chan error, 1)
 	doneCh := make(chan struct{})
@@ -779,12 +799,15 @@ func (m *mtprotoManager) primeRealtimeChannels(ctx context.Context, api *tg.Clie
 		m.cacheMu.Unlock()
 	}
 
-	tracked := make(map[int64]struct{})
-	trackPeer := func(rp resolvedPeer) {
+	tracked := make(map[int64]bool)
+	trackPeer := func(rp resolvedPeer, joined bool) {
 		if rp.channelID <= 0 || rp.accessHash == 0 {
 			return
 		}
-		if _, dup := tracked[rp.channelID]; dup {
+		if prevJoined, dup := tracked[rp.channelID]; dup {
+			if joined && !prevJoined {
+				tracked[rp.channelID] = true
+			}
 			return
 		}
 		pts := rp.pts
@@ -792,7 +815,7 @@ func (m *mtprotoManager) primeRealtimeChannels(ctx context.Context, api *tg.Clie
 			pts = 1
 		}
 		if tErr := gaps.TrackChannel(primeCtx, rp.channelID, rp.accessHash, pts); tErr == nil {
-			tracked[rp.channelID] = struct{}{}
+			tracked[rp.channelID] = joined
 		}
 	}
 
@@ -807,7 +830,7 @@ func (m *mtprotoManager) primeRealtimeChannels(ctx context.Context, api *tg.Clie
 			if primeCtx.Err() != nil {
 				break
 			}
-			trackPeer(rp)
+			trackPeer(rp, true)
 		}
 	}
 
@@ -821,16 +844,21 @@ func (m *mtprotoManager) primeRealtimeChannels(ctx context.Context, api *tg.Clie
 			continue
 		}
 		m.realtime.RegisterResolvedPeer(rp)
-		if rp.pts <= 0 {
-			m.cacheMu.RLock()
-			if d, ok := m.dialogsByID[rp.channelID]; ok && d.pts > 0 {
+		joined := false
+		m.cacheMu.RLock()
+		if d, ok := m.dialogsByID[rp.channelID]; ok {
+			joined = true
+			if rp.pts <= 0 && d.pts > 0 {
 				rp.pts = d.pts
 			}
-			m.cacheMu.RUnlock()
 		}
-		trackPeer(rp)
+		m.cacheMu.RUnlock()
+		trackPeer(rp, joined)
 	}
-	m.realtime.setTrackedCount(len(tracked))
+	m.realtime.setTrackedChannels(tracked)
+	if m.onRealtimePrimed != nil && ctx.Err() == nil {
+		go m.onRealtimePrimed(ctx)
+	}
 }
 
 type channelPageResult struct {

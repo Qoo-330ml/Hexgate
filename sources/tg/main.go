@@ -133,6 +133,11 @@ func (p *TGSourcePlugin) Manifest() vfsplugin.Manifest {
 				Description: "查看本地 SQLite 历史索引库条目统计、各频道回溯游标与实时回溯进度",
 			},
 			{
+				ID:          "sync_latest",
+				Title:       "增量同步最新消息",
+				Description: "立即抓取各频道自上次索引以来新发布的消息并写入本地历史索引库",
+			},
+			{
 				ID:          "start_backfill",
 				Title:       "回溯历史消息建库",
 				Description: "后台限速翻页抓取所配频道的历史消息，建立本地历史资源索引库（支持断点续抓）",
@@ -203,6 +208,7 @@ func (p *TGSourcePlugin) Manifest() vfsplugin.Manifest {
 					Help:    "configured：仅实时捕获当前配置的频道列表；all_joined：实时捕获账号已加入的所有频道与群组",
 				},
 				{Key: "history_backfill_pages", Label: "单次回溯每频道翻页数", Type: "number", Default: defaultBackfillPages, Placeholder: "20", Help: "点击「历史索引 → 开始回溯」时每个频道向历史翻取的页数（1–200；网页约 20 条/页，MTProto 约 60 条/页）"},
+				{Key: "history_sync_interval_sec", Label: "自动增量追新间隔（秒）", Type: "number", Default: defaultSyncIntervalSec, Placeholder: "180", Help: "启用本地历史索引后，后台自动增量拉取各频道新消息的周期（30–3600 秒，默认 180 秒；填 0 关闭定时追新）。可兜底未加入频道、静音大频道及重启断档"},
 				{Key: "concurrency", Label: "并发抓取数", Type: "number", Default: defaultConcurrency, Placeholder: "4", Help: "同时抓取的频道数量（范围 1–10，建议 4–6，过高可能触发限流）"},
 				{Key: "api_id", Label: "Telegram API ID（私密频道必填）", Type: "number", Placeholder: "例如 12345678", Help: "如需抓取私密或关闭网页预览的频道，请在 https://my.telegram.org/apps 申请"},
 				{Key: "api_hash", Label: "Telegram API Hash（私密频道必填）", Type: "text", Placeholder: "32 位十六进制 API Hash"},
@@ -314,14 +320,11 @@ func (p *TGSourcePlugin) BuildInstance(_ context.Context, cfg vfsplugin.Instance
 	enableRealtime := extraBool(cfg.Extra, "enable_realtime_monitor", true)
 	realtimeScope := normalizeRealtimeScope(extraString(cfg.Extra, "realtime_scope"))
 	backfillPages := clampBackfillPages(extraInt(cfg.Extra, "history_backfill_pages"), defaultBackfillPages)
+	_, hasSyncInterval := cfg.Extra["history_sync_interval_sec"]
+	syncIntervalSec := clampSyncIntervalSec(extraInt(cfg.Extra, "history_sync_interval_sec"), hasSyncInterval)
 
 	rtMon := newRealtimeMonitor(mtMgr != nil && enableRealtime, realtimeScope, targets, histStore)
-	if mtMgr != nil && rtMon.enabled {
-		mtMgr.AttachRealtime(rtMon, targets)
-		rtMon.StartSupervisor(mtMgr)
-	}
-
-	return &tgInstance{
+	inst := &tgInstance{
 		BaseNonStorageInstance: vfsplugin.BaseNonStorageInstance{
 			PluginKind: vfsplugin.Kind(pluginID),
 			Name:       strings.TrimSpace(cfg.Name),
@@ -336,12 +339,34 @@ func (p *TGSourcePlugin) BuildInstance(_ context.Context, cfg vfsplugin.Instance
 		enableGlobalSearch:   enableGlobalSearch,
 		historyBackfillPages: backfillPages,
 		backfillDelay:        defaultBackfillDelay,
+		syncInterval:         time.Duration(syncIntervalSec) * time.Second,
+		syncInitialDelay:     defaultSyncInitialDelay,
 		proxyLabel:           resolvedProxyCfg.Summary(),
 		client:               &http.Client{Transport: tr, Timeout: timeout},
 		mtproto:              mtMgr,
 		history:              histStore,
 		realtime:             rtMon,
-	}, nil
+	}
+	if mtMgr != nil && rtMon.enabled {
+		mtMgr.AttachRealtime(rtMon, targets)
+		mtMgr.SetRealtimeCallbacks(
+			func(pctx context.Context) {
+				if inst.history != nil && !inst.backfill.Snapshot().Running {
+					syncCtx, cancel := context.WithTimeout(pctx, 60*time.Second)
+					defer cancel()
+					_, _ = inst.runSyncLatest(syncCtx, "mtproto_connect", defaultCatchUpPages)
+				}
+			},
+			func(gctx context.Context, channelID int64) {
+				inst.catchUpChannelByID(gctx, channelID)
+			},
+		)
+		rtMon.StartSupervisor(mtMgr)
+	}
+	if histStore != nil && syncIntervalSec > 0 {
+		inst.syncLatest.StartBackground(inst)
+	}
+	return inst, nil
 }
 
 type tgInstance struct {
@@ -356,12 +381,15 @@ type tgInstance struct {
 	enableGlobalSearch   bool
 	historyBackfillPages int
 	backfillDelay        time.Duration
+	syncInterval         time.Duration
+	syncInitialDelay     time.Duration
 	proxyLabel           string
 	client               *http.Client
 	mtproto              *mtprotoManager
 	history              *historyIndexStore
 	realtime             *realtimeMonitor
 	backfill             backfillRunner
+	syncLatest           syncLatestRunner
 }
 
 type channelFetchResult struct {
@@ -384,6 +412,7 @@ func (i *tgInstance) channelKeys() []string {
 }
 
 func (i *tgInstance) Close() error {
+	i.syncLatest.StopAndWait(2 * time.Second)
 	i.backfill.StopAndWait(3 * time.Second)
 	if i.realtime != nil {
 		i.realtime.StopSupervisor(2 * time.Second)
@@ -1008,6 +1037,23 @@ func (i *tgInstance) collectChannels(ctx context.Context, query string, allowPro
 	// Commit all fetched channels into the local SQLite history index in a single transaction.
 	if i.history != nil && len(upsertBatches) > 0 {
 		_, _ = i.history.UpsertChannelBatches(ctx, upsertBatches)
+		if strings.TrimSpace(query) == "" {
+			for _, b := range upsertBatches {
+				maxID := 0
+				for _, it := range b.Items {
+					if mid := extractMsgIDFromDetailURL(it.DetailURL); mid > maxID {
+						maxID = mid
+					}
+				}
+				if maxID > 0 {
+					_ = i.history.UpdateCursor(ctx, channelCursorUpdate{
+						ChannelKey:   b.ChannelKey,
+						ChannelLabel: b.ChannelLabel,
+						NewestMsgID:  maxID,
+					})
+				}
+			}
+		}
 	}
 	if len(out) == 0 && failedCount == len(i.targets) {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "所有 Telegram 频道拉取均失败: %s", strings.Join(warnings, "; "))

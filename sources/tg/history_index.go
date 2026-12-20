@@ -64,6 +64,7 @@ type channelCursorUpdate struct {
 	LastBackfillAt  int64
 	LastError       string
 	MarkBackfillRun bool
+	ClearError      bool
 }
 
 type historySearchOptions struct {
@@ -522,7 +523,7 @@ FROM tg_channel_cursors WHERE channel_key = ?
 		}
 	}
 	newErr := upd.LastError
-	if !upd.MarkBackfillRun && upd.LastError == "" {
+	if !upd.MarkBackfillRun && !upd.ClearError && upd.LastError == "" {
 		newErr = oldErr
 	}
 

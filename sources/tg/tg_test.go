@@ -13,6 +13,7 @@ import (
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/telegram"
+	"github.com/gotd/td/telegram/updates"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 
@@ -1281,5 +1282,283 @@ func TestSearchSourcesFiltersSynopsisNoise(t *testing.T) {
 	}
 	if !strings.Contains(res.Items[0].Title, "广州风云") {
 		t.Fatalf("expected 广州风云 item, got %+v", res.Items[0])
+	}
+}
+
+func TestRealtimeHandleChannelGapRecoveryAndTrackedStatus(t *testing.T) {
+	store, err := openHistoryIndex(t.TempDir())
+	if err != nil {
+		t.Fatalf("openHistoryIndex: %v", err)
+	}
+	defer store.Close()
+
+	targets := parseChannelTargets("Lsp115,-100888999")
+	rm := newRealtimeMonitor(true, realtimeScopeConfigured, targets, store)
+	rm.setState("connected", "")
+	rm.setTrackedChannels(map[int64]bool{
+		10001:  true,
+		888999: false,
+	})
+	snap := rm.Snapshot()
+	if snap.TrackedChannels != 2 || snap.JoinedTrackedChannels != 1 || snap.UnjoinedTrackedChannels != 1 {
+		t.Fatalf("unexpected tracked counts: %+v", snap)
+	}
+
+	// Pre-populate message 100 in history index so gap recovery skips re-counting it.
+	ctx := context.Background()
+	seedMsg := &tg.Message{
+		ID:      100,
+		Date:    1770000100,
+		PeerID:  &tg.PeerChannel{ChannelID: 10001},
+		Message: "旧片已入库 4K\nhttps://115.com/s/already100",
+	}
+	seedItems := parseMTProtoMessages("Lsp115", "Lsp115", 10001, []*tg.Message{seedMsg})
+	seeded, err := store.UpsertItems(ctx, "public:lsp115", "Lsp115", seedItems)
+	if err != nil || seeded != 1 {
+		t.Fatalf("seed UpsertItems: seeded=%d, err=%v", seeded, err)
+	}
+
+	gap := updates.ChannelGap{
+		ChannelID: 10001,
+		Chats: []tg.ChatClass{
+			&tg.Channel{ID: 10001, Username: "Lsp115", Title: "115主力频道"},
+		},
+		Messages: []tg.MessageClass{
+			// Telegram returns newest-first in difference; HandleChannelGap iterates oldest-first.
+			&tg.Message{
+				ID:      102,
+				Date:    1770000300,
+				PeerID:  &tg.PeerChannel{ChannelID: 10001},
+				Message: "断档恢复新片2 4K\nhttps://pan.quark.cn/s/gap102",
+			},
+			&tg.Message{
+				ID:      101,
+				Date:    1770000200,
+				PeerID:  &tg.PeerChannel{ChannelID: 10001},
+				Message: "断档恢复新片1 4K\nhttps://115.com/s/gap101",
+			},
+			&tg.Message{
+				ID:      100,
+				Date:    1770000100,
+				PeerID:  &tg.PeerChannel{ChannelID: 10001},
+				Message: "旧片已入库 4K\nhttps://115.com/s/already100",
+			},
+		},
+	}
+
+	recovered := rm.HandleChannelGap(ctx, gap, nil)
+	if recovered != 2 {
+		t.Fatalf("expected 2 newly recovered items from ChannelGap (skipping already-indexed msg 100), got %d", recovered)
+	}
+
+	snap = rm.Snapshot()
+	if snap.GapRecoveries != 1 || snap.CapturedItems != 2 || snap.BufferedItems != 2 {
+		t.Fatalf("unexpected snapshot after gap recovery: %+v", snap)
+	}
+
+	hits, err := store.Search(ctx, historySearchOptions{
+		Query:              "断档恢复新片",
+		IncludeAllChannels: true,
+		Limit:              10,
+	})
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("expected 2 gap-recovered items in history index, got %+v, err=%v", hits, err)
+	}
+
+	rm.markChannelInaccessible(888999)
+	snap = rm.Snapshot()
+	if snap.TrackedChannels != 1 || snap.JoinedTrackedChannels != 1 || snap.UnjoinedTrackedChannels != 0 {
+		t.Fatalf("expected inaccessible channel removed from tracked map, got %+v", snap)
+	}
+}
+
+func TestSyncLatestAndBackfillCatchUpNewest(t *testing.T) {
+	var stage atomic.Int32
+	stage.Store(1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		before := r.URL.Query().Get("before")
+		s := stage.Load()
+		switch before {
+		case "":
+			switch s {
+			case 1:
+				_, _ = w.Write([]byte(`
+<a class="tme_messages_more" data-before="30" href="/s/LiveChan?before=30">Older</a>
+<div class="tgme_widget_message_wrap"><div class="tgme_widget_message" data-post="LiveChan/30">
+  <div class="tgme_widget_message_text">沙丘30 4K<br/>https://115.com/s/dune30</div>
+  <time datetime="2026-03-01T00:00:00+00:00"></time>
+</div></div>`))
+			case 2:
+				_, _ = w.Write([]byte(`
+<a class="tme_messages_more" data-before="40" href="/s/LiveChan?before=40">Older</a>
+<div class="tgme_widget_message_wrap"><div class="tgme_widget_message" data-post="LiveChan/40">
+  <div class="tgme_widget_message_text">沙丘40 4K<br/>https://115.com/s/dune40</div>
+  <time datetime="2026-03-02T00:00:00+00:00"></time>
+</div></div>
+<div class="tgme_widget_message_wrap"><div class="tgme_widget_message" data-post="LiveChan/50">
+  <div class="tgme_widget_message_text">沙丘50 4K<br/>https://115.com/s/dune50</div>
+  <time datetime="2026-03-03T00:00:00+00:00"></time>
+</div></div>`))
+			case 3:
+				_, _ = w.Write([]byte(`
+<a class="tme_messages_more" data-before="60" href="/s/LiveChan?before=60">Older</a>
+<div class="tgme_widget_message_wrap"><div class="tgme_widget_message" data-post="LiveChan/60">
+  <div class="tgme_widget_message_text">沙丘60 4K<br/>https://115.com/s/dune60</div>
+  <time datetime="2026-03-04T00:00:00+00:00"></time>
+</div></div>`))
+			default:
+				_, _ = w.Write([]byte(`
+<a class="tme_messages_more" data-before="70" href="/s/LiveChan?before=70">Older</a>
+<div class="tgme_widget_message_wrap"><div class="tgme_widget_message" data-post="LiveChan/70">
+  <div class="tgme_widget_message_text">沙丘70 4K<br/>https://115.com/s/dune70</div>
+  <time datetime="2026-03-05T00:00:00+00:00"></time>
+</div></div>`))
+			}
+		case "40":
+			_, _ = w.Write([]byte(`
+<a class="tme_messages_more" data-before="30" href="/s/LiveChan?before=30">Older</a>
+<div class="tgme_widget_message_wrap"><div class="tgme_widget_message" data-post="LiveChan/30">
+  <div class="tgme_widget_message_text">沙丘30 4K<br/>https://115.com/s/dune30</div>
+  <time datetime="2026-03-01T00:00:00+00:00"></time>
+</div></div>`))
+		case "60":
+			_, _ = w.Write([]byte(`
+<a class="tme_messages_more" data-before="50" href="/s/LiveChan?before=50">Older</a>
+<div class="tgme_widget_message_wrap"><div class="tgme_widget_message" data-post="LiveChan/50">
+  <div class="tgme_widget_message_text">沙丘50 4K<br/>https://115.com/s/dune50</div>
+  <time datetime="2026-03-03T00:00:00+00:00"></time>
+</div></div>`))
+		case "30":
+			_, _ = w.Write([]byte(`
+<div class="tgme_widget_message_wrap"><div class="tgme_widget_message" data-post="LiveChan/20">
+  <div class="tgme_widget_message_text">沙丘20 4K<br/>https://115.com/s/dune20</div>
+  <time datetime="2026-02-28T00:00:00+00:00"></time>
+</div></div>`))
+		default:
+			_, _ = w.Write([]byte(`<div class="tgme_channel_history"></div>`))
+		}
+	}))
+	defer srv.Close()
+
+	plug := &TGSourcePlugin{}
+	plug.SetStateDir(t.TempDir())
+	defer func() {
+		if plug.historyStore != nil {
+			_ = plug.historyStore.Close()
+		}
+	}()
+
+	manifest := plug.Manifest()
+	hasSyncAction := false
+	for _, a := range manifest.Actions {
+		if a.ID == "sync_latest" {
+			hasSyncAction = true
+			break
+		}
+	}
+	if !hasSyncAction {
+		t.Fatalf("manifest missing sync_latest action")
+	}
+	hasSyncField := false
+	for _, f := range manifest.ConfigSchema.Fields {
+		if f.Key == "history_sync_interval_sec" {
+			hasSyncField = true
+			break
+		}
+	}
+	if !hasSyncField {
+		t.Fatalf("manifest missing history_sync_interval_sec field")
+	}
+
+	rawInst, err := plug.BuildInstance(context.Background(), vfsplugin.InstanceConfig{
+		ID:      "tg-sync-latest",
+		Name:    "TG Sync Latest",
+		Type:    "tg",
+		BaseURL: srv.URL,
+		Extra: map[string]any{
+			"channels":                  "LiveChan",
+			"enable_history_index":      true,
+			"history_sync_interval_sec": 0, // control manually in test
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildInstance: %v", err)
+	}
+	inst := rawInst.(*tgInstance)
+	inst.backfillDelay = 0
+	defer inst.Close()
+
+	ctx := context.Background()
+	waitBackfill := func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if !inst.backfill.Snapshot().Running {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("backfill did not finish within timeout")
+	}
+
+	// Stage 1: full backfill to exhaustion (msgs 30 and 20).
+	resp, err := inst.ExecuteAction(ctx, "start_backfill", map[string]any{"max_pages": 5})
+	if err != nil || !resp.OK {
+		t.Fatalf("initial backfill failed: %v, resp=%+v", err, resp)
+	}
+	waitBackfill()
+
+	cur, ok, err := inst.history.GetCursor(ctx, "public:livechan")
+	if err != nil || !ok || !cur.Exhausted || cur.OldestMsgID != 20 || cur.NewestMsgID != 30 {
+		t.Fatalf("unexpected cursor after stage 1: %+v, ok=%v, err=%v", cur, ok, err)
+	}
+
+	// Stage 2: new posts 40 & 50 arrive -> sync_latest catches up only above 30.
+	stage.Store(2)
+	syncResp, err := inst.ExecuteAction(ctx, "sync_latest", nil)
+	if err != nil || !syncResp.OK {
+		t.Fatalf("sync_latest failed: %v, resp=%+v", err, syncResp)
+	}
+	stats, err := inst.history.Stats(ctx, nil)
+	if err != nil || stats.TotalItems != 4 {
+		t.Fatalf("expected 4 items after sync_latest, got %+v, err=%v", stats, err)
+	}
+	cur, ok, err = inst.history.GetCursor(ctx, "public:livechan")
+	if err != nil || !ok || !cur.Exhausted || cur.OldestMsgID != 20 || cur.NewestMsgID != 50 {
+		t.Fatalf("expected cursor preserved Oldest=20/Exhausted=true and advanced Newest=50, got %+v", cur)
+	}
+	statusResp, err := inst.ExecuteAction(ctx, "history_status", nil)
+	if err != nil || !statusResp.OK {
+		t.Fatalf("history_status failed: %v", err)
+	}
+	if _, hasSync := statusResp.Data["sync"]; !hasSync {
+		t.Fatalf("history_status response missing sync field: %+v", statusResp.Data)
+	}
+
+	// Stage 3: post 60 arrives -> non-reset start_backfill on an exhausted channel must still catch up 60 first!
+	stage.Store(3)
+	resp, err = inst.ExecuteAction(ctx, "start_backfill", map[string]any{"max_pages": 5, "reset": false})
+	if err != nil || !resp.OK {
+		t.Fatalf("stage 3 backfill failed: %v, resp=%+v", err, resp)
+	}
+	waitBackfill()
+	stats, err = inst.history.Stats(ctx, nil)
+	if err != nil || stats.TotalItems != 5 {
+		t.Fatalf("expected 5 items after non-reset backfill catch-up on exhausted channel, got %+v, err=%v", stats, err)
+	}
+	cur, ok, err = inst.history.GetCursor(ctx, "public:livechan")
+	if err != nil || !ok || cur.NewestMsgID != 60 || cur.OldestMsgID != 20 {
+		t.Fatalf("expected cursor Newest=60 Oldest=20 after stage 3, got %+v", cur)
+	}
+
+	// Stage 4: post 70 arrives -> FetchFeed (collectChannels) should also advance cursor NewestMsgID to 70.
+	stage.Store(4)
+	feedRes, err := inst.FetchFeed(ctx, vfsplugin.SourceFeedRequest{Limit: 10})
+	if err != nil || len(feedRes.Items) == 0 {
+		t.Fatalf("FetchFeed stage 4 failed: %v, items=%+v", err, feedRes.Items)
+	}
+	cur, ok, err = inst.history.GetCursor(ctx, "public:livechan")
+	if err != nil || !ok || cur.NewestMsgID != 70 {
+		t.Fatalf("expected FetchFeed to advance cursor NewestMsgID to 70, got %+v", cur)
 	}
 }

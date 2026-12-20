@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react"
-import { Cpu, Database, Lock, Play, Radio, RefreshCw, Square, Trash2 } from "lucide-react"
+import { Cpu, Database, Lock, Play, Radio, RefreshCw, Square, Trash2, Zap } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -72,14 +72,32 @@ export type RealtimeStatusSnapshot = {
   scope: string
   state: string
   tracked_channels: number
+  joined_tracked_channels?: number
+  unjoined_tracked_channels?: number
   captured_messages: number
   captured_items: number
   buffered_items: number
+  gap_recoveries?: number
   reconnects: number
   connected_at?: number
   last_event_at?: number
   last_error?: string
   recent_events?: RealtimeEventSummary[]
+}
+
+export type HistorySyncStatus = {
+  enabled: boolean
+  interval_sec: number
+  running: boolean
+  last_reason?: string
+  last_sync_at?: number
+  last_duration_ms?: number
+  last_new_items: number
+  last_scanned_msgs: number
+  total_runs: number
+  total_new_items: number
+  last_error?: string
+  warnings?: string[]
 }
 
 export type HistoryStatusPayload = {
@@ -89,6 +107,28 @@ export type HistoryStatusPayload = {
   stats?: HistoryIndexStats
   backfill?: HistoryBackfillProgress
   realtime?: RealtimeStatusSnapshot
+  sync?: HistorySyncStatus
+}
+
+function formatSyncInterval(sec?: number) {
+  if (!sec || sec <= 0) return "已关闭"
+  if (sec % 60 === 0) return `每 ${sec / 60} 分钟`
+  return `每 ${sec} 秒`
+}
+
+function syncReasonLabel(reason?: string) {
+  switch (reason) {
+    case "startup":
+      return "启动同步"
+    case "periodic":
+      return "定时巡检"
+    case "mtproto_connect":
+      return "重连补齐"
+    case "manual":
+      return "手动追新"
+    default:
+      return reason || ""
+  }
 }
 
 function formatUnixDate(ts?: number) {
@@ -369,6 +409,7 @@ export function TGHistoryIndexDialog({
   target,
   loading,
   busy,
+  syncing,
   data,
   backfillPages,
   backfillReset,
@@ -376,6 +417,7 @@ export function TGHistoryIndexDialog({
   onChangeReset,
   onStartBackfill,
   onStopBackfill,
+  onSyncLatest,
   onRefresh,
   onClear,
   onClose,
@@ -383,6 +425,7 @@ export function TGHistoryIndexDialog({
   target: PluginInstance | null
   loading: boolean
   busy: boolean
+  syncing: boolean
   data: HistoryStatusPayload | null
   backfillPages: string
   backfillReset: boolean
@@ -390,6 +433,7 @@ export function TGHistoryIndexDialog({
   onChangeReset: (v: boolean) => void
   onStartBackfill: () => void
   onStopBackfill: () => void
+  onSyncLatest: () => void
   onRefresh: () => void
   onClear: () => void
   onClose: () => void
@@ -431,11 +475,22 @@ export function TGHistoryIndexDialog({
                   <>
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
                       <span>范围：{data.realtime.scope === "all_joined" ? "全部已加入频道" : "仅配置频道"}</span>
-                      <span>· 追踪频道：{data.realtime.tracked_channels}</span>
+                      <span>
+                        · 追踪频道：{data.realtime.tracked_channels}
+                        {(data.realtime.joined_tracked_channels !== undefined || data.realtime.unjoined_tracked_channels !== undefined) && (
+                          <>（已加入 {data.realtime.joined_tracked_channels ?? 0} / 未加入 {data.realtime.unjoined_tracked_channels ?? 0}）</>
+                        )}
+                      </span>
                       <span>· 已捕获：{data.realtime.captured_items} 条</span>
                       <span>· 队列：{data.realtime.buffered_items} 条</span>
+                      {(data.realtime.gap_recoveries ?? 0) > 0 && <span>· 断档恢复：{data.realtime.gap_recoveries} 次</span>}
                       {data.realtime.reconnects > 0 && <span>· 重连：{data.realtime.reconnects} 次</span>}
                     </div>
+                    {(data.realtime.unjoined_tracked_channels ?? 0) > 0 && (
+                      <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                        提示：有 {data.realtime.unjoined_tracked_channels} 个配置频道当前账号尚未加入，Telegram 不会主动推送未加入频道的实时消息；系统会通过下方定时增量追新自动补齐，如需秒级推送请先加入对应频道。
+                      </p>
+                    )}
                     {data.realtime.last_error && (
                       <p className="text-[11px] text-rose-500">最近连接提示：{data.realtime.last_error}</p>
                     )}
@@ -505,6 +560,49 @@ export function TGHistoryIndexDialog({
                     ))}
                   </div>
                 )}
+
+                <div className="space-y-2 rounded-md border border-border/80 bg-muted/25 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 font-medium text-foreground">
+                      <Zap className="h-3.5 w-3.5 text-amber-500" />
+                      自动增量追新
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {syncing || data.sync?.running ? (
+                        <Badge variant="warning">正在追新</Badge>
+                      ) : data.sync?.enabled ? (
+                        <Badge variant="success">已开启 · {formatSyncInterval(data.sync.interval_sec)}</Badge>
+                      ) : (
+                        <Badge variant="outline">已关闭</Badge>
+                      )}
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-6 px-2 text-[11px]"
+                        disabled={busy || syncing || Boolean(data.sync?.running) || Boolean(data.backfill?.running)}
+                        onClick={onSyncLatest}
+                      >
+                        <Zap className={`mr-1 h-3 w-3 ${syncing || data.sync?.running ? "animate-pulse" : ""}`} />
+                        立即追新
+                      </Button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                    <span>
+                      最近同步：{formatUnixTime(data.sync?.last_sync_at)}
+                      {data.sync?.last_reason ? `（${syncReasonLabel(data.sync.last_reason)}）` : ""}
+                    </span>
+                    <span>· 上次新增：{data.sync?.last_new_items ?? 0} 条（扫 {data.sync?.last_scanned_msgs ?? 0} 条）</span>
+                    <span>· 累计追新：{data.sync?.total_new_items ?? 0} 条</span>
+                  </div>
+                  {data.sync?.last_error && (
+                    <p className="text-[11px] text-rose-500">最近同步提示：{data.sync.last_error}</p>
+                  )}
+                  <p className="text-[11px] text-muted-foreground">
+                    自动仅拉取各频道上次游标之后的新消息并入库；点击下方「开始 / 继续回溯」也会先追新再继续向更早历史翻页。
+                  </p>
+                </div>
 
                 <div className="space-y-2.5 rounded-md border border-border/80 bg-muted/25 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">

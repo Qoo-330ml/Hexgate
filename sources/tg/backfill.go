@@ -178,13 +178,33 @@ func (i *tgInstance) backfillSingleChannel(ctx context.Context, target channelTa
 	i.backfill.mu.Unlock()
 
 	beforeID := 0
+	exhausted := false
 	if !reset {
 		if cur, ok, err := i.history.GetCursor(ctx, target.CanonKey); err == nil && ok {
-			if cur.Exhausted {
-				return
+			// Always catch up newer messages above NewestMsgID first so "继续回溯"
+			// picks up newly published resources even when older history is already exhausted.
+			if cur.NewestMsgID > 0 {
+				catchStats, catchErr := i.catchUpSingleChannel(ctx, target, min(maxPages, defaultCatchUpPages), delay)
+				i.backfill.mu.Lock()
+				i.backfill.progress.PagesFetched += catchStats.PagesFetched
+				i.backfill.progress.MessagesScanned += catchStats.ScannedMsgs
+				i.backfill.progress.ItemsParsed += catchStats.ItemsParsed
+				i.backfill.progress.ItemsIndexed += catchStats.ItemsInserted
+				if catchErr != nil {
+					warn := fmt.Sprintf("频道 %s 增量追新失败: %v", target.Display, catchErr)
+					if len(i.backfill.progress.Warnings) < 30 {
+						i.backfill.progress.Warnings = append(i.backfill.progress.Warnings, warn)
+					}
+					i.backfill.progress.LastError = warn
+				}
+				i.backfill.mu.Unlock()
 			}
+			exhausted = cur.Exhausted
 			beforeID = cur.OldestMsgID
 		}
+	}
+	if exhausted {
+		return
 	}
 
 	for page := 0; page < maxPages; page++ {

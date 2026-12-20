@@ -555,6 +555,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
         target={history.target}
         loading={history.loading}
         busy={history.busy}
+        syncing={history.syncing}
         data={history.data}
         backfillPages={history.backfillPages}
         backfillReset={history.backfillReset}
@@ -562,6 +563,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
         onChangeReset={history.setBackfillReset}
         onStartBackfill={() => void history.startBackfill()}
         onStopBackfill={() => void history.stopBackfill()}
+        onSyncLatest={() => void history.syncLatest()}
         onRefresh={history.refresh}
         onClear={() => void history.clearIndex()}
         onClose={history.closeDialog}
