@@ -244,4 +244,3 @@ func FormatAssistLogError(errorCode, errorMsg string) string {
 	}
 	return FormatUserError(code, msg)
 }
-
