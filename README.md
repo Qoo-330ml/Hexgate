@@ -9,7 +9,7 @@ HexPool 是 [Hexgate](https://github.com/Qoo-330ml/Hexgate) 的轻量级独立�
 - **审批制与一次性邀请码**：支持节点申请审批或邀请码注册，凭证单次领取。
 - **零敏感信息中转**：仅索引共享安全元数据与 SHA1，绝不存储或传输 115 Cookie、PickCode 或真实 IP。
 - **节点在线监测与最近在线**：内置每 30 分钟主动 WS `ping/pong` 探活（可通过 `--node-check-interval` / `HEXPOOL_NODE_CHECK_INTERVAL` 调整），自动清理失联连接并在 `/admin` 控制台展示各节点「最近在线」时间与手动「立即检测在线」。
-- **内置管理控制台**：根路径 `/` 返回 404 隐藏入口，管理员通过 `/admin` 登录管理节点、邀请码、共享索引与算签审计。
+- **内置管理控制台与海报墙**：根路径 `/` 返回 404 隐藏入口，管理员通过 `/admin` 登录管理节点、邀请码、算签审计，并以 2:3 海报墙或文件表浏览资源库（支持电影多版本、剧集按季/集归整与持有节点明细）。
 
 ## 快速开始
 
@@ -33,6 +33,10 @@ docker compose up -d
 | `HEXPOOL_RESET_ADMIN_PASS` | `false` | 设为 `true` 时使用 `HEXPOOL_ADMIN_PASS` 重置管理员密码 |
 | `HEXPOOL_ADMIN_TOKEN` | 自动生成 | 可选 API 管理 Token（`X-Admin-Token` / `Bearer`） |
 | `HEXPOOL_NODE_CHECK_INTERVAL` | `30m` | 定时主动检测在线节点的周期（如 `30m`、`10m`） |
+| `HEXPOOL_TMDB_API_KEY` | 空（可选） | TMDB v3 API Key 或 v4 Read Access Token，用于网关海报墙拉取海报与简介（也可在 `/admin` 后台直接配置） |
+| `HEXPOOL_TMDB_API_BASE` | `https://api.themoviedb.org/3` | 可选：TMDB API 反代地址 |
+| `HEXPOOL_TMDB_IMAGE_BASE` | `https://image.tmdb.org/t/p/w342` | 可选：TMDB 海报图片反代地址 |
+| `HEXPOOL_TMDB_PROXY` | 空（可选） | 可选：访问 TMDB 的 HTTP/SOCKS5 代理地址 |
 
 ### 本地构建与测试
 

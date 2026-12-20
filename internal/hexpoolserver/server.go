@@ -52,6 +52,12 @@ type Options struct {
 	NodeProbeTimeout      time.Duration
 	WebhookHTTPClient     *http.Client
 	AllowPrivateCallbacks bool
+	TMDBAPIKey            string
+	TMDBAPIBase           string
+	TMDBImageBase         string
+	TMDBProxy             string
+	TMDBHTTPClient        *http.Client
+	TMDBFetchDelay        time.Duration
 }
 
 // NodeCheckResult summarizes one gateway online detection sweep.
@@ -96,6 +102,15 @@ type Server struct {
 	checkRunMu      sync.Mutex
 	checkMetaMu     sync.RWMutex
 	lastNodeCheckAt time.Time
+
+	tmdbDefaultCfg   tmdbConfig
+	tmdbCfgMu        sync.RWMutex
+	tmdbCfg          tmdbConfig
+	tmdbCustomClient *http.Client
+	tmdbFetchDelay   time.Duration
+	tmdbQueue        chan tmdbKey
+	tmdbInFlightMu   sync.Mutex
+	tmdbInFlight     map[tmdbKey]struct{}
 
 	bgCancel context.CancelFunc
 	bgWG     sync.WaitGroup
@@ -145,6 +160,13 @@ func NewServer(opts Options) (*Server, error) {
 	if applyWindow <= 0 {
 		applyWindow = defaultApplyWindow
 	}
+	tmdbDelay := opts.TMDBFetchDelay
+	if tmdbDelay == 0 && opts.TMDBHTTPClient == nil {
+		tmdbDelay = defaultTMDBFetchDelay
+	}
+	if tmdbDelay < 0 {
+		tmdbDelay = 0
+	}
 
 	s := &Server{
 		db:                    db,
@@ -165,6 +187,20 @@ func NewServer(opts Options) (*Server, error) {
 		nodeLastDispatch:      make(map[string]time.Time),
 		nodeRecentAssists:     make(map[string][]time.Time),
 		nodeLastDBPersist:     make(map[string]time.Time),
+		tmdbDefaultCfg: tmdbConfig{
+			APIKey:    strings.TrimSpace(opts.TMDBAPIKey),
+			APIBase:   normalizeTMDBAPIBase(opts.TMDBAPIBase),
+			ImageBase: normalizeTMDBImageBase(opts.TMDBImageBase),
+			Proxy:     strings.TrimSpace(opts.TMDBProxy),
+		},
+		tmdbCustomClient: opts.TMDBHTTPClient,
+		tmdbFetchDelay:   tmdbDelay,
+		tmdbQueue:        make(chan tmdbKey, tmdbSyncQueueBufferSize),
+		tmdbInFlight:     make(map[tmdbKey]struct{}),
+	}
+	if err := s.loadTMDBConfigFromDB(); err != nil {
+		_ = s.Close()
+		return nil, err
 	}
 	genPass, err := s.ensureAdminAccount(opts.AdminUsername, opts.AdminPassword, opts.ResetAdminPassword)
 	if err != nil {
@@ -173,9 +209,14 @@ func NewServer(opts Options) (*Server, error) {
 	}
 	s.generatedAdminPassword = genPass
 	s.engine = s.buildRouter()
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	s.bgCancel = bgCancel
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		s.runTMDBWorker(bgCtx)
+	}()
 	if s.nodeCheckInterval > 0 {
-		bgCtx, bgCancel := context.WithCancel(context.Background())
-		s.bgCancel = bgCancel
 		s.bgWG.Add(1)
 		go func() {
 			defer s.bgWG.Done()
@@ -261,6 +302,12 @@ func (s *Server) buildRouter() *gin.Engine {
 		admin.POST("/invites", s.handleAdminCreateInvite)
 		admin.DELETE("/invites/:code", s.handleAdminRevokeInvite)
 		admin.GET("/resources", s.handleListResources)
+		admin.GET("/media-wall", s.handleAdminMediaWall)
+		admin.GET("/media-wall/:media_type/:tmdb_id", s.handleAdminMediaWallDetail)
+		admin.GET("/settings/tmdb", s.handleAdminGetTMDBSettings)
+		admin.PUT("/settings/tmdb", s.handleAdminUpdateTMDBSettings)
+		admin.POST("/settings/tmdb/test", s.handleAdminTestTMDBSettings)
+		admin.POST("/tmdb/sync", s.handleAdminSyncTMDB)
 		admin.GET("/audits", s.handleAdminListAudits)
 	}
 
@@ -654,6 +701,7 @@ func (s *Server) handleBatchUpsert(c *gin.Context) {
 	now := time.Now().UTC()
 	upserted := 0
 	skipped := 0
+	var newTMDBKeys []tmdbKey
 	for _, item := range req.Items {
 		sha1Norm, err := hexpoolproto.ValidateSHA1(item.SHA1)
 		if err != nil || item.FileSize <= 0 || strings.TrimSpace(item.FileName) == "" {
@@ -734,7 +782,16 @@ func (s *Server) handleBatchUpsert(c *gin.Context) {
 			Columns:   []clause.Column{{Name: "sha1"}, {Name: "node_id"}},
 			DoUpdates: clause.AssignmentColumns([]string{"updated_at"}),
 		}).Create(&holder).Error
+		if res.TMDBID > 0 {
+			newTMDBKeys = append(newTMDBKeys, tmdbKey{
+				MediaType: normalizeMediaType(res.MediaType, res.Season, res.Episode),
+				TMDBID:    res.TMDBID,
+			})
+		}
 		upserted++
+	}
+	if len(newTMDBKeys) > 0 && s.isTMDBConfigured() {
+		s.enqueueTMDBFetch(newTMDBKeys, false)
 	}
 
 	c.JSON(http.StatusOK, hexpoolproto.BatchUpsertResponse{
@@ -794,6 +851,7 @@ func (s *Server) handleListResources(c *gin.Context) {
 	mediaType := strings.ToLower(strings.TrimSpace(c.Query("media_type")))
 	tmdbID, _ := strconv.Atoi(strings.TrimSpace(c.Query("tmdb_id")))
 	onlineOnly := strings.EqualFold(strings.TrimSpace(c.Query("online_only")), "true") || strings.TrimSpace(c.Query("online_only")) == "1"
+	unmatchedOnly := strings.EqualFold(strings.TrimSpace(c.Query("unmatched_only")), "true") || strings.TrimSpace(c.Query("unmatched_only")) == "1"
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
 	if page < 1 {
@@ -816,10 +874,12 @@ func (s *Server) handleListResources(c *gin.Context) {
 			tx = tx.Where("file_name LIKE ? OR tmdb_title LIKE ? OR sha1 LIKE ?", like, like, like)
 		}
 	}
-	if mediaType != "" {
-		tx = tx.Where("media_type = ?", mediaType)
+	if mediaType != "" && mediaType != "all" {
+		tx = tx.Where(normalizedMediaTypeSQL("")+" = ?", mediaType)
 	}
-	if tmdbID > 0 {
+	if unmatchedOnly {
+		tx = tx.Where("tmdb_id <= 0")
+	} else if tmdbID > 0 {
 		tx = tx.Where("tmdb_id = ?", tmdbID)
 	}
 	if onlineOnly {
@@ -1367,17 +1427,23 @@ func (s *Server) lastNodeCheckTime() *time.Time {
 // ---- Admin API Handlers ----
 
 func (s *Server) handleAdminOverview(c *gin.Context) {
-	var pendingNodes, approvedNodes, totalRes, totalHolders int64
+	var pendingNodes, approvedNodes, totalRes, totalHolders, unmatchedRes int64
 	s.db.Model(&GatewayNode{}).Where("status = ?", hexpoolproto.NodeStatusPending).Count(&pendingNodes)
 	s.db.Model(&GatewayNode{}).Where("status = ?", hexpoolproto.NodeStatusApproved).Count(&approvedNodes)
 	s.db.Model(&GatewayResource{}).Count(&totalRes)
 	s.db.Model(&GatewayResourceHolder{}).Count(&totalHolders)
+	s.db.Model(&GatewayResource{}).Where("tmdb_id <= 0").Count(&unmatchedRes)
+	totalTitles, cachedOK, _, _ := s.queryTMDBCacheStats()
 	resp := gin.H{
 		"pending_nodes":           pendingNodes,
 		"approved_nodes":          approvedNodes,
 		"online_nodes":            s.hub.onlineCount(),
 		"total_resources":         totalRes,
 		"total_holders":           totalHolders,
+		"total_titles":            totalTitles,
+		"unmatched_resources":     unmatchedRes,
+		"tmdb_configured":         s.isTMDBConfigured(),
+		"tmdb_cached_ok":          cachedOK,
 		"node_check_interval_sec": int(s.nodeCheckInterval.Seconds()),
 	}
 	if lastCheck := s.lastNodeCheckTime(); lastCheck != nil {

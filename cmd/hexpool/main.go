@@ -26,6 +26,10 @@ func main() {
 		adminPass     = flag.String("admin-pass", strings.TrimSpace(os.Getenv("HEXPOOL_ADMIN_PASS")), "Initial admin console password (auto-generated on first boot if empty)")
 		resetPass     = flag.Bool("reset-admin-pass", envBool("HEXPOOL_RESET_ADMIN_PASS"), "Reset stored admin password from --admin-pass / HEXPOOL_ADMIN_PASS")
 		checkInterval = flag.Duration("node-check-interval", envDuration("HEXPOOL_NODE_CHECK_INTERVAL", hexpoolserver.DefaultNodeCheckInterval), "Periodic node online check interval (e.g. 30m)")
+		tmdbAPIKey    = flag.String("tmdb-api-key", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_API_KEY")), "Optional TMDB API key or Read Access Token for admin poster wall")
+		tmdbAPIBase   = flag.String("tmdb-api-base", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_API_BASE")), "Optional TMDB API base URL (default https://api.themoviedb.org/3)")
+		tmdbImageBase = flag.String("tmdb-image-base", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_IMAGE_BASE")), "Optional TMDB image base URL or proxy (default https://image.tmdb.org/t/p/w342)")
+		tmdbProxy     = flag.String("tmdb-proxy", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_PROXY")), "Optional HTTP/SOCKS5 proxy URL for TMDB metadata fetches")
 	)
 	flag.Parse()
 
@@ -44,6 +48,10 @@ func main() {
 		AdminPassword:      *adminPass,
 		ResetAdminPassword: *resetPass,
 		NodeCheckInterval:  *checkInterval,
+		TMDBAPIKey:         *tmdbAPIKey,
+		TMDBAPIBase:        *tmdbAPIBase,
+		TMDBImageBase:      *tmdbImageBase,
+		TMDBProxy:          *tmdbProxy,
 	})
 	if err != nil {
 		log.Fatalf("[HexPool] 初始化网关失败: %v", err)

@@ -53,8 +53,8 @@ type GatewayResource struct {
 	SHA1       string    `gorm:"uniqueIndex:idx_gw_resources_sha1;size:40" json:"sha1"`
 	FileSize   int64     `json:"file_size"`
 	FileName   string    `gorm:"index:idx_gw_resources_name;size:512" json:"file_name"`
-	MediaType  string    `gorm:"index:idx_gw_resources_media_type;size:16" json:"media_type"`
-	TMDBID     int       `gorm:"index:idx_gw_resources_tmdb_id" json:"tmdb_id"`
+	MediaType  string    `gorm:"index:idx_gw_resources_media_type;index:idx_gw_resources_type_tmdb;size:16" json:"media_type"`
+	TMDBID     int       `gorm:"index:idx_gw_resources_tmdb_id;index:idx_gw_resources_type_tmdb" json:"tmdb_id"`
 	TMDBTitle  string    `gorm:"index:idx_gw_resources_tmdb_title;size:512" json:"tmdb_title"`
 	TMDBYear   int       `json:"tmdb_year"`
 	Season     int       `json:"season"`
@@ -117,6 +117,33 @@ type GatewayAdminSession struct {
 
 func (GatewayAdminSession) TableName() string { return "hexpool_admin_sessions" }
 
+type GatewaySetting struct {
+	Key       string    `gorm:"primaryKey;size:64" json:"key"`
+	Value     string    `gorm:"size:1024" json:"value"`
+	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (GatewaySetting) TableName() string { return "hexpool_settings" }
+
+type GatewayTMDBCache struct {
+	ID            uint      `gorm:"primaryKey" json:"id"`
+	MediaType     string    `gorm:"uniqueIndex:idx_gw_tmdb_type_id;size:16" json:"media_type"` // movie | tv
+	TMDBID        int       `gorm:"uniqueIndex:idx_gw_tmdb_type_id" json:"tmdb_id"`
+	Title         string    `gorm:"size:512" json:"title"`
+	OriginalTitle string    `gorm:"size:512" json:"original_title"`
+	Year          int       `json:"year"`
+	PosterPath    string    `gorm:"size:512" json:"poster_path"`
+	BackdropPath  string    `gorm:"size:512" json:"backdrop_path"`
+	Overview      string    `gorm:"type:text" json:"overview"`
+	VoteAverage   float64   `json:"vote_average"`
+	Status        string    `gorm:"index:idx_gw_tmdb_status;size:24" json:"status"` // ok | not_found | error
+	LastError     string    `gorm:"size:256" json:"last_error,omitempty"`
+	FetchedAt     time.Time `gorm:"index:idx_gw_tmdb_fetched" json:"fetched_at"`
+	UpdatedAt     time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (GatewayTMDBCache) TableName() string { return "hexpool_tmdb_cache" }
+
 func openGatewayDB(dbPath string) (*gorm.DB, error) {
 	dbPath = strings.TrimSpace(dbPath)
 	if dbPath == "" {
@@ -147,6 +174,8 @@ func openGatewayDB(dbPath string) (*gorm.DB, error) {
 		&GatewayChallengeAudit{},
 		&GatewayAdminAccount{},
 		&GatewayAdminSession{},
+		&GatewaySetting{},
+		&GatewayTMDBCache{},
 	); err != nil {
 		return nil, fmt.Errorf("migrate gateway db: %w", err)
 	}
