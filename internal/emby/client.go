@@ -548,7 +548,83 @@ func (c *Client) MediaUpdatedBatch(ctx context.Context, updates []MediaUpdateIte
 	return c.post(ctx, "/Library/Media/Updated", payload)
 }
 
+func (c *Client) VirtualFolders(ctx context.Context) ([]MediaFolder, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("/Library/VirtualFolders"), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Emby-Token", c.apiKey)
+	resp, err := c.do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("Emby HTTP %d", resp.StatusCode)
+	}
+	var raw []struct {
+		ItemID         string   `json:"ItemId"`
+		ID             string   `json:"Id"`
+		GUID           string   `json:"Guid"`
+		Name           string   `json:"Name"`
+		Path           string   `json:"Path"`
+		Locations      []string `json:"Locations"`
+		LibraryOptions struct {
+			PathInfos []struct {
+				Path string `json:"Path"`
+			} `json:"PathInfos"`
+		} `json:"LibraryOptions"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil, err
+	}
+	folders := make([]MediaFolder, 0, len(raw))
+	for _, item := range raw {
+		paths := appendUniqueNonEmpty(nil, item.Locations...)
+		for _, pi := range item.LibraryOptions.PathInfos {
+			paths = appendUniqueNonEmpty(paths, pi.Path)
+		}
+		paths = appendUniqueNonEmpty(paths, item.Path)
+		id := firstNonEmpty([]string{
+			strings.TrimSpace(item.ItemID),
+			strings.TrimSpace(item.ID),
+			strings.TrimSpace(item.GUID),
+		})
+		folders = append(folders, MediaFolder{
+			ID:    id,
+			Name:  item.Name,
+			Path:  firstNonEmpty(paths),
+			Paths: paths,
+		})
+	}
+	return folders, nil
+}
+
 func (c *Client) MediaFolders(ctx context.Context) ([]MediaFolder, error) {
+	vfolders, verr := c.VirtualFolders(ctx)
+	if verr == nil && len(vfolders) > 0 && hasAnyMediaFolderPath(vfolders) {
+		return vfolders, nil
+	}
+	if verr != nil && ctx.Err() != nil {
+		return nil, verr
+	}
+	mfolders, merr := c.mediaFoldersLegacy(ctx)
+	if merr == nil {
+		if len(mfolders) > 0 && (verr != nil || len(vfolders) == 0 || hasAnyMediaFolderPath(mfolders)) {
+			return mfolders, nil
+		}
+		if verr == nil {
+			return vfolders, nil
+		}
+		return mfolders, nil
+	}
+	if verr == nil {
+		return vfolders, nil
+	}
+	return nil, merr
+}
+
+func (c *Client) mediaFoldersLegacy(ctx context.Context) ([]MediaFolder, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("/Library/MediaFolders"), nil)
 	if err != nil {
 		return nil, err
@@ -576,14 +652,41 @@ func (c *Client) MediaFolders(ctx context.Context) ([]MediaFolder, error) {
 	}
 	folders := make([]MediaFolder, 0, len(raw.Items))
 	for _, item := range raw.Items {
-		paths := item.Locations
-		paths = append(paths, item.PhysicalLocations...)
-		if item.Path != "" {
-			paths = append(paths, item.Path)
-		}
+		paths := appendUniqueNonEmpty(nil, item.Locations...)
+		paths = appendUniqueNonEmpty(paths, item.PhysicalLocations...)
+		paths = appendUniqueNonEmpty(paths, item.Path)
 		folders = append(folders, MediaFolder{ID: item.ID, Name: item.Name, Path: firstNonEmpty(paths), Paths: paths})
 	}
 	return folders, nil
+}
+
+func appendUniqueNonEmpty(dst []string, values ...string) []string {
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		dup := false
+		for _, existing := range dst {
+			if existing == value {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			dst = append(dst, value)
+		}
+	}
+	return dst
+}
+
+func hasAnyMediaFolderPath(folders []MediaFolder) bool {
+	for _, folder := range folders {
+		if len(folder.Paths) > 0 || strings.TrimSpace(folder.Path) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Client) TVEpisodes(ctx context.Context, updatedAfter *time.Time) ([]EpisodeLibraryItem, error) {
