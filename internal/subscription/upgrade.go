@@ -3,6 +3,7 @@ package subscription
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -482,7 +483,7 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 	}
 
 	for _, sc := range scored {
-		if len(remaining) == 0 {
+		if ctx.Err() != nil || len(remaining) == 0 {
 			break
 		}
 		activeUnits := make([]database.SubscriptionWantedItem, 0, len(sc.matchedUnits))
@@ -543,6 +544,9 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 				}).Error
 			}
 			if err != nil {
+				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+					break
+				}
 				warnings = append(warnings, fmt.Sprintf("洗版投递失败(%s): %v", sc.cand.Title, err))
 			}
 			continue

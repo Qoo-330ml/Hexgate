@@ -635,7 +635,10 @@ func ingestSubscriptionCandidatesHandler(c *gin.Context) {
 	if req.Dispatch != nil {
 		triggerMatch = *req.Dispatch
 	}
-	sum, err := svc.IngestSourceItems(c.Request.Context(), sourceID, req.Items, triggerMatch)
+	sum, err := svc.IngestSourceItems(subscriptionDetachedContext(c.Request.Context()), sourceID, req.Items, triggerMatch)
+	if c.Request.Context().Err() != nil {
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -671,7 +674,10 @@ func pollSubscriptionFeedsHandler(c *gin.Context) {
 		strings.EqualFold(strings.TrimSpace(c.Query("force")), "false") {
 		forceAll = false
 	}
-	sum, err := svc.PollAllSourceFeedsWithOptions(c.Request.Context(), subscription.FeedPollOptions{ForceAll: forceAll})
+	sum, err := svc.PollAllSourceFeedsWithOptions(subscriptionDetachedContext(c.Request.Context()), subscription.FeedPollOptions{ForceAll: forceAll})
+	if c.Request.Context().Err() != nil {
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
@@ -721,8 +727,11 @@ func searchSubscriptionNowHandler(c *gin.Context) {
 		return
 	}
 	defer unmarkSubscriptionSearching(id)
-	rep, err := svc.SearchAndDispatchSubscription(c.Request.Context(), id, true)
+	rep, err := svc.SearchAndDispatchSubscription(subscriptionDetachedContext(c.Request.Context()), id, true)
 	if err != nil {
+		if c.Request.Context().Err() != nil {
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -735,6 +744,9 @@ func searchSubscriptionNowHandler(c *gin.Context) {
 		"matched_items":    rep.MatchedItems,
 		"dispatched_units": rep.DispatchedUnits,
 	})
+	if c.Request.Context().Err() != nil {
+		return
+	}
 	c.JSON(http.StatusOK, rep)
 }
 
@@ -748,7 +760,10 @@ func watchSubscriptionSharesNowHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	rep, err := svc.RunPinnedShareWatch(c.Request.Context(), id)
+	rep, err := svc.RunPinnedShareWatch(subscriptionDetachedContext(c.Request.Context()), id)
+	if c.Request.Context().Err() != nil {
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -779,7 +794,10 @@ func grabWantedNowHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	rep, err := svc.GrabWantedItemNow(c.Request.Context(), subID, wantedID, req.CandidateID)
+	rep, err := svc.GrabWantedItemNow(subscriptionDetachedContext(c.Request.Context()), subID, wantedID, req.CandidateID)
+	if c.Request.Context().Err() != nil {
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -815,7 +833,10 @@ func pollOrganizingNowHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	rep, err := svc.PollOrganizingWanted(c.Request.Context())
+	rep, err := svc.PollOrganizingWanted(subscriptionDetachedContext(c.Request.Context()))
+	if c.Request.Context().Err() != nil {
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return

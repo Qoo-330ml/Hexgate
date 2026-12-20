@@ -2,6 +2,8 @@ package subscription
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -649,5 +651,200 @@ func TestAutoRememberMutableShareLinkExcludes115(t *testing.T) {
 	}
 	if !providerSupportsMutableShareLink("quark") || !providerSupportsMutableShareLink("alipan") {
 		t.Fatalf("quark and alipan should support mutable share links")
+	}
+}
+
+func TestLazyUnlockContextCanceledStopsLoopAndSkipsNoiseActivities(t *testing.T) {
+	meta := &fakeMetaProvider{
+		details: map[int]*organizer.TMDBSubscriptionDetails{
+			991234: {
+				Kind:             "movie",
+				TMDBID:           991234,
+				Title:            "吞噬星空测试",
+				OriginalTitle:    "Swallowed Star Test",
+				Year:             2025,
+				OriginalLanguage: "zh",
+				Status:           "Released",
+				ReleaseDate:      "2025-01-01",
+			},
+		},
+	}
+	svc, store := newTestService(t, meta)
+	attachTestStorageCfg(svc)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	unlockCalls := 0
+	src := &fakeSourceCatalog{
+		sources: []SourceInstanceDescriptor{
+			{
+				ID:           "dian115-1",
+				Name:         "颠影测试",
+				PluginType:   "dian115",
+				Capabilities: []vfsplugin.Capability{vfsplugin.CapSourcePayload, vfsplugin.CapSourceCloudShare},
+			},
+		},
+		payload: func(callCtx context.Context, _ string, _ vfsplugin.SourcePayloadRequest) (*vfsplugin.SourcePayloadResponse, error) {
+			unlockCalls++
+			// Simulate parent context cancellation mid-flight (e.g. shutdown or caller abort).
+			cancel()
+			return nil, callCtx.Err()
+		},
+	}
+	svc.SetSourceCatalog(src)
+	svc.SetDeliveryBackend(&fakeDeliveryBackend{provider: "115"})
+
+	sub, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind:            "movie",
+		TMDBID:          991234,
+		TargetStorageID: "s115",
+		SelectionMode:   "smart",
+		DeliveryOrder:   []string{"cloud_share"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSubscription failed: %v", err)
+	}
+
+	items := make([]vfsplugin.SourceItem, 0, 4)
+	for i := 1; i <= 4; i++ {
+		items = append(items, vfsplugin.SourceItem{
+			ExternalID:     fmt.Sprintf("dian115:991234:%d", i),
+			SourceKind:     "cloud_share",
+			Provider:       "115",
+			Category:       "movie",
+			Title:          fmt.Sprintf("Swallowed.Star.Test.2025.2160p.WEB-DL.H265.中字.V%d", i),
+			TMDBID:         991234,
+			SizeBytes:      int64(10+i) << 30,
+			RequiresUnlock: true,
+			UnlockCost:     i,
+		})
+	}
+	if _, err := svc.IngestSourceItems(context.Background(), "dian115-1", items, false); err != nil {
+		t.Fatalf("IngestSourceItems failed: %v", err)
+	}
+
+	_, err = svc.SearchAndDispatchSubscription(ctx, sub.ID, true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected SearchAndDispatchSubscription to return context.Canceled, got %v", err)
+	}
+	if unlockCalls != 1 {
+		t.Fatalf("expected candidate loop to stop immediately after cancel (1 payload call), got %d", unlockCalls)
+	}
+
+	acts, _, err := store.Subscriptions.ListActivities(store.DB, sub.ID, 50, 0)
+	if err != nil {
+		t.Fatalf("ListActivities failed: %v", err)
+	}
+	for _, a := range acts {
+		if a.EventType == "lazy_unlock_skipped" || a.EventType == "search_miss" {
+			t.Fatalf("expected no lazy_unlock_skipped or search_miss activity on cancel, found %s: %s", a.EventType, a.Summary)
+		}
+	}
+
+	wanted, err := store.Subscriptions.ListWantedBySubscription(store.DB, sub.ID, true)
+	if err != nil || len(wanted) != 1 {
+		t.Fatalf("unexpected wanted items: len=%d err=%v", len(wanted), err)
+	}
+	if wanted[0].SearchAttempts != 0 {
+		t.Fatalf("expected SearchAttempts not incremented on canceled search, got %d", wanted[0].SearchAttempts)
+	}
+}
+
+func TestLazyUnlockNonCancelErrorsStillRecordSkippedAndContinue(t *testing.T) {
+	meta := &fakeMetaProvider{
+		details: map[int]*organizer.TMDBSubscriptionDetails{
+			991235: {
+				Kind:             "movie",
+				TMDBID:           991235,
+				Title:            "单候选超时测试",
+				OriginalTitle:    "Single Timeout Test",
+				Year:             2025,
+				OriginalLanguage: "zh",
+				Status:           "Released",
+				ReleaseDate:      "2025-01-01",
+			},
+		},
+	}
+	svc, store := newTestService(t, meta)
+	attachTestStorageCfg(svc)
+
+	unlockCalls := 0
+	src := &fakeSourceCatalog{
+		sources: []SourceInstanceDescriptor{
+			{
+				ID:           "dian115-1",
+				Name:         "颠影测试",
+				PluginType:   "dian115",
+				Capabilities: []vfsplugin.Capability{vfsplugin.CapSourcePayload, vfsplugin.CapSourceCloudShare},
+			},
+		},
+		payload: func(_ context.Context, _ string, _ vfsplugin.SourcePayloadRequest) (*vfsplugin.SourcePayloadResponse, error) {
+			unlockCalls++
+			if unlockCalls == 1 {
+				return nil, context.DeadlineExceeded
+			}
+			return nil, errors.New("颠影今日已消耗 30 积分，超出每日预算 30")
+		},
+	}
+	svc.SetSourceCatalog(src)
+	svc.SetDeliveryBackend(&fakeDeliveryBackend{provider: "115"})
+
+	sub, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind:            "movie",
+		TMDBID:          991235,
+		TargetStorageID: "s115",
+		SelectionMode:   "smart",
+		DeliveryOrder:   []string{"cloud_share"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSubscription failed: %v", err)
+	}
+
+	items := []vfsplugin.SourceItem{
+		{
+			ExternalID:     "dian115:991235:1",
+			SourceKind:     "cloud_share",
+			Provider:       "115",
+			Category:       "movie",
+			Title:          "Single.Timeout.Test.2025.2160p.WEB-DL.H265.中字.V1",
+			TMDBID:         991235,
+			SizeBytes:      12 << 30,
+			RequiresUnlock: true,
+			UnlockCost:     2,
+		},
+		{
+			ExternalID:     "dian115:991235:2",
+			SourceKind:     "cloud_share",
+			Provider:       "115",
+			Category:       "movie",
+			Title:          "Single.Timeout.Test.2025.2160p.WEB-DL.H265.中字.V2",
+			TMDBID:         991235,
+			SizeBytes:      11 << 30,
+			RequiresUnlock: true,
+			UnlockCost:     4,
+		},
+	}
+	if _, err := svc.IngestSourceItems(context.Background(), "dian115-1", items, false); err != nil {
+		t.Fatalf("IngestSourceItems failed: %v", err)
+	}
+
+	if _, err := svc.SearchAndDispatchSubscription(context.Background(), sub.ID, true); err != nil {
+		t.Fatalf("expected non-cancel run to complete without error, got %v", err)
+	}
+	if unlockCalls != 2 {
+		t.Fatalf("expected both candidates attempted when parent ctx stays active, got %d", unlockCalls)
+	}
+
+	acts, _, err := store.Subscriptions.ListActivities(store.DB, sub.ID, 50, 0)
+	if err != nil {
+		t.Fatalf("ListActivities failed: %v", err)
+	}
+	skipped := 0
+	for _, a := range acts {
+		if a.EventType == "lazy_unlock_skipped" {
+			skipped++
+		}
+	}
+	if skipped != 2 {
+		t.Fatalf("expected 2 lazy_unlock_skipped activities for timeout+budget errors, got %d", skipped)
 	}
 }

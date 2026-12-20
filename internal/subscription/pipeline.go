@@ -891,6 +891,11 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 	}
 	_ = ptSearchReason
 
+	if ctx.Err() != nil {
+		s.recomputeStatusNow(sub, media, seasons)
+		return report, ctx.Err()
+	}
+
 	// Step 3: Evaluate candidates respecting explicit source_ids order (when customized)
 	// or default delivery order, querying private HexPool lazily only when higher-priority
 	// sources/channels did not satisfy all gaps.
@@ -934,15 +939,17 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 			}
 			report.Warnings = append(report.Warnings, warns...)
 		}
-		if pfDispatched, pfMethods, pfWarns := s.evaluateEpisodePartFollowupWithOrder(ctx, sub, media, seasons, candidates, prePhaseOrder, prePhaseAllowPaid, prePhaseMaxSourceRank); pfDispatched > 0 || len(pfWarns) > 0 {
-			report.DispatchedUnits += pfDispatched
-			for _, m := range pfMethods {
-				report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+		if ctx.Err() == nil {
+			if pfDispatched, pfMethods, pfWarns := s.evaluateEpisodePartFollowupWithOrder(ctx, sub, media, seasons, candidates, prePhaseOrder, prePhaseAllowPaid, prePhaseMaxSourceRank); pfDispatched > 0 || len(pfWarns) > 0 {
+				report.DispatchedUnits += pfDispatched
+				for _, m := range pfMethods {
+					report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+				}
+				report.Warnings = append(report.Warnings, pfWarns...)
 			}
-			report.Warnings = append(report.Warnings, pfWarns...)
 		}
 		publicUpgradeDispatched := 0
-		if sub.UpgradeEnabled {
+		if ctx.Err() == nil && sub.UpgradeEnabled {
 			upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, prePhaseOrder, prePhaseAllowPaid, prePhaseMaxSourceRank)
 			publicUpgradeDispatched = upDispatched
 			report.DispatchedUnits += upDispatched
@@ -950,6 +957,11 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 				report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
 			}
 			report.Warnings = append(report.Warnings, upWarns...)
+		}
+
+		if ctx.Err() != nil {
+			s.recomputeStatusNow(sub, media, seasons)
+			return report, ctx.Err()
 		}
 
 		// Reload pending after pre-HexPool phase; query HexPool only if gaps remain (or upgrade still needed).
@@ -962,6 +974,10 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 		needHexPoolForUpgrade := sub.UpgradeEnabled && publicUpgradeDispatched == 0 && (force || len(pending) == 0)
 		if needHexPoolForPending || needHexPoolForPart || needHexPoolForUpgrade {
 			s.searchHexPoolIntoPool(ctx, media, report)
+			if ctx.Err() != nil {
+				s.recomputeStatusNow(sub, media, seasons)
+				return report, ctx.Err()
+			}
 			candidates, err = s.listCandidatesForMedia(media, seasons, 1000)
 			if err != nil {
 				return report, err
@@ -976,14 +992,16 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 				}
 				report.Warnings = append(report.Warnings, warns...)
 			}
-			if pfDispatched, pfMethods, pfWarns := s.evaluateEpisodePartFollowupWithOrder(ctx, sub, media, seasons, candidates, deliveryOrder, true, -1); pfDispatched > 0 || len(pfWarns) > 0 {
-				report.DispatchedUnits += pfDispatched
-				for _, m := range pfMethods {
-					report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+			if ctx.Err() == nil {
+				if pfDispatched, pfMethods, pfWarns := s.evaluateEpisodePartFollowupWithOrder(ctx, sub, media, seasons, candidates, deliveryOrder, true, -1); pfDispatched > 0 || len(pfWarns) > 0 {
+					report.DispatchedUnits += pfDispatched
+					for _, m := range pfMethods {
+						report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+					}
+					report.Warnings = append(report.Warnings, pfWarns...)
 				}
-				report.Warnings = append(report.Warnings, pfWarns...)
 			}
-			if needHexPoolForUpgrade {
+			if ctx.Err() == nil && needHexPoolForUpgrade {
 				upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, deliveryOrder, true, -1)
 				report.DispatchedUnits += upDispatched
 				for _, m := range upMethods {
@@ -996,6 +1014,10 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 		// Either HexPool is explicitly prioritized first, or HexPool is disabled.
 		if hasHexPool && (len(pending) > 0 || (force && sub.UpgradeEnabled)) {
 			s.searchHexPoolIntoPool(ctx, media, report)
+			if ctx.Err() != nil {
+				s.recomputeStatusNow(sub, media, seasons)
+				return report, ctx.Err()
+			}
 		}
 		candidates, err := s.listCandidatesForMedia(media, seasons, 1000)
 		if err != nil {
@@ -1011,14 +1033,16 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 			}
 			report.Warnings = append(report.Warnings, warns...)
 		}
-		if pfDispatched, pfMethods, pfWarns := s.evaluateEpisodePartFollowupWithOrder(ctx, sub, media, seasons, candidates, deliveryOrder, true, -1); pfDispatched > 0 || len(pfWarns) > 0 {
-			report.DispatchedUnits += pfDispatched
-			for _, m := range pfMethods {
-				report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+		if ctx.Err() == nil {
+			if pfDispatched, pfMethods, pfWarns := s.evaluateEpisodePartFollowupWithOrder(ctx, sub, media, seasons, candidates, deliveryOrder, true, -1); pfDispatched > 0 || len(pfWarns) > 0 {
+				report.DispatchedUnits += pfDispatched
+				for _, m := range pfMethods {
+					report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
+				}
+				report.Warnings = append(report.Warnings, pfWarns...)
 			}
-			report.Warnings = append(report.Warnings, pfWarns...)
 		}
-		if sub.UpgradeEnabled {
+		if ctx.Err() == nil && sub.UpgradeEnabled {
 			upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, deliveryOrder, true, -1)
 			report.DispatchedUnits += upDispatched
 			for _, m := range upMethods {
@@ -1026,6 +1050,11 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 			}
 			report.Warnings = append(report.Warnings, upWarns...)
 		}
+	}
+
+	if ctx.Err() != nil {
+		s.recomputeStatusNow(sub, media, seasons)
+		return report, ctx.Err()
 	}
 
 	// Step 4: Back off remaining still-wanted items (respecting shorter smart-waiting deadlines) and log folded search summary.
@@ -1133,6 +1162,9 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 		report.DeliveryMethods = methods
 		report.Warnings = warns
 		s.recomputeStatusNow(sub, media, seasons)
+		if ctx.Err() != nil {
+			return report, ctx.Err()
+		}
 		return report, nil
 	}
 
@@ -1181,6 +1213,11 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 		}
 	}
 
+	if ctx.Err() != nil {
+		s.recomputeStatusNow(sub, media, seasons)
+		return report, ctx.Err()
+	}
+
 	deliveryOrder := s.effectiveDeliveryOrder(sub)
 	hpRank := deliveryOrderIndex(deliveryOrder, "hexpool_rapid")
 	_, supportsHexPool := s.delivery.(HexPoolDeliveryBackend)
@@ -1213,8 +1250,12 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 			report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
 		}
 		report.Warnings = append(report.Warnings, warns...)
-		if dispatched == 0 && !(s.isDryRun() && matched > 0) {
+		if ctx.Err() == nil && dispatched == 0 && !(s.isDryRun() && matched > 0) {
 			s.searchHexPoolIntoPool(ctx, media, report)
+			if ctx.Err() != nil {
+				s.recomputeStatusNow(sub, media, seasons)
+				return report, ctx.Err()
+			}
 			candidates, _ = s.listCandidatesForMedia(media, seasons, 1000)
 			matched2, dispatched2, methods2, warns2 := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates, true, deliveryOrder, true, -1)
 			report.MatchedItems += matched2
@@ -1227,6 +1268,10 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 	} else {
 		if hasHexPool {
 			s.searchHexPoolIntoPool(ctx, media, report)
+			if ctx.Err() != nil {
+				s.recomputeStatusNow(sub, media, seasons)
+				return report, ctx.Err()
+			}
 		}
 		candidates, _ := s.listCandidatesForMedia(media, seasons, 1000)
 		matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates, true, deliveryOrder, true, -1)
@@ -1237,6 +1282,9 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 	}
 
 	s.recomputeStatusNow(sub, media, seasons)
+	if ctx.Err() != nil {
+		return report, ctx.Err()
+	}
 	return report, nil
 }
 
@@ -2141,7 +2189,7 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 	hasTwins := false
 
 	for _, sc := range scored {
-		if len(remainingByID) == 0 {
+		if ctx.Err() != nil || len(remainingByID) == 0 {
 			break
 		}
 		// Narrow matched units to those still remaining in this round.
@@ -2179,6 +2227,9 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 
 		nDispatched, err := s.executeCloudDelivery(ctx, sub, media, seasons, storageID, sc, activeUnits)
 		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				break
+			}
 			warnings = append(warnings, fmt.Sprintf("投递失败(%s / %s): %v", sc.method, sc.cand.Title, err))
 			continue
 		}
@@ -4223,6 +4274,9 @@ func (s *Service) resolveLazyCandidatePayload(ctx context.Context, sub *database
 	if cand == nil || !candidateCanLazyUnlock(*cand) {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.sources == nil {
 		return fmt.Errorf("资源源服务未初始化，无法按需解锁候选")
 	}
@@ -4235,7 +4289,7 @@ func (s *Service) resolveLazyCandidatePayload(ctx context.Context, sub *database
 		AllowPaidUnlock: false,
 	})
 	if err != nil {
-		if sub != nil && s.store != nil && s.store.Subscriptions != nil {
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && sub != nil && s.store != nil && s.store.Subscriptions != nil {
 			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 				SubscriptionID: sub.ID,
 				EventType:      "lazy_unlock_skipped",

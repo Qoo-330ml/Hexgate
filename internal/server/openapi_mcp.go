@@ -636,7 +636,12 @@ func dispatchMCPToolCall(ctx context.Context, name string, args map[string]any) 
 		if err != nil {
 			return nil, err
 		}
-		return svc.SearchAndDispatchSubscription(ctx, uint(id), true)
+		subID := uint(id)
+		if !tryMarkSubscriptionSearching(subID) {
+			return nil, fmt.Errorf("该订阅正在后台搜源中，请稍候")
+		}
+		defer unmarkSubscriptionSearching(subID)
+		return svc.SearchAndDispatchSubscription(subscriptionDetachedContext(ctx), subID, true)
 
 	case "downloaders_landing_health":
 		svc, err := newSubscriptionServiceForRequest()

@@ -3,6 +3,7 @@ package subscription
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -584,6 +585,9 @@ func (s *Service) evaluateEpisodePartFollowupWithOrder(
 	}
 
 	for _, sc := range scored {
+		if ctx.Err() != nil {
+			break
+		}
 		partNum := sc.parsed.EpisodePartNum
 		activeUnits := make([]database.SubscriptionWantedItem, 0, len(sc.matchedUnits))
 		for _, u := range sc.matchedUnits {
@@ -649,6 +653,9 @@ func (s *Service) evaluateEpisodePartFollowupWithOrder(
 				}).Error
 			}
 			if dErr != nil {
+				if ctx.Err() != nil || errors.Is(dErr, context.Canceled) {
+					break
+				}
 				warnings = append(warnings, fmt.Sprintf("同集分片追更投递失败(%s): %v", sc.cand.Title, dErr))
 			}
 			continue
