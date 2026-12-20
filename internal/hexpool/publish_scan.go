@@ -40,12 +40,12 @@ var (
 		".avi", ".flv", ".iso", ".m2ts", ".m4v", ".mkv", ".mov",
 		".mp4", ".mpeg", ".mpg", ".rmvb", ".ts", ".webm", ".wmv",
 	}
-	reSeasonEpisode = regexp.MustCompile(`(?i)\bS(\d{1,2})\s*[.\-_ ]?E(\d{1,4})\b`)
-	reEpisodeOnly   = regexp.MustCompile(`(?i)(?:\bEP?(\d{1,3})\b|第\s*(\d{1,3})\s*[集话話])`)
-	reSeasonDir     = regexp.MustCompile(`(?i)(?:\bSeason\s*(\d{1,2})\b|\bS(\d{1,2})\b|第\s*(\d{1,2})\s*季)`)
-	reYear          = regexp.MustCompile(`(?:^|[\s.(\[_-])((?:19|20)\d{2})(?:$|[\s.)\]_-])`)
-	reQuality       = regexp.MustCompile(`(?i)\b(2160p|4k|uhd|1080p|1080i|720p|480p)\b`)
-	reSource        = regexp.MustCompile(`(?i)\b(remux|blu-?ray|bdrip|web-?dl|webrip|hdtv|dvdrip)\b`)
+	reSeasonEpisode    = regexp.MustCompile(`(?i)\bS(\d{1,2})\s*[.\-_ ]?E(\d{1,4})\b`)
+	reEpisodeOnly      = regexp.MustCompile(`(?i)(?:\bEP?(\d{1,3})\b|第\s*(\d{1,3})\s*[集话話])`)
+	reSeasonDir        = regexp.MustCompile(`(?i)(?:\bSeason\s*(\d{1,2})\b|\bS(\d{1,2})\b|第\s*(\d{1,2})\s*季)`)
+	reYear             = regexp.MustCompile(`(?:^|[\s.(\[_-])((?:19|20)\d{2})(?:$|[\s.)\]_-])`)
+	reQuality          = regexp.MustCompile(`(?i)\b(2160p|4k|uhd|1080p|1080i|720p|480p)\b`)
+	reSource           = regexp.MustCompile(`(?i)\b(remux|blu-?ray|bdrip|web-?dl|webrip|hdtv|dvdrip)\b`)
 	reCodec            = regexp.MustCompile(`(?i)\b(hevc|h\.?265|x265|h\.?264|avc|x264|av1)\b`)
 	reCleanSuffix      = regexp.MustCompile(`(?i)(?:\bS\d{1,2}E\d{1,4}\b|\bEP?\d{1,3}\b|\b(?:2160p|4k|uhd|1080p|720p|remux|blu-?ray|web-?dl|webrip|hevc|x265|h\.?265|x264|h\.?264|avc|hdr\d*|dv|ddp[\d.]*|aac|dts|atmos)\b).*$`)
 	titleTokenReplacer = strings.NewReplacer(".", " ", "_", " ", "[", " ", "]", " ", "(", " ", ")", " ")

@@ -172,13 +172,13 @@ type Redir302 struct {
 	embyHostDNSIPs       []netip.Addr
 	embyHostDNSExpiresAt time.Time
 	lastIssuedURL        sync.Map
-	embyPathCache          sync.Map
-	pathPickCodeCache      sync.Map
-	pathFailureCache       sync.Map
-	embyCDNCache           sync.Map
-	downloadRefreshCache   sync.Map
-	downloadRefreshMu      sync.Mutex
-	downloadGroup          singleflight.Group
+	embyPathCache        sync.Map
+	pathPickCodeCache    sync.Map
+	pathFailureCache     sync.Map
+	embyCDNCache         sync.Map
+	downloadRefreshCache sync.Map
+	downloadRefreshMu    sync.Mutex
+	downloadGroup        singleflight.Group
 	// cdnGuard 是 CDN 反代的上游整流器（全局 QPS + 单链接并发槽），懒初始化。
 	cdnGuard          *cdnOutboundGuard
 	cdnGuardOnce      sync.Once
@@ -220,8 +220,10 @@ const standardSTRMPath = "/strm/api/302"
 
 func (*Redir302) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
-		ID:  "http.handlers.redir302",
-		New: func() caddy.Module { return &Redir302{CacheTTL: 300, DetailPreheat: true, DetailPreheatDelayMs: 800, MediaSegmentsMergeChapters: true} },
+		ID: "http.handlers.redir302",
+		New: func() caddy.Module {
+			return &Redir302{CacheTTL: 300, DetailPreheat: true, DetailPreheatDelayMs: 800, MediaSegmentsMergeChapters: true}
+		},
 	}
 }
 

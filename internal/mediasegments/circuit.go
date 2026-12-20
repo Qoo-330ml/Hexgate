@@ -14,10 +14,10 @@ const (
 	CircuitCategoryRateLimit = "rate_limit"
 	CircuitCategoryAuth      = "auth"
 
-	transientFailureThreshold    = 3
-	authOpenWindow               = 30 * time.Minute
-	rateLimitDefaultWindow       = 10 * time.Minute
-	healthySuccessPersistWindow  = 30 * time.Second
+	transientFailureThreshold   = 3
+	authOpenWindow              = 30 * time.Minute
+	rateLimitDefaultWindow      = 10 * time.Minute
+	healthySuccessPersistWindow = 30 * time.Second
 )
 
 // CircuitBreaker 为 introdb / todb 等外部片头数据源独立维护熔断状态。
