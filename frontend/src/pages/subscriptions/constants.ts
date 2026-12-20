@@ -25,6 +25,65 @@ export const DELIVERY_LABELS: Record<string, string> = {
   pt_upload: "L5 PT 暂存入云",
 }
 
+export const ACTIVITY_EVENT_LABELS: Record<string, string> = {
+  created: "创建订阅",
+  updated: "更新订阅",
+  paused: "暂停追更",
+  resumed: "恢复追更",
+  search_miss: "暂未命中资源",
+  hexpool_rapid_failed: "HexPool 秒传未成功",
+  hexpool_rapid_succeeded: "HexPool 秒传成功",
+  hexpool_quota_paused: "HexPool 额度暂满",
+  dry_run_hexpool_rapid: "演练 · HexPool 秒传",
+  cloud_share_failed: "云分享转存失败",
+  cloud_share_transferred: "云分享已转存",
+  cloud_share_no_wanted_match: "云分享无匹配缺集",
+  dry_run_cloud_share: "演练 · 云分享直存",
+  pinned_share_invalid: "固定分享已失效",
+  pinned_share_failed: "固定分享转存失败",
+  pinned_share_transferred: "固定分享已转存",
+  pinned_share_relinked: "固定分享已续链",
+  dry_run_pinned_share: "演练 · 分享追更",
+  cloud_offline_submitted: "已提交云离线",
+  cloud_offline_completed: "云离线已完成",
+  cloud_offline_timeout: "云离线超时",
+  cloud_offline_pipeline_failed: "云离线后续整理失败",
+  dry_run_cloud_offline: "演练 · 云离线",
+  pt_submitted: "已提交 PT 下载",
+  pt_trial_started: "开始 PT 测速试用",
+  pt_trial_promoted: "PT 试用通过",
+  pt_trial_failed: "PT 试用未通过",
+  pt_stalled_no_replacement: "PT 卡速且无替代源",
+  pt_upload_failed: "PT 上传入云失败",
+  pt_upload_exhausted: "PT 上传重试已耗尽",
+  pt_uploaded_to_cloud: "PT 已上传入云",
+  pt_seed_guard_cleaned: "保种期满已清理",
+  pt_pack_extended: "已复用季包资源",
+  pt_file_mismatch: "PT 文件内容不匹配",
+  pt_duplicate_skipped: "跳过重复种子",
+  pt_duplicate_content_skipped: "跳过重复剧集内容",
+  pt_path_auto_learned: "已自动学习下载路径",
+  dry_run_pt_upload: "演练 · PT 暂存入云",
+  landing_brake_triggered: "触发空间保护刹车",
+  lazy_unlock_skipped: "已跳过付费解锁",
+  lazy_unlock_succeeded: "已解锁网盘分享",
+  upgrade_dispatched: "已发起洗版升级",
+  upgrade_completed: "洗版升级完成",
+  upgrade_failed_reverted: "洗版失败已保留原片",
+  part_followup_failed_reverted: "分片补齐失败已回退",
+  episode_part_followup_dispatched: "已发起分片补齐",
+  episode_claim_conflict: "剧集并发占位冲突",
+  episode_floor: "已调整起始集数",
+  wanted_reselect: "已重新选源",
+  schedule_rescheduled: "已重新安排追更计划",
+  twin_guard_blocked: "同名异剧安全拦截",
+  stalled: "任务停滞",
+}
+
+export function formatActivityEventLabel(eventType: string): string {
+  return ACTIVITY_EVENT_LABELS[eventType] || eventType
+}
+
 export const TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w342"
 
 export const COUNTRY_PRESETS = [

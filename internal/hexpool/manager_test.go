@@ -810,3 +810,83 @@ func TestReceiveChallengeRateLimitExhaustedAndContextCancel(t *testing.T) {
 		t.Fatalf("expected prompt abort on context cancel, took %v", elapsed)
 	}
 }
+
+func TestReceiveChallengeQuotaExhaustedSkipsShortRetries(t *testing.T) {
+	for _, reason := range []string{"hourly assist quota reached", "daily assist quota reached"} {
+		t.Run(reason, func(t *testing.T) {
+			var (
+				mu       sync.Mutex
+				attempts int
+			)
+			gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req hexpoolproto.ChallengeRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				mu.Lock()
+				attempts++
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(hexpoolproto.ChallengeResponse{
+					RequestID: req.RequestID,
+					OK:        false,
+					ErrorCode: hexpoolproto.ErrCodeRateLimited,
+					ErrorMsg:  reason,
+				})
+			}))
+			defer gwSrv.Close()
+
+			store := openTestHexgateStore(t)
+			drv := newFakeRapidDriver("")
+			drv.requireRange = true
+			drv.expectedSignKey = "sk_quota"
+			drv.expectedSignChk = "0-1023"
+			drv.expectedSignVal = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+
+			cfg := &gcfg.Config{
+				HexPool: gcfg.HexPoolConfig{
+					Enabled:       true,
+					PoolURL:       gwSrv.URL,
+					NodeID:        "node_dst",
+					NodeToken:     "tok_dst",
+					ReceiveDriver: "115接收盘",
+					ReceiveDir:    "/HexPool收件箱",
+				},
+			}
+			mgr := NewManager(ManagerOptions{
+				Store:        store,
+				ConfigLoader: func() *gcfg.Config { return cfg },
+				DriverProvider: func(driverName string) (RapidDriver, string, error) {
+					return drv, driverName, nil
+				},
+				GWHTTPClient:         gwSrv.Client(),
+				ChallengePace:        5 * time.Second,
+				RateLimitMaxRetries:  3,
+				RateLimitBaseBackoff: 5 * time.Second,
+			})
+
+			start := time.Now()
+			res := mgr.ReceiveFile(context.Background(), ReceiveItemRequest{
+				SHA1:     strings.Repeat("D", 40),
+				FileName: "Show.S01E01.mkv",
+				FileSize: 4096,
+			})
+			elapsed := time.Since(start)
+			if res.OK || res.ErrorCode != hexpoolproto.ErrCodeRateLimited {
+				t.Fatalf("expected RATE_LIMITED failure, got %+v", res)
+			}
+			if !IsQuotaExhaustedRateLimit(res.ErrorCode, res.ErrorMessage) {
+				t.Fatalf("expected IsQuotaExhaustedRateLimit to match formatted message %q", res.ErrorMessage)
+			}
+			mu.Lock()
+			gotAttempts := attempts
+			mu.Unlock()
+			if gotAttempts != 1 {
+				t.Fatalf("expected exactly 1 attempt (no short retries for %q), got %d", reason, gotAttempts)
+			}
+			if elapsed > 1*time.Second {
+				t.Fatalf("expected fast return without backoff sleep, took %v", elapsed)
+			}
+			if !mgr.nextChallengeAt.IsZero() {
+				t.Fatalf("expected nextChallengeAt NOT advanced on quota exhaustion")
+			}
+		})
+	}
+}

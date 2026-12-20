@@ -2187,6 +2187,9 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 	// Twin movie guard: if movie has no external ID match, check on-demand identity twins before auto-dispatch.
 	twinChecked := false
 	hasTwins := false
+	hexPoolQuotaExhausted := false
+	hexPoolQuotaReason := ""
+	skippedHexPoolQuota := 0
 
 	for _, sc := range scored {
 		if ctx.Err() != nil || len(remainingByID) == 0 {
@@ -2200,6 +2203,14 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 			}
 		}
 		if len(activeUnits) == 0 {
+			continue
+		}
+
+		// When a HexPool holder has already exhausted its hourly/daily assist quota in this round,
+		// skip remaining HexPool candidates cleanly so we don't spam failed attempts while still
+		// allowing non-HexPool channels (cloud_share / cloud_offline / pt_upload) to proceed.
+		if sc.method == "hexpool_rapid" && hexPoolQuotaExhausted {
+			skippedHexPoolQuota++
 			continue
 		}
 
@@ -2230,6 +2241,10 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				break
 			}
+			if sc.method == "hexpool_rapid" && errors.Is(err, ErrHexPoolQuotaExhausted) {
+				hexPoolQuotaExhausted = true
+				hexPoolQuotaReason = err.Error()
+			}
 			warnings = append(warnings, fmt.Sprintf("投递失败(%s / %s): %v", sc.method, sc.cand.Title, err))
 			continue
 		}
@@ -2252,6 +2267,19 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 				}
 			}
 		}
+	}
+
+	if skippedHexPoolQuota > 0 {
+		reason := hexPoolQuotaReason
+		if reason == "" {
+			reason = "对方协助节点分享额度已用完，稍后配额恢复会自动重试"
+		}
+		_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+			SubscriptionID: sub.ID,
+			EventType:      "hexpool_quota_paused",
+			DedupeKey:      fmt.Sprintf("hexpool_quota_paused:%d", sub.ID),
+			Summary:        fmt.Sprintf("本轮已跳过其余 %d 个 HexPool 秒传候选（%s），非 HexPool 通道不受影响", skippedHexPoolQuota, reason),
+		})
 	}
 
 	return matchedCount, dispatchedUnits, usedMethods, warnings
@@ -2333,7 +2361,7 @@ func (s *Service) executeCloudDelivery(
 			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 				SubscriptionID: sub.ID,
 				EventType:      "hexpool_rapid_failed",
-				Summary:        fmt.Sprintf("HexPool 协作秒传失败（%s），将自动回落后续通道: %v", sc.cand.Title, hpErr),
+				Summary:        fmt.Sprintf("《%s》秒传未成功：%v，将自动尝试后续通道", sc.cand.Title, hpErr),
 			})
 			return 0, hpErr
 		}

@@ -2667,7 +2667,11 @@ func (b *serverDeliveryBackend) ReceiveHexPool(ctx context.Context, req subscrip
 	}
 	res := getHexPoolManager().ReceiveFile(ctx, rxReq)
 	if !res.OK {
-		return nil, fmt.Errorf("hexpool receive failed (%s): %s", res.ErrorCode, res.ErrorMessage)
+		msg := hexpool.FormatUserError(res.ErrorCode, res.ErrorMessage)
+		if hexpool.IsQuotaExhaustedRateLimit(res.ErrorCode, res.ErrorMessage) {
+			return nil, &subscription.HexPoolQuotaExhaustedError{Message: msg}
+		}
+		return nil, fmt.Errorf("%s", msg)
 	}
 	outcome := &subscription.ShareTransferOutcome{
 		SavePath:        res.RemoteDir,

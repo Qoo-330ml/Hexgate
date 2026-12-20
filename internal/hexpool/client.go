@@ -30,7 +30,11 @@ type GatewayHTTPStatusError struct {
 }
 
 func (e *GatewayHTTPStatusError) Error() string {
-	return fmt.Sprintf("gateway %s returned %d: %s", e.Path, e.StatusCode, e.Message)
+	msg := SanitizeGatewayHTTPMessage(e.StatusCode, e.Message)
+	if strings.Contains(msg, fmt.Sprintf("HTTP %d", e.StatusCode)) {
+		return msg
+	}
+	return fmt.Sprintf("HexPool 网关异常（HTTP %d）：%s", e.StatusCode, msg)
 }
 
 func NewGatewayClient(baseURL, nodeToken string, client *http.Client) *GatewayClient {
@@ -93,7 +97,7 @@ func (c *GatewayClient) doJSON(ctx context.Context, method, path string, reqBody
 		return &GatewayHTTPStatusError{
 			Path:       path,
 			StatusCode: resp.StatusCode,
-			Message:    msg,
+			Message:    SanitizeGatewayHTTPMessage(resp.StatusCode, msg),
 		}
 	}
 	if respOut != nil && len(body) > 0 {

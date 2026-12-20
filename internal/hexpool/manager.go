@@ -602,6 +602,10 @@ func (m *Manager) HandleChallenge(ctx context.Context, req hexpoolproto.Challeng
 
 	record := func(status, sha, fileName, errMsg string) {
 		if m.store != nil && m.store.DB != nil && m.store.HexPool != nil {
+			formattedErr := ""
+			if status != "success" || strings.TrimSpace(errMsg) != "" {
+				formattedErr = FormatAssistLogError(resp.ErrorCode, errMsg)
+			}
 			_ = m.store.HexPool.RecordLog(m.store.DB, &database.HexPoolTransferLog{
 				Direction:    "assist",
 				SHA1:         sha,
@@ -609,7 +613,7 @@ func (m *Manager) HandleChallenge(ctx context.Context, req hexpoolproto.Challeng
 				Status:       status,
 				FallbackUsed: "rapid",
 				LatencyMs:    time.Since(startTime).Milliseconds(),
-				ErrorMessage: errMsg,
+				ErrorMessage: formattedErr,
 			})
 		}
 	}
@@ -1581,6 +1585,7 @@ func (m *Manager) receiveFile(ctx context.Context, req ReceiveItemRequest, batch
 	if res.ErrorMessage == "" && err != nil {
 		res.ErrorMessage = err.Error()
 	}
+	res.ErrorMessage = FormatUserError(res.ErrorCode, res.ErrorMessage)
 	record("failed", "rapid", "", res.ErrorMessage)
 	return res
 }
@@ -1662,7 +1667,9 @@ func (m *Manager) requestChallengeWithPacingAndRetry(
 		})
 
 		if gwErr == nil && chResp != nil &&
-			(chResp.OK || chResp.ErrorCode == hexpoolproto.ErrCodeRateLimited || chResp.ErrorCode == hexpoolproto.ErrCodeChallengeTimeout) {
+			(chResp.OK ||
+				(chResp.ErrorCode == hexpoolproto.ErrCodeRateLimited && !IsQuotaExhaustedRateLimit(chResp.ErrorCode, chResp.ErrorMsg)) ||
+				chResp.ErrorCode == hexpoolproto.ErrCodeChallengeTimeout) {
 			if m.challengePace > 0 {
 				m.nextChallengeAt = time.Now().Add(m.challengePace)
 			}
@@ -1673,6 +1680,12 @@ func (m *Manager) requestChallengeWithPacingAndRetry(
 		}
 		lastResp = chResp
 		if chResp == nil || chResp.OK || chResp.ErrorCode != hexpoolproto.ErrCodeRateLimited {
+			return chResp, nil
+		}
+		if IsQuotaExhaustedRateLimit(chResp.ErrorCode, chResp.ErrorMsg) {
+			if m.logger != nil {
+				m.logger.Infof("[HexPool] 对方协助节点配额已用完，跳过短重试: %s (%s)", fileName, chResp.ErrorMsg)
+			}
 			return chResp, nil
 		}
 	}

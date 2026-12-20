@@ -1,6 +1,7 @@
 import { useMemo } from "react"
 import { Badge } from "@/components/ui/badge"
-import { DELIVERY_LABELS } from "./constants"
+import { formatFriendlyActivitySummary, formatFriendlyHexPoolReason } from "@/lib/hexpoolErrors"
+import { DELIVERY_LABELS, formatActivityEventLabel } from "./constants"
 import type { SubscriptionActivity, SubscriptionAttempt } from "./types"
 
 type UnifiedTimelineItem =
@@ -56,11 +57,16 @@ function attemptStatusMeta(status: string, blacklisted: boolean): { label: strin
     case "error":
     case "stalled":
       return { label: status === "stalled" ? "卡死" : "失败", variant: "destructive" }
+    case "submitting":
+      return { label: "提交中", variant: "blue" }
     case "downloading":
+      return { label: "下载中", variant: "blue" }
     case "uploading":
+      return { label: "上传中", variant: "blue" }
     case "organizing":
+      return { label: "整理中", variant: "blue" }
     case "trial":
-      return { label: status === "trial" ? "试用测速" : status, variant: "blue" }
+      return { label: "试用测速", variant: "blue" }
     default:
       return { label: status || "处理中", variant: "default" }
   }
@@ -128,7 +134,9 @@ export function SubscriptionTimelineTab({ attempts, activities }: SubscriptionTi
                       <span className="text-[10px] text-muted-foreground">{item.timeText}</span>
                     </div>
                     {a.failure_reason && (
-                      <p className="text-[11px] text-rose-600 dark:text-rose-400">原因：{a.failure_reason}</p>
+                      <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                        原因：{formatFriendlyHexPoolReason(a.failure_reason, "receive")}
+                      </p>
                     )}
                     <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5 text-[10.5px] text-muted-foreground">
                       {a.target_storage_id && <span>目标云盘：{a.target_storage_id}</span>}
@@ -144,14 +152,18 @@ export function SubscriptionTimelineTab({ attempts, activities }: SubscriptionTi
                 <div key={item.key} className="rounded-xl border border-border/70 bg-background/70 p-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge variant="outline" className="text-[10px]">{act.event_type}</Badge>
+                      <Badge variant="outline" className="text-[10px]">
+                        {formatActivityEventLabel(act.event_type)}
+                      </Badge>
                       {act.repeat_count > 1 && (
                         <Badge variant="default" className="text-[10px]">×{act.repeat_count}（24h 折叠）</Badge>
                       )}
                     </div>
                     <span className="text-[10px] text-muted-foreground">{item.timeText}</span>
                   </div>
-                  <p className="mt-1 text-foreground">{act.summary}</p>
+                  <p className="mt-1 text-foreground">
+                    {formatFriendlyActivitySummary(act.summary, act.event_type)}
+                  </p>
                 </div>
               )
             })}

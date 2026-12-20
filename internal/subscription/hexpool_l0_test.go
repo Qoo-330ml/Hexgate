@@ -303,3 +303,106 @@ func TestGrabWantedItemNowQueriesHexPoolLazily(t *testing.T) {
 		t.Fatalf("expected HexPool NOT queried for ep2 when public share succeeded, got searchCalls=%d", hpDel.searchCalls)
 	}
 }
+
+func TestHexPoolQuotaExhaustedShortCircuitsRoundAndAllowsFallback(t *testing.T) {
+	meta := &fakeMetaProvider{
+		details: map[int]*organizer.TMDBSubscriptionDetails{
+			991577: {
+				Kind:            "tv",
+				TMDBID:          991577,
+				Title:           "玉簟秋测试剧",
+				Year:            2026,
+				ReleaseDate:     "2026-12-01",
+				OriginCountries: []string{"CN"},
+				Seasons: []organizer.TMDBSubscriptionSeason{{
+					SeasonNumber: 1,
+					EpisodeCount: 3,
+				}},
+			},
+		},
+	}
+	svc, _ := newTestService(t, meta)
+	attachTestStorageCfg(svc)
+
+	hpDel := &fakeHexPoolDelivery{
+		fakeDeliveryBackend: &fakeDeliveryBackend{provider: "115"},
+		receiveErr: &HexPoolQuotaExhaustedError{
+			Message: "对方协助节点本小时分享额度已用完，稍后配额恢复会自动重试",
+		},
+		items: []vfsplugin.SourceItem{
+			{
+				SourceKind: "hexpool_rapid",
+				Provider:   "115",
+				ExternalID: "1111111111111111111111111111111111111111",
+				Title:      "玉簟秋测试剧 S01E01 2160p WEB-DL H265 中字.mkv",
+				Subtitle:   "玉簟秋测试剧 第1集 中字",
+				SHA1:       "1111111111111111111111111111111111111111",
+				TMDBID:     991577,
+				SizeBytes:  3 * 1024 * 1024 * 1024,
+			},
+			{
+				SourceKind: "hexpool_rapid",
+				Provider:   "115",
+				ExternalID: "2222222222222222222222222222222222222222",
+				Title:      "玉簟秋测试剧 S01E02 2160p WEB-DL H265 中字.mkv",
+				Subtitle:   "玉簟秋测试剧 第2集 中字",
+				SHA1:       "2222222222222222222222222222222222222222",
+				TMDBID:     991577,
+				SizeBytes:  3 * 1024 * 1024 * 1024,
+			},
+			{
+				SourceKind: "hexpool_rapid",
+				Provider:   "115",
+				ExternalID: "3333333333333333333333333333333333333333",
+				Title:      "玉簟秋测试剧 S01E03 2160p WEB-DL H265 中字.mkv",
+				Subtitle:   "玉簟秋测试剧 第3集 中字",
+				SHA1:       "3333333333333333333333333333333333333333",
+				TMDBID:     991577,
+				SizeBytes:  3 * 1024 * 1024 * 1024,
+			},
+		},
+	}
+	svc.SetDeliveryBackend(hpDel)
+
+	sub, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind:            "tv",
+		TMDBID:          991577,
+		TargetStorageID: "s115",
+		SelectionMode:   "smart",
+		Seasons:         []int{1},
+		DeliveryOrder:   []string{"hexpool_rapid", "cloud_share"},
+	})
+	if err != nil {
+		t.Fatalf("create tv sub: %v", err)
+	}
+
+	// Provide a cloud_share fallback for E03 to verify non-HexPool channels still run after HexPool short-circuit.
+	_, _ = svc.IngestSourceItems(context.Background(), "pansou", []vfsplugin.SourceItem{{
+		SourceKind:  "cloud_share",
+		Provider:    "115",
+		Title:       "玉簟秋测试剧 S01E03 2160p WEB-DL H265 中字",
+		Subtitle:    "玉簟秋测试剧 第3集 中字",
+		DownloadURL: "https://115cdn.com/s/sw_yudianqiu_e03",
+		TMDBID:      991577,
+		SizeBytes:   3 * 1024 * 1024 * 1024,
+	}}, false)
+
+	rep, err := svc.SearchAndDispatchSubscription(context.Background(), sub.ID, true)
+	if err != nil {
+		t.Fatalf("search dispatch: %v", err)
+	}
+	if hpDel.receiveCalls != 1 {
+		t.Fatalf("expected exactly 1 ReceiveHexPool call before short-circuiting the round, got %d", hpDel.receiveCalls)
+	}
+	if rep.DispatchedUnits != 1 || len(rep.DeliveryMethods) != 1 || rep.DeliveryMethods[0] != "cloud_share" {
+		t.Fatalf("expected cloud_share fallback for E03 to still succeed, got rep=%+v", rep)
+	}
+
+	var pausedActs []database.SubscriptionActivity
+	if err := svc.store.DB.Where("subscription_id = ? AND event_type = ?", sub.ID, "hexpool_quota_paused").Find(&pausedActs).Error; err != nil {
+		t.Fatalf("query activities: %v", err)
+	}
+	if len(pausedActs) != 1 {
+		t.Fatalf("expected 1 hexpool_quota_paused summary activity, got %d", len(pausedActs))
+	}
+}

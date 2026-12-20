@@ -1,9 +1,23 @@
 import { RefreshCw } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { formatFriendlyHexPoolReason } from "@/lib/hexpoolErrors"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { formatTime, type TransferLog } from "./hexPoolTypes"
+
+function formatTransferStatusLabel(status: string): string {
+  switch (status) {
+    case "success":
+      return "成功"
+    case "failed":
+      return "失败"
+    case "skipped":
+      return "已跳过"
+    default:
+      return status
+  }
+}
 
 type HexPoolLogsTabProps = {
   logs: TransferLog[]
@@ -57,7 +71,7 @@ export function HexPoolLogsTab({
                     </Badge>
                     {log.fallback_used && <Badge variant="outline">{log.fallback_used}</Badge>}
                     <Badge variant={log.status === "success" ? "success" : log.status === "skipped" ? "default" : "destructive"}>
-                      {log.status}
+                      {formatTransferStatusLabel(log.status)}
                     </Badge>
                   </div>
                   <span className="font-mono text-[10.5px] text-muted-foreground">
@@ -66,7 +80,9 @@ export function HexPoolLogsTab({
                 </div>
                 <div className="break-all font-medium text-foreground">{log.file_name || log.sha1}</div>
                 {log.error_message && (
-                  <div className="break-words text-[11px] text-destructive">{log.error_message}</div>
+                  <div className="break-words text-[11px] text-destructive">
+                    {formatFriendlyHexPoolReason(log.error_message, log.direction === "assist" ? "assist" : "receive")}
+                  </div>
                 )}
               </div>
             ))
@@ -101,11 +117,15 @@ export function HexPoolLogsTab({
                     </td>
                     <td className="px-3 py-2">
                       <div className="break-all font-medium">{log.file_name || log.sha1}</div>
-                      {log.error_message && <div className="break-words text-[11px] text-destructive">{log.error_message}</div>}
+                      {log.error_message && (
+                        <div className="break-words text-[11px] text-destructive">
+                          {formatFriendlyHexPoolReason(log.error_message, log.direction === "assist" ? "assist" : "receive")}
+                        </div>
+                      )}
                     </td>
                     <td className="px-3 py-2 whitespace-nowrap">
                       <Badge variant={log.status === "success" ? "success" : log.status === "skipped" ? "default" : "destructive"}>
-                        {log.status}
+                        {formatTransferStatusLabel(log.status)}
                       </Badge>
                       <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">{log.latency_ms} ms</span>
                     </td>

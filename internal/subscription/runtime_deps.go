@@ -9,12 +9,30 @@ import (
 
 // Sentinel errors returned by DeliveryBackend so L1/L2/L3/L4 routing reacts deterministically.
 var (
-	ErrShareExpired  = errors.New("share_expired")
-	ErrShareBanned   = errors.New("share_banned")
-	ErrQuotaExceeded = errors.New("quota_exceeded")
-	ErrDeliveryUnsup = errors.New("delivery_unsupported")
-	ErrLandingBrake  = errors.New("landing_brake_active")
+	ErrShareExpired          = errors.New("share_expired")
+	ErrShareBanned           = errors.New("share_banned")
+	ErrQuotaExceeded         = errors.New("quota_exceeded")
+	ErrHexPoolQuotaExhausted = errors.New("hexpool_quota_exhausted")
+	ErrDeliveryUnsup         = errors.New("delivery_unsupported")
+	ErrLandingBrake          = errors.New("landing_brake_active")
 )
+
+// HexPoolQuotaExhaustedError wraps a user-facing Chinese message while matching
+// errors.Is(err, ErrHexPoolQuotaExhausted) for short-circuiting the current round.
+type HexPoolQuotaExhaustedError struct {
+	Message string
+}
+
+func (e *HexPoolQuotaExhaustedError) Error() string {
+	if e != nil && e.Message != "" {
+		return e.Message
+	}
+	return "对方协助节点分享额度已用完，稍后配额恢复会自动重试"
+}
+
+func (e *HexPoolQuotaExhaustedError) Unwrap() error {
+	return ErrHexPoolQuotaExhausted
+}
 
 // SourceInstanceDescriptor describes an active configured external source plugin instance.
 type SourceInstanceDescriptor struct {
