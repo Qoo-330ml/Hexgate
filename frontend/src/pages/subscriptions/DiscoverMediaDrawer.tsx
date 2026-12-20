@@ -159,6 +159,7 @@ export default function DiscoverMediaDrawer({
                         src={`${TMDB_IMAGE_BASE}${item.poster_path}`}
                         alt={item.title}
                         loading="lazy"
+                        decoding="async"
                         className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
                       />
                     ) : (

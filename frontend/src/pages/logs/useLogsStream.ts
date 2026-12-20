@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useToast } from "@/lib/toast"
+import { usePolling } from "@/lib/usePolling"
 import { apiFetch } from "@/lib/utils"
 import {
   DEFAULT_LOG_SEARCH_DAYS,
@@ -157,9 +158,9 @@ export function useLogsStream({
     [toast],
   )
 
-  const fetchCategories = useCallback(async () => {
+  const fetchCategories = useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await apiFetch("/api/logs/categories")
+      const res = await apiFetch("/api/logs/categories", { signal })
       if (!res.ok) return
       const data = await res.json()
       setCategories(data.categories || [])
@@ -169,7 +170,7 @@ export function useLogsStream({
   }, [])
 
   const buildLogParams = useCallback(
-    (includeTotal: boolean) => {
+    (includeTotal: boolean, limitOverride?: number) => {
       const params = new URLSearchParams()
       if (levelScope) params.set("level", levelScope)
       if (categoryQuery) params.set("category", categoryQuery)
@@ -177,22 +178,24 @@ export function useLogsStream({
         params.set("search", search)
         params.set("days", searchDays)
       }
-      params.set("limit", String(LOG_PAGE_SIZE))
+      params.set("limit", String(limitOverride ?? LOG_PAGE_SIZE))
       if (!includeTotal) params.set("include_total", "false")
       return params
     },
     [levelScope, categoryQuery, search, searchDays],
   )
 
-  const fetchLogTotals = useCallback(async () => {
+  const fetchLogTotals = useCallback(async (signal?: AbortSignal) => {
     const seq = ++totalsSeqRef.current
-    const params = buildLogParams(true)
+    // 仅需总数与各级别计数：limit=1 避免每 15s 传输并丢弃 50 条完整日志行
+    const params = buildLogParams(true, 1)
     try {
-      const res = await apiFetch(`/api/logs?${params}`)
+      const res = await apiFetch(`/api/logs?${params}`, { signal })
       const data: LogResponse = await res.json()
       if (seq !== totalsSeqRef.current) return
-      setTotal(data.total || 0)
-      setTotalPages(data.total_pages || 1)
+      const nextTotal = data.total || 0
+      setTotal(nextTotal)
+      setTotalPages(Math.max(1, Math.ceil(nextTotal / LOG_PAGE_SIZE)))
       if (data.level_counts) {
         setLevelCounts(data.level_counts)
       }
@@ -201,8 +204,8 @@ export function useLogsStream({
     }
   }, [buildLogParams])
 
-  const loadLogs = useCallback(async (params: URLSearchParams): Promise<LogResponse> => {
-    const res = await apiFetch(`/api/logs?${params}`)
+  const loadLogs = useCallback(async (params: URLSearchParams, signal?: AbortSignal): Promise<LogResponse> => {
+    const res = await apiFetch(`/api/logs?${params}`, { signal })
     return (await res.json()) as LogResponse
   }, [])
 
@@ -259,7 +262,7 @@ export function useLogsStream({
     requestAnimationFrame(() => scrollToLiveEdge(sortOrderRef.current))
   }, [scrollToLiveEdge])
 
-  const fetchLogs = useCallback(async () => {
+  const fetchLogs = useCallback(async (signal?: AbortSignal) => {
     if (paused) return
     if (page > 1) return
     if (typeof document !== "undefined" && document.hidden) return
@@ -275,23 +278,29 @@ export function useLogsStream({
 
     try {
       const incremental = !needsFullFetchRef.current && latestLogIdRef.current > 0 && !search
-      const params = buildLogParams(false)
+      // 首次/切换筛选的全量拉取直接捎带 total 与 level_counts，避免 t=0 双发请求
+      const params = buildLogParams(!incremental)
       if (incremental) params.set("after_id", String(latestLogIdRef.current))
 
-      let data = await loadLogs(params)
+      let data = await loadLogs(params, signal)
       if (!isCurrentLogRequest(requestKey, seq)) return
 
       if (incremental && data.truncated) {
         needsFullFetchRef.current = true
         latestLogIdRef.current = 0
-        const fullParams = buildLogParams(false)
-        data = await loadLogs(fullParams)
+        const fullParams = buildLogParams(true)
+        data = await loadLogs(fullParams, signal)
         if (!isCurrentLogRequest(requestKey, seq)) return
         if (typeof data.latest_id === "number" && data.latest_id > 0) {
           latestLogIdRef.current = data.latest_id
         }
         needsFullFetchRef.current = false
         applyFullEntries(data.entries || [])
+        if (typeof data.total === "number") {
+          setTotal(data.total)
+          setTotalPages(data.total_pages || Math.max(1, Math.ceil(data.total / LOG_PAGE_SIZE)))
+        }
+        if (data.level_counts) setLevelCounts(data.level_counts)
         setPage(1)
         return
       }
@@ -308,6 +317,11 @@ export function useLogsStream({
       }
 
       applyFullEntries(nextEntries)
+      if (typeof data.total === "number") {
+        setTotal(data.total)
+        setTotalPages(data.total_pages || Math.max(1, Math.ceil(data.total / LOG_PAGE_SIZE)))
+      }
+      if (data.level_counts) setLevelCounts(data.level_counts)
       setPage(1)
     } catch {
       // ignore transient polling errors
@@ -377,6 +391,9 @@ export function useLogsStream({
     [buildLogParams, onClearSelection, scrollToLiveEdge],
   )
 
+  const streamRestartKey = `${levelScope}|${categoryQuery}|${search}|${searchDays}`
+  const livePollingEnabled = !paused && page === 1
+
   useEffect(() => {
     needsFullFetchRef.current = true
     latestLogIdRef.current = 0
@@ -384,34 +401,30 @@ export function useLogsStream({
     requestSeqRef.current++
   }, [levelScope, categoryQuery, search, page, paused, searchDays])
 
-  useEffect(() => {
-    const start = setTimeout(fetchLogs, 0)
-    const t = setInterval(fetchLogs, 2000)
-    return () => {
-      clearTimeout(start)
-      clearInterval(t)
-    }
-  }, [fetchLogs])
+  // 实时日志流轮询：统一经 usePolling 管理可见性暂停、不重叠与 AbortSignal
+  usePolling(signal => fetchLogs(signal), 2000, {
+    enabled: livePollingEnabled,
+    immediate: true,
+    restartKey: streamRestartKey,
+  })
 
+  // 页面从后台切回前台时强制做一次全量对齐，避免长时间隐藏期间遗漏
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.hidden) return
       needsFullFetchRef.current = true
       latestLogIdRef.current = 0
-      void fetchLogs()
     }
     document.addEventListener("visibilitychange", handleVisibilityChange)
     return () => document.removeEventListener("visibilitychange", handleVisibilityChange)
-  }, [fetchLogs])
+  }, [])
 
-  useEffect(() => {
-    const start = setTimeout(fetchLogTotals, 0)
-    const t = setInterval(fetchLogTotals, 15000)
-    return () => {
-      clearTimeout(start)
-      clearInterval(t)
-    }
-  }, [fetchLogTotals])
+  // 总数校准：首屏已由 fetchLogs 捎带，后续仅在实时流活跃且页面可见时每 15s 以 limit=1 轻拉
+  usePolling(signal => fetchLogTotals(signal), 15_000, {
+    enabled: livePollingEnabled,
+    immediate: false,
+    restartKey: streamRestartKey,
+  })
 
   useEffect(() => {
     navSeqRef.current += 1
@@ -419,14 +432,11 @@ export function useLogsStream({
     setPaused(false)
   }, [levelScope, categoryQuery, search, searchDays])
 
-  useEffect(() => {
-    const start = setTimeout(fetchCategories, 0)
-    const t = setInterval(fetchCategories, 15000)
-    return () => {
-      clearTimeout(start)
-      clearInterval(t)
-    }
-  }, [fetchCategories])
+  // 分类列表刷新：隐藏标签页或暂停时自动停轮询
+  usePolling(signal => fetchCategories(signal), 30_000, {
+    enabled: !paused,
+    immediate: true,
+  })
 
   useEffect(() => {
     const start = setTimeout(fetchDebug115Status, 0)

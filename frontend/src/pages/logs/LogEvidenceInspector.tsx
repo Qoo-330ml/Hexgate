@@ -163,7 +163,7 @@ export function EvidenceInspectorBody({
             </div>
 
             <div className="flex items-center gap-1">
-              {vm.rawMetadata && (
+              {vm.hasRawMetadata && (
                 <button
                   type="button"
                   onClick={onToggleRawJson}
@@ -473,7 +473,7 @@ export function EvidenceInspectorBody({
         )}
 
         {/* 原始结构化 JSON */}
-        {vm.rawMetadata && (rawJsonOpen || !vm.isHexlog) && (
+        {vm.hasRawMetadata && (rawJsonOpen || !vm.isHexlog) && (
           <div className="space-y-1.5">
             <div className="text-[11px] font-semibold text-muted-foreground">原始结构化元数据</div>
             <pre className="max-h-60 overflow-auto rounded-2xl border border-border/70 bg-secondary/40 p-3 font-mono text-[11px] leading-relaxed text-foreground/90">

@@ -14,7 +14,17 @@ import ClientsPanel from "./playback-monitor/ClientsPanel"
 import DirectCachePanel from "./playback-monitor/DirectCachePanel"
 import ActivityPanel, { type ActivityPanelHandle } from "./playback-monitor/ActivityPanel"
 
-export default function PlaybackMonitorPage({ mode = "full" }: { mode?: "full" | "activity" | "rules" } = {}) {
+export default function PlaybackMonitorPage({
+  mode = "full",
+  externalConfig,
+  onExternalUpdateConfig,
+  externalSavedTick = 0,
+}: {
+  mode?: "full" | "activity" | "rules"
+  externalConfig?: ConfigData
+  onExternalUpdateConfig?: (path: string[], value: ConfigValue) => void
+  externalSavedTick?: number
+} = {}) {
   const [config, setConfig] = useState<ConfigData>(defaultConfig)
   const [embyUsers, setEmbyUsers] = useState<EmbyUserAccount[]>([])
   const [monitorRunning, setMonitorRunning] = useState(false)
@@ -24,14 +34,21 @@ export default function PlaybackMonitorPage({ mode = "full" }: { mode?: "full" |
   const { toast } = useToast()
   const activityPanelRef = useRef<ActivityPanelHandle>(null)
 
+  const hasExternalConfig = Boolean(externalConfig && onExternalUpdateConfig)
+  const effectiveConfig = externalConfig ?? config
+
   const sortedUsers = useMemo(() => sortUsers(embyUsers), [embyUsers])
   const showMsg = useCallback((type: "success" | "error", text: string) => {
     toast({ text, variant: type })
   }, [toast])
 
   const updateConfig = useCallback((path: string[], value: ConfigValue) => {
+    if (onExternalUpdateConfig) {
+      onExternalUpdateConfig(path, value)
+      return
+    }
     setConfig(prev => updateConfigByPath(prev, path, value))
-  }, [])
+  }, [onExternalUpdateConfig])
 
   const loadConfig = useCallback(() => apiFetch("/api/config")
     .then(async r => {
@@ -58,11 +75,27 @@ export default function PlaybackMonitorPage({ mode = "full" }: { mode?: "full" |
     ])
   }, [])
 
+  const isActivityOnly = mode === "activity"
+
   useEffect(() => {
-    loadConfig()
     loadEmbyUsers()
+    if (isActivityOnly) {
+      setLoaded(true)
+      return
+    }
+    if (hasExternalConfig) {
+      setLoaded(true)
+    } else {
+      loadConfig()
+    }
     loadMonitorData()
-  }, [loadConfig, loadMonitorData, loadEmbyUsers])
+  }, [hasExternalConfig, isActivityOnly, loadConfig, loadMonitorData, loadEmbyUsers])
+
+  useEffect(() => {
+    if (hasExternalConfig && externalSavedTick > 0) {
+      void loadMonitorData()
+    }
+  }, [externalSavedTick, hasExternalConfig, loadMonitorData])
 
   usePolling(
     () => {
@@ -91,9 +124,17 @@ export default function PlaybackMonitorPage({ mode = "full" }: { mode?: "full" |
   }
 
   const autoSaveStatus = useAutoSave(config, persistConfig, {
-    enabled: loaded,
+    enabled: loaded && !isActivityOnly && !hasExternalConfig,
     onError: err => showMsg("error", getErrorMessage(err)),
   })
+
+  if (isActivityOnly) {
+    return (
+      <div className="space-y-5">
+        <ActivityPanel ref={activityPanelRef} visible embyUsers={embyUsers} />
+      </div>
+    )
+  }
 
   if (!loaded) {
     return (
@@ -120,28 +161,22 @@ export default function PlaybackMonitorPage({ mode = "full" }: { mode?: "full" |
           { key: "clients", label: "客户端管控", icon: Smartphone },
         ]
 
-  if (mode === "activity") {
-    return (
-      <div className="space-y-5">
-        <ActivityPanel ref={activityPanelRef} visible embyUsers={embyUsers} />
-      </div>
-    )
-  }
-
   if (mode === "rules") {
     return (
       <div className="space-y-4">
-        <div className="flex items-center justify-end">
-          <AutoSaveStatus status={autoSaveStatus} />
-        </div>
+        {!hasExternalConfig && (
+          <div className="flex items-center justify-end">
+            <AutoSaveStatus status={autoSaveStatus} />
+          </div>
+        )}
         <RealtimePanel
-          config={config}
+          config={effectiveConfig}
           monitorRunning={monitorRunning}
           sortedUsers={sortedUsers}
           updateConfig={updateConfig}
         />
         <ClientsPanel
-          config={config}
+          config={effectiveConfig}
           clientCandidates={clientCandidates}
           setClientCandidates={setClientCandidates}
           updateConfig={updateConfig}

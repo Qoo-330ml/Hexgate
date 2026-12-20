@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { Dialog, DialogContent } from "@/components/ui/dialog"
 import { Pagination } from "@/components/ui/pagination"
 import { useToast } from "@/lib/toast"
@@ -35,7 +35,6 @@ export default function LogsPage() {
   const [channelId, setChannelId] = useState<LogDomainChannelId>("all")
   const [subCategory, setSubCategory] = useState("")
   const [search, setSearch] = useState("")
-  const [searchInput, setSearchInput] = useState("")
   const [searchDays, setSearchDays] = useState(DEFAULT_LOG_SEARCH_DAYS)
   const [sortOrder, setSortOrder] = useState<LogSortOrder>(readStoredSort)
   const [density, setDensity] = useState<LogDensity>(readStoredDensity)
@@ -49,8 +48,6 @@ export default function LogsPage() {
   )
   const [rawJsonOpenKey, setRawJsonOpenKey] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
-
-  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const clearSelection = useCallback(() => setSelectedKey(null), [])
   const handleCleared = useCallback(() => {
@@ -157,19 +154,11 @@ export default function LogsPage() {
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [fullscreen, selectedKey, selectedIndex, renderedEntries])
 
-  const handleSearchInput = (value: string) => {
-    setSearchInput(value)
-    if (searchTimerRef.current) clearTimeout(searchTimerRef.current)
-    searchTimerRef.current = setTimeout(() => setSearch(value.trim()), 250)
-  }
-
-  const applyInstantSearch = (value: string) => {
-    if (searchTimerRef.current) clearTimeout(searchTimerRef.current)
-    setSearchInput(value)
+  const applyInstantSearch = useCallback((value: string) => {
     setSearch(value.trim())
-  }
+  }, [])
 
-  const handleCopy = async (key: string, text: string) => {
+  const handleCopy = useCallback(async (key: string, text: string) => {
     try {
       await copyText(text)
       setCopiedKey(key)
@@ -178,7 +167,15 @@ export default function LogsPage() {
     } catch {
       toast({ text: "复制失败", variant: "error" })
     }
-  }
+  }, [toast])
+
+  const handleSelectEntry = useCallback((rowKey: string) => {
+    setSelectedKey(prev => (prev === rowKey ? null : rowKey))
+  }, [])
+
+  const handleCopyEntry = useCallback((rowKey: string, text: string) => {
+    void handleCopy(rowKey, text)
+  }, [handleCopy])
 
   const activeChannel = useMemo(
     () => LOG_DOMAIN_CHANNELS.find(c => c.id === channelId) || LOG_DOMAIN_CHANNELS[0],
@@ -203,15 +200,13 @@ export default function LogsPage() {
 
   const hasActiveFilters = Boolean(levelScope || channelId !== "all" || subCategory || search)
 
-  const resetAllFilters = () => {
-    if (searchTimerRef.current) clearTimeout(searchTimerRef.current)
+  const resetAllFilters = useCallback(() => {
     setLevelScope("")
     setChannelId("all")
     setSubCategory("")
-    setSearchInput("")
     setSearch("")
     setSearchDays(DEFAULT_LOG_SEARCH_DAYS)
-  }
+  }, [])
 
   const problemCount = (levelCounts.error || 0) + (levelCounts.warn || 0)
   const rangeStart = total === 0 ? 0 : (page - 1) * LOG_PAGE_SIZE + 1
@@ -232,7 +227,6 @@ export default function LogsPage() {
         fullscreen={fullscreen}
         levelScope={levelScope}
         problemCount={problemCount}
-        searchInput={searchInput}
         search={search}
         searchDays={searchDays}
         hasActiveFilters={hasActiveFilters}
@@ -250,8 +244,7 @@ export default function LogsPage() {
         onToggleFullscreen={() => setFullscreen(prev => !prev)}
         onOpenTools={() => setToolsDialogOpen(true)}
         onChangeLevelScope={setLevelScope}
-        onSearchInput={handleSearchInput}
-        onClearSearch={() => applyInstantSearch("")}
+        onChangeSearch={applyInstantSearch}
         onChangeSearchDays={setSearchDays}
         onResetAllFilters={resetAllFilters}
         onSelectChannel={nextChannel => {
@@ -282,12 +275,12 @@ export default function LogsPage() {
           copiedKey={copiedKey}
           onScroll={handleScroll}
           onFlushPending={flushPendingEntries}
-          onSelectEntry={rowKey => setSelectedKey(prev => (prev === rowKey ? null : rowKey))}
-          onCopyEntry={(rowKey, text) => void handleCopy(rowKey, text)}
+          onSelectEntry={handleSelectEntry}
+          onCopyEntry={handleCopyEntry}
         />
 
         {/* 桌面端右侧常驻证据检视台 */}
-        {selectedEntry && selectedVm && selectedKey && (
+        {isDesktop && selectedEntry && selectedVm && selectedKey && (
           <aside
             className={cn(
               "hidden min-h-0 flex-col overflow-hidden rounded-[18px] border border-border bg-card shadow-[var(--hg-shadow-card)] lg:flex",

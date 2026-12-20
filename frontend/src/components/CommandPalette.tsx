@@ -124,17 +124,6 @@ export default function CommandPalette({ open, onOpenChange, onOpenLinkSubmit }:
   }, [commands, query])
 
   useEffect(() => {
-    const handleGlobalKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault()
-        onOpenChange(!open)
-      }
-    }
-    window.addEventListener("keydown", handleGlobalKey)
-    return () => window.removeEventListener("keydown", handleGlobalKey)
-  }, [open, onOpenChange])
-
-  useEffect(() => {
     if (!open) return
     setQuery("")
     setSelectedIndex(0)

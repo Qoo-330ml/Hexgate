@@ -25,6 +25,7 @@ export default defineConfig({
           if (id.includes('node_modules/react/')) return 'vendor-react'
           if (id.includes('node_modules/lucide-react')) return 'vendor-lucide'
           if (id.includes('node_modules/@radix-ui')) return 'vendor-radix'
+          if (id.includes('node_modules/qrcode')) return 'vendor-qrcode'
           if (id.includes('node_modules')) return 'vendor-other'
         },
       },

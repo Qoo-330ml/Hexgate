@@ -17,6 +17,7 @@ import {
 import { apiFetch, cn } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
+import { usePolling } from "@/lib/usePolling"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -153,20 +154,22 @@ export default function DownloaderConsole() {
   const isQB = activeInstance?.type === "qbittorrent"
 
   const loadDownloaderData = useCallback(
-    async (targetId: string, silent = false) => {
+    async (targetId: string, silent = false, signal?: AbortSignal) => {
       if (!targetId) return
       if (silent) setRefreshing(true)
       else setLoadingTasks(true)
       setLoadError(null)
       try {
         const [tasksRes, statusRes, limitsRes] = await Promise.all([
-          apiFetch(`/api/downloaders/tasks?downloader_id=${encodeURIComponent(targetId)}`),
-          apiFetch(`/api/downloaders/${encodeURIComponent(targetId)}/status`),
-          apiFetch(`/api/downloaders/${encodeURIComponent(targetId)}/limits`),
+          apiFetch(`/api/downloaders/tasks?downloader_id=${encodeURIComponent(targetId)}`, { signal }),
+          apiFetch(`/api/downloaders/${encodeURIComponent(targetId)}/status`, { signal }),
+          apiFetch(`/api/downloaders/${encodeURIComponent(targetId)}/limits`, { signal }),
         ])
+        if (signal?.aborted) return
 
         if (tasksRes.ok) {
           const d = await tasksRes.json()
+          if (signal?.aborted) return
           const entries = (Array.isArray(d.tasks) ? d.tasks : []) as DownloaderTaskEntry[]
           const nextTasks = entries.map(e => e.task)
           setTasks(nextTasks)
@@ -184,24 +187,30 @@ export default function DownloaderConsole() {
         }
 
         if (statusRes.ok) {
-          setStatus((await statusRes.json()) as DownloaderStatus)
-        } else {
+          const st = (await statusRes.json()) as DownloaderStatus
+          if (!signal?.aborted) setStatus(st)
+        } else if (!signal?.aborted) {
           setStatus(null)
         }
 
         if (limitsRes.ok) {
-          setLimits((await limitsRes.json()) as DownloaderLimits)
-        } else {
+          const lm = (await limitsRes.json()) as DownloaderLimits
+          if (!signal?.aborted) setLimits(lm)
+        } else if (!signal?.aborted) {
           setLimits(null)
         }
         loadedOnceRef.current = true
       } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === "AbortError") return
+        if (signal?.aborted) return
         const msg = getErrorMessage(err)
         setLoadError(msg)
         if (!silent) toast({ variant: "error", text: msg })
       } finally {
-        setLoadingTasks(false)
-        setRefreshing(false)
+        if (!signal?.aborted) {
+          setLoadingTasks(false)
+          setRefreshing(false)
+        }
       }
     },
     [toast],
@@ -226,38 +235,33 @@ export default function DownloaderConsole() {
     setTrackerFilter(ALL_VALUE)
   }, [])
 
-  // Reset filters & selection when switching instance
+  // Reset filters & selection when switching instance; abort previous instance in-flight fetch
   useEffect(() => {
     if (!selectedId) return
+    const ac = new AbortController()
     setSelectedHashes(new Set())
     setInspectedHash(null)
     setSpeedHistory([])
     setPage(1)
     resetFilters()
-    void loadDownloaderData(selectedId, false)
+    void loadDownloaderData(selectedId, false, ac.signal)
+    return () => ac.abort()
   }, [selectedId, loadDownloaderData, resetFilters])
 
-  // Auto-refresh polling
-  useEffect(() => {
-    if (!selectedId || refreshIntervalSec <= 0) return
-    const timer = window.setInterval(() => {
-      if (document.hidden) return
-      if (addOpen || limitsOpen || organizeOpen || replaceTrackerOpen || strategyOpen || moveTargets || deleteTargets) return
-      void loadDownloaderData(selectedId, true)
-    }, refreshIntervalSec * 1000)
-    return () => window.clearInterval(timer)
-  }, [
-    selectedId,
-    refreshIntervalSec,
-    addOpen,
-    limitsOpen,
-    organizeOpen,
-    replaceTrackerOpen,
-    strategyOpen,
-    moveTargets,
-    deleteTargets,
-    loadDownloaderData,
-  ])
+  const modalBlockingPoll = Boolean(
+    addOpen || limitsOpen || organizeOpen || replaceTrackerOpen || strategyOpen || moveTargets || deleteTargets,
+  )
+
+  // Auto-refresh polling via usePolling: prevents overlapping slow qBittorrent requests, pauses when hidden, aborts cleanly
+  usePolling(
+    signal => loadDownloaderData(selectedId, true, signal),
+    refreshIntervalSec * 1000,
+    {
+      enabled: Boolean(selectedId) && refreshIntervalSec > 0 && !modalBlockingPoll,
+      immediate: false,
+      restartKey: `${selectedId}:${refreshIntervalSec}`,
+    },
+  )
 
   const summary = useMemo(() => computeTaskSummary(tasks), [tasks])
 

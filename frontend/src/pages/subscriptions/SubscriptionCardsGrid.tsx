@@ -12,6 +12,7 @@ import {
   Zap,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { TMDB_THUMB_BASE } from "@/lib/tmdbImage"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
 import {
@@ -132,6 +133,7 @@ export default function SubscriptionCardsGrid({
                     src={`${TMDB_IMAGE_BASE}${sub.poster_path}`}
                     alt={sub.title}
                     loading="lazy"
+                    decoding="async"
                     className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
                   />
                 ) : (
@@ -274,8 +276,10 @@ export default function SubscriptionCardsGrid({
             <div className="relative h-[98px] w-[66px] sm:h-[118px] sm:w-[80px] shrink-0 overflow-hidden rounded-xl bg-muted shadow-[0_6px_16px_rgba(0,0,0,0.14)]">
               {sub.poster_path ? (
                 <img
-                  src={`${TMDB_IMAGE_BASE}${sub.poster_path}`}
+                  src={`${TMDB_THUMB_BASE}${sub.poster_path}`}
                   alt={sub.title}
+                  loading="lazy"
+                  decoding="async"
                   className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
                 />
               ) : (

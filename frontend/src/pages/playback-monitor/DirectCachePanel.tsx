@@ -93,17 +93,52 @@ export default function DirectCachePanel() {
     loadCache(true)
   })
 
-  // 本地 1s 刷新剩余 TTL 倒计时，无需请求后端
+  const hasItems = (data?.items?.length ?? 0) > 0
+
+  // 本地 1s 刷新剩余 TTL 倒计时：列表为空或页面隐藏时暂停，恢复可见立即同步
   useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [])
+    if (!hasItems) return
+    let timer: number | undefined
+
+    const start = () => {
+      if (timer !== undefined || (typeof document !== "undefined" && document.hidden)) return
+      timer = window.setInterval(() => setNowMs(Date.now()), 1000)
+    }
+    const stop = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer)
+        timer = undefined
+      }
+    }
+    const onVis = () => {
+      if (document.hidden) {
+        stop()
+      } else {
+        setNowMs(Date.now())
+        start()
+      }
+    }
+
+    start()
+    document.addEventListener("visibilitychange", onVis)
+    return () => {
+      stop()
+      document.removeEventListener("visibilitychange", onVis)
+    }
+  }, [hasItems])
+
+  const parsedItems = useMemo(() => {
+    const list = data?.items ?? []
+    return list.map(item => ({
+      item,
+      expMs: Date.parse(item.expires_at),
+    }))
+  }, [data])
 
   const filteredItems = useMemo(() => {
-    const list = data?.items ?? []
     const q = query.trim().toLowerCase()
-    if (!q) return list
-    return list.filter(item =>
+    if (!q) return parsedItems
+    return parsedItems.filter(({ item }) =>
       (item.display_name || "").toLowerCase().includes(q) ||
       (item.file_name || "").toLowerCase().includes(q) ||
       (item.pick_code || "").toLowerCase().includes(q) ||
@@ -113,11 +148,10 @@ export default function DirectCachePanel() {
       (item.cdn_host || "").toLowerCase().includes(q) ||
       (item.user_agent || "").toLowerCase().includes(q),
     )
-  }, [data, query])
+  }, [parsedItems, query])
 
   const liveItems = useMemo(() => {
-    return filteredItems.map(item => {
-      const expMs = new Date(item.expires_at).getTime()
+    return filteredItems.map(({ item, expMs }) => {
       const remaining = Number.isNaN(expMs)
         ? item.ttl_remaining_sec
         : Math.max(0, Math.floor((expMs - nowMs) / 1000))

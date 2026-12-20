@@ -1,11 +1,22 @@
+import { Suspense, lazy } from "react"
 import { useNavigate, useSearchParams } from "react-router-dom"
 import { SlidersHorizontal } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { SegmentedControl } from "@/components/ui/segmented-control"
-import PlaybackMonitorPage from "@/pages/PlaybackMonitor"
-import DirectCachePanel from "@/pages/playback-monitor/DirectCachePanel"
-import MediaSegmentsPanel from "@/pages/emby/MediaSegmentsPanel"
-import UserListPage from "@/pages/UserList"
+
+const PlaybackMonitorPage = lazy(() => import("@/pages/PlaybackMonitor"))
+const DirectCachePanel = lazy(() => import("@/pages/playback-monitor/DirectCachePanel"))
+const MediaSegmentsPanel = lazy(() => import("@/pages/emby/MediaSegmentsPanel"))
+const UserListPage = lazy(() => import("@/pages/UserList"))
+
+function EmbyTabFallback() {
+  return (
+    <div className="animate-pulse space-y-4">
+      <div className="h-24 rounded-[18px] border border-border bg-card" />
+      <div className="h-56 rounded-[18px] border border-border bg-card" />
+    </div>
+  )
+}
 
 type EmbyTab = "realtime" | "users" | "cache" | "segments"
 
@@ -67,15 +78,17 @@ export default function EmbyHub() {
         </Button>
       </div>
 
-      {tab === "realtime" ? (
-        <PlaybackMonitorPage mode="activity" />
-      ) : tab === "cache" ? (
-        <DirectCachePanel />
-      ) : tab === "segments" ? (
-        <MediaSegmentsPanel />
-      ) : (
-        <UserListPage embedded />
-      )}
+      <Suspense fallback={<EmbyTabFallback />}>
+        {tab === "realtime" ? (
+          <PlaybackMonitorPage mode="activity" />
+        ) : tab === "cache" ? (
+          <DirectCachePanel />
+        ) : tab === "segments" ? (
+          <MediaSegmentsPanel />
+        ) : (
+          <UserListPage embedded />
+        )}
+      </Suspense>
     </div>
   )
 }

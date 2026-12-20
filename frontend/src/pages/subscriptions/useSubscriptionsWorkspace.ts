@@ -141,17 +141,44 @@ export function useSubscriptionsWorkspace(
     }
   }, [notify])
 
-  const refreshBaseSilent = useCallback(() => loadBase(true), [loadBase])
+  // 轻量轮询/SSE 刷新：仅拉取动态变化的订阅列表与体检摘要，避免每 30s 重复拉取规则/存储/静态设置
+  const loadSubscriptionsOnly = useCallback(async (silent = true, signal?: AbortSignal) => {
+    try {
+      const [subRes, healthRes] = await Promise.all([
+        apiFetch("/api/subscriptions?status=all", { signal }),
+        apiFetch("/api/subscriptions/health", { signal }),
+      ])
+      if (signal?.aborted) return
+      if (subRes.ok) {
+        const d = await subRes.json()
+        if (!signal?.aborted) {
+          setSubscriptions(Array.isArray(d.subscriptions) ? d.subscriptions : [])
+          if (activeTab === "schedule") {
+            setScheduleRefreshSignal(n => n + 1)
+          }
+        }
+      }
+      if (healthRes.ok) {
+        const h = await healthRes.json()
+        if (!signal?.aborted) setHealth(h)
+      }
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === "AbortError") return
+      if (!silent) notify("error", getErrorMessage(err))
+    }
+  }, [activeTab, notify])
+
+  const refreshBaseSilent = useCallback(() => loadSubscriptionsOnly(true), [loadSubscriptionsOnly])
   const detailState = useSubscriptionDetail(notify, refreshBaseSilent)
 
   useEffect(() => {
     void loadBase()
   }, [loadBase])
 
-  // Fallback silent poll every 30s + immediate SSE invalidation
+  // Fallback silent poll every 30s + immediate SSE invalidation (lightweight 2-endpoint refresh)
   usePolling(
-    async () => {
-      await loadBase(true)
+    async signal => {
+      await loadSubscriptionsOnly(true, signal)
     },
     30_000,
     { enabled: activeTab === "subs", immediate: false },
@@ -159,18 +186,18 @@ export function useSubscriptionsWorkspace(
   useServerEvent(
     ["subscriptions", "downloads"],
     () => {
-      void loadBase(true)
+      void loadSubscriptionsOnly(true)
     },
     activeTab === "subs",
   )
 
   useEffect(() => {
     const onLinkSubmitted = () => {
-      void loadBase(true)
+      void loadSubscriptionsOnly(true)
     }
     window.addEventListener("hexgate:link-submitted", onLinkSubmitted)
     return () => window.removeEventListener("hexgate:link-submitted", onLinkSubmitted)
-  }, [loadBase])
+  }, [loadSubscriptionsOnly])
 
   const openPrepare = async (kind: "movie" | "tv", tmdbID: number) => {
     setPrepareOpen(true)

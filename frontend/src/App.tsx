@@ -1,7 +1,6 @@
-import { Suspense, lazy, useEffect } from "react"
+import { Suspense, lazy } from "react"
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom"
 import { getToken } from "@/lib/utils"
-import Layout from "@/components/Layout"
 import { ToastProvider } from "@/components/ui/toast"
 
 const CHUNK_RELOAD_KEY = "hexgate:chunk-reload"
@@ -29,56 +28,17 @@ function lazyWithReload<T extends React.ComponentType<unknown>>(loader: () => Pr
   )
 }
 
-const loadLoginPage = () => import("@/pages/Login")
-const loadEmbyInviteRegisterPage = () => import("@/pages/EmbyInviteRegister")
-const loadDashboardPage = () => import("@/pages/Dashboard")
-const loadEmbyHub = () => import("@/pages/EmbyHub")
-const loadDiscoverHub = () => import("@/pages/DiscoverHub")
-const loadPipelineHub = () => import("@/pages/PipelineHub")
-const loadFileManagerPage = () => import("@/pages/FileManager")
-const loadDownloaderConsolePage = () => import("@/pages/DownloaderConsole")
-const loadLogsPage = () => import("@/pages/Logs")
-const loadSettingsCenter = () => import("@/pages/SettingsCenter")
-
-const LoginPage = lazyWithReload(loadLoginPage)
-const EmbyInviteRegisterPage = lazyWithReload(loadEmbyInviteRegisterPage)
-const DashboardPage = lazyWithReload(loadDashboardPage)
-const EmbyHub = lazyWithReload(loadEmbyHub)
-const DiscoverHub = lazyWithReload(loadDiscoverHub)
-const PipelineHub = lazyWithReload(loadPipelineHub)
-const FileManagerPage = lazyWithReload(loadFileManagerPage)
-const DownloaderConsolePage = lazyWithReload(loadDownloaderConsolePage)
-const LogsPage = lazyWithReload(loadLogsPage)
-const SettingsCenter = lazyWithReload(loadSettingsCenter)
-
-const routePreloaders = [
-  loadDashboardPage,
-  loadEmbyHub,
-  loadDiscoverHub,
-  loadPipelineHub,
-  loadFileManagerPage,
-  loadDownloaderConsolePage,
-  loadLogsPage,
-  loadSettingsCenter,
-]
-
-function preloadRouteModules() {
-  let index = 0
-  let timer = 0
-  const preloadNext = () => {
-    if (!getToken()) {
-      timer = window.setTimeout(preloadNext, 1500)
-      return
-    }
-    const loader = routePreloaders[index++]
-    if (!loader) return
-    loader().catch(() => undefined).finally(() => {
-      timer = window.setTimeout(preloadNext, 350)
-    })
-  }
-  timer = window.setTimeout(preloadNext, 1500)
-  return () => window.clearTimeout(timer)
-}
+const Layout = lazyWithReload(() => import("@/components/Layout"))
+const LoginPage = lazyWithReload(() => import("@/pages/Login"))
+const EmbyInviteRegisterPage = lazyWithReload(() => import("@/pages/EmbyInviteRegister"))
+const DashboardPage = lazyWithReload(() => import("@/pages/Dashboard"))
+const EmbyHub = lazyWithReload(() => import("@/pages/EmbyHub"))
+const DiscoverHub = lazyWithReload(() => import("@/pages/DiscoverHub"))
+const PipelineHub = lazyWithReload(() => import("@/pages/PipelineHub"))
+const FileManagerPage = lazyWithReload(() => import("@/pages/FileManager"))
+const DownloaderConsolePage = lazyWithReload(() => import("@/pages/DownloaderConsole"))
+const LogsPage = lazyWithReload(() => import("@/pages/Logs"))
+const SettingsCenter = lazyWithReload(() => import("@/pages/SettingsCenter"))
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   if (!getToken()) return <Navigate to="/login" replace />
@@ -96,8 +56,6 @@ function PageLoading() {
 }
 
 export default function App() {
-  useEffect(() => preloadRouteModules(), [])
-
   return (
     <ToastProvider>
       <BrowserRouter>

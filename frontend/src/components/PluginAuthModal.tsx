@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import QRCode from "qrcode"
 import { Copy, ExternalLink, Lock, QrCode, X } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -51,6 +50,7 @@ export default function PluginAuthModal({
     if (raw.startsWith("data:")) return raw
     if (raw.startsWith("https://qrcodeapi.115.com/")) return raw
     try {
+      const { default: QRCode } = await import("qrcode")
       return await QRCode.toDataURL(raw, { width: 280, margin: 2 })
     } catch {
       return raw

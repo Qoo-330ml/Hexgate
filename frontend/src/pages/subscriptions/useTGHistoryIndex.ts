@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useState } from "react"
 import { apiFetch } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
+import { usePolling } from "@/lib/usePolling"
 import type { HistoryStatusPayload } from "./SourceAuxDialogs"
 import type { PluginInstance } from "./types"
 
@@ -15,28 +16,30 @@ export function useTGHistoryIndex() {
   const [backfillReset, setBackfillReset] = useState(false)
 
   const fetchStatus = useCallback(
-    async (inst: PluginInstance, silent = false) => {
+    async (inst: PluginInstance, silent = false, signal?: AbortSignal) => {
       if (!silent) setLoading(true)
       try {
         const res = await apiFetch(
           `/api/plugins/${encodeURIComponent(inst.type)}/instances/${encodeURIComponent(inst.id)}/actions/history_status`,
-          { method: "POST", body: JSON.stringify({}) },
+          { method: "POST", body: JSON.stringify({}), signal },
         )
         const json = await res.json().catch(() => ({}))
         if (!res.ok) {
           throw new Error(json.error || `读取历史索引状态失败 (HTTP ${res.status})`)
         }
+        if (signal?.aborted) return
         const payload = (json.data || {}) as HistoryStatusPayload
         setData(payload)
         if (!silent && payload.default_backfill_pages && payload.default_backfill_pages > 0) {
           setBackfillPages(String(payload.default_backfill_pages))
         }
       } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return
         if (!silent) {
           toast({ variant: "error", text: getErrorMessage(err, "读取历史索引状态失败") })
         }
       } finally {
-        if (!silent) setLoading(false)
+        if (!silent && !signal?.aborted) setLoading(false)
       }
     },
     [toast],
@@ -52,21 +55,25 @@ export function useTGHistoryIndex() {
     [fetchStatus],
   )
 
-  useEffect(() => {
-    if (!target) return
-    const isBackfilling = Boolean(data?.backfill?.running)
-    const isRealtimeActive = Boolean(
-      data?.realtime?.enabled &&
-      data.realtime.state !== "stopped" &&
-      data.realtime.state !== "disabled",
-    )
-    if (!isBackfilling && !isRealtimeActive) return
-    const intervalMs = isBackfilling ? 2000 : 4000
-    const timer = window.setInterval(() => {
-      void fetchStatus(target, true)
-    }, intervalMs)
-    return () => window.clearInterval(timer)
-  }, [target, data?.backfill?.running, data?.realtime?.enabled, data?.realtime?.state, fetchStatus])
+  const isBackfilling = Boolean(data?.backfill?.running)
+  const isRealtimeActive = Boolean(
+    data?.realtime?.enabled &&
+    data.realtime.state !== "stopped" &&
+    data.realtime.state !== "disabled",
+  )
+
+  usePolling(
+    signal => {
+      if (!target) return
+      return fetchStatus(target, true, signal)
+    },
+    isBackfilling ? 2000 : 4000,
+    {
+      enabled: Boolean(target) && (isBackfilling || isRealtimeActive),
+      immediate: false,
+      restartKey: `${target?.id ?? ""}:${isBackfilling ? "bf" : "rt"}`,
+    },
+  )
 
   const startBackfill = useCallback(async () => {
     if (!target) return

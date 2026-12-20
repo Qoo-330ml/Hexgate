@@ -1,3 +1,4 @@
+import { memo, useMemo, useState } from "react"
 import {
   ChevronRight,
   ClipboardPaste,
@@ -16,7 +17,9 @@ import {
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { EmptyState } from "@/components/ui/empty-state"
+import { Pagination } from "@/components/ui/pagination"
 import { Table, TableCell, TableHead, TableHeaderCell, TableRow, TableWrap } from "@/components/ui/table"
+import { useIsDesktop } from "@/lib/useMediaQuery"
 import {
   formatSize,
   parentPath,
@@ -24,6 +27,88 @@ import {
   type FileSource,
   type ManagedFile,
 } from "./fileManagerUtils"
+
+const DEFAULT_PAGE_SIZE = 100
+const PAGE_SIZE_OPTIONS = [50, 100, 200]
+
+type FileRowProps = {
+  file: ManagedFile
+  isSelected: boolean
+  onNavigate: (nextPath: string) => void
+  onToggleSelected: (file: ManagedFile) => void
+}
+
+const FileMobileRow = memo(function FileMobileRow({
+  file,
+  isSelected,
+  onNavigate,
+  onToggleSelected,
+}: FileRowProps) {
+  return (
+    <div className="flex items-center gap-2.5 px-3 py-2.5 active:bg-[var(--color-surface-hover)]">
+      <label className="flex h-8 w-6 shrink-0 items-center justify-center">
+        <input
+          type="checkbox"
+          className="h-4 w-4"
+          checked={isSelected}
+          onChange={() => onToggleSelected(file)}
+        />
+      </label>
+      <button
+        type="button"
+        className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+        onClick={() => (file.is_dir ? onNavigate(file.path) : onToggleSelected(file))}
+      >
+        {file.is_dir ? (
+          <Folder className="h-5 w-5 shrink-0 text-amber-500" />
+        ) : (
+          <File className="h-5 w-5 shrink-0 text-muted-foreground" />
+        )}
+        <div className="min-w-0 flex-1">
+          <div className="break-all line-clamp-2 text-[13.5px] font-medium leading-snug text-foreground">
+            {file.name}
+          </div>
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-muted-foreground tabular-nums">
+            <span>{file.is_dir ? "文件夹" : formatSize(file.size)}</span>
+            {file.modified_at ? <span>· {new Date(file.modified_at * 1000).toLocaleDateString()}</span> : null}
+          </div>
+        </div>
+      </button>
+    </div>
+  )
+})
+
+const FileDesktopRow = memo(function FileDesktopRow({
+  file,
+  isSelected,
+  onNavigate,
+  onToggleSelected,
+}: FileRowProps) {
+  return (
+    <TableRow>
+      <TableCell>
+        <input type="checkbox" checked={isSelected} onChange={() => onToggleSelected(file)} />
+      </TableCell>
+      <TableCell>
+        <button
+          className="flex max-w-full items-center gap-2 text-left hover:text-primary"
+          onClick={() => (file.is_dir ? onNavigate(file.path) : onToggleSelected(file))}
+        >
+          {file.is_dir ? (
+            <Folder className="h-4 w-4 shrink-0 text-amber-500" />
+          ) : (
+            <File className="h-4 w-4 shrink-0 text-muted-foreground" />
+          )}
+          <span className="truncate">{file.name}</span>
+        </button>
+      </TableCell>
+      <TableCell className="text-right text-xs text-muted-foreground">{file.is_dir ? "-" : formatSize(file.size)}</TableCell>
+      <TableCell className="text-right text-xs text-muted-foreground">
+        {file.modified_at ? new Date(file.modified_at * 1000).toLocaleString() : "-"}
+      </TableCell>
+    </TableRow>
+  )
+})
 
 type FileBrowserCardProps = {
   source: FileSource
@@ -76,6 +161,30 @@ export function FileBrowserCard({
   onToggleSelected,
   onToggleSelectAll,
 }: FileBrowserCardProps) {
+  const isDesktop = useIsDesktop()
+  const [pageState, setPageState] = useState<{ scope: string; page: number }>({ scope: `${source}:${path}`, page: 1 })
+  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE)
+
+  const currentScope = `${source}:${path}`
+  const totalPages = Math.max(1, Math.ceil(files.length / pageSize))
+  const rawPage = pageState.scope === currentScope ? pageState.page : 1
+  const currentPage = Math.min(rawPage, totalPages)
+
+  const visibleFiles = useMemo(() => {
+    if (files.length <= pageSize) return files
+    const start = (currentPage - 1) * pageSize
+    return files.slice(start, start + pageSize)
+  }, [files, currentPage, pageSize])
+
+  const handlePageChange = (nextPage: number) => {
+    setPageState({ scope: currentScope, page: nextPage })
+  }
+
+  const handlePageSizeChange = (nextSize: number) => {
+    setPageSize(nextSize)
+    setPageState({ scope: currentScope, page: 1 })
+  }
+
   return (
     <Card className="bg-card">
       <CardContent className="space-y-3 pt-4 sm:pt-5">
@@ -173,44 +282,7 @@ export function FileBrowserCard({
           <EmptyState icon={<Folder />} title="当前目录为空" />
         ) : (
           <>
-            {/* 移动端触控列表视图 */}
-            <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border md:hidden">
-              {files.map(file => (
-                <div key={`${file.id || ""}:${file.path}`} className="flex items-center gap-2.5 px-3 py-2.5 active:bg-[var(--color-surface-hover)]">
-                  <label className="flex h-8 w-6 shrink-0 items-center justify-center">
-                    <input
-                      type="checkbox"
-                      className="h-4 w-4"
-                      checked={selected.has(file.path)}
-                      onChange={() => onToggleSelected(file)}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
-                    onClick={() => (file.is_dir ? onNavigate(file.path) : onToggleSelected(file))}
-                  >
-                    {file.is_dir ? (
-                      <Folder className="h-5 w-5 shrink-0 text-amber-500" />
-                    ) : (
-                      <File className="h-5 w-5 shrink-0 text-muted-foreground" />
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <div className="break-all line-clamp-2 text-[13.5px] font-medium leading-snug text-foreground">
-                        {file.name}
-                      </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-muted-foreground tabular-nums">
-                        <span>{file.is_dir ? "文件夹" : formatSize(file.size)}</span>
-                        {file.modified_at ? <span>· {new Date(file.modified_at * 1000).toLocaleDateString()}</span> : null}
-                      </div>
-                    </div>
-                  </button>
-                </div>
-              ))}
-            </div>
-
-            {/* 桌面端表格视图 */}
-            <div className="hidden md:block">
+            {isDesktop ? (
               <TableWrap>
                 <Table>
                   <TableHead>
@@ -224,34 +296,43 @@ export function FileBrowserCard({
                     </TableRow>
                   </TableHead>
                   <tbody>
-                    {files.map(file => (
-                      <TableRow key={`${file.id || ""}:${file.path}`}>
-                        <TableCell>
-                          <input type="checkbox" checked={selected.has(file.path)} onChange={() => onToggleSelected(file)} />
-                        </TableCell>
-                        <TableCell>
-                          <button
-                            className="flex max-w-full items-center gap-2 text-left hover:text-primary"
-                            onClick={() => (file.is_dir ? onNavigate(file.path) : onToggleSelected(file))}
-                          >
-                            {file.is_dir ? (
-                              <Folder className="h-4 w-4 shrink-0 text-amber-500" />
-                            ) : (
-                              <File className="h-4 w-4 shrink-0 text-muted-foreground" />
-                            )}
-                            <span className="truncate">{file.name}</span>
-                          </button>
-                        </TableCell>
-                        <TableCell className="text-right text-xs text-muted-foreground">{file.is_dir ? "-" : formatSize(file.size)}</TableCell>
-                        <TableCell className="text-right text-xs text-muted-foreground">
-                          {file.modified_at ? new Date(file.modified_at * 1000).toLocaleString() : "-"}
-                        </TableCell>
-                      </TableRow>
+                    {visibleFiles.map(file => (
+                      <FileDesktopRow
+                        key={`${file.id || ""}:${file.path}`}
+                        file={file}
+                        isSelected={selected.has(file.path)}
+                        onNavigate={onNavigate}
+                        onToggleSelected={onToggleSelected}
+                      />
                     ))}
                   </tbody>
                 </Table>
               </TableWrap>
-            </div>
+            ) : (
+              <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border">
+                {visibleFiles.map(file => (
+                  <FileMobileRow
+                    key={`${file.id || ""}:${file.path}`}
+                    file={file}
+                    isSelected={selected.has(file.path)}
+                    onNavigate={onNavigate}
+                    onToggleSelected={onToggleSelected}
+                  />
+                ))}
+              </div>
+            )}
+
+            {files.length > PAGE_SIZE_OPTIONS[0] && (
+              <Pagination
+                page={currentPage}
+                totalPages={totalPages}
+                totalItems={files.length}
+                pageSize={pageSize}
+                pageSizeOptions={PAGE_SIZE_OPTIONS}
+                onPageChange={handlePageChange}
+                onPageSizeChange={handlePageSizeChange}
+              />
+            )}
           </>
         )}
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react"
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom"
 import {
   FolderOpen,
@@ -17,11 +17,13 @@ import { apiFetch, applyTheme, applyUiTheme, cn } from "@/lib/utils"
 import { normalizeTheme, type ProfileData } from "@/lib/config"
 import { useTheme } from "@/lib/theme"
 import { useUiModulePrefs } from "@/lib/uiModules"
+import { startServerEvents, stopServerEvents } from "@/lib/sse"
 import { HexgateLogo } from "@/components/HexgateLogo"
 import AccountMenu from "@/components/AccountMenu"
-import CommandPalette from "@/components/CommandPalette"
-import SmartLinkSubmitDialog from "@/components/SmartLinkSubmitDialog"
 import MobileBottomDock, { type DockNavItem } from "@/components/MobileBottomDock"
+
+const CommandPalette = lazy(() => import("@/components/CommandPalette"))
+const SmartLinkSubmitDialog = lazy(() => import("@/components/SmartLinkSubmitDialog"))
 
 const defaultProfile: ProfileData = {
   display_name: "admin",
@@ -42,8 +44,34 @@ export default function Layout() {
   const { colorMode, setColorMode } = useTheme()
   const [modulePrefs] = useUiModulePrefs()
   const [cmdkOpen, setCmdkOpen] = useState(false)
+  const [cmdkMounted, setCmdkMounted] = useState(false)
   const [linkSubmitOpen, setLinkSubmitOpen] = useState(false)
+  const [linkSubmitMounted, setLinkSubmitMounted] = useState(false)
   const [profile, setProfile] = useState<ProfileData>(defaultProfile)
+
+  const openCmdk = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    setCmdkOpen(prev => {
+      const resolved = typeof next === "function" ? next(prev) : next
+      if (resolved) setCmdkMounted(true)
+      return resolved
+    })
+  }, [])
+
+  const openLinkSubmit = useCallback((next: boolean) => {
+    if (next) setLinkSubmitMounted(true)
+    setLinkSubmitOpen(next)
+  }, [])
+
+  useEffect(() => {
+    const handleGlobalKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault()
+        openCmdk(prev => !prev)
+      }
+    }
+    window.addEventListener("keydown", handleGlobalKey)
+    return () => window.removeEventListener("keydown", handleGlobalKey)
+  }, [openCmdk])
 
   const isDark =
     colorMode === "dark" ||
@@ -81,6 +109,11 @@ export default function Layout() {
       .catch(() => {
         setProfile(defaultProfile)
       })
+  }, [])
+
+  useEffect(() => {
+    startServerEvents()
+    return () => stopServerEvents()
   }, [])
 
   useEffect(() => {
@@ -134,7 +167,7 @@ export default function Layout() {
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setCmdkOpen(true)}
+              onClick={() => openCmdk(true)}
               className="flex h-8 w-8 items-center justify-center rounded-full border border-border bg-card text-[12.5px] text-muted-foreground transition-all hover:border-[var(--hg-hairline-strong)] hover:bg-[hsl(var(--bg-card-hover))] hover:text-foreground lg:w-auto lg:gap-2.5 lg:px-3 cursor-pointer"
               aria-label="搜索页面或设置 (⌘K)"
               title="搜索页面或设置 (⌘K)"
@@ -148,7 +181,7 @@ export default function Layout() {
 
             <button
               type="button"
-              onClick={() => setLinkSubmitOpen(true)}
+              onClick={() => openLinkSubmit(true)}
               className="flex h-8 w-8 items-center justify-center rounded-full border border-border bg-card text-muted-foreground transition-colors hover:border-[var(--hg-hairline-strong)] hover:bg-[hsl(var(--bg-card-hover))] hover:text-foreground cursor-pointer"
               aria-label="链接提交（磁力 / ED2K / 种子 / 115 分享）"
               title="链接提交（磁力 / ED2K / 种子 / 115 分享）"
@@ -216,19 +249,27 @@ export default function Layout() {
       {/* Mobile Bottom Dock Only */}
       <MobileBottomDock items={navItems} />
 
-      <CommandPalette
-        open={cmdkOpen}
-        onOpenChange={setCmdkOpen}
-        onOpenLinkSubmit={() => setLinkSubmitOpen(true)}
-      />
+      {cmdkMounted && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={cmdkOpen}
+            onOpenChange={openCmdk}
+            onOpenLinkSubmit={() => openLinkSubmit(true)}
+          />
+        </Suspense>
+      )}
 
-      <SmartLinkSubmitDialog
-        open={linkSubmitOpen}
-        onOpenChange={setLinkSubmitOpen}
-        onSubmitted={res => {
-          window.dispatchEvent(new CustomEvent("hexgate:link-submitted", { detail: res }))
-        }}
-      />
+      {linkSubmitMounted && (
+        <Suspense fallback={null}>
+          <SmartLinkSubmitDialog
+            open={linkSubmitOpen}
+            onOpenChange={openLinkSubmit}
+            onSubmitted={res => {
+              window.dispatchEvent(new CustomEvent("hexgate:link-submitted", { detail: res }))
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

@@ -104,32 +104,38 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
     { invalidate: USER_GROUP_KEYS }
   )
 
-  const toggleDisabled = (user: AdminUser) =>
-    mutate(
-      `status:${user.emby_user_id}`,
-      async () => {
-        if (!isCurrentEmbyUser(user)) throw new Error("当前 Emby 中不存在该用户，仅可删除 Hexgate 本地记录")
-        await userDataMutation.mutateAsync({
-          url: `/api/users/emby/${encodeURIComponent(user.emby_user_id)}/disabled`,
-          method: "PUT",
-          body: JSON.stringify({ disabled: !user.is_disabled }),
-        })
-        setDetailUser(cur => (cur?.emby_user_id === user.emby_user_id ? { ...cur, is_disabled: !user.is_disabled } : cur))
-      },
-      user.is_disabled ? "用户已解封" : "用户已封号"
-    )
+  const toggleDisabled = useCallback(
+    (user: AdminUser) =>
+      mutate(
+        `status:${user.emby_user_id}`,
+        async () => {
+          if (!isCurrentEmbyUser(user)) throw new Error("当前 Emby 中不存在该用户，仅可删除 Hexgate 本地记录")
+          await userDataMutation.mutateAsync({
+            url: `/api/users/emby/${encodeURIComponent(user.emby_user_id)}/disabled`,
+            method: "PUT",
+            body: JSON.stringify({ disabled: !user.is_disabled }),
+          })
+          setDetailUser(cur => (cur?.emby_user_id === user.emby_user_id ? { ...cur, is_disabled: !user.is_disabled } : cur))
+        },
+        user.is_disabled ? "用户已解封" : "用户已封号"
+      ),
+    [mutate, userDataMutation]
+  )
 
-  const deleteLocalUser = (user: AdminUser) => {
-    if (!confirm(`确定从 Hexgate 删除「${displayName(user)}」的本地记录吗？不会删除 Emby 用户。`)) return
-    void mutate(
-      `delete:${user.emby_user_id}`,
-      async () => {
-        await userGroupMutation.mutateAsync({ url: buildEmbyUserDeleteURL(user.emby_user_id), method: "DELETE" })
-        if (detailUser?.emby_user_id === user.emby_user_id) setDetailUser(null)
-      },
-      "Hexgate 本地用户记录已删除"
-    )
-  }
+  const deleteLocalUser = useCallback(
+    (user: AdminUser) => {
+      if (!confirm(`确定从 Hexgate 删除「${displayName(user)}」的本地记录吗？不会删除 Emby 用户。`)) return
+      void mutate(
+        `delete:${user.emby_user_id}`,
+        async () => {
+          await userGroupMutation.mutateAsync({ url: buildEmbyUserDeleteURL(user.emby_user_id), method: "DELETE" })
+          setDetailUser(cur => (cur?.emby_user_id === user.emby_user_id ? null : cur))
+        },
+        "Hexgate 本地用户记录已删除"
+      )
+    },
+    [mutate, userGroupMutation]
+  )
 
   return (
     <div className="space-y-4">

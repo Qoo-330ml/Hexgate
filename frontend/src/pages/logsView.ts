@@ -101,7 +101,8 @@ export interface LogViewModel {
   legacyFields: StructuredField[]
   inlinePills: InlinePill[]
   evidenceCount: number
-  rawMetadata: string
+  hasRawMetadata: boolean
+  readonly rawMetadata: string
 }
 
 export const HEXLOG_SCHEMA = "hexgate.log.v1"
@@ -417,9 +418,64 @@ function normalizeTone(tone?: string): "good" | "warn" | "bad" | "neutral" {
   }
 }
 
+const logViewModelCache = new WeakMap<LogEntry, LogViewModel>()
+
+function attachLazyRawMetadata(
+  vm: Omit<LogViewModel, "rawMetadata">,
+  raw: string,
+  hasRawMetadata: boolean,
+  hasParsed: boolean,
+  parsed: unknown,
+): LogViewModel {
+  let cached: string | undefined
+  Object.defineProperty(vm, "rawMetadata", {
+    enumerable: true,
+    configurable: true,
+    get(): string {
+      if (cached !== undefined) return cached
+      if (!hasRawMetadata) {
+        cached = ""
+        return cached
+      }
+      if (hasParsed) {
+        try {
+          cached = JSON.stringify(parsed, null, 2)
+          return cached
+        } catch {
+          cached = raw
+          return cached
+        }
+      }
+      cached = formatLogMetadata(raw)
+      return cached
+    },
+  })
+  return vm as LogViewModel
+}
+
 export function buildLogViewModel(entry: LogEntry): LogViewModel {
-  const rawMetadata = formatLogMetadata(entry.metadata)
-  const hex = parseHexlogPayload(entry.metadata)
+  const cached = logViewModelCache.get(entry)
+  if (cached) return cached
+
+  const raw = (entry.metadata || "").trim()
+  const hasRawMetadata = Boolean(raw && raw !== "{}" && raw !== "null")
+  let hasParsed = false
+  let parsed: unknown
+  let hex: HexlogPayload | null = null
+
+  if (hasRawMetadata && raw.startsWith("{")) {
+    try {
+      parsed = JSON.parse(raw)
+      hasParsed = true
+      if (parsed && typeof parsed === "object" && (parsed as Partial<HexlogPayload>).schema === HEXLOG_SCHEMA) {
+        hex = parsed as HexlogPayload
+      }
+    } catch {
+      // 保留原始文本，按需展示
+    }
+  }
+
+  let vm: LogViewModel
   if (hex) {
     const metrics = Array.isArray(hex.metrics) ? hex.metrics.filter(m => m?.label && m?.value) : []
     const evidence = Array.isArray(hex.evidence)
@@ -473,41 +529,56 @@ export function buildLogViewModel(entry: LogEntry): LogViewModel {
     const factCount = evidence.reduce((acc, g) => acc + g.items.length, 0)
     const evidenceCount = factCount + files.length + (flow ? 1 : 0)
 
-    return {
-      isHexlog: true,
-      summary: (entry.message || "").trim(),
-      action: hex.action,
-      duration: hex.duration,
-      flow,
-      metrics,
-      evidence,
-      files,
-      totalFiles,
-      legacyFields: [],
-      inlinePills,
-      evidenceCount,
-      rawMetadata,
-    }
+    vm = attachLazyRawMetadata(
+      {
+        isHexlog: true,
+        summary: (entry.message || "").trim(),
+        action: hex.action,
+        duration: hex.duration,
+        flow,
+        metrics,
+        evidence,
+        files,
+        totalFiles,
+        legacyFields: [],
+        inlinePills,
+        evidenceCount,
+        hasRawMetadata,
+      },
+      raw,
+      hasRawMetadata,
+      hasParsed,
+      parsed,
+    )
+  } else {
+    const parsedMessage = parseLogMessage(entry.message)
+    vm = attachLazyRawMetadata(
+      {
+        isHexlog: false,
+        summary: parsedMessage.summary,
+        metrics: [],
+        evidence: [],
+        files: [],
+        totalFiles: 0,
+        legacyFields: parsedMessage.fields,
+        inlinePills: parsedMessage.inlineFields.map(f => ({
+          label: f.label,
+          value: f.value,
+          mono: true,
+          tone: "neutral",
+        })),
+        evidenceCount: parsedMessage.fields.length,
+        hasRawMetadata,
+      },
+      raw,
+      hasRawMetadata,
+      hasParsed,
+      parsed,
+    )
   }
 
-  const parsed = parseLogMessage(entry.message)
-  return {
-    isHexlog: false,
-    summary: parsed.summary,
-    metrics: [],
-    evidence: [],
-    files: [],
-    totalFiles: 0,
-    legacyFields: parsed.fields,
-    inlinePills: parsed.inlineFields.map(f => ({
-      label: f.label,
-      value: f.value,
-      mono: true,
-      tone: "neutral",
-    })),
-    evidenceCount: parsed.fields.length,
-    rawMetadata,
-  }
+  logViewModelCache.set(entry, vm)
+  return vm
 }
 
 function pad2(n: number): string {
@@ -528,6 +599,33 @@ export function formatLogTimestamp(timeStr: string, now: Date = new Date()): str
     return `${mmdd} ${hhmmss}`
   }
   return `${t.getFullYear()}-${mmdd} ${hhmmss}`
+}
+
+export function formatTimelineTimeDisplay(timeStr: string, nowMs: number = Date.now()): {
+  clock: string
+  title: string
+} {
+  const t = new Date(timeStr)
+  const ts = t.getTime()
+  if (Number.isNaN(ts)) {
+    return { clock: timeStr, title: timeStr }
+  }
+  const hhmmss = `${pad2(t.getHours())}:${pad2(t.getMinutes())}:${pad2(t.getSeconds())}`
+  const full = `${t.getFullYear()}-${pad2(t.getMonth() + 1)}-${pad2(t.getDate())} ${hhmmss}`
+  const diff = Math.floor((nowMs - ts) / 1000)
+  let rel: string
+  if (diff < 5) rel = "刚刚"
+  else if (diff < 60) rel = `${diff} 秒前`
+  else if (diff < 3600) rel = `${Math.floor(diff / 60)} 分钟前`
+  else if (diff < 86400) rel = `${Math.floor(diff / 3600)} 小时前`
+  else {
+    const days = Math.floor(diff / 86400)
+    rel = days < 30 ? `${days} 天前` : `${t.getFullYear()}-${pad2(t.getMonth() + 1)}-${pad2(t.getDate())}`
+  }
+  return {
+    clock: hhmmss,
+    title: `${full} (${rel})`,
+  }
 }
 
 export function formatFullTimestamp(timeStr: string): string {

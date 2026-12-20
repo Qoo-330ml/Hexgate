@@ -78,7 +78,7 @@ const MainAccountCard = memo(function MainAccountCard({
         {/* Identity */}
         <div className="flex min-w-0 items-center gap-3">
           {info?.face ? (
-            <img src={info.face} alt="" className="h-9 w-9 shrink-0 rounded-xl border border-border/60 object-cover" />
+            <img src={info.face} alt="" loading="lazy" decoding="async" className="h-9 w-9 shrink-0 rounded-xl border border-border/60 object-cover" />
           ) : (
             <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-primary text-[13px] font-bold tracking-tight text-primary-foreground">
               115

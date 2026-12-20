@@ -17,6 +17,7 @@ import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Pagination } from "@/components/ui/pagination"
 import { Table, TableCell, TableHead, TableHeaderCell, TableRow, TableWrap } from "@/components/ui/table"
+import { useIsDesktop } from "@/lib/useMediaQuery"
 import { ChevronDown, ChevronRight, Loader2, RotateCcw } from "lucide-react"
 import { episodeLabel, formatRecordTime, groupStatus, isRecordGroup, lastPathPart, normalizeTVGroupName, parentPath, toRecordRows } from "./recordUtils"
 import type { OrganizerRecord } from "./types"
@@ -33,6 +34,7 @@ type RecordsPanelProps = {
 }
 
 const RecordsPanel = memo(function RecordsPanel({ records, recordsLoading, onRefresh, onReorganize }: RecordsPanelProps) {
+  const isDesktop = useIsDesktop()
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set())
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(10)
@@ -83,8 +85,8 @@ const RecordsPanel = memo(function RecordsPanel({ records, recordsLoading, onRef
         </div>
       </CardHeader>
       <CardContent>
-        {/* 移动端整理记录卡片列表 */}
-        <div className="divide-y divide-border overflow-hidden rounded-xl border border-border md:hidden">
+        {!isDesktop ? (
+          <div className="divide-y divide-border overflow-hidden rounded-xl border border-border">
           {records.length === 0 ? (
             <div className="p-3">
               <EmptyState className="border-0 bg-transparent shadow-none" title="暂无整理记录" />
@@ -172,10 +174,9 @@ const RecordsPanel = memo(function RecordsPanel({ records, recordsLoading, onRef
               </div>
             )
           })}
-        </div>
-
-        {/* 桌面端整理记录表格 */}
-        <div className="hidden md:block">
+          </div>
+        ) : (
+        <div>
         <TableWrap className="overflow-x-auto">
           <Table className="min-w-[980px]">
             <TableHead>
@@ -317,6 +318,7 @@ const RecordsPanel = memo(function RecordsPanel({ records, recordsLoading, onRef
           </Table>
         </TableWrap>
         </div>
+        )}
         <Pagination
           page={page}
           totalPages={Math.ceil(recordRows.length / pageSize)}

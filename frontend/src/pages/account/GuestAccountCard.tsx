@@ -136,7 +136,7 @@ const GuestAccountCard = memo(function GuestAccountCard({
       <div className="flex items-start justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
           {info?.face ? (
-            <img src={info.face} alt="" className="h-8 w-8 shrink-0 rounded-lg border border-border/60 object-cover" />
+            <img src={info.face} alt="" loading="lazy" decoding="async" className="h-8 w-8 shrink-0 rounded-lg border border-border/60 object-cover" />
           ) : (
             <div className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg text-xs font-bold text-white ${avatarBg}`}>
               {displayName.slice(0, 1)}

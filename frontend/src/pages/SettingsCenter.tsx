@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react"
 import { useNavigate, useParams, useSearchParams } from "react-router-dom"
 import {
   Bell,
@@ -16,13 +16,23 @@ import { SegmentedControl } from "@/components/ui/segmented-control"
 import { Switch } from "@/components/ui/switch"
 import { cn } from "@/lib/utils"
 import { useUiModulePrefs } from "@/lib/uiModules"
-import ConfigPage from "@/pages/Config"
-import AccountPage from "@/pages/Account"
-import PlaybackMonitorPage from "@/pages/PlaybackMonitor"
-import HexPoolPage from "@/pages/HexPool"
-import SourcePluginsPanel from "@/pages/subscriptions/SourcePluginsPanel"
-import DownloadersPanel from "@/pages/subscriptions/DownloadersPanel"
-import AccountAndAboutPanel from "@/pages/settings/AccountAndAboutPanel"
+
+const ConfigPage = lazy(() => import("@/pages/Config"))
+const AccountPage = lazy(() => import("@/pages/Account"))
+const PlaybackMonitorPage = lazy(() => import("@/pages/PlaybackMonitor"))
+const HexPoolPage = lazy(() => import("@/pages/HexPool"))
+const SourcePluginsPanel = lazy(() => import("@/pages/subscriptions/SourcePluginsPanel"))
+const DownloadersPanel = lazy(() => import("@/pages/subscriptions/DownloadersPanel"))
+const AccountAndAboutPanel = lazy(() => import("@/pages/settings/AccountAndAboutPanel"))
+
+function SettingsPanelFallback() {
+  return (
+    <div className="animate-pulse space-y-4">
+      <div className="h-28 rounded-[18px] border border-border bg-card" />
+      <div className="h-44 rounded-[18px] border border-border bg-card" />
+    </div>
+  )
+}
 
 export type SettingsSectionId =
   | "general"
@@ -103,8 +113,19 @@ function GeneralSettingsCombined() {
 function EmbySettingsCombined() {
   return (
     <div className="space-y-5">
-      <ConfigPage section="emby" />
-      <PlaybackMonitorPage mode="rules" />
+      <ConfigPage
+        section="emby"
+        renderAfter={({ config, updateConfig, savedTick }) => (
+          <Suspense fallback={null}>
+            <PlaybackMonitorPage
+              mode="rules"
+              externalConfig={config}
+              onExternalUpdateConfig={updateConfig}
+              externalSavedTick={savedTick}
+            />
+          </Suspense>
+        )}
+      />
     </div>
   )
 }
@@ -216,16 +237,18 @@ function ExtensionsSettingsCombined({ initialTab = "general" }: { initialTab?: E
       </section>
 
       <div className="space-y-4">
-        {extTab === "hexpool" ? (
-          <>
-            {tabBar}
-            <HexPoolPage />
-          </>
-        ) : extTab === "downloaders" ? (
-          <DownloadersPanel tabBar={tabBar} onCountChange={handleDownloaderCount} />
-        ) : (
-          <SourcePluginsPanel view={extTab} tabBar={tabBar} onCountsChange={handleSourceCounts} />
-        )}
+        <Suspense fallback={<SettingsPanelFallback />}>
+          {extTab === "hexpool" ? (
+            <>
+              {tabBar}
+              <HexPoolPage />
+            </>
+          ) : extTab === "downloaders" ? (
+            <DownloadersPanel tabBar={tabBar} onCountChange={handleDownloaderCount} />
+          ) : (
+            <SourcePluginsPanel view={extTab} tabBar={tabBar} onCountsChange={handleSourceCounts} />
+          )}
+        </Suspense>
       </div>
     </div>
   )
@@ -429,11 +452,13 @@ export default function SettingsCenter() {
                 </div>
               </header>
 
-              {activeId === "general" && <GeneralSettingsCombined />}
-              {activeId === "storage" && <AccountPage embedded />}
-              {activeId === "emby" && <EmbySettingsCombined />}
-              {activeId === "extensions" && <ExtensionsSettingsCombined initialTab={resolved.defaultExtTab ?? "general"} />}
-              {activeId === "notify" && <ConfigPage section="notification" />}
+              <Suspense fallback={<SettingsPanelFallback />}>
+                {activeId === "general" && <GeneralSettingsCombined />}
+                {activeId === "storage" && <AccountPage embedded />}
+                {activeId === "emby" && <EmbySettingsCombined />}
+                {activeId === "extensions" && <ExtensionsSettingsCombined initialTab={resolved.defaultExtTab ?? "general"} />}
+                {activeId === "notify" && <ConfigPage section="notification" />}
+              </Suspense>
             </>
           )}
         </section>

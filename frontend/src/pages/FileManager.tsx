@@ -220,14 +220,14 @@ export default function FileManagerPage() {
     setSelected(new Set())
   }
 
-  const toggleSelected = (file: ManagedFile) => {
+  const toggleSelected = useCallback((file: ManagedFile) => {
     setSelected(current => {
       const next = new Set(current)
       if (next.has(file.path)) next.delete(file.path)
       else next.add(file.path)
       return next
     })
-  }
+  }, [])
 
   const canPaste = Boolean(clipboard && ((source === "local" && root) || (source === "cloud" && driverName)))
   const runningOperations = operations.filter(item => item.state === "running").length

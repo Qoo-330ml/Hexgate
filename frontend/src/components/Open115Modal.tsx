@@ -1,6 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react"
 import { createPortal } from "react-dom"
-import QRCode from "qrcode"
 import { apiFetch } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -75,6 +74,7 @@ export default function Open115Modal({ open, onClose, onTokenReady }: Open115Mod
         if (qrPayload.startsWith("data:")) {
           imgSrc = qrPayload
         } else {
+          const { default: QRCode } = await import("qrcode")
           imgSrc = await QRCode.toDataURL(qrPayload, { width: 300, margin: 2 })
         }
       }

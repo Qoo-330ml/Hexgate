@@ -7,7 +7,7 @@ import { useToast } from "@/lib/toast"
 import SlidePanel from "@/components/SlidePanel"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
-import { TMDB_IMAGE_BASE } from "./constants"
+import { TMDB_THUMB_BASE } from "@/lib/tmdbImage"
 import { PaidUnlockConfirmDialog, SharePreviewTransferDialog } from "./MediaResourceSearchDialogs"
 import { SearchControlCard, SearchLocalFilterBar } from "./MediaResourceSearchFilters"
 import MediaResourceSearchResultCard from "./MediaResourceSearchResultCard"
@@ -476,7 +476,13 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
     <div className="flex min-w-0 items-center gap-3">
       <div className="h-11 w-8 shrink-0 overflow-hidden rounded-md bg-muted">
         {media.poster_path ? (
-          <img src={`${TMDB_IMAGE_BASE}${media.poster_path}`} alt={media.title} className="h-full w-full object-cover" />
+          <img
+            src={`${TMDB_THUMB_BASE}${media.poster_path}`}
+            alt={media.title}
+            loading="lazy"
+            decoding="async"
+            className="h-full w-full object-cover"
+          />
         ) : (
           <div className="flex h-full w-full items-center justify-center text-muted-foreground">
             {media.kind === "movie" ? <Film className="h-4 w-4" /> : <Tv className="h-4 w-4" />}

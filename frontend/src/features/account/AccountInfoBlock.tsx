@@ -54,7 +54,7 @@ export default function AccountInfoBlock({ info, loading, onRefresh, tokenRefres
     <div className="rounded-lg bg-muted/30 p-2.5 space-y-1.5">
       <div className="flex items-center gap-2">
         {info.face ? (
-          <img src={info.face} alt="" className="h-7 w-7 shrink-0 rounded-full object-cover border" />
+          <img src={info.face} alt="" loading="lazy" decoding="async" className="h-7 w-7 shrink-0 rounded-full object-cover border" />
         ) : (
           <div className="h-7 w-7 rounded-full bg-muted flex items-center justify-center border shrink-0">
             <HardDrive className="h-3.5 w-3.5 text-muted-foreground" />

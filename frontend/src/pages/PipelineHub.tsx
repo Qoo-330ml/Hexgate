@@ -1,12 +1,22 @@
-import { useState } from "react"
+import { Suspense, lazy, useState } from "react"
 import { useSearchParams } from "react-router-dom"
 import { SlidersHorizontal } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { SegmentedControl } from "@/components/ui/segmented-control"
-import PipelineDefaultsDrawer from "@/components/PipelineDefaultsDrawer"
-import StrmTaskPage from "@/pages/StrmTask"
-import OrganizerPage from "@/pages/Organizer"
-import UploadPage from "@/pages/Upload"
+
+const PipelineDefaultsDrawer = lazy(() => import("@/components/PipelineDefaultsDrawer"))
+const StrmTaskPage = lazy(() => import("@/pages/StrmTask"))
+const OrganizerPage = lazy(() => import("@/pages/Organizer"))
+const UploadPage = lazy(() => import("@/pages/Upload"))
+
+function PipelineTabFallback() {
+  return (
+    <div className="animate-pulse space-y-4">
+      <div className="h-24 rounded-[18px] border border-border bg-card" />
+      <div className="h-56 rounded-[18px] border border-border bg-card" />
+    </div>
+  )
+}
 
 type PipelineTab = "strm" | "organizer" | "upload"
 
@@ -64,15 +74,21 @@ export default function PipelineHub() {
         </Button>
       </div>
 
-      {tab === "strm" && <StrmTaskPage embedded configVersion={configVersion} />}
-      {tab === "organizer" && <OrganizerPage embedded configVersion={configVersion} />}
-      {tab === "upload" && <UploadPage embedded />}
+      <Suspense fallback={<PipelineTabFallback />}>
+        {tab === "strm" && <StrmTaskPage embedded configVersion={configVersion} />}
+        {tab === "organizer" && <OrganizerPage embedded configVersion={configVersion} />}
+        {tab === "upload" && <UploadPage embedded />}
+      </Suspense>
 
-      <PipelineDefaultsDrawer
-        open={defaultsOpen}
-        onClose={() => setDefaultsOpen(false)}
-        onSaved={() => setConfigVersion(v => v + 1)}
-      />
+      {defaultsOpen && (
+        <Suspense fallback={null}>
+          <PipelineDefaultsDrawer
+            open={defaultsOpen}
+            onClose={() => setDefaultsOpen(false)}
+            onSaved={() => setConfigVersion(v => v + 1)}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

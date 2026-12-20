@@ -2,7 +2,7 @@ import { useMemo } from "react"
 import { ChevronLeft, ChevronRight, Film, Tv } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
-import { TMDB_IMAGE_BASE } from "./constants"
+import { TMDB_THUMB_BASE } from "@/lib/tmdbImage"
 import {
   formatEpisodeRangeLabel,
   groupDayEntriesByShow,
@@ -125,9 +125,10 @@ export function ScheduleWeekView({
                         <div className="h-[42px] w-[30px] shrink-0 overflow-hidden rounded-[6px] bg-muted">
                           {head.poster_path ? (
                             <img
-                              src={`${TMDB_IMAGE_BASE}${head.poster_path}`}
+                              src={`${TMDB_THUMB_BASE}${head.poster_path}`}
                               alt={head.title}
                               loading="lazy"
+                              decoding="async"
                               className="h-full w-full object-cover"
                             />
                           ) : (

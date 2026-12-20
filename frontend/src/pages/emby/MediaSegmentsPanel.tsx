@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import {
   AlertTriangle,
   CheckCircle2,
@@ -135,6 +135,17 @@ export default function MediaSegmentsPanel() {
   const [subTab, setSubTab] = useState<SubTab>("segments")
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all")
   const [searchQuery, setSearchQuery] = useState("")
+  const [debouncedSearch, setDebouncedSearch] = useState("")
+
+  useEffect(() => {
+    const trimmed = searchQuery.trim()
+    if (!trimmed) {
+      setDebouncedSearch("")
+      return
+    }
+    const timer = window.setTimeout(() => setDebouncedSearch(trimmed), 250)
+    return () => window.clearTimeout(timer)
+  }, [searchQuery])
 
   // Manual mark form state
   const [seriesName, setSeriesName] = useState("")
@@ -157,15 +168,15 @@ export default function MediaSegmentsPanel() {
   })
 
   const itemsQueryKey = useMemo(
-    () => ["hexgate", "emby", "segments", "items", statusFilter, searchQuery.trim()] as const,
-    [statusFilter, searchQuery]
+    () => ["hexgate", "emby", "segments", "items", statusFilter, debouncedSearch] as const,
+    [statusFilter, debouncedSearch]
   )
   const itemsURL = useMemo(() => {
     const params = new URLSearchParams({ limit: "80" })
     if (statusFilter !== "all") params.set("status", statusFilter)
-    if (searchQuery.trim()) params.set("q", searchQuery.trim())
+    if (debouncedSearch) params.set("q", debouncedSearch)
     return `/api/emby/segments/items?${params.toString()}`
-  }, [statusFilter, searchQuery])
+  }, [statusFilter, debouncedSearch])
 
   const itemsQuery = useApiQuery<{ items?: MediaSegmentRow[]; total?: number }>(itemsURL, {
     key: itemsQueryKey,

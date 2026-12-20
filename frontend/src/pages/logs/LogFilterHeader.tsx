@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react"
 import {
   Bug,
   Maximize2,
@@ -30,7 +31,6 @@ interface LogFilterHeaderProps {
   fullscreen: boolean
   levelScope: LevelScope
   problemCount: number
-  searchInput: string
   search: string
   searchDays: string
   hasActiveFilters: boolean
@@ -42,8 +42,7 @@ interface LogFilterHeaderProps {
   onToggleFullscreen: () => void
   onOpenTools: () => void
   onChangeLevelScope: (next: LevelScope) => void
-  onSearchInput: (value: string) => void
-  onClearSearch: () => void
+  onChangeSearch: (value: string) => void
   onChangeSearchDays: (days: string) => void
   onResetAllFilters: () => void
   onSelectChannel: (channel: LogDomainChannelId) => void
@@ -58,7 +57,6 @@ export default function LogFilterHeader({
   fullscreen,
   levelScope,
   problemCount,
-  searchInput,
   search,
   searchDays,
   hasActiveFilters,
@@ -70,13 +68,44 @@ export default function LogFilterHeader({
   onToggleFullscreen,
   onOpenTools,
   onChangeLevelScope,
-  onSearchInput,
-  onClearSearch,
+  onChangeSearch,
   onChangeSearchDays,
   onResetAllFilters,
   onSelectChannel,
   onToggleSubCategory,
 }: LogFilterHeaderProps) {
+  const [searchInput, setSearchInput] = useState(search)
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    setSearchInput(search)
+  }, [search])
+
+  useEffect(() => {
+    return () => {
+      if (searchTimerRef.current) clearTimeout(searchTimerRef.current)
+    }
+  }, [])
+
+  const handleSearchInputChange = (value: string) => {
+    setSearchInput(value)
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current)
+    searchTimerRef.current = setTimeout(() => {
+      onChangeSearch(value.trim())
+    }, 250)
+  }
+
+  const handleClearSearch = () => {
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current)
+    setSearchInput("")
+    onChangeSearch("")
+  }
+
+  const handleReset = () => {
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current)
+    setSearchInput("")
+    onResetAllFilters()
+  }
   return (
     <>
       {/* 顶栏：Mediary 极简标题与克制操作栏 */}
@@ -207,13 +236,13 @@ export default function LogFilterHeader({
               <Input
                 placeholder="搜索叙事内容、文件名、路径、用户、IP..."
                 value={searchInput}
-                onChange={e => onSearchInput(e.target.value)}
+                onChange={e => handleSearchInputChange(e.target.value)}
                 className="h-9 pr-8 pl-8 text-xs sm:h-8"
               />
               {searchInput && (
                 <button
                   type="button"
-                  onClick={onClearSearch}
+                  onClick={handleClearSearch}
                   className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"
                   aria-label="清除搜索"
                 >
@@ -246,7 +275,7 @@ export default function LogFilterHeader({
             <Button
               variant="ghost"
               size="xs"
-              onClick={onResetAllFilters}
+              onClick={handleReset}
               className="text-xs text-muted-foreground"
             >
               <RotateCcw className="mr-1 h-3 w-3" />

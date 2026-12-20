@@ -121,12 +121,15 @@ export default function OrganizerPage({ embedded = false, configVersion = 0 }: {
   }, [fetchPlanCount, fetchRecords])
 
   usePolling(
-    () =>
-      apiFetch("/api/tasks/organizer/status").then(r => r.json()).then(data => {
-        setRunning(Boolean(data.running))
-        setRunningIndex(data.running ? data.task_index : null)
-      }),
-    2500,
+    signal =>
+      apiFetch("/api/tasks/organizer/status", { signal })
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (!data) return
+          setRunning(Boolean(data.running))
+          setRunningIndex(data.running ? data.task_index : null)
+        }),
+    running ? 2500 : 15_000,
   )
 
   const updateTask = useCallback(<K extends keyof OrganizerTask,>(index: number, field: K, value: OrganizerTask[K]) => {

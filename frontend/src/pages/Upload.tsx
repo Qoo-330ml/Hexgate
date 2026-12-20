@@ -69,9 +69,9 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
     }
   }, [])
 
-  const fetchProgress = useCallback(async () => {
+  const fetchProgress = useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await apiFetch("/api/tasks/upload/progress")
+      const res = await apiFetch("/api/tasks/upload/progress", { signal })
       if (!res.ok) return
       const data = await res.json()
       setProgressMap(data || {})
@@ -80,13 +80,13 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
     }
   }, [])
 
-  const fetchRecords = useCallback(async () => {
+  const fetchRecords = useCallback(async (signal?: AbortSignal) => {
     try {
       const params = new URLSearchParams()
       params.set("page", String(recordsPage))
       params.set("limit", "50")
       if (statusFilter) params.set("status", statusFilter)
-      const res = await apiFetch(`/api/upload/records?${params}`)
+      const res = await apiFetch(`/api/upload/records?${params}`, { signal })
       if (!res.ok) return
       const data = await res.json()
       setRecords(data.records || [])
@@ -103,21 +103,26 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
     return () => clearTimeout(start)
   }, [fetchTasks])
 
-  // 上传进度轮询：原实现首个 tick 在 2s 后（任务列表首拉由上面的 effect 负责）
-  usePolling(fetchProgress, 2000, { immediate: false })
-
-  useEffect(() => {
-    const start = setTimeout(fetchRecords, 0)
-    return () => clearTimeout(start)
-  }, [fetchRecords])
-
   const hasRunningUploads = tasks.some(t => {
     const progress = progressMap[t.index]
     return progress?.running || t.running
   })
 
+  // 无上传任务时不轮询进度；空闲时降至 15s，有活跃上传任务时恢复 2s 高频进度刷新
+  usePolling(signal => fetchProgress(signal), hasRunningUploads ? 2000 : 15_000, {
+    enabled: tasks.length > 0,
+    immediate: false,
+  })
+
+  useEffect(() => {
+    const start = setTimeout(() => {
+      void fetchRecords()
+    }, 0)
+    return () => clearTimeout(start)
+  }, [fetchRecords])
+
   // 有正在运行的上传任务时才轮询上传记录
-  usePolling(fetchRecords, 2000, { enabled: hasRunningUploads, immediate: false })
+  usePolling(signal => fetchRecords(signal), 2000, { enabled: hasRunningUploads, immediate: false })
 
   const handleRunTask = async (index: number) => {
     try {

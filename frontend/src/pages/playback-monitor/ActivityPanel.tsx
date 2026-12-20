@@ -18,6 +18,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
+import { useIsDesktop } from "@/lib/useMediaQuery"
 import { apiFetch } from "@/lib/utils"
 import { playbackPanelClass } from "./constants"
 import { durationLabel, intervalsOverlap, playbackInterval, toLocalDateTime, userDisplayName } from "./format"
@@ -37,6 +38,7 @@ type ActivityPanelProps = {
 }
 
 export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanelProps) {
+  const isDesktop = useIsDesktop()
   const [historyFilters, setHistoryFilters] = useState({ user: "", media: "", client: "", ip: "", from: "" })
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
   const [playbackSessions, setPlaybackSessions] = useState<PlaybackSessionRecord[]>([])
@@ -253,10 +255,8 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
               />
             </div>
           )}
-          {playbackSessions.length === 0 ? <EmptyState icon={History} text="暂无播放历史" /> : (
-            <>
-              {/* 移动端播放历史卡片视图 */}
-              <div className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border/60 md:hidden">
+          {playbackSessions.length === 0 ? <EmptyState icon={History} text="暂无播放历史" /> : !isDesktop ? (
+              <div className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border/60">
                 {playbackSessions.map(record => {
                   const user = embyUsersByID.get(record.emby_user_id)
                   const userName = user
@@ -303,9 +303,8 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
                   )
                 })}
               </div>
-
-              {/* 桌面端播放历史表格 */}
-              <div className="hidden overflow-x-auto rounded-lg border border-border/60 md:block">
+          ) : (
+              <div className="overflow-x-auto rounded-lg border border-border/60">
                 <div className="min-w-[940px]">
                   <div className="grid grid-cols-[minmax(10.5rem,1.1fr)_minmax(13rem,1.25fr)_minmax(10.5rem,1fr)_minmax(8.5rem,.85fr)_minmax(8.5rem,.85fr)_minmax(7.5rem,.75fr)] gap-3 bg-muted/45 px-3 py-2 text-xs font-medium text-muted-foreground">
                     <div>用户</div>
@@ -369,7 +368,6 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
                 })}
                 </div>
               </div>
-            </>
           )}
         </CardContent>
       </Card>

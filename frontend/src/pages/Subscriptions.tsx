@@ -1,4 +1,4 @@
-import { useCallback, useState, type ReactNode } from "react"
+import { Suspense, lazy, useCallback, useState, type ReactNode } from "react"
 import { useNavigate } from "react-router-dom"
 import {
   AlertTriangle,
@@ -12,19 +12,32 @@ import { useToast } from "@/lib/toast"
 import { useSyncedPreference } from "@/lib/preferences"
 import { Button } from "@/components/ui/button"
 import { SegmentedControl } from "@/components/ui/segmented-control"
-import CandidatesPanel from "./subscriptions/CandidatesPanel"
-import DiscoverMediaDrawer from "./subscriptions/DiscoverMediaDrawer"
-import MediaResourceSearchDrawer from "./subscriptions/MediaResourceSearchDrawer"
-import PrepareSubscriptionDialog from "./subscriptions/PrepareSubscriptionDialog"
-import SchedulePanel from "./subscriptions/SchedulePanel"
-import StrategyAndEvalPanel, { type EvalPrefill } from "./subscriptions/StrategyAndEvalPanel"
+import type { EvalPrefill } from "./subscriptions/StrategyAndEvalPanel"
 import SubscriptionCardsGrid from "./subscriptions/SubscriptionCardsGrid"
-import SubscriptionDetailDrawer from "./subscriptions/SubscriptionDetailDrawer"
-import {
-  DeleteSubscriptionDialog,
-  SubscriptionHealthDialog,
-} from "./subscriptions/SubscriptionDialogs"
 import { SubscriptionsListToolbar } from "./subscriptions/SubscriptionsListToolbar"
+
+const CandidatesPanel = lazy(() => import("./subscriptions/CandidatesPanel"))
+const DiscoverMediaDrawer = lazy(() => import("./subscriptions/DiscoverMediaDrawer"))
+const MediaResourceSearchDrawer = lazy(() => import("./subscriptions/MediaResourceSearchDrawer"))
+const PrepareSubscriptionDialog = lazy(() => import("./subscriptions/PrepareSubscriptionDialog"))
+const SchedulePanel = lazy(() => import("./subscriptions/SchedulePanel"))
+const StrategyAndEvalPanel = lazy(() => import("./subscriptions/StrategyAndEvalPanel"))
+const SubscriptionDetailDrawer = lazy(() => import("./subscriptions/SubscriptionDetailDrawer"))
+const DeleteSubscriptionDialog = lazy(() =>
+  import("./subscriptions/SubscriptionDialogs").then(m => ({ default: m.DeleteSubscriptionDialog })),
+)
+const SubscriptionHealthDialog = lazy(() =>
+  import("./subscriptions/SubscriptionDialogs").then(m => ({ default: m.SubscriptionHealthDialog })),
+)
+
+function TabPanelFallback() {
+  return (
+    <div className="animate-pulse space-y-3">
+      <div className="h-12 rounded-2xl border border-border bg-card" />
+      <div className="h-56 rounded-[18px] border border-border bg-card" />
+    </div>
+  )
+}
 import {
   parseSubsViewMode,
   SUBS_VIEW_STORAGE_KEY,
@@ -45,8 +58,13 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("subs")
   const [healthExpanded, setHealthExpanded] = useState(false)
   const [discoverOpen, setDiscoverOpen] = useState(false)
+  const [discoverMounted, setDiscoverMounted] = useState(false)
   const [searchDrawerMedia, setSearchDrawerMedia] = useState<DiscoverCard | null>(null)
   const [evalPrefill, setEvalPrefill] = useState<EvalPrefill | null>(null)
+  const openDiscover = useCallback(() => {
+    setDiscoverMounted(true)
+    setDiscoverOpen(true)
+  }, [])
   const [viewMode, handleViewModeChange] = useSyncedPreference<SubsViewMode>(
     "subs.viewMode",
     SUBS_VIEW_STORAGE_KEY,
@@ -72,7 +90,7 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
           <Button
             size="sm"
             className="h-8 rounded-full px-3 text-xs"
-            onClick={() => setDiscoverOpen(true)}
+            onClick={openDiscover}
           >
             <Plus className="h-3.5 w-3.5" />
             订阅
@@ -175,39 +193,45 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
       </div>
 
       {activeTab === "schedule" && (
-        <SchedulePanel
-          onOpenSubscription={id => void ws.detailState.openDetail(id)}
-          onMetadataRefreshed={() => void ws.loadBase(true)}
-          refreshSignal={ws.scheduleRefreshSignal}
-        />
+        <Suspense fallback={<TabPanelFallback />}>
+          <SchedulePanel
+            onOpenSubscription={id => void ws.detailState.openDetail(id)}
+            onMetadataRefreshed={() => void ws.loadBase(true)}
+            refreshSignal={ws.scheduleRefreshSignal}
+          />
+        </Suspense>
       )}
 
       {activeTab === "candidates" && (
-        <CandidatesPanel
-          onDispatched={() => void ws.loadBase(true)}
-          onEvaluateCandidate={(cand: ResourceCandidate) => {
-            setEvalPrefill({
-              title: cand.title,
-              subtitle: cand.subtitle,
-              source_kind: cand.source_kind,
-              seq: Date.now(),
-            })
-            setActiveTab("strategy")
-          }}
-        />
+        <Suspense fallback={<TabPanelFallback />}>
+          <CandidatesPanel
+            onDispatched={() => void ws.loadBase(true)}
+            onEvaluateCandidate={(cand: ResourceCandidate) => {
+              setEvalPrefill({
+                title: cand.title,
+                subtitle: cand.subtitle,
+                source_kind: cand.source_kind,
+                seq: Date.now(),
+              })
+              setActiveTab("strategy")
+            }}
+          />
+        </Suspense>
       )}
 
       {activeTab === "strategy" && (
-        <StrategyAndEvalPanel
-          rules={ws.rules}
-          memory={ws.memory}
-          onMemoryLoaded={ws.setMemory}
-          onRulesChanged={() => ws.loadBase(true)}
-          evalPrefill={evalPrefill}
-          schedulerEnabled={ws.schedulerEnabled}
-          schedulerSaving={ws.schedulerSaving}
-          onToggleScheduler={checked => void ws.handleToggleScheduler(checked)}
-        />
+        <Suspense fallback={<TabPanelFallback />}>
+          <StrategyAndEvalPanel
+            rules={ws.rules}
+            memory={ws.memory}
+            onMemoryLoaded={ws.setMemory}
+            onRulesChanged={() => ws.loadBase(true)}
+            evalPrefill={evalPrefill}
+            schedulerEnabled={ws.schedulerEnabled}
+            schedulerSaving={ws.schedulerSaving}
+            onToggleScheduler={checked => void ws.handleToggleScheduler(checked)}
+          />
+        </Suspense>
       )}
 
       {activeTab === "subs" && (
@@ -256,7 +280,7 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
             cardSearchingId={ws.cardSearchingId}
             storages={ws.storages}
             defaultStorageId={ws.defaultStorageId}
-            onOpenDiscover={() => setDiscoverOpen(true)}
+            onOpenDiscover={openDiscover}
             onOpenDetail={id => void ws.detailState.openDetail(id)}
             onToggleSelect={ws.toggleSelectId}
             onSearchNow={sub => void ws.handleCardSearchNow(sub)}
@@ -267,88 +291,112 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
       )}
 
       {/* Search & Subscribe Drawer */}
-      <DiscoverMediaDrawer
-        open={discoverOpen}
-        clearSignal={ws.discoverClearSignal}
-        onClose={() => setDiscoverOpen(false)}
-        onOpenSubscription={id => void ws.detailState.openDetail(id)}
-        onPrepare={(kind, tmdbId) => void ws.openPrepare(kind, tmdbId)}
-        onSearchResources={setSearchDrawerMedia}
-        onError={msg => notify("error", msg)}
-      />
+      {discoverMounted && (
+        <Suspense fallback={null}>
+          <DiscoverMediaDrawer
+            open={discoverOpen}
+            clearSignal={ws.discoverClearSignal}
+            onClose={() => setDiscoverOpen(false)}
+            onOpenSubscription={id => void ws.detailState.openDetail(id)}
+            onPrepare={(kind, tmdbId) => void ws.openPrepare(kind, tmdbId)}
+            onSearchResources={setSearchDrawerMedia}
+            onError={msg => notify("error", msg)}
+          />
+        </Suspense>
+      )}
 
       {/* Pre-flight Prepare & Create Dialog */}
-      <PrepareSubscriptionDialog
-        open={ws.prepareOpen}
-        onOpenChange={ws.setPrepareOpen}
-        preparing={ws.preparing}
-        prepareData={ws.prepareData}
-        rules={ws.rules}
-        storages={ws.storages}
-        availableSources={ws.availableSources}
-        submitting={ws.createSubmitting}
-        onSubmit={ws.submitCreateSubscription}
-      />
+      {ws.prepareOpen && (
+        <Suspense fallback={null}>
+          <PrepareSubscriptionDialog
+            open={ws.prepareOpen}
+            onOpenChange={ws.setPrepareOpen}
+            preparing={ws.preparing}
+            prepareData={ws.prepareData}
+            rules={ws.rules}
+            storages={ws.storages}
+            availableSources={ws.availableSources}
+            submitting={ws.createSubmitting}
+            onSubmit={ws.submitCreateSubscription}
+          />
+        </Suspense>
+      )}
 
       {/* Unified Detail SlidePanel */}
-      <SubscriptionDetailDrawer
-        open={ws.detailState.open}
-        onClose={ws.detailState.closeDetail}
-        loading={ws.detailState.loading}
-        detail={ws.detailState.detail}
-        activities={ws.detailState.activities}
-        attempts={ws.detailState.attempts}
-        rules={ws.rules}
-        storages={ws.storages}
-        defaultStorageId={ws.defaultStorageId}
-        availableSources={ws.availableSources}
-        memory={ws.memory}
-        searchingSub={ws.detailState.searchingSub}
-        grabbingWantedId={ws.detailState.grabbingWantedId}
-        reselectingWantedId={ws.detailState.reselectingWantedId}
-        restoringDeletionId={ws.detailState.restoringDeletionId}
-        savingPolicy={ws.detailState.savingPolicy}
-        onSearchNow={ws.detailState.handleSearchNow}
-        onTogglePause={ws.togglePause}
-        onRequestDelete={sub => ws.setDeleteTarget({ id: sub.id, title: sub.title })}
-        onEpisodeFloor={ws.detailState.handleEpisodeFloor}
-        onGrabWanted={ws.detailState.handleGrabWanted}
-        onReselectWanted={ws.detailState.handleReselectWanted}
-        onRestoreDeletion={ws.detailState.handleRestoreDeletion}
-        onSavePolicy={ws.detailState.handleSavePolicy}
-      />
+      {ws.detailState.open && (
+        <Suspense fallback={null}>
+          <SubscriptionDetailDrawer
+            open={ws.detailState.open}
+            onClose={ws.detailState.closeDetail}
+            loading={ws.detailState.loading}
+            detail={ws.detailState.detail}
+            activities={ws.detailState.activities}
+            attempts={ws.detailState.attempts}
+            rules={ws.rules}
+            storages={ws.storages}
+            defaultStorageId={ws.defaultStorageId}
+            availableSources={ws.availableSources}
+            memory={ws.memory}
+            searchingSub={ws.detailState.searchingSub}
+            grabbingWantedId={ws.detailState.grabbingWantedId}
+            reselectingWantedId={ws.detailState.reselectingWantedId}
+            restoringDeletionId={ws.detailState.restoringDeletionId}
+            savingPolicy={ws.detailState.savingPolicy}
+            onSearchNow={ws.detailState.handleSearchNow}
+            onTogglePause={ws.togglePause}
+            onRequestDelete={sub => ws.setDeleteTarget({ id: sub.id, title: sub.title })}
+            onEpisodeFloor={ws.detailState.handleEpisodeFloor}
+            onGrabWanted={ws.detailState.handleGrabWanted}
+            onReselectWanted={ws.detailState.handleReselectWanted}
+            onRestoreDeletion={ws.detailState.handleRestoreDeletion}
+            onSavePolicy={ws.detailState.handleSavePolicy}
+          />
+        </Suspense>
+      )}
 
       {/* Active Multi-Source Resource Search SlidePanel */}
-      <MediaResourceSearchDrawer
-        media={searchDrawerMedia}
-        open={Boolean(searchDrawerMedia)}
-        onClose={() => setSearchDrawerMedia(null)}
-      />
+      {Boolean(searchDrawerMedia) && (
+        <Suspense fallback={null}>
+          <MediaResourceSearchDrawer
+            media={searchDrawerMedia}
+            open={Boolean(searchDrawerMedia)}
+            onClose={() => setSearchDrawerMedia(null)}
+          />
+        </Suspense>
+      )}
 
       {/* Health Check Detail Modal */}
-      <SubscriptionHealthDialog
-        open={healthExpanded}
-        health={ws.health}
-        okCount={ws.healthOkCount}
-        onOpenChange={setHealthExpanded}
-        onNavigateFix={fixSection => {
-          if (fixSection === "sources" || fixSection === "downloaders") {
-            navigate("/settings/extensions")
-          } else if (fixSection === "account") {
-            navigate("/settings/storage")
-          } else {
-            navigate("/settings/general")
-          }
-        }}
-      />
+      {healthExpanded && (
+        <Suspense fallback={null}>
+          <SubscriptionHealthDialog
+            open={healthExpanded}
+            health={ws.health}
+            okCount={ws.healthOkCount}
+            onOpenChange={setHealthExpanded}
+            onNavigateFix={fixSection => {
+              if (fixSection === "sources" || fixSection === "downloaders") {
+                navigate("/settings/extensions")
+              } else if (fixSection === "account") {
+                navigate("/settings/storage")
+              } else {
+                navigate("/settings/general")
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Safe Delete Confirmation Dialog */}
-      <DeleteSubscriptionDialog
-        target={ws.deleteTarget}
-        deleting={ws.deleting}
-        onClose={() => ws.setDeleteTarget(null)}
-        onConfirm={() => void ws.confirmDeleteSub()}
-      />
+      {Boolean(ws.deleteTarget) && (
+        <Suspense fallback={null}>
+          <DeleteSubscriptionDialog
+            target={ws.deleteTarget}
+            deleting={ws.deleting}
+            onClose={() => ws.setDeleteTarget(null)}
+            onConfirm={() => void ws.confirmDeleteSub()}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

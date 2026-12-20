@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from "react"
+import { useEffect, useState, useCallback, type ReactNode } from "react"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -20,14 +20,33 @@ import { SystemConfigSection } from "./settings/SystemConfigSection"
 import { EmbyConfigSection } from "./settings/EmbyConfigSection"
 import { NotificationConfigSection } from "./settings/NotificationConfigSection"
 
-export default function ConfigPage({ section }: { section?: ConfigTab } = {}) {
-  return <ConfigContent forcedSection={section} />
+export interface ConfigRenderContext {
+  config: ConfigData
+  updateConfig: (path: string[], value: ConfigValue) => void
+  savedTick: number
 }
 
-function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
+export default function ConfigPage({
+  section,
+  renderAfter,
+}: {
+  section?: ConfigTab
+  renderAfter?: (ctx: ConfigRenderContext) => ReactNode
+} = {}) {
+  return <ConfigContent forcedSection={section} renderAfter={renderAfter} />
+}
+
+function ConfigContent({
+  forcedSection,
+  renderAfter,
+}: {
+  forcedSection?: ConfigTab
+  renderAfter?: (ctx: ConfigRenderContext) => ReactNode
+}) {
   const [config, setConfig] = useState<ConfigData>(defaultConfig)
   const { toast } = useToast()
   const [loaded, setLoaded] = useState(false)
+  const [savedTick, setSavedTick] = useState(0)
   const [activeTab, setActiveTab] = useState<ConfigTab>(forcedSection ?? "system")
   const currentTab = forcedSection ?? activeTab
 
@@ -62,6 +81,7 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
     const data = await res.json()
     if (!res.ok) throw new Error(data.error)
     if (data.reload_error) showMsg("error", `配置已保存，但热加载失败: ${data.reload_error}`)
+    setSavedTick(tick => tick + 1)
   }
 
   const autoSaveStatus = useAutoSave(config, persistConfig, {
@@ -178,6 +198,8 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
             showMsg={showMsg}
           />
         )}
+
+        {renderAfter?.({ config, updateConfig, savedTick })}
       </div>
     </div>
   )

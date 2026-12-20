@@ -1,14 +1,12 @@
-import type { RefObject } from "react"
+import { memo, type RefObject } from "react"
 import { Activity, ArrowDown, ArrowRight, ArrowUp, Check, ChevronRight, Copy } from "lucide-react"
 import { EmptyState } from "@/components/ui/empty-state"
 import { cn } from "@/lib/utils"
 import {
   buildLogViewModel,
-  formatClockTime,
   formatEntryForCopy,
-  formatFullTimestamp,
-  formatRelativeTime,
   formatShortPathFlow,
+  formatTimelineTimeDisplay,
   getCategoryStyle,
   normalizeLogLevel,
   type LogDensity,
@@ -24,6 +22,156 @@ interface LogDayGroup {
   label: string
   entries: LogEntry[]
 }
+
+interface LogTimelineRowProps {
+  entry: LogEntry
+  rowKey: string
+  density: LogDensity
+  search: string
+  isSelected: boolean
+  isCopied: boolean
+  onSelectEntry: (rowKey: string) => void
+  onCopyEntry: (rowKey: string, text: string) => void
+}
+
+const LogTimelineRow = memo(function LogTimelineRow({
+  entry,
+  rowKey,
+  density,
+  search,
+  isSelected,
+  isCopied,
+  onSelectEntry,
+  onCopyEntry,
+}: LogTimelineRowProps) {
+  const levelKey = normalizeLogLevel(entry.level)
+  const lv = levelVisuals[levelKey]
+  const cc = getCategoryStyle(entry.category)
+  const vm = buildLogViewModel(entry)
+  const shortFlow = formatShortPathFlow(vm.flow)
+  const visiblePills = shortFlow ? vm.inlinePills.slice(0, 1) : vm.inlinePills.slice(0, 2)
+  const timeDisplay = formatTimelineTimeDisplay(entry.time)
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={() => onSelectEntry(rowKey)}
+      onKeyDown={e => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault()
+          onSelectEntry(rowKey)
+        }
+      }}
+      className={cn(
+        "group relative flex cursor-pointer items-start gap-3 px-4 transition-colors select-text",
+        density === "compact" ? "py-2.5" : "py-3.5",
+        isSelected
+          ? "bg-primary/[0.08] ring-1 ring-primary/25 ring-inset"
+          : lv.rowTint,
+      )}
+    >
+      {/* 左侧时间线状态节点 */}
+      <div className="relative flex flex-col items-center pt-1.5">
+        <span
+          className={cn(
+            "h-2.5 w-2.5 shrink-0 rounded-full ring-4",
+            lv.dot,
+            lv.dotRing,
+          )}
+        />
+      </div>
+
+      {/* 事件正文与语义摘要 */}
+      <div className="min-w-0 flex-1 space-y-1.5">
+        <div className="flex items-start justify-between gap-2.5">
+          <div
+            className={cn(
+              "min-w-0 flex-1 break-words leading-snug",
+              density === "compact" ? "text-[13px]" : "text-[13.5px]",
+              vm.evidenceCount > 0 ? "font-medium" : "font-normal",
+              lv.headline,
+            )}
+          >
+            <HighlightText text={vm.summary} query={search} />
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+            <span
+              className="font-mono text-[11px] text-muted-foreground tabular-nums"
+              title={timeDisplay.title}
+            >
+              {timeDisplay.clock}
+            </span>
+            <button
+              type="button"
+              onClick={e => {
+                e.stopPropagation()
+                onCopyEntry(rowKey, formatEntryForCopy(entry))
+              }}
+              className="hidden rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 hover:bg-muted hover:text-foreground focus:opacity-100 sm:inline-flex"
+              title="复制叙事日志"
+              aria-label="复制叙事日志"
+            >
+              {isCopied ? (
+                <Check className="h-3.5 w-3.5 text-success" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+            </button>
+            <ChevronRight
+              className={cn(
+                "h-3.5 w-3.5 text-muted-foreground/50 transition-transform",
+                isSelected && "translate-x-0.5 text-primary",
+              )}
+            />
+          </div>
+        </div>
+
+        {/* 次行元信息：分类微标 + 路径流向 + 语义指标 */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span
+            className={cn(
+              "inline-flex items-center rounded-md border px-1.5 py-0 text-[10.5px] leading-4 font-medium",
+              cc.color,
+            )}
+            title={entry.category}
+          >
+            {cc.label}
+          </span>
+
+          {shortFlow && (
+            <span
+              className="inline-flex max-w-full items-center gap-1 truncate rounded-md bg-secondary/75 px-1.5 py-0 font-mono text-[10.5px] leading-4 text-muted-foreground sm:max-w-[260px]"
+              title={`${vm.flow?.from || ""} ➔ ${vm.flow?.to || ""}`}
+            >
+              <ArrowRight className="h-2.5 w-2.5 shrink-0 opacity-70" />
+              <span className="truncate">
+                <HighlightText text={shortFlow} query={search} />
+              </span>
+            </span>
+          )}
+
+          {visiblePills.map((pill, pi) => (
+            <span
+              key={`${pill.label}-${pi}`}
+              className={cn(
+                "inline-flex max-w-full items-baseline gap-1 truncate rounded-md px-1.5 py-0 text-[10.5px] leading-4 sm:max-w-[200px]",
+                pillToneClass(pill.tone),
+              )}
+              title={`${pill.label}: ${pill.value}`}
+            >
+              <span className="shrink-0 opacity-75">{pill.label}</span>
+              <span className={cn("truncate", pill.mono && "font-mono")}>
+                <HighlightText text={pill.value} query={search} />
+              </span>
+            </span>
+          ))}
+        </div>
+      </div>
+    </div>
+  )
+})
 
 interface LogTimelineListProps {
   containerRef: RefObject<HTMLDivElement | null>
@@ -43,7 +191,7 @@ interface LogTimelineListProps {
   onCopyEntry: (rowKey: string, text: string) => void
 }
 
-export default function LogTimelineList({
+const LogTimelineList = memo(function LogTimelineList({
   containerRef,
   entriesCount,
   pendingCount,
@@ -117,133 +265,18 @@ export default function LogTimelineList({
                 <div className="divide-y divide-border/45">
                   {group.entries.map(entry => {
                     const rowKey = entryRowKey(entry)
-                    const levelKey = normalizeLogLevel(entry.level)
-                    const lv = levelVisuals[levelKey]
-                    const cc = getCategoryStyle(entry.category)
-                    const vm = buildLogViewModel(entry)
-                    const isSelected = selectedKey === rowKey
-                    const shortFlow = formatShortPathFlow(vm.flow)
-                    const visiblePills = shortFlow ? vm.inlinePills.slice(0, 1) : vm.inlinePills.slice(0, 2)
-
                     return (
-                      <div
+                      <LogTimelineRow
                         key={rowKey}
-                        role="button"
-                        tabIndex={0}
-                        onClick={() => onSelectEntry(rowKey)}
-                        onKeyDown={e => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault()
-                            onSelectEntry(rowKey)
-                          }
-                        }}
-                        className={cn(
-                          "group relative flex cursor-pointer items-start gap-3 px-4 transition-colors select-text",
-                          density === "compact" ? "py-2.5" : "py-3.5",
-                          isSelected
-                            ? "bg-primary/[0.08] ring-1 ring-primary/25 ring-inset"
-                            : lv.rowTint,
-                        )}
-                      >
-                        {/* 左侧时间线状态节点 */}
-                        <div className="relative flex flex-col items-center pt-1.5">
-                          <span
-                            className={cn(
-                              "h-2.5 w-2.5 shrink-0 rounded-full ring-4",
-                              lv.dot,
-                              lv.dotRing,
-                            )}
-                          />
-                        </div>
-
-                        {/* 事件正文与语义摘要 */}
-                        <div className="min-w-0 flex-1 space-y-1.5">
-                          <div className="flex items-start justify-between gap-2.5">
-                            <div
-                              className={cn(
-                                "min-w-0 flex-1 break-words leading-snug",
-                                density === "compact" ? "text-[13px]" : "text-[13.5px]",
-                                vm.evidenceCount > 0 ? "font-medium" : "font-normal",
-                                lv.headline,
-                              )}
-                            >
-                              <HighlightText text={vm.summary} query={search} />
-                            </div>
-
-                            <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
-                              <span
-                                className="font-mono text-[11px] text-muted-foreground tabular-nums"
-                                title={`${formatFullTimestamp(entry.time)} (${formatRelativeTime(entry.time)})`}
-                              >
-                                {formatClockTime(entry.time)}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={e => {
-                                  e.stopPropagation()
-                                  onCopyEntry(rowKey, formatEntryForCopy(entry))
-                                }}
-                                className="hidden rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 hover:bg-muted hover:text-foreground focus:opacity-100 sm:inline-flex"
-                                title="复制叙事日志"
-                                aria-label="复制叙事日志"
-                              >
-                                {copiedKey === rowKey ? (
-                                  <Check className="h-3.5 w-3.5 text-success" />
-                                ) : (
-                                  <Copy className="h-3.5 w-3.5" />
-                                )}
-                              </button>
-                              <ChevronRight
-                                className={cn(
-                                  "h-3.5 w-3.5 text-muted-foreground/50 transition-transform",
-                                  isSelected && "translate-x-0.5 text-primary",
-                                )}
-                              />
-                            </div>
-                          </div>
-
-                          {/* 次行元信息：分类微标 + 路径流向 + 语义指标 */}
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span
-                              className={cn(
-                                "inline-flex items-center rounded-md border px-1.5 py-0 text-[10.5px] leading-4 font-medium",
-                                cc.color,
-                              )}
-                              title={entry.category}
-                            >
-                              {cc.label}
-                            </span>
-
-                            {shortFlow && (
-                              <span
-                                className="inline-flex max-w-full items-center gap-1 truncate rounded-md bg-secondary/75 px-1.5 py-0 font-mono text-[10.5px] leading-4 text-muted-foreground sm:max-w-[260px]"
-                                title={`${vm.flow?.from || ""} ➔ ${vm.flow?.to || ""}`}
-                              >
-                                <ArrowRight className="h-2.5 w-2.5 shrink-0 opacity-70" />
-                                <span className="truncate">
-                                  <HighlightText text={shortFlow} query={search} />
-                                </span>
-                              </span>
-                            )}
-
-                            {visiblePills.map((pill, pi) => (
-                              <span
-                                key={`${pill.label}-${pi}`}
-                                className={cn(
-                                  "inline-flex max-w-full items-baseline gap-1 truncate rounded-md px-1.5 py-0 text-[10.5px] leading-4 sm:max-w-[200px]",
-                                  pillToneClass(pill.tone),
-                                )}
-                                title={`${pill.label}: ${pill.value}`}
-                              >
-                                <span className="shrink-0 opacity-75">{pill.label}</span>
-                                <span className={cn("truncate", pill.mono && "font-mono")}>
-                                  <HighlightText text={pill.value} query={search} />
-                                </span>
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                      </div>
+                        entry={entry}
+                        rowKey={rowKey}
+                        density={density}
+                        search={search}
+                        isSelected={selectedKey === rowKey}
+                        isCopied={copiedKey === rowKey}
+                        onSelectEntry={onSelectEntry}
+                        onCopyEntry={onCopyEntry}
+                      />
                     )
                   })}
                 </div>
@@ -254,4 +287,6 @@ export default function LogTimelineList({
       </div>
     </div>
   )
-}
+})
+
+export default LogTimelineList

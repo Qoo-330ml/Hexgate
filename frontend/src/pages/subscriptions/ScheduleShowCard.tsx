@@ -1,6 +1,7 @@
 import { Clock, Film, Tv } from "lucide-react"
 import { cn } from "@/lib/utils"
-import { TMDB_IMAGE_BASE, wantedStatusMeta } from "./constants"
+import { TMDB_THUMB_BASE } from "@/lib/tmdbImage"
+import { wantedStatusMeta } from "./constants"
 import {
   formatEpisodeLabel,
   formatEpisodeRangeLabel,
@@ -46,9 +47,10 @@ export function ScheduleShowCard({
       <div className="h-[58px] w-[40px] shrink-0 overflow-hidden rounded-[7px] bg-muted shadow-xs">
         {head.poster_path ? (
           <img
-            src={`${TMDB_IMAGE_BASE}${head.poster_path}`}
+            src={`${TMDB_THUMB_BASE}${head.poster_path}`}
             alt={head.title}
             loading="lazy"
+            decoding="async"
             className="h-full w-full object-cover"
           />
         ) : (

@@ -72,7 +72,6 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
   const [singleTaskRunning, setSingleTaskRunning] = useState<number | null>(null)
   const [editingIndex, setEditingIndex] = useState<number | null>(null)
   const { toast } = useToast()
-  const [polling, setPolling] = useState(0)
   const [loaded, setLoaded] = useState(false)
   const [configResetKey, setConfigResetKey] = useState(0)
   const [strmMissing, setStrmMissing] = useState<string[]>([])
@@ -116,20 +115,28 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
       .catch(() => undefined)
   }, [loaded])
 
-  useEffect(() => {
-    apiFetch("/api/tasks/strm/status")
-      .then(r => (r.ok ? r.json() : null))
-      .then(data => {
-        if (!data) return
-        setStrmRunning(Boolean(data.running))
-        if (!data.running) {
-          setSingleTaskRunning(null)
-        }
-      })
-      .catch(() => undefined)
-  }, [polling])
+  const fetchStrmStatus = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const r = await apiFetch("/api/tasks/strm/status", { signal })
+      if (!r.ok) return
+      const data = await r.json()
+      if (!data) return
+      setStrmRunning(Boolean(data.running))
+      if (!data.running) {
+        setSingleTaskRunning(null)
+      }
+    } catch {
+      // Ignore transient/aborted status errors.
+    }
+  }, [])
 
-  usePolling(() => setPolling(p => p + 1), 2000, {
+  useEffect(() => {
+    const ac = new AbortController()
+    void fetchStrmStatus(ac.signal)
+    return () => ac.abort()
+  }, [fetchStrmStatus])
+
+  usePolling(signal => fetchStrmStatus(signal), 2000, {
     enabled: strmRunning,
     immediate: false,
   })
