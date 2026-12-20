@@ -5,91 +5,113 @@ const adminLoginHTML = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>HexPool 私密网关 · 登录</title>
+<title>HexPool 片库志 · 私密网关登录</title>
 <style>
   :root {
-    --tmdb-navy: #032541;
-    --tmdb-cyan: #01b4e4;
-    --tmdb-mint: #1ed5a9;
-    --tmdb-light-mint: #90cea1;
-    --bg: #f4f7f9;
+    --bg: #f6f3ec;
+    --bg-2: #efebe2;
     --surface: #ffffff;
-    --border: #dfe5ec;
-    --text: #111827;
-    --muted: #5b6778;
-    --bad: #dc2626;
+    --surface-2: #faf8f3;
+    --border: #e4ded2;
+    --text: #1b1917;
+    --text-2: #44403c;
+    --muted: #78716c;
+    --accent: #c85a32;
+    --accent-hover: #a84623;
+    --accent-soft: rgba(200,90,50,.11);
+    --bad: #b91c1c;
+    --font-display: "Songti SC", "STSong", "Noto Serif SC", Georgia, "Times New Roman", serif;
+    --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0; min-height: 100vh; display: flex; flex-direction: column;
-    font-family: "Source Sans 3", "Source Sans Pro", -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+    font-family: var(--font-sans);
     background: var(--bg); color: var(--text);
+    -webkit-font-smoothing: antialiased;
   }
   .top-bar {
-    height: 64px; background: var(--tmdb-navy); color: #fff;
-    display: flex; align-items: center; padding: 0 28px;
-    box-shadow: 0 2px 10px rgba(3,37,65,.18);
+    height: 62px; background: var(--surface); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; padding: 0 28px;
   }
   .brand {
-    display: inline-flex; align-items: center; gap: 10px; text-decoration: none;
-    font-weight: 800; font-size: 20px; letter-spacing: .08em;
-    background: linear-gradient(to right, var(--tmdb-light-mint) 0%, var(--tmdb-cyan) 100%);
-    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    display: inline-flex; align-items: center; gap: 11px;
+    font-family: var(--font-display); font-weight: 700; font-size: 20px; letter-spacing: .02em;
+    color: var(--text);
   }
-  .brand-pill {
-    width: 44px; height: 18px; border-radius: 999px;
-    background: linear-gradient(to right, var(--tmdb-light-mint) 0%, var(--tmdb-cyan) 100%);
-    display: inline-block;
-  }
+  .hex-mark { width: 28px; height: 28px; display: inline-flex; flex-shrink: 0; }
+  .hex-mark svg { width: 100%; height: 100%; display: block; }
+  .top-note { font-size: 12.5px; color: var(--muted); }
   .main {
-    flex: 1; display: flex; align-items: center; justify-content: center; padding: 28px 16px;
+    flex: 1; display: flex; align-items: center; justify-content: center; padding: 32px 16px;
   }
   .login-card {
-    width: 100%; max-width: 400px; background: var(--surface); border: 1px solid var(--border);
-    border-radius: 12px; padding: 30px 28px; box-shadow: 0 10px 30px rgba(3,37,65,.08);
+    width: 100%; max-width: 410px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 8px; padding: 32px 30px; box-shadow: 0 12px 32px rgba(40,30,18,.08);
   }
-  h1 { margin: 0 0 6px; font-size: 22px; font-weight: 700; color: var(--tmdb-navy); }
-  .desc { margin: 0 0 22px; color: var(--muted); font-size: 14px; line-height: 1.5; }
-  label { display: block; font-size: 13px; font-weight: 600; color: #334155; margin-bottom: 6px; }
+  .kicker {
+    display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: .08em;
+    text-transform: uppercase; color: var(--accent); background: var(--accent-soft);
+    padding: 3px 8px; border-radius: 4px; margin-bottom: 12px;
+  }
+  h1 {
+    margin: 0 0 6px; font-family: var(--font-display); font-size: 24px; font-weight: 700;
+    color: var(--text); letter-spacing: -.01em;
+  }
+  .desc { margin: 0 0 24px; color: var(--muted); font-size: 13.5px; line-height: 1.55; }
+  label { display: block; font-size: 12.5px; font-weight: 600; color: var(--text-2); margin-bottom: 6px; }
   input {
-    width: 100%; font-size: 14px; border-radius: 8px; border: 1px solid #cbd5e1;
-    background: #fff; color: var(--text); padding: 11px 13px; margin-bottom: 16px;
-    outline: none; transition: border-color .15s, box-shadow .15s;
+    width: 100%; font-size: 14px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--surface-2); color: var(--text); padding: 10px 12px; margin-bottom: 16px;
+    outline: none; transition: border-color .15s, box-shadow .15s, background .15s;
   }
-  input:focus { border-color: var(--tmdb-cyan); box-shadow: 0 0 0 3px rgba(1,180,228,.16); }
+  input:focus {
+    background: #fff; border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(200,90,50,.14);
+  }
   button {
-    width: 100%; font-size: 15px; font-weight: 700; border-radius: 999px; border: none;
-    background: linear-gradient(to right, var(--tmdb-mint) 0%, var(--tmdb-cyan) 100%);
-    color: #fff; padding: 11px 16px; cursor: pointer; transition: opacity .15s, transform .12s;
+    width: 100%; font-size: 14.5px; font-weight: 600; border-radius: 6px; border: none;
+    background: var(--accent); color: #fff; padding: 11px 16px; cursor: pointer;
+    transition: background .15s, transform .12s;
   }
-  button:hover:not(:disabled) { opacity: .94; }
+  button:hover:not(:disabled) { background: var(--accent-hover); }
   button:active:not(:disabled) { transform: scale(.99); }
   button:disabled { opacity: .6; cursor: not-allowed; }
   .err {
-    margin-bottom: 16px; padding: 10px 12px; border-radius: 8px; font-size: 13px;
-    background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c;
+    margin-bottom: 16px; padding: 10px 12px; border-radius: 6px; font-size: 13px;
+    background: #fef2f2; border: 1px solid #fecaca; color: var(--bad);
     display: none;
   }
   .err.show { display: block; }
 </style>
 </head>
 <body>
-<div class="top-bar">
-  <span class="brand">HEXPOOL</span>
-  <span class="brand-pill" aria-hidden="true"></span>
-</div>
-<div class="main">
+<header class="top-bar">
+  <span class="brand">
+    <span class="hex-mark" aria-hidden="true">
+      <svg viewBox="0 0 36 36" fill="none">
+        <defs><linearGradient id="hx_login" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#c85a32"/><stop offset="100%" stop-color="#9a3412"/></linearGradient></defs>
+        <polygon points="18,2 32,10 32,26 18,34 4,26 4,10" stroke="url(#hx_login)" stroke-width="2.5" fill="url(#hx_login)" fill-opacity="0.14"/>
+        <polygon points="18,10 25,14 25,22 18,26 11,22 11,14" fill="url(#hx_login)"/>
+      </svg>
+    </span>
+    <span>HexPool 片库志</span>
+  </span>
+  <span class="top-note">审批制 · 零 Cookie 中转</span>
+</header>
+<main class="main">
   <form class="login-card" id="loginForm" autocomplete="on">
-    <h1>登录私密网关控制台</h1>
-    <p class="desc">请输入管理员账号与密码以管理片库海报墙与成员节点。</p>
+    <span class="kicker">Private Gateway</span>
+    <h1>私密网关登录</h1>
+    <p class="desc">请输入管理员账号与密码以管理片库画廊、成员节点与算签审计。</p>
     <div id="err" class="err"></div>
     <label for="username">用户名</label>
     <input id="username" name="username" type="text" value="admin" required autocomplete="username" />
     <label for="password">密码</label>
     <input id="password" name="password" type="password" required autocomplete="current-password" autofocus />
-    <button id="submitBtn" type="submit">登录</button>
+    <button id="submitBtn" type="submit">进入控制台</button>
   </form>
-</div>
+</main>
 <script>
 document.getElementById('loginForm').addEventListener('submit', async (ev) => {
   ev.preventDefault();
@@ -116,7 +138,7 @@ document.getElementById('loginForm').addEventListener('submit', async (ev) => {
     errEl.textContent = e.message || '登录失败';
     errEl.className = 'err show';
     btn.disabled = false;
-    btn.textContent = '登录';
+    btn.textContent = '进入控制台';
   }
 });
 </script>
@@ -128,605 +150,572 @@ const adminConsoleHTML = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>HexPool 私密网关控制台</title>
+<title>HexPool 片库志 · 私密网关控制台</title>
 <style>
   :root {
-    --tmdb-navy: #032541;
-    --tmdb-navy-2: #063356;
-    --tmdb-cyan: #01b4e4;
-    --tmdb-mint: #1ed5a9;
-    --tmdb-light-mint: #90cea1;
-    --tmdb-score-bg: #081c22;
-    --tmdb-green: #21d07a;
-    --tmdb-yellow: #d2d531;
-    --tmdb-pink: #db2360;
-    --bg: #ffffff;
+    --bg: #f6f3ec;
+    --bg-2: #efebe2;
     --surface: #ffffff;
-    --surface-soft: #f6f8fa;
-    --border: #e3e8ef;
-    --text: #0f172a;
-    --text-2: #334155;
-    --muted: #64748b;
-    --good: #16a34a;
-    --warn: #d97706;
-    --bad: #dc2626;
+    --surface-2: #faf8f3;
+    --border: #e4ded2;
+    --border-strong: #c85a32;
+    --text: #1b1917;
+    --text-2: #44403c;
+    --muted: #78716c;
+    --accent: #c85a32;
+    --accent-hover: #a84623;
+    --accent-soft: rgba(200,90,50,.11);
+    --accent-text: #ffffff;
+    --good: #15803d;
+    --good-soft: rgba(21,128,61,.12);
+    --warn: #b45309;
+    --warn-soft: rgba(180,83,9,.12);
+    --bad: #b91c1c;
+    --bad-soft: rgba(185,28,28,.11);
+    --shadow: 0 8px 24px rgba(40,30,18,.07);
+    --shadow-hover: 0 14px 28px rgba(40,30,18,.12);
+    --font-display: "Songti SC", "STSong", "Noto Serif SC", Georgia, "Times New Roman", serif;
+    --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
   }
   * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; min-height: 100vh; }
   body {
-    margin: 0;
-    font-family: "Source Sans 3", "Source Sans Pro", -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+    font-family: var(--font-sans);
     background: var(--bg);
     color: var(--text);
     -webkit-font-smoothing: antialiased;
   }
 
-  /* ---- TMDB Official Top Navigation Bar ---- */
-  .tmdb-nav {
+  /* ---- Editorial Top Header ---- */
+  .gallery-header {
     position: sticky; top: 0; z-index: 60;
-    background: var(--tmdb-navy); color: #fff;
-    box-shadow: 0 2px 12px rgba(3,37,65,.22);
+    background: var(--surface); border-bottom: 1px solid var(--border);
+    padding: 0 28px;
   }
-  .tmdb-nav-inner {
-    max-width: 1320px; margin: 0 auto; padding: 0 24px; min-height: 64px;
+  .gallery-header-inner {
+    max-width: 1320px; margin: 0 auto; min-height: 62px;
     display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+    padding: 8px 0;
   }
-  .nav-left { display: flex; align-items: center; gap: 22px; flex-wrap: wrap; }
-  .brand-wrap {
-    display: inline-flex; align-items: center; gap: 9px; cursor: pointer; user-select: none;
-    padding: 10px 0;
+  .header-left { display: flex; align-items: center; gap: 22px; flex-wrap: wrap; }
+  .gallery-brand {
+    display: inline-flex; align-items: center; gap: 11px; cursor: pointer; user-select: none;
   }
-  .brand-text {
-    font-size: 20px; font-weight: 900; letter-spacing: .09em; line-height: 1;
-    background: linear-gradient(to right, var(--tmdb-light-mint) 0%, var(--tmdb-cyan) 100%);
-    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  .hex-mark { width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .hex-mark svg { width: 100%; height: 100%; display: block; }
+  .gallery-title {
+    font-family: var(--font-display); font-size: 21px; font-weight: 700; letter-spacing: .02em;
+    color: var(--text); line-height: 1;
   }
-  .brand-pill {
-    width: 40px; height: 16px; border-radius: 999px;
-    background: linear-gradient(to right, var(--tmdb-light-mint) 0%, var(--tmdb-cyan) 100%);
-  }
-  .nav-links { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  .gallery-nav { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
   .nav-link {
-    background: transparent; border: none; color: rgba(255,255,255,.86);
-    font-size: 14.5px; font-weight: 600; padding: 8px 13px; border-radius: 6px;
+    border: none; background: transparent; color: var(--muted);
+    padding: 7px 13px; border-radius: 6px; font-size: 13.5px; font-weight: 600;
     cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
     transition: background .15s, color .15s;
   }
-  .nav-link:hover { background: rgba(255,255,255,.1); color: #fff; }
-  .nav-link.active { color: #fff; background: rgba(1,180,228,.22); box-shadow: inset 0 -2px 0 var(--tmdb-cyan); }
+  .nav-link:hover { color: var(--text); background: var(--surface-2); }
+  .nav-link.active { color: var(--accent); background: var(--accent-soft); }
   .nav-badge {
     font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
-    background: var(--tmdb-pink); color: #fff; line-height: 1.3;
+    background: var(--accent); color: #fff; line-height: 1.3;
   }
-  .nav-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 0; }
-  .nav-user {
-    font-size: 12.5px; font-weight: 600; color: rgba(255,255,255,.85);
-    padding: 5px 10px; border-radius: 999px; background: rgba(255,255,255,.1);
+  .header-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .user-tag {
+    font-size: 12px; font-weight: 600; color: var(--text-2);
+    padding: 5px 10px; border-radius: 6px; background: var(--bg-2); border: 1px solid var(--border);
   }
-  .nav-btn {
-    border: 1px solid rgba(255,255,255,.26); background: rgba(255,255,255,.06); color: #fff;
-    font-size: 12.5px; font-weight: 600; padding: 6px 12px; border-radius: 6px; cursor: pointer;
-    transition: background .15s, border-color .15s;
-  }
-  .nav-btn:hover { background: rgba(255,255,255,.16); border-color: rgba(255,255,255,.45); }
-  .nav-btn.accent {
-    border-color: rgba(30,213,169,.55);
-    background: linear-gradient(to right, rgba(30,213,169,.22), rgba(1,180,228,.26));
-    color: #e6fffb;
-  }
-  .nav-btn.accent:hover { background: linear-gradient(to right, rgba(30,213,169,.36), rgba(1,180,228,.4)); }
-  .nav-btn.danger { border-color: rgba(248,113,113,.5); color: #fecaca; }
-  .nav-btn.danger:hover { background: rgba(220,38,38,.35); color: #fff; }
 
-  /* ---- TMDB Signature Welcome & Search Hero ---- */
-  .tmdb-hero {
-    position: relative; overflow: hidden;
-    background: linear-gradient(120deg, rgba(3,37,65,.94) 0%, rgba(1,78,120,.84) 55%, rgba(3,37,65,.92) 100%);
-    color: #fff;
+  /* ---- Parchment Live Status Strip ---- */
+  .gallery-strip {
+    background: var(--bg-2); border-bottom: 1px solid var(--border); padding: 10px 28px;
   }
-  .tmdb-hero-bg {
-    position: absolute; inset: 0; background-size: cover; background-position: center 22%;
-    opacity: .22; filter: saturate(.75); pointer-events: none; transition: opacity .35s ease;
+  .gallery-strip-inner {
+    max-width: 1320px; margin: 0 auto;
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; flex-wrap: wrap; font-size: 12.5px; color: var(--text-2);
   }
-  .tmdb-hero-inner {
-    position: relative; z-index: 2; max-width: 1320px; margin: 0 auto; padding: 34px 24px 30px;
+  .gallery-stats-inline { display: flex; gap: 18px; flex-wrap: wrap; align-items: center; }
+  .strip-metric {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-variant-numeric: tabular-nums;
   }
-  .hero-title { margin: 0; font-size: 36px; font-weight: 800; letter-spacing: -.01em; line-height: 1.15; }
-  .hero-sub { margin: 8px 0 22px; font-size: 17px; font-weight: 500; color: rgba(255,255,255,.88); }
-  .hero-search-form {
-    position: relative; display: flex; align-items: center; max-width: 960px;
-    background: #fff; border-radius: 999px; box-shadow: 0 8px 24px rgba(0,0,0,.22);
-    overflow: hidden;
-  }
-  .hero-search-form input {
-    flex: 1; min-width: 0; border: none; background: transparent; color: #111827;
-    font-size: 15px; padding: 13px 130px 13px 22px; outline: none;
-  }
-  .hero-search-form input::placeholder { color: #7c8a9d; }
-  .hero-search-clear {
-    position: absolute; right: 108px; border: none; background: transparent;
-    color: #64748b; font-size: 13px; font-weight: 600; padding: 6px 10px; cursor: pointer;
-  }
-  .hero-search-clear:hover { color: #0f172a; }
-  .hero-search-btn {
-    position: absolute; right: 0; top: 0; bottom: 0; border: none; border-radius: 999px;
-    padding: 0 28px; font-size: 15px; font-weight: 700; color: #fff; cursor: pointer;
-    background: linear-gradient(to right, var(--tmdb-mint) 0%, var(--tmdb-cyan) 100%);
-    transition: filter .15s;
-  }
-  .hero-search-btn:hover { filter: brightness(1.06); }
-  .hero-metrics {
-    margin-top: 20px; display: flex; flex-wrap: wrap; gap: 10px;
-  }
-  .hero-metric {
-    display: inline-flex; align-items: center; gap: 8px; padding: 7px 14px;
-    border-radius: 999px; background: rgba(255,255,255,.11); border: 1px solid rgba(255,255,255,.16);
-    backdrop-filter: blur(6px); font-size: 13px; color: rgba(255,255,255,.92);
-  }
-  .hero-metric strong { font-size: 15px; color: #fff; font-variant-numeric: tabular-nums; }
-  .hero-metric.clickable { cursor: pointer; }
-  .hero-metric.clickable:hover { background: rgba(255,255,255,.2); }
+  .strip-metric strong { color: var(--text); font-weight: 700; }
+  .strip-metric.clickable { cursor: pointer; transition: color .15s; }
+  .strip-metric.clickable:hover { color: var(--accent); }
+  .strip-metric.clickable:hover strong { color: var(--accent); }
+  .strip-metric.alert { color: var(--accent); font-weight: 600; }
+  .strip-metric.alert strong { color: var(--accent); }
+  .strip-note { color: var(--muted); font-size: 12px; letter-spacing: .02em; }
 
-  /* ---- Main White Content Container ---- */
-  .main-wrap { max-width: 1320px; margin: 0 auto; padding: 24px 24px 68px; }
+  /* ---- Main Container ---- */
+  .gallery-main { max-width: 1320px; margin: 0 auto; padding: 26px 28px 72px; }
   .msg {
-    margin-bottom: 16px; padding: 11px 14px; border-radius: 8px; font-size: 13.5px;
+    margin-bottom: 16px; padding: 11px 14px; border-radius: 6px; font-size: 13.5px;
     display: none; font-weight: 500;
   }
   .msg.show { display: block; }
-  .msg.ok { background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46; }
-  .msg.err { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; }
+  .msg.ok { background: #ecfdf5; border: 1px solid #bbf7d0; color: #166534; }
+  .msg.err { background: #fef2f2; border: 1px solid #fecaca; color: var(--bad); }
 
-  /* ---- Form Controls & Buttons (Light TMDB Surface) ---- */
+  /* ---- Editorial Intro Heading ---- */
+  .gallery-intro {
+    display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+    margin-bottom: 20px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
+  }
+  .gallery-intro h1 {
+    margin: 0; font-family: var(--font-display); font-size: 29px; font-weight: 700;
+    letter-spacing: -.01em; color: var(--text); line-height: 1.2;
+  }
+  .gallery-intro p { margin: 5px 0 0; font-size: 13.5px; color: var(--muted); }
+  .intro-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  /* ---- Controls & Buttons ---- */
   input, select, button {
-    font-family: inherit; font-size: 13.5px; border-radius: 8px;
-    border: 1px solid #cbd5e1; background: #fff; color: var(--text); padding: 7px 11px;
+    font-family: var(--font-sans); font-size: 13px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    padding: 7px 12px;
   }
-  input:focus, select:focus { outline: none; border-color: var(--tmdb-cyan); box-shadow: 0 0 0 3px rgba(1,180,228,.14); }
-  button { cursor: pointer; font-weight: 600; transition: background .15s, border-color .15s, color .15s; }
-  button:hover:not(:disabled) { border-color: #94a3b8; background: #f8fafc; }
+  input:focus, select:focus {
+    outline: none; border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(200,90,50,.12);
+  }
+  button {
+    cursor: pointer; font-weight: 600;
+    transition: background .15s, border-color .15s, color .15s;
+  }
+  button:hover:not(:disabled) { border-color: #cfc6b6; background: var(--surface-2); }
   button.primary {
-    background: var(--tmdb-navy); border-color: var(--tmdb-navy); color: #fff;
+    background: var(--accent); border-color: var(--accent); color: var(--accent-text);
   }
-  button.primary:hover:not(:disabled) { background: var(--tmdb-navy-2); border-color: var(--tmdb-navy-2); }
-  button.tmdb-grad {
-    border: none; color: #fff;
-    background: linear-gradient(to right, var(--tmdb-mint) 0%, var(--tmdb-cyan) 100%);
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button.ink {
+    background: var(--text); border-color: var(--text); color: #fff;
   }
-  button.tmdb-grad:hover:not(:disabled) { filter: brightness(1.05); }
-  button.good { background: #16a34a; border-color: #16a34a; color: #fff; }
-  button.good:hover:not(:disabled) { background: #15803d; }
-  button.danger { background: #fff; border-color: #fca5a5; color: #dc2626; }
+  button.ink:hover:not(:disabled) { background: #292524; border-color: #292524; }
+  button.good { background: var(--good); border-color: var(--good); color: #fff; }
+  button.good:hover:not(:disabled) { background: #166534; border-color: #166534; }
+  button.danger { background: var(--surface); border-color: #f3c4c4; color: var(--bad); }
   button.danger:hover:not(:disabled) { background: #fef2f2; border-color: #ef4444; }
-  button.ghost { background: transparent; border-color: #dbe3ec; color: var(--text-2); }
-  button.ghost:hover:not(:disabled) { background: #f1f5f9; color: var(--text); }
+  button.ghost { background: transparent; border-color: var(--border); color: var(--text-2); }
+  button.ghost:hover:not(:disabled) { background: var(--bg-2); color: var(--text); }
   button.sm { font-size: 12px; padding: 5px 10px; }
   button:disabled { opacity: .5; cursor: not-allowed; }
 
-  /* ---- TMDB Signature Pill Switcher & Section Bar ---- */
-  .section-bar {
-    display: flex; align-items: center; justify-content: space-between; gap: 14px;
-    flex-wrap: wrap; margin-bottom: 18px;
+  /* ---- Filter Bar & Editorial Segmented Controls ---- */
+  .filter-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    margin-bottom: 22px;
   }
-  .section-left { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
-  .section-title { margin: 0; font-size: 22px; font-weight: 700; color: #000; }
-  .section-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-
-  .tmdb-pill-group {
-    display: inline-flex; align-items: center; border: 1px solid var(--tmdb-navy);
-    border-radius: 999px; background: #fff; overflow: hidden; padding: 0;
+  .filter-left, .filter-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .seg-ctrl {
+    display: inline-flex; padding: 3px; gap: 2px; border-radius: 6px;
+    background: var(--surface); border: 1px solid var(--border);
   }
-  .tmdb-pill-group button {
-    border: none; border-radius: 999px; background: transparent; color: var(--tmdb-navy);
-    font-size: 13.5px; font-weight: 700; padding: 6px 16px; margin: 0; white-space: nowrap;
+  .seg-ctrl button {
+    border: none; background: transparent; color: var(--muted); padding: 6px 12px;
+    border-radius: 4px; font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
   }
-  .tmdb-pill-group button:hover { background: rgba(3,37,65,.06); }
-  .tmdb-pill-group button.active {
-    background: var(--tmdb-navy);
+  .seg-ctrl button:hover { color: var(--text); background: var(--surface-2); }
+  .seg-ctrl button.active {
+    background: var(--accent); color: var(--accent-text);
   }
-  .tmdb-pill-group button.active span {
-    background: linear-gradient(to right, #c0fecf 0%, #1ed5a9 100%);
-    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  .search-form {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+    padding: 2px 4px 2px 10px;
   }
-  .check-pill {
-    display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px;
-    border-radius: 999px; border: 1px solid #cbd5e1; background: #fff;
-    font-size: 13px; font-weight: 600; color: var(--text-2); cursor: pointer; user-select: none;
+  .search-form:focus-within {
+    border-color: var(--accent); box-shadow: 0 0 0 3px rgba(200,90,50,.12);
   }
-  .check-pill.on { border-color: var(--tmdb-cyan); background: rgba(1,180,228,.08); color: var(--tmdb-navy); }
-  .check-pill input[type=checkbox] { width: auto; margin: 0; accent-color: var(--tmdb-navy); }
-  .sort-select {
-    border-radius: 999px; padding: 6px 14px; font-size: 13px; font-weight: 600;
-    border: 1px solid #cbd5e1; color: var(--tmdb-navy); background: #fff;
+  .search-form input {
+    border: none; background: transparent; padding: 5px 4px; min-width: 210px;
+    box-shadow: none; font-size: 13px;
+  }
+  .search-form input:focus { box-shadow: none; border-color: transparent; }
+  .search-clear {
+    border: none; background: transparent; color: var(--muted); padding: 4px 7px; font-size: 12px;
+  }
+  .search-clear:hover { color: var(--text); background: var(--surface-2); }
+  .toggle-pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px;
+    border-radius: 6px; border: 1px solid var(--border); background: var(--surface);
+    font-size: 12.5px; font-weight: 600; color: var(--text-2); cursor: pointer; user-select: none;
+  }
+  .toggle-pill.on { border-color: var(--good); color: var(--good); background: var(--good-soft); }
+  .toggle-pill input[type=checkbox] { width: auto; margin: 0; accent-color: var(--good); }
+  .select-ctrl {
+    border-radius: 6px; padding: 6px 11px; font-size: 12.5px; font-weight: 600;
+    border: 1px solid var(--border); color: var(--text-2); background: var(--surface);
   }
 
   .wall-banner {
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-    margin-bottom: 18px; padding: 11px 16px; border-radius: 10px; font-size: 13px;
-    background: #eff9fd; border: 1px solid #bae6fd; color: #075985;
+    margin-bottom: 18px; padding: 11px 16px; border-radius: 6px; font-size: 13px;
+    background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+    color: var(--text-2); box-shadow: var(--shadow);
   }
-  .wall-banner.warn { background: #fffbeb; border-color: #fde68a; color: #92400e; }
+  .wall-banner.warn { border-left-color: var(--warn); background: #fdfaf2; }
 
-  /* ---- TMDB Official Poster Wall Cards ---- */
+  /* ---- Matted Editorial Poster Wall ---- */
   .poster-grid {
-    display: grid; grid-template-columns: repeat(auto-fill, minmax(172px, 1fr)); gap: 22px 18px;
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(186px, 1fr)); gap: 26px 20px;
   }
-  .poster-card {
+  .p-card {
     display: flex; flex-direction: column; cursor: pointer; min-width: 0;
-    background: #fff; border: 1px solid var(--border); border-radius: 10px;
-    box-shadow: 0 2px 8px rgba(0,0,0,.08); overflow: hidden;
-    transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+    padding: 10px; box-shadow: var(--shadow);
+    transition: transform .2s ease, box-shadow .2s ease, border-color .2s ease;
   }
-  .poster-card:hover {
+  .p-card:hover {
     transform: translateY(-4px);
-    box-shadow: 0 12px 24px rgba(3,37,65,.15);
-    border-color: rgba(1,180,228,.55);
+    border-color: var(--accent);
+    box-shadow: var(--shadow-hover);
   }
-  .poster-media {
-    position: relative; width: 100%; aspect-ratio: 2 / 3; overflow: hidden;
-    background: linear-gradient(155deg, #0b3558 0%, #032541 100%);
+  .p-poster {
+    position: relative; width: 100%; aspect-ratio: 2 / 3; border-radius: 3px;
+    overflow: hidden; background: #ebe6dc;
   }
-  .poster-media img {
+  .p-poster img {
     width: 100%; height: 100%; object-fit: cover; display: block;
-    transition: transform .28s ease;
+    transition: transform .32s ease;
   }
-  .poster-card:hover .poster-media img { transform: scale(1.03); }
+  .p-card:hover .p-poster img { transform: scale(1.03); }
   .poster-fallback {
-    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
-    padding: 18px; text-align: center; gap: 8px; color: #fff;
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; padding: 18px 14px; text-align: center; gap: 9px;
     background:
-      radial-gradient(circle at 20% 20%, rgba(1,180,228,.28), transparent 55%),
-      radial-gradient(circle at 85% 85%, rgba(30,213,169,.22), transparent 50%),
-      linear-gradient(160deg, #053358 0%, #032541 100%);
+      radial-gradient(circle at 50% 28%, rgba(200,90,50,.13), transparent 58%),
+      linear-gradient(165deg, #f3ede2 0%, #e4dccb 100%);
+    color: var(--text);
   }
-  .poster-fallback.tv {
-    background:
-      radial-gradient(circle at 20% 20%, rgba(30,213,169,.28), transparent 55%),
-      radial-gradient(circle at 85% 85%, rgba(1,180,228,.24), transparent 50%),
-      linear-gradient(160deg, #073854 0%, #032541 100%);
+  .poster-fallback-hex {
+    width: 44px; height: 44px; opacity: .72;
   }
   .poster-fallback-badge {
-    font-size: 11px; font-weight: 800; letter-spacing: .08em; padding: 3px 9px; border-radius: 999px;
-    background: rgba(255,255,255,.14); color: #c0fecf;
+    font-size: 10px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase;
+    padding: 2px 8px; border-radius: 3px; border: 1px solid rgba(200,90,50,.35);
+    color: var(--accent); background: rgba(255,255,255,.55);
   }
   .poster-fallback-title {
-    font-size: 14px; font-weight: 700; line-height: 1.35; color: #fff;
+    font-family: var(--font-display); font-size: 15px; font-weight: 700; line-height: 1.35;
+    color: var(--text);
     display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
     word-break: break-word;
   }
-  .poster-top-tags {
-    position: absolute; top: 8px; left: 8px; right: 8px; z-index: 2;
-    display: flex; align-items: center; justify-content: space-between; gap: 6px;
-    pointer-events: none;
-  }
-  .poster-badge {
-    display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
-    font-size: 11px; font-weight: 700; color: #fff;
-    background: rgba(3,37,65,.78); backdrop-filter: blur(6px);
-    border: 1px solid rgba(255,255,255,.16);
-  }
-  .poster-qual-bar {
-    position: absolute; right: 8px; bottom: 8px; z-index: 2;
-    display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end;
-    pointer-events: none;
-  }
-  .qual-chip {
-    font-size: 10px; font-weight: 800; letter-spacing: .03em; padding: 2px 6px; border-radius: 4px;
-    background: rgba(3,37,65,.84); color: #90cea1; border: 1px solid rgba(144,206,161,.35);
-    backdrop-filter: blur(4px);
+  .poster-fallback-id {
+    font-size: 11px; color: var(--muted);
   }
 
-  /* ---- TMDB Signature Circular User Score Donut ---- */
-  .score-ring-wrap {
-    position: relative; z-index: 3; margin: -20px 0 0 11px; width: 40px; height: 40px;
+  .p-meta-block {
+    padding: 11px 2px 2px; display: flex; flex-direction: column; flex: 1;
   }
-  .score-ring {
-    width: 40px; height: 40px; border-radius: 50%; padding: 3px;
-    background: var(--tmdb-score-bg);
-    box-shadow: 0 3px 10px rgba(0,0,0,.28);
-    display: flex; align-items: center; justify-content: center;
-  }
-  .score-ring-track {
-    width: 100%; height: 100%; border-radius: 50%;
-    display: flex; align-items: center; justify-content: center;
-  }
-  .score-ring-inner {
-    width: 28px; height: 28px; border-radius: 50%; background: var(--tmdb-score-bg);
-    color: #fff; font-size: 11.5px; font-weight: 800; font-variant-numeric: tabular-nums;
-    display: flex; align-items: center; justify-content: center; line-height: 1;
-  }
-  .score-ring-inner sup { font-size: 7px; font-weight: 700; margin-left: 1px; opacity: .9; }
-  .score-ring.lg { width: 60px; height: 60px; padding: 4px; }
-  .score-ring.lg .score-ring-inner { width: 44px; height: 44px; font-size: 17px; }
-  .score-ring.lg .score-ring-inner sup { font-size: 9px; }
-
-  .card-body { padding: 7px 12px 12px; display: flex; flex-direction: column; flex: 1; }
-  .card-title {
-    font-size: 15px; font-weight: 700; color: #000; line-height: 1.3;
-    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  .p-title {
+    font-family: var(--font-display); font-size: 16px; font-weight: 700; color: var(--text);
+    line-height: 1.28; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     transition: color .15s;
   }
-  .poster-card:hover .card-title { color: var(--tmdb-cyan); }
-  .card-sub {
-    margin-top: 4px; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+  .p-card:hover .p-title { color: var(--accent); }
+  .p-sub {
+    margin-top: 4px; margin-bottom: 9px; font-size: 12px; color: var(--muted);
+    display: flex; justify-content: space-between; align-items: center; gap: 6px;
+    font-variant-numeric: tabular-nums;
   }
-  .card-foot {
-    margin-top: auto; padding-top: 9px; border-top: 1px solid #f1f5f9;
-    display: flex; align-items: center; justify-content: space-between; gap: 6px;
-    font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+  .p-rating { color: var(--text-2); font-weight: 600; }
+  .gallery-stamps {
+    margin-top: auto; padding-top: 9px; border-top: 1px solid #f0ece3;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
   }
-  .online-pill-mini {
+  .stamp-group { display: flex; gap: 4px; flex-wrap: wrap; min-width: 0; }
+  .gallery-stamp {
+    font-size: 10.5px; font-weight: 700; letter-spacing: .03em; padding: 2px 6px;
+    border: 1px solid var(--border); border-radius: 3px; color: var(--text-2);
+    background: var(--surface-2); white-space: nowrap;
+  }
+  .gallery-stamp.accent {
+    border-color: rgba(200,90,50,.32); color: var(--accent); background: var(--accent-soft);
+  }
+  .holder-stat {
     display: inline-flex; align-items: center; gap: 5px; font-weight: 600;
-    color: #15803d;
+    color: var(--muted); white-space: nowrap; flex-shrink: 0;
   }
-  .online-pill-mini.off { color: #64748b; }
+  .holder-stat.on { color: var(--good); }
 
-  /* ---- Tables & Admin Cards (Clean Light TMDB Style) ---- */
+  /* ---- Status Dots & Pills ---- */
+  .dot {
+    display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    background: #a8a29e; flex-shrink: 0; margin-right: 6px;
+  }
+  .dot.on { background: var(--good); box-shadow: 0 0 0 3px var(--good-soft); }
+  .dot.tight { margin-right: 0; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px;
+    border-radius: 4px; font-size: 11.5px; font-weight: 600; white-space: nowrap;
+    border: 1px solid transparent;
+  }
+  .pill.approved, .pill.ok { background: var(--good-soft); color: var(--good); border-color: rgba(21,128,61,.2); }
+  .pill.pending, .pill.warn { background: var(--warn-soft); color: var(--warn); border-color: rgba(180,83,9,.22); }
+  .pill.rejected, .pill.revoked, .pill.failed { background: var(--bad-soft); color: var(--bad); border-color: rgba(185,28,28,.2); }
+  .pill.info, .pill.accent { background: var(--accent-soft); color: var(--accent); border-color: rgba(200,90,50,.22); }
+  .pill.muted { background: var(--surface-2); color: var(--text-2); border-color: var(--border); }
+
+  /* ---- Tables & Editorial Cards ---- */
   .card {
     background: var(--surface); border: 1px solid var(--border);
-    border-radius: 10px; padding: 18px; box-shadow: 0 2px 8px rgba(0,0,0,.05);
+    border-radius: 6px; padding: 18px; box-shadow: var(--shadow);
     overflow-x: auto;
   }
   .panel-bar {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     flex-wrap: wrap; margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--border);
   }
-  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
-  th, td { text-align: left; padding: 11px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
-  th { color: var(--muted); font-weight: 700; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; background: var(--surface-soft); }
-  tbody tr:hover { background: #f8fbff; }
-  .table-wrap { overflow-x: auto; }
-  .pill {
-    display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px;
-    border-radius: 999px; font-size: 11.5px; font-weight: 700; white-space: nowrap;
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th {
+    color: var(--muted); font-weight: 700; font-size: 11.5px; text-transform: uppercase;
+    letter-spacing: .04em; background: var(--surface-2);
   }
-  .pill.approved, .pill.ok { background: #dcfce7; color: #15803d; }
-  .pill.pending, .pill.warn { background: #fef3c7; color: #b45309; }
-  .pill.rejected, .pill.revoked, .pill.failed { background: #fee2e2; color: #b91c1c; }
-  .pill.info { background: #e0f2fe; color: #0369a1; }
-  .pill.muted { background: #f1f5f9; color: #475569; }
-  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: #94a3b8; flex-shrink: 0; }
-  .dot.on { background: var(--tmdb-green); box-shadow: 0 0 0 3px rgba(33,208,122,.22); }
+  tbody tr:hover { background: #fbf9f4; }
+  .table-wrap { overflow-x: auto; }
   .row-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-  .sub { color: var(--muted); font-size: 12.5px; }
-  .online-text { color: #15803d; font-weight: 700; }
+  .sub { color: var(--muted); font-size: 12px; }
+  .online-text { color: var(--good); font-weight: 700; }
   .link-btn {
-    background: none; border: none; padding: 0; color: var(--tmdb-navy); font: inherit;
+    background: none; border: none; padding: 0; color: var(--text); font: inherit;
     font-weight: 700; text-align: left; cursor: pointer; display: inline-flex; align-items: center;
   }
-  .link-btn:hover { color: var(--tmdb-cyan); text-decoration: underline; background: none; }
+  .link-btn:hover { color: var(--accent); text-decoration: underline; background: none; }
   .pager {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--border); flex-wrap: wrap;
+    margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--border); flex-wrap: wrap;
   }
   .empty-box {
-    padding: 48px 16px; text-align: center; color: var(--muted); font-size: 14px;
-    border: 1px dashed #cbd5e1; border-radius: 10px; background: var(--surface-soft);
+    padding: 52px 16px; text-align: center; color: var(--muted); font-size: 14px;
+    border: 1px dashed #d6cec0; border-radius: 6px; background: var(--surface-2);
   }
 
-  /* ---- Modals ---- */
+  /* ---- Editorial Modals ---- */
   .modal-bg {
-    position: fixed; inset: 0; background: rgba(3,20,36,.72); backdrop-filter: blur(3px);
-    display: none; align-items: center; justify-content: center; padding: 18px; z-index: 100;
+    position: fixed; inset: 0; background: rgba(27,25,23,.56); backdrop-filter: blur(3px);
+    display: none; align-items: center; justify-content: center; padding: 20px; z-index: 100;
   }
   .modal-bg.show { display: flex; }
   #nodeDetailModal { z-index: 120; }
   #tmdbModal { z-index: 130; }
   .modal {
-    width: 100%; max-width: 440px; background: #fff; border: 1px solid var(--border);
-    border-radius: 12px; padding: 22px 24px; box-shadow: 0 24px 60px rgba(3,20,36,.35);
+    width: 100%; max-width: 450px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 8px; padding: 24px 26px; box-shadow: 0 28px 64px rgba(27,25,23,.26);
     color: var(--text);
   }
   .modal.modal-lg {
-    max-width: 1040px; max-height: 90vh; display: flex; flex-direction: column;
-    padding: 0; overflow: hidden; border: none;
+    max-width: 940px; max-height: 89vh; display: flex; flex-direction: column;
+    padding: 0; overflow: hidden;
   }
   .modal-hd {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 15px 22px; background: var(--tmdb-navy); color: #fff; flex-wrap: wrap;
+    padding: 16px 24px; background: var(--surface-2); border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
   }
   .modal-hd-title { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; min-width: 0; }
-  .modal-hd h2 { margin: 0; font-size: 17px; font-weight: 700; color: #fff; }
-  .modal-hd .sub { color: rgba(255,255,255,.72); }
-  .modal-body { padding: 0; overflow-y: auto; flex: 1; background: #fff; }
-  .modal-body.padded { padding: 20px 24px 24px; }
-  .modal h2 { margin: 0 0 12px; font-size: 18px; color: var(--tmdb-navy); }
-  .modal label.fld { display: block; font-size: 12.5px; font-weight: 700; color: #334155; margin: 11px 0 5px; }
-  .modal input:not([type=checkbox]) { width: 100%; margin-bottom: 4px; }
-  .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; flex-wrap: wrap; align-items: center; }
+  .modal-hd h2 {
+    margin: 0; font-family: var(--font-display); font-size: 19px; font-weight: 700; color: var(--text);
+  }
+  .modal-body { padding: 0; overflow-y: auto; flex: 1; background: var(--surface); }
+  .modal-body.padded { padding: 20px 24px 26px; }
+  .modal h2 {
+    margin: 0 0 10px; font-family: var(--font-display); font-size: 20px; font-weight: 700; color: var(--text);
+  }
+  .modal label.fld { display: block; font-size: 12.5px; font-weight: 600; color: var(--text-2); margin: 12px 0 5px; }
+  .modal input:not([type=checkbox]) { width: 100%; margin-bottom: 4px; background: var(--surface-2); }
+  .modal input:not([type=checkbox]):focus { background: #fff; }
+  .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; flex-wrap: wrap; align-items: center; }
   .check-line { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); cursor: pointer; user-select: none; }
-  .check-line input[type=checkbox] { width: auto; margin: 0; accent-color: var(--tmdb-navy); }
+  .check-line input[type=checkbox] { width: auto; margin: 0; accent-color: var(--accent); }
   .tmdb-stat-box {
-    background: var(--surface-soft); border: 1px solid var(--border); border-radius: 8px;
-    padding: 10px 12px; margin-top: 12px; font-size: 12.5px; color: var(--muted);
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px;
+    padding: 10px 12px; margin-top: 14px; font-size: 12.5px; color: var(--muted);
     display: flex; flex-wrap: wrap; gap: 12px;
   }
-  .tmdb-stat-box strong { color: var(--tmdb-navy); }
+  .tmdb-stat-box strong { color: var(--text); }
 
-  /* ---- TMDB Official Media Detail Hero + White Content Body ---- */
-  .md-hero-banner {
-    position: relative; color: #fff; overflow: hidden;
-    background: var(--tmdb-navy);
+  /* ---- Editorial Split Media Detail Modal ---- */
+  .md-head {
+    padding: 24px 28px; background: var(--surface-2); border-bottom: 1px solid var(--border);
+    display: flex; gap: 22px; align-items: flex-start;
   }
-  .md-hero-backdrop {
-    position: absolute; inset: 0; background-size: cover; background-position: center 20%;
-    opacity: .26; filter: saturate(.85); pointer-events: none;
+  .md-poster-frame {
+    width: 148px; flex-shrink: 0; background: #fff; border: 1px solid var(--border);
+    border-radius: 4px; padding: 6px; box-shadow: 0 8px 20px rgba(40,30,18,.1);
   }
-  .md-hero-scrim {
-    position: relative; z-index: 2; padding: 26px 28px 24px;
-    background: linear-gradient(to right, rgba(3,37,65,.95) 14%, rgba(3,37,65,.82) 55%, rgba(3,37,65,.88) 100%);
-  }
-  .md-hero-top-actions {
-    position: absolute; top: 14px; right: 16px; z-index: 4; display: flex; gap: 8px;
-  }
-  .md-hero-grid { display: flex; gap: 24px; align-items: flex-start; }
   .md-poster {
-    width: 176px; flex-shrink: 0; aspect-ratio: 2 / 3; border-radius: 10px; overflow: hidden;
-    position: relative; background: #063356; box-shadow: 0 12px 30px rgba(0,0,0,.45);
-    border: 1px solid rgba(255,255,255,.14);
+    width: 100%; aspect-ratio: 2 / 3; border-radius: 2px; overflow: hidden;
+    position: relative; background: #ebe6dc;
   }
   .md-poster img { width: 100%; height: 100%; object-fit: cover; display: block; }
-  .md-info { flex: 1; min-width: 0; padding-right: 110px; }
-  .md-title { margin: 0; font-size: 28px; font-weight: 800; line-height: 1.2; color: #fff; }
-  .md-year { font-weight: 400; color: rgba(255,255,255,.72); margin-left: 6px; }
-  .md-facts {
-    margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
-    font-size: 13px; color: rgba(255,255,255,.86);
+  .md-info { flex: 1; min-width: 0; }
+  .md-title-row {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   }
-  .md-fact-tag {
-    padding: 2px 8px; border-radius: 4px; border: 1px solid rgba(255,255,255,.35);
-    font-size: 11.5px; font-weight: 700; color: #fff;
+  .md-title {
+    margin: 0; font-family: var(--font-display); font-size: 26px; font-weight: 700;
+    line-height: 1.22; color: var(--text);
   }
-  .md-fact-link {
-    color: #7dd3fc; text-decoration: none; font-weight: 600;
+  .md-year { font-family: var(--font-sans); font-size: 15px; font-weight: 500; color: var(--muted); margin-left: 6px; }
+  .md-subline {
+    margin-top: 5px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    font-size: 12.5px; color: var(--muted);
   }
-  .md-fact-link:hover { text-decoration: underline; color: #bae6fd; }
-  .md-score-row {
-    margin-top: 16px; display: flex; align-items: center; gap: 18px; flex-wrap: wrap;
-  }
-  .md-score-box { display: inline-flex; align-items: center; gap: 10px; }
-  .md-score-lbl { font-size: 13px; font-weight: 700; line-height: 1.25; color: #fff; }
-  .md-hero-pills { display: flex; flex-wrap: wrap; gap: 8px; }
-  .md-hero-pill {
-    padding: 6px 12px; border-radius: 999px; background: rgba(255,255,255,.12);
-    border: 1px solid rgba(255,255,255,.16); font-size: 12.5px; color: rgba(255,255,255,.92);
-  }
-  .md-hero-pill strong { color: #fff; }
-  .md-overview-title {
-    margin: 16px 0 5px; font-size: 14px; font-weight: 700; color: rgba(255,255,255,.94);
+  .md-tmdb-link { color: var(--accent); text-decoration: none; font-weight: 600; }
+  .md-tmdb-link:hover { text-decoration: underline; }
+  .md-chips {
+    margin-top: 12px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
   }
   .md-overview {
-    margin: 0; font-size: 13.5px; line-height: 1.62; color: rgba(255,255,255,.84);
+    margin: 12px 0 0; font-size: 13px; line-height: 1.65; color: var(--text-2);
     max-height: 88px; overflow-y: auto;
   }
-  .md-content { padding: 22px 28px 28px; background: #fff; }
+  .md-stats {
+    margin-top: 14px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+  }
+  .md-stat-box {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 5px;
+    padding: 8px 10px;
+  }
+  .md-stat-box .k { font-size: 11px; color: var(--muted); }
+  .md-stat-box .v { font-size: 14px; font-weight: 700; color: var(--text); margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .md-body { padding: 22px 28px 28px; background: var(--surface); }
   .md-section-hd {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     margin: 0 0 14px; flex-wrap: wrap;
   }
-  .md-section-hd h3 { margin: 0; font-size: 17px; font-weight: 800; color: var(--tmdb-navy); }
+  .md-section-hd h3 {
+    margin: 0; font-family: var(--font-display); font-size: 18px; font-weight: 700; color: var(--text);
+  }
 
-  /* ---- Version & Episode Cards (TMDB White Surface) ---- */
+  /* ---- Version & Episode Cards ---- */
   .ver-list { display: flex; flex-direction: column; gap: 10px; }
   .ver-item {
-    background: #fff; border: 1px solid var(--border); border-left: 4px solid #cbd5e1;
-    border-radius: 8px; padding: 12px 14px; box-shadow: 0 1px 4px rgba(0,0,0,.04);
+    background: var(--surface-2); border: 1px solid var(--border); border-left: 3px solid #d6cec0;
+    border-radius: 6px; padding: 12px 14px;
   }
-  .ver-item.is-online { border-left-color: var(--tmdb-green); }
+  .ver-item.is-online { border-left-color: var(--good); }
   .ver-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-  .ver-name { font-size: 13.5px; font-weight: 700; word-break: break-all; color: var(--text); }
+  .ver-name { font-size: 13px; font-weight: 700; word-break: break-all; color: var(--text); }
   .ver-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; }
   .holders-row {
     display: flex; flex-wrap: wrap; gap: 7px; align-items: center;
-    margin-top: 10px; padding-top: 9px; border-top: 1px dashed #e2e8f0;
+    margin-top: 10px; padding-top: 9px; border-top: 1px dashed var(--border);
   }
   .holder-chip {
-    display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 999px;
-    font-size: 12px; font-weight: 600; background: var(--surface-soft);
-    border: 1px solid #dbe3ec; color: var(--tmdb-navy); cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 600; background: var(--surface);
+    border: 1px solid var(--border); color: var(--text); cursor: pointer;
   }
-  .holder-chip:hover { border-color: var(--tmdb-cyan); background: #eff9fd; color: #0284c7; }
-  .holder-chip .dot { margin-right: 0; width: 7px; height: 7px; }
+  .holder-chip:hover { border-color: var(--accent); color: var(--accent); background: #fff; }
 
   .season-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
   .season-tab {
-    border: 1px solid var(--tmdb-navy); border-radius: 999px; padding: 6px 15px;
-    font-size: 13px; font-weight: 700; color: var(--tmdb-navy); background: #fff;
+    border: 1px solid var(--border); border-radius: 6px; padding: 6px 14px;
+    font-size: 12.5px; font-weight: 600; color: var(--text-2); background: var(--surface);
     cursor: pointer; user-select: none; transition: all .15s;
   }
-  .season-tab:hover { background: rgba(3,37,65,.06); }
-  .season-tab.active { background: var(--tmdb-navy); color: #fff; }
-  .season-tab.active .sub { color: rgba(255,255,255,.78); }
+  .season-tab:hover { border-color: var(--accent); color: var(--accent); }
+  .season-tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .season-tab.active .sub { color: rgba(255,255,255,.82); }
 
   .ep-card {
-    background: #fff; border: 1px solid var(--border); border-radius: 10px;
-    margin-bottom: 12px; overflow: hidden; box-shadow: 0 2px 6px rgba(0,0,0,.04);
+    background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+    margin-bottom: 12px; overflow: hidden;
   }
   .ep-hd {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 10px 14px; background: var(--surface-soft); border-bottom: 1px solid var(--border);
+    padding: 10px 14px; background: var(--surface-2); border-bottom: 1px solid var(--border);
     flex-wrap: wrap;
   }
   .ep-code {
-    display: inline-block; padding: 2px 9px; border-radius: 6px;
-    background: var(--tmdb-navy); color: #fff; font-weight: 800; font-size: 12.5px;
+    display: inline-block; padding: 2px 8px; border-radius: 4px;
+    background: var(--text); color: #fff; font-weight: 700; font-size: 12px;
   }
   .ep-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
 
-  /* ---- Detail Stats & Inner Tabs (Node Modal) ---- */
+  /* ---- Node Detail Modal Stats & Tabs ---- */
   .detail-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 18px; }
-  .detail-stat { background: var(--surface-soft); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .detail-stat { background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; padding: 12px 14px; }
   .detail-stat .k { color: var(--muted); font-size: 12px; font-weight: 600; }
-  .detail-stat .v { font-size: 18px; font-weight: 800; margin-top: 4px; color: var(--tmdb-navy); }
+  .detail-stat .v { font-size: 18px; font-weight: 800; margin-top: 4px; color: var(--text); font-variant-numeric: tabular-nums; }
   .inner-tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
   .inner-tab {
-    padding: 7px 14px; border-radius: 999px; border: 1px solid #cbd5e1;
-    background: #fff; color: var(--text-2); font-size: 13px; font-weight: 700; cursor: pointer;
+    padding: 6px 14px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--surface); color: var(--text-2); font-size: 12.5px; font-weight: 600; cursor: pointer;
   }
-  .inner-tab.active { background: var(--tmdb-navy); border-color: var(--tmdb-navy); color: #fff; }
+  .inner-tab:hover { border-color: var(--accent); color: var(--accent); }
+  .inner-tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
 
-  @media (max-width: 720px) {
-    .tmdb-nav-inner { padding: 8px 14px; }
-    .tmdb-hero-inner { padding: 24px 16px 22px; }
-    .hero-title { font-size: 26px; }
-    .hero-sub { font-size: 14.5px; }
-    .main-wrap { padding: 18px 14px 56px; }
-    .poster-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 12px; }
-    .md-hero-grid { flex-direction: column; }
-    .md-poster { width: 128px; }
-    .md-info { padding-right: 0; }
-    .md-content { padding: 16px; }
+  @media (max-width: 780px) {
+    .gallery-header, .gallery-strip { padding-left: 14px; padding-right: 14px; }
+    .gallery-main { padding: 18px 14px 56px; }
+    .gallery-intro h1 { font-size: 24px; }
+    .poster-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 12px; }
+    .search-form input { min-width: 150px; }
+    .md-head { flex-direction: column; padding: 18px; }
+    .md-poster-frame { width: 120px; }
+    .md-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .md-body { padding: 16px; }
   }
 </style>
 </head>
 <body>
 
-<nav class="tmdb-nav">
-  <div class="tmdb-nav-inner">
-    <div class="nav-left">
-      <div class="brand-wrap" onclick="switchTab('resources')" title="返回片库海报墙">
-        <span class="brand-text">HEXPOOL</span>
-        <span class="brand-pill" aria-hidden="true"></span>
+<header class="gallery-header">
+  <div class="gallery-header-inner">
+    <div class="header-left">
+      <div class="gallery-brand" onclick="switchTab('resources')" title="返回片库画廊">
+        <span class="hex-mark" aria-hidden="true">
+          <svg viewBox="0 0 36 36" fill="none">
+            <defs><linearGradient id="hx_nav" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#c85a32"/><stop offset="100%" stop-color="#9a3412"/></linearGradient></defs>
+            <polygon points="18,2 32,10 32,26 18,34 4,26 4,10" stroke="url(#hx_nav)" stroke-width="2.5" fill="url(#hx_nav)" fill-opacity="0.14"/>
+            <polygon points="18,10 25,14 25,22 18,26 11,22 11,14" fill="url(#hx_nav)"/>
+          </svg>
+        </span>
+        <span class="gallery-title">HexPool 片库志</span>
       </div>
-      <div class="nav-links">
-        <button type="button" class="nav-link active" data-tab="resources" onclick="switchTab('resources')">片库海报墙</button>
+      <nav class="gallery-nav">
+        <button type="button" class="nav-link active" data-tab="resources" onclick="switchTab('resources')">片库画廊</button>
         <button type="button" class="nav-link" data-tab="nodes" onclick="switchTab('nodes')">成员节点 <span id="navPendingBadge" class="nav-badge" style="display:none">0</span></button>
         <button type="button" class="nav-link" data-tab="invites" onclick="switchTab('invites')">邀请码</button>
         <button type="button" class="nav-link" data-tab="audits" onclick="switchTab('audits')">算签审计</button>
-      </div>
+      </nav>
     </div>
-    <div class="nav-right">
-      <span class="nav-user" id="userTag">admin</span>
-      <button type="button" class="nav-btn accent" onclick="openTmdbModal()">TMDB 设置</button>
-      <button type="button" class="nav-btn" onclick="refreshAll()">刷新</button>
-      <button type="button" class="nav-btn" onclick="openPwdModal()">修改密码</button>
-      <button type="button" class="nav-btn danger" onclick="logout()">退出</button>
-    </div>
-  </div>
-</nav>
-
-<section class="tmdb-hero" id="tmdbHero">
-  <div class="tmdb-hero-bg" id="heroBg"></div>
-  <div class="tmdb-hero-inner">
-    <h1 class="hero-title">欢迎来到 HexPool。</h1>
-    <p class="hero-sub">私密共享片库控制台 · 零 Cookie 中转 · 自动按影视作品归整多版本与在线节点。</p>
-    <form class="hero-search-form" onsubmit="event.preventDefault(); submitHeroSearch();">
-      <input id="heroSearchInput" type="text" placeholder="搜索电影、剧集、TMDB ID、文件名或 SHA1..." />
-      <button type="button" id="heroClearBtn" class="hero-search-clear" style="display:none" onclick="clearResSearch()">清空</button>
-      <button type="submit" class="hero-search-btn">搜索</button>
-    </form>
-    <div class="hero-metrics">
-      <div class="hero-metric clickable" onclick="switchTab('resources')"><span>共享影视</span><strong id="mTitles">-</strong><span>部</span></div>
-      <div class="hero-metric clickable" onclick="switchTab('resources')"><span>唯一文件</span><strong id="mRes">-</strong><span>个</span></div>
-      <div class="hero-metric clickable" onclick="switchTab('nodes')"><span>在线 / 节点</span><strong id="mNodes">-</strong></div>
-      <div class="hero-metric"><span>持有副本</span><strong id="mHolders">-</strong><span>条</span></div>
-      <div class="hero-metric clickable" id="mUnmatchedChip" style="display:none" onclick="openUnmatchedFromHero()"><span>未识别</span><strong id="mUnmatched">0</strong></div>
-      <div class="hero-metric clickable" id="mPendingChip" style="display:none" onclick="switchTab('nodes')"><span>待审批节点</span><strong id="mPending">0</strong></div>
+    <div class="header-right">
+      <span class="user-tag" id="userTag">admin</span>
+      <button type="button" class="sm" onclick="openTmdbModal()">TMDB 设置</button>
+      <button type="button" class="sm primary" onclick="refreshAll()">刷新数据</button>
+      <button type="button" class="sm ghost" onclick="openPwdModal()">修改密码</button>
+      <button type="button" class="sm danger" onclick="logout()">退出</button>
     </div>
   </div>
-</section>
+</header>
 
-<main class="main-wrap">
+<div class="gallery-strip">
+  <div class="gallery-strip-inner">
+    <div class="gallery-stats-inline">
+      <span class="strip-metric clickable" onclick="switchTab('nodes')">
+        <span class="dot on tight" id="stripOnlineDot"></span>在线节点 <strong id="mNodes">-</strong>
+      </span>
+      <span class="strip-metric clickable" onclick="switchTab('resources')">收录影视 <strong id="mTitles">-</strong> 部</span>
+      <span class="strip-metric clickable" onclick="switchTab('resources')">唯一片源 <strong id="mRes">-</strong> 个</span>
+      <span class="strip-metric">持有副本 <strong id="mHolders">-</strong> 条</span>
+      <span class="strip-metric clickable" id="mUnmatchedChip" style="display:none" onclick="openUnmatchedFromStrip()">未识别 <strong id="mUnmatched">0</strong> 个</span>
+      <span class="strip-metric clickable alert" id="mPendingChip" style="display:none" onclick="switchTab('nodes')">待审批 <strong id="mPending">0</strong> 个</span>
+    </div>
+    <span class="strip-note">审批制 · 零 Cookie 中转</span>
+  </div>
+</div>
+
+<main class="gallery-main">
   <div id="msg" class="msg"></div>
   <div id="panel">正在加载网关数据...</div>
 </main>
@@ -769,12 +758,12 @@ const adminConsoleHTML = `<!DOCTYPE html>
       <button type="button" id="tmdbSyncBtn" onclick="syncTmdbNow()">立即补全海报</button>
       <span style="flex:1"></span>
       <button type="button" onclick="closeTmdbModal()">关闭</button>
-      <button class="tmdb-grad" type="submit" id="tmdbSaveBtn">保存设置</button>
+      <button class="primary" type="submit" id="tmdbSaveBtn">保存设置</button>
     </div>
   </form>
 </div>
 
-<!-- Media Wall Detail Modal (TMDB Official Detail Style) -->
+<!-- Media Detail Modal (Editorial Split Style) -->
 <div class="modal-bg" id="mediaDetailModal" onclick="if(event.target===this)closeMediaDetail()">
   <div class="modal modal-lg" role="dialog" aria-modal="true" aria-label="影视详情">
     <div class="modal-body" id="mdBody">
@@ -788,14 +777,14 @@ const adminConsoleHTML = `<!DOCTYPE html>
   <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="ndTitle">
     <div class="modal-hd">
       <div class="modal-hd-title">
-        <span id="ndDot" class="dot"></span>
+        <span id="ndDot" class="dot tight"></span>
         <h2 id="ndTitle">节点详情</h2>
         <span id="ndStatus" class="pill"></span>
         <span id="ndId" class="sub mono"></span>
       </div>
       <div class="row-actions">
-        <button type="button" class="nav-btn" id="ndRefreshBtn" onclick="reloadNodeDetail()">刷新</button>
-        <button type="button" class="nav-btn" onclick="closeNodeDetail()">关闭</button>
+        <button type="button" class="sm" id="ndRefreshBtn" onclick="reloadNodeDetail()">刷新</button>
+        <button type="button" class="sm" onclick="closeNodeDetail()">关闭</button>
       </div>
     </div>
     <div class="modal-body padded" id="ndBody">正在加载节点详情...</div>
@@ -877,22 +866,6 @@ function clearWallAutoPoll() {
     resState.autoPollTimer = null;
   }
 }
-function syncHeroSearchUI() {
-  const inp = document.getElementById('heroSearchInput');
-  const clr = document.getElementById('heroClearBtn');
-  if (inp && document.activeElement !== inp) inp.value = resState.q || '';
-  if (clr) clr.style.display = resState.q ? '' : 'none';
-}
-function updateHeroBackdrop() {
-  const bg = document.getElementById('heroBg');
-  if (!bg) return;
-  const firstWithBg = (resState.wallItems || []).find(x => x.backdrop_path) || (resState.wallItems || []).find(x => x.poster_path);
-  if (firstWithBg) {
-    const p = firstWithBg.backdrop_path || firstWithBg.poster_path;
-    const base = firstWithBg.backdrop_path ? buildBackdropUrl(resState.posterBaseUrl, p) : buildPosterUrl(resState.posterBaseUrl, p);
-    bg.style.backgroundImage = 'url("' + base.replace(/"/g, '') + '")';
-  }
-}
 async function refreshAll() {
   try {
     const [me, ov, nodes, invites, audits] = await Promise.all([
@@ -904,10 +877,14 @@ async function refreshAll() {
     ]);
     document.getElementById('userTag').textContent = me.username || 'admin';
     cache = { overview: ov, nodes: nodes.items || [], invites: invites.items || [], audits: audits.items || [] };
+    const onlineNodes = Number(ov.online_nodes || 0);
+    const approvedNodes = Number(ov.approved_nodes || 0);
     document.getElementById('mTitles').textContent = ov.total_titles ?? 0;
     document.getElementById('mRes').textContent = ov.total_resources ?? 0;
-    document.getElementById('mNodes').textContent = (ov.online_nodes ?? 0) + ' / ' + (ov.approved_nodes ?? 0);
+    document.getElementById('mNodes').textContent = onlineNodes + ' / ' + approvedNodes;
     document.getElementById('mHolders').textContent = ov.total_holders ?? 0;
+    const onlineDot = document.getElementById('stripOnlineDot');
+    if (onlineDot) onlineDot.className = 'dot tight ' + (onlineNodes > 0 ? 'on' : '');
 
     const unmatched = Number(ov.unmatched_resources || 0);
     resState.unmatchedCount = unmatched;
@@ -938,7 +915,6 @@ async function refreshAll() {
 
 async function loadResourcesTab(silent) {
   clearWallAutoPoll();
-  syncHeroSearchUI();
   const seq = ++resState.seq;
   if (!silent) {
     resState.loading = true;
@@ -982,7 +958,6 @@ async function loadResourcesTab(silent) {
     resState.tmdbConfigured = Boolean(data.tmdb_configured);
     resState.pendingMetadata = Number(data.pending_metadata_count || 0);
     resState.loading = false;
-    updateHeroBackdrop();
     if (currentTab === 'resources') render();
 
     if (currentTab === 'resources' && resState.tmdbConfigured && resState.pendingMetadata > 0 && resState.autoPollCount < 3) {
@@ -1001,18 +976,14 @@ async function loadResourcesTab(silent) {
   }
 }
 
-function submitHeroSearch() {
-  const el = document.getElementById('heroSearchInput');
+function submitResSearch() {
+  const el = document.getElementById('resSearchInput');
   resState.q = el ? el.value.trim() : '';
   resState.page = 1;
   resState.autoPollCount = 0;
-  if (currentTab !== 'resources') {
-    currentTab = 'resources';
-    document.querySelectorAll('.nav-link').forEach(x => x.classList.toggle('active', x.dataset.tab === 'resources'));
-  }
   loadResourcesTab();
 }
-function openUnmatchedFromHero() {
+function openUnmatchedFromStrip() {
   resState.mediaType = 'unmatched';
   resState.page = 1;
   if (currentTab !== 'resources') {
@@ -1052,7 +1023,6 @@ function clearResSearch() {
   resState.q = '';
   resState.page = 1;
   resState.autoPollCount = 0;
-  syncHeroSearchUI();
   loadResourcesTab();
 }
 function goResPage(p) {
@@ -1306,47 +1276,22 @@ function copySha1(sha) {
     showMsg('SHA1: ' + sha, true);
   }
 }
-function renderScoreRing(voteAvg, sizeClass) {
-  const hasScore = Number(voteAvg) > 0;
-  const pct = hasScore ? Math.max(0, Math.min(100, Math.round(Number(voteAvg) * 10))) : 0;
-  let fg = '#666666';
-  let track = '#334155';
-  if (hasScore) {
-    if (pct >= 70) { fg = '#21d07a'; track = '#204529'; }
-    else if (pct >= 40) { fg = '#d2d531'; track = '#423d0f'; }
-    else { fg = '#db2360'; track = '#571435'; }
-  }
-  const bg = hasScore
-    ? ('conic-gradient(' + fg + ' ' + (pct * 3.6) + 'deg, ' + track + ' 0deg)')
-    : ('conic-gradient(' + track + ' 360deg, ' + track + ' 0deg)');
-  const label = hasScore ? (pct + '<sup>%</sup>') : 'NR';
-  const cls = 'score-ring' + (sizeClass ? (' ' + sizeClass) : '');
-  const titleAttr = hasScore ? ('TMDB 评分 ' + Number(voteAvg).toFixed(1) + ' / 10') : '暂无 TMDB 评分';
-  return '<div class="' + cls + '" title="' + esc(titleAttr) + '">' +
-    '<div class="score-ring-track" style="background:' + bg + '">' +
-      '<div class="score-ring-inner">' + label + '</div>' +
-    '</div>' +
-  '</div>';
-}
 function buildPosterUrl(base, path) {
   if (!path) return '';
   const cleanBase = String(base || 'https://image.tmdb.org/t/p/w342').replace(/\/+$/, '');
   const cleanPath = String(path).startsWith('/') ? String(path) : ('/' + String(path));
   return cleanBase + cleanPath;
 }
-function buildBackdropUrl(base, path) {
-  if (!path) return '';
-  let cleanBase = String(base || 'https://image.tmdb.org/t/p/w342').replace(/\/+$/, '');
-  cleanBase = cleanBase.replace(/\/t\/p\/[^/]+$/i, '/t/p/w1280');
-  const cleanPath = String(path).startsWith('/') ? String(path) : ('/' + String(path));
-  return cleanBase + cleanPath;
-}
 function renderPosterFallbackHTML(mediaType, title, tmdbId) {
   const isTv = mediaType === 'tv';
-  return '<div class="poster-fallback ' + (isTv ? 'tv' : '') + '">' +
+  return '<div class="poster-fallback">' +
+    '<svg class="poster-fallback-hex" viewBox="0 0 36 36" fill="none" aria-hidden="true">' +
+      '<polygon points="18,2 32,10 32,26 18,34 4,26 4,10" stroke="#c85a32" stroke-width="1.6" fill="#c85a32" fill-opacity="0.08"/>' +
+      '<polygon points="18,10 25,14 25,22 18,26 11,22 11,14" stroke="#c85a32" stroke-width="1.2" fill="none"/>' +
+    '</svg>' +
     '<span class="poster-fallback-badge">' + (isTv ? 'TV SERIES' : 'MOVIE') + '</span>' +
     '<div class="poster-fallback-title">' + esc(title || ('TMDB #' + tmdbId)) + '</div>' +
-    (tmdbId ? '<div style="font-size:11px;opacity:.72" class="mono">TMDB #' + esc(tmdbId) + '</div>' : '') +
+    (tmdbId ? '<div class="poster-fallback-id mono">TMDB #' + esc(tmdbId) + '</div>' : '') +
   '</div>';
 }
 function renderLastSeen(n) {
@@ -1415,10 +1360,10 @@ function renderAuditRows(items, peerRole) {
   }).join('');
 }
 
-/* ---- Media Detail Modal (TMDB Official Style) ---- */
+/* ---- Media Detail Modal (Editorial Split Layout) ---- */
 function renderVersionCard(f) {
   const badges = [];
-  if (f.quality) badges.push('<span class="pill info">' + esc(f.quality) + '</span>');
+  if (f.quality) badges.push('<span class="pill accent">' + esc(f.quality) + '</span>');
   if (f.source) badges.push('<span class="pill muted">' + esc(f.source) + '</span>');
   if (f.video_codec) badges.push('<span class="pill muted">' + esc(f.video_codec) + '</span>');
   badges.push('<span class="pill ' + (f.online_holders_count > 0 ? 'ok' : 'muted') + '">在线 ' + (f.online_holders_count || 0) + ' / ' + (f.total_holders_count || 0) + ' 节点</span>');
@@ -1428,7 +1373,7 @@ function renderVersionCard(f) {
   }
   const holders = (f.holders || []).map(h =>
     '<button type="button" class="holder-chip" title="点击查看节点详情 · 上传于 ' + esc(fmtDateTime(h.uploaded_at)) + '" onclick="openNodeDetail(\'' + esc(h.node_id) + '\',\'resources\')">' +
-      '<span class="dot ' + (h.online ? 'on' : '') + '"></span>' +
+      '<span class="dot tight ' + (h.online ? 'on' : '') + '"></span>' +
       '<span>' + esc(h.node_name || h.node_id) + '</span>' +
     '</button>'
   ).join('');
@@ -1455,15 +1400,16 @@ function renderMediaDetailModal() {
   modal.className = 'modal-bg show';
   if (mediaDetailState.loading && !mediaDetailState.data) {
     body.innerHTML =
-      '<div class="md-hero-banner"><div class="md-hero-scrim" style="min-height:160px;display:flex;align-items:center;justify-content:space-between">' +
-        '<div><h2 class="md-title" style="font-size:20px">正在加载影视详情...</h2><div style="margin-top:6px;opacity:.75" class="mono">TMDB #' + esc(mediaDetailState.tmdbId) + '</div></div>' +
-        '<button type="button" class="nav-btn" onclick="closeMediaDetail()">关闭</button>' +
-      '</div></div>';
+      '<div class="modal-hd">' +
+        '<div><h2>正在加载影视详情...</h2><div class="sub mono">TMDB #' + esc(mediaDetailState.tmdbId) + '</div></div>' +
+        '<button type="button" class="sm" onclick="closeMediaDetail()">关闭</button>' +
+      '</div>' +
+      '<div style="padding:36px;text-align:center" class="sub">正在拉取该作品的版本与持有人明细...</div>';
     return;
   }
   if (mediaDetailState.error) {
     body.innerHTML =
-      '<div class="modal-hd"><h2>加载失败</h2><button type="button" class="nav-btn" onclick="closeMediaDetail()">关闭</button></div>' +
+      '<div class="modal-hd"><h2>加载失败</h2><button type="button" class="sm" onclick="closeMediaDetail()">关闭</button></div>' +
       '<div style="padding:24px"><div class="msg show err">' + esc(mediaDetailState.error) + '</div></div>';
     return;
   }
@@ -1475,22 +1421,26 @@ function renderMediaDetailModal() {
   const m = d.media;
   const isTv = m.media_type === 'tv';
   const posterUrl = buildPosterUrl(d.poster_base_url, m.poster_path);
-  const bgPath = m.backdrop_path || m.poster_path;
-  const bgUrl = bgPath ? (m.backdrop_path ? buildBackdropUrl(d.poster_base_url, bgPath) : buildPosterUrl(d.poster_base_url, bgPath)) : '';
   const posterHtml = posterUrl
     ? ('<img src="' + esc(posterUrl) + '" alt="' + esc(m.title) + '" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'flex\'" /><div style="display:none;position:absolute;inset:0">' + renderPosterFallbackHTML(m.media_type, m.title, m.tmdb_id) + '</div>')
     : renderPosterFallbackHTML(m.media_type, m.title, m.tmdb_id);
 
   const tmdbHref = 'https://www.themoviedb.org/' + (isTv ? 'tv/' : 'movie/') + m.tmdb_id;
   const origPart = (m.original_title && m.original_title !== m.title) ? ('<span>' + esc(m.original_title) + '</span><span>·</span>') : '';
-  const qualTags = (m.qualities || []).map(q => '<span class="md-fact-tag">' + esc(q) + '</span>').join('');
+  const ratingChip = Number(m.vote_average) > 0
+    ? '<span class="pill accent">★ ' + Number(m.vote_average).toFixed(1) + '</span>'
+    : '<span class="pill muted">暂无评分</span>';
+  const onlineChip = m.online_holders > 0
+    ? '<span class="pill ok"><span class="dot on tight"></span>在线 ' + m.online_holders + ' / ' + (m.total_holders || 0) + ' 节点</span>'
+    : '<span class="pill muted"><span class="dot tight"></span>离线 · ' + (m.total_holders || 0) + ' 节点</span>';
+  const qualChips = (m.qualities || []).map(q => '<span class="pill muted">' + esc(q) + '</span>').join('');
   const overviewText = m.overview
     ? esc(m.overview)
-    : (!d.tmdb_configured ? '尚未配置 TMDB API Key，配置后可自动拉取中文简介、高清背景图与评分。' : '暂无 TMDB 中文简介。');
+    : (!d.tmdb_configured ? '尚未配置 TMDB API Key，配置后可自动拉取中文简介、高清海报与评分。' : '暂无 TMDB 中文简介。');
 
   const countSummary = isTv
-    ? ((m.season_count || 0) + ' 季 · ' + (m.episode_count || 0) + ' 集 · ' + (m.file_count || 0) + ' 文件')
-    : ((m.file_count || 0) + ' 个不同版本 (SHA1)');
+    ? ((m.season_count || 0) + ' 季 · ' + (m.episode_count || 0) + ' 集')
+    : ((m.file_count || 0) + ' 个版本');
 
   let contentHtml = '';
   if (isTv && d.seasons && d.seasons.length > 0) {
@@ -1537,42 +1487,34 @@ function renderMediaDetailModal() {
   }
 
   body.innerHTML =
-    '<div class="md-hero-banner">' +
-      (bgUrl ? '<div class="md-hero-backdrop" style="background-image:url(\'' + esc(bgUrl) + '\')"></div>' : '') +
-      '<div class="md-hero-top-actions">' +
-        '<button type="button" class="nav-btn" id="mdRefreshBtn" onclick="reloadMediaDetail()">刷新</button>' +
-        '<button type="button" class="nav-btn" onclick="closeMediaDetail()">关闭</button>' +
-      '</div>' +
-      '<div class="md-hero-scrim">' +
-        '<div class="md-hero-grid">' +
-          '<div class="md-poster">' + posterHtml + '</div>' +
-          '<div class="md-info">' +
+    '<div class="md-head">' +
+      '<div class="md-poster-frame"><div class="md-poster">' + posterHtml + '</div></div>' +
+      '<div class="md-info">' +
+        '<div class="md-title-row">' +
+          '<div>' +
             '<h2 class="md-title">' + esc(m.title) + (m.year ? ('<span class="md-year">(' + m.year + ')</span>') : '') + '</h2>' +
-            '<div class="md-facts">' +
-              '<span class="md-fact-tag">' + (isTv ? '剧集 TV' : '电影 MOVIE') + '</span>' +
-              qualTags +
+            '<div class="md-subline">' +
+              '<span class="gallery-stamp">' + (isTv ? '剧集 TV' : '电影 MOVIE') + '</span>' +
               origPart +
-              '<a class="md-fact-link" href="' + esc(tmdbHref) + '" target="_blank" rel="noopener noreferrer">TMDB #' + m.tmdb_id + ' ↗</a>' +
+              '<a class="md-tmdb-link mono" href="' + esc(tmdbHref) + '" target="_blank" rel="noopener noreferrer">TMDB #' + m.tmdb_id + ' ↗</a>' +
             '</div>' +
-            '<div class="md-score-row">' +
-              '<div class="md-score-box">' +
-                renderScoreRing(m.vote_average, 'lg') +
-                '<div class="md-score-lbl">TMDB<br/>用户评分</div>' +
-              '</div>' +
-              '<div class="md-hero-pills">' +
-                '<span class="md-hero-pill">片源 <strong>' + esc(countSummary) + '</strong></span>' +
-                '<span class="md-hero-pill">体积 <strong>' + fmtBytes(m.total_size || 0) + '</strong></span>' +
-                '<span class="md-hero-pill">在线文件 <strong>' + (m.online_files || 0) + ' / ' + (m.file_count || 0) + '</strong></span>' +
-                '<span class="md-hero-pill">共享节点 <strong>' + (m.online_holders || 0) + ' / ' + (m.total_holders || 0) + '</strong></span>' +
-              '</div>' +
-            '</div>' +
-            '<div class="md-overview-title">剧情简介</div>' +
-            '<p class="md-overview">' + overviewText + '</p>' +
           '</div>' +
+          '<div class="row-actions">' +
+            '<button type="button" class="sm" id="mdRefreshBtn" onclick="reloadMediaDetail()">刷新</button>' +
+            '<button type="button" class="sm" onclick="closeMediaDetail()">关闭</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="md-chips">' + ratingChip + onlineChip + qualChips + '</div>' +
+        '<p class="md-overview">' + overviewText + '</p>' +
+        '<div class="md-stats">' +
+          '<div class="md-stat-box"><div class="k">归整片源</div><div class="v">' + esc(countSummary) + '</div></div>' +
+          '<div class="md-stat-box"><div class="k">在线可用文件</div><div class="v">' + (m.online_files || 0) + ' / ' + (m.file_count || 0) + '</div></div>' +
+          '<div class="md-stat-box"><div class="k">累计体积</div><div class="v">' + fmtBytes(m.total_size || 0) + '</div></div>' +
+          '<div class="md-stat-box"><div class="k">持有节点</div><div class="v">' + (m.online_holders || 0) + ' / ' + (m.total_holders || 0) + '</div></div>' +
         '</div>' +
       '</div>' +
     '</div>' +
-    '<div class="md-content">' + contentHtml + '</div>';
+    '<div class="md-body">' + contentHtml + '</div>';
 }
 function selectMediaSeason(sn) {
   mediaDetailState.season = sn;
@@ -1632,7 +1574,7 @@ function renderNodeDetailModal() {
   if (n && n.apply_ip) metaParts.push('IP ' + n.apply_ip);
   if (n && n.created_at) metaParts.push('创建于 ' + fmtDateTime(n.created_at));
   idEl.textContent = metaParts.join(' · ');
-  dotEl.className = 'dot ' + (n && n.online ? 'on' : '');
+  dotEl.className = 'dot tight ' + (n && n.online ? 'on' : '');
   statusEl.className = 'pill ' + (n ? esc(n.status) : '');
   statusEl.textContent = n ? n.status : '';
   if (detailState.loading && !detailState.data) {
@@ -1732,39 +1674,57 @@ document.addEventListener('keydown', (ev) => {
   if (document.getElementById('pwdModal').classList.contains('show')) { closePwdModal(); }
 });
 
-/* ---- Resources Tab Renderer (TMDB Official Style Poster Wall + File List) ---- */
+/* ---- Resources Tab Renderer (Editorial Gallery Poster Wall + File List) ---- */
 function renderResourcesPanel() {
   const useListMode = resState.view === 'list' || resState.mediaType === 'unmatched';
   const unmatchedLabel = resState.unmatchedCount > 0 ? ('未识别 (' + resState.unmatchedCount + ')') : '未识别';
   const heading = useListMode
     ? (resState.mediaType === 'unmatched' ? '未识别 TMDB 文件' : '片库文件明细')
-    : (resState.q ? ('搜索结果：「' + resState.q + '」') : '热门共享片库');
+    : (resState.q ? ('片库检索：「' + resState.q + '」') : '共享片库画廊');
+  const subtitle = useListMode
+    ? (resState.mediaType === 'unmatched'
+      ? '以下文件暂未携带 TMDB 编号，已按唯一 SHA1 去重列示；点击 SHA1 可快速复制。'
+      : '按唯一 SHA1 展示池内所有去重文件，点击作品名可直接展开海报与多版本详情。')
+    : '以策展陈列的方式归整多节点 4K / 1080P 片源，点击装裱海报即可展开版本与持有人明细。';
+  const totalCountBadge = useListMode
+    ? ('共 ' + Number(resState.listTotal || 0).toLocaleString('zh-CN') + ' 个文件')
+    : ('共 ' + Number(resState.wallTotal || 0).toLocaleString('zh-CN') + ' 部作品');
 
-  const sectionBarHtml =
-    '<div class="section-bar">' +
-      '<div class="section-left">' +
-        '<h2 class="section-title">' + esc(heading) + '</h2>' +
-        '<div class="tmdb-pill-group">' +
-          '<button type="button" class="' + (resState.mediaType === 'all' ? 'active' : '') + '" onclick="setResMediaType(\'all\')"><span>全部</span></button>' +
-          '<button type="button" class="' + (resState.mediaType === 'movie' ? 'active' : '') + '" onclick="setResMediaType(\'movie\')"><span>电影</span></button>' +
-          '<button type="button" class="' + (resState.mediaType === 'tv' ? 'active' : '') + '" onclick="setResMediaType(\'tv\')"><span>剧集</span></button>' +
-          '<button type="button" class="' + (resState.mediaType === 'unmatched' ? 'active' : '') + '" onclick="setResMediaType(\'unmatched\')"><span>' + esc(unmatchedLabel) + '</span></button>' +
+  const introHtml =
+    '<div class="gallery-intro">' +
+      '<div><h1>' + esc(heading) + '</h1><p>' + esc(subtitle) + '</p></div>' +
+      '<div class="intro-actions"><span class="pill accent">' + esc(totalCountBadge) + '</span></div>' +
+    '</div>';
+
+  const filterBarHtml =
+    '<div class="filter-bar">' +
+      '<div class="filter-left">' +
+        '<div class="seg-ctrl">' +
+          '<button type="button" class="' + (resState.mediaType === 'all' ? 'active' : '') + '" onclick="setResMediaType(\'all\')">全部</button>' +
+          '<button type="button" class="' + (resState.mediaType === 'movie' ? 'active' : '') + '" onclick="setResMediaType(\'movie\')">电影</button>' +
+          '<button type="button" class="' + (resState.mediaType === 'tv' ? 'active' : '') + '" onclick="setResMediaType(\'tv\')">剧集</button>' +
+          '<button type="button" class="' + (resState.mediaType === 'unmatched' ? 'active' : '') + '" onclick="setResMediaType(\'unmatched\')">' + esc(unmatchedLabel) + '</button>' +
         '</div>' +
+        '<form class="search-form" onsubmit="event.preventDefault(); submitResSearch();">' +
+          '<input id="resSearchInput" type="text" value="' + esc(resState.q) + '" placeholder="搜片名 / TMDB ID / SHA1..." />' +
+          (resState.q ? '<button type="button" class="search-clear" onclick="clearResSearch()">清空</button>' : '') +
+          '<button type="submit" class="sm primary">搜索</button>' +
+        '</form>' +
       '</div>' +
-      '<div class="section-right">' +
-        '<div class="tmdb-pill-group">' +
-          '<button type="button" class="' + (resState.view === 'wall' && resState.mediaType !== 'unmatched' ? 'active' : '') + '" onclick="setResView(\'wall\')"><span>海报墙</span></button>' +
-          '<button type="button" class="' + (resState.view === 'list' && resState.mediaType !== 'unmatched' ? 'active' : '') + '" onclick="setResView(\'list\')"><span>文件表</span></button>' +
+      '<div class="filter-right">' +
+        '<div class="seg-ctrl">' +
+          '<button type="button" class="' + (resState.view === 'wall' && resState.mediaType !== 'unmatched' ? 'active' : '') + '" onclick="setResView(\'wall\')">海报墙</button>' +
+          '<button type="button" class="' + (resState.view === 'list' && resState.mediaType !== 'unmatched' ? 'active' : '') + '" onclick="setResView(\'list\')">文件表</button>' +
         '</div>' +
-        '<label class="check-pill ' + (resState.onlineOnly ? 'on' : '') + '"><input type="checkbox" ' + (resState.onlineOnly ? 'checked' : '') + ' onchange="setResOnlineOnly(this.checked)" /> 仅看在线</label>' +
+        '<label class="toggle-pill ' + (resState.onlineOnly ? 'on' : '') + '"><input type="checkbox" ' + (resState.onlineOnly ? 'checked' : '') + ' onchange="setResOnlineOnly(this.checked)" /> 仅看在线</label>' +
         (!useListMode ? (
-          '<select class="sort-select" onchange="setResSort(this.value)" title="排序方式">' +
+          '<select class="select-ctrl" onchange="setResSort(this.value)" title="排序方式">' +
             '<option value="updated"' + (resState.sort === 'updated' ? ' selected' : '') + '>最新入池</option>' +
             '<option value="holders"' + (resState.sort === 'holders' ? ' selected' : '') + '>持有最多</option>' +
             '<option value="files"' + (resState.sort === 'files' ? ' selected' : '') + '>文件最多</option>' +
             '<option value="size"' + (resState.sort === 'size' ? ' selected' : '') + '>体积最大</option>' +
             '<option value="year"' + (resState.sort === 'year' ? ' selected' : '') + '>上映年份</option>' +
-            '<option value="rating"' + (resState.sort === 'rating' ? ' selected' : '') + '>TMDB 评分</option>' +
+            '<option value="rating"' + (resState.sort === 'rating' ? ' selected' : '') + '>评分最高</option>' +
           '</select>'
         ) : '') +
       '</div>' +
@@ -1774,7 +1734,7 @@ function renderResourcesPanel() {
   if (!useListMode && !resState.loading && !resState.error) {
     if (!resState.tmdbConfigured && !(resState.wallItems || []).some(x => x.poster_path)) {
       bannerHtml = '<div class="wall-banner warn">' +
-        '<span>尚未配置 TMDB API Key，当前以默认封面展示。配置后将自动拉取并本地缓存海报、评分与中文简介。</span>' +
+        '<span>尚未配置 TMDB API Key，当前以默认藏书票封面展示。配置后将自动拉取并本地缓存高清海报、评分与中文简介。</span>' +
         '<button type="button" class="sm primary" onclick="openTmdbModal()">配置 TMDB</button>' +
       '</div>';
     } else if (resState.tmdbConfigured && resState.pendingMetadata > 0) {
@@ -1786,10 +1746,10 @@ function renderResourcesPanel() {
   }
 
   if (resState.error) {
-    return sectionBarHtml + '<div class="msg show err">' + esc(resState.error) + '</div>';
+    return introHtml + filterBarHtml + '<div class="msg show err">' + esc(resState.error) + '</div>';
   }
   if (resState.loading) {
-    return sectionBarHtml + '<div class="empty-box">正在加载片库数据...</div>';
+    return introHtml + filterBarHtml + '<div class="empty-box">正在加载片库数据...</div>';
   }
 
   if (useListMode) {
@@ -1805,7 +1765,7 @@ function renderResourcesPanel() {
       return '<tr>' +
         '<td>' + titleCell + '<div class="sub mono">' + esc(r.file_name) + '</div></td>' +
         '<td>' + (hasTmdb ? ('TMDB ' + r.tmdb_id + (r.season ? (' S' + String(r.season).padStart(2,'0') + 'E' + String(r.episode).padStart(2,'0')) : '')) : '<span class="pill muted">未识别</span>') + '</td>' +
-        '<td>' + (r.quality ? '<span class="pill info">' + esc(r.quality) + '</span> ' : '') + fmtBytes(r.file_size) + '</td>' +
+        '<td>' + (r.quality ? '<span class="pill accent">' + esc(r.quality) + '</span> ' : '') + fmtBytes(r.file_size) + '</td>' +
         '<td><span class="pill ' + (r.online_holders_count > 0 ? 'ok' : 'muted') + '">' + (r.online_holders_count || 0) + ' / ' + (r.total_holders_count || 0) + '</span></td>' +
         '<td class="mono"><button type="button" class="sm ghost mono" onclick="copySha1(\'' + esc(r.sha1) + '\')" title="' + esc(r.sha1) + '">' + esc(String(r.sha1 || '').slice(0, 12)) + '…</button></td>' +
       '</tr>';
@@ -1819,7 +1779,7 @@ function renderResourcesPanel() {
         '</div>' +
       '</div>'
     ) : '';
-    return sectionBarHtml +
+    return introHtml + filterBarHtml +
       '<div class="card"><div class="table-wrap"><table><thead><tr><th>资源名</th><th>TMDB / 集数</th><th>规格 / 大小</th><th>在线 / 总持有人</th><th>SHA1</th></tr></thead><tbody>' +
       (rows || '<tr><td colspan="5" class="sub">' + (resState.mediaType === 'unmatched' ? '没有未识别 TMDB 的文件' : '暂无符合条件的资源') + '</td></tr>') +
       '</tbody></table></div>' + pager + '</div>';
@@ -1831,8 +1791,8 @@ function renderResourcesPanel() {
   if (!items.length) {
     const emptyHint = resState.unmatchedCount > 0 && !resState.q && resState.mediaType === 'all'
       ? '当前没有带 TMDB ID 的影视资源，可点击上方「' + esc(unmatchedLabel) + '」查看未识别文件。'
-      : '暂无符合条件的影视作品';
-    return sectionBarHtml + bannerHtml + '<div class="empty-box">' + emptyHint + '</div>';
+      : '暂无符合筛选条件的影视作品';
+    return introHtml + filterBarHtml + bannerHtml + '<div class="empty-box">' + emptyHint + '</div>';
   }
 
   const cardsHtml = items.map(item => {
@@ -1841,35 +1801,32 @@ function renderResourcesPanel() {
     const imgHtml = posterUrl
       ? ('<img src="' + esc(posterUrl) + '" alt="' + esc(item.title) + '" loading="lazy" decoding="async" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'flex\'" /><div style="display:none;position:absolute;inset:0">' + renderPosterFallbackHTML(item.media_type, item.title, item.tmdb_id) + '</div>')
       : renderPosterFallbackHTML(item.media_type, item.title, item.tmdb_id);
-    const rightBadge = isTv
+    const countLabel = isTv
       ? ((item.season_count ? (item.season_count + '季 ') : '') + (item.episode_count > 0 ? (item.episode_count + '集') : (item.file_count + '文件')))
       : (item.file_count + ' 版本');
-    const qTags = (item.qualities || []).slice(0, 2).map(q => '<span class="qual-chip">' + esc(q) + '</span>').join('');
-    const subParts = [];
-    if (item.year) subParts.push(String(item.year));
-    subParts.push(fmtBytes(item.total_size || 0));
-    if (isTv && item.file_count > item.episode_count) subParts.push(item.file_count + ' 文件');
+    const topQual = (item.qualities && item.qualities.length) ? item.qualities[0] : '';
+    const leftSub = (item.year ? (item.year + ' · ') : '') + (isTv ? '剧集' : '电影');
+    const rightSub = Number(item.vote_average) > 0
+      ? ('<span class="p-rating">★ ' + Number(item.vote_average).toFixed(1) + '</span>')
+      : ('<span>' + fmtBytes(item.total_size || 0) + '</span>');
+    const onlineText = (item.online_holders || 0) + '/' + (item.total_holders || 0);
+    const onlineTitle = item.online_holders > 0
+      ? ('在线 ' + item.online_holders + ' / 共 ' + (item.total_holders || 0) + ' 节点 · 可用文件 ' + (item.online_files || 0) + '/' + (item.file_count || 0))
+      : ('当前离线 · 共 ' + (item.total_holders || 0) + ' 节点持有');
 
-    const onlineLabel = item.online_holders > 0
-      ? ('<span class="online-pill-mini"><span class="dot on" style="margin-right:0;width:7px;height:7px"></span>在线 ' + item.online_holders + '/' + (item.total_holders || 0) + '</span>')
-      : ('<span class="online-pill-mini off"><span class="dot" style="margin-right:0;width:7px;height:7px"></span>离线 · ' + (item.total_holders || 0) + ' 节点</span>');
-
-    return '<article class="poster-card" onclick="openMediaDetail(\'' + esc(item.media_type) + '\',' + Number(item.tmdb_id) + ')">' +
-      '<div class="poster-media">' +
-        imgHtml +
-        '<div class="poster-top-tags">' +
-          '<span class="poster-badge">' + (isTv ? '剧集' : '电影') + '</span>' +
-          '<span class="poster-badge">' + esc(rightBadge) + '</span>' +
-        '</div>' +
-        (qTags ? ('<div class="poster-qual-bar">' + qTags + '</div>') : '') +
-      '</div>' +
-      '<div class="score-ring-wrap">' + renderScoreRing(item.vote_average, '') + '</div>' +
-      '<div class="card-body">' +
-        '<div class="card-title" title="' + esc(item.title) + '">' + esc(item.title) + '</div>' +
-        '<div class="card-sub">' + esc(subParts.join(' · ')) + '</div>' +
-        '<div class="card-foot">' +
-          onlineLabel +
-          '<span>' + (item.online_files || 0) + '/' + (item.file_count || 0) + ' 可用</span>' +
+    return '<article class="p-card" onclick="openMediaDetail(\'' + esc(item.media_type) + '\',' + Number(item.tmdb_id) + ')">' +
+      '<div class="p-poster">' + imgHtml + '</div>' +
+      '<div class="p-meta-block">' +
+        '<div class="p-title" title="' + esc(item.title) + '">' + esc(item.title) + '</div>' +
+        '<div class="p-sub"><span>' + esc(leftSub) + '</span>' + rightSub + '</div>' +
+        '<div class="gallery-stamps">' +
+          '<div class="stamp-group">' +
+            (topQual ? '<span class="gallery-stamp accent">' + esc(topQual) + '</span>' : '') +
+            '<span class="gallery-stamp">' + esc(countLabel) + '</span>' +
+          '</div>' +
+          '<span class="holder-stat ' + (item.online_holders > 0 ? 'on' : '') + '" title="' + esc(onlineTitle) + '">' +
+            '<span class="dot tight ' + (item.online_holders > 0 ? 'on' : '') + '"></span>' + esc(onlineText) +
+          '</span>' +
         '</div>' +
       '</div>' +
     '</article>';
@@ -1884,7 +1841,7 @@ function renderResourcesPanel() {
       '</div>' +
     '</div>';
 
-  return sectionBarHtml + bannerHtml + '<div class="poster-grid">' + cardsHtml + '</div>' + pagerHtml;
+  return introHtml + filterBarHtml + bannerHtml + '<div class="poster-grid">' + cardsHtml + '</div>' + pagerHtml;
 }
 
 function render() {
@@ -1917,11 +1874,11 @@ function render() {
       '</td></tr>';
     }).join('');
     panel.innerHTML =
-      '<div class="section-bar"><div class="section-left"><h2 class="section-title">成员节点审批与管理</h2></div><div class="section-right"><button id="checkNodesBtn" class="primary" onclick="checkNodesNow()">立即检测在线</button></div></div>' +
-      '<div class="card"><div class="panel-bar">' +
-        '<div class="sub">自动在线检测：<strong>' + esc(intervalText) + '</strong> · 上次检测：' + esc(lastCheckText) + ' · 点击节点名称查看协助/请求明细</div>' +
+      '<div class="gallery-intro">' +
+        '<div><h1>成员节点审批与管理</h1><p>自动在线检测：' + esc(intervalText) + ' · 上次检测：' + esc(lastCheckText) + ' · 点击节点名可查看协助与上传明细。</p></div>' +
+        '<div class="intro-actions"><button id="checkNodesBtn" class="primary" onclick="checkNodesNow()">立即检测在线</button></div>' +
       '</div>' +
-      '<div class="table-wrap"><table><thead><tr><th>节点名称 / ID</th><th>状态</th><th>最近在线</th><th>已上传资源</th><th>申请备注</th><th>协助 / 请求</th><th>操作</th></tr></thead><tbody>' + (rows || '<tr><td colspan="7" class="sub">暂无节点</td></tr>') + '</tbody></table></div></div>';
+      '<div class="card"><div class="table-wrap"><table><thead><tr><th>节点名称 / ID</th><th>状态</th><th>最近在线</th><th>已上传资源</th><th>申请备注</th><th>协助 / 请求</th><th>操作</th></tr></thead><tbody>' + (rows || '<tr><td colspan="7" class="sub">暂无节点</td></tr>') + '</tbody></table></div></div>';
   } else if (currentTab === 'invites') {
     const rows = cache.invites.map(inv => '<tr>' +
       '<td class="mono">' + esc(inv.code) + '</td>' +
@@ -1930,11 +1887,13 @@ function render() {
       '<td><span class="pill ' + (inv.revoked ? 'revoked' : 'approved') + '">' + (inv.revoked ? '已吊销' : '有效') + '</span></td>' +
       '<td>' + (!inv.revoked ? '<button class="sm danger" onclick="revokeInvite(\'' + esc(inv.code) + '\')">吊销</button>' : '-') + '</td></tr>').join('');
     panel.innerHTML =
-      '<div class="section-bar"><div class="section-left"><h2 class="section-title">一次性邀请码</h2></div></div>' +
-      '<div class="card"><div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap">' +
+      '<div class="gallery-intro">' +
+        '<div><h1>一次性邀请码</h1><p>为新加入的成员节点发放受控邀请码，支持设置使用次数上限与随时吊销。</p></div>' +
+      '</div>' +
+      '<div class="card"><div class="panel-bar" style="justify-content:flex-start">' +
         '<input id="invNote" placeholder="备注（如：发给朋友A）" style="width:260px" />' +
         '<input id="invUses" type="number" value="1" min="1" max="50" style="width:90px" />' +
-        '<button class="tmdb-grad" onclick="createInvite()">生成邀请码</button></div>' +
+        '<button class="primary" onclick="createInvite()">生成邀请码</button></div>' +
         '<div class="table-wrap"><table><thead><tr><th>邀请码</th><th>备注</th><th>使用次数</th><th>状态</th><th>操作</th></tr></thead><tbody>' + (rows || '<tr><td colspan="5" class="sub">暂无邀请码</td></tr>') + '</tbody></table></div></div>';
   } else {
     const rows = cache.audits.map(a => '<tr>' +
@@ -1944,7 +1903,9 @@ function render() {
       '<td><span class="pill ' + esc(a.status) + '">' + esc(a.status) + (a.error_code ? (' · ' + esc(a.error_code)) : '') + '</span></td>' +
       '<td class="mono">' + (a.latency_ms || 0) + ' ms</td></tr>').join('');
     panel.innerHTML =
-      '<div class="section-bar"><div class="section-left"><h2 class="section-title">算签中转审计</h2></div></div>' +
+      '<div class="gallery-intro">' +
+        '<div><h1>算签中转审计</h1><p>记录最近 50 次跨节点算签协作请求、命中资源、执行状态与往返耗时。</p></div>' +
+      '</div>' +
       '<div class="card"><div class="table-wrap"><table><thead><tr><th>时间 / Request ID</th><th>请求 → 协助节点</th><th>资源</th><th>结果</th><th>耗时</th></tr></thead><tbody>' + (rows || '<tr><td colspan="5" class="sub">暂无审计记录</td></tr>') + '</tbody></table></div></div>';
   }
 }
