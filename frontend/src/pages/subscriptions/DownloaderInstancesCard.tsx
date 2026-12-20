@@ -46,7 +46,7 @@ export function DownloaderInstancesCard({
 }) {
   return (
     <Card className="overflow-hidden">
-      <CardHeader className="border-b border-border pb-3">
+      <CardHeader className="border-b border-border py-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <CardTitle className="text-sm font-semibold">已配置下载器（{instances.length}）</CardTitle>

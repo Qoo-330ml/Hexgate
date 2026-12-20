@@ -81,7 +81,7 @@ export default function GeneralSourcesCard({
 
   return (
     <Card className="overflow-hidden">
-      <CardHeader className="border-b border-border pb-3">
+      <CardHeader className="border-b border-border py-4">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div>
             <CardTitle className="text-sm font-semibold">已接入资源源</CardTitle>

@@ -79,6 +79,7 @@
   --ease-route: cubic-bezier(0.32, 0.72, 0, 1);
 
   /* Hexgate Semantic Aliases */
+  --hg-card-pad: 1rem;
   --hg-grid-line: rgba(0, 0, 0, 0.035);
   --hg-hairline: rgba(0, 0, 0, 0.07);
   --hg-hairline-strong: rgba(0, 0, 0, 0.14);
@@ -92,6 +93,12 @@
   --hg-heat-3: #3d85f8;
   --hg-heat-4: #1d62f0;
   color-scheme: light;
+}
+
+@media (min-width: 40rem) {
+  :root {
+    --hg-card-pad: 1.5rem;
+  }
 }
 
 .dark {

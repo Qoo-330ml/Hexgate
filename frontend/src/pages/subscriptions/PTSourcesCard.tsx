@@ -79,7 +79,7 @@ export default function PTSourcesCard({
 
   return (
     <Card className="overflow-hidden">
-      <CardHeader className="border-b border-border pb-3">
+      <CardHeader className="border-b border-border py-4">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex items-center gap-2">
             <CardTitle className="text-sm font-semibold">我的 PT 站点</CardTitle>
