@@ -64,7 +64,7 @@ func (s *Store) SetSystemLogHook(hook func(level, category, message string, meta
 	s.systemLogHook = hook
 }
 
-var globalStore *Store
+var globalStore atomic.Pointer[Store]
 
 func InitStore(cfg Config, logger *zap.SugaredLogger) (*Store, error) {
 	db, err := Init(cfg)
@@ -112,12 +112,12 @@ func InitStore(cfg Config, logger *zap.SugaredLogger) (*Store, error) {
 		logger:               logger,
 	}
 
-	globalStore = s
+	globalStore.Store(s)
 	return s, nil
 }
 
 func GetStore() *Store {
-	return globalStore
+	return globalStore.Load()
 }
 
 func (s *Store) Close() error {

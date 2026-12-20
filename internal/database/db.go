@@ -16,10 +16,8 @@ import (
 )
 
 var (
-	globalDB  *gorm.DB
-	globalErr error
-	dbOnce    sync.Once
-	dbMu      sync.RWMutex
+	globalDB *gorm.DB
+	dbMu     sync.RWMutex
 )
 
 type Config struct {
@@ -32,15 +30,17 @@ type Config struct {
 }
 
 func Init(cfg Config) (*gorm.DB, error) {
-	dbOnce.Do(func() {
-		db, err := openDB(cfg)
-		if err != nil {
-			globalErr = err
-			return
-		}
-		globalDB = db
-	})
-	return globalDB, globalErr
+	dbMu.Lock()
+	defer dbMu.Unlock()
+	if globalDB != nil {
+		return globalDB, nil
+	}
+	db, err := openDB(cfg)
+	if err != nil {
+		return nil, err
+	}
+	globalDB = db
+	return globalDB, nil
 }
 
 func baselineMigrations() []migration.Migration {
@@ -131,6 +131,7 @@ func GetDB() *gorm.DB {
 func Close() error {
 	dbMu.Lock()
 	defer dbMu.Unlock()
+	globalStore.Store(nil)
 	if globalDB == nil {
 		return nil
 	}
@@ -140,12 +141,12 @@ func Close() error {
 	}
 	err = sqlDB.Close()
 	globalDB = nil
-	globalErr = nil
-	dbOnce = sync.Once{}
 	return err
 }
 
 func SetLogger(l *zap.Logger) {
+	dbMu.Lock()
+	defer dbMu.Unlock()
 	if globalDB == nil {
 		return
 	}
