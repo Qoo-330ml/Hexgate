@@ -1065,12 +1065,13 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 		ptRSSControlled := !hasNonPTSources && s.ptSearchMode() != "always_active"
 		for i := range stillPending {
 			unitDue := force || stillPending[i].NextSearchAt == nil || !stillPending[i].NextSearchAt.After(now)
-			if didActiveSearch && unitDue {
+			cloudRateLimited := isUnitCloudRateLimited(ctx, stillPending[i].ID)
+			if didActiveSearch && unitDue && !cloudRateLimited {
 				stillPending[i].SearchAttempts++
 			}
 			// Preserve an existing future next_search_at when this run did not actively search
 			// (e.g. a manual/smart-waiting re-evaluation before the 24h fallback deadline).
-			if !didActiveSearch && !unitDue && stillPending[i].NextSearchAt != nil && stillPending[i].NextSearchAt.After(now) {
+			if !didActiveSearch && !unitDue && !cloudRateLimited && stillPending[i].NextSearchAt != nil && stillPending[i].NextSearchAt.After(now) {
 				if sel := decodeSelectionState(stillPending[i].SelectionStateJSON); sel != nil && sel.WaitUntil != nil && sel.WaitUntil.After(now) && sel.WaitUntil.Before(*stillPending[i].NextSearchAt) {
 					w := sel.WaitUntil.UTC()
 					stillPending[i].NextSearchAt = &w
@@ -1078,7 +1079,11 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 				continue
 			}
 			var next time.Time
-			if ptRSSControlled {
+			if cloudRateLimited {
+				// Cloud/HexPool has matching candidates but hit a transient rate limit / cooldown / budget cap:
+				// retry shortly (15m) instead of escalating backoff up to 3h or falling back to PT.
+				next = now.Add(15 * time.Minute)
+			} else if ptRSSControlled {
 				// PT-only subscriptions rely on passive RSS after initial search; schedule a 24h cadence
 				// (which triggers 1 low-frequency fallback search when pt_fallback_24h_enabled=true, or a
 				// lightweight local/Emby reconciliation with zero PT site requests when disabled).
@@ -2194,6 +2199,7 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 	hexPoolQuotaExhausted := false
 	hexPoolQuotaReason := ""
 	skippedHexPoolQuota := 0
+	rateGuard := newCloudRateLimitGuard(ctx)
 
 	for _, sc := range scored {
 		if ctx.Err() != nil || len(remainingByID) == 0 {
@@ -2212,10 +2218,21 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 
 		// When a HexPool holder has already exhausted its hourly/daily assist quota in this round,
 		// skip remaining HexPool candidates cleanly so we don't spam failed attempts while still
-		// allowing non-HexPool channels (cloud_share / cloud_offline / pt_upload) to proceed.
+		// allowing non-HexPool cloud channels to proceed and protecting covered units from falling back to PT.
 		if sc.method == "hexpool_rapid" && hexPoolQuotaExhausted {
+			rateGuard.record(activeUnits, hexPoolQuotaReason)
 			skippedHexPoolQuota++
 			continue
+		}
+
+		// If higher-priority cloud/HexPool channels already matched valid candidates for some units
+		// and were only blocked by transient rate-limit / cooldown / daily-budget limits, hold those
+		// units back instead of falling through to PT download.
+		if sc.method == "pt_upload" {
+			activeUnits = rateGuard.filterForPT(activeUnits)
+			if len(activeUnits) == 0 {
+				continue
+			}
 		}
 
 		if media.Kind == "movie" && !sc.identity.ByExternalID {
@@ -2248,6 +2265,9 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 			if sc.method == "hexpool_rapid" && errors.Is(err, ErrHexPoolQuotaExhausted) {
 				hexPoolQuotaExhausted = true
 				hexPoolQuotaReason = err.Error()
+			}
+			if sc.method != "pt_upload" && isCloudChannelRateLimitError(err) {
+				rateGuard.record(activeUnits, err.Error())
 			}
 			warnings = append(warnings, fmt.Sprintf("投递失败(%s / %s): %v", sc.method, sc.cand.Title, err))
 			continue
@@ -2285,6 +2305,7 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 			Summary:        fmt.Sprintf("本轮已跳过其余 %d 个 HexPool 秒传候选（%s），非 HexPool 通道不受影响", skippedHexPoolQuota, reason),
 		})
 	}
+	rateGuard.recordDeferredActivity(s, sub.ID)
 
 	return matchedCount, dispatchedUnits, usedMethods, warnings
 }
@@ -2769,6 +2790,7 @@ func (s *Service) releaseWantedForImmediateFallback(ids []uint) {
 			"status":               database.WantedStatusFulfilled,
 			"selection_state_json": "",
 			"active_attempt_id":    nil,
+			"active_info_hash":     "",
 			"updated_at":           now,
 		}).Error
 	}
@@ -2776,6 +2798,7 @@ func (s *Service) releaseWantedForImmediateFallback(ids []uint) {
 		_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", normalIDs).Updates(map[string]any{
 			"status":            database.WantedStatusWanted,
 			"active_attempt_id": nil,
+			"active_info_hash":  "",
 			"next_search_at":    &now,
 			"updated_at":        now,
 		}).Error
@@ -3358,10 +3381,11 @@ type shareListMemoKey struct{}
 type bypassStaticShareCacheKey struct{}
 
 type shareListMemo struct {
-	mu        sync.Mutex
-	items     map[string]cachedShareListEntry
-	parsed    map[string]matcher.ParsedCandidate
-	mediaPool map[uint][]database.ResourceCandidate
+	mu               sync.Mutex
+	items            map[string]cachedShareListEntry
+	parsed           map[string]matcher.ParsedCandidate
+	mediaPool        map[uint][]database.ResourceCandidate
+	cloudRateLimited map[uint]string
 }
 
 func withShareListMemo(ctx context.Context) context.Context {
@@ -3372,9 +3396,175 @@ func withShareListMemo(ctx context.Context) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, shareListMemoKey{}, &shareListMemo{
-		items:     make(map[string]cachedShareListEntry),
-		parsed:    make(map[string]matcher.ParsedCandidate, 64),
-		mediaPool: make(map[uint][]database.ResourceCandidate, 4),
+		items:            make(map[string]cachedShareListEntry),
+		parsed:           make(map[string]matcher.ParsedCandidate, 64),
+		mediaPool:        make(map[uint][]database.ResourceCandidate, 4),
+		cloudRateLimited: make(map[uint]string, 16),
+	})
+}
+
+func isUnitCloudRateLimited(ctx context.Context, unitID uint) bool {
+	if ctx == nil || unitID == 0 {
+		return false
+	}
+	memo, ok := ctx.Value(shareListMemoKey{}).(*shareListMemo)
+	if !ok || memo == nil {
+		return false
+	}
+	memo.mu.Lock()
+	_, found := memo.cloudRateLimited[unitID]
+	memo.mu.Unlock()
+	return found
+}
+
+// isCloudChannelRateLimitError reports whether a non-PT channel failure (cloud_share / hexpool_rapid /
+// cloud_offline) is caused by a recoverable upstream rate limit, risk-control cooldown, or temporary
+// quota / daily point budget limit — meaning resources DO exist in cloud channels and we should wait
+// for the limit to clear rather than falling back to PT downloads.
+func isCloudChannelRateLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, ErrShareExpired) ||
+		errors.Is(err, ErrShareBanned) ||
+		errors.Is(err, ErrDeliveryUnsup) {
+		return false
+	}
+	if errors.Is(err, ErrHexPoolQuotaExhausted) || errors.Is(err, ErrQuotaExceeded) {
+		return true
+	}
+	if vfsplugin.IsRateLimited(err) || vfsplugin.IsRiskBlocked(err) {
+		return true
+	}
+	msg := strings.ToLower(pluginInstanceURLRE.ReplaceAllString(err.Error(), ""))
+	for _, kw := range []string{
+		"rate_limited",
+		"rate limit",
+		"too many requests",
+		"http 429",
+		"status 429",
+		"429 too many",
+		"cooldown",
+		"daily budget",
+		"hourly assist quota",
+		"assist quota",
+		"risk_blocked",
+		"risk blocked",
+		"限流",
+		"冷却",
+		"风控",
+		"每日预算",
+		"超出每日预算",
+		"日配额",
+		"过于频繁",
+		"频率限制",
+		"访问被阻断",
+		"安全威胁",
+	} {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+type cloudRateLimitGuard struct {
+	ctx           context.Context
+	localBlocked  map[uint]string
+	deferredUnits map[uint]struct{}
+	firstReason   string
+}
+
+func newCloudRateLimitGuard(ctx context.Context) *cloudRateLimitGuard {
+	return &cloudRateLimitGuard{
+		ctx:           ctx,
+		localBlocked:  make(map[uint]string),
+		deferredUnits: make(map[uint]struct{}),
+	}
+}
+
+func (g *cloudRateLimitGuard) record(units []database.SubscriptionWantedItem, reason string) {
+	if len(units) == 0 {
+		return
+	}
+	trimmed := strings.TrimSpace(reason)
+	if trimmed == "" {
+		trimmed = "网盘/秒传触发临时限流或风控冷却"
+	}
+	if g.firstReason == "" {
+		g.firstReason = trimmed
+	}
+	var memo *shareListMemo
+	if g.ctx != nil {
+		memo, _ = g.ctx.Value(shareListMemoKey{}).(*shareListMemo)
+	}
+	if memo != nil {
+		memo.mu.Lock()
+	}
+	for _, u := range units {
+		if _, exists := g.localBlocked[u.ID]; !exists {
+			g.localBlocked[u.ID] = trimmed
+		}
+		if memo != nil {
+			if _, exists := memo.cloudRateLimited[u.ID]; !exists {
+				memo.cloudRateLimited[u.ID] = trimmed
+			}
+		}
+	}
+	if memo != nil {
+		memo.mu.Unlock()
+	}
+}
+
+func (g *cloudRateLimitGuard) lookup(unitID uint) (string, bool) {
+	if reason, ok := g.localBlocked[unitID]; ok {
+		return reason, true
+	}
+	if g.ctx != nil {
+		if memo, ok := g.ctx.Value(shareListMemoKey{}).(*shareListMemo); ok && memo != nil {
+			memo.mu.Lock()
+			reason, found := memo.cloudRateLimited[unitID]
+			memo.mu.Unlock()
+			if found {
+				return reason, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (g *cloudRateLimitGuard) filterForPT(units []database.SubscriptionWantedItem) []database.SubscriptionWantedItem {
+	if len(units) == 0 {
+		return nil
+	}
+	out := make([]database.SubscriptionWantedItem, 0, len(units))
+	for _, u := range units {
+		if reason, blocked := g.lookup(u.ID); blocked {
+			g.deferredUnits[u.ID] = struct{}{}
+			if g.firstReason == "" && reason != "" {
+				g.firstReason = reason
+			}
+			continue
+		}
+		out = append(out, u)
+	}
+	return out
+}
+
+func (g *cloudRateLimitGuard) recordDeferredActivity(s *Service, subID uint) {
+	if len(g.deferredUnits) == 0 || s == nil || s.store == nil || s.store.Subscriptions == nil {
+		return
+	}
+	reason := g.firstReason
+	if reason == "" {
+		reason = "网盘/秒传临时限流或风控冷却"
+	}
+	_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+		SubscriptionID: subID,
+		EventType:      "pt_fallback_deferred_by_cloud_limit",
+		DedupeKey:      fmt.Sprintf("pt_deferred_cloud_limit:%d", subID),
+		Summary:        fmt.Sprintf("网盘/秒传存在可用资源但当前受限流/冷却阻断（%s），已暂缓 %d 个单元降级到 PT，等待限流解除后自动重试", reason, len(g.deferredUnits)),
 	})
 }
 

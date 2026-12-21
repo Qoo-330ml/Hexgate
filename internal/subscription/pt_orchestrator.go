@@ -29,6 +29,7 @@ type PTPollReport struct {
 	StagedUploaded  int      `json:"staged_uploaded"`
 	SeedCleaned     int      `json:"seed_cleaned"`
 	LandingBraked   int      `json:"landing_braked"`
+	StalledFallback int      `json:"stalled_fallback"`
 	Warnings        []string `json:"warnings,omitempty"`
 }
 
@@ -887,16 +888,17 @@ func (s *Service) PollPTAttempts(ctx context.Context) (*PTPollReport, error) {
 
 	now := s.now()
 	stalledMins := 30
+	fallbackMins := 120
 	trialMinBytes := int64(5 * 1024 * 1024)
 	if cfg := s.currentConfig(); cfg != nil {
-		if cfg.Subscription.StalledMinutesBeforeReplace > 0 {
-			stalledMins = cfg.Subscription.StalledMinutesBeforeReplace
-		}
+		stalledMins = cfg.Subscription.EffectiveStalledMinutesBeforeReplace()
+		fallbackMins = cfg.Subscription.EffectiveStalledMinutesBeforeFallback()
 		if cfg.Subscription.TrialMinBytesGrowth > 0 {
 			trialMinBytes = cfg.Subscription.TrialMinBytesGrowth
 		}
 	}
 	stalledDur := time.Duration(stalledMins) * time.Minute
+	fallbackDur := time.Duration(fallbackMins) * time.Minute
 
 	for i := range attempts {
 		att := &attempts[i]
@@ -1011,6 +1013,9 @@ func (s *Service) PollPTAttempts(ctx context.Context) (*PTPollReport, error) {
 		}
 
 		// 3. Track stall & trigger parallel trial replacement when stalled >= stalledDur.
+		// If no same-quality PT replacement exists and the task remains stalled past the fallback
+		// timeout, blacklist it (respecting H&R/ownership guards) and release wanted units back
+		// for full-channel retry (cloud_share / hexpool_rapid / fresh PT).
 		if att.Status == database.AttemptStatusActive {
 			stalledFor := s.updateStallTracker(att, task, now)
 			if stalledFor >= stalledDur {
@@ -1021,7 +1026,28 @@ func (s *Service) PollPTAttempts(ctx context.Context) (*PTPollReport, error) {
 				}
 				if started := s.startParallelTrialReplacement(ctx, att); started {
 					rep.TrialStarted++
+					continue
 				}
+				effectiveFallbackDur := fallbackDur
+				// Be more patient with torrents that already made partial progress before stalling.
+				if task.DownloadedBytes > 0 || att.LastDownloadedBytes > 0 || task.Progress >= 0.01 {
+					effectiveFallbackDur = fallbackDur * 3
+				}
+				if stalledFor >= effectiveFallbackDur {
+					s.fallbackStalledPTAttempt(ctx, att, task, stalledFor)
+					rep.StalledFallback++
+					continue
+				}
+				remainMins := int((effectiveFallbackDur - stalledFor).Minutes())
+				if remainMins < 1 {
+					remainMins = 1
+				}
+				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+					SubscriptionID: att.SubscriptionID,
+					EventType:      "pt_stalled_no_replacement",
+					DedupeKey:      fmt.Sprintf("stalled_no_alt:%d:%d", att.SubscriptionID, att.ID),
+					Summary:        fmt.Sprintf("PT 任务长时间停滞，当前候选池暂无可替代的同品质备用种（继续等待，约 %d 分钟后将自动拉黑并回退重搜）: %s", remainMins, att.InfoHash),
+				})
 			}
 		}
 	}
@@ -1227,12 +1253,6 @@ func (s *Service) startParallelTrialReplacement(ctx context.Context, oldAtt *dat
 		}
 	}
 	if best == nil {
-		_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
-			SubscriptionID: sub.ID,
-			EventType:      "pt_stalled_no_replacement",
-			DedupeKey:      fmt.Sprintf("stalled_no_alt:%d:%d", sub.ID, oldAtt.ID),
-			Summary:        fmt.Sprintf("PT 任务长时间停滞，当前候选池暂无可替代的同品质备用种（继续等待）: %s", oldAtt.InfoHash),
-		})
 		return false
 	}
 
@@ -1314,6 +1334,41 @@ func (s *Service) failTrialAndRestoreOriginal(trialAtt *database.SubscriptionAtt
 		SubscriptionID: trialAtt.SubscriptionID,
 		EventType:      "pt_trial_failed",
 		Summary:        fmt.Sprintf("并行试用源失败已拉黑（%s）", reason),
+	})
+}
+
+func (s *Service) fallbackStalledPTAttempt(ctx context.Context, att *database.SubscriptionAttempt, task *vfsplugin.DownloaderTask, stalledFor time.Duration) {
+	if att == nil {
+		return
+	}
+	stalledMins := int(stalledFor.Minutes())
+	att.Blacklisted = true
+	canDelete, retainReason := s.canSafelyDeleteTorrent(att, nil)
+	if canDelete && att.InfoHash != "" && att.DownloaderID != "" {
+		_, _ = s.downloaders.DeleteTasks(ctx, att.DownloaderID, vfsplugin.DownloaderDeleteRequest{
+			Hashes:      []string{att.InfoHash},
+			DeleteFiles: true,
+		})
+		att.Status = database.AttemptStatusFailed
+		att.FailureReason = fmt.Sprintf("PT 任务持续停滞 %d 分钟且无同品质备用种，已清理并拉黑该种以回退重搜", stalledMins)
+	} else {
+		att.Status = database.AttemptStatusRetained
+		if retainReason == "" {
+			retainReason = "保留原种不做删除"
+		}
+		att.FailureReason = fmt.Sprintf("PT 任务持续停滞 %d 分钟且无同品质备用种，已拉黑并回退重搜（%s）", stalledMins, retainReason)
+	}
+	_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
+
+	var unitIDs []uint
+	_ = json.Unmarshal([]byte(att.UnitsJSON), &unitIDs)
+	s.releaseWantedForImmediateFallback(unitIDs)
+
+	_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+		SubscriptionID: att.SubscriptionID,
+		EventType:      "pt_stalled_fallback",
+		DedupeKey:      fmt.Sprintf("stalled_fallback:%d:%d", att.SubscriptionID, att.ID),
+		Summary:        fmt.Sprintf("PT 任务持续停滞 %d 分钟且无同品质备用种，已拉黑死种（处理：%s）并释放 %d 个单元回退网盘/全源重搜: %s", stalledMins, att.Status, len(unitIDs), att.InfoHash),
 	})
 }
 

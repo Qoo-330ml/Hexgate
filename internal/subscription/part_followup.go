@@ -583,6 +583,7 @@ func (s *Service) evaluateEpisodePartFollowupWithOrder(
 	for _, u := range partUnits {
 		unitByID[u.ID] = u
 	}
+	rateGuard := newCloudRateLimitGuard(ctx)
 
 	for _, sc := range scored {
 		if ctx.Err() != nil {
@@ -602,6 +603,12 @@ func (s *Service) evaluateEpisodePartFollowupWithOrder(
 		}
 		if len(activeUnits) == 0 {
 			continue
+		}
+		if sc.method == "pt_upload" {
+			activeUnits = rateGuard.filterForPT(activeUnits)
+			if len(activeUnits) == 0 {
+				continue
+			}
 		}
 
 		stagedIDs := make([]uint, 0, len(activeUnits))
@@ -655,6 +662,9 @@ func (s *Service) evaluateEpisodePartFollowupWithOrder(
 			if dErr != nil {
 				if ctx.Err() != nil || errors.Is(dErr, context.Canceled) {
 					break
+				}
+				if sc.method != "pt_upload" && isCloudChannelRateLimitError(dErr) {
+					rateGuard.record(activeUnits, dErr.Error())
 				}
 				warnings = append(warnings, fmt.Sprintf("同集分片追更投递失败(%s): %v", sc.cand.Title, dErr))
 			}

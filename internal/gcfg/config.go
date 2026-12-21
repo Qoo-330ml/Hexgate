@@ -144,30 +144,31 @@ func (c HexPoolConfig) EffectiveReceiveDir() string {
 
 // SubscriptionConfig holds global settings for the Cloud-First + PT resource subscription engine.
 type SubscriptionConfig struct {
-	Enabled                     bool                    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
-	SchedulerEnabled            *bool                   `yaml:"scheduler_enabled,omitempty" json:"scheduler_enabled,omitempty"`
-	DryRun                      bool                    `yaml:"dry_run,omitempty" json:"dry_run,omitempty"`
-	FeedPollIntervalMinutes     int                     `yaml:"feed_poll_interval_minutes,omitempty" json:"feed_poll_interval_minutes,omitempty"` // default 20, min 1
-	ActiveSearchIntervalMin     int                     `yaml:"active_search_interval_minutes,omitempty" json:"active_search_interval_minutes,omitempty"`
-	SearchGroupsPerTick         int                     `yaml:"search_groups_per_tick,omitempty" json:"search_groups_per_tick,omitempty"`
-	MovieReleaseGraceDays       int                     `yaml:"movie_release_grace_days,omitempty" json:"movie_release_grace_days,omitempty"`
-	CloudOfflineTimeoutMinutes  int                     `yaml:"cloud_offline_timeout_minutes,omitempty" json:"cloud_offline_timeout_minutes,omitempty"`
-	ShareWatchIntervalMinutes   int                     `yaml:"share_watch_interval_minutes,omitempty" json:"share_watch_interval_minutes,omitempty"`
-	ShareAutoRelink             bool                    `yaml:"share_auto_relink,omitempty" json:"share_auto_relink,omitempty"`
-	StagingDir                  string                  `yaml:"staging_dir,omitempty" json:"staging_dir,omitempty"`
-	CleanupStagingAfterUpload   bool                    `yaml:"cleanup_staging_after_upload,omitempty" json:"cleanup_staging_after_upload,omitempty"`
-	DefaultDownloaderID         string                  `yaml:"default_downloader_id,omitempty" json:"default_downloader_id,omitempty"`
-	DefaultStorageID            string                  `yaml:"default_storage_id,omitempty" json:"default_storage_id,omitempty"`
-	DefaultDeliveryOrder        []string                `yaml:"default_delivery_order,omitempty" json:"default_delivery_order,omitempty"`
-	SourceOrder                 []string                `yaml:"source_order,omitempty" json:"source_order,omitempty"`
-	StalledMinutesBeforeReplace int                     `yaml:"stalled_minutes_before_replace,omitempty" json:"stalled_minutes_before_replace,omitempty"`
-	TrialMinBytesGrowth         int64                   `yaml:"trial_min_bytes_growth,omitempty" json:"trial_min_bytes_growth,omitempty"`
-	DownloaderPathMappings      []DownloaderPathMapping `yaml:"downloader_path_mappings,omitempty" json:"downloader_path_mappings,omitempty"`
-	SeedGuard                   SubscriptionSeedGuard   `yaml:"seed_guard,omitempty" json:"seed_guard,omitempty"`
-	PTCookieSync                PTCookieSyncConfig      `yaml:"pt_cookie_sync,omitempty" json:"pt_cookie_sync,omitempty"`
-	PTSearchMode                string                  `yaml:"pt_search_mode,omitempty" json:"pt_search_mode,omitempty"` // "initial_then_rss" (default) | "rss_only" | "always_active"
-	PTFallback24hEnabled        bool                    `yaml:"pt_fallback_24h_enabled,omitempty" json:"pt_fallback_24h_enabled,omitempty"`
-	PTVerifyRSSMetadata         *bool                   `yaml:"pt_verify_rss_metadata,omitempty" json:"pt_verify_rss_metadata,omitempty"`
+	Enabled                      bool                    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	SchedulerEnabled             *bool                   `yaml:"scheduler_enabled,omitempty" json:"scheduler_enabled,omitempty"`
+	DryRun                       bool                    `yaml:"dry_run,omitempty" json:"dry_run,omitempty"`
+	FeedPollIntervalMinutes      int                     `yaml:"feed_poll_interval_minutes,omitempty" json:"feed_poll_interval_minutes,omitempty"` // default 20, min 1
+	ActiveSearchIntervalMin      int                     `yaml:"active_search_interval_minutes,omitempty" json:"active_search_interval_minutes,omitempty"`
+	SearchGroupsPerTick          int                     `yaml:"search_groups_per_tick,omitempty" json:"search_groups_per_tick,omitempty"`
+	MovieReleaseGraceDays        int                     `yaml:"movie_release_grace_days,omitempty" json:"movie_release_grace_days,omitempty"`
+	CloudOfflineTimeoutMinutes   int                     `yaml:"cloud_offline_timeout_minutes,omitempty" json:"cloud_offline_timeout_minutes,omitempty"`
+	ShareWatchIntervalMinutes    int                     `yaml:"share_watch_interval_minutes,omitempty" json:"share_watch_interval_minutes,omitempty"`
+	ShareAutoRelink              bool                    `yaml:"share_auto_relink,omitempty" json:"share_auto_relink,omitempty"`
+	StagingDir                   string                  `yaml:"staging_dir,omitempty" json:"staging_dir,omitempty"`
+	CleanupStagingAfterUpload    bool                    `yaml:"cleanup_staging_after_upload,omitempty" json:"cleanup_staging_after_upload,omitempty"`
+	DefaultDownloaderID          string                  `yaml:"default_downloader_id,omitempty" json:"default_downloader_id,omitempty"`
+	DefaultStorageID             string                  `yaml:"default_storage_id,omitempty" json:"default_storage_id,omitempty"`
+	DefaultDeliveryOrder         []string                `yaml:"default_delivery_order,omitempty" json:"default_delivery_order,omitempty"`
+	SourceOrder                  []string                `yaml:"source_order,omitempty" json:"source_order,omitempty"`
+	StalledMinutesBeforeReplace  int                     `yaml:"stalled_minutes_before_replace,omitempty" json:"stalled_minutes_before_replace,omitempty"`
+	StalledMinutesBeforeFallback int                     `yaml:"stalled_minutes_before_fallback,omitempty" json:"stalled_minutes_before_fallback,omitempty"`
+	TrialMinBytesGrowth          int64                   `yaml:"trial_min_bytes_growth,omitempty" json:"trial_min_bytes_growth,omitempty"`
+	DownloaderPathMappings       []DownloaderPathMapping `yaml:"downloader_path_mappings,omitempty" json:"downloader_path_mappings,omitempty"`
+	SeedGuard                    SubscriptionSeedGuard   `yaml:"seed_guard,omitempty" json:"seed_guard,omitempty"`
+	PTCookieSync                 PTCookieSyncConfig      `yaml:"pt_cookie_sync,omitempty" json:"pt_cookie_sync,omitempty"`
+	PTSearchMode                 string                  `yaml:"pt_search_mode,omitempty" json:"pt_search_mode,omitempty"` // "initial_then_rss" (default) | "rss_only" | "always_active"
+	PTFallback24hEnabled         bool                    `yaml:"pt_fallback_24h_enabled,omitempty" json:"pt_fallback_24h_enabled,omitempty"`
+	PTVerifyRSSMetadata          *bool                   `yaml:"pt_verify_rss_metadata,omitempty" json:"pt_verify_rss_metadata,omitempty"`
 }
 
 // PTCookieSyncConfig holds CookieCloud and browser-extension cookie auto-sync settings for PT sites.
@@ -195,6 +196,33 @@ func (c PTCookieSyncConfig) EffectiveCookieCloudIntervalMin() int {
 		return 1440
 	}
 	return c.CookieCloudIntervalMin
+}
+
+// EffectiveStalledMinutesBeforeReplace returns how long a PT task must stall with zero progress
+// before Hexgate attempts parallel trial replacement with another PT candidate (default 30m).
+func (c SubscriptionConfig) EffectiveStalledMinutesBeforeReplace() int {
+	if c.StalledMinutesBeforeReplace > 0 {
+		return c.StalledMinutesBeforeReplace
+	}
+	return 30
+}
+
+// EffectiveStalledMinutesBeforeFallback returns how long a 0-progress PT task must stall with no
+// same-quality PT replacement before Hexgate blacklists it and releases wanted units for full fallback
+// (default max(stalled_minutes_before_replace*4, 120), never shorter than replace*2).
+func (c SubscriptionConfig) EffectiveStalledMinutesBeforeFallback() int {
+	replaceMins := c.EffectiveStalledMinutesBeforeReplace()
+	if c.StalledMinutesBeforeFallback > 0 {
+		if c.StalledMinutesBeforeFallback < replaceMins {
+			return replaceMins
+		}
+		return c.StalledMinutesBeforeFallback
+	}
+	fallback := replaceMins * 4
+	if fallback < 120 {
+		fallback = 120
+	}
+	return fallback
 }
 
 // EffectiveSchedulerEnabled reports whether the background subscription worker

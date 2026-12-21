@@ -481,6 +481,7 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 	for _, u := range eligibleUnits {
 		remaining[u.ID] = u
 	}
+	rateGuard := newCloudRateLimitGuard(ctx)
 
 	for _, sc := range scored {
 		if ctx.Err() != nil || len(remaining) == 0 {
@@ -494,6 +495,12 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 		}
 		if len(activeUnits) == 0 {
 			continue
+		}
+		if sc.method == "pt_upload" {
+			activeUnits = rateGuard.filterForPT(activeUnits)
+			if len(activeUnits) == 0 {
+				continue
+			}
 		}
 
 		incSnap := matcher.SnapshotFromParsed(sc.parsed)
@@ -546,6 +553,9 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 			if err != nil {
 				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 					break
+				}
+				if sc.method != "pt_upload" && isCloudChannelRateLimitError(err) {
+					rateGuard.record(activeUnits, err.Error())
 				}
 				warnings = append(warnings, fmt.Sprintf("洗版投递失败(%s): %v", sc.cand.Title, err))
 			}
