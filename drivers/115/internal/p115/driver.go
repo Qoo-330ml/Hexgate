@@ -294,11 +294,169 @@ func (d *Driver115) currentCookieAndAccount() (string, string) {
 	return cookie, account
 }
 
+const defaultDirCacheTTL = 15 * time.Minute
+
+type dirCacheEntry struct {
+	cid      string
+	cachedAt time.Time
+}
+
+func (d *Driver115) effectiveDirCacheTTL() time.Duration {
+	if d.dirCacheTTL > 0 {
+		return d.dirCacheTTL
+	}
+	return defaultDirCacheTTL
+}
+
+func (d *Driver115) loadCachedDirCID(cleanPath string) (string, bool) {
+	if cleanPath == "" {
+		return "", false
+	}
+	ttl := d.effectiveDirCacheTTL()
+	d.dirCacheMu.RLock()
+	entry, ok := d.dirCacheEntries[cleanPath]
+	d.dirCacheMu.RUnlock()
+	if !ok || entry.cid == "" {
+		return "", false
+	}
+	if ttl > 0 && time.Since(entry.cachedAt) > ttl {
+		d.deleteCachedDirPath(cleanPath)
+		return "", false
+	}
+	return entry.cid, true
+}
+
+func (d *Driver115) storeCachedDirCID(cleanPath, cid string) {
+	cleanPath = strings.Trim(strings.TrimSpace(cleanPath), "/")
+	cid = strings.TrimSpace(cid)
+	if cleanPath == "" || cid == "" || cid == "0" {
+		return
+	}
+	d.dirCacheMu.Lock()
+	defer d.dirCacheMu.Unlock()
+	if d.dirCacheEntries == nil {
+		d.dirCacheEntries = make(map[string]dirCacheEntry)
+	}
+	if d.dirCacheIDToPaths == nil {
+		d.dirCacheIDToPaths = make(map[string]map[string]struct{})
+	}
+	if prev, exists := d.dirCacheEntries[cleanPath]; exists && prev.cid != "" && prev.cid != cid {
+		if set := d.dirCacheIDToPaths[prev.cid]; set != nil {
+			delete(set, cleanPath)
+			if len(set) == 0 {
+				delete(d.dirCacheIDToPaths, prev.cid)
+			}
+		}
+	}
+	d.dirCacheEntries[cleanPath] = dirCacheEntry{cid: cid, cachedAt: time.Now()}
+	if d.dirCacheIDToPaths[cid] == nil {
+		d.dirCacheIDToPaths[cid] = make(map[string]struct{})
+	}
+	d.dirCacheIDToPaths[cid][cleanPath] = struct{}{}
+}
+
+func (d *Driver115) deleteCachedDirPath(cleanPath string) {
+	cleanPath = strings.Trim(strings.TrimSpace(cleanPath), "/")
+	if cleanPath == "" {
+		return
+	}
+	d.dirCacheMu.Lock()
+	defer d.dirCacheMu.Unlock()
+	prev, exists := d.dirCacheEntries[cleanPath]
+	if !exists {
+		return
+	}
+	delete(d.dirCacheEntries, cleanPath)
+	if set := d.dirCacheIDToPaths[prev.cid]; set != nil {
+		delete(set, cleanPath)
+		if len(set) == 0 {
+			delete(d.dirCacheIDToPaths, prev.cid)
+		}
+	}
+}
+
 func (d *Driver115) invalidateDirCache() {
-	d.dirCache.Range(func(key, _ any) bool {
-		d.dirCache.Delete(key)
-		return true
-	})
+	d.dirCacheMu.Lock()
+	d.dirCacheEntries = nil
+	d.dirCacheIDToPaths = nil
+	d.dirCacheMu.Unlock()
+}
+
+// invalidateDirCacheByIDs surgically evicts only cached directory paths (and their cached descendants)
+// whose CIDs appear in fileIDs. Single-file renames/moves/deletes leave the entire directory cache warm.
+func (d *Driver115) invalidateDirCacheByIDs(evictPickCode bool, fileIDs ...string) int {
+	if len(fileIDs) == 0 {
+		return 0
+	}
+	if evictPickCode {
+		for _, id := range fileIDs {
+			if trimmed := strings.TrimSpace(id); trimmed != "" {
+				d.dirPickCodeCache.Delete(trimmed)
+			}
+		}
+	}
+	d.dirCacheMu.Lock()
+	defer d.dirCacheMu.Unlock()
+	if len(d.dirCacheEntries) == 0 || len(d.dirCacheIDToPaths) == 0 {
+		return 0
+	}
+	var matchedPaths []string
+	for _, id := range fileIDs {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			continue
+		}
+		for p := range d.dirCacheIDToPaths[trimmed] {
+			matchedPaths = append(matchedPaths, p)
+		}
+	}
+	if len(matchedPaths) == 0 {
+		return 0
+	}
+	evictSet := make(map[string]struct{}, len(matchedPaths))
+	for _, base := range matchedPaths {
+		evictSet[base] = struct{}{}
+		prefix := base + "/"
+		for p := range d.dirCacheEntries {
+			if strings.HasPrefix(p, prefix) {
+				evictSet[p] = struct{}{}
+			}
+		}
+	}
+	for p := range evictSet {
+		if entry, ok := d.dirCacheEntries[p]; ok {
+			delete(d.dirCacheEntries, p)
+			if set := d.dirCacheIDToPaths[entry.cid]; set != nil {
+				delete(set, p)
+				if len(set) == 0 {
+					delete(d.dirCacheIDToPaths, entry.cid)
+				}
+			}
+		}
+	}
+	return len(evictSet)
+}
+
+func (d *Driver115) cacheMadeDir(parentID, dirName, dirID string) {
+	dirName = strings.Trim(strings.TrimSpace(dirName), "/")
+	dirID = strings.TrimSpace(dirID)
+	if dirName == "" || dirID == "" || dirID == "0" {
+		return
+	}
+	parentID = strings.TrimSpace(parentID)
+	if parentID == "" || parentID == "0" {
+		d.storeCachedDirCID(dirName, dirID)
+		return
+	}
+	d.dirCacheMu.RLock()
+	var parentPaths []string
+	for p := range d.dirCacheIDToPaths[parentID] {
+		parentPaths = append(parentPaths, p)
+	}
+	d.dirCacheMu.RUnlock()
+	for _, parentPath := range parentPaths {
+		d.storeCachedDirCID(parentPath+"/"+dirName, dirID)
+	}
 }
 
 type Driver115 struct {
@@ -318,7 +476,10 @@ type Driver115 struct {
 	qps            float64
 	// androidHealth 是 Android 取链接口的按账号熔断状态，只保护降级策略，不影响其他接口。
 	androidHealth     androidAPIHealth
-	dirCache          sync.Map
+	dirCacheMu        sync.RWMutex
+	dirCacheEntries   map[string]dirCacheEntry
+	dirCacheIDToPaths map[string]map[string]struct{}
+	dirCacheTTL       time.Duration
 	dirPickCodeCache  sync.Map
 	uploadDigestCache sync.Map
 	mu                sync.RWMutex
@@ -2528,10 +2689,8 @@ func (d *Driver115) GetDirByPath(ctx context.Context, targetPath string, useCach
 		return &models.File{ID: "0", IsDirFlag: 1, Name: "/"}, nil
 	}
 	if useCache {
-		if cid, ok := d.dirCache.Load(cleanPath); ok {
-			if folderID, _ := cid.(string); folderID != "" {
-				return &models.File{ID: folderID, IsDirFlag: 1, Name: filepath.Base(cleanPath)}, nil
-			}
+		if folderID, ok := d.loadCachedDirCID(cleanPath); ok {
+			return &models.File{ID: folderID, IsDirFlag: 1, Name: filepath.Base(cleanPath)}, nil
 		}
 	}
 	client, err := d.getSDKClient(ctx)
@@ -2546,7 +2705,7 @@ func (d *Driver115) GetDirByPath(ctx context.Context, targetPath string, useCach
 	if cid == "" || cid == "0" {
 		return nil, fmt.Errorf("directory not found: %s", targetPath)
 	}
-	d.dirCache.Store(cleanPath, cid)
+	d.storeCachedDirCID(cleanPath, cid)
 	return &models.File{ID: cid, IsDirFlag: 1, Name: filepath.Base(cleanPath)}, nil
 }
 
@@ -2576,10 +2735,8 @@ func (d *Driver115) getFileByPath(ctx context.Context, targetPath string, useCac
 	}
 
 	if useCache {
-		if cid, ok := d.dirCache.Load(cleanPath); ok {
-			if folderID, _ := cid.(string); folderID != "" {
-				return &models.File{ID: folderID, IsDirFlag: 1, Name: filepath.Base(cleanPath)}, nil
-			}
+		if folderID, ok := d.loadCachedDirCID(cleanPath); ok {
+			return &models.File{ID: folderID, IsDirFlag: 1, Name: filepath.Base(cleanPath)}, nil
 		}
 	}
 
@@ -2592,7 +2749,7 @@ func (d *Driver115) getFileByPath(ctx context.Context, targetPath string, useCac
 	if err == nil {
 		cid := string(resp.CategoryID)
 		if cid != "" && cid != "0" {
-			d.dirCache.Store(cleanPath, cid)
+			d.storeCachedDirCID(cleanPath, cid)
 			return &models.File{ID: cid, IsDirFlag: 1, Name: filepath.Base(cleanPath)}, nil
 		}
 	} else if skipExportDirTreeHTTPFallback(ctx, err) {
@@ -2612,11 +2769,9 @@ func (d *Driver115) getFileByPath(ctx context.Context, targetPath string, useCac
 	parentFromCache := false
 	if parentPath != "" {
 		if useCache {
-			if cid, ok := d.dirCache.Load(parentPath); ok {
-				if folderID, _ := cid.(string); folderID != "" && folderID != "0" {
-					parentID = folderID
-					parentFromCache = true
-				}
+			if folderID, ok := d.loadCachedDirCID(parentPath); ok && folderID != "0" {
+				parentID = folderID
+				parentFromCache = true
 			}
 		}
 		if !parentFromCache {
@@ -2632,7 +2787,7 @@ func (d *Driver115) getFileByPath(ctx context.Context, targetPath string, useCac
 			if parentID == "" || parentID == "0" {
 				return nil, fmt.Errorf("parent folder not found: %s", parentPath)
 			}
-			d.dirCache.Store(parentPath, parentID)
+			d.storeCachedDirCID(parentPath, parentID)
 		}
 	}
 
@@ -2675,7 +2830,7 @@ func (d *Driver115) getFileByPath(ctx context.Context, targetPath string, useCac
 	dirFiles, dirErr := d.ListFiles(ctx, parentID)
 	if dirErr != nil {
 		if parentFromCache && errors.Is(dirErr, sdkdriver.ErrDirNotFound) {
-			d.dirCache.Delete(parentPath)
+			d.deleteCachedDirPath(parentPath)
 		}
 		if searchErr != nil {
 			return nil, fmt.Errorf("file lookup failed: %w", searchErr)
@@ -3017,6 +3172,7 @@ func (d *Driver115) MakeDir(ctx context.Context, parentID, dirName string) (*mod
 	if err != nil {
 		return nil, fmt.Errorf("make dir failed: %w", err)
 	}
+	d.cacheMadeDir(parentID, dirName, dirID)
 	return &models.File{
 		ID:        dirID,
 		CID:       parentID,
@@ -3033,7 +3189,7 @@ func (d *Driver115) Delete(ctx context.Context, fileIDs ...string) error {
 	if err := client.Delete(fileIDs...); err != nil {
 		return err
 	}
-	d.invalidateDirCache()
+	d.invalidateDirCacheByIDs(true, fileIDs...)
 	return nil
 }
 
@@ -3045,7 +3201,7 @@ func (d *Driver115) Move(ctx context.Context, dstDirID string, fileIDs ...string
 	if err := client.Move(dstDirID, fileIDs...); err != nil {
 		return err
 	}
-	d.invalidateDirCache()
+	d.invalidateDirCacheByIDs(false, fileIDs...)
 	return nil
 }
 
@@ -3065,7 +3221,7 @@ func (d *Driver115) Rename(ctx context.Context, fileID, newName string) error {
 	if err := client.Rename(fileID, newName); err != nil {
 		return err
 	}
-	d.invalidateDirCache()
+	d.invalidateDirCacheByIDs(false, fileID)
 	return nil
 }
 
@@ -3077,7 +3233,11 @@ func (d *Driver115) BatchRename(ctx context.Context, files map[string]string) er
 	if err := client.BatchRename(files); err != nil {
 		return err
 	}
-	d.invalidateDirCache()
+	ids := make([]string, 0, len(files))
+	for id := range files {
+		ids = append(ids, id)
+	}
+	d.invalidateDirCacheByIDs(false, ids...)
 	return nil
 }
 

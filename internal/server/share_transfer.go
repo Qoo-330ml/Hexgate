@@ -529,10 +529,117 @@ func recordPendingShareTransferTopLevel(taskIndex int, savePath, shareCode, rece
 	return snapshot.ID
 }
 
+type unhintedOrganizerWaiter struct {
+	done chan struct{}
+	err  error
+}
+
+type unhintedOrganizerCoalescer struct {
+	mu      sync.Mutex
+	active  map[int]chan struct{}
+	pending map[int]*unhintedOrganizerWaiter
+}
+
+func newUnhintedOrganizerCoalescer() *unhintedOrganizerCoalescer {
+	return &unhintedOrganizerCoalescer{
+		active:  make(map[int]chan struct{}),
+		pending: make(map[int]*unhintedOrganizerWaiter),
+	}
+}
+
+var unhintedOrgCoalescer = newUnhintedOrganizerCoalescer()
+
+// runCoalesced collapses bursty unhinted triggers targeting the same organizer taskIndex:
+// if a run is already active, arrivals coalesce into at most one follow-up pass once the active
+// pass completes; only the leader of that pass returns the full RunResult to avoid duplicate auto-STRM.
+func (c *unhintedOrganizerCoalescer) runCoalesced(
+	ctx context.Context,
+	taskIndex int,
+	exec func(context.Context) (organizer.RunResult, error),
+) (organizer.RunResult, error) {
+	c.mu.Lock()
+	var myWaiter *unhintedOrganizerWaiter
+	for {
+		activeDone := c.active[taskIndex]
+		if activeDone == nil {
+			// Take the active slot; if we were the pending leader, clear pending so any
+			// arrivals during this new run coalesce into a fresh follow-up pass.
+			if myWaiter != nil && c.pending[taskIndex] == myWaiter {
+				delete(c.pending, taskIndex)
+			}
+			activeDone = make(chan struct{})
+			c.active[taskIndex] = activeDone
+			c.mu.Unlock()
+
+			result, err := exec(ctx)
+
+			c.mu.Lock()
+			if c.active[taskIndex] == activeDone {
+				delete(c.active, taskIndex)
+			}
+			c.mu.Unlock()
+			close(activeDone)
+			if myWaiter != nil {
+				myWaiter.err = err
+				close(myWaiter.done)
+			}
+			return result, err
+		}
+
+		if myWaiter == nil {
+			if existing := c.pending[taskIndex]; existing != nil {
+				c.mu.Unlock()
+				select {
+				case <-existing.done:
+					return organizer.RunResult{}, existing.err
+				case <-ctx.Done():
+					return organizer.RunResult{}, ctx.Err()
+				}
+			}
+			myWaiter = &unhintedOrganizerWaiter{done: make(chan struct{})}
+			c.pending[taskIndex] = myWaiter
+		}
+
+		c.mu.Unlock()
+		select {
+		case <-activeDone:
+		case <-ctx.Done():
+			c.mu.Lock()
+			if c.pending[taskIndex] == myWaiter {
+				delete(c.pending, taskIndex)
+				myWaiter.err = ctx.Err()
+				close(myWaiter.done)
+			}
+			c.mu.Unlock()
+			return organizer.RunResult{}, ctx.Err()
+		}
+		c.mu.Lock()
+	}
+}
+
+func isCoalesceableUnhintedOrganizerCall(hint *organizer.MediaHint) bool {
+	if hint == nil {
+		return true
+	}
+	return hint.PipelineJobID == 0 &&
+		hint.SnapshotID == 0 &&
+		hint.TMDBID == 0 &&
+		strings.TrimSpace(hint.SourcePathOverride) == ""
+}
+
 func runQueuedOrganizerTask(ctx context.Context, taskIndex int, hint *organizer.MediaHint) (organizer.RunResult, error) {
 	if orgService == nil {
 		return organizer.RunResult{}, fmt.Errorf("识别整理服务未初始化")
 	}
+	if isCoalesceableUnhintedOrganizerCall(hint) {
+		return unhintedOrgCoalescer.runCoalesced(ctx, taskIndex, func(runCtx context.Context) (organizer.RunResult, error) {
+			return runQueuedOrganizerTaskDirect(runCtx, taskIndex, hint)
+		})
+	}
+	return runQueuedOrganizerTaskDirect(ctx, taskIndex, hint)
+}
+
+func runQueuedOrganizerTaskDirect(ctx context.Context, taskIndex int, hint *organizer.MediaHint) (organizer.RunResult, error) {
 	loggedWait := false
 	for {
 		result, err := orgService.RunTaskBlockingWithResultAndHint(ctx, taskIndex, hint)

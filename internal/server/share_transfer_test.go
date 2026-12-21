@@ -2,14 +2,18 @@ package server
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/gin-gonic/gin"
 )
 
@@ -337,5 +341,67 @@ func TestFindOrganizerTaskBySourcePathForDriverSkipsLocalAndFallsBackToCloudInbo
 	}
 	if _, _, err := findOrganizerTaskBySourcePathForDriver(onlyLocalCfg, gcfg.DefaultTransferInboxDir, "115-main"); err == nil {
 		t.Fatalf("expected error when only local organizer tasks exist")
+	}
+}
+
+func TestUnhintedOrganizerCoalescerCollapsesBurstTriggers(t *testing.T) {
+	coalescer := newUnhintedOrganizerCoalescer()
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	var execCount atomic.Int32
+	execFn := func(_ context.Context) (organizer.RunResult, error) {
+		n := execCount.Add(1)
+		if n == 1 {
+			close(firstStarted)
+			<-releaseFirst
+		}
+		return organizer.RunResult{ProcessedCount: int(n), StrmPaths: []string{fmt.Sprintf("/video/ep%d.mkv", n)}}, nil
+	}
+
+	var (
+		wg          sync.WaitGroup
+		nonEmptyRes atomic.Int32
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		res, err := coalescer.runCoalesced(context.Background(), 0, execFn)
+		if err != nil {
+			t.Errorf("run #1 unexpected err: %v", err)
+		}
+		if len(res.StrmPaths) > 0 {
+			nonEmptyRes.Add(1)
+		}
+	}()
+
+	select {
+	case <-firstStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first run to start")
+	}
+
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := coalescer.runCoalesced(context.Background(), 0, execFn)
+			if err != nil {
+				t.Errorf("coalesced run unexpected err: %v", err)
+			}
+			if len(res.StrmPaths) > 0 {
+				nonEmptyRes.Add(1)
+			}
+		}()
+	}
+	time.Sleep(40 * time.Millisecond)
+	close(releaseFirst)
+	wg.Wait()
+
+	if got := execCount.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 executions (1 active + 1 coalesced follow-up), got %d", got)
+	}
+	if got := nonEmptyRes.Load(); got != 2 {
+		t.Fatalf("expected only the 2 run leaders to receive StrmPaths (no duplicate auto-STRM), got %d", got)
 	}
 }

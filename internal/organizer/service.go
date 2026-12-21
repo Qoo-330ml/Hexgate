@@ -15,16 +15,19 @@ import (
 )
 
 type Service struct {
-	configPath string
-	logger     *zap.SugaredLogger
-	store      *database.Store
-	doubanOnce sync.Once
-	douban     *DoubanClient
-	mu         sync.Mutex
-	running    bool
-	taskIndex  int
-	cancel     context.CancelFunc
-	afterRun   func(index int, result RunResult)
+	configPath   string
+	logger       *zap.SugaredLogger
+	store        *database.Store
+	doubanOnce   sync.Once
+	douban       *DoubanClient
+	mu           sync.Mutex
+	running      bool
+	taskIndex    int
+	cancel       context.CancelFunc
+	afterRun     func(index int, result RunResult)
+	inboxCacheMu sync.Mutex
+	inboxScans   map[string]*inboxScanSnapshot
+	inboxScanTTL time.Duration
 }
 
 func (s *Service) getDoubanClient() *DoubanClient {
@@ -158,8 +161,14 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 			Error(err))
 	}
 	mediaExts := cfg.Strm.MediaExtMap()
-	source, err := drv.GetFileByPath(ctx, task.SourcePath)
+	source, err := drv.GetDirByPath(ctx, task.SourcePath)
 	if err != nil {
+		if isOrganizerSourceDirNotFoundError(err) && isUnhintedOrganizerRun(hint) {
+			if s.logger != nil {
+				s.logger.Infof("[organizer] 来源目录不存在，跳过本次巡检「%s」（来源：%s）", firstNonEmptyOrg(task.Name, fmt.Sprintf("#%d", index)), task.SourcePath)
+			}
+			return RunResult{}, nil
+		}
 		return RunResult{}, fmt.Errorf("解析来源目录失败: %w", err)
 	}
 	if !source.IsDir() {
@@ -189,33 +198,17 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 		s.logger.Infof("[organizer] 开始%s「%s」（来源：%s）", modeText, taskDisplayName, task.SourcePath)
 	}
 	scanStart := time.Now()
-	var treePaths []string
-	if entries, entryErr := drv.ExportDirTreeEntries(ctx, source.ID, task.SourcePath, 5*time.Minute); entryErr == nil {
-		pathCache.preloadTree(task.SourcePath, entries)
-		treePaths = make([]string, 0, len(entries))
-		for _, entry := range entries {
-			if p := strings.TrimSpace(entry.Path); p != "" {
-				treePaths = append(treePaths, p)
-			}
-		}
-		if s.logger != nil {
-			s.logger.Debugf("[organizer] 目录扫描完成「%s」：发现 %d 个条目（耗时 %s）", taskDisplayName, len(entries), hexlog.FormatDuration(time.Since(scanStart)))
-		}
-	} else {
-		if ctx.Err() != nil {
-			return RunResult{}, fmt.Errorf("导出来源目录树失败: %w", entryErr)
-		}
-		if s.logger != nil {
-			s.logger.Warnf("[organizer] 扁平目录树扫描失败，改用标准目录树导出（%s）：%v", task.SourcePath, entryErr)
-		}
-		treePaths, err = drv.ExportDirTree(ctx, source.ID, 5*time.Minute)
-		if err != nil {
-			return RunResult{}, fmt.Errorf("导出来源目录树失败: %w", err)
-		}
-		if s.logger != nil {
-			s.logger.Debugf("[organizer] 标准目录树扫描完成「%s」：发现 %d 个条目（耗时 %s）", taskDisplayName, len(treePaths), hexlog.FormatDuration(time.Since(scanStart)))
-		}
+	entries, treePaths, scanMode, scanErr := s.scanOrganizerSourceTree(ctx, drv, resolvedDrv.Name, source, index, task, hint)
+	if scanErr != nil {
+		return RunResult{}, fmt.Errorf("导出来源目录树失败: %w", scanErr)
 	}
+	if len(entries) > 0 {
+		pathCache.preloadTree(task.SourcePath, entries)
+	}
+	if s.logger != nil {
+		s.logger.Debugf("[organizer] 目录扫描完成「%s」[%s]：发现 %d 个条目（耗时 %s）", taskDisplayName, scanMode, len(treePaths), hexlog.FormatDuration(time.Since(scanStart)))
+	}
+	inboxCacheKey := inboxScanCacheKey(resolvedDrv.Name, task.SourcePath)
 	root := buildTreeFromPaths(task.SourcePath, treePaths, mediaExts)
 	shareCtx, err := s.applyShareTransferOriginalNameFilter(ctx, drv, pathCache, index, task, mediaExts, root, hint)
 	if err != nil {
@@ -296,6 +289,22 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 		return RunResult{}, nil
 	}
 	strmEntries, err := s.executePlan(ctx, drv, plan, &stats, pathCache)
+	if len(plan.Actions) > 0 || (shareCtx != nil && shareCtx.deleted > 0) {
+		mutated := make([]string, 0, len(plan.Actions))
+		for _, action := range plan.Actions {
+			if p := strings.TrimSpace(action.Path); p != "" {
+				mutated = append(mutated, p)
+			}
+		}
+		if shareCtx != nil && shareCtx.deleted > 0 {
+			for _, f := range shareCtx.files {
+				if p := strings.TrimSpace(f.Path); p != "" {
+					mutated = append(mutated, p)
+				}
+			}
+		}
+		s.evictInboxScanPaths(inboxCacheKey, mutated...)
+	}
 	if err != nil {
 		return RunResult{}, err
 	}
