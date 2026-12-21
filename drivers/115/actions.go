@@ -949,16 +949,13 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 		}, nil
 
 	case "offline_add":
-		urls := paramStringSlice(params, "urls")
-		if len(urls) == 0 {
+		rawURLs := paramStringSlice(params, "urls")
+		if len(rawURLs) == 0 {
 			if raw := paramString(params, "urls"); raw != "" {
-				for _, line := range strings.Split(raw, "\n") {
-					if trimmed := strings.TrimSpace(line); trimmed != "" {
-						urls = append(urls, trimmed)
-					}
-				}
+				rawURLs = []string{raw}
 			}
 		}
+		urls := normalizeOfflineURLs(rawURLs)
 		if len(urls) == 0 {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "urls is required")
 		}
@@ -1696,6 +1693,22 @@ func paramStringSlice(params map[string]any, key string) []string {
 	default:
 		return nil
 	}
+}
+
+// normalizeOfflineURLs splits any embedded newlines inside URL items, trims whitespace,
+// and drops empty lines so multi-line payloads always route through 115's batch API.
+func normalizeOfflineURLs(rawURLs []string) []string {
+	out := make([]string, 0, len(rawURLs))
+	for _, raw := range rawURLs {
+		normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+		normalized = strings.ReplaceAll(normalized, "\r", "\n")
+		for _, line := range strings.Split(normalized, "\n") {
+			if trimmed := strings.TrimSpace(line); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
 }
 
 func nativeAccountInfoData(info *p115.AccountInfoResponse) map[string]any {

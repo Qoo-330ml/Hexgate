@@ -49,6 +49,13 @@ func (s *Service) PollOrganizingWanted(ctx context.Context) (*OrganizingPollRepo
 		err   error
 	}
 	jobStateCache := make(map[uint]cachedPipelineJobResult)
+	type missingJobSummary struct {
+		subscriptionID uint
+		attemptIDs     map[uint]struct{}
+		unitLabels     []string
+	}
+	jobFulfilledCount := make(map[uint]int)
+	missingByJob := make(map[uint]*missingJobSummary)
 	for i := range items {
 		w := items[i]
 		if w.PipelineJobID == nil || *w.PipelineJobID == 0 {
@@ -152,17 +159,46 @@ func (s *Service) PollOrganizingWanted(ctx context.Context) (*OrganizingPollRepo
 
 		switch strings.ToLower(strings.TrimSpace(state.Status)) {
 		case database.MediaPipelineStatusSucceeded:
-			// Safety guard for upgrades: if the pipeline ran the organizer but produced zero
-			// organized target files, NEVER treat the staging directory as the new file and
-			// NEVER enqueue the existing healthy file for deletion.
-			pickedPath := ""
-			if len(state.OrganizedPaths) > 0 {
-				pickedPath = pickOrganizedPathForUnit(w, state.OrganizedPaths)
-			}
-			if sel != nil && sel.UpgradePending && state.UsedOrganizer && pickedPath == "" {
-				warnMsg := fmt.Sprintf("洗版流水线 #%d 未产生新的已整理文件，已中止旧文件回收并回退保留原版本", *w.PipelineJobID)
-				rep.Warnings = append(rep.Warnings, warnMsg)
-				rollbackUnit(warnMsg, true)
+			// Match organizer outputs strictly to this wanted unit (never trust job-level success blindly).
+			pickedPath := pickOrganizedPathFromState(w, state)
+			if state.UsedOrganizer && pickedPath == "" {
+				if sel != nil && sel.UpgradePending {
+					warnMsg := fmt.Sprintf("洗版流水线 #%d 未产生新的已整理文件，已中止旧文件回收并回退保留原版本", *w.PipelineJobID)
+					rep.Warnings = append(rep.Warnings, warnMsg)
+					rollbackUnit(warnMsg, true)
+					continue
+				}
+				if sel != nil && sel.PartFollowupPending {
+					warnMsg := fmt.Sprintf("分片追更流水线 #%d 未产生匹配的已整理文件，已无损回退保留已有分片", *w.PipelineJobID)
+					rep.Warnings = append(rep.Warnings, warnMsg)
+					rollbackUnit(warnMsg, true)
+					continue
+				}
+				// Normal unit: organizer ran but produced no file matching this unit (e.g. wrong season/specials or empty).
+				// Revert to wanted instead of falsely marking fulfilled.
+				_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(map[string]any{
+					"status":            database.WantedStatusWanted,
+					"current_file_path": "",
+					"active_attempt_id": nil,
+					"pipeline_job_id":   nil,
+					"next_search_at":    &now,
+					"updated_at":        now,
+				}).Error
+				rep.Reverted++
+				touchedSubs[w.SubscriptionID] = true
+
+				ms := missingByJob[jobID]
+				if ms == nil {
+					ms = &missingJobSummary{
+						subscriptionID: w.SubscriptionID,
+						attemptIDs:     make(map[uint]struct{}),
+					}
+					missingByJob[jobID] = ms
+				}
+				if w.ActiveAttemptID != nil && *w.ActiveAttemptID > 0 {
+					ms.attemptIDs[*w.ActiveAttemptID] = struct{}{}
+				}
+				ms.unitLabels = append(ms.unitLabels, formatUnitLabel(&w))
 				continue
 			}
 
@@ -214,6 +250,7 @@ func (s *Service) PollOrganizingWanted(ctx context.Context) (*OrganizingPollRepo
 			}
 			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(updates).Error
 			rep.Fulfilled++
+			jobFulfilledCount[jobID]++
 			touchedSubs[w.SubscriptionID] = true
 
 			if sel != nil && sel.UpgradePending {
@@ -231,6 +268,49 @@ func (s *Service) PollOrganizingWanted(ctx context.Context) (*OrganizingPollRepo
 
 		case database.MediaPipelineStatusCancelled:
 			rollbackUnit("流水线已被人工释放或取消", false)
+		}
+	}
+
+	for jobID, ms := range missingByJob {
+		labelPreview := strings.Join(ms.unitLabels, ", ")
+		if len(ms.unitLabels) > 6 {
+			labelPreview = fmt.Sprintf("%s 等 %d 集", strings.Join(ms.unitLabels[:6], ", "), len(ms.unitLabels))
+		}
+		if jobFulfilledCount[jobID] == 0 {
+			reason := fmt.Sprintf("整理流水线 #%d 完成但未产出任何匹配的已整理文件（%s），已回退待搜并拉黑本次候选", jobID, labelPreview)
+			rep.Warnings = append(rep.Warnings, reason)
+			attemptUpdates := map[string]any{
+				"status":         database.AttemptStatusFailed,
+				"blacklisted":    true,
+				"failure_reason": reason,
+				"updated_at":     now,
+			}
+			if len(ms.attemptIDs) > 0 {
+				attIDs := make([]uint, 0, len(ms.attemptIDs))
+				for id := range ms.attemptIDs {
+					attIDs = append(attIDs, id)
+				}
+				_ = s.store.DB.Model(&database.SubscriptionAttempt{}).
+					Where("id IN ?", attIDs).
+					Updates(attemptUpdates).Error
+			} else {
+				_ = s.store.DB.Model(&database.SubscriptionAttempt{}).
+					Where("pipeline_job_id = ?", jobID).
+					Updates(attemptUpdates).Error
+			}
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: ms.subscriptionID,
+				EventType:      "organize_no_matched_files",
+				Summary:        reason,
+			})
+		} else {
+			reason := fmt.Sprintf("整理流水线 #%d 部分单元未产出已整理文件（%s），已回退这些单元等待补齐", jobID, labelPreview)
+			rep.Warnings = append(rep.Warnings, reason)
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: ms.subscriptionID,
+				EventType:      "organize_partial_missing",
+				Summary:        reason,
+			})
 		}
 	}
 
@@ -730,6 +810,42 @@ func sameNormalizedCloudPath(a, b string) bool {
 	return na != "" && strings.EqualFold(na, nb)
 }
 
+func pickOrganizedPathFromState(w database.SubscriptionWantedItem, state PipelineJobState) string {
+	if len(state.OrganizedFiles) > 0 {
+		if w.Kind == "movie" {
+			for _, rec := range state.OrganizedFiles {
+				p := strings.TrimSpace(rec.Path)
+				if p == "" {
+					continue
+				}
+				if rec.MediaType == "" || strings.EqualFold(rec.MediaType, "movie") {
+					return p
+				}
+			}
+			for _, rec := range state.OrganizedFiles {
+				if p := strings.TrimSpace(rec.Path); p != "" {
+					return p
+				}
+			}
+			return ""
+		}
+		for _, rec := range state.OrganizedFiles {
+			p := strings.TrimSpace(rec.Path)
+			if p == "" {
+				continue
+			}
+			if strings.EqualFold(rec.MediaType, "movie") {
+				continue
+			}
+			if rec.Season == w.SeasonNumber && rec.Episode == w.EpisodeNumber {
+				return p
+			}
+		}
+		return ""
+	}
+	return pickOrganizedPathForUnit(w, state.OrganizedPaths)
+}
+
 func pickOrganizedPathForUnit(w database.SubscriptionWantedItem, paths []string) string {
 	if len(paths) == 0 {
 		return ""
@@ -740,7 +856,7 @@ func pickOrganizedPathForUnit(w database.SubscriptionWantedItem, paths []string)
 	for _, p := range paths {
 		parsed := matcher.ParseCandidate(matcher.CandidateInput{Title: p})
 		sn := parsed.Season
-		if sn <= 0 {
+		if !parsed.SeasonExplicit && sn <= 0 {
 			sn = w.SeasonNumber
 		}
 		if sn == w.SeasonNumber && sliceContainsInt(parsed.Episodes, w.EpisodeNumber) {

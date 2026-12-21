@@ -220,6 +220,14 @@ type StageUploadOutcome struct {
 	PipelineJobID uint
 }
 
+// OrganizedFileRecord carries structured organizer output metadata for exact per-unit matching.
+type OrganizedFileRecord struct {
+	Path      string
+	Season    int
+	Episode   int
+	MediaType string // "movie" | "tv" | ""
+}
+
 // PipelineJobState reports the status and organized target paths of a MediaPipelineJob.
 type PipelineJobState struct {
 	Status         string // "pending" | "running" | "succeeded" | "failed" | "needs_review" | "cancelled"
@@ -227,6 +235,7 @@ type PipelineJobState struct {
 	ErrorMessage   string
 	UsedOrganizer  bool
 	OrganizedPaths []string
+	OrganizedFiles []OrganizedFileRecord
 }
 
 // SubscriptionCleanupBackend is optionally implemented by DeliveryBackend to cancel

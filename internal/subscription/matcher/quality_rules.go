@@ -85,7 +85,7 @@ func ParseCandidate(cand CandidateInput) ParsedCandidate {
 	combined := strings.TrimSpace(cand.Title + " " + cand.Subtitle)
 	lowerCombined := strings.ToLower(combined)
 
-	season, episodes, isPack, maxEp := extractEpisodesFromParsed(cand.Title, cand.Subtitle, p, ps, hasPS, cand.SeasonHint, cand.EpisodeHint)
+	season, seasonExplicit, episodes, isPack, maxEp := extractEpisodesFromParsed(cand.Title, cand.Subtitle, p, ps, hasPS, cand.SeasonHint, cand.EpisodeHint)
 	year := p.Year
 	if year == 0 && hasPS {
 		year = ps.Year
@@ -139,6 +139,7 @@ func ParseCandidate(cand CandidateInput) ParsedCandidate {
 		Year:              year,
 		YearRange:         hasMovieYearRange(cand.Title),
 		Season:            season,
+		SeasonExplicit:    seasonExplicit,
 		Episodes:          episodes,
 		IsSeasonPack:      isPack,
 		MaxEpisodeHint:    maxEp,

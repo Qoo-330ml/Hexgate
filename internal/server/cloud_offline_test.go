@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -470,5 +471,43 @@ func TestServerListShareFilesCachesStatic115AndSingleflights(t *testing.T) {
 	_, _, _ = listShareFilesWithCache(context.Background(), cache, "quark-1", "quark", "https://pan.quark.cn/s/abc", "", fetchQuark)
 	if quarkCalls.Load() != 2 {
 		t.Fatalf("mutable quark provider must bypass static 115 cache, got %d calls", quarkCalls.Load())
+	}
+}
+
+func TestOfflineTaskMatchesED2KHashAndMultiLineSplit(t *testing.T) {
+	ed2kHash := "8dd8de383f11aaea9d818587c21665ea"
+	ed2kURL := "ed2k://|file|Dr.STONE.S00E03.2160p.mkv|2912345678|8DD8DE383F11AAEA9D818587C21665EA|/"
+	otherURL := "ed2k://|file|Dr.STONE.S01E01.2160p.mkv|1512345678|11111111111111111111111111111111|/"
+
+	if got := extractED2KHash(ed2kURL); got != ed2kHash {
+		t.Fatalf("extractED2KHash = %q, want %q", got, ed2kHash)
+	}
+	if got := extractOfflineURLHash(ed2kURL); got != ed2kHash {
+		t.Fatalf("extractOfflineURLHash = %q, want %q", got, ed2kHash)
+	}
+
+	// 115 returns 32-char lowercase hex hash in offline_add data.hashes for ED2K links.
+	resp := &vfsplugin.ActionResponse{
+		OK:   true,
+		Data: map[string]any{"hashes": []any{strings.ToUpper(ed2kHash)}},
+	}
+	if got := firstReturnedOfflineHash(resp); got != ed2kHash {
+		t.Fatalf("firstReturnedOfflineHash(ED2K) = %q, want %q", got, ed2kHash)
+	}
+
+	// Match via ED2K info_hash even if taskURL differs in encoding or taskID is placeholder.
+	if !offlineTaskMatches("offline-placeholder", ed2kURL, ed2kHash, "") {
+		t.Fatalf("expected ed2k rawURL to match 115 task by 32-char info_hash")
+	}
+	if !offlineTaskMatches(ed2kHash, "", ed2kHash, "") {
+		t.Fatalf("expected ed2k taskID hash to match 115 task info_hash")
+	}
+	if offlineTaskMatches(ed2kHash, ed2kURL, "11111111111111111111111111111111", otherURL) {
+		t.Fatalf("different ed2k hash must not match")
+	}
+
+	lines := splitOfflineURLs("  " + ed2kURL + "\r\n\n" + otherURL + "  \n")
+	if len(lines) != 2 || lines[0] != ed2kURL || lines[1] != otherURL {
+		t.Fatalf("splitOfflineURLs = %#v, want 2 clean lines", lines)
 	}
 }

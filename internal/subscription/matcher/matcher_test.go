@@ -327,3 +327,40 @@ func TestParseCandidate_PTTitleWithSlashesNotTruncatedAsPath(t *testing.T) {
 		t.Fatalf("expected MatchIdentity S01E205 match, got %+v", m)
 	}
 }
+
+func TestParseCandidate_ExplicitSeasonZeroNotDefaultedToSeasonOne(t *testing.T) {
+	media := MediaIdentity{
+		Kind:          "tv",
+		Title:         "石纪元",
+		OriginalTitle: "Dr. STONE",
+		Year:          2019,
+		Aliases:       []string{"Dr. STONE", "新石纪"},
+	}
+
+	specialTitle := "/每日更新/tv/日番/石纪元 (2019)/Season 0/石纪元 - S00E03 - 2160p - BDRip - AV1 - FLAC - AAC - ASS - NoxiaAI.mkv"
+	p := ParseCandidate(CandidateInput{Title: specialTitle})
+	if !p.SeasonExplicit || p.Season != 0 {
+		t.Fatalf("expected explicit Season=0 for S00E03, got Season=%d SeasonExplicit=%v", p.Season, p.SeasonExplicit)
+	}
+	if len(p.Episodes) != 1 || p.Episodes[0] != 3 {
+		t.Fatalf("expected Episodes=[3], got %v", p.Episodes)
+	}
+	m := MatchIdentity(media, CandidateInput{Title: specialTitle}, p)
+	if !m.Matched || m.Season != 0 || len(m.Episodes) != 1 || m.Episodes[0] != 3 {
+		t.Fatalf("explicit S00E03 must remain Season=0 in MatchIdentity, got %+v", m)
+	}
+
+	parentDirSpecial := ParseCandidate(CandidateInput{Title: "/每日更新/tv/日番/石纪元 (2019)/Season 0/石纪元 - E03.mkv"})
+	if !parentDirSpecial.SeasonExplicit || parentDirSpecial.Season != 0 {
+		t.Fatalf("expected explicit Season=0 from Season 0 parent dir, got Season=%d SeasonExplicit=%v", parentDirSpecial.Season, parentDirSpecial.SeasonExplicit)
+	}
+
+	seasonless := ParseCandidate(CandidateInput{Title: "石纪元 - E03 [1080p].mkv"})
+	if seasonless.SeasonExplicit || seasonless.Season != 0 {
+		t.Fatalf("expected non-explicit Season=0 for seasonless E03, got Season=%d SeasonExplicit=%v", seasonless.Season, seasonless.SeasonExplicit)
+	}
+	mSeasonless := MatchIdentity(media, CandidateInput{Title: "石纪元 - E03 [1080p].mkv"}, seasonless)
+	if !mSeasonless.Matched || mSeasonless.Season != 1 || len(mSeasonless.Episodes) != 1 || mSeasonless.Episodes[0] != 3 {
+		t.Fatalf("seasonless E03 should still default to Season=1, got %+v", mSeasonless)
+	}
+}

@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	candidateParseVersion = 4
+	candidateParseVersion = 5
 	// defaultPassiveFeedAirLeadDays wakes sleeping subscriptions this many calendar days
 	// ahead of the next episode/movie air date to absorb timezone offsets and early leaks.
 	defaultPassiveFeedAirLeadDays = 1
@@ -1184,7 +1184,7 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 		}
 		if len(eligibleSources) > 0 {
 			q := media.Title
-			if media.Kind == "tv" && wanted.SeasonNumber > 0 && wanted.EpisodeNumber > 0 {
+			if media.Kind == "tv" && wanted.SeasonNumber >= 0 && wanted.EpisodeNumber > 0 {
 				q = fmt.Sprintf("%s S%02dE%02d", media.Title, wanted.SeasonNumber, wanted.EpisodeNumber)
 			}
 			req := vfsplugin.SourceSearchRequest{
@@ -2580,85 +2580,126 @@ func (s *Service) executeCloudDelivery(
 		if rawURL == "" {
 			return 0, fmt.Errorf("离线候选缺少链接")
 		}
-		lockedUnits, epClaimIDs, _, epClaimErr := s.acquireEpisodeClaimsForUnits(sub, units, "cloud_offline", defaultCloudClaimTTL)
-		if epClaimErr != nil || len(lockedUnits) == 0 {
-			return 0, epClaimErr
-		}
-		units = lockedUnits
-		claimedIDs, err := s.store.Subscriptions.ClaimWantedItems(
-			s.store.DB,
-			wantedIDs(units),
-			[]string{database.WantedStatusWanted, database.WantedStatusWaiting, database.WantedStatusAwaitingSubtitles},
-			database.WantedStatusDownloading,
-		)
-		if err != nil || len(claimedIDs) == 0 {
-			s.releaseEpisodeClaimsByIDs(epClaimIDs)
-			return 0, err
+		blacklistedFPs, _ := s.store.Subscriptions.ListBlacklistedFingerprints(s.store.DB, sub.ID)
+		batches, isMultiLine, skippedLines := buildCloudOfflineBatches(media, sc.cand.Fingerprint, rawURL, units, blacklistedFPs)
+		if len(batches) == 0 {
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: sub.ID,
+				EventType:      "cloud_offline_no_wanted_match",
+				Summary:        fmt.Sprintf("离线链接内未匹配到当前缺失剧集（已跳过 %d 条无关或已拉黑子链接）: %s", skippedLines, sc.cand.Title),
+			})
+			return 0, nil
 		}
 
 		if s.isDryRun() {
-			s.releaseEpisodeClaimsByIDs(epClaimIDs)
-			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
+			matchedTotal := 0
+			for _, b := range batches {
+				matchedTotal += len(b.Units)
+			}
 			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 				SubscriptionID: sub.ID,
 				EventType:      "dry_run_cloud_offline",
-				Summary:        fmt.Sprintf("[演练] 命中云离线候选（%d 单元）: %s", len(claimedIDs), sc.cand.Title),
+				Summary:        fmt.Sprintf("[演练] 命中云离线候选（%d 任务 / %d 单元）: %s", len(batches), matchedTotal, sc.cand.Title),
 			})
 			return 0, nil
 		}
 
 		qualSnap := matcher.SnapshotFromParsed(sc.parsed)
 		qualJSON, _ := qualSnap.MarshalFullJSON()
-		attempt := &database.SubscriptionAttempt{
-			SubscriptionID:       sub.ID,
-			CandidateID:          &sc.cand.ID,
-			CandidateFingerprint: sc.cand.Fingerprint,
-			UnitsJSON:            mustMarshalJSON(claimedIDs, "[]"),
-			DeliveryMethod:       "cloud_offline",
-			OwnedByHexgate:       true,
-			TargetStorageID:      storageID,
-			RemotePath:           rawURL,
-			QualityJSON:          qualJSON,
-			Status:               database.AttemptStatusSubmitting,
-			CreatedAt:            s.now(),
-		}
-		_ = s.store.Subscriptions.CreateAttempt(s.store.DB, attempt)
-		s.bindEpisodeClaims(epClaimIDs, attempt.ID, rawURL)
+		totalDispatched := 0
+		submittedTasks := 0
+		var firstErr error
+		for _, batch := range batches {
+			if ctx.Err() != nil {
+				break
+			}
+			lockedUnits, epClaimIDs, _, epClaimErr := s.acquireEpisodeClaimsForUnits(sub, batch.Units, "cloud_offline", defaultCloudClaimTTL)
+			if epClaimErr != nil || len(lockedUnits) == 0 {
+				if epClaimErr != nil && firstErr == nil {
+					firstErr = epClaimErr
+				}
+				continue
+			}
+			claimedIDs, cErr := s.store.Subscriptions.ClaimWantedItems(
+				s.store.DB,
+				wantedIDs(lockedUnits),
+				[]string{database.WantedStatusWanted, database.WantedStatusWaiting, database.WantedStatusAwaitingSubtitles},
+				database.WantedStatusDownloading,
+			)
+			if cErr != nil || len(claimedIDs) == 0 {
+				s.releaseEpisodeClaimsByIDs(epClaimIDs)
+				if cErr != nil && firstErr == nil {
+					firstErr = cErr
+				}
+				continue
+			}
 
-		taskID, oErr := s.delivery.SubmitCloudOffline(ctx, CloudOfflineRequest{
-			StorageID:    storageID,
-			URL:          rawURL,
-			PipelineHint: s.buildPipelineHint(sub, media, units),
-		})
-		if oErr != nil {
-			attempt.Status = database.AttemptStatusFailed
-			attempt.FailureReason = oErr.Error()
-			attempt.Blacklisted = true
+			attempt := &database.SubscriptionAttempt{
+				SubscriptionID:       sub.ID,
+				CandidateID:          &sc.cand.ID,
+				CandidateFingerprint: batch.Fingerprint,
+				UnitsJSON:            mustMarshalJSON(claimedIDs, "[]"),
+				DeliveryMethod:       "cloud_offline",
+				OwnedByHexgate:       true,
+				TargetStorageID:      storageID,
+				RemotePath:           batch.URL,
+				QualityJSON:          qualJSON,
+				Status:               database.AttemptStatusSubmitting,
+				CreatedAt:            s.now(),
+			}
+			_ = s.store.Subscriptions.CreateAttempt(s.store.DB, attempt)
+			s.bindEpisodeClaims(epClaimIDs, attempt.ID, batch.URL)
+
+			taskID, oErr := s.delivery.SubmitCloudOffline(ctx, CloudOfflineRequest{
+				StorageID:    storageID,
+				URL:          batch.URL,
+				PipelineHint: s.buildPipelineHint(sub, media, lockedUnits),
+			})
+			if oErr != nil {
+				attempt.Status = database.AttemptStatusFailed
+				attempt.FailureReason = oErr.Error()
+				attempt.Blacklisted = !isCloudChannelRateLimitError(oErr)
+				_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
+				s.releaseEpisodeClaimsByIDs(epClaimIDs)
+				s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
+				if firstErr == nil {
+					firstErr = oErr
+				}
+				if isCloudChannelRateLimitError(oErr) || ctx.Err() != nil {
+					break
+				}
+				continue
+			}
+			attempt.OfflineTaskID = taskID
+			attempt.Status = database.AttemptStatusActive
 			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
-			s.releaseEpisodeClaimsByIDs(epClaimIDs)
-			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
-			return 0, oErr
-		}
-		attempt.OfflineTaskID = taskID
-		attempt.Status = database.AttemptStatusActive
-		_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
-		s.bindEpisodeClaims(epClaimIDs, attempt.ID, taskID)
+			s.bindEpisodeClaims(epClaimIDs, attempt.ID, taskID)
 
-		s.stampActivePartsOnWanted(claimedIDs, sc, nil, units)
-		now := s.now()
-		if len(claimedIDs) > 0 {
-			_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", claimedIDs).Updates(map[string]any{
-				"active_attempt_id": attempt.ID,
-				"grabbed_at":        &now,
-				"updated_at":        now,
-			}).Error
+			s.stampActivePartsOnWanted(claimedIDs, sc, nil, lockedUnits)
+			now := s.now()
+			if len(claimedIDs) > 0 {
+				_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id IN ?", claimedIDs).Updates(map[string]any{
+					"active_attempt_id": attempt.ID,
+					"grabbed_at":        &now,
+					"updated_at":        now,
+				}).Error
+			}
+			totalDispatched += len(claimedIDs)
+			submittedTasks++
+		}
+		if totalDispatched == 0 {
+			return 0, firstErr
+		}
+		summary := fmt.Sprintf("已提交云端离线任务（%d 单元）: %s", totalDispatched, sc.cand.Title)
+		if isMultiLine {
+			summary = fmt.Sprintf("已拆分多行离线链接并提交 %d 个子任务（覆盖 %d 单元，跳过 %d 条无关子链接）: %s", submittedTasks, totalDispatched, skippedLines, sc.cand.Title)
 		}
 		_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 			SubscriptionID: sub.ID,
 			EventType:      "cloud_offline_submitted",
-			Summary:        fmt.Sprintf("已提交云端离线任务（%d 单元）: %s", len(claimedIDs), sc.cand.Title),
+			Summary:        summary,
 		})
-		return len(claimedIDs), nil
+		return totalDispatched, nil
 
 	case "pt_upload":
 		n, _, ptErr := s.executePTDelivery(ctx, sub, media, storageID, sc, units, false, nil)
@@ -2956,21 +2997,15 @@ func (s *Service) buildPipelineHint(sub *database.Subscription, media *database.
 		}
 	}
 	if media.Kind == "tv" && len(units) > 0 {
-		commonSeason := 0
-		consistent := true
-		for _, u := range units {
-			if u.SeasonNumber <= 0 {
-				consistent = false
-				break
-			}
-			if commonSeason == 0 {
-				commonSeason = u.SeasonNumber
-			} else if u.SeasonNumber != commonSeason {
+		commonSeason := units[0].SeasonNumber
+		consistent := commonSeason >= 0
+		for _, u := range units[1:] {
+			if u.SeasonNumber < 0 || u.SeasonNumber != commonSeason {
 				consistent = false
 				break
 			}
 		}
-		if consistent && commonSeason > 0 {
+		if consistent {
 			sn := commonSeason
 			hint.SeasonNumber = &sn
 		}
@@ -4043,23 +4078,35 @@ func matchCandidateToPendingUnits(
 	}
 	s1Year := seasonAirYear[1]
 	isCloudShare := strings.EqualFold(strings.TrimSpace(cand.SourceKind), "cloud_share")
+	isMultiFileOfflinePack := strings.EqualFold(strings.TrimSpace(cand.SourceKind), "ed2k") &&
+		(strings.Contains(strings.TrimSpace(cand.DownloadURL), "\n") || strings.Contains(strings.TrimSpace(cand.ED2K), "\n"))
+	isMultiFilePack := isCloudShare || isMultiFileOfflinePack
 
 	var out []database.SubscriptionWantedItem
 	for _, w := range pending {
-		if candSeason > 0 && w.SeasonNumber != candSeason {
+		if parsed.SeasonExplicit && candSeason == 0 {
+			if w.SeasonNumber != 0 {
+				continue
+			}
+		} else if candSeason > 0 && w.SeasonNumber != candSeason {
 			continue
 		}
-		if candSeason == 0 {
+		if candSeason == 0 && !parsed.SeasonExplicit {
+			// Unmarked single-item releases default to Season 1 in PT/scene naming
+			// and must never match Season 0 (Specials); multi-file packs are filtered per-entry later.
+			if w.SeasonNumber == 0 && !isMultiFilePack {
+				continue
+			}
 			targetYear := seasonAirYear[w.SeasonNumber]
 			// A release dated strictly before the target season aired (allowing 1-year pre-air tolerance)
 			// cannot contain that later season (e.g., 2021 S01 BDRemux must never match 2026 S03).
-			if parsed.Year > 0 && targetYear > 0 && parsed.Year < targetYear-1 {
+			if parsed.Year > 0 && targetYear > 0 && parsed.Year < targetYear-1 && !isMultiFileOfflinePack {
 				continue
 			}
 			// Unmarked non-cloud-share releases default to Season 1 in PT/scene naming;
 			// only allow matching Season > 1 when the release year explicitly aligns with that later season
 			// and is strictly newer than Season 1's air year.
-			if w.SeasonNumber > 1 && !isCloudShare {
+			if w.SeasonNumber > 1 && !isMultiFilePack {
 				yearDiff := parsed.Year - targetYear
 				if yearDiff < 0 {
 					yearDiff = -yearDiff
@@ -4125,7 +4172,7 @@ func matchShareFilesToWanted(media *database.MediaItem, entries []ShareFileEntry
 		}
 		p := matcher.ParseCandidate(matcher.CandidateInput{Title: e.Path})
 		sn := p.Season
-		if sn <= 0 {
+		if !p.SeasonExplicit && sn <= 0 {
 			if singleSeason > 0 {
 				sn = singleSeason
 			} else {
@@ -4156,10 +4203,229 @@ func matchShareFilesToWanted(media *database.MediaItem, entries []ShareFileEntry
 	return fileIDs, units
 }
 
+type offlineSubmissionBatch struct {
+	URL         string
+	FileName    string
+	Units       []database.SubscriptionWantedItem
+	Fingerprint string
+}
+
+func splitOfflineURLs(raw string) []string {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	seen := make(map[string]struct{})
+	out := make([]string, 0, 4)
+	for _, line := range strings.Split(normalized, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func parseOfflineURLEntry(rawURL string) (name string, size int64, isED2K bool) {
+	trimmed := strings.TrimSpace(rawURL)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "ed2k://") {
+		parts := strings.Split(trimmed, "|")
+		if len(parts) >= 5 && strings.EqualFold(strings.TrimSpace(parts[1]), "file") {
+			name = parts[2]
+			if unesc, err := url.PathUnescape(name); err == nil {
+				name = unesc
+			}
+			size, _ = strconv.ParseInt(strings.TrimSpace(parts[3]), 10, 64)
+			return strings.TrimSpace(name), size, true
+		}
+		return "", 0, true
+	}
+	if strings.HasPrefix(lower, "magnet:?") {
+		if u, err := url.Parse(trimmed); err == nil {
+			return strings.TrimSpace(u.Query().Get("dn")), 0, false
+		}
+		return "", 0, false
+	}
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "ftp://") {
+		if u, err := url.Parse(trimmed); err == nil {
+			base := filepath.Base(u.Path)
+			if unesc, err := url.PathUnescape(base); err == nil {
+				base = unesc
+			}
+			if base != "." && base != "/" {
+				return strings.TrimSpace(base), 0, false
+			}
+		}
+	}
+	return "", 0, false
+}
+
+func offlineLineFingerprint(baseFP, rawURL string) string {
+	return baseFP + "#line:" + hashShort(strings.TrimSpace(rawURL))
+}
+
+func buildCloudOfflineBatches(
+	media *database.MediaItem,
+	baseFP, rawURL string,
+	units []database.SubscriptionWantedItem,
+	blacklistedFPs map[string]struct{},
+) (batches []offlineSubmissionBatch, isMultiLine bool, skipped int) {
+	lines := splitOfflineURLs(rawURL)
+	if len(lines) == 0 || len(units) == 0 {
+		return nil, false, 0
+	}
+	if len(lines) == 1 {
+		line := lines[0]
+		name, _, isED2K := parseOfflineURLEntry(line)
+		if isED2K && media.Kind != "movie" && name != "" {
+			if !isVideoFileName(name) {
+				return nil, false, 1
+			}
+			p := matcher.ParseCandidate(matcher.CandidateInput{Title: name})
+			if p.SeasonExplicit && len(p.Episodes) > 0 {
+				matched := make([]database.SubscriptionWantedItem, 0, len(units))
+				for _, u := range units {
+					if u.SeasonNumber == p.Season && sliceContainsInt(p.Episodes, u.EpisodeNumber) {
+						matched = append(matched, u)
+					}
+				}
+				if len(matched) == 0 {
+					return nil, false, 1
+				}
+				units = matched
+			}
+		}
+		return []offlineSubmissionBatch{{
+			URL:         line,
+			FileName:    name,
+			Units:       units,
+			Fingerprint: baseFP,
+		}}, false, 0
+	}
+
+	isMultiLine = true
+	if media.Kind == "movie" {
+		bestIdx := -1
+		bestSize := int64(-1)
+		bestName := ""
+		for i, line := range lines {
+			lineFP := offlineLineFingerprint(baseFP, line)
+			if _, bl := blacklistedFPs[lineFP]; bl {
+				continue
+			}
+			name, size, isED2K := parseOfflineURLEntry(line)
+			if isED2K && (name == "" || !isVideoFileName(name)) {
+				continue
+			}
+			if !isED2K && name != "" {
+				if ext := filepath.Ext(name); ext != "" && !isVideoFileName(name) {
+					continue
+				}
+			}
+			if bestIdx < 0 || size > bestSize {
+				bestIdx = i
+				bestSize = size
+				bestName = name
+			}
+		}
+		if bestIdx < 0 {
+			return nil, true, len(lines)
+		}
+		bestLine := lines[bestIdx]
+		return []offlineSubmissionBatch{{
+			URL:         bestLine,
+			FileName:    bestName,
+			Units:       units,
+			Fingerprint: offlineLineFingerprint(baseFP, bestLine),
+		}}, true, len(lines) - 1
+	}
+
+	pendingMap := make(map[[2]int]database.SubscriptionWantedItem, len(units))
+	singleSeason := 0
+	seasonsSeen := map[int]struct{}{}
+	for _, w := range units {
+		pendingMap[[2]int{w.SeasonNumber, w.EpisodeNumber}] = w
+		seasonsSeen[w.SeasonNumber] = struct{}{}
+		singleSeason = w.SeasonNumber
+	}
+	if len(seasonsSeen) != 1 {
+		singleSeason = 0
+	}
+
+	assignedUnitIDs := make(map[uint]bool, len(units))
+	for _, line := range lines {
+		lineFP := offlineLineFingerprint(baseFP, line)
+		if _, bl := blacklistedFPs[lineFP]; bl {
+			skipped++
+			continue
+		}
+		name, _, isED2K := parseOfflineURLEntry(line)
+		if name == "" {
+			skipped++
+			continue
+		}
+		if isED2K {
+			if !isVideoFileName(name) {
+				skipped++
+				continue
+			}
+		} else if ext := filepath.Ext(name); ext != "" && !isVideoFileName(name) {
+			skipped++
+			continue
+		}
+		p := matcher.ParseCandidate(matcher.CandidateInput{Title: name})
+		sn := p.Season
+		if !p.SeasonExplicit && sn <= 0 {
+			if singleSeason > 0 {
+				sn = singleSeason
+			} else {
+				sn = 1
+			}
+		}
+		var matched []database.SubscriptionWantedItem
+		for _, ep := range p.Episodes {
+			w, ok := pendingMap[[2]int{sn, ep}]
+			if !ok || assignedUnitIDs[w.ID] {
+				continue
+			}
+			assignedUnitIDs[w.ID] = true
+			matched = append(matched, w)
+		}
+		if len(matched) == 0 {
+			skipped++
+			continue
+		}
+		sort.Slice(matched, func(i, j int) bool {
+			if matched[i].SeasonNumber != matched[j].SeasonNumber {
+				return matched[i].SeasonNumber < matched[j].SeasonNumber
+			}
+			return matched[i].EpisodeNumber < matched[j].EpisodeNumber
+		})
+		batches = append(batches, offlineSubmissionBatch{
+			URL:         line,
+			FileName:    name,
+			Units:       matched,
+			Fingerprint: lineFP,
+		})
+	}
+	sort.Slice(batches, func(i, j int) bool {
+		a, b := batches[i].Units[0], batches[j].Units[0]
+		if a.SeasonNumber != b.SeasonNumber {
+			return a.SeasonNumber < b.SeasonNumber
+		}
+		return a.EpisodeNumber < b.EpisodeNumber
+	})
+	return batches, true, skipped
+}
+
 func decodeOrParseCandidate(cand database.ResourceCandidate, in matcher.CandidateInput) matcher.ParsedCandidate {
 	if cand.ParseVersion == candidateParseVersion && strings.TrimSpace(cand.ParsedJSON) != "" && cand.ParsedJSON != "{}" {
 		var p matcher.ParsedCandidate
-		if err := json.Unmarshal([]byte(cand.ParsedJSON), &p); err == nil && (p.Resolution != "" || p.Season > 0 || len(p.Episodes) > 0 || p.SourceTier != "") {
+		if err := json.Unmarshal([]byte(cand.ParsedJSON), &p); err == nil && (p.Resolution != "" || p.Season > 0 || p.SeasonExplicit || len(p.Episodes) > 0 || p.SourceTier != "") {
 			return p
 		}
 	}
@@ -4184,7 +4450,7 @@ func buildSearchQueries(media *database.MediaItem, pending []database.Subscripti
 	if media.OriginalTitle != "" && !strings.EqualFold(media.OriginalTitle, media.Title) {
 		add(media.OriginalTitle)
 	}
-	if media.Kind == "tv" && len(pending) == 1 && pending[0].SeasonNumber > 0 && pending[0].EpisodeNumber > 0 {
+	if media.Kind == "tv" && len(pending) == 1 && pending[0].SeasonNumber >= 0 && pending[0].EpisodeNumber > 0 {
 		add(fmt.Sprintf("%s S%02dE%02d", media.Title, pending[0].SeasonNumber, pending[0].EpisodeNumber))
 	}
 	return queries

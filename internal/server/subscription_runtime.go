@@ -928,28 +928,37 @@ func (b *serverDeliveryBackend) SubmitCloudOffline(ctx context.Context, req subs
 		}
 	}
 	prov := b.StorageProvider(req.StorageID)
+	offlineURLs := splitOfflineURLs(req.URL)
+	singleURL := strings.TrimSpace(req.URL)
+	if len(offlineURLs) > 0 {
+		singleURL = offlineURLs[0]
+	}
 	var resp *vfsplugin.ActionResponse
 	switch prov {
 	case "123pan":
 		resp, err = drv.ExecuteAction(ctx, "offline_download", map[string]any{
-			"url":    req.URL,
+			"url":    singleURL,
 			"dir_id": dirID,
 		})
 	case "guangyapan":
-		params := map[string]any{"url": req.URL}
+		params := map[string]any{"url": singleURL}
 		if dirID != "" && dirID != "0" {
 			params["parent_id"] = dirID
 		}
 		resp, err = drv.ExecuteAction(ctx, "offline_download", params)
 	default:
+		submitURLs := offlineURLs
+		if len(submitURLs) == 0 && singleURL != "" {
+			submitURLs = []string{singleURL}
+		}
 		resp, err = drv.ExecuteAction(ctx, "offline_add", map[string]any{
-			"urls":   []string{req.URL},
+			"urls":   submitURLs,
 			"dir_id": dirID,
 		})
 	}
 	if err != nil {
-		if prov != "123pan" && prov != "guangyapan" && isOfflineTaskExistedError(err) {
-			if h := vfsplugin.ExtractMagnetInfoHash(req.URL); h != "" {
+		if prov != "123pan" && prov != "guangyapan" && len(offlineURLs) <= 1 && isOfflineTaskExistedError(err) {
+			if h := extractOfflineURLHash(singleURL); h != "" {
 				return h, nil
 			}
 		}
@@ -971,10 +980,74 @@ func (b *serverDeliveryBackend) SubmitCloudOffline(ctx context.Context, req subs
 			return h, nil
 		}
 	}
-	if h := vfsplugin.ExtractMagnetInfoHash(req.URL); h != "" {
-		return h, nil
+	if len(offlineURLs) <= 1 {
+		if h := extractOfflineURLHash(singleURL); h != "" {
+			return h, nil
+		}
 	}
 	return fmt.Sprintf("offline-%d", time.Now().UnixNano()), nil
+}
+
+func splitOfflineURLs(raw string) []string {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	lines := strings.Split(normalized, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func isHexHashString(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// extractED2KHash extracts the lowercase 32-char hex MD4 hash from an ed2k://|file|...|size|<hash>|/ URI.
+func extractED2KHash(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(strings.ToLower(trimmed), "ed2k://") {
+		return ""
+	}
+	parts := strings.Split(trimmed, "|")
+	if len(parts) < 5 || !strings.EqualFold(strings.TrimSpace(parts[1]), "file") {
+		return ""
+	}
+	h := strings.TrimSpace(parts[4])
+	if len(h) == 32 && isHexHashString(h) {
+		return strings.ToLower(h)
+	}
+	return ""
+}
+
+// extractOfflineURLHash extracts a canonical lowercase hex hash from a magnet (40-char SHA1)
+// or ed2k (32-char MD4) offline link.
+func extractOfflineURLHash(rawURL string) string {
+	if h := vfsplugin.ExtractMagnetInfoHash(rawURL); h != "" {
+		return h
+	}
+	return extractED2KHash(rawURL)
+}
+
+// normalizeOfflineTaskHash normalizes a 115 offline task hash: 40-char hex (BT),
+// 32-char hex (ED2K/HTTP), or 32-char base32 BTIH fallback.
+func normalizeOfflineTaskHash(raw string) string {
+	s := strings.TrimSpace(raw)
+	if (len(s) == 40 || len(s) == 32) && isHexHashString(s) {
+		return strings.ToLower(s)
+	}
+	return vfsplugin.NormalizeInfoHash(s)
 }
 
 func isOfflineTaskExistedError(err error) bool {
@@ -1000,14 +1073,14 @@ func firstReturnedOfflineHash(resp *vfsplugin.ActionResponse) string {
 	switch v := raw.(type) {
 	case []string:
 		for _, item := range v {
-			if h := vfsplugin.NormalizeInfoHash(item); h != "" {
+			if h := normalizeOfflineTaskHash(item); h != "" {
 				return h
 			}
 		}
 	case []any:
 		for _, item := range v {
 			if s, ok := item.(string); ok {
-				if h := vfsplugin.NormalizeInfoHash(s); h != "" {
+				if h := normalizeOfflineTaskHash(s); h != "" {
 					return h
 				}
 			}
@@ -1100,14 +1173,14 @@ func extractMagnetInfoHash(rawURL string) string {
 }
 
 func offlineTaskMatches(taskID, rawURL, taskInfoHash, taskURL string) bool {
-	targetHash := vfsplugin.NormalizeInfoHash(taskID)
+	targetHash := normalizeOfflineTaskHash(taskID)
 	if targetHash == "" {
-		targetHash = vfsplugin.ExtractMagnetInfoHash(rawURL)
+		targetHash = extractOfflineURLHash(rawURL)
 	}
 	if targetHash != "" {
-		gotHash := vfsplugin.NormalizeInfoHash(taskInfoHash)
+		gotHash := normalizeOfflineTaskHash(taskInfoHash)
 		if gotHash == "" {
-			gotHash = vfsplugin.ExtractMagnetInfoHash(taskURL)
+			gotHash = extractOfflineURLHash(taskURL)
 		}
 		if gotHash != "" {
 			return gotHash == targetHash
@@ -1976,6 +2049,12 @@ func (b *serverDeliveryBackend) CheckMediaPipelineJob(_ context.Context, jobID u
 			}
 			if p != "" {
 				st.OrganizedPaths = append(st.OrganizedPaths, p)
+				st.OrganizedFiles = append(st.OrganizedFiles, subscription.OrganizedFileRecord{
+					Path:      p,
+					Season:    rec.Season,
+					Episode:   rec.Episode,
+					MediaType: strings.TrimSpace(rec.MediaType),
+				})
 			}
 		}
 	}

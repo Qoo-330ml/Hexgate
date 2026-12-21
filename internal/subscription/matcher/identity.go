@@ -357,14 +357,14 @@ func parseChineseSeasonNumber(raw string) int {
 	return 0
 }
 
-func extractSeasonFromParentDirs(path string) int {
+func extractSeasonFromParentDirs(path string) (int, bool) {
 	if !organizer.LooksLikeMediaPath(path) {
-		return 0
+		return 0, false
 	}
 	norm := strings.ReplaceAll(path, "\\", "/")
 	idx := strings.LastIndex(norm, "/")
 	if idx <= 0 {
-		return 0
+		return 0, false
 	}
 	parts := strings.Split(norm[:idx], "/")
 	for i := len(parts) - 1; i >= 0; i-- {
@@ -373,14 +373,14 @@ func extractSeasonFromParentDirs(path string) int {
 			continue
 		}
 		pd := organizer.ParseMediaName(seg)
-		if pd.SeasonExplicit && pd.Season > 0 {
-			return pd.Season
+		if pd.SeasonExplicit && pd.Season >= 0 {
+			return pd.Season, true
 		}
 		if s := extractCJKNumSeason(seg); s > 0 {
-			return s
+			return s, true
 		}
 	}
-	return 0
+	return 0, false
 }
 
 func extractUnicodeRomanSeason(text string) int {
@@ -401,26 +401,38 @@ func extractEpisodesFromText(title, subtitle string, seasonHint, episodeHint int
 		ps = organizer.ParseMediaName(sanitized)
 		hasPS = true
 	}
-	return extractEpisodesFromParsed(title, subtitle, p, ps, hasPS, seasonHint, episodeHint)
+	season, _, episodes, isPack, maxEpHint = extractEpisodesFromParsed(title, subtitle, p, ps, hasPS, seasonHint, episodeHint)
+	return season, episodes, isPack, maxEpHint
 }
 
-func extractEpisodesFromParsed(title, subtitle string, p, ps organizer.ParsedName, hasPS bool, seasonHint, episodeHint int) (season int, episodes []int, isPack bool, maxEpHint int) {
+func extractEpisodesFromParsed(title, subtitle string, p, ps organizer.ParsedName, hasPS bool, seasonHint, episodeHint int) (season int, seasonExplicit bool, episodes []int, isPack bool, maxEpHint int) {
 	combined := strings.TrimSpace(title + " " + subtitle)
 	if p.SeasonExplicit {
 		season = p.Season
+		seasonExplicit = true
 	}
-	if season == 0 {
-		season = extractSeasonFromParentDirs(title)
+	if !seasonExplicit {
+		if s, ok := extractSeasonFromParentDirs(title); ok {
+			season = s
+			seasonExplicit = true
+		}
 	}
-	if season == 0 {
-		season = extractCJKNumSeason(title)
+	if !seasonExplicit {
+		if s := extractCJKNumSeason(title); s > 0 {
+			season = s
+			seasonExplicit = true
+		}
 	}
-	if season == 0 && subtitle != "" {
+	if !seasonExplicit && subtitle != "" {
 		if hasPS && ps.SeasonExplicit {
 			season = ps.Season
+			seasonExplicit = true
 		}
-		if season == 0 {
-			season = extractCJKNumSeason(subtitle)
+		if !seasonExplicit {
+			if s := extractCJKNumSeason(subtitle); s > 0 {
+				season = s
+				seasonExplicit = true
+			}
 		}
 	}
 
@@ -453,8 +465,9 @@ func extractEpisodesFromParsed(title, subtitle string, p, ps organizer.ParsedNam
 					bStr = combined[idx[8]:idx[9]]
 				}
 				b, _ := strconv.Atoi(bStr)
-				if s > 0 && season == 0 {
+				if s >= 0 && !seasonExplicit {
 					season = s
+					seasonExplicit = true
 				}
 				if b > a && b-a <= 200 {
 					addRange(a, b)
@@ -512,10 +525,13 @@ func extractEpisodesFromParsed(title, subtitle string, p, ps organizer.ParsedNam
 		}
 	}
 
-	if len(epSet) > 0 && season == 0 {
-		season = extractUnicodeRomanSeason(combined)
+	if len(epSet) > 0 && !seasonExplicit {
+		if s := extractUnicodeRomanSeason(combined); s > 0 {
+			season = s
+			seasonExplicit = true
+		}
 	}
-	if season == 0 && seasonHint > 0 {
+	if !seasonExplicit && seasonHint > 0 {
 		season = seasonHint
 	}
 
@@ -536,7 +552,7 @@ func extractEpisodesFromParsed(title, subtitle string, p, ps organizer.ParsedNam
 	if len(episodes) > 1 {
 		isPack = true
 	}
-	return season, episodes, isPack, maxEpHint
+	return season, seasonExplicit, episodes, isPack, maxEpHint
 }
 
 type seasonCombo struct {
@@ -762,7 +778,7 @@ func MatchPreparedIdentity(pm PreparedMediaIdentity, cand CandidateInput, parsed
 		MatchedAlias: bestAlias,
 		MatchedBy:    bestBy,
 	}
-	if bestSeasonFromCombo > 0 && parsed.Season == 0 {
+	if bestSeasonFromCombo > 0 && !parsed.SeasonExplicit && parsed.Season == 0 {
 		parsed.Season = bestSeasonFromCombo
 	}
 	return finalizeUnitMatch(media, parsed, res)
@@ -781,7 +797,7 @@ func finalizeUnitMatch(media MediaIdentity, parsed ParsedCandidate, m IdentityMa
 	}
 
 	season := parsed.Season
-	if season == 0 {
+	if !parsed.SeasonExplicit && season == 0 {
 		season = 1
 	}
 	m.Season = season

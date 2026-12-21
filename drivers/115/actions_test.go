@@ -142,3 +142,19 @@ func TestUDSPlugin115PluginActionsAndAuthURL(t *testing.T) {
 		t.Fatalf("open_oauth StartAuthFlow failed: %+v err=%v", authStart, err)
 	}
 }
+
+func TestNormalizeOfflineURLsSplitsEmbeddedNewlines(t *testing.T) {
+	got := normalizeOfflineURLs([]string{
+		"ed2k://|file|A.mkv|100|8dd8de383f11aaea9d818587c21665ea|/\r\n\ned2k://|file|B.mkv|200|11111111111111111111111111111111|/",
+		"  ",
+		"ed2k://|file|C.mkv|300|22222222222222222222222222222222|/\n",
+	})
+	if len(got) != 3 {
+		t.Fatalf("normalizeOfflineURLs len=%d, want 3: %#v", len(got), got)
+	}
+	if got[0] != "ed2k://|file|A.mkv|100|8dd8de383f11aaea9d818587c21665ea|/" ||
+		got[1] != "ed2k://|file|B.mkv|200|11111111111111111111111111111111|/" ||
+		got[2] != "ed2k://|file|C.mkv|300|22222222222222222222222222222222|/" {
+		t.Fatalf("unexpected normalized URLs: %#v", got)
+	}
+}

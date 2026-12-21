@@ -51,6 +51,7 @@ type ParsedCandidate struct {
 	Year              int      `json:"year,omitempty"`
 	YearRange         bool     `json:"year_range,omitempty"`
 	Season            int      `json:"season,omitempty"`
+	SeasonExplicit    bool     `json:"season_explicit,omitempty"`
 	Episodes          []int    `json:"episodes,omitempty"`
 	IsSeasonPack      bool     `json:"is_season_pack,omitempty"`
 	MaxEpisodeHint    int      `json:"max_episode_hint,omitempty"`
