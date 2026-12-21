@@ -195,6 +195,10 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	ptAdmin.POST("/cookie-sync/run", runPTCookieCloudSyncHandler)
 	ptAdmin.POST("/cookie-sync/extension-token/rotate", rotatePTExtensionTokenHandler)
 	ptAdmin.DELETE("/cookie-sync/extension-token", revokePTExtensionTokenHandler)
+	ptAdmin.GET("/keepalive/status", getPTKeepaliveStatusHandler)
+	ptAdmin.POST("/keepalive/run-all", runPTKeepaliveAllHandler)
+	ptAdmin.POST("/keepalive/:instance_id/run", runPTKeepaliveInstanceHandler)
+	ptAdmin.POST("/keepalive/:instance_id/manual-login", recordPTManualLoginHandler)
 
 	files := admin.Group("/files")
 	files.GET("/roots", getFileManagerRoots)

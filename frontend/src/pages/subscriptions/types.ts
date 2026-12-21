@@ -708,6 +708,13 @@ export type PTPollReport = {
   warnings?: string[]
 }
 
+export type PTCheckinPresetConfig = {
+  supported?: boolean
+  method?: string
+  path?: string
+  risk_note?: string
+}
+
 export type PTSiteCatalogItem = {
   id: string
   name: string
@@ -719,6 +726,10 @@ export type PTSiteCatalogItem = {
   timezone?: string
   min_interval_sec?: number
   hr_seed_hours?: number
+  inactivity_days?: number
+  keepalive_mode?: "web_visit" | "manual_only" | string
+  keepalive_path?: string
+  checkin?: PTCheckinPresetConfig
   notes?: string
   source?: string
   configured: boolean
@@ -729,6 +740,80 @@ export type PTSiteCatalogItem = {
   has_passkey?: boolean
   has_auto_rss?: boolean
   has_custom_rss?: boolean
+}
+
+export type PTKeepaliveSiteStatus = {
+  instance_id: string
+  instance_name: string
+  site_id: string
+  site_name: string
+  base_url?: string
+  enabled: boolean
+  has_cookie: boolean
+  keepalive_mode: "web_visit" | "manual_only" | string
+  keepalive_path?: string
+  keepalive_enabled: boolean
+  keepalive_interval_days: number
+  auto_checkin: boolean
+  checkin_supported: boolean
+  checkin_risk_note?: string
+  inactivity_days: number
+  manual_login_remind_days: number
+  health:
+    | "ok"
+    | "manual_due"
+    | "overdue"
+    | "cookie_expired"
+    | "challenge"
+    | "no_cookie"
+    | "unrecorded"
+    | "warning"
+    | "disabled"
+    | string
+  health_reason?: string
+  days_since_active?: number
+  days_until_inactivity?: number
+  days_since_manual_login?: number
+  last_keepalive_at?: string
+  last_keepalive_status?: string
+  last_keepalive_message?: string
+  next_keepalive_at?: string
+  last_checkin_at?: string
+  last_checkin_date?: string
+  last_checkin_status?: string
+  last_checkin_message?: string
+  checkin_streak?: number
+  last_points_delta?: number
+  next_checkin_at?: string
+  last_manual_login_at?: string
+  last_cookie_updated_at?: string
+}
+
+export type PTKeepaliveSummary = {
+  total: number
+  enabled: number
+  ok: number
+  need_attention: number
+  expired_or_challenge: number
+  manual_only: number
+  auto_checkin_enabled: number
+}
+
+export type PTKeepaliveStatusPayload = {
+  summary: PTKeepaliveSummary
+  items: PTKeepaliveSiteStatus[]
+}
+
+export type PTKeepaliveRunResult = {
+  ok: boolean
+  message: string
+  keepalive_ran?: boolean
+  keepalive_status?: string
+  keepalive_message?: string
+  checkin_ran?: boolean
+  checkin_status?: string
+  checkin_message?: string
+  item: PTKeepaliveSiteStatus
 }
 
 export type PTCookieSyncItemResult = {

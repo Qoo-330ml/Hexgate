@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react"
-import { Cloud, Code2, Puzzle, Rss, SlidersHorizontal } from "lucide-react"
+import { Cloud, Code2, HeartPulse, Puzzle, Rss, SlidersHorizontal } from "lucide-react"
 import { apiFetch } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
 import { Button } from "@/components/ui/button"
 import { SegmentedControl } from "@/components/ui/segmented-control"
 import SlidePanel from "@/components/SlidePanel"
+import { PTKeepaliveTab } from "./PTKeepaliveTab"
 import {
   PTCookieCloudTab,
   PTExtensionSyncTab,
@@ -14,6 +15,8 @@ import {
 } from "./PTPolicyTabs"
 import type { PTManagementState } from "./usePTManagement"
 import type { PTCookieSyncConfigView, PTCookieSyncReport } from "./types"
+
+export type PTPolicyDrawerTab = "policy" | "keepalive" | "cookiecloud" | "extension"
 
 export { PTSiteCatalogModal } from "./PTSiteCatalogModal"
 
@@ -101,19 +104,37 @@ export function PTPolicyDrawer({
   open,
   onClose,
   ptState,
+  initialTab = "policy",
   onSynced,
   onOpenCustomAdapters,
 }: {
   open: boolean
   onClose: () => void
   ptState: PTManagementState
+  initialTab?: PTPolicyDrawerTab
   onSynced?: () => void
   onOpenCustomAdapters?: () => void
 }) {
   const { toast } = useToast()
-  const { syncConfig, syncLoading, lastReport, setLastReport, loadCatalog, loadSyncConfig } = ptState
+  const {
+    syncConfig,
+    syncLoading,
+    lastReport,
+    keepaliveStatus,
+    keepaliveLoading,
+    setLastReport,
+    loadCatalog,
+    loadSyncConfig,
+    loadKeepaliveStatus,
+  } = ptState
 
-  const [syncTab, setSyncTab] = useState<"policy" | "cookiecloud" | "extension">("policy")
+  const [syncTab, setSyncTab] = useState<PTPolicyDrawerTab>(initialTab)
+  useEffect(() => {
+    if (open) {
+      setSyncTab(initialTab)
+      void loadKeepaliveStatus()
+    }
+  }, [open, initialTab, loadKeepaliveStatus])
   const [ccEnabled, setCcEnabled] = useState(false)
   const [ccURL, setCcURL] = useState("")
   const [ccUUID, setCcUUID] = useState("")
@@ -209,7 +230,7 @@ export function PTPolicyDrawer({
         text: `${dryRun ? "试运行完成" : "CookieCloud 同步完成"}：${rep.summary}`,
       })
       if (!dryRun && (rep.updated > 0 || rep.created > 0)) {
-        await loadCatalog()
+        await Promise.all([loadCatalog(), loadKeepaliveStatus()])
         onSynced?.()
       }
     } catch (err) {
@@ -269,13 +290,15 @@ export function PTPolicyDrawer({
   -H "Content-Type: application/json" \\
   -d '{"url":"https://hdsky.me","cookie":"c_secure_uid=...; c_secure_pass=...","auto_create":true}'`
 
+  const attentionCount = keepaliveStatus?.summary?.need_attention ?? 0
+
   return (
     <SlidePanel
       open={open}
       onClose={onClose}
-      title="PT 找种策略 & Cookie 自动同步"
-      description="全局应用于所有已启用的 PT 站点，动漫/公开 BT 源不受 PT 搜站限制"
-      width="560px"
+      title="PT 策略、保活与同步"
+      description="管理 PT 找种策略、防封号保活与签到状态、CookieCloud 与浏览器扩展同步"
+      width="600px"
     >
       <div className="space-y-4 text-xs">
         <SegmentedControl
@@ -287,8 +310,19 @@ export function PTPolicyDrawer({
               label: (
                 <span className="inline-flex items-center gap-1.5">
                   <Rss className="hidden sm:inline h-3.5 w-3.5" />
-                  <span className="sm:hidden">RSS 策略</span>
-                  <span className="hidden sm:inline">RSS 与找种策略</span>
+                  <span>RSS 策略</span>
+                </span>
+              ),
+            },
+            {
+              value: "keepalive",
+              label: (
+                <span className="inline-flex items-center gap-1.5">
+                  <HeartPulse className="hidden sm:inline h-3.5 w-3.5" />
+                  <span>保活签到</span>
+                  {attentionCount > 0 && (
+                    <span className="h-1.5 w-1.5 rounded-full bg-amber-500" title={`${attentionCount} 个站点需关注`} />
+                  )}
                 </span>
               ),
             },
@@ -297,7 +331,7 @@ export function PTPolicyDrawer({
               label: (
                 <span className="inline-flex items-center gap-1.5">
                   <Cloud className="hidden sm:inline h-3.5 w-3.5" />
-                  CookieCloud
+                  <span>CookieCloud</span>
                 </span>
               ),
             },
@@ -306,8 +340,7 @@ export function PTPolicyDrawer({
               label: (
                 <span className="inline-flex items-center gap-1.5">
                   <Puzzle className="hidden sm:inline h-3.5 w-3.5" />
-                  <span className="sm:hidden">扩展同步</span>
-                  <span className="hidden sm:inline">浏览器扩展</span>
+                  <span>扩展同步</span>
                 </span>
               ),
             },
@@ -315,7 +348,13 @@ export function PTPolicyDrawer({
           className="w-full"
         />
 
-        {syncLoading ? (
+        {syncTab === "keepalive" ? (
+          <PTKeepaliveTab
+            status={keepaliveStatus}
+            loading={keepaliveLoading}
+            onRefresh={loadKeepaliveStatus}
+          />
+        ) : syncLoading ? (
           <p className="py-8 text-center text-muted-foreground">正在加载 PT 策略与同步配置...</p>
         ) : syncTab === "policy" ? (
           <PTSearchPolicyTab
@@ -370,7 +409,7 @@ export function PTPolicyDrawer({
           />
         )}
 
-        {lastReport && <PTSyncReportCard report={lastReport} />}
+        {syncTab !== "keepalive" && lastReport && <PTSyncReportCard report={lastReport} />}
 
         {onOpenCustomAdapters && (
           <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-muted/25 px-3.5 py-2.5">

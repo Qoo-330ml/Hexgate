@@ -1,5 +1,5 @@
 import { type ReactNode, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { ChevronRight, Plus, SlidersHorizontal } from "lucide-react"
+import { ChevronRight, HeartPulse, Plus, SlidersHorizontal } from "lucide-react"
 import { apiFetch } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
@@ -17,6 +17,7 @@ import {
 import {
   PTPolicyDrawer,
   PTSiteCatalogModal,
+  type PTPolicyDrawerTab,
 } from "./PTManagementPanel"
 import CustomSiteAdapterDialog, { type CustomPTAdapterView } from "./CustomSiteAdapterDialog"
 import {
@@ -40,6 +41,7 @@ import {
 import type {
   PluginDescriptor,
   PluginInstance,
+  PTKeepaliveSiteStatus,
   PTSiteCatalogItem,
   SourceDiagnoseResponse,
   SourceFeedDemand,
@@ -82,6 +84,7 @@ export default function SourcePluginsPanel({
   const [engineModalOpen, setEngineModalOpen] = useState(false)
   const [ptCatalogOpen, setPtCatalogOpen] = useState(false)
   const [ptPolicyDrawerOpen, setPtPolicyDrawerOpen] = useState(false)
+  const [ptPolicyInitialTab, setPtPolicyInitialTab] = useState<PTPolicyDrawerTab>("policy")
   const [customAdapterOpen, setCustomAdapterOpen] = useState(false)
   const [hexpoolDrawerOpen, setHexpoolDrawerOpen] = useState(false)
   const [hexpoolDrawerTab, setHexpoolDrawerTab] = useState<HexPoolTab>("config")
@@ -247,6 +250,21 @@ export default function SourcePluginsPanel({
     }
     return map
   }, [ptState.sites])
+
+  const keepaliveById = useMemo(() => {
+    const map = new Map<string, PTKeepaliveSiteStatus>()
+    for (const item of ptState.keepaliveStatus?.items || []) {
+      map.set(item.instance_id, item)
+    }
+    return map
+  }, [ptState.keepaliveStatus])
+
+  const ptKeepaliveAttention = ptState.keepaliveStatus?.summary?.need_attention ?? 0
+
+  const openPTPolicyDrawer = useCallback((tab: PTPolicyDrawerTab = "policy") => {
+    setPtPolicyInitialTab(tab)
+    setPtPolicyDrawerOpen(true)
+  }, [])
 
   const persistSourceOrder = useCallback(
     async (nextIds: string[], showSuccessToast = true) => {
@@ -545,19 +563,36 @@ export default function SourcePluginsPanel({
           </button>
 
           {ptInstances.length > 0 && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-8 text-xs"
-              onClick={() => setPtPolicyDrawerOpen(true)}
-            >
-              <SlidersHorizontal className="mr-1.5 h-3.5 w-3.5" />
-              PT 策略
-              {ptState.syncConfig?.cookiecloud_enabled && (
-                <span className="ml-1.5 h-1.5 w-1.5 rounded-full bg-emerald-500" title="CookieCloud 自动同步已开启" />
-              )}
-            </Button>
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => openPTPolicyDrawer("keepalive")}
+              >
+                <HeartPulse className="mr-1.5 h-3.5 w-3.5" />
+                保活签到
+                {ptKeepaliveAttention > 0 && (
+                  <span className="ml-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold text-white">
+                    {ptKeepaliveAttention}
+                  </span>
+                )}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => openPTPolicyDrawer("policy")}
+              >
+                <SlidersHorizontal className="mr-1.5 h-3.5 w-3.5" />
+                PT 策略
+                {ptState.syncConfig?.cookiecloud_enabled && (
+                  <span className="ml-1.5 h-1.5 w-1.5 rounded-full bg-emerald-500" title="CookieCloud 自动同步已开启" />
+                )}
+              </Button>
+            </>
           )}
 
           <Button
@@ -578,6 +613,7 @@ export default function SourcePluginsPanel({
         catalogById={catalogById}
         pluginById={pluginById}
         feedDemandById={feedDemandById}
+        keepaliveById={keepaliveById}
         loading={loading}
         reordering={reordering}
         togglingId={togglingId}
@@ -590,8 +626,10 @@ export default function SourcePluginsPanel({
         onRefresh={() => {
           void loadSources()
           void ptState.loadCatalog()
+          void ptState.loadKeepaliveStatus()
         }}
         onOpenAddPicker={() => setAddPickerOpen(true)}
+        onOpenPTKeepalive={() => openPTPolicyDrawer("keepalive")}
         onReorder={nextIds => void persistSourceOrder(nextIds)}
         onEditPlugin={openEditModal}
         onTogglePluginEnabled={(inst, checked) => void togglePluginEnabled(inst, checked)}
@@ -787,7 +825,7 @@ export default function SourcePluginsPanel({
                 className="h-8 text-xs text-muted-foreground hover:text-foreground"
                 onClick={() => {
                   setAddPickerOpen(false)
-                  setPtPolicyDrawerOpen(true)
+                  openPTPolicyDrawer("cookiecloud")
                 }}
               >
                 CookieCloud 批量同步
@@ -861,7 +899,7 @@ export default function SourcePluginsPanel({
         loading={ptState.catalogLoading}
         onRefresh={() => void ptState.loadCatalog()}
         onSelectSitePreset={handleSelectPTSitePreset}
-        onOpenPolicyDrawer={() => setPtPolicyDrawerOpen(true)}
+        onOpenPolicyDrawer={() => openPTPolicyDrawer("policy")}
         onOpenCustomAdapters={() => setCustomAdapterOpen(true)}
       />
 
@@ -869,6 +907,7 @@ export default function SourcePluginsPanel({
         open={ptPolicyDrawerOpen}
         onClose={() => setPtPolicyDrawerOpen(false)}
         ptState={ptState}
+        initialTab={ptPolicyInitialTab}
         onOpenCustomAdapters={() => setCustomAdapterOpen(true)}
         onSynced={() => {
           void loadSources()

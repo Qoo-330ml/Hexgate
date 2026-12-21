@@ -71,4 +71,24 @@ func TestBuiltinCatalogAndMatching(t *testing.T) {
 	if matched, ok := MatchPresetByHost(list, "pterclub.com"); !ok || matched.ID != "pter" {
 		t.Fatalf("expected legacy pterclub.com match, got %+v ok=%v", matched, ok)
 	}
+
+	// Keepalive & checkin metadata checks
+	if mteam.EffectiveKeepaliveMode() != KeepaliveModeManualOnly || mteam.SupportsCheckin() || mteam.EffectiveInactivityDays() != 40 {
+		t.Fatalf("expected mteam manual_only & no checkin & 40d threshold, got %+v", mteam)
+	}
+	if hdsky.EffectiveKeepaliveMode() != KeepaliveModeWebVisit || hdsky.SupportsCheckin() {
+		t.Fatalf("expected hdsky web_visit & checkin disabled (captcha), got %+v", hdsky)
+	}
+	if !pter.SupportsCheckin() || pter.Checkin == nil || pter.Checkin.Path != "/attendance-ajax.php" {
+		t.Fatalf("expected pter ajax checkin support, got %+v", pter.Checkin)
+	}
+	if audiences, ok := FindBuiltinByID("audiences"); !ok || audiences.SupportsCheckin() {
+		t.Fatalf("expected audiences checkin unsupported, got %+v", audiences)
+	}
+	if hdhome, ok := FindBuiltinByID("hdhome"); !ok || !hdhome.SupportsCheckin() || hdhome.Checkin.Path != "/attendance.php" {
+		t.Fatalf("expected hdhome standard attendance.php support, got %+v", hdhome)
+	}
+	if ttg, ok := FindBuiltinByID("ttg"); !ok || ttg.SupportsCheckin() || ttg.EffectiveKeepalivePath() != "/my.php" {
+		t.Fatalf("expected ttg my.php keepalive & checkin unsupported, got %+v", ttg)
+	}
 }

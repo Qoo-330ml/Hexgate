@@ -540,10 +540,17 @@ func runPTCookieCloudSync(ctx context.Context, opts runCookieCloudSyncOptions) (
 		}
 		// Auto-discover and persist passkey + auto_rss_url for synced PT sites missing them.
 		autoFillIDs := make([]string, 0, len(report.Items))
+		updatedCookieIDs := make([]string, 0, len(report.Items))
 		for _, it := range report.Items {
 			if it.InstanceID != "" && (it.Action == "created" || it.Action == "updated" || it.Action == "unchanged") {
 				autoFillIDs = append(autoFillIDs, it.InstanceID)
 			}
+			if it.InstanceID != "" && (it.Action == "created" || it.Action == "updated") {
+				updatedCookieIDs = append(updatedCookieIDs, it.InstanceID)
+			}
+		}
+		if len(updatedCookieIDs) > 0 {
+			onPTCookiesSynced(updatedCookieIDs)
 		}
 		if len(autoFillIDs) > 0 {
 			fillCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -965,10 +972,17 @@ func ptExtensionPushCookiesHandler(c *gin.Context) {
 		reconcilePluginInstances(c.Request.Context(), *savedCfg)
 	}
 	autoFillIDs := make([]string, 0, len(report.Items))
+	updatedCookieIDs := make([]string, 0, len(report.Items))
 	for _, it := range report.Items {
 		if it.InstanceID != "" && (it.Action == "created" || it.Action == "updated" || it.Action == "unchanged") {
 			autoFillIDs = append(autoFillIDs, it.InstanceID)
 		}
+		if it.InstanceID != "" && (it.Action == "created" || it.Action == "updated") {
+			updatedCookieIDs = append(updatedCookieIDs, it.InstanceID)
+		}
+	}
+	if len(updatedCookieIDs) > 0 {
+		onPTCookiesSynced(updatedCookieIDs)
 	}
 	if len(autoFillIDs) > 0 {
 		fillCtx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)

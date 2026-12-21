@@ -5,6 +5,7 @@ import { useToast } from "@/lib/toast"
 import type {
   PTCookieSyncConfigView,
   PTCookieSyncReport,
+  PTKeepaliveStatusPayload,
   PTSiteCatalogItem,
 } from "./types"
 
@@ -15,8 +16,11 @@ export type PTManagementState = {
   syncConfig: PTCookieSyncConfigView | null
   syncLoading: boolean
   lastReport: PTCookieSyncReport | null
+  keepaliveStatus: PTKeepaliveStatusPayload | null
+  keepaliveLoading: boolean
   loadCatalog: () => Promise<void>
   loadSyncConfig: () => Promise<void>
+  loadKeepaliveStatus: () => Promise<void>
   setLastReport: (rep: PTCookieSyncReport | null) => void
 }
 
@@ -29,6 +33,9 @@ export function usePTManagement(refreshKey = 0): PTManagementState {
   const [syncLoading, setSyncLoading] = useState(true)
   const [syncConfig, setSyncConfig] = useState<PTCookieSyncConfigView | null>(null)
   const [lastReport, setLastReport] = useState<PTCookieSyncReport | null>(null)
+
+  const [keepaliveLoading, setKeepaliveLoading] = useState(true)
+  const [keepaliveStatus, setKeepaliveStatus] = useState<PTKeepaliveStatusPayload | null>(null)
 
   const loadCatalog = useCallback(async () => {
     setCatalogLoading(true)
@@ -69,10 +76,27 @@ export function usePTManagement(refreshKey = 0): PTManagementState {
     }
   }, [toast])
 
+  const loadKeepaliveStatus = useCallback(async () => {
+    setKeepaliveLoading(true)
+    try {
+      const res = await apiFetch("/api/pt/keepalive/status")
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(json.error || `加载 PT 保活状态失败 (HTTP ${res.status})`)
+      }
+      setKeepaliveStatus((json.data as PTKeepaliveStatusPayload) || null)
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "加载 PT 保活状态失败") })
+    } finally {
+      setKeepaliveLoading(false)
+    }
+  }, [toast])
+
   useEffect(() => {
     void loadCatalog()
     void loadSyncConfig()
-  }, [loadCatalog, loadSyncConfig, refreshKey])
+    void loadKeepaliveStatus()
+  }, [loadCatalog, loadSyncConfig, loadKeepaliveStatus, refreshKey])
 
   return {
     sites,
@@ -81,8 +105,11 @@ export function usePTManagement(refreshKey = 0): PTManagementState {
     syncConfig,
     syncLoading,
     lastReport,
+    keepaliveStatus,
+    keepaliveLoading,
     loadCatalog,
     loadSyncConfig,
+    loadKeepaliveStatus,
     setLastReport,
   }
 }

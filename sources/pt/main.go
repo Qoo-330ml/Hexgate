@@ -127,6 +127,41 @@ func (p *ptPlugin) Manifest() vfsplugin.Manifest {
 					Help:    "当站点因未读强制公告将页面重定向回首页时，自动提交无验证码的确认动作并重试原请求（同时在日志记录公告摘要）",
 				},
 				{
+					Key:     "keepalive_enabled",
+					Label:   "开启低频网页保活",
+					Type:    "boolean",
+					Default: true,
+					Help:    "仅对 Cookie 型 NexusPHP 站点生效：每 N 天随机时段访问站点首页刷新 last_access 并检测 Cookie 是否失效；M-Team 等 API 站会自动跳过并改为人工登录提醒",
+				},
+				{
+					Key:     "keepalive_interval_days",
+					Label:   "网页保活间隔（天）",
+					Type:    "number",
+					Default: 2,
+					Help:    "建议 1–5 天；定时执行将自动附加随机时间抖动，避免固定整点规律访问",
+				},
+				{
+					Key:     "auto_checkin",
+					Label:   "开启每日自动签到（仅标准 NexusPHP）",
+					Type:    "boolean",
+					Default: false,
+					Help:    "默认关闭；仅对支持无验证码 attendance.php 的站点生效。M-Team、HDSky、Audiences、SSD、TTG 等不支持或高风控站点将自动跳过，遇验证码立即中止",
+				},
+				{
+					Key:     "inactivity_days",
+					Label:   "不登录清理红线（天，0 按站点预设）",
+					Type:    "number",
+					Default: 0,
+					Help:    "站点连续未登录可能封号/删号的天数（留 0 使用内置预设，如 M-Team 40 天、多数站 60 天）",
+				},
+				{
+					Key:     "manual_login_remind_days",
+					Label:   "人工浏览器登录提醒周期（天）",
+					Type:    "number",
+					Default: 25,
+					Help:    "用于 M-Team 等人工保活站（及任意站点防忘登）：距上次手动打卡超过该天数时推送提醒",
+				},
+				{
 					Key:         "user_agent",
 					Label:       "User-Agent",
 					Type:        "text",
@@ -150,6 +185,16 @@ func (p *ptPlugin) Manifest() vfsplugin.Manifest {
 				ID:          "discover_rss",
 				Title:       "自动提取 Passkey 并生成 RSS 链接",
 				Description: "使用当前站点 Cookie 从 usercp.php 自动提取 passkey 并生成标准 torrentrss.php 链接",
+			},
+			{
+				ID:          "keepalive",
+				Title:       "执行网页保活与登录态检测",
+				Description: "Cookie 型站点低频访问首页刷新活跃时间并检测 Cookie 是否失效；M-Team 等 API 站仅返回人工保活策略，绝不调用禁用接口",
+			},
+			{
+				ID:          "checkin",
+				Title:       "执行标准 NexusPHP 站点签到",
+				Description: "仅对声明支持无验证码签到的站点执行每日 attendance 签到，遇验证码或风控立即中止",
 			},
 		},
 	}
@@ -475,6 +520,10 @@ func (p *ptInstance) ExecuteAction(ctx context.Context, actionID string, params 
 			}
 		}
 		return p.discoverRSSAction(ctx, force)
+	case "keepalive":
+		return p.keepaliveAction(ctx, params)
+	case "checkin":
+		return p.checkinAction(ctx, params)
 	default:
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeUnsupported, "不支持的实例动作: %s", actionID)
 	}

@@ -305,6 +305,7 @@ func reloadCronScheduler() {
 	registerDownloadCompleteOrganizerScheduler()
 	registerPendingDeletionScheduler()
 	registerPTCookieSyncScheduler(cfg)
+	registerPTKeepaliveScheduler(cfg)
 	registerPluginScheduledActions(cfg)
 }
 

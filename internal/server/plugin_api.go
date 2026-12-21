@@ -498,6 +498,9 @@ func executePluginActionHandler(c *gin.Context) {
 		}
 		emitPluginScheduledActionLog(pluginID, displayName, label, mode, "手动签到", resp, nil)
 	}
+	if pluginID == "pt" && inst != nil && (strings.EqualFold(actionID, "keepalive") || strings.EqualFold(actionID, "checkin")) {
+		recordPTDirectActionResult(*inst, actionID, resp, nil)
+	}
 	if pluginID == "pt" && strings.EqualFold(actionID, "discover_rss") && resp != nil && resp.OK {
 		overwritePK := false
 		if req.Params != nil {

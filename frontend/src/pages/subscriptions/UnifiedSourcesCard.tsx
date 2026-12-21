@@ -33,7 +33,13 @@ import {
   sourceTypeMeta,
   type SourceSandboxTarget,
 } from "./sourcePluginUtils"
-import type { PluginDescriptor, PluginInstance, PTSiteCatalogItem, SourceFeedDemand } from "./types"
+import type {
+  PluginDescriptor,
+  PluginInstance,
+  PTKeepaliveSiteStatus,
+  PTSiteCatalogItem,
+  SourceFeedDemand,
+} from "./types"
 
 export type UnifiedSourceItem =
   | { kind: "plugin"; id: string; instance: PluginInstance }
@@ -46,6 +52,7 @@ type Props = {
   catalogById: Map<string, PTSiteCatalogItem>
   pluginById: Map<string, PluginDescriptor>
   feedDemandById: Map<string, SourceFeedDemand>
+  keepaliveById: Map<string, PTKeepaliveSiteStatus>
   loading: boolean
   reordering: boolean
   togglingId: string
@@ -57,6 +64,7 @@ type Props = {
   pluginSupportsCheckin: (pluginType: string) => boolean
   onRefresh: () => void
   onOpenAddPicker: () => void
+  onOpenPTKeepalive: () => void
   onReorder: (nextIds: string[]) => void
   onEditPlugin: (inst: PluginInstance) => void
   onTogglePluginEnabled: (inst: PluginInstance, enabled: boolean) => void
@@ -132,6 +140,7 @@ export default function UnifiedSourcesCard({
   catalogById,
   pluginById,
   feedDemandById,
+  keepaliveById,
   loading,
   reordering,
   togglingId,
@@ -143,6 +152,7 @@ export default function UnifiedSourcesCard({
   pluginSupportsCheckin,
   onRefresh,
   onOpenAddPicker,
+  onOpenPTKeepalive,
   onReorder,
   onEditPlugin,
   onTogglePluginEnabled,
@@ -547,6 +557,7 @@ export default function UnifiedSourcesCard({
 
                   const siteId = isPT ? getExtraString(inst, "site_id").toLowerCase() : ""
                   const cat = isPT ? catalogById.get(siteId) : undefined
+                  const keepalive = isPT ? keepaliveById.get(inst.id) : undefined
                   const ptDriver = isPT ? getExtraString(inst, "driver") || (siteId === "mteam" ? "mteam_api" : "nexusphp") : ""
                   const isApiKey = isPT && (ptDriver === "mteam_api" || cat?.auth_type === "apikey")
                   const customRSS = isPT ? getExtraString(inst, "rss_url") : ""
@@ -630,6 +641,45 @@ export default function UnifiedSourcesCard({
                                     H&amp;R {cat.hr_seed_hours}h
                                   </Badge>
                                 ) : null}
+                                {keepalive && inst.enabled && (
+                                  <button
+                                    type="button"
+                                    onClick={onOpenPTKeepalive}
+                                    title={keepalive.health_reason || "点击管理 PT 保活与签到"}
+                                    className={cn(
+                                      "inline-flex items-center gap-1 rounded-full border px-1.5 py-0 text-[10px] font-medium transition-colors cursor-pointer",
+                                      keepalive.health === "cookie_expired" ||
+                                        keepalive.health === "challenge" ||
+                                        keepalive.health === "overdue"
+                                        ? "border-rose-500/35 bg-rose-500/10 text-rose-600 hover:bg-rose-500/15 dark:text-rose-300"
+                                        : keepalive.health === "manual_due" ||
+                                            keepalive.health === "warning" ||
+                                            keepalive.health === "no_cookie" ||
+                                            keepalive.health === "unrecorded"
+                                          ? "border-amber-500/35 bg-amber-500/10 text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+                                          : "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300",
+                                    )}
+                                  >
+                                    <span>
+                                      {keepalive.health === "cookie_expired"
+                                        ? "Cookie 失效"
+                                        : keepalive.health === "challenge"
+                                          ? "需验证码"
+                                          : keepalive.health === "overdue"
+                                            ? "临近封号"
+                                            : keepalive.health === "manual_due"
+                                              ? "建议登录"
+                                              : keepalive.health === "unrecorded"
+                                                ? "待登录打卡"
+                                                : keepalive.health === "no_cookie"
+                                                  ? "缺 Cookie"
+                                                  : keepalive.keepalive_mode === "manual_only" &&
+                                                      typeof keepalive.days_until_inactivity === "number"
+                                                    ? `剩 ${keepalive.days_until_inactivity} 天`
+                                                    : "保活正常"}
+                                    </span>
+                                  </button>
+                                )}
                               </>
                             ) : (
                               <>
