@@ -189,6 +189,12 @@ type dian115Client struct {
 	detailMu       sync.Mutex
 	detailCache    map[string]cachedResourceDetail
 	detailInflight map[string]*detailInflightCall
+
+	turnstileSolver  *turnstileSolver
+	turnstileTimeout time.Duration
+	policyMu         sync.Mutex
+	policyCache      *portalPolicy
+	policyCacheUntil time.Time
 }
 
 func newDian115Client(baseURL, rawToken, email, password string, httpClient *http.Client, store *stateStore, minInterval time.Duration, maxUnlocksPerMin int) *dian115Client {
@@ -225,7 +231,81 @@ func newDian115Client(baseURL, rawToken, email, password string, httpClient *htt
 		detailCacheTTL:   defaultDetailCacheTTL,
 		detailCache:      make(map[string]cachedResourceDetail),
 		detailInflight:   make(map[string]*detailInflightCall),
+		turnstileTimeout: defaultTurnstileTimeoutSec * time.Second,
 	}
+}
+
+func (c *dian115Client) configureTurnstileSolver(endpoint, apiKey string, timeoutSec int) {
+	if timeoutSec <= 0 {
+		timeoutSec = defaultTurnstileTimeoutSec
+	}
+	if timeoutSec < minTurnstileTimeoutSec {
+		timeoutSec = minTurnstileTimeoutSec
+	}
+	if timeoutSec > maxTurnstileTimeoutSec {
+		timeoutSec = maxTurnstileTimeoutSec
+	}
+	c.turnstileSolver = newTurnstileSolver(endpoint, apiKey)
+	c.turnstileTimeout = time.Duration(timeoutSec) * time.Second
+}
+
+func (c *dian115Client) turnstileSolverConfigured() bool {
+	return c.turnstileSolver != nil && c.turnstileSolver.configured()
+}
+
+func (c *dian115Client) invalidatePolicyCache() {
+	c.policyMu.Lock()
+	c.policyCache = nil
+	c.policyCacheUntil = time.Time{}
+	c.policyMu.Unlock()
+}
+
+func (c *dian115Client) getPolicyCached(ctx context.Context) (*portalPolicy, error) {
+	c.policyMu.Lock()
+	if c.policyCache != nil && c.now().Before(c.policyCacheUntil) {
+		pol := *c.policyCache
+		c.policyMu.Unlock()
+		return &pol, nil
+	}
+	c.policyMu.Unlock()
+
+	pol, err := c.GetPolicy(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.policyMu.Lock()
+	c.policyCache = pol
+	c.policyCacheUntil = c.now().Add(5 * time.Minute)
+	c.policyMu.Unlock()
+	return pol, nil
+}
+
+// acquireTurnstileToken 在站点开启 Turnstile 时通过外部求解网关获取一次性 token。
+// 站点未开启 Turnstile 时返回空 token；未配置求解服务时返回可操作的认证错误。
+func (c *dian115Client) acquireTurnstileToken(ctx context.Context, action string) (string, error) {
+	pol, err := c.getPolicyCached(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !pol.TurnstileEnabled {
+		return "", nil
+	}
+	siteKey := strings.TrimSpace(pol.TurnstileSiteKey)
+	if siteKey == "" {
+		return "", vfsplugin.NewError(vfsplugin.ErrCodeAuth, "颠影开启了 Turnstile 但策略未返回 site key，无法自动求解，请在浏览器登录后于高级设置粘贴 portal_token Cookie")
+	}
+	if !c.turnstileSolverConfigured() {
+		return "", vfsplugin.NewError(vfsplugin.ErrCodeAuth, "颠影当前开启了 Turnstile 人机验证，需在高级设置配置 Turnstile 求解服务（turnstile_solver_url），或在浏览器登录后粘贴 portal_token Cookie")
+	}
+	pageURL := strings.TrimRight(c.baseURL, "/") + "/login"
+	token, solveErr := c.turnstileSolver.Solve(ctx, pageURL, siteKey, action, c.turnstileTimeout)
+	if solveErr != nil {
+		return "", vfsplugin.NewError(vfsplugin.ErrCodeAuth, "颠影 Turnstile 求解失败（%s）：%v；可改用浏览器登录后粘贴 portal_token Cookie 兜底", action, solveErr)
+	}
+	if token == "" {
+		return "", vfsplugin.NewError(vfsplugin.ErrCodeAuth, "颠影 Turnstile 求解服务未返回 token（%s）", action)
+	}
+	return token, nil
 }
 
 func (c *dian115Client) authModeLabel() string {
@@ -680,19 +760,38 @@ func (c *dian115Client) loginWithCredentials(ctx context.Context) error {
 	if c.email == "" || c.password == "" {
 		return vfsplugin.NewError(vfsplugin.ErrCodeAuth, "未配置登录邮箱与密码，请填写邮箱密码或在高级设置粘贴 portal_token Cookie")
 	}
-	pol, err := c.GetPolicy(ctx)
-	if err != nil {
-		return err
-	}
-	if pol.TurnstileEnabled {
-		return vfsplugin.NewError(vfsplugin.ErrCodeAuth, "颠影当前开启了 Turnstile 人机验证，无法使用邮箱密码自动登录，请在浏览器登录后于高级设置粘贴 portal_token Cookie")
-	}
-	status, body, hdr, err := c.signedRequestRaw(ctx, http.MethodPost, "/api/portal/auth/login", "/login", map[string]any{
-		"email":    c.email,
-		"password": c.password,
-	}, false)
-	if err != nil {
-		return err
+	var (
+		status int
+		body   []byte
+		hdr    http.Header
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		token, tErr := c.acquireTurnstileToken(ctx, "portal_login")
+		if tErr != nil {
+			return tErr
+		}
+		payload := map[string]any{
+			"email":    c.email,
+			"password": c.password,
+		}
+		if token != "" {
+			payload["turnstile_token"] = token
+		}
+		var reqErr error
+		status, body, hdr, reqErr = c.signedRequestRaw(ctx, http.MethodPost, "/api/portal/auth/login", "/login", payload, false)
+		if reqErr != nil {
+			return reqErr
+		}
+		var probe struct {
+			Code string `json:"code"`
+		}
+		_ = json.Unmarshal(body, &probe)
+		codeLower := strings.ToLower(strings.TrimSpace(probe.Code))
+		if (codeLower == "turnstile_failed" || codeLower == "turnstile_required") && attempt == 0 {
+			c.invalidatePolicyCache()
+			continue
+		}
+		break
 	}
 	var resp struct {
 		Code        string `json:"code"`
@@ -1067,15 +1166,26 @@ func (c *dian115Client) UnlockShare(ctx context.Context, shareID, resourceID int
 	if err := c.reserveUnlockSlot(); err != nil {
 		return nil, err
 	}
-	reqBody := map[string]any{
-		"share_id": shareID,
-	}
-	if resourceID > 0 {
-		reqBody["resource_id"] = resourceID
-	}
-	status, body, _, err := c.signedRequestRaw(ctx, http.MethodPost, "/api/portal/unlock", sharePagePath(shareID), reqBody, true)
-	if err != nil {
-		return nil, err
+	var (
+		status int
+		body   []byte
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		st, bd, reqErr := c.requestUnlock(ctx, shareID, resourceID)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		status, body = st, bd
+		var probe struct {
+			Code string `json:"code"`
+		}
+		_ = json.Unmarshal(body, &probe)
+		codeLower := strings.ToLower(strings.TrimSpace(probe.Code))
+		if (codeLower == "turnstile_failed" || codeLower == "turnstile_required") && attempt == 0 {
+			c.invalidatePolicyCache()
+			continue
+		}
+		break
 	}
 
 	var raw struct {
@@ -1147,6 +1257,24 @@ func (c *dian115Client) UnlockShare(ctx context.Context, shareID, resourceID int
 		Already:     already,
 		Owner:       raw.Owner || raw.Unlock.Owner,
 	}, nil
+}
+
+func (c *dian115Client) requestUnlock(ctx context.Context, shareID, resourceID int64) (int, []byte, error) {
+	token, err := c.acquireTurnstileToken(ctx, "portal_unlock")
+	if err != nil {
+		return 0, nil, err
+	}
+	reqBody := map[string]any{
+		"share_id": shareID,
+	}
+	if resourceID > 0 {
+		reqBody["resource_id"] = resourceID
+	}
+	if token != "" {
+		reqBody["turnstile_token"] = token
+	}
+	status, body, _, err := c.signedRequestRaw(ctx, http.MethodPost, "/api/portal/unlock", sharePagePath(shareID), reqBody, true)
+	return status, body, err
 }
 
 func (c *dian115Client) Signin(ctx context.Context, mode string) (*portalSigninResult, error) {

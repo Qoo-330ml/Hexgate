@@ -16,7 +16,7 @@ import (
 
 const (
 	pluginID      = "dian115"
-	pluginVersion = "0.1.0"
+	pluginVersion = "0.2.0"
 )
 
 type Dian115Plugin struct {
@@ -41,6 +41,8 @@ func (p *Dian115Plugin) Manifest() vfsplugin.Manifest {
 	maxInterval := 30.0
 	stepHalf := 0.5
 	minZero := 0.0
+	minTurnstileTimeout := 15.0
+	maxTurnstileTimeout := 120.0
 	return vfsplugin.Manifest{
 		ID:          pluginID,
 		Category:    vfsplugin.CategorySource,
@@ -81,14 +83,37 @@ func (p *Dian115Plugin) Manifest() vfsplugin.Manifest {
 					Label:       "登录密码",
 					Type:        "password",
 					Placeholder: "颠影账号登录密码",
-					Help:        "与登录邮箱配合使用；若未来站点开启 Turnstile 人机验证，可改在高级设置填写 Cookie 兜底",
+					Help:        "与登录邮箱配合使用；站点开启 Turnstile 时优先用高级设置里的求解服务自动获取 token，未配置求解服务则需粘贴 Cookie 兜底",
 				},
 				{
 					Key:         "token",
 					Label:       "portal_token Cookie（可选，Turnstile 兜底）",
 					Type:        "password",
 					Placeholder: "留空即使用邮箱密码登录；仅在开启 Turnstile 时粘贴",
-					Help:        "在浏览器登录颠影后复制 portal_token 值或完整 Cookie；若填写则优先使用该 Cookie",
+					Help:        "在浏览器登录颠影后复制 portal_token 值或完整 Cookie；若填写则优先使用该 Cookie，不触发 Turnstile 求解",
+				},
+				{
+					Key:         "turnstile_solver_url",
+					Label:       "Turnstile 求解服务地址（可选）",
+					Type:        "url",
+					Placeholder: "如 http://127.0.0.1:8191",
+					Help:        "站点开启 Turnstile 时用于自动生成登录/解锁 token。支持同步网关 POST /solve 或 YesCaptcha/CapSolver 风格 POST /createTask + /getTaskResult；FlareSolverr/Byparr 不支持 Turnstile。留空则需 Cookie 兜底",
+				},
+				{
+					Key:         "turnstile_solver_key",
+					Label:       "Turnstile 求解服务 Key（可选）",
+					Type:        "password",
+					Placeholder: "求解网关的 X-API-Key / clientKey",
+					Help:        "求解网关需要鉴权时填写：同步 /solve 走 X-API-Key 请求头，任务 /createTask 走 clientKey；自建无鉴权求解网关可留空",
+				},
+				{
+					Key:     "turnstile_timeout_sec",
+					Label:   "Turnstile 求解超时（秒）",
+					Type:    "number",
+					Default: defaultTurnstileTimeoutSec,
+					Min:     &minTurnstileTimeout,
+					Max:     &maxTurnstileTimeout,
+					Help:    "单次等待 Turnstile token 的最长时间（15–120 秒）；求解等待可能较久，签名时间戳会在 token 生成之后再生成",
 				},
 				{
 					Key:         "proxy_url",
@@ -185,6 +210,11 @@ func (p *Dian115Plugin) Manifest() vfsplugin.Manifest {
 				Description: "使用已保存的邮箱与密码重新登录颠影并刷新本地缓存的 portal_token",
 			},
 			{
+				ID:          "test_turnstile",
+				Title:       "测试 Turnstile 求解",
+				Description: "按当前站点策略调用 Turnstile 求解服务生成一次登录 token（不登录、不消耗积分）",
+			},
+			{
 				ID:          "clear_unlock_cache",
 				Title:       "清理本地解锁缓存",
 				Description: "清空本地已解锁链接缓存（已解锁资源再次取链仍为 0 积分）",
@@ -258,6 +288,17 @@ func (p *Dian115Plugin) BuildInstance(_ context.Context, cfg vfsplugin.InstanceC
 		time.Duration(minIntervalSec*float64(time.Second)),
 		maxUnlocksPerMin,
 	)
+	solverURL := extraString(cfg.Extra, "turnstile_solver_url")
+	if solverURL != "" {
+		if su, sErr := neturl.Parse(solverURL); sErr != nil || su.Scheme == "" || su.Host == "" {
+			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "Turnstile 求解服务地址无效（%q），请填写完整地址如 http://127.0.0.1:8191", solverURL)
+		}
+	}
+	cli.configureTurnstileSolver(
+		solverURL,
+		extraString(cfg.Extra, "turnstile_solver_key"),
+		extraIntDefault(cfg.Extra, "turnstile_timeout_sec", defaultTurnstileTimeoutSec),
+	)
 
 	signinMode := strings.ToLower(strings.TrimSpace(extraString(cfg.Extra, "signin_mode")))
 	if signinMode != "lucky" {
@@ -329,13 +370,30 @@ func (i *dian115Instance) DiagnoseSource(ctx context.Context) (*vfsplugin.Source
 	}
 	turnstileDesc := "关闭"
 	if pol.TurnstileEnabled {
-		turnstileDesc = "已开启（需使用 Cookie 登录）"
+		if i.client.turnstileSolverConfigured() {
+			turnstileDesc = "已开启（已配置自动求解服务）"
+		} else {
+			turnstileDesc = "已开启（未配置求解服务，仅 Cookie 兜底）"
+		}
 	}
 	checks = append(checks, vfsplugin.DiagnoseCheck{
 		Name:    "policy",
 		OK:      true,
 		Message: "站点可达，Turnstile " + turnstileDesc,
 	})
+	if pol.TurnstileEnabled {
+		solverCheckOK := true
+		solverCheckMsg := "已配置 Turnstile 求解服务，登录/解锁可自动获取 token"
+		if !i.client.turnstileSolverConfigured() {
+			solverCheckOK = false
+			solverCheckMsg = "未配置 Turnstile 求解服务（turnstile_solver_url）；未保存持久 Cookie 时将无法自动登录"
+		}
+		checks = append(checks, vfsplugin.DiagnoseCheck{
+			Name:    "turnstile_solver",
+			OK:      solverCheckOK,
+			Message: solverCheckMsg,
+		})
+	}
 
 	me, mErr := i.client.GetMe(ctx)
 	latency := time.Since(start).Milliseconds()
@@ -497,6 +555,37 @@ func (i *dian115Instance) ExecuteAction(ctx context.Context, actionID string, pa
 				"nickname":  me.User.Nickname,
 				"points":    me.User.Points,
 				"auth_mode": i.client.authModeLabel(),
+			},
+		}, nil
+
+	case "test_turnstile":
+		start := time.Now()
+		pol, err := i.client.getPolicyCached(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !pol.TurnstileEnabled {
+			return &vfsplugin.ActionResponse{
+				OK:      true,
+				Message: "当前站点未开启 Turnstile，无需自动求解",
+				Data: map[string]any{
+					"turnstile_enabled": false,
+				},
+			}, nil
+		}
+		token, err := i.client.acquireTurnstileToken(ctx, "portal_login")
+		if err != nil {
+			return nil, err
+		}
+		elapsed := time.Since(start).Milliseconds()
+		return &vfsplugin.ActionResponse{
+			OK:      true,
+			Message: fmt.Sprintf("Turnstile 求解成功（耗时 %d ms，token 长度 %d）", elapsed, len(token)),
+			Data: map[string]any{
+				"turnstile_enabled": true,
+				"site_key":          pol.TurnstileSiteKey,
+				"token_length":      len(token),
+				"elapsed_ms":        elapsed,
 			},
 		}, nil
 

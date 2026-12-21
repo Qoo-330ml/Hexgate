@@ -19,22 +19,28 @@ import (
 )
 
 type mockPortalServer struct {
-	mu               sync.Mutex
-	turnstileEnabled bool
-	points           int
-	signedInToday    bool
-	unlockCalls      int
-	detailCalls      int
-	loginCalls       int
-	signinCalls      int
-	lastLoginEmail   string
-	forceStatus      int
-	forceBody        string
-	pubKey           *ecdsa.PublicKey
-	proof            string
-	browserCookie    string
-	validToken       string
-	validUsers       map[string]string // email -> password
+	mu                sync.Mutex
+	turnstileEnabled  bool
+	turnstileSiteKey  string
+	expectedLoginTok  string
+	expectedUnlockTok string
+	loginTokens       []string
+	unlockTokens      []string
+	failTurnstileOnce bool
+	points            int
+	signedInToday     bool
+	unlockCalls       int
+	detailCalls       int
+	loginCalls        int
+	signinCalls       int
+	lastLoginEmail    string
+	forceStatus       int
+	forceBody         string
+	pubKey            *ecdsa.PublicKey
+	proof             string
+	browserCookie     string
+	validToken        string
+	validUsers        map[string]string // email -> password
 }
 
 func newMockPortalServer(t *testing.T) (*mockPortalServer, *httptest.Server) {
@@ -115,24 +121,42 @@ func newMockPortalServer(t *testing.T) (*mockPortalServer, *httptest.Server) {
 		if r.URL.Path == "/api/portal/auth/policy" && r.Method == http.MethodGet {
 			m.mu.Lock()
 			ts := m.turnstileEnabled
+			siteKey := m.turnstileSiteKey
 			m.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"turnstile_enabled":  ts,
-				"turnstile_site_key": "",
+				"turnstile_site_key": siteKey,
 			})
 			return
 		}
 
 		if r.URL.Path == "/api/portal/auth/login" && r.Method == http.MethodPost {
 			var body struct {
-				Email    string `json:"email"`
-				Password string `json:"password"`
+				Email          string `json:"email"`
+				Password       string `json:"password"`
+				TurnstileToken string `json:"turnstile_token"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			m.mu.Lock()
+			if m.turnstileEnabled {
+				m.loginTokens = append(m.loginTokens, body.TurnstileToken)
+				if m.failTurnstileOnce {
+					m.failTurnstileOnce = false
+					m.mu.Unlock()
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": "turnstile_failed", "msg": "人机验证失败"})
+					return
+				}
+				if m.expectedLoginTok != "" && body.TurnstileToken != m.expectedLoginTok {
+					m.mu.Unlock()
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": "turnstile_failed", "msg": "人机验证 token 无效"})
+					return
+				}
+			}
 			wantPass, exists := m.validUsers[body.Email]
 			tok := m.validToken
 			if exists && wantPass == body.Password {
@@ -242,11 +266,21 @@ func newMockPortalServer(t *testing.T) (*mockPortalServer, *httptest.Server) {
 
 		case "/api/portal/unlock":
 			var body struct {
-				ShareID    int64 `json:"share_id"`
-				ResourceID int64 `json:"resource_id"`
+				ShareID        int64  `json:"share_id"`
+				ResourceID     int64  `json:"resource_id"`
+				TurnstileToken string `json:"turnstile_token"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			m.mu.Lock()
+			if m.turnstileEnabled {
+				m.unlockTokens = append(m.unlockTokens, body.TurnstileToken)
+				if m.expectedUnlockTok != "" && body.TurnstileToken != m.expectedUnlockTok {
+					m.mu.Unlock()
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": "turnstile_failed", "msg": "人机验证 token 无效"})
+					return
+				}
+			}
 			m.unlockCalls++
 			cost := 8
 			urlVal := "https://115cdn.com/s/sw3dian7001?password=abcd"
