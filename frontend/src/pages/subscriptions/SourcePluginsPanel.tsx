@@ -885,7 +885,8 @@ export default function SourcePluginsPanel({
       {/* Plugin Sandbox UI Dialog */}
       <Dialog open={Boolean(sandboxTarget)} onOpenChange={open => { if (!open) setSandboxTarget(null) }}>
         <DialogContent
-          className="w-[95vw] max-w-none border-0 bg-transparent p-0 shadow-none"
+          hideClose
+          className="w-[95vw] max-w-none overflow-hidden border-0 bg-transparent p-0 shadow-none"
           style={{ maxWidth: sandboxTarget?.manifest.ui_entry?.width || "56rem" }}
         >
           {sandboxTarget && (

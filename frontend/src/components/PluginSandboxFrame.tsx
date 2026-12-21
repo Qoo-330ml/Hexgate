@@ -432,14 +432,14 @@ export default function PluginSandboxFrame({
   return (
     <div
       className={cn(
-        "rounded-2xl border border-border/70 bg-card/70 backdrop-blur-xl overflow-hidden shadow-sm flex flex-col",
+        "rounded-2xl border border-border/70 bg-card/70 backdrop-blur-xl overflow-hidden shadow-sm flex flex-col max-h-[88dvh]",
         className,
       )}
     >
-      <div className="flex items-center justify-between gap-2 border-b border-border/60 bg-background/55 px-4 py-2.5">
+      <div className="flex items-center justify-between gap-2 border-b border-border/60 bg-background/55 px-3 sm:px-4 py-2.5 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <span className="text-xs font-semibold text-foreground truncate">{headerTitle}</span>
-          <Badge variant="success" className="h-5 px-2 text-[10px] font-normal gap-1 shrink-0">
+          <Badge variant="success" className="hidden sm:inline-flex h-5 px-2 text-[10px] font-normal gap-1 shrink-0">
             <Shield className="h-3 w-3" />
             沙箱隔离 · 无同源权限
           </Badge>
@@ -499,7 +499,7 @@ export default function PluginSandboxFrame({
             pushInitPayload()
             pushThemeSync()
           }}
-          style={{ height: `${frameHeight}px` }}
+          style={{ height: `min(${frameHeight}px, calc(88dvh - 3.25rem))` }}
           className="w-full border-0 bg-transparent transition-[height] duration-200"
         />
       )}

@@ -358,7 +358,7 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
       />
 
       <Dialog open={Boolean(sandboxTarget)} onOpenChange={open => { if (!open) setSandboxTarget(null) }}>
-        <DialogContent className="max-w-4xl border-0 bg-transparent p-0 shadow-none">
+        <DialogContent hideClose className="max-w-4xl overflow-hidden border-0 bg-transparent p-0 shadow-none">
           {sandboxTarget && (
             <PluginSandboxFrame
               pluginId={sandboxTarget.pluginId}
