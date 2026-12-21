@@ -540,6 +540,68 @@ func PathLeaf(p string) string {
 	return base
 }
 
+// MediaPathLabel 返回带媒体上下文的易读路径名。
+// 当路径末级是纯季目录（如 Season 1、第1季、Specials）时，自动拼接上一级剧名，
+// 避免日志只显示「Season 1」而看不出具体是哪部剧。
+func MediaPathLabel(p string) string {
+	clean := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"), "/")
+	if clean == "" {
+		return ""
+	}
+	leaf := PathLeaf(clean)
+	if !isSeasonFolderLeaf(leaf) {
+		return leaf
+	}
+	parent := PathLeaf(path.Dir(clean))
+	if parent == "" || parent == "." || parent == "/" || isGenericMediaRootName(parent) {
+		return leaf
+	}
+	return parent + " / " + leaf
+}
+
+func isSeasonFolderLeaf(name string) bool {
+	s := strings.ToLower(strings.TrimSpace(name))
+	if s == "" {
+		return false
+	}
+	if s == "specials" || s == "special" || s == "特别篇" || s == "番外" || s == "番外篇" {
+		return true
+	}
+	if strings.HasPrefix(s, "season") {
+		rest := strings.TrimSpace(strings.TrimPrefix(s, "season"))
+		return isAllDigits(rest)
+	}
+	if strings.HasPrefix(s, "s") && len(s) >= 2 && isAllDigits(s[1:]) {
+		return true
+	}
+	if strings.HasPrefix(s, "第") && strings.HasSuffix(s, "季") {
+		mid := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(s, "第"), "季"))
+		return mid != ""
+	}
+	return false
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isGenericMediaRootName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "media", "strm", "video", "videos", "tv", "movie", "movies", "anime", "show", "shows", "concert", "每日更新":
+		return true
+	default:
+		return false
+	}
+}
+
 // CategoryLabel 返回分类的中文名称。
 func CategoryLabel(category string) string {
 	switch strings.ToLower(strings.TrimSpace(category)) {

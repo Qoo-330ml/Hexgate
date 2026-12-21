@@ -2429,29 +2429,13 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 						lastOfflineChk = now
 						if _, timedOut, _ := svc.PollCloudOfflineAttempts(ctx); timedOut > 0 {
 							hexlog.New("error", "subscription", "sub.cloud_offline_failed").
-								Narrative("有 %d 个订阅云端离线任务失败或超时，已拉黑并释放工单回退后续通道", timedOut).
+								Narrative("%d 个云端离线下载失败或超时，已跳过该链接并自动换源重试", timedOut).
 								Metric("失败/超时", fmt.Sprintf("%d 项", timedOut), "bad").
 								Emit(store)
 						}
 					}
 					if orgRep, oErr := svc.PollOrganizingWanted(ctx); oErr == nil && orgRep != nil {
-						if orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 {
-							hexlog.New("success", "subscription", "sub.verify_done").
-								Narrative("订阅入库验证完成：新满足 %d 个订阅单元，并将 %d 个洗版旧文件转入延迟回收站", orgRep.Fulfilled, orgRep.UpgradesRecycled).
-								Metric("新入库", fmt.Sprintf("%d 单元", orgRep.Fulfilled), "good").
-								Metric("洗版回收", fmt.Sprintf("%d 个", orgRep.UpgradesRecycled)).
-								Emit(store)
-						}
-						if orgRep.Reverted > 0 {
-							hexlog.New("error", "subscription", "sub.upgrade_reverted").
-								Narrative("检测到 %d 个订阅单元整理/洗版失败，已自动回退并无损保留原版本", orgRep.Reverted).
-								Metric("回退单元", fmt.Sprintf("%d 个", orgRep.Reverted), "bad").
-								Emit(store)
-						} else if len(orgRep.Warnings) > 0 {
-							hexlog.New("error", "subscription", "sub.verify_warning").
-								Narrative("订阅入库/洗版验证出现异常：%s", strings.Join(orgRep.Warnings, "；")).
-								Emit(store)
-						}
+						emitSubscriptionVerifyLogs(orgRep)
 					}
 				}()
 			}

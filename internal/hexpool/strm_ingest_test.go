@@ -572,3 +572,19 @@ func TestIngestStrmSyncCanonicalizesPhysical115DriverName(t *testing.T) {
 		t.Fatalf("expected 1 enabled row preserved, got %d", got)
 	}
 }
+
+func TestFormatPublishSyncSummaryOmitsZeroCounts(t *testing.T) {
+	if got := formatPublishSyncSummary(&PublishSyncSummary{}); got != "无变更" {
+		t.Fatalf("all-zero summary = %q, want %q", got, "无变更")
+	}
+	got := formatPublishSyncSummary(&PublishSyncSummary{
+		Scanned:            1,
+		Upserted:           1,
+		Pruned:             0,
+		RemovedFromGateway: 0,
+	})
+	want := "扫描 1 条、上报网关 1 条"
+	if got != want {
+		t.Fatalf("mixed summary = %q, want %q", got, want)
+	}
+}

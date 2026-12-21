@@ -322,8 +322,9 @@ func strmOutputDirs(cfg *gcfg.Config) []string {
 func notifyEmbyStrmGenerated(cfg *gcfg.Config, outputDir string) {
 	embyPath := hexgatePathToEmby(cfg, outputDir)
 	if err := notifyEmbyMediaUpdated(cfg, embyPath, "Created"); err != nil {
+		label := hexlog.MediaPathLabel(firstNonEmpty(embyPath, outputDir))
 		hexlog.New("warn", "emby", "emby.refresh_failed").
-			Narrative("通知 Emby 刷新媒体库目录「%s」失败", hexlog.PathLeaf(firstNonEmpty(embyPath, outputDir))).
+			Narrative("通知 Emby 刷新「%s」失败", label).
 			Group("路径", hexlog.Mono("Emby 路径", firstNonEmpty(embyPath, outputDir))).
 			Error(err).
 			Emit(store)
@@ -351,8 +352,13 @@ func notifyEmbyStrmGeneratedBatch(cfg *gcfg.Config, outputDirs []string) {
 		return
 	}
 	if err := notifyEmbyMediaUpdatedBatch(cfg, embyPaths, "Created"); err != nil {
+		firstLabel := hexlog.MediaPathLabel(embyPaths[0])
+		narrative := fmt.Sprintf("通知 Emby 刷新「%s」失败", firstLabel)
+		if len(embyPaths) > 1 {
+			narrative = fmt.Sprintf("通知 Emby 刷新 %d 个目录失败（首个：%s）", len(embyPaths), firstLabel)
+		}
 		hexlog.New("warn", "emby", "emby.refresh_failed").
-			Narrative("批量通知 Emby 刷新 %d 个媒体库目录失败", len(embyPaths)).
+			Narrative("%s", narrative).
 			Group("路径", hexlog.Mono("首条路径", embyPaths[0]), hexlog.F("目录数", strconv.Itoa(len(embyPaths)))).
 			Error(err).
 			Emit(store)
@@ -388,8 +394,13 @@ func notifyEmbyPathsRemovedBatch(hexgatePaths []string) {
 		return
 	}
 	if err := notifyEmbyMediaUpdatedBatch(cfg, embyPaths, "Deleted"); err != nil {
+		firstLabel := hexlog.MediaPathLabel(firstNonEmpty(embyPaths[0], hexgatePaths[0]))
+		narrative := fmt.Sprintf("通知 Emby 移除「%s」失败", firstLabel)
+		if len(embyPaths) > 1 {
+			narrative = fmt.Sprintf("通知 Emby 移除 %d 项媒体失败（首项：%s）", len(embyPaths), firstLabel)
+		}
 		hexlog.New("warn", "emby", "emby.delete_notify_failed").
-			Narrative("通知 Emby 移除媒体「%s」失败", hexlog.PathLeaf(firstNonEmpty(embyPaths[0], hexgatePaths[0]))).
+			Narrative("%s", narrative).
 			Group("路径", hexlog.Mono("Emby 路径", firstNonEmpty(embyPaths[0], hexgatePaths[0])), hexlog.F("路径数", strconv.Itoa(len(embyPaths)))).
 			Error(err).
 			Emit(store)

@@ -355,10 +355,9 @@ func triggerEmbyShadowSync(c *gin.Context) {
 
 func runEmbyShadowSync(reason string, full bool) {
 	if !embyShadowMu.TryLock() {
-		hexlog.New("info", "emby", "emby.shadow_sync_skipped").
-			Narrative("已跳过本次 Emby 影子库同步（触发：%s），当前已有同步任务正在运行", firstNonEmpty(reason, "未知")).
-			Group("同步", hexlog.F("触发", firstNonEmpty(reason, "未知"))).
-			Emit(store)
+		if logger != nil {
+			logger.Debugf("[emby] 影视库同步已在运行，跳过本次重复触发（%s）", firstNonEmpty(reason, "自动"))
+		}
 		return
 	}
 	defer embyShadowMu.Unlock()
@@ -371,8 +370,8 @@ func runEmbyShadowSync(reason string, full bool) {
 			mode = "全量"
 		}
 		hexlog.New("warn", "emby", "emby.shadow_sync_failed").
-			Narrative("Emby 影子库%s同步失败（触发：%s）", mode, firstNonEmpty(reason, "未知")).
-			Group("同步", hexlog.F("模式", mode), hexlog.F("触发", firstNonEmpty(reason, "未知"))).
+			Narrative("Emby 影视库%s同步失败", mode).
+			Group("同步", hexlog.F("模式", mode), hexlog.F("触发", firstNonEmpty(reason, "自动"))).
 			Error(err).
 			Emit(store)
 		return
@@ -405,26 +404,36 @@ func reconcileActiveSubscriptionsFromEmby() {
 }
 
 func emitEmbyShadowSyncLog(mode, trigger string, result embyShadowSyncResult) {
+	// 定时/自动同步若既无新增入库也无过期清理，仅写入调试日志，避免每 30 分钟刷屏面板日志。
+	if result.Saved == 0 && result.Stale == 0 && trigger != "手动" {
+		if logger != nil {
+			logger.Debugf("[emby] 影视库%s同步无变更（共 %d 集，缺少 TMDB %d 集）", mode, result.Total, result.SkippedNoTMDB)
+		}
+		return
+	}
 	entry := hexlog.New("success", "emby", "emby.shadow_sync")
 	changeSummary := hexlog.SummarizeCounts(
-		hexlog.CountPart{Label: "入库", Count: result.Saved, Unit: "集"},
+		hexlog.CountPart{Label: "新增", Count: result.Saved, Unit: "集"},
 		hexlog.CountPart{Label: "清理过期", Count: result.Stale, Unit: "集"},
-		hexlog.CountPart{Label: "跳过无 TMDB", Count: result.SkippedNoTMDB, Unit: "集"},
 	)
+	noTMDBNote := ""
+	if result.SkippedNoTMDB > 0 {
+		noTMDBNote = fmt.Sprintf("（另有 %d 集缺少 TMDB 编号）", result.SkippedNoTMDB)
+	}
 	if changeSummary != "" {
-		entry.Narrative("Emby 影子库%s同步已对齐：%s", mode, changeSummary)
+		entry.Narrative("Emby 影视库同步完成：%s%s", changeSummary, noTMDBNote)
 	} else {
-		entry.Narrative("Emby 影子库%s同步完毕，库内 %d 集均已对齐", mode, result.Total)
+		entry.Narrative("Emby 影视库已是最新，共 %d 集%s", result.Total, noTMDBNote)
 	}
 	entry.Metric("库内", fmt.Sprintf("%d 集", result.Total))
 	if result.Saved > 0 {
-		entry.Metric("入库", fmt.Sprintf("+%d 集", result.Saved), "good")
+		entry.Metric("新增", fmt.Sprintf("+%d 集", result.Saved), "good")
 	}
 	if result.Stale > 0 {
 		entry.Metric("清理", fmt.Sprintf("%d 集", result.Stale))
 	}
 	if result.SkippedNoTMDB > 0 {
-		entry.Metric("无 TMDB", fmt.Sprintf("%d 集", result.SkippedNoTMDB), "warn")
+		entry.Metric("缺 TMDB", fmt.Sprintf("%d 集", result.SkippedNoTMDB), "warn")
 	}
 	entry.
 		Group("同步", hexlog.F("模式", mode), hexlog.F("触发", trigger)).

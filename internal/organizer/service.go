@@ -184,14 +184,10 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 	if task.DryRun {
 		modeText = "演练预演"
 	}
-	s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.start").
-		Narrative("开始执行%s任务「%s」，准备扫描来源目录 %s", modeText, firstNonEmptyOrg(task.Name, fmt.Sprintf("#%d", index)), task.SourcePath).
-		FlowLabeled("目录配置", task.SourcePath, firstNonEmptyOrg(task.TVDestPath, task.MovieDestPath)).
-		Group("目标目录",
-			hexlog.Mono("电影目标", task.MovieDestPath),
-			hexlog.Mono("剧集目标", task.TVDestPath),
-			hexlog.F("运行模式", modeText),
-		))
+	taskDisplayName := firstNonEmptyOrg(task.Name, fmt.Sprintf("#%d", index))
+	if s.logger != nil {
+		s.logger.Infof("[organizer] 开始%s「%s」（来源：%s）", modeText, taskDisplayName, task.SourcePath)
+	}
 	scanStart := time.Now()
 	var treePaths []string
 	if entries, entryErr := drv.ExportDirTreeEntries(ctx, source.ID, task.SourcePath, 5*time.Minute); entryErr == nil {
@@ -202,30 +198,23 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 				treePaths = append(treePaths, p)
 			}
 		}
-		scanElapsed := time.Since(scanStart)
-		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.scan").
-			Narrative("已完成云端目录扫描并预热路径缓存，共发现 %d 个条目，耗时 %s", len(entries), hexlog.FormatDuration(scanElapsed)).
-			Duration(scanElapsed).
-			Metric("扫描条目", fmt.Sprintf("%d 项", len(entries))).
-			Group("扫描范围", hexlog.Mono("来源目录", task.SourcePath), hexlog.F("扫描方式", "扁平目录树")))
+		if s.logger != nil {
+			s.logger.Debugf("[organizer] 目录扫描完成「%s」：发现 %d 个条目（耗时 %s）", taskDisplayName, len(entries), hexlog.FormatDuration(time.Since(scanStart)))
+		}
 	} else {
 		if ctx.Err() != nil {
 			return RunResult{}, fmt.Errorf("导出来源目录树失败: %w", entryErr)
 		}
-		s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.scan_fallback").
-			Narrative("扁平目录树扫描失败，已自动回退为标准目录树导出").
-			Group("扫描范围", hexlog.Mono("来源目录", task.SourcePath)).
-			Error(entryErr))
+		if s.logger != nil {
+			s.logger.Warnf("[organizer] 扁平目录树扫描失败，改用标准目录树导出（%s）：%v", task.SourcePath, entryErr)
+		}
 		treePaths, err = drv.ExportDirTree(ctx, source.ID, 5*time.Minute)
 		if err != nil {
 			return RunResult{}, fmt.Errorf("导出来源目录树失败: %w", err)
 		}
-		scanElapsed := time.Since(scanStart)
-		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.scan").
-			Narrative("已通过标准目录树导出完成扫描，共发现 %d 个条目，耗时 %s", len(treePaths), hexlog.FormatDuration(scanElapsed)).
-			Duration(scanElapsed).
-			Metric("扫描条目", fmt.Sprintf("%d 项", len(treePaths))).
-			Group("扫描范围", hexlog.Mono("来源目录", task.SourcePath), hexlog.F("扫描方式", "标准目录树")))
+		if s.logger != nil {
+			s.logger.Debugf("[organizer] 标准目录树扫描完成「%s」：发现 %d 个条目（耗时 %s）", taskDisplayName, len(treePaths), hexlog.FormatDuration(time.Since(scanStart)))
+		}
 	}
 	root := buildTreeFromPaths(task.SourcePath, treePaths, mediaExts)
 	shareCtx, err := s.applyShareTransferOriginalNameFilter(ctx, drv, pathCache, index, task, mediaExts, root, hint)
@@ -234,27 +223,28 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 	}
 	if shareCtx != nil && shareCtx.deleted > 0 {
 		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.share_dedupe").
-			Narrative("分享转存差分去重命中，已自动清理 %d 个历史重复文件", shareCtx.deleted).
+			Narrative("转存去重：已自动清理 %d 个重复文件", shareCtx.deleted).
 			Metric("已清理重复", fmt.Sprintf("%d 个", shareCtx.deleted)).
 			Group("去重详情", hexlog.Mono("来源目录", task.SourcePath)))
 	}
 
 	plan, stats := s.planFromTree(ctx, tmdb, index, task, mediaExts, root, task.MovieDestPath, task.TVDestPath, cfg.Movie, cfg.TV, hint)
 	plannedRenames, plannedMoves := plan.ActionCounts()
-	s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.plan_ready").
-		Narrative("整理计划已就绪：识别 %d 个媒体项，待执行 %d 项动作（重命名 %d、移动 %d），跳过 %d、失败 %d", stats.processed, len(plan.Actions), plannedRenames, plannedMoves, stats.skipped, stats.failed).
-		Metric("识别", fmt.Sprintf("%d 项", stats.processed)).
-		Metric("重命名", fmt.Sprintf("%d", plannedRenames)).
-		Metric("移动", fmt.Sprintf("%d", plannedMoves)).
-		Group("统计",
-			hexlog.F("计划动作", fmt.Sprintf("%d 项", len(plan.Actions))),
-			hexlog.F("跳过", fmt.Sprintf("%d 项", stats.skipped)),
-			hexlog.F("失败", fmt.Sprintf("%d 项", stats.failed)),
-		))
+	if s.logger != nil {
+		planSummary := hexlog.SummarizeCounts(
+			hexlog.CountPart{Label: "重命名", Count: plannedRenames, Unit: "项"},
+			hexlog.CountPart{Label: "归档移动", Count: plannedMoves, Unit: "项"},
+			hexlog.CountPart{Label: "跳过", Count: stats.skipped, Unit: "项"},
+			hexlog.CountPart{Label: "失败", Count: stats.failed, Unit: "项"},
+		)
+		if planSummary == "" {
+			planSummary = "无待执行动作"
+		}
+		s.logger.Infof("[organizer] 整理计划「%s」：识别 %d 项，%s", taskDisplayName, stats.processed, planSummary)
+	}
 	if plan.ValidationError != nil {
 		return RunResult{}, plan.ValidationError
 	}
-	taskDisplayName := firstNonEmptyOrg(task.Name, fmt.Sprintf("#%d", index))
 	if task.DryRun {
 		if shareCtx != nil && s.store != nil {
 			for _, snapID := range shareCtx.snapshotIDs {
@@ -341,20 +331,20 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 		completeLevel = "error"
 	}
 	changeSummary := hexlog.SummarizeCounts(
-		hexlog.CountPart{Label: "重命名", Count: stats.renamed, Unit: "项"},
-		hexlog.CountPart{Label: "归档移动", Count: stats.moved, Unit: "项"},
-		hexlog.CountPart{Label: "失败", Count: stats.failed, Unit: "项"},
+		hexlog.CountPart{Label: "重命名", Count: stats.renamed, Unit: "个"},
+		hexlog.CountPart{Label: "归档", Count: stats.moved, Unit: "个"},
+		hexlog.CountPart{Label: "失败", Count: stats.failed, Unit: "个"},
 	)
 	var completeNarrative string
 	switch {
 	case stats.failed > 0 && changeSummary != "":
-		completeNarrative = fmt.Sprintf("整理「%s」部分失败：%s", taskDisplayName, changeSummary)
+		completeNarrative = fmt.Sprintf("整理「%s」存在失败：%s", taskDisplayName, changeSummary)
 	case changeSummary != "":
-		completeNarrative = fmt.Sprintf("整理「%s」已归档：%s", taskDisplayName, changeSummary)
+		completeNarrative = fmt.Sprintf("整理完成「%s」：%s", taskDisplayName, changeSummary)
 	case stats.skipped > 0:
-		completeNarrative = fmt.Sprintf("整理「%s」巡检完毕，无新增变更（跳过 %d 项）", taskDisplayName, stats.skipped)
+		completeNarrative = fmt.Sprintf("整理「%s」巡检完成，跳过 %d 个已整理文件", taskDisplayName, stats.skipped)
 	default:
-		completeNarrative = fmt.Sprintf("整理「%s」巡检完毕，无待整理项目", taskDisplayName)
+		completeNarrative = fmt.Sprintf("整理「%s」巡检完成，目录暂无待整理文件", taskDisplayName)
 	}
 	completeEv := hexlog.New(completeLevel, "organizer", "organizer.complete").
 		Narrative("%s", completeNarrative).

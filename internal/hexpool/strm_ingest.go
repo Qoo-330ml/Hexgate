@@ -282,17 +282,39 @@ func (m *Manager) TriggerStrmSync(input StrmSyncInput) {
 		if m.logger != nil {
 			scopeLabel := normalizeDirPath(input.ScopePath)
 			if err != nil {
-				m.logger.Warnf("[HexPool] 复用 STRM 结果同步失败(%s): %v", scopeLabel, err)
+				m.logger.Warnf("[HexPool] 同步目录「%s」失败：%v", scopeLabel, err)
 			} else if summary != nil && (summary.Scanned > 0 || summary.Pruned > 0 || summary.Upserted > 0 || summary.RemovedFromGateway > 0) {
-				modeTag := "全量复用"
+				modeTag := "全量"
 				if summary.Incremental {
-					modeTag = "增量复用"
+					modeTag = "增量"
 				}
-				m.logger.Infof("[HexPool] STRM 同步复用完成(%s, %s): 扫描=%d 下架失效=%d 上报网关=%d 网关移除=%d",
-					modeTag, scopeLabel, summary.Scanned, summary.Pruned, summary.Upserted, summary.RemovedFromGateway)
+				m.logger.Infof("[HexPool] %s同步完成（%s）：%s", modeTag, scopeLabel, formatPublishSyncSummary(summary))
 			}
 		}
 	}()
+}
+
+func formatPublishSyncSummary(summary *PublishSyncSummary) string {
+	if summary == nil {
+		return "无变更"
+	}
+	parts := make([]string, 0, 4)
+	if summary.Scanned > 0 {
+		parts = append(parts, fmt.Sprintf("扫描 %d 条", summary.Scanned))
+	}
+	if summary.Pruned > 0 {
+		parts = append(parts, fmt.Sprintf("清理失效 %d 条", summary.Pruned))
+	}
+	if summary.Upserted > 0 {
+		parts = append(parts, fmt.Sprintf("上报网关 %d 条", summary.Upserted))
+	}
+	if summary.RemovedFromGateway > 0 {
+		parts = append(parts, fmt.Sprintf("网关移除 %d 条", summary.RemovedFromGateway))
+	}
+	if len(parts) == 0 {
+		return "无变更"
+	}
+	return strings.Join(parts, "、")
 }
 
 func canonicalize115DriverName(cfg *gcfg.Config, raw string) string {
@@ -724,9 +746,9 @@ func (m *Manager) SyncStaleScopes(ctx context.Context, staleAfter time.Duration)
 			if drv == nil {
 				return summary, fmt.Errorf("获取 115 驱动失败 (%s): 返回空驱动实例", firstNonEmpty(sc.DriverName, "默认主 115 账号"))
 			}
-			resolvedName = strings.TrimSpace(resolvedName)
+			resolvedName = canonicalize115DriverName(fullCfg, resolvedName)
 			if resolvedName == "" {
-				resolvedName = strings.TrimSpace(sc.DriverName)
+				resolvedName = canonicalize115DriverName(fullCfg, sc.DriverName)
 			}
 			cached = cachedDriver{drv: drv, resolvedName: resolvedName}
 			reqCache[reqKey] = cached

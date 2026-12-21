@@ -418,12 +418,8 @@ func runShareTransfer(ctx context.Context, req shareTransferRequest, requireAPIK
 
 func enqueuePostShareTransferFlow(job postShareTransferJob) {
 	position := getShareTransferPostQueue().Enqueue(job)
-	if position > 1 && store != nil {
-		hexlog.New("info", "organizer", "share.post_queued").
-			Narrative("分享转存后续流程已进入队列等待（整理任务 %s，当前排第 %d 位）", formatLogTaskLabel(job.TaskIndex, job.Task.Name), position).
-			Metric("队列位置", fmt.Sprintf("第 %d 位", position)).
-			Group("任务", hexlog.F("整理任务", formatLogTaskLabel(job.TaskIndex, job.Task.Name)), hexlog.Mono("流水线", fmt.Sprintf("#%d", job.PipelineJobID))).
-			Emit(store)
+	if position > 1 && logger != nil {
+		logger.Infof("[organizer] 整理任务「%s」正在忙碌，本次转存已排入队列（第 %d 位）", firstNonEmpty(job.Task.Name, fmt.Sprintf("#%d", job.TaskIndex)), position)
 	}
 }
 
@@ -567,11 +563,9 @@ func runQueuedStrmTaskForEntries(ctx context.Context, taskIndex int, entries []s
 			return err
 		}
 		if !loggedWait {
-			hexlog.New("info", "strm", "share.post_strm_wait").
-				Narrative("已有 STRM 任务正在运行，分享转存后的增量 STRM（任务 #%d，%d 个文件）正在排队等待", taskIndex, len(entries)).
-				Metric("待处理文件", fmt.Sprintf("%d 个", len(entries))).
-				Group("排队", hexlog.Mono("STRM 任务", fmt.Sprintf("#%d", taskIndex))).
-				Emit(store)
+			if logger != nil {
+				logger.Infof("[strm] 已有 STRM 任务运行中，任务 #%d（%d 个文件）排队等待", taskIndex, len(entries))
+			}
 			loggedWait = true
 		}
 		if err := sleepOrDone(ctx, 5*time.Second); err != nil {
@@ -588,10 +582,9 @@ func runQueuedStrmTask(ctx context.Context, taskIndex int) error {
 			return err
 		}
 		if !loggedWait {
-			hexlog.New("info", "strm", "share.post_strm_wait").
-				Narrative("已有 STRM 任务正在运行，分享转存后的全量 STRM（任务 #%d）正在排队等待", taskIndex).
-				Group("排队", hexlog.Mono("STRM 任务", fmt.Sprintf("#%d", taskIndex))).
-				Emit(store)
+			if logger != nil {
+				logger.Infof("[strm] 已有 STRM 任务运行中，任务 #%d 排队等待", taskIndex)
+			}
 			loggedWait = true
 		}
 		if err := sleepOrDone(ctx, 5*time.Second); err != nil {
@@ -608,10 +601,9 @@ func runQueuedIncrementalStrmTask(ctx context.Context, taskIndex int) error {
 			return err
 		}
 		if !loggedWait {
-			hexlog.New("info", "strm", "strm.life_event_wait").
-				Narrative("已有 STRM 任务正在运行，生活事件触发的增量 STRM（任务 #%d）正在排队等待", taskIndex).
-				Group("排队", hexlog.Mono("STRM 任务", fmt.Sprintf("#%d", taskIndex))).
-				Emit(store)
+			if logger != nil {
+				logger.Infof("[strm] 已有 STRM 任务运行中，目录变更触发的增量任务 #%d 排队等待", taskIndex)
+			}
 			loggedWait = true
 		}
 		if err := sleepOrDone(ctx, 5*time.Second); err != nil {

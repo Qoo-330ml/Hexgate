@@ -145,11 +145,15 @@ func (s *Service) applyShareTransferOriginalNameFilter(ctx context.Context, drv 
 		pruneTreePaths(root, deletedPaths)
 	}
 	if len(currentFiles) > 0 {
-		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.share_diff_ready").
-			Narrative("已解析 %d 个分享转存快照：共 %d 个媒体文件，去重清理 %d 个，剩余 %d 个进入整理", len(pendingSnapshots), len(currentFiles), deleted, len(keepFiles)).
-			Metric("待整理", fmt.Sprintf("%d 个", len(keepFiles))).
-			Metric("去重删除", fmt.Sprintf("%d 个", deleted)).
-			Group("去重摘要", hexlog.F("快照数", fmt.Sprintf("%d", len(pendingSnapshots))), hexlog.F("媒体总数", fmt.Sprintf("%d", len(currentFiles)))))
+		if deleted > 0 {
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.share_diff_ready").
+				Narrative("转存去重：清理 %d 个重复文件，剩余 %d 个进入整理", deleted, len(keepFiles)).
+				Metric("待整理", fmt.Sprintf("%d 个", len(keepFiles))).
+				Metric("已清理重复", fmt.Sprintf("%d 个", deleted)).
+				Group("去重摘要", hexlog.F("转存批次", fmt.Sprintf("%d", len(pendingSnapshots))), hexlog.F("媒体总数", fmt.Sprintf("%d", len(currentFiles)))))
+		} else if s.logger != nil {
+			s.logger.Debugf("[organizer] 转存快照校验通过：共 %d 个文件进入整理（无重复）", len(keepFiles))
+		}
 	}
 	return &shareTransferRunContext{snapshotID: pendingSnapshots[0].ID, snapshotIDs: snapshotIDs, shareCode: pendingSnapshots[0].ShareCode, savePath: pendingSnapshots[0].SavePath, files: keepFiles, deleted: deleted, pending: len(keepFiles)}, nil
 }
@@ -369,8 +373,7 @@ func (s *Service) recordShareTransferOriginalNames(shareCtx *shareTransferRunCon
 			Error(err))
 		return
 	}
-	s.emitEvent(context.Background(), hexlog.New("info", "organizer", "organizer.share_recorded").
-		Narrative("已记录 %d 个分享转存文件的原始文件名，用于后续增量去重", len(records)).
-		Metric("记录数", fmt.Sprintf("%d 条", len(records))).
-		Group("转存", hexlog.Mono("分享码", shareCtx.shareCode), hexlog.Mono("保存目录", shareCtx.savePath)))
+	if s.logger != nil {
+		s.logger.Debugf("[organizer] 已记录 %d 个转存文件原始名称（用于后续去重）", len(records))
+	}
 }

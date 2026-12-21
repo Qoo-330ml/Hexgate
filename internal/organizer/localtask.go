@@ -497,11 +497,11 @@ func (s *Service) runLocalTaskWithResultAndHint(ctx context.Context, index int, 
 		hexlog.CountPart{Label: "跳过", Count: stats.skipped, Unit: "项"},
 		hexlog.CountPart{Label: "失败", Count: stats.failed, Unit: "项"},
 	)
-	localNarrative := fmt.Sprintf("本地整理「%s」（%s）巡检完毕，无新增变更", taskDisplayName, opName)
+	localNarrative := fmt.Sprintf("本地整理「%s」（%s）巡检完成，暂无新增文件", taskDisplayName, opName)
 	if stats.success > 0 || stats.failed > 0 {
-		localNarrative = fmt.Sprintf("本地整理「%s」（%s）完成：%s", taskDisplayName, opName, localSummary)
+		localNarrative = fmt.Sprintf("本地整理完成「%s」（%s）：%s", taskDisplayName, opName, localSummary)
 	} else if stats.skipped > 0 {
-		localNarrative = fmt.Sprintf("本地整理「%s」（%s）无新增变更，跳过 %d 项", taskDisplayName, opName, stats.skipped)
+		localNarrative = fmt.Sprintf("本地整理「%s」（%s）暂无新增，跳过 %d 项", taskDisplayName, opName, stats.skipped)
 	}
 	completeLevel := "success"
 	if stats.failed > 0 {

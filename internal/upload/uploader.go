@@ -1698,8 +1698,15 @@ func (u *Uploader) executeTaskFiles(ctx context.Context, taskIndex int, task gcf
 	}
 
 	total, completed, skipped, failed := u.progressCounters(taskIndex)
-	u.logger.Infof("[%s] 上传任务完成: 总计=%d, 上传=%d, 跳过=%d, 失败=%d",
-		task.Name, total, completed, skipped, failed)
+	parts := hexlog.SummarizeCounts(
+		hexlog.CountPart{Label: "上传", Count: completed, Unit: "个"},
+		hexlog.CountPart{Label: "跳过", Count: skipped, Unit: "个"},
+		hexlog.CountPart{Label: "失败", Count: failed, Unit: "个"},
+	)
+	if parts == "" {
+		parts = fmt.Sprintf("无变更（共 %d 个）", total)
+	}
+	u.logger.Infof("[上传] 「%s」完成：%s", task.Name, parts)
 }
 
 func isFileAlreadyDeferred(queue []deferredRapidUpload, lf FileEntry) bool {
@@ -1881,8 +1888,10 @@ func (u *Uploader) logTaskCompletion(ctx context.Context, taskIndex int, task gc
 			extra = fmt.Sprintf("（跳过 %d 个）", progress.Skipped)
 		}
 		uploadNarrative = fmt.Sprintf("上传「%s」已送达 %d 个文件%s", taskDisplay, progress.Completed, extra)
+	case progress.Total == 0:
+		uploadNarrative = fmt.Sprintf("上传「%s」巡检完成，目录暂无待上传文件", taskDisplay)
 	default:
-		uploadNarrative = fmt.Sprintf("上传「%s」巡检完毕，%d 个文件均已存在", taskDisplay, progress.Total)
+		uploadNarrative = fmt.Sprintf("上传「%s」巡检完成，%d 个文件均已存在", taskDisplay, progress.Total)
 	}
 
 	ev := hexlog.New(level, "upload", "upload.complete").

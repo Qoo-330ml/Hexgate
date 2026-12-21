@@ -107,3 +107,21 @@ func TestSummarizeCounts(t *testing.T) {
 		t.Fatalf("all-zero SummarizeCounts = %q, want empty", empty)
 	}
 }
+
+func TestMediaPathLabel(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: "/media/strm/video/tv/国产剧/狂飙 (2023)/Season 1", want: "狂飙 (2023) / Season 1"},
+		{in: "/media/strm/video/tv/狂飙 (2023)/第1季", want: "狂飙 (2023) / 第1季"},
+		{in: "/media/strm/video/tv/Specials", want: "Specials"},
+		{in: "/media/strm/video/每日更新", want: "每日更新"},
+		{in: "", want: ""},
+	}
+	for _, tc := range cases {
+		if got := MediaPathLabel(tc.in); got != tc.want {
+			t.Fatalf("MediaPathLabel(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

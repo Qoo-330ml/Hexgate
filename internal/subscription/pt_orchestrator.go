@@ -921,7 +921,7 @@ func (s *Service) PollPTAttempts(ctx context.Context) (*PTPollReport, error) {
 				})
 			}
 			att.Status = database.AttemptStatusFailed
-			att.FailureReason = "提交阶段超时卡死，已释放工单重试"
+			att.FailureReason = "提交下载任务超时，已取消本次投递等待重试"
 			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
 			var uids []uint
 			_ = json.Unmarshal([]byte(att.UnitsJSON), &uids)

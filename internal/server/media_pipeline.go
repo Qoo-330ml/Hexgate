@@ -16,6 +16,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/notification"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
+	"github.com/Qoo-330ml/Hexgate/internal/subscription"
 )
 
 func recoverMediaPipelineJobs() {
@@ -31,8 +32,8 @@ func recoverMediaPipelineJobs() {
 		for _, j := range jobs {
 			if j.ErrorCode == "TRANSFER_INTERRUPTED" {
 				hexlog.New("error", "organizer", "pipeline.transfer_interrupted").
-					Narrative("媒体流水线 #%d（%s）在转存完成前因服务重启中断，需要人工审核或重试", j.ID, firstNonEmpty(j.CanonicalTitle, fmt.Sprintf("TMDB #%d", j.TMDBID))).
-					Group("流水线", hexlog.Mono("流水线 ID", fmt.Sprintf("#%d", j.ID)), hexlog.Mono("错误码", j.ErrorCode)).
+					Narrative("%s转存中途因服务重启中断，需人工确认或重试", pipelineJobDisplaySubject(&j, j.ID)).
+					Group("诊断", hexlog.Mono("任务编号", fmt.Sprintf("#%d", j.ID)), hexlog.Mono("原因码", j.ErrorCode)).
 					Emit(store)
 			}
 		}
@@ -276,15 +277,10 @@ func runPostShareTransferFlow(pipelineJobID uint, taskIndex int, task gcfg.Organ
 				}
 			}
 		}
-		taskLabel := formatLogTaskLabel(taskIndex, task.Name)
-		hexlog.New("info", "organizer", "pipeline.organize_start").
-			Narrative("分享转存完成，已启动识别整理任务 %s（来源：%s）", taskLabel, firstNonEmpty(effectiveSourcePath, "-")).
-			Group("流水线",
-				hexlog.F("整理任务", taskLabel),
-				hexlog.Mono("来源目录", effectiveSourcePath),
-				hexlog.Mono("流水线 ID", fmt.Sprintf("#%d", pipelineJobID)),
-			).
-			Emit(store)
+		taskDisplay := firstNonEmpty(task.Name, fmt.Sprintf("#%d", taskIndex))
+		if logger != nil {
+			logger.Infof("[organizer] 转存完成，开始整理「%s」（来源：%s，任务 #%d）", taskDisplay, firstNonEmpty(effectiveSourcePath, "-"), pipelineJobID)
+		}
 		hint := organizer.MediaHint{PipelineJobID: pipelineJobID, TMDBID: tmdbID, MediaType: mediaType, SeasonNumber: seasonNumber, SnapshotID: snapshotID, SourcePathOverride: sourcePathOverride}
 		result, err := runQueuedOrganizerTask(ctx, taskIndex, &hint)
 		if err != nil {
@@ -294,12 +290,15 @@ func runPostShareTransferFlow(pipelineJobID uint, taskIndex int, task gcfg.Organ
 			} else {
 				markMediaPipelineFailed(pipelineJobID, database.MediaPipelineStageOrganize, "ORGANIZE_FAILED", err, false)
 			}
-			hexlog.New("error", "organizer", "organizer.post_share_failed").
-				Narrative("分享转存后的识别整理任务 %s 执行失败", taskLabel).
-				Group("流水线", hexlog.F("整理任务", taskLabel), hexlog.Mono("流水线 ID", fmt.Sprintf("#%d", pipelineJobID))).
-				Error(err).
-				Data("error", err.Error()).
-				Emit(store)
+			// 有 pipelineJobID 时 markMediaPipelineFailed 已输出带片名的易懂错误日志，避免重复双报。
+			if pipelineJobID == 0 {
+				hexlog.New("error", "organizer", "organizer.post_share_failed").
+					Narrative("转存后整理「%s」失败", taskDisplay).
+					Group("整理", hexlog.F("整理任务", taskDisplay)).
+					Error(err).
+					Data("error", err.Error()).
+					Emit(store)
+			}
 			return
 		}
 		strmPaths = result.StrmPaths
@@ -335,44 +334,40 @@ func runPostShareTransferFlow(pipelineJobID uint, taskIndex int, task gcfg.Organ
 		strmEntries = recovered
 	}
 	if pipelineJobID != 0 && pipelineUsesOrganizer && len(strmEntries) == 0 && len(strmPaths) == 0 {
-		hexlog.New("info", "strm", "pipeline.strm_skipped").
-			Narrative("整理任务 %s 本次无新入库文件，已跳过分享后增量 STRM 生成", formatLogTaskLabel(taskIndex, task.Name)).
-			Group("流水线", hexlog.F("整理任务", formatLogTaskLabel(taskIndex, task.Name)), hexlog.Mono("流水线 ID", fmt.Sprintf("#%d", pipelineJobID))).
-			Emit(store)
+		if logger != nil {
+			logger.Infof("[strm] 整理「%s」无新入库文件，跳过本次增量 STRM 生成（流水线 #%d）", firstNonEmpty(task.Name, fmt.Sprintf("#%d", taskIndex)), pipelineJobID)
+		}
 		setMediaPipelineState(pipelineJobID, database.MediaPipelineStageCompleted, database.MediaPipelineStatusSucceeded)
 		return
 	}
 	for _, idx := range strmTasks {
 		var err error
 		if len(strmEntries) > 0 {
-			hexlog.New("info", "strm", "pipeline.strm_start").
-				Narrative("分享转存后已启动增量 STRM 任务 #%d，待处理 %d 个新文件", idx, len(strmEntries)).
-				Metric("新文件", fmt.Sprintf("%d 个", len(strmEntries))).
-				Group("流水线", hexlog.Mono("STRM 任务", fmt.Sprintf("#%d", idx)), hexlog.Mono("流水线 ID", fmt.Sprintf("#%d", pipelineJobID))).
-				Emit(store)
+			if logger != nil {
+				logger.Infof("[strm] 转存整理完成，启动增量 STRM 任务 #%d（%d 个新文件）", idx, len(strmEntries))
+			}
 			err = runQueuedStrmTaskForEntries(ctx, idx, strmEntries)
 		} else if len(strmPaths) > 0 {
-			hexlog.New("info", "strm", "pipeline.strm_start").
-				Narrative("分享转存后已启动增量 STRM 任务 #%d，待处理 %d 个新路径", idx, len(strmPaths)).
-				Metric("新路径", fmt.Sprintf("%d 个", len(strmPaths))).
-				Group("流水线", hexlog.Mono("STRM 任务", fmt.Sprintf("#%d", idx)), hexlog.Mono("流水线 ID", fmt.Sprintf("#%d", pipelineJobID))).
-				Emit(store)
+			if logger != nil {
+				logger.Infof("[strm] 转存整理完成，启动增量 STRM 任务 #%d（%d 个新路径）", idx, len(strmPaths))
+			}
 			err = runQueuedStrmTaskForPaths(ctx, idx, strmPaths)
 		} else {
-			hexlog.New("info", "strm", "pipeline.strm_start").
-				Narrative("分享转存后已启动全量 STRM 任务 #%d", idx).
-				Group("流水线", hexlog.Mono("STRM 任务", fmt.Sprintf("#%d", idx)), hexlog.Mono("流水线 ID", fmt.Sprintf("#%d", pipelineJobID))).
-				Emit(store)
+			if logger != nil {
+				logger.Infof("[strm] 转存整理完成，启动 STRM 任务 #%d", idx)
+			}
 			err = runQueuedStrmTask(ctx, idx)
 		}
 		if err != nil {
 			markMediaPipelineFailed(pipelineJobID, database.MediaPipelineStageSTRM, "STRM_FAILED", err, false)
-			hexlog.New("error", "strm", "strm.post_share_failed").
-				Narrative("分享转存后的 STRM 任务 #%d 生成失败", idx).
-				Group("流水线", hexlog.Mono("STRM 任务", fmt.Sprintf("#%d", idx)), hexlog.Mono("流水线 ID", fmt.Sprintf("#%d", pipelineJobID))).
-				Error(err).
-				Data("error", err.Error()).
-				Emit(store)
+			if pipelineJobID == 0 {
+				hexlog.New("error", "strm", "strm.post_share_failed").
+					Narrative("转存后生成 STRM（任务 #%d）失败", idx).
+					Group("STRM", hexlog.Mono("任务", fmt.Sprintf("#%d", idx))).
+					Error(err).
+					Data("error", err.Error()).
+					Emit(store)
+			}
 			return
 		}
 	}
@@ -482,23 +477,119 @@ func markMediaPipelineFailed(pipelineJobID uint, stage, code string, err error, 
 		_ = store.FailShareTransferSnapshotsByPipelineJob(pipelineJobID)
 	}
 	evAction := "pipeline.failed"
-	evTitle := fmt.Sprintf("媒体流水线 #%d 执行失败（%s）", pipelineJobID, firstNonEmpty(code, stage))
 	if needsReview {
 		evAction = "pipeline.needs_review"
-		evTitle = fmt.Sprintf("媒体流水线 #%d 需要人工审核（%s）", pipelineJobID, firstNonEmpty(code, stage))
 	}
+	var job *database.MediaPipelineJob
+	if loaded, lErr := store.GetMediaPipelineJob(pipelineJobID); lErr == nil {
+		job = loaded
+	}
+	narrative := humanizePipelineFailureNarrative(job, pipelineJobID, stage, code, message, needsReview)
 	ev := hexlog.New("error", "organizer", evAction).
-		Narrative("%s：%s", evTitle, firstNonEmpty(message, "请检查日志")).
-		Group("流水线",
-			hexlog.Mono("流水线 ID", fmt.Sprintf("#%d", pipelineJobID)),
-			hexlog.F("阶段", stage),
-			hexlog.Mono("错误码", code),
+		Narrative("%s", narrative).
+		Group("诊断",
+			hexlog.Mono("任务编号", fmt.Sprintf("#%d", pipelineJobID)),
+			hexlog.F("阶段", pipelineStageLabel(stage)),
+			hexlog.Mono("原因码", code),
 		)
 	if err != nil {
 		ev.Error(err)
 	}
 	ev.Emit(store)
 	triggerSubscriptionSyncForPipeline(pipelineJobID)
+}
+
+func pipelineJobDisplaySubject(job *database.MediaPipelineJob, pipelineJobID uint) string {
+	if job != nil {
+		title := strings.TrimSpace(firstNonEmpty(job.CanonicalTitle, job.OriginalTitle))
+		if title != "" {
+			if strings.EqualFold(job.MediaType, "tv") && job.SeasonNumber != nil && *job.SeasonNumber > 0 {
+				return fmt.Sprintf("《%s 第%d季》", title, *job.SeasonNumber)
+			}
+			return fmt.Sprintf("《%s》", title)
+		}
+	}
+	return fmt.Sprintf("转存整理 #%d", pipelineJobID)
+}
+
+func pipelineStageLabel(stage string) string {
+	switch strings.ToLower(strings.TrimSpace(stage)) {
+	case "transfer":
+		return "网盘转存"
+	case "organize":
+		return "识别整理"
+	case "strm":
+		return "生成 STRM"
+	default:
+		return firstNonEmpty(stage, "处理")
+	}
+}
+
+func humanizePipelineFailureNarrative(job *database.MediaPipelineJob, pipelineJobID uint, stage, code, message string, needsReview bool) string {
+	subject := pipelineJobDisplaySubject(job, pipelineJobID)
+	rawMsg := strings.TrimSpace(message)
+	lowerMsg := strings.ToLower(rawMsg)
+
+	switch strings.ToUpper(strings.TrimSpace(code)) {
+	case "SNAPSHOT_IDENTITY_MISMATCH":
+		return fmt.Sprintf("%s拦截了季数或剧名不匹配的文件，已暂停归档待人工确认", subject)
+	case "STRM_TASK_MISSING":
+		return fmt.Sprintf("%s未匹配到对应的 STRM 任务，请检查整理目标目录配置", subject)
+	case "STRM_FAILED":
+		return fmt.Sprintf("%s生成 STRM 失败", subject)
+	case "TRANSFER_INTERRUPTED":
+		return fmt.Sprintf("%s转存中途因服务重启中断，需人工确认或重试", subject)
+	}
+
+	switch {
+	case strings.Contains(rawMsg, "不在待整理目录中"):
+		return fmt.Sprintf("%s整理中止：收件箱里已找不到转存文件（可能已被移走或删除）", subject)
+	case strings.Contains(lowerMsg, "no such file or directory"):
+		return fmt.Sprintf("%s整理失败：来源目录不存在或已被删除", subject)
+	case needsReview:
+		return fmt.Sprintf("%s整理存在不确定项，已暂停归档待人工确认", subject)
+	default:
+		if strings.HasSuffix(subject, "》") {
+			return fmt.Sprintf("%s%s失败", subject, pipelineStageLabel(stage))
+		}
+		return fmt.Sprintf("%s %s失败", subject, pipelineStageLabel(stage))
+	}
+}
+
+func emitSubscriptionVerifyLogs(orgRep *subscription.OrganizingPollReport) {
+	if orgRep == nil || store == nil {
+		return
+	}
+	if orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 {
+		var narrative string
+		switch {
+		case orgRep.Fulfilled > 0 && orgRep.UpgradesRecycled > 0:
+			narrative = fmt.Sprintf("订阅已入库：新补齐 %d 项，并将 %d 个旧版文件移入回收站", orgRep.Fulfilled, orgRep.UpgradesRecycled)
+		case orgRep.Fulfilled > 0:
+			narrative = fmt.Sprintf("订阅已入库：新补齐 %d 项", orgRep.Fulfilled)
+		default:
+			narrative = fmt.Sprintf("订阅洗版完成：%d 个旧版文件已移入回收站", orgRep.UpgradesRecycled)
+		}
+		ev := hexlog.New("success", "subscription", "sub.verify_done").
+			Narrative("%s", narrative)
+		if orgRep.Fulfilled > 0 {
+			ev.Metric("新补齐", fmt.Sprintf("+%d 项", orgRep.Fulfilled), "good")
+		}
+		if orgRep.UpgradesRecycled > 0 {
+			ev.Metric("回收旧版", fmt.Sprintf("%d 个", orgRep.UpgradesRecycled))
+		}
+		ev.Emit(store)
+	}
+	if orgRep.Reverted > 0 {
+		hexlog.New("error", "subscription", "sub.upgrade_reverted").
+			Narrative("有 %d 项订阅整理或洗版失败，已自动回退并保留原版本", orgRep.Reverted).
+			Metric("已回退", fmt.Sprintf("%d 项", orgRep.Reverted), "bad").
+			Emit(store)
+	} else if len(orgRep.Warnings) > 0 {
+		hexlog.New("error", "subscription", "sub.verify_warning").
+			Narrative("订阅入库验证出现异常：%s", strings.Join(orgRep.Warnings, "；")).
+			Emit(store)
+	}
 }
 
 func triggerSubscriptionSyncForPipeline(pipelineJobID uint) {
@@ -521,18 +612,6 @@ func triggerSubscriptionSyncForPipeline(pipelineJobID uint) {
 		if oErr != nil || orgRep == nil {
 			return
 		}
-		if orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 {
-			hexlog.New("success", "subscription", "sub.verify_done").
-				Narrative("订阅入库验证完成：新满足 %d 个订阅单元，并将 %d 个洗版旧文件转入延迟回收站", orgRep.Fulfilled, orgRep.UpgradesRecycled).
-				Metric("新入库", fmt.Sprintf("%d 单元", orgRep.Fulfilled), "good").
-				Metric("洗版回收", fmt.Sprintf("%d 个", orgRep.UpgradesRecycled)).
-				Emit(store)
-		}
-		if orgRep.Reverted > 0 {
-			hexlog.New("error", "subscription", "sub.upgrade_reverted").
-				Narrative("检测到 %d 个订阅单元整理/洗版失败，已自动回退保留原版本", orgRep.Reverted).
-				Metric("回退单元", fmt.Sprintf("%d 个", orgRep.Reverted), "bad").
-				Emit(store)
-		}
+		emitSubscriptionVerifyLogs(orgRep)
 	}(pipelineJobID)
 }

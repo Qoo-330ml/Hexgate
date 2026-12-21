@@ -258,17 +258,7 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 		outputDir = cfg.Strm.OutputDir
 	}
 	taskBindingGen := currentBindingGenerationForTask(taskIndex, resolved.Name)
-	hexlog.New("info", "strm", "strm.ready").
-		Narrative("STRM 任务「%s」准备就绪，将从 %s 生成至 %s（%s · %s）", taskDisplayName, task.Path, outputDir, formatStrmModeLabel(task.Mode), formatStrmFormatLabel(task.StrmFormat)).
-		FlowLabeled("生成映射", task.Path, outputDir).
-		Group("配置",
-			hexlog.F("任务", taskLabel),
-			hexlog.F("存储驱动", fmt.Sprintf("%s (%s)", resolved.Name, resolved.StorageType)),
-			hexlog.F("写入模式", formatStrmModeLabel(task.Mode)),
-			hexlog.F("链接形式", formatStrmFormatLabel(task.StrmFormat)),
-			hexlog.F("下载元数据", formatLogBoolCN(task.DownloadMetadata)),
-		).
-		Emit(store)
+	logFn("开始 STRM 任务「%s」：%s -> %s（%s · %s）", taskDisplayName, task.Path, outputDir, formatStrmModeLabel(task.Mode), formatStrmFormatLabel(task.StrmFormat))
 
 	genCfg := strm.GenConfig{
 		RedirectHost:   cfg.RedirectHostForPort(task.RedirectPort),
@@ -500,23 +490,32 @@ func emitStrmCompletionLog(level string, taskIndex int, task gcfg.StrmTask, outp
 		durText = stats.Duration.String()
 	}
 	changeSummary := hexlog.SummarizeCounts(
-		hexlog.CountPart{Label: "新增", Count: stats.Created},
-		hexlog.CountPart{Label: "覆盖", Count: stats.Overwritten},
-		hexlog.CountPart{Label: "清理孤儿", Count: stats.RemovedStrm},
-		hexlog.CountPart{Label: "失败", Count: stats.Failed},
+		hexlog.CountPart{Label: "新增", Count: stats.Created, Unit: "个"},
+		hexlog.CountPart{Label: "更新", Count: stats.Overwritten, Unit: "个"},
+		hexlog.CountPart{Label: "清理失效", Count: stats.RemovedStrm, Unit: "个"},
+		hexlog.CountPart{Label: "失败", Count: stats.Failed, Unit: "个"},
 	)
+	// 增量定时巡检若无任何文件变更或失败，不再写入面板系统日志，避免高频空巡检刷屏。
+	if err == nil && changeSummary == "" && stats.Incremental {
+		if logger != nil {
+			logger.Debugf("[strm] 增量任务「%s」巡检无变更（耗时 %s）", taskDisplayName, durText)
+		}
+		return
+	}
 	var narrative string
 	switch {
 	case err != nil:
 		if changeSummary != "" {
-			narrative = fmt.Sprintf("STRM %s「%s」完成但存在异常：%s", modeKind, taskDisplayName, changeSummary)
+			narrative = fmt.Sprintf("STRM「%s」执行出错：%s", taskDisplayName, changeSummary)
 		} else {
-			narrative = fmt.Sprintf("STRM %s「%s」执行异常", modeKind, taskDisplayName)
+			narrative = fmt.Sprintf("STRM「%s」执行失败", taskDisplayName)
 		}
 	case changeSummary != "":
-		narrative = fmt.Sprintf("STRM %s「%s」已更新：%s", modeKind, taskDisplayName, changeSummary)
+		narrative = fmt.Sprintf("STRM「%s」已更新：%s", taskDisplayName, changeSummary)
+	case stats.MediaTotal == 0:
+		narrative = fmt.Sprintf("STRM「%s」巡检完成，目录暂无媒体文件", taskDisplayName)
 	default:
-		narrative = fmt.Sprintf("STRM %s「%s」巡检完毕，%d 个媒体均已最新", modeKind, taskDisplayName, stats.MediaTotal)
+		narrative = fmt.Sprintf("STRM「%s」巡检完成，%d 个媒体均已是最新", taskDisplayName, stats.MediaTotal)
 	}
 
 	ev := hexlog.New(level, "strm", "strm.complete").

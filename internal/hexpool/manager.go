@@ -289,10 +289,9 @@ func (m *Manager) runAutoSyncLoop(ctx context.Context, interval time.Duration, r
 		cancel()
 		if m.logger != nil {
 			if err != nil {
-				m.logger.Warnf("[HexPool] %s失败: %v", tag, err)
+				m.logger.Warnf("[HexPool] %s失败：%v", tag, err)
 			} else if summary != nil && (summary.Scanned > 0 || summary.Pruned > 0 || summary.Upserted > 0 || summary.RemovedFromGateway > 0) {
-				m.logger.Infof("[HexPool] %s完成: 扫描=%d 下架失效=%d 上报网关=%d 网关移除=%d",
-					tag, summary.Scanned, summary.Pruned, summary.Upserted, summary.RemovedFromGateway)
+				m.logger.Infof("[HexPool] %s完成：%s", tag, formatPublishSyncSummary(summary))
 			}
 		}
 	}

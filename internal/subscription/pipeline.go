@@ -1712,7 +1712,7 @@ func (s *Service) PollCloudOfflineAttempts(ctx context.Context) (completed int, 
 			if failed && st.Message != "" {
 				att.FailureReason = st.Message
 			} else {
-				att.FailureReason = fmt.Sprintf("云端离线超过 %d 分钟未完成，释放工单回落后续通道", timeoutMins)
+				att.FailureReason = fmt.Sprintf("云端离线超过 %d 分钟未完成，已跳过该链接等待换源重试", timeoutMins)
 			}
 			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
 			s.releaseWantedForImmediateFallback(unitIDs)

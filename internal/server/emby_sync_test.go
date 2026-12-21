@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/emby"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 )
@@ -551,5 +552,38 @@ func TestFilterEmbyNotifyLocalDirsSkipsEnabledUploadStaging(t *testing.T) {
 	}
 	if got[0] != "/media/disabled/movie/片B" || got[1] != "/media/local_emby/movie/片C" {
 		t.Fatalf("unexpected filtered dirs: %#v", got)
+	}
+}
+
+func TestHumanizePipelineFailureNarrative(t *testing.T) {
+	season6 := 6
+	tvJob := &database.MediaPipelineJob{
+		CanonicalTitle: "披荆斩棘",
+		MediaType:      "tv",
+		SeasonNumber:   &season6,
+	}
+
+	gotMismatch := humanizePipelineFailureNarrative(tvJob, 194, "organize", "SNAPSHOT_IDENTITY_MISMATCH", "raw err", true)
+	wantMismatch := "《披荆斩棘 第6季》拦截了季数或剧名不匹配的文件，已暂停归档待人工确认"
+	if gotMismatch != wantMismatch {
+		t.Fatalf("mismatch narrative = %q, want %q", gotMismatch, wantMismatch)
+	}
+
+	gotMissing := humanizePipelineFailureNarrative(tvJob, 195, "organize", "ORGANIZE_FAILED", "文件 /待整理/foo 不在待整理目录中", false)
+	wantMissing := "《披荆斩棘 第6季》整理中止：收件箱里已找不到转存文件（可能已被移走或删除）"
+	if gotMissing != wantMissing {
+		t.Fatalf("missing source narrative = %q, want %q", gotMissing, wantMissing)
+	}
+
+	gotStrm := humanizePipelineFailureNarrative(tvJob, 196, "strm", "STRM_TASK_MISSING", "", false)
+	wantStrm := "《披荆斩棘 第6季》未匹配到对应的 STRM 任务，请检查整理目标目录配置"
+	if gotStrm != wantStrm {
+		t.Fatalf("strm missing narrative = %q, want %q", gotStrm, wantStrm)
+	}
+
+	gotFallback := humanizePipelineFailureNarrative(nil, 200, "transfer", "UNKNOWN", "boom", false)
+	wantFallback := "转存整理 #200 网盘转存失败"
+	if gotFallback != wantFallback {
+		t.Fatalf("fallback narrative = %q, want %q", gotFallback, wantFallback)
 	}
 }
