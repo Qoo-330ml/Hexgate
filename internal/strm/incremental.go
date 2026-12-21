@@ -26,8 +26,44 @@ type LifeEventPersistence interface {
 	SaveCursorState(accountKey string, bindingGeneration int64, cursor string, processedDelta int64) error
 }
 
+// PersistedBaseline represents a durable per-task incremental baseline snapshot stored in SQLite.
+type PersistedBaseline struct {
+	TaskKey           string
+	DriverName        string
+	RootPath          string
+	OutputDir         string
+	BindingGeneration int64
+	Cursor            string
+	RootCID           string
+	LastFullSyncAt    time.Time
+	DirMap            map[string]string
+	FileMap           map[string]string
+}
+
+// BaselineSnapshotPersistence is an optional extension of LifeEventPersistence that persists
+// per-task dirMap/fileMap/rootCID baselines across server restarts so tasks do not fall back to full scans.
+type BaselineSnapshotPersistence interface {
+	LoadAllBaselines() ([]PersistedBaseline, error)
+	SaveBaseline(b PersistedBaseline) error
+	UpdateBaselineCursor(taskKey string, bindingGeneration int64, cursor string) error
+	DeleteBaseline(taskKey string) error
+	DeleteBaselinesByDriver(driverName string) error
+}
+
+// SubtreePrefilterResult describes whether an already-fetched batch of account life events
+// affects a specific STRM task's subtree.
+type SubtreePrefilterResult int
+
+const (
+	PrefilterNoBaseline SubtreePrefilterResult = iota
+	PrefilterNoMatch
+	PrefilterMatched
+)
+
 type incrementalTaskState struct {
 	driverName        string
+	rootPath          string
+	outputDir         string
 	bindingGeneration int64
 	cursor            string
 	lastFullSyncAt    time.Time
@@ -40,11 +76,12 @@ type incrementalTaskState struct {
 // IncrementalTracker maintains per-task 115 /behavior/detail cursors and subtree snapshots
 // so scheduled STRM runs poll 1 request when unchanged and apply incremental deltas on small changes.
 type IncrementalTracker struct {
-	mu               sync.Mutex
-	states           map[string]*incrementalTaskState
-	fallbackInterval time.Duration
-	nowFunc          func() time.Time
-	persistence      LifeEventPersistence
+	mu                  sync.Mutex
+	states              map[string]*incrementalTaskState
+	fallbackInterval    time.Duration
+	nowFunc             func() time.Time
+	persistence         LifeEventPersistence
+	baselinePersistence BaselineSnapshotPersistence
 }
 
 func NewIncrementalTracker(fallbackInterval time.Duration) *IncrementalTracker {
@@ -59,13 +96,121 @@ func NewIncrementalTracker(fallbackInterval time.Duration) *IncrementalTracker {
 }
 
 // SetPersistence attaches a durable cursor & event_id deduplication store.
+// If p also implements BaselineSnapshotPersistence, persisted task baselines are automatically hydrated.
 func (t *IncrementalTracker) SetPersistence(p LifeEventPersistence) {
 	if t == nil {
 		return
 	}
+	var bp BaselineSnapshotPersistence
+	if p != nil {
+		bp, _ = p.(BaselineSnapshotPersistence)
+	}
 	t.mu.Lock()
 	t.persistence = p
+	t.baselinePersistence = bp
 	t.mu.Unlock()
+	if bp != nil {
+		_ = t.HydrateBaselines()
+	}
+}
+
+// SetBaselinePersistence explicitly attaches a baseline snapshot persistence backend and hydrates stored baselines.
+func (t *IncrementalTracker) SetBaselinePersistence(bp BaselineSnapshotPersistence) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.baselinePersistence = bp
+	t.mu.Unlock()
+	if bp != nil {
+		_ = t.HydrateBaselines()
+	}
+}
+
+// HydrateBaselines restores persisted incremental baselines into memory after startup.
+func (t *IncrementalTracker) HydrateBaselines() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	bp := t.baselinePersistence
+	t.mu.Unlock()
+	if bp == nil {
+		return 0
+	}
+	items, err := bp.LoadAllBaselines()
+	if err != nil || len(items) == 0 {
+		return 0
+	}
+	loaded := 0
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, item := range items {
+		key := strings.TrimSpace(item.TaskKey)
+		if key == "" {
+			key = incrementalTaskKey(item.DriverName, item.RootPath, item.OutputDir)
+		}
+		if strings.TrimSpace(item.Cursor) == "" || strings.TrimSpace(item.RootCID) == "" {
+			continue
+		}
+		if _, exists := t.states[key]; exists {
+			continue
+		}
+		dirCopy := make(map[string]string, len(item.DirMap))
+		for k, v := range item.DirMap {
+			dirCopy[k] = v
+		}
+		fileCopy := make(map[string]string, len(item.FileMap))
+		for k, v := range item.FileMap {
+			fileCopy[k] = v
+		}
+		t.states[key] = &incrementalTaskState{
+			driverName:        strings.TrimSpace(item.DriverName),
+			rootPath:          strings.TrimSpace(item.RootPath),
+			outputDir:         filepath.Clean(strings.TrimSpace(item.OutputDir)),
+			bindingGeneration: item.BindingGeneration,
+			cursor:            strings.TrimSpace(item.Cursor),
+			lastFullSyncAt:    item.LastFullSyncAt,
+			rootCID:           strings.TrimSpace(item.RootCID),
+			cleanRoot:         cleanRemotePath(item.RootPath),
+			dirMap:            dirCopy,
+			fileMap:           fileCopy,
+		}
+		loaded++
+	}
+	return loaded
+}
+
+func cloneStringMap(src map[string]string) map[string]string {
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func touchesSubtreeLocked(state *incrementalTaskState, changes []vfs.Change) bool {
+	if state == nil || state.rootCID == "" || len(changes) == 0 {
+		return false
+	}
+	for _, ch := range changes {
+		if ch.IsDir {
+			if _, ok := state.dirMap[ch.ParentID]; ok {
+				return true
+			}
+			if _, ok := state.dirMap[ch.RemoteID]; ok {
+				return true
+			}
+			continue
+		}
+		if _, ok := state.fileMap[ch.RemoteID]; ok {
+			return true
+		}
+		if _, ok := state.dirMap[ch.ParentID]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *IncrementalTracker) now() time.Time {
@@ -113,21 +258,42 @@ func (t *IncrementalTracker) RecordFullSyncBaselineWithGeneration(driverName, ro
 	}
 	key := incrementalTaskKey(driverName, rootPath, outputDir)
 	cleanCursor := strings.TrimSpace(cursor)
+	cleanDriver := strings.TrimSpace(driverName)
+	cleanOut := filepath.Clean(strings.TrimSpace(outputDir))
+	cleanRoot := cleanRemotePath(rootPath)
+	syncAt := t.now()
 	t.mu.Lock()
 	t.states[key] = &incrementalTaskState{
-		driverName:        strings.TrimSpace(driverName),
+		driverName:        cleanDriver,
+		rootPath:          cleanRoot,
+		outputDir:         cleanOut,
 		bindingGeneration: bindingGeneration,
 		cursor:            cleanCursor,
-		lastFullSyncAt:    t.now(),
+		lastFullSyncAt:    syncAt,
 		rootCID:           stats.RootCID,
-		cleanRoot:         cleanRemotePath(rootPath),
+		cleanRoot:         cleanRoot,
 		dirMap:            dirCopy,
 		fileMap:           fileCopy,
 	}
 	persistence := t.persistence
+	bp := t.baselinePersistence
 	t.mu.Unlock()
-	if persistence != nil && strings.TrimSpace(driverName) != "" {
-		_ = persistence.SaveCursorState(strings.TrimSpace(driverName), bindingGeneration, cleanCursor, 0)
+	if persistence != nil && cleanDriver != "" {
+		_ = persistence.SaveCursorState(cleanDriver, bindingGeneration, cleanCursor, 0)
+	}
+	if bp != nil && cleanDriver != "" {
+		_ = bp.SaveBaseline(PersistedBaseline{
+			TaskKey:           key,
+			DriverName:        cleanDriver,
+			RootPath:          cleanRoot,
+			OutputDir:         cleanOut,
+			BindingGeneration: bindingGeneration,
+			Cursor:            cleanCursor,
+			RootCID:           stats.RootCID,
+			LastFullSyncAt:    syncAt,
+			DirMap:            cloneStringMap(dirCopy),
+			FileMap:           cloneStringMap(fileCopy),
+		})
 	}
 }
 
@@ -139,7 +305,11 @@ func (t *IncrementalTracker) InvalidateTask(driverName, rootPath, outputDir stri
 	key := incrementalTaskKey(driverName, rootPath, outputDir)
 	t.mu.Lock()
 	delete(t.states, key)
+	bp := t.baselinePersistence
 	t.mu.Unlock()
+	if bp != nil {
+		_ = bp.DeleteBaseline(key)
+	}
 }
 
 // InvalidateDriver clears cached incremental states associated with the given driver name (e.g. after 115 rebind).
@@ -149,7 +319,6 @@ func (t *IncrementalTracker) InvalidateDriver(driverName string) int {
 	}
 	target := strings.TrimSpace(driverName)
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	removed := 0
 	for k, st := range t.states {
 		if target == "" || (st != nil && strings.EqualFold(st.driverName, target)) {
@@ -157,7 +326,73 @@ func (t *IncrementalTracker) InvalidateDriver(driverName string) int {
 			removed++
 		}
 	}
+	bp := t.baselinePersistence
+	t.mu.Unlock()
+	if bp != nil {
+		_ = bp.DeleteBaselinesByDriver(target)
+	}
 	return removed
+}
+
+// EvaluateChangesForTask checks in memory whether a pre-fetched batch of account life events
+// touches a specific STRM task's subtree. When the task has a valid baseline and none of the
+// events touch its subtree, its cursor is advanced in-place without queuing a STRM run.
+func (t *IncrementalTracker) EvaluateChangesForTask(
+	driverName string,
+	rootPath string,
+	outputDir string,
+	bindingGeneration int64,
+	nextCursor string,
+	truncated bool,
+	changes []vfs.Change,
+) SubtreePrefilterResult {
+	if t == nil {
+		return PrefilterNoBaseline
+	}
+	key := incrementalTaskKey(driverName, rootPath, outputDir)
+	cleanCursor := strings.TrimSpace(nextCursor)
+
+	t.mu.Lock()
+	state := t.states[key]
+	bp := t.baselinePersistence
+	if state == nil || state.cursor == "" || state.rootCID == "" || t.now().Sub(state.lastFullSyncAt) >= t.fallbackInterval {
+		t.mu.Unlock()
+		return PrefilterNoBaseline
+	}
+	if bindingGeneration > 0 && state.bindingGeneration > 0 && state.bindingGeneration != bindingGeneration {
+		delete(t.states, key)
+		t.mu.Unlock()
+		if bp != nil {
+			_ = bp.DeleteBaseline(key)
+		}
+		return PrefilterNoBaseline
+	}
+	if truncated {
+		t.mu.Unlock()
+		return PrefilterNoBaseline
+	}
+	if touchesSubtreeLocked(state, changes) {
+		t.mu.Unlock()
+		return PrefilterMatched
+	}
+	effectiveGen := bindingGeneration
+	if effectiveGen <= 0 {
+		effectiveGen = state.bindingGeneration
+	}
+	if cleanCursor != "" {
+		nextVal := pickMonotonicCursor(state.cursor, cleanCursor)
+		state.cursor = nextVal
+		cleanCursor = nextVal
+		if effectiveGen > 0 {
+			state.bindingGeneration = effectiveGen
+		}
+	}
+	t.mu.Unlock()
+
+	if bp != nil && cleanCursor != "" {
+		_ = bp.UpdateBaselineCursor(key, effectiveGen, cleanCursor)
+	}
+	return PrefilterNoMatch
 }
 
 // HasBaseline reports whether a valid baseline exists for the task under the given generation.
@@ -208,6 +443,24 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 	cfg GenConfig,
 	log LogFunc,
 ) (*GenerateStats, bool, error) {
+	return t.TryIncrementalSyncWithPage(ctx, drv, driverName, rootPath, outputDir, allowDeleteOrphans, bindingGeneration, nil, task, cfg, log)
+}
+
+// TryIncrementalSyncWithPage performs incremental STRM synchronization using an optional pre-fetched
+// change page (avoiding a duplicate ListChanges RPC when invoked from the account life-event poller).
+func (t *IncrementalTracker) TryIncrementalSyncWithPage(
+	ctx context.Context,
+	drv StrmDriver,
+	driverName string,
+	rootPath string,
+	outputDir string,
+	allowDeleteOrphans bool,
+	bindingGeneration int64,
+	prefetchedPage *vfs.ChangePage,
+	task TaskConfig,
+	cfg GenConfig,
+	log LogFunc,
+) (*GenerateStats, bool, error) {
 	if t == nil {
 		return nil, false, nil
 	}
@@ -219,13 +472,14 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 		return nil, false, nil
 	}
 	poller, ok := drv.(ChangePoller)
-	if !ok {
+	if !ok && prefetchedPage == nil {
 		return nil, false, nil
 	}
 
 	key := incrementalTaskKey(driverName, rootPath, outputDir)
 	t.mu.Lock()
 	state := t.states[key]
+	bp := t.baselinePersistence
 	if state == nil || state.cursor == "" || state.rootCID == "" || t.now().Sub(state.lastFullSyncAt) >= t.fallbackInterval {
 		t.mu.Unlock()
 		return nil, false, nil
@@ -233,6 +487,9 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 	if bindingGeneration > 0 && state.bindingGeneration > 0 && state.bindingGeneration != bindingGeneration {
 		delete(t.states, key)
 		t.mu.Unlock()
+		if bp != nil {
+			_ = bp.DeleteBaseline(key)
+		}
 		if log != nil {
 			log("检测到 115 绑定代际号变化（旧=%d, 新=%d），已作废旧增量基线并回退全量同步", state.bindingGeneration, bindingGeneration)
 		}
@@ -249,24 +506,40 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 	t.mu.Unlock()
 
 	startTime := time.Now()
-	page, err := poller.ListChanges(vfs.WithBackgroundPriority(ctx), cursor)
-	if err != nil {
-		if vfs.ShouldAbortFallback(err) {
+	var (
+		page *vfs.ChangePage
+		err  error
+	)
+	reusedPrefetched := false
+	if prefetchedPage != nil {
+		if prefetchedPage.Truncated {
 			if log != nil {
-				log("增量事件拉取受限/中止，跳过全量回退以免放大请求: %v", err)
+				log("增量事件游标已截断，回退全量同步")
 			}
-			return nil, true, err
+			return nil, false, nil
 		}
-		if log != nil {
-			log("增量事件拉取失败，回退全量同步: %v", err)
+		page = prefetchedPage
+		reusedPrefetched = true
+	} else {
+		page, err = poller.ListChanges(vfs.WithBackgroundPriority(ctx), cursor)
+		if err != nil {
+			if vfs.ShouldAbortFallback(err) {
+				if log != nil {
+					log("增量事件拉取受限/中止，跳过全量回退以免放大请求: %v", err)
+				}
+				return nil, true, err
+			}
+			if log != nil {
+				log("增量事件拉取失败，回退全量同步: %v", err)
+			}
+			return nil, false, nil
 		}
-		return nil, false, nil
-	}
-	if page == nil || page.Truncated {
-		if page != nil && page.Truncated && log != nil {
-			log("增量事件游标已截断，回退全量同步")
+		if page == nil || page.Truncated {
+			if page != nil && page.Truncated && log != nil {
+				log("增量事件游标已截断，回退全量同步")
+			}
+			return nil, false, nil
 		}
-		return nil, false, nil
 	}
 
 	// Idempotent event_id deduplication when persistence is attached.
@@ -300,6 +573,7 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 		}
 		t.mu.Lock()
 		if cur, ok := t.states[key]; ok && cur != nil {
+			nextCursor = pickMonotonicCursor(cur.cursor, nextCursor)
 			cur.cursor = nextCursor
 			if effectiveGen > 0 {
 				cur.bindingGeneration = effectiveGen
@@ -309,8 +583,15 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 		if persistence != nil && strings.TrimSpace(driverName) != "" {
 			_ = persistence.SaveCursorState(strings.TrimSpace(driverName), effectiveGen, nextCursor, 0)
 		}
+		if bp != nil && nextCursor != "" {
+			_ = bp.UpdateBaselineCursor(key, effectiveGen, nextCursor)
+		}
 		if log != nil {
-			log("增量事件检查完成：无目标目录变更（仅 1 次请求，跳过全量扫描）")
+			if reusedPrefetched {
+				log("增量事件检查完成：无目标目录变更（复用已拉取事件，0 额外请求）")
+			} else {
+				log("增量事件检查完成：无目标目录变更（仅 1 次请求，跳过全量扫描）")
+			}
 		}
 		return &GenerateStats{
 			Incremental: true,
@@ -331,29 +612,7 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 		t.mu.Unlock()
 		return nil, false, nil
 	}
-	touchesSubtree := false
-	for _, ch := range activeChanges {
-		if ch.IsDir {
-			if _, ok := curState.dirMap[ch.ParentID]; ok {
-				touchesSubtree = true
-				break
-			}
-			if _, ok := curState.dirMap[ch.RemoteID]; ok {
-				touchesSubtree = true
-				break
-			}
-			continue
-		}
-		if _, ok := curState.fileMap[ch.RemoteID]; ok {
-			touchesSubtree = true
-			break
-		}
-		if _, ok := curState.dirMap[ch.ParentID]; ok {
-			touchesSubtree = true
-			break
-		}
-	}
-	if !touchesSubtree {
+	if !touchesSubtreeLocked(curState, activeChanges) {
 		t.mu.Unlock()
 		return advanceCursorOnly()
 	}
@@ -483,13 +742,29 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 		if nextCursor == "" {
 			nextCursor = cursor
 		}
+		var snapToSave *PersistedBaseline
 		t.mu.Lock()
 		if cur, ok := t.states[key]; ok && cur != nil {
+			nextCursor = pickMonotonicCursor(cur.cursor, nextCursor)
 			cur.cursor = nextCursor
 			cur.dirMap = nextDirs
 			cur.fileMap = nextFiles
 			if effectiveGen > 0 {
 				cur.bindingGeneration = effectiveGen
+			}
+			if bp != nil && cur.driverName != "" {
+				snapToSave = &PersistedBaseline{
+					TaskKey:           key,
+					DriverName:        cur.driverName,
+					RootPath:          cur.rootPath,
+					OutputDir:         cur.outputDir,
+					BindingGeneration: cur.bindingGeneration,
+					Cursor:            cur.cursor,
+					RootCID:           cur.rootCID,
+					LastFullSyncAt:    cur.lastFullSyncAt,
+					DirMap:            cloneStringMap(nextDirs),
+					FileMap:           cloneStringMap(nextFiles),
+				}
 			}
 		}
 		t.mu.Unlock()
@@ -499,13 +774,20 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 			}
 			_ = persistence.SaveCursorState(strings.TrimSpace(driverName), effectiveGen, nextCursor, int64(len(consumedChanges)))
 		}
+		if snapToSave != nil {
+			_ = bp.SaveBaseline(*snapToSave)
+		}
 	}
 
-	// Fast path: 0 relevant changes in this STRM task's subtree (total: 1 API call).
+	// Fast path: 0 relevant changes in this STRM task's subtree.
 	if len(addedMediaByPath) == 0 && len(addedMetaByPath) == 0 && len(removedMediaPaths) == 0 {
 		commitState()
 		if log != nil {
-			log("增量事件检查完成：无目标目录变更（仅 1 次请求，跳过全量扫描）")
+			if reusedPrefetched {
+				log("增量事件检查完成：无目标目录变更（复用已拉取事件，0 额外请求）")
+			} else {
+				log("增量事件检查完成：无目标目录变更（仅 1 次请求，跳过全量扫描）")
+			}
 		}
 		return &GenerateStats{
 			Incremental: true,
@@ -658,7 +940,9 @@ func (t *IncrementalTracker) RecordAddedEntries(driverName, rootPath, outputDir 
 	if len(resolvedDirs) == 0 && len(resolvedFiles) == 0 {
 		return
 	}
+	var snapToSave *PersistedBaseline
 	t.mu.Lock()
+	bp := t.baselinePersistence
 	if cur := t.states[key]; cur != nil {
 		if cur.dirMap == nil {
 			cur.dirMap = make(map[string]string)
@@ -672,8 +956,25 @@ func (t *IncrementalTracker) RecordAddedEntries(driverName, rootPath, outputDir 
 		for id, p := range resolvedFiles {
 			cur.fileMap[id] = p
 		}
+		if bp != nil && cur.driverName != "" {
+			snapToSave = &PersistedBaseline{
+				TaskKey:           key,
+				DriverName:        cur.driverName,
+				RootPath:          cur.rootPath,
+				OutputDir:         cur.outputDir,
+				BindingGeneration: cur.bindingGeneration,
+				Cursor:            cur.cursor,
+				RootCID:           cur.rootCID,
+				LastFullSyncAt:    cur.lastFullSyncAt,
+				DirMap:            cloneStringMap(cur.dirMap),
+				FileMap:           cloneStringMap(cur.fileMap),
+			}
+		}
 	}
 	t.mu.Unlock()
+	if snapToSave != nil {
+		_ = bp.SaveBaseline(*snapToSave)
+	}
 }
 
 func humanChangeKind(kind vfs.ChangeKind) string {
@@ -691,4 +992,26 @@ func humanChangeKind(kind vfs.ChangeKind) string {
 	default:
 		return string(kind)
 	}
+}
+
+// pickMonotonicCursor keeps numeric cursors (e.g. 115 timestamps/event IDs) monotonic so
+// interleaved prefilter cursor advances and queued prefetched syncs never regress cursor state.
+func pickMonotonicCursor(current, incoming string) string {
+	cur := strings.TrimSpace(current)
+	inc := strings.TrimSpace(incoming)
+	if inc == "" {
+		return cur
+	}
+	if cur == "" {
+		return inc
+	}
+	curNum, curErr := strconv.ParseInt(cur, 10, 64)
+	incNum, incErr := strconv.ParseInt(inc, 10, 64)
+	if curErr == nil && incErr == nil {
+		if curNum > incNum {
+			return cur
+		}
+		return inc
+	}
+	return inc
 }

@@ -91,6 +91,78 @@ func (dbLifeEventPersistence) SaveCursorState(accountKey string, bindingGenerati
 	return store.StrmLifeEvents.UpsertState(store.DB, st)
 }
 
+func (dbLifeEventPersistence) LoadAllBaselines() ([]strm.PersistedBaseline, error) {
+	if store == nil || store.DB == nil || store.StrmLifeEvents == nil {
+		return nil, nil
+	}
+	rows, err := store.StrmLifeEvents.ListBaselines(store.DB)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]strm.PersistedBaseline, 0, len(rows))
+	for _, row := range rows {
+		dirMap, fileMap, decErr := database.DecodeStrmBaselineSnapshot(row.SnapshotGzip)
+		if decErr != nil {
+			continue
+		}
+		out = append(out, strm.PersistedBaseline{
+			TaskKey:           row.TaskKey,
+			DriverName:        row.AccountKey,
+			RootPath:          row.RootPath,
+			OutputDir:         row.OutputDir,
+			BindingGeneration: row.BindingGeneration,
+			Cursor:            row.Cursor,
+			RootCID:           row.RootCID,
+			LastFullSyncAt:    row.LastFullSyncAt,
+			DirMap:            dirMap,
+			FileMap:           fileMap,
+		})
+	}
+	return out, nil
+}
+
+func (dbLifeEventPersistence) SaveBaseline(b strm.PersistedBaseline) error {
+	if store == nil || store.DB == nil || store.StrmLifeEvents == nil {
+		return nil
+	}
+	blob, err := database.EncodeStrmBaselineSnapshot(b.DirMap, b.FileMap)
+	if err != nil {
+		return err
+	}
+	return store.StrmLifeEvents.UpsertBaseline(store.DB, &database.StrmIncrementalBaseline{
+		TaskKey:           b.TaskKey,
+		AccountKey:        b.DriverName,
+		RootPath:          b.RootPath,
+		OutputDir:         b.OutputDir,
+		BindingGeneration: b.BindingGeneration,
+		Cursor:            b.Cursor,
+		RootCID:           b.RootCID,
+		LastFullSyncAt:    b.LastFullSyncAt,
+		SnapshotGzip:      blob,
+	})
+}
+
+func (dbLifeEventPersistence) UpdateBaselineCursor(taskKey string, bindingGeneration int64, cursor string) error {
+	if store == nil || store.DB == nil || store.StrmLifeEvents == nil {
+		return nil
+	}
+	return store.StrmLifeEvents.UpdateBaselineCursor(store.DB, taskKey, bindingGeneration, cursor)
+}
+
+func (dbLifeEventPersistence) DeleteBaseline(taskKey string) error {
+	if store == nil || store.DB == nil || store.StrmLifeEvents == nil {
+		return nil
+	}
+	return store.StrmLifeEvents.DeleteBaseline(store.DB, taskKey)
+}
+
+func (dbLifeEventPersistence) DeleteBaselinesByDriver(driverName string) error {
+	if store == nil || store.DB == nil || store.StrmLifeEvents == nil {
+		return nil
+	}
+	return store.StrmLifeEvents.DeleteBaselinesByAccount(store.DB, driverName)
+}
+
 type lifeEventPollResult struct {
 	AccountKey        string `json:"account_key"`
 	BindingGeneration int64  `json:"binding_generation"`
@@ -373,14 +445,45 @@ func pollSingle115AccountLifeEvents(ctx context.Context, cfg *gcfg.Config, group
 
 	res.NewEvents = len(freshChanges)
 
-	// 触发该 115 账号下所有绑定 STRM 任务的增量同步：
-	// 1. 不再提前 MarkProcessedBatch（否则下游 strmIncrementalTracker 的 FilterUnprocessedEvents
-	//    会把刚拉到的事件全部当作“已处理”吞掉导致 0 变更）；由各任务消费后按任务作用域各自落账；
-	// 2. 通过按 taskIndex 去重合并的单 worker 调度器排队执行增量同步（allowIncremental=true），
-	//    避免同一账号下多任务饥饿，也防止连续轮询周期堆积出 N 份重复的全量扫描 goroutine。
-	triggered := append([]int(nil), group.taskIdxs...)
-	if len(triggered) > 0 {
-		lifeEventDispatcher.Enqueue(triggered)
+	// 按各 STRM 任务的目录树基线在内存中预过滤：
+	// 1. 已有基线且变更未落在本任务子树 → 原地推进游标，不入队、不发二次 ListChanges；
+	// 2. 已有基线且变更命中本任务子树 → 透传已拉取的 prefetchedPage，下游 0 额外 ListChanges 直接增量落盘；
+	// 3. 尚未建立基线或游标截断 → 入队执行同步以建立并持久化基线。
+	prefetchedPage := &vfs.ChangePage{
+		Cursor:    nextCursor,
+		Truncated: page.Truncated,
+		Changes:   append([]vfs.Change(nil), freshChanges...),
+	}
+	matchedTasks := make([]int, 0, len(group.taskIdxs))
+	noBaselineTasks := make([]int, 0)
+	for _, idx := range group.taskIdxs {
+		if idx < 0 || idx >= len(cfg.Strm.Tasks) {
+			continue
+		}
+		task := cfg.Strm.Tasks[idx]
+		outputDir := firstNonEmpty(task.OutputDir, cfg.Strm.OutputDir)
+		switch strmIncrementalTracker.EvaluateChangesForTask(group.accountKey, task.Path, outputDir, gen, nextCursor, page.Truncated, freshChanges) {
+		case strm.PrefilterNoMatch:
+			continue
+		case strm.PrefilterMatched:
+			matchedTasks = append(matchedTasks, idx)
+		default:
+			noBaselineTasks = append(noBaselineTasks, idx)
+		}
+	}
+
+	triggered := make([]int, 0, len(matchedTasks)+len(noBaselineTasks))
+	if len(matchedTasks) > 0 {
+		lifeEventDispatcher.EnqueueWithPage(matchedTasks, prefetchedPage)
+		triggered = append(triggered, matchedTasks...)
+	}
+	if len(noBaselineTasks) > 0 {
+		lifeEventDispatcher.EnqueueWithPage(noBaselineTasks, nil)
+		triggered = append(triggered, noBaselineTasks...)
+	}
+	if len(triggered) == 0 && len(freshChanges) > 0 {
+		// 全部任务均有有效基线且均不涉及这批事件，直接记录去重防止后续重复评估。
+		_ = (dbLifeEventPersistence{}).MarkEventsProcessed(group.accountKey, freshChanges)
 	}
 
 	st.BindingGeneration = gen
@@ -403,21 +506,77 @@ func pollSingle115AccountLifeEvents(ctx context.Context, cfg *gcfg.Config, group
 }
 
 type lifeEventStrmDispatcher struct {
-	mu      sync.Mutex
-	running bool
-	pending map[int]struct{}
-	order   []int
-	runTask func(ctx context.Context, taskIndex int) error
+	mu               sync.Mutex
+	running          bool
+	pending          map[int]struct{}
+	pendingPages     map[int]*vfs.ChangePage
+	pendingForcePoll map[int]bool
+	order            []int
+	runTask          func(ctx context.Context, taskIndex int) error
+	runTaskWithPage  func(ctx context.Context, taskIndex int, page *vfs.ChangePage) error
 }
 
 func newLifeEventStrmDispatcher(runTask func(ctx context.Context, taskIndex int) error) *lifeEventStrmDispatcher {
 	return &lifeEventStrmDispatcher{
-		pending: make(map[int]struct{}),
-		runTask: runTask,
+		pending:          make(map[int]struct{}),
+		pendingPages:     make(map[int]*vfs.ChangePage),
+		pendingForcePoll: make(map[int]bool),
+		runTask:          runTask,
 	}
 }
 
+func newLifeEventStrmDispatcherWithPage(runTask func(ctx context.Context, taskIndex int, page *vfs.ChangePage) error) *lifeEventStrmDispatcher {
+	return &lifeEventStrmDispatcher{
+		pending:          make(map[int]struct{}),
+		pendingPages:     make(map[int]*vfs.ChangePage),
+		pendingForcePoll: make(map[int]bool),
+		runTaskWithPage:  runTask,
+	}
+}
+
+func mergePrefetchedChangePages(existing, incoming *vfs.ChangePage) *vfs.ChangePage {
+	if incoming == nil {
+		return nil
+	}
+	if existing == nil {
+		return &vfs.ChangePage{
+			Cursor:    incoming.Cursor,
+			Truncated: incoming.Truncated,
+			Changes:   append([]vfs.Change(nil), incoming.Changes...),
+		}
+	}
+	merged := &vfs.ChangePage{
+		Cursor:    incoming.Cursor,
+		Truncated: existing.Truncated || incoming.Truncated,
+		Changes:   make([]vfs.Change, 0, len(existing.Changes)+len(incoming.Changes)),
+	}
+	if strings.TrimSpace(merged.Cursor) == "" {
+		merged.Cursor = existing.Cursor
+	}
+	seenIDs := make(map[int64]struct{}, len(existing.Changes))
+	for _, ch := range existing.Changes {
+		if ch.EventID > 0 {
+			seenIDs[ch.EventID] = struct{}{}
+		}
+		merged.Changes = append(merged.Changes, ch)
+	}
+	for _, ch := range incoming.Changes {
+		if ch.EventID > 0 {
+			if _, dup := seenIDs[ch.EventID]; dup {
+				continue
+			}
+			seenIDs[ch.EventID] = struct{}{}
+		}
+		merged.Changes = append(merged.Changes, ch)
+	}
+	return merged
+}
+
 func (d *lifeEventStrmDispatcher) Enqueue(taskIdxs []int) {
+	d.EnqueueWithPage(taskIdxs, nil)
+}
+
+func (d *lifeEventStrmDispatcher) EnqueueWithPage(taskIdxs []int, page *vfs.ChangePage) {
 	if d == nil || len(taskIdxs) == 0 {
 		return
 	}
@@ -425,12 +584,29 @@ func (d *lifeEventStrmDispatcher) Enqueue(taskIdxs []int) {
 	if d.pending == nil {
 		d.pending = make(map[int]struct{})
 	}
+	if d.pendingPages == nil {
+		d.pendingPages = make(map[int]*vfs.ChangePage)
+	}
+	if d.pendingForcePoll == nil {
+		d.pendingForcePoll = make(map[int]bool)
+	}
 	added := false
 	for _, idx := range taskIdxs {
 		if _, exists := d.pending[idx]; exists {
+			if page == nil || page.Truncated {
+				d.pendingForcePoll[idx] = true
+				delete(d.pendingPages, idx)
+			} else if !d.pendingForcePoll[idx] {
+				d.pendingPages[idx] = mergePrefetchedChangePages(d.pendingPages[idx], page)
+			}
 			continue
 		}
 		d.pending[idx] = struct{}{}
+		if page == nil || page.Truncated {
+			d.pendingForcePoll[idx] = true
+		} else {
+			d.pendingPages[idx] = mergePrefetchedChangePages(nil, page)
+		}
 		d.order = append(d.order, idx)
 		added = true
 	}
@@ -455,16 +631,25 @@ func (d *lifeEventStrmDispatcher) drain() {
 		taskIdx := d.order[0]
 		d.order = d.order[1:]
 		delete(d.pending, taskIdx)
+		var page *vfs.ChangePage
+		if !d.pendingForcePoll[taskIdx] {
+			page = d.pendingPages[taskIdx]
+		}
+		delete(d.pendingPages, taskIdx)
+		delete(d.pendingForcePoll, taskIdx)
+		runWithPage := d.runTaskWithPage
 		runFn := d.runTask
 		d.mu.Unlock()
 
-		if runFn != nil {
+		if runWithPage != nil {
+			_ = runWithPage(context.Background(), taskIdx, page)
+		} else if runFn != nil {
 			_ = runFn(context.Background(), taskIdx)
 		}
 	}
 }
 
-var lifeEventDispatcher = newLifeEventStrmDispatcher(runQueuedIncrementalStrmTask)
+var lifeEventDispatcher = newLifeEventStrmDispatcherWithPage(runQueuedIncrementalStrmTaskWithPage)
 
 func recordLifeEventPollFailure(accountKey string, gen int64, err error) {
 	if store == nil || store.DB == nil || store.StrmLifeEvents == nil || err == nil {

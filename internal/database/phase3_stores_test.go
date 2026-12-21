@@ -141,3 +141,79 @@ func TestStrmLifeEventStorePersistenceAndDedupe(t *testing.T) {
 		t.Fatalf("expected 1001 cleared after reset, got %+v err=%v", unseenAfterReset, err)
 	}
 }
+
+func TestStrmIncrementalBaselineStorePersistenceAndReset(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "phase3_strm_baseline.db")
+	st, err := InitStore(Config{DBPath: dbPath}, zap.NewNop().Sugar())
+	if err != nil {
+		t.Fatalf("InitStore failed: %v", err)
+	}
+	defer st.Close()
+
+	dirMap := map[string]string{
+		"cid_root": "Movies",
+		"cid_sub":  "Movies/SciFi",
+	}
+	fileMap := map[string]string{
+		"f1": "Movies/SciFi/Dune.mkv",
+	}
+	blob, err := EncodeStrmBaselineSnapshot(dirMap, fileMap)
+	if err != nil {
+		t.Fatalf("EncodeStrmBaselineSnapshot failed: %v", err)
+	}
+	if len(blob) == 0 {
+		t.Fatalf("expected non-empty gzip snapshot blob")
+	}
+
+	syncTime := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	row := &StrmIncrementalBaseline{
+		TaskKey:           "main-115|/Movies|/strm/movies",
+		AccountKey:        "main-115",
+		RootPath:          "/Movies",
+		OutputDir:         "/strm/movies",
+		BindingGeneration: 1,
+		Cursor:            "1000",
+		RootCID:           "cid_root",
+		LastFullSyncAt:    syncTime,
+		SnapshotGzip:      blob,
+	}
+	if err := st.StrmLifeEvents.UpsertBaseline(st.DB, row); err != nil {
+		t.Fatalf("UpsertBaseline failed: %v", err)
+	}
+
+	// 轻量推进游标不得破坏 SnapshotGzip
+	if err := st.StrmLifeEvents.UpdateBaselineCursor(st.DB, row.TaskKey, 1, "1050"); err != nil {
+		t.Fatalf("UpdateBaselineCursor failed: %v", err)
+	}
+
+	rows, err := st.StrmLifeEvents.ListBaselines(st.DB)
+	if err != nil {
+		t.Fatalf("ListBaselines failed: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 baseline row, got %d", len(rows))
+	}
+	if rows[0].Cursor != "1050" || rows[0].RootCID != "cid_root" || rows[0].BindingGeneration != 1 {
+		t.Fatalf("unexpected persisted baseline row: %+v", rows[0])
+	}
+
+	gotDirs, gotFiles, err := DecodeStrmBaselineSnapshot(rows[0].SnapshotGzip)
+	if err != nil {
+		t.Fatalf("DecodeStrmBaselineSnapshot failed: %v", err)
+	}
+	if gotDirs["cid_sub"] != "Movies/SciFi" || gotFiles["f1"] != "Movies/SciFi/Dune.mkv" {
+		t.Fatalf("snapshot roundtrip mismatch: dirs=%+v files=%+v", gotDirs, gotFiles)
+	}
+
+	// 换绑重置应同时清空该账号的增量基线，避免旧账号基线残留
+	if err := st.StrmLifeEvents.ResetCursorForGeneration(st.DB, "main-115", 2); err != nil {
+		t.Fatalf("ResetCursorForGeneration failed: %v", err)
+	}
+	afterReset, err := st.StrmLifeEvents.ListBaselines(st.DB)
+	if err != nil {
+		t.Fatalf("ListBaselines after reset failed: %v", err)
+	}
+	if len(afterReset) != 0 {
+		t.Fatalf("expected baselines cleared on generation reset, got %d", len(afterReset))
+	}
+}

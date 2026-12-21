@@ -740,6 +740,22 @@ type StrmLifeEventProcessed struct {
 
 func (StrmLifeEventProcessed) TableName() string { return "strm_life_event_processed" }
 
+// StrmIncrementalBaseline 持久化每个 STRM 任务的 115 增量目录/文件基线快照，避免进程重启后丢失基线并回退全量扫描。
+type StrmIncrementalBaseline struct {
+	TaskKey           string    `gorm:"primaryKey;size:512" json:"task_key"`
+	AccountKey        string    `gorm:"index:idx_strm_inc_baseline_acct;size:192" json:"account_key"`
+	RootPath          string    `gorm:"size:512" json:"root_path"`
+	OutputDir         string    `gorm:"size:512" json:"output_dir"`
+	BindingGeneration int64     `gorm:"not null;default:1" json:"binding_generation"`
+	Cursor            string    `gorm:"size:128" json:"cursor"`
+	RootCID           string    `gorm:"column:root_cid;size:128" json:"root_cid"`
+	LastFullSyncAt    time.Time `json:"last_full_sync_at"`
+	SnapshotGzip      []byte    `gorm:"type:blob" json:"-"`
+	UpdatedAt         time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (StrmIncrementalBaseline) TableName() string { return "strm_incremental_baselines" }
+
 // MediaSegment 缓存剧集/影片的片头片尾跳过时间段（intro / recap / credits / preview）。
 type MediaSegment struct {
 	ID            uint      `gorm:"primaryKey" json:"id"`

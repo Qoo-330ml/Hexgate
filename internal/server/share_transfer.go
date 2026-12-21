@@ -23,6 +23,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
 	"github.com/Qoo-330ml/Hexgate/internal/playbackstate"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 type shareTransferResult struct {
@@ -594,9 +595,13 @@ func runQueuedStrmTask(ctx context.Context, taskIndex int) error {
 }
 
 func runQueuedIncrementalStrmTask(ctx context.Context, taskIndex int) error {
+	return runQueuedIncrementalStrmTaskWithPage(ctx, taskIndex, nil)
+}
+
+func runQueuedIncrementalStrmTaskWithPage(ctx context.Context, taskIndex int, prefetchedPage *vfs.ChangePage) error {
 	loggedWait := false
 	for {
-		err := runStrmTaskIncrementalBlocking(ctx, taskIndex)
+		err := runStrmTaskIncrementalBlockingWithPage(ctx, taskIndex, prefetchedPage)
 		if !isTaskAlreadyRunningError(err) {
 			return err
 		}

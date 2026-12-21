@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/hexpool"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
+	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 )
 
 func getStrmStatus(c *gin.Context) {
@@ -85,10 +87,18 @@ func runStrmTaskBlocking(ctx context.Context, taskIndex int) error {
 }
 
 func runStrmTaskIncrementalBlocking(ctx context.Context, taskIndex int) error {
-	return runStrmTaskBlockingWithOptions(ctx, taskIndex, true)
+	return runStrmTaskBlockingWithOptionsAndPage(ctx, taskIndex, true, nil)
+}
+
+func runStrmTaskIncrementalBlockingWithPage(ctx context.Context, taskIndex int, prefetchedPage *vfs.ChangePage) error {
+	return runStrmTaskBlockingWithOptionsAndPage(ctx, taskIndex, true, prefetchedPage)
 }
 
 func runStrmTaskBlockingWithOptions(ctx context.Context, taskIndex int, allowIncremental bool) error {
+	return runStrmTaskBlockingWithOptionsAndPage(ctx, taskIndex, allowIncremental, nil)
+}
+
+func runStrmTaskBlockingWithOptionsAndPage(ctx context.Context, taskIndex int, allowIncremental bool, prefetchedPage *vfs.ChangePage) error {
 	strmMu.Lock()
 	if strmRunning {
 		strmMu.Unlock()
@@ -102,7 +112,7 @@ func runStrmTaskBlockingWithOptions(ctx context.Context, taskIndex int, allowInc
 
 	defer cancel()
 	defer finishStrmGeneration()
-	return runStrmTaskWithOptions(ctx, taskIndex, nil, allowIncremental)
+	return runStrmTaskWithOptionsAndPage(ctx, taskIndex, nil, allowIncremental, prefetchedPage)
 }
 
 func runStrmTaskForPathsBlocking(ctx context.Context, taskIndex int, paths []string) error {
@@ -156,7 +166,10 @@ func cancelStrm(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "停止请求已发送"})
 }
 
-var strmIncrementalTracker = strm.NewIncrementalTracker(strm.DefaultFullSyncFallbackInterval)
+// 基线已持久化到 SQLite 且目录变更/游标截断会自动回退全量，服务端兜底全量周期延长至 7 天以减少无意义全量扫描。
+const serverStrmIncrementalFallbackInterval = 7 * 24 * time.Hour
+
+var strmIncrementalTracker = strm.NewIncrementalTracker(serverStrmIncrementalFallbackInterval)
 
 func runStrmGeneration(ctx context.Context, taskIndex int) {
 	defer finishStrmGeneration()
@@ -196,6 +209,10 @@ func runStrmTaskWithEntries(ctx context.Context, taskIndex int, entries []strm.M
 }
 
 func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.MediaEntry, allowIncremental bool) error {
+	return runStrmTaskWithOptionsAndPage(ctx, taskIndex, entries, allowIncremental, nil)
+}
+
+func runStrmTaskWithOptionsAndPage(ctx context.Context, taskIndex int, entries []strm.MediaEntry, allowIncremental bool, prefetchedPage *vfs.ChangePage) error {
 	cfg, err := gcfg.Load(configPath)
 	if err != nil {
 		hexlog.New("error", "strm", "strm.config_failed").
@@ -317,7 +334,7 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 
 		handledIncremental := false
 		if allowIncremental {
-			incStats, handled, incErr := strmIncrementalTracker.TryIncrementalSyncWithGeneration(
+			incStats, handled, incErr := strmIncrementalTracker.TryIncrementalSyncWithPage(
 				ctx,
 				drv,
 				resolved.Name,
@@ -325,6 +342,7 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 				outputDir,
 				allowOrphanDelete,
 				taskBindingGen,
+				prefetchedPage,
 				taskCfg,
 				genCfg,
 				logFn,

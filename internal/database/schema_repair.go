@@ -188,6 +188,7 @@ func currentSchemaModels() []any {
 		&BindingGenerationState{},
 		&StrmLifeEventState{},
 		&StrmLifeEventProcessed{},
+		&StrmIncrementalBaseline{},
 		&MediaSegment{},
 		&MediaSeasonIntroMark{},
 		&SegmentSourceCircuitState{},
