@@ -1,8 +1,11 @@
 package sdk
 
 import (
+	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/go-resty/resty/v2"
 	"github.com/pkg/errors"
@@ -154,9 +157,153 @@ func GetErr(code int, respBody ...string) error {
 		errWithMsg = err
 	}
 	if len(respBody) > 0 {
-		return errors.Wrap(errWithMsg, readableBody)
+		if summary := summarizeResponseBody(readableBody); summary != "" {
+			return errors.Wrap(errWithMsg, summary)
+		}
 	}
 	return errWithMsg
+}
+
+const maxReadableErrorBodyRunes = 240
+
+// summarizeResponseBody extracts a concise, human-readable error description
+// from a 115 API response body, preventing echoed multi-line ed2k/magnet URLs
+// or full HTML pages from bloating logs and failure reasons.
+func summarizeResponseBody(body string) string {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return ""
+	}
+
+	if strings.HasPrefix(trimmed, "{") {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && len(obj) > 0 {
+			if msg := extractJSONErrorSummary(obj); msg != "" {
+				return truncateErrorRunes(msg, maxReadableErrorBodyRunes)
+			}
+		}
+	}
+
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "<!doctype html") || strings.Contains(lower, "<html") || strings.Contains(lower, "<body") {
+		if start := strings.Index(lower, "<title>"); start >= 0 {
+			rest := trimmed[start+len("<title>"):]
+			if end := strings.Index(strings.ToLower(rest), "</title>"); end >= 0 {
+				title := collapseWhitespace(rest[:end])
+				if title != "" {
+					return truncateErrorRunes(title, maxReadableErrorBodyRunes)
+				}
+			}
+		}
+		return "HTML error response"
+	}
+
+	return truncateErrorRunes(collapseWhitespace(trimmed), maxReadableErrorBodyRunes)
+}
+
+func extractJSONErrorSummary(obj map[string]any) string {
+	msg := firstNonEmptyStringField(obj, "error_msg", "error", "message", "msg")
+	code := firstNonZeroIntField(obj, "errcode", "errno", "code")
+
+	if msg == "" {
+		if rawRes, ok := obj["result"].([]any); ok {
+			for _, item := range rawRes {
+				m, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				if st, ok := m["state"].(bool); ok && st {
+					continue
+				}
+				msg = firstNonEmptyStringField(m, "error_msg", "error", "message", "msg")
+				if code == 0 {
+					code = firstNonZeroIntField(m, "errcode", "errno", "code")
+				}
+				if msg != "" || code != 0 {
+					break
+				}
+			}
+		}
+	}
+
+	msg = collapseWhitespace(msg)
+	if msg != "" && code != 0 && !strings.Contains(msg, strconv.Itoa(code)) {
+		return fmt.Sprintf("errcode=%d: %s", code, msg)
+	}
+	if msg != "" {
+		return msg
+	}
+	if code != 0 {
+		return fmt.Sprintf("errcode=%d", code)
+	}
+
+	// Fallback: drop verbose/echoed payload fields before serializing.
+	sanitized := make(map[string]any, len(obj))
+	for k, v := range obj {
+		switch strings.ToLower(k) {
+		case "url", "urls", "result", "data", "html", "body", "info_hash":
+			continue
+		default:
+			sanitized[k] = v
+		}
+	}
+	if len(sanitized) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(sanitized)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func firstNonEmptyStringField(obj map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := obj[k]; ok {
+			if s, ok := v.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func firstNonZeroIntField(obj map[string]any, keys ...string) int {
+	for _, k := range keys {
+		v, ok := obj[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch n := v.(type) {
+		case float64:
+			if int(n) != 0 {
+				return int(n)
+			}
+		case int:
+			if n != 0 {
+				return n
+			}
+		case string:
+			if parsed, err := strconv.Atoi(strings.TrimSpace(n)); err == nil && parsed != 0 {
+				return parsed
+			}
+		}
+	}
+	return 0
+}
+
+func collapseWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func truncateErrorRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:maxRunes]) + "..."
 }
 
 func classifyResponseError(code int, body string) error {

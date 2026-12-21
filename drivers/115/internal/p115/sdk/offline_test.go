@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -181,5 +182,35 @@ func TestAddOfflineTaskURIsRespectsContextCancel(t *testing.T) {
 
 	if _, err := cli.AddOfflineTaskURIsContext(ctx, []string{"magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "0"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestGetErrSummarizesVerboseJSONAndHTML(t *testing.T) {
+	longED2K := strings.Repeat(`ed2k://|file|石纪元.Dr.Stone.2019.S01E01.2160p.BDRip.mkv|1117657599|50F8F536571EEB7D6DBA38B68B68B2F6|/\n`, 40)
+	jsonBody := `{"state":false,"error_msg":"错误的链接","errno":0,"errtype":"err","errcode":10004,"url":"` + longED2K + `"}`
+
+	err := GetErr(10004, jsonBody)
+	if !errors.Is(err, ErrOfflineInvalidLink) {
+		t.Fatalf("expected ErrOfflineInvalidLink, got %v", err)
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "ed2k://") || strings.Contains(msg, `"url"`) {
+		t.Fatalf("expected echoed url stripped from error message, got %q", msg)
+	}
+	if !strings.Contains(msg, "错误的链接") {
+		t.Fatalf("expected readable error_msg preserved, got %q", msg)
+	}
+
+	unknownErr := GetErr(99999, `{"state":false,"errcode":99999,"error_msg":"服务端临时异常","url":"`+longED2K+`"}`)
+	if !errors.Is(unknownErr, ErrUnexpected) {
+		t.Fatalf("expected ErrUnexpected, got %v", unknownErr)
+	}
+	if strings.Contains(unknownErr.Error(), "ed2k://") || !strings.Contains(unknownErr.Error(), "服务端临时异常") {
+		t.Fatalf("unexpected summarized unknown error: %q", unknownErr.Error())
+	}
+
+	htmlErr := GetErr(502, `<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body><h1>Bad Gateway</h1></body></html>`)
+	if strings.Contains(htmlErr.Error(), "<html") || !strings.Contains(htmlErr.Error(), "502 Bad Gateway") {
+		t.Fatalf("expected HTML title summary without raw tags, got %q", htmlErr.Error())
 	}
 }

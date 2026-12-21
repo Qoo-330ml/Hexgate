@@ -220,7 +220,11 @@ export default function SubscriptionDetailDrawer({
           )}
 
           {tab === "timeline" && (
-            <SubscriptionTimelineTab attempts={attempts} activities={activities} />
+            <SubscriptionTimelineTab
+              attempts={attempts}
+              activities={activities}
+              wantedItems={detail.wanted_items}
+            />
           )}
 
           <div className={tab === "policy" ? undefined : "hidden"}>

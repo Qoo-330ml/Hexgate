@@ -1184,7 +1184,7 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 		}
 		if len(eligibleSources) > 0 {
 			q := media.Title
-			if media.Kind == "tv" && wanted.SeasonNumber >= 0 && wanted.EpisodeNumber > 0 {
+			if media.Kind == "tv" && wanted.SeasonNumber > 0 && wanted.EpisodeNumber > 0 {
 				q = fmt.Sprintf("%s S%02dE%02d", media.Title, wanted.SeasonNumber, wanted.EpisodeNumber)
 			}
 			req := vfsplugin.SourceSearchRequest{
@@ -1486,7 +1486,7 @@ func (s *Service) watchPinnedSharesForSubscription(ctx context.Context, sub *dat
 		})
 		if tErr != nil {
 			attempt.Status = database.AttemptStatusFailed
-			attempt.FailureReason = tErr.Error()
+			attempt.FailureReason = compactFailureReason(tErr.Error())
 			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
 			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
 			if errors.Is(tErr, ErrShareExpired) || errors.Is(tErr, ErrShareBanned) {
@@ -1637,6 +1637,15 @@ func (s *Service) PollCloudOfflineAttempts(ctx context.Context) (completed int, 
 	timeoutDur := time.Duration(timeoutMins) * time.Minute
 	now := s.now()
 
+	type offlineCompletedAgg struct {
+		tasks int
+		units int
+		sub   *database.Subscription
+		media *database.MediaItem
+	}
+	completedBySub := make(map[uint]*offlineCompletedAgg)
+	completedSubOrder := make([]uint, 0)
+
 	for i := range attempts {
 		att := &attempts[i]
 		sub, sErr := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, att.SubscriptionID)
@@ -1673,7 +1682,7 @@ func (s *Service) PollCloudOfflineAttempts(ctx context.Context) (completed int, 
 			if pipeErr != nil {
 				att.Status = database.AttemptStatusFailed
 				att.Blacklisted = true
-				att.FailureReason = fmt.Sprintf("云端离线完成后触发整理流水线失败: %v", pipeErr)
+				att.FailureReason = compactFailureReason(fmt.Sprintf("云端离线完成后触发整理流水线失败: %v", pipeErr))
 				_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
 				s.releaseWantedForImmediateFallback(unitIDs)
 				timedOut++
@@ -1701,14 +1710,16 @@ func (s *Service) PollCloudOfflineAttempts(ctx context.Context) (completed int, 
 			s.markUnitsFulfilledOrOrganizing(unitIDs, att.TargetStorageID, resolvedPath, att.PipelineJobID, att.ID, snap)
 			s.releaseEpisodeClaimsByAttempt(att.ID)
 			completed++
-			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
-				SubscriptionID: att.SubscriptionID,
-				EventType:      "cloud_offline_completed",
-				Summary:        fmt.Sprintf("云端离线任务完成（%d 单元），已进入整理/STRM 环节", len(unitIDs)),
-			})
-			if sub != nil && media != nil {
-				seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, sub.MediaItemID)
-				s.recomputeStatusNow(sub, media, seasons)
+			agg, ok := completedBySub[att.SubscriptionID]
+			if !ok {
+				agg = &offlineCompletedAgg{sub: sub, media: media}
+				completedBySub[att.SubscriptionID] = agg
+				completedSubOrder = append(completedSubOrder, att.SubscriptionID)
+			}
+			agg.tasks++
+			agg.units += len(unitIDs)
+			if agg.media == nil && media != nil {
+				agg.media = media
 			}
 			continue
 		}
@@ -1719,7 +1730,7 @@ func (s *Service) PollCloudOfflineAttempts(ctx context.Context) (completed int, 
 			att.Status = database.AttemptStatusFailed
 			att.Blacklisted = true
 			if failed && st.Message != "" {
-				att.FailureReason = st.Message
+				att.FailureReason = compactFailureReason(st.Message)
 			} else {
 				att.FailureReason = fmt.Sprintf("云端离线超过 %d 分钟未完成，已跳过该链接等待换源重试", timeoutMins)
 			}
@@ -1731,6 +1742,23 @@ func (s *Service) PollCloudOfflineAttempts(ctx context.Context) (completed int, 
 				EventType:      "cloud_offline_timeout",
 				Summary:        att.FailureReason,
 			})
+		}
+	}
+
+	for _, subID := range completedSubOrder {
+		agg := completedBySub[subID]
+		summary := fmt.Sprintf("云端离线任务完成（%d 单元），已进入整理/STRM 环节", agg.units)
+		if agg.tasks > 1 {
+			summary = fmt.Sprintf("云端离线任务完成（%d 个任务，共 %d 单元），已进入整理/STRM 环节", agg.tasks, agg.units)
+		}
+		_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+			SubscriptionID: subID,
+			EventType:      "cloud_offline_completed",
+			Summary:        summary,
+		})
+		if agg.sub != nil && agg.media != nil {
+			seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, agg.sub.MediaItemID)
+			s.recomputeStatusNow(agg.sub, agg.media, seasons)
 		}
 	}
 	return completed, timedOut, nil
@@ -2379,7 +2407,7 @@ func (s *Service) executeCloudDelivery(
 		})
 		if hpErr != nil {
 			attempt.Status = database.AttemptStatusFailed
-			attempt.FailureReason = hpErr.Error()
+			attempt.FailureReason = compactFailureReason(hpErr.Error())
 			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
 			s.releaseEpisodeClaimsByIDs(epClaimIDs)
 			s.restoreClaimedWanted(claimedIDs, database.WantedStatusWanted)
@@ -2444,7 +2472,7 @@ func (s *Service) executeCloudDelivery(
 					DeliveryMethod:       "cloud_share",
 					TargetStorageID:      storageID,
 					Status:               database.AttemptStatusFailed,
-					FailureReason:        listErr.Error(),
+					FailureReason:        compactFailureReason(listErr.Error()),
 					Blacklisted:          true,
 				})
 				return 0, listErr
@@ -2533,7 +2561,7 @@ func (s *Service) executeCloudDelivery(
 		})
 		if tErr != nil {
 			attempt.Status = database.AttemptStatusFailed
-			attempt.FailureReason = tErr.Error()
+			attempt.FailureReason = compactFailureReason(tErr.Error())
 			attempt.Blacklisted = errors.Is(tErr, ErrShareExpired) || errors.Is(tErr, ErrShareBanned)
 			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
 			s.releaseEpisodeClaimsByIDs(epClaimIDs)
@@ -2657,7 +2685,7 @@ func (s *Service) executeCloudDelivery(
 			})
 			if oErr != nil {
 				attempt.Status = database.AttemptStatusFailed
-				attempt.FailureReason = oErr.Error()
+				attempt.FailureReason = compactFailureReason(oErr.Error())
 				attempt.Blacklisted = !isCloudChannelRateLimitError(oErr)
 				_ = s.store.Subscriptions.SaveAttempt(s.store.DB, attempt)
 				s.releaseEpisodeClaimsByIDs(epClaimIDs)
@@ -2997,15 +3025,21 @@ func (s *Service) buildPipelineHint(sub *database.Subscription, media *database.
 		}
 	}
 	if media.Kind == "tv" && len(units) > 0 {
-		commonSeason := units[0].SeasonNumber
-		consistent := commonSeason >= 0
-		for _, u := range units[1:] {
-			if u.SeasonNumber < 0 || u.SeasonNumber != commonSeason {
+		commonSeason := 0
+		consistent := true
+		for _, u := range units {
+			if u.SeasonNumber <= 0 {
+				consistent = false
+				break
+			}
+			if commonSeason == 0 {
+				commonSeason = u.SeasonNumber
+			} else if u.SeasonNumber != commonSeason {
 				consistent = false
 				break
 			}
 		}
-		if consistent {
+		if consistent && commonSeason > 0 {
 			sn := commonSeason
 			hint.SeasonNumber = &sn
 		}
@@ -4092,11 +4126,6 @@ func matchCandidateToPendingUnits(
 			continue
 		}
 		if candSeason == 0 && !parsed.SeasonExplicit {
-			// Unmarked single-item releases default to Season 1 in PT/scene naming
-			// and must never match Season 0 (Specials); multi-file packs are filtered per-entry later.
-			if w.SeasonNumber == 0 && !isMultiFilePack {
-				continue
-			}
 			targetYear := seasonAirYear[w.SeasonNumber]
 			// A release dated strictly before the target season aired (allowing 1-year pre-air tolerance)
 			// cannot contain that later season (e.g., 2021 S01 BDRemux must never match 2026 S03).
@@ -4450,7 +4479,7 @@ func buildSearchQueries(media *database.MediaItem, pending []database.Subscripti
 	if media.OriginalTitle != "" && !strings.EqualFold(media.OriginalTitle, media.Title) {
 		add(media.OriginalTitle)
 	}
-	if media.Kind == "tv" && len(pending) == 1 && pending[0].SeasonNumber >= 0 && pending[0].EpisodeNumber > 0 {
+	if media.Kind == "tv" && len(pending) == 1 && pending[0].SeasonNumber > 0 && pending[0].EpisodeNumber > 0 {
 		add(fmt.Sprintf("%s S%02dE%02d", media.Title, pending[0].SeasonNumber, pending[0].EpisodeNumber))
 	}
 	return queries

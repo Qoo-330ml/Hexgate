@@ -1,7 +1,14 @@
-import { useMemo } from "react"
+import { useMemo, useState } from "react"
 import { Badge } from "@/components/ui/badge"
-import { formatFriendlyActivitySummary, formatFriendlyHexPoolReason } from "@/lib/hexpoolErrors"
+import { formatFriendlyActivitySummary } from "@/lib/hexpoolErrors"
 import { DELIVERY_LABELS, formatActivityEventLabel } from "./constants"
+import {
+  attemptStatusMeta,
+  formatAttemptReason,
+  formatAttemptUnits,
+  summarizeRemotePath,
+  type WantedUnitRef,
+} from "./timelineFormat"
 import type { SubscriptionActivity, SubscriptionAttempt } from "./types"
 
 type UnifiedTimelineItem =
@@ -20,64 +27,33 @@ type UnifiedTimelineItem =
       activity: SubscriptionActivity
     }
 
-function formatAttemptUnits(unitsJson: string): string {
-  if (!unitsJson) return ""
-  try {
-    const parsed: unknown = JSON.parse(unitsJson)
-    if (Array.isArray(parsed)) {
-      return parsed
-        .map(u => {
-          if (typeof u === "string") return u
-          if (u && typeof u === "object") {
-            const obj = u as Record<string, unknown>
-            const s = Number(obj.season_number ?? obj.season ?? 0)
-            const e = Number(obj.episode_number ?? obj.episode ?? 0)
-            if (s > 0 && e > 0) return `S${String(s).padStart(2, "0")}E${String(e).padStart(2, "0")}`
-            if (e > 0) return `E${String(e).padStart(2, "0")}`
-          }
-          return ""
-        })
-        .filter(Boolean)
-        .join(", ")
-    }
-  } catch {
-    // ignore malformed json
-  }
-  return ""
-}
-
-function attemptStatusMeta(status: string, blacklisted: boolean): { label: string; variant: "success" | "warning" | "blue" | "destructive" | "default" } {
-  if (blacklisted) return { label: "已拉黑", variant: "destructive" }
-  switch (status) {
-    case "succeeded":
-    case "completed":
-    case "fulfilled":
-      return { label: "已成功", variant: "success" }
-    case "failed":
-    case "error":
-    case "stalled":
-      return { label: status === "stalled" ? "卡死" : "失败", variant: "destructive" }
-    case "submitting":
-      return { label: "提交中", variant: "blue" }
-    case "downloading":
-      return { label: "下载中", variant: "blue" }
-    case "uploading":
-      return { label: "上传中", variant: "blue" }
-    case "organizing":
-      return { label: "整理中", variant: "blue" }
-    case "trial":
-      return { label: "试用测速", variant: "blue" }
-    default:
-      return { label: status || "处理中", variant: "default" }
-  }
-}
-
 type SubscriptionTimelineTabProps = {
   attempts: SubscriptionAttempt[]
   activities: SubscriptionActivity[]
+  wantedItems?: WantedUnitRef[]
 }
 
-export function SubscriptionTimelineTab({ attempts, activities }: SubscriptionTimelineTabProps) {
+export function SubscriptionTimelineTab({
+  attempts,
+  activities,
+  wantedItems,
+}: SubscriptionTimelineTabProps) {
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({})
+
+  const toggleExpanded = (key: string) => {
+    setExpandedKeys(prev => ({ ...prev, [key]: !prev[key] }))
+  }
+
+  const wantedMap = useMemo(() => {
+    const map = new Map<number, WantedUnitRef>()
+    if (wantedItems) {
+      for (const w of wantedItems) {
+        map.set(w.id, w)
+      }
+    }
+    return map
+  }, [wantedItems])
+
   const unifiedTimeline = useMemo<UnifiedTimelineItem[]>(() => {
     const items: UnifiedTimelineItem[] = []
     for (const a of attempts) {
@@ -119,10 +95,16 @@ export function SubscriptionTimelineTab({ attempts, activities }: SubscriptionTi
             {unifiedTimeline.map(item => {
               if (item.kind === "attempt") {
                 const a = item.attempt
-                const units = formatAttemptUnits(a.units_json)
+                const units = formatAttemptUnits(a.units_json, wantedMap)
                 const meta = attemptStatusMeta(a.status, a.blacklisted)
+                const reason = a.failure_reason ? formatAttemptReason(a.failure_reason) : null
+                const remote = a.remote_path ? summarizeRemotePath(a.remote_path) : null
+                const reasonDetailKey = `${item.key}-reason`
+                const remoteDetailKey = `${item.key}-remote`
+                const reasonExpanded = Boolean(expandedKeys[reasonDetailKey])
+                const remoteExpanded = Boolean(expandedKeys[remoteDetailKey])
                 return (
-                  <div key={item.key} className="space-y-1 rounded-xl border border-border/70 bg-background/70 p-2.5">
+                  <div key={item.key} className="space-y-1.5 rounded-xl border border-border/70 bg-background/70 p-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-1.5">
                       <div className="flex flex-wrap items-center gap-1.5">
                         {units && <strong className="text-foreground">{units}</strong>}
@@ -133,17 +115,51 @@ export function SubscriptionTimelineTab({ attempts, activities }: SubscriptionTi
                       </div>
                       <span className="text-[10px] text-muted-foreground">{item.timeText}</span>
                     </div>
-                    {a.failure_reason && (
-                      <p className="text-[11px] text-rose-600 dark:text-rose-400">
-                        原因：{formatFriendlyHexPoolReason(a.failure_reason, "receive")}
-                      </p>
+                    {reason && (
+                      <div className="space-y-1">
+                        <p className="text-[11px] leading-relaxed text-rose-600 dark:text-rose-400">
+                          原因：{reason.summary}
+                          {reason.hasRawDetail && (
+                            <button
+                              type="button"
+                              onClick={() => toggleExpanded(reasonDetailKey)}
+                              className="ml-1.5 text-[10px] text-muted-foreground underline decoration-dotted underline-offset-2 hover:text-foreground"
+                            >
+                              {reasonExpanded ? "收起原文" : "查看原文"}
+                            </button>
+                          )}
+                        </p>
+                        {reason.hasRawDetail && reasonExpanded && (
+                          <pre className="max-h-40 overflow-auto rounded-md border border-border/60 bg-muted/50 p-2 font-mono text-[10px] leading-relaxed whitespace-pre-wrap break-all text-muted-foreground">
+                            {a.failure_reason}
+                          </pre>
+                        )}
+                      </div>
                     )}
-                    <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5 text-[10.5px] text-muted-foreground">
+                    <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-[10.5px] text-muted-foreground">
                       {a.target_storage_id && <span>目标云盘：{a.target_storage_id}</span>}
-                      {a.remote_path && <span className="min-w-0 max-w-full break-all">远端：{a.remote_path}</span>}
-                      {!a.remote_path && a.save_path && <span className="min-w-0 max-w-full break-all">路径：{a.save_path}</span>}
+                      {remote && (
+                        <span className="min-w-0 max-w-full break-all">
+                          {remote.label}：{remote.summary}
+                          {remote.hasRawDetail && (
+                            <button
+                              type="button"
+                              onClick={() => toggleExpanded(remoteDetailKey)}
+                              className="ml-1.5 text-[10px] text-muted-foreground underline decoration-dotted underline-offset-2 hover:text-foreground"
+                            >
+                              {remoteExpanded ? "收起链接" : "展开链接"}
+                            </button>
+                          )}
+                        </span>
+                      )}
+                      {!remote && a.save_path && <span className="min-w-0 max-w-full break-all">路径：{a.save_path}</span>}
                       {a.info_hash && <span className="font-mono">Hash:{a.info_hash.slice(0, 10)}</span>}
                     </div>
+                    {remote && remote.hasRawDetail && remoteExpanded && (
+                      <pre className="max-h-40 overflow-auto rounded-md border border-border/60 bg-muted/50 p-2 font-mono text-[10px] leading-relaxed whitespace-pre-wrap break-all text-muted-foreground">
+                        {a.remote_path}
+                      </pre>
+                    )}
                   </div>
                 )
               }
