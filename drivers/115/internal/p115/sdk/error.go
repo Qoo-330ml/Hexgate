@@ -137,8 +137,15 @@ var (
 )
 
 func GetErr(code int, respBody ...string) error {
+	readableBody := ""
 	if len(respBody) > 0 {
-		if err := classifyResponseError(code, respBody[0]); err != nil {
+		bodyRaw := respBody[0]
+		if unquoted, err := strconv.Unquote(strings.Replace(strconv.Quote(bodyRaw), `\\u`, `\u`, -1)); err == nil {
+			readableBody = unquoted
+		} else {
+			readableBody = bodyRaw
+		}
+		if err := classifyResponseError(code, readableBody); err != nil {
 			return err
 		}
 	}
@@ -146,13 +153,7 @@ func GetErr(code int, respBody ...string) error {
 	if err, found := errMap[code]; found {
 		errWithMsg = err
 	}
-	// if len(respBody) > 0 && errors.Is(ErrUnexpected, errWithMsg) {
 	if len(respBody) > 0 {
-		bodyRaw := respBody[0]
-		readableBody, err := strconv.Unquote(strings.Replace(strconv.Quote(bodyRaw), `\\u`, `\u`, -1))
-		if err != nil {
-			return errors.Wrap(errWithMsg, bodyRaw)
-		}
 		return errors.Wrap(errWithMsg, readableBody)
 	}
 	return errWithMsg
@@ -169,6 +170,8 @@ func classifyResponseError(code int, body string) error {
 		return ErrRateLimited
 	case code == 40101035:
 		return ErrDoesLoggedOut
+	case code == 10008 || strings.Contains(body, "任务已存在") || strings.Contains(body, "任务已经存在"):
+		return ErrOfflineTaskExisted
 	case code == 99 || code == 990001:
 		return ErrNotLogin
 	case code == 401 || code == 403 || strings.Contains(body, "登录已失效") || strings.Contains(lower, "not login") || strings.Contains(lower, "cookie"):

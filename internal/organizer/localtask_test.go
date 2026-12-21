@@ -12,6 +12,10 @@ import (
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
+	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
+	"github.com/Qoo-330ml/Hexgate/internal/strm"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -577,5 +581,41 @@ func TestLocalTaskForwardsLockedMediaHintToResolveMatch(t *testing.T) {
 	want := filepath.Join(task.TVDestPath, "订阅剧名 (2020)", "Season 1", "订阅剧名 - S01E02.mkv")
 	if len(moved) != 1 || moved[0] != want {
 		t.Fatalf("locked local task moved = %#v, want [%q]", moved, want)
+	}
+}
+
+func TestLocalStrmPathsFromEntriesPreservesAbsoluteRoot(t *testing.T) {
+	entries := []strm.MediaEntry{
+		{Path: "/media/video/tv/国产剧/测试剧 (2026)/Season 1/测试剧 - S01E01.mkv"},
+		{Path: "/media/video/tv/国产剧/测试剧 (2026)/Season 1/测试剧 - S01E01.mkv"},
+	}
+	got := localStrmPathsFromEntries(entries)
+	want := filepath.Clean("/media/video/tv/国产剧/测试剧 (2026)/Season 1/测试剧 - S01E01.mkv")
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("localStrmPathsFromEntries() = %#v, want [%q]", got, want)
+	}
+}
+
+func TestEmitEventUsesEventLevelInsteadOfMessageSubstring(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	svc := &Service{logger: zap.New(core).Sugar()}
+
+	// 正常消息包含“失败 0”不得被误标为 WARN。
+	svc.emitEvent(context.Background(), hexlog.New("info", "organizer", "organizer.plan_ready").
+		Narrative("整理计划已就绪：1 个待移动，跳过 0、失败 0"))
+	svc.emitEvent(context.Background(), hexlog.New("warn", "organizer", "organizer.warn_case").
+		Narrative("跳过异常文件"))
+	svc.emitEvent(context.Background(), hexlog.New("error", "organizer", "organizer.err_case").
+		Narrative("移动文件出错"))
+
+	entries := logs.All()
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 log entries, got %d", len(entries))
+	}
+	if entries[0].Level != zap.InfoLevel || !strings.Contains(entries[0].Message, "失败 0") {
+		t.Fatalf("entry[0] = level %v msg %q, want Info containing '失败 0'", entries[0].Level, entries[0].Message)
+	}
+	if entries[1].Level != zap.WarnLevel || entries[2].Level != zap.WarnLevel {
+		t.Fatalf("expected warn/error events to log at WarnLevel, got %v and %v", entries[1].Level, entries[2].Level)
 	}
 }

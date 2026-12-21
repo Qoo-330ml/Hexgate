@@ -366,7 +366,6 @@ func WriteStrmFilesDetailed(redirectHost string, mode string, stripPrefix int, a
 			}
 			if !shouldRefreshPickCode {
 				skipped++
-				log("跳过 (已存在): %s", strmRelPath)
 				continue
 			}
 		}
@@ -709,7 +708,6 @@ func DownloadMetadataFiles(ctx context.Context, drv StrmDriver, stripPrefix int,
 		}
 		if exists {
 			skipped++
-			log("元数据跳过 (已存在): %s", relPath)
 			continue
 		}
 

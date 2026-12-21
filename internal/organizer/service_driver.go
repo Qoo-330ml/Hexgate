@@ -129,8 +129,8 @@ func (s *Service) emitEvent(ctx context.Context, ev *hexlog.Event) {
 	}
 	if s.logger != nil {
 		msg := ev.Message()
-		switch {
-		case strings.Contains(msg, "失败"):
+		switch strings.ToLower(strings.TrimSpace(ev.Level())) {
+		case "warn", "warning", "error":
 			s.logger.Warnf("[organizer] %s", msg)
 		default:
 			s.logger.Infof("[organizer] %s", msg)

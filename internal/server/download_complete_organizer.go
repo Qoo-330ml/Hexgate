@@ -299,11 +299,10 @@ func pollDownloaderCompletionsForOrganize() {
 					if task.AutoGenerateStrm && !task.DryRun && (len(result.StrmEntries) > 0 || len(result.StrmPaths) > 0) {
 						runOrganizerAutoStrm(idx, result)
 					} else if task.TaskType == "local" && len(result.StrmPaths) > 0 {
-						dirs := make([]string, 0, len(result.StrmPaths))
-						for _, p := range result.StrmPaths {
-							dirs = append(dirs, filepath.Dir(p))
+						dirs := filterEmbyNotifyLocalDirs(cfg, result.StrmPaths)
+						if len(dirs) > 0 {
+							notifyEmbyStrmGeneratedBatch(cfg, dirs)
 						}
-						notifyEmbyStrmGeneratedBatch(cfg, dirs)
 					}
 				}
 			}(taskIdx, orgHint, t.Name)
@@ -429,4 +428,53 @@ func downloadWatchKey(downloaderID uint, hash string) string {
 		return ""
 	}
 	return fmt.Sprintf("%d:%s", downloaderID, hash)
+}
+
+// filterEmbyNotifyLocalDirs 从本地整理输出文件路径中提取需要通知 Emby 刷新的目录，
+// 并跳过落在已启用上传任务监控/暂存目录内的路径（这些文件将由上传任务入云并生成 STRM 后再通知 Emby）。
+func filterEmbyNotifyLocalDirs(cfg *gcfg.Config, filePaths []string) []string {
+	if len(filePaths) == 0 {
+		return nil
+	}
+	stagingRoots := make([]string, 0)
+	if cfg != nil {
+		for _, ut := range cfg.Upload.Tasks {
+			if !ut.Enabled {
+				continue
+			}
+			root := filepath.Clean(strings.TrimSpace(ut.LocalPath))
+			if root == "" || root == "." {
+				continue
+			}
+			stagingRoots = append(stagingRoots, root)
+		}
+	}
+	seen := make(map[string]struct{}, len(filePaths))
+	dirs := make([]string, 0, len(filePaths))
+	for _, p := range filePaths {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		dir := filepath.Clean(filepath.Dir(trimmed))
+		if dir == "" || dir == "." {
+			continue
+		}
+		inStaging := false
+		for _, root := range stagingRoots {
+			if dir == root || isFilesystemPathWithin(dir, root) {
+				inStaging = true
+				break
+			}
+		}
+		if inStaging {
+			continue
+		}
+		if _, dup := seen[dir]; dup {
+			continue
+		}
+		seen[dir] = struct{}{}
+		dirs = append(dirs, dir)
+	}
+	return dirs
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -171,6 +172,14 @@ func (r *Redir302) proxyEmby(w http.ResponseWriter, req *http.Request) error {
 	}
 	var proxyErr error
 	proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, err error) {
+		if errors.Is(err, context.Canceled) || (req != nil && errors.Is(req.Context().Err(), context.Canceled)) {
+			path := ""
+			if req != nil && req.URL != nil {
+				path = req.URL.Path
+			}
+			r.logger.Debug("客户端取消 Emby 代理请求", zap.String("path", path), zap.Error(err))
+			return
+		}
 		proxyErr = err
 		r.logger.Error("转发请求到 Emby 失败", zap.Error(err))
 		http.Error(w, "Emby proxy error", http.StatusBadGateway)

@@ -85,6 +85,9 @@ func TestInitStoreOnEmptyDatabaseSucceeds(t *testing.T) {
 		"idx_system_logs_visible_created":       "WHERE category <> 'playback_route'",
 		"idx_system_logs_category_created":      "category",
 		"idx_files_cid_name":                    "cid",
+		"idx_emby_shadow_episode_created":       "emby_date_created",
+		"idx_hexpool_pub_enabled_driver_id":     "driver_name",
+		"idx_candidates_compact_empty":          "WHERE compact_search_text = ''",
 	} {
 		ddl := indexDDL(t, store.DB, index)
 		if !strings.Contains(ddl, fragment) {
@@ -200,5 +203,53 @@ func TestRepairCurrentSchemaDowngradesUniqueEmbyShadowItemIndex(t *testing.T) {
 		EpisodeNumber: 2,
 	}).Error; err != nil {
 		t.Fatalf("insert second episode with same item_id failed: %v", err)
+	}
+}
+
+func TestRepairCurrentSchemaBackfillsCompactSearchTextAndSkipsGenericSeasonKeywords(t *testing.T) {
+	db := openStartupTestDB(t)
+	if err := RepairCurrentSchema(db); err != nil {
+		t.Fatalf("initial RepairCurrentSchema: %v", err)
+	}
+
+	// 模拟历史库中 compact_search_text 为空的旧记录。
+	if err := db.Exec(`
+		INSERT INTO resource_candidates (fingerprint, source_kind, title, subtitle, compact_search_text)
+		VALUES ('fp-legacy-1', 'torrent', 'The.Bear.S01E01.2160p', '熊家餐馆 第1季', ''),
+		       ('fp-other-1', 'torrent', 'Other.Show.S01E01.1080p', '别的剧 第1季', '')
+	`).Error; err != nil {
+		t.Fatalf("seed legacy candidates: %v", err)
+	}
+
+	if err := RepairCurrentSchema(db); err != nil {
+		t.Fatalf("backfill RepairCurrentSchema: %v", err)
+	}
+
+	var emptyCount int64
+	if err := db.Model(&ResourceCandidate{}).Where("compact_search_text = ''").Count(&emptyCount).Error; err != nil {
+		t.Fatalf("count empty compact_search_text: %v", err)
+	}
+	if emptyCount != 0 {
+		t.Fatalf("expected 0 empty compact_search_text rows after repair, got %d", emptyCount)
+	}
+
+	var bear ResourceCandidate
+	if err := db.Where("fingerprint = ?", "fp-legacy-1").First(&bear).Error; err != nil {
+		t.Fatalf("read backfilled row: %v", err)
+	}
+	wantCompact := buildCandidateCompactSearchText("The.Bear.S01E01.2160p", "熊家餐馆 第1季")
+	if bear.CompactSearchText != wantCompact {
+		t.Fatalf("CompactSearchText = %q, want %q", bear.CompactSearchText, wantCompact)
+	}
+
+	for _, generic := range []string{"第1季", "第一季", "Season 1", "S02", "特别篇", "Specials"} {
+		if !IsGenericSeasonKeyword(generic) {
+			t.Errorf("IsGenericSeasonKeyword(%q) = false, want true", generic)
+		}
+	}
+	for _, realTitle := range []string{"披荆斩棘", "庆余年第二季", "The Bear"} {
+		if IsGenericSeasonKeyword(realTitle) {
+			t.Errorf("IsGenericSeasonKeyword(%q) = true, want false", realTitle)
+		}
 	}
 }

@@ -439,9 +439,9 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 			logFn("清理无效 STRM %d 个", deleted)
 		}
 	}
-	shouldNotifyEmby := !stats.Incremental || stats.Created > 0 || stats.Overwritten > 0 || stats.RemovedStrm > 0 || stats.MetadataDownloaded > 0
+	shouldNotifyEmby := stats.Created > 0 || stats.Overwritten > 0 || stats.RemovedStrm > 0 || stats.MetadataDownloaded > 0
 	if shouldNotifyEmby {
-		if stats.Incremental && len(stats.Written) > 0 {
+		if len(stats.Written) > 0 && len(stats.Written) <= 500 {
 			dirs := make([]string, 0, len(stats.Written))
 			for _, w := range stats.Written {
 				fullPath := filepath.Join(outputDir, filepath.FromSlash(w.StrmRelPath))
@@ -468,8 +468,14 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 		if rd, ok := any(drv).(hexpool.RapidDriver); ok {
 			rapidDrv = rd
 		}
+		hexpoolDriverName := strings.TrimSpace(resolved.Name)
+		if acc := cfg.FindLogicalAll115Account(hexpoolDriverName); acc != nil && strings.TrimSpace(acc.Name) != "" {
+			hexpoolDriverName = strings.TrimSpace(acc.Name)
+		} else if stripped := strings.TrimSpace(gcfg.Strip115CookieAppSuffix(hexpoolDriverName)); stripped != "" {
+			hexpoolDriverName = stripped
+		}
 		getHexPoolManager().TriggerStrmSync(hexpool.StrmSyncInput{
-			DriverName:   resolved.Name,
+			DriverName:   hexpoolDriverName,
 			ScopePath:    task.Path,
 			Driver:       rapidDrv,
 			FullScope:    stats.ObservedFullScope,

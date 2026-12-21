@@ -78,6 +78,9 @@ func TestFirstReturnedOfflineHashAndExistedError(t *testing.T) {
 	if !isOfflineTaskExistedError(errors.New(`{"state":false,"errcode":10008,"error_msg":"任务已经存在"}`)) {
 		t.Fatal("expected errcode 10008 JSON string to match")
 	}
+	if !isOfflineTaskExistedError(errors.New(`{"state":false,"error_msg":"任务已存在，请勿输入重复的链接地址","errno":0,"errtype":""}`)) {
+		t.Fatal("expected errno 0 任务已存在 JSON string to match")
+	}
 	if isOfflineTaskExistedError(errors.New("offline download add: invalid download link")) {
 		t.Fatal("invalid download link must not match existed error")
 	}

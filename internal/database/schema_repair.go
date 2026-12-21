@@ -20,6 +20,9 @@ var baselineCustomIndexes = []string{
 	`CREATE INDEX IF NOT EXISTS idx_system_logs_visible_created ON system_logs(created_at) WHERE category <> 'playback_route'`,
 	`CREATE INDEX IF NOT EXISTS idx_candidates_last_seen ON resource_candidates(last_seen_at DESC, id DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_candidates_created ON resource_candidates(created_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_candidates_compact_empty ON resource_candidates(id) WHERE compact_search_text = ''`,
+	`CREATE INDEX IF NOT EXISTS idx_emby_shadow_episode_created ON emby_shadow_episodes(emby_date_created)`,
+	`CREATE INDEX IF NOT EXISTS idx_hexpool_pub_enabled_driver_id ON hexpool_published_files(enabled, driver_name, id)`,
 	`CREATE INDEX IF NOT EXISTS idx_attempts_sub_bl_fp ON subscription_attempts(subscription_id, blacklisted, candidate_fingerprint)`,
 	`CREATE INDEX IF NOT EXISTS idx_attempts_sub_method_hash ON subscription_attempts(subscription_id, delivery_method, info_hash)`,
 	`CREATE INDEX IF NOT EXISTS idx_activities_sub_dedupe_updated ON subscription_activities(subscription_id, dedupe_key, updated_at DESC)`,
@@ -69,6 +72,41 @@ func ensureBaselineSchema(db *gorm.DB) error {
 	}
 	if err := ensureEmbyShadowItemIndexNonUnique(db); err != nil {
 		return err
+	}
+	if err := backfillCandidateCompactSearchText(db); err != nil {
+		return err
+	}
+	return nil
+}
+
+// backfillCandidateCompactSearchText 为旧库中 compact_search_text 为空的历史候选行幂等回填预计算检索串，
+// 避免订阅标题搜索反复回退到 14 层嵌套 REPLACE() 触发慢查询。
+func backfillCandidateCompactSearchText(db *gorm.DB) error {
+	const compactTitleExpr = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(TRIM(title)), '.', ''), '_', ''), '-', ''), ':', ''), '：', ''), '/', ''), ' ', ''), CHAR(9), '')"
+	const compactSubExpr = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(TRIM(subtitle)), '.', ''), '_', ''), '-', ''), ':', ''), '：', ''), '/', ''), ' ', ''), CHAR(9), '')"
+
+	var probe int
+	if err := db.Raw("SELECT 1 FROM resource_candidates WHERE compact_search_text = '' LIMIT 1").Scan(&probe).Error; err != nil {
+		return fmt.Errorf("probe empty compact_search_text failed: %w", err)
+	}
+	if probe != 1 {
+		return nil
+	}
+
+	updateSQL := fmt.Sprintf(`
+		UPDATE resource_candidates
+		SET compact_search_text = CASE
+			WHEN %s <> '' AND %s <> '' THEN %s || CHAR(10) || %s
+			WHEN %s <> '' THEN %s
+			ELSE %s
+		END
+		WHERE compact_search_text = ''
+		  AND (%s <> '' OR %s <> '')
+	`, compactTitleExpr, compactSubExpr, compactTitleExpr, compactSubExpr,
+		compactTitleExpr, compactTitleExpr, compactSubExpr,
+		compactTitleExpr, compactSubExpr)
+	if err := db.Exec(updateSQL).Error; err != nil {
+		return fmt.Errorf("backfill resource_candidates.compact_search_text failed: %w", err)
 	}
 	return nil
 }

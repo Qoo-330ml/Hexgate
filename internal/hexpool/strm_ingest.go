@@ -295,6 +295,22 @@ func (m *Manager) TriggerStrmSync(input StrmSyncInput) {
 	}()
 }
 
+func canonicalize115DriverName(cfg *gcfg.Config, raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if cfg != nil {
+		if acc := cfg.FindLogicalAll115Account(trimmed); acc != nil && strings.TrimSpace(acc.Name) != "" {
+			return strings.TrimSpace(acc.Name)
+		}
+	}
+	if stripped := strings.TrimSpace(gcfg.Strip115CookieAppSuffix(trimmed)); stripped != "" {
+		return stripped
+	}
+	return trimmed
+}
+
 // IngestStrmSync consumes file metadata already fetched by a 115 STRM run,
 // updating local allowlist + gateway index with zero redundant full directory scans.
 func (m *Manager) IngestStrmSync(ctx context.Context, input StrmSyncInput) (summary *PublishSyncSummary, retErr error) {
@@ -311,7 +327,7 @@ func (m *Manager) IngestStrmSync(ctx context.Context, input StrmSyncInput) (summ
 	}
 
 	scopePath := normalizeDirPath(input.ScopePath)
-	driverName := strings.TrimSpace(input.DriverName)
+	driverName := canonicalize115DriverName(fullCfg, input.DriverName)
 	if scopePath == "" {
 		return nil, nil
 	}

@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -357,5 +358,45 @@ redir302 {
 	req.Header.Set("X-Forwarded-For", "180.164.8.134, 192.168.10.6")
 	if got := r.requestClientIP(req); got != "180.164.8.134" {
 		t.Fatalf("requestClientIP = %q, want 180.164.8.134", got)
+	}
+}
+
+func TestProxyEmbyClientCanceledDoesNotReturn502OrError(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(release)
+		upstream.Close()
+	}()
+
+	r := &Redir302{
+		EmbyURL: upstream.URL,
+		logger:  zap.NewNop(),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "http://media.example.com/emby/Items/1/Images/Primary", nil).WithContext(ctx)
+	rec := httptest.NewRecorder()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- r.proxyEmby(rec, req)
+	}()
+
+	<-started
+	cancel()
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("expected nil error on client-canceled request, got %v", err)
+	}
+	if rec.Code == http.StatusBadGateway {
+		t.Fatalf("expected canceled request not to return 502 Bad Gateway, got %d", rec.Code)
 	}
 }

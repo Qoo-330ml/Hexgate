@@ -336,6 +336,11 @@ func (e *Event) Data(key string, val any) *Event {
 	return e
 }
 
+// Level 返回当前事件的日志级别。
+func (e *Event) Level() string {
+	return e.level
+}
+
 // Message 返回当前的叙事正文。
 func (e *Event) Message() string {
 	return e.message

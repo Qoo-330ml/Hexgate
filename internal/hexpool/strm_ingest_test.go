@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"github.com/Qoo-330ml/Hexgate/pkg/hexpoolproto"
@@ -477,5 +478,97 @@ func TestStartSyncDebouncesRecentRestartUsingDBTimestamps(t *testing.T) {
 	mgr3.Stop()
 	if got := drv.getTypedScanCalls(); got != 2 {
 		t.Fatalf("expected restart after >6h to trigger startup scan, got %d scans", got)
+	}
+}
+
+func TestIngestStrmSyncCanonicalizesPhysical115DriverName(t *testing.T) {
+	store := openTestHexgateStore(t)
+	gw := newFakeHexPoolGateway(t)
+	node := seedApprovedNode(gw, "node-canon-1", "Canon Node")
+
+	shaMovie := strings.Repeat("c", 40)
+	drv := &incrementalFakeDriver{
+		fakeRapidDriver: newFakeRapidDriver(""),
+		flatFiles: []vfs.File{
+			{
+				ID:       "f_canon",
+				CID:      "cid_daily",
+				Name:     "Canon.2026.2160p.mkv",
+				Path:     "/video/每日更新/Canon.2026.2160p.mkv",
+				Size:     8192,
+				PickCode: "pc_canon",
+				Sha1:     shaMovie,
+			},
+		},
+	}
+	drv.dirs["/video/每日更新"] = &vfs.File{ID: "cid_daily", Name: "每日更新", IsDirFlag: 1}
+
+	cfg := &gcfg.Config{
+		Cookies: gcfg.CookiesConfig{
+			MainCookies: []gcfg.CookieEntry{
+				{Name: "Qoo 微信小程序", Enabled: true, Cookie: "UID=1_A1_1;CID=c1;SEID=s1"},
+				{Name: "Qoo TV", Enabled: true, Cookie: "UID=1_T1_1;CID=c2;SEID=s2"},
+			},
+		},
+		HexPool: gcfg.HexPoolConfig{
+			Enabled:   true,
+			PoolURL:   gw.URL(),
+			NodeID:    node.ID,
+			NodeToken: node.Token,
+		},
+		Strm: gcfg.StrmConfig{
+			Tasks: []gcfg.StrmTask{
+				{Name: "每日更新", Enabled: true, Path: "/video/每日更新", DriverName: "Qoo 微信小程序"},
+			},
+		},
+	}
+
+	mgr := NewManager(ManagerOptions{
+		Store:        store,
+		ConfigLoader: func() *gcfg.Config { return cfg },
+		DriverProvider: func(driverName string) (RapidDriver, string, error) {
+			return drv, "Qoo", nil
+		},
+	})
+
+	// 1. STRM 侧传入物理 Cookie 名 "Qoo 微信小程序"，入库应归一化为逻辑账号名 "Qoo"。
+	summary, err := mgr.IngestStrmSync(context.Background(), StrmSyncInput{
+		DriverName: "Qoo 微信小程序",
+		ScopePath:  "/video/每日更新",
+		FullScope:  true,
+		Added: []StrmObservedFile{{
+			RemoteID: "f_canon",
+			Path:     "/video/每日更新/Canon.2026.2160p.mkv",
+			Name:     "Canon.2026.2160p.mkv",
+			PickCode: "pc_canon",
+			Size:     8192,
+			Sha1:     shaMovie,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("IngestStrmSync: %v", err)
+	}
+	if summary.Scanned != 1 {
+		t.Fatalf("expected Scanned=1, got %+v", summary)
+	}
+
+	var rows []database.HexPoolPublishedFile
+	if err := store.DB.Find(&rows).Error; err != nil {
+		t.Fatalf("query hexpool_published_files: %v", err)
+	}
+	if len(rows) != 1 || rows[0].DriverName != "Qoo" || !rows[0].Enabled {
+		t.Fatalf("expected 1 enabled row under canonical driver 'Qoo', got %+v", rows)
+	}
+
+	// 2. 后续 SyncStaleScopes 兜底对账不得把刚入库的 "Qoo" 行误下架。
+	staleSummary, err := mgr.SyncStaleScopes(context.Background(), 6*time.Hour)
+	if err != nil {
+		t.Fatalf("SyncStaleScopes: %v", err)
+	}
+	if staleSummary.Pruned != 0 {
+		t.Fatalf("expected Pruned=0 after canonicalized ingest, got %+v", staleSummary)
+	}
+	if got := store.HexPool.CountEnabledPublished(store.DB); got != 1 {
+		t.Fatalf("expected 1 enabled row preserved, got %d", got)
 	}
 }

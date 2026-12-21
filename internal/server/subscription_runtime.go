@@ -975,6 +975,7 @@ func isOfflineTaskExistedError(err error) bool {
 	return strings.Contains(lower, "offline task existed") ||
 		strings.Contains(lower, `"errcode":10008`) ||
 		strings.Contains(lower, `"errcode":"10008"`) ||
+		strings.Contains(err.Error(), "任务已存在") ||
 		strings.Contains(err.Error(), "任务已经存在")
 }
 

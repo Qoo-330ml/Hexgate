@@ -2,6 +2,7 @@ package database
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 	"time"
 
@@ -387,6 +388,25 @@ func (s *SubscriptionStore) ClaimWantedItems(db *gorm.DB, ids []uint, allowedSta
 // ---- Candidates ----
 
 var compactKeywordReplacer = strings.NewReplacer(".", "", "_", "", "-", "", ":", "", "：", "", "/", "", " ", "", "\t", "")
+
+var (
+	genericChineseSeasonRE = regexp.MustCompile(`^第[0-9一二三四五六七八九十百零两]+季$`)
+	genericEnglishSeasonRE = regexp.MustCompile(`^(?:season|s)\d+$`)
+)
+
+// IsGenericSeasonKeyword 判断标题关键词是否为不含片名的纯季名（如「第1季」「Season 1」「特别篇」）。
+// 这类词不能作为全局候选池 LIKE 检索条件，否则会命中大量无关资源并造成慢查询。
+func IsGenericSeasonKeyword(raw string) bool {
+	kw := compactCandidateSQLKeyword(raw)
+	if kw == "" {
+		return true
+	}
+	switch kw {
+	case "special", "specials", "特别篇", "番外", "番外篇", "剧场版", "ova", "oad":
+		return true
+	}
+	return genericChineseSeasonRE.MatchString(kw) || genericEnglishSeasonRE.MatchString(kw)
+}
 
 func buildCandidateCompactSearchText(title, subtitle string) string {
 	t := compactCandidateSQLKeyword(title)
@@ -984,7 +1004,7 @@ func (s *SubscriptionStore) ListCandidatesForMedia(db *gorm.DB, filter MediaCand
 		appendUnique(rows)
 	}
 
-	// 2. 标题关键词查询：已写入 compact_search_text 的行直接单列 LIKE；仅对历史未填充行回退 REPLACE()。
+	// 2. 标题关键词查询：已写入 compact_search_text 的行直接单列 LIKE；仅在存在历史未填充行时回退 REPLACE()。
 	const compactTitleExpr = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(title), '.', ''), '_', ''), '-', ''), ':', ''), '：', ''), '/', ''), ' ', '')"
 	const compactSubExpr = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(subtitle), '.', ''), '_', ''), '-', ''), ':', ''), '：', ''), '/', ''), ' ', '')"
 	seenKW := map[string]struct{}{}
@@ -994,7 +1014,7 @@ func (s *SubscriptionStore) ListCandidatesForMedia(db *gorm.DB, filter MediaCand
 	var legacyArgs []any
 	for _, rawTitle := range filter.Titles {
 		kw := compactCandidateSQLKeyword(rawTitle)
-		if kw == "" {
+		if kw == "" || IsGenericSeasonKeyword(kw) {
 			continue
 		}
 		runeLen := len([]rune(kw))
@@ -1018,10 +1038,20 @@ func (s *SubscriptionStore) ListCandidatesForMedia(db *gorm.DB, filter MediaCand
 
 	if len(compactConds) > 0 {
 		hasFilter = true
-		whereSQL := "((compact_search_text <> '' AND (" + strings.Join(compactConds, " OR ") + ")) OR (compact_search_text = '' AND (" + strings.Join(legacyConds, " OR ") + ")))"
-		allArgs := make([]any, 0, len(compactArgs)+len(legacyArgs))
-		allArgs = append(allArgs, compactArgs...)
-		allArgs = append(allArgs, legacyArgs...)
+		var legacyProbe int
+		hasLegacyEmpty := db.Raw("SELECT 1 FROM resource_candidates WHERE compact_search_text = '' LIMIT 1").Scan(&legacyProbe).Error == nil && legacyProbe == 1
+
+		var whereSQL string
+		var allArgs []any
+		if hasLegacyEmpty {
+			whereSQL = "((compact_search_text <> '' AND (" + strings.Join(compactConds, " OR ") + ")) OR (compact_search_text = '' AND (" + strings.Join(legacyConds, " OR ") + ")))"
+			allArgs = make([]any, 0, len(compactArgs)+len(legacyArgs))
+			allArgs = append(allArgs, compactArgs...)
+			allArgs = append(allArgs, legacyArgs...)
+		} else {
+			whereSQL = "(" + strings.Join(compactConds, " OR ") + ")"
+			allArgs = compactArgs
+		}
 		var rows []ResourceCandidate
 		if err := base().Where(whereSQL, allArgs...).
 			Order("last_seen_at DESC, id DESC").

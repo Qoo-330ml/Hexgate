@@ -491,3 +491,65 @@ func resetEmbyPlaybackEventDedupe(t *testing.T) {
 		embyPlaybackEventDedupe = previous
 	})
 }
+
+func TestNotifyEmbyMediaUpdatedBatchFallsBackToRefreshOnLibraryRoot404(t *testing.T) {
+	refreshCalled := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Library/VirtualFolders":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"ItemId":"1","Name":"每日更新","Locations":["/media/strm/video/每日更新"]}]`))
+		case "/Library/Media/Updated":
+			// 模拟 Lux：对媒体库根目录返回 404
+			w.WriteHeader(http.StatusNotFound)
+		case "/Library/Refresh":
+			refreshCalled++
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	cfg := &gcfg.Config{
+		Emby: gcfg.EmbyConfig{
+			URL:    server.URL,
+			APIKey: "test-token",
+		},
+	}
+
+	// 通知库根目录遇到 404 应自动回退至 /Library/Refresh。
+	if err := notifyEmbyMediaUpdated(cfg, "/media/strm/video/每日更新", "Created"); err != nil {
+		t.Fatalf("expected fallback to /Library/Refresh on library root 404, got err=%v", err)
+	}
+	if refreshCalled != 1 {
+		t.Fatalf("refreshCalled = %d, want 1", refreshCalled)
+	}
+
+	// 通知库内具体子目录遇到 404 不应吞掉错误。
+	if err := notifyEmbyMediaUpdated(cfg, "/media/strm/video/每日更新/tv/不存在的剧", "Created"); err == nil {
+		t.Fatal("expected 404 error for specific child path not to be swallowed")
+	}
+}
+
+func TestFilterEmbyNotifyLocalDirsSkipsEnabledUploadStaging(t *testing.T) {
+	cfg := &gcfg.Config{
+		Upload: gcfg.UploadConfig{
+			Tasks: []gcfg.UploadTask{
+				{Name: "自动上传", Enabled: true, LocalPath: "/media/video"},
+				{Name: "已禁用上传", Enabled: false, LocalPath: "/media/disabled"},
+			},
+		},
+	}
+	got := filterEmbyNotifyLocalDirs(cfg, []string{
+		"/media/video/tv/国产剧/剧A/Season 1/S01E01.mkv",
+		"/media/disabled/movie/片B/片B.mkv",
+		"/media/local_emby/movie/片C/片C.mkv",
+	})
+	if len(got) != 2 {
+		t.Fatalf("filterEmbyNotifyLocalDirs() = %#v, want 2 dirs", got)
+	}
+	if got[0] != "/media/disabled/movie/片B" || got[1] != "/media/local_emby/movie/片C" {
+		t.Fatalf("unexpected filtered dirs: %#v", got)
+	}
+}

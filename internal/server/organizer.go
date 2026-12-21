@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -159,7 +158,9 @@ func postReorganizeRecordLinkage(record *database.OrganizerRecord, oldPath strin
 	}
 	if newPath != "" && hasTask {
 		if task.TaskType == "local" {
-			notifyEmbyStrmGenerated(cfg, filepath.Dir(newPath))
+			if dirs := filterEmbyNotifyLocalDirs(cfg, []string{newPath}); len(dirs) > 0 {
+				notifyEmbyStrmGeneratedBatch(cfg, dirs)
+			}
 		} else {
 			entry := strm.MediaEntry{
 				Path:          newPath,

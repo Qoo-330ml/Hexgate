@@ -452,6 +452,7 @@ func notifyEmbyMediaUpdatedBatch(cfg *gcfg.Config, embyPaths []string, updateTyp
 	// If any path missed the cached MediaFolders list, refresh once before rejecting.
 	if len(unmatched) > 0 {
 		if freshFolders, refreshErr := embyFoldersCache.get(ctx, client, cfg.Emby.URL, cfg.Emby.APIKey, true); refreshErr == nil {
+			folders = freshFolders
 			var stillUnmatched []string
 			for _, p := range unmatched {
 				if embyPathMatchesLibrary(p, freshFolders) {
@@ -474,11 +475,34 @@ func notifyEmbyMediaUpdatedBatch(cfg *gcfg.Config, embyPaths []string, updateTyp
 		if end > len(matched) {
 			end = len(matched)
 		}
-		if err := client.MediaUpdatedBatch(ctx, matched[start:end]); err != nil {
+		chunk := matched[start:end]
+		if err := client.MediaUpdatedBatch(ctx, chunk); err != nil {
+			// Lux 等兼容服务端不支持对媒体库根目录或上层目录调用 /Library/Media/Updated（会返回 404），
+			// 回退至 /Library/Refresh 触发常规扫描以避免持续误报。
+			if strings.Contains(err.Error(), "Emby HTTP 404") && anyEmbyUpdateIsLibraryRootOrAncestor(chunk, folders) {
+				if refreshErr := client.RefreshLibrary(ctx); refreshErr == nil {
+					return nil
+				}
+			}
 			return err
 		}
 	}
 	return nil
+}
+
+func anyEmbyUpdateIsLibraryRootOrAncestor(items []emby.MediaUpdateItem, folders []emby.MediaFolder) bool {
+	for _, item := range items {
+		cleanPath := filepath.Clean(item.Path)
+		for _, folder := range folders {
+			for _, root := range folder.Paths {
+				cleanRoot := filepath.Clean(root)
+				if cleanRoot == cleanPath || isFilesystemPathWithin(cleanRoot, cleanPath) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func embyPathMatchesLibrary(path string, folders []emby.MediaFolder) bool {

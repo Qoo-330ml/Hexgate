@@ -3100,6 +3100,9 @@ func (s *Service) listCandidatesForMedia(media *database.MediaItem, seasons []da
 		addTitle(a)
 	}
 	for _, sc := range seasons {
+		if database.IsGenericSeasonKeyword(sc.Name) {
+			continue
+		}
 		addTitle(sc.Name)
 	}
 	return s.store.Subscriptions.ListCandidatesForMedia(s.store.DB, database.MediaCandidateFilter{

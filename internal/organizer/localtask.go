@@ -198,6 +198,23 @@ func uniqueLocalStrmEntries(entries []strm.MediaEntry) []strm.MediaEntry {
 	return out
 }
 
+func localStrmPathsFromEntries(entries []strm.MediaEntry) []string {
+	seen := make(map[string]struct{}, len(entries))
+	out := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		p := filepath.Clean(strings.TrimSpace(entry.Path))
+		if p == "" || p == "." {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out
+}
+
 type localSkipIndex struct {
 	records         map[string]string
 	targetDirs      map[string]map[string]os.FileMode
@@ -520,7 +537,7 @@ func (s *Service) runLocalTaskWithResultAndHint(ctx context.Context, index int, 
 
 	entriesOut := uniqueLocalStrmEntries(stats.strmEntries)
 	result := RunResult{
-		StrmPaths:      strmPathsFromEntries(entriesOut),
+		StrmPaths:      localStrmPathsFromEntries(entriesOut),
 		StrmEntries:    entriesOut,
 		PipelineJobID:  hydratedHint.pipelineJobID(),
 		MediaType:      mediaContext.MediaType,
@@ -651,7 +668,7 @@ func (s *Service) runManualLocalTask(ctx context.Context, cfg *gcfg.Config, inde
 		Data("duration", hexlog.FormatDuration(elapsed)))
 	entriesOut := uniqueLocalStrmEntries(stats.strmEntries)
 	return RunResult{
-		StrmPaths:      strmPathsFromEntries(entriesOut),
+		StrmPaths:      localStrmPathsFromEntries(entriesOut),
 		StrmEntries:    entriesOut,
 		ProcessedCount: stats.processed,
 		SkippedCount:   stats.skipped,

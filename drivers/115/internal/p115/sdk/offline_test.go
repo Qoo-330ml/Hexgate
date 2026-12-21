@@ -44,6 +44,10 @@ func TestAddOfflineTaskURIsSingleAndErrorCodes(t *testing.T) {
 				_, _ = w.Write([]byte(`{"state":false,"errno":0,"errcode":10004,"errtype":"err","error_msg":"错误的链接"}`))
 			case "existed":
 				_, _ = w.Write([]byte(`{"state":false,"errno":0,"errcode":10008,"error_msg":"任务已经存在","info_hash":"0123456789abcdef0123456789abcdef01234567"}`))
+			case "existed_no_errcode":
+				_, _ = w.Write([]byte(`{"state":false,"error_msg":"任务已存在，请勿输入重复的链接地址","errno":0,"errtype":""}`))
+			case "existed_unicode":
+				_, _ = w.Write([]byte(`{"state":false,"error_msg":"\u4efb\u52a1\u5df2\u5b58\u5728\uff0c\u8bf7\u52ff\u8f93\u5165\u91cd\u590d\u7684\u94fe\u63a5\u5730\u5740","errno":0,"errtype":""}`))
 			case "quota":
 				_, _ = w.Write([]byte(`{"state":false,"errno":0,"errcode":10010,"error_msg":"配额不足"}`))
 			}
@@ -83,6 +87,16 @@ func TestAddOfflineTaskURIsSingleAndErrorCodes(t *testing.T) {
 	}
 	if len(existedHashes) != 1 || existedHashes[0] != "0123456789abcdef0123456789abcdef01234567" {
 		t.Fatalf("expected info_hash preserved on 10008, got %v", existedHashes)
+	}
+
+	mode = "existed_no_errcode"
+	if _, err := cli.AddOfflineTaskURIs([]string{magnet}, "999"); !errors.Is(err, ErrOfflineTaskExisted) {
+		t.Fatalf("expected ErrOfflineTaskExisted for errno=0 任务已存在, got %v", err)
+	}
+
+	mode = "existed_unicode"
+	if _, err := cli.AddOfflineTaskURIs([]string{magnet}, "999"); !errors.Is(err, ErrOfflineTaskExisted) {
+		t.Fatalf("expected ErrOfflineTaskExisted for unicode-escaped 任务已存在, got %v", err)
 	}
 
 	mode = "quota"
