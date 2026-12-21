@@ -739,7 +739,7 @@ const adminConsoleHTML = `<!DOCTYPE html>
 
 <!-- TMDB Settings Modal -->
 <div class="modal-bg" id="tmdbModal" onclick="if(event.target===this)closeTmdbModal()">
-  <form class="modal" id="tmdbForm" style="max-width:500px">
+  <form class="modal" id="tmdbForm" style="max-width:560px">
     <h2>TMDB 海报墙设置</h2>
     <div class="sub">配置 TMDB API Key（支持 v3 Key 或 v4 Read Access Token）后，网关将在后台自动拉取并本地缓存作品海报、中文片名、评分与简介。</div>
     <label class="fld" for="tmdbApiKey">TMDB API Key / Read Access Token</label>
@@ -753,10 +753,11 @@ const adminConsoleHTML = `<!DOCTYPE html>
     <input id="tmdbProxy" type="text" placeholder="如 http://127.0.0.1:7890" />
     <div class="tmdb-stat-box" id="tmdbStatsBox">正在读取缓存统计...</div>
     <div id="tmdbModalMsg" class="msg" style="margin:12px 0 0"></div>
-    <div class="modal-actions">
+    <div class="modal-actions" style="flex-wrap:wrap">
       <button type="button" id="tmdbTestBtn" onclick="testTmdbSettings()">测试连接</button>
       <button type="button" id="tmdbSyncBtn" onclick="syncTmdbNow()">补全海报</button>
-      <button type="button" id="tmdbResolveBtn" onclick="resolveUnmatchedNow(false)">识别未归整</button>
+      <button type="button" id="tmdbResolveBtn" onclick="resolveUnmatchedNow(false, false)">识别未归整</button>
+      <button type="button" id="tmdbRetryNotFoundBtn" onclick="resolveUnmatchedNow(false, true)">重跑未命中</button>
       <span style="flex:1"></span>
       <button type="button" onclick="closeTmdbModal()">关闭</button>
       <button class="primary" type="submit" id="tmdbSaveBtn">保存设置</button>
@@ -1135,9 +1136,10 @@ function renderTmdbStats(s) {
   if (s.cached_error) parts.push('<span>海报报错：<strong>' + Number(s.cached_error).toLocaleString('zh-CN') + '</strong></span>');
   if (s.cached_not_found) parts.push('<span>未找到：<strong>' + Number(s.cached_not_found).toLocaleString('zh-CN') + '</strong></span>');
   if (s.queue_len) parts.push('<span>海报队列：<strong>' + Number(s.queue_len).toLocaleString('zh-CN') + '</strong></span>');
-  if (s.unmatched_files || s.resolver_matched || s.resolver_running) {
+  if (s.unmatched_files || s.resolver_matched || s.resolver_not_found || s.resolver_running) {
     parts.push('<span>未识别文件：<strong>' + Number(s.unmatched_files || 0).toLocaleString('zh-CN') + '</strong>（' + Number(s.unmatched_titles || 0).toLocaleString('zh-CN') + ' 部片名）</span>');
     if (s.resolver_matched) parts.push('<span>已反查归整：<strong>' + Number(s.resolver_matched).toLocaleString('zh-CN') + '</strong> 部</span>');
+    if (s.resolver_not_found) parts.push('<span>未命中缓存：<strong>' + Number(s.resolver_not_found).toLocaleString('zh-CN') + '</strong> 部</span>');
     if (s.resolver_running) parts.push('<span>识别状态：<strong style="color:var(--ok)">后台运行中</strong></span>');
   }
   box.innerHTML = parts.join('');
@@ -1247,17 +1249,19 @@ async function syncTmdbNow() {
     btn.textContent = '补全海报';
   }
 }
-async function resolveUnmatchedNow(fromBanner) {
-  const btn = document.getElementById(fromBanner ? 'bannerResolveBtn' : 'tmdbResolveBtn');
+async function resolveUnmatchedNow(fromBanner, retryNotFound) {
+  const isRetry = Boolean(retryNotFound);
+  const btnId = fromBanner ? 'bannerResolveBtn' : (isRetry ? 'tmdbRetryNotFoundBtn' : 'tmdbResolveBtn');
+  const btn = document.getElementById(btnId);
   if (btn) {
     btn.disabled = true;
-    btn.textContent = '识别中...';
+    btn.textContent = isRetry ? '重跑中...' : '识别中...';
   }
   if (!fromBanner) showTmdbModalMsg('', true);
   try {
     const res = await api('/hexpool/admin/api/tmdb/resolve-unmatched', {
       method: 'POST',
-      body: JSON.stringify({ retry_errors: true }),
+      body: JSON.stringify({ retry_errors: true, retry_not_found: isRetry }),
     });
     if (res.settings) {
       renderTmdbStats(res.settings);
@@ -1275,7 +1279,7 @@ async function resolveUnmatchedNow(fromBanner) {
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = fromBanner ? '启动后台识别 TMDB' : '识别未归整';
+      btn.textContent = fromBanner ? '启动后台识别 TMDB' : (isRetry ? '重跑未命中' : '识别未归整');
     }
   }
 }

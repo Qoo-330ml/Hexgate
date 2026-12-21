@@ -10,6 +10,7 @@ import (
 	"net/http"
 	neturl "net/url"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -21,10 +22,14 @@ import (
 )
 
 const (
-	defaultTMDBResolverDelay = 220 * time.Millisecond
-	tmdbSearchMatchedTTL     = 30 * 24 * time.Hour
-	tmdbSearchNotFoundTTL    = 7 * 24 * time.Hour
-	tmdbSearchErrorTTL       = 15 * time.Minute
+	defaultTMDBResolverDelay   = 220 * time.Millisecond
+	tmdbSearchMatchedTTL       = 30 * 24 * time.Hour
+	tmdbSearchNotFoundTTL      = 7 * 24 * time.Hour
+	tmdbSearchErrorTTL         = 15 * time.Minute
+	settingKeyTMDBResolverVer  = "tmdb_resolver_version"
+	currentTMDBResolverVersion = "2"
+	maxTMDBSearchCandidates    = 5
+	maxTVSeasonYearDrift       = 25
 )
 
 type tmdbSearchKey struct {
@@ -61,15 +66,37 @@ type tmdbSearchResultItem struct {
 	Popularity    float64 `json:"popularity"`
 }
 
+type tmdbSearchCandidate struct {
+	Query          string
+	TargetYear     int
+	SkipYearFilter bool
+}
+
 func normalizeSearchTitle(raw string) string {
 	fields := strings.Fields(strings.TrimSpace(raw))
 	return strings.ToLower(strings.Join(fields, " "))
 }
 
-var videoFileExts = map[string]struct{}{
-	".mkv": {}, ".mp4": {}, ".avi": {}, ".ts": {}, ".m2ts": {},
-	".mov": {}, ".rmvb": {}, ".flv": {}, ".wmv": {}, ".webm": {}, ".iso": {},
-}
+var (
+	videoFileExts = map[string]struct{}{
+		".mkv": {}, ".mp4": {}, ".avi": {}, ".ts": {}, ".m2ts": {},
+		".mov": {}, ".rmvb": {}, ".flv": {}, ".wmv": {}, ".webm": {}, ".iso": {},
+	}
+	rePureDigits          = regexp.MustCompile(`^\d{1,5}$`)
+	rePureSeasonEp        = regexp.MustCompile(`^(?i)(?:第[一二三四五六七八九十百\d]+[季集期话部]|S\d{1,2}(?:E\d{1,3})?|\d{1,3}\s*第\d+季\s*第\d+集)$`)
+	reSportsNoise         = regexp.MustCompile(`(?i)(斯诺克|台球|世锦赛|锦标赛|公开赛|大师赛|巡回赛|资格赛|半决赛|四分之一决赛|第\d+-\d+局|清流|英超|欧冠|NBA)`)
+	reYouTubeDatedID      = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}\s+.+\s+[A-Za-z0-9_-]{10,12}$`)
+	reDoubleYearTitle     = regexp.MustCompile(`^((?:19|20)\d{2})\s+((?:19|20)\d{2})$`)
+	reBookTitle           = regexp.MustCompile(`《([^《》]+)》`)
+	reBracketedNoise      = regexp.MustCompile(`\s*[\(（\[【][^\)）\]】]*[\)）\]】]\s*`)
+	reTrailingEdition     = regexp.MustCompile(`(?i)[\s\-_·]*(美版|英版|日版|韩版|台版|港版|国语版|粤语版|中文版|英文版|中配版|动画版|真人版|剧场版|电影版|未删减版|加长版|导演剪辑版|修复版|重制版|高清版|蓝光版|珍藏版|精选|全集|合集|完结|视频\+音频)$`)
+	reTrailingSeason      = regexp.MustCompile(`(?i)[\s\-_·]*(?:\d+-\d+季|第[一二三四五六七八九十\d]+[季部]|S\d{1,2}(?:\s*-\s*S?\d{1,2})?|Season\s*\d+)$`)
+	reTrailingYear        = regexp.MustCompile(`[\s\-_·]+(?:19|20)\d{2}$`)
+	reAttachedYear        = regexp.MustCompile(`([^\d])((?:19|20)\d{2})$`)
+	reTrailingTVSequelNum = regexp.MustCompile(`^(.+?[^\d\s])\s*([2-9]|1[0-5])$`)
+	rePrefix007           = regexp.MustCompile(`(?i)^007\s*之\s*(.+)$`)
+	reBilingualCJKHead    = regexp.MustCompile(`^([^\x00-\x7F][\p{Han}\p{Hangul}\p{Hiragana}\p{Katakana}0-9：:·\-!！?？、,，\s]*?)\s+([A-Za-z][A-Za-z0-9'\-:\.&,\s]{2,})$`)
+)
 
 func cleanTMDBSearchQuery(raw string) string {
 	s := strings.TrimSpace(raw)
@@ -97,6 +124,164 @@ func comparableTitleKey(raw string) string {
 		}
 	}
 	return b.String()
+}
+
+func isPredominantlyLatin(s string) bool {
+	letters := 0
+	latin := 0
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			letters++
+			if r <= 0x024F {
+				latin++
+			}
+		}
+	}
+	return letters >= 3 && latin == letters
+}
+
+// isLikelyNonTMDBNoise filters out unambiguous non-media entries (snooker/sports matches,
+// bare numbers, bare season labels, YouTube dated clip IDs) so we avoid wasting TMDB calls
+// and eliminate false-positive risk.
+func isLikelyNonTMDBNoise(rawTitle string) bool {
+	q := cleanTMDBSearchQuery(rawTitle)
+	if q == "" {
+		return true
+	}
+	if rePureDigits.MatchString(q) || rePureSeasonEp.MatchString(q) {
+		return true
+	}
+	if reSportsNoise.MatchString(q) {
+		return true
+	}
+	if reYouTubeDatedID.MatchString(q) {
+		return true
+	}
+	return false
+}
+
+func stripTitleDecorations(s string) string {
+	cur := strings.TrimSpace(s)
+	for i := 0; i < 4; i++ {
+		prev := cur
+		cur = reBracketedNoise.ReplaceAllString(cur, " ")
+		cur = strings.TrimSpace(strings.Join(strings.Fields(cur), " "))
+		cur = strings.TrimSpace(reTrailingEdition.ReplaceAllString(cur, ""))
+		cur = strings.TrimSpace(reTrailingSeason.ReplaceAllString(cur, ""))
+		cur = strings.TrimSpace(reTrailingYear.ReplaceAllString(cur, ""))
+		if cur == prev {
+			break
+		}
+	}
+	return cur
+}
+
+// buildTMDBSearchCandidates generates an ordered, deduplicated list of fallback queries
+// from most specific to progressively cleaned forms.
+func buildTMDBSearchCandidates(mediaType, rawTitle string, tmdbYear int) []tmdbSearchCandidate {
+	base := cleanTMDBSearchQuery(rawTitle)
+	if base == "" {
+		return nil
+	}
+
+	seen := make(map[string]struct{}, 8)
+	out := make([]tmdbSearchCandidate, 0, maxTMDBSearchCandidates)
+	add := func(q string, targetYear int, skipYearFilter bool) {
+		q = strings.TrimSpace(strings.Join(strings.Fields(q), " "))
+		if q == "" || len([]rune(comparableTitleKey(q))) < 1 {
+			return
+		}
+		// Never reduce a title down to pure digits unless the raw title itself was a year movie like "1917 2019".
+		if rePureDigits.MatchString(q) && !reDoubleYearTitle.MatchString(base) {
+			return
+		}
+		k := strings.ToLower(q) + "|" + strconv.Itoa(targetYear) + "|" + strconv.FormatBool(skipYearFilter)
+		if _, dup := seen[k]; dup {
+			return
+		}
+		seen[k] = struct{}{}
+		if len(out) < maxTMDBSearchCandidates {
+			out = append(out, tmdbSearchCandidate{
+				Query:          q,
+				TargetYear:     targetYear,
+				SkipYearFilter: skipYearFilter,
+			})
+		}
+	}
+
+	// Special case: title is itself a year followed by release year, e.g. "1917 2019" or "2012 2009".
+	if m := reDoubleYearTitle.FindStringSubmatch(base); len(m) == 3 {
+		if y2, err := strconv.Atoi(m[2]); err == nil && y2 >= 1900 && y2 <= 2100 {
+			add(m[1], y2, false)
+		}
+	}
+
+	// 1. Original cleaned query with original year.
+	add(base, tmdbYear, false)
+
+	// 2. Book-title extraction 《...》 (e.g. BBC情感教育启蒙动画《小怪兽阿蒙 Love Monster 1-3季 》).
+	workBase := base
+	if m := reBookTitle.FindStringSubmatch(base); len(m) == 2 {
+		inner := stripTitleDecorations(m[1])
+		if inner != "" {
+			workBase = inner
+			add(inner, tmdbYear, false)
+		}
+	}
+
+	// 3. Strip brackets, edition suffixes ("美版", "中文版", "精选"), and season markers ("S01", "1-3季").
+	stripped := stripTitleDecorations(workBase)
+	if stripped != "" && stripped != base {
+		add(stripped, tmdbYear, false)
+	}
+	if stripped == "" {
+		stripped = workBase
+	}
+
+	// 4. Split bilingual CJK + English/Pinyin titles (e.g. "少年派2 Growing Pain", "超能威威快车 Chao Neng...").
+	if m := reBilingualCJKHead.FindStringSubmatch(stripped); len(m) == 3 {
+		cjkHead := stripTitleDecorations(m[1])
+		latinTail := stripTitleDecorations(m[2])
+		if cjkHead != "" {
+			add(cjkHead, tmdbYear, false)
+			if mediaType == "tv" {
+				if sm := reTrailingTVSequelNum.FindStringSubmatch(cjkHead); len(sm) == 3 && len([]rune(comparableTitleKey(sm[1]))) >= 2 {
+					add(sm[1], tmdbYear, true)
+				}
+			}
+		}
+		if latinTail != "" && len([]rune(comparableTitleKey(latinTail))) >= 3 {
+			add(latinTail, tmdbYear, false)
+		}
+	}
+
+	// 5. Prefix / subtitle / attached-year / TV sequel number fallbacks.
+	if m := rePrefix007.FindStringSubmatch(stripped); len(m) == 2 {
+		add(m[1], tmdbYear, false)
+	}
+	if m := reAttachedYear.FindStringSubmatch(stripped); len(m) == 3 {
+		head := strings.TrimSpace(stripped[:len(stripped)-len(m[2])])
+		if len([]rune(comparableTitleKey(head))) >= 2 {
+			add(head, tmdbYear, false)
+		}
+	}
+	for _, sep := range []string{"：", ":"} {
+		if idx := strings.Index(stripped, sep); idx > 0 {
+			head := strings.TrimSpace(stripped[:idx])
+			if len([]rune(comparableTitleKey(head))) >= 2 {
+				add(head, tmdbYear, false)
+			}
+			break
+		}
+	}
+	if mediaType == "tv" {
+		if sm := reTrailingTVSequelNum.FindStringSubmatch(stripped); len(sm) == 3 && len([]rune(comparableTitleKey(sm[1]))) >= 2 {
+			// On TMDB, Season 2/3 of Chinese/HK dramas live under the Season 1 entry (e.g. 使徒行者2 -> 使徒行者).
+			add(sm[1], tmdbYear, true)
+		}
+	}
+
+	return out
 }
 
 func isTMDBSearchCacheFresh(entry *GatewayTMDBSearchCache, now time.Time) bool {
@@ -220,8 +405,8 @@ func (s *Server) lookupInheritedTMDBIDForUpsert(mediaType, rawTitle string, tmdb
 // inheritMatchedTMDBIDs backfills tmdb_id for unmatched resources that share the exact
 // (media_type, normalized title, year) with either an already-matched resource in
 // hexpool_resources or a previously matched entry in hexpool_tmdb_search_cache.
-// For year == 0 unmatched rows, it only inherits when the title uniquely maps to a single
-// TMDB ID across the pool, preventing remakes with different years from being merged.
+// For year == 0 unmatched rows, or multi-season TV rows whose season year >= first-air year,
+// it inherits only when the title uniquely maps to a single TMDB ID across the pool.
 func (s *Server) inheritMatchedTMDBIDs(ctx context.Context) (updatedFiles int64, updatedGroups int64) {
 	if s.db == nil {
 		return 0, 0
@@ -246,6 +431,7 @@ func (s *Server) inheritMatchedTMDBIDs(ctx context.Context) (updatedFiles int64,
 	// Only unambiguous (single tmdb_id) mappings are inherited automatically.
 	exactCandidates := make(map[tmdbSearchKey]map[int]struct{}, len(knownRows))
 	noYearCandidates := make(map[tmdbSearchNoYearKey]map[int]struct{}, len(knownRows))
+	tvMinYearByTitle := make(map[string]int, len(knownRows))
 
 	addCandidate := func(mediaType, rawTitle string, year, tmdbID int) {
 		norm := normalizeSearchTitle(rawTitle)
@@ -263,6 +449,12 @@ func (s *Server) inheritMatchedTMDBIDs(ctx context.Context) (updatedFiles int64,
 			noYearCandidates[nk] = make(map[int]struct{}, 1)
 		}
 		noYearCandidates[nk][tmdbID] = struct{}{}
+
+		if mediaType == "tv" && year > 0 {
+			if cur, ok := tvMinYearByTitle[norm]; !ok || year < cur {
+				tvMinYearByTitle[norm] = year
+			}
+		}
 	}
 
 	for _, kr := range knownRows {
@@ -274,11 +466,7 @@ func (s *Server) inheritMatchedTMDBIDs(ctx context.Context) (updatedFiles int64,
 	_ = s.db.Where("status = ? AND tmdb_id > 0", "matched").Find(&cachedMatches).Error
 	for _, cm := range cachedMatches {
 		mt := normalizeMediaType(cm.MediaType, 0, 0)
-		ek := tmdbSearchKey{MediaType: mt, NormTitle: cm.NormTitle, TMDBYear: cm.TMDBYear}
-		if exactCandidates[ek] == nil {
-			exactCandidates[ek] = make(map[int]struct{}, 1)
-		}
-		exactCandidates[ek][cm.TMDBID] = struct{}{}
+		addCandidate(mt, cm.NormTitle, cm.TMDBYear, cm.TMDBID)
 	}
 
 	exactMap := make(map[tmdbSearchKey]int, len(exactCandidates))
@@ -326,10 +514,18 @@ func (s *Server) inheritMatchedTMDBIDs(ctx context.Context) (updatedFiles int64,
 			updates = append(updates, pendingUpdate{group: u, tmdbID: id})
 			continue
 		}
-		if u.TMDBYear == 0 {
-			nk := tmdbSearchNoYearKey{MediaType: u.MediaType, NormTitle: norm}
-			if id, ok := noYearMap[nk]; ok && id > 0 {
+		nk := tmdbSearchNoYearKey{MediaType: u.MediaType, NormTitle: norm}
+		if id, ok := noYearMap[nk]; ok && id > 0 {
+			if u.TMDBYear == 0 {
 				updates = append(updates, pendingUpdate{group: u, tmdbID: id})
+				continue
+			}
+			// Multi-season TV inheritance: later seasons often carry the season's air year (>= first-air year).
+			if u.MediaType == "tv" {
+				if firstYear, hasYear := tvMinYearByTitle[norm]; hasYear && u.TMDBYear >= firstYear-1 && u.TMDBYear-firstYear <= maxTVSeasonYearDrift {
+					updates = append(updates, pendingUpdate{group: u, tmdbID: id})
+					continue
+				}
 			}
 		}
 	}
@@ -378,7 +574,26 @@ func (s *Server) inheritMatchedTMDBIDs(ctx context.Context) (updatedFiles int64,
 	return updatedFiles, updatedGroups
 }
 
+func (s *Server) maybeUpgradeTMDBResolverCache() {
+	if s.db == nil {
+		return
+	}
+	var row GatewaySetting
+	err := s.db.Where("key = ?", settingKeyTMDBResolverVer).First(&row).Error
+	if err == nil && strings.TrimSpace(row.Value) == currentTMDBResolverVersion {
+		return
+	}
+	res := s.db.Where("status IN ?", []string{"not_found", "error"}).Delete(&GatewayTMDBSearchCache{})
+	_ = s.upsertSetting(settingKeyTMDBResolverVer, currentTMDBResolverVersion)
+	if res.Error == nil && res.RowsAffected > 0 {
+		log.Printf("[HexPool][TMDB] 识别规则升级至 v%s: 已重置 %d 条历史未命中缓存以重新识别", currentTMDBResolverVersion, res.RowsAffected)
+	}
+}
+
 func (s *Server) runTMDBResolverWorker(ctx context.Context) {
+	// If resolver rules were upgraded since last boot, clear old not_found/error entries once.
+	s.maybeUpgradeTMDBResolverCache()
+
 	// Always perform one fast local same-title inheritance pass on startup (zero network).
 	_, _ = s.inheritMatchedTMDBIDs(ctx)
 
@@ -472,7 +687,7 @@ func (s *Server) runTMDBResolverSweep(ctx context.Context) {
 		seenKeys[key] = struct{}{}
 
 		reqCtx, cancel := context.WithTimeout(ctx, defaultTMDBTimeout)
-		entry, matchedItem, err := s.searchAndResolveTMDBTitle(reqCtx, g.MediaType, g.RawTitle, g.TMDBYear)
+		entry, matchedItem, didHTTP, err := s.searchAndResolveTMDBTitle(reqCtx, g.MediaType, g.RawTitle, g.TMDBYear)
 		cancel()
 
 		if entry != nil {
@@ -490,7 +705,7 @@ func (s *Server) runTMDBResolverSweep(ctx context.Context) {
 		}
 		_ = err
 
-		if delay > 0 {
+		if didHTTP && delay > 0 {
 			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
@@ -572,15 +787,18 @@ func (s *Server) saveTMDBSearchCacheEntry(entry *GatewayTMDBSearchCache) {
 	}).Create(entry).Error
 }
 
-func (s *Server) doTMDBSearchRequest(ctx context.Context, cfg tmdbConfig, cli *http.Client, mediaType, query string, year int) ([]tmdbSearchResultItem, error) {
+func (s *Server) doTMDBSearchRequest(ctx context.Context, cfg tmdbConfig, cli *http.Client, mediaType, query string, year int, lang string) ([]tmdbSearchResultItem, error) {
 	endpoint := fmt.Sprintf("%s/search/%s", normalizeTMDBAPIBase(cfg.APIBase), mediaType)
 	u, err := neturl.Parse(endpoint)
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(lang) == "" {
+		lang = "zh-CN"
+	}
 	q := u.Query()
 	q.Set("query", query)
-	q.Set("language", "zh-CN")
+	q.Set("language", lang)
 	q.Set("include_adult", "false")
 	if year > 0 {
 		if mediaType == "tv" {
@@ -655,7 +873,22 @@ func intAbs(x int) int {
 	return x
 }
 
-func pickBestTMDBSearchResult(mediaType, query string, targetYear int, results []tmdbSearchResultItem, yearFiltered bool) *tmdbSearchResultItem {
+func voteCountBonus(votes int) int {
+	switch {
+	case votes >= 1000:
+		return 80
+	case votes >= 200:
+		return 45
+	case votes >= 20:
+		return 20
+	case votes >= 5:
+		return 8
+	default:
+		return 0
+	}
+}
+
+func pickBestTMDBSearchResult(mediaType, query string, targetYear int, results []tmdbSearchResultItem, yearFiltered bool, allowEarlierTV bool) *tmdbSearchResultItem {
 	if len(results) == 0 {
 		return nil
 	}
@@ -666,6 +899,7 @@ func pickBestTMDBSearchResult(mediaType, query string, targetYear int, results [
 
 	bestIdx := -1
 	bestScore := -1
+	seenExactYear := false
 
 	for i := range results {
 		r := &results[i]
@@ -717,20 +951,39 @@ func pickBestTMDBSearchResult(mediaType, query string, targetYear int, results [
 				continue
 			}
 			diff := intAbs(rYear - targetYear)
-			if diff > 1 {
-				continue
+
+			isFirstExactYear := false
+			if diff == 0 && !seenExactYear {
+				seenExactYear = true
+				isFirstExactYear = true
 			}
-			yearScore := 30
+
+			yearScore := 0
+			accepted := false
+
 			if diff == 0 {
 				yearScore = 50
+				// Accept strong title match, OR when yearFiltered accept the first exact-year result
+				// or any exact-year result with community votes (fixes cases like "黑寡妇 (2021)" where
+				// TMDB returns a 2019 title at index 0 and "Black Widow (2021)" at index 1).
+				accepted = (titleScore >= 60) || (yearFiltered && (isFirstExactYear || r.VoteCount >= 5))
+			} else if diff == 1 {
+				yearScore = 30
+				accepted = (titleScore >= 60) || (i == 0 && len(results) <= 3 && r.VoteCount >= 10)
+			} else if diff == 2 && titleScore == 100 {
+				// Allow 2-year release date drift (e.g. festival vs theatrical release) when title is exact.
+				yearScore = 20
+				accepted = true
+			} else if mediaType == "tv" && allowEarlierTV && titleScore == 100 && rYear <= targetYear && (targetYear-rYear) <= maxTVSeasonYearDrift {
+				// Multi-season TV show whose folder carries a later season's air year (e.g. S02 2023 -> first air 2019).
+				yearScore = 15
+				accepted = true
 			}
-			// Accept either strong title similarity + year within ±1,
-			// or top TMDB alias match (e.g. "海贼王" -> "航海王") with exact year when yearFiltered.
-			accepted := (titleScore >= 60) || (i == 0 && diff == 0 && yearFiltered) || (i == 0 && diff == 1 && len(results) <= 3 && r.VoteCount >= 10)
+
 			if !accepted {
 				continue
 			}
-			score := titleScore*10 + yearScore*5 - i*3
+			score := titleScore*10 + yearScore*5 + voteCountBonus(r.VoteCount) - i*3
 			if r.PosterPath != "" {
 				score += 5
 			}
@@ -743,12 +996,12 @@ func pickBestTMDBSearchResult(mediaType, query string, targetYear int, results [
 			if titleScore < 100 {
 				continue
 			}
-			score := 1000 - i*5
+			score := 1000 + voteCountBonus(r.VoteCount) - i*5
 			if r.PosterPath != "" {
 				score += 20
 			}
-			if r.VoteCount > 0 {
-				score += 10
+			if rYear > 0 {
+				score += 15
 			}
 			if score > bestScore {
 				bestScore = score
@@ -764,7 +1017,17 @@ func pickBestTMDBSearchResult(mediaType, query string, targetYear int, results [
 	return &chosen
 }
 
-func (s *Server) searchAndResolveTMDBTitle(ctx context.Context, mediaType, rawTitle string, tmdbYear int) (*GatewayTMDBSearchCache, *tmdbSearchResultItem, error) {
+func findResultByID(results []tmdbSearchResultItem, id int) *tmdbSearchResultItem {
+	for i := range results {
+		if results[i].ID == id {
+			c := results[i]
+			return &c
+		}
+	}
+	return nil
+}
+
+func (s *Server) searchAndResolveTMDBTitle(ctx context.Context, mediaType, rawTitle string, tmdbYear int) (*GatewayTMDBSearchCache, *tmdbSearchResultItem, bool, error) {
 	mediaType = normalizeMediaType(mediaType, 0, 0)
 	normTitle := normalizeSearchTitle(rawTitle)
 	now := time.Now().UTC()
@@ -777,46 +1040,120 @@ func (s *Server) searchAndResolveTMDBTitle(ctx context.Context, mediaType, rawTi
 		UpdatedAt: now,
 	}
 
-	query := cleanTMDBSearchQuery(rawTitle)
-	if query == "" {
+	if isLikelyNonTMDBNoise(rawTitle) {
+		entry.Status = "not_found"
+		entry.LastError = "非影视条目（已跳过）"
+		s.saveTMDBSearchCacheEntry(entry)
+		return entry, nil, false, nil
+	}
+
+	candidates := buildTMDBSearchCandidates(mediaType, rawTitle, tmdbYear)
+	if len(candidates) == 0 {
 		entry.Status = "not_found"
 		entry.LastError = "标题为空"
 		s.saveTMDBSearchCacheEntry(entry)
-		return entry, nil, nil
+		return entry, nil, false, nil
 	}
 
 	cfg := s.currentTMDBConfig()
 	if strings.TrimSpace(cfg.APIKey) == "" {
-		return nil, nil, errors.New("TMDB API Key 未配置")
+		return nil, nil, false, errors.New("TMDB API Key 未配置")
 	}
 	cli, err := s.buildTMDBHTTPClient(cfg.Proxy)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 
-	results, err := s.doTMDBSearchRequest(ctx, cfg, cli, mediaType, query, tmdbYear)
-	if err != nil {
-		entry.Status = "error"
-		entry.LastError = truncateStr(sanitizeTMDBError(err.Error(), cfg.APIKey), 240)
-		s.saveTMDBSearchCacheEntry(entry)
-		return entry, nil, err
+	didHTTP := false
+	var chosen *tmdbSearchResultItem
+	var lastErr error
+
+	// Cache (query, year, lang) within this single title resolution to avoid duplicate requests.
+	reqMemo := make(map[string][]tmdbSearchResultItem, 6)
+	runSearch := func(q string, y int, lang string) ([]tmdbSearchResultItem, error) {
+		mk := lang + "|" + strings.ToLower(q) + "|" + strconv.Itoa(y)
+		if prev, ok := reqMemo[mk]; ok {
+			return prev, nil
+		}
+		didHTTP = true
+		res, serr := s.doTMDBSearchRequest(ctx, cfg, cli, mediaType, q, y, lang)
+		if serr == nil {
+			reqMemo[mk] = res
+		}
+		return res, serr
 	}
 
-	chosen := pickBestTMDBSearchResult(mediaType, query, tmdbYear, results, tmdbYear > 0)
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			return nil, nil, didHTTP, ctx.Err()
+		}
+		filterYear := cand.TargetYear
+		if cand.SkipYearFilter {
+			filterYear = 0
+		}
+		zhResults, serr := runSearch(cand.Query, filterYear, "zh-CN")
+		if serr != nil {
+			lastErr = serr
+			continue
+		}
 
-	// If year-filtered query returned no match, retry once without year filter to handle ±1 year offset.
-	if chosen == nil && tmdbYear > 0 && len(results) == 0 {
-		fallbackResults, ferr := s.doTMDBSearchRequest(ctx, cfg, cli, mediaType, query, 0)
-		if ferr == nil {
-			chosen = pickBestTMDBSearchResult(mediaType, query, tmdbYear, fallbackResults, false)
+		chosen = pickBestTMDBSearchResult(mediaType, cand.Query, cand.TargetYear, zhResults, filterYear > 0, cand.SkipYearFilter && mediaType == "tv")
+		if chosen != nil {
+			break
+		}
+
+		// If year-filtered search didn't find a match, retry once without year filter
+		// to handle ±1/±2 year release drift OR multi-season TV shows carrying a later season's year.
+		if filterYear > 0 {
+			noYearResults, ferr := runSearch(cand.Query, 0, "zh-CN")
+			if ferr == nil {
+				chosen = pickBestTMDBSearchResult(mediaType, cand.Query, cand.TargetYear, noYearResults, false, mediaType == "tv")
+				if chosen != nil {
+					break
+				}
+				// For Latin titles with year, try en-US if zh-CN returned translated names that didn't match.
+				if isPredominantlyLatin(cand.Query) && len(noYearResults) > 0 {
+					enResults, eerr := runSearch(cand.Query, 0, "en-US")
+					if eerr == nil {
+						if enChosen := pickBestTMDBSearchResult(mediaType, cand.Query, cand.TargetYear, enResults, false, mediaType == "tv"); enChosen != nil {
+							if zhMatch := findResultByID(noYearResults, enChosen.ID); zhMatch != nil {
+								chosen = zhMatch
+							} else {
+								chosen = enChosen
+							}
+							break
+						}
+					}
+				}
+			}
+		} else if isPredominantlyLatin(cand.Query) && len(zhResults) > 0 {
+			// Pure English title without year filter (e.g. "Fireman Sam"): zh-CN returns "消防员山姆" / "Sam Tân",
+			// so confirm exact English title via en-US, while keeping zh-CN metadata for display!
+			enResults, eerr := runSearch(cand.Query, 0, "en-US")
+			if eerr == nil {
+				if enChosen := pickBestTMDBSearchResult(mediaType, cand.Query, cand.TargetYear, enResults, false, mediaType == "tv"); enChosen != nil {
+					if zhMatch := findResultByID(zhResults, enChosen.ID); zhMatch != nil {
+						chosen = zhMatch
+					} else {
+						chosen = enChosen
+					}
+					break
+				}
+			}
 		}
 	}
 
 	if chosen == nil {
+		if lastErr != nil && len(reqMemo) == 0 {
+			entry.Status = "error"
+			entry.LastError = truncateStr(sanitizeTMDBError(lastErr.Error(), cfg.APIKey), 240)
+			s.saveTMDBSearchCacheEntry(entry)
+			return entry, nil, didHTTP, lastErr
+		}
 		entry.Status = "not_found"
 		entry.LastError = "TMDB 未找到匹配作品"
 		s.saveTMDBSearchCacheEntry(entry)
-		return entry, nil, nil
+		return entry, nil, didHTTP, nil
 	}
 
 	entry.TMDBID = chosen.ID
@@ -828,7 +1165,7 @@ func (s *Server) searchAndResolveTMDBTitle(ctx context.Context, mediaType, rawTi
 	entry.Status = "matched"
 	entry.LastError = ""
 	s.saveTMDBSearchCacheEntry(entry)
-	return entry, chosen, nil
+	return entry, chosen, didHTTP, nil
 }
 
 func (s *Server) handleAdminResolveUnmatchedTMDB(c *gin.Context) {

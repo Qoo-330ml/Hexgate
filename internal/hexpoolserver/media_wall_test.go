@@ -957,3 +957,204 @@ func TestTMDBSearchResolverAndErrorSanitization(t *testing.T) {
 		t.Fatalf("expected cached not_found clip not to be re-queried, before=%d after=%d", snookerBefore, snookerQueries.Load())
 	}
 }
+
+func TestTMDBResolverEnhancedRules(t *testing.T) {
+	var noiseQueries atomic.Int32
+	const secretKey = "enhanced-rules-secret-key"
+
+	fakeTMDB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("api_key") != secretKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		q := r.URL.Query().Get("query")
+		lang := r.URL.Query().Get("language")
+		if strings.Contains(q, "斯诺克") || q == "03" || q == "第四季" || strings.Contains(q, "Math Antics") {
+			noiseQueries.Add(1)
+			_, _ = w.Write([]byte(`{"results":[]}`))
+			return
+		}
+		switch r.URL.Path {
+		case "/3/search/movie":
+			y := r.URL.Query().Get("year")
+			switch {
+			case q == "黑寡妇" && y == "2021":
+				// Rule 1: index 0 is 2019, real Black Widow (2021) is at index 1 with high votes.
+				_, _ = w.Write([]byte(`{"results":[{"id":1296116,"title":"黑寡妇：最终章","original_title":"Black Widow","release_date":"2019-06-08","vote_count":1},{"id":497698,"title":"Black Widow","original_title":"Black Widow","release_date":"2021-07-07","poster_path":"/bw.jpg","vote_count":11983}]}`))
+			case q == "举起手来！" && y == "":
+				// Rule 1: 2-year release drift with exact title match.
+				_, _ = w.Write([]byte(`{"results":[{"id":32645,"title":"举起手来！","original_title":"举起手来！","release_date":"2005-09-09","poster_path":"/handsup.jpg","vote_count":65}]}`))
+			case q == "1917" && y == "2019":
+				// Rule 3: double-year movie title "1917 2019".
+				_, _ = w.Write([]byte(`{"results":[{"id":530915,"title":"1917","original_title":"1917","release_date":"2019-12-25","poster_path":"/1917.jpg","vote_count":13000}]}`))
+			case q == "霹雳弹" && y == "1965":
+				// Rule 3: 007之 prefix stripped.
+				_, _ = w.Write([]byte(`{"results":[{"id":660,"title":"007之霹雳弹","original_title":"Thunderball","release_date":"1965-12-11","poster_path":"/tb.jpg","vote_count":2400}]}`))
+			default:
+				_, _ = w.Write([]byte(`{"results":[]}`))
+			}
+		case "/3/search/tv":
+			y := r.URL.Query().Get("first_air_date_year")
+			switch {
+			case q == "瑞奇宝宝" && y == "":
+				// Rule 2: multi-season TV carrying later season year 2023 while first_air_date is 2015.
+				_, _ = w.Write([]byte(`{"results":[{"id":92241,"name":"瑞奇宝宝","original_name":"Малышарики","first_air_date":"2015-11-13","poster_path":"/riki.jpg","vote_count":12}]}`))
+			case q == "无耻之徒" && y == "2011":
+				// Rule 3: edition suffix "美版" stripped.
+				_, _ = w.Write([]byte(`{"results":[{"id":34307,"name":"无耻之徒","original_name":"Shameless","first_air_date":"2011-01-09","poster_path":"/shameless.jpg","vote_count":3000}]}`))
+			case q == "少年派" && y == "":
+				// Rule 3: bilingual + TV sequel number stripped ("少年派2 Growing Pain" -> "少年派").
+				_, _ = w.Write([]byte(`{"results":[{"id":90441,"name":"少年派","original_name":"少年派","first_air_date":"2019-06-09","poster_path":"/growing.jpg","vote_count":35}]}`))
+			case q == "西游记" && y == "1999":
+				// Rule 3: bracketed edition stripped ("西游记（1999年动画版）" -> "西游记").
+				_, _ = w.Write([]byte(`{"results":[{"id":84623,"name":"西游记","original_name":"西游记","first_air_date":"1999-07-23","poster_path":"/xyj99.jpg","vote_count":22}]}`))
+			case q == "小怪兽阿蒙" && y == "":
+				// Rule 3: book title + season + bilingual extracted from 《...》.
+				_, _ = w.Write([]byte(`{"results":[{"id":98111,"name":"小怪兽阿蒙","original_name":"Love Monster","first_air_date":"2020-01-27","poster_path":"/lm.jpg","vote_count":15}]}`))
+			case q == "Fireman Sam" && y == "":
+				// Rule 4: zh-CN returns translated title, en-US confirms exact English title while preserving zh-CN display title.
+				if lang == "en-US" {
+					_, _ = w.Write([]byte(`{"results":[{"id":5200,"name":"Fireman Sam","original_name":"Sam Tân","first_air_date":"1987-11-17","poster_path":"/fs.jpg","vote_count":120}]}`))
+				} else {
+					_, _ = w.Write([]byte(`{"results":[{"id":5200,"name":"消防员山姆","original_name":"Sam Tân","first_air_date":"1987-11-17","poster_path":"/fs.jpg","vote_count":120}]}`))
+				}
+			default:
+				_, _ = w.Write([]byte(`{"results":[]}`))
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer fakeTMDB.Close()
+
+	gw, err := NewServer(Options{
+		DBPath:         ":memory:",
+		AdminToken:     "enh-admin",
+		TMDBAPIBase:    fakeTMDB.URL + "/3",
+		TMDBHTTPClient: fakeTMDB.Client(),
+		TMDBFetchDelay: 2 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	defer gw.Close()
+	ts := httptest.NewServer(gw.Handler())
+	defer ts.Close()
+
+	_, nodeToken := registerTestNode(t, ts.URL, "enh-admin", "NAS-Enh")
+	adminHeaders := map[string]string{"X-Admin-Token": "enh-admin"}
+
+	makeSHA := func(ch string) string { return strings.Repeat(ch, 40) }
+	shaBWC2020 := makeSHA("A")
+	shaBWC2023 := makeSHA("B")
+	shaBW := makeSHA("C")
+	shaHandsUp := makeSHA("D")
+	sha1917 := makeSHA("E")
+	sha007 := makeSHA("F")
+	shaRiki := makeSHA("1")
+	shaShameless := makeSHA("2")
+	shaGrowing := makeSHA("3")
+	shaXYJ := makeSHA("4")
+	shaLoveMonster := makeSHA("5")
+	shaFiremanSam := makeSHA("6")
+	shaNoiseSnooker := makeSHA("7")
+	shaNoiseDigits := makeSHA("8")
+	shaNoiseSeason := makeSHA("9")
+	shaNoiseYT := makeSHA("0")
+
+	upsertNodeResources(t, ts.URL, nodeToken, []hexpoolproto.ResourceMetadata{
+		// Rule 2 local inheritance seed + later season unmatched
+		{SHA1: shaBWC2020, FileName: "我是不白吃.S01E01.mp4", FileSize: 100, MediaType: "tv", TMDBID: 121380, TMDBTitle: "我是不白吃", TMDBYear: 2020, Season: 1, Episode: 1},
+		{SHA1: shaBWC2023, FileName: "我是不白吃.S03E01.mp4", FileSize: 100, MediaType: "tv", TMDBID: 0, TMDBTitle: "我是不白吃", TMDBYear: 2023, Season: 3, Episode: 1},
+		// Rule 1 & 2 & 3 & 4 TMDB search cases
+		{SHA1: shaBW, FileName: "黑寡妇.2021.mkv", FileSize: 100, MediaType: "movie", TMDBID: 0, TMDBTitle: "黑寡妇", TMDBYear: 2021},
+		{SHA1: shaHandsUp, FileName: "举起手来.2003.mkv", FileSize: 100, MediaType: "movie", TMDBID: 0, TMDBTitle: "举起手来！", TMDBYear: 2003},
+		{SHA1: sha1917, FileName: "1917.2019.mkv", FileSize: 100, MediaType: "movie", TMDBID: 0, TMDBTitle: "1917 2019", TMDBYear: 1917},
+		{SHA1: sha007, FileName: "007之霹雳弹.1965.mkv", FileSize: 100, MediaType: "movie", TMDBID: 0, TMDBTitle: "007之霹雳弹", TMDBYear: 1965},
+		{SHA1: shaRiki, FileName: "瑞奇宝宝.S05E01.mp4", FileSize: 100, MediaType: "tv", TMDBID: 0, TMDBTitle: "瑞奇宝宝", TMDBYear: 2023, Season: 5, Episode: 1},
+		{SHA1: shaShameless, FileName: "无耻之徒.美版.S01E01.mkv", FileSize: 100, MediaType: "tv", TMDBID: 0, TMDBTitle: "无耻之徒 美版", TMDBYear: 2011, Season: 1, Episode: 1},
+		{SHA1: shaGrowing, FileName: "少年派2.S02E01.mkv", FileSize: 100, MediaType: "tv", TMDBID: 0, TMDBTitle: "少年派2 Growing Pain", TMDBYear: 2022, Season: 2, Episode: 1},
+		{SHA1: shaXYJ, FileName: "西游记.1999.E01.mkv", FileSize: 100, MediaType: "tv", TMDBID: 0, TMDBTitle: "西游记（1999年动画版）", TMDBYear: 1999, Season: 1, Episode: 1},
+		{SHA1: shaLoveMonster, FileName: "LoveMonster.E01.mp4", FileSize: 100, MediaType: "tv", TMDBID: 0, TMDBTitle: "BBC情感教育启蒙动画《小怪兽阿蒙 Love Monster 1-3季 》", TMDBYear: 0, Season: 1, Episode: 1},
+		{SHA1: shaFiremanSam, FileName: "FiremanSam.E01.mp4", FileSize: 100, MediaType: "tv", TMDBID: 0, TMDBTitle: "Fireman Sam", TMDBYear: 0, Season: 1, Episode: 1},
+		// Rule 5 non-TMDB noise fast-skip cases
+		{SHA1: shaNoiseSnooker, FileName: "snooker.mp4", FileSize: 100, MediaType: "movie", TMDBID: 0, TMDBTitle: "丁俊晖VS瓦菲 23赛季斯诺克锦标赛", TMDBYear: 0},
+		{SHA1: shaNoiseDigits, FileName: "03.mp4", FileSize: 100, MediaType: "tv", TMDBID: 0, TMDBTitle: "03", TMDBYear: 0, Season: 1, Episode: 3},
+		{SHA1: shaNoiseSeason, FileName: "s4.mp4", FileSize: 100, MediaType: "tv", TMDBID: 0, TMDBTitle: "第四季", TMDBYear: 0, Season: 4, Episode: 1},
+		{SHA1: shaNoiseYT, FileName: "yt.mp4", FileSize: 100, MediaType: "movie", TMDBID: 0, TMDBTitle: "2012-04-16 Math Antics - Factoring 0NvLtTwnUHs", TMDBYear: 2012},
+	})
+
+	// Seed a stale v1 not_found cache entry and reset resolver version to "1" to verify v2 auto-upgrade clears it once.
+	_ = gw.upsertSetting(settingKeyTMDBResolverVer, "1")
+	gw.saveTMDBSearchCacheEntry(&GatewayTMDBSearchCache{
+		MediaType: "movie",
+		NormTitle: "黑寡妇",
+		RawTitle:  "黑寡妇",
+		TMDBYear:  2021,
+		Status:    "not_found",
+		FetchedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	})
+	gw.maybeUpgradeTMDBResolverCache()
+
+	// Configure TMDB API key -> runs local inheritance + enhanced background resolver.
+	resp, data := doJSONReq(t, http.MethodPut, ts.URL+"/hexpool/admin/api/settings/tmdb", map[string]any{
+		"api_key":  secretKey,
+		"api_base": fakeTMDB.URL + "/3",
+	}, adminHeaders)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("put tmdb settings failed: %d %s", resp.StatusCode, string(data))
+	}
+
+	if !waitForCondition(t, 5*time.Second, func() bool {
+		_, d := doJSONReq(t, http.MethodGet, ts.URL+"/hexpool/admin/api/settings/tmdb", nil, adminHeaders)
+		var v tmdbSettingsView
+		_ = json.Unmarshal(d, &v)
+		return v.UnmatchedFiles == 4 && v.ResolverMatched == 10 && v.ResolverNotFound == 4 && !v.ResolverRunning
+	}) {
+		_, d := doJSONReq(t, http.MethodGet, ts.URL+"/hexpool/admin/api/settings/tmdb", nil, adminHeaders)
+		t.Fatalf("enhanced resolver did not reach expected state: %s", string(d))
+	}
+
+	// Verify zero HTTP requests were sent for unambiguous non-TMDB noise!
+	if noiseQueries.Load() != 0 {
+		t.Fatalf("expected 0 TMDB HTTP calls for skipped noise, got %d", noiseQueries.Load())
+	}
+
+	wantIDs := map[string]int{
+		shaBWC2023:      121380,
+		shaBW:           497698,
+		shaHandsUp:      32645,
+		sha1917:         530915,
+		sha007:          660,
+		shaRiki:         92241,
+		shaShameless:    34307,
+		shaGrowing:      90441,
+		shaXYJ:          84623,
+		shaLoveMonster:  98111,
+		shaFiremanSam:   5200,
+		shaNoiseSnooker: 0,
+		shaNoiseDigits:  0,
+		shaNoiseSeason:  0,
+		shaNoiseYT:      0,
+	}
+	for sha, want := range wantIDs {
+		var r GatewayResource
+		if err := gw.db.Where("sha1 = ?", sha).First(&r).Error; err != nil {
+			t.Fatalf("query resource %s: %v", sha[:6], err)
+		}
+		if r.TMDBID != want {
+			t.Fatalf("resource %q (%s): expected tmdb_id=%d, got %d", r.TMDBTitle, sha[:6], want, r.TMDBID)
+		}
+	}
+
+	// Verify Fireman Sam preserved zh-CN title ("消防员山姆") in poster wall cache!
+	var fsCache GatewayTMDBCache
+	if err := gw.db.Where("media_type = ? AND tmdb_id = ?", "tv", 5200).First(&fsCache).Error; err != nil {
+		t.Fatalf("query Fireman Sam cache: %v", err)
+	}
+	if fsCache.Title != "消防员山姆" {
+		t.Fatalf("expected zh-CN cached title 消防员山姆 for Fireman Sam, got %q", fsCache.Title)
+	}
+}
