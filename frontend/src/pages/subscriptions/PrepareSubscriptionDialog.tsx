@@ -100,7 +100,8 @@ export default function PrepareSubscriptionDialog({
       ...DEFAULT_SMART_POLICY,
       ...(prepareData.smart_policy || {}),
     })
-    setSeasons(prepareData.seasons.map(s => s.season_number))
+    // 第 0 季（特别篇 / Specials）默认不自动勾选，供用户按需手动点选
+    setSeasons(prepareData.seasons.map(s => s.season_number).filter(n => n > 0))
     setFollowFuture(prepareData.kind === "tv")
     setUpgradeEnabled(prepareData.smart_policy?.allow_upgrade ?? true)
     const resolvedDefault = resolveDefaultStorageOption(storages, prepareData.default_storage_id)

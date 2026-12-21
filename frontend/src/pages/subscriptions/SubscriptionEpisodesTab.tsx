@@ -70,7 +70,7 @@ export function SubscriptionEpisodesTab({
           {detail.pending_hints.map(hint => (
             <div key={hint.season_number} className="flex flex-wrap items-center justify-between gap-2">
               <span>
-                第 {hint.season_number} 季 TMDB 仅录 {hint.known_count} 集，候选资源已出现第 {hint.suggested} 集
+                {hint.season_number === 0 ? "特别篇（S00）" : `第 ${hint.season_number} 季`} TMDB 仅录 {hint.known_count} 集，候选资源已出现第 {hint.suggested} 集
               </span>
               <div className="flex items-center gap-1.5">
                 <Button size="xs" onClick={() => void onEpisodeFloor(detail.id, hint.season_number, hint.suggested, false)}>
@@ -127,7 +127,11 @@ export function SubscriptionEpisodesTab({
             {groupedWanted.map(([seasonNum, items]) => (
               <div key={seasonNum} className="space-y-1.5 rounded-xl border border-border/70 bg-background/60 p-2.5">
                 <div className="text-xs font-medium text-foreground">
-                  {detail.kind === "movie" ? "电影本体" : `第 ${seasonNum} 季`}（
+                  {detail.kind === "movie"
+                    ? "电影本体"
+                    : seasonNum === 0
+                      ? "第 0 季 · 特别篇"
+                      : `第 ${seasonNum} 季`}（
                   {items.filter(i => i.in_scope && i.status === "fulfilled").length}/
                   {items.filter(i => i.in_scope).length}）
                 </div>

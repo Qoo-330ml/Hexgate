@@ -1925,7 +1925,7 @@ func matchDownloaderFilesToWantedWithHint(media *database.MediaItem, files []vfs
 		}
 		p := matcher.ParseCandidate(matcher.CandidateInput{Title: f.Name})
 		sn := p.Season
-		if sn <= 0 {
+		if !p.SeasonExplicit && sn <= 0 {
 			if seasonHint > 0 {
 				sn = seasonHint
 			} else if singleSeason > 0 {

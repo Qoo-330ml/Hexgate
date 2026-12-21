@@ -113,7 +113,7 @@ func resolveActivePartsByUnit(
 				continue
 			}
 			sn := pf.Season
-			if sn <= 0 {
+			if !pf.SeasonExplicit && sn <= 0 {
 				if sc.parsed.Season > 0 {
 					sn = sc.parsed.Season
 				} else if singleSeason > 0 {

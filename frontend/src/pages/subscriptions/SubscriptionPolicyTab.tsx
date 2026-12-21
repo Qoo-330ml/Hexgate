@@ -90,15 +90,21 @@ export function SubscriptionPolicyTab({
     }
     const seasonSet = new Map<number, PrepareSeasonSummary>()
     for (const sn of detail.seasons || []) {
-      if (sn > 0) {
-        seasonSet.set(sn, { season_number: sn, name: `第 ${sn} 季`, episode_count: 0, aired_count: 0, emby_owned: 0 })
+      if (sn >= 0) {
+        seasonSet.set(sn, {
+          season_number: sn,
+          name: sn === 0 ? "特别篇" : `第 ${sn} 季`,
+          episode_count: 0,
+          aired_count: 0,
+          emby_owned: 0,
+        })
       }
     }
     for (const w of detail.wanted_items || []) {
-      if (w.season_number <= 0) continue
+      if (w.season_number < 0) continue
       const existing = seasonSet.get(w.season_number) || {
         season_number: w.season_number,
-        name: `第 ${w.season_number} 季`,
+        name: w.season_number === 0 ? "特别篇" : `第 ${w.season_number} 季`,
         episode_count: 0,
         aired_count: 0,
         emby_owned: 0,

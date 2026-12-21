@@ -34,17 +34,24 @@ export function SeasonChipsPicker({
   label?: string
 }) {
   if (seasons.length === 0) return null
-  const allNums = seasons.map(s => s.season_number)
-  const latestNum = allNums[allNums.length - 1]
+  const allNums = seasons.map(s => s.season_number).sort((a, b) => a - b)
+  const regularNums = allNums.filter(n => n > 0)
+  const hasSpecials = allNums.includes(0)
+  const latestNum = regularNums.length > 0 ? regularNums[regularNums.length - 1] : allNums[allNums.length - 1]
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-xs font-medium text-foreground">{label}</span>
         <div className="flex items-center gap-1.5">
-          <Button type="button" size="xs" variant="outline" onClick={() => onChange([...allNums].sort((a, b) => a - b))}>
+          {hasSpecials && regularNums.length > 0 && (
+            <Button type="button" size="xs" variant="outline" onClick={() => onChange([...regularNums])}>
+              仅正片季
+            </Button>
+          )}
+          <Button type="button" size="xs" variant="outline" onClick={() => onChange([...allNums])}>
             全选
           </Button>
-          <Button type="button" size="xs" variant="outline" onClick={() => onChange(latestNum ? [latestNum] : [])}>
+          <Button type="button" size="xs" variant="outline" onClick={() => onChange(latestNum !== undefined ? [latestNum] : [])}>
             仅最新季
           </Button>
           <Button type="button" size="xs" variant="ghost" onClick={() => onChange([])}>
@@ -55,6 +62,7 @@ export function SeasonChipsPicker({
       <div className="flex flex-wrap gap-2">
         {seasons.map(s => {
           const active = selected.includes(s.season_number)
+          const defaultLabel = s.season_number === 0 ? "特别篇" : `第 ${s.season_number} 季`
           return (
             <button
               key={s.season_number}
@@ -74,7 +82,7 @@ export function SeasonChipsPicker({
               )}
             >
               <div className="font-medium">
-                S{String(s.season_number).padStart(2, "0")} · {s.name || `第 ${s.season_number} 季`}
+                S{String(s.season_number).padStart(2, "0")} · {s.name || defaultLabel}
               </div>
               <div className="text-[10px] text-muted-foreground">
                 共 {s.episode_count} 集 · Emby 已有 {s.emby_owned} 集

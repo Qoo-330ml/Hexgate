@@ -67,19 +67,19 @@ func ComputeExpectedUnits(
 
 	seasonMap := make(map[int]database.MediaSeason, len(seasons))
 	for _, sc := range seasons {
-		if sc.SeasonNumber > 0 {
+		if sc.SeasonNumber >= 0 {
 			seasonMap[sc.SeasonNumber] = sc
 		}
 	}
 
 	targetSeasons := make(map[int]bool)
 	for _, sn := range selectedSeasons {
-		if sn > 0 {
+		if sn >= 0 {
 			targetSeasons[sn] = true
 		}
 	}
-	// If followFuture is enabled and no explicit seasons selected, include any season with future/unaired episodes
-	// or the latest airing season.
+	// If followFuture is enabled, include any regular season (Season > 0) with future/unaired episodes
+	// or the latest airing season. Season 0 (Specials) is strictly opt-in and never auto-pulled.
 	if followFuture {
 		todayStr := today.Format("2006-01-02")
 		for _, sc := range seasons {
@@ -100,11 +100,11 @@ func ComputeExpectedUnits(
 	}
 	// Always include seasons explicitly given a floor.
 	for sn, fl := range floors {
-		if sn > 0 && fl > 0 {
+		if sn >= 0 && fl > 0 {
 			targetSeasons[sn] = true
 		}
 	}
-	// If still empty for a TV show, default to all known seasons > 0.
+	// If still empty for a TV show, default to all known regular seasons > 0 (never auto-include Season 0).
 	if len(targetSeasons) == 0 && len(selectedSeasons) == 0 && !followFuture {
 		for _, sc := range seasons {
 			if sc.SeasonNumber > 0 {
@@ -487,7 +487,7 @@ func PendingEpisodeHints(sub *database.Subscription, seasons []database.MediaSea
 
 // RecordEpisodeEvidence records observed episode numbers higher than TMDB without mutating E automatically.
 func (s *Service) RecordEpisodeEvidence(subscriptionID uint, seasonNumber, siteEp int, siteTitle string, doubanCount int) error {
-	if seasonNumber <= 0 || (siteEp <= 0 && doubanCount <= 0) {
+	if seasonNumber < 0 || (siteEp <= 0 && doubanCount <= 0) {
 		return nil
 	}
 	sub, err := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, subscriptionID)
@@ -534,7 +534,7 @@ func (s *Service) RecordEpisodeEvidence(subscriptionID uint, seasonNumber, siteE
 
 // ApplyEpisodeFloor either confirms a user-approved floor (expanding placeholder wanted items) or dismisses the hint.
 func (s *Service) ApplyEpisodeFloor(subscriptionID uint, seasonNumber, floor int, dismiss bool) (*SubscriptionDetail, error) {
-	if seasonNumber <= 0 {
+	if seasonNumber < 0 {
 		return nil, fmt.Errorf("无效季号")
 	}
 	sub, err := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, subscriptionID)
@@ -603,7 +603,7 @@ func seasonKnownMax(seasons []database.MediaSeason) map[int]int {
 				m = ep.Number
 			}
 		}
-		if sc.SeasonNumber > 0 {
+		if sc.SeasonNumber >= 0 {
 			out[sc.SeasonNumber] = m
 		}
 	}

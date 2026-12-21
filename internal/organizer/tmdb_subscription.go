@@ -304,7 +304,10 @@ func (c *TMDBClient) FetchSubscriptionDetails(ctx context.Context, kind string, 
 
 	if kind == "tv" {
 		for _, s := range raw.Seasons {
-			if s.SeasonNumber <= 0 {
+			if s.SeasonNumber < 0 {
+				continue
+			}
+			if s.SeasonNumber == 0 && s.EpisodeCount <= 0 {
 				continue
 			}
 			det.Seasons = append(det.Seasons, TMDBSubscriptionSeason{

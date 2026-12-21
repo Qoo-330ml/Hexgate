@@ -159,11 +159,14 @@ func applySeasonFallback(node *treeNode, parsed ParsedName, mediaContext MediaCo
 	fileName := nodeNameOrEmpty(node)
 	dirSeason, hasDirSeason := ancestorSeasonDirNumber(node)
 	if !parsed.SeasonExplicit && !hasExplicitSeasonMarker(fileName) {
-		if hasDirSeason && dirSeason > 0 {
+		if hasDirSeason && dirSeason >= 0 {
 			parsed.Season = dirSeason
 			parsed.SeasonExplicit = true
-		} else if mediaContext.SeasonNumber != nil && *mediaContext.SeasonNumber > 0 && parsed.Season <= 1 {
+		} else if mediaContext.SeasonNumber != nil && *mediaContext.SeasonNumber >= 0 && parsed.Season <= 1 {
 			parsed.Season = *mediaContext.SeasonNumber
+			if *mediaContext.SeasonNumber == 0 {
+				parsed.SeasonExplicit = true
+			}
 		}
 	}
 	if hasDirSeason || mediaContext.MediaType == "tv" {
@@ -219,18 +222,23 @@ func validateLockedPlanTree(root *treeNode, mediaExts map[string]bool, mediaCont
 			return newMediaContextError(MediaErrorEpisodeParse, "剧集订阅资源无法解析季集编号: %s", video.Name)
 		}
 		validEpisodes++
-		// 季 0（S00）与集 0（E00）是特典/先导，不属于订阅的正片季与集数范围，
-		// 只校验身份，不参与季号与起始集比对，避免整批被拒。
+		// 订阅正片季（SeasonNumber > 0）时，同包附带的 S00 特典不参与季号冲突拦截，避免整批被拒；
+		// 订阅第 0 季（SeasonNumber == 0）时，显式正片季（S01+）则视为季号不一致。
 		// 仅当文件名或直系季目录包含显式季标时才做季号冲突校验，
-		// 避免无季标文件（如 EP01.mkv 默认 Season=1, SeasonExplicit=false）在订阅第 2 季+时被误拒。
-		effectiveSeason := 0
-		if parsed.SeasonExplicit && parsed.Season > 0 {
+		// 避免无季标文件（如 EP01.mkv 默认 Season=1, SeasonExplicit=false）在订阅第 2 季+或 S00 时被误拒。
+		effectiveSeason := -1
+		if parsed.SeasonExplicit && parsed.Season >= 0 {
 			effectiveSeason = parsed.Season
-		} else if dirSeason, ok := ancestorSeasonDirNumber(video); ok && dirSeason > 0 {
+		} else if dirSeason, ok := ancestorSeasonDirNumber(video); ok && dirSeason >= 0 {
 			effectiveSeason = dirSeason
 		}
-		if effectiveSeason > 0 && mediaContext.SeasonNumber != nil && *mediaContext.SeasonNumber > 0 && effectiveSeason != *mediaContext.SeasonNumber {
-			return newMediaContextError(MediaErrorIdentity, "文件 %s 的季号 S%02d 与订阅季号 S%02d 不一致", video.Name, effectiveSeason, *mediaContext.SeasonNumber)
+		if effectiveSeason >= 0 && mediaContext.SeasonNumber != nil && *mediaContext.SeasonNumber >= 0 {
+			if *mediaContext.SeasonNumber > 0 && effectiveSeason > 0 && effectiveSeason != *mediaContext.SeasonNumber {
+				return newMediaContextError(MediaErrorIdentity, "文件 %s 的季号 S%02d 与订阅季号 S%02d 不一致", video.Name, effectiveSeason, *mediaContext.SeasonNumber)
+			}
+			if *mediaContext.SeasonNumber == 0 && effectiveSeason > 0 {
+				return newMediaContextError(MediaErrorIdentity, "文件 %s 的季号 S%02d 与订阅季号 S%02d 不一致", video.Name, effectiveSeason, *mediaContext.SeasonNumber)
+			}
 		}
 		if parsed.Episode > 0 && mediaContext.StartEpisodeNumber > 0 && parsed.Episode < mediaContext.StartEpisodeNumber {
 			return newMediaContextError(MediaErrorIdentity, "文件 %s 的集号 E%02d 早于订阅起始集 E%02d", video.Name, parsed.Episode, mediaContext.StartEpisodeNumber)

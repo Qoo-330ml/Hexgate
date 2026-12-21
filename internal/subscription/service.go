@@ -1487,11 +1487,15 @@ func (s *Service) buildSeasonSummaries(media *database.MediaItem, seasons []data
 	todayStr := s.now().Format("2006-01-02")
 	seasonSummaries := make([]PrepareSeasonSummary, 0, len(seasons))
 	for _, sc := range seasons {
-		if sc.SeasonNumber <= 0 {
+		if sc.SeasonNumber < 0 {
+			continue
+		}
+		eps := parseSeasonEpisodes(sc.EpisodesJSON)
+		if sc.SeasonNumber == 0 && sc.EpisodeCount <= 0 && len(eps) == 0 {
 			continue
 		}
 		aired := 0
-		for _, ep := range parseSeasonEpisodes(sc.EpisodesJSON) {
+		for _, ep := range eps {
 			if ep.AirDate != "" && ep.AirDate <= todayStr {
 				aired++
 			}
@@ -1646,7 +1650,7 @@ func buildSmartExplanation(media *database.MediaItem, pol matcher.SmartPolicy) s
 func buildEpisodeNameMap(seasons []database.MediaSeason) map[unitKey]string {
 	out := make(map[unitKey]string)
 	for _, sc := range seasons {
-		if sc.SeasonNumber <= 0 {
+		if sc.SeasonNumber < 0 {
 			continue
 		}
 		for _, ep := range parseSeasonEpisodes(sc.EpisodesJSON) {

@@ -111,10 +111,10 @@ func collectReleaseFactsWithCtx(
 			continue
 		}
 		candSeason := parsed.Season
-		if candSeason <= 0 {
+		if !parsed.SeasonExplicit && candSeason <= 0 {
 			candSeason = 1
 		}
-		if seasonNumber > 0 && candSeason != seasonNumber {
+		if seasonNumber >= 0 && candSeason != seasonNumber {
 			continue
 		}
 		idMatch := matcher.MatchPreparedIdentity(prepIdent, candIn, parsed)

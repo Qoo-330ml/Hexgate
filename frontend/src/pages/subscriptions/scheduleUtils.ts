@@ -105,7 +105,7 @@ export function formatShortAirDate(dateStr: string, todayStr: string): string {
 
 export function formatEpisodeLabel(kind: string, season: number, episode: number): string {
   if (kind === "movie") return "正片"
-  if (season > 0 && episode > 0) {
+  if (season >= 0 && episode > 0) {
     return `S${pad2(season)}E${pad2(episode)}`
   }
   if (episode > 0) return `E${pad2(episode)}`
@@ -182,7 +182,7 @@ export function formatEpisodeRangeLabel(
   const head = sorted[0]
   const tail = sorted[sorted.length - 1]
   const sameSeason = sorted.every(it => it.season_number === head.season_number)
-  if (sameSeason && head.season_number > 0 && head.episode_number > 0) {
+  if (sameSeason && head.season_number >= 0 && head.episode_number > 0) {
     let contiguous = true
     for (let i = 1; i < sorted.length; i++) {
       if (sorted[i].episode_number !== sorted[i - 1].episode_number + 1) {

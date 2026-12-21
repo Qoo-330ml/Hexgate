@@ -922,7 +922,7 @@ func (s *Service) processLocalTVFile(ctx context.Context, tmdb *TMDBClient, task
 	}
 	season := parsed.Season
 	if !parsed.SeasonExplicit && !hasExplicitSeasonMarker(file.Name) {
-		if hint := localMediaHintFromContext(ctx); hint != nil && hint.effectiveContext().SeasonNumber != nil && *hint.effectiveContext().SeasonNumber > 0 && season <= 1 {
+		if hint := localMediaHintFromContext(ctx); hint != nil && hint.effectiveContext().SeasonNumber != nil && *hint.effectiveContext().SeasonNumber >= 0 && season <= 1 {
 			season = *hint.effectiveContext().SeasonNumber
 		} else if season <= 0 {
 			season = 1
@@ -1110,9 +1110,10 @@ func (s *Service) processLocalTVDir(ctx context.Context, tmdb *TMDBClient, task 
 	catPath := categoryDestPath(task.TVDestPath, match, tvPolicy)
 	showDir := filepath.Join(catPath, baseName)
 
-	var hintSeason int
-	if hint != nil && hint.effectiveContext().SeasonNumber != nil && *hint.effectiveContext().SeasonNumber > 0 {
-		hintSeason = *hint.effectiveContext().SeasonNumber
+	var hintSeason *int
+	if hint != nil && hint.effectiveContext().SeasonNumber != nil && *hint.effectiveContext().SeasonNumber >= 0 {
+		v := *hint.effectiveContext().SeasonNumber
+		hintSeason = &v
 	}
 	seasonVideoMap := make(map[int][]localFileEntry)
 	for _, v := range videos {
@@ -1120,8 +1121,8 @@ func (s *Service) processLocalTVDir(ctx context.Context, tmdb *TMDBClient, task 
 		season := vParsed.Season
 		// 只有完全没有季标记时才回退到锁定季或第 1 季；显式 S00 属于特典季，要保留 0。
 		if !vParsed.SeasonExplicit && !hasExplicitSeasonMarker(v.Name) {
-			if hintSeason > 0 && season <= 1 {
-				season = hintSeason
+			if hintSeason != nil && season <= 1 {
+				season = *hintSeason
 			} else if season <= 0 {
 				season = 1
 			}
