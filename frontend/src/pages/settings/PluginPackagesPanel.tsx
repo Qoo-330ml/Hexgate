@@ -897,7 +897,7 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
                     setInspectResult(null)
                     setUrlConflict(null)
                   }}
-                  placeholder="https://example.com/plugins/manifest.json 或 .tar.gz 直链"
+                  placeholder="https://example.com/registry.json（支持 https://<token>@... 或 ?token=... 免填 Header）"
                   className="text-xs"
                 />
                 <Button
@@ -916,7 +916,7 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
 
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1">
-                <Label className="text-xs">私有仓库认证 Header（可选，不保存）</Label>
+                <Label className="text-xs">私有仓库认证 Header（可选，链接自带 Token 时可留空）</Label>
                 <Input
                   type="password"
                   value={remoteAuth}

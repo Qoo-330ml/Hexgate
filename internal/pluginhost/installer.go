@@ -10,6 +10,7 @@ import (
 	"debug/elf"
 	"debug/macho"
 	"debug/pe"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -334,6 +335,89 @@ func validateRemotePluginURL(raw string) (*neturl.URL, error) {
 	return u, nil
 }
 
+func isTokenQueryParam(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "token", "access_token", "private_token", "auth_token":
+		return true
+	default:
+		return false
+	}
+}
+
+func isGitHubHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if idx := strings.LastIndex(h, ":"); idx > 0 {
+		h = h[:idx]
+	}
+	return h == "raw.githubusercontent.com" || h == "github.com" || h == "api.github.com"
+}
+
+// extractRemoteURLAndAuth parses optional embedded credentials from a remote plugin URL
+// (userinfo such as https://<token>@host/path, https://bearer:<token>@host/path,
+// https://user:pass@host/path, or query params ?token=/access_token=/private_token=/auth_token=).
+// It returns:
+//   - requestURL: URL sent on the wire (userinfo always stripped; GitHub token query params stripped)
+//   - sanitizedURL: credential-free URL safe to display and persist in installed.json
+//   - effectiveAuth: explicitAuthHeader if set, otherwise derived from URL credentials
+func extractRemoteURLAndAuth(rawURL, explicitAuthHeader string) (requestURL, sanitizedURL, effectiveAuth string, err error) {
+	u, err := validateRemotePluginURL(rawURL)
+	if err != nil {
+		return "", "", "", err
+	}
+
+	effectiveAuth = strings.TrimSpace(explicitAuthHeader)
+
+	reqU := *u
+	reqU.User = nil
+	sanU := *u
+	sanU.User = nil
+
+	if u.User != nil && effectiveAuth == "" {
+		user := strings.TrimSpace(u.User.Username())
+		pass, hasPass := u.User.Password()
+		pass = strings.TrimSpace(pass)
+		switch {
+		case (!hasPass || pass == "") && user != "":
+			effectiveAuth = "Bearer " + user
+		case hasPass && pass != "":
+			switch strings.ToLower(user) {
+			case "", "bearer", "token", "x-access-token", "oauth2", "pat", "gh", "github":
+				effectiveAuth = "Bearer " + pass
+			default:
+				effectiveAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
+			}
+		}
+	}
+
+	if q := u.Query(); len(q) > 0 {
+		sanQ := neturl.Values{}
+		reqQ := neturl.Values{}
+		stripReqToken := isGitHubHost(u.Host)
+		for k, vals := range q {
+			if isTokenQueryParam(k) {
+				if effectiveAuth == "" {
+					for _, v := range vals {
+						if tv := strings.TrimSpace(v); tv != "" {
+							effectiveAuth = "Bearer " + tv
+							break
+						}
+					}
+				}
+				if !stripReqToken {
+					reqQ[k] = vals
+				}
+				continue
+			}
+			sanQ[k] = vals
+			reqQ[k] = vals
+		}
+		sanU.RawQuery = sanQ.Encode()
+		reqU.RawQuery = reqQ.Encode()
+	}
+
+	return reqU.String(), sanU.String(), effectiveAuth, nil
+}
+
 func applyOptionalAuthHeader(req *http.Request, authHeader string) {
 	raw := strings.TrimSpace(authHeader)
 	if raw == "" {
@@ -415,7 +499,11 @@ func (m *Manager) ListPackages(ctx context.Context, categoryFilter string) Packa
 
 // InspectURL probes a remote plugin URL to classify it as a single manifest, registry index, or direct artifact.
 func (m *Manager) InspectURL(ctx context.Context, opts InstallOptions) (*InspectURLResult, error) {
-	u, err := validateRemotePluginURL(opts.URL)
+	reqURL, sanitizedURL, effectiveAuth, err := extractRemoteURLAndAuth(opts.URL, opts.AuthHeader)
+	if err != nil {
+		return nil, err
+	}
+	u, err := neturl.Parse(sanitizedURL)
 	if err != nil {
 		return nil, err
 	}
@@ -424,13 +512,13 @@ func (m *Manager) InspectURL(ctx context.Context, opts InstallOptions) (*Inspect
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "Hexgate-PluginInstaller/1.0")
 	req.Header.Set("Accept", "application/json, application/octet-stream, */*")
-	applyOptionalAuthHeader(req, opts.AuthHeader)
+	applyOptionalAuthHeader(req, effectiveAuth)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -589,7 +677,13 @@ func (m *Manager) InstallFromURL(ctx context.Context, opts InstallOptions) (*Ins
 	if !PluginInstallEnabled() {
 		return nil, fmt.Errorf("当前环境已禁用在线插件安装（HEXGATE_ALLOW_PLUGIN_INSTALL=false）")
 	}
-	inspected, err := m.InspectURL(ctx, opts)
+	reqURL, _, effectiveAuth, err := extractRemoteURLAndAuth(opts.URL, opts.AuthHeader)
+	if err != nil {
+		return nil, err
+	}
+	effectiveOpts := opts
+	effectiveOpts.AuthHeader = effectiveAuth
+	inspected, err := m.InspectURL(ctx, effectiveOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -616,7 +710,7 @@ func (m *Manager) InstallFromURL(ctx context.Context, opts InstallOptions) (*Ins
 		if targetEntry == nil {
 			return nil, fmt.Errorf("仓库索引中未找到插件: %s", targetID)
 		}
-		subOpts := opts
+		subOpts := effectiveOpts
 		subOpts.URL = targetEntry.ManifestURL
 		subOpts.PluginID = ""
 		return m.InstallFromURL(ctx, subOpts)
@@ -636,7 +730,7 @@ func (m *Manager) InstallFromURL(ctx context.Context, opts InstallOptions) (*Ins
 		installMethod = "manifest_url"
 
 	case "artifact":
-		downloadURL = inspected.URL
+		downloadURL = reqURL
 		expectedSHA256 = strings.TrimSpace(opts.ExpectedSHA256)
 		sourceURL = inspected.URL
 		installMethod = "url"
@@ -646,12 +740,16 @@ func (m *Manager) InstallFromURL(ctx context.Context, opts InstallOptions) (*Ins
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+	dlReqURL, _, dlAuth, err := extractRemoteURLAndAuth(downloadURL, effectiveAuth)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlReqURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "Hexgate-PluginInstaller/1.0")
-	applyOptionalAuthHeader(req, opts.AuthHeader)
+	applyOptionalAuthHeader(req, dlAuth)
 
 	resp, err := client.Do(req)
 	if err != nil {

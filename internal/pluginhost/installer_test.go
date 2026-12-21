@@ -317,3 +317,151 @@ func TestPluginInstallerUploadManifestUpgradeAndUninstall(t *testing.T) {
 		t.Fatalf("expected builtin v1.0.0 after uninstall, got mf=%+v err=%v", mfAfter, err)
 	}
 }
+
+func TestExtractRemoteURLAndAuth(t *testing.T) {
+	t.Run("userinfo single token", func(t *testing.T) {
+		reqU, sanU, auth, err := extractRemoteURLAndAuth("https://github_pat_secret@raw.githubusercontent.com/org/repo/dist/registry.json", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		wantClean := "https://raw.githubusercontent.com/org/repo/dist/registry.json"
+		if reqU != wantClean || sanU != wantClean {
+			t.Fatalf("reqU=%q sanU=%q, want %q", reqU, sanU, wantClean)
+		}
+		if auth != "Bearer github_pat_secret" {
+			t.Fatalf("auth=%q, want Bearer github_pat_secret", auth)
+		}
+	})
+
+	t.Run("userinfo bearer sentinel and basic auth", func(t *testing.T) {
+		_, sanU, auth, err := extractRemoteURLAndAuth("https://bearer:tok_abc@example.com/manifest.json", "")
+		if err != nil || sanU != "https://example.com/manifest.json" || auth != "Bearer tok_abc" {
+			t.Fatalf("bearer sentinel failed: sanU=%q auth=%q err=%v", sanU, auth, err)
+		}
+		_, sanU2, auth2, err := extractRemoteURLAndAuth("https://alice:s3cr3t@example.com/manifest.json", "")
+		if err != nil || sanU2 != "https://example.com/manifest.json" || !strings.HasPrefix(auth2, "Basic ") {
+			t.Fatalf("basic auth failed: sanU=%q auth=%q err=%v", sanU2, auth2, err)
+		}
+	})
+
+	t.Run("query token stripped on github and sanitized everywhere", func(t *testing.T) {
+		reqU, sanU, auth, err := extractRemoteURLAndAuth("https://raw.githubusercontent.com/org/repo/dist/registry.json?token=ghp_999&v=1", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if reqU != "https://raw.githubusercontent.com/org/repo/dist/registry.json?v=1" {
+			t.Fatalf("expected github token param stripped from reqU, got %q", reqU)
+		}
+		if sanU != "https://raw.githubusercontent.com/org/repo/dist/registry.json?v=1" {
+			t.Fatalf("expected token param stripped from sanU, got %q", sanU)
+		}
+		if auth != "Bearer ghp_999" {
+			t.Fatalf("auth=%q, want Bearer ghp_999", auth)
+		}
+	})
+}
+
+func TestInstallerURLWithEmbeddedTokenAuth(t *testing.T) {
+	ctx := context.Background()
+	binPath := buildTestSourcePluginBinary(t, "tokdemo", "1.2.3")
+	bin, err := os.ReadFile(binPath)
+	if err != nil {
+		t.Fatalf("read test plugin: %v", err)
+	}
+	tgz := makeTarGzBytes(t, "hexgate-source-tokdemo", bin)
+	sum := sha256Hex(tgz)
+	const wantSecret = "ghp_embed_token_test_123"
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+wantSecret {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/registry.json":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(PluginRegistryIndex{
+				Schema: PluginRegistrySchemaV1,
+				Name:   "Auth Test Registry",
+				Plugins: []PluginRegistryEntry{
+					{
+						ID:          "tokdemo",
+						Category:    "source",
+						DisplayName: "Token Demo",
+						Version:     "1.2.3",
+						ManifestURL: "./tokdemo/manifest.json",
+					},
+				},
+			})
+		case "/tokdemo/manifest.json":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(PluginPackageManifest{
+				Schema:      PluginPackageSchemaV1,
+				ID:          "tokdemo",
+				Category:    "source",
+				DisplayName: "Token Demo",
+				Version:     "1.2.3",
+				Artifacts: map[string]PackageArtifactSpec{
+					HostPlatformKey(): {
+						URL:    "./hexgate-source-tokdemo.tar.gz",
+						SHA256: sum,
+						Size:   int64(len(tgz)),
+					},
+				},
+			})
+		case "/tokdemo/hexgate-source-tokdemo.tar.gz":
+			w.Header().Set("Content-Type", "application/gzip")
+			_, _ = w.Write(tgz)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	root := t.TempDir()
+	installRoot := filepath.Join(root, "data", "plugins")
+	runDir, err := os.MkdirTemp("/tmp", "hg-tok-*")
+	if err != nil {
+		t.Fatalf("mkdir runDir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(runDir) })
+	mgr := NewManager(Options{
+		PluginDirs:  []string{filepath.Join(installRoot, "sources")},
+		InstallRoot: installRoot,
+		RunDir:      runDir,
+		StateDir:    filepath.Join(installRoot, "state"),
+		SocketsFile: filepath.Join(runDir, "sockets.json"),
+	})
+	defer mgr.StopAll()
+
+	// 1. Userinfo embedded token: http://<token>@127.0.0.1:port/registry.json
+	userinfoURL := strings.Replace(ts.URL, "http://", "http://"+wantSecret+"@", 1) + "/registry.json"
+	inspected, err := mgr.InspectURL(ctx, InstallOptions{URL: userinfoURL})
+	if err != nil {
+		t.Fatalf("InspectURL with userinfo token failed: %v", err)
+	}
+	if strings.Contains(inspected.URL, wantSecret) {
+		t.Fatalf("secret leaked in InspectURLResult.URL: %q", inspected.URL)
+	}
+	res, err := mgr.InstallFromURL(ctx, InstallOptions{URL: userinfoURL, PluginID: "tokdemo"})
+	if err != nil {
+		t.Fatalf("InstallFromURL with userinfo token failed: %v", err)
+	}
+	if res.Package.InstallMeta == nil || strings.Contains(res.Package.InstallMeta.SourceURL, wantSecret) {
+		t.Fatalf("secret leaked in installed meta SourceURL: %+v", res.Package.InstallMeta)
+	}
+
+	// 2. Query embedded token: http://127.0.0.1:port/registry.json?token=<token>
+	queryURL := ts.URL + "/registry.json?token=" + wantSecret
+	res2, err := mgr.InstallFromURL(ctx, InstallOptions{
+		URL:            queryURL,
+		PluginID:       "tokdemo",
+		AllowOverwrite: true,
+	})
+	if err != nil {
+		t.Fatalf("InstallFromURL with query token failed: %v", err)
+	}
+	if res2.Package.InstallMeta == nil || strings.Contains(res2.Package.InstallMeta.SourceURL, wantSecret) {
+		t.Fatalf("secret leaked in query-token installed meta: %+v", res2.Package.InstallMeta)
+	}
+}
