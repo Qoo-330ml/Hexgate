@@ -410,3 +410,35 @@ type DownloadEpisodePlan struct {
 }
 
 func (DownloadEpisodePlan) TableName() string { return "download_episode_plans" }
+
+// SubscriptionShareListCache persists immutable cloud share_list snapshots (primarily 115
+// share links, which never mutate after creation) and negative dead-link results
+// (expired/banned) across restarts, keyed by normalized share_code so mirror domains
+// (115.com / 115cdn.com / anxia.com) share one cached entry.
+type SubscriptionShareListCache struct {
+	ShareCode   string    `gorm:"column:share_code;primaryKey;size:64" json:"share_code"`
+	Provider    string    `gorm:"column:provider;size:32;not null;default:115" json:"provider"`
+	Status      string    `gorm:"column:status;size:16;not null;default:ok;index:idx_sub_share_cache_status" json:"status"` // ok | expired | banned
+	ShareTitle  string    `gorm:"column:share_title;size:512" json:"share_title"`
+	EntriesGzip []byte    `gorm:"column:entries_gzip;type:blob" json:"-"`
+	ExpiresAt   time.Time `gorm:"column:expires_at;not null;index:idx_sub_share_cache_expires" json:"expires_at"`
+	UpdatedAt   time.Time `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
+}
+
+func (SubscriptionShareListCache) TableName() string { return "subscription_share_list_cache" }
+
+// SubscriptionShareSkip remembers static cloud share packs that were already inspected for
+// a subscription and matched none of the checked wanted units (e.g. an old season pack that
+// lacks newly aired episodes). Subsequent runs skip re-inspecting the share as long as all
+// currently wanted units are already recorded in CheckedUnitsJSON and the record is unexpired.
+type SubscriptionShareSkip struct {
+	ID               uint      `gorm:"primaryKey" json:"id"`
+	SubscriptionID   uint      `gorm:"column:subscription_id;not null;uniqueIndex:uniq_sub_share_skip;index:idx_sub_share_skip_sub" json:"subscription_id"`
+	ShareCode        string    `gorm:"column:share_code;size:64;not null;uniqueIndex:uniq_sub_share_skip" json:"share_code"`
+	CheckedUnitsJSON string    `gorm:"column:checked_units_json;type:text;not null;default:'[]'" json:"checked_units_json"`
+	HitCount         int       `gorm:"column:hit_count;not null;default:1" json:"hit_count"`
+	ExpiresAt        time.Time `gorm:"column:expires_at;not null;index:idx_sub_share_skip_expires" json:"expires_at"`
+	UpdatedAt        time.Time `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
+}
+
+func (SubscriptionShareSkip) TableName() string { return "subscription_share_skips" }

@@ -415,13 +415,17 @@ func TestServerListShareFilesCachesStatic115AndSingleflights(t *testing.T) {
 		t.Fatalf("expected 1 coalesced live call for 4 concurrent 115 share_list requests, got %d", calls.Load())
 	}
 
-	// 2. Subsequent call hits cache with intact defensive copy.
+	// 2. Subsequent call hits cache with intact defensive copy (including mirror domains sharing share_code).
 	entries, title, err := listShareFilesWithCache(context.Background(), cache, "115-main", "115", url115, "1234", fetch115)
 	if err != nil || title != "Demo 115" || len(entries) != 1 || entries[0].Name != "Demo.S01E01.mkv" {
 		t.Fatalf("unexpected cached result: entries=%+v title=%q err=%v", entries, title, err)
 	}
+	entriesCDN, titleCDN, errCDN := listShareFilesWithCache(context.Background(), cache, "115-alt", "115", "https://115cdn.com/s/SW3CACHE01?password=1234", "1234", fetch115)
+	if errCDN != nil || titleCDN != "Demo 115" || len(entriesCDN) != 1 || entriesCDN[0].Name != "Demo.S01E01.mkv" {
+		t.Fatalf("unexpected mirror cached result: entries=%+v title=%q err=%v", entriesCDN, titleCDN, errCDN)
+	}
 	if calls.Load() != 1 {
-		t.Fatalf("expected cache hit (still 1 live call), got %d", calls.Load())
+		t.Fatalf("expected cache hit across 115 mirror domains (still 1 live call), got %d", calls.Load())
 	}
 
 	// 3. Explicit bypass context forces a live refresh.

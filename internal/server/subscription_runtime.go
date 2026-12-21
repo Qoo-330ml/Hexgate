@@ -655,6 +655,9 @@ func listShareFilesWithCache(
 		}
 	}
 	cacheKey := strings.ToLower(strings.TrimSpace(storageID)) + "|" + strings.TrimSpace(shareURL) + "|" + strings.TrimSpace(receiveCode)
+	if shareCode := subscription.Extract115ShareCode(shareURL); shareCode != "" {
+		cacheKey = "115:" + shareCode
+	}
 	bypass := subscription.ShouldBypassStaticShareCache(ctx)
 	if !bypass {
 		if hit, ok := cache.get(cacheKey, cache.now()); ok {

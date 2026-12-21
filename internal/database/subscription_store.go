@@ -287,6 +287,9 @@ func (s *SubscriptionStore) DeleteSubscription(db *gorm.DB, id uint) error {
 		if err := tx.Where("subscription_id = ?", id).Delete(&SubscriptionWantedItem{}).Error; err != nil {
 			return err
 		}
+		if err := tx.Where("subscription_id = ?", id).Delete(&SubscriptionShareSkip{}).Error; err != nil {
+			return err
+		}
 		return tx.Delete(&Subscription{}, id).Error
 	})
 }

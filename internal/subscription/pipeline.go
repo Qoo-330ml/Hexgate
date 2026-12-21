@@ -1384,14 +1384,18 @@ func (s *Service) watchPinnedSharesForSubscription(ctx context.Context, sub *dat
 		}
 
 		allDead = false
-		if !forceCheck && !providerSupportsMutableShareLink(shProvider) && strings.TrimSpace(sh.LastCheckedAt) != "" {
+		isStaticPinned := !providerSupportsMutableShareLink(shProvider)
+		if !forceCheck && isStaticPinned && strings.TrimSpace(sh.LastCheckedAt) != "" {
 			if lastChecked, pErr := time.Parse(time.RFC3339, strings.TrimSpace(sh.LastCheckedAt)); pErr == nil && now.Sub(lastChecked) < staticPinnedShareRecheckInterval {
 				continue
 			}
 		}
 
 		rep.CheckedShares++
-		entries, shareTitle, listErr := s.listShareFilesCached(ctx, storageID, shProvider, sh.URL, sh.ReceiveCode, forceCheck)
+		// For static 115 shares, once LastCheckedAt is populated and the 12h recheck
+		// interval has elapsed, bypass the 7-day persisted snapshot to verify liveness.
+		bypassCache := forceCheck || (isStaticPinned && strings.TrimSpace(sh.LastCheckedAt) != "")
+		entries, shareTitle, listErr := s.listShareFilesCached(ctx, storageID, shProvider, sh.URL, sh.ReceiveCode, bypassCache)
 		if listErr != nil {
 			if isCloudStorageThrottleError(listErr) {
 				storageThrottled = true
@@ -2395,6 +2399,18 @@ func (s *Service) executeCloudDelivery(
 			}
 		}
 		var selectedFileIDs []string
+		isStaticShare := isStatic115ShareProvider(sc.cand.Provider, s.delivery.StorageProvider(storageID), sc.cand.DownloadURL)
+		shareCode := ""
+		var skipUnitKeys []string
+		if isStaticShare {
+			shareCode = Extract115ShareCode(sc.cand.DownloadURL)
+			if shareCode != "" {
+				skipUnitKeys = wantedUnitKeys(media, units)
+				if s.isStaticShareSkippedForUnits(sub.ID, shareCode, skipUnitKeys, s.now()) {
+					return 0, nil
+				}
+			}
+		}
 		// Pre-inspect share files when supported to allow selective episode transfer & detect expired links early.
 		entries, shareTitle, listErr := s.listShareFilesCached(ctx, storageID, sc.cand.Provider, sc.cand.DownloadURL, sc.cand.ReceiveCode, false)
 		if listErr != nil {
@@ -2424,6 +2440,9 @@ func (s *Service) executeCloudDelivery(
 				units = narrowed
 			} else if shareHasVideoEntries(entries) {
 				// Share contains video files, but none matched any pending wanted episode: skip instead of full-transferring unrelated files.
+				if shareCode != "" && len(skipUnitKeys) > 0 {
+					s.recordStaticShareNoMatchSkip(sub.ID, shareCode, skipUnitKeys, s.now())
+				}
 				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 					SubscriptionID: sub.ID,
 					EventType:      "cloud_share_no_wanted_match",
@@ -3405,47 +3424,18 @@ func (s *Service) listShareFilesCached(ctx context.Context, storageID, provider,
 	if s.delivery == nil {
 		return nil, "", ErrDeliveryUnsup
 	}
-	key := shareListCacheKey(storageID, shareURL, receiveCode)
 	now := s.now()
 	isStatic := isStatic115ShareProvider(provider, s.delivery.StorageProvider(storageID), shareURL)
-
-	if !bypassStaticCache {
-		if memo, ok := ctx.Value(shareListMemoKey{}).(*shareListMemo); ok && memo != nil {
-			memo.mu.Lock()
-			if hit, exists := memo.items[key]; exists {
-				memo.mu.Unlock()
-				return cloneShareFileEntries(hit.entries), hit.shareTitle, hit.err
-			}
-			memo.mu.Unlock()
-		}
-		if isStatic {
-			s.shareListCacheMu.Lock()
-			if hit, exists := s.shareListCache[key]; exists && now.Before(hit.expiresAt) {
-				s.shareListCacheMu.Unlock()
-				return cloneShareFileEntries(hit.entries), hit.shareTitle, hit.err
-			}
-			s.shareListCacheMu.Unlock()
+	shareCode := ""
+	key := shareListCacheKey(storageID, shareURL, receiveCode)
+	if isStatic {
+		shareCode = Extract115ShareCode(shareURL)
+		if shareCode != "" {
+			key = "115:" + shareCode
 		}
 	}
 
-	callCtx := ctx
-	if bypassStaticCache {
-		callCtx = WithBypassStaticShareCache(ctx)
-	}
-	entries, shareTitle, err := s.delivery.ListShareFiles(callCtx, storageID, shareURL, receiveCode)
-
-	cacheable := err == nil || isCacheableShareListError(err)
-	if cacheable {
-		ttl := staticShareListCacheTTL
-		if err != nil {
-			ttl = staticShareListNegativeTTL
-		}
-		entry := cachedShareListEntry{
-			entries:    cloneShareFileEntries(entries),
-			shareTitle: shareTitle,
-			err:        err,
-			expiresAt:  now.Add(ttl),
-		}
+	storeInMemCache := func(entry cachedShareListEntry) {
 		if memo, ok := ctx.Value(shareListMemoKey{}).(*shareListMemo); ok && memo != nil {
 			memo.mu.Lock()
 			memo.items[key] = entry
@@ -3471,6 +3461,68 @@ func (s *Service) listShareFilesCached(ctx context.Context, storageID, provider,
 			}
 			s.shareListCache[key] = entry
 			s.shareListCacheMu.Unlock()
+		}
+	}
+
+	if !bypassStaticCache {
+		if memo, ok := ctx.Value(shareListMemoKey{}).(*shareListMemo); ok && memo != nil {
+			memo.mu.Lock()
+			if hit, exists := memo.items[key]; exists {
+				memo.mu.Unlock()
+				return cloneShareFileEntries(hit.entries), hit.shareTitle, hit.err
+			}
+			memo.mu.Unlock()
+		}
+		if isStatic {
+			s.shareListCacheMu.Lock()
+			if hit, exists := s.shareListCache[key]; exists && now.Before(hit.expiresAt) {
+				s.shareListCacheMu.Unlock()
+				return cloneShareFileEntries(hit.entries), hit.shareTitle, hit.err
+			}
+			s.shareListCacheMu.Unlock()
+
+			if shareCode != "" {
+				if pEntries, pTitle, pErr, pExp, hit := s.loadPersistentShareListCache(shareCode, now); hit {
+					memExp := now.Add(staticShareListCacheTTL)
+					if pErr != nil {
+						memExp = now.Add(staticShareListNegativeTTL)
+					}
+					if pExp.Before(memExp) {
+						memExp = pExp
+					}
+					storeInMemCache(cachedShareListEntry{
+						entries:    cloneShareFileEntries(pEntries),
+						shareTitle: pTitle,
+						err:        pErr,
+						expiresAt:  memExp,
+					})
+					return cloneShareFileEntries(pEntries), pTitle, pErr
+				}
+			}
+		}
+	}
+
+	callCtx := ctx
+	if bypassStaticCache {
+		callCtx = WithBypassStaticShareCache(ctx)
+	}
+	entries, shareTitle, err := s.delivery.ListShareFiles(callCtx, storageID, shareURL, receiveCode)
+
+	cacheable := err == nil || isCacheableShareListError(err)
+	if cacheable {
+		ttl := staticShareListCacheTTL
+		if err != nil {
+			ttl = staticShareListNegativeTTL
+		}
+		entry := cachedShareListEntry{
+			entries:    cloneShareFileEntries(entries),
+			shareTitle: shareTitle,
+			err:        err,
+			expiresAt:  now.Add(ttl),
+		}
+		storeInMemCache(entry)
+		if isStatic && shareCode != "" {
+			s.savePersistentShareListCache(shareCode, "115", shareTitle, entries, err, now)
 		}
 	}
 	return cloneShareFileEntries(entries), shareTitle, err

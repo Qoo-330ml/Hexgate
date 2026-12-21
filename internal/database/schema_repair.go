@@ -180,6 +180,8 @@ func currentSchemaModels() []any {
 		&SubscriptionAttempt{},
 		&SubscriptionActivity{},
 		&SubscriptionNotice{},
+		&SubscriptionShareListCache{},
+		&SubscriptionShareSkip{},
 		&HexPoolPublishedFile{},
 		&HexPoolTransferLog{},
 		&UserPreference{},

@@ -26,19 +26,20 @@ type PathMappingPersister func(downloaderID, remotePrefix, localPrefix string) e
 // Service orchestrates media convergence, gap reconciliation, rule sets, smart memory,
 // candidate ingestion, active/passive scheduling, and Cloud-First delivery.
 type Service struct {
-	store                *database.Store
-	meta                 MetadataProvider
-	cfgGetter            ConfigProvider
-	sources              SourceCatalog
-	downloaders          DownloaderCatalog
-	delivery             DeliveryBackend
-	nowFn                func() time.Time
-	pathMappingPersister PathMappingPersister
-	mountRootsProvider   func() []string
-	learnedMappingsMu    sync.RWMutex
-	learnedPathMappings  []gcfg.DownloaderPathMapping
-	shareListCacheMu     sync.Mutex
-	shareListCache       map[string]cachedShareListEntry
+	store                 *database.Store
+	meta                  MetadataProvider
+	cfgGetter             ConfigProvider
+	sources               SourceCatalog
+	downloaders           DownloaderCatalog
+	delivery              DeliveryBackend
+	nowFn                 func() time.Time
+	pathMappingPersister  PathMappingPersister
+	mountRootsProvider    func() []string
+	learnedMappingsMu     sync.RWMutex
+	learnedPathMappings   []gcfg.DownloaderPathMapping
+	shareListCacheMu      sync.Mutex
+	shareListCache        map[string]cachedShareListEntry
+	lastShareCachePruneAt time.Time
 }
 
 func NewService(store *database.Store, meta MetadataProvider, cfgGetter ConfigProvider) *Service {
