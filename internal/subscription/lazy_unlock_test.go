@@ -12,7 +12,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
-func TestDian115SubscriptionLazyUnlockAndDedupSearch(t *testing.T) {
+func TestTMDBIndexedSubscriptionLazyUnlockAndDedupSearch(t *testing.T) {
 	meta := &fakeMetaProvider{
 		details: map[int]*organizer.TMDBSubscriptionDetails{
 			438631: {
@@ -55,10 +55,10 @@ func TestDian115SubscriptionLazyUnlockAndDedupSearch(t *testing.T) {
 	src := &fakeSourceCatalog{
 		sources: []SourceInstanceDescriptor{
 			{
-				ID:           "dian115-1",
-				Name:         "颠影测试",
-				PluginType:   "dian115",
-				Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch, vfsplugin.CapSourcePayload, vfsplugin.CapSourceCloudShare},
+				ID:           "tmdbsrc-1",
+				Name:         "TMDB 索引源测试",
+				PluginType:   "tmdbsrc",
+				Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch, vfsplugin.CapSourcePayload, vfsplugin.CapSourceCloudShare, vfsplugin.CapSourceTMDBIndexed},
 			},
 		},
 		search: func(_ context.Context, _ string, req vfsplugin.SourceSearchRequest) (*vfsplugin.SourceItemsResponse, error) {
@@ -66,12 +66,12 @@ func TestDian115SubscriptionLazyUnlockAndDedupSearch(t *testing.T) {
 			return &vfsplugin.SourceItemsResponse{
 				Items: []vfsplugin.SourceItem{
 					{
-						ExternalID:     "dian115:9001:1001",
+						ExternalID:     "tmdbsrc:9001:1001",
 						SourceKind:     "cloud_share",
 						Provider:       "115",
 						Category:       "movie",
 						Title:          "Dune.2021.2160p.WEB-DL.H265.HDR.中字",
-						DetailURL:      "https://m.dian115.com/s/test9001",
+						DetailURL:      "https://tmdbsrc.example.com/s/test9001",
 						TMDBID:         438631,
 						SizeBytes:      20 << 30,
 						RequiresUnlock: true,
@@ -113,13 +113,13 @@ func TestDian115SubscriptionLazyUnlockAndDedupSearch(t *testing.T) {
 		t.Fatalf("CreateSubscription failed: %v", err)
 	}
 
-	// 1. Dry-run must NOT call FetchSourcePayload (0 points spent) and queries Dian115 only once by TMDBID.
+	// 1. Dry-run must NOT call FetchSourcePayload (0 points spent) and queries TMDBSrc only once by TMDBID.
 	repDry, err := svc.SearchAndDispatchSubscription(context.Background(), detail.ID, true)
 	if err != nil {
 		t.Fatalf("dry-run SearchAndDispatchSubscription failed: %v", err)
 	}
 	if searchCalls != 1 {
-		t.Fatalf("expected exactly 1 TMDB search call to dian115, got %d", searchCalls)
+		t.Fatalf("expected exactly 1 TMDB search call to tmdbsrc, got %d", searchCalls)
 	}
 	if unlockCalls != 0 || len(del.transferReqs) != 0 {
 		t.Fatalf("dry-run must never unlock or transfer, unlockCalls=%d transfers=%d rep=%+v", unlockCalls, len(del.transferReqs), repDry)
@@ -185,9 +185,9 @@ func TestPaidLazySharePriorityAfterFreeShareAndHexPool(t *testing.T) {
 	src := &fakeSourceCatalog{
 		sources: []SourceInstanceDescriptor{
 			{
-				ID:           "dian115-1",
-				Name:         "颠影",
-				PluginType:   "dian115",
+				ID:           "tmdbsrc-1",
+				Name:         "TMDB 索引源",
+				PluginType:   "tmdbsrc",
 				Capabilities: []vfsplugin.Capability{vfsplugin.CapSourcePayload, vfsplugin.CapSourceCloudShare},
 			},
 		},
@@ -227,7 +227,7 @@ func TestPaidLazySharePriorityAfterFreeShareAndHexPool(t *testing.T) {
 	svc.SetSourceCatalog(src)
 	svc.SetDeliveryBackend(hpDel)
 
-	// Case 1: Free TG 1080p share MUST win over paid Dian115 4K share, with 0 HexPool queries and 0 paid unlocks.
+	// Case 1: Free TG 1080p share MUST win over paid TMDBSrc 4K share, with 0 HexPool queries and 0 paid unlocks.
 	sub1, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
 		Kind:            "movie",
 		TMDBID:          880001,
@@ -246,8 +246,8 @@ func TestPaidLazySharePriorityAfterFreeShareAndHexPool(t *testing.T) {
 		TMDBID:      880001,
 		SizeBytes:   4 << 30,
 	}}, false)
-	_, _ = svc.IngestSourceItems(context.Background(), "dian115-1", []vfsplugin.SourceItem{{
-		ExternalID:     "dian115:101:1001",
+	_, _ = svc.IngestSourceItems(context.Background(), "tmdbsrc-1", []vfsplugin.SourceItem{{
+		ExternalID:     "tmdbsrc:101:1001",
 		SourceKind:     "cloud_share",
 		Provider:       "115",
 		Title:          "Test.Movie.One.2025.2160p.WEB-DL.H265.中字",
@@ -269,7 +269,7 @@ func TestPaidLazySharePriorityAfterFreeShareAndHexPool(t *testing.T) {
 		t.Fatalf("expected free TG share transferred, got %+v", hpDel.transferReqs)
 	}
 
-	// Case 2: No free share, HexPool 1080p vs paid Dian115 4K -> must query HexPool first and use hexpool_rapid (0 paid unlocks).
+	// Case 2: No free share, HexPool 1080p vs paid TMDBSrc 4K -> must query HexPool first and use hexpool_rapid (0 paid unlocks).
 	sub2, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
 		Kind:            "movie",
 		TMDBID:          880002,
@@ -279,8 +279,8 @@ func TestPaidLazySharePriorityAfterFreeShareAndHexPool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create sub2: %v", err)
 	}
-	_, _ = svc.IngestSourceItems(context.Background(), "dian115-1", []vfsplugin.SourceItem{{
-		ExternalID:     "dian115:102:1002",
+	_, _ = svc.IngestSourceItems(context.Background(), "tmdbsrc-1", []vfsplugin.SourceItem{{
+		ExternalID:     "tmdbsrc:102:1002",
 		SourceKind:     "cloud_share",
 		Provider:       "115",
 		Title:          "Test.Movie.Two.2025.2160p.WEB-DL.H265.中字",
@@ -296,13 +296,13 @@ func TestPaidLazySharePriorityAfterFreeShareAndHexPool(t *testing.T) {
 		t.Fatalf("dispatch sub2: %v", err)
 	}
 	if rep2.DispatchedUnits != 1 || hpDel.searchCalls != 1 || hpDel.receiveCalls != 1 || unlockCalls != 0 {
-		t.Fatalf("expected hexpool_rapid ahead of paid dian115, got rep=%+v hpSearch=%d hpRecv=%d unlocks=%d", rep2, hpDel.searchCalls, hpDel.receiveCalls, unlockCalls)
+		t.Fatalf("expected hexpool_rapid ahead of paid tmdbsrc, got rep=%+v hpSearch=%d hpRecv=%d unlocks=%d", rep2, hpDel.searchCalls, hpDel.receiveCalls, unlockCalls)
 	}
 	if len(rep2.DeliveryMethods) == 0 || rep2.DeliveryMethods[0] != "hexpool_rapid" {
 		t.Fatalf("expected hexpool_rapid method, got %+v", rep2.DeliveryMethods)
 	}
 
-	// Case 3: Neither free share nor HexPool has TMDB 880003; paid Dian115 4K + magnet offline exist -> falls back to paid Dian115 ahead of cloud_offline.
+	// Case 3: Neither free share nor HexPool has TMDB 880003; paid TMDBSrc 4K + magnet offline exist -> falls back to paid TMDBSrc ahead of cloud_offline.
 	sub3, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
 		Kind:            "movie",
 		TMDBID:          880003,
@@ -322,8 +322,8 @@ func TestPaidLazySharePriorityAfterFreeShareAndHexPool(t *testing.T) {
 		TMDBID:      880003,
 		SizeBytes:   15 << 30,
 	}}, false)
-	_, _ = svc.IngestSourceItems(context.Background(), "dian115-1", []vfsplugin.SourceItem{{
-		ExternalID:     "dian115:103:1003",
+	_, _ = svc.IngestSourceItems(context.Background(), "tmdbsrc-1", []vfsplugin.SourceItem{{
+		ExternalID:     "tmdbsrc:103:1003",
 		SourceKind:     "cloud_share",
 		Provider:       "115",
 		Title:          "Test.Movie.Three.2025.2160p.WEB-DL.H265.中字",
@@ -339,7 +339,7 @@ func TestPaidLazySharePriorityAfterFreeShareAndHexPool(t *testing.T) {
 		t.Fatalf("dispatch sub3: %v", err)
 	}
 	if rep3.DispatchedUnits != 1 || hpDel.searchCalls != 2 || unlockCalls != 1 {
-		t.Fatalf("expected fallback to paid dian115 after hexpool miss, got rep=%+v hpSearch=%d unlocks=%d", rep3, hpDel.searchCalls, unlockCalls)
+		t.Fatalf("expected fallback to paid tmdbsrc after hexpool miss, got rep=%+v hpSearch=%d unlocks=%d", rep3, hpDel.searchCalls, unlockCalls)
 	}
 	if len(rep3.DeliveryMethods) == 0 || rep3.DeliveryMethods[0] != "cloud_share" {
 		t.Fatalf("expected cloud_share ahead of cloud_offline, got %+v", rep3.DeliveryMethods)
@@ -384,7 +384,7 @@ func TestCustomOrderedSourceIDsDrivePriorityAndHexPoolPhase(t *testing.T) {
 		sources: []SourceInstanceDescriptor{
 			{ID: "tg-1", Name: "TG 频道", PluginType: "tg", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceCloudShare}},
 			{ID: "pansou-1", Name: "盘搜", PluginType: "pansou", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceCloudShare}},
-			{ID: "dian115-1", Name: "颠影", PluginType: "dian115", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourcePayload, vfsplugin.CapSourceCloudShare}},
+			{ID: "tmdbsrc-1", Name: "TMDB 索引源", PluginType: "tmdbsrc", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourcePayload, vfsplugin.CapSourceCloudShare}},
 		},
 		payload: func(_ context.Context, _ string, _ vfsplugin.SourcePayloadRequest) (*vfsplugin.SourcePayloadResponse, error) {
 			unlockCalls++
@@ -463,13 +463,13 @@ func TestCustomOrderedSourceIDsDrivePriorityAndHexPoolPhase(t *testing.T) {
 		t.Fatalf("expected pansou-1 chosen first by custom order, got %+v", hpDel.transferReqs)
 	}
 
-	// 2. User explicitly places [dian115-1, tg-1, hexpool]: Dian115 (1st) is honored ahead of TG and HexPool.
+	// 2. User explicitly places [tmdbsrc-1, tg-1, hexpool]: TMDBSrc (1st) is honored ahead of TG and HexPool.
 	sub2, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
 		Kind:            "movie",
 		TMDBID:          881002,
 		TargetStorageID: "s115",
 		SelectionMode:   "smart",
-		SourceIDs:       []string{"dian115-1", "tg-1", "hexpool"},
+		SourceIDs:       []string{"tmdbsrc-1", "tg-1", "hexpool"},
 	})
 	if err != nil {
 		t.Fatalf("create sub2: %v", err)
@@ -483,8 +483,8 @@ func TestCustomOrderedSourceIDsDrivePriorityAndHexPoolPhase(t *testing.T) {
 		TMDBID:      881002,
 		SizeBytes:   12 << 30,
 	}}, false)
-	_, _ = svc.IngestSourceItems(context.Background(), "dian115-1", []vfsplugin.SourceItem{{
-		ExternalID:     "dian115:201:2001",
+	_, _ = svc.IngestSourceItems(context.Background(), "tmdbsrc-1", []vfsplugin.SourceItem{{
+		ExternalID:     "tmdbsrc:201:2001",
 		SourceKind:     "cloud_share",
 		Provider:       "115",
 		Title:          "Order.Test.Two.2025.1080p.WEB-DL.H265.中字",
@@ -500,7 +500,7 @@ func TestCustomOrderedSourceIDsDrivePriorityAndHexPoolPhase(t *testing.T) {
 		t.Fatalf("dispatch sub2: %v", err)
 	}
 	if rep2.DispatchedUnits != 1 || unlockCalls != 1 || hpDel.searchCalls != 0 {
-		t.Fatalf("expected explicit 1st dian115 unlocked ahead of tg/hexpool, rep=%+v unlocks=%d hpSearch=%d", rep2, unlockCalls, hpDel.searchCalls)
+		t.Fatalf("expected explicit 1st tmdbsrc unlocked ahead of tg/hexpool, rep=%+v unlocks=%d hpSearch=%d", rep2, unlockCalls, hpDel.searchCalls)
 	}
 
 	// 3. User clicks [hexpool, tg-1]: HexPool (1st) is queried immediately and wins over TG (2nd).
@@ -677,9 +677,9 @@ func TestLazyUnlockContextCanceledStopsLoopAndSkipsNoiseActivities(t *testing.T)
 	src := &fakeSourceCatalog{
 		sources: []SourceInstanceDescriptor{
 			{
-				ID:           "dian115-1",
-				Name:         "颠影测试",
-				PluginType:   "dian115",
+				ID:           "tmdbsrc-1",
+				Name:         "TMDB 索引源测试",
+				PluginType:   "tmdbsrc",
 				Capabilities: []vfsplugin.Capability{vfsplugin.CapSourcePayload, vfsplugin.CapSourceCloudShare},
 			},
 		},
@@ -707,7 +707,7 @@ func TestLazyUnlockContextCanceledStopsLoopAndSkipsNoiseActivities(t *testing.T)
 	items := make([]vfsplugin.SourceItem, 0, 4)
 	for i := 1; i <= 4; i++ {
 		items = append(items, vfsplugin.SourceItem{
-			ExternalID:     fmt.Sprintf("dian115:991234:%d", i),
+			ExternalID:     fmt.Sprintf("tmdbsrc:991234:%d", i),
 			SourceKind:     "cloud_share",
 			Provider:       "115",
 			Category:       "movie",
@@ -718,7 +718,7 @@ func TestLazyUnlockContextCanceledStopsLoopAndSkipsNoiseActivities(t *testing.T)
 			UnlockCost:     i,
 		})
 	}
-	if _, err := svc.IngestSourceItems(context.Background(), "dian115-1", items, false); err != nil {
+	if _, err := svc.IngestSourceItems(context.Background(), "tmdbsrc-1", items, false); err != nil {
 		t.Fatalf("IngestSourceItems failed: %v", err)
 	}
 
@@ -771,9 +771,9 @@ func TestLazyUnlockNonCancelErrorsStillRecordSkippedAndContinue(t *testing.T) {
 	src := &fakeSourceCatalog{
 		sources: []SourceInstanceDescriptor{
 			{
-				ID:           "dian115-1",
-				Name:         "颠影测试",
-				PluginType:   "dian115",
+				ID:           "tmdbsrc-1",
+				Name:         "TMDB 索引源测试",
+				PluginType:   "tmdbsrc",
 				Capabilities: []vfsplugin.Capability{vfsplugin.CapSourcePayload, vfsplugin.CapSourceCloudShare},
 			},
 		},
@@ -782,7 +782,7 @@ func TestLazyUnlockNonCancelErrorsStillRecordSkippedAndContinue(t *testing.T) {
 			if unlockCalls == 1 {
 				return nil, context.DeadlineExceeded
 			}
-			return nil, errors.New("颠影今日已消耗 30 积分，超出每日预算 30")
+			return nil, errors.New("该源今日已消耗 30 积分，超出每日预算 30")
 		},
 	}
 	svc.SetSourceCatalog(src)
@@ -801,7 +801,7 @@ func TestLazyUnlockNonCancelErrorsStillRecordSkippedAndContinue(t *testing.T) {
 
 	items := []vfsplugin.SourceItem{
 		{
-			ExternalID:     "dian115:991235:1",
+			ExternalID:     "tmdbsrc:991235:1",
 			SourceKind:     "cloud_share",
 			Provider:       "115",
 			Category:       "movie",
@@ -812,7 +812,7 @@ func TestLazyUnlockNonCancelErrorsStillRecordSkippedAndContinue(t *testing.T) {
 			UnlockCost:     2,
 		},
 		{
-			ExternalID:     "dian115:991235:2",
+			ExternalID:     "tmdbsrc:991235:2",
 			SourceKind:     "cloud_share",
 			Provider:       "115",
 			Category:       "movie",
@@ -823,7 +823,7 @@ func TestLazyUnlockNonCancelErrorsStillRecordSkippedAndContinue(t *testing.T) {
 			UnlockCost:     4,
 		},
 	}
-	if _, err := svc.IngestSourceItems(context.Background(), "dian115-1", items, false); err != nil {
+	if _, err := svc.IngestSourceItems(context.Background(), "tmdbsrc-1", items, false); err != nil {
 		t.Fatalf("IngestSourceItems failed: %v", err)
 	}
 

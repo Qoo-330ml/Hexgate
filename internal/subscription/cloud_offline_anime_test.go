@@ -168,14 +168,14 @@ func TestPrivatePTTorrentExcludedFromCloudOffline(t *testing.T) {
 func TestLazyUnlockCloudOfflineCandidateRetained(t *testing.T) {
 	delivery := &fakeDeliveryBackend{}
 	cand := database.ResourceCandidate{
-		SourceInstanceID: "dian115-1",
+		SourceInstanceID: "tmdbsrc-1",
 		ExternalID:       "ext-1",
 		SourceKind:       "ed2k",
-		Provider:         "dian115",
+		Provider:         "tmdbsrc",
 		RequiresUnlock:   true,
 		UnlockCost:       10,
 	}
-	method, rank := resolveDeliveryMethodForCandidate(cand, []string{"cloud_offline"}, "115", delivery, "115-main", false, true, "dian115")
+	method, rank := resolveDeliveryMethodForCandidate(cand, []string{"cloud_offline"}, "115", delivery, "115-main", false, true, "tmdbsrc")
 	if method != "cloud_offline" || rank != 1 {
 		t.Fatalf("expected paid lazy-unlock ed2k candidate to resolve to cloud_offline with rank 1, got method=%q rank=%d", method, rank)
 	}

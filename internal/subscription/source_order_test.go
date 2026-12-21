@@ -33,14 +33,14 @@ func TestGlobalSourceOrderDrivesAvailableSourcesAndDefaultSubscriptionPriority(t
 				NodeToken: "tok-1",
 			},
 			Subscription: gcfg.SubscriptionConfig{
-				SourceOrder: []string{"pt-mteam", "hexpool", "dian-1"},
+				SourceOrder: []string{"pt-mteam", "hexpool", "tmdb-1"},
 			},
 		}
 	}
 	svc.SetSourceCatalog(&fakeSourceCatalog{
 		sources: []SourceInstanceDescriptor{
 			{ID: "tg-1", Name: "TG 频道", PluginType: "tg", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch}},
-			{ID: "dian-1", Name: "颠影 115", PluginType: "dian115", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch}},
+			{ID: "tmdb-1", Name: "TMDB 索引源", PluginType: "tmdbsrc", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch}},
 			{ID: "pt-mteam", Name: "M-Team", PluginType: "pt", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch}},
 		},
 	})
@@ -51,7 +51,7 @@ func TestGlobalSourceOrderDrivesAvailableSourcesAndDefaultSubscriptionPriority(t
 	for _, s := range avail {
 		gotIDs = append(gotIDs, s.ID)
 	}
-	wantIDs := []string{"pt-mteam", "hexpool", "dian-1", "tg-1"}
+	wantIDs := []string{"pt-mteam", "hexpool", "tmdb-1", "tg-1"}
 	if !reflect.DeepEqual(gotIDs, wantIDs) {
 		t.Fatalf("AvailableSubscriptionSources order = %v, want %v", gotIDs, wantIDs)
 	}
@@ -60,7 +60,7 @@ func TestGlobalSourceOrderDrivesAvailableSourcesAndDefaultSubscriptionPriority(t
 	if err != nil {
 		t.Fatalf("PrepareSubscription failed: %v", err)
 	}
-	if !reflect.DeepEqual(prep.GlobalSourceOrder, []string{"pt-mteam", "hexpool", "dian-1"}) {
+	if !reflect.DeepEqual(prep.GlobalSourceOrder, []string{"pt-mteam", "hexpool", "tmdb-1"}) {
 		t.Fatalf("prep.GlobalSourceOrder = %v", prep.GlobalSourceOrder)
 	}
 
@@ -71,8 +71,8 @@ func TestGlobalSourceOrderDrivesAvailableSourcesAndDefaultSubscriptionPriority(t
 	for _, s := range selected {
 		selectedIDs = append(selectedIDs, s.ID)
 	}
-	if !reflect.DeepEqual(selectedIDs, []string{"pt-mteam", "dian-1", "tg-1"}) {
-		t.Fatalf("selectSourcesForSubscription(default) = %v, want [pt-mteam dian-1 tg-1]", selectedIDs)
+	if !reflect.DeepEqual(selectedIDs, []string{"pt-mteam", "tmdb-1", "tg-1"}) {
+		t.Fatalf("selectSourcesForSubscription(default) = %v, want [pt-mteam tmdb-1 tg-1]", selectedIDs)
 	}
 
 	rankMap, hexpoolRank, ok := svc.subscriptionSourcePriorityMap(defaultSub)
@@ -82,7 +82,7 @@ func TestGlobalSourceOrderDrivesAvailableSourcesAndDefaultSubscriptionPriority(t
 	if hexpoolRank != 1 {
 		t.Fatalf("hexpoolRank = %d, want 1", hexpoolRank)
 	}
-	if !(rankMap["pt-mteam"] < hexpoolRank && hexpoolRank < rankMap["dian-1"] && rankMap["dian-1"] < rankMap["tg-1"]) {
+	if !(rankMap["pt-mteam"] < hexpoolRank && hexpoolRank < rankMap["tmdb-1"] && rankMap["tmdb-1"] < rankMap["tg-1"]) {
 		t.Fatalf("unexpected global rankMap ordering: %+v (hexpool=%d)", rankMap, hexpoolRank)
 	}
 	// Global mode includes wildcard fallback so unlisted/legacy candidates are never dropped.
@@ -91,7 +91,7 @@ func TestGlobalSourceOrderDrivesAvailableSourcesAndDefaultSubscriptionPriority(t
 	}
 
 	// 3. Explicit per-subscription SourceIDs overrides global order and remains a strict whitelist.
-	customSub := &database.Subscription{ID: 2, SourceIDsJSON: `["dian-1","tg-1"]`}
+	customSub := &database.Subscription{ID: 2, SourceIDsJSON: `["tmdb-1","tg-1"]`}
 	customRank, customHexRank, customOK := svc.subscriptionSourcePriorityMap(customSub)
 	if !customOK {
 		t.Fatal("expected custom rankMap active")
@@ -102,7 +102,7 @@ func TestGlobalSourceOrderDrivesAvailableSourcesAndDefaultSubscriptionPriority(t
 	if customHexRank != -1 {
 		t.Fatalf("expected hexpool excluded from explicit customSub, got rank %d", customHexRank)
 	}
-	if !(customRank["dian-1"] < customRank["tg-1"]) {
-		t.Fatalf("expected dian-1 ranked before tg-1 in customSub, got %+v", customRank)
+	if !(customRank["tmdb-1"] < customRank["tg-1"]) {
+		t.Fatalf("expected tmdb-1 ranked before tg-1 in customSub, got %+v", customRank)
 	}
 }

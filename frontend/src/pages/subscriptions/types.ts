@@ -414,6 +414,7 @@ export type PluginSchemaField = {
   pattern?: string
   read_only?: boolean
   hidden?: boolean
+  advanced?: boolean
   help?: string
 }
 
@@ -446,7 +447,23 @@ export type PluginUIEntry = {
 export type PluginAuthFlowSpec = {
   id: string
   title: string
+  description?: string
   kind: string
+  callback_action?: string
+  channel_field?: string
+  account_label_field?: string
+  auth_check_fields?: string[]
+  param_fields?: string[]
+}
+
+export type PluginScheduledActionSpec = {
+  id: string
+  action_id: string
+  title?: string
+  default_cron?: string
+  enable_extra_key?: string
+  mode_extra_key?: string
+  catchup_after_hour?: number
 }
 
 export type PluginActionSpec = {
@@ -475,6 +492,7 @@ export type PluginManifest = {
   }
   auth_flows?: PluginAuthFlowSpec[]
   actions?: PluginActionSpec[]
+  scheduled_actions?: PluginScheduledActionSpec[]
 }
 
 export type PluginDescriptor = {
@@ -482,6 +500,9 @@ export type PluginDescriptor = {
   running: boolean
   socket_path?: string
   binary_path?: string
+  source?: string
+  removable?: boolean
+  has_builtin_fallback?: boolean
   manifest: PluginManifest
   error?: string
 }

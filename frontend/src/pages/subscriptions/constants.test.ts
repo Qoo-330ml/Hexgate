@@ -72,61 +72,61 @@ test("sorts subscription sources and preserves explicit click-order priority", (
   const sources: PrepareSourceOption[] = [
     { id: "pt-hd", name: "HDHome", plugin_type: "pt" },
     { id: "hexpool", name: "HexPool 协作池", plugin_type: "hexpool" },
-    { id: "dian-1", name: "颠影 115", plugin_type: "dian115" },
+    { id: "tmdb-1", name: "TMDB 索引源", plugin_type: "tmdb_index" },
     { id: "pansou-1", name: "盘搜", plugin_type: "pansou" },
     { id: "tg-1", name: "TG 频道", plugin_type: "tg" },
     { id: "future-plug", name: "新插件", plugin_type: "custom_cloud" },
   ]
 
-  // Default order: TG -> PanSou -> HexPool -> Dian115 -> future independent plugin -> PT.
+  // Default order: TG -> PanSou -> HexPool -> external plugins (localeCompare tie-break) -> PT.
   const ordered = sortSubscriptionSources(sources)
   assert.deepEqual(
     ordered.map(s => s.id),
-    ["tg-1", "pansou-1", "hexpool", "dian-1", "future-plug", "pt-hd"]
+    ["tg-1", "pansou-1", "hexpool", "future-plug", "tmdb-1", "pt-hd"]
   )
 
   // Empty bound list defaults to all sources in recommended default order.
   assert.deepEqual(
     resolveSelectedSourceIds(sources, []),
-    ["tg-1", "pansou-1", "hexpool", "dian-1", "future-plug", "pt-hd"]
+    ["tg-1", "pansou-1", "hexpool", "future-plug", "tmdb-1", "pt-hd"]
   )
 
   // Selecting all available sources in default order produces [] (unrestricted default).
   assert.deepEqual(
-    buildSourceIdsPayload(sources, ["tg-1", "pansou-1", "hexpool", "dian-1", "future-plug", "pt-hd"]),
+    buildSourceIdsPayload(sources, ["tg-1", "pansou-1", "hexpool", "future-plug", "tmdb-1", "pt-hd"]),
     []
   )
 
   // Selecting all available sources in CUSTOM click order preserves the exact order!
   assert.deepEqual(
-    buildSourceIdsPayload(sources, ["hexpool", "dian-1", "tg-1", "pansou-1", "future-plug", "pt-hd"]),
-    ["hexpool", "dian-1", "tg-1", "pansou-1", "future-plug", "pt-hd"]
+    buildSourceIdsPayload(sources, ["hexpool", "tmdb-1", "tg-1", "pansou-1", "future-plug", "pt-hd"]),
+    ["hexpool", "tmdb-1", "tg-1", "pansou-1", "future-plug", "pt-hd"]
   )
 
   // Selecting a subset preserves exact click order (first clicked = leftmost).
-  assert.deepEqual(buildSourceIdsPayload(sources, ["dian-1", "tg-1"]), ["dian-1", "tg-1"])
+  assert.deepEqual(buildSourceIdsPayload(sources, ["tmdb-1", "tg-1"]), ["tmdb-1", "tg-1"])
 
   // Resolving explicit bound IDs preserves left-to-right order and supports hexpool_rapid alias.
-  assert.deepEqual(resolveSelectedSourceIds(sources, ["hexpool_rapid", "tg-1", "dian-1"]), [
+  assert.deepEqual(resolveSelectedSourceIds(sources, ["hexpool_rapid", "tg-1", "tmdb-1"]), [
     "hexpool",
     "tg-1",
-    "dian-1",
+    "tmdb-1",
   ])
 
   // When globalSourceOrder is configured, default order & payload reset follow globalSourceOrder.
-  const globalOrder = ["pt-hd", "hexpool_rapid", "dian-1"]
+  const globalOrder = ["pt-hd", "hexpool_rapid", "tmdb-1"]
   assert.deepEqual(
     sortSubscriptionSources(sources, globalOrder).map(s => s.id),
-    ["pt-hd", "hexpool", "dian-1", "tg-1", "pansou-1", "future-plug"]
+    ["pt-hd", "hexpool", "tmdb-1", "tg-1", "pansou-1", "future-plug"]
   )
   assert.deepEqual(
     resolveSelectedSourceIds(sources, [], globalOrder),
-    ["pt-hd", "hexpool", "dian-1", "tg-1", "pansou-1", "future-plug"]
+    ["pt-hd", "hexpool", "tmdb-1", "tg-1", "pansou-1", "future-plug"]
   )
   assert.deepEqual(
     buildSourceIdsPayload(
       sources,
-      ["pt-hd", "hexpool", "dian-1", "tg-1", "pansou-1", "future-plug"],
+      ["pt-hd", "hexpool", "tmdb-1", "tg-1", "pansou-1", "future-plug"],
       globalOrder
     ),
     []
@@ -134,10 +134,10 @@ test("sorts subscription sources and preserves explicit click-order priority", (
   assert.deepEqual(
     buildSourceIdsPayload(
       sources,
-      ["tg-1", "pansou-1", "hexpool", "dian-1", "future-plug", "pt-hd"],
+      ["tg-1", "pansou-1", "hexpool", "tmdb-1", "future-plug", "pt-hd"],
       globalOrder
     ),
-    ["tg-1", "pansou-1", "hexpool", "dian-1", "future-plug", "pt-hd"]
+    ["tg-1", "pansou-1", "hexpool", "tmdb-1", "future-plug", "pt-hd"]
   )
 })
 

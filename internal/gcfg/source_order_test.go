@@ -20,16 +20,16 @@ func TestNormalizeAndApplySourceOrder(t *testing.T) {
 				{ID: "tg-1", Name: "TG", Type: "tg", Category: "source", Enabled: true},
 				{ID: "pt-mteam", Name: "M-Team", Type: "pt", Category: "source", Enabled: true},
 				{ID: "qb-1", Name: "qB", Type: "qbittorrent", Category: "downloader", Enabled: true},
-				{ID: "dian-1", Name: "Dian115", Type: "dian115", Category: "source", Enabled: true},
+				{ID: "tmdb-1", Name: "TMDB Source", Type: "tmdbsrc", Category: "source", Enabled: true},
 			},
 		},
 	}
 
-	order := ApplySourceOrderToConfig(cfg, []string{"dian-1", "hexpool_rapid", "pt-mteam"})
-	if !reflect.DeepEqual(order, []string{"dian-1", "hexpool", "pt-mteam"}) {
+	order := ApplySourceOrderToConfig(cfg, []string{"tmdb-1", "hexpool_rapid", "pt-mteam"})
+	if !reflect.DeepEqual(order, []string{"tmdb-1", "hexpool", "pt-mteam"}) {
 		t.Fatalf("ApplySourceOrderToConfig returned %v", order)
 	}
-	if !reflect.DeepEqual(cfg.Subscription.SourceOrder, []string{"dian-1", "hexpool", "pt-mteam"}) {
+	if !reflect.DeepEqual(cfg.Subscription.SourceOrder, []string{"tmdb-1", "hexpool", "pt-mteam"}) {
 		t.Fatalf("cfg.Subscription.SourceOrder = %v", cfg.Subscription.SourceOrder)
 	}
 
@@ -38,7 +38,7 @@ func TestNormalizeAndApplySourceOrder(t *testing.T) {
 	for _, inst := range cfg.Plugins.Instances {
 		ids = append(ids, inst.ID)
 	}
-	wantInstances := []string{"ol-1", "dian-1", "pt-mteam", "qb-1", "tg-1"}
+	wantInstances := []string{"ol-1", "tmdb-1", "pt-mteam", "qb-1", "tg-1"}
 	if !reflect.DeepEqual(ids, wantInstances) {
 		t.Fatalf("reordered instances = %v, want %v", ids, wantInstances)
 	}
@@ -48,8 +48,8 @@ func TestNormalizeAndApplySourceOrder(t *testing.T) {
 	for _, inst := range activeSources {
 		activeIDs = append(activeIDs, inst.ID)
 	}
-	if !reflect.DeepEqual(activeIDs, []string{"dian-1", "pt-mteam", "tg-1"}) {
-		t.Fatalf("ActivePluginInstancesByCategory(source) = %v, want [dian-1 pt-mteam tg-1]", activeIDs)
+	if !reflect.DeepEqual(activeIDs, []string{"tmdb-1", "pt-mteam", "tg-1"}) {
+		t.Fatalf("ActivePluginInstancesByCategory(source) = %v, want [tmdb-1 pt-mteam tg-1]", activeIDs)
 	}
 
 	// Save & Load roundtrip preserves Subscription.SourceOrder.
@@ -61,13 +61,13 @@ func TestNormalizeAndApplySourceOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if !reflect.DeepEqual(reloaded.Subscription.SourceOrder, []string{"dian-1", "hexpool", "pt-mteam"}) {
+	if !reflect.DeepEqual(reloaded.Subscription.SourceOrder, []string{"tmdb-1", "hexpool", "pt-mteam"}) {
 		t.Fatalf("reloaded SourceOrder = %v", reloaded.Subscription.SourceOrder)
 	}
 
 	// RemoveFromSourceOrder drops both canonical and alias forms.
 	reloaded.Subscription.SourceOrder = RemoveFromSourceOrder(reloaded.Subscription.SourceOrder, "hexpool")
-	if !reflect.DeepEqual(reloaded.Subscription.SourceOrder, []string{"dian-1", "pt-mteam"}) {
+	if !reflect.DeepEqual(reloaded.Subscription.SourceOrder, []string{"tmdb-1", "pt-mteam"}) {
 		t.Fatalf("after RemoveFromSourceOrder = %v", reloaded.Subscription.SourceOrder)
 	}
 }

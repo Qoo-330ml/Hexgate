@@ -27,7 +27,6 @@ import {
 import { usePTManagement } from "./usePTManagement"
 import { useTGHistoryIndex } from "./useTGHistoryIndex"
 import UnifiedSourcesCard, { type UnifiedSourceItem } from "./UnifiedSourcesCard"
-import Dian115ExplorerDialog from "./Dian115ExplorerDialog"
 import SourceInstanceEditorDrawer from "./SourceInstanceEditorDrawer"
 import {
   buildCreateDraft,
@@ -87,7 +86,6 @@ export default function SourcePluginsPanel({
   const [hexpoolDrawerOpen, setHexpoolDrawerOpen] = useState(false)
   const [hexpoolDrawerTab, setHexpoolDrawerTab] = useState<HexPoolTab>("config")
   const [sandboxTarget, setSandboxTarget] = useState<SourceSandboxTarget | null>(null)
-  const [explorerInstance, setExplorerInstance] = useState<PluginInstance | null>(null)
   const [editorDraft, setEditorDraft] = useState<SourceEditorDraft | null>(null)
 
   const [discoveringInstanceId, setDiscoveringInstanceId] = useState("")
@@ -216,13 +214,16 @@ export default function SourcePluginsPanel({
   }, [unifiedItems.length, onTotalCountChange])
 
   const cloudPlugins = useMemo(() => {
-    const order = ["dian115", "tg", "pansou"]
+    const builtinOrder = ["tg", "pansou"]
     return plugins
       .filter(p => p.id !== "pt" && p.id !== "anime")
       .sort((a, b) => {
-        const ia = order.indexOf(a.id)
-        const ib = order.indexOf(b.id)
-        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib)
+        const ia = builtinOrder.indexOf(a.id)
+        const ib = builtinOrder.indexOf(b.id)
+        if (ia !== -1 || ib !== -1) {
+          return (ia === -1 ? -1 : ia) - (ib === -1 ? -1 : ib)
+        }
+        return (a.manifest.display_name || a.id).localeCompare(b.manifest.display_name || b.id)
       })
   }, [plugins])
 
@@ -510,16 +511,6 @@ export default function SourcePluginsPanel({
     [plugins],
   )
 
-  const pluginSupportsExplorer = useCallback(
-    (pluginType: string) => {
-      const plug = plugins.find(p => p.id === pluginType)
-      return Boolean(
-        plug?.manifest.actions?.some(a => a.id === "list_big_packages" || a.id === "list_collections"),
-      )
-    },
-    [plugins],
-  )
-
   const handleAfterMutation = useCallback(async () => {
     await loadSources()
     setPtCatalogRefreshKey(k => k + 1)
@@ -596,7 +587,6 @@ export default function SourcePluginsPanel({
         discoveringInstanceId={discoveringInstanceId}
         pluginSupportsHistory={pluginSupportsHistory}
         pluginSupportsCheckin={pluginSupportsCheckin}
-        pluginSupportsExplorer={pluginSupportsExplorer}
         onRefresh={() => {
           void loadSources()
           void ptState.loadCatalog()
@@ -612,7 +602,6 @@ export default function SourcePluginsPanel({
         onDiagnose={inst => void runDiagnose(inst)}
         onCheckin={inst => void runCheckin(inst)}
         onOpenHistory={history.openDialog}
-        onOpenExplorer={setExplorerInstance}
         onOpenSandbox={setSandboxTarget}
       />
 
@@ -639,7 +628,7 @@ export default function SourcePluginsPanel({
               ) : (
                 <div className="grid gap-2.5 sm:grid-cols-2">
                   {cloudPlugins.map(plug => {
-                    const meta = sourceTypeMeta(plug.id)
+                    const meta = sourceTypeMeta(plug.id, plug.manifest)
                     return (
                       <button
                         key={plug.id}
@@ -858,7 +847,7 @@ export default function SourcePluginsPanel({
         plugins={plugins}
         loading={loading}
         onRefresh={() => void loadSources()}
-        getTypeMeta={sourceTypeMeta}
+        getTypeMeta={type => sourceTypeMeta(type, pluginById.get(type.toLowerCase())?.manifest)}
       />
 
       <DiagnoseResultDialog result={diagResult} onClose={() => setDiagResult(null)} />
@@ -895,7 +884,10 @@ export default function SourcePluginsPanel({
 
       {/* Plugin Sandbox UI Dialog */}
       <Dialog open={Boolean(sandboxTarget)} onOpenChange={open => { if (!open) setSandboxTarget(null) }}>
-        <DialogContent className="max-w-4xl border-0 bg-transparent p-0 shadow-none">
+        <DialogContent
+          className="w-[95vw] max-w-none border-0 bg-transparent p-0 shadow-none"
+          style={{ maxWidth: sandboxTarget?.manifest.ui_entry?.width || "56rem" }}
+        >
           {sandboxTarget && (
             <PluginSandboxFrame
               pluginId={sandboxTarget.pluginId}
@@ -905,6 +897,9 @@ export default function SourcePluginsPanel({
               onClose={() => setSandboxTarget(null)}
               onConfigSaved={() => {
                 void loadSources()
+                onChanged?.()
+              }}
+              onDataChanged={() => {
                 onChanged?.()
               }}
             />
@@ -924,13 +919,6 @@ export default function SourcePluginsPanel({
           void loadSources()
           setPtCatalogRefreshKey(k => k + 1)
         }}
-      />
-
-      {/* Dian115 Big Packages / Collections / Quota Explorer */}
-      <Dian115ExplorerDialog
-        instance={explorerInstance}
-        onClose={() => setExplorerInstance(null)}
-        onSubscriptionsChanged={onChanged}
       />
 
       {/* Local History Index & Backfill Manager Dialog */}

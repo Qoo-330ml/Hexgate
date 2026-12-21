@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
-import { Check, Copy, ListFilter, QrCode, Rss, Trash2 } from "lucide-react"
+import { Check, Copy, ExternalLink, ListFilter, QrCode, Rss, Trash2 } from "lucide-react"
 import { apiFetch } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
@@ -16,6 +16,7 @@ import PluginSchemaForm from "@/components/PluginSchemaForm"
 import { JoinedTGChannelsDialog, type JoinedTGChannel } from "./SourceAuxDialogs"
 import {
   groupPluginConfigFields,
+  hasOAuthFlowAuth,
   maskRSSURL,
   TOP_LEVEL_FIELDS,
   type PluginConfigField,
@@ -60,9 +61,15 @@ export default function SourceInstanceEditorDrawer({
   const [saving, setSaving] = useState(false)
 
   const [authModalFlow, setAuthModalFlow] = useState<PluginAuthFlowSpec | null>(null)
+  const [oauthAccountLabel, setOAuthAccountLabel] = useState("")
   const [channelPickerOpen, setChannelPickerOpen] = useState(false)
   const [loadingChannels, setLoadingChannels] = useState(false)
   const [joinedChannels, setJoinedChannels] = useState<JoinedTGChannel[]>([])
+
+  const oauthFlow = useMemo(
+    () => selectedPlugin?.manifest.auth_flows?.find(f => f.kind === "oauth") ?? null,
+    [selectedPlugin],
+  )
 
   useEffect(() => {
     if (!draft) return
@@ -76,6 +83,10 @@ export default function SourceInstanceEditorDrawer({
     setHasPasskey(draft.hasPasskey)
     setAutoRSSURL(draft.autoRSSURL)
     setAuthModalFlow(null)
+    const labelKey =
+      draft.plugin?.manifest.auth_flows?.find(f => f.kind === "oauth")?.account_label_field ||
+      "channel_account_label"
+    setOAuthAccountLabel(String(draft.fieldValues[labelKey] ?? "").trim())
     setChannelPickerOpen(false)
   }, [draft])
 
@@ -98,6 +109,40 @@ export default function SourceInstanceEditorDrawer({
     (hasToken ||
       String(fieldValues.token ?? "").trim() !== "" ||
       Number(fieldValues.api_id) > 0)
+
+  const oauthChannelSchemaField = useMemo(() => {
+    if (!oauthFlow?.channel_field) return null
+    return (
+      selectedPlugin?.manifest.config_schema?.fields?.find(
+        f => f.key === oauthFlow.channel_field,
+      ) ?? null
+    )
+  }, [oauthFlow, selectedPlugin])
+
+  const oauthChannelOptions = useMemo(() => {
+    if (!oauthChannelSchemaField) return []
+    if (Array.isArray(oauthChannelSchemaField.option_items) && oauthChannelSchemaField.option_items.length > 0) {
+      return oauthChannelSchemaField.option_items
+    }
+    return (oauthChannelSchemaField.options || []).map(v => ({ value: v, label: v, description: "" }))
+  }, [oauthChannelSchemaField])
+
+  const activeOAuthChannel = oauthFlow?.channel_field
+    ? String(
+        fieldValues[oauthFlow.channel_field] ??
+          oauthChannelSchemaField?.default ??
+          oauthChannelOptions[0]?.value ??
+          "",
+      ).trim()
+    : ""
+  const activeOAuthChannelOption =
+    oauthChannelOptions.find(opt => opt.value === activeOAuthChannel) ?? oauthChannelOptions[0] ?? null
+  const hasOAuthAuth = hasOAuthFlowAuth(oauthFlow, fieldValues)
+  const oauthAuthorizedChannel = String(fieldValues.channel_authorized_channel ?? "").trim().toLowerCase()
+  const oauthBadgeLabel =
+    (!oauthAuthorizedChannel || oauthAuthorizedChannel === activeOAuthChannel.toLowerCase()) && oauthAccountLabel
+      ? oauthAccountLabel
+      : activeOAuthChannelOption?.label || activeOAuthChannel || "已授权"
 
   const saveInstance = async () => {
     if (!selectedPlugin) return
@@ -341,9 +386,13 @@ export default function SourceInstanceEditorDrawer({
           value={String(fieldValues[f.key] ?? f.default ?? "")}
           onChange={e => setFieldValues(prev => ({ ...prev, [f.key]: e.target.value }))}
         >
-          {(f.options || []).map(opt => (
-            <option key={opt} value={opt}>{opt}</option>
-          ))}
+          {Array.isArray(f.option_items) && f.option_items.length > 0
+            ? f.option_items.map(opt => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))
+            : (f.options || []).map(opt => (
+                <option key={opt} value={opt}>{opt}</option>
+              ))}
         </select>
       ) : f.type === "boolean" ? (
         <div className="pt-0.5">
@@ -419,6 +468,68 @@ export default function SourceInstanceEditorDrawer({
               </label>
             </div>
           </div>
+
+          {/* Generic Plugin OAuth Login Card (Manifest-driven) */}
+          {oauthFlow && (
+            <div className="space-y-2.5 rounded-xl border border-border/80 bg-muted/25 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">
+                  {oauthFlow.title || "账号 OAuth 授权"}
+                </span>
+                {hasOAuthAuth ? (
+                  <Badge variant="success">
+                    已授权 · {oauthBadgeLabel}
+                  </Badge>
+                ) : (
+                  <Badge variant="outline">未登录</Badge>
+                )}
+              </div>
+              {oauthFlow.channel_field && oauthChannelOptions.length > 0 && (
+                <div className="space-y-1">
+                  <Label className="text-xs">{oauthChannelSchemaField?.label || "接入渠道"}</Label>
+                  <select
+                    className="h-9 w-full rounded-xl border border-input bg-background px-2.5 text-xs"
+                    value={activeOAuthChannel}
+                    onChange={e =>
+                      setFieldValues(prev => ({
+                        ...prev,
+                        [oauthFlow.channel_field!]: e.target.value,
+                      }))
+                    }
+                  >
+                    {oauthChannelOptions.map(opt => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  {activeOAuthChannelOption?.description && (
+                    <p className="text-[11px] text-muted-foreground">{activeOAuthChannelOption.description}</p>
+                  )}
+                </div>
+              )}
+              <p className="text-[11px] text-muted-foreground">
+                {hasOAuthAuth
+                  ? "当前已完成 OAuth 授权，可直接用于搜源与插件动作；切换渠道或账号时可点击下方重新授权。"
+                  : oauthFlow.description ||
+                    "点击下方按钮前往网页完成授权，授权成功后凭据会自动同步回本机配置。"}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={hasOAuthAuth ? "outline" : "default"}
+                  className="h-8 px-3 text-xs"
+                  onClick={() => openAuthWizard(oauthFlow)}
+                >
+                  <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
+                  {hasOAuthAuth
+                    ? `重新授权${activeOAuthChannel ? `（${activeOAuthChannel}）` : ""}`
+                    : `${oauthFlow.title || "一键授权"}${activeOAuthChannel ? `（${activeOAuthChannel}）` : ""}`}
+                </Button>
+              </div>
+            </div>
+          )}
 
           {/* Structured SettingsSchema (Phase 6) or Legacy Primary Plugin Fields */}
           {selectedPlugin?.manifest.settings_schema && selectedPlugin.manifest.settings_schema.sections.length > 0 ? (
@@ -605,18 +716,71 @@ export default function SourceInstanceEditorDrawer({
         </div>
       </SlidePanel>
 
-      {/* Interactive Auth Flow Modal (e.g. Telegram QR Login + 2FA) */}
+      {/* Interactive Auth Flow Modal (QR Login + 2FA, Manifest-driven OAuth) */}
       <PluginAuthModal
         open={Boolean(authModalFlow && selectedPlugin)}
         pluginId={selectedPlugin?.id || ""}
         flow={authModalFlow}
-        startParams={{
-          api_id: Number(fieldValues.api_id) || 0,
-          api_hash: String(fieldValues.api_hash ?? "").trim(),
-          proxy_url: String(fieldValues.proxy_url ?? "").trim(),
-        }}
+        startParams={(() => {
+          if (authModalFlow?.kind === "oauth") {
+            const params: Record<string, unknown> = {
+              instance_id: editingId || "",
+              callback_origin: window.location.origin,
+            }
+            for (const [k, v] of Object.entries(fieldValues)) {
+              params[k] = typeof v === "string" ? v.trim() : v
+            }
+            return params
+          }
+          return {
+            api_id: Number(fieldValues.api_id) || 0,
+            api_hash: String(fieldValues.api_hash ?? "").trim(),
+            proxy_url: String(fieldValues.proxy_url ?? "").trim(),
+          }
+        })()}
         onClose={() => setAuthModalFlow(null)}
         onCompleted={result => {
+          if (authModalFlow?.kind === "oauth") {
+            const account = String(result.account || result.nickname || result.username || "").trim()
+            const persistExtra =
+              result.persist_extra && typeof result.persist_extra === "object"
+                ? (result.persist_extra as Record<string, unknown>)
+                : null
+            const knownFieldKeys = new Set(
+              (selectedPlugin?.manifest.config_schema?.fields || []).map(f => f.key),
+            )
+            setFieldValues(prev => {
+              const next: Record<string, string | number | boolean> = { ...prev }
+              if (persistExtra) {
+                for (const [k, v] of Object.entries(persistExtra)) {
+                  if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+                    next[k] = v
+                  }
+                }
+              }
+              for (const [k, v] of Object.entries(result)) {
+                if (!knownFieldKeys.has(k)) continue
+                if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+                  if (v !== "") next[k] = v
+                }
+              }
+              return next
+            })
+            if (account) {
+              setOAuthAccountLabel(account)
+            }
+            if (editingId) {
+              void onSaved()
+            }
+            const pluginLabel = selectedPlugin?.manifest.display_name || selectedPlugin?.id || "插件"
+            toast({
+              variant: "success",
+              text: editingId
+                ? `${pluginLabel} 授权成功（${account || "已授权"}），授权信息已自动保存`
+                : `${pluginLabel} 授权成功（${account || "已授权"}），点击底部「保存实例」即可生效`,
+            })
+            return
+          }
           const token = String(result.token || "")
           const account = String(result.account || "")
           if (token) {
@@ -625,7 +789,7 @@ export default function SourceInstanceEditorDrawer({
           toast({
             variant: "success",
             text: account
-              ? `Telegram 登录成功（${account}），会话已自动填入，记得保存实例`
+              ? `登录成功（${account}），会话已自动填入，记得保存实例`
               : "登录成功，会话已自动填入，记得保存实例",
           })
         }}

@@ -55,7 +55,6 @@ type Props = {
   discoveringInstanceId: string
   pluginSupportsHistory: (pluginType: string) => boolean
   pluginSupportsCheckin: (pluginType: string) => boolean
-  pluginSupportsExplorer: (pluginType: string) => boolean
   onRefresh: () => void
   onOpenAddPicker: () => void
   onReorder: (nextIds: string[]) => void
@@ -68,7 +67,6 @@ type Props = {
   onDiagnose: (inst: PluginInstance) => void
   onCheckin: (inst: PluginInstance) => void
   onOpenHistory: (inst: PluginInstance) => void
-  onOpenExplorer: (inst: PluginInstance) => void
   onOpenSandbox: (target: SourceSandboxTarget) => void
 }
 
@@ -143,7 +141,6 @@ export default function UnifiedSourcesCard({
   discoveringInstanceId,
   pluginSupportsHistory,
   pluginSupportsCheckin,
-  pluginSupportsExplorer,
   onRefresh,
   onOpenAddPicker,
   onReorder,
@@ -156,7 +153,6 @@ export default function UnifiedSourcesCard({
   onDiagnose,
   onCheckin,
   onOpenHistory,
-  onOpenExplorer,
   onOpenSandbox,
 }: Props) {
   const [filter, setFilter] = useState<FilterKind>("all")
@@ -546,7 +542,6 @@ export default function UnifiedSourcesCard({
                   const inst = item.instance
                   const isPT = inst.type === "pt"
                   const isAnime = inst.type === "anime"
-                  const isDian115 = inst.type === "dian115"
                   const desc = pluginById.get(inst.type.toLowerCase())
                   const demand = feedDemandById.get(inst.id)
 
@@ -563,9 +558,14 @@ export default function UnifiedSourcesCard({
                     ? (siteId || inst.name).replace(/[^a-zA-Z0-9]/g, "").slice(0, 2).toUpperCase() || "PT"
                     : ""
 
-                  const meta = sourceTypeMeta(inst.type)
-                  const autoSignin = isDian115 && getExtraBool(inst, "auto_signin")
-                  const dian115SigninMode = isDian115 && getExtraString(inst, "signin_mode").toLowerCase() === "lucky" ? "幸运" : "普通"
+                  const meta = sourceTypeMeta(inst.type, desc?.manifest)
+                  const scheduledSpec = desc?.manifest.scheduled_actions?.find(sa => sa.enable_extra_key)
+                  const autoScheduled = Boolean(
+                    scheduledSpec?.enable_extra_key && getExtraBool(inst, scheduledSpec.enable_extra_key),
+                  )
+                  const scheduledMode = scheduledSpec?.mode_extra_key
+                    ? getExtraString(inst, scheduledSpec.mode_extra_key)
+                    : ""
                   const animeSite = isAnime ? getExtraString(inst, "site") || "mikan" : ""
                   const subgroups = isAnime ? getExtraString(inst, "subgroups") : ""
 
@@ -576,7 +576,9 @@ export default function UnifiedSourcesCard({
                   const subtitleParts = [
                     displayURL,
                     subgroups ? `字幕组：${subgroups}` : "",
-                    isDian115 && autoSignin ? `每日 08:05 自动签到（${dian115SigninMode}）` : "",
+                    autoScheduled
+                      ? `定时${scheduledSpec?.title || "任务"}已开启${scheduledMode ? `（${scheduledMode}）` : ""}`
+                      : "",
                     inst.enabled && demand
                       ? demand.should_poll
                         ? "巡检中"
@@ -634,9 +636,9 @@ export default function UnifiedSourcesCard({
                                 <Badge variant={isAnime ? "blue" : "outline"} className="px-1.5 py-0 text-[10px]">
                                   {isAnime ? animeSiteLabel(animeSite) : meta.label}
                                 </Badge>
-                                {autoSignin && (
+                                {autoScheduled && (
                                   <Badge variant="success" className="px-1.5 py-0 text-[10px]">
-                                    自动签到
+                                    {scheduledSpec?.title || "定时任务"}
                                   </Badge>
                                 )}
                               </>
@@ -688,7 +690,7 @@ export default function UnifiedSourcesCard({
                           ) : null
                         )}
 
-                        {desc?.manifest.ui_entry?.entry_path && (
+                        {desc?.manifest.ui_entry?.enabled !== false && desc?.manifest.ui_entry?.entry_path && (
                           <Button
                             size="sm"
                             variant="ghost"
@@ -704,17 +706,6 @@ export default function UnifiedSourcesCard({
                           >
                             <AppWindow className="mr-1 h-3.5 w-3.5" />
                             {desc.manifest.ui_entry?.title || "插件界面"}
-                          </Button>
-                        )}
-                        {!isPT && pluginSupportsExplorer(inst.type) && (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="h-7 px-2 text-xs"
-                            onClick={() => onOpenExplorer(inst)}
-                          >
-                            <Layers className="mr-1 h-3.5 w-3.5" />
-                            专区
                           </Button>
                         )}
                         {!isPT && pluginSupportsHistory(inst.type) && (

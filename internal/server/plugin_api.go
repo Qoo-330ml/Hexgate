@@ -81,6 +81,11 @@ func upsertPluginInstanceHandler(c *gin.Context) {
 		req.ID = paramInstanceID
 	}
 	req.Type = pluginID
+	if strings.TrimSpace(req.Category) == "" {
+		if cat := pluginhost.Default().LookupPluginCategory(pluginID); cat != "" {
+			req.Category = string(cat)
+		}
+	}
 	req.Category = req.NormalizedCategory()
 	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" {
@@ -410,6 +415,13 @@ func pollPluginAuthFlowHandler(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
+	if resp != nil && resp.Status == "completed" && len(resp.Result) > 0 {
+		if instID := extraStringValue(resp.Result, "instance_id"); instID != "" {
+			if persistPluginExtraFields(c.Request.Context(), pluginID, instID, resp.Result) {
+				resp.Result["persisted"] = true
+			}
+		}
+	}
 	c.JSON(http.StatusOK, resp)
 }
 
@@ -459,31 +471,32 @@ func executePluginActionHandler(c *gin.Context) {
 		return
 	}
 	resp, err := client.ExecuteAction(c.Request.Context(), rpcCfg.ID, actionID, req.Params)
+	isCheckin, displayName, modeKey := isPluginCheckinAction(c.Request.Context(), pluginID, actionID)
 	if err != nil {
-		if pluginID == "dian115" && (strings.EqualFold(actionID, "checkin") || strings.EqualFold(actionID, "signin")) {
+		if isCheckin {
 			mode := pluginExtraString(req.Params, "mode")
-			if mode == "" && inst != nil {
-				mode = pluginExtraString(inst.Extra, "signin_mode")
+			if mode == "" && inst != nil && modeKey != "" {
+				mode = pluginExtraString(inst.Extra, modeKey)
 			}
 			label := rpcCfg.Name
 			if strings.TrimSpace(label) == "" {
 				label = rpcCfg.ID
 			}
-			emitDian115SigninLog(label, mode, "手动签到", nil, err)
+			emitPluginScheduledActionLog(pluginID, displayName, label, mode, "手动签到", nil, err)
 		}
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
-	if pluginID == "dian115" && (strings.EqualFold(actionID, "checkin") || strings.EqualFold(actionID, "signin")) {
+	if isCheckin {
 		mode := pluginExtraString(req.Params, "mode")
-		if mode == "" && inst != nil {
-			mode = pluginExtraString(inst.Extra, "signin_mode")
+		if mode == "" && inst != nil && modeKey != "" {
+			mode = pluginExtraString(inst.Extra, modeKey)
 		}
 		label := rpcCfg.Name
 		if strings.TrimSpace(label) == "" {
 			label = rpcCfg.ID
 		}
-		emitDian115SigninLog(label, mode, "手动签到", resp, nil)
+		emitPluginScheduledActionLog(pluginID, displayName, label, mode, "手动签到", resp, nil)
 	}
 	if pluginID == "pt" && strings.EqualFold(actionID, "discover_rss") && resp != nil && resp.OK {
 		overwritePK := false
@@ -527,6 +540,13 @@ func executePluginLevelActionHandler(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
+	}
+	if resp != nil && resp.OK && len(resp.Data) > 0 {
+		if instID := extraStringValue(resp.Data, "instance_id"); instID != "" {
+			if persistPluginExtraFields(c.Request.Context(), pluginID, instID, resp.Data) {
+				resp.Data["persisted"] = true
+			}
+		}
 	}
 	c.JSON(http.StatusOK, resp)
 }
@@ -691,8 +711,11 @@ func isSourcePluginForProxyInheritance(inst gcfg.PluginInstance, normType string
 }
 
 func isKnownSourcePluginType(normType string) bool {
+	if cat := pluginhost.Default().LookupPluginCategory(normType); cat != "" {
+		return cat == vfsplugin.CategorySource
+	}
 	switch strings.ToLower(strings.TrimSpace(normType)) {
-	case "tg", "pansou", "anime", "pt", "dian115":
+	case "tg", "pansou", "anime", "pt":
 		return true
 	default:
 		return false

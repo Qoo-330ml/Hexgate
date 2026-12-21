@@ -289,7 +289,7 @@ func (m *Manager) ReconcileInstances(ctx context.Context, instances []vfsplugin.
 			}
 		}
 
-		if isSourcePluginType(inst.Type) {
+		if m.isSourcePlugin(inst.Type) {
 			src, err := m.AcquireSourceClient(inst, pol)
 			if err != nil {
 				return
@@ -299,7 +299,7 @@ func (m *Manager) ReconcileInstances(ctx context.Context, instances []vfsplugin.
 			}
 			return
 		}
-		if isDownloaderPluginType(inst.Type) {
+		if m.isDownloaderPlugin(inst.Type) {
 			dl, err := m.AcquireDownloaderClient(inst, pol)
 			if err != nil {
 				return
@@ -339,6 +339,20 @@ func (m *Manager) CloseAllDrivers() {
 	for _, drv := range drivers {
 		drv.Close()
 	}
+}
+
+func (m *Manager) isSourcePlugin(pluginType string) bool {
+	if cat := m.LookupPluginCategory(pluginType); cat != "" {
+		return cat == vfsplugin.CategorySource
+	}
+	return isSourcePluginType(pluginType)
+}
+
+func (m *Manager) isDownloaderPlugin(pluginType string) bool {
+	if cat := m.LookupPluginCategory(pluginType); cat != "" {
+		return cat == vfsplugin.CategoryDownloader
+	}
+	return isDownloaderPluginType(pluginType)
 }
 
 func isSourcePluginType(pluginType string) bool {

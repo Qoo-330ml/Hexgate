@@ -71,7 +71,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 ENV TZ=Asia/Shanghai \
-    HEXGATE_PLUGIN_DIR=/app/plugins/drivers:/app/plugins/sources:/app/plugins/downloaders:/data/plugins/drivers:/data/plugins/sources:/data/plugins/downloaders
+    HEXGATE_PLUGIN_DIR=/data/plugins/drivers:/data/plugins/sources:/data/plugins/downloaders:/app/plugins/drivers:/app/plugins/sources:/app/plugins/downloaders
 
 COPY --from=go-builder /out/caddy /usr/local/bin/caddy
 COPY --from=go-builder /out/server /usr/local/bin/hexgate-server
@@ -83,7 +83,7 @@ COPY data/config.example.yaml /app/config.example.yaml
 
 COPY --from=frontend-builder /frontend/dist /app/frontend/dist
 
-RUN mkdir -p /data /data/plugins/drivers /data/plugins/sources /data/plugins/downloaders /strm /data/log /media
+RUN mkdir -p /data /data/plugins/drivers /data/plugins/sources /data/plugins/downloaders /data/plugins/staging /data/plugins/state /strm /data/log /media
 
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh

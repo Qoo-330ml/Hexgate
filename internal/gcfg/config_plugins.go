@@ -61,7 +61,7 @@ func (p PluginInstance) NormalizedCategory() string {
 		return "storage"
 	}
 	switch strings.ToLower(strings.TrimSpace(p.Type)) {
-	case "pansou", "tg", "anime", "pt", "dian115":
+	case "pansou", "tg", "anime", "pt":
 		return "source"
 	case "qbittorrent", "transmission":
 		return "downloader"

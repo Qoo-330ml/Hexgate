@@ -100,6 +100,7 @@ export interface PluginSchemaField {
   pattern?: string
   read_only?: boolean
   hidden?: boolean
+  advanced?: boolean
   help?: string
 }
 
@@ -138,7 +139,23 @@ export interface PluginHostPolicyDefaults {
 export interface PluginAuthFlowSpec {
   id: string
   title: string
+  description?: string
   kind: string
+  callback_action?: string
+  channel_field?: string
+  account_label_field?: string
+  auth_check_fields?: string[]
+  param_fields?: string[]
+}
+
+export interface PluginScheduledActionSpec {
+  id: string
+  action_id: string
+  title?: string
+  default_cron?: string
+  enable_extra_key?: string
+  mode_extra_key?: string
+  catchup_after_hour?: number
 }
 
 export interface PluginActionSpec {
@@ -150,6 +167,7 @@ export interface PluginActionSpec {
 
 export interface PluginManifest {
   id: string
+  category?: string
   display_name: string
   version: string
   api_version: string
@@ -160,6 +178,7 @@ export interface PluginManifest {
   default_policy?: PluginHostPolicyDefaults
   auth_flows?: PluginAuthFlowSpec[]
   actions?: PluginActionSpec[]
+  scheduled_actions?: PluginScheduledActionSpec[]
 }
 
 export interface PluginDescriptor {
@@ -167,6 +186,9 @@ export interface PluginDescriptor {
   running: boolean
   socket_path?: string
   binary_path?: string
+  source?: string
+  removable?: boolean
+  has_builtin_fallback?: boolean
   manifest: PluginManifest
   error?: string
 }
@@ -453,7 +475,6 @@ const NON_STORAGE_PLUGIN_TYPES = new Set([
   "tg",
   "anime",
   "pt",
-  "dian115",
   "qbittorrent",
   "transmission",
 ])

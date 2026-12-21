@@ -71,7 +71,7 @@ type HexPoolConfig struct {
 }
 
 // DefaultTransferInboxDir is the single fixed cloud inbox folder for all transfer methods
-// (115 share transfer, Dian115/TG/PanSou subscriptions, HexPool rapid receive, cloud offline, etc.).
+// (115 share transfer, external source subscriptions, HexPool rapid receive, cloud offline, etc.).
 const DefaultTransferInboxDir = "/HexGate收件箱"
 
 // EffectivePublishMode returns the locked HexPool publishing mode ("strm").

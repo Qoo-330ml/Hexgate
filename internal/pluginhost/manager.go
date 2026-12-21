@@ -21,6 +21,7 @@ import (
 // Options configures a plugin Manager lifecycle and discovery paths.
 type Options struct {
 	PluginDirs  []string
+	InstallRoot string
 	RunDir      string
 	StateDir    string
 	SocketsFile string
@@ -55,6 +56,7 @@ type cachedExternalClient struct {
 type Manager struct {
 	mu          sync.Mutex
 	pluginDirs  []string
+	installRoot string
 	runDir      string
 	stateDir    string
 	socketsFile string
@@ -67,6 +69,7 @@ type Manager struct {
 	sources     map[string]*registeredSource
 	downloaders map[string]*registeredDownloader
 	buildMu     sync.Mutex
+	installMu   sync.Mutex
 
 	socketsCacheMu   sync.Mutex
 	socketsCachePath string
@@ -90,10 +93,27 @@ func Default() *Manager {
 }
 
 func defaultOptions() Options {
+	cfgDir := "data"
+	if cfgPath := strings.TrimSpace(os.Getenv("CONFIG_PATH")); cfgPath != "" {
+		cfgDir = filepath.Dir(cfgPath)
+	}
+	installRoot := strings.TrimSpace(os.Getenv("HEXGATE_PLUGIN_INSTALL_DIR"))
+	if installRoot == "" {
+		installRoot = filepath.Join(cfgDir, "plugins")
+	}
+
 	var dirs []string
 	if envDir := strings.TrimSpace(os.Getenv("HEXGATE_PLUGIN_DIR")); envDir != "" {
 		dirs = append(dirs, filepath.SplitList(envDir)...)
 	}
+	// External writable install directories always take precedence over built-in directories
+	// so uploaded or URL-installed plugins can be added or cleanly override built-in ones.
+	externalDirs := []string{
+		filepath.Join(installRoot, "drivers"),
+		filepath.Join(installRoot, "sources"),
+		filepath.Join(installRoot, "downloaders"),
+	}
+	dirs = append(externalDirs, dirs...)
 	if exe, err := os.Executable(); err == nil {
 		exeDir := filepath.Dir(exe)
 		dirs = append(dirs,
@@ -113,6 +133,7 @@ func defaultOptions() Options {
 		filepath.Join("data", "plugins", "sources"),
 		filepath.Join("data", "plugins", "downloaders"),
 	)
+	dirs = dedupeDirs(dirs)
 
 	runDir := strings.TrimSpace(os.Getenv("HEXGATE_PLUGIN_RUN_DIR"))
 	socketsFile := strings.TrimSpace(os.Getenv("HEXGATE_PLUGIN_SOCKETS_FILE"))
@@ -128,11 +149,10 @@ func defaultOptions() Options {
 		if stateDir == "" {
 			stateDir = filepath.Join(runDir, "state")
 		}
-	} else {
-		cfgDir := "data"
-		if cfgPath := strings.TrimSpace(os.Getenv("CONFIG_PATH")); cfgPath != "" {
-			cfgDir = filepath.Dir(cfgPath)
+		if strings.TrimSpace(os.Getenv("HEXGATE_PLUGIN_INSTALL_DIR")) == "" {
+			installRoot = filepath.Join(runDir, "installed")
 		}
+	} else {
 		if runDir == "" {
 			runDir = filepath.Join(cfgDir, "run", "plugins")
 		}
@@ -140,16 +160,35 @@ func defaultOptions() Options {
 			socketsFile = filepath.Join(cfgDir, "run", "plugin_sockets.json")
 		}
 		if stateDir == "" {
-			stateDir = filepath.Join(cfgDir, "plugins", "state")
+			stateDir = filepath.Join(installRoot, "state")
 		}
 	}
 
 	return Options{
 		PluginDirs:  dirs,
+		InstallRoot: installRoot,
 		RunDir:      runDir,
 		StateDir:    stateDir,
 		SocketsFile: socketsFile,
 	}
+}
+
+func dedupeDirs(dirs []string) []string {
+	seen := make(map[string]struct{}, len(dirs))
+	out := make([]string, 0, len(dirs))
+	for _, raw := range dirs {
+		d := strings.TrimSpace(raw)
+		if d == "" {
+			continue
+		}
+		cleaned := filepath.Clean(d)
+		if _, ok := seen[cleaned]; ok {
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		out = append(out, cleaned)
+	}
+	return out
 }
 
 // NewManager constructs a plugin Manager with explicit options.
@@ -163,12 +202,16 @@ func NewManager(opts Options) *Manager {
 	if opts.StateDir == "" {
 		opts.StateDir = filepath.Join(opts.RunDir, "state")
 	}
+	if opts.InstallRoot == "" {
+		opts.InstallRoot = filepath.Dir(opts.StateDir)
+	}
 	logf := opts.Logger
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
 	return &Manager{
-		pluginDirs:  opts.PluginDirs,
+		pluginDirs:  dedupeDirs(opts.PluginDirs),
+		installRoot: filepath.Clean(opts.InstallRoot),
 		runDir:      opts.RunDir,
 		stateDir:    opts.StateDir,
 		socketsFile: opts.SocketsFile,
@@ -201,14 +244,20 @@ func (m *Manager) startLockFor(id string) *sync.Mutex {
 func (m *Manager) Configure(opts Options) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if strings.TrimSpace(opts.InstallRoot) != "" {
+		m.installRoot = filepath.Clean(opts.InstallRoot)
+	}
 	if len(opts.PluginDirs) > 0 {
-		m.pluginDirs = opts.PluginDirs
+		m.pluginDirs = dedupeDirs(opts.PluginDirs)
 	}
 	if strings.TrimSpace(opts.RunDir) != "" {
 		m.runDir = opts.RunDir
 	}
 	if strings.TrimSpace(opts.StateDir) != "" {
 		m.stateDir = opts.StateDir
+		if strings.TrimSpace(opts.InstallRoot) == "" && strings.TrimSpace(m.installRoot) == "" {
+			m.installRoot = filepath.Dir(opts.StateDir)
+		}
 	}
 	if strings.TrimSpace(opts.SocketsFile) != "" {
 		m.socketsFile = opts.SocketsFile
@@ -221,6 +270,26 @@ func (m *Manager) Configure(opts Options) {
 	if opts.Logger != nil {
 		m.logf = opts.Logger
 	}
+}
+
+// InstallRoot returns the writable root directory used for externally installed plugin binaries.
+func (m *Manager) InstallRoot() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if strings.TrimSpace(m.installRoot) != "" {
+		return m.installRoot
+	}
+	if strings.TrimSpace(m.stateDir) != "" {
+		return filepath.Dir(m.stateDir)
+	}
+	return filepath.Join("data", "plugins")
+}
+
+// StateDir returns the base directory where per-plugin state folders live.
+func (m *Manager) StateDir() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stateDir
 }
 
 // NormalizePluginType canonicalizes plugin type identifiers.
@@ -294,6 +363,239 @@ func (m *Manager) StartAll(ctx context.Context) error {
 		}
 	}
 	return firstErr
+}
+
+// StopPlugin gracefully terminates a single managed plugin process, clears cached host clients/drivers
+// for that plugin, and updates sockets.json so external peers (like Caddy) re-resolve on demand.
+func (m *Manager) StopPlugin(ctx context.Context, pluginType string) error {
+	id := NormalizePluginType(pluginType)
+	if id == "" {
+		return nil
+	}
+	startMu := m.startLockFor(id)
+	startMu.Lock()
+	defer startMu.Unlock()
+
+	var proc *managedProcess
+	var ext *cachedExternalClient
+	var driversToClose []*RemoteVFSDriver
+
+	m.mu.Lock()
+	proc = m.procs[id]
+	delete(m.procs, id)
+	ext = m.extClients[id]
+	delete(m.extClients, id)
+	for k, reg := range m.drivers {
+		if reg != nil && NormalizePluginType(reg.pluginType) == id {
+			if reg.driver != nil {
+				driversToClose = append(driversToClose, reg.driver)
+			}
+			delete(m.drivers, k)
+		}
+	}
+	for k, reg := range m.sources {
+		if reg != nil && NormalizePluginType(reg.pluginType) == id {
+			delete(m.sources, k)
+		}
+	}
+	for k, reg := range m.downloaders {
+		if reg != nil && NormalizePluginType(reg.pluginType) == id {
+			delete(m.downloaders, k)
+		}
+	}
+	_ = m.writeSocketsFileLocked(m.snapshotSocketsLocked())
+	m.mu.Unlock()
+
+	m.socketsCacheMu.Lock()
+	m.socketsCacheAt = time.Time{}
+	m.socketsCacheMu.Unlock()
+
+	for _, drv := range driversToClose {
+		drv.Close()
+	}
+	if ext != nil && ext.client != nil {
+		ext.client.CloseIdleConnections()
+	}
+	if proc != nil {
+		if proc.client != nil {
+			proc.client.CloseIdleConnections()
+		}
+		if proc.stdinPipe != nil {
+			_ = proc.stdinPipe.Close()
+		}
+		if proc.cmd != nil && proc.cmd.Process != nil {
+			_ = proc.cmd.Process.Signal(syscall.SIGTERM)
+			waitTimeout := 3 * time.Second
+			select {
+			case <-proc.doneCh:
+			case <-ctx.Done():
+				_ = proc.cmd.Process.Kill()
+				<-proc.doneCh
+			case <-time.After(waitTimeout):
+				_ = proc.cmd.Process.Kill()
+				<-proc.doneCh
+			}
+		}
+		if proc.logFile != nil {
+			_ = proc.logFile.Close()
+		}
+		if !proc.adopted && proc.socketPath != "" {
+			_ = os.Remove(proc.socketPath)
+		}
+	}
+	return nil
+}
+
+// ReloadPlugin stops any running instance of pluginType and re-launches it from the highest-priority binary.
+func (m *Manager) ReloadPlugin(ctx context.Context, pluginType string) (*vfsplugin.Manifest, error) {
+	id := NormalizePluginType(pluginType)
+	if id == "" {
+		return nil, fmt.Errorf("插件 ID 不能为空")
+	}
+	if err := m.StopPlugin(ctx, id); err != nil {
+		return nil, err
+	}
+	client, err := m.EnsureClient(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return m.getOrFetchManifest(ctx, id, client)
+}
+
+// ProbeBinary starts a candidate plugin binary in an isolated temporary directory and UDS socket,
+// validates its health and manifest, and tears it down before returning.
+func (m *Manager) ProbeBinary(ctx context.Context, binPath string) (*vfsplugin.Manifest, error) {
+	if strings.TrimSpace(binPath) == "" {
+		return nil, fmt.Errorf("插件二进制路径不能为空")
+	}
+	info, err := os.Stat(binPath)
+	if err != nil || info.IsDir() {
+		return nil, fmt.Errorf("插件二进制不可访问: %s", binPath)
+	}
+	if info.Mode()&0o111 == 0 {
+		if chErr := os.Chmod(binPath, 0o755); chErr != nil {
+			return nil, fmt.Errorf("无法赋予插件可执行权限: %w", chErr)
+		}
+	}
+
+	probeBase := ""
+	if info, statErr := os.Stat("/tmp"); statErr == nil && info.IsDir() {
+		probeBase = "/tmp"
+	}
+	probeDir, err := os.MkdirTemp(probeBase, "hg-probe-*")
+	if err != nil {
+		return nil, fmt.Errorf("创建探针临时目录失败: %w", err)
+	}
+	defer os.RemoveAll(probeDir)
+
+	stateDir := filepath.Join(probeDir, "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		return nil, err
+	}
+	sockPath := filepath.Join(probeDir, "probe.sock")
+
+	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	cmd := exec.Command(binPath, "-socket", sockPath, "-state-dir", stateDir, "-watch-stdin")
+	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%s", vfsplugin.PluginMagicEnv, vfsplugin.PluginMagicValue))
+	stdinPipe, _ := cmd.StdinPipe()
+	var stderrBuf strings.Builder
+	cmd.Stdout = io.Discard
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		if stdinPipe != nil {
+			_ = stdinPipe.Close()
+		}
+		return nil, fmt.Errorf("探针启动插件失败: %w", err)
+	}
+
+	doneCh := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(doneCh)
+	}()
+
+	cleanup := func() {
+		if stdinPipe != nil {
+			_ = stdinPipe.Close()
+		}
+		if cmd.Process != nil {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case <-doneCh:
+			case <-time.After(1500 * time.Millisecond):
+				_ = cmd.Process.Kill()
+				<-doneCh
+			}
+		}
+	}
+	defer cleanup()
+
+	client := vfsplugin.NewClient(sockPath)
+	defer client.CloseIdleConnections()
+
+	health, err := waitPluginReady(probeCtx, client, doneCh)
+	if err != nil {
+		tail := strings.TrimSpace(stderrBuf.String())
+		if len(tail) > 400 {
+			tail = tail[len(tail)-400:]
+		}
+		if tail != "" {
+			return nil, fmt.Errorf("插件预检失败: %w（输出: %s）", err, tail)
+		}
+		return nil, fmt.Errorf("插件预检失败: %w", err)
+	}
+	if health != nil && strings.TrimSpace(health.APIVersion) != "" && health.APIVersion != vfsplugin.APIVersion {
+		return nil, fmt.Errorf("插件协议版本不兼容: 期望 %s，实际 %s", vfsplugin.APIVersion, health.APIVersion)
+	}
+
+	manifest, err := client.Manifest(probeCtx)
+	if err != nil {
+		return nil, fmt.Errorf("读取插件 Manifest 失败: %w", err)
+	}
+	if manifest == nil || strings.TrimSpace(manifest.ID) == "" {
+		return nil, fmt.Errorf("插件 Manifest 缺少合法 ID")
+	}
+	if strings.TrimSpace(manifest.APIVersion) != "" && manifest.APIVersion != vfsplugin.APIVersion {
+		return nil, fmt.Errorf("插件 Manifest 协议版本不兼容: 期望 %s，实际 %s", vfsplugin.APIVersion, manifest.APIVersion)
+	}
+	return manifest, nil
+}
+
+// LookupPluginCategory resolves the canonical category for pluginID from running/cached manifests
+// or discovered binary naming prefixes. Returns "" when unknown.
+func (m *Manager) LookupPluginCategory(pluginID string) vfsplugin.PluginCategory {
+	id := NormalizePluginType(pluginID)
+	if id == "" {
+		return ""
+	}
+	m.mu.Lock()
+	if proc := m.procs[id]; proc != nil && proc.manifest.ID != "" {
+		cat := proc.manifest.NormalizedCategory()
+		m.mu.Unlock()
+		return cat
+	}
+	if ext := m.extClients[id]; ext != nil && ext.hasManifest && ext.manifest.ID != "" {
+		cat := ext.manifest.NormalizedCategory()
+		m.mu.Unlock()
+		return cat
+	}
+	m.mu.Unlock()
+
+	if bin := m.findBinary(id); bin != "" {
+		base := filepath.Base(bin)
+		switch {
+		case strings.HasPrefix(base, "hexgate-source-"):
+			return vfsplugin.CategorySource
+		case strings.HasPrefix(base, "hexgate-downloader-"):
+			return vfsplugin.CategoryDownloader
+		case strings.HasPrefix(base, "hexgate-driver-"):
+			return vfsplugin.CategoryStorage
+		}
+	}
+	return ""
 }
 
 // StopAll terminates all child plugin processes started by this Manager and cleans runtime sockets.
@@ -546,12 +848,26 @@ func (m *Manager) ensureCachedExternalClient(ctx context.Context, id, sock strin
 
 // PluginDescriptor describes a discovered or running VFS driver plugin and its manifest.
 type PluginDescriptor struct {
-	ID         string             `json:"id"`
-	Running    bool               `json:"running"`
-	SocketPath string             `json:"socket_path,omitempty"`
-	BinaryPath string             `json:"binary_path,omitempty"`
-	Manifest   vfsplugin.Manifest `json:"manifest"`
-	Error      string             `json:"error,omitempty"`
+	ID                 string             `json:"id"`
+	Running            bool               `json:"running"`
+	SocketPath         string             `json:"socket_path,omitempty"`
+	BinaryPath         string             `json:"binary_path,omitempty"`
+	Source             string             `json:"source,omitempty"` // "builtin" | "external" | "override" | "socket"
+	Removable          bool               `json:"removable,omitempty"`
+	HasBuiltinFallback bool               `json:"has_builtin_fallback,omitempty"`
+	Manifest           vfsplugin.Manifest `json:"manifest"`
+	Error              string             `json:"error,omitempty"`
+}
+
+// BinarySlot records the active binary path and whether it is externally installed or overrides a built-in binary.
+type BinarySlot struct {
+	ID                 string
+	ActivePath         string
+	ExternalPath       string
+	BuiltinPath        string
+	Source             string // "builtin" | "external" | "override"
+	Removable          bool
+	HasBuiltinFallback bool
 }
 
 // ListLoadedManifests returns manifests for currently active plugins.
@@ -604,12 +920,12 @@ func (m *Manager) getOrFetchManifest(ctx context.Context, id string, client *vfs
 // DiscoverPlugins inspects all configured binaries, running processes, and external sockets,
 // starting discovered binaries on demand to collect live Manifest metadata.
 func (m *Manager) DiscoverPlugins(ctx context.Context) []PluginDescriptor {
-	bins := m.discoverBinaries()
+	slots := m.DiscoverBinarySlots()
 
 	m.mu.Lock()
-	idsMap := make(map[string]struct{}, len(bins)+len(m.procs)+len(m.external))
+	idsMap := make(map[string]struct{}, len(slots)+len(m.procs)+len(m.external))
 	extSockets := make(map[string]string, len(m.external))
-	for id := range bins {
+	for id := range slots {
 		idsMap[id] = struct{}{}
 	}
 	for id := range m.procs {
@@ -647,10 +963,18 @@ func (m *Manager) DiscoverPlugins(ctx context.Context) []PluginDescriptor {
 			defer wg.Done()
 			defer func() { <-sem }()
 
+			slot := slots[pluginID]
+			src := slot.Source
+			if src == "" && extSockets[pluginID] != "" {
+				src = "socket"
+			}
 			desc := PluginDescriptor{
-				ID:         pluginID,
-				BinaryPath: bins[pluginID],
-				Manifest:   vfsplugin.Manifest{ID: pluginID, DisplayName: displayLabel(pluginID), APIVersion: vfsplugin.APIVersion},
+				ID:                 pluginID,
+				BinaryPath:         slot.ActivePath,
+				Source:             src,
+				Removable:          slot.Removable,
+				HasBuiltinFallback: slot.HasBuiltinFallback,
+				Manifest:           vfsplugin.Manifest{ID: pluginID, DisplayName: displayLabel(pluginID), APIVersion: vfsplugin.APIVersion},
 			}
 			client, err := m.EnsureClient(ctx, pluginID)
 			if err != nil {
@@ -992,12 +1316,31 @@ var pluginBinaryPrefixes = []string{
 	"hexgate-downloader-",
 }
 
-func (m *Manager) discoverBinaries() map[string]string {
+func (m *Manager) isPathUnderInstallRoot(path string) bool {
+	root := strings.TrimSpace(m.InstallRoot())
+	if root == "" || strings.TrimSpace(path) == "" {
+		return false
+	}
+	absRoot, err1 := filepath.Abs(root)
+	absPath, err2 := filepath.Abs(path)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absPath)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel)
+}
+
+// DiscoverBinarySlots inspects all configured plugin directories and classifies each plugin binary
+// as "external", "builtin", or "override" (external binary shadowing a built-in binary).
+func (m *Manager) DiscoverBinarySlots() map[string]BinarySlot {
 	m.mu.Lock()
 	dirs := append([]string(nil), m.pluginDirs...)
 	m.mu.Unlock()
 
-	found := make(map[string]string)
+	slots := make(map[string]BinarySlot)
 	for _, dir := range dirs {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -1015,13 +1358,59 @@ func (m *Manager) discoverBinaries() map[string]string {
 					break
 				}
 			}
-			if id == "" || found[id] != "" {
+			if id == "" {
 				continue
 			}
 			full := filepath.Join(dir, name)
-			if info, statErr := os.Stat(full); statErr == nil && info.Mode()&0o111 != 0 {
-				found[id] = full
+			info, statErr := os.Stat(full)
+			if statErr != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+				continue
 			}
+			slot := slots[id]
+			slot.ID = id
+			isExt := m.isPathUnderInstallRoot(full)
+			if slot.ActivePath == "" {
+				slot.ActivePath = full
+			}
+			if isExt {
+				if slot.ExternalPath == "" {
+					slot.ExternalPath = full
+				}
+			} else {
+				if slot.BuiltinPath == "" {
+					slot.BuiltinPath = full
+				}
+			}
+			slots[id] = slot
+		}
+	}
+
+	for id, slot := range slots {
+		switch {
+		case slot.ExternalPath != "" && slot.BuiltinPath != "" && slot.ActivePath == slot.ExternalPath:
+			slot.Source = "override"
+			slot.Removable = true
+			slot.HasBuiltinFallback = true
+		case slot.ExternalPath != "" && slot.ActivePath == slot.ExternalPath:
+			slot.Source = "external"
+			slot.Removable = true
+			slot.HasBuiltinFallback = false
+		default:
+			slot.Source = "builtin"
+			slot.Removable = false
+			slot.HasBuiltinFallback = false
+		}
+		slots[id] = slot
+	}
+	return slots
+}
+
+func (m *Manager) discoverBinaries() map[string]string {
+	slots := m.DiscoverBinarySlots()
+	found := make(map[string]string, len(slots))
+	for id, slot := range slots {
+		if slot.ActivePath != "" {
+			found[id] = slot.ActivePath
 		}
 	}
 	return found

@@ -29,7 +29,7 @@ const (
 // - connect-src 'none' blocks direct XHR/fetch to main site or external exfiltration
 // - frame-ancestors 'self' allows embedding only inside Hexgate
 // - base-uri 'none' and form-action 'none' block navigation hijacking
-const pluginSandboxCSP = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; frame-ancestors 'self'; form-action 'none'; base-uri 'none'"
+const pluginSandboxCSP = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'none'; frame-ancestors 'self'; form-action 'none'; base-uri 'none'"
 
 type pluginUITicketRecord struct {
 	PluginID   string

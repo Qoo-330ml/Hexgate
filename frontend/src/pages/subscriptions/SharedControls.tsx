@@ -256,7 +256,7 @@ export function SourceChipsPicker({
               title={
                 globalSourceOrder && globalSourceOrder.length > 0
                   ? "恢复为「设置 → 扩展与协作」中的全局资源源顺位"
-                  : "按系统推荐顺序全选（免费分享 → HexPool → 颠影 → 动漫/PT）"
+                  : "按系统推荐顺序全选（免费分享 → HexPool → 扩展源 → 动漫/PT）"
               }
             >
               恢复默认

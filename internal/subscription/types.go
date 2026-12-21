@@ -8,7 +8,7 @@ import (
 )
 
 // DefaultDeliveryOrder prefers free public cloud shares first, then falls back to private
-// HexPool assist, then paid lazy-unlock cloud shares (e.g. Dian115 points), before offline/PT.
+// HexPool assist, then paid lazy-unlock cloud shares (e.g. points-gated items), before offline/PT.
 var DefaultDeliveryOrder = []string{
 	"cloud_share",
 	"hexpool_rapid",

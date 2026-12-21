@@ -22,6 +22,7 @@ const AccountPage = lazy(() => import("@/pages/Account"))
 const PlaybackMonitorPage = lazy(() => import("@/pages/PlaybackMonitor"))
 const SourcePluginsPanel = lazy(() => import("@/pages/subscriptions/SourcePluginsPanel"))
 const DownloadersPanel = lazy(() => import("@/pages/subscriptions/DownloadersPanel"))
+const PluginPackagesPanel = lazy(() => import("@/pages/settings/PluginPackagesPanel"))
 const AccountAndAboutPanel = lazy(() => import("@/pages/settings/AccountAndAboutPanel"))
 
 function SettingsPanelFallback() {
@@ -77,10 +78,10 @@ const CATEGORIES: SettingsCategory[] = [
   {
     id: "extensions",
     label: "扩展与协作",
-    subtitle: "统一管理资源源顺位（网盘 / 动漫 / PT / HexPool）与下载器",
+    subtitle: "统一管理资源源顺位、下载器与外置插件上传/链接安装",
     icon: Puzzle,
     color: "#6d5dfc",
-    keywords: "source plugin downloader pansou tg pt anime mikan nyaa dmhy 动漫 qbittorrent transmission hexpool 协作 插件 下载器 订阅源 模块 排序 优先级",
+    keywords: "source plugin downloader pansou tg pt anime mikan nyaa dmhy 动漫 qbittorrent transmission hexpool 协作 插件 下载器 订阅源 模块 排序 优先级 上传 链接 安装 外置 私有",
   },
   {
     id: "notify",
@@ -129,10 +130,11 @@ function EmbySettingsCombined() {
   )
 }
 
-type ExtensionsTab = "sources" | "downloaders"
+type ExtensionsTab = "sources" | "downloaders" | "packages"
 
 function parseExtensionsTab(raw: string | null | undefined, fallback: ExtensionsTab = "sources"): ExtensionsTab {
   if (raw === "downloaders") return "downloaders"
+  if (raw === "packages" || raw === "plugins") return "packages"
   if (raw === "sources" || raw === "general" || raw === "pt" || raw === "hexpool") return "sources"
   return fallback
 }
@@ -143,6 +145,7 @@ function ExtensionsSettingsCombined({ initialOpenHexPool = false }: { initialOpe
   const [extTab, setExtTab] = useState<ExtensionsTab>(() => parseExtensionsTab(searchParams.get("tab"), "sources"))
   const [sourceCount, setSourceCount] = useState<number | null>(null)
   const [downloaderCount, setDownloaderCount] = useState<number | null>(null)
+  const [packageCount, setPackageCount] = useState<number | null>(null)
 
   const shouldOpenHexPool = initialOpenHexPool || searchParams.get("tab") === "hexpool"
 
@@ -168,6 +171,10 @@ function ExtensionsSettingsCombined({ initialOpenHexPool = false }: { initialOpe
     setDownloaderCount(count)
   }, [])
 
+  const handlePackageCount = useCallback((count: number) => {
+    setPackageCount(count)
+  }, [])
+
   const tabBar = (
     <SegmentedControl
       value={extTab}
@@ -188,6 +195,15 @@ function ExtensionsSettingsCombined({ initialOpenHexPool = false }: { initialOpe
             <>
               <span className="sm:hidden">下载器{downloaderCount !== null ? ` (${downloaderCount})` : ""}</span>
               <span className="hidden sm:inline">{downloaderCount !== null ? `下载器与硬链 (${downloaderCount})` : "下载器与硬链"}</span>
+            </>
+          ),
+        },
+        {
+          value: "packages",
+          label: (
+            <>
+              <span className="sm:hidden">插件包{packageCount !== null ? ` (${packageCount})` : ""}</span>
+              <span className="hidden sm:inline">{packageCount !== null ? `插件包管理 (${packageCount})` : "插件包管理"}</span>
             </>
           ),
         },
@@ -224,6 +240,8 @@ function ExtensionsSettingsCombined({ initialOpenHexPool = false }: { initialOpe
         <Suspense fallback={<SettingsPanelFallback />}>
           {extTab === "downloaders" ? (
             <DownloadersPanel tabBar={tabBar} onCountChange={handleDownloaderCount} />
+          ) : extTab === "packages" ? (
+            <PluginPackagesPanel tabBar={tabBar} onCountChange={handlePackageCount} />
           ) : (
             <SourcePluginsPanel
               tabBar={tabBar}

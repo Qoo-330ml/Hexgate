@@ -36,22 +36,13 @@ export const TOP_LEVEL_FIELDS = new Set([
   "insecure_tls",
 ])
 
-// Fields shown on the first screen of the SlidePanel drawer for each source plugin type.
+// Fields shown on the first screen of the SlidePanel drawer for built-in source plugin types
+// that do not yet annotate individual fields with `advanced: true`.
 // All remaining manifest fields + host rate-limit tuning are tucked inside <AdvancedSection>.
 export const PRIMARY_FIELD_KEYS: Record<string, Set<string>> = {
   pansou: new Set(["base_url", "token", "cloud_types"]),
   anime: new Set(["site", "subgroups", "exclude_keywords"]),
   tg: new Set(["channels", "cloud_types"]),
-  dian115: new Set([
-    "base_url",
-    "username",
-    "password",
-    "accounts",
-    "auto_unlock_paid",
-    "daily_point_budget",
-    "auto_signin",
-    "signin_mode",
-  ]),
   pt: new Set(["site_id", "base_url", "token", "passkey", "rss_url"]),
 }
 
@@ -96,7 +87,25 @@ export function animeSiteLabel(site: string): string {
   }
 }
 
-export function sourceTypeMeta(type: string) {
+function shortIconFromLabel(raw: string, fallback: string): string {
+  const trimmed = raw.trim()
+  if (trimmed) {
+    const first = Array.from(trimmed)[0] || ""
+    if (first && /[\u4e00-\u9fff]/.test(first)) {
+      return first
+    }
+    const ascii = trimmed.replace(/[^a-zA-Z0-9]/g, "")
+    if (ascii) {
+      return ascii.slice(0, 2).toUpperCase()
+    }
+  }
+  return fallback.slice(0, 2).toUpperCase() || "PL"
+}
+
+export function sourceTypeMeta(
+  type: string,
+  manifest?: Pick<PluginDescriptor["manifest"], "display_name" | "capabilities" | "ui_entry"> | null,
+) {
   switch (type) {
     case "anime":
       return {
@@ -119,13 +128,6 @@ export function sourceTypeMeta(type: string) {
         desc: "对接自托管 PanSou，一键聚合多网盘分享资源",
         iconClass: "bg-sky-500/12 text-sky-600 dark:text-sky-400",
       }
-    case "dian115":
-      return {
-        short: "颠",
-        label: "颠影 115 影视库",
-        desc: "按 TMDB 精准检索 115 分享与离线资源，支持延迟积分解锁与签到",
-        iconClass: "bg-violet-500/12 text-violet-600 dark:text-violet-400",
-      }
     case "hexpool":
     case "hexpool_rapid":
       return {
@@ -141,28 +143,68 @@ export function sourceTypeMeta(type: string) {
         desc: "内置主流中文 PT 站点预设，支持 RSS 自动提取、API 与 CookieCloud 同步",
         iconClass: "bg-indigo-500/12 text-indigo-600 dark:text-indigo-400",
       }
-    default:
+    default: {
+      const displayName = manifest?.display_name?.trim() || type
+      const desc =
+        manifest?.ui_entry?.description?.trim() ||
+        (manifest?.capabilities?.includes("source_tmdb_indexed")
+          ? "按 TMDB 精准检索外部网盘与离线资源的外置插件"
+          : "外置资源源插件")
       return {
-        short: type.slice(0, 2).toUpperCase(),
-        label: type,
-        desc: "外置资源源插件",
-        iconClass: "bg-indigo-500/12 text-indigo-600 dark:text-indigo-400",
+        short: shortIconFromLabel(displayName, type),
+        label: displayName,
+        desc,
+        iconClass: "bg-violet-500/12 text-violet-600 dark:text-violet-400",
       }
+    }
   }
+}
+
+export function hasOAuthFlowAuth(
+  flow: { channel_field?: string; account_label_field?: string; auth_check_fields?: string[] } | null | undefined,
+  fieldValues: Record<string, string | number | boolean>,
+): boolean {
+  if (!flow) return false
+  if (flow.channel_field) {
+    const activeChannel = String(fieldValues[flow.channel_field] ?? "").trim().toLowerCase()
+    const authorizedChannel = String(fieldValues.channel_authorized_channel ?? "").trim().toLowerCase()
+    if (activeChannel && authorizedChannel && activeChannel !== authorizedChannel) {
+      return false
+    }
+  }
+  if (Array.isArray(flow.auth_check_fields) && flow.auth_check_fields.length > 0) {
+    return flow.auth_check_fields.some(k => String(fieldValues[k] ?? "").trim() !== "")
+  }
+  if (flow.account_label_field) {
+    return String(fieldValues[flow.account_label_field] ?? "").trim() !== ""
+  }
+  return false
 }
 
 export function groupPluginConfigFields(plugin: PluginDescriptor | null) {
   const allFields = plugin?.manifest.config_schema?.fields || []
   const pluginId = plugin?.id || ""
   const primarySet = PRIMARY_FIELD_KEYS[pluginId]
+  const oauthChannelField =
+    plugin?.manifest.auth_flows?.find(f => f.kind === "oauth")?.channel_field?.trim() || ""
+  const hasExplicitAdvanced = allFields.some(f => Boolean(f.advanced))
 
   const primary: PluginConfigField[] = []
   const tgAuth: PluginConfigField[] = []
   const advanced: PluginConfigField[] = []
 
   allFields.forEach((f, idx) => {
+    if (oauthChannelField && f.key === oauthChannelField) {
+      return
+    }
     if (pluginId === "tg" && TG_AUTH_FIELD_KEYS.has(f.key)) {
       tgAuth.push(f)
+    } else if (hasExplicitAdvanced) {
+      if (f.advanced && !f.required) {
+        advanced.push(f)
+      } else {
+        primary.push(f)
+      }
     } else if (primarySet) {
       if (primarySet.has(f.key) || f.required) {
         primary.push(f)

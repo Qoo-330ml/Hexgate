@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import { Copy, ExternalLink, Lock, QrCode, X } from "lucide-react"
+import { ChevronDown, ChevronRight, Copy, ExternalLink, KeyRound, Lock, QrCode, X } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -34,6 +34,11 @@ export default function PluginAuthModal({
   const [needPassword, setNeedPassword] = useState(false)
   const [twoFactorPassword, setTwoFactorPassword] = useState("")
   const [submitting2FA, setSubmitting2FA] = useState(false)
+  const [showManualCallback, setShowManualCallback] = useState(false)
+  const [manualCallbackUrl, setManualCallbackUrl] = useState("")
+  const [submittingCallback, setSubmittingCallback] = useState(false)
+  const [copiedAuthUrl, setCopiedAuthUrl] = useState(false)
+  const [externalRelayOAuth, setExternalRelayOAuth] = useState(false)
   const activeRef = useRef(false)
   const abortRef = useRef<AbortController | null>(null)
   const sessionIdRef = useRef("")
@@ -76,6 +81,11 @@ export default function PluginAuthModal({
     setAuthUrl("")
     setNeedPassword(false)
     setTwoFactorPassword("")
+    setShowManualCallback(false)
+    setManualCallbackUrl("")
+    setSubmittingCallback(false)
+    setCopiedAuthUrl(false)
+    setExternalRelayOAuth(false)
     sessionIdRef.current = ""
     lastQrRawRef.current = ""
 
@@ -109,6 +119,9 @@ export default function PluginAuthModal({
       }
       if (json.auth_url) {
         setAuthUrl(String(json.auth_url))
+      }
+      if (json.result && typeof json.result === "object" && json.result.external_relay_oauth) {
+        setExternalRelayOAuth(true)
       }
       if (json.message) {
         setMessage(String(json.message))
@@ -224,6 +237,40 @@ export default function PluginAuthModal({
     }
   }
 
+  const submitManualCallback = async () => {
+    const raw = manualCallbackUrl.trim()
+    if (!raw || !sessionIdRef.current) return
+    setSubmittingCallback(true)
+    setErrorMsg("")
+    try {
+      const callbackAction = flow?.callback_action?.trim() || "complete_oauth_callback"
+      const res = await apiFetch(
+        `/api/plugins/${encodeURIComponent(pluginId)}/actions/${encodeURIComponent(callbackAction)}`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            params: {
+              session_id: sessionIdRef.current,
+              callback_url: raw,
+            },
+          }),
+        },
+      )
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok || json.ok === false) {
+        throw new Error(json.error || json.message || "回调链接校验失败")
+      }
+      stop()
+      setStatus("success")
+      onCompletedRef.current((json.data as Record<string, unknown>) || {})
+      onCloseRef.current()
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : "提交回调链接失败")
+    } finally {
+      setSubmittingCallback(false)
+    }
+  }
+
   useEffect(() => {
     if (!open || !flow) return
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -254,7 +301,11 @@ export default function PluginAuthModal({
       <div data-ui-slot="dialog" className="relative mx-3 w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-xl border border-border/70 bg-card shadow-xl">
         <div className="flex items-center justify-between p-4 border-b">
           <div className="flex items-center gap-2">
-            <QrCode className="h-4 w-4 text-primary" />
+            {flow.kind === "oauth" ? (
+              <KeyRound className="h-4 w-4 text-primary" />
+            ) : (
+              <QrCode className="h-4 w-4 text-primary" />
+            )}
             <h3 className="text-base font-semibold">{flow.title || "插件认证向导"}</h3>
           </div>
           <Button variant="ghost" size="icon-sm" onClick={onClose} aria-label="关闭">
@@ -306,7 +357,87 @@ export default function PluginAuthModal({
             </div>
           )}
 
-          {authUrl && (
+          {authUrl && flow.kind === "oauth" ? (
+            <div className="space-y-3">
+              <div className="space-y-2 rounded-xl border border-border bg-muted/30 p-3.5 text-xs text-muted-foreground">
+                <p className="font-medium text-foreground">两步完成登录：</p>
+                <p>1. 点击下方按钮前往授权页面登录并确认授权；</p>
+                <p>
+                  {externalRelayOAuth
+                    ? "2. 授权成功后回到此窗口稍候，系统会自动轮询同步登录状态（免本地回调）。"
+                    : "2. 授权成功后会自动跳回 Hexgate，本弹窗会自动完成登录。"}
+                </p>
+              </div>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <Button asChild className="flex-1">
+                  <a href={authUrl} target="_blank" rel="noopener noreferrer">
+                    <ExternalLink className="mr-1.5 h-4 w-4" />
+                    前往网页授权
+                  </a>
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    void copyText(authUrl)
+                    setCopiedAuthUrl(true)
+                    setTimeout(() => setCopiedAuthUrl(false), 1800)
+                  }}
+                >
+                  <Copy className="mr-1.5 h-3.5 w-3.5" />
+                  {copiedAuthUrl ? "已复制" : "复制链接"}
+                </Button>
+              </div>
+              {!externalRelayOAuth && (
+                <div className="rounded-xl border border-border/70 bg-muted/20 p-3">
+                  <button
+                    type="button"
+                    className="flex w-full items-center gap-1.5 text-left text-xs font-medium text-muted-foreground hover:text-foreground"
+                    onClick={() => setShowManualCallback(prev => !prev)}
+                  >
+                    {showManualCallback ? (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span>授权后未自动跳回？手动粘贴回调链接</span>
+                  </button>
+                  {showManualCallback && (
+                    <div className="mt-2.5 space-y-2">
+                      <p className="text-[11px] text-muted-foreground">
+                        如果授权完成后页面提示无法连接，直接复制浏览器地址栏里的完整链接粘贴到下方即可完成登录。
+                      </p>
+                      <Input
+                        type="text"
+                        placeholder="粘贴回调链接（含 code=... / access_token=... / userid=...）"
+                        value={manualCallbackUrl}
+                        onChange={e => setManualCallbackUrl(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === "Enter") {
+                            e.preventDefault()
+                            void submitManualCallback()
+                          }
+                        }}
+                      />
+                      {errorMsg && status === "waiting" && (
+                        <p className="text-xs text-destructive">{errorMsg}</p>
+                      )}
+                      <div className="flex justify-end">
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={submittingCallback || !manualCallbackUrl.trim()}
+                          onClick={() => void submitManualCallback()}
+                        >
+                          {submittingCallback ? "校验中..." : "提交回调链接"}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : authUrl ? (
             <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3">
               <div className="text-xs text-muted-foreground break-all">{authUrl}</div>
               <div className="flex items-center justify-end gap-2">
@@ -320,7 +451,7 @@ export default function PluginAuthModal({
                 </Button>
               </div>
             </div>
-          )}
+          ) : null}
 
           {(status === "expired" || status === "error") && (
             <div className="flex justify-center">

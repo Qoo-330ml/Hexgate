@@ -3773,7 +3773,7 @@ func resolveDeliveryMethodForCandidate(
 				continue
 			}
 			if isPaidLazy {
-				// Paid lazy-unlock shares (e.g. Dian115 points) rank behind free shares and
+				// Paid lazy-unlock shares (e.g. points-gated source items) rank behind free shares and
 				// behind hexpool_rapid when HexPool follows cloud_share, staying ahead of offline/PT.
 				if hpRank > rank {
 					return "cloud_share", hpRank*2 + 1
@@ -4032,6 +4032,10 @@ func hasSourceCap(caps []vfsplugin.Capability, target vfsplugin.Capability) bool
 	if len(caps) == 0 {
 		return true
 	}
+	return hasExplicitSourceCap(caps, target)
+}
+
+func hasExplicitSourceCap(caps []vfsplugin.Capability, target vfsplugin.Capability) bool {
 	for _, c := range caps {
 		if c == target {
 			return true
@@ -4181,10 +4185,9 @@ func (s *Service) fetchSourceWithDedup(
 		season = pending[0].SeasonNumber
 	}
 
-	// TMDB-indexed sources (like dian115 / hdhive) ignore title aliases; query once per distinct pending season
-	// so we never hammer the site with duplicate alias requests.
-	switch strings.ToLower(strings.TrimSpace(src.PluginType)) {
-	case "dian115", "hdhive":
+	// TMDB-indexed sources declare CapSourceTMDBIndexed and ignore title aliases; query once per
+	// distinct pending season so we never hammer the site with duplicate alias requests.
+	if hasExplicitSourceCap(src.Capabilities, vfsplugin.CapSourceTMDBIndexed) {
 		if media.TMDBID <= 0 {
 			return out
 		}

@@ -1226,7 +1226,7 @@ func dispatchHexPoolReceive(c *gin.Context, deps *sourceSearchDeps, req sourceDi
 
 // ---- Helpers ----
 
-// resolveLazySourceLink unlocks a protected/lazy-unlock source item (e.g. Dian115 share/offline)
+// resolveLazySourceLink unlocks a protected/lazy-unlock source item (e.g. paid cloud share/offline)
 // via FetchSourcePayload when the user initiates share_preview, share_transfer, or cloud_offline.
 func resolveLazySourceLink(
 	ctx context.Context,

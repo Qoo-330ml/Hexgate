@@ -76,15 +76,16 @@ const (
 	CapPickCodeLookup  Capability = "pickcode_lookup"
 
 	// Source domain capabilities
-	CapSourceSearch     Capability = "source_search"
-	CapSourceFeed       Capability = "source_feed"
-	CapSourceDetail     Capability = "source_detail"
-	CapSourcePayload    Capability = "source_payload"
-	CapSourceProfile    Capability = "source_profile"
-	CapSourceDiagnose   Capability = "source_diagnose"
-	CapSourceCloudShare Capability = "source_cloud_share"
-	CapSourceTorrent    Capability = "source_torrent"
-	CapSourceRapidPool  Capability = "source_rapid_pool"
+	CapSourceSearch      Capability = "source_search"
+	CapSourceFeed        Capability = "source_feed"
+	CapSourceDetail      Capability = "source_detail"
+	CapSourcePayload     Capability = "source_payload"
+	CapSourceProfile     Capability = "source_profile"
+	CapSourceDiagnose    Capability = "source_diagnose"
+	CapSourceCloudShare  Capability = "source_cloud_share"
+	CapSourceTorrent     Capability = "source_torrent"
+	CapSourceRapidPool   Capability = "source_rapid_pool"
+	CapSourceTMDBIndexed Capability = "source_tmdb_indexed"
 
 	// Downloader domain capabilities
 	CapDownloadSubmit     Capability = "download_submit"
@@ -224,6 +225,7 @@ type SchemaField struct {
 	Pattern          string         `json:"pattern,omitempty"`
 	ReadOnly         bool           `json:"read_only,omitempty"`
 	Hidden           bool           `json:"hidden,omitempty"`
+	Advanced         bool           `json:"advanced,omitempty"`
 	Help             string         `json:"help,omitempty"`
 }
 
@@ -290,9 +292,27 @@ type UIAsset struct {
 
 // AuthFlowSpec describes an interactive auth wizard (such as QR login or OAuth2).
 type AuthFlowSpec struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
-	Kind  string `json:"kind"` // "qrcode" | "oauth" | "form"
+	ID                string   `json:"id"`
+	Title             string   `json:"title"`
+	Kind              string   `json:"kind"` // "qrcode" | "oauth" | "form"
+	Description       string   `json:"description,omitempty"`
+	CallbackAction    string   `json:"callback_action,omitempty"`
+	ChannelField      string   `json:"channel_field,omitempty"`
+	AccountLabelField string   `json:"account_label_field,omitempty"`
+	AuthCheckFields   []string `json:"auth_check_fields,omitempty"`
+	ParamFields       []string `json:"param_fields,omitempty"`
+}
+
+// ScheduledActionSpec declares a recurring instance action that Hexgate core schedules automatically.
+type ScheduledActionSpec struct {
+	ID               string `json:"id"`
+	ActionID         string `json:"action_id"`
+	Title            string `json:"title"`
+	DefaultCron      string `json:"default_cron"`
+	EnableExtraKey   string `json:"enable_extra_key,omitempty"`
+	ModeExtraKey     string `json:"mode_extra_key,omitempty"`
+	CatchupAfterHour *int   `json:"catchup_after_hour,omitempty"`
+	Timezone         string `json:"timezone,omitempty"`
 }
 
 // HostPolicyDefaults suggests host-enforced rate-limiting defaults for instances of this plugin.
@@ -352,18 +372,19 @@ type ActionResponse struct {
 
 // Manifest self-describes an external plugin binary.
 type Manifest struct {
-	ID             string              `json:"id"`
-	Category       PluginCategory      `json:"category,omitempty"` // ""|"storage"|"source"|"downloader"
-	DisplayName    string              `json:"display_name"`
-	Version        string              `json:"version"`
-	APIVersion     string              `json:"api_version"`
-	Capabilities   []Capability        `json:"capabilities"`
-	ConfigSchema   SchemaForm          `json:"config_schema,omitempty"`
-	SettingsSchema *SettingsSchema     `json:"settings_schema,omitempty"`
-	UIEntry        *PluginUIEntry      `json:"ui_entry,omitempty"`
-	DefaultPolicy  *HostPolicyDefaults `json:"default_policy,omitempty"`
-	AuthFlows      []AuthFlowSpec      `json:"auth_flows,omitempty"`
-	Actions        []ActionSpec        `json:"actions,omitempty"`
+	ID               string                `json:"id"`
+	Category         PluginCategory        `json:"category,omitempty"` // ""|"storage"|"source"|"downloader"
+	DisplayName      string                `json:"display_name"`
+	Version          string                `json:"version"`
+	APIVersion       string                `json:"api_version"`
+	Capabilities     []Capability          `json:"capabilities"`
+	ConfigSchema     SchemaForm            `json:"config_schema,omitempty"`
+	SettingsSchema   *SettingsSchema       `json:"settings_schema,omitempty"`
+	UIEntry          *PluginUIEntry        `json:"ui_entry,omitempty"`
+	DefaultPolicy    *HostPolicyDefaults   `json:"default_policy,omitempty"`
+	AuthFlows        []AuthFlowSpec        `json:"auth_flows,omitempty"`
+	Actions          []ActionSpec          `json:"actions,omitempty"`
+	ScheduledActions []ScheduledActionSpec `json:"scheduled_actions,omitempty"`
 }
 
 // EffectiveSettingsSchema returns the manifest's structured SettingsSchema when present,

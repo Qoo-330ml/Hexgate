@@ -1,4 +1,4 @@
-.PHONY: build-frontend build-go build-core build-drivers build-sources build-downloaders package-release verify-core-deps test-all generate-caddyfile start-caddy start-server start stop clean help
+.PHONY: build-frontend build-go build-core build-drivers build-sources build-downloaders package-release package-plugin verify-core-deps test-all generate-caddyfile start-caddy start-server start stop clean help
 
 # 启用并行编译（4线程）
 MAKEFLAGS += -j8
@@ -204,6 +204,19 @@ package-release: build-core build-drivers build-sources build-downloaders
 	rm -rf "$$stage"; \
 	ls -lh "$$out"
 
+# 将任意外置插件目录打包为可上传/链接安装的 .tar.gz + manifest.json + registry.json
+# 用法: make package-plugin PLUGIN_DIR=path/to/plugin [OUT=dist/plugins] [TARGETS=linux/amd64,linux/arm64] [BASE_URL=https://...]
+package-plugin: | check-go
+	@if [ -z "$(PLUGIN_DIR)" ]; then \
+		echo "请指定 PLUGIN_DIR，例如: make package-plugin PLUGIN_DIR=./path/to/plugin"; \
+		exit 1; \
+	fi
+	./scripts/package-plugin.sh \
+		--dir "$(PLUGIN_DIR)" \
+		$(if $(OUT),--out "$(OUT)",) \
+		$(if $(TARGETS),--targets "$(TARGETS)",) \
+		$(if $(BASE_URL),--base-url "$(BASE_URL)",)
+
 # 编译所有 Go 二进制文件（并行执行）
 build-go: $(CADDY_BIN) $(SERVER_BIN) build-drivers build-sources build-downloaders
 	@echo "=== Go 二进制文件与全部外部插件编译完成（并行） ==="
@@ -354,7 +367,8 @@ help:
 	@echo "  make build-drivers   - 仅编译全部外置网盘驱动插件 (hexgate-driver-*)"
 	@echo "  make build-frontend  - 仅编译前端"
 	@echo "  make build-go        - 仅编译全部 Go 二进制（caddy/server + plugins）"
-	@echo "  make package-release - 打包纯内核 tar.gz 与各驱动独立热插拔包"
+	@echo "  make package-release - 打包纯内核 tar.gz 与各公开驱动/源独立热插拔包"
+	@echo "  make package-plugin  - 打包单个外置插件（含 manifest.json 与 registry.json）"
 	@echo "  make verify-core-deps- 检查 cmd/server 与 cmd/caddy 零网盘 SDK 依赖"
 	@echo "  make test-all        - 运行主程序、pkg/vfsplugin 与全部插件测试"
 	@echo "  make build-no-obf    - 兼容旧命令，等同于 make build-go"

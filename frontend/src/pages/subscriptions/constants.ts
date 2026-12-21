@@ -352,13 +352,6 @@ export function subscriptionSourceTypeMeta(pluginType?: string): SubscriptionSou
         order: 3,
         badgeClass: "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border-emerald-500/25",
       }
-    case "dian115":
-      return {
-        short: "颠影",
-        groupLabel: "颠影插件",
-        order: 4,
-        badgeClass: "bg-violet-500/12 text-violet-600 dark:text-violet-400 border-violet-500/25",
-      }
     case "anime":
       return {
         short: "动漫",
@@ -377,8 +370,8 @@ export function subscriptionSourceTypeMeta(pluginType?: string): SubscriptionSou
       return {
         short: norm ? norm.toUpperCase() : "插件",
         groupLabel: norm || "其他插件",
-        order: 5,
-        badgeClass: "bg-muted text-muted-foreground border-border",
+        order: 4,
+        badgeClass: "bg-violet-500/12 text-violet-600 dark:text-violet-400 border-violet-500/25",
       }
   }
 }

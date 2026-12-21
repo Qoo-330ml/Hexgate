@@ -51,6 +51,13 @@ func (c *serverSourceCatalog) ListActiveSources() []subscription.SourceInstanceD
 		var caps []vfsplugin.Capability
 		if m, ok := manifests[normType]; ok {
 			caps = m.Capabilities
+		} else {
+			lCtx, lCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if mf, err := pluginhost.Default().LookupPluginManifest(lCtx, normType); err == nil && mf != nil {
+				caps = mf.Capabilities
+				manifests[normType] = *mf
+			}
+			lCancel()
 		}
 		out = append(out, subscription.SourceInstanceDescriptor{
 			ID:           inst.ID,

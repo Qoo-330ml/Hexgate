@@ -522,39 +522,39 @@ func TestActiveSourceDispatchAndPreview(t *testing.T) {
 		t.Fatalf("unexpected hexpool receive req: %+v", delStub.lastHexPool)
 	}
 
-	// 6. Dian115 lazy-unlock share_preview and share_transfer via payload_token
-	srcStub.payloads["dian115-1"] = &vfsplugin.SourcePayloadResponse{
+	// 6. Lazy-unlock share_preview and share_transfer via payload_token
+	srcStub.payloads["tmdbsrc-1"] = &vfsplugin.SourcePayloadResponse{
 		Kind:        "link",
-		URL:         "https://115cdn.com/s/sw3dian9001?password=abcd",
+		URL:         "https://115cdn.com/s/sw3demo9001?password=abcd",
 		ReceiveCode: "abcd",
 		CostPoints:  8,
 	}
-	unlockTok := mintSourcePayloadToken("dian115-1", "dian115:9001:1001", "")
+	unlockTok := mintSourcePayloadToken("tmdbsrc-1", "tmdbsrc:9001:1001", "")
 	rec = httptest.NewRecorder()
 	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/sources/share-preview", bytes.NewBufferString(`{
-		"source_instance_id": "dian115-1",
-		"external_id": "dian115:9001:1001",
+		"source_instance_id": "tmdbsrc-1",
+		"external_id": "tmdbsrc:9001:1001",
 		"payload_token": "`+unlockTok+`"
 	}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("lazy unlock share-preview failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if srcStub.lastPay == nil || !srcStub.lastPay.AllowPaidUnlock || srcStub.lastPay.ExternalID != "dian115:9001:1001" {
+	if srcStub.lastPay == nil || !srcStub.lastPay.AllowPaidUnlock || srcStub.lastPay.ExternalID != "tmdbsrc:9001:1001" {
 		t.Fatalf("expected AllowPaidUnlock=true for interactive share-preview, got %+v", srcStub.lastPay)
 	}
-	if !strings.Contains(rec.Body.String(), `"sw3dian9001"`) && !strings.Contains(rec.Body.String(), "sw3dian9001") {
+	if !strings.Contains(rec.Body.String(), `"sw3demo9001"`) && !strings.Contains(rec.Body.String(), "sw3demo9001") {
 		t.Fatalf("expected unlocked share_url in preview response, got %s", rec.Body.String())
 	}
 
 	rec = httptest.NewRecorder()
 	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/sources/dispatch", bytes.NewBufferString(`{
 		"action": "share_transfer",
-		"item": {"title":"Inception 4K","provider":"115","source_instance_id":"dian115-1","external_id":"dian115:9001:1001","payload_token":"`+unlockTok+`"}
+		"item": {"title":"Inception 4K","provider":"115","source_instance_id":"tmdbsrc-1","external_id":"tmdbsrc:9001:1001","payload_token":"`+unlockTok+`"}
 	}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("lazy unlock share_transfer failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if delStub.lastTransfer == nil || !strings.Contains(delStub.lastTransfer.ShareURL, "sw3dian9001") || delStub.lastTransfer.ReceiveCode != "abcd" {
+	if delStub.lastTransfer == nil || !strings.Contains(delStub.lastTransfer.ShareURL, "sw3demo9001") || delStub.lastTransfer.ReceiveCode != "abcd" {
 		t.Fatalf("unexpected transferred URL after lazy unlock: %+v", delStub.lastTransfer)
 	}
 }
@@ -565,7 +565,7 @@ func TestActiveSourceSearchRelevanceFilteringAndOrdering(t *testing.T) {
 		sources: []subscription.SourceInstanceDescriptor{
 			{ID: "tg-1", Name: "Telegram", PluginType: "tg", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch}},
 			{ID: "pt-1", Name: "Audiences", PluginType: "pt", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch}},
-			{ID: "dian115-1", Name: "颠影", PluginType: "dian115", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch}},
+			{ID: "tmdbsrc-1", Name: "TMDB 索引源", PluginType: "tmdbsrc", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch, vfsplugin.CapSourceTMDBIndexed}},
 		},
 		results: map[string]*vfsplugin.SourceItemsResponse{
 			"tg-1": {
@@ -605,10 +605,10 @@ func TestActiveSourceSearchRelevanceFilteringAndOrdering(t *testing.T) {
 					},
 				},
 			},
-			"dian115-1": {
+			"tmdbsrc-1": {
 				Items: []vfsplugin.SourceItem{
 					{
-						ExternalID:     "dian115:8001:2001",
+						ExternalID:     "tmdbsrc:8001:2001",
 						SourceKind:     "cloud_share",
 						Provider:       "115",
 						Category:       "tv",
@@ -652,9 +652,9 @@ func TestActiveSourceSearchRelevanceFilteringAndOrdering(t *testing.T) {
 			t.Fatalf("unrelated item leaked into filtered results: %+v", it)
 		}
 	}
-	// Exact TMDB match from dian115 should sort first.
-	if resp.Items[0].ExternalID != "dian115:8001:2001" {
-		t.Fatalf("expected exact TMDB dian115 item first, got %+v", resp.Items[0])
+	// Exact TMDB match from tmdbsrc should sort first.
+	if resp.Items[0].ExternalID != "tmdbsrc:8001:2001" {
+		t.Fatalf("expected exact TMDB tmdbsrc item first, got %+v", resp.Items[0])
 	}
 
 	// 2. When include_unmatched=true, unrelated 4K 115 items are included but ranked below matched items.

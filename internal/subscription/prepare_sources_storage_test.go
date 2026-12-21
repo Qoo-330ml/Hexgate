@@ -15,7 +15,7 @@ func TestResolveDefaultStorageIDSkipsNonStoragePluginsAndResolves115LogicalAccou
 			Instances: []gcfg.PluginInstance{
 				// Source plugin with empty category must NOT be mistaken for default storage.
 				{ID: "tg-main", Name: "TG 频道", Type: "tg", Enabled: true},
-				{ID: "dian115-main", Name: "颠影", Type: "dian115", Enabled: true},
+				{ID: "tmdbsrc-main", Name: "TMDB 索引源", Category: "source", Type: "tmdbsrc", Enabled: true},
 				{ID: "qb-main", Name: "qB", Type: "qbittorrent", Enabled: true},
 			},
 		},
@@ -85,7 +85,7 @@ func TestPrepareSubscriptionIncludesAvailableSourcesAndHexPool(t *testing.T) {
 	svc.SetSourceCatalog(&fakeSourceCatalog{
 		sources: []SourceInstanceDescriptor{
 			{ID: "tg-1", Name: "TG 资源频道", PluginType: "tg", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch}},
-			{ID: "dian-1", Name: "颠影 115", PluginType: "dian115", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch}},
+			{ID: "tmdb-1", Name: "TMDB 索引源", PluginType: "tmdbsrc", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch}},
 			{ID: "pt-1", Name: "HDHome", PluginType: "pt", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceFeed}},
 		},
 	})

@@ -10,7 +10,7 @@ import {
   validateBridgeSaveConfigPayload,
   type BridgeMessageEnvelope,
 } from "@/lib/pluginBridge"
-import { cn } from "@/lib/utils"
+import { cn, copyText } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 
@@ -22,6 +22,7 @@ export interface PluginSandboxFrameProps {
   initialHeight?: number
   onClose?: () => void
   onConfigSaved?: () => void
+  onDataChanged?: () => void
   className?: string
 }
 
@@ -44,6 +45,7 @@ export default function PluginSandboxFrame({
   initialHeight,
   onClose,
   onConfigSaved,
+  onDataChanged,
   className,
 }: PluginSandboxFrameProps) {
   const { toast } = useToast()
@@ -136,6 +138,12 @@ export default function PluginSandboxFrame({
     const allowedActionIds = new Set<string>(
       (manifest?.actions ?? []).map(a => a.id).concat(["form_options"]),
     )
+    const declaredPerms = new Set<string>(
+      (ticketInfo?.ui_entry?.permissions ?? manifest?.ui_entry?.permissions ?? []).map(p =>
+        String(p).trim().toLowerCase(),
+      ),
+    )
+    const hasPerm = (perm: string) => declaredPerms.has(perm.toLowerCase())
 
     const onMessage = async (event: MessageEvent) => {
       const frameWin = iframeRef.current?.contentWindow
@@ -256,6 +264,160 @@ export default function PluginSandboxFrame({
           return
         }
 
+        case "search_meta": {
+          if (!hasPerm("read_search_meta")) {
+            reply(false, undefined, "插件未声明 read_search_meta 权限")
+            return
+          }
+          try {
+            const data = await apiQuery<Record<string, unknown>>("/api/sources/search-meta")
+            let preferredStorageId = ""
+            try {
+              preferredStorageId = localStorage.getItem("hexgate_media_search_storage_id") || ""
+            } catch {
+              preferredStorageId = ""
+            }
+            reply(true, { ...data, preferred_storage_id: preferredStorageId })
+          } catch (err) {
+            reply(false, undefined, getErrorMessage(err, "获取存储与搜索元数据失败"))
+          }
+          return
+        }
+
+        case "set_storage_pref": {
+          const p = (msg.payload || {}) as { storage_id?: string }
+          const val = String(p.storage_id || "").trim()
+          try {
+            if (val) {
+              localStorage.setItem("hexgate_media_search_storage_id", val)
+            }
+          } catch {
+            // ignore storage errors
+          }
+          reply(true, { storage_id: val })
+          return
+        }
+
+        case "list_subscriptions": {
+          if (!hasPerm("read_subscriptions")) {
+            reply(false, undefined, "插件未声明 read_subscriptions 权限")
+            return
+          }
+          try {
+            const data = await apiQuery<Record<string, unknown>>("/api/subscriptions")
+            reply(true, data)
+          } catch (err) {
+            reply(false, undefined, getErrorMessage(err, "读取订阅列表失败"))
+          }
+          return
+        }
+
+        case "create_subscription": {
+          if (!hasPerm("create_subscription")) {
+            reply(false, undefined, "插件未声明 create_subscription 权限")
+            return
+          }
+          const payload = msg.payload
+          if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+            reply(false, undefined, "create_subscription 参数必须为对象")
+            return
+          }
+          try {
+            const data = await apiQuery<Record<string, unknown>>("/api/subscriptions", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            })
+            onDataChanged?.()
+            reply(true, data)
+          } catch (err) {
+            reply(false, undefined, getErrorMessage(err, "创建订阅失败"))
+          }
+          return
+        }
+
+        case "submit_link": {
+          if (!hasPerm("dispatch_source")) {
+            reply(false, undefined, "插件未声明 dispatch_source 权限")
+            return
+          }
+          const payload = msg.payload
+          if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+            reply(false, undefined, "submit_link 参数必须为对象")
+            return
+          }
+          try {
+            const data = await apiQuery<Record<string, unknown>>("/api/link/submit", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            })
+            reply(true, data)
+          } catch (err) {
+            reply(false, undefined, getErrorMessage(err, "提交转存任务失败"))
+          }
+          return
+        }
+
+        case "dispatch_source": {
+          if (!hasPerm("dispatch_source")) {
+            reply(false, undefined, "插件未声明 dispatch_source 权限")
+            return
+          }
+          const payload = msg.payload
+          if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+            reply(false, undefined, "dispatch_source 参数必须为对象")
+            return
+          }
+          try {
+            const data = await apiQuery<Record<string, unknown>>("/api/sources/dispatch", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            })
+            reply(true, data)
+          } catch (err) {
+            reply(false, undefined, getErrorMessage(err, "投递资源失败"))
+          }
+          return
+        }
+
+        case "copy_text": {
+          const p = (msg.payload || {}) as { text?: string; notify?: boolean }
+          const text = String(p.text || "")
+          if (!text) {
+            reply(false, undefined, "复制内容不能为空")
+            return
+          }
+          try {
+            await copyText(text)
+            if (p.notify) {
+              toast({ variant: "success", text: "已复制到剪贴板" })
+            }
+            reply(true, { copied: true })
+          } catch (err) {
+            reply(false, undefined, getErrorMessage(err, "复制到剪贴板失败"))
+          }
+          return
+        }
+
+        case "open_url": {
+          const p = (msg.payload || {}) as { url?: string }
+          const rawUrl = String(p.url || "").trim()
+          try {
+            const parsed = new URL(rawUrl)
+            if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+              reply(false, undefined, "仅允许打开 http/https 链接")
+              return
+            }
+            window.open(parsed.toString(), "_blank", "noopener,noreferrer")
+            reply(true, { opened: true })
+          } catch {
+            reply(false, undefined, "无效的外链地址")
+          }
+          return
+        }
+
         default:
           reply(false, undefined, `不支持的 Bridge 消息类型: ${msg.type}`)
       }
@@ -263,7 +425,7 @@ export default function PluginSandboxFrame({
 
     window.addEventListener("message", onMessage)
     return () => window.removeEventListener("message", onMessage)
-  }, [instanceId, manifest, onClose, onConfigSaved, pluginId, postToFrame, pushInitPayload, pushThemeSync, toast])
+  }, [instanceId, manifest, onClose, onConfigSaved, onDataChanged, pluginId, postToFrame, pushInitPayload, pushThemeSync, ticketInfo, toast])
 
   const headerTitle = title || ticketInfo?.ui_entry?.title || manifest?.ui_entry?.title || manifest?.display_name || pluginId
 

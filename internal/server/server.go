@@ -109,6 +109,7 @@ func Run(opts Options) {
 
 	cfgDir := filepath.Dir(configPath)
 	pluginhost.Default().Configure(pluginhost.Options{
+		InstallRoot: filepath.Join(cfgDir, "plugins"),
 		RunDir:      filepath.Join(cfgDir, "run", "plugins"),
 		StateDir:    filepath.Join(cfgDir, "plugins", "state"),
 		SocketsFile: filepath.Join(cfgDir, "run", "plugin_sockets.json"),
@@ -181,7 +182,7 @@ func Run(opts Options) {
 		time.Sleep(15 * time.Second)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		maybeRunDian115StartupCatchup(ctx)
+		maybeRunPluginScheduledStartupCatchup(ctx)
 	}()
 
 	go func() {

@@ -8,7 +8,9 @@ FALLBACK_EXAMPLE="/app/config.example.yaml"
 
 echo "◈ Hexgate · 容器启动"
 
-mkdir -p "$(dirname "$CONFIG_FILE")" "$(dirname "$CADDYFILE")" "$LOG_DIR" /strm /media
+mkdir -p "$(dirname "$CONFIG_FILE")" "$(dirname "$CADDYFILE")" "$LOG_DIR" \
+    /data/plugins/drivers /data/plugins/sources /data/plugins/downloaders /data/plugins/staging /data/plugins/state \
+    /strm /media
 
 if [ ! -f "$CONFIG_FILE" ]; then
     if [ -f "$EXAMPLE_CONFIG" ]; then

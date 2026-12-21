@@ -112,15 +112,16 @@ func TestToPluginRPCConfigWithSystemProxyInheritance(t *testing.T) {
 		}
 	})
 
-	t.Run("Dian115 source inherits system proxy by default", func(t *testing.T) {
+	t.Run("External source with explicit category inherits system proxy by default", func(t *testing.T) {
 		inst := gcfg.PluginInstance{
-			ID:      "dian115-main",
-			Type:    "dian115",
-			BaseURL: "https://m.dian115.com",
+			ID:       "customsrc-main",
+			Type:     "customsrc",
+			Category: "source",
+			BaseURL:  "https://source.example.com",
 		}
 		rpcCfg := toPluginRPCConfigWithSystem(inst, sysProxy)
 		if got := extraStringValue(rpcCfg.Extra, "proxy_url"); got != sysProxy {
-			t.Fatalf("expected dian115 source to inherit system proxy, got %q", got)
+			t.Fatalf("expected custom source to inherit system proxy, got %q", got)
 		}
 		if got := extraStringValue(rpcCfg.Extra, "_proxy_source"); got != "system" {
 			t.Fatalf("expected _proxy_source=system, got %q", got)

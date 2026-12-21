@@ -115,14 +115,14 @@ func TestActiveSearchRespectsGlobalSourceOrder(t *testing.T) {
 	cfg.HexPool.Enabled = true
 	cfg.HexPool.PoolURL = "https://pool.example.com"
 	cfg.HexPool.NodeToken = "secret-token"
-	cfg.Subscription.SourceOrder = []string{"dian-1", "hexpool", "pansou-1"}
+	cfg.Subscription.SourceOrder = []string{"tmdb-1", "hexpool", "pansou-1"}
 
 	deps := &sourceSearchDeps{
 		cfg: cfg,
 		sources: &stubSearchSourceCatalog{
 			sources: []subscription.SourceInstanceDescriptor{
 				{ID: "pansou-1", Name: "PanSou", PluginType: "pansou", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch}},
-				{ID: "dian-1", Name: "Dian115", PluginType: "dian115", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch}},
+				{ID: "tmdb-1", Name: "TMDB Source", PluginType: "tmdbsrc", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch}},
 			},
 			results: map[string]*vfsplugin.SourceItemsResponse{
 				"pansou-1": {
@@ -136,7 +136,7 @@ func TestActiveSearchRespectsGlobalSourceOrder(t *testing.T) {
 						},
 					},
 				},
-				"dian-1": {
+				"tmdb-1": {
 					Items: []vfsplugin.SourceItem{
 						{
 							SourceKind:  "cloud_share",
@@ -182,10 +182,10 @@ func TestActiveSearchRespectsGlobalSourceOrder(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &metaResp); err != nil {
 		t.Fatalf("decode metaResp: %v", err)
 	}
-	if len(metaResp.Sources) != 2 || metaResp.Sources[0].ID != "dian-1" || metaResp.Sources[1].ID != "pansou-1" {
-		t.Fatalf("expected meta sources ordered [dian-1 pansou-1], got %+v", metaResp.Sources)
+	if len(metaResp.Sources) != 2 || metaResp.Sources[0].ID != "tmdb-1" || metaResp.Sources[1].ID != "pansou-1" {
+		t.Fatalf("expected meta sources ordered [tmdb-1 pansou-1], got %+v", metaResp.Sources)
 	}
-	if !reflect.DeepEqual(metaResp.SourceOrder, []string{"dian-1", "hexpool", "pansou-1"}) {
+	if !reflect.DeepEqual(metaResp.SourceOrder, []string{"tmdb-1", "hexpool", "pansou-1"}) {
 		t.Fatalf("metaResp.SourceOrder = %v", metaResp.SourceOrder)
 	}
 
@@ -213,14 +213,14 @@ func TestActiveSearchRespectsGlobalSourceOrder(t *testing.T) {
 	for _, st := range searchResp.SourceStats {
 		statIDs = append(statIDs, st.SourceID)
 	}
-	if !reflect.DeepEqual(statIDs, []string{"dian-1", "hexpool", "pansou-1"}) {
-		t.Fatalf("source_stats order = %v, want [dian-1 hexpool pansou-1]", statIDs)
+	if !reflect.DeepEqual(statIDs, []string{"tmdb-1", "hexpool", "pansou-1"}) {
+		t.Fatalf("source_stats order = %v, want [tmdb-1 hexpool pansou-1]", statIDs)
 	}
 	var itemSourceIDs []string
 	for _, it := range searchResp.Items {
 		itemSourceIDs = append(itemSourceIDs, it.SourceInstanceID)
 	}
-	if !reflect.DeepEqual(itemSourceIDs, []string{"dian-1", "hexpool", "pansou-1"}) {
-		t.Fatalf("items source order = %v, want [dian-1 hexpool pansou-1]", itemSourceIDs)
+	if !reflect.DeepEqual(itemSourceIDs, []string{"tmdb-1", "hexpool", "pansou-1"}) {
+		t.Fatalf("items source order = %v, want [tmdb-1 hexpool pansou-1]", itemSourceIDs)
 	}
 }
