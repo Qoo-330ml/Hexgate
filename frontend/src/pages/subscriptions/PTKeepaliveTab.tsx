@@ -41,7 +41,7 @@ function formatFutureTime(iso?: string): string {
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`
 }
 
-export function keepaliveHealthBadge(health: string): {
+function keepaliveHealthBadge(health: string): {
   label: string
   variant: "success" | "warning" | "destructive" | "outline" | "blue"
 } {

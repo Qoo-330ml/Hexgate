@@ -33,8 +33,8 @@ const (
 )
 
 type ptKeepaliveStateFile struct {
-	Version   int                             `json:"version"`
-	UpdatedAt string                          `json:"updated_at"`
+	Version   int                              `json:"version"`
+	UpdatedAt string                           `json:"updated_at"`
 	Sites     map[string]*ptKeepaliveSiteState `json:"sites"`
 }
 

@@ -138,9 +138,9 @@ func DefaultNexusPHPPreset(id string) SitePreset {
 			Path:      "/attendance.php",
 			RiskNote:  "标准 NexusPHP 签到默认关闭；开启后每日最多请求一次，遇验证码或风控立即中止不重试",
 		},
-		Selectors:      DefaultNexusPHPSelectors(),
-		AuthHints:      DefaultNexusPHPAuthHints(),
-		Source:         "custom",
+		Selectors: DefaultNexusPHPSelectors(),
+		AuthHints: DefaultNexusPHPAuthHints(),
+		Source:    "custom",
 	}
 }
 
