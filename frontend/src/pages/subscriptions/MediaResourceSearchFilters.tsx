@@ -128,66 +128,99 @@ export function SearchControlCard({
         </Button>
       </form>
 
-      {/* Source chips + live stats */}
-      {meta && (meta.sources.length > 0 || meta.hexpool_enabled) && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          {meta.sources.map(src => {
-            const enabled = !disabledSources.has(src.id)
-            const stat = sourceStats.find(s => s.source_id === src.id)
-            return (
-              <button
-                key={src.id}
-                type="button"
-                onClick={() => onToggleSourceChip(src.id)}
-                title={stat?.error ? `错误：${stat.error}` : stat ? `耗时 ${stat.latency_ms}ms，命中 ${stat.count} 条` : `点击切换是否搜索 ${src.name}`}
-                className={cn(
-                  "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors",
-                  enabled
-                    ? stat?.error
-                      ? "border-destructive/40 bg-destructive/10 text-destructive"
-                      : "border-primary/35 bg-primary/10 text-primary"
-                    : "border-border bg-secondary/50 text-muted-foreground line-through opacity-60",
-                )}
-              >
-                <span>{src.name}</span>
-                {stat && !stat.error && (
-                  <span className="rounded-full bg-background/80 px-1.5 text-[10px] text-foreground tabular-nums">
-                    {stat.count}
-                  </span>
-                )}
-                {stat?.error && <AlertCircle className="h-3 w-3" />}
-              </button>
-            )
-          })}
-          {meta.hexpool_enabled && (() => {
-            const stat = sourceStats.find(s => s.source_id === "hexpool")
-            return (
-              <button
-                type="button"
-                onClick={() => onToggleSourceChip("hexpool")}
-                title={stat?.error ? `错误：${stat.error}` : stat ? `耗时 ${stat.latency_ms}ms，命中 ${stat.count} 条` : "切换 HexPool 协作秒传"}
-                className={cn(
-                  "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors",
-                  includeHexPool
-                    ? stat?.error
-                      ? "border-destructive/40 bg-destructive/10 text-destructive"
-                      : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                    : "border-border bg-secondary/50 text-muted-foreground line-through opacity-60",
-                )}
-              >
-                <Zap className="h-3 w-3" />
-                <span>HexPool</span>
-                {stat && !stat.error && (
-                  <span className="rounded-full bg-background/80 px-1.5 text-[10px] text-foreground tabular-nums">
-                    {stat.count}
-                  </span>
-                )}
-                {stat?.error && <AlertCircle className="h-3 w-3" />}
-              </button>
-            )
-          })()}
-        </div>
-      )}
+      {/* Source chips + live stats (ordered by global source_order) */}
+      {meta && (meta.sources.length > 0 || meta.hexpool_enabled) && (() => {
+        const orderRank = new Map<string, number>()
+        if (Array.isArray(meta.source_order)) {
+          meta.source_order.forEach(raw => {
+            const lower = raw.trim().toLowerCase()
+            const key = lower === "hexpool_rapid" ? "hexpool" : lower
+            if (key && !orderRank.has(key)) orderRank.set(key, orderRank.size)
+          })
+        }
+        type ChipEntry =
+          | { kind: "plugin"; id: string; name: string; fallbackIdx: number }
+          | { kind: "hexpool"; id: "hexpool"; name: "HexPool"; fallbackIdx: number }
+        const chips: ChipEntry[] = meta.sources.map((src, idx) => ({
+          kind: "plugin",
+          id: src.id,
+          name: src.name,
+          fallbackIdx: idx,
+        }))
+        if (meta.hexpool_enabled) {
+          chips.push({ kind: "hexpool", id: "hexpool", name: "HexPool", fallbackIdx: meta.sources.length })
+        }
+        if (orderRank.size > 0) {
+          chips.sort((a, b) => {
+            const ra = orderRank.get(a.id.toLowerCase())
+            const rb = orderRank.get(b.id.toLowerCase())
+            if (ra !== undefined && rb !== undefined && ra !== rb) return ra - rb
+            if (ra !== undefined && rb === undefined) return -1
+            if (ra === undefined && rb !== undefined) return 1
+            return a.fallbackIdx - b.fallbackIdx
+          })
+        }
+        return (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {chips.map(chip => {
+              if (chip.kind === "hexpool") {
+                const stat = sourceStats.find(s => s.source_id === "hexpool")
+                return (
+                  <button
+                    key="hexpool"
+                    type="button"
+                    onClick={() => onToggleSourceChip("hexpool")}
+                    title={stat?.error ? `错误：${stat.error}` : stat ? `耗时 ${stat.latency_ms}ms，命中 ${stat.count} 条` : "切换 HexPool 协作秒传"}
+                    className={cn(
+                      "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors",
+                      includeHexPool
+                        ? stat?.error
+                          ? "border-destructive/40 bg-destructive/10 text-destructive"
+                          : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        : "border-border bg-secondary/50 text-muted-foreground line-through opacity-60",
+                    )}
+                  >
+                    <Zap className="h-3 w-3" />
+                    <span>HexPool</span>
+                    {stat && !stat.error && (
+                      <span className="rounded-full bg-background/80 px-1.5 text-[10px] text-foreground tabular-nums">
+                        {stat.count}
+                      </span>
+                    )}
+                    {stat?.error && <AlertCircle className="h-3 w-3" />}
+                  </button>
+                )
+              }
+              const enabled = !disabledSources.has(chip.id)
+              const stat = sourceStats.find(s => s.source_id === chip.id)
+              return (
+                <button
+                  key={chip.id}
+                  type="button"
+                  onClick={() => onToggleSourceChip(chip.id)}
+                  title={stat?.error ? `错误：${stat.error}` : stat ? `耗时 ${stat.latency_ms}ms，命中 ${stat.count} 条` : `点击切换是否搜索 ${chip.name}`}
+                  className={cn(
+                    "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors",
+                    enabled
+                      ? stat?.error
+                        ? "border-destructive/40 bg-destructive/10 text-destructive"
+                        : "border-primary/35 bg-primary/10 text-primary"
+                      : "border-border bg-secondary/50 text-muted-foreground line-through opacity-60",
+                  )}
+                >
+                  <span>{chip.name}</span>
+                  {stat && !stat.error && (
+                    <span className="rounded-full bg-background/80 px-1.5 text-[10px] text-foreground tabular-nums">
+                      {stat.count}
+                    </span>
+                  )}
+                  {stat?.error && <AlertCircle className="h-3 w-3" />}
+                </button>
+              )
+            })}
+          </div>
+        )
+      })()}
 
       {/* Inline source error details */}
       {erroredSourceStats.length > 0 && (

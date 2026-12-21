@@ -175,6 +175,7 @@ type PrepareSubscriptionResult struct {
 	DefaultStorageID     string                 `json:"default_storage_id"`
 	DefaultDeliveryOrder []string               `json:"default_delivery_order"`
 	AvailableSources     []PrepareSourceOption  `json:"available_sources,omitempty"`
+	GlobalSourceOrder    []string               `json:"global_source_order,omitempty"`
 }
 
 type CreateSubscriptionRequest struct {

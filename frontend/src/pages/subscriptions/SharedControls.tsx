@@ -91,16 +91,18 @@ export function SourceChipsPicker({
   sources,
   selected,
   onChange,
+  globalSourceOrder,
   label = "订阅源与优先级",
-  emptyHint = "当前未启用任何订阅源，可先创建订阅并在「源插件」或 HexPool 中启用",
+  emptyHint = "当前未启用任何订阅源，可先创建订阅并在「扩展与协作 · 资源源」中启用",
 }: {
   sources: PrepareSourceOption[]
   selected: string[]
   onChange: (next: string[]) => void
+  globalSourceOrder?: string[]
   label?: string
   emptyHint?: string
 }) {
-  const defaultOrdered = sortSubscriptionSources(sources)
+  const defaultOrdered = sortSubscriptionSources(sources, globalSourceOrder)
   const sourceById = new Map(defaultOrdered.map(s => [s.id, s]))
 
   // Preserve exact user click order for selected sources (left-to-right = priority 1, 2, 3...)
@@ -116,7 +118,7 @@ export function SourceChipsPicker({
   const selectedSources = normalizedSelected.map(id => sourceById.get(id)!).filter(Boolean)
   const unselectedSources = defaultOrdered.filter(s => !selectedRank.has(s.id))
   const selectedCount = selectedSources.length
-  const isDefaultAll = isDefaultSourceOrder(defaultOrdered, normalizedSelected)
+  const isDefaultAll = isDefaultSourceOrder(defaultOrdered, normalizedSelected, globalSourceOrder)
 
   // Group counts for quick category toggles when a category has multiple instances (e.g. multiple PT sites)
   const multiGroups = (() => {
@@ -251,7 +253,11 @@ export function SourceChipsPicker({
               variant="outline"
               disabled={isDefaultAll}
               onClick={() => onChange(defaultAllIds)}
-              title="按系统推荐顺序全选（免费分享 → HexPool → 颠影 → 动漫/PT）"
+              title={
+                globalSourceOrder && globalSourceOrder.length > 0
+                  ? "恢复为「设置 → 扩展与协作」中的全局资源源顺位"
+                  : "按系统推荐顺序全选（免费分享 → HexPool → 颠影 → 动漫/PT）"
+              }
             >
               恢复默认
             </Button>

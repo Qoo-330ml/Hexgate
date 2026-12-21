@@ -35,6 +35,7 @@ type Props = {
   rules: RuleSetView[]
   storages: StorageOption[]
   availableSources?: PrepareSourceOption[]
+  globalSourceOrder?: string[]
   submitting: boolean
   onSubmit: (payload: {
     selection_mode: "smart" | "rule"
@@ -57,6 +58,7 @@ export default function PrepareSubscriptionDialog({
   rules,
   storages,
   availableSources = [],
+  globalSourceOrder = [],
   submitting,
   onSubmit,
 }: Props) {
@@ -78,6 +80,10 @@ export default function PrepareSubscriptionDialog({
   }, [submitting, open])
 
   const effectiveSources = prepareData?.available_sources ?? availableSources
+  const effectiveGlobalOrder =
+    prepareData?.global_source_order && prepareData.global_source_order.length > 0
+      ? prepareData.global_source_order
+      : globalSourceOrder
   const defaultStorage = resolveDefaultStorageOption(storages, prepareData?.default_storage_id)
 
   useEffect(() => {
@@ -100,8 +106,12 @@ export default function PrepareSubscriptionDialog({
     const resolvedDefault = resolveDefaultStorageOption(storages, prepareData.default_storage_id)
     setStorageId(resolvedDefault?.id || "")
     const sourcesForInit = prepareData.available_sources ?? availableSources
-    setSelectedSourceIds(sortSubscriptionSources(sourcesForInit).map(src => src.id))
-  }, [open, prepareData, rules, storages, availableSources])
+    const orderForInit =
+      prepareData.global_source_order && prepareData.global_source_order.length > 0
+        ? prepareData.global_source_order
+        : globalSourceOrder
+    setSelectedSourceIds(sortSubscriptionSources(sourcesForInit, orderForInit).map(src => src.id))
+  }, [open, prepareData, rules, storages, availableSources, globalSourceOrder])
 
   const waitHours = prepareData?.kind === "movie" ? smartPolicy.movie_wait_hours : smartPolicy.episode_wait_hours
   const waitPresets = prepareData?.kind === "movie" ? [0, 6, 12] : [0, 4, 8]
@@ -118,7 +128,7 @@ export default function PrepareSubscriptionDialog({
       seasons: prepareData.kind === "tv" ? seasons : undefined,
       follow_future: prepareData.kind === "tv" ? followFuture : false,
       target_storage_id: storageId,
-      source_ids: buildSourceIdsPayload(effectiveSources, selectedSourceIds),
+      source_ids: buildSourceIdsPayload(effectiveSources, selectedSourceIds, effectiveGlobalOrder),
       upgrade_enabled: upgradeEnabled,
       searchImmediately,
     })
@@ -160,6 +170,7 @@ export default function PrepareSubscriptionDialog({
               sources={effectiveSources}
               selected={selectedSourceIds}
               onChange={setSelectedSourceIds}
+              globalSourceOrder={effectiveGlobalOrder}
               label="订阅源与优先级"
             />
 

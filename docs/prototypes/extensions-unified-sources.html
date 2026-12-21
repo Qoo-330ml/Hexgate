@@ -1,0 +1,2242 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hexgate · 设置 / 扩展与协作（统一资源源与排序原型）</title>
+  <style>
+    /* =========================================================
+       Hexgate × Mediary Liquid Glass Design System (1:1 Tokens)
+       ========================================================= */
+    :root {
+      --color-background: #fcfcfc;
+      --color-foreground: #1b1b1d;
+      --color-card: #f4f4f6;
+      --color-card-elevated: #ffffff;
+      --color-card-hover: #ececef;
+      --color-popover: #ffffff;
+      --color-primary: #1d62f0;
+      --color-primary-hover: #0e53dd;
+      --color-primary-foreground: #ffffff;
+      --color-secondary: #ececf0;
+      --color-muted: #ececf0;
+      --color-muted-foreground: #6e6e73;
+      --color-destructive: #e5484d;
+      --color-success: #24a159;
+      --color-info: #1d62f0;
+      --color-warning: #e5930b;
+      --color-border: rgba(0, 0, 0, 0.08);
+      --color-hairline-strong: rgba(0, 0, 0, 0.14);
+      --color-ring: rgba(29, 98, 240, 0.24);
+      --color-surface: #ffffff;
+      --color-surface-hover: rgba(0, 0, 0, 0.042);
+      --color-surface-active: rgba(29, 98, 240, 0.12);
+      --mdy-accent: #1d62f0;
+      --mdy-accent-2: #0e53dd;
+      --mdy-btn-primary: #1d62f0;
+      --mdy-btn-primary-hover: #0e53dd;
+      --mdy-btn-on-primary: #ffffff;
+      --hg-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.03), 0 6px 20px rgba(0, 0, 0, 0.03);
+      --hg-shadow-elevated: 0 18px 48px rgba(0, 0, 0, 0.12), 0 3px 10px rgba(0, 0, 0, 0.05);
+      --hg-switch-off: rgba(110, 110, 115, 0.28);
+      --lg-fill-strong: linear-gradient(155deg, rgba(255, 255, 255, 0.92) 0%, rgba(245, 245, 247, 0.78) 100%);
+      --segment-active-shadow: 0 2px 8px rgba(0, 0, 0, 0.1), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+      color-scheme: light;
+    }
+
+    html.dark {
+      --color-background: #171717;
+      --color-foreground: #e5e5e7;
+      --color-card: #212121;
+      --color-card-elevated: #29292b;
+      --color-card-hover: #2c2c2f;
+      --color-popover: #262628;
+      --color-primary: #4db8ff;
+      --color-primary-hover: #2585e1;
+      --color-primary-foreground: #06131f;
+      --color-secondary: #2a2a2d;
+      --color-muted: #2a2a2d;
+      --color-muted-foreground: #99999f;
+      --color-destructive: #ff6b72;
+      --color-success: #4dd49b;
+      --color-info: #4db8ff;
+      --color-warning: #f5b95b;
+      --color-border: rgba(255, 255, 255, 0.075);
+      --color-hairline-strong: rgba(255, 255, 255, 0.14);
+      --color-ring: rgba(77, 184, 255, 0.34);
+      --color-surface: #272729;
+      --color-surface-hover: rgba(255, 255, 255, 0.055);
+      --color-surface-active: rgba(77, 184, 255, 0.16);
+      --mdy-accent: #4db8ff;
+      --mdy-accent-2: #57aaff;
+      --mdy-btn-primary: #176fcc;
+      --mdy-btn-primary-hover: #2585e1;
+      --mdy-btn-on-primary: #ffffff;
+      --hg-shadow-card: 0 2px 6px rgba(0, 0, 0, 0.22), 0 12px 28px rgba(0, 0, 0, 0.16);
+      --hg-shadow-elevated: 0 28px 70px rgba(0, 0, 0, 0.62), 0 4px 16px rgba(0, 0, 0, 0.32);
+      --hg-switch-off: #3a3a3c;
+      --lg-fill-strong: linear-gradient(160deg, rgba(34, 34, 37, 0.92) 0%, rgba(20, 20, 23, 0.86) 100%);
+      --segment-active-shadow: 0 2px 8px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      color-scheme: dark;
+    }
+
+    * {
+      box-sizing: border-box;
+      border-color: var(--color-border);
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100dvh;
+      background-color: var(--color-background);
+      color: var(--color-foreground);
+      font-family: -apple-system, BlinkMacSystemFont, system-ui, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      transition: background-color 0.2s ease, color 0.2s ease;
+    }
+
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 0;
+      background:
+        radial-gradient(60% 42% at 15% -6%, color-mix(in srgb, var(--mdy-accent) 10%, transparent), transparent 65%),
+        radial-gradient(45% 36% at 88% 4%, color-mix(in srgb, var(--mdy-accent-2) 6%, transparent), transparent 65%);
+    }
+
+    button, input, select {
+      font: inherit;
+      color: inherit;
+    }
+
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .mono { font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+    /* Prototype Demo Control Strip */
+    .proto-bar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--lg-fill-strong);
+      backdrop-filter: blur(22px) saturate(1.5);
+      -webkit-backdrop-filter: blur(22px) saturate(1.5);
+      border-bottom: 1px solid var(--color-border);
+      padding: 8px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .proto-bar-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--color-muted-foreground);
+    }
+    .proto-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      border-radius: 999px;
+      padding: 2px 9px;
+      font-size: 11px;
+      font-weight: 600;
+      background: color-mix(in srgb, var(--color-primary) 13%, transparent);
+      color: var(--color-primary);
+    }
+    .proto-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* App Container mimicking SettingsCenter.tsx */
+    .app-shell {
+      position: relative;
+      z-index: 1;
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 24px 20px 64px;
+    }
+
+    .page-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 20px;
+    }
+    .page-title {
+      margin: 0;
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+    }
+
+    .settings-grid {
+      display: grid;
+      grid-template-columns: 204px minmax(0, 1fr);
+      gap: 24px;
+      align-items: start;
+    }
+
+    @media (max-width: 900px) {
+      .settings-grid {
+        grid-template-columns: 1fr;
+      }
+      .settings-aside {
+        display: none;
+      }
+    }
+
+    /* Left Settings Sidebar */
+    .settings-aside {
+      position: sticky;
+      top: 64px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .search-box {
+      position: relative;
+    }
+    .search-box svg {
+      position: absolute;
+      left: 11px;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 14px;
+      height: 14px;
+      color: var(--color-muted-foreground);
+      pointer-events: none;
+    }
+    .search-input {
+      width: 100%;
+      height: 36px;
+      border-radius: 12px;
+      border: 1px solid var(--color-border);
+      background: var(--color-card);
+      padding: 0 12px 0 32px;
+      font-size: 13px;
+      outline: none;
+      box-shadow: var(--hg-shadow-card);
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+    .search-input::placeholder { color: var(--color-muted-foreground); }
+    .search-input:focus {
+      border-color: var(--color-primary);
+      box-shadow: 0 0 0 2px var(--color-ring);
+    }
+
+    .side-nav {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .side-nav-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      border: 0;
+      background: transparent;
+      border-radius: 12px;
+      padding: 8px 10px;
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--color-muted-foreground);
+      text-align: left;
+      cursor: pointer;
+      transition: background-color 0.15s, color 0.15s;
+    }
+    .side-nav-item:hover {
+      background: var(--color-card);
+      color: var(--color-foreground);
+    }
+    .side-nav-item.active {
+      background: var(--color-surface-active);
+      color: var(--color-primary);
+      font-weight: 600;
+    }
+    .cat-icon {
+      width: 26px;
+      height: 26px;
+      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: #fff;
+      flex-shrink: 0;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+    }
+    .cat-icon-lg {
+      width: 36px;
+      height: 36px;
+      border-radius: 11px;
+    }
+
+    /* Main Stage */
+    .stage {
+      min-width: 0;
+      max-width: 980px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .stage-header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .stage-header h2 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.25;
+    }
+    .stage-header p {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: var(--color-muted-foreground);
+    }
+
+    /* Section & Inset Group */
+    .section-label {
+      padding: 0 4px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--color-muted-foreground);
+      margin-bottom: 8px;
+    }
+    .hg-inset-group {
+      background: var(--color-card);
+      border-radius: 18px;
+      border: 1px solid var(--color-border);
+      box-shadow: var(--hg-shadow-card);
+      overflow: hidden;
+    }
+    .inset-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 16px;
+      cursor: pointer;
+    }
+    .inset-row-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13.5px;
+      font-weight: 500;
+    }
+    .inset-row-desc {
+      margin-top: 2px;
+      font-size: 12px;
+      color: var(--color-muted-foreground);
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      white-space: nowrap;
+      border-radius: 12px;
+      font-size: 12.5px;
+      font-weight: 500;
+      height: 34px;
+      padding: 0 12px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .btn:active:not(:disabled) { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.4; cursor: not-allowed; pointer-events: none; }
+    .btn-primary {
+      background: var(--mdy-btn-primary);
+      color: var(--mdy-btn-on-primary);
+      box-shadow: 0 4px 14px color-mix(in srgb, var(--mdy-btn-primary) 28%, transparent);
+    }
+    .btn-primary:hover { background: var(--mdy-btn-primary-hover); }
+    .btn-outline {
+      border-color: var(--color-border);
+      background: var(--color-card);
+      color: var(--color-foreground);
+    }
+    .btn-outline:hover {
+      background: var(--color-card-hover);
+      border-color: var(--color-hairline-strong);
+    }
+    .btn-ghost {
+      background: transparent;
+      color: var(--color-muted-foreground);
+    }
+    .btn-ghost:hover {
+      background: var(--color-surface-hover);
+      color: var(--color-foreground);
+    }
+    .btn-destructive {
+      background: color-mix(in srgb, var(--color-destructive) 14%, transparent);
+      color: var(--color-destructive);
+    }
+    .btn-destructive:hover {
+      background: color-mix(in srgb, var(--color-destructive) 22%, transparent);
+    }
+    .btn-xs {
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 9px;
+      font-size: 12px;
+    }
+    .btn-icon {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border-radius: 8px;
+    }
+
+    /* Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      border-radius: 999px;
+      padding: 2px 9px;
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 16px;
+      white-space: nowrap;
+    }
+    .badge-sm {
+      padding: 1px 7px;
+      font-size: 10.5px;
+    }
+    .badge-success {
+      background: color-mix(in srgb, var(--color-success) 14%, transparent);
+      color: var(--color-success);
+    }
+    .badge-blue {
+      background: color-mix(in srgb, var(--color-info) 14%, transparent);
+      color: var(--color-info);
+    }
+    .badge-warning {
+      background: color-mix(in srgb, var(--color-warning) 15%, transparent);
+      color: var(--color-warning);
+    }
+    .badge-outline {
+      border: 1px solid var(--color-border);
+      background: transparent;
+      color: var(--color-muted-foreground);
+    }
+    .badge-default {
+      background: var(--color-secondary);
+      color: var(--color-muted-foreground);
+    }
+
+    /* Switch */
+    .switch {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .switch input {
+      position: absolute;
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+    .switch-track {
+      width: 42px;
+      height: 24px;
+      border-radius: 999px;
+      background: var(--hg-switch-off);
+      transition: background-color 0.2s ease;
+      position: relative;
+    }
+    .switch-track::after {
+      content: "";
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
+      background: #fff;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+      transition: transform 0.2s ease;
+    }
+    .switch input:checked + .switch-track {
+      background: var(--mdy-accent);
+    }
+    .switch input:checked + .switch-track::after {
+      transform: translateX(18px);
+    }
+
+    /* Segmented Control */
+    .segment-shell {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 4px;
+      border-radius: 12px;
+      border: 1px solid var(--color-border);
+      background: var(--color-card);
+      box-shadow: var(--hg-shadow-card);
+    }
+    .segment-btn {
+      height: 30px;
+      border: 0;
+      background: transparent;
+      border-radius: 9px;
+      padding: 0 12px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--color-muted-foreground);
+      cursor: pointer;
+      transition: all 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+    .segment-btn:hover { color: var(--color-foreground); }
+    .segment-btn.active {
+      background: var(--color-card-elevated);
+      color: var(--color-foreground);
+      box-shadow: var(--segment-active-shadow);
+    }
+
+    /* Top Control Strip */
+    .top-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .top-bar-right {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .engine-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 11px;
+      border-radius: 999px;
+      border: 1px solid var(--color-border);
+      background: var(--color-card);
+      font-size: 12px;
+      color: var(--color-muted-foreground);
+      cursor: pointer;
+      transition: background-color 0.15s, color 0.15s;
+    }
+    .engine-pill:hover {
+      background: var(--color-card-hover);
+      color: var(--color-foreground);
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .dot-green { background: #10b981; }
+    .dot-amber { background: #f59e0b; }
+
+    /* Main Card */
+    .card {
+      border-radius: 18px;
+      border: 1px solid var(--color-border);
+      background: var(--color-card);
+      box-shadow: var(--hg-shadow-card);
+      overflow: hidden;
+    }
+    .card-header {
+      padding: 16px 18px;
+      border-bottom: 1px solid var(--color-border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .card-title {
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .card-desc {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--color-muted-foreground);
+    }
+    .card-tools {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .filter-chip {
+      height: 28px;
+      border-radius: 8px;
+      border: 1px solid var(--color-border);
+      background: transparent;
+      padding: 0 10px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--color-muted-foreground);
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .filter-chip:hover { color: var(--color-foreground); }
+    .filter-chip.active {
+      border-color: transparent;
+      background: color-mix(in srgb, var(--color-primary) 13%, transparent);
+      color: var(--color-primary);
+    }
+    .mini-search {
+      height: 28px;
+      width: 162px;
+      border-radius: 9px;
+      border: 1px solid var(--color-border);
+      background: var(--color-surface);
+      padding: 0 10px 0 28px;
+      font-size: 12px;
+      outline: none;
+    }
+    .mini-search:focus {
+      border-color: var(--color-primary);
+      box-shadow: 0 0 0 2px var(--color-ring);
+    }
+
+    /* Clean Empty State */
+    .empty-state {
+      padding: 56px 24px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    .empty-icon {
+      width: 48px;
+      height: 48px;
+      border-radius: 15px;
+      background: color-mix(in srgb, var(--color-primary) 11%, transparent);
+      color: var(--color-primary);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 14px;
+    }
+    .empty-title {
+      font-size: 14.5px;
+      font-weight: 600;
+      margin: 0;
+    }
+    .empty-desc {
+      margin: 6px 0 0;
+      max-width: 420px;
+      font-size: 12.5px;
+      color: var(--color-muted-foreground);
+    }
+    .empty-actions {
+      margin-top: 18px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+    }
+
+    /* Unified Source List & Drag-and-Drop */
+    .source-list {
+      display: flex;
+      flex-direction: column;
+    }
+    .source-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--color-border);
+      background: transparent;
+      transition: background-color 0.14s ease, opacity 0.14s ease, box-shadow 0.14s ease;
+      position: relative;
+    }
+    .source-row:last-child { border-bottom: 0; }
+    .source-row:hover { background: var(--color-surface-hover); }
+    .source-row.disabled { opacity: 0.58; }
+    .source-row.dragging {
+      opacity: 0.35;
+      background: var(--color-surface-active);
+    }
+    .source-row.drag-over-top::before {
+      content: "";
+      position: absolute;
+      left: 12px;
+      right: 12px;
+      top: -1px;
+      height: 2.5px;
+      border-radius: 999px;
+      background: var(--color-primary);
+      box-shadow: 0 0 8px color-mix(in srgb, var(--color-primary) 55%, transparent);
+    }
+    .source-row.drag-over-bottom::after {
+      content: "";
+      position: absolute;
+      left: 12px;
+      right: 12px;
+      bottom: -1px;
+      height: 2.5px;
+      border-radius: 999px;
+      background: var(--color-primary);
+      box-shadow: 0 0 8px color-mix(in srgb, var(--color-primary) 55%, transparent);
+    }
+
+    .source-left {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      min-width: 0;
+      flex: 1;
+    }
+    .drag-handle {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 22px;
+      height: 32px;
+      border-radius: 7px;
+      color: var(--color-muted-foreground);
+      cursor: grab;
+      flex-shrink: 0;
+      opacity: 0.65;
+      transition: background-color 0.15s, opacity 0.15s, color 0.15s;
+    }
+    .drag-handle:hover {
+      opacity: 1;
+      background: var(--color-surface-hover);
+      color: var(--color-foreground);
+    }
+    .drag-handle:active { cursor: grabbing; }
+    .drag-handle.locked {
+      opacity: 0.25;
+      cursor: not-allowed;
+    }
+
+    .rank-pill {
+      min-width: 26px;
+      height: 22px;
+      padding: 0 6px;
+      border-radius: 7px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11px;
+      font-weight: 700;
+      flex-shrink: 0;
+      background: color-mix(in srgb, var(--color-primary) 13%, transparent);
+      color: var(--color-primary);
+    }
+    .rank-pill.rank-1 {
+      background: var(--mdy-btn-primary);
+      color: #fff;
+    }
+    .rank-pill.rank-off {
+      background: var(--color-secondary);
+      color: var(--color-muted-foreground);
+      font-weight: 500;
+    }
+
+    .source-avatar {
+      width: 36px;
+      height: 36px;
+      border-radius: 11px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+    .av-dian115 { background: rgba(139, 92, 246, 0.14); color: #7c3aed; }
+    .av-tg      { background: rgba(59, 130, 246, 0.14); color: #2563eb; }
+    .av-pansou  { background: rgba(14, 165, 233, 0.14); color: #0284c7; }
+    .av-anime   { background: rgba(236, 72, 153, 0.14); color: #db2777; }
+    .av-pt      { background: rgba(99, 102, 241, 0.14); color: #4f46e5; }
+    .av-hexpool { background: rgba(16, 185, 129, 0.15); color: #059669; }
+    html.dark .av-dian115 { color: #a78bfa; }
+    html.dark .av-tg      { color: #60a5fa; }
+    html.dark .av-pansou  { color: #38bdf8; }
+    html.dark .av-anime   { color: #f472b6; }
+    html.dark .av-pt      { color: #818cf8; }
+    html.dark .av-hexpool { color: #34d399; }
+
+    .source-info {
+      min-width: 0;
+      flex: 1;
+    }
+    .source-title-line {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .source-name {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--color-foreground);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .source-sub {
+      margin: 2px 0 0;
+      font-size: 11.5px;
+      color: var(--color-muted-foreground);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .source-right {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+    }
+    .reorder-group {
+      display: inline-flex;
+      align-items: center;
+      border: 1px solid var(--color-border);
+      border-radius: 9px;
+      overflow: hidden;
+      background: var(--color-surface);
+      margin-right: 2px;
+    }
+    .reorder-btn {
+      width: 26px;
+      height: 26px;
+      border: 0;
+      background: transparent;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--color-muted-foreground);
+      cursor: pointer;
+      transition: background-color 0.14s, color 0.14s;
+    }
+    .reorder-btn:first-child { border-right: 1px solid var(--color-border); }
+    .reorder-btn:hover:not(:disabled) {
+      background: var(--color-surface-hover);
+      color: var(--color-foreground);
+    }
+    .reorder-btn:disabled {
+      opacity: 0.28;
+      cursor: not-allowed;
+    }
+
+    /* Live Priority Preview Footer */
+    .order-preview-bar {
+      padding: 12px 18px;
+      border-top: 1px solid var(--color-border);
+      background: color-mix(in srgb, var(--color-background) 55%, var(--color-card));
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .order-preview-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--color-muted-foreground);
+    }
+    .order-chain {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .chain-node {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--color-border);
+      background: var(--color-card-elevated);
+      font-size: 11.5px;
+      font-weight: 500;
+    }
+    .chain-node.is-hp {
+      border-color: rgba(16, 185, 129, 0.35);
+      background: rgba(16, 185, 129, 0.08);
+      color: #059669;
+    }
+    html.dark .chain-node.is-hp { color: #34d399; }
+    .chain-arrow {
+      color: var(--color-muted-foreground);
+      font-size: 11px;
+      opacity: 0.7;
+    }
+    .filter-lock-note {
+      padding: 8px 18px;
+      font-size: 11.5px;
+      color: var(--color-warning);
+      background: color-mix(in srgb, var(--color-warning) 10%, transparent);
+      border-bottom: 1px solid var(--color-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    /* Modal & Slide Drawer */
+    .backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      background: rgba(0, 0, 0, 0.42);
+      backdrop-filter: blur(5px);
+      -webkit-backdrop-filter: blur(5px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .backdrop.open { display: flex; }
+
+    .modal {
+      width: 100%;
+      max-width: 660px;
+      max-height: 88dvh;
+      overflow-y: auto;
+      border-radius: 20px;
+      border: 1px solid var(--color-border);
+      background: var(--color-popover);
+      box-shadow: var(--hg-shadow-elevated);
+      animation: popIn 0.18s cubic-bezier(0.32, 0.72, 0, 1);
+    }
+    @keyframes popIn {
+      from { opacity: 0; transform: translateY(8px) scale(0.98); }
+      to   { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    .modal-header {
+      padding: 18px 20px 14px;
+      border-bottom: 1px solid var(--color-border);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .modal-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .modal-desc {
+      margin: 3px 0 0;
+      font-size: 12.5px;
+      color: var(--color-muted-foreground);
+    }
+    .modal-body {
+      padding: 16px 20px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .picker-group-label {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--color-muted-foreground);
+      margin-bottom: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .picker-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(182px, 1fr));
+      gap: 10px;
+    }
+    .picker-card {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      justify-content: space-between;
+      border-radius: 14px;
+      border: 1px solid var(--color-border);
+      background: var(--color-card);
+      padding: 13px;
+      text-align: left;
+      cursor: pointer;
+      transition: border-color 0.15s, background-color 0.15s, transform 0.12s;
+    }
+    .picker-card:hover {
+      border-color: var(--color-primary);
+      background: color-mix(in srgb, var(--color-primary) 5%, var(--color-card));
+    }
+    .picker-card:active { transform: scale(0.985); }
+    .picker-card-name {
+      margin-top: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .picker-card-desc {
+      margin-top: 4px;
+      font-size: 11.5px;
+      line-height: 1.45;
+      color: var(--color-muted-foreground);
+    }
+
+    /* Slide-over Drawer */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 85;
+      background: rgba(0, 0, 0, 0.38);
+      backdrop-filter: blur(4px);
+      display: none;
+      justify-content: flex-end;
+    }
+    .drawer-backdrop.open { display: flex; }
+    .drawer {
+      width: 100%;
+      max-width: 560px;
+      height: 100%;
+      background: var(--color-popover);
+      border-left: 1px solid var(--color-border);
+      box-shadow: var(--hg-shadow-elevated);
+      display: flex;
+      flex-direction: column;
+      animation: slideIn 0.22s cubic-bezier(0.32, 0.72, 0, 1);
+    }
+    @keyframes slideIn {
+      from { transform: translateX(24px); opacity: 0; }
+      to   { transform: translateX(0); opacity: 1; }
+    }
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .drawer-footer {
+      padding: 14px 20px;
+      border-top: 1px solid var(--color-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--color-card);
+    }
+
+    .stat-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    .stat-box {
+      border-radius: 14px;
+      border: 1px solid var(--color-border);
+      background: var(--color-card);
+      padding: 14px 16px;
+    }
+    .stat-label {
+      font-size: 11.5px;
+      color: var(--color-muted-foreground);
+    }
+    .stat-val {
+      margin-top: 4px;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+    }
+    .stat-sub {
+      margin-top: 2px;
+      font-size: 11.5px;
+      color: var(--color-muted-foreground);
+    }
+
+    .field-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .field-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--color-foreground);
+    }
+    .field-input {
+      height: 36px;
+      border-radius: 10px;
+      border: 1px solid var(--color-border);
+      background: var(--color-card);
+      padding: 0 12px;
+      font-size: 13px;
+      outline: none;
+    }
+    .field-input:focus {
+      border-color: var(--color-primary);
+      box-shadow: 0 0 0 2px var(--color-ring);
+    }
+
+    /* Toast */
+    .toast-host {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 120;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      pointer-events: none;
+    }
+    .toast {
+      pointer-events: auto;
+      border-radius: 13px;
+      border: 1px solid var(--color-border);
+      background: var(--color-popover);
+      color: var(--color-foreground);
+      padding: 10px 14px;
+      font-size: 12.5px;
+      font-weight: 500;
+      box-shadow: var(--hg-shadow-elevated);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      animation: popIn 0.16s ease;
+    }
+
+    /* PT Preset Grid inside picker */
+    .pt-preset-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      border: 1px solid var(--color-border);
+      background: var(--color-card);
+    }
+    .pt-preset-row:hover { border-color: var(--color-hairline-strong); }
+
+    /* RSS Pill */
+    .rss-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 8px;
+      border-radius: 8px;
+      border: 1px solid var(--color-border);
+      background: color-mix(in srgb, var(--color-muted) 50%, transparent);
+      font-size: 11px;
+      color: var(--color-foreground);
+      cursor: pointer;
+    }
+    .rss-pill:hover { border-color: var(--color-primary); }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <!-- Prototype Interactive Toolbar -->
+  <div class="proto-bar">
+    <div class="proto-bar-left">
+      <span class="proto-pill">交互原型</span>
+      <span>设置 → 扩展与协作（统一资源源 · 默认空白 · 拖拽/按钮排序）</span>
+    </div>
+    <div class="proto-actions">
+      <button class="btn btn-outline btn-xs" id="btnResetEmpty">切换空白态</button>
+      <button class="btn btn-outline btn-xs" id="btnLoadSample">载入 5 源示例</button>
+      <button class="btn btn-outline btn-xs" id="btnToggleTheme">暗色模式</button>
+    </div>
+  </div>
+
+  <!-- Main Hexgate Settings Shell -->
+  <div class="app-shell">
+    <div class="page-title-row">
+      <h1 class="page-title">设置</h1>
+    </div>
+
+    <div class="settings-grid">
+      <!-- Left Sidebar (matches SettingsCenter.tsx) -->
+      <aside class="settings-aside">
+        <div class="search-box">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <input class="search-input" type="text" placeholder="搜索设置..." readonly />
+        </div>
+        <nav class="side-nav">
+          <button class="side-nav-item" type="button">
+            <span class="cat-icon" style="background:#1d62f0">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>
+            </span>
+            <span>基础与偏好</span>
+          </button>
+          <button class="side-nav-item" type="button">
+            <span class="cat-icon" style="background:#0ea5e9">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+            </span>
+            <span>存储池</span>
+          </button>
+          <button class="side-nav-item" type="button">
+            <span class="cat-icon" style="background:#24a159">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18M17 3v18M3 7.5h4M3 12h18M3 16.5h4M17 7.5h4M17 16.5h4"/></svg>
+            </span>
+            <span>Emby 与风控</span>
+          </button>
+          <button class="side-nav-item active" type="button">
+            <span class="cat-icon" style="background:#6d5dfc">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>
+            </span>
+            <span>扩展与协作</span>
+          </button>
+          <button class="side-nav-item" type="button">
+            <span class="cat-icon" style="background:#ef4444">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+            </span>
+            <span>通知通道</span>
+          </button>
+        </nav>
+      </aside>
+
+      <!-- Right Stage -->
+      <main class="stage">
+        <header class="stage-header">
+          <span class="cat-icon cat-icon-lg" style="background:#6d5dfc">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>
+          </span>
+          <div>
+            <h2>扩展与协作</h2>
+            <p>功能模块显隐、统一资源源顺序（网盘 / 动漫 / PT / HexPool）与下载器</p>
+          </div>
+        </header>
+
+        <!-- Existing Lightweight Module Visibility Toggle -->
+        <section>
+          <div class="section-label">主导航扩展模块显隐</div>
+          <div class="hg-inset-group">
+            <label class="inset-row">
+              <div>
+                <div class="inset-row-title">
+                  <span>资源订阅与追更</span>
+                  <span class="badge badge-success" id="subModuleBadge">已显示</span>
+                </div>
+                <div class="inset-row-desc">关闭后从主导航隐藏订阅入口，不影响已有底层配置</div>
+              </div>
+              <span class="switch">
+                <input type="checkbox" id="subModuleSwitch" checked />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+          </div>
+        </section>
+
+        <!-- Unified 2-Tab Bar + Right Primary Action -->
+        <div class="top-bar">
+          <div class="segment-shell" role="tablist">
+            <button class="segment-btn active" id="tabSources" type="button">
+              <span>资源源</span>
+              <span class="tabular-nums" id="tabSourcesCount">(0)</span>
+            </button>
+            <button class="segment-btn" id="tabDownloaders" type="button">
+              <span>下载器与硬链</span>
+              <span class="tabular-nums">(1)</span>
+            </button>
+          </div>
+
+          <div class="top-bar-right" id="sourcesTopActions">
+            <button class="engine-pill" type="button" id="btnEngineStatus" title="查看外置源插件引擎运行状态">
+              <span class="dot dot-green"></span>
+              <span class="tabular-nums">6/6 引擎</span>
+            </button>
+            <button class="btn btn-outline btn-xs hidden" type="button" id="btnPtPolicy">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+              PT 策略
+            </button>
+            <button class="btn btn-primary btn-xs" type="button" id="btnAddSource">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+              添加源
+            </button>
+          </div>
+
+          <div class="top-bar-right hidden" id="downloadersTopActions">
+            <button class="btn btn-primary btn-xs" type="button" id="btnAddDownloader">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+              添加下载器
+            </button>
+          </div>
+        </div>
+
+        <!-- VIEW A: Unified Sources Card -->
+        <section class="card" id="viewSources">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">
+                <span>已接入资源源</span>
+                <span class="badge badge-blue badge-sm tabular-nums hidden" id="enabledSummaryBadge"></span>
+              </h3>
+              <p class="card-desc">从上到下的顺序即为自动订阅抓取与主动搜源的默认优先级，可拖拽或点击按钮调整</p>
+            </div>
+            <div class="card-tools hidden" id="sourceFilterTools">
+              <div style="display:flex;gap:4px;">
+                <button class="filter-chip active" data-filter="all" type="button">全部</button>
+                <button class="filter-chip" data-filter="cloud" type="button">网盘与协作</button>
+                <button class="filter-chip" data-filter="bt" type="button">动漫与 PT</button>
+              </div>
+              <div class="search-box">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input class="mini-search" id="sourceSearchInput" type="text" placeholder="筛选名称或类型..." />
+              </div>
+            </div>
+          </div>
+
+          <!-- Filter Lock Notice (only shown when filtered) -->
+          <div class="filter-lock-note hidden" id="filterLockBanner">
+            <span>当前处于筛选视图，已暂时锁定拖拽与上下排序，切回「全部」即可调整全局优先级</span>
+            <button class="btn btn-ghost btn-xs" type="button" id="btnClearFilter">显示全部</button>
+          </div>
+
+          <!-- Empty State (Default!) -->
+          <div class="empty-state" id="emptyState">
+            <div class="empty-icon">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><path d="M3 12h18"/><rect x="3" y="3" width="18" height="18" rx="4" opacity="0.28"/></svg>
+            </div>
+            <p class="empty-title">暂未添加任何资源源</p>
+            <p class="empty-desc">
+              支持网盘影视库、Telegram 频道、PanSou、动漫 BT、PT 站点与 HexPool 协作池。添加后可在此直接拖拽排序，统一控制订阅与主动搜索顺序。
+            </p>
+            <div class="empty-actions">
+              <button class="btn btn-primary" type="button" id="btnEmptyAdd">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+                添加第一个资源源
+              </button>
+              <button class="btn btn-outline" type="button" id="btnEmptyDemo">
+                载入 5 源示例体验排序
+              </button>
+            </div>
+          </div>
+
+          <!-- Source List -->
+          <div class="source-list hidden" id="sourceList"></div>
+
+          <!-- Live Effective Order Preview -->
+          <div class="order-preview-bar hidden" id="orderPreviewBar">
+            <div class="order-preview-head">
+              <span><strong>实时生效顺序</strong> · 自动订阅（未单独覆写时）与主动搜源推荐结果均按此优先级依次命中</span>
+              <span id="hexpoolPhaseHint" class="mono" style="font-size:11px;"></span>
+            </div>
+            <div class="order-chain" id="orderChain"></div>
+          </div>
+        </section>
+
+        <!-- VIEW B: Downloaders Card (Kept Clean in Tab 2) -->
+        <section class="card hidden" id="viewDownloaders">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">下载器与硬链</h3>
+              <p class="card-desc">用于接收 PT / 动漫 BT 种子任务并自动监控落地与整理</p>
+            </div>
+          </div>
+          <div class="source-list">
+            <div class="source-row">
+              <div class="source-left">
+                <div class="source-avatar av-tg">qB</div>
+                <div class="source-info">
+                  <div class="source-title-line">
+                    <span class="source-name">qBittorrent 主力下载器</span>
+                    <span class="badge badge-success badge-sm">在线 · 2 活跃</span>
+                    <span class="badge badge-outline badge-sm">默认下载器</span>
+                  </div>
+                  <p class="source-sub">http://192.168.1.10:8080 · 路径映射已就绪 · 硬链直出</p>
+                </div>
+              </div>
+              <div class="source-right">
+                <button class="btn btn-ghost btn-xs" type="button" onclick="showToast('连接测试通过：qBittorrent v4.6.5')">测试</button>
+                <button class="btn btn-outline btn-xs" type="button" onclick="showToast('打开下载器编辑弹窗')">编辑</button>
+                <label class="switch">
+                  <input type="checkbox" checked onchange="showToast(this.checked ? '已启用下载器' : '已停用下载器')" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Unified Add Source Picker Modal -->
+  <div class="backdrop" id="addPickerBackdrop" role="dialog" aria-modal="true">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title" id="pickerTitle">添加资源源</h3>
+          <p class="modal-desc" id="pickerDesc">选择要接入的源类型，新增后将自动追加到排序列表末尾</p>
+        </div>
+        <button class="btn btn-ghost btn-icon" type="button" id="btnClosePicker" aria-label="关闭">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+
+      <!-- Step 1: Category Grid -->
+      <div class="modal-body" id="pickerStepMain">
+        <div>
+          <div class="picker-group-label"><span>网盘与聚合源</span></div>
+          <div class="picker-grid">
+            <button class="picker-card" type="button" data-add-type="dian115">
+              <div class="source-avatar av-dian115">颠</div>
+              <div class="picker-card-name">颠影 115 影视库</div>
+              <div class="picker-card-desc">按 TMDB 精准检索 115 分享与离线，支持延迟积分解锁与签到</div>
+            </button>
+            <button class="picker-card" type="button" data-add-type="tg">
+              <div class="source-avatar av-tg">TG</div>
+              <div class="picker-card-name">Telegram 频道</div>
+              <div class="picker-card-desc">公开频道抓取 + MTProto 实时监听与本地历史索引</div>
+            </button>
+            <button class="picker-card" type="button" data-add-type="pansou">
+              <div class="source-avatar av-pansou">盘</div>
+              <div class="picker-card-name">PanSou 聚合</div>
+              <div class="picker-card-desc">对接自托管 PanSou，一键聚合多网盘分享资源</div>
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <div class="picker-group-label"><span>协作互助源</span></div>
+          <div class="picker-grid">
+            <button class="picker-card" type="button" id="pickerHexPoolCard" data-add-type="hexpool">
+              <div style="display:flex;align-items:center;justify-content:space-between;width:100%;">
+                <div class="source-avatar av-hexpool">HP</div>
+                <span class="badge badge-success badge-sm hidden" id="pickerHpJoinedBadge">已接入</span>
+              </div>
+              <div class="picker-card-name">HexPool 协作池</div>
+              <div class="picker-card-desc">圈内 115 互助秒传网络，按列表顺位自动懒查兜底</div>
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <div class="picker-group-label"><span>BT 与 PT 站点</span></div>
+          <div class="picker-grid">
+            <button class="picker-card" type="button" data-add-type="anime">
+              <div class="source-avatar av-anime">番</div>
+              <div class="picker-card-name">动漫 / 公开 BT</div>
+              <div class="picker-card-desc">内置蜜柑计划、Nyaa、动漫花园，免流无 H&amp;R</div>
+            </button>
+            <button class="picker-card" type="button" id="btnOpenPtCatalog">
+              <div class="source-avatar av-pt">PT</div>
+              <div class="picker-card-name">
+                <span>PT 站点</span>
+                <span class="badge badge-blue badge-sm">内置 28 站</span>
+              </div>
+              <div class="picker-card-desc">从内置站点库接入或通过 CookieCloud 同步，加入同一列表参与排序</div>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Step 2: PT Built-in Preset Picker -->
+      <div class="modal-body hidden" id="pickerStepPt">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <button class="btn btn-ghost btn-xs" type="button" id="btnBackToMainPicker">← 返回源类型</button>
+          <button class="btn btn-outline btn-xs" type="button" onclick="closePicker(); openPtPolicyDrawer();">CookieCloud 批量同步 / 自定义适配器</button>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;" id="ptPresetList"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Slide Drawer (HexPool Management / Source Edit / PT Policy) -->
+  <div class="drawer-backdrop" id="drawerBackdrop">
+    <div class="drawer" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title" id="drawerTitle">管理资源源</h3>
+          <p class="modal-desc" id="drawerDesc"></p>
+        </div>
+        <button class="btn btn-ghost btn-icon" type="button" id="btnCloseDrawer" aria-label="关闭">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <div class="drawer-body" id="drawerBody"></div>
+      <div class="drawer-footer" id="drawerFooter"></div>
+    </div>
+  </div>
+
+  <!-- Toast Host -->
+  <div class="toast-host" id="toastHost"></div>
+
+  <script>
+    // =========================================================
+    // State & Presets
+    // =========================================================
+    let sources = [];
+    let currentFilter = 'all';
+    let currentSearch = '';
+    let dragSourceId = null;
+    let activeHexPoolDrawerTab = 'config';
+
+    const PT_PRESETS = [
+      { site_id: 'mteam', name: 'M-Team（馒头）', abbr: 'MT', auth: 'API', url: 'https://api.m-team.cc', hr: 0 },
+      { site_id: 'audiences', name: 'Audiences（观众）', abbr: 'AU', auth: 'Cookie', url: 'https://audiences.me', hr: 48 },
+      { site_id: 'hddolby', name: 'HD Dolby（杜比）', abbr: 'HD', auth: 'Cookie', url: 'https://www.hddolby.com', hr: 24 },
+      { site_id: 'chdbits', name: 'CHDBits（彩虹岛）', abbr: 'CH', auth: 'Cookie', url: 'https://ptchdbits.co', hr: 72 },
+    ];
+
+    const SAMPLE_SOURCES = [
+      {
+        id: 'tg-1',
+        type: 'tg',
+        name: '115 影视分享频道组',
+        enabled: true,
+        subtitle: '6 个频道 · 本地索引 18,420 条 · 巡检中',
+        badges: [{ text: 'Telegram 频道', variant: 'outline' }],
+        hasHistory: true,
+      },
+      {
+        id: 'dian115-1',
+        type: 'dian115',
+        name: '颠影 115 影视库',
+        enabled: true,
+        subtitle: 'https://dian115.example · 每日 08:05 自动签到（幸运）· 巡检中',
+        badges: [
+          { text: '颠影 115', variant: 'outline' },
+          { text: '自动签到', variant: 'success' },
+        ],
+        hasCheckin: true,
+      },
+      {
+        id: 'hexpool',
+        type: 'hexpool',
+        name: 'HexPool 协作池',
+        enabled: true,
+        subtitle: '已连接 · 在线可秒传 142,830 · 本机已共享 1,284 · 今日协助 6/30',
+        badges: [
+          { text: '协作秒传', variant: 'success' },
+          { text: '已连接', variant: 'success' },
+        ],
+      },
+      {
+        id: 'pt-mteam',
+        type: 'pt',
+        abbr: 'MT',
+        name: 'M-Team（馒头）',
+        enabled: true,
+        subtitle: 'https://api.m-team.cc · 巡检中',
+        badges: [
+          { text: 'PT · API', variant: 'warning' },
+        ],
+        ptAuth: 'API',
+      },
+      {
+        id: 'anime-mikan',
+        type: 'anime',
+        name: '蜜柑计划新番源',
+        enabled: true,
+        subtitle: '蜜柑计划 · 字幕组：LoliHouse, ANi · 巡检中',
+        badges: [
+          { text: '蜜柑计划', variant: 'blue' },
+        ],
+      },
+    ];
+
+    const TYPE_META = {
+      dian115: { short: '颠', avatarClass: 'av-dian115', group: 'cloud', defaultName: '颠影 115 影视库', defaultSub: 'https://dian115.example · 每日 08:05 自动签到 · 巡检中', hasCheckin: true },
+      tg:      { short: 'TG', avatarClass: 'av-tg',      group: 'cloud', defaultName: 'Telegram 频道源', defaultSub: '公开频道抓取 · 本地历史索引就绪 · 巡检中', hasHistory: true },
+      pansou:  { short: '盘', avatarClass: 'av-pansou',  group: 'cloud', defaultName: 'PanSou 聚合源', defaultSub: 'http://127.0.0.1:8888 · 115/夸克多网盘聚合 · 巡检中' },
+      hexpool: { short: 'HP', avatarClass: 'av-hexpool', group: 'cloud', defaultName: 'HexPool 协作池', defaultSub: '已连接 · 在线可秒传 142,830 · 今日协助 6/30' },
+      anime:   { short: '番', avatarClass: 'av-anime',   group: 'bt',    defaultName: '蜜柑计划动漫源', defaultSub: '蜜柑计划 · 免流无 H&R · 巡检中' },
+      pt:      { short: 'PT', avatarClass: 'av-pt',      group: 'bt',    defaultName: 'PT 站点', defaultSub: 'RSS 就绪 · 巡检中' },
+    };
+
+    // =========================================================
+    // Toast Helper
+    // =========================================================
+    let toastTimerMap = new WeakMap();
+    function showToast(text) {
+      const host = document.getElementById('toastHost');
+      const el = document.createElement('div');
+      el.className = 'toast';
+      el.innerHTML = `<span class="dot dot-green"></span><span>${escapeHtml(text)}</span>`;
+      host.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = '0';
+        el.style.transform = 'translateY(4px)';
+        el.style.transition = 'all 0.18s ease';
+        setTimeout(() => el.remove(), 180);
+      }, 2200);
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, s => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[s]));
+    }
+
+    // =========================================================
+    // Render Unified Source List
+    // =========================================================
+    function render() {
+      const total = sources.length;
+      const enabledSources = sources.filter(s => s.enabled);
+      const hasPT = sources.some(s => s.type === 'pt');
+      const isFiltered = currentFilter !== 'all' || currentSearch.trim() !== '';
+
+      document.getElementById('tabSourcesCount').textContent = `(${total})`;
+      document.getElementById('btnPtPolicy').classList.toggle('hidden', !hasPT);
+      document.getElementById('sourceFilterTools').classList.toggle('hidden', total === 0);
+
+      const summaryBadge = document.getElementById('enabledSummaryBadge');
+      if (total > 0) {
+        summaryBadge.classList.remove('hidden');
+        summaryBadge.textContent = `${enabledSources.length}/${total} 启用`;
+      } else {
+        summaryBadge.classList.add('hidden');
+      }
+
+      const emptyState = document.getElementById('emptyState');
+      const listEl = document.getElementById('sourceList');
+      const previewEl = document.getElementById('orderPreviewBar');
+      const lockBanner = document.getElementById('filterLockBanner');
+
+      if (total === 0) {
+        emptyState.classList.remove('hidden');
+        listEl.classList.add('hidden');
+        previewEl.classList.add('hidden');
+        lockBanner.classList.add('hidden');
+        return;
+      }
+
+      emptyState.classList.add('hidden');
+      listEl.classList.remove('hidden');
+      previewEl.classList.remove('hidden');
+      lockBanner.classList.toggle('hidden', !isFiltered);
+
+      // Compute enabled rank map (#1, #2, ...)
+      const enabledRank = new Map();
+      let rankCounter = 0;
+      sources.forEach(s => {
+        if (s.enabled) {
+          rankCounter += 1;
+          enabledRank.set(s.id, rankCounter);
+        }
+      });
+
+      const q = currentSearch.trim().toLowerCase();
+      const visible = sources.filter(s => {
+        const meta = TYPE_META[s.type] || TYPE_META.pt;
+        if (currentFilter === 'cloud' && meta.group !== 'cloud') return false;
+        if (currentFilter === 'bt' && meta.group !== 'bt') return false;
+        if (q && !(s.name + ' ' + s.type + ' ' + s.subtitle).toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      if (visible.length === 0) {
+        listEl.innerHTML = `<div style="padding:36px 16px;text-align:center;font-size:12.5px;color:var(--color-muted-foreground);">没有符合筛选条件的资源源</div>`;
+      } else {
+        listEl.innerHTML = visible.map((src, vIdx) => {
+          const globalIdx = sources.findIndex(x => x.id === src.id);
+          const meta = TYPE_META[src.type] || TYPE_META.pt;
+          const rank = enabledRank.get(src.id);
+          const rankHtml = src.enabled
+            ? `<span class="rank-pill tabular-nums ${rank === 1 ? 'rank-1' : ''}" title="当前优先级第 ${rank} 位">#${rank}</span>`
+            : `<span class="rank-pill rank-off" title="已停用">—</span>`;
+
+          const badgesHtml = (src.badges || []).map(b =>
+            `<span class="badge badge-${b.variant} badge-sm">${escapeHtml(b.text)}</span>`
+          ).join('');
+
+          const extraBtns = [];
+          if (src.type === 'pt') {
+            if (src.ptAuth === 'API') {
+              extraBtns.push(`<span class="rss-pill" title="API 认证已就绪"><span class="dot dot-green"></span>API</span>`);
+            } else {
+              extraBtns.push(`<button class="rss-pill" type="button" onclick="showToast('已复制 ${escapeHtml(src.name)} 的 RSS 链接')"><span class="dot dot-green"></span>RSS</button>`);
+            }
+          }
+          if (src.hasHistory) {
+            extraBtns.push(`<button class="btn btn-ghost btn-xs" type="button" onclick="showToast('打开 ${escapeHtml(src.name)} 本地历史索引管理')">索引</button>`);
+          }
+          if (src.hasCheckin) {
+            extraBtns.push(`<button class="btn btn-ghost btn-xs" type="button" onclick="showToast('${escapeHtml(src.name)} 签到成功，+18 积分')">签到</button>`);
+          }
+          if (src.type === 'hexpool') {
+            extraBtns.push(`<button class="btn btn-outline btn-xs" type="button" onclick="openHexPoolDrawer()">管理 / 搜索 / 记录</button>`);
+          } else {
+            extraBtns.push(`<button class="btn btn-ghost btn-xs" type="button" onclick="showToast('${escapeHtml(src.name)} 体检通过（延迟 184ms）')">体检</button>`);
+            extraBtns.push(`<button class="btn btn-outline btn-xs" type="button" onclick="openSourceEditDrawer('${escapeHtml(src.id)}')">编辑</button>`);
+          }
+
+          return `
+            <div class="source-row ${src.enabled ? '' : 'disabled'}"
+                 data-id="${escapeHtml(src.id)}"
+                 draggable="${!isFiltered}">
+              <div class="source-left">
+                <span class="drag-handle ${isFiltered ? 'locked' : ''}" title="${isFiltered ? '筛选状态下暂禁拖拽' : '按住上下拖拽排序'}">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="6" r="1.2" fill="currentColor"/><circle cx="15" cy="6" r="1.2" fill="currentColor"/><circle cx="9" cy="12" r="1.2" fill="currentColor"/><circle cx="15" cy="12" r="1.2" fill="currentColor"/><circle cx="9" cy="18" r="1.2" fill="currentColor"/><circle cx="15" cy="18" r="1.2" fill="currentColor"/></svg>
+                </span>
+                ${rankHtml}
+                <div class="source-avatar ${meta.avatarClass}">${escapeHtml(src.abbr || meta.short)}</div>
+                <div class="source-info">
+                  <div class="source-title-line">
+                    <span class="source-name">${escapeHtml(src.name)}</span>
+                    ${badgesHtml}
+                  </div>
+                  <p class="source-sub">${escapeHtml(src.subtitle)}</p>
+                </div>
+              </div>
+              <div class="source-right">
+                <div class="reorder-group" title="点击微调顺序">
+                  <button class="reorder-btn" type="button" aria-label="上移"
+                    ${isFiltered || globalIdx === 0 ? 'disabled' : ''}
+                    onclick="moveSource('${escapeHtml(src.id)}', -1)">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m18 15-6-6-6 6"/></svg>
+                  </button>
+                  <button class="reorder-btn" type="button" aria-label="下移"
+                    ${isFiltered || globalIdx === sources.length - 1 ? 'disabled' : ''}
+                    onclick="moveSource('${escapeHtml(src.id)}', 1)">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg>
+                  </button>
+                </div>
+                ${extraBtns.join('')}
+                <label class="switch" title="${src.enabled ? '点击停用' : '点击启用'}">
+                  <input type="checkbox" ${src.enabled ? 'checked' : ''} onchange="toggleSource('${escapeHtml(src.id)}', this.checked)" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+          `;
+        }).join('');
+
+        if (!isFiltered) {
+          bindDragEvents();
+        }
+      }
+
+      // Render live order preview chain
+      const chainEl = document.getElementById('orderChain');
+      const hpHintEl = document.getElementById('hexpoolPhaseHint');
+      if (enabledSources.length === 0) {
+        chainEl.innerHTML = `<span style="font-size:12px;color:var(--color-muted-foreground);">当前没有启用中的资源源</span>`;
+        hpHintEl.textContent = '';
+      } else {
+        const hpIdx = enabledSources.findIndex(s => s.type === 'hexpool');
+        if (hpIdx === 0) {
+          hpHintEl.textContent = 'HexPool 位于 #1：订阅优先尝试互助秒传';
+        } else if (hpIdx > 0) {
+          hpHintEl.textContent = `HexPool 位于 #${hpIdx + 1}：前 ${hpIdx} 个源未满足时才触发懒查`;
+        } else {
+          hpHintEl.textContent = `共 ${enabledSources.length} 个活跃源按顺位生效`;
+        }
+        chainEl.innerHTML = enabledSources.map((s, idx) => `
+          ${idx > 0 ? '<span class="chain-arrow">→</span>' : ''}
+          <span class="chain-node ${s.type === 'hexpool' ? 'is-hp' : ''}">
+            <span class="tabular-nums" style="opacity:.7;">#${idx + 1}</span>
+            <span>${escapeHtml(s.name)}</span>
+          </span>
+        `).join('');
+      }
+    }
+
+    // =========================================================
+    // Drag & Drop + Button Reorder
+    // =========================================================
+    function bindDragEvents() {
+      const rows = document.querySelectorAll('#sourceList .source-row');
+      rows.forEach(row => {
+        row.addEventListener('dragstart', e => {
+          dragSourceId = row.dataset.id;
+          row.classList.add('dragging');
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', dragSourceId);
+        });
+        row.addEventListener('dragend', () => {
+          dragSourceId = null;
+          document.querySelectorAll('#sourceList .source-row').forEach(r => {
+            r.classList.remove('dragging', 'drag-over-top', 'drag-over-bottom');
+          });
+        });
+        row.addEventListener('dragover', e => {
+          e.preventDefault();
+          if (!dragSourceId || dragSourceId === row.dataset.id) return;
+          const rect = row.getBoundingClientRect();
+          const isTop = (e.clientY - rect.top) < rect.height / 2;
+          row.classList.toggle('drag-over-top', isTop);
+          row.classList.toggle('drag-over-bottom', !isTop);
+        });
+        row.addEventListener('dragleave', () => {
+          row.classList.remove('drag-over-top', 'drag-over-bottom');
+        });
+        row.addEventListener('drop', e => {
+          e.preventDefault();
+          const targetId = row.dataset.id;
+          const isTop = row.classList.contains('drag-over-top');
+          row.classList.remove('drag-over-top', 'drag-over-bottom');
+          if (!dragSourceId || dragSourceId === targetId) return;
+
+          const fromIdx = sources.findIndex(s => s.id === dragSourceId);
+          if (fromIdx < 0) return;
+          const [moved] = sources.splice(fromIdx, 1);
+          let toIdx = sources.findIndex(s => s.id === targetId);
+          if (!isTop) toIdx += 1;
+          sources.splice(toIdx, 0, moved);
+          render();
+          showToast(`已调整顺序：「${moved.name}」已保存至全局顺位`);
+        });
+      });
+    }
+
+    window.moveSource = function (id, delta) {
+      const idx = sources.findIndex(s => s.id === id);
+      const nextIdx = idx + delta;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= sources.length) return;
+      const [item] = sources.splice(idx, 1);
+      sources.splice(nextIdx, 0, item);
+      render();
+      showToast(`已将「${item.name}」${delta < 0 ? '上移' : '下移'}并保存全局顺序`);
+    };
+
+    window.toggleSource = function (id, enabled) {
+      const target = sources.find(s => s.id === id);
+      if (!target) return;
+      target.enabled = enabled;
+      render();
+      showToast(`「${target.name}」已${enabled ? '启用' : '停用'}`);
+    };
+
+    // =========================================================
+    // Add Source Picker Modal
+    // =========================================================
+    const pickerBackdrop = document.getElementById('addPickerBackdrop');
+    const pickerStepMain = document.getElementById('pickerStepMain');
+    const pickerStepPt = document.getElementById('pickerStepPt');
+
+    function openPicker() {
+      const hasHexPool = sources.some(s => s.type === 'hexpool');
+      document.getElementById('pickerHpJoinedBadge').classList.toggle('hidden', !hasHexPool);
+      pickerStepMain.classList.remove('hidden');
+      pickerStepPt.classList.add('hidden');
+      document.getElementById('pickerTitle').textContent = '添加资源源';
+      document.getElementById('pickerDesc').textContent = '选择要接入的源类型，新增后将自动追加到排序列表末尾';
+      pickerBackdrop.classList.add('open');
+    }
+
+    window.closePicker = function () {
+      pickerBackdrop.classList.remove('open');
+    };
+
+    function openPtCatalogStep() {
+      pickerStepMain.classList.add('hidden');
+      pickerStepPt.classList.remove('hidden');
+      document.getElementById('pickerTitle').textContent = '从内置 PT 站点库接入';
+      document.getElementById('pickerDesc').textContent = '选择站点后立即加入统一资源源列表，可与其他网盘源自由混排顺位';
+      const container = document.getElementById('ptPresetList');
+      container.innerHTML = PT_PRESETS.map(p => {
+        const exists = sources.some(s => s.id === `pt-${p.site_id}`);
+        return `
+          <div class="pt-preset-row">
+            <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+              <div class="source-avatar av-pt">${p.abbr}</div>
+              <div style="min-width:0;">
+                <div style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;">
+                  <span>${p.name}</span>
+                  <span class="badge badge-${p.auth === 'API' ? 'warning' : 'outline'} badge-sm">${p.auth}</span>
+                  ${p.hr ? `<span class="badge badge-outline badge-sm">H&amp;R ${p.hr}h</span>` : ''}
+                </div>
+                <div style="font-size:11.5px;color:var(--color-muted-foreground);">${p.url}</div>
+              </div>
+            </div>
+            <button class="btn ${exists ? 'btn-outline' : 'btn-primary'} btn-xs" type="button" onclick="addPtSite('${p.site_id}')">
+              ${exists ? '已接入 · 编辑' : '+ 接入'}
+            </button>
+          </div>
+        `;
+      }).join('');
+    }
+
+    window.addPtSite = function (siteId) {
+      const preset = PT_PRESETS.find(p => p.site_id === siteId);
+      if (!preset) return;
+      const existing = sources.find(s => s.id === `pt-${siteId}`);
+      if (existing) {
+        closePicker();
+        openSourceEditDrawer(existing.id);
+        return;
+      }
+      sources.push({
+        id: `pt-${preset.site_id}`,
+        type: 'pt',
+        abbr: preset.abbr,
+        name: preset.name,
+        enabled: true,
+        subtitle: `${preset.url} · 巡检中`,
+        badges: [
+          { text: `PT · ${preset.auth}`, variant: preset.auth === 'API' ? 'warning' : 'outline' },
+          ...(preset.hr ? [{ text: `H&R ${preset.hr}h`, variant: 'outline' }] : []),
+        ],
+        ptAuth: preset.auth,
+      });
+      closePicker();
+      render();
+      showToast(`已接入 PT 站点「${preset.name}」并追加到顺位末尾`);
+    };
+
+    function addSimpleSource(type) {
+      if (type === 'hexpool') {
+        const existing = sources.find(s => s.type === 'hexpool');
+        closePicker();
+        if (!existing) {
+          sources.push({
+            id: 'hexpool',
+            type: 'hexpool',
+            name: 'HexPool 协作池',
+            enabled: true,
+            subtitle: '已连接 · 在线可秒传 142,830 · 本机已共享 1,284 · 今日协助 6/30',
+            badges: [
+              { text: '协作秒传', variant: 'success' },
+              { text: '已连接', variant: 'success' },
+            ],
+          });
+          render();
+          showToast('已添加 HexPool 协作池，打开配置抽屉可调整网关与配额');
+        }
+        openHexPoolDrawer();
+        return;
+      }
+
+      const meta = TYPE_META[type];
+      if (!meta) return;
+      const countSame = sources.filter(s => s.type === type).length;
+      const newInst = {
+        id: `${type}-${Date.now().toString(36)}`,
+        type,
+        name: countSame === 0 ? meta.defaultName : `${meta.defaultName} #${countSame + 1}`,
+        enabled: true,
+        subtitle: meta.defaultSub,
+        badges: [
+          { text: type === 'anime' ? '蜜柑计划' : meta.defaultName.replace('影视库', '').trim(), variant: type === 'anime' ? 'blue' : 'outline' },
+          ...(meta.hasCheckin ? [{ text: '自动签到', variant: 'success' }] : []),
+        ],
+        hasCheckin: Boolean(meta.hasCheckin),
+        hasHistory: Boolean(meta.hasHistory),
+      };
+      sources.push(newInst);
+      closePicker();
+      render();
+      showToast(`已添加「${newInst.name}」（当前顺位 #${sources.filter(s => s.enabled).length}）`);
+    }
+
+    // =========================================================
+    // Slide-Over Drawers (HexPool / Edit Source / PT Policy)
+    // =========================================================
+    const drawerBackdrop = document.getElementById('drawerBackdrop');
+    const drawerTitle = document.getElementById('drawerTitle');
+    const drawerDesc = document.getElementById('drawerDesc');
+    const drawerBody = document.getElementById('drawerBody');
+    const drawerFooter = document.getElementById('drawerFooter');
+
+    function closeDrawer() {
+      drawerBackdrop.classList.remove('open');
+    }
+
+    window.openHexPoolDrawer = function (subTab = activeHexPoolDrawerTab) {
+      activeHexPoolDrawerTab = subTab;
+      drawerTitle.textContent = 'HexPool 协作池';
+      drawerDesc.textContent = '圈内 115 互助秒传网络 · 接入设置、池内资源搜索与传输记录';
+
+      const tabBarHtml = `
+        <div class="segment-shell" style="width:fit-content;">
+          <button class="segment-btn ${subTab === 'config' ? 'active' : ''}" type="button" onclick="openHexPoolDrawer('config')">接入与设置</button>
+          <button class="segment-btn ${subTab === 'search' ? 'active' : ''}" type="button" onclick="openHexPoolDrawer('search')">资源搜索</button>
+          <button class="segment-btn ${subTab === 'logs' ? 'active' : ''}" type="button" onclick="openHexPoolDrawer('logs')">传输记录</button>
+        </div>
+      `;
+
+      let tabContent = '';
+      if (subTab === 'config') {
+        tabContent = `
+          <div class="stat-grid">
+            <div class="stat-box">
+              <div class="stat-label">HexPool 总资源数</div>
+              <div class="stat-val tabular-nums">142,830</div>
+              <div class="stat-sub">本机已共享 1,284 条</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">今日协助 / 日配额</div>
+              <div class="stat-val tabular-nums">6 / 30</div>
+              <div class="stat-sub">小时剩余 8 · 协助已开启</div>
+            </div>
+          </div>
+          <div class="field-group">
+            <label class="field-label">网关地址</label>
+            <input class="field-input" value="https://pool.hexgate.example" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">节点名称</label>
+            <input class="field-input" value="Qoo-Home-NAS" />
+          </div>
+          <div class="hg-inset-group">
+            <label class="inset-row">
+              <div>
+                <div class="inset-row-title">仅共享已识别媒体文件</div>
+                <div class="inset-row-desc">自动跳过样片、字幕包与未刮削散文件</div>
+              </div>
+              <span class="switch"><input type="checkbox" checked /><span class="switch-track"></span></span>
+            </label>
+          </div>
+        `;
+      } else if (subTab === 'search') {
+        tabContent = `
+          <div style="display:flex;gap:8px;">
+            <input class="field-input" style="flex:1;" placeholder="输入片名、tmdb:550 或 SHA1 按需检索..." />
+            <button class="btn btn-primary" type="button" onclick="showToast('已检索 HexPool 协作池')">搜索</button>
+          </div>
+          <div class="hg-inset-group" style="padding:26px 16px;text-align:center;font-size:12.5px;color:var(--color-muted-foreground);">
+            输入关键词即可在协作池内按需检索并一键秒传到 115 收件箱
+          </div>
+        `;
+      } else {
+        tabContent = `
+          <div class="hg-inset-group">
+            <div class="inset-row" style="border-bottom:1px solid var(--color-border);cursor:default;">
+              <div>
+                <div class="inset-row-title"><span>Severance.S02E08.2160p.WEB-DL.mkv</span><span class="badge badge-success badge-sm">接收成功</span></div>
+                <div class="inset-row-desc">4.82 GB · 10 分钟前 · 自动入库整理完成</div>
+              </div>
+            </div>
+            <div class="inset-row" style="cursor:default;">
+              <div>
+                <div class="inset-row-title"><span>Dune.Part.Two.2024.2160p.Remux.mkv</span><span class="badge badge-blue badge-sm">协助完成</span></div>
+                <div class="inset-row-desc">72.4 GB · 2 小时前 · 响应节点 #19</div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      drawerBody.innerHTML = tabBarHtml + tabContent;
+      drawerFooter.innerHTML = `
+        <button class="btn btn-destructive btn-xs" type="button" onclick="removeSource('hexpool')">从列表移除协作源</button>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-outline btn-xs" type="button" onclick="closeDrawer()">关闭</button>
+          <button class="btn btn-primary btn-xs" type="button" onclick="closeDrawer(); showToast('HexPool 配置已保存');">保存设置</button>
+        </div>
+      `;
+      drawerBackdrop.classList.add('open');
+    };
+
+    window.openSourceEditDrawer = function (id) {
+      const src = sources.find(s => s.id === id);
+      if (!src) return;
+      drawerTitle.textContent = `编辑资源源 · ${src.name}`;
+      drawerDesc.textContent = '修改连接凭据、频率策略或从资源源列表中删除';
+      drawerBody.innerHTML = `
+        <div class="field-group">
+          <label class="field-label">显示名称</label>
+          <input class="field-input" id="editNameInput" value="${escapeHtml(src.name)}" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">服务地址 / 站点域名</label>
+          <input class="field-input" value="${escapeHtml(src.subtitle.split(' · ')[0] || 'https://example.com')}" />
+        </div>
+        <div class="hg-inset-group">
+          <label class="inset-row">
+            <div>
+              <div class="inset-row-title">启用此资源源</div>
+              <div class="inset-row-desc">停用后不参与订阅抓取与主动搜索，排序位置仍会保留</div>
+            </div>
+            <span class="switch"><input type="checkbox" id="editEnabledInput" ${src.enabled ? 'checked' : ''} /><span class="switch-track"></span></span>
+          </label>
+        </div>
+      `;
+      drawerFooter.innerHTML = `
+        <button class="btn btn-destructive btn-xs" type="button" onclick="removeSource('${escapeHtml(src.id)}')">删除此源</button>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-outline btn-xs" type="button" onclick="closeDrawer()">取消</button>
+          <button class="btn btn-primary btn-xs" type="button" onclick="saveEditedSource('${escapeHtml(src.id)}')">保存修改</button>
+        </div>
+      `;
+      drawerBackdrop.classList.add('open');
+    };
+
+    window.saveEditedSource = function (id) {
+      const src = sources.find(s => s.id === id);
+      if (!src) return;
+      const nameVal = document.getElementById('editNameInput').value.trim();
+      const enabledVal = document.getElementById('editEnabledInput').checked;
+      if (nameVal) src.name = nameVal;
+      src.enabled = enabledVal;
+      closeDrawer();
+      render();
+      showToast(`已保存「${src.name}」`);
+    };
+
+    window.removeSource = function (id) {
+      const idx = sources.findIndex(s => s.id === id);
+      if (idx < 0) return;
+      const [removed] = sources.splice(idx, 1);
+      closeDrawer();
+      render();
+      showToast(`已移除「${removed.name}」`);
+    };
+
+    window.openPtPolicyDrawer = function () {
+      drawerTitle.textContent = 'PT 全局策略与同步';
+      drawerDesc.textContent = '原本占满页面顶部的 PT 策略条收进抽屉，仅在有 PT 站点时显示入口';
+      drawerBody.innerHTML = `
+        <div class="hg-inset-group">
+          <div class="inset-row" style="border-bottom:1px solid var(--color-border);cursor:default;">
+            <div>
+              <div class="inset-row-title">CookieCloud 自动同步</div>
+              <div class="inset-row-desc">每 60 分钟自动拉取浏览器 Cookie 并更新已接入的 PT 站点</div>
+            </div>
+            <span class="badge badge-success badge-sm">已配置</span>
+          </div>
+          <div class="inset-row" style="cursor:default;">
+            <div>
+              <div class="inset-row-title">PT 搜索模式：首轮搜源 + 日常 RSS</div>
+              <div class="inset-row-desc">降低站点风控风险，仅在新剧首搜与 24h 缺集兜底时触发主动检索</div>
+            </div>
+            <span class="badge badge-blue badge-sm">推荐</span>
+          </div>
+        </div>
+      `;
+      drawerFooter.innerHTML = `
+        <button class="btn btn-outline btn-xs" type="button" onclick="showToast('已触发 CookieCloud 立即同步')">立即同步 Cookie</button>
+        <button class="btn btn-primary btn-xs" type="button" onclick="closeDrawer()">完成</button>
+      `;
+      drawerBackdrop.classList.add('open');
+    };
+
+    // =========================================================
+    // Event Wiring
+    // =========================================================
+    document.getElementById('btnAddSource').addEventListener('click', openPicker);
+    document.getElementById('btnEmptyAdd').addEventListener('click', openPicker);
+    document.getElementById('btnClosePicker').addEventListener('click', closePicker);
+    pickerBackdrop.addEventListener('click', e => { if (e.target === pickerBackdrop) closePicker(); });
+
+    document.getElementById('btnCloseDrawer').addEventListener('click', closeDrawer);
+    drawerBackdrop.addEventListener('click', e => { if (e.target === drawerBackdrop) closeDrawer(); });
+
+    document.getElementById('btnOpenPtCatalog').addEventListener('click', openPtCatalogStep);
+    document.getElementById('btnBackToMainPicker').addEventListener('click', openPicker);
+    document.getElementById('btnPtPolicy').addEventListener('click', openPtPolicyDrawer);
+    document.getElementById('btnEngineStatus').addEventListener('click', () => showToast('6 个外置资源源引擎全部运行正常'));
+    document.getElementById('btnAddDownloader').addEventListener('click', () => showToast('打开添加下载器弹窗（qBittorrent / Transmission）'));
+
+    document.querySelectorAll('[data-add-type]').forEach(btn => {
+      btn.addEventListener('click', () => addSimpleSource(btn.dataset.addType));
+    });
+
+    // Segmented Tabs: Sources vs Downloaders
+    const tabSources = document.getElementById('tabSources');
+    const tabDownloaders = document.getElementById('tabDownloaders');
+    tabSources.addEventListener('click', () => {
+      tabSources.classList.add('active');
+      tabDownloaders.classList.remove('active');
+      document.getElementById('viewSources').classList.remove('hidden');
+      document.getElementById('viewDownloaders').classList.add('hidden');
+      document.getElementById('sourcesTopActions').classList.remove('hidden');
+      document.getElementById('downloadersTopActions').classList.add('hidden');
+    });
+    tabDownloaders.addEventListener('click', () => {
+      tabDownloaders.classList.add('active');
+      tabSources.classList.remove('active');
+      document.getElementById('viewSources').classList.add('hidden');
+      document.getElementById('viewDownloaders').classList.remove('hidden');
+      document.getElementById('sourcesTopActions').classList.add('hidden');
+      document.getElementById('downloadersTopActions').classList.remove('hidden');
+    });
+
+    // Filters
+    document.querySelectorAll('.filter-chip').forEach(chip => {
+      chip.addEventListener('click', () => {
+        currentFilter = chip.dataset.filter;
+        document.querySelectorAll('.filter-chip').forEach(c => c.classList.toggle('active', c === chip));
+        render();
+      });
+    });
+    document.getElementById('sourceSearchInput').addEventListener('input', e => {
+      currentSearch = e.target.value;
+      render();
+    });
+    document.getElementById('btnClearFilter').addEventListener('click', () => {
+      currentFilter = 'all';
+      currentSearch = '';
+      document.getElementById('sourceSearchInput').value = '';
+      document.querySelectorAll('.filter-chip').forEach(c => c.classList.toggle('active', c.dataset.filter === 'all'));
+      render();
+    });
+
+    // Module visibility toggle
+    document.getElementById('subModuleSwitch').addEventListener('change', e => {
+      const badge = document.getElementById('subModuleBadge');
+      badge.textContent = e.target.checked ? '已显示' : '已隐藏';
+      badge.className = `badge ${e.target.checked ? 'badge-success' : 'badge-outline'}`;
+    });
+
+    // Demo Toolbar Buttons
+    document.getElementById('btnResetEmpty').addEventListener('click', () => {
+      sources = [];
+      currentFilter = 'all';
+      currentSearch = '';
+      document.getElementById('sourceSearchInput').value = '';
+      render();
+      showToast('已切换为默认空白态');
+    });
+
+    function loadSample() {
+      sources = SAMPLE_SOURCES.map(s => ({ ...s, badges: s.badges.map(b => ({ ...b })) }));
+      render();
+      showToast('已载入 5 个典型源，可直接拖拽或点上下箭头体验排序');
+    }
+    document.getElementById('btnLoadSample').addEventListener('click', loadSample);
+    document.getElementById('btnEmptyDemo').addEventListener('click', loadSample);
+
+    document.getElementById('btnToggleTheme').addEventListener('click', e => {
+      const isDark = document.documentElement.classList.toggle('dark');
+      e.target.textContent = isDark ? '亮色模式' : '暗色模式';
+    });
+
+    // Initial Render: Clean Empty State by Default
+    render();
+  </script>
+</body>
+</html>

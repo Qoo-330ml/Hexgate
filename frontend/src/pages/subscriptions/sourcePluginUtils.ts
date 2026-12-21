@@ -126,6 +126,21 @@ export function sourceTypeMeta(type: string) {
         desc: "按 TMDB 精准检索 115 分享与离线资源，支持延迟积分解锁与签到",
         iconClass: "bg-violet-500/12 text-violet-600 dark:text-violet-400",
       }
+    case "hexpool":
+    case "hexpool_rapid":
+      return {
+        short: "HP",
+        label: "HexPool 协作池",
+        desc: "圈内 115 互助秒传协作源，按列表顺位决定优先命中或懒查兜底",
+        iconClass: "bg-teal-500/12 text-teal-600 dark:text-teal-400",
+      }
+    case "pt":
+      return {
+        short: "PT",
+        label: "PT 私有站点",
+        desc: "内置主流中文 PT 站点预设，支持 RSS 自动提取、API 与 CookieCloud 同步",
+        iconClass: "bg-indigo-500/12 text-indigo-600 dark:text-indigo-400",
+      }
     default:
       return {
         short: type.slice(0, 2).toUpperCase(),

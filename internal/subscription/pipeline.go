@@ -2977,7 +2977,38 @@ func (s *Service) selectSourcesForSubscription(sub *database.Subscription) []Sou
 	all := s.sources.ListActiveSources()
 	bound := unmarshalStringSlice(sub.SourceIDsJSON)
 	if len(bound) == 0 {
-		return all
+		globalOrder := s.globalSourceOrder()
+		if len(globalOrder) == 0 || len(all) <= 1 {
+			return all
+		}
+		type rankedSource struct {
+			src  SourceInstanceDescriptor
+			rank int
+			orig int
+		}
+		fallback := len(globalOrder) + 1
+		ranked := make([]rankedSource, 0, len(all))
+		for origIdx, src := range all {
+			best := fallback
+			for idx, b := range globalOrder {
+				if strings.EqualFold(b, src.ID) || strings.EqualFold(b, src.Name) || strings.EqualFold(b, src.PluginType) {
+					best = idx
+					break
+				}
+			}
+			ranked = append(ranked, rankedSource{src: src, rank: best, orig: origIdx})
+		}
+		sort.SliceStable(ranked, func(i, j int) bool {
+			if ranked[i].rank != ranked[j].rank {
+				return ranked[i].rank < ranked[j].rank
+			}
+			return ranked[i].orig < ranked[j].orig
+		})
+		out := make([]SourceInstanceDescriptor, 0, len(ranked))
+		for _, r := range ranked {
+			out = append(out, r.src)
+		}
+		return out
 	}
 	type rankedSource struct {
 		src  SourceInstanceDescriptor
@@ -3011,17 +3042,23 @@ func (s *Service) selectSourcesForSubscription(sub *database.Subscription) []Sou
 }
 
 // subscriptionSourcePriorityMap resolves explicit left-to-right source priority ranks from
-// sub.SourceIDsJSON. When SourceIDsJSON is empty, customOrdered is false and default delivery
+// sub.SourceIDsJSON, or falls back to global subscription.source_order when the subscription
+// does not override source_ids. When both are empty, customOrdered is false and default delivery
 // tier priority applies.
 func (s *Service) subscriptionSourcePriorityMap(sub *database.Subscription) (map[string]int, int, bool) {
 	if sub == nil {
 		return nil, -1, false
 	}
 	bound := unmarshalStringSlice(sub.SourceIDsJSON)
+	usingGlobal := false
 	if len(bound) == 0 {
-		return nil, -1, false
+		bound = s.globalSourceOrder()
+		if len(bound) == 0 {
+			return nil, -1, false
+		}
+		usingGlobal = true
 	}
-	rankMap := make(map[string]int, len(bound)*2+4)
+	rankMap := make(map[string]int, len(bound)*2+8)
 	setMin := func(key string, rank int) {
 		k := strings.ToLower(strings.TrimSpace(key))
 		if k == "" {
@@ -3047,6 +3084,7 @@ func (s *Service) subscriptionSourcePriorityMap(sub *database.Subscription) (map
 		}
 	}
 	if s.sources != nil {
+		unlistedOffset := len(bound)
 		for _, src := range s.sources.ListActiveSources() {
 			best := -1
 			for idx, b := range bound {
@@ -3058,8 +3096,21 @@ func (s *Service) subscriptionSourcePriorityMap(sub *database.Subscription) (map
 			if best >= 0 {
 				setMin(src.ID, best)
 				setMin(src.Name, best)
+			} else if usingGlobal {
+				// Global order prioritizes listed sources without blocking newly added/unlisted sources.
+				setMin(src.ID, unlistedOffset)
+				setMin(src.Name, unlistedOffset)
+				unlistedOffset++
 			}
 		}
+	}
+	if usingGlobal {
+		if hexpoolRank < 0 {
+			hexpoolRank = len(bound) + 10000
+			setMin("hexpool", hexpoolRank)
+			setMin("hexpool_rapid", hexpoolRank)
+		}
+		rankMap["*"] = len(bound) + 20000
 	}
 	return rankMap, hexpoolRank, true
 }
@@ -3077,6 +3128,9 @@ func resolveCandidateSourceRank(cand database.ResourceCandidate, rankMap map[str
 		if r, ok := rankMap["hexpool_rapid"]; ok {
 			return r, true
 		}
+		if r, ok := rankMap["*"]; ok {
+			return r, true
+		}
 		return 0, false
 	}
 	if srcID != "" {
@@ -3088,6 +3142,9 @@ func resolveCandidateSourceRank(cand database.ResourceCandidate, rankMap map[str
 		if r, ok := rankMap[prov]; ok {
 			return r, true
 		}
+	}
+	if r, ok := rankMap["*"]; ok {
+		return r, true
 	}
 	return 0, false
 }

@@ -320,6 +320,7 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
             rules={ws.rules}
             storages={ws.storages}
             availableSources={ws.availableSources}
+            globalSourceOrder={ws.globalSourceOrder}
             submitting={ws.createSubmitting}
             onSubmit={ws.submitCreateSubscription}
           />
@@ -340,6 +341,7 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
             storages={ws.storages}
             defaultStorageId={ws.defaultStorageId}
             availableSources={ws.availableSources}
+            globalSourceOrder={ws.globalSourceOrder}
             memory={ws.memory}
             searchingSub={
               ws.detailState.searchingSub ||

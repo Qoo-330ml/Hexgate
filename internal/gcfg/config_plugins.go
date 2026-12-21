@@ -3,6 +3,7 @@ package gcfg
 import (
 	"fmt"
 	"hash/fnv"
+	"sort"
 	"strings"
 )
 
@@ -255,6 +256,9 @@ func (c *Config) ActivePluginInstancesByCategory(category string, types ...strin
 		}
 		out = append(out, inst)
 	}
+	if wantCat == "source" && len(c.Subscription.SourceOrder) > 0 {
+		out = SortSourceInstancesByOrder(out, c.Subscription.SourceOrder)
+	}
 	return out
 }
 
@@ -333,4 +337,118 @@ func (c *Config) FindPluginInstanceAny(nameOrID string) *PluginInstance {
 		}
 	}
 	return nil
+}
+
+// NormalizeSourceOrder trims, canonicalizes ("hexpool_rapid" -> "hexpool"), and deduplicates
+// a global source priority list while preserving left-to-right order.
+func NormalizeSourceOrder(raw []string) []string {
+	if len(raw) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if lower == "hexpool_rapid" || lower == "hexpool" {
+			trimmed = "hexpool"
+			lower = "hexpool"
+		}
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+// SortSourceInstancesByOrder returns a copy of instances ordered according to sourceOrder.
+// Instances not present in sourceOrder keep their original relative order at the end.
+func SortSourceInstancesByOrder(instances []PluginInstance, sourceOrder []string) []PluginInstance {
+	if len(instances) <= 1 || len(sourceOrder) == 0 {
+		return append([]PluginInstance(nil), instances...)
+	}
+	rank := make(map[string]int, len(sourceOrder))
+	for i, raw := range NormalizeSourceOrder(sourceOrder) {
+		rank[strings.ToLower(raw)] = i
+	}
+	type indexed struct {
+		inst PluginInstance
+		rank int
+		orig int
+	}
+	list := make([]indexed, len(instances))
+	fallbackRank := len(rank) + 1
+	for i, inst := range instances {
+		r := fallbackRank
+		if v, ok := rank[strings.ToLower(strings.TrimSpace(inst.ID))]; ok {
+			r = v
+		}
+		list[i] = indexed{inst: inst, rank: r, orig: i}
+	}
+	sort.SliceStable(list, func(i, j int) bool {
+		if list[i].rank != list[j].rank {
+			return list[i].rank < list[j].rank
+		}
+		return list[i].orig < list[j].orig
+	})
+	out := make([]PluginInstance, len(list))
+	for i := range list {
+		out[i] = list[i].inst
+	}
+	return out
+}
+
+// RemoveFromSourceOrder removes id (case-insensitive) from order.
+func RemoveFromSourceOrder(order []string, id string) []string {
+	target := strings.ToLower(strings.TrimSpace(id))
+	if target == "" || len(order) == 0 {
+		return NormalizeSourceOrder(order)
+	}
+	if target == "hexpool_rapid" {
+		target = "hexpool"
+	}
+	norm := NormalizeSourceOrder(order)
+	out := make([]string, 0, len(norm))
+	for _, item := range norm {
+		if strings.ToLower(item) == target {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// ApplySourceOrderToConfig persists normalized sourceOrder onto cfg.Subscription.SourceOrder
+// and reorders source-category plugin instances in cfg.Plugins.Instances in place so all
+// consumers observe the same sequence.
+func ApplySourceOrderToConfig(cfg *Config, sourceOrder []string) []string {
+	if cfg == nil {
+		return nil
+	}
+	norm := NormalizeSourceOrder(sourceOrder)
+	cfg.Subscription.SourceOrder = norm
+	if len(norm) == 0 || len(cfg.Plugins.Instances) <= 1 {
+		return norm
+	}
+
+	sourcePositions := make([]int, 0, len(cfg.Plugins.Instances))
+	sourceInsts := make([]PluginInstance, 0, len(cfg.Plugins.Instances))
+	for i, inst := range cfg.Plugins.Instances {
+		if inst.NormalizedCategory() == "source" {
+			sourcePositions = append(sourcePositions, i)
+			sourceInsts = append(sourceInsts, inst)
+		}
+	}
+	if len(sourceInsts) > 1 {
+		sorted := SortSourceInstancesByOrder(sourceInsts, norm)
+		for idx, pos := range sourcePositions {
+			cfg.Plugins.Instances[pos] = sorted[idx]
+		}
+	}
+	return norm
 }

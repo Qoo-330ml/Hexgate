@@ -32,6 +32,7 @@ type Props = {
   storages: StorageOption[]
   defaultStorageId?: string
   availableSources?: PrepareSourceOption[]
+  globalSourceOrder?: string[]
   memory: SmartMemoryView | null
   searchingSub: boolean
   grabbingWantedId: number
@@ -59,6 +60,7 @@ export default function SubscriptionDetailDrawer({
   storages,
   defaultStorageId,
   availableSources = [],
+  globalSourceOrder = [],
   memory,
   searchingSub,
   grabbingWantedId,
@@ -228,6 +230,7 @@ export default function SubscriptionDetailDrawer({
               storages={storages}
               defaultStorageId={defaultStorageId}
               availableSources={availableSources}
+              globalSourceOrder={globalSourceOrder}
               memory={memory}
               savingPolicy={savingPolicy}
               onSavePolicy={onSavePolicy}

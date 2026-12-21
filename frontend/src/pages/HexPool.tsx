@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { SegmentedControl } from "@/components/ui/segmented-control"
-import { RefreshCw, Wifi, WifiOff } from "lucide-react"
+import { RefreshCw, Trash2, Wifi, WifiOff } from "lucide-react"
 import { apiFetch } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
@@ -25,7 +25,19 @@ const HEXPOOL_TABS: { value: HexPoolTab; label: string }[] = [
   { value: "logs", label: "传输记录" },
 ]
 
-export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: HexPoolTab } = {}) {
+type HexPoolPageProps = {
+  defaultTab?: HexPoolTab
+  onStatusChanged?: () => void
+  onRemoveConnection?: () => void
+  removingConnection?: boolean
+}
+
+export default function HexPoolPage({
+  defaultTab = "config",
+  onStatusChanged,
+  onRemoveConnection,
+  removingConnection = false,
+}: HexPoolPageProps = {}) {
   const { toast } = useToast()
   const showToast = useCallback(
     (title: string, description?: string, variant: "info" | "success" | "error" = "info") => {
@@ -35,6 +47,9 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
   )
 
   const [tab, setTab] = useState<HexPoolTab>(defaultTab)
+  useEffect(() => {
+    setTab(defaultTab)
+  }, [defaultTab])
   const [status, setStatus] = useState<HexPoolStatus | null>(null)
   const [cfg, setCfg] = useState<HexPoolConfig>(defaultConfig)
   const [accounts115, setAccounts115] = useState<Account115[]>([])
@@ -193,6 +208,7 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
         pool_online_resources: data.status?.pool_online_resources ?? prev?.pool_online_resources,
       }))
       showToast("设置已保存", undefined, "success")
+      onStatusChanged?.()
     } catch (e) {
       showToast("保存设置失败", String(e), "error")
     } finally {
@@ -218,6 +234,7 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
       if (!res.ok) throw new Error(data.error || "提交申请失败")
       showToast("接入申请已提交", data.message || "等待管理员审批", "success")
       await loadStatus()
+      onStatusChanged?.()
     } catch (e) {
       showToast("提交申请失败", String(e), "error")
     } finally {
@@ -237,6 +254,7 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
         data.activated ? "success" : "info"
       )
       await loadStatus()
+      onStatusChanged?.()
       return Boolean(data.activated)
     } catch (e) {
       showToast("查询审批失败", String(e), "error")
@@ -264,6 +282,7 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
       if (!res.ok) throw new Error(data.error || "注册失败")
       showToast("已加入 HexPool 网关", undefined, "success")
       await loadStatus()
+      onStatusChanged?.()
       return true
     } catch (e) {
       showToast("加入网关失败", String(e), "error")
@@ -286,6 +305,7 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
         "success"
       )
       await loadStatus(false)
+      onStatusChanged?.()
     } catch (e) {
       showToast("同步失败", String(e), "error")
     } finally {
@@ -429,23 +449,46 @@ export default function HexPoolPage({ defaultTab = "config" }: { defaultTab?: He
       )}
 
       {tab === "config" && (
-        <HexPoolConfigTab
-          cfg={cfg}
-          setCfg={setCfg}
-          status={status}
-          accounts115={accounts115}
-          shareScopes={shareScopes}
-          excludedScopes={excludedScopes}
-          isJoined={isJoined}
-          saving={saving}
-          joining={joining}
-          syncing={syncing}
-          onSyncPublish={() => void handleSyncPublish()}
-          onSaveConfig={() => void handleSaveConfig()}
-          onApplyJoin={handleApplyJoin}
-          onCheckApproval={handleCheckApproval}
-          onInviteRegister={handleInviteRegister}
-        />
+        <>
+          <HexPoolConfigTab
+            cfg={cfg}
+            setCfg={setCfg}
+            status={status}
+            accounts115={accounts115}
+            shareScopes={shareScopes}
+            excludedScopes={excludedScopes}
+            isJoined={isJoined}
+            saving={saving}
+            joining={joining}
+            syncing={syncing}
+            onSyncPublish={() => void handleSyncPublish()}
+            onSaveConfig={() => void handleSaveConfig()}
+            onApplyJoin={handleApplyJoin}
+            onCheckApproval={handleCheckApproval}
+            onInviteRegister={handleInviteRegister}
+          />
+          {onRemoveConnection && (isJoined || Boolean(status?.enabled || status?.approval_status || cfg.pool_url.trim())) && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/25 bg-destructive/5 px-4 py-3 text-xs">
+              <div className="min-w-0">
+                <div className="font-medium text-foreground">从资源源列表移除 HexPool</div>
+                <div className="mt-0.5 text-[11px] text-muted-foreground">
+                  将断开网关连接、清空本机节点凭据，并从全局资源源顺位中移除（随时可重新添加）。
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={removingConnection}
+                onClick={onRemoveConnection}
+                className="h-8 shrink-0 border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive"
+              >
+                <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                {removingConnection ? "移除中..." : "从列表移除协作源"}
+              </Button>
+            </div>
+          )}
+        </>
       )}
     </div>
   )

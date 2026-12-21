@@ -383,8 +383,32 @@ export function subscriptionSourceTypeMeta(pluginType?: string): SubscriptionSou
   }
 }
 
-export function sortSubscriptionSources(sources: PrepareSourceOption[]): PrepareSourceOption[] {
+function normalizeSourceOrderKey(raw: string): string {
+  const lower = raw.trim().toLowerCase()
+  return lower === "hexpool_rapid" ? "hexpool" : lower
+}
+
+export function sortSubscriptionSources(
+  sources: PrepareSourceOption[],
+  globalSourceOrder?: string[],
+): PrepareSourceOption[] {
+  const rankMap = new Map<string, number>()
+  if (Array.isArray(globalSourceOrder)) {
+    globalSourceOrder.forEach(raw => {
+      const key = normalizeSourceOrderKey(raw)
+      if (key && !rankMap.has(key)) {
+        rankMap.set(key, rankMap.size)
+      }
+    })
+  }
   return [...sources].sort((a, b) => {
+    if (rankMap.size > 0) {
+      const ra = rankMap.get(normalizeSourceOrderKey(a.id))
+      const rb = rankMap.get(normalizeSourceOrderKey(b.id))
+      if (ra !== undefined && rb !== undefined && ra !== rb) return ra - rb
+      if (ra !== undefined && rb === undefined) return -1
+      if (ra === undefined && rb !== undefined) return 1
+    }
     const ma = subscriptionSourceTypeMeta(a.plugin_type)
     const mb = subscriptionSourceTypeMeta(b.plugin_type)
     if (ma.order !== mb.order) return ma.order - mb.order
@@ -394,9 +418,10 @@ export function sortSubscriptionSources(sources: PrepareSourceOption[]): Prepare
 
 export function isDefaultSourceOrder(
   availableSources: PrepareSourceOption[],
-  selectedIds: string[]
+  selectedIds: string[],
+  globalSourceOrder?: string[],
 ): boolean {
-  const defaultIds = sortSubscriptionSources(availableSources).map(s => s.id)
+  const defaultIds = sortSubscriptionSources(availableSources, globalSourceOrder).map(s => s.id)
   if (defaultIds.length === 0) return selectedIds.length === 0
   if (selectedIds.length !== defaultIds.length) return false
   return defaultIds.every((id, idx) => selectedIds[idx] === id)
@@ -404,10 +429,11 @@ export function isDefaultSourceOrder(
 
 export function resolveSelectedSourceIds(
   availableSources: PrepareSourceOption[],
-  boundSourceIds?: string[]
+  boundSourceIds?: string[],
+  globalSourceOrder?: string[],
 ): string[] {
   if (availableSources.length === 0) return []
-  const defaultOrdered = sortSubscriptionSources(availableSources)
+  const defaultOrdered = sortSubscriptionSources(availableSources, globalSourceOrder)
   const bound = (boundSourceIds || []).map(s => s.trim().toLowerCase()).filter(Boolean)
   if (bound.length === 0) {
     return defaultOrdered.map(s => s.id)
@@ -436,7 +462,8 @@ export function resolveSelectedSourceIds(
 
 export function buildSourceIdsPayload(
   availableSources: PrepareSourceOption[],
-  selectedIds: string[]
+  selectedIds: string[],
+  globalSourceOrder?: string[],
 ): string[] {
   if (availableSources.length === 0) return []
   const byId = new Map(availableSources.map(s => [s.id, s]))
@@ -448,7 +475,7 @@ export function buildSourceIdsPayload(
     seen.add(id)
     validOrdered.push(id)
   }
-  if (isDefaultSourceOrder(availableSources, validOrdered)) {
+  if (isDefaultSourceOrder(availableSources, validOrdered, globalSourceOrder)) {
     return []
   }
   return validOrdered

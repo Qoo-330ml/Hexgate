@@ -105,6 +105,7 @@ func buildSubscriptionSettingsView(cfg *gcfg.Config) gin.H {
 		"resolved_default_storage_id":    subscription.ResolveDefaultStorageID(cfg),
 		"default_downloader_id":          strings.TrimSpace(cfg.Subscription.DefaultDownloaderID),
 		"available_sources":              buildAvailableSubscriptionSources(cfg),
+		"source_order":                   gcfg.NormalizeSourceOrder(cfg.Subscription.SourceOrder),
 	}
 }
 

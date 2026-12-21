@@ -56,6 +56,7 @@ export function useSubscriptionsWorkspace(
   const [storages, setStorages] = useState<StorageOption[]>([])
   const [defaultStorageId, setDefaultStorageId] = useState("")
   const [availableSources, setAvailableSources] = useState<PrepareSourceOption[]>([])
+  const [globalSourceOrder, setGlobalSourceOrder] = useState<string[]>([])
   const [rules, setRules] = useState<RuleSetView[]>([])
   const [memory, setMemory] = useState<SmartMemoryView | null>(null)
   const [schedulerEnabled, setSchedulerEnabled] = useState(true)
@@ -147,6 +148,11 @@ export function useSubscriptionsWorkspace(
         setDefaultStorageId(resolvedDef)
         if (Array.isArray(d?.data?.available_sources)) {
           setAvailableSources(d.data.available_sources as PrepareSourceOption[])
+        }
+        if (Array.isArray(d?.data?.source_order)) {
+          setGlobalSourceOrder(d.data.source_order.map((x: unknown) => String(x || "").trim()).filter(Boolean))
+        } else {
+          setGlobalSourceOrder([])
         }
       }
       if (storageRes.ok) {
@@ -599,6 +605,7 @@ export function useSubscriptionsWorkspace(
     storages,
     defaultStorageId,
     availableSources,
+    globalSourceOrder,
     rules,
     memory,
     setMemory,

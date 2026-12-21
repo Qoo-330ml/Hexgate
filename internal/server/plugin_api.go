@@ -45,11 +45,18 @@ func listPluginsHandler(c *gin.Context) {
 		}
 		instances = append(instances, inst)
 	}
+	if categoryFilter == "source" && len(cfg.Subscription.SourceOrder) > 0 {
+		instances = gcfg.SortSourceInstancesByOrder(instances, cfg.Subscription.SourceOrder)
+	}
 
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"plugins":   descriptors,
 		"instances": instances,
-	})
+	}
+	if categoryFilter == "" || categoryFilter == "all" || categoryFilter == "source" {
+		resp["source_order"] = gcfg.NormalizeSourceOrder(cfg.Subscription.SourceOrder)
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 func upsertPluginInstanceHandler(c *gin.Context) {
@@ -144,6 +151,19 @@ func upsertPluginInstanceHandler(c *gin.Context) {
 		}
 		if !updated {
 			cfg.Plugins.Instances = append(cfg.Plugins.Instances, req)
+			if req.NormalizedCategory() == "source" && len(cfg.Subscription.SourceOrder) > 0 {
+				cfg.Subscription.SourceOrder = gcfg.NormalizeSourceOrder(append(cfg.Subscription.SourceOrder, req.ID))
+			}
+		} else if replacedOldID != "" && req.NormalizedCategory() == "source" && len(cfg.Subscription.SourceOrder) > 0 {
+			nextOrder := make([]string, 0, len(cfg.Subscription.SourceOrder))
+			for _, id := range cfg.Subscription.SourceOrder {
+				if strings.EqualFold(id, replacedOldID) {
+					nextOrder = append(nextOrder, req.ID)
+				} else {
+					nextOrder = append(nextOrder, id)
+				}
+			}
+			cfg.Subscription.SourceOrder = gcfg.NormalizeSourceOrder(nextOrder)
 		}
 		savedCfg = cfg
 		return nil
@@ -248,6 +268,7 @@ func deletePluginInstanceHandler(c *gin.Context) {
 			return fmt.Errorf("未找到插件实例: %s", targetID)
 		}
 		cfg.Plugins.Instances = next
+		cfg.Subscription.SourceOrder = gcfg.RemoveFromSourceOrder(cfg.Subscription.SourceOrder, removedID)
 		savedCfg = cfg
 		return nil
 	}); err != nil {
@@ -261,6 +282,50 @@ func deletePluginInstanceHandler(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"ok": true, "deleted_id": removedID})
+}
+
+func getSourceOrderHandler(c *gin.Context) {
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"source_order": gcfg.NormalizeSourceOrder(cfg.Subscription.SourceOrder),
+	})
+}
+
+func updateSourceOrderHandler(c *gin.Context) {
+	var req struct {
+		SourceIDs []string `json:"source_ids"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
+
+	var savedOrder []string
+	var savedCfg *gcfg.Config
+	if err := gcfg.Update(configPath, func(cfg *gcfg.Config) error {
+		savedOrder = gcfg.ApplySourceOrderToConfig(cfg, req.SourceIDs)
+		savedCfg = cfg
+		return nil
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	if savedCfg != nil {
+		config = savedCfg
+		if store != nil {
+			go afterConfigSaved(*savedCfg)
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"ok":           true,
+		"source_order": savedOrder,
+	})
 }
 
 func testPluginInstanceHandler(c *gin.Context) {

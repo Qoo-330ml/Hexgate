@@ -112,6 +112,33 @@ test("sorts subscription sources and preserves explicit click-order priority", (
     "tg-1",
     "dian-1",
   ])
+
+  // When globalSourceOrder is configured, default order & payload reset follow globalSourceOrder.
+  const globalOrder = ["pt-hd", "hexpool_rapid", "dian-1"]
+  assert.deepEqual(
+    sortSubscriptionSources(sources, globalOrder).map(s => s.id),
+    ["pt-hd", "hexpool", "dian-1", "tg-1", "pansou-1", "future-plug"]
+  )
+  assert.deepEqual(
+    resolveSelectedSourceIds(sources, [], globalOrder),
+    ["pt-hd", "hexpool", "dian-1", "tg-1", "pansou-1", "future-plug"]
+  )
+  assert.deepEqual(
+    buildSourceIdsPayload(
+      sources,
+      ["pt-hd", "hexpool", "dian-1", "tg-1", "pansou-1", "future-plug"],
+      globalOrder
+    ),
+    []
+  )
+  assert.deepEqual(
+    buildSourceIdsPayload(
+      sources,
+      ["tg-1", "pansou-1", "hexpool", "dian-1", "future-plug", "pt-hd"],
+      globalOrder
+    ),
+    ["tg-1", "pansou-1", "hexpool", "dian-1", "future-plug", "pt-hd"]
+  )
 })
 
 test("summarizes multi-part subscription follow-up state and window countdown", () => {

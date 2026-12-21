@@ -14,6 +14,8 @@ export function PTSiteCatalogModal({
   loading,
   onRefresh,
   onSelectSitePreset,
+  onOpenPolicyDrawer,
+  onOpenCustomAdapters,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -22,6 +24,8 @@ export function PTSiteCatalogModal({
   loading: boolean
   onRefresh: () => void
   onSelectSitePreset: (site: PTSiteCatalogItem) => void
+  onOpenPolicyDrawer?: () => void
+  onOpenCustomAdapters?: () => void
 }) {
   const [search, setSearch] = useState("")
   const [filterMode, setFilterMode] = useState<"all" | "unconfigured" | "configured">("all")
@@ -159,7 +163,37 @@ export function PTSiteCatalogModal({
           </div>
         </div>
 
-        <DialogFooter>
+        <DialogFooter className="flex-wrap items-center justify-between gap-2 sm:justify-between">
+          <div className="flex flex-wrap items-center gap-2">
+            {onOpenPolicyDrawer && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => {
+                  onOpenChange(false)
+                  onOpenPolicyDrawer()
+                }}
+              >
+                CookieCloud / 找种策略
+              </Button>
+            )}
+            {onOpenCustomAdapters && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => {
+                  onOpenChange(false)
+                  onOpenCustomAdapters()
+                }}
+              >
+                自定义脚本适配
+              </Button>
+            )}
+          </div>
           <Button variant="outline" onClick={() => onOpenChange(false)}>关闭</Button>
         </DialogFooter>
       </DialogContent>

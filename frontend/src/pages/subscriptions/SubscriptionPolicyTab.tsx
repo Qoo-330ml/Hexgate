@@ -33,6 +33,7 @@ type SubscriptionPolicyTabProps = {
   storages: StorageOption[]
   defaultStorageId?: string
   availableSources: PrepareSourceOption[]
+  globalSourceOrder?: string[]
   memory: SmartMemoryView | null
   savingPolicy: boolean
   onSavePolicy: (subId: number, payload: Record<string, unknown>) => Promise<void>
@@ -44,6 +45,7 @@ export function SubscriptionPolicyTab({
   storages,
   defaultStorageId,
   availableSources,
+  globalSourceOrder = [],
   memory,
   savingPolicy,
   onSavePolicy,
@@ -78,8 +80,8 @@ export function SubscriptionPolicyTab({
     const rawStorageId = (detail.target_storage_id || "").trim()
     const matchedStorage = resolveStorageOption(storages, rawStorageId)
     setEditStorageId(matchedStorage?.id || rawStorageId)
-    setEditSourceIds(resolveSelectedSourceIds(availableSources, detail.source_ids))
-  }, [detail, memory, rules, storages, availableSources])
+    setEditSourceIds(resolveSelectedSourceIds(availableSources, detail.source_ids, globalSourceOrder))
+  }, [detail, memory, rules, storages, availableSources, globalSourceOrder])
 
   const availableSeasons = useMemo<PrepareSeasonSummary[]>(() => {
     if (detail.kind !== "tv") return []
@@ -124,7 +126,7 @@ export function SubscriptionPolicyTab({
       upgrade_enabled: editUpgrade,
     }
     if (availableSources.length > 0) {
-      payload.source_ids = buildSourceIdsPayload(availableSources, editSourceIds)
+      payload.source_ids = buildSourceIdsPayload(availableSources, editSourceIds, globalSourceOrder)
     }
     if (editMode === "rule") {
       if (editRuleId > 0) payload.rule_set_id = editRuleId
@@ -335,6 +337,7 @@ export function SubscriptionPolicyTab({
         sources={availableSources}
         selected={editSourceIds}
         onChange={setEditSourceIds}
+        globalSourceOrder={globalSourceOrder}
         label="订阅源与优先级"
       />
 

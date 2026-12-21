@@ -102,11 +102,13 @@ export function PTPolicyDrawer({
   onClose,
   ptState,
   onSynced,
+  onOpenCustomAdapters,
 }: {
   open: boolean
   onClose: () => void
   ptState: PTManagementState
   onSynced?: () => void
+  onOpenCustomAdapters?: () => void
 }) {
   const { toast } = useToast()
   const { syncConfig, syncLoading, lastReport, setLastReport, loadCatalog, loadSyncConfig } = ptState
@@ -369,6 +371,28 @@ export function PTPolicyDrawer({
         )}
 
         {lastReport && <PTSyncReportCard report={lastReport} />}
+
+        {onOpenCustomAdapters && (
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-muted/25 px-3.5 py-2.5">
+            <div className="min-w-0">
+              <div className="font-medium text-foreground">自定义 PT 脚本适配</div>
+              <div className="text-[11px] text-muted-foreground">为未收录的小众或私有站点编写自定义解析脚本</div>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 shrink-0 px-2.5 text-xs"
+              onClick={() => {
+                onClose()
+                onOpenCustomAdapters()
+              }}
+            >
+              <Code2 className="mr-1.5 h-3.5 w-3.5" />
+              脚本适配
+            </Button>
+          </div>
+        )}
       </div>
     </SlidePanel>
   )

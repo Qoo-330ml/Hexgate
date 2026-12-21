@@ -20,7 +20,6 @@ import { useUiModulePrefs } from "@/lib/uiModules"
 const ConfigPage = lazy(() => import("@/pages/Config"))
 const AccountPage = lazy(() => import("@/pages/Account"))
 const PlaybackMonitorPage = lazy(() => import("@/pages/PlaybackMonitor"))
-const HexPoolPage = lazy(() => import("@/pages/HexPool"))
 const SourcePluginsPanel = lazy(() => import("@/pages/subscriptions/SourcePluginsPanel"))
 const DownloadersPanel = lazy(() => import("@/pages/subscriptions/DownloadersPanel"))
 const AccountAndAboutPanel = lazy(() => import("@/pages/settings/AccountAndAboutPanel"))
@@ -78,10 +77,10 @@ const CATEGORIES: SettingsCategory[] = [
   {
     id: "extensions",
     label: "扩展与协作",
-    subtitle: "功能模块显隐、资源源插件、PT 站点、下载器与 HexPool",
+    subtitle: "统一管理资源源顺位（网盘 / 动漫 / PT / HexPool）与下载器",
     icon: Puzzle,
     color: "#6d5dfc",
-    keywords: "source plugin downloader pansou tg pt anime mikan nyaa dmhy 动漫 qbittorrent transmission hexpool 协作 插件 下载器 订阅源 模块",
+    keywords: "source plugin downloader pansou tg pt anime mikan nyaa dmhy 动漫 qbittorrent transmission hexpool 协作 插件 下载器 订阅源 模块 排序 优先级",
   },
   {
     id: "notify",
@@ -93,10 +92,10 @@ const CATEGORIES: SettingsCategory[] = [
   },
 ]
 
-function resolveSectionId(raw?: string): { id: SettingsSectionId; explicit: boolean; defaultExtTab?: "hexpool" } {
+function resolveSectionId(raw?: string): { id: SettingsSectionId; explicit: boolean; openHexPool?: boolean } {
   if (!raw) return { id: "general", explicit: false }
   if (raw === "account" || raw === "pipeline") return { id: "general", explicit: true }
-  if (raw === "hexpool") return { id: "extensions", explicit: true, defaultExtTab: "hexpool" }
+  if (raw === "hexpool") return { id: "extensions", explicit: true, openHexPool: true }
   const found = CATEGORIES.find(c => c.id === raw)
   return found ? { id: found.id, explicit: true } : { id: "general", explicit: false }
 }
@@ -130,36 +129,39 @@ function EmbySettingsCombined() {
   )
 }
 
-type ExtensionsTab = "general" | "pt" | "downloaders" | "hexpool"
+type ExtensionsTab = "sources" | "downloaders"
 
-function parseExtensionsTab(raw: string | null | undefined, fallback: ExtensionsTab = "general"): ExtensionsTab {
-  if (raw === "pt" || raw === "downloaders" || raw === "hexpool" || raw === "general") return raw
+function parseExtensionsTab(raw: string | null | undefined, fallback: ExtensionsTab = "sources"): ExtensionsTab {
+  if (raw === "downloaders") return "downloaders"
+  if (raw === "sources" || raw === "general" || raw === "pt" || raw === "hexpool") return "sources"
   return fallback
 }
 
-function ExtensionsSettingsCombined({ initialTab = "general" }: { initialTab?: ExtensionsTab }) {
+function ExtensionsSettingsCombined({ initialOpenHexPool = false }: { initialOpenHexPool?: boolean }) {
   const [searchParams, setSearchParams] = useSearchParams()
   const [modulePrefs, updateModulePrefs] = useUiModulePrefs()
-  const [extTab, setExtTab] = useState<ExtensionsTab>(() => parseExtensionsTab(searchParams.get("tab"), initialTab))
-  const [sourceCounts, setSourceCounts] = useState<{ general: number; pt: number } | null>(null)
+  const [extTab, setExtTab] = useState<ExtensionsTab>(() => parseExtensionsTab(searchParams.get("tab"), "sources"))
+  const [sourceCount, setSourceCount] = useState<number | null>(null)
   const [downloaderCount, setDownloaderCount] = useState<number | null>(null)
+
+  const shouldOpenHexPool = initialOpenHexPool || searchParams.get("tab") === "hexpool"
 
   useEffect(() => {
     const paramTab = searchParams.get("tab")
     if (paramTab) {
-      setExtTab(parseExtensionsTab(paramTab, initialTab))
+      setExtTab(parseExtensionsTab(paramTab, "sources"))
     } else {
-      setExtTab(initialTab)
+      setExtTab("sources")
     }
-  }, [searchParams, initialTab])
+  }, [searchParams])
 
   const handleTabChange = (next: ExtensionsTab) => {
     setExtTab(next)
     setSearchParams({ tab: next }, { replace: true })
   }
 
-  const handleSourceCounts = useCallback((counts: { general: number; pt: number }) => {
-    setSourceCounts(counts)
+  const handleSourceCount = useCallback((count: number) => {
+    setSourceCount(count)
   }, [])
 
   const handleDownloaderCount = useCallback((count: number) => {
@@ -172,20 +174,11 @@ function ExtensionsSettingsCombined({ initialTab = "general" }: { initialTab?: E
       onChange={handleTabChange}
       options={[
         {
-          value: "general",
+          value: "sources",
           label: (
             <>
-              <span className="sm:hidden">网盘源{sourceCounts ? ` (${sourceCounts.general})` : ""}</span>
-              <span className="hidden sm:inline">{sourceCounts ? `网盘与动漫源 (${sourceCounts.general})` : "网盘与动漫源"}</span>
-            </>
-          ),
-        },
-        {
-          value: "pt",
-          label: (
-            <>
-              <span className="sm:hidden">PT{sourceCounts ? ` (${sourceCounts.pt})` : ""}</span>
-              <span className="hidden sm:inline">{sourceCounts ? `PT 站点 (${sourceCounts.pt})` : "PT 站点"}</span>
+              <span className="sm:hidden">资源源{sourceCount !== null ? ` (${sourceCount})` : ""}</span>
+              <span className="hidden sm:inline">{sourceCount !== null ? `资源源 (${sourceCount})` : "资源源"}</span>
             </>
           ),
         },
@@ -195,15 +188,6 @@ function ExtensionsSettingsCombined({ initialTab = "general" }: { initialTab?: E
             <>
               <span className="sm:hidden">下载器{downloaderCount !== null ? ` (${downloaderCount})` : ""}</span>
               <span className="hidden sm:inline">{downloaderCount !== null ? `下载器与硬链 (${downloaderCount})` : "下载器与硬链"}</span>
-            </>
-          ),
-        },
-        {
-          value: "hexpool",
-          label: (
-            <>
-              <span className="sm:hidden">HexPool</span>
-              <span className="hidden sm:inline">HexPool 协作</span>
             </>
           ),
         },
@@ -238,15 +222,14 @@ function ExtensionsSettingsCombined({ initialTab = "general" }: { initialTab?: E
 
       <div className="space-y-4">
         <Suspense fallback={<SettingsPanelFallback />}>
-          {extTab === "hexpool" ? (
-            <>
-              {tabBar}
-              <HexPoolPage />
-            </>
-          ) : extTab === "downloaders" ? (
+          {extTab === "downloaders" ? (
             <DownloadersPanel tabBar={tabBar} onCountChange={handleDownloaderCount} />
           ) : (
-            <SourcePluginsPanel view={extTab} tabBar={tabBar} onCountsChange={handleSourceCounts} />
+            <SourcePluginsPanel
+              tabBar={tabBar}
+              initialOpenHexPool={shouldOpenHexPool}
+              onTotalCountChange={handleSourceCount}
+            />
           )}
         </Suspense>
       </div>
@@ -456,7 +439,7 @@ export default function SettingsCenter() {
                 {activeId === "general" && <GeneralSettingsCombined />}
                 {activeId === "storage" && <AccountPage embedded />}
                 {activeId === "emby" && <EmbySettingsCombined />}
-                {activeId === "extensions" && <ExtensionsSettingsCombined initialTab={resolved.defaultExtTab ?? "general"} />}
+                {activeId === "extensions" && <ExtensionsSettingsCombined initialOpenHexPool={Boolean(resolved.openHexPool)} />}
                 {activeId === "notify" && <ConfigPage section="notification" />}
               </Suspense>
             </>

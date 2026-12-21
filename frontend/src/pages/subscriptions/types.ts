@@ -131,6 +131,7 @@ export type PrepareSubscriptionResult = {
   default_storage_id: string
   default_delivery_order: string[]
   available_sources?: PrepareSourceOption[]
+  global_source_order?: string[]
 }
 
 export type EpisodeHint = {
@@ -789,6 +790,7 @@ export type SourceSearchMetaDownloader = {
 
 export type SourceSearchMeta = {
   sources: SourceSearchMetaSource[]
+  source_order?: string[]
   hexpool_enabled: boolean
   storages: SourceSearchMetaStorage[]
   downloaders: SourceSearchMetaDownloader[]

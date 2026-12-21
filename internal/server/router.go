@@ -219,6 +219,8 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 
 	admin.GET("/discover/search", discoverMediaHandler)
 	sources := admin.Group("/sources")
+	sources.GET("/order", getSourceOrderHandler)
+	sources.PUT("/order", updateSourceOrderHandler)
 	sources.GET("/search-meta", getSourceSearchMetaHandler)
 	sources.POST("/search", searchSourcesActiveHandler)
 	sources.POST("/share-preview", previewShareFilesHandler)
@@ -291,6 +293,7 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	hp := admin.Group("/hexpool")
 	hp.GET("/status", getHexPoolStatusHandler)
 	hp.PUT("/config", putHexPoolConfigHandler)
+	hp.DELETE("/connection", deleteHexPoolConnectionHandler)
 	hp.POST("/apply", postHexPoolApplyHandler)
 	hp.POST("/apply/status", postHexPoolApplyStatusHandler)
 	hp.POST("/register", postHexPoolRegisterHandler)

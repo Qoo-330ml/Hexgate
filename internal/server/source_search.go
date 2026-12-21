@@ -310,6 +310,11 @@ func getSourceSearchMetaHandler(c *gin.Context) {
 		return
 	}
 
+	var globalSourceOrder []string
+	if deps.cfg != nil && len(deps.cfg.Subscription.SourceOrder) > 0 {
+		globalSourceOrder = gcfg.NormalizeSourceOrder(deps.cfg.Subscription.SourceOrder)
+	}
+
 	sources := make([]searchMetaSource, 0)
 	if deps.sources != nil {
 		for _, src := range deps.sources.ListActiveSources() {
@@ -321,6 +326,21 @@ func getSourceSearchMetaHandler(c *gin.Context) {
 				})
 			}
 		}
+	}
+	if len(globalSourceOrder) > 0 && len(sources) > 1 {
+		rank := buildSourceOrderRankMap(globalSourceOrder)
+		fallback := len(rank) + 1
+		sort.SliceStable(sources, func(i, j int) bool {
+			ri, okI := rank[strings.ToLower(strings.TrimSpace(sources[i].ID))]
+			if !okI {
+				ri = fallback
+			}
+			rj, okJ := rank[strings.ToLower(strings.TrimSpace(sources[j].ID))]
+			if !okJ {
+				rj = fallback
+			}
+			return ri < rj
+		})
 	}
 
 	storages := collectSearchMetaStorages(deps.cfg, deps.delivery)
@@ -394,6 +414,7 @@ func getSourceSearchMetaHandler(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"sources":         sources,
+		"source_order":    globalSourceOrder,
 		"hexpool_enabled": hexpoolEnabled,
 		"storages":        storages,
 		"downloaders":     downloaders,
@@ -484,6 +505,25 @@ func searchSourcesActiveHandler(c *gin.Context) {
 			sourceName: "HexPool 协作",
 			pluginType: "hexpool",
 			isHexPool:  true,
+		})
+	}
+
+	var sourceOrderRank map[string]int
+	if deps.cfg != nil && len(deps.cfg.Subscription.SourceOrder) > 0 {
+		sourceOrderRank = buildSourceOrderRankMap(deps.cfg.Subscription.SourceOrder)
+	}
+	if len(sourceOrderRank) > 0 && len(tasks) > 1 {
+		fallback := len(sourceOrderRank) + 1
+		sort.SliceStable(tasks, func(i, j int) bool {
+			ri, okI := sourceOrderRank[strings.ToLower(strings.TrimSpace(tasks[i].sourceID))]
+			if !okI {
+				ri = fallback
+			}
+			rj, okJ := sourceOrderRank[strings.ToLower(strings.TrimSpace(tasks[j].sourceID))]
+			if !okJ {
+				rj = fallback
+			}
+			return ri < rj
 		})
 	}
 
@@ -613,7 +653,7 @@ func searchSourcesActiveHandler(c *gin.Context) {
 		stats = append(stats, st)
 	}
 
-	sortActiveSearchResults(merged)
+	sortActiveSearchResults(merged, sourceOrderRank)
 
 	c.JSON(http.StatusOK, gin.H{
 		"items":          merged,
@@ -1992,11 +2032,61 @@ func resolutionRank(res string) int {
 	}
 }
 
-func sortActiveSearchResults(items []activeSearchResultItem) {
+func buildSourceOrderRankMap(order []string) map[string]int {
+	norm := gcfg.NormalizeSourceOrder(order)
+	if len(norm) == 0 {
+		return nil
+	}
+	rank := make(map[string]int, len(norm)+1)
+	for i, id := range norm {
+		k := strings.ToLower(strings.TrimSpace(id))
+		if k == "" {
+			continue
+		}
+		if _, exists := rank[k]; !exists {
+			rank[k] = i
+		}
+		if k == "hexpool" {
+			rank["hexpool_rapid"] = rank[k]
+		}
+	}
+	return rank
+}
+
+func activeSearchSourceOrderRank(item activeSearchResultItem, rankMap map[string]int) int {
+	if len(rankMap) == 0 {
+		return 0
+	}
+	fallback := len(rankMap) + 1
+	best := fallback
+	check := func(raw string) {
+		k := strings.ToLower(strings.TrimSpace(raw))
+		if k == "" {
+			return
+		}
+		if r, ok := rankMap[k]; ok && r < best {
+			best = r
+		}
+	}
+	if item.SourceKind == "hexpool" || strings.EqualFold(item.PluginType, "hexpool") {
+		check("hexpool")
+	}
+	check(item.SourceInstanceID)
+	return best
+}
+
+func sortActiveSearchResults(items []activeSearchResultItem, sourceOrderRank map[string]int) {
+	hasOrder := len(sourceOrderRank) > 0
 	sort.SliceStable(items, func(i, j int) bool {
 		ti, tj := activeSearchRelevanceTier(items[i].RelevanceScore), activeSearchRelevanceTier(items[j].RelevanceScore)
 		if ti != tj {
 			return ti < tj
+		}
+		if hasOrder {
+			oi, oj := activeSearchSourceOrderRank(items[i], sourceOrderRank), activeSearchSourceOrderRank(items[j], sourceOrderRank)
+			if oi != oj {
+				return oi < oj
+			}
 		}
 		ri, rj := activeSearchKindRank(items[i]), activeSearchKindRank(items[j])
 		if ri != rj {

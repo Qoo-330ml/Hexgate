@@ -148,8 +148,16 @@ func (s *Service) defaultStorageID() string {
 	return ResolveDefaultStorageID(s.currentConfig())
 }
 
+func (s *Service) globalSourceOrder() []string {
+	if cfg := s.currentConfig(); cfg != nil && len(cfg.Subscription.SourceOrder) > 0 {
+		return gcfg.NormalizeSourceOrder(cfg.Subscription.SourceOrder)
+	}
+	return nil
+}
+
 // AvailableSubscriptionSources returns all enabled subscription source options
-// (external source plugins plus HexPool rapid pool when configured and enabled).
+// (external source plugins plus HexPool rapid pool when configured and enabled),
+// ordered by global subscription.source_order when configured.
 func (s *Service) AvailableSubscriptionSources() []PrepareSourceOption {
 	out := make([]PrepareSourceOption, 0)
 	seen := make(map[string]struct{})
@@ -193,6 +201,24 @@ func (s *Service) AvailableSubscriptionSources() []PrepareSourceOption {
 				Capabilities: []string{"source_rapid_pool"},
 			})
 		}
+	}
+	if globalOrder := s.globalSourceOrder(); len(globalOrder) > 0 && len(out) > 1 {
+		rank := make(map[string]int, len(globalOrder))
+		for idx, id := range globalOrder {
+			rank[strings.ToLower(id)] = idx
+		}
+		fallback := len(rank) + 1
+		sort.SliceStable(out, func(i, j int) bool {
+			ri, okI := rank[strings.ToLower(strings.TrimSpace(out[i].ID))]
+			if !okI {
+				ri = fallback
+			}
+			rj, okJ := rank[strings.ToLower(strings.TrimSpace(out[j].ID))]
+			if !okJ {
+				rj = fallback
+			}
+			return ri < rj
+		})
 	}
 	return out
 }
@@ -429,6 +455,7 @@ func (s *Service) PrepareSubscription(ctx context.Context, kind string, tmdbID i
 		DefaultStorageID:     s.defaultStorageID(),
 		DefaultDeliveryOrder: s.defaultDeliveryOrder(),
 		AvailableSources:     s.AvailableSubscriptionSources(),
+		GlobalSourceOrder:    s.globalSourceOrder(),
 	}
 	if matchedRule != nil {
 		res.MatchedRuleSetID = matchedRule.ID

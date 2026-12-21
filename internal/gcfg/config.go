@@ -159,6 +159,7 @@ type SubscriptionConfig struct {
 	DefaultDownloaderID         string                  `yaml:"default_downloader_id,omitempty" json:"default_downloader_id,omitempty"`
 	DefaultStorageID            string                  `yaml:"default_storage_id,omitempty" json:"default_storage_id,omitempty"`
 	DefaultDeliveryOrder        []string                `yaml:"default_delivery_order,omitempty" json:"default_delivery_order,omitempty"`
+	SourceOrder                 []string                `yaml:"source_order,omitempty" json:"source_order,omitempty"`
 	StalledMinutesBeforeReplace int                     `yaml:"stalled_minutes_before_replace,omitempty" json:"stalled_minutes_before_replace,omitempty"`
 	TrialMinBytesGrowth         int64                   `yaml:"trial_min_bytes_growth,omitempty" json:"trial_min_bytes_growth,omitempty"`
 	DownloaderPathMappings      []DownloaderPathMapping `yaml:"downloader_path_mappings,omitempty" json:"downloader_path_mappings,omitempty"`

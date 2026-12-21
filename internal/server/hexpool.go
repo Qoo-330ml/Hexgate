@@ -283,6 +283,37 @@ func putHexPoolConfigHandler(c *gin.Context) {
 	})
 }
 
+func deleteHexPoolConnectionHandler(c *gin.Context) {
+	var savedCfg *gcfg.Config
+	if err := gcfg.Update(configPath, func(cfg *gcfg.Config) error {
+		cfg.HexPool.Enabled = false
+		cfg.HexPool.PoolURL = ""
+		cfg.HexPool.NodeID = ""
+		cfg.HexPool.NodeToken = ""
+		cfg.HexPool.ApplySecret = ""
+		cfg.HexPool.ApprovalStatus = ""
+		cfg.Subscription.SourceOrder = gcfg.RemoveFromSourceOrder(cfg.Subscription.SourceOrder, "hexpool")
+		savedCfg = cfg
+		return nil
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if savedCfg != nil {
+		config = savedCfg
+		if store != nil {
+			go afterConfigSaved(*savedCfg)
+		}
+	}
+	reloadHexPoolManager()
+	c.JSON(http.StatusOK, gin.H{
+		"ok":      true,
+		"message": "已移除 HexPool 协作源",
+		"config":  savedCfg.HexPool,
+		"status":  getHexPoolManager().Status(),
+	})
+}
+
 // postHexPoolApplyHandler submits an approval-gated join request to a private HexPool gateway.
 func postHexPoolApplyHandler(c *gin.Context) {
 	var req struct {
