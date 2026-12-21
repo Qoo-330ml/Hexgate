@@ -39,6 +39,14 @@ func sharePagePath(shareID int64) string {
 	return "/s/" + encodeResourceKey("share", "other", shareID, 0)
 }
 
+func resourceByIDKey(resourceID int64) string {
+	return encodeResourceKey("resource", "other", resourceID, 0)
+}
+
+func resourceByIDPagePath(resourceID int64) string {
+	return "/r/" + resourceByIDKey(resourceID)
+}
+
 func normalizeMediaType(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "tv", "show", "series", "anime":

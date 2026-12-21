@@ -75,9 +75,17 @@ type portalTagDecoded struct {
 	ChnSub     string `json:"chn_sub"`
 }
 
+type portalSharer struct {
+	ID         flexInt64  `json:"id"`
+	Nickname   flexString `json:"nickname"`
+	IsVIP      flexBool   `json:"is_vip"`
+	IsOfficial flexBool   `json:"is_official"`
+}
+
 type portalShare struct {
 	ID                 flexInt64        `json:"id"`
 	ResourceID         flexInt64        `json:"resource_id"`
+	Source             flexString       `json:"source"`
 	Status             flexString       `json:"status"`
 	ShareKind          flexString       `json:"share_kind"`   // "115" | "offline"
 	OfflineType        flexString       `json:"offline_type"` // "magnet" | "ed2k"
@@ -94,12 +102,14 @@ type portalShare struct {
 	SeasonsCSV         flexString       `json:"seasons_csv"`
 	Episodes           flexIntSlice     `json:"episodes"`
 	EpisodeCount       flexInt          `json:"episode_count"`
+	UseCount           flexInt          `json:"use_count"`
 	FileList           flexFileList     `json:"file_list"`
 	FileExtension      flexString       `json:"file_extension"`
 	SubtitleLabel      flexString       `json:"subtitle_label"`
 	HasChineseSubtitle flexBool         `json:"has_chinese_subtitle"`
 	CreatedAt          flexString       `json:"created_at"`
 	TagDecoded         portalTagDecoded `json:"tag_decoded"`
+	Sharer             *portalSharer    `json:"sharer,omitempty"`
 	// Occasionally populated when already unlocked or inline
 	URL115      flexString `json:"url_115"`
 	URL         flexString `json:"url"`
@@ -108,13 +118,25 @@ type portalShare struct {
 }
 
 type portalResource struct {
-	ID            flexInt64  `json:"id"`
-	Title         flexString `json:"title"`
-	OriginalTitle flexString `json:"original_title"`
-	MediaType     flexString `json:"media_type"`
-	TMDBID        flexInt    `json:"tmdb_id"`
-	IMDbID        flexString `json:"imdb_id"`
-	Year          flexInt    `json:"year"`
+	ID                flexInt64  `json:"id"`
+	Kind              flexString `json:"kind"`
+	Season            flexInt    `json:"season"`
+	Title             flexString `json:"title"`
+	OriginalTitle     flexString `json:"original_title"`
+	MediaType         flexString `json:"media_type"`
+	TMDBID            flexInt    `json:"tmdb_id"`
+	IMDbID            flexString `json:"imdb_id"`
+	Year              flexInt    `json:"year"`
+	Description       flexString `json:"description"`
+	PosterURL         flexString `json:"poster_url"`
+	BackdropURL       flexString `json:"backdrop_url"`
+	DefaultUnlockCost flexInt    `json:"default_unlock_cost"`
+	UnlockCost        flexInt    `json:"unlock_cost"`
+	UnlockCount       flexInt    `json:"unlock_count"`
+	ViewCount         flexInt    `json:"view_count"`
+	IsUnlocked        flexBool   `json:"is_unlocked"`
+	CreatedAt         flexString `json:"created_at"`
+	UpdatedAt         flexString `json:"updated_at"`
 }
 
 type portalResourceDetailData struct {
@@ -195,6 +217,14 @@ type dian115Client struct {
 	policyMu         sync.Mutex
 	policyCache      *portalPolicy
 	policyCacheUntil time.Time
+
+	entitlementsMu           sync.Mutex
+	entitlementsCache        *portalEntitlements
+	entitlementsCachedAt     time.Time
+	entitlementsCacheTTL     time.Duration
+	entitlementsErrUntil     time.Time
+	dailyUnlockExhaustedDate string
+	bigPackageExhaustedDate  string
 }
 
 func newDian115Client(baseURL, rawToken, email, password string, httpClient *http.Client, store *stateStore, minInterval time.Duration, maxUnlocksPerMin int) *dian115Client {
@@ -216,22 +246,23 @@ func newDian115Client(baseURL, rawToken, email, password string, httpClient *htt
 		tok = store.GetSavedAuthTokenFor(cleanEmail)
 	}
 	return &dian115Client{
-		baseURL:          baseURL,
-		userAgent:        defaultUserAgent,
-		httpClient:       httpClient,
-		email:            cleanEmail,
-		password:         cleanPass,
-		store:            store,
-		hasManualToken:   hasManualToken,
-		portalToken:      tok,
-		minInterval:      minInterval,
-		maxUnlocksPerMin: maxUnlocksPerMin,
-		riskCooldown:     defaultRiskCooldownSec * time.Second,
-		nowFn:            time.Now,
-		detailCacheTTL:   defaultDetailCacheTTL,
-		detailCache:      make(map[string]cachedResourceDetail),
-		detailInflight:   make(map[string]*detailInflightCall),
-		turnstileTimeout: defaultTurnstileTimeoutSec * time.Second,
+		baseURL:              baseURL,
+		userAgent:            defaultUserAgent,
+		httpClient:           httpClient,
+		email:                cleanEmail,
+		password:             cleanPass,
+		store:                store,
+		hasManualToken:       hasManualToken,
+		portalToken:          tok,
+		minInterval:          minInterval,
+		maxUnlocksPerMin:     maxUnlocksPerMin,
+		riskCooldown:         defaultRiskCooldownSec * time.Second,
+		nowFn:                time.Now,
+		detailCacheTTL:       defaultDetailCacheTTL,
+		detailCache:          make(map[string]cachedResourceDetail),
+		detailInflight:       make(map[string]*detailInflightCall),
+		turnstileTimeout:     defaultTurnstileTimeoutSec * time.Second,
+		entitlementsCacheTTL: defaultEntitlementsCacheTTL,
 	}
 }
 
@@ -400,6 +431,30 @@ func (c *dian115Client) adjustLastKnownPoints(delta int) {
 	c.authMu.Unlock()
 }
 
+func (c *dian115Client) inRiskCooldown(now time.Time) bool {
+	c.reqMu.Lock()
+	defer c.reqMu.Unlock()
+	return now.Before(c.riskCooldownUntil)
+}
+
+// unlockReady reports whether the account can accept another unlock right now
+// (not in risk cooldown and below the per-minute unlock cap). It does not reserve a slot.
+func (c *dian115Client) unlockReady(now time.Time) bool {
+	c.reqMu.Lock()
+	defer c.reqMu.Unlock()
+	if now.Before(c.riskCooldownUntil) {
+		return false
+	}
+	cutoff := now.Add(-time.Minute)
+	count := 0
+	for _, ts := range c.unlockTimestamps {
+		if ts.After(cutoff) {
+			count++
+		}
+	}
+	return count < c.maxUnlocksPerMin
+}
+
 func (c *dian115Client) waitRequestSlot(ctx context.Context, isHandshake bool) error {
 	c.reqMu.Lock()
 	now := c.now()
@@ -537,6 +592,19 @@ func (c *dian115Client) triggerRiskCooldown(reason string) {
 	c.reqMu.Unlock()
 }
 
+func (c *dian115Client) triggerShortCooldown(dur time.Duration, reason string) {
+	if dur <= 0 {
+		return
+	}
+	c.reqMu.Lock()
+	target := c.now().Add(dur)
+	if target.After(c.riskCooldownUntil) {
+		c.riskCooldownUntil = target
+		c.riskCooldownMsg = reason
+	}
+	c.reqMu.Unlock()
+}
+
 func (c *dian115Client) invalidateBrowserSession() {
 	c.authMu.Lock()
 	c.browserProof = ""
@@ -595,6 +663,9 @@ func (c *dian115Client) doRawWithMode(ctx context.Context, req *http.Request, is
 		return resp.StatusCode, nil, resp.Header, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "读取响应失败: %v", err)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
+		if isBusinessUnlockLimit429(body) {
+			return resp.StatusCode, body, resp.Header, nil
+		}
 		c.triggerRiskCooldown("HTTP 429 请求过于频繁")
 		return resp.StatusCode, body, resp.Header, vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "颠影返回 HTTP 429，已进入风控冷却")
 	}
@@ -836,7 +907,7 @@ func (c *dian115Client) relogin(ctx context.Context) error {
 	c.authMu.Unlock()
 	c.clearDetailCache()
 	if c.store != nil {
-		c.store.ClearAuthToken()
+		c.store.ClearAuthTokenFor(c.email)
 	}
 	return c.loginWithCredentials(ctx)
 }
@@ -987,7 +1058,7 @@ func (c *dian115Client) signedRequestRaw(ctx context.Context, method, pathWithQu
 				c.portalToken = ""
 				c.authMu.Unlock()
 				if c.store != nil {
-					c.store.ClearAuthToken()
+					c.store.ClearAuthTokenFor(c.email)
 				}
 				if lErr := c.loginWithCredentials(ctx); lErr == nil {
 					continue
@@ -1019,6 +1090,34 @@ func isAuthTokenError(code string) bool {
 	}
 }
 
+// isBusinessUnlockLimit429 reports whether an HTTP 429 JSON response carries a structured
+// business rejection code (daily unlock limit, big-package limit, or short unlock cooldown)
+// that UnlockShare handles directly without triggering a full multi-minute risk cooldown.
+func isBusinessUnlockLimit429(body []byte) bool {
+	if !json.Valid(body) {
+		return false
+	}
+	var env struct {
+		Code string `json:"code"`
+		Msg  string `json:"msg"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return false
+	}
+	code := strings.ToLower(strings.TrimSpace(env.Code))
+	msg := strings.TrimSpace(env.Msg)
+	if code == "unlock_daily_limit" || code == "unlock_cooldown" || strings.Contains(code, "daily_limit") {
+		return true
+	}
+	if strings.Contains(code, "big_package") && (strings.Contains(code, "limit") || strings.Contains(code, "quota")) {
+		return true
+	}
+	if strings.Contains(msg, "今日解锁次数已达上限") || (strings.Contains(msg, "大包") && (strings.Contains(msg, "上限") || strings.Contains(msg, "耗尽"))) {
+		return true
+	}
+	return false
+}
+
 func (c *dian115Client) GetMe(ctx context.Context) (*portalMeResponse, error) {
 	status, body, _, err := c.signedRequestRaw(ctx, http.MethodGet, "/api/portal/me", "/me", nil, true)
 	if err != nil {
@@ -1043,6 +1142,17 @@ func (c *dian115Client) GetResourceDetail(ctx context.Context, mediaType string,
 		season = 1
 	}
 	key := encodeResourceKey("tmdb", mt, int64(tmdbID), season)
+	return c.getResourceDetailByKey(ctx, key)
+}
+
+func (c *dian115Client) GetResourceDetailByID(ctx context.Context, resourceID int64) (*portalResourceDetailResponse, error) {
+	if resourceID <= 0 {
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "无效的颠影资源 ID")
+	}
+	return c.getResourceDetailByKey(ctx, resourceByIDKey(resourceID))
+}
+
+func (c *dian115Client) getResourceDetailByKey(ctx context.Context, key string) (*portalResourceDetailResponse, error) {
 
 	if c.detailCacheTTL > 0 {
 		now := c.now()
@@ -1164,7 +1274,12 @@ func (c *dian115Client) UnlockShare(ctx context.Context, shareID, resourceID int
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "无效的颠影 share_id")
 	}
 	if err := c.reserveUnlockSlot(); err != nil {
-		return nil, err
+		return nil, &unlockRejectedError{
+			Err:          err,
+			Code:         "local_rate_limit",
+			FailoverSafe: true,
+			CooldownHit:  true,
+		}
 	}
 	var (
 		status int
@@ -1221,10 +1336,57 @@ func (c *dian115Client) UnlockShare(ctx context.Context, shareID, resourceID int
 	}
 	if status < 200 || status >= 300 || (raw.Code != "" && raw.Code != "ok") {
 		codeLower := strings.ToLower(strings.TrimSpace(raw.Code))
-		if strings.Contains(codeLower, "point") || strings.Contains(codeLower, "balance") {
-			return nil, vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "颠影积分不足: %s", firstNonEmpty(raw.Msg, raw.Code))
+		msgTrim := strings.TrimSpace(raw.Msg)
+		isBigPkgLimit := (strings.Contains(codeLower, "big_package") && (strings.Contains(codeLower, "limit") || strings.Contains(codeLower, "quota"))) ||
+			(strings.Contains(msgTrim, "大包") && (strings.Contains(msgTrim, "上限") || strings.Contains(msgTrim, "耗尽") || strings.Contains(msgTrim, "限制")))
+		isDailyLimit := isBigPkgLimit ||
+			codeLower == "unlock_daily_limit" ||
+			strings.Contains(codeLower, "daily_limit") ||
+			strings.Contains(msgTrim, "今日解锁次数已达上限") ||
+			(strings.Contains(msgTrim, "今日") && strings.Contains(msgTrim, "上限"))
+		if isDailyLimit {
+			c.markDailyUnlockExhausted(c.now(), isBigPkgLimit)
+			errMsg := firstNonEmpty(msgTrim, raw.Code)
+			if isBigPkgLimit {
+				return nil, &unlockRejectedError{
+					Err:                vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "颠影今日大包解锁已达上限: %s", errMsg),
+					Code:               codeLower,
+					FailoverSafe:       true,
+					BigPackageLimitHit: true,
+				}
+			}
+			return nil, &unlockRejectedError{
+				Err:           vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "颠影今日解锁次数已达上限: %s", errMsg),
+				Code:          codeLower,
+				FailoverSafe:  true,
+				DailyLimitHit: true,
+			}
 		}
-		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "颠影解锁失败 (HTTP %d): %s", status, firstNonEmpty(raw.Msg, raw.Code))
+		if codeLower == "points_insufficient" || strings.Contains(codeLower, "point") || strings.Contains(codeLower, "balance") || strings.Contains(msgTrim, "积分不足") {
+			return nil, &unlockRejectedError{
+				Err:                vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "颠影积分不足: %s", firstNonEmpty(msgTrim, raw.Code)),
+				Code:               codeLower,
+				FailoverSafe:       true,
+				PointsInsufficient: true,
+			}
+		}
+		if codeLower == "unlock_cooldown" || strings.Contains(msgTrim, "解锁冷却") {
+			c.triggerShortCooldown(15*time.Second, firstNonEmpty(msgTrim, "解锁冷却中"))
+			return nil, &unlockRejectedError{
+				Err:          vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "颠影解锁冷却中: %s", firstNonEmpty(msgTrim, raw.Code)),
+				Code:         codeLower,
+				FailoverSafe: true,
+				CooldownHit:  true,
+			}
+		}
+		if codeLower == "unlock_disabled" || codeLower == "banned" || codeLower == "account_banned" {
+			return nil, &unlockRejectedError{
+				Err:          vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "颠影账号当前不可解锁: %s", firstNonEmpty(msgTrim, raw.Code)),
+				Code:         codeLower,
+				FailoverSafe: true,
+			}
+		}
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "颠影解锁失败 (HTTP %d): %s", status, firstNonEmpty(msgTrim, raw.Code))
 	}
 
 	resolvedURL, receiveCode := normalizeUnlockedLink(

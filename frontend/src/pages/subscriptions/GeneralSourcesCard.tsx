@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react"
-import { Activity, AppWindow, CalendarCheck, Database, RefreshCw, Search } from "lucide-react"
+import { Activity, AppWindow, CalendarCheck, Database, Layers, RefreshCw, Search } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -26,6 +26,7 @@ type Props = {
   checkinTarget: string
   pluginSupportsHistory: (pluginType: string) => boolean
   pluginSupportsCheckin: (pluginType: string) => boolean
+  pluginSupportsExplorer: (pluginType: string) => boolean
   onRefresh: () => void
   onCreate: (plugin: PluginDescriptor) => void
   onEdit: (inst: PluginInstance) => void
@@ -33,6 +34,7 @@ type Props = {
   onDiagnose: (inst: PluginInstance) => void
   onCheckin: (inst: PluginInstance) => void
   onOpenHistory: (inst: PluginInstance) => void
+  onOpenExplorer: (inst: PluginInstance) => void
   onOpenSandbox: (target: SourceSandboxTarget) => void
 }
 
@@ -47,6 +49,7 @@ export default function GeneralSourcesCard({
   checkinTarget,
   pluginSupportsHistory,
   pluginSupportsCheckin,
+  pluginSupportsExplorer,
   onRefresh,
   onCreate,
   onEdit,
@@ -54,6 +57,7 @@ export default function GeneralSourcesCard({
   onDiagnose,
   onCheckin,
   onOpenHistory,
+  onOpenExplorer,
   onOpenSandbox,
 }: Props) {
   const [filter, setFilter] = useState<"all" | "cloud" | "anime">("all")
@@ -243,6 +247,17 @@ export default function GeneralSourcesCard({
                       >
                         <AppWindow className="mr-1 h-3.5 w-3.5" />
                         {desc.manifest.ui_entry?.title || "插件界面"}
+                      </Button>
+                    )}
+                    {pluginSupportsExplorer(inst.type) && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => onOpenExplorer(inst)}
+                      >
+                        <Layers className="mr-1 h-3.5 w-3.5" />
+                        专区
                       </Button>
                     )}
                     {pluginSupportsHistory(inst.type) && (

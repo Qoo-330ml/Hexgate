@@ -20,6 +20,7 @@ import {
 import { usePTManagement } from "./usePTManagement"
 import { useTGHistoryIndex } from "./useTGHistoryIndex"
 import GeneralSourcesCard from "./GeneralSourcesCard"
+import Dian115ExplorerDialog from "./Dian115ExplorerDialog"
 import PTSourcesCard from "./PTSourcesCard"
 import SourceInstanceEditorDrawer from "./SourceInstanceEditorDrawer"
 import {
@@ -61,6 +62,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
   const [ptPolicyDrawerOpen, setPtPolicyDrawerOpen] = useState(false)
   const [customAdapterOpen, setCustomAdapterOpen] = useState(false)
   const [sandboxTarget, setSandboxTarget] = useState<SourceSandboxTarget | null>(null)
+  const [explorerInstance, setExplorerInstance] = useState<PluginInstance | null>(null)
   const [editorDraft, setEditorDraft] = useState<SourceEditorDraft | null>(null)
 
   const [discoveringInstanceId, setDiscoveringInstanceId] = useState("")
@@ -314,6 +316,16 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
     [plugins],
   )
 
+  const pluginSupportsExplorer = useCallback(
+    (pluginType: string) => {
+      const plug = plugins.find(p => p.id === pluginType)
+      return Boolean(
+        plug?.manifest.actions?.some(a => a.id === "list_big_packages" || a.id === "list_collections"),
+      )
+    },
+    [plugins],
+  )
+
   const handleAfterMutation = useCallback(async () => {
     await loadSources()
     setPtCatalogRefreshKey(k => k + 1)
@@ -383,6 +395,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
           checkinTarget={checkinTarget}
           pluginSupportsHistory={pluginSupportsHistory}
           pluginSupportsCheckin={pluginSupportsCheckin}
+          pluginSupportsExplorer={pluginSupportsExplorer}
           onRefresh={() => void loadSources()}
           onCreate={openCreateModal}
           onEdit={openEditModal}
@@ -390,6 +403,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
           onDiagnose={inst => void runDiagnose(inst)}
           onCheckin={inst => void runCheckin(inst)}
           onOpenHistory={history.openDialog}
+          onOpenExplorer={setExplorerInstance}
           onOpenSandbox={setSandboxTarget}
         />
       )}
@@ -548,6 +562,13 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
           void loadSources()
           setPtCatalogRefreshKey(k => k + 1)
         }}
+      />
+
+      {/* Dian115 Big Packages / Collections / Quota Explorer */}
+      <Dian115ExplorerDialog
+        instance={explorerInstance}
+        onClose={() => setExplorerInstance(null)}
+        onSubscriptionsChanged={onChanged}
       />
 
       {/* Local History Index & Backfill Manager Dialog */}

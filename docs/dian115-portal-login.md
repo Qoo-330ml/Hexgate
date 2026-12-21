@@ -69,3 +69,75 @@ GOWORK=off go test -C sources/dian115 -race -count=1 ./...
 ```
 
 新增 `turnstile_test.go` 覆盖：同步 `/solve`、任务 `/createTask` + `/getTaskResult`、任务失败、登录携带 `turnstile_token`、`turnstile_failed` 重试一次、解锁携带 `turnstile_token`、非法求解地址校验、Manifest 字段/Action 校验。
+
+## 多账号与解锁负载均衡（v0.3.0 新增）
+
+一个颠影实例可以配置多个账号，用于分散解锁请求、规避单账号每分钟解锁频控与风控冷却。
+
+### 配置方式
+
+- 上方「登录邮箱 / 登录密码 / portal_token Cookie」仍为主账号；
+- 「多账号列表」每行一个账号，用 `|` 分隔：
+  - `邮箱|密码`
+  - `邮箱|密码|portal_token`（第 3 列优先作为 Cookie 兜底）
+  - `邮箱||Cookie`（密码留空，仅用 Cookie）
+  - `#` 开头为注释行；主账号若在列表中重复出现会自动去重；
+  - 每行账号拥有独立的 `dian115Client`：独立登录态（按邮箱在状态文件中分别保存 portal_token）、独立请求节奏/解锁频控/风控冷却、独立积分缓存与保底判断。
+
+### 负载均衡策略
+
+- **搜索/详情（只读）**：优先主账号（保持详情缓存命中），若主账号不可用（风控冷却/登录失败）则自动回退到其他健康账号；`FetchSourcePayload` 的解锁链路单独选择账号。
+- **解锁（消耗积分）**：从可用账号中筛选：
+  1. 具备认证信息（Cookie 或邮箱密码）；
+  2. 未处于风控冷却；
+  3. 未达到每分钟解锁频控上限；
+  4. 自动积分解锁时满足单账号积分保底（`min_points_reserve`）与本次积分消耗（积分已知时生效）；
+  5. 然后按「当日已解锁次数（含并发预留）最少 → 最久未被选择 → 已知积分更高 → 轮询顺序」排序选择，选择后推进轮询索引。实际选中的账号会写入解锁缓存的 `account` 字段，并按账号累计当日解锁次数（状态文件持久化，重启后继续生效）。
+- 解锁请求发出后若失败不会自动切到其他账号重试，避免不确定结果导致重复扣分。
+- 全局仍保留「每日自动解锁积分预算 `daily_point_budget`」按实例当日总消耗统计，以及单资源积分上限 `max_unlock_cost_per_item`。
+
+### 多账号 Action 行为
+
+| Action | 多账号行为 |
+|---|---|
+| `checkin` / `signin` | 默认依次为所有账号签到；`skip_if_done_today` 按账号分别记录当日状态，已签的账号跳过；返回 `already_signed`/`skipped_local`/`points_delta`/`points_balance`（合计）/`consecutive_signin`（最大），并在 `Data.accounts` 中给出每个账号明细；可用参数 `account`（邮箱/标签/序号）只操作单个账号 |
+| `account_info` | 依次查询所有账号，返回总积分、账号数量与 `Data.accounts` 明细（积分、VIP、连续签到、今日解锁次数、错误信息等）；单账号响应字段保持兼容 |
+| `relogin` | 默认依次重新登录所有账号并刷新各自缓存的 portal_token；可用 `account` 参数指定单个账号 |
+| `test_turnstile` | 使用主账号策略与共享 Turnstile 求解服务配置测试 token 生成 |
+
+### 状态文件新增字段
+
+- `auth_tokens`：`邮箱 -> portal_token`（多账号分别保存，兼容旧单账号 `auth_token`）；
+- `account_checkins`：`账号 -> {date, result}`（多账号签到跳过依据）；
+- `account_daily_unlocks`：`账号 -> 日期 -> 当日解锁次数`（负载均衡依据）；
+- `unlocked` 记录新增 `account` 字段标记由哪个账号解锁。
+
+测试见 `sources/dian115/accounts_test.go`，覆盖多账号解析与去重、解锁轮询负载均衡、积分保底/风控冷却过滤、多账号签到与单账号定向、账号信息与重登、只读搜索回退、状态存储按账号隔离与持久化。
+
+
+## 每日解锁限制、大包专区与片单（v0.4.0 新增）
+
+### 1. 每日解锁限制与真实额度同步
+
+- 实时同步颠影门户接口 `GET /api/portal/me/entitlements`（本地缓存 60 秒，按北京时间 `Asia/Shanghai` 00:00 自动跨日清零），获取每个账号的**普通每日解锁额度**与**大包每日解锁额度**（负值 `< 0` 表示不限次）。
+- 免费解锁（0 积分）首次解锁同样计入每日次数；已解锁 / 资源发布者本人（`already` / `owner`）不重复计次。
+- 新增配置项 `daily_unlock_reserve`（单账号每日预留解锁次数）：仅在自动订阅解锁时生效，为网页端或 Telegram 手动使用保留额度；手动解锁不受预留限制。
+- 多账号选号时自动过滤当日普通额度或大包额度已耗尽的账号，并在服务端明确返回 `unlock_daily_limit`、`big_package_daily_limit`、`points_insufficient`、`unlock_cooldown` 等确定未扣分错误时自动标记并安全切号；遇到 HTTP 5xx 等不确定错误时严禁跨账号重试，避免重复扣分。
+- 新增动作 `entitlements`（支持 `force: true` 强刷），并在 `account_info` 与实例诊断中汇总各账号和号池的普通/大包剩余额度。
+
+### 2. 大包专区（Big Packages）
+
+- 对接 `GET /api/portal/resources?kind=big_package` 与 `GET /api/portal/resource-detail?key=...`（使用与门户一致的 `1|resource|other|<id>|0` XOR 编码生成资源 key）。
+- 新增实例动作 `list_big_packages`、`big_package_detail`、`unlock_share`，支持关键词、积分区间、体积区间、发布时间、解锁状态、排序与分页。
+- **与自动订阅严格隔离**：大包资源被标记为 `is_big_package`，自动订阅流程会主动拒绝自动解锁大包；在前端「专区」弹窗内手动解锁大包时，强制弹出二次确认（展示消耗积分、大包剩余额度与可选账号），且转存 115 时不附带单部影视 `media_hint`，避免多部合集或音乐专辑被误触发单部影视整理。
+
+### 3. 公开片单（Collections）
+
+- 对接 `GET /api/portal/collections`、`GET /api/portal/collections/{id}` 与 `GET /api/portal/collections/{id}/items`。
+- 新增实例动作 `list_collections`、`collection_detail`（自动聚合去重后的 `media_summary` 影视清单与全部片单资源明细）。
+- 前端「订阅管理 → 通用资源源 → 颠影卡片 → 专区」弹窗提供完整交互：
+  - 顶部实时额度条 + 多账号明细展开 +「刷新额度」+ 115 转存目标选择；
+  - 「大包专区」Tab：筛选、看详情、二次确认解锁并一键转存或复制链接；
+  - 「公开片单」Tab：筛选、看片单详情、对照现有订阅去重勾选**批量导入订阅**，以及逐条资源手动解锁转存。
+
+专项测试见 `sources/dian115/entitlements_catalog_test.go`。

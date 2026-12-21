@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -11,12 +12,21 @@ import (
 )
 
 type knownShareMeta struct {
-	ShareID     int64
-	ResourceID  int64
-	ShareKind   string
-	OfflineType string
-	UnlockCost  int
-	IsUnlocked  bool
+	ShareID      int64
+	ResourceID   int64
+	ShareKind    string
+	OfflineType  string
+	UnlockCost   int
+	IsUnlocked   bool
+	IsBigPackage bool
+}
+
+type unlockPoolRequest struct {
+	ShareID          int64
+	ResourceID       int64
+	AllowPaidUnlock  bool
+	IsBigPackage     bool
+	PreferredAccount string
 }
 
 func formatExternalID(shareID, resourceID int64) string {
@@ -47,6 +57,10 @@ func parseExternalID(raw string) (shareID int64, resourceID int64, ok bool) {
 }
 
 func (i *dian115Instance) rememberShares(shares []portalShare, fallbackResourceID int64) {
+	i.rememberSharesWithKind(shares, fallbackResourceID, false)
+}
+
+func (i *dian115Instance) rememberSharesWithKind(shares []portalShare, fallbackResourceID int64, defaultBigPackage bool) {
 	if len(shares) == 0 {
 		return
 	}
@@ -67,13 +81,15 @@ func (i *dian115Instance) rememberShares(shares []portalShare, fallbackResourceI
 		if rid <= 0 {
 			rid = fallbackResourceID
 		}
+		isBigPkg := defaultBigPackage || strings.EqualFold(strings.TrimSpace(string(sh.Source)), "big_package")
 		i.knownShares[shareID] = knownShareMeta{
-			ShareID:     shareID,
-			ResourceID:  rid,
-			ShareKind:   strings.ToLower(strings.TrimSpace(string(sh.ShareKind))),
-			OfflineType: strings.ToLower(strings.TrimSpace(string(sh.OfflineType))),
-			UnlockCost:  int(sh.UnlockCost),
-			IsUnlocked:  bool(sh.IsUnlocked),
+			ShareID:      shareID,
+			ResourceID:   rid,
+			ShareKind:    strings.ToLower(strings.TrimSpace(string(sh.ShareKind))),
+			OfflineType:  strings.ToLower(strings.TrimSpace(string(sh.OfflineType))),
+			UnlockCost:   int(sh.UnlockCost),
+			IsUnlocked:   bool(sh.IsUnlocked),
+			IsBigPackage: isBigPkg,
 		}
 	}
 	i.knownMu.Unlock()
@@ -103,9 +119,26 @@ func (i *dian115Instance) SearchSources(ctx context.Context, req vfsplugin.Sourc
 		season = 0
 	}
 
-	detail, err := i.client.GetResourceDetail(ctx, mediaType, req.TMDBID, season)
-	if err != nil {
-		return nil, err
+	var (
+		detail    *portalResourceDetailResponse
+		detailErr error
+	)
+	for _, acc := range i.readClients(i.client.now()) {
+		if acc == nil || acc.Client == nil {
+			continue
+		}
+		d, err := acc.Client.GetResourceDetail(ctx, mediaType, req.TMDBID, season)
+		if err == nil {
+			detail = d
+			detailErr = nil
+			break
+		}
+		if detailErr == nil {
+			detailErr = err
+		}
+	}
+	if detailErr != nil {
+		return nil, detailErr
 	}
 	if detail == nil || len(detail.Shares) == 0 {
 		return &vfsplugin.SourceItemsResponse{Items: []vfsplugin.SourceItem{}}, nil
@@ -123,7 +156,7 @@ func (i *dian115Instance) SearchSources(ctx context.Context, req vfsplugin.Sourc
 		}
 	}
 
-	i.rememberShares(detail.Shares, int64(detail.Resource.ID))
+	i.rememberSharesWithKind(detail.Shares, int64(detail.Resource.ID), strings.EqualFold(strings.TrimSpace(string(detail.Resource.Kind)), "big_package"))
 
 	items := make([]vfsplugin.SourceItem, 0, min(len(detail.Shares), limit))
 	for _, sh := range detail.Shares {
@@ -232,66 +265,166 @@ func (i *dian115Instance) FetchSourcePayload(ctx context.Context, req vfsplugin.
 	if !ok {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "无效的颠影资源标识: %q", req.ExternalID)
 	}
+	res, _, _, err := i.unlockShareWithPool(ctx, unlockPoolRequest{
+		ShareID:         shareID,
+		ResourceID:      resourceID,
+		AllowPaidUnlock: req.AllowPaidUnlock,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return buildPayloadResponse(res.URL, res.ReceiveCode, res.CostPoints, res.Already), nil
+}
+
+func (i *dian115Instance) unlockShareWithPool(ctx context.Context, req unlockPoolRequest) (*portalUnlockResult, string, string, error) {
+	shareID := req.ShareID
+	resourceID := req.ResourceID
+	if shareID <= 0 {
+		return nil, "", "", vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "无效的颠影 share_id")
+	}
 
 	// 1. Local cache hit -> zero network call, zero points spent.
 	if cached, found := i.store.GetUnlocked(shareID); found {
-		return buildPayloadResponse(cached.URL, cached.ReceiveCode, 0, true), nil
+		accLabel := cached.Account
+		if acc, ok := i.pool.find(cached.Account); ok {
+			accLabel = acc.Label
+		}
+		return &portalUnlockResult{
+			URL:         cached.URL,
+			ReceiveCode: cached.ReceiveCode,
+			ShareKind:   cached.ShareKind,
+			OfflineType: cached.OfflineType,
+			CostPoints:  0,
+			Already:     true,
+		}, cached.Account, accLabel, nil
 	}
 
-	// 2. Enforce point budget guardrails for automatic subscription unlocks.
+	// 2. Enforce guardrails for automatic subscription unlocks.
 	known, hasKnown := i.lookupKnownShare(shareID)
 	if resourceID <= 0 && hasKnown && known.ResourceID > 0 {
 		resourceID = known.ResourceID
 	}
+	isBigPackage := req.IsBigPackage || (hasKnown && known.IsBigPackage)
 
+	cost := 0
+	alreadyKnownUnlocked := false
+	if hasKnown {
+		cost = known.UnlockCost
+		alreadyKnownUnlocked = known.IsUnlocked
+	}
+	singleAccount := i.pool == nil || i.pool.count() <= 1
 	if !req.AllowPaidUnlock {
-		cost := 0
-		alreadyKnownUnlocked := false
-		if hasKnown {
-			cost = known.UnlockCost
-			alreadyKnownUnlocked = known.IsUnlocked
+		if isBigPackage {
+			return nil, "", "", vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "该资源属于颠影大包专区，自动订阅不会自动解锁大包，请在大包专区手动确认解锁")
 		}
 		if !alreadyKnownUnlocked && cost > 0 {
 			if !i.autoUnlockPaid {
-				return nil, vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "该颠影资源需消耗 %d 积分，自动解锁已关闭（可在插件设置中开启或在主动搜索中手动解锁）", cost)
+				return nil, "", "", vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "该颠影资源需消耗 %d 积分，自动解锁已关闭（可在插件设置中开启或在主动搜索中手动解锁）", cost)
 			}
 			if i.maxUnlockCostPerItem > 0 && cost > i.maxUnlockCostPerItem {
-				return nil, vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "该颠影资源需消耗 %d 积分，超出单次自动解锁上限 %d", cost, i.maxUnlockCostPerItem)
+				return nil, "", "", vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "该颠影资源需消耗 %d 积分，超出单次自动解锁上限 %d", cost, i.maxUnlockCostPerItem)
 			}
 			todaySpent := i.store.TodaySpent(i.client.now())
 			if i.dailyPointBudget > 0 && todaySpent+cost > i.dailyPointBudget {
-				return nil, vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "颠影今日已消耗 %d 积分，本次需 %d 积分，超出每日预算 %d", todaySpent, cost, i.dailyPointBudget)
+				return nil, "", "", vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "颠影今日已消耗 %d 积分，本次需 %d 积分，超出每日预算 %d", todaySpent, cost, i.dailyPointBudget)
 			}
-			if i.minPointsReserve > 0 {
+			if singleAccount && i.minPointsReserve > 0 {
 				if pts, okPts := i.client.getLastKnownPoints(); okPts && pts-cost < i.minPointsReserve {
-					return nil, vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "颠影当前剩余约 %d 积分，解锁将低于保底保留积分 %d", pts, i.minPointsReserve)
+					return nil, "", "", vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "颠影当前剩余约 %d 积分，解锁将低于保底保留积分 %d", pts, i.minPointsReserve)
 				}
 			}
 		} else if !hasKnown && !i.autoUnlockPaid {
 			// Unknown cost (e.g. after server restart before a fresh search) -> refuse paid auto-unlock conservatively.
-			return nil, vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "颠影自动积分解锁已关闭且未知该资源积分消耗，请重新搜索或手动解锁")
+			return nil, "", "", vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "颠影自动积分解锁已关闭且未知该资源积分消耗，请重新搜索或手动解锁")
 		}
 	}
 
-	// 3. Call /api/portal/unlock (protected by unlock rate limiter & risk cooldown).
-	res, err := i.client.UnlockShare(ctx, shareID, resourceID)
-	if err != nil {
-		return nil, err
+	// 3. Lazily sync server daily entitlements so load balancing skips exhausted / reserved accounts.
+	preferred := strings.TrimSpace(req.PreferredAccount)
+	if preferred != "" {
+		if acc, ok := i.pool.find(preferred); ok && acc.Client != nil {
+			acc.Client.maybeSyncEntitlements(ctx)
+		}
+	} else {
+		for _, acc := range i.accountList() {
+			if acc != nil && acc.Client != nil {
+				acc.Client.maybeSyncEntitlements(ctx)
+			}
+		}
 	}
 
-	// 4. Persist locally so the same share_id is never charged again.
-	i.store.SaveUnlocked(UnlockedShareRecord{
-		ShareID:     shareID,
-		ResourceID:  resourceID,
-		ShareKind:   firstNonEmpty(res.ShareKind, known.ShareKind),
-		OfflineType: firstNonEmpty(res.OfflineType, known.OfflineType),
-		URL:         res.URL,
-		ReceiveCode: res.ReceiveCode,
-		CostPoints:  res.CostPoints,
-		UnlockedAt:  i.client.now().Unix(),
-	}, i.client.now())
+	// 4. Select an account via load balancing and call /api/portal/unlock.
+	// Only fail over to another account when the server explicitly rejected the unlock without charging points.
+	enforceReserve := !req.AllowPaidUnlock && cost > 0 && !alreadyKnownUnlocked
+	enforceDailyReserve := !req.AllowPaidUnlock && !alreadyKnownUnlocked
+	excluded := make(map[string]bool)
+	var (
+		lastErr         error
+		failoverReasons []string
+	)
+	maxAttempts := len(i.accountList())
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		now := i.client.now()
+		selected, reasons := i.pool.selectForUnlockWithOptions(now, unlockSelectOptions{
+			Cost:                cost,
+			EnforceReserve:      enforceReserve,
+			MinPointsReserve:    i.minPointsReserve,
+			IsBigPackage:        isBigPackage,
+			DailyUnlockReserve:  i.dailyUnlockReserve,
+			EnforceDailyReserve: enforceDailyReserve,
+			ExcludeKeys:         excluded,
+			PreferredAccount:    preferred,
+		}, i.store)
+		if selected == nil {
+			allReasons := append(failoverReasons, reasons...)
+			if lastErr != nil && len(allReasons) > 0 {
+				return nil, "", "", vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "所有可用颠影账号均无法完成解锁：%s", describeUnavailable(allReasons, 4))
+			}
+			if lastErr != nil {
+				return nil, "", "", lastErr
+			}
+			return nil, "", "", vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "没有可用的颠影账号执行解锁：%s", describeUnavailable(reasons, 4))
+		}
 
-	return buildPayloadResponse(res.URL, res.ReceiveCode, res.CostPoints, res.Already), nil
+		res, err := selected.Client.UnlockShare(ctx, shareID, resourceID)
+		selected.finishSelection(err == nil, err, i.client.now())
+		if err != nil {
+			var rej *unlockRejectedError
+			if errors.As(err, &rej) && rej.FailoverSafe && preferred == "" && i.pool != nil && i.pool.count() > 1 {
+				excluded[selected.Key] = true
+				lastErr = err
+				failoverReasons = append(failoverReasons, fmt.Sprintf("%s %v", selected.Label, err))
+				continue
+			}
+			return nil, "", "", err
+		}
+
+		// 5. Update cached quota and persist locally so the same share_id is never charged again.
+		afterNow := i.client.now()
+		already := res.Already || res.Owner
+		selected.Client.recordUnlockUsage(afterNow, isBigPackage, already)
+		i.store.SaveUnlocked(UnlockedShareRecord{
+			ShareID:         shareID,
+			ResourceID:      resourceID,
+			Account:         selected.Key,
+			ShareKind:       firstNonEmpty(res.ShareKind, known.ShareKind),
+			OfflineType:     firstNonEmpty(res.OfflineType, known.OfflineType),
+			URL:             res.URL,
+			ReceiveCode:     res.ReceiveCode,
+			CostPoints:      res.CostPoints,
+			AlreadyUnlocked: already,
+			UnlockedAt:      afterNow.Unix(),
+		}, afterNow)
+
+		return res, selected.Key, selected.Label, nil
+	}
+	if lastErr != nil {
+		return nil, "", "", lastErr
+	}
+	return nil, "", "", vfsplugin.NewError(vfsplugin.ErrCodeRiskBlocked, "没有可用的颠影账号执行解锁")
 }
 
 func buildPayloadResponse(resolvedURL, receiveCode string, costPoints int, already bool) *vfsplugin.SourcePayloadResponse {

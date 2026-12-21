@@ -19,28 +19,37 @@ import (
 )
 
 type mockPortalServer struct {
-	mu                sync.Mutex
-	turnstileEnabled  bool
-	turnstileSiteKey  string
-	expectedLoginTok  string
-	expectedUnlockTok string
-	loginTokens       []string
-	unlockTokens      []string
-	failTurnstileOnce bool
-	points            int
-	signedInToday     bool
-	unlockCalls       int
-	detailCalls       int
-	loginCalls        int
-	signinCalls       int
-	lastLoginEmail    string
-	forceStatus       int
-	forceBody         string
-	pubKey            *ecdsa.PublicKey
-	proof             string
-	browserCookie     string
-	validToken        string
-	validUsers        map[string]string // email -> password
+	mu                  sync.Mutex
+	turnstileEnabled    bool
+	turnstileSiteKey    string
+	expectedLoginTok    string
+	expectedUnlockTok   string
+	loginTokens         []string
+	unlockTokens        []string
+	failTurnstileOnce   bool
+	points              int
+	signedInToday       bool
+	unlockCalls         int
+	detailCalls         int
+	loginCalls          int
+	signinCalls         int
+	lastLoginEmail      string
+	forceStatus         int
+	forceBody           string
+	pubKey              *ecdsa.PublicKey
+	pubKeys             []*ecdsa.PublicKey
+	proof               string
+	browserCookie       string
+	validToken          string
+	validUsers          map[string]string // email -> password
+	tokensByEmail       map[string]string
+	pointsByEmail       map[string]int
+	signedInByEmail     map[string]bool
+	consecutiveByEmail  map[string]int
+	unlockCountsByEmail map[string]int
+	signinCountsByEmail map[string]int
+	unlockOrder         []string
+	customHandler       func(w http.ResponseWriter, r *http.Request, email string) bool
 }
 
 func newMockPortalServer(t *testing.T) (*mockPortalServer, *httptest.Server) {
@@ -96,11 +105,13 @@ func newMockPortalServer(t *testing.T) (*mockPortalServer, *httptest.Server) {
 				return
 			}
 			m.mu.Lock()
-			m.pubKey = &ecdsa.PublicKey{
+			pk := &ecdsa.PublicKey{
 				Curve: elliptic.P256(),
 				X:     new(big.Int).SetBytes(xb),
 				Y:     new(big.Int).SetBytes(yb),
 			}
+			m.pubKey = pk
+			m.pubKeys = append(m.pubKeys, pk)
 			m.mu.Unlock()
 			http.SetCookie(w, &http.Cookie{Name: "__Host-portal_browser", Value: m.browserCookie, Path: "/"})
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -159,6 +170,11 @@ func newMockPortalServer(t *testing.T) (*mockPortalServer, *httptest.Server) {
 			}
 			wantPass, exists := m.validUsers[body.Email]
 			tok := m.validToken
+			if m.tokensByEmail != nil {
+				if perEmailToken, ok := m.tokensByEmail[body.Email]; ok && strings.TrimSpace(perEmailToken) != "" {
+					tok = perEmailToken
+				}
+			}
 			if exists && wantPass == body.Password {
 				m.loginCalls++
 				m.lastLoginEmail = body.Email
@@ -178,11 +194,16 @@ func newMockPortalServer(t *testing.T) (*mockPortalServer, *httptest.Server) {
 		}
 
 		m.mu.Lock()
-		curValidTok := m.validToken
+		tokenOK := m.tokenAllowedLocked(r)
+		emailForCustom := m.emailForRequestLocked(r)
+		customHandler := m.customHandler
 		m.mu.Unlock()
-		if !strings.Contains(r.Header.Get("Cookie"), "portal_token="+curValidTok) {
+		if !tokenOK {
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": "no_token", "msg": "缺少令牌"})
+			return
+		}
+		if customHandler != nil && customHandler(w, r, emailForCustom) {
 			return
 		}
 
@@ -190,6 +211,18 @@ func newMockPortalServer(t *testing.T) (*mockPortalServer, *httptest.Server) {
 		case "/api/portal/me":
 			m.mu.Lock()
 			pts := m.points
+			email := m.emailForRequestLocked(r)
+			if m.pointsByEmail != nil && email != "" {
+				if v, ok := m.pointsByEmail[email]; ok {
+					pts = v
+				}
+			}
+			streak := 3
+			if m.consecutiveByEmail != nil && email != "" {
+				if v, ok := m.consecutiveByEmail[email]; ok {
+					streak = v
+				}
+			}
 			m.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": "ok",
@@ -200,7 +233,7 @@ func newMockPortalServer(t *testing.T) (*mockPortalServer, *httptest.Server) {
 					"points":             pts,
 					"role":               "user",
 					"vip":                false,
-					"consecutive_signin": 3,
+					"consecutive_signin": streak,
 				},
 				"unlock_count": 2,
 			})
@@ -282,6 +315,15 @@ func newMockPortalServer(t *testing.T) (*mockPortalServer, *httptest.Server) {
 				}
 			}
 			m.unlockCalls++
+			email := m.emailForRequestLocked(r)
+			if email == "" {
+				email = "default"
+			}
+			if m.unlockCountsByEmail == nil {
+				m.unlockCountsByEmail = make(map[string]int)
+			}
+			m.unlockCountsByEmail[email]++
+			m.unlockOrder = append(m.unlockOrder, email)
 			cost := 8
 			urlVal := "https://115cdn.com/s/sw3dian7001?password=abcd"
 			shareKind := "115"
@@ -293,6 +335,11 @@ func newMockPortalServer(t *testing.T) (*mockPortalServer, *httptest.Server) {
 				offlineType = "magnet"
 			}
 			m.points -= cost
+			if m.pointsByEmail != nil && email != "default" {
+				if _, ok := m.pointsByEmail[email]; ok {
+					m.pointsByEmail[email] -= cost
+				}
+			}
 			m.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": "ok",
@@ -311,12 +358,36 @@ func newMockPortalServer(t *testing.T) (*mockPortalServer, *httptest.Server) {
 		case "/api/portal/signin":
 			m.mu.Lock()
 			m.signinCalls++
+			email := m.emailForRequestLocked(r)
+			if email == "" {
+				email = "default"
+			}
 			already := m.signedInToday
+			if m.signedInByEmail != nil && email != "default" {
+				already = m.signedInByEmail[email]
+			}
 			if !already {
 				m.signedInToday = true
 				m.points += 10
+				if m.signedInByEmail != nil && email != "default" {
+					m.signedInByEmail[email] = true
+				}
+				if m.pointsByEmail != nil && email != "default" {
+					if _, ok := m.pointsByEmail[email]; ok {
+						m.pointsByEmail[email] += 10
+					}
+				}
 			}
 			pts := m.points
+			if m.pointsByEmail != nil && email != "default" {
+				if v, ok := m.pointsByEmail[email]; ok {
+					pts = v
+				}
+			}
+			if m.signinCountsByEmail == nil {
+				m.signinCountsByEmail = make(map[string]int)
+			}
+			m.signinCountsByEmail[email]++
 			m.mu.Unlock()
 			if already {
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -342,11 +413,14 @@ func newMockPortalServer(t *testing.T) (*mockPortalServer, *httptest.Server) {
 
 func (m *mockPortalServer) verifySignedHeaders(r *http.Request) bool {
 	m.mu.Lock()
-	pub := m.pubKey
+	pubs := append([]*ecdsa.PublicKey(nil), m.pubKeys...)
+	if len(pubs) == 0 && m.pubKey != nil {
+		pubs = []*ecdsa.PublicKey{m.pubKey}
+	}
 	proof := m.proof
 	bc := m.browserCookie
 	m.mu.Unlock()
-	if pub == nil {
+	if len(pubs) == 0 {
 		return false
 	}
 	if r.Header.Get("X-Portal-Browser-Proof") != proof {
@@ -372,7 +446,38 @@ func (m *mockPortalServer) verifySignedHeaders(r *http.Request) bool {
 	digest := sha256.Sum256([]byte(payload))
 	rInt := new(big.Int).SetBytes(sigBytes[:32])
 	sInt := new(big.Int).SetBytes(sigBytes[32:])
-	return ecdsa.Verify(pub, digest[:], rInt, sInt)
+	for _, pub := range pubs {
+		if pub != nil && ecdsa.Verify(pub, digest[:], rInt, sInt) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *mockPortalServer) tokenAllowedLocked(r *http.Request) bool {
+	cookie := r.Header.Get("Cookie")
+	if len(m.tokensByEmail) > 0 {
+		for _, tok := range m.tokensByEmail {
+			if strings.TrimSpace(tok) != "" && strings.Contains(cookie, "portal_token="+tok) {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.Contains(cookie, "portal_token="+m.validToken)
+}
+
+func (m *mockPortalServer) emailForRequestLocked(r *http.Request) string {
+	if len(m.tokensByEmail) == 0 {
+		return ""
+	}
+	cookie := r.Header.Get("Cookie")
+	for email, tok := range m.tokensByEmail {
+		if strings.TrimSpace(tok) != "" && strings.Contains(cookie, "portal_token="+tok) {
+			return email
+		}
+	}
+	return ""
 }
 
 func buildTestInstance(t *testing.T, srvURL, token string, extra map[string]any) *dian115Instance {

@@ -46,6 +46,7 @@ export const PRIMARY_FIELD_KEYS: Record<string, Set<string>> = {
     "base_url",
     "username",
     "password",
+    "accounts",
     "auto_unlock_paid",
     "daily_point_budget",
     "auto_signin",
