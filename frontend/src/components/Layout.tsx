@@ -88,6 +88,7 @@ export default function Layout() {
         ? [{ to: "/discover", label: "订阅", shortLabel: "订阅", icon: Sparkles, mobilePrimary: true }]
         : []),
       { to: "/emby", label: "Emby", shortLabel: "Emby", icon: Tv, mobilePrimary: true },
+      { to: "/payments", label: "支付", shortLabel: "支付", icon: CreditCard, mobilePrimary: false },
       { to: "/settings", label: "设置", shortLabel: "设置", icon: Settings, mobilePrimary: true },
     ]
   }, [modulePrefs.subscriptions])
@@ -194,7 +195,7 @@ export default function Layout() {
               to="/payments"
               className={({ isActive }) =>
                 cn(
-                  "flex h-8 w-8 items-center justify-center rounded-full border border-border bg-card text-muted-foreground transition-colors hover:border-[var(--hg-hairline-strong)] hover:text-foreground",
+                  "flex md:hidden h-8 w-8 items-center justify-center rounded-full border border-border bg-card text-muted-foreground transition-colors hover:border-[var(--hg-hairline-strong)] hover:text-foreground",
                   isActive && "border-primary/40 bg-[var(--color-surface-active)] text-primary"
                 )
               }

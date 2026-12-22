@@ -1,6 +1,6 @@
 import { useState } from "react"
-import { useNavigate } from "react-router-dom"
-import { Lock, Moon, Sun, User } from "lucide-react"
+import { Link, useNavigate } from "react-router-dom"
+import { CreditCard, Lock, Moon, Sparkles, Sun, User } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -120,9 +120,31 @@ export default function LoginPage() {
           </Button>
         </form>
 
-        <div className="mt-6 flex items-center justify-center gap-2 text-[11.5px] text-muted-foreground">
+        <div className="mt-6 border-t border-border/70 pt-5">
+          <p className="mb-2.5 text-center text-[11.5px] font-medium text-muted-foreground">
+            Emby 用户自助服务
+          </p>
+          <div className="grid grid-cols-2 gap-2.5">
+            <Link
+              to="/pay"
+              className="flex items-center justify-center gap-1.5 rounded-xl border border-border/80 bg-secondary/50 px-3 py-2 text-[12.5px] font-medium text-foreground transition-colors hover:border-[var(--hg-hairline-strong)] hover:bg-secondary/90"
+            >
+              <CreditCard className="h-3.5 w-3.5 text-primary" />
+              <span>自助购买</span>
+            </Link>
+            <Link
+              to="/my"
+              className="flex items-center justify-center gap-1.5 rounded-xl border border-border/80 bg-secondary/50 px-3 py-2 text-[12.5px] font-medium text-foreground transition-colors hover:border-[var(--hg-hairline-strong)] hover:bg-secondary/90"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-primary" />
+              <span>用户中心</span>
+            </Link>
+          </div>
+        </div>
+
+        <div className="mt-5 flex items-center justify-center gap-2 text-[11.5px] text-muted-foreground">
           <span className="h-1.5 w-1.5 rounded-full bg-success" />
-          <span>仅限系统管理员访问 · 安全会话</span>
+          <span>管理员控制台 · 安全会话</span>
         </div>
       </div>
     </div>
