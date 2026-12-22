@@ -109,6 +109,15 @@ func TestPhase4EmbyInviteLibraryScopedLifecycle(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/Library/MediaFolders"):
 			_, _ = w.Write([]byte(`{"Items":[{"Id":"lib-movies","Name":"电影"},{"Id":"lib-tv","Name":"剧集"},{"Id":"lib-anime","Name":"动漫"}]}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/Users"):
+			mu.Lock()
+			existing := createdUsername
+			mu.Unlock()
+			if existing != "" {
+				_, _ = w.Write([]byte(`[{"Id":"emby-u-77","Name":"` + existing + `"}]`))
+			} else {
+				_, _ = w.Write([]byte(`[]`))
+			}
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/Users/New"):
 			mu.Lock()
 			createdUsername = r.URL.Query().Get("Name")
@@ -236,7 +245,7 @@ func TestPhase4EmbyInviteLibraryScopedLifecycle(t *testing.T) {
 		t.Fatalf("expected 410 Gone on second use, got %d: %s", recReg2.Code, recReg2.Body.String())
 	}
 
-	// 5. Policy failure rolls back Emby user & releases invite
+	// 5. Duplicate username must fail with 409 Conflict without consuming the invite
 	createBody2 := `{"expires_in_hours":24,"max_uses":1,"library_scope":"selected","allowed_library_ids":["lib-movies"]}`
 	recCreate2 := httptest.NewRecorder()
 	reqCreate2 := httptest.NewRequest(http.MethodPost, "/api/emby/invites", bytes.NewBufferString(createBody2))
@@ -250,6 +259,20 @@ func TestPhase4EmbyInviteLibraryScopedLifecycle(t *testing.T) {
 	}
 	_ = json.Unmarshal(recCreate2.Body.Bytes(), &createResp2)
 
+	dupReq := httptest.NewRequest(http.MethodPost, "/api/public/emby-invites/"+createResp2.InviteToken+"/register",
+		bytes.NewBufferString(`{"username":"Alice","password":"password123"}`))
+	dupReq.Header.Set("Content-Type", "application/json")
+	recDup := httptest.NewRecorder()
+	router.ServeHTTP(recDup, dupReq)
+	if recDup.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for duplicate username, got %d: %s", recDup.Code, recDup.Body.String())
+	}
+	unconsumedInv, _ := store.EmbyInvites.Get(store.DB, createResp2.Data.Code)
+	if unconsumedInv.UsedCount != 0 || !unconsumedInv.IsActive {
+		t.Fatalf("expected invite to remain unconsumed on duplicate username, got %+v", unconsumedInv)
+	}
+
+	// 6. Policy failure rolls back Emby user & releases invite
 	mu.Lock()
 	failPolicyOnce = true
 	mu.Unlock()

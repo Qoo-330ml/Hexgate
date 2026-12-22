@@ -48,36 +48,40 @@ func CheckUsernameAvailable(ctx context.Context, client EmbyClient, db *gorm.DB,
 		}
 	}
 	if db != nil {
-		var acctCount int64
-		if err := db.WithContext(ctx).Model(&database.EmbyUserAccount{}).
-			Where("LOWER(TRIM(emby_user_name)) = LOWER(?)", username).
-			Count(&acctCount).Error; err != nil {
-			return fmt.Errorf("检查本地账户记录失败: %w", err)
-		}
-		if acctCount > 0 {
-			return ErrUsernameAlreadyExists
+		if db.Migrator().HasTable(&database.EmbyUserAccount{}) {
+			var acctCount int64
+			if err := db.WithContext(ctx).Model(&database.EmbyUserAccount{}).
+				Where("LOWER(TRIM(emby_user_name)) = LOWER(?)", username).
+				Count(&acctCount).Error; err != nil {
+				return fmt.Errorf("检查本地账户记录失败: %w", err)
+			}
+			if acctCount > 0 {
+				return ErrUsernameAlreadyExists
+			}
 		}
 
-		now := time.Now()
-		orderQ := db.WithContext(ctx).Model(&database.PaymentOrder{}).
-			Where(
-				"product_type = ? AND LOWER(TRIM(emby_user_name)) = LOWER(?) AND ((pay_status = ? AND expires_at > ?) OR (pay_status = ? AND grant_status IN ?))",
-				ProductTypePlanNew,
-				username,
-				PayStatusUnpaid,
-				now,
-				PayStatusPaid,
-				[]string{GrantStatusNone, GrantStatusPending},
-			)
-		if exID := strings.TrimSpace(opts.ExcludeOrderID); exID != "" {
-			orderQ = orderQ.Where("order_id <> ?", exID)
-		}
-		var pendingCount int64
-		if err := orderQ.Count(&pendingCount).Error; err != nil {
-			return fmt.Errorf("检查在途开号订单失败: %w", err)
-		}
-		if pendingCount > 0 {
-			return ErrUsernameAlreadyExists
+		if db.Migrator().HasTable(&database.PaymentOrder{}) {
+			now := time.Now()
+			orderQ := db.WithContext(ctx).Model(&database.PaymentOrder{}).
+				Where(
+					"product_type = ? AND LOWER(TRIM(emby_user_name)) = LOWER(?) AND ((pay_status = ? AND expires_at > ?) OR (pay_status = ? AND grant_status IN ?))",
+					ProductTypePlanNew,
+					username,
+					PayStatusUnpaid,
+					now,
+					PayStatusPaid,
+					[]string{GrantStatusNone, GrantStatusPending},
+				)
+			if exID := strings.TrimSpace(opts.ExcludeOrderID); exID != "" {
+				orderQ = orderQ.Where("order_id <> ?", exID)
+			}
+			var pendingCount int64
+			if err := orderQ.Count(&pendingCount).Error; err != nil {
+				return fmt.Errorf("检查在途开号订单失败: %w", err)
+			}
+			if pendingCount > 0 {
+				return ErrUsernameAlreadyExists
+			}
 		}
 	}
 	if client == nil {
