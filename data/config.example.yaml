@@ -253,3 +253,21 @@ notification:
   serverchans: []
   wechat_work_apps: []
 
+
+payment:
+  enabled: false
+  provider: "xorpay"
+  support_contact: ""
+  xorpay:
+    aid: ""
+    app_secret: ""
+    pay_type: "alipay"
+    api_base: "https://xorpay.com"
+    notify_base_url: ""
+    default_expire_seconds: 1800
+    query_interval_seconds: 60
+  order_pending_limit: 3
+  rate_limit_per_ip_per_min: 10
+  min_amount_cents: 100
+  max_amount_cents: 100000
+  refund_enabled: true

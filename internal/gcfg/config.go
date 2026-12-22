@@ -39,6 +39,114 @@ type Config struct {
 	Notification NotificationConfig `yaml:"notification" json:"notification"`
 	Subscription SubscriptionConfig `yaml:"subscription,omitempty" json:"subscription,omitempty"`
 	HexPool      HexPoolConfig      `yaml:"hexpool,omitempty" json:"hexpool,omitempty"`
+	Payment      PaymentConfig      `yaml:"payment,omitempty" json:"payment,omitempty"`
+}
+
+// PaymentConfig configures user-facing cash payments and order risk limits.
+type PaymentConfig struct {
+	Enabled              bool                `yaml:"enabled" json:"enabled"`
+	Provider             string              `yaml:"provider,omitempty" json:"provider,omitempty"` // default: xorpay
+	SupportContact       string              `yaml:"support_contact,omitempty" json:"support_contact,omitempty"`
+	XorPay               PaymentXorPayConfig `yaml:"xorpay,omitempty" json:"xorpay,omitempty"`
+	OrderPendingLimit    int                 `yaml:"order_pending_limit,omitempty" json:"order_pending_limit,omitempty"`
+	RateLimitPerIPPerMin int                 `yaml:"rate_limit_per_ip_per_min,omitempty" json:"rate_limit_per_ip_per_min,omitempty"`
+	MinAmountCents       int64               `yaml:"min_amount_cents,omitempty" json:"min_amount_cents,omitempty"`
+	MaxAmountCents       int64               `yaml:"max_amount_cents,omitempty" json:"max_amount_cents,omitempty"`
+	RefundEnabled        bool                `yaml:"refund_enabled" json:"refund_enabled"`
+}
+
+type PaymentXorPayConfig struct {
+	AID                  string `yaml:"aid,omitempty" json:"aid,omitempty"`
+	AppSecret            string `yaml:"app_secret,omitempty" json:"app_secret,omitempty"`
+	PayType              string `yaml:"pay_type,omitempty" json:"pay_type,omitempty"` // alipay | native
+	APIBase              string `yaml:"api_base,omitempty" json:"api_base,omitempty"`
+	NotifyBaseURL        string `yaml:"notify_base_url,omitempty" json:"notify_base_url,omitempty"`
+	DefaultExpireSeconds int    `yaml:"default_expire_seconds,omitempty" json:"default_expire_seconds,omitempty"`
+	QueryIntervalSeconds int    `yaml:"query_interval_seconds,omitempty" json:"query_interval_seconds,omitempty"`
+}
+
+func (c PaymentConfig) EffectiveProvider() string {
+	p := strings.ToLower(strings.TrimSpace(c.Provider))
+	if p == "" {
+		return "xorpay"
+	}
+	return p
+}
+
+func (c PaymentConfig) EffectivePendingLimit() int {
+	if c.OrderPendingLimit <= 0 {
+		return 3
+	}
+	if c.OrderPendingLimit > 50 {
+		return 50
+	}
+	return c.OrderPendingLimit
+}
+
+func (c PaymentConfig) EffectiveRateLimitPerIP() int {
+	if c.RateLimitPerIPPerMin <= 0 {
+		return 10
+	}
+	if c.RateLimitPerIPPerMin > 300 {
+		return 300
+	}
+	return c.RateLimitPerIPPerMin
+}
+
+func (c PaymentConfig) EffectiveMinAmountCents() int64 {
+	if c.MinAmountCents <= 0 {
+		return 1
+	}
+	return c.MinAmountCents
+}
+
+func (c PaymentConfig) EffectiveMaxAmountCents() int64 {
+	if c.MaxAmountCents <= 0 {
+		return 100000 // Alipay single-order limit: 1000.00 CNY
+	}
+	return c.MaxAmountCents
+}
+
+func (c PaymentXorPayConfig) EffectivePayType() string {
+	t := strings.ToLower(strings.TrimSpace(c.PayType))
+	if t == "" {
+		return "alipay"
+	}
+	return t
+}
+
+func (c PaymentXorPayConfig) EffectiveAPIBase() string {
+	base := strings.TrimRight(strings.TrimSpace(c.APIBase), "/")
+	if base == "" {
+		return "https://xorpay.com"
+	}
+	return base
+}
+
+func (c PaymentXorPayConfig) EffectiveExpireSeconds() int {
+	if c.DefaultExpireSeconds <= 0 {
+		return 1800
+	}
+	if c.DefaultExpireSeconds < 300 {
+		return 300
+	}
+	if c.DefaultExpireSeconds > 7200 {
+		return 7200
+	}
+	return c.DefaultExpireSeconds
+}
+
+func (c PaymentXorPayConfig) EffectiveQueryIntervalSeconds() int {
+	if c.QueryIntervalSeconds <= 0 {
+		return 60
+	}
+	if c.QueryIntervalSeconds < 15 {
+		return 15
+	}
+	if c.QueryIntervalSeconds > 3600 {
+		return 3600
+	}
+	return c.QueryIntervalSeconds
 }
 
 // HexPoolConfig holds node-side settings for joining a private HexPool gateway.

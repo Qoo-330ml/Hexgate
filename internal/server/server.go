@@ -167,6 +167,8 @@ func Run(opts Options) {
 	reloadEmbySessionMonitor()
 	startSubscriptionWorker()
 	startHexPoolManager()
+	initEconomySubsystem()
+	initPaymentSubsystem()
 	go func() {
 		time.Sleep(5 * time.Second)
 		if latestCfg, loadErr := gcfg.Load(configPath); loadErr == nil && latestCfg != nil {
@@ -233,6 +235,8 @@ func Run(opts Options) {
 		}
 		stopSubscriptionWorker()
 		stopHexPoolManager()
+		stopPaymentSubsystem()
+		stopEconomySubsystem()
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutCancel()
 		_ = srv.Shutdown(shutCtx)

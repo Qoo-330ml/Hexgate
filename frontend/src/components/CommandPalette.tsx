@@ -4,7 +4,9 @@ import { useNavigate } from "react-router-dom"
 import {
   Bell,
   Cloud,
+  CreditCard,
   Download,
+  ExternalLink,
   Film,
   FolderOpen,
   Globe,
@@ -63,6 +65,7 @@ export default function CommandPalette({ open, onOpenChange, onOpenLinkSubmit }:
     return [
       { id: "nav-home", label: "总览", group: "工作台", icon: LayoutDashboard, keywords: "dashboard overview 首页 控制台", run: go("/") },
       { id: "nav-emby", label: "Emby 媒体（实时播放 · 用户）", group: "工作台", icon: Tv, keywords: "emby monitor users 监控 用户 活跃", run: go("/emby") },
+      { id: "nav-payments", label: "支付与订单控制台（套餐 / 流水 / 通道配置）", group: "工作台", icon: CreditCard, keywords: "pay payment order product xorpay refund 支付 订单 套餐 退款 通道 收款", run: go("/payments") },
       { id: "nav-discover", label: "资源订阅（追更 · 聚合搜索）", group: "媒体流", icon: Sparkles, keywords: "subscriptions 追更 订阅 搜索 补搜", run: go("/discover") },
       { id: "nav-pipeline", label: "媒体管线（STRM · 识别整理 · 上传）", group: "媒体流", icon: Workflow, keywords: "strm organizer upload 整理 上传 管线", run: go("/pipeline") },
       { id: "nav-downloaders", label: "下载器控制台（qBittorrent / Transmission 任务管理）", group: "媒体流", icon: Download, keywords: "downloader qbittorrent transmission torrent seed qb tr 下载器 种子 保种 限速", run: go("/downloaders") },
@@ -97,6 +100,28 @@ export default function CommandPalette({ open, onOpenChange, onOpenLinkSubmit }:
         run: () => {
           onOpenChange(false)
           setPlanDrawerOpen(true)
+        },
+      },
+      {
+        id: "act-public-pay",
+        label: "打开公开购买页（/pay）",
+        group: "快捷动作",
+        icon: ExternalLink,
+        keywords: "pay store shop checkout 购买 续费 开号 自助",
+        run: () => {
+          onOpenChange(false)
+          window.open("/pay", "_blank", "noopener,noreferrer")
+        },
+      },
+      {
+        id: "act-public-my",
+        label: "打开用户积分中心（/my）",
+        group: "快捷动作",
+        icon: Sparkles,
+        keywords: "my portal points checkin shop 个人中心 积分 签到 商城 红包",
+        run: () => {
+          onOpenChange(false)
+          window.open("/my", "_blank", "noopener,noreferrer")
         },
       },
       {

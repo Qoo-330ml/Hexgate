@@ -413,6 +413,9 @@ type EmbyUserAccount struct {
 	InviterEmbyUserID string     `gorm:"index;size:128" json:"inviter_emby_user_id"`
 	LastCheckinDate   string     `gorm:"size:10" json:"last_checkin_date"`
 	CheckinStreak     int        `gorm:"default:0" json:"checkin_streak"`
+	GraceDeductedDays int        `gorm:"default:0" json:"grace_deducted_days"`
+	GraceStartedAt    *time.Time `json:"grace_started_at,omitempty"`
+	PortalPassHash    string     `gorm:"size:256" json:"-"`
 	Cookie            string     `gorm:"type:text" json:"-"`
 	AccountName       string     `gorm:"size:128" json:"account_name"`
 	AccountUserID     string     `gorm:"size:128" json:"account_user_id"`
@@ -438,30 +441,111 @@ type EmbyUserBanState struct {
 
 func (EmbyUserBanState) TableName() string { return "emby_user_ban_states" }
 
-type EmbyPlaybackOrder struct {
-	OrderID         string     `gorm:"primaryKey;size:64" json:"order_id"`
-	EmbyUserID      string     `gorm:"index;size:128" json:"emby_user_id"`
-	EmbyUserName    string     `gorm:"size:128" json:"emby_user_name"`
-	OrderType       string     `gorm:"index;size:32" json:"order_type"`
-	PlanKey         string     `gorm:"size:32" json:"plan_key"`
-	PlanName        string     `gorm:"size:64" json:"plan_name"`
-	DurationDays    int        `json:"duration_days"`
-	AmountCents     int        `json:"amount_cents"`
-	PayType         string     `gorm:"size:32" json:"pay_type"`
-	Provider        string     `gorm:"size:32" json:"provider"`
-	ProviderOrderID string     `gorm:"size:128" json:"provider_order_id"`
-	Status          string     `gorm:"index;size:32" json:"status"`
-	PayURL          string     `gorm:"type:text" json:"pay_url,omitempty"`
-	QRCode          string     `gorm:"type:text" json:"qr_code,omitempty"`
-	NotifyRaw       string     `gorm:"type:text" json:"notify_raw,omitempty"`
-	LastError       string     `gorm:"type:text" json:"last_error,omitempty"`
-	CreatedAt       time.Time  `gorm:"autoCreateTime" json:"created_at"`
-	UpdatedAt       time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
-	PaidAt          *time.Time `json:"paid_at,omitempty"`
-	ExpiresAt       time.Time  `gorm:"index" json:"expires_at"`
+// PaymentProduct represents a cash-purchasable membership product displayed on /pay.
+type PaymentProduct struct {
+	ID                    string     `gorm:"primaryKey;size:64" json:"id"`
+	Name                  string     `gorm:"size:128;not null" json:"name"`
+	Description           string     `gorm:"type:text" json:"description"`
+	ProductType           string     `gorm:"index;size:32;not null" json:"product_type"` // plan_renew | permanent | plan_new | whitelist
+	PriceCents            int64      `gorm:"not null" json:"price_cents"`
+	Currency              string     `gorm:"size:8;default:CNY" json:"currency"`
+	DurationDays          int        `json:"duration_days"`
+	GroupID               string     `gorm:"size:64" json:"group_id"`
+	LibraryScope          string     `gorm:"size:16;default:all" json:"library_scope"` // all | selected
+	AllowedLibraryIDsJSON string     `gorm:"type:text" json:"allowed_library_ids_json"`
+	Badge                 string     `gorm:"size:32" json:"badge"`
+	FeaturesJSON          string     `gorm:"type:text" json:"features_json"`
+	Enabled               bool       `gorm:"index;default:true" json:"enabled"`
+	SortOrder             int        `gorm:"index;default:0" json:"sort_order"`
+	Stock                 int        `gorm:"default:0" json:"stock"`
+	Reserved              int        `gorm:"default:0" json:"reserved"`
+	Sold                  int        `gorm:"default:0" json:"sold"`
+	PerUserLimit          int        `gorm:"default:0" json:"per_user_limit"`
+	CreatedAt             time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt             time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+	DeletedAt             *time.Time `gorm:"index" json:"deleted_at,omitempty"`
 }
 
-func (EmbyPlaybackOrder) TableName() string { return "emby_playback_orders" }
+func (PaymentProduct) TableName() string { return "payment_products" }
+
+// PaymentOrder is the unified cash order table with orthogonal pay_status x grant_status.
+type PaymentOrder struct {
+	OrderID                 string `gorm:"primaryKey;size:64" json:"order_id"`
+	ProductID               string `gorm:"index;size:64;not null" json:"product_id"`
+	ProductName             string `gorm:"size:128;not null" json:"product_name"`
+	ProductType             string `gorm:"index;size:32;not null" json:"product_type"`
+	EntitlementSnapshotJSON string `gorm:"type:text" json:"entitlement_snapshot_json"`
+
+	EmbyUserID   string `gorm:"index;size:128" json:"emby_user_id"`
+	EmbyUserName string `gorm:"size:128" json:"emby_user_name"`
+
+	OriginalAmountCents int64  `gorm:"not null" json:"original_amount_cents"`
+	PointsUsed          int64  `gorm:"default:0" json:"points_used"`
+	PointsDiscountCents int64  `gorm:"default:0" json:"points_discount_cents"`
+	AmountCents         int64  `gorm:"not null" json:"amount_cents"`
+	CashbackGranules    int64  `gorm:"default:0" json:"cashback_granules"`
+	PointsHeld          bool   `gorm:"default:false" json:"points_held"`
+	RefundedCents       int64  `gorm:"default:0" json:"refunded_cents"`
+	Currency            string `gorm:"size:8;default:CNY" json:"currency"`
+	Provider            string `gorm:"index;size:32;not null" json:"provider"`
+	PayType             string `gorm:"size:32;not null" json:"pay_type"`
+	ProviderOrderID     string `gorm:"index;size:128" json:"provider_order_id"`
+	PayURL              string `gorm:"type:text" json:"pay_url,omitempty"`
+	QRCode              string `gorm:"type:text" json:"qr_code,omitempty"`
+
+	PayStatus       string `gorm:"index;size:24;not null" json:"pay_status"`   // unpaid | paid | expired | closed | partial_refunded | refunded
+	GrantStatus     string `gorm:"index;size:24;not null" json:"grant_status"` // none | pending | done | failed | revoked
+	GrantAttempts   int    `gorm:"default:0" json:"grant_attempts"`
+	GrantResultJSON string `gorm:"type:text" json:"grant_result_json"`
+	LastError       string `gorm:"type:text" json:"last_error,omitempty"`
+
+	QueryTokenHash         string `gorm:"uniqueIndex;size:64;not null" json:"-"`
+	ProvisioningPayloadEnc string `gorm:"type:text" json:"-"`
+	ClientIP               string `gorm:"index;size:64" json:"client_ip"`
+	VerifySource           string `gorm:"size:16" json:"verify_source"` // notify | query | admin
+	LatePayment            bool   `gorm:"default:false" json:"late_payment"`
+	StockReserved          bool   `gorm:"default:false" json:"stock_reserved"`
+
+	ExpiresAt time.Time  `gorm:"index;not null" json:"expires_at"`
+	PaidAt    *time.Time `gorm:"index" json:"paid_at,omitempty"`
+	GrantedAt *time.Time `json:"granted_at,omitempty"`
+	CreatedAt time.Time  `gorm:"autoCreateTime;index" json:"created_at"`
+	UpdatedAt time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (PaymentOrder) TableName() string { return "payment_orders" }
+
+// PaymentEvent stores immutable audit events for every order lifecycle transition.
+type PaymentEvent struct {
+	ID          uint      `gorm:"primaryKey" json:"id"`
+	OrderID     string    `gorm:"index;size:64;not null" json:"order_id"`
+	EventType   string    `gorm:"index;size:32;not null" json:"event_type"`
+	Actor       string    `gorm:"size:64" json:"actor"`
+	Message     string    `gorm:"type:text" json:"message"`
+	PayloadJSON string    `gorm:"type:text" json:"payload_json"`
+	CreatedAt   time.Time `gorm:"autoCreateTime;index" json:"created_at"`
+}
+
+func (PaymentEvent) TableName() string { return "payment_events" }
+
+// PaymentRefund tracks partial or full cash refunds initiated by admins.
+type PaymentRefund struct {
+	ID                string    `gorm:"primaryKey;size:64" json:"id"`
+	OrderID           string    `gorm:"index;size:64;not null" json:"order_id"`
+	Provider          string    `gorm:"size:32;not null" json:"provider"`
+	ProviderOrderID   string    `gorm:"index;size:128" json:"provider_order_id"`
+	AmountCents       int64     `gorm:"not null" json:"amount_cents"`
+	Status            string    `gorm:"index;size:24;not null" json:"status"` // pending | success | failed
+	RevokeEntitlement bool      `gorm:"default:true" json:"revoke_entitlement"`
+	RevokeResultJSON  string    `gorm:"type:text" json:"revoke_result_json"`
+	Reason            string    `gorm:"type:text" json:"reason"`
+	Operator          string    `gorm:"size:128" json:"operator"`
+	ProviderRaw       string    `gorm:"type:text" json:"provider_raw"`
+	CreatedAt         time.Time `gorm:"autoCreateTime;index" json:"created_at"`
+	UpdatedAt         time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (PaymentRefund) TableName() string { return "payment_refunds" }
 
 type EmbyUserGroup struct {
 	ID        string    `gorm:"primaryKey;size:64" json:"id"`
@@ -517,48 +601,14 @@ type WalletTransaction struct {
 	Type           string    `gorm:"index;size:32" json:"type"`
 	RelatedType    string    `gorm:"size:32" json:"related_type"`
 	RelatedID      string    `gorm:"index;size:128" json:"related_id"`
+	RelatedOrderID string    `gorm:"index;size:64" json:"related_order_id,omitempty"`
+	IdempotencyKey string    `gorm:"size:128" json:"idempotency_key,omitempty"`
 	Note           string    `gorm:"type:text" json:"note"`
 	Operator       string    `gorm:"size:128" json:"operator"`
 	CreatedAt      time.Time `gorm:"autoCreateTime;index" json:"created_at"`
 }
 
 func (WalletTransaction) TableName() string { return "wallet_transactions" }
-
-type ShopProduct struct {
-	ID            string     `gorm:"primaryKey;size:64" json:"id"`
-	Name          string     `gorm:"size:128" json:"name"`
-	Description   string     `gorm:"type:text" json:"description"`
-	ProductType   string     `gorm:"index;size:32" json:"product_type"`
-	PriceGranules int64      `json:"price_granules"`
-	DurationDays  int        `json:"duration_days"`
-	Enabled       bool       `gorm:"index;default:true" json:"enabled"`
-	SortOrder     int        `gorm:"index" json:"sort_order"`
-	Stock         int        `json:"stock"`
-	Sold          int        `json:"sold"`
-	CreatedAt     time.Time  `gorm:"autoCreateTime" json:"created_at"`
-	UpdatedAt     time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
-	DeletedAt     *time.Time `gorm:"index" json:"deleted_at,omitempty"`
-}
-
-func (ShopProduct) TableName() string { return "shop_products" }
-
-type ShopOrder struct {
-	OrderID       string     `gorm:"primaryKey;size:64" json:"order_id"`
-	EmbyUserID    string     `gorm:"index;size:128" json:"emby_user_id"`
-	EmbyUserName  string     `gorm:"size:128" json:"emby_user_name"`
-	ProductID     string     `gorm:"index;size:64" json:"product_id"`
-	ProductName   string     `gorm:"size:128" json:"product_name"`
-	ProductType   string     `gorm:"index;size:32" json:"product_type"`
-	PriceGranules int64      `json:"price_granules"`
-	DurationDays  int        `json:"duration_days"`
-	Status        string     `gorm:"index;size:32" json:"status"`
-	GrantResult   string     `gorm:"type:text" json:"grant_result"`
-	CreatedAt     time.Time  `gorm:"autoCreateTime;index" json:"created_at"`
-	UpdatedAt     time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
-	PaidAt        *time.Time `json:"paid_at,omitempty"`
-}
-
-func (ShopOrder) TableName() string { return "shop_orders" }
 
 type CheckinRecord struct {
 	ID             uint      `gorm:"primaryKey" json:"id"`
@@ -572,28 +622,6 @@ type CheckinRecord struct {
 
 func (CheckinRecord) TableName() string { return "checkin_records" }
 
-type WalletTopupOrder struct {
-	OrderID         string     `gorm:"primaryKey;size:64" json:"order_id"`
-	EmbyUserID      string     `gorm:"index;size:128" json:"emby_user_id"`
-	EmbyUserName    string     `gorm:"size:128" json:"emby_user_name"`
-	Granules        int64      `json:"granules"`
-	AmountCents     int        `json:"amount_cents"`
-	PayType         string     `gorm:"size:32" json:"pay_type"`
-	Provider        string     `gorm:"size:32" json:"provider"`
-	ProviderOrderID string     `gorm:"size:128" json:"provider_order_id"`
-	Status          string     `gorm:"index;size:32" json:"status"`
-	PayURL          string     `gorm:"type:text" json:"pay_url,omitempty"`
-	QRCode          string     `gorm:"type:text" json:"qr_code,omitempty"`
-	NotifyRaw       string     `gorm:"type:text" json:"notify_raw,omitempty"`
-	LastError       string     `gorm:"type:text" json:"last_error,omitempty"`
-	CreatedAt       time.Time  `gorm:"autoCreateTime" json:"created_at"`
-	UpdatedAt       time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
-	PaidAt          *time.Time `json:"paid_at,omitempty"`
-	ExpiresAt       time.Time  `gorm:"index" json:"expires_at"`
-}
-
-func (WalletTopupOrder) TableName() string { return "wallet_topup_orders" }
-
 type EconomySetting struct {
 	Key       string    `gorm:"primaryKey;size:64" json:"key"`
 	Value     string    `gorm:"type:text" json:"value"`
@@ -601,6 +629,88 @@ type EconomySetting struct {
 }
 
 func (EconomySetting) TableName() string { return "economy_settings" }
+
+// PointsShopItem defines an item redeemable with points in /my points shop.
+type PointsShopItem struct {
+	ID           string     `gorm:"primaryKey;size:64" json:"id"`
+	Name         string     `gorm:"size:128;not null" json:"name"`
+	Description  string     `gorm:"type:text" json:"description"`
+	ItemType     string     `gorm:"index;size:32;not null" json:"item_type"` // renew_days | ip_boost_temp | ip_boost_perm | group_trial | unban_pack | invite_code
+	CostGranules int64      `gorm:"not null" json:"cost_granules"`
+	DurationDays int        `gorm:"default:0" json:"duration_days"` // renew days or temp perk duration
+	IPDelta      int        `gorm:"default:0" json:"ip_delta"`      // IP concurrency delta for ip_boost_*
+	GroupID      string     `gorm:"size:64" json:"group_id"`        // target group for group_trial / invite_code
+	ValidDays    int        `gorm:"default:0" json:"valid_days"`    // account valid days for invite_code
+	Stock        int        `gorm:"default:0" json:"stock"`         // 0 = unlimited
+	Sold         int        `gorm:"default:0" json:"sold"`
+	PerUserLimit int        `gorm:"default:0" json:"per_user_limit"` // 0 = unlimited
+	Badge        string     `gorm:"size:32" json:"badge"`
+	FeaturesJSON string     `gorm:"type:text" json:"features_json"`
+	Enabled      bool       `gorm:"index;default:true" json:"enabled"`
+	SortOrder    int        `gorm:"index;default:0" json:"sort_order"`
+	CreatedAt    time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt    time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+	DeletedAt    *time.Time `gorm:"index" json:"deleted_at,omitempty"`
+}
+
+func (PointsShopItem) TableName() string { return "points_shop_items" }
+
+// PointsRedeemOrder records every points shop redemption and tracks temporary perk rollback.
+type PointsRedeemOrder struct {
+	ID                string     `gorm:"primaryKey;size:64" json:"id"`
+	EmbyUserID        string     `gorm:"index;size:128;not null" json:"emby_user_id"`
+	EmbyUserName      string     `gorm:"size:128" json:"emby_user_name"`
+	ItemID            string     `gorm:"index;size:64;not null" json:"item_id"`
+	ItemName          string     `gorm:"size:128;not null" json:"item_name"`
+	ItemType          string     `gorm:"index;size:32;not null" json:"item_type"`
+	CostGranules      int64      `gorm:"not null" json:"cost_granules"`
+	Status            string     `gorm:"index;size:24;not null" json:"status"` // done | active | reverted
+	ResultSummary     string     `gorm:"type:text" json:"result_summary"`
+	ResultJSON        string     `gorm:"type:text" json:"result_json"`
+	ExpiresAt         *time.Time `gorm:"index" json:"expires_at,omitempty"`
+	RevertedAt        *time.Time `json:"reverted_at,omitempty"`
+	RevertPayloadJSON string     `gorm:"type:text" json:"revert_payload_json,omitempty"`
+	CreatedAt         time.Time  `gorm:"autoCreateTime;index" json:"created_at"`
+	UpdatedAt         time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (PointsRedeemOrder) TableName() string { return "points_redeem_orders" }
+
+// PointsCoupon represents an admin password red packet or user-created points red packet.
+type PointsCoupon struct {
+	ID                string     `gorm:"primaryKey;size:64" json:"id"`
+	Code              string     `gorm:"uniqueIndex;size:64;not null" json:"code"`
+	Title             string     `gorm:"size:128;not null" json:"title"`
+	CreatorType       string     `gorm:"index;size:16;not null" json:"creator_type"` // admin | user
+	CreatorEmbyUserID string     `gorm:"index;size:128" json:"creator_emby_user_id,omitempty"`
+	CreatorName       string     `gorm:"size:128" json:"creator_name"`
+	SplitMode         string     `gorm:"size:16;default:fixed" json:"split_mode"` // fixed | random
+	TotalGranules     int64      `gorm:"not null" json:"total_granules"`
+	RemainingGranules int64      `gorm:"not null" json:"remaining_granules"`
+	FeeGranules       int64      `gorm:"default:0" json:"fee_granules"`
+	PerClaimGranules  int64      `gorm:"default:0" json:"per_claim_granules"`
+	MaxClaims         int        `gorm:"not null" json:"max_claims"`
+	ClaimedCount      int        `gorm:"default:0" json:"claimed_count"`
+	ExpiresAt         *time.Time `gorm:"index" json:"expires_at,omitempty"`
+	Enabled           bool       `gorm:"index;default:true" json:"enabled"`
+	Note              string     `gorm:"type:text" json:"note"`
+	CreatedAt         time.Time  `gorm:"autoCreateTime;index" json:"created_at"`
+	UpdatedAt         time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (PointsCoupon) TableName() string { return "points_coupons" }
+
+// PointsCouponClaim enforces one-claim-per-user per password red packet.
+type PointsCouponClaim struct {
+	ID             uint      `gorm:"primaryKey" json:"id"`
+	CouponID       string    `gorm:"uniqueIndex:idx_points_coupon_claim_unique;size:64;not null" json:"coupon_id"`
+	EmbyUserID     string    `gorm:"uniqueIndex:idx_points_coupon_claim_unique;index;size:128;not null" json:"emby_user_id"`
+	EmbyUserName   string    `gorm:"size:128" json:"emby_user_name"`
+	AmountGranules int64     `gorm:"not null" json:"amount_granules"`
+	CreatedAt      time.Time `gorm:"autoCreateTime;index" json:"created_at"`
+}
+
+func (PointsCouponClaim) TableName() string { return "points_coupon_claims" }
 
 const (
 	PendingDeletionStatusPending  = "pending"

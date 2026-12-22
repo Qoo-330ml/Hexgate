@@ -21,6 +21,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/emby"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
+	"github.com/Qoo-330ml/Hexgate/internal/payment"
 )
 
 var inviteUsernamePattern = regexp.MustCompile(`^[a-zA-Z0-9._\-\p{Han}]{2,40}$`)
@@ -461,51 +462,32 @@ func registerPublicEmbyInviteHandler(c *gin.Context) {
 	defer cancel()
 	embyClient := emby.NewClient(cfg.Emby.URL, cfg.Emby.APIKey)
 
-	createdUser, err := embyClient.CreateUser(ctx, username, password)
-	if err != nil {
-		_ = store.EmbyInvites.Release(store.DB, inv.Code)
-		c.JSON(http.StatusBadGateway, gin.H{"error": "创建 Emby 账号失败（用户名可能已存在）: " + err.Error()})
-		return
-	}
-
 	allowedIDs := parseJSONStringSlice(inv.AllowedLibraryIDsJSON)
 	allowedNames := parseJSONStringSlice(inv.AllowedLibraryNamesJSON)
-	enableAllFolders := strings.ToLower(strings.TrimSpace(inv.LibraryScope)) != "selected"
-	if err := embyClient.SetUserLibraryPolicy(ctx, createdUser.ID, enableAllFolders, allowedIDs); err != nil {
-		// 严格按库权限安全：策略写入失败则尝试回滚新建用户并释放邀请码，防止越权访问全库
-		_ = embyClient.DeleteUser(ctx, createdUser.ID)
+	prov, err := payment.ProvisionEmbyUser(ctx, embyClient, store.DB, store.EmbyUserAccounts, store.EmbyUserGroups, payment.ProvisionUserOptions{
+		Username:          username,
+		Password:          password,
+		LibraryScope:      inv.LibraryScope,
+		AllowedLibraryIDs: allowedIDs,
+		GroupID:           inv.GroupID,
+		ValidDays:         inv.AccountValidDays,
+		FixedExpiry:       inv.AccountExpiryDate,
+		InviterEmbyUserID: inv.InviterEmbyUserID,
+		OnPoolReload:      notifyRedir302PoolReload,
+	})
+	if err != nil {
 		_ = store.EmbyInvites.Release(store.DB, inv.Code)
-		c.JSON(http.StatusBadGateway, gin.H{"error": "写入媒体库权限失败，已安全回滚: " + err.Error()})
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
-
-	// 写入 Hexgate 本地账号与到期日期
-	var effectiveExpiry *time.Time
-	now := time.Now()
-	if inv.AccountExpiryDate != nil && !inv.AccountExpiryDate.IsZero() {
-		t := *inv.AccountExpiryDate
-		effectiveExpiry = &t
-	} else if inv.AccountValidDays > 0 {
-		t := now.AddDate(0, 0, inv.AccountValidDays)
-		effectiveExpiry = &t
-	}
-	if store.EmbyUserAccounts != nil {
-		if _, err := store.EmbyUserAccounts.UpsertLogin(store.DB, createdUser.ID, createdUser.Name); err == nil && effectiveExpiry != nil {
-			_ = store.EmbyUserAccounts.SetExpiry(store.DB, createdUser.ID, effectiveExpiry, false)
-		}
-	}
-	if strings.TrimSpace(inv.GroupID) != "" && store.EmbyUserGroups != nil {
-		if addErr := store.EmbyUserGroups.AddMember(store.DB, inv.GroupID, createdUser.ID); addErr == nil {
-			go notifyRedir302PoolReload()
-		}
-	}
-	_ = store.EmbyInvites.MarkInvitee(store.DB, inv.Code, createdUser.ID, createdUser.Name)
+	effectiveExpiry := prov.ExpiresAt
+	_ = store.EmbyInvites.MarkInvitee(store.DB, inv.Code, prov.UserID, prov.Username)
 
 	hexlog.New("success", "user", "user.invite_registered").
-		Narrative("新用户「%s」已通过邀请链接 %s 完成 Emby 注册（权限：%s）", createdUser.Name, inv.Code, inv.LibraryScope).
+		Narrative("新用户「%s」已通过邀请链接 %s 完成 Emby 注册（权限：%s）", prov.Username, inv.Code, inv.LibraryScope).
 		Group("注册信息",
-			hexlog.F("用户名", createdUser.Name),
-			hexlog.F("Emby ID", createdUser.ID),
+			hexlog.F("用户名", prov.Username),
+			hexlog.F("Emby ID", prov.UserID),
 			hexlog.F("邀请编号", inv.Code),
 			hexlog.F("媒体库范围", inv.LibraryScope),
 		).
@@ -513,9 +495,9 @@ func registerPublicEmbyInviteHandler(c *gin.Context) {
 	PublishServerEvent("emby", map[string]any{"event": "invite_registered"})
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":               fmt.Sprintf("账号「%s」注册成功", createdUser.Name),
-		"user_id":               createdUser.ID,
-		"username":              createdUser.Name,
+		"message":               fmt.Sprintf("账号「%s」注册成功", prov.Username),
+		"user_id":               prov.UserID,
+		"username":              prov.Username,
 		"emby_url":              strings.TrimRight(strings.TrimSpace(cfg.Emby.URL), "/"),
 		"library_scope":         inv.LibraryScope,
 		"allowed_library_names": allowedNames,

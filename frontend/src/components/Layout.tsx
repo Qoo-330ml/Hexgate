@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react"
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom"
 import {
+  CreditCard,
   FolderOpen,
   LayoutDashboard,
   Link2,
@@ -188,6 +189,20 @@ export default function Layout() {
             >
               <Link2 className="h-3.5 w-3.5" />
             </button>
+
+            <NavLink
+              to="/payments"
+              className={({ isActive }) =>
+                cn(
+                  "flex h-8 w-8 items-center justify-center rounded-full border border-border bg-card text-muted-foreground transition-colors hover:border-[var(--hg-hairline-strong)] hover:text-foreground",
+                  isActive && "border-primary/40 bg-[var(--color-surface-active)] text-primary"
+                )
+              }
+              title="支付与订单"
+              aria-label="支付与订单"
+            >
+              <CreditCard className="h-3.5 w-3.5" />
+            </NavLink>
 
             <NavLink
               to="/files"

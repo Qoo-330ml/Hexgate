@@ -31,6 +31,11 @@ function lazyWithReload<T extends React.ComponentType<unknown>>(loader: () => Pr
 const Layout = lazyWithReload(() => import("@/components/Layout"))
 const LoginPage = lazyWithReload(() => import("@/pages/Login"))
 const EmbyInviteRegisterPage = lazyWithReload(() => import("@/pages/EmbyInviteRegister"))
+const PayPage = lazyWithReload(() => import("@/pages/Pay"))
+const MyPortalPage = lazyWithReload(() => import("@/pages/MyPortal"))
+const PaymentAdminPage = lazyWithReload(() =>
+  import("@/pages/PaymentAdmin").then(mod => ({ default: () => <mod.default /> }))
+)
 const DashboardPage = lazyWithReload(() => import("@/pages/Dashboard"))
 const EmbyHub = lazyWithReload(() => import("@/pages/EmbyHub"))
 const DiscoverHub = lazyWithReload(() => import("@/pages/DiscoverHub"))
@@ -63,10 +68,14 @@ export default function App() {
           <Routes>
             <Route path="/login" element={<LoginPage />} />
             <Route path="/invite/:token" element={<EmbyInviteRegisterPage />} />
+            <Route path="/pay" element={<PayPage />} />
+            <Route path="/pay/order/:orderId" element={<PayPage />} />
+            <Route path="/my" element={<MyPortalPage />} />
             <Route path="/" element={<ProtectedRoute><Layout /></ProtectedRoute>}>
               {/* Unified macOS Sequoia Workspaces */}
               <Route index element={<DashboardPage />} />
               <Route path="emby" element={<EmbyHub />} />
+              <Route path="payments" element={<PaymentAdminPage />} />
               <Route path="discover" element={<DiscoverHub />} />
               <Route path="pipeline" element={<PipelineHub />} />
               <Route path="downloaders" element={<DownloaderConsolePage />} />

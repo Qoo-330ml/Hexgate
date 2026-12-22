@@ -38,8 +38,10 @@ func getConfig(c *gin.Context) {
 		return
 	}
 	normalizeGuestCookieBindings(cfg)
+	sanitized := *cfg
+	sanitized.Payment.XorPay.AppSecret = ""
 	writeConfigRevisionHeaders(c, rev)
-	c.JSON(http.StatusOK, gin.H{"data": cfg, "revision": rev})
+	c.JSON(http.StatusOK, gin.H{"data": &sanitized, "revision": rev})
 }
 
 func reloadCaddyConfig() {
@@ -99,6 +101,12 @@ func putConfig(c *gin.Context) {
 		return
 	}
 	normalizeGuestCookieBindings(&req.Data)
+	// Preserve existing payment config when full /api/config saves omit secret or payment block.
+	if existingCfg, loadErr := gcfg.Load(configPath); loadErr == nil && existingCfg != nil {
+		if strings.TrimSpace(req.Data.Payment.XorPay.AppSecret) == "" {
+			req.Data.Payment.XorPay.AppSecret = existingCfg.Payment.XorPay.AppSecret
+		}
+	}
 	// HexPool sharing scope is locked to configured 115 STRM task paths,
 	// and peer challenge-signing assistance is mandatory once HexPool is configured/enabled.
 	req.Data.HexPool.PublishDriver = ""
@@ -180,6 +188,7 @@ func afterConfigSaved(cfg gcfg.Config) {
 	reloadEmbyStrmWatcher()
 	reloadEmbySessionMonitor()
 	reloadHexPoolManager()
+	reloadPaymentSubsystem()
 	reloadCronScheduler()
 	reloadStrmLifeEventPoller()
 	reloadCaddyConfig()

@@ -75,6 +75,64 @@ func currentSession(c *gin.Context) (*sessionClaims, bool) {
 	return claims, ok
 }
 
+func parseUserBearerClaims(c *gin.Context) (*sessionClaims, bool) {
+	authHeader := strings.TrimSpace(c.GetHeader("Authorization"))
+	tokenStr, hasBearer := strings.CutPrefix(authHeader, "Bearer ")
+	tokenStr = strings.TrimSpace(tokenStr)
+	if !hasBearer || tokenStr == "" {
+		return nil, false
+	}
+	claims := &sessionClaims{}
+	token, err := jwt.ParseWithClaims(tokenStr, claims, func(token *jwt.Token) (interface{}, error) {
+		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
+			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
+		}
+		return jwtSecret, nil
+	})
+	if err != nil || !token.Valid {
+		return nil, false
+	}
+	if claims.Role != roleUser || strings.TrimSpace(claims.EmbyUserID) == "" {
+		return nil, false
+	}
+	return claims, true
+}
+
+func userAuthMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		claims, ok := parseUserBearerClaims(c)
+		if !ok {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "请先使用 Emby 账号登录个人中心"})
+			return
+		}
+		c.Set("user_session", claims)
+		c.Next()
+	}
+}
+
+func currentUserSession(c *gin.Context) (*sessionClaims, bool) {
+	value, ok := c.Get("user_session")
+	if !ok {
+		return nil, false
+	}
+	claims, ok := value.(*sessionClaims)
+	return claims, ok
+}
+
+func issueUserToken(embyUserID, embyUserName string) (string, time.Time, error) {
+	expiresAt := time.Now().Add(24 * time.Hour)
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, sessionClaims{
+		User:       embyUserName,
+		Role:       roleUser,
+		EmbyUserID: embyUserID,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(expiresAt),
+		},
+	})
+	tokenStr, err := token.SignedString(jwtSecret)
+	return tokenStr, expiresAt, err
+}
+
 func login(c *gin.Context) {
 	var req struct {
 		Username string `json:"username"`
