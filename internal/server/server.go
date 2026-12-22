@@ -94,6 +94,7 @@ func Run(opts Options) {
 	if err != nil {
 		logger.Fatalf("加载配置失败: %v", err)
 	}
+	seedWeChatWorkMenuSyncState(*config)
 
 	store, err = database.InitStore(database.Config{
 		DBPath: filepath.Join(filepath.Dir(configPath), "hexgate.db"),

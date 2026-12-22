@@ -16,7 +16,6 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
-	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
 )
 
@@ -192,11 +191,8 @@ func afterConfigSaved(cfg gcfg.Config) {
 	reloadCronScheduler()
 	reloadStrmLifeEventPoller()
 	reloadCaddyConfig()
-	if store != nil {
-		hexlog.New("success", "system", "config.saved").
-			Narrative("系统配置已保存并热生效").
-			Group("操作", hexlog.F("来源", "管理面板")).
-			Emit(store)
+	if logger != nil {
+		logger.Debugf("系统配置已保存并热生效")
 	}
 	syncWeChatWorkMenus(cfg)
 }
