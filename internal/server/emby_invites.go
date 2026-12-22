@@ -448,6 +448,26 @@ func registerPublicEmbyInviteHandler(c *gin.Context) {
 		return
 	}
 
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
+	defer cancel()
+	embyClient := emby.NewClient(cfg.Emby.URL, cfg.Emby.APIKey)
+
+	var reservedNames []string
+	if adminUser := strings.TrimSpace(cfg.Admin.User); adminUser != "" {
+		reservedNames = append(reservedNames, adminUser)
+	}
+	if err := payment.CheckUsernameAvailable(ctx, embyClient, store.DB, payment.CheckUsernameOptions{
+		Username:      username,
+		ReservedNames: reservedNames,
+	}); err != nil {
+		if errors.Is(err, payment.ErrUsernameAlreadyExists) {
+			c.JSON(http.StatusConflict, gin.H{"error": "该用户名已被占用，请更换其他用户名"})
+			return
+		}
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+
 	// 原子消费邀请名额（并发安全防重用）
 	if err := store.EmbyInvites.Consume(store.DB, inv.Code); err != nil {
 		if errors.Is(err, database.ErrInviteUnavailable) {
@@ -457,10 +477,6 @@ func registerPublicEmbyInviteHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "消费邀请名额失败"})
 		return
 	}
-
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
-	defer cancel()
-	embyClient := emby.NewClient(cfg.Emby.URL, cfg.Emby.APIKey)
 
 	allowedIDs := parseJSONStringSlice(inv.AllowedLibraryIDsJSON)
 	allowedNames := parseJSONStringSlice(inv.AllowedLibraryNamesJSON)
@@ -473,10 +489,16 @@ func registerPublicEmbyInviteHandler(c *gin.Context) {
 		ValidDays:         inv.AccountValidDays,
 		FixedExpiry:       inv.AccountExpiryDate,
 		InviterEmbyUserID: inv.InviterEmbyUserID,
+		ReservedNames:     reservedNames,
+		OnUserProvisioned: savePortalPassHash,
 		OnPoolReload:      notifyRedir302PoolReload,
 	})
 	if err != nil {
 		_ = store.EmbyInvites.Release(store.DB, inv.Code)
+		if errors.Is(err, payment.ErrUsernameAlreadyExists) {
+			c.JSON(http.StatusConflict, gin.H{"error": "该用户名已被占用，请更换其他用户名"})
+			return
+		}
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}

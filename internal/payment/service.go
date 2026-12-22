@@ -82,9 +82,10 @@ func (l *SlidingWindowLimiter) Allow(key string, now time.Time) bool {
 }
 
 type RuntimeConfig struct {
-	Payment       gcfg.PaymentConfig
-	NotifyBaseURL string
-	EmbyPublicURL string
+	Payment           gcfg.PaymentConfig
+	NotifyBaseURL     string
+	EmbyPublicURL     string
+	ReservedUsernames []string
 }
 
 type ServiceDeps struct {
@@ -345,19 +346,11 @@ func (s *Service) CreateOrder(ctx context.Context, in CreateOrderInput) (*Create
 		if len(password) < 6 || len(password) > 128 {
 			return nil, ErrPasswordInvalid
 		}
-		// Ensure no active pending new-account order for the same username.
-		if hasPending, err := s.deps.Store.HasActivePendingNewUsername(ctx, username, now); err == nil && hasPending {
-			return nil, ErrUsernameAlreadyExists
-		}
-		// Check Emby server for existing username.
-		users, err := embyClient.Users(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("检查 Emby 用户名可用性失败: %w", err)
-		}
-		for _, u := range users {
-			if strings.EqualFold(strings.TrimSpace(u.Name), username) {
-				return nil, ErrUsernameAlreadyExists
-			}
+		if err := CheckUsernameAvailable(ctx, embyClient, s.deps.Store.DB(), CheckUsernameOptions{
+			Username:      username,
+			ReservedNames: cfg.ReservedUsernames,
+		}); err != nil {
+			return nil, err
 		}
 		enc, err := EncryptProvisioningPayload(s.deps.ProvisionKey, ProvisioningPayload{
 			Username: username,

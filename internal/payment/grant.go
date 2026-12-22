@@ -25,6 +25,76 @@ type EmbyClient interface {
 	DeleteUser(ctx context.Context, userID string) error
 }
 
+// CheckUsernameOptions configures duplicate-username checks before creating a new Emby user.
+type CheckUsernameOptions struct {
+	Username       string
+	ExcludeOrderID string
+	ReservedNames  []string
+}
+
+// CheckUsernameAvailable verifies that username does not collide (case-insensitively) with:
+//  1. reserved names (e.g. Hexgate admin username),
+//  2. any known record in Hexgate's local emby_user_accounts table,
+//  3. any active unpaid or in-flight granting plan_new payment order (excluding ExcludeOrderID),
+//  4. any existing user currently on the Emby server.
+func CheckUsernameAvailable(ctx context.Context, client EmbyClient, db *gorm.DB, opts CheckUsernameOptions) error {
+	username := strings.TrimSpace(opts.Username)
+	if username == "" {
+		return ErrUsernameInvalid
+	}
+	for _, reserved := range opts.ReservedNames {
+		if r := strings.TrimSpace(reserved); r != "" && strings.EqualFold(r, username) {
+			return ErrUsernameAlreadyExists
+		}
+	}
+	if db != nil {
+		var acctCount int64
+		if err := db.WithContext(ctx).Model(&database.EmbyUserAccount{}).
+			Where("LOWER(TRIM(emby_user_name)) = LOWER(?)", username).
+			Count(&acctCount).Error; err != nil {
+			return fmt.Errorf("检查本地账户记录失败: %w", err)
+		}
+		if acctCount > 0 {
+			return ErrUsernameAlreadyExists
+		}
+
+		now := time.Now()
+		orderQ := db.WithContext(ctx).Model(&database.PaymentOrder{}).
+			Where(
+				"product_type = ? AND LOWER(TRIM(emby_user_name)) = LOWER(?) AND ((pay_status = ? AND expires_at > ?) OR (pay_status = ? AND grant_status IN ?))",
+				ProductTypePlanNew,
+				username,
+				PayStatusUnpaid,
+				now,
+				PayStatusPaid,
+				[]string{GrantStatusNone, GrantStatusPending},
+			)
+		if exID := strings.TrimSpace(opts.ExcludeOrderID); exID != "" {
+			orderQ = orderQ.Where("order_id <> ?", exID)
+		}
+		var pendingCount int64
+		if err := orderQ.Count(&pendingCount).Error; err != nil {
+			return fmt.Errorf("检查在途开号订单失败: %w", err)
+		}
+		if pendingCount > 0 {
+			return ErrUsernameAlreadyExists
+		}
+	}
+	if client == nil {
+		return errors.New("Emby 客户端未初始化")
+	}
+	users, err := client.Users(ctx)
+	if err != nil {
+		return fmt.Errorf("检查 Emby 用户名可用性失败: %w", err)
+	}
+	for _, u := range users {
+		if strings.EqualFold(strings.TrimSpace(u.Name), username) {
+			return ErrUsernameAlreadyExists
+		}
+	}
+	return nil
+}
+
 // ProvisionUserOptions describes a new Emby user to create with library policy,
 // local account metadata, expiry, and optional group membership.
 type ProvisionUserOptions struct {
@@ -38,6 +108,9 @@ type ProvisionUserOptions struct {
 	FixedExpiry       *time.Time
 	NeverExpires      bool
 	InviterEmbyUserID string
+	ExcludeOrderID    string
+	ReservedNames     []string
+	OnUserProvisioned func(ctx context.Context, userID, userName, password string)
 	OnPoolReload      func()
 }
 
@@ -64,6 +137,13 @@ func ProvisionEmbyUser(
 ) (*ProvisionUserResult, error) {
 	if client == nil {
 		return nil, errors.New("Emby 客户端未初始化")
+	}
+	if err := CheckUsernameAvailable(ctx, client, db, CheckUsernameOptions{
+		Username:       opts.Username,
+		ExcludeOrderID: opts.ExcludeOrderID,
+		ReservedNames:  opts.ReservedNames,
+	}); err != nil {
+		return nil, err
 	}
 	createdUser, err := client.CreateUser(ctx, opts.Username, opts.Password)
 	if err != nil {
@@ -107,6 +187,9 @@ func ProvisionEmbyUser(
 				_ = accountStore.SetExpiry(db, createdUser.ID, nil, true)
 			} else if effectiveExpiry != nil {
 				_ = accountStore.SetExpiry(db, createdUser.ID, effectiveExpiry, false)
+			}
+			if opts.OnUserProvisioned != nil && strings.TrimSpace(opts.Password) != "" {
+				opts.OnUserProvisioned(ctx, createdUser.ID, createdUser.Name, opts.Password)
 			}
 		}
 	}
@@ -154,14 +237,16 @@ type RevokeResult struct {
 }
 
 type GrantServiceDeps struct {
-	Store        *Store
-	AccountStore *database.EmbyUserAccountStore
-	GroupStore   *database.EmbyUserGroupStore
-	EmbyClientFn func() EmbyClient
-	ProvisionKey []byte
-	Economy      EconomyHooks
-	OnPoolReload func()
-	OnAlert      func(action, title, detail string)
+	Store             *Store
+	AccountStore      *database.EmbyUserAccountStore
+	GroupStore        *database.EmbyUserGroupStore
+	EmbyClientFn      func() EmbyClient
+	ProvisionKey      []byte
+	Economy           EconomyHooks
+	ReservedNamesFn   func() []string
+	OnUserProvisioned func(ctx context.Context, userID, userName, password string)
+	OnPoolReload      func()
+	OnAlert           func(action, title, detail string)
 }
 
 // GrantService executes idempotent entitlement fulfillment and refund revocation.
@@ -271,6 +356,10 @@ func (g *GrantService) fulfillPlanNew(ctx context.Context, ord *database.Payment
 	if days <= 0 {
 		days = 30
 	}
+	var reserved []string
+	if g.deps.ReservedNamesFn != nil {
+		reserved = g.deps.ReservedNamesFn()
+	}
 	prov, err := ProvisionEmbyUser(ctx, client, g.deps.Store.DB(), g.deps.AccountStore, g.deps.GroupStore, ProvisionUserOptions{
 		Username:          payload.Username,
 		Password:          payload.Password,
@@ -279,6 +368,9 @@ func (g *GrantService) fulfillPlanNew(ctx context.Context, ord *database.Payment
 		AllowedLibraryIDs: snap.AllowedLibraryIDs,
 		GroupID:           snap.GroupID,
 		ValidDays:         days,
+		ExcludeOrderID:    ord.OrderID,
+		ReservedNames:     reserved,
+		OnUserProvisioned: g.deps.OnUserProvisioned,
 		OnPoolReload:      g.deps.OnPoolReload,
 	})
 	if err != nil {

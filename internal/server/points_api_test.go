@@ -174,12 +174,13 @@ func TestPointsAndMyPortalEndToEnd(t *testing.T) {
 	key, _ := payment.DeriveProvisioningKey([]byte("points-test-key"))
 	econAdapter := &paymentEconomyAdapter{}
 	grantSvc := payment.NewGrantService(payment.GrantServiceDeps{
-		Store:        payStore,
-		AccountStore: st.EmbyUserAccounts,
-		GroupStore:   st.EmbyUserGroups,
-		EmbyClientFn: func() payment.EmbyClient { return fakeEmby },
-		ProvisionKey: key,
-		Economy:      econAdapter,
+		Store:             payStore,
+		AccountStore:      st.EmbyUserAccounts,
+		GroupStore:        st.EmbyUserGroups,
+		EmbyClientFn:      func() payment.EmbyClient { return fakeEmby },
+		ProvisionKey:      key,
+		Economy:           econAdapter,
+		OnUserProvisioned: savePortalPassHash,
 	})
 	paySvc := payment.NewService(resolvePaymentRuntimeConfig(cfg), payment.ServiceDeps{
 		Store:          payStore,
@@ -370,5 +371,38 @@ func TestPointsAndMyPortalEndToEnd(t *testing.T) {
 		Count(&rebateCnt).Error
 	if rebateCnt != 1 {
 		t.Fatalf("expected alice to receive 11-pt invite first-pay rebate, count=%d", rebateCnt)
+	}
+
+	// Verify a newly provisioned account (via /pay plan_new or invite register) immediately caches
+	// portal_pass_hash so it can still sign into /my via fallbackGraceBannedAuth if later grace-banned.
+	provRes, err := payment.ProvisionEmbyUser(context.Background(), fakeEmby, st.DB, st.EmbyUserAccounts, st.EmbyUserGroups, payment.ProvisionUserOptions{
+		Username:          "charlie_new",
+		Password:          "InitPass999",
+		LibraryScope:      "all",
+		ValidDays:         30,
+		OnUserProvisioned: savePortalPassHash,
+	})
+	if err != nil {
+		t.Fatalf("ProvisionEmbyUser failed: %v", err)
+	}
+	var charlieAcct database.EmbyUserAccount
+	if err := st.DB.Where("emby_user_id = ?", provRes.UserID).First(&charlieAcct).Error; err != nil {
+		t.Fatalf("load provisioned account: %v", err)
+	}
+	if strings.TrimSpace(charlieAcct.PortalPassHash) == "" {
+		t.Fatalf("expected portal_pass_hash to be populated upon provisioning")
+	}
+	// Simulate grace-exhausted ban without charlie ever having logged into /my beforehand.
+	_ = st.DB.Create(&database.EmbyUserBanState{
+		EmbyUserID:   provRes.UserID,
+		EmbyUserName: provRes.Username,
+		Active:       true,
+		Reason:       economy.BanReasonExpiredGrace,
+	}).Error
+	if uid, uname, ok := fallbackGraceBannedAuth(context.Background(), "charlie_new", "InitPass999"); !ok || uid != provRes.UserID || uname != "charlie_new" {
+		t.Fatalf("expected fallbackGraceBannedAuth to succeed for newly provisioned grace-banned user, got ok=%v uid=%s uname=%s", ok, uid, uname)
+	}
+	if _, _, ok := fallbackGraceBannedAuth(context.Background(), "charlie_new", "WrongPass"); ok {
+		t.Fatalf("expected fallbackGraceBannedAuth to reject wrong password")
 	}
 }

@@ -60,10 +60,15 @@ func resolvePaymentRuntimeConfig(cfg *gcfg.Config) payment.RuntimeConfig {
 	if notifyBase == "" {
 		notifyBase = normalizePublicBaseURL(cfg.System.Host)
 	}
+	var reserved []string
+	if adminUser := strings.TrimSpace(cfg.Admin.User); adminUser != "" {
+		reserved = append(reserved, adminUser)
+	}
 	return payment.RuntimeConfig{
-		Payment:       cfg.Payment,
-		NotifyBaseURL: notifyBase,
-		EmbyPublicURL: strings.TrimRight(strings.TrimSpace(cfg.Emby.URL), "/"),
+		Payment:           cfg.Payment,
+		NotifyBaseURL:     notifyBase,
+		EmbyPublicURL:     strings.TrimRight(strings.TrimSpace(cfg.Emby.URL), "/"),
+		ReservedUsernames: reserved,
 	}
 }
 
@@ -111,15 +116,27 @@ func initPaymentSubsystem() {
 	}
 
 	econAdapter := &paymentEconomyAdapter{}
+	reservedNamesFn := func() []string {
+		c, err := gcfg.Load(configPath)
+		if err != nil || c == nil {
+			return nil
+		}
+		if u := strings.TrimSpace(c.Admin.User); u != "" {
+			return []string{u}
+		}
+		return nil
+	}
 	grantSvc := payment.NewGrantService(payment.GrantServiceDeps{
-		Store:        payStore,
-		AccountStore: store.EmbyUserAccounts,
-		GroupStore:   store.EmbyUserGroups,
-		EmbyClientFn: embyFn,
-		ProvisionKey: key,
-		Economy:      econAdapter,
-		OnPoolReload: notifyRedir302PoolReload,
-		OnAlert:      alertFn,
+		Store:             payStore,
+		AccountStore:      store.EmbyUserAccounts,
+		GroupStore:        store.EmbyUserGroups,
+		EmbyClientFn:      embyFn,
+		ProvisionKey:      key,
+		Economy:           econAdapter,
+		ReservedNamesFn:   reservedNamesFn,
+		OnUserProvisioned: savePortalPassHash,
+		OnPoolReload:      notifyRedir302PoolReload,
+		OnAlert:           alertFn,
 	})
 	svc := payment.NewService(resolvePaymentRuntimeConfig(cfg), payment.ServiceDeps{
 		Store:          payStore,

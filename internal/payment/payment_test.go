@@ -937,3 +937,82 @@ func TestReconcilerAlertsOnExhaustedGrantAndFeeError(t *testing.T) {
 		t.Fatalf("expected fee_error & grant_exhausted alerts, got %v", alerts)
 	}
 }
+
+func TestCheckUsernameAvailableBlocksAllKnownDuplicates(t *testing.T) {
+	db := openTestPaymentDB(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	mockEmby := newMockEmbyClient()
+	mockEmby.users["u-emby-1"] = emby.User{ID: "u-emby-1", Name: "EmbyExisting"}
+
+	// Seed a local-only account record (not present in Emby live list) to verify local DB check.
+	if err := db.Create(&database.EmbyUserAccount{
+		EmbyUserID:   "u-local-1",
+		EmbyUserName: "LocalKnown",
+		Enabled:      true,
+	}).Error; err != nil {
+		t.Fatalf("seed local account: %v", err)
+	}
+
+	// Seed an active unpaid plan_new order and an in-flight paid/pending plan_new order.
+	if err := db.Create(&database.PaymentOrder{
+		OrderID: "HG_DUP_UNPAID", ProductID: "p_new", ProductName: "开号", ProductType: ProductTypePlanNew,
+		EmbyUserName: "PendingNewbie", AmountCents: 2000, OriginalAmountCents: 2000,
+		Currency: "CNY", Provider: "xorpay", PayType: "alipay", PayStatus: PayStatusUnpaid,
+		GrantStatus: GrantStatusNone, QueryTokenHash: "h_unpaid", ExpiresAt: now.Add(30 * time.Minute),
+		CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed unpaid plan_new: %v", err)
+	}
+	if err := db.Create(&database.PaymentOrder{
+		OrderID: "HG_DUP_GRANTING", ProductID: "p_new", ProductName: "开号", ProductType: ProductTypePlanNew,
+		EmbyUserName: "InFlightUser", AmountCents: 2000, OriginalAmountCents: 2000,
+		Currency: "CNY", Provider: "xorpay", PayType: "alipay", PayStatus: PayStatusPaid,
+		GrantStatus: GrantStatusPending, QueryTokenHash: "h_granting", ExpiresAt: now.Add(-time.Minute),
+		CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed granting plan_new: %v", err)
+	}
+
+	reserved := []string{"admin"}
+
+	cases := []struct {
+		name           string
+		username       string
+		excludeOrderID string
+		wantErr        error
+	}{
+		{"reserved admin case-insensitive", "Admin", "", ErrUsernameAlreadyExists},
+		{"emby server live user case-insensitive", "embyexisting", "", ErrUsernameAlreadyExists},
+		{"local emby_user_accounts case-insensitive", "localknown", "", ErrUsernameAlreadyExists},
+		{"active unpaid plan_new order", "pendingnewbie", "", ErrUsernameAlreadyExists},
+		{"in-flight granting plan_new order", "inflightuser", "", ErrUsernameAlreadyExists},
+		{"in-flight order excluded for self fulfillment", "inflightuser", "HG_DUP_GRANTING", nil},
+		{"brand new unused username", "FreshUser_42", "", nil},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckUsernameAvailable(ctx, mockEmby, db, CheckUsernameOptions{
+				Username:       tc.username,
+				ExcludeOrderID: tc.excludeOrderID,
+				ReservedNames:  reserved,
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("CheckUsernameAvailable(%q) = %v, want %v", tc.username, err, tc.wantErr)
+			}
+		})
+	}
+
+	// ProvisionEmbyUser itself must also refuse duplicates before invoking client.CreateUser.
+	if _, err := ProvisionEmbyUser(ctx, mockEmby, db, database.NewEmbyUserAccountStore(), database.NewEmbyUserGroupStore(), ProvisionUserOptions{
+		Username:      "localknown",
+		Password:      "Secret123",
+		LibraryScope:  "all",
+		ValidDays:     30,
+		ReservedNames: reserved,
+	}); !errors.Is(err, ErrUsernameAlreadyExists) {
+		t.Fatalf("expected ProvisionEmbyUser to reject duplicate local account, got %v", err)
+	}
+}
