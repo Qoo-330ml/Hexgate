@@ -277,7 +277,7 @@ func (s *Service) ListTransactions(ctx context.Context, userID, txType string, p
 	if err := q.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
-	var items []database.WalletTransaction
+	items := make([]database.WalletTransaction, 0)
 	if err := q.Order("created_at DESC, id DESC").Offset((page - 1) * pageSize).Limit(pageSize).Find(&items).Error; err != nil {
 		return nil, 0, err
 	}
@@ -320,12 +320,15 @@ func (s *Service) GetInflationStats(ctx context.Context) (*InflationStats, error
 	_ = db.Model(&database.EmbyUserBanState{}).Where("active = ? AND reason = ?", true, BanReasonExpiredGrace).Count(&st.GraceBannedUsers).Error
 	_ = db.Model(&database.PointsRedeemOrder{}).Where("status = ?", RedeemStatusActive).Count(&st.ActiveTempPerks).Error
 
-	var rows []TypeBreakdown
+	rows := make([]TypeBreakdown, 0)
 	_ = db.Model(&database.WalletTransaction{}).
 		Select("type, COUNT(*) AS count, COALESCE(SUM(amount_granules), 0) AS total_granules").
 		Group("type").
 		Order("ABS(COALESCE(SUM(amount_granules), 0)) DESC").
 		Scan(&rows).Error
+	if rows == nil {
+		rows = make([]TypeBreakdown, 0)
+	}
 	st.ByType = rows
 	return st, nil
 }

@@ -5,10 +5,12 @@ import {
   ChevronLeft,
   ChevronRight,
   Cloud,
-  Film,
+  CreditCard,
   Globe,
   Puzzle,
   Search,
+  Tv,
+  Workflow,
   type LucideIcon,
 } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
@@ -19,7 +21,12 @@ import { useUiModulePrefs } from "@/lib/uiModules"
 
 const ConfigPage = lazy(() => import("@/pages/Config"))
 const AccountPage = lazy(() => import("@/pages/Account"))
+const PipelineHub = lazy(() => import("@/pages/PipelineHub"))
 const PlaybackMonitorPage = lazy(() => import("@/pages/PlaybackMonitor"))
+const DirectCachePanel = lazy(() => import("@/pages/playback-monitor/DirectCachePanel"))
+const MediaSegmentsPanel = lazy(() => import("@/pages/emby/MediaSegmentsPanel"))
+const UserListPage = lazy(() => import("@/pages/UserList"))
+const PaymentAdminPage = lazy(() => import("@/pages/PaymentAdmin"))
 const SourcePluginsPanel = lazy(() => import("@/pages/subscriptions/SourcePluginsPanel"))
 const DownloadersPanel = lazy(() => import("@/pages/subscriptions/DownloadersPanel"))
 const PluginPackagesPanel = lazy(() => import("@/pages/settings/PluginPackagesPanel"))
@@ -37,7 +44,9 @@ function SettingsPanelFallback() {
 export type SettingsSectionId =
   | "general"
   | "storage"
+  | "pipeline"
   | "emby"
+  | "payment"
   | "extensions"
   | "notify"
 
@@ -68,12 +77,28 @@ const CATEGORIES: SettingsCategory[] = [
     keywords: "115 cookie 扫码 开放平台 openlist webdav qps 签到 秒传 同播 访客清理 存储池",
   },
   {
+    id: "pipeline",
+    label: "媒体管线",
+    subtitle: "STRM 生成、影视识别整理、上传监控与全局管线规则",
+    icon: Workflow,
+    color: "#14b8a6",
+    keywords: "pipeline strm organizer upload 媒体管线 管线 识别 整理 上传 监控 刮削 命名",
+  },
+  {
     id: "emby",
-    label: "Emby 与风控",
-    subtitle: "Emby 302 接入、预热、多 IP 并发与客户端风控规则",
-    icon: Film,
+    label: "Emby",
+    subtitle: "活跃审计、直链缓存、片头片尾、用户管理及接入与风控",
+    icon: Tv,
     color: "#24a159",
-    keywords: "emby 302 预热 删除联动 webhook 影子库 风控 ip 并发 客户端 白名单 monitor",
+    keywords: "emby 302 预热 删除联动 webhook 影子库 风控 ip 并发 客户端 白名单 monitor users 活跃 审计 直链 缓存 片头片尾 用户 邀请码",
+  },
+  {
+    id: "payment",
+    label: "支付与积分",
+    subtitle: "套餐商品、订单流水、积分运营与商城、对账上线与通道风控",
+    icon: CreditCard,
+    color: "#f59e0b",
+    keywords: "pay payment order product xorpay refund points checkin shop coupon airdrop reconcile 支付 订单 套餐 退款 通道 收款 积分 签到 商城 红包 空投 对账",
   },
   {
     id: "extensions",
@@ -95,7 +120,8 @@ const CATEGORIES: SettingsCategory[] = [
 
 function resolveSectionId(raw?: string): { id: SettingsSectionId; explicit: boolean; openHexPool?: boolean } {
   if (!raw) return { id: "general", explicit: false }
-  if (raw === "account" || raw === "pipeline") return { id: "general", explicit: true }
+  if (raw === "account") return { id: "general", explicit: true }
+  if (raw === "payments") return { id: "payment", explicit: true }
   if (raw === "hexpool") return { id: "extensions", explicit: true, openHexPool: true }
   const found = CATEGORIES.find(c => c.id === raw)
   return found ? { id: found.id, explicit: true } : { id: "general", explicit: false }
@@ -110,22 +136,68 @@ function GeneralSettingsCombined() {
   )
 }
 
+type EmbySettingsTab = "realtime" | "cache" | "segments" | "users" | "config"
+
+const EMBY_SETTINGS_TABS: { value: EmbySettingsTab; label: string }[] = [
+  { value: "realtime", label: "活跃与审计" },
+  { value: "cache", label: "直链缓存" },
+  { value: "segments", label: "片头片尾" },
+  { value: "users", label: "用户管理" },
+  { value: "config", label: "接入与风控" },
+]
+
+function parseEmbySettingsTab(raw: string | null | undefined): EmbySettingsTab {
+  if (raw === "cache") return "cache"
+  if (raw === "segments") return "segments"
+  if (raw === "users") return "users"
+  if (raw === "config" || raw === "rules") return "config"
+  return "realtime"
+}
+
 function EmbySettingsCombined() {
+  const [searchParams, setSearchParams] = useSearchParams()
+  const activeTab = parseEmbySettingsTab(searchParams.get("tab"))
+
+  const handleTabChange = (next: EmbySettingsTab) => {
+    setSearchParams({ tab: next }, { replace: true })
+  }
+
   return (
     <div className="space-y-5">
-      <ConfigPage
-        section="emby"
-        renderAfter={({ config, updateConfig, savedTick }) => (
-          <Suspense fallback={null}>
-            <PlaybackMonitorPage
-              mode="rules"
-              externalConfig={config}
-              onExternalUpdateConfig={updateConfig}
-              externalSavedTick={savedTick}
-            />
-          </Suspense>
+      <div className="min-w-0">
+        <SegmentedControl<EmbySettingsTab>
+          value={activeTab}
+          onChange={handleTabChange}
+          options={EMBY_SETTINGS_TABS}
+          className="w-fit max-w-full overflow-x-auto"
+        />
+      </div>
+
+      <Suspense fallback={<SettingsPanelFallback />}>
+        {activeTab === "realtime" ? (
+          <PlaybackMonitorPage mode="activity" />
+        ) : activeTab === "cache" ? (
+          <DirectCachePanel />
+        ) : activeTab === "segments" ? (
+          <MediaSegmentsPanel />
+        ) : activeTab === "users" ? (
+          <UserListPage embedded />
+        ) : (
+          <ConfigPage
+            section="emby"
+            renderAfter={({ config, updateConfig, savedTick }) => (
+              <Suspense fallback={null}>
+                <PlaybackMonitorPage
+                  mode="rules"
+                  externalConfig={config}
+                  onExternalUpdateConfig={updateConfig}
+                  externalSavedTick={savedTick}
+                />
+              </Suspense>
+            )}
+          />
         )}
-      />
+      </Suspense>
     </div>
   )
 }
@@ -301,7 +373,7 @@ export default function SettingsCenter() {
             type="text"
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
-            placeholder="搜索设置（如 115 / 风控 / TMDB / 通知）"
+            placeholder="搜索设置（如 115 / 管线 / Emby / 支付 / 通知）"
             className="h-10.5 w-full rounded-2xl border border-border bg-card pl-10 pr-4 text-[14px] text-foreground shadow-[var(--hg-shadow-card)] outline-none transition-all placeholder:text-muted-foreground focus:border-primary focus:ring-2 focus:ring-ring"
           />
         </div>
@@ -384,7 +456,7 @@ export default function SettingsCenter() {
         {/* Right Settings Stage */}
         <section
           className={cn(
-            "min-w-0 max-w-[980px] space-y-5",
+            "min-w-0 max-w-[1040px] space-y-5",
             !hasExplicitSection && !isSearching && "hidden lg:block"
           )}
         >
@@ -456,7 +528,9 @@ export default function SettingsCenter() {
               <Suspense fallback={<SettingsPanelFallback />}>
                 {activeId === "general" && <GeneralSettingsCombined />}
                 {activeId === "storage" && <AccountPage embedded />}
+                {activeId === "pipeline" && <PipelineHub embedded />}
                 {activeId === "emby" && <EmbySettingsCombined />}
+                {activeId === "payment" && <PaymentAdminPage embedded />}
                 {activeId === "extensions" && <ExtensionsSettingsCombined initialOpenHexPool={Boolean(resolved.openHexPool)} />}
                 {activeId === "notify" && <ConfigPage section="notification" />}
               </Suspense>

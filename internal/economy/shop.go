@@ -736,7 +736,7 @@ func (s *Service) ListRedeemOrders(ctx context.Context, userID, status string, p
 	if err := q.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
-	var items []database.PointsRedeemOrder
+	items := make([]database.PointsRedeemOrder, 0)
 	if err := q.Order("created_at DESC, id DESC").Offset((page - 1) * pageSize).Limit(pageSize).Find(&items).Error; err != nil {
 		return nil, 0, err
 	}

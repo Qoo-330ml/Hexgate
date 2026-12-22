@@ -1,5 +1,5 @@
 import { Suspense, lazy } from "react"
-import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom"
+import { BrowserRouter, Routes, Route, Navigate, useSearchParams } from "react-router-dom"
 import { getToken } from "@/lib/utils"
 import { ToastProvider } from "@/components/ui/toast"
 
@@ -33,17 +33,33 @@ const LoginPage = lazyWithReload(() => import("@/pages/Login"))
 const EmbyInviteRegisterPage = lazyWithReload(() => import("@/pages/EmbyInviteRegister"))
 const PayPage = lazyWithReload(() => import("@/pages/Pay"))
 const MyPortalPage = lazyWithReload(() => import("@/pages/MyPortal"))
-const PaymentAdminPage = lazyWithReload(() =>
-  import("@/pages/PaymentAdmin").then(mod => ({ default: () => <mod.default /> }))
-)
 const DashboardPage = lazyWithReload(() => import("@/pages/Dashboard"))
-const EmbyHub = lazyWithReload(() => import("@/pages/EmbyHub"))
 const DiscoverHub = lazyWithReload(() => import("@/pages/DiscoverHub"))
-const PipelineHub = lazyWithReload(() => import("@/pages/PipelineHub"))
 const FileManagerPage = lazyWithReload(() => import("@/pages/FileManager"))
 const DownloaderConsolePage = lazyWithReload(() => import("@/pages/DownloaderConsole"))
 const LogsPage = lazyWithReload(() => import("@/pages/Logs"))
 const SettingsCenter = lazyWithReload(() => import("@/pages/SettingsCenter"))
+
+function LegacyEmbyRedirect() {
+  const [searchParams] = useSearchParams()
+  const tab = searchParams.get("tab")
+  if (tab === "payments") {
+    return <Navigate to="/settings/payment" replace />
+  }
+  if (tab) {
+    return <Navigate to={`/settings/emby?tab=${encodeURIComponent(tab)}`} replace />
+  }
+  return <Navigate to="/settings/emby" replace />
+}
+
+function LegacyPipelineRedirect() {
+  const [searchParams] = useSearchParams()
+  const tab = searchParams.get("tab")
+  if (tab) {
+    return <Navigate to={`/settings/pipeline?tab=${encodeURIComponent(tab)}`} replace />
+  }
+  return <Navigate to="/settings/pipeline" replace />
+}
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   if (!getToken()) return <Navigate to="/login" replace />
@@ -74,10 +90,7 @@ export default function App() {
             <Route path="/" element={<ProtectedRoute><Layout /></ProtectedRoute>}>
               {/* Unified macOS Sequoia Workspaces */}
               <Route index element={<DashboardPage />} />
-              <Route path="emby" element={<EmbyHub />} />
-              <Route path="payments" element={<PaymentAdminPage />} />
               <Route path="discover" element={<DiscoverHub />} />
-              <Route path="pipeline" element={<PipelineHub />} />
               <Route path="downloaders" element={<DownloaderConsolePage />} />
               <Route path="downloaders/:instanceId" element={<DownloaderConsolePage />} />
               <Route path="files" element={<FileManagerPage />} />
@@ -86,13 +99,16 @@ export default function App() {
               <Route path="settings/:section" element={<SettingsCenter />} />
 
               {/* Legacy Route Redirects (100% Backwards Compatible) */}
-              <Route path="monitor" element={<Navigate to="/emby?tab=realtime" replace />} />
-              <Route path="users" element={<Navigate to="/emby?tab=users" replace />} />
+              <Route path="emby" element={<LegacyEmbyRedirect />} />
+              <Route path="pipeline" element={<LegacyPipelineRedirect />} />
+              <Route path="payments" element={<Navigate to="/settings/payment" replace />} />
+              <Route path="monitor" element={<Navigate to="/settings/emby?tab=realtime" replace />} />
+              <Route path="users" element={<Navigate to="/settings/emby?tab=users" replace />} />
               <Route path="subscriptions" element={<Navigate to="/discover?tab=subs" replace />} />
               <Route path="hexpool" element={<Navigate to="/settings/hexpool" replace />} />
-              <Route path="playback/strm" element={<Navigate to="/pipeline?tab=strm" replace />} />
-              <Route path="files/organizer" element={<Navigate to="/pipeline?tab=organizer" replace />} />
-              <Route path="upload" element={<Navigate to="/pipeline?tab=upload" replace />} />
+              <Route path="playback/strm" element={<Navigate to="/settings/pipeline?tab=strm" replace />} />
+              <Route path="files/organizer" element={<Navigate to="/settings/pipeline?tab=organizer" replace />} />
+              <Route path="upload" element={<Navigate to="/settings/pipeline?tab=upload" replace />} />
               <Route path="account" element={<Navigate to="/settings/storage" replace />} />
               <Route path="config" element={<Navigate to="/settings/general" replace />} />
               <Route path="about" element={<Navigate to="/settings/account" replace />} />

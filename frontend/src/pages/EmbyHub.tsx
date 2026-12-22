@@ -8,7 +8,6 @@ const PlaybackMonitorPage = lazy(() => import("@/pages/PlaybackMonitor"))
 const DirectCachePanel = lazy(() => import("@/pages/playback-monitor/DirectCachePanel"))
 const MediaSegmentsPanel = lazy(() => import("@/pages/emby/MediaSegmentsPanel"))
 const UserListPage = lazy(() => import("@/pages/UserList"))
-const PaymentAdminPage = lazy(() => import("@/pages/PaymentAdmin"))
 
 function EmbyTabFallback() {
   return (
@@ -19,14 +18,13 @@ function EmbyTabFallback() {
   )
 }
 
-type EmbyTab = "realtime" | "users" | "payments" | "cache" | "segments"
+type EmbyTab = "realtime" | "users" | "cache" | "segments"
 
 const EMBY_TAB_OPTIONS: { value: EmbyTab; label: string }[] = [
   { value: "realtime", label: "活跃与审计" },
   { value: "cache", label: "直链缓存" },
   { value: "segments", label: "片头片尾" },
   { value: "users", label: "用户管理" },
-  { value: "payments", label: "支付与订单" },
 ]
 
 export default function EmbyHub() {
@@ -36,13 +34,11 @@ export default function EmbyHub() {
   const tab: EmbyTab =
     rawTab === "users"
       ? "users"
-      : rawTab === "payments"
-        ? "payments"
-        : rawTab === "cache"
-          ? "cache"
-          : rawTab === "segments"
-            ? "segments"
-            : "realtime"
+      : rawTab === "cache"
+        ? "cache"
+        : rawTab === "segments"
+          ? "segments"
+          : "realtime"
 
   const setTab = (next: EmbyTab) => {
     setSearchParams({ tab: next }, { replace: true })
@@ -86,8 +82,6 @@ export default function EmbyHub() {
           <DirectCachePanel />
         ) : tab === "segments" ? (
           <MediaSegmentsPanel />
-        ) : tab === "payments" ? (
-          <PaymentAdminPage embedded />
         ) : (
           <UserListPage embedded />
         )}

@@ -847,7 +847,11 @@ func (s *Store) Stats(ctx context.Context, days int) (*PaymentStats, error) {
 		days = 365
 	}
 	since := time.Now().AddDate(0, 0, -days)
-	st := &PaymentStats{Days: days}
+	st := &PaymentStats{
+		Days:      days,
+		ByProduct: make([]ProductSalesStat, 0),
+		ByType:    make([]ProductTypeStat, 0),
+	}
 
 	paidStatuses := []string{PayStatusPaid, PayStatusPartialRefunded, PayStatusRefunded}
 
@@ -891,6 +895,9 @@ func (s *Store) Stats(ctx context.Context, days int) (*PaymentStats, error) {
 		Scan(&st.ByProduct).Error; err != nil {
 		return nil, err
 	}
+	if st.ByProduct == nil {
+		st.ByProduct = make([]ProductSalesStat, 0)
+	}
 	if err := s.db.WithContext(ctx).Model(&database.PaymentOrder{}).
 		Select("product_type, COUNT(*) AS paid_count, COALESCE(SUM(amount_cents), 0) AS gmv_cents").
 		Where("created_at >= ? AND pay_status IN ?", since, paidStatuses).
@@ -898,6 +905,9 @@ func (s *Store) Stats(ctx context.Context, days int) (*PaymentStats, error) {
 		Order("gmv_cents DESC").
 		Scan(&st.ByType).Error; err != nil {
 		return nil, err
+	}
+	if st.ByType == nil {
+		st.ByType = make([]ProductTypeStat, 0)
 	}
 	return st, nil
 }

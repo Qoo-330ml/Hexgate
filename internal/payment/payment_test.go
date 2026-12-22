@@ -1016,3 +1016,43 @@ func TestCheckUsernameAvailableBlocksAllKnownDuplicates(t *testing.T) {
 		t.Fatalf("expected ProvisionEmbyUser to reject duplicate local account, got %v", err)
 	}
 }
+
+func TestReconcileReportAndStatsEmptyDBSerializeNonNullArrays(t *testing.T) {
+	db := openTestPaymentDB(t)
+	st := NewStore(db)
+	ctx := context.Background()
+
+	report, err := st.BuildReconciliationReport(ctx, 7, time.Now())
+	if err != nil {
+		t.Fatalf("BuildReconciliationReport: %v", err)
+	}
+	rawReport, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("json.Marshal report: %v", err)
+	}
+	for _, needle := range []string{
+		`"stock_drifts":[]`,
+		`"failed_grants":[]`,
+		`"stuck_grants":[]`,
+		`"late_payments":[]`,
+		`"refund_issues":[]`,
+	} {
+		if !strings.Contains(string(rawReport), needle) {
+			t.Fatalf("expected %s in empty reconciliation report JSON, got %s", needle, string(rawReport))
+		}
+	}
+
+	stats, err := st.Stats(ctx, 7)
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	rawStats, err := json.Marshal(stats)
+	if err != nil {
+		t.Fatalf("json.Marshal stats: %v", err)
+	}
+	for _, needle := range []string{`"by_product":[]`, `"by_type":[]`} {
+		if !strings.Contains(string(rawStats), needle) {
+			t.Fatalf("expected %s in empty payment stats JSON, got %s", needle, string(rawStats))
+		}
+	}
+}

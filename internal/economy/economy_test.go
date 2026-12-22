@@ -2,8 +2,10 @@ package economy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -518,5 +520,20 @@ func TestPaymentHooksDiscountCashbackInviteRebateAndRefundClawback(t *testing.T)
 	// 150 (after hold) + 7 (ord_1 cb) + 10 (ord_2 cb) + 50 (refund pts) - 7 (ord_1 cb clawback) = 210
 	if buyBal != 210 {
 		t.Fatalf("expected buyer balance 210 after refund, got %d", buyBal)
+	}
+}
+
+func TestGetInflationStatsEmptyDBSerializesNonNullArrays(t *testing.T) {
+	svc, _, _, _ := newTestEconomyEnv(t)
+	st, err := svc.GetInflationStats(context.Background())
+	if err != nil {
+		t.Fatalf("GetInflationStats: %v", err)
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), `"by_type":[]`) {
+		t.Fatalf("expected non-null empty by_type array, got %s", string(raw))
 	}
 }

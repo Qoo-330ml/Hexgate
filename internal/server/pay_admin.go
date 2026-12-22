@@ -859,7 +859,7 @@ func getAdminPayReadinessHandler(c *gin.Context) {
 		checks = append(checks, payReadinessCheck{
 			Key: "emby_server", Title: "Emby 服务对接", Status: "fail",
 			Message:    "Emby 服务器地址或 API Key 未配置，支付成功后无法自动开号或续期",
-			ActionHint: "前往「设置 → Emby 与风控」完成 Emby 配置",
+			ActionHint: "前往「设置 → Emby → 接入与风控」完成 Emby 配置",
 		})
 	} else if liveProbe {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)

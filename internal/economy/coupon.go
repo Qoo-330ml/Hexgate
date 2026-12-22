@@ -482,7 +482,7 @@ func (s *Service) ListCoupons(ctx context.Context, creatorUserID string, limit i
 	if uid := strings.TrimSpace(creatorUserID); uid != "" {
 		q = q.Where("creator_emby_user_id = ?", uid)
 	}
-	var items []database.PointsCoupon
+	items := make([]database.PointsCoupon, 0)
 	if err := q.Order("created_at DESC").Limit(limit).Find(&items).Error; err != nil {
 		return nil, err
 	}

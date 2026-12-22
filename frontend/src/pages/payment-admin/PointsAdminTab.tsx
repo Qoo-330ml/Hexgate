@@ -141,8 +141,8 @@ export function PointsAdminTab({ groups }: PointsAdminTabProps) {
     setLoadingStats(true)
     try {
       const res = await fetchAdminPointsStats()
-      setStats(res.data)
-      setGraceWorker(res.grace_worker || null)
+      setStats(res?.data ?? null)
+      setGraceWorker(res?.grace_worker ?? null)
     } catch (err) {
       toast({ text: err instanceof Error ? err.message : "加载积分统计失败", variant: "error" })
     } finally {
@@ -560,7 +560,7 @@ export function PointsAdminTab({ groups }: PointsAdminTabProps) {
           {/* Breakdown by tx type */}
           <section className="rounded-[18px] border border-border bg-card p-5">
             <h2 className="mb-3 text-sm font-semibold">积分渠道分布汇总</h2>
-            {!stats || stats.by_type.length === 0 ? (
+            {!stats || (stats.by_type ?? []).length === 0 ? (
               <p className="py-6 text-center text-xs text-muted-foreground">暂无流水统计</p>
             ) : (
               <TableWrap>
@@ -573,7 +573,7 @@ export function PointsAdminTab({ groups }: PointsAdminTabProps) {
                     </TableRow>
                   </TableHead>
                   <tbody>
-                    {stats.by_type.map(row => (
+                    {(stats.by_type ?? []).map(row => (
                       <TableRow key={row.type}>
                         <TableCell className="text-xs font-medium">{getWalletTxTypeLabel(row.type)}</TableCell>
                         <TableCell className="font-mono text-xs">{row.count}</TableCell>

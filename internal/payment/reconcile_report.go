@@ -302,20 +302,24 @@ func (s *Store) InspectAnomalies(ctx context.Context, now time.Time) (ReconcileA
 	}
 
 	// 4. Refunds stuck in pending or failed in the last 30 days.
-	var refundIssues []database.PaymentRefund
+	refundIssues := make([]database.PaymentRefund, 0)
 	if err := s.db.WithContext(ctx).
 		Where("status IN ? AND created_at >= ?", []string{RefundStatusPending, RefundStatusFailed}, lateSince).
 		Order("created_at DESC").Limit(30).Find(&refundIssues).Error; err != nil {
 		return res, err
 	}
-	res.RefundIssues = refundIssues
+	if refundIssues != nil {
+		res.RefundIssues = refundIssues
+	}
 
 	// 5. Stock reservation drift check.
 	drifts, err := s.detectStockDrifts(ctx)
 	if err != nil {
 		return res, err
 	}
-	res.StockDrifts = drifts
+	if drifts != nil {
+		res.StockDrifts = drifts
+	}
 
 	res.TotalCount = len(res.FailedGrants) + len(res.StuckGrants) + len(res.RefundIssues) + len(res.StockDrifts)
 	return res, nil
@@ -327,7 +331,7 @@ func (s *Store) detectStockDrifts(ctx context.Context) ([]StockDriftItem, error)
 		return nil, err
 	}
 	if len(prods) == 0 {
-		return nil, nil
+		return make([]StockDriftItem, 0), nil
 	}
 
 	type reservedCountRow struct {
@@ -367,7 +371,7 @@ func (s *Store) detectStockDrifts(ctx context.Context) ([]StockDriftItem, error)
 
 // RepairStockReservations recalculates product.reserved from active unpaid orders with stock_reserved=true.
 func (s *Store) RepairStockReservations(ctx context.Context) ([]StockDriftItem, error) {
-	var repaired []StockDriftItem
+	repaired := make([]StockDriftItem, 0)
 	err := s.runTx(ctx, func(tx *gorm.DB) error {
 		drifts, err := (&Store{db: tx}).detectStockDrifts(ctx)
 		if err != nil {

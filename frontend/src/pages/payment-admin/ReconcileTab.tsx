@@ -30,7 +30,7 @@ import {
 import { useToast } from "@/lib/toast"
 import { cn } from "@/lib/utils"
 
-type PaymentTabKey = "overview" | "products" | "orders" | "reconcile" | "settings"
+type PaymentTabKey = "overview" | "products" | "orders" | "points" | "reconcile" | "settings"
 
 interface ReconcileTabProps {
   onOpenOrder: (orderId: string) => void
@@ -155,8 +155,16 @@ export function ReconcileTab({ onOpenOrder, onSwitchTab, onDataChanged }: Reconc
   const report = bundle?.report
   const reconciler = bundle?.reconciler ?? readiness?.reconciler
   const anomalies = report?.anomalies
+  const readinessChecks = readiness?.checks ?? []
+  const stockDrifts = anomalies?.stock_drifts ?? []
+  const failedGrants = anomalies?.failed_grants ?? []
+  const stuckGrants = anomalies?.stuck_grants ?? []
+  const refundIssues = anomalies?.refund_issues ?? []
+  const latePayments = anomalies?.late_payments ?? []
+  const dailyRows = report?.daily ?? []
+  const totals = report?.totals
   const webhookRatioWarning =
-    report && report.totals.paid_orders > 0 && report.totals.paid_by_query > 0
+    Boolean(totals && totals.paid_orders > 0 && totals.paid_by_query > 0)
 
   return (
     <div className="space-y-6">
@@ -221,7 +229,7 @@ export function ReconcileTab({ onOpenOrder, onSwitchTab, onDataChanged }: Reconc
           </div>
         ) : readiness ? (
           <div className="grid gap-2.5 md:grid-cols-2">
-            {readiness.checks.map(item => (
+            {readinessChecks.map(item => (
               <div
                 key={item.key}
                 className={cn(
@@ -279,12 +287,12 @@ export function ReconcileTab({ onOpenOrder, onSwitchTab, onDataChanged }: Reconc
             </div>
             <p className="text-xs text-muted-foreground">
               {reconciler?.last_run_at
-                ? `最近巡检：${formatDateTime(reconciler.last_run_at)}（耗时 ${reconciler.last_duration_ms}ms，累计 ${reconciler.run_count} 次；上次关闭 ${reconciler.last_summary.expired_closed} 单，补单 ${reconciler.last_summary.paid_recovered} 单，重试发放 ${reconciler.last_summary.grants_retried} 单）`
+                ? `最近巡检：${formatDateTime(reconciler.last_run_at)}（耗时 ${reconciler.last_duration_ms}ms，累计 ${reconciler.run_count} 次；上次关闭 ${reconciler.last_summary?.expired_closed ?? 0} 单，补单 ${reconciler.last_summary?.paid_recovered ?? 0} 单，重试发放 ${reconciler.last_summary?.grants_retried ?? 0} 单）`
                 : "定时自动回收超时预占库存、对在途单做主动查询补单并对失败发放执行退避重试。"}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {anomalies && anomalies.stock_drifts.length > 0 && (
+            {stockDrifts.length > 0 && (
               <Button
                 type="button"
                 variant="outline"
@@ -293,7 +301,7 @@ export function ReconcileTab({ onOpenOrder, onSwitchTab, onDataChanged }: Reconc
                 onClick={() => void handleRepairStock()}
               >
                 {repairingStock ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wrench className="h-3.5 w-3.5" />}
-                一键校准预占库存 ({anomalies.stock_drifts.length})
+                一键校准预占库存 ({stockDrifts.length})
               </Button>
             )}
             <Button
@@ -309,7 +317,7 @@ export function ReconcileTab({ onOpenOrder, onSwitchTab, onDataChanged }: Reconc
           </div>
         </div>
 
-        {anomalies && anomalies.total_count === 0 && anomalies.late_payments.length === 0 ? (
+        {anomalies && anomalies.total_count === 0 && latePayments.length === 0 ? (
           <div className="flex items-center gap-2.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-4 py-3 text-xs text-emerald-700 dark:text-emerald-300">
             <CheckCircle2 className="h-4 w-4 shrink-0" />
             当前无发放失败、发放卡死、退款失败或库存预占漂移，资金与权益状态一致。
@@ -317,13 +325,13 @@ export function ReconcileTab({ onOpenOrder, onSwitchTab, onDataChanged }: Reconc
         ) : anomalies ? (
           <div className="space-y-3">
             {/* Failed & stuck grants */}
-            {(anomalies.failed_grants.length > 0 || anomalies.stuck_grants.length > 0) && (
+            {(failedGrants.length > 0 || stuckGrants.length > 0) && (
               <div className="space-y-2">
                 <div className="text-xs font-semibold text-destructive">
-                  待人工干预的发放异常（{anomalies.failed_grants.length + anomalies.stuck_grants.length}）
+                  待人工干预的发放异常（{failedGrants.length + stuckGrants.length}）
                 </div>
                 <div className="space-y-1.5">
-                  {[...anomalies.failed_grants, ...anomalies.stuck_grants].map(item => (
+                  {[...failedGrants, ...stuckGrants].map(item => (
                     <div
                       key={item.order_id}
                       className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-xs"
@@ -351,13 +359,13 @@ export function ReconcileTab({ onOpenOrder, onSwitchTab, onDataChanged }: Reconc
             )}
 
             {/* Stock reservation drifts */}
-            {anomalies.stock_drifts.length > 0 && (
+            {stockDrifts.length > 0 && (
               <div className="space-y-2">
                 <div className="text-xs font-semibold text-amber-600 dark:text-amber-400">
-                  限量商品预占库存漂移（{anomalies.stock_drifts.length}）
+                  限量商品预占库存漂移（{stockDrifts.length}）
                 </div>
                 <div className="grid gap-2 sm:grid-cols-2">
-                  {anomalies.stock_drifts.map(d => (
+                  {stockDrifts.map(d => (
                     <div
                       key={d.product_id}
                       className="flex items-center justify-between rounded-xl border border-amber-500/30 bg-amber-500/5 px-3.5 py-2.5 text-xs"
@@ -376,13 +384,13 @@ export function ReconcileTab({ onOpenOrder, onSwitchTab, onDataChanged }: Reconc
             )}
 
             {/* Refund issues */}
-            {anomalies.refund_issues.length > 0 && (
+            {refundIssues.length > 0 && (
               <div className="space-y-2">
                 <div className="text-xs font-semibold text-destructive">
-                  退款异常记录（近 30 天：{anomalies.refund_issues.length}）
+                  退款异常记录（近 30 天：{refundIssues.length}）
                 </div>
                 <div className="space-y-1.5">
-                  {anomalies.refund_issues.map(rf => (
+                  {refundIssues.map(rf => (
                     <div
                       key={rf.id}
                       className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-xs"
@@ -403,13 +411,13 @@ export function ReconcileTab({ onOpenOrder, onSwitchTab, onDataChanged }: Reconc
             )}
 
             {/* Late payments notice */}
-            {anomalies.late_payments.length > 0 && (
+            {latePayments.length > 0 && (
               <div className="space-y-2">
                 <div className="text-xs font-semibold text-muted-foreground">
-                  过期后晚到款补发记录（近 30 天：{anomalies.late_payments.length}，仅留痕审计）
+                  过期后晚到款补发记录（近 30 天：{latePayments.length}，仅留痕审计）
                 </div>
                 <div className="space-y-1.5">
-                  {anomalies.late_payments.slice(0, 5).map(item => (
+                  {latePayments.slice(0, 5).map(item => (
                     <div
                       key={item.order_id}
                       className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-secondary/30 px-3.5 py-2 text-xs"
@@ -480,47 +488,47 @@ export function ReconcileTab({ onOpenOrder, onSwitchTab, onDataChanged }: Reconc
           </div>
         </div>
 
-        {webhookRatioWarning && (
+        {webhookRatioWarning && totals && (
           <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/8 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <div>
-              近 {days} 天共有 <strong>{report.totals.paid_by_query}</strong> 笔订单通过主动查询补单入账
-              （异步回调入账 {report.totals.paid_by_notify} 笔）。若回调占比偏低，请检查公网反代或防火墙是否拦截了{" "}
+              近 {days} 天共有 <strong>{totals.paid_by_query}</strong> 笔订单通过主动查询补单入账
+              （异步回调入账 {totals.paid_by_notify} 笔）。若回调占比偏低，请检查公网反代或防火墙是否拦截了{" "}
               <code className="font-mono">/api/public/pay/callback/xorpay</code>。
             </div>
           </div>
         )}
 
-        {report && (
+        {totals && (
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-[16px] border border-border bg-card px-4 py-3.5">
               <div className="text-xs text-muted-foreground">区间实收 GMV</div>
-              <div className="mt-1 font-mono text-xl font-bold">{formatYuan(report.totals.gmv_cents)}</div>
+              <div className="mt-1 font-mono text-xl font-bold">{formatYuan(totals.gmv_cents)}</div>
               <div className="mt-0.5 text-[11px] text-muted-foreground">
-                已付 {report.totals.paid_orders} / 创建 {report.totals.created_orders} 单
+                已付 {totals.paid_orders} / 创建 {totals.created_orders} 单
               </div>
             </div>
             <div className="rounded-[16px] border border-border bg-card px-4 py-3.5">
               <div className="text-xs text-muted-foreground">区间退款总额</div>
               <div className="mt-1 font-mono text-xl font-bold text-destructive">
-                {formatYuan(report.totals.refunded_cents)}
+                {formatYuan(totals.refunded_cents)}
               </div>
               <div className="mt-0.5 text-[11px] text-muted-foreground">按退款成功日期统计</div>
             </div>
             <div className="rounded-[16px] border border-border bg-card px-4 py-3.5">
               <div className="text-xs text-muted-foreground">区间净收入</div>
               <div className="mt-1 font-mono text-xl font-bold text-emerald-600 dark:text-emerald-400">
-                {formatYuan(report.totals.net_cents)}
+                {formatYuan(totals.net_cents)}
               </div>
               <div className="mt-0.5 text-[11px] text-muted-foreground">GMV 扣除已退款项</div>
             </div>
             <div className="rounded-[16px] border border-border bg-card px-4 py-3.5">
               <div className="text-xs text-muted-foreground">回调 vs 主动补单</div>
               <div className="mt-1 font-mono text-xl font-bold">
-                {report.totals.paid_by_notify} / {report.totals.paid_by_query}
+                {totals.paid_by_notify} / {totals.paid_by_query}
               </div>
               <div className="mt-0.5 text-[11px] text-muted-foreground">
-                完成发放 {report.totals.fulfilled_orders} · 延迟补付 {report.totals.late_payment_orders}
+                完成发放 {totals.fulfilled_orders} · 延迟补付 {totals.late_payment_orders}
               </div>
             </div>
           </div>
@@ -546,8 +554,8 @@ export function ReconcileTab({ onOpenOrder, onSwitchTab, onDataChanged }: Reconc
                     正在汇总按日对账数据…
                   </TableCell>
                 </TableRow>
-              ) : report && report.daily.length > 0 ? (
-                report.daily.map(row => {
+              ) : dailyRows.length > 0 ? (
+                dailyRows.map(row => {
                   const hasActivity = row.created_orders > 0 || row.paid_orders > 0 || row.refunded_cents > 0
                   return (
                     <TableRow key={row.date} className={cn(!hasActivity && "opacity-55")}>

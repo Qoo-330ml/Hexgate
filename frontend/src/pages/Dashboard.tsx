@@ -336,7 +336,7 @@ export default function DashboardPage() {
             Caddy <span className="font-mono font-medium text-foreground">{status?.caddy || "检测中"}</span>
           </Link>
           <Link
-            to="/emby"
+            to="/settings/emby"
             className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs text-muted-foreground shadow-[var(--hg-shadow-card)] transition-colors hover:border-[var(--hg-hairline-strong)] hover:text-foreground"
           >
             <span className={`h-2 w-2 rounded-full ${embyStats?.available ? "bg-success" : "bg-muted-foreground"}`} />
@@ -382,7 +382,7 @@ export default function DashboardPage() {
                   {sessions.length}
                 </span>
               </div>
-              <Link to="/emby" className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline">
+              <Link to="/settings/emby" className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline">
                 进入 Emby <ArrowRight className="h-3 w-3" />
               </Link>
             </div>

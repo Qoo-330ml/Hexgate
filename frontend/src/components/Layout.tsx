@@ -1,7 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react"
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom"
 import {
-  CreditCard,
   FolderOpen,
   LayoutDashboard,
   Link2,
@@ -11,8 +10,6 @@ import {
   Settings,
   Sparkles,
   Sun,
-  Tv,
-  Workflow,
 } from "lucide-react"
 import { apiFetch, applyTheme, applyUiTheme, cn } from "@/lib/utils"
 import { normalizeTheme, type ProfileData } from "@/lib/config"
@@ -83,12 +80,9 @@ export default function Layout() {
   const navItems = useMemo<DockNavItem[]>(() => {
     return [
       { to: "/", label: "总览", shortLabel: "总览", icon: LayoutDashboard, end: true, mobilePrimary: true },
-      { to: "/pipeline", label: "媒体管线", shortLabel: "管线", icon: Workflow, mobilePrimary: true },
       ...(modulePrefs.subscriptions
         ? [{ to: "/discover", label: "订阅", shortLabel: "订阅", icon: Sparkles, mobilePrimary: true }]
         : []),
-      { to: "/emby", label: "Emby", shortLabel: "Emby", icon: Tv, mobilePrimary: true },
-      { to: "/payments", label: "支付", shortLabel: "支付", icon: CreditCard, mobilePrimary: false },
       { to: "/settings", label: "设置", shortLabel: "设置", icon: Settings, mobilePrimary: true },
     ]
   }, [modulePrefs.subscriptions])
@@ -190,20 +184,6 @@ export default function Layout() {
             >
               <Link2 className="h-3.5 w-3.5" />
             </button>
-
-            <NavLink
-              to="/payments"
-              className={({ isActive }) =>
-                cn(
-                  "flex md:hidden h-8 w-8 items-center justify-center rounded-full border border-border bg-card text-muted-foreground transition-colors hover:border-[var(--hg-hairline-strong)] hover:text-foreground",
-                  isActive && "border-primary/40 bg-[var(--color-surface-active)] text-primary"
-                )
-              }
-              title="支付与订单"
-              aria-label="支付与订单"
-            >
-              <CreditCard className="h-3.5 w-3.5" />
-            </NavLink>
 
             <NavLink
               to="/files"
