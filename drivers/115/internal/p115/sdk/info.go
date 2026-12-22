@@ -1,5 +1,7 @@
 package sdk
 
+import "encoding/json"
+
 // GetInfo get space info and login device info.
 func (c *Pan115Client) GetInfo() (InfoData, error) {
 	result := InfoResponse{}
@@ -23,7 +25,21 @@ type InfoResponse struct {
 type InfoData struct {
 	SpaceInfo        SpaceInfo        `json:"space_info"`
 	LoginDevicesInfo LoginDevicesInfo `json:"login_devices_info"`
-	ImeiInfo         bool             `json:"imei_info"`
+	ImeiInfo         json.RawMessage  `json:"imei_info"`
+}
+
+func (d *InfoData) UnmarshalJSON(b []byte) error {
+	if isPHPEmptyObjectToken(b) {
+		*d = InfoData{}
+		return nil
+	}
+	type infoDataAlias InfoData
+	var aux infoDataAlias
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	*d = InfoData(aux)
+	return nil
 }
 
 type TotalSize struct {
@@ -47,6 +63,20 @@ type SpaceInfo struct {
 	AllUse    UseSize    `json:"all_use"`
 }
 
+func (s *SpaceInfo) UnmarshalJSON(b []byte) error {
+	if isPHPEmptyObjectToken(b) {
+		*s = SpaceInfo{}
+		return nil
+	}
+	type spaceInfoAlias SpaceInfo
+	var aux spaceInfoAlias
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	*s = SpaceInfo(aux)
+	return nil
+}
+
 type LastDevice struct {
 	IP       string `json:"ip"`
 	Device   string `json:"device"`
@@ -55,6 +85,20 @@ type LastDevice struct {
 	Os       string `json:"os"`
 	City     string `json:"city"`
 	Utime    int    `json:"utime"`
+}
+
+func (l *LastDevice) UnmarshalJSON(b []byte) error {
+	if isPHPEmptyObjectToken(b) {
+		*l = LastDevice{}
+		return nil
+	}
+	type lastDeviceAlias LastDevice
+	var aux lastDeviceAlias
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	*l = LastDevice(aux)
+	return nil
 }
 
 type Device struct {
@@ -73,4 +117,18 @@ type Device struct {
 type LoginDevicesInfo struct {
 	Last LastDevice `json:"last"`
 	List []Device   `json:"list"`
+}
+
+func (l *LoginDevicesInfo) UnmarshalJSON(b []byte) error {
+	if isPHPEmptyObjectToken(b) {
+		*l = LoginDevicesInfo{}
+		return nil
+	}
+	type loginDevicesInfoAlias LoginDevicesInfo
+	var aux loginDevicesInfoAlias
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	*l = LoginDevicesInfo(aux)
+	return nil
 }

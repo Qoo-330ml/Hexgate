@@ -1,8 +1,23 @@
+export type TransferFallbackPolicy = "fallback_main" | "strict_no_main"
+export type PublicPoolScope = "" | "all" | "groups"
+
+export interface BoundEmbyUser {
+  id: string
+  name: string
+}
+
+export interface BoundEmbyGroup {
+  id: string
+  name: string
+}
+
 export interface CookieEntry {
   name: string
   enabled: boolean
   cookie: string
   load_balance_enabled?: boolean
+  public_pool_scope?: PublicPoolScope
+  public_pool_groups?: BoundEmbyGroup[]
   owner_emby_user_id?: string
   owner_emby_user_name?: string
   personal_transfer_enabled?: boolean
@@ -10,11 +25,7 @@ export interface CookieEntry {
   guest_cleanup_low?: number
   guest_cleanup_high?: number
   bound_emby_users?: BoundEmbyUser[]
-}
-
-export interface BoundEmbyUser {
-  id: string
-  name: string
+  bound_emby_groups?: BoundEmbyGroup[]
 }
 
 export interface Open115Entry {
@@ -288,7 +299,7 @@ export interface ProfileData {
 export type ThemeMode = "system" | "light" | "dark"
 export type UiTheme = "default"
 
-export type ConfigValue = string | number | boolean | string[] | CookieEntry[] | Open115Entry[] | PluginInstance[] | StrmTask[] | UploadTask[] | FileManagerRoot[] | BarkNotification[] | WebhookNotification[] | ServerChanNotification[] | WeChatWorkAppNotification[] | EmailNotification | unknown[]
+export type ConfigValue = string | number | boolean | string[] | BoundEmbyUser[] | BoundEmbyGroup[] | Record<string, string> | CookieEntry[] | Open115Entry[] | PluginInstance[] | StrmTask[] | UploadTask[] | FileManagerRoot[] | BarkNotification[] | WebhookNotification[] | ServerChanNotification[] | WeChatWorkAppNotification[] | EmailNotification | unknown[]
 
 type OrganizerTaskConfig = Record<string, unknown>
 type ConfigInput = Partial<ConfigData> & {
@@ -349,6 +360,10 @@ export interface ConfigData {
     sign_in_enabled: boolean
     transfer_mode: string
     instant_transfer_dir: string
+    transfer_fallback_policy: TransferFallbackPolicy
+    group_fallback_policies: Record<string, TransferFallbackPolicy>
+    direct_main_emby_users: BoundEmbyUser[]
+    direct_main_emby_groups: BoundEmbyGroup[]
     coplay_copy_enabled: boolean
     coplay_copy_dir: string
     coplay_session_ttl: number
@@ -575,6 +590,10 @@ export const defaultConfig: ConfigData = {
     sign_in_enabled: true,
     transfer_mode: "on",
     instant_transfer_dir: "/Hexgate",
+    transfer_fallback_policy: "fallback_main",
+    group_fallback_policies: {},
+    direct_main_emby_users: [],
+    direct_main_emby_groups: [],
     coplay_copy_enabled: false,
     coplay_copy_dir: "同播复制缓存",
     coplay_session_ttl: 14400,
@@ -722,13 +741,31 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       qps: data?.cookies?.qps ?? defaultConfig.cookies.qps,
       download_qps: data?.cookies?.download_qps ?? defaultConfig.cookies.download_qps,
       sign_in_enabled: data?.cookies?.sign_in_enabled ?? defaultConfig.cookies.sign_in_enabled,
-      transfer_mode: "on",
+      transfer_mode: data?.cookies?.transfer_mode === "off" ? "off" : "on",
       instant_transfer_dir: data?.cookies?.instant_transfer_dir ?? defaultConfig.cookies.instant_transfer_dir,
+      transfer_fallback_policy: data?.cookies?.transfer_fallback_policy === "strict_no_main" ? "strict_no_main" : "fallback_main",
+      group_fallback_policies: Object.fromEntries(
+        Object.entries(data?.cookies?.group_fallback_policies ?? {})
+          .filter(([k]) => Boolean(k.trim()))
+          .map(([k, v]) => [k.trim(), v === "strict_no_main" ? "strict_no_main" : "fallback_main"]),
+      ),
+      direct_main_emby_users: Array.isArray(data?.cookies?.direct_main_emby_users)
+        ? data.cookies.direct_main_emby_users.filter(u => Boolean(u?.id))
+        : [],
+      direct_main_emby_groups: Array.isArray(data?.cookies?.direct_main_emby_groups)
+        ? data.cookies.direct_main_emby_groups.filter(g => Boolean(g?.id))
+        : [],
       coplay_copy_enabled: data?.cookies?.coplay_copy_enabled ?? defaultConfig.cookies.coplay_copy_enabled,
       coplay_copy_dir: data?.cookies?.coplay_copy_dir ?? defaultConfig.cookies.coplay_copy_dir,
       coplay_session_ttl: data?.cookies?.coplay_session_ttl ?? defaultConfig.cookies.coplay_session_ttl,
       main_cookies: data.cookies?.main_cookies?.map(e => ({ ...defaultCookieEntry, ...e })) ?? [],
-      guest_cookies: data.cookies?.guest_cookies?.map(e => ({ ...defaultCookieEntry, ...e })) ?? [],
+      guest_cookies: data.cookies?.guest_cookies?.map(e => ({
+        ...defaultCookieEntry,
+        ...e,
+        public_pool_scope: e.public_pool_scope === "groups" ? "groups" : (e.public_pool_scope === "all" ? "all" : ""),
+        public_pool_groups: Array.isArray(e.public_pool_groups) ? e.public_pool_groups.filter(g => Boolean(g?.id)) : [],
+        bound_emby_groups: Array.isArray(e.bound_emby_groups) ? e.bound_emby_groups.filter(g => Boolean(g?.id)) : [],
+      })) ?? [],
     },
     open_platform: {
       ...((data?.open_platform ?? {}) as Record<string, unknown>),

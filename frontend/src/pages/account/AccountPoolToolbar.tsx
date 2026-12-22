@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { ChevronDown, Loader2, LogIn, PlugZap, Plus, RefreshCw } from "lucide-react"
+import { ChevronDown, Loader2, LogIn, Play, PlugZap, Plus, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { SegmentedControl } from "@/components/ui/segmented-control"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
@@ -16,12 +16,15 @@ type AccountPoolToolbarProps = {
   mainOnlineCount: number
   mainTotalCount: number
   guestGroupCount: number
+  playableVipGuestCount: number
+  ineligibleGuestCount: number
   onlineSlotCount: number
   totalSlotCount: number
   refreshingAll: boolean
   signingInAll: boolean
   storageMeta: StoragePoolMeta
   storageInstanceCount: number
+  onOpenSimulator: () => void
   onRefreshAll115: () => void
   onSignInAll: () => void
   onAddGuestCookie: () => void
@@ -39,12 +42,15 @@ export function AccountPoolToolbar({
   mainOnlineCount,
   mainTotalCount,
   guestGroupCount,
+  playableVipGuestCount,
+  ineligibleGuestCount,
   onlineSlotCount,
   totalSlotCount,
   refreshingAll,
   signingInAll,
   storageMeta,
   storageInstanceCount,
+  onOpenSimulator,
   onRefreshAll115,
   onSignInAll,
   onAddGuestCookie,
@@ -83,11 +89,17 @@ export function AccountPoolToolbar({
         <div className="hidden items-center gap-1.5 pl-1 text-xs text-muted-foreground tabular-nums sm:flex">
           {activePoolTab === "115" ? (
             <>
-              <span>主号 <strong className="font-semibold text-foreground">{mainOnlineCount}/{mainTotalCount}</strong> Cookie</span>
+              <span>主号 <strong className="font-semibold text-foreground">{mainOnlineCount}/{mainTotalCount}</strong></span>
               <span>·</span>
-              <span>独立小号 <strong className="font-semibold text-foreground">{guestGroupCount}</strong></span>
-              <span>·</span>
-              <span>轮询槽位 <strong className="font-semibold text-foreground">{onlineSlotCount}/{totalSlotCount}</strong></span>
+              <span>可播 VIP <strong className="font-semibold text-success">{playableVipGuestCount}</strong>/{guestGroupCount}</span>
+              {ineligibleGuestCount > 0 && (
+                <>
+                  <span>·</span>
+                  <span className="text-destructive">不可播 <strong className="font-semibold">{ineligibleGuestCount}</strong></span>
+                </>
+              )}
+              <span className="hidden md:inline">·</span>
+              <span className="hidden md:inline">槽位 <strong className="font-semibold text-foreground">{onlineSlotCount}/{totalSlotCount}</strong></span>
             </>
           ) : (
             <>
@@ -105,6 +117,15 @@ export function AccountPoolToolbar({
         {embedded && <AutoSaveStatus status={autoSaveStatus} />}
         {activePoolTab === "115" ? (
           <>
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={onOpenSimulator}
+              className="h-7 border-primary/30 bg-primary/8 px-2.5 text-[11.5px] font-medium text-primary hover:bg-primary/15"
+            >
+              <Play className="h-3 w-3" />
+              路由模拟
+            </Button>
             <Button
               variant="outline"
               size="xs"

@@ -495,7 +495,9 @@ func registerPublicEmbyInviteHandler(c *gin.Context) {
 		}
 	}
 	if strings.TrimSpace(inv.GroupID) != "" && store.EmbyUserGroups != nil {
-		_ = store.EmbyUserGroups.AddMember(store.DB, inv.GroupID, createdUser.ID)
+		if addErr := store.EmbyUserGroups.AddMember(store.DB, inv.GroupID, createdUser.ID); addErr == nil {
+			go notifyRedir302PoolReload()
+		}
 	}
 	_ = store.EmbyInvites.MarkInvitee(store.DB, inv.Code, createdUser.ID, createdUser.Name)
 

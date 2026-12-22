@@ -20,6 +20,7 @@ type MainAccountCardProps = {
   mainCookies: CookieEntry[]
   info: AccountInfoData | null
   loading: boolean
+  directMainCount?: number
   onRenamePrimary: (name: string) => void
   onRefreshInfo: () => void
   onAddAndScan: () => void
@@ -37,6 +38,7 @@ const MainAccountCard = memo(function MainAccountCard({
   mainCookies,
   info,
   loading,
+  directMainCount = 0,
   onRenamePrimary,
   onRefreshInfo,
   onAddAndScan,
@@ -73,14 +75,14 @@ const MainAccountCard = memo(function MainAccountCard({
   }
 
   return (
-    <div className="overflow-hidden rounded-2xl border border-border/80 bg-card shadow-xs transition-all hover:border-border hover:shadow-sm">
-      <div className="grid grid-cols-1 items-center gap-4 px-4 py-3.5 lg:grid-cols-[minmax(215px,1.15fr)_minmax(195px,1fr)_auto]">
+    <div className="overflow-hidden rounded-2xl border border-border/80 bg-card shadow-xs transition-all hover:border-border">
+      <div className="grid grid-cols-1 items-center gap-3 px-3.5 py-2.5 lg:grid-cols-[minmax(215px,1.2fr)_minmax(185px,1fr)_auto]">
         {/* Identity */}
-        <div className="flex min-w-0 items-center gap-3">
+        <div className="flex min-w-0 items-center gap-2.5">
           {info?.face ? (
-            <img src={info.face} alt="" loading="lazy" decoding="async" className="h-9 w-9 shrink-0 rounded-xl border border-border/60 object-cover" />
+            <img src={info.face} alt="" loading="lazy" decoding="async" className="h-8 w-8 shrink-0 rounded-lg border border-border/60 object-cover" />
           ) : (
-            <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-primary text-[13px] font-bold tracking-tight text-primary-foreground">
+            <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-primary text-[12px] font-bold tracking-tight text-primary-foreground">
               115
             </div>
           )}
@@ -121,6 +123,11 @@ const MainAccountCard = memo(function MainAccountCard({
               }`}>
                 {activeCount}/{totalCount} 在线
               </span>
+              {directMainCount > 0 && (
+                <span className="inline-flex h-[18px] items-center rounded-full border border-primary/25 bg-primary/8 px-2 text-[10px] font-semibold text-primary tabular-nums">
+                  P0 直连 {directMainCount}
+                </span>
+              )}
             </div>
             <div className="mt-0.5 flex items-center gap-1.5 truncate text-[11.5px] text-muted-foreground">
               <span className="truncate">
@@ -208,9 +215,9 @@ const MainAccountCard = memo(function MainAccountCard({
       )}
 
       {/* Bottom Multi-Cookie Slot Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 bg-muted/35 px-4 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 bg-muted/30 px-3.5 py-1.5">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-          <span className="mr-0.5 text-[11px] font-semibold text-muted-foreground">多端轮询 Cookie</span>
+          <span className="mr-0.5 text-[10.5px] font-semibold text-muted-foreground">多端槽位</span>
           {mainCookies.map((slot, si) => {
             const hasVal = Boolean(slot.cookie?.trim())
             const slotUID = extract115UserID(slot.cookie)

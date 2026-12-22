@@ -1,6 +1,7 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import {
+  classify115VipStatus,
   detectDistinctCookieUIDs,
   detectDuplicateSSOEntConflicts,
   extract115SSOEnt,
@@ -11,10 +12,12 @@ import {
   isEmbyUserBoundElsewhere,
   maskCookiePreview,
   resolveAccountInfoForIndices,
+  simulateTransferRoute,
   summarize115PoolCapacity,
 } from "./cookieUtils.ts"
-import type { CookieEntry } from "../../lib/config.ts"
+import type { ConfigData, CookieEntry } from "../../lib/config.ts"
 import type { AccountInfoData } from "../../features/account/types.ts"
+import type { EmbyUserGroup } from "./types.ts"
 
 function mkCookie(partial: Partial<CookieEntry>): CookieEntry {
   return {
@@ -148,5 +151,112 @@ describe("cookieUtils multi-cookie helpers", () => {
     const reordered = [cookieB, cookieA]
     assert.equal(resolveAccountInfoForIndices("guest_cookies", [0], cache, reordered)?.user_name, "UserB")
     assert.equal(resolveAccountInfoForIndices("guest_cookies", [1], cache, reordered)?.user_name, "UserA")
+  })
+
+  it("classifies 115 VIP playability accurately and excludes free/expired guests from playable pool", () => {
+    const nowMs = Date.UTC(2026, 5, 10)
+    const nowSec = Math.floor(nowMs / 1000)
+
+    assert.equal(classify115VipStatus(null, nowMs).kind, "unknown")
+    assert.equal(classify115VipStatus(null, nowMs).playable, true)
+
+    assert.equal(
+      classify115VipStatus({ user_name: "Free", face: "", level_name: "普通用户", expire: 0, total_size: 100, used_size: 10 }, nowMs).playable,
+      false,
+    )
+    assert.equal(
+      classify115VipStatus({ user_name: "Expired", face: "", level_name: "VIP", expire: nowSec - 60, total_size: 100, used_size: 10 }, nowMs).kind,
+      "vip_expired",
+    )
+    assert.equal(
+      classify115VipStatus({ user_name: "Soon", face: "", level_name: "超级VIP", expire: nowSec + 3 * 86400, total_size: 100, used_size: 10 }, nowMs).kind,
+      "vip_expiring",
+    )
+    assert.equal(
+      classify115VipStatus({ user_name: "Forever", face: "", level_name: "永久VIP", expire: 0, total_size: 100, used_size: 10 }, nowMs).kind,
+      "vip_forever",
+    )
+  })
+
+  it("simulates P0 -> P1 -> P2 -> P3a -> P3b -> P4 routing with VIP gate and group fallback override", () => {
+    const nowMs = Date.UTC(2026, 5, 10)
+    const futureExp = Math.floor(nowMs / 1000) + 30 * 86400
+
+    const cookies: ConfigData["cookies"] = {
+      cache_ttl: 1800,
+      sticky_ttl: 14400,
+      qps: 0.8,
+      download_qps: 1,
+      sign_in_enabled: true,
+      transfer_mode: "on",
+      instant_transfer_dir: "/Hexgate",
+      transfer_fallback_policy: "strict_no_main",
+      group_fallback_policies: {
+        grp_family: "fallback_main",
+      },
+      direct_main_emby_users: [{ id: "u_admin", name: "Admin" }],
+      direct_main_emby_groups: [],
+      coplay_copy_enabled: false,
+      coplay_copy_dir: "同播复制缓存",
+      coplay_session_ttl: 14400,
+      main_cookies: [mkCookie({ name: "主号", enabled: true, cookie: "UID=9000_A1; CID=m1" })],
+      guest_cookies: [
+        // P1 bound to u_alice but FREE user -> must be skipped by VIP gate!
+        mkCookie({
+          name: "免费小号",
+          enabled: true,
+          cookie: "UID=2001_A1; CID=g1",
+          bound_emby_users: [{ id: "u_alice", name: "Alice" }],
+        }),
+        // P2 bound to grp_family (VIP)
+        mkCookie({
+          name: "家人组VIP",
+          enabled: true,
+          cookie: "UID=2002_A1; CID=g2",
+          bound_emby_groups: [{ id: "grp_family", name: "家人组" }],
+        }),
+        // P3a group public pool for grp_friends (VIP)
+        mkCookie({
+          name: "朋友组公共VIP",
+          enabled: true,
+          cookie: "UID=2003_A1; CID=g3",
+          load_balance_enabled: true,
+          public_pool_scope: "groups",
+          public_pool_groups: [{ id: "grp_friends", name: "朋友组" }],
+        }),
+      ],
+    }
+
+    const infos: Record<string, AccountInfoData> = {
+      "uid:2001": { user_id: 2001, user_name: "Free", face: "", level_name: "普通用户", expire: 0, total_size: 100, used_size: 10 },
+      "uid:2002": { user_id: 2002, user_name: "FamVIP", face: "", level_name: "超级VIP", expire: futureExp, total_size: 100, used_size: 10 },
+      "uid:2003": { user_id: 2003, user_name: "FrdVIP", face: "", level_name: "VIP", expire: futureExp, total_size: 100, used_size: 10 },
+    }
+    const groups: EmbyUserGroup[] = [
+      { id: "grp_family", name: "家人组", members: ["u_alice"] },
+      { id: "grp_friends", name: "朋友组", members: ["u_bob"] },
+    ]
+    const guestGroups = groupGuestCookieEntries(cookies.guest_cookies)
+
+    // P0 direct main
+    const rAdmin = simulateTransferRoute({ embyUserID: "u_admin", embyUserName: "Admin", cookies, guestGroups, cookieAccountInfos: infos, embyGroups: groups, nowMs })
+    assert.equal(rAdmin.tier, "P0")
+    assert.equal(rAdmin.outcome, "main")
+
+    // Alice: P1 free skipped -> falls through to P2 家人组VIP
+    const rAlice = simulateTransferRoute({ embyUserID: "u_alice", embyUserName: "Alice", cookies, guestGroups, cookieAccountInfos: infos, embyGroups: groups, nowMs })
+    assert.equal(rAlice.tier, "P2")
+    assert.equal(rAlice.outcome, "guest")
+    assert.equal(rAlice.steps.find(s => s.tier === "P1")?.status, "skip")
+
+    // Bob: hits P3a 朋友组公共VIP
+    const rBob = simulateTransferRoute({ embyUserID: "u_bob", embyUserName: "Bob", cookies, guestGroups, cookieAccountInfos: infos, embyGroups: groups, nowMs })
+    assert.equal(rBob.tier, "P3a")
+    assert.equal(rBob.outcome, "guest")
+
+    // Stranger: no P3b public-all -> P4 global strict_no_main blocks playback
+    const rStranger = simulateTransferRoute({ embyUserID: "u_stranger", embyUserName: "Stranger", cookies, guestGroups, cookieAccountInfos: infos, embyGroups: groups, nowMs })
+    assert.equal(rStranger.tier, "P4")
+    assert.equal(rStranger.outcome, "blocked")
   })
 })

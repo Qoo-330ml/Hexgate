@@ -7,14 +7,18 @@ import {
   loadAccountInfoCache,
   saveAccountInfoCache,
 } from "@/features/account/accountUtils"
-import type { CookieTarget, CookieType, EmbyUserAccount, SignInResult } from "./types"
+import type { CookieTarget, CookieType, EmbyUserAccount, EmbyUserGroup, SignInResult } from "./types"
 import {
+  classify115VipStatus,
   extract115UserID,
   formatScannedCookieName,
+  getBoundEmbyGroups,
   getBoundEmbyUsers,
   getCookieInfoKey,
   getCookieLabel,
   getCookieStableInfoKey,
+  getGuestPoolMode,
+  getPublicPoolGroups,
   groupGuestCookieEntries,
   inferCookieAppLabel,
   isSlotActive,
@@ -24,6 +28,7 @@ import {
   resolveEmbyUserName,
   summarize115PoolCapacity,
   type GuestAccountGroup,
+  type GuestPoolMode,
 } from "./cookieUtils"
 import { formatSignInText } from "./format"
 
@@ -31,6 +36,7 @@ type UseAccountCookiesParams = {
   config: ConfigData
   setConfig: Dispatch<SetStateAction<ConfigData>>
   embyUsers: EmbyUserAccount[]
+  embyGroups: EmbyUserGroup[]
   showMsg: (type: "success" | "error", text: string) => void
   onCookieRemoved: (type: CookieType, index: number) => void
 }
@@ -39,6 +45,7 @@ export function useAccountCookies({
   config,
   setConfig,
   embyUsers,
+  embyGroups,
   showMsg,
   onCookieRemoved,
 }: UseAccountCookiesParams) {
@@ -187,10 +194,13 @@ export function useAccountCookies({
           ...(templateEntry
             ? {
                 load_balance_enabled: templateEntry.load_balance_enabled,
+                public_pool_scope: templateEntry.public_pool_scope,
+                public_pool_groups: structuredClone(templateEntry.public_pool_groups ?? []),
                 owner_emby_user_id: templateEntry.owner_emby_user_id,
                 owner_emby_user_name: templateEntry.owner_emby_user_name,
                 personal_transfer_enabled: templateEntry.personal_transfer_enabled,
                 bound_emby_users: structuredClone(templateEntry.bound_emby_users ?? []),
+                bound_emby_groups: structuredClone(templateEntry.bound_emby_groups ?? []),
                 guest_cleanup_enabled: templateEntry.guest_cleanup_enabled,
                 guest_cleanup_low: templateEntry.guest_cleanup_low,
                 guest_cleanup_high: templateEntry.guest_cleanup_high,
@@ -248,10 +258,13 @@ export function useAccountCookies({
         ...(templateEntry
           ? {
               load_balance_enabled: templateEntry.load_balance_enabled,
+              public_pool_scope: templateEntry.public_pool_scope,
+              public_pool_groups: structuredClone(templateEntry.public_pool_groups ?? []),
               owner_emby_user_id: templateEntry.owner_emby_user_id,
               owner_emby_user_name: templateEntry.owner_emby_user_name,
               personal_transfer_enabled: templateEntry.personal_transfer_enabled,
               bound_emby_users: structuredClone(templateEntry.bound_emby_users ?? []),
+              bound_emby_groups: structuredClone(templateEntry.bound_emby_groups ?? []),
               guest_cleanup_enabled: templateEntry.guest_cleanup_enabled,
               guest_cleanup_low: templateEntry.guest_cleanup_low,
               guest_cleanup_high: templateEntry.guest_cleanup_high,
@@ -376,7 +389,94 @@ export function useAccountCookies({
       indices.forEach(idx => {
         if (next.cookies.guest_cookies[idx]) {
           next.cookies.guest_cookies[idx].load_balance_enabled = enabled
+          if (enabled && !next.cookies.guest_cookies[idx].public_pool_scope) {
+            next.cookies.guest_cookies[idx].public_pool_scope = "all"
+          }
         }
+      })
+      return next
+    })
+  }, [setConfig])
+
+  const setGuestGroupPoolMode = useCallback((indices: number[], mode: GuestPoolMode, info: AccountInfoData | null) => {
+    if (mode !== "bound_only") {
+      const vip = classify115VipStatus(info)
+      if (!vip.playable) {
+        showMsg("error", "该账号为普通用户或 VIP 已过期，115 非会员无法播放，禁止加入公共播放池")
+        return
+      }
+    }
+    setConfig(prev => {
+      const next = structuredClone(prev)
+      indices.forEach(idx => {
+        const entry = next.cookies.guest_cookies[idx]
+        if (!entry) return
+        if (mode === "bound_only") {
+          entry.load_balance_enabled = false
+          entry.public_pool_scope = ""
+        } else if (mode === "public_groups") {
+          entry.load_balance_enabled = true
+          entry.public_pool_scope = "groups"
+        } else {
+          entry.load_balance_enabled = true
+          entry.public_pool_scope = "all"
+        }
+      })
+      return next
+    })
+  }, [setConfig, showMsg])
+
+  const addGuestPublicPoolGroup = useCallback((indices: number[], groupID: string) => {
+    const group = embyGroups.find(g => g.id === groupID)
+    if (!group) return
+    setConfig(prev => {
+      const next = structuredClone(prev)
+      indices.forEach(idx => {
+        const entry = next.cookies.guest_cookies[idx]
+        if (!entry) return
+        const existing = getPublicPoolGroups(entry)
+        if (existing.some(g => g.id === group.id)) return
+        entry.public_pool_groups = [...existing, { id: group.id, name: group.name }]
+      })
+      return next
+    })
+  }, [embyGroups, setConfig])
+
+  const removeGuestPublicPoolGroup = useCallback((indices: number[], groupID: string) => {
+    setConfig(prev => {
+      const next = structuredClone(prev)
+      indices.forEach(idx => {
+        const entry = next.cookies.guest_cookies[idx]
+        if (!entry) return
+        entry.public_pool_groups = getPublicPoolGroups(entry).filter(g => g.id !== groupID)
+      })
+      return next
+    })
+  }, [setConfig])
+
+  const addGuestBoundGroup = useCallback((indices: number[], groupID: string) => {
+    const group = embyGroups.find(g => g.id === groupID)
+    if (!group) return
+    setConfig(prev => {
+      const next = structuredClone(prev)
+      indices.forEach(idx => {
+        const entry = next.cookies.guest_cookies[idx]
+        if (!entry) return
+        const existing = getBoundEmbyGroups(entry)
+        if (existing.some(g => g.id === group.id)) return
+        entry.bound_emby_groups = [...existing, { id: group.id, name: group.name }]
+      })
+      return next
+    })
+  }, [embyGroups, setConfig])
+
+  const removeGuestBoundGroup = useCallback((indices: number[], groupID: string) => {
+    setConfig(prev => {
+      const next = structuredClone(prev)
+      indices.forEach(idx => {
+        const entry = next.cookies.guest_cookies[idx]
+        if (!entry) return
+        entry.bound_emby_groups = getBoundEmbyGroups(entry).filter(g => g.id !== groupID)
       })
       return next
     })
@@ -483,6 +583,10 @@ export function useAccountCookies({
     if (!active) return true
     if (group.slots.some(s => !s.entry.enabled || !s.entry.cookie?.trim())) return true
     const info = resolveAccountInfoForIndices("guest_cookies", group.indices, cookieAccountInfos, config.cookies.guest_cookies)
+    const vip = classify115VipStatus(info)
+    if (!vip.playable || vip.kind === "vip_expiring") return true
+    const primary = group.slots[0]?.entry
+    if (getGuestPoolMode(primary) === "public_groups" && getPublicPoolGroups(primary).length === 0) return true
     if (info && info.total_size > 0 && (info.used_size / info.total_size) * 100 >= 85) return true
     return false
   }, [config.cookies.guest_cookies, cookieAccountInfos])
@@ -516,6 +620,11 @@ export function useAccountCookies({
     updateCookie,
     renameGuestGroup,
     toggleGuestGroupPool,
+    setGuestGroupPoolMode,
+    addGuestPublicPoolGroup,
+    removeGuestPublicPoolGroup,
+    addGuestBoundGroup,
+    removeGuestBoundGroup,
     toggleGuestGroupCleanup,
     updateGuestGroupCleanupLow,
     updateGuestGroupCleanupHigh,

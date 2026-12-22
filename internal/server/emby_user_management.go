@@ -75,6 +75,7 @@ func deleteEmbyUserGroup(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "删除用户组失败"})
 		return
 	}
+	go notifyRedir302PoolReload()
 	hexlog.New("info", "user", "user.group_deleted").
 		Narrative("已删除 Emby 用户组「%s」", groupLabel).
 		Group("用户组", hexlog.F("名称", groupLabel)).
@@ -100,6 +101,7 @@ func addEmbyUserGroupMember(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "添加成员失败"})
 		return
 	}
+	go notifyRedir302PoolReload()
 	c.JSON(http.StatusOK, gin.H{"message": "成员已添加"})
 }
 
@@ -114,6 +116,7 @@ func removeEmbyUserGroupMember(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "移除成员失败"})
 		return
 	}
+	go notifyRedir302PoolReload()
 	c.JSON(http.StatusOK, gin.H{"message": "成员已移除"})
 }
 
@@ -174,6 +177,21 @@ func setEmbyUserGroupDisabled(c *gin.Context) {
 		Group("用户组", hexlog.F("名称", groupName), hexlog.F("操作", action)).
 		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "用户组状态已更新", "success_count": successCount, "fail_count": failCount})
+}
+
+func notifyRedir302PoolReload() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:2083/admin/pool/reload", nil)
+	if err != nil {
+		return
+	}
+	cli := &http.Client{Timeout: 2 * time.Second}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return
+	}
+	_ = resp.Body.Close()
 }
 
 func normalizePublicBaseURL(host string) string {

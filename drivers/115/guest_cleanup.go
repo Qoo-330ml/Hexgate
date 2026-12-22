@@ -21,7 +21,7 @@ type guestCleanupTarget struct {
 
 func (p *Plugin115) collectGuestCleanupTargets() []*guestCleanupTarget {
 	p.poolMu.RLock()
-	allGuests := make([]*poolGuestEntry, 0, len(p.guestEntries)+len(p.personalGuests))
+	allGuests := make([]*poolGuestEntry, 0, len(p.guestEntries)+len(p.personalGuests)+len(p.groupBoundGuests)+len(p.groupPublicGuests))
 	allGuests = append(allGuests, p.guestEntries...)
 	seenEntries := make(map[*poolGuestEntry]struct{}, len(p.guestEntries))
 	for _, g := range p.guestEntries {
@@ -29,16 +29,18 @@ func (p *Plugin115) collectGuestCleanupTargets() []*guestCleanupTarget {
 			seenEntries[g] = struct{}{}
 		}
 	}
-	for _, group := range p.personalGuests {
-		for _, g := range group {
-			if g == nil {
-				continue
+	for _, m := range []map[string][]*poolGuestEntry{p.personalGuests, p.groupBoundGuests, p.groupPublicGuests} {
+		for _, group := range m {
+			for _, g := range group {
+				if g == nil {
+					continue
+				}
+				if _, dup := seenEntries[g]; dup {
+					continue
+				}
+				seenEntries[g] = struct{}{}
+				allGuests = append(allGuests, g)
 			}
-			if _, dup := seenEntries[g]; dup {
-				continue
-			}
-			seenEntries[g] = struct{}{}
-			allGuests = append(allGuests, g)
 		}
 	}
 	p.poolMu.RUnlock()

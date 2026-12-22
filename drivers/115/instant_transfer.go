@@ -88,7 +88,7 @@ func (p *Plugin115) newCloudAdapter() *plugin115Adapter {
 	a := &plugin115Adapter{
 		plugin:  p,
 		drivers: make(map[string]*poolDriverEntry, len(p.driverEntries)),
-		guests:  make(map[string]*poolGuestEntry, len(p.guestEntries)+len(p.personalGuests)),
+		guests:  make(map[string]*poolGuestEntry, len(p.guestEntries)+len(p.personalGuests)+len(p.groupBoundGuests)+len(p.groupPublicGuests)),
 	}
 	for _, e := range p.driverEntries {
 		if e != nil && e.name != "" {
@@ -100,10 +100,12 @@ func (p *Plugin115) newCloudAdapter() *plugin115Adapter {
 			a.guests[g.name] = g
 		}
 	}
-	for _, group := range p.personalGuests {
-		for _, g := range group {
-			if g != nil && g.name != "" {
-				a.guests[g.name] = g
+	for _, m := range []map[string][]*poolGuestEntry{p.personalGuests, p.groupBoundGuests, p.groupPublicGuests} {
+		for _, group := range m {
+			for _, g := range group {
+				if g != nil && g.name != "" {
+					a.guests[g.name] = g
+				}
 			}
 		}
 	}

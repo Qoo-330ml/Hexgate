@@ -240,18 +240,27 @@ func TestGuestCookieCleanupInvalidRangeUsesDefaults(t *testing.T) {
 	}
 }
 
-func TestCookieTransferModeAlwaysEnabled(t *testing.T) {
-	for _, mode := range []string{"", "off", "auto", "instant_transfer", "share_transfer", "unexpected"} {
+func TestCookieTransferModeSupportsOnAndOff(t *testing.T) {
+	for _, mode := range []string{"", "on", "auto", "instant_transfer", "share_transfer", "unexpected"} {
 		cfg := &Config{Cookies: CookiesConfig{TransferMode: mode, InstantTransferDir: "/cache"}}
 
 		cfg.applyDefaults()
 
 		if got := cfg.Cookies.TransferMode; got != "on" {
-			t.Fatalf("TransferMode = %q, want on", got)
+			t.Fatalf("TransferMode(%q) = %q, want on", mode, got)
 		}
 		if got := cfg.Cookies.InstantTransferDir; got != "/cache" {
 			t.Fatalf("InstantTransferDir = %q, want /cache", got)
 		}
+	}
+
+	offCfg := &Config{Cookies: CookiesConfig{TransferMode: "off", InstantTransferDir: "/cache"}}
+	offCfg.applyDefaults()
+	if got := offCfg.Cookies.TransferMode; got != "off" {
+		t.Fatalf("TransferMode(off) = %q, want off", got)
+	}
+	if got := offCfg.Cookies.TransferFallbackPolicy; got != TransferFallbackMain {
+		t.Fatalf("TransferFallbackPolicy = %q, want %q", got, TransferFallbackMain)
 	}
 }
 

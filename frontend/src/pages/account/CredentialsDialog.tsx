@@ -15,6 +15,7 @@ import type { AccountInfoData } from "@/features/account/types"
 import { formatSize, type ConfigData, type CookieEntry } from "@/lib/config"
 import GuestCleanupRange from "./GuestCleanupRange"
 import {
+  classify115VipStatus,
   extract115UserID,
   getCookieInfoKey,
   getCookieLabel,
@@ -126,6 +127,7 @@ export default function CredentialsDialog({
     .map(item => inferCookieAppLabel(item.entry.name, item.entry.cookie))
     .filter(Boolean)
 
+  const vip = target.type === "guest_cookies" ? classify115VipStatus(info) : null
   const pct = info && info.total_size > 0 ? Math.min((info.used_size / info.total_size) * 100, 100) : 0
   const barTone = pct >= 88 ? "bg-destructive" : pct >= 72 ? "bg-warning" : "bg-gradient-to-r from-primary to-teal-500"
   const pctTone = pct >= 88 ? "text-destructive" : pct >= 72 ? "text-warning" : "text-teal-600 dark:text-teal-400"
@@ -194,8 +196,16 @@ export default function CredentialsDialog({
                   <div className="flex min-w-0 items-center gap-1.5">
                     <span className="truncate font-semibold text-foreground">{info.user_name || "已登录"}</span>
                     {info.level_name && (
-                      <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
-                        {info.level_name}
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                          vip && !vip.playable
+                            ? "bg-destructive/12 text-destructive"
+                            : vip?.kind === "vip_expiring"
+                              ? "bg-warning/15 text-warning"
+                              : "bg-primary/10 text-primary"
+                        }`}
+                      >
+                        {vip ? vip.label : info.level_name}
                       </span>
                     )}
                   </div>

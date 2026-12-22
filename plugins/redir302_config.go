@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -209,20 +210,62 @@ func boundUserIDs(bound []gcfg.BoundEmbyUser) []string {
 	return out
 }
 
+func (r *Redir302) loadEmbyUserGroupMembers() map[string][]string {
+	out := make(map[string][]string)
+	if r == nil || r.store == nil || r.store.DB == nil || r.store.EmbyUserGroups == nil {
+		return out
+	}
+	groups, err := r.store.EmbyUserGroups.List(r.store.DB)
+	if err != nil {
+		if r.logger != nil {
+			r.logger.Warn("加载 Emby 用户组成员失败，将跳过按组转存规则编译", zap.Error(err))
+		}
+		return out
+	}
+	for _, g := range groups {
+		gid := strings.TrimSpace(g.ID)
+		if gid == "" {
+			continue
+		}
+		members := make([]string, 0, len(g.Members))
+		seen := make(map[string]struct{}, len(g.Members))
+		for _, uid := range g.Members {
+			uid = strings.TrimSpace(uid)
+			if uid == "" {
+				continue
+			}
+			if _, dup := seen[uid]; dup {
+				continue
+			}
+			seen[uid] = struct{}{}
+			members = append(members, uid)
+		}
+		if len(members) > 0 {
+			out[gid] = members
+		}
+	}
+	return out
+}
+
 func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 	if cfg == nil {
 		return false
 	}
 
 	downloadQPS := cfg.Cookies.DownloadQPS
+	groupMembers := r.loadEmbyUserGroupMembers()
 	var (
-		driverEntries     []*driverEntry
-		storageEntries    []*driverEntry
-		poolInstances     []vfsplugin.InstanceConfig
-		seenPoolNames     = make(map[string]struct{})
-		userKeyMap        = make(map[string]string)   // embyUserID -> opaque userKey
-		poolUserKeyMap    = make(map[string]string)   // opaque userKey -> primary target instance ID (legacy compat)
-		poolUserKeyGroups = make(map[string][]string) // opaque userKey -> all sibling target instance IDs
+		driverEntries           []*driverEntry
+		storageEntries          []*driverEntry
+		poolInstances           []vfsplugin.InstanceConfig
+		seenPoolNames           = make(map[string]struct{})
+		userKeyMap              = make(map[string]string)   // embyUserID -> opaque userKey
+		poolUserKeyMap          = make(map[string]string)   // opaque userKey -> primary target instance ID (legacy compat)
+		poolUserKeyGroups       = make(map[string][]string) // P1: opaque userKey -> personal bound instance IDs
+		poolUserKeyGroupGuests  = make(map[string][]string) // P2: opaque userKey -> group-bound exclusive instance IDs
+		poolUserKeyPublicGuests = make(map[string][]string) // P3a: opaque userKey -> group-scoped public pool instance IDs
+		directMainSet           = make(map[string]struct{}) // P0: opaque userKey -> direct main whitelist
+		poolUserKeyFallback     = make(map[string]string)   // P4: opaque userKey -> fallback policy override
 	)
 
 	addPoolUserKeyTarget := func(uk, targetID string) {
@@ -238,6 +281,67 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 			}
 		}
 		poolUserKeyGroups[uk] = append(poolUserKeyGroups[uk], targetID)
+	}
+
+	addScopedUserTarget := func(dst map[string][]string, embyUserID, targetID string) {
+		embyUserID = strings.TrimSpace(embyUserID)
+		targetID = strings.TrimSpace(targetID)
+		if embyUserID == "" || targetID == "" {
+			return
+		}
+		uk := opaqueUserKey(embyUserID)
+		userKeyMap[embyUserID] = uk
+		for _, existing := range dst[uk] {
+			if existing == targetID {
+				return
+			}
+		}
+		dst[uk] = append(dst[uk], targetID)
+	}
+
+	// P0: 直连主号白名单（Emby 用户 + Emby 用户组）
+	for _, u := range cfg.Cookies.DirectMainEmbyUsers {
+		uid := strings.TrimSpace(u.ID)
+		if uid == "" {
+			continue
+		}
+		uk := opaqueUserKey(uid)
+		userKeyMap[uid] = uk
+		directMainSet[uk] = struct{}{}
+	}
+	for _, g := range cfg.Cookies.DirectMainEmbyGroups {
+		gid := strings.TrimSpace(g.ID)
+		for _, uid := range groupMembers[gid] {
+			uk := opaqueUserKey(uid)
+			userKeyMap[uid] = uk
+			directMainSet[uk] = struct{}{}
+		}
+	}
+	var directMainUserKeys []string
+	if len(directMainSet) > 0 {
+		directMainUserKeys = make([]string, 0, len(directMainSet))
+		for uk := range directMainSet {
+			directMainUserKeys = append(directMainUserKeys, uk)
+		}
+		sort.Strings(directMainUserKeys)
+	}
+
+	// P4: 按 Emby 用户组覆盖无可用 VIP 小号时的回退策略（多组冲突时 fallback_main 优先于 strict_no_main）
+	transferFallbackPolicy := cfg.Cookies.EffectiveTransferFallbackPolicy()
+	for rawGroupID, rawPolicy := range cfg.Cookies.GroupFallbackPolicies {
+		gid := strings.TrimSpace(rawGroupID)
+		if gid == "" {
+			continue
+		}
+		normPolicy := gcfg.NormalizeTransferFallbackPolicy(rawPolicy)
+		for _, uid := range groupMembers[gid] {
+			uk := opaqueUserKey(uid)
+			userKeyMap[uid] = uk
+			if existing := poolUserKeyFallback[uk]; existing == gcfg.TransferFallbackMain {
+				continue
+			}
+			poolUserKeyFallback[uk] = normPolicy
+		}
 	}
 
 	// 1. Unified Plugins.Instances (115 + custom webdav/openlist/etc.)
@@ -340,41 +444,36 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 		})
 	}
 
-	for i := range cfg.Cookies.GuestCookies {
-		ge := cfg.Cookies.GuestCookies[i]
-		if !ge.Enabled || strings.TrimSpace(ge.Cookie) == "" || !ge.LoadBalanceEnabled {
-			continue
-		}
-		baseName := cookieEntryDisplayName(ge.Name, defaultGuestCookiePrefix, i)
-		name := uniquePoolName(baseName, seenPoolNames, i)
-		id := fmt.Sprintf("legacy-guest-%d-%s", i, name)
-		poolInstances = append(poolInstances, vfsplugin.InstanceConfig{
-			ID:      id,
-			Name:    name,
-			Type:    "115",
-			Enabled: true,
-			Token:   ge.Cookie,
-			Extra: map[string]any{
-				"role":                  "guest",
-				"guest_cleanup_enabled": ge.GuestCleanupEnabled,
-				"guest_cleanup_low":     ge.GuestCleanupLow,
-				"guest_cleanup_high":    ge.GuestCleanupHigh,
-			},
-		})
-	}
-
+	// 统一编译小号条目：每条生效 GuestCookie 仅生成 1 个驱动实例（避免同一 Cookie 重复 LoginCheck/清理），
+	// 并按 V2 规则分别挂载到 P1（个人专属）、P2（用户组专属）、P3a（指定组公共池）或 P3b（全员公共池）。
 	for i := range cfg.Cookies.GuestCookies {
 		ge := cfg.Cookies.GuestCookies[i]
 		if !ge.Enabled || strings.TrimSpace(ge.Cookie) == "" {
 			continue
 		}
-		userIDs := ge.PersonalTransferUserIDs()
-		if len(userIDs) == 0 {
+		poolScope := ge.EffectivePublicPoolScope()
+		isPublicAll := ge.LoadBalanceEnabled && poolScope == "all"
+		publicGroupIDs := ge.PublicPoolGroupIDs()
+		isPublicGroups := ge.LoadBalanceEnabled && poolScope == "groups" && len(publicGroupIDs) > 0
+		personalUserIDs := ge.PersonalTransferUserIDs()
+		boundGroupIDs := ge.BoundEmbyGroupIDs()
+
+		if !isPublicAll && !isPublicGroups && len(personalUserIDs) == 0 && len(boundGroupIDs) == 0 {
 			continue
 		}
-		baseName := cookieEntryDisplayName(ge.Name, defaultPersonalCookiePrefix, i)
+
+		role := "personal"
+		prefix := defaultPersonalCookiePrefix
+		idPrefix := "legacy-personal"
+		if isPublicAll {
+			role = "guest"
+			prefix = defaultGuestCookiePrefix
+			idPrefix = "legacy-guest"
+		}
+		baseName := cookieEntryDisplayName(ge.Name, prefix, i)
 		name := uniquePoolName(baseName, seenPoolNames, i)
-		id := fmt.Sprintf("legacy-personal-%d-%s", i, name)
+		id := fmt.Sprintf("%s-%d-%s", idPrefix, i, name)
+
 		poolInstances = append(poolInstances, vfsplugin.InstanceConfig{
 			ID:      id,
 			Name:    name,
@@ -382,16 +481,32 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 			Enabled: true,
 			Token:   ge.Cookie,
 			Extra: map[string]any{
-				"role":                  "personal",
+				"role":                  role,
 				"guest_cleanup_enabled": ge.GuestCleanupEnabled,
 				"guest_cleanup_low":     ge.GuestCleanupLow,
 				"guest_cleanup_high":    ge.GuestCleanupHigh,
 			},
 		})
-		for _, userID := range userIDs {
+
+		// P1: 个人专属绑定
+		for _, userID := range personalUserIDs {
 			uk := opaqueUserKey(userID)
 			userKeyMap[userID] = uk
 			addPoolUserKeyTarget(uk, id)
+		}
+		// P2: 用户组专属绑定
+		for _, gid := range boundGroupIDs {
+			for _, userID := range groupMembers[gid] {
+				addScopedUserTarget(poolUserKeyGroupGuests, userID, id)
+			}
+		}
+		// P3a: 公共池（仅指定用户组）
+		if isPublicGroups {
+			for _, gid := range publicGroupIDs {
+				for _, userID := range groupMembers[gid] {
+					addScopedUserTarget(poolUserKeyPublicGuests, userID, id)
+				}
+			}
 		}
 	}
 
@@ -404,18 +519,23 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 	seedPickCodes := r.snapshotPickCodes(50000)
 
 	poolCfg := &vfsplugin.StreamPoolConfig{
-		Instances:          poolInstances,
-		CacheTTLSec:        cfg.Cookies.CacheTTL,
-		StickyTTLSec:       cfg.Cookies.StickyTTL,
-		TransferMode:       cfg.Cookies.TransferMode,
-		InstantTransferDir: cfg.Cookies.InstantTransferDir,
-		CoPlayCopy:         cfg.Cookies.CoPlayCopyEnabled,
-		CoPlayCopyDir:      cfg.Cookies.CoPlayCopyDir,
-		CoPlaySessionTTL:   cfg.Cookies.CoPlaySessionTTL,
-		UserKeyMap:         poolUserKeyMap,
-		UserKeyGroups:      poolUserKeyGroups,
-		SeedPickCodes:      seedPickCodes,
-		Extra:              poolExtra,
+		Instances:              poolInstances,
+		CacheTTLSec:            cfg.Cookies.CacheTTL,
+		StickyTTLSec:           cfg.Cookies.StickyTTL,
+		TransferMode:           cfg.Cookies.TransferMode,
+		InstantTransferDir:     cfg.Cookies.InstantTransferDir,
+		CoPlayCopy:             cfg.Cookies.CoPlayCopyEnabled,
+		CoPlayCopyDir:          cfg.Cookies.CoPlayCopyDir,
+		CoPlaySessionTTL:       cfg.Cookies.CoPlaySessionTTL,
+		UserKeyMap:             poolUserKeyMap,
+		UserKeyGroups:          poolUserKeyGroups,
+		DirectMainUserKeys:     directMainUserKeys,
+		UserKeyGroupGuests:     poolUserKeyGroupGuests,
+		UserKeyPublicGuests:    poolUserKeyPublicGuests,
+		TransferFallbackPolicy: transferFallbackPolicy,
+		UserKeyFallbackPolicy:  poolUserKeyFallback,
+		SeedPickCodes:          seedPickCodes,
+		Extra:                  poolExtra,
 	}
 
 	var nextCDN *http.Client
@@ -582,10 +702,7 @@ func configCookieFingerprints(cfg *gcfg.Config) map[string]struct{} {
 	for _, entry := range cfg.ActiveCookies() {
 		out[cookieAccountFingerprint(cookieScopeMain, entry.Name, entry.Cookie)] = struct{}{}
 	}
-	for _, entry := range cfg.ActiveGuestCookies() {
-		out[cookieAccountFingerprint(cookieScopeGuest, entry.Name, entry.Cookie)] = struct{}{}
-	}
-	for _, entry := range cfg.ActivePersonalGuestCookies() {
+	for _, entry := range cfg.ActiveAllGuestCookies() {
 		out[cookieAccountFingerprint(cookieScopeGuest, entry.Name, entry.Cookie)] = struct{}{}
 	}
 	for _, inst := range cfg.ActivePluginInstances("115") {
@@ -1361,6 +1478,23 @@ func (r *Redir302) handleCacheInvalidate(w http.ResponseWriter, req *http.Reques
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	return json.NewEncoder(w).Encode(resp)
+}
+
+func (r *Redir302) handlePoolReload(w http.ResponseWriter, req *http.Request) error {
+	if req == nil || req.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return nil
+	}
+	if r.ConfigFile != "" {
+		if _, err := r.loadConfigFromFile(true); err != nil {
+			http.Error(w, "reload pool config failed: "+err.Error(), http.StatusInternalServerError)
+			return nil
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	return json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
 }
 
 func (r *Redir302) loadCachesFromDB() {

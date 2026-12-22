@@ -46,9 +46,12 @@ func TestLoadConfigDeduplicatesPoolNamesInsteadOfDropping(t *testing.T) {
 	if r.poolCfg == nil {
 		t.Fatal("expected poolCfg to be built")
 	}
-	// 2 main + 2 public guest + 2 personal guest = 6 instances, none dropped
-	if len(r.poolCfg.Instances) != 6 {
-		t.Fatalf("expected 6 pool instances after dedup, got %d: %+v", len(r.poolCfg.Instances), r.poolCfg.Instances)
+	// 2 main + 2 unified guest entries (each participates in both public pool and personal UserKeyGroups), none dropped
+	if len(r.poolCfg.Instances) != 4 {
+		t.Fatalf("expected 4 deduplicated pool instances, got %d: %+v", len(r.poolCfg.Instances), r.poolCfg.Instances)
+	}
+	if targets := r.poolCfg.UserKeyGroups[opaqueUserKey("emby-u1")]; len(targets) != 2 {
+		t.Fatalf("expected emby-u1 to map to 2 guest instances, got %v", targets)
 	}
 	seenNames := map[string]bool{}
 	for _, inst := range r.poolCfg.Instances {

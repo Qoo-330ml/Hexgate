@@ -15,13 +15,14 @@ import {
 import { useAutoSave } from "@/lib/autoSave"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
 import { defaultConfigLocal, sanitizeConfig } from "@/features/account/accountUtils"
-import type { CookieType, EmbyUserAccount } from "./account/types"
-import { inferCookieAppLabel, isSlotActive, type GuestAccountGroup } from "./account/cookieUtils"
+import type { CookieType, EmbyUserAccount, EmbyUserGroup } from "./account/types"
+import { isSlotActive } from "./account/cookieUtils"
 import { useAccountCookies } from "./account/useAccountCookies"
 import { AccountPoolToolbar } from "./account/AccountPoolToolbar"
 import { Account115Workspace, type GuestFilter } from "./account/Account115Workspace"
 import QrScanModal, { type QrScanModalHandle } from "./account/QrScanModal"
 import CredentialsDialog, { type CredentialsDialogHandle } from "./account/CredentialsDialog"
+import TransferRouteSimulatorDrawer from "./account/TransferRouteSimulatorDrawer"
 import StoragePoolSection, { type StoragePoolMeta, type StoragePoolSectionHandle } from "./account/StoragePoolSection"
 
 export default function AccountPage({ embedded = false }: { embedded?: boolean } = {}) {
@@ -33,6 +34,8 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
   const storagePoolRef = useRef<StoragePoolSectionHandle>(null)
 
   const [embyUsers, setEmbyUsers] = useState<EmbyUserAccount[]>([])
+  const [embyGroups, setEmbyGroups] = useState<EmbyUserGroup[]>([])
+  const [simulatorOpen, setSimulatorOpen] = useState(false)
   const [activePoolTab, setActivePoolTab] = useState<"115" | "storages">("115")
   const [guestFilter, setGuestFilter] = useState<GuestFilter>("all")
   const [storageMeta, setStorageMeta] = useState<StoragePoolMeta>({
@@ -75,16 +78,21 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
     removeGuestGroup,
     updateCookie,
     renameGuestGroup,
-    toggleGuestGroupPool,
+    setGuestGroupPoolMode,
+    addGuestPublicPoolGroup,
+    removeGuestPublicPoolGroup,
     toggleGuestGroupCleanup,
     updateGuestGroupCleanupLow,
     updateGuestGroupCleanupHigh,
     addEmbyUserBinding,
     removeEmbyUserBinding,
+    addGuestBoundGroup,
+    removeGuestBoundGroup,
   } = useAccountCookies({
     config,
     setConfig,
     embyUsers,
+    embyGroups,
     showMsg,
     onCookieRemoved: handleCookieRemoved,
   })
@@ -92,6 +100,9 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
   const loadEmbyUsers = useCallback(() => {
     apiFetch("/api/users/emby").then(r => r.json()).then(data => {
       setEmbyUsers(data.data || [])
+    }).catch(() => undefined)
+    apiFetch("/api/users/emby/groups").then(r => r.json()).then(data => {
+      setEmbyGroups(data.data || [])
     }).catch(() => undefined)
   }, [])
 
@@ -201,13 +212,6 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
     }
   }
 
-  const handleGuestAppendScan = (group: GuestAccountGroup) => {
-    const primary = group.slots[0]?.entry
-    const usedApps = group.slots.map(s => inferCookieAppLabel(s.entry.name, s.entry.cookie)).filter(Boolean)
-    const label = primary?.name?.trim() || "访客小号"
-    openQrAppend("guest_cookies", usedApps, `为「${label}」新增终端 Cookie`, primary)
-  }
-
   return (
     <TooltipProvider>
       <div className="space-y-4">
@@ -234,12 +238,15 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
           mainOnlineCount={mainOnlineCount}
           mainTotalCount={config.cookies.main_cookies.length}
           guestGroupCount={guestGroups.length}
+          playableVipGuestCount={poolSummary.playableVipGuestCount}
+          ineligibleGuestCount={poolSummary.ineligibleGuestCount}
           onlineSlotCount={poolSummary.onlineSlotCount}
           totalSlotCount={poolSummary.totalSlotCount}
           refreshingAll={refreshingAll}
           signingInAll={signingInAll}
           storageMeta={storageMeta}
           storageInstanceCount={storagePluginInstances.length}
+          onOpenSimulator={() => setSimulatorOpen(true)}
           onRefreshAll115={() => void refreshAll115Accounts()}
           onSignInAll={() => void handleSignInAll()}
           onAddGuestCookie={() => {
@@ -257,6 +264,7 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
             cookieAccountInfos={cookieAccountInfos}
             loadingCookieInfo={loadingCookieInfo}
             embyUsers={embyUsers}
+            embyGroups={embyGroups}
             guestGroups={guestGroups}
             guestFilter={guestFilter}
             guestIssueCount={guestIssueCount}
@@ -278,13 +286,16 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
             onAddGuestCookie={() => addCookie("guest_cookies")}
             onOpenCredentials={openCredentials}
             onRenameGuestGroup={renameGuestGroup}
-            onToggleGuestPool={toggleGuestGroupPool}
+            onSetGuestPoolMode={setGuestGroupPoolMode}
+            onAddGuestPublicPoolGroup={addGuestPublicPoolGroup}
+            onRemoveGuestPublicPoolGroup={removeGuestPublicPoolGroup}
             onRefreshGuestInfo={idx => void fetchCookieAccountInfo("guest_cookies", idx, true)}
             onGuestQrScanReplace={idx => openQrReplace("guest_cookies", idx, [], "扫码添加访客小号 Cookie")}
-            onGuestQrScanAppend={handleGuestAppendScan}
             onRemoveGuestGroup={removeGuestGroup}
             onAddEmbyUserBinding={addEmbyUserBinding}
             onRemoveEmbyUserBinding={removeEmbyUserBinding}
+            onAddEmbyGroupBinding={addGuestBoundGroup}
+            onRemoveEmbyGroupBinding={removeGuestBoundGroup}
             onSignInAll={() => void handleSignInAll()}
           />
         ) : (
@@ -299,6 +310,15 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
         )}
 
         <QrScanModal ref={qrScanRef} onCookieReady={handleCookieReady} />
+        <TransferRouteSimulatorDrawer
+          open={simulatorOpen}
+          onClose={() => setSimulatorOpen(false)}
+          cookies={config.cookies}
+          guestGroups={guestGroups}
+          cookieAccountInfos={cookieAccountInfos}
+          embyUsers={embyUsers}
+          embyGroups={embyGroups}
+        />
         <CredentialsDialog
           ref={credentialsRef}
           cookies={config.cookies}

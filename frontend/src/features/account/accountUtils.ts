@@ -9,10 +9,13 @@ export const defaultCookieEntry: CookieEntry = {
   name: "",
   enabled: true,
   cookie: "",
+  public_pool_scope: "",
+  public_pool_groups: [],
   owner_emby_user_id: "",
   owner_emby_user_name: "",
   personal_transfer_enabled: false,
   bound_emby_users: [],
+  bound_emby_groups: [],
 }
 
 export const defaultConfigLocal: ConfigData = {

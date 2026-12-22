@@ -196,11 +196,110 @@ func orderedDriverEntries(entries []*poolDriverEntry, preferred *poolDriverEntry
 	return ordered
 }
 
-func (p *Plugin115) pickGuestsOrderedByLRU() []*poolGuestEntry {
+func (p *Plugin115) isDirectMainUser(userKey string) bool {
+	userKey = strings.TrimSpace(userKey)
+	if userKey == "" {
+		return false
+	}
 	p.poolMu.RLock()
-	guests := append([]*poolGuestEntry(nil), p.guestEntries...)
+	_, ok := p.directMainUserKeys[userKey]
+	p.poolMu.RUnlock()
+	return ok
+}
+
+func (p *Plugin115) effectiveFallbackPolicy(userKey string) string {
+	userKey = strings.TrimSpace(userKey)
+	p.poolMu.RLock()
+	if userKey != "" && p.userKeyFallbackPolicy != nil {
+		if override := p.userKeyFallbackPolicy[userKey]; override != "" {
+			p.poolMu.RUnlock()
+			return normalizePoolFallbackPolicy(override)
+		}
+	}
+	fallback := p.transferFallbackPolicy
+	p.poolMu.RUnlock()
+	return normalizePoolFallbackPolicy(fallback)
+}
+
+func (p *Plugin115) sortGuestTierByIdleAndLRU(tier []*poolGuestEntry, now time.Time) []*poolGuestEntry {
+	playable := make([]*poolGuestEntry, 0, len(tier))
+	for _, g := range tier {
+		if g != nil && g.isPlayableAt(now) {
+			playable = append(playable, g)
+		}
+	}
+	if len(playable) <= 1 {
+		if len(playable) == 1 {
+			p.guestUseMu.Lock()
+			if p.guestLastUsed == nil {
+				p.guestLastUsed = make(map[string]time.Time)
+			}
+			p.guestLastUsed[playable[0].name] = now
+			p.guestUseMu.Unlock()
+		}
+		return playable
+	}
+	p.guestUseMu.Lock()
+	defer p.guestUseMu.Unlock()
+	if p.guestLastUsed == nil {
+		p.guestLastUsed = make(map[string]time.Time)
+	}
+	sort.SliceStable(playable, func(i, j int) bool {
+		busyI := p.hasActivePlaybackForAccount(playable[i].name)
+		busyJ := p.hasActivePlaybackForAccount(playable[j].name)
+		if busyI != busyJ {
+			return !busyI
+		}
+		return p.guestLastUsed[playable[i].name].Before(p.guestLastUsed[playable[j].name])
+	})
+	p.guestLastUsed[playable[0].name] = now
+	return playable
+}
+
+// resolveTransferCandidateGuests builds the ordered, deduplicated, VIP-playable guest list
+// following V2 routing tiers: P1 (personal bound) -> P2 (group bound) -> P3a (group-scoped public) -> P3b (all-users public).
+func (p *Plugin115) resolveTransferCandidateGuests(userKey string, now time.Time) []*poolGuestEntry {
+	userKey = strings.TrimSpace(userKey)
+	p.poolMu.RLock()
+	var p1Raw, p2Raw, p3aRaw []*poolGuestEntry
+	if userKey != "" {
+		p1Raw = append([]*poolGuestEntry(nil), p.personalGuests[userKey]...)
+		p2Raw = append([]*poolGuestEntry(nil), p.groupBoundGuests[userKey]...)
+		p3aRaw = append([]*poolGuestEntry(nil), p.groupPublicGuests[userKey]...)
+	}
+	p3bRaw := append([]*poolGuestEntry(nil), p.guestEntries...)
 	p.poolMu.RUnlock()
 
+	out := make([]*poolGuestEntry, 0, len(p1Raw)+len(p2Raw)+len(p3aRaw)+len(p3bRaw))
+	seen := make(map[*poolGuestEntry]struct{}, cap(out))
+	appendTier := func(raw []*poolGuestEntry) {
+		for _, g := range p.sortGuestTierByIdleAndLRU(raw, now) {
+			if _, dup := seen[g]; dup {
+				continue
+			}
+			seen[g] = struct{}{}
+			out = append(out, g)
+		}
+	}
+	appendTier(p1Raw)
+	appendTier(p2Raw)
+	appendTier(p3aRaw)
+	appendTier(p3bRaw)
+	return out
+}
+
+func (p *Plugin115) pickGuestsOrderedByLRU() []*poolGuestEntry {
+	p.poolMu.RLock()
+	raw := append([]*poolGuestEntry(nil), p.guestEntries...)
+	p.poolMu.RUnlock()
+
+	now := time.Now()
+	guests := make([]*poolGuestEntry, 0, len(raw))
+	for _, g := range raw {
+		if g != nil && g.isPlayableAt(now) {
+			guests = append(guests, g)
+		}
+	}
 	if len(guests) == 0 {
 		return nil
 	}
@@ -212,7 +311,7 @@ func (p *Plugin115) pickGuestsOrderedByLRU() []*poolGuestEntry {
 	sort.SliceStable(guests, func(i, j int) bool {
 		return p.guestLastUsed[guests[i].name].Before(p.guestLastUsed[guests[j].name])
 	})
-	p.guestLastUsed[guests[0].name] = time.Now()
+	p.guestLastUsed[guests[0].name] = now
 	return guests
 }
 
@@ -232,28 +331,7 @@ func (p *Plugin115) pickGuestsForUserKey(userKey string) []*poolGuestEntry {
 	p.poolMu.RLock()
 	group := append([]*poolGuestEntry(nil), p.personalGuests[userKey]...)
 	p.poolMu.RUnlock()
-	if len(group) <= 1 {
-		if len(group) == 1 && group[0] != nil {
-			p.guestUseMu.Lock()
-			p.guestLastUsed[group[0].name] = time.Now()
-			p.guestUseMu.Unlock()
-		}
-		return group
-	}
-	p.guestUseMu.Lock()
-	defer p.guestUseMu.Unlock()
-	sort.SliceStable(group, func(i, j int) bool {
-		busyI := p.hasActivePlaybackForAccount(group[i].name)
-		busyJ := p.hasActivePlaybackForAccount(group[j].name)
-		if busyI != busyJ {
-			return !busyI
-		}
-		return p.guestLastUsed[group[i].name].Before(p.guestLastUsed[group[j].name])
-	})
-	if group[0] != nil {
-		p.guestLastUsed[group[0].name] = time.Now()
-	}
-	return group
+	return p.sortGuestTierByIdleAndLRU(group, time.Now())
 }
 
 func (p *Plugin115) pickGuestForUserKey(userKey string) *poolGuestEntry {
@@ -788,26 +866,31 @@ func (p *Plugin115) disableRuntimeCookieByAccount(accountName, reason string) {
 		p.guestEntries = nextGuests
 		removed = true
 	}
-	for userKey, group := range p.personalGuests {
-		nextGroup := make([]*poolGuestEntry, 0, len(group))
-		groupChanged := false
-		for _, g := range group {
-			if g != nil && (g.name == accountName || g.configName == accountName || g.instanceID == accountName) {
-				p.recordDisabledLocked(firstNonEmptyString(g.instanceID, g.name))
-				groupChanged = true
-				removed = true
-				continue
+	pruneScopedMap := func(m map[string][]*poolGuestEntry) {
+		for userKey, group := range m {
+			nextGroup := make([]*poolGuestEntry, 0, len(group))
+			groupChanged := false
+			for _, g := range group {
+				if g != nil && (g.name == accountName || g.configName == accountName || g.instanceID == accountName) {
+					p.recordDisabledLocked(firstNonEmptyString(g.instanceID, g.name))
+					groupChanged = true
+					removed = true
+					continue
+				}
+				nextGroup = append(nextGroup, g)
 			}
-			nextGroup = append(nextGroup, g)
-		}
-		if groupChanged {
-			if len(nextGroup) == 0 {
-				delete(p.personalGuests, userKey)
-			} else {
-				p.personalGuests[userKey] = nextGroup
+			if groupChanged {
+				if len(nextGroup) == 0 {
+					delete(m, userKey)
+				} else {
+					m[userKey] = nextGroup
+				}
 			}
 		}
 	}
+	pruneScopedMap(p.personalGuests)
+	pruneScopedMap(p.groupBoundGuests)
+	pruneScopedMap(p.groupPublicGuests)
 	p.poolMu.Unlock()
 	if skippedLastMain && p.logger != nil {
 		p.logger.Warn("唯一主 115 Cookie 遇到风控阻断，已跳过自动禁用并依赖冷却恢复",

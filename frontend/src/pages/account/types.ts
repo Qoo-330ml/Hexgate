@@ -20,6 +20,12 @@ export type EmbyUserAccount = {
   last_login_at?: string
 }
 
+export type EmbyUserGroup = {
+  id: string
+  name: string
+  members: string[]
+}
+
 /** 扫码弹窗定位目标：index 为 null 时表示扫码成功后追加新条 Cookie */
 export type CookieTarget = {
   type: CookieType

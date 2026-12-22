@@ -47,10 +47,23 @@ type poolGuestEntry struct {
 	cookie         string
 	driver         *p115.Driver115
 	cdnClient      *http.Client
+	vipStatus      p115.VipStatus
 	targetDirID    string
 	cleanupEnabled bool
 	cleanupLow     int
 	cleanupHigh    int
+}
+
+func (g *poolGuestEntry) isPlayableAt(now time.Time) bool {
+	if g == nil {
+		return false
+	}
+	if g.driver != nil {
+		if st := g.driver.GetVipStatus(); st.Known {
+			return st.IsPlayableAt(now)
+		}
+	}
+	return g.vipStatus.IsPlayableAt(now)
 }
 
 func (g *poolGuestEntry) accountKey() string {
@@ -67,12 +80,17 @@ type Plugin115 struct {
 	logger *zap.Logger
 	state  *stateStore
 
-	poolMu           sync.RWMutex
-	driverEntries    []*poolDriverEntry
-	guestEntries     []*poolGuestEntry
-	personalGuests   map[string][]*poolGuestEntry // opaque UserKey -> sibling personal guest entries
-	poolFingerprints map[string]struct{}
-	pendingDisabled  []string
+	poolMu                 sync.RWMutex
+	driverEntries          []*poolDriverEntry
+	guestEntries           []*poolGuestEntry
+	personalGuests         map[string][]*poolGuestEntry // P1: opaque UserKey -> personal bound VIP guest entries
+	groupBoundGuests       map[string][]*poolGuestEntry // P2: opaque UserKey -> group-bound exclusive VIP guest entries
+	groupPublicGuests      map[string][]*poolGuestEntry // P3a: opaque UserKey -> group-scoped public pool VIP guest entries
+	directMainUserKeys     map[string]struct{}          // P0: opaque UserKey -> skip transfer, direct main
+	transferFallbackPolicy string                       // P4 global fallback: "fallback_main" | "strict_no_main"
+	userKeyFallbackPolicy  map[string]string            // P4 per-user override: opaque UserKey -> policy
+	poolFingerprints       map[string]struct{}
+	pendingDisabled        []string
 
 	cacheTTL           int
 	stickyTTL          int
@@ -131,19 +149,24 @@ func NewPlugin115(stateDir string, logger *zap.Logger) *Plugin115 {
 		logger = zap.NewNop()
 	}
 	p := &Plugin115{
-		logger:             logger,
-		state:              newStateStore(stateDir),
-		personalGuests:     make(map[string][]*poolGuestEntry),
-		stickyMap:          make(map[string]*stickyEntry),
-		guestLastUsed:      make(map[string]time.Time),
-		coPlaySessions:     make(map[string]*coPlaySession),
-		coPlayCopies:       make(map[string]*coPlayCopyExpiry),
-		authSessions:       make(map[string]*authFlowSession),
-		cacheTTL:           300,
-		stickyTTL:          14400,
-		transferMode:       "on",
-		instantTransferDir: "/Hexgate",
-		coPlayCopyDir:      defaultCoPlayCopyDir,
+		logger:                 logger,
+		state:                  newStateStore(stateDir),
+		personalGuests:         make(map[string][]*poolGuestEntry),
+		groupBoundGuests:       make(map[string][]*poolGuestEntry),
+		groupPublicGuests:      make(map[string][]*poolGuestEntry),
+		directMainUserKeys:     make(map[string]struct{}),
+		transferFallbackPolicy: "fallback_main",
+		userKeyFallbackPolicy:  make(map[string]string),
+		stickyMap:              make(map[string]*stickyEntry),
+		guestLastUsed:          make(map[string]time.Time),
+		coPlaySessions:         make(map[string]*coPlaySession),
+		coPlayCopies:           make(map[string]*coPlayCopyExpiry),
+		authSessions:           make(map[string]*authFlowSession),
+		cacheTTL:               300,
+		stickyTTL:              14400,
+		transferMode:           "on",
+		instantTransferDir:     "/Hexgate",
+		coPlayCopyDir:          defaultCoPlayCopyDir,
 	}
 	p115.SetCookieFailureHandler(func(accountName, reason string) {
 		p.disableRuntimeCookieByAccount(accountName, reason)
@@ -343,11 +366,16 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 	var (
 		newDrivers       []*poolDriverEntry
 		newGuests        []*poolGuestEntry
-		personalByInst   = make(map[string]*poolGuestEntry)
+		guestsByInst     = make(map[string]*poolGuestEntry)
 		newPersonal      = make(map[string][]*poolGuestEntry)
+		newGroupBound    = make(map[string][]*poolGuestEntry)
+		newGroupPublic   = make(map[string][]*poolGuestEntry)
+		newDirectMain    = make(map[string]struct{})
+		newFallbackMap   = make(map[string]string)
 		nextFingerprints = make(map[string]struct{})
 		disabledDetected []string
 		skipLoginCheck   = false
+		now              = time.Now()
 	)
 	if cfg.Extra != nil {
 		skipLoginCheck, _ = cfg.Extra["skip_login_check"].(bool)
@@ -412,12 +440,18 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 		if entryUID == "" {
 			entryUID = p115.NormalizeCookieUID(d.GetUserID())
 		}
+		vipStatus := d.GetVipStatus()
+		if (role == "guest" || role == "personal") && vipStatus.Known && !vipStatus.IsPlayableAt(now) {
+			log.Printf("[115-plugin] 小号「%s」非有效 115 会员（%s），无法播放已拦截入转存播放池", name, firstNonEmptyString(vipStatus.LevelName, "普通用户/已过期"))
+			_ = d.Close()
+			continue
+		}
 		cdnCli := newCDNHTTPClient(cookie, extraString(instCfg.Extra, "proxy"))
 		switch role {
 		case "guest":
 			fp := poolAccountFingerprint("guest", name, cookie)
 			nextFingerprints[fp] = struct{}{}
-			newGuests = append(newGuests, &poolGuestEntry{
+			g := &poolGuestEntry{
 				instanceID:     instCfg.ID,
 				name:           name,
 				configName:     instCfg.Name,
@@ -425,11 +459,19 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 				cookie:         cookie,
 				driver:         d,
 				cdnClient:      cdnCli,
+				vipStatus:      vipStatus,
 				targetDirID:    "0",
 				cleanupEnabled: extraBool(instCfg.Extra, "guest_cleanup_enabled"),
 				cleanupLow:     extraInt(instCfg.Extra, "guest_cleanup_low"),
 				cleanupHigh:    extraInt(instCfg.Extra, "guest_cleanup_high"),
-			})
+			}
+			newGuests = append(newGuests, g)
+			if instCfg.ID != "" {
+				guestsByInst[instCfg.ID] = g
+			}
+			if name != "" {
+				guestsByInst[name] = g
+			}
 		case "personal":
 			fp := poolAccountFingerprint("personal", name, cookie)
 			nextFingerprints[fp] = struct{}{}
@@ -441,16 +483,17 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 				cookie:         cookie,
 				driver:         d,
 				cdnClient:      cdnCli,
+				vipStatus:      vipStatus,
 				targetDirID:    "0",
 				cleanupEnabled: extraBool(instCfg.Extra, "guest_cleanup_enabled"),
 				cleanupLow:     extraInt(instCfg.Extra, "guest_cleanup_low"),
 				cleanupHigh:    extraInt(instCfg.Extra, "guest_cleanup_high"),
 			}
 			if instCfg.ID != "" {
-				personalByInst[instCfg.ID] = g
+				guestsByInst[instCfg.ID] = g
 			}
 			if name != "" {
-				personalByInst[name] = g
+				guestsByInst[name] = g
 			}
 		default:
 			fp := poolAccountFingerprint("main", name, cookie)
@@ -471,41 +514,74 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 		}
 	}
 
-	appendPersonalTarget := func(userKey, targetInst string) {
+	appendGuestTarget := func(dst map[string][]*poolGuestEntry, userKey, targetInst string) {
 		userKey = strings.TrimSpace(userKey)
 		targetInst = strings.TrimSpace(targetInst)
 		if userKey == "" || targetInst == "" {
 			return
 		}
-		g := personalByInst[targetInst]
+		g := guestsByInst[targetInst]
 		if g == nil {
 			return
 		}
-		for _, existing := range newPersonal[userKey] {
+		for _, existing := range dst[userKey] {
 			if existing == g {
 				return
 			}
 		}
-		newPersonal[userKey] = append(newPersonal[userKey], g)
+		dst[userKey] = append(dst[userKey], g)
 	}
 	for userKey, targets := range cfg.UserKeyGroups {
 		for _, targetInst := range targets {
-			appendPersonalTarget(userKey, targetInst)
+			appendGuestTarget(newPersonal, userKey, targetInst)
 		}
 	}
 	for userKey, targetInst := range cfg.UserKeyMap {
-		appendPersonalTarget(userKey, targetInst)
+		appendGuestTarget(newPersonal, userKey, targetInst)
+	}
+	for userKey, targets := range cfg.UserKeyGroupGuests {
+		for _, targetInst := range targets {
+			appendGuestTarget(newGroupBound, userKey, targetInst)
+		}
+	}
+	for userKey, targets := range cfg.UserKeyPublicGuests {
+		for _, targetInst := range targets {
+			appendGuestTarget(newGroupPublic, userKey, targetInst)
+		}
+	}
+	for _, uk := range cfg.DirectMainUserKeys {
+		if uk = strings.TrimSpace(uk); uk != "" {
+			newDirectMain[uk] = struct{}{}
+		}
+	}
+	nextFallbackPolicy := normalizePoolFallbackPolicy(cfg.TransferFallbackPolicy)
+	for uk, rawPolicy := range cfg.UserKeyFallbackPolicy {
+		uk = strings.TrimSpace(uk)
+		if uk == "" {
+			continue
+		}
+		pVal := strings.ToLower(strings.TrimSpace(rawPolicy))
+		if pVal == "fallback_main" || pVal == "strict_no_main" {
+			newFallbackMap[uk] = pVal
+		}
 	}
 
 	p.poolMu.Lock()
 	oldDrivers := p.driverEntries
 	oldGuests := p.guestEntries
 	oldPersonal := p.personalGuests
+	oldGroupBound := p.groupBoundGuests
+	oldGroupPublic := p.groupPublicGuests
 	oldFingerprints := p.poolFingerprints
 
 	p.driverEntries = newDrivers
 	p.guestEntries = newGuests
 	p.personalGuests = newPersonal
+	p.groupBoundGuests = newGroupBound
+	p.groupPublicGuests = newGroupPublic
+	p.directMainUserKeys = newDirectMain
+	p.transferFallbackPolicy = nextFallbackPolicy
+	p.userKeyFallbackPolicy = newFallbackMap
 	p.poolFingerprints = nextFingerprints
 
 	if cfg.CacheTTLSec > 0 {
@@ -568,24 +644,33 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 				p.purgeDownloadCachesForAccount(old.name)
 			}
 		}
-		seenOldPersonal := make(map[*poolGuestEntry]struct{}, len(oldPersonal))
-		for _, group := range oldPersonal {
-			for _, old := range group {
-				if old == nil {
-					continue
-				}
-				if _, dup := seenOldPersonal[old]; dup {
-					continue
-				}
-				seenOldPersonal[old] = struct{}{}
-				fp := poolAccountFingerprint("personal", firstNonEmptyString(old.configName, old.name), old.cookie)
-				if _, ok := nextFingerprints[fp]; !ok {
-					p.purgeDownloadCachesForAccount(old.name)
+		seenOldPersonal := make(map[*poolGuestEntry]struct{}, len(oldPersonal)+len(oldGroupBound)+len(oldGroupPublic))
+		purgeScopedOld := func(m map[string][]*poolGuestEntry) {
+			for _, group := range m {
+				for _, old := range group {
+					if old == nil {
+						continue
+					}
+					if _, dup := seenOldPersonal[old]; dup {
+						continue
+					}
+					seenOldPersonal[old] = struct{}{}
+					scope := "personal"
+					if !strings.HasPrefix(old.name, "personal:") {
+						scope = "guest"
+					}
+					fp := poolAccountFingerprint(scope, firstNonEmptyString(old.configName, old.name), old.cookie)
+					if _, ok := nextFingerprints[fp]; !ok {
+						p.purgeDownloadCachesForAccount(old.name)
+					}
 				}
 			}
 		}
+		purgeScopedOld(oldPersonal)
+		purgeScopedOld(oldGroupBound)
+		purgeScopedOld(oldGroupPublic)
 	}
-	closePoolEntries(oldDrivers, oldGuests, oldPersonal)
+	closePoolEntries(oldDrivers, oldGuests, oldPersonal, oldGroupBound, oldGroupPublic)
 	return nil
 }
 
@@ -598,7 +683,7 @@ func closeHTTPClientIdle(c *http.Client) {
 	}
 }
 
-func closePoolEntries(drivers []*poolDriverEntry, guests []*poolGuestEntry, personal map[string][]*poolGuestEntry) {
+func closePoolEntries(drivers []*poolDriverEntry, guests []*poolGuestEntry, scopedMaps ...map[string][]*poolGuestEntry) {
 	for _, d := range drivers {
 		if d == nil {
 			continue
@@ -608,30 +693,38 @@ func closePoolEntries(drivers []*poolDriverEntry, guests []*poolGuestEntry, pers
 		}
 		closeHTTPClientIdle(d.cdnClient)
 	}
-	for _, g := range guests {
+	seen := make(map[*poolGuestEntry]struct{}, len(guests))
+	closeGuest := func(g *poolGuestEntry) {
 		if g == nil {
-			continue
+			return
 		}
+		if _, dup := seen[g]; dup {
+			return
+		}
+		seen[g] = struct{}{}
 		if g.driver != nil {
 			_ = g.driver.Close()
 		}
 		closeHTTPClientIdle(g.cdnClient)
 	}
-	seen := make(map[*poolGuestEntry]struct{}, len(personal))
-	for _, group := range personal {
-		for _, g := range group {
-			if g == nil {
-				continue
+	for _, g := range guests {
+		closeGuest(g)
+	}
+	for _, m := range scopedMaps {
+		for _, group := range m {
+			for _, g := range group {
+				closeGuest(g)
 			}
-			if _, dup := seen[g]; dup {
-				continue
-			}
-			seen[g] = struct{}{}
-			if g.driver != nil {
-				_ = g.driver.Close()
-			}
-			closeHTTPClientIdle(g.cdnClient)
 		}
+	}
+}
+
+func normalizePoolFallbackPolicy(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "strict_no_main":
+		return "strict_no_main"
+	default:
+		return "fallback_main"
 	}
 }
 
@@ -640,7 +733,6 @@ func (p *Plugin115) ResolvePoolStream(ctx context.Context, req vfsplugin.StreamR
 	if selected == nil {
 		selected = p.pickDriverByIP(req.ClientIP)
 	}
-	personalGuests := p.pickGuestsForUserKey(req.UserKey)
 	userAgent := normalizeUserAgent(req.UserAgent)
 
 	pickCode := strings.TrimSpace(req.PickCode)
@@ -654,8 +746,10 @@ func (p *Plugin115) ResolvePoolStream(ctx context.Context, req vfsplugin.StreamR
 		sourceRef = pickCodeRefPrefix + pickCode
 	}
 
-	if p.shouldUseInstantTransfer() && selected != nil {
-		targetGuests := p.instantTransferTargetGuests(personalGuests...)
+	// P0: 直连主号白名单直接跳过大号转小号，走主号直链
+	if p.shouldUseInstantTransfer() && selected != nil && !p.isDirectMainUser(req.UserKey) {
+		targetGuests := p.resolveTransferCandidateGuests(req.UserKey, time.Now())
+		var transferErr error
 		if len(targetGuests) > 0 {
 			adapterSource := sourceRef
 			filename := filepathBaseForTransfer(adapterSource)
@@ -678,9 +772,24 @@ func (p *Plugin115) ResolvePoolStream(ctx context.Context, req vfsplugin.StreamR
 					DisabledInstances: p.drainDisabledInstances(),
 				}, nil
 			}
-			if itErr != nil {
-				log.Printf("[hexgate·115] 访客秒传至主池失败，改用主账号「%s」直链（来源 %s）：%v", selected.name, adapterSource, itErr)
+			transferErr = itErr
+		}
+		// P4: 无可用 VIP 小号或全部转存失败，根据有效回退策略决定是否允许回退主号
+		if p.effectiveFallbackPolicy(req.UserKey) == "strict_no_main" {
+			disabled := p.drainDisabledInstances()
+			msg := "当前无可用 115 会员小号且策略禁止回退主号"
+			if transferErr != nil {
+				msg = "VIP 小号转存失败且策略禁止回退主号: " + transferErr.Error()
 			}
+			pe := vfsplugin.NewError(vfsplugin.ErrCodeRateLimited, "%s", msg)
+			pe.Details = map[string]any{"reason": "strict_no_main"}
+			if len(disabled) > 0 {
+				pe.Details["disabled_instances"] = disabled
+			}
+			return nil, pe
+		}
+		if transferErr != nil {
+			log.Printf("[hexgate·115] 访客秒传至主池失败，改用主账号「%s」直链（来源 %s）：%v", selected.name, sourceRef, transferErr)
 		}
 	}
 

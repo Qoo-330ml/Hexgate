@@ -290,38 +290,68 @@ type SubscriptionSeedGuard struct {
 }
 
 type CookiesConfig struct {
-	CacheTTL                   int           `yaml:"cache_ttl" json:"cache_ttl"`
-	StickyTTL                  int           `yaml:"sticky_ttl" json:"sticky_ttl"`
-	QPS                        float64       `yaml:"qps" json:"qps"`
-	DownloadQPS                float64       `yaml:"download_qps" json:"download_qps"`
-	SignInEnabled              bool          `yaml:"sign_in_enabled" json:"sign_in_enabled"`
-	TransferMode               string        `yaml:"transfer_mode" json:"transfer_mode"`
-	InstantTransferDir         string        `yaml:"instant_transfer_dir" json:"instant_transfer_dir"`
-	CoPlayCopyEnabled          bool          `yaml:"coplay_copy_enabled" json:"coplay_copy_enabled"`
-	CoPlayCopyDir              string        `yaml:"coplay_copy_dir" json:"coplay_copy_dir"`
-	CoPlaySessionTTL           int           `yaml:"coplay_session_ttl" json:"coplay_session_ttl"`
-	DailyBudget                int           `yaml:"daily_budget" json:"daily_budget"`
-	MaxReadSlots               int           `yaml:"max_read_slots" json:"max_read_slots"`
-	BindingGenerationHighWater int64         `yaml:"binding_generation_high_water,omitempty" json:"binding_generation_high_water,omitempty"`
-	MainCookies                []CookieEntry `yaml:"main_cookies" json:"main_cookies"`
-	GuestCookies               []CookieEntry `yaml:"guest_cookies" json:"guest_cookies"`
+	CacheTTL                   int               `yaml:"cache_ttl" json:"cache_ttl"`
+	StickyTTL                  int               `yaml:"sticky_ttl" json:"sticky_ttl"`
+	QPS                        float64           `yaml:"qps" json:"qps"`
+	DownloadQPS                float64           `yaml:"download_qps" json:"download_qps"`
+	SignInEnabled              bool              `yaml:"sign_in_enabled" json:"sign_in_enabled"`
+	TransferMode               string            `yaml:"transfer_mode" json:"transfer_mode"`
+	TransferFallbackPolicy     string            `yaml:"transfer_fallback_policy,omitempty" json:"transfer_fallback_policy,omitempty"` // "fallback_main" (default) | "strict_no_main"
+	GroupFallbackPolicies      map[string]string `yaml:"group_fallback_policies,omitempty" json:"group_fallback_policies,omitempty"`   // embyGroupID -> "fallback_main" | "strict_no_main"
+	DirectMainEmbyUsers        []BoundEmbyUser   `yaml:"direct_main_emby_users,omitempty" json:"direct_main_emby_users,omitempty"`
+	DirectMainEmbyGroups       []BoundEmbyGroup  `yaml:"direct_main_emby_groups,omitempty" json:"direct_main_emby_groups,omitempty"`
+	InstantTransferDir         string            `yaml:"instant_transfer_dir" json:"instant_transfer_dir"`
+	CoPlayCopyEnabled          bool              `yaml:"coplay_copy_enabled" json:"coplay_copy_enabled"`
+	CoPlayCopyDir              string            `yaml:"coplay_copy_dir" json:"coplay_copy_dir"`
+	CoPlaySessionTTL           int               `yaml:"coplay_session_ttl" json:"coplay_session_ttl"`
+	DailyBudget                int               `yaml:"daily_budget" json:"daily_budget"`
+	MaxReadSlots               int               `yaml:"max_read_slots" json:"max_read_slots"`
+	BindingGenerationHighWater int64             `yaml:"binding_generation_high_water,omitempty" json:"binding_generation_high_water,omitempty"`
+	MainCookies                []CookieEntry     `yaml:"main_cookies" json:"main_cookies"`
+	GuestCookies               []CookieEntry     `yaml:"guest_cookies" json:"guest_cookies"`
+}
+
+const (
+	TransferFallbackMain         = "fallback_main"
+	TransferFallbackStrictNoMain = "strict_no_main"
+)
+
+func NormalizeTransferFallbackPolicy(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case TransferFallbackStrictNoMain:
+		return TransferFallbackStrictNoMain
+	default:
+		return TransferFallbackMain
+	}
+}
+
+func (c CookiesConfig) EffectiveTransferFallbackPolicy() string {
+	return NormalizeTransferFallbackPolicy(c.TransferFallbackPolicy)
 }
 
 type CookieEntry struct {
-	Name                    string          `yaml:"name" json:"name"`
-	Enabled                 bool            `yaml:"enabled" json:"enabled"`
-	Cookie                  string          `yaml:"cookie" json:"cookie"`
-	LoadBalanceEnabled      bool            `yaml:"load_balance_enabled,omitempty" json:"load_balance_enabled,omitempty"`
-	OwnerEmbyUserID         string          `yaml:"owner_emby_user_id,omitempty" json:"owner_emby_user_id,omitempty"`
-	OwnerEmbyUserName       string          `yaml:"owner_emby_user_name,omitempty" json:"owner_emby_user_name,omitempty"`
-	PersonalTransferEnabled bool            `yaml:"personal_transfer_enabled,omitempty" json:"personal_transfer_enabled,omitempty"`
-	GuestCleanupEnabled     bool            `yaml:"guest_cleanup_enabled,omitempty" json:"guest_cleanup_enabled,omitempty"`
-	GuestCleanupLow         int             `yaml:"guest_cleanup_low,omitempty" json:"guest_cleanup_low,omitempty"`
-	GuestCleanupHigh        int             `yaml:"guest_cleanup_high,omitempty" json:"guest_cleanup_high,omitempty"`
-	BoundEmbyUsers          []BoundEmbyUser `yaml:"bound_emby_users,omitempty" json:"bound_emby_users,omitempty"`
+	Name                    string           `yaml:"name" json:"name"`
+	Enabled                 bool             `yaml:"enabled" json:"enabled"`
+	Cookie                  string           `yaml:"cookie" json:"cookie"`
+	LoadBalanceEnabled      bool             `yaml:"load_balance_enabled,omitempty" json:"load_balance_enabled,omitempty"`
+	PublicPoolScope         string           `yaml:"public_pool_scope,omitempty" json:"public_pool_scope,omitempty"`   // "" | "all" | "groups" (effective when LoadBalanceEnabled=true)
+	PublicPoolGroups        []BoundEmbyGroup `yaml:"public_pool_groups,omitempty" json:"public_pool_groups,omitempty"` // Emby groups allowed when PublicPoolScope=="groups"
+	OwnerEmbyUserID         string           `yaml:"owner_emby_user_id,omitempty" json:"owner_emby_user_id,omitempty"`
+	OwnerEmbyUserName       string           `yaml:"owner_emby_user_name,omitempty" json:"owner_emby_user_name,omitempty"`
+	PersonalTransferEnabled bool             `yaml:"personal_transfer_enabled,omitempty" json:"personal_transfer_enabled,omitempty"`
+	GuestCleanupEnabled     bool             `yaml:"guest_cleanup_enabled,omitempty" json:"guest_cleanup_enabled,omitempty"`
+	GuestCleanupLow         int              `yaml:"guest_cleanup_low,omitempty" json:"guest_cleanup_low,omitempty"`
+	GuestCleanupHigh        int              `yaml:"guest_cleanup_high,omitempty" json:"guest_cleanup_high,omitempty"`
+	BoundEmbyUsers          []BoundEmbyUser  `yaml:"bound_emby_users,omitempty" json:"bound_emby_users,omitempty"`
+	BoundEmbyGroups         []BoundEmbyGroup `yaml:"bound_emby_groups,omitempty" json:"bound_emby_groups,omitempty"`
 }
 
 type BoundEmbyUser struct {
+	ID   string `yaml:"id" json:"id"`
+	Name string `yaml:"name" json:"name"`
+}
+
+type BoundEmbyGroup struct {
 	ID   string `yaml:"id" json:"id"`
 	Name string `yaml:"name" json:"name"`
 }
@@ -1097,6 +1127,47 @@ func (e CookieEntry) PersonalTransferUserIDs() []string {
 	return ids
 }
 
+func (e CookieEntry) EffectivePublicPoolScope() string {
+	if !e.LoadBalanceEnabled {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(e.PublicPoolScope)) {
+	case "groups":
+		return "groups"
+	case "all":
+		return "all"
+	default:
+		if len(e.PublicPoolGroupIDs()) > 0 {
+			return "groups"
+		}
+		return "all"
+	}
+}
+
+func (e CookieEntry) PublicPoolGroupIDs() []string {
+	return dedupeGroupIDs(e.PublicPoolGroups)
+}
+
+func (e CookieEntry) BoundEmbyGroupIDs() []string {
+	return dedupeGroupIDs(e.BoundEmbyGroups)
+}
+
+func dedupeGroupIDs(groups []BoundEmbyGroup) []string {
+	if len(groups) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(groups))
+	ids := make([]string, 0, len(groups))
+	for _, g := range groups {
+		id := strings.TrimSpace(g.ID)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
 func (c *Config) ActiveOpen115Accounts() []Open115Entry {
 	return c.activeOpen115AccountsByRole("")
 }
@@ -1466,7 +1537,29 @@ func (c *Config) applyDefaults() {
 	if c.Cookies.DownloadQPS <= 0 {
 		c.Cookies.DownloadQPS = 1
 	}
-	c.Cookies.TransferMode = "on"
+	switch strings.ToLower(strings.TrimSpace(c.Cookies.TransferMode)) {
+	case "off":
+		c.Cookies.TransferMode = "off"
+	default:
+		c.Cookies.TransferMode = "on"
+	}
+	c.Cookies.TransferFallbackPolicy = NormalizeTransferFallbackPolicy(c.Cookies.TransferFallbackPolicy)
+	if len(c.Cookies.GroupFallbackPolicies) > 0 {
+		cleaned := make(map[string]string, len(c.Cookies.GroupFallbackPolicies))
+		for rawID, rawPolicy := range c.Cookies.GroupFallbackPolicies {
+			gid := strings.TrimSpace(rawID)
+			p := strings.ToLower(strings.TrimSpace(rawPolicy))
+			if gid == "" || (p != TransferFallbackMain && p != TransferFallbackStrictNoMain) {
+				continue
+			}
+			cleaned[gid] = p
+		}
+		if len(cleaned) == 0 {
+			c.Cookies.GroupFallbackPolicies = nil
+		} else {
+			c.Cookies.GroupFallbackPolicies = cleaned
+		}
+	}
 	if strings.TrimSpace(c.Cookies.InstantTransferDir) == "" {
 		c.Cookies.InstantTransferDir = "/Hexgate"
 	}

@@ -501,6 +501,14 @@ func normalizeGuestCookieBindings(cfg *gcfg.Config) bool {
 		if len(bound) == 0 {
 			entry.PersonalTransferEnabled = false
 		}
+		if normGroups, gChanged := dedupeBoundEmbyGroups(entry.BoundEmbyGroups); gChanged {
+			entry.BoundEmbyGroups = normGroups
+			changed = true
+		}
+		if normPoolGroups, pChanged := dedupeBoundEmbyGroups(entry.PublicPoolGroups); pChanged {
+			entry.PublicPoolGroups = normPoolGroups
+			changed = true
+		}
 		if originalPersonal != entry.PersonalTransferEnabled || len(originalBound) != len(bound) {
 			changed = true
 			continue
@@ -512,7 +520,61 @@ func normalizeGuestCookieBindings(cfg *gcfg.Config) bool {
 			}
 		}
 	}
+	if normDirectUsers, uChanged := dedupeBoundEmbyUsers(cfg.Cookies.DirectMainEmbyUsers); uChanged {
+		cfg.Cookies.DirectMainEmbyUsers = normDirectUsers
+		changed = true
+	}
+	if normDirectGroups, gChanged := dedupeBoundEmbyGroups(cfg.Cookies.DirectMainEmbyGroups); gChanged {
+		cfg.Cookies.DirectMainEmbyGroups = normDirectGroups
+		changed = true
+	}
 	return changed
+}
+
+func dedupeBoundEmbyUsers(items []gcfg.BoundEmbyUser) ([]gcfg.BoundEmbyUser, bool) {
+	if len(items) == 0 {
+		return items, false
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]gcfg.BoundEmbyUser, 0, len(items))
+	changed := false
+	for _, item := range items {
+		id := strings.TrimSpace(item.ID)
+		name := strings.TrimSpace(item.Name)
+		if id == "" || seen[id] {
+			changed = true
+			continue
+		}
+		seen[id] = true
+		if id != item.ID || name != item.Name {
+			changed = true
+		}
+		out = append(out, gcfg.BoundEmbyUser{ID: id, Name: name})
+	}
+	return out, changed
+}
+
+func dedupeBoundEmbyGroups(items []gcfg.BoundEmbyGroup) ([]gcfg.BoundEmbyGroup, bool) {
+	if len(items) == 0 {
+		return items, false
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]gcfg.BoundEmbyGroup, 0, len(items))
+	changed := false
+	for _, item := range items {
+		id := strings.TrimSpace(item.ID)
+		name := strings.TrimSpace(item.Name)
+		if id == "" || seen[id] {
+			changed = true
+			continue
+		}
+		seen[id] = true
+		if id != item.ID || name != item.Name {
+			changed = true
+		}
+		out = append(out, gcfg.BoundEmbyGroup{ID: id, Name: name})
+	}
+	return out, changed
 }
 
 func removeBoundEmbyUser(entry *gcfg.CookieEntry, embyUserID string) {

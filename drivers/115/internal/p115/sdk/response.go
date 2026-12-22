@@ -1,6 +1,7 @@
 package sdk
 
 import (
+	"bytes"
 	"encoding/json"
 	"time"
 )
@@ -282,6 +283,43 @@ type Privilege struct {
 	Expire int       `json:"expire"`
 	State  bool      `json:"state"`
 	Mark   StringInt `json:"mark"`
+}
+
+func isPHPEmptyObjectToken(b []byte) bool {
+	trimmed := bytes.TrimSpace(b)
+	return len(trimmed) == 0 ||
+		bytes.Equal(trimmed, []byte("null")) ||
+		bytes.Equal(trimmed, []byte("false")) ||
+		bytes.Equal(trimmed, []byte(`""`)) ||
+		trimmed[0] == '['
+}
+
+func (u *UserInfo) UnmarshalJSON(b []byte) error {
+	if isPHPEmptyObjectToken(b) {
+		*u = UserInfo{}
+		return nil
+	}
+	type userInfoAlias UserInfo
+	var aux userInfoAlias
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	*u = UserInfo(aux)
+	return nil
+}
+
+func (p *Privilege) UnmarshalJSON(b []byte) error {
+	if isPHPEmptyObjectToken(b) {
+		*p = Privilege{}
+		return nil
+	}
+	type privilegeAlias Privilege
+	var aux privilegeAlias
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	*p = Privilege(aux)
+	return nil
 }
 
 type FileStatResponse struct {

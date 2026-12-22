@@ -474,6 +474,7 @@ type Driver115 struct {
 	proxyStream    *http.Client
 	apiLimiter     *priorityLimiter
 	qps            float64
+	vipStatus      VipStatus
 	// androidHealth 是 Android 取链接口的按账号熔断状态，只保护降级策略，不影响其他接口。
 	androidHealth     androidAPIHealth
 	dirCacheMu        sync.RWMutex
@@ -483,6 +484,53 @@ type Driver115 struct {
 	dirPickCodeCache  sync.Map
 	uploadDigestCache sync.Map
 	mu                sync.RWMutex
+}
+
+// VipStatus snapshots a 115 account's VIP membership status for playback eligibility gating.
+// 115 free accounts cannot stream via 302 direct links and must be blocked from playback transfer pools.
+type VipStatus struct {
+	Known     bool
+	Forever   bool
+	LevelName string
+	ExpireAt  int64
+}
+
+// IsPlayableAt reports whether the account is eligible for 115 302 playback at now.
+// When Known is false (e.g. login check skipped during rate-limit cooldown or unit test mock),
+// returns true to avoid false positives; once Known is true, only active VIP or lifetime VIP is playable.
+func (s VipStatus) IsPlayableAt(now time.Time) bool {
+	if !s.Known {
+		return true
+	}
+	if s.Forever {
+		return true
+	}
+	if s.LevelName == "" || s.LevelName == "普通用户" {
+		return false
+	}
+	if s.ExpireAt <= 0 {
+		return false
+	}
+	return now.Unix() < s.ExpireAt
+}
+
+func (d *Driver115) GetVipStatus() VipStatus {
+	if d == nil {
+		return VipStatus{}
+	}
+	d.mu.RLock()
+	v := d.vipStatus
+	d.mu.RUnlock()
+	return v
+}
+
+func (d *Driver115) SetVipStatus(status VipStatus) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.vipStatus = status
+	d.mu.Unlock()
 }
 
 type cachedUploadDigest struct {
@@ -628,6 +676,7 @@ type cachedLoginCheckEntry struct {
 	userID     string
 	userName   string
 	appVer     string
+	vipStatus  VipStatus
 	verifiedAt time.Time
 }
 
@@ -774,6 +823,9 @@ func (d *Driver115) loginCheck(forceFresh bool) error {
 			if cached.appVer != "" {
 				d.appVer = cached.appVer
 			}
+			if cached.vipStatus.Known {
+				d.vipStatus = cached.vipStatus
+			}
 			d.mu.Unlock()
 			return nil
 		}
@@ -803,10 +855,12 @@ func (d *Driver115) loginCheck(forceFresh bool) error {
 	}
 
 	userName := ""
+	var vipStatus VipStatus
 	getUserFailed := false
 	budget.recordUsage(1)
 	if userInfo, err := cli.GetUser(); err == nil {
 		userName = userInfo.UserName
+		vipStatus = extractNativeVipStatus(userInfo)
 	} else {
 		getUserFailed = true
 		if isLoginCheckAuthOrBlockErr(err) {
@@ -837,6 +891,9 @@ func (d *Driver115) loginCheck(forceFresh bool) error {
 	if userName != "" {
 		d.userName = userName
 	}
+	if vipStatus.Known {
+		d.vipStatus = vipStatus
+	}
 	d.appVer = appVer
 	finalUserName := d.userName
 	qps := d.qps
@@ -854,6 +911,7 @@ func (d *Driver115) loginCheck(forceFresh bool) error {
 			userID:     normalizedUID,
 			userName:   finalUserName,
 			appVer:     appVer,
+			vipStatus:  vipStatus,
 			verifiedAt: loginCheckNow(),
 		})
 	} else {
@@ -3348,6 +3406,19 @@ func (d *Driver115) GetSpaceInfo(ctx context.Context) (*SpaceInfoResponse, error
 	}, nil
 }
 
+func extractNativeVipStatus(user *sdkdriver.UserInfo) VipStatus {
+	if user == nil {
+		return VipStatus{}
+	}
+	levelName, expire := mapNativeVipLevel(user)
+	return VipStatus{
+		Known:     true,
+		Forever:   user.Forever == 1,
+		LevelName: levelName,
+		ExpireAt:  expire,
+	}
+}
+
 func mapNativeVipLevel(user *sdkdriver.UserInfo) (string, int64) {
 	if user == nil {
 		return "普通用户", 0
@@ -3429,6 +3500,9 @@ func (d *Driver115) GetAccountInfo(ctx context.Context) (*AccountInfoResponse, e
 	}
 	if userInfo != nil && userInfo.UserName != "" {
 		d.userName = userInfo.UserName
+	}
+	if userInfo != nil {
+		d.vipStatus = extractNativeVipStatus(userInfo)
 	}
 	d.mu.Unlock()
 
