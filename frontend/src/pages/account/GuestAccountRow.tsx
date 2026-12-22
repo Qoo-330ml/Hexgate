@@ -155,12 +155,12 @@ const GuestAccountRow = memo(function GuestAccountRow({
 
   return (
     <div
-      className={`group relative grid grid-cols-1 items-center gap-2.5 py-2.5 pl-3.5 pr-3 transition-colors hover:bg-muted/25 lg:grid-cols-[minmax(195px,1.25fr)_136px_minmax(235px,1.8fr)_auto] ${
+      className={`group relative grid grid-cols-1 items-center gap-2 py-2.5 pl-3.5 pr-2.5 transition-colors last:rounded-b-2xl hover:bg-muted/25 @[560px]:grid-cols-[minmax(0,1.3fr)_minmax(108px,0.85fr)_minmax(0,1.55fr)_86px] ${
         !vip.playable ? "bg-destructive/[0.025]" : ""
       }`}
     >
-      {/* Left 3px Status Accent Bar */}
-      <span className={`absolute inset-y-0 left-0 w-[3px] ${accentBarClass}`} />
+      {/* Left Floating Rounded Status Accent Pill */}
+      <span className={`absolute inset-y-2 left-1 w-[3px] rounded-full ${accentBarClass}`} />
 
       {/* Col 1: Identity + VIP Gate Status + Cookie Count */}
       <div className="flex min-w-0 items-center gap-2.5">
@@ -256,14 +256,14 @@ const GuestAccountRow = memo(function GuestAccountRow({
           info ? (
             <div className="space-y-1">
               <div className="flex items-baseline justify-between gap-1 text-[11px] tabular-nums">
-                <span className="truncate font-medium text-foreground">
-                  {formatSize(info.used_size)}
-                  <span className="text-[10px] text-muted-foreground"> / {formatSize(info.total_size)}</span>
-                </span>
+                <span className="truncate font-semibold text-foreground">{formatSize(info.used_size)}</span>
                 <span className={`shrink-0 text-[10.5px] font-semibold ${pctToneClass}`}>{pct.toFixed(0)}%</span>
               </div>
               <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
                 <div className={`h-full rounded-full transition-all ${barToneClass}`} style={{ width: `${pct}%` }} />
+              </div>
+              <div className="truncate text-[10px] text-muted-foreground tabular-nums">
+                共 {formatSize(info.total_size)}
               </div>
             </div>
           ) : (
@@ -275,7 +275,7 @@ const GuestAccountRow = memo(function GuestAccountRow({
               className="h-6 bg-background/60 px-2 text-[11px]"
             >
               {loading ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
-              校验 VIP / 容量
+              校验 VIP
             </Button>
           )
         ) : (
@@ -293,31 +293,31 @@ const GuestAccountRow = memo(function GuestAccountRow({
 
       {/* Col 3: Pool Scope & Emby User/Group Bindings */}
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-        {/* Compact Scope Selector */}
-        <select
-          aria-label={`${displayName} 归属池范围`}
-          value={!vip.playable ? "bound_only" : poolMode}
-          disabled={!vip.playable}
-          onChange={e => onSetPoolMode(group.indices, e.target.value as GuestPoolMode, info)}
-          title={!vip.playable ? "非有效 115 会员无法加入公共播放池，续费并刷新后可启用" : "设置该小号是否加入公共转存池及可见范围"}
-          className={`h-6 rounded-md border px-1.5 text-[11px] font-medium outline-none transition-colors ${
-            !vip.playable
-              ? "cursor-not-allowed border-destructive/30 bg-destructive/5 text-destructive/80"
-              : poolMode === "public_all"
+        {vip.playable ? (
+          <select
+            aria-label={`${displayName} 归属池范围`}
+            value={poolMode}
+            onChange={e => onSetPoolMode(group.indices, e.target.value as GuestPoolMode, info)}
+            title="设置该小号是否加入公共转存池及可见范围"
+            className={`h-6 max-w-full rounded-md border px-1.5 text-[11px] font-medium outline-none transition-colors ${
+              poolMode === "public_all"
                 ? "border-primary/35 bg-primary/8 text-primary"
                 : poolMode === "public_groups"
                   ? "border-indigo-500/35 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400"
                   : "border-border bg-background/70 text-foreground"
-          }`}
-        >
-          <option value="bound_only">仅绑定专属</option>
-          <option value="public_groups">公共池 · 指定组</option>
-          <option value="public_all">公共池 · 全部用户</option>
-        </select>
-
-        {!vip.playable && (
-          <span className="text-[10.5px] text-destructive/90">
-            已拦截出池 · 仅签到
+            }`}
+          >
+            <option value="bound_only">仅绑定专属</option>
+            <option value="public_groups">公共池 · 指定组</option>
+            <option value="public_all">公共池 · 全部用户</option>
+          </select>
+        ) : (
+          <span
+            className="inline-flex h-6 max-w-full items-center gap-1 rounded-md border border-destructive/25 bg-destructive/8 px-2 text-[10.5px] font-medium text-destructive"
+            title="115 免费号或过期会员无法播放，已自动拦截出池；续费 115 VIP 并刷新后可加入公共池或启用专属转存"
+          >
+            <ShieldAlert className="h-3 w-3 shrink-0" />
+            <span className="truncate">已拦截出池 · 仅签到</span>
           </span>
         )}
 
@@ -399,8 +399,8 @@ const GuestAccountRow = memo(function GuestAccountRow({
           return (
             <span
               key={`bu-${u.id}`}
-              className="inline-flex h-5 items-center gap-1 rounded-md border border-primary/25 bg-primary/8 px-1.5 text-[10.5px] font-medium text-primary"
-              title="P1 个人专属绑定用户（优先使用此小号）"
+              className={`inline-flex h-5 items-center gap-1 rounded-md border border-primary/25 bg-primary/8 px-1.5 text-[10.5px] font-medium text-primary ${!vip.playable ? "opacity-65" : ""}`}
+              title={!vip.playable ? "已预绑定（P1 个人专属），续费 115 VIP 后恢复生效" : "P1 个人专属绑定用户（优先使用此小号）"}
             >
               <User className="h-2.5 w-2.5 shrink-0" />
               <span className="max-w-[85px] truncate">{label}</span>
@@ -420,8 +420,8 @@ const GuestAccountRow = memo(function GuestAccountRow({
         {boundGroups.map(bg => (
           <span
             key={`bg-${bg.id}`}
-            className="inline-flex h-5 items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-400"
-            title="P2 用户组专属绑定（组内成员优先使用此小号）"
+            className={`inline-flex h-5 items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-400 ${!vip.playable ? "opacity-65" : ""}`}
+            title={!vip.playable ? "已预绑定（P2 用户组专属），续费 115 VIP 后恢复生效" : "P2 用户组专属绑定（组内成员优先使用此小号）"}
           >
             <Users className="h-2.5 w-2.5 shrink-0" />
             <span className="max-w-[90px] truncate">{bg.name || bg.id}</span>
@@ -531,37 +531,16 @@ const GuestAccountRow = memo(function GuestAccountRow({
         </div>
       </div>
 
-      {/* Col 4: Compact Actions */}
-      <div className="flex shrink-0 items-center justify-end gap-0.5">
-        {hasAnyCookie && (
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            disabled={loading}
-            onClick={() => onRefreshInfo(refreshTargetIdx)}
-            title="刷新 VIP 状态与容量"
-            className="h-7 w-7 text-muted-foreground hover:text-foreground"
-          >
-            {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-          </Button>
-        )}
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          onClick={() => onOpenCredentials(group.primaryIndex, group.primaryIndex)}
-          title="管理多端 Cookie 与自动清理"
-          className="h-7 w-7 text-muted-foreground hover:text-foreground"
-        >
-          <Settings className="h-3.5 w-3.5" />
-        </Button>
+      {/* Col 4: Compact Actions (strictly within 86px track) */}
+      <div className="flex w-full shrink-0 items-center justify-end gap-0.5 @[560px]:w-[86px]">
         {confirmDelete ? (
-          <div className="flex items-center gap-1 rounded-md border border-destructive/30 bg-destructive/10 px-1.5 py-0.5">
+          <div className="flex items-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-1.5 py-0.5">
             <button
               type="button"
               onClick={() => onRemoveGroup(group.indices)}
               className="text-[10.5px] font-semibold text-destructive hover:underline"
             >
-              确认删
+              删除
             </button>
             <button
               type="button"
@@ -572,15 +551,38 @@ const GuestAccountRow = memo(function GuestAccountRow({
             </button>
           </div>
         ) : (
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            onClick={() => setConfirmDelete(true)}
-            title={totalCount > 1 ? `删除该账号及全部 ${totalCount} 条 Cookie` : "删除此访客小号"}
-            className="h-7 w-7 text-muted-foreground hover:text-destructive"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </Button>
+          <>
+            {hasAnyCookie && (
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                disabled={loading}
+                onClick={() => onRefreshInfo(refreshTargetIdx)}
+                title="刷新 VIP 状态与容量"
+                className="h-7 w-7 text-muted-foreground hover:text-foreground"
+              >
+                {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={() => onOpenCredentials(group.primaryIndex, group.primaryIndex)}
+              title="管理多端 Cookie 与自动清理"
+              className="h-7 w-7 text-muted-foreground hover:text-foreground"
+            >
+              <Settings className="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={() => setConfirmDelete(true)}
+              title={totalCount > 1 ? `删除该账号及全部 ${totalCount} 条 Cookie` : "删除此访客小号"}
+              className="h-7 w-7 text-muted-foreground hover:text-destructive"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+          </>
         )}
       </div>
     </div>

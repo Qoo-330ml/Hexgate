@@ -224,9 +224,9 @@ export function Account115Workspace({
   }
 
   return (
-    <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_302px]">
+    <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_280px]">
       {/* Left Column: Slim Main Strip + Compact Guest List */}
-      <div className="min-w-0 space-y-4">
+      <div className="@container min-w-0 space-y-4">
         {/* Main Account Slim Strip */}
         <section className="space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -324,8 +324,8 @@ export function Account115Workspace({
                 )}
               </div>
             </div>
-            <span className="hidden text-[11px] text-muted-foreground lg:inline">
-              仅有效 115 会员参与转存播放 · 免费/过期号自动拦截出池
+            <span className="hidden text-[11px] text-muted-foreground @[760px]:inline">
+              仅有效 VIP 参与转存播放 · 免费/过期自动拦截
             </span>
           </div>
 
@@ -343,12 +343,12 @@ export function Account115Workspace({
             </div>
           ) : (
             <div className="overflow-visible rounded-2xl border border-border/80 bg-card shadow-xs">
-              {/* Compact Table Header (Desktop) */}
-              <div className="hidden items-center gap-2.5 border-b border-border/70 bg-muted/35 py-1.5 pl-3.5 pr-3 text-[10.5px] font-semibold text-muted-foreground lg:grid lg:grid-cols-[minmax(195px,1.25fr)_136px_minmax(235px,1.8fr)_auto]">
+              {/* Compact Table Header (Container-aware) */}
+              <div className="hidden items-center gap-2 rounded-t-2xl border-b border-border/70 bg-muted/35 py-1.5 pl-3.5 pr-2.5 text-[10.5px] font-semibold text-muted-foreground @[560px]:grid @[560px]:grid-cols-[minmax(0,1.3fr)_minmax(108px,0.85fr)_minmax(0,1.55fr)_86px]">
                 <span>小号与 VIP 门禁状态</span>
                 <span>可用空间</span>
-                <span>归属池范围与 Emby 专属绑定（P1–P3）</span>
-                <span className="w-[84px] text-right">操作</span>
+                <span>归属池范围与 Emby 绑定（P1–P3）</span>
+                <span className="text-right">操作</span>
               </div>
               <div className="divide-y divide-border/70">
                 {filteredGuestGroups.map(({ group, displayOrder, info }) => {
