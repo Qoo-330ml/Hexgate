@@ -1,9 +1,12 @@
 package plugins
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	neturl "net/url"
 	"strings"
 	"sync/atomic"
@@ -393,4 +396,298 @@ func TestEmby48TokenAuthAvoidsUsersMe500AndHandlesRealUserTokens(t *testing.T) {
 	if hits := usersMeHits.Load(); hits != 0 {
 		t.Fatalf("expected 0 calls to /emby/Users/Me on Emby 4.8.11, got %d", hits)
 	}
+}
+
+func TestParseProcNetRouteDefaultGateways(t *testing.T) {
+	encodeIPv4 := func(a, b, c, d byte) string {
+		v := binary.NativeEndian.Uint32([]byte{a, b, c, d})
+		return fmt.Sprintf("%08X", v)
+	}
+	raw := strings.Join([]string{
+		"Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT",
+		"eth0\t00000000\t" + encodeIPv4(172, 17, 0, 1) + "\t0003\t0\t0\t0\t00000000\t0\t0\t0",
+		"eth1\t00000000\t" + encodeIPv4(192, 168, 112, 1) + "\t0003\t0\t0\t100\t00000000\t0\t0\t0",
+		"eth0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0",
+		"eth2\t00000000\t" + encodeIPv4(10, 0, 0, 1) + "\t0001\t0\t0\t0\t00000000\t0\t0\t0",
+	}, "\n")
+
+	gws := parseProcNetRouteDefaultGateways(raw)
+	if len(gws) != 2 {
+		t.Fatalf("got %d gateways (%v), want 2", len(gws), gws)
+	}
+	if gws[0] != netip.MustParseAddr("172.17.0.1") || gws[1] != netip.MustParseAddr("192.168.112.1") {
+		t.Fatalf("unexpected gateways: %v", gws)
+	}
+}
+
+func TestDirectEmbyServerContainerBridgeHairpinAuth(t *testing.T) {
+	origDetect := detectLocalNetworkTopology
+	t.Cleanup(func() {
+		detectLocalNetworkTopology = origDetect
+		resetLocalNetworkTopologyCache()
+	})
+
+	withTopology := func(topo localNetworkTopology) {
+		detectLocalNetworkTopology = func() localNetworkTopology { return topo }
+		resetLocalNetworkTopologyCache()
+	}
+
+	newSTRMRedir := func(embyURL string, additional []string) *Redir302 {
+		r := &Redir302{
+			CacheTTL:           1800,
+			EmbyURL:            embyURL,
+			additionalEmbyURLs: additional,
+			StandardSTRMHost:   "192.168.10.50:2083",
+			logger:             zap.NewNop(),
+		}
+		r.downloadCache.Store(pickCodeDownloadCacheKey("pc-bridge", "LuxPlayer/1.0.10 (iOS)"), &downloadURLCacheEntry{
+			url:       "https://cdnfhnfile.115.com/bridge.mkv?t=9999999999",
+			expiresAt: time.Now().Add(time.Minute),
+			fileName:  "bridge.mkv",
+		})
+		return r
+	}
+
+	callSTRM := func(t *testing.T, r *Redir302, remoteAddr, xff string) int {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://192.168.10.50:2083/strm/api/302?pickcode=pc-bridge", nil)
+		req.RemoteAddr = remoteAddr
+		req.Header.Set("User-Agent", "LuxPlayer/1.0.10 (iOS)")
+		if xff != "" {
+			req.Header.Set("X-Forwarded-For", xff)
+		}
+		rec := httptest.NewRecorder()
+		if err := r.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+			t.Fatal("next should not be called")
+			return nil
+		})); err != nil {
+			t.Fatal(err)
+		}
+		return rec.Code
+	}
+
+	t.Run("docker default bridge allows gateway hairpin but blocks LAN/proxy/XFF", func(t *testing.T) {
+		withTopology(localNetworkTopology{
+			inContainer:     true,
+			localAddrs:      []netip.Addr{netip.MustParseAddr("172.17.0.8")},
+			localPrefixes:   []netip.Prefix{netip.MustParsePrefix("172.17.0.0/16")},
+			defaultGateways: []netip.Addr{netip.MustParseAddr("172.17.0.1")},
+		})
+		r := newSTRMRedir("http://192.168.10.50:8097", nil)
+
+		if code := callSTRM(t, r, "172.17.0.1:45123", ""); code != http.StatusFound {
+			t.Fatalf("expected 302 for Docker bridge gateway hairpin, got %d", code)
+		}
+		if code := callSTRM(t, r, "172.17.0.1:45123", "39.144.124.75"); code != http.StatusForbidden {
+			t.Fatalf("expected 403 when X-Forwarded-For is present, got %d", code)
+		}
+		if code := callSTRM(t, r, "192.168.10.100:54348", ""); code != http.StatusForbidden {
+			t.Fatalf("expected 403 for LAN browser IP, got %d", code)
+		}
+		if code := callSTRM(t, r, "192.168.10.6:21880", ""); code != http.StatusForbidden {
+			t.Fatalf("expected 403 for reverse proxy IP, got %d", code)
+		}
+		if code := callSTRM(t, r, "203.0.113.9:1234", ""); code != http.StatusForbidden {
+			t.Fatalf("expected 403 for public IP, got %d", code)
+		}
+	})
+
+	t.Run("docker compose custom bridge allows compose gateway hairpin", func(t *testing.T) {
+		withTopology(localNetworkTopology{
+			inContainer:     true,
+			localAddrs:      []netip.Addr{netip.MustParseAddr("192.168.112.2")},
+			localPrefixes:   []netip.Prefix{netip.MustParsePrefix("192.168.112.0/20")},
+			defaultGateways: []netip.Addr{netip.MustParseAddr("192.168.112.1")},
+		})
+		r := newSTRMRedir("http://192.168.10.50:8097", nil)
+
+		if code := callSTRM(t, r, "192.168.112.1:38210", ""); code != http.StatusFound {
+			t.Fatalf("expected 302 for compose bridge gateway hairpin, got %d", code)
+		}
+		if code := callSTRM(t, r, "192.168.10.100:54348", ""); code != http.StatusForbidden {
+			t.Fatalf("expected 403 for LAN browser IP, got %d", code)
+		}
+	})
+
+	t.Run("host network mode never trusts LAN router gateway but allows local docker bridge container", func(t *testing.T) {
+		withTopology(localNetworkTopology{
+			inContainer:      true,
+			localAddrs:       []netip.Addr{netip.MustParseAddr("192.168.10.50"), netip.MustParseAddr("172.31.0.1")},
+			localPrefixes:    []netip.Prefix{netip.MustParsePrefix("192.168.10.0/24"), netip.MustParsePrefix("172.31.0.0/16")},
+			containerBridges: []netip.Prefix{netip.MustParsePrefix("172.31.0.0/16")},
+			defaultGateways:  []netip.Addr{netip.MustParseAddr("192.168.10.1")},
+		})
+		r := newSTRMRedir("http://192.168.10.50:8097", nil)
+
+		if code := callSTRM(t, r, "192.168.10.1:41234", ""); code != http.StatusForbidden {
+			t.Fatalf("host mode must reject LAN router gateway 192.168.10.1, got %d", code)
+		}
+		if code := callSTRM(t, r, "192.168.10.100:54348", ""); code != http.StatusForbidden {
+			t.Fatalf("host mode must reject LAN browser 192.168.10.100, got %d", code)
+		}
+		if code := callSTRM(t, r, "172.31.0.3:50123", ""); code != http.StatusFound {
+			t.Fatalf("host mode should allow same-host lux container on local bridge 172.31.0.3, got %d", code)
+		}
+	})
+
+	t.Run("macvlan never trusts LAN router gateway", func(t *testing.T) {
+		withTopology(localNetworkTopology{
+			inContainer:     true,
+			localAddrs:      []netip.Addr{netip.MustParseAddr("192.168.10.55")},
+			localPrefixes:   []netip.Prefix{netip.MustParsePrefix("192.168.10.0/24")},
+			defaultGateways: []netip.Addr{netip.MustParseAddr("192.168.10.1")},
+		})
+		r := newSTRMRedir("http://192.168.10.50:8097", nil)
+
+		if code := callSTRM(t, r, "192.168.10.1:41234", ""); code != http.StatusForbidden {
+			t.Fatalf("macvlan must reject LAN router gateway 192.168.10.1, got %d", code)
+		}
+		if code := callSTRM(t, r, "192.168.10.50:41234", ""); code != http.StatusFound {
+			t.Fatalf("macvlan should allow exact Emby IP 192.168.10.50, got %d", code)
+		}
+	})
+
+	t.Run("public Emby URL does not enable container gateway hairpin", func(t *testing.T) {
+		withTopology(localNetworkTopology{
+			inContainer:     true,
+			localAddrs:      []netip.Addr{netip.MustParseAddr("172.17.0.8")},
+			localPrefixes:   []netip.Prefix{netip.MustParsePrefix("172.17.0.0/16")},
+			defaultGateways: []netip.Addr{netip.MustParseAddr("172.17.0.1")},
+		})
+		r := newSTRMRedir("https://203.0.113.50:8920", nil)
+
+		if code := callSTRM(t, r, "172.17.0.1:45123", ""); code != http.StatusForbidden {
+			t.Fatalf("expected 403 when Emby URL is public, got %d", code)
+		}
+	})
+
+	t.Run("additional Emby servers are also trusted for direct STRM requests", func(t *testing.T) {
+		withTopology(localNetworkTopology{})
+		r := newSTRMRedir("http://192.168.10.50:8097", []string{"http://192.168.10.60:8096"})
+
+		if code := callSTRM(t, r, "192.168.10.60:45123", ""); code != http.StatusFound {
+			t.Fatalf("expected 302 for additional Emby server IP, got %d", code)
+		}
+	})
+}
+
+func TestProxyEmbyRewritesUpstreamSTRMRedirectForLuxPlaybackTicket(t *testing.T) {
+	luxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/emby/Users/pdz", "/emby/Sessions", "/emby/System/Endpoint", "/emby/Users/Me":
+			// Lux rejects luxpb_ playback tickets on general Emby endpoints.
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		case "/Videos/217311/stream.mkv":
+			if req.URL.Query().Get("api_key") == "luxpb_valid_ticket" {
+				target := "http://192.168.10.50:2083/strm/api/302?pickcode=" + req.URL.Query().Get("MediaSourceId") + "&path=video%2Fshow%2Ftest.mkv"
+				http.Redirect(w, req, target, http.StatusFound)
+				return
+			}
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer luxSrv.Close()
+
+	r := &Redir302{
+		CacheTTL:         1800,
+		EmbyURL:          luxSrv.URL,
+		StandardSTRMHost: "192.168.10.50:2083",
+		TrustedProxies:   []string{"192.168.10.6/32"},
+		logger:           zap.NewNop(),
+	}
+	r.downloadCache.Store(pickCodeDownloadCacheKey("pc-direct", "LuxPlayer/1.0.10 (iOS)")+"|uk="+opaqueUserKey("pdz"), &downloadURLCacheEntry{
+		url:       "https://cdnfhnfile.115.com/direct.mkv?t=9999999999",
+		expiresAt: time.Now().Add(time.Minute),
+		fileName:  "direct.mkv",
+	})
+
+	t.Run("direct CDN resolution rewrites upstream STRM 302 in one hop", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodHead, "http://lux.pdzhou.top/Videos/217311/stream.mkv?MediaSourceId=pc-direct&UserId=pdz&api_key=luxpb_valid_ticket&luxPlaybackTicketVersion=2", nil)
+		req.RemoteAddr = "192.168.10.6:21880"
+		req.Header.Set("X-Forwarded-For", "39.144.124.75")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("User-Agent", "LuxPlayer/1.0.10 (iOS)")
+		rec := httptest.NewRecorder()
+		if err := r.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error { return nil })); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusFound {
+			t.Fatalf("expected 302, got %d", rec.Code)
+		}
+		if loc := rec.Header().Get("Location"); loc != "https://cdnfhnfile.115.com/direct.mkv?t=9999999999" {
+			t.Fatalf("expected direct CDN redirect, got %q", loc)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("expected Cache-Control: no-store, got %q", cc)
+		}
+	})
+
+	t.Run("fallback signs public URL and accepts double-encoded path on public domain", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodHead, "http://lux.pdzhou.top/Videos/217311/stream.mkv?MediaSourceId=pc-uncached&UserId=pdz&api_key=luxpb_valid_ticket&luxPlaybackTicketVersion=2", nil)
+		req.RemoteAddr = "192.168.10.6:21880"
+		req.Header.Set("X-Forwarded-For", "39.144.124.75")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("User-Agent", "LuxPlayer/1.0.10 (iOS)")
+		rec := httptest.NewRecorder()
+		if err := r.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error { return nil })); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusFound {
+			t.Fatalf("expected 302 fallback, got %d", rec.Code)
+		}
+		loc := rec.Header().Get("Location")
+		if !strings.HasPrefix(loc, "https://lux.pdzhou.top/strm/api/302?") {
+			t.Fatalf("expected signed public STRM URL on lux.pdzhou.top, got %q", loc)
+		}
+		parsed, err := neturl.Parse(loc)
+		if err != nil {
+			t.Fatalf("parse signed Location: %v", err)
+		}
+		if parsed.Query().Get("sig") == "" || parsed.Query().Get("exp") == "" {
+			t.Fatalf("expected sig & exp in fallback STRM URL, got %q", loc)
+		}
+
+		// Populate cache and simulate LuxPlayer double-encoding %2F -> %252F while following Location.
+		r.downloadCache.Store(pickCodeDownloadCacheKey("pc-uncached", "LuxPlayer/1.0.10 (iOS)")+"|uk="+opaqueUserKey("pdz"), &downloadURLCacheEntry{
+			url:       "https://cdnfhnfile.115.com/fallback.mkv?t=9999999999",
+			expiresAt: time.Now().Add(time.Minute),
+			fileName:  "fallback.mkv",
+		})
+		doubleEncodedLoc := strings.Replace(loc, "video%2Fshow%2Ftest.mkv", "video%252Fshow%252Ftest.mkv", 1)
+		followReq := httptest.NewRequest(http.MethodGet, doubleEncodedLoc, nil)
+		followReq.RemoteAddr = "192.168.10.6:21881"
+		followReq.Header.Set("X-Forwarded-For", "39.144.124.75")
+		followReq.Header.Set("X-Forwarded-Proto", "https")
+		followReq.Header.Set("User-Agent", "LuxPlayer/1.0.10 (iOS)")
+		followRec := httptest.NewRecorder()
+		if err := r.ServeHTTP(followRec, followReq, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+			t.Fatal("next should not be called for signed public STRM URL")
+			return nil
+		})); err != nil {
+			t.Fatal(err)
+		}
+		if followRec.Code != http.StatusFound {
+			t.Fatalf("expected 302 when following signed double-encoded STRM URL, got %d (body=%q)", followRec.Code, followRec.Body.String())
+		}
+		if got := followRec.Header().Get("Location"); got != "https://cdnfhnfile.115.com/fallback.mkv?t=9999999999" {
+			t.Fatalf("expected CDN redirect after signed follow, got %q", got)
+		}
+	})
+
+	t.Run("unauthenticated Lux request still returns 401", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodHead, "http://lux.pdzhou.top/Videos/217311/stream.mkv?MediaSourceId=pc-direct&api_key=bad_ticket", nil)
+		req.RemoteAddr = "192.168.10.6:21880"
+		req.Header.Set("User-Agent", "LuxPlayer/1.0.10 (iOS)")
+		rec := httptest.NewRecorder()
+		if err := r.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error { return nil })); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for invalid Lux ticket, got %d", rec.Code)
+		}
+	})
 }

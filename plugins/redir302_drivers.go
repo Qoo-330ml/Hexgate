@@ -170,10 +170,13 @@ func (r *Redir302) isStandardSTRMRequest(req *http.Request) bool {
 		return false
 	}
 	stdHost := r.getStandardSTRMHost()
-	if stdHost == "" {
-		return false
+	if stdHost != "" && strings.EqualFold(req.Host, stdHost) {
+		return true
 	}
-	return strings.EqualFold(req.Host, stdHost)
+	if ok, _, _ := r.verifySTRMSignatureWithPath(req); ok {
+		return true
+	}
+	return false
 }
 
 func (r *Redir302) pickDriverForEmbyUser(clientIP, embyUserID string) *driverEntry {

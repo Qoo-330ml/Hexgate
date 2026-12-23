@@ -168,9 +168,8 @@ type Redir302 struct {
 	playbackLogLastClean atomic.Int64
 	tokenAuthLastClean   atomic.Int64
 	embyHostDNSMu        sync.Mutex
-	embyHostDNSHost      string
-	embyHostDNSIPs       []netip.Addr
-	embyHostDNSExpiresAt time.Time
+	embyHostDNSCache     map[string]embyHostDNSCacheEntry
+	additionalEmbyURLs   []string
 	lastIssuedURL        sync.Map
 	embyPathCache        sync.Map
 	pathPickCodeCache    sync.Map
@@ -540,7 +539,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		return r.proxyEmbyOrNext(w, req, next)
 	}
 
-	strmAllowed, verifiedSTRMUID := r.authorizeSTRMRequest(req.Context(), req)
+	strmAllowed, verifiedSTRMUID, normalizedSTRMPath := r.authorizeSTRMRequestWithPath(req.Context(), req)
 	if !strmAllowed {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return nil
@@ -551,7 +550,10 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 	}
 
 	if storageName := strings.TrimSpace(req.URL.Query().Get("storage")); storageName != "" {
-		filePath := strings.TrimSpace(req.URL.Query().Get("path"))
+		filePath := strings.TrimSpace(normalizedSTRMPath)
+		if filePath == "" {
+			filePath = strings.TrimSpace(req.URL.Query().Get("path"))
+		}
 		if filePath != "" {
 			storageSource := embyStorageCacheValue(storageName, filePath)
 			expiredUID := ""
@@ -649,7 +651,10 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		return nil
 	}
 
-	filePath := req.URL.Query().Get("path")
+	filePath := normalizedSTRMPath
+	if filePath == "" {
+		filePath = req.URL.Query().Get("path")
+	}
 	if filePath != "" {
 		expiredUID := ""
 		if verifiedSTRMUID != "" {

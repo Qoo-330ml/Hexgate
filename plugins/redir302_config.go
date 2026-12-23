@@ -120,6 +120,20 @@ func (r *Redir302) applyConfigValues(cfg *gcfg.Config) {
 		r.EmbyURL = strings.TrimSpace(cfg.Emby.URL)
 		r.EmbyAPIKey = strings.TrimSpace(cfg.Emby.APIKey)
 	}
+	if len(cfg.Emby.AdditionalServers) > 0 {
+		extras := make([]string, 0, len(cfg.Emby.AdditionalServers))
+		for _, srv := range cfg.Emby.AdditionalServers {
+			if !srv.Enabled {
+				continue
+			}
+			if u := strings.TrimSpace(srv.URL); u != "" {
+				extras = append(extras, u)
+			}
+		}
+		r.additionalEmbyURLs = extras
+	} else {
+		r.additionalEmbyURLs = nil
+	}
 	r.PlaybackPreheat = cfg.Emby.IsPlaybackPreheatEnabled()
 	r.DetailPreheat = cfg.Emby.IsDetailPreheatEnabled()
 	r.DetailPreheatDelayMs = cfg.Emby.EffectiveDetailPreheatDelayMs()

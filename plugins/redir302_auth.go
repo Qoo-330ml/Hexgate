@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -60,15 +62,219 @@ func parseRemoteIP(remoteAddr string) net.IP {
 }
 
 const (
-	embyHostDNSCacheTTL = 60 * time.Second
-	embyHostDNSErrorTTL = 3 * time.Second
+	embyHostDNSCacheTTL          = 60 * time.Second
+	embyHostDNSErrorTTL          = 3 * time.Second
+	localNetworkTopologyCacheTTL = 30 * time.Second
 )
+
+type embyHostDNSCacheEntry struct {
+	ips       []netip.Addr
+	expiresAt time.Time
+}
+
+type localNetworkTopology struct {
+	inContainer      bool
+	localAddrs       []netip.Addr
+	localPrefixes    []netip.Prefix
+	containerBridges []netip.Prefix
+	defaultGateways  []netip.Addr
+}
+
+var (
+	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+	localNetworkTopologyMu    sync.Mutex
+	localNetworkTopologySnap  localNetworkTopology
+	localNetworkTopologyUntil time.Time
+
+	// detectLocalNetworkTopology 可在单元测试中替换，以确定性覆盖不同 Docker 网络拓扑。
+	detectLocalNetworkTopology = probeLocalNetworkTopology
+)
+
+func getLocalNetworkTopology() localNetworkTopology {
+	localNetworkTopologyMu.Lock()
+	defer localNetworkTopologyMu.Unlock()
+	now := time.Now()
+	if now.Before(localNetworkTopologyUntil) {
+		return localNetworkTopologySnap
+	}
+	topo := detectLocalNetworkTopology()
+	localNetworkTopologySnap = topo
+	localNetworkTopologyUntil = now.Add(localNetworkTopologyCacheTTL)
+	return topo
+}
+
+func resetLocalNetworkTopologyCache() {
+	localNetworkTopologyMu.Lock()
+	localNetworkTopologyUntil = time.Time{}
+	localNetworkTopologyMu.Unlock()
+}
+
+func probeLocalNetworkTopology() localNetworkTopology {
+	topo := localNetworkTopology{
+		inContainer: isRunningInContainer(),
+	}
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			isBridge := isContainerBridgeInterfaceName(iface.Name)
+			for _, a := range addrs {
+				ipNet, ok := a.(*net.IPNet)
+				if !ok || ipNet == nil || ipNet.IP == nil {
+					continue
+				}
+				addr, ok := netip.AddrFromSlice(ipNet.IP)
+				if !ok {
+					continue
+				}
+				addr = addr.Unmap()
+				topo.localAddrs = append(topo.localAddrs, addr)
+				ones, bits := ipNet.Mask.Size()
+				if bits > 0 && ones >= 0 && ones <= bits {
+					if pfx, err := addr.Prefix(ones); err == nil {
+						topo.localPrefixes = append(topo.localPrefixes, pfx)
+						if isBridge && isPrivateNonLoopbackAddr(addr) {
+							topo.containerBridges = append(topo.containerBridges, pfx)
+						}
+					}
+				}
+			}
+		}
+	}
+	if raw, err := os.ReadFile("/proc/net/route"); err == nil {
+		topo.defaultGateways = parseProcNetRouteDefaultGateways(string(raw))
+	}
+	return topo
+}
+
+func isRunningInContainer() bool {
+	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
+		if _, err := os.Stat(marker); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func isContainerBridgeInterfaceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, prefix := range []string{"docker", "br-", "podman", "cni", "nerdctl", "lxcbr"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseProcNetRouteDefaultGateways(raw string) []netip.Addr {
+	var gateways []netip.Addr
+	seen := make(map[netip.Addr]struct{})
+	for i, line := range strings.Split(raw, "\n") {
+		if i == 0 {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		if fields[1] != "00000000" {
+			continue
+		}
+		flags, err := strconv.ParseUint(fields[3], 16, 64)
+		if err != nil || flags&0x3 != 0x3 {
+			continue
+		}
+		gwVal, err := strconv.ParseUint(fields[2], 16, 32)
+		if err != nil || gwVal == 0 {
+			continue
+		}
+		var b [4]byte
+		binary.NativeEndian.PutUint32(b[:], uint32(gwVal))
+		addr := netip.AddrFrom4(b)
+		if _, dup := seen[addr]; !dup {
+			seen[addr] = struct{}{}
+			gateways = append(gateways, addr)
+		}
+	}
+	return gateways
+}
+
+func isPrivateNonLoopbackAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() {
+		return false
+	}
+	return addr.IsPrivate() || cgnatPrefix.Contains(addr)
+}
+
+func prefixesContainAddr(prefixes []netip.Prefix, addr netip.Addr) bool {
+	addr = addr.Unmap()
+	for _, pfx := range prefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func addrsContainAddr(addrs []netip.Addr, target netip.Addr) bool {
+	target = target.Unmap()
+	for _, a := range addrs {
+		if a.Unmap() == target {
+			return true
+		}
+	}
+	return false
+}
+
+func isDirectContainerBridgeHairpin(remoteAddr netip.Addr, serverIPs []netip.Addr, topo localNetworkTopology) bool {
+	remoteAddr = remoteAddr.Unmap()
+	if !isPrivateNonLoopbackAddr(remoteAddr) || len(serverIPs) == 0 {
+		return false
+	}
+
+	// 场景 1：Hexgate 运行在容器 bridge 网络中（如 Docker 默认 bridge / compose 自定义网桥），
+	// 同宿主机上的 Emby/Lux 访问宿主机 IP:2083 经 Docker hairpin NAT 后，源 IP 会被改写为本容器默认网关（如 172.17.0.1 / 192.168.112.1）。
+	// 约束：emby.url 必须是私网地址且不在本容器自身网段内（从而严格排除 network_mode: host 与 macvlan，避免误信局域网路由器网关）。
+	if topo.inContainer &&
+		addrsContainAddr(topo.defaultGateways, remoteAddr) &&
+		prefixesContainAddr(topo.localPrefixes, remoteAddr) {
+		for _, srvIP := range serverIPs {
+			srvIP = srvIP.Unmap()
+			if isPrivateNonLoopbackAddr(srvIP) && !prefixesContainAddr(topo.localPrefixes, srvIP) {
+				return true
+			}
+		}
+	}
+
+	// 场景 2：Hexgate 运行在宿主机网络（network_mode: host 或原生部署），而 Emby/Lux 运行在同机容器网桥内（docker0 / br-*）。
+	// 约束：emby.url 必须指向本机地址（回环或本机网卡 IP），且请求源 IP 必须落在同机容器网桥子网内。
+	if prefixesContainAddr(topo.containerBridges, remoteAddr) {
+		for _, srvIP := range serverIPs {
+			srvIP = srvIP.Unmap()
+			if srvIP.IsLoopback() || addrsContainAddr(topo.localAddrs, srvIP) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
 
 func (r *Redir302) lookupEmbyHostIPs(host string) []netip.Addr {
 	now := time.Now()
 	r.embyHostDNSMu.Lock()
-	if r.embyHostDNSHost == host && now.Before(r.embyHostDNSExpiresAt) {
-		cached := r.embyHostDNSIPs
+	if entry, ok := r.embyHostDNSCache[host]; ok && now.Before(entry.expiresAt) {
+		cached := entry.ips
 		r.embyHostDNSMu.Unlock()
 		return cached
 	}
@@ -87,11 +293,59 @@ func (r *Redir302) lookupEmbyHostIPs(host string) []netip.Addr {
 		}
 	}
 	r.embyHostDNSMu.Lock()
-	r.embyHostDNSHost = host
-	r.embyHostDNSIPs = addrs
-	r.embyHostDNSExpiresAt = now.Add(ttl)
+	if r.embyHostDNSCache == nil {
+		r.embyHostDNSCache = make(map[string]embyHostDNSCacheEntry)
+	}
+	r.embyHostDNSCache[host] = embyHostDNSCacheEntry{
+		ips:       addrs,
+		expiresAt: now.Add(ttl),
+	}
 	r.embyHostDNSMu.Unlock()
 	return addrs
+}
+
+func (r *Redir302) resolveEmbyServerIPs() []netip.Addr {
+	urls := make([]string, 0, 1+len(r.getAdditionalEmbyURLs()))
+	if primary := strings.TrimSpace(r.getEmbyURL()); primary != "" {
+		urls = append(urls, primary)
+	}
+	urls = append(urls, r.getAdditionalEmbyURLs()...)
+	if len(urls) == 0 {
+		return nil
+	}
+
+	var out []netip.Addr
+	seen := make(map[netip.Addr]struct{})
+	addAddr := func(addr netip.Addr) {
+		addr = addr.Unmap()
+		if !addr.IsValid() {
+			return
+		}
+		if _, dup := seen[addr]; !dup {
+			seen[addr] = struct{}{}
+			out = append(out, addr)
+		}
+	}
+	for _, rawURL := range urls {
+		u, err := neturl.Parse(rawURL)
+		if err != nil || u == nil {
+			continue
+		}
+		host := strings.TrimSpace(u.Hostname())
+		if host == "" {
+			continue
+		}
+		if hostIP := net.ParseIP(host); hostIP != nil {
+			if addr, ok := netip.AddrFromSlice(hostIP); ok {
+				addAddr(addr)
+			}
+			continue
+		}
+		for _, ip := range r.lookupEmbyHostIPs(host) {
+			addAddr(ip)
+		}
+	}
+	return out
 }
 
 func (r *Redir302) isDirectEmbyServerRequest(req *http.Request) bool {
@@ -108,32 +362,20 @@ func (r *Redir302) isDirectEmbyServerRequest(req *http.Request) bool {
 	if remoteIP.IsLoopback() {
 		return true
 	}
-	embyURL := r.getEmbyURL()
-	if embyURL == "" {
-		return false
-	}
-	u, err := neturl.Parse(embyURL)
-	if err != nil || u == nil {
-		return false
-	}
-	host := strings.TrimSpace(u.Hostname())
-	if host == "" {
-		return false
-	}
-	if hostIP := net.ParseIP(host); hostIP != nil {
-		return hostIP.Equal(remoteIP)
-	}
 	remoteAddr, ok := netip.AddrFromSlice(remoteIP)
 	if !ok {
 		return false
 	}
 	remoteAddr = remoteAddr.Unmap()
-	for _, ip := range r.lookupEmbyHostIPs(host) {
-		if ip == remoteAddr {
-			return true
-		}
+
+	serverIPs := r.resolveEmbyServerIPs()
+	if len(serverIPs) == 0 {
+		return false
 	}
-	return false
+	if addrsContainAddr(serverIPs, remoteAddr) {
+		return true
+	}
+	return isDirectContainerBridgeHairpin(remoteAddr, serverIPs, getLocalNetworkTopology())
 }
 
 func embyTokenFromRequest(req *http.Request) string {
@@ -568,40 +810,65 @@ func (r *Redir302) signSTRMURL(rawURL, userID string) string {
 }
 
 func (r *Redir302) verifySTRMSignature(req *http.Request) (bool, string) {
+	ok, uid, _ := r.verifySTRMSignatureWithPath(req)
+	return ok, uid
+}
+
+func (r *Redir302) verifySTRMSignatureWithPath(req *http.Request) (bool, string, string) {
 	if req == nil || req.URL == nil {
-		return false, ""
+		return false, "", ""
 	}
 	q := req.URL.Query()
 	sig := strings.TrimSpace(q.Get("sig"))
 	expRaw := strings.TrimSpace(q.Get("exp"))
 	if sig == "" || expRaw == "" {
-		return false, ""
+		return false, "", ""
 	}
 	exp, err := strconv.ParseInt(expRaw, 10, 64)
 	if err != nil || time.Now().Unix() > exp {
-		return false, ""
+		return false, "", ""
 	}
 	uid := strings.TrimSpace(q.Get("uid"))
-	expected := computeSTRMSignature(r.strmSignKey(), q.Get("storage"), q.Get("pickcode"), q.Get("path"), uid, exp)
-	if subtle.ConstantTimeCompare([]byte(sig), []byte(expected)) != 1 {
-		return false, ""
+	storage := q.Get("storage")
+	pickCode := q.Get("pickcode")
+	rawPath := q.Get("path")
+	key := r.strmSignKey()
+
+	expected := computeSTRMSignature(key, storage, pickCode, rawPath, uid, exp)
+	if subtle.ConstantTimeCompare([]byte(sig), []byte(expected)) == 1 {
+		return true, uid, rawPath
 	}
-	return true, uid
+	// 部分播放器（如 LuxPlayer）跟跳 302 Location 时会对 query 中的 path 做二次百分号编码
+	// （例如 %2F -> %252F）。仅当还原单层编码后的 path 精确命中同一 HMAC 签名时放行并返回规范化路径。
+	if strings.Contains(rawPath, "%") {
+		if unescaped, err := neturl.PathUnescape(rawPath); err == nil && unescaped != rawPath {
+			expectedUnescaped := computeSTRMSignature(key, storage, pickCode, unescaped, uid, exp)
+			if subtle.ConstantTimeCompare([]byte(sig), []byte(expectedUnescaped)) == 1 {
+				return true, uid, unescaped
+			}
+		}
+	}
+	return false, "", ""
 }
 
 func (r *Redir302) authorizeSTRMRequest(ctx context.Context, req *http.Request) (bool, string) {
-	if ok, uid := r.verifySTRMSignature(req); ok {
-		return true, uid
+	ok, uid, _ := r.authorizeSTRMRequestWithPath(ctx, req)
+	return ok, uid
+}
+
+func (r *Redir302) authorizeSTRMRequestWithPath(ctx context.Context, req *http.Request) (bool, string, string) {
+	if ok, uid, normalizedPath := r.verifySTRMSignatureWithPath(req); ok {
+		return true, uid, normalizedPath
 	}
 	if r.isDirectEmbyServerRequest(req) {
-		return true, ""
+		return true, "", ""
 	}
 	if r.getEmbyURL() != "" {
 		if ok, uid := r.verifyEmbyRequestAuth(ctx, req); ok {
-			return true, uid
+			return true, uid, ""
 		}
 	}
-	return false, ""
+	return false, "", ""
 }
 
 func redactURLForLog(u *neturl.URL) string {
@@ -654,6 +921,17 @@ func (r *Redir302) getEmbyURL() string {
 	v := r.EmbyURL
 	r.stateMu.RUnlock()
 	return v
+}
+
+func (r *Redir302) getAdditionalEmbyURLs() []string {
+	r.stateMu.RLock()
+	if len(r.additionalEmbyURLs) == 0 {
+		r.stateMu.RUnlock()
+		return nil
+	}
+	out := append([]string(nil), r.additionalEmbyURLs...)
+	r.stateMu.RUnlock()
+	return out
 }
 
 func (r *Redir302) getEmbyAPIKey() string {

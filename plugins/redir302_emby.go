@@ -12,6 +12,7 @@ import (
 	"net/http/httputil"
 	neturl "net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -167,6 +168,9 @@ func (r *Redir302) proxyEmby(w http.ResponseWriter, req *http.Request) error {
 			pr.Out.Host = resolveEmbyProxyHost(pr.In, upstreamURL)
 			pr.Out.Header.Del("Accept-Encoding")
 			r.applyForwardedClientHeaders(pr.Out.Header, pr.In)
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			return r.rewriteUpstreamSTRMRedirect(resp, req)
 		},
 		Transport: r.embyProxyHTTPTransport(),
 	}
@@ -401,4 +405,209 @@ func requestedEmbyMediaSourceID(req *http.Request) string {
 		}
 	}
 	return ""
+}
+
+func isHTTPRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
+func replaceProxyResponseWithText(resp *http.Response, statusCode int, msg string) {
+	if resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	resp.StatusCode = statusCode
+	resp.Status = fmt.Sprintf("%d %s", statusCode, http.StatusText(statusCode))
+	resp.Header.Del("Location")
+	resp.Header.Del("Content-Encoding")
+	resp.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	resp.Header.Set("Content-Length", strconv.Itoa(len(msg)))
+	resp.ContentLength = int64(len(msg))
+	resp.Body = io.NopCloser(strings.NewReader(msg))
+}
+
+func applyCDNRedirectToProxyResponse(resp *http.Response, cdnURL, fileName string) {
+	if fileName != "" {
+		resp.Header.Set("Content-Disposition", buildContentDisposition(fileName))
+	}
+	resp.Header.Set("Cache-Control", "no-store")
+	resp.Header.Set("Vary", "User-Agent")
+	resp.Header.Set("Location", cdnURL)
+}
+
+// rewriteUpstreamSTRMRedirect 拦截上游 Emby/Lux 鉴权通过后返回的 302/307 标准 STRM 重定向
+// （例如 Lux 校验 luxpb_ 临时播放票据后在 /Videos/{id}/stream.* 返回 http://192.168.10.50:2083/strm/api/302?...），
+// 避免向外网客户端泄露未签名的内网 2083 地址并消除二次编码导致的 403：
+//   - 若为可 302 的直链源（115 或 redirect 模式自定义网盘），直接一步改写为最终 CDN 直链；
+//   - 否则（如 proxy 模式自定义网盘或瞬时解析失败），改写为当前公网访问域名并附带 HMAC 签名。
+func (r *Redir302) rewriteUpstreamSTRMRedirect(resp *http.Response, origReq *http.Request) error {
+	if resp == nil || origReq == nil || !isHTTPRedirectStatus(resp.StatusCode) {
+		return nil
+	}
+	rawLoc := strings.TrimSpace(resp.Header.Get("Location"))
+	if rawLoc == "" {
+		return nil
+	}
+	locURL, err := neturl.Parse(rawLoc)
+	if err != nil || locURL == nil {
+		return nil
+	}
+	if !locURL.IsAbs() && origReq.URL != nil {
+		locURL = origReq.URL.ResolveReference(locURL)
+	}
+	stdHost := r.getStandardSTRMHost()
+	if stdHost == "" || locURL.Path != standardSTRMPath || !strings.EqualFold(locURL.Host, stdHost) {
+		return nil
+	}
+
+	q := locURL.Query()
+	storageName := strings.TrimSpace(q.Get("storage"))
+	pickCode := strings.TrimSpace(q.Get("pickcode"))
+	filePath := strings.TrimSpace(q.Get("path"))
+	if pickCode == "" && filePath == "" {
+		return nil
+	}
+
+	clientIP := r.requestClientIP(origReq)
+	userAgent := normalizeUserAgent(origReq.UserAgent())
+	embyUserID := firstNonEmptyString(
+		embyUserIDFromRequest(origReq),
+		strings.TrimSpace(origReq.URL.Query().Get("luxPlaybackUserId")),
+	)
+	selected := r.pickDriverForEmbyUser(clientIP, embyUserID)
+
+	if embyUserID != "" && r.isEmbyUserExpired(embyUserID) {
+		if noticeURL, fileName, trace := r.resolveExpiredNoticeURL(origReq, selected); noticeURL != "" {
+			r.logPlaybackEventAsync("Emby expired", locURL.RawQuery, clientIP, entryName(selected), trace, "")
+			applyCDNRedirectToProxyResponse(resp, noticeURL, fileName)
+			return nil
+		}
+		if r.logger != nil {
+			r.logger.Warn("到期提示视频重定向不可用，已拦截上游 STRM 播放重定向",
+				zap.String("user_id", embyUserID),
+				zap.String("path", origReq.URL.Path))
+		}
+		replaceProxyResponseWithText(resp, http.StatusForbidden, "账号已到期，禁止播放\n")
+		return nil
+	}
+
+	if storageName != "" && filePath != "" {
+		directURL, fileName, _, storageType, resolvedName := r.resolveStoragePlaybackStream(
+			origReq.Context(), storageName, filePath, clientIP, embyUserID, userAgent, false,
+		)
+		if directURL != "" {
+			if resolvedName == "" {
+				resolvedName = storageName
+			}
+			r.logPlaybackEvent("STRM", "存储="+storageName+" 路径="+filePath, clientIP, resolvedName, storageType, resolvedName)
+			applyCDNRedirectToProxyResponse(resp, directURL, fileName)
+			if r.logger != nil {
+				r.logger.Info("已将上游 STRM 重定向直接解析为自定义网盘直链",
+					zap.String("storage", storageName),
+					zap.String("path", filePath))
+			}
+			return nil
+		}
+	} else if pickCode != "" {
+		sourceKey := embyPickCodeCacheValue(pickCode)
+		forceRefresh := !r.hasPlaybackLeaseForSource(sourceKey, clientIP, userAgent) &&
+			r.shouldForceRefreshPlayback(clientIP, sourceKey, userAgent, origReq.Method, origReq.Header.Get("Range"))
+		userKey := r.userKeyForRequestOrSource(origReq, sourceKey)
+		if embyUserID != "" {
+			userKey = r.userKeyForEmbyUser(embyUserID)
+		}
+		usedEntry, targetURL, _, trace, fileName, resolvedDriverType, accountName := r.redirectBy115PickCode(
+			origReq.Context(), pickCode, selected, clientIP, userKey, userAgent, forceRefresh,
+		)
+		if targetURL != "" {
+			dlEntry := usedEntry
+			if dlEntry == nil {
+				dlEntry = selected
+			}
+			leaseAccount := firstNonEmptyString(accountName, entryName(dlEntry))
+			if leaseAccount != "" && !r.acquireReadSlot(leaseAccount, sourceKey, clientIP, userAgent) {
+				replaceProxyResponseWithText(resp, http.StatusServiceUnavailable, "网盘账号并发播放路数已达上限，请稍后再试\n")
+				return nil
+			}
+			if dlEntry != nil && shouldThrottlePlaybackRedirect(r, dlEntry, trace, sourceKey, clientIP, userAgent) {
+				if dlEntry.downloadLimiter != nil {
+					if err := dlEntry.downloadLimiter.Wait(origReq.Context()); err != nil {
+						return err
+					}
+				}
+			}
+			if leaseAccount != "" {
+				r.markPlaybackLease(leaseAccount, sourceKey, clientIP, userAgent)
+			}
+			r.logPlaybackEvent("STRM", "PickCode="+pickCode, clientIP, firstNonEmptyString(entryName(dlEntry), leaseAccount), resolvedDriverType, accountName)
+			applyCDNRedirectToProxyResponse(resp, targetURL, fileName)
+			if r.logger != nil {
+				r.logger.Info("已将上游 STRM 重定向直接解析为 115 直链",
+					zap.String("pick_code", pickCode),
+					zap.String("trace", trace))
+			}
+			return nil
+		}
+	} else if filePath != "" {
+		sourceKey := playbackSourceKey(filePath)
+		forceRefresh := !r.hasPlaybackLeaseForSource(sourceKey, clientIP, userAgent) &&
+			r.shouldForceRefreshPlayback(clientIP, filePath, userAgent, origReq.Method, origReq.Header.Get("Range"))
+		userKey := r.userKeyForRequestOrSource(origReq, filePath)
+		if embyUserID != "" {
+			userKey = r.userKeyForEmbyUser(embyUserID)
+		}
+		usedEntry, targetURL, _, trace, fileName, resolvedDriverType, accountName := r.redirectBy115Path(
+			origReq.Context(), filePath, selected, clientIP, userKey, userAgent, forceRefresh,
+		)
+		if targetURL != "" {
+			dlEntry := usedEntry
+			if dlEntry == nil {
+				dlEntry = selected
+			}
+			leaseAccount := firstNonEmptyString(accountName, entryName(dlEntry))
+			if leaseAccount != "" && !r.acquireReadSlot(leaseAccount, sourceKey, clientIP, userAgent) {
+				replaceProxyResponseWithText(resp, http.StatusServiceUnavailable, "网盘账号并发播放路数已达上限，请稍后再试\n")
+				return nil
+			}
+			if dlEntry != nil && shouldThrottlePlaybackRedirect(r, dlEntry, trace, sourceKey, clientIP, userAgent) {
+				if dlEntry.downloadLimiter != nil {
+					if err := dlEntry.downloadLimiter.Wait(origReq.Context()); err != nil {
+						return err
+					}
+				}
+			}
+			if leaseAccount != "" {
+				r.markPlaybackLease(leaseAccount, sourceKey, clientIP, userAgent)
+			}
+			r.logPlaybackEvent("STRM", "路径="+filePath, clientIP, firstNonEmptyString(entryName(dlEntry), leaseAccount), resolvedDriverType, accountName)
+			applyCDNRedirectToProxyResponse(resp, targetURL, fileName)
+			if r.logger != nil {
+				r.logger.Info("已将上游 STRM 重定向直接解析为 115 直链",
+					zap.String("path", filePath),
+					zap.String("trace", trace))
+			}
+			return nil
+		}
+	}
+
+	// 回退（如 proxy 模式存储或瞬时解析失败）：改写为当前访问域名并附带 HMAC 签名，避免泄露未签名内网 2083 地址。
+	publicLoc := *locURL
+	if reqHost := strings.TrimSpace(origReq.Host); reqHost != "" {
+		publicLoc.Scheme = r.requestScheme(origReq)
+		publicLoc.Host = reqHost
+	}
+	signedURL := r.signSTRMURL(publicLoc.String(), embyUserID)
+	resp.Header.Set("Location", signedURL)
+	resp.Header.Set("Cache-Control", "no-store")
+	resp.Header.Set("Vary", "User-Agent")
+	if r.logger != nil {
+		r.logger.Info("已改写并签名上游 STRM 重定向地址",
+			zap.String("host", publicLoc.Host),
+			zap.String("path", origReq.URL.Path))
+	}
+	return nil
 }
