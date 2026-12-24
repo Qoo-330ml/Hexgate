@@ -1,0 +1,1038 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Hexgate · 个人中心</title>
+<style>
+  :root {
+    --color-background: #fcfcfc;
+    --color-foreground: #1b1b1d;
+    --color-card: #f4f4f6;
+    --color-card-elevated: #ffffff;
+    --color-card-hover: #ececef;
+    --color-primary: #1d62f0;
+    --color-primary-hover: #0e53dd;
+    --color-primary-foreground: #ffffff;
+    --color-secondary: #ececf0;
+    --color-muted-foreground: #6e6e73;
+    --color-destructive: #e5484d;
+    --color-success: #24a159;
+    --color-warning: #e5930b;
+    --color-warning-soft: rgba(229, 147, 11, 0.12);
+    --color-success-soft: rgba(36, 161, 89, 0.1);
+    --color-destructive-soft: rgba(229, 72, 77, 0.1);
+    --color-primary-soft: rgba(29, 98, 240, 0.08);
+    --color-border: rgba(0, 0, 0, 0.08);
+    --color-hairline-strong: rgba(0, 0, 0, 0.14);
+    --color-surface-hover: rgba(0, 0, 0, 0.042);
+    --hg-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.03), 0 6px 20px rgba(0, 0, 0, 0.03);
+    --hg-shadow-elevated: 0 18px 48px rgba(0, 0, 0, 0.12), 0 3px 10px rgba(0, 0, 0, 0.05);
+    --lg-fill-strong: linear-gradient(155deg, rgba(255, 255, 255, 0.92) 0%, rgba(245, 245, 247, 0.8) 100%);
+    color-scheme: light;
+  }
+  html.dark {
+    --color-background: #171717;
+    --color-foreground: #e5e5e7;
+    --color-card: #212121;
+    --color-card-elevated: #262629;
+    --color-card-hover: #2f2f33;
+    --color-secondary: #2a2a2d;
+    --color-muted-foreground: #99999f;
+    --color-destructive: #ff6b72;
+    --color-success: #4dd49b;
+    --color-warning: #f5b95b;
+    --color-warning-soft: rgba(245, 185, 91, 0.13);
+    --color-success-soft: rgba(77, 212, 155, 0.13);
+    --color-destructive-soft: rgba(255, 107, 114, 0.13);
+    --color-primary-soft: rgba(77, 184, 255, 0.12);
+    --color-primary: #4db8ff;
+    --color-primary-hover: #2585e1;
+    --color-primary-foreground: #06131f;
+    --color-border: rgba(255, 255, 255, 0.08);
+    --color-hairline-strong: rgba(255, 255, 255, 0.14);
+    --color-surface-hover: rgba(255, 255, 255, 0.055);
+    --hg-shadow-card: 0 2px 6px rgba(0, 0, 0, 0.24), 0 10px 24px rgba(0, 0, 0, 0.16);
+    --hg-shadow-elevated: 0 28px 70px rgba(0, 0, 0, 0.62), 0 4px 16px rgba(0, 0, 0, 0.32);
+    --lg-fill-strong: linear-gradient(160deg, rgba(34, 34, 37, 0.92) 0%, rgba(20, 20, 23, 0.86) 100%);
+    color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100dvh;
+    background: var(--color-background); color: var(--color-foreground);
+    font-family: -apple-system, BlinkMacSystemFont, system-ui, "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 14px; line-height: 1.55; -webkit-font-smoothing: antialiased;
+    transition: background-color .2s ease, color .2s ease;
+  }
+  body::before {
+    content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 0;
+    background:
+      radial-gradient(60% 42% at 12% -6%, color-mix(in srgb, var(--color-primary) 9%, transparent), transparent 65%),
+      radial-gradient(45% 36% at 88% 4%, color-mix(in srgb, var(--color-primary) 5%, transparent), transparent 65%);
+  }
+  button, input, select { font: inherit; color: inherit; }
+  .mono { font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .tabular-nums { font-variant-numeric: tabular-nums; }
+  .hidden { display: none !important; }
+
+  /* 原型演示条 */
+  .proto-bar {
+    position: sticky; top: 0; z-index: 40;
+    background: var(--lg-fill-strong);
+    backdrop-filter: blur(22px) saturate(1.5); -webkit-backdrop-filter: blur(22px) saturate(1.5);
+    border-bottom: 1px solid var(--color-border);
+    padding: 8px 20px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .proto-bar-left { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--color-muted-foreground); flex-wrap: wrap; }
+  .proto-pill {
+    display: inline-flex; align-items: center; border-radius: 999px; padding: 2px 9px;
+    font-size: 11px; font-weight: 600; background: var(--color-primary-soft); color: var(--color-primary);
+  }
+  .proto-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+
+  /* 按钮与徽标 */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 36px; padding: 0 14px; border-radius: 10px; border: 1px solid transparent;
+    background: transparent; cursor: pointer; font-size: 13px; font-weight: 600;
+    transition: background-color .14s ease, border-color .14s ease, transform .1s ease, opacity .14s ease;
+    white-space: nowrap;
+  }
+  .btn:active:not(:disabled) { transform: scale(.985); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn-primary { background: var(--color-primary); color: var(--color-primary-foreground); }
+  .btn-primary:hover:not(:disabled) { background: var(--color-primary-hover); }
+  .btn-outline { border-color: var(--color-hairline-strong); background: var(--color-card-elevated); }
+  .btn-outline:hover:not(:disabled) { background: var(--color-card-hover); }
+  .btn-ghost { color: var(--color-muted-foreground); }
+  .btn-ghost:hover:not(:disabled) { background: var(--color-surface-hover); color: var(--color-foreground); }
+  .btn-sm { height: 30px; padding: 0 11px; border-radius: 8px; font-size: 12px; }
+  .btn-xs { height: 26px; padding: 0 9px; border-radius: 8px; font-size: 12px; font-weight: 500; }
+  .btn-block { width: 100%; }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; background: var(--color-secondary); color: var(--color-muted-foreground); white-space: nowrap;
+  }
+  .badge-primary { background: var(--color-primary-soft); color: var(--color-primary); }
+  .badge-success { background: var(--color-success-soft); color: var(--color-success); }
+  .badge-warning { background: var(--color-warning-soft); color: var(--color-warning); }
+  .badge-danger { background: var(--color-destructive-soft); color: var(--color-destructive); }
+  .badge-outline { background: transparent; border: 1px solid var(--color-border); }
+
+  /* 主骨架（扁平单层：底色直接承托左侧导航 + 右侧卡片） */
+  .shell { position: relative; z-index: 1; max-width: 1120px; margin: 0 auto; padding: 22px 20px 72px; }
+  .topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 24px; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-logo {
+    width: 38px; height: 38px; border-radius: 12px; display: grid; place-items: center;
+    background: var(--color-primary-soft); color: var(--color-primary); border: 1px solid var(--color-border);
+  }
+  .brand-logo svg { width: 21px; height: 21px; }
+  .brand-name { font-size: 16px; font-weight: 700; letter-spacing: -.01em; }
+  .brand-sub { font-size: 12px; color: var(--color-muted-foreground); }
+  .top-right { display: flex; align-items: center; gap: 10px; }
+  .user-chip {
+    display: inline-flex; align-items: center; gap: 8px; padding: 4px 10px 4px 5px;
+    border-radius: 999px; border: 1px solid var(--color-border); background: var(--color-card-elevated);
+    font-size: 12.5px; font-weight: 600;
+  }
+  .avatar {
+    width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center;
+    background: var(--color-primary-soft); color: var(--color-primary); font-size: 12px; font-weight: 700;
+  }
+
+  /* 左侧边栏 + 右侧主内容 */
+  .portal-layout { display: grid; grid-template-columns: 214px 1fr; gap: 26px; align-items: start; }
+  .nav-rail { display: flex; flex-direction: column; gap: 4px; position: sticky; top: 64px; }
+  .nav-label { font-size: 11px; font-weight: 700; color: var(--color-muted-foreground); letter-spacing: .04em; padding: 4px 12px 6px; }
+  .nav-item {
+    width: 100%; text-align: left; cursor: pointer;
+    display: flex; align-items: center; gap: 10px; padding: 10px 12px;
+    border-radius: 12px; border: 1px solid transparent; background: transparent;
+    color: var(--color-muted-foreground); font-size: 13.5px; font-weight: 600;
+    transition: background-color .14s ease, color .14s ease, border-color .14s ease, box-shadow .14s ease;
+  }
+  .nav-item:hover { background: var(--color-surface-hover); color: var(--color-foreground); }
+  .nav-item.active {
+    background: var(--color-card-elevated); border-color: var(--color-border);
+    color: var(--color-foreground); box-shadow: var(--hg-shadow-card);
+  }
+  .nav-ico {
+    width: 28px; height: 28px; border-radius: 8px; flex: none;
+    display: grid; place-items: center; background: var(--color-secondary); color: var(--color-muted-foreground);
+  }
+  .nav-item.active .nav-ico { background: var(--color-primary-soft); color: var(--color-primary); }
+  .nav-ico svg { width: 15px; height: 15px; }
+  .nav-badge { margin-left: auto; font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--color-primary-soft); color: var(--color-primary); font-weight: 700; }
+  .nav-divider { height: 1px; background: var(--color-border); margin: 10px 8px; }
+
+  @media (max-width: 820px) {
+    .portal-layout { grid-template-columns: 1fr; gap: 16px; }
+    .nav-rail { position: static; flex-direction: row; overflow-x: auto; padding-bottom: 6px; border-bottom: 1px solid var(--color-border); }
+    .nav-label, .nav-divider { display: none; }
+    .nav-item { width: auto; flex: none; padding: 8px 12px; }
+  }
+
+  /* 内容区：扁平单层卡片，内部只用分割线 */
+  .main-col { min-width: 0; display: flex; flex-direction: column; gap: 18px; }
+  .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .page-title { font-size: 20px; font-weight: 700; letter-spacing: -.02em; margin: 0; }
+  .page-desc { font-size: 13px; color: var(--color-muted-foreground); margin: 3px 0 0; }
+
+  .card {
+    background: var(--color-card-elevated); border: 1px solid var(--color-border);
+    border-radius: 16px; box-shadow: var(--hg-shadow-card); padding: 18px 20px;
+  }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
+  .card-title { font-size: 15px; font-weight: 700; margin: 0; }
+  .card-sub { font-size: 12.5px; color: var(--color-muted-foreground); margin: 2px 0 0; }
+
+  /* 指标网格（直接铺在底色上，彼此平级） */
+  .stats-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+  @media (max-width: 720px) { .stats-grid { grid-template-columns: repeat(2, 1fr); } }
+  .stat-card {
+    background: var(--color-card-elevated); border: 1px solid var(--color-border);
+    border-radius: 15px; box-shadow: var(--hg-shadow-card); padding: 15px 16px;
+  }
+  .stat-label { font-size: 12px; color: var(--color-muted-foreground); font-weight: 600; }
+  .stat-val { font-size: 24px; font-weight: 700; letter-spacing: -.02em; margin-top: 4px; line-height: 1.15; }
+  .stat-hint { font-size: 11.5px; color: var(--color-muted-foreground); margin-top: 5px; }
+
+  /* 签到 7 日条 */
+  .checkin-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+  .streak-track { display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px; margin-top: 16px; }
+  .streak-day {
+    text-align: center; padding: 10px 4px; border-radius: 12px;
+    border: 1px solid var(--color-border); font-size: 11.5px; color: var(--color-muted-foreground);
+  }
+  .streak-day.done { background: var(--color-success-soft); border-color: transparent; color: var(--color-success); }
+  .streak-day.today { border-color: var(--color-primary); color: var(--color-primary); background: var(--color-primary-soft); }
+  .streak-day .d-pts { font-size: 13px; font-weight: 700; margin-top: 3px; }
+  @media (max-width: 560px) { .streak-track { grid-template-columns: repeat(4, 1fr); } }
+
+  /* 分割线列表行（取代嵌套小卡片） */
+  .list-rows { display: flex; flex-direction: column; }
+  .list-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    padding: 13px 0; border-top: 1px solid var(--color-border);
+  }
+  .list-row:first-child { border-top: none; padding-top: 4px; }
+  .list-row:last-child { padding-bottom: 2px; }
+  .row-main { min-width: 0; flex: 1; }
+  .row-title { font-size: 13.5px; font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row-sub { font-size: 12px; color: var(--color-muted-foreground); margin-top: 2px; }
+  .row-right { display: flex; align-items: center; gap: 10px; flex: none; }
+
+  /* 进度条 */
+  .bar-wrap { width: 100%; max-width: 240px; height: 6px; border-radius: 999px; background: var(--color-secondary); overflow: hidden; margin-top: 6px; }
+  .bar-fill { height: 100%; border-radius: 999px; background: var(--color-primary); transition: width .25s ease; }
+
+  /* 开关 */
+  .switch {
+    position: relative; width: 40px; height: 22px; border-radius: 999px;
+    background: var(--color-secondary); border: 1px solid var(--color-border);
+    cursor: pointer; transition: background-color .18s ease; flex: none; padding: 0;
+  }
+  .switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%;
+    background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.22); transition: transform .18s ease;
+  }
+  .switch.on { background: var(--color-primary); border-color: transparent; }
+  .switch.on::after { transform: translateX(18px); }
+
+  /* 商城分类胶囊 + 平级商品网格 */
+  .seg-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+  .seg-btn {
+    height: 32px; padding: 0 13px; border-radius: 999px; border: 1px solid var(--color-border);
+    background: var(--color-card-elevated); color: var(--color-muted-foreground);
+    font-size: 12.5px; font-weight: 600; cursor: pointer; transition: all .14s ease;
+  }
+  .seg-btn:hover { color: var(--color-foreground); border-color: var(--color-hairline-strong); }
+  .seg-btn.active { background: var(--color-primary); border-color: var(--color-primary); color: var(--color-primary-foreground); }
+
+  .shop-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(238px, 1fr)); gap: 14px; }
+  .shop-card {
+    background: var(--color-card-elevated); border: 1px solid var(--color-border);
+    border-radius: 16px; box-shadow: var(--hg-shadow-card); padding: 17px 16px 15px;
+    display: flex; flex-direction: column; gap: 8px;
+    transition: transform .12s ease, box-shadow .14s ease, border-color .14s ease;
+  }
+  .shop-card:hover { transform: translateY(-2px); box-shadow: var(--hg-shadow-elevated); border-color: var(--color-hairline-strong); }
+  .shop-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .shop-name { font-size: 14.5px; font-weight: 700; }
+  .shop-cost { display: flex; align-items: baseline; gap: 4px; margin-top: 2px; }
+  .shop-cost .num { font-size: 26px; font-weight: 700; letter-spacing: -.02em; line-height: 1.1; }
+  .shop-cost .unit { font-size: 12px; color: var(--color-muted-foreground); font-weight: 600; }
+  .shop-desc { font-size: 12.5px; color: var(--color-muted-foreground); min-height: 36px; }
+  .shop-cta { margin-top: auto; padding-top: 6px; }
+
+  /* 输入框与表单 */
+  .input {
+    height: 38px; width: 100%; border-radius: 10px; border: 1px solid var(--color-hairline-strong);
+    background: var(--color-card-elevated); padding: 0 12px; font-size: 13.5px; outline: none;
+  }
+  .input:focus { border-color: var(--color-primary); box-shadow: 0 0 0 3px var(--color-primary-soft); }
+  .inline-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .inline-form .input { flex: 1; min-width: 180px; }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 720px) { .two-col { grid-template-columns: 1fr; } }
+
+  /* 登录页 */
+  .login-wrap { max-width: 420px; margin: 48px auto 0; }
+  .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+  .field label { font-size: 12.5px; font-weight: 600; }
+  .err { font-size: 12px; color: var(--color-destructive); font-weight: 600; min-height: 16px; }
+
+  /* 表格（明细 / 订单） */
+  .data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .data-table th, .data-table td { text-align: left; padding: 11px 8px; border-bottom: 1px solid var(--color-border); }
+  .data-table th { font-size: 12px; font-weight: 600; color: var(--color-muted-foreground); }
+  .data-table tr:last-child td { border-bottom: none; }
+  .amt-pos { color: var(--color-success); font-weight: 700; }
+  .amt-neg { color: var(--color-destructive); font-weight: 700; }
+
+  /* 提示 */
+  .toast-host { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); z-index: 90; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+  .toast {
+    background: var(--color-foreground); color: var(--color-background); border-radius: 11px; padding: 8px 14px;
+    font-size: 12.5px; font-weight: 600; box-shadow: var(--hg-shadow-elevated); animation: toastIn .18s ease;
+  }
+  @keyframes toastIn { from { opacity: 0; transform: translateY(6px); } }
+</style>
+</head>
+<body>
+
+<!-- 原型控制条 -->
+<div class="proto-bar">
+  <div class="proto-bar-left">
+    <span class="proto-pill">交互原型 v2.0</span>
+    <span>Hexgate · <b>/my</b> 用户中心（签到 · 保号/封号/解封 · 积分商城 · 邀请 10% 返利 · 空投红包）</span>
+    <span class="badge badge-outline">Mock 数据</span>
+  </div>
+  <div class="proto-actions">
+    <button class="btn btn-outline btn-xs" id="btnToggleLogin" type="button">切换登录页</button>
+    <button class="btn btn-outline btn-xs" id="btnSimGrace" type="button">模拟到期保号(12/30天)</button>
+    <button class="btn btn-outline btn-xs" id="btnSimDeductDay" type="button">模拟日扣(-15分)</button>
+    <button class="btn btn-outline btn-xs" id="btnSimBanned" type="button">模拟扣满封号</button>
+    <button class="btn btn-outline btn-xs" id="btnReset" type="button">重置演示</button>
+    <button class="btn btn-outline btn-xs" id="btnTheme" type="button">暗色模式</button>
+  </div>
+</div>
+
+<div class="shell">
+  <!-- 站点头 -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M12 2.2 20.4 7.1v9.8L12 21.8 3.6 16.9V7.1L12 2.2Z" stroke="currentColor" stroke-width="1.65"/>
+          <path d="M8.8 8.5v7M15.2 8.5v7M8.8 12h6.4" stroke="currentColor" stroke-width="1.65" stroke-linecap="square"/>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-name">Hexgate</div>
+        <div class="brand-sub">会员个人中心</div>
+      </div>
+    </div>
+    <div class="top-right" id="topRightAuthed">
+      <button class="btn btn-primary btn-sm" id="btnGoPayTop" type="button">续费 / 升级会员</button>
+      <div class="user-chip">
+        <span class="avatar" id="topAvatar">A</span>
+        <span id="topUsername">alex</span>
+      </div>
+      <button class="btn btn-ghost btn-sm" id="btnLogout" type="button">退出</button>
+    </div>
+  </header>
+
+  <!-- 未登录态：Emby 账密登录 -->
+  <section id="viewLogin" class="login-wrap hidden">
+    <div class="card">
+      <div class="card-head" style="margin-bottom:10px;">
+        <div>
+          <h2 class="card-title">登录个人中心</h2>
+          <p class="card-sub">使用你的 Emby 用户名与密码登录，查看会员到期、每日签到与积分权益。</p>
+        </div>
+      </div>
+      <form id="loginForm" novalidate>
+        <div class="field">
+          <label for="loginUser">Emby 用户名</label>
+          <input class="input" id="loginUser" value="alex" placeholder="输入 Emby 用户名" />
+        </div>
+        <div class="field">
+          <label for="loginPass">Emby 密码</label>
+          <input class="input" id="loginPass" type="password" value="demo1234" placeholder="输入 Emby 密码" />
+        </div>
+        <div class="err" id="loginErr"></div>
+        <button class="btn btn-primary btn-block" type="submit" style="height:40px;margin-top:4px;">登录</button>
+      </form>
+      <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--color-border);display:flex;justify-content:space-between;align-items:center;font-size:12.5px;color:var(--color-muted-foreground);">
+        <span>还没有 Emby 账号？</span>
+        <button class="btn btn-ghost btn-sm" id="btnLoginToPay" type="button" style="color:var(--color-primary);">前往开通新账号 →</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 已登录态：左侧边栏 + 右侧主区 -->
+  <div class="portal-layout" id="viewPortal">
+    <aside class="nav-rail" role="tablist" aria-label="个人中心导航">
+      <div class="nav-label">个人中心</div>
+      <button class="nav-item active" type="button" data-tab="overview">
+        <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></span>
+        <span>概览与签到</span>
+        <span class="nav-badge" id="navSignBadge">可签</span>
+      </button>
+      <button class="nav-item" type="button" data-tab="shop">
+        <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/></svg></span>
+        <span>积分商城</span>
+      </button>
+      <button class="nav-item" type="button" data-tab="invite">
+        <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M22 11h-6"/></svg></span>
+        <span>我的邀请</span>
+      </button>
+      <button class="nav-item" type="button" data-tab="redpacket">
+        <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="8" width="18" height="13" rx="2"/><path d="M12 8v13"/><path d="M3 12h18"/><path d="M12 8H7.5a2.5 2.5 0 1 1 0-5C11 3 12 8 12 8z"/><path d="M12 8h4.5a2.5 2.5 0 1 0 0-5C13 3 12 8 12 8z"/></svg></span>
+        <span>空投 / 红包</span>
+      </button>
+      <div class="nav-divider"></div>
+      <button class="nav-item" type="button" data-tab="ledger">
+        <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/></svg></span>
+        <span>积分明细</span>
+      </button>
+      <button class="nav-item" type="button" data-tab="orders">
+        <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/></svg></span>
+        <span>我的订单</span>
+      </button>
+    </aside>
+
+    <main class="main-col" id="mainHost"></main>
+  </div>
+</div>
+
+<div class="toast-host" id="toastHost"></div>
+
+<script>
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+const pad2 = (n) => String(n).padStart(2, '0');
+const fmtDate = (ts) => { const d = new Date(ts); return `${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())}`; };
+const fmtTime = (ts) => { const d = new Date(ts); return `${fmtDate(ts)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+const daysLeft = (ts) => Math.max(0, Math.ceil((new Date(ts).getTime() - Date.now()) / 86400000));
+const addDays = (ts, n) => new Date(Math.max(Date.now(), new Date(ts).getTime()) + n * 86400000).toISOString();
+
+function toast(msg) {
+  const el = document.createElement('div');
+  el.className = 'toast'; el.textContent = msg;
+  $('#toastHost').appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .25s'; setTimeout(() => el.remove(), 260); }, 2000);
+}
+async function copyText(t, msg) {
+  try { await navigator.clipboard.writeText(t); toast(msg || '已复制'); }
+  catch { toast('已复制：' + t); }
+}
+
+const GRACE_DAILY_COST = 15;
+const GRACE_MAX_DAYS = 30;
+const UNBAN_COST = 150;
+const UNBAN_BUFFER_DAYS = 3;
+
+const SHOP_ITEMS = [
+  { id:'renew_7',   cat:'renew',  name:'7 天续期卡',         cost:100, badge:'积分换天数', desc:'立即为账号延长 7 天有效期；若处于到期保号期将立即退出并清零扣分计数。', effect:'renew_days', val:7 },
+  { id:'renew_30',  cat:'renew',  name:'30 天续期卡',        cost:380, badge:'省 40 分',   desc:'立即延长 30 天有效期，同步退出保号扣分期并重置 30 天保号额度。', effect:'renew_days', val:30 },
+  { id:'ip_temp',   cat:'expand', name:'30 天设备 IP +1',    cost:120, badge:'账号扩容',   desc:'同时在线设备 IP 限额临时扩容 +1 个，30 天后自动恢复原配额。', effect:'ip_temp', val:1 },
+  { id:'ip_perm',   cat:'expand', name:'永久设备 IP +1',     cost:500, badge:'家庭推荐',   desc:'永久扩容 1 个同时在线设备 IP 配额（最高上限 6 台设备）。', effect:'ip_perm', val:1 },
+  { id:'group_4k',  cat:'expand', name:'30 天 4K 原盘扩容',  cost:180, badge:'专属片库',   desc:'临时扩容加入 4K 原盘专属片库分组与高速直连线路 30 天。', effect:'group_4k', val:30 },
+  { id:'unban_150', cat:'unban',  name:'到期封号自助解封',   cost:UNBAN_COST, badge:'含 3 天缓冲', desc:'仅限到期保号耗尽/扣满 30 天被封的账号自助解封；解封后清零扣分天数并附赠 3 天缓冲期。', effect:'unban', val:UNBAN_BUFFER_DAYS },
+];
+
+function createInitialState() {
+  const now = Date.now();
+  return {
+    authed: true,
+    tab: 'overview',
+    shopCat: 'all',
+    ledgerFilter: 'all',
+    user: {
+      username: 'alex',
+      accountState: 'active', // active | grace | banned
+      banReason: '',          // '' | 'expired_grace_exhausted'
+      expiresAt: new Date(now + 24 * 86400000).toISOString(),
+      neverExpires: false,
+      granules: 260,
+      ipThreshold: 2,
+      streak: 6,
+      checkedToday: false,
+      graceDeductedDays: 0,
+      group4kUntil: null,
+    },
+    invites: [
+      { code: 'HG-ALX892', status: '已首单返利', invitee: 'luna', rewarded: '好友首付 ¥138.00 → 已返 +138 积分（实付 10%）', createdAt: new Date(now - 9 * 86400000).toISOString() },
+      { code: 'HG-ALX901', status: '待使用', invitee: '—', rewarded: '好友首次现金付费后自动返实付 10% 等值积分', createdAt: new Date(now - 2 * 86400000).toISOString() },
+    ],
+    redPackets: {
+      'HEX2026': { creator: '运营空投', amount: 35, claimed: false, note: '节日社区空投口令红包' },
+    },
+    ledger: [
+      { id: 'tx-5', time: new Date(now - 1 * 86400000).toISOString(), type: '每日签到', note: '连续签到第 6 天（每日基础 +8 分）', delta: +8, after: 260 },
+      { id: 'tx-4', time: new Date(now - 4 * 86400000).toISOString(), type: '现金抵扣', note: '续费季度会员抵扣 ¥6.00（10分=¥1）', delta: -60, after: 252 },
+      { id: 'tx-3', time: new Date(now - 4 * 86400000).toISOString(), type: '消费返积分', note: '季度会员实付 ¥34.00 返 5% 等值积分', delta: +17, after: 312 },
+      { id: 'tx-2', time: new Date(now - 7 * 86400000).toISOString(), type: '邀请首单返利', note: '好友 luna 首次现金付费 ¥138.00 返 10% 积分', delta: +138, after: 295 },
+      { id: 'tx-1', time: new Date(now - 15 * 86400000).toISOString(), type: '运营空投', note: '老用户周年回馈空投', delta: +157, after: 157 },
+    ],
+    orders: [
+      { id: 'HG261218142209A8K2M1', product: '季度会员（90 天）', orig: '¥40.00', discount: '-¥6.00 (60分)', amount: '¥34.00', cashback: '+17 分', status: '已完成', time: new Date(now - 4 * 86400000).toISOString() },
+      { id: 'HG260908191044P3Q7Z2', product: '月度会员（30 天）', orig: '¥15.00', discount: '—', amount: '¥15.00', cashback: '+7 分', status: '已完成', time: new Date(now - 94 * 86400000).toISOString() },
+    ],
+  };
+}
+
+let S = createInitialState();
+
+function addLedger(type, note, delta) {
+  S.user.granules += delta;
+  S.ledger.unshift({
+    id: 'tx-' + Math.random().toString(36).slice(2, 8),
+    time: new Date().toISOString(),
+    type, note, delta, after: S.user.granules,
+  });
+}
+
+function unbanAccount() {
+  const u = S.user;
+  if (u.accountState !== 'banned') { toast('当前账号未被封禁，无需解封'); return; }
+  if (u.banReason !== 'expired_grace_exhausted') { toast('该封禁类型不支持自助积分解封，请联系管理员'); return; }
+  if (u.granules < UNBAN_COST) { toast(`积分不足，自助解封需要 ${UNBAN_COST} 积分`); return; }
+  addLedger('积分解封', `自助解封账号并清零保号天数，附赠 ${UNBAN_BUFFER_DAYS} 天缓冲期`, -UNBAN_COST);
+  u.accountState = 'active';
+  u.banReason = '';
+  u.graceDeductedDays = 0;
+  u.expiresAt = new Date(Date.now() + UNBAN_BUFFER_DAYS * 86400000).toISOString();
+  toast(`解封成功！已恢复 Emby 访问权限并附赠 ${UNBAN_BUFFER_DAYS} 天缓冲期`);
+  renderAll();
+}
+
+function simulateGraceDailyDeduct() {
+  const u = S.user;
+  if (u.accountState === 'banned') { toast('账号已处于封禁状态，请先使用积分解封或现金续费'); return; }
+  if (u.accountState === 'active') {
+    u.accountState = 'grace';
+    u.expiresAt = new Date(Date.now() - 86400000).toISOString();
+  }
+  if (u.graceDeductedDays >= GRACE_MAX_DAYS) {
+    u.accountState = 'banned';
+    u.banReason = 'expired_grace_exhausted';
+    toast(`已连续保号扣分满 ${GRACE_MAX_DAYS} 天，账号已自动封禁`);
+    renderAll();
+    return;
+  }
+  if (u.granules < GRACE_DAILY_COST) {
+    u.accountState = 'banned';
+    u.banReason = 'expired_grace_exhausted';
+    toast(`积分不足 ${GRACE_DAILY_COST} 分无法继续保号，账号已自动封禁`);
+    renderAll();
+    return;
+  }
+  u.graceDeductedDays += 1;
+  addLedger('到期保号日扣', `会员已到期，自动扣除保号积分（第 ${u.graceDeductedDays}/${GRACE_MAX_DAYS} 天）`, -GRACE_DAILY_COST);
+  if (u.graceDeductedDays >= GRACE_MAX_DAYS) {
+    u.accountState = 'banned';
+    u.banReason = 'expired_grace_exhausted';
+    toast(`已完成第 ${GRACE_MAX_DAYS} 天扣分，保号上限耗尽，账号已自动封禁`);
+  } else {
+    toast(`已执行保号日扣 -${GRACE_DAILY_COST} 积分（${u.graceDeductedDays}/${GRACE_MAX_DAYS} 天）`);
+  }
+  renderAll();
+}
+
+function renderAll() {
+  $('#viewLogin').classList.toggle('hidden', S.authed);
+  $('#viewPortal').classList.toggle('hidden', !S.authed);
+  $('#topRightAuthed').classList.toggle('hidden', !S.authed);
+  $('#btnToggleLogin').textContent = S.authed ? '切换登录页' : '返回已登录态';
+  if (!S.authed) return;
+
+  $('#topUsername').textContent = S.user.username;
+  $('#topAvatar').textContent = (S.user.username[0] || 'U').toUpperCase();
+  const signBadge = $('#navSignBadge');
+  signBadge.textContent = S.user.checkedToday ? '已签' : '可签';
+  signBadge.style.background = S.user.checkedToday ? 'var(--color-success-soft)' : 'var(--color-primary-soft)';
+  signBadge.style.color = S.user.checkedToday ? 'var(--color-success)' : 'var(--color-primary)';
+
+  $$('.nav-item').forEach((el) => el.classList.toggle('active', el.dataset.tab === S.tab));
+
+  if (S.tab === 'overview') renderOverview();
+  else if (S.tab === 'shop') renderShop();
+  else if (S.tab === 'invite') renderInvite();
+  else if (S.tab === 'redpacket') renderRedPacket();
+  else if (S.tab === 'ledger') renderLedger();
+  else if (S.tab === 'orders') renderOrders();
+}
+
+function renderOverview() {
+  const u = S.user;
+  const left = daysLeft(u.expiresAt);
+  const gracePct = Math.min(100, Math.round((u.graceDeductedDays / GRACE_MAX_DAYS) * 100));
+  const nextMilestone = u.streak < 7 ? 7 : (u.streak < 14 ? 14 : 30);
+
+  const days = [1,2,3,4,5,6,7].map((d) => {
+    const done = d <= Math.min(7, u.streak);
+    const isToday = !u.checkedToday && d === Math.min(7, u.streak + 1);
+    const pts = d === 7 ? '+28' : '+8';
+    return `<div class="streak-day ${done ? 'done' : (isToday ? 'today' : '')}"><div>第 ${d} 天</div><div class="d-pts tabular-nums">${pts}</div></div>`;
+  }).join('');
+
+  let statusBanner = '';
+  if (u.accountState === 'banned') {
+    statusBanner = `
+      <div class="card" style="border-color:color-mix(in oklch, var(--color-destructive) 42%, var(--color-border));background:color-mix(in oklch, var(--color-destructive) 7%, var(--color-card));">
+        <div class="checkin-row">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+              <span class="badge badge-danger">账号已封禁</span>
+              <h3 class="card-title">到期保号扣分已耗尽，Emby 播放已停用</h3>
+            </div>
+            <p class="card-sub">消耗 <b>${UNBAN_COST} 积分</b> 可立即自助解封（重置 30 天保号计数并附赠 ${UNBAN_BUFFER_DAYS} 天缓冲期），也可直接前往现金续费自动恢复。</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-primary" id="btnUnbanNow" type="button" ${u.granules < UNBAN_COST ? 'disabled' : ''}>
+              ${u.granules < UNBAN_COST ? `积分不足（需 ${UNBAN_COST} 分）` : `花 ${UNBAN_COST} 积分立即解封`}
+            </button>
+          </div>
+        </div>
+      </div>`;
+  } else if (u.accountState === 'grace') {
+    statusBanner = `
+      <div class="card" style="border-color:color-mix(in oklch, var(--color-warning) 45%, var(--color-border));background:color-mix(in oklch, var(--color-warning) 8%, var(--color-card));">
+        <div class="checkin-row">
+          <div style="flex:1;min-width:240px;">
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+              <span class="badge badge-warning">积分保号扣分中</span>
+              <h3 class="card-title">已连续扣分 ${u.graceDeductedDays} / ${GRACE_MAX_DAYS} 天（每日 -${GRACE_DAILY_COST} 积分）</h3>
+            </div>
+            <p class="card-sub">会员到期后每天自动扣 ${GRACE_DAILY_COST} 积分维持播放，最多连续扣 ${GRACE_MAX_DAYS} 天；余额不足或扣满 ${GRACE_MAX_DAYS} 天将自动封号。</p>
+            <div class="bar-wrap" style="max-width:420px;margin-top:8px;"><div class="bar-fill" style="width:${gracePct}%;background:var(--color-warning);"></div></div>
+          </div>
+          <button class="btn btn-primary btn-sm" id="btnGraceToShop" type="button">用积分换天数退出保号</button>
+        </div>
+      </div>`;
+  }
+
+  const stateTitle = u.accountState === 'banned'
+    ? '<span style="color:var(--color-destructive);">已封号</span>'
+    : (u.accountState === 'grace'
+      ? '<span style="color:var(--color-warning);">保号扣分中</span>'
+      : (u.neverExpires ? '永久有效' : left + ' 天'));
+  const stateHint = u.accountState === 'banned'
+    ? '到期保号耗尽停用'
+    : (u.accountState === 'grace'
+      ? `每日 -${GRACE_DAILY_COST} 分 · 剩 ${Math.max(0, GRACE_MAX_DAYS - u.graceDeductedDays)} 天上限`
+      : (u.neverExpires ? '永不过期' : '到期 ' + fmtDate(u.expiresAt)));
+
+  $('#mainHost').innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">你好，${esc(u.username)}</h1>
+        <p class="page-desc">管理会员有效期、每日签到与积分权益；现金续费时积分最高可直接抵扣 30%。</p>
+      </div>
+    </div>
+
+    ${statusBanner}
+
+    <div class="stats-grid">
+      <div class="stat-card">
+        <div class="stat-label">会员状态</div>
+        <div class="stat-val tabular-nums" style="${u.accountState !== 'active' ? 'font-size:19px;padding-top:4px;' : ''}">${stateTitle}</div>
+        <div class="stat-hint">${stateHint}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">可用积分</div>
+        <div class="stat-val tabular-nums" style="color:var(--color-primary);">${u.granules}</div>
+        <div class="stat-hint">付款抵扣 10 分=¥1（最高 30%）</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">同时在线 IP</div>
+        <div class="stat-val tabular-nums">${u.ipThreshold} 个</div>
+        <div class="stat-hint">${u.group4kUntil ? '4K 扩容至 ' + fmtDate(u.group4kUntil) : '可在积分商城扩容'}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">到期保号进度</div>
+        <div class="stat-val tabular-nums" style="font-size:20px;padding-top:3px;">${u.graceDeductedDays} / ${GRACE_MAX_DAYS} 天</div>
+        <div class="stat-hint">到期日扣 ${GRACE_DAILY_COST} 分 · 扣满封号</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="checkin-row">
+        <div>
+          <h3 class="card-title">每日签到 · 已连续 ${u.streak} 天</h3>
+          <p class="card-sub">每日签到 +8 积分；连续满 ${nextMilestone} 天额外发放连签奖励（7天 +20 / 14天 +45 / 30天 +100）。</p>
+        </div>
+        <button class="btn ${u.checkedToday ? 'btn-outline' : 'btn-primary'}" id="btnDoCheckin" type="button" ${u.checkedToday ? 'disabled' : ''}>
+          ${u.checkedToday ? '今日已签到 ✓' : '立即签到（领 +8 分' + (u.streak === 6 ? ' + 连签20' : '') + '）'}
+        </button>
+      </div>
+      <div class="streak-track">${days}</div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h3 class="card-title">积分获取与保号规则</h3>
+          <p class="card-sub">杜绝挂机刷分，仅通过真实活跃与消费/邀请产生积分。</p>
+        </div>
+        <span class="badge badge-outline">10 积分 = ¥1.00</span>
+      </div>
+      <div class="list-rows">
+        <div class="list-row">
+          <div class="row-main">
+            <div class="row-title">每日签到 + 连签里程碑 <span class="badge badge-success">每日可领</span></div>
+            <div class="row-sub">每日基础 +8 分，连续 7 / 14 / 30 天分别追加 +20 / +45 / +100 分。</div>
+          </div>
+          <div class="row-right"><span class="hint">已连签 ${u.streak} 天</span></div>
+        </div>
+        <div class="list-row">
+          <div class="row-main">
+            <div class="row-title">现金消费返积分 <span class="badge badge-primary">实付 5%</span></div>
+            <div class="row-sub">在续费/升级页面完成付款后，按现金实付金额返还 5% 等值积分（积分抵扣部分不重复计返）。</div>
+          </div>
+          <div class="row-right"><button class="btn btn-outline btn-xs" id="btnRuleGoPay" type="button">去续费</button></div>
+        </div>
+        <div class="list-row">
+          <div class="row-main">
+            <div class="row-title">好友首次现金付费返利 <span class="badge badge-primary">实付 10%</span></div>
+            <div class="row-sub">通过你的邀请码注册的好友首次完成现金付款，你立即获得好友实付金额 10% 等值积分。</div>
+          </div>
+          <div class="row-right"><button class="btn btn-outline btn-xs" id="btnRuleGoInvite" type="button">去邀请</button></div>
+        </div>
+        <div class="list-row">
+          <div class="row-main">
+            <div class="row-title">运营空投与口令红包 <span class="badge badge-outline">不定期</span></div>
+            <div class="row-sub">节日全服空投、社区活动口令红包及好友分享口令均可在「空投 / 红包」页领取。</div>
+          </div>
+          <div class="row-right"><button class="btn btn-outline btn-xs" id="btnRuleGoRp" type="button">去领红包</button></div>
+        </div>
+      </div>
+    </div>`;
+
+  if ($('#btnUnbanNow')) $('#btnUnbanNow').addEventListener('click', unbanAccount);
+  if ($('#btnGraceToShop')) $('#btnGraceToShop').addEventListener('click', () => { S.tab = 'shop'; S.shopCat = 'renew'; renderAll(); });
+  $('#btnRuleGoPay').addEventListener('click', () => toast('（原型）将跳转 /pay 并自动带入账号 ' + S.user.username + '（可用 ' + S.user.granules + ' 积分抵扣）'));
+  $('#btnRuleGoInvite').addEventListener('click', () => { S.tab = 'invite'; renderAll(); });
+  $('#btnRuleGoRp').addEventListener('click', () => { S.tab = 'redpacket'; renderAll(); });
+
+  $('#btnDoCheckin').addEventListener('click', () => {
+    if (S.user.checkedToday) return;
+    S.user.checkedToday = true;
+    S.user.streak += 1;
+    let gain = 8;
+    let note = `连续签到第 ${S.user.streak} 天（基础 +8 分）`;
+    if (S.user.streak === 7) { gain += 20; note += ' + 7天连签奖励 +20'; }
+    addLedger('每日签到', note, gain);
+    toast(`签到成功，获得 +${gain} 积分！`);
+    renderAll();
+  });
+}
+
+function renderShop() {
+  const cats = [
+    { key: 'all', label: '全部兑换' },
+    { key: 'renew', label: '积分换天数' },
+    { key: 'expand', label: '账号扩容特权' },
+    { key: 'unban', label: '封号解封' },
+  ];
+  const items = S.shopCat === 'all' ? SHOP_ITEMS : SHOP_ITEMS.filter((x) => x.cat === S.shopCat);
+
+  $('#mainHost').innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">积分商城</h1>
+        <p class="page-desc">当前可用 <b class="tabular-nums" style="color:var(--color-primary);">${S.user.granules}</b> 积分；除了直接兑换，现金付款时也能抵扣最高 30%。</p>
+      </div>
+      <div class="seg-tabs">
+        ${cats.map((c) => `<button class="seg-btn ${S.shopCat === c.key ? 'active' : ''}" type="button" data-shop-cat="${c.key}">${c.label}</button>`).join('')}
+      </div>
+    </div>
+
+    <div class="shop-grid">
+      ${items.map((it) => {
+        const isUnban = it.effect === 'unban';
+        const notBanned = isUnban && S.user.accountState !== 'banned';
+        const lackPts = S.user.granules < it.cost;
+        const disabled = notBanned || lackPts;
+        const btnLabel = notBanned ? '账号正常，无需解封' : (lackPts ? '积分不足' : (isUnban ? '立即解封账号' : '立即兑换'));
+        return `
+          <div class="shop-card">
+            <div class="shop-top">
+              <span class="shop-name">${esc(it.name)}</span>
+              ${it.badge ? `<span class="badge ${isUnban ? 'badge-warning' : 'badge-primary'}">${esc(it.badge)}</span>` : ''}
+            </div>
+            <div class="shop-cost"><span class="num tabular-nums">${it.cost}</span><span class="unit">积分</span></div>
+            <div class="shop-desc">${esc(it.desc)}</div>
+            <div class="shop-cta">
+              <button class="btn ${disabled ? 'btn-outline' : 'btn-primary'} btn-sm btn-block" type="button" data-redeem="${it.id}" ${disabled ? 'disabled' : ''}>${btnLabel}</button>
+            </div>
+          </div>`;
+      }).join('')}
+    </div>`;
+
+  $$('[data-shop-cat]').forEach((b) => b.addEventListener('click', () => { S.shopCat = b.dataset.shopCat; renderShop(); }));
+  $$('[data-redeem]').forEach((b) => b.addEventListener('click', () => redeemItem(b.dataset.redeem)));
+}
+
+function redeemItem(id) {
+  const it = SHOP_ITEMS.find((x) => x.id === id);
+  if (!it) return;
+  if (it.effect === 'unban') { unbanAccount(); return; }
+  if (S.user.granules < it.cost) return;
+
+  addLedger('积分兑换', it.name, -it.cost);
+  if (it.effect === 'renew_days') {
+    S.user.expiresAt = addDays(S.user.expiresAt, it.val);
+    if (S.user.accountState === 'grace') {
+      S.user.accountState = 'active';
+      S.user.graceDeductedDays = 0;
+    }
+    toast(`兑换成功，会员已顺延 +${it.val} 天并重置保号计数`);
+  } else if (it.effect === 'ip_temp' || it.effect === 'ip_perm') {
+    S.user.ipThreshold += it.val;
+    toast(`同时在线设备 IP 上限已扩容至 ${S.user.ipThreshold} 个`);
+  } else if (it.effect === 'group_4k') {
+    S.user.group4kUntil = addDays(S.user.group4kUntil || Date.now(), it.val);
+    toast('已扩容加入 4K 原盘专属片库 30 天');
+  }
+  renderAll();
+}
+
+function renderInvite() {
+  $('#mainHost').innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">我的邀请</h1>
+        <p class="page-desc">好友通过你的邀请码注册并完成<b>首次现金付费</b>，你将获得好友实付金额 <b>10%</b> 等值积分（10 积分 = ¥1）。</p>
+      </div>
+      <button class="btn btn-primary" id="btnGenInvite" type="button" ${S.user.granules < 200 ? 'disabled' : ''}>
+        花 200 积分生成新邀请码
+      </button>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3 class="card-title">我的邀请码列表</h3>
+        <span class="badge badge-outline">共 ${S.invites.length} 个</span>
+      </div>
+      <div class="list-rows">
+        ${S.invites.map((iv) => `
+          <div class="list-row">
+            <div class="row-main">
+              <div class="row-title"><span class="mono">${esc(iv.code)}</span> <span class="badge ${iv.status === '已首单返利' ? 'badge-success' : 'badge-warning'}">${esc(iv.status)}</span></div>
+              <div class="row-sub">受邀账号：${esc(iv.invitee)} · ${esc(iv.rewarded)}</div>
+            </div>
+            <div class="row-right">
+              <button class="btn btn-outline btn-sm" type="button" data-copy-code="${esc(iv.code)}">复制邀请码</button>
+            </div>
+          </div>`).join('')}
+      </div>
+    </div>`;
+
+  $('#btnGenInvite').addEventListener('click', () => {
+    if (S.user.granules < 200) return;
+    const code = 'HG-' + Math.random().toString(36).slice(2, 8).toUpperCase();
+    addLedger('积分换邀请码', `生成邀请码 ${code}`, -200);
+    S.invites.unshift({ code, status: '待使用', invitee: '—', rewarded: '好友首次现金付费后自动返实付 10% 等值积分', createdAt: new Date().toISOString() });
+    toast(`已生成新邀请码 ${code}`);
+    renderAll();
+  });
+  $$('[data-copy-code]').forEach((b) => b.addEventListener('click', () => copyText(b.dataset.copyCode, '邀请码已复制')));
+}
+
+function renderRedPacket() {
+  $('#mainHost').innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">口令红包</h1>
+        <p class="page-desc">输入群内或活动口令领取积分，也可把多余积分打包成口令送给好友（收 5% 手续费防刷）。</p>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">输入口令领积分</h3>
+            <p class="card-sub">演示内置口令：<span class="mono">HEX2026</span>（可试领一次）</p>
+          </div>
+        </div>
+        <div class="inline-form">
+          <input class="input mono" id="rpCodeInput" placeholder="输入口令，如 HEX2026" />
+          <button class="btn btn-primary" id="btnClaimRp" type="button">领取</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">发一个口令红包</h3>
+            <p class="card-sub">当前可用 ${S.user.granules} 积分，发红包扣除面额 + 5% 手续费。</p>
+          </div>
+        </div>
+        <div class="inline-form">
+          <input class="input tabular-nums" id="rpSendAmt" type="number" min="20" max="500" value="50" placeholder="积分面额" />
+          <button class="btn btn-outline" id="btnSendRp" type="button">生成口令</button>
+        </div>
+        <div id="rpCreatedHint" style="margin-top:10px;font-size:12.5px;color:var(--color-muted-foreground);"></div>
+      </div>
+    </div>`;
+
+  $('#btnClaimRp').addEventListener('click', () => {
+    const code = $('#rpCodeInput').value.trim().toUpperCase();
+    const rp = S.redPackets[code];
+    if (!rp) { toast('口令不存在或已过期'); return; }
+    if (rp.claimed) { toast('你已经领取过该口令红包了'); return; }
+    rp.claimed = true;
+    addLedger('口令红包', `领取口令 ${code}（${rp.note}）`, +rp.amount);
+    toast(`领取成功！获得 +${rp.amount} 积分`);
+    renderAll();
+  });
+
+  $('#btnSendRp').addEventListener('click', () => {
+    const amt = parseInt($('#rpSendAmt').value, 10);
+    if (!amt || amt < 20) { toast('最低发送 20 积分'); return; }
+    const fee = Math.max(1, Math.ceil(amt * 0.05));
+    const total = amt + fee;
+    if (S.user.granules < total) { toast(`积分不足，共需 ${total} 积分（含手续费 ${fee}）`); return; }
+    const code = 'PK' + Math.random().toString(36).slice(2, 7).toUpperCase();
+    addLedger('发口令红包', `打包口令 ${code}（面额 ${amt} + 手续费 ${fee}）`, -total);
+    S.redPackets[code] = { creator: S.user.username, amount: amt, claimed: false, note: `${S.user.username} 的好友红包` };
+    toast(`已生成口令 ${code}，快发给好友吧`);
+    renderAll();
+    $('#rpCreatedHint').innerHTML = `最新口令：<b class="mono">${code}</b>（面额 ${amt} 积分，可直接在左侧试领）`;
+  });
+}
+
+function renderLedger() {
+  const rows = S.ledger.filter((x) => S.ledgerFilter === 'all' || (S.ledgerFilter === 'in' ? x.delta > 0 : x.delta < 0));
+  $('#mainHost').innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">积分明细</h1>
+        <p class="page-desc">每一笔签到、观影、返利与兑换均按流水记录，支持核对余额变化。</p>
+      </div>
+      <div class="seg-tabs">
+        <button class="seg-btn ${S.ledgerFilter === 'all' ? 'active' : ''}" data-lf="all" type="button">全部</button>
+        <button class="seg-btn ${S.ledgerFilter === 'in' ? 'active' : ''}" data-lf="in" type="button">仅收入</button>
+        <button class="seg-btn ${S.ledgerFilter === 'out' ? 'active' : ''}" data-lf="out" type="button">仅支出</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <table class="data-table">
+        <thead><tr><th>时间</th><th>类型</th><th>说明</th><th>变动</th><th>变动后余额</th></tr></thead>
+        <tbody>
+          ${rows.map((r) => `
+            <tr>
+              <td class="mono" style="color:var(--color-muted-foreground);font-size:12px;">${esc(fmtTime(r.time))}</td>
+              <td><span class="badge badge-outline">${esc(r.type)}</span></td>
+              <td>${esc(r.note)}</td>
+              <td class="tabular-nums ${r.delta >= 0 ? 'amt-pos' : 'amt-neg'}">${r.delta >= 0 ? '+' + r.delta : r.delta}</td>
+              <td class="tabular-nums mono">${r.after}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>`;
+
+  $$('[data-lf]').forEach((b) => b.addEventListener('click', () => { S.ledgerFilter = b.dataset.lf; renderLedger(); }));
+}
+
+function renderOrders() {
+  $('#mainHost').innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">我的订单</h1>
+        <p class="page-desc">已登录状态下续费自动带入账号并支持积分抵扣（最高 30%），实付金额返 5% 等值积分。</p>
+      </div>
+      <button class="btn btn-primary" id="btnOrderGoPay" type="button">去续费 / 升级</button>
+    </div>
+
+    <div class="card">
+      <table class="data-table">
+        <thead><tr><th>订单号</th><th>套餐</th><th>原价</th><th>积分抵扣</th><th>实付</th><th>消费返积分</th><th>状态</th></tr></thead>
+        <tbody>
+          ${S.orders.map((o) => `
+            <tr>
+              <td class="mono" style="font-size:12px;">${esc(o.id)}</td>
+              <td style="font-weight:600;">${esc(o.product)}</td>
+              <td class="tabular-nums" style="color:var(--color-muted-foreground);">${esc(o.orig)}</td>
+              <td class="tabular-nums" style="color:var(--color-primary);">${esc(o.discount)}</td>
+              <td class="tabular-nums" style="font-weight:700;">${esc(o.amount)}</td>
+              <td class="tabular-nums amt-pos">${esc(o.cashback)}</td>
+              <td><span class="badge badge-success">${esc(o.status)}</span></td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>`;
+
+  $('#btnOrderGoPay').addEventListener('click', () => toast('（原型）将跳转 /pay 并自动带入账号 ' + S.user.username));
+}
+
+function wireEvents() {
+  $$('.nav-item').forEach((btn) => btn.addEventListener('click', () => { S.tab = btn.dataset.tab; renderAll(); }));
+  $('#btnGoPayTop').addEventListener('click', () => toast('（原型）将跳转 /pay 并自动带入账号 ' + S.user.username));
+  $('#btnLoginToPay').addEventListener('click', () => toast('（原型）免登录直达 /pay 新用户开号页'));
+  $('#btnLogout').addEventListener('click', () => { S.authed = false; renderAll(); toast('已退出登录'); });
+  $('#btnToggleLogin').addEventListener('click', () => { S.authed = !S.authed; renderAll(); });
+  $('#loginForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const u = $('#loginUser').value.trim();
+    const p = $('#loginPass').value;
+    if (!u || !p) { $('#loginErr').textContent = '请输入用户名与密码'; return; }
+    if (p === 'wrong') { $('#loginErr').textContent = 'Emby 用户名或密码不正确，请重试'; return; }
+    $('#loginErr').textContent = '';
+    S.user.username = u;
+    S.authed = true;
+    renderAll();
+    toast('登录成功，欢迎回来 ' + u);
+  });
+  $('#btnSimGrace').addEventListener('click', () => {
+    S.user.accountState = 'grace';
+    S.user.banReason = '';
+    S.user.graceDeductedDays = 12;
+    S.user.expiresAt = new Date(Date.now() - 12 * 86400000).toISOString();
+    S.tab = 'overview';
+    renderAll();
+    toast('已切换至：会员到期保号扣分期（12/30 天）');
+  });
+  $('#btnSimDeductDay').addEventListener('click', () => {
+    S.tab = 'overview';
+    simulateGraceDailyDeduct();
+  });
+  $('#btnSimBanned').addEventListener('click', () => {
+    S.user.accountState = 'banned';
+    S.user.banReason = 'expired_grace_exhausted';
+    S.user.graceDeductedDays = GRACE_MAX_DAYS;
+    S.user.expiresAt = new Date(Date.now() - GRACE_MAX_DAYS * 86400000).toISOString();
+    S.tab = 'overview';
+    renderAll();
+    toast('已切换至：扣满 30 天自动封号态（可试点积分解封）');
+  });
+  $('#btnReset').addEventListener('click', () => { S = createInitialState(); renderAll(); toast('演示数据已重置'); });
+  $('#btnTheme').addEventListener('click', () => {
+    const dark = document.documentElement.classList.toggle('dark');
+    localStorage.setItem('hexgate-my-proto-theme', dark ? 'dark' : 'light');
+    $('#btnTheme').textContent = dark ? '亮色模式' : '暗色模式';
+  });
+}
+
+(function boot() {
+  const saved = localStorage.getItem('hexgate-my-proto-theme');
+  const dark = saved ? saved === 'dark' : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.classList.toggle('dark', dark);
+  $('#btnTheme').textContent = dark ? '亮色模式' : '暗色模式';
+  wireEvents();
+  renderAll();
+})();
+</script>
+</body>
+</html>

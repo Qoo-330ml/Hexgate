@@ -1,0 +1,1921 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Hexgate · 会员开通与续费</title>
+<style>
+  /* =========================================================
+     Hexgate Design Tokens（与已有原型 / 前端一致）
+     ========================================================= */
+  :root {
+    --color-background: #fcfcfc;
+    --color-foreground: #1b1b1d;
+    --color-card: #f4f4f6;
+    --color-card-elevated: #ffffff;
+    --color-card-hover: #ececef;
+    --color-primary: #1d62f0;
+    --color-primary-hover: #0e53dd;
+    --color-primary-foreground: #ffffff;
+    --color-secondary: #ececf0;
+    --color-muted: #ececf0;
+    --color-muted-foreground: #6e6e73;
+    --color-destructive: #e5484d;
+    --color-success: #24a159;
+    --color-warning: #e5930b;
+    --color-warning-soft: rgba(229, 147, 11, 0.12);
+    --color-success-soft: rgba(36, 161, 89, 0.1);
+    --color-destructive-soft: rgba(229, 72, 77, 0.1);
+    --color-primary-soft: rgba(29, 98, 240, 0.08);
+    --color-border: rgba(0, 0, 0, 0.08);
+    --color-hairline-strong: rgba(0, 0, 0, 0.14);
+    --color-surface-hover: rgba(0, 0, 0, 0.042);
+    --hg-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.03), 0 6px 20px rgba(0, 0, 0, 0.03);
+    --hg-shadow-elevated: 0 18px 48px rgba(0, 0, 0, 0.12), 0 3px 10px rgba(0, 0, 0, 0.05);
+    --lg-fill-strong: linear-gradient(155deg, rgba(255, 255, 255, 0.92) 0%, rgba(245, 245, 247, 0.78) 100%);
+    color-scheme: light;
+  }
+  html.dark {
+    --color-background: #171717;
+    --color-foreground: #e5e5e7;
+    --color-card: #212121;
+    --color-card-elevated: #29292b;
+    --color-card-hover: #2c2c2f;
+    --color-secondary: #2a2a2d;
+    --color-muted: #2a2a2d;
+    --color-muted-foreground: #99999f;
+    --color-destructive: #ff6b72;
+    --color-success: #4dd49b;
+    --color-warning: #f5b95b;
+    --color-warning-soft: rgba(245, 185, 91, 0.13);
+    --color-success-soft: rgba(77, 212, 155, 0.13);
+    --color-destructive-soft: rgba(255, 107, 114, 0.13);
+    --color-primary-soft: rgba(77, 184, 255, 0.12);
+    --color-primary: #4db8ff;
+    --color-primary-hover: #2585e1;
+    --color-primary-foreground: #06131f;
+    --color-border: rgba(255, 255, 255, 0.075);
+    --color-hairline-strong: rgba(255, 255, 255, 0.14);
+    --color-surface-hover: rgba(255, 255, 255, 0.055);
+    --hg-shadow-card: 0 2px 6px rgba(0, 0, 0, 0.22), 0 12px 28px rgba(0, 0, 0, 0.16);
+    --hg-shadow-elevated: 0 28px 70px rgba(0, 0, 0, 0.62), 0 4px 16px rgba(0, 0, 0, 0.32);
+    --lg-fill-strong: linear-gradient(160deg, rgba(34, 34, 37, 0.92) 0%, rgba(20, 20, 23, 0.86) 100%);
+    color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100dvh;
+    background: var(--color-background); color: var(--color-foreground);
+    font-family: -apple-system, BlinkMacSystemFont, system-ui, "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 14px; line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+    transition: background-color .2s ease, color .2s ease;
+  }
+  body::before {
+    content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 0;
+    background:
+      radial-gradient(60% 42% at 15% -6%, color-mix(in srgb, var(--color-primary) 10%, transparent), transparent 65%),
+      radial-gradient(45% 36% at 88% 4%, color-mix(in srgb, var(--color-primary) 6%, transparent), transparent 65%);
+  }
+  button, input, select { font: inherit; color: inherit; }
+  .mono { font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .tabular-nums { font-variant-numeric: tabular-nums; }
+  .hidden { display: none !important; }
+
+  /* ---------- 原型演示条 ---------- */
+  .proto-bar {
+    position: sticky; top: 0; z-index: 40;
+    background: var(--lg-fill-strong);
+    backdrop-filter: blur(22px) saturate(1.5); -webkit-backdrop-filter: blur(22px) saturate(1.5);
+    border-bottom: 1px solid var(--color-border);
+    padding: 8px 20px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .proto-bar-left { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--color-muted-foreground); flex-wrap: wrap; }
+  .proto-pill {
+    display: inline-flex; align-items: center; gap: 5px; border-radius: 999px; padding: 2px 9px;
+    font-size: 11px; font-weight: 600; background: color-mix(in srgb, var(--color-primary) 13%, transparent); color: var(--color-primary);
+  }
+  .proto-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+
+  /* ---------- 按钮 ---------- */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 36px; padding: 0 14px; border-radius: 10px; border: 1px solid transparent;
+    background: transparent; cursor: pointer; font-size: 13px; font-weight: 600;
+    transition: background-color .15s ease, border-color .15s ease, transform .1s ease, opacity .15s ease;
+    white-space: nowrap;
+  }
+  .btn:active:not(:disabled) { transform: scale(.985); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn-primary { background: var(--color-primary); color: var(--color-primary-foreground); }
+  .btn-primary:hover:not(:disabled) { background: var(--color-primary-hover); }
+  .btn-outline { border-color: var(--color-hairline-strong); background: var(--color-card-elevated); }
+  .btn-outline:hover:not(:disabled) { background: var(--color-card-hover); }
+  .btn-ghost { color: var(--color-muted-foreground); }
+  .btn-ghost:hover:not(:disabled) { background: var(--color-surface-hover); color: var(--color-foreground); }
+  .btn-danger { background: var(--color-destructive); color: #fff; }
+  .btn-lg { height: 44px; padding: 0 20px; border-radius: 12px; font-size: 14px; }
+  .btn-sm { height: 30px; padding: 0 10px; border-radius: 8px; font-size: 12px; }
+  .btn-xs { height: 26px; padding: 0 9px; border-radius: 8px; font-size: 12px; font-weight: 500; }
+  .btn-block { width: 100%; }
+  .spinner {
+    width: 14px; height: 14px; border-radius: 50%;
+    border: 2px solid color-mix(in srgb, currentColor 25%, transparent);
+    border-top-color: currentColor; animation: spin .8s linear infinite; flex: none;
+  }
+  .spinner.lg { width: 26px; height: 26px; border-width: 3px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; background: var(--color-secondary); color: var(--color-muted-foreground); white-space: nowrap;
+  }
+  .badge-primary { background: var(--color-primary-soft); color: var(--color-primary); }
+  .badge-success { background: var(--color-success-soft); color: var(--color-success); }
+  .badge-warning { background: var(--color-warning-soft); color: var(--color-warning); }
+  .badge-danger { background: var(--color-destructive-soft); color: var(--color-destructive); }
+  .badge-outline { background: transparent; border: 1px solid var(--color-border); }
+
+  /* ---------- 页面骨架 ---------- */
+  .shell { position: relative; z-index: 1; max-width: 1080px; margin: 0 auto; padding: 22px 20px 72px; }
+  .site-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .brand-logo {
+    width: 38px; height: 38px; border-radius: 12px; display: grid; place-items: center;
+    background: var(--color-primary-soft); color: var(--color-primary); border: 1px solid var(--color-border); flex: none;
+  }
+  .brand-logo svg { width: 22px; height: 22px; }
+  .brand-name { font-size: 16px; font-weight: 700; letter-spacing: -.01em; }
+  .brand-sub { font-size: 12px; color: var(--color-muted-foreground); }
+  .head-right { display: flex; align-items: center; gap: 8px; }
+
+  /* ---------- 步骤条 ---------- */
+  .steps { display: flex; align-items: center; gap: 6px; margin: 0 0 20px; padding: 0; list-style: none; flex-wrap: wrap; }
+  .step { display: inline-flex; align-items: center; gap: 8px; color: var(--color-muted-foreground); font-size: 12.5px; font-weight: 600; padding: 6px 10px; border-radius: 10px; }
+  .step .step-dot {
+    width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 700;
+    border: 1px solid var(--color-hairline-strong); background: var(--color-card-elevated); color: var(--color-muted-foreground); flex: none;
+  }
+  .step.active { color: var(--color-foreground); background: var(--color-primary-soft); }
+  .step.active .step-dot { background: var(--color-primary); border-color: var(--color-primary); color: var(--color-primary-foreground); }
+  .step.done .step-dot { background: var(--color-success-soft); border-color: transparent; color: var(--color-success); }
+  .step.done { color: var(--color-foreground); }
+  .step-sep { width: 16px; height: 1px; background: var(--color-border); flex: none; }
+
+  /* ---------- 卡片（扁平单层，避免大卡片套小卡片） ---------- */
+  .panel {
+    background: var(--color-card-elevated); border: 1px solid var(--color-border);
+    border-radius: 18px; box-shadow: var(--hg-shadow-card); padding: 22px;
+  }
+  .panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+  .panel-title { font-size: 17px; font-weight: 700; letter-spacing: -.015em; margin: 0; }
+  .panel-desc { font-size: 13px; color: var(--color-muted-foreground); margin: 4px 0 0; }
+  .section-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+  .section-title { font-size: 19px; font-weight: 700; letter-spacing: -.02em; margin: 0; }
+  .section-desc { font-size: 13px; color: var(--color-muted-foreground); margin: 4px 0 0; }
+
+  /* ---------- 套餐卡 & 左侧边栏布局（直接落在页面底色上，零卡片嵌套） ---------- */
+  .plans-layout { display: grid; grid-template-columns: 210px 1fr; gap: 24px; align-items: start; }
+  .plan-sidebar {
+    padding: 4px 0; display: flex; flex-direction: column; gap: 4px;
+  }
+  .plan-sidebar-label {
+    font-size: 11px; font-weight: 700; color: var(--color-muted-foreground);
+    letter-spacing: .04em; padding: 2px 12px 6px;
+  }
+  .plan-cat-btn {
+    width: 100%; text-align: left; cursor: pointer;
+    display: flex; align-items: center; gap: 10px; padding: 10px 12px;
+    border-radius: 12px; border: 1px solid transparent; background: transparent;
+    color: var(--color-muted-foreground);
+    transition: background-color .14s ease, border-color .14s ease, color .14s ease, box-shadow .14s ease;
+  }
+  .plan-cat-btn:hover { background: var(--color-surface-hover); color: var(--color-foreground); }
+  .plan-cat-btn.active {
+    background: var(--color-card-elevated); border-color: var(--color-border);
+    color: var(--color-foreground); box-shadow: var(--hg-shadow-card);
+  }
+  .plan-cat-ico {
+    width: 30px; height: 30px; border-radius: 9px; flex: none;
+    display: grid; place-items: center;
+    background: var(--color-secondary); color: var(--color-muted-foreground);
+    transition: background-color .14s ease, color .14s ease;
+  }
+  .plan-cat-btn.active .plan-cat-ico { background: var(--color-primary-soft); color: var(--color-primary); }
+  .plan-cat-ico svg { width: 16px; height: 16px; }
+  .plan-cat-text { min-width: 0; flex: 1; }
+  .plan-cat-title { font-size: 13.5px; font-weight: 700; line-height: 1.25; }
+  .plan-cat-sub { font-size: 11.5px; color: var(--color-muted-foreground); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .plan-cat-count {
+    font-size: 11px; font-weight: 700; min-width: 20px; height: 20px; padding: 0 6px;
+    border-radius: 999px; display: inline-flex; align-items: center; justify-content: center;
+    background: var(--color-secondary); color: var(--color-muted-foreground); flex: none;
+  }
+  .plan-cat-btn.active .plan-cat-count { background: var(--color-primary-soft); color: var(--color-primary); }
+
+  .plan-pane { min-width: 0; }
+  .plan-pane-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding-bottom: 12px; margin-bottom: 16px; border-bottom: 1px solid var(--color-border);
+  }
+  .plan-pane-title { font-size: 15.5px; font-weight: 700; margin: 0; }
+  .plan-pane-desc { font-size: 12.5px; color: var(--color-muted-foreground); margin: 3px 0 0; }
+
+  @media (max-width: 760px) {
+    .plans-layout { grid-template-columns: 1fr; gap: 14px; }
+    .plan-sidebar { flex-direction: row; overflow-x: auto; padding: 2px 0 6px; -webkit-overflow-scrolling: touch; border-bottom: 1px solid var(--color-border); }
+    .plan-sidebar-label { display: none; }
+    .plan-cat-btn { width: auto; flex: none; padding: 8px 12px; gap: 8px; }
+    .plan-cat-ico { width: 24px; height: 24px; border-radius: 7px; }
+    .plan-cat-ico svg { width: 14px; height: 14px; }
+    .plan-cat-sub { display: none; }
+  }
+
+  .plans { display: grid; grid-template-columns: repeat(auto-fill, minmax(236px, 1fr)); gap: 16px; }
+  .plan {
+    position: relative; text-align: left; width: 100%; cursor: pointer;
+    background: var(--color-card-elevated); border: 1px solid var(--color-border); border-radius: 16px;
+    box-shadow: var(--hg-shadow-card);
+    padding: 18px 16px 16px; display: flex; flex-direction: column; gap: 8px;
+    transition: transform .12s ease, box-shadow .15s ease, border-color .15s ease, background-color .15s ease;
+  }
+  .plan:hover { transform: translateY(-2px); box-shadow: var(--hg-shadow-elevated); border-color: var(--color-hairline-strong); }
+  .plan.selected { border-color: var(--color-primary); box-shadow: 0 0 0 3px var(--color-primary-soft); }
+  .plan-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .plan-name { font-size: 14.5px; font-weight: 700; }
+  .plan-price { display: flex; align-items: baseline; gap: 3px; margin-top: 2px; }
+  .plan-price .cur { font-size: 13px; font-weight: 600; color: var(--color-muted-foreground); }
+  .plan-price .num { font-size: 28px; font-weight: 700; letter-spacing: -.02em; line-height: 1.1; }
+  .plan-price .per { font-size: 12px; color: var(--color-muted-foreground); margin-left: 2px; }
+  .plan-meta { font-size: 12px; color: var(--color-muted-foreground); min-height: 18px; }
+  .plan-feats { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--color-muted-foreground); }
+  .plan-feats li::before { content: "✓"; color: var(--color-success); font-weight: 700; margin-right: 5px; }
+  .plan-cta { margin-top: auto; padding-top: 10px; }
+
+  /* ---------- 表单 ---------- */
+  .form-narrow { max-width: 520px; margin: 0 auto; }
+  .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+  .field label { font-size: 12.5px; font-weight: 600; color: var(--color-foreground); }
+  .field .req { color: var(--color-destructive); margin-left: 2px; }
+  .input {
+    height: 40px; width: 100%; border-radius: 11px; border: 1px solid var(--color-hairline-strong);
+    background: var(--color-card-elevated); padding: 0 12px; font-size: 14px; outline: none;
+    transition: border-color .15s ease, box-shadow .15s ease;
+  }
+  .input::placeholder { color: var(--color-muted-foreground); }
+  .input:focus { border-color: var(--color-primary); box-shadow: 0 0 0 3px var(--color-primary-soft); }
+  .input.invalid { border-color: var(--color-destructive); box-shadow: 0 0 0 3px var(--color-destructive-soft); }
+  .hint { font-size: 12px; color: var(--color-muted-foreground); }
+  .err { font-size: 12px; color: var(--color-destructive); font-weight: 600; min-height: 16px; }
+  .alert {
+    border-radius: 12px; padding: 10px 12px; font-size: 12.5px; display: flex; gap: 8px; align-items: flex-start;
+    border: 1px solid var(--color-border); background: var(--color-card); color: var(--color-muted-foreground); margin-bottom: 14px;
+  }
+  .alert-warning { background: var(--color-warning-soft); border-color: transparent; color: var(--color-warning); }
+  .alert-danger { background: var(--color-destructive-soft); border-color: transparent; color: var(--color-destructive); }
+  .alert-success { background: var(--color-success-soft); border-color: transparent; color: var(--color-success); }
+  .alert-info { background: var(--color-primary-soft); border-color: transparent; color: var(--color-primary); }
+  .alert .ico { flex: none; margin-top: 1px; }
+
+  .sel-summary {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    border-top: 1px solid var(--color-border); border-bottom: 1px solid var(--color-border);
+    padding: 12px 0; margin-bottom: 16px;
+  }
+  .sel-summary .s-name { font-weight: 700; font-size: 14px; }
+  .sel-summary .s-meta { font-size: 12px; color: var(--color-muted-foreground); }
+  .sel-summary .s-price { font-size: 20px; font-weight: 700; letter-spacing: -.01em; }
+
+  /* ---------- 扫码支付（扁平双列卡片，不嵌套大卡片） ---------- */
+  .pay-grid { display: grid; grid-template-columns: minmax(270px, 320px) 1fr; gap: 18px; align-items: start; }
+  @media (max-width: 780px) { .pay-grid { grid-template-columns: 1fr; } }
+  .qr-card {
+    background: var(--color-card-elevated); border: 1px solid var(--color-border);
+    border-radius: 18px; box-shadow: var(--hg-shadow-card); padding: 20px; text-align: center;
+  }
+  .qr-box {
+    background: #fff; border-radius: 12px; padding: 8px; display: inline-flex; flex-direction: column; align-items: center; gap: 6px;
+    border: 1px solid rgba(0, 0, 0, .06);
+  }
+  .qr-box canvas { display: block; width: 222px; height: 222px; }
+  .qr-brand { font-size: 12px; color: #1677ff; font-weight: 600; display: flex; align-items: center; gap: 5px; }
+  .qr-brand .ali { width: 15px; height: 15px; border-radius: 4px; background: #1677ff; color: #fff; font-size: 9.5px; display: grid; place-items: center; font-weight: 700; }
+  .pay-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
+  .pay-side {
+    background: var(--color-card-elevated); border: 1px solid var(--color-border);
+    border-radius: 18px; box-shadow: var(--hg-shadow-card); padding: 20px 22px;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .kv { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px dashed var(--color-border); font-size: 13px; }
+  .kv:last-child { border-bottom: none; }
+  .kv .k { color: var(--color-muted-foreground); flex: none; }
+  .kv .v { font-weight: 600; text-align: right; word-break: break-all; display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+  .amount-big { font-size: 26px; font-weight: 700; letter-spacing: -.02em; }
+  .status-line { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+  .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--color-warning); box-shadow: 0 0 0 3px var(--color-warning-soft); }
+  .status-dot.ok { background: var(--color-success); box-shadow: 0 0 0 3px var(--color-success-soft); }
+  .status-dot.bad { background: var(--color-destructive); box-shadow: 0 0 0 3px var(--color-destructive-soft); }
+  .countdown { font-size: 13px; font-weight: 700; color: var(--color-warning); }
+  .sim-box {
+    border-top: 1px dashed var(--color-hairline-strong); padding-top: 12px; margin-top: 4px;
+  }
+  .sim-box-title { font-size: 11.5px; font-weight: 700; color: var(--color-muted-foreground); text-transform: uppercase; letter-spacing: .04em; margin-bottom: 8px; display: flex; align-items: center; gap: 6px; }
+  .sim-row { display: flex; flex-wrap: wrap; gap: 6px; }
+
+  /* ---------- 结果页 ---------- */
+  .result-hero { text-align: center; padding: 8px 0 4px; }
+  .result-icon {
+    width: 54px; height: 54px; border-radius: 50%; margin: 0 auto 10px; display: grid; place-items: center;
+    background: var(--color-success-soft); color: var(--color-success);
+  }
+  .result-icon svg { width: 28px; height: 28px; }
+  .result-icon.bad { background: var(--color-destructive-soft); color: var(--color-destructive); }
+  .result-icon.warn { background: var(--color-warning-soft); color: var(--color-warning); }
+  .result-title { font-size: 18px; font-weight: 700; letter-spacing: -.01em; }
+  .result-sub { font-size: 12.5px; color: var(--color-muted-foreground); margin-top: 3px; }
+  .account-box { border-top: 1px solid var(--color-border); border-bottom: 1px solid var(--color-border); padding: 4px 0; margin-top: 16px; }
+  .kv .copy { padding: 2px 7px; height: 24px; border-radius: 7px; border: 1px solid var(--color-border); background: var(--color-card-elevated); cursor: pointer; font-size: 11px; font-weight: 600; color: var(--color-muted-foreground); }
+  .kv .copy:hover { color: var(--color-foreground); background: var(--color-card-hover); }
+  .pw-mask { letter-spacing: .18em; }
+  .result-actions { display: flex; gap: 8px; justify-content: center; margin-top: 18px; flex-wrap: wrap; }
+
+  /* ---------- 订单查询 ---------- */
+  .lookup-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 640px) { .lookup-grid { grid-template-columns: 1fr; } }
+  .timeline { list-style: none; margin: 12px 0 0; padding: 0 0 0 16px; border-left: 1px solid var(--color-border); }
+  .timeline li { position: relative; padding: 0 0 12px 10px; font-size: 12.5px; }
+  .timeline li::before { content: ""; position: absolute; left: -21px; top: 4px; width: 9px; height: 9px; border-radius: 50%; background: var(--color-hairline-strong); border: 2px solid var(--color-card-elevated); }
+  .timeline li.ok::before { background: var(--color-success); }
+  .timeline li.bad::before { background: var(--color-destructive); }
+  .timeline .tl-title { font-weight: 600; }
+  .timeline .tl-time { color: var(--color-muted-foreground); font-size: 11.5px; }
+
+  /* ---------- 空态 ---------- */
+  .empty { text-align: center; padding: 42px 16px; color: var(--color-muted-foreground); }
+  .empty-icon { width: 46px; height: 46px; border-radius: 14px; background: var(--color-card); display: grid; place-items: center; margin: 0 auto 10px; color: var(--color-muted-foreground); }
+  .empty-title { font-size: 14.5px; font-weight: 700; color: var(--color-foreground); }
+
+  /* ---------- 提示 & 弹窗 ---------- */
+  .toast-host { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); z-index: 90; display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; }
+  .toast {
+    background: var(--color-foreground); color: var(--color-background); border-radius: 11px; padding: 8px 14px;
+    font-size: 12.5px; font-weight: 600; box-shadow: var(--hg-shadow-elevated); animation: toastIn .18s ease;
+  }
+  @keyframes toastIn { from { opacity: 0; transform: translateY(6px); } }
+  .dialog-backdrop { position: fixed; inset: 0; z-index: 80; background: rgba(0, 0, 0, .45); display: grid; place-items: center; padding: 18px; }
+  .dialog {
+    width: min(680px, 100%); max-height: 80dvh; overflow: auto; background: var(--color-card-elevated);
+    border: 1px solid var(--color-border); border-radius: 18px; box-shadow: var(--hg-shadow-elevated); padding: 18px;
+  }
+  .dialog-title { font-size: 15px; font-weight: 700; margin: 0 0 10px; display: flex; align-items: center; justify-content: space-between; }
+  .code-block {
+    background: var(--color-card); border: 1px solid var(--color-border); border-radius: 11px; padding: 10px 12px;
+    font-size: 12px; white-space: pre-wrap; word-break: break-word; margin: 0 0 10px; line-height: 1.6;
+  }
+  .api-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .api-table th, .api-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--color-border); vertical-align: top; }
+  .api-table th { color: var(--color-muted-foreground); font-weight: 600; }
+
+  /* ---------- 页脚 ---------- */
+  .foot { margin-top: 26px; text-align: center; font-size: 12px; color: var(--color-muted-foreground); line-height: 1.8; }
+  .foot a { color: var(--color-primary); text-decoration: none; }
+</style>
+</head>
+<body>
+
+<!-- ============ 原型演示控制条 ============ -->
+<div class="proto-bar">
+  <div class="proto-bar-left">
+    <span class="proto-pill">交互原型</span>
+    <span>Hexgate · <b>/pay</b> 会员开通与续费页</span>
+    <span class="badge badge-outline">Mock 数据</span>
+  </div>
+  <div class="proto-actions">
+    <button class="btn btn-outline btn-xs" id="btnToLookup" type="button">订单状态页</button>
+    <button class="btn btn-outline btn-xs" id="btnEmptyState" type="button">空态：支付未开启</button>
+    <button class="btn btn-outline btn-xs" id="btnApiContract" type="button">接口契约</button>
+    <button class="btn btn-outline btn-xs" id="btnReset" type="button">重置演示</button>
+    <button class="btn btn-outline btn-xs" id="btnTheme" type="button">暗色模式</button>
+  </div>
+</div>
+
+<div class="shell">
+  <!-- ============ 站点头 ============ -->
+  <div class="site-head">
+    <div class="brand">
+      <div class="brand-logo">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M12 2.2 20.4 7.1v9.8L12 21.8 3.6 16.9V7.1L12 2.2Z" stroke="currentColor" stroke-width="1.65"/>
+          <path d="M8.8 8.5v7M15.2 8.5v7M8.8 12h6.4" stroke="currentColor" stroke-width="1.65" stroke-linecap="square"/>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-name" id="siteName">Hexgate</div>
+        <div class="brand-sub">会员开通 · 续费</div>
+      </div>
+    </div>
+    <div class="head-right">
+      <button class="btn btn-outline btn-sm" id="btnHeadLookup" type="button">查询订单</button>
+    </div>
+  </div>
+
+  <!-- ============ 步骤条 ============ -->
+  <ol class="steps" id="steps">
+    <li class="step" data-step="1"><span class="step-dot">1</span><span>选择套餐</span></li>
+    <li class="step-sep"></li>
+    <li class="step" data-step="2"><span class="step-dot">2</span><span>确认信息</span></li>
+    <li class="step-sep"></li>
+    <li class="step" data-step="3"><span class="step-dot">3</span><span>扫码支付</span></li>
+    <li class="step-sep"></li>
+    <li class="step" data-step="4"><span class="step-dot">4</span><span>完成</span></li>
+  </ol>
+
+  <!-- ============ Step 1：选择套餐（直接铺在页面上，不套外层大卡片） ============ -->
+  <section id="viewPlans">
+    <div class="section-head">
+      <div>
+        <h2 class="section-title">选择套餐</h2>
+        <p class="section-desc">选择左侧分类查看对应套餐，扫码完成付款后权益自动到账。</p>
+      </div>
+    </div>
+    <div id="plansHost"></div>
+
+    <div class="panel hidden" id="plansEmpty" style="margin-top: 14px;">
+      <div class="empty">
+        <div class="empty-icon">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+            <rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M2.5 10h19"/><path d="M6 15h4"/>
+          </svg>
+        </div>
+        <div class="empty-title">暂未开放购买</div>
+        <p style="margin: 6px 0 0; font-size: 12.5px;">当前暂无可购买套餐，请稍后再试或联系管理员。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ Step 2：确认信息 ============ -->
+  <section id="viewIdentity" class="hidden">
+    <div class="panel form-narrow">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title" id="identityTitle">确认信息</h2>
+          <p class="panel-desc" id="identityDesc"></p>
+        </div>
+      </div>
+
+      <div class="sel-summary" id="identitySummary"></div>
+
+      <form id="identityForm" novalidate>
+        <div class="alert" id="identityAlert">
+          <span class="ico">ℹ️</span>
+          <span id="identityAlertText"></span>
+        </div>
+
+        <div class="field">
+          <label for="fUsername" id="fUsernameLabel">Emby 用户名<span class="req">*</span></label>
+          <input class="input" id="fUsername" name="username" type="text" autocomplete="username" placeholder="输入 Emby 用户名" />
+          <div class="err" id="errUsername"></div>
+        </div>
+
+        <div class="field">
+          <label for="fPassword" id="fPasswordLabel">密码<span class="req">*</span></label>
+          <input class="input" id="fPassword" name="password" type="password" autocomplete="current-password" placeholder="输入密码" />
+          <div class="hint" id="hintPassword"></div>
+          <div class="err" id="errPassword"></div>
+        </div>
+
+        <div class="field hidden" id="fieldConfirm">
+          <label for="fConfirm">确认密码<span class="req">*</span></label>
+          <input class="input" id="fConfirm" type="password" autocomplete="new-password" placeholder="再输入一次密码" />
+          <div class="err" id="errConfirm"></div>
+        </div>
+
+        <div class="field hidden" id="fieldEmail">
+          <label for="fEmail">邮箱（可选）</label>
+          <input class="input" id="fEmail" type="email" autocomplete="email" placeholder="用于接收账号信息，可留空" />
+          <div class="err" id="errEmail"></div>
+        </div>
+
+        <div class="field hidden" id="fieldPointsBox" style="padding:12px 14px;border:1px solid var(--color-border);border-radius:12px;background:var(--color-muted);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <label style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;font-weight:600;">
+              <input type="checkbox" id="fUsePoints" />
+              <span>使用积分抵扣打折</span>
+            </label>
+            <span class="badge badge-primary" id="pointsCapBadge">最高抵扣 30%</span>
+          </div>
+          <div class="hint" id="pointsRuleHint" style="margin-top:6px;">
+            10 积分 = ¥1.00，单笔最高抵扣原价 30%；下单预扣，若未支付过期将自动退回。
+          </div>
+          <div id="pointsControls" class="hidden" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--color-border);display:grid;gap:8px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span style="font-size:12.5px;color:var(--color-muted-foreground);">本单抵扣积分：</span>
+              <input class="input tabular-nums" id="fPointsAmount" type="number" min="0" step="10" value="0" style="width:110px;height:34px;padding:0 10px;" />
+              <button class="btn btn-outline btn-sm" id="btnMaxPoints" type="button">用满上限</button>
+              <span class="hint tabular-nums" id="pointsAvailHint">可用 260 积分</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;">
+              <span style="color:var(--color-muted-foreground);" id="pointsDiscountSummary">积分抵扣：-¥0.00</span>
+              <span style="font-weight:700;color:var(--color-primary);" class="tabular-nums" id="pointsFinalPay">预计实付：¥0.00</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="err" id="errForm" style="text-align:center;"></div>
+
+        <div style="display:flex; gap:8px; margin-top:6px;">
+          <button class="btn btn-outline btn-lg" id="btnBackToPlans" type="button" style="flex:0 0 auto;">返回</button>
+          <button class="btn btn-primary btn-lg" id="btnSubmitIdentity" type="submit" style="flex:1;">
+            <span id="submitText">验证并去支付</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <!-- ============ Step 3：扫码支付（扁平双列，不套外层大卡片） ============ -->
+  <section id="viewPay" class="hidden">
+    <div class="section-head">
+      <div>
+        <h2 class="section-title">扫码支付</h2>
+        <p class="section-desc">请使用支付宝扫描二维码完成付款，付款后页面会自动刷新。</p>
+      </div>
+    </div>
+
+    <div class="pay-grid">
+      <div class="qr-card">
+        <div class="qr-box">
+          <canvas id="qrCanvas" width="222" height="222" aria-label="支付二维码"></canvas>
+          <div class="qr-brand"><span class="ali">支</span>支付宝扫码付款</div>
+        </div>
+        <div class="pay-actions">
+          <button class="btn btn-primary" id="btnOpenAlipay" type="button">打开支付宝付款</button>
+          <button class="btn btn-outline" id="btnCopyPayUrl" type="button">复制支付链接</button>
+        </div>
+      </div>
+
+      <div class="pay-side">
+        <div>
+          <div class="kv"><span class="k">商品</span><span class="v" id="payProductName">—</span></div>
+          <div class="kv hidden" id="payDiscountRow"><span class="k">积分抵扣</span><span class="v tabular-nums" id="payDiscountVal" style="color:var(--color-primary);">—</span></div>
+          <div class="kv"><span class="k">应付金额</span><span class="v amount-big" id="payAmount">—</span></div>
+          <div class="kv">
+            <span class="k">订单号</span>
+            <span class="v"><span class="mono" id="payOrderId">—</span><button class="copy" id="btnCopyOrderId" type="button">复制</button></span>
+          </div>
+          <div class="kv" id="payIdentityRow">
+            <span class="k">付款账号</span>
+            <span class="v" id="payIdentityValue">—</span>
+          </div>
+          <div class="kv">
+            <span class="k">支付剩余时间</span>
+            <span class="v countdown tabular-nums" id="payCountdown">--:--</span>
+          </div>
+        </div>
+
+        <div id="payStatusBox">
+          <div class="status-line"><span class="status-dot" id="payStatusDot"></span><span id="payStatusText">等待支付…</span></div>
+          <div class="hint" id="payStatusHint" style="margin-top:4px;">扫码付款成功后将自动进入下一步。</div>
+        </div>
+
+        <div class="sim-box">
+          <div class="sim-box-title">🧪 原型演示控制（真实环境不存在）</div>
+          <div class="sim-row">
+            <button class="btn btn-outline btn-sm" id="btnSimPaid" type="button">模拟支付成功</button>
+            <button class="btn btn-outline btn-sm" id="btnSimFail" type="button">模拟发放失败</button>
+            <button class="btn btn-outline btn-sm" id="btnSimExpire" type="button">模拟超时未支付</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ Step 4：结果 ============ -->
+  <section id="viewResult" class="hidden">
+    <div class="panel">
+      <div id="resultHost"></div>
+      <div class="result-actions" id="resultActions"></div>
+    </div>
+  </section>
+
+  <!-- ============ 订单状态页 ============ -->
+  <section id="viewLookup" class="hidden">
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">订单状态</h2>
+          <p class="panel-desc">输入订单号与下单时返回的查询令牌，查看支付与权益到账进度。</p>
+        </div>
+        <button class="btn btn-outline btn-sm" id="btnBackFromLookup" type="button">返回套餐页</button>
+      </div>
+      <div class="lookup-grid">
+        <div class="field" style="margin-bottom:0;">
+          <label for="lkOrderId">订单号</label>
+          <input class="input mono" id="lkOrderId" type="text" placeholder="HG2612221530017K3Q9Z" />
+        </div>
+        <div class="field" style="margin-bottom:0;">
+          <label for="lkToken">查询令牌 (token)</label>
+          <input class="input mono" id="lkToken" type="text" placeholder="下单时返回的 query_token" />
+        </div>
+      </div>
+      <div style="margin-top: 12px; display:flex; gap:8px;">
+        <button class="btn btn-primary" id="btnLookup" type="button">查询</button>
+        <button class="btn btn-outline" id="btnLookupUseLast" type="button">填入最近订单</button>
+      </div>
+      <div class="err" id="errLookup" style="margin-top:10px;"></div>
+      <div id="lookupResult" style="margin-top: 12px;"></div>
+    </div>
+  </section>
+
+  <div class="foot" id="footNote"></div>
+</div>
+
+<!-- ============ 提示 / 弹窗宿主 ============ -->
+<div class="toast-host" id="toastHost"></div>
+<div class="dialog-backdrop hidden" id="dialogBackdrop">
+  <div class="dialog" role="dialog" aria-modal="true">
+    <div class="dialog-title"><span id="dialogTitle">接口契约</span><button class="btn btn-ghost btn-sm" id="btnDialogClose" type="button">关闭</button></div>
+    <div id="dialogBody"></div>
+  </div>
+</div>
+
+<script>
+/* =========================================================================
+   1) 配置：原型 ↔ 后端切换只改这里
+   ========================================================================= */
+const PAY_CONFIG = {
+  useMock: true,                       // ← 对接后端改为 false
+  apiBase: '',                         // 例：'' （同源）或 'https://hexgate.example.com'
+  siteName: 'Hexgate',
+  embyUrl: 'https://emby.example.com',
+  supportContact: 'QQ 123456789 / 微信 hexgate-support',
+  pollIntervalMs: 3000,                // 真实环境：3s 轮询
+  expireSeconds: 7200,                 // 订单有效时长（秒）
+  pointsDiscount: {
+    enabled: true,
+    pointsPerYuan: 10,                 // 10 积分 = ¥1.00
+    maxDiscountPct: 30,                // 单笔最高抵扣原价 30%
+    cashbackRatePct: 5,                // 现金实付部分返 5% 等值积分
+    mockUserGranules: 260,
+  },
+  mock: {
+    pollIntervalMs: 800,               // 原型里加速轮询
+    verifyDelayMs: 650,
+    grantDelayMs: 900,
+    createDelayMs: 450,
+  },
+  // 预置套餐（与 docs/payment-system-design.md v2.0 对齐；真实环境由 GET /api/public/pay/products 返回）
+  mockProducts: [
+    { id:'month_30',     name:'月度会员', product_type:'plan_renew', price_cents:1500,  duration_days:30,  badge:'',         desc:'30 天有效，到期自动停用', feats:['Emby 全库访问','302 直连播放','多设备登录'] },
+    { id:'quarter_90',   name:'季度会员', product_type:'plan_renew', price_cents:4000,  duration_days:90,  badge:'省 5 元',    desc:'90 天，折合 0.44 元/天', feats:['Emby 全库访问','302 直连播放','多设备登录'] },
+    { id:'year_365',     name:'年度会员', product_type:'plan_renew', price_cents:13800, duration_days:365, badge:'最超值',     desc:'365 天，折合 0.38 元/天', feats:['Emby 全库访问','302 直连播放','优先客服'] },
+    { id:'perm_1',       name:'永久会员', product_type:'permanent',  price_cents:39800, duration_days:0,   badge:'一次买断',   desc:'永久有效，不再续费', feats:['Emby 全库访问','302 直连播放','永久不过期'] },
+    { id:'new_month_30', name:'新用户开号 · 月度', product_type:'plan_new', price_cents:1500, duration_days:30, badge:'新客', desc:'支付后自动创建 Emby 账号并开通 30 天', feats:['自动开号','30 天有效期','含播放权限'] },
+  ],
+};
+
+const TYPE_LABEL = {
+  plan_new: '新用户开号', plan_renew: '老用户续费', permanent: '永久会员', whitelist: '白名单',
+};
+
+const PLAN_CATEGORIES = [
+  {
+    key: 'plan_renew',
+    title: '会员续费',
+    sub: '延长已有账号时长',
+    desc: '为现有 Emby 账号叠加有效期，到期时间自动顺延。',
+    authBadge: '需验证已有账号',
+    authTone: 'badge-outline',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>',
+  },
+  {
+    key: 'permanent',
+    title: '永久买断',
+    sub: '一次付费永久有效',
+    desc: '将现有 Emby 账号升级为永久有效，之后不再需要续费。',
+    authBadge: '需验证已有账号',
+    authTone: 'badge-outline',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l2.9 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l7.1-1.01L12 2z"/></svg>',
+  },
+  {
+    key: 'plan_new',
+    title: '新用户开号',
+    sub: '自助创建新账号',
+    desc: '还没有账号？选好套餐并设置用户名与密码，付款后自动开通。',
+    authBadge: '无需已有账号',
+    authTone: 'badge-success',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M22 11h-6"/></svg>',
+  },
+  {
+    key: 'whitelist',
+    title: '白名单',
+    sub: '永久免保号限制',
+    desc: '升级为白名单用户组，永久有效且不受活跃度清理影响。',
+    authBadge: '需验证已有账号',
+    authTone: 'badge-outline',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>',
+  },
+];
+
+/* =========================================================================
+   2) 工具函数
+   ========================================================================= */
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const cssVars = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+function yuan(cents) {
+  const neg = cents < 0; const v = Math.abs(cents | 0);
+  return (neg ? '-' : '') + Math.floor(v / 100) + '.' + String(v % 100).padStart(2, '0');
+}
+function perDay(cents, days) {
+  if (!days) return '';
+  return (cents / 100 / days).toFixed(2);
+}
+function pad2(n) { return String(n).padStart(2, '0'); }
+function fmtDateTime(ts) {
+  const d = new Date(ts);
+  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+}
+function fmtDate(ts) {
+  const d = new Date(ts);
+  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+}
+function addDays(ts, days) {
+  const base = ts instanceof Date ? ts.getTime() : new Date(ts).getTime();
+  return new Date(base + days * 86400000).toISOString();
+}
+function hms(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  return pad2(Math.floor(sec / 3600)) + ':' + pad2(Math.floor((sec % 3600) / 60)) + ':' + pad2(sec % 60);
+}
+function randStr(len, alphabet) {
+  const chars = alphabet || 'ABCDEFGHJKLMNPQRSTUVWXYZ0123456789';
+  let out = '';
+  const buf = new Uint8Array(len);
+  (crypto.getRandomValues ? crypto.getRandomValues(buf) : buf.fill(Math.random() * 256));
+  for (let i = 0; i < len; i++) out += chars[buf[i] % chars.length];
+  return out;
+}
+function makeOrderId() {
+  const d = new Date();
+  const stamp = String(d.getFullYear()).slice(2) + pad2(d.getMonth() + 1) + pad2(d.getDate()) + pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds());
+  return 'HG' + stamp + randStr(6);
+}
+function makeToken() { return randStr(32, 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz0123456789'); }
+function makeAoid() { return randStr(32, 'abcdef0123456789'); }
+
+async function copyText(text, okMsg) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); document.body.removeChild(ta);
+    }
+    toast(okMsg || '已复制');
+  } catch (e) {
+    toast('复制失败，请手动选择复制');
+  }
+}
+function toast(msg) {
+  const host = $('#toastHost');
+  const el = document.createElement('div');
+  el.className = 'toast'; el.textContent = msg;
+  host.appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .25s'; setTimeout(() => el.remove(), 260); }, 1900);
+}
+
+/* =========================================================================
+   3) Mock 后端（与真实 API 同形；useMock=false 时走 fetch）
+   ========================================================================= */
+const mockDB = {
+  products: PAY_CONFIG.mockProducts.map((p) => ({ ...p })),
+  orders: new Map(),          // order_id -> order
+  disabled: false,
+};
+
+function nowIso() { return new Date().toISOString(); }
+
+function mkOrderIdUnique() {
+  let id = makeOrderId();
+  while (mockDB.orders.has(id)) id = makeOrderId();
+  return id;
+}
+
+function mockGrantResult(order) {
+  const p = order._product;
+  const base = { order_id: order.order_id, granted_at: nowIso() };
+  if (p.product_type === 'plan_new') {
+    return { ...base, kind: 'plan_new', username: order._new_username, password: order._new_password, expire_at: order._new_expire_at, emby_url: PAY_CONFIG.embyUrl };
+  }
+  if (p.product_type === 'plan_renew') {
+    return { ...base, kind: 'plan_renew', old_expires_at: order._profile.expires_at, new_expires_at: order._new_expire_at, days: p.duration_days, username: order._profile.username };
+  }
+  if (p.product_type === 'permanent' || p.product_type === 'whitelist') {
+    return { ...base, kind: p.product_type, never_expires: true, username: order._profile.username };
+  }
+  if (p.product_type === 'topup') {
+    return { ...base, kind: 'topup', granules_added: p.topup_granules, balance_before: order._profile.granules, balance_after: order._profile.granules + p.topup_granules, username: order._profile.username };
+  }
+  return base;
+}
+
+function mockDerive(orderCopy, order) {
+  // 从底层 _sim 标记推导当前对外可见状态
+  const sim = order._sim || {};
+  if (sim.expired) {
+    return { ...orderCopy, status: 'expired', grant_status: 'none' };
+  }
+  if (sim.paid_at) {
+    const elapsed = Date.now() - sim.paid_at;
+    if (sim.grant_fail && !sim.grant_retried) {
+      return { ...orderCopy, status: 'failed', grant_status: 'failed', last_error: '创建 Emby 账号失败：用户名已存在（示例）' };
+    }
+    if (elapsed < PAY_CONFIG.mock.grantDelayMs) {
+      return { ...orderCopy, status: 'paid', grant_status: 'pending', paid_at: new Date(sim.paid_at).toISOString() };
+    }
+    if (!order._grant_result) order._grant_result = mockGrantResult(order);
+    return { ...orderCopy, status: 'fulfilled', grant_status: 'done', paid_at: new Date(sim.paid_at).toISOString(), granted_at: nowIso(), grant_result: order._grant_result };
+  }
+  return { ...orderCopy, status: 'pending', grant_status: 'none' };
+}
+
+function publicOrderView(order) {
+  const copy = {
+    order_id: order.order_id,
+    product_id: order.product_id,
+    product_name: order.product_name,
+    product_type: order.product_type,
+    kind: order.kind,
+    original_amount_cents: order.original_amount_cents != null ? order.original_amount_cents : order.amount_cents,
+    points_used: order.points_used || 0,
+    points_discount_cents: order.points_discount_cents || 0,
+    cashback_granules: order.cashback_granules || 0,
+    amount_cents: order.amount_cents,
+    pay_type: 'alipay',
+    provider: 'xorpay',
+    aoid: order.aoid,
+    qr: order.qr,
+    pay_url: order.pay_url,
+    alipays_deeplink: order.alipays_deeplink,
+    created_at: order.created_at,
+    expire_at: order.expire_at,
+    paid_at: order.paid_at || null,
+    status: order.status,
+    grant_status: order.grant_status,
+    grant_result: order.grant_result || null,
+    last_error: order.last_error || null,
+    verify_source: order.verify_source || 'notify',
+  };
+  return mockDerive(copy, order);
+}
+
+const PayAPI = {
+  async listProducts() {
+    if (PAY_CONFIG.useMock) {
+      await sleep(120);
+      if (mockDB.disabled) return { data: [], pay_enabled: false };
+      return { data: mockDB.products.filter((p) => !p.deleted), pay_enabled: true };
+    }
+    const res = await fetch(PAY_CONFIG.apiBase + '/api/public/pay/products', { headers: { Accept: 'application/json' } });
+    if (!res.ok) throw new Error('加载套餐失败');
+    return res.json();
+  },
+
+  async createOrder(payload) {
+    if (PAY_CONFIG.useMock) {
+      await sleep(PAY_CONFIG.mock.createDelayMs);
+      const p = mockDB.products.find((x) => x.id === payload.product_id);
+      if (!p) throw new Error('套餐不存在或已下架');
+      if (payload.username === 'wrong') throw new Error('Emby 用户名或密码错误');
+      const orderId = mkOrderIdUnique();
+      const token = makeToken();
+      const aoid = makeAoid();
+      const now = Date.now();
+      const expireMs = PAY_CONFIG.expireSeconds * 1000;
+      const qr = 'https://qr.alipay.com/bax' + aoid.slice(0, 20);
+
+      const profile = payload._profile || {
+        emby_user_id: 'mock-' + randStr(8, 'abcdef0123456789'),
+        username: payload.username,
+        expires_at: addDays(now, 9),
+        granules: PAY_CONFIG.pointsDiscount.mockUserGranules,
+      };
+
+      const pd = PAY_CONFIG.pointsDiscount;
+      const origCents = p.price_cents;
+      let pointsUsed = 0;
+      let discountCents = 0;
+      if (pd.enabled && p.product_type !== 'plan_new' && payload.points_to_use > 0) {
+        const maxDiscountCents = Math.min(Math.floor(origCents * pd.maxDiscountPct / 100), Math.max(0, origCents - 1));
+        const maxPtsByPct = Math.floor(maxDiscountCents * pd.pointsPerYuan / 100);
+        const availPts = profile.granules || 0;
+        pointsUsed = Math.max(0, Math.min(Math.floor(payload.points_to_use), availPts, maxPtsByPct));
+        discountCents = Math.floor(pointsUsed * 100 / pd.pointsPerYuan);
+      }
+      const finalCents = Math.max(1, origCents - discountCents);
+      const cashback = Math.floor(finalCents * pd.cashbackRatePct * pd.pointsPerYuan / 10000);
+
+      const order = {
+        order_id: orderId, token, aoid, qr,
+        pay_url: qr,
+        alipays_deeplink: 'alipays://platformapi/startapp?appId=20000067&url=' + encodeURIComponent(qr),
+        product_id: p.id, product_name: p.name, product_type: p.product_type,
+        kind: p.product_type === 'topup' ? 'topup' : 'plan',
+        original_amount_cents: origCents,
+        points_used: pointsUsed,
+        points_discount_cents: discountCents,
+        cashback_granules: cashback,
+        amount_cents: finalCents,
+        created_at: new Date(now).toISOString(),
+        expire_at: new Date(now + expireMs).toISOString(),
+        paid_at: null, status: 'pending', grant_status: 'none',
+        grant_result: null, last_error: null,
+        _product: p,
+        _profile: profile,
+        _new_username: payload.username,
+        _new_password: payload.password,
+        _new_expire_at: p.duration_days ? addDays(now, p.duration_days) : null,
+        _sim: {},
+      };
+      mockDB.orders.set(orderId, order);
+      return { ...publicOrderView(order), query_token: token, expire_at: order.expire_at };
+    }
+    const res = await fetch(PAY_CONFIG.apiBase + '/api/public/pay/orders', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        product_id: payload.product_id,
+        username: payload.username,
+        password: payload.password,
+        ...(payload.points_to_use > 0 ? { points_to_use: payload.points_to_use } : {}),
+        ...(payload.email ? { email: payload.email } : {}),
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || '创建订单失败');
+    return data;
+  },
+
+  async getOrder(orderId, token) {
+    if (PAY_CONFIG.useMock) {
+      await sleep(60);
+      const o = mockDB.orders.get(orderId);
+      if (!o) { const e = new Error('订单不存在'); e.code = 404; throw e; }
+      if (token && token !== o.token) { const e = new Error('查询令牌无效'); e.code = 403; throw e; }
+      return publicOrderView(o);
+    }
+    const url = PAY_CONFIG.apiBase + '/api/public/pay/orders/' + encodeURIComponent(orderId) + '?token=' + encodeURIComponent(token || '');
+    const res = await fetch(url, { headers: { Accept: 'application/json' } });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { const e = new Error(data.error || '查询订单失败'); e.code = res.status; throw e; }
+    return data;
+  },
+
+  async refreshOrder(orderId, token) {
+    if (PAY_CONFIG.useMock) {
+      await sleep(80);
+      const o = mockDB.orders.get(orderId);
+      if (!o) throw new Error('订单不存在');
+      return publicOrderView(o);
+    }
+    const url = PAY_CONFIG.apiBase + '/api/public/pay/orders/' + encodeURIComponent(orderId) + '/refresh?token=' + encodeURIComponent(token || '');
+    const res = await fetch(url, { method: 'POST', headers: { Accept: 'application/json' } });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || '刷新订单失败');
+    return data;
+  },
+
+  // 原型里 verifyIdentity 是本地假校验；真实环境由 POST /api/public/pay/auth 或 /orders 内部完成
+  async verifyIdentity({ username, password }) {
+    await sleep(PAY_CONFIG.mock.verifyDelayMs);
+    if (!username || !password) throw new Error('请填写 Emby 用户名与密码');
+    if (username === 'wrong' || password === 'wrong') throw new Error('Emby 用户名或密码错误');
+    if (username.length < 2) throw new Error('Emby 用户名或密码错误');
+    // 模拟一个随机账号档案（用于展示“续费后到期”）
+    return {
+      emby_user_id: 'u-' + randStr(10, 'abcdef0123456789'),
+      username,
+      expires_at: addDays(Date.now(), Math.floor(Math.random() * 20) + 2),
+      granules: PAY_CONFIG.pointsDiscount.mockUserGranules,
+      never_expires: false,
+    };
+  },
+};
+
+/* =========================================================================
+   4) 全局状态
+   ========================================================================= */
+const S = {
+  view: 'plans',       // plans | identity | pay | result | lookup
+  products: [],
+  payEnabled: true,
+  activeCategory: null, // 当前左侧边栏选中的商品分类
+  product: null,
+  identity: { username: '', password: '', email: '', confirm: '' },
+  verified: null,
+  order: null,         // 当前订单（API 返回视图 + token）
+  pollTimer: null,
+  tickTimer: null,
+  busy: false,
+  lastOrderRef: null,  // { order_id, token } 供查询页预填
+};
+
+/* =========================================================================
+   5) 渲染：步骤条 / 套餐 / 身份 / 支付 / 结果 / 查询
+   ========================================================================= */
+function setStep(n) {
+  $$('#steps .step').forEach((el) => {
+    const s = Number(el.dataset.step);
+    el.classList.toggle('active', s === n);
+    el.classList.toggle('done', s < n);
+  });
+}
+
+function showView(name) {
+  S.view = name;
+  const map = { plans: '#viewPlans', identity: '#viewIdentity', pay: '#viewPay', result: '#viewResult', lookup: '#viewLookup' };
+  Object.entries(map).forEach(([k, sel]) => $(sel).classList.toggle('hidden', k !== name));
+  $('#steps').classList.toggle('hidden', name === 'lookup');
+  const stepOf = { plans: 1, identity: 2, pay: 3, result: 4 };
+  if (stepOf[name]) setStep(stepOf[name]);
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function renderPlans() {
+  const host = $('#plansHost');
+  const empty = $('#plansEmpty');
+  if (!S.payEnabled || S.products.length === 0) {
+    host.innerHTML = '';
+    host.classList.add('hidden');
+    empty.classList.remove('hidden');
+    return;
+  }
+  host.classList.remove('hidden');
+  empty.classList.add('hidden');
+
+  // 仅展示有上架商品的分类，并兼容后端新增的自定义类型
+  const knownKeys = new Set(PLAN_CATEGORIES.map((c) => c.key));
+  const groups = PLAN_CATEGORIES
+    .map((c) => ({ ...c, items: S.products.filter((p) => p.product_type === c.key) }))
+    .filter((g) => g.items.length > 0);
+  const extraTypes = Array.from(new Set(S.products.map((p) => p.product_type).filter((t) => !knownKeys.has(t))));
+  extraTypes.forEach((t) => {
+    groups.push({
+      key: t,
+      title: TYPE_LABEL[t] || t,
+      sub: '购买项',
+      desc: '选择以下套餐继续完成支付。',
+      authBadge: '支付宝扫码',
+      authTone: 'badge-outline',
+      icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18"/></svg>',
+      items: S.products.filter((p) => p.product_type === t),
+    });
+  });
+
+  if (!groups.some((g) => g.key === S.activeCategory)) {
+    S.activeCategory = groups[0] ? groups[0].key : null;
+  }
+  const activeGroup = groups.find((g) => g.key === S.activeCategory) || groups[0];
+
+  const sidebarHtml = `
+    <aside class="plan-sidebar" role="tablist" aria-label="购买分类">
+      <div class="plan-sidebar-label">购买分类</div>
+      ${groups.map((g) => {
+        const isActive = g.key === activeGroup.key;
+        return `
+          <button class="plan-cat-btn${isActive ? ' active' : ''}" type="button" role="tab" aria-selected="${isActive ? 'true' : 'false'}" data-category="${esc(g.key)}">
+            <span class="plan-cat-ico" aria-hidden="true">${g.icon}</span>
+            <span class="plan-cat-text">
+              <div class="plan-cat-title">${esc(g.title)}</div>
+              <div class="plan-cat-sub">${esc(g.sub)}</div>
+            </span>
+            <span class="plan-cat-count tabular-nums">${g.items.length}</span>
+          </button>`;
+      }).join('')}
+    </aside>`;
+
+  const cardsHtml = activeGroup.items.map((p) => {
+    const price = yuan(p.price_cents);
+    const sub = p.duration_days ? `<span class="per">· ${p.duration_days} 天</span>` : `<span class="per">· 永久</span>`;
+    const meta = p.duration_days
+      ? `折合 ${perDay(p.price_cents, p.duration_days)} 元/天`
+      : '一次性买断，永久有效';
+    const badge = p.badge ? `<span class="badge badge-primary">${esc(p.badge)}</span>` : `<span class="badge badge-outline">${esc(TYPE_LABEL[p.product_type] || p.product_type)}</span>`;
+    return `
+      <button class="plan" type="button" data-product-id="${esc(p.id)}">
+        <div class="plan-top"><span class="plan-name">${esc(p.name)}</span>${badge}</div>
+        <div class="plan-price"><span class="cur">¥</span><span class="num tabular-nums">${price}</span>${sub}</div>
+        <div class="plan-meta">${esc(meta)}</div>
+        <ul class="plan-feats">${(p.feats || []).map((f) => `<li>${esc(f)}</li>`).join('')}</ul>
+        <div class="plan-cta"><span class="btn btn-primary btn-sm btn-block">${p.product_type === 'plan_new' ? '立即开号' : '选择此套餐'}</span></div>
+      </button>`;
+  }).join('');
+
+  host.innerHTML = `
+    <div class="plans-layout">
+      ${sidebarHtml}
+      <div class="plan-pane" role="tabpanel">
+        <div class="plan-pane-head">
+          <div>
+            <h3 class="plan-pane-title">${esc(activeGroup.title)}</h3>
+            <p class="plan-pane-desc">${esc(activeGroup.desc)}</p>
+          </div>
+          <span class="badge ${esc(activeGroup.authTone || 'badge-outline')}">${esc(activeGroup.authBadge)}</span>
+        </div>
+        <div class="plans">${cardsHtml}</div>
+      </div>
+    </div>`;
+
+  $$('#plansHost .plan-cat-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cat = btn.dataset.category;
+      if (!cat || cat === S.activeCategory) return;
+      S.activeCategory = cat;
+      renderPlans();
+    });
+  });
+
+  $$('#plansHost .plan').forEach((el) => {
+    el.addEventListener('click', () => {
+      const id = el.dataset.productId;
+      const p = S.products.find((x) => x.id === id);
+      if (!p) return;
+      S.product = p;
+      S.verified = null;
+      S.identity = { username: '', password: '', email: '', confirm: '' };
+      openIdentityStep();
+    });
+  });
+}
+
+/* ---------- Step 2 ---------- */
+function openIdentityStep() {
+  const p = S.product;
+  const isNew = p.product_type === 'plan_new';
+
+  $('#identityTitle').textContent = isNew ? '填写新账号信息' : '验证 Emby 账号';
+  $('#identityDesc').textContent = isNew
+    ? '付款成功后系统会自动创建 Emby 账号，请设置登录用户名与密码。'
+    : '权益将直接发放到该 Emby 账号。请输入用户名和密码验证身份（仅用于核验，不会保存）。';
+
+  $('#identitySummary').innerHTML = `
+    <div>
+      <div class="s-name">${esc(p.name)}</div>
+      <div class="s-meta">${esc(TYPE_LABEL[p.product_type] || p.product_type)} · ${p.duration_days ? p.duration_days + ' 天' : '永久'}</div>
+    </div>
+    <div class="s-price tabular-nums">¥${yuan(p.price_cents)}</div>`;
+
+  $('#identityAlertText').textContent = isNew
+    ? '用户名需为 2–40 位字母、数字、中文或 ._- 字符；密码 6–128 位。请妥善保存密码。'
+    : '为保护账号安全，密码仅用于本次身份校验，不会写入数据库或日志。若忘记密码请先到 Emby 重置。';
+
+  $('#fUsernameLabel').innerHTML = (isNew ? '期望的 Emby 用户名' : 'Emby 用户名') + '<span class="req">*</span>';
+  $('#fUsername').placeholder = isNew ? '例如：zhangsan' : '输入你的 Emby 用户名';
+  $('#fPasswordLabel').innerHTML = (isNew ? '设置密码' : 'Emby 密码') + '<span class="req">*</span>';
+  $('#fPassword').placeholder = isNew ? '6–128 位' : '输入 Emby 密码';
+  $('#hintPassword').textContent = isNew ? '建议 8 位以上，包含字母与数字。' : '验证完成后立即丢弃，不落库。';
+  $('#fieldConfirm').classList.toggle('hidden', !isNew);
+  $('#fieldEmail').classList.toggle('hidden', !isNew);
+  const showPts = !isNew && PAY_CONFIG.pointsDiscount.enabled;
+  $('#fieldPointsBox').classList.toggle('hidden', !showPts);
+  $('#fUsePoints').checked = false;
+  $('#pointsControls').classList.add('hidden');
+  $('#fPointsAmount').value = '0';
+  updatePointsPreview();
+  $('#submitText').textContent = isNew ? '确认信息并去支付' : '验证身份并去支付';
+
+  clearIdentityErrors();
+  $('#fUsername').value = '';
+  $('#fPassword').value = '';
+  $('#fConfirm').value = '';
+  $('#fEmail').value = '';
+  showView('identity');
+  setTimeout(() => $('#fUsername').focus(), 60);
+}
+
+function calcPointsCap(product) {
+  if (!product) return { maxPts: 0, avail: 0 };
+  const pd = PAY_CONFIG.pointsDiscount;
+  const maxDiscountCents = Math.min(Math.floor(product.price_cents * pd.maxDiscountPct / 100), Math.max(0, product.price_cents - 1));
+  const maxPtsByPct = Math.floor(maxDiscountCents * pd.pointsPerYuan / 100);
+  const avail = (S.verified && S.verified.granules != null) ? S.verified.granules : pd.mockUserGranules;
+  return { maxPts: Math.min(avail, maxPtsByPct), maxPtsByPct, avail };
+}
+
+function updatePointsPreview() {
+  const p = S.product;
+  if (!p) return;
+  const pd = PAY_CONFIG.pointsDiscount;
+  const usePts = $('#fUsePoints').checked && p.product_type !== 'plan_new';
+  $('#pointsControls').classList.toggle('hidden', !usePts);
+  const { maxPts, avail } = calcPointsCap(p);
+  $('#pointsCapBadge').textContent = `最高抵扣 ${pd.maxDiscountPct}%`;
+  $('#pointsAvailHint').textContent = `可用 ${avail} 积分（本单上限 ${maxPts} 分）`;
+  let pts = usePts ? Math.max(0, Math.min(parseInt($('#fPointsAmount').value, 10) || 0, maxPts)) : 0;
+  if (usePts && (parseInt($('#fPointsAmount').value, 10) || 0) > maxPts) {
+    $('#fPointsAmount').value = String(maxPts);
+  }
+  const discCents = Math.floor(pts * 100 / pd.pointsPerYuan);
+  const finalCents = Math.max(1, p.price_cents - discCents);
+  const cashback = Math.floor(finalCents * pd.cashbackRatePct * pd.pointsPerYuan / 10000);
+  $('#pointsDiscountSummary').textContent = `积分抵扣：-¥${yuan(discCents)}（消耗 ${pts} 分 · 实付预计返 +${cashback} 分）`;
+  $('#pointsFinalPay').textContent = `预计实付：¥${yuan(finalCents)}`;
+  const priceEl = $('#identitySummary .s-price');
+  if (priceEl) {
+    priceEl.innerHTML = discCents > 0
+      ? `<span style="font-size:12px;text-decoration:line-through;color:var(--color-muted-foreground);margin-right:6px;">¥${yuan(p.price_cents)}</span>¥${yuan(finalCents)}`
+      : `¥${yuan(p.price_cents)}`;
+  }
+}
+
+function clearIdentityErrors() {
+  ['errUsername', 'errPassword', 'errConfirm', 'errEmail', 'errForm'].forEach((id) => { $('#' + id).textContent = ''; });
+  ['fUsername', 'fPassword', 'fConfirm', 'fEmail'].forEach((id) => $('#' + id).classList.remove('invalid'));
+}
+
+function setIdentityBusy(busy) {
+  S.busy = busy;
+  const btn = $('#btnSubmitIdentity');
+  btn.disabled = busy;
+  $('#submitText').innerHTML = busy ? '<span class="spinner" style="margin-right:6px;"></span>' + ($('#submitText').dataset.idle || '处理中…') : ($('#submitText').dataset.idle || '验证并去支付');
+  if (!busy) $('#submitText').textContent = S.product && S.product.product_type === 'plan_new' ? '确认信息并去支付' : '验证身份并去支付';
+}
+
+async function submitIdentity(ev) {
+  if (ev) ev.preventDefault();
+  if (S.busy) return;
+  clearIdentityErrors();
+  const p = S.product;
+  if (!p) { showView('plans'); return; }
+  const isNew = p.product_type === 'plan_new';
+  const username = $('#fUsername').value.trim();
+  const password = $('#fPassword').value;
+  const confirm = $('#fConfirm').value;
+  const email = $('#fEmail').value.trim();
+
+  let bad = false;
+  if (isNew) {
+    if (!/^[A-Za-z0-9\u4e00-\u9fa5._-]{2,40}$/.test(username)) {
+      $('#errUsername').textContent = '用户名需为 2–40 位字母、数字、中文或 ._- 字符';
+      $('#fUsername').classList.add('invalid'); bad = true;
+    }
+    if (password.length < 6 || password.length > 128) {
+      $('#errPassword').textContent = '密码长度需在 6–128 位之间';
+      $('#fPassword').classList.add('invalid'); bad = true;
+    }
+    if (confirm !== password) {
+      $('#errConfirm').textContent = '两次输入的密码不一致';
+      $('#fConfirm').classList.add('invalid'); bad = true;
+    }
+    if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      $('#errEmail').textContent = '邮箱格式不正确';
+      $('#fEmail').classList.add('invalid'); bad = true;
+    }
+    if (bad) return;
+  } else {
+    if (!username) { $('#errUsername').textContent = '请输入 Emby 用户名'; $('#fUsername').classList.add('invalid'); bad = true; }
+    if (!password) { $('#errPassword').textContent = '请输入 Emby 密码'; $('#fPassword').classList.add('invalid'); bad = true; }
+    if (bad) return;
+  }
+
+  setIdentityBusy(true);
+  try {
+    // 1) 老用户：校验 Emby 身份
+    let profile = null;
+    if (!isNew) {
+      profile = await PayAPI.verifyIdentity({ username, password });
+      if (profile.never_expires && (p.product_type === 'plan_renew')) {
+        $('#errForm').textContent = '该账号已是永久会员，无需续费。';
+        return;
+      }
+    }
+    // 2) 创建订单
+    const pointsToUse = (!isNew && $('#fUsePoints').checked) ? Math.max(0, parseInt($('#fPointsAmount').value, 10) || 0) : 0;
+    const order = await PayAPI.createOrder({
+      product_id: p.id, username, password, email,
+      points_to_use: pointsToUse,
+      _profile: profile ? { ...profile, username } : undefined,
+    });
+    order._product = p;
+    order._profile = profile;
+    S.verified = profile;
+    S.identity = { username, password, email, confirm: '' };
+    S.order = order;
+    S.lastOrderRef = { order_id: order.order_id, token: order.query_token };
+    enterPayStep(order);
+  } catch (err) {
+    $('#errForm').textContent = err.message || '下单失败，请稍后重试';
+  } finally {
+    setIdentityBusy(false);
+  }
+}
+
+/* ---------- Step 3：扫码支付 ---------- */
+function enterPayStep(order) {
+  $('#payProductName').textContent = order.product_name;
+  const hasDisc = order.points_discount_cents > 0;
+  $('#payDiscountRow').classList.toggle('hidden', !hasDisc);
+  if (hasDisc) {
+    $('#payDiscountVal').textContent = `-¥${yuan(order.points_discount_cents)}（已预扣 ${order.points_used} 积分）`;
+  }
+  $('#payAmount').textContent = '¥' + yuan(order.amount_cents);
+  $('#payOrderId').textContent = order.order_id;
+  const p = S.product;
+  if (p.product_type === 'plan_new') {
+    $('#payIdentityRow').classList.remove('hidden');
+    $('#payIdentityValue').textContent = '新开号 · ' + S.identity.username;
+  } else if (S.verified) {
+    $('#payIdentityRow').classList.remove('hidden');
+    $('#payIdentityValue').textContent = S.verified.username + '（到期 ' + fmtDate(S.verified.expires_at) + '）';
+  } else {
+    $('#payIdentityRow').classList.add('hidden');
+  }
+
+  drawQR($('#qrCanvas'), order.order_id + '|' + order.aoid);
+  setPayStatus('pending');
+  showView('pay');
+
+  stopPolling();
+  S.pollTimer = setInterval(pollOrder, PAY_CONFIG.useMock ? PAY_CONFIG.mock.pollIntervalMs : PAY_CONFIG.pollIntervalMs);
+  startCountdown(order.expire_at);
+}
+
+function setPayStatus(state, hint) {
+  const dot = $('#payStatusDot');
+  const text = $('#payStatusText');
+  const hintEl = $('#payStatusHint');
+  dot.className = 'status-dot';
+  if (state === 'pending') {
+    text.innerHTML = '<span class="spinner" style="margin-right:6px;"></span>等待支付…';
+    hintEl.textContent = '请使用支付宝扫码；支付成功后跳到下一步。';
+  } else if (state === 'paid') {
+    text.innerHTML = '<span class="spinner" style="margin-right:6px;"></span>付款成功，正在开通权益…';
+    hintEl.textContent = '付款已确认，正在为账号开通 / 续期，请稍候。';
+    dot.classList.add('ok');
+  } else if (state === 'failed') {
+    text.textContent = '支付成功，但权益发放失败';
+    hintEl.textContent = '管理员已收到告警，可重试发放；不会重复扣款。';
+    dot.classList.add('bad');
+  } else if (state === 'expired') {
+    text.textContent = '订单已过期';
+    hintEl.textContent = '超时未支付，该订单已关闭，请重新下单。';
+    dot.classList.add('bad');
+  }
+}
+
+function startCountdown(expireAt) {
+  stopCountdown();
+  const tick = () => {
+    const left = (new Date(expireAt).getTime() - Date.now()) / 1000;
+    $('#payCountdown').textContent = hms(left);
+  };
+  tick();
+  S.tickTimer = setInterval(tick, 1000);
+}
+function stopCountdown() { if (S.tickTimer) { clearInterval(S.tickTimer); S.tickTimer = null; } }
+function stopPolling() { if (S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = null; } }
+
+async function pollOrder() {
+  if (!S.order || S.view !== 'pay' || S.busy) return;
+  S.busy = true;
+  try {
+    const o = await PayAPI.getOrder(S.order.order_id, S.order.query_token);
+    // 原型模式下主动触发保底刷新，仅首次（真实环境由后端定时任务负责）
+    if (o.status === 'paid') {
+      setPayStatus('paid');
+      S.order = { ...S.order, ...o };
+    } else if (o.status === 'fulfilled') {
+      stopPolling(); stopCountdown();
+      S.order = { ...S.order, ...o };
+      toast('支付成功，权益已发放');
+      enterResultStep();
+    } else if (o.status === 'failed') {
+      stopPolling(); stopCountdown();
+      S.order = { ...S.order, ...o };
+      enterResultStep();
+    } else if (o.status === 'expired') {
+      stopPolling(); stopCountdown();
+      S.order = { ...S.order, ...o };
+      enterResultStep();
+    }
+  } catch (e) {
+    /* 轮询失败静默，保持当前状态 */
+  } finally {
+    S.busy = false;
+  }
+}
+
+/* ---------- Step 4：结果 ---------- */
+function enterResultStep() {
+  const o = S.order;
+  const host = $('#resultHost');
+  const actions = $('#resultActions');
+  const p = S.product;
+  const gr = o.grant_result || {};
+
+  if (o.status === 'expired') {
+    host.innerHTML = `
+      <div class="result-hero">
+        <div class="result-icon warn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        </div>
+        <div class="result-title">订单已过期</div>
+        <div class="result-sub">订单号 <span class="mono">${esc(o.order_id)}</span> 超过 ${Math.round(PAY_CONFIG.expireSeconds / 60)} 分钟未支付，已自动关闭。${o.points_used > 0 ? ` 预扣的 <b>${o.points_used}</b> 积分已自动退回账号。` : ''}</div>
+      </div>
+      <div class="result-actions">
+        <button class="btn btn-primary btn-lg" id="btnRetryOrder" type="button">重新下单</button>
+        <button class="btn btn-outline btn-lg" id="btnBackPlans2" type="button">返回套餐页</button>
+      </div>`;
+    bindResultActions();
+    showView('result');
+    return;
+  }
+
+  if (o.status === 'failed') {
+    host.innerHTML = `
+      <div class="result-hero">
+        <div class="result-icon bad">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r=".6" fill="currentColor"/></svg>
+        </div>
+        <div class="result-title">已支付，但权益发放失败</div>
+        <div class="result-sub">款项已到账（订单号 <span class="mono">${esc(o.order_id)}</span>），系统发放权益时出错，管理员已收到通知。</div>
+      </div>
+      <div class="alert alert-danger" style="max-width:560px;margin:14px auto 0;">
+        <span class="ico">!</span><span>${esc(o.last_error || '发放失败，等待管理员处理')}</span>
+      </div>
+      <div class="result-actions">
+        <button class="btn btn-primary btn-lg" id="btnSimRetryGrant" type="button">（演示）管理员重试发放</button>
+        <button class="btn btn-outline btn-lg" id="btnLookupFromResult" type="button">查看订单状态</button>
+      </div>`;
+    bindResultActions();
+    showView('result');
+    return;
+  }
+
+  // fulfilled
+  let body = '';
+  if (p.product_type === 'plan_new') {
+    const pw = gr.password || S.identity.password || '';
+    body = `
+      <div class="account-box">
+        <div class="kv"><span class="k">Emby 用户名</span><span class="v"><span class="mono">${esc(gr.username || S.identity.username)}</span><button class="copy" data-copy="${esc(gr.username || S.identity.username)}" type="button">复制</button></span></div>
+        <div class="kv"><span class="k">初始密码</span><span class="v"><span class="mono pw-mask" id="pwValue" data-pw="${esc(pw)}" data-shown="0">••••••••</span><button class="copy" id="btnRevealPw" type="button">显示</button><button class="copy" data-copy="${esc(pw)}" type="button">复制</button></span></div>
+        <div class="kv"><span class="k">到期时间</span><span class="v mono">${esc(gr.expire_at ? fmtDate(gr.expire_at) : '—')}</span></div>
+        <div class="kv"><span class="k">Emby 地址</span><span class="v"><span class="mono">${esc(gr.emby_url || PAY_CONFIG.embyUrl)}</span><button class="copy" data-copy="${esc(gr.emby_url || PAY_CONFIG.embyUrl)}" type="button">复制</button></span></div>
+      </div>
+      <div class="alert alert-warning" style="max-width:560px;margin:14px auto 0;"><span class="ico">⚠️</span><span>初始密码仅展示一次，请立即保存；之后可在 Emby 内自行修改。</span></div>`;
+  } else if (p.product_type === 'plan_renew') {
+    body = `
+      <div class="account-box">
+        <div class="kv"><span class="k">Emby 账号</span><span class="v mono">${esc(gr.username || (S.verified && S.verified.username) || '—')}</span></div>
+        <div class="kv"><span class="k">原到期时间</span><span class="v mono">${esc(gr.old_expires_at ? fmtDate(gr.old_expires_at) : '—')}</span></div>
+        <div class="kv"><span class="k">续费后到期</span><span class="v mono" style="color:var(--color-success)">${esc(gr.new_expires_at ? fmtDate(gr.new_expires_at) : '—')} <span class="badge badge-success">+${esc(gr.days || p.duration_days || 0)} 天</span></span></div>
+        ${o.points_discount_cents > 0 ? `<div class="kv"><span class="k">积分抵扣</span><span class="v tabular-nums" style="color:var(--color-primary);">-¥${yuan(o.points_discount_cents)}（实扣 ${o.points_used} 积分）</span></div>` : ''}
+        ${o.cashback_granules > 0 ? `<div class="kv"><span class="k">消费返积分</span><span class="v tabular-nums" style="color:var(--color-success);">+${o.cashback_granules} 积分（按实付 5% 自动到账）</span></div>` : ''}
+      </div>`;
+  } else {
+    body = `
+      <div class="account-box">
+        <div class="kv"><span class="k">Emby 账号</span><span class="v mono">${esc(gr.username || (S.verified && S.verified.username) || '—')}</span></div>
+        <div class="kv"><span class="k">有效期</span><span class="v"><span class="badge badge-success">永久有效</span></span></div>
+        ${o.points_discount_cents > 0 ? `<div class="kv"><span class="k">积分抵扣</span><span class="v tabular-nums" style="color:var(--color-primary);">-¥${yuan(o.points_discount_cents)}（实扣 ${o.points_used} 积分）</span></div>` : ''}
+        ${o.cashback_granules > 0 ? `<div class="kv"><span class="k">消费返积分</span><span class="v tabular-nums" style="color:var(--color-success);">+${o.cashback_granules} 积分（按实付 5% 自动到账）</span></div>` : ''}
+      </div>`;
+  }
+
+  host.innerHTML = `
+    <div class="result-hero">
+      <div class="result-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+      </div>
+      <div class="result-title">支付成功</div>
+      <div class="result-sub">订单号 <span class="mono">${esc(o.order_id)}</span> · 实付 <b>¥${yuan(o.amount_cents)}</b> · ${esc(o.paid_at ? fmtDateTime(o.paid_at) : '')}</div>
+    </div>
+    <div style="max-width:560px;margin:0 auto;">${body}</div>
+    <div class="result-actions">
+      <button class="btn btn-primary btn-lg" id="btnResultDone" type="button">完成</button>
+      <button class="btn btn-outline btn-lg" id="btnResultCopyAll" type="button">复制账号信息</button>
+      <button class="btn btn-outline btn-lg" id="btnResultLookup" type="button">查看订单状态</button>
+    </div>`;
+  bindResultActions();
+  showView('result');
+}
+
+function bindResultActions() {
+  const on = (sel, fn) => { const el = $(sel); if (el) el.addEventListener('click', fn); };
+  const backToPlans = () => { S.order = null; S.product = null; S.verified = null; showView('plans'); };
+
+  on('#btnRetryOrder', backToPlans);
+  on('#btnBackPlans2', backToPlans);
+  on('#btnResultDone', backToPlans);
+  on('#btnResultCopyAll', () => {
+    const o = S.order; const gr = (o && o.grant_result) || {};
+    const p = S.product;
+    let lines = [];
+    if (p.product_type === 'plan_new') {
+      lines = [`Emby 用户名：${gr.username || S.identity.username}`, `初始密码：${gr.password || S.identity.password}`, `到期时间：${gr.expire_at ? fmtDate(gr.expire_at) : ''}`, `Emby 地址：${gr.emby_url || PAY_CONFIG.embyUrl}`, `订单号：${o.order_id}`];
+    } else {
+      lines = [`Emby 账号：${gr.username || (S.verified && S.verified.username) || ''}`, `订单号：${o.order_id}`, `金额：¥${yuan(o.amount_cents)}`];
+      if (p.product_type === 'plan_renew') lines.push(`续费后到期：${gr.new_expires_at ? fmtDate(gr.new_expires_at) : ''}`);
+    }
+    copyText(lines.join('\n'), '账号信息已复制');
+  });
+  on('#btnResultLookup', openLookupFromCurrentOrder);
+  on('#btnLookupFromResult', openLookupFromCurrentOrder);
+  on('#btnSimRetryGrant', async () => {
+    const o = S.order;
+    if (!o) return;
+    const raw = mockDB.orders.get(o.order_id);
+    if (raw) { raw._sim = raw._sim || {}; raw._sim.grant_retried = true; }
+    toast('已触发重试发放');
+    // 重新轮询
+    const fresh = await PayAPI.getOrder(o.order_id, o.query_token);
+    S.order = { ...o, ...fresh };
+    if (S.order.status === 'fulfilled') {
+      toast('权益已发放');
+      enterResultStep();
+    } else {
+      setPayStatus('paid');
+      showView('pay');
+      stopPolling();
+      S.pollTimer = setInterval(pollOrder, PAY_CONFIG.useMock ? PAY_CONFIG.mock.pollIntervalMs : PAY_CONFIG.pollIntervalMs);
+      startCountdown(S.order.expire_at);
+    }
+  });
+
+  // 结果页里的复制按钮
+  $$('#resultHost .copy').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (btn.id === 'btnRevealPw') {
+        const pwEl = $('#pwValue');
+        if (!pwEl || pwEl.dataset.shown === '1') return;
+        pwEl.textContent = pwEl.dataset.pw || '';
+        pwEl.dataset.shown = '1';
+        btn.textContent = '隐藏';
+        btn.addEventListener('click', () => {}, { once: true });
+        return;
+      }
+      if (btn.dataset.copy) copyText(btn.dataset.copy, '已复制');
+    });
+  });
+}
+
+/* ---------- 订单状态页 ---------- */
+function openLookupView() {
+  stopPolling(); stopCountdown();
+  $('#errLookup').textContent = '';
+  $('#lookupResult').innerHTML = '';
+  showView('lookup');
+}
+function openLookupFromCurrentOrder() {
+  const ref = S.lastOrderRef || (S.order ? { order_id: S.order.order_id, token: S.order.query_token } : null);
+  if (ref) {
+    $('#lkOrderId').value = ref.order_id;
+    $('#lkToken').value = ref.token;
+  }
+  openLookupView();
+  if (ref) doLookup();
+}
+
+function statusBadge(status) {
+  const m = { pending: ['等待支付', 'badge-warning'], paid: ['已支付·发放中', 'badge-primary'], fulfilled: ['已完成', 'badge-success'], failed: ['发放失败', 'badge-danger'], expired: ['已过期', 'badge-outline'], refunded: ['已退款', 'badge-outline'], closed: ['已关闭', 'badge-outline'] };
+  const [t, c] = m[status] || [status, 'badge-outline'];
+  return `<span class="badge ${c}">${t}</span>`;
+}
+
+async function doLookup() {
+  const orderId = $('#lkOrderId').value.trim();
+  const token = $('#lkToken').value.trim();
+  const errEl = $('#errLookup');
+  const host = $('#lookupResult');
+  errEl.textContent = '';
+  host.innerHTML = '';
+  if (!orderId) { errEl.textContent = '请输入订单号'; return; }
+  host.innerHTML = '<div class="status-line" style="padding:10px 0;"><span class="spinner"></span>查询中…</div>';
+  try {
+    let o = await PayAPI.getOrder(orderId, token);
+    if (o.status === 'pending' && PAY_CONFIG.useMock) {
+      try { await PayAPI.refreshOrder(orderId, token); o = await PayAPI.getOrder(orderId, token); } catch (e) {}
+    }
+    renderLookupOrder(o);
+  } catch (e) {
+    host.innerHTML = '';
+    errEl.textContent = (e.code === 404 ? '订单不存在' : (e.code === 403 ? '查询令牌无效' : (e.message || '查询失败')));
+  }
+}
+
+function renderLookupOrder(o) {
+  const host = $('#lookupResult');
+  const gr = o.grant_result || {};
+  const rows = [];
+  rows.push(`<div class="kv"><span class="k">状态</span><span class="v">${statusBadge(o.status)}${o.grant_status && o.status === 'paid' ? ' <span class="badge badge-warning">发放中</span>' : ''}</span></div>`);
+  rows.push(`<div class="kv"><span class="k">商品</span><span class="v">${esc(o.product_name || '—')}</span></div>`);
+  rows.push(`<div class="kv"><span class="k">金额</span><span class="v mono">¥${yuan(o.amount_cents || 0)}</span></div>`);
+  rows.push(`<div class="kv"><span class="k">订单号</span><span class="v mono">${esc(o.order_id)}</span></div>`);
+  if (o.paid_at) rows.push(`<div class="kv"><span class="k">支付时间</span><span class="v mono">${fmtDateTime(o.paid_at)}</span></div>`);
+  rows.push(`<div class="kv"><span class="k">支付截止</span><span class="v mono">${fmtDateTime(o.expire_at)}</span></div>`);
+  if (o.last_error) rows.push(`<div class="kv"><span class="k">错误</span><span class="v" style="color:var(--color-destructive)">${esc(o.last_error)}</span></div>`);
+  if (o.status === 'fulfilled') {
+    if (gr.username) rows.push(`<div class="kv"><span class="k">Emby 账号</span><span class="v mono">${esc(gr.username)}</span></div>`);
+    if (gr.new_expires_at) rows.push(`<div class="kv"><span class="k">续费后到期</span><span class="v mono">${fmtDate(gr.new_expires_at)}</span></div>`);
+    if (gr.expire_at) rows.push(`<div class="kv"><span class="k">到期时间</span><span class="v mono">${fmtDate(gr.expire_at)}</span></div>`);
+    if (gr.never_expires) rows.push(`<div class="kv"><span class="k">有效期</span><span class="v"><span class="badge badge-success">永久有效</span></span></div>`);
+  }
+
+  const tl = [];
+  tl.push({ t: '订单创建', time: o.created_at, cls: 'ok' });
+  if (o.paid_at) tl.push({ t: '付款确认', time: o.paid_at, cls: 'ok' });
+  if (o.status === 'fulfilled') tl.push({ t: '权益已到账', time: gr.granted_at || o.paid_at, cls: 'ok' });
+  if (o.status === 'failed') tl.push({ t: '权益发放失败', time: o.paid_at, cls: 'bad' });
+  if (o.status === 'expired') tl.push({ t: '超时关闭', time: o.expire_at, cls: 'bad' });
+
+  host.innerHTML = `
+    <div class="account-box" style="margin-top:0;">${rows.join('')}</div>
+    <ul class="timeline">${tl.map((x) => `<li class="${x.cls}"><div class="tl-title">${esc(x.t)}</div><div class="tl-time mono">${x.time ? esc(fmtDateTime(x.time)) : ''}</div></li>`).join('')}</ul>`;
+}
+
+/* =========================================================================
+   6) 伪二维码绘制（把 order_id 做种子，稳定且像二维码）
+   ========================================================================= */
+function hashStr(s) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+  return h >>> 0;
+}
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function roundRectPath(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function drawQR(canvas, seedStr) {
+  const cssSize = 222;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = cssSize * dpr; canvas.height = cssSize * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, cssSize, cssSize);
+
+  const N = 29, quiet = 2;
+  const cell = cssSize / (N + quiet * 2);
+  const ox = quiet * cell, oy = quiet * cell;
+  const rnd = mulberry32(hashStr(seedStr));
+  const grid = Array.from({ length: N }, () => new Array(N).fill(0));
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) grid[y][x] = rnd() > 0.52 ? 1 : 0;
+
+  const finder = (fx, fy) => {
+    for (let y = -1; y <= 7; y++) for (let x = -1; x <= 7; x++) {
+      const gx = fx + x, gy = fy + y;
+      if (gx < 0 || gy < 0 || gx >= N || gy >= N) continue;
+      const ring = (x >= 0 && x <= 6 && y >= 0 && y <= 6) && !(x >= 1 && x <= 5 && y >= 1 && y <= 5);
+      const core = (x >= 2 && x <= 4 && y >= 2 && y <= 4);
+      grid[gy][gx] = (ring || core) ? 1 : 0;
+    }
+  };
+  finder(0, 0); finder(N - 7, 0); finder(0, N - 7);
+
+  // 中孔留白给支付宝 logo
+  const cx = Math.floor(N / 2), cy = Math.floor(N / 2);
+  for (let y = cy - 3; y <= cy + 3; y++) for (let x = cx - 3; x <= cx + 3; x++) grid[y][x] = 0;
+
+  const dark = cssVars('--color-foreground') && document.documentElement.classList.contains('dark') ? '#e5e5e7' : '#151517';
+  ctx.fillStyle = dark;
+  const gap = cell * 0.12;
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    if (!grid[y][x]) continue;
+    ctx.fillRect(ox + x * cell, oy + y * cell, cell - gap, cell - gap);
+  }
+
+  // 中间支付宝 logo 方块
+  const boxSize = cell * 5.4;
+  const bx = ox + (cx + 0.5) * cell - boxSize / 2;
+  const by = oy + (cy + 0.5) * cell - boxSize / 2;
+  ctx.fillStyle = '#ffffff';
+  roundRectPath(ctx, bx - 3, by - 3, boxSize + 6, boxSize + 6, 10); ctx.fill();
+  ctx.fillStyle = '#1677ff';
+  roundRectPath(ctx, bx, by, boxSize, boxSize, 9); ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 ' + Math.round(cell * 2.7) + 'px "PingFang SC", -apple-system, sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('支', ox + (cx + 0.5) * cell, oy + (cy + 0.5) * cell + cell * 0.12);
+}
+
+/* =========================================================================
+   7) 弹窗 / 接口契约
+   ========================================================================= */
+function openDialog(title, html) {
+  $('#dialogTitle').textContent = title;
+  $('#dialogBody').innerHTML = html;
+  $('#dialogBackdrop').classList.remove('hidden');
+}
+function closeDialog() { $('#dialogBackdrop').classList.add('hidden'); }
+
+function openApiContract() {
+  openDialog('接口契约（原型 ↔ 后端 v2.0）', `
+    <p class="hint" style="margin:0 0 10px;">原型里的 mock 实现与下列接口同形；把 <span class="mono">PAY_CONFIG.useMock</span> 设为 <span class="mono">false</span> 即可切到真实接口。完整契约见 <span class="mono">docs/payment-system-design.md §7</span>。</p>
+    <table class="api-table">
+      <thead><tr><th>方法</th><th>路径</th><th>用途</th></tr></thead>
+      <tbody>
+        <tr><td>GET</td><td class="mono">/api/public/pay/products</td><td>可售商品与左侧边栏分类（免登录）</td></tr>
+        <tr><td>POST</td><td class="mono">/api/public/pay/orders</td><td>预检 + 库存预占 + 下单 → 返回 <span class="mono">order_id / query_token / qr / expire_at</span></td></tr>
+        <tr><td>GET</td><td class="mono">/api/public/pay/orders/:order_id?token=</td><td>查询正交状态与发放结果（轮询）</td></tr>
+        <tr><td>POST</td><td class="mono">/api/public/pay/orders/:order_id/refresh?token=</td><td>主动触发 XorPay query2 校准</td></tr>
+        <tr><td>POST</td><td class="mono">/api/public/pay/callback/xorpay</td><td>XorPay 回调（验签 + 金额比对 + CAS 入账 + 写审计事件）</td></tr>
+      </tbody>
+    </table>
+    <div style="height:10px;"></div>
+    <div class="hint">创建订单请求体</div>
+    <pre class="code-block">{ "product_id": "month_30", "username": "zhangsan", "password": "…" }</pre>
+    <div class="hint">创建订单响应体</div>
+    <pre class="code-block">{
+  "order_id": "HG2612221530017K3Q9Z",
+  "query_token": "9Zx…",
+  "amount_cents": 1500,
+  "amount_yuan": "15.00",
+  "pay_type": "alipay",
+  "qr": "https://qr.alipay.com/bax…",
+  "alipays_deeplink": "alipays://platformapi/startapp?appId=20000067&url=…",
+  "expire_at": "2026-12-22T16:00:01+08:00",
+  "aoid": "dfa20e23…"
+}</pre>
+    <div class="hint">订单状态响应体（正交状态 + 派生展示态）</div>
+    <pre class="code-block">{
+  "order_id": "HG2612221530017K3Q9Z",
+  "pay_status": "paid",           // unpaid | paid | expired | closed | partial_refunded | refunded
+  "grant_status": "done",         // none | pending | done | failed | revoked
+  "status": "fulfilled",          // 派生展示态：pending | paid | fulfilled | failed | expired | refunded | closed
+  "paid_at": "2026-12-22T15:31:02+08:00",
+  "grant_result": {
+    "kind": "plan_new",
+    "username": "zhangsan",
+    "expire_at": "2027-01-21T00:00:00+08:00",
+    "emby_url": "https://emby.example.com"
+  }
+}</pre>
+    <div class="hint">注：v2.0 建号载荷采用 AES-256-GCM 临时密文，建号成功即刻焚毁，服务端不持久化明文密码。</div>`);
+}
+
+/* =========================================================================
+   8) 事件绑定与启动
+   ========================================================================= */
+function wireEvents() {
+  $('#btnBackToPlans').addEventListener('click', () => { showView('plans'); });
+  $('#identityForm').addEventListener('submit', submitIdentity);
+
+  $('#fUsePoints').addEventListener('change', () => {
+    if ($('#fUsePoints').checked && (parseInt($('#fPointsAmount').value, 10) || 0) === 0) {
+      const { maxPts } = calcPointsCap(S.product);
+      $('#fPointsAmount').value = String(maxPts);
+    }
+    updatePointsPreview();
+  });
+  $('#fPointsAmount').addEventListener('input', updatePointsPreview);
+  $('#btnMaxPoints').addEventListener('click', () => {
+    const { maxPts } = calcPointsCap(S.product);
+    $('#fPointsAmount').value = String(maxPts);
+    updatePointsPreview();
+  });
+
+  $('#btnCopyOrderId').addEventListener('click', () => { if (S.order) copyText(S.order.order_id, '订单号已复制'); });
+  $('#btnCopyPayUrl').addEventListener('click', () => { if (S.order) copyText(S.order.pay_url || S.order.qr, '支付链接已复制'); });
+  $('#btnOpenAlipay').addEventListener('click', () => {
+    if (!S.order) return;
+    const deeplink = S.order.alipays_deeplink || S.order.pay_url || S.order.qr;
+    toast('（原型）将跳转支付宝 App');
+    // 真实环境： window.location.href = deeplink;
+  });
+
+  $('#btnSimPaid').addEventListener('click', () => {
+    const o = S.order && mockDB.orders.get(S.order.order_id);
+    if (!o) return;
+    o._sim = o._sim || {};
+    if (o._sim.paid_at) return;
+    o._sim.paid_at = Date.now();
+    setPayStatus('paid');
+    toast('（模拟）付款已确认');
+  });
+  $('#btnSimFail').addEventListener('click', () => {
+    const o = S.order && mockDB.orders.get(S.order.order_id);
+    if (!o) return;
+    o._sim = o._sim || {};
+    if (!o._sim.paid_at) o._sim.paid_at = Date.now();
+    o._sim.grant_fail = true;
+    setPayStatus('paid');
+    toast('（模拟）将触发发放失败');
+  });
+  $('#btnSimExpire').addEventListener('click', () => {
+    const o = S.order && mockDB.orders.get(S.order.order_id);
+    if (!o) return;
+    o._sim = o._sim || {};
+    if (o._sim.paid_at) { toast('已支付的订单不会过期'); return; }
+    o._sim.expired = true;
+    pollOrder();
+  });
+
+  // 订单查询页
+  $('#btnToLookup').addEventListener('click', openLookupView);
+  $('#btnHeadLookup').addEventListener('click', openLookupView);
+  $('#btnBackFromLookup').addEventListener('click', () => { showView('plans'); });
+  $('#btnLookup').addEventListener('click', doLookup);
+  $('#btnLookupUseLast').addEventListener('click', () => {
+    if (S.lastOrderRef) {
+      $('#lkOrderId').value = S.lastOrderRef.order_id;
+      $('#lkToken').value = S.lastOrderRef.token;
+    } else {
+      const first = mockDB.orders.values().next();
+      if (!first.done) {
+        const o = first.value;
+        $('#lkOrderId').value = o.order_id;
+        $('#lkToken').value = o.token;
+      } else {
+        toast('还没有订单，请先模拟下单');
+      }
+    }
+  });
+
+  // 原型控制条
+  $('#btnReset').addEventListener('click', () => {
+    stopPolling(); stopCountdown();
+    mockDB.orders.clear();
+    mockDB.disabled = false;
+    S.activeCategory = null;
+    S.order = null; S.product = null; S.verified = null; S.lastOrderRef = null; S.identity = { username: '', password: '', email: '', confirm: '' };
+    $('#btnEmptyState').textContent = '空态：支付未开启';
+    refreshProducts().then(() => showView('plans'));
+    toast('演示已重置');
+  });
+  $('#btnEmptyState').addEventListener('click', async () => {
+    mockDB.disabled = !mockDB.disabled;
+    await refreshProducts();
+    $('#btnEmptyState').textContent = mockDB.disabled ? '空态：恢复正常' : '空态：支付未开启';
+    showView('plans');
+  });
+  $('#btnApiContract').addEventListener('click', openApiContract);
+  $('#btnDialogClose').addEventListener('click', closeDialog);
+  $('#dialogBackdrop').addEventListener('click', (ev) => { if (ev.target === $('#dialogBackdrop')) closeDialog(); });
+  document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeDialog(); });
+
+  $('#btnTheme').addEventListener('click', () => {
+    const dark = document.documentElement.classList.toggle('dark');
+    localStorage.setItem('hexgate-pay-proto-theme', dark ? 'dark' : 'light');
+    $('#btnTheme').textContent = dark ? '亮色模式' : '暗色模式';
+    if (S.order && S.view === 'pay') drawQR($('#qrCanvas'), S.order.order_id + '|' + S.order.aoid);
+  });
+
+  // 回车提交
+  $('#lkToken').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') doLookup(); });
+  $('#lkOrderId').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') doLookup(); });
+}
+
+function initTheme() {
+  const saved = localStorage.getItem('hexgate-pay-proto-theme');
+  const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const dark = saved ? saved === 'dark' : prefersDark;
+  document.documentElement.classList.toggle('dark', dark);
+  $('#btnTheme').textContent = dark ? '亮色模式' : '暗色模式';
+}
+
+function applySiteChrome() {
+  $('#siteName').textContent = PAY_CONFIG.siteName;
+  $('#footNote').innerHTML = `如遇付款或到账问题，请联系客服：${esc(PAY_CONFIG.supportContact)}`;
+}
+
+async function refreshProducts() {
+  try {
+    const res = await PayAPI.listProducts();
+    S.products = res.data || [];
+    S.payEnabled = res.pay_enabled !== false;
+  } catch (e) {
+    S.products = [];
+    S.payEnabled = false;
+  }
+  renderPlans();
+}
+
+(async function boot() {
+  initTheme();
+  applySiteChrome();
+  wireEvents();
+  await refreshProducts();
+  showView('plans');
+})();
+</script>
+</body>
+</html>
