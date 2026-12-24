@@ -354,19 +354,27 @@ func myPortalMeHandler(c *gin.Context) {
 
 	settings := svc.GetSettings(ctx)
 	cal, _ := svc.GetCheckinCalendar(ctx, claims.EmbyUserID, 7)
+	if cal == nil {
+		cal = &economy.CheckinCalendar{Days: make([]economy.CheckinDayStatus, 0)}
+	} else if cal.Days == nil {
+		cal.Days = make([]economy.CheckinDayStatus, 0)
+	}
 
 	var ban database.EmbyUserBanState
 	hasBan := store.DB.WithContext(ctx).
 		Where("emby_user_id = ? AND active = ?", claims.EmbyUserID, true).
 		First(&ban).Error == nil
 
-	var activePerks []database.PointsRedeemOrder
+	activePerks := make([]database.PointsRedeemOrder, 0)
 	_ = store.DB.WithContext(ctx).
 		Where("emby_user_id = ? AND status = ?", claims.EmbyUserID, economy.RedeemStatusActive).
 		Order("expires_at ASC").
 		Find(&activePerks).Error
+	if activePerks == nil {
+		activePerks = make([]database.PointsRedeemOrder, 0)
+	}
 
-	var groups []database.EmbyUserGroup
+	groups := make([]database.EmbyUserGroup, 0)
 	var memberships []database.EmbyUserGroupMember
 	_ = store.DB.WithContext(ctx).Where("user_id = ?", claims.EmbyUserID).Find(&memberships).Error
 	if len(memberships) > 0 {
@@ -375,6 +383,9 @@ func myPortalMeHandler(c *gin.Context) {
 			gids = append(gids, m.GroupID)
 		}
 		_ = store.DB.WithContext(ctx).Where("id IN ?", gids).Find(&groups).Error
+	}
+	if groups == nil {
+		groups = make([]database.EmbyUserGroup, 0)
 	}
 
 	payEnabled := false
@@ -593,6 +604,9 @@ func myPortalTransactionsHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "加载积分流水失败"})
 		return
 	}
+	if items == nil {
+		items = make([]database.WalletTransaction, 0)
+	}
 	c.JSON(http.StatusOK, gin.H{"data": items, "total": total, "page": page, "page_size": pageSize})
 }
 
@@ -632,6 +646,9 @@ func myPortalOrdersHandler(c *gin.Context) {
 	}
 
 	redeems, _, _ := svc.ListRedeemOrders(c.Request.Context(), claims.EmbyUserID, "", 1, 50)
+	if redeems == nil {
+		redeems = make([]database.PointsRedeemOrder, 0)
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"cash_orders":   cashViews,
 		"redeem_orders": redeems,
@@ -650,6 +667,9 @@ func myPortalListInvitesHandler(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "加载邀请记录失败"})
 		return
+	}
+	if items == nil {
+		items = make([]economy.UserInviteSummary, 0)
 	}
 	settings := svc.GetSettings(c.Request.Context())
 	c.JSON(http.StatusOK, gin.H{
@@ -744,6 +764,9 @@ func myPortalListMyCouponsHandler(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "加载我的红包失败"})
 		return
+	}
+	if items == nil {
+		items = make([]database.PointsCoupon, 0)
 	}
 	c.JSON(http.StatusOK, gin.H{"data": items})
 }

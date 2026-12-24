@@ -725,9 +725,9 @@ export default function MyPortalPage() {
                     <Badge variant="primary">有效</Badge>
                   )}
                 </div>
-                {profile.groups.length > 0 && (
+                {(profile.groups ?? []).length > 0 && (
                   <div className="mt-2.5 flex flex-wrap gap-1">
-                    {profile.groups.map(g => (
+                    {(profile.groups ?? []).map(g => (
                       <Badge key={g.id} variant="outline" className="text-[11px]">
                         {g.name}
                       </Badge>
@@ -963,7 +963,7 @@ export default function MyPortalPage() {
 
                     {/* 7-Day Checkin Strip */}
                     <div className="mt-4 grid grid-cols-7 gap-2">
-                      {profile.checkin_calendar.days.map(d => {
+                      {(profile.checkin_calendar?.days ?? []).map(d => {
                         const shortDate = d.date.slice(5)
                         return (
                           <div
@@ -1007,11 +1007,11 @@ export default function MyPortalPage() {
                         去积分商城
                       </Button>
                     </div>
-                    {profile.active_perks.length === 0 ? (
+                    {(profile.active_perks ?? []).length === 0 ? (
                       <p className="mt-4 text-xs text-muted-foreground">暂无正在生效的限时特权。</p>
                     ) : (
                       <div className="mt-3.5 space-y-2.5">
-                        {profile.active_perks.map(perk => (
+                        {(profile.active_perks ?? []).map(perk => (
                           <div
                             key={perk.id}
                             className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-secondary/30 px-3.5 py-2.5 text-xs"
@@ -1158,9 +1158,9 @@ export default function MyPortalPage() {
                                 <span className="text-xs text-muted-foreground">积分</span>
                               </div>
 
-                              {item.features.length > 0 && (
+                              {(item.features ?? []).length > 0 && (
                                 <ul className="mt-3 space-y-1 border-t border-border/70 pt-3 text-xs text-muted-foreground">
-                                  {item.features.map((f, i) => (
+                                  {(item.features ?? []).map((f, i) => (
                                     <li key={i} className="flex items-start gap-1.5">
                                       <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-success" />
                                       <span>{f}</span>

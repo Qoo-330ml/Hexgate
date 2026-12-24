@@ -274,6 +274,54 @@ func TestPointsAndMyPortalEndToEnd(t *testing.T) {
 		t.Fatalf("user token must NOT access /api/admin/points/stats, got %d", w.Code)
 	}
 
+	// 3.5 Verify /api/my/* always serializes empty slices as [] (never JSON null) so /my never crashes on render.
+	assertJSONArray := func(endpoint, field string, raw json.RawMessage) {
+		t.Helper()
+		trimmed := strings.TrimSpace(string(raw))
+		if trimmed == "" || trimmed == "null" || !strings.HasPrefix(trimmed, "[") {
+			t.Fatalf("%s field %q must be JSON array, got %q", endpoint, field, trimmed)
+		}
+	}
+	wMe := reqJSON(http.MethodGet, "/api/my/me", aliceTok, nil)
+	if wMe.Code != http.StatusOK {
+		t.Fatalf("alice /api/my/me failed: %d %s", wMe.Code, wMe.Body.String())
+	}
+	var meEnv struct {
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(wMe.Body.Bytes(), &meEnv); err != nil {
+		t.Fatalf("unmarshal /api/my/me: %v", err)
+	}
+	assertJSONArray("/api/my/me", "groups", meEnv.Data["groups"])
+	assertJSONArray("/api/my/me", "active_perks", meEnv.Data["active_perks"])
+	var calObj map[string]json.RawMessage
+	if err := json.Unmarshal(meEnv.Data["checkin_calendar"], &calObj); err != nil {
+		t.Fatalf("unmarshal checkin_calendar: %v", err)
+	}
+	assertJSONArray("/api/my/me", "checkin_calendar.days", calObj["days"])
+
+	for _, ep := range []string{"/api/my/shop", "/api/my/transactions", "/api/my/invites", "/api/my/coupons/mine"} {
+		w := reqJSON(http.MethodGet, ep, aliceTok, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s failed: %d %s", ep, w.Code, w.Body.String())
+		}
+		var env map[string]json.RawMessage
+		if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+			t.Fatalf("unmarshal %s: %v", ep, err)
+		}
+		assertJSONArray(ep, "data", env["data"])
+	}
+	wOrders := reqJSON(http.MethodGet, "/api/my/orders", aliceTok, nil)
+	if wOrders.Code != http.StatusOK {
+		t.Fatalf("/api/my/orders failed: %d %s", wOrders.Code, wOrders.Body.String())
+	}
+	var ordersEnv map[string]json.RawMessage
+	if err := json.Unmarshal(wOrders.Body.Bytes(), &ordersEnv); err != nil {
+		t.Fatalf("unmarshal /api/my/orders: %v", err)
+	}
+	assertJSONArray("/api/my/orders", "cash_orders", ordersEnv["cash_orders"])
+	assertJSONArray("/api/my/orders", "redeem_orders", ordersEnv["redeem_orders"])
+
 	// 4. Alice checks in via /api/my/checkin.
 	if w := reqJSON(http.MethodPost, "/api/my/checkin", aliceTok, nil); w.Code != http.StatusOK {
 		t.Fatalf("alice checkin failed: %d %s", w.Code, w.Body.String())

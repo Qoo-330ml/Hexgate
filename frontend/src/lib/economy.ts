@@ -1,4 +1,5 @@
 import { apiFetch } from "@/lib/utils"
+import { normalizeMyPortalProfile, normalizeMyShopItems } from "@/pages/economyData"
 
 export const USER_TOKEN_STORAGE_KEY = "hexgate_user_token"
 
@@ -358,7 +359,7 @@ export async function loginMyPortal(username: string, password: string): Promise
 export async function fetchMyProfile(): Promise<MyPortalProfile> {
   const resp = await userApiFetch("/api/my/me")
   const data = await parseJSON<{ data: MyPortalProfile }>(resp)
-  return data.data
+  return normalizeMyPortalProfile(data?.data)
 }
 
 export async function doMyCheckin(): Promise<CheckinResult> {
@@ -370,7 +371,7 @@ export async function doMyCheckin(): Promise<CheckinResult> {
 export async function fetchMyShop(): Promise<MyShopItem[]> {
   const resp = await userApiFetch("/api/my/shop")
   const data = await parseJSON<{ data: MyShopItem[] }>(resp)
-  return data.data || []
+  return normalizeMyShopItems(data?.data)
 }
 
 export async function redeemMyShopItem(itemId: string): Promise<{
@@ -406,7 +407,18 @@ export async function fetchMyTransactions(params?: { page?: number; page_size?: 
   if (params?.page_size) qs.set("page_size", String(params.page_size))
   if (params?.type) qs.set("type", params.type)
   const resp = await userApiFetch(`/api/my/transactions?${qs.toString()}`)
-  return parseJSON(resp)
+  const payload = await parseJSON<{
+    data?: WalletTransaction[] | null
+    total?: number
+    page?: number
+    page_size?: number
+  }>(resp)
+  return {
+    data: Array.isArray(payload?.data) ? payload.data : [],
+    total: payload?.total || 0,
+    page: payload?.page || 1,
+    page_size: payload?.page_size || 20,
+  }
 }
 
 export async function fetchMyOrders(): Promise<{
@@ -414,7 +426,14 @@ export async function fetchMyOrders(): Promise<{
   redeem_orders: PointsRedeemOrder[]
 }> {
   const resp = await userApiFetch("/api/my/orders")
-  return parseJSON(resp)
+  const payload = await parseJSON<{
+    cash_orders?: MyCashOrder[] | null
+    redeem_orders?: PointsRedeemOrder[] | null
+  }>(resp)
+  return {
+    cash_orders: Array.isArray(payload?.cash_orders) ? payload.cash_orders : [],
+    redeem_orders: Array.isArray(payload?.redeem_orders) ? payload.redeem_orders : [],
+  }
 }
 
 export async function fetchMyInvites(): Promise<{
@@ -426,7 +445,22 @@ export async function fetchMyInvites(): Promise<{
   public_base_url: string
 }> {
   const resp = await userApiFetch("/api/my/invites")
-  return parseJSON(resp)
+  const payload = await parseJSON<{
+    data?: UserInviteSummary[] | null
+    total_rebate_granules?: number
+    invite_code_cost?: number
+    invite_code_account_days?: number
+    invite_first_pay_pct?: number
+    public_base_url?: string
+  }>(resp)
+  return {
+    data: Array.isArray(payload?.data) ? payload.data : [],
+    total_rebate_granules: payload?.total_rebate_granules || 0,
+    invite_code_cost: payload?.invite_code_cost || 0,
+    invite_code_account_days: payload?.invite_code_account_days || 0,
+    invite_first_pay_pct: payload?.invite_first_pay_pct || 0,
+    public_base_url: payload?.public_base_url || "",
+  }
 }
 
 export async function createMyInvite(): Promise<{
@@ -481,8 +515,8 @@ export async function createMyRedPacket(payload: {
 
 export async function fetchMyCoupons(): Promise<PointsCoupon[]> {
   const resp = await userApiFetch("/api/my/coupons/mine")
-  const data = await parseJSON<{ data: PointsCoupon[] }>(resp)
-  return data.data || []
+  const data = await parseJSON<{ data?: PointsCoupon[] | null }>(resp)
+  return Array.isArray(data?.data) ? data.data : []
 }
 
 // --- /api/admin/points/* Admin Client ---

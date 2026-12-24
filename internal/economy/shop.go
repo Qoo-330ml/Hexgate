@@ -19,9 +19,12 @@ func (s *Service) ListShopItems(ctx context.Context, includeDisabled bool) ([]da
 	if !includeDisabled {
 		q = q.Where("enabled = ?", true)
 	}
-	var items []database.PointsShopItem
+	items := make([]database.PointsShopItem, 0)
 	if err := q.Order("sort_order ASC, cost_granules ASC, id ASC").Find(&items).Error; err != nil {
 		return nil, err
+	}
+	if items == nil {
+		items = make([]database.PointsShopItem, 0)
 	}
 	return items, nil
 }

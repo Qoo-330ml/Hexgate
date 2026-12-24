@@ -7,6 +7,8 @@ import {
   deriveCouponStatus,
   formatGranulesDelta,
   getWalletTxTypeLabel,
+  normalizeMyPortalProfile,
+  normalizeMyShopItems,
 } from "./economyData.ts"
 
 test("computes grace progress and warning threshold accurately", () => {
@@ -52,4 +54,45 @@ test("formats deltas and transaction labels", () => {
   assert.equal(formatGranulesDelta(-15), "-15")
   assert.equal(getWalletTxTypeLabel("invite_rebate"), "邀请首单返利")
   assert.equal(getWalletTxTypeLabel("unknown_code"), "unknown_code")
+})
+
+test("normalizes null slices and missing nested objects in portal profile and shop items", () => {
+  const profile = normalizeMyPortalProfile({
+    emby_user_id: "u1",
+    emby_user_name: "alice",
+    groups: null as unknown as [],
+    active_perks: null as unknown as [],
+    checkin_calendar: null as unknown as undefined,
+    ban: null as unknown as undefined,
+    settings: null as unknown as undefined,
+  })
+  assert.deepEqual(profile.groups, [])
+  assert.deepEqual(profile.active_perks, [])
+  assert.deepEqual(profile.checkin_calendar.days, [])
+  assert.equal(profile.ban.active, false)
+  assert.equal(profile.settings.points_per_yuan, 10)
+
+  const shop = normalizeMyShopItems([
+    {
+      id: "s1",
+      name: "7天续费",
+      description: "",
+      item_type: "renew_days",
+      cost_granules: 80,
+      duration_days: 7,
+      ip_delta: 0,
+      group_id: "",
+      valid_days: 0,
+      stock: 0,
+      sold: 0,
+      remaining: -1,
+      sold_out: false,
+      per_user_limit: 0,
+      user_redeemed: 0,
+      badge: "",
+      features: null as unknown as string[],
+    },
+  ])
+  assert.deepEqual(shop[0].features, [])
+  assert.deepEqual(normalizeMyShopItems(null), [])
 })
