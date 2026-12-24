@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowDownUp,
+  ChevronLeft,
   Cloud,
   Eye,
   HardDrive,
@@ -22,23 +23,38 @@ import { usePolling } from "@/lib/usePolling"
 import { FileBrowserCard } from "./file-manager/FileBrowserCard"
 import { FileOperationMonitorDialog, FileOrganizeDialog } from "./file-manager/FileManagerDialogs"
 import { useFileManagerActions } from "./file-manager/useFileManagerActions"
-import type {
-  CloudStorageRoot,
-  FileSource,
-  ManagedFile,
-  OrganizerTask,
-  RapidTransferStatus,
-  RootResponse,
-  StorageKind,
+import {
+  resolveCloudStorageId,
+  type CloudStorageRoot,
+  type FileManagerTarget,
+  type FileSource,
+  type ManagedFile,
+  type OrganizerTask,
+  type RapidTransferStatus,
+  type RootResponse,
+  type StorageKind,
 } from "./file-manager/fileManagerUtils"
 
 const UploadContent = lazy(() => import("@/pages/Upload").then(mod => ({ default: mod.UploadContent })))
 
-export default function FileManagerPage() {
+export interface FileManagerPageProps {
+  embedded?: boolean
+  initialTarget?: FileManagerTarget | null
+  onBackToPool?: () => void
+  backLabel?: string
+}
+
+export default function FileManagerPage({
+  embedded = false,
+  initialTarget = null,
+  onBackToPool,
+  backLabel = "返回号池",
+}: FileManagerPageProps = {}) {
   const [roots, setRoots] = useState<RootResponse>({ local_roots: [], accounts_115: [] })
-  const [source, setSource] = useState<FileSource>("local")
+  const [rootsLoaded, setRootsLoaded] = useState(false)
+  const [source, setSource] = useState<FileSource>(() => initialTarget?.source ?? "local")
   const [root, setRoot] = useState("")
-  const [driverName, setDriverName] = useState("")
+  const [driverName, setDriverName] = useState(() => initialTarget?.driverName ?? "")
   const [path, setPath] = useState("")
   const [query, setQuery] = useState("")
   const [files, setFiles] = useState<ManagedFile[]>([])
@@ -49,6 +65,7 @@ export default function FileManagerPage() {
   const [selectedOrganizerTask, setSelectedOrganizerTask] = useState("")
   const [loading, setLoading] = useState(true)
   const loadFilesSeqRef = useRef(0)
+  const appliedTargetTokenRef = useRef<number | null>(null)
   const [cacheState, setCacheState] = useState<{ cached: boolean; updatedAt?: string } | null>(null)
   const [rapidStatus, setRapidStatus] = useState<RapidTransferStatus | null>(null)
   const [uploadMonitorOpen, setUploadMonitorOpen] = useState(false)
@@ -67,19 +84,43 @@ export default function FileManagerPage() {
           type: "115" as StorageKind,
         }))
     setRoots({ ...data, cloud_storages: cloudList })
+    setRootsLoaded(true)
     const firstLocal = data.local_roots?.[0]?.name || ""
-    const firstCloud = cloudList?.[0]?.id || ""
+    const matchedTargetId = initialTarget?.source === "cloud"
+      ? resolveCloudStorageId(cloudList, initialTarget)
+      : ""
+    const firstCloud = matchedTargetId || cloudList?.[0]?.id || ""
     setRoot(current => current || firstLocal)
     setDriverName(current => {
+      if (matchedTargetId) return matchedTargetId
       if (current && cloudList.some(item => item.id === current)) return current
       return firstCloud
     })
     if (!firstLocal && !firstCloud) {
       setLoading(false)
     }
-  }, [])
+  }, [initialTarget])
 
   const cloudStorages = useMemo<CloudStorageRoot[]>(() => roots.cloud_storages || [], [roots.cloud_storages])
+
+  useEffect(() => {
+    if (!initialTarget || !rootsLoaded) return
+    const token = initialTarget.token ?? 0
+    if (appliedTargetTokenRef.current === token) return
+    appliedTargetTokenRef.current = token
+    const nextSource: FileSource = initialTarget.source ?? "cloud"
+    setSource(nextSource)
+    setPath("")
+    setQuery("")
+    setSelected(new Set())
+    setCacheState(null)
+    if (nextSource === "cloud") {
+      const matched = resolveCloudStorageId(cloudStorages, initialTarget)
+      if (matched) {
+        setDriverName(matched)
+      }
+    }
+  }, [cloudStorages, initialTarget, rootsLoaded])
 
   const activeCloudStorage = useMemo(
     () => cloudStorages.find(item => item.id === driverName),
@@ -241,7 +282,23 @@ export default function FileManagerPage() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-[21px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">文件管理</h1>
+        {embedded ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {onBackToPool && (
+              <Button variant="outline" size="sm" className="rounded-full" onClick={onBackToPool}>
+                <ChevronLeft className="h-3.5 w-3.5" />
+                {backLabel}
+              </Button>
+            )}
+            {source === "cloud" && activeCloudStorage && (
+              <span className="text-xs text-muted-foreground">
+                当前目录：<strong className="font-semibold text-foreground">{activeCloudStorage.name}</strong>
+              </span>
+            )}
+          </div>
+        ) : (
+          <h1 className="text-[21px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">文件管理</h1>
+        )}
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="outline" size="sm" className="rounded-full" onClick={() => setLocalRootsOpen(true)}>
             <Settings className="h-3.5 w-3.5" />

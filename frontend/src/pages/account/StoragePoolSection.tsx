@@ -35,6 +35,7 @@ import {
   type StorageTestResult,
 } from "./storagePoolUtils"
 import type { EmbyUserAccount } from "./types"
+import type { FileManagerTarget } from "@/pages/file-manager/fileManagerUtils"
 
 export type { StoragePoolMeta, StoragePoolSectionHandle }
 
@@ -44,6 +45,7 @@ interface StoragePoolSectionProps {
   onChange: (next: PluginInstance[]) => void
   onNotify: (type: "success" | "error", text: string) => void
   onMetaChange?: (meta: StoragePoolMeta) => void
+  onOpenInstanceFiles?: (target: FileManagerTarget) => void
   ref?: Ref<StoragePoolSectionHandle>
 }
 
@@ -53,6 +55,7 @@ export default function StoragePoolSection({
   onChange,
   onNotify,
   onMetaChange,
+  onOpenInstanceFiles,
   ref,
 }: StoragePoolSectionProps) {
   const [descriptors, setDescriptors] = useState<PluginDescriptor[]>([])
@@ -475,7 +478,7 @@ export default function StoragePoolSection({
               </button>
             </div>
           </div>
-          <span className="text-[11px] text-muted-foreground">点击卡片「⚙」打开右侧抽屉编辑参数与宿主限流</span>
+          <span className="text-[11px] text-muted-foreground">点击卡片进入文件夹，点「⚙」编辑参数与宿主限流</span>
         </div>
 
         {instances.length === 0 ? (
@@ -510,6 +513,20 @@ export default function StoragePoolSection({
                   bindMenuOpen={bindMenuIndex === index}
                   popoverContainerRef={popoverContainerRef}
                   onOpenDrawer={subTab => setDrawerState({ index, subTab })}
+                  onOpenFiles={
+                    onOpenInstanceFiles
+                      ? () => {
+                          const instName = inst.name.trim()
+                          if (!instName) return
+                          onOpenInstanceFiles({
+                            source: "cloud",
+                            driverName: `storage:${instName}`,
+                            storageType: pType,
+                            name: instName,
+                          })
+                        }
+                      : undefined
+                  }
                   onTest={() => void testInstance(index)}
                   onToggleEnabled={v => updateField(index, "enabled", v)}
                   onRemove={() => removeInstance(index)}

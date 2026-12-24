@@ -20,6 +20,7 @@ import type { AccountInfoData } from "@/features/account/types"
 import type { CookieType, EmbyUserAccount, EmbyUserGroup, SignInResult } from "./types"
 import {
   classify115VipStatus,
+  extract115UserID,
   getBoundEmbyGroups,
   getBoundEmbyUsers,
   getCookieInfoKey,
@@ -31,6 +32,7 @@ import {
   type GuestPoolMode,
   type PoolCapacitySummary,
 } from "./cookieUtils"
+import type { FileManagerTarget } from "@/pages/file-manager/fileManagerUtils"
 import { formatSignInText } from "./format"
 import MainAccountCard from "./MainAccountCard"
 import GuestAccountRow from "./GuestAccountRow"
@@ -72,6 +74,7 @@ type Account115WorkspaceProps = {
   onAddEmbyGroupBinding: (indices: number[], groupID: string) => void
   onRemoveEmbyGroupBinding: (indices: number[], groupID: string) => void
   onSignInAll: () => void
+  onOpenAccountFiles?: (target: FileManagerTarget) => void
 }
 
 export function Account115Workspace({
@@ -109,6 +112,7 @@ export function Account115Workspace({
   onAddEmbyGroupBinding,
   onRemoveEmbyGroupBinding,
   onSignInAll,
+  onOpenAccountFiles,
 }: Account115WorkspaceProps) {
   const [directPopoverOpen, setDirectPopoverOpen] = useState(false)
   const [directTab, setDirectTab] = useState<"users" | "groups">("users")
@@ -233,7 +237,7 @@ export function Account115Workspace({
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-[13px] font-bold text-foreground">管理员主账号</h3>
               <span className="text-[11px] text-muted-foreground">
-                源盘直连与大转小秒传母源，支持多端轮询
+                源盘直连与大转小秒传母源，点击卡片可浏览文件夹
               </span>
             </div>
           </div>
@@ -247,6 +251,24 @@ export function Account115Workspace({
               onRefreshInfo={onRefreshMainInfo}
               onAddAndScan={onMainAddAndScan}
               onOpenCredentials={slotIdx => onOpenCredentials("main_cookies", 0, slotIdx ?? 0)}
+              onOpenFiles={
+                onOpenAccountFiles
+                  ? () => {
+                      const activeUID =
+                        (mainInfo?.user_id ? String(mainInfo.user_id).trim() : "") ||
+                        cookies.main_cookies.filter(isSlotActive).map(c => extract115UserID(c.cookie)).find(Boolean) ||
+                        cookies.main_cookies.map(c => extract115UserID(c.cookie)).find(Boolean) ||
+                        ""
+                      onOpenAccountFiles({
+                        source: "cloud",
+                        storageType: "115",
+                        role: "admin",
+                        uid: activeUID,
+                        name: cookies.main_cookies[0]?.name?.trim() || mainInfo?.user_name || "",
+                      })
+                    }
+                  : undefined
+              }
             />
           ) : (
             <div className="space-y-2 rounded-2xl border border-dashed border-border bg-card/60 p-5 text-center">
@@ -344,7 +366,7 @@ export function Account115Workspace({
           ) : (
             <div className="overflow-visible rounded-2xl border border-border/80 bg-card shadow-xs">
               {/* Compact Table Header (Container-aware) */}
-              <div className="hidden items-center gap-2 rounded-t-2xl border-b border-border/70 bg-muted/35 py-1.5 pl-3.5 pr-2.5 text-[10.5px] font-semibold text-muted-foreground @[560px]:grid @[560px]:grid-cols-[minmax(0,1.3fr)_minmax(108px,0.85fr)_minmax(0,1.55fr)_86px]">
+              <div className="hidden items-center gap-2 rounded-t-2xl border-b border-border/70 bg-muted/35 py-1.5 pl-3.5 pr-2.5 text-[10.5px] font-semibold text-muted-foreground @[560px]:grid @[560px]:grid-cols-[minmax(0,1.3fr)_minmax(108px,0.85fr)_minmax(0,1.55fr)_112px]">
                 <span>小号与 VIP 门禁状态</span>
                 <span>可用空间</span>
                 <span>归属池范围与 Emby 绑定（P1–P3）</span>
@@ -353,6 +375,8 @@ export function Account115Workspace({
               <div className="divide-y divide-border/70">
                 {filteredGuestGroups.map(({ group, displayOrder, info }) => {
                   const loading = group.indices.some(idx => Boolean(loadingCookieInfo[getCookieInfoKey("guest_cookies", idx)]))
+                  const guestUid = group.uid || (info?.user_id ? String(info.user_id).trim() : "")
+                  const guestName = group.slots[0]?.entry?.name?.trim() || info?.user_name || ""
                   return (
                     <GuestAccountRow
                       key={group.key}
@@ -374,6 +398,18 @@ export function Account115Workspace({
                       onRefreshInfo={onRefreshGuestInfo}
                       onQrScanReplace={onGuestQrScanReplace}
                       onOpenCredentials={(primaryIdx, expandedIdx) => onOpenCredentials("guest_cookies", primaryIdx, expandedIdx)}
+                      onOpenFiles={
+                        onOpenAccountFiles
+                          ? () =>
+                              onOpenAccountFiles({
+                                source: "cloud",
+                                storageType: "115",
+                                role: "guest",
+                                uid: guestUid,
+                                name: guestName,
+                              })
+                          : undefined
+                      }
                       onRemoveGroup={onRemoveGuestGroup}
                     />
                   )

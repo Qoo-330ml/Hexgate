@@ -1,6 +1,6 @@
 export type FileSource = "local" | "cloud"
 
-export type StorageKind = "115" | "webdav" | "openlist"
+export type StorageKind = "115" | "webdav" | "openlist" | string
 
 export type CloudStorageRoot = {
   id: string
@@ -8,7 +8,88 @@ export type CloudStorageRoot = {
   driver_name?: string
   type: StorageKind
   role?: "admin" | "guest"
+  uid?: string
+  aliases?: string[]
   base_url?: string
+}
+
+export type FileManagerTarget = {
+  source?: FileSource
+  driverName?: string
+  storageType?: string
+  role?: "admin" | "guest"
+  uid?: string
+  name?: string
+  label?: string
+  token?: number
+}
+
+export function resolveCloudStorageId(
+  cloudList: CloudStorageRoot[],
+  target?: FileManagerTarget | null,
+): string {
+  if (!target || cloudList.length === 0) return ""
+  const trim = (v?: string) => (v || "").trim()
+  const reqDriver = trim(target.driverName)
+  const reqUid = trim(target.uid)
+  const reqName = trim(target.name)
+  const reqType = trim(target.storageType).toLowerCase()
+
+  if (reqDriver) {
+    const exact = cloudList.find(item => item.id === reqDriver)
+    if (exact) return exact.id
+  }
+
+  const is115 = reqType === "115" || Boolean(target.role) || Boolean(reqUid)
+  if (is115) {
+    const list115 = cloudList.filter(item => String(item.type).toLowerCase() === "115")
+    if (reqUid && target.role) {
+      const m = list115.find(item => trim(item.uid) === reqUid && item.role === target.role)
+      if (m) return m.id
+    }
+    if (reqUid) {
+      const m = list115.find(item => trim(item.uid) === reqUid)
+      if (m) return m.id
+    }
+    if (reqName && target.role) {
+      const m = list115.find(
+        item =>
+          item.role === target.role &&
+          (trim(item.name) === reqName || (item.aliases ?? []).some(a => trim(a) === reqName)),
+      )
+      if (m) return m.id
+    }
+    if (reqName) {
+      const m = list115.find(
+        item => trim(item.name) === reqName || (item.aliases ?? []).some(a => trim(a) === reqName),
+      )
+      if (m) return m.id
+    }
+    if (target.role === "admin") {
+      const m = list115.find(item => item.role === "admin")
+      if (m) return m.id
+    }
+  }
+
+  if (reqName) {
+    const storageId = `storage:${reqName}`
+    const byStorageId = cloudList.find(item => item.id === storageId)
+    if (byStorageId) return byStorageId.id
+    const byTypeAndName = reqType
+      ? cloudList.find(
+          item =>
+            String(item.type).toLowerCase() === reqType &&
+            (trim(item.name) === reqName || trim(item.driver_name) === reqName),
+        )
+      : undefined
+    if (byTypeAndName) return byTypeAndName.id
+    const byName = cloudList.find(
+      item => trim(item.name) === reqName || trim(item.driver_name) === reqName,
+    )
+    if (byName) return byName.id
+  }
+
+  return ""
 }
 
 export type ManagedFile = {

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useSearchParams } from "react-router-dom"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { useToast } from "@/lib/toast"
 import { apiFetch } from "@/lib/utils"
@@ -15,15 +16,24 @@ import {
 import { useAutoSave } from "@/lib/autoSave"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
 import { defaultConfigLocal, sanitizeConfig } from "@/features/account/accountUtils"
+import type { FileManagerTarget } from "@/pages/file-manager/fileManagerUtils"
 import type { CookieType, EmbyUserAccount, EmbyUserGroup } from "./account/types"
 import { isSlotActive } from "./account/cookieUtils"
 import { useAccountCookies } from "./account/useAccountCookies"
-import { AccountPoolToolbar } from "./account/AccountPoolToolbar"
+import { AccountPoolToolbar, type StoragePoolTab } from "./account/AccountPoolToolbar"
 import { Account115Workspace, type GuestFilter } from "./account/Account115Workspace"
 import QrScanModal, { type QrScanModalHandle } from "./account/QrScanModal"
 import CredentialsDialog, { type CredentialsDialogHandle } from "./account/CredentialsDialog"
 import TransferRouteSimulatorDrawer from "./account/TransferRouteSimulatorDrawer"
 import StoragePoolSection, { type StoragePoolMeta, type StoragePoolSectionHandle } from "./account/StoragePoolSection"
+
+const FileManagerPage = lazy(() => import("@/pages/FileManager"))
+
+function parsePoolTab(raw: string | null | undefined): StoragePoolTab {
+  if (raw === "storages") return "storages"
+  if (raw === "files") return "files"
+  return "115"
+}
 
 export default function AccountPage({ embedded = false }: { embedded?: boolean } = {}) {
   const [config, setConfig] = useState<ConfigData>(defaultConfigLocal)
@@ -33,11 +43,51 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
   const credentialsRef = useRef<CredentialsDialogHandle>(null)
   const storagePoolRef = useRef<StoragePoolSectionHandle>(null)
 
+  const [searchParams, setSearchParams] = useSearchParams()
   const [embyUsers, setEmbyUsers] = useState<EmbyUserAccount[]>([])
   const [embyGroups, setEmbyGroups] = useState<EmbyUserGroup[]>([])
   const [simulatorOpen, setSimulatorOpen] = useState(false)
-  const [activePoolTab, setActivePoolTab] = useState<"115" | "storages">("115")
+  const [activePoolTab, setActivePoolTab] = useState<StoragePoolTab>(() => parsePoolTab(searchParams.get("tab")))
+  const [fileTarget, setFileTarget] = useState<FileManagerTarget | null>(null)
+  const [fileReturnTab, setFileReturnTab] = useState<"115" | "storages" | null>(null)
   const [guestFilter, setGuestFilter] = useState<GuestFilter>("all")
+
+  useEffect(() => {
+    const paramTab = searchParams.get("tab")
+    if (paramTab) {
+      setActivePoolTab(parsePoolTab(paramTab))
+    }
+  }, [searchParams])
+
+  const handlePoolTabChange = useCallback((next: StoragePoolTab) => {
+    setActivePoolTab(next)
+    if (next !== "files") {
+      setFileReturnTab(null)
+    }
+    setSearchParams(
+      prev => {
+        const nextParams = new URLSearchParams(prev)
+        if (next === "115") nextParams.delete("tab")
+        else nextParams.set("tab", next)
+        return nextParams
+      },
+      { replace: true },
+    )
+  }, [setSearchParams])
+
+  const openAccountFiles = useCallback((target: FileManagerTarget, fromTab: "115" | "storages") => {
+    setFileTarget({ ...target, source: target.source ?? "cloud", token: Date.now() })
+    setFileReturnTab(fromTab)
+    setActivePoolTab("files")
+    setSearchParams(
+      prev => {
+        const nextParams = new URLSearchParams(prev)
+        nextParams.set("tab", "files")
+        return nextParams
+      },
+      { replace: true },
+    )
+  }, [setSearchParams])
   const [storageMeta, setStorageMeta] = useState<StoragePoolMeta>({
     availablePlugins: [],
     runningDrivers: 0,
@@ -232,7 +282,7 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
           embedded={embedded}
           autoSaveStatus={autoSaveStatus}
           activePoolTab={activePoolTab}
-          onTabChange={setActivePoolTab}
+          onTabChange={handlePoolTabChange}
           active115AccountCount={poolSummary.activeAccountCount}
           pluginCount={pluginCount}
           mainOnlineCount={mainOnlineCount}
@@ -297,8 +347,9 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
             onAddEmbyGroupBinding={addGuestBoundGroup}
             onRemoveEmbyGroupBinding={removeGuestBoundGroup}
             onSignInAll={() => void handleSignInAll()}
+            onOpenAccountFiles={target => openAccountFiles(target, "115")}
           />
-        ) : (
+        ) : activePoolTab === "storages" ? (
           <StoragePoolSection
             ref={storagePoolRef}
             instances={storagePluginInstances}
@@ -306,7 +357,24 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
             onChange={updatePluginInstances}
             onNotify={showMsg}
             onMetaChange={setStorageMeta}
+            onOpenInstanceFiles={target => openAccountFiles(target, "storages")}
           />
+        ) : (
+          <Suspense
+            fallback={
+              <div className="animate-pulse space-y-4">
+                <div className="h-10 w-64 rounded-xl bg-muted" />
+                <div className="h-[340px] rounded-2xl border border-border bg-card" />
+              </div>
+            }
+          >
+            <FileManagerPage
+              embedded
+              initialTarget={fileTarget}
+              onBackToPool={fileReturnTab ? () => handlePoolTabChange(fileReturnTab) : undefined}
+              backLabel={fileReturnTab === "storages" ? "返回网盘插件" : "返回 115 号池"}
+            />
+          </Suspense>
         )}
 
         <QrScanModal ref={qrScanRef} onCookieReady={handleCookieReady} />

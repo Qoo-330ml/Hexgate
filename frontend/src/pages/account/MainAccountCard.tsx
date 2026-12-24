@@ -3,10 +3,11 @@
  * 避免重复渲染多张相同容量的主账号大卡，底部以紧凑标签条直显各端状态与快速入口。
  */
 import { memo, useState } from "react"
-import { AlertTriangle, Loader2, Plus, QrCode, RefreshCw, Settings } from "lucide-react"
+import { AlertTriangle, FolderOpen, Loader2, Plus, QrCode, RefreshCw, Settings } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { formatSize, type CookieEntry } from "@/lib/config"
 import type { AccountInfoData } from "@/features/account/types"
+import { shouldIgnoreCardClick } from "./cardClickUtils"
 import {
   detectDistinctCookieUIDs,
   detectDuplicateSSOEntConflicts,
@@ -25,6 +26,7 @@ type MainAccountCardProps = {
   onRefreshInfo: () => void
   onAddAndScan: () => void
   onOpenCredentials: (expandedIndex?: number) => void
+  onOpenFiles?: () => void
 }
 
 function formatVipExpire(expire: number): string | null {
@@ -43,6 +45,7 @@ const MainAccountCard = memo(function MainAccountCard({
   onRefreshInfo,
   onAddAndScan,
   onOpenCredentials,
+  onOpenFiles,
 }: MainAccountCardProps) {
   const [editingName, setEditingName] = useState(false)
   const [draftName, setDraftName] = useState("")
@@ -75,7 +78,18 @@ const MainAccountCard = memo(function MainAccountCard({
   }
 
   return (
-    <div className="overflow-hidden rounded-2xl border border-border/80 bg-card shadow-xs transition-all hover:border-border">
+    <div
+      onClick={e => {
+        if (!hasAnyCookie || !onOpenFiles || editingName) return
+        if (shouldIgnoreCardClick(e.target, e.currentTarget)) return
+        onOpenFiles()
+      }}
+      className={`overflow-hidden rounded-2xl border border-border/80 bg-card shadow-xs transition-all ${
+        hasAnyCookie && onOpenFiles
+          ? "cursor-pointer hover:border-primary/45 hover:shadow-sm"
+          : "hover:border-border"
+      }`}
+    >
       <div className="space-y-2.5 px-3.5 py-3">
         {/* Top Row: Identity + Quick Actions (never clipped) */}
         <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -143,6 +157,11 @@ const MainAccountCard = memo(function MainAccountCard({
 
           {/* Quick Actions */}
           <div className="flex shrink-0 items-center gap-1.5">
+            {hasAnyCookie && onOpenFiles && (
+              <Button variant="ghost" size="icon-sm" onClick={onOpenFiles} title="浏览主账号文件夹" className="h-7 w-7 text-muted-foreground hover:text-primary">
+                <FolderOpen className="h-3.5 w-3.5" />
+              </Button>
+            )}
             {hasAnyCookie && (
               <Button variant="ghost" size="icon-sm" onClick={onRefreshInfo} disabled={loading} title="刷新主账号容量" className="h-7 w-7">
                 {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}

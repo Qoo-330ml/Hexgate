@@ -2,6 +2,7 @@ import type { RefObject } from "react"
 import {
   AppWindow,
   CheckCircle2,
+  FolderOpen,
   KeyRound,
   Loader2,
   Play,
@@ -13,6 +14,7 @@ import {
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
+import { shouldIgnoreCardClick } from "./cardClickUtils"
 import {
   defaultPluginHostPolicy,
   normalizePluginType,
@@ -46,6 +48,7 @@ interface StorageInstanceCardProps {
   bindMenuOpen: boolean
   popoverContainerRef: RefObject<HTMLDivElement | null>
   onOpenDrawer: (subTab: "config" | "policy") => void
+  onOpenFiles?: () => void
   onTest: () => void
   onToggleEnabled: (enabled: boolean) => void
   onRemove: () => void
@@ -71,6 +74,7 @@ export default function StorageInstanceCard({
   bindMenuOpen,
   popoverContainerRef,
   onOpenDrawer,
+  onOpenFiles,
   onTest,
   onToggleEnabled,
   onRemove,
@@ -105,15 +109,26 @@ export default function StorageInstanceCard({
       ? "bg-warning/12 text-warning"
       : "bg-primary/10 text-primary"
 
+  const canOpenFiles = Boolean(onOpenFiles && inst.enabled && !isUnconfigured && inst.name?.trim())
+
   return (
     <div
+      onClick={e => {
+        if (!onOpenFiles) return
+        if (shouldIgnoreCardClick(e.target, e.currentTarget)) return
+        if (canOpenFiles) {
+          onOpenFiles()
+        } else {
+          onOpenDrawer("config")
+        }
+      }}
       className={`relative flex flex-col gap-2.5 rounded-2xl border p-3 transition-all ${
         !inst.enabled
           ? "border-destructive/35 bg-destructive/5"
           : isUnconfigured
             ? "border-dashed border-border bg-muted/20"
-            : "border-border/80 bg-card shadow-xs hover:border-border hover:shadow-sm"
-      }`}
+            : "border-border/80 bg-card shadow-xs hover:border-primary/45 hover:shadow-sm"
+      } ${onOpenFiles ? "cursor-pointer" : ""}`}
     >
       {/* Row 1: Identity + Status + Quick Actions */}
       <div className="flex items-start justify-between gap-2">
@@ -123,14 +138,12 @@ export default function StorageInstanceCard({
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => onOpenDrawer("config")}
-                className="-ml-1 max-w-[165px] truncate rounded px-1 text-left text-[13.5px] font-semibold text-foreground transition-colors hover:bg-muted/70"
-                title="点击打开配置抽屉"
+              <span
+                className="max-w-[165px] truncate text-left text-[13.5px] font-semibold text-foreground"
+                title={canOpenFiles ? "点击卡片进入文件夹" : "点击完成配置"}
               >
                 {inst.name || `插件实例 #${index + 1}`}
-              </button>
+              </span>
               <span className="inline-flex h-[17px] items-center rounded-full bg-muted px-1.5 font-mono text-[10px] font-medium text-muted-foreground">
                 {manifest.display_name || pType}
               </span>
@@ -166,6 +179,17 @@ export default function StorageInstanceCard({
         </div>
 
         <div className="flex shrink-0 items-center gap-1 sm:gap-0.5">
+          {canOpenFiles && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              className="h-7 w-7 text-muted-foreground hover:text-primary sm:h-6 sm:w-6"
+              title="浏览该存储文件夹"
+              onClick={onOpenFiles}
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="icon-sm"
@@ -331,7 +355,7 @@ export default function StorageInstanceCard({
           </button>
 
           {bindMenuOpen && (
-            <div className="absolute bottom-full left-0 z-30 mb-1.5 w-44 max-w-[calc(100vw-3rem)] rounded-xl border border-border bg-card p-1.5 shadow-xl sm:right-0 sm:left-auto">
+            <div data-stop-card-click="true" className="absolute bottom-full left-0 z-30 mb-1.5 w-44 max-w-[calc(100vw-3rem)] rounded-xl border border-border bg-card p-1.5 shadow-xl sm:right-0 sm:left-auto">
               {availableUsers.length > 0 ? (
                 <div className="flex max-h-48 flex-col gap-0.5 overflow-y-auto">
                   {availableUsers.map(u => {

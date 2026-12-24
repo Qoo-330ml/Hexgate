@@ -7,6 +7,7 @@
 import { memo, useEffect, useRef, useState } from "react"
 import {
   AlertTriangle,
+  FolderOpen,
   Loader2,
   Plus,
   QrCode,
@@ -22,6 +23,7 @@ import { Button } from "@/components/ui/button"
 import { formatSize, type CookieEntry } from "@/lib/config"
 import type { AccountInfoData } from "@/features/account/types"
 import type { EmbyUserAccount, EmbyUserGroup } from "./types"
+import { shouldIgnoreCardClick } from "./cardClickUtils"
 import {
   classify115VipStatus,
   getBoundEmbyGroups,
@@ -54,6 +56,7 @@ type GuestAccountRowProps = {
   onRefreshInfo: (index: number) => void
   onQrScanReplace: (index: number) => void
   onOpenCredentials: (primaryIndex: number, expandedIndex?: number) => void
+  onOpenFiles?: () => void
   onRemoveGroup: (indices: number[]) => void
 }
 
@@ -76,6 +79,7 @@ const GuestAccountRow = memo(function GuestAccountRow({
   onRefreshInfo,
   onQrScanReplace,
   onOpenCredentials,
+  onOpenFiles,
   onRemoveGroup,
 }: GuestAccountRowProps) {
   const [editingName, setEditingName] = useState(false)
@@ -155,9 +159,14 @@ const GuestAccountRow = memo(function GuestAccountRow({
 
   return (
     <div
-      className={`group relative grid grid-cols-1 items-center gap-2 py-2.5 pl-3.5 pr-2.5 transition-colors last:rounded-b-2xl hover:bg-muted/25 @[560px]:grid-cols-[minmax(0,1.3fr)_minmax(108px,0.85fr)_minmax(0,1.55fr)_86px] ${
+      onClick={e => {
+        if (!hasAnyCookie || !onOpenFiles || editingName || confirmDelete) return
+        if (shouldIgnoreCardClick(e.target, e.currentTarget)) return
+        onOpenFiles()
+      }}
+      className={`group relative grid grid-cols-1 items-center gap-2 py-2.5 pl-3.5 pr-2.5 transition-colors last:rounded-b-2xl hover:bg-muted/25 @[560px]:grid-cols-[minmax(0,1.3fr)_minmax(108px,0.85fr)_minmax(0,1.55fr)_112px] ${
         !vip.playable ? "bg-destructive/[0.025]" : ""
-      }`}
+      } ${hasAnyCookie && onOpenFiles ? "cursor-pointer" : ""}`}
     >
       {/* Left Floating Rounded Status Accent Pill */}
       <span className={`absolute inset-y-2 left-1 w-[3px] rounded-full ${accentBarClass}`} />
@@ -359,7 +368,7 @@ const GuestAccountRow = memo(function GuestAccountRow({
               </button>
 
               {poolGroupPopoverOpen && (
-                <div className="absolute left-0 top-6 z-30 w-48 rounded-xl border border-border bg-popover p-1.5 shadow-lg">
+                <div data-stop-card-click="true" className="absolute left-0 top-6 z-30 w-48 rounded-xl border border-border bg-popover p-1.5 shadow-lg">
                   <div className="px-2 py-1 text-[10.5px] font-semibold text-muted-foreground">
                     添加公共池可见用户组
                   </div>
@@ -449,7 +458,7 @@ const GuestAccountRow = memo(function GuestAccountRow({
           </button>
 
           {bindPopoverOpen && (
-            <div className="absolute left-0 top-6 z-30 w-56 rounded-xl border border-border bg-popover p-1.5 shadow-lg">
+            <div data-stop-card-click="true" className="absolute left-0 top-6 z-30 w-56 rounded-xl border border-border bg-popover p-1.5 shadow-lg">
               <div className="mb-1.5 grid grid-cols-2 gap-1 rounded-lg bg-muted/60 p-0.5 text-[11px] font-medium">
                 <button
                   type="button"
@@ -531,8 +540,8 @@ const GuestAccountRow = memo(function GuestAccountRow({
         </div>
       </div>
 
-      {/* Col 4: Compact Actions (strictly within 86px track) */}
-      <div className="flex w-full shrink-0 items-center justify-end gap-0.5 @[560px]:w-[86px]">
+      {/* Col 4: Compact Actions (strictly within 112px track) */}
+      <div className="flex w-full shrink-0 items-center justify-end gap-0.5 @[560px]:w-[112px]">
         {confirmDelete ? (
           <div className="flex items-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-1.5 py-0.5">
             <button
@@ -552,6 +561,17 @@ const GuestAccountRow = memo(function GuestAccountRow({
           </div>
         ) : (
           <>
+            {hasAnyCookie && onOpenFiles && (
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                onClick={onOpenFiles}
+                title="浏览该账号文件夹"
+                className="h-7 w-7 text-muted-foreground hover:text-primary"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+              </Button>
+            )}
             {hasAnyCookie && (
               <Button
                 variant="ghost"

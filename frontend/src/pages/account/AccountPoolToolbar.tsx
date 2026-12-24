@@ -1,16 +1,18 @@
 import { useEffect, useRef, useState } from "react"
-import { ChevronDown, Loader2, LogIn, Play, PlugZap, Plus, RefreshCw } from "lucide-react"
+import { ChevronDown, FolderOpen, Loader2, LogIn, Play, PlugZap, Plus, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { SegmentedControl } from "@/components/ui/segmented-control"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
 import type { AutoSaveStatus as AutoSaveStatusValue } from "@/lib/autoSave"
 import type { StoragePoolMeta } from "./StoragePoolSection"
 
+export type StoragePoolTab = "115" | "storages" | "files"
+
 type AccountPoolToolbarProps = {
   embedded: boolean
   autoSaveStatus: AutoSaveStatusValue
-  activePoolTab: "115" | "storages"
-  onTabChange: (tab: "115" | "storages") => void
+  activePoolTab: StoragePoolTab
+  onTabChange: (tab: StoragePoolTab) => void
   active115AccountCount: number
   pluginCount: number
   mainOnlineCount: number
@@ -79,9 +81,18 @@ export function AccountPoolToolbar({
           options={[
             { value: "115", label: `115 网盘号池 (${active115AccountCount})` },
             { value: "storages", label: `网盘插件中心 (${pluginCount})` },
+            {
+              value: "files",
+              label: (
+                <span className="inline-flex items-center gap-1.5">
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  文件管理
+                </span>
+              ),
+            },
           ]}
           onChange={v => {
-            onTabChange(v as "115" | "storages")
+            onTabChange(v as StoragePoolTab)
             setAddPluginMenuOpen(false)
           }}
         />
@@ -101,7 +112,7 @@ export function AccountPoolToolbar({
               <span className="hidden md:inline">·</span>
               <span className="hidden md:inline">槽位 <strong className="font-semibold text-foreground">{onlineSlotCount}/{totalSlotCount}</strong></span>
             </>
-          ) : (
+          ) : activePoolTab === "storages" ? (
             <>
               <span>在线驱动 <strong className="font-semibold text-foreground">{storageMeta.runningDrivers}/{storageMeta.totalDrivers}</strong></span>
               <span>·</span>
@@ -109,6 +120,8 @@ export function AccountPoolToolbar({
               <span>·</span>
               <span>已测通 <strong className="font-semibold text-foreground">{storageMeta.connectedCount}</strong></span>
             </>
+          ) : (
+            <span>本地目录与各网盘账号文件浏览、整理与跨账号复制</span>
           )}
         </div>
       </div>
@@ -155,7 +168,7 @@ export function AccountPoolToolbar({
               添加小号
             </Button>
           </>
-        ) : (
+        ) : activePoolTab === "storages" ? (
           <>
             <Button
               variant="outline"
@@ -202,7 +215,7 @@ export function AccountPoolToolbar({
               )}
             </div>
           </>
-        )}
+        ) : null}
       </div>
     </section>
   )
