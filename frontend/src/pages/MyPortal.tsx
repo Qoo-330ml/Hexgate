@@ -512,8 +512,8 @@ export default function MyPortalPage() {
       <header className="hg-glass sticky top-0 z-30 border-b border-border/80">
         <div className="mx-auto flex h-14 w-full max-w-[1120px] items-center justify-between gap-3 px-4 sm:px-6">
           <div className="flex items-center gap-2.5">
-            <span className="flex h-7.5 w-7.5 items-center justify-center rounded-[9px] bg-gradient-to-br from-[var(--mdy-accent)] to-[#6d5dfc] text-white shadow-[0_4px_14px_color-mix(in_srgb,var(--mdy-accent)_30%,transparent)]">
-              <HexgateLogo className="h-[16px] w-[16px] text-white" />
+            <span className="flex h-7.5 w-7.5 items-center justify-center rounded-[9px] bg-primary text-primary-foreground shadow-xs">
+              <HexgateLogo className="h-[16px] w-[16px] text-primary-foreground" />
             </span>
             <span className="text-[15px] font-bold tracking-[-0.025em]">Hexgate</span>
             <span className="hidden sm:inline text-xs text-muted-foreground border-l border-border pl-2.5">

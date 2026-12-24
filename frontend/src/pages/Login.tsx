@@ -113,12 +113,12 @@ export default function LoginPage() {
         {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
       </button>
 
-      <div className="hg-glass mdy-page-enter w-full max-w-[408px] overflow-hidden rounded-[26px] border border-[var(--hg-hairline-strong)] p-7 sm:p-8 shadow-[var(--hg-shadow-elevated)]">
+      <div className="mdy-page-enter w-full max-w-[404px] overflow-hidden rounded-[22px] border border-border bg-[var(--hg-settings-group)] p-7 sm:p-8 shadow-[var(--hg-shadow-elevated)]">
         <div className="text-center">
-          <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-[18px] bg-gradient-to-br from-[var(--mdy-accent)] to-[#6d5dfc] text-white shadow-[0_10px_28px_color-mix(in_srgb,var(--mdy-accent)_36%,transparent)]">
-            <HexgateLogo className="h-7 w-7 text-white" />
+          <span className="mx-auto flex h-13 w-13 items-center justify-center rounded-[15px] bg-primary text-primary-foreground">
+            <HexgateLogo className="h-6.5 w-6.5 text-primary-foreground" />
           </span>
-          <h1 className="mt-5 text-[23px] font-bold tracking-[-0.03em] text-foreground">
+          <h1 className="mt-5 text-[24px] font-bold tracking-[-0.035em] text-foreground">
             登录 Hexgate
           </h1>
           <p className="mt-1.5 text-[13px] text-muted-foreground">
@@ -132,7 +132,7 @@ export default function LoginPage() {
         <div
           role="tablist"
           aria-label="选择登录身份"
-          className="mt-6 grid grid-cols-2 gap-1 rounded-2xl border border-border/80 bg-secondary/70 p-1"
+          className="mt-6 grid grid-cols-2 gap-1 rounded-[12px] bg-secondary/90 p-1"
         >
           <button
             type="button"

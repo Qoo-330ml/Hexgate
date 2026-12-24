@@ -124,11 +124,11 @@ export default function SubscriptionCardsGrid({
               }}
               className="group flex flex-col cursor-pointer"
             >
-              {/* 2:3 Cinematic Poster Container */}
+              {/* 2:3 Apple Editorial Poster Container */}
               <div
                 className={cn(
-                  "relative aspect-[2/3] w-full overflow-hidden rounded-[15px] border bg-muted shadow-[0_8px_22px_rgba(0,0,0,0.18)] transition-all duration-200 group-hover:-translate-y-1 group-hover:shadow-[0_14px_30px_rgba(0,0,0,0.28)]",
-                  isSelected ? "border-primary ring-2 ring-primary/40" : "border-border group-hover:border-[var(--hg-hairline-strong)]",
+                  "hg-poster-frame relative aspect-[2/3] w-full overflow-hidden rounded-[12px] bg-secondary transition-transform duration-200 group-hover:-translate-y-0.5",
+                  isSelected && "ring-2 ring-primary ring-offset-2 ring-offset-background",
                 )}
               >
                 {sub.poster_path ? (
@@ -137,17 +137,17 @@ export default function SubscriptionCardsGrid({
                     alt={sub.title}
                     loading="lazy"
                     decoding="async"
-                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                   />
                 ) : (
-                  <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-[var(--mdy-accent)]/25 to-[#6d5dfc]/25 p-4 text-center text-muted-foreground">
-                    {sub.kind === "movie" ? <Film className="h-7 w-7 opacity-75" /> : <Tv className="h-7 w-7 opacity-75" />}
-                    <span className="line-clamp-2 text-xs font-semibold text-foreground/85">{sub.title}</span>
+                  <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-secondary p-4 text-center text-muted-foreground">
+                    {sub.kind === "movie" ? <Film className="h-7 w-7 opacity-60" /> : <Tv className="h-7 w-7 opacity-60" />}
+                    <span className="line-clamp-3 break-words text-xs font-semibold text-foreground/80">{sub.title}</span>
                   </div>
                 )}
 
                 {/* Top Frosted Badges */}
-                <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded-full border border-white/15 bg-black/55 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
+                <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded-full bg-black/55 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
                   <span className={cn("h-1.5 w-1.5 rounded-full", stMeta.dotClass)} />
                   {stMeta.label}
                 </span>
@@ -160,7 +160,7 @@ export default function SubscriptionCardsGrid({
                     className="pointer-events-none absolute right-2 top-2 h-4.5 w-4.5 accent-primary"
                   />
                 ) : (
-                  <span className="absolute right-2 top-2 rounded-full border border-white/15 bg-black/55 px-2 py-0.5 font-mono text-[10px] font-semibold text-white/95 tabular-nums backdrop-blur-md">
+                  <span className="absolute right-2 top-2 rounded-full bg-black/55 px-2 py-0.5 font-mono text-[10px] font-semibold text-white/95 tabular-nums backdrop-blur-md">
                     {sub.fulfilled_units}/{sub.total_units}
                   </span>
                 )}
@@ -176,7 +176,7 @@ export default function SubscriptionCardsGrid({
                       title={isSearching ? "后台搜源中..." : "立即搜源"}
                       disabled={isSearching}
                       onClick={() => onSearchNow(sub)}
-                      className="flex h-8 w-8 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-[var(--mdy-btn-primary)] cursor-pointer"
+                      className="flex h-8 w-8 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-primary cursor-pointer"
                     >
                       <Zap className={cn("h-3.5 w-3.5", isSearching && "animate-pulse")} />
                     </button>
@@ -199,17 +199,17 @@ export default function SubscriptionCardsGrid({
                   </div>
                 )}
 
-                {/* Bottom Scrim + Live Hint + Progress Bar */}
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-2.5 pb-2.5 pt-8">
+                {/* Bottom Scrim + Live Hint + Clean Progress Bar */}
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/40 to-transparent px-2.5 pb-2.5 pt-8">
                   {liveHint && (
-                    <div className="mb-1.5 truncate text-[10.5px] font-medium text-white/95 drop-shadow-xs">
+                    <div className="mb-1.5 truncate text-[10.5px] font-medium text-white/95">
                       {liveHint}
                     </div>
                   )}
                   <div className="flex h-1 w-full gap-[1px] overflow-hidden rounded-full bg-white/25">
                     {donePct > 0 && (
                       <div
-                        className="h-full rounded-full bg-gradient-to-r from-[var(--mdy-accent)] to-emerald-400 transition-all duration-300"
+                        className="h-full rounded-full bg-white transition-all duration-300"
                         style={{ width: `${donePct}%` }}
                       />
                     )}
@@ -223,13 +223,13 @@ export default function SubscriptionCardsGrid({
                 </div>
               </div>
 
-              {/* Poster Caption */}
+              {/* Poster Caption — 2-line wrap prevents harsh clipping on long media titles */}
               <div className="mt-2 min-w-0 px-0.5">
-                <h3 className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-foreground" title={sub.title}>
+                <h3 className="line-clamp-2 break-words text-[13.5px] font-semibold leading-[1.35] tracking-[-0.015em] text-foreground" title={sub.title}>
                   {sub.title}
                 </h3>
                 <div className="mt-0.5 flex items-center justify-between gap-1.5 text-[11px] text-muted-foreground tabular-nums">
-                  <span className="truncate" title={formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}>
+                  <span className="min-w-0 truncate" title={formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}>
                     {sub.year > 0 ? `${sub.year} · ` : ""}
                     {formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}
                   </span>
@@ -244,7 +244,7 @@ export default function SubscriptionCardsGrid({
   }
 
   return (
-    <div className="grid gap-3.5 md:grid-cols-2 xl:grid-cols-3">
+    <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
       {subscriptions.map(sub => {
         const total = sub.total_units || 0
         const donePct = total > 0 ? Math.min(100, Math.round((sub.fulfilled_units / total) * 100)) : 0
@@ -253,11 +253,6 @@ export default function SubscriptionCardsGrid({
         const isWaitingLive = sub.waiting_units > 0 && Boolean(sub.next_expected_import_at)
         const isSelected = selectedIds.has(sub.id)
         const isSearching = searchingIds.has(sub.id)
-        const ambientTint = isWaitingLive
-          ? "from-sky-500/[0.08] via-transparent to-transparent"
-          : sub.upgrading_units
-            ? "from-violet-500/[0.08] via-transparent to-transparent"
-            : stMeta.ambientClass
 
         return (
           <article
@@ -270,28 +265,26 @@ export default function SubscriptionCardsGrid({
               onOpenDetail(sub.id)
             }}
             className={cn(
-              "group relative flex gap-2.5 sm:gap-3.5 overflow-hidden rounded-[18px] border bg-card p-2.5 sm:p-3.5 shadow-[var(--hg-shadow-card)] transition-all duration-200 cursor-pointer hover:-translate-y-0.5 hover:border-primary/35 hover:shadow-[0_10px_28px_rgba(0,0,0,0.08),0_2px_6px_rgba(0,0,0,0.04)] dark:hover:shadow-[0_14px_36px_rgba(0,0,0,0.55),0_0_0_1px_rgba(255,255,255,0.12)]",
+              "group relative flex gap-3 overflow-hidden rounded-[14px] border bg-card p-3 sm:p-3.5 transition-colors duration-150 cursor-pointer hover:border-[var(--hg-hairline-strong)]",
               isSelected ? "border-primary ring-2 ring-primary/25" : "border-border",
             )}
           >
-            <div className={cn("pointer-events-none absolute inset-0 bg-gradient-to-br opacity-90", ambientTint)} />
-
-            {/* Poster with Frosted Status Pill */}
-            <div className="relative h-[98px] w-[66px] sm:h-[118px] sm:w-[80px] shrink-0 overflow-hidden rounded-xl bg-muted shadow-[0_6px_16px_rgba(0,0,0,0.14)]">
+            {/* 2:3 Poster Thumbnail */}
+            <div className="hg-poster-frame relative aspect-[2/3] w-[66px] sm:w-[76px] shrink-0 self-start overflow-hidden rounded-[9px] bg-secondary">
               {sub.poster_path ? (
                 <img
                   src={`${TMDB_THUMB_BASE}${sub.poster_path}`}
                   alt={sub.title}
                   loading="lazy"
                   decoding="async"
-                  className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+                  className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                 />
               ) : (
                 <div className="flex h-full w-full items-center justify-center text-muted-foreground">
-                  {sub.kind === "movie" ? <Film className="h-6 w-6" /> : <Tv className="h-6 w-6" />}
+                  {sub.kind === "movie" ? <Film className="h-5 w-5 opacity-60" /> : <Tv className="h-5 w-5 opacity-60" />}
                 </div>
               )}
-              <span className="absolute left-1.5 top-1.5 inline-flex items-center gap-1 rounded-md border border-white/20 bg-slate-900/65 px-1.5 py-0.5 text-[9.5px] font-semibold text-white backdrop-blur-md">
+              <span className="absolute left-1 top-1 inline-flex items-center gap-1 rounded-md bg-black/60 px-1.5 py-0.5 text-[9.5px] font-semibold text-white backdrop-blur-md">
                 <span className={cn("h-1.5 w-1.5 rounded-full", stMeta.dotClass)} />
                 {stMeta.label}
               </span>
@@ -314,14 +307,14 @@ export default function SubscriptionCardsGrid({
                       className={cn(
                         "inline-flex max-w-[92px] sm:max-w-[116px] shrink-0 items-center truncate rounded-full border px-2 py-0.5 text-[10.5px] font-medium",
                         sub.selection_mode === "rule"
-                          ? "border-violet-500/25 bg-violet-500/10 text-violet-600 dark:text-violet-400"
-                          : "border-border bg-background/80 text-muted-foreground",
+                          ? "border-primary/25 bg-primary/8 text-primary"
+                          : "border-border bg-secondary/70 text-muted-foreground",
                       )}
                     >
                       {sub.selection_mode === "smart" ? "智能模式" : sub.rule_set_name || "规则组"}
                     </span>
                     <span
-                      className="inline-flex min-w-0 items-center truncate rounded-full border border-border bg-background/80 px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground"
+                      className="inline-flex min-w-0 items-center truncate rounded-full border border-border bg-secondary/70 px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground"
                       title={`目标云盘：${formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}`}
                     >
                       {formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}
@@ -335,7 +328,7 @@ export default function SubscriptionCardsGrid({
                 </div>
 
                 <h3
-                  className="mt-1.5 truncate text-[14.5px] font-semibold tracking-[-0.015em] text-foreground"
+                  className="mt-1.5 line-clamp-2 break-words text-[14px] sm:text-[14.5px] font-semibold leading-[1.35] tracking-[-0.015em] text-foreground"
                   title={sub.title}
                 >
                   {sub.title}
@@ -415,7 +408,7 @@ export default function SubscriptionCardsGrid({
                 >
                   {donePct > 0 && (
                     <div
-                      className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-green-500 transition-all duration-300"
+                      className="h-full rounded-full bg-primary transition-all duration-300"
                       style={{ width: `${donePct}%` }}
                     />
                   )}

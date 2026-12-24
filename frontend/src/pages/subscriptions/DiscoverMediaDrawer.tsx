@@ -153,18 +153,18 @@ export default function DiscoverMediaDrawer({
             <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3">
               {visibleResults.map(item => (
                 <div key={`${item.kind}-${item.tmdb_id}`} className="group flex flex-col">
-                  <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[14px] border border-border bg-muted shadow-[0_8px_20px_rgba(0,0,0,0.16)] transition-transform duration-200 group-hover:-translate-y-1">
+                  <div className="hg-poster-frame relative aspect-[2/3] w-full overflow-hidden rounded-[12px] bg-secondary transition-transform duration-200 group-hover:-translate-y-0.5">
                     {item.poster_path ? (
                       <img
                         src={`${TMDB_IMAGE_BASE}${item.poster_path}`}
                         alt={item.title}
                         loading="lazy"
                         decoding="async"
-                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                       />
                     ) : (
-                      <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[var(--mdy-accent)]/20 to-[#6d5dfc]/20 text-muted-foreground">
-                        {item.kind === "movie" ? <Film className="h-7 w-7" /> : <Tv className="h-7 w-7" />}
+                      <div className="flex h-full w-full items-center justify-center bg-secondary text-muted-foreground">
+                        {item.kind === "movie" ? <Film className="h-7 w-7 opacity-60" /> : <Tv className="h-7 w-7 opacity-60" />}
                       </div>
                     )}
                     <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/40 to-transparent" />
@@ -215,7 +215,7 @@ export default function DiscoverMediaDrawer({
                   </div>
 
                   <div className="mt-2 min-w-0 px-0.5">
-                    <h4 className="truncate text-[13px] font-semibold text-foreground" title={item.title}>
+                    <h4 className="line-clamp-2 break-words text-[13px] font-semibold leading-[1.35] text-foreground" title={item.title}>
                       {item.title}
                     </h4>
                     <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">

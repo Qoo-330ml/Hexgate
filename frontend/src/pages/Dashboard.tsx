@@ -168,16 +168,14 @@ const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
   }
 
   return (
-    <section className="overflow-hidden rounded-[18px] border border-border bg-card shadow-[var(--hg-shadow-card)]">
-      <div className="flex h-12 items-center justify-between border-b border-border/80 px-4 sm:px-5">
-        <span className="text-[14px] font-semibold tracking-[-0.015em] text-foreground">
-          近 {weeks.length || 12} 周播放热力
-        </span>
-        <span className="rounded-full bg-secondary px-2.5 py-0.5 text-[11.5px] font-medium text-muted-foreground tabular-nums">
+    <section className="space-y-3">
+      <div className="flex items-baseline justify-between gap-3">
+        <h2 className="hg-section-title">近 {weeks.length || 12} 周播放热力</h2>
+        <span className="text-[12.5px] font-medium text-muted-foreground tabular-nums">
           {loading ? "读取中..." : `总计 ${dailyTotal} 次`}
         </span>
       </div>
-      <div className="p-4 sm:p-5">
+      <div className="rounded-[14px] border border-border bg-card p-4 sm:p-5">
         {loading ? (
           <div className="space-y-2">
             {Array.from({ length: 5 }).map((_, i) => (
@@ -186,9 +184,9 @@ const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
           </div>
         ) : weeks.length ? (
           <div className="space-y-3">
-            <div className="overflow-x-auto pb-1">
+            <div className="overflow-x-auto no-scrollbar pb-1">
               <div
-                className="grid min-w-[300px] grid-cols-[1.15rem_minmax(0,1fr)] grid-rows-[1rem_auto] gap-x-1.5 gap-y-1.5 sm:min-w-[360px] sm:grid-cols-[1.25rem_minmax(0,1fr)] sm:gap-x-2"
+                className="grid min-w-[290px] grid-cols-[1.15rem_minmax(0,1fr)] grid-rows-[1rem_auto] gap-x-1.5 gap-y-1.5 sm:min-w-[360px] sm:grid-cols-[1.25rem_minmax(0,1fr)] sm:gap-x-2"
                 role="img"
                 aria-label="近十二周每日播放次数"
               >
@@ -215,7 +213,7 @@ const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
                       <div
                         key={day.date}
                         style={{ backgroundColor: heatBg(day.count) }}
-                        className={`h-3.5 w-full rounded-[4px] transition-transform hover:scale-110 ${
+                        className={`h-3.5 w-full rounded-[3.5px] transition-transform hover:scale-110 ${
                           day.date === todayKey ? "ring-1.5 ring-primary ring-offset-1 ring-offset-card" : ""
                         }`}
                         title={`${day.date}：${day.count} 次播放`}
@@ -328,31 +326,31 @@ export default function DashboardPage() {
   }
 
   return (
-    <div className="space-y-5">
-      {/* Compact Header: Title + Essential Health Status Only */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-[22px] sm:text-[26px] font-bold tracking-[-0.03em] text-foreground">
-          总览
-        </h1>
-        <div className="flex flex-wrap items-center gap-2">
+    <div className="space-y-6">
+      {/* Apple Podcasts Editorial Page Header */}
+      <div className="flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
+        <h1 className="hg-page-title">主页</h1>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] text-muted-foreground">
           <Link
             to="/settings/general"
-            className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs text-muted-foreground shadow-[var(--hg-shadow-card)] transition-colors hover:border-[var(--hg-hairline-strong)] hover:text-foreground"
+            className="inline-flex items-center gap-1.5 transition-colors hover:text-foreground"
           >
-            <span className={`h-2 w-2 rounded-full ${caddyRunning ? "bg-success animate-pulse" : "bg-destructive"}`} />
-            Caddy <span className="font-mono font-medium text-foreground">{status?.caddy || "检测中"}</span>
+            <span className={`h-2 w-2 shrink-0 rounded-full ${caddyRunning ? "bg-success" : "bg-destructive"}`} />
+            <span>Caddy</span>
+            <span className="font-medium text-foreground">{status?.caddy || "检测中"}</span>
           </Link>
           <Link
             to="/emby"
-            className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs text-muted-foreground shadow-[var(--hg-shadow-card)] transition-colors hover:border-[var(--hg-hairline-strong)] hover:text-foreground"
+            className="inline-flex items-center gap-1.5 transition-colors hover:text-foreground"
           >
-            <span className={`h-2 w-2 rounded-full ${embyStats?.available ? "bg-success" : "bg-muted-foreground"}`} />
-            Emby <span className="font-mono font-medium text-foreground">{embyStats?.available ? "在线" : "未连接"}</span>
+            <span className={`h-2 w-2 shrink-0 rounded-full ${embyStats?.available ? "bg-success" : "bg-muted-foreground/50"}`} />
+            <span>Emby</span>
+            <span className="font-medium text-foreground">{embyStats?.available ? "在线" : "未连接"}</span>
           </Link>
         </div>
       </div>
 
-      {/* Lightweight Emby Media Summary Strip */}
+      {/* Editorial Media Library Summary Strip */}
       <div className="hg-grid-matrix grid-cols-2 lg:grid-cols-4">
         {[
           { label: "电影", value: embyStats?.available ? embyStats.movies.toLocaleString() : "-", unit: "部" },
@@ -360,165 +358,184 @@ export default function DashboardPage() {
           { label: "Emby 用户", value: embyStats?.available ? embyStats.users.toLocaleString() : "-", unit: "位" },
           { label: "近 7 日入库", value: embyStats ? String(embyStats.seven_days_added || 0) : "-", unit: "集" },
         ].map(item => (
-          <div key={item.label} className="flex flex-col items-start justify-between gap-1 px-3.5 py-2.5 sm:flex-row sm:items-baseline sm:gap-2 sm:px-5 sm:py-3.5">
-            <span className="whitespace-nowrap text-xs font-medium text-muted-foreground">{item.label}</span>
+          <div key={item.label} className="flex flex-col justify-between gap-1.5 px-4 py-3.5 sm:px-5 sm:py-4">
+            <span className="text-[12px] font-medium text-muted-foreground">{item.label}</span>
             {embyLoading ? (
-              <Skeleton className="h-6 w-14" />
+              <Skeleton className="h-7 w-16" />
             ) : (
               <div className="flex items-baseline gap-1 tabular-nums">
-                <span className="text-[19px] sm:text-[22px] font-bold leading-none tracking-[-0.025em] text-foreground">
+                <span className="text-[24px] sm:text-[28px] font-bold leading-none tracking-[-0.03em] text-foreground">
                   {item.value}
                 </span>
-                <span className="whitespace-nowrap text-[11px] text-muted-foreground">{item.unit}</span>
+                <span className="text-[12px] text-muted-foreground">{item.unit}</span>
               </div>
             )}
           </div>
         ))}
       </div>
 
-      {/* Primary Stage: Now Playing + Scheduled Tasks (Above the Fold) */}
-      <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_340px]">
-        <div className="min-w-0 space-y-5">
-          {/* Active Now Playing Cards */}
-          <section className="overflow-hidden rounded-[18px] border border-border bg-card shadow-[var(--hg-shadow-card)]">
-            <div className="flex h-12 items-center justify-between border-b border-border/80 px-4 sm:px-5">
-              <div className="flex items-center gap-2 text-[14px] font-semibold tracking-[-0.015em] text-foreground">
-                <span className={`h-2 w-2 rounded-full ${sessions.length > 0 ? "bg-success animate-pulse" : "bg-muted-foreground/50"}`} />
-                正在播放
-                <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
-                  {sessions.length}
-                </span>
-              </div>
-              <Link to="/emby" className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline">
-                进入 Emby <ArrowRight className="h-3 w-3" />
-              </Link>
-            </div>
-
-            {embyMonitorLoading ? (
-              <div className="space-y-2.5 p-4 sm:p-5">
-                <Skeleton className="h-16 w-full rounded-xl" />
-                <Skeleton className="h-16 w-full rounded-xl" />
-              </div>
-            ) : !embyMonitor?.emby_configured ? (
-              <EmptyState title="尚未配置 Emby 服务器" className="border-0 bg-transparent" />
-            ) : !embyMonitor.enabled ? (
-              <EmptyState title="播放会话监控未启用" className="border-0 bg-transparent" />
-            ) : sessions.length === 0 ? (
-              <EmptyState title="当前暂无活跃播放会话" className="border-0 bg-transparent" />
-            ) : (
-              <div className="space-y-2.5 p-3.5 sm:p-4">
-                {sessions.map(session => {
-                  const networkCount = userNetworks.get(session.user_id || session.user_name)?.size ?? 0
-                  const risky = networkCount > 1
-                  const progress = Math.max(0, Math.min(100, session.progress_percent || 0))
-                  const hasProgress = (session.runtime_ticks || 0) > 0
-                  const userName = humanUserName(session.user_id, session.user_name)
-                  return (
-                    <div
-                      key={session.session_id}
-                      className="flex items-center gap-3.5 rounded-[14px] border border-border/80 bg-[hsl(var(--bg-main)/0.58)] p-3 transition-colors hover:border-[var(--hg-hairline-strong)]"
-                    >
-                      {/* Poster Thumbnail or Gradient Placeholder */}
-                      <div className="relative h-[58px] w-[42px] shrink-0 overflow-hidden rounded-lg border border-border bg-gradient-to-br from-[var(--mdy-accent)]/30 to-[#6d5dfc]/30">
-                        {session.poster_url ? (
-                          <img
-                            src={session.poster_url}
-                            alt={session.media}
-                            className="h-full w-full object-cover"
-                            loading="lazy"
-                            decoding="async"
-                          />
-                        ) : (
-                          <div className="flex h-full w-full items-center justify-center text-primary">
-                            <Film className="h-4 w-4 opacity-80" />
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Info & Progress */}
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-                          <div className="min-w-[140px] max-w-full flex-1 truncate text-[13.5px] font-semibold text-foreground" title={session.media}>
-                            {session.media || "未知媒体"}
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {risky && (
-                              <Badge variant="destructive" className="gap-0.5 px-1.5">
-                                <ShieldAlert className="h-2.5 w-2.5" />多 IP
-                              </Badge>
-                            )}
-                            <Badge variant="primary" className="font-mono text-[10.5px]">
-                              {session.driver || "302"}
-                            </Badge>
-                          </div>
-                        </div>
-
-                        <div className="mt-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11.5px] text-muted-foreground">
-                          <span className="min-w-0 max-w-full truncate">
-                            <span className="font-medium text-foreground/85">{userName}</span>
-                            {" · "}
-                            {session.client || session.device || "未知设备"}
-                            {" · "}
-                            {formatStartedAt(session.started_at)}
-                          </span>
-                          <span className="min-w-0 max-w-full truncate font-mono tabular-nums">
-                            {session.ip || "-"}{session.location ? ` · ${session.location}` : ""}
-                          </span>
-                        </div>
-
-                        <div className="mt-2 flex items-center gap-2.5">
-                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-secondary">
-                            <div
-                              className="h-full rounded-full bg-gradient-to-r from-[var(--mdy-accent)] to-[#7c6bff] transition-all"
-                              style={{ width: hasProgress ? `${progress}%` : "0%" }}
-                            />
-                          </div>
-                          <span className="w-8 text-right text-[11px] text-muted-foreground tabular-nums">
-                            {hasProgress ? `${Math.round(progress)}%` : "-"}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
+      {/* Section 1: Now Playing — 2:3 Poster Spotlight Cards (Apple Podcasts Up Next) */}
+      <section className="space-y-3.5">
+        <div className="hg-section-head">
+          <div className="flex items-center gap-2.5">
+            <h2 className="hg-section-title">正在播放</h2>
+            {sessions.length > 0 && (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-primary/10 px-2.5 py-0.5 text-[11.5px] font-semibold text-primary tabular-nums">
+                <span className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" />
+                {sessions.length} 路活跃
+              </span>
             )}
-          </section>
-
-          {/* 12-week Playback Heatmap */}
-          <PlaybackHeatmapPanel data={playbackHeatmap} loading={playbackHeatmapLoading} />
+          </div>
+          <Link to="/emby" className="inline-flex items-center gap-1 text-[13px] font-medium text-primary hover:underline">
+            查看全部 <ArrowRight className="h-3.5 w-3.5" />
+          </Link>
         </div>
 
-        {/* Right Rail: Scheduled Tasks */}
-        <aside className="min-w-0">
-          <section className="overflow-hidden rounded-[18px] border border-border bg-card shadow-[var(--hg-shadow-card)]">
-            <div className="flex h-12 items-center justify-between border-b border-border/80 px-4 sm:px-5">
-              <span className="flex items-center gap-2 text-[14px] font-semibold tracking-[-0.015em] text-foreground">
-                <CalendarClock className="h-4 w-4 text-primary" />
-                计划任务队列
-              </span>
-              <span className="rounded-full bg-secondary px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
+        {embyMonitorLoading ? (
+          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+            <Skeleton className="h-[118px] w-full rounded-[14px]" />
+            <Skeleton className="h-[118px] w-full rounded-[14px]" />
+          </div>
+        ) : !embyMonitor?.emby_configured ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-border bg-card px-4 py-3.5 text-[13px] text-muted-foreground">
+            <span>尚未配置 Emby 服务器，接入后这里将展示实时播放海报与进度。</span>
+            <Link to="/settings/emby" className="shrink-0 font-medium text-primary hover:underline">
+              前往配置
+            </Link>
+          </div>
+        ) : !embyMonitor.enabled ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-border bg-card px-4 py-3.5 text-[13px] text-muted-foreground">
+            <span>播放会话监控未启用</span>
+            <Link to="/settings/emby" className="shrink-0 font-medium text-primary hover:underline">
+              开启监控
+            </Link>
+          </div>
+        ) : sessions.length === 0 ? (
+          <div className="flex items-center gap-2.5 rounded-[14px] border border-border bg-card px-4 py-3.5 text-[13px] text-muted-foreground">
+            <span className="h-2 w-2 shrink-0 rounded-full bg-muted-foreground/40" />
+            <span>当前暂无活跃播放会话</span>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+            {sessions.map(session => {
+              const networkCount = userNetworks.get(session.user_id || session.user_name)?.size ?? 0
+              const risky = networkCount > 1
+              const progress = Math.max(0, Math.min(100, session.progress_percent || 0))
+              const hasProgress = (session.runtime_ticks || 0) > 0
+              const userName = humanUserName(session.user_id, session.user_name)
+              return (
+                <article
+                  key={session.session_id}
+                  className="flex items-stretch gap-3.5 rounded-[14px] border border-border bg-card p-3 sm:p-3.5 transition-colors hover:border-[var(--hg-hairline-strong)]"
+                >
+                  {/* 2:3 True Movie/TV Poster Frame — Never cropped to awkward square */}
+                  <div className="hg-poster-frame aspect-[2/3] w-[62px] sm:w-[68px] shrink-0">
+                    {session.poster_url ? (
+                      <img
+                        src={session.poster_url}
+                        alt={session.media}
+                        className="h-full w-full object-cover"
+                        loading="lazy"
+                        decoding="async"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center bg-secondary text-muted-foreground/70">
+                        <Film className="h-5 w-5" />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Metadata & Progress — min-w-0 + line-clamp-2 prevents truncation glitches */}
+                  <div className="flex min-w-0 flex-1 flex-col justify-between gap-2 py-0.5">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-1.5">
+                        <Badge variant="primary" className="font-mono text-[10.5px] px-2 py-0">
+                          {session.driver || "302"}
+                        </Badge>
+                        {risky && (
+                          <Badge variant="destructive" className="gap-0.5 px-1.5 py-0 text-[10.5px]">
+                            <ShieldAlert className="h-2.5 w-2.5" />多 IP
+                          </Badge>
+                        )}
+                        <span className="ml-auto shrink-0 text-[11px] text-muted-foreground tabular-nums">
+                          {formatStartedAt(session.started_at)}
+                        </span>
+                      </div>
+
+                      <h3
+                        className="line-clamp-2 break-words text-[14px] sm:text-[14.5px] font-semibold leading-[1.32] tracking-[-0.015em] text-foreground"
+                        title={session.media}
+                      >
+                        {session.media || "未知媒体"}
+                      </h3>
+
+                      <div className="truncate text-[12px] text-muted-foreground">
+                        <span className="font-medium text-foreground/85">{userName}</span>
+                        {" · "}
+                        {session.client || session.device || "未知设备"}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="truncate font-mono text-[11px] text-muted-foreground/85 tabular-nums">
+                        {session.ip || "-"}{session.location ? ` · ${session.location}` : ""}
+                      </div>
+                      <div className="flex items-center gap-2.5">
+                        <div className="h-[3.5px] flex-1 overflow-hidden rounded-full bg-secondary">
+                          <div
+                            className="h-full rounded-full bg-primary transition-all"
+                            style={{ width: hasProgress ? `${progress}%` : "0%" }}
+                          />
+                        </div>
+                        <span className="w-8 shrink-0 text-right text-[11px] font-medium text-muted-foreground tabular-nums">
+                          {hasProgress ? `${Math.round(progress)}%` : "-"}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </article>
+              )
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Section 2: Heatmap + Scheduled Tasks (Editorial Split) */}
+      <div className="hg-section-head !block">
+        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
+          <div className="min-w-0">
+            <PlaybackHeatmapPanel data={playbackHeatmap} loading={playbackHeatmapLoading} />
+          </div>
+
+          <aside className="min-w-0 space-y-3">
+            <div className="flex items-baseline justify-between gap-3">
+              <h2 className="hg-section-title flex items-center gap-2">
+                <CalendarClock className="h-4.5 w-4.5 text-primary" />
+                计划任务
+              </h2>
+              <span className="text-[12.5px] font-medium text-muted-foreground tabular-nums">
                 {scheduledTasksLoading ? "..." : `${scheduledTasks.length} 项`}
               </span>
             </div>
-            <div className="max-h-[480px] overflow-y-auto p-2">
-              {scheduledTasksLoading ? (
-                <div className="space-y-2 p-2">
-                  {Array.from({ length: 4 }).map((_, i) => (
-                    <Skeleton key={i} className="h-11 w-full rounded-xl" />
-                  ))}
-                </div>
-              ) : scheduledTasks.length === 0 ? (
-                <EmptyState title="暂无计划任务" className="border-0 bg-transparent" />
-              ) : (
-                <div className="space-y-1">
-                  {scheduledTasks.map((task, idx) => (
+
+            <div className="overflow-hidden rounded-[14px] border border-border bg-card">
+              <div className="max-h-[340px] divide-y divide-border/75 overflow-y-auto">
+                {scheduledTasksLoading ? (
+                  <div className="space-y-2.5 p-3.5">
+                    {Array.from({ length: 4 }).map((_, i) => (
+                      <Skeleton key={i} className="h-10 w-full rounded-lg" />
+                    ))}
+                  </div>
+                ) : scheduledTasks.length === 0 ? (
+                  <EmptyState title="暂无计划任务" className="border-0 bg-transparent py-8" />
+                ) : (
+                  scheduledTasks.map((task, idx) => (
                     <div
                       key={`${task.name}-${task.next_at}-${idx}`}
-                      className="flex items-center justify-between gap-2.5 rounded-xl px-3 py-2.5 transition-colors hover:bg-[var(--color-surface-hover)]"
+                      className="flex items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-[var(--color-surface-hover)]"
                     >
-                      <div className="min-w-0">
-                        <div className="truncate text-[13px] font-medium text-foreground" title={task.name}>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[13.5px] font-medium text-foreground" title={task.name}>
                           {task.name}
                         </div>
                         <div className="mt-0.5 text-[11.5px] text-muted-foreground tabular-nums">
@@ -527,28 +544,30 @@ export default function DashboardPage() {
                       </div>
                       <Button
                         type="button"
-                        variant="outline"
+                        variant="secondary"
                         size="xs"
-                        className="shrink-0 rounded-full"
+                        className="shrink-0 rounded-full px-3"
                         disabled={runningScheduledTaskID === task.id}
                         onClick={() => runScheduledTask(task)}
                       >
-                        <Play className="h-3 w-3" />
+                        <Play className="h-3 w-3 text-primary" />
                         执行
                       </Button>
                     </div>
-                  ))}
-                </div>
-              )}
+                  ))
+                )}
+              </div>
             </div>
-          </section>
-        </aside>
+          </aside>
+        </div>
       </div>
 
-      {/* Mobile & Tablet Workspace Quick Entry (Desktop uses left sidebar) */}
-      <section className="space-y-2 lg:hidden">
-        <div className="px-1 text-xs font-semibold text-muted-foreground">资料库与运维</div>
-        <div className="hg-inset-group divide-y divide-border/80">
+      {/* Section 3 (Mobile & Tablet < lg): Apple Inset Grouped Workspace Directory */}
+      <section className="space-y-3 lg:hidden">
+        <div className="hg-section-head">
+          <h2 className="hg-section-title">资料库与运维</h2>
+        </div>
+        <div className="hg-inset-group divide-y divide-border/75">
           {[
             { to: "/emby", icon: Tv, label: "Emby", desc: "活跃审计 · 直链缓存 · 片头片尾 · 用户" },
             { to: "/storage", icon: Cloud, label: "存储与文件", desc: "115 号池扫码 · WebDAV · 云端文件管理" },
@@ -565,7 +584,7 @@ export default function DashboardPage() {
                 className="flex items-center justify-between gap-3 px-4 py-3 transition-colors active:bg-[var(--color-surface-hover)]"
               >
                 <div className="flex min-w-0 items-center gap-3">
-                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-primary/10 text-primary">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] bg-primary/10 text-primary">
                     <Icon className="h-4 w-4" />
                   </span>
                   <div className="min-w-0">
@@ -573,15 +592,20 @@ export default function DashboardPage() {
                     <div className="truncate text-[12px] text-muted-foreground">{entry.desc}</div>
                   </div>
                 </div>
-                <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground/75" />
+                <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground/70" />
               </Link>
             )
           })}
         </div>
       </section>
 
-      {/* Secondary Tier: Host Resource Telemetry */}
-      <SystemResourceCards />
+      {/* Section 4: Host Resource Telemetry */}
+      <section className="space-y-3">
+        <div className="hg-section-head">
+          <h2 className="hg-section-title">主机资源</h2>
+        </div>
+        <SystemResourceCards />
+      </section>
     </div>
   )
 }

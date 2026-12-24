@@ -372,25 +372,25 @@ export default function DownloaderConsole() {
   return (
     <div className="space-y-5">
       {/* Header & Instance Switcher */}
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+      <header className="flex flex-col gap-3 border-b border-border pb-4 lg:flex-row lg:items-end lg:justify-between">
         <div className="flex flex-wrap items-center gap-2.5 min-w-0">
           <Button
             variant="outline"
             size="sm"
-            className="h-8 rounded-full px-3 text-xs"
+            className="h-8 rounded-full px-3 text-xs shrink-0"
             onClick={() => navigate("/settings/extensions?tab=downloaders")}
           >
             <ArrowLeft className="mr-1 h-3.5 w-3.5" />
-            返回配置
+            配置
           </Button>
 
           <div className="flex items-center gap-2.5 min-w-0">
             <div
               className={cn(
-                "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-xs font-bold",
+                "flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] text-xs font-bold",
                 isQB
-                  ? "bg-emerald-500/14 text-emerald-600 dark:text-emerald-400"
-                  : "bg-amber-500/14 text-amber-600 dark:text-amber-400",
+                  ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                  : "bg-amber-500/12 text-amber-600 dark:text-amber-400",
               )}
             >
               {isQB ? "qB" : "TR"}
@@ -399,7 +399,7 @@ export default function DownloaderConsole() {
               <div className="flex flex-wrap items-center gap-2">
                 {instances.length > 1 ? (
                   <Select value={selectedId} onValueChange={handleInstanceChange}>
-                    <SelectTrigger className="h-8 w-auto min-w-[168px] border-transparent bg-transparent px-1.5 text-[18px] font-bold tracking-[-0.025em] hover:border-border hover:bg-card">
+                    <SelectTrigger className="h-8 w-auto min-w-[168px] border-transparent bg-transparent px-1.5 text-[20px] font-bold tracking-[-0.025em] hover:border-border hover:bg-card">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -411,7 +411,7 @@ export default function DownloaderConsole() {
                     </SelectContent>
                   </Select>
                 ) : (
-                  <h1 className="truncate text-[20px] sm:text-[22px] font-bold tracking-[-0.03em] text-foreground">
+                  <h1 className="hg-page-title truncate">
                     {activeInstance?.name || "下载器控制台"}
                   </h1>
                 )}
@@ -433,7 +433,7 @@ export default function DownloaderConsole() {
                   </Badge>
                 )}
               </div>
-              <p className="truncate text-[11.5px] text-muted-foreground">
+              <p className="truncate text-[12px] text-muted-foreground">
                 {activeInstance?.base_url || "—"}
                 {status?.default_save_path ? ` · 默认目录 ${status.default_save_path}` : ""}
               </p>
@@ -540,7 +540,7 @@ export default function DownloaderConsole() {
             <RefreshCw className={cn("h-3.5 w-3.5", (loadingTasks || refreshing) && "animate-spin")} />
           </Button>
         </div>
-      </div>
+      </header>
 
       {/* Warning / Error Banner */}
       {(loadError || warnings.length > 0) && (

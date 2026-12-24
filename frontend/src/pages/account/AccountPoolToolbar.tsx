@@ -74,28 +74,30 @@ export function AccountPoolToolbar({
   }, [addPluginMenuOpen])
 
   return (
-    <section className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-border/80 bg-card px-3 py-2 shadow-xs">
-      <div className="flex flex-wrap items-center gap-2.5">
-        <SegmentedControl
-          value={activePoolTab}
-          options={[
-            { value: "115", label: `115 网盘号池 (${active115AccountCount})` },
-            { value: "storages", label: `网盘插件中心 (${pluginCount})` },
-            {
-              value: "files",
-              label: (
-                <span className="inline-flex items-center gap-1.5">
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  文件管理
-                </span>
-              ),
-            },
-          ]}
-          onChange={v => {
-            onTabChange(v as StoragePoolTab)
-            setAddPluginMenuOpen(false)
-          }}
-        />
+    <section className="flex flex-wrap items-center justify-between gap-2.5 rounded-[14px] border border-border bg-card px-3 py-2.5">
+      <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2.5">
+        <div className="max-w-full overflow-x-auto no-scrollbar">
+          <SegmentedControl
+            value={activePoolTab}
+            options={[
+              { value: "115", label: `115 网盘号池 (${active115AccountCount})` },
+              { value: "storages", label: `网盘插件中心 (${pluginCount})` },
+              {
+                value: "files",
+                label: (
+                  <span className="inline-flex items-center gap-1.5">
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    文件管理
+                  </span>
+                ),
+              },
+            ]}
+            onChange={v => {
+              onTabChange(v as StoragePoolTab)
+              setAddPluginMenuOpen(false)
+            }}
+          />
+        </div>
 
         <div className="hidden items-center gap-1.5 pl-1 text-xs text-muted-foreground tabular-nums sm:flex">
           {activePoolTab === "115" ? (

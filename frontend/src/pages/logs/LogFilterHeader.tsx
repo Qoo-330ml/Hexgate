@@ -110,11 +110,11 @@ export default function LogFilterHeader({
   }
   return (
     <>
-      {/* 顶栏：Mediary 极简标题与克制操作栏 */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+      {/* 顶栏：Apple 编辑部大标题与克制操作栏 */}
+      <div className={cn("flex flex-wrap items-center justify-between gap-2.5", (!embedded || fullscreen) && "border-b border-border pb-3.5")}>
+        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
           {(!embedded || fullscreen) && (
-            <h1 className="text-[22px] font-bold tracking-[-0.03em] text-foreground sm:text-[26px]">
+            <h1 className="hg-page-title">
               系统日志
             </h1>
           )}
@@ -208,31 +208,33 @@ export default function LogFilterHeader({
       </div>
 
       {/* 聚焦控制面：状态分段 + 搜索 + 领域频道 */}
-      <div className="space-y-2.5 rounded-[18px] border border-border bg-card p-3 shadow-[var(--hg-shadow-card)] sm:p-3.5">
+      <div className="space-y-2.5 rounded-[14px] border border-border bg-card p-3 sm:p-3.5">
         <div className="flex flex-wrap items-center gap-2">
-          <SegmentedControl<LevelScope>
-            value={levelScope}
-            onChange={onChangeLevelScope}
-            className="w-fit"
-            options={[
-              { value: "", label: "全部" },
-              {
-                value: "warn,error",
-                label: (
-                  <span className="inline-flex items-center gap-1.5">
-                    <span>异常</span>
-                    {problemCount > 0 && (
-                      <span className="rounded-full bg-destructive/15 px-1.5 py-0 font-mono text-[10px] font-semibold text-destructive tabular-nums">
-                        {problemCount > 999 ? "999+" : problemCount}
-                      </span>
-                    )}
-                  </span>
-                ),
-              },
-              { value: "success", label: "完成" },
-              { value: "info", label: "动态" },
-            ]}
-          />
+          <div className="max-w-full overflow-x-auto no-scrollbar">
+            <SegmentedControl<LevelScope>
+              value={levelScope}
+              onChange={onChangeLevelScope}
+              className="w-fit"
+              options={[
+                { value: "", label: "全部" },
+                {
+                  value: "warn,error",
+                  label: (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span>异常</span>
+                      {problemCount > 0 && (
+                        <span className="rounded-full bg-destructive/15 px-1.5 py-0 font-mono text-[10px] font-semibold text-destructive tabular-nums">
+                          {problemCount > 999 ? "999+" : problemCount}
+                        </span>
+                      )}
+                    </span>
+                  ),
+                },
+                { value: "success", label: "完成" },
+                { value: "info", label: "动态" },
+              ]}
+            />
+          </div>
 
           <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto sm:flex-1">
             <div className="relative min-w-0 flex-1">
@@ -300,12 +302,12 @@ export default function LogFilterHeader({
                   type="button"
                   onClick={() => onSelectChannel(ch.id)}
                   className={cn(
-                    "inline-flex h-7 shrink-0 cursor-pointer items-center rounded-full px-3 text-[12px] font-medium transition-all",
+                    "inline-flex h-7 shrink-0 cursor-pointer items-center rounded-full px-3 text-[12px] font-medium transition-colors",
                     active
-                      ? "bg-[var(--mdy-btn-primary)] text-[var(--mdy-btn-on-primary)] shadow-[0_2px_10px_color-mix(in_srgb,var(--mdy-btn-primary)_28%,transparent)]"
+                      ? "bg-primary text-primary-foreground"
                       : inChannel
-                        ? "border border-primary/25 bg-primary/14 text-primary"
-                        : "bg-secondary/75 text-muted-foreground hover:bg-secondary hover:text-foreground",
+                        ? "border border-primary/25 bg-primary/10 text-primary"
+                        : "bg-secondary/80 text-muted-foreground hover:bg-secondary hover:text-foreground",
                   )}
                 >
                   {ch.label}

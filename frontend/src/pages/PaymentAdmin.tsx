@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   Check,
   Copy,
-  CreditCard,
   ExternalLink,
   Loader2,
   Package,
@@ -279,12 +278,11 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
   return (
     <div className="space-y-5">
       {/* Header Bar */}
-      <div className="flex flex-col gap-3">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <header className={embedded ? "flex flex-col gap-3" : "flex flex-col gap-3 border-b border-border pb-4"}>
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div className="flex flex-wrap items-center gap-2.5">
             {!embedded && (
-              <h1 className="flex items-center gap-2 text-[22px] font-bold tracking-[-0.03em] text-foreground sm:text-[26px]">
-                <CreditCard className="h-5 w-5 text-primary" />
+              <h1 className="hg-page-title">
                 支付与积分
               </h1>
             )}
@@ -335,7 +333,7 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
             ]}
           />
         </div>
-      </div>
+      </header>
 
       {/* TAB 1: OVERVIEW STATS */}
       {tab === "overview" && (
@@ -379,50 +377,50 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
           </div>
 
           {loadingStats && !stats ? (
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
               {[0, 1, 2, 3].map(i => (
-                <div key={i} className="h-28 animate-pulse rounded-[18px] border border-border bg-card" />
+                <div key={i} className="h-28 animate-pulse rounded-[14px] border border-border bg-card" />
               ))}
             </div>
           ) : stats ? (
             <>
-              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                <div className="rounded-[18px] border border-border bg-card p-5">
+              <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                <div className="rounded-[14px] border border-border bg-card p-4 sm:p-5">
                   <div className="text-xs text-muted-foreground">实收总额（GMV）</div>
-                  <div className="mt-2 text-2xl font-bold font-mono tracking-[-0.025em]">
+                  <div className="mt-2 text-xl sm:text-2xl font-bold font-mono tracking-[-0.025em] tabular-nums">
                     {formatYuan(stats.gmv_cents)}
                   </div>
-                  <div className="mt-1 text-xs text-muted-foreground">
+                  <div className="mt-1 text-xs text-muted-foreground tabular-nums">
                     净收入 {formatYuan(stats.net_cents)}
                   </div>
                 </div>
 
-                <div className="rounded-[18px] border border-border bg-card p-5">
+                <div className="rounded-[14px] border border-border bg-card p-4 sm:p-5">
                   <div className="text-xs text-muted-foreground">成交单数 / 转化率</div>
-                  <div className="mt-2 text-2xl font-bold font-mono tracking-[-0.025em]">
+                  <div className="mt-2 text-xl sm:text-2xl font-bold font-mono tracking-[-0.025em] tabular-nums">
                     {stats.paid_orders}
                     <span className="ml-1.5 text-sm font-normal text-muted-foreground">
                       / {stats.total_orders}
                     </span>
                   </div>
-                  <div className="mt-1 text-xs text-muted-foreground">
+                  <div className="mt-1 text-xs text-muted-foreground tabular-nums">
                     支付转化 {(stats.conversion_rate * 100).toFixed(1)}% · 待付 {stats.unpaid_orders}
                   </div>
                 </div>
 
-                <div className="rounded-[18px] border border-border bg-card p-5">
+                <div className="rounded-[14px] border border-border bg-card p-4 sm:p-5">
                   <div className="text-xs text-muted-foreground">累计退款</div>
-                  <div className="mt-2 text-2xl font-bold font-mono tracking-[-0.025em]">
+                  <div className="mt-2 text-xl sm:text-2xl font-bold font-mono tracking-[-0.025em] tabular-nums">
                     {formatYuan(stats.refunded_cents)}
                   </div>
                   <div className="mt-1 text-xs text-muted-foreground">周期内已退回通道金额</div>
                 </div>
 
-                <div className="rounded-[18px] border border-border bg-card p-5">
+                <div className="rounded-[14px] border border-border bg-card p-4 sm:p-5">
                   <div className="text-xs text-muted-foreground">发放失败异常单</div>
                   <div
                     className={cn(
-                      "mt-2 text-2xl font-bold font-mono tracking-[-0.025em]",
+                      "mt-2 text-xl sm:text-2xl font-bold font-mono tracking-[-0.025em] tabular-nums",
                       stats.failed_grant_orders > 0 ? "text-destructive" : "text-success"
                     )}
                   >

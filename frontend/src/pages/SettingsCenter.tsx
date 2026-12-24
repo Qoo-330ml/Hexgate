@@ -299,10 +299,8 @@ export default function SettingsCenter({ forcedSection }: { forcedSection?: Sett
         )}
       >
         <div className="min-w-0">
-          <h1 className="text-[24px] sm:text-[28px] font-bold tracking-[-0.03em] text-foreground">
-            系统设置
-          </h1>
-          <p className="mt-0.5 text-[13px] text-muted-foreground">
+          <h1 className="hg-page-title">系统设置</h1>
+          <p className="mt-1 text-[13px] text-muted-foreground">
             所有系统参数、风控策略、通知与扩展统一集中管理
           </p>
         </div>
@@ -314,7 +312,7 @@ export default function SettingsCenter({ forcedSection }: { forcedSection?: Sett
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
             placeholder="搜索配置项（如 302 / TMDB / Bark）"
-            className="h-9 w-full rounded-xl border border-border bg-[var(--hg-settings-group)] pl-8.5 pr-3 text-[13px] text-foreground outline-none transition-all placeholder:text-muted-foreground focus:border-primary focus:ring-2 focus:ring-ring"
+            className="h-9 w-full rounded-[10px] border border-border bg-[var(--hg-settings-group)] pl-8.5 pr-3 text-[13px] text-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-primary focus:ring-2 focus:ring-ring"
           />
         </div>
       </div>
@@ -323,7 +321,7 @@ export default function SettingsCenter({ forcedSection }: { forcedSection?: Sett
       {!isSearching && (
         <nav
           aria-label="设置分类"
-          className="hidden lg:flex items-center gap-1.5 rounded-2xl border border-border bg-[var(--hg-settings-group)] p-1.5"
+          className="hidden lg:flex items-center gap-1 rounded-[14px] border border-border bg-[var(--hg-settings-group)] p-1"
         >
           {CATEGORIES.map(cat => {
             const Icon = cat.icon
@@ -335,7 +333,7 @@ export default function SettingsCenter({ forcedSection }: { forcedSection?: Sett
                 onClick={() => selectCategory(cat.id)}
                 aria-current={active ? "page" : undefined}
                 className={cn(
-                  "flex flex-1 items-center justify-center gap-2 rounded-xl px-3 py-2 text-[13.5px] transition-all cursor-pointer",
+                  "flex flex-1 items-center justify-center gap-2 rounded-[10px] px-3 py-2 text-[13.5px] transition-colors cursor-pointer",
                   active
                     ? "bg-[var(--color-surface-active)] font-semibold text-primary"
                     : "font-medium text-muted-foreground hover:bg-[var(--color-surface-hover)] hover:text-foreground"
@@ -429,24 +427,20 @@ export default function SettingsCenter({ forcedSection }: { forcedSection?: Sett
             !hasExplicitSection && "hidden lg:block"
           )}
         >
-          {/* Mobile Push-View Back Header */}
-          <div className="flex items-center justify-between gap-3 lg:hidden">
+          {/* Mobile Push-View Back Bar (No Duplicate Centered Title) */}
+          <div className="lg:hidden">
             <button
               type="button"
               onClick={() => navigate("/settings")}
               className="inline-flex items-center gap-0.5 text-[14.5px] font-medium text-primary cursor-pointer"
             >
               <ChevronLeft className="h-4.5 w-4.5" />
-              <span>设置</span>
+              <span>系统设置</span>
             </button>
-            <span className="truncate text-[14.5px] font-semibold text-foreground">
-              {activeCategory.label}
-            </span>
-            <span className="w-12" aria-hidden="true" />
           </div>
 
           <header className="space-y-0.5">
-            <h2 className="text-[19px] sm:text-[21px] font-bold tracking-[-0.025em] text-foreground">
+            <h2 className="text-[22px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">
               {activeCategory.label}
             </h2>
             <p className="text-[12.5px] text-muted-foreground">{activeCategory.subtitle}</p>

@@ -337,7 +337,7 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
                         </div>
                       </div>
                       <div className="min-w-0">
-                        <div className="truncate text-sm font-medium text-foreground" title={record.media}>{record.media || "-"}</div>
+                        <div className="line-clamp-2 break-words text-sm font-medium leading-[1.35] text-foreground" title={record.media}>{record.media || "-"}</div>
                       </div>
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">

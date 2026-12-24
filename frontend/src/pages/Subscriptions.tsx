@@ -83,10 +83,10 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
   const ws = useSubscriptionsWorkspace(activeTab, notify, closeDiscover)
 
   return (
-    <div className="space-y-3">
-      {/* Minimal Single-Row Header */}
-      <div className="flex items-center justify-between gap-2">
-        <h1 className="shrink-0 text-[22px] sm:text-[26px] font-bold tracking-[-0.03em] text-foreground">
+    <div className="space-y-4">
+      {/* Apple Editorial Header */}
+      <header className="flex items-center justify-between gap-3 border-b border-border pb-3.5">
+        <h1 className="hg-page-title shrink-0">
           资源订阅
         </h1>
 
@@ -101,7 +101,7 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
           </Button>
           {settingsAction}
         </div>
-      </div>
+      </header>
 
       {/* Compact Health Alert Strip only when degraded / unconfigured */}
       {ws.health && ws.health.status !== "ok" && (

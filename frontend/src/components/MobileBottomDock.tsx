@@ -33,12 +33,12 @@ export default function MobileBottomDock({ items }: MobileBottomDockProps) {
     <nav
       aria-label="移动端主导航"
       data-glass-dock="mobile"
-      className="pointer-events-none fixed inset-x-4 bottom-[calc(12px+env(safe-area-inset-bottom,0px))] z-50 lg:hidden"
+      className="hg-mobile-tabbar pb-safe fixed inset-x-0 bottom-0 z-50 lg:hidden"
     >
       <div
         className={cn(
-          "mdy-mobile-dock-pill pointer-events-auto mx-auto",
-          primaryItems.length <= 2 ? "max-w-[228px]" : "max-w-[308px]"
+          "mx-auto grid w-full max-w-[460px] px-2",
+          primaryItems.length <= 2 ? "grid-cols-2" : "grid-cols-3"
         )}
       >
         {primaryItems.map(item => {
@@ -50,11 +50,11 @@ export default function MobileBottomDock({ items }: MobileBottomDockProps) {
               to={item.to}
               end={item.end}
               data-active={active ? "true" : "false"}
-              className="mdy-mobile-dock-item"
+              className="hg-mobile-tabbar-item"
               aria-label={item.label}
               aria-current={active ? "page" : undefined}
             >
-              <Icon className="h-[18px] w-[18px]" strokeWidth={active ? 2.2 : 1.9} />
+              <Icon className="h-[21px] w-[21px]" strokeWidth={active ? 2.25 : 1.8} />
               <span>{item.shortLabel}</span>
             </NavLink>
           )

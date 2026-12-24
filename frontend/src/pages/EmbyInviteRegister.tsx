@@ -179,8 +179,8 @@ export default function EmbyInviteRegisterPage() {
 
       <div className="hg-glass mdy-page-enter w-full max-w-[440px] overflow-hidden rounded-[26px] border border-[var(--hg-hairline-strong)] p-7 sm:p-8 shadow-[var(--hg-shadow-elevated)]">
         <div className="text-center">
-          <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-[18px] bg-gradient-to-br from-[var(--mdy-accent)] to-[#6d5dfc] text-white shadow-[0_10px_28px_color-mix(in_srgb,var(--mdy-accent)_36%,transparent)]">
-            <HexgateLogo className="h-7 w-7 text-white" />
+          <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-[16px] bg-primary text-primary-foreground shadow-sm">
+            <HexgateLogo className="h-7 w-7 text-primary-foreground" />
           </span>
           <h1 className="mt-5 text-[22px] font-bold tracking-[-0.03em] text-foreground">
             Emby 邀请注册

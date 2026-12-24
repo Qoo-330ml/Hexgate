@@ -356,27 +356,27 @@ export default function Layout() {
 
         {/* Mobile & Tablet Compact Header (< lg) */}
         <header className="hg-glass pt-safe sticky top-0 z-30 shrink-0 border-b border-border/80 lg:hidden">
-          <div className="mx-auto flex h-13 w-full items-center justify-between gap-3 px-4">
+          <div className="mx-auto flex h-12 w-full items-center justify-between gap-3 px-4">
             {isMobileHomeSubRoute ? (
               <button
                 type="button"
                 onClick={() => navigate("/")}
-                className="inline-flex items-center gap-0.5 text-[14.5px] font-medium text-primary cursor-pointer"
+                className="inline-flex shrink-0 items-center gap-0.5 text-[14.5px] font-medium text-primary cursor-pointer"
               >
                 <ChevronLeft className="h-4.5 w-4.5" />
                 <span>主页</span>
               </button>
             ) : (
               <NavLink to="/" className="flex shrink-0 items-center gap-2 text-foreground">
-                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-primary text-primary-foreground shadow-xs">
-                  <HexgateLogo className="h-[15px] w-[15px] text-primary-foreground" />
+                <span className="flex h-6.5 w-6.5 shrink-0 items-center justify-center rounded-[7px] bg-primary text-primary-foreground">
+                  <HexgateLogo className="h-[14px] w-[14px] text-primary-foreground" />
                 </span>
                 <span className="text-[15px] font-bold tracking-[-0.025em]">Hexgate</span>
               </NavLink>
             )}
 
             {isMobileHomeSubRoute && (
-              <span className="truncate text-[14.5px] font-semibold text-foreground">
+              <span className="min-w-0 truncate text-[14.5px] font-semibold text-foreground">
                 {currentTitle}
               </span>
             )}
@@ -385,7 +385,7 @@ export default function Layout() {
               <button
                 type="button"
                 onClick={() => openCmdk(true)}
-                className="flex h-8 w-8 items-center justify-center rounded-full border border-border bg-surface text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-secondary/80 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground cursor-pointer"
                 aria-label="搜索页面或设置 (⌘K)"
                 title="搜索页面或设置 (⌘K)"
               >
@@ -406,7 +406,7 @@ export default function Layout() {
           <div
             key={location.pathname.split("/")[1] || "home"}
             className={cn(
-              "mdy-page-enter mx-auto w-full px-4 pt-4 pb-[calc(var(--mobile-dock-clearance)+env(safe-area-inset-bottom,0px)+8px)] sm:px-6 lg:px-8 lg:pt-6 lg:pb-12",
+              "mdy-page-enter mx-auto w-full px-4 pt-4 pb-[calc(var(--mobile-dock-clearance)+env(safe-area-inset-bottom,0px)+16px)] sm:px-6 lg:px-8 lg:pt-6 lg:pb-12",
               isSettingsRoute ? "max-w-[980px]" : "max-w-[1360px]"
             )}
           >

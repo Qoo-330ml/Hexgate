@@ -35,8 +35,8 @@ const defaultAdmin: AdminData = {
 const maxAvatarFileSize = 5 * 1024 * 1024
 
 const themeOptions: Array<{ value: ThemeMode; label: string; desc: string; icon: typeof Sun }> = [
-  { value: "light", label: "浅色", desc: "通透微白画布与淡灰浮层卡片", icon: Sun },
-  { value: "dark", label: "深色", desc: "柔和深炭灰画布与天蓝光晕", icon: Moon },
+  { value: "light", label: "浅色", desc: "纯白编辑部画布与柔和分组卡片", icon: Sun },
+  { value: "dark", label: "深色", desc: "纯净深炭灰画布与柔和层级", icon: Moon },
   { value: "system", label: "跟随系统", desc: "自动同步操作系统外观", icon: Monitor },
 ]
 
@@ -221,17 +221,17 @@ export default function AccountAndAboutPanel() {
             </div>
           </div>
 
-          <div className="grid gap-4 p-4 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label>显示名称</Label>
+          <div className="divide-y divide-border/75">
+            <div className="grid gap-1.5 px-4 py-3 sm:grid-cols-[140px_minmax(0,1fr)] sm:items-center sm:gap-4">
+              <Label className="text-[13px] font-medium text-foreground">显示名称</Label>
               <Input
                 value={profile.display_name}
                 onChange={e => setProfile(prev => ({ ...prev, display_name: e.target.value }))}
                 placeholder="admin"
               />
             </div>
-            <div className="space-y-1.5">
-              <Label>联系邮箱</Label>
+            <div className="grid gap-1.5 px-4 py-3 sm:grid-cols-[140px_minmax(0,1fr)] sm:items-center sm:gap-4">
+              <Label className="text-[13px] font-medium text-foreground">联系邮箱</Label>
               <Input
                 type="email"
                 value={profile.email}
@@ -239,16 +239,16 @@ export default function AccountAndAboutPanel() {
                 placeholder="admin@example.com"
               />
             </div>
-            <div className="space-y-1.5">
-              <Label>管理员登录名</Label>
+            <div className="grid gap-1.5 px-4 py-3 sm:grid-cols-[140px_minmax(0,1fr)] sm:items-center sm:gap-4">
+              <Label className="text-[13px] font-medium text-foreground">管理员登录名</Label>
               <Input
                 value={admin.user}
                 onChange={e => setAdmin(prev => ({ ...prev, user: e.target.value }))}
                 placeholder="admin"
               />
             </div>
-            <div className="space-y-1.5">
-              <Label>管理员密码</Label>
+            <div className="grid gap-1.5 px-4 py-3 sm:grid-cols-[140px_minmax(0,1fr)] sm:items-center sm:gap-4">
+              <Label className="text-[13px] font-medium text-foreground">管理员密码</Label>
               <Input
                 type="password"
                 value={admin.password}
@@ -266,8 +266,8 @@ export default function AccountAndAboutPanel() {
         <div className="hg-inset-group">
           <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4 p-4">
             <div className="flex min-w-0 items-center gap-3.5">
-              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] bg-gradient-to-br from-[var(--mdy-accent)] to-[#6d5dfc] text-white shadow-[0_6px_18px_color-mix(in_srgb,var(--mdy-accent)_32%,transparent)]">
-                <HexgateLogo className="h-5 w-5 text-white" />
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px] bg-primary text-primary-foreground">
+                <HexgateLogo className="h-5 w-5 text-primary-foreground" />
               </span>
               <div className="min-w-0">
                 <div className="flex items-center gap-2">

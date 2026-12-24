@@ -41,10 +41,10 @@ export default function PipelineHub({ embedded = false }: PipelineHubProps) {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+      <header className={embedded ? "flex flex-col gap-3 md:flex-row md:items-center md:justify-between" : "flex flex-col gap-3 border-b border-border pb-4 md:flex-row md:items-end md:justify-between"}>
         <div className="flex items-center justify-between gap-3 md:min-w-0 md:justify-start">
           {!embedded && (
-            <h1 className="shrink-0 text-[21px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">媒体管线</h1>
+            <h1 className="hg-page-title shrink-0">媒体管线</h1>
           )}
           {!embedded && (
             <Button variant="outline" size="sm" className="shrink-0 rounded-full md:hidden" onClick={() => setDefaultsOpen(true)}>
@@ -52,7 +52,7 @@ export default function PipelineHub({ embedded = false }: PipelineHubProps) {
               全局规则
             </Button>
           )}
-          <div className="hidden md:block min-w-0">
+          <div className="hidden md:block min-w-0 overflow-x-auto no-scrollbar">
             <SegmentedControl<PipelineTab>
               value={tab}
               onChange={setTab}
@@ -65,16 +65,18 @@ export default function PipelineHub({ embedded = false }: PipelineHubProps) {
           </div>
         </div>
         <div className="flex items-center gap-2 min-w-0 md:hidden">
-          <SegmentedControl<PipelineTab>
-            value={tab}
-            onChange={setTab}
-            className="flex-1 grid grid-cols-3"
-            options={[
-              { value: "strm", label: "STRM 生成" },
-              { value: "organizer", label: "识别整理" },
-              { value: "upload", label: "上传监控" },
-            ]}
-          />
+          <div className="min-w-0 flex-1 overflow-x-auto no-scrollbar">
+            <SegmentedControl<PipelineTab>
+              value={tab}
+              onChange={setTab}
+              className="w-max min-w-full grid grid-cols-3"
+              options={[
+                { value: "strm", label: "STRM 生成" },
+                { value: "organizer", label: "识别整理" },
+                { value: "upload", label: "上传监控" },
+              ]}
+            />
+          </div>
           {embedded && (
             <Button variant="outline" size="sm" className="shrink-0 rounded-full" onClick={() => setDefaultsOpen(true)}>
               <SlidersHorizontal className="h-3.5 w-3.5" />
@@ -86,7 +88,7 @@ export default function PipelineHub({ embedded = false }: PipelineHubProps) {
           <SlidersHorizontal className="h-3.5 w-3.5" />
           全局规则
         </Button>
-      </div>
+      </header>
 
       <Suspense fallback={<PipelineTabFallback />}>
         {tab === "strm" && <StrmTaskPage embedded configVersion={configVersion} />}

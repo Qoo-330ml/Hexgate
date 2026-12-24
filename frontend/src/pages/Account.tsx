@@ -267,15 +267,15 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
       <div className="space-y-4">
         {/* Page Header (Standalone only) */}
         {!embedded && (
-          <div className="flex flex-wrap items-end justify-between gap-3">
-            <div className="flex flex-wrap items-baseline gap-2.5">
-              <h1 className="text-xl font-bold tracking-[-0.02em] text-foreground">存储池管理</h1>
-              <p className="text-[12.5px] text-muted-foreground">
-                统一管理 115 主驱/多端号池与通用网盘插件（WebDAV / OpenList / 动态驱动）
+          <header className="flex flex-wrap items-end justify-between gap-3 border-b border-border pb-4">
+            <div className="min-w-0">
+              <h1 className="hg-page-title">存储与文件</h1>
+              <p className="mt-1 text-[13px] text-muted-foreground">
+                115 主驱与多端号池、通用网盘驱动插件与文件管理
               </p>
             </div>
             <AutoSaveStatus status={autoSaveStatus} />
-          </div>
+          </header>
         )}
 
         <AccountPoolToolbar

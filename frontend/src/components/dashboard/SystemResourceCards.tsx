@@ -79,7 +79,7 @@ function formatRate(bytesPerSecond: number): string {
 function barColorClass(percent: number): string {
   if (percent >= 90) return "bg-destructive"
   if (percent >= 75) return "bg-warning"
-  return "bg-gradient-to-r from-[var(--mdy-accent)] to-[#7c6bff]"
+  return "bg-primary"
 }
 
 const NetworkSparkline = memo(function NetworkSparkline({ samples }: { samples: NetworkSample[] }) {
@@ -212,21 +212,21 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
   const selectedNetLabel = selectedNetworkInterface === totalNetworkInterface ? "全部接口" : selectedNetworkInterface
 
   return (
-    <div className="hg-grid-matrix grid-cols-1 sm:grid-cols-2 lg:grid-cols-4">
+    <div className="hg-grid-matrix grid-cols-2 lg:grid-cols-4">
       {/* CPU */}
-      <div className="flex flex-col justify-between gap-2 p-3.5 transition-colors hover:bg-[var(--color-surface-hover)]">
-        <div className="flex items-center justify-between text-xs text-muted-foreground">
-          <span className="flex items-center gap-1.5 font-medium"><Cpu className="h-3.5 w-3.5" />CPU</span>
-          <span className="rounded-full bg-secondary px-2 py-0.5 text-[10.5px] font-medium tabular-nums">{systemStats ? `${systemStats.cpu.cores} 核` : "-"}</span>
+      <div className="flex min-w-0 flex-col justify-between gap-2.5 p-3.5 sm:p-4">
+        <div className="flex items-center justify-between gap-1.5 text-xs text-muted-foreground">
+          <span className="flex shrink-0 items-center gap-1.5 font-medium"><Cpu className="h-3.5 w-3.5 text-primary" />CPU</span>
+          <span className="truncate text-[11px] font-medium tabular-nums">{systemStats ? `${systemStats.cpu.cores} 核` : "-"}</span>
         </div>
         {systemLoading ? (
           <Skeleton className="h-5 w-16" />
         ) : (
           <>
-            <div className="text-[19px] font-bold leading-none tracking-[-0.025em] text-foreground tabular-nums">
+            <div className="text-[20px] font-bold leading-none tracking-[-0.025em] text-foreground tabular-nums">
               {systemStats ? `${systemStats.cpu.usage.toFixed(1)}%` : "-"}
             </div>
-            <div className="h-1 w-full overflow-hidden rounded-full bg-secondary">
+            <div className="h-[3.5px] w-full overflow-hidden rounded-full bg-secondary">
               <div
                 className={`h-full rounded-full transition-all ${barColorClass(systemStats?.cpu.usage ?? 0)}`}
                 style={{ width: `${Math.min(100, systemStats?.cpu.usage ?? 0)}%` }}
@@ -237,24 +237,24 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
       </div>
 
       {/* Memory */}
-      <div className="flex flex-col justify-between gap-2 p-3.5 transition-colors hover:bg-[var(--color-surface-hover)]">
-        <div className="flex items-center justify-between text-xs text-muted-foreground">
-          <span className="flex items-center gap-1.5 font-medium"><MemoryStick className="h-3.5 w-3.5" />内存</span>
-          <span className="rounded-full bg-secondary px-2 py-0.5 text-[10.5px] font-medium tabular-nums">{systemStats ? `${systemStats.mem.used_percent.toFixed(0)}%` : "-"}</span>
+      <div className="flex min-w-0 flex-col justify-between gap-2.5 p-3.5 sm:p-4">
+        <div className="flex items-center justify-between gap-1.5 text-xs text-muted-foreground">
+          <span className="flex shrink-0 items-center gap-1.5 font-medium"><MemoryStick className="h-3.5 w-3.5 text-primary" />内存</span>
+          <span className="truncate text-[11px] font-medium tabular-nums">{systemStats ? `${systemStats.mem.used_percent.toFixed(0)}%` : "-"}</span>
         </div>
         {systemLoading ? (
           <Skeleton className="h-5 w-20" />
         ) : (
           <>
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="text-[19px] font-bold leading-none tracking-[-0.025em] text-foreground tabular-nums">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-1.5 gap-y-0.5">
+              <span className="text-[20px] font-bold leading-none tracking-[-0.025em] text-foreground tabular-nums">
                 {systemStats ? formatSize(systemStats.mem.used) : "-"}
               </span>
               <span className="truncate text-[11px] text-muted-foreground tabular-nums">
                 / {systemStats ? formatSize(systemStats.mem.total) : "-"}
               </span>
             </div>
-            <div className="h-1 w-full overflow-hidden rounded-full bg-secondary">
+            <div className="h-[3.5px] w-full overflow-hidden rounded-full bg-secondary">
               <div
                 className={`h-full rounded-full transition-all ${barColorClass(systemStats?.mem.used_percent ?? 0)}`}
                 style={{ width: `${Math.min(100, systemStats?.mem.used_percent ?? 0)}%` }}
@@ -265,14 +265,14 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
       </div>
 
       {/* Disk */}
-      <div className="flex flex-col justify-between gap-2 p-3.5 transition-colors hover:bg-[var(--color-surface-hover)]">
-        <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium"><HardDrive className="h-3.5 w-3.5" />磁盘</span>
+      <div className="flex min-w-0 flex-col justify-between gap-2.5 p-3.5 sm:p-4">
+        <div className="flex items-center justify-between gap-1.5 text-xs text-muted-foreground">
+          <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium"><HardDrive className="h-3.5 w-3.5 text-primary" />磁盘</span>
           {diskPaths.length > 1 ? (
             <button
               type="button"
               onClick={() => setPickingDisk(v => !v)}
-              className="min-w-0 max-w-[60%] truncate rounded-full border border-border bg-secondary/70 px-2 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+              className="min-w-0 max-w-[60%] truncate rounded-full bg-secondary px-2 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
             >
               {pickingDisk ? "完成" : (systemStats?.disk.mount_point || "切换")}
             </button>
@@ -304,15 +304,15 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
           </div>
         ) : (
           <>
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="text-[19px] font-bold leading-none tracking-[-0.025em] text-foreground tabular-nums">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-1.5 gap-y-0.5">
+              <span className="text-[20px] font-bold leading-none tracking-[-0.025em] text-foreground tabular-nums">
                 {systemStats ? formatSize(systemStats.disk.used) : "-"}
               </span>
               <span className="truncate text-[11px] text-muted-foreground tabular-nums">
-                / {systemStats ? formatSize(systemStats.disk.total) : "-"} ({systemStats ? `${systemStats.disk.used_percent.toFixed(0)}%` : "-"})
+                / {systemStats ? formatSize(systemStats.disk.total) : "-"}
               </span>
             </div>
-            <div className="h-1 w-full overflow-hidden rounded-full bg-secondary">
+            <div className="h-[3.5px] w-full overflow-hidden rounded-full bg-secondary">
               <div
                 className={`h-full rounded-full transition-all ${barColorClass(systemStats?.disk.used_percent ?? 0)}`}
                 style={{ width: `${Math.min(100, systemStats?.disk.used_percent ?? 0)}%` }}
@@ -323,13 +323,13 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
       </div>
 
       {/* Network */}
-      <div className="flex flex-col justify-between gap-1.5 p-3.5 transition-colors hover:bg-[var(--color-surface-hover)]">
-        <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium"><Network className="h-3.5 w-3.5" />网络</span>
+      <div className="flex min-w-0 flex-col justify-between gap-2 p-3.5 sm:p-4">
+        <div className="flex items-center justify-between gap-1.5 text-xs text-muted-foreground">
+          <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium"><Network className="h-3.5 w-3.5 text-primary" />网络</span>
           <button
             type="button"
             onClick={() => setPickingNet(v => !v)}
-            className="min-w-0 max-w-[60%] truncate rounded-full border border-border bg-secondary/70 px-2 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+            className="min-w-0 max-w-[60%] truncate rounded-full bg-secondary px-2 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
             title={selectedNetLabel}
           >
             {pickingNet ? "完成" : selectedNetLabel}
@@ -338,7 +338,7 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
         {systemLoading ? (
           <Skeleton className="h-8 w-full" />
         ) : pickingNet ? (
-          <div className="grid max-h-24 grid-cols-1 gap-1 overflow-y-auto sm:grid-cols-2">
+          <div className="grid max-h-24 grid-cols-1 gap-1 overflow-y-auto">
             {interfaceOptions.map(item => (
               <button
                 key={item.name}
@@ -359,12 +359,12 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
             ))}
           </div>
         ) : (
-          <div className="flex items-end justify-between gap-3">
+          <div className="flex items-end justify-between gap-2.5">
             <div className="shrink-0 space-y-0.5 whitespace-nowrap text-xs tabular-nums">
               <div className="font-semibold text-foreground">↓ {formatRate(latestNet?.down ?? 0)}</div>
               <div className="text-muted-foreground">↑ {formatRate(latestNet?.up ?? 0)}</div>
             </div>
-            <div className="min-w-0 flex-1">
+            <div className="hidden min-w-0 flex-1 sm:block">
               <NetworkSparkline samples={networkHistory} />
             </div>
           </div>
