@@ -279,14 +279,49 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
   return (
     <div className="space-y-5">
       {/* Header Bar */}
-      <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-        <div className="flex flex-wrap items-center gap-3">
-          {!embedded && (
-            <h1 className="text-[21px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground flex items-center gap-2">
-              <CreditCard className="h-5 w-5 text-primary" />
-              支付与订单
-            </h1>
-          )}
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {!embedded && (
+              <h1 className="flex items-center gap-2 text-[22px] font-bold tracking-[-0.03em] text-foreground sm:text-[26px]">
+                <CreditCard className="h-5 w-5 text-primary" />
+                支付与积分
+              </h1>
+            )}
+            {settingsSummary && (
+              <Badge variant={settingsSummary.enabled ? "success" : "warning"}>
+                {settingsSummary.enabled ? "收款已开启" : "收款已关闭"}
+              </Badge>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" variant="outline" size="sm" className="rounded-full" onClick={() => void handleCopyPayLink()}>
+              {copiedPayUrl ? <Check className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />}
+              复制 /pay 链接
+            </Button>
+            <a
+              href="/pay"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
+            >
+              预览购买页
+              <ExternalLink className="h-3.5 w-3.5" />
+            </a>
+            <a
+              href="/my"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
+            >
+              用户中心 /my
+              <ExternalLink className="h-3.5 w-3.5" />
+            </a>
+          </div>
+        </div>
+
+        <div className="max-w-full overflow-x-auto no-scrollbar pb-0.5">
           <SegmentedControl<AdminTab>
             value={tab}
             onChange={setTab}
@@ -299,36 +334,6 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
               { value: "settings", label: "通道与风控" },
             ]}
           />
-          {settingsSummary && (
-            <Badge variant={settingsSummary.enabled ? "success" : "warning"}>
-              {settingsSummary.enabled ? "收款已开启" : "收款已关闭"}
-            </Badge>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" variant="outline" size="sm" className="rounded-full" onClick={() => void handleCopyPayLink()}>
-            {copiedPayUrl ? <Check className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />}
-            复制 /pay 链接
-          </Button>
-          <a
-            href="/pay"
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
-          >
-            预览购买页
-            <ExternalLink className="h-3.5 w-3.5" />
-          </a>
-          <a
-            href="/my"
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
-          >
-            用户中心 /my
-            <ExternalLink className="h-3.5 w-3.5" />
-          </a>
         </div>
       </div>
 

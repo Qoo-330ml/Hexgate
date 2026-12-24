@@ -386,7 +386,7 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
               if (fixSection === "sources" || fixSection === "downloaders") {
                 navigate("/settings/extensions")
               } else if (fixSection === "account") {
-                navigate("/settings/storage")
+                navigate("/storage")
               } else {
                 navigate("/settings/general")
               }

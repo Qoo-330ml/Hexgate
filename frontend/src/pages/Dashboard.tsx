@@ -3,9 +3,16 @@ import { Link } from "react-router-dom"
 import {
   ArrowRight,
   CalendarClock,
+  ChevronRight,
+  Cloud,
+  CreditCard,
+  Download,
   Film,
   Play,
+  ScrollText,
   ShieldAlert,
+  Tv,
+  Workflow,
 } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -336,7 +343,7 @@ export default function DashboardPage() {
             Caddy <span className="font-mono font-medium text-foreground">{status?.caddy || "检测中"}</span>
           </Link>
           <Link
-            to="/settings/emby"
+            to="/emby"
             className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs text-muted-foreground shadow-[var(--hg-shadow-card)] transition-colors hover:border-[var(--hg-hairline-strong)] hover:text-foreground"
           >
             <span className={`h-2 w-2 rounded-full ${embyStats?.available ? "bg-success" : "bg-muted-foreground"}`} />
@@ -382,7 +389,7 @@ export default function DashboardPage() {
                   {sessions.length}
                 </span>
               </div>
-              <Link to="/settings/emby" className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline">
+              <Link to="/emby" className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline">
                 进入 Emby <ArrowRight className="h-3 w-3" />
               </Link>
             </div>
@@ -537,6 +544,41 @@ export default function DashboardPage() {
           </section>
         </aside>
       </div>
+
+      {/* Mobile & Tablet Workspace Quick Entry (Desktop uses left sidebar) */}
+      <section className="space-y-2 lg:hidden">
+        <div className="px-1 text-xs font-semibold text-muted-foreground">资料库与运维</div>
+        <div className="hg-inset-group divide-y divide-border/80">
+          {[
+            { to: "/emby", icon: Tv, label: "Emby", desc: "活跃审计 · 直链缓存 · 片头片尾 · 用户" },
+            { to: "/storage", icon: Cloud, label: "存储与文件", desc: "115 号池扫码 · WebDAV · 云端文件管理" },
+            { to: "/pipeline", icon: Workflow, label: "媒体管线", desc: "STRM 生成 · 识别整理 · 上传监控" },
+            { to: "/downloaders", icon: Download, label: "下载器", desc: "qBittorrent / Transmission 任务管理" },
+            { to: "/payments", icon: CreditCard, label: "支付与积分", desc: "套餐商品 · 订单流水 · 积分运营" },
+            { to: "/logs", icon: ScrollText, label: "系统日志", desc: "实时日志追踪与异常排查" },
+          ].map(entry => {
+            const Icon = entry.icon
+            return (
+              <Link
+                key={entry.to}
+                to={entry.to}
+                className="flex items-center justify-between gap-3 px-4 py-3 transition-colors active:bg-[var(--color-surface-hover)]"
+              >
+                <div className="flex min-w-0 items-center gap-3">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-primary/10 text-primary">
+                    <Icon className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-[14px] font-medium text-foreground">{entry.label}</div>
+                    <div className="truncate text-[12px] text-muted-foreground">{entry.desc}</div>
+                  </div>
+                </div>
+                <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground/75" />
+              </Link>
+            )
+          })}
+        </div>
+      </section>
 
       {/* Secondary Tier: Host Resource Telemetry */}
       <SystemResourceCards />

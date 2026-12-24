@@ -1,58 +1,60 @@
 @import "tailwindcss";
 
 /* =========================================================
-   Hexgate × Mediary Liquid Glass Design System
-   Light: Airy Near-White Canvas (#fcfcfc) + Soft Mist Cards (#f4f4f6) + #1d62f0 Accent
-   Dark:  Soft Charcoal Canvas (#171717) + Elevated Matte Cards (#212121) + #4db8ff Accent
+   Hexgate × Apple Podcasts Editorial Design System
+   Light: Pure Editorial Canvas (#ffffff) + Frosted Sidebar (#f6f6f8) + Soft Mist Cards (#f5f5f7) + #1d62f0
+   Dark:  Soft Charcoal Canvas (#171719) + Frosted Sidebar (#1c1c1e) + Elevated Matte Cards (#222225) + #4db8ff
    ========================================================= */
 @theme {
-  --color-background: #fcfcfc;
-  --color-foreground: #1b1b1d;
-  --color-card: #f4f4f6;
-  --color-card-foreground: #1b1b1d;
+  --color-background: #ffffff;
+  --color-foreground: #1d1d1f;
+  --color-card: #f5f5f7;
+  --color-card-foreground: #1d1d1f;
   --color-popover: #ffffff;
-  --color-popover-foreground: #1b1b1d;
+  --color-popover-foreground: #1d1d1f;
   --color-primary: #1d62f0;
   --color-primary-foreground: #ffffff;
   --color-secondary: #ececf0;
-  --color-secondary-foreground: #1b1b1d;
+  --color-secondary-foreground: #1d1d1f;
   --color-muted: #ececf0;
-  --color-muted-foreground: #6e6e73;
-  --color-accent: rgba(29, 98, 240, 0.13);
+  --color-muted-foreground: #636366;
+  --color-accent: rgba(29, 98, 240, 0.11);
   --color-accent-foreground: #1d62f0;
   --color-destructive: #e5484d;
   --color-destructive-foreground: #ffffff;
-  --color-success: #24a159;
+  --color-success: #248a3d;
   --color-success-foreground: #ffffff;
   --color-info: #1d62f0;
   --color-info-foreground: #ffffff;
-  --color-warning: #e5930b;
+  --color-warning: #d97706;
   --color-warning-foreground: #ffffff;
-  --color-border: rgba(0, 0, 0, 0.08);
+  --color-border: rgba(0, 0, 0, 0.085);
   --color-input: rgba(0, 0, 0, 0.09);
   --color-ring: rgba(29, 98, 240, 0.24);
-  --color-sidebar: rgba(247, 247, 249, 0.88);
+  --color-sidebar: rgba(246, 246, 248, 0.9);
   --color-surface: #ffffff;
   --color-surface-hover: rgba(0, 0, 0, 0.042);
-  --color-surface-active: rgba(29, 98, 240, 0.12);
+  --color-surface-active: rgba(29, 98, 240, 0.11);
   --radius: 1rem;
 }
 
 :root {
-  /* Mediary Core HSL Tokens (Light) */
-  --bg-main: 0 0% 99%;
-  --bg-card: 240 9% 96%;
+  /* Core HSL Tokens (Light) */
+  --bg-main: 0 0% 100%;
+  --bg-card: 240 14% 96%;
   --bg-card-elevated: 0 0% 100%;
-  --bg-card-hover: 240 7% 93%;
+  --bg-card-hover: 240 8% 93%;
   --bg-input: 240 10% 98%;
-  --text-main: 240 4% 11%;
-  --text-muted: 240 2% 44%;
-  --text-subtle: 240 3% 56%;
+  --text-main: 240 4% 12%;
+  --text-muted: 240 2% 40%;
+  --text-subtle: 240 3% 54%;
   --mdy-accent: #1d62f0;
   --mdy-accent-2: #0e53dd;
   --mdy-btn-primary: #1d62f0;
   --mdy-btn-primary-hover: #0e53dd;
   --mdy-btn-on-primary: #ffffff;
+  --hg-settings-canvas: #f2f2f7;
+  --hg-settings-group: #ffffff;
 
   /* Liquid Glass Optical Layers (Light) */
   --lg-fill: linear-gradient(155deg, rgba(255, 255, 255, 0.82) 0%, rgba(245, 245, 247, 0.62) 100%);
@@ -81,10 +83,10 @@
   /* Hexgate Semantic Aliases */
   --hg-card-pad: 1rem;
   --hg-grid-line: rgba(0, 0, 0, 0.035);
-  --hg-hairline: rgba(0, 0, 0, 0.07);
+  --hg-hairline: rgba(0, 0, 0, 0.075);
   --hg-hairline-strong: rgba(0, 0, 0, 0.14);
-  --hg-glass: rgba(255, 255, 255, 0.78);
-  --hg-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.03), 0 6px 20px rgba(0, 0, 0, 0.03);
+  --hg-glass: rgba(255, 255, 255, 0.82);
+  --hg-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.025);
   --hg-shadow-elevated: 0 18px 48px rgba(0, 0, 0, 0.12), 0 3px 10px rgba(0, 0, 0, 0.05);
   --hg-switch-off: rgba(110, 110, 115, 0.28);
   --hg-heat-0: #eaeaf0;
@@ -102,51 +104,53 @@
 }
 
 .dark {
-  /* Tailwind Semantic Overrides (Mediary Dark Charcoal Palette) */
-  --color-background: #171717;
-  --color-foreground: #e5e5e7;
-  --color-card: #212121;
-  --color-card-foreground: #e5e5e7;
-  --color-popover: #262628;
-  --color-popover-foreground: #e5e5e7;
+  /* Tailwind Semantic Overrides (Apple Dark Charcoal Palette) */
+  --color-background: #171719;
+  --color-foreground: #f2f2f4;
+  --color-card: #222225;
+  --color-card-foreground: #f2f2f4;
+  --color-popover: #26262a;
+  --color-popover-foreground: #f2f2f4;
   --color-primary: #4db8ff;
   --color-primary-foreground: #06131f;
-  --color-secondary: #2a2a2d;
-  --color-secondary-foreground: #e5e5e7;
-  --color-muted: #2a2a2d;
-  --color-muted-foreground: #99999f;
-  --color-accent: rgba(77, 184, 255, 0.18);
+  --color-secondary: #2c2c30;
+  --color-secondary-foreground: #f2f2f4;
+  --color-muted: #2c2c30;
+  --color-muted-foreground: #98989d;
+  --color-accent: rgba(77, 184, 255, 0.16);
   --color-accent-foreground: #4db8ff;
   --color-destructive: #ff6b72;
   --color-destructive-foreground: #ffffff;
-  --color-success: #4dd49b;
+  --color-success: #30d158;
   --color-success-foreground: #042516;
   --color-info: #4db8ff;
   --color-info-foreground: #06131f;
   --color-warning: #f5b95b;
   --color-warning-foreground: #1b170d;
-  --color-border: rgba(255, 255, 255, 0.075);
-  --color-input: rgba(255, 255, 255, 0.09);
+  --color-border: rgba(255, 255, 255, 0.09);
+  --color-input: rgba(255, 255, 255, 0.1);
   --color-ring: rgba(77, 184, 255, 0.34);
-  --color-sidebar: rgba(23, 23, 25, 0.88);
-  --color-surface: #272729;
+  --color-sidebar: rgba(28, 28, 30, 0.9);
+  --color-surface: #27272b;
   --color-surface-hover: rgba(255, 255, 255, 0.055);
-  --color-surface-active: rgba(77, 184, 255, 0.16);
+  --color-surface-active: rgba(77, 184, 255, 0.15);
 
-  /* Mediary Core HSL Tokens (Dark) */
-  --bg-main: 0 0% 9%;
-  --bg-card: 0 0% 13%;
-  --bg-card-elevated: 0 0% 16%;
-  --bg-card-hover: 0 0% 16.5%;
-  --bg-input: 0 0% 11.5%;
-  --text-main: 0 0% 90%;
-  --text-muted: 0 0% 60%;
-  --text-subtle: 0 0% 45%;
+  /* Core HSL Tokens (Dark) */
+  --bg-main: 240 4% 9.5%;
+  --bg-card: 240 4% 14%;
+  --bg-card-elevated: 240 4% 17%;
+  --bg-card-hover: 240 4% 18%;
+  --bg-input: 240 4% 12%;
+  --text-main: 240 6% 95%;
+  --text-muted: 240 3% 61%;
+  --text-subtle: 240 3% 46%;
   --mdy-accent: #4db8ff;
   --mdy-accent-2: #57aaff;
   --mdy-btn-primary: #176fcc;
   --mdy-btn-primary-hover: #2585e1;
   --mdy-btn-on-primary: #ffffff;
+  --hg-settings-canvas: #141416;
+  --hg-settings-group: #222225;
 
   /* Liquid Glass Optical Layers (Dark — Authentic Mediary 5-Layer Depth) */
   --lg-fill: linear-gradient(160deg, rgba(28, 28, 30, 0.74) 0%, rgba(18, 18, 20, 0.58) 100%);
@@ -212,18 +216,6 @@
     transition: background-color 0.22s ease, color 0.22s ease;
   }
 
-  /* Subtle Mediary Ambient Aura */
-  body::before {
-    content: "";
-    position: fixed;
-    inset: 0;
-    pointer-events: none;
-    z-index: 0;
-    background:
-      radial-gradient(60% 42% at 15% -6%, color-mix(in srgb, var(--mdy-accent) 10%, transparent), transparent 65%),
-      radial-gradient(45% 36% at 88% 4%, color-mix(in srgb, var(--mdy-accent-2) 6%, transparent), transparent 65%);
-  }
-
   /* 防止 iOS Safari 聚焦输入框时触发页面自动缩放 */
   @media (max-width: 767px) {
     input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
@@ -269,13 +261,24 @@
   -webkit-backdrop-filter: blur(26px) saturate(1.55);
 }
 
-/* Mediary Inset Grouped Surface */
+/* Apple Podcasts Translucent Left Sidebar */
+.hg-sidebar-shell {
+  background: var(--color-sidebar);
+  backdrop-filter: blur(28px) saturate(1.5);
+  -webkit-backdrop-filter: blur(28px) saturate(1.5);
+}
+
+/* Apple Inset Grouped Surface */
 .hg-inset-group {
-  background: var(--color-card);
-  border-radius: 18px;
+  background: var(--hg-settings-group);
+  border-radius: 16px;
   border: 1px solid var(--color-border);
-  box-shadow: var(--hg-shadow-card);
   overflow: hidden;
+}
+
+/* Settings stage: elevate Card surfaces into crisp Apple Inset Grouped cards */
+.hg-settings-stage {
+  --color-card: var(--hg-settings-group);
 }
 
 /* Soft Spaced Bento Grid */
@@ -370,7 +373,7 @@
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.26);
 }
 
-@media (min-width: 768px) {
+@media (min-width: 1024px) {
   .mdy-sticky-save-bar {
     bottom: 16px;
   }

@@ -1,20 +1,31 @@
 import { useEffect, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import {
+  ChevronsUpDown,
   Info,
   LogOut,
-  Palette,
+  Monitor,
+  Moon,
+  Sun,
   UserRound,
   type LucideIcon,
 } from "lucide-react"
 import { clearToken, cn } from "@/lib/utils"
 import { clearApiQueryCache } from "@/lib/query"
 import { stopServerEvents } from "@/lib/sse"
-import type { ProfileData } from "@/lib/config"
+import { useTheme } from "@/lib/theme"
+import type { ProfileData, ThemeMode } from "@/lib/config"
+
+const themeChoices: Array<{ value: ThemeMode; label: string; icon: LucideIcon }> = [
+  { value: "light", label: "浅色", icon: Sun },
+  { value: "dark", label: "深色", icon: Moon },
+  { value: "system", label: "系统", icon: Monitor },
+]
 
 type AccountMenuProps = {
   profile: ProfileData
   collapsed?: boolean
+  fullWidth?: boolean
   placement?: "top" | "bottom"
   onOpenAccountSettings: () => void
 }
@@ -50,10 +61,12 @@ function MenuItem({
 export default function AccountMenu({
   profile,
   collapsed = false,
+  fullWidth = false,
   placement = "bottom",
   onOpenAccountSettings,
 }: AccountMenuProps) {
   const navigate = useNavigate()
+  const { colorMode, setColorMode } = useTheme()
   const [open, setOpen] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
   const displayName = profile.display_name || "admin"
@@ -89,14 +102,17 @@ export default function AccountMenu({
   }
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} className={cn("relative", fullWidth && "w-full")}>
       <button
         type="button"
         onClick={() => setOpen(v => !v)}
         className={cn(
-          "flex items-center rounded-full border border-border bg-card p-1 text-left transition-all hover:border-[var(--hg-hairline-strong)] hover:bg-[hsl(var(--bg-card-hover))] cursor-pointer",
-          open && "border-primary/50 bg-[var(--color-surface-active)]",
-          collapsed ? "justify-center" : "sm:gap-2 sm:pr-2.5"
+          "flex items-center text-left transition-all cursor-pointer",
+          fullWidth
+            ? "w-full gap-2.5 rounded-[10px] px-2 py-1.5 hover:bg-[var(--color-surface-hover)]"
+            : "rounded-full border border-border bg-card p-1 hover:border-[var(--hg-hairline-strong)] hover:bg-[hsl(var(--bg-card-hover))]",
+          open && (fullWidth ? "bg-[var(--color-surface-active)]" : "border-primary/50 bg-[var(--color-surface-active)]"),
+          !fullWidth && (collapsed ? "justify-center" : "sm:gap-2 sm:pr-2.5")
         )}
         aria-haspopup="menu"
         aria-expanded={open}
@@ -113,14 +129,24 @@ export default function AccountMenu({
             }}
           />
         ) : (
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[var(--mdy-accent)] to-[#6d5dfc] text-[11px] font-semibold text-white">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-primary text-[11px] font-semibold text-primary-foreground">
             {initials}
           </span>
         )}
-        {!collapsed && (
-          <span className="hidden max-w-[96px] truncate text-[12.5px] font-medium text-foreground sm:inline">
-            {displayName}
-          </span>
+        {fullWidth ? (
+          <>
+            <div className="min-w-0 flex-1 leading-tight">
+              <div className="truncate text-[13px] font-semibold text-foreground">{displayName}</div>
+              <div className="truncate text-[11px] text-muted-foreground">管理员</div>
+            </div>
+            <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          </>
+        ) : (
+          !collapsed && (
+            <span className="hidden max-w-[96px] truncate text-[12.5px] font-medium text-foreground sm:inline">
+              {displayName}
+            </span>
+          )
         )}
       </button>
 
@@ -142,8 +168,33 @@ export default function AccountMenu({
           </div>
           <div className="mt-0.5 text-[11.5px] text-muted-foreground">偏好与凭据统一收拢在设置中心</div>
         </div>
+        <div className="border-b border-border px-2 py-2">
+          <div className="mb-1.5 px-0.5 text-[11px] font-medium text-muted-foreground">外观主题</div>
+          <div className="grid grid-cols-3 gap-1 rounded-xl bg-secondary/80 p-1">
+            {themeChoices.map(opt => {
+              const Icon = opt.icon
+              const active = colorMode === opt.value
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setColorMode(opt.value)}
+                  className={cn(
+                    "flex h-7 items-center justify-center gap-1 rounded-lg text-[11.5px] font-medium transition-all cursor-pointer",
+                    active
+                      ? "bg-card text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                  aria-pressed={active}
+                >
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <span>{opt.label}</span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
         <div className="py-1">
-          <MenuItem icon={Palette} label="外观与主题" onClick={openUnifiedAccount} />
           <MenuItem icon={UserRound} label="管理员资料与密码" onClick={openUnifiedAccount} />
           <MenuItem icon={Info} label="关于 Hexgate" onClick={openUnifiedAccount} />
         </div>

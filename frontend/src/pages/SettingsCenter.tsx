@@ -4,13 +4,10 @@ import {
   Bell,
   ChevronLeft,
   ChevronRight,
-  Cloud,
-  CreditCard,
   Globe,
   Puzzle,
   Search,
   Tv,
-  Workflow,
   type LucideIcon,
 } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
@@ -20,13 +17,7 @@ import { cn } from "@/lib/utils"
 import { useUiModulePrefs } from "@/lib/uiModules"
 
 const ConfigPage = lazy(() => import("@/pages/Config"))
-const AccountPage = lazy(() => import("@/pages/Account"))
-const PipelineHub = lazy(() => import("@/pages/PipelineHub"))
 const PlaybackMonitorPage = lazy(() => import("@/pages/PlaybackMonitor"))
-const DirectCachePanel = lazy(() => import("@/pages/playback-monitor/DirectCachePanel"))
-const MediaSegmentsPanel = lazy(() => import("@/pages/emby/MediaSegmentsPanel"))
-const UserListPage = lazy(() => import("@/pages/UserList"))
-const PaymentAdminPage = lazy(() => import("@/pages/PaymentAdmin"))
 const SourcePluginsPanel = lazy(() => import("@/pages/subscriptions/SourcePluginsPanel"))
 const DownloadersPanel = lazy(() => import("@/pages/subscriptions/DownloadersPanel"))
 const PluginPackagesPanel = lazy(() => import("@/pages/settings/PluginPackagesPanel"))
@@ -35,27 +26,31 @@ const AccountAndAboutPanel = lazy(() => import("@/pages/settings/AccountAndAbout
 function SettingsPanelFallback() {
   return (
     <div className="animate-pulse space-y-4">
-      <div className="h-28 rounded-[18px] border border-border bg-card" />
-      <div className="h-44 rounded-[18px] border border-border bg-card" />
+      <div className="h-28 rounded-[16px] border border-border bg-[var(--hg-settings-group)]" />
+      <div className="h-44 rounded-[16px] border border-border bg-[var(--hg-settings-group)]" />
     </div>
   )
 }
 
 export type SettingsSectionId =
   | "general"
-  | "storage"
-  | "pipeline"
   | "emby"
-  | "payment"
-  | "extensions"
   | "notify"
+  | "extensions"
 
 type SettingsCategory = {
   id: SettingsSectionId
   label: string
   subtitle: string
   icon: LucideIcon
-  color: string
+  keywords: string
+}
+
+type SettingsSearchShortcut = {
+  label: string
+  desc: string
+  section: SettingsSectionId
+  targetPath: string
   keywords: string
 }
 
@@ -65,63 +60,45 @@ const CATEGORIES: SettingsCategory[] = [
     label: "基础与偏好",
     subtitle: "网络接入、TMDB 密钥、外观主题、管理员凭据与版本",
     icon: Globe,
-    color: "#1d62f0",
     keywords: "ip host domain proxy webhook api key tmdb admin profile password avatar theme dark light about version 网络 代理 域名 管理员 密码 头像 主题 关于",
   },
   {
-    id: "storage",
-    label: "存储池",
-    subtitle: "115 主副号池扫码、流控策略与 WebDAV / OpenList 插件",
-    icon: Cloud,
-    color: "#0ea5e9",
-    keywords: "115 cookie 扫码 开放平台 openlist webdav qps 签到 秒传 同播 访客清理 存储池",
-  },
-  {
-    id: "pipeline",
-    label: "媒体管线",
-    subtitle: "STRM 生成、影视识别整理、上传监控与全局管线规则",
-    icon: Workflow,
-    color: "#14b8a6",
-    keywords: "pipeline strm organizer upload 媒体管线 管线 识别 整理 上传 监控 刮削 命名",
-  },
-  {
     id: "emby",
-    label: "Emby",
-    subtitle: "活跃审计、直链缓存、片头片尾、用户管理及接入与风控",
+    label: "Emby 接入与风控",
+    subtitle: "Emby 服务器接入、302 预热、删除联动、影子库与并发/IP 风控",
     icon: Tv,
-    color: "#24a159",
-    keywords: "emby 302 预热 删除联动 webhook 影子库 风控 ip 并发 客户端 白名单 monitor users 活跃 审计 直链 缓存 片头片尾 用户 邀请码",
-  },
-  {
-    id: "payment",
-    label: "支付与积分",
-    subtitle: "套餐商品、订单流水、积分运营与商城、对账上线与通道风控",
-    icon: CreditCard,
-    color: "#f59e0b",
-    keywords: "pay payment order product xorpay refund points checkin shop coupon airdrop reconcile 支付 订单 套餐 退款 通道 收款 积分 签到 商城 红包 空投 对账",
-  },
-  {
-    id: "extensions",
-    label: "扩展与协作",
-    subtitle: "统一管理资源源顺位、下载器与外置插件上传/链接安装",
-    icon: Puzzle,
-    color: "#6d5dfc",
-    keywords: "source plugin downloader pansou tg pt anime mikan nyaa dmhy 动漫 qbittorrent transmission hexpool 协作 插件 下载器 订阅源 模块 排序 优先级 上传 链接 安装 外置 私有",
+    keywords: "emby 302 预热 删除联动 webhook 影子库 风控 ip 并发 客户端 白名单 rules config 接入 服务器",
   },
   {
     id: "notify",
     label: "通知通道",
     subtitle: "事件点选、Bark、企业微信应用、Server 酱、Webhook 与 SMTP",
     icon: Bell,
-    color: "#ef4444",
     keywords: "notify notification smtp 邮件 bark serverchan 企微 webhook 推送 测试通知",
   },
+  {
+    id: "extensions",
+    label: "扩展与协作",
+    subtitle: "主导航模块显隐、资源源顺位、下载器与外置插件管理",
+    icon: Puzzle,
+    keywords: "source plugin downloader pansou tg pt anime mikan nyaa dmhy 动漫 qbittorrent transmission hexpool 协作 插件 下载器 订阅源 模块 排序 优先级 上传 链接 安装",
+  },
+]
+
+const SEARCH_SHORTCUTS: SettingsSearchShortcut[] = [
+  { label: "网络接入、代理与 TMDB 密钥", desc: "基础与偏好", section: "general", targetPath: "/settings/general", keywords: "ip host domain proxy tmdb webhook api key 网络 代理 域名 刮削" },
+  { label: "管理员账号、密码与外观主题", desc: "基础与偏好", section: "general", targetPath: "/settings/general", keywords: "admin profile password avatar theme dark light about version 管理员 密码 头像 主题 深色 浅色 关于" },
+  { label: "Emby 服务器、302 预热与删除联动", desc: "Emby 接入与风控", section: "emby", targetPath: "/settings/emby", keywords: "emby server 302 预热 删除联动 webhook 影子库" },
+  { label: "播放并发限制与异地 IP 风控规则", desc: "Emby 接入与风控", section: "emby", targetPath: "/settings/emby", keywords: "风控 ip 并发 客户端 白名单 拦截 risk concurrent" },
+  { label: "Bark / 企微 / SMTP / Webhook 通知", desc: "通知通道", section: "notify", targetPath: "/settings/notify", keywords: "notify bark wechat 企微 smtp 邮件 serverchan webhook 推送" },
+  { label: "资源订阅源与 HexPool 协作", desc: "扩展与协作", section: "extensions", targetPath: "/settings/extensions?tab=sources", keywords: "source pansou tg pt anime mikan nyaa hexpool 订阅源 协作 秒传" },
+  { label: "下载器实例与硬链规则（qB / TR）", desc: "扩展与协作", section: "extensions", targetPath: "/settings/extensions?tab=downloaders", keywords: "downloader qbittorrent transmission 下载器 硬链" },
+  { label: "外置插件包上传与链接安装", desc: "扩展与协作", section: "extensions", targetPath: "/settings/extensions?tab=packages", keywords: "plugin package 插件 外置 上传 安装" },
 ]
 
 function resolveSectionId(raw?: string): { id: SettingsSectionId; explicit: boolean; openHexPool?: boolean } {
   if (!raw) return { id: "general", explicit: false }
   if (raw === "account") return { id: "general", explicit: true }
-  if (raw === "payments") return { id: "payment", explicit: true }
   if (raw === "hexpool") return { id: "extensions", explicit: true, openHexPool: true }
   const found = CATEGORIES.find(c => c.id === raw)
   return found ? { id: found.id, explicit: true } : { id: "general", explicit: false }
@@ -136,69 +113,21 @@ function GeneralSettingsCombined() {
   )
 }
 
-type EmbySettingsTab = "realtime" | "cache" | "segments" | "users" | "config"
-
-const EMBY_SETTINGS_TABS: { value: EmbySettingsTab; label: string }[] = [
-  { value: "realtime", label: "活跃与审计" },
-  { value: "cache", label: "直链缓存" },
-  { value: "segments", label: "片头片尾" },
-  { value: "users", label: "用户管理" },
-  { value: "config", label: "接入与风控" },
-]
-
-function parseEmbySettingsTab(raw: string | null | undefined): EmbySettingsTab {
-  if (raw === "cache") return "cache"
-  if (raw === "segments") return "segments"
-  if (raw === "users") return "users"
-  if (raw === "config" || raw === "rules") return "config"
-  return "realtime"
-}
-
-function EmbySettingsCombined() {
-  const [searchParams, setSearchParams] = useSearchParams()
-  const activeTab = parseEmbySettingsTab(searchParams.get("tab"))
-
-  const handleTabChange = (next: EmbySettingsTab) => {
-    setSearchParams({ tab: next }, { replace: true })
-  }
-
+function EmbyConfigAndRules() {
   return (
-    <div className="space-y-5">
-      <div className="min-w-0">
-        <SegmentedControl<EmbySettingsTab>
-          value={activeTab}
-          onChange={handleTabChange}
-          options={EMBY_SETTINGS_TABS}
-          className="w-fit max-w-full overflow-x-auto"
-        />
-      </div>
-
-      <Suspense fallback={<SettingsPanelFallback />}>
-        {activeTab === "realtime" ? (
-          <PlaybackMonitorPage mode="activity" />
-        ) : activeTab === "cache" ? (
-          <DirectCachePanel />
-        ) : activeTab === "segments" ? (
-          <MediaSegmentsPanel />
-        ) : activeTab === "users" ? (
-          <UserListPage embedded />
-        ) : (
-          <ConfigPage
-            section="emby"
-            renderAfter={({ config, updateConfig, savedTick }) => (
-              <Suspense fallback={null}>
-                <PlaybackMonitorPage
-                  mode="rules"
-                  externalConfig={config}
-                  onExternalUpdateConfig={updateConfig}
-                  externalSavedTick={savedTick}
-                />
-              </Suspense>
-            )}
+    <ConfigPage
+      section="emby"
+      renderAfter={({ config, updateConfig, savedTick }) => (
+        <Suspense fallback={<SettingsPanelFallback />}>
+          <PlaybackMonitorPage
+            mode="rules"
+            externalConfig={config}
+            onExternalUpdateConfig={updateConfig}
+            externalSavedTick={savedTick}
           />
-        )}
-      </Suspense>
-    </div>
+        </Suspense>
+      )}
+    />
   )
 }
 
@@ -286,9 +215,9 @@ function ExtensionsSettingsCombined({ initialOpenHexPool = false }: { initialOpe
 
   return (
     <div className="space-y-5">
-      {/* Lightweight Module Visibility Toggles */}
+      {/* Apple Inset Grouped Module Visibility Toggle */}
       <section className="space-y-2">
-        <div className="px-1 text-xs font-semibold text-muted-foreground">主导航扩展模块显隐</div>
+        <div className="px-3 text-xs font-semibold text-muted-foreground">主导航模块显隐</div>
         <div className="hg-inset-group divide-y divide-border">
           <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
             <div className="min-w-0">
@@ -298,7 +227,7 @@ function ExtensionsSettingsCombined({ initialOpenHexPool = false }: { initialOpe
                   {modulePrefs.subscriptions ? "已显示" : "已隐藏"}
                 </Badge>
               </div>
-              <div className="mt-0.5 text-xs text-muted-foreground">关闭后从主导航隐藏订阅入口，不影响已有底层配置</div>
+              <div className="mt-0.5 text-xs text-muted-foreground">关闭后从侧边栏与移动端底栏隐藏订阅入口，不影响已有配置</div>
             </div>
             <Switch
               checked={modulePrefs.subscriptions}
@@ -327,24 +256,24 @@ function ExtensionsSettingsCombined({ initialOpenHexPool = false }: { initialOpe
   )
 }
 
-export default function SettingsCenter() {
+export default function SettingsCenter({ forcedSection }: { forcedSection?: SettingsSectionId } = {}) {
   const { section } = useParams<{ section?: string }>()
   const navigate = useNavigate()
   const [searchQuery, setSearchQuery] = useState("")
 
-  const resolved = useMemo(() => resolveSectionId(section), [section])
+  const resolved = useMemo(() => resolveSectionId(forcedSection ?? section), [forcedSection, section])
   const activeId = resolved.id
   const hasExplicitSection = resolved.explicit
   const activeCategory = CATEGORIES.find(c => c.id === activeId) ?? CATEGORIES[0]
 
-  const matchedCategories = useMemo(() => {
+  const matchedShortcuts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
     if (!q) return []
-    return CATEGORIES.filter(
-      c =>
-        c.label.toLowerCase().includes(q) ||
-        c.subtitle.toLowerCase().includes(q) ||
-        c.keywords.toLowerCase().includes(q)
+    return SEARCH_SHORTCUTS.filter(
+      item =>
+        item.label.toLowerCase().includes(q) ||
+        item.desc.toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q)
     )
   }, [searchQuery])
 
@@ -353,191 +282,184 @@ export default function SettingsCenter() {
     navigate(`/settings/${id}`)
   }
 
-  const ActiveIcon = activeCategory.icon
+  const openShortcut = (path: string) => {
+    setSearchQuery("")
+    navigate(path)
+  }
+
   const isSearching = Boolean(searchQuery.trim())
 
   return (
     <div className="space-y-5">
-      {/* Compact Heading */}
-      <div className={cn("flex items-center justify-between gap-3", hasExplicitSection && "hidden lg:flex")}>
-        <h1 className="text-[21px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">
-          设置
-        </h1>
-      </div>
+      {/* Editorial Header + Compact Cross-Section Search */}
+      <div
+        className={cn(
+          "flex flex-col gap-3 border-b border-border pb-4 sm:flex-row sm:items-end sm:justify-between",
+          hasExplicitSection && "hidden lg:flex"
+        )}
+      >
+        <div className="min-w-0">
+          <h1 className="text-[24px] sm:text-[28px] font-bold tracking-[-0.03em] text-foreground">
+            系统设置
+          </h1>
+          <p className="mt-0.5 text-[13px] text-muted-foreground">
+            所有系统参数、风控策略、通知与扩展统一集中管理
+          </p>
+        </div>
 
-      {/* Mobile Search Bar */}
-      {!hasExplicitSection && (
-        <div className="relative lg:hidden">
-          <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+        <div className="relative w-full sm:w-64">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
           <input
-            type="text"
+            type="search"
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
-            placeholder="搜索设置（如 115 / 管线 / Emby / 支付 / 通知）"
-            className="h-10.5 w-full rounded-2xl border border-border bg-card pl-10 pr-4 text-[14px] text-foreground shadow-[var(--hg-shadow-card)] outline-none transition-all placeholder:text-muted-foreground focus:border-primary focus:ring-2 focus:ring-ring"
+            placeholder="搜索配置项（如 302 / TMDB / Bark）"
+            className="h-9 w-full rounded-xl border border-border bg-[var(--hg-settings-group)] pl-8.5 pr-3 text-[13px] text-foreground outline-none transition-all placeholder:text-muted-foreground focus:border-primary focus:ring-2 focus:ring-ring"
           />
         </div>
-      )}
+      </div>
 
-      {/* Mobile Hub List (5 Flat Clean Items) */}
-      {!hasExplicitSection && !isSearching && (
-        <div className="hg-inset-group divide-y divide-border/80 lg:hidden">
+      {/* Desktop Top Segmented Category Bar (Single-Level, ZERO Double Sidebar) */}
+      {!isSearching && (
+        <nav
+          aria-label="设置分类"
+          className="hidden lg:flex items-center gap-1.5 rounded-2xl border border-border bg-[var(--hg-settings-group)] p-1.5"
+        >
           {CATEGORIES.map(cat => {
             const Icon = cat.icon
+            const active = cat.id === activeId
             return (
               <button
                 key={cat.id}
                 type="button"
                 onClick={() => selectCategory(cat.id)}
-                className="flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left transition-colors active:bg-[var(--color-surface-hover)] cursor-pointer"
+                aria-current={active ? "page" : undefined}
+                className={cn(
+                  "flex flex-1 items-center justify-center gap-2 rounded-xl px-3 py-2 text-[13.5px] transition-all cursor-pointer",
+                  active
+                    ? "bg-[var(--color-surface-active)] font-semibold text-primary"
+                    : "font-medium text-muted-foreground hover:bg-[var(--color-surface-hover)] hover:text-foreground"
+                )}
               >
-                <div className="flex min-w-0 items-center gap-3">
-                  <span
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] text-white shadow-xs"
-                    style={{ backgroundColor: cat.color }}
-                  >
-                    <Icon className="h-4 w-4" />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-[14px] font-semibold text-foreground">{cat.label}</div>
-                    <div className="truncate text-[12px] text-muted-foreground">{cat.subtitle}</div>
-                  </div>
-                </div>
-                <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground/75" />
+                <Icon className="h-4 w-4 shrink-0 text-primary" strokeWidth={active ? 2.2 : 1.9} />
+                <span className="truncate">{cat.label}</span>
               </button>
             )
           })}
-        </div>
+        </nav>
       )}
 
-      {/* Desktop 2-Column Shell */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[204px_minmax(0,1fr)] lg:items-start">
-        <aside className="hidden min-w-0 space-y-3 lg:sticky lg:top-6 lg:block">
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={e => setSearchQuery(e.target.value)}
-              placeholder="搜索设置..."
-              className="h-9 w-full rounded-xl border border-border bg-card pl-8.5 pr-3 text-[13px] text-foreground shadow-[var(--hg-shadow-card)] outline-none transition-all placeholder:text-muted-foreground focus:border-primary focus:ring-2 focus:ring-ring"
-            />
-          </div>
-
-          <nav className="space-y-1">
+      {/* Mobile Native Inset Grouped Category List */}
+      {!hasExplicitSection && !isSearching && (
+        <div className="space-y-2 lg:hidden">
+          <div className="px-3 text-xs font-semibold text-muted-foreground">配置分区</div>
+          <div className="hg-inset-group divide-y divide-border/80">
             {CATEGORIES.map(cat => {
               const Icon = cat.icon
-              const active = !isSearching && cat.id === activeId
               return (
                 <button
                   key={cat.id}
                   type="button"
                   onClick={() => selectCategory(cat.id)}
-                  className={cn(
-                    "flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13.5px] transition-all cursor-pointer",
-                    active
-                      ? "bg-[var(--color-surface-active)] font-semibold text-primary"
-                      : "font-medium text-muted-foreground hover:bg-card hover:text-foreground"
-                  )}
+                  className="flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left transition-colors active:bg-[var(--color-surface-hover)] cursor-pointer"
                 >
-                  <span
-                    className="flex h-6.5 w-6.5 shrink-0 items-center justify-center rounded-[8px] text-white shadow-xs"
-                    style={{ backgroundColor: cat.color }}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                  </span>
-                  <span className="truncate">{cat.label}</span>
+                  <div className="flex min-w-0 items-center gap-3">
+                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-primary/10 text-primary">
+                      <Icon className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-[14px] font-semibold text-foreground">{cat.label}</div>
+                      <div className="truncate text-[12px] text-muted-foreground">{cat.subtitle}</div>
+                    </div>
+                  </div>
+                  <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground/75" />
                 </button>
               )
             })}
-          </nav>
-        </aside>
+          </div>
+          <p className="px-3 pt-1 text-[12px] text-muted-foreground">
+            Emby 播放审计、存储与文件、媒体管线、支付与日志已归入「主页」快捷入口。
+          </p>
+        </div>
+      )}
 
-        {/* Right Settings Stage */}
+      {/* Search Results (Both Desktop & Mobile) */}
+      {isSearching ? (
+        <div className="space-y-2.5">
+          <div className="px-2 text-[12.5px] text-muted-foreground">
+            搜索 “{searchQuery.trim()}” 找到 {matchedShortcuts.length} 项匹配配置
+          </div>
+          <div className="hg-inset-group divide-y divide-border">
+            {matchedShortcuts.length === 0 ? (
+              <div className="p-8 text-center text-[13px] text-muted-foreground">
+                未找到匹配的配置项，试试“302”、“TMDB”、“风控”、“Bark”、“SMTP”或“下载器”。
+              </div>
+            ) : (
+              matchedShortcuts.map(item => {
+                const cat = CATEGORIES.find(c => c.id === item.section) ?? CATEGORIES[0]
+                const Icon = cat.icon
+                return (
+                  <button
+                    key={`${item.section}-${item.label}`}
+                    type="button"
+                    onClick={() => openShortcut(item.targetPath)}
+                    className="flex w-full items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-[var(--color-surface-hover)] cursor-pointer"
+                  >
+                    <div className="flex min-w-0 items-center gap-3">
+                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-primary/10 text-primary">
+                        <Icon className="h-4 w-4" />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-[14px] font-medium text-foreground">{item.label}</div>
+                        <div className="truncate text-xs text-muted-foreground">{item.desc}</div>
+                      </div>
+                    </div>
+                    <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
+                  </button>
+                )
+              })
+            )}
+          </div>
+        </div>
+      ) : (
+        /* Active Section Content */
         <section
           className={cn(
-            "min-w-0 max-w-[1040px] space-y-5",
-            !hasExplicitSection && !isSearching && "hidden lg:block"
+            "min-w-0 space-y-5",
+            !hasExplicitSection && "hidden lg:block"
           )}
         >
-          {isSearching ? (
-            <div className="space-y-3">
-              <div className="text-[13px] text-muted-foreground">
-                搜索 “{searchQuery.trim()}” 找到 {matchedCategories.length} 个相关分区
-              </div>
-              <div className="hg-inset-group divide-y divide-border">
-                {matchedCategories.length === 0 ? (
-                  <div className="p-8 text-center text-[13px] text-muted-foreground">
-                    未找到匹配的设置项，试试“115”、“Emby”、“风控”、“TMDB”或“通知”。
-                  </div>
-                ) : (
-                  matchedCategories.map(cat => {
-                    const Icon = cat.icon
-                    return (
-                      <button
-                        key={cat.id}
-                        type="button"
-                        onClick={() => selectCategory(cat.id)}
-                        className="flex w-full items-center justify-between gap-4 p-4 text-left transition-colors hover:bg-[var(--color-surface-hover)] cursor-pointer"
-                      >
-                        <div className="flex min-w-0 items-center gap-3.5">
-                          <span
-                            className="flex h-8.5 w-8.5 shrink-0 items-center justify-center rounded-xl text-white shadow-xs"
-                            style={{ backgroundColor: cat.color }}
-                          >
-                            <Icon className="h-4 w-4" />
-                          </span>
-                          <div className="min-w-0">
-                            <div className="text-[14px] font-semibold text-foreground">{cat.label}</div>
-                            <div className="truncate text-xs text-muted-foreground">{cat.subtitle}</div>
-                          </div>
-                        </div>
-                        <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
-                      </button>
-                    )
-                  })
-                )}
-              </div>
-            </div>
-          ) : (
-            <>
-              <button
-                type="button"
-                onClick={() => navigate("/settings")}
-                className="inline-flex items-center gap-1 rounded-full border border-border bg-card px-3 py-1.5 text-[12.5px] font-medium text-muted-foreground transition-colors hover:text-foreground lg:hidden cursor-pointer"
-              >
-                <ChevronLeft className="h-3.5 w-3.5" />
-                返回设置
-              </button>
+          {/* Mobile Push-View Back Header */}
+          <div className="flex items-center justify-between gap-3 lg:hidden">
+            <button
+              type="button"
+              onClick={() => navigate("/settings")}
+              className="inline-flex items-center gap-0.5 text-[14.5px] font-medium text-primary cursor-pointer"
+            >
+              <ChevronLeft className="h-4.5 w-4.5" />
+              <span>设置</span>
+            </button>
+            <span className="truncate text-[14.5px] font-semibold text-foreground">
+              {activeCategory.label}
+            </span>
+            <span className="w-12" aria-hidden="true" />
+          </div>
 
-              <header className="flex items-center gap-3">
-                <span
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[11px] text-white shadow-xs"
-                  style={{ backgroundColor: activeCategory.color }}
-                >
-                  <ActiveIcon className="h-4.5 w-4.5" />
-                </span>
-                <div className="min-w-0">
-                  <h2 className="text-[18px] sm:text-[20px] font-bold tracking-[-0.025em] text-foreground">
-                    {activeCategory.label}
-                  </h2>
-                  <p className="text-[12.5px] text-muted-foreground">{activeCategory.subtitle}</p>
-                </div>
-              </header>
+          <header className="space-y-0.5">
+            <h2 className="text-[19px] sm:text-[21px] font-bold tracking-[-0.025em] text-foreground">
+              {activeCategory.label}
+            </h2>
+            <p className="text-[12.5px] text-muted-foreground">{activeCategory.subtitle}</p>
+          </header>
 
-              <Suspense fallback={<SettingsPanelFallback />}>
-                {activeId === "general" && <GeneralSettingsCombined />}
-                {activeId === "storage" && <AccountPage embedded />}
-                {activeId === "pipeline" && <PipelineHub embedded />}
-                {activeId === "emby" && <EmbySettingsCombined />}
-                {activeId === "payment" && <PaymentAdminPage embedded />}
-                {activeId === "extensions" && <ExtensionsSettingsCombined initialOpenHexPool={Boolean(resolved.openHexPool)} />}
-                {activeId === "notify" && <ConfigPage section="notification" />}
-              </Suspense>
-            </>
-          )}
+          <Suspense fallback={<SettingsPanelFallback />}>
+            {activeId === "general" && <GeneralSettingsCombined />}
+            {activeId === "emby" && <EmbyConfigAndRules />}
+            {activeId === "notify" && <ConfigPage section="notification" />}
+            {activeId === "extensions" && <ExtensionsSettingsCombined initialOpenHexPool={Boolean(resolved.openHexPool)} />}
+          </Suspense>
         </section>
-      </div>
+      )}
     </div>
   )
 }

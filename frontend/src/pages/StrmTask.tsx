@@ -261,7 +261,7 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
             请前往{" "}
             <Link to="/settings/general" className="font-medium underline underline-offset-2">基础与偏好</Link>
             {" "}或{" "}
-            <Link to="/settings/storage" className="font-medium underline underline-offset-2">存储池</Link>
+            <Link to="/storage" className="font-medium underline underline-offset-2">存储与文件</Link>
             {" "}完成后重试
           </p>
         </AlertBanner>

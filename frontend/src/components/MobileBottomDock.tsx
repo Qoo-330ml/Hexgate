@@ -1,5 +1,6 @@
 import { NavLink, useLocation } from "react-router-dom"
 import type { LucideIcon } from "lucide-react"
+import { cn } from "@/lib/utils"
 
 export type DockNavItem = {
   to: string
@@ -8,6 +9,7 @@ export type DockNavItem = {
   icon: LucideIcon
   end?: boolean
   mobilePrimary?: boolean
+  matchPrefixes?: string[]
 }
 
 type MobileBottomDockProps = {
@@ -15,21 +17,30 @@ type MobileBottomDockProps = {
 }
 
 function isRouteActive(pathname: string, item: DockNavItem) {
-  if (item.end) return pathname === item.to
-  return pathname === item.to || pathname.startsWith(`${item.to}/`)
+  if (item.end && pathname === item.to) return true
+  if (!item.end && (pathname === item.to || pathname.startsWith(`${item.to}/`))) return true
+  if (item.matchPrefixes?.some(prefix => pathname === prefix || pathname.startsWith(`${prefix}/`))) {
+    return true
+  }
+  return false
 }
 
 export default function MobileBottomDock({ items }: MobileBottomDockProps) {
   const location = useLocation()
-  const primaryItems = items.filter(item => item.mobilePrimary).slice(0, 5)
+  const primaryItems = items.filter(item => item.mobilePrimary).slice(0, 3)
 
   return (
     <nav
       aria-label="移动端主导航"
       data-glass-dock="mobile"
-      className="pointer-events-none fixed inset-x-3 bottom-[calc(12px+env(safe-area-inset-bottom,0px))] z-50 md:hidden"
+      className="pointer-events-none fixed inset-x-4 bottom-[calc(12px+env(safe-area-inset-bottom,0px))] z-50 lg:hidden"
     >
-      <div className="mdy-mobile-dock-pill pointer-events-auto mx-auto max-w-[430px]">
+      <div
+        className={cn(
+          "mdy-mobile-dock-pill pointer-events-auto mx-auto",
+          primaryItems.length <= 2 ? "max-w-[228px]" : "max-w-[308px]"
+        )}
+      >
         {primaryItems.map(item => {
           const Icon = item.icon
           const active = isRouteActive(location.pathname, item)
