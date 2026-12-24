@@ -28,7 +28,7 @@ import {
   type LevelScope,
 } from "./logs/useLogsStream"
 
-export default function LogsPage() {
+export default function LogsPage({ embedded = false }: { embedded?: boolean } = {}) {
   const { toast } = useToast()
 
   const [levelScope, setLevelScope] = useState<LevelScope>("")
@@ -220,6 +220,7 @@ export default function LogsPage() {
       )}
     >
       <LogFilterHeader
+        embedded={embedded}
         page={page}
         paused={paused}
         debug115Enabled={debug115Enabled}

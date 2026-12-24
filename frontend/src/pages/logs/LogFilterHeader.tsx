@@ -24,6 +24,7 @@ import {
 import type { LevelScope } from "./useLogsStream"
 
 interface LogFilterHeaderProps {
+  embedded?: boolean
   page: number
   paused: boolean
   debug115Enabled: boolean
@@ -50,6 +51,7 @@ interface LogFilterHeaderProps {
 }
 
 export default function LogFilterHeader({
+  embedded = false,
   page,
   paused,
   debug115Enabled,
@@ -111,9 +113,11 @@ export default function LogFilterHeader({
       {/* 顶栏：Mediary 极简标题与克制操作栏 */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h1 className="text-[22px] font-bold tracking-[-0.03em] text-foreground sm:text-[26px]">
-            系统日志
-          </h1>
+          {(!embedded || fullscreen) && (
+            <h1 className="text-[22px] font-bold tracking-[-0.03em] text-foreground sm:text-[26px]">
+              系统日志
+            </h1>
+          )}
 
           {page > 1 ? (
             <button
