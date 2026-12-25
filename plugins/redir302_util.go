@@ -8,6 +8,7 @@ import (
 	neturl "net/url"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 var errBodyTooLarge = errors.New("body too large")
@@ -39,9 +40,13 @@ func newCDNHTTPClient(cookieStr string, proxyURL string) *http.Client {
 		".115.com": ck,
 		"115.com":  ck,
 	}}
-	transport := &http.Transport{
-		DisableCompression: true,
-	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableCompression = true
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 32
+	transport.IdleConnTimeout = 90 * time.Second
+	transport.TLSHandshakeTimeout = 10 * time.Second
+	transport.ResponseHeaderTimeout = 30 * time.Second
 	if proxyURL != "" {
 		if proxyParsed, err := neturl.Parse(proxyURL); err == nil {
 			transport.Proxy = http.ProxyURL(proxyParsed)

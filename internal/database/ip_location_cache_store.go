@@ -43,3 +43,8 @@ func (s *IPLocationCacheStore) Upsert(db *gorm.DB, cache *IPLocationCache) error
 func (s *IPLocationCacheStore) MarkUploaded(db *gorm.DB, ip string, uploadedAt time.Time) error {
 	return db.Model(&IPLocationCache{}).Where("ip = ?", ip).Update("uploaded_at", uploadedAt).Error
 }
+
+func (s *IPLocationCacheStore) CleanExpired(db *gorm.DB, olderThan time.Duration) (int64, error) {
+	cutoff := time.Now().Add(-olderThan)
+	return deleteOlderThanBatched(db, "ip_location_cache", "ip", "expires_at", cutoff, "", defaultCleanupBatchSize)
+}

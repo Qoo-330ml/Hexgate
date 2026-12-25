@@ -51,6 +51,8 @@ type Store struct {
 	systemLogHook        func(level, category, message string, metadata any)
 	systemLogDedupeMu    sync.Mutex
 	systemLogLastSeen    map[string]time.Time
+	logBatcherMu         sync.RWMutex
+	logBatcher           *logBatcher
 }
 
 func (s *Store) SetDebug115Mode(enabled bool) {
@@ -122,7 +124,48 @@ func GetStore() *Store {
 	return globalStore.Load()
 }
 
+func (s *Store) EnableAsyncLogBatching() {
+	if s == nil {
+		return
+	}
+	s.logBatcherMu.Lock()
+	defer s.logBatcherMu.Unlock()
+	if s.logBatcher == nil {
+		s.logBatcher = newLogBatcher(s, defaultLogBatchSize, defaultLogFlushInterval)
+	}
+}
+
+func (s *Store) getLogBatcher() *logBatcher {
+	if s == nil {
+		return nil
+	}
+	s.logBatcherMu.RLock()
+	b := s.logBatcher
+	s.logBatcherMu.RUnlock()
+	return b
+}
+
+func (s *Store) FlushLogs() {
+	if b := s.getLogBatcher(); b != nil {
+		b.flush()
+	}
+}
+
+func (s *Store) stopLogBatcher() {
+	if s == nil {
+		return
+	}
+	s.logBatcherMu.Lock()
+	b := s.logBatcher
+	s.logBatcher = nil
+	s.logBatcherMu.Unlock()
+	if b != nil {
+		b.close()
+	}
+}
+
 func (s *Store) Close() error {
+	s.stopLogBatcher()
 	return Close()
 }
 
@@ -271,7 +314,11 @@ func (s *Store) LogSystem(level, category, message string, metadata ...any) {
 	if s.shouldSkipDuplicateSystemLog(level, category, message, hasMeta) {
 		return
 	}
-	if err := s.SystemLogs.Create(s.DB, level, category, message, meta); err != nil {
+	if b := s.getLogBatcher(); b != nil {
+		entry := s.SystemLogs.Build(level, category, message, meta)
+		entry.CreatedAt = time.Now()
+		b.enqueueSystem(entry)
+	} else if err := s.SystemLogs.Create(s.DB, level, category, message, meta); err != nil {
 		if s.logger != nil {
 			s.logger.Warnf("写入系统日志失败: %v", err)
 		}
@@ -479,6 +526,13 @@ func (s *Store) ListSuccessfulOrganizerRecordsByTask(taskIndex int) ([]Organizer
 	return s.OrganizerRecords.ListSuccessfulByTask(s.DB, taskIndex)
 }
 
+func (s *Store) ListSuccessfulOrganizerPathsByTask(taskIndex int) ([]OrganizerRecord, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.OrganizerRecords.ListSuccessfulPathsByTask(s.DB, taskIndex)
+}
+
 func (s *Store) ListSuccessfulOrganizerRecordsByPipeline(pipelineJobID uint) ([]OrganizerRecord, error) {
 	if s.DB == nil {
 		return nil, fmt.Errorf("database not initialized")
@@ -616,10 +670,34 @@ func (s *Store) LogApiRequest(eventType, category, method, reqURL, driverType, a
 	if s.DB == nil {
 		return
 	}
+	if b := s.getLogBatcher(); b != nil {
+		entry := s.ApiRequestLogs.Build(eventType, category, method, reqURL, driverType, accountName, statusCode, duration, isSuccess, errMsg, clientIP, extra)
+		entry.CreatedAt = time.Now()
+		b.enqueueApi(entry)
+		return
+	}
 	if err := s.ApiRequestLogs.Record(s.DB, eventType, category, method, reqURL, driverType, accountName, statusCode, duration, isSuccess, errMsg, clientIP, extra); err != nil {
 		if s.logger != nil {
 			s.logger.Warnf("写入接口请求日志失败: %v", err)
 		}
+	}
+}
+
+// LogApiRequestBatch 将已构建的接口请求日志一次性落盘，多条时在单事务内提交以减少写锁争用。
+func (s *Store) LogApiRequestBatch(rows []ApiRequestLog) {
+	if s == nil || s.DB == nil || len(rows) == 0 {
+		return
+	}
+	var err error
+	if len(rows) == 1 {
+		err = s.ApiRequestLogs.BatchCreate(s.DB, rows)
+	} else {
+		err = s.DB.Transaction(func(tx *gorm.DB) error {
+			return s.ApiRequestLogs.BatchCreate(tx, rows)
+		})
+	}
+	if err != nil && s.logger != nil {
+		s.logger.Warnf("批量写入接口请求日志失败 (count=%d): %v", len(rows), err)
 	}
 }
 
@@ -648,6 +726,7 @@ func (s *Store) QueryApiRequestLogs(q ApiRequestLogQuery) ([]ApiRequestLog, int6
 	if s.DB == nil {
 		return nil, 0, fmt.Errorf("database not initialized")
 	}
+	s.FlushLogs()
 	return s.ApiRequestLogs.List(s.DB, q)
 }
 
@@ -655,6 +734,7 @@ func (s *Store) GetApiRequestStatsByEventType(startTime, endTime string) ([]ApiR
 	if s.DB == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
+	s.FlushLogs()
 	return s.ApiRequestLogs.StatsByEventType(s.DB, startTime, endTime)
 }
 
@@ -662,6 +742,7 @@ func (s *Store) GetApiRequestCountByEventType(startTime, endTime string) (map[st
 	if s.DB == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
+	s.FlushLogs()
 	return s.ApiRequestLogs.CountByEventType(s.DB, startTime, endTime)
 }
 
@@ -669,6 +750,7 @@ func (s *Store) GetApiRequestCountByCategory(startTime, endTime string) (map[str
 	if s.DB == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
+	s.FlushLogs()
 	return s.ApiRequestLogs.CountByCategory(s.DB, startTime, endTime)
 }
 
@@ -676,6 +758,7 @@ func (s *Store) GetApiRequestCountByAccount(startTime, endTime string) (map[stri
 	if s.DB == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
+	s.FlushLogs()
 	return s.ApiRequestLogs.CountByAccount(s.DB, startTime, endTime)
 }
 
@@ -683,6 +766,7 @@ func (s *Store) GetApiRequestHourlyCount(startTime, endTime string) ([]ApiReques
 	if s.DB == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
+	s.FlushLogs()
 	return s.ApiRequestLogs.HourlyCount(s.DB, startTime, endTime)
 }
 
@@ -690,9 +774,13 @@ func (s *Store) RunCleanup() error {
 	if s.DB == nil {
 		return fmt.Errorf("database not initialized")
 	}
+	s.FlushLogs()
 
 	days30 := 30
 	days90 := 90
+	now := time.Now()
+	cutoff30d := now.AddDate(0, 0, -days30)
+	cutoff90d := now.AddDate(0, 0, -days90)
 
 	var errs []error
 	logOrCollect := func(name string, n int64, err error) {
@@ -722,17 +810,39 @@ func (s *Store) RunCleanup() error {
 		n, err = s.StrmLifeEvents.DeleteProcessedOlderThan(s.DB, 14)
 		logOrCollect("14天前生活事件去重记录", n, err)
 	}
+	if s.IPLocationCaches != nil {
+		n, err = s.IPLocationCaches.CleanExpired(s.DB, 7*24*time.Hour)
+		logOrCollect("7天前过期 IP 归属地缓存", n, err)
+	}
+	if s.PathPickCodes != nil {
+		n, err = s.PathPickCodes.CleanExpired(s.DB, 30*24*time.Hour)
+		logOrCollect("30天前未更新路径 PickCode 缓存", n, err)
+	}
+	if s.EmbyPathCaches != nil {
+		n, err = s.EmbyPathCaches.CleanExpired(s.DB, 30*24*time.Hour)
+		logOrCollect("30天前未更新 Emby 路径缓存", n, err)
+	}
 
 	for _, item := range []struct {
-		name string
-		sql  string
+		name       string
+		table      string
+		timeCol    string
+		cutoff     time.Time
+		extraWhere string
 	}{
-		{"30天前资源候选记录", "DELETE FROM resource_candidates WHERE created_at < datetime('now', '-30 days')"},
-		{"90天前订阅动态记录", "DELETE FROM subscription_activities WHERE created_at < datetime('now', '-90 days')"},
-		{"90天前 HexPool 转存记录", "DELETE FROM hexpool_transfer_logs WHERE created_at < datetime('now', '-90 days')"},
+		{"30天前资源候选记录", "resource_candidates", "created_at", cutoff30d, ""},
+		{"90天前订阅动态记录", "subscription_activities", "created_at", cutoff90d, ""},
+		{"90天前 HexPool 转存记录", "hexpool_transfer_logs", "created_at", cutoff90d, ""},
+		{"90天前已结束 Emby 播放会话", "emby_playback_sessions", "ended_at", cutoff90d, "ended_at IS NOT NULL"},
+		{"90天前 Emby 风控事件", "emby_risk_events", "created_at", cutoff90d, ""},
 	} {
-		res := s.DB.Exec(item.sql)
-		logOrCollect(item.name, res.RowsAffected, res.Error)
+		n, err := deleteOlderThanBatched(s.DB, item.table, "id", item.timeCol, item.cutoff, item.extraWhere, defaultCleanupBatchSize)
+		logOrCollect(item.name, n, err)
+	}
+
+	// 清理结束后让 SQLite 增量更新查询计划统计信息，防止大批量删除后索引选择退化。
+	if err := s.DB.Exec("PRAGMA optimize").Error; err != nil && s.logger != nil {
+		s.logger.Debugf("执行 PRAGMA optimize 失败: %v", err)
 	}
 
 	return errors.Join(errs...)

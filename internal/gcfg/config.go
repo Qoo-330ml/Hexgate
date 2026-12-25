@@ -1833,6 +1833,12 @@ func Load(path string) (*Config, error) {
 	return loadCached(path)
 }
 
+// LoadReadOnly 返回进程内共享的只读配置快照（零拷贝、低频 stat 节流）。
+// 仅适用于纯读取的热路径接口，调用方绝对不可修改返回结构体的任何字段、切片或 map。
+func LoadReadOnly(path string) (*Config, error) {
+	return loadCachedReadOnly(path)
+}
+
 func loadUncached(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {

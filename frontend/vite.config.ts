@@ -17,16 +17,32 @@ export default defineConfig({
   },
   base: '/',
   build: {
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks(id) {
-          if (id.includes('node_modules/react-dom')) return 'vendor-react'
-          if (id.includes('node_modules/react-router')) return 'vendor-react'
-          if (id.includes('node_modules/react/')) return 'vendor-react'
-          if (id.includes('node_modules/lucide-react')) return 'vendor-lucide'
-          if (id.includes('node_modules/@radix-ui')) return 'vendor-radix'
-          if (id.includes('node_modules/qrcode')) return 'vendor-qrcode'
-          if (id.includes('node_modules')) return 'vendor-other'
+        codeSplitting: {
+          includeDependenciesRecursively: false,
+          groups: [
+            {
+              name: 'vendor-react',
+              test: /[\\/]node_modules[\\/](react|react-dom|scheduler|react-router|react-router-dom)[\\/]/,
+              priority: 40,
+            },
+            {
+              name: 'vendor-query',
+              test: /[\\/]node_modules[\\/]@tanstack[\\/]/,
+              priority: 30,
+            },
+            {
+              name: 'vendor-radix',
+              test: /[\\/]node_modules[\\/](@radix-ui|@floating-ui|react-remove-scroll|react-remove-scroll-bar|use-sidecar|use-callback-ref|aria-hidden|react-style-singleton|get-nonce|detect-node-es)[\\/]/,
+              priority: 20,
+            },
+            {
+              name: 'vendor-qrcode',
+              test: /[\\/]node_modules[\\/](qrcode|dijkstrajs|pngjs)[\\/]/,
+              priority: 10,
+            },
+          ],
         },
       },
     },

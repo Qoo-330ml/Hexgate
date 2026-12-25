@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react"
 import { applyTheme, getTheme, getUiTheme, applyUiTheme } from "@/lib/utils"
-import type { ThemeMode, UiTheme } from "@/lib/config"
+import type { ThemeMode, UiTheme } from "@/lib/primitives"
 
 export const uiThemeOptions: Array<{ value: UiTheme; label: string; description: string }> = [
   { value: "default", label: "Mediary Liquid Glass 极简风", description: "液态玻璃悬浮底栏、柔和暗灰层级与通透留白卡片。" },

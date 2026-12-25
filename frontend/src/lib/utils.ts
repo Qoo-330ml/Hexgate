@@ -1,6 +1,6 @@
 import { clsx, type ClassValue } from "clsx"
 import { twMerge } from "tailwind-merge"
-import { normalizeUiTheme, type ThemeMode, type UiTheme } from "@/lib/config"
+import { normalizeUiTheme, type ThemeMode, type UiTheme } from "@/lib/primitives"
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/drivers/115/internal/p115"
@@ -431,8 +432,17 @@ func (u instance115Uploader) UploadStream(ctx context.Context, dstDirRef, fileNa
 	return u.uploadStreamIO(ctx, dstDirRef, fileName, fileSize, reader)
 }
 
+var copyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 256<<10)
+		return &buf
+	},
+}
+
 func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
-	buf := make([]byte, 128<<10)
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	buf := *bufPtr
 	var total int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -616,6 +626,8 @@ func toPluginEntries(files []models.File) []vfsplugin.Entry {
 
 func newCDNHTTPClient(cookieStr, proxyStr string) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 64
+	transport.MaxIdleConnsPerHost = 16
 	if transport.TLSClientConfig == nil {
 		transport.TLSClientConfig = &tls.Config{}
 	}

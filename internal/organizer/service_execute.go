@@ -591,8 +591,10 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				}
 			}
 		}
-		if err := sleepWithContext(ctx, moveSleep); err != nil {
-			return strmEntries, err
+		if drv == nil || drv.Kind() == "" || drv.Kind() == vfs.Kind115 {
+			if err := sleepWithContext(ctx, moveSleep); err != nil {
+				return strmEntries, err
+			}
 		}
 	}
 	return strmEntries, nil

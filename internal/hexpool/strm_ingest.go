@@ -275,8 +275,9 @@ func (m *Manager) TriggerStrmSync(input StrmSyncInput) {
 	if !cfg.Enabled || strings.TrimSpace(cfg.PoolURL) == "" || strings.TrimSpace(cfg.NodeToken) == "" {
 		return
 	}
+	parentCtx := m.lifecycleContext()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
+		ctx, cancel := context.WithTimeout(parentCtx, 25*time.Minute)
 		defer cancel()
 		summary, err := m.IngestStrmSync(ctx, input)
 		if m.logger != nil {
@@ -559,19 +560,27 @@ func (m *Manager) IngestStrmSync(ctx context.Context, input StrmSyncInput) (summ
 	// Process removals (by path and/or SHA1), excluding any SHA1 that was just upserted/moved within scope.
 	if len(input.RemovedPaths) > 0 || len(input.RemovedSHA1s) > 0 {
 		removedPathSet := make(map[string]struct{}, len(input.RemovedPaths))
+		removedPathList := make([]string, 0, len(input.RemovedPaths))
 		for _, p := range input.RemovedPaths {
 			if np := normalizeDirPath(p); np != "" {
-				removedPathSet[np] = struct{}{}
+				if _, exists := removedPathSet[np]; !exists {
+					removedPathSet[np] = struct{}{}
+					removedPathList = append(removedPathList, np)
+				}
 			}
 		}
 		removedSHA1Set := make(map[string]struct{}, len(input.RemovedSHA1s))
+		removedSHA1List := make([]string, 0, len(input.RemovedSHA1s))
 		for _, s := range input.RemovedSHA1s {
 			if norm, serr := hexpoolproto.ValidateSHA1(s); serr == nil {
-				removedSHA1Set[norm] = struct{}{}
+				if _, exists := removedSHA1Set[norm]; !exists {
+					removedSHA1Set[norm] = struct{}{}
+					removedSHA1List = append(removedSHA1List, norm)
+				}
 			}
 		}
 
-		existing, err := m.store.HexPool.ListEnabledPublishedByOrigins(m.store.DB, driverName, nil)
+		existing, err := m.store.HexPool.ListEnabledPublishedByPathsOrSHA1s(m.store.DB, driverName, removedPathList, removedSHA1List)
 		if err != nil {
 			return summary, err
 		}

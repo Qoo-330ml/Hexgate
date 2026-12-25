@@ -105,6 +105,10 @@ func openDB(cfg Config) (*gorm.DB, error) {
 
 	db, err := gorm.Open(getSQLiteDialector(buildSQLiteDSN(cfg.DBPath)), &gorm.Config{
 		Logger: gormLogger,
+		// 单条 Create/Update/Delete 语句在 SQLite 中天然具备原子性；
+		// 关闭 GORM 默认隐式事务可消除每条单写的额外 BEGIN IMMEDIATE/COMMIT 往返，
+		// 显著降低多连接/双进程下的写锁争用（多语句原子操作仍通过显式 db.Transaction 保护）。
+		SkipDefaultTransaction: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open database failed: %w", err)
@@ -129,9 +133,11 @@ func GetDB() *gorm.DB {
 }
 
 func Close() error {
+	if st := globalStore.Swap(nil); st != nil {
+		st.stopLogBatcher()
+	}
 	dbMu.Lock()
 	defer dbMu.Unlock()
-	globalStore.Store(nil)
 	if globalDB == nil {
 		return nil
 	}

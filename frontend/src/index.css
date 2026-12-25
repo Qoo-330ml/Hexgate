@@ -586,3 +586,21 @@
   background-size: 20px 20px;
   animation: hg-stripe-slide 1.4s linear infinite;
 }
+
+/* 仅用于首屏折叠线以下的长列表/网格项：跳过离屏布局与绘制并隔离局部重排 */
+.hg-cv-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 58px;
+}
+
+.hg-cv-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 156px;
+}
+
+@supports not (content-visibility: auto) {
+  .hg-cv-row,
+  .hg-cv-card {
+    contain: layout style paint;
+  }
+}

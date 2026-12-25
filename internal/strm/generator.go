@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
@@ -19,6 +20,19 @@ import (
 
 const maxOutputNameBytes = strmpath.MaxOutputNameBytes
 const metadataDownloadQPS = 1
+const strmWriteWorkers = 8
+const metadataNon115Workers = 4
+
+var strmCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 512*1024)
+		return &buf
+	},
+}
+
+type strmDriverKindProvider interface {
+	Kind() vfs.Kind
+}
 
 type StrmDriver interface {
 	GetFileByPath(ctx context.Context, path string) (*vfs.File, error)
@@ -158,6 +172,13 @@ func resolveStrmOutputPath(relPath, outputDir string) (string, string, error) {
 	return strmRelPath, strmFullPath, err
 }
 
+func resolveStrmOutputPathWithBase(relPath, baseAbs string) (string, string, error) {
+	ext := filepath.Ext(relPath)
+	strmRelPath := shortenOutputRelPath(relPath[:len(relPath)-len(ext)] + ".strm")
+	strmFullPath, err := safeOutputPathWithBase(baseAbs, strmRelPath)
+	return strmRelPath, strmFullPath, err
+}
+
 type WrittenStrm struct {
 	SourcePath  string `json:"source_path"`
 	StrmRelPath string `json:"strm_rel_path"`
@@ -283,6 +304,14 @@ func shortenOutputRelPath(relPath string) string {
 }
 
 func safeOutputPath(outputDir, relPath string) (string, error) {
+	baseAbs, err := filepath.Abs(outputDir)
+	if err != nil {
+		return "", err
+	}
+	return safeOutputPathWithBase(baseAbs, relPath)
+}
+
+func safeOutputPathWithBase(baseAbs, relPath string) (string, error) {
 	cleanRel := filepath.Clean(filepath.FromSlash(strings.TrimSpace(relPath)))
 	if cleanRel == "." || cleanRel == "" {
 		return "", fmt.Errorf("输出路径为空")
@@ -291,14 +320,7 @@ func safeOutputPath(outputDir, relPath string) (string, error) {
 		return "", fmt.Errorf("拒绝不安全的输出路径: %s", relPath)
 	}
 
-	baseAbs, err := filepath.Abs(outputDir)
-	if err != nil {
-		return "", err
-	}
-	targetAbs, err := filepath.Abs(filepath.Join(baseAbs, cleanRel))
-	if err != nil {
-		return "", err
-	}
+	targetAbs := filepath.Join(baseAbs, cleanRel)
 	relToBase, err := filepath.Rel(baseAbs, targetAbs)
 	if err != nil {
 		return "", err
@@ -314,26 +336,42 @@ func WriteStrmFiles(redirectHost string, mode string, stripPrefix int, allMedia 
 	return
 }
 
+type strmWriteOutcome struct {
+	created     bool
+	skipped     bool
+	overwritten bool
+	failed      bool
+	written     *WrittenStrm
+	logFormat   string
+	logArgs     []interface{}
+}
+
 func WriteStrmFilesDetailed(redirectHost string, mode string, stripPrefix int, allMedia []MediaEntry, outputDir, cleanRoot string, preferPickCode bool, log LogFunc) (created, skipped, overwritten, failed int, written []WrittenStrm) {
 	mode = normalizeConflictMode(mode)
-	for _, entry := range allMedia {
+	if len(allMedia) == 0 {
+		return
+	}
+	baseAbs, baseErr := filepath.Abs(outputDir)
+	var createdDirs sync.Map
+
+	processOne := func(entry MediaEntry) strmWriteOutcome {
 		relPath := RelativeOutputPath(entry.Path, cleanRoot, stripPrefix)
-
 		if relPath == "" {
-			log("跳过 (路径为空): %s", entry.Path)
-			continue
+			return strmWriteOutcome{logFormat: "跳过 (路径为空): %s", logArgs: []interface{}{entry.Path}}
 		}
-
 		ext := filepath.Ext(relPath)
 		if ext == "" {
-			log("跳过 (无扩展名): %s", entry.Path)
-			continue
+			return strmWriteOutcome{logFormat: "跳过 (无扩展名): %s", logArgs: []interface{}{entry.Path}}
 		}
-		strmRelPath, strmFullPath, err := resolveStrmOutputPath(relPath, outputDir)
+		var strmRelPath, strmFullPath string
+		var err error
+		if baseErr != nil {
+			strmRelPath, strmFullPath, err = resolveStrmOutputPath(relPath, outputDir)
+		} else {
+			strmRelPath, strmFullPath, err = resolveStrmOutputPathWithBase(relPath, baseAbs)
+		}
 		if err != nil {
-			failed++
-			log("跳过非法路径 %s：%v", strmRelPath, err)
-			continue
+			return strmWriteOutcome{failed: true, logFormat: "跳过非法路径 %s：%v", logArgs: []interface{}{strmRelPath, err}}
 		}
 
 		exists := false
@@ -365,30 +403,88 @@ func WriteStrmFilesDetailed(redirectHost string, mode string, stripPrefix int, a
 				}
 			}
 			if !shouldRefreshPickCode {
-				skipped++
-				continue
+				return strmWriteOutcome{skipped: true}
 			}
 		}
 
-		if err := os.MkdirAll(filepath.Dir(strmFullPath), 0755); err != nil {
-			failed++
-			log("创建目录失败 %s：%v", strmRelPath, err)
-			continue
+		parentDir := filepath.Dir(strmFullPath)
+		if _, ok := createdDirs.Load(parentDir); !ok {
+			if err := os.MkdirAll(parentDir, 0755); err != nil {
+				return strmWriteOutcome{failed: true, logFormat: "创建目录失败 %s：%v", logArgs: []interface{}{strmRelPath, err}}
+			}
+			createdDirs.Store(parentDir, struct{}{})
 		}
 		if err := os.WriteFile(strmFullPath, []byte(content), 0644); err != nil {
-			failed++
-			log("写入 STRM 失败 %s：%v", strmRelPath, err)
-			continue
+			return strmWriteOutcome{failed: true, logFormat: "写入 STRM 失败 %s：%v", logArgs: []interface{}{strmRelPath, err}}
 		}
 		if exists {
-			overwritten++
-			written = append(written, WrittenStrm{SourcePath: entry.Path, StrmRelPath: strmRelPath, Action: "overwrite"})
-			log("覆盖: %s", strmRelPath)
-		} else {
-			created++
-			written = append(written, WrittenStrm{SourcePath: entry.Path, StrmRelPath: strmRelPath, Action: "create"})
-			log("生成: %s", strmRelPath)
+			return strmWriteOutcome{
+				overwritten: true,
+				written:     &WrittenStrm{SourcePath: entry.Path, StrmRelPath: strmRelPath, Action: "overwrite"},
+				logFormat:   "覆盖: %s",
+				logArgs:     []interface{}{strmRelPath},
+			}
 		}
+		return strmWriteOutcome{
+			created:   true,
+			written:   &WrittenStrm{SourcePath: entry.Path, StrmRelPath: strmRelPath, Action: "create"},
+			logFormat: "生成: %s",
+			logArgs:   []interface{}{strmRelPath},
+		}
+	}
+
+	applyOutcome := func(o strmWriteOutcome) {
+		if o.created {
+			created++
+		}
+		if o.skipped {
+			skipped++
+		}
+		if o.overwritten {
+			overwritten++
+		}
+		if o.failed {
+			failed++
+		}
+		if o.written != nil {
+			written = append(written, *o.written)
+		}
+		if o.logFormat != "" && log != nil {
+			log(o.logFormat, o.logArgs...)
+		}
+	}
+
+	if len(allMedia) < strmWriteWorkers {
+		for _, entry := range allMedia {
+			applyOutcome(processOne(entry))
+		}
+		return
+	}
+
+	outcomes := make([]strmWriteOutcome, len(allMedia))
+	workers := strmWriteWorkers
+	if len(allMedia) < workers {
+		workers = len(allMedia)
+	}
+	jobs := make(chan int, workers*2)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				outcomes[idx] = processOne(allMedia[idx])
+			}
+		}()
+	}
+	for i := range allMedia {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+
+	for i := range outcomes {
+		applyOutcome(outcomes[i])
 	}
 	return
 }
@@ -665,13 +761,25 @@ func remapEntryPathToRoot(entryPath, cleanRoot string) (string, bool) {
 	return entryPath, false
 }
 
+func isNon115MetadataDriver(drv StrmDriver) bool {
+	if kp, ok := drv.(strmDriverKindProvider); ok {
+		kind := strings.TrimSpace(string(kp.Kind()))
+		return kind != "" && kp.Kind() != vfs.Kind115
+	}
+	return false
+}
+
 func DownloadMetadataFiles(ctx context.Context, drv StrmDriver, stripPrefix int, files []MediaEntry, outputDir, cleanRoot string, log LogFunc) (downloaded, skipped, overwritten, failed int) {
 	downloader, ok := drv.(DownloadInfoProvider)
 	if !ok {
 		log("跳过元数据下载：当前存储驱动不支持文件下载接口")
 		return
 	}
+	if len(files) == 0 {
+		return
+	}
 	pathCache := newStrmPathCache(drv)
+	baseAbs, baseErr := filepath.Abs(outputDir)
 
 	// 元数据是整文件下载（写入磁盘，体积不可预设），与 DualDriver.CDNClient() 返回的
 	// streaming client 保持一致：不设整体超时，避免长传输被 60s 打断。
@@ -681,6 +789,131 @@ func DownloadMetadataFiles(ctx context.Context, drv StrmDriver, stripPrefix int,
 			client = cdn
 		}
 	}
+
+	type metaDownloadJob struct {
+		entry     MediaEntry
+		relPath   string
+		localPath string
+		pickCode  string
+	}
+
+	// 非 115 存储（WebDAV / OpenList / 123pan 等）自带驱动层限流策略，
+	// 无需受 115 的 1 QPS 后台限速约束，可启用有界并发下载元数据。
+	if isNon115MetadataDriver(drv) && len(files) > 1 {
+		jobs := make([]metaDownloadJob, 0, len(files))
+		for _, entry := range files {
+			if err := ctx.Err(); err != nil {
+				failed++
+				log("元数据下载已取消: %v", err)
+				return
+			}
+			relPath := RelativeOutputPath(entry.Path, cleanRoot, stripPrefix)
+			if relPath == "" {
+				log("元数据跳过 (路径为空): %s", entry.Path)
+				continue
+			}
+			relPath = shortenOutputRelPath(relPath)
+
+			var localPath string
+			var err error
+			if baseErr != nil {
+				localPath, err = safeOutputPath(outputDir, relPath)
+			} else {
+				localPath, err = safeOutputPathWithBase(baseAbs, relPath)
+			}
+			if err != nil {
+				failed++
+				log("元数据路径非法 %s：%v", relPath, err)
+				continue
+			}
+			if _, err := os.Stat(localPath); err == nil {
+				skipped++
+				continue
+			}
+
+			pickCode := entry.PickCode
+			if pickCode == "" {
+				file, err := pathCache.resolveFile(ctx, entry.Path)
+				if err != nil {
+					failed++
+					log("获取元数据文件信息失败 %s：%v", entry.Path, err)
+					continue
+				}
+				pickCode = file.PickCode
+			}
+			if pickCode == "" {
+				failed++
+				log("元数据跳过 (无 pick_code): %s", entry.Path)
+				continue
+			}
+			jobs = append(jobs, metaDownloadJob{
+				entry:     entry,
+				relPath:   relPath,
+				localPath: localPath,
+				pickCode:  pickCode,
+			})
+		}
+		if len(jobs) == 0 {
+			return
+		}
+		type metaOutcome struct {
+			downloaded bool
+			failed     bool
+			logFormat  string
+			logArgs    []interface{}
+		}
+		outcomes := make([]metaOutcome, len(jobs))
+		workers := metadataNon115Workers
+		if len(jobs) < workers {
+			workers = len(jobs)
+		}
+		ch := make(chan int, workers*2)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for idx := range ch {
+					job := jobs[idx]
+					if err := ctx.Err(); err != nil {
+						outcomes[idx] = metaOutcome{failed: true, logFormat: "元数据下载已取消 %s：%v", logArgs: []interface{}{job.entry.Path, err}}
+						continue
+					}
+					info, err := downloader.DownloadInfo(vfs.WithBackgroundPriority(ctx), job.pickCode)
+					if err != nil {
+						outcomes[idx] = metaOutcome{failed: true, logFormat: "获取元数据下载链接失败 %s：%v", logArgs: []interface{}{job.entry.Path, err}}
+						continue
+					}
+					if err := downloadFile(ctx, client, info, job.localPath); err != nil {
+						outcomes[idx] = metaOutcome{failed: true, logFormat: "元数据下载失败 %s：%v", logArgs: []interface{}{job.relPath, err}}
+						continue
+					}
+					outcomes[idx] = metaOutcome{downloaded: true, logFormat: "元数据下载: %s", logArgs: []interface{}{job.relPath}}
+				}
+			}()
+		}
+		for i := range jobs {
+			if ctx.Err() != nil {
+				break
+			}
+			ch <- i
+		}
+		close(ch)
+		wg.Wait()
+		for _, o := range outcomes {
+			if o.downloaded {
+				downloaded++
+			}
+			if o.failed {
+				failed++
+			}
+			if o.logFormat != "" && log != nil {
+				log(o.logFormat, o.logArgs...)
+			}
+		}
+		return
+	}
+
 	downloadLimiter := rate.NewLimiter(rate.Limit(metadataDownloadQPS), 1)
 
 	for _, entry := range files {
@@ -696,7 +929,13 @@ func DownloadMetadataFiles(ctx context.Context, drv StrmDriver, stripPrefix int,
 		}
 		relPath = shortenOutputRelPath(relPath)
 
-		localPath, err := safeOutputPath(outputDir, relPath)
+		var localPath string
+		var err error
+		if baseErr != nil {
+			localPath, err = safeOutputPath(outputDir, relPath)
+		} else {
+			localPath, err = safeOutputPathWithBase(baseAbs, relPath)
+		}
 		if err != nil {
 			failed++
 			log("元数据路径非法 %s：%v", relPath, err)
@@ -903,6 +1142,7 @@ func downloadFile(ctx context.Context, client *http.Client, info *vfs.DownloadIn
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
@@ -914,7 +1154,9 @@ func downloadFile(ctx context.Context, client *http.Client, info *vfs.DownloadIn
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.Copy(f, resp.Body)
+	bufPtr := strmCopyBufPool.Get().(*[]byte)
+	_, copyErr := io.CopyBuffer(f, resp.Body, *bufPtr)
+	strmCopyBufPool.Put(bufPtr)
 	closeErr := f.Close()
 	if copyErr != nil {
 		os.Remove(tmpPath)

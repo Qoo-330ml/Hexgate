@@ -148,7 +148,7 @@ func (p *cloud189Plugin) StartAuthFlow(ctx context.Context, flowID string, _ map
 	if err != nil {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "初始化天翼扫码登录失败: %v", err)
 	}
-	bodyBytes, _ := io.ReadAll(resp.Body)
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	_ = resp.Body.Close()
 
 	lt, reqID, referer, paramID, err := extract189LoginBase(ctx, cli, resp.Request.URL, string(bodyBytes), userFinger)
@@ -384,8 +384,21 @@ func extract189LoginBase(ctx context.Context, cli *http.Client, finalURL *url.UR
 	return lt, reqID, referer, paramID, nil
 }
 
+var matchRegexCache sync.Map
+
 func matchFirst(body, pattern string) string {
-	m := regexp.MustCompile(pattern).FindStringSubmatch(body)
+	var re *regexp.Regexp
+	if cached, ok := matchRegexCache.Load(pattern); ok {
+		re = cached.(*regexp.Regexp)
+	} else {
+		compiled, err := regexp.Compile(pattern)
+		if err != nil {
+			return ""
+		}
+		actual, _ := matchRegexCache.LoadOrStore(pattern, compiled)
+		re = actual.(*regexp.Regexp)
+	}
+	m := re.FindStringSubmatch(body)
 	if len(m) < 2 {
 		return ""
 	}

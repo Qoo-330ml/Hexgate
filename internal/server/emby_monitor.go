@@ -483,14 +483,14 @@ func listEmbyPlaybackSessions(c *gin.Context) {
 }
 
 func listEmbyClientCandidates(c *gin.Context) {
-	cfg, err := gcfg.Load(configPath)
+	cfg, err := gcfg.LoadReadOnly(configPath)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
 	var ignored []database.EmbyClientCandidateIgnore
-	if err := store.DB.Find(&ignored).Error; err != nil {
+	if err := store.DB.Select("id").Find(&ignored).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -501,6 +501,7 @@ func listEmbyClientCandidates(c *gin.Context) {
 
 	var sessions []database.EmbyPlaybackSession
 	if err := store.DB.
+		Select("client, device, started_at, media, emby_user_id").
 		Where("client <> '' OR device <> ''").
 		Order("started_at DESC").
 		Limit(1000).
@@ -765,6 +766,7 @@ func findRecentPlaybackDriver(source, clientIP string) string {
 	}
 	var logs []database.SystemLog
 	tx := store.DB.
+		Select("message").
 		Where("category IN ?", []string{"playback", "playback_route"}).
 		Where("message LIKE ? OR message LIKE ? OR message LIKE ?", "%115账号=%", "%存储账号=%", "%驱动=%").
 		Where("created_at >= ?", time.Now().Add(-30*time.Minute)).

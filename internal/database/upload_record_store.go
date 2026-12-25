@@ -2,6 +2,7 @@ package database
 
 import (
 	"strings"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -186,9 +187,8 @@ func (s *UploadRecordStore) getLatestReusable(db *gorm.DB, taskName, driverName,
 }
 
 func (s *UploadRecordStore) DeleteOlderThan(db *gorm.DB, days int) (int64, error) {
-	interval := days * 24
-	result := db.Exec("DELETE FROM upload_records WHERE created_at < datetime('now', ? || ' hours')", -interval)
-	return result.RowsAffected, result.Error
+	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
+	return deleteOlderThanBatched(db, "upload_records", "id", "created_at", cutoff, "", defaultCleanupBatchSize)
 }
 
 func (s *UploadRecordStore) DeleteByStatus(db *gorm.DB, status string) (int64, error) {

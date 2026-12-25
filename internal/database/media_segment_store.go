@@ -301,6 +301,7 @@ func (s *MediaSegmentStore) ListByItemIDs(db *gorm.DB, itemIDs []string) (map[st
 	}
 
 	now := time.Now()
+	s.syncExternalWrites(db, now)
 	missing := make([]string, 0, len(itemIDs))
 	seen := make(map[string]struct{}, len(itemIDs))
 

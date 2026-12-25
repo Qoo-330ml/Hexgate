@@ -20,6 +20,9 @@ type Service struct {
 	store        *database.Store
 	doubanOnce   sync.Once
 	douban       *DoubanClient
+	tmdbMu       sync.Mutex
+	tmdbSig      string
+	tmdbClient   *TMDBClient
 	mu           sync.Mutex
 	running      bool
 	taskIndex    int
@@ -35,6 +38,47 @@ func (s *Service) getDoubanClient() *DoubanClient {
 		s.douban = NewDoubanClient()
 	})
 	return s.douban
+}
+
+// getTMDBClient 复用长生命周期 TMDBClient 以保留其内部 TTL 缓存，仅在配置签名变化时重建并回收旧连接池。
+func (s *Service) getTMDBClient(ctx context.Context, cfg *gcfg.Config) *TMDBClient {
+	apiKey := strings.TrimSpace(cfg.Organizer.TMDBAPIKey)
+	lang := strings.TrimSpace(cfg.Organizer.Language)
+	region := strings.TrimSpace(cfg.Organizer.Region)
+	proxy := strings.TrimSpace(cfg.System.Proxy)
+	sig := apiKey + "\x00" + lang + "\x00" + region + "\x00" + proxy
+
+	s.tmdbMu.Lock()
+	if s.tmdbClient != nil && s.tmdbSig == sig {
+		client := s.tmdbClient
+		s.tmdbMu.Unlock()
+		return client
+	}
+	s.tmdbMu.Unlock()
+
+	client := NewTMDBClient(apiKey, lang, region)
+	if err := client.SetProxy(proxy); err != nil {
+		s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.proxy_invalid").
+			Narrative("TMDB 代理配置无效，已跳过代理直接连接").
+			Group("代理", hexlog.Mono("配置值", cfg.System.Proxy)).
+			Error(err))
+	}
+
+	s.tmdbMu.Lock()
+	if s.tmdbClient != nil && s.tmdbSig == sig {
+		existing := s.tmdbClient
+		s.tmdbMu.Unlock()
+		client.CloseIdleConnections()
+		return existing
+	}
+	old := s.tmdbClient
+	s.tmdbClient = client
+	s.tmdbSig = sig
+	s.tmdbMu.Unlock()
+	if old != nil {
+		old.CloseIdleConnections()
+	}
+	return client
 }
 
 type RunStatus struct {
@@ -153,13 +197,7 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 		MediaType:     mediaContext.MediaType,
 	})
 
-	tmdb := NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
-	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
-		s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.proxy_invalid").
-			Narrative("TMDB 代理配置无效，已跳过代理直接连接").
-			Group("代理", hexlog.Mono("配置值", cfg.System.Proxy)).
-			Error(err))
-	}
+	tmdb := s.getTMDBClient(ctx, cfg)
 	mediaExts := cfg.Strm.MediaExtMap()
 	source, err := drv.GetDirByPath(ctx, task.SourcePath)
 	if err != nil {

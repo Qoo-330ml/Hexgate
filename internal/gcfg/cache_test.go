@@ -150,6 +150,42 @@ func TestLoadCacheConcurrentRace(t *testing.T) {
 	wg.Wait()
 }
 
+func TestLoadReadOnlyZeroCopyAndInvalidation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	t.Cleanup(func() { InvalidateCache(path) })
+
+	if err := Save(path, buildRealisticTestConfig()); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	first, err := LoadReadOnly(path)
+	if err != nil {
+		t.Fatalf("first LoadReadOnly failed: %v", err)
+	}
+	second, err := LoadReadOnly(path)
+	if err != nil {
+		t.Fatalf("second LoadReadOnly failed: %v", err)
+	}
+	if first != second {
+		t.Fatalf("expected LoadReadOnly to return shared cached snapshot pointer")
+	}
+
+	// Update 会立即失效缓存，不受 stat 节流窗口限制。
+	if err := Update(path, func(c *Config) error {
+		c.Emby.URL = "http://readonly-updated.local:8096"
+		return nil
+	}); err != nil {
+		t.Fatalf("Update failed: %v", err)
+	}
+	third, err := LoadReadOnly(path)
+	if err != nil {
+		t.Fatalf("third LoadReadOnly failed: %v", err)
+	}
+	if third.Emby.URL != "http://readonly-updated.local:8096" {
+		t.Fatalf("expected updated Emby.URL, got %q", third.Emby.URL)
+	}
+}
+
 func BenchmarkLoad_Cached(b *testing.B) {
 	path := filepath.Join(b.TempDir(), "config.yaml")
 	b.Cleanup(func() { InvalidateCache(path) })

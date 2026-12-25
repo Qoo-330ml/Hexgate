@@ -28,7 +28,7 @@ const (
 	responseHeaderTimeout = 30 * time.Second
 
 	// maxIdleConnsPerHost 是按 host 复用的空闲连接数，避免高并发下频繁重建连接。
-	maxIdleConnsPerHost = 16
+	maxIdleConnsPerHost = 32
 
 	// idleConnTimeout 是空闲连接保持时间。
 	idleConnTimeout = 90 * time.Second
@@ -51,6 +51,14 @@ var (
 
 // Default 返回共享的普通请求 client，带 60s 整体超时。
 func Default() *http.Client { return defaultClient }
+
+// Transport 返回进程内共享且调优过连接池/超时参数的 RoundTripper。
+func Transport() http.RoundTripper { return sharedTransport }
+
+// NewClient 基于共享连接池构造自定义整体超时的 *http.Client（timeout<=0 表示不设整体超时）。
+func NewClient(timeout time.Duration) *http.Client {
+	return newClient(sharedTransport, timeout)
+}
 
 // Streaming 返回共享的流式传输 client：不设整体超时，只有 ResponseHeaderTimeout(30s)
 // 兜底「连上了但迟迟不回响应头」的情况。响应体传输阶段不会被整体超时打断，

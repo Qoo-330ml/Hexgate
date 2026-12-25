@@ -35,8 +35,8 @@ func (s *EmbyPathCacheStore) Delete(db *gorm.DB, itemID string) error {
 }
 
 func (s *EmbyPathCacheStore) CleanExpired(db *gorm.DB, olderThan time.Duration) (int64, error) {
-	result := db.Where("updated_at < ?", time.Now().Add(-olderThan)).Delete(&EmbyPathCache{})
-	return result.RowsAffected, result.Error
+	cutoff := time.Now().Add(-olderThan)
+	return deleteOlderThanBatched(db, "emby_path_cache", "id", "updated_at", cutoff, "", defaultCleanupBatchSize)
 }
 
 func (s *EmbyPathCacheStore) Count(db *gorm.DB) (int64, error) {

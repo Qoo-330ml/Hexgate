@@ -83,11 +83,22 @@ var rapidUploadCooldowns = []time.Duration{
 const uploadFileInterval = time.Second
 const normalUploadStrmFullGenerationThreshold = 2
 const uploadManifestFileName = ".hexgate-upload-cache.json"
+const maxUploadLogFileDetails = 50
 const (
 	manifestFlushBatchSize = 20
 	manifestFlushInterval  = 15 * time.Second
 	hashCopyBufferSize     = 256 * 1024
 )
+
+func shouldPaceUploadDriver(d UploadDriver) bool {
+	if meta, ok := d.(uploadDriverStorageMeta); ok && meta != nil {
+		kind := meta.Kind()
+		if kind != "" && kind != vfs.Kind115 {
+			return false
+		}
+	}
+	return true
+}
 
 var hashCopyBufPool = sync.Pool{
 	New: func() any {
@@ -908,10 +919,11 @@ func uploadManifestKey(task gcfg.UploadTask, relPath string) string {
 }
 
 func manifestEntryReusableForTask(entry uploadManifestEntry, task gcfg.UploadTask) bool {
-	if entry.SHA1 == "" {
-		return false
-	}
 	status := strings.ToLower(strings.TrimSpace(entry.Status))
+	if entry.SHA1 == "" {
+		// 非 115 / 非秒传驱动跳过全盘哈希后，仍可凭大小+修改时间复用已上传缓存记录。
+		return status == "uploaded" && entry.ModTimeUnixNano != 0
+	}
 	if status == "uploaded" {
 		return true
 	}
@@ -922,7 +934,7 @@ func manifestEntryReusableForTask(entry uploadManifestEntry, task gcfg.UploadTas
 }
 
 func uploadManifestEntryMatches(entry uploadManifestEntry, lf FileEntry) bool {
-	return entry.FileSize == lf.Size && entry.ModTimeUnixNano == lf.ModTime.UnixNano() && entry.SHA1 != ""
+	return entry.FileSize == lf.Size && entry.ModTimeUnixNano == lf.ModTime.UnixNano() && (entry.SHA1 != "" || strings.EqualFold(strings.TrimSpace(entry.Status), "uploaded"))
 }
 
 func (u *Uploader) findManifestEntry(m *uploadManifest, task gcfg.UploadTask, relPath string) (uploadManifestEntry, bool) {
@@ -935,7 +947,7 @@ func (u *Uploader) findManifestEntry(m *uploadManifest, task gcfg.UploadTask, re
 
 func (u *Uploader) cachedFileSHA1(m *uploadManifest, task gcfg.UploadTask, lf FileEntry) (string, bool) {
 	entry, ok := u.findManifestEntry(m, task, lf.RelPath)
-	if !ok || !manifestEntryReusableForTask(entry, task) || !uploadManifestEntryMatches(entry, lf) {
+	if !ok || entry.SHA1 == "" || !manifestEntryReusableForTask(entry, task) || !uploadManifestEntryMatches(entry, lf) {
 		return "", false
 	}
 	return strings.ToUpper(entry.SHA1), true
@@ -943,7 +955,7 @@ func (u *Uploader) cachedFileSHA1(m *uploadManifest, task gcfg.UploadTask, lf Fi
 
 func (u *Uploader) cachedFileHashes(m *uploadManifest, task gcfg.UploadTask, lf FileEntry) (string, string, bool) {
 	entry, ok := u.findManifestEntry(m, task, lf.RelPath)
-	if !ok || !uploadManifestEntryMatches(entry, lf) {
+	if !ok || entry.SHA1 == "" || !uploadManifestEntryMatches(entry, lf) {
 		return "", "", false
 	}
 	return strings.ToUpper(entry.SHA1), strings.TrimSpace(entry.ED2K), true
@@ -964,7 +976,7 @@ func (u *Uploader) calcFileHashesCached(m *uploadManifest, task gcfg.UploadTask,
 }
 
 func (u *Uploader) rememberUploadedFile(m *uploadManifest, task gcfg.UploadTask, lf FileEntry, sha1Value, status string, extras ...string) {
-	if m == nil || sha1Value == "" {
+	if m == nil || (sha1Value == "" && !strings.EqualFold(strings.TrimSpace(status), "uploaded")) {
 		return
 	}
 	ed2kVal := ""
@@ -1071,7 +1083,7 @@ func (u *Uploader) pendingFilesAfterUploadHistoryOffset(ctx context.Context, drv
 		}
 
 		// 如果仅修改时间变化（如挂载精度差异、硬链/touch）而大小一致，按 SHA1 复核本地缓存，避免重复上传。
-		if entry, ok := u.findManifestEntry(manifest, task, lf.RelPath); ok && manifestEntryReusableForTask(entry, task) && entry.FileSize == lf.Size {
+		if entry, ok := u.findManifestEntry(manifest, task, lf.RelPath); ok && entry.SHA1 != "" && manifestEntryReusableForTask(entry, task) && entry.FileSize == lf.Size {
 			localSHA1, err := u.calcFileSHA1(lf.AbsPath)
 			if err == nil && strings.EqualFold(entry.SHA1, localSHA1) {
 				status := strings.TrimSpace(entry.Status)
@@ -1616,7 +1628,7 @@ func (u *Uploader) executeTaskFiles(ctx context.Context, taskIndex int, task gcf
 					return true
 				}
 				processedPending++
-				if processedPending < len(batch) {
+				if processedPending < len(batch) && shouldPaceUploadDriver(d) {
 					if err := sleepWithContext(ctx, uploadFileInterval); err != nil {
 						u.logger.Infof("[%s] 上传任务已取消: %v", task.Name, err)
 						return true
@@ -1854,18 +1866,42 @@ func (u *Uploader) logTaskCompletion(ctx context.Context, taskIndex int, task gc
 		durText = duration.String()
 	}
 	var totalBytes int64
-	fileDetails := make([]hexlog.FileDetail, 0, len(progress.Files))
 	for _, f := range progress.Files {
 		totalBytes += f.Size
-		fileDetails = append(fileDetails, hexlog.FileDetail{
-			Name:      filepath.Base(f.RelPath),
-			From:      f.RelPath,
-			To:        task.RemotePath,
-			SizeBytes: f.Size,
-			Status:    string(f.Status),
-			Reason:    f.Message,
-		})
 	}
+	// 大目录（数千~万级文件）完成日志仅保留前 N 条重点明细（优先失败 > 已上传 > 跳过），
+	// 避免单条 SQLite 系统日志序列化数 MB JSON。
+	detailCap := len(progress.Files)
+	if detailCap > maxUploadLogFileDetails {
+		detailCap = maxUploadLogFileDetails
+	}
+	fileDetails := make([]hexlog.FileDetail, 0, detailCap)
+	appendDetailsByStatus := func(want FileStatus) {
+		if len(fileDetails) >= maxUploadLogFileDetails {
+			return
+		}
+		for _, f := range progress.Files {
+			if f.Status != want {
+				continue
+			}
+			fileDetails = append(fileDetails, hexlog.FileDetail{
+				Name:      filepath.Base(f.RelPath),
+				From:      f.RelPath,
+				To:        task.RemotePath,
+				SizeBytes: f.Size,
+				Status:    string(f.Status),
+				Reason:    f.Message,
+			})
+			if len(fileDetails) >= maxUploadLogFileDetails {
+				return
+			}
+		}
+	}
+	appendDetailsByStatus(StatusFailed)
+	appendDetailsByStatus(StatusUploaded)
+	appendDetailsByStatus(StatusSkipped)
+	appendDetailsByStatus(StatusCanceled)
+	appendDetailsByStatus(StatusPending)
 	sizeText := hexlog.FormatBytes(totalBytes)
 	failed := failedFileSummary(progress.Files, 3)
 
@@ -1982,7 +2018,27 @@ func (u *Uploader) processFileWithDefer(ctx context.Context, d UploadDriver, cfg
 		return nil, nil, nil
 	}
 
-	localSHA1, localED2K, err := u.calcFileHashesCached(manifest, task, lf)
+	fileName := filepath.Base(lf.RelPath)
+	conflictMode := normalizeUploadConflictMode(task.ConflictMode)
+	rf, exists := remoteFiles[fileName]
+
+	// 按需计算哈希：
+	// 1. 开启秒传且驱动支持秒传时，一趟计算 SHA1 + eD2k；
+	// 2. 驱动支持秒传/哈希（或远端返回了 Sha1 去重字段）但未开启秒传时，仅计算 SHA1（跳过 MD4 eD2k 计算），
+	//    同时保留 mtime 漂移与冲突跳过缓存的 SHA1 复核能力；
+	// 3. 向显式不支持秒传（WebDAV / OpenList 等）且无远端 SHA1 的驱动上传时，跳过整文件预读哈希，省去一倍磁盘 IO。
+	driverSupportsRapid := supportsRapidUpload(d)
+	needRapidHash := task.RapidUpload && driverSupportsRapid
+	_, hasUploadWithHash := d.(uploadWithHashDriver)
+	needSHA1 := needRapidHash || driverSupportsRapid || (exists && rf != nil && rf.Sha1 != "") || hasUploadWithHash
+
+	var localSHA1, localED2K string
+	var err error
+	if needRapidHash {
+		localSHA1, localED2K, err = u.calcFileHashesCached(manifest, task, lf)
+	} else if needSHA1 {
+		localSHA1, err = u.calcFileSHA1Cached(manifest, task, lf)
+	}
 	if err != nil {
 		u.updateFileProgress(taskIndex, fileIndex, StatusFailed, fmt.Sprintf("计算SHA1失败: %v", err))
 		u.incrementTaskFailed(taskIndex)
@@ -2000,15 +2056,14 @@ func (u *Uploader) processFileWithDefer(ctx context.Context, d UploadDriver, cfg
 		return nil, nil, nil
 	}
 
-	u.mu.Lock()
-	progress.Files[fileIndex].LocalSHA1 = localSHA1
-	u.mu.Unlock()
+	if localSHA1 != "" {
+		u.mu.Lock()
+		progress.Files[fileIndex].LocalSHA1 = localSHA1
+		u.mu.Unlock()
+	}
 
-	fileName := filepath.Base(lf.RelPath)
-	conflictMode := normalizeUploadConflictMode(task.ConflictMode)
-
-	if rf, exists := remoteFiles[fileName]; exists {
-		if rf.Sha1 != "" && strings.EqualFold(rf.Sha1, localSHA1) {
+	if exists && rf != nil {
+		if rf.Sha1 != "" && localSHA1 != "" && strings.EqualFold(rf.Sha1, localSHA1) {
 			u.updateFileProgress(taskIndex, fileIndex, StatusSkipped, "远程已存在相同文件(SHA1匹配)")
 			u.mu.Lock()
 			progress.Files[fileIndex].RemoteSHA1 = rf.Sha1

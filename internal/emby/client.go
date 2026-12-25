@@ -12,10 +12,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Qoo-330ml/Hexgate/internal/httpx"
 )
 
 type Client struct {
 	baseURL    string
+	baseHost   string
 	apiKey     string
 	client     *http.Client
 	longClient *http.Client
@@ -210,11 +213,17 @@ type PlayState struct {
 }
 
 func NewClient(baseURL, apiKey string) *Client {
+	cleanBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	baseHost := ""
+	if parsed, err := url.Parse(cleanBase); err == nil {
+		baseHost = parsed.Host
+	}
 	return &Client{
-		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		baseURL:    cleanBase,
+		baseHost:   baseHost,
 		apiKey:     strings.TrimSpace(apiKey),
-		client:     &http.Client{Timeout: 20 * time.Second},
-		longClient: &http.Client{Timeout: 60 * time.Second},
+		client:     httpx.NewClient(20 * time.Second),
+		longClient: httpx.NewClient(60 * time.Second),
 	}
 }
 
@@ -1736,7 +1745,10 @@ func (c *Client) DeleteUser(ctx context.Context, userID string) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("Emby HTTP %d", resp.StatusCode)
 	}
@@ -2008,7 +2020,10 @@ func (c *Client) post(ctx context.Context, path string, payload any) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("Emby HTTP %d", resp.StatusCode)
 	}
@@ -2054,10 +2069,18 @@ func (c *Client) doLong(req *http.Request) (*http.Response, error) {
 }
 
 func (c *Client) doWithClient(hc *http.Client, req *http.Request) (*http.Response, error) {
-	if target, err := url.Parse(c.baseURL); err == nil && strings.EqualFold(req.URL.Host, target.Host) {
-		query := req.URL.Query()
-		query.Del("api_key")
-		req.URL.RawQuery = query.Encode()
+	baseHost := c.baseHost
+	if baseHost == "" && c.baseURL != "" {
+		if target, err := url.Parse(c.baseURL); err == nil {
+			baseHost = target.Host
+		}
+	}
+	if baseHost != "" && strings.EqualFold(req.URL.Host, baseHost) {
+		if strings.Contains(req.URL.RawQuery, "api_key=") {
+			query := req.URL.Query()
+			query.Del("api_key")
+			req.URL.RawQuery = query.Encode()
+		}
 		req.Header.Set("X-Emby-Token", c.apiKey)
 	}
 	resp, err := hc.Do(req)

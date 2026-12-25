@@ -171,7 +171,7 @@ func (p *alipanPlugin) StartAuthFlow(ctx context.Context, flowID string, params 
 	if err != nil {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "请求阿里云盘扫码二维码失败: %v", err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	_ = resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
@@ -248,7 +248,7 @@ func (p *alipanPlugin) PollAuthFlow(ctx context.Context, flowID, sessionID strin
 	if err != nil {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "轮询阿里云盘扫码状态失败: %v", err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	_ = resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
@@ -312,7 +312,7 @@ func (p *alipanPlugin) PollAuthFlow(ctx context.Context, flowID, sessionID strin
 		if err != nil {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "换取阿里云盘令牌失败: %v", err)
 		}
-		tokBody, _ := io.ReadAll(tokResp.Body)
+		tokBody, _ := io.ReadAll(io.LimitReader(tokResp.Body, 1<<20))
 		_ = tokResp.Body.Close()
 
 		if tokResp.StatusCode >= 400 {

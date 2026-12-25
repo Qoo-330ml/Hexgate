@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react"
-import QRCode from "qrcode"
 import { cn } from "@/lib/utils"
 
 interface PayQRCodeProps {
@@ -17,22 +16,31 @@ export function PayQRCode({ value, size = 216, className, label = "支付宝付�
     const canvas = canvasRef.current
     if (!canvas || !value.trim()) return
     let cancelled = false
-    QRCode.toCanvas(
-      canvas,
-      value,
-      {
-        width: size,
-        margin: 2,
-        errorCorrectionLevel: "M",
-        color: {
-          dark: "#111114",
-          light: "#ffffff",
-        },
-      },
-      err => {
-        if (!cancelled) setFailed(Boolean(err))
-      }
-    )
+    setFailed(false)
+    import("qrcode")
+      .then(mod => {
+        if (cancelled) return
+        const QRCode = mod.default
+        QRCode.toCanvas(
+          canvas,
+          value,
+          {
+            width: size,
+            margin: 2,
+            errorCorrectionLevel: "M",
+            color: {
+              dark: "#111114",
+              light: "#ffffff",
+            },
+          },
+          err => {
+            if (!cancelled) setFailed(Boolean(err))
+          }
+        )
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true)
+      })
     return () => {
       cancelled = true
     }

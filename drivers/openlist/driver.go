@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
@@ -46,6 +47,9 @@ type Driver struct {
 
 	tokenMu     sync.Mutex
 	cachedToken string
+
+	cache     *vfsplugin.EntryCache
+	statGroup vfsplugin.FlightGroup[*vfsplugin.Entry]
 }
 
 // NewDriver validates configuration and creates an OpenList plugin instance.
@@ -106,6 +110,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 		insecureTLS: cfg.InsecureTLS,
 		client:      &http.Client{Timeout: 30 * time.Second, Transport: transport, CheckRedirect: checkRedirect},
 		streamCli:   &http.Client{Transport: transport, CheckRedirect: checkRedirect},
+		cache:       vfsplugin.NewEntryCache(60*time.Second, vfsplugin.DefaultEntryCacheMaxEntries),
 	}, nil
 }
 
@@ -209,12 +214,12 @@ func (o *Driver) List(ctx context.Context, dirRef string) ([]vfsplugin.Entry, er
 		"per_page": 0,
 		"refresh":  false,
 	}
-	var resp openListResp[openListListData]
-	if err := o.doJSON(ctx, http.MethodPost, "/api/fs/list", payload, &resp); err != nil {
+	var data openListListData
+	if err := o.doJSON(ctx, http.MethodPost, "/api/fs/list", payload, &data); err != nil {
 		return nil, err
 	}
-	out := make([]vfsplugin.Entry, 0, len(resp.Data.Content))
-	for _, item := range resp.Data.Content {
+	out := make([]vfsplugin.Entry, 0, len(data.Content))
+	for _, item := range data.Content {
 		childPath := vfsplugin.JoinPath(relDir, item.Name)
 		out = append(out, o.toEntry(relDir, childPath, item))
 	}
@@ -224,17 +229,34 @@ func (o *Driver) List(ctx context.Context, dirRef string) ([]vfsplugin.Entry, er
 		}
 		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
 	})
+	o.cache.PutBatch(out)
 	return out, nil
 }
 
 func (o *Driver) StatByPath(ctx context.Context, cleanPath string) (*vfsplugin.Entry, error) {
 	rel := vfsplugin.CleanPath(cleanPath)
-	item, err := o.fsGet(ctx, rel)
+	if cached, ok := o.cache.Get(rel); ok {
+		cp := cached
+		return &cp, nil
+	}
+	entry, err := o.statGroup.Do(ctx, rel, func(fctx context.Context) (*vfsplugin.Entry, error) {
+		if cached, ok := o.cache.Get(rel); ok {
+			cp := cached
+			return &cp, nil
+		}
+		item, err := o.fsGet(fctx, rel)
+		if err != nil {
+			return nil, err
+		}
+		e := o.toEntry(vfsplugin.ParentPath(rel), rel, *item)
+		o.cache.Put(e)
+		return &e, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	entry := o.toEntry(vfsplugin.ParentPath(rel), rel, *item)
-	return &entry, nil
+	cp := *entry
+	return &cp, nil
 }
 
 func (o *Driver) StatByID(ctx context.Context, id string) (*vfsplugin.Entry, error) {
@@ -248,23 +270,25 @@ func (o *Driver) MakeDir(ctx context.Context, parentRef, dirName string) (*vfspl
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "无效的目录名称: %s", dirName)
 	}
 	target := vfsplugin.JoinPath(parent, cleanName)
-	var resp openListResp[any]
 	if err := o.doJSON(ctx, http.MethodPost, "/api/fs/mkdir", map[string]any{
 		"path": o.remotePath(target),
-	}, &resp); err != nil {
+	}, nil); err != nil {
 		return nil, err
 	}
+	o.cache.Clear()
 	if stat, err := o.StatByPath(ctx, target); err == nil && stat != nil {
 		return stat, nil
 	}
-	return &vfsplugin.Entry{
+	entry := vfsplugin.Entry{
 		ID:       target,
 		ParentID: parent,
 		Name:     path.Base(target),
 		Path:     target,
 		IsDir:    true,
 		Ref:      target,
-	}, nil
+	}
+	o.cache.Put(entry)
+	return &entry, nil
 }
 
 func (o *Driver) Move(ctx context.Context, dstDirRef string, refs ...string) error {
@@ -290,19 +314,26 @@ func (o *Driver) batchTransfer(ctx context.Context, endpoint, dstDirRef string, 
 		}
 		bySrcDir[parent] = append(bySrcDir[parent], path.Base(src))
 	}
+	mutated := false
 	for _, srcDir := range order {
 		names := bySrcDir[srcDir]
 		if srcDir == dstDir {
 			continue
 		}
-		var resp openListResp[any]
 		if err := o.doJSON(ctx, http.MethodPost, endpoint, map[string]any{
 			"src_dir": o.remotePath(srcDir),
 			"dst_dir": o.remotePath(dstDir),
 			"names":   names,
-		}, &resp); err != nil {
+		}, nil); err != nil {
+			if mutated {
+				o.cache.Clear()
+			}
 			return err
 		}
+		mutated = true
+	}
+	if mutated {
+		o.cache.Clear()
 	}
 	return nil
 }
@@ -319,11 +350,14 @@ func (o *Driver) Rename(ctx context.Context, ref, newName string) error {
 	if path.Base(src) == cleanName {
 		return nil
 	}
-	var resp openListResp[any]
-	return o.doJSON(ctx, http.MethodPost, "/api/fs/rename", map[string]any{
+	if err := o.doJSON(ctx, http.MethodPost, "/api/fs/rename", map[string]any{
 		"path": o.remotePath(src),
 		"name": cleanName,
-	}, &resp)
+	}, nil); err != nil {
+		return err
+	}
+	o.cache.Clear()
+	return nil
 }
 
 func (o *Driver) Delete(ctx context.Context, refs ...string) error {
@@ -340,14 +374,21 @@ func (o *Driver) Delete(ctx context.Context, refs ...string) error {
 		}
 		byDir[parent] = append(byDir[parent], path.Base(target))
 	}
+	mutated := false
 	for _, dir := range order {
-		var resp openListResp[any]
 		if err := o.doJSON(ctx, http.MethodPost, "/api/fs/remove", map[string]any{
 			"dir":   o.remotePath(dir),
 			"names": byDir[dir],
-		}, &resp); err != nil {
+		}, nil); err != nil {
+			if mutated {
+				o.cache.Clear()
+			}
 			return err
 		}
+		mutated = true
+	}
+	if mutated {
+		o.cache.Clear()
 	}
 	return nil
 }
@@ -436,16 +477,16 @@ func (o *Driver) Search(ctx context.Context, keyword, dirRef string) ([]vfsplugi
 	const maxPages = 5
 	var out []vfsplugin.Entry
 	for page := 1; page <= maxPages; page++ {
-		var resp openListResp[searchData]
+		var data searchData
 		if err := o.doJSON(ctx, http.MethodPost, "/api/fs/search", map[string]any{
 			"parent":   o.remotePath(parent),
 			"keywords": keyword,
 			"page":     page,
 			"per_page": perPage,
-		}, &resp); err != nil {
+		}, &data); err != nil {
 			return nil, err
 		}
-		for _, it := range resp.Data.Content {
+		for _, it := range data.Content {
 			relParent, ok := o.stripRootPrefixChecked(it.Parent)
 			if !ok {
 				continue
@@ -461,7 +502,7 @@ func (o *Driver) Search(ctx context.Context, keyword, dirRef string) ([]vfsplugi
 				Ref:      relPath,
 			})
 		}
-		if len(resp.Data.Content) < perPage || (resp.Data.Total > 0 && page*perPage >= resp.Data.Total) {
+		if len(data.Content) < perPage || (data.Total > 0 && page*perPage >= data.Total) {
 			break
 		}
 	}
@@ -516,8 +557,11 @@ func (o *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 	if parsed.Code != 200 {
 		return mapOpenListCodeError("/api/fs/put", parsed.Message, parsed.Code)
 	}
+	o.cache.Clear()
 	return nil
 }
+
+const openListExportConcurrency = 6
 
 func (o *Driver) ExportTreeEntries(ctx context.Context, dirRef, rootPath string, timeout time.Duration) ([]vfsplugin.Entry, error) {
 	walkCtx := ctx
@@ -530,36 +574,84 @@ func (o *Driver) ExportTreeEntries(ctx context.Context, dirRef, rootPath string,
 	if strings.TrimSpace(rootPath) == "" {
 		startPath = vfsplugin.ResolveRefAsPath(dirRef)
 	}
-	queue := []string{startPath}
+	level := []string{startPath}
 	visited := map[string]bool{startPath: true}
 	var out []vfsplugin.Entry
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		items, err := o.List(walkCtx, cur)
-		if err != nil {
-			return nil, err
-		}
-		for _, item := range items {
-			out = append(out, item)
-			if item.IsDir && !visited[item.Path] {
-				visited[item.Path] = true
-				queue = append(queue, item.Path)
+	for len(level) > 0 {
+		results := make([][]vfsplugin.Entry, len(level))
+		if len(level) == 1 {
+			items, err := o.List(walkCtx, level[0])
+			if err != nil {
+				return nil, err
+			}
+			results[0] = items
+		} else {
+			levelCtx, cancelLevel := context.WithCancel(walkCtx)
+			workers := openListExportConcurrency
+			if len(level) < workers {
+				workers = len(level)
+			}
+			var (
+				nextIdx  atomic.Int64
+				wg       sync.WaitGroup
+				errOnce  sync.Once
+				firstErr error
+			)
+			for i := 0; i < workers; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						idx := int(nextIdx.Add(1) - 1)
+						if idx >= len(level) {
+							return
+						}
+						if levelCtx.Err() != nil {
+							return
+						}
+						items, err := o.List(levelCtx, level[idx])
+						if err != nil {
+							errOnce.Do(func() {
+								firstErr = err
+								cancelLevel()
+							})
+							return
+						}
+						results[idx] = items
+					}
+				}()
+			}
+			wg.Wait()
+			cancelLevel()
+			if firstErr != nil {
+				return nil, firstErr
 			}
 		}
+
+		var nextLevel []string
+		for _, items := range results {
+			for _, item := range items {
+				out = append(out, item)
+				if item.IsDir && !visited[item.Path] {
+					visited[item.Path] = true
+					nextLevel = append(nextLevel, item.Path)
+				}
+			}
+		}
+		level = nextLevel
 	}
 	return out, nil
 }
 
 func (o *Driver) fsGet(ctx context.Context, relPath string) (*openListItem, error) {
-	var resp openListResp[openListItem]
+	var item openListItem
 	if err := o.doJSON(ctx, http.MethodPost, "/api/fs/get", map[string]any{
 		"path":     o.remotePath(relPath),
 		"password": "",
-	}, &resp); err != nil {
+	}, &item); err != nil {
 		return nil, err
 	}
-	return &resp.Data, nil
+	return &item, nil
 }
 
 func (o *Driver) remotePath(relPath string) string {
@@ -701,11 +793,11 @@ func (o *Driver) refreshLoginToken(ctx context.Context, failedToken string) (str
 	return o.cachedToken, nil
 }
 
-func (o *Driver) doJSON(ctx context.Context, method, endpoint string, payload any, out any) error {
-	return o.doJSONAttempt(ctx, method, endpoint, payload, out, true)
+func (o *Driver) doJSON(ctx context.Context, method, endpoint string, payload any, dataOut any) error {
+	return o.doJSONAttempt(ctx, method, endpoint, payload, dataOut, true)
 }
 
-func (o *Driver) doJSONAttempt(ctx context.Context, method, endpoint string, payload any, out any, allowRelogin bool) error {
+func (o *Driver) doJSONAttempt(ctx context.Context, method, endpoint string, payload any, dataOut any, allowRelogin bool) error {
 	token, err := o.ensureToken(ctx)
 	if err != nil {
 		return err
@@ -750,14 +842,17 @@ func (o *Driver) doJSONAttempt(ctx context.Context, method, endpoint string, pay
 		if _, loginErr := o.refreshLoginToken(ctx, token); loginErr != nil {
 			return fmt.Errorf("OpenList 令牌失效后重新登录失败: %w", loginErr)
 		}
-		return o.doJSONAttempt(ctx, method, endpoint, payload, out, false)
+		return o.doJSONAttempt(ctx, method, endpoint, payload, dataOut, false)
 	}
 	if envelope.Code != 200 {
 		return mapOpenListCodeError(endpoint, envelope.Message, envelope.Code)
 	}
-	if out != nil {
-		if err := json.Unmarshal(raw, out); err != nil {
-			return fmt.Errorf("OpenList 数据解析失败 [%s]: %w", endpoint, err)
+	if dataOut != nil {
+		trimmed := bytes.TrimSpace(envelope.Data)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			if err := json.Unmarshal(trimmed, dataOut); err != nil {
+				return fmt.Errorf("OpenList 数据解析失败 [%s]: %w", endpoint, err)
+			}
 		}
 	}
 	return nil

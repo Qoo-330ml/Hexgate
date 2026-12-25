@@ -2,6 +2,7 @@ package database
 
 import (
 	"encoding/json"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -18,19 +19,31 @@ type SystemLogQuery struct {
 	Page     int
 }
 
-func (s *SystemLogStore) Create(db *gorm.DB, level, category, message string, metadata any) error {
+func (s *SystemLogStore) Build(level, category, message string, metadata any) SystemLog {
 	var metaStr string
 	if metadata != nil {
 		if b, err := json.Marshal(metadata); err == nil {
 			metaStr = string(b)
 		}
 	}
-	return db.Create(&SystemLog{
+	return SystemLog{
 		Level:    level,
 		Category: category,
 		Message:  message,
 		Metadata: metaStr,
-	}).Error
+	}
+}
+
+func (s *SystemLogStore) Create(db *gorm.DB, level, category, message string, metadata any) error {
+	entry := s.Build(level, category, message, metadata)
+	return db.Create(&entry).Error
+}
+
+func (s *SystemLogStore) BatchCreate(db *gorm.DB, logs []SystemLog) error {
+	if db == nil || len(logs) == 0 {
+		return nil
+	}
+	return db.CreateInBatches(logs, 100).Error
 }
 
 func (s *SystemLogStore) List(db *gorm.DB, q SystemLogQuery) ([]SystemLog, int64, error) {
@@ -76,9 +89,8 @@ func (s *SystemLogStore) Clear(db *gorm.DB) error {
 }
 
 func (s *SystemLogStore) DeleteOlderThan(db *gorm.DB, days int) (int64, error) {
-	interval := days * 24
-	result := db.Exec("DELETE FROM system_logs WHERE created_at < datetime('now', ? || ' hours')", -interval)
-	return result.RowsAffected, result.Error
+	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
+	return deleteOlderThanBatched(db, "system_logs", "id", "created_at", cutoff, "", defaultCleanupBatchSize)
 }
 
 func (s *SystemLogStore) CountByLevel(db *gorm.DB) (map[string]int64, error) {

@@ -96,6 +96,8 @@ type Manager struct {
 	urlFlights  map[string]*downloadURLFlight
 
 	wsMu             sync.Mutex
+	lifeCtx          context.Context
+	lifeCancel       context.CancelFunc
 	wsCancel         context.CancelFunc
 	wsConnected      atomic.Bool
 	wsLastError      string
@@ -185,6 +187,15 @@ func NewManager(opts ManagerOptions) *Manager {
 	}
 }
 
+func (m *Manager) lifecycleContext() context.Context {
+	m.wsMu.Lock()
+	defer m.wsMu.Unlock()
+	if m.lifeCtx == nil || m.lifeCtx.Err() != nil {
+		m.lifeCtx, m.lifeCancel = context.WithCancel(context.Background())
+	}
+	return m.lifeCtx
+}
+
 func (m *Manager) currentFullConfig() *gcfg.Config {
 	if m.configLoader == nil {
 		return nil
@@ -210,6 +221,11 @@ func (m *Manager) Start() {
 
 func (m *Manager) Stop() {
 	m.wsMu.Lock()
+	if m.lifeCancel != nil {
+		m.lifeCancel()
+		m.lifeCancel = nil
+		m.lifeCtx = nil
+	}
 	if m.wsCancel != nil {
 		m.wsCancel()
 		m.wsCancel = nil
@@ -554,6 +570,11 @@ func (m *Manager) connectAndServeWS(ctx context.Context, poolURL, nodeToken stri
 	}()
 
 	const wsClientReadIdleTimeout = 90 * time.Second
+	maxChallengeWorkers := m.currentConfig().EffectiveAssistMaxConcurrency() * 2
+	if maxChallengeWorkers < 4 {
+		maxChallengeWorkers = 4
+	}
+	challengeSlots := make(chan struct{}, maxChallengeWorkers)
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(wsClientReadIdleTimeout))
 		var msg hexpoolproto.WSMessage
@@ -574,17 +595,29 @@ func (m *Manager) connectAndServeWS(ctx context.Context, poolURL, nodeToken stri
 				SignCheck:    msg.SignCheck,
 				DeadlineUnix: msg.DeadlineUnix,
 			}
-			go func() {
-				resp := m.HandleChallenge(ctx, req)
+			select {
+			case challengeSlots <- struct{}{}:
+				go func() {
+					defer func() { <-challengeSlots }()
+					resp := m.HandleChallenge(ctx, req)
+					_ = sendJSON(hexpoolproto.WSMessage{
+						Type:      hexpoolproto.WSTypeChallengeResp,
+						RequestID: req.RequestID,
+						OK:        resp.OK,
+						SignVal:   resp.SignVal,
+						ErrorCode: resp.ErrorCode,
+						ErrorMsg:  resp.ErrorMsg,
+					})
+				}()
+			default:
 				_ = sendJSON(hexpoolproto.WSMessage{
 					Type:      hexpoolproto.WSTypeChallengeResp,
 					RequestID: req.RequestID,
-					OK:        resp.OK,
-					SignVal:   resp.SignVal,
-					ErrorCode: resp.ErrorCode,
-					ErrorMsg:  resp.ErrorMsg,
+					OK:        false,
+					ErrorCode: "RATE_LIMITED",
+					ErrorMsg:  "assist worker queue saturated",
 				})
-			}()
+			}
 		}
 	}
 }
@@ -998,8 +1031,9 @@ func (m *Manager) TriggerAsyncSync() {
 	if m.syncInProgress.Load() {
 		return
 	}
+	parentCtx := m.lifecycleContext()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
+		ctx, cancel := context.WithTimeout(parentCtx, 25*time.Minute)
 		defer cancel()
 		summary, err := m.SyncStaleScopes(ctx, 0)
 		if m.logger != nil {
@@ -1339,14 +1373,24 @@ func (m *Manager) StartReceiveBatch(items []ReceiveItemRequest) *ReceiveTaskStat
 	snapshot.Results = append([]ReceiveResult(nil), st.Results...)
 	m.tasksMu.Unlock()
 
+	batchCtx := m.lifecycleContext()
 	go func() {
 		batchCache := newReceiveBatchCache()
 		prevWasRemote := false
 		for _, item := range items {
-			if prevWasRemote && m.batchPace > 0 {
-				time.Sleep(m.batchPace)
+			if batchCtx.Err() != nil {
+				break
 			}
-			res := m.receiveFile(context.Background(), item, batchCache)
+			if prevWasRemote && m.batchPace > 0 {
+				timer := time.NewTimer(m.batchPace)
+				select {
+				case <-batchCtx.Done():
+					timer.Stop()
+					goto done
+				case <-timer.C:
+				}
+			}
+			res := m.receiveFile(batchCtx, item, batchCache)
 			// 仅当前一项实际触达远端网盘时才节流休眠；命中本地已存在缓存时立即处理下一项。
 			prevWasRemote = !res.Existed
 			m.tasksMu.Lock()
@@ -1359,6 +1403,7 @@ func (m *Manager) StartReceiveBatch(items []ReceiveItemRequest) *ReceiveTaskStat
 			st.Results = append(st.Results, res)
 			m.tasksMu.Unlock()
 		}
+	done:
 		now := time.Now().UTC()
 		m.tasksMu.Lock()
 		st.Running = false

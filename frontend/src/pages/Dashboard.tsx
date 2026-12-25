@@ -260,8 +260,8 @@ export default function DashboardPage() {
   const [playbackHeatmapLoading, setPlaybackHeatmapLoading] = useState(true)
   const [runningScheduledTaskID, setRunningScheduledTaskID] = useState<number | null>(null)
 
-  const fetchDashboardOverview = useCallback(() => {
-    return apiFetch("/api/dashboard/overview?scope=panels")
+  const fetchDashboardOverview = useCallback((signal?: AbortSignal) => {
+    return apiFetch("/api/dashboard/overview?scope=panels", signal ? { signal } : undefined)
       .then(async r => {
         if (!r.ok) return null
         return r.json()
@@ -335,8 +335,10 @@ export default function DashboardPage() {
   usePolling(fetchDashboardOverview, overviewPollIntervalMs)
   useServerEvent(["dashboard", "playback", "emby", "strm", "config"], () => {
     void fetchDashboardOverview()
+  }, { debounceMs: 400 })
+  useServerEvent(["subscriptions", "config"], () => {
     void fetchRecentSubscriptions()
-  })
+  }, { enabled: modulePrefs.subscriptions, debounceMs: 400 })
 
   const caddyRunning = status?.caddy === "running" || status?.caddy === "ok"
   const sessions = embyMonitor?.sessions ?? []

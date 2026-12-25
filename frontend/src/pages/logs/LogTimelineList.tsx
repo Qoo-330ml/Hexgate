@@ -30,6 +30,7 @@ interface LogTimelineRowProps {
   search: string
   isSelected: boolean
   isCopied: boolean
+  deferred: boolean
   onSelectEntry: (rowKey: string) => void
   onCopyEntry: (rowKey: string, text: string) => void
 }
@@ -41,6 +42,7 @@ const LogTimelineRow = memo(function LogTimelineRow({
   search,
   isSelected,
   isCopied,
+  deferred,
   onSelectEntry,
   onCopyEntry,
 }: LogTimelineRowProps) {
@@ -66,6 +68,7 @@ const LogTimelineRow = memo(function LogTimelineRow({
       className={cn(
         "group relative flex cursor-pointer items-start gap-3 px-4 transition-colors select-text",
         density === "compact" ? "py-2.5" : "py-3.5",
+        deferred && "hg-cv-row",
         isSelected
           ? "bg-primary/[0.08] ring-1 ring-primary/25 ring-inset"
           : lv.rowTint,
@@ -251,37 +254,43 @@ const LogTimelineList = memo(function LogTimelineList({
           />
         ) : (
           <div>
-            {dayGroups.map(group => (
-              <section key={group.key}>
-                {/* 吸顶日期分组头 */}
-                <div className="hg-glass sticky top-0 z-10 flex items-center justify-between border-y border-border/70 px-4 py-1.5 text-[11px] font-semibold text-muted-foreground first:border-t-0">
-                  <span>{group.label}</span>
-                  <span className="rounded-full bg-secondary/80 px-2 py-0.5 font-mono text-[10px] font-medium tabular-nums">
-                    {group.entries.length} 条
-                  </span>
-                </div>
+            {(() => {
+              let globalIndex = 0
+              return dayGroups.map(group => (
+                <section key={group.key}>
+                  {/* 吸顶日期分组头 */}
+                  <div className="hg-glass sticky top-0 z-10 flex items-center justify-between border-y border-border/70 px-4 py-1.5 text-[11px] font-semibold text-muted-foreground first:border-t-0">
+                    <span>{group.label}</span>
+                    <span className="rounded-full bg-secondary/80 px-2 py-0.5 font-mono text-[10px] font-medium tabular-nums">
+                      {group.entries.length} 条
+                    </span>
+                  </div>
 
-                {/* 该日事件时间线 */}
-                <div className="divide-y divide-border/45">
-                  {group.entries.map(entry => {
-                    const rowKey = entryRowKey(entry)
-                    return (
-                      <LogTimelineRow
-                        key={rowKey}
-                        entry={entry}
-                        rowKey={rowKey}
-                        density={density}
-                        search={search}
-                        isSelected={selectedKey === rowKey}
-                        isCopied={copiedKey === rowKey}
-                        onSelectEntry={onSelectEntry}
-                        onCopyEntry={onCopyEntry}
-                      />
-                    )
-                  })}
-                </div>
-              </section>
-            ))}
+                  {/* 该日事件时间线 */}
+                  <div className="divide-y divide-border/45">
+                    {group.entries.map(entry => {
+                      const rowKey = entryRowKey(entry)
+                      const deferred = globalIndex >= 14
+                      globalIndex += 1
+                      return (
+                        <LogTimelineRow
+                          key={rowKey}
+                          entry={entry}
+                          rowKey={rowKey}
+                          density={density}
+                          search={search}
+                          isSelected={selectedKey === rowKey}
+                          isCopied={copiedKey === rowKey}
+                          deferred={deferred}
+                          onSelectEntry={onSelectEntry}
+                          onCopyEntry={onCopyEntry}
+                        />
+                      )
+                    })}
+                  </div>
+                </section>
+              ))
+            })()}
           </div>
         )}
       </div>

@@ -27,7 +27,7 @@ import type { EmbyUserAccount, PlaybackSessionRecord } from "./types"
 
 export type ActivityPanelHandle = {
   /** 重新拉取播放历史（页面轮询用，等价于原 loadPlaybackSessions） */
-  refresh: () => Promise<void> | undefined
+  refresh: (signal?: AbortSignal) => Promise<void> | undefined
 }
 
 type ActivityPanelProps = {
@@ -48,10 +48,15 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
 
   const suspectedSharedRows = useMemo(() => {
     const byUser = new Map<string, PlaybackSessionRecord[]>()
-    playbackSessions.forEach(record => {
-      if (!record.emby_user_id || !record.network || !playbackInterval(record)) return
-      byUser.set(record.emby_user_id, [...(byUser.get(record.emby_user_id) || []), record])
-    })
+    for (const record of playbackSessions) {
+      if (!record.emby_user_id || !record.network || !playbackInterval(record)) continue
+      let list = byUser.get(record.emby_user_id)
+      if (!list) {
+        list = []
+        byUser.set(record.emby_user_id, list)
+      }
+      list.push(record)
+    }
 
     const rows: { userID: string; userName: string; networks: Set<string>; locations: Set<string>; sessions: number }[] = []
     byUser.forEach((records, userID) => {
@@ -96,22 +101,29 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
   const suspectedSharedUserIDs = useMemo(() => new Set(suspectedSharedRows.map(row => row.userID)), [suspectedSharedRows])
   const reqSeqRef = useRef(0)
 
-  const loadPlaybackSessions = useCallback(() => {
+  const loadPlaybackSessions = useCallback((signal?: AbortSignal) => {
     const seq = ++reqSeqRef.current
     const params = new URLSearchParams({ page_size: "50" })
     Object.entries(historyFilters).forEach(([key, value]) => {
       if (value.trim()) params.set(key, value.trim())
     })
-    return apiFetch(`/api/emby/playback-sessions?${params.toString()}`).then(r => r.ok ? r.json() : null).then(data => {
-      if (!data || seq !== reqSeqRef.current) return
-      setPlaybackSessions(data.data || [])
-    }).catch(() => undefined)
+    return apiFetch(`/api/emby/playback-sessions?${params.toString()}`, { signal })
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (!data || signal?.aborted || seq !== reqSeqRef.current) return
+        setPlaybackSessions(data.data || [])
+      })
+      .catch(() => undefined)
   }, [historyFilters])
 
   useEffect(() => {
     if (!visible) return
-    const timer = setTimeout(() => { void loadPlaybackSessions() }, 150)
-    return () => clearTimeout(timer)
+    const controller = new AbortController()
+    const timer = setTimeout(() => { void loadPlaybackSessions(controller.signal) }, 150)
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
   }, [loadPlaybackSessions, visible])
 
   useImperativeHandle(ref, () => ({ refresh: loadPlaybackSessions }))

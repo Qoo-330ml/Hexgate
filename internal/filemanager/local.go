@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 )
 
@@ -320,13 +321,20 @@ func copyPath(src, dst string) error {
 			if entry.IsDir() {
 				return os.Mkdir(target, entryInfo.Mode().Perm())
 			}
-			return copyFile(path, target, entryInfo.Mode().Perm())
+			return copyFile(path, target, entryInfo.Mode().Perm(), false)
 		})
 	}
-	return copyFile(src, dst, info.Mode().Perm())
+	return copyFile(src, dst, info.Mode().Perm(), true)
 }
 
-func copyFile(src, dst string, mode fs.FileMode) error {
+var fileCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 512*1024)
+		return &buf
+	},
+}
+
+func copyFile(src, dst string, mode fs.FileMode, syncFile bool) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -337,8 +345,14 @@ func copyFile(src, dst string, mode fs.FileMode) error {
 		return err
 	}
 	defer out.Close()
-	if _, err := io.Copy(out, in); err != nil {
-		return err
+	bufPtr := fileCopyBufPool.Get().(*[]byte)
+	_, copyErr := io.CopyBuffer(out, in, *bufPtr)
+	fileCopyBufPool.Put(bufPtr)
+	if copyErr != nil {
+		return copyErr
 	}
-	return out.Sync()
+	if syncFile {
+		return out.Sync()
+	}
+	return nil
 }

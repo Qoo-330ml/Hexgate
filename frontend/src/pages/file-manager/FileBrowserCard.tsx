@@ -34,6 +34,7 @@ const PAGE_SIZE_OPTIONS = [50, 100, 200]
 type FileRowProps = {
   file: ManagedFile
   isSelected: boolean
+  deferred?: boolean
   onNavigate: (nextPath: string) => void
   onToggleSelected: (file: ManagedFile) => void
 }
@@ -41,11 +42,12 @@ type FileRowProps = {
 const FileMobileRow = memo(function FileMobileRow({
   file,
   isSelected,
+  deferred = false,
   onNavigate,
   onToggleSelected,
 }: FileRowProps) {
   return (
-    <div className="flex items-center gap-2.5 px-3 py-2.5 active:bg-[var(--color-surface-hover)]">
+    <div className={`flex items-center gap-2.5 px-3 py-2.5 active:bg-[var(--color-surface-hover)]${deferred ? " hg-cv-row" : ""}`}>
       <label className="flex h-8 w-6 shrink-0 items-center justify-center">
         <input
           type="checkbox"
@@ -136,7 +138,7 @@ type FileBrowserCardProps = {
   onToggleSelectAll: () => void
 }
 
-export function FileBrowserCard({
+export const FileBrowserCard = memo(function FileBrowserCard({
   source,
   path,
   crumbs,
@@ -310,11 +312,12 @@ export function FileBrowserCard({
               </TableWrap>
             ) : (
               <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border">
-                {visibleFiles.map(file => (
+                {visibleFiles.map((file, index) => (
                   <FileMobileRow
                     key={`${file.id || ""}:${file.path}`}
                     file={file}
                     isSelected={selected.has(file.path)}
+                    deferred={index >= 16}
                     onNavigate={onNavigate}
                     onToggleSelected={onToggleSelected}
                   />
@@ -344,4 +347,4 @@ export function FileBrowserCard({
       </CardContent>
     </Card>
   )
-}
+})

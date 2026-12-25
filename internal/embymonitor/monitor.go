@@ -332,7 +332,12 @@ func (m *Monitor) recordStart(ctx context.Context, session emby.Session) {
 	if isInternalIP(ip) {
 		location = "内网地址"
 	} else if m.location != nil && ip != "" {
-		location = m.location.Lookup(ctx, ip).Formatted
+		// 外部 IP 归属地查询施加严格短超时，防止外网抖动卡死整个 Emby 10s 会话轮询与风控循环。
+		lookupCtx, lookupCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		if info := m.location.Lookup(lookupCtx, ip); strings.TrimSpace(info.Formatted) != "" {
+			location = info.Formatted
+		}
+		lookupCancel()
 	}
 	state := SessionState{
 		SessionID: session.ID,

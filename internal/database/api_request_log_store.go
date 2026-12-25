@@ -2,6 +2,7 @@ package database
 
 import (
 	"encoding/json"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -28,7 +29,7 @@ func (s *ApiRequestLogStore) Create(db *gorm.DB, log *ApiRequestLog) error {
 }
 
 func (s *ApiRequestLogStore) BatchCreate(db *gorm.DB, logs []ApiRequestLog) error {
-	if len(logs) == 0 {
+	if db == nil || len(logs) == 0 {
 		return nil
 	}
 	return db.CreateInBatches(logs, 100).Error
@@ -88,9 +89,8 @@ func (s *ApiRequestLogStore) List(db *gorm.DB, q ApiRequestLogQuery) ([]ApiReque
 }
 
 func (s *ApiRequestLogStore) DeleteOlderThan(db *gorm.DB, days int) (int64, error) {
-	interval := days * 24
-	result := db.Exec("DELETE FROM api_request_logs WHERE created_at < datetime('now', ? || ' hours')", -interval)
-	return result.RowsAffected, result.Error
+	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
+	return deleteOlderThanBatched(db, "api_request_logs", "id", "created_at", cutoff, "", defaultCleanupBatchSize)
 }
 
 func (s *ApiRequestLogStore) CountByEventType(db *gorm.DB, startTime, endTime string) (map[string]int64, error) {
@@ -214,14 +214,14 @@ func (s *ApiRequestLogStore) HourlyCount(db *gorm.DB, startTime, endTime string)
 	return results, nil
 }
 
-func (s *ApiRequestLogStore) Record(db *gorm.DB, eventType, category, method, url, driverType, accountName string, statusCode int, duration int64, isSuccess bool, errMsg string, clientIP string, extra any) error {
+func (s *ApiRequestLogStore) Build(eventType, category, method, url, driverType, accountName string, statusCode int, duration int64, isSuccess bool, errMsg string, clientIP string, extra any) ApiRequestLog {
 	var extraStr string
 	if extra != nil {
 		if b, err := json.Marshal(extra); err == nil {
 			extraStr = string(b)
 		}
 	}
-	return db.Create(&ApiRequestLog{
+	return ApiRequestLog{
 		EventType:   eventType,
 		Category:    category,
 		Method:      method,
@@ -234,5 +234,10 @@ func (s *ApiRequestLogStore) Record(db *gorm.DB, eventType, category, method, ur
 		ErrorMsg:    errMsg,
 		ClientIP:    clientIP,
 		Extra:       extraStr,
-	}).Error
+	}
+}
+
+func (s *ApiRequestLogStore) Record(db *gorm.DB, eventType, category, method, url, driverType, accountName string, statusCode int, duration int64, isSuccess bool, errMsg string, clientIP string, extra any) error {
+	entry := s.Build(eventType, category, method, url, driverType, accountName, statusCode, duration, isSuccess, errMsg, clientIP, extra)
+	return db.Create(&entry).Error
 }

@@ -35,9 +35,12 @@ func TestBuildSQLiteDSNCarriesParamsForBothDrivers(t *testing.T) {
 		"_journal_mode=WAL",
 		"_synchronous=NORMAL",
 		"_busy_timeout=15000",
+		"_cache_size=-32000",
 		"_pragma=busy_timeout(15000)",
 		"_pragma=journal_mode(WAL)",
 		"_pragma=synchronous(NORMAL)",
+		"_pragma=cache_size(-32000)",
+		"_pragma=temp_store(MEMORY)",
 		"_txlock=immediate",
 	} {
 		if !strings.Contains(dsn, want) {

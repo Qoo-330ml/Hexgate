@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
+import { useQueryClient } from "@tanstack/react-query"
 import {
   AlertTriangle,
   CheckCircle2,
@@ -22,7 +23,7 @@ import { Switch } from "@/components/ui/switch"
 import { apiQuery, useApiMutation, useApiQuery } from "@/lib/query"
 import { useServerEvent } from "@/lib/sse"
 import { useToast } from "@/lib/toast"
-import { getErrorMessage } from "@/lib/config"
+import { getErrorMessage } from "@/lib/primitives"
 
 interface SegmentStats {
   total_segments: number
@@ -157,14 +158,13 @@ export default function MediaSegmentsPanel() {
   const [endSec, setEndSec] = useState("90")
   const [markNote, setMarkNote] = useState("")
 
+  const queryClient = useQueryClient()
   const statusQuery = useApiQuery<{
     stats?: SegmentStats
     circuits?: CircuitView[]
     config?: SegmentConfigView
   }>("/api/emby/segments/status", {
     key: STATUS_KEY,
-    staleTime: 0,
-    refetchOnMount: "always",
   })
 
   const itemsQueryKey = useMemo(
@@ -180,23 +180,17 @@ export default function MediaSegmentsPanel() {
 
   const itemsQuery = useApiQuery<{ items?: MediaSegmentRow[]; total?: number }>(itemsURL, {
     key: itemsQueryKey,
-    staleTime: 0,
-    refetchOnMount: "always",
   })
 
   const marksQuery = useApiQuery<{ items?: SeasonIntroMark[] }>("/api/emby/segments/marks", {
     key: MARKS_KEY,
-    staleTime: 0,
-    refetchOnMount: "always",
   })
 
   const refreshAll = useCallback(() => {
-    void statusQuery.refetch()
-    void itemsQuery.refetch()
-    void marksQuery.refetch()
-  }, [statusQuery, itemsQuery, marksQuery])
+    void queryClient.invalidateQueries({ queryKey: ["hexgate", "emby", "segments"] })
+  }, [queryClient])
 
-  useServerEvent(["emby"], refreshAll)
+  useServerEvent(["emby"], refreshAll, { debounceMs: 500 })
 
   const recheckMutation = useApiMutation(
     (payload: { item_id?: string; anomalies_only?: boolean; missing_only?: boolean }) =>

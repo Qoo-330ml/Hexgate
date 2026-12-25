@@ -60,7 +60,6 @@ func (s *StrmTaskRecordStore) ListAll(db *gorm.DB, limit int) ([]StrmTaskRecord,
 }
 
 func (s *StrmTaskRecordStore) DeleteOlderThan(db *gorm.DB, days int) (int64, error) {
-	interval := days * 24
-	result := db.Exec("DELETE FROM strm_task_records WHERE created_at < datetime('now', ? || ' hours')", -interval)
-	return result.RowsAffected, result.Error
+	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
+	return deleteOlderThanBatched(db, "strm_task_records", "id", "created_at", cutoff, "", defaultCleanupBatchSize)
 }

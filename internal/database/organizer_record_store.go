@@ -2,13 +2,36 @@ package database
 
 import (
 	"errors"
+	"sync"
 
 	"gorm.io/gorm"
 )
 
-type OrganizerRecordStore struct{}
+type OrganizerRecordStore struct {
+	// metaTablePresent 按底层 *sql.DB 缓存 organizer_record_metas 表是否已存在，
+	// 避免每次 Get/List/UpsertMeta 都额外查询 sqlite_master。仅缓存正结果（存在），
+	// 防止先读后建表的测试场景误命中负缓存。
+	metaTablePresent sync.Map
+}
 
 func NewOrganizerRecordStore() *OrganizerRecordStore { return &OrganizerRecordStore{} }
+
+func (s *OrganizerRecordStore) hasMetaTable(db *gorm.DB) bool {
+	if db == nil {
+		return false
+	}
+	sqlDB, err := db.DB()
+	if err == nil && sqlDB != nil {
+		if _, ok := s.metaTablePresent.Load(sqlDB); ok {
+			return true
+		}
+	}
+	exists := db.Migrator().HasTable(&OrganizerRecordMeta{})
+	if exists && sqlDB != nil {
+		s.metaTablePresent.Store(sqlDB, true)
+	}
+	return exists
+}
 
 type OrganizerRecordQuery struct {
 	Status          string
@@ -28,7 +51,7 @@ func (s *OrganizerRecordStore) Create(db *gorm.DB, r *OrganizerRecord) error {
 }
 
 func (s *OrganizerRecordStore) UpsertMeta(db *gorm.DB, recordID uint, confidence, reviewReason string) error {
-	if recordID == 0 || !db.Migrator().HasTable(&OrganizerRecordMeta{}) {
+	if recordID == 0 || !s.hasMetaTable(db) {
 		return nil
 	}
 	var existing OrganizerRecordMeta
@@ -54,7 +77,7 @@ func (s *OrganizerRecordStore) Get(db *gorm.DB, id uint) (*OrganizerRecord, erro
 	if err := db.First(&r, id).Error; err != nil {
 		return nil, err
 	}
-	if db.Migrator().HasTable(&OrganizerRecordMeta{}) {
+	if s.hasMetaTable(db) {
 		var meta OrganizerRecordMeta
 		if err := db.Where("record_id = ?", r.ID).First(&meta).Error; err == nil {
 			r.IdentityConfidence = meta.IdentityConfidence
@@ -67,7 +90,7 @@ func (s *OrganizerRecordStore) Get(db *gorm.DB, id uint) (*OrganizerRecord, erro
 }
 
 func (s *OrganizerRecordStore) hydrateMeta(db *gorm.DB, records []OrganizerRecord) {
-	if len(records) == 0 || !db.Migrator().HasTable(&OrganizerRecordMeta{}) {
+	if len(records) == 0 || !s.hasMetaTable(db) {
 		return
 	}
 	ids := make([]uint, 0, len(records))
@@ -109,6 +132,17 @@ func (s *OrganizerRecordStore) LatestSuccessByOriginalPaths(db *gorm.DB, taskInd
 func (s *OrganizerRecordStore) ListSuccessfulByTask(db *gorm.DB, taskIndex int) ([]OrganizerRecord, error) {
 	var records []OrganizerRecord
 	err := db.Where("task_index = ? AND status = ? AND message <> ?", taskIndex, "success", "dry-run").
+		Order("created_at DESC, id DESC").
+		Find(&records).Error
+	return records, err
+}
+
+// ListSuccessfulPathsByTask narrows the skip-index query to only original_path and target_path,
+// avoiding deserializing 20+ unused columns per historical record during local organizer runs.
+func (s *OrganizerRecordStore) ListSuccessfulPathsByTask(db *gorm.DB, taskIndex int) ([]OrganizerRecord, error) {
+	var records []OrganizerRecord
+	err := db.Select("original_path, target_path").
+		Where("task_index = ? AND status = ? AND message <> ?", taskIndex, "success", "dry-run").
 		Order("created_at DESC, id DESC").
 		Find(&records).Error
 	return records, err

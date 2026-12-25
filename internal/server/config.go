@@ -219,11 +219,14 @@ func testConfigProxy(c *gin.Context) {
 	}
 
 	targetURL := "https://api.themoviedb.org/3/configuration"
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = http.ProxyURL(proxyURL)
+	tr.TLSHandshakeTimeout = 5 * time.Second
+	tr.ResponseHeaderTimeout = 8 * time.Second
+	defer tr.CloseIdleConnections()
 	client := &http.Client{
-		Timeout: 8 * time.Second,
-		Transport: &http.Transport{
-			Proxy: http.ProxyURL(proxyURL),
-		},
+		Timeout:   8 * time.Second,
+		Transport: tr,
 	}
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)

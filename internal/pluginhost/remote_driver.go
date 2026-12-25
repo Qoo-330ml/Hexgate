@@ -45,6 +45,8 @@ type RemoteVFSDriver struct {
 	dlLimiter       *rate.Limiter
 	intervalLimiter *IntervalLimiter
 	concSem         chan struct{}
+	// streamSem 专供高优先级 302 播放取链使用，与长耗时上传/目录导出隔离，避免播放被后台任务饿死。
+	streamSem       chan struct{}
 
 	syncMu       sync.Mutex
 	syncedBootID string
@@ -263,8 +265,10 @@ func (r *RemoteVFSDriver) SetHostPolicy(policy HostPolicy) {
 	if r.policy.MaxConcurrent != policy.MaxConcurrent {
 		if policy.MaxConcurrent > 0 {
 			r.concSem = make(chan struct{}, policy.MaxConcurrent)
+			r.streamSem = make(chan struct{}, policy.MaxConcurrent)
 		} else {
 			r.concSem = nil
+			r.streamSem = nil
 		}
 	}
 	r.policy = policy
@@ -273,6 +277,9 @@ func (r *RemoteVFSDriver) SetHostPolicy(policy HostPolicy) {
 func (r *RemoteVFSDriver) acquireHostPermit(ctx context.Context, isStream bool) (func(), error) {
 	r.policyMu.RLock()
 	sem := r.concSem
+	if isStream && r.streamSem != nil {
+		sem = r.streamSem
+	}
 	limiter := r.apiLimiter
 	intLim := r.intervalLimiter
 	if isStream && r.dlLimiter != nil {

@@ -238,6 +238,7 @@ func (r *Redir302) Provision(ctx caddy.Context) error {
 		}
 	}
 	if store != nil {
+		store.EnableAsyncLogBatching()
 		r.store = store
 		r.loadCachesFromDB()
 		r.logger.Info("已连接数据库并恢复本地缓存")

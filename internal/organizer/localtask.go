@@ -64,6 +64,13 @@ func localOpHardlink(src, dst string) error {
 	return os.Link(src, dst)
 }
 
+var localCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 512*1024)
+		return &buf
+	},
+}
+
 func localOpCopy(src, dst string) error {
 	srcInfo, err := os.Stat(src)
 	if err != nil {
@@ -92,10 +99,13 @@ func localOpCopy(src, dst string) error {
 	}
 	tmpPath := tmpFile.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
-	if _, err := io.Copy(tmpFile, srcFile); err != nil {
+	bufPtr := localCopyBufPool.Get().(*[]byte)
+	_, copyErr := io.CopyBuffer(tmpFile, srcFile, *bufPtr)
+	localCopyBufPool.Put(bufPtr)
+	if copyErr != nil {
 		_ = tmpFile.Close()
 		cleanup()
-		return fmt.Errorf("复制文件失败: %w", err)
+		return fmt.Errorf("复制文件失败: %w", copyErr)
 	}
 	if err := tmpFile.Close(); err != nil {
 		cleanup()
@@ -230,7 +240,7 @@ func (s *Service) loadLocalSkipIndex(taskIndex int) (*localSkipIndex, error) {
 	if s.store == nil {
 		return index, nil
 	}
-	records, err := s.store.ListSuccessfulOrganizerRecordsByTask(taskIndex)
+	records, err := s.store.ListSuccessfulOrganizerPathsByTask(taskIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -401,13 +411,7 @@ func (s *Service) runLocalTaskWithResultAndHint(ctx context.Context, index int, 
 		TMDBID:        mediaContext.TMDBID,
 		MediaType:     mediaContext.MediaType,
 	})
-	tmdb := NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
-	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
-		s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.proxy_invalid").
-			Narrative("TMDB 代理配置无效，已跳过代理直接连接").
-			Group("代理", hexlog.Mono("配置值", cfg.System.Proxy)).
-			Error(err))
-	}
+	tmdb := s.getTMDBClient(ctx, cfg)
 	mediaExts := cfg.Strm.MediaExtMap()
 
 	entries, err := readLocalDir(task.SourcePath)
@@ -574,13 +578,7 @@ func (s *Service) runManualLocalTask(ctx context.Context, cfg *gcfg.Config, inde
 		TaskName:  task.Name,
 		Mode:      opName,
 	})
-	tmdb := NewTMDBClient(cfg.Organizer.TMDBAPIKey, cfg.Organizer.Language, cfg.Organizer.Region)
-	if err := tmdb.SetProxy(cfg.System.Proxy); err != nil {
-		s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.proxy_invalid").
-			Narrative("TMDB 代理配置无效，已跳过代理直接连接").
-			Group("代理", hexlog.Mono("配置值", cfg.System.Proxy)).
-			Error(err))
-	}
+	tmdb := s.getTMDBClient(ctx, cfg)
 	mediaExts := cfg.Strm.MediaExtMap()
 	var skipIndex *localSkipIndex
 	if loaded, loadErr := s.loadLocalSkipIndex(index); loadErr != nil {

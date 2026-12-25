@@ -76,6 +76,6 @@ func (s *PathPickCodeStore) Count(db *gorm.DB) (int64, error) {
 }
 
 func (s *PathPickCodeStore) CleanExpired(db *gorm.DB, olderThan time.Duration) (int64, error) {
-	result := db.Where("updated_at < ?", time.Now().Add(-olderThan)).Delete(&PathPickCode{})
-	return result.RowsAffected, result.Error
+	cutoff := time.Now().Add(-olderThan)
+	return deleteOlderThanBatched(db, "path_pickcode", "id", "updated_at", cutoff, "", defaultCleanupBatchSize)
 }

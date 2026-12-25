@@ -175,8 +175,7 @@ func (s *StrmLifeEventStore) DeleteProcessedOlderThan(db *gorm.DB, days int) (in
 		days = 14
 	}
 	cutoff := time.Now().AddDate(0, 0, -days)
-	res := db.Where("processed_at < ?", cutoff).Delete(&StrmLifeEventProcessed{})
-	return res.RowsAffected, res.Error
+	return deleteOlderThanBatched(db, "strm_life_event_processed", "id", "processed_at", cutoff, "", defaultCleanupBatchSize)
 }
 
 type strmBaselineSnapshotPayload struct {

@@ -205,6 +205,9 @@ type apiLogEntry struct {
 }
 
 func getLogs(c *gin.Context) {
+	if store != nil {
+		store.FlushLogs()
+	}
 	// now 只取一次：Count / 锚点定位 / 列表取数共用同一个搜索窗口下界。
 	params := logListParams{
 		level:      c.Query("level"),
@@ -326,6 +329,9 @@ func getLogs(c *gin.Context) {
 }
 
 func exportLogs(c *gin.Context) {
+	if store != nil {
+		store.FlushLogs()
+	}
 	params := logListParams{
 		level:      c.Query("level"),
 		category:   c.Query("category"),
@@ -534,6 +540,9 @@ func getLogCategories(c *gin.Context) {
 }
 
 func clearLogs(c *gin.Context) {
+	if store != nil {
+		store.FlushLogs()
+	}
 	store.DB.Exec("DELETE FROM system_logs")
 	hexlog.New("info", "system", "system.logs_cleared").
 		Narrative("已清空系统历史日志，记录从此刻重新开始").

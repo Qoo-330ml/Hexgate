@@ -18,6 +18,17 @@ const (
 	// sqliteBusyTimeoutMS 是读写锁等待窗口。多连接下写操作不再靠连接池排队，
 	// 而是靠 SQLite 的 busy handler 排队，超时后才会返回 SQLITE_BUSY。
 	sqliteBusyTimeoutMS = 15000
+
+	// sqliteCacheSizeKB 为每条连接分配 32 MiB 页缓存（负值表示 KiB），
+	// 避免默认 ~2 MiB 缓存在日志/资源/影库并发查询时频繁淘汰热页。
+	sqliteCacheSizeKB = -32000
+
+	// sqliteMmapSizeBytes 启用 128 MiB 内存映射读加速（不支持时 SQLite 会自动降级）。
+	sqliteMmapSizeBytes = 128 * 1024 * 1024
+
+	// sqliteWALAutoCheckpointPages 适当提高 WAL 自动 checkpoint 阈值（2000 页 ≈ 8 MiB），
+	// 减少高频写入时的 checkpoint 抖动。
+	sqliteWALAutoCheckpointPages = 2000
 )
 
 // buildSQLiteDSN 为 SQLite 生成 DSN。
@@ -39,9 +50,14 @@ func buildSQLiteDSN(path string) string {
 		"_journal_mode=WAL",
 		"_synchronous=NORMAL",
 		fmt.Sprintf("_busy_timeout=%d", sqliteBusyTimeoutMS),
+		fmt.Sprintf("_cache_size=%d", sqliteCacheSizeKB),
 		fmt.Sprintf("_pragma=busy_timeout(%d)", sqliteBusyTimeoutMS),
 		"_pragma=journal_mode(WAL)",
 		"_pragma=synchronous(NORMAL)",
+		fmt.Sprintf("_pragma=cache_size(%d)", sqliteCacheSizeKB),
+		"_pragma=temp_store(MEMORY)",
+		fmt.Sprintf("_pragma=mmap_size(%d)", sqliteMmapSizeBytes),
+		fmt.Sprintf("_pragma=wal_autocheckpoint(%d)", sqliteWALAutoCheckpointPages),
 		"_txlock=immediate",
 	}
 

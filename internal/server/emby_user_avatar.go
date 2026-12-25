@@ -16,7 +16,7 @@ func serveEmbyUserAvatar(c *gin.Context) {
 		c.Status(http.StatusNotFound)
 		return
 	}
-	cfg, err := gcfg.Load(configPath)
+	cfg, err := gcfg.LoadReadOnly(configPath)
 	if err != nil || cfg == nil || strings.TrimSpace(cfg.Emby.URL) == "" || strings.TrimSpace(cfg.Emby.APIKey) == "" {
 		c.Status(http.StatusNotFound)
 		return

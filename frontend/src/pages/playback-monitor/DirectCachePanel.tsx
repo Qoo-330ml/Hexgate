@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { Clock, Flame, HardDrive, RefreshCw, Search, Server, Trash2, Zap } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -8,6 +8,65 @@ import { apiFetch } from "@/lib/utils"
 import { useToast } from "@/lib/toast"
 import { useServerEvent } from "@/lib/sse"
 import { getErrorMessage } from "@/lib/config"
+
+// 单例共享 1s 时钟：仅由 TTL 徽章与即将过期计数等叶子组件订阅，
+// 避免每秒触发整个 DirectCachePanel 树与列表项全量重渲染，且页面隐藏时自动暂停。
+let sharedNowMs = Date.now()
+const clockListeners = new Set<() => void>()
+let clockTimer: number | undefined
+let clockVisBound = false
+
+function notifyClock() {
+  sharedNowMs = Date.now()
+  clockListeners.forEach(fn => fn())
+}
+
+function startSharedClock() {
+  if (clockTimer !== undefined || (typeof document !== "undefined" && document.hidden)) return
+  clockTimer = window.setInterval(notifyClock, 1000)
+}
+
+function stopSharedClock() {
+  if (clockTimer !== undefined) {
+    window.clearInterval(clockTimer)
+    clockTimer = undefined
+  }
+}
+
+function handleClockVisibility() {
+  if (typeof document === "undefined") return
+  if (document.hidden) {
+    stopSharedClock()
+  } else if (clockListeners.size > 0) {
+    notifyClock()
+    startSharedClock()
+  }
+}
+
+function subscribeSharedClock(listener: () => void) {
+  clockListeners.add(listener)
+  if (typeof window !== "undefined") {
+    if (!clockVisBound && typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleClockVisibility)
+      clockVisBound = true
+    }
+    startSharedClock()
+  }
+  return () => {
+    clockListeners.delete(listener)
+    if (clockListeners.size === 0) {
+      stopSharedClock()
+      if (clockVisBound && typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleClockVisibility)
+        clockVisBound = false
+      }
+    }
+  }
+}
+
+function useSharedClockMs(): number {
+  return useSyncExternalStore(subscribeSharedClock, () => sharedNowMs, () => sharedNowMs)
+}
 
 interface DirectCacheItem {
   key: string
@@ -55,6 +114,114 @@ function formatClock(iso?: string): string {
   return d.toLocaleTimeString("zh-CN", { hour12: false })
 }
 
+function computeRemainingSec(expMs: number, fallbackSec: number, nowMs: number): number {
+  return Number.isNaN(expMs) ? fallbackSec : Math.max(0, Math.floor((expMs - nowMs) / 1000))
+}
+
+const DirectCacheTTLBadge = memo(function DirectCacheTTLBadge({
+  expMs,
+  fallbackSec,
+}: {
+  expMs: number
+  fallbackSec: number
+}) {
+  const nowMs = useSharedClockMs()
+  const remaining = computeRemainingSec(expMs, fallbackSec, nowMs)
+  const expiringSoon = remaining <= 60
+  return (
+    <Badge variant={expiringSoon ? "warning" : "success"} className="tabular-nums text-[11px]">
+      TTL {formatTTL(remaining)}
+    </Badge>
+  )
+})
+
+const ExpiringSoonHint = memo(function ExpiringSoonHint({
+  items,
+}: {
+  items: Array<{ expMs: number; fallbackSec: number }>
+}) {
+  const nowMs = useSharedClockMs()
+  if (items.length === 0) return null
+  let count = 0
+  for (const it of items) {
+    const rem = computeRemainingSec(it.expMs, it.fallbackSec, nowMs)
+    if (rem > 0 && rem <= 60) count += 1
+  }
+  if (count === 0) return null
+  return <span className="text-[11px] text-warning">{count} 即将过期</span>
+})
+
+const DirectCacheRow = memo(function DirectCacheRow({
+  item,
+  expMs,
+  deleting,
+  deferred,
+  onDelete,
+}: {
+  item: DirectCacheItem
+  expMs: number
+  deleting: boolean
+  deferred: boolean
+  onDelete: (key: string) => void
+}) {
+  const primaryTitle = item.display_name || item.file_name || item.source || item.key
+  const secondaryFileName =
+    item.display_name && item.file_name && item.display_name !== item.file_name
+      ? item.file_name
+      : ""
+  return (
+    <div
+      className={`flex flex-col gap-2.5 px-4 py-3 transition-colors hover:bg-[var(--color-surface-hover)] sm:flex-row sm:items-center sm:justify-between${deferred ? " hg-cv-row" : ""}`}
+    >
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="max-w-full break-all line-clamp-2 sm:truncate text-[13.5px] font-medium text-foreground">
+            {primaryTitle}
+          </span>
+          <DirectCacheTTLBadge expMs={expMs} fallbackSec={item.ttl_remaining_sec} />
+          {item.account_name && (
+            <Badge variant="default" className="text-[11px]">
+              {item.account_name}
+            </Badge>
+          )}
+          {item.driver_type && (
+            <Badge variant="outline" className="text-[11px]">
+              {item.driver_type}
+            </Badge>
+          )}
+        </div>
+        {secondaryFileName && (
+          <div className="max-w-full truncate text-[12px] text-muted-foreground" title={secondaryFileName}>
+            {secondaryFileName}
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-0.5 font-mono text-[11px] text-muted-foreground">
+          {item.pick_code ? (
+            <span className="max-w-full truncate">pickcode: {item.pick_code}</span>
+          ) : (
+            <span className="max-w-full sm:max-w-md truncate">{item.source}</span>
+          )}
+          {item.cdn_host && <span className="max-w-full truncate">CDN: {item.cdn_host}</span>}
+          {item.user_agent && <span className="max-w-full sm:max-w-[200px] truncate">UA: {item.user_agent}</span>}
+          <span>生成 {formatClock(item.created_at)}</span>
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center justify-end">
+        <Button
+          variant="ghost"
+          size="xs"
+          className="text-muted-foreground hover:text-destructive"
+          onClick={() => onDelete(item.key)}
+          disabled={deleting}
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          失效
+        </Button>
+      </div>
+    </div>
+  )
+})
+
 export default function DirectCachePanel() {
   const { toast } = useToast()
   const [data, setData] = useState<DirectCacheResponse | null>(null)
@@ -63,69 +230,43 @@ export default function DirectCachePanel() {
   const [query, setQuery] = useState("")
   const [deletingKey, setDeletingKey] = useState<string | null>(null)
   const [clearingAll, setClearingAll] = useState(false)
-  const [nowMs, setNowMs] = useState(() => Date.now())
+  const fetchAbortRef = useRef<AbortController | null>(null)
 
   const loadCache = useCallback(async (silent = false) => {
+    fetchAbortRef.current?.abort()
+    const controller = new AbortController()
+    fetchAbortRef.current = controller
     if (!silent) setRefreshing(true)
     try {
-      const res = await apiFetch("/api/playback/direct-cache")
+      const res = await apiFetch("/api/playback/direct-cache", { signal: controller.signal })
       const body = await res.json().catch(() => null)
+      if (controller.signal.aborted) return
       if (!res.ok || !body) {
         throw new Error(body?.error || "获取活跃直链缓存失败")
       }
       setData(body as DirectCacheResponse)
-      setNowMs(Date.now())
+      notifyClock()
     } catch (err) {
+      if (controller.signal.aborted) return
       if (!silent) {
         toast({ text: getErrorMessage(err, "获取活跃直链缓存失败"), variant: "error" })
       }
     } finally {
-      setLoading(false)
-      setRefreshing(false)
+      if (!controller.signal.aborted) {
+        setLoading(false)
+        setRefreshing(false)
+      }
     }
   }, [toast])
 
   useEffect(() => {
-    loadCache(true)
+    void loadCache(true)
+    return () => { fetchAbortRef.current?.abort() }
   }, [loadCache])
 
   useServerEvent(["playback"], () => {
-    loadCache(true)
+    void loadCache(true)
   })
-
-  const hasItems = (data?.items?.length ?? 0) > 0
-
-  // 本地 1s 刷新剩余 TTL 倒计时：列表为空或页面隐藏时暂停，恢复可见立即同步
-  useEffect(() => {
-    if (!hasItems) return
-    let timer: number | undefined
-
-    const start = () => {
-      if (timer !== undefined || (typeof document !== "undefined" && document.hidden)) return
-      timer = window.setInterval(() => setNowMs(Date.now()), 1000)
-    }
-    const stop = () => {
-      if (timer !== undefined) {
-        window.clearInterval(timer)
-        timer = undefined
-      }
-    }
-    const onVis = () => {
-      if (document.hidden) {
-        stop()
-      } else {
-        setNowMs(Date.now())
-        start()
-      }
-    }
-
-    start()
-    document.addEventListener("visibilitychange", onVis)
-    return () => {
-      stop()
-      document.removeEventListener("visibilitychange", onVis)
-    }
-  }, [hasItems])
 
   const parsedItems = useMemo(() => {
     const list = data?.items ?? []
@@ -150,21 +291,12 @@ export default function DirectCachePanel() {
     )
   }, [parsedItems, query])
 
-  const liveItems = useMemo(() => {
-    return filteredItems.map(({ item, expMs }) => {
-      const remaining = Number.isNaN(expMs)
-        ? item.ttl_remaining_sec
-        : Math.max(0, Math.floor((expMs - nowMs) / 1000))
-      return { ...item, liveRemainingSec: remaining }
-    })
-  }, [filteredItems, nowMs])
-
-  const expiringSoonCount = useMemo(
-    () => liveItems.filter(it => it.liveRemainingSec > 0 && it.liveRemainingSec <= 60).length,
-    [liveItems],
+  const expiringCheckList = useMemo(
+    () => filteredItems.map(({ item, expMs }) => ({ expMs, fallbackSec: item.ttl_remaining_sec })),
+    [filteredItems],
   )
 
-  const handleDeleteOne = async (key: string) => {
+  const handleDeleteOne = useCallback(async (key: string) => {
     setDeletingKey(key)
     try {
       const res = await apiFetch(`/api/playback/direct-cache?key=${encodeURIComponent(key)}`, {
@@ -179,7 +311,7 @@ export default function DirectCachePanel() {
     } finally {
       setDeletingKey(null)
     }
-  }
+  }, [loadCache, toast])
 
   const handleClearAll = async () => {
     setClearingAll(true)
@@ -209,9 +341,7 @@ export default function DirectCachePanel() {
             <span className="font-mono text-[20px] font-bold tracking-[-0.025em] text-foreground tabular-nums">
               {data?.count ?? 0}
             </span>
-            {expiringSoonCount > 0 && (
-              <span className="text-[11px] text-warning">{expiringSoonCount} 即将过期</span>
-            )}
+            <ExpiringSoonHint items={expiringCheckList} />
           </div>
         </div>
         <div className="px-4 py-3.5">
@@ -291,7 +421,7 @@ export default function DirectCachePanel() {
             description="请确认 Caddy redir302 服务已启动（默认监听 127.0.0.1:2083）。"
             className="border-0"
           />
-        ) : liveItems.length === 0 ? (
+        ) : filteredItems.length === 0 ? (
           <EmptyState
             icon={<HardDrive className="h-5 w-5" />}
             title={query.trim() ? "未找到匹配的直链缓存" : "当前暂无活跃 302 直链缓存"}
@@ -300,68 +430,16 @@ export default function DirectCachePanel() {
           />
         ) : (
           <div className="divide-y divide-border/70">
-            {liveItems.map(item => {
-              const expiringSoon = item.liveRemainingSec <= 60
-              const primaryTitle = item.display_name || item.file_name || item.source || item.key
-              const secondaryFileName =
-                item.display_name && item.file_name && item.display_name !== item.file_name
-                  ? item.file_name
-                  : ""
-              return (
-                <div
-                  key={item.key}
-                  className="flex flex-col gap-2.5 px-4 py-3 transition-colors hover:bg-[var(--color-surface-hover)] sm:flex-row sm:items-center sm:justify-between"
-                >
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="max-w-full break-all line-clamp-2 sm:truncate text-[13.5px] font-medium text-foreground">
-                        {primaryTitle}
-                      </span>
-                      <Badge variant={expiringSoon ? "warning" : "success"} className="tabular-nums text-[11px]">
-                        TTL {formatTTL(item.liveRemainingSec)}
-                      </Badge>
-                      {item.account_name && (
-                        <Badge variant="default" className="text-[11px]">
-                          {item.account_name}
-                        </Badge>
-                      )}
-                      {item.driver_type && (
-                        <Badge variant="outline" className="text-[11px]">
-                          {item.driver_type}
-                        </Badge>
-                      )}
-                    </div>
-                    {secondaryFileName && (
-                      <div className="max-w-full truncate text-[12px] text-muted-foreground" title={secondaryFileName}>
-                        {secondaryFileName}
-                      </div>
-                    )}
-                    <div className="flex flex-wrap items-center gap-x-3.5 gap-y-0.5 font-mono text-[11px] text-muted-foreground">
-                      {item.pick_code ? (
-                        <span className="max-w-full truncate">pickcode: {item.pick_code}</span>
-                      ) : (
-                        <span className="max-w-full sm:max-w-md truncate">{item.source}</span>
-                      )}
-                      {item.cdn_host && <span className="max-w-full truncate">CDN: {item.cdn_host}</span>}
-                      {item.user_agent && <span className="max-w-full sm:max-w-[200px] truncate">UA: {item.user_agent}</span>}
-                      <span>生成 {formatClock(item.created_at)}</span>
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 items-center justify-end">
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      className="text-muted-foreground hover:text-destructive"
-                      onClick={() => handleDeleteOne(item.key)}
-                      disabled={deletingKey === item.key}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      失效
-                    </Button>
-                  </div>
-                </div>
-              )
-            })}
+            {filteredItems.map(({ item, expMs }, index) => (
+              <DirectCacheRow
+                key={item.key}
+                item={item}
+                expMs={expMs}
+                deleting={deletingKey === item.key}
+                deferred={index >= 14}
+                onDelete={handleDeleteOne}
+              />
+            ))}
           </div>
         )}
       </div>

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -52,7 +53,7 @@ func buildConfiguredAccounts(cfg *gcfg.Config) []configuredAccountInfo {
 }
 
 func getAccounts(c *gin.Context) {
-	cfg, err := gcfg.Load(configPath)
+	cfg, err := gcfg.LoadReadOnly(configPath)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -62,7 +63,7 @@ func getAccounts(c *gin.Context) {
 }
 
 func getStatus(c *gin.Context) {
-	cfg, err := gcfg.Load(configPath)
+	cfg, err := gcfg.LoadReadOnly(configPath)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -100,13 +101,37 @@ func runScheduledTask(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
+const caddyStatusCacheTTL = 3 * time.Second
+
+var caddyStatusCache = struct {
+	mu        sync.Mutex
+	status    string
+	expiresAt time.Time
+}{}
+
 func detectCaddyStatus() string {
+	now := time.Now()
+	caddyStatusCache.mu.Lock()
+	if caddyStatusCache.status != "" && now.Before(caddyStatusCache.expiresAt) {
+		cached := caddyStatusCache.status
+		caddyStatusCache.mu.Unlock()
+		return cached
+	}
+	caddyStatusCache.mu.Unlock()
+
+	status := "running"
 	conn, err := net.DialTimeout("tcp", "127.0.0.1:2083", 800*time.Millisecond)
 	if err != nil {
-		return "stopped"
+		status = "stopped"
+	} else {
+		_ = conn.Close()
 	}
-	_ = conn.Close()
-	return "running"
+
+	caddyStatusCache.mu.Lock()
+	caddyStatusCache.status = status
+	caddyStatusCache.expiresAt = time.Now().Add(caddyStatusCacheTTL)
+	caddyStatusCache.mu.Unlock()
+	return status
 }
 
 func getSystemHost(c *gin.Context) {
@@ -330,7 +355,7 @@ func getSystemStats(c *gin.Context) {
 		memUsedPercent = memInfo.UsedPercent
 	}
 
-	cfg, _ := gcfg.Load(configPath)
+	cfg, _ := gcfg.LoadReadOnly(configPath)
 	diskPath := "/"
 	if cfg != nil {
 		diskPath = strmBasePath(cfg)
@@ -400,7 +425,7 @@ func getSystemStats(c *gin.Context) {
 }
 
 func getEmbyStats(c *gin.Context) {
-	cfg, err := gcfg.Load(configPath)
+	cfg, err := gcfg.LoadReadOnly(configPath)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

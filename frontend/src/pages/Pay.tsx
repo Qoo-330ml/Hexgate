@@ -32,6 +32,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import { getUserToken } from "@/lib/economy"
+import { usePolling } from "@/lib/usePolling"
 import {
   DISPLAY_STATUS_LABELS,
   PRODUCT_TYPE_META,
@@ -110,6 +111,121 @@ function deriveStepFromOrder(order: PublicPaymentOrder | null): FlowStep {
   return 4
 }
 
+function PayOrderCountdownDetails({
+  order,
+  copiedKey,
+  onCopyOrderId,
+}: {
+  order: PublicPaymentOrder
+  copiedKey: string
+  onCopyOrderId: (orderId: string) => void
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (order.status !== "pending") return
+    let timer: ReturnType<typeof setInterval> | null = null
+    const stop = () => {
+      if (timer !== null) {
+        clearInterval(timer)
+        timer = null
+      }
+    }
+    const start = () => {
+      if (timer !== null) return
+      timer = setInterval(() => setNowMs(Date.now()), 1000)
+    }
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stop()
+      } else {
+        setNowMs(Date.now())
+        start()
+      }
+    }
+    if (typeof document === "undefined" || !document.hidden) {
+      setNowMs(Date.now())
+      start()
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange)
+    }
+    return () => {
+      stop()
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange)
+      }
+    }
+  }, [order.status, order.expires_at])
+
+  const remainingMs = useMemo(() => {
+    if (!order.expires_at) return 0
+    const ts = new Date(order.expires_at).getTime()
+    if (Number.isNaN(ts)) return 0
+    return Math.max(0, ts - nowMs)
+  }, [order.expires_at, nowMs])
+
+  const isCountdownOver = order.status === "pending" && remainingMs === 0
+
+  return (
+    <>
+      <dl className="space-y-2 border-y border-border/80 py-3.5 text-[13px]">
+        <div className="flex items-center justify-between gap-3">
+          <dt className="text-muted-foreground">购买套餐</dt>
+          <dd className="font-medium text-foreground">{order.product_name}</dd>
+        </div>
+        <div className="flex items-center justify-between gap-3">
+          <dt className="text-muted-foreground">生效账号</dt>
+          <dd className="font-mono text-foreground">{order.emby_user_name}</dd>
+        </div>
+        <div className="flex items-center justify-between gap-3">
+          <dt className="text-muted-foreground">订单号</dt>
+          <dd className="flex items-center gap-1.5 font-mono text-xs text-foreground">
+            <span className="truncate max-w-[170px]">{order.order_id}</span>
+            <button
+              type="button"
+              onClick={() => onCopyOrderId(order.order_id)}
+              className="text-muted-foreground hover:text-foreground cursor-pointer"
+              aria-label="复制订单号"
+            >
+              {copiedKey === "order_id" ? (
+                <Check className="h-3.5 w-3.5 text-success" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+            </button>
+          </dd>
+        </div>
+        <div className="flex items-center justify-between gap-3">
+          <dt className="text-muted-foreground">支付倒计时</dt>
+          <dd
+            className={cn(
+              "inline-flex items-center gap-1 font-mono font-semibold",
+              isCountdownOver ? "text-destructive" : "text-warning"
+            )}
+          >
+            <Clock className="h-3.5 w-3.5" />
+            {isCountdownOver ? "已超时" : formatCountdown(remainingMs)}
+          </dd>
+        </div>
+      </dl>
+
+      <div
+        role="status"
+        aria-live="polite"
+        className="flex items-center gap-2 text-xs text-muted-foreground"
+      >
+        <Loader2 className="h-3.5 w-3.5 animate-spin text-primary shrink-0" />
+        <span>
+          {isCountdownOver
+            ? "订单可能已超时，请点击刷新确认最终状态或重新下单。"
+            : "系统每 3 秒自动检测付款结果，支付成功后将自动跳转。"}
+        </span>
+      </div>
+    </>
+  )
+}
+
 export default function PayPage() {
   const { orderId: routeOrderId = "" } = useParams<{ orderId?: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -164,7 +280,6 @@ export default function PayPage() {
   const [order, setOrder] = useState<PublicPaymentOrder | null>(null)
   const [orderToken, setOrderToken] = useState("")
   const [refreshingOrder, setRefreshingOrder] = useState(false)
-  const [nowMs, setNowMs] = useState(() => Date.now())
   const [copiedKey, setCopiedKey] = useState("")
 
   // Order lookup form state
@@ -236,38 +351,31 @@ export default function PayPage() {
     }
   }, [routeOrderId, searchParams])
 
-  // Countdown tick while on payment QR step
-  useEffect(() => {
-    if (!order || order.status !== "pending") return
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [order])
+  // Automatic 3-second polling while pending or granting (pauses in background & avoids timer churn)
+  const shouldPollOrder = Boolean(
+    order?.order_id && orderToken && (order.status === "pending" || order.status === "paid")
+  )
+  const pollOrderId = order?.order_id ?? ""
 
-  // Automatic 3-second polling while pending or granting
-  useEffect(() => {
-    if (!order || !orderToken) return
-    if (order.status !== "pending" && order.status !== "paid") return
-
-    let active = true
-    const poll = async () => {
+  usePolling(
+    async () => {
+      if (!pollOrderId || !orderToken) return
       try {
-        const latest = await fetchPublicPayOrder(order.order_id, orderToken)
-        if (!active) return
+        const latest = await fetchPublicPayOrder(pollOrderId, orderToken)
         setOrder(latest)
         const nextStep = deriveStepFromOrder(latest)
-        if (nextStep !== step && (latest.status !== "pending" || step === 4)) {
-          setStep(nextStep)
-        }
+        setStep(prev => (nextStep !== prev && (latest.status !== "pending" || prev === 4) ? nextStep : prev))
       } catch {
         // transient poll error — wait for next cycle
       }
+    },
+    3000,
+    {
+      enabled: shouldPollOrder,
+      immediate: false,
+      restartKey: `${pollOrderId}:${orderToken}`,
     }
-    const timer = window.setInterval(poll, 3000)
-    return () => {
-      active = false
-      window.clearInterval(timer)
-    }
-  }, [order, orderToken, step])
+  )
 
   const visibleProducts = useMemo(
     () => products.filter(p => p.product_type === activeCategory),
@@ -451,7 +559,6 @@ export default function PayPage() {
       const token = created.query_token || ""
       setOrder(created)
       setOrderToken(token)
-      setNowMs(Date.now())
       if (token) {
         saveOrderRef({ order_id: created.order_id, query_token: token })
         setLookupOrderId(created.order_id)
@@ -528,15 +635,6 @@ export default function PayPage() {
     if (!order || !orderToken || typeof window === "undefined") return ""
     return `${window.location.origin}/pay/order/${encodeURIComponent(order.order_id)}?token=${encodeURIComponent(orderToken)}`
   }, [order, orderToken])
-
-  const remainingMs = useMemo(() => {
-    if (!order?.expires_at) return 0
-    const ts = new Date(order.expires_at).getTime()
-    if (Number.isNaN(ts)) return 0
-    return Math.max(0, ts - nowMs)
-  }, [order, nowMs])
-
-  const isCountdownOver = order?.status === "pending" && remainingMs === 0
 
   const steps: { id: FlowStep; label: string }[] = [
     { id: 1, label: "选择套餐" },
@@ -1270,59 +1368,11 @@ export default function PayPage() {
                   </div>
                 </div>
 
-                <dl className="space-y-2 border-y border-border/80 py-3.5 text-[13px]">
-                  <div className="flex items-center justify-between gap-3">
-                    <dt className="text-muted-foreground">购买套餐</dt>
-                    <dd className="font-medium text-foreground">{order.product_name}</dd>
-                  </div>
-                  <div className="flex items-center justify-between gap-3">
-                    <dt className="text-muted-foreground">生效账号</dt>
-                    <dd className="font-mono text-foreground">{order.emby_user_name}</dd>
-                  </div>
-                  <div className="flex items-center justify-between gap-3">
-                    <dt className="text-muted-foreground">订单号</dt>
-                    <dd className="flex items-center gap-1.5 font-mono text-xs text-foreground">
-                      <span className="truncate max-w-[170px]">{order.order_id}</span>
-                      <button
-                        type="button"
-                        onClick={() => void handleCopy("order_id", order.order_id, "订单号")}
-                        className="text-muted-foreground hover:text-foreground cursor-pointer"
-                        aria-label="复制订单号"
-                      >
-                        {copiedKey === "order_id" ? (
-                          <Check className="h-3.5 w-3.5 text-success" />
-                        ) : (
-                          <Copy className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                    </dd>
-                  </div>
-                  <div className="flex items-center justify-between gap-3">
-                    <dt className="text-muted-foreground">支付倒计时</dt>
-                    <dd
-                      className={cn(
-                        "inline-flex items-center gap-1 font-mono font-semibold",
-                        isCountdownOver ? "text-destructive" : "text-warning"
-                      )}
-                    >
-                      <Clock className="h-3.5 w-3.5" />
-                      {isCountdownOver ? "已超时" : formatCountdown(remainingMs)}
-                    </dd>
-                  </div>
-                </dl>
-
-                <div
-                  role="status"
-                  aria-live="polite"
-                  className="flex items-center gap-2 text-xs text-muted-foreground"
-                >
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-primary shrink-0" />
-                  <span>
-                    {isCountdownOver
-                      ? "订单可能已超时，请点击刷新确认最终状态或重新下单。"
-                      : "系统每 3 秒自动检测付款结果，支付成功后将自动跳转。"}
-                  </span>
-                </div>
+                <PayOrderCountdownDetails
+                  order={order}
+                  copiedKey={copiedKey}
+                  onCopyOrderId={orderId => void handleCopy("order_id", orderId, "订单号")}
+                />
 
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <Button

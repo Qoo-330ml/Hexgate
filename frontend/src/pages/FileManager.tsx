@@ -65,6 +65,7 @@ export default function FileManagerPage({
   const [selectedOrganizerTask, setSelectedOrganizerTask] = useState("")
   const [loading, setLoading] = useState(true)
   const loadFilesSeqRef = useRef(0)
+  const loadFilesAbortRef = useRef<AbortController | null>(null)
   const appliedTargetTokenRef = useRef<number | null>(null)
   const [cacheState, setCacheState] = useState<{ cached: boolean; updatedAt?: string } | null>(null)
   const [rapidStatus, setRapidStatus] = useState<RapidTransferStatus | null>(null)
@@ -137,6 +138,7 @@ export default function FileManagerPage({
 
   const loadFiles = useCallback(
     async (refresh = false) => {
+      loadFilesAbortRef.current?.abort()
       if (source === "local" && !root) {
         setFiles([])
         setLoading(false)
@@ -148,6 +150,8 @@ export default function FileManagerPage({
         return
       }
       const seq = ++loadFilesSeqRef.current
+      const controller = new AbortController()
+      loadFilesAbortRef.current = controller
       setLoading(true)
       try {
         const params = new URLSearchParams({ path, query })
@@ -156,15 +160,15 @@ export default function FileManagerPage({
           params.set("driver_name", driverName)
           if (refresh) params.set("refresh", "1")
         }
-        const res = await apiFetch(`/api/files/${source}/list?${params}`)
+        const res = await apiFetch(`/api/files/${source}/list?${params}`, { signal: controller.signal })
         const data = await res.json()
-        if (seq !== loadFilesSeqRef.current) return
+        if (seq !== loadFilesSeqRef.current || controller.signal.aborted) return
         if (!res.ok) throw new Error(data.error)
         setFiles(data.files || [])
         setCacheState(source === "cloud" ? { cached: Boolean(data.cached), updatedAt: data.updated_at } : null)
         setSelected(new Set())
       } catch (err: unknown) {
-        if (seq !== loadFilesSeqRef.current) return
+        if (controller.signal.aborted || seq !== loadFilesSeqRef.current) return
         alert(getErrorMessage(err, "读取目录失败"))
         setFiles([])
       } finally {
@@ -180,14 +184,17 @@ export default function FileManagerPage({
   }, [loadOrganizerTasks, loadRoots])
 
   useEffect(() => {
-    const timer = setTimeout(loadFiles, 150)
-    return () => clearTimeout(timer)
+    const timer = setTimeout(() => { void loadFiles() }, 150)
+    return () => {
+      clearTimeout(timer)
+      loadFilesAbortRef.current?.abort()
+    }
   }, [loadFiles])
 
-  const loadRapidStatus = useCallback(async () => {
-    const res = await apiFetch("/api/files/115/rapid-transfer/status")
+  const loadRapidStatus = useCallback(async (signal?: AbortSignal) => {
+    const res = await apiFetch("/api/files/115/rapid-transfer/status", { signal })
     const data = await res.json()
-    if (res.ok) setRapidStatus(data)
+    if (!signal?.aborted && res.ok) setRapidStatus(data)
   }, [])
 
   useEffect(() => {
@@ -245,12 +252,20 @@ export default function FileManagerPage({
     [organizerTasks, source],
   )
 
-  const openOrganizeDialog = () => {
+  const openOrganizeDialog = useCallback(() => {
     if (selectedFiles.length === 0) return
     const firstEnabled = availableOrganizerTasks.find(({ task }) => task.enabled !== false) || availableOrganizerTasks[0]
     setSelectedOrganizerTask(firstEnabled ? String(firstEnabled.index) : "")
     setOrganizeDialogOpen(true)
-  }
+  }, [availableOrganizerTasks, selectedFiles.length])
+
+  const handlePaste = useCallback(() => {
+    void pasteClipboard()
+  }, [pasteClipboard])
+
+  const handleClearClipboard = useCallback(() => {
+    setClipboard(null)
+  }, [setClipboard])
 
   const switchSource = (next: FileSource) => {
     setSource(next)
@@ -274,10 +289,10 @@ export default function FileManagerPage({
   const runningOperations = operations.filter(item => item.state === "running").length
 
   const allSelected = files.length > 0 && selected.size === files.length
-  const toggleSelectAll = () => {
+  const toggleSelectAll = useCallback(() => {
     if (allSelected) setSelected(new Set())
     else setSelected(new Set(files.map(file => file.path)))
-  }
+  }, [allSelected, files])
 
   return (
     <div className="space-y-4">
@@ -470,8 +485,8 @@ export default function FileManagerPage({
         allSelected={allSelected}
         onNavigate={setPath}
         onMakeDir={makeDir}
-        onPaste={() => void pasteClipboard()}
-        onClearClipboard={() => setClipboard(null)}
+        onPaste={handlePaste}
+        onClearClipboard={handleClearClipboard}
         onRename={rename}
         onTransfer={transfer}
         onOpenOrganizeDialog={openOrganizeDialog}

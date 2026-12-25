@@ -214,11 +214,19 @@ export function subscribeServerEvents(
   }
 }
 
+export interface UseServerEventOptions {
+  enabled?: boolean
+  /** 合并突发 SSE 事件的防抖间隔（毫秒），默认 300ms；传 0 表示立即触发。 */
+  debounceMs?: number
+}
+
 export function useServerEvent(
   topics: string[],
   handler: (event: ServerChangeEvent) => void,
-  enabled = true,
+  options: boolean | UseServerEventOptions = true,
 ) {
+  const enabled = typeof options === "boolean" ? options : (options.enabled ?? true)
+  const debounceMs = typeof options === "boolean" ? 300 : (options.debounceMs ?? 300)
   const handlerRef = useRef(handler)
   const topicsKey = topics.join(",")
 
@@ -229,6 +237,34 @@ export function useServerEvent(
   useEffect(() => {
     if (!enabled) return
     const list = topicsKey ? topicsKey.split(",").filter(Boolean) : null
-    return subscribeServerEvents(list, ev => handlerRef.current(ev))
-  }, [enabled, topicsKey])
+    if (debounceMs <= 0) {
+      return subscribeServerEvents(list, ev => handlerRef.current(ev))
+    }
+
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let latestEvent: ServerChangeEvent | null = null
+    const unsubscribe = subscribeServerEvents(list, ev => {
+      latestEvent = ev
+      if (timer !== null) {
+        clearTimeout(timer)
+      }
+      timer = setTimeout(() => {
+        timer = null
+        const toDispatch = latestEvent
+        latestEvent = null
+        if (toDispatch) {
+          handlerRef.current(toDispatch)
+        }
+      }, debounceMs)
+    })
+
+    return () => {
+      unsubscribe()
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+      latestEvent = null
+    }
+  }, [enabled, topicsKey, debounceMs])
 }

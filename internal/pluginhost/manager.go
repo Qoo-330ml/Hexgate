@@ -54,7 +54,7 @@ type cachedExternalClient struct {
 
 // Manager discovers, launches, monitors, and connects to external Go VFS plugin processes.
 type Manager struct {
-	mu          sync.Mutex
+	mu          sync.RWMutex
 	pluginDirs  []string
 	installRoot string
 	runDir      string
@@ -664,7 +664,7 @@ func (m *Manager) EnsureClientWithBootID(ctx context.Context, pluginType string)
 		return nil, "", fmt.Errorf("网盘插件类型不能为空")
 	}
 
-	m.mu.Lock()
+	m.mu.RLock()
 	extSock := strings.TrimSpace(m.external[id])
 	cachedExt := m.extClients[id]
 	var cachedExtLastCheck time.Time
@@ -682,7 +682,7 @@ func (m *Manager) EnsureClientWithBootID(ctx context.Context, pluginType string)
 		procBootID = proc.bootID
 		procLastCheck = proc.lastCheck
 	}
-	m.mu.Unlock()
+	m.mu.RUnlock()
 
 	if extSock != "" {
 		if c, bootID, err := m.ensureCachedExternalClient(ctx, id, extSock, cachedExt); err == nil {

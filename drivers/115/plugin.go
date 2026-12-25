@@ -387,6 +387,25 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 		p.state.SeedPickCodes(cfg.SeedPickCodes)
 	}
 
+	poolFallbackQPS := resolve115QPS(cfg.Extra, default115APIQPS, "download_qps", "api_qps", "qps")
+
+	type poolInitJob struct {
+		instCfg vfsplugin.InstanceConfig
+		cookie  string
+		role    string
+		name    string
+	}
+	type poolInitResult struct {
+		instCfg  vfsplugin.InstanceConfig
+		cookie   string
+		role     string
+		name     string
+		driver   *p115.Driver115
+		disabled string
+		ok       bool
+	}
+
+	jobs := make([]poolInitJob, 0, len(cfg.Instances))
 	for _, instCfg := range cfg.Instances {
 		if !instCfg.Enabled {
 			continue
@@ -400,41 +419,101 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 		if name == "" {
 			name = instCfg.ID
 		}
-		d := &p115.Driver115{}
-		d.SetAccountName(name)
-		if proxy := extraString(instCfg.Extra, "proxy"); proxy != "" {
-			d.SetProxy(proxy)
-		}
 		quotaKey := p115.QuotaKeyForCookie(cookie, name)
 		if _, hasInstBudget := instCfg.Extra["daily_budget"]; hasInstBudget {
 			p115.SetAccountDailyBudget(quotaKey, extraInt(instCfg.Extra, "daily_budget"))
 		} else if hasPoolDailyBudget {
 			p115.SetAccountDailyBudget(quotaKey, poolDailyBudget)
 		}
-		raw, _ := json.Marshal(map[string]string{"cookie": cookie})
+		jobs = append(jobs, poolInitJob{
+			instCfg: instCfg,
+			cookie:  cookie,
+			role:    role,
+			name:    name,
+		})
+	}
+
+	initOne := func(job poolInitJob) poolInitResult {
+		res := poolInitResult{
+			instCfg: job.instCfg,
+			cookie:  job.cookie,
+			role:    job.role,
+			name:    job.name,
+		}
+		d := &p115.Driver115{}
+		d.SetAccountName(job.name)
+		if proxy := extraString(job.instCfg.Extra, "proxy"); proxy != "" {
+			d.SetProxy(proxy)
+		}
+		raw, _ := json.Marshal(map[string]string{"cookie": job.cookie})
 		if err := d.FromJSON(raw); err != nil {
 			if is115SecurityBlockFailure(err) {
-				disabledDetected = append(disabledDetected, firstNonEmptyString(instCfg.ID, name))
+				res.disabled = firstNonEmptyString(job.instCfg.ID, job.name)
 			}
-			continue
+			return res
 		}
-		poolFallbackQPS := resolve115QPS(cfg.Extra, default115APIQPS, "download_qps", "api_qps", "qps")
-		d.SetQPS(resolve115QPS(instCfg.Extra, poolFallbackQPS, "download_qps", "qps", "api_qps"))
-		if skipLoginCheck || extraBool(instCfg.Extra, "skip_login_check") {
-			d.InitClients(cookie)
+		d.SetQPS(resolve115QPS(job.instCfg.Extra, poolFallbackQPS, "download_qps", "qps", "api_qps"))
+		if skipLoginCheck || extraBool(job.instCfg.Extra, "skip_login_check") {
+			d.InitClients(job.cookie)
 		} else {
 			if err := d.LoginCheck(); err != nil {
 				if errors.Is(err, p115.ErrRateLimitCooldown) {
-					log.Printf("[115-plugin] 账号 %s 处于限流冷却期，跳过 LoginCheck 并保留播放池", name)
-					d.InitClients(cookie)
+					log.Printf("[115-plugin] 账号 %s 处于限流冷却期，跳过 LoginCheck 并保留播放池", job.name)
+					d.InitClients(job.cookie)
 				} else {
 					if is115SecurityBlockFailure(err) {
-						disabledDetected = append(disabledDetected, firstNonEmptyString(instCfg.ID, name))
+						res.disabled = firstNonEmptyString(job.instCfg.ID, job.name)
 					}
-					continue
+					return res
 				}
 			}
 		}
+		res.driver = d
+		res.ok = true
+		return res
+	}
+
+	results := make([]poolInitResult, len(jobs))
+	if len(jobs) == 1 {
+		results[0] = initOne(jobs[0])
+	} else if len(jobs) > 1 {
+		const maxPoolInitWorkers = 4
+		workers := maxPoolInitWorkers
+		if len(jobs) < workers {
+			workers = len(jobs)
+		}
+		var (
+			nextIdx atomic.Int64
+			wg      sync.WaitGroup
+		)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(jobs) {
+						return
+					}
+					results[idx] = initOne(jobs[idx])
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	for _, res := range results {
+		if !res.ok {
+			if res.disabled != "" {
+				disabledDetected = append(disabledDetected, res.disabled)
+			}
+			continue
+		}
+		instCfg := res.instCfg
+		cookie := res.cookie
+		role := res.role
+		name := res.name
+		d := res.driver
 
 		entryUID := p115.NormalizeCookieUID(cookie)
 		if entryUID == "" {

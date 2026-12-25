@@ -1,6 +1,8 @@
 package database
 
 import (
+	"time"
+
 	"gorm.io/gorm"
 )
 
@@ -62,7 +64,6 @@ func (s *TransferLogStore) List(db *gorm.DB, q TransferLogQuery) ([]TransferLog,
 }
 
 func (s *TransferLogStore) DeleteOlderThan(db *gorm.DB, days int) (int64, error) {
-	interval := days * 24
-	result := db.Exec("DELETE FROM transfer_logs WHERE created_at < datetime('now', ? || ' hours')", -interval)
-	return result.RowsAffected, result.Error
+	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
+	return deleteOlderThanBatched(db, "transfer_logs", "id", "created_at", cutoff, "", defaultCleanupBatchSize)
 }

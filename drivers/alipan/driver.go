@@ -386,7 +386,7 @@ func (d *Driver) doRefreshToken(ctx context.Context, curRefresh string) (string,
 		return "", "", vfsplugin.NewError(vfsplugin.ErrCodeAuth, "刷新阿里云盘令牌失败: %v", err)
 	}
 	defer vfsplugin.DrainAndClose(resp.Body)
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return "", "", err
 	}
@@ -448,7 +448,7 @@ func (d *Driver) requestWithRetry(ctx context.Context, uri string, body any, out
 		return nil, wrapAlipanErr("请求阿里云盘 API 失败", err)
 	}
 	defer vfsplugin.DrainAndClose(resp.Body)
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, wrapAlipanErr("读取阿里云盘响应失败", err)
 	}

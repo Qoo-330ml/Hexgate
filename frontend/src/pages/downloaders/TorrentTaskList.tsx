@@ -32,6 +32,7 @@ type TorrentTaskRowProps = {
   checked: boolean
   busy: boolean
   isDesktop: boolean
+  deferred: boolean
   onInspect: (infoHash: string) => void
   onToggleSelectOne: (infoHash: string) => void
   onTogglePause: (task: DownloaderTask) => void
@@ -43,6 +44,7 @@ const TorrentTaskRow = memo(function TorrentTaskRow({
   checked,
   busy,
   isDesktop,
+  deferred,
   onInspect,
   onToggleSelectOne,
   onTogglePause,
@@ -58,6 +60,7 @@ const TorrentTaskRow = memo(function TorrentTaskRow({
       onClick={() => onInspect(task.info_hash)}
       className={cn(
         "group cursor-pointer px-4 py-3 transition-colors hover:bg-[var(--color-surface-hover)]",
+        deferred && "hg-cv-row",
         checked && "bg-[var(--color-surface-active)]/55",
       )}
     >
@@ -278,7 +281,7 @@ type Props = {
   onResetFilters: () => void
 }
 
-export default function TorrentTaskList({
+const TorrentTaskList = memo(function TorrentTaskList({
   instanceName,
   totalTasksCount,
   filteredCount,
@@ -350,13 +353,14 @@ export default function TorrentTaskList({
         </div>
       ) : (
         <div className="divide-y divide-border">
-          {pageTasks.map(task => (
+          {pageTasks.map((task, index) => (
             <TorrentTaskRow
               key={task.info_hash}
               task={task}
               checked={selectedHashes.has(task.info_hash)}
               busy={busy}
               isDesktop={isDesktop}
+              deferred={index >= 14}
               onInspect={onInspect}
               onToggleSelectOne={onToggleSelectOne}
               onTogglePause={onTogglePause}
@@ -385,4 +389,6 @@ export default function TorrentTaskList({
       )}
     </Card>
   )
-}
+})
+
+export default TorrentTaskList

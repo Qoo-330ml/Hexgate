@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
@@ -54,6 +56,8 @@ type Driver struct {
 	insecureTLS bool
 	client      *http.Client
 	streamCli   *http.Client
+	cache       *vfsplugin.EntryCache
+	statGroup   vfsplugin.FlightGroup[*vfsplugin.Entry]
 }
 
 // NewDriver validates configuration and builds a WebDAV plugin instance.
@@ -122,6 +126,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 		insecureTLS: cfg.InsecureTLS,
 		client:      &http.Client{Timeout: 30 * time.Second, Transport: transport, CheckRedirect: checkRedirect},
 		streamCli:   &http.Client{Transport: transport, CheckRedirect: checkRedirect},
+		cache:       vfsplugin.NewEntryCache(60*time.Second, vfsplugin.DefaultEntryCacheMaxEntries),
 	}, nil
 }
 
@@ -184,22 +189,39 @@ func (w *Driver) List(ctx context.Context, dirRef string) ([]vfsplugin.Entry, er
 		}
 		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
 	})
+	w.cache.PutBatch(entries)
 	return out, nil
 }
 
 func (w *Driver) StatByPath(ctx context.Context, cleanPath string) (*vfsplugin.Entry, error) {
 	target := vfsplugin.CleanPath(cleanPath)
-	entries, err := w.propfind(ctx, target, "0")
+	if cached, ok := w.cache.Get(target); ok {
+		cp := cached
+		return &cp, nil
+	}
+	entry, err := w.statGroup.Do(ctx, target, func(fctx context.Context) (*vfsplugin.Entry, error) {
+		if cached, ok := w.cache.Get(target); ok {
+			cp := cached
+			return &cp, nil
+		}
+		entries, err := w.propfind(fctx, target, "0")
+		if err != nil {
+			return nil, err
+		}
+		for i := range entries {
+			if entries[i].Path == target {
+				cp := entries[i]
+				w.cache.Put(cp)
+				return &cp, nil
+			}
+		}
+		return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "WebDAV 路径不存在: %s", target)
+	})
 	if err != nil {
 		return nil, err
 	}
-	for i := range entries {
-		if entries[i].Path == target {
-			cp := entries[i]
-			return &cp, nil
-		}
-	}
-	return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "WebDAV 路径不存在: %s", target)
+	cp := *entry
+	return &cp, nil
 }
 
 func (w *Driver) StatByID(ctx context.Context, id string) (*vfsplugin.Entry, error) {
@@ -213,8 +235,9 @@ func (w *Driver) MakeDir(ctx context.Context, parentRef, dirName string) (*vfspl
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "无效的目录名称: %s", dirName)
 	}
 	target := vfsplugin.JoinPath(parent, cleanName)
-	if existing, err := w.StatByPath(ctx, target); err == nil && existing != nil && existing.IsDir {
-		return existing, nil
+	if existing, ok := w.cache.Get(target); ok && existing.IsDir {
+		cp := existing
+		return &cp, nil
 	}
 	req, err := w.newRequest(ctx, "MKCOL", w.remoteURL(target, true), nil)
 	if err != nil {
@@ -228,20 +251,24 @@ func (w *Driver) MakeDir(ctx context.Context, parentRef, dirName string) (*vfspl
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		_ = resp.Body.Close()
 	}()
+	if resp.StatusCode == http.StatusMethodNotAllowed {
+		if stat, err := w.StatByPath(ctx, target); err == nil && stat != nil && stat.IsDir {
+			return stat, nil
+		}
+	}
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusMethodNotAllowed {
 		return nil, mapWebDAVStatusError("创建目录", target, resp.StatusCode)
 	}
-	if stat, err := w.StatByPath(ctx, target); err == nil && stat != nil {
-		return stat, nil
-	}
-	return &vfsplugin.Entry{
+	entry := vfsplugin.Entry{
 		ID:       target,
 		ParentID: parent,
 		Name:     path.Base(target),
 		Path:     target,
 		IsDir:    true,
 		Ref:      target,
-	}, nil
+	}
+	w.cache.Put(entry)
+	return &entry, nil
 }
 
 func (w *Driver) Move(ctx context.Context, dstDirRef string, refs ...string) error {
@@ -297,28 +324,44 @@ func (w *Driver) Rename(ctx context.Context, ref, newName string) error {
 }
 
 func (w *Driver) Delete(ctx context.Context, refs ...string) error {
+	mutated := false
 	for _, ref := range refs {
 		target := vfsplugin.ResolveRefAsPath(ref)
 		if target == "/" {
 			return vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "拒绝删除根目录")
 		}
 		isDir := false
-		if stat, err := w.StatByPath(ctx, target); err == nil && stat != nil && stat.IsDir {
+		if cached, ok := w.cache.Get(target); ok {
+			isDir = cached.IsDir
+		} else if stat, err := w.StatByPath(ctx, target); err == nil && stat != nil && stat.IsDir {
 			isDir = true
 		}
 		statusCode, err := w.deleteOnce(ctx, target, isDir)
 		if err != nil {
+			if mutated {
+				w.cache.Clear()
+			}
 			return err
 		}
 		if !isDir && (statusCode == http.StatusConflict || statusCode == http.StatusMovedPermanently || statusCode == http.StatusMethodNotAllowed) {
 			statusCode, err = w.deleteOnce(ctx, target, true)
 			if err != nil {
+				if mutated {
+					w.cache.Clear()
+				}
 				return err
 			}
 		}
 		if statusCode != http.StatusOK && statusCode != http.StatusNoContent && statusCode != http.StatusAccepted && statusCode != http.StatusNotFound {
+			if mutated {
+				w.cache.Clear()
+			}
 			return mapWebDAVStatusError("删除", target, statusCode)
 		}
+		mutated = true
+	}
+	if mutated {
+		w.cache.Clear()
 	}
 	return nil
 }
@@ -396,8 +439,11 @@ func (w *Driver) UploadStream(ctx context.Context, dstDirRef, fileName string, f
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return mapWebDAVStatusError("上传", dstPath, resp.StatusCode)
 	}
+	w.cache.Clear()
 	return nil
 }
+
+const webdavExportConcurrency = 6
 
 func (w *Driver) ExportTreeEntries(ctx context.Context, dirRef, rootPath string, timeout time.Duration) ([]vfsplugin.Entry, error) {
 	walkCtx := ctx
@@ -410,30 +456,82 @@ func (w *Driver) ExportTreeEntries(ctx context.Context, dirRef, rootPath string,
 	if strings.TrimSpace(rootPath) == "" {
 		startPath = vfsplugin.ResolveRefAsPath(dirRef)
 	}
-	queue := []string{startPath}
+	level := []string{startPath}
 	visited := map[string]bool{startPath: true}
 	var out []vfsplugin.Entry
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		items, err := w.List(walkCtx, cur)
-		if err != nil {
-			return nil, err
-		}
-		for _, item := range items {
-			out = append(out, item)
-			if item.IsDir && !visited[item.Path] {
-				visited[item.Path] = true
-				queue = append(queue, item.Path)
+	for len(level) > 0 {
+		results := make([][]vfsplugin.Entry, len(level))
+		if len(level) == 1 {
+			items, err := w.List(walkCtx, level[0])
+			if err != nil {
+				return nil, err
+			}
+			results[0] = items
+		} else {
+			levelCtx, cancelLevel := context.WithCancel(walkCtx)
+			workers := webdavExportConcurrency
+			if len(level) < workers {
+				workers = len(level)
+			}
+			var (
+				nextIdx  atomic.Int64
+				wg       sync.WaitGroup
+				errOnce  sync.Once
+				firstErr error
+			)
+			for i := 0; i < workers; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						idx := int(nextIdx.Add(1) - 1)
+						if idx >= len(level) {
+							return
+						}
+						if levelCtx.Err() != nil {
+							return
+						}
+						items, err := w.List(levelCtx, level[idx])
+						if err != nil {
+							errOnce.Do(func() {
+								firstErr = err
+								cancelLevel()
+							})
+							return
+						}
+						results[idx] = items
+					}
+				}()
+			}
+			wg.Wait()
+			cancelLevel()
+			if firstErr != nil {
+				return nil, firstErr
 			}
 		}
+
+		var nextLevel []string
+		for _, items := range results {
+			for _, item := range items {
+				out = append(out, item)
+				if item.IsDir && !visited[item.Path] {
+					visited[item.Path] = true
+					nextLevel = append(nextLevel, item.Path)
+				}
+			}
+		}
+		level = nextLevel
 	}
 	return out, nil
 }
 
 func (w *Driver) moveOrCopy(ctx context.Context, method, srcPath, dstPath string) error {
-	srcEntry, err := w.StatByPath(ctx, srcPath)
-	isDir := err == nil && srcEntry != nil && srcEntry.IsDir
+	isDir := false
+	if cached, ok := w.cache.Get(srcPath); ok {
+		isDir = cached.IsDir
+	} else if srcEntry, err := w.StatByPath(ctx, srcPath); err == nil && srcEntry != nil && srcEntry.IsDir {
+		isDir = true
+	}
 	req, err := w.newRequest(ctx, method, w.remoteURL(srcPath, isDir), nil)
 	if err != nil {
 		return err
@@ -451,6 +549,7 @@ func (w *Driver) moveOrCopy(ctx context.Context, method, srcPath, dstPath string
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return mapWebDAVStatusError(method, srcPath+" -> "+dstPath, resp.StatusCode)
 	}
+	w.cache.Clear()
 	return nil
 }
 

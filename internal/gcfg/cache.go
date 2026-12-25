@@ -19,9 +19,15 @@ type configFileSig struct {
 }
 
 type cachedConfigEntry struct {
-	sig configFileSig
-	cfg *Config
+	sig          configFileSig
+	cfg          *Config
+	lastStatNano int64
 }
+
+// readOnlyStatThrottleNS 限制 LoadReadOnly 对同一路径执行 os.Stat 的最小间隔。
+// 进程内的 Save / Update 会立即调用 InvalidateCache 清除缓存，无需等待该窗口；
+// 仅对外部进程直接改写文件的场景，最多延迟 500ms 感知。
+const readOnlyStatThrottleNS = int64(500 * time.Millisecond)
 
 var configSnapshotCache = struct {
 	mu      sync.RWMutex
@@ -60,7 +66,32 @@ func InvalidateCache(path string) {
 }
 
 func loadCached(path string) (*Config, error) {
+	cfg, err := loadCachedEntry(path, false)
+	if err != nil {
+		return nil, err
+	}
+	return cloneConfig(cfg), nil
+}
+
+// loadCachedReadOnly 返回缓存中的只读 *Config 快照，零反射深拷贝。
+// 调用方禁止修改返回对象中的任何字段、切片或 map。
+func loadCachedReadOnly(path string) (*Config, error) {
+	return loadCachedEntry(path, true)
+}
+
+func loadCachedEntry(path string, throttleStat bool) (*Config, error) {
 	cleanPath := filepath.Clean(path)
+	nowNano := time.Now().UnixNano()
+
+	if throttleStat {
+		configSnapshotCache.mu.RLock()
+		entry, ok := configSnapshotCache.entries[cleanPath]
+		configSnapshotCache.mu.RUnlock()
+		if ok && entry.cfg != nil && nowNano-entry.lastStatNano < readOnlyStatThrottleNS {
+			return entry.cfg, nil
+		}
+	}
+
 	sig, err := statConfigFile(cleanPath)
 	if err != nil {
 		return loadUncached(path)
@@ -70,7 +101,15 @@ func loadCached(path string) (*Config, error) {
 	entry, ok := configSnapshotCache.entries[cleanPath]
 	configSnapshotCache.mu.RUnlock()
 	if ok && entry.sig == sig && entry.cfg != nil {
-		return cloneConfig(entry.cfg), nil
+		if throttleStat && nowNano-entry.lastStatNano >= readOnlyStatThrottleNS {
+			configSnapshotCache.mu.Lock()
+			if cur, exists := configSnapshotCache.entries[cleanPath]; exists && cur.sig == sig && cur.cfg != nil {
+				cur.lastStatNano = nowNano
+				configSnapshotCache.entries[cleanPath] = cur
+			}
+			configSnapshotCache.mu.Unlock()
+		}
+		return entry.cfg, nil
 	}
 
 	cfg, err := loadUncached(path)
@@ -81,8 +120,9 @@ func loadCached(path string) (*Config, error) {
 	if postSig, statErr := statConfigFile(cleanPath); statErr == nil && postSig == sig {
 		configSnapshotCache.mu.Lock()
 		configSnapshotCache.entries[cleanPath] = cachedConfigEntry{
-			sig: sig,
-			cfg: cloneConfig(cfg),
+			sig:          sig,
+			cfg:          cfg,
+			lastStatNano: nowNano,
 		}
 		configSnapshotCache.mu.Unlock()
 	}

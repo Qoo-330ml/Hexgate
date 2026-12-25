@@ -39,6 +39,11 @@ type bindingGenerationRecord struct {
 
 // stateStore maintains fast in-memory caches for path->pickcode mappings,
 // transferred guest files, and refreshed open115 tokens, persisting snapshots atomically inside stateDir.
+const (
+	defaultMaxPathPickCodes = 200000
+	defaultMaxGuestFiles    = 100000
+)
+
 type stateStore struct {
 	mu                sync.RWMutex
 	stateDir          string
@@ -46,6 +51,8 @@ type stateStore struct {
 	pathPickCodes     map[string]string
 	guestFiles        map[string]guestFileRecord
 	openTokens        map[string]openTokenRecord
+	maxPathPickCodes  int
+	maxGuestFiles     int
 	dirtyBinding      bool
 	dirtyPickCode     bool
 	dirtyGuest        bool
@@ -54,9 +61,11 @@ type stateStore struct {
 
 func newStateStore(stateDir string) *stateStore {
 	s := &stateStore{
-		pathPickCodes: make(map[string]string),
-		guestFiles:    make(map[string]guestFileRecord),
-		openTokens:    make(map[string]openTokenRecord),
+		pathPickCodes:    make(map[string]string),
+		guestFiles:       make(map[string]guestFileRecord),
+		openTokens:       make(map[string]openTokenRecord),
+		maxPathPickCodes: defaultMaxPathPickCodes,
+		maxGuestFiles:    defaultMaxGuestFiles,
 	}
 	s.SetStateDir(stateDir)
 	return s
@@ -98,6 +107,7 @@ func (s *stateStore) loadFromDisk() {
 					s.pathPickCodes[k] = v
 				}
 			}
+			s.prunePickCodesLocked()
 			s.mu.Unlock()
 		}
 	}
@@ -110,6 +120,7 @@ func (s *stateStore) loadFromDisk() {
 					s.guestFiles[k] = v
 				}
 			}
+			s.pruneGuestFilesLocked()
 			s.mu.Unlock()
 		}
 	}
@@ -250,6 +261,84 @@ func (s *stateStore) GetPickCode(path string) (string, bool) {
 	return pc, ok && pc != ""
 }
 
+func (s *stateStore) flushOpenTokens() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	dir := s.stateDir
+	if dir == "" || !s.dirtyOpenTok {
+		s.mu.Unlock()
+		return
+	}
+	tokSnap := make(map[string]openTokenRecord, len(s.openTokens))
+	for k, v := range s.openTokens {
+		tokSnap[k] = v
+	}
+	s.dirtyOpenTok = false
+	s.mu.Unlock()
+
+	if err := writeAtomicJSON(filepath.Join(dir, "open_tokens.json"), tokSnap); err != nil {
+		log.Printf("[hexgate·115] 写入 open_tokens.json 失败（可能导致 OAuth 刷新令牌丢失）：%v", err)
+		s.mu.Lock()
+		s.dirtyOpenTok = true
+		s.mu.Unlock()
+	}
+}
+
+func (s *stateStore) prunePickCodesLocked() {
+	limit := s.maxPathPickCodes
+	if limit <= 0 {
+		limit = defaultMaxPathPickCodes
+	}
+	if len(s.pathPickCodes) <= limit {
+		return
+	}
+	target := limit * 3 / 4
+	for k := range s.pathPickCodes {
+		if len(s.pathPickCodes) <= target {
+			break
+		}
+		delete(s.pathPickCodes, k)
+	}
+	s.dirtyPickCode = true
+}
+
+func (s *stateStore) pruneGuestFilesLocked() {
+	limit := s.maxGuestFiles
+	if limit <= 0 {
+		limit = defaultMaxGuestFiles
+	}
+	if len(s.guestFiles) <= limit {
+		return
+	}
+	target := limit * 3 / 4
+	var sum int64
+	var count int64
+	for _, rec := range s.guestFiles {
+		sum += rec.UpdatedAt
+		count++
+	}
+	if count > 0 {
+		avg := sum / count
+		for k, rec := range s.guestFiles {
+			if len(s.guestFiles) <= target {
+				break
+			}
+			if rec.UpdatedAt <= avg {
+				delete(s.guestFiles, k)
+			}
+		}
+	}
+	for k := range s.guestFiles {
+		if len(s.guestFiles) <= target {
+			break
+		}
+		delete(s.guestFiles, k)
+	}
+	s.dirtyGuest = true
+}
+
 func (s *stateStore) SetPickCode(path, pickCode string) {
 	if s == nil || path == "" || pickCode == "" {
 		return
@@ -258,6 +347,7 @@ func (s *stateStore) SetPickCode(path, pickCode string) {
 	if s.pathPickCodes[path] != pickCode {
 		s.pathPickCodes[path] = pickCode
 		s.dirtyPickCode = true
+		s.prunePickCodesLocked()
 	}
 	s.mu.Unlock()
 }
@@ -293,7 +383,7 @@ func (s *stateStore) SaveOpenToken(key string, rec openTokenRecord) {
 	s.openTokens[key] = rec
 	s.dirtyOpenTok = true
 	s.mu.Unlock()
-	s.Flush()
+	s.flushOpenTokens()
 }
 
 func (s *stateStore) SeedPickCodes(entries map[string]string) int {
@@ -313,6 +403,9 @@ func (s *stateStore) SeedPickCodes(entries map[string]string) int {
 			s.dirtyPickCode = true
 			added++
 		}
+	}
+	if added > 0 {
+		s.prunePickCodesLocked()
 	}
 	s.mu.Unlock()
 	return added
@@ -359,6 +452,7 @@ func (s *stateStore) UpsertGuestFile(rec guestFileRecord) {
 	s.mu.Lock()
 	s.guestFiles[guestFileKey(rec.DriverName, rec.Path)] = rec
 	s.dirtyGuest = true
+	s.pruneGuestFilesLocked()
 	s.mu.Unlock()
 }
 

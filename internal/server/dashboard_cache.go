@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Qoo-330ml/Hexgate/internal/httpx"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -37,8 +38,8 @@ type embyStatsRemote struct {
 var (
 	// dashboardEmbyStatsCache 是 Emby 远端统计的进程内缓存，按 emby URL+apiKey 做 key。
 	dashboardEmbyStatsCache = newEmbyStatsCache()
-	// embyStatsHTTPClient 是 Reuse 的连接池复用客户端，不要按请求新建。
-	embyStatsHTTPClient = &http.Client{Timeout: embyStatsHTTPTimeout}
+	// embyStatsHTTPClient 是共享连接池的复用客户端，避免退回 http.DefaultTransport（MaxIdleConnsPerHost=2）。
+	embyStatsHTTPClient = httpx.NewClient(embyStatsHTTPTimeout)
 	// dashboardEmbyStatsGroup 按 cache key 合并并发的冷缓存请求，避免同一 key 在
 	// 缓存未命中时被反复打到 Emby 上。
 	dashboardEmbyStatsGroup singleflight.Group

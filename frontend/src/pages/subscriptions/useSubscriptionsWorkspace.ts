@@ -222,13 +222,13 @@ export function useSubscriptionsWorkspace(
     void loadBase()
   }, [loadBase])
 
-  // Fallback silent poll every 30s + fast 3s poll while background searches are active
+  // Fallback silent poll every 30s (paused while the 3s active-search poll is running to avoid duplicate requests)
   usePolling(
     async signal => {
       await loadSubscriptionsOnly(true, signal)
     },
     30_000,
-    { enabled: activeTab === "subs", immediate: false },
+    { enabled: activeTab === "subs" && searchingIds.size === 0, immediate: false },
   )
   usePolling(
     async signal => {

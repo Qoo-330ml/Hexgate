@@ -47,7 +47,7 @@ import {
   type SubsViewMode,
   type WorkspaceTab,
 } from "./subscriptions/useSubscriptionsWorkspace"
-import type { DiscoverCard, ResourceCandidate } from "./subscriptions/types"
+import type { DiscoverCard, ResourceCandidate, SubscriptionSummary } from "./subscriptions/types"
 
 type SubscriptionsPageProps = {
   settingsAction?: ReactNode
@@ -84,6 +84,21 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
   }, [])
 
   const ws = useSubscriptionsWorkspace(activeTab, notify, closeDiscover)
+
+  const openSubDetail = ws.detailState.openDetail
+  const handleOpenSubDetail = useCallback((id: number) => {
+    void openSubDetail(id)
+  }, [openSubDetail])
+
+  const cardSearchNow = ws.handleCardSearchNow
+  const handleCardSearchNow = useCallback((sub: SubscriptionSummary) => {
+    void cardSearchNow(sub)
+  }, [cardSearchNow])
+
+  const toggleSubPause = ws.togglePause
+  const handleToggleSubPause = useCallback((sub: SubscriptionSummary) => {
+    void toggleSubPause(sub)
+  }, [toggleSubPause])
 
   return (
     <div className="space-y-4">
@@ -298,10 +313,10 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
             storages={ws.storages}
             defaultStorageId={ws.defaultStorageId}
             onOpenDiscover={openDiscover}
-            onOpenDetail={id => void ws.detailState.openDetail(id)}
+            onOpenDetail={handleOpenSubDetail}
             onToggleSelect={ws.toggleSelectId}
-            onSearchNow={sub => void ws.handleCardSearchNow(sub)}
-            onTogglePause={sub => void ws.togglePause(sub)}
+            onSearchNow={handleCardSearchNow}
+            onTogglePause={handleToggleSubPause}
             onRequestDelete={ws.setDeleteTarget}
           />
         </div>

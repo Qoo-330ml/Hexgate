@@ -102,6 +102,7 @@ func Run(opts Options) {
 	if err != nil {
 		logger.Fatalf("初始化数据库失败: %v", err)
 	}
+	store.EnableAsyncLogBatching()
 	defer store.Close()
 	initNotificationHook()
 	reconcile115BindingGenerations(config)

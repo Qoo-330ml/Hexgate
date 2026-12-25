@@ -68,11 +68,24 @@ export default function PlaybackMonitorPage({
     if (data) setEmbyUsers((data.data || []).filter((user: EmbyUserAccount) => (user.emby_user_id || "").trim()))
   }).catch(() => undefined), [])
 
-  const loadMonitorData = useCallback(() => {
-    return Promise.all([
-      apiFetch("/api/emby/monitor/status").then(r => r.ok ? r.json() : null).then(data => { if (data) setMonitorRunning(Boolean(data.running)) }).catch(() => undefined),
-      apiFetch("/api/emby/client-candidates").then(r => r.ok ? r.json() : null).then(data => { if (data) setClientCandidates(data.data || []) }).catch(() => undefined),
-    ])
+  const loadMonitorData = useCallback((options?: { signal?: AbortSignal; includeCandidates?: boolean }) => {
+    const signal = options?.signal
+    const includeCandidates = options?.includeCandidates ?? true
+    const reqs: Promise<unknown>[] = [
+      apiFetch("/api/emby/monitor/status", { signal })
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => { if (data && !signal?.aborted) setMonitorRunning(Boolean(data.running)) })
+        .catch(() => undefined),
+    ]
+    if (includeCandidates) {
+      reqs.push(
+        apiFetch("/api/emby/client-candidates", { signal })
+          .then(r => (r.ok ? r.json() : null))
+          .then(data => { if (data && !signal?.aborted) setClientCandidates(data.data || []) })
+          .catch(() => undefined),
+      )
+    }
+    return Promise.all(reqs)
   }, [])
 
   const isActivityOnly = mode === "activity"
@@ -88,28 +101,38 @@ export default function PlaybackMonitorPage({
     } else {
       loadConfig()
     }
-    loadMonitorData()
+    void loadMonitorData({ includeCandidates: true })
   }, [hasExternalConfig, isActivityOnly, loadConfig, loadMonitorData, loadEmbyUsers])
 
   useEffect(() => {
     if (hasExternalConfig && externalSavedTick > 0) {
-      void loadMonitorData()
+      void loadMonitorData({ includeCandidates: true })
     }
   }, [externalSavedTick, hasExternalConfig, loadMonitorData])
 
   usePolling(
-    () => {
-      if (activeSection === "realtime" || activeSection === "clients") {
-        return loadMonitorData()
+    signal => {
+      if (mode === "rules") {
+        return loadMonitorData({ signal, includeCandidates: true })
+      }
+      if (activeSection === "realtime") {
+        return loadMonitorData({ signal, includeCandidates: false })
+      }
+      if (activeSection === "clients") {
+        return loadMonitorData({ signal, includeCandidates: true })
       }
       if (activeSection === "activity") {
-        return activityPanelRef.current?.refresh()
+        return activityPanelRef.current?.refresh(signal)
       }
       return undefined
     },
     15_000,
-    // 原实现是无条件定时轮询（无首发），切换子页时重置计时
-    { immediate: false, restartKey: activeSection },
+    // 直链缓存面板走 SSE 推送，无需 15s 轮询；切换子页时重置计时并取消在途请求
+    {
+      enabled: mode === "rules" || activeSection !== "cache",
+      immediate: false,
+      restartKey: `${mode}:${activeSection}`,
+    },
   )
 
   const persistConfig = async (nextConfig: ConfigData) => {

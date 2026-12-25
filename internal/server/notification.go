@@ -47,23 +47,27 @@ func initNotificationHook() {
 			return
 		}
 		msg := formatSystemLogNotificationWithMetadata(level, category, message, metadata)
-		if level == "error" && store != nil && store.DB != nil && store.LogAnomalyThrottles != nil {
-			action := ""
-			if payload, ok := hexlog.ParsePayload(metadata); ok {
-				action = payload.Action
+		eventName := notificationEventForSystemLog(category, message)
+		// 将异常节流数据库写入与推送统一放入后台 goroutine，避免错误风暴时阻塞 LogSystem 热路径。
+		go func(lvl, cat, rawMsg string, meta any, notifyMsg notification.Message, evName string) {
+			if lvl == "error" && store != nil && store.DB != nil && store.LogAnomalyThrottles != nil {
+				action := ""
+				if payload, ok := hexlog.ParsePayload(meta); ok {
+					action = payload.Action
+				}
+				fp := database.BuildLogAnomalyFingerprint(cat, action, rawMsg)
+				allow, suppressedBefore, err := store.LogAnomalyThrottles.Evaluate(
+					store.DB, fp, cat, notifyMsg.Title, time.Now(), errorNotificationAnomalyCooldown,
+				)
+				if err == nil && !allow {
+					return
+				}
+				if suppressedBefore > 0 {
+					notifyMsg.Content = strings.TrimSpace(notifyMsg.Content) + fmt.Sprintf("\n（冷却期内已自动折叠 %d 条同类异常告警）", suppressedBefore)
+				}
 			}
-			fp := database.BuildLogAnomalyFingerprint(category, action, message)
-			allow, suppressedBefore, err := store.LogAnomalyThrottles.Evaluate(
-				store.DB, fp, category, msg.Title, time.Now(), errorNotificationAnomalyCooldown,
-			)
-			if err == nil && !allow {
-				return
-			}
-			if suppressedBefore > 0 {
-				msg.Content = strings.TrimSpace(msg.Content) + fmt.Sprintf("\n（冷却期内已自动折叠 %d 条同类异常告警）", suppressedBefore)
-			}
-		}
-		go sendNotificationForEvent(notificationEventForSystemLog(category, message), msg)
+			sendNotificationForEvent(evName, notifyMsg)
+		}(level, category, message, metadata, msg, eventName)
 	})
 }
 

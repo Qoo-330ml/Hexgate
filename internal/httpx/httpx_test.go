@@ -97,8 +97,15 @@ func TestClientsConfiguredAsExpected(t *testing.T) {
 	if transport == base {
 		t.Fatalf("tuneTransport() = %v, want cloned transport", transport)
 	}
-	if transport.MaxIdleConnsPerHost != 16 {
-		t.Fatalf("MaxIdleConnsPerHost = %d, want 16", transport.MaxIdleConnsPerHost)
+	if transport.MaxIdleConnsPerHost != 32 {
+		t.Fatalf("MaxIdleConnsPerHost = %d, want 32", transport.MaxIdleConnsPerHost)
+	}
+	custom := NewClient(15 * time.Second)
+	if custom.Timeout != 15*time.Second {
+		t.Fatalf("NewClient(15s).Timeout = %v, want 15s", custom.Timeout)
+	}
+	if custom.Transport != def.Transport {
+		t.Fatalf("NewClient() transport = %v, want shared transport", custom.Transport)
 	}
 	if transport.IdleConnTimeout != 90*time.Second {
 		t.Fatalf("IdleConnTimeout = %v, want 90s", transport.IdleConnTimeout)

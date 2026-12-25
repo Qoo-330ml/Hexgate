@@ -291,8 +291,9 @@ func (t *IncrementalTracker) RecordFullSyncBaselineWithGeneration(driverName, ro
 			Cursor:            cleanCursor,
 			RootCID:           stats.RootCID,
 			LastFullSyncAt:    syncAt,
-			DirMap:            cloneStringMap(dirCopy),
-			FileMap:           cloneStringMap(fileCopy),
+			// dirCopy / fileCopy 发布后视为不可变快照（所有后续变更均采用写时复制），无需二次全量克隆。
+			DirMap:  dirCopy,
+			FileMap: fileCopy,
 		})
 	}
 }
@@ -762,8 +763,9 @@ func (t *IncrementalTracker) TryIncrementalSyncWithPage(
 					Cursor:            cur.cursor,
 					RootCID:           cur.rootCID,
 					LastFullSyncAt:    cur.lastFullSyncAt,
-					DirMap:            cloneStringMap(nextDirs),
-					FileMap:           cloneStringMap(nextFiles),
+					// nextDirs / nextFiles 发布后即作为不可变快照持有，直接交由 SaveBaseline 序列化，消除锁内二次全量克隆。
+					DirMap:  nextDirs,
+					FileMap: nextFiles,
 				}
 			}
 		}
@@ -944,18 +946,22 @@ func (t *IncrementalTracker) RecordAddedEntries(driverName, rootPath, outputDir 
 	t.mu.Lock()
 	bp := t.baselinePersistence
 	if cur := t.states[key]; cur != nil {
-		if cur.dirMap == nil {
-			cur.dirMap = make(map[string]string)
-		}
-		if cur.fileMap == nil {
-			cur.fileMap = make(map[string]string)
+		nextDirs := make(map[string]string, len(cur.dirMap)+len(resolvedDirs))
+		for id, p := range cur.dirMap {
+			nextDirs[id] = p
 		}
 		for id, p := range resolvedDirs {
-			cur.dirMap[id] = p
+			nextDirs[id] = p
+		}
+		nextFiles := make(map[string]string, len(cur.fileMap)+len(resolvedFiles))
+		for id, p := range cur.fileMap {
+			nextFiles[id] = p
 		}
 		for id, p := range resolvedFiles {
-			cur.fileMap[id] = p
+			nextFiles[id] = p
 		}
+		cur.dirMap = nextDirs
+		cur.fileMap = nextFiles
 		if bp != nil && cur.driverName != "" {
 			snapToSave = &PersistedBaseline{
 				TaskKey:           key,
@@ -966,8 +972,8 @@ func (t *IncrementalTracker) RecordAddedEntries(driverName, rootPath, outputDir 
 				Cursor:            cur.cursor,
 				RootCID:           cur.rootCID,
 				LastFullSyncAt:    cur.lastFullSyncAt,
-				DirMap:            cloneStringMap(cur.dirMap),
-				FileMap:           cloneStringMap(cur.fileMap),
+				DirMap:            nextDirs,
+				FileMap:           nextFiles,
 			}
 		}
 	}

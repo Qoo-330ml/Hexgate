@@ -188,24 +188,65 @@ type cdnRedirectLogEntry struct {
 // 每个都同步写一次 SQLite 既慢又容易在突发时互相阻塞。
 var cdnRedirectLogQueue = make(chan cdnRedirectLogEntry, 1024)
 
+const (
+	cdnLogBatchSize     = 64
+	cdnLogFlushInterval = 200 * time.Millisecond
+)
+
 func init() {
 	go func() {
-		for entry := range cdnRedirectLogQueue {
-			evType := entry.eventType
-			if evType == "" {
-				evType = database.EventCDNRedirect
+		ticker := time.NewTicker(cdnLogFlushInterval)
+		defer ticker.Stop()
+
+		batch := make([]cdnRedirectLogEntry, 0, cdnLogBatchSize)
+		flush := func() {
+			if len(batch) == 0 {
+				return
 			}
-			status := entry.status
-			success := entry.success
-			if status == 0 && evType == database.EventCDNRedirect {
-				status = http.StatusFound
-				success = true
+			st := database.GetStore()
+			if st == nil || st.DB == nil {
+				batch = batch[:0]
+				return
 			}
-			database.LogApiEvent(
-				evType, database.CategoryCDN,
-				entry.method, truncateCDNURL(entry.cdnURL),
-				"", "", status, entry.duration, success, entry.errMsg, entry.clientIP, entry.meta,
-			)
+			rows := make([]database.ApiRequestLog, 0, len(batch))
+			now := time.Now()
+			for _, entry := range batch {
+				evType := entry.eventType
+				if evType == "" {
+					evType = database.EventCDNRedirect
+				}
+				status := entry.status
+				success := entry.success
+				if status == 0 && evType == database.EventCDNRedirect {
+					status = http.StatusFound
+					success = true
+				}
+				row := st.ApiRequestLogs.Build(
+					evType, database.CategoryCDN,
+					entry.method, truncateCDNURL(entry.cdnURL),
+					"", "", status, entry.duration, success, entry.errMsg, entry.clientIP, entry.meta,
+				)
+				row.CreatedAt = now
+				rows = append(rows, row)
+			}
+			batch = batch[:0]
+			st.LogApiRequestBatch(rows)
+		}
+
+		for {
+			select {
+			case entry, ok := <-cdnRedirectLogQueue:
+				if !ok {
+					flush()
+					return
+				}
+				batch = append(batch, entry)
+				if len(batch) >= cdnLogBatchSize {
+					flush()
+				}
+			case <-ticker.C:
+				flush()
+			}
 		}
 	}()
 }

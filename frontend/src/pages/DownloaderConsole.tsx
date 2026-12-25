@@ -326,16 +326,16 @@ export default function DownloaderConsole() {
 
   const allPageSelected = pageTasks.length > 0 && pageTasks.every(t => selectedHashes.has(t.info_hash))
 
-  const toggleSelectOne = (hash: string) => {
+  const toggleSelectOne = useCallback((hash: string) => {
     setSelectedHashes(prev => {
       const next = new Set(prev)
       if (next.has(hash)) next.delete(hash)
       else next.add(hash)
       return next
     })
-  }
+  }, [])
 
-  const toggleSelectPage = () => {
+  const toggleSelectPage = useCallback(() => {
     setSelectedHashes(prev => {
       const next = new Set(prev)
       if (allPageSelected) {
@@ -345,7 +345,23 @@ export default function DownloaderConsole() {
       }
       return next
     })
-  }
+  }, [allPageSelected, pageTasks])
+
+  const runBatchAction = actions.runBatchAction
+  const handleTogglePauseTask = useCallback(
+    (task: DownloaderTask) => {
+      void runBatchAction(isTaskPaused(task) ? "resume" : "pause", [task.info_hash])
+    },
+    [runBatchAction],
+  )
+
+  const handleRequestDeleteTask = useCallback((task: DownloaderTask) => {
+    setDeleteTargets([task])
+  }, [])
+
+  const handleOpenAdd = useCallback(() => {
+    setAddOpen(true)
+  }, [])
 
   const handleInstanceChange = (nextId: string) => {
     setSelectedId(nextId)
@@ -678,11 +694,9 @@ export default function DownloaderConsole() {
         onToggleSelectPage={toggleSelectPage}
         onToggleSelectOne={toggleSelectOne}
         onInspect={setInspectedHash}
-        onTogglePause={task =>
-          void actions.runBatchAction(isTaskPaused(task) ? "resume" : "pause", [task.info_hash])
-        }
-        onRequestDelete={task => setDeleteTargets([task])}
-        onOpenAdd={() => setAddOpen(true)}
+        onTogglePause={handleTogglePauseTask}
+        onRequestDelete={handleRequestDeleteTask}
+        onOpenAdd={handleOpenAdd}
         onResetFilters={resetFilters}
       />
 

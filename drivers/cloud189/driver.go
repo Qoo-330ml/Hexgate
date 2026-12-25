@@ -397,7 +397,7 @@ func (d *Driver) fetchSession(ctx context.Context, accessTok, refreshTok string,
 		return nil, accessTok, refreshTok, wrap189Err("刷新天翼云盘会话失败", err)
 	}
 	defer vfsplugin.DrainAndClose(resp.Body)
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return nil, accessTok, refreshTok, wrap189Err("读取天翼云盘会话响应失败", err)
 	}
@@ -457,7 +457,7 @@ func (d *Driver) fetchRefreshedAccessToken(ctx context.Context, refreshTok strin
 		Result       int    `json:"result"`
 		Msg          string `json:"msg"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
 		return "", "", vfsplugin.NewError(vfsplugin.ErrCodeAuth, "解析天翼令牌刷新响应失败: %v", err)
 	}
 	if out.Result != 0 || out.AccessToken == "" {
@@ -536,7 +536,7 @@ func (d *Driver) signedRequestRetry(ctx context.Context, method, fullURL string,
 		return nil, wrap189Err("请求天翼云盘接口失败", err)
 	}
 	defer vfsplugin.DrainAndClose(resp.Body)
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, wrap189Err("读取天翼云盘响应失败", err)
 	}

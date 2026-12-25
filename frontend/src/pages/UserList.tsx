@@ -34,13 +34,9 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
   const [searchQuery, setSearchQuery] = useState("")
   const embyUsersQuery = useApiQuery<{ data?: EmbyUser[] }>("/api/users/emby", {
     key: queryKeys.users.emby(),
-    staleTime: 0,
-    refetchOnMount: "always",
   })
   const groupsQuery = useApiQuery<{ data?: UserGroup[] }>("/api/users/emby/groups", {
     key: queryKeys.users.groups(),
-    staleTime: 0,
-    refetchOnMount: "always",
   })
 
   const embyUsers = useMemo(

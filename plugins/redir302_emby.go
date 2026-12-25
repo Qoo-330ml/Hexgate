@@ -166,7 +166,9 @@ func (r *Redir302) proxyEmby(w http.ResponseWriter, req *http.Request) error {
 			// - 公网 HTTPS 域名上游的普通 HTTP 请求使用 upstreamURL.Host，兼容 Cloudflare / 多站点 Nginx 虚拟主机；
 			// - HTTPS 上游的 TLS SNI 始终由 pr.Out.URL.Host（upstreamURL.Host）决定。
 			pr.Out.Host = resolveEmbyProxyHost(pr.In, upstreamURL)
-			pr.Out.Header.Del("Accept-Encoding")
+			// 透传客户端的 Accept-Encoding（搭配 Transport.DisableCompression=true），
+			// 让 Emby 直接返回压缩后的 JSON/静态资源，避免公网带宽 5~10 倍放大；
+			// proxyEmby 的 ModifyResponse 仅处理 302/307 Location 重写，不读取响应体。
 			r.applyForwardedClientHeaders(pr.Out.Header, pr.In)
 		},
 		ModifyResponse: func(resp *http.Response) error {

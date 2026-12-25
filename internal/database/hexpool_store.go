@@ -377,6 +377,103 @@ func (s *HexPoolStore) ListEnabledPublishedByOrigins(db *gorm.DB, driverName str
 	return items, err
 }
 
+// ListEnabledPublishedByPathsOrSHA1s fetches only enabled published rows for the given driver
+// whose file_path or sha1 matches the requested incremental deletion candidates, avoiding
+// full-table scans during single-file or small-batch STRM deletions.
+func (s *HexPoolStore) ListEnabledPublishedByPathsOrSHA1s(db *gorm.DB, driverName string, paths []string, sha1s []string) ([]HexPoolPublishedFile, error) {
+	if db == nil || (len(paths) == 0 && len(sha1s) == 0) {
+		return nil, nil
+	}
+	dn := strings.TrimSpace(driverName)
+	seenID := make(map[uint]struct{})
+	out := make([]HexPoolPublishedFile, 0, len(paths)+len(sha1s))
+
+	appendUnique := func(rows []HexPoolPublishedFile) {
+		for _, r := range rows {
+			if _, ok := seenID[r.ID]; ok {
+				continue
+			}
+			seenID[r.ID] = struct{}{}
+			out = append(out, r)
+		}
+	}
+
+	if len(paths) > 0 {
+		pathSet := make(map[string]struct{}, len(paths)*2)
+		pathCandidates := make([]string, 0, len(paths)*2)
+		addPath := func(p string) {
+			if p == "" {
+				return
+			}
+			if _, ok := pathSet[p]; ok {
+				return
+			}
+			pathSet[p] = struct{}{}
+			pathCandidates = append(pathCandidates, p)
+		}
+		for _, p := range paths {
+			trimmed := strings.TrimSpace(p)
+			if trimmed == "" {
+				continue
+			}
+			addPath(trimmed)
+			if strings.HasPrefix(trimmed, "/") {
+				addPath(strings.TrimPrefix(trimmed, "/"))
+			} else {
+				addPath("/" + trimmed)
+			}
+		}
+		for start := 0; start < len(pathCandidates); start += hexPoolSQLInChunkSize {
+			end := start + hexPoolSQLInChunkSize
+			if end > len(pathCandidates) {
+				end = len(pathCandidates)
+			}
+			tx := db.Where("enabled = ?", true)
+			if dn != "" {
+				tx = tx.Where("driver_name = ? OR driver_name = ''", dn)
+			}
+			var chunk []HexPoolPublishedFile
+			if err := tx.Where("file_path IN ?", pathCandidates[start:end]).Find(&chunk).Error; err != nil {
+				return nil, err
+			}
+			appendUnique(chunk)
+		}
+	}
+
+	if len(sha1s) > 0 {
+		shaSet := make(map[string]struct{}, len(sha1s))
+		shaCandidates := make([]string, 0, len(sha1s))
+		for _, sh := range sha1s {
+			norm := strings.ToUpper(strings.TrimSpace(sh))
+			if norm == "" {
+				continue
+			}
+			if _, ok := shaSet[norm]; ok {
+				continue
+			}
+			shaSet[norm] = struct{}{}
+			shaCandidates = append(shaCandidates, norm)
+		}
+		for start := 0; start < len(shaCandidates); start += hexPoolSQLInChunkSize {
+			end := start + hexPoolSQLInChunkSize
+			if end > len(shaCandidates) {
+				end = len(shaCandidates)
+			}
+			tx := db.Where("enabled = ?", true)
+			if dn != "" {
+				tx = tx.Where("driver_name = ? OR driver_name = ''", dn)
+			}
+			var chunk []HexPoolPublishedFile
+			if err := tx.Where("sha1 IN ?", shaCandidates[start:end]).Find(&chunk).Error; err != nil {
+				return nil, err
+			}
+			appendUnique(chunk)
+		}
+	}
+
+	return out, nil
+}
+
 func (s *HexPoolStore) ListEnabledPublishedExcludingDrivers(db *gorm.DB, keepDrivers []string) ([]HexPoolPublishedFile, error) {
 	tx := db.Where("enabled = ?", true)
 	if len(keepDrivers) > 0 {
