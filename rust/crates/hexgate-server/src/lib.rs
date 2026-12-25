@@ -42,13 +42,63 @@ mod tests {
     use axum::http::{header, Request, StatusCode};
     use tower::ServiceExt;
 
+    async fn spawn_mock_emby_auth_server() -> String {
+        use axum::routing::post;
+        use axum::Json;
+        let mock = axum::Router::new().route(
+            "/emby/Users/AuthenticateByName",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let u = body["Username"].as_str().unwrap_or("");
+                let pw = body["Pw"].as_str().unwrap_or("");
+                match (u, pw) {
+                    ("neo", "redpill") => (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "User": { "Id": "emby-42", "Name": "neo" } })),
+                    ),
+                    ("trinity", "zion123") => (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "User": { "Id": "emby-99", "Name": "trinity" } })),
+                    ),
+                    _ => (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({ "error": "invalid credentials" })),
+                    ),
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+        format!("http://{addr}")
+    }
+
     #[tokio::test]
     async fn end_to_end_http_login_dashboard_parse_and_checkin() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.yaml");
         let db = Database::open_in_memory().await.unwrap();
         let state = AppState::initialize(cfg_path, db).await.unwrap();
-        let app = build_router(state);
+        let app = build_router(state.clone());
+
+        // 0. User portal login fails closed (503) when Emby is unconfigured
+        let uncfg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/public/my/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"username":"neo","password":"redpill"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(uncfg.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Configure mock Emby auth server
+        state.config.write().emby.url = spawn_mock_emby_auth_server().await;
 
         // 1. /healthz
         let resp = app
@@ -114,7 +164,21 @@ mod tests {
         assert_eq!(pjson["year"], 2024);
         assert_eq!(pjson["resolution"], "2160p");
 
-        // 5. User portal login + check-in
+        // 5. User portal login rejects wrong password (401), succeeds with valid Emby password
+        let bad_ulogin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/public/my/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"username":"neo","password":"wrong"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_ulogin.status(), StatusCode::UNAUTHORIZED);
+
         let ulogin = app
             .clone()
             .oneshot(
@@ -122,9 +186,7 @@ mod tests {
                     .method("POST")
                     .uri("/api/public/my/login")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{"emby_user_id":"emby-42","emby_user_name":"neo"}"#,
-                    ))
+                    .body(Body::from(r#"{"username":"neo","password":"redpill"}"#))
                     .unwrap(),
             )
             .await
@@ -195,7 +257,8 @@ mod tests {
 
         let db = Database::open_in_memory().await.unwrap();
         let state = AppState::initialize(cfg_path, db).await.unwrap();
-        let app = build_router_with_spa_dir(state, Some(spa_dir));
+        state.config.write().emby.url = spawn_mock_emby_auth_server().await;
+        let app = build_router_with_spa_dir(state.clone(), Some(spa_dir));
 
         // 1. Auth boundaries: missing token -> 401; user token on admin route -> 403
         let (st, _) = send_json(&app, "GET", "/api/dashboard/overview", None, None).await;
@@ -217,7 +280,7 @@ mod tests {
             "POST",
             "/api/public/my/login",
             None,
-            Some(serde_json::json!({"emby_user_id":"emby-99","emby_user_name":"trinity"})),
+            Some(serde_json::json!({"username":"trinity","password":"zion123"})),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -531,6 +594,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        // Forged amount_cents=1 must be ignored in favor of authoritative DB product price (1500)
         let (st, order) = send_json(
             &app,
             "POST",
@@ -538,18 +602,42 @@ mod tests {
             None,
             Some(serde_json::json!({
                 "product_id": prod_id,
-                "product_name": "Monthly VIP",
+                "product_name": "FORGED",
                 "product_type": "renew",
                 "emby_user_id": "emby-99",
                 "emby_user_name": "trinity",
-                "amount_cents": 1990,
+                "amount_cents": 1,
                 "provider": "epay",
                 "pay_type": "alipay"
             })),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(order["payable_cents"], 1500);
         let order_id = order["order_id"].as_str().unwrap().to_owned();
+        let query_token = order["query_token"].as_str().unwrap().to_owned();
+
+        // Public order lookup requires valid query_token (403 without / wrong token, 200 with valid)
+        let (st, _) = send_json(
+            &app,
+            "GET",
+            &format!("/api/public/pay/orders/{order_id}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = send_json(
+            &app,
+            "GET",
+            &format!("/api/public/pay/orders/{order_id}?query_token={query_token}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Payment callback fails closed (503) when secret is unconfigured
         let (st, _) = send_json(
             &app,
             "POST",
@@ -558,7 +646,41 @@ mod tests {
             Some(serde_json::json!({"out_trade_no": order_id, "trade_no": "trd-1001"})),
         )
         .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Configure secret -> wrong signature returns 401; valid signature marks paid AND auto-grants
+        state.config.write().system.payment_secret = "test-pay-secret".into();
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/notify/epay",
+            None,
+            Some(serde_json::json!({"out_trade_no": order_id, "trade_no": "trd-1001", "sign": "bad"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        let mut epay_params = std::collections::BTreeMap::new();
+        epay_params.insert("out_trade_no".into(), order_id.clone());
+        epay_params.insert("trade_no".into(), "trd-1001".into());
+        let valid_sign = hexgate_services::sign_epay_params(&epay_params, "test-pay-secret");
+        let (st, notify_resp) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/notify/epay",
+            None,
+            Some(serde_json::json!({
+                "out_trade_no": order_id,
+                "trade_no": "trd-1001",
+                "sign": valid_sign
+            })),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(notify_resp["transitioned"], true);
+        assert_eq!(notify_resp["granted"], true);
+
+        // Re-running retry-grant is idempotent (returns granted: false since already granted)
         let (st, granted) = send_json(
             &app,
             "POST",
@@ -568,7 +690,12 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(granted["granted"], true);
+        assert_eq!(granted["granted"], false);
+
+        // Verify real entitlement applied to user account (expires_at populated!)
+        let (st, me) = send_json(&app, "GET", "/api/my/me", Some(&user_tok), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(me["expires_at"].as_str().is_some_and(|s| !s.is_empty()));
         let (st, csv_val) = send_json(
             &app,
             "GET",

@@ -6,10 +6,12 @@
 
 use std::collections::BTreeMap;
 
-use chrono::Utc;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hexgate_core::{HexError, Result};
 use hexgate_db::{EmbyUserAccountRow, Store};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -339,127 +341,272 @@ impl EconomyService {
         Ok(count)
     }
 
-    pub async fn redeem_shop_item(
-        &self,
-        emby_user_id: &str,
-        item_code: &str,
-        cost_granules: i64,
-        note: &str,
-    ) -> Result<i64> {
-        if cost_granules <= 0 {
-            return Err(HexError::InvalidInput("cost_granules must be positive".into()));
-        }
-        let idem_key = format!("redeem:{emby_user_id}:{item_code}:{}", Uuid::now_v7());
-        let balance = self
-            .store
-            .apply_wallet_delta(
-                emby_user_id,
-                -cost_granules,
-                "redeem",
-                note,
-                emby_user_id,
-                &idem_key,
-            )
-            .await?;
-        let now = Utc::now().to_rfc3339();
-        let order_id = format!("rdm_{}", Uuid::now_v7().simple());
-        let _ = sqlx::query(
-            r#"INSERT INTO points_redeem_orders
-               (id, emby_user_id, emby_user_name, item_id, item_name, item_type, cost_granules,
-                status, result_summary, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, 'custom', ?, 'done', ?, ?, ?)"#,
-        )
-        .bind(&order_id)
-        .bind(emby_user_id)
-        .bind(emby_user_id)
-        .bind(item_code)
-        .bind(if note.is_empty() { item_code } else { note })
-        .bind(cost_granules)
-        .bind("redeemed")
-        .bind(&now)
-        .bind(&now)
-        .execute(self.store.pool())
-        .await;
+    /// Legacy redemption endpoint wrapper: ignores client-supplied price and delegates to the
+    /// authoritative DB-backed `redeem_shop_item_by_id` flow.
+    pub async fn redeem_shop_item(&self, emby_user_id: &str, item_id: &str) -> Result<i64> {
+        let (_order, balance) = self.redeem_shop_item_by_id(emby_user_id, item_id).await?;
         Ok(balance)
     }
 
+    /// Atomically redeem a points shop item inside a single SQLite transaction:
+    /// - Enforces enabled flag, per-user redemption limit, and atomic stock reservation.
+    /// - Atomically deducts user granules and records a wallet ledger transaction.
+    /// - Executes real fulfillment (`renew` -> extend `expires_at`, `ip_boost` -> increase
+    ///   `ip_threshold`, `invite` -> issue a real invite code in `emby_invites`).
     pub async fn redeem_shop_item_by_id(
         &self,
         emby_user_id: &str,
         item_id: &str,
     ) -> Result<(PointsRedeemOrderRow, i64)> {
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let mut tx = self
+            .store
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+
         let item: PointsShopItemRow = sqlx::query_as(
             "SELECT id, name, description, item_type, cost_granules, duration_days, ip_delta, group_id, valid_days, stock, sold, per_user_limit, badge, features_json, enabled, sort_order, created_at, updated_at FROM points_shop_items WHERE id = ? AND deleted_at IS NULL AND enabled = 1",
         )
         .bind(item_id)
-        .fetch_optional(self.store.pool())
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?
         .ok_or_else(|| HexError::NotFound(format!("shop item not found: {item_id}")))?;
 
-        if item.stock > 0 && item.sold >= item.stock {
+        if item.cost_granules <= 0 {
+            return Err(HexError::InvalidInput("invalid item cost_granules".into()));
+        }
+
+        if item.per_user_limit > 0 {
+            let (used_count,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM points_redeem_orders WHERE emby_user_id = ? AND item_id = ? AND status = 'done'",
+            )
+            .bind(emby_user_id)
+            .bind(&item.id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+            if used_count >= item.per_user_limit {
+                return Err(HexError::InvalidInput(
+                    "per-user redemption limit reached".into(),
+                ));
+            }
+        }
+
+        // Atomic conditional stock update prevents concurrent oversell
+        let stock_res = sqlx::query(
+            "UPDATE points_shop_items SET sold = sold + 1, updated_at = ? WHERE id = ? AND deleted_at IS NULL AND enabled = 1 AND (stock <= 0 OR sold < stock)",
+        )
+        .bind(&now_iso)
+        .bind(&item.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        if stock_res.rows_affected() == 0 {
             return Err(HexError::InvalidInput("shop item out of stock".into()));
         }
 
-        let idem_key = format!("redeem:{emby_user_id}:{item_id}:{}", Uuid::now_v7());
-        let balance = self
-            .store
-            .apply_wallet_delta(
-                emby_user_id,
-                -item.cost_granules,
-                "redeem",
-                &format!("兑换商品 {}", item.name),
-                emby_user_id,
-                &idem_key,
-            )
-            .await?;
+        // Atomic conditional wallet deduction prevents negative balances under concurrency
+        let wallet_res = sqlx::query(
+            "UPDATE emby_user_accounts SET granules = granules - ?, updated_at = ? WHERE emby_user_id = ? AND granules >= ?",
+        )
+        .bind(item.cost_granules)
+        .bind(&now_iso)
+        .bind(emby_user_id)
+        .bind(item.cost_granules)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        if wallet_res.rows_affected() == 0 {
+            return Err(HexError::InvalidInput("insufficient granules".into()));
+        }
 
-        let now = Utc::now().to_rfc3339();
+        let (emby_user_name, balance, current_expires_at, current_ip_threshold): (
+            String,
+            i64,
+            Option<String>,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT emby_user_name, granules, expires_at, ip_threshold FROM emby_user_accounts WHERE emby_user_id = ?",
+        )
+        .bind(emby_user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
         let order_id = format!("rdm_{}", Uuid::now_v7().simple());
-        sqlx::query("UPDATE points_shop_items SET sold = sold + 1, updated_at = ? WHERE id = ?")
-            .bind(&now)
-            .bind(&item.id)
-            .execute(self.store.pool())
-            .await
-            .map_err(|e| HexError::Other(e.to_string()))?;
+        let tx_id = format!("tx_{}", Uuid::now_v7().simple());
+        sqlx::query(
+            r#"INSERT INTO wallet_transactions
+               (id, emby_user_id, emby_user_name, amount_granules, balance_after, type,
+                related_type, related_id, idempotency_key, note, operator, created_at)
+               VALUES (?, ?, ?, ?, ?, 'redeem', 'points_shop', ?, ?, ?, ?, ?)"#,
+        )
+        .bind(&tx_id)
+        .bind(emby_user_id)
+        .bind(&emby_user_name)
+        .bind(-item.cost_granules)
+        .bind(balance)
+        .bind(&order_id)
+        .bind(format!("redeem:{order_id}"))
+        .bind(format!("兑换商品 {}", item.name))
+        .bind(emby_user_id)
+        .bind(&now_iso)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        // Real entitlement fulfillment by item_type
+        let (result_summary, result_json) = match item.item_type.as_str() {
+            "renew" => {
+                let days = item.duration_days.max(1);
+                let base = current_expires_at
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .filter(|dt| *dt > now)
+                    .unwrap_or(now);
+                let new_exp = (base + ChronoDuration::days(days)).to_rfc3339();
+                sqlx::query(
+                    "UPDATE emby_user_accounts SET enabled = 1, expires_at = ?, updated_at = ? WHERE emby_user_id = ?",
+                )
+                .bind(&new_exp)
+                .bind(&now_iso)
+                .bind(emby_user_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+                if !item.group_id.trim().is_empty() {
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO emby_user_group_members (group_id, user_id, created_at) VALUES (?, ?, ?)",
+                    )
+                    .bind(&item.group_id)
+                    .bind(emby_user_id)
+                    .bind(&now_iso)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| HexError::Other(e.to_string()))?;
+                }
+                (
+                    format!("已续期 +{days} 天至 {new_exp}"),
+                    json!({ "days": days, "expires_at": new_exp }).to_string(),
+                )
+            }
+            "ip_boost" => {
+                let delta = item.ip_delta.max(1);
+                let new_threshold = current_ip_threshold + delta;
+                sqlx::query(
+                    "UPDATE emby_user_accounts SET ip_threshold = ?, updated_at = ? WHERE emby_user_id = ?",
+                )
+                .bind(new_threshold)
+                .bind(&now_iso)
+                .bind(emby_user_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+                (
+                    format!("并发IP额度 +{delta}（当前 {new_threshold}）"),
+                    json!({ "ip_delta": delta, "ip_threshold": new_threshold }).to_string(),
+                )
+            }
+            "invite" => {
+                let invite_code = format!(
+                    "INV{}",
+                    Uuid::now_v7().simple().to_string()[..10].to_ascii_uppercase()
+                );
+                let token_hash = hex::encode(Sha256::digest(invite_code.as_bytes()));
+                let invite_exp = (now + ChronoDuration::hours(72)).to_rfc3339();
+                let valid_days = if item.valid_days > 0 {
+                    item.valid_days
+                } else {
+                    30
+                };
+                sqlx::query(
+                    r#"INSERT INTO emby_invites
+                       (code, token_hash, token_prefix, expires_at, max_uses, used_count,
+                        group_id, account_valid_days, inviter_emby_user_id, cost_granules,
+                        note, is_active, created_by, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, 1, ?, ?, ?)"#,
+                )
+                .bind(&invite_code)
+                .bind(&token_hash)
+                .bind(&invite_code[..invite_code.len().min(6)])
+                .bind(&invite_exp)
+                .bind(&item.group_id)
+                .bind(valid_days)
+                .bind(emby_user_id)
+                .bind(item.cost_granules)
+                .bind(format!("积分兑换: {}", item.name))
+                .bind(emby_user_id)
+                .bind(&now_iso)
+                .bind(&now_iso)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+                (
+                    format!("邀请码: {invite_code}"),
+                    json!({ "invite_code": invite_code, "expires_at": invite_exp }).to_string(),
+                )
+            }
+            _ => (
+                format!("redeemed {}", item.name),
+                json!({ "item_type": item.item_type }).to_string(),
+            ),
+        };
 
         sqlx::query(
             r#"INSERT INTO points_redeem_orders
                (id, emby_user_id, emby_user_name, item_id, item_name, item_type, cost_granules,
-                status, result_summary, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 'done', ?, ?, ?)"#,
+                status, result_summary, result_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'done', ?, ?, ?, ?)"#,
         )
         .bind(&order_id)
         .bind(emby_user_id)
-        .bind(emby_user_id)
+        .bind(&emby_user_name)
         .bind(&item.id)
         .bind(&item.name)
         .bind(&item.item_type)
         .bind(item.cost_granules)
-        .bind(format!("redeemed {}", item.name))
-        .bind(&now)
-        .bind(&now)
-        .execute(self.store.pool())
+        .bind(&result_summary)
+        .bind(&result_json)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
 
         let order = PointsRedeemOrderRow {
             id: order_id,
             emby_user_id: emby_user_id.to_owned(),
-            emby_user_name: emby_user_id.to_owned(),
+            emby_user_name,
             item_id: item.id,
             item_name: item.name,
             item_type: item.item_type,
             cost_granules: item.cost_granules,
             status: "done".into(),
-            result_summary: "redeemed".into(),
-            created_at: now,
+            result_summary,
+            created_at: now_iso,
         };
         Ok((order, balance))
     }
 
-    pub async fn self_unban(&self, emby_user_id: &str, cost_granules: i64) -> Result<i64> {
-        let cost = cost_granules.max(0);
+    pub async fn self_unban(&self, emby_user_id: &str, default_cost_granules: i64) -> Result<i64> {
+        let configured_cost: Option<i64> = sqlx::query_scalar::<_, String>(
+            "SELECT value FROM economy_settings WHERE key = 'unban_cost_granules'",
+        )
+        .fetch_optional(self.store.pool())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.trim().parse::<i64>().ok());
+        let cost = configured_cost.unwrap_or(default_cost_granules).max(0);
         let balance = if cost > 0 {
             self.store
                 .apply_wallet_delta(
@@ -600,24 +747,44 @@ impl EconomyService {
         Ok(())
     }
 
+    /// Atomically claim a red-packet coupon inside a single SQLite transaction:
+    /// - Enforces enabled state, `expires_at`, per-user uniqueness, and atomic conditional
+    ///   `claimed_count < max_claims AND remaining_granules >= reward` guard.
     pub async fn claim_coupon(&self, emby_user_id: &str, code: &str) -> Result<CouponClaimResult> {
         let code = code.trim();
-        let row: Option<(String, i64, i64, i64, i64, bool)> = sqlx::query_as(
-            "SELECT id, per_claim_granules, remaining_granules, max_claims, claimed_count, enabled FROM points_coupons WHERE code = ?",
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let mut tx = self
+            .store
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+
+        type CouponClaimRow = (String, i64, i64, i64, i64, Option<String>, bool);
+        let row: Option<CouponClaimRow> = sqlx::query_as(
+            "SELECT id, per_claim_granules, remaining_granules, max_claims, claimed_count, expires_at, enabled FROM points_coupons WHERE code = ?",
         )
         .bind(code)
-        .fetch_optional(self.store.pool())
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
 
-        let (coupon_id, per_claim, remaining, max_claims, claimed_count, enabled) =
+        let (coupon_id, per_claim, remaining, max_claims, claimed_count, expires_at, enabled) =
             row.ok_or_else(|| HexError::NotFound(format!("coupon not found: {code}")))?;
+
+        if let Some(exp) = expires_at.as_deref().filter(|s| !s.trim().is_empty())
+            && let Ok(exp_dt) = DateTime::parse_from_rfc3339(exp)
+            && exp_dt.with_timezone(&Utc) <= now
+        {
+            return Err(HexError::InvalidInput("coupon has expired".into()));
+        }
+
         let reward = per_claim.min(remaining);
         if !enabled || reward <= 0 || (max_claims > 0 && claimed_count >= max_claims) {
             return Err(HexError::InvalidInput("coupon exhausted or disabled".into()));
         }
 
-        let now = Utc::now().to_rfc3339();
         let claim = sqlx::query(
             "INSERT OR IGNORE INTO points_coupon_claims (coupon_id, emby_user_id, emby_user_name, amount_granules, created_at) VALUES (?, ?, ?, ?, ?)",
         )
@@ -625,8 +792,8 @@ impl EconomyService {
         .bind(emby_user_id)
         .bind(emby_user_id)
         .bind(reward)
-        .bind(&now)
-        .execute(self.store.pool())
+        .bind(&now_iso)
+        .execute(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
 
@@ -634,27 +801,83 @@ impl EconomyService {
             return Err(HexError::InvalidInput("coupon already claimed by user".into()));
         }
 
-        sqlx::query(
-            "UPDATE points_coupons SET claimed_count = claimed_count + 1, remaining_granules = MAX(remaining_granules - ?, 0), updated_at = ? WHERE id = ?",
+        let updated = sqlx::query(
+            r#"UPDATE points_coupons
+               SET claimed_count = claimed_count + 1,
+                   remaining_granules = remaining_granules - ?,
+                   updated_at = ?
+               WHERE id = ?
+                 AND enabled = 1
+                 AND (max_claims <= 0 OR claimed_count < max_claims)
+                 AND remaining_granules >= ?"#,
         )
         .bind(reward)
-        .bind(&now)
+        .bind(&now_iso)
         .bind(&coupon_id)
-        .execute(self.store.pool())
+        .bind(reward)
+        .execute(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
 
-        let balance = self
-            .store
-            .apply_wallet_delta(
-                emby_user_id,
-                reward,
-                "coupon",
-                &format!("口令红包 {code}"),
-                "system",
-                &format!("coupon:{coupon_id}:{emby_user_id}"),
-            )
-            .await?;
+        if updated.rows_affected() == 0 {
+            return Err(HexError::InvalidInput("coupon exhausted or disabled".into()));
+        }
+
+        sqlx::query(
+            r#"INSERT OR IGNORE INTO emby_user_accounts
+               (emby_user_id, emby_user_name, display_name, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?)"#,
+        )
+        .bind(emby_user_id)
+        .bind(emby_user_id)
+        .bind(emby_user_id)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        sqlx::query(
+            "UPDATE emby_user_accounts SET granules = granules + ?, updated_at = ? WHERE emby_user_id = ?",
+        )
+        .bind(reward)
+        .bind(&now_iso)
+        .bind(emby_user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        let (emby_user_name, balance): (String, i64) = sqlx::query_as(
+            "SELECT emby_user_name, granules FROM emby_user_accounts WHERE emby_user_id = ?",
+        )
+        .bind(emby_user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        let tx_id = format!("tx_{}", Uuid::now_v7().simple());
+        sqlx::query(
+            r#"INSERT INTO wallet_transactions
+               (id, emby_user_id, emby_user_name, amount_granules, balance_after, type,
+                related_type, related_id, idempotency_key, note, operator, created_at)
+               VALUES (?, ?, ?, ?, ?, 'coupon', 'points_coupon', ?, ?, ?, 'system', ?)"#,
+        )
+        .bind(&tx_id)
+        .bind(emby_user_id)
+        .bind(&emby_user_name)
+        .bind(reward)
+        .bind(balance)
+        .bind(&coupon_id)
+        .bind(format!("coupon:{coupon_id}:{emby_user_id}"))
+        .bind(format!("口令红包 {code}"))
+        .bind(&now_iso)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
 
         Ok(CouponClaimResult {
             code: code.to_owned(),

@@ -167,6 +167,20 @@ pub struct SystemConfig {
     pub trusted_proxies: Vec<String>,
     #[serde(default)]
     pub webhook_api_key: String,
+    #[serde(default)]
+    pub payment_secret: String,
+}
+
+impl SystemConfig {
+    /// Return the configured payment callback signing secret (prefers dedicated `payment_secret`,
+    /// falls back to `webhook_api_key`, returns `""` when unconfigured so callbacks fail closed).
+    pub fn effective_payment_secret(&self) -> &str {
+        let p = self.payment_secret.trim();
+        if !p.is_empty() {
+            return p;
+        }
+        self.webhook_api_key.trim()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

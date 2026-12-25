@@ -87,10 +87,10 @@ mod tests {
         assert!(second.already_checked_in);
         assert_eq!(second.balance_after, 10);
 
-        // Seed shop, airdrop granules, redeem item, create & claim coupon
+        // Seed shop, airdrop granules, redeem renew + ip_boost + invite items with real fulfillment
         assert_eq!(eco.seed_default_shop_items().await.unwrap(), 4);
         assert_eq!(
-            eco.admin_airdrop(&["u-1".into()], 200, "bonus", "admin")
+            eco.admin_airdrop(&["u-1".into()], 1000, "bonus", "admin")
                 .await
                 .unwrap(),
             1
@@ -100,22 +100,76 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rdm.cost_granules, 100);
-        assert_eq!(bal_after_rdm, 110);
+        assert_eq!(bal_after_rdm, 910);
+        assert!(rdm.result_summary.contains("+7"));
+        let acc_after_renew = eco.ensure_user_account("u-1", "alice").await.unwrap();
+        assert!(acc_after_renew.expires_at.is_some());
 
-        let cpn = eco
-            .create_coupon("WELCOME50", "新人红包", "admin", "", 50, 10, "hi")
+        let (rdm_ip, bal_after_ip) = eco
+            .redeem_shop_item_by_id("u-1", "shop_ip_boost")
             .await
             .unwrap();
-        let claimed = eco.claim_coupon("u-1", &cpn.code).await.unwrap();
-        assert_eq!(claimed.reward_granules, 50);
-        assert_eq!(claimed.balance_after, 160);
-        assert!(eco.claim_coupon("u-1", &cpn.code).await.is_err());
+        assert_eq!(bal_after_ip, 760);
+        assert!(rdm_ip.result_summary.contains("+1"));
+        let acc_after_ip = eco.ensure_user_account("u-1", "alice").await.unwrap();
+        assert_eq!(acc_after_ip.ip_threshold, 1);
+
+        let (rdm_inv, bal_after_inv) = eco
+            .redeem_shop_item_by_id("u-1", "shop_invite_1")
+            .await
+            .unwrap();
+        assert_eq!(bal_after_inv, 260);
+        assert!(rdm_inv.result_summary.contains("INV"));
+
+        // Limited stock & per_user_limit enforcement
+        eco.save_shop_item(&PointsShopItemRow {
+            id: "shop_limited".into(),
+            name: "限量1件".into(),
+            description: String::new(),
+            item_type: "ip_boost".into(),
+            cost_granules: 10,
+            duration_days: 0,
+            ip_delta: 1,
+            group_id: String::new(),
+            valid_days: 0,
+            stock: 1,
+            sold: 0,
+            per_user_limit: 1,
+            badge: String::new(),
+            features_json: "[]".into(),
+            enabled: true,
+            sort_order: 99,
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .await
+        .unwrap();
+        eco.redeem_shop_item_by_id("u-1", "shop_limited").await.unwrap();
+        assert!(eco.redeem_shop_item_by_id("u-1", "shop_limited").await.is_err());
+
+        // Atomic coupon claim concurrency: 1-slot coupon raced by 2 users -> exactly 1 succeeds
+        let cpn = eco
+            .create_coupon("WELCOME50", "新人红包", "admin", "", 50, 1, "hi")
+            .await
+            .unwrap();
+        eco.ensure_user_account("u-2", "bob").await.unwrap();
+        let (r1, r2) = tokio::join!(
+            eco.claim_coupon("u-1", &cpn.code),
+            eco.claim_coupon("u-2", &cpn.code),
+        );
+        let ok_count = [r1.is_ok(), r2.is_ok()].into_iter().filter(|b| *b).count();
+        assert_eq!(ok_count, 1, "only 1 user may claim a 1-slot coupon");
+
+        // Ensure u-1 has enough granules for points discount order below
+        eco.admin_airdrop(&["u-1".into()], 600, "topup", "admin")
+            .await
+            .unwrap();
 
         let stats = eco.stats().await.unwrap();
         assert_eq!(stats.total_checkins, 1);
-        assert_eq!(stats.total_redeems, 1);
+        assert_eq!(stats.total_redeems, 4);
 
-        // Payment products, discount preview, order, paid, grant, refund & CSV
+        // Payment products, discount preview, authoritative server pricing, query_token, grant & close refund
         let pay = PaymentService::new(db.store());
         assert_eq!(pay.seed_default_products().await.unwrap(), 3);
         let disc = pay.preview_discount("prod_month", 500, 100).await.unwrap();
@@ -123,24 +177,60 @@ mod tests {
         assert_eq!(disc.points_discount_cents, 500);
         assert_eq!(disc.payable_cents, 1000);
 
+        // Client attempts to forge amount_cents=1 and points_discount_cents=1499 -> server ignores!
         let ord = pay
             .create_order(&CreateOrderRequest {
                 product_id: "prod_month".into(),
-                product_name: "月度观影会员".into(),
-                product_type: "renew".into(),
+                product_name: "FORGED".into(),
+                product_type: "FORGED".into(),
                 emby_user_id: "u-1".into(),
                 emby_user_name: "alice".into(),
-                amount_cents: 1500,
+                amount_cents: 1,
                 points_used: 500,
-                points_discount_cents: 500,
+                points_discount_cents: 1499,
                 provider: "epay".into(),
                 pay_type: "alipay".into(),
             })
             .await
             .unwrap();
+        assert_eq!(ord.original_amount_cents, 1500);
+        assert_eq!(ord.points_discount_cents, 500);
+        assert_eq!(ord.payable_cents, 1000);
+        assert!(pay.verify_query_token(&ord.order_id, &ord.query_token).await.unwrap());
+        assert!(!pay.verify_query_token(&ord.order_id, "wrong-token").await.unwrap());
+
         assert!(pay.mark_order_paid(&ord.order_id, "TRD001").await.unwrap());
         assert!(!pay.mark_order_paid(&ord.order_id, "TRD001").await.unwrap());
         assert!(pay.grant_order(&ord.order_id).await.unwrap());
+        assert!(!pay.grant_order(&ord.order_id).await.unwrap());
+
+        // Close unpaid order refunds held points
+        let bal_before_close = eco.ensure_user_account("u-1", "alice").await.unwrap().granules;
+        let ord2 = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                product_name: String::new(),
+                product_type: String::new(),
+                emby_user_id: "u-1".into(),
+                emby_user_name: "alice".into(),
+                amount_cents: 0,
+                points_used: 100,
+                points_discount_cents: 0,
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            eco.ensure_user_account("u-1", "alice").await.unwrap().granules,
+            bal_before_close - 100
+        );
+        assert!(pay.close_order(&ord2.order_id).await.unwrap());
+        assert_eq!(
+            eco.ensure_user_account("u-1", "alice").await.unwrap().granules,
+            bal_before_close
+        );
+
         let pstats = pay.stats().await.unwrap();
         assert_eq!(pstats.paid_orders, 1);
         assert_eq!(pstats.total_revenue_cents, 1000);

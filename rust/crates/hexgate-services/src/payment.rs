@@ -3,11 +3,12 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hexgate_core::{HexError, Result};
 use hexgate_db::Store;
 use md5::{Digest as _, Md5};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::Sha256;
 use sqlx::FromRow;
 use uuid::Uuid;
@@ -66,10 +67,14 @@ pub struct CreateOrderRequest {
     #[serde(default = "default_product_type")]
     pub product_type: String,
     pub emby_user_id: String,
+    #[serde(default)]
     pub emby_user_name: String,
+    /// Deprecated client hint; ignored in favor of authoritative DB product price.
+    #[serde(default)]
     pub amount_cents: i64,
     #[serde(default)]
     pub points_used: i64,
+    /// Deprecated client hint; ignored in favor of server-computed discount.
     #[serde(default)]
     pub points_discount_cents: i64,
     #[serde(default = "default_provider")]
@@ -95,8 +100,11 @@ pub struct OrderSummary {
     pub pay_status: String,
     pub grant_status: String,
     pub original_amount_cents: i64,
+    pub points_used: i64,
+    pub points_discount_cents: i64,
     pub payable_cents: i64,
     pub provider: String,
+    pub query_token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,60 +281,247 @@ impl PaymentService {
     // Orders, Fulfillment, Refunds & Reconciliation
     // -------------------------------------------------------------------------
 
+    /// Authoritatively create a payment order:
+    /// - Looks up product price/type/stock/limits strictly from `payment_products` (ignores client prices).
+    /// - Atomically enforces stock reservation and per-user purchase limits.
+    /// - Computes points discount server-side and atomically holds user granules when `points_used > 0`.
+    /// - Generates a random `query_token` and stores only its SHA-256 hash.
     pub async fn create_order(&self, req: &CreateOrderRequest) -> Result<OrderSummary> {
-        if req.amount_cents <= 0 {
-            return Err(HexError::InvalidInput("amount_cents must be positive".into()));
+        let product_id = req.product_id.trim();
+        let emby_user_id = req.emby_user_id.trim();
+        if product_id.is_empty() {
+            return Err(HexError::InvalidInput("product_id is required".into()));
         }
-        let discount = req.points_discount_cents.max(0);
-        let payable = (req.amount_cents - discount).max(0);
-        let order_id = format!("HX{}", Uuid::now_v7().simple());
-        let query_token_hash = hex::encode(Sha256::digest(order_id.as_bytes()));
+        if emby_user_id.is_empty() {
+            return Err(HexError::InvalidInput("emby_user_id is required".into()));
+        }
+        let emby_user_name = if req.emby_user_name.trim().is_empty() {
+            emby_user_id
+        } else {
+            req.emby_user_name.trim()
+        };
+
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
         let expires_at = (now + ChronoDuration::minutes(30)).to_rfc3339();
-        let product_name = if req.product_name.trim().is_empty() {
-            req.product_id.clone()
+
+        let mut tx = self
+            .store
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+
+        let product: PaymentProductRow = sqlx::query_as(
+            "SELECT id, name, description, product_type, price_cents, currency, duration_days, group_id, library_scope, badge, features_json, enabled, sort_order, stock, reserved, sold, per_user_limit FROM payment_products WHERE id = ? AND deleted_at IS NULL AND enabled = 1",
+        )
+        .bind(product_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?
+        .ok_or_else(|| HexError::NotFound(format!("product not found or disabled: {product_id}")))?;
+
+        if product.price_cents <= 0 {
+            return Err(HexError::InvalidInput(
+                "product has invalid non-positive price".into(),
+            ));
+        }
+
+        if product.per_user_limit > 0 {
+            let (existing_count,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM payment_orders WHERE emby_user_id = ? AND product_id = ? AND pay_status IN ('unpaid', 'paid')",
+            )
+            .bind(emby_user_id)
+            .bind(&product.id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+            if existing_count >= product.per_user_limit {
+                return Err(HexError::InvalidInput(
+                    "per-user purchase limit reached for this product".into(),
+                ));
+            }
+        }
+
+        let stock_reserved = if product.stock > 0 {
+            let res = sqlx::query(
+                "UPDATE payment_products SET reserved = reserved + 1, updated_at = ? WHERE id = ? AND deleted_at IS NULL AND enabled = 1 AND (sold + reserved) < stock",
+            )
+            .bind(&now_iso)
+            .bind(&product.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+            if res.rows_affected() == 0 {
+                return Err(HexError::InvalidInput("product out of stock".into()));
+            }
+            1_i64
         } else {
-            req.product_name.clone()
+            0_i64
+        };
+
+        let order_id = format!("HX{}", Uuid::now_v7().simple());
+        let query_token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+        let query_token_hash = hex::encode(Sha256::digest(query_token.as_bytes()));
+
+        // Server-side points discount computation & atomic balance hold
+        let mut actual_points = 0_i64;
+        let mut discount_cents = 0_i64;
+        let mut points_held = 0_i64;
+        if req.points_used > 0 {
+            let rate: i64 = sqlx::query_scalar::<_, String>(
+                "SELECT value FROM economy_settings WHERE key = 'points_per_yuan'",
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(100)
+            .max(1);
+
+            let max_discount_cents = (product.price_cents / 2).max(0);
+            let requested_cents = (req.points_used * 100) / rate;
+            discount_cents = requested_cents.min(max_discount_cents);
+            actual_points = (discount_cents * rate + 99) / 100;
+
+            if actual_points > 0 {
+                let deducted = sqlx::query(
+                    "UPDATE emby_user_accounts SET granules = granules - ?, updated_at = ? WHERE emby_user_id = ? AND granules >= ?",
+                )
+                .bind(actual_points)
+                .bind(&now_iso)
+                .bind(emby_user_id)
+                .bind(actual_points)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+                if deducted.rows_affected() == 0 {
+                    return Err(HexError::InvalidInput(
+                        "insufficient granules for requested points discount".into(),
+                    ));
+                }
+                let (balance_after,): (i64,) = sqlx::query_as(
+                    "SELECT granules FROM emby_user_accounts WHERE emby_user_id = ?",
+                )
+                .bind(emby_user_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+
+                let tx_id = format!("tx_{}", Uuid::now_v7().simple());
+                sqlx::query(
+                    r#"INSERT INTO wallet_transactions
+                       (id, emby_user_id, emby_user_name, amount_granules, balance_after, type,
+                        related_type, related_id, related_order_id, idempotency_key, note, operator, created_at)
+                       VALUES (?, ?, ?, ?, ?, 'order_hold', 'payment_order', ?, ?, ?, ?, ?, ?)"#,
+                )
+                .bind(&tx_id)
+                .bind(emby_user_id)
+                .bind(emby_user_name)
+                .bind(-actual_points)
+                .bind(balance_after)
+                .bind(&order_id)
+                .bind(&order_id)
+                .bind(format!("order-hold:{order_id}"))
+                .bind(format!("订单 {order_id} 积分抵扣冻结"))
+                .bind(emby_user_id)
+                .bind(&now_iso)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+                points_held = 1;
+            }
+        }
+
+        let payable = (product.price_cents - discount_cents).max(1);
+        let entitlement_snapshot = json!({
+            "product_type": product.product_type,
+            "duration_days": product.duration_days,
+            "group_id": product.group_id,
+            "library_scope": product.library_scope,
+        })
+        .to_string();
+
+        let provider = if req.provider.trim().is_empty() {
+            "epay"
+        } else {
+            req.provider.trim()
+        };
+        let pay_type = if req.pay_type.trim().is_empty() {
+            "alipay"
+        } else {
+            req.pay_type.trim()
         };
 
         sqlx::query(
             r#"INSERT INTO payment_orders
-               (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
-                original_amount_cents, points_used, points_discount_cents, amount_cents, currency,
-                provider, pay_type, pay_status, grant_status, query_token_hash, expires_at,
+               (order_id, product_id, product_name, product_type, entitlement_snapshot_json,
+                emby_user_id, emby_user_name, original_amount_cents, points_used,
+                points_discount_cents, amount_cents, points_held, currency, provider, pay_type,
+                pay_status, grant_status, query_token_hash, stock_reserved, expires_at,
                 created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CNY', ?, ?, 'unpaid', 'none', ?, ?, ?, ?)"#,
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unpaid', 'none', ?, ?, ?, ?, ?)"#,
         )
         .bind(&order_id)
-        .bind(&req.product_id)
-        .bind(&product_name)
-        .bind(&req.product_type)
-        .bind(&req.emby_user_id)
-        .bind(&req.emby_user_name)
-        .bind(req.amount_cents)
-        .bind(req.points_used.max(0))
-        .bind(discount)
+        .bind(&product.id)
+        .bind(&product.name)
+        .bind(&product.product_type)
+        .bind(&entitlement_snapshot)
+        .bind(emby_user_id)
+        .bind(emby_user_name)
+        .bind(product.price_cents)
+        .bind(actual_points)
+        .bind(discount_cents)
         .bind(payable)
-        .bind(&req.provider)
-        .bind(&req.pay_type)
+        .bind(points_held)
+        .bind(if product.currency.is_empty() { "CNY" } else { &product.currency })
+        .bind(provider)
+        .bind(pay_type)
         .bind(&query_token_hash)
+        .bind(stock_reserved)
         .bind(&expires_at)
         .bind(&now_iso)
         .bind(&now_iso)
-        .execute(self.store.pool())
+        .execute(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
 
         Ok(OrderSummary {
             order_no: order_id.clone(),
             order_id,
             pay_status: "unpaid".into(),
             grant_status: "none".into(),
-            original_amount_cents: req.amount_cents,
+            original_amount_cents: product.price_cents,
+            points_used: actual_points,
+            points_discount_cents: discount_cents,
             payable_cents: payable,
-            provider: req.provider.clone(),
+            provider: provider.to_owned(),
+            query_token,
         })
+    }
+
+    /// Constant-time verification of a public order lookup token against stored `query_token_hash`.
+    pub async fn verify_query_token(&self, order_id: &str, token: &str) -> Result<bool> {
+        let token = token.trim();
+        if token.is_empty() {
+            return Ok(false);
+        }
+        let stored: Option<(String,)> =
+            sqlx::query_as("SELECT query_token_hash FROM payment_orders WHERE order_id = ?")
+                .bind(order_id)
+                .fetch_optional(self.store.pool())
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+        let Some((expected_hash,)) = stored else {
+            return Ok(false);
+        };
+        let actual_hash = hex::encode(Sha256::digest(token.as_bytes()));
+        Ok(constant_time_eq(expected_hash.as_bytes(), actual_hash.as_bytes()))
     }
 
     pub async fn get_order(&self, order_id: &str) -> Result<Option<PaymentOrderRow>> {
@@ -379,48 +574,342 @@ impl PaymentService {
     /// Idempotently mark an order paid (returns `true` if transitioned from unpaid -> paid).
     pub async fn mark_order_paid(&self, order_id: &str, provider_order_id: &str) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
+        let mut tx = self
+            .store
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+
+        let meta: Option<(String, i64)> = sqlx::query_as(
+            "SELECT product_id, stock_reserved FROM payment_orders WHERE order_id = ? AND pay_status = 'unpaid'",
+        )
+        .bind(order_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        let Some((product_id, stock_reserved)) = meta else {
+            return Ok(false);
+        };
+
         let res = sqlx::query(
             r#"UPDATE payment_orders
-               SET pay_status = 'paid', provider_order_id = ?, paid_at = ?, updated_at = ?
+               SET pay_status = 'paid', provider_order_id = ?, paid_at = ?, stock_reserved = 0, updated_at = ?
                WHERE order_id = ? AND pay_status = 'unpaid'"#,
         )
         .bind(provider_order_id)
         .bind(&now)
         .bind(&now)
         .bind(order_id)
-        .execute(self.store.pool())
+        .execute(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
-        Ok(res.rows_affected() > 0)
+
+        if res.rows_affected() == 0 {
+            return Ok(false);
+        }
+
+        if stock_reserved > 0 {
+            let _ = sqlx::query(
+                "UPDATE payment_products SET reserved = MAX(reserved - 1, 0), sold = sold + 1, updated_at = ? WHERE id = ?",
+            )
+            .bind(&now)
+            .bind(&product_id)
+            .execute(&mut *tx)
+            .await;
+        } else {
+            let _ = sqlx::query(
+                "UPDATE payment_products SET sold = sold + 1, updated_at = ? WHERE id = ?",
+            )
+            .bind(&now)
+            .bind(&product_id)
+            .execute(&mut *tx)
+            .await;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        Ok(true)
     }
 
+    /// Idempotently fulfill a paid order inside a single transaction:
+    /// - Extends `emby_user_accounts.expires_at` by `duration_days` and ensures account is enabled.
+    /// - Assigns `group_id` membership if configured on the product.
+    /// - Credits wallet granules for `points`/`granules` packs.
     pub async fn grant_order(&self, order_id: &str) -> Result<bool> {
-        let now = Utc::now().to_rfc3339();
-        let res = sqlx::query(
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let mut tx = self
+            .store
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+
+        let claimed = sqlx::query(
             r#"UPDATE payment_orders
                SET grant_status = 'granted', grant_attempts = grant_attempts + 1, granted_at = ?, updated_at = ?
                WHERE order_id = ? AND pay_status = 'paid' AND grant_status <> 'granted'"#,
         )
-        .bind(&now)
-        .bind(&now)
+        .bind(&now_iso)
+        .bind(&now_iso)
         .bind(order_id)
-        .execute(self.store.pool())
+        .execute(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
-        Ok(res.rows_affected() > 0)
+
+        if claimed.rows_affected() == 0 {
+            return Ok(false);
+        }
+
+        let order_info: (String, String, String, String, String) = sqlx::query_as(
+            "SELECT product_id, product_type, emby_user_id, emby_user_name, entitlement_snapshot_json FROM payment_orders WHERE order_id = ?",
+        )
+        .bind(order_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        let (product_id, product_type, emby_user_id, emby_user_name, snapshot_json) = order_info;
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&snapshot_json).unwrap_or_else(|_| json!({}));
+
+        let prod_fallback: Option<(i64, String)> = sqlx::query_as(
+            "SELECT duration_days, group_id FROM payment_products WHERE id = ?",
+        )
+        .bind(&product_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        let duration_days = snapshot["duration_days"]
+            .as_i64()
+            .filter(|&d| d > 0)
+            .or_else(|| prod_fallback.as_ref().map(|p| p.0))
+            .unwrap_or(0);
+        let group_id = snapshot["group_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| prod_fallback.as_ref().map(|p| p.1.clone()))
+            .unwrap_or_default();
+
+        let mut grant_result = json!({
+            "product_type": product_type,
+            "duration_days": duration_days,
+            "group_id": group_id,
+        });
+
+        if !emby_user_id.trim().is_empty() {
+            sqlx::query(
+                r#"INSERT OR IGNORE INTO emby_user_accounts
+                   (emby_user_id, emby_user_name, display_name, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?)"#,
+            )
+            .bind(&emby_user_id)
+            .bind(&emby_user_name)
+            .bind(&emby_user_name)
+            .bind(&now_iso)
+            .bind(&now_iso)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+
+            if product_type.eq_ignore_ascii_case("points")
+                || product_type.eq_ignore_ascii_case("granules")
+            {
+                let credit = duration_days.max(1);
+                sqlx::query(
+                    "UPDATE emby_user_accounts SET granules = granules + ?, updated_at = ? WHERE emby_user_id = ?",
+                )
+                .bind(credit)
+                .bind(&now_iso)
+                .bind(&emby_user_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+
+                let (bal,): (i64,) = sqlx::query_as(
+                    "SELECT granules FROM emby_user_accounts WHERE emby_user_id = ?",
+                )
+                .bind(&emby_user_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+
+                let tx_id = format!("tx_{}", Uuid::now_v7().simple());
+                sqlx::query(
+                    r#"INSERT INTO wallet_transactions
+                       (id, emby_user_id, emby_user_name, amount_granules, balance_after, type,
+                        related_type, related_id, related_order_id, idempotency_key, note, operator, created_at)
+                       VALUES (?, ?, ?, ?, ?, 'purchase', 'payment_order', ?, ?, ?, ?, 'system', ?)"#,
+                )
+                .bind(&tx_id)
+                .bind(&emby_user_id)
+                .bind(&emby_user_name)
+                .bind(credit)
+                .bind(bal)
+                .bind(order_id)
+                .bind(order_id)
+                .bind(format!("order-grant:{order_id}"))
+                .bind(format!("支付订单 {order_id} 发放积分"))
+                .bind(&now_iso)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+                grant_result["credited_granules"] = json!(credit);
+                grant_result["balance_after"] = json!(bal);
+            } else if duration_days > 0 {
+                let current_exp: Option<String> = sqlx::query_scalar(
+                    "SELECT expires_at FROM emby_user_accounts WHERE emby_user_id = ?",
+                )
+                .bind(&emby_user_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?
+                .flatten();
+
+                let base = current_exp
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .filter(|dt| *dt > now)
+                    .unwrap_or(now);
+                let new_exp = (base + ChronoDuration::days(duration_days)).to_rfc3339();
+
+                sqlx::query(
+                    "UPDATE emby_user_accounts SET enabled = 1, expires_at = ?, updated_at = ? WHERE emby_user_id = ?",
+                )
+                .bind(&new_exp)
+                .bind(&now_iso)
+                .bind(&emby_user_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+                grant_result["expires_at"] = json!(new_exp);
+            }
+
+            if !group_id.trim().is_empty() {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO emby_user_group_members (group_id, user_id, created_at) VALUES (?, ?, ?)",
+                )
+                .bind(&group_id)
+                .bind(&emby_user_id)
+                .bind(&now_iso)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+            }
+        }
+
+        sqlx::query(
+            "UPDATE payment_orders SET grant_result_json = ?, updated_at = ? WHERE order_id = ?",
+        )
+        .bind(grant_result.to_string())
+        .bind(&now_iso)
+        .bind(order_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        Ok(true)
     }
 
     pub async fn close_order(&self, order_id: &str) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
+        let mut tx = self
+            .store
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+
+        let meta: Option<(String, String, String, i64, i64, i64)> = sqlx::query_as(
+            "SELECT product_id, emby_user_id, emby_user_name, stock_reserved, points_held, points_used FROM payment_orders WHERE order_id = ? AND pay_status = 'unpaid'",
+        )
+        .bind(order_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        let Some((product_id, emby_user_id, emby_user_name, stock_reserved, points_held, points_used)) =
+            meta
+        else {
+            return Ok(false);
+        };
+
         let res = sqlx::query(
-            "UPDATE payment_orders SET pay_status = 'closed', updated_at = ? WHERE order_id = ? AND pay_status = 'unpaid'",
+            "UPDATE payment_orders SET pay_status = 'closed', stock_reserved = 0, points_held = 0, updated_at = ? WHERE order_id = ? AND pay_status = 'unpaid'",
         )
         .bind(&now)
         .bind(order_id)
-        .execute(self.store.pool())
+        .execute(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
-        Ok(res.rows_affected() > 0)
+
+        if res.rows_affected() == 0 {
+            return Ok(false);
+        }
+
+        if stock_reserved > 0 {
+            let _ = sqlx::query(
+                "UPDATE payment_products SET reserved = MAX(reserved - 1, 0), updated_at = ? WHERE id = ?",
+            )
+            .bind(&now)
+            .bind(&product_id)
+            .execute(&mut *tx)
+            .await;
+        }
+
+        if points_held > 0 && points_used > 0 && !emby_user_id.trim().is_empty() {
+            sqlx::query(
+                "UPDATE emby_user_accounts SET granules = granules + ?, updated_at = ? WHERE emby_user_id = ?",
+            )
+            .bind(points_used)
+            .bind(&now)
+            .bind(&emby_user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+
+            if let Ok((bal,)) = sqlx::query_as::<_, (i64,)>(
+                "SELECT granules FROM emby_user_accounts WHERE emby_user_id = ?",
+            )
+            .bind(&emby_user_id)
+            .fetch_one(&mut *tx)
+            .await
+            {
+                let tx_id = format!("tx_{}", Uuid::now_v7().simple());
+                let _ = sqlx::query(
+                    r#"INSERT INTO wallet_transactions
+                       (id, emby_user_id, emby_user_name, amount_granules, balance_after, type,
+                        related_type, related_id, related_order_id, idempotency_key, note, operator, created_at)
+                       VALUES (?, ?, ?, ?, ?, 'order_refund_hold', 'payment_order', ?, ?, ?, ?, 'system', ?)"#,
+                )
+                .bind(&tx_id)
+                .bind(&emby_user_id)
+                .bind(&emby_user_name)
+                .bind(points_used)
+                .bind(bal)
+                .bind(order_id)
+                .bind(order_id)
+                .bind(format!("order-unhold:{order_id}"))
+                .bind(format!("关闭订单 {order_id} 退还冻结积分"))
+                .bind(&now)
+                .execute(&mut *tx)
+                .await;
+            }
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        Ok(true)
     }
 
     pub async fn refund_order(
@@ -519,6 +1008,17 @@ impl PaymentService {
         }
         Ok(csv)
     }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Standard EPay MD5 signature: sorted non-empty `k=v` pairs joined by `&` + `secret`.

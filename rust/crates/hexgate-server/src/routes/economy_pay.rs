@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -15,7 +15,7 @@ use hexgate_services::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{issue_token, AdminAuth, UserAuth};
+use crate::auth::{issue_user_token, AdminAuth, UserAuth};
 use crate::routes::api_err;
 use crate::state::AppState;
 
@@ -108,27 +108,115 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Deserialize)]
 struct UserPortalLoginReq {
-    emby_user_id: String,
-    emby_user_name: String,
+    #[serde(default, alias = "emby_user_name")]
+    username: String,
+    #[serde(default)]
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct EmbyAuthResp {
+    #[serde(rename = "User")]
+    user: Option<EmbyAuthUser>,
+}
+
+#[derive(Deserialize)]
+struct EmbyAuthUser {
+    #[serde(rename = "Id")]
+    id: String,
+    #[serde(rename = "Name")]
+    name: String,
 }
 
 async fn user_portal_login(
     State(state): State<AppState>,
     Json(req): Json<UserPortalLoginReq>,
 ) -> Response {
-    if req.emby_user_id.trim().is_empty() {
-        return api_err(StatusCode::BAD_REQUEST, "emby_user_id required");
+    let username = req.username.trim();
+    let password = req.password.as_str();
+    if username.is_empty() || password.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "username and password are required");
     }
+
+    let (emby_url, emby_api_key) = {
+        let cfg = state.config.read();
+        (cfg.emby.url.trim().to_owned(), cfg.emby.api_key.trim().to_owned())
+    };
+    if emby_url.is_empty() {
+        return api_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "emby server is not configured for user portal login",
+        );
+    }
+
+    let auth_url = format!(
+        "{}/emby/Users/AuthenticateByName",
+        emby_url.trim_end_matches('/')
+    );
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap_or_default();
+    let mut http_req = client
+        .post(&auth_url)
+        .header(
+            "X-Emby-Authorization",
+            r#"MediaBrowser Client="Hexgate", Device="Web", DeviceId="hexgate-portal", Version="1.0""#,
+        )
+        .json(&json!({ "Username": username, "Pw": password }));
+    if !emby_api_key.is_empty() {
+        http_req = http_req.header("X-Emby-Token", emby_api_key);
+    }
+
+    let resp = match http_req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return api_err(
+                StatusCode::BAD_GATEWAY,
+                format!("emby authentication request failed: {e}"),
+            );
+        }
+    };
+
+    if resp.status() == StatusCode::UNAUTHORIZED || resp.status() == StatusCode::FORBIDDEN {
+        return api_err(StatusCode::UNAUTHORIZED, "invalid emby username or password");
+    }
+    if !resp.status().is_success() {
+        return api_err(
+            StatusCode::UNAUTHORIZED,
+            format!("emby authentication rejected ({})", resp.status()),
+        );
+    }
+
+    let parsed: EmbyAuthResp = match resp.json().await {
+        Ok(p) => p,
+        Err(e) => {
+            return api_err(
+                StatusCode::BAD_GATEWAY,
+                format!("invalid emby auth response: {e}"),
+            );
+        }
+    };
+    let Some(emby_user) = parsed.user.filter(|u| !u.id.trim().is_empty()) else {
+        return api_err(StatusCode::UNAUTHORIZED, "emby user identity missing");
+    };
+
     if let Err(e) = state
         .services
         .economy
-        .ensure_user_account(&req.emby_user_id, &req.emby_user_name)
+        .ensure_user_account(&emby_user.id, &emby_user.name)
         .await
     {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    match issue_token(&state.jwt_secret, &req.emby_user_id, "user", 72) {
-        Ok(token) => Json(json!({ "token": token, "emby_user_id": req.emby_user_id })).into_response(),
+    match issue_user_token(&state.jwt_secret, &emby_user.id, &emby_user.name, 72) {
+        Ok(token) => Json(json!({
+            "token": token,
+            "emby_user_id": emby_user.id,
+            "emby_user_name": emby_user.name,
+            "user": emby_user.name,
+        }))
+        .into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -161,10 +249,8 @@ async fn my_shop(_auth: UserAuth, State(state): State<AppState>) -> Response {
 
 #[derive(Deserialize)]
 struct RedeemReq {
+    #[serde(alias = "item_id")]
     item_code: String,
-    cost_granules: i64,
-    #[serde(default)]
-    note: String,
 }
 
 async fn my_redeem_legacy(
@@ -175,7 +261,7 @@ async fn my_redeem_legacy(
     match state
         .services
         .economy
-        .redeem_shop_item(&claims.sub, &req.item_code, req.cost_granules, &req.note)
+        .redeem_shop_item(&claims.sub, &req.item_code)
         .await
     {
         Ok(balance) => Json(json!({ "balance_after": balance })).into_response(),
@@ -202,10 +288,45 @@ async fn my_redeem_by_id(
 }
 
 async fn my_unban(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Response {
-    match state.services.economy.self_unban(&claims.sub, 50).await {
-        Ok(balance) => Json(json!({ "unbanned": true, "balance_after": balance })).into_response(),
-        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    let balance = match state.services.economy.self_unban(&claims.sub, 50).await {
+        Ok(b) => b,
+        Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+
+    // Best-effort Emby policy re-enable when Emby server is configured
+    let (emby_url, emby_api_key) = {
+        let cfg = state.config.read();
+        (cfg.emby.url.trim().to_owned(), cfg.emby.api_key.trim().to_owned())
+    };
+    let mut emby_synced = false;
+    if !emby_url.is_empty() && !emby_api_key.is_empty() {
+        let url = format!(
+            "{}/emby/Users/{}/Policy?api_key={}",
+            emby_url.trim_end_matches('/'),
+            urlencoding::encode(&claims.sub),
+            urlencoding::encode(&emby_api_key)
+        );
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_default();
+        if let Ok(resp) = client
+            .post(&url)
+            .json(&json!({ "IsDisabled": false }))
+            .send()
+            .await
+            && resp.status().is_success()
+        {
+            emby_synced = true;
+        }
     }
+
+    Json(json!({
+        "unbanned": true,
+        "balance_after": balance,
+        "emby_synced": emby_synced,
+    }))
+    .into_response()
 }
 
 async fn my_transactions(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Response {
@@ -538,10 +659,40 @@ async fn public_create_order(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct OrderTokenQuery {
+    #[serde(default, alias = "token")]
+    query_token: String,
+}
+
 async fn public_get_order(
     State(state): State<AppState>,
     Path(order_id): Path<String>,
+    Query(q): Query<OrderTokenQuery>,
+    headers: HeaderMap,
 ) -> Response {
+    let token = if !q.query_token.trim().is_empty() {
+        q.query_token.trim().to_owned()
+    } else {
+        headers
+            .get("x-order-token")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    match state
+        .services
+        .payment
+        .verify_query_token(&order_id, &token)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return api_err(StatusCode::FORBIDDEN, "invalid or missing query_token"),
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+
     match state.services.payment.get_order(&order_id).await {
         Ok(Some(order)) => Json(order).into_response(),
         Ok(None) => api_err(StatusCode::NOT_FOUND, "order not found"),
@@ -554,22 +705,46 @@ async fn public_pay_notify(
     Path(_provider): Path<String>,
     Json(params): Json<BTreeMap<String, String>>,
 ) -> Response {
-    let secret = state.config.read().system.webhook_api_key.clone();
-    if !secret.is_empty() {
-        let sign = params.get("sign").cloned().unwrap_or_default();
-        if !verify_epay_signature(&params, &secret, &sign) {
-            return api_err(StatusCode::UNAUTHORIZED, "invalid payment signature");
-        }
+    let secret = state
+        .config
+        .read()
+        .system
+        .effective_payment_secret()
+        .to_owned();
+    if secret.is_empty() {
+        return api_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "payment webhook secret is not configured",
+        );
+    }
+    let sign = params.get("sign").cloned().unwrap_or_default();
+    if sign.trim().is_empty() || !verify_epay_signature(&params, &secret, &sign) {
+        return api_err(StatusCode::UNAUTHORIZED, "invalid payment signature");
     }
     let order_no = params.get("out_trade_no").cloned().unwrap_or_default();
     let trade_no = params.get("trade_no").cloned().unwrap_or_default();
+    if order_no.trim().is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "out_trade_no is required");
+    }
     match state
         .services
         .payment
         .mark_order_paid(&order_no, &trade_no)
         .await
     {
-        Ok(updated) => Json(json!({ "ok": true, "transitioned": updated })).into_response(),
+        Ok(updated) => {
+            let granted = if updated {
+                state
+                    .services
+                    .payment
+                    .grant_order(&order_no)
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            Json(json!({ "ok": true, "transitioned": updated, "granted": granted })).into_response()
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -587,9 +762,20 @@ async fn public_xorpay_callback(
     State(state): State<AppState>,
     Json(req): Json<XorPayCallbackReq>,
 ) -> Response {
-    let secret = state.config.read().system.webhook_api_key.clone();
-    if !secret.is_empty()
-        && !verify_xorpay_signature(
+    let secret = state
+        .config
+        .read()
+        .system
+        .effective_payment_secret()
+        .to_owned();
+    if secret.is_empty() {
+        return api_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "payment webhook secret is not configured",
+        );
+    }
+    if req.sign.trim().is_empty()
+        || !verify_xorpay_signature(
             &req.aoid,
             &req.order_id,
             &req.pay_price,
@@ -606,7 +792,19 @@ async fn public_xorpay_callback(
         .mark_order_paid(&req.order_id, &req.aoid)
         .await
     {
-        Ok(updated) => Json(json!({ "ok": true, "transitioned": updated })).into_response(),
+        Ok(updated) => {
+            let granted = if updated {
+                state
+                    .services
+                    .payment
+                    .grant_order(&req.order_id)
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            Json(json!({ "ok": true, "transitioned": updated, "granted": granted })).into_response()
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -744,6 +942,11 @@ async fn admin_export_reconcile_csv(_auth: AdminAuth, State(state): State<AppSta
 }
 
 async fn admin_pay_readiness(_auth: AdminAuth, State(state): State<AppState>) -> Json<Value> {
-    let has_secret = !state.config.read().system.webhook_api_key.is_empty();
-    Json(json!({ "ready": true, "webhook_secret_configured": has_secret }))
+    let has_secret = !state
+        .config
+        .read()
+        .system
+        .effective_payment_secret()
+        .is_empty();
+    Json(json!({ "ready": has_secret, "webhook_secret_configured": has_secret }))
 }
