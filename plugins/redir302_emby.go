@@ -474,6 +474,7 @@ func (r *Redir302) rewriteUpstreamSTRMRedirect(resp *http.Response, origReq *htt
 
 	clientIP := r.requestClientIP(origReq)
 	userAgent := normalizeUserAgent(origReq.UserAgent())
+	itemID, _ := matchEmbyVideoRequest(origReq.URL.Path)
 	embyUserID := firstNonEmptyString(
 		embyUserIDFromRequest(origReq),
 		strings.TrimSpace(origReq.URL.Query().Get("luxPlaybackUserId")),
@@ -504,6 +505,7 @@ func (r *Redir302) rewriteUpstreamSTRMRedirect(resp *http.Response, origReq *htt
 				resolvedName = storageName
 			}
 			r.logPlaybackEvent("STRM", "存储="+storageName+" 路径="+filePath, clientIP, resolvedName, storageType, resolvedName)
+			r.recordPlaybackStatAsync(origReq, embyUserID, itemID, filePath, clientIP)
 			applyCDNRedirectToProxyResponse(resp, directURL, fileName)
 			if r.logger != nil {
 				r.logger.Info("已将上游 STRM 重定向直接解析为自定义网盘直链",
@@ -544,6 +546,7 @@ func (r *Redir302) rewriteUpstreamSTRMRedirect(resp *http.Response, origReq *htt
 				r.markPlaybackLease(leaseAccount, sourceKey, clientIP, userAgent)
 			}
 			r.logPlaybackEvent("STRM", "PickCode="+pickCode, clientIP, firstNonEmptyString(entryName(dlEntry), leaseAccount), resolvedDriverType, accountName)
+			r.recordPlaybackStatAsync(origReq, embyUserID, itemID, "pickcode:"+pickCode, clientIP)
 			applyCDNRedirectToProxyResponse(resp, targetURL, fileName)
 			if r.logger != nil {
 				r.logger.Info("已将上游 STRM 重定向直接解析为 115 直链",
@@ -584,6 +587,7 @@ func (r *Redir302) rewriteUpstreamSTRMRedirect(resp *http.Response, origReq *htt
 				r.markPlaybackLease(leaseAccount, sourceKey, clientIP, userAgent)
 			}
 			r.logPlaybackEvent("STRM", "路径="+filePath, clientIP, firstNonEmptyString(entryName(dlEntry), leaseAccount), resolvedDriverType, accountName)
+			r.recordPlaybackStatAsync(origReq, embyUserID, itemID, filePath, clientIP)
 			applyCDNRedirectToProxyResponse(resp, targetURL, fileName)
 			if r.logger != nil {
 				r.logger.Info("已将上游 STRM 重定向直接解析为 115 直链",

@@ -169,6 +169,22 @@ func recordEmbyRiskEvent(event embymonitor.RiskEvent) {
 	}
 }
 
+func recordServerPlaybackStat(ev database.PlaybackStatEvent) {
+	if store == nil || store.DB == nil {
+		return
+	}
+	recorded, err := store.RecordPlaybackStat(ev)
+	if err != nil {
+		if logger != nil {
+			logger.Warnf("记录播放统计失败: %v", err)
+		}
+		return
+	}
+	if recorded {
+		invalidateEmbyHeatmapCache()
+	}
+}
+
 func recordEmbyPlaybackSession(event string, state embymonitor.SessionState) {
 	if store == nil || store.DB == nil || strings.TrimSpace(state.SessionID) == "" {
 		return
@@ -179,6 +195,19 @@ func recordEmbyPlaybackSession(event string, state embymonitor.SessionState) {
 		if err := store.DB.Create(&record).Error; err != nil {
 			logger.Warnf("记录 Emby 播放会话失败: %v", err)
 		}
+		startedAt := state.StartedAt
+		if startedAt.IsZero() {
+			startedAt = time.Now()
+		}
+		recordServerPlaybackStat(database.PlaybackStatEvent{
+			At:        startedAt,
+			Source:    "emby_monitor",
+			SessionID: state.SessionID,
+			UserID:    state.UserID,
+			ItemID:    state.ItemID,
+			MediaKey:  firstNonEmpty(state.Source, state.Media),
+			ClientIP:  state.IP,
+		})
 	case "end":
 		endedAt := time.Now()
 		duration := int64(0)
@@ -264,7 +293,6 @@ const embyHeatmapCacheTTL = 60 * time.Second
 
 type embyHeatmapPoint struct {
 	Date  string `json:"date"`
-	Hour  int    `json:"hour"`
 	Count int    `json:"count"`
 }
 
@@ -306,55 +334,32 @@ func computeEmbyPlaybackHeatmapJSON(db *gorm.DB, now time.Time) ([]byte, error) 
 	currentWeekStart := now.AddDate(0, 0, -int(now.Weekday()+6)%7)
 	currentWeekStart = time.Date(currentWeekStart.Year(), currentWeekStart.Month(), currentWeekStart.Day(), 0, 0, 0, 0, currentWeekStart.Location())
 	start := currentWeekStart.AddDate(0, 0, -(weeks-1)*7)
-	end := currentWeekStart.AddDate(0, 0, 7)
+	endDate := currentWeekStart.AddDate(0, 0, 6)
 
-	type heatmapLogRow struct {
-		CreatedAt time.Time
-	}
-	var logs []heatmapLogRow
-	if err := db.Model(&database.SystemLog{}).
-		Select("created_at").
-		Where("category = ?", "playback").
-		Where("message LIKE ?", "播放 (开始)%").
-		Where("created_at >= ?", start).
-		Where("created_at < ?", end).
-		Find(&logs).Error; err != nil {
+	startStr := start.Format("2006-01-02")
+	endStr := endDate.Format("2006-01-02")
+
+	statStore := database.NewPlaybackStatStore()
+	dailyCounts, err := statStore.ListRange(db, startStr, endStr)
+	if err != nil {
 		return nil, err
 	}
 
-	var buckets [totalDays * 24]int
-	startUTC := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, time.UTC)
+	items := make([]embyHeatmapPoint, totalDays)
+	dayLabels := make([]string, totalDays)
 	total := 0
 	maxCount := 0
-	for _, entry := range logs {
-		total++
-		t := entry.CreatedAt
-		dayUTC := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
-		dayIdx := int(dayUTC.Sub(startUTC) / (24 * time.Hour))
-		if dayIdx < 0 || dayIdx >= totalDays {
-			continue
-		}
-		idx := dayIdx*24 + t.Hour()
-		buckets[idx]++
-		if buckets[idx] > maxCount {
-			maxCount = buckets[idx]
-		}
-	}
-
-	items := make([]embyHeatmapPoint, totalDays*24)
-	dayLabels := make([]string, totalDays)
-	pos := 0
 	for day := 0; day < totalDays; day++ {
 		dateStr := start.AddDate(0, 0, day).Format("2006-01-02")
 		dayLabels[day] = dateStr
-		base := day * 24
-		for hour := 0; hour < 24; hour++ {
-			items[pos] = embyHeatmapPoint{
-				Date:  dateStr,
-				Hour:  hour,
-				Count: buckets[base+hour],
-			}
-			pos++
+		count := dailyCounts[dateStr]
+		total += count
+		if count > maxCount {
+			maxCount = count
+		}
+		items[day] = embyHeatmapPoint{
+			Date:  dateStr,
+			Count: count,
 		}
 	}
 

@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -14,8 +15,16 @@ type queuedPlaybackLog struct {
 	event *hexlog.Event
 }
 
+type queuedPlaybackStat struct {
+	store *database.Store
+	event database.PlaybackStatEvent
+}
+
 // playbackEventLogQueue 将 302 播放事件日志从 HTTP 热路径摘除，避免首帧重定向被 SQLite 写锁阻塞。
 var playbackEventLogQueue = make(chan queuedPlaybackLog, 512)
+
+// playbackStatQueue 将 302 播放计数写入从 HTTP 热路径摘除，避免首帧重定向被 SQLite 写锁阻塞。
+var playbackStatQueue = make(chan queuedPlaybackStat, 512)
 
 func init() {
 	go func() {
@@ -25,6 +34,50 @@ func init() {
 			}
 		}
 	}()
+	go func() {
+		for item := range playbackStatQueue {
+			if item.store != nil {
+				_, _ = item.store.RecordPlaybackStat(item.event)
+			}
+		}
+	}()
+}
+
+// shouldRecordDirectPlaybackStat 过滤掉 HEAD、预热、bytes=0-0 探测及内部 Go HTTP 探测请求，
+// 仅对真实客户端播放请求计数。
+func shouldRecordDirectPlaybackStat(req *http.Request) bool {
+	if req == nil || req.Method != http.MethodGet {
+		return false
+	}
+	if strings.TrimSpace(req.Header.Get("X-Hexgate-Preheat")) == "1" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(req.Header.Get("Range")), "bytes=0-0") {
+		return false
+	}
+	ua := strings.ToLower(strings.TrimSpace(req.UserAgent()))
+	if strings.HasPrefix(ua, "go-http-client") {
+		return false
+	}
+	return true
+}
+
+func (r *Redir302) recordPlaybackStatAsync(req *http.Request, userID, itemID, mediaKey, clientIP string) {
+	if r == nil || r.store == nil || !shouldRecordDirectPlaybackStat(req) {
+		return
+	}
+	ev := database.PlaybackStatEvent{
+		At:       time.Now(),
+		Source:   "redir302",
+		UserID:   strings.TrimSpace(userID),
+		ItemID:   strings.TrimSpace(itemID),
+		MediaKey: strings.TrimSpace(mediaKey),
+		ClientIP: strings.TrimSpace(clientIP),
+	}
+	select {
+	case playbackStatQueue <- queuedPlaybackStat{store: r.store, event: ev}:
+	default:
+	}
 }
 
 func (r *Redir302) buildPlaybackLogEvent(stage, source, clientIP, driverName, accountName string) *hexlog.Event {

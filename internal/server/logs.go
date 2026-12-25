@@ -535,7 +535,6 @@ func getLogCategories(c *gin.Context) {
 
 func clearLogs(c *gin.Context) {
 	store.DB.Exec("DELETE FROM system_logs")
-	invalidateEmbyHeatmapCache()
 	hexlog.New("info", "system", "system.logs_cleared").
 		Narrative("已清空系统历史日志，记录从此刻重新开始").
 		Group("操作", hexlog.F("来源", "管理面板")).

@@ -516,6 +516,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 				r.markPlaybackLease(leaseAccount, sourceKey, clientIP, userAgent)
 			}
 			r.logPlaybackEventAsync("Emby direct", source115, clientIP, firstNonEmptyString(entryName(dlEntry), leaseAccount), resolvedDriverType, accountName)
+			r.recordPlaybackStatAsync(req, embyUserID, itemID, source115, clientIP)
 			debugLogf("[hexgate·302] %s Emby 直链重定向 item=%s source=%s trace=%s -> %s\n",
 				time.Now().Format("15:04:05"), itemID, source115, trace, safeCDNURLForLog(targetURL))
 			r.logger.Info("Emby 播放已 302 重定向至直链", zap.String("item_id", itemID), zap.String("source", source115), zap.String("trace", trace))
@@ -647,6 +648,9 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 			r.markPlaybackLease(leaseAccount, sourceKey, clientIP, userAgent)
 		}
 		r.logPlaybackEvent("STRM", "PickCode="+pickCode, clientIP, firstNonEmptyString(entryName(dlEntry), leaseAccount), resolvedDriverType, accountName)
+		if !r.isDirectEmbyServerRequest(req) {
+			r.recordPlaybackStatAsync(req, verifiedSTRMUID, "", "pickcode:"+pickCode, clientIP)
+		}
 		r.redirectCDN(w, req, targetURL, fileName, dlHeader)
 		return nil
 	}
@@ -713,6 +717,9 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 			r.markPlaybackLease(leaseAccount, sourceKey, clientIP, userAgent)
 		}
 		r.logPlaybackEvent("STRM", "路径="+filePath, clientIP, firstNonEmptyString(entryName(dlEntry), leaseAccount), resolvedDriverType, accountName)
+		if !r.isDirectEmbyServerRequest(req) {
+			r.recordPlaybackStatAsync(req, verifiedSTRMUID, "", filePath, clientIP)
+		}
 		r.redirectCDN(w, req, targetURL, fileName, dlHeader)
 		return nil
 	}

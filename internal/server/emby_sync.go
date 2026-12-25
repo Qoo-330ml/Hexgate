@@ -600,6 +600,9 @@ func receiveEmbyEvent(c *gin.Context) {
 	// 这里按节流要求 Caddy 侧失效该源的直链缓存，下一次请求重新取链。
 	maybeSelfHealCDNCacheOnPlaybackStop(cfg, eventName, payload)
 	now := time.Now()
+	if eventName == "playback.start" {
+		recordEmbyWebhookPlaybackStat(cfg, payload, now)
+	}
 	notified := false
 	if cfg.Emby.EventNotifyEnabled && embyEventAllowed(cfg.Emby.EventNotifyEvents, eventName) {
 		if shouldNotifyEmbyPlaybackEvent(eventName, payload, now) {
@@ -638,6 +641,36 @@ func receiveEmbyEvent(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "Emby 事件已接收", "notified": notified, "event": eventName})
+}
+
+func recordEmbyWebhookPlaybackStat(cfg *gcfg.Config, payload map[string]any, now time.Time) {
+	if store == nil || store.DB == nil {
+		return
+	}
+	sessionID := firstNestedString(payload, "Session.Id", "Session.ID", "SessionId", "SessionID")
+	userID := firstNestedString(payload, "User.Id", "User.ID", "UserId", "UserID", "Session.UserId", "Session.UserID")
+	itemID := firstNestedString(payload,
+		"Item.Id", "Item.ID", "ItemId", "ItemID",
+		"NowPlayingItem.Id", "NowPlayingItem.ID",
+		"Session.NowPlayingItem.Id", "Session.NowPlayingItem.ID",
+	)
+	mediaPath := firstEventPath(payload)
+	if mediaPath != "" {
+		mediaPath = embyPathToHexgate(cfg, mediaPath)
+	}
+	if mediaPath == "" {
+		mediaPath = firstNestedString(payload, "Item.Name", "Item.Title", "ItemName", "ItemTitle", "Name", "Title")
+	}
+	clientIP := playbackRemoteIP(payload, nil)
+	recordServerPlaybackStat(database.PlaybackStatEvent{
+		At:        now,
+		Source:    "emby_webhook",
+		SessionID: sessionID,
+		UserID:    userID,
+		ItemID:    itemID,
+		MediaKey:  mediaPath,
+		ClientIP:  clientIP,
+	})
 }
 
 func maybePrewarmNextEpisodeFromEvent(cfg *gcfg.Config, payload map[string]any) {
@@ -1077,6 +1110,7 @@ func requestCaddyPreheat(ctx context.Context, cfg *gcfg.Config, source, userID s
 		return err
 	}
 	req.Host = host
+	req.Header.Set("X-Hexgate-Preheat", "1")
 	if isStorage {
 		req.Header.Set("Range", "bytes=0-0")
 	}

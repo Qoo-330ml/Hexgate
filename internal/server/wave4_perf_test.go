@@ -2,7 +2,6 @@ package server
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -200,21 +199,24 @@ func setupHeatmapTestDB(t testing.TB, rowCount int) (*gorm.DB, *atomic.Int64) {
 		t.Fatal(err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&database.SystemLog{}); err != nil {
+	if err := db.AutoMigrate(&database.SystemLog{}, &database.PlaybackDailyStat{}, &database.PlaybackStatDedupe{}, &database.EmbyPlaybackSession{}); err != nil {
 		t.Fatal(err)
 	}
 
 	now := time.Now()
 	base := time.Date(now.Year(), now.Month(), now.Day(), 10, 15, 0, 0, now.Location())
-	rows := make([]database.SystemLog, 0, rowCount)
+	dailyCounts := make(map[string]int)
 	for i := 0; i < rowCount; i++ {
 		dayOffset := i % 30
-		hourOffset := i % 6
-		rows = append(rows, database.SystemLog{
-			Level:     "info",
-			Category:  "playback",
-			Message:   fmt.Sprintf("播放 (开始) user=%d", i),
-			CreatedAt: base.AddDate(0, 0, -dayOffset).Add(time.Duration(hourOffset) * time.Hour),
+		dateStr := base.AddDate(0, 0, -dayOffset).Format("2006-01-02")
+		dailyCounts[dateStr]++
+	}
+	rows := make([]database.PlaybackDailyStat, 0, len(dailyCounts))
+	for dateStr, count := range dailyCounts {
+		rows = append(rows, database.PlaybackDailyStat{
+			Date:      dateStr,
+			Count:     count,
+			UpdatedAt: now,
 		})
 	}
 	if len(rows) > 0 {
@@ -231,7 +233,11 @@ func setupHeatmapTestDB(t testing.TB, rowCount int) (*gorm.DB, *atomic.Int64) {
 	}
 
 	origStore := store
-	store = &database.Store{DB: db, SystemLogs: database.NewSystemLogStore()}
+	store = &database.Store{
+		DB:            db,
+		SystemLogs:    database.NewSystemLogStore(),
+		PlaybackStats: database.NewPlaybackStatStore(),
+	}
 	invalidateEmbyHeatmapCache()
 	t.Cleanup(func() {
 		store = origStore
@@ -262,8 +268,8 @@ func TestEmbyPlaybackHeatmapCachesAcrossPolls(t *testing.T) {
 	if got := queries.Load(); got != 1 {
 		t.Fatalf("SQL queries across 10 heatmap polls = %d, want 1", got)
 	}
-	if len(lastPayload.Points) != 12*7*24 {
-		t.Fatalf("points = %d, want %d", len(lastPayload.Points), 12*7*24)
+	if len(lastPayload.Points) != 12*7 {
+		t.Fatalf("points = %d, want %d", len(lastPayload.Points), 12*7)
 	}
 	if len(lastPayload.Weeks) != 12 {
 		t.Fatalf("weeks = %d, want 12", len(lastPayload.Weeks))

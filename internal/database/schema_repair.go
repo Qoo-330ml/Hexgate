@@ -77,6 +77,9 @@ func ensureBaselineSchema(db *gorm.DB) error {
 	if err := backfillCandidateCompactSearchText(db); err != nil {
 		return err
 	}
+	if err := backfillPlaybackDailyStats(db); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -152,6 +155,8 @@ func currentSchemaModels() []any {
 		&SystemLog{},
 		&EmbyRiskEvent{},
 		&EmbyPlaybackSession{},
+		&PlaybackDailyStat{},
+		&PlaybackStatDedupe{},
 		&EmbyClientCandidateIgnore{},
 		&StrmTaskRecord{},
 		&ApiRequestLog{},

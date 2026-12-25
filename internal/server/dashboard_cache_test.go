@@ -254,6 +254,8 @@ func setupDashboardTestStore(t *testing.T) *gorm.DB {
 	if err := db.AutoMigrate(
 		&database.SystemLog{},
 		&database.EmbyShadowEpisode{},
+		&database.PlaybackDailyStat{},
+		&database.PlaybackStatDedupe{},
 	); err != nil {
 		t.Fatalf("迁移测试库失败: %v", err)
 	}
@@ -261,6 +263,7 @@ func setupDashboardTestStore(t *testing.T) *gorm.DB {
 	store = &database.Store{
 		DB:                 db,
 		SystemLogs:         database.NewSystemLogStore(),
+		PlaybackStats:      database.NewPlaybackStatStore(),
 		EmbyShadowEpisodes: database.NewEmbyShadowEpisodeStore(),
 	}
 	t.Cleanup(func() { store = oldStore })

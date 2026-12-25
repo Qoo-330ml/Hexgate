@@ -330,6 +330,21 @@ type EmbyPlaybackSession struct {
 
 func (EmbyPlaybackSession) TableName() string { return "emby_playback_sessions" }
 
+type PlaybackDailyStat struct {
+	Date      string    `gorm:"primaryKey;size:10" json:"date"`
+	Count     int       `gorm:"not null;default:0" json:"count"`
+	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (PlaybackDailyStat) TableName() string { return "playback_daily_stats" }
+
+type PlaybackStatDedupe struct {
+	DedupeKey string    `gorm:"primaryKey;size:256" json:"dedupe_key"`
+	ExpiresAt time.Time `gorm:"index:idx_playback_stat_dedupes_expires" json:"expires_at"`
+}
+
+func (PlaybackStatDedupe) TableName() string { return "playback_stat_dedupes" }
+
 type EmbyClientCandidateIgnore struct {
 	ID        string    `gorm:"primaryKey;size:40" json:"id"`
 	Client    string    `gorm:"size:128" json:"client"`

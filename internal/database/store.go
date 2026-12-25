@@ -26,6 +26,7 @@ type Store struct {
 	MediaPipelineJobs    *MediaPipelineJobStore
 	UploadRecords        *UploadRecordStore
 	SystemLogs           *SystemLogStore
+	PlaybackStats        *PlaybackStatStore
 	StrmTaskRecords      *StrmTaskRecordStore
 	ApiRequestLogs       *ApiRequestLogStore
 	IPLocationCaches     *IPLocationCacheStore
@@ -90,6 +91,7 @@ func InitStore(cfg Config, logger *zap.SugaredLogger) (*Store, error) {
 		MediaPipelineJobs:    NewMediaPipelineJobStore(),
 		UploadRecords:        NewUploadRecordStore(),
 		SystemLogs:           NewSystemLogStore(),
+		PlaybackStats:        NewPlaybackStatStore(),
 		StrmTaskRecords:      NewStrmTaskRecordStore(),
 		ApiRequestLogs:       NewApiRequestLogStore(),
 		IPLocationCaches:     NewIPLocationCacheStore(),

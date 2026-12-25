@@ -306,6 +306,11 @@ func (r *Redir302) serveStorageStream(w http.ResponseWriter, req *http.Request, 
 	r.markPlaybackLease(entry.name, sourceKey, clientIP, userAgent)
 
 	r.logPlaybackEventAsync("STRM", "存储="+storageName+" 路径="+normPath, clientIP, entry.name, storageType, entry.name)
+	if itemID, ok := matchEmbyVideoRequest(req.URL.Path); ok {
+		r.recordPlaybackStatAsync(req, embyUserID, itemID, normPath, clientIP)
+	} else if !r.isDirectEmbyServerRequest(req) {
+		r.recordPlaybackStatAsync(req, embyUserID, "", normPath, clientIP)
+	}
 
 	if res.Mode == vfsplugin.StreamModeProxy {
 		client := r.relayHTTPClient()
