@@ -1020,4 +1020,758 @@ impl Store {
         .await
         .map_err(db_err)
     }
+
+    pub async fn list_log_categories(&self) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT DISTINCT category FROM system_logs WHERE category <> '' ORDER BY category ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows.into_iter().map(|(c,)| c).collect())
+    }
+
+    pub async fn clear_system_logs(&self) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM system_logs")
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    // -------------------------------------------------------------------------
+    // Upload Retry / Clear & Pending Deletion Lifecycle
+    // -------------------------------------------------------------------------
+
+    pub async fn get_upload_record(&self, id: i64) -> Result<Option<UploadRecordRow>> {
+        sqlx::query_as("SELECT * FROM upload_records WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn update_upload_record_status(
+        &self,
+        id: i64,
+        status: &str,
+        upload_type: &str,
+        sha1: &str,
+        message: &str,
+    ) -> Result<()> {
+        let now = now_iso();
+        sqlx::query(
+            r#"UPDATE upload_records
+               SET status = ?, upload_type = ?, sha1 = CASE WHEN ? <> '' THEN ? ELSE sha1 END,
+                   message = ?, updated_at = ?
+               WHERE id = ?"#,
+        )
+        .bind(status)
+        .bind(upload_type)
+        .bind(sha1)
+        .bind(sha1)
+        .bind(message)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn clear_upload_records(&self) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM upload_records")
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn list_pending_deletions(&self, limit: i64) -> Result<Vec<PendingDeletionRow>> {
+        sqlx::query_as("SELECT * FROM pending_deletions ORDER BY id DESC LIMIT ?")
+            .bind(limit.clamp(1, 500))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn get_pending_deletion(&self, id: i64) -> Result<Option<PendingDeletionRow>> {
+        sqlx::query_as("SELECT * FROM pending_deletions WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn update_pending_deletion_status(
+        &self,
+        id: i64,
+        status: &str,
+        error_message: &str,
+    ) -> Result<()> {
+        let now = now_iso();
+        sqlx::query(
+            "UPDATE pending_deletions SET status = ?, error_message = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(status)
+        .bind(error_message)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Organizer Corrections, Reorganize, Episode Plans & Media Pipeline Jobs
+    // -------------------------------------------------------------------------
+
+    pub async fn get_organizer_record(&self, id: i64) -> Result<Option<OrganizerRecordRow>> {
+        sqlx::query_as("SELECT * FROM organizer_records WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn upsert_organizer_correction(
+        &self,
+        normalized_title: &str,
+        media_year: i64,
+        media_type: &str,
+        bad_tmdb_id: i64,
+        corrected_tmdb_id: i64,
+        corrected_title: &str,
+    ) -> Result<i64> {
+        let now = now_iso();
+        let norm = normalized_title.trim().to_ascii_lowercase();
+        sqlx::query(
+            "DELETE FROM organizer_corrections WHERE normalized_title = ? AND media_year = ? AND media_type = ?",
+        )
+        .bind(&norm)
+        .bind(media_year)
+        .bind(media_type)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let res = sqlx::query(
+            r#"INSERT INTO organizer_corrections
+               (normalized_title, media_year, media_type, bad_tmdb_id, corrected_tmdb_id, corrected_title, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)"#,
+        )
+        .bind(&norm)
+        .bind(media_year)
+        .bind(media_type)
+        .bind(bad_tmdb_id)
+        .bind(corrected_tmdb_id)
+        .bind(corrected_title)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(res.last_insert_rowid())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_organizer_record_reorganized(
+        &self,
+        id: i64,
+        current_path: &str,
+        target_name: &str,
+        target_path: &str,
+        tmdb_id: i64,
+        tmdb_title: &str,
+        season: i64,
+        episode: i64,
+        status: &str,
+        message: &str,
+    ) -> Result<()> {
+        let now = now_iso();
+        sqlx::query(
+            r#"UPDATE organizer_records
+               SET current_path = ?, target_name = ?, target_path = ?, tmdb_id = ?, tmdb_title = ?,
+                   season = ?, episode = ?, status = ?, message = ?, manual_override = 1, updated_at = ?
+               WHERE id = ?"#,
+        )
+        .bind(current_path)
+        .bind(target_name)
+        .bind(target_path)
+        .bind(tmdb_id)
+        .bind(tmdb_title)
+        .bind(season)
+        .bind(episode)
+        .bind(status)
+        .bind(message)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn create_media_pipeline_job(&self, job: &MediaPipelineJobRow) -> Result<i64> {
+        let now = now_iso();
+        let res = sqlx::query(
+            r#"INSERT INTO media_pipeline_jobs
+               (correlation_id, identity_mode, origin, subscription_id, media_request_id,
+                media_type, tmdb_id, canonical_title, original_title, media_year, season_number,
+                start_episode_number, total_episode_count, organizer_task_index, strm_task_indexes_json,
+                auto_organize, auto_generate_strm, overwrite_existing, snapshot_id, stage, status,
+                error_code, error_message, attempts, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+        )
+        .bind(&job.correlation_id)
+        .bind(&job.identity_mode)
+        .bind(&job.origin)
+        .bind(job.subscription_id)
+        .bind(job.media_request_id)
+        .bind(&job.media_type)
+        .bind(job.tmdb_id)
+        .bind(&job.canonical_title)
+        .bind(&job.original_title)
+        .bind(job.media_year)
+        .bind(job.season_number)
+        .bind(job.start_episode_number)
+        .bind(job.total_episode_count)
+        .bind(job.organizer_task_index)
+        .bind(&job.strm_task_indexes_json)
+        .bind(job.auto_organize)
+        .bind(job.auto_generate_strm)
+        .bind(job.overwrite_existing)
+        .bind(job.snapshot_id)
+        .bind(&job.stage)
+        .bind(&job.status)
+        .bind(&job.error_code)
+        .bind(&job.error_message)
+        .bind(job.attempts)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(res.last_insert_rowid())
+    }
+
+    pub async fn list_media_pipeline_jobs(&self, limit: i64) -> Result<Vec<MediaPipelineJobRow>> {
+        sqlx::query_as("SELECT * FROM media_pipeline_jobs ORDER BY id DESC LIMIT ?")
+            .bind(limit.clamp(1, 500))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn get_media_pipeline_job(&self, id: i64) -> Result<Option<MediaPipelineJobRow>> {
+        sqlx::query_as("SELECT * FROM media_pipeline_jobs WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn update_media_pipeline_job_state(
+        &self,
+        id: i64,
+        stage: &str,
+        status: &str,
+        error_message: &str,
+        bump_attempt: bool,
+    ) -> Result<()> {
+        let now = now_iso();
+        sqlx::query(
+            r#"UPDATE media_pipeline_jobs
+               SET stage = ?, status = ?, error_message = ?,
+                   attempts = attempts + CASE WHEN ? THEN 1 ELSE 0 END,
+                   last_attempt_at = CASE WHEN ? THEN ? ELSE last_attempt_at END,
+                   updated_at = ?
+               WHERE id = ?"#,
+        )
+        .bind(stage)
+        .bind(status)
+        .bind(error_message)
+        .bind(bump_attempt)
+        .bind(bump_attempt)
+        .bind(&now)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn list_episode_plans(&self, limit: i64) -> Result<Vec<DownloadEpisodePlanRow>> {
+        sqlx::query_as("SELECT * FROM download_episode_plans ORDER BY id DESC LIMIT ?")
+            .bind(limit.clamp(1, 500))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn upsert_episode_plan(&self, plan: &DownloadEpisodePlanRow) -> Result<i64> {
+        let now = now_iso();
+        let res = sqlx::query(
+            r#"INSERT INTO download_episode_plans
+               (plan_key, subscription_id, attempt_id, pipeline_job_id, organizer_record_id,
+                tmdb_id, media_type, media_title, file_index, file_path, file_size,
+                source_season, source_episode, library_season, library_episode,
+                canonical_season, canonical_episode, selected, organize_status, target_path,
+                split_package_detected, split_package_reason, note, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(plan_key, file_path) DO UPDATE SET
+                 library_season = excluded.library_season,
+                 library_episode = excluded.library_episode,
+                 selected = excluded.selected,
+                 organize_status = excluded.organize_status,
+                 target_path = excluded.target_path,
+                 note = excluded.note,
+                 updated_at = excluded.updated_at"#,
+        )
+        .bind(&plan.plan_key)
+        .bind(plan.subscription_id)
+        .bind(plan.attempt_id)
+        .bind(plan.pipeline_job_id)
+        .bind(plan.organizer_record_id)
+        .bind(plan.tmdb_id)
+        .bind(&plan.media_type)
+        .bind(&plan.media_title)
+        .bind(plan.file_index)
+        .bind(&plan.file_path)
+        .bind(plan.file_size)
+        .bind(plan.source_season)
+        .bind(plan.source_episode)
+        .bind(plan.library_season)
+        .bind(plan.library_episode)
+        .bind(plan.canonical_season)
+        .bind(plan.canonical_episode)
+        .bind(plan.selected)
+        .bind(&plan.organize_status)
+        .bind(&plan.target_path)
+        .bind(plan.split_package_detected)
+        .bind(&plan.split_package_reason)
+        .bind(&plan.note)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(res.last_insert_rowid())
+    }
+
+    pub async fn patch_episode_plan(
+        &self,
+        plan_key: &str,
+        file_path: &str,
+        selected: bool,
+        library_season: i64,
+        library_episode: i64,
+        note: &str,
+    ) -> Result<u64> {
+        let now = now_iso();
+        let res = sqlx::query(
+            r#"UPDATE download_episode_plans
+               SET selected = ?, library_season = ?, library_episode = ?, note = ?, updated_at = ?
+               WHERE plan_key = ? AND file_path = ?"#,
+        )
+        .bind(selected)
+        .bind(library_season)
+        .bind(library_episode)
+        .bind(note)
+        .bind(&now)
+        .bind(plan_key)
+        .bind(file_path)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn delete_episode_plan(&self, plan_key: &str) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM download_episode_plans WHERE plan_key = ?")
+            .bind(plan_key)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    // -------------------------------------------------------------------------
+    // Subscription Rules, Smart Memory, Lifecycle & Claims
+    // -------------------------------------------------------------------------
+
+    pub async fn get_subscription(&self, id: i64) -> Result<Option<SubscriptionRow>> {
+        sqlx::query_as("SELECT * FROM subscriptions WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn update_subscription_status(&self, id: i64, status: &str) -> Result<()> {
+        let now = now_iso();
+        sqlx::query("UPDATE subscriptions SET status = ?, updated_at = ? WHERE id = ?")
+            .bind(status)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn delete_subscription(&self, id: i64) -> Result<u64> {
+        sqlx::query("DELETE FROM subscription_wanted_items WHERE subscription_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let res = sqlx::query("DELETE FROM subscriptions WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn apply_wanted_episode_floor(
+        &self,
+        subscription_id: i64,
+        season: i64,
+        min_episode: i64,
+    ) -> Result<u64> {
+        let now = now_iso();
+        let res = sqlx::query(
+            r#"UPDATE subscription_wanted_items
+               SET in_scope = 0, status = 'skipped', updated_at = ?
+               WHERE subscription_id = ? AND season_number = ? AND episode_number > 0 AND episode_number < ?"#,
+        )
+        .bind(&now)
+        .bind(subscription_id)
+        .bind(season)
+        .bind(min_episode)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn list_episode_claims(&self, limit: i64) -> Result<Vec<DownloadEpisodeClaimRow>> {
+        sqlx::query_as("SELECT * FROM download_episode_claims ORDER BY id DESC LIMIT ?")
+            .bind(limit.clamp(1, 500))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn release_episode_claim_by_id(&self, id: i64) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM download_episode_claims WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn list_subscription_rule_sets(&self) -> Result<Vec<SubscriptionRuleSetRow>> {
+        sqlx::query_as("SELECT * FROM subscription_rule_sets ORDER BY priority DESC, id ASC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn save_subscription_rule_set(&self, rule: &SubscriptionRuleSetRow) -> Result<i64> {
+        let now = now_iso();
+        if rule.id > 0 {
+            sqlx::query(
+                r#"UPDATE subscription_rule_sets
+                   SET name = ?, is_default = ?, priority = ?, match_rules_json = ?, spec_json = ?,
+                       upgrade_enabled = ?, upgrade_ladder_json = ?, cutoff_json = ?, updated_at = ?
+                   WHERE id = ?"#,
+            )
+            .bind(&rule.name)
+            .bind(rule.is_default)
+            .bind(rule.priority)
+            .bind(&rule.match_rules_json)
+            .bind(&rule.spec_json)
+            .bind(rule.upgrade_enabled)
+            .bind(&rule.upgrade_ladder_json)
+            .bind(&rule.cutoff_json)
+            .bind(&now)
+            .bind(rule.id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+            return Ok(rule.id);
+        }
+        let res = sqlx::query(
+            r#"INSERT INTO subscription_rule_sets
+               (name, is_default, priority, match_rules_json, spec_json, upgrade_enabled,
+                upgrade_ladder_json, cutoff_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(name) DO UPDATE SET
+                 is_default = excluded.is_default,
+                 priority = excluded.priority,
+                 match_rules_json = excluded.match_rules_json,
+                 spec_json = excluded.spec_json,
+                 upgrade_enabled = excluded.upgrade_enabled,
+                 upgrade_ladder_json = excluded.upgrade_ladder_json,
+                 cutoff_json = excluded.cutoff_json,
+                 updated_at = excluded.updated_at"#,
+        )
+        .bind(&rule.name)
+        .bind(rule.is_default)
+        .bind(rule.priority)
+        .bind(&rule.match_rules_json)
+        .bind(&rule.spec_json)
+        .bind(rule.upgrade_enabled)
+        .bind(&rule.upgrade_ladder_json)
+        .bind(&rule.cutoff_json)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(res.last_insert_rowid())
+    }
+
+    pub async fn delete_subscription_rule_set(&self, id: i64) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM subscription_rule_sets WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn get_smart_memory(&self) -> Result<SmartSubscriptionMemoryRow> {
+        let row: Option<SmartSubscriptionMemoryRow> =
+            sqlx::query_as("SELECT * FROM smart_subscription_memory WHERE id = 1")
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+        if let Some(r) = row {
+            return Ok(r);
+        }
+        let now = now_iso();
+        sqlx::query(
+            "INSERT OR IGNORE INTO smart_subscription_memory (id, created_at, updated_at) VALUES (1, ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        sqlx::query_as("SELECT * FROM smart_subscription_memory WHERE id = 1")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn update_smart_memory(
+        &self,
+        watchable_languages_json: &str,
+        defaults_json: &str,
+        habits_json: &str,
+    ) -> Result<SmartSubscriptionMemoryRow> {
+        let _ = self.get_smart_memory().await?;
+        let now = now_iso();
+        sqlx::query(
+            r#"UPDATE smart_subscription_memory
+               SET watchable_languages_json = ?, defaults_json = ?, habits_json = ?,
+                   revision = revision + 1, updated_at = ?
+               WHERE id = 1"#,
+        )
+        .bind(watchable_languages_json)
+        .bind(defaults_json)
+        .bind(habits_json)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        self.get_smart_memory().await
+    }
+
+    // -------------------------------------------------------------------------
+    // User Preferences, HexPool Admin & Custom PT Adapters
+    // -------------------------------------------------------------------------
+
+    pub async fn list_user_preferences(&self, user_key: &str) -> Result<Vec<UserPreferenceRow>> {
+        sqlx::query_as("SELECT * FROM user_preferences WHERE user_key = ? ORDER BY pref_key ASC")
+            .bind(user_key)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn get_user_preference(
+        &self,
+        user_key: &str,
+        pref_key: &str,
+    ) -> Result<Option<UserPreferenceRow>> {
+        sqlx::query_as("SELECT * FROM user_preferences WHERE user_key = ? AND pref_key = ?")
+            .bind(user_key)
+            .bind(pref_key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn put_user_preference(
+        &self,
+        user_key: &str,
+        pref_key: &str,
+        value_json: &str,
+    ) -> Result<()> {
+        let now = now_iso();
+        sqlx::query(
+            r#"INSERT INTO user_preferences (user_key, pref_key, value_json, updated_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(user_key, pref_key) DO UPDATE SET
+                 value_json = excluded.value_json,
+                 updated_at = excluded.updated_at"#,
+        )
+        .bind(user_key)
+        .bind(pref_key)
+        .bind(value_json)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn delete_user_preference(&self, user_key: &str, pref_key: &str) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM user_preferences WHERE user_key = ? AND pref_key = ?")
+            .bind(user_key)
+            .bind(pref_key)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn list_hexpool_published(&self, limit: i64) -> Result<Vec<HexPoolPublishedFileRow>> {
+        sqlx::query_as("SELECT * FROM hexpool_published_files ORDER BY id DESC LIMIT ?")
+            .bind(limit.clamp(1, 500))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn toggle_hexpool_published(&self, id: i64, enabled: bool) -> Result<()> {
+        let now = now_iso();
+        sqlx::query(
+            "UPDATE hexpool_published_files SET enabled = ?, user_disabled = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(enabled)
+        .bind(!enabled)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn delete_hexpool_published(&self, id: i64) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM hexpool_published_files WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn list_custom_pt_adapters(&self) -> Result<Vec<CustomPtAdapterRow>> {
+        sqlx::query_as("SELECT * FROM custom_pt_site_adapters ORDER BY name ASC, id ASC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn upsert_custom_pt_adapter(&self, row: &CustomPtAdapterRow) -> Result<()> {
+        let now = now_iso();
+        sqlx::query(
+            r#"INSERT INTO custom_pt_site_adapters
+               (id, name, version, description, enabled, package_json, previous_package_json,
+                previous_version, settings_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 previous_package_json = custom_pt_site_adapters.package_json,
+                 previous_version = custom_pt_site_adapters.version,
+                 name = excluded.name,
+                 version = excluded.version,
+                 description = excluded.description,
+                 enabled = excluded.enabled,
+                 package_json = excluded.package_json,
+                 settings_json = excluded.settings_json,
+                 updated_at = excluded.updated_at"#,
+        )
+        .bind(&row.id)
+        .bind(&row.name)
+        .bind(&row.version)
+        .bind(&row.description)
+        .bind(row.enabled)
+        .bind(&row.package_json)
+        .bind(&row.previous_package_json)
+        .bind(&row.previous_version)
+        .bind(&row.settings_json)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn set_custom_pt_adapter_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        let now = now_iso();
+        sqlx::query("UPDATE custom_pt_site_adapters SET enabled = ?, updated_at = ? WHERE id = ?")
+            .bind(enabled)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn rollback_custom_pt_adapter(&self, id: &str) -> Result<bool> {
+        let row: Option<CustomPtAdapterRow> =
+            sqlx::query_as("SELECT * FROM custom_pt_site_adapters WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+        let Some(r) = row else {
+            return Ok(false);
+        };
+        if r.previous_package_json.trim().is_empty() {
+            return Ok(false);
+        }
+        let now = now_iso();
+        sqlx::query(
+            r#"UPDATE custom_pt_site_adapters
+               SET package_json = previous_package_json, version = previous_version,
+                   previous_package_json = '', previous_version = '', updated_at = ?
+               WHERE id = ?"#,
+        )
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(true)
+    }
+
+    pub async fn delete_custom_pt_adapter(&self, id: &str) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM custom_pt_site_adapters WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
 }

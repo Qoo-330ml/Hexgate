@@ -333,3 +333,115 @@ pub struct ApiRequestLogEntry {
     pub client_ip: String,
     pub extra: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct MediaPipelineJobRow {
+    pub id: i64,
+    pub correlation_id: String,
+    pub identity_mode: String,
+    pub origin: String,
+    pub subscription_id: i64,
+    pub media_request_id: i64,
+    pub media_type: String,
+    pub tmdb_id: i64,
+    pub canonical_title: String,
+    pub original_title: String,
+    pub media_year: i64,
+    pub season_number: Option<i64>,
+    pub start_episode_number: i64,
+    pub total_episode_count: i64,
+    pub organizer_task_index: i64,
+    pub strm_task_indexes_json: String,
+    pub auto_organize: bool,
+    pub auto_generate_strm: bool,
+    pub overwrite_existing: bool,
+    pub snapshot_id: i64,
+    pub stage: String,
+    pub status: String,
+    pub error_code: String,
+    pub error_message: String,
+    pub attempts: i64,
+    pub last_attempt_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct DownloadEpisodePlanRow {
+    pub id: i64,
+    pub plan_key: String,
+    pub subscription_id: Option<i64>,
+    pub attempt_id: Option<i64>,
+    pub pipeline_job_id: Option<i64>,
+    pub organizer_record_id: Option<i64>,
+    pub tmdb_id: i64,
+    pub media_type: String,
+    pub media_title: String,
+    pub file_index: i64,
+    pub file_path: String,
+    pub file_size: i64,
+    pub source_season: i64,
+    pub source_episode: i64,
+    pub library_season: i64,
+    pub library_episode: i64,
+    pub canonical_season: i64,
+    pub canonical_episode: i64,
+    pub selected: bool,
+    pub organize_status: String,
+    pub target_path: String,
+    pub split_package_detected: bool,
+    pub split_package_reason: String,
+    pub note: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SubscriptionRuleSetRow {
+    pub id: i64,
+    pub name: String,
+    pub is_default: bool,
+    pub priority: i64,
+    pub match_rules_json: String,
+    pub spec_json: String,
+    pub upgrade_enabled: bool,
+    pub upgrade_ladder_json: String,
+    pub cutoff_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SmartSubscriptionMemoryRow {
+    pub id: i64,
+    pub watchable_languages_json: String,
+    pub defaults_json: String,
+    pub habits_json: String,
+    pub revision: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct UserPreferenceRow {
+    pub id: i64,
+    pub user_key: String,
+    pub pref_key: String,
+    pub value_json: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct CustomPtAdapterRow {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub enabled: bool,
+    pub package_json: String,
+    pub previous_package_json: String,
+    pub previous_version: String,
+    pub settings_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+}

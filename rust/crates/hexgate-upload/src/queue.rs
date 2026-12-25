@@ -12,6 +12,65 @@ use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadFilterRules {
+    pub ignore_extensions: Vec<String>,
+    pub ignore_substrings: Vec<String>,
+    pub allowed_extensions: Vec<String>,
+}
+
+impl Default for UploadFilterRules {
+    fn default() -> Self {
+        Self {
+            ignore_extensions: vec![
+                ".part".into(),
+                ".!qb".into(),
+                ".crdownload".into(),
+                ".tmp".into(),
+                ".downloading".into(),
+            ],
+            ignore_substrings: vec!["@eadir".into(), ".ds_store".into(), "thumbs.db".into()],
+            allowed_extensions: vec![],
+        }
+    }
+}
+
+impl UploadFilterRules {
+    pub fn should_ignore_file(&self, path: &Path) -> bool {
+        let lower_full = path.to_string_lossy().to_ascii_lowercase();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if file_name.is_empty() || file_name.starts_with('.') {
+            return true;
+        }
+        let lower_name = file_name.to_ascii_lowercase();
+        for sub in &self.ignore_substrings {
+            let s = sub.trim().to_ascii_lowercase();
+            if !s.is_empty() && (lower_full.contains(&s) || lower_name.contains(&s)) {
+                return true;
+            }
+        }
+        for ext in &self.ignore_extensions {
+            let e = ext.trim().to_ascii_lowercase();
+            if !e.is_empty() && lower_name.ends_with(&e) {
+                return true;
+            }
+        }
+        if !self.allowed_extensions.is_empty() {
+            let allowed = self.allowed_extensions.iter().any(|ext| {
+                let e = ext.trim().to_ascii_lowercase();
+                !e.is_empty() && lower_name.ends_with(&e)
+            });
+            if !allowed {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadJobResult {
     pub local_path: String,
     pub remote_path: String,
@@ -30,6 +89,7 @@ pub struct UploadTaskSummary {
     pub uploaded_oss: usize,
     pub skipped_existing: usize,
     pub skipped_too_small: usize,
+    pub skipped_ignored: usize,
     pub failed: usize,
     pub errors: Vec<String>,
 }
@@ -40,6 +100,7 @@ pub struct UploadQueue {
     store: Store,
     events: EventBus,
     semaphore: Arc<Semaphore>,
+    filters: UploadFilterRules,
 }
 
 impl UploadQueue {
@@ -48,7 +109,13 @@ impl UploadQueue {
             store,
             events,
             semaphore: Arc::new(Semaphore::new(concurrency.max(1))),
+            filters: UploadFilterRules::default(),
         }
+    }
+
+    pub fn with_filter_rules(mut self, filters: UploadFilterRules) -> Self {
+        self.filters = filters;
+        self
     }
 
     /// Scan `task.local_dir` recursively and upload all eligible files to `task.remote_dir`.
@@ -81,6 +148,10 @@ impl UploadQueue {
         let mut remote_files_cache: HashMap<String, HashMap<String, i64>> = HashMap::new();
 
         for local_file in files {
+            if self.filters.should_ignore_file(&local_file) {
+                summary.skipped_ignored += 1;
+                continue;
+            }
             let meta = match fs::metadata(&local_file).await {
                 Ok(m) => m,
                 Err(e) => {
@@ -235,10 +306,202 @@ impl UploadQueue {
             rapid = summary.uploaded_rapid,
             oss = summary.uploaded_oss,
             skipped = summary.skipped_existing,
+            ignored = summary.skipped_ignored,
             failed = summary.failed,
             "upload task completed"
         );
         Ok(summary)
+    }
+
+    /// Stream a single newly-settled file from `DirectoryWatcher` directly into remote storage.
+    pub async fn upload_single_file(
+        &self,
+        driver: Arc<dyn StorageDriver>,
+        task: &UploadTaskConfig,
+        local_file: &Path,
+        binding_generation: i64,
+    ) -> Result<UploadJobResult> {
+        if self.filters.should_ignore_file(local_file) {
+            return Err(HexError::InvalidInput(format!(
+                "file ignored by upload filter rules: {}",
+                local_file.display()
+            )));
+        }
+        let meta = fs::metadata(local_file).await?;
+        let min_bytes = task.min_size_mb * 1024 * 1024;
+        if meta.len() < min_bytes {
+            return Err(HexError::InvalidInput(format!(
+                "file smaller than min_size_mb ({} < {})",
+                meta.len(),
+                min_bytes
+            )));
+        }
+        let local_root = PathBuf::from(&task.local_dir);
+        let file_name = local_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| HexError::InvalidInput("invalid local file name".into()))?
+            .to_owned();
+        let rel_parent = local_file
+            .strip_prefix(&local_root)
+            .ok()
+            .and_then(|r| r.parent())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let remote_base = normalize_cloud_path(&task.remote_dir);
+        let remote_dir_path = if rel_parent.is_empty() {
+            remote_base
+        } else {
+            normalize_cloud_path(&format!("{remote_base}/{rel_parent}"))
+        };
+        let remote_full_path = normalize_cloud_path(&format!("{remote_dir_path}/{file_name}"));
+        let mut dir_cache = HashMap::new();
+        let remote_dir_id = ensure_remote_dir(&driver, &mut dir_cache, &remote_dir_path).await?;
+
+        if let Ok(entries) = driver.list_dir(&remote_dir_id).await {
+            if entries
+                .iter()
+                .any(|e| !e.is_dir && e.name == file_name && e.size == meta.len() as i64)
+            {
+                let deleted_local = if task.delete_after_upload {
+                    fs::remove_file(local_file).await.is_ok()
+                } else {
+                    false
+                };
+                return Ok(UploadJobResult {
+                    local_path: local_file.to_string_lossy().into_owned(),
+                    remote_path: remote_full_path,
+                    file_size: meta.len() as i64,
+                    rapid: true,
+                    skipped_existing: true,
+                    deleted_local,
+                    sha1: String::new(),
+                });
+            }
+        }
+
+        let _permit = self
+            .semaphore
+            .acquire()
+            .await
+            .map_err(|_| HexError::Other("upload semaphore closed".into()))?;
+        let outcome = driver
+            .upload_file(local_file, &remote_dir_id, &file_name)
+            .await?;
+        let upload_type = if outcome.rapid { "rapid" } else { "oss" };
+        let _ = self
+            .store
+            .insert_upload_record(&UploadRecordRow {
+                id: 0,
+                task_name: task.name.clone(),
+                driver_name: driver.account_name().to_owned(),
+                binding_generation,
+                file_name: file_name.clone(),
+                file_path: local_file.to_string_lossy().into_owned(),
+                remote_path: remote_full_path.clone(),
+                file_size: outcome.file_size,
+                sha1: outcome.sha1.clone(),
+                ed2k: String::new(),
+                status: "completed".into(),
+                upload_type: upload_type.into(),
+                message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await;
+        let deleted_local = if task.delete_after_upload {
+            fs::remove_file(local_file).await.is_ok()
+        } else {
+            false
+        };
+        Ok(UploadJobResult {
+            local_path: local_file.to_string_lossy().into_owned(),
+            remote_path: remote_full_path,
+            file_size: outcome.file_size,
+            rapid: outcome.rapid,
+            skipped_existing: false,
+            deleted_local,
+            sha1: outcome.sha1,
+        })
+    }
+
+    /// Retry a previously failed `upload_records` entry by ID.
+    pub async fn retry_record(
+        &self,
+        driver: Arc<dyn StorageDriver>,
+        record_id: i64,
+    ) -> Result<UploadJobResult> {
+        let rec = self
+            .store
+            .get_upload_record(record_id)
+            .await?
+            .ok_or_else(|| HexError::NotFound(format!("upload record {record_id} not found")))?;
+        let local_path = PathBuf::from(&rec.file_path);
+        if !local_path.exists() {
+            let msg = format!("local file no longer exists: {}", local_path.display());
+            let _ = self
+                .store
+                .update_upload_record_status(record_id, "failed", "", "", &msg)
+                .await;
+            return Err(HexError::NotFound(msg));
+        }
+
+        let remote_norm = normalize_cloud_path(&rec.remote_path);
+        let remote_dir_path = Path::new(&remote_norm)
+            .parent()
+            .map(|p| normalize_cloud_path(&p.to_string_lossy()))
+            .unwrap_or_else(|| "/".into());
+        let file_name = if rec.file_name.trim().is_empty() {
+            local_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_owned()
+        } else {
+            rec.file_name.clone()
+        };
+
+        let mut dir_cache = HashMap::new();
+        let remote_dir_id = ensure_remote_dir(&driver, &mut dir_cache, &remote_dir_path).await?;
+        let _permit = self
+            .semaphore
+            .acquire()
+            .await
+            .map_err(|_| HexError::Other("upload semaphore closed".into()))?;
+
+        match driver
+            .upload_file(&local_path, &remote_dir_id, &file_name)
+            .await
+        {
+            Ok(outcome) => {
+                let upload_type = if outcome.rapid { "rapid" } else { "oss" };
+                self.store
+                    .update_upload_record_status(
+                        record_id,
+                        "completed",
+                        upload_type,
+                        &outcome.sha1,
+                        "retried ok",
+                    )
+                    .await?;
+                Ok(UploadJobResult {
+                    local_path: rec.file_path,
+                    remote_path: rec.remote_path,
+                    file_size: outcome.file_size,
+                    rapid: outcome.rapid,
+                    skipped_existing: false,
+                    deleted_local: false,
+                    sha1: outcome.sha1,
+                })
+            }
+            Err(e) => {
+                let _ = self
+                    .store
+                    .update_upload_record_status(record_id, "failed", "", "", &e.to_string())
+                    .await;
+                Err(e)
+            }
+        }
     }
 }
 
@@ -406,5 +669,53 @@ mod tests {
         let recs = db.store().list_upload_records(10).await.unwrap();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].upload_type, "rapid");
+    }
+
+    #[tokio::test]
+    async fn ignores_temp_extensions_and_retries_failed_record() {
+        let rules = UploadFilterRules::default();
+        assert!(rules.should_ignore_file(Path::new("/downloads/movie.mkv.!qb")));
+        assert!(rules.should_ignore_file(Path::new("/downloads/temp.part")));
+        assert!(rules.should_ignore_file(Path::new("/downloads/@eaDir/thumb.jpg")));
+        assert!(!rules.should_ignore_file(Path::new("/downloads/movie.mkv")));
+
+        let db = Database::open_in_memory().await.unwrap();
+        let queue = UploadQueue::new(db.store().clone(), EventBus::new(16), 2);
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("retry_me.mkv");
+        tokio::fs::write(&file, b"retry payload").await.unwrap();
+
+        let rec_id = db
+            .store()
+            .insert_upload_record(&UploadRecordRow {
+                id: 0,
+                task_name: "inbox".into(),
+                driver_name: "mock115".into(),
+                binding_generation: 1,
+                file_name: "retry_me.mkv".into(),
+                file_path: file.to_string_lossy().into_owned(),
+                remote_path: "/Uploads/retry_me.mkv".into(),
+                file_size: 13,
+                sha1: String::new(),
+                ed2k: String::new(),
+                status: "failed".into(),
+                upload_type: String::new(),
+                message: "transient network error".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let driver = Arc::new(MockUploadDriver {
+            uploads: AtomicUsize::new(0),
+        });
+        let res = queue.retry_record(driver.clone(), rec_id).await.unwrap();
+        assert!(res.rapid);
+        assert_eq!(driver.uploads.load(Ordering::SeqCst), 1);
+
+        let updated = db.store().get_upload_record(rec_id).await.unwrap().unwrap();
+        assert_eq!(updated.status, "completed");
+        assert_eq!(updated.upload_type, "rapid");
     }
 }

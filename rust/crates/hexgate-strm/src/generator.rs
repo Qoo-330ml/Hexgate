@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tracing::{info, warn};
 
+use crate::baseline::{save_baseline_snapshot, BaselineSnapshot, ObservedFile};
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StrmRunReport {
     pub task_name: String,
@@ -23,6 +25,7 @@ pub struct StrmRunReport {
     pub orphans_deleted: usize,
     pub orphan_guard_triggered: bool,
     pub pickcodes_cached: usize,
+    pub observed_files: Vec<ObservedFile>,
     pub errors: Vec<String>,
 }
 
@@ -32,6 +35,7 @@ pub struct StrmGenerator {
     events: EventBus,
     http: reqwest::Client,
     write_concurrency: usize,
+    skip_existing: bool,
 }
 
 impl StrmGenerator {
@@ -45,11 +49,18 @@ impl StrmGenerator {
             events,
             http,
             write_concurrency: 16,
+            skip_existing: false,
         }
     }
 
     pub fn with_concurrency(mut self, concurrency: usize) -> Self {
         self.write_concurrency = concurrency.max(1);
+        self
+    }
+
+    /// When `true`, existing `.strm` files on disk are never overwritten (conflict_mode = skip).
+    pub fn with_skip_existing(mut self, skip_existing: bool) -> Self {
+        self.skip_existing = skip_existing;
         self
     }
 
@@ -138,6 +149,14 @@ impl StrmGenerator {
                 let out_path = safe_output_path(&output_root, &stripped, Some(".strm"));
                 let content = render_strm_content(&f, global_cfg, task);
                 expected_strm_paths.insert(out_path.clone());
+                report.observed_files.push(ObservedFile {
+                    file_id: f.id.clone(),
+                    path: f.path.clone(),
+                    name: f.name.clone(),
+                    size: f.size,
+                    sha1: f.sha1.clone(),
+                    pick_code: f.pick_code.clone(),
+                });
                 strm_jobs.push((out_path, content));
             } else if task.download_metadata && meta_exts.contains(&ext) {
                 let out_path = safe_output_path(&output_root, &stripped, None);
@@ -145,9 +164,12 @@ impl StrmGenerator {
             }
         }
 
-        // 3. Concurrent bounded STRM writes (skip unchanged files to avoid SSD churn)
+        // 3. Concurrent bounded STRM writes (skip unchanged or existing files to avoid SSD churn)
+        let skip_existing = self.skip_existing;
         let write_results: Vec<std::result::Result<bool, String>> = stream::iter(strm_jobs)
-            .map(|(path, content)| async move { write_strm_if_changed(&path, &content).await })
+            .map(|(path, content)| async move {
+                write_strm_with_mode(&path, &content, skip_existing).await
+            })
             .buffer_unordered(self.write_concurrency)
             .collect()
             .await;
@@ -207,6 +229,26 @@ impl StrmGenerator {
         }
 
         let processed = (report.strm_written + report.strm_unchanged) as i64;
+        if !task.name.trim().is_empty() {
+            let snapshot = BaselineSnapshot {
+                task_key: task.name.clone(),
+                root_path: root_path.clone(),
+                cursor: chrono::Utc::now().timestamp().to_string(),
+                files: report.observed_files.clone(),
+            };
+            if let Err(e) = save_baseline_snapshot(
+                &self.store,
+                driver.account_name(),
+                &task.output_dir,
+                binding_generation,
+                &root_dir.id,
+                &snapshot,
+            )
+            .await
+            {
+                warn!(task = %task.name, error = %e, "failed to persist STRM baseline snapshot");
+            }
+        }
         let err_summary = if report.errors.is_empty() {
             String::new()
         } else {
@@ -324,7 +366,14 @@ pub fn replace_ext_with_strm(rel_path: &str) -> String {
     }
 }
 
-async fn write_strm_if_changed(path: &Path, content: &str) -> std::result::Result<bool, String> {
+async fn write_strm_with_mode(
+    path: &Path,
+    content: &str,
+    skip_existing: bool,
+) -> std::result::Result<bool, String> {
+    if skip_existing && fs::try_exists(path).await.unwrap_or(false) {
+        return Ok(false);
+    }
     if let Ok(existing) = fs::read_to_string(path).await {
         if existing == content {
             return Ok(false);
@@ -484,7 +533,15 @@ mod tests {
         assert_eq!(r1.strm_written, 1);
         assert_eq!(r1.orphans_deleted, 1);
         assert_eq!(r1.pickcodes_cached, 1);
+        assert_eq!(r1.observed_files.len(), 1);
+        assert_eq!(r1.observed_files[0].pick_code, "pc_inc123");
         assert!(!orphan.exists());
+
+        let snap = crate::baseline::load_baseline_snapshot(&db.store(), "movies")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.files.len(), 1);
 
         let expected = tmp.path().join("Movies/Inception (2010).strm");
         let content = tokio::fs::read_to_string(&expected).await.unwrap();
@@ -494,8 +551,16 @@ mod tests {
         );
 
         // Second run skips unchanged file
-        let r2 = generator.run_task(driver, &global, &task, 1).await.unwrap();
+        let r2 = generator.run_task(driver.clone(), &global, &task, 1).await.unwrap();
         assert_eq!(r2.strm_written, 0);
         assert_eq!(r2.strm_unchanged, 1);
+
+        // skip_existing mode preserves manually customized strm content
+        tokio::fs::write(&expected, "custom-url").await.unwrap();
+        let skip_gen = generator.with_skip_existing(true);
+        let r3 = skip_gen.run_task(driver, &global, &task, 1).await.unwrap();
+        assert_eq!(r3.strm_written, 0);
+        assert_eq!(r3.strm_unchanged, 1);
+        assert_eq!(tokio::fs::read_to_string(&expected).await.unwrap(), "custom-url");
     }
 }

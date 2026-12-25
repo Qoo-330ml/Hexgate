@@ -3,9 +3,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use hexgate_core::{
-    normalize_cloud_path, EventBus, OrganizerConfig, Result, StorageDriver, VfsFile,
+    normalize_cloud_path, EventBus, HexError, OrganizerConfig, Result, StorageDriver, VfsFile,
 };
-use hexgate_db::{OrganizerRecordRow, Store};
+use hexgate_db::{DownloadEpisodePlanRow, MediaPipelineJobRow, OrganizerRecordRow, Store};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
@@ -270,6 +270,442 @@ impl OrganizerEngine {
             "organizer run completed"
         );
         Ok(report)
+    }
+
+    /// Persist a manual TMDB match correction so future runs remember the human override.
+    pub async fn save_manual_correction(
+        &self,
+        raw_title: &str,
+        year: i64,
+        media_type: &str,
+        bad_tmdb_id: i64,
+        corrected_tmdb_id: i64,
+        corrected_title: &str,
+    ) -> Result<i64> {
+        self.store
+            .upsert_organizer_correction(
+                raw_title,
+                year,
+                media_type,
+                bad_tmdb_id,
+                corrected_tmdb_id,
+                corrected_title,
+            )
+            .await
+    }
+
+    /// Generate and persist a download episode plan preview for a set of files.
+    pub async fn preview_episode_plan(
+        &self,
+        plan_key: &str,
+        media_title: &str,
+        tmdb_id: i64,
+        media_type: &str,
+        files: &[(String, i64)],
+    ) -> Result<Vec<DownloadEpisodePlanRow>> {
+        let mut plans = Vec::with_capacity(files.len());
+        let base_dir = if media_type.eq_ignore_ascii_case("tv") {
+            if self.cfg.tv_target_dir.is_empty() {
+                "/Media/TV"
+            } else {
+                self.cfg.tv_target_dir.as_str()
+            }
+        } else if self.cfg.movie_target_dir.is_empty() {
+            "/Media/Movies"
+        } else {
+            self.cfg.movie_target_dir.as_str()
+        };
+        let template = if media_type.eq_ignore_ascii_case("tv") {
+            self.cfg.tv_template.as_str()
+        } else {
+            self.cfg.movie_template.as_str()
+        };
+
+        for (idx, (file_path, file_size)) in files.iter().enumerate() {
+            let fname = Path::new(file_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(file_path.as_str());
+            let parsed = parse_media_filename(fname);
+            let tmdb_hint = TmdbMatch {
+                tmdb_id,
+                title: media_title.to_owned(),
+                original_title: media_title.to_owned(),
+                year: parsed.year,
+                media_type: media_type.to_owned(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+            };
+            let target_path = render_target_path(base_dir, template, &parsed, Some(&tmdb_hint));
+            let s = parsed.season.unwrap_or(1) as i64;
+            let e = parsed.episode.unwrap_or((idx + 1) as i32) as i64;
+            let row = DownloadEpisodePlanRow {
+                id: 0,
+                plan_key: plan_key.to_owned(),
+                subscription_id: None,
+                attempt_id: None,
+                pipeline_job_id: None,
+                organizer_record_id: None,
+                tmdb_id,
+                media_type: media_type.to_owned(),
+                media_title: media_title.to_owned(),
+                file_index: idx as i64,
+                file_path: file_path.clone(),
+                file_size: *file_size,
+                source_season: s,
+                source_episode: e,
+                library_season: s,
+                library_episode: e,
+                canonical_season: s,
+                canonical_episode: e,
+                selected: true,
+                organize_status: "planned".into(),
+                target_path,
+                split_package_detected: false,
+                split_package_reason: String::new(),
+                note: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            };
+            let id = self.store.upsert_episode_plan(&row).await?;
+            let mut saved = row;
+            saved.id = id;
+            plans.push(saved);
+        }
+        Ok(plans)
+    }
+
+    /// Manually reorganize an existing `organizer_records` entry with a corrected TMDB identity & episode.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reorganize_record(
+        &self,
+        driver: Arc<dyn StorageDriver>,
+        record_id: i64,
+        corrected_tmdb_id: i64,
+        corrected_title: &str,
+        season: Option<i32>,
+        episode: Option<i32>,
+    ) -> Result<String> {
+        let rec = self
+            .store
+            .get_organizer_record(record_id)
+            .await?
+            .ok_or_else(|| HexError::NotFound(format!("organizer record {record_id} not found")))?;
+
+        let mut parsed = parse_media_filename(&rec.original_name);
+        if let Some(s) = season {
+            parsed.season = Some(s);
+            parsed.kind = Some(MediaKind::Tv);
+        }
+        if let Some(e) = episode {
+            parsed.episode = Some(e);
+            parsed.kind = Some(MediaKind::Tv);
+        }
+        let media_type = if parsed.kind == Some(MediaKind::Tv) || rec.media_type == "tv" {
+            "tv"
+        } else {
+            "movie"
+        };
+        let tmdb_match = TmdbMatch {
+            tmdb_id: corrected_tmdb_id,
+            title: corrected_title.to_owned(),
+            original_title: corrected_title.to_owned(),
+            year: if rec.tmdb_year > 0 {
+                Some(rec.tmdb_year as i32)
+            } else {
+                parsed.year
+            },
+            media_type: media_type.to_owned(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+        };
+        let (base_dir, template) = if media_type == "tv" {
+            (
+                if self.cfg.tv_target_dir.is_empty() {
+                    "/Media/TV"
+                } else {
+                    self.cfg.tv_target_dir.as_str()
+                },
+                self.cfg.tv_template.as_str(),
+            )
+        } else {
+            (
+                if self.cfg.movie_target_dir.is_empty() {
+                    "/Media/Movies"
+                } else {
+                    self.cfg.movie_target_dir.as_str()
+                },
+                self.cfg.movie_template.as_str(),
+            )
+        };
+
+        let new_target = render_target_path(base_dir, template, &parsed, Some(&tmdb_match));
+        let new_dir = Path::new(&new_target)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/".into());
+        let new_name = Path::new(&new_target)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| rec.target_name.clone());
+
+        if !rec.remote_file_id.is_empty() {
+            let mut dir_cache = HashMap::new();
+            let dst_dir_id = ensure_cloud_dir(&driver, &mut dir_cache, &new_dir).await?;
+            driver
+                .move_files(&dst_dir_id, std::slice::from_ref(&rec.remote_file_id))
+                .await?;
+            if new_name != rec.target_name {
+                let mut rename_map = HashMap::new();
+                rename_map.insert(rec.remote_file_id.clone(), new_name.clone());
+                driver.batch_rename(&rename_map).await?;
+            }
+        }
+
+        self.store
+            .update_organizer_record_reorganized(
+                record_id,
+                &new_target,
+                &new_name,
+                &new_target,
+                corrected_tmdb_id,
+                corrected_title,
+                parsed.season.unwrap_or(0) as i64,
+                parsed.episode.unwrap_or(0) as i64,
+                "succeeded",
+                "reorganized manually",
+            )
+            .await?;
+
+        let _ = self
+            .save_manual_correction(
+                &parsed.title,
+                rec.tmdb_year,
+                media_type,
+                rec.tmdb_id,
+                corrected_tmdb_id,
+                corrected_title,
+            )
+            .await;
+
+        Ok(new_target)
+    }
+
+    pub async fn create_pipeline_job(&self, job: &MediaPipelineJobRow) -> Result<i64> {
+        self.store.create_media_pipeline_job(job).await
+    }
+
+    pub async fn retry_pipeline_job(&self, job_id: i64) -> Result<()> {
+        self.store
+            .update_media_pipeline_job_state(job_id, "organize", "queued", "", true)
+            .await
+    }
+
+    pub async fn release_pipeline_job(&self, job_id: i64) -> Result<()> {
+        self.store
+            .update_media_pipeline_job_state(job_id, "released", "completed", "released by user", false)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use hexgate_core::{BehaviorEvent, DownloadInfo, SpaceInfo, UploadOutcome, VfsKind};
+    use hexgate_db::Database;
+    use std::sync::Mutex;
+
+    struct MockOrgDriver {
+        moves: Mutex<Vec<(String, Vec<String>)>>,
+        renames: Mutex<HashMap<String, String>>,
+    }
+
+    #[async_trait]
+    impl StorageDriver for MockOrgDriver {
+        fn kind(&self) -> VfsKind {
+            VfsKind::P115
+        }
+        fn account_name(&self) -> &str {
+            "mock115"
+        }
+        async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+            Ok(VfsFile {
+                id: format!("dir:{path}"),
+                name: "dir".into(),
+                path: path.into(),
+                is_dir: true,
+                ..Default::default()
+            })
+        }
+        async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+            Ok(vec![])
+        }
+        async fn list_flat_tree(&self, _d: &str, _r: &str, _t: Option<u8>) -> Result<Vec<VfsFile>> {
+            Ok(vec![])
+        }
+        async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+            unreachable!()
+        }
+        async fn mkdir(&self, _p: &str, n: &str) -> Result<String> {
+            Ok(format!("dir:{n}"))
+        }
+        async fn move_files(&self, d: &str, ids: &[String]) -> Result<()> {
+            self.moves.lock().unwrap().push((d.to_owned(), ids.to_vec()));
+            Ok(())
+        }
+        async fn batch_rename(&self, r: &HashMap<String, String>) -> Result<()> {
+            self.renames.lock().unwrap().extend(r.clone());
+            Ok(())
+        }
+        async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+            Ok(())
+        }
+        async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+            unreachable!()
+        }
+        async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+            Ok(vec![])
+        }
+        async fn space_info(&self) -> Result<SpaceInfo> {
+            Ok(SpaceInfo::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn previews_episode_plans_reorganizes_with_correction_memory_and_manages_pipelines() {
+        let db = Database::open_in_memory().await.unwrap();
+        let engine = OrganizerEngine::new(
+            db.store().clone(),
+            EventBus::new(16),
+            OrganizerConfig::default(),
+        );
+
+        let plans = engine
+            .preview_episode_plan(
+                "plan-sev-s02",
+                "Severance",
+                95396,
+                "tv",
+                &[
+                    ("/downloads/Severance.S02E01.2160p.mkv".into(), 3_000_000_000),
+                    ("/downloads/Severance.S02E02.2160p.mkv".into(), 3_200_000_000),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].library_episode, 1);
+
+        let patched = db
+            .store()
+            .patch_episode_plan(
+                "plan-sev-s02",
+                "/downloads/Severance.S02E02.2160p.mkv",
+                false,
+                2,
+                3,
+                "remap ep",
+            )
+            .await
+            .unwrap();
+        assert_eq!(patched, 1);
+
+        let rec_id = db
+            .store()
+            .insert_organizer_record(&OrganizerRecordRow {
+                id: 0,
+                pipeline_job_id: 0,
+                task_index: 0,
+                task_name: "default".into(),
+                media_type: "movie".into(),
+                status: "succeeded".into(),
+                original_name: "Wrong.Name.2020.1080p.mkv".into(),
+                original_path: "/Inbox/Wrong.Name.2020.1080p.mkv".into(),
+                current_path: "/Media/Movies/Wrong Name (2020)/Wrong Name (2020).mkv".into(),
+                remote_file_id: "fid-99".into(),
+                pick_code: "pc99".into(),
+                sha1: "SHA".into(),
+                file_size: 1234,
+                target_name: "Wrong Name (2020).mkv".into(),
+                target_path: "/Media/Movies/Wrong Name (2020)/Wrong Name (2020).mkv".into(),
+                tmdb_id: 111,
+                tmdb_title: "Wrong Name".into(),
+                tmdb_year: 2020,
+                season: 0,
+                episode: 0,
+                quality: "1080p".into(),
+                source: String::new(),
+                video_codec: String::new(),
+                message: String::new(),
+                manual_override: false,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let driver = Arc::new(MockOrgDriver {
+            moves: Mutex::new(vec![]),
+            renames: Mutex::new(HashMap::new()),
+        });
+        let new_path = engine
+            .reorganize_record(driver.clone(), rec_id, 27205, "Inception", None, None)
+            .await
+            .unwrap();
+        assert!(new_path.contains("Inception"));
+        assert_eq!(driver.moves.lock().unwrap().len(), 1);
+        assert!(driver.renames.lock().unwrap().contains_key("fid-99"));
+
+        let corr = db
+            .store()
+            .find_organizer_correction("wrong name", 2020, "movie")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(corr.corrected_tmdb_id, 27205);
+
+        let job_id = engine
+            .create_pipeline_job(&MediaPipelineJobRow {
+                id: 0,
+                correlation_id: "corr-1".into(),
+                identity_mode: "tmdb".into(),
+                origin: "share".into(),
+                subscription_id: 0,
+                media_request_id: 0,
+                media_type: "movie".into(),
+                tmdb_id: 27205,
+                canonical_title: "Inception".into(),
+                original_title: "Inception".into(),
+                media_year: 2010,
+                season_number: None,
+                start_episode_number: 0,
+                total_episode_count: 1,
+                organizer_task_index: 0,
+                strm_task_indexes_json: "[0]".into(),
+                auto_organize: true,
+                auto_generate_strm: true,
+                overwrite_existing: false,
+                snapshot_id: 0,
+                stage: "ingest".into(),
+                status: "failed".into(),
+                error_code: "E1".into(),
+                error_message: "timeout".into(),
+                attempts: 1,
+                last_attempt_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        engine.retry_pipeline_job(job_id).await.unwrap();
+        let retried = db.store().get_media_pipeline_job(job_id).await.unwrap().unwrap();
+        assert_eq!(retried.attempts, 2);
+        assert_eq!(retried.status, "queued");
+
+        engine.release_pipeline_job(job_id).await.unwrap();
+        let released = db.store().get_media_pipeline_job(job_id).await.unwrap().unwrap();
+        assert_eq!(released.stage, "released");
     }
 }
 

@@ -123,6 +123,34 @@ impl SubscriptionEngine {
         Ok(sub_id)
     }
 
+    pub async fn pause_subscription(&self, subscription_id: i64) -> Result<()> {
+        self.store
+            .update_subscription_status(subscription_id, "paused")
+            .await
+    }
+
+    pub async fn resume_subscription(&self, subscription_id: i64) -> Result<()> {
+        self.store
+            .update_subscription_status(subscription_id, "active")
+            .await
+    }
+
+    pub async fn delete_subscription(&self, subscription_id: i64) -> Result<u64> {
+        self.store.delete_subscription(subscription_id).await
+    }
+
+    /// Skip all episodes strictly below `min_episode` in a given season (episode floor).
+    pub async fn apply_episode_floor(
+        &self,
+        subscription_id: i64,
+        season: i64,
+        min_episode: i64,
+    ) -> Result<u64> {
+        self.store
+            .apply_wanted_episode_floor(subscription_id, season, min_episode)
+            .await
+    }
+
     pub async fn compute_gaps(&self, subscription_id: i64) -> Result<Vec<EpisodeGap>> {
         let items = self.store.list_wanted_items(subscription_id).await?;
         Ok(items
@@ -258,5 +286,26 @@ mod tests {
             .unwrap();
         assert!(r2.claimed_episodes.is_empty());
         assert_eq!(r2.skipped_already_claimed, 1);
+
+        // Pause / resume / episode floor / delete lifecycle
+        engine.pause_subscription(sub_id).await.unwrap();
+        assert_eq!(
+            db.store().get_subscription(sub_id).await.unwrap().unwrap().status,
+            "paused"
+        );
+        engine.resume_subscription(sub_id).await.unwrap();
+        assert_eq!(
+            db.store().get_subscription(sub_id).await.unwrap().unwrap().status,
+            "active"
+        );
+
+        let skipped = engine.apply_episode_floor(sub_id, 2, 3).await.unwrap();
+        assert_eq!(skipped, 2); // episodes 1 and 2 skipped
+        let remaining_gaps = engine.compute_gaps(sub_id).await.unwrap();
+        assert_eq!(remaining_gaps.len(), 1);
+        assert_eq!(remaining_gaps[0].episode_number, 3);
+
+        let deleted = engine.delete_subscription(sub_id).await.unwrap();
+        assert_eq!(deleted, 1);
     }
 }

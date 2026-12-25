@@ -39,7 +39,20 @@ pub fn render_target_path(
     let season = parsed.season.unwrap_or(1);
     let episode = parsed.episode.unwrap_or(1);
 
-    let rendered = template
+    let effective_template = if template.trim().is_empty() {
+        if parsed.season.is_some()
+            || parsed.episode.is_some()
+            || tmdb.is_some_and(|t| t.media_type.eq_ignore_ascii_case("tv"))
+        {
+            "{title} ({year})/Season {season:02}/{title} S{season:02}E{episode:02}{ext}"
+        } else {
+            "{title} ({year})/{title} ({year}){ext}"
+        }
+    } else {
+        template
+    };
+
+    let rendered = effective_template
         .replace("{title}", &sanitize_segment(title))
         .replace("{original_title}", &sanitize_segment(orig_title))
         .replace("{year}", &year)
