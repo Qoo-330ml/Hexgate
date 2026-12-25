@@ -1,0 +1,230 @@
+//! HexPool P2P rapid-upload pool service:
+//! - Published allowlist management (preserves user_disabled)
+//! - 115 status=7 Range SHA-1 challenge responder using single Range GET
+
+use std::sync::Arc;
+
+use chrono::Utc;
+use hexgate_core::{HexError, Result, StreamRequest};
+use hexgate_db::{HexPoolPublishedFileRow, Store};
+use hexgate_p115::Pool115;
+use reqwest::header::RANGE;
+use serde::{Deserialize, Serialize};
+use sha1::{Digest as _, Sha1};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChallengeRequest {
+    pub sha1: String,
+    pub sign_check: String,
+    #[serde(default)]
+    pub pick_code: String,
+    #[serde(default)]
+    pub requester: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChallengeResponse {
+    pub sha1: String,
+    pub sign_check: String,
+    pub sign_val: String,
+    pub pick_code: String,
+    pub bytes_read: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HexPoolStats {
+    pub published_total: i64,
+    pub published_enabled: i64,
+    pub assist_logs: i64,
+    pub receive_logs: i64,
+}
+
+#[derive(Clone)]
+pub struct HexPoolService {
+    store: Store,
+    pool115: Pool115,
+    http: reqwest::Client,
+}
+
+impl HexPoolService {
+    pub fn new(store: Store, pool115: Pool115) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_default();
+        Self {
+            store,
+            pool115,
+            http,
+        }
+    }
+
+    pub async fn publish_files(&self, files: &[HexPoolPublishedFileRow]) -> Result<usize> {
+        self.store.upsert_hexpool_published_batch(files).await
+    }
+
+    pub async fn list_published(&self, limit: i64) -> Result<Vec<HexPoolPublishedFileRow>> {
+        sqlx::query_as(
+            "SELECT * FROM hexpool_published_files ORDER BY id DESC LIMIT ?",
+        )
+        .bind(limit.clamp(1, 500))
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(format!("hexpool list error: {e}")))
+    }
+
+    pub async fn set_published_enabled(&self, id: i64, enabled: bool) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE hexpool_published_files SET enabled = ?, user_disabled = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(enabled)
+        .bind(!enabled)
+        .bind(&now)
+        .bind(id)
+        .execute(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(format!("hexpool update error: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn stats(&self) -> Result<HexPoolStats> {
+        let (published_total,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM hexpool_published_files")
+                .fetch_one(self.store.pool())
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+        let (published_enabled,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM hexpool_published_files WHERE enabled = 1 AND user_disabled = 0",
+        )
+        .fetch_one(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        let (assist_logs,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM hexpool_assist_logs")
+            .fetch_one(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        let (receive_logs,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM hexpool_receive_logs")
+            .fetch_one(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        Ok(HexPoolStats {
+            published_total,
+            published_enabled,
+            assist_logs,
+            receive_logs,
+        })
+    }
+
+    /// Answer a 115 status=7 `sign_check` ("start-end" inclusive) challenge by fetching ONLY that
+    /// byte range via the 115 direct URL and returning uppercase SHA-1.
+    pub async fn answer_challenge(&self, req: &ChallengeRequest) -> Result<ChallengeResponse> {
+        let (start, end) = parse_sign_check(&req.sign_check)?;
+        let span = end.saturating_sub(start).saturating_add(1);
+        if span == 0 || span > 16 * 1024 * 1024 {
+            return Err(HexError::InvalidInput(format!(
+                "challenge range too large or empty: {start}-{end}"
+            )));
+        }
+
+        let published = self
+            .store
+            .find_hexpool_published_by_sha1(&req.sha1)
+            .await?
+            .ok_or_else(|| HexError::NotFound(format!("sha1 not in allowlist: {}", req.sha1)))?;
+
+        let pick_code = if !published.pick_code.is_empty() {
+            published.pick_code.clone()
+        } else {
+            req.pick_code.clone()
+        };
+        if pick_code.is_empty() {
+            return Err(HexError::InvalidInput("missing pick_code for challenge".into()));
+        }
+
+        let stream = self
+            .pool115
+            .resolve_stream(&StreamRequest {
+                path: published.file_path.clone(),
+                pick_code: Some(pick_code.clone()),
+                user_agent: "Mozilla/5.0 Hexgate-Rust".into(),
+                client_ip: String::new(),
+                force_refresh: false,
+            })
+            .await?;
+
+        let mut builder = self
+            .http
+            .get(&stream.url)
+            .header(RANGE, format!("bytes={start}-{end}"))
+            .header("User-Agent", "Mozilla/5.0 Hexgate-Rust");
+        for (k, v) in &stream.headers {
+            builder = builder.header(k, v);
+        }
+
+        let resp = builder
+            .send()
+            .await
+            .map_err(|e| HexError::Network(format!("hexpool range fetch failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(HexError::Upstream {
+                code: resp.status().as_u16() as i64,
+                message: "range fetch failed".into(),
+            });
+        }
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| HexError::Network(format!("hexpool range read failed: {e}")))?;
+        let sign_val = sha1_upper_hex(&body);
+
+        let now = Utc::now().to_rfc3339();
+        let _ = sqlx::query(
+            r#"INSERT INTO hexpool_assist_logs
+               (sha1, file_name, sign_check, requester, status, bytes_read, created_at)
+               VALUES (?, ?, ?, ?, 'success', ?, ?)"#,
+        )
+        .bind(&published.sha1)
+        .bind(&published.file_name)
+        .bind(&req.sign_check)
+        .bind(&req.requester)
+        .bind(body.len() as i64)
+        .bind(&now)
+        .execute(self.store.pool())
+        .await;
+
+        Ok(ChallengeResponse {
+            sha1: published.sha1,
+            sign_check: req.sign_check.clone(),
+            sign_val,
+            pick_code,
+            bytes_read: body.len(),
+        })
+    }
+}
+
+pub fn parse_sign_check(raw: &str) -> Result<(u64, u64)> {
+    let mut parts = raw.trim().split('-');
+    let start: u64 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| HexError::InvalidInput(format!("invalid sign_check: {raw}")))?;
+    let end: u64 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| HexError::InvalidInput(format!("invalid sign_check: {raw}")))?;
+    if end < start {
+        return Err(HexError::InvalidInput(format!(
+            "sign_check end < start: {raw}"
+        )));
+    }
+    Ok((start, end))
+}
+
+pub fn sha1_upper_hex(data: &[u8]) -> String {
+    let mut h = Sha1::new();
+    h.update(data);
+    hex::encode_upper(h.finalize())
+}
+
+pub type SharedHexPoolService = Arc<HexPoolService>;

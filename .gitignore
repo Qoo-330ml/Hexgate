@@ -60,3 +60,7 @@ data/dirty_upload/
 
 __pycache__/
 *.pyc
+/rust/target/
+/rust/.tmp/
+/rust/.cache/
+/rust/.cargo-home/

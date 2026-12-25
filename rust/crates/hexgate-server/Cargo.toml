@@ -1,0 +1,43 @@
+[package]
+name = "hexgate-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hexgate-rs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+argon2.workspace = true
+axum.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
+hexgate-core.workspace = true
+hexgate-db.workspace = true
+hexgate-drivers.workspace = true
+hexgate-organizer.workspace = true
+hexgate-p115.workspace = true
+hexgate-services.workspace = true
+hexgate-sources.workspace = true
+hexgate-strm.workspace = true
+hexgate-subscription.workspace = true
+hexgate-upload.workspace = true
+jsonwebtoken.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+urlencoding.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

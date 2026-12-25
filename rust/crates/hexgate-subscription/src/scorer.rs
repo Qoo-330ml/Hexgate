@@ -1,0 +1,186 @@
+use hexgate_organizer::parse_media_filename;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QualityPreference {
+    pub preferred_resolutions: Vec<String>,
+    pub prefer_chinese_sub: bool,
+    pub prefer_hevc: bool,
+    pub prefer_hdr: bool,
+    pub min_size_mb: u64,
+    pub max_size_mb: u64,
+    pub avoid_hit_and_run: bool,
+}
+
+impl Default for QualityPreference {
+    fn default() -> Self {
+        Self {
+            preferred_resolutions: vec!["2160p".into(), "1080p".into(), "720p".into()],
+            prefer_chinese_sub: true,
+            prefer_hevc: true,
+            prefer_hdr: true,
+            min_size_mb: 50,
+            max_size_mb: 80_000,
+            avoid_hit_and_run: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CandidateInput {
+    pub fingerprint: String,
+    pub source_kind: String,
+    pub title: String,
+    pub download_url: String,
+    pub receive_code: String,
+    pub size_bytes: i64,
+    pub seeders: Option<i32>,
+    pub hit_and_run: Option<bool>,
+    pub download_factor: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoredCandidate {
+    pub input: CandidateInput,
+    pub score: i32,
+    pub resolution: String,
+    pub video_codec: String,
+    pub has_chinese_sub: bool,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub reasons: Vec<String>,
+}
+
+pub fn score_candidate(input: &CandidateInput, pref: &QualityPreference) -> ScoredCandidate {
+    let parsed = parse_media_filename(&input.title);
+    let mut score = 0_i32;
+    let mut reasons = Vec::new();
+
+    // Resolution ladder
+    if let Some(pos) = pref
+        .preferred_resolutions
+        .iter()
+        .position(|r| r.eq_ignore_ascii_case(&parsed.resolution))
+    {
+        let pts = (30 - (pos as i32 * 8)).max(5);
+        score += pts;
+        reasons.push(format!("res:{} (+{pts})", parsed.resolution));
+    }
+
+    // Source quality
+    match parsed.source.to_ascii_uppercase().as_str() {
+        "REMUX" => {
+            score += 20;
+            reasons.push("source:REMUX (+20)".into());
+        }
+        "BLURAY" | "BLU-RAY" => {
+            score += 16;
+            reasons.push("source:BluRay (+16)".into());
+        }
+        "WEB-DL" | "WEBDL" | "NF" | "ATVP" | "AMZN" | "DSNP" => {
+            score += 14;
+            reasons.push(format!("source:{} (+14)", parsed.source));
+        }
+        "HDTV" | "WEBRIP" => {
+            score += 8;
+        }
+        _ => {}
+    }
+
+    if pref.prefer_chinese_sub && parsed.has_chinese_sub {
+        score += 18;
+        reasons.push("chinese_sub (+18)".into());
+    }
+    if pref.prefer_hevc && parsed.video_codec.eq_ignore_ascii_case("HEVC") {
+        score += 6;
+    }
+    if pref.prefer_hdr && !parsed.hdr.is_empty() && !parsed.hdr.eq_ignore_ascii_case("SDR") {
+        score += 8;
+        reasons.push(format!("hdr:{} (+8)", parsed.hdr));
+    }
+
+    // Delivery preference: instant 115 share / HexPool rapid transfer gets huge latency bonus
+    match input.source_kind.as_str() {
+        "hexpool" | "115_share" | "pansou" | "dian115" | "tg" => {
+            score += 15;
+            reasons.push("instant_cloud (+15)".into());
+        }
+        _ => {}
+    }
+
+    // Size sanity
+    let mb = (input.size_bytes.max(0) as u64) / (1024 * 1024);
+    if mb > 0 && (mb < pref.min_size_mb || mb > pref.max_size_mb) {
+        score -= 25;
+        reasons.push(format!("size_out_of_range:{mb}MB (-25)"));
+    }
+
+    // PT seeders & H&R
+    if let Some(seeders) = input.seeders {
+        if seeders == 0 {
+            score -= 30;
+        } else if seeders >= 20 {
+            score += 8;
+        }
+    }
+    if pref.avoid_hit_and_run && input.hit_and_run == Some(true) {
+        score -= 40;
+        reasons.push("H&R (-40)".into());
+    }
+    if let Some(factor) = input.download_factor {
+        if factor == 0.0 {
+            score += 10;
+            reasons.push("FREE (+10)".into());
+        }
+    }
+
+    ScoredCandidate {
+        input: input.clone(),
+        score,
+        resolution: parsed.resolution,
+        video_codec: parsed.video_codec,
+        has_chinese_sub: parsed.has_chinese_sub,
+        season: parsed.season,
+        episode: parsed.episode,
+        reasons,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranks_4k_chinesesub_cloud_above_hr_720p() {
+        let pref = QualityPreference::default();
+        let a = score_candidate(
+            &CandidateInput {
+                fingerprint: "a".into(),
+                source_kind: "tg".into(),
+                title: "Dune.Part.Two.2024.2160p.WEB-DL.DV.HEVC.中字.mkv".into(),
+                download_url: "https://115cdn.com/s/abc".into(),
+                receive_code: "1234".into(),
+                size_bytes: 12_000_000_000,
+                seeders: None,
+                hit_and_run: None,
+                download_factor: None,
+            },
+            &pref,
+        );
+        let b = score_candidate(
+            &CandidateInput {
+                fingerprint: "b".into(),
+                source_kind: "pt".into(),
+                title: "Dune.Part.Two.2024.720p.HDTV.x264.mkv".into(),
+                download_url: "magnet:?xt=urn:btih:abc".into(),
+                receive_code: String::new(),
+                size_bytes: 2_000_000_000,
+                seeders: Some(2),
+                hit_and_run: Some(true),
+                download_factor: Some(1.0),
+            },
+            &pref,
+        );
+        assert!(a.score > b.score + 50, "a={} b={}", a.score, b.score);
+    }
+}
