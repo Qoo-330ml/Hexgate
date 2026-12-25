@@ -597,18 +597,236 @@ struct DispatchReq {
     pref: QualityPreference,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct DeliveryAttemptOutcome {
+    pub season: i64,
+    pub episode: i64,
+    pub title: String,
+    pub method: String,
+    pub status: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct SubscriptionDispatchOutcome {
+    pub subscription_id: i64,
+    pub gaps_found: usize,
+    pub claimed_episodes: Vec<(i64, i64)>,
+    pub skipped_already_claimed: usize,
+    pub best_candidates: Vec<hexgate_subscription::ScoredCandidate>,
+    pub delivered_count: usize,
+    pub failed_count: usize,
+    pub deliveries: Vec<DeliveryAttemptOutcome>,
+}
+
+async fn resolve_target_dir_id(state: &AppState, storage: &str, default_save_dir: &str) -> String {
+    let trimmed = default_save_dir.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return "0".to_owned();
+    }
+    if trimmed.starts_with('/') {
+        if let Some(driver) = state.drivers.get(storage).or_else(|| state.drivers.default_115())
+            && let Ok(dir) = driver.get_dir_by_path(trimmed).await
+        {
+            return dir.id;
+        }
+        return "0".to_owned();
+    }
+    trimmed.to_owned()
+}
+
+pub(crate) async fn execute_subscription_dispatch(
+    state: &AppState,
+    sub_id: i64,
+    tmdb_id: i64,
+    candidates: &[CandidateInput],
+    pref: &QualityPreference,
+) -> hexgate_core::Result<SubscriptionDispatchOutcome> {
+    let sub = state
+        .store
+        .get_subscription(sub_id)
+        .await?
+        .ok_or_else(|| hexgate_core::HexError::NotFound(format!("subscription {sub_id} not found")))?;
+
+    let effective_tmdb_id = if tmdb_id > 0 {
+        tmdb_id
+    } else {
+        state
+            .store
+            .get_media_item(sub.media_item_id)
+            .await?
+            .map(|m| m.tmdb_id)
+            .unwrap_or(0)
+    };
+
+    let plan = state
+        .subscription
+        .plan_dispatch(sub_id, effective_tmdb_id, candidates, pref)
+        .await?;
+
+    let target_storage = if sub.target_storage_id.trim().is_empty() {
+        "115"
+    } else {
+        sub.target_storage_id.trim()
+    };
+    let default_save_dir = state.config.read().subscription.default_save_dir.clone();
+    let save_dir_opt = (!default_save_dir.trim().is_empty()).then_some(default_save_dir.as_str());
+
+    let mut delivered_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut deliveries = Vec::with_capacity(plan.best_candidates.len());
+
+    for ((season, episode), scored) in plan
+        .claimed_episodes
+        .iter()
+        .zip(plan.best_candidates.iter())
+    {
+        let url = scored.input.download_url.trim();
+        let inspected = inspect_resource_links(url);
+        let share_link = inspected.iter().find(|l| l.kind == "115_share");
+
+        let (method, delivery_res): (String, hexgate_core::Result<String>) =
+            if let Some(link) = share_link {
+                let pwd = if !link.receive_code.is_empty() {
+                    link.receive_code.as_str()
+                } else {
+                    scored.input.receive_code.trim()
+                };
+                let dir_id = resolve_target_dir_id(state, target_storage, &default_save_dir).await;
+                let res = state
+                    .services
+                    .filemanager
+                    .share_transfer(target_storage, &link.share_code, pwd, &dir_id)
+                    .await
+                    .map(|()| format!("share:{}", link.share_code));
+                ("115_share".to_owned(), res)
+            } else if !url.is_empty() {
+                // Priority: explicit subscription downloader -> 115 offline (when driver exists) -> first registered downloader
+                let explicit_dl: Option<Arc<dyn hexgate_sources::DownloaderClient>> =
+                    if !sub.downloader_id.trim().is_empty() {
+                        state
+                            .downloaders
+                            .get(sub.downloader_id.trim())
+                            .map(|e| e.value().clone())
+                    } else {
+                        None
+                    };
+                let fallback_dl: Option<Arc<dyn hexgate_sources::DownloaderClient>> =
+                    if explicit_dl.is_none() {
+                        state.downloaders.iter().next().map(|e| e.value().clone())
+                    } else {
+                        None
+                    };
+                if let Some(dl) = explicit_dl {
+                    let m = format!("downloader:{}", dl.id());
+                    let res = dl
+                        .add_url(url, save_dir_opt, Some("hexgate"))
+                        .await
+                        .map(|()| "queued".to_owned());
+                    (m, res)
+                } else if state.drivers.get(target_storage).is_some()
+                    && (url.starts_with("magnet:")
+                        || url.starts_with("ed2k://")
+                        || url.starts_with("http://")
+                        || url.starts_with("https://"))
+                {
+                    let dir_id =
+                        resolve_target_dir_id(state, target_storage, &default_save_dir).await;
+                    let res = state
+                        .services
+                        .filemanager
+                        .add_offline(target_storage, url, &dir_id)
+                        .await;
+                    ("115_offline".to_owned(), res)
+                } else if let Some(dl) = fallback_dl {
+                    let m = format!("downloader:{}", dl.id());
+                    let res = dl
+                        .add_url(url, save_dir_opt, Some("hexgate"))
+                        .await
+                        .map(|()| "queued".to_owned());
+                    (m, res)
+                } else {
+                    (
+                        "none".to_owned(),
+                        Err(hexgate_core::HexError::InvalidInput(
+                            "no storage driver or downloader configured for delivery".into(),
+                        )),
+                    )
+                }
+            } else {
+                (
+                    "none".to_owned(),
+                    Err(hexgate_core::HexError::InvalidInput(
+                        "candidate missing download_url".into(),
+                    )),
+                )
+            };
+
+        match delivery_res {
+            Ok(detail) => {
+                let _ = state
+                    .store
+                    .mark_wanted_item_grabbed(sub_id, *season, *episode, &scored.input.fingerprint)
+                    .await;
+                delivered_count += 1;
+                deliveries.push(DeliveryAttemptOutcome {
+                    season: *season,
+                    episode: *episode,
+                    title: scored.input.title.clone(),
+                    method,
+                    status: "delivered".into(),
+                    detail,
+                });
+            }
+            Err(e) => {
+                // Release episode claim on delivery failure so the next sweep can retry cleanly.
+                let scope_key = format!("tmdb:{effective_tmdb_id}:s{season}");
+                let _ = state.store.release_episode_claim(&scope_key, *episode).await;
+                failed_count += 1;
+                deliveries.push(DeliveryAttemptOutcome {
+                    season: *season,
+                    episode: *episode,
+                    title: scored.input.title.clone(),
+                    method,
+                    status: "failed".into(),
+                    detail: e.to_string(),
+                });
+            }
+        }
+    }
+
+    if delivered_count > 0 || failed_count > 0 {
+        state.events.publish(
+            "subscription.dispatched",
+            json!({
+                "subscription_id": sub_id,
+                "delivered": delivered_count,
+                "failed": failed_count,
+            }),
+        );
+    }
+
+    Ok(SubscriptionDispatchOutcome {
+        subscription_id: plan.subscription_id,
+        gaps_found: plan.gaps_found,
+        claimed_episodes: plan.claimed_episodes,
+        skipped_already_claimed: plan.skipped_already_claimed,
+        best_candidates: plan.best_candidates,
+        delivered_count,
+        failed_count,
+        deliveries,
+    })
+}
+
 async fn subscription_dispatch(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(req): Json<DispatchReq>,
 ) -> Response {
-    match state
-        .subscription
-        .plan_dispatch(id, req.tmdb_id, &req.candidates, &req.pref)
-        .await
-    {
-        Ok(rep) => Json(rep).into_response(),
+    match execute_subscription_dispatch(&state, id, req.tmdb_id, &req.candidates, &req.pref).await {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(hexgate_core::HexError::NotFound(msg)) => api_err(StatusCode::NOT_FOUND, msg),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

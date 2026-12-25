@@ -507,7 +507,10 @@ async fn sync_life_events(_auth: AdminAuth, State(state): State<AppState>) -> Re
         .poll_and_sync("primary", 1, driver, &strm_cfg, &tasks)
         .await
     {
-        Ok(rep) => Json(rep).into_response(),
+        Ok(rep) => {
+            crate::scheduler::notify_media_servers_if_changed(&state, &rep.strm_reports).await;
+            Json(rep).into_response()
+        }
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }

@@ -288,13 +288,21 @@ impl StrmGenerator {
         file: &VfsFile,
         out_path: &Path,
     ) -> Result<()> {
+        const SIDECAR_USER_AGENT: &str = "Hexgate-Rust/1.0";
         if file.pick_code.is_empty() {
             return Err(HexError::InvalidInput("missing pick_code for sidecar".into()));
         }
         let info = driver
-            .resolve_download(&file.pick_code, "Hexgate-Rust/1.0")
+            .resolve_download(&file.pick_code, SIDECAR_USER_AGENT)
             .await?;
         let mut req = self.http.get(&info.url);
+        let has_ua = info
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("user-agent"));
+        if !has_ua {
+            req = req.header(reqwest::header::USER_AGENT, SIDECAR_USER_AGENT);
+        }
         for (k, v) in &info.headers {
             req = req.header(k, v);
         }
@@ -560,5 +568,151 @@ mod tests {
         assert_eq!(r3.strm_written, 0);
         assert_eq!(r3.strm_unchanged, 1);
         assert_eq!(tokio::fs::read_to_string(&expected).await.unwrap(), "custom-url");
+    }
+
+    #[tokio::test]
+    async fn sidecar_download_sends_matching_user_agent_header() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_header_ua = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_header_ua_srv = captured_header_ua.clone();
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    for line in req.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("user-agent")
+                        {
+                            *captured_header_ua_srv.lock().unwrap() = v.trim().to_owned();
+                        }
+                    }
+                    let body = b"<movie><title>Inception</title></movie>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                }
+            }
+        });
+
+        struct SidecarDriver {
+            files: Vec<VfsFile>,
+            cdn_url: String,
+            resolved_ua: Arc<std::sync::Mutex<String>>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for SidecarDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "sidecar115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                Ok(VfsFile {
+                    id: "100".into(),
+                    name: "Media".into(),
+                    path: path.into(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(self.files.clone())
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _root_path: &str,
+                _file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(self.files.clone())
+            }
+            async fn resolve_download(&self, _pc: &str, ua: &str) -> Result<DownloadInfo> {
+                *self.resolved_ua.lock().unwrap() = ua.to_owned();
+                Ok(DownloadInfo {
+                    url: self.cdn_url.clone(),
+                    headers: HashMap::new(),
+                    ..Default::default()
+                })
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> Result<String> {
+                Ok("1".into())
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let generator = StrmGenerator::new(db.store().clone(), EventBus::new(16));
+        let tmp = tempfile::tempdir().unwrap();
+        let resolved_ua = Arc::new(std::sync::Mutex::new(String::new()));
+        let driver = Arc::new(SidecarDriver {
+            files: vec![VfsFile {
+                id: "2".into(),
+                parent_id: "100".into(),
+                name: "Inception (2010).nfo".into(),
+                path: "/Media/Movies/Inception (2010).nfo".into(),
+                size: 39,
+                is_dir: false,
+                pick_code: "pc_nfo".into(),
+                ..Default::default()
+            }],
+            cdn_url: format!("http://{addr}/sidecar.nfo"),
+            resolved_ua: resolved_ua.clone(),
+        });
+        let global = StrmConfig::default();
+        let task = StrmTaskConfig {
+            name: "movies-meta".into(),
+            path: "/Media".into(),
+            mode: "url".into(),
+            output_dir: tmp.path().to_string_lossy().into_owned(),
+            strip_prefix: 1,
+            strm_format: "path".into(),
+            storage_name: "115".into(),
+            storage_type: "115".into(),
+            download_metadata: true,
+            enabled: true,
+            clean_orphans: false,
+        };
+
+        let rep = generator.run_task(driver, &global, &task, 1).await.unwrap();
+        assert_eq!(rep.metadata_downloaded, 1);
+        assert!(rep.errors.is_empty());
+
+        let r_ua = resolved_ua.lock().unwrap().clone();
+        let h_ua = captured_header_ua.lock().unwrap().clone();
+        assert_eq!(r_ua, "Hexgate-Rust/1.0");
+        assert_eq!(h_ua, r_ua, "CDN download UA must match resolve_download UA");
+
+        let nfo_path = tmp.path().join("Movies/Inception (2010).nfo");
+        assert_eq!(
+            tokio::fs::read_to_string(&nfo_path).await.unwrap(),
+            "<movie><title>Inception</title></movie>"
+        );
     }
 }

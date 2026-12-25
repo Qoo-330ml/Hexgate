@@ -812,4 +812,194 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert!(spa["_raw"].as_str().unwrap().contains("hexgate-spa"));
     }
+
+    #[tokio::test]
+    async fn subscription_dispatch_delivers_and_releases_claim_on_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use async_trait::async_trait;
+        use hexgate_sources::{DownloaderClient, DownloaderTask, ResourceSource, SearchQuery};
+        use hexgate_subscription::CandidateInput;
+
+        struct MockDownloader {
+            added_urls: Mutex<Vec<String>>,
+            fail_next: AtomicBool,
+        }
+
+        #[async_trait]
+        impl DownloaderClient for MockDownloader {
+            fn id(&self) -> &str {
+                "qb-test"
+            }
+            fn kind(&self) -> &str {
+                "qbittorrent"
+            }
+            async fn list_tasks(&self) -> hexgate_core::Result<Vec<DownloaderTask>> {
+                Ok(vec![])
+            }
+            async fn add_url(
+                &self,
+                url: &str,
+                _save_path: Option<&str>,
+                _category: Option<&str>,
+            ) -> hexgate_core::Result<()> {
+                if self.fail_next.load(Ordering::SeqCst) {
+                    return Err(hexgate_core::HexError::upstream("qb offline"));
+                }
+                self.added_urls.lock().unwrap().push(url.to_owned());
+                Ok(())
+            }
+            async fn pause(&self, _hashes: &[String]) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+            async fn resume(&self, _hashes: &[String]) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+            async fn delete(&self, _hashes: &[String], _delete_files: bool) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct MockSource {
+            items: Vec<CandidateInput>,
+        }
+
+        #[async_trait]
+        impl ResourceSource for MockSource {
+            fn id(&self) -> &str {
+                "mock-pt"
+            }
+            fn kind(&self) -> &str {
+                "pt"
+            }
+            async fn search(&self, _query: &SearchQuery) -> hexgate_core::Result<Vec<CandidateInput>> {
+                Ok(self.items.clone())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let dl = Arc::new(MockDownloader {
+            added_urls: Mutex::new(vec![]),
+            fail_next: AtomicBool::new(true),
+        });
+        state.downloaders.insert("qb-test".into(), dl.clone());
+        state.sources.insert(
+            "mock-pt".into(),
+            Arc::new(MockSource {
+                items: vec![CandidateInput {
+                    fingerprint: "fp-ep2".into(),
+                    source_kind: "pt".into(),
+                    title: "Andor.S01E02.2160p.WEB-DL.mkv".into(),
+                    download_url: "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                    receive_code: String::new(),
+                    size_bytes: 2_000_000_000,
+                    seeders: Some(25),
+                    hit_and_run: Some(false),
+                    download_factor: Some(1.0),
+                }],
+            }),
+        );
+
+        let app = build_router(state.clone());
+        let (_, admin_login) = send_json(
+            &app,
+            "POST",
+            "/api/login",
+            None,
+            Some(serde_json::json!({"username":"admin","password":"admin123"})),
+        )
+        .await;
+        let admin_tok = admin_login["token"].as_str().unwrap().to_owned();
+
+        let (st, sub_created) = send_json(
+            &app,
+            "POST",
+            "/api/subscriptions",
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "media": {
+                    "id": 0,
+                    "kind": "tv",
+                    "tmdb_id": 83867,
+                    "imdb_id": "",
+                    "douban_id": "",
+                    "title": "Andor",
+                    "original_title": "Andor",
+                    "year": 2022,
+                    "status": "Returning Series",
+                    "release_date": "2022-09-21",
+                    "poster_path": "",
+                    "backdrop_path": "",
+                    "created_at": "",
+                    "updated_at": ""
+                },
+                "target_storage_id": "115",
+                "seasons_episodes": [[1, 2]]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let sub_id = sub_created["id"].as_i64().unwrap();
+
+        let ep1_candidate = serde_json::json!({
+            "fingerprint": "fp-ep1",
+            "source_kind": "pt",
+            "title": "Andor.S01E01.2160p.WEB-DL.mkv",
+            "download_url": "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "receive_code": "",
+            "size_bytes": 2000000000,
+            "seeders": 20,
+            "hit_and_run": false,
+            "download_factor": 1.0
+        });
+
+        // 1) Failing delivery must release claim and leave wanted item ungrabbed
+        let (st, failed_rep) = send_json(
+            &app,
+            "POST",
+            &format!("/api/subscriptions/{sub_id}/dispatch"),
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "tmdb_id": 83867,
+                "candidates": [ep1_candidate]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(failed_rep["delivered_count"], 0);
+        assert_eq!(failed_rep["failed_count"], 1);
+        assert!(state.store.list_episode_claims(10).await.unwrap().is_empty());
+
+        // 2) After downloader recovers, retry succeeds and marks S01E01 grabbed
+        dl.fail_next.store(false, Ordering::SeqCst);
+        let (st, ok_rep) = send_json(
+            &app,
+            "POST",
+            &format!("/api/subscriptions/{sub_id}/dispatch"),
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "tmdb_id": 83867,
+                "candidates": [ep1_candidate]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ok_rep["delivered_count"], 1);
+        assert_eq!(ok_rep["failed_count"], 0);
+        assert_eq!(dl.added_urls.lock().unwrap().len(), 1);
+
+        // 3) Background subscription sweep searches registered sources and grabs S01E02
+        state.config.write().subscription.enabled = true;
+        let swept = crate::scheduler::run_subscription_sweep(&state).await;
+        assert_eq!(swept, 1);
+        assert_eq!(dl.added_urls.lock().unwrap().len(), 2);
+
+        let wanted = state.store.list_wanted_items(sub_id).await.unwrap();
+        assert_eq!(wanted.len(), 2);
+        assert!(wanted.iter().all(|w| w.status == "grabbed"));
+    }
 }

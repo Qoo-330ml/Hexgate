@@ -647,6 +647,14 @@ impl Store {
         Ok(())
     }
 
+    pub async fn get_media_item(&self, id: i64) -> Result<Option<MediaItemRow>> {
+        sqlx::query_as("SELECT * FROM media_items WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
     pub async fn list_wanted_items(
         &self,
         subscription_id: i64,
@@ -658,6 +666,35 @@ impl Store {
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)
+    }
+
+    pub async fn mark_wanted_item_grabbed(
+        &self,
+        subscription_id: i64,
+        season_number: i64,
+        episode_number: i64,
+        info_hash: &str,
+    ) -> Result<u64> {
+        let now = now_iso();
+        let res = sqlx::query(
+            r#"UPDATE subscription_wanted_items
+               SET status = 'grabbed',
+                   active_info_hash = ?,
+                   grabbed_at = ?,
+                   search_attempts = search_attempts + 1,
+                   updated_at = ?
+               WHERE subscription_id = ? AND season_number = ? AND episode_number = ?"#,
+        )
+        .bind(info_hash)
+        .bind(&now)
+        .bind(&now)
+        .bind(subscription_id)
+        .bind(season_number)
+        .bind(episode_number)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected())
     }
 
     /// Atomic UNIQUE(scope_key, episode) episode claim lock to prevent multi-source duplicate downloads.

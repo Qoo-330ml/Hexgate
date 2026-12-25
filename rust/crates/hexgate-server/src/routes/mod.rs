@@ -14,7 +14,7 @@ mod economy_pay;
 mod emby_segments;
 mod files_storage;
 mod hexpool_pt_mcp;
-mod organizer_sub;
+pub(crate) mod organizer_sub;
 mod p115_strm;
 
 use std::path::PathBuf;

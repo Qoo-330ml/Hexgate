@@ -170,16 +170,16 @@ impl OrganizerEngine {
         let mut dir_cache: HashMap<String, String> = HashMap::new();
         let mut moves_by_dir: HashMap<String, Vec<String>> = HashMap::new();
         let mut renames: HashMap<String, String> = HashMap::new();
+        let mut failed_reasons: HashMap<String, String> = HashMap::new();
 
         for item in &report.items {
             let dst_dir_id = match ensure_cloud_dir(&driver, &mut dir_cache, &item.target_dir).await
             {
                 Ok(id) => id,
                 Err(e) => {
-                    report.failed += 1;
-                    report
-                        .errors
-                        .push(format!("mkdir {}: {e}", item.target_dir));
+                    let msg = format!("mkdir {}: {e}", item.target_dir);
+                    report.errors.push(msg.clone());
+                    failed_reasons.insert(item.file.id.clone(), msg);
                     continue;
                 }
             };
@@ -194,17 +194,33 @@ impl OrganizerEngine {
 
         for (dst_id, file_ids) in &moves_by_dir {
             if let Err(e) = driver.move_files(dst_id, file_ids).await {
-                report.failed += file_ids.len();
-                report.errors.push(format!("move to {dst_id}: {e}"));
+                let msg = format!("move to {dst_id}: {e}");
+                report.errors.push(msg.clone());
+                for fid in file_ids {
+                    failed_reasons.insert(fid.clone(), msg.clone());
+                    renames.remove(fid);
+                }
             }
         }
         if !renames.is_empty()
-            && let Err(e) = driver.batch_rename(&renames).await {
-                report.errors.push(format!("batch_rename: {e}"));
+            && let Err(e) = driver.batch_rename(&renames).await
+        {
+            let msg = format!("batch_rename: {e}");
+            report.errors.push(msg.clone());
+            for fid in renames.keys() {
+                failed_reasons.entry(fid.clone()).or_insert_with(|| msg.clone());
             }
+        }
 
+        report.failed = failed_reasons.len();
         for item in &report.items {
-            report.succeeded += 1;
+            let (status, current_path, message) = match failed_reasons.get(&item.file.id) {
+                Some(err_msg) => ("failed".to_owned(), item.file.path.clone(), err_msg.clone()),
+                None => {
+                    report.succeeded += 1;
+                    ("succeeded".to_owned(), item.target_path.clone(), String::new())
+                }
+            };
             let _ = self
                 .store
                 .insert_organizer_record(&OrganizerRecordRow {
@@ -217,10 +233,10 @@ impl OrganizerEngine {
                         .as_ref()
                         .map(|t| t.media_type.clone())
                         .unwrap_or_else(|| "movie".into()),
-                    status: "succeeded".into(),
+                    status,
                     original_name: item.file.name.clone(),
                     original_path: item.file.path.clone(),
-                    current_path: item.target_path.clone(),
+                    current_path,
                     remote_file_id: item.file.id.clone(),
                     pick_code: item.file.pick_code.clone(),
                     sha1: item.file.sha1.clone(),
@@ -244,7 +260,7 @@ impl OrganizerEngine {
                     quality: item.parsed.resolution.clone(),
                     source: item.parsed.source.clone(),
                     video_codec: item.parsed.video_codec.clone(),
-                    message: String::new(),
+                    message,
                     manual_override: false,
                     created_at: String::new(),
                     updated_at: String::new(),
@@ -739,5 +755,106 @@ mod tests {
         engine.release_pipeline_job(job_id).await.unwrap();
         let released = db.store().get_media_pipeline_job(job_id).await.unwrap().unwrap();
         assert_eq!(released.stage, "released");
+    }
+
+    #[tokio::test]
+    async fn organize_directory_counts_move_failure_and_marks_db_record_failed() {
+        struct FailingMoveDriver {
+            files: Vec<VfsFile>,
+            renames: Mutex<HashMap<String, String>>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for FailingMoveDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "fail115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                Ok(VfsFile {
+                    id: format!("dir:{path}"),
+                    name: "dir".into(),
+                    path: path.into(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(self.files.clone())
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(self.files.clone())
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, n: &str) -> Result<String> {
+                Ok(format!("dir:{n}"))
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Err(HexError::upstream("move denied by 115"))
+            }
+            async fn batch_rename(&self, r: &HashMap<String, String>) -> Result<()> {
+                self.renames.lock().unwrap().extend(r.clone());
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let engine = OrganizerEngine::new(
+            db.store().clone(),
+            EventBus::new(16),
+            OrganizerConfig::default(),
+        );
+        let driver = Arc::new(FailingMoveDriver {
+            files: vec![VfsFile {
+                id: "fid-fail-1".into(),
+                parent_id: "dir:/Inbox".into(),
+                name: "Inception.2010.2160p.WEB-DL.mkv".into(),
+                path: "/Inbox/Inception.2010.2160p.WEB-DL.mkv".into(),
+                size: 5_000_000_000,
+                is_dir: false,
+                pick_code: "pc_fail".into(),
+                ..Default::default()
+            }],
+            renames: Mutex::new(HashMap::new()),
+        });
+
+        let report = engine
+            .organize_directory(driver.clone(), "fail-check", "/Inbox", false)
+            .await
+            .unwrap();
+        assert_eq!(report.succeeded, 0);
+        assert_eq!(report.failed, 1);
+        assert!(report.errors.iter().any(|e| e.contains("move denied by 115")));
+        assert!(
+            driver.renames.lock().unwrap().is_empty(),
+            "failed move must skip batch_rename for that file"
+        );
+
+        let records = db.store().list_organizer_records(10).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, "failed");
+        assert!(records[0].message.contains("move denied by 115"));
+        assert_eq!(records[0].current_path, "/Inbox/Inception.2010.2160p.WEB-DL.mkv");
     }
 }
