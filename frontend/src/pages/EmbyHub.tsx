@@ -45,12 +45,12 @@ export default function EmbyHub() {
   }
 
   return (
-    <div className="space-y-5">
-      <header className="flex flex-col gap-3 border-b border-border pb-4 md:flex-row md:items-end md:justify-between">
+    <div className="space-y-6">
+      <header className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
         <div className="flex items-center justify-between gap-3 md:min-w-0 md:justify-start">
           <h1 className="hg-page-title shrink-0">Emby</h1>
-          <Button variant="outline" size="sm" className="shrink-0 rounded-full md:hidden" onClick={() => navigate("/settings/emby")}>
-            <SlidersHorizontal className="h-3.5 w-3.5" />
+          <Button variant="secondary" size="sm" className="shrink-0 rounded-full md:hidden" onClick={() => navigate("/settings/emby")}>
+            <SlidersHorizontal className="h-3.5 w-3.5 text-primary" />
             风控与接入
           </Button>
           <div className="hidden md:block min-w-0 overflow-x-auto no-scrollbar">
@@ -69,8 +69,8 @@ export default function EmbyHub() {
             options={EMBY_TAB_OPTIONS}
           />
         </div>
-        <Button variant="outline" size="sm" className="hidden shrink-0 rounded-full md:inline-flex" onClick={() => navigate("/settings/emby")}>
-          <SlidersHorizontal className="h-3.5 w-3.5" />
+        <Button variant="secondary" size="sm" className="hidden shrink-0 rounded-full md:inline-flex" onClick={() => navigate("/settings/emby")}>
+          <SlidersHorizontal className="h-3.5 w-3.5 text-primary" />
           风控与接入
         </Button>
       </header>

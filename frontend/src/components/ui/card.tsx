@@ -7,7 +7,7 @@ const Card = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElemen
       ref={ref}
       data-ui-slot="card"
       className={cn(
-        "rounded-[14px] border border-border bg-card text-card-foreground transition-colors",
+        "rounded-[12px] border border-border bg-card text-card-foreground transition-colors",
         className
       )}
       {...props}

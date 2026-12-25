@@ -26,6 +26,7 @@ type AccountMenuProps = {
   profile: ProfileData
   collapsed?: boolean
   fullWidth?: boolean
+  avatarOnly?: boolean
   placement?: "top" | "bottom"
   onOpenAccountSettings: () => void
 }
@@ -62,6 +63,7 @@ export default function AccountMenu({
   profile,
   collapsed = false,
   fullWidth = false,
+  avatarOnly = false,
   placement = "bottom",
   onOpenAccountSettings,
 }: AccountMenuProps) {
@@ -108,11 +110,13 @@ export default function AccountMenu({
         onClick={() => setOpen(v => !v)}
         className={cn(
           "flex items-center text-left transition-all cursor-pointer",
-          fullWidth
-            ? "w-full gap-2.5 rounded-[10px] px-2 py-1.5 hover:bg-[var(--color-surface-hover)]"
-            : "rounded-full border border-border bg-card p-1 hover:border-[var(--hg-hairline-strong)] hover:bg-[hsl(var(--bg-card-hover))]",
-          open && (fullWidth ? "bg-[var(--color-surface-active)]" : "border-primary/50 bg-[var(--color-surface-active)]"),
-          !fullWidth && (collapsed ? "justify-center" : "sm:gap-2 sm:pr-2.5")
+          avatarOnly
+            ? "rounded-full p-0 hover:opacity-90 active:scale-95"
+            : fullWidth
+              ? "w-full gap-2.5 rounded-[10px] px-2 py-1.5 hover:bg-[var(--color-surface-hover)]"
+              : "rounded-full border border-border bg-card p-1 hover:border-[var(--hg-hairline-strong)] hover:bg-[hsl(var(--bg-card-hover))]",
+          !avatarOnly && open && (fullWidth ? "bg-[var(--color-surface-active)]" : "border-primary/50 bg-[var(--color-surface-active)]"),
+          !fullWidth && !avatarOnly && (collapsed ? "justify-center" : "sm:gap-2 sm:pr-2.5")
         )}
         aria-haspopup="menu"
         aria-expanded={open}
@@ -122,14 +126,22 @@ export default function AccountMenu({
           <img
             src={profile.avatar_url}
             alt={displayName}
-            className="h-7 w-7 shrink-0 rounded-full border border-border object-cover"
+            className={cn(
+              "shrink-0 rounded-full object-cover",
+              avatarOnly ? "h-8 w-8 ring-1 ring-black/10 dark:ring-white/15" : "h-7 w-7 border border-border"
+            )}
             onError={event => {
               event.currentTarget.onerror = null
               event.currentTarget.src = "/avater.jpg"
             }}
           />
         ) : (
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-primary text-[11px] font-semibold text-primary-foreground">
+          <span
+            className={cn(
+              "flex shrink-0 items-center justify-center rounded-full bg-primary font-semibold text-primary-foreground",
+              avatarOnly ? "h-8 w-8 text-[12px]" : "h-7 w-7 text-[11px]"
+            )}
+          >
             {initials}
           </span>
         )}
@@ -142,7 +154,7 @@ export default function AccountMenu({
             <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
           </>
         ) : (
-          !collapsed && (
+          !collapsed && !avatarOnly && (
             <span className="hidden max-w-[96px] truncate text-[12.5px] font-medium text-foreground sm:inline">
               {displayName}
             </span>

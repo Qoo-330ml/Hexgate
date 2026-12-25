@@ -10,6 +10,8 @@ import {
 import { cn } from "@/lib/utils"
 import { useToast } from "@/lib/toast"
 import { useSyncedPreference } from "@/lib/preferences"
+import { useLayoutContext } from "@/lib/layoutContext"
+import AccountMenu from "@/components/AccountMenu"
 import { Button } from "@/components/ui/button"
 import { SegmentedControl } from "@/components/ui/segmented-control"
 import type { EvalPrefill } from "./subscriptions/StrategyAndEvalPanel"
@@ -54,6 +56,7 @@ type SubscriptionsPageProps = {
 export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageProps = {}) {
   const { toast } = useToast()
   const navigate = useNavigate()
+  const layoutCtx = useLayoutContext()
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("subs")
   const [healthExpanded, setHealthExpanded] = useState(false)
@@ -84,22 +87,32 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
 
   return (
     <div className="space-y-4">
-      {/* Apple Editorial Header */}
-      <header className="flex items-center justify-between gap-3 border-b border-border pb-3.5">
+      {/* Apple Podcasts Frameless Header */}
+      <header className="flex items-center justify-between gap-3">
         <h1 className="hg-page-title shrink-0">
           资源订阅
         </h1>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-2">
           <Button
             size="sm"
-            className="h-8 rounded-full px-3 text-xs"
+            className="h-8 rounded-full px-3.5 text-xs"
             onClick={openDiscover}
           >
             <Plus className="h-3.5 w-3.5" />
             订阅
           </Button>
           {settingsAction}
+          {layoutCtx && (
+            <div className="lg:hidden">
+              <AccountMenu
+                profile={layoutCtx.profile}
+                avatarOnly
+                placement="bottom"
+                onOpenAccountSettings={() => navigate("/settings/general")}
+              />
+            </div>
+          )}
         </div>
       </header>
 

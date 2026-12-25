@@ -1,28 +1,26 @@
-import { useCallback, useState, memo } from "react"
-import { Link } from "react-router-dom"
+import { useCallback, useEffect, useState, memo } from "react"
+import { Link, useNavigate } from "react-router-dom"
 import {
-  ArrowRight,
-  CalendarClock,
   ChevronRight,
-  Cloud,
-  CreditCard,
-  Download,
   Film,
   Play,
-  ScrollText,
+  Search,
   ShieldAlert,
   Tv,
-  Workflow,
 } from "lucide-react"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Skeleton } from "@/components/ui/skeleton"
+import AccountMenu from "@/components/AccountMenu"
 import { useToast } from "@/lib/toast"
-import { apiFetch } from "@/lib/utils"
+import { apiFetch, cn } from "@/lib/utils"
 import { usePolling } from "@/lib/usePolling"
 import { useServerEvent } from "@/lib/sse"
+import { useLayoutContext } from "@/lib/layoutContext"
+import { useUiModulePrefs } from "@/lib/uiModules"
 import { humanUserName } from "@/lib/userDisplay"
+import { TMDB_IMAGE_BASE, subscriptionStatusMeta } from "@/pages/subscriptions/constants"
+import type { SubscriptionSummary } from "@/pages/subscriptions/types"
 import { SystemResourceCards } from "@/components/dashboard/SystemResourceCards"
 import {
   aggregatePlaybackCountsByDate,
@@ -168,14 +166,15 @@ const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
   }
 
   return (
-    <section className="space-y-3">
+    <section className="space-y-3.5">
       <div className="flex items-baseline justify-between gap-3">
         <h2 className="hg-section-title">近 {weeks.length || 12} 周播放热力</h2>
         <span className="text-[12.5px] font-medium text-muted-foreground tabular-nums">
           {loading ? "读取中..." : `总计 ${dailyTotal} 次`}
         </span>
       </div>
-      <div className="rounded-[14px] border border-border bg-card p-4 sm:p-5">
+      {/* Frameless — sits directly on pure white/black canvas */}
+      <div className="pt-1">
         {loading ? (
           <div className="space-y-2">
             {Array.from({ length: 5 }).map((_, i) => (
@@ -214,7 +213,7 @@ const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
                         key={day.date}
                         style={{ backgroundColor: heatBg(day.count) }}
                         className={`h-3.5 w-full rounded-[3.5px] transition-transform hover:scale-110 ${
-                          day.date === todayKey ? "ring-1.5 ring-primary ring-offset-1 ring-offset-card" : ""
+                          day.date === todayKey ? "ring-1.5 ring-primary ring-offset-1 ring-offset-background" : ""
                         }`}
                         title={`${day.date}：${day.count} 次播放`}
                       />
@@ -246,11 +245,16 @@ const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
 
 export default function DashboardPage() {
   const { toast } = useToast()
+  const navigate = useNavigate()
+  const layoutCtx = useLayoutContext()
+  const [modulePrefs] = useUiModulePrefs()
+
   const [status, setStatus] = useState<Status | null>(null)
   const [embyStats, setEmbyStats] = useState<EmbyStats | null>(null)
   const [embyMonitor, setEmbyMonitor] = useState<EmbyMonitorStatus | null>(null)
   const [scheduledTasks, setScheduledTasks] = useState<ScheduledTask[]>([])
   const [playbackHeatmap, setPlaybackHeatmap] = useState<PlaybackHeatmapData | null>(null)
+  const [subscriptions, setSubscriptions] = useState<SubscriptionSummary[]>([])
   const [embyLoading, setEmbyLoading] = useState(true)
   const [embyMonitorLoading, setEmbyMonitorLoading] = useState(true)
   const [scheduledTasksLoading, setScheduledTasksLoading] = useState(true)
@@ -279,6 +283,25 @@ export default function DashboardPage() {
         setPlaybackHeatmapLoading(false)
       })
   }, [])
+
+  const fetchRecentSubscriptions = useCallback(() => {
+    if (!modulePrefs.subscriptions) {
+      setSubscriptions([])
+      return Promise.resolve()
+    }
+    return apiFetch("/api/subscriptions?status=all")
+      .then(async r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (data && Array.isArray(data.subscriptions)) {
+          setSubscriptions(data.subscriptions.slice(0, 12))
+        }
+      })
+      .catch(() => undefined)
+  }, [modulePrefs.subscriptions])
+
+  useEffect(() => {
+    void fetchRecentSubscriptions()
+  }, [fetchRecentSubscriptions])
 
   const fetchScheduledTasks = useCallback(() => {
     apiFetch("/api/tasks/scheduler")
@@ -313,6 +336,7 @@ export default function DashboardPage() {
   usePolling(fetchDashboardOverview, overviewPollIntervalMs)
   useServerEvent(["dashboard", "playback", "emby", "strm", "config"], () => {
     void fetchDashboardOverview()
+    void fetchRecentSubscriptions()
   })
 
   const caddyRunning = status?.caddy === "running" || status?.caddy === "ok"
@@ -326,11 +350,34 @@ export default function DashboardPage() {
   }
 
   return (
-    <div className="space-y-6">
-      {/* Apple Podcasts Editorial Page Header */}
-      <div className="flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
-        <h1 className="hg-page-title">主页</h1>
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] text-muted-foreground">
+    <div className="space-y-7">
+      {/* Apple Podcasts Frameless Hero Header — Large Title + Inline Metadata Strip (ZERO KPI Boxes) */}
+      <header className="space-y-2.5">
+        <div className="flex items-center justify-between gap-3">
+          <h1 className="hg-page-title">主页</h1>
+          {/* Mobile iOS Apple Podcasts Top-Right Controls: Search + Avatar directly beside Large Title */}
+          {layoutCtx && (
+            <div className="flex shrink-0 items-center gap-2 lg:hidden">
+              <button
+                type="button"
+                onClick={layoutCtx.openCmdk}
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-secondary text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+                aria-label="搜索页面或设置 (⌘K)"
+              >
+                <Search className="h-4 w-4" />
+              </button>
+              <AccountMenu
+                profile={layoutCtx.profile}
+                avatarOnly
+                placement="bottom"
+                onOpenAccountSettings={() => navigate("/settings/general")}
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Calm Frameless Inline Telemetry Strip */}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-muted-foreground tabular-nums">
           <Link
             to="/settings/general"
             className="inline-flex items-center gap-1.5 transition-colors hover:text-foreground"
@@ -339,84 +386,85 @@ export default function DashboardPage() {
             <span>Caddy</span>
             <span className="font-medium text-foreground">{status?.caddy || "检测中"}</span>
           </Link>
+          <span className="text-muted-foreground/40">·</span>
           <Link
             to="/emby"
+            state={{ from: "/" }}
             className="inline-flex items-center gap-1.5 transition-colors hover:text-foreground"
           >
             <span className={`h-2 w-2 shrink-0 rounded-full ${embyStats?.available ? "bg-success" : "bg-muted-foreground/50"}`} />
             <span>Emby</span>
             <span className="font-medium text-foreground">{embyStats?.available ? "在线" : "未连接"}</span>
           </Link>
-        </div>
-      </div>
 
-      {/* Editorial Media Library Summary Strip */}
-      <div className="hg-grid-matrix grid-cols-2 lg:grid-cols-4">
-        {[
-          { label: "电影", value: embyStats?.available ? embyStats.movies.toLocaleString() : "-", unit: "部" },
-          { label: "剧集", value: embyStats?.available ? embyStats.series.toLocaleString() : "-", unit: "部" },
-          { label: "Emby 用户", value: embyStats?.available ? embyStats.users.toLocaleString() : "-", unit: "位" },
-          { label: "近 7 日入库", value: embyStats ? String(embyStats.seven_days_added || 0) : "-", unit: "集" },
-        ].map(item => (
-          <div key={item.label} className="flex flex-col justify-between gap-1.5 px-4 py-3.5 sm:px-5 sm:py-4">
-            <span className="text-[12px] font-medium text-muted-foreground">{item.label}</span>
-            {embyLoading ? (
-              <Skeleton className="h-7 w-16" />
-            ) : (
-              <div className="flex items-baseline gap-1 tabular-nums">
-                <span className="text-[24px] sm:text-[28px] font-bold leading-none tracking-[-0.03em] text-foreground">
-                  {item.value}
-                </span>
-                <span className="text-[12px] text-muted-foreground">{item.unit}</span>
-              </div>
-            )}
-          </div>
-        ))}
-      </div>
-
-      {/* Section 1: Now Playing — 2:3 Poster Spotlight Cards (Apple Podcasts Up Next) */}
-      <section className="space-y-3.5">
-        <div className="hg-section-head">
-          <div className="flex items-center gap-2.5">
-            <h2 className="hg-section-title">正在播放</h2>
-            {sessions.length > 0 && (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-primary/10 px-2.5 py-0.5 text-[11.5px] font-semibold text-primary tabular-nums">
-                <span className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" />
-                {sessions.length} 路活跃
+          {!embyLoading && embyStats?.available && (
+            <>
+              <span className="text-muted-foreground/40">·</span>
+              <span>
+                电影 <strong className="font-semibold text-foreground">{embyStats.movies.toLocaleString()}</strong>
               </span>
-            )}
-          </div>
-          <Link to="/emby" className="inline-flex items-center gap-1 text-[13px] font-medium text-primary hover:underline">
-            查看全部 <ArrowRight className="h-3.5 w-3.5" />
+              <span className="text-muted-foreground/40">·</span>
+              <span>
+                剧集 <strong className="font-semibold text-foreground">{embyStats.series.toLocaleString()}</strong>
+              </span>
+              <span className="text-muted-foreground/40">·</span>
+              <span>
+                用户 <strong className="font-semibold text-foreground">{embyStats.users.toLocaleString()}</strong>
+              </span>
+              <span className="text-muted-foreground/40">·</span>
+              <span>
+                近 7 日 <strong className="font-semibold text-primary">+{embyStats.seven_days_added || 0}</strong> 集
+              </span>
+            </>
+          )}
+        </div>
+      </header>
+
+      {/* Editorial Rail 1: 正在播放 › (Apple Podcasts Up Next Horizontal Shelf) */}
+      <section className="space-y-3.5" aria-label="正在播放">
+        <div className="hg-section-head">
+          <Link
+            to="/emby"
+            state={{ from: "/" }}
+            className="group inline-flex items-center gap-1 text-foreground transition-opacity hover:opacity-80"
+          >
+            <h2 className="hg-section-title">正在播放</h2>
+            <ChevronRight className="h-5 w-5 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
           </Link>
+          {sessions.length > 0 && (
+            <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-primary tabular-nums">
+              <span className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" />
+              {sessions.length} 路活跃
+            </span>
+          )}
         </div>
 
         {embyMonitorLoading ? (
-          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
-            <Skeleton className="h-[118px] w-full rounded-[14px]" />
-            <Skeleton className="h-[118px] w-full rounded-[14px]" />
+          <div className="hg-rail no-scrollbar">
+            <Skeleton className="h-[104px] w-[310px] shrink-0 rounded-[12px]" />
+            <Skeleton className="h-[104px] w-[310px] shrink-0 rounded-[12px]" />
           </div>
         ) : !embyMonitor?.emby_configured ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-border bg-card px-4 py-3.5 text-[13px] text-muted-foreground">
+          <div className="flex flex-wrap items-center justify-between gap-2 py-2 text-[13.5px] text-muted-foreground">
             <span>尚未配置 Emby 服务器，接入后这里将展示实时播放海报与进度。</span>
             <Link to="/settings/emby" className="shrink-0 font-medium text-primary hover:underline">
-              前往配置
+              前往配置 ›
             </Link>
           </div>
         ) : !embyMonitor.enabled ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-border bg-card px-4 py-3.5 text-[13px] text-muted-foreground">
+          <div className="flex flex-wrap items-center justify-between gap-2 py-2 text-[13.5px] text-muted-foreground">
             <span>播放会话监控未启用</span>
             <Link to="/settings/emby" className="shrink-0 font-medium text-primary hover:underline">
-              开启监控
+              开启监控 ›
             </Link>
           </div>
         ) : sessions.length === 0 ? (
-          <div className="flex items-center gap-2.5 rounded-[14px] border border-border bg-card px-4 py-3.5 text-[13px] text-muted-foreground">
-            <span className="h-2 w-2 shrink-0 rounded-full bg-muted-foreground/40" />
+          <div className="flex items-center gap-2 py-2 text-[13.5px] text-muted-foreground">
+            <span className="h-2 w-2 shrink-0 rounded-full bg-muted-foreground/35" />
             <span>当前暂无活跃播放会话</span>
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+          <div className="hg-rail no-scrollbar -mx-1 px-1">
             {sessions.map(session => {
               const networkCount = userNetworks.get(session.user_id || session.user_name)?.size ?? 0
               const risky = networkCount > 1
@@ -426,15 +474,16 @@ export default function DashboardPage() {
               return (
                 <article
                   key={session.session_id}
-                  className="flex items-stretch gap-3.5 rounded-[14px] border border-border bg-card p-3 sm:p-3.5 transition-colors hover:border-[var(--hg-hairline-strong)]"
+                  onClick={() => navigate("/emby", { state: { from: "/" } })}
+                  className="group flex w-[300px] sm:w-[340px] shrink-0 items-stretch gap-3.5 rounded-[12px] p-2 -ml-2 transition-colors hover:bg-[var(--color-surface-hover)] cursor-pointer"
                 >
-                  {/* 2:3 True Movie/TV Poster Frame — Never cropped to awkward square */}
-                  <div className="hg-poster-frame aspect-[2/3] w-[62px] sm:w-[68px] shrink-0">
+                  {/* Pure 2:3 Poster Frame — Zero Overlay Stickers */}
+                  <div className="hg-poster-frame aspect-[2/3] w-[68px] shrink-0">
                     {session.poster_url ? (
                       <img
                         src={session.poster_url}
                         alt={session.media}
-                        className="h-full w-full object-cover"
+                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                         loading="lazy"
                         decoding="async"
                       />
@@ -445,25 +494,23 @@ export default function DashboardPage() {
                     )}
                   </div>
 
-                  {/* Metadata & Progress — min-w-0 + line-clamp-2 prevents truncation glitches */}
-                  <div className="flex min-w-0 flex-1 flex-col justify-between gap-2 py-0.5">
+                  {/* Clean Editorial Metadata */}
+                  <div className="flex min-w-0 flex-1 flex-col justify-between py-0.5">
                     <div className="space-y-1">
-                      <div className="flex items-center gap-1.5">
-                        <Badge variant="primary" className="font-mono text-[10.5px] px-2 py-0">
-                          {session.driver || "302"}
-                        </Badge>
+                      <div className="flex items-center gap-2 text-[11px] font-semibold">
+                        <span className="font-mono text-primary">{session.driver || "302"}</span>
                         {risky && (
-                          <Badge variant="destructive" className="gap-0.5 px-1.5 py-0 text-[10.5px]">
-                            <ShieldAlert className="h-2.5 w-2.5" />多 IP
-                          </Badge>
+                          <span className="inline-flex items-center gap-0.5 text-destructive">
+                            <ShieldAlert className="h-3 w-3" />多 IP
+                          </span>
                         )}
-                        <span className="ml-auto shrink-0 text-[11px] text-muted-foreground tabular-nums">
+                        <span className="ml-auto shrink-0 font-normal text-muted-foreground tabular-nums">
                           {formatStartedAt(session.started_at)}
                         </span>
                       </div>
 
                       <h3
-                        className="line-clamp-2 break-words text-[14px] sm:text-[14.5px] font-semibold leading-[1.32] tracking-[-0.015em] text-foreground"
+                        className="line-clamp-2 break-words text-[14.5px] font-semibold leading-[1.3] tracking-[-0.015em] text-foreground"
                         title={session.media}
                       >
                         {session.media || "未知媒体"}
@@ -476,18 +523,18 @@ export default function DashboardPage() {
                       </div>
                     </div>
 
-                    <div className="space-y-1.5">
-                      <div className="truncate font-mono text-[11px] text-muted-foreground/85 tabular-nums">
+                    <div className="space-y-1">
+                      <div className="truncate font-mono text-[11px] text-muted-foreground/80 tabular-nums">
                         {session.ip || "-"}{session.location ? ` · ${session.location}` : ""}
                       </div>
-                      <div className="flex items-center gap-2.5">
-                        <div className="h-[3.5px] flex-1 overflow-hidden rounded-full bg-secondary">
+                      <div className="flex items-center gap-2">
+                        <div className="h-[3px] flex-1 overflow-hidden rounded-full bg-secondary">
                           <div
                             className="h-full rounded-full bg-primary transition-all"
                             style={{ width: hasProgress ? `${progress}%` : "0%" }}
                           />
                         </div>
-                        <span className="w-8 shrink-0 text-right text-[11px] font-medium text-muted-foreground tabular-nums">
+                        <span className="w-7 shrink-0 text-right text-[11px] font-medium text-muted-foreground tabular-nums">
                           {hasProgress ? `${Math.round(progress)}%` : "-"}
                         </span>
                       </div>
@@ -500,107 +547,140 @@ export default function DashboardPage() {
         )}
       </section>
 
-      {/* Section 2: Heatmap + Scheduled Tasks (Editorial Split) */}
+      {/* Editorial Rail 2: 正在追更 › (Pure Zero-Sticker 2:3 Poster Shelf — Apple Podcasts Signature) */}
+      {modulePrefs.subscriptions && subscriptions.length > 0 && (
+        <section className="space-y-3.5" aria-label="正在追更">
+          <div className="hg-section-head">
+            <Link
+              to="/discover"
+              className="group inline-flex items-center gap-1 text-foreground transition-opacity hover:opacity-80"
+            >
+              <h2 className="hg-section-title">正在追更</h2>
+              <ChevronRight className="h-5 w-5 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
+            </Link>
+            <span className="text-[12.5px] text-muted-foreground tabular-nums">
+              {subscriptions.length} 部订阅
+            </span>
+          </div>
+
+          <div className="hg-rail no-scrollbar">
+            {subscriptions.map(sub => {
+              const total = sub.total_units || 0
+              const donePct = total > 0 ? Math.min(100, Math.round((sub.fulfilled_units / total) * 100)) : 0
+              const stMeta = subscriptionStatusMeta(sub.status)
+              return (
+                <Link
+                  key={sub.id}
+                  to="/discover"
+                  className="group flex w-[124px] sm:w-[146px] shrink-0 flex-col"
+                >
+                  {/* 100% Pure 2:3 Poster — Zero Stickers, Zero Bottom Scrim */}
+                  <div className="hg-poster-frame aspect-[2/3] w-full transition-transform duration-200 group-hover:-translate-y-0.5">
+                    {sub.poster_path ? (
+                      <img
+                        src={`${TMDB_IMAGE_BASE}${sub.poster_path}`}
+                        alt={sub.title}
+                        loading="lazy"
+                        decoding="async"
+                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-secondary p-3 text-center text-muted-foreground">
+                        {sub.kind === "movie" ? <Film className="h-6 w-6 opacity-60" /> : <Tv className="h-6 w-6 opacity-60" />}
+                        <span className="line-clamp-3 break-words text-[11px] font-semibold text-foreground/80">
+                          {sub.title}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Clean Metadata Underneath */}
+                  <div className="mt-2 min-w-0 space-y-1">
+                    <h3
+                      className="line-clamp-2 break-words text-[13px] font-semibold leading-[1.32] tracking-[-0.015em] text-foreground"
+                      title={sub.title}
+                    >
+                      {sub.title}
+                    </h3>
+                    <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
+                      <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", stMeta.dotClass)} />
+                      <span className="truncate">
+                        {sub.fulfilled_units}/{sub.total_units} · {stMeta.label}
+                      </span>
+                    </div>
+                    <div className="h-[2.5px] w-full overflow-hidden rounded-full bg-secondary">
+                      <div
+                        className="h-full rounded-full bg-primary transition-all"
+                        style={{ width: `${donePct}%` }}
+                      />
+                    </div>
+                  </div>
+                </Link>
+              )
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Editorial Section 3: Frameless Heatmap + Scheduled Tasks Hairline List */}
       <div className="hg-section-head !block">
-        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
+        <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_340px]">
           <div className="min-w-0">
             <PlaybackHeatmapPanel data={playbackHeatmap} loading={playbackHeatmapLoading} />
           </div>
 
           <aside className="min-w-0 space-y-3">
             <div className="flex items-baseline justify-between gap-3">
-              <h2 className="hg-section-title flex items-center gap-2">
-                <CalendarClock className="h-4.5 w-4.5 text-primary" />
-                计划任务
-              </h2>
+              <h2 className="hg-section-title">计划任务</h2>
               <span className="text-[12.5px] font-medium text-muted-foreground tabular-nums">
                 {scheduledTasksLoading ? "..." : `${scheduledTasks.length} 项`}
               </span>
             </div>
 
-            <div className="overflow-hidden rounded-[14px] border border-border bg-card">
-              <div className="max-h-[340px] divide-y divide-border/75 overflow-y-auto">
-                {scheduledTasksLoading ? (
-                  <div className="space-y-2.5 p-3.5">
-                    {Array.from({ length: 4 }).map((_, i) => (
-                      <Skeleton key={i} className="h-10 w-full rounded-lg" />
-                    ))}
-                  </div>
-                ) : scheduledTasks.length === 0 ? (
-                  <EmptyState title="暂无计划任务" className="border-0 bg-transparent py-8" />
-                ) : (
-                  scheduledTasks.map((task, idx) => (
-                    <div
-                      key={`${task.name}-${task.next_at}-${idx}`}
-                      className="flex items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-[var(--color-surface-hover)]"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-[13.5px] font-medium text-foreground" title={task.name}>
-                          {task.name}
-                        </div>
-                        <div className="mt-0.5 text-[11.5px] text-muted-foreground tabular-nums">
-                          下次 {formatNextRunTime(task.next_at)}
-                        </div>
+            <div className="max-h-[320px] divide-y divide-border overflow-y-auto">
+              {scheduledTasksLoading ? (
+                <div className="space-y-2.5 py-2">
+                  {Array.from({ length: 4 }).map((_, i) => (
+                    <Skeleton key={i} className="h-10 w-full rounded-lg" />
+                  ))}
+                </div>
+              ) : scheduledTasks.length === 0 ? (
+                <EmptyState title="暂无计划任务" className="border-0 bg-transparent py-8" />
+              ) : (
+                scheduledTasks.map((task, idx) => (
+                  <div
+                    key={`${task.name}-${task.next_at}-${idx}`}
+                    className="flex items-center justify-between gap-3 py-2.5 transition-colors"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[13.5px] font-medium text-foreground" title={task.name}>
+                        {task.name}
                       </div>
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="xs"
-                        className="shrink-0 rounded-full px-3"
-                        disabled={runningScheduledTaskID === task.id}
-                        onClick={() => runScheduledTask(task)}
-                      >
-                        <Play className="h-3 w-3 text-primary" />
-                        执行
-                      </Button>
+                      <div className="mt-0.5 text-[11.5px] text-muted-foreground tabular-nums">
+                        下次 {formatNextRunTime(task.next_at)}
+                      </div>
                     </div>
-                  ))
-                )}
-              </div>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="xs"
+                      className="shrink-0 rounded-full px-3"
+                      disabled={runningScheduledTaskID === task.id}
+                      onClick={() => runScheduledTask(task)}
+                    >
+                      <Play className="h-3 w-3 text-primary" />
+                      执行
+                    </Button>
+                  </div>
+                ))
+              )}
             </div>
           </aside>
         </div>
       </div>
 
-      {/* Section 3 (Mobile & Tablet < lg): Apple Inset Grouped Workspace Directory */}
-      <section className="space-y-3 lg:hidden">
-        <div className="hg-section-head">
-          <h2 className="hg-section-title">资料库与运维</h2>
-        </div>
-        <div className="hg-inset-group divide-y divide-border/75">
-          {[
-            { to: "/emby", icon: Tv, label: "Emby", desc: "活跃审计 · 直链缓存 · 片头片尾 · 用户" },
-            { to: "/storage", icon: Cloud, label: "存储与文件", desc: "115 号池扫码 · WebDAV · 云端文件管理" },
-            { to: "/pipeline", icon: Workflow, label: "媒体管线", desc: "STRM 生成 · 识别整理 · 上传监控" },
-            { to: "/downloaders", icon: Download, label: "下载器", desc: "qBittorrent / Transmission 任务管理" },
-            { to: "/payments", icon: CreditCard, label: "支付与积分", desc: "套餐商品 · 订单流水 · 积分运营" },
-            { to: "/logs", icon: ScrollText, label: "系统日志", desc: "实时日志追踪与异常排查" },
-          ].map(entry => {
-            const Icon = entry.icon
-            return (
-              <Link
-                key={entry.to}
-                to={entry.to}
-                className="flex items-center justify-between gap-3 px-4 py-3 transition-colors active:bg-[var(--color-surface-hover)]"
-              >
-                <div className="flex min-w-0 items-center gap-3">
-                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] bg-primary/10 text-primary">
-                    <Icon className="h-4 w-4" />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-[14px] font-medium text-foreground">{entry.label}</div>
-                    <div className="truncate text-[12px] text-muted-foreground">{entry.desc}</div>
-                  </div>
-                </div>
-                <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground/70" />
-              </Link>
-            )
-          })}
-        </div>
-      </section>
-
-      {/* Section 4: Host Resource Telemetry */}
-      <section className="space-y-3">
+      {/* Editorial Section 4: Frameless Host Resource Telemetry */}
+      <section className="space-y-4">
         <div className="hg-section-head">
           <h2 className="hg-section-title">主机资源</h2>
         </div>

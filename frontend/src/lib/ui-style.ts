@@ -1,18 +1,18 @@
 export const uiStyles = {
   glassPanel:
-    "rounded-[14px] border border-border bg-card text-card-foreground transition-colors",
+    "rounded-[12px] border border-border bg-card text-card-foreground transition-colors",
   glassSubtle:
-    "rounded-[14px] border border-border bg-card transition-colors",
+    "rounded-[12px] border border-border bg-card transition-colors",
   surfaceInset:
-    "rounded-xl border border-border bg-surface",
+    "rounded-[10px] border border-border bg-surface",
   alert:
-    "rounded-xl border px-4 py-3 text-[13px] leading-relaxed",
+    "rounded-[12px] border px-4 py-3 text-[13px] leading-relaxed",
   empty:
-    "rounded-[14px] border border-dashed border-border bg-card/50 px-6 py-10 text-center text-[13px] text-muted-foreground",
+    "rounded-[12px] border border-dashed border-border px-6 py-10 text-center text-[13px] text-muted-foreground",
   tableWrap:
-    "w-full max-w-full overflow-x-auto rounded-[14px] border border-border bg-surface [-webkit-overflow-scrolling:touch]",
+    "w-full max-w-full overflow-x-auto border-y border-border bg-transparent [-webkit-overflow-scrolling:touch]",
   tableHead:
-    "border-b border-border bg-card/85 text-[11.5px] font-semibold tracking-[0.01em] text-muted-foreground",
+    "border-b border-border bg-transparent text-[11.5px] font-semibold tracking-[0.01em] text-muted-foreground",
   tableRow:
     "border-b border-border/80 transition-colors last:border-0 hover:bg-[var(--color-surface-hover)]",
   badge:
@@ -20,5 +20,5 @@ export const uiStyles = {
   filterShell:
     "flex min-w-0 items-center gap-2",
   segmentShell:
-    "inline-flex max-w-full items-center overflow-x-auto no-scrollbar rounded-[11px] bg-secondary/90 p-[3px] gap-0.5",
+    "inline-flex max-w-full items-center overflow-x-auto no-scrollbar rounded-[10px] bg-secondary p-[3px] gap-0.5",
 } as const

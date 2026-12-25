@@ -74,7 +74,7 @@ export function AccountPoolToolbar({
   }, [addPluginMenuOpen])
 
   return (
-    <section className="flex flex-wrap items-center justify-between gap-2.5 rounded-[14px] border border-border bg-card px-3 py-2.5">
+    <section className="flex flex-wrap items-center justify-between gap-2.5 border-b border-border pb-3">
       <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2.5">
         <div className="max-w-full overflow-x-auto no-scrollbar">
           <SegmentedControl

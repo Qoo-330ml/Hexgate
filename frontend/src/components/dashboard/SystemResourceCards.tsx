@@ -212,9 +212,9 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
   const selectedNetLabel = selectedNetworkInterface === totalNetworkInterface ? "全部接口" : selectedNetworkInterface
 
   return (
-    <div className="hg-grid-matrix grid-cols-2 lg:grid-cols-4">
+    <div className="grid grid-cols-2 gap-x-6 gap-y-5 lg:grid-cols-4 lg:gap-x-8">
       {/* CPU */}
-      <div className="flex min-w-0 flex-col justify-between gap-2.5 p-3.5 sm:p-4">
+      <div className="flex min-w-0 flex-col justify-between gap-2">
         <div className="flex items-center justify-between gap-1.5 text-xs text-muted-foreground">
           <span className="flex shrink-0 items-center gap-1.5 font-medium"><Cpu className="h-3.5 w-3.5 text-primary" />CPU</span>
           <span className="truncate text-[11px] font-medium tabular-nums">{systemStats ? `${systemStats.cpu.cores} 核` : "-"}</span>
@@ -237,7 +237,7 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
       </div>
 
       {/* Memory */}
-      <div className="flex min-w-0 flex-col justify-between gap-2.5 p-3.5 sm:p-4">
+      <div className="flex min-w-0 flex-col justify-between gap-2 lg:border-l lg:border-border lg:pl-6">
         <div className="flex items-center justify-between gap-1.5 text-xs text-muted-foreground">
           <span className="flex shrink-0 items-center gap-1.5 font-medium"><MemoryStick className="h-3.5 w-3.5 text-primary" />内存</span>
           <span className="truncate text-[11px] font-medium tabular-nums">{systemStats ? `${systemStats.mem.used_percent.toFixed(0)}%` : "-"}</span>
@@ -265,7 +265,7 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
       </div>
 
       {/* Disk */}
-      <div className="flex min-w-0 flex-col justify-between gap-2.5 p-3.5 sm:p-4">
+      <div className="flex min-w-0 flex-col justify-between gap-2 lg:border-l lg:border-border lg:pl-6">
         <div className="flex items-center justify-between gap-1.5 text-xs text-muted-foreground">
           <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium"><HardDrive className="h-3.5 w-3.5 text-primary" />磁盘</span>
           {diskPaths.length > 1 ? (
@@ -323,7 +323,7 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
       </div>
 
       {/* Network */}
-      <div className="flex min-w-0 flex-col justify-between gap-2 p-3.5 sm:p-4">
+      <div className="flex min-w-0 flex-col justify-between gap-2 lg:border-l lg:border-border lg:pl-6">
         <div className="flex items-center justify-between gap-1.5 text-xs text-muted-foreground">
           <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium"><Network className="h-3.5 w-3.5 text-primary" />网络</span>
           <button

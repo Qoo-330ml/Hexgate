@@ -35,8 +35,8 @@ const defaultAdmin: AdminData = {
 const maxAvatarFileSize = 5 * 1024 * 1024
 
 const themeOptions: Array<{ value: ThemeMode; label: string; desc: string; icon: typeof Sun }> = [
-  { value: "light", label: "浅色", desc: "纯白编辑部画布与柔和分组卡片", icon: Sun },
-  { value: "dark", label: "深色", desc: "纯净深炭灰画布与柔和层级", icon: Moon },
+  { value: "light", label: "浅色", desc: "纯白无框画布与原生分组设置", icon: Sun },
+  { value: "dark", label: "深色", desc: "纯黑无框画布与深灰分组层级", icon: Moon },
   { value: "system", label: "跟随系统", desc: "自动同步操作系统外观", icon: Monitor },
 ]
 

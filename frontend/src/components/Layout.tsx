@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react"
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom"
 import {
   ChevronLeft,
@@ -20,6 +20,7 @@ import { apiFetch, applyTheme, applyUiTheme, cn } from "@/lib/utils"
 import { normalizeTheme, type ProfileData } from "@/lib/config"
 import { useUiModulePrefs } from "@/lib/uiModules"
 import { startServerEvents, stopServerEvents } from "@/lib/sse"
+import type { LayoutOutletContext } from "@/lib/layoutContext"
 import { HexgateLogo } from "@/components/HexgateLogo"
 import AccountMenu from "@/components/AccountMenu"
 import MobileBottomDock, { type DockNavItem } from "@/components/MobileBottomDock"
@@ -47,12 +48,12 @@ type SidebarGroup = {
   items: SidebarItem[]
 }
 
-const HOME_SUB_PREFIXES = ["/emby", "/storage", "/pipeline", "/downloaders", "/payments", "/logs"]
+const OPS_SUB_PREFIXES = ["/emby", "/storage", "/pipeline", "/downloaders", "/payments", "/logs"]
 
 const ROUTE_LABELS: Array<{ prefix: string; label: string; exact?: boolean }> = [
   { prefix: "/", label: "主页", exact: true },
   { prefix: "/emby", label: "Emby" },
-  { prefix: "/discover", label: "订阅发现" },
+  { prefix: "/discover", label: "资源订阅" },
   { prefix: "/storage", label: "存储与文件" },
   { prefix: "/pipeline", label: "媒体管线" },
   { prefix: "/downloaders", label: "下载器" },
@@ -84,6 +85,8 @@ export default function Layout() {
   const [linkSubmitOpen, setLinkSubmitOpen] = useState(false)
   const [linkSubmitMounted, setLinkSubmitMounted] = useState(false)
   const [profile, setProfile] = useState<ProfileData>(defaultProfile)
+  const [scrolled, setScrolled] = useState(false)
+  const mainRef = useRef<HTMLElement>(null)
 
   const openCmdk = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
     setCmdkOpen(prev => {
@@ -117,6 +120,14 @@ export default function Layout() {
     }
   }, [navigate, openCmdk, openLinkSubmit])
 
+  // Reset scroll position & floating bar state on top-level route change
+  useEffect(() => {
+    if (mainRef.current) {
+      mainRef.current.scrollTop = 0
+    }
+    setScrolled(false)
+  }, [location.pathname])
+
   const desktopGroups = useMemo<SidebarGroup[]>(() => {
     return [
       {
@@ -147,7 +158,9 @@ export default function Layout() {
     ]
   }, [modulePrefs.subscriptions])
 
-  // 移动端底部胶囊严格保持「主页 / 订阅 / 设置」三项
+  const fromHome = (location.state as { from?: string } | null)?.from === "/"
+
+  // 移动端底部胶囊严格保持「主页 / 订阅 / 设置」三项；运维路由归属「设置」（从主页「正在播放 ›」点入时归属「主页」）
   const mobileDockItems = useMemo<DockNavItem[]>(() => {
     return [
       {
@@ -157,14 +170,21 @@ export default function Layout() {
         icon: LayoutDashboard,
         end: true,
         mobilePrimary: true,
-        matchPrefixes: HOME_SUB_PREFIXES,
+        matchPrefixes: fromHome ? OPS_SUB_PREFIXES : undefined,
       },
       ...(modulePrefs.subscriptions
         ? [{ to: "/discover", label: "订阅", shortLabel: "订阅", icon: Sparkles, mobilePrimary: true }]
         : []),
-      { to: "/settings", label: "设置", shortLabel: "设置", icon: Settings, mobilePrimary: true },
+      {
+        to: "/settings",
+        label: "设置",
+        shortLabel: "设置",
+        icon: Settings,
+        mobilePrimary: true,
+        matchPrefixes: fromHome ? undefined : OPS_SUB_PREFIXES,
+      },
     ]
-  }, [modulePrefs.subscriptions])
+  }, [fromHome, modulePrefs.subscriptions])
 
   const loadProfile = useCallback(() => {
     apiFetch("/api/profile")
@@ -197,8 +217,17 @@ export default function Layout() {
     return () => window.removeEventListener("hexgate:profile-updated", loadProfile)
   }, [loadProfile])
 
+  const outletContext = useMemo<LayoutOutletContext>(
+    () => ({
+      profile,
+      openCmdk: () => openCmdk(true),
+      openLinkSubmit: () => openLinkSubmit(true),
+    }),
+    [openCmdk, openLinkSubmit, profile]
+  )
+
   const isSettingsRoute = location.pathname === "/settings" || location.pathname.startsWith("/settings/")
-  const isMobileHomeSubRoute = HOME_SUB_PREFIXES.some(
+  const isMobileOpsSubRoute = OPS_SUB_PREFIXES.some(
     prefix => location.pathname === prefix || location.pathname.startsWith(`${prefix}/`)
   )
   const currentTitle = getRouteLabel(location.pathname)
@@ -225,14 +254,14 @@ export default function Layout() {
           <button
             type="button"
             onClick={() => openCmdk(true)}
-            className="flex h-8.5 w-full items-center justify-between gap-2 rounded-[10px] border border-transparent bg-secondary/80 px-2.5 text-[12.5px] text-muted-foreground transition-colors hover:border-border hover:bg-secondary hover:text-foreground cursor-pointer"
+            className="flex h-8 w-full items-center justify-between gap-2 rounded-[9px] bg-black/[0.055] px-2.5 text-[12.5px] text-muted-foreground transition-colors hover:bg-black/[0.08] hover:text-foreground dark:bg-white/[0.08] dark:hover:bg-white/[0.12] cursor-pointer"
             aria-label="搜索页面或设置 (⌘K)"
           >
             <span className="flex items-center gap-2">
               <Search className="h-3.5 w-3.5" />
               <span>搜索</span>
             </span>
-            <kbd className="rounded border border-border bg-background/80 px-1.5 py-0.2 font-mono text-[10px] text-muted-foreground">
+            <kbd className="rounded bg-background/70 px-1.5 py-0.2 font-mono text-[10px] text-muted-foreground">
               ⌘K
             </kbd>
           </button>
@@ -256,7 +285,7 @@ export default function Layout() {
                       end={item.end}
                       aria-current={active ? "page" : undefined}
                       className={cn(
-                        "flex h-9 items-center gap-2.5 rounded-[10px] px-2.5 text-[13.5px] transition-colors",
+                        "flex h-8.5 items-center gap-2.5 rounded-[8px] px-2.5 text-[13.5px] transition-colors",
                         active
                           ? "bg-[var(--color-surface-active)] font-semibold text-foreground"
                           : "font-medium text-foreground/82 hover:bg-[var(--color-surface-hover)] hover:text-foreground"
@@ -276,12 +305,12 @@ export default function Layout() {
         </nav>
 
         {/* Pinned Footer: Unified Settings + Admin Account */}
-        <div className="shrink-0 space-y-1.5 border-t border-border p-2.5">
+        <div className="shrink-0 space-y-1 border-t border-border p-2.5">
           <NavLink
             to="/settings"
             aria-current={isSettingsRoute ? "page" : undefined}
             className={cn(
-              "flex h-9 items-center gap-2.5 rounded-[10px] px-2.5 text-[13.5px] transition-colors",
+              "flex h-8.5 items-center gap-2.5 rounded-[8px] px-2.5 text-[13.5px] transition-colors",
               isSettingsRoute
                 ? "bg-[var(--color-surface-active)] font-semibold text-foreground"
                 : "font-medium text-foreground/82 hover:bg-[var(--color-surface-hover)] hover:text-foreground"
@@ -292,7 +321,7 @@ export default function Layout() {
               strokeWidth={isSettingsRoute ? 2.2 : 1.9}
             />
             <span className="min-w-0 flex-1 truncate">系统设置</span>
-            <kbd className="rounded border border-border bg-background/70 px-1.5 py-0.2 font-mono text-[10px] text-muted-foreground">
+            <kbd className="rounded bg-background/70 px-1.5 py-0.2 font-mono text-[10px] text-muted-foreground">
               ⌘,
             </kbd>
           </NavLink>
@@ -308,109 +337,105 @@ export default function Layout() {
         </div>
       </aside>
 
-      {/* Right Main Column */}
+      {/* Right Main Column — True Dual Canvas (Pure White/Black vs Apple Settings Inset Grouped) */}
       <div
         className={cn(
           "flex min-w-0 flex-1 flex-col overflow-hidden",
           isSettingsRoute ? "hg-settings-stage bg-[var(--hg-settings-canvas)]" : "bg-background"
         )}
       >
-        {/* Desktop Minimal Top Toolbar (Clean, Calm, No Live Capsule) */}
-        <header className="hg-glass sticky top-0 z-30 hidden h-12 shrink-0 items-center justify-between border-b border-border/80 px-5 lg:flex">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => navigate(-1)}
-              className="flex h-7.5 w-7.5 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--color-surface-hover)] hover:text-foreground cursor-pointer"
-              aria-label="后退"
-              title="后退"
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate(1)}
-              className="flex h-7.5 w-7.5 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--color-surface-hover)] hover:text-foreground cursor-pointer"
-              aria-label="前进"
-              title="前进"
-            >
-              <ChevronRight className="h-4 w-4" />
-            </button>
-            <span className="ml-1.5 truncate text-[13px] font-semibold text-muted-foreground">
-              {currentTitle}
-            </span>
-          </div>
+        {/* Mobile Pushed-In Ops Navigation Bar ONLY (Root tabs have ZERO top bar — Apple Podcasts iOS style) */}
+        {isMobileOpsSubRoute && (
+          <header className="hg-glass pt-safe sticky top-0 z-30 shrink-0 border-b border-border/80 lg:hidden">
+            <div className="mx-auto flex h-11 w-full items-center justify-between gap-2 px-3">
+              <button
+                type="button"
+                onClick={() => navigate(fromHome ? "/" : "/settings")}
+                className="inline-flex shrink-0 items-center gap-0.5 text-[15px] font-medium text-primary cursor-pointer"
+              >
+                <ChevronLeft className="h-5 w-5 -ml-1" />
+                <span>{fromHome ? "主页" : "设置"}</span>
+              </button>
 
-          <div className="flex shrink-0 items-center gap-2">
+              <span className="min-w-0 truncate text-[15px] font-semibold text-foreground">
+                {currentTitle}
+              </span>
+
+              <button
+                type="button"
+                onClick={() => openCmdk(true)}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-primary transition-colors hover:bg-[var(--color-surface-hover)] cursor-pointer"
+                aria-label="搜索页面或设置 (⌘K)"
+              >
+                <Search className="h-4 w-4" />
+              </button>
+            </div>
+          </header>
+        )}
+
+        {/* Main Scrollable Viewport */}
+        <main
+          ref={mainRef}
+          onScroll={e => {
+            const next = e.currentTarget.scrollTop > 24
+            if (next !== scrolled) setScrolled(next)
+          }}
+          className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden [-webkit-overflow-scrolling:touch]"
+        >
+          {/* Desktop Floating Translucent Bar — Completely invisible at rest, fades in on scroll */}
+          <div
+            data-scrolled={scrolled ? "true" : "false"}
+            className="hg-floating-bar sticky top-0 z-30 hidden h-11 items-center justify-between px-6 lg:flex"
+          >
+            <div className="flex min-w-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => navigate(-1)}
+                className="flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-[var(--color-surface-hover)] hover:text-foreground cursor-pointer"
+                aria-label="后退"
+                title="后退"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate(1)}
+                className="flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-[var(--color-surface-hover)] hover:text-foreground cursor-pointer"
+                aria-label="前进"
+                title="前进"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+              <span
+                className={cn(
+                  "ml-2 truncate text-[13.5px] font-semibold text-foreground transition-opacity duration-150",
+                  scrolled ? "opacity-100" : "pointer-events-none opacity-0"
+                )}
+              >
+                {currentTitle}
+              </span>
+            </div>
+
             <button
               type="button"
               onClick={() => openLinkSubmit(true)}
-              className="inline-flex h-7.5 items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 text-[12.5px] font-medium text-foreground transition-colors hover:border-[var(--hg-hairline-strong)] hover:bg-secondary/60 cursor-pointer"
+              className="inline-flex h-7 items-center gap-1.5 rounded-full bg-secondary/90 px-3 text-[12px] font-medium text-foreground transition-colors hover:bg-secondary cursor-pointer"
               title="智能链接提交（磁力 / ED2K / 种子 / 115 分享）"
             >
               <Link2 className="h-3.5 w-3.5 text-primary" />
               <span>链接提交</span>
             </button>
           </div>
-        </header>
 
-        {/* Mobile & Tablet Compact Header (< lg) */}
-        <header className="hg-glass pt-safe sticky top-0 z-30 shrink-0 border-b border-border/80 lg:hidden">
-          <div className="mx-auto flex h-12 w-full items-center justify-between gap-3 px-4">
-            {isMobileHomeSubRoute ? (
-              <button
-                type="button"
-                onClick={() => navigate("/")}
-                className="inline-flex shrink-0 items-center gap-0.5 text-[14.5px] font-medium text-primary cursor-pointer"
-              >
-                <ChevronLeft className="h-4.5 w-4.5" />
-                <span>主页</span>
-              </button>
-            ) : (
-              <NavLink to="/" className="flex shrink-0 items-center gap-2 text-foreground">
-                <span className="flex h-6.5 w-6.5 shrink-0 items-center justify-center rounded-[7px] bg-primary text-primary-foreground">
-                  <HexgateLogo className="h-[14px] w-[14px] text-primary-foreground" />
-                </span>
-                <span className="text-[15px] font-bold tracking-[-0.025em]">Hexgate</span>
-              </NavLink>
-            )}
-
-            {isMobileHomeSubRoute && (
-              <span className="min-w-0 truncate text-[14.5px] font-semibold text-foreground">
-                {currentTitle}
-              </span>
-            )}
-
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => openCmdk(true)}
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-secondary/80 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground cursor-pointer"
-                aria-label="搜索页面或设置 (⌘K)"
-                title="搜索页面或设置 (⌘K)"
-              >
-                <Search className="h-3.5 w-3.5" />
-              </button>
-
-              <AccountMenu
-                profile={profile}
-                placement="bottom"
-                onOpenAccountSettings={() => navigate("/settings/general")}
-              />
-            </div>
-          </div>
-        </header>
-
-        {/* Main Scrollable Viewport — Dynamic Readable Width */}
-        <main className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden [-webkit-overflow-scrolling:touch]">
           <div
             key={location.pathname.split("/")[1] || "home"}
             className={cn(
-              "mdy-page-enter mx-auto w-full px-4 pt-4 pb-[calc(var(--mobile-dock-clearance)+env(safe-area-inset-bottom,0px)+16px)] sm:px-6 lg:px-8 lg:pt-6 lg:pb-12",
-              isSettingsRoute ? "max-w-[980px]" : "max-w-[1360px]"
+              "mdy-page-enter mx-auto w-full px-4 pb-[calc(var(--mobile-dock-clearance)+env(safe-area-inset-bottom,0px)+16px)] sm:px-6 lg:px-10 lg:pt-2 lg:pb-14",
+              !isMobileOpsSubRoute ? "pt-[calc(env(safe-area-inset-top,0px)+16px)]" : "pt-4",
+              isSettingsRoute ? "max-w-[920px]" : "max-w-[1320px]"
             )}
           >
-            <Outlet />
+            <Outlet context={outletContext} />
           </div>
         </main>
       </div>

@@ -1,88 +1,94 @@
 @import "tailwindcss";
 
 /* =========================================================
-   Hexgate × Apple Podcasts Editorial Design System
-   Light: Pure Editorial Canvas (#ffffff) + Frosted Sidebar (#f5f5f7) + Whisper Mist Cards (#f7f7f9) + #1d62f0
-   Dark:  Pure Charcoal Canvas (#141416) + Frosted Sidebar (#1b1b1e) + Matte Elevated Cards (#1f1f22) + #4db8ff
+   Hexgate × Apple Podcasts v2 Frameless Dual-Canvas System
+   Light: Pure White (#ffffff) Editorial Canvas + Translucent Sidebar (#f5f5f7)
+          Settings Canvas (#f2f2f7) + Borderless Inset Grouped Cards (#ffffff)
+          Brand Accent: Apple System Blue (#007aff)
+   Dark:  Pure Black (#000000) Editorial Canvas + Translucent Sidebar (#161618)
+          Settings Canvas (#000000) + Inset Grouped Cards (#1c1c1e)
+          Brand Accent: Apple Dark System Blue (#0a84ff)
    ========================================================= */
 @theme {
   --color-background: #ffffff;
   --color-foreground: #1d1d1f;
-  --color-card: #f7f7f9;
+  --color-card: #ffffff;
   --color-card-foreground: #1d1d1f;
   --color-popover: #ffffff;
   --color-popover-foreground: #1d1d1f;
-  --color-primary: #1d62f0;
+  --color-primary: #007aff;
   --color-primary-foreground: #ffffff;
-  --color-secondary: #efeff2;
+  --color-secondary: #f2f2f7;
   --color-secondary-foreground: #1d1d1f;
-  --color-muted: #efeff2;
+  --color-muted: #f2f2f7;
   --color-muted-foreground: #6e6e73;
-  --color-accent: rgba(29, 98, 240, 0.1);
-  --color-accent-foreground: #1d62f0;
-  --color-destructive: #e5484d;
+  --color-accent: rgba(0, 122, 255, 0.11);
+  --color-accent-foreground: #007aff;
+  --color-destructive: #ff3b30;
   --color-destructive-foreground: #ffffff;
-  --color-success: #248a3d;
+  --color-success: #34c759;
   --color-success-foreground: #ffffff;
-  --color-info: #1d62f0;
+  --color-info: #007aff;
   --color-info-foreground: #ffffff;
-  --color-warning: #d97706;
+  --color-warning: #ff9500;
   --color-warning-foreground: #ffffff;
-  --color-border: rgba(0, 0, 0, 0.068);
+  --color-border: rgba(0, 0, 0, 0.08);
   --color-input: rgba(0, 0, 0, 0.1);
-  --color-ring: rgba(29, 98, 240, 0.22);
-  --color-sidebar: rgba(246, 246, 248, 0.88);
+  --color-ring: rgba(0, 122, 255, 0.26);
+  --color-sidebar: rgba(245, 245, 247, 0.86);
   --color-surface: #ffffff;
-  --color-surface-hover: rgba(0, 0, 0, 0.038);
-  --color-surface-active: rgba(29, 98, 240, 0.1);
-  --radius: 1rem;
+  --color-surface-hover: rgba(0, 0, 0, 0.04);
+  --color-surface-active: rgba(0, 122, 255, 0.11);
+  --radius: 0.75rem;
 }
 
 :root {
-  /* Core HSL Tokens (Light) */
+  /* Core HSL Tokens (Light — Pure White Canvas) */
   --bg-main: 0 0% 100%;
-  --bg-card: 240 14% 97%;
+  --bg-card: 0 0% 100%;
   --bg-card-elevated: 0 0% 100%;
-  --bg-card-hover: 240 8% 93%;
+  --bg-card-hover: 240 14% 94%;
   --bg-input: 0 0% 100%;
   --text-main: 240 4% 12%;
   --text-muted: 240 2% 43%;
   --text-subtle: 240 3% 56%;
-  --mdy-accent: #1d62f0;
-  --mdy-accent-2: #0e53dd;
-  --mdy-btn-primary: #1d62f0;
-  --mdy-btn-primary-hover: #0e53dd;
+  --mdy-accent: #007aff;
+  --mdy-accent-2: #0062cc;
+  --mdy-btn-primary: #007aff;
+  --mdy-btn-primary-hover: #0062cc;
   --mdy-btn-on-primary: #ffffff;
   --hg-settings-canvas: #f2f2f7;
   --hg-settings-group: #ffffff;
 
   /* Apple Frosted Glass & Tab Bar Layers (Light) */
   --lg-fill: rgba(255, 255, 255, 0.82);
-  --lg-fill-strong: rgba(255, 255, 255, 0.88);
-  --lg-border: rgba(0, 0, 0, 0.075);
-  --hg-tabbar-bg: rgba(250, 250, 252, 0.86);
-  --dock-ink: rgba(29, 29, 31, 0.56);
+  --lg-fill-strong: rgba(255, 255, 255, 0.86);
+  --lg-border: rgba(0, 0, 0, 0.08);
+  --hg-tabbar-bg: rgba(255, 255, 255, 0.86);
+  --dock-ink: rgba(29, 29, 31, 0.52);
   --dock-ink-hover: rgba(29, 29, 31, 0.92);
 
   /* Dock & Layout Geometry */
-  --mobile-dock-clearance: 74px;
+  --mobile-dock-clearance: 68px;
   --ease-route: cubic-bezier(0.32, 0.72, 0, 1);
 
   /* Hexgate Semantic Aliases */
   --hg-card-pad: 1rem;
   --hg-grid-line: rgba(0, 0, 0, 0.035);
-  --hg-hairline: rgba(0, 0, 0, 0.068);
-  --hg-hairline-strong: rgba(0, 0, 0, 0.13);
+  --hg-hairline: rgba(0, 0, 0, 0.08);
+  --hg-hairline-strong: rgba(0, 0, 0, 0.14);
   --hg-glass: rgba(255, 255, 255, 0.86);
   --hg-shadow-card: none;
-  --hg-shadow-elevated: 0 16px 44px rgba(0, 0, 0, 0.11), 0 2px 8px rgba(0, 0, 0, 0.05);
-  --hg-poster-shadow: 0 4px 14px rgba(0, 0, 0, 0.1), 0 1px 3px rgba(0, 0, 0, 0.06);
+  --hg-shadow-elevated: 0 18px 48px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.05);
+  --hg-poster-shadow: 0 6px 18px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.06);
   --hg-switch-off: rgba(120, 120, 128, 0.28);
-  --hg-heat-0: #eaeaf0;
-  --hg-heat-1: #cce0ff;
-  --hg-heat-2: #85b5ff;
-  --hg-heat-3: #3d85f8;
-  --hg-heat-4: #1d62f0;
+  --hg-heat-0: #ebebf0;
+  --hg-heat-1: #cce3ff;
+  --hg-heat-2: #80bfff;
+  --hg-heat-3: #3399ff;
+  --hg-heat-4: #007aff;
+  --hg-scrollbar-thumb: rgba(0, 0, 0, 0.18);
+  --hg-scrollbar-track: transparent;
   color-scheme: light;
 }
 
@@ -93,76 +99,78 @@
 }
 
 .dark {
-  /* Tailwind Semantic Overrides (Apple Podcasts Dark Charcoal Palette) */
-  --color-background: #141416;
-  --color-foreground: #f5f5f7;
-  --color-card: #1f1f22;
-  --color-card-foreground: #f5f5f7;
-  --color-popover: #242428;
-  --color-popover-foreground: #f5f5f7;
-  --color-primary: #4db8ff;
-  --color-primary-foreground: #06131f;
-  --color-secondary: #2a2a2e;
-  --color-secondary-foreground: #f5f5f7;
-  --color-muted: #2a2a2e;
-  --color-muted-foreground: #98989f;
-  --color-accent: rgba(77, 184, 255, 0.15);
-  --color-accent-foreground: #4db8ff;
-  --color-destructive: #ff6961;
+  /* Tailwind Semantic Overrides (Apple Podcasts True Pure Black Palette) */
+  --color-background: #000000;
+  --color-foreground: #ffffff;
+  --color-card: #0b0b0d;
+  --color-card-foreground: #ffffff;
+  --color-popover: #1c1c1e;
+  --color-popover-foreground: #ffffff;
+  --color-primary: #0a84ff;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #1c1c1e;
+  --color-secondary-foreground: #ffffff;
+  --color-muted: #1c1c1e;
+  --color-muted-foreground: #98989d;
+  --color-accent: rgba(10, 132, 255, 0.18);
+  --color-accent-foreground: #0a84ff;
+  --color-destructive: #ff453a;
   --color-destructive-foreground: #ffffff;
   --color-success: #30d158;
   --color-success-foreground: #042516;
-  --color-info: #4db8ff;
-  --color-info-foreground: #06131f;
+  --color-info: #0a84ff;
+  --color-info-foreground: #ffffff;
   --color-warning: #ff9f0a;
   --color-warning-foreground: #1b170d;
-  --color-border: rgba(255, 255, 255, 0.08);
-  --color-input: rgba(255, 255, 255, 0.11);
-  --color-ring: rgba(77, 184, 255, 0.3);
-  --color-sidebar: rgba(26, 26, 29, 0.88);
-  --color-surface: #252529;
-  --color-surface-hover: rgba(255, 255, 255, 0.055);
-  --color-surface-active: rgba(77, 184, 255, 0.15);
+  --color-border: rgba(255, 255, 255, 0.11);
+  --color-input: rgba(255, 255, 255, 0.13);
+  --color-ring: rgba(10, 132, 255, 0.34);
+  --color-sidebar: rgba(22, 22, 24, 0.88);
+  --color-surface: #1c1c1e;
+  --color-surface-hover: rgba(255, 255, 255, 0.06);
+  --color-surface-active: rgba(10, 132, 255, 0.18);
 
-  /* Core HSL Tokens (Dark) */
-  --bg-main: 240 5% 8%;
-  --bg-card: 240 5% 13%;
-  --bg-card-elevated: 240 5% 16%;
-  --bg-card-hover: 240 5% 18%;
-  --bg-input: 240 5% 11%;
-  --text-main: 240 6% 96%;
-  --text-muted: 240 3% 62%;
-  --text-subtle: 240 3% 46%;
-  --mdy-accent: #4db8ff;
-  --mdy-accent-2: #57aaff;
-  --mdy-btn-primary: #176fcc;
-  --mdy-btn-primary-hover: #2585e1;
+  /* Core HSL Tokens (Dark — Pure Black Canvas) */
+  --bg-main: 0 0% 0%;
+  --bg-card: 240 8% 5%;
+  --bg-card-elevated: 240 3% 11%;
+  --bg-card-hover: 240 3% 15%;
+  --bg-input: 240 3% 11%;
+  --text-main: 0 0% 100%;
+  --text-muted: 240 3% 61%;
+  --text-subtle: 240 3% 45%;
+  --mdy-accent: #0a84ff;
+  --mdy-accent-2: #409cff;
+  --mdy-btn-primary: #0a84ff;
+  --mdy-btn-primary-hover: #409cff;
   --mdy-btn-on-primary: #ffffff;
-  --hg-settings-canvas: #111113;
-  --hg-settings-group: #1e1e21;
+  --hg-settings-canvas: #000000;
+  --hg-settings-group: #1c1c1e;
 
   /* Apple Frosted Glass & Tab Bar Layers (Dark) */
-  --lg-fill: rgba(28, 28, 31, 0.82);
-  --lg-fill-strong: rgba(28, 28, 31, 0.9);
-  --lg-border: rgba(255, 255, 255, 0.09);
-  --hg-tabbar-bg: rgba(22, 22, 24, 0.88);
-  --dock-ink: rgba(242, 242, 245, 0.56);
-  --dock-ink-hover: rgba(255, 255, 255, 0.95);
+  --lg-fill: rgba(16, 16, 18, 0.82);
+  --lg-fill-strong: rgba(16, 16, 18, 0.88);
+  --lg-border: rgba(255, 255, 255, 0.11);
+  --hg-tabbar-bg: rgba(16, 16, 18, 0.86);
+  --dock-ink: rgba(255, 255, 255, 0.52);
+  --dock-ink-hover: rgba(255, 255, 255, 0.96);
 
   /* Hexgate Semantic Aliases */
-  --hg-grid-line: rgba(255, 255, 255, 0.03);
-  --hg-hairline: rgba(255, 255, 255, 0.08);
-  --hg-hairline-strong: rgba(255, 255, 255, 0.15);
-  --hg-glass: rgba(26, 26, 29, 0.84);
+  --hg-grid-line: rgba(255, 255, 255, 0.04);
+  --hg-hairline: rgba(255, 255, 255, 0.11);
+  --hg-hairline-strong: rgba(255, 255, 255, 0.18);
+  --hg-glass: rgba(22, 22, 24, 0.86);
   --hg-shadow-card: none;
-  --hg-shadow-elevated: 0 24px 64px rgba(0, 0, 0, 0.58), 0 4px 14px rgba(0, 0, 0, 0.28);
-  --hg-poster-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
-  --hg-switch-off: #3a3a3c;
-  --hg-heat-0: #26262a;
-  --hg-heat-1: #103252;
-  --hg-heat-2: #14538a;
-  --hg-heat-3: #1d7ec7;
-  --hg-heat-4: #4db8ff;
+  --hg-shadow-elevated: 0 24px 64px rgba(0, 0, 0, 0.68), 0 4px 14px rgba(0, 0, 0, 0.35);
+  --hg-poster-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  --hg-switch-off: #39393d;
+  --hg-heat-0: #1c1c1e;
+  --hg-heat-1: #0b2d52;
+  --hg-heat-2: #0f4f94;
+  --hg-heat-3: #106ed4;
+  --hg-heat-4: #0a84ff;
+  --hg-scrollbar-thumb: rgba(255, 255, 255, 0.22);
+  --hg-scrollbar-track: transparent;
   color-scheme: dark;
 }
 
@@ -174,8 +182,10 @@
   html {
     background-color: var(--color-background);
     color: var(--color-foreground);
+    accent-color: var(--mdy-accent);
     -webkit-text-size-adjust: 100%;
     overscroll-behavior-y: none;
+    scrollbar-color: var(--hg-scrollbar-thumb) var(--hg-scrollbar-track);
   }
 
   body {
@@ -190,7 +200,7 @@
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
     -webkit-tap-highlight-color: transparent;
-    transition: background-color 0.22s ease, color 0.22s ease;
+    transition: background-color 0.2s ease, color 0.2s ease;
   }
 
   /* 防止 iOS Safari 聚焦输入框时触发页面自动缩放 */
@@ -222,7 +232,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Clean Apple Sign-in / Editorial Backdrop (no purple glow) */
+/* Clean Apple Sign-in / Settings Backdrop */
 .hg-apple-ambient,
 .hg-architect-grid {
   background-color: var(--hg-settings-canvas);
@@ -231,81 +241,123 @@
 /* Apple Podcasts Frosted Surface */
 .hg-glass {
   background: var(--lg-fill-strong);
-  backdrop-filter: blur(28px) saturate(1.7);
-  -webkit-backdrop-filter: blur(28px) saturate(1.7);
+  backdrop-filter: blur(28px) saturate(1.75);
+  -webkit-backdrop-filter: blur(28px) saturate(1.75);
 }
 
 /* Apple Podcasts Translucent Left Sidebar */
 .hg-sidebar-shell {
   background: var(--color-sidebar);
-  backdrop-filter: blur(32px) saturate(1.65);
-  -webkit-backdrop-filter: blur(32px) saturate(1.65);
+  backdrop-filter: blur(32px) saturate(1.7);
+  -webkit-backdrop-filter: blur(32px) saturate(1.7);
 }
 
-/* Apple Podcasts Editorial Typography & Artwork Helpers */
+/* Desktop Floating Top Bar — Transparent at rest, Frosted only when scrolled */
+.hg-floating-bar {
+  background: transparent;
+  border-bottom: 1px solid transparent;
+  transition: background-color 0.2s ease, border-color 0.2s ease, backdrop-filter 0.2s ease;
+}
+
+.hg-floating-bar[data-scrolled="true"] {
+  background: var(--lg-fill-strong);
+  backdrop-filter: blur(28px) saturate(1.75);
+  -webkit-backdrop-filter: blur(28px) saturate(1.75);
+  border-bottom-color: var(--hg-hairline);
+}
+
+/* Apple Podcasts Editorial Typography */
 .hg-page-title {
-  font-size: 26px;
+  font-size: 32px;
   font-weight: 700;
-  line-height: 1.15;
-  letter-spacing: -0.035em;
+  line-height: 1.08;
+  letter-spacing: -0.032em;
   color: var(--color-foreground);
 }
 
-@media (min-width: 640px) {
+@media (min-width: 1024px) {
   .hg-page-title {
-    font-size: 30px;
+    font-size: 34px;
   }
 }
 
 .hg-section-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 8px 12px;
-  padding-top: 20px;
+  padding-top: 22px;
   border-top: 1px solid var(--hg-hairline);
 }
 
 .hg-section-title {
-  font-size: 18px;
+  font-size: 20px;
   font-weight: 700;
-  line-height: 1.25;
+  line-height: 1.22;
   letter-spacing: -0.025em;
   color: var(--color-foreground);
 }
 
+/* Native Horizontal Editorial Rail (Apple Podcasts Shelf) */
+.hg-rail {
+  display: flex;
+  gap: 16px;
+  overflow-x: auto;
+  overflow-y: visible;
+  scroll-snap-type: x proximity;
+  overscroll-behavior-x: contain;
+  touch-action: manipulation;
+  padding-bottom: 4px;
+  -webkit-overflow-scrolling: touch;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hg-rail {
+    scroll-behavior: smooth;
+  }
+}
+
+.hg-rail > * {
+  scroll-snap-align: start;
+}
+
+/* Pure 2:3 Artwork Frame — Zero Stickers, Zero Bottom Scrims */
 .hg-poster-frame {
   position: relative;
   overflow: hidden;
-  border-radius: 12px;
+  border-radius: 10px;
   background-color: var(--color-secondary);
   box-shadow: var(--hg-poster-shadow);
-  outline: 1px solid rgba(0, 0, 0, 0.06);
+  outline: 1px solid rgba(0, 0, 0, 0.08);
   outline-offset: -1px;
 }
 
 .dark .hg-poster-frame {
-  outline-color: rgba(255, 255, 255, 0.09);
+  outline-color: rgba(255, 255, 255, 0.11);
 }
 
-/* Apple Inset Grouped Surface */
+/* Apple Inset Grouped Surface (Settings & Mobile Directories) */
 .hg-inset-group {
   background: var(--hg-settings-group);
-  border-radius: 14px;
-  border: 1px solid var(--color-border);
+  border-radius: 12px;
   overflow: hidden;
 }
 
-/* Settings stage: elevate Card surfaces into crisp Apple System Settings grouped cards */
+/* Settings Stage: Dual-Canvas Apple System Settings (#F2F2F7 light / #000 dark) */
 .hg-settings-stage {
   --color-card: var(--hg-settings-group);
 }
 
 .hg-settings-stage [data-ui-slot="card"] {
-  border-radius: 14px;
+  border-radius: 12px;
+  border-color: transparent;
   background-color: var(--hg-settings-group);
   box-shadow: none;
+}
+
+.dark .hg-settings-stage [data-ui-slot="card"] {
+  border-color: rgba(255, 255, 255, 0.06);
 }
 
 .hg-settings-stage [data-ui-slot="card-header"] {
@@ -318,16 +370,16 @@
   padding-top: 16px;
 }
 
-/* Soft Spaced Apple Editorial Metric Grid */
+/* Open Hairline Metric Strip (Replaces Boxed Gray SaaS Cards) */
 .hg-grid-matrix {
   display: grid;
-  gap: 12px;
+  gap: 16px;
 }
 
 .hg-grid-matrix > * {
-  background-color: var(--color-card);
-  border: 1px solid var(--color-border);
-  border-radius: 14px;
+  background-color: transparent;
+  border: 1px solid var(--hg-hairline);
+  border-radius: 12px;
   transition: border-color 0.18s ease, background-color 0.18s ease;
 }
 
@@ -339,7 +391,7 @@
 @keyframes mdy-page-fade {
   from {
     opacity: 0;
-    transform: translate3d(0, 5px, 0);
+    transform: translate3d(0, 4px, 0);
   }
   to {
     opacity: 1;
@@ -348,7 +400,7 @@
 }
 
 .mdy-page-enter {
-  animation: mdy-page-fade 0.2s var(--ease-route) backwards;
+  animation: mdy-page-fade 0.18s var(--ease-route) backwards;
 }
 
 /* =========================================================
@@ -368,9 +420,9 @@
   align-items: center;
   justify-content: center;
   gap: 3px;
-  height: 52px;
+  height: 50px;
   color: var(--dock-ink);
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 500;
   line-height: 1;
   transition: color 0.16s ease, transform 0.12s ease;
@@ -385,17 +437,17 @@
   font-weight: 600;
 }
 
-/* Mediary Sticky Save Bar above Dock */
+/* Sticky Save Bar above Dock */
 .mdy-sticky-save-bar {
   position: sticky;
-  bottom: calc(var(--mobile-dock-clearance) - 6px);
+  bottom: calc(var(--mobile-dock-clearance) - 4px);
   z-index: 35;
-  border-radius: 16px;
+  border-radius: 14px;
   background: var(--lg-fill-strong);
-  backdrop-filter: blur(24px) saturate(1.55);
-  -webkit-backdrop-filter: blur(24px) saturate(1.55);
+  backdrop-filter: blur(24px) saturate(1.65);
+  -webkit-backdrop-filter: blur(24px) saturate(1.65);
   border: 1px solid var(--hg-hairline-strong);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.26);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
 }
 
 @media (min-width: 1024px) {
@@ -404,27 +456,29 @@
   }
 }
 
-/* Thin Translucent Scrollbar */
-::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
-}
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-::-webkit-scrollbar-thumb {
-  background: var(--hg-hairline-strong);
-  border-radius: 999px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: var(--color-muted-foreground);
+/* Legacy WebKit Scrollbar Fallback (when scrollbar-color is unsupported) */
+@supports not (scrollbar-color: auto) {
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--hg-scrollbar-track);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--hg-scrollbar-thumb);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--color-muted-foreground);
+  }
 }
 
-/* Native Plugin Surface inherits Mediary Card styling */
+/* Native Plugin Surface */
 .native-plugin-surface {
   border: 1px solid var(--color-border);
   background: var(--color-card);
-  border-radius: 18px;
+  border-radius: 14px;
   box-shadow: var(--hg-shadow-card);
 }
 

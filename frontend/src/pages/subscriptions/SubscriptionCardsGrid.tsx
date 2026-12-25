@@ -84,7 +84,7 @@ export default function SubscriptionCardsGrid({
 
   if (viewMode === "poster") {
     return (
-      <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+      <div className="grid grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
         {subscriptions.map(sub => {
           const total = sub.total_units || 0
           const donePct = total > 0 ? Math.min(100, Math.round((sub.fulfilled_units / total) * 100)) : 0
@@ -124,10 +124,10 @@ export default function SubscriptionCardsGrid({
               }}
               className="group flex flex-col cursor-pointer"
             >
-              {/* 2:3 Apple Editorial Poster Container */}
+              {/* Pure 2:3 Apple Podcasts Artwork — ZERO Corner Stickers, ZERO Dark Bottom Scrim */}
               <div
                 className={cn(
-                  "hg-poster-frame relative aspect-[2/3] w-full overflow-hidden rounded-[12px] bg-secondary transition-transform duration-200 group-hover:-translate-y-0.5",
+                  "hg-poster-frame relative aspect-[2/3] w-full overflow-hidden bg-secondary transition-transform duration-200 group-hover:-translate-y-0.5",
                   isSelected && "ring-2 ring-primary ring-offset-2 ring-offset-background",
                 )}
               >
@@ -146,29 +146,19 @@ export default function SubscriptionCardsGrid({
                   </div>
                 )}
 
-                {/* Top Frosted Badges */}
-                <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded-full bg-black/55 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
-                  <span className={cn("h-1.5 w-1.5 rounded-full", stMeta.dotClass)} />
-                  {stMeta.label}
-                </span>
-
-                {batchMode ? (
+                {batchMode && (
                   <input
                     type="checkbox"
                     checked={isSelected}
                     readOnly
                     className="pointer-events-none absolute right-2 top-2 h-4.5 w-4.5 accent-primary"
                   />
-                ) : (
-                  <span className="absolute right-2 top-2 rounded-full bg-black/55 px-2 py-0.5 font-mono text-[10px] font-semibold text-white/95 tabular-nums backdrop-blur-md">
-                    {sub.fulfilled_units}/{sub.total_units}
-                  </span>
                 )}
 
-                {/* Hover Quick Actions Pill (Desktop) */}
+                {/* Hover Quick Actions Pill (Desktop Only — Zero Resting Clutter) */}
                 {!batchMode && (
                   <div
-                    className="absolute inset-x-2 top-1/2 flex -translate-y-1/2 items-center justify-center gap-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100"
+                    className="absolute inset-0 flex items-center justify-center gap-1.5 bg-black/28 opacity-0 transition-opacity duration-150 group-hover:opacity-100"
                     onClick={e => e.stopPropagation()}
                   >
                     <button
@@ -198,42 +188,37 @@ export default function SubscriptionCardsGrid({
                     </button>
                   </div>
                 )}
-
-                {/* Bottom Scrim + Live Hint + Clean Progress Bar */}
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/40 to-transparent px-2.5 pb-2.5 pt-8">
-                  {liveHint && (
-                    <div className="mb-1.5 truncate text-[10.5px] font-medium text-white/95">
-                      {liveHint}
-                    </div>
-                  )}
-                  <div className="flex h-1 w-full gap-[1px] overflow-hidden rounded-full bg-white/25">
-                    {donePct > 0 && (
-                      <div
-                        className="h-full rounded-full bg-white transition-all duration-300"
-                        style={{ width: `${donePct}%` }}
-                      />
-                    )}
-                    {waitPct > 0 && (
-                      <div
-                        className="hg-stripe-waiting h-full rounded-full transition-all duration-300"
-                        style={{ width: `${waitPct}%` }}
-                      />
-                    )}
-                  </div>
-                </div>
               </div>
 
-              {/* Poster Caption — 2-line wrap prevents harsh clipping on long media titles */}
-              <div className="mt-2 min-w-0 px-0.5">
-                <h3 className="line-clamp-2 break-words text-[13.5px] font-semibold leading-[1.35] tracking-[-0.015em] text-foreground" title={sub.title}>
+              {/* Clean Metadata Underneath Poster — Never Clipped, Always Legible */}
+              <div className="mt-2.5 min-w-0 space-y-1">
+                <h3 className="line-clamp-2 break-words text-[13.5px] font-semibold leading-[1.32] tracking-[-0.015em] text-foreground" title={sub.title}>
                   {sub.title}
                 </h3>
-                <div className="mt-0.5 flex items-center justify-between gap-1.5 text-[11px] text-muted-foreground tabular-nums">
-                  <span className="min-w-0 truncate" title={formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}>
-                    {sub.year > 0 ? `${sub.year} · ` : ""}
-                    {formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}
+                <div className="flex items-center justify-between gap-1.5 text-[11.5px] text-muted-foreground tabular-nums">
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", stMeta.dotClass)} />
+                    <span className="truncate">
+                      {liveHint || `${stMeta.label} · ${formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}`}
+                    </span>
                   </span>
-                  <span className="shrink-0 font-medium">{donePct}%</span>
+                  <span className="shrink-0 font-medium text-foreground/80">
+                    {sub.fulfilled_units}/{sub.total_units}
+                  </span>
+                </div>
+                <div className="flex h-[2.5px] w-full gap-[1px] overflow-hidden rounded-full bg-secondary">
+                  {donePct > 0 && (
+                    <div
+                      className="h-full rounded-full bg-primary transition-all duration-300"
+                      style={{ width: `${donePct}%` }}
+                    />
+                  )}
+                  {waitPct > 0 && (
+                    <div
+                      className="hg-stripe-waiting h-full rounded-full transition-all duration-300"
+                      style={{ width: `${waitPct}%` }}
+                    />
+                  )}
                 </div>
               </div>
             </article>
@@ -244,7 +229,7 @@ export default function SubscriptionCardsGrid({
   }
 
   return (
-    <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+    <div className="grid gap-x-6 divide-y divide-border md:grid-cols-2 md:divide-y-0 md:gap-y-4">
       {subscriptions.map(sub => {
         const total = sub.total_units || 0
         const donePct = total > 0 ? Math.min(100, Math.round((sub.fulfilled_units / total) * 100)) : 0
@@ -265,12 +250,12 @@ export default function SubscriptionCardsGrid({
               onOpenDetail(sub.id)
             }}
             className={cn(
-              "group relative flex gap-3 overflow-hidden rounded-[14px] border bg-card p-3 sm:p-3.5 transition-colors duration-150 cursor-pointer hover:border-[var(--hg-hairline-strong)]",
-              isSelected ? "border-primary ring-2 ring-primary/25" : "border-border",
+              "group relative flex gap-3.5 py-3.5 md:border-b md:border-border transition-colors duration-150 cursor-pointer hover:bg-[var(--color-surface-hover)] md:px-2 md:rounded-[10px]",
+              isSelected && "ring-2 ring-primary/40 bg-primary/5 rounded-[10px] px-2",
             )}
           >
-            {/* 2:3 Poster Thumbnail */}
-            <div className="hg-poster-frame relative aspect-[2/3] w-[66px] sm:w-[76px] shrink-0 self-start overflow-hidden rounded-[9px] bg-secondary">
+            {/* Pure 2:3 Poster Thumbnail — Zero Overlay Stickers */}
+            <div className="hg-poster-frame relative aspect-[2/3] w-[62px] sm:w-[70px] shrink-0 self-start overflow-hidden rounded-[8px] bg-secondary">
               {sub.poster_path ? (
                 <img
                   src={`${TMDB_THUMB_BASE}${sub.poster_path}`}
@@ -284,10 +269,6 @@ export default function SubscriptionCardsGrid({
                   {sub.kind === "movie" ? <Film className="h-5 w-5 opacity-60" /> : <Tv className="h-5 w-5 opacity-60" />}
                 </div>
               )}
-              <span className="absolute left-1 top-1 inline-flex items-center gap-1 rounded-md bg-black/60 px-1.5 py-0.5 text-[9.5px] font-semibold text-white backdrop-blur-md">
-                <span className={cn("h-1.5 w-1.5 rounded-full", stMeta.dotClass)} />
-                {stMeta.label}
-              </span>
               {batchMode && (
                 <input
                   type="checkbox"
@@ -301,27 +282,24 @@ export default function SubscriptionCardsGrid({
             {/* Right Metadata + Progress Column */}
             <div className="relative z-10 flex min-w-0 flex-1 flex-col justify-between">
               <div className="min-w-0">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                   <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
-                    <span
-                      className={cn(
-                        "inline-flex max-w-[92px] sm:max-w-[116px] shrink-0 items-center truncate rounded-full border px-2 py-0.5 text-[10.5px] font-medium",
-                        sub.selection_mode === "rule"
-                          ? "border-primary/25 bg-primary/8 text-primary"
-                          : "border-border bg-secondary/70 text-muted-foreground",
-                      )}
-                    >
+                    <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", stMeta.dotClass)} />
+                    <span className="shrink-0 font-medium text-foreground/85">{stMeta.label}</span>
+                    <span className="text-muted-foreground/40">·</span>
+                    <span className="truncate">
                       {sub.selection_mode === "smart" ? "智能模式" : sub.rule_set_name || "规则组"}
                     </span>
+                    <span className="text-muted-foreground/40">·</span>
                     <span
-                      className="inline-flex min-w-0 items-center truncate rounded-full border border-border bg-secondary/70 px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground"
+                      className="truncate"
                       title={`目标云盘：${formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}`}
                     >
                       {formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}
                     </span>
                   </div>
                   {sub.year > 0 && (
-                    <span className="shrink-0 text-[11px] font-medium text-muted-foreground tabular-nums">
+                    <span className="shrink-0 font-medium tabular-nums">
                       {sub.year}
                     </span>
                   )}

@@ -40,15 +40,15 @@ export default function PipelineHub({ embedded = false }: PipelineHubProps) {
   }
 
   return (
-    <div className="space-y-5">
-      <header className={embedded ? "flex flex-col gap-3 md:flex-row md:items-center md:justify-between" : "flex flex-col gap-3 border-b border-border pb-4 md:flex-row md:items-end md:justify-between"}>
+    <div className="space-y-6">
+      <header className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
         <div className="flex items-center justify-between gap-3 md:min-w-0 md:justify-start">
           {!embedded && (
             <h1 className="hg-page-title shrink-0">媒体管线</h1>
           )}
           {!embedded && (
-            <Button variant="outline" size="sm" className="shrink-0 rounded-full md:hidden" onClick={() => setDefaultsOpen(true)}>
-              <SlidersHorizontal className="h-3.5 w-3.5" />
+            <Button variant="secondary" size="sm" className="shrink-0 rounded-full md:hidden" onClick={() => setDefaultsOpen(true)}>
+              <SlidersHorizontal className="h-3.5 w-3.5 text-primary" />
               全局规则
             </Button>
           )}
@@ -78,14 +78,14 @@ export default function PipelineHub({ embedded = false }: PipelineHubProps) {
             />
           </div>
           {embedded && (
-            <Button variant="outline" size="sm" className="shrink-0 rounded-full" onClick={() => setDefaultsOpen(true)}>
-              <SlidersHorizontal className="h-3.5 w-3.5" />
+            <Button variant="secondary" size="sm" className="shrink-0 rounded-full" onClick={() => setDefaultsOpen(true)}>
+              <SlidersHorizontal className="h-3.5 w-3.5 text-primary" />
               全局规则
             </Button>
           )}
         </div>
-        <Button variant="outline" size="sm" className="hidden shrink-0 rounded-full md:inline-flex" onClick={() => setDefaultsOpen(true)}>
-          <SlidersHorizontal className="h-3.5 w-3.5" />
+        <Button variant="secondary" size="sm" className="hidden shrink-0 rounded-full md:inline-flex" onClick={() => setDefaultsOpen(true)}>
+          <SlidersHorizontal className="h-3.5 w-3.5 text-primary" />
           全局规则
         </Button>
       </header>
