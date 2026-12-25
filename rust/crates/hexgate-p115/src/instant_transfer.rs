@@ -331,15 +331,14 @@ impl InstantTransferManager {
                     state_key,
                     user_agent,
                 );
-                if let Some(cached) = self.redirect_cache.get(&cache_key) {
-                    if Instant::now() < cached.expires_at && !cached.result.target_url.is_empty() {
+                if let Some(cached) = self.redirect_cache.get(&cache_key)
+                    && Instant::now() < cached.expires_at && !cached.result.target_url.is_empty() {
                         let mut hit = cached.result.clone();
                         hit.cache_hit = true;
                         hit.trace = "instant cache hit".into();
                         self.mark_account_playing(&guest.name);
                         return Ok(hit);
                     }
-                }
             }
         }
 
@@ -362,17 +361,15 @@ impl InstantTransferManager {
                 user_agent,
             );
 
-            if !force_refresh {
-                if let Some(cached) = self.redirect_cache.get(&cache_key) {
-                    if Instant::now() < cached.expires_at && !cached.result.target_url.is_empty() {
+            if !force_refresh
+                && let Some(cached) = self.redirect_cache.get(&cache_key)
+                    && Instant::now() < cached.expires_at && !cached.result.target_url.is_empty() {
                         let mut hit = cached.result.clone();
                         hit.cache_hit = true;
                         hit.trace = "instant cache hit".into();
                         self.mark_account_playing(&guest.name);
                         return Ok(hit);
                     }
-                }
-            }
 
             let flight_key = if force_refresh {
                 format!("force|{cache_key}")

@@ -299,11 +299,10 @@ impl Pan115Client {
                 .map_err(|e| HexError::Auth(format!("invalid cookie header: {e}")))?;
             headers.insert(COOKIE, val);
         }
-        if let Some(ua) = custom_ua.filter(|s| !s.trim().is_empty()) {
-            if let Ok(val) = HeaderValue::from_str(ua) {
+        if let Some(ua) = custom_ua.filter(|s| !s.trim().is_empty())
+            && let Ok(val) = HeaderValue::from_str(ua) {
                 headers.insert(USER_AGENT, val);
             }
-        }
         Ok(headers)
     }
 
@@ -1537,7 +1536,8 @@ impl Pan115Client {
         let uploader = OssUploader::new(self.http.clone(), OSS_DEFAULT_ENDPOINT);
 
         file.seek(SeekFrom::Start(0))?;
-        if dig.size <= OSS_MULTIPART_THRESHOLD && dig.size <= 128 * 1024 * 1024 {
+        let simple_put_limit = OSS_MULTIPART_THRESHOLD.min(128 * 1024 * 1024);
+        if dig.size <= simple_put_limit {
             let mut body = Vec::with_capacity(dig.size as usize);
             file.read_to_end(&mut body)?;
             let _ = uploader.put_object(&creds, &oss_params, body).await?;

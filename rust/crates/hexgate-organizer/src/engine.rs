@@ -107,11 +107,10 @@ impl OrganizerEngine {
             }
 
             // 2. Fallback to TMDB search if configured
-            if tmdb_match.is_none() && self.tmdb.is_configured() {
-                if let Ok(found) = self.tmdb.search(media_type, &parsed.title, parsed.year).await {
+            if tmdb_match.is_none() && self.tmdb.is_configured()
+                && let Ok(found) = self.tmdb.search(media_type, &parsed.title, parsed.year).await {
                     tmdb_match = found;
                 }
-            }
 
             let (base_dir, template) = match parsed.kind.unwrap_or(MediaKind::Movie) {
                 MediaKind::Movie | MediaKind::Unknown => (
@@ -199,11 +198,10 @@ impl OrganizerEngine {
                 report.errors.push(format!("move to {dst_id}: {e}"));
             }
         }
-        if !renames.is_empty() {
-            if let Err(e) = driver.batch_rename(&renames).await {
+        if !renames.is_empty()
+            && let Err(e) = driver.batch_rename(&renames).await {
                 report.errors.push(format!("batch_rename: {e}"));
             }
-        }
 
         for item in &report.items {
             report.succeeded += 1;
@@ -508,6 +506,41 @@ impl OrganizerEngine {
     }
 }
 
+async fn ensure_cloud_dir(
+    driver: &Arc<dyn StorageDriver>,
+    cache: &mut HashMap<String, String>,
+    remote_path: &str,
+) -> Result<String> {
+    let norm = normalize_cloud_path(remote_path);
+    if let Some(id) = cache.get(&norm) {
+        return Ok(id.clone());
+    }
+    if norm == "/" {
+        cache.insert("/".into(), "0".into());
+        return Ok("0".into());
+    }
+    if let Ok(d) = driver.get_dir_by_path(&norm).await {
+        cache.insert(norm, d.id.clone());
+        return Ok(d.id);
+    }
+    let mut cur = "0".to_owned();
+    let mut built = String::new();
+    for seg in norm.trim_start_matches('/').split('/').filter(|s| !s.is_empty()) {
+        built.push('/');
+        built.push_str(seg);
+        if let Some(c) = cache.get(&built) {
+            cur = c.clone();
+            continue;
+        }
+        cur = match driver.get_dir_by_path(&built).await {
+            Ok(d) => d.id,
+            Err(_) => driver.mkdir(&cur, seg).await?,
+        };
+        cache.insert(built.clone(), cur.clone());
+    }
+    Ok(cur)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,39 +740,4 @@ mod tests {
         let released = db.store().get_media_pipeline_job(job_id).await.unwrap().unwrap();
         assert_eq!(released.stage, "released");
     }
-}
-
-async fn ensure_cloud_dir(
-    driver: &Arc<dyn StorageDriver>,
-    cache: &mut HashMap<String, String>,
-    remote_path: &str,
-) -> Result<String> {
-    let norm = normalize_cloud_path(remote_path);
-    if let Some(id) = cache.get(&norm) {
-        return Ok(id.clone());
-    }
-    if norm == "/" {
-        cache.insert("/".into(), "0".into());
-        return Ok("0".into());
-    }
-    if let Ok(d) = driver.get_dir_by_path(&norm).await {
-        cache.insert(norm, d.id.clone());
-        return Ok(d.id);
-    }
-    let mut cur = "0".to_owned();
-    let mut built = String::new();
-    for seg in norm.trim_start_matches('/').split('/').filter(|s| !s.is_empty()) {
-        built.push('/');
-        built.push_str(seg);
-        if let Some(c) = cache.get(&built) {
-            cur = c.clone();
-            continue;
-        }
-        cur = match driver.get_dir_by_path(&built).await {
-            Ok(d) => d.id,
-            Err(_) => driver.mkdir(&cur, seg).await?,
-        };
-        cache.insert(built.clone(), cur.clone());
-    }
-    Ok(cur)
 }

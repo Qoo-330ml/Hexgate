@@ -516,7 +516,7 @@ impl EconomyService {
             ));
         }
         let code = if code.trim().is_empty() {
-            format!("RP{}", &Uuid::now_v7().simple().to_string()[..8].to_ascii_uppercase())
+            format!("RP{}", Uuid::now_v7().simple().to_string()[..8].to_ascii_uppercase())
         } else {
             code.trim().to_owned()
         };
@@ -804,8 +804,8 @@ impl EconomyService {
         let today = Utc::now().format("%Y-%m-%d").to_string();
         let mut processed = 0usize;
         for (uid, balance) in expired {
-            if balance >= cost {
-                if self
+            if balance >= cost
+                && self
                     .store
                     .apply_wallet_delta(
                         &uid,
@@ -827,7 +827,6 @@ impl EconomyService {
                     .await;
                     processed += 1;
                 }
-            }
         }
         Ok(processed)
     }

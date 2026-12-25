@@ -127,12 +127,11 @@ pub fn score_candidate(input: &CandidateInput, pref: &QualityPreference) -> Scor
         score -= 40;
         reasons.push("H&R (-40)".into());
     }
-    if let Some(factor) = input.download_factor {
-        if factor == 0.0 {
+    if let Some(factor) = input.download_factor
+        && factor == 0.0 {
             score += 10;
             reasons.push("FREE (+10)".into());
         }
-    }
 
     ScoredCandidate {
         input: input.clone(),

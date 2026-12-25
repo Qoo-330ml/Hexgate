@@ -208,15 +208,14 @@ impl UploadQueue {
                 }
                 remote_files_cache.insert(remote_dir_id.clone(), existing);
             }
-            if let Some(existing) = remote_files_cache.get(&remote_dir_id) {
-                if existing.get(&file_name).copied() == Some(meta.len() as i64) {
+            if let Some(existing) = remote_files_cache.get(&remote_dir_id)
+                && existing.get(&file_name).copied() == Some(meta.len() as i64) {
                     summary.skipped_existing += 1;
                     if task.delete_after_upload {
                         let _ = fs::remove_file(&local_file).await;
                     }
                     continue;
                 }
-            }
 
             let _permit = self
                 .semaphore
@@ -265,11 +264,10 @@ impl UploadQueue {
                         }),
                     );
 
-                    if task.delete_after_upload {
-                        if let Err(e) = fs::remove_file(&local_file).await {
+                    if task.delete_after_upload
+                        && let Err(e) = fs::remove_file(&local_file).await {
                             warn!(path = %local_file.display(), error = %e, "delete after upload failed");
                         }
-                    }
                     if let Some(map) = remote_files_cache.get_mut(&remote_dir_id) {
                         map.insert(file_name, outcome.file_size);
                     }
@@ -358,8 +356,8 @@ impl UploadQueue {
         let mut dir_cache = HashMap::new();
         let remote_dir_id = ensure_remote_dir(&driver, &mut dir_cache, &remote_dir_path).await?;
 
-        if let Ok(entries) = driver.list_dir(&remote_dir_id).await {
-            if entries
+        if let Ok(entries) = driver.list_dir(&remote_dir_id).await
+            && entries
                 .iter()
                 .any(|e| !e.is_dir && e.name == file_name && e.size == meta.len() as i64)
             {
@@ -378,7 +376,6 @@ impl UploadQueue {
                     sha1: String::new(),
                 });
             }
-        }
 
         let _permit = self
             .semaphore

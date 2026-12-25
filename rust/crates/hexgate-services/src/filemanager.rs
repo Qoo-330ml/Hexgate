@@ -97,6 +97,7 @@ impl FileManagerService {
     }
 
     /// Queue a safe delayed deletion (default 24h cooling period) instead of immediate irreversible removal.
+    #[allow(clippy::too_many_arguments)]
     pub async fn schedule_deletion(
         &self,
         storage: &str,
@@ -132,13 +133,11 @@ impl FileManagerService {
         let mut purged = 0usize;
         for item in due {
             let mut err_msg = String::new();
-            if !item.remote_file_id.is_empty() {
-                if let Ok(driver) = self.resolve_driver(&item.driver_name) {
-                    if let Err(e) = driver.delete_files(&[item.remote_file_id.clone()]).await {
+            if !item.remote_file_id.is_empty()
+                && let Ok(driver) = self.resolve_driver(&item.driver_name)
+                    && let Err(e) = driver.delete_files(std::slice::from_ref(&item.remote_file_id)).await {
                         err_msg = e.to_string();
                     }
-                }
-            }
             if !item.local_path.is_empty() && err_msg.is_empty() {
                 let _ = tokio::fs::remove_file(&item.local_path).await;
             }
@@ -186,13 +185,11 @@ impl FileManagerService {
             .await?
             .ok_or_else(|| HexError::NotFound(format!("pending deletion {id} not found")))?;
         let mut err_msg = String::new();
-        if !item.remote_file_id.is_empty() {
-            if let Ok(driver) = self.resolve_driver(&item.driver_name) {
-                if let Err(e) = driver.delete_files(&[item.remote_file_id.clone()]).await {
+        if !item.remote_file_id.is_empty()
+            && let Ok(driver) = self.resolve_driver(&item.driver_name)
+                && let Err(e) = driver.delete_files(std::slice::from_ref(&item.remote_file_id)).await {
                     err_msg = e.to_string();
                 }
-            }
-        }
         if !item.local_path.is_empty() && err_msg.is_empty() {
             let _ = tokio::fs::remove_file(&item.local_path).await;
         }

@@ -42,11 +42,10 @@ impl OpenListDriver {
     }
 
     async fn ensure_token(&self) -> Result<String> {
-        if let Ok(t) = self.token.read() {
-            if !t.is_empty() {
+        if let Ok(t) = self.token.read()
+            && !t.is_empty() {
                 return Ok(t.clone());
             }
-        }
         if self.username.is_empty() {
             return Ok(String::new());
         }

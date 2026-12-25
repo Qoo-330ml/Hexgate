@@ -128,8 +128,8 @@ impl EcdhCipher {
         let mut tmp = Vec::with_capacity(48);
         let time_be = (timestamp as u32).to_be_bytes();
 
-        for i in 0..15 {
-            tmp.push(self.pub_key[i] ^ r1);
+        for &b in &self.pub_key[..15] {
+            tmp.push(b ^ r1);
         }
         tmp.push(r1);
         tmp.push(0x73 ^ r1);
@@ -137,8 +137,8 @@ impl EcdhCipher {
         for i in 0..4 {
             tmp.push(r1 ^ time_be[3 - i]);
         }
-        for i in 15..self.pub_key.len() {
-            tmp.push(self.pub_key[i] ^ r2);
+        for &b in &self.pub_key[15..] {
+            tmp.push(b ^ r2);
         }
         tmp.push(r2);
         tmp.push(0x01 ^ r2);

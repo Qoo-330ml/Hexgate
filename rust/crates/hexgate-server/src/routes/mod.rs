@@ -46,12 +46,9 @@ fn detect_web_dist_dir() -> Option<PathBuf> {
         PathBuf::from("../web/dist"),
         PathBuf::from("data/web/dist"),
     ];
-    for c in candidates {
-        if c.join("index.html").is_file() {
-            return Some(c);
-        }
-    }
-    None
+    candidates
+        .into_iter()
+        .find(|c| c.join("index.html").is_file())
 }
 
 /// Detect the user avatar upload directory (`HEXGATE_AVATARS_DIR` or `./data/uploads/avatars`).

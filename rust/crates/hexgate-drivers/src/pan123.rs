@@ -42,11 +42,10 @@ impl Pan123Driver {
     }
 
     async fn ensure_token(&self) -> Result<String> {
-        if let Ok(t) = self.access_token.read() {
-            if !t.is_empty() {
+        if let Ok(t) = self.access_token.read()
+            && !t.is_empty() {
                 return Ok(t.clone());
             }
-        }
         let val: Value = self
             .http
             .post(format!("{PAN123_API}/api/v1/access_token"))

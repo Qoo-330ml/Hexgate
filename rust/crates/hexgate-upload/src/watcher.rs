@@ -21,13 +21,12 @@ impl DirectoryWatcher {
         let (ready_tx, ready_rx) = mpsc::channel::<PathBuf>(512);
 
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            if let Ok(event) = res {
-                if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) {
+            if let Ok(event) = res
+                && matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) {
                     for p in event.paths {
                         let _ = raw_tx.try_send(p);
                     }
                 }
-            }
         })
         .map_err(|e| HexError::Other(format!("create fs watcher failed: {e}")))?;
 

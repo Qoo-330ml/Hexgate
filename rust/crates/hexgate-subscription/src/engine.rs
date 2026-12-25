@@ -189,7 +189,7 @@ impl SubscriptionEngine {
             .iter()
             .map(|c| score_candidate(c, pref))
             .collect();
-        scored.sort_by(|a, b| b.score.cmp(&a.score));
+        scored.sort_by_key(|a| std::cmp::Reverse(a.score));
 
         for gap in &gaps {
             let matched = scored.iter().find(|c| {

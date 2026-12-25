@@ -44,11 +44,10 @@ impl AlipanDriver {
     }
 
     async fn ensure_token(&self) -> Result<String> {
-        if let Ok(t) = self.access_token.read() {
-            if !t.is_empty() {
+        if let Ok(t) = self.access_token.read()
+            && !t.is_empty() {
                 return Ok(t.clone());
             }
-        }
         if self.refresh_token.is_empty() || self.oauth_token_url.is_empty() {
             return Err(HexError::Auth("alipan missing access_token/refresh_token".into()));
         }
@@ -73,11 +72,10 @@ impl AlipanDriver {
     }
 
     async fn ensure_drive_id(&self) -> Result<String> {
-        if let Ok(d) = self.drive_id.read() {
-            if !d.is_empty() {
+        if let Ok(d) = self.drive_id.read()
+            && !d.is_empty() {
                 return Ok(d.clone());
             }
-        }
         let val = self.api_post("/adrive/v1.0/user/getDriveInfo", json!({})).await?;
         let id = val
             .get("resource_drive_id")

@@ -51,11 +51,10 @@ pub fn spawn_background_scheduler(state: AppState) -> JoinHandle<()> {
                     }
                 }
                 _ = tick_purge.tick() => {
-                    if let Ok(purged) = state.services.filemanager.purge_due_deletions(100).await {
-                        if purged > 0 {
+                    if let Ok(purged) = state.services.filemanager.purge_due_deletions(100).await
+                        && purged > 0 {
                             debug!(purged, "purged due pending deletions");
                         }
-                    }
                 }
             }
         }

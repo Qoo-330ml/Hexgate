@@ -531,7 +531,7 @@ impl EmbyMonitorService {
         created_by: &str,
         note: &str,
     ) -> Result<EmbyInviteRow> {
-        let code = format!("INV{}", &Uuid::now_v7().simple().to_string()[..12].to_ascii_uppercase());
+        let code = format!("INV{}", Uuid::now_v7().simple().to_string()[..12].to_ascii_uppercase());
         let token_hash = hex::encode(Sha256::digest(code.as_bytes()));
         let token_prefix = code.chars().take(6).collect::<String>();
         let now = Utc::now();

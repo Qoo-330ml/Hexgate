@@ -60,11 +60,10 @@ impl TmdbClient {
             return Ok(None);
         }
         let cache_key = format!("{media_type}:{}:{:?}", query.to_ascii_lowercase(), year);
-        if let Ok(guard) = self.cache.read() {
-            if let Some(hit) = guard.get(&cache_key) {
+        if let Ok(guard) = self.cache.read()
+            && let Some(hit) = guard.get(&cache_key) {
                 return Ok(hit.clone());
             }
-        }
 
         let endpoint = if media_type == "tv" {
             "search/tv"

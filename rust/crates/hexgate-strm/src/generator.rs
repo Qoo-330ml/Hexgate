@@ -185,12 +185,11 @@ impl StrmGenerator {
         // 4. Optional metadata downloads (low concurrency to respect 115 download QPS)
         if task.download_metadata && !meta_jobs.is_empty() {
             for (file, out_path) in meta_jobs {
-                if let Ok(meta) = fs::metadata(&out_path).await {
-                    if meta.len() as i64 == file.size && file.size > 0 {
+                if let Ok(meta) = fs::metadata(&out_path).await
+                    && meta.len() as i64 == file.size && file.size > 0 {
                         report.metadata_skipped += 1;
                         continue;
                     }
-                }
                 match self.download_sidecar(&driver, &file, &out_path).await {
                     Ok(()) => report.metadata_downloaded += 1,
                     Err(e) => report.errors.push(format!("sidecar {}: {e}", file.path)),
@@ -374,11 +373,10 @@ async fn write_strm_with_mode(
     if skip_existing && fs::try_exists(path).await.unwrap_or(false) {
         return Ok(false);
     }
-    if let Ok(existing) = fs::read_to_string(path).await {
-        if existing == content {
+    if let Ok(existing) = fs::read_to_string(path).await
+        && existing == content {
             return Ok(false);
         }
-    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .await

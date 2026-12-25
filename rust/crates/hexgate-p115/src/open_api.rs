@@ -268,12 +268,11 @@ impl Open115Client {
             let t = self.tokens.read();
             (t.refresh_token.clone(), t.last_refresh_at)
         };
-        if let Some(last) = last_ref {
-            if last.elapsed() < Duration::from_secs(30) {
+        if let Some(last) = last_ref
+            && last.elapsed() < Duration::from_secs(30) {
                 let t = self.tokens.read();
                 return Ok((t.access_token.clone(), t.refresh_token.clone()));
             }
-        }
         if rt.trim().is_empty() {
             return Err(HexError::Auth("115 open refresh_token is empty".into()));
         }

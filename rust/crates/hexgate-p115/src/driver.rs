@@ -91,11 +91,10 @@ impl Driver115 {
     }
 
     fn handle_upstream_error<T>(&self, res: Result<T>) -> Result<T> {
-        if let Err(ref e) = res {
-            if e.is_rate_limited_or_risk() {
+        if let Err(ref e) = res
+            && e.is_rate_limited_or_risk() {
                 self.budgets.record_rate_limit(&self.quota_key);
             }
-        }
         res
     }
 

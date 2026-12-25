@@ -426,12 +426,11 @@ impl CoPlayManager {
         let clone_path = clean_115_path(&format!("{target_dir_path}/{clone_name}"));
         let copy_ttl = *self.copy_ttl.lock();
 
-        if let Some(existing) = find_coplay_copy(&existing_files, &clone_name, source) {
-            if !existing.pick_code.is_empty() {
+        if let Some(existing) = find_coplay_copy(&existing_files, &clone_name, source)
+            && !existing.pick_code.is_empty() {
                 self.schedule_copy_cleanup(drv.account_name(), &existing.id, &clone_path, copy_ttl);
                 return Ok((clone_path, existing));
             }
-        }
 
         drv.copy(&target_dir_id, std::slice::from_ref(&source.id))
             .await
@@ -448,11 +447,10 @@ impl CoPlayManager {
             copied.name = clone_name;
         }
 
-        if copied.pick_code.is_empty() {
-            if let Ok(refreshed) = drv.get_file_by_path(&clone_path).await {
+        if copied.pick_code.is_empty()
+            && let Ok(refreshed) = drv.get_file_by_path(&clone_path).await {
                 copied = refreshed;
             }
-        }
 
         if copied.pick_code.is_empty() {
             return Err(HexError::Other(format!(

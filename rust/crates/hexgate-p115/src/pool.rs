@@ -213,9 +213,9 @@ impl Pool115 {
         let now = Instant::now();
         let sticky_ttl = *self.sticky_ttl.read();
 
-        if !client_ip.is_empty() {
-            if let Some(binding) = self.sticky_map.get(client_ip) {
-                if now < binding.expires_at && binding.entry_idx < entries.len() {
+        if !client_ip.is_empty()
+            && let Some(binding) = self.sticky_map.get(client_ip)
+                && now < binding.expires_at && binding.entry_idx < entries.len() {
                     let candidate = &entries[binding.entry_idx];
                     if !is_actively_playing(candidate, now) {
                         return Some(candidate.clone());
@@ -226,8 +226,6 @@ impl Pool115 {
                     }
                     return Some(candidate.clone());
                 }
-            }
-        }
 
         let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % entries.len();
         if !client_ip.is_empty() {
@@ -262,16 +260,14 @@ impl Pool115 {
         let norm_ua = normalize_ua(&req.user_agent);
         let cache_key = format!("{}|{}|{}", entry.name, pick_code, norm_ua);
 
-        if !req.force_refresh {
-            if let Some(cached) = self.url_cache.get(&cache_key) {
-                if Instant::now() < cached.expires_at {
+        if !req.force_refresh
+            && let Some(cached) = self.url_cache.get(&cache_key)
+                && Instant::now() < cached.expires_at {
                     let mut res = cached.resolution.clone();
                     res.cache_hit = true;
                     *entry.last_playback_at.write() = Some(Instant::now());
                     return Ok(res);
                 }
-            }
-        }
 
         // Singleflight: if an identical resolution is already in flight, await its result.
         if let Some(existing_tx) = self.inflight.get(&cache_key) {
@@ -345,8 +341,8 @@ pub fn compute_safe_cache_ttl(raw_url: &str, default_ttl: Duration) -> Duration 
         return default_ttl.clamp(MIN_CACHE_TTL, MAX_CACHE_TTL);
     };
     let pairs: HashMap<_, _> = parsed.query_pairs().collect();
-    if let Some(t_str) = pairs.get("t") {
-        if let Ok(exp_ts) = t_str.parse::<i64>() {
+    if let Some(t_str) = pairs.get("t")
+        && let Ok(exp_ts) = t_str.parse::<i64>() {
             let now = chrono::Utc::now().timestamp();
             let remaining = exp_ts.saturating_sub(now);
             if remaining > 60 {
@@ -355,7 +351,6 @@ pub fn compute_safe_cache_ttl(raw_url: &str, default_ttl: Duration) -> Duration 
                 return Duration::from_secs(safe).clamp(MIN_CACHE_TTL, MAX_CACHE_TTL);
             }
         }
-    }
     default_ttl.clamp(MIN_CACHE_TTL, MAX_CACHE_TTL)
 }
 

@@ -247,8 +247,8 @@ impl TransmissionClient {
                 .send()
                 .await
                 .map_err(|e| HexError::Network(e.to_string()))?;
-            if resp.status().as_u16() == 409 {
-                if let Some(new_sid) = resp
+            if resp.status().as_u16() == 409
+                && let Some(new_sid) = resp
                     .headers()
                     .get("X-Transmission-Session-Id")
                     .and_then(|v| v.to_str().ok())
@@ -258,7 +258,6 @@ impl TransmissionClient {
                     }
                     continue;
                 }
-            }
             let val: Value = resp
                 .error_for_status()
                 .map_err(|e| HexError::upstream(e.to_string()))?

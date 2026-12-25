@@ -83,11 +83,10 @@ impl ResourceSource for PtTorznabSource {
         if !self.api_key.is_empty() {
             url.push_str(&format!("&apikey={}", urlencoding::encode(&self.api_key)));
         }
-        if let Some(imdb) = &query.imdb_id {
-            if !imdb.is_empty() {
+        if let Some(imdb) = &query.imdb_id
+            && !imdb.is_empty() {
                 url.push_str(&format!("&imdbid={}", urlencoding::encode(imdb)));
             }
-        }
         let mut req = self.http.get(&url);
         if !self.cookie.is_empty() {
             req = req.header("Cookie", &self.cookie);

@@ -60,11 +60,10 @@ pub fn extract_client_ip(headers: &HeaderMap, trusted_proxies: &[String]) -> Str
         || headers.contains_key("x-forwarded-for")
         || headers.contains_key("x-real-ip");
     if trust_forwarded {
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+            && let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
                 return first.to_owned();
             }
-        }
         if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
             let trimmed = xri.trim();
             if !trimmed.is_empty() {

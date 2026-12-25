@@ -124,11 +124,10 @@ pub struct Database {
 impl Database {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
-        }
         let dsn = format!("sqlite://{}", path.display());
         let opts = SqliteConnectOptions::from_str(&dsn)
             .map_err(|e| HexError::Config(format!("invalid sqlite dsn: {e}")))?

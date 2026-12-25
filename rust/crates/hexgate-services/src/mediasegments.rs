@@ -92,8 +92,8 @@ impl MediaSegmentsService {
         } else {
             String::new()
         };
-        if !series_key.is_empty() && query.season_number > 0 {
-            if let Some(mark) = self
+        if !series_key.is_empty() && query.season_number > 0
+            && let Some(mark) = self
                 .find_season_intro_mark(&series_key, query.season_number, query.episode_number.max(1))
                 .await?
             {
@@ -122,7 +122,6 @@ impl MediaSegmentsService {
                 self.store.upsert_media_segment(&row).await?;
                 return Ok(vec![row]);
             }
-        }
 
         // Query IntroDB if imdb_id is available and circuit is closed.
         if !query.imdb_id.is_empty()
@@ -335,11 +334,10 @@ impl MediaSegmentsService {
     }
 
     fn is_circuit_open(&self, source: &str) -> bool {
-        if let Some(state) = self.circuits.get(source) {
-            if let Some(until) = state.open_until {
+        if let Some(state) = self.circuits.get(source)
+            && let Some(until) = state.open_until {
                 return Instant::now() < until;
             }
-        }
         false
     }
 

@@ -59,11 +59,10 @@ impl NotificationService {
             return false;
         }
         let now = Instant::now();
-        if let Some(prev) = self.throttle.get(key) {
-            if now.saturating_duration_since(*prev) < Duration::from_secs(window_secs) {
+        if let Some(prev) = self.throttle.get(key)
+            && now.saturating_duration_since(*prev) < Duration::from_secs(window_secs) {
                 return true;
             }
-        }
         self.throttle.insert(key.to_owned(), now);
         false
     }
@@ -73,11 +72,10 @@ impl NotificationService {
         channel: &NotificationChannel,
         msg: &NotificationMessage,
     ) -> Result<bool> {
-        if let Some(key) = msg.throttle_key.as_deref() {
-            if self.should_suppress(key, msg.throttle_secs.max(60)) {
+        if let Some(key) = msg.throttle_key.as_deref()
+            && self.should_suppress(key, msg.throttle_secs.max(60)) {
                 return Ok(false);
             }
-        }
         let text = format!("{}\n{}", msg.title, msg.body);
         match channel {
             NotificationChannel::Telegram { bot_token, chat_id } => {

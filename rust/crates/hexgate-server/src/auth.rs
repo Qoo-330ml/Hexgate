@@ -69,27 +69,24 @@ pub fn decode_token(secret: &str, token: &str) -> Result<JwtClaims, String> {
 }
 
 fn extract_bearer_or_query(parts: &Parts) -> Option<String> {
-    if let Some(auth) = parts.headers.get(header::AUTHORIZATION) {
-        if let Ok(s) = auth.to_str() {
-            if let Some(tok) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")) {
+    if let Some(auth) = parts.headers.get(header::AUTHORIZATION)
+        && let Ok(s) = auth.to_str()
+            && let Some(tok) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")) {
                 let t = tok.trim();
                 if !t.is_empty() {
                     return Some(t.to_owned());
                 }
             }
-        }
-    }
     if let Some(query) = parts.uri.query() {
         for pair in query.split('&') {
-            if let Some(val) = pair.strip_prefix("token=") {
-                if !val.is_empty() {
+            if let Some(val) = pair.strip_prefix("token=")
+                && !val.is_empty() {
                     return Some(
                         urlencoding::decode(val)
                             .map(|c| c.into_owned())
                             .unwrap_or_else(|_| val.to_owned()),
                     );
                 }
-            }
         }
     }
     None

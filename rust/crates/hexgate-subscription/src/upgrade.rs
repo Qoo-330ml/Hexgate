@@ -37,8 +37,8 @@ pub fn evaluate_upgrade(
     let cand = score_candidate(candidate, pref);
     let delta = cand.score - cur.score;
 
-    if let Some(cutoff) = cutoff_score {
-        if cur.score >= cutoff {
+    if let Some(cutoff) = cutoff_score
+        && cur.score >= cutoff {
             return UpgradeDecision {
                 should_upgrade: false,
                 current_score: cur.score,
@@ -47,7 +47,6 @@ pub fn evaluate_upgrade(
                 reason: format!("current file already reached cutoff ({} >= {cutoff})", cur.score),
             };
         }
-    }
 
     if delta >= min_delta.max(1) {
         UpgradeDecision {

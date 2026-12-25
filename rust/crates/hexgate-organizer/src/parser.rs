@@ -182,8 +182,8 @@ pub fn parse_media_filename(name_or_path: &str) -> ParsedMedia {
     }
 
     // 2. Standard `S01E02` / `S01E02-E03`
-    if out.episode.is_none() {
-        if let Some(caps) = re_sxe().captures(stem) {
+    if out.episode.is_none()
+        && let Some(caps) = re_sxe().captures(stem) {
             if let Some(m) = caps.get(0) {
                 title_cut = title_cut.min(m.start());
             }
@@ -192,11 +192,10 @@ pub fn parse_media_filename(name_or_path: &str) -> ParsedMedia {
             out.episode_end = caps.get(3).and_then(|m| m.as_str().parse::<i32>().ok());
             out.kind = Some(MediaKind::Tv);
         }
-    }
 
     // 3. `1x02`
-    if out.episode.is_none() {
-        if let Some(caps) = re_nxm().captures(stem) {
+    if out.episode.is_none()
+        && let Some(caps) = re_nxm().captures(stem) {
             if let Some(m) = caps.get(0) {
                 title_cut = title_cut.min(m.start());
             }
@@ -204,11 +203,10 @@ pub fn parse_media_filename(name_or_path: &str) -> ParsedMedia {
             out.episode = caps[2].parse::<i32>().ok();
             out.kind = Some(MediaKind::Tv);
         }
-    }
 
     // 4. Chinese `第1季第02集` / `第05话`
-    if out.episode.is_none() {
-        if let Some(caps) = re_cn_ep().captures(stem) {
+    if out.episode.is_none()
+        && let Some(caps) = re_cn_ep().captures(stem) {
             if let Some(m) = caps.get(0) {
                 title_cut = title_cut.min(m.start());
             }
@@ -219,7 +217,6 @@ pub fn parse_media_filename(name_or_path: &str) -> ParsedMedia {
             out.episode = caps[2].parse::<i32>().ok();
             out.kind = Some(MediaKind::Tv);
         }
-    }
 
     // 5. Variety show date `2025.03.14`
     if let Some(caps) = re_date().captures(stem) {
@@ -236,24 +233,21 @@ pub fn parse_media_filename(name_or_path: &str) -> ParsedMedia {
     }
 
     // 6. Year extraction (avoid colliding with 1080/2160)
-    if out.year.is_none() {
-        if let Some(caps) = re_year().captures(stem) {
-            if let Ok(y) = caps[1].parse::<i32>() {
-                if (1920..=2035).contains(&y) {
+    if out.year.is_none()
+        && let Some(caps) = re_year().captures(stem)
+            && let Ok(y) = caps[1].parse::<i32>()
+                && (1920..=2035).contains(&y) {
                     out.year = Some(y);
                     if let Some(m) = caps.get(0) {
                         title_cut = title_cut.min(m.start());
                     }
                 }
-            }
-        }
-    }
 
     // 7. Fallback anime bracket episode `[03]` / `EP03` when no movie year found
-    if out.episode.is_none() && out.year.is_none() {
-        if let Some(caps) = re_ep_only().captures(stem) {
-            if let Ok(ep) = caps[1].parse::<i32>() {
-                if ep > 0 && ep < 2000 && ep != 1080 && ep != 2160 && ep != 720 && ep != 480 {
+    if out.episode.is_none() && out.year.is_none()
+        && let Some(caps) = re_ep_only().captures(stem)
+            && let Ok(ep) = caps[1].parse::<i32>()
+                && ep > 0 && ep < 2000 && ep != 1080 && ep != 2160 && ep != 720 && ep != 480 {
                     out.episode = Some(ep);
                     out.season = Some(1);
                     out.kind = Some(MediaKind::Anime);
@@ -261,9 +255,6 @@ pub fn parse_media_filename(name_or_path: &str) -> ParsedMedia {
                         title_cut = title_cut.min(m.start());
                     }
                 }
-            }
-        }
-    }
 
     // Cut title before resolution/source/codec markers too
     for re in [re_resolution(), re_source(), re_vcodec()] {
@@ -279,14 +270,13 @@ pub fn parse_media_filename(name_or_path: &str) -> ParsedMedia {
     }
 
     // Extract release group from trailing `-Group`
-    if out.release_group.is_empty() {
-        if let Some((_, grp)) = stem.rsplit_once('-') {
+    if out.release_group.is_empty()
+        && let Some((_, grp)) = stem.rsplit_once('-') {
             let grp = grp.trim();
             if !grp.is_empty() && grp.len() <= 24 && !grp.contains(' ') {
                 out.release_group = grp.to_owned();
             }
         }
-    }
 
     if out.kind.is_none() {
         out.kind = if out.season.is_some() || out.episode.is_some() {

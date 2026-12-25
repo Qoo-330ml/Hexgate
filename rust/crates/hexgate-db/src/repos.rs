@@ -661,6 +661,7 @@ impl Store {
     }
 
     /// Atomic UNIQUE(scope_key, episode) episode claim lock to prevent multi-source duplicate downloads.
+    #[allow(clippy::too_many_arguments)]
     pub async fn try_claim_episode(
         &self,
         scope_key: &str,

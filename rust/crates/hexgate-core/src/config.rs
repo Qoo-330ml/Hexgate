@@ -122,11 +122,10 @@ pub struct CookieAccount {
 impl CookieAccount {
     /// Extract canonical UID-based quota key from cookie string (`UID=12345_A1_...`).
     pub fn quota_key(&self) -> String {
-        if let Some(uid) = extract_cookie_field(&self.cookie, "UID") {
-            if let Some(user_id) = parse_user_id_from_uid(&uid) {
+        if let Some(uid) = extract_cookie_field(&self.cookie, "UID")
+            && let Some(user_id) = parse_user_id_from_uid(&uid) {
                 return format!("uid:{user_id}");
             }
-        }
         let trimmed = self.name.trim();
         if trimmed.is_empty() {
             "_default".to_owned()
