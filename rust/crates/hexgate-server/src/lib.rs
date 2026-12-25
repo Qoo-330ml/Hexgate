@@ -13,7 +13,7 @@ use hexgate_db::Database;
 use tokio::net::TcpListener;
 use tracing::info;
 
-pub use routes::build_router;
+pub use routes::{build_router, build_router_with_spa_dir};
 pub use scheduler::spawn_background_scheduler;
 pub use state::AppState;
 
@@ -145,5 +145,518 @@ mod tests {
         let cbytes = axum::body::to_bytes(checkin.into_body(), 65536).await.unwrap();
         let cjson: serde_json::Value = serde_json::from_slice(&cbytes).unwrap();
         assert_eq!(cjson["reward_granules"], 10);
+    }
+
+    async fn send_json(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(tok) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let req = match body {
+            Some(v) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            serde_json::json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() })
+        });
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn full_domain_http_parity_and_spa_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        let spa_dir = dir.path().join("web_dist");
+        std::fs::create_dir_all(spa_dir.join("assets")).unwrap();
+        std::fs::write(
+            spa_dir.join("index.html"),
+            "<!doctype html><html><body>hexgate-spa</body></html>",
+        )
+        .unwrap();
+        std::fs::write(spa_dir.join("assets/app.js"), "console.log('hexgate');").unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(cfg_path, db).await.unwrap();
+        let app = build_router_with_spa_dir(state, Some(spa_dir));
+
+        // 1. Auth boundaries: missing token -> 401; user token on admin route -> 403
+        let (st, _) = send_json(&app, "GET", "/api/dashboard/overview", None, None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        let (st, admin_login) = send_json(
+            &app,
+            "POST",
+            "/api/login",
+            None,
+            Some(serde_json::json!({"username":"admin","password":"admin123"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let admin_tok = admin_login["token"].as_str().unwrap().to_owned();
+
+        let (st, user_login) = send_json(
+            &app,
+            "POST",
+            "/api/public/my/login",
+            None,
+            Some(serde_json::json!({"emby_user_id":"emby-99","emby_user_name":"trinity"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let user_tok = user_login["token"].as_str().unwrap().to_owned();
+
+        let (st, _) = send_json(
+            &app,
+            "GET",
+            "/api/admin/points/stats",
+            Some(&user_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // 2. User preferences CRUD
+        let (st, _) = send_json(
+            &app,
+            "PUT",
+            "/api/user/preferences/theme",
+            Some(&admin_tok),
+            Some(serde_json::json!({"value":{"mode":"dark"}})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, pref) = send_json(
+            &app,
+            "GET",
+            "/api/user/preferences/theme",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(pref["pref_key"], "theme");
+        let (st, _) = send_json(
+            &app,
+            "DELETE",
+            "/api/user/preferences/theme",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 3. Organizer episode plans + media pipeline + link inspect
+        let (st, plans) = send_json(
+            &app,
+            "POST",
+            "/api/organizer/plans/preview",
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "plan_key": "sev-s02",
+                "media_title": "Severance",
+                "tmdb_id": 95396,
+                "media_type": "tv",
+                "files": [["Severance.S02E01.2160p.WEB-DL.mkv", 4096]]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(plans.as_array().unwrap().len(), 1);
+
+        let (st, _) = send_json(
+            &app,
+            "PATCH",
+            "/api/organizer/plans/sev-s02",
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "file_path": "Severance.S02E01.2160p.WEB-DL.mkv",
+                "selected": true,
+                "library_season": 2,
+                "library_episode": 1,
+                "note": "verified"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, pipe) = send_json(
+            &app,
+            "POST",
+            "/api/media-pipelines",
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "origin": "manual",
+                "media_type": "tv",
+                "tmdb_id": 95396,
+                "canonical_title": "Severance",
+                "media_year": 2022
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let pipe_id = pipe["id"].as_i64().unwrap();
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            &format!("/api/media-pipelines/{pipe_id}/retry"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            &format!("/api/media-pipelines/{pipe_id}/release"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, inspected) = send_json(
+            &app,
+            "POST",
+            "/api/link/inspect",
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "text": "https://115cdn.com/s/sw123456?password=abcd\nmagnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(inspected["count"], 2);
+
+        // 4. Subscription lifecycle + episode floor + smart memory + rules
+        let (st, sub_created) = send_json(
+            &app,
+            "POST",
+            "/api/subscriptions",
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "media": {
+                    "id": 0,
+                    "kind": "tv",
+                    "tmdb_id": 95396,
+                    "imdb_id": "",
+                    "douban_id": "",
+                    "title": "Severance",
+                    "original_title": "Severance",
+                    "year": 2022,
+                    "status": "Returning Series",
+                    "release_date": "2022-02-18",
+                    "poster_path": "",
+                    "backdrop_path": "",
+                    "created_at": "",
+                    "updated_at": ""
+                },
+                "target_storage_id": "115",
+                "seasons_episodes": [[2, 1], [2, 2], [2, 3]]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let sub_id = sub_created["id"].as_i64().unwrap();
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            &format!("/api/subscriptions/{sub_id}/pause"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            &format!("/api/subscriptions/{sub_id}/resume"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, floor) = send_json(
+            &app,
+            "POST",
+            &format!("/api/subscriptions/{sub_id}/episode-floor"),
+            Some(&admin_tok),
+            Some(serde_json::json!({"season": 2, "min_episode": 3})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(floor["skipped"], 2);
+
+        // 5. Emby webhook + invites + season intro marks
+        let (st, inv) = send_json(
+            &app,
+            "POST",
+            "/api/emby/invites",
+            Some(&admin_tok),
+            Some(serde_json::json!({"max_uses": 2, "valid_hours": 48, "account_valid_days": 30})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let inv_code = inv["code"].as_str().unwrap().to_owned();
+        let (st, reg_user) = send_json(
+            &app,
+            "POST",
+            &format!("/api/public/emby-invites/{inv_code}/register"),
+            None,
+            Some(serde_json::json!({"username": "morpheus"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(reg_user["emby_user_name"], "morpheus");
+
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/emby/segments/marks",
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "id": 0,
+                "series_key": "s1",
+                "series_name": "Severance",
+                "tmdb_id": 95396,
+                "season_number": 2,
+                "from_episode": 1,
+                "intro_start_ms": 10000,
+                "intro_end_ms": 95000,
+                "note": "manual",
+                "created_at": "",
+                "updated_at": ""
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, segs) = send_json(
+            &app,
+            "GET",
+            "/api/emby/segments?item_id=ep-204&series_id=s1&series_name=Severance&tmdb_id=95396&season_number=2&episode_number=4",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(segs.as_array().unwrap()[0]["start_ms"], 10000);
+
+        // 6. Economy & Payment full HTTP roundtrip
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/admin/points/items/seed",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/admin/points/airdrop",
+            Some(&admin_tok),
+            Some(serde_json::json!({"user_ids": ["emby-99"], "amount_granules": 500, "note": "bonus"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, shop_items) = send_json(&app, "GET", "/api/my/shop", Some(&user_tok), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let shop_id = shop_items.as_array().unwrap()[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (st, redeem) = send_json(
+            &app,
+            "POST",
+            &format!("/api/my/shop/{shop_id}/redeem"),
+            Some(&user_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(redeem["balance_after"].as_i64().unwrap() < 500);
+
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/admin/pay/products/seed",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, pay_prods) = send_json(&app, "GET", "/api/public/pay/products", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        let prod_id = pay_prods.as_array().unwrap()[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (st, order) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/orders",
+            None,
+            Some(serde_json::json!({
+                "product_id": prod_id,
+                "product_name": "Monthly VIP",
+                "product_type": "renew",
+                "emby_user_id": "emby-99",
+                "emby_user_name": "trinity",
+                "amount_cents": 1990,
+                "provider": "epay",
+                "pay_type": "alipay"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let order_id = order["order_id"].as_str().unwrap().to_owned();
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/notify/epay",
+            None,
+            Some(serde_json::json!({"out_trade_no": order_id, "trade_no": "trd-1001"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, granted) = send_json(
+            &app,
+            "POST",
+            &format!("/api/admin/pay/orders/{order_id}/retry-grant"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(granted["granted"], true);
+        let (st, csv_val) = send_json(
+            &app,
+            "GET",
+            "/api/admin/pay/reconcile/export",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(csv_val["_raw"].as_str().unwrap().contains(&order_id));
+
+        // 7. HexPool + Custom PT Adapter + OpenAPI + MCP tools/call
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/hexpool/publish",
+            Some(&admin_tok),
+            Some(serde_json::json!([{
+                "id": 0,
+                "driver_name": "115",
+                "sha1": "DEADBEEF",
+                "file_size": 2048,
+                "file_name": "Matrix.mkv",
+                "file_path": "/Movies/Matrix.mkv",
+                "pick_code": "pcm1",
+                "media_type": "movie",
+                "tmdb_id": 603,
+                "tmdb_title": "The Matrix",
+                "tmdb_year": 1999,
+                "season": 0,
+                "episode": 0,
+                "quality": "2160p",
+                "source": "REMUX",
+                "video_codec": "HEVC",
+                "publish_origin": "strm",
+                "enabled": true,
+                "user_disabled": false,
+                "updated_at": ""
+            }])),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, browsed) = send_json(
+            &app,
+            "GET",
+            "/api/hexpool/browse?q=Matrix",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(browsed.as_array().unwrap().len(), 1);
+
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters",
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "id": "custom-pt-1",
+                "name": "DemoPT",
+                "version": "1.1.0",
+                "description": "demo adapter",
+                "enabled": true,
+                "package_json": "{\"version\":2}",
+                "previous_package_json": "{\"version\":1}",
+                "previous_version": "1.0.0",
+                "settings_json": "{}",
+                "created_at": "",
+                "updated_at": ""
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, rb) = send_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters/custom-pt-1/rollback",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(rb["rolled_back"], true);
+
+        let (st, mcp) = send_json(
+            &app,
+            "POST",
+            "/api/mcp",
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "hexgate_inspect_links",
+                    "arguments": {"text": "https://115.com/s/sw9999?password=xyz1"}
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(mcp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("sw9999"));
+
+        // 8. Static SPA asset serving + SPA index.html client-side route fallback
+        let (st, js) = send_json(&app, "GET", "/assets/app.js", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(js["_raw"].as_str().unwrap().contains("hexgate"));
+
+        let (st, spa) = send_json(&app, "GET", "/settings/subscriptions", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(spa["_raw"].as_str().unwrap().contains("hexgate-spa"));
     }
 }

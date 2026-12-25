@@ -1,0 +1,818 @@
+//! Organizer, episode plans, media pipelines, link inspection, subscriptions, rules, sources & downloaders.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post, put};
+use axum::{Json, Router};
+use hexgate_db::{MediaItemRow, MediaPipelineJobRow, SubscriptionRuleSetRow};
+use hexgate_organizer::{parse_media_filename, OrganizerEngine, TmdbClient};
+use hexgate_sources::SearchQuery;
+use hexgate_subscription::{
+    evaluate_upgrade, inspect_resource_links, CandidateInput, QualityPreference,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::auth::AdminAuth;
+use crate::routes::api_err;
+use crate::state::AppState;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        // Organizer & Episode Plans
+        .route("/api/organizer/parse", post(organizer_parse))
+        .route("/api/organizer/records", get(list_organizer_records))
+        .route("/api/organizer/run", post(run_organizer))
+        .route("/api/organizer/tmdb/search", get(organizer_tmdb_search))
+        .route(
+            "/api/organizer/records/{id}/reorganize",
+            post(reorganize_record),
+        )
+        .route("/api/organizer/plans", get(list_episode_plans))
+        .route("/api/organizer/plans/preview", post(preview_episode_plan))
+        .route(
+            "/api/organizer/plans/{plan_key}",
+            patch(patch_episode_plan).delete(delete_episode_plan),
+        )
+        // Media Pipeline Jobs
+        .route(
+            "/api/media-pipelines",
+            get(list_media_pipelines).post(create_media_pipeline),
+        )
+        .route("/api/media-pipelines/{id}", get(get_media_pipeline))
+        .route("/api/media-pipelines/{id}/retry", post(retry_media_pipeline))
+        .route(
+            "/api/media-pipelines/{id}/release",
+            post(release_media_pipeline),
+        )
+        // Link Inspect & Submit
+        .route("/api/link/inspect", post(inspect_links))
+        .route("/api/link/submit", post(submit_links))
+        // Subscriptions, Smart Memory, Claims & Rules
+        .route(
+            "/api/subscriptions",
+            get(list_subscriptions).post(create_subscription),
+        )
+        .route("/api/subscriptions/health", get(subscription_health))
+        .route(
+            "/api/subscriptions/smart-memory",
+            get(get_smart_memory).patch(update_smart_memory),
+        )
+        .route("/api/subscriptions/claims", get(list_subscription_claims))
+        .route(
+            "/api/subscriptions/claims/{id}",
+            delete(release_subscription_claim),
+        )
+        .route(
+            "/api/subscriptions/candidates/evaluate",
+            post(evaluate_candidate_upgrade),
+        )
+        .route(
+            "/api/subscriptions/{id}",
+            get(get_subscription_detail).delete(delete_subscription),
+        )
+        .route("/api/subscriptions/{id}/gaps", get(subscription_gaps))
+        .route(
+            "/api/subscriptions/{id}/dispatch",
+            post(subscription_dispatch),
+        )
+        .route("/api/subscriptions/{id}/pause", post(pause_subscription))
+        .route("/api/subscriptions/{id}/resume", post(resume_subscription))
+        .route(
+            "/api/subscriptions/{id}/episode-floor",
+            post(apply_episode_floor),
+        )
+        .route(
+            "/api/subscription-rules",
+            get(list_subscription_rules).post(save_subscription_rule),
+        )
+        .route(
+            "/api/subscription-rules/{id}",
+            put(update_subscription_rule).delete(delete_subscription_rule),
+        )
+        // Discover, Sources & Downloaders
+        .route(
+            "/api/discover/search",
+            get(discover_search_get).post(discover_search),
+        )
+        .route("/api/sources", get(list_sources))
+        .route("/api/sources/search", post(discover_search))
+        .route("/api/downloaders", get(list_downloaders))
+        .route("/api/downloaders/tasks", get(list_downloader_tasks))
+}
+
+fn default_storage_115() -> String {
+    "115".into()
+}
+
+#[derive(Deserialize)]
+struct ParseReq {
+    filename: String,
+}
+
+async fn organizer_parse(_auth: AdminAuth, Json(req): Json<ParseReq>) -> Json<Value> {
+    Json(json!(parse_media_filename(&req.filename)))
+}
+
+async fn list_organizer_records(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.store.list_organizer_records(100).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct RunOrganizerReq {
+    #[serde(default = "default_storage_115")]
+    storage: String,
+    source_dir: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn run_organizer(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<RunOrganizerReq>,
+) -> Response {
+    let Some(driver) = state.drivers.get(&req.storage) else {
+        return api_err(StatusCode::NOT_FOUND, format!("storage not found: {}", req.storage));
+    };
+    let org_cfg = state.config.read().organizer.clone();
+    let engine = OrganizerEngine::new(state.store.clone(), state.events.clone(), org_cfg);
+    match engine
+        .organize_directory(driver, "manual", &req.source_dir, req.dry_run)
+        .await
+    {
+        Ok(rep) => Json(rep).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct TmdbSearchQuery {
+    query: String,
+    #[serde(default = "default_media_movie")]
+    media_type: String,
+    year: Option<i32>,
+}
+fn default_media_movie() -> String {
+    "movie".into()
+}
+
+async fn organizer_tmdb_search(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<TmdbSearchQuery>,
+) -> Response {
+    let org_cfg = state.config.read().organizer.clone();
+    let client = TmdbClient::new(&org_cfg.tmdb_api_key, &org_cfg.tmdb_language);
+    if !client.is_configured() {
+        return Json(json!({ "configured": false, "match": null })).into_response();
+    }
+    match client.search(&q.media_type, &q.query, q.year).await {
+        Ok(m) => Json(json!({ "configured": true, "match": m })).into_response(),
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReorganizeReq {
+    #[serde(default = "default_storage_115")]
+    storage: String,
+    corrected_tmdb_id: i64,
+    corrected_title: String,
+    season: Option<i32>,
+    episode: Option<i32>,
+}
+
+async fn reorganize_record(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<ReorganizeReq>,
+) -> Response {
+    let Some(driver) = state.drivers.get(&req.storage) else {
+        return api_err(StatusCode::NOT_FOUND, format!("storage not found: {}", req.storage));
+    };
+    let org_cfg = state.config.read().organizer.clone();
+    let engine = OrganizerEngine::new(state.store.clone(), state.events.clone(), org_cfg);
+    match engine
+        .reorganize_record(
+            driver,
+            id,
+            req.corrected_tmdb_id,
+            &req.corrected_title,
+            req.season,
+            req.episode,
+        )
+        .await
+    {
+        Ok(new_path) => Json(json!({ "ok": true, "target_path": new_path })).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn list_episode_plans(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.store.list_episode_plans(200).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct PreviewPlanReq {
+    plan_key: String,
+    media_title: String,
+    #[serde(default)]
+    tmdb_id: i64,
+    #[serde(default = "default_tv")]
+    media_type: String,
+    files: Vec<(String, i64)>,
+}
+fn default_tv() -> String {
+    "tv".into()
+}
+
+async fn preview_episode_plan(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<PreviewPlanReq>,
+) -> Response {
+    let org_cfg = state.config.read().organizer.clone();
+    let engine = OrganizerEngine::new(state.store.clone(), state.events.clone(), org_cfg);
+    match engine
+        .preview_episode_plan(
+            &req.plan_key,
+            &req.media_title,
+            req.tmdb_id,
+            &req.media_type,
+            &req.files,
+        )
+        .await
+    {
+        Ok(plans) => Json(plans).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct PatchPlanReq {
+    file_path: String,
+    selected: bool,
+    library_season: i64,
+    library_episode: i64,
+    #[serde(default)]
+    note: String,
+}
+
+async fn patch_episode_plan(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(plan_key): Path<String>,
+    Json(req): Json<PatchPlanReq>,
+) -> Response {
+    match state
+        .store
+        .patch_episode_plan(
+            &plan_key,
+            &req.file_path,
+            req.selected,
+            req.library_season,
+            req.library_episode,
+            &req.note,
+        )
+        .await
+    {
+        Ok(updated) => Json(json!({ "updated": updated })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn delete_episode_plan(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(plan_key): Path<String>,
+) -> Response {
+    match state.store.delete_episode_plan(&plan_key).await {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn list_media_pipelines(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.store.list_media_pipeline_jobs(100).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreatePipelineReq {
+    #[serde(default)]
+    origin: String,
+    #[serde(default = "default_media_movie")]
+    media_type: String,
+    #[serde(default)]
+    tmdb_id: i64,
+    canonical_title: String,
+    #[serde(default)]
+    media_year: i64,
+}
+
+async fn create_media_pipeline(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<CreatePipelineReq>,
+) -> Response {
+    let job = MediaPipelineJobRow {
+        id: 0,
+        correlation_id: format!("pipe_{}", Uuid::now_v7().simple()),
+        identity_mode: "tmdb".into(),
+        origin: if req.origin.is_empty() { "manual".into() } else { req.origin },
+        subscription_id: 0,
+        media_request_id: 0,
+        media_type: req.media_type,
+        tmdb_id: req.tmdb_id,
+        canonical_title: req.canonical_title.clone(),
+        original_title: req.canonical_title,
+        media_year: req.media_year,
+        season_number: None,
+        start_episode_number: 0,
+        total_episode_count: 1,
+        organizer_task_index: 0,
+        strm_task_indexes_json: "[0]".into(),
+        auto_organize: true,
+        auto_generate_strm: true,
+        overwrite_existing: false,
+        snapshot_id: 0,
+        stage: "ingest".into(),
+        status: "queued".into(),
+        error_code: String::new(),
+        error_message: String::new(),
+        attempts: 0,
+        last_attempt_at: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    match state.store.create_media_pipeline_job(&job).await {
+        Ok(id) => Json(json!({ "id": id })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn get_media_pipeline(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.store.get_media_pipeline_job(id).await {
+        Ok(Some(job)) => Json(job).into_response(),
+        Ok(None) => api_err(StatusCode::NOT_FOUND, "pipeline job not found"),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn retry_media_pipeline(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    let org_cfg = state.config.read().organizer.clone();
+    let engine = OrganizerEngine::new(state.store.clone(), state.events.clone(), org_cfg);
+    match engine.retry_pipeline_job(id).await {
+        Ok(()) => Json(json!({ "retried": true, "id": id })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn release_media_pipeline(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    let org_cfg = state.config.read().organizer.clone();
+    let engine = OrganizerEngine::new(state.store.clone(), state.events.clone(), org_cfg);
+    match engine.release_pipeline_job(id).await {
+        Ok(()) => Json(json!({ "released": true, "id": id })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct InspectLinkReq {
+    text: String,
+}
+
+async fn inspect_links(_auth: AdminAuth, Json(req): Json<InspectLinkReq>) -> Json<Value> {
+    let links = inspect_resource_links(&req.text);
+    Json(json!({ "count": links.len(), "links": links }))
+}
+
+#[derive(Deserialize)]
+struct SubmitLinkReq {
+    text: String,
+    #[serde(default = "default_storage_115")]
+    storage: String,
+    #[serde(default)]
+    target_dir: String,
+}
+
+async fn submit_links(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<SubmitLinkReq>,
+) -> Response {
+    let links = inspect_resource_links(&req.text);
+    let mut submitted = 0usize;
+    let mut errors = Vec::new();
+    for link in &links {
+        let res = match link.kind.as_str() {
+            "115_share" => {
+                state
+                    .services
+                    .filemanager
+                    .share_transfer(
+                        &req.storage,
+                        &link.share_code,
+                        &link.receive_code,
+                        &req.target_dir,
+                    )
+                    .await
+            }
+            "magnet" | "ed2k" => state
+                .services
+                .filemanager
+                .add_offline(&req.storage, &link.url, &req.target_dir)
+                .await
+                .map(|_| ()),
+            _ => Ok(()),
+        };
+        match res {
+            Ok(()) => submitted += 1,
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
+    Json(json!({ "detected": links.len(), "submitted": submitted, "errors": errors })).into_response()
+}
+
+// =============================================================================
+// Subscriptions, Smart Memory, Claims & Rules
+// =============================================================================
+
+async fn list_subscriptions(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.store.list_subscriptions().await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn subscription_health(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    let subs = state.store.list_subscriptions().await.unwrap_or_default();
+    let claims = state.store.list_episode_claims(100).await.unwrap_or_default();
+    Json(json!({
+        "ok": true,
+        "subscription_count": subs.len(),
+        "active_claims": claims.len(),
+        "source_count": state.sources.len(),
+        "downloader_count": state.downloaders.len(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateSubReq {
+    media: MediaItemRow,
+    #[serde(default = "default_storage_115")]
+    target_storage_id: String,
+    #[serde(default)]
+    seasons_episodes: Vec<(i64, i64)>,
+}
+
+async fn create_subscription(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<CreateSubReq>,
+) -> Response {
+    match state
+        .subscription
+        .subscribe_media(&req.media, &req.seasons_episodes, &req.target_storage_id)
+        .await
+    {
+        Ok(id) => Json(json!({ "id": id })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn get_subscription_detail(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    let sub = match state.store.get_subscription(id).await {
+        Ok(Some(s)) => s,
+        Ok(None) => return api_err(StatusCode::NOT_FOUND, "subscription not found"),
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let wanted = state.store.list_wanted_items(id).await.unwrap_or_default();
+    Json(json!({ "subscription": sub, "wanted": wanted })).into_response()
+}
+
+async fn pause_subscription(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.subscription.pause_subscription(id).await {
+        Ok(()) => Json(json!({ "status": "paused" })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn resume_subscription(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.subscription.resume_subscription(id).await {
+        Ok(()) => Json(json!({ "status": "active" })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn delete_subscription(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.subscription.delete_subscription(id).await {
+        Ok(n) => Json(json!({ "deleted": n })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct EpisodeFloorReq {
+    season: i64,
+    min_episode: i64,
+}
+
+async fn apply_episode_floor(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<EpisodeFloorReq>,
+) -> Response {
+    match state
+        .subscription
+        .apply_episode_floor(id, req.season, req.min_episode)
+        .await
+    {
+        Ok(skipped) => Json(json!({ "skipped": skipped })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn subscription_gaps(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.subscription.compute_gaps(id).await {
+        Ok(gaps) => Json(gaps).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct DispatchReq {
+    #[serde(default)]
+    tmdb_id: i64,
+    candidates: Vec<CandidateInput>,
+    #[serde(default)]
+    pref: QualityPreference,
+}
+
+async fn subscription_dispatch(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<DispatchReq>,
+) -> Response {
+    match state
+        .subscription
+        .plan_dispatch(id, req.tmdb_id, &req.candidates, &req.pref)
+        .await
+    {
+        Ok(rep) => Json(rep).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn get_smart_memory(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.store.get_smart_memory().await {
+        Ok(mem) => Json(mem).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateSmartMemoryReq {
+    #[serde(default = "default_empty_arr")]
+    watchable_languages_json: String,
+    #[serde(default = "default_empty_obj")]
+    defaults_json: String,
+    #[serde(default = "default_empty_obj")]
+    habits_json: String,
+}
+fn default_empty_arr() -> String {
+    "[]".into()
+}
+fn default_empty_obj() -> String {
+    "{}".into()
+}
+
+async fn update_smart_memory(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<UpdateSmartMemoryReq>,
+) -> Response {
+    match state
+        .store
+        .update_smart_memory(
+            &req.watchable_languages_json,
+            &req.defaults_json,
+            &req.habits_json,
+        )
+        .await
+    {
+        Ok(mem) => Json(mem).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn list_subscription_claims(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.store.list_episode_claims(200).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn release_subscription_claim(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.store.release_episode_claim_by_id(id).await {
+        Ok(deleted) => Json(json!({ "released": deleted })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct EvaluateUpgradeReq {
+    current_filename: String,
+    candidate: CandidateInput,
+    #[serde(default)]
+    pref: QualityPreference,
+    #[serde(default)]
+    cutoff_score: Option<i32>,
+    #[serde(default = "default_min_delta")]
+    min_delta: i32,
+}
+fn default_min_delta() -> i32 {
+    10
+}
+
+async fn evaluate_candidate_upgrade(
+    _auth: AdminAuth,
+    Json(req): Json<EvaluateUpgradeReq>,
+) -> Json<Value> {
+    let decision = evaluate_upgrade(
+        &req.current_filename,
+        &req.candidate,
+        &req.pref,
+        req.min_delta,
+        req.cutoff_score,
+    );
+    Json(json!(decision))
+}
+
+async fn list_subscription_rules(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.store.list_subscription_rule_sets().await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn save_subscription_rule(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(rule): Json<SubscriptionRuleSetRow>,
+) -> Response {
+    match state.store.save_subscription_rule_set(&rule).await {
+        Ok(id) => Json(json!({ "id": id })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn update_subscription_rule(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(mut rule): Json<SubscriptionRuleSetRow>,
+) -> Response {
+    rule.id = id;
+    match state.store.save_subscription_rule_set(&rule).await {
+        Ok(saved_id) => Json(json!({ "id": saved_id })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn delete_subscription_rule(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.store.delete_subscription_rule_set(id).await {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// =============================================================================
+// Discover, Sources & Downloaders
+// =============================================================================
+
+#[derive(Deserialize)]
+struct DiscoverGetQuery {
+    #[serde(default)]
+    q: String,
+}
+
+async fn discover_search_get(
+    auth: AdminAuth,
+    state: State<AppState>,
+    Query(q): Query<DiscoverGetQuery>,
+) -> Json<Value> {
+    discover_search(
+        auth,
+        state,
+        Json(SearchQuery {
+            keyword: q.q,
+            ..Default::default()
+        }),
+    )
+    .await
+}
+
+async fn discover_search(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(query): Json<SearchQuery>,
+) -> Json<Value> {
+    let mut results = Vec::new();
+    let sources: Vec<Arc<dyn hexgate_sources::ResourceSource>> =
+        state.sources.iter().map(|e| e.value().clone()).collect();
+    for src in sources {
+        if let Ok(items) = src.search(&query).await {
+            results.extend(items);
+        }
+    }
+    Json(json!({ "count": results.len(), "items": results }))
+}
+
+async fn list_sources(_auth: AdminAuth, State(state): State<AppState>) -> Json<Value> {
+    let items: Vec<Value> = state
+        .sources
+        .iter()
+        .map(|e| json!({ "id": e.key(), "kind": e.value().kind() }))
+        .collect();
+    Json(json!({ "sources": items }))
+}
+
+async fn list_downloaders(_auth: AdminAuth, State(state): State<AppState>) -> Json<Value> {
+    let items: Vec<Value> = state
+        .downloaders
+        .iter()
+        .map(|e| json!({ "id": e.key(), "kind": e.value().kind() }))
+        .collect();
+    Json(json!({ "downloaders": items }))
+}
+
+async fn list_downloader_tasks(_auth: AdminAuth, State(state): State<AppState>) -> Json<Value> {
+    let mut tasks = Vec::new();
+    let dls: Vec<_> = state.downloaders.iter().map(|e| (e.key().clone(), e.value().clone())).collect();
+    for (id, dl) in dls {
+        if let Ok(list) = dl.list_tasks().await {
+            for t in list {
+                tasks.push(json!({ "downloader_id": id, "task": t }));
+            }
+        }
+    }
+    Json(json!({ "tasks": tasks }))
+}

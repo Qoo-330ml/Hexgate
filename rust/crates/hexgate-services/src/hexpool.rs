@@ -1,8 +1,10 @@
 //! HexPool P2P rapid-upload pool service:
 //! - Published allowlist management (preserves user_disabled)
+//! - Browse / search published resources & transfer logs
 //! - 115 status=7 Range SHA-1 challenge responder using single Range GET
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::Utc;
 use hexgate_core::{HexError, Result, StreamRequest};
@@ -11,6 +13,7 @@ use hexgate_p115::Pool115;
 use reqwest::header::RANGE;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as _, Sha1};
+use sqlx::FromRow;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChallengeRequest {
@@ -39,6 +42,20 @@ pub struct HexPoolStats {
     pub receive_logs: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct HexPoolTransferLogRow {
+    pub id: i64,
+    pub direction: String,
+    pub sha1: String,
+    pub file_name: String,
+    pub peer_node_id: String,
+    pub status: String,
+    pub fallback_used: String,
+    pub latency_ms: i64,
+    pub error_message: String,
+    pub created_at: String,
+}
+
 #[derive(Clone)]
 pub struct HexPoolService {
     store: Store,
@@ -64,27 +81,81 @@ impl HexPoolService {
     }
 
     pub async fn list_published(&self, limit: i64) -> Result<Vec<HexPoolPublishedFileRow>> {
+        self.store.list_hexpool_published(limit).await
+    }
+
+    pub async fn browse_published(
+        &self,
+        keyword: &str,
+        limit: i64,
+    ) -> Result<Vec<HexPoolPublishedFileRow>> {
+        let kw = keyword.trim();
+        if kw.is_empty() {
+            return sqlx::query_as(
+                "SELECT * FROM hexpool_published_files WHERE enabled = 1 AND user_disabled = 0 ORDER BY id DESC LIMIT ?",
+            )
+            .bind(limit.clamp(1, 500))
+            .fetch_all(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()));
+        }
+        let pattern = format!("%{kw}%");
         sqlx::query_as(
-            "SELECT * FROM hexpool_published_files ORDER BY id DESC LIMIT ?",
+            "SELECT * FROM hexpool_published_files WHERE enabled = 1 AND user_disabled = 0 AND (file_name LIKE ? OR tmdb_title LIKE ? OR sha1 LIKE ?) ORDER BY id DESC LIMIT ?",
         )
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
         .bind(limit.clamp(1, 500))
         .fetch_all(self.store.pool())
         .await
-        .map_err(|e| HexError::Other(format!("hexpool list error: {e}")))
+        .map_err(|e| HexError::Other(e.to_string()))
     }
 
     pub async fn set_published_enabled(&self, id: i64, enabled: bool) -> Result<()> {
+        self.store.toggle_hexpool_published(id, enabled).await
+    }
+
+    pub async fn delete_published(&self, id: i64) -> Result<u64> {
+        self.store.delete_hexpool_published(id).await
+    }
+
+    pub async fn list_transfer_logs(&self, limit: i64) -> Result<Vec<HexPoolTransferLogRow>> {
+        sqlx::query_as("SELECT * FROM hexpool_transfer_logs ORDER BY id DESC LIMIT ?")
+            .bind(limit.clamp(1, 500))
+            .fetch_all(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_transfer_log(
+        &self,
+        direction: &str,
+        sha1: &str,
+        file_name: &str,
+        peer_node_id: &str,
+        status: &str,
+        latency_ms: i64,
+        error_message: &str,
+    ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            "UPDATE hexpool_published_files SET enabled = ?, user_disabled = ?, updated_at = ? WHERE id = ?",
+            r#"INSERT INTO hexpool_transfer_logs
+               (direction, sha1, file_name, peer_node_id, status, latency_ms, error_message, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)"#,
         )
-        .bind(enabled)
-        .bind(!enabled)
+        .bind(direction)
+        .bind(sha1)
+        .bind(file_name)
+        .bind(peer_node_id)
+        .bind(status)
+        .bind(latency_ms)
+        .bind(error_message)
         .bind(&now)
-        .bind(id)
         .execute(self.store.pool())
         .await
-        .map_err(|e| HexError::Other(format!("hexpool update error: {e}")))?;
+        .map_err(|e| HexError::Other(e.to_string()))?;
         Ok(())
     }
 
@@ -100,14 +171,18 @@ impl HexPoolService {
         .fetch_one(self.store.pool())
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
-        let (assist_logs,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM hexpool_assist_logs")
-            .fetch_one(self.store.pool())
-            .await
-            .map_err(|e| HexError::Other(e.to_string()))?;
-        let (receive_logs,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM hexpool_receive_logs")
-            .fetch_one(self.store.pool())
-            .await
-            .map_err(|e| HexError::Other(e.to_string()))?;
+        let (assist_logs,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM hexpool_transfer_logs WHERE direction = 'assist'",
+        )
+        .fetch_one(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        let (receive_logs,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM hexpool_transfer_logs WHERE direction = 'receive'",
+        )
+        .fetch_one(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
         Ok(HexPoolStats {
             published_total,
             published_enabled,
@@ -119,6 +194,7 @@ impl HexPoolService {
     /// Answer a 115 status=7 `sign_check` ("start-end" inclusive) challenge by fetching ONLY that
     /// byte range via the 115 direct URL and returning uppercase SHA-1.
     pub async fn answer_challenge(&self, req: &ChallengeRequest) -> Result<ChallengeResponse> {
+        let started = Instant::now();
         let (start, end) = parse_sign_check(&req.sign_check)?;
         let span = end.saturating_sub(start).saturating_add(1);
         if span == 0 || span > 16 * 1024 * 1024 {
@@ -178,20 +254,17 @@ impl HexPoolService {
             .map_err(|e| HexError::Network(format!("hexpool range read failed: {e}")))?;
         let sign_val = sha1_upper_hex(&body);
 
-        let now = Utc::now().to_rfc3339();
-        let _ = sqlx::query(
-            r#"INSERT INTO hexpool_assist_logs
-               (sha1, file_name, sign_check, requester, status, bytes_read, created_at)
-               VALUES (?, ?, ?, ?, 'success', ?, ?)"#,
-        )
-        .bind(&published.sha1)
-        .bind(&published.file_name)
-        .bind(&req.sign_check)
-        .bind(&req.requester)
-        .bind(body.len() as i64)
-        .bind(&now)
-        .execute(self.store.pool())
-        .await;
+        let _ = self
+            .record_transfer_log(
+                "assist",
+                &published.sha1,
+                &published.file_name,
+                &req.requester,
+                "success",
+                started.elapsed().as_millis() as i64,
+                "",
+            )
+            .await;
 
         Ok(ChallengeResponse {
             sha1: published.sha1,

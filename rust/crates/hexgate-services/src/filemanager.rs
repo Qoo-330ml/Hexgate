@@ -162,6 +162,46 @@ impl FileManagerService {
         Ok(purged)
     }
 
+    pub async fn restore_pending_deletion(&self, id: i64) -> Result<()> {
+        let item = self
+            .store
+            .get_pending_deletion(id)
+            .await?
+            .ok_or_else(|| HexError::NotFound(format!("pending deletion {id} not found")))?;
+        if item.status != "pending" {
+            return Err(HexError::InvalidInput(format!(
+                "cannot restore pending deletion in status {}",
+                item.status
+            )));
+        }
+        self.store
+            .update_pending_deletion_status(id, "restored", "")
+            .await
+    }
+
+    pub async fn purge_single_deletion(&self, id: i64) -> Result<()> {
+        let item = self
+            .store
+            .get_pending_deletion(id)
+            .await?
+            .ok_or_else(|| HexError::NotFound(format!("pending deletion {id} not found")))?;
+        let mut err_msg = String::new();
+        if !item.remote_file_id.is_empty() {
+            if let Ok(driver) = self.resolve_driver(&item.driver_name) {
+                if let Err(e) = driver.delete_files(&[item.remote_file_id.clone()]).await {
+                    err_msg = e.to_string();
+                }
+            }
+        }
+        if !item.local_path.is_empty() && err_msg.is_empty() {
+            let _ = tokio::fs::remove_file(&item.local_path).await;
+        }
+        let status = if err_msg.is_empty() { "purged" } else { "failed" };
+        self.store
+            .update_pending_deletion_status(id, status, &err_msg)
+            .await
+    }
+
     pub async fn share_transfer(
         &self,
         storage: &str,

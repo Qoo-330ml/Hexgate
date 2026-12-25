@@ -8,6 +8,7 @@ use dashmap::DashMap;
 use hexgate_core::{HexError, Result};
 use hexgate_db::{MediaSegmentRow, Store};
 use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegmentLookupQuery {
@@ -26,6 +27,28 @@ pub struct SegmentLookupQuery {
     pub season_number: i64,
     #[serde(default)]
     pub episode_number: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SeasonIntroMarkRow {
+    pub id: i64,
+    pub series_key: String,
+    pub series_name: String,
+    pub tmdb_id: i64,
+    pub season_number: i64,
+    pub from_episode: i64,
+    pub intro_start_ms: i64,
+    pub intro_end_ms: i64,
+    pub note: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegmentStatusSummary {
+    pub total_segments: i64,
+    pub total_season_marks: i64,
+    pub open_circuits: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -62,9 +85,16 @@ impl MediaSegmentsService {
         }
 
         // Check season-level manual override marks first (zero external requests).
-        if !query.series_id.is_empty() && query.season_number > 0 {
+        let series_key = if !query.series_id.is_empty() {
+            query.series_id.clone()
+        } else if query.tmdb_id > 0 {
+            format!("tmdb:{}", query.tmdb_id)
+        } else {
+            String::new()
+        };
+        if !series_key.is_empty() && query.season_number > 0 {
             if let Some(mark) = self
-                .find_season_intro_mark(&query.series_id, query.season_number)
+                .find_season_intro_mark(&series_key, query.season_number, query.episode_number.max(1))
                 .await?
             {
                 let row = MediaSegmentRow {
@@ -72,7 +102,7 @@ impl MediaSegmentsService {
                     item_id: query.item_id.clone(),
                     segment_type: "Intro".into(),
                     series_id: query.series_id.clone(),
-                    series_key: format!("{}:S{}", query.series_id, query.season_number),
+                    series_key: format!("{series_key}:S{}", query.season_number),
                     series_name: query.series_name.clone(),
                     episode_name: query.episode_name.clone(),
                     imdb_id: query.imdb_id.clone(),
@@ -111,7 +141,7 @@ impl MediaSegmentsService {
                         item_id: query.item_id.clone(),
                         segment_type: "Intro".into(),
                         series_id: query.series_id.clone(),
-                        series_key: format!("{}:S{}", query.series_id, query.season_number),
+                        series_key: format!("{series_key}:S{}", query.season_number),
                         series_name: query.series_name.clone(),
                         episode_name: query.episode_name.clone(),
                         imdb_id: query.imdb_id.clone(),
@@ -146,16 +176,119 @@ impl MediaSegmentsService {
         self.store.upsert_media_segment(row).await
     }
 
+    pub async fn list_segments(&self, limit: i64) -> Result<Vec<MediaSegmentRow>> {
+        sqlx::query_as("SELECT * FROM media_segments ORDER BY updated_at DESC LIMIT ?")
+            .bind(limit.clamp(1, 500))
+            .fetch_all(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))
+    }
+
+    pub async fn status(&self) -> Result<SegmentStatusSummary> {
+        let (total_segments,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media_segments")
+            .fetch_one(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        let (total_season_marks,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM media_season_intro_marks")
+                .fetch_one(self.store.pool())
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+        let now = Instant::now();
+        let open_circuits = self
+            .circuits
+            .iter()
+            .filter(|e| e.value().open_until.is_some_and(|u| now < u))
+            .map(|e| e.key().clone())
+            .collect();
+        Ok(SegmentStatusSummary {
+            total_segments,
+            total_season_marks,
+            open_circuits,
+        })
+    }
+
+    pub fn reset_circuit(&self, source: &str) {
+        self.circuits.remove(source);
+    }
+
+    pub async fn clear_item_segments(&self, item_id: &str) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM media_segments WHERE item_id = ?")
+            .bind(item_id)
+            .execute(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn list_season_intro_marks(&self) -> Result<Vec<SeasonIntroMarkRow>> {
+        sqlx::query_as(
+            "SELECT * FROM media_season_intro_marks ORDER BY series_key ASC, season_number ASC, from_episode ASC",
+        )
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))
+    }
+
+    pub async fn upsert_season_intro_mark(&self, mark: &SeasonIntroMarkRow) -> Result<i64> {
+        if mark.intro_end_ms <= mark.intro_start_ms {
+            return Err(HexError::InvalidInput(
+                "intro_end_ms must exceed intro_start_ms".into(),
+            ));
+        }
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            r#"INSERT INTO media_season_intro_marks
+               (series_key, series_name, tmdb_id, season_number, from_episode, intro_start_ms, intro_end_ms, note, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(series_key, season_number, from_episode) DO UPDATE SET
+                 series_name = excluded.series_name,
+                 tmdb_id = excluded.tmdb_id,
+                 intro_start_ms = excluded.intro_start_ms,
+                 intro_end_ms = excluded.intro_end_ms,
+                 note = excluded.note,
+                 updated_at = excluded.updated_at"#,
+        )
+        .bind(&mark.series_key)
+        .bind(&mark.series_name)
+        .bind(mark.tmdb_id)
+        .bind(mark.season_number)
+        .bind(mark.from_episode.max(1))
+        .bind(mark.intro_start_ms)
+        .bind(mark.intro_end_ms)
+        .bind(&mark.note)
+        .bind(&now)
+        .bind(&now)
+        .execute(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        Ok(res.last_insert_rowid())
+    }
+
+    pub async fn delete_season_intro_mark(&self, id: i64) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM media_season_intro_marks WHERE id = ?")
+            .bind(id)
+            .execute(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        Ok(res.rows_affected())
+    }
+
     async fn find_season_intro_mark(
         &self,
-        series_id: &str,
+        series_key: &str,
         season_number: i64,
+        episode_number: i64,
     ) -> Result<Option<(i64, i64)>> {
         sqlx::query_as(
-            "SELECT intro_start_ms, intro_end_ms FROM media_season_intro_marks WHERE series_id = ? AND season_number = ? AND intro_end_ms > intro_start_ms LIMIT 1",
+            r#"SELECT intro_start_ms, intro_end_ms
+               FROM media_season_intro_marks
+               WHERE series_key = ? AND season_number = ? AND from_episode <= ? AND intro_end_ms > intro_start_ms
+               ORDER BY from_episode DESC LIMIT 1"#,
         )
-        .bind(series_id)
+        .bind(series_key)
         .bind(season_number)
+        .bind(episode_number)
         .fetch_optional(self.store.pool())
         .await
         .map_err(|e| HexError::Other(e.to_string()))

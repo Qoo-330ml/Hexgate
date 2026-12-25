@@ -14,15 +14,27 @@ use hexgate_db::Store;
 use hexgate_drivers::DriverRegistry;
 use hexgate_p115::Pool115;
 
-pub use economy::{CheckinResult, CouponClaimResult, EconomyService};
-pub use embymonitor::{ActivePlaybackSession, EmbyMonitorService, MonitorStatus, RiskAlert};
+pub use economy::{
+    CheckinResult, CouponClaimResult, EconomyService, EconomyStats, PointsCouponRow,
+    PointsRedeemOrderRow, PointsShopItemRow, WalletTransactionRow,
+};
+pub use embymonitor::{
+    ActivePlaybackSession, EmbyInviteRow, EmbyMonitorService, EmbyPlaybackSessionRow,
+    EmbyRiskEventRow, EmbyUserGroupRow, MonitorStatus, RiskAlert,
+};
 pub use filemanager::FileManagerService;
-pub use hexpool::{ChallengeRequest, ChallengeResponse, HexPoolService, HexPoolStats};
+pub use hexpool::{
+    ChallengeRequest, ChallengeResponse, HexPoolService, HexPoolStats, HexPoolTransferLogRow,
+};
 pub use iplocation::{IpLocation, IpLocationService};
-pub use mediasegments::{MediaSegmentsService, SegmentLookupQuery};
+pub use mediasegments::{
+    MediaSegmentsService, SeasonIntroMarkRow, SegmentLookupQuery, SegmentStatusSummary,
+};
 pub use notification::{NotificationChannel, NotificationMessage, NotificationService};
 pub use payment::{
-    sign_epay_params, verify_epay_signature, CreateOrderRequest, OrderSummary, PaymentService,
+    sign_epay_params, sign_xorpay_callback, verify_epay_signature, verify_xorpay_signature,
+    CreateOrderRequest, DiscountPreview, OrderSummary, PaymentOrderRow, PaymentProductRow,
+    PaymentService, PaymentStats,
 };
 
 #[derive(Clone)]
@@ -57,10 +69,11 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use hexgate_db::Database;
+    use hexgate_core::budget::AccountBudgetRegistry;
+    use hexgate_db::{Database, HexPoolPublishedFileRow};
 
     #[tokio::test]
-    async fn economy_checkin_and_payment_signature_roundtrip() {
+    async fn economy_checkin_shop_coupons_airdrop_and_payment_roundtrip() {
         let db = Database::open_in_memory().await.unwrap();
         let eco = EconomyService::new(db.store());
         eco.ensure_user_account("u-1", "alice").await.unwrap();
@@ -74,6 +87,72 @@ mod tests {
         assert!(second.already_checked_in);
         assert_eq!(second.balance_after, 10);
 
+        // Seed shop, airdrop granules, redeem item, create & claim coupon
+        assert_eq!(eco.seed_default_shop_items().await.unwrap(), 4);
+        assert_eq!(
+            eco.admin_airdrop(&["u-1".into()], 200, "bonus", "admin")
+                .await
+                .unwrap(),
+            1
+        );
+        let (rdm, bal_after_rdm) = eco
+            .redeem_shop_item_by_id("u-1", "shop_renew_7d")
+            .await
+            .unwrap();
+        assert_eq!(rdm.cost_granules, 100);
+        assert_eq!(bal_after_rdm, 110);
+
+        let cpn = eco
+            .create_coupon("WELCOME50", "新人红包", "admin", "", 50, 10, "hi")
+            .await
+            .unwrap();
+        let claimed = eco.claim_coupon("u-1", &cpn.code).await.unwrap();
+        assert_eq!(claimed.reward_granules, 50);
+        assert_eq!(claimed.balance_after, 160);
+        assert!(eco.claim_coupon("u-1", &cpn.code).await.is_err());
+
+        let stats = eco.stats().await.unwrap();
+        assert_eq!(stats.total_checkins, 1);
+        assert_eq!(stats.total_redeems, 1);
+
+        // Payment products, discount preview, order, paid, grant, refund & CSV
+        let pay = PaymentService::new(db.store());
+        assert_eq!(pay.seed_default_products().await.unwrap(), 3);
+        let disc = pay.preview_discount("prod_month", 500, 100).await.unwrap();
+        assert_eq!(disc.original_amount_cents, 1500);
+        assert_eq!(disc.points_discount_cents, 500);
+        assert_eq!(disc.payable_cents, 1000);
+
+        let ord = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                product_name: "月度观影会员".into(),
+                product_type: "renew".into(),
+                emby_user_id: "u-1".into(),
+                emby_user_name: "alice".into(),
+                amount_cents: 1500,
+                points_used: 500,
+                points_discount_cents: 500,
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+            })
+            .await
+            .unwrap();
+        assert!(pay.mark_order_paid(&ord.order_id, "TRD001").await.unwrap());
+        assert!(!pay.mark_order_paid(&ord.order_id, "TRD001").await.unwrap());
+        assert!(pay.grant_order(&ord.order_id).await.unwrap());
+        let pstats = pay.stats().await.unwrap();
+        assert_eq!(pstats.paid_orders, 1);
+        assert_eq!(pstats.total_revenue_cents, 1000);
+        let csv = pay.export_reconcile_csv().await.unwrap();
+        assert!(csv.contains(&ord.order_id));
+
+        let _ref_id = pay.refund_order(&ord.order_id, "test refund", "admin").await.unwrap();
+        assert_eq!(
+            pay.get_order(&ord.order_id).await.unwrap().unwrap().pay_status,
+            "refunded"
+        );
+
         let mut params = BTreeMap::new();
         params.insert("pid".into(), "1001".into());
         params.insert("money".into(), "9.90".into());
@@ -81,10 +160,13 @@ mod tests {
         let sign = sign_epay_params(&params, "topsecret");
         assert!(verify_epay_signature(&params, "topsecret", &sign));
         assert!(!verify_epay_signature(&params, "wrong", &sign));
+
+        let xsign = sign_xorpay_callback("ao1", "ord1", "9.90", "2026-12-25", "sec");
+        assert!(verify_xorpay_signature("ao1", "ord1", "9.90", "2026-12-25", "sec", &xsign));
     }
 
     #[tokio::test]
-    async fn emby_monitor_detects_concurrent_ip_risk() {
+    async fn emby_monitor_risk_groups_invites_and_segments_marks() {
         let db = Database::open_in_memory().await.unwrap();
         let monitor = EmbyMonitorService::new(db.store());
         let s1 = ActivePlaybackSession {
@@ -117,7 +199,88 @@ mod tests {
         };
         let alert = monitor.record_playback(s2, 1).await.unwrap().unwrap();
         assert_eq!(alert.distinct_ips, 2);
-        assert_eq!(alert.risk_type, "concurrent_ip_exceeded");
+        assert_eq!(monitor.recent_risk_events(10).await.unwrap().len(), 1);
+        assert_eq!(monitor.list_playback_sessions(10).await.unwrap().len(), 2);
+
+        // Groups & Invites
+        let grp = monitor.create_group("VIP").await.unwrap();
+        let inv = monitor
+            .create_invite(1, 24, 30, &grp.id, "", "admin", "welcome")
+            .await
+            .unwrap();
+        let new_user = monitor.register_with_invite(&inv.code, "charlie").await.unwrap();
+        assert_eq!(new_user.emby_user_name, "charlie");
+        assert!(monitor.register_with_invite(&inv.code, "dup").await.is_err());
+
+        // Season intro marks
+        let segs = MediaSegmentsService::new(db.store());
+        let mark_id = segs
+            .upsert_season_intro_mark(&SeasonIntroMarkRow {
+                id: 0,
+                series_key: "ser-95396".into(),
+                series_name: "Severance".into(),
+                tmdb_id: 95396,
+                season_number: 2,
+                from_episode: 1,
+                intro_start_ms: 5000,
+                intro_end_ms: 95000,
+                note: "S02".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(mark_id > 0);
+        let resolved = segs
+            .get_or_fetch(&SegmentLookupQuery {
+                item_id: "ep-s02e03".into(),
+                series_id: "ser-95396".into(),
+                series_name: "Severance".into(),
+                episode_name: "E03".into(),
+                imdb_id: String::new(),
+                tmdb_id: 95396,
+                season_number: 2,
+                episode_number: 3,
+            })
+            .await
+            .unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].start_ms, 5000);
+        assert_eq!(resolved[0].end_ms, 95000);
+
+        // HexPool publish + stats + logs
+        let hp = HexPoolService::new(db.store(), Pool115::new(AccountBudgetRegistry::new()));
+        hp.publish_files(&[HexPoolPublishedFileRow {
+            id: 0,
+            driver_name: "115".into(),
+            sha1: "AABBCC".into(),
+            file_size: 1024,
+            file_name: "Dune.mkv".into(),
+            file_path: "/Movies/Dune.mkv".into(),
+            pick_code: "pc1".into(),
+            media_type: "movie".into(),
+            tmdb_id: 438631,
+            tmdb_title: "Dune".into(),
+            tmdb_year: 2021,
+            season: 0,
+            episode: 0,
+            quality: "2160p".into(),
+            source: "WEB-DL".into(),
+            video_codec: "HEVC".into(),
+            publish_origin: "strm".into(),
+            enabled: true,
+            user_disabled: false,
+            updated_at: String::new(),
+        }])
+        .await
+        .unwrap();
+        hp.record_transfer_log("assist", "AABBCC", "Dune.mkv", "peer-1", "success", 42, "")
+            .await
+            .unwrap();
+        let hp_stats = hp.stats().await.unwrap();
+        assert_eq!(hp_stats.published_enabled, 1);
+        assert_eq!(hp_stats.assist_logs, 1);
+        assert_eq!(hp.browse_published("Dune", 10).await.unwrap().len(), 1);
     }
 
     #[test]

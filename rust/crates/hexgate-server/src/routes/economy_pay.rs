@@ -1,0 +1,749 @@
+//! User portal economy (/api/my/*), admin points (/api/admin/points/*),
+//! public payment (/api/public/pay/*) & admin payment (/api/admin/pay/*).
+
+use std::collections::BTreeMap;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use hexgate_services::{
+    verify_epay_signature, verify_xorpay_signature, CreateOrderRequest, PaymentProductRow,
+    PointsShopItemRow,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::auth::{issue_token, AdminAuth, UserAuth};
+use crate::routes::api_err;
+use crate::state::AppState;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        // Public user portal login & public pay
+        .route("/api/public/my/login", post(user_portal_login))
+        .route("/api/public/pay/products", get(public_pay_products))
+        .route("/api/public/pay/preview-discount", post(public_preview_discount))
+        .route("/api/public/pay/orders", post(public_create_order))
+        .route("/api/public/pay/orders/{order_id}", get(public_get_order))
+        .route(
+            "/api/public/pay/orders/{order_id}/refresh",
+            post(public_get_order),
+        )
+        .route("/api/public/pay/notify/{provider}", post(public_pay_notify))
+        .route("/api/public/pay/callback/xorpay", post(public_xorpay_callback))
+        // User Portal (/api/my/*)
+        .route("/api/my/me", get(my_me))
+        .route("/api/my/checkin", post(my_checkin))
+        .route("/api/my/shop", get(my_shop))
+        .route("/api/my/shop/redeem", post(my_redeem_legacy))
+        .route("/api/my/shop/{id}/redeem", post(my_redeem_by_id))
+        .route("/api/my/unban", post(my_unban))
+        .route("/api/my/transactions", get(my_transactions))
+        .route("/api/my/orders", get(my_orders))
+        .route("/api/my/invites", get(my_list_invites).post(my_create_invite))
+        .route("/api/my/coupons/claim", post(my_claim_coupon))
+        .route("/api/my/coupons/create", post(my_create_coupon))
+        .route("/api/my/coupons/mine", get(my_list_coupons))
+        // Admin Points (/api/admin/points/*)
+        .route(
+            "/api/admin/points/items",
+            get(admin_list_points_items).post(admin_save_points_item),
+        )
+        .route(
+            "/api/admin/points/items/{id}",
+            put(admin_update_points_item).delete(admin_delete_points_item),
+        )
+        .route("/api/admin/points/items/seed", post(admin_seed_points_items))
+        .route("/api/admin/points/airdrop", post(admin_points_airdrop))
+        .route(
+            "/api/admin/points/redpackets",
+            get(admin_list_redpackets).post(admin_create_redpacket),
+        )
+        .route(
+            "/api/admin/points/redpackets/{id}",
+            put(admin_toggle_redpacket),
+        )
+        .route("/api/admin/points/redeems", get(admin_list_redeems))
+        .route("/api/admin/points/transactions", get(admin_list_transactions))
+        .route("/api/admin/points/stats", get(admin_points_stats))
+        .route(
+            "/api/admin/points/settings",
+            get(admin_get_points_settings).put(admin_put_points_settings),
+        )
+        .route("/api/admin/points/grace/run", post(admin_run_grace))
+        // Admin Pay (/api/admin/pay/*)
+        .route(
+            "/api/admin/pay/products",
+            get(admin_list_pay_products).post(admin_save_pay_product),
+        )
+        .route(
+            "/api/admin/pay/products/{id}",
+            put(admin_update_pay_product).delete(admin_delete_pay_product),
+        )
+        .route("/api/admin/pay/products/seed", post(admin_seed_pay_products))
+        .route("/api/admin/pay/orders", get(admin_list_pay_orders))
+        .route("/api/admin/pay/orders/{order_id}", get(admin_get_pay_order))
+        .route(
+            "/api/admin/pay/orders/{order_id}/retry-grant",
+            post(admin_grant_pay_order),
+        )
+        .route(
+            "/api/admin/pay/orders/{order_id}/close",
+            post(admin_close_pay_order),
+        )
+        .route(
+            "/api/admin/pay/orders/{order_id}/refund",
+            post(admin_refund_pay_order),
+        )
+        .route("/api/admin/pay/stats", get(admin_pay_stats))
+        .route("/api/admin/pay/reconcile/report", get(admin_pay_stats))
+        .route(
+            "/api/admin/pay/reconcile/export",
+            get(admin_export_reconcile_csv),
+        )
+        .route("/api/admin/pay/readiness", get(admin_pay_readiness))
+}
+
+#[derive(Deserialize)]
+struct UserPortalLoginReq {
+    emby_user_id: String,
+    emby_user_name: String,
+}
+
+async fn user_portal_login(
+    State(state): State<AppState>,
+    Json(req): Json<UserPortalLoginReq>,
+) -> Response {
+    if req.emby_user_id.trim().is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "emby_user_id required");
+    }
+    if let Err(e) = state
+        .services
+        .economy
+        .ensure_user_account(&req.emby_user_id, &req.emby_user_name)
+        .await
+    {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    match issue_token(&state.jwt_secret, &req.emby_user_id, "user", 72) {
+        Ok(token) => Json(json!({ "token": token, "emby_user_id": req.emby_user_id })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn my_me(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Response {
+    match state
+        .services
+        .economy
+        .ensure_user_account(&claims.sub, &claims.sub)
+        .await
+    {
+        Ok(acc) => Json(acc).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn my_checkin(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Response {
+    match state.services.economy.daily_checkin(&claims.sub).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn my_shop(_auth: UserAuth, State(state): State<AppState>) -> Response {
+    match state.services.economy.list_shop_items(false).await {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct RedeemReq {
+    item_code: String,
+    cost_granules: i64,
+    #[serde(default)]
+    note: String,
+}
+
+async fn my_redeem_legacy(
+    UserAuth(claims): UserAuth,
+    State(state): State<AppState>,
+    Json(req): Json<RedeemReq>,
+) -> Response {
+    match state
+        .services
+        .economy
+        .redeem_shop_item(&claims.sub, &req.item_code, req.cost_granules, &req.note)
+        .await
+    {
+        Ok(balance) => Json(json!({ "balance_after": balance })).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn my_redeem_by_id(
+    UserAuth(claims): UserAuth,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state
+        .services
+        .economy
+        .redeem_shop_item_by_id(&claims.sub, &id)
+        .await
+    {
+        Ok((order, balance)) => {
+            Json(json!({ "order": order, "balance_after": balance })).into_response()
+        }
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn my_unban(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Response {
+    match state.services.economy.self_unban(&claims.sub, 50).await {
+        Ok(balance) => Json(json!({ "unbanned": true, "balance_after": balance })).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn my_transactions(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Response {
+    match state
+        .services
+        .economy
+        .list_transactions(Some(&claims.sub), 100)
+        .await
+    {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn my_orders(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Response {
+    match state
+        .services
+        .payment
+        .list_orders(Some(&claims.sub), 100)
+        .await
+    {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn my_list_invites(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Response {
+    match state.services.monitor.list_invites(Some(&claims.sub)).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn my_create_invite(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Response {
+    match state
+        .services
+        .monitor
+        .create_invite(1, 72, 30, "", &claims.sub, &claims.sub, "user invite")
+        .await
+    {
+        Ok(inv) => Json(inv).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ClaimCouponReq {
+    code: String,
+}
+
+async fn my_claim_coupon(
+    UserAuth(claims): UserAuth,
+    State(state): State<AppState>,
+    Json(req): Json<ClaimCouponReq>,
+) -> Response {
+    match state
+        .services
+        .economy
+        .claim_coupon(&claims.sub, &req.code)
+        .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateCouponReq {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    title: String,
+    per_claim_granules: i64,
+    max_claims: i64,
+    #[serde(default)]
+    note: String,
+}
+
+async fn my_create_coupon(
+    UserAuth(claims): UserAuth,
+    State(state): State<AppState>,
+    Json(req): Json<CreateCouponReq>,
+) -> Response {
+    match state
+        .services
+        .economy
+        .create_coupon(
+            &req.code,
+            &req.title,
+            "user",
+            &claims.sub,
+            req.per_claim_granules,
+            req.max_claims,
+            &req.note,
+        )
+        .await
+    {
+        Ok(cpn) => Json(cpn).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn my_list_coupons(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Response {
+    match state.services.economy.list_coupons(Some(&claims.sub)).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// =============================================================================
+// Admin Points
+// =============================================================================
+
+async fn admin_list_points_items(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.services.economy.list_shop_items(true).await {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_save_points_item(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(item): Json<PointsShopItemRow>,
+) -> Response {
+    match state.services.economy.save_shop_item(&item).await {
+        Ok(id) => Json(json!({ "id": id })).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn admin_update_points_item(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(mut item): Json<PointsShopItemRow>,
+) -> Response {
+    item.id = id;
+    match state.services.economy.save_shop_item(&item).await {
+        Ok(saved_id) => Json(json!({ "id": saved_id })).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn admin_delete_points_item(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.services.economy.delete_shop_item(&id).await {
+        Ok(n) => Json(json!({ "deleted": n })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_seed_points_items(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.services.economy.seed_default_shop_items().await {
+        Ok(n) => Json(json!({ "seeded": n })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct AirdropReq {
+    user_ids: Vec<String>,
+    amount_granules: i64,
+    #[serde(default)]
+    note: String,
+}
+
+async fn admin_points_airdrop(
+    AdminAuth(claims): AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<AirdropReq>,
+) -> Response {
+    match state
+        .services
+        .economy
+        .admin_airdrop(&req.user_ids, req.amount_granules, &req.note, &claims.sub)
+        .await
+    {
+        Ok(n) => Json(json!({ "applied": n })).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn admin_list_redpackets(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.services.economy.list_coupons(None).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_create_redpacket(
+    AdminAuth(claims): AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<CreateCouponReq>,
+) -> Response {
+    match state
+        .services
+        .economy
+        .create_coupon(
+            &req.code,
+            &req.title,
+            "admin",
+            &claims.sub,
+            req.per_claim_granules,
+            req.max_claims,
+            &req.note,
+        )
+        .await
+    {
+        Ok(cpn) => Json(cpn).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ToggleReq {
+    enabled: bool,
+}
+
+async fn admin_toggle_redpacket(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ToggleReq>,
+) -> Response {
+    match state
+        .services
+        .economy
+        .set_coupon_enabled(&id, req.enabled)
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_list_redeems(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.services.economy.list_redeem_orders(200).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_list_transactions(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.services.economy.list_transactions(None, 200).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_points_stats(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.services.economy.stats().await {
+        Ok(st) => Json(st).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_get_points_settings(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.services.economy.get_settings().await {
+        Ok(map) => Json(map).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_put_points_settings(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(map): Json<BTreeMap<String, String>>,
+) -> Response {
+    match state.services.economy.put_settings(&map).await {
+        Ok(()) => Json(json!({ "saved": true })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_run_grace(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.services.economy.run_grace_pass(10).await {
+        Ok(processed) => Json(json!({ "processed": processed })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// =============================================================================
+// Public & Admin Payment
+// =============================================================================
+
+async fn public_pay_products(State(state): State<AppState>) -> Response {
+    match state.services.payment.list_products(false).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct PreviewDiscountReq {
+    product_id: String,
+    points_to_use: i64,
+    #[serde(default = "default_rate")]
+    points_per_yuan: i64,
+}
+fn default_rate() -> i64 {
+    100
+}
+
+async fn public_preview_discount(
+    State(state): State<AppState>,
+    Json(req): Json<PreviewDiscountReq>,
+) -> Response {
+    match state
+        .services
+        .payment
+        .preview_discount(&req.product_id, req.points_to_use, req.points_per_yuan)
+        .await
+    {
+        Ok(prev) => Json(prev).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn public_create_order(
+    State(state): State<AppState>,
+    Json(req): Json<CreateOrderRequest>,
+) -> Response {
+    match state.services.payment.create_order(&req).await {
+        Ok(order) => Json(order).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn public_get_order(
+    State(state): State<AppState>,
+    Path(order_id): Path<String>,
+) -> Response {
+    match state.services.payment.get_order(&order_id).await {
+        Ok(Some(order)) => Json(order).into_response(),
+        Ok(None) => api_err(StatusCode::NOT_FOUND, "order not found"),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn public_pay_notify(
+    State(state): State<AppState>,
+    Path(_provider): Path<String>,
+    Json(params): Json<BTreeMap<String, String>>,
+) -> Response {
+    let secret = state.config.read().system.webhook_api_key.clone();
+    if !secret.is_empty() {
+        let sign = params.get("sign").cloned().unwrap_or_default();
+        if !verify_epay_signature(&params, &secret, &sign) {
+            return api_err(StatusCode::UNAUTHORIZED, "invalid payment signature");
+        }
+    }
+    let order_no = params.get("out_trade_no").cloned().unwrap_or_default();
+    let trade_no = params.get("trade_no").cloned().unwrap_or_default();
+    match state
+        .services
+        .payment
+        .mark_order_paid(&order_no, &trade_no)
+        .await
+    {
+        Ok(updated) => Json(json!({ "ok": true, "transitioned": updated })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct XorPayCallbackReq {
+    aoid: String,
+    order_id: String,
+    pay_price: String,
+    pay_time: String,
+    sign: String,
+}
+
+async fn public_xorpay_callback(
+    State(state): State<AppState>,
+    Json(req): Json<XorPayCallbackReq>,
+) -> Response {
+    let secret = state.config.read().system.webhook_api_key.clone();
+    if !secret.is_empty()
+        && !verify_xorpay_signature(
+            &req.aoid,
+            &req.order_id,
+            &req.pay_price,
+            &req.pay_time,
+            &secret,
+            &req.sign,
+        )
+    {
+        return api_err(StatusCode::UNAUTHORIZED, "invalid xorpay signature");
+    }
+    match state
+        .services
+        .payment
+        .mark_order_paid(&req.order_id, &req.aoid)
+        .await
+    {
+        Ok(updated) => Json(json!({ "ok": true, "transitioned": updated })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_list_pay_products(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.services.payment.list_products(true).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_save_pay_product(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(p): Json<PaymentProductRow>,
+) -> Response {
+    match state.services.payment.save_product(&p).await {
+        Ok(id) => Json(json!({ "id": id })).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn admin_update_pay_product(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(mut p): Json<PaymentProductRow>,
+) -> Response {
+    p.id = id;
+    match state.services.payment.save_product(&p).await {
+        Ok(saved) => Json(json!({ "id": saved })).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn admin_delete_pay_product(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.services.payment.delete_product(&id).await {
+        Ok(n) => Json(json!({ "deleted": n })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_seed_pay_products(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.services.payment.seed_default_products().await {
+        Ok(n) => Json(json!({ "seeded": n })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_list_pay_orders(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.services.payment.list_orders(None, 200).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_get_pay_order(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(order_id): Path<String>,
+) -> Response {
+    match state.services.payment.get_order(&order_id).await {
+        Ok(Some(order)) => Json(order).into_response(),
+        Ok(None) => api_err(StatusCode::NOT_FOUND, "order not found"),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_grant_pay_order(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(order_id): Path<String>,
+) -> Response {
+    match state.services.payment.grant_order(&order_id).await {
+        Ok(granted) => Json(json!({ "granted": granted })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_close_pay_order(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(order_id): Path<String>,
+) -> Response {
+    match state.services.payment.close_order(&order_id).await {
+        Ok(closed) => Json(json!({ "closed": closed })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct RefundReq {
+    #[serde(default)]
+    reason: String,
+}
+
+async fn admin_refund_pay_order(
+    AdminAuth(claims): AdminAuth,
+    State(state): State<AppState>,
+    Path(order_id): Path<String>,
+    Json(req): Json<RefundReq>,
+) -> Response {
+    match state
+        .services
+        .payment
+        .refund_order(&order_id, &req.reason, &claims.sub)
+        .await
+    {
+        Ok(refund_id) => Json(json!({ "refund_id": refund_id })).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn admin_pay_stats(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.services.payment.stats().await {
+        Ok(st) => Json(st).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_export_reconcile_csv(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match state.services.payment.export_reconcile_csv().await {
+        Ok(csv) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8")],
+            csv,
+        )
+            .into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_pay_readiness(_auth: AdminAuth, State(state): State<AppState>) -> Json<Value> {
+    let has_secret = !state.config.read().system.webhook_api_key.is_empty();
+    Json(json!({ "ready": true, "webhook_secret_configured": has_secret }))
+}
