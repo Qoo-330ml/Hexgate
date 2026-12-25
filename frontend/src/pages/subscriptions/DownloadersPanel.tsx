@@ -27,9 +27,10 @@ type Props = {
   tabBar?: ReactNode
   onChanged?: () => void
   onCountChange?: (count: number) => void
+  onOpenConsole?: (id: string) => void
 }
 
-export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: Props) {
+export default function DownloadersPanel({ tabBar, onChanged, onCountChange, onOpenConsole }: Props) {
   const navigate = useNavigate()
   const { toast } = useToast()
   const notify = useCallback(
@@ -303,15 +304,15 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
             </div>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" className="h-8 text-xs" onClick={handlePollPT} disabled={polling}>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button variant="secondary" size="sm" className="h-8 rounded-full px-3 text-xs" onClick={handlePollPT} disabled={polling}>
             <Activity className={`mr-1.5 h-3.5 w-3.5 ${polling ? "animate-pulse" : ""}`} />
             {polling ? "巡检中..." : "立即轮询队列"}
           </Button>
-          <Button variant="ghost" size="icon-sm" className="h-8 w-8" onClick={() => void loadAll()} disabled={loading} title="刷新">
+          <Button variant="secondary" size="icon-sm" className="h-8 w-8 rounded-full" onClick={() => void loadAll()} disabled={loading} title="刷新">
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
           </Button>
-          <Button size="sm" className="h-8 text-xs" onClick={handleAddDownloaderClick} disabled={plugins.length === 0}>
+          <Button size="sm" className="h-8 rounded-full px-3.5 text-xs" onClick={handleAddDownloaderClick} disabled={plugins.length === 0}>
             <Plus className="mr-1 h-3.5 w-3.5" />
             添加下载器
           </Button>
@@ -324,7 +325,13 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
         statuses={statuses}
         detectingInstanceID={detectingInstanceID}
         onCreatePlugin={openCreate}
-        onOpenConsole={id => navigate(`/downloaders/${encodeURIComponent(id)}`)}
+        onOpenConsole={id => {
+          if (onOpenConsole) {
+            onOpenConsole(id)
+          } else {
+            navigate(`/downloaders/${encodeURIComponent(id)}`)
+          }
+        }}
         onOpenSandbox={setSandboxTarget}
         onQuickDetect={inst => void handleQuickDetectInstance(inst)}
         onEdit={inst => openEdit(inst)}

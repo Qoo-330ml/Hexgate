@@ -65,7 +65,7 @@ function LegacySettingsEmbyRoute() {
   if (tab === "payments") {
     return <Navigate to="/payments" replace />
   }
-  return <SettingsCenter forcedSection="emby" />
+  return <Navigate to="/emby?tab=settings" replace />
 }
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {

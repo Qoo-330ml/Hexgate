@@ -209,7 +209,7 @@ const LogTimelineList = memo(function LogTimelineList({
   onCopyEntry,
 }: LogTimelineListProps) {
   return (
-    <div className="relative flex min-h-0 flex-col overflow-hidden rounded-[18px] border border-border bg-card shadow-[var(--hg-shadow-card)]">
+    <div className="hg-inset-group relative flex min-h-0 flex-col overflow-hidden">
       {/* 未读提醒条 */}
       {pendingCount > 0 && (
         <div className="pointer-events-none absolute inset-x-0 top-3 z-20 flex justify-center">

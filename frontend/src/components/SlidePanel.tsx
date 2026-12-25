@@ -78,7 +78,7 @@ export default function SlidePanel({ open, onClose, title, description, header, 
         ref={panelRef}
         data-ui-slot="slide-panel"
         aria-hidden={!open}
-        className={`fixed right-0 top-0 z-[999] flex h-dvh w-full max-w-full flex-col bg-background transition-[transform,opacity,visibility,box-shadow] duration-200 ease-out sm:max-w-[96vw] sm:rounded-l-2xl ${
+        className={`hg-settings-stage fixed right-0 top-0 z-[999] flex h-dvh w-full max-w-full flex-col bg-[var(--hg-settings-canvas)] transition-[transform,opacity,visibility,box-shadow] duration-200 ease-out sm:max-w-[96vw] sm:rounded-l-2xl ${
           open
             ? "visible translate-x-0 border-l border-[var(--hg-hairline-strong)] opacity-100 shadow-[var(--hg-shadow-elevated)]"
             : "invisible pointer-events-none translate-x-full border-l-0 opacity-0 shadow-none"

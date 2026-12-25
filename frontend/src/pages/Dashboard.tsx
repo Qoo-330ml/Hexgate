@@ -76,7 +76,7 @@ interface ScheduledTask {
 
 interface PlaybackHeatmapPoint {
   date: string
-  hour: number
+  hour?: number
   count: number
 }
 
@@ -121,7 +121,6 @@ function normalizePlaybackHeatmap(value: unknown): PlaybackHeatmapData {
       ? data.points
           .map(point => ({
             date: String(point.date || ""),
-            hour: Number(point.hour || 0),
             count: Number(point.count || 0),
           }))
           .filter(point => point.date)
@@ -447,14 +446,14 @@ export default function DashboardPage() {
         ) : !embyMonitor?.emby_configured ? (
           <div className="flex flex-wrap items-center justify-between gap-2 py-2 text-[13.5px] text-muted-foreground">
             <span>尚未配置 Emby 服务器，接入后这里将展示实时播放海报与进度。</span>
-            <Link to="/settings/emby" className="shrink-0 font-medium text-primary hover:underline">
+            <Link to="/emby?tab=settings" className="shrink-0 font-medium text-primary hover:underline">
               前往配置 ›
             </Link>
           </div>
         ) : !embyMonitor.enabled ? (
           <div className="flex flex-wrap items-center justify-between gap-2 py-2 text-[13.5px] text-muted-foreground">
             <span>播放会话监控未启用</span>
-            <Link to="/settings/emby" className="shrink-0 font-medium text-primary hover:underline">
+            <Link to="/emby?tab=settings" className="shrink-0 font-medium text-primary hover:underline">
               开启监控 ›
             </Link>
           </div>

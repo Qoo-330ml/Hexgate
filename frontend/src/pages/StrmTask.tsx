@@ -283,9 +283,9 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
       </div>
 
       {config.strm.tasks.length === 0 ? (
-        <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-border bg-card/60 p-8 text-center">
+        <div className="hg-inset-group flex flex-col items-center gap-3 p-8 text-center">
           <EmptyState title="暂无 STRM 生成任务" className="border-0 bg-transparent p-0" />
-          <Button size="xs" variant="outline" onClick={addTask}>
+          <Button size="xs" variant="secondary" className="rounded-full" onClick={addTask}>
             <Plus className="h-3.5 w-3.5" />新建第一个任务
           </Button>
         </div>

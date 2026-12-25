@@ -284,7 +284,7 @@ export default function LogsPage({ embedded = false }: { embedded?: boolean } = 
         {isDesktop && selectedEntry && selectedVm && selectedKey && (
           <aside
             className={cn(
-              "hidden min-h-0 flex-col overflow-hidden rounded-[18px] border border-border bg-card shadow-[var(--hg-shadow-card)] lg:flex",
+              "hg-inset-group hidden min-h-0 flex-col overflow-hidden lg:flex",
               fullscreen ? "h-full" : "h-[calc(100vh-328px)] min-h-[380px]",
             )}
           >

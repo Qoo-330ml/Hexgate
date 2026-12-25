@@ -2,23 +2,18 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom"
 import {
   ChevronLeft,
-  ChevronRight,
-  Cloud,
-  CreditCard,
-  Download,
   LayoutDashboard,
-  Link2,
-  ScrollText,
+  Pin,
   Search,
   Settings,
   Sparkles,
-  Tv,
-  Workflow,
+  X,
   type LucideIcon,
 } from "lucide-react"
 import { apiFetch, applyTheme, applyUiTheme, cn } from "@/lib/utils"
 import { normalizeTheme, type ProfileData } from "@/lib/config"
 import { useUiModulePrefs } from "@/lib/uiModules"
+import { findPinnableSidebarPage, useSidebarPins } from "@/lib/sidebarPins"
 import { startServerEvents, stopServerEvents } from "@/lib/sse"
 import type { LayoutOutletContext } from "@/lib/layoutContext"
 import { HexgateLogo } from "@/components/HexgateLogo"
@@ -43,11 +38,6 @@ type SidebarItem = {
   end?: boolean
 }
 
-type SidebarGroup = {
-  label: string
-  items: SidebarItem[]
-}
-
 const OPS_SUB_PREFIXES = ["/emby", "/storage", "/pipeline", "/downloaders", "/payments", "/logs"]
 
 const ROUTE_LABELS: Array<{ prefix: string; label: string; exact?: boolean }> = [
@@ -59,6 +49,9 @@ const ROUTE_LABELS: Array<{ prefix: string; label: string; exact?: boolean }> = 
   { prefix: "/downloaders", label: "下载器" },
   { prefix: "/payments", label: "支付与积分" },
   { prefix: "/logs", label: "系统日志" },
+  { prefix: "/settings/general", label: "基础与偏好" },
+  { prefix: "/settings/notify", label: "通知通道" },
+  { prefix: "/settings/extensions", label: "订阅源与插件" },
   { prefix: "/settings", label: "系统设置" },
 ]
 
@@ -80,6 +73,7 @@ export default function Layout() {
   const location = useLocation()
   const navigate = useNavigate()
   const [modulePrefs] = useUiModulePrefs()
+  const { pinnedItems, isPinned, togglePin, unpin } = useSidebarPins()
   const [cmdkOpen, setCmdkOpen] = useState(false)
   const [cmdkMounted, setCmdkMounted] = useState(false)
   const [linkSubmitOpen, setLinkSubmitOpen] = useState(false)
@@ -128,33 +122,13 @@ export default function Layout() {
     setScrolled(false)
   }, [location.pathname])
 
-  const desktopGroups = useMemo<SidebarGroup[]>(() => {
+  // 桌面端侧边栏与移动端底部完全统一：仅保留「主页」「订阅发现」，其余 6 个运维工作台统一收纳在「系统设置」
+  const desktopNavItems = useMemo<SidebarItem[]>(() => {
     return [
-      {
-        label: "概览",
-        items: [
-          { to: "/", label: "主页", icon: LayoutDashboard, end: true },
-          { to: "/emby", label: "Emby", icon: Tv },
-        ],
-      },
-      {
-        label: "资料库",
-        items: [
-          ...(modulePrefs.subscriptions
-            ? [{ to: "/discover", label: "订阅发现", icon: Sparkles }]
-            : []),
-          { to: "/storage", label: "存储与文件", icon: Cloud },
-          { to: "/pipeline", label: "媒体管线", icon: Workflow },
-          { to: "/downloaders", label: "下载器", icon: Download },
-        ],
-      },
-      {
-        label: "运维",
-        items: [
-          { to: "/payments", label: "支付与积分", icon: CreditCard },
-          { to: "/logs", label: "系统日志", icon: ScrollText },
-        ],
-      },
+      { to: "/", label: "主页", icon: LayoutDashboard, end: true },
+      ...(modulePrefs.subscriptions
+        ? [{ to: "/discover", label: "订阅发现", icon: Sparkles }]
+        : []),
     ]
   }, [modulePrefs.subscriptions])
 
@@ -227,9 +201,16 @@ export default function Layout() {
   )
 
   const isSettingsRoute = location.pathname === "/settings" || location.pathname.startsWith("/settings/")
-  const isMobileOpsSubRoute = OPS_SUB_PREFIXES.some(
+  const isSettingsSubRoute = location.pathname.startsWith("/settings/")
+  const isOpsSubRoute = OPS_SUB_PREFIXES.some(
     prefix => location.pathname === prefix || location.pathname.startsWith(`${prefix}/`)
   )
+  const currentPinnable = findPinnableSidebarPage(location.pathname)
+  const isCurrentPinned = currentPinnable ? isPinned(currentPinnable.to) : false
+  const isSecondaryStage = isSettingsRoute || isOpsSubRoute
+  const isDesktopSettingsActive =
+    (isSettingsRoute && !isCurrentPinned) || (isOpsSubRoute && !fromHome && !isCurrentPinned)
+  const showDesktopBackToSettings = isOpsSubRoute || isSettingsSubRoute
   const currentTitle = getRouteLabel(location.pathname)
 
   return (
@@ -267,25 +248,52 @@ export default function Layout() {
           </button>
         </div>
 
-        {/* Grouped Navigation — Single Brand Accent Icons */}
-        <nav className="flex-1 overflow-y-auto px-2.5 py-2 space-y-4">
-          {desktopGroups.map(group => (
-            <div key={group.label}>
-              <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-[0.01em] text-muted-foreground/80">
-                {group.label}
+        {/* Minimal Apple Podcasts Navigation — Unified with Mobile 3-Pillar IA + Optional User Pins */}
+        <nav className="flex-1 overflow-y-auto px-2.5 py-2">
+          <div className="space-y-0.5">
+            {desktopNavItems.map(item => {
+              const Icon = item.icon
+              const active =
+                isPathActive(location.pathname, item.to, item.end) ||
+                (item.to === "/" && isOpsSubRoute && fromHome && !isCurrentPinned)
+              return (
+                <NavLink
+                  key={item.to}
+                  to={item.to}
+                  end={item.end}
+                  aria-current={active ? "page" : undefined}
+                  className={cn(
+                    "flex h-9 items-center gap-2.5 rounded-[8px] px-2.5 text-[13.5px] transition-colors",
+                    active
+                      ? "bg-[var(--color-surface-active)] font-semibold text-foreground"
+                      : "font-medium text-foreground/82 hover:bg-[var(--color-surface-hover)] hover:text-foreground"
+                  )}
+                >
+                  <Icon
+                    className={cn("h-[16px] w-[16px] shrink-0 text-primary", !active && "opacity-90")}
+                    strokeWidth={active ? 2.2 : 1.9}
+                  />
+                  <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                </NavLink>
+              )
+            })}
+          </div>
+
+          {pinnedItems.length > 0 && (
+            <div className="mt-4 space-y-0.5">
+              <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-[0.02em] text-muted-foreground/75">
+                已固定
               </div>
-              <div className="space-y-0.5">
-                {group.items.map(item => {
-                  const Icon = item.icon
-                  const active = isPathActive(location.pathname, item.to, item.end)
-                  return (
+              {pinnedItems.map(item => {
+                const Icon = item.icon
+                const active = isPathActive(location.pathname, item.to)
+                return (
+                  <div key={item.to} className="group/pin relative flex items-center">
                     <NavLink
-                      key={item.to}
                       to={item.to}
-                      end={item.end}
                       aria-current={active ? "page" : undefined}
                       className={cn(
-                        "flex h-8.5 items-center gap-2.5 rounded-[8px] px-2.5 text-[13.5px] transition-colors",
+                        "flex h-9 w-full items-center gap-2.5 rounded-[8px] pl-2.5 pr-8 text-[13.5px] transition-colors",
                         active
                           ? "bg-[var(--color-surface-active)] font-semibold text-foreground"
                           : "font-medium text-foreground/82 hover:bg-[var(--color-surface-hover)] hover:text-foreground"
@@ -297,28 +305,37 @@ export default function Layout() {
                       />
                       <span className="min-w-0 flex-1 truncate">{item.label}</span>
                     </NavLink>
-                  )
-                })}
-              </div>
+                    <button
+                      type="button"
+                      onClick={() => unpin(item.to)}
+                      title={`从侧边栏移除「${item.label}」`}
+                      aria-label={`取消固定 ${item.label}`}
+                      className="absolute right-1.5 flex h-6 w-6 items-center justify-center rounded-[6px] text-muted-foreground/70 opacity-0 transition-opacity hover:bg-black/[0.06] hover:text-foreground focus-visible:opacity-100 group-hover/pin:opacity-100 dark:hover:bg-white/[0.1] cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )
+              })}
             </div>
-          ))}
+          )}
         </nav>
 
-        {/* Pinned Footer: Unified Settings + Admin Account */}
+        {/* Pinned Footer: Unified Settings (incl. Ops & Library) + Admin Account */}
         <div className="shrink-0 space-y-1 border-t border-border p-2.5">
           <NavLink
             to="/settings"
-            aria-current={isSettingsRoute ? "page" : undefined}
+            aria-current={isDesktopSettingsActive ? "page" : undefined}
             className={cn(
-              "flex h-8.5 items-center gap-2.5 rounded-[8px] px-2.5 text-[13.5px] transition-colors",
-              isSettingsRoute
+              "flex h-9 items-center gap-2.5 rounded-[8px] px-2.5 text-[13.5px] transition-colors",
+              isDesktopSettingsActive
                 ? "bg-[var(--color-surface-active)] font-semibold text-foreground"
                 : "font-medium text-foreground/82 hover:bg-[var(--color-surface-hover)] hover:text-foreground"
             )}
           >
             <Settings
-              className={cn("h-[16px] w-[16px] shrink-0 text-primary", !isSettingsRoute && "opacity-90")}
-              strokeWidth={isSettingsRoute ? 2.2 : 1.9}
+              className={cn("h-[16px] w-[16px] shrink-0 text-primary", !isDesktopSettingsActive && "opacity-90")}
+              strokeWidth={isDesktopSettingsActive ? 2.2 : 1.9}
             />
             <span className="min-w-0 flex-1 truncate">系统设置</span>
             <kbd className="rounded bg-background/70 px-1.5 py-0.2 font-mono text-[10px] text-muted-foreground">
@@ -337,15 +354,15 @@ export default function Layout() {
         </div>
       </aside>
 
-      {/* Right Main Column — True Dual Canvas (Pure White/Black vs Apple Settings Inset Grouped) */}
+      {/* Right Main Column — True Dual Canvas (Pure White/Black Primary vs Apple Inset Grouped Secondary) */}
       <div
         className={cn(
           "flex min-w-0 flex-1 flex-col overflow-hidden",
-          isSettingsRoute ? "hg-settings-stage bg-[var(--hg-settings-canvas)]" : "bg-background"
+          isSecondaryStage ? "hg-settings-stage bg-[var(--hg-settings-canvas)]" : "bg-background"
         )}
       >
         {/* Mobile Pushed-In Ops Navigation Bar ONLY (Root tabs have ZERO top bar — Apple Podcasts iOS style) */}
-        {isMobileOpsSubRoute && (
+        {isOpsSubRoute && (
           <header className="hg-glass pt-safe sticky top-0 z-30 shrink-0 border-b border-border/80 lg:hidden">
             <div className="mx-auto flex h-11 w-full items-center justify-between gap-2 px-3">
               <button
@@ -387,28 +404,20 @@ export default function Layout() {
             data-scrolled={scrolled ? "true" : "false"}
             className="hg-floating-bar sticky top-0 z-30 hidden h-11 items-center justify-between px-6 lg:flex"
           >
-            <div className="flex min-w-0 items-center gap-1">
-              <button
-                type="button"
-                onClick={() => navigate(-1)}
-                className="flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-[var(--color-surface-hover)] hover:text-foreground cursor-pointer"
-                aria-label="后退"
-                title="后退"
-              >
-                <ChevronLeft className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate(1)}
-                className="flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-[var(--color-surface-hover)] hover:text-foreground cursor-pointer"
-                aria-label="前进"
-                title="前进"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
+            <div className="flex min-w-0 items-center gap-1.5">
+              {showDesktopBackToSettings && (
+                <button
+                  type="button"
+                  onClick={() => navigate(isOpsSubRoute && fromHome ? "/" : "/settings")}
+                  className="-ml-1.5 inline-flex h-7 shrink-0 items-center gap-0.5 rounded-full px-2.5 text-[13px] font-medium text-primary transition-colors hover:bg-[var(--color-surface-hover)] cursor-pointer"
+                >
+                  <ChevronLeft className="h-4 w-4 -ml-1" />
+                  <span>{isOpsSubRoute && fromHome ? "主页" : "系统设置"}</span>
+                </button>
+              )}
               <span
                 className={cn(
-                  "ml-2 truncate text-[13.5px] font-semibold text-foreground transition-opacity duration-150",
+                  "truncate text-[13.5px] font-semibold text-foreground transition-opacity duration-150",
                   scrolled ? "opacity-100" : "pointer-events-none opacity-0"
                 )}
               >
@@ -416,22 +425,35 @@ export default function Layout() {
               </span>
             </div>
 
-            <button
-              type="button"
-              onClick={() => openLinkSubmit(true)}
-              className="inline-flex h-7 items-center gap-1.5 rounded-full bg-secondary/90 px-3 text-[12px] font-medium text-foreground transition-colors hover:bg-secondary cursor-pointer"
-              title="智能链接提交（磁力 / ED2K / 种子 / 115 分享）"
-            >
-              <Link2 className="h-3.5 w-3.5 text-primary" />
-              <span>链接提交</span>
-            </button>
+            {currentPinnable && (
+              <button
+                type="button"
+                onClick={() => togglePin(currentPinnable.to)}
+                aria-pressed={isCurrentPinned}
+                title={isCurrentPinned ? "点击从左侧边栏移除" : "钉到左侧边栏快速访问"}
+                className={cn(
+                  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[12.5px] font-medium transition-colors cursor-pointer",
+                  isCurrentPinned
+                    ? "bg-primary/10 text-primary hover:bg-primary/15"
+                    : "text-muted-foreground hover:bg-[var(--color-surface-hover)] hover:text-foreground"
+                )}
+              >
+                <Pin
+                  className={cn(
+                    "h-3.5 w-3.5 shrink-0 transition-transform duration-150",
+                    isCurrentPinned ? "fill-current rotate-0" : "rotate-45"
+                  )}
+                />
+                <span>{isCurrentPinned ? "已固定" : "钉到左侧"}</span>
+              </button>
+            )}
           </div>
 
           <div
             key={location.pathname.split("/")[1] || "home"}
             className={cn(
               "mdy-page-enter mx-auto w-full px-4 pb-[calc(var(--mobile-dock-clearance)+env(safe-area-inset-bottom,0px)+16px)] sm:px-6 lg:px-10 lg:pt-2 lg:pb-14",
-              !isMobileOpsSubRoute ? "pt-[calc(env(safe-area-inset-top,0px)+16px)]" : "pt-4",
+              !isOpsSubRoute ? "pt-[calc(env(safe-area-inset-top,0px)+16px)]" : "pt-4",
               isSettingsRoute ? "max-w-[920px]" : "max-w-[1320px]"
             )}
           >

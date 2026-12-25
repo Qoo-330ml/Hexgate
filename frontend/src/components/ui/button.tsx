@@ -10,8 +10,8 @@ const buttonVariants = cva(
       variant: {
         default: "bg-[var(--mdy-btn-primary)] text-[var(--mdy-btn-on-primary)] border border-transparent hover:bg-[var(--mdy-btn-primary-hover)]",
         destructive: "bg-destructive/12 text-destructive border border-transparent hover:bg-destructive/20",
-        outline: "border border-border bg-surface text-foreground hover:bg-[var(--color-surface-hover)] hover:border-[var(--hg-hairline-strong)]",
-        secondary: "border border-transparent bg-secondary text-secondary-foreground hover:bg-[hsl(var(--bg-card-hover))]",
+        outline: "border border-border/80 bg-[var(--hg-settings-group)] text-foreground hover:bg-[var(--color-surface-hover)] hover:border-[var(--hg-hairline-strong)]",
+        secondary: "border border-transparent bg-black/[0.06] text-secondary-foreground hover:bg-black/[0.1] dark:bg-white/[0.1] dark:hover:bg-white/[0.16]",
         ghost: "text-muted-foreground hover:bg-[var(--color-surface-hover)] hover:text-foreground",
         link: "text-primary underline-offset-4 hover:underline",
       },

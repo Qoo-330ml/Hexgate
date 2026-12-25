@@ -111,7 +111,7 @@ export default function LogFilterHeader({
   return (
     <>
       {/* 顶栏：Apple 编辑部大标题与克制操作栏 */}
-      <div className={cn("flex flex-wrap items-center justify-between gap-2.5", (!embedded || fullscreen) && "border-b border-border pb-3.5")}>
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2.5">
           {(!embedded || fullscreen) && (
             <h1 className="hg-page-title">
@@ -165,7 +165,7 @@ export default function LogFilterHeader({
 
         <div className="flex items-center gap-1.5">
           <Button
-            variant={paused ? "secondary" : "outline"}
+            variant="secondary"
             size="xs"
             className={cn("rounded-full", paused && "bg-primary/14 text-primary hover:bg-primary/20")}
             onClick={onTogglePause}
@@ -184,7 +184,7 @@ export default function LogFilterHeader({
           </Button>
 
           <Button
-            variant="outline"
+            variant="secondary"
             size="xs"
             className="rounded-full"
             onClick={onToggleFullscreen}
@@ -195,9 +195,9 @@ export default function LogFilterHeader({
           </Button>
 
           <Button
-            variant={debug115Enabled ? "secondary" : "outline"}
+            variant="secondary"
             size="xs"
-            className="rounded-full"
+            className={cn("rounded-full", debug115Enabled && "bg-warning/15 text-warning hover:bg-warning/20")}
             onClick={onOpenTools}
             title="导出日志、视图偏好、115 调试与清理"
           >
@@ -208,7 +208,7 @@ export default function LogFilterHeader({
       </div>
 
       {/* 聚焦控制面：状态分段 + 搜索 + 领域频道 */}
-      <div className="space-y-2.5 rounded-[14px] border border-border bg-card p-3 sm:p-3.5">
+      <div className="hg-inset-group space-y-2.5 p-3 sm:p-3.5">
         <div className="flex flex-wrap items-center gap-2">
           <div className="max-w-full overflow-x-auto no-scrollbar">
             <SegmentedControl<LevelScope>

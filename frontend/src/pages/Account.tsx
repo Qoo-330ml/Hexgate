@@ -267,7 +267,7 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
       <div className="space-y-4">
         {/* Page Header (Standalone only) */}
         {!embedded && (
-          <header className="flex flex-wrap items-end justify-between gap-3 border-b border-border pb-4">
+          <header className="flex flex-wrap items-end justify-between gap-3">
             <div className="min-w-0">
               <h1 className="hg-page-title">存储与文件</h1>
               <p className="mt-1 text-[13px] text-muted-foreground">

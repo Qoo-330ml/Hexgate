@@ -13,13 +13,13 @@ type Props = {
 
 export default function ConsoleMetricsCards({ summary, status, limits, activeLanding }: Props) {
   return (
-    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-      <div className="min-w-0 rounded-[18px] border border-border bg-card px-3 py-3 sm:px-4 sm:py-3.5 shadow-[var(--hg-shadow-card)]">
+    <div className="hg-inset-group grid grid-cols-2 divide-y divide-border/70 lg:grid-cols-4 lg:divide-x lg:divide-y-0">
+      <div className="min-w-0 px-4 py-3.5">
         <div className="flex items-center justify-between text-[11.5px] font-medium text-muted-foreground">
           <span>实时下载</span>
           <ArrowDown className="h-3.5 w-3.5 shrink-0 text-primary" />
         </div>
-        <div className="mt-1.5 truncate font-mono text-[17px] sm:text-[20px] font-bold tracking-[-0.02em] text-foreground tabular-nums">
+        <div className="mt-1.5 truncate font-mono text-[18px] sm:text-[20px] font-bold tracking-[-0.025em] text-foreground tabular-nums">
           {formatSpeed(summary.totalDL)}
         </div>
         <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
@@ -28,12 +28,12 @@ export default function ConsoleMetricsCards({ summary, status, limits, activeLan
         </div>
       </div>
 
-      <div className="min-w-0 rounded-[18px] border border-border bg-card px-3 py-3 sm:px-4 sm:py-3.5 shadow-[var(--hg-shadow-card)]">
+      <div className="min-w-0 px-4 py-3.5">
         <div className="flex items-center justify-between text-[11.5px] font-medium text-muted-foreground">
           <span>实时上传</span>
-          <ArrowUp className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+          <ArrowUp className="h-3.5 w-3.5 shrink-0 text-primary" />
         </div>
-        <div className="mt-1.5 truncate font-mono text-[17px] sm:text-[20px] font-bold tracking-[-0.02em] text-foreground tabular-nums">
+        <div className="mt-1.5 truncate font-mono text-[18px] sm:text-[20px] font-bold tracking-[-0.025em] text-foreground tabular-nums">
           {formatSpeed(summary.totalUL)}
         </div>
         <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
@@ -42,13 +42,13 @@ export default function ConsoleMetricsCards({ summary, status, limits, activeLan
         </div>
       </div>
 
-      <div className="min-w-0 rounded-[18px] border border-border bg-card px-3 py-3 sm:px-4 sm:py-3.5 shadow-[var(--hg-shadow-card)]">
+      <div className="min-w-0 px-4 py-3.5">
         <div className="flex items-center justify-between text-[11.5px] font-medium text-muted-foreground">
           <span>任务总览</span>
-          <Activity className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+          <Activity className="h-3.5 w-3.5 shrink-0 text-primary" />
         </div>
         <div className="mt-1.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
-          <span className="font-mono text-[17px] sm:text-[20px] font-bold tracking-[-0.02em] text-foreground tabular-nums">
+          <span className="font-mono text-[18px] sm:text-[20px] font-bold tracking-[-0.025em] text-foreground tabular-nums">
             {summary.counts.all}
           </span>
           <span className="truncate text-xs text-muted-foreground tabular-nums">{formatBytes(summary.totalSize)}</span>
@@ -62,12 +62,12 @@ export default function ConsoleMetricsCards({ summary, status, limits, activeLan
         </div>
       </div>
 
-      <div className="min-w-0 rounded-[18px] border border-border bg-card px-3 py-3 sm:px-4 sm:py-3.5 shadow-[var(--hg-shadow-card)]">
+      <div className="min-w-0 px-4 py-3.5">
         <div className="flex items-center justify-between text-[11.5px] font-medium text-muted-foreground">
           <span>磁盘可用空间</span>
-          <HardDrive className="h-3.5 w-3.5 shrink-0 text-sky-500" />
+          <HardDrive className="h-3.5 w-3.5 shrink-0 text-primary" />
         </div>
-        <div className="mt-1.5 truncate font-mono text-[17px] sm:text-[20px] font-bold tracking-[-0.02em] text-foreground tabular-nums">
+        <div className="mt-1.5 truncate font-mono text-[18px] sm:text-[20px] font-bold tracking-[-0.025em] text-foreground tabular-nums">
           {status?.free_space_bytes ? formatBytes(status.free_space_bytes) : "—"}
         </div>
         <div className="mt-1 truncate text-[11px] text-muted-foreground">

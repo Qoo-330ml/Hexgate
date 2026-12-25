@@ -17,8 +17,8 @@ export function PlaybackUserAvatar({ userName, avatarURL }: { userName: string; 
 
 export function EmptyState({ icon: Icon, text }: { icon: ElementType; text: string }) {
   return (
-    <div className="flex min-h-40 flex-col items-center justify-center gap-3 rounded-lg border border-dashed border-border/70 bg-background/35 text-muted-foreground">
-      <Icon className="h-8 w-8" />
+    <div className="flex min-h-40 flex-col items-center justify-center gap-3 rounded-[12px] bg-secondary/45 text-muted-foreground">
+      <Icon className="h-8 w-8 opacity-75" />
       <span className="text-sm">{text}</span>
     </div>
   )

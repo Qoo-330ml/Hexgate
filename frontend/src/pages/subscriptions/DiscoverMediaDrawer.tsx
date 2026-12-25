@@ -150,10 +150,10 @@ export default function DiscoverMediaDrawer({
                 </Button>
               )}
             </div>
-            <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3">
+            <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-4 sm:gap-3">
               {visibleResults.map(item => (
                 <div key={`${item.kind}-${item.tmdb_id}`} className="group flex flex-col">
-                  <div className="hg-poster-frame relative aspect-[2/3] w-full overflow-hidden rounded-[12px] bg-secondary transition-transform duration-200 group-hover:-translate-y-0.5">
+                  <div className="hg-poster-frame relative aspect-[2/3] w-full overflow-hidden rounded-[10px] bg-secondary transition-transform duration-200 group-hover:-translate-y-0.5">
                     {item.poster_path ? (
                       <img
                         src={`${TMDB_IMAGE_BASE}${item.poster_path}`}
@@ -179,12 +179,12 @@ export default function DiscoverMediaDrawer({
                       </span>
                     ) : null}
 
-                    <div className="absolute inset-x-2 bottom-2 flex items-center gap-1.5">
+                    <div className="absolute inset-x-1.5 bottom-1.5 sm:inset-x-2 sm:bottom-2 flex items-center gap-1 sm:gap-1.5">
                       {item.subscribed && item.subscription_id ? (
                         <Button
                           size="xs"
                           variant="secondary"
-                          className="h-7 flex-1 rounded-lg bg-white/90 text-[11px] font-semibold text-slate-900 hover:bg-white"
+                          className="h-6.5 sm:h-7 min-w-0 flex-1 rounded-lg bg-white/90 px-1.5 text-[10.5px] sm:text-[11px] font-semibold text-slate-900 hover:bg-white"
                           onClick={() => {
                             onClose()
                             onOpenSubscription(item.subscription_id!)
@@ -195,27 +195,27 @@ export default function DiscoverMediaDrawer({
                       ) : (
                         <Button
                           size="xs"
-                          className="h-7 flex-1 rounded-lg text-[11px] font-semibold"
+                          className="h-6.5 sm:h-7 min-w-0 flex-1 rounded-lg px-1.5 text-[10.5px] sm:text-[11px] font-semibold"
                           onClick={() => onPrepare(item.kind, item.tmdb_id)}
                         >
-                          <Plus className="h-3 w-3" />
+                          <Plus className="h-3 w-3 shrink-0" />
                           订阅
                         </Button>
                       )}
                       <Button
                         size="icon-sm"
                         variant="secondary"
-                        className="h-7 w-7 shrink-0 rounded-lg border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
+                        className="h-6.5 w-6.5 sm:h-7 sm:w-7 shrink-0 rounded-lg border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
                         title="多源搜资源"
                         onClick={() => onSearchResources(item)}
                       >
-                        <Search className="h-3.5 w-3.5" />
+                        <Search className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
                       </Button>
                     </div>
                   </div>
 
-                  <div className="mt-2 min-w-0 px-0.5">
-                    <h4 className="line-clamp-2 break-words text-[13px] font-semibold leading-[1.35] text-foreground" title={item.title}>
+                  <div className="mt-1.5 min-w-0 px-0.5">
+                    <h4 className="line-clamp-2 break-words text-[12px] sm:text-[12.5px] font-semibold leading-[1.3] text-foreground" title={item.title}>
                       {item.title}
                     </h4>
                     <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">

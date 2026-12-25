@@ -84,7 +84,7 @@ export default function SubscriptionCardsGrid({
 
   if (viewMode === "poster") {
     return (
-      <div className="grid grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+      <div className="grid grid-cols-3 gap-x-2.5 gap-y-4 sm:grid-cols-4 sm:gap-x-3.5 sm:gap-y-5 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 2xl:grid-cols-8">
         {subscriptions.map(sub => {
           const total = sub.total_units || 0
           const donePct = total > 0 ? Math.min(100, Math.round((sub.fulfilled_units / total) * 100)) : 0
@@ -158,7 +158,7 @@ export default function SubscriptionCardsGrid({
                 {/* Hover Quick Actions Pill (Desktop Only — Zero Resting Clutter) */}
                 {!batchMode && (
                   <div
-                    className="absolute inset-0 flex items-center justify-center gap-1.5 bg-black/28 opacity-0 transition-opacity duration-150 group-hover:opacity-100"
+                    className="absolute inset-0 hidden sm:flex items-center justify-center gap-1 bg-black/28 opacity-0 transition-opacity duration-150 group-hover:opacity-100"
                     onClick={e => e.stopPropagation()}
                   >
                     <button
@@ -166,37 +166,37 @@ export default function SubscriptionCardsGrid({
                       title={isSearching ? "后台搜源中..." : "立即搜源"}
                       disabled={isSearching}
                       onClick={() => onSearchNow(sub)}
-                      className="flex h-8 w-8 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-primary cursor-pointer"
+                      className="flex h-7 w-7 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-primary cursor-pointer"
                     >
-                      <Zap className={cn("h-3.5 w-3.5", isSearching && "animate-pulse")} />
+                      <Zap className={cn("h-3 w-3", isSearching && "animate-pulse")} />
                     </button>
                     <button
                       type="button"
                       title={sub.status === "paused" ? "恢复订阅" : "暂停订阅"}
                       onClick={() => onTogglePause(sub)}
-                      className="flex h-8 w-8 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/85 cursor-pointer"
+                      className="flex h-7 w-7 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/85 cursor-pointer"
                     >
-                      {sub.status === "paused" ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+                      {sub.status === "paused" ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
                     </button>
                     <button
                       type="button"
                       title="删除订阅"
                       onClick={() => onRequestDelete({ id: sub.id, title: sub.title })}
-                      className="flex h-8 w-8 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-destructive cursor-pointer"
+                      className="flex h-7 w-7 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-destructive cursor-pointer"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      <Trash2 className="h-3 w-3" />
                     </button>
                   </div>
                 )}
               </div>
 
               {/* Clean Metadata Underneath Poster — Never Clipped, Always Legible */}
-              <div className="mt-2.5 min-w-0 space-y-1">
-                <h3 className="line-clamp-2 break-words text-[13.5px] font-semibold leading-[1.32] tracking-[-0.015em] text-foreground" title={sub.title}>
+              <div className="mt-2 min-w-0 space-y-1">
+                <h3 className="line-clamp-2 break-words text-[12px] sm:text-[13px] font-semibold leading-[1.3] tracking-[-0.015em] text-foreground" title={sub.title}>
                   {sub.title}
                 </h3>
-                <div className="flex items-center justify-between gap-1.5 text-[11.5px] text-muted-foreground tabular-nums">
-                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                <div className="flex items-center justify-between gap-1 text-[10.5px] sm:text-[11px] text-muted-foreground tabular-nums">
+                  <span className="inline-flex min-w-0 items-center gap-1">
                     <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", stMeta.dotClass)} />
                     <span className="truncate">
                       {liveHint || `${stMeta.label} · ${formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}`}

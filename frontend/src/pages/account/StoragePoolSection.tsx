@@ -482,7 +482,7 @@ export default function StoragePoolSection({
         </div>
 
         {instances.length === 0 ? (
-          <div className="space-y-2.5 rounded-2xl border border-dashed border-border bg-card/50 px-6 py-10 text-center">
+          <div className="hg-inset-group space-y-2.5 px-6 py-10 text-center">
             <Cloud className="mx-auto h-7 w-7 text-muted-foreground/70" />
             <div className="space-y-1">
               <p className="text-sm font-medium text-foreground">暂未配置外部网盘插件实例</p>
@@ -492,7 +492,7 @@ export default function StoragePoolSection({
             </div>
           </div>
         ) : filteredInstances.length === 0 ? (
-          <div className="rounded-2xl border border-border/80 bg-card px-4 py-8 text-center text-xs text-muted-foreground">
+          <div className="hg-inset-group px-4 py-8 text-center text-xs text-muted-foreground">
             当前筛选下没有网盘插件实例
           </div>
         ) : (

@@ -198,40 +198,56 @@ export default function DirectCachePanel() {
 
   return (
     <div className="space-y-4">
-      {/* 紧凑单行网关与缓存状态条 */}
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-card px-3 py-1.5 text-xs text-muted-foreground">
-          <Zap className="h-3.5 w-3.5 text-primary" />
-          活跃缓存
-          <strong className="font-semibold text-foreground tabular-nums">{data?.count ?? 0}</strong>
-          {expiringSoonCount > 0 && (
-            <span className="text-[11px] text-warning">· {expiringSoonCount} 即将过期</span>
-          )}
-        </span>
-        <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-card px-3 py-1.5 text-xs text-muted-foreground">
-          <Server className="h-3.5 w-3.5 text-emerald-500" />
-          302 网关
-          <strong className="font-semibold text-foreground tabular-nums">
-            {data?.reachable_endpoints ?? 0}/{data?.total_endpoints ?? 1}
-          </strong>
-          <span className={`h-1.5 w-1.5 rounded-full ${data?.available ? "bg-success" : "bg-muted-foreground/50"}`} />
-        </span>
-        <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-card px-3 py-1.5 text-xs text-muted-foreground">
-          <Flame className="h-3.5 w-3.5 text-amber-500" />
-          详情页预热
-          <strong className="font-medium text-foreground">
-            {data?.detail_preheat_enabled ? `开 (${data.detail_preheat_delay_ms}ms)` : "关"}
-          </strong>
-        </span>
-        <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-card px-3 py-1.5 text-xs text-muted-foreground">
-          <Clock className="h-3.5 w-3.5 text-sky-500" />
-          默认 TTL
-          <strong className="font-semibold text-foreground tabular-nums">{data?.cache_ttl ?? 300}s</strong>
-        </span>
+      {/* Apple Inset Grouped 4 列状态总览 */}
+      <div className="hg-inset-group grid grid-cols-2 divide-y divide-border/70 lg:grid-cols-4 lg:divide-x lg:divide-y-0">
+        <div className="px-4 py-3.5">
+          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-muted-foreground">
+            <Zap className="h-3.5 w-3.5 text-primary" />
+            <span>活跃缓存</span>
+          </div>
+          <div className="mt-1 flex items-baseline gap-2">
+            <span className="font-mono text-[20px] font-bold tracking-[-0.025em] text-foreground tabular-nums">
+              {data?.count ?? 0}
+            </span>
+            {expiringSoonCount > 0 && (
+              <span className="text-[11px] text-warning">{expiringSoonCount} 即将过期</span>
+            )}
+          </div>
+        </div>
+        <div className="px-4 py-3.5">
+          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-muted-foreground">
+            <Server className="h-3.5 w-3.5 text-primary" />
+            <span>302 网关</span>
+          </div>
+          <div className="mt-1 flex items-center gap-2">
+            <span className="font-mono text-[20px] font-bold tracking-[-0.025em] text-foreground tabular-nums">
+              {data?.reachable_endpoints ?? 0}/{data?.total_endpoints ?? 1}
+            </span>
+            <span className={`h-2 w-2 rounded-full ${data?.available ? "bg-success" : "bg-muted-foreground/50"}`} />
+          </div>
+        </div>
+        <div className="px-4 py-3.5">
+          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-muted-foreground">
+            <Flame className="h-3.5 w-3.5 text-primary" />
+            <span>详情页预热</span>
+          </div>
+          <div className="mt-1 text-[16px] font-semibold text-foreground tabular-nums">
+            {data?.detail_preheat_enabled ? `开启 (${data.detail_preheat_delay_ms}ms)` : "关闭"}
+          </div>
+        </div>
+        <div className="px-4 py-3.5">
+          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-muted-foreground">
+            <Clock className="h-3.5 w-3.5 text-primary" />
+            <span>默认 TTL</span>
+          </div>
+          <div className="mt-1 font-mono text-[20px] font-bold tracking-[-0.025em] text-foreground tabular-nums">
+            {data?.cache_ttl ?? 300}s
+          </div>
+        </div>
       </div>
 
       {/* 检索与操作栏 + 列表统一容器 */}
-      <div className="overflow-hidden rounded-[18px] border border-border bg-card shadow-[var(--hg-shadow-card)]">
+      <div className="hg-inset-group">
         <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-border/70 px-3.5 py-3 sm:px-4">
           <div className="relative min-w-[200px] flex-1 max-w-md">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />

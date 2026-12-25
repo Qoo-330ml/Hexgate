@@ -74,7 +74,7 @@ export function AccountPoolToolbar({
   }, [addPluginMenuOpen])
 
   return (
-    <section className="flex flex-wrap items-center justify-between gap-2.5 border-b border-border pb-3">
+    <section className="flex flex-wrap items-center justify-between gap-2.5">
       <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2.5">
         <div className="max-w-full overflow-x-auto no-scrollbar">
           <SegmentedControl
@@ -133,30 +133,30 @@ export function AccountPoolToolbar({
         {activePoolTab === "115" ? (
           <>
             <Button
-              variant="outline"
+              variant="secondary"
               size="xs"
               onClick={onOpenSimulator}
-              className="h-7 border-primary/30 bg-primary/8 px-2.5 text-[11.5px] font-medium text-primary hover:bg-primary/15"
+              className="h-8 rounded-full bg-primary/12 px-3 text-[12px] font-medium text-primary hover:bg-primary/18"
             >
               <Play className="h-3 w-3" />
               路由模拟
             </Button>
             <Button
-              variant="outline"
+              variant="secondary"
               size="xs"
               disabled={refreshingAll}
               onClick={onRefreshAll115}
-              className="h-7 bg-background/60 px-2.5 text-[11.5px]"
+              className="h-8 rounded-full px-3 text-[12px]"
             >
               {refreshingAll ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
               刷新容量
             </Button>
             <Button
-              variant="outline"
+              variant="secondary"
               size="xs"
               disabled={signingInAll}
               onClick={onSignInAll}
-              className="h-7 bg-background/60 px-2.5 text-[11.5px]"
+              className="h-8 rounded-full px-3 text-[12px]"
             >
               {signingInAll ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <LogIn className="h-3.5 w-3.5" />}
               一键全签到
@@ -164,7 +164,7 @@ export function AccountPoolToolbar({
             <Button
               size="xs"
               onClick={onAddGuestCookie}
-              className="h-7 px-2.5 text-[11.5px]"
+              className="h-8 rounded-full px-3 text-[12px]"
             >
               <Plus className="h-3.5 w-3.5" />
               添加小号
@@ -173,11 +173,11 @@ export function AccountPoolToolbar({
         ) : activePoolTab === "storages" ? (
           <>
             <Button
-              variant="outline"
+              variant="secondary"
               size="xs"
               disabled={storageMeta.testingAll || storageInstanceCount === 0}
               onClick={onTestAllStorages}
-              className="h-7 bg-background/60 px-2.5 text-[11.5px]"
+              className="h-8 rounded-full px-3 text-[12px]"
             >
               {storageMeta.testingAll ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />}
               全部测试连接
@@ -187,7 +187,7 @@ export function AccountPoolToolbar({
                 size="xs"
                 disabled={storageMeta.availablePlugins.length === 0}
                 onClick={() => setAddPluginMenuOpen(prev => !prev)}
-                className="h-7 px-2.5 text-[11.5px]"
+                className="h-8 rounded-full px-3 text-[12px]"
               >
                 <Plus className="h-3.5 w-3.5" />
                 添加存储实例

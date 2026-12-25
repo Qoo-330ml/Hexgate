@@ -278,7 +278,7 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
   return (
     <div className="space-y-5">
       {/* Header Bar */}
-      <header className={embedded ? "flex flex-col gap-3" : "flex flex-col gap-3 border-b border-border pb-4"}>
+      <header className="flex flex-col gap-3">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div className="flex flex-wrap items-center gap-2.5">
             {!embedded && (
@@ -293,8 +293,8 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <Button type="button" variant="outline" size="sm" className="rounded-full" onClick={() => void handleCopyPayLink()}>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button type="button" variant="secondary" size="sm" className="rounded-full" onClick={() => void handleCopyPayLink()}>
               {copiedPayUrl ? <Check className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />}
               复制 /pay 链接
             </Button>
@@ -302,7 +302,7 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
               href="/pay"
               target="_blank"
               rel="noreferrer"
-              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
+              className="inline-flex h-8 items-center gap-1.5 rounded-full bg-secondary px-3 text-xs font-medium text-secondary-foreground transition-colors hover:bg-[var(--color-surface-hover)]"
             >
               预览购买页
               <ExternalLink className="h-3.5 w-3.5" />
@@ -311,7 +311,7 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
               href="/my"
               target="_blank"
               rel="noreferrer"
-              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
+              className="inline-flex h-8 items-center gap-1.5 rounded-full bg-secondary px-3 text-xs font-medium text-secondary-foreground transition-colors hover:bg-[var(--color-surface-hover)]"
             >
               用户中心 /my
               <ExternalLink className="h-3.5 w-3.5" />
@@ -377,17 +377,17 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
           </div>
 
           {loadingStats && !stats ? (
-            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <div className="hg-inset-group grid grid-cols-2 divide-y divide-border/70 lg:grid-cols-4 lg:divide-x lg:divide-y-0">
               {[0, 1, 2, 3].map(i => (
-                <div key={i} className="h-28 animate-pulse rounded-[14px] border border-border bg-card" />
+                <div key={i} className="h-28 animate-pulse p-4 sm:p-5" />
               ))}
             </div>
           ) : stats ? (
             <>
-              <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-                <div className="rounded-[14px] border border-border bg-card p-4 sm:p-5">
-                  <div className="text-xs text-muted-foreground">实收总额（GMV）</div>
-                  <div className="mt-2 text-xl sm:text-2xl font-bold font-mono tracking-[-0.025em] tabular-nums">
+              <div className="hg-inset-group grid grid-cols-2 divide-y divide-border/70 lg:grid-cols-4 lg:divide-x lg:divide-y-0">
+                <div className="p-4 sm:p-5">
+                  <div className="text-[11px] font-medium text-muted-foreground">实收总额（GMV）</div>
+                  <div className="mt-1.5 text-xl sm:text-2xl font-bold font-mono tracking-[-0.025em] tabular-nums">
                     {formatYuan(stats.gmv_cents)}
                   </div>
                   <div className="mt-1 text-xs text-muted-foreground tabular-nums">
@@ -395,9 +395,9 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
                   </div>
                 </div>
 
-                <div className="rounded-[14px] border border-border bg-card p-4 sm:p-5">
-                  <div className="text-xs text-muted-foreground">成交单数 / 转化率</div>
-                  <div className="mt-2 text-xl sm:text-2xl font-bold font-mono tracking-[-0.025em] tabular-nums">
+                <div className="p-4 sm:p-5">
+                  <div className="text-[11px] font-medium text-muted-foreground">成交单数 / 转化率</div>
+                  <div className="mt-1.5 text-xl sm:text-2xl font-bold font-mono tracking-[-0.025em] tabular-nums">
                     {stats.paid_orders}
                     <span className="ml-1.5 text-sm font-normal text-muted-foreground">
                       / {stats.total_orders}
@@ -408,19 +408,19 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
                   </div>
                 </div>
 
-                <div className="rounded-[14px] border border-border bg-card p-4 sm:p-5">
-                  <div className="text-xs text-muted-foreground">累计退款</div>
-                  <div className="mt-2 text-xl sm:text-2xl font-bold font-mono tracking-[-0.025em] tabular-nums">
+                <div className="p-4 sm:p-5">
+                  <div className="text-[11px] font-medium text-muted-foreground">累计退款</div>
+                  <div className="mt-1.5 text-xl sm:text-2xl font-bold font-mono tracking-[-0.025em] tabular-nums">
                     {formatYuan(stats.refunded_cents)}
                   </div>
                   <div className="mt-1 text-xs text-muted-foreground">周期内已退回通道金额</div>
                 </div>
 
-                <div className="rounded-[14px] border border-border bg-card p-4 sm:p-5">
-                  <div className="text-xs text-muted-foreground">发放失败异常单</div>
+                <div className="p-4 sm:p-5">
+                  <div className="text-[11px] font-medium text-muted-foreground">发放失败异常单</div>
                   <div
                     className={cn(
-                      "mt-2 text-xl sm:text-2xl font-bold font-mono tracking-[-0.025em] tabular-nums",
+                      "mt-1.5 text-xl sm:text-2xl font-bold font-mono tracking-[-0.025em] tabular-nums",
                       stats.failed_grant_orders > 0 ? "text-destructive" : "text-success"
                     )}
                   >
@@ -433,7 +433,7 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
               </div>
 
               <div className="grid gap-4 lg:grid-cols-2">
-                <section className="rounded-[18px] border border-border bg-card p-5">
+                <section className="hg-inset-group p-5">
                   <h2 className="text-[14.5px] font-semibold">按套餐成交排行</h2>
                   {stats.by_product && stats.by_product.length > 0 ? (
                     <div className="mt-4 space-y-3">
@@ -459,16 +459,16 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
                   )}
                 </section>
 
-                <section className="rounded-[18px] border border-border bg-card p-5">
+                <section className="hg-inset-group p-5">
                   <h2 className="text-[14.5px] font-semibold">按业务类型分布</h2>
                   {stats.by_type && stats.by_type.length > 0 ? (
-                    <div className="mt-4 space-y-2.5">
+                    <div className="mt-4 space-y-2">
                       {stats.by_type.map(row => {
                         const meta = PRODUCT_TYPE_META[row.product_type as PaymentProductType]
                         return (
                           <div
                             key={row.product_type}
-                            className="flex items-center justify-between gap-3 rounded-xl border border-border bg-background/60 px-3.5 py-2.5 text-xs"
+                            className="flex items-center justify-between gap-3 rounded-xl bg-secondary/55 px-3.5 py-2.5 text-xs"
                           >
                             <div className="flex items-center gap-2">
                               <Badge variant={meta?.badgeVariant ?? "default"}>
@@ -544,9 +544,9 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
           </div>
 
           {loadingProducts && products.length === 0 ? (
-            <div className="h-56 animate-pulse rounded-[18px] border border-border bg-card" />
+            <div className="hg-inset-group h-56 animate-pulse" />
           ) : filteredProducts.length === 0 ? (
-            <div className="rounded-[18px] border border-border bg-card p-10 text-center">
+            <div className="hg-inset-group p-10 text-center">
               <Package className="mx-auto h-9 w-9 text-muted-foreground" />
               <div className="mt-3 text-sm font-medium">暂无可展示的套餐商品</div>
               <p className="mt-1 text-xs text-muted-foreground">
@@ -729,7 +729,7 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
             </Button>
           </form>
 
-          <div className="rounded-[18px] border border-border bg-card overflow-hidden">
+          <div className="hg-inset-group overflow-hidden">
             {loadingOrders && orders.length === 0 ? (
               <div className="flex items-center justify-center py-14 text-xs text-muted-foreground gap-2">
                 <Loader2 className="h-4 w-4 animate-spin" />

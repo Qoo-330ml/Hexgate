@@ -271,9 +271,9 @@ export function Account115Workspace({
               }
             />
           ) : (
-            <div className="space-y-2 rounded-2xl border border-dashed border-border bg-card/60 p-5 text-center">
+            <div className="hg-inset-group space-y-2 p-5 text-center">
               <p className="text-xs text-muted-foreground">尚未配置管理员 115 Cookie</p>
-              <Button variant="outline" size="xs" onClick={onAddMainCookie}>
+              <Button variant="secondary" size="xs" className="rounded-full" onClick={onAddMainCookie}>
                 <Plus className="h-3.5 w-3.5" />
                 添加主账号 Cookie
               </Button>
@@ -352,19 +352,19 @@ export function Account115Workspace({
           </div>
 
           {guestGroups.length === 0 ? (
-            <div className="space-y-2 rounded-2xl border border-dashed border-border bg-card/60 px-4 py-7 text-center">
+            <div className="hg-inset-group space-y-2 px-4 py-7 text-center">
               <p className="text-xs text-muted-foreground">暂未配置访客转存小号</p>
-              <Button variant="outline" size="xs" onClick={onAddGuestCookie}>
+              <Button variant="secondary" size="xs" className="rounded-full" onClick={onAddGuestCookie}>
                 <Plus className="h-3.5 w-3.5" />
                 添加首个访客小号
               </Button>
             </div>
           ) : filteredGuestGroups.length === 0 ? (
-            <div className="rounded-2xl border border-border/80 bg-card px-4 py-7 text-center text-xs text-muted-foreground">
+            <div className="hg-inset-group px-4 py-7 text-center text-xs text-muted-foreground">
               当前筛选条件下没有访客账号
             </div>
           ) : (
-            <div className="overflow-visible rounded-2xl border border-border/80 bg-card shadow-xs">
+            <div className="hg-inset-group overflow-visible">
               {/* Compact Table Header (Container-aware) */}
               <div className="hidden items-center gap-2 rounded-t-2xl border-b border-border/70 bg-muted/35 py-1.5 pl-3.5 pr-2.5 text-[10.5px] font-semibold text-muted-foreground @[560px]:grid @[560px]:grid-cols-[minmax(0,1.3fr)_minmax(108px,0.85fr)_minmax(0,1.55fr)_112px]">
                 <span>小号与 VIP 门禁状态</span>

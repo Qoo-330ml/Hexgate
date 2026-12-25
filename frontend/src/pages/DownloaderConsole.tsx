@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { useNavigate, useParams } from "react-router-dom"
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useNavigate, useParams, useSearchParams } from "react-router-dom"
 import {
   Activity,
   AlertCircle,
-  ArrowLeft,
   BarChart3,
   CheckCircle2,
   Gauge,
@@ -11,7 +10,6 @@ import {
   Plus,
   RefreshCw,
   Replace,
-  Settings2,
   Turtle,
 } from "lucide-react"
 import { apiFetch, cn } from "@/lib/utils"
@@ -20,8 +18,8 @@ import { useToast } from "@/lib/toast"
 import { usePolling } from "@/lib/usePolling"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
 import { EmptyState } from "@/components/ui/empty-state"
+import { SegmentedControl } from "@/components/ui/segmented-control"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import type {
   DownloaderLimits,
@@ -55,10 +53,36 @@ import {
 import { useDownloaderActions } from "@/pages/downloaders/useDownloaderActions"
 import { isTaskPaused } from "@/pages/downloaders/utils"
 
+const DownloadersPanel = lazy(() => import("@/pages/subscriptions/DownloadersPanel"))
+
+type DownloaderTab = "tasks" | "config"
+
+function ConfigPanelFallback() {
+  return (
+    <div className="animate-pulse space-y-4">
+      <div className="h-28 rounded-[14px] bg-[var(--hg-settings-group)]" />
+      <div className="h-44 rounded-[14px] bg-[var(--hg-settings-group)]" />
+    </div>
+  )
+}
+
 export default function DownloaderConsole() {
   const { instanceId } = useParams<{ instanceId?: string }>()
+  const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
   const { toast } = useToast()
+
+  const viewTab: DownloaderTab = searchParams.get("tab") === "config" ? "config" : "tasks"
+  const setViewTab = useCallback(
+    (next: DownloaderTab) => {
+      if (next === "config") {
+        setSearchParams({ tab: "config" }, { replace: true })
+      } else {
+        setSearchParams({}, { replace: true })
+      }
+    },
+    [setSearchParams],
+  )
 
   const [instances, setInstances] = useState<PluginInstance[]>([])
   const [loadingInstances, setLoadingInstances] = useState(true)
@@ -257,9 +281,9 @@ export default function DownloaderConsole() {
     signal => loadDownloaderData(selectedId, true, signal),
     refreshIntervalSec * 1000,
     {
-      enabled: Boolean(selectedId) && refreshIntervalSec > 0 && !modalBlockingPoll,
+      enabled: viewTab === "tasks" && Boolean(selectedId) && refreshIntervalSec > 0 && !modalBlockingPoll,
       immediate: false,
-      restartKey: `${selectedId}:${refreshIntervalSec}`,
+      restartKey: `${selectedId}:${refreshIntervalSec}:${viewTab}`,
     },
   )
 
@@ -328,62 +352,81 @@ export default function DownloaderConsole() {
     navigate(`/downloaders/${encodeURIComponent(nextId)}`, { replace: true })
   }
 
+  const pageHeader = (
+    <header className="space-y-3.5">
+      <div className="flex items-center justify-between gap-3">
+        <h1 className="hg-page-title shrink-0">下载器</h1>
+      </div>
+      <div className="min-w-0 max-w-full overflow-x-auto no-scrollbar">
+        <SegmentedControl<DownloaderTab>
+          value={viewTab}
+          onChange={setViewTab}
+          className="w-fit"
+          options={[
+            { value: "tasks", label: "任务控制台" },
+            {
+              value: "config",
+              label: instances.length > 0 ? `实例与硬链 (${instances.length})` : "实例与硬链",
+            },
+          ]}
+        />
+      </div>
+    </header>
+  )
+
+  if (viewTab === "config") {
+    return (
+      <div className="space-y-5">
+        {pageHeader}
+        <Suspense fallback={<ConfigPanelFallback />}>
+          <DownloadersPanel
+            onChanged={() => void loadInstances()}
+            onOpenConsole={id => {
+              setSelectedId(id)
+              navigate(`/downloaders/${encodeURIComponent(id)}`, { replace: true })
+            }}
+          />
+        </Suspense>
+      </div>
+    )
+  }
+
   if (loadingInstances) {
     return (
-      <div className="animate-pulse space-y-5">
-        <div className="h-9 w-56 rounded-xl bg-muted" />
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          {[0, 1, 2, 3].map(i => (
-            <div key={i} className="h-24 rounded-2xl border border-border bg-card" />
-          ))}
+      <div className="space-y-5">
+        {pageHeader}
+        <div className="animate-pulse space-y-5">
+          <div className="hg-inset-group h-24" />
+          <div className="hg-inset-group h-80" />
         </div>
-        <div className="h-96 rounded-2xl border border-border bg-card" />
       </div>
     )
   }
 
   if (instances.length === 0) {
     return (
-      <div className="space-y-4">
-        <Button
-          variant="ghost"
-          size="sm"
-          className="h-8 rounded-full px-3 text-xs text-muted-foreground"
-          onClick={() => navigate("/settings/extensions?tab=downloaders")}
+      <div className="space-y-5">
+        {pageHeader}
+        <EmptyState
+          title="尚未配置下载器"
+          description="先在「实例与硬链」中添加 qBittorrent 或 Transmission 实例，即可在 Hexgate 内直接管理所有种子任务"
         >
-          <ArrowLeft className="mr-1.5 h-3.5 w-3.5" />
-          返回下载器配置
-        </Button>
-        <Card className="p-8">
-          <EmptyState
-            title="尚未配置下载器"
-            description="先在设置中添加 qBittorrent 或 Transmission 实例，即可在 Hexgate 内直接管理所有种子任务"
-          >
-            <Button size="sm" onClick={() => navigate("/settings/extensions?tab=downloaders")}>
-              <Settings2 className="mr-1.5 h-3.5 w-3.5" />
-              前往添加下载器
-            </Button>
-          </EmptyState>
-        </Card>
+          <Button size="sm" className="rounded-full" onClick={() => setViewTab("config")}>
+            <Plus className="mr-1.5 h-3.5 w-3.5" />
+            前往添加下载器
+          </Button>
+        </EmptyState>
       </div>
     )
   }
 
   return (
     <div className="space-y-5">
-      {/* Header & Instance Switcher */}
-      <header className="flex flex-col gap-3 border-b border-border pb-4 lg:flex-row lg:items-end lg:justify-between">
-        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-8 rounded-full px-3 text-xs shrink-0"
-            onClick={() => navigate("/settings/extensions?tab=downloaders")}
-          >
-            <ArrowLeft className="mr-1 h-3.5 w-3.5" />
-            配置
-          </Button>
+      {pageHeader}
 
+      {/* Instance Switcher & Global Action Bar */}
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <div
               className={cn(
@@ -399,7 +442,7 @@ export default function DownloaderConsole() {
               <div className="flex flex-wrap items-center gap-2">
                 {instances.length > 1 ? (
                   <Select value={selectedId} onValueChange={handleInstanceChange}>
-                    <SelectTrigger className="h-8 w-auto min-w-[168px] border-transparent bg-transparent px-1.5 text-[20px] font-bold tracking-[-0.025em] hover:border-border hover:bg-card">
+                    <SelectTrigger className="h-8 w-auto min-w-[168px] border-transparent bg-transparent px-1.5 text-[16px] font-semibold tracking-[-0.02em] hover:border-border hover:bg-card">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -411,9 +454,9 @@ export default function DownloaderConsole() {
                     </SelectContent>
                   </Select>
                 ) : (
-                  <h1 className="hg-page-title truncate">
-                    {activeInstance?.name || "下载器控制台"}
-                  </h1>
+                  <span className="truncate text-[16px] font-semibold tracking-[-0.015em] text-foreground">
+                    {activeInstance?.name || "默认实例"}
+                  </span>
                 )}
 
                 {status?.ok ? (
@@ -455,10 +498,10 @@ export default function DownloaderConsole() {
 
           <Button
             size="sm"
-            variant={limits?.alt_speed ? "secondary" : "outline"}
+            variant="secondary"
             className={cn(
               "h-8 rounded-full px-3 text-xs",
-              limits?.alt_speed && "border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300",
+              limits?.alt_speed && "bg-amber-500/15 text-amber-700 dark:text-amber-300",
             )}
             disabled={actions.togglingAlt || !activeInstance?.enabled}
             onClick={() => void actions.toggleAltSpeed()}
@@ -470,7 +513,7 @@ export default function DownloaderConsole() {
 
           <Button
             size="sm"
-            variant="outline"
+            variant="secondary"
             className="h-8 rounded-full px-3 text-xs"
             disabled={!activeInstance?.enabled}
             onClick={() => setLimitsOpen(true)}
@@ -481,7 +524,7 @@ export default function DownloaderConsole() {
 
           <Button
             size="sm"
-            variant="outline"
+            variant="secondary"
             className="h-8 rounded-full px-3 text-xs"
             disabled={!activeInstance?.enabled || tasks.length === 0}
             onClick={() => setReplaceTrackerOpen(true)}
@@ -493,10 +536,10 @@ export default function DownloaderConsole() {
 
           <Button
             size="sm"
-            variant={showAnalytics ? "secondary" : "outline"}
+            variant="secondary"
             className={cn(
               "h-8 rounded-full px-3 text-xs",
-              showAnalytics && "border-primary/40 bg-primary/12 text-primary",
+              showAnalytics && "bg-primary/14 text-primary",
             )}
             onClick={() => setShowAnalytics(v => !v)}
             title="展开或收起实时速率走势与站点占用统计"
@@ -507,7 +550,7 @@ export default function DownloaderConsole() {
 
           <Button
             size="sm"
-            variant="outline"
+            variant="secondary"
             className="h-8 rounded-full px-3 text-xs"
             disabled={actions.pollingPT}
             onClick={() => void actions.pollPT()}
@@ -531,7 +574,7 @@ export default function DownloaderConsole() {
 
           <Button
             size="icon-sm"
-            variant="outline"
+            variant="secondary"
             className="h-8 w-8 rounded-full"
             disabled={loadingTasks || refreshing}
             onClick={() => void loadDownloaderData(selectedId, loadedOnceRef.current)}
@@ -540,7 +583,7 @@ export default function DownloaderConsole() {
             <RefreshCw className={cn("h-3.5 w-3.5", (loadingTasks || refreshing) && "animate-spin")} />
           </Button>
         </div>
-      </header>
+      </div>
 
       {/* Warning / Error Banner */}
       {(loadError || warnings.length > 0) && (

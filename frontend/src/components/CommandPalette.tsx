@@ -62,22 +62,23 @@ export default function CommandPalette({ open, onOpenChange, onOpenLinkSubmit }:
       navigate(path)
     }
     return [
-      { id: "nav-home", label: "主页（总览）", group: "概览", icon: LayoutDashboard, keywords: "dashboard overview 首页 控制台", run: go("/") },
-      { id: "nav-emby", label: "Emby（活跃审计 · 直链缓存 · 片头片尾 · 用户）", group: "概览", icon: Tv, keywords: "emby monitor users 活跃 审计 直链 缓存 片头片尾 用户 邀请码", run: go("/emby") },
-      { id: "nav-discover", label: "订阅发现（追更 · 聚合搜索）", group: "资料库", icon: Sparkles, keywords: "subscriptions 追更 订阅 搜索 补搜", run: go("/discover") },
-      { id: "nav-storage", label: "存储与文件（115 号池 · WebDAV / OpenList）", group: "资料库", icon: Cloud, keywords: "115 cookie 扫码 openlist webdav storage 存储池 qps 签到 同播", run: go("/storage") },
-      { id: "nav-files", label: "文件管理（本地目录 · 云端存储）", group: "资料库", icon: FolderOpen, keywords: "files 文件 管理 文件夹 网盘 本地", run: go("/storage?tab=files") },
-      { id: "nav-pipeline", label: "媒体管线（STRM 生成 · 识别整理 · 上传监控）", group: "资料库", icon: Workflow, keywords: "pipeline strm organizer upload 整理 上传 管线 识别 刮削", run: go("/pipeline") },
-      { id: "nav-downloaders", label: "下载器控制台（qBittorrent / Transmission）", group: "资料库", icon: Download, keywords: "downloader qbittorrent transmission torrent seed qb tr 下载器 种子 保种 限速", run: go("/downloaders") },
-      { id: "nav-payments", label: "支付与积分（套餐 · 订单 · 积分运营 · 对账）", group: "运维", icon: CreditCard, keywords: "pay payment order product xorpay refund points checkin shop coupon airdrop reconcile 支付 订单 套餐 退款 通道 收款 积分 签到 商城 红包 空投 对账", run: go("/payments") },
-      { id: "nav-logs", label: "系统日志（实时追踪 · 异常排查）", group: "运维", icon: ScrollText, keywords: "logs 日志 调试 报错 追踪", run: go("/logs") },
+      { id: "nav-home", label: "主页（总览）", group: "导航", icon: LayoutDashboard, keywords: "dashboard overview 首页 控制台", run: go("/") },
+      { id: "nav-discover", label: "订阅发现（追更 · 聚合搜索）", group: "导航", icon: Sparkles, keywords: "subscriptions 追更 订阅 搜索 补搜", run: go("/discover") },
+      { id: "nav-emby", label: "Emby（活跃审计 · 直链缓存 · 片头片尾 · 用户 · 接入风控）", group: "运维与资料库", icon: Tv, keywords: "emby monitor users 活跃 审计 直链 缓存 片头片尾 用户 邀请码 302 预热 风控", run: go("/emby") },
+      { id: "nav-storage", label: "存储与文件（115 号池 · WebDAV / OpenList）", group: "运维与资料库", icon: Cloud, keywords: "115 cookie 扫码 openlist webdav storage 存储池 qps 签到 同播", run: go("/storage") },
+      { id: "nav-files", label: "文件管理（本地目录 · 云端存储）", group: "运维与资料库", icon: FolderOpen, keywords: "files 文件 管理 文件夹 网盘 本地", run: go("/storage?tab=files") },
+      { id: "nav-pipeline", label: "媒体管线（STRM 生成 · 识别整理 · 上传监控）", group: "运维与资料库", icon: Workflow, keywords: "pipeline strm organizer upload 整理 上传 管线 识别 刮削", run: go("/pipeline") },
+      { id: "nav-downloaders", label: "下载器（任务控制台 · qB / TR 实例与硬链）", group: "运维与资料库", icon: Download, keywords: "downloader qbittorrent transmission torrent seed qb tr 下载器 种子 保种 限速 硬链 实例", run: go("/downloaders") },
+      { id: "nav-payments", label: "支付与积分（套餐 · 订单 · 积分运营 · 对账）", group: "运维与资料库", icon: CreditCard, keywords: "pay payment order product xorpay refund points checkin shop coupon airdrop reconcile 支付 订单 套餐 退款 通道 收款 积分 签到 商城 红包 空投 对账", run: go("/payments") },
+      { id: "nav-logs", label: "系统日志（实时追踪 · 异常排查）", group: "运维与资料库", icon: ScrollText, keywords: "logs 日志 调试 报错 追踪", run: go("/logs") },
 
-      { id: "set-root", label: "打开系统设置", group: "设置", icon: Settings, keywords: "settings config 设置 配置", run: go("/settings") },
-      { id: "set-general", label: "设置 · 基础与偏好（网络 / TMDB / 外观 / 管理员）", group: "设置", icon: Globe, keywords: "ip host domain proxy webhook api key tmdb admin profile password avatar theme about version 网络 代理 域名 管理员 密码 头像 主题 关于", run: go("/settings/general") },
-      { id: "set-emby", label: "设置 · Emby 接入与风控（302 预热 / 删除联动 / 并发风控）", group: "设置", icon: Tv, keywords: "emby 302 预热 删除 风控 ip 并发 客户端 白名单 影子库 webhook", run: go("/settings/emby") },
-      { id: "set-notify", label: "设置 · 通知通道（SMTP / Bark / 企微 / Webhook）", group: "设置", icon: Bell, keywords: "notify notification bark smtp email serverchan wechat webhook 通知 邮件 推送", run: go("/settings/notify") },
-      { id: "set-extensions", label: "设置 · 扩展与协作（模块开关 / 资源源 / 下载器 / 插件）", group: "设置", icon: Puzzle, keywords: "source plugin downloader pansou tg pt anime mikan nyaa dmhy qbittorrent transmission hexpool 协作 插件 下载器 订阅源", run: go("/settings/extensions") },
-      { id: "set-hexpool", label: "设置 · HexPool 协作（接入配置 / 资源搜索 / 共享）", group: "设置", icon: Puzzle, keywords: "hexpool 秒传 协作 共享 传输记录 网关 节点", run: go("/settings/hexpool") },
+      { id: "set-root", label: "打开系统设置（运维与配置中心）", group: "系统配置", icon: Settings, keywords: "settings config 设置 配置 运维 资料库", run: go("/settings") },
+      { id: "set-general", label: "设置 · 基础与偏好（网络 / TMDB / 外观 / 管理员）", group: "系统配置", icon: Globe, keywords: "ip host domain proxy webhook api key tmdb admin profile password avatar theme about version 网络 代理 域名 管理员 密码 头像 主题 关于", run: go("/settings/general") },
+      { id: "set-emby", label: "Emby · 接入与风控（302 预热 / 删除联动 / 并发风控）", group: "系统配置", icon: Tv, keywords: "emby 302 预热 删除 风控 ip 并发 客户端 白名单 影子库 webhook", run: go("/emby?tab=settings") },
+      { id: "set-downloaders", label: "下载器 · 实例与硬链配置（qBittorrent / Transmission）", group: "系统配置", icon: Download, keywords: "downloader qbittorrent transmission 下载器 硬链 实例 配置", run: go("/downloaders?tab=config") },
+      { id: "set-notify", label: "设置 · 通知通道（SMTP / Bark / 企微 / Webhook）", group: "系统配置", icon: Bell, keywords: "notify notification bark smtp email serverchan wechat webhook 通知 邮件 推送", run: go("/settings/notify") },
+      { id: "set-extensions", label: "设置 · 订阅源与插件（模块开关 / 资源源 / HexPool / 插件包）", group: "系统配置", icon: Puzzle, keywords: "source plugin pansou tg pt anime mikan nyaa dmhy hexpool 协作 插件 订阅源", run: go("/settings/extensions") },
+      { id: "set-hexpool", label: "设置 · HexPool 协作（接入配置 / 资源搜索 / 共享）", group: "系统配置", icon: Puzzle, keywords: "hexpool 秒传 协作 共享 传输记录 网关 节点", run: go("/settings/hexpool") },
 
       {
         id: "act-smart-link",
