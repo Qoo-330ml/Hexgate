@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::auth::{issue_token, verify_password, AdminAuth, UserAuth};
+use crate::auth::{issue_token, verify_password, AdminAuth};
 use crate::routes::api_err;
 use crate::state::AppState;
 
@@ -78,17 +78,28 @@ async fn admin_login(State(state): State<AppState>, Json(req): Json<LoginReq>) -
         return api_err(StatusCode::UNAUTHORIZED, "invalid credentials");
     }
     match issue_token(&state.jwt_secret, &req.username, "admin", 72) {
-        Ok(token) => Json(json!({ "token": token, "username": req.username, "role": "admin" }))
-            .into_response(),
+        Ok(token) => Json(json!({
+            "token": token,
+            "user": req.username,
+            "username": req.username,
+            "role": "admin"
+        }))
+        .into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
-async fn get_session(UserAuth(claims): UserAuth) -> Json<Value> {
-    Json(json!({ "authenticated": true, "username": claims.sub, "role": claims.role }))
+async fn get_session(AdminAuth(claims): AdminAuth) -> Json<Value> {
+    Json(json!({
+        "authenticated": true,
+        "user": claims.sub,
+        "username": claims.sub,
+        "role": claims.role,
+        "emby_user_id": claims.emby_user_id,
+    }))
 }
 
-async fn get_profile(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Response {
+async fn get_profile(AdminAuth(claims): AdminAuth, State(state): State<AppState>) -> Response {
     let prefs = state
         .store
         .list_user_preferences(&claims.sub)
@@ -111,7 +122,7 @@ struct PutProfileReq {
 }
 
 async fn put_profile(
-    UserAuth(claims): UserAuth,
+    AdminAuth(claims): AdminAuth,
     State(state): State<AppState>,
     Json(req): Json<PutProfileReq>,
 ) -> Response {
@@ -127,7 +138,7 @@ async fn put_profile(
 }
 
 async fn list_user_preferences(
-    UserAuth(claims): UserAuth,
+    AdminAuth(claims): AdminAuth,
     State(state): State<AppState>,
 ) -> Response {
     match state.store.list_user_preferences(&claims.sub).await {
@@ -137,7 +148,7 @@ async fn list_user_preferences(
 }
 
 async fn get_user_preference(
-    UserAuth(claims): UserAuth,
+    AdminAuth(claims): AdminAuth,
     State(state): State<AppState>,
     Path(key): Path<String>,
 ) -> Response {
@@ -149,7 +160,7 @@ async fn get_user_preference(
 }
 
 async fn put_user_preference(
-    UserAuth(claims): UserAuth,
+    AdminAuth(claims): AdminAuth,
     State(state): State<AppState>,
     Path(key): Path<String>,
     Json(value): Json<Value>,
@@ -165,7 +176,7 @@ async fn put_user_preference(
 }
 
 async fn delete_user_preference(
-    UserAuth(claims): UserAuth,
+    AdminAuth(claims): AdminAuth,
     State(state): State<AppState>,
     Path(key): Path<String>,
 ) -> Response {
@@ -176,7 +187,7 @@ async fn delete_user_preference(
 }
 
 async fn sse_events(
-    _auth: UserAuth,
+    _auth: AdminAuth,
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = state.events.subscribe();

@@ -33,6 +33,10 @@ pub(crate) fn api_err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
 
+async fn api_not_found() -> Response {
+    api_err(StatusCode::NOT_FOUND, "api route not found")
+}
+
 /// Detect the pre-built frontend SPA directory (env `HEXGATE_WEB_DIST` or standard relative paths).
 fn detect_web_dist_dir() -> Option<PathBuf> {
     if let Ok(env_dir) = std::env::var("HEXGATE_WEB_DIST") {
@@ -92,9 +96,10 @@ pub fn build_router_with_spa_dir(state: AppState, spa_dir: Option<PathBuf>) -> R
     if let Some(dir) = spa_dir {
         let index_html = dir.join("index.html");
         if index_html.is_file() {
-            router = router.fallback_service(
-                ServeDir::new(&dir).fallback(ServeFile::new(index_html)),
-            );
+            // Never let unmatched /api/* endpoints silently fall back to SPA 200 index.html
+            router = router
+                .route("/api/{*rest}", axum::routing::any(api_not_found))
+                .fallback_service(ServeDir::new(&dir).fallback(ServeFile::new(index_html)));
         }
     }
 

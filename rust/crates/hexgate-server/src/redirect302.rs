@@ -3,11 +3,13 @@
 //! - JSON direct-link resolution API `/api/v1/resolve` (for Lux / Emby / native players)
 //! - Cloud HLS M3U8 endpoint `/api/v1/hls/{pick_code}` (zero local FFmpeg!)
 
+use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, LOCATION, USER_AGENT};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hexgate_core::{StreamRequest, StreamResolution};
@@ -55,15 +57,76 @@ impl From<StreamResolution> for ResolveResponse {
     }
 }
 
-pub fn extract_client_ip(headers: &HeaderMap, trusted_proxies: &[String]) -> String {
+/// Check whether `peer_ip` matches any configured trusted proxy entry (single IP, IPv4/IPv6 CIDR, or `*`).
+pub fn ip_matches_trusted_proxies(peer_ip: IpAddr, trusted_proxies: &[String]) -> bool {
+    for raw in trusted_proxies {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        if let Some((net_str, prefix_str)) = entry.split_once('/') {
+            let (Ok(net_ip), Ok(prefix_len)) = (net_str.trim().parse::<IpAddr>(), prefix_str.trim().parse::<u32>()) else {
+                continue;
+            };
+            match (peer_ip, net_ip) {
+                (IpAddr::V4(p), IpAddr::V4(n)) if prefix_len <= 32 => {
+                    let mask = if prefix_len == 0 {
+                        0u32
+                    } else {
+                        !0u32 << (32 - prefix_len)
+                    };
+                    if (u32::from(p) & mask) == (u32::from(n) & mask) {
+                        return true;
+                    }
+                }
+                (IpAddr::V6(p), IpAddr::V6(n)) if prefix_len <= 128 => {
+                    let mask = if prefix_len == 0 {
+                        0u128
+                    } else {
+                        !0u128 << (128 - prefix_len)
+                    };
+                    if (u128::from(p) & mask) == (u128::from(n) & mask) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        } else if let Ok(exact_ip) = entry.parse::<IpAddr>()
+            && exact_ip == peer_ip
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract the true client IP with strict trusted-proxy enforcement:
+/// - Never trusts `X-Forwarded-For` / `X-Real-IP` when `trusted_proxies` is empty or the TCP peer
+///   is not inside `trusted_proxies` (prevents IP spoofing of pool stickiness & rate limits).
+pub fn extract_client_ip(
+    peer_ip: Option<IpAddr>,
+    headers: &HeaderMap,
+    trusted_proxies: &[String],
+) -> String {
     let trust_forwarded = !trusted_proxies.is_empty()
-        || headers.contains_key("x-forwarded-for")
-        || headers.contains_key("x-real-ip");
+        && match peer_ip {
+            Some(ip) => ip_matches_trusted_proxies(ip, trusted_proxies),
+            None => trusted_proxies.iter().any(|p| p.trim() == "*"),
+        };
+
     if trust_forwarded {
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-            && let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
-                return first.to_owned();
-            }
+            && let Some(first) = xff
+                .split(',')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return first.to_owned();
+        }
         if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
             let trimmed = xri.trim();
             if !trimmed.is_empty() {
@@ -71,7 +134,7 @@ pub fn extract_client_ip(headers: &HeaderMap, trusted_proxies: &[String]) -> Str
             }
         }
     }
-    String::new()
+    peer_ip.map(|ip| ip.to_string()).unwrap_or_default()
 }
 
 pub fn extract_user_agent(headers: &HeaderMap) -> String {
@@ -89,11 +152,12 @@ async fn resolve_internal(
     storage: &str,
     path: &str,
     pick_code: Option<String>,
+    peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
     force_refresh: bool,
 ) -> Result<StreamResolution, (StatusCode, String)> {
     let trusted = state.config.read().system.trusted_proxies.clone();
-    let client_ip = extract_client_ip(headers, &trusted);
+    let client_ip = extract_client_ip(peer_ip, headers, &trusted);
     let user_agent = extract_user_agent(headers);
 
     // 1. Direct 115 pool resolution if pick_code is provided or found in SQLite path_pickcode cache.
@@ -204,17 +268,54 @@ fn log_redirect(state: &AppState, method: &str, url: &str, client_ip: &str, star
     });
 }
 
+/// Infallible extractor for the TCP peer IP (populated when served via
+/// `into_make_service_with_connect_info::<SocketAddr>()`, `None` in direct `oneshot` tests).
+pub struct OptionalPeerIp(pub Option<IpAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for OptionalPeerIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip());
+        Ok(Self(ip))
+    }
+}
+
 /// `GET/HEAD /d/pickcode/{pick_code}` or `/d/pickcode/{pick_code}/{*name}`
 pub async fn redirect_by_pickcode(
     State(state): State<AppState>,
     Path(pick_code): Path<String>,
+    method: Method,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
 ) -> Response {
     let start = Instant::now();
     let trusted = state.config.read().system.trusted_proxies.clone();
-    let client_ip = extract_client_ip(&headers, &trusted);
-    let result = resolve_internal(&state, "115", "", Some(pick_code.clone()), &headers, false).await;
-    log_redirect(&state, "GET", &format!("/d/pickcode/{pick_code}"), &client_ip, start, &result);
+    let client_ip = extract_client_ip(peer_ip, &headers, &trusted);
+    let result = resolve_internal(
+        &state,
+        "115",
+        "",
+        Some(pick_code.clone()),
+        peer_ip,
+        &headers,
+        false,
+    )
+    .await;
+    log_redirect(
+        &state,
+        method.as_str(),
+        &format!("/d/pickcode/{pick_code}"),
+        &client_ip,
+        start,
+        &result,
+    );
     match result {
         Ok(res) => {
             state.events.publish(
@@ -230,15 +331,19 @@ pub async fn redirect_by_pickcode(
 pub async fn redirect_by_pickcode_with_name(
     State(state): State<AppState>,
     Path((pick_code, _name)): Path<(String, String)>,
+    method: Method,
+    peer: OptionalPeerIp,
     headers: HeaderMap,
 ) -> Response {
-    redirect_by_pickcode(State(state), Path(pick_code), headers).await
+    redirect_by_pickcode(State(state), Path(pick_code), method, peer, headers).await
 }
 
 /// `GET/HEAD /d/{storage}/{*path}`
 pub async fn redirect_by_storage_path(
     State(state): State<AppState>,
     Path((storage, raw_path)): Path<(String, String)>,
+    method: Method,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
 ) -> Response {
     let start = Instant::now();
@@ -246,9 +351,16 @@ pub async fn redirect_by_storage_path(
         .map(|c| c.into_owned())
         .unwrap_or(raw_path);
     let trusted = state.config.read().system.trusted_proxies.clone();
-    let client_ip = extract_client_ip(&headers, &trusted);
-    let result = resolve_internal(&state, &storage, &decoded, None, &headers, false).await;
-    log_redirect(&state, "GET", &format!("/d/{storage}/{decoded}"), &client_ip, start, &result);
+    let client_ip = extract_client_ip(peer_ip, &headers, &trusted);
+    let result = resolve_internal(&state, &storage, &decoded, None, peer_ip, &headers, false).await;
+    log_redirect(
+        &state,
+        method.as_str(),
+        &format!("/d/{storage}/{decoded}"),
+        &client_ip,
+        start,
+        &result,
+    );
     match result {
         Ok(res) => build_302_response(&res),
         Err((status, msg)) => (status, Json(json!({ "error": msg }))).into_response(),
@@ -259,23 +371,40 @@ pub async fn redirect_by_storage_path(
 pub async fn resolve_json_get(
     State(state): State<AppState>,
     Query(q): Query<ResolveQuery>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
 ) -> Response {
-    resolve_json_impl(state, q, headers).await
+    resolve_json_impl(state, q, peer_ip, headers).await
 }
 
 pub async fn resolve_json_post(
     State(state): State<AppState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Json(q): Json<ResolveQuery>,
 ) -> Response {
-    resolve_json_impl(state, q, headers).await
+    resolve_json_impl(state, q, peer_ip, headers).await
 }
 
-async fn resolve_json_impl(state: AppState, q: ResolveQuery, headers: HeaderMap) -> Response {
+async fn resolve_json_impl(
+    state: AppState,
+    q: ResolveQuery,
+    peer_ip: Option<IpAddr>,
+    headers: HeaderMap,
+) -> Response {
     let storage = q.storage.as_deref().unwrap_or("115");
     let path = q.path.as_deref().unwrap_or("");
-    match resolve_internal(&state, storage, path, q.pick_code, &headers, q.force_refresh).await {
+    match resolve_internal(
+        &state,
+        storage,
+        path,
+        q.pick_code,
+        peer_ip,
+        &headers,
+        q.force_refresh,
+    )
+    .await
+    {
         Ok(res) => Json(ResolveResponse::from(res)).into_response(),
         Err((status, msg)) => (status, Json(json!({ "error": msg }))).into_response(),
     }
@@ -307,5 +436,52 @@ pub async fn resolve_cloud_hls(
             Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))).into_response(),
         },
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_spoofed_forwarded_headers_when_no_trusted_proxies_configured() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        headers.insert("x-real-ip", HeaderValue::from_static("5.6.7.8"));
+        let peer: IpAddr = "203.0.113.9".parse().unwrap();
+
+        assert_eq!(extract_client_ip(Some(peer), &headers, &[]), "203.0.113.9");
+        assert_eq!(
+            extract_client_ip(Some(peer), &headers, &["10.0.0.0/8".into()]),
+            "203.0.113.9"
+        );
+    }
+
+    #[test]
+    fn honors_forwarded_headers_only_for_matching_cidr_or_ipv6_proxy() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.42, 10.0.0.2"),
+        );
+        let trusted = vec!["10.0.0.0/8".into(), "fc00::/7".into(), "127.0.0.1".into()];
+
+        let v4_proxy: IpAddr = "10.24.1.5".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(Some(v4_proxy), &headers, &trusted),
+            "198.51.100.42"
+        );
+
+        let v6_proxy: IpAddr = "fd12::1".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(Some(v6_proxy), &headers, &trusted),
+            "198.51.100.42"
+        );
+
+        let exact_proxy: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(Some(exact_proxy), &headers, &trusted),
+            "198.51.100.42"
+        );
     }
 }

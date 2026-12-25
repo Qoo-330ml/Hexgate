@@ -5,17 +5,23 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{header, StatusCode};
+use axum::Json;
 use chrono::{Duration, Utc};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::state::AppState;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwtClaims {
     pub sub: String,
+    #[serde(default)]
+    pub user: String,
     pub role: String,
+    #[serde(default)]
+    pub emby_user_id: String,
     pub exp: usize,
     pub iat: usize,
 }
@@ -46,7 +52,40 @@ pub fn issue_token(secret: &str, subject: &str, role: &str, ttl_hours: i64) -> R
     let now = Utc::now();
     let claims = JwtClaims {
         sub: subject.to_owned(),
+        user: subject.to_owned(),
         role: role.to_owned(),
+        emby_user_id: if role == "user" {
+            subject.to_owned()
+        } else {
+            String::new()
+        },
+        iat: now.timestamp() as usize,
+        exp: (now + Duration::hours(ttl_hours.max(1))).timestamp() as usize,
+    };
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|e| format!("jwt encode error: {e}"))
+}
+
+pub fn issue_user_token(
+    secret: &str,
+    emby_user_id: &str,
+    emby_user_name: &str,
+    ttl_hours: i64,
+) -> Result<String, String> {
+    let now = Utc::now();
+    let claims = JwtClaims {
+        sub: emby_user_id.to_owned(),
+        user: if emby_user_name.trim().is_empty() {
+            emby_user_id.to_owned()
+        } else {
+            emby_user_name.trim().to_owned()
+        },
+        role: "user".to_owned(),
+        emby_user_id: emby_user_id.to_owned(),
         iat: now.timestamp() as usize,
         exp: (now + Duration::hours(ttl_hours.max(1))).timestamp() as usize,
     };
@@ -71,64 +110,91 @@ pub fn decode_token(secret: &str, token: &str) -> Result<JwtClaims, String> {
 fn extract_bearer_or_query(parts: &Parts) -> Option<String> {
     if let Some(auth) = parts.headers.get(header::AUTHORIZATION)
         && let Ok(s) = auth.to_str()
-            && let Some(tok) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")) {
-                let t = tok.trim();
-                if !t.is_empty() {
-                    return Some(t.to_owned());
-                }
-            }
+        && let Some(tok) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer "))
+    {
+        let t = tok.trim();
+        if !t.is_empty() {
+            return Some(t.to_owned());
+        }
+    }
     if let Some(query) = parts.uri.query() {
         for pair in query.split('&') {
             if let Some(val) = pair.strip_prefix("token=")
-                && !val.is_empty() {
-                    return Some(
-                        urlencoding::decode(val)
-                            .map(|c| c.into_owned())
-                            .unwrap_or_else(|_| val.to_owned()),
-                    );
-                }
+                && !val.is_empty()
+            {
+                return Some(
+                    urlencoding::decode(val)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| val.to_owned()),
+                );
+            }
         }
     }
     None
 }
 
-/// Axum extractor enforcing an authenticated Admin JWT.
+/// Axum extractor enforcing an authenticated Admin JWT (all `/api/*` management routes).
 #[derive(Debug, Clone)]
 pub struct AdminAuth(pub JwtClaims);
 
 impl FromRequestParts<AppState> for AdminAuth {
-    type Rejection = (StatusCode, &'static str);
+    type Rejection = (StatusCode, Json<Value>);
 
     async fn from_request_parts(
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = extract_bearer_or_query(parts)
-            .ok_or((StatusCode::UNAUTHORIZED, "missing bearer token"))?;
-        let claims = decode_token(&state.jwt_secret, &token)
-            .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid or expired token"))?;
+        let token = extract_bearer_or_query(parts).ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "missing bearer token" })),
+            )
+        })?;
+        let claims = decode_token(&state.jwt_secret, &token).map_err(|_| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "invalid or expired token" })),
+            )
+        })?;
         if claims.role != "admin" {
-            return Err((StatusCode::FORBIDDEN, "admin role required"));
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "admin role required" })),
+            ));
         }
         Ok(Self(claims))
     }
 }
 
-/// Axum extractor enforcing any valid user or admin JWT (used by `/api/my/*`).
+/// Axum extractor enforcing a valid Emby User Portal JWT (strictly scoped to `/api/my/*`).
 #[derive(Debug, Clone)]
 pub struct UserAuth(pub JwtClaims);
 
 impl FromRequestParts<AppState> for UserAuth {
-    type Rejection = (StatusCode, &'static str);
+    type Rejection = (StatusCode, Json<Value>);
 
     async fn from_request_parts(
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = extract_bearer_or_query(parts)
-            .ok_or((StatusCode::UNAUTHORIZED, "missing bearer token"))?;
-        let claims = decode_token(&state.jwt_secret, &token)
-            .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid or expired token"))?;
+        let token = extract_bearer_or_query(parts).ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "missing bearer token" })),
+            )
+        })?;
+        let claims = decode_token(&state.jwt_secret, &token).map_err(|_| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "invalid or expired token" })),
+            )
+        })?;
+        if claims.role != "user" || claims.emby_user_id.trim().is_empty() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "valid Emby user portal token required" })),
+            ));
+        }
         Ok(Self(claims))
     }
 }

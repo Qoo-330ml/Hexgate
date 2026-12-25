@@ -9,7 +9,7 @@ use hexgate_p115::{Open115Client, Pan115Client, QRCodeSession};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{AdminAuth, UserAuth};
+use crate::auth::AdminAuth;
 use crate::redirect302;
 use crate::routes::api_err;
 use crate::state::AppState;
@@ -91,7 +91,7 @@ fn default_app() -> String {
 }
 
 async fn qr_start(
-    _auth: UserAuth,
+    _auth: AdminAuth,
     State(state): State<AppState>,
     Json(req): Json<QrStartReq>,
 ) -> Response {
@@ -108,7 +108,7 @@ async fn qr_start(
     }
 }
 
-async fn qr_token_get(_auth: UserAuth, State(state): State<AppState>) -> Response {
+async fn qr_token_get(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let proxy = {
         let p = state.config.read().system.proxy.clone();
         (!p.trim().is_empty()).then_some(p)
@@ -130,7 +130,7 @@ struct QrStatusQuery {
 }
 
 async fn qr_status_get(
-    _auth: UserAuth,
+    _auth: AdminAuth,
     State(state): State<AppState>,
     Query(q): Query<QrStatusQuery>,
 ) -> Response {
@@ -161,7 +161,7 @@ struct QrPollReq {
 }
 
 async fn qr_poll(
-    _auth: UserAuth,
+    _auth: AdminAuth,
     State(state): State<AppState>,
     Json(req): Json<QrPollReq>,
 ) -> Response {

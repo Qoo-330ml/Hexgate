@@ -10,7 +10,7 @@ use hexgate_services::{ActivePlaybackSession, SeasonIntroMarkRow, SegmentLookupQ
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{AdminAuth, UserAuth};
+use crate::auth::AdminAuth;
 use crate::routes::api_err;
 use crate::state::AppState;
 
@@ -157,7 +157,7 @@ async fn ignore_client_candidate(
     }
 }
 
-async fn list_emby_users(_auth: UserAuth, State(state): State<AppState>) -> Response {
+async fn list_emby_users(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     match state.services.monitor.list_users().await {
         Ok(users) => Json(users).into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

@@ -27,7 +27,11 @@ pub async fn run_server(config_path: PathBuf, db_path: PathBuf) -> Result<()> {
     let app = build_router(state);
     let listener = TcpListener::bind(&listen_addr).await?;
     info!(%listen_addr, "hexgate-rs listening (native Axum 302 engine + REST API)");
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -228,6 +232,28 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Hardened admin-only routes must also reject user JWTs with 403
+        for admin_only_route in [
+            "/api/115/qrcode/token",
+            "/api/users/emby",
+            "/api/session",
+            "/api/profile",
+        ] {
+            let (st, _) = send_json(&app, "GET", admin_only_route, Some(&user_tok), None).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for {admin_only_route}");
+        }
+
+        // Unmatched /api/* must return 404 JSON rather than SPA index.html
+        let (st, _) = send_json(&app, "GET", "/api/does-not-exist", Some(&admin_tok), None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Go-compatible /api/session payload for admin token
+        let (st, sess) = send_json(&app, "GET", "/api/session", Some(&admin_tok), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(sess["user"], "admin");
+        assert_eq!(sess["username"], "admin");
+        assert_eq!(sess["role"], "admin");
 
         // 2. User preferences CRUD
         let (st, _) = send_json(
