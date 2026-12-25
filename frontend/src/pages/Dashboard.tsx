@@ -24,9 +24,11 @@ import type { SubscriptionSummary } from "@/pages/subscriptions/types"
 import { SystemResourceCards } from "@/components/dashboard/SystemResourceCards"
 import {
   aggregatePlaybackCountsByDate,
-  buildPlaybackHeatmapWeek,
-  formatPlaybackHeatmapWeekLabel,
+  buildPlaybackCalendarMonths,
+  getPlaybackHeatLevel,
   takeRecentPlaybackHeatmapWeeks,
+  type PlaybackCalendarDay,
+  type PlaybackHeatLevel,
 } from "./dashboardHeatmap"
 
 interface Status {
@@ -138,6 +140,22 @@ function normalizePlaybackHeatmap(value: unknown): PlaybackHeatmapData {
   }
 }
 
+const heatLevelBg: Record<PlaybackHeatLevel, string> = {
+  0: "var(--hg-heat-0)",
+  1: "var(--hg-heat-1)",
+  2: "var(--hg-heat-2)",
+  3: "var(--hg-heat-3)",
+  4: "var(--hg-heat-4)",
+}
+
+const heatLevelTextClass: Record<PlaybackHeatLevel, string> = {
+  0: "text-muted-foreground/85",
+  1: "text-foreground font-medium",
+  2: "text-foreground dark:text-white font-medium",
+  3: "text-white font-semibold",
+  4: "text-white font-semibold",
+}
+
 const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
   data,
   loading,
@@ -146,89 +164,131 @@ const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
   loading: boolean
 }) {
   const weekdays = ["一", "二", "三", "四", "五", "六", "日"]
+  const [hoveredDay, setHoveredDay] = useState<PlaybackCalendarDay | null>(null)
   const weeks = takeRecentPlaybackHeatmapWeeks(data?.weeks ?? [])
   const dailyCounts = aggregatePlaybackCountsByDate(data?.points ?? [])
-  const weekColumns = weeks.map(week => buildPlaybackHeatmapWeek(week, dailyCounts))
-  const cells = Array.from({ length: 7 }, (_, dayIndex) => weekColumns.flatMap(column => [column[dayIndex]]))
-  const dailyTotal = weekColumns.flat().reduce((sum, day) => sum + day.count, 0)
-  const maxCount = Math.max(0, ...weekColumns.flat().map(day => day.count))
+  const months = buildPlaybackCalendarMonths(weeks, dailyCounts, 3)
+  const totalPlays = months.reduce((sum, month) => sum + month.total, 0)
+  const totalActiveDays = months.reduce((sum, month) => sum + month.activeDays, 0)
+  const maxCount = Math.max(
+    0,
+    ...months.flatMap(month => month.days.filter(day => day.inRange).map(day => day.count)),
+  )
   const todayKey = new Date().toLocaleDateString("sv-SE")
-  const gridTemplateColumns = `repeat(${Math.max(weeks.length, 1)}, minmax(0, 1fr))`
+  const displayRangeStart =
+    months[0]?.days.find(day => day.inRange)?.date ?? weeks[0]?.start_date ?? ""
+  const displayRangeEnd =
+    months[months.length - 1]?.days.reduce<string>(
+      (latest, day) => (day.inRange ? day.date : latest),
+      "",
+    ) ||
+    weeks[weeks.length - 1]?.end_date ||
+    ""
 
-  const heatBg = (count: number) => {
-    if (count <= 0 || maxCount <= 0) return "var(--hg-heat-0)"
-    const ratio = count / maxCount
-    if (ratio >= 0.75) return "var(--hg-heat-4)"
-    if (ratio >= 0.5) return "var(--hg-heat-3)"
-    if (ratio >= 0.25) return "var(--hg-heat-2)"
-    return "var(--hg-heat-1)"
+  const formatHoveredDay = (day: PlaybackCalendarDay) => {
+    const parsed = new Date(`${day.date}T00:00:00`)
+    const dow = Number.isNaN(parsed.getTime()) ? "" : `（周${weekdays[(parsed.getDay() + 6) % 7]}）`
+    return `${day.date}${dow} · ${day.count} 次播放`
   }
 
   return (
     <section className="space-y-3.5">
       <div className="flex items-baseline justify-between gap-3">
-        <h2 className="hg-section-title">近 {weeks.length || 12} 周播放热力</h2>
+        <h2 className="hg-section-title">近三月播放日历</h2>
         <span className="text-[12.5px] font-medium text-muted-foreground tabular-nums">
-          {loading ? "读取中..." : `总计 ${dailyTotal} 次`}
+          {loading ? "读取中..." : `总计 ${totalPlays} 次`}
         </span>
       </div>
       {/* Frameless — sits directly on pure white/black canvas */}
-      <div className="pt-1">
+      <div className="pt-0.5">
         {loading ? (
-          <div className="space-y-2">
-            {Array.from({ length: 5 }).map((_, i) => (
-              <Skeleton key={i} className="h-3.5 w-full" />
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            {Array.from({ length: 3 }).map((_, i) => (
+              <Skeleton key={i} className="h-[208px] w-full rounded-xl" />
             ))}
           </div>
-        ) : weeks.length ? (
+        ) : months.length ? (
           <div className="space-y-3">
-            <div className="overflow-x-auto no-scrollbar pb-1">
+            <div className="@container">
               <div
-                className="grid min-w-[290px] grid-cols-[1.15rem_minmax(0,1fr)] grid-rows-[1rem_auto] gap-x-1.5 gap-y-1.5 sm:min-w-[360px] sm:grid-cols-[1.25rem_minmax(0,1fr)] sm:gap-x-2"
-                role="img"
-                aria-label="近十二周每日播放次数"
+                className="grid grid-cols-1 gap-3 @[540px]:grid-cols-3"
+                role="group"
+                aria-label="近三个月每日播放日历热力"
+                onMouseLeave={() => setHoveredDay(null)}
               >
-                <div />
-                <div className="grid gap-1 font-mono text-[10px] text-muted-foreground" style={{ gridTemplateColumns }}>
-                  {weeks.map((week, idx) => (
-                    <div key={week.start_date} className="overflow-visible whitespace-nowrap text-center">
-                      <span className={idx % 2 === 0 ? "inline" : "hidden sm:inline"}>
-                        {formatPlaybackHeatmapWeekLabel(week.start_date)}
+                {months.map(month => (
+                  <div
+                    key={month.key}
+                    className="rounded-xl bg-secondary/65 p-3 dark:bg-[#111113]"
+                  >
+                    <div className="mb-2 flex items-baseline justify-between gap-2">
+                      <span className="text-[12.5px] font-semibold tracking-tight text-foreground">
+                        {month.label}
+                      </span>
+                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {month.total} 次
                       </span>
                     </div>
-                  ))}
-                </div>
-                <div className="grid grid-rows-7 gap-1 text-[10px] leading-3 text-muted-foreground">
-                  {weekdays.map(day => (
-                    <div key={day} className="flex h-3.5 items-center">
-                      {day}
+                    <div className="grid grid-cols-7 gap-1">
+                      {weekdays.map(day => (
+                        <div
+                          key={day}
+                          className="pb-0.5 text-center text-[10px] leading-3 text-muted-foreground"
+                        >
+                          {day}
+                        </div>
+                      ))}
+                      {Array.from({ length: month.leadingEmptyDays }).map((_, idx) => (
+                        <div key={`empty-${month.key}-${idx}`} aria-hidden="true" />
+                      ))}
+                      {month.days.map(day => {
+                        const level = day.inRange ? getPlaybackHeatLevel(day.count, maxCount) : 0
+                        const isToday = day.date === todayKey
+                        return (
+                          <button
+                            key={day.date}
+                            type="button"
+                            disabled={!day.inRange}
+                            onMouseEnter={() => day.inRange && setHoveredDay(day)}
+                            onFocus={() => day.inRange && setHoveredDay(day)}
+                            onBlur={() => setHoveredDay(prev => (prev?.date === day.date ? null : prev))}
+                            style={day.inRange ? { backgroundColor: heatLevelBg[level] } : undefined}
+                            className={cn(
+                              "flex aspect-square w-full items-center justify-center rounded-[5px] font-mono text-[10px] leading-none tabular-nums transition-transform",
+                              day.inRange
+                                ? cn(
+                                    heatLevelTextClass[level],
+                                    "cursor-default hover:scale-105 focus-visible:outline-none focus-visible:ring-1.5 focus-visible:ring-primary",
+                                  )
+                                : "cursor-default bg-transparent text-muted-foreground/30",
+                              isToday &&
+                                "ring-1.5 ring-primary ring-offset-1 ring-offset-secondary dark:ring-offset-[#111113]",
+                            )}
+                            title={day.inRange ? `${day.date}：${day.count} 次播放` : `${day.date}（统计区间外）`}
+                          >
+                            {day.dayOfMonth}
+                          </button>
+                        )
+                      })}
                     </div>
-                  ))}
-                </div>
-                <div className="grid grid-rows-7 gap-1" style={{ gridTemplateColumns }}>
-                  {cells.flatMap(row =>
-                    row.map(day => (
-                      <div
-                        key={day.date}
-                        style={{ backgroundColor: heatBg(day.count) }}
-                        className={`h-3.5 w-full rounded-[3.5px] transition-transform hover:scale-110 ${
-                          day.date === todayKey ? "ring-1.5 ring-primary ring-offset-1 ring-offset-background" : ""
-                        }`}
-                        title={`${day.date}：${day.count} 次播放`}
-                      />
-                    ))
-                  )}
-                </div>
+                  </div>
+                ))}
               </div>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
               <span className="font-mono">
-                {weeks[0].start_date} → {weeks[weeks.length - 1].end_date}
+                {hoveredDay
+                  ? formatHoveredDay(hoveredDay)
+                  : `${displayRangeStart} → ${displayRangeEnd} · 活跃 ${totalActiveDays} 天`}
               </span>
               <div className="flex items-center gap-1">
                 <span>少</span>
-                {["var(--hg-heat-0)", "var(--hg-heat-1)", "var(--hg-heat-2)", "var(--hg-heat-3)", "var(--hg-heat-4)"].map(color => (
-                  <span key={color} style={{ backgroundColor: color }} className="h-2.5 w-2.5 rounded-[3px]" />
+                {([0, 1, 2, 3, 4] as const).map(level => (
+                  <span
+                    key={level}
+                    style={{ backgroundColor: heatLevelBg[level] }}
+                    className="h-2.5 w-2.5 rounded-[3px]"
+                  />
                 ))}
                 <span>多</span>
               </div>
