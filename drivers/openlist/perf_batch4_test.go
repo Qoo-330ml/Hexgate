@@ -63,9 +63,9 @@ func TestOpenListExportTreeEntriesConcurrentDeterministicAndCache(t *testing.T) 
 				"code":    200,
 				"message": "success",
 				"data": map[string]any{
-					"name":   "movie.mkv",
-					"size":   2048,
-					"is_dir": false,
+					"name":    "movie.mkv",
+					"size":    2048,
+					"is_dir":  false,
 					"raw_url": "https://cdn.example/" + p,
 				},
 			})

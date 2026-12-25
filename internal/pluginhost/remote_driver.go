@@ -46,7 +46,7 @@ type RemoteVFSDriver struct {
 	intervalLimiter *IntervalLimiter
 	concSem         chan struct{}
 	// streamSem 专供高优先级 302 播放取链使用，与长耗时上传/目录导出隔离，避免播放被后台任务饿死。
-	streamSem       chan struct{}
+	streamSem chan struct{}
 
 	syncMu       sync.Mutex
 	syncedBootID string
