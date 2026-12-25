@@ -165,16 +165,16 @@ const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
 }) {
   const weekdays = ["一", "二", "三", "四", "五", "六", "日"]
   const [hoveredDay, setHoveredDay] = useState<PlaybackCalendarDay | null>(null)
+  const todayKey = new Date().toLocaleDateString("sv-SE")
   const weeks = takeRecentPlaybackHeatmapWeeks(data?.weeks ?? [])
   const dailyCounts = aggregatePlaybackCountsByDate(data?.points ?? [])
-  const months = buildPlaybackCalendarMonths(weeks, dailyCounts, 3)
+  const months = buildPlaybackCalendarMonths(weeks, dailyCounts, 3, todayKey)
   const totalPlays = months.reduce((sum, month) => sum + month.total, 0)
   const totalActiveDays = months.reduce((sum, month) => sum + month.activeDays, 0)
   const maxCount = Math.max(
     0,
     ...months.flatMap(month => month.days.filter(day => day.inRange).map(day => day.count)),
   )
-  const todayKey = new Date().toLocaleDateString("sv-SE")
   const displayRangeStart =
     months[0]?.days.find(day => day.inRange)?.date ?? weeks[0]?.start_date ?? ""
   const displayRangeEnd =
@@ -186,8 +186,11 @@ const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
     ""
 
   const formatHoveredDay = (day: PlaybackCalendarDay) => {
-    const parsed = new Date(`${day.date}T00:00:00`)
-    const dow = Number.isNaN(parsed.getTime()) ? "" : `（周${weekdays[(parsed.getDay() + 6) % 7]}）`
+    const [year, month, dom] = day.date.split("-").map(Number)
+    const parsed = Number.isInteger(year) && Number.isInteger(month) && Number.isInteger(dom)
+      ? new Date(Date.UTC(year, month - 1, dom))
+      : null
+    const dow = parsed ? `（周${weekdays[(parsed.getUTCDay() + 6) % 7]}）` : ""
     return `${day.date}${dow} · ${day.count} 次播放`
   }
 
@@ -264,7 +267,13 @@ const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
                               isToday &&
                                 "ring-1.5 ring-primary ring-offset-1 ring-offset-secondary dark:ring-offset-[#111113]",
                             )}
-                            title={day.inRange ? `${day.date}：${day.count} 次播放` : `${day.date}（统计区间外）`}
+                            title={
+                              day.inRange
+                                ? `${day.date}：${day.count} 次播放`
+                                : day.date > todayKey
+                                  ? `${day.date}（尚未到来）`
+                                  : `${day.date}（统计区间外）`
+                            }
                           >
                             {day.dayOfMonth}
                           </button>

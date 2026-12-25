@@ -60,10 +60,23 @@ export function buildPlaybackCalendarMonths(
   weeks: ReadonlyArray<PlaybackHeatmapWeekLike>,
   dailyCounts: ReadonlyMap<string, number>,
   maxMonths = 3,
+  referenceDate?: string,
 ): PlaybackCalendarMonth[] {
   if (weeks.length === 0 || maxMonths <= 0) return []
   const rangeStart = weeks[0].start_date
-  const rangeEnd = weeks[weeks.length - 1].end_date
+  const rawRangeEnd = weeks[weeks.length - 1].end_date
+  let rangeEnd = rawRangeEnd
+
+  if (referenceDate && parseDateParts(referenceDate) && referenceDate >= rangeStart && referenceDate < rawRangeEnd) {
+    let latestActiveDate = ""
+    for (const [date, count] of dailyCounts.entries()) {
+      if (count > 0 && date <= rawRangeEnd && date > latestActiveDate) {
+        latestActiveDate = date
+      }
+    }
+    rangeEnd = latestActiveDate > referenceDate ? latestActiveDate : referenceDate
+  }
+
   const startParts = parseDateParts(rangeStart)
   const endParts = parseDateParts(rangeEnd)
   if (!startParts || !endParts) return []
@@ -81,9 +94,9 @@ export function buildPlaybackCalendarMonths(
   }
 
   return coveredMonths.slice(-maxMonths).map(({ year, month }) => {
-    const firstDay = new Date(year, month - 1, 1)
-    const leadingEmptyDays = (firstDay.getDay() + 6) % 7
-    const daysInMonth = new Date(year, month, 0).getDate()
+    const firstDay = new Date(Date.UTC(year, month - 1, 1))
+    const leadingEmptyDays = (firstDay.getUTCDay() + 6) % 7
+    const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate()
     const days: PlaybackCalendarDay[] = []
     let total = 0
     let activeDays = 0

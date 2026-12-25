@@ -110,3 +110,68 @@ test("maps daily counts into five heat levels", () => {
   assert.equal(getPlaybackHeatLevel(20, 40), 3)
   assert.equal(getPlaybackHeatLevel(30, 40), 4)
 })
+
+test("handles leap years, non-leap years, and century rules accurately", () => {
+  const leap2028 = buildPlaybackCalendarMonths(
+    [{ start_date: "2028-02-01", end_date: "2028-02-29" }],
+    new Map([["2028-02-29", 7]]),
+    3,
+  )
+  assert.equal(leap2028[0].days.length, 29)
+  assert.equal(leap2028[0].leadingEmptyDays, 1) // 2028-02-01 is Tuesday
+  assert.equal(leap2028[0].days[28].date, "2028-02-29")
+  assert.equal(leap2028[0].days[28].count, 7)
+
+  const common2026 = buildPlaybackCalendarMonths(
+    [{ start_date: "2026-02-01", end_date: "2026-02-28" }],
+    new Map(),
+    3,
+  )
+  assert.equal(common2026[0].days.length, 28)
+  assert.equal(common2026[0].leadingEmptyDays, 6) // 2026-02-01 is Sunday
+
+  const centuryNonLeap2100 = buildPlaybackCalendarMonths(
+    [{ start_date: "2100-02-01", end_date: "2100-02-28" }],
+    new Map(),
+    3,
+  )
+  assert.equal(centuryNonLeap2100[0].days.length, 28)
+
+  const centuryLeap2400 = buildPlaybackCalendarMonths(
+    [{ start_date: "2400-02-01", end_date: "2400-02-29" }],
+    new Map(),
+    3,
+  )
+  assert.equal(centuryLeap2400[0].days.length, 29)
+})
+
+test("does not prematurely show an empty next month when the current week crosses a month boundary", () => {
+  const weeks = [
+    { start_date: "2026-10-12", end_date: "2026-10-18" },
+    { start_date: "2026-12-28", end_date: "2027-01-03" },
+  ]
+  const counts = new Map([["2026-12-29", 15]])
+
+  const months = buildPlaybackCalendarMonths(weeks, counts, 3, "2026-12-29")
+
+  assert.deepEqual(
+    months.map(m => m.key),
+    ["2026-10", "2026-11", "2026-12"],
+  )
+  assert.equal(months[2].days[28].inRange, true) // 2026-12-29
+  assert.equal(months[2].days[29].inRange, false) // 2026-12-30 (future)
+})
+
+test("preserves server-recorded counts ahead of browser referenceDate across timezones", () => {
+  const weeks = [
+    { start_date: "2026-10-12", end_date: "2026-10-18" },
+    { start_date: "2026-12-28", end_date: "2027-01-03" },
+  ]
+  const counts = new Map([["2026-12-30", 4]])
+
+  const months = buildPlaybackCalendarMonths(weeks, counts, 3, "2026-12-29")
+
+  assert.equal(months[2].days[29].date, "2026-12-30")
+  assert.equal(months[2].days[29].inRange, true)
+  assert.equal(months[2].days[29].count, 4)
+})
