@@ -168,6 +168,14 @@ impl InstantTransferManager {
         *self.routing.lock() = table;
     }
 
+    pub fn set_target_dir(&self, dir: impl Into<String>) {
+        let dir = dir.into();
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            *self.target_dir.lock() = trimmed.to_owned();
+        }
+    }
+
     pub fn mark_account_playing(&self, account_name: &str) {
         self.active_playback
             .insert(account_name.to_owned(), Instant::now());

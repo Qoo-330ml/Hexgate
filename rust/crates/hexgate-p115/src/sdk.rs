@@ -709,6 +709,61 @@ impl Pan115Client {
         })
     }
 
+    /// Fetch full file metadata (name, size, sha1, pick_code, parent_id, path) for a file ID (`GET /category/get`).
+    pub async fn get_file_stat(&self, file_id: &str) -> Result<VfsFile> {
+        let headers = self.auth_headers(None)?;
+        let resp = self
+            .http
+            .get(API_FILE_STAT)
+            .query(&[("aid", "1"), ("cid", file_id)])
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| HexError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let json: Value = resp
+            .json()
+            .await
+            .map_err(|e| HexError::Serialization(e.to_string()))?;
+        Self::check_http_and_json_status(status, &json)?;
+
+        let name = json_str(&json, &["file_name", "name"]).unwrap_or_default();
+        let mut parent_id = String::from("0");
+        let mut path_parts = Vec::new();
+        if let Some(arr) = json.get("paths").and_then(Value::as_array) {
+            for p in arr {
+                let cid = json_str(p, &["file_id", "cid"]).unwrap_or_default();
+                let pname = json_str(p, &["file_name", "name"]).unwrap_or_default();
+                if !cid.is_empty() && cid != "0" {
+                    parent_id = cid;
+                }
+                if !pname.is_empty() && pname != "根目录" {
+                    path_parts.push(pname);
+                }
+            }
+        }
+        if !name.is_empty() {
+            path_parts.push(name.clone());
+        }
+        let path = if path_parts.is_empty() {
+            String::new()
+        } else {
+            format!("/{}", path_parts.join("/"))
+        };
+        let is_dir = json_str(&json, &["file_category"]).as_deref() == Some("0");
+        Ok(VfsFile {
+            id: json_str(&json, &["file_id", "cid"]).unwrap_or_else(|| file_id.to_owned()),
+            parent_id,
+            name,
+            path,
+            size: json_i64(&json, &["size_byte", "file_size", "size"]).unwrap_or(0),
+            is_dir,
+            pick_code: json_str(&json, &["pick_code", "pickcode"]).unwrap_or_default(),
+            sha1: json_str(&json, &["sha1"]).unwrap_or_default(),
+            ..Default::default()
+        })
+    }
+
     /// Full-account incremental change stream (`GET /behavior/detail`, up to 500/page).
     pub async fn get_behavior_detail(&self, offset: usize, limit: usize) -> Result<Vec<BehaviorEvent>> {
         let eff_limit = limit.clamp(1, 500);
@@ -1338,6 +1393,109 @@ impl Pan115Client {
             "{MD5_SALT}{file_id}{file_size}{sign_key}{sign_val}{uid_str}{timestamp}{uid_md5}{app_ver}"
         );
         hex::encode(Md5::digest(raw.as_bytes()))
+    }
+
+    /// Execute a single-shot 115 v4.0 ECDH-encrypted `initupload.php` call with explicit
+    /// `(sign_key, sign_val)` (used by cross-account InstantTransfer `status=7` handshake).
+    pub async fn rapid_upload_init_single(
+        &self,
+        file_size: u64,
+        file_name: &str,
+        dir_id: &str,
+        sha1_hex: &str,
+        sign_key: &str,
+        sign_val: &str,
+    ) -> Result<UploadInitResult> {
+        let (user_id, user_key, size_limit) = self.ensure_upload_meta().await?;
+        if size_limit > 0 && file_size > size_limit {
+            return Err(HexError::InvalidInput(format!(
+                "file size {file_size} exceeds 115 upload limit {size_limit}"
+            )));
+        }
+
+        let cipher = EcdhCipher::new()?;
+        let target = format!("U_1_{dir_id}");
+        let file_size_str = file_size.to_string();
+        let app_ver = self.app_ver.read().clone();
+        let sig = Self::generate_upload_signature(user_id, &user_key, sha1_hex, &target);
+
+        let t = now_millis();
+        let t_str = t.to_string();
+        let k_ec = cipher.encode_token(t);
+        let token = Self::generate_upload_token(
+            user_id,
+            sha1_hex,
+            &t_str,
+            &file_size_str,
+            sign_key,
+            sign_val,
+            &app_ver,
+        );
+
+        let mut pairs = vec![
+            ("appid", "0".to_owned()),
+            ("appversion", app_ver),
+            ("userid", user_id.to_string()),
+            ("filename", file_name.to_owned()),
+            ("filesize", file_size_str),
+            ("fileid", sha1_hex.to_owned()),
+            ("target", target),
+            ("sig", sig),
+            ("topupload", "true".to_owned()),
+            ("t", t_str),
+            ("token", token),
+        ];
+        if !sign_key.is_empty() && !sign_val.is_empty() {
+            pairs.push(("sign_key", sign_key.to_owned()));
+            pairs.push(("sign_val", sign_val.to_owned()));
+        }
+        let form_encoded = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .finish();
+        let encrypted_body = cipher.encrypt(form_encoded.as_bytes())?;
+
+        let mut headers = self.auth_headers(None)?;
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+
+        let resp = self
+            .http
+            .post(API_UPLOAD_INIT)
+            .query(&[("k_ec", k_ec)])
+            .headers(headers)
+            .body(encrypted_body)
+            .send()
+            .await
+            .map_err(|e| HexError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let raw_bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| HexError::Network(e.to_string()))?;
+        if status >= 400 {
+            return Err(HexError::Upstream {
+                code: status as i64,
+                message: format!("initupload HTTP {status}"),
+            });
+        }
+
+        let decrypted = cipher.decrypt(&raw_bytes)?;
+        let json: Value = serde_json::from_slice(&decrypted)
+            .map_err(|e| HexError::Serialization(e.to_string()))?;
+
+        let init_status = json_i64(&json, &["status"]).unwrap_or(0) as i32;
+        let resp_sign_key = json_str(&json, &["sign_key"]).unwrap_or_default();
+        let resp_sign_check = json_str(&json, &["sign_check"]).unwrap_or_default();
+
+        Ok(UploadInitResult {
+            status: init_status,
+            pick_code: json_str(&json, &["pickcode", "pick_code"]).unwrap_or_default(),
+            sign_key: resp_sign_key,
+            sign_check: resp_sign_check,
+            oss_params: None,
+        })
     }
 
     /// Execute 115 v4.0 ECDH-encrypted rapid upload (`initupload.php`), handling status=7 range SHA1 challenges.

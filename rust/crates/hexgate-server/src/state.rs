@@ -117,6 +117,11 @@ impl AppState {
             api_qps: cfg.cookies.qps,
             download_qps: cfg.cookies.download_qps,
             proxy,
+            coplay_copy_enabled: cfg.cookies.coplay_copy_enabled,
+            coplay_copy_dir: cfg.cookies.coplay_copy_dir.clone(),
+            coplay_session_ttl_secs: cfg.cookies.coplay_session_ttl,
+            transfer_mode: cfg.cookies.transfer_mode.clone(),
+            instant_transfer_dir: cfg.cookies.instant_transfer_dir.clone(),
             entries,
         };
 

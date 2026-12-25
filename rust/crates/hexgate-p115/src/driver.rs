@@ -1,21 +1,193 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
 use hexgate_core::budget::{AccountBudgetRegistry, ApiPacer, RequestPriority};
 use hexgate_core::path_utils::{join_cloud_path, normalize_cloud_path};
 use hexgate_core::vfs::{BehaviorEvent, DownloadInfo, SpaceInfo, StorageDriver, UploadOutcome, VfsFile, VfsKind};
-use hexgate_core::{HexError, Result};
+use hexgate_core::{pick_code_to_id_string, HexError, Result};
+use parking_lot::Mutex;
 
-use crate::sdk::{DownFolderItem, MAX_DIR_PAGE_LIMIT, Pan115Client};
+use crate::sdk::{DownFolderItem, Pan115Client, UploadInitResult, MAX_DIR_PAGE_LIMIT};
+
+const ANDROID_FALLBACK_FAILURE_THRESHOLD: u32 = 3;
+const ANDROID_FALLBACK_COOLDOWN: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy)]
+struct AndroidAttempt {
+    probe: bool,
+    prev_open_until: Option<Instant>,
+    prev_failures: u32,
+    probe_open_until: Option<Instant>,
+}
+
+/// Per-account circuit breaker for the 115 Android download endpoint
+/// (1:1 port of Go `drivers/115/internal/p115/download_fallback.go`).
+#[derive(Debug, Default)]
+pub struct AndroidApiHealth {
+    state: Mutex<AndroidHealthState>,
+}
+
+#[derive(Debug, Default)]
+struct AndroidHealthState {
+    failures: u32,
+    open_until: Option<Instant>,
+}
+
+impl AndroidApiHealth {
+    fn allow_android(&self, now: Instant) -> (AndroidAttempt, bool) {
+        let mut st = self.state.lock();
+        let Some(open_until) = st.open_until else {
+            return (
+                AndroidAttempt {
+                    probe: false,
+                    prev_open_until: None,
+                    prev_failures: st.failures,
+                    probe_open_until: None,
+                },
+                true,
+            );
+        };
+        if now < open_until {
+            return (
+                AndroidAttempt {
+                    probe: false,
+                    prev_open_until: Some(open_until),
+                    prev_failures: st.failures,
+                    probe_open_until: None,
+                },
+                false,
+            );
+        }
+        // Cooldown elapsed: temporarily extend window so only one half-open probe runs.
+        let probe_until = now + ANDROID_FALLBACK_COOLDOWN;
+        let attempt = AndroidAttempt {
+            probe: true,
+            prev_open_until: Some(open_until),
+            prev_failures: st.failures,
+            probe_open_until: Some(probe_until),
+        };
+        st.open_until = Some(probe_until);
+        (attempt, true)
+    }
+
+    fn rollback_probe(&self, attempt: AndroidAttempt) {
+        if !attempt.probe {
+            return;
+        }
+        let mut st = self.state.lock();
+        if st.open_until == attempt.probe_open_until && st.failures == attempt.prev_failures {
+            st.open_until = attempt.prev_open_until;
+        }
+    }
+
+    fn record_success(&self) -> bool {
+        let mut st = self.state.lock();
+        let recovered = st.open_until.is_some();
+        st.failures = 0;
+        st.open_until = None;
+        recovered
+    }
+
+    fn record_failure(&self, now: Instant) -> bool {
+        let mut st = self.state.lock();
+        st.failures = st.failures.saturating_add(1);
+        if st.failures >= ANDROID_FALLBACK_FAILURE_THRESHOLD {
+            st.open_until = Some(now + ANDROID_FALLBACK_COOLDOWN);
+            return true;
+        }
+        false
+    }
+
+    pub fn is_circuit_open(&self, now: Instant) -> bool {
+        let st = self.state.lock();
+        st.open_until.is_some_and(|until| now < until)
+    }
+}
+
+pub fn is_115_security_or_rate_limit(err: &HexError) -> bool {
+    if err.is_rate_limited_or_risk()
+        || matches!(
+            err,
+            HexError::RateLimitCooldown { .. } | HexError::DailyBudgetExceeded { .. }
+        )
+    {
+        return true;
+    }
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    msg.contains("访问的URL可能对网站造成安全威胁")
+        || msg.contains("访问被阻断")
+        || lower.contains("risk blocked")
+        || msg.contains("请求过于频繁")
+        || msg.contains("频率限制")
+        || msg.contains("限流")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+}
+
+/// Errors that will fail identically on Chrome (credential invalidation, deleted/missing file,
+/// directory download) — never fallback to Chrome and never trip the Android circuit breaker.
+pub fn is_115_account_or_file_fatal(err: &HexError) -> bool {
+    if matches!(err, HexError::InvalidInput(_)) {
+        return true;
+    }
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if matches!(err, HexError::NotFound(_)) {
+        // Empty URL returned by Android endpoint is degradable; missing/deleted file is fatal.
+        return !lower.contains("android download url empty")
+            && !lower.contains("missing encrypted data");
+    }
+    if matches!(err, HexError::Auth(_)) {
+        // Explicit fatal login/session errors (99 / 990001 / bad cookie) do not fallback;
+        // broad HTTP 401/403 cookie-uncertain hints may still work on Chrome without tripping breaker.
+        return !is_115_cookie_uncertain(err);
+    }
+    if let HexError::Upstream { code, .. } = err
+        && matches!(code, 99 | 990001 | 50003 | 50028)
+    {
+        return true;
+    }
+    msg.contains("凭据失效")
+        || msg.contains("未登录")
+        || msg.contains("请重新登录")
+        || msg.contains("文件不存在")
+        || lower.contains("bad cookie")
+        || lower.contains("credential invalid")
+        || lower.contains("session exited")
+        || lower.contains("pick_code not exist")
+        || lower.contains("download directory")
+}
+
+/// Broad cookie/401/403 error that may be endpoint-specific: allow Chrome fallback,
+/// but do NOT count against Android circuit breaker health.
+pub fn is_115_cookie_uncertain(err: &HexError) -> bool {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    let is_fatal_session = msg.contains("990001")
+        || msg.contains("凭据失效")
+        || msg.contains("未登录")
+        || msg.contains("请重新登录")
+        || lower.contains("bad cookie")
+        || lower.contains("credential invalid")
+        || lower.contains("session exited");
+    if is_fatal_session {
+        return false;
+    }
+    matches!(err, HexError::Auth(_))
+        && (lower.contains("cookie") || lower.contains("401") || lower.contains("403"))
+}
 
 /// High-level 115 driver wrapping `Pan115Client` with:
 /// - Lock-free `DashMap` path -> CID and dirID -> PickCode caches
 /// - QPS pacer + daily budget & 405/429 risk cooldown enforcement
 /// - Minimal-request flat tree scanner (`downfolders` + `show_dir=0&limit=1150`)
-/// - Automatic Chrome -> Android fallback on download resolution
+/// - Android-primary -> Chrome-fallback download resolution with 60s circuit breaker & risk guard
 #[derive(Clone)]
 pub struct Driver115 {
     account_name: String,
@@ -26,6 +198,7 @@ pub struct Driver115 {
     download_pacer: ApiPacer,
     dir_cache: Arc<DashMap<String, String>>,
     dir_pickcode_cache: Arc<DashMap<String, String>>,
+    android_health: Arc<AndroidApiHealth>,
 }
 
 impl Driver115 {
@@ -63,7 +236,91 @@ impl Driver115 {
             download_pacer: ApiPacer::new(download_qps),
             dir_cache,
             dir_pickcode_cache: Arc::new(DashMap::new()),
+            android_health: Arc::new(AndroidApiHealth::default()),
         })
+    }
+
+    pub fn android_health(&self) -> &AndroidApiHealth {
+        &self.android_health
+    }
+
+    /// Fetch full file metadata (including `size` and `sha1`) from a 115 pick_code via `pick_code_to_id`.
+    pub async fn get_file_info_by_pick_code(&self, pick_code: &str) -> Result<VfsFile> {
+        let fid = pick_code_to_id_string(pick_code)
+            .ok_or_else(|| HexError::InvalidInput(format!("invalid 115 pick_code: {pick_code}")))?;
+        self.pace_and_charge(RequestPriority::Foreground, false).await?;
+        let mut file = self.handle_upstream_error(self.client.get_file_stat(&fid).await)?;
+        if file.pick_code.is_empty() {
+            file.pick_code = pick_code.to_owned();
+        }
+        Ok(file)
+    }
+
+    /// Single-shot rapid upload attempt with explicit range-challenge `(sign_key, sign_val)`.
+    pub async fn rapid_upload_single(
+        &self,
+        file_size: u64,
+        file_name: &str,
+        dir_id: &str,
+        sha1_hex: &str,
+        sign_key: &str,
+        sign_val: &str,
+    ) -> Result<UploadInitResult> {
+        self.pace_and_charge(RequestPriority::Foreground, false).await?;
+        self.handle_upstream_error(
+            self.client
+                .rapid_upload_init_single(file_size, file_name, dir_id, sha1_hex, sign_key, sign_val)
+                .await,
+        )
+    }
+
+    /// Core Android-primary -> Chrome-fallback download resolver with 60s circuit breaker
+    /// and strict non-fallback guards for risk/rate-limit/fatal account or file errors.
+    pub async fn fetch_download_with_fallback<FA, FutA, FC, FutC>(
+        health: &AndroidApiHealth,
+        now: Instant,
+        android_fetch: FA,
+        chrome_fetch: FC,
+    ) -> Result<DownloadInfo>
+    where
+        FA: FnOnce() -> FutA,
+        FutA: Future<Output = Result<DownloadInfo>>,
+        FC: FnOnce() -> FutC,
+        FutC: Future<Output = Result<DownloadInfo>>,
+    {
+        let (attempt, allowed) = health.allow_android(now);
+        if !allowed {
+            return chrome_fetch().await;
+        }
+
+        match android_fetch().await {
+            Ok(info) if !info.url.trim().is_empty() => {
+                health.record_success();
+                Ok(info)
+            }
+            Ok(_) => {
+                health.record_failure(now);
+                chrome_fetch().await
+            }
+            Err(android_err) => {
+                if is_115_security_or_rate_limit(&android_err)
+                    || is_115_account_or_file_fatal(&android_err)
+                {
+                    health.rollback_probe(attempt);
+                    return Err(android_err);
+                }
+                if is_115_cookie_uncertain(&android_err) {
+                    health.rollback_probe(attempt);
+                } else {
+                    health.record_failure(now);
+                }
+                chrome_fetch().await.map_err(|chrome_err| {
+                    HexError::Other(format!(
+                        "android downurl failed ({android_err}); chrome fallback failed ({chrome_err})"
+                    ))
+                })
+            }
+        }
     }
 
     pub fn client(&self) -> &Pan115Client {
@@ -306,30 +563,30 @@ impl StorageDriver for Driver115 {
     }
 
     async fn resolve_download(&self, pick_code: &str, user_agent: &str) -> Result<DownloadInfo> {
-        self.pace_and_charge(RequestPriority::Foreground, true).await?;
-        match self.client.download_with_ua(pick_code, user_agent).await {
-            Ok(info) => Ok(info),
-            Err(primary_err) => {
-                if primary_err.is_rate_limited_or_risk() {
-                    self.budgets.record_rate_limit(&self.quota_key);
-                }
-                if primary_err.is_auth() {
-                    return Err(primary_err);
-                }
-                // Automatic Android API fallback matching Hexgate's `download_fallback.go`
+        let now = Instant::now();
+        let res = Self::fetch_download_with_fallback(
+            &self.android_health,
+            now,
+            || async {
                 self.pace_and_charge(RequestPriority::Foreground, true).await?;
                 self.handle_upstream_error(
                     self.client
                         .download_with_ua_android(pick_code, user_agent)
                         .await,
                 )
-                .map_err(|fallback_err| {
-                    HexError::Other(format!(
-                        "chrome downurl failed ({primary_err}); android fallback failed ({fallback_err})"
-                    ))
-                })
-            }
+            },
+            || async {
+                self.pace_and_charge(RequestPriority::Foreground, true).await?;
+                self.handle_upstream_error(self.client.download_with_ua(pick_code, user_agent).await)
+            },
+        )
+        .await;
+        if let Err(ref e) = res
+            && is_115_security_or_rate_limit(e)
+        {
+            self.budgets.record_rate_limit(&self.quota_key);
         }
+        res
     }
 
     async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {
@@ -445,5 +702,126 @@ mod tests {
         assert_eq!(map.get("1").map(String::as_str), Some("/媒体库"));
         assert_eq!(map.get("10").map(String::as_str), Some("/媒体库/Movies"));
         assert_eq!(map.get("30").map(String::as_str), Some("/媒体库/Movies/2025/Sci-Fi"));
+    }
+
+    fn ok_download(url: &str) -> DownloadInfo {
+        DownloadInfo {
+            url: url.to_owned(),
+            file_name: "movie.mkv".into(),
+            file_size: 1024,
+            pick_code: "pc1".into(),
+            headers: HashMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn download_uses_android_primary_without_hitting_chrome() {
+        let health = AndroidApiHealth::default();
+        let chrome_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cc = chrome_calls.clone();
+
+        let res = Driver115::fetch_download_with_fallback(
+            &health,
+            Instant::now(),
+            || async { Ok(ok_download("https://cdn.example/android.mkv")) },
+            || async move {
+                cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(ok_download("https://cdn.example/chrome.mkv"))
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.url, "https://cdn.example/android.mkv");
+        assert_eq!(chrome_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn risk_rate_limit_and_fatal_errors_never_fallback_or_trip_circuit() {
+        let health = AndroidApiHealth::default();
+        let now = Instant::now();
+        let fatal_cases = vec![
+            HexError::RiskBlocked("访问被阻断".into()),
+            HexError::RateLimited("请求过于频繁".into()),
+            HexError::Auth("请重新登录 990001".into()),
+            HexError::NotFound("file deleted".into()),
+        ];
+
+        for err in fatal_cases {
+            let chrome_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let cc = chrome_calls.clone();
+            let out = Driver115::fetch_download_with_fallback(
+                &health,
+                now,
+                || async { Err(err) },
+                || async move {
+                    cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(ok_download("https://cdn.example/should-not-run.mkv"))
+                },
+            )
+            .await;
+            assert!(out.is_err());
+            assert_eq!(chrome_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(!health.is_circuit_open(now));
+        }
+    }
+
+    #[tokio::test]
+    async fn circuit_trips_after_three_failures_and_half_open_probe_rolls_back_on_risk() {
+        let health = AndroidApiHealth::default();
+        let t0 = Instant::now();
+
+        for _ in 0..3 {
+            let res = Driver115::fetch_download_with_fallback(
+                &health,
+                t0,
+                || async { Err(HexError::Network("timeout".into())) },
+                || async { Ok(ok_download("https://cdn.example/chrome.mkv")) },
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.url, "https://cdn.example/chrome.mkv");
+        }
+        assert!(health.is_circuit_open(t0));
+
+        // While open, Android must be skipped completely.
+        let android_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ac = android_calls.clone();
+        let _ = Driver115::fetch_download_with_fallback(
+            &health,
+            t0 + Duration::from_secs(10),
+            || async move {
+                ac.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(ok_download("https://cdn.example/android.mkv"))
+            },
+            || async { Ok(ok_download("https://cdn.example/chrome.mkv")) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(android_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // After cooldown, probe interrupted by rate-limit must roll back without locking another 60s.
+        let t_probe = t0 + ANDROID_FALLBACK_COOLDOWN + Duration::from_secs(1);
+        let err = Driver115::fetch_download_with_fallback(
+            &health,
+            t_probe,
+            || async { Err(HexError::RateLimited("too many requests".into())) },
+            || async { Ok(ok_download("https://cdn.example/chrome.mkv")) },
+        )
+        .await;
+        assert!(err.is_err());
+        assert!(!health.is_circuit_open(t_probe));
+
+        // Next probe succeeds and closes circuit cleanly.
+        let ok = Driver115::fetch_download_with_fallback(
+            &health,
+            t_probe,
+            || async { Ok(ok_download("https://cdn.example/android-back.mkv")) },
+            || async { Ok(ok_download("https://cdn.example/chrome.mkv")) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.url, "https://cdn.example/android-back.mkv");
+        assert!(!health.is_circuit_open(t_probe));
     }
 }
