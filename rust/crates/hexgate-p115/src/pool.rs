@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use url::Url;
 
+use crate::coplay::CoPlayManager;
 use crate::driver::Driver115;
+use crate::instant_transfer::{GuestAccountSpec, GuestRoutingTable, InstantTransferManager};
 
 const MAX_CACHE_ENTRIES: usize = 4096;
 const MIN_CACHE_TTL: Duration = Duration::from_secs(10);
@@ -90,6 +92,8 @@ pub struct Pool115 {
     sticky_map: Arc<DashMap<String, StickyBinding>>,
     url_cache: Arc<DashMap<String, CachedDownload>>,
     inflight: Arc<DashMap<String, broadcast::Sender<std::result::Result<StreamResolution, String>>>>,
+    coplay: CoPlayManager,
+    instant_transfer: InstantTransferManager,
     budgets: AccountBudgetRegistry,
 }
 
@@ -103,8 +107,18 @@ impl Pool115 {
             sticky_map: Arc::new(DashMap::new()),
             url_cache: Arc::new(DashMap::new()),
             inflight: Arc::new(DashMap::new()),
+            coplay: CoPlayManager::default(),
+            instant_transfer: InstantTransferManager::default(),
             budgets,
         }
+    }
+
+    pub fn coplay(&self) -> &CoPlayManager {
+        &self.coplay
+    }
+
+    pub fn instant_transfer(&self) -> &InstantTransferManager {
+        &self.instant_transfer
     }
 
     /// Hot-reload pool entries from config; clears stale sticky/URL caches automatically.
@@ -131,6 +145,20 @@ impl Pool115 {
             }));
         }
         let count = next.len();
+        let public_guests: Vec<GuestAccountSpec> = next
+            .iter()
+            .filter(|e| e.is_guest)
+            .map(|e| GuestAccountSpec {
+                name: e.name.clone(),
+                account_key: e.name.clone(),
+                vip_expire_at: None,
+                enabled: true,
+            })
+            .collect();
+        self.instant_transfer.update_routing(GuestRoutingTable {
+            public_guests,
+            ..Default::default()
+        });
         *self.entries.write() = next;
         *self.sticky_ttl.write() = Duration::from_secs(cfg.sticky_ttl_secs.max(60));
         *self.default_cache_ttl.write() = Duration::from_secs(cfg.cache_ttl_secs.max(30));
@@ -161,6 +189,8 @@ impl Pool115 {
     pub fn invalidate_all(&self) {
         self.url_cache.clear();
         self.sticky_map.clear();
+        self.coplay.clear_caches();
+        self.instant_transfer.invalidate_cache();
     }
 
     pub fn stats(&self) -> PoolCacheStats {
