@@ -1598,6 +1598,7 @@ func (s *Service) tryAutoRelinkShare(ctx context.Context, sub *database.Subscrip
 			candIn := matcher.CandidateInput{
 				SourceKind: it.SourceKind,
 				Provider:   it.Provider,
+				Category:   it.Category,
 				Title:      it.Title,
 				Subtitle:   it.Subtitle,
 				TMDBID:     it.TMDBID,
@@ -1955,6 +1956,13 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 	observedEvidence := map[int]episodeEvidenceMax{}
 	detailHydrations := 0
 	const maxDetailHydrationsPerEval = 3
+	nowEval := s.now()
+	seasonAirYearForEv := map[int]int{}
+	for _, ms := range seasons {
+		if y := parseAirYear(ms.AirDate); y > 0 && seasonAirYearForEv[ms.SeasonNumber] == 0 {
+			seasonAirYearForEv[ms.SeasonNumber] = y
+		}
+	}
 	for idx := range candidates {
 		cand := candidates[idx]
 		if _, bl := blacklistedFPs[cand.Fingerprint]; bl {
@@ -1963,6 +1971,7 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 		candIn := matcher.CandidateInput{
 			SourceKind:     cand.SourceKind,
 			Provider:       cand.Provider,
+			Category:       cand.Category,
 			Title:          cand.Title,
 			Subtitle:       cand.Subtitle,
 			IMDbID:         cand.IMDbID,
@@ -1980,23 +1989,33 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 		}
 
 		// Accumulate highest observed episode per season in memory; flush once after the loop.
+		// Guard against older remakes / mismatched season years polluting episode_evidence_json.
 		if media.Kind == "tv" {
 			sn := parsed.Season
 			if sn <= 0 {
 				sn = 1
 			}
-			maxEp := parsed.MaxEpisodeHint
-			for _, ep := range parsed.Episodes {
-				if ep > maxEp {
-					maxEp = ep
-				}
+			evYearFloor := seasonAirYearForEv[sn]
+			if sn > 1 && seasonAirYearForEv[1] > 0 && (evYearFloor == 0 || seasonAirYearForEv[1] < evYearFloor) {
+				evYearFloor = seasonAirYearForEv[1]
 			}
-			if maxEp > observedEvidence[sn].maxEp {
-				observedEvidence[sn] = episodeEvidenceMax{maxEp: maxEp, title: cand.Title}
+			if evYearFloor == 0 {
+				evYearFloor = media.Year
+			}
+			if parsed.Year == 0 || evYearFloor == 0 || parsed.Year >= evYearFloor-1 {
+				maxEp := parsed.MaxEpisodeHint
+				for _, ep := range parsed.Episodes {
+					if ep > maxEp {
+						maxEp = ep
+					}
+				}
+				if maxEp > observedEvidence[sn].maxEp {
+					observedEvidence[sn] = episodeEvidenceMax{maxEp: maxEp, title: cand.Title}
+				}
 			}
 		}
 
-		units := matchCandidateToPendingUnits(media.Kind, cand, parsed, idMatch, seasons, pending)
+		units := matchCandidateToPendingUnitsAt(nowEval, media.Kind, media.Year, cand, parsed, idMatch, seasons, pending)
 		if len(units) == 0 {
 			continue
 		}
@@ -4077,8 +4096,26 @@ func parseAirYear(airDate string) int {
 	return y
 }
 
+// seasonPackFutureAirLeadDays limits how far into the future an implicit season pack
+// (with no explicit episode list) may claim unaired episodes, allowing early VIP drops
+// while preventing season packs from grabbing episodes airing months later.
+const seasonPackFutureAirLeadDays = 7
+
 func matchCandidateToPendingUnits(
 	kind string,
+	cand database.ResourceCandidate,
+	parsed matcher.ParsedCandidate,
+	idMatch matcher.IdentityMatch,
+	seasons []database.MediaSeason,
+	pending []database.SubscriptionWantedItem,
+) []database.SubscriptionWantedItem {
+	return matchCandidateToPendingUnitsAt(time.Time{}, kind, 0, cand, parsed, idMatch, seasons, pending)
+}
+
+func matchCandidateToPendingUnitsAt(
+	now time.Time,
+	kind string,
+	mediaYear int,
 	cand database.ResourceCandidate,
 	parsed matcher.ParsedCandidate,
 	idMatch matcher.IdentityMatch,
@@ -4094,21 +4131,47 @@ func matchCandidateToPendingUnits(
 	}
 
 	seasonAirYear := map[int]int{}
+	seriesFloorYear := 0
+	recordFloor := func(y int) {
+		if y > 0 && (seriesFloorYear == 0 || y < seriesFloorYear) {
+			seriesFloorYear = y
+		}
+	}
+	if mediaYear > 0 {
+		recordFloor(mediaYear)
+	}
 	for _, ms := range seasons {
-		if y := parseAirYear(ms.AirDate); y > 0 && seasonAirYear[ms.SeasonNumber] == 0 {
-			seasonAirYear[ms.SeasonNumber] = y
+		if y := parseAirYear(ms.AirDate); y > 0 {
+			if seasonAirYear[ms.SeasonNumber] == 0 {
+				seasonAirYear[ms.SeasonNumber] = y
+			}
+			if ms.SeasonNumber > 0 {
+				recordFloor(y)
+			}
 		}
 	}
 	for _, w := range pending {
-		if y := parseAirYear(w.AirDate); y > 0 && seasonAirYear[w.SeasonNumber] == 0 {
-			seasonAirYear[w.SeasonNumber] = y
+		if y := parseAirYear(w.AirDate); y > 0 {
+			if seasonAirYear[w.SeasonNumber] == 0 {
+				seasonAirYear[w.SeasonNumber] = y
+			}
+			if w.SeasonNumber > 0 {
+				recordFloor(y)
+			}
 		}
 	}
 	s1Year := seasonAirYear[1]
+	if s1Year > 0 && (seriesFloorYear == 0 || s1Year < seriesFloorYear) {
+		seriesFloorYear = s1Year
+	}
 	isCloudShare := strings.EqualFold(strings.TrimSpace(cand.SourceKind), "cloud_share")
 	isMultiFileOfflinePack := strings.EqualFold(strings.TrimSpace(cand.SourceKind), "ed2k") &&
 		(strings.Contains(strings.TrimSpace(cand.DownloadURL), "\n") || strings.Contains(strings.TrimSpace(cand.ED2K), "\n"))
 	isMultiFilePack := isCloudShare || isMultiFileOfflinePack
+	futurePackCutoff := ""
+	if !now.IsZero() {
+		futurePackCutoff = now.AddDate(0, 0, seasonPackFutureAirLeadDays).Format("2006-01-02")
+	}
 
 	var out []database.SubscriptionWantedItem
 	for _, w := range pending {
@@ -4119,13 +4182,13 @@ func matchCandidateToPendingUnits(
 		} else if candSeason > 0 && w.SeasonNumber != candSeason {
 			continue
 		}
+		targetYear := seasonAirYear[w.SeasonNumber]
 		if candSeason == 0 && !parsed.SeasonExplicit {
 			// Unmarked single-item releases default to Season 1 in PT/scene naming
 			// and must never match Season 0 (Specials); multi-file packs are filtered per-entry later.
 			if w.SeasonNumber == 0 && !isMultiFilePack {
 				continue
 			}
-			targetYear := seasonAirYear[w.SeasonNumber]
 			// A release dated strictly before the target season aired (allowing 1-year pre-air tolerance)
 			// cannot contain that later season (e.g., 2021 S01 BDRemux must never match 2026 S03).
 			if parsed.Year > 0 && targetYear > 0 && parsed.Year < targetYear-1 && !isMultiFileOfflinePack {
@@ -4144,6 +4207,18 @@ func matchCandidateToPendingUnits(
 					continue
 				}
 			}
+		} else if parsed.Year > 0 && !isMultiFileOfflinePack && !idMatch.ByExternalID {
+			// Even when SeasonExplicit is true (e.g. "S01 Complete"), a non-ID-matched release
+			// predating the series premiere by more than 1 year cannot belong to this show.
+			// Using seriesFloorYear (min of mediaYear and earliest season air year) preserves
+			// multi-year Season 1 shows and later seasons tagged with the series premiere year.
+			floorYear := seriesFloorYear
+			if floorYear == 0 {
+				floorYear = targetYear
+			}
+			if floorYear > 0 && parsed.Year < floorYear-1 {
+				continue
+			}
 		}
 		if len(parsed.Episodes) > 0 {
 			if sliceContainsInt(parsed.Episodes, w.EpisodeNumber) {
@@ -4151,8 +4226,14 @@ func matchCandidateToPendingUnits(
 			}
 			continue
 		}
-		// Season pack or whole-series cloud share (no explicit episode restriction): covers pending episodes in matching season.
+		// Season pack or whole-series cloud share (no explicit episode restriction): covers pending episodes
+		// in matching season, but never claims far-future unaired episodes beyond the lookahead window.
 		if parsed.IsSeasonPack || candSeason == w.SeasonNumber || candSeason == 0 {
+			if futurePackCutoff != "" {
+				if airStr := strings.TrimSpace(w.AirDate); len(airStr) == 10 && airStr > futurePackCutoff {
+					continue
+				}
+			}
 			out = append(out, w)
 		}
 	}

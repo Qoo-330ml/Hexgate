@@ -7,10 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
+	"github.com/Qoo-330ml/Hexgate/internal/subscription/matcher"
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
@@ -752,5 +754,217 @@ func TestPTDeliveryAcceptsFansubBracketedSeason3Episode14(t *testing.T) {
 	}, []database.SubscriptionWantedItem{*s2e14, *s3e14}, 3)
 	if len(idxs) != 1 || len(matched) != 1 || matched[0].SeasonNumber != 3 || matched[0].EpisodeNumber != 14 {
 		t.Fatalf("expected seasonHint=3 to match S03E14, got idxs=%v matched=%+v", idxs, matched)
+	}
+}
+
+func TestAnimeSubscriptionRejectsOlderLiveActionPackAndFarFutureEpisodes(t *testing.T) {
+	meta := &fakeMetaProvider{
+		details: map[int]*organizer.TMDBSubscriptionDetails{
+			297921: {
+				Kind:             "tv",
+				TMDBID:           297921,
+				Title:            "雪中悍刀行",
+				OriginalTitle:    "雪中悍刀行",
+				Year:             2026,
+				OriginalLanguage: "zh",
+				OriginCountries:  []string{"CN"},
+				GenreIDs:         []int{16, 10759, 18},
+				Status:           "Returning Series",
+				Aliases:          []string{"雪中悍刀行", "雪中悍刀行动画", "Warriors Brisk in Snow"},
+				Seasons: []organizer.TMDBSubscriptionSeason{
+					{
+						SeasonNumber: 1,
+						Name:         "第 1 季",
+						AirDate:      "2026-12-17",
+						EpisodeCount: 10,
+						Episodes: []organizer.TMDBSubscriptionEpisode{
+							{Number: 1, Name: "E1", AirDate: "2026-12-17"},
+							{Number: 2, Name: "E2", AirDate: "2026-12-17"},
+							{Number: 3, Name: "E3", AirDate: "2026-12-17"},
+							{Number: 4, Name: "E4", AirDate: "2026-12-17"},
+							{Number: 5, Name: "E5", AirDate: "2026-12-23"},
+							{Number: 6, Name: "E6", AirDate: "2026-12-30"},
+							{Number: 7, Name: "E7", AirDate: "2027-01-06"},
+							{Number: 8, Name: "E8", AirDate: "2027-01-13"},
+							{Number: 9, Name: "E9", AirDate: "2027-01-20"},
+							{Number: 10, Name: "E10", AirDate: "2027-01-27"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	svc, store := newTestService(t, meta)
+	now := time.Date(2026, 12, 23, 14, 0, 0, 0, time.UTC)
+	svc.SetNowFunc(func() time.Time { return now })
+
+	// E01-E04 are already in Emby.
+	for ep := 1; ep <= 4; ep++ {
+		_ = store.DB.Create(&database.EmbyShadowEpisode{
+			ItemID:        fmt.Sprintf("emby-xz-%d", ep),
+			SeriesID:      "emby-xz",
+			TMDBID:        297921,
+			SeasonNumber:  1,
+			EpisodeNumber: ep,
+			Path:          fmt.Sprintf("/strm/雪中悍刀行 (2026)/Season 1/S01E%02d.strm", ep),
+		}).Error
+	}
+
+	dlID := "qb-xz"
+	cfg := &gcfg.Config{
+		Organizer: gcfg.OrganizerConfig{TMDBAPIKey: "demo"},
+		Plugins: gcfg.PluginsConfig{
+			Instances: []gcfg.PluginInstance{
+				{ID: "openlist-main", Name: "OpenList", Type: "openlist", Enabled: true},
+				{ID: dlID, Name: "qB", Type: "qbittorrent", Category: "downloader", Enabled: true},
+			},
+		},
+		Subscription: gcfg.SubscriptionConfig{
+			Enabled:              true,
+			DefaultStorageID:     "openlist-main",
+			DefaultDownloaderID:  dlID,
+			DefaultDeliveryOrder: []string{"pt_upload"},
+		},
+	}
+	svc.cfgGetter = func() *gcfg.Config { return cfg }
+	dl := newFakeDownloaderCatalog()
+	dl.downloaders = []DownloaderInstanceDescriptor{{ID: dlID, Name: "qB XZ", PluginType: "qbittorrent"}}
+	svc.SetDownloaderCatalog(dl)
+	svc.SetDeliveryBackend(&fakeDeliveryBackend{provider: "openlist"})
+
+	rawLiveAction := buildTestTorrentRaw("Sword.Snow.Stride.2021.S01.Complete", []struct {
+		path   string
+		length int64
+	}{
+		{path: "Sword.Snow.Stride.2021.S01E05.2160p.WEB-DL.mkv", length: 4_000_000_000},
+		{path: "Sword.Snow.Stride.2021.S01E06.2160p.WEB-DL.mkv", length: 4_000_000_000},
+		{path: "Sword.Snow.Stride.2021.S01E07.2160p.WEB-DL.mkv", length: 4_000_000_000},
+	}, "audiences")
+	liveMeta, err := vfsplugin.ParseTorrentMeta(rawLiveAction)
+	if err != nil {
+		t.Fatalf("ParseTorrentMeta live: %v", err)
+	}
+
+	rawAnimeE05 := buildTestTorrentRaw("Warriors.Brisk.in.Snow.S01E05.2026.2160p.WEB-DL", []struct {
+		path   string
+		length int64
+	}{
+		{path: "Warriors.Brisk.in.Snow.S01E05.2026.2160p.TX.WEB-DL.H265-ADWeb.mkv", length: 1_500_000_000},
+	}, "audiences")
+	animeMeta, err := vfsplugin.ParseTorrentMeta(rawAnimeE05)
+	if err != nil {
+		t.Fatalf("ParseTorrentMeta anime: %v", err)
+	}
+
+	svc.SetSourceCatalog(&fakeSourceCatalog{
+		sources: []SourceInstanceDescriptor{{ID: "pt-audiences", Name: "Audiences", PluginType: "pt"}},
+		payload: func(_ context.Context, _ string, req vfsplugin.SourcePayloadRequest) (*vfsplugin.SourcePayloadResponse, error) {
+			if req.ExternalID == "6638" {
+				return &vfsplugin.SourcePayloadResponse{
+					Kind:       "torrent",
+					PayloadB64: base64.StdEncoding.EncodeToString(rawLiveAction),
+					InfoHash:   liveMeta.InfoHash,
+				}, nil
+			}
+			return &vfsplugin.SourcePayloadResponse{
+				Kind:       "torrent",
+				PayloadB64: base64.StdEncoding.EncodeToString(rawAnimeE05),
+				InfoHash:   animeMeta.InfoHash,
+			}, nil
+		},
+	})
+
+	detail, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind:          "tv",
+		TMDBID:        297921,
+		SelectionMode: "smart",
+		Seasons:       []int{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateSubscription: %v", err)
+	}
+
+	seed := 50
+	free := 0.0
+	_, err = svc.IngestSourceItems(context.Background(), "pt-audiences", []vfsplugin.SourceItem{
+		{
+			ExternalID:     "6638",
+			SourceKind:     "torrent",
+			Provider:       "audiences",
+			Title:          "Sword Snow Stride 2021 S01 Complete 2160p WEB-DL H265 10bit DV DDP-LeagueWEB",
+			Subtitle:       "国语 中字 完结 Dolby Vision 雪中悍刀行/雪中行 全38集 | 类型:剧情/武侠/古装 主演:张若昀/李庚希/胡军",
+			DownloadURL:    "https://audiences.me/download.php?id=6638",
+			IMDbID:         "tt12740306",
+			DoubanID:       "27034752",
+			Seeders:        &seed,
+			DownloadFactor: &free,
+		},
+		{
+			ExternalID:     "24532",
+			SourceKind:     "torrent",
+			Provider:       "audiences",
+			Title:          "Warriors Brisk in Snow S01E05 2026 2160p TX WEB-DL H265 DDP2.0-ADWeb",
+			Subtitle:       "官方 国语 中字 动画 [国创连载] 雪中悍刀行 第05集 | 类型：剧情 动作 动画 武侠 古装 | 主演：余昌宇 贺文潇",
+			DownloadURL:    "https://audiences.me/download.php?id=24532",
+			DoubanID:       "35170007",
+			Seeders:        &seed,
+			DownloadFactor: &free,
+		},
+	}, false)
+	if err != nil {
+		t.Fatalf("IngestSourceItems: %v", err)
+	}
+
+	rep, err := svc.SearchAndDispatchSubscription(context.Background(), detail.ID, true)
+	if err != nil {
+		t.Fatalf("SearchAndDispatchSubscription: %v", err)
+	}
+	if rep.DispatchedUnits != 1 || len(dl.submitCalls) != 1 {
+		t.Fatalf("expected only anime E05 dispatched (1 unit, 1 submit), got dispatched=%d submits=%d", rep.DispatchedUnits, len(dl.submitCalls))
+	}
+	if dl.submitCalls[0].InfoHash != animeMeta.InfoHash {
+		t.Fatalf("expected 2026 anime info_hash %s, got %s (live-action leaked!)", animeMeta.InfoHash, dl.submitCalls[0].InfoHash)
+	}
+
+	// Verify episode_evidence_json was NOT polluted by the 38-episode 2021 live-action drama.
+	subAfter, err := store.Subscriptions.GetSubscriptionByID(store.DB, detail.ID)
+	if err != nil {
+		t.Fatalf("GetSubscriptionByID: %v", err)
+	}
+	if ev := unmarshalEpisodeEvidence(subAfter.EpisodeEvidenceJSON); ev[1].SiteEpisode >= 38 {
+		t.Fatalf("episode_evidence_json polluted by 2021 live-action drama: %+v", ev)
+	}
+
+	// Verify matchCandidateToPendingUnitsAt directly:
+	// (a) explicit S01 2021 pack rejected against 2026 Season 1;
+	// (b) implicit 2026 S01 pack does not claim far-future episodes beyond the 7-day lookahead window.
+	seasons := []database.MediaSeason{{SeasonNumber: 1, AirDate: "2026-12-17", EpisodeCount: 10}}
+	pending := []database.SubscriptionWantedItem{
+		{ID: 1, Kind: "tv", SeasonNumber: 1, EpisodeNumber: 5, AirDate: "2026-12-23"},
+		{ID: 2, Kind: "tv", SeasonNumber: 1, EpisodeNumber: 6, AirDate: "2026-12-30"},
+		{ID: 3, Kind: "tv", SeasonNumber: 1, EpisodeNumber: 7, AirDate: "2027-01-06"},
+		{ID: 4, Kind: "tv", SeasonNumber: 1, EpisodeNumber: 10, AirDate: "2027-01-27"},
+	}
+	oldPackCand := database.ResourceCandidate{SourceKind: "torrent", Title: "Sword Snow Stride 2021 S01 Complete 2160p WEB-DL"}
+	oldPackParsed := matcher.ParseCandidate(matcher.CandidateInput{SourceKind: "torrent", Title: oldPackCand.Title})
+	if got := matchCandidateToPendingUnitsAt(now, "tv", 2026, oldPackCand, oldPackParsed, matcher.IdentityMatch{Matched: true}, seasons, pending); len(got) != 0 {
+		t.Fatalf("explicit S01 2021 pack must NOT match 2026 Season 1, got %+v", got)
+	}
+
+	pack2026Cand := database.ResourceCandidate{SourceKind: "torrent", Title: "Warriors Brisk in Snow 2026 S01 Complete 2160p WEB-DL"}
+	pack2026Parsed := matcher.ParseCandidate(matcher.CandidateInput{SourceKind: "torrent", Title: pack2026Cand.Title})
+	gotPack := matchCandidateToPendingUnitsAt(now, "tv", 2026, pack2026Cand, pack2026Parsed, matcher.IdentityMatch{Matched: true}, seasons, pending)
+	if len(gotPack) != 2 || gotPack[0].EpisodeNumber != 5 || gotPack[1].EpisodeNumber != 6 {
+		t.Fatalf("implicit 2026 season pack should only cover episodes within 7-day window (E05-E06), got %+v", gotPack)
+	}
+
+	// Verify inner torrent file year guard rejects 2021 files for a 2026 media item.
+	media2026 := &database.MediaItem{Kind: "tv", Year: 2026}
+	idxs, fileUnits := matchDownloaderFilesToWantedWithHint(media2026, []vfsplugin.DownloaderFile{
+		{Index: 0, Name: "Sword.Snow.Stride.2021.S01E05.2160p.WEB-DL.mkv", Size: 4_000_000_000},
+	}, pending, 1)
+	if len(idxs) != 0 || len(fileUnits) != 0 {
+		t.Fatalf("2021 inner torrent file must NOT match 2026 TV wanted item, got idxs=%v units=%+v", idxs, fileUnits)
 	}
 }

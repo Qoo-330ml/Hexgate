@@ -1204,6 +1204,7 @@ func (s *Service) startParallelTrialReplacement(ctx context.Context, oldAtt *dat
 		candIn := matcher.CandidateInput{
 			SourceKind:     cand.SourceKind,
 			Provider:       cand.Provider,
+			Category:       cand.Category,
 			Title:          cand.Title,
 			Subtitle:       cand.Subtitle,
 			IMDbID:         cand.IMDbID,
@@ -1219,7 +1220,7 @@ func (s *Service) startParallelTrialReplacement(ctx context.Context, oldAtt *dat
 		if !idMatch.Matched || idMatch.IDConflict {
 			continue
 		}
-		matched := matchCandidateToPendingUnits(media.Kind, cand, parsed, idMatch, seasons, units)
+		matched := matchCandidateToPendingUnitsAt(s.now(), media.Kind, media.Year, cand, parsed, idMatch, seasons, units)
 		if len(matched) < len(units) {
 			continue
 		}
@@ -1924,6 +1925,9 @@ func matchDownloaderFilesToWantedWithHint(media *database.MediaItem, files []vfs
 			continue
 		}
 		p := matcher.ParseCandidate(matcher.CandidateInput{Title: f.Name})
+		if media.Year > 0 && p.Year > 0 && p.Year < media.Year-1 {
+			continue
+		}
 		sn := p.Season
 		if !p.SeasonExplicit && sn <= 0 {
 			if seasonHint > 0 {

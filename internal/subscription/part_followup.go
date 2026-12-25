@@ -444,6 +444,7 @@ func (s *Service) evaluateEpisodePartFollowupWithOrder(
 		candIn := matcher.CandidateInput{
 			SourceKind:     cand.SourceKind,
 			Provider:       cand.Provider,
+			Category:       cand.Category,
 			Title:          cand.Title,
 			Subtitle:       cand.Subtitle,
 			IMDbID:         cand.IMDbID,

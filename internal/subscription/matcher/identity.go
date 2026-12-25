@@ -13,9 +13,11 @@ import (
 )
 
 const (
-	shortAliasMaxLen   = 3
-	movieYearTolerance = 1
-	minAliasCoverage   = 0.60
+	shortAliasMaxLen        = 3
+	movieYearTolerance      = 1
+	tvPremiereYearTolerance = 1
+	minAliasCoverage        = 0.60
+	tmdbGenreAnimation      = 16
 )
 
 var (
@@ -35,6 +37,13 @@ var (
 	completePackRE           = regexp.MustCompile(`(?i)(?:\bcomplete\b|全集|全季|合集|整季)`)
 	includesBonusPackRE      = regexp.MustCompile(`(?:含|附|带)\s*(?:未播|独家|精彩|完整)?\s*(?:加更|花絮|纯享|先导|特辑|衍生|番外|会员)(?:版|篇|集)?`)
 	subtitleParenAliasRE     = regexp.MustCompile(`[（(]([^()（）]{2,40})[)）]`)
+	nonVideoAudiobookRE      = regexp.MustCompile(`(?i)(?:\baudiobooks?\b|有声书|有声小说|广播剧|电子书|\bhdsab\b)`)
+	explicitAnimationTagRE   = regexp.MustCompile(`(?i)(?:国漫|国创|日漫|番剧|新番|动画版|动漫版|剧场版动画|动画片|动画电影|动漫|\banime\b|\banimation\b)`)
+	animationKeywordRE       = regexp.MustCompile(`动画`)
+	animationFalsePositiveRE = regexp.MustCompile(`动画(?:特效|改编|化|师|制作组)`)
+	explicitLiveActionTagRE  = regexp.MustCompile(`(?i)(?:真人版|真人剧|真人电影|\blive[\s-]?action\b|国产剧|国剧|陆剧|大陆剧|内地剧|古装剧|武侠剧|仙侠剧|都市剧|悬疑剧|韩剧|日剧|美剧|英剧|台剧|港剧|泰剧|电视剧|网剧|连续剧)`)
+	ptGenreFieldRE           = regexp.MustCompile(`类型\s*[:：]\s*([^|｜\n\[\]()（）]+)`)
+	ptGenreFieldStopRE       = regexp.MustCompile(`(?:主演|导演|编剧|演员|地区|国家|制片|语言|年份|上映|首播|集数)\s*[:：]`)
 	heuristicSegmentReplacer = strings.NewReplacer(".", " ", "_", " ", "[", " ", "]", " ", "(", " ", ")", " ", "【", " ", "】", " ", "（", " ", "）", " ")
 	cnSeasonDigits           = map[rune]int{
 		'一': 1, '二': 2, '两': 2, '兩': 2, '三': 3, '四': 4,
@@ -616,13 +625,21 @@ func MatchIdentity(media MediaIdentity, cand CandidateInput, parsed ParsedCandid
 // MatchPreparedIdentity performs Level 1 identity matching using precomputed normalized aliases.
 func MatchPreparedIdentity(pm PreparedMediaIdentity, cand CandidateInput, parsed ParsedCandidate) IdentityMatch {
 	media := pm.Media
-	// 1. Category coarse reject (never exclude documentary/anime because movies/TV often live there).
+	// 1. Category & non-video coarse reject (never exclude documentary/anime because movies/TV often live there).
 	cat := strings.ToLower(strings.TrimSpace(cand.Category))
+	switch cat {
+	case "music", "audio", "audiobook", "ebook", "book", "software", "game", "ost", "有声书", "有声小说", "电子书", "音乐":
+		return IdentityMatch{RejectReason: "category_mismatch:non_video"}
+	}
 	if media.Kind == "movie" && cat == "tv" {
 		return IdentityMatch{RejectReason: "category_mismatch:tv"}
 	}
 	if media.Kind == "tv" && cat == "movie" {
 		return IdentityMatch{RejectReason: "category_mismatch:movie"}
+	}
+	if parsed.Resolution == "" && parsed.SourceTier == "" && parsed.VideoCodec == "" &&
+		nonVideoAudiobookRE.MatchString(cand.Title+" "+cand.Subtitle) {
+		return IdentityMatch{RejectReason: "non_video_audiobook"}
 	}
 
 	// 2. Movie multi-year anthology/collection guard (e.g., "Fast & Furious 2001-2023").
@@ -755,14 +772,33 @@ func MatchPreparedIdentity(pm PreparedMediaIdentity, cand CandidateInput, parsed
 		return IdentityMatch{RejectReason: "alias_coverage_below_threshold"}
 	}
 
-	// 5. Year constraint for movies (±1 year tolerance).
-	if media.Kind == "movie" && media.Year > 0 && parsed.Year > 0 {
-		diff := media.Year - parsed.Year
-		if diff < 0 {
-			diff = -diff
+	// 5. Year constraints.
+	// Movies require ±1 year; TV shows can release later seasons after premiere year,
+	// but a release can never predate the show's premiere year by more than 1 year
+	// (e.g., a 2021 live-action drama must never match a 2026 anime remake).
+	if media.Year > 0 && parsed.Year > 0 {
+		if media.Kind == "movie" {
+			diff := media.Year - parsed.Year
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > movieYearTolerance {
+				return IdentityMatch{RejectReason: fmt.Sprintf("movie_year_mismatch:%d!=%d", parsed.Year, media.Year)}
+			}
+		} else if media.Kind == "tv" && parsed.Year < media.Year-tvPremiereYearTolerance {
+			return IdentityMatch{RejectReason: fmt.Sprintf("tv_year_before_premiere:%d<%d", parsed.Year, media.Year)}
 		}
-		if diff > movieYearTolerance {
-			return IdentityMatch{RejectReason: fmt.Sprintf("movie_year_mismatch:%d!=%d", parsed.Year, media.Year)}
+	}
+
+	// 6. Animation vs. live-action disambiguation (only when TMDB GenreIDs are populated).
+	if len(media.GenreIDs) > 0 {
+		isAnim := hasGenreID(media.GenreIDs, tmdbGenreAnimation)
+		candAnim := hasAnimationSignal(cat, cand.Title, cand.Subtitle)
+		if !isAnim && candAnim && !mediaMentionsAnimation(media) {
+			return IdentityMatch{RejectReason: "animation_signal_on_live_action"}
+		}
+		if isAnim && !candAnim && hasExplicitLiveActionSignal(cand.Title, cand.Subtitle) && !mediaMentionsLiveAction(media) {
+			return IdentityMatch{RejectReason: "live_action_signal_on_animation"}
 		}
 	}
 
@@ -846,4 +882,82 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func hasGenreID(ids []int, target int) bool {
+	for _, id := range ids {
+		if id == target {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnimationSignal(cat, title, subtitle string) bool {
+	switch strings.ToLower(strings.TrimSpace(cat)) {
+	case "anime", "animation", "动漫", "动画", "国漫":
+		return true
+	}
+	combined := strings.TrimSpace(title + " " + subtitle)
+	if combined == "" {
+		return false
+	}
+	if explicitAnimationTagRE.MatchString(combined) {
+		return true
+	}
+	// Strip known live-action phrases like "动画特效"/"动画改编" before checking bare "动画".
+	cleaned := animationFalsePositiveRE.ReplaceAllString(combined, " ")
+	return animationKeywordRE.MatchString(cleaned)
+}
+
+func hasExplicitLiveActionSignal(title, subtitle string) bool {
+	combined := strings.TrimSpace(title + " " + subtitle)
+	if combined == "" {
+		return false
+	}
+	if explicitLiveActionTagRE.MatchString(combined) {
+		return true
+	}
+	// PT subtitles frequently include explicit genre metadata like "类型:剧情/武侠/古装 主演:...".
+	// If an explicit genre list is present and omits animation, treat it as a live-action signal.
+	for _, m := range ptGenreFieldRE.FindAllStringSubmatch(combined, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		segment := strings.TrimSpace(m[1])
+		if loc := ptGenreFieldStopRE.FindStringIndex(segment); loc != nil {
+			segment = strings.TrimSpace(segment[:loc[0]])
+		}
+		if utf8.RuneCountInString(segment) < 2 {
+			continue
+		}
+		if !hasAnimationSignal("", segment, "") {
+			return true
+		}
+	}
+	return false
+}
+
+func mediaMentionsAnimation(media MediaIdentity) bool {
+	if hasAnimationSignal("", media.Title, media.OriginalTitle) {
+		return true
+	}
+	for _, al := range media.Aliases {
+		if hasAnimationSignal("", al, "") {
+			return true
+		}
+	}
+	return false
+}
+
+func mediaMentionsLiveAction(media MediaIdentity) bool {
+	if explicitLiveActionTagRE.MatchString(media.Title + " " + media.OriginalTitle) {
+		return true
+	}
+	for _, al := range media.Aliases {
+		if explicitLiveActionTagRE.MatchString(al) {
+			return true
+		}
+	}
+	return false
 }

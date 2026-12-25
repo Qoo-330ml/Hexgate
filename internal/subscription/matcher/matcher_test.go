@@ -364,3 +364,118 @@ func TestParseCandidate_ExplicitSeasonZeroNotDefaultedToSeasonOne(t *testing.T) 
 		t.Fatalf("seasonless E03 should still default to Season=1, got %+v", mSeasonless)
 	}
 }
+
+func TestMatchIdentity_TVPremiereYearAnimationAndAudiobookGuards(t *testing.T) {
+	animeMedia := MediaIdentity{
+		Kind:          "tv",
+		TMDBID:        297921,
+		Title:         "雪中悍刀行",
+		OriginalTitle: "雪中悍刀行",
+		Year:          2026,
+		GenreIDs:      []int{16, 10759, 18},
+		Aliases: []string{
+			"雪中悍刀行",
+			"雪中悍刀行动画",
+			"Warriors Brisk in Snow",
+			"Fierce Blade In The Snow",
+		},
+	}
+
+	// 1. 2021 live-action drama season pack must be rejected by TV premiere year lower bound.
+	liveAction2021 := CandidateInput{
+		SourceKind: "torrent",
+		Title:      "Sword Snow Stride 2021 S01 Complete 2160p WEB-DL H265 10bit DV DDP-LeagueWEB",
+		Subtitle:   "国语 中字 完结 Dolby Vision 雪中悍刀行/雪中行 全38集 | 类型:剧情/武侠/古装 主演:张若昀/李庚希/胡军 [国语中字]",
+		IMDbID:     "tt12740306",
+		DoubanID:   "27034752",
+	}
+	if m := MatchIdentity(animeMedia, liveAction2021, ParseCandidate(liveAction2021)); m.Matched {
+		t.Fatalf("2021 live-action drama must NOT match 2026 anime, got %+v", m)
+	}
+
+	// 2. Even without year in title, explicit non-animation genre metadata / live-action tags must be rejected for anime.
+	undatedLiveAction := CandidateInput{
+		SourceKind: "torrent",
+		Title:      "Sword Snow Stride S01 Complete 2160p WEB-DL H265-LeagueWEB",
+		Subtitle:   "雪中悍刀行 全38集 | 类型:剧情/武侠/古装 主演:张若昀/李庚希",
+	}
+	if m := MatchIdentity(animeMedia, undatedLiveAction, ParseCandidate(undatedLiveAction)); m.Matched || m.RejectReason != "live_action_signal_on_animation" {
+		t.Fatalf("undated live-action drama with non-animation genre list must be rejected, got %+v", m)
+	}
+
+	// 3. Audiobook releases must be rejected.
+	audiobook := CandidateInput{
+		SourceKind: "torrent",
+		Title:      "烽火戏诸侯 - 雪中悍刀行 MP3",
+		Subtitle:   "有声小说 *全集/番外篇/喜马拉雅收费部分*",
+	}
+	if m := MatchIdentity(animeMedia, audiobook, ParseCandidate(audiobook)); m.Matched {
+		t.Fatalf("audiobook must NOT match TV subscription, got %+v", m)
+	}
+
+	// 4. Real 2026 anime releases (PT + Anime BT + clean undated hexpool) must all match.
+	goodAnimeCandidates := []CandidateInput{
+		{
+			SourceKind: "torrent",
+			Title:      "Warriors Brisk in Snow S01E05 2026 2160p TX WEB-DL H265 DDP2.0-ADWeb",
+			Subtitle:   "官方 国语 中字 动画 [国创连载] 雪中悍刀行 第05集 | 类型：剧情 动作 动画 武侠 古装 | 主演：余昌宇 贺文潇",
+			DoubanID:   "35170007",
+		},
+		{
+			SourceKind: "torrent",
+			Title:      "Warriors Brisk in Snow S01E05 2026 2160p WEB-DL DDP2.0 H265-HDSWEB",
+			Subtitle:   "国漫: 雪中悍刀行 / Warriors Brisk in Snow / 雪中悍刀行动画 第05集 | 主演: 余昌宇 贺文潇",
+			DoubanID:   "35170007",
+		},
+		{
+			SourceKind: "torrent",
+			Title:      "[GM-Team][国漫][雪中悍刀行][Warriors Brisk in Snow][2026][05][HEVC][GB][4K]",
+		},
+		{
+			SourceKind: "hexpool_rapid",
+			Title:      "雪中悍刀行 - S01E05 - 2160p - WEB-DL - HEVC - DDP 2.0.mkv",
+			Subtitle:   "雪中悍刀行",
+		},
+	}
+	for _, c := range goodAnimeCandidates {
+		if m := MatchIdentity(animeMedia, c, ParseCandidate(c)); !m.Matched {
+			t.Fatalf("expected real 2026 anime candidate %q to match, got %+v", c.Title, m)
+		}
+	}
+
+	// 5. Reverse direction: 2021 live-action drama must reject 2026 anime releases tagged with animation signals.
+	dramaMedia := MediaIdentity{
+		Kind:          "tv",
+		TMDBID:        153496,
+		Title:         "雪中悍刀行",
+		OriginalTitle: "雪中悍刀行",
+		Year:          2021,
+		GenreIDs:      []int{18, 10759},
+		Aliases:       []string{"雪中悍刀行", "Sword Snow Stride"},
+	}
+	if m := MatchIdentity(dramaMedia, goodAnimeCandidates[2], ParseCandidate(goodAnimeCandidates[2])); m.Matched || m.RejectReason != "animation_signal_on_live_action" {
+		t.Fatalf("2026 anime release must NOT match 2021 live-action drama, got %+v", m)
+	}
+	if m := MatchIdentity(dramaMedia, goodAnimeCandidates[0], ParseCandidate(goodAnimeCandidates[0])); m.Matched {
+		t.Fatalf("2026 anime PT release must NOT match 2021 live-action drama, got %+v", m)
+	}
+	if m := MatchIdentity(dramaMedia, liveAction2021, ParseCandidate(liveAction2021)); !m.Matched {
+		t.Fatalf("2021 live-action drama should match its own 2021 release, got %+v", m)
+	}
+
+	// 6. Later seasons of a multi-season show carrying series premiere year must still match.
+	arcane := MediaIdentity{
+		Kind:     "tv",
+		Title:    "双城之战",
+		Year:     2021,
+		GenreIDs: []int{16, 18},
+		Aliases:  []string{"Arcane"},
+	}
+	arcaneS02 := CandidateInput{
+		SourceKind: "torrent",
+		Title:      "Arcane.2021.S02E01.2160p.NF.WEB-DL.DDP5.1.H.265-GRP",
+	}
+	if m := MatchIdentity(arcane, arcaneS02, ParseCandidate(arcaneS02)); !m.Matched || m.Season != 2 {
+		t.Fatalf("later season carrying series premiere year should still match, got %+v", m)
+	}
+}
